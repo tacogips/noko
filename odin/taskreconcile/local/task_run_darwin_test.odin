@@ -6,6 +6,7 @@ import "core:mem/virtual"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
+import tc "../../taskcommand"
 import tr ".."
 
 @(private = "file")
@@ -113,8 +114,40 @@ request :: proc(task, suffix: string, ttl_nanos: i64) -> Run_Request {
 refuses_owner :: proc(t: ^testing.T, database: string, owner: Run_Owner) {
 	testing.expect_value(t, run_renew(database, owner, TTL_NANOS, NOW), "task lease lost")
 	testing.expect_value(t, run_record(database, owner, {session = owner.session, status = .Completed}, NOW), "task lease lost")
-	_, unsettled := run_settle(database, owner, NOW)
+	_, unsettled, _ := run_settle(database, owner, NOW)
 	testing.expect_value(t, unsettled, "task lease lost")
+	final_record := Run_Record{session = owner.session, status = .Completed}
+	receipt, with_record, stop := run_settle(database, owner, NOW, final_record = &final_record)
+	testing.expect_value(t, with_record, "task lease lost")
+	testing.expect_value(t, stop, tc.Run_Refusal.Lease_Lost)
+	testing.expect_value(t, receipt, Run_Receipt{})
+}
+
+// Reopen on each observation and compare the complete checkpoint and close rows.
+@(private = "file")
+settlement_rows :: proc(t: ^testing.T, database: string) -> [10]string {
+	db := Db{allocator = context.allocator}
+	defer db_close(&db)
+	testing.expect(t, db_open(&db, database, OPEN_READONLY))
+	queries := [?]cstring{
+		"SELECT json_group_array(json_array(id,state,version,fence,payload_json)) FROM work_tasks ORDER BY id",
+		"SELECT json_group_array(json_array(session_id,state,launch_phase,generation,superseded_by_fence,payload_json)) FROM work_attempts",
+		"SELECT json_group_array(json_array(session_id,state,fence,credential_digest,expires_at)) FROM work_leases",
+		"SELECT json_group_array(json_array(session_id,generation,owner,phase,execution_id)) FROM workflow_session_claims",
+		"SELECT json_group_array(json_array(id,payload_json)) FROM work_evidence ORDER BY id",
+		"SELECT json_group_array(json_array(session_id,root_session_id,parent_session_id,header_json)) FROM workflow_runtime_snapshots",
+		"SELECT json_group_array(json_array(session_id,ordinal,root_session_id,payload_sha256)) FROM workflow_runtime_executions",
+		"SELECT json_group_array(json_array(root_session_id,sha256,hex(payload))) FROM workflow_runtime_payloads",
+		"SELECT json_group_array(json_array(id,payload_json)) FROM work_decisions ORDER BY id",
+		"SELECT json_group_array(json_array(id,payload_json)) FROM work_handovers ORDER BY id",
+	}
+	rows: [len(queries)]string
+	for query, i in queries {
+		value, ok := one_text(&db, query)
+		testing.expect(t, ok, db.failed)
+		rows[i] = value
+	}
+	return rows
 }
 
 @(test)
@@ -135,7 +168,7 @@ run_store_refuses_duplicate_start_and_stale_settlement :: proc(t: ^testing.T) {
 	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_attempts"), 1)
 	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM workflow_runtime_snapshots"), 1)
 
-	_, early := run_settle(database, owner, NOW)
+	_, early, _ := run_settle(database, owner, NOW)
 	testing.expect_value(t, early, "session has not finished")
 
 	wrong_fence := owner
@@ -147,12 +180,63 @@ run_store_refuses_duplicate_start_and_stale_settlement :: proc(t: ^testing.T) {
 	testing.expect_value(t, run_abort(database, wrong_secret, NOW), "task lease lost")
 	testing.expect_value(t, integer(t, database, "SELECT version FROM work_tasks WHERE id='done'"), 2)
 
-	testing.expect_value(t, run_record(database, owner, {session = owner.session, status = .Completed}, NOW), "")
-	receipt, unsettled := run_settle(database, owner, NOW)
+	testing.expect_value(t, run_record(database, owner,
+		{session = owner.session, status = .Running, payload = `{"executionId":"prefix","backend":"local"}`}, NOW), "")
+	final_record := Run_Record{session = owner.session, status = .Completed}
+	prefix := settlement_rows(t, database)
+	testing.expect_value(t, run_record(database, owner, final_record, NOW), "root result requires settlement")
+	testing.expect_value(t, run_record(database, owner,
+		{session = owner.session, status = .Failed, failure = tc.LOOP_NOT_CONVERGING}, NOW), "root result requires settlement")
+	wrong_root := final_record
+	wrong_root.session = "session-other"
+	empty, rejected, _ := run_settle(database, owner, NOW, final_record = &wrong_root)
+	testing.expect_value(t, rejected, "session has not finished")
+	testing.expect_value(t, empty, Run_Receipt{})
+	testing.expect_value(t, settlement_rows(t, database), prefix)
+
+	execute_one(t, database, "CREATE TABLE checkpoint AS SELECT header_json FROM workflow_runtime_snapshots")
+	execute_one(t, database, "UPDATE workflow_runtime_snapshots SET header_json=json_set(header_json,'$._rielaExecutionWitness','bad')")
+	damaged := settlement_rows(t, database)
+	empty, rejected, _ = run_settle(database, owner, NOW, final_record = &final_record)
+	testing.expect_value(t, rejected, SESSION_UNVERIFIED)
+	testing.expect_value(t, empty, Run_Receipt{})
+	testing.expect_value(t, settlement_rows(t, database), damaged)
+	execute_one(t, database, "UPDATE workflow_runtime_snapshots SET header_json=json_set((SELECT header_json FROM checkpoint),'$.status','completed')")
+	legacy := settlement_rows(t, database)
+	empty, rejected, _ = run_settle(database, owner, NOW)
+	testing.expect_value(t, rejected, "session has not finished")
+	testing.expect_value(t, empty, Run_Receipt{})
+	empty, rejected, _ = run_settle(database, owner, NOW, final_record = &final_record)
+	testing.expect_value(t, rejected, "session has not finished")
+	testing.expect_value(t, empty, Run_Receipt{})
+	testing.expect_value(t, run_record(database, owner, {session = owner.session, status = .Running}, NOW), "session has not finished")
+	testing.expect_value(t, settlement_rows(t, database), legacy)
+	execute_one(t, database, "UPDATE workflow_runtime_snapshots SET header_json=(SELECT header_json FROM checkpoint)")
+	testing.expect_value(t, settlement_rows(t, database), prefix)
+
+	execute_one(t, database, "CREATE TRIGGER reject_outcome BEFORE INSERT ON work_evidence WHEN json_extract(NEW.payload_json,'$.kind')='sessionOutcome' BEGIN SELECT RAISE(ABORT,'outcome refused'); END")
+	empty, rejected, _ = run_settle(database, owner, NOW, final_record = &final_record)
+	testing.expect_value(t, rejected, "work store error: outcome refused")
+	testing.expect_value(t, empty, Run_Receipt{})
+	testing.expect_value(t, settlement_rows(t, database), prefix)
+	execute_one(t, database, "DROP TRIGGER reject_outcome")
+
+	execute_one(t, database, "CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+	execute_one(t, database, "CREATE TABLE deferred_check (id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)")
+	execute_one(t, database, "CREATE TRIGGER reject_commit AFTER INSERT ON work_evidence WHEN json_extract(NEW.payload_json,'$.kind')='sessionOutcome' BEGIN INSERT INTO deferred_check VALUES(1); END")
+	empty, rejected, _ = run_settle(database, owner, NOW, final_record = &final_record)
+	testing.expect_value(t, rejected, "work store error: FOREIGN KEY constraint failed")
+	testing.expect_value(t, empty, Run_Receipt{})
+	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM deferred_check"), 0)
+	testing.expect_value(t, settlement_rows(t, database), prefix)
+	execute_one(t, database, "DROP TRIGGER reject_commit")
+
+	receipt, unsettled, _ := run_settle(database, owner, NOW, final_record = &final_record)
 	testing.expect_value(t, unsettled, "")
 	testing.expect_value(t, receipt.task_state, "succeeded")
-	_, twice := run_settle(database, owner, NOW)
+	_, twice, _ := run_settle(database, owner, NOW)
 	testing.expect_value(t, twice, "task lease lost")
+	refuses_owner(t, database, owner)
 	testing.expect_value(t, integer(t, database, "SELECT version FROM work_tasks WHERE id='done'"), 3)
 
 	// An expired lease cannot write or settle. Its owner can still give it up.
@@ -183,6 +267,13 @@ run_store_closes_cancellation_and_recovers_fenced_owners :: proc(t: ^testing.T) 
 	execute_one(t, database, "INSERT INTO work_cancellations VALUES('session-first',1,0,'cancel')")
 	testing.expect_value(t, run_renew(database, owner, TTL_NANOS, NOW), "cancellation is pending")
 	testing.expect_value(t, run_abort(database, owner, NOW), "cancellation is pending")
+	final_record := Run_Record{session = owner.session, status = .Failed, failure = tc.LOOP_NOT_CONVERGING}
+	before := settlement_rows(t, database)
+	receipt, unsettled, stop := run_settle(database, owner, NOW, final_record = &final_record)
+	testing.expect_value(t, unsettled, "cancellation is pending")
+	testing.expect_value(t, stop, tc.Run_Refusal.Cancellation_Pending)
+	testing.expect_value(t, receipt, Run_Receipt{})
+	testing.expect_value(t, settlement_rows(t, database), before)
 	testing.expect_value(t, run_cancel(database, owner, NOW), "")
 	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_tasks WHERE id='done' AND state='cancelled' AND version=3 AND fence=2"), 1)
 	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_attempts WHERE state='reconciled' AND launch_phase='settled'"), 1)

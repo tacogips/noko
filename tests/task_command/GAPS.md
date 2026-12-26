@@ -31,10 +31,11 @@ bounded loops. Everything else is refused with `task is not runnable`.
 * An owner that lost its lease leaves the attempt for
   `task reconcile --expired-leases`. A dead owner with a pending cancellation
   stays open because reconciliation refuses it.
-* The final session status and the settlement are separate transactions. If the
-  owner dies or settlement is refused between them, a `completed` or `failed`
-  session is left with a `running` task. Reconciliation refuses a terminal
-  session and `decide` and `run` refuse the task, so no command frees it.
+* Normal root completion or failure commits with settlement. If that
+  transaction rolls back, the last verified running checkpoint can be
+  fenced after lease expiry. Existing databases can still contain a
+  `completed` or `failed` root attached to a `running` task from an older
+  split commit. Those rows require separate adjudication.
 
 ## Refused inputs
 

@@ -33,6 +33,9 @@ Task_Run :: struct {
 	renewed:  time.Tick, // taken before the last confirmed lease write
 	visits:   int,
 	stop:     tc.Run_Refusal, // why this owner may no longer write
+	// The strings borrow arena until synchronous settlement and its retries end.
+	final_record: trl.Run_Record,
+	has_final_record: bool,
 }
 
 Task_Run_End :: enum u8 {
@@ -109,7 +112,6 @@ task_run_preflight :: proc(database, name: string, scope: tc.Scope, plan: ^Task_
 }
 
 // False once a write was refused. No later step may run.
-@(private = "file")
 task_run_held :: proc(run: ^Task_Run, failure: string) -> bool {
 	if failure == "" {return true}
 	for reason in ([]tc.Run_Refusal{.Lease_Lost, .Cancellation_Pending}) {
@@ -120,18 +122,20 @@ task_run_held :: proc(run: ^Task_Run, failure: string) -> bool {
 }
 
 // A busy lease write is retried only while the lease is still known to be held.
-@(private = "file")
 task_run_lease_window :: proc(run: ^Task_Run) -> time.Duration {
 	return time.Duration(run.policy.ttl_nanos)
+}
+
+task_run_check_signal :: proc(run: ^Task_Run) -> bool {
+	if !intrinsics.atomic_load(&task_run_interrupted) {return true}
+	run.stop = .Interrupted
+	return false
 }
 
 // Renews before every step, which is never later than the heartbeat.
 @(private = "file")
 task_run_renew :: proc(run: ^Task_Run) -> bool {
-	if intrinsics.atomic_load(&task_run_interrupted) {
-		run.stop = .Interrupted
-		return false
-	}
+	if !task_run_check_signal(run) {return false}
 	delay := TASK_RUN_BUSY_BACKOFF
 	for {
 		started := time.tick_now()
@@ -145,6 +149,12 @@ task_run_renew :: proc(run: ^Task_Run) -> bool {
 
 @(private = "file")
 task_run_record :: proc(run: ^Task_Run, record: trl.Run_Record) -> bool {
+	if record.session == run.owner.session && (record.status == .Completed || record.status == .Failed) {
+		if run.has_final_record {return false}
+		run.final_record = record
+		run.has_final_record = true
+		return true
+	}
 	delay := TASK_RUN_BUSY_BACKOFF
 	for {
 		failure := trl.run_record(run.database, run.owner, record, task_run_now(), run.arena)

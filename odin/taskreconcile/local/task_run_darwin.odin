@@ -219,18 +219,45 @@ run_record :: proc(database: string, owner: Run_Owner, record: Run_Record, now: 
 	w := Writer{db = {allocator = allocator}}
 	defer writer_end(&w)
 	if failure := guarded_begin(&w, database, owner, now); failure != "" {return failure}
-	db := &w.db
+	if record.session == owner.session && (record.status == .Completed || record.status == .Failed) {
+		return "root result requires settlement"
+	}
+	if failure := record_in_tx(&w.db, owner, record, now); failure != "" {return failure}
+	return writer_commit(&w)
+}
+
+@(private = "file")
+record_in_tx :: proc(db: ^Db, owner: Run_Owner, record: Run_Record, now: tr.Instant, finalizing := false) -> string {
 	session, loaded := load_session(db, record.session)
-	if !loaded {return db.failed if db.failed != "" else SESSION_UNVERIFIED}
-	payloads := make([dynamic]string, allocator)
-	append(&payloads, ..session.payloads)
+	if !loaded || session.root != owner.session {
+		return db.failed if db.failed != "" else SESSION_UNVERIFIED
+	}
+	if record.session == owner.session {
+		if session.status == "completed" || session.status == "failed" || session.status == "cancelled" ||
+		   (finalizing && session.status != "running") {
+			return tc.run_refusal_message(.Not_Terminal)
+		}
+		if finalizing {
+			root, ok := one_integer(db, "SELECT root_session_id=?1 AND parent_session_id IS NULL AND json_extract(header_json,'$.parentSessionId') IS NULL FROM workflow_runtime_snapshots WHERE session_id=?1", {owner.session})
+			if !ok {return db_message(db)}
+			if root != 1 {return SESSION_UNVERIFIED}
+		}
+	}
+	payloads := session.payloads
 	if record.payload != "" {
+		ordinal := len(payloads)
+		if ordinal == max(int) {return "session execution count overflow"}
+		grown, allocation := make([]string, ordinal + 1, db.allocator)
+		if allocation != nil {return "cannot allocate session executions"}
+		copy(grown, payloads)
+		grown[ordinal] = record.payload
+		payloads = grown
+
 		digest := digest_hex(db, record.payload)
 		if !run(db, "INSERT OR IGNORE INTO workflow_runtime_payloads(root_session_id,sha256,payload) VALUES(?1,?2,CAST(?3 AS BLOB))", {owner.session, digest, record.payload}) ||
-		   !run(db, "INSERT INTO workflow_runtime_executions(session_id,ordinal,root_session_id,payload_sha256) VALUES(?1,?2,?3,?4)", {record.session, i64(len(payloads)), owner.session, digest}, 1) {
+		   !run(db, "INSERT INTO workflow_runtime_executions(session_id,ordinal,root_session_id,payload_sha256) VALUES(?1,?2,?3,?4)", {record.session, i64(ordinal), owner.session, digest}, 1) {
 			return db_message(db)
 		}
-		append(&payloads, record.payload)
 		if record.nested_key != "" {
 			nested, ok := has_table(db, "workflow_nested_invocation_refs")
 			if !ok {return db_message(db)}
@@ -240,13 +267,13 @@ run_record :: proc(database: string, owner: Run_Owner, record: Run_Record, now: 
 		}
 	}
 	if !run(db, "UPDATE workflow_runtime_snapshots SET header_json=json_set(header_json,'$.status',?2,'$.failureKind',NULLIF(?3,''),'$.updatedAt',?4,'$._rielaExecutionCount',?5,'$._rielaExecutionWitness',?6) WHERE session_id=?1",
-		{record.session, tc.SESSION_STATUS_NAMES[record.status], record.failure, stamp_of(db, now), i64(len(payloads)), witness_of(db, payloads[:])}, 1) {
+		{record.session, tc.SESSION_STATUS_NAMES[record.status], record.failure, stamp_of(db, now), i64(len(payloads)), witness_of(db, payloads)}, 1) {
 		return db_message(db)
 	}
 	if record.handover != "" && !run(db, "UPDATE workflow_runtime_snapshots SET header_json=json_set(header_json,'$.handover',json(?2)) WHERE session_id=?1", {record.session, record.handover}, 1) {
 		return db_message(db)
 	}
-	return writer_commit(&w)
+	return ""
 }
 
 // The verified committed state of one session.
@@ -358,20 +385,49 @@ issue_handover :: proc(db: ^Db, owner: Run_Owner, task_payload, stamp: string) -
 	return id, true
 }
 
-run_settle :: proc(database: string, owner: Run_Owner, now: tr.Instant, allocator := context.allocator) -> (receipt: Run_Receipt, message: string) {
+// final_record borrows the caller's run arena for this call. A pre-record stop
+// lets the caller follow the usual cancellation or lost-owner protocol.
+run_settle :: proc(database: string, owner: Run_Owner, now: tr.Instant, allocator := context.allocator, final_record: ^Run_Record = nil) -> (Run_Receipt, string, tc.Run_Refusal) {
 	w := Writer{db = {allocator = allocator}}
 	defer writer_end(&w)
-	if failure := writer_begin(&w, database); failure != "" {return {}, failure}
+	if failure := writer_begin(&w, database); failure != "" {return {}, failure, .None}
 	db := &w.db
+	if final_record != nil {
+		seen, ok := observe_owner(db, owner, now)
+		if !ok {return {}, db_message(db), .None}
+		stop := tc.lease_stop(seen.lease) if seen.running else tc.Run_Refusal.Lease_Lost
+		if stop != .None {return {}, tc.run_refusal_message(stop), stop}
+		record := final_record^
+		valid_result := (record.status == .Completed && record.failure == "") ||
+		                (record.status == .Failed && record.failure != "")
+		if record.session != owner.session || !valid_result || record.handover != "" || record.nested_key != "" {
+			return {}, tc.run_refusal_message(.Not_Terminal), .None
+		}
+		if failure := record_in_tx(db, owner, record, now, true); failure != "" {return {}, failure, .None}
+	}
+	candidate, failure := settle_in_tx(db, owner, now, final_record)
+	if failure != "" {return {}, failure, .None}
+	if unconfirmed := writer_commit(&w); unconfirmed != "" {return {}, unconfirmed, .None}
+	return candidate, "", .None
+}
 
+@(private = "file")
+settle_in_tx :: proc(db: ^Db, owner: Run_Owner, now: tr.Instant, final_record: ^Run_Record) -> (Run_Receipt, string) {
 	seen, ok := observe_owner(db, owner, now)
 	if !ok {return {}, db_message(db)}
+	stop := tc.lease_stop(seen.lease) if seen.running else tc.Run_Refusal.Lease_Lost
+	if stop != .None {return {}, tc.run_refusal_message(stop)}
 	row := seen.row
 	status, failure, broken := session_state(db, owner.session)
 	if broken != "" {return {}, broken}
+	if final_record == nil {
+		if status != .Suspended {return {}, tc.run_refusal_message(.Not_Terminal)}
+	} else if status != final_record.status || failure != final_record.failure {
+		return {}, SESSION_UNVERIFIED
+	}
 
 	satisfied := false
-	if status == .Completed && seen.running {
+	if status == .Completed {
 		// The same completion rule as `decide --accept`, over this outcome.
 		completed := Attempt_Row{payload = `{"outcome":{"sessionStatus":"completed"}}`}
 		admitted, admitted_ok := accept_clear(db, owner.task, &row, &completed)
@@ -389,12 +445,12 @@ run_settle :: proc(database: string, owner: Run_Owner, now: tr.Instant, allocato
 	})
 	if settlement.refusal != .None {return {}, tc.run_refusal_message(settlement.refusal)}
 
-	receipt = {status = status, failure = failure, task_state = settlement.state}
+	receipt := Run_Receipt{status = status, failure = failure, task_state = settlement.state}
 	stamp := stamp_of(db, now)
 	name := tc.SESSION_STATUS_NAMES[status]
 	kind := "null"
 	if failure != "" {
-		quoted := strings.builder_make(allocator)
+		quoted := strings.builder_make(db.allocator)
 		tc.json_write_string(&quoted, failure)
 		kind = strings.to_string(quoted)
 	}
@@ -402,7 +458,7 @@ run_settle :: proc(database: string, owner: Run_Owner, now: tr.Instant, allocato
 	if !loaded {return {}, db.failed if db.failed != "" else SESSION_UNVERIFIED}
 	outcome, projected := outcome_of(db, session.payloads, name, kind)
 	if !projected {return {}, db_message(db)}
-	evidence := strings.concatenate({"evidence-", owner.session, "-outcome"}, allocator)
+	evidence := strings.concatenate({"evidence-", owner.session, "-outcome"}, db.allocator)
 	written := run(db, "UPDATE work_tasks SET state=?3,version=?4,fence=?5,payload_json=json_set(payload_json,'$.state',?3,'$.version',?4,'$.fence',?5) WHERE id=?1 AND version=?2",
 			{owner.task, row.version, settlement.state, settlement.version, settlement.fence}, 1) &&
 		run(db, "UPDATE work_attempts SET state='reconciled',launch_phase='settled',superseded_by_fence=?2,payload_json=json_set(payload_json,'$.state','reconciled','$.launch.phase','settled','$.launch.updatedAt',?3,'$.supersededByFence',?2,'$.outcome',json(?4)) WHERE session_id=?1 AND state='running'",
@@ -419,5 +475,5 @@ run_settle :: proc(database: string, owner: Run_Owner, now: tr.Instant, allocato
 	} else if !save_terminal(db, owner.session, name, kind, stamp, witness_of(db, session.payloads)) {
 		return {}, db_message(db)
 	}
-	return receipt, writer_commit(&w)
+	return receipt, ""
 }
