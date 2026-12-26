@@ -119,6 +119,7 @@ detector_destroy :: proc(d: ^Detector) {
 }
 
 detector_push :: proc(d: ^Detector, pcm: []i16, sink: Sink, user: rawptr) -> bool {
+	when VOICE_MUTANT == "drop_pending" {d.pending = 0}
 	rest := pcm
 	for len(rest) > 0 {
 		n := min(WINDOW - d.pending, len(rest))
@@ -193,7 +194,11 @@ detector_window :: proc(d: ^Detector, frame: []i16, sink: Sink, user: rawptr) ->
 			d.silence += take
 		}
 		if finishes(d.used, d.maximum, speech, d.silence, d.hangover) {
-			if !detector_finish(d, sink, user) {return false}
+			when VOICE_MUTANT == "ignore_sink" {
+				_ = detector_finish(d, sink, user)
+			} else {
+				if !detector_finish(d, sink, user) {return false}
+			}
 			// A split speech window continues at once. Remaining silence is dropped.
 			if speech && len(rest) > 0 {d.active = true}
 		}

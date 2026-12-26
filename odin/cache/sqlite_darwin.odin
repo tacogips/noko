@@ -32,6 +32,8 @@ foreign sqlite {
 	sqlite3_result_error_nomem :: proc "c" (ctx: rawptr) ---
 	sqlite3_value_type :: proc "c" (value: rawptr) -> i32 ---
 	sqlite3_user_data :: proc "c" (ctx: rawptr) -> rawptr ---
+	sqlite3_get_autocommit :: proc "c" (db: rawptr) -> i32 ---
+	sqlite3_total_changes :: proc "c" (db: rawptr) -> i32 ---
 }
 
 @(private)
@@ -154,9 +156,9 @@ column_int :: proc(stmt: rawptr, col: i32) -> (i64, Error) {
 	return sqlite3_column_int64(stmt, col), .None
 }
 
-// An owned copy in the current allocator.
+// Text in SQLite's memory, valid until the statement steps or is finalized.
 @(private)
-column_string :: proc(stmt: rawptr, col: i32) -> (string, Error) {
+column_view :: proc(stmt: rawptr, col: i32) -> (string, Error) {
 	if sqlite3_column_type(stmt, col) != SQLITE_TEXT {
 		return "", .Foreign_Database
 	}
@@ -165,8 +167,15 @@ column_string :: proc(stmt: rawptr, col: i32) -> (string, Error) {
 	if data == nil || n < 0 {
 		return "", .Io
 	}
-	out, err := strings.clone(string(([^]u8)(data)[:n]))
-	if err != nil {
+	return string(([^]u8)(data)[:n]), .None
+}
+
+// An owned copy in the current allocator.
+@(private)
+column_string :: proc(stmt: rawptr, col: i32) -> (text: string, err: Error) {
+	view := column_view(stmt, col) or_return
+	out, refused := strings.clone(view)
+	if refused != nil {
 		return "", .Io
 	}
 	return out, .None

@@ -2,7 +2,8 @@
 // private files. "scenarios ROOT" asserts the contracts. The other modes need a
 // CACHE_FAULTS build: "fault-publish ROOT" and "fault-commit ROOT" exit 86 inside
 // a write, "fault-refusals ROOT" refuses each scratch array, then every allocation
-// and SQL conversion of reconcile, put and get in turn.
+// and SQL conversion of reconcile, put and get in turn, then measures eviction
+// work, loses eviction candidates and has a COMMIT refused.
 package main
 
 import "core:fmt"
@@ -701,6 +702,10 @@ main :: proc() {
 	if refusals {
 		array_refusals(root)
 		allocation_refusals(root)
+		bounded_eviction(root)
+		lost_victims(root)
+		refused_commit(root)
+		payload_evidence(root)
 	} else {
 		golden(root)
 		rollback(root)
@@ -712,6 +717,12 @@ main :: proc() {
 		expired_reason(root)
 		arena_refusals(root)
 		decoder_refusals()
+		ties_across_pages(root)
+		binary_across_pages(root)
+		protected_prefix(root)
+		sizes(root)
+		last_year(root)
+		content_identity(root)
 	}
 	for _, leak in track.allocation_map {
 		fmt.eprintln("leak", leak.location, leak.size)

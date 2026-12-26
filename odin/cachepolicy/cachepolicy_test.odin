@@ -1,6 +1,7 @@
 #+test
 package cachepolicy
 
+import "core:mem"
 import "core:testing"
 
 @(private = "file")
@@ -102,4 +103,135 @@ identifiers :: proc(t: ^testing.T) {
 	for bad in ([]string{"", " a", "a ", "a\u200b", "\u3000a", "a\x00b"}) {
 		testing.expectf(t, !valid_name(bad, 512), "admitted %q", bad)
 	}
+}
+
+// The last expiry that can be written, one millisecond later, and offsets that
+// carry a four digit local time past it or before the epoch.
+@(test)
+expiry_stays_four_digit :: proc(t: ^testing.T) {
+	last, parsed := parse_rfc3339("9999-12-31T23:59:58.999Z")
+	testing.expect(t, parsed)
+	testing.expect_value(t, last, i64(253_402_300_798_999))
+	expires, fits := expiry_ms(last, 1)
+	testing.expect(t, fits)
+	testing.expect_value(t, expires, i64(MAXIMUM_TIME_MS))
+	testing.expect_value(t, format_ms(expires, context.temp_allocator), "9999-12-31T23:59:59.999Z")
+	testing.expect(t, fetched_admissible(last, last, 1))
+	_, fits = expiry_ms(last + 1, 1)
+	testing.expect(t, !fits)
+	testing.expect(t, !fetched_admissible(last + 1, last + 1, 1))
+	_, fits = expiry_ms(last, 2)
+	testing.expect(t, !fits)
+	_, fits = expiry_ms(max(i64), 1)
+	testing.expect(t, !fits)
+	_, fits = expiry_ms(-1, 1)
+	testing.expect(t, !fits)
+
+	ms, ok := parse_rfc3339("9999-12-31T23:59:59.999+00:00")
+	testing.expect(t, ok && ms == MAXIMUM_TIME_MS)
+	ms, ok = parse_rfc3339("9999-12-31T23:59:59.999-00:01")
+	testing.expect(t, ok && ms == MAXIMUM_TIME_MS + 60_000)
+	testing.expect(t, !fetched_admissible(ms, ms, 1))
+	ms, ok = parse_rfc3339("1970-01-01T00:00:00+00:01")
+	testing.expect(t, ok && ms == -60_000)
+}
+
+// Equal content has one revision whatever the write, different content another.
+@(test)
+revision_identity :: proc(t: ^testing.T) {
+	first := put_revision("s", "a", 1000, `{"value":0}`, 1)
+	again := put_revision("s", "a", 1000, `{"value":0}`, 2)
+	testing.expect_value(t, string(again[:]), string(first[:]))
+	document := content_revision("s", `{"fetchedAt":"1970-01-01T00:00:01.000Z","key":"a","payload":{"value":0}}`)
+	testing.expect_value(t, string(first[:]), string(document[:]))
+	for other in ([]Revision {
+		put_revision("t", "a", 1000, `{"value":0}`, 1),
+		put_revision("s", "b", 1000, `{"value":0}`, 1),
+		put_revision("s", "a", 1001, `{"value":0}`, 1),
+		put_revision("s", "a", 1000, `{"value":1}`, 1),
+	}) {
+		changed := other
+		testing.expect(t, string(changed[:]) != string(first[:]))
+	}
+}
+
+// Every release and growth must name the size that was allocated.
+@(private = "file")
+Sized :: struct {
+	inner:            mem.Allocator,
+	pointers:         [32]rawptr,
+	sizes:            [32]int,
+	live, mismatches: int,
+	refuse_growth:    bool,
+}
+
+@(private = "file")
+sized_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	s := (^Sized)(data)
+	if s.refuse_growth && old_memory != nil && (mode == .Resize || mode == .Resize_Non_Zeroed) {
+		return nil, .Out_Of_Memory
+	}
+	slot := -1
+	if old_memory != nil {
+		for pointer, i in s.pointers {
+			if pointer == old_memory {
+				slot = i
+			}
+		}
+		if slot < 0 || s.sizes[slot] != old_size {
+			s.mismatches += 1
+		}
+	}
+	out, err := s.inner.procedure(s.inner.data, mode, size, alignment, old_memory, old_size, loc)
+	if err != nil {
+		return out, err
+	}
+	#partial switch mode {
+	case .Free:
+		if slot >= 0 {
+			s.pointers[slot] = nil
+			s.live -= 1
+		}
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if slot < 0 {
+			for pointer, i in s.pointers {
+				if pointer == nil {
+					slot = i
+					s.live += 1
+					break
+				}
+			}
+		}
+		if slot >= 0 {
+			s.pointers[slot], s.sizes[slot] = raw_data(out), size
+		}
+	}
+	return out, err
+}
+
+// The golden vector through put_revision, released exactly as allocated.
+@(test)
+put_revision_releases_what_it_took :: proc(t: ^testing.T) {
+	sized := Sized{inner = context.allocator}
+	payload := `{"line":"x\n/y\u0001"}`
+	{
+		context.allocator = {sized_proc, &sized}
+		for _ in 0 ..< 3 {
+			got := put_revision("scope", `é/"`, 1_700_000_000_000, payload, 1)
+			testing.expect_value(t, string(got[:]), "8265d0f3c9646c182a5012d7f60ea478b359debcca49a83592a6ca02d26cb8ea")
+		}
+	}
+	testing.expect_value(t, sized.mismatches, 0)
+	testing.expect_value(t, sized.live, 0)
+
+	// A refused growth is latched, so the caller publishes nothing.
+	sized.refuse_growth = true
+	latch := Latch{backing = {sized_proc, &sized}}
+	{
+		context.allocator = latch_allocator(&latch)
+		_ = put_revision("scope", "k", 1_700_000_000_000, payload, 1)
+	}
+	testing.expect(t, latch.failed)
+	testing.expect_value(t, sized.mismatches, 0)
+	testing.expect_value(t, sized.live, 0)
 }

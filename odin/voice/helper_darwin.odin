@@ -1,7 +1,7 @@
 package voice
 
 // Helper discovery and verification, direct spawn with an empty environment,
-// bounded multiplexed reads and owned teardown. Noko calls no audio API. It
+// bounded multiplexed reads and owned teardown of its process group. Noko calls no audio API. It
 // never searches PATH and never retries a refused device.
 
 import "base:intrinsics"
@@ -21,7 +21,36 @@ MAX_HELPER_BYTES :: 256 * 1024 * 1024
 @(private)
 MAX_STDERR_BYTES :: 8192
 @(private)
-GRACE_MS :: 2000
+GRACE_MS :: u64(2000)
+// One monotonic budget for a whole device inventory: every read, interrupted
+// wait, diagnostic and the helper's exit. Capture has none.
+@(private)
+INVENTORY_BUDGET_MS :: u64(10_000)
+
+// A point on the monotonic clock. The zero value never expires. `now` is nil
+// outside tests, which script the clock.
+@(private)
+Deadline :: struct {
+	now:     proc(data: rawptr) -> u64,
+	data:    rawptr, // lifetime: the frame that made the deadline, which outlives it
+	at:      u64,
+	limited: bool,
+}
+
+@(private)
+clock_ms :: proc(d: Deadline) -> u64 {
+	return d.now != nil ? d.now(d.data) : now_ms()
+}
+
+@(private)
+deadline_after :: proc(ms: u64) -> Deadline {
+	return Deadline{at = now_ms() + ms, limited = true}
+}
+
+@(private)
+deadline_expired :: proc(d: Deadline) -> bool {
+	return d.limited && clock_ms(d) >= d.at
+}
 
 // Set by SIGINT and SIGTERM. Every blocking wait polls it.
 @(private)
@@ -187,24 +216,73 @@ Process :: struct {
 	pid:        c.int,
 	out, errs:  c.int,
 	own:        Ownership,
-	exited:     bool,
-	status:     c.int,
+	status:     c.int, // the wait status, valid once own.reaped
+	// Latched when the leader turns out not to be our child any more. Its pid
+	// and group id may then belong to someone else: nothing is signalled again.
+	lost:       bool,
+	ops:        Child_Ops,
 	stderr:     [MAX_STDERR_BYTES]u8,
 	stderr_len: int,
 }
 
+// Stands between the process and the system calls on its child. Every member is
+// nil outside tests, which script observations and record signals.
 @(private)
-spawn_helper :: proc(h: ^Helper, args: []string, p: ^Process) -> string {
+Child_Ops :: struct {
+	data:    rawptr, // lifetime: the test's frame, which outlives the process
+	observe: proc(data: rawptr, pid: c.int) -> Leader,
+	signal:  proc(data: rawptr, target: c.int, sig: c.int),
+	collect: proc(data: rawptr, pid: c.int, status: ^c.int) -> Collected,
+	// After each read of stdout. A test may replace what the read observed.
+	read:    proc(data: rawptr, n: ^int, failure: ^posix.Errno),
+}
+
+// The most arguments after the helper path: capture --device <uid>
+// --voice-processing <value>.
+@(private)
+HELPER_ARGS :: 5
+
+// The finished argument vector of one launch, in the caller's own storage, so
+// building it cannot fail for want of memory. It points into itself: pass it by
+// pointer and never copy it.
+@(private)
+Argv :: struct {
+	slots:  [HELPER_ARGS + 2]cstring, // path, arguments and the nil terminator
+	count:  int, // entries before the terminator
+	device: [MAX_TOKEN_BYTES + 1]u8,
+}
+
+// `path` must stay valid and unchanged until the launch returns.
+@(private)
+helper_argv :: proc(out: ^Argv, path: cstring, req: Request) -> bool {
+	add :: proc(out: ^Argv, value: cstring) {
+		out.slots[out.count] = value
+		out.count += 1
+	}
+	out.count = 0
+	add(out, path)
+	if req.op == .Devices {
+		add(out, "devices")
+	} else {
+		add(out, "capture")
+		if req.has_device {
+			if len(req.device) > MAX_TOKEN_BYTES || strings.index_byte(req.device, 0) >= 0 {return false}
+			copy(out.device[:], req.device)
+			out.device[len(req.device)] = 0
+			add(out, "--device")
+			add(out, cstring(raw_data(out.device[:])))
+		}
+		add(out, "--voice-processing")
+		add(out, req.voice_processing ? "true" : "false")
+	}
+	out.slots[out.count] = nil
+	return true
+}
+
+@(private)
+spawn_helper :: proc(h: ^Helper, argv: ^Argv, p: ^Process) -> string {
 	FAILED :: "cannot start the voice helper"
 	p^ = {out = -1, errs = -1}
-	store := make([dynamic]cstring, context.temp_allocator)
-	append(&store, path_c(&h.path))
-	for a in args {
-		text, err := strings.clone_to_cstring(a, context.temp_allocator)
-		if err != nil {return FAILED}
-		append(&store, text)
-	}
-	append(&store, nil)
 
 	// The verified file must still be the one at the path.
 	st: posix.stat_t
@@ -235,7 +313,7 @@ spawn_helper :: proc(h: ^Helper, args: []string, p: ^Process) -> string {
 			     c_actions_dup2(&actions, errs[1], 2) == 0
 			if ok {
 				envp := [1]cstring{nil}
-				ok = c_spawn(&pid, path_c(&h.path), &actions, &attr, raw_data(store), raw_data(envp[:])) == 0
+				ok = c_spawn(&pid, path_c(&h.path), &actions, &attr, raw_data(argv.slots[:]), raw_data(envp[:])) == 0
 			}
 		}
 	}
@@ -274,6 +352,15 @@ drain_stderr_once :: proc(p: ^Process) {
 	}
 }
 
+// The next wait in milliseconds: at most `limit`, and never past the deadline.
+@(private)
+wait_slice :: proc(d: Deadline, limit: int) -> int {
+	if !d.limited {return limit}
+	now := clock_ms(d)
+	if now >= d.at {return 0}
+	return int(min(u64(limit), d.at - now))
+}
+
 // Waits up to timeout_ms for stderr data. A closed stderr only sleeps.
 @(private)
 pump_stderr :: proc(p: ^Process, timeout_ms: int) -> bool {
@@ -290,48 +377,204 @@ Read_Result :: enum u8 {
 	Data,
 	End,
 	Cancelled,
+	Expired,
 	Failed,
 }
 
-// Blocks for stdout while draining stderr. Cancellation is checked before
-// every read.
+// Why a bounded wait must stop now, or Data when it may continue.
 @(private)
-read_stdout :: proc(p: ^Process, buf: []u8) -> (int, Read_Result) {
+interrupted :: proc(deadline: Deadline) -> Read_Result {
+	if cancelled() {return .Cancelled}
+	if deadline_expired(deadline) {return .Expired}
+	return .Data
+}
+
+// What wins when a stop request coincides with a finished observation: an end
+// of stream, a read error or the leader's exit.
+@(private)
+Precedence :: enum u8 {
+	// A device inventory: a cancelled or expired caller accepts nothing.
+	Stop_First,
+	// Capture: a failure already observed stays one, since a cancellation
+	// would flush and publish what the failed helper delivered.
+	Observed_First,
+}
+
+// Blocks for stdout while draining stderr. Cancellation and the deadline are
+// checked again after every step and before data is accepted, so neither
+// progress on a stream nor interruptions extend the deadline. `precedence`
+// decides whether they also replace an end of stream or a read error.
+@(private)
+read_stdout :: proc(p: ^Process, buf: []u8, deadline := Deadline{}, precedence := Precedence.Stop_First) -> (int, Read_Result) {
 	for {
-		if cancelled() {return 0, .Cancelled}
+		if why := interrupted(deadline); why != .Data {return 0, why}
 		out := Pollfd{fd = p.out, events = POLLIN}
 		pump_stderr(p, 0)
-		ready := c_poll(&out, 1, 20)
+		if why := interrupted(deadline); why != .Data {return 0, why}
+		ready := c_poll(&out, 1, c.int(wait_slice(deadline, 20)))
 		if ready < 0 {
 			if posix.errno() == .EINTR {continue}
 			return 0, .Failed
 		}
 		if ready == 0 || out.revents == 0 {continue}
-		if cancelled() {return 0, .Cancelled}
+		if why := interrupted(deadline); why != .Data {return 0, why}
 		n := c_read(p.out, raw_data(buf), uint(len(buf)))
+		// Taken before the clock is read, which may change it.
+		failure := n < 0 ? posix.errno() : posix.Errno.NONE
+		if p.ops.read != nil {p.ops.read(p.ops.data, &n, &failure)}
+		ended := n == 0 || (n < 0 && failure != .EINTR)
+		if !(ended && precedence == .Observed_First) {
+			if why := interrupted(deadline); why != .Data {return 0, why}
+		}
 		if n > 0 {return n, .Data}
 		if n == 0 {return 0, .End}
-		if posix.errno() != .EINTR {return 0, .Failed}
+		if failure != .EINTR {return 0, .Failed}
 	}
 }
 
 @(private)
-try_reap :: proc(p: ^Process) -> bool {
-	if p.exited {return true}
-	status: c.int
-	if c_waitpid(p.pid, &status, WNOHANG) != p.pid {return false}
-	p.status, p.exited = status, true
-	p.own.reaped = true
-	return true
+Leader :: enum u8 {
+	Running,
+	Exited, // still unreaped, so its pid and group id stay reserved
+	Interrupted, // nothing was learned: look again
+	Lost, // no longer our child: nothing may be signalled
 }
 
 @(private)
-wait_exit :: proc(p: ^Process, limit_ms: u64, interruptible: bool) -> bool {
-	start := now_ms()
+Collected :: enum u8 {
+	Reaped, // the status is valid
+	Pending,
+	Interrupted,
+	Lost,
+}
+
+@(private)
+observe_child :: proc(pid: c.int) -> Leader {
+	info: posix.siginfo_t
+	if posix.waitid(.P_PID, posix.id_t(pid), &info, {.EXITED, .NOHANG, .NOWAIT}) == 0 {
+		return c.int(info.si_pid) == pid ? .Exited : .Running
+	}
+	return posix.errno() == .EINTR ? .Interrupted : .Lost
+}
+
+// Looks at the leader without reaping it. A loss is remembered.
+@(private)
+leader_state :: proc(p: ^Process) -> Leader {
+	if p.lost {return .Lost}
+	state := p.ops.observe != nil ? p.ops.observe(p.ops.data, p.pid) : observe_child(p.pid)
+	if state == .Lost {p.lost = true}
+	return state
+}
+
+@(private = "file")
+signal_child :: proc(p: ^Process, target: c.int, sig: c.int) {
+	if p.lost {return}
+	if p.ops.signal != nil {
+		p.ops.signal(p.ops.data, target, sig)
+	} else {
+		_ = c_kill(target, sig)
+	}
+}
+
+// One attempt to reap. Success is reported only with a wait status.
+@(private = "file")
+collect_child :: proc(p: ^Process) -> Collected {
+	status: c.int
+	result: Collected
+	if p.ops.collect != nil {
+		result = p.ops.collect(p.ops.data, p.pid, &status)
+	} else {
+		got := c_waitpid(p.pid, &status, WNOHANG)
+		switch {
+		case got == p.pid: result = .Reaped
+		case got == 0: result = .Pending
+		case: result = got < 0 && posix.errno() == .EINTR ? .Interrupted : .Lost
+		}
+	}
+	#partial switch result {
+	case .Reaped:
+		p.status = status
+		p.own.reaped = true
+	case .Lost: p.lost = true
+	}
+	return result
+}
+
+// How a bounded wait for the leader ended. The zero value is not an exit.
+@(private)
+Wait :: enum u8 {
+	Lost,
+	Expired,
+	Cancelled,
+	Exited, // observed, still unreaped
+}
+
+// Waits for the leader to exit. The caller acts on the returned outcome and
+// does not sample the clock or the cancellation flag again.
+@(private)
+wait_exit :: proc(p: ^Process, deadline: Deadline, precedence: Precedence) -> Wait {
 	for {
-		if try_reap(p) {return true}
-		if interruptible && cancelled() {return false}
-		if now_ms() - start >= limit_ms {return false}
+		state := leader_state(p)
+		if state == .Lost {return .Lost}
+		if precedence == .Observed_First {
+			// A cancellation counts only while there is no verdict.
+			if state == .Exited {return .Exited}
+			if deadline_expired(deadline) {return .Expired}
+		}
+		#partial switch interrupted(deadline) {
+		case .Cancelled: return .Cancelled
+		case .Expired: return .Expired
+		}
+		if state == .Exited {return .Exited}
+		pump_stderr(p, wait_slice(deadline, 5))
+	}
+}
+
+// Collects diagnostics that are already buffered. A leftover writer cannot
+// hold this up.
+@(private)
+drain_ready_stderr :: proc(p: ^Process) {
+	for _ in 0 ..< 64 {
+		if !p.own.stderr_open || !pump_stderr(p, 0) {break}
+	}
+}
+
+// Ends the helper's whole process group and reaps the leader once. Until that
+// reap the leader holds its pid, which is also the group id, so no signal here
+// can reach a reused one. Its windows are its own: an expired or cancelled
+// caller still tears down. Returns false when the leader could not be reaped,
+// and then signals nothing more if it was lost.
+@(private)
+end_helper :: proc(p: ^Process) -> bool {
+	if !p.own.spawned || p.own.reaped {return true}
+	if leader_state(p) == .Lost {return false}
+	drain_ready_stderr(p)
+	// Draining takes time: the observation that authorizes TERM comes after it.
+	state := leader_state(p)
+	if state == .Lost {return false}
+	// Quiet: the leader has exited and no member holds its diagnostics.
+	if !(state == .Exited && !p.own.stderr_open) {
+		signal_child(p, -p.pid, SIGTERM)
+		grace := deadline_after(GRACE_MS)
+		for {
+			state = leader_state(p)
+			if state == .Lost {return false}
+			if (state == .Exited && !p.own.stderr_open) || deadline_expired(grace) {break}
+			pump_stderr(p, 5)
+		}
+	}
+	// The last group action. A member that ignores TERM, or outlived the
+	// leader, ends here. The second signal covers a leader that left its group.
+	if leader_state(p) == .Lost {return false}
+	signal_child(p, -p.pid, SIGKILL)
+	signal_child(p, p.pid, SIGKILL)
+	limit := deadline_after(GRACE_MS)
+	for {
+		#partial switch collect_child(p) {
+		case .Reaped: return true
+		case .Lost: return false
+		}
+		if deadline_expired(limit) {return false}
 		pump_stderr(p, 5)
 	}
 }
@@ -346,18 +589,8 @@ close_helper :: proc(p: ^Process) -> bool {
 		p.own.stdout_open = false
 	}
 	ok := true
-	if .Reap in plan && !try_reap(p) {
-		_ = c_kill(-p.pid, SIGTERM)
-		if !wait_exit(p, GRACE_MS, false) {
-			_ = c_kill(-p.pid, SIGKILL)
-			_ = c_kill(p.pid, SIGKILL)
-			ok = wait_exit(p, GRACE_MS, false)
-		}
-	}
-	// Collect what is already buffered. A leftover writer cannot hold this up.
-	for _ in 0 ..< 64 {
-		if !p.own.stderr_open || !pump_stderr(p, 0) {break}
-	}
+	if .Reap in plan {ok = end_helper(p)}
+	drain_ready_stderr(p)
 	if .Close_Stderr in plan {close_stderr(p)}
 	return ok
 }
@@ -382,28 +615,48 @@ report_failure :: proc(op: Operation, reason: string) {
 	emit_error(fmt.bprintf(buf[:], "voice %s failed: %s\n", operation_name(op), reason))
 }
 
+// Retains one chunk whole, or reports that it could not.
 @(private)
-run_devices :: proc(p: ^Process) -> (output: string, reason: string) {
+receive :: proc(data: ^[dynamic]u8, chunk: []u8) -> bool {
+	n, err := append(data, ..chunk)
+	return err == nil && n == len(chunk)
+}
+
+// The whole inventory within one budget, or a reason and no output. The caller
+// deletes the output and still closes the helper.
+@(private)
+run_devices :: proc(p: ^Process, deadline: Deadline) -> (output: string, reason: string) {
 	data := make([dynamic]u8)
 	defer delete(data)
 	chunk: [4096]u8
 	for {
-		n, result := read_stdout(p, chunk[:])
+		n, result := read_stdout(p, chunk[:], deadline)
 		switch result {
 		case .Data:
 			if len(data) + n > MAX_INVENTORY_BYTES {return "", "voice device list is too large"}
-			append(&data, ..chunk[:n])
+			if !receive(&data, chunk[:n]) {return "", "out of memory"}
 			continue
 		case .Cancelled: return "", "cancelled"
+		case .Expired: return "", "voice device list timed out"
 		case .Failed: return "", "cannot read the voice helper"
 		case .End:
 		}
 		break
 	}
-	if !wait_exit(p, GRACE_MS, true) {return "", cancelled() ? "cancelled" : "voice helper did not exit"}
+	switch wait_exit(p, deadline, .Stop_First) {
+	case .Exited:
+	case .Cancelled: return "", "cancelled"
+	case .Expired, .Lost: return "", "voice helper did not exit"
+	}
+	if !end_helper(p) {return "", "voice helper shutdown failed"}
 	if p.status != 0 {return "", "voice helper failed"}
 	text, ok := render_inventory(data[:])
 	if !ok {return "", "invalid voice device list"}
+	// The last look: a list completed too late is released, not returned.
+	if why := interrupted(deadline); why != .Data {
+		delete(text)
+		return "", why == .Cancelled ? "cancelled" : "voice device list timed out"
+	}
 	return text, ""
 }
 
@@ -412,6 +665,9 @@ Publisher :: struct {
 	box:      Inbox,
 	sequence: u64,
 	reason:   string,
+	// Takes the announcement instead of standard output. Only tests set it.
+	emit:     proc(data: rawptr, line: string) -> bool,
+	data:     rawptr, // lifetime: the test's frame, which outlives the publisher
 }
 
 @(private)
@@ -434,9 +690,10 @@ publish_sink :: proc(user: rawptr, pcm: []i16) -> bool {
 	case .Published: pub.reason = "inbox failed after publication, committed files may remain"
 	}
 	if pub.reason != "" {return false}
-	line := render_line(len(pcm), path_string(&final), peak_db(pcm))
-	defer delete(line)
-	if !emit_output(line) {
+	// The segment is committed. It is neither removed nor published again.
+	line, rendered := render_line_checked(len(pcm), path_string(&final), peak_db(pcm), context.allocator)
+	defer if rendered {delete(line)}
+	if !rendered || !(pub.emit != nil ? pub.emit(pub.data, line) : emit_output(line)) {
 		pub.reason = "writing the result failed after publication, committed files remain"
 		return false
 	}
@@ -451,14 +708,14 @@ run_capture :: proc(p: ^Process, stream: ^Stream, detector: ^Detector, pub: ^Pub
 	admitted := false
 	stop: Stop
 	reading: for {
-		n, result := read_stdout(p, chunk[:])
+		n, result := read_stdout(p, chunk[:], precedence = .Observed_First)
 		switch result {
 		case .Data:
 		case .Cancelled:
 			if !admitted {return "cancelled before capture started"}
 			stop = .Cancelled
 			break reading
-		case .Failed:
+		case .Failed, .Expired: // capture sets no deadline
 			if !admitted {return "cannot read the capture header"}
 			stop = .Read_Failed
 			break reading
@@ -466,8 +723,12 @@ run_capture :: proc(p: ^Process, stream: ^Stream, detector: ^Detector, pub: ^Pub
 			switch {
 			case !admitted: return "missing capture header"
 			case !stream_at_boundary(stream): stop = .Partial_End
-			case wait_exit(p, GRACE_MS, true): stop = p.status == 0 ? .Clean_End : .Child_Failed
-			case: stop = cancelled() ? .Cancelled : .Child_Failed
+			case:
+				switch wait_exit(p, deadline_after(GRACE_MS), .Observed_First) {
+				case .Exited: stop = end_helper(p) && p.status == 0 ? .Clean_End : .Child_Failed
+				case .Cancelled: stop = .Cancelled
+				case .Expired, .Lost: stop = .Child_Failed
+				}
 			}
 			break reading
 		}
@@ -523,58 +784,61 @@ run_platform :: proc(req: Request) -> int {
 		emit_error(fmt.bprintf(buf[:], "voice %s is unavailable: %s\n", operation_name(req.op), reason))
 		return 1
 	}
-	process := new(Process)
-	defer free(process)
+	return run_helper(&helper, req)
+}
+
+// Runs one operation with a verified helper. Every buffer and the argument
+// vector exist before the helper starts.
+@(private)
+run_helper :: proc(helper: ^Helper, req: Request) -> int {
+	argv: Argv
+	if !helper_argv(&argv, path_c(&helper.path), req) {
+		report_failure(req.op, "cannot start the voice helper")
+		return 1
+	}
+	process: Process
 
 	if req.op == .Devices {
-		if reason := spawn_helper(&helper, []string{"devices"}, process); reason != "" {
+		if reason := spawn_helper(helper, &argv, &process); reason != "" {
 			report_failure(req.op, reason)
 			return 1
 		}
-		output, reason := run_devices(process)
+		output, reason := run_devices(&process, deadline_after(INVENTORY_BUDGET_MS))
 		// Only a successful inventory is allocated, and it is never empty.
 		defer if len(output) > 0 {delete(output)}
-		if !close_helper(process) && reason == "" {reason = "voice helper shutdown failed"}
+		if !close_helper(&process) && reason == "" {reason = "voice helper shutdown failed"}
 		if reason == "" && !emit_output(output) {reason = "writing the result failed"}
 		if reason != "" {
 			report_failure(req.op, reason)
-			report_stderr(process)
+			report_stderr(&process)
 			return 1
 		}
 		return 0
 	}
 
-	// All buffers exist before the helper starts.
-	stream := new(Stream)
-	defer free(stream)
-	detector := new(Detector)
-	defer free(detector)
-	if !stream_init(stream) {
+	stream: Stream
+	if !stream_init(&stream) {
 		report_failure(req.op, "out of memory")
 		return 1
 	}
-	defer stream_destroy(stream)
-	if !detector_init(detector, req.config) {
+	defer stream_destroy(&stream)
+	detector: Detector
+	if !detector_init(&detector, req.config) {
 		report_failure(req.op, "out of memory")
 		return 1
 	}
-	defer detector_destroy(detector)
+	defer detector_destroy(&detector)
 
-	args := make([dynamic]string)
-	defer delete(args)
-	append(&args, "capture")
-	if req.has_device {append(&args, "--device", req.device)}
-	append(&args, "--voice-processing", req.voice_processing ? "true" : "false")
-	if reason := spawn_helper(&helper, args[:], process); reason != "" {
+	if reason := spawn_helper(helper, &argv, &process); reason != "" {
 		report_failure(req.op, reason)
 		return 1
 	}
 	pub := Publisher{box = Inbox{path = req.inbox, retention = retention_of(req.retain_seconds)}}
-	reason := run_capture(process, stream, detector, &pub)
-	if !close_helper(process) && reason == "" {reason = "voice helper shutdown failed"}
+	reason := run_capture(&process, &stream, &detector, &pub)
+	if !close_helper(&process) && reason == "" {reason = "voice helper shutdown failed"}
 	if reason != "" {
 		report_failure(req.op, reason)
-		report_stderr(process)
+		report_stderr(&process)
 		return 1
 	}
 	return 0
