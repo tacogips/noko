@@ -29,7 +29,7 @@ SCRATCH = Path(sys.argv[3]).resolve()
 ONLY = sys.argv[5] if len(sys.argv) > 4 and sys.argv[4] == "--only" else None
 
 # The fixture echoes this name. It is test data, never a product default.
-MODEL = "claude-sonnet-5-6"
+MODEL = "fixture-default-a"
 TIMEOUT = 600
 APP = ".noko/nokoapp"
 RUNS = APP + "/runs"

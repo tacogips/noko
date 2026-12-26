@@ -449,6 +449,26 @@ substituted_stages_are_left_alone :: proc(t: ^testing.T) {
 Write_Plan :: enum u8 {
 	No_Progress, // zero once, then real writes so that a looping writer ends
 	Interrupted_Then_Partial, // EINTR, three bytes, then real writes
+	Storm, // seventeen EINTR in a row, then real calls so that a looping one ends
+	Bearable, // sixteen EINTR, three bytes, sixteen EINTR, then real calls
+}
+
+// What call number `calls` of a transfer of `n` bytes does.
+@(private = "file")
+planned :: proc(plan: Write_Plan, calls, n: int) -> (take: int, err: i32) {
+	switch plan {
+	case .No_Progress:
+		if calls == 1 {return 0, 0}
+	case .Interrupted_Then_Partial:
+		if calls == 1 {return -1, EINTR}
+		if calls == 2 {return min(n, 3), 0}
+	case .Storm:
+		if calls <= 17 {return -1, EINTR}
+	case .Bearable:
+		if calls <= 16 || (calls >= 18 && calls <= 33) {return -1, EINTR}
+		if calls == 17 {return min(n, 3), 0}
+	}
+	return n, 0
 }
 
 @(private = "file")
@@ -461,14 +481,8 @@ Writes :: struct {
 scripted_stage_write :: proc(data: rawptr, fd: i32, bytes: []u8) -> (int, i32) {
 	w := cast(^Writes)data
 	w.calls += 1
-	n := len(bytes)
-	switch w.plan {
-	case .No_Progress:
-		if w.calls == 1 {return 0, 0}
-	case .Interrupted_Then_Partial:
-		if w.calls == 1 {return -1, EINTR}
-		if w.calls == 2 {n = min(n, 3)}
-	}
+	n, err := planned(w.plan, w.calls, len(bytes))
+	if n <= 0 {return n, err}
 	return int(posix.write(posix.FD(fd), raw_data(bytes), uint(n))), 0
 }
 
@@ -495,6 +509,80 @@ writes_without_progress_fail :: proc(t: ^testing.T) {
 	_, got, _ = update_hooked(home, set_user, &model, {data = &short, write = scripted_stage_write}, context.temp_allocator)
 	testing.expect_value(t, got, Status.Ready)
 	testing.expect_value(t, short.calls, 3)
+	testing.expect_value(t, expect_bytes(t, file_path(home)), "format=noko-models-1\nrevision=2\nroute=codex\nuser=fake-b\n")
+	interrupted_transfers_are_bounded(t)
+}
+
+@(private = "file")
+Reads :: struct {
+	plan:          Write_Plan,
+	calls, closed: int,
+}
+
+@(private = "file")
+scripted_read :: proc(data: rawptr, fd: i32, bytes: []u8) -> (int, i32) {
+	r := cast(^Reads)data
+	r.calls += 1
+	n, err := planned(r.plan, r.calls, len(bytes))
+	if n <= 0 {return n, err}
+	return int(posix.read(posix.FD(fd), raw_data(bytes), uint(n))), 0
+}
+
+// No file here has an ACL. The hook shares `data` with the scripted read.
+@(private = "file")
+no_list :: proc(data: rawptr, fd: i32, handle: Handle) -> (rawptr, i32) {
+	return nil, ENOENT
+}
+
+@(private = "file")
+counted_close :: proc(data: rawptr, fd: i32, handle: Handle) -> bool {
+	(cast(^Reads)data).closed += 1
+	return posix.close(posix.FD(fd)) == .OK
+}
+
+// Seventeen interruptions in a row refuse a read or a write; sixteen, progress
+// and sixteen more do not.
+@(private = "file")
+interrupted_transfers_are_bounded :: proc(t: ^testing.T) {
+	home, made := fixture(t)
+	if !made {return}
+	defer remove_tree(home)
+	status, _ := put(home, "fake-a")
+	testing.expect_value(t, status, Status.Ready)
+	before := expect_bytes(t, file_path(home))
+	if !testing.expect(t, before != "") {return}
+	model := "fake-b"
+
+	storm := Writes{plan = .Storm}
+	_, got, _ := update_hooked(home, set_user, &model, {data = &storm, write = scripted_stage_write}, context.temp_allocator)
+	testing.expect_value(t, got, Status.IO)
+	testing.expect_value(t, storm.calls, 17)
+	testing.expect_value(t, expect_bytes(t, file_path(home)), before)
+	left, looked := stray(home)
+	testing.expect(t, looked && !left, "the failed stage was left")
+
+	reads := Reads{plan = .Storm}
+	// lifetime: the host borrows `reads` for the calls below.
+	host := Host{data = &reads, read = scripted_read, acl = no_list, close = counted_close}
+	_, loaded := load_hooked(home, {host = host}, context.temp_allocator)
+	testing.expect_value(t, loaded, Status.IO)
+	testing.expect_value(t, reads.calls, 17)
+	testing.expect_value(t, reads.closed, 2) // the input and its area
+	reads = {plan = .Storm}
+	_, got, _ = update_hooked(home, set_user, &model, {host = host}, context.temp_allocator)
+	testing.expect_value(t, got, Status.IO)
+	testing.expect_value(t, reads.calls, 17)
+	testing.expect_value(t, reads.closed, 3) // input, lock and area
+	testing.expect_value(t, expect_bytes(t, file_path(home)), before)
+
+	reads = {plan = .Bearable}
+	config, survived := load_hooked(home, {host = host}, context.temp_allocator)
+	testing.expect_value(t, survived, Status.Ready)
+	testing.expect_value(t, config.routes[.Codex].user, "fake-a")
+	bearable := Writes{plan = .Bearable}
+	_, got, _ = update_hooked(home, set_user, &model, {data = &bearable, write = scripted_stage_write}, context.temp_allocator)
+	testing.expect_value(t, got, Status.Ready)
+	testing.expect_value(t, bearable.calls, 34)
 	testing.expect_value(t, expect_bytes(t, file_path(home)), "format=noko-models-1\nrevision=2\nroute=codex\nuser=fake-b\n")
 }
 

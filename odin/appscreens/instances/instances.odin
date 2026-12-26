@@ -115,8 +115,9 @@ Store :: struct {
 	profile: proc(user: rawptr, home: string, out: ^screenprofiles.Observed),
 	// The image, and the pin of the folder that holds it; both zero when absent.
 	place:   proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place, Stamp, instances.Root_Pin),
-	list:    proc(user: rawptr, home, profile: string, scope: instances.Scope, root: instances.Root_Pin, a: mem.Allocator) -> instances.Result,
-	show:    proc(user: rawptr, home: string, who: Who, a: mem.Allocator) -> instances.Result,
+	// One image under root: both scopes and, when wanted, one detail. The caller
+	// releases it with instances.view_release.
+	view:    proc(user: rawptr, home, profile: string, want: instances.View_Want, root: instances.Root_Pin, a: mem.Allocator) -> instances.View,
 	runs:    proc(user: rawptr, home: string, who: Who, detail: ^Detail, a: mem.Allocator) -> instances.Error,
 	remove:  proc(user: rawptr, home: string, who: Who, revision: u64, a: mem.Allocator) -> instances.Error,
 	stop:    proc(user: rawptr, home: string, who: Who, run: Run, a: mem.Allocator) -> Code,

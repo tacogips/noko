@@ -4,6 +4,7 @@ package workboard
 import "core:crypto/ed25519"
 import "core:mem"
 import "core:testing"
+import ta "../taskattempt"
 
 // Regression cases of the R5 hierarchy and prerequisite contract. They run the
 // production commands and reads only.
@@ -687,4 +688,142 @@ task_content_covers_the_whole_task :: proc(t: ^testing.T) {
 		changed[6].title = title[1:]
 		for &other in changed {testing.expect(t, task_content(&other) != base)}
 	}
+}
+
+@(private = "file")
+wire_name :: proc(c: u8, n: int) -> (out: ta.Text) {
+	out.n = u8(n)
+	for i in 0 ..< n {out.b[i] = c}
+	return
+}
+
+@(private = "file")
+put_u64 :: proc(out: ^[dynamic]u8, v: u64) {
+	for i in 0 ..< 8 {append(out, u8(v >> (8 * u64(i))))}
+}
+
+@(private = "file")
+put_text :: proc(out: ^[dynamic]u8, v: ta.Text) {
+	local := v
+	append(out, local.n)
+	append(out, ..local.b[:int(local.n)])
+}
+
+// The stored attempt layout, written here independently of the walker.
+@(private = "file")
+attempt_vector :: proc(out: ^[dynamic]u8, r: ta.Record) {
+	local := r
+	src := &local.source
+	put_text(out, src.topic)
+	for v in ([3]u64{src.task, src.revision, src.edit_version}) {put_u64(out, v)}
+	append(out, ..src.content[:])
+	put_u64(out, src.device)
+	put_u64(out, src.inode)
+	for v in ([3]ta.Text{src.handover, src.source_attempt, src.source_session}) {put_text(out, v)}
+	for v in ([3]u64{src.generation, src.fence, src.superseded}) {put_u64(out, v)}
+	for v in ([3]ta.Text{src.workflow, src.resume_step, src.outcome}) {put_text(out, v)}
+	append(out, u8(src.open_claim ? 1 : 0), u8(src.live_lease ? 1 : 0))
+	for list in ([3]^ta.List{&src.required, &src.deliverables, &src.prior}) {
+		append(out, list.n)
+		for i in 0 ..< int(list.n) {put_text(out, list.at[i])}
+	}
+	append(out, ..src.digest[:])
+	for v in ([5]ta.Text{local.attempt, local.session, local.decision, local.actor, local.host}) {put_text(out, v)}
+	for v in ([3]u64{local.hops, local.generation, local.fence}) {put_u64(out, v)}
+	append(out, u8(local.phase))
+	for v in ([3]u64{local.reserved_ms, local.authorized_ms, local.expiry_ms}) {put_u64(out, v)}
+	append(out, ..local.verifier[:])
+	append(out, ..local.receipt.verifier[:])
+	rc := &local.receipt
+	for v in ([4]u64{rc.old_fence, rc.expiry_ms, rc.successor, rc.revision}) {put_u64(out, v)}
+	append(out, rc.disposition)
+	append(out, ..rc.payload[:])
+	put_u64(out, rc.settled_ms)
+}
+
+// The digest of a new board whose only content is these attempt vectors.
+@(private = "file")
+attempt_board_digest :: proc(wires: [][]u8) -> u64 {
+	h: u64 = 0xcbf29ce484222325
+	byte_of :: proc(h: ^u64, b: u8) {h^ = (h^ ~ u64(b)) * 0x100000001b3}
+	word :: proc(h: ^u64, v: u64) {
+		for i in 0 ..< 8 {h^ = (h^ ~ ((v >> (8 * u64(i))) & 0xff)) * 0x100000001b3}
+	}
+	empty: State
+	// version and the three next identifiers
+	for v in ([4]u64{0, 1, 1, 1}) {word(&h, v)}
+	word(&h, 0) // externals
+	word(&h, 0) // unbound
+	for _ in 0 ..< len(empty.handover.nonce) {word(&h, 0)}
+	word(&h, 0) // log
+	word(&h, 0) // sessions
+	word(&h, u64(len(wires)))
+	for wire in wires {
+		word(&h, u64(len(wire)))
+		for b in wire {byte_of(&h, b)}
+	}
+	return h
+}
+
+// Every attempt field enters the board digest with temporary storage refused,
+// for a short record and for the longest one the limits allow.
+@(test)
+attempt_digest_covers_whole_records_without_temporary_storage :: proc(t: ^testing.T) {
+	short, full: ta.Record
+	short.source.topic = wire_name('t', 1)
+	short.attempt = wire_name('a', 1)
+	short.receipt.settled_ms = 3
+
+	src := &full.source
+	src.topic, src.handover = wire_name('a', ta.MAX_ID), wire_name('b', ta.MAX_ID)
+	src.source_attempt, src.source_session = wire_name('c', ta.MAX_ID), wire_name('d', ta.MAX_ID)
+	src.workflow, src.resume_step = wire_name('e', ta.MAX_ID), wire_name('f', ta.MAX_ID)
+	src.outcome = wire_name('g', ta.MAX_ID)
+	for list, i in ([3]^ta.List{&src.required, &src.deliverables, &src.prior}) {
+		list.n = ta.MAX_LIST
+		for j in 0 ..< ta.MAX_LIST {list.at[j] = wire_name(u8('h' + i), ta.MAX_ID)}
+	}
+	src.task, src.revision, src.edit_version, src.device, src.inode = 11, 12, 13, 14, 15
+	src.generation, src.fence, src.superseded = 16, 17, 18
+	src.open_claim, src.live_lease = true, true
+	src.content, src.digest = ta.Digest{0 = 1, 31 = 2}, ta.Digest{0 = 3, 31 = 4}
+	full.attempt, full.session = wire_name('k', ta.MAX_ID), wire_name('l', ta.MAX_ID)
+	full.decision, full.actor, full.host = wire_name('m', ta.MAX_ID), wire_name('n', ta.MAX_ID), wire_name('o', ta.MAX_ID)
+	full.hops, full.generation, full.fence = 19, 20, 21
+	full.phase = .Settled
+	full.reserved_ms, full.authorized_ms, full.expiry_ms = 22, 23, 24
+	full.verifier = ta.Digest{0 = 5, 31 = 6}
+	full.receipt = ta.Receipt{verifier = ta.Digest{0 = 7}, old_fence = 25, expiry_ms = 26, successor = 27, revision = 28, disposition = 1, payload = ta.Digest{31 = 8}, settled_ms = 29}
+
+	s := state_init()
+	defer state_release(&s)
+	if _, err := append(&s.attempts, short, full); !testing.expect(t, err == nil) {return}
+
+	first, second := make([dynamic]u8, 0, 8192), make([dynamic]u8, 0, 8192)
+	defer delete(first)
+	defer delete(second)
+	attempt_vector(&first, short)
+	attempt_vector(&second, full)
+	testing.expect_value(t, len(second), 4963)
+	want := attempt_board_digest({first[:], second[:]})
+
+	none := Denied{backing = context.allocator, fail_at = 1, sticky = true}
+	got: u64
+	{
+		context.temp_allocator = mem.Allocator{denied_proc, &none}
+		got = state_digest(&s)
+	}
+	testing.expect_value(t, got, want)
+	testing.expect(t, s.attempts[0] == short && s.attempts[1] == full)
+
+	// The last field of the longest record still counts.
+	s.attempts[1].receipt.settled_ms += 1
+	clear(&second)
+	attempt_vector(&second, s.attempts[1])
+	{
+		context.temp_allocator = mem.Allocator{denied_proc, &none}
+		got = state_digest(&s)
+	}
+	testing.expect(t, got != want)
+	testing.expect_value(t, got, attempt_board_digest({first[:], second[:]}))
 }

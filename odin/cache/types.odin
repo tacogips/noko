@@ -106,11 +106,23 @@ probe_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
 	return p.inner.procedure(p.inner.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
+// Points of admission at which a CACHE_FAULTS build lets a test act on the files.
+Admission_Step :: enum u8 {
+	Seed_Synced, // the seed stage is durable and about to be installed
+	Seed_Installed, // installed, so the stage name is free
+	Inspected, // the existing files passed inspection, nothing changed yet
+	Writable_Open, // about to open the database read-write
+}
+
 // Root is borrowed and chosen by the trusted host.
 Store :: struct {
-	root:  string,
-	fault: Fault,
-	probe: ^Probe,
+	root:      string,
+	fault:     Fault,
+	probe:     ^Probe,
+	// Only CACHE_FAULTS builds call this. name is the stage or database leaf,
+	// borrowed for the call. The caller keeps step_data until the operation returns.
+	on_step:   proc(data: rawptr, at: Admission_Step, name: string),
+	step_data: rawptr,
 }
 
 // payload is one JSON document.

@@ -463,6 +463,8 @@ routine_release_fault :: proc() -> string {
 		case "fail-finish": return "fail-finish"
 		case "fail-close": return "fail-close"
 		case "stuck-close": return "stuck-close"
+		case "fail-cleanup": return "fail-cleanup"
+		case "fail-roots": return "fail-roots"
 		}
 	}
 	return ""
@@ -477,10 +479,11 @@ routine_release_trace :: proc(fault, what: string) {
 }
 
 // Release the selection, the owner and the roots, each once. The selection is
-// consumed whatever finish answers. An owner that stays open after
-// ROUTINE_CLOSE_ATTEMPTS keeps both roots in a, so a later call can try again;
-// every command here handles one operation, and its exit releases them. False
-// means that some release failed.
+// consumed whatever finish answers. Only an owner that stays retained is tried
+// again; a failed descriptor release has consumed it. An owner still retained
+// after ROUTINE_CLOSE_ATTEMPTS keeps both roots in a, so a later call can try
+// again; every command here handles one operation, and its exit releases them.
+// False means that some release failed.
 routine_admission_close :: proc(a: ^Routine_Admission) -> (released: bool) {
 	fault := routine_release_fault()
 	released = true
@@ -492,18 +495,22 @@ routine_admission_close :: proc(a: ^Routine_Admission) -> (released: bool) {
 	if a.has_owner {
 		for attempt in 0 ..< ROUTINE_CLOSE_ATTEMPTS {
 			routine_release_trace(fault, "owner")
-			refused := fault == "stuck-close" || (fault == "fail-close" && attempt == 0)
-			if !refused && catalog.close(&a.owner) == .None {
+			state := catalog.Close_State.Retained
+			if fault != "stuck-close" && !(fault == "fail-close" && attempt == 0) {
+				state, _ = catalog.close_checked(&a.owner)
+			}
+			if fault == "fail-cleanup" && state == .Closed { state = .Cleanup_Failed }
+			if state != .Closed { released = false }
+			if state != .Retained {
 				a.has_owner = false
 				break
 			}
-			released = false
 		}
 		if a.has_owner { return false }
 	}
 	if a.has_root {
 		routine_release_trace(fault, "roots")
-		catalog_close_root(a.root)
+		if !catalog_close_root_checked(a.root) || fault == "fail-roots" { released = false }
 	}
 	a^ = {}
 	return

@@ -149,6 +149,12 @@ scratch_ints :: proc(s: ^State, n: int) -> ([]i32, bool) {
 	return buf, err == .None
 }
 
+// Longest output of ta.wire_record: 12 identifiers and three full lists, each
+// identifier a length byte and its bytes, three list counts, five digests,
+// nineteen u64 fields and four single bytes.
+@(private)
+ATTEMPT_WIRE_MAX :: (12 + 3 * ta.MAX_LIST) * (1 + ta.MAX_ID) + 3 + 5 * size_of(ta.Digest) + 19 * size_of(u64) + 4
+
 // Deterministic digest over every logical field, for state-preservation checks.
 state_digest :: proc(s: ^State) -> u64 {
 	h: u64 = 0xcbf29ce484222325
@@ -225,12 +231,16 @@ state_digest :: proc(s: ^State) -> u64 {
 	}
 	mix(&h, u64(len(s.attempts)))
 	if len(s.attempts) > 0 {
-		w := ta.Wire{writing = true, out = make([dynamic]u8, 0, 8192, context.temp_allocator)}
-		defer delete(w.out)
+		// One record at a time in local storage, so no allocation can shorten the
+		// digest. The spare byte fills only if the walker outgrows its ceiling.
+		// lifetime: w.out views storage, never grows and is never freed.
+		storage: [ATTEMPT_WIRE_MAX + 1]u8 = ---
+		w := ta.Wire{writing = true, out = mem.buffer_from_slice(storage[:])}
 		for &rec in s.attempts {
 			clear(&w.out)
 			copy_of := rec
 			ta.wire_record(&w, &copy_of)
+			assert(len(w.out) <= ATTEMPT_WIRE_MAX, "attempt record exceeds its wire ceiling")
 			mixs(&h, string(w.out[:]))
 		}
 	}

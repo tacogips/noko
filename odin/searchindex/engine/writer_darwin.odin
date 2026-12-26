@@ -10,9 +10,10 @@ import "core:slice"
 import "core:sys/posix"
 import hako "../../../vendor/hako/search"
 import policy "../policy"
+import darwinfs "../../darwinfs"
 
 HEAD_NAME :: "head"
-HEAD_TMP :: "head.tmp"
+HEAD_TMP :: "head.tmp" // the first stage name of a new head
 MANIFEST_NAME :: "manifest"
 WRITER_LOCK :: "writer.lock"
 SWEEP_NAME :: "sweep" // the saved position of the older sweep
@@ -220,24 +221,62 @@ find_key :: proc(inv: []Inv, key: string) -> (at: int, found: bool) {
 }
 
 @(private)
+MAX_HEAD_BYTES :: 4096
+
+@(private)
 Head_Read :: struct {
-	exists: bool,
+	exists: bool, // a private file holds the head name, readable or not
+	meta:   Meta, // the identity of the opened file
 	file:   Head_File,
-	sum:    [32]u8, // digest of the head bytes, zero when absent
+	sum:    [32]u8, // digest of the head bytes, zero when none were read
 }
 
 @(private)
-read_head :: proc(dir: Dir, allocator: mem.Allocator) -> (h: Head_Read, f: Failure) {
-	data, rf := read_small(dir.fd, HEAD_NAME, 4096, allocator)
-	if rf == .Missing {return {}, .None}
-	if rf != .None {return {}, rf}
-	defer delete(data, allocator)
-	h.exists = true
+read_head :: proc(dir: Dir) -> (h: Head_Read, f: Failure) {
+	n: Name
+	fd, m, of := open_private(dir.fd, cname(&n, HEAD_NAME))
+	if of == .Missing {return {}, .None}
+	if of != .None {return {}, of}
+	defer posix.close(posix.FD(fd))
+	h.exists, h.meta = true, m
+	if m.size > MAX_HEAD_BYTES {return h, .Too_Large}
+	if m.size == 0 {return h, .Corrupt}
+	buf: [MAX_HEAD_BYTES]u8
+	data := buf[:m.size]
+	if !read_exact(fd, data) {return h, .Corrupt}
 	h.sum = digest(data)
 	file, ok := head_decode(data)
 	if !ok {return h, .Corrupt}
 	h.file = file
 	return h, .None
+}
+
+// Whether the head name still is what `seen` observed: the same file with the
+// same bytes, or still nothing. A directory in its place is .Engine, as the
+// rename onto it would be.
+@(private)
+head_unchanged :: proc(dir: Dir, seen: Head_Read) -> Failure {
+	n: Name
+	m, found, ok := named_meta(dir.fd, cname(&n, HEAD_NAME))
+	if ok && found && m.mode & FILE_TYPE_MASK == DIRECTORY_FILE {return .Engine}
+	again, f := read_head(dir)
+	if f != .None && f != .Corrupt {return .Stale}
+	if again.exists != seen.exists || again.meta != seen.meta || again.sum != seen.sum {return .Stale}
+	return .None
+}
+
+// Install the staged head. A first head never replaces a file that arrived
+// meanwhile. The check and the rename are not one step: the writer and
+// publication locks keep cooperating writers out between them.
+@(private)
+install_head :: proc(dir: Dir, stage: cstring, seen: Head_Read) -> Failure {
+	n: Name
+	to := cname(&n, HEAD_NAME)
+	if seen.exists {
+		return posix.renameat(posix.FD(dir.fd), stage, posix.FD(dir.fd), to) == .OK ? Failure.None : Failure.Engine
+	}
+	if darwinfs.rename_exclusive(dir.fd, stage, dir.fd, to) {return .None}
+	return si_errno()^ == EEXIST ? Failure.Stale : Failure.Engine
 }
 
 // The manifest under a generation directory, bound to the head's digest and
@@ -310,7 +349,8 @@ retire_old :: proc(dir: Dir, head_gen, previous: u64, hooks: ^Hooks) {
 	c, seen := load_cursor(dir)
 	if c.next >= c.upper || c.upper > head_gen {c = {1, floor}}
 	budget := SWEEP_BUDGET
-	if hooks != nil && hooks.sweep_budget > 0 {budget = hooks.sweep_budget}
+	// A hook only lowers the ceiling.
+	if hooks != nil && hooks.sweep_budget > 0 {budget = min(hooks.sweep_budget, SWEEP_BUDGET)}
 	for probes := 0; probes < budget && c.next < c.upper; probes += 1 {
 		if hooks != nil && hooks.swept != nil {hooks.swept(hooks.data, c.next)}
 		retire_one(dir, c.next, head_gen)
@@ -349,7 +389,7 @@ write_generation :: proc(dir: Dir, t: ^Target, hooks: ^Hooks, do_sync: bool, all
 	if f = lock_ok(lfd, LOCK_EX); f != .None {return {}, f}
 
 	// The base is read under the writer lock. Rebuild survives an unreadable base.
-	head, hf := read_head(dir, allocator)
+	head, hf := read_head(dir)
 	if hf != .None && do_sync {return {}, hf}
 	if hf != .None && hf != .Corrupt {return {}, hf}
 	base: Manifest
@@ -415,7 +455,7 @@ write_generation :: proc(dir: Dir, t: ^Target, hooks: ^Hooks, do_sync: bool, all
 		if bf != .None {return {}, bf}
 		defer posix.close(posix.FD(base_fd))
 		for mode in Mode {
-			if cf := copy_file(base_fd, gen_fd, db_name(mode)); cf != .None {return {}, cf}
+			if cf := copy_file(base_fd, gen_fd, db_name(mode), hooks); cf != .None {return {}, cf}
 		}
 	}
 	upserted, removed := 0, 0
@@ -453,7 +493,7 @@ write_generation :: proc(dir: Dir, t: ^Target, hooks: ^Hooks, do_sync: bool, all
 	bytes, mok := manifest_encode(&m, allocator)
 	if !mok {return {}, .Allocation}
 	defer delete(bytes, allocator)
-	if cf := create_file(gen_fd, MANIFEST_NAME, bytes); cf != .None {return {}, cf}
+	if cf := create_file(gen_fd, MANIFEST_NAME, bytes, hooks); cf != .None {return {}, cf}
 	if !flush(gen_fd) || !flush(dir.fd) {return {}, .Engine}
 	mdigest := digest(bytes)
 
@@ -461,7 +501,7 @@ write_generation :: proc(dir: Dir, t: ^Target, hooks: ^Hooks, do_sync: bool, all
 	if f = lock_ok(dir.fd, LOCK_EX); f != .None {return {}, f}
 	locked := true
 	defer if locked {si_flock(dir.fd, LOCK_UN)}
-	now, nf := read_head(dir, allocator)
+	now, nf := read_head(dir)
 	sources_same := hooks == nil || hooks.recheck == nil || hooks.recheck(hooks.data)
 	check := policy.Publish_Check {
 		literal_done = true,
@@ -472,7 +512,9 @@ write_generation :: proc(dir: Dir, t: ^Target, hooks: ^Hooks, do_sync: bool, all
 		base_same    = nf == .None || (nf == .Corrupt && hf == .Corrupt),
 		cancelled    = is_cancelled(hooks),
 	}
-	if check.base_same {check.base_same = now.exists == head.exists && now.sum == head.sum}
+	// The same file, not only the same bytes: a copy put there during the build
+	// is another writer's.
+	if check.base_same {check.base_same = now.exists == head.exists && now.meta == head.meta && now.sum == head.sum}
 	verdict := policy.publish_verdict(check)
 	next := policy.next_head(base_head, gen, t.vector, verdict)
 	if verdict != .Publish || !next.exists || next.generation != gen {
@@ -485,16 +527,27 @@ write_generation :: proc(dir: Dir, t: ^Target, hooks: ^Hooks, do_sync: bool, all
 	hbytes, hok := head_encode(Head_File{generation = gen, manifest = mdigest}, allocator)
 	if !hok {return {}, .Allocation}
 	defer delete(hbytes, allocator)
-	unlink_file(dir.fd, HEAD_TMP)
-	if cf := create_file(dir.fd, HEAD_TMP, hbytes); cf != .None {return {}, cf}
+	// The head is staged in a new file: whatever already holds a stage name is
+	// kept. The generation id is new at every attempt, so stages left by
+	// crashes never fill the names.
+	stage_name: Name
+	stage, staged, sf := stage_file(dir.fd, HEAD_TMP, gen, hbytes, &stage_name, hooks)
+	if sf != .None {return {}, sf}
 	if hooked(hooks, .Before_Rename) {
 		crashed = true
 		return {}, .Interrupted
 	}
-	tmp, headn: Name
-	if posix.renameat(posix.FD(dir.fd), cname(&tmp, HEAD_TMP), posix.FD(dir.fd), cname(&headn, HEAD_NAME)) != .OK {
-		unlink_file(dir.fd, HEAD_TMP)
-		return {}, .Engine
+	// A substitute at the stage name is neither published nor removed.
+	if !stage_unchanged(dir.fd, stage, staged) {return {}, .Inaccessible}
+	// The head may only name the directory that was filled and verified, and
+	// only replace what the base check observed.
+	refused := Failure.None
+	if !gen_bound(dir, gen, gen_fd) {refused = .Inaccessible}
+	if refused == .None {refused = head_unchanged(dir, now)}
+	if refused == .None {refused = install_head(dir, stage, now)}
+	if refused != .None {
+		discard_stage(dir.fd, stage, staged)
+		return {}, refused
 	}
 	// The rename is the visibility point. From here a failure is uncertain.
 	crashed = true

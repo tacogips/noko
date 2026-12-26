@@ -532,6 +532,28 @@ def cli_cases(binary, mode, work, require, summary, driver):
         expect("overflowing retry adopted nothing", f.files(), ["gf-intent"])
         expect("overflowing retry ref", f.ref(), f.p)
 
+        # A retry whose directory has no room for its marker adopts nothing and
+        # prepares nothing; with one free entry it adopts and its guards read the
+        # marker back at exactly the limit. Both scans share the limit. Tip P
+        # retries after a cut at the intent, tip C after a cut at the update.
+        for cut, ref_then in (("intent", "p"), ("cas", "c")):
+            f = Fix()
+            expect(f"full {cut} cut", noko(f.args(), extra_env={"GF_CRASH_POINT": cut}, bin_path=driver).returncode, 42)
+            f.wait_unlocked()
+            tip = f.p if ref_then == "p" else f.c
+            listed = sorted(p.name for p in f.host.iterdir())
+            entries = len(listed) + 2  # the scan also returns "." and ".."
+            for limit in (entries - 1, entries):
+                r = noko(f.args(), extra_env={"GF_VISIT_LIMIT": str(limit), "GF_CRASH_POINT": "prepared"}, bin_path=driver)
+                expect(f"full {cut} limit {limit}", (r.returncode, r.stdout, r.stderr),
+                       (1, b"", b"noko workflow git-finalize: error: claim\n"))
+                expect(f"full {cut} limit {limit} inventory", sorted(p.name for p in f.host.iterdir()), listed)
+                expect(f"full {cut} limit {limit} ref", f.ref(), tip)
+            r = noko(f.args(), extra_env={"GF_VISIT_LIMIT": str(entries + 1)}, bin_path=driver)
+            expect(f"one free slot after {cut}", (r.returncode, r.stdout, r.stderr), (0, f.done_line().encode(), b""))
+            expect(f"one free slot after {cut} ref", f.ref(), f.c)
+            expect(f"one free slot after {cut} records", f.files(), ["gf-a-0000000000000002", "gf-done", "gf-intent"])
+
         # A marker is a record, not a name. Bad history adopts nothing.
         def markers(fx, rows):
             for epoch, content in rows:

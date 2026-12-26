@@ -94,7 +94,8 @@ never creates the folder.
   the same path numbers its own. The screen therefore sends the stop key of the
   publication (`Data.stop`): a number issued once, for one folder (device and
   inode), profile, scope, identity, session and run revision. The request also
-  carries the row revision of the run. List, Show, history, Remove and Stop are
+  carries the row revision of the run. The view, the history read before a
+  removal, Remove and Stop are
   pinned to the published folder and refuse another one or a zero pin.
 * **S6 An instance with an active run is not removed from the app.** The check and
   the removal are two transactions; a run that starts between them continues, as
@@ -378,8 +379,7 @@ Store :: struct {
 	user:    rawptr,
 	profile: proc(user: rawptr, home: string, out: ^screenprofiles.Observed),
 	place:   proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place, Stamp, instances.Root_Pin),
-	list:    proc(user: rawptr, home, profile: string, scope: instances.Scope, root: instances.Root_Pin, a: mem.Allocator) -> instances.Result,
-	show:    proc(user: rawptr, home: string, who: Who, a: mem.Allocator) -> instances.Result,
+	view:    proc(user: rawptr, home, profile: string, want: instances.View_Want, root: instances.Root_Pin, a: mem.Allocator) -> instances.View,
 	runs:    proc(user: rawptr, home: string, who: Who, detail: ^Detail, a: mem.Allocator) -> instances.Error,
 	remove:  proc(user: rawptr, home: string, who: Who, revision: u64, a: mem.Allocator) -> instances.Error,
 	stop:    proc(user: rawptr, home: string, who: Who, run: Run, a: mem.Allocator) -> Code,
@@ -399,7 +399,7 @@ this screen. `hub_set_visible(true)` makes the section due at once.
 [dynamic]Row` and `next: [dynamic]Row`, `profile`, `folder`, `stamp: u64`,
 `image: Stamp`, `valid: bool`, `want: {set, scope, identity}`, `detail`,
 `detail_done: bool`, and a scratch `virtual.Arena` for the stop path. No pointer
-into a `Result` is kept.
+into a `View` or a `Result` is kept.
 
 **`reader_read`**
 
@@ -410,21 +410,25 @@ into a `Result` is kept.
    so a change during the read is seen next time.
 3. If `valid`, not `full`, the same profile, folder, image stamp and folder pin,
    and `detail_done`: Unchanged. (`read_always` skips this test.)
-4. If anything but the selection changed: Absent gives no rows. Otherwise `list`
-   for `.User`, look at `stop`, `list` for `.Project`, look at `stop`. Copy each
-   item into `next` and release each `Result` at once, on every path.
-   `stop` set: `valid = false`, Unchanged. More than `MAX_ROWS` together:
-   problem "There are too many instances."
+4. Ready: one `view` of both scopes and, when `want` is set, its instance, all
+   from one image under the folder pin (Absent: no rows, no call). Then look at
+   `stop` (set: `valid = false`, Unchanged). More than `MAX_ROWS`: problem "There
+   are too many instances." A view of another profile, or a found instance that
+   is not the wanted one, is "The instances changed while they were read." The
+   rows are staged in `next` in the view's order, user then project, and the view
+   is released once on every path. When only the selection changed, `next` must
+   equal the kept rows: new detail is never put beside rows it does not match.
 5. If the rows, the profile or the folder pin differ from the kept ones, or
    nothing was published yet, `stamp += 1` and swap. Equal rows of another folder
    are other rows.
-6. Detail: `want` not set, or not in `rows`: empty. Otherwise `show` for the names
-   and `runs` for the history. `Not_Found` gives an empty detail. Another error is
-   the problem of the read. If anything was listed or shown, `store.place`
-   again: another place, stamp or folder pin means nothing that was read is kept or
-   published, `valid` stays false and the read is Failed with "The instances
-   changed while they were read." A replacement that no stamp shows is not
-   detected.
+6. Detail: the view's `found` and `selected` must agree with the place of `want`
+   in the rows. Not found: empty. Found: the environment names, the default and
+   node key names, and the newest `MAX_RUNS` of the runs that are not retired,
+   newest first, with their full count. No second store call. If anything was
+   read, `store.place` again: another place, stamp or folder pin means nothing
+   that was read is kept or published, `valid` stays false and the read is Failed
+   with "The instances changed while they were read." A replacement that no stamp
+   shows publishes one whole image or is refused by step 4.
 7. Draft a `Data`, copy rows and detail into the draft's arena, set `valid` and
    `detail_done`, Published. When nothing differs from the last publication,
    Unchanged. A failed allocation: `valid = false`, "Not enough memory.", Failed.
@@ -458,14 +462,15 @@ again after the period.
   A refusal is "The instances folder cannot be used: …" as in 6.2. Then `lstat`
   `home + FOLDER`: `ENOENT` is Absent, a link or no folder is Refused. `lstat`
   `…/instances.img`: missing gives a zero stamp and Ready.
-* `list`: `instances.execute({root, profile, scope}, {verb = .List, all = true}, a)`.
-  `show` and `remove` likewise with `.Show` and `.Remove` (`expected = revision`).
+* `view`: `instances.read_view(root, profile, want, &held, a)` with `held` a copy
+  of the pin; a zero pin is `.Unsafe`. Released with `instances.view_release`.
+  `remove` is `instances.execute` with `.Remove` (`expected = revision`).
   Errors as problems: `.Unsafe` "The instances folder changed or is not safe to
   use." (the store does not say whether the folder was replaced under the pin or
   is unsafe, so no cause is named), `.Corrupt` and `.Unsupported` "The instance
   store cannot be read by this version.", `.Busy` "The instance store is in use
   by another command.", others "The instances cannot be read."
-* `runs`: `execution_transact(target, identity, false, nil, &call, visit_runs, a)`.
+* `runs` (only before a removal): `execution_transact(target, identity, false, nil, &call, visit_runs, a)`.
   The visitor copies the newest runs that are not retired out of `p.history`
   (`#reverse for`), counts them and returns no change. It leaves names alone.
   `execution_transact` returns `.None` for an identity that does not exist or was
@@ -827,10 +832,12 @@ its `realpath`, because `localconfig` and `instances` refuse linked spellings.
 **`instances_screen`, 15 tests**
 
 1. `lists_both_scopes`: two user and one project instance; order, columns, stamp 1.
-2. `image_read_on_change`: 10 reads give 2 `list` calls; a new image stamp 4.
-   `read_across_images_is_refused`: the image replaced between the two scopes,
-   and between `show` and `runs`, gives no publication and no new stamp; the
-   next read is coherent and an idle read reads nothing.
+2. `image_read_on_change`: 10 reads give 1 `view` call; a new image stamp 2.
+   `read_across_images_is_refused`: an image or folder replaced while the view is
+   read gives no publication and no new stamp; so do a view of another profile,
+   row or index. An image that is there only while one view reads it, with equal
+   probes, gives a publication of one image whole or, with kept rows that differ,
+   none. The next read is coherent and an idle read reads nothing.
 3. `absent_and_refused`: Absent publishes no rows; Refused fails with the text and
    the next good read publishes.
 4. `profile_change_reloads`: the other profile's rows, a new stamp.
@@ -855,13 +862,13 @@ its `realpath`, because `localconfig` and `instances` refuse linked spellings.
     nothing is queued and the prompt is closed.
 13. `visible_rows_only`: 1380 x 840 with 4096 rows: exactly 13 row targets
     (544 / 44 = 12.4), and the same commands and labels as with 100 rows.
-14. `allocation_failures`: `reader_open`, `reader_read` and a Show with an
+14. `allocation_failures`: `reader_open`, `reader_read` and a Show (with a run, so every view allocation) with an
     allocator that fails at each allocation in turn: no leak, and the next read
     with memory publishes.
 15. `remove_needs_runs`: the fake's `runs` returns an error and leaves the detail
     empty: `.Busy` gives Busy, `.Not_Found` Stale, and `.IO`, `.Resource`, `.Unsafe`
     and `.Corrupt` Failed. Each time 0 `remove` calls, and the next read that is
-    not `full` calls `list` again. With `.None` and no run there is 1 `remove` call.
+    not `full` calls `view` again. With `.None` and no run there is 1 `remove` call.
 
 **`settings_screen`, 14 tests**: `profiles_read`; `absent_profiles`;
 `busy_keeps_profiles`; `refused_keeps_workers`; `unchanged_not_published` (10

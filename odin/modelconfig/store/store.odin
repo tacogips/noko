@@ -99,6 +99,7 @@ Host :: struct {
 	close:    proc(data: rawptr, fd: i32, handle: Handle) -> bool,
 	acl:      proc(data: rawptr, fd: i32, handle: Handle) -> (acl: rawptr, err: i32),
 	acl_free: proc(data: rawptr, acl: rawptr),
+	read:     proc(data: rawptr, fd: i32, bytes: []u8) -> (n: int, err: i32),
 }
 
 // One close. It is never retried: the descriptor is gone either way.
@@ -114,6 +115,9 @@ ENOENT :: 2
 ENOTDIR :: 20
 @(private)
 EINTR :: 4
+// Interrupted reads or writes accepted in a row. Progress starts the count anew.
+@(private)
+TRANSFER_RETRIES :: 16
 @(private)
 LOCK_EX_NB :: 2 | 4
 @(private)
@@ -250,20 +254,31 @@ read_opened :: proc(dir, fd: i32, a: mem.Allocator, host: Host) -> (config: mc.C
 	if err != nil {
 		return {}, .Memory, false
 	}
-	got := 0
+	got, interruptions := 0, 0
 	for got < len(data) {
-		left := len(data) - got
-		n := posix.read(posix.FD(fd), raw_data(data[got:]), uint(left))
+		rest := data[got:]
+		n: int
+		failed: i32
+		if host.read != nil {
+			n, failed = host.read(host.data, fd, rest)
+		} else {
+			n = int(posix.read(posix.FD(fd), raw_data(rest), uint(len(rest))))
+			if n < 0 {
+				failed = c_errno()^
+			}
+		}
 		if n == 0 {
 			break
 		}
-		if n < 0 {
-			if c_errno()^ == EINTR {
-				continue
-			}
+		if n < 0 && failed == EINTR && interruptions < TRANSFER_RETRIES {
+			interruptions += 1
+			continue
+		}
+		if n < 0 || n > len(rest) {
 			return {}, .IO, false
 		}
-		got += int(n)
+		got += n
+		interruptions = 0
 	}
 	if got != int(st.st_size) {
 		return {}, .IO, false
@@ -418,11 +433,12 @@ take_lock :: proc(dir: i32, hook := Update_Hook{}) -> (i32, Status) {
 	return -1, .Busy
 }
 
-// Short positive transfers continue and an interrupted write is repeated. A
-// write that makes no progress fails: the lock is held here.
+// Short positive transfers continue and an interrupted write is repeated, at
+// most TRANSFER_RETRIES times in a row. A write that makes no progress fails:
+// the lock is held here.
 @(private)
 write_all :: proc(fd: i32, data: []u8, hook := Update_Hook{}) -> bool {
-	done := 0
+	done, interruptions := 0, 0
 	for done < len(data) {
 		rest := data[done:]
 		n: int
@@ -435,13 +451,15 @@ write_all :: proc(fd: i32, data: []u8, hook := Update_Hook{}) -> bool {
 				err = c_errno()^
 			}
 		}
-		if n < 0 && err == EINTR {
+		if n < 0 && err == EINTR && interruptions < TRANSFER_RETRIES {
+			interruptions += 1
 			continue
 		}
 		if n <= 0 || n > len(rest) {
 			return false
 		}
 		done += n
+		interruptions = 0
 	}
 	return true
 }

@@ -32,7 +32,7 @@ from scratch import active_run
 
 WORK = Path(tempfile.mkdtemp(prefix="model-check-", dir=active_run() or (ROOT / ".raven").resolve(strict=True)))
 ENV = {"PATH": "/usr/bin:/bin"}
-BASE, ALT = "opus-5.5", "opus-5.5-medium"
+BASE, ALT = "fixture-switch", "fixture-switch-alt"
 
 failures = []
 checked = 0

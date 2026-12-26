@@ -74,9 +74,18 @@ progress_needs_a_grant_and_rejects_unsupported_combinations :: proc(t: ^testing.
 	_, kind := parse_request("run", a)
 	testing.expect_value(t, kind, Parse_Kind.Usage)
 
+	// Without the progress pair the same model pair parses, so the refusal
+	// below comes from the combination alone.
+	switching: [32]string
+	s := argv(&switching, {"--store", "/tmp/store-p", "--run-id", "5"}, GRANT,
+		{"--model", "fixture-switch", "--allow-model", "fixture-switch-alt"}, {"/tmp/flow.json"})
+	req, switch_kind := parse_request("run", s)
+	testing.expect_value(t, switch_kind, Parse_Kind.Ok)
+	testing.expect_value(t, req.allow_model, "fixture-switch-alt")
+
 	buf2: [32]string
 	b := argv(&buf2, {"--store", "/tmp/store-p", "--run-id", "5"}, {"--stall-seconds", "5", "--max-replacements", "1"},
-		GRANT, {"--model", "opus-5.5", "--allow-model", "opus-5.5-medium"}, {"/tmp/flow.json"})
+		GRANT, {"--model", "fixture-switch", "--allow-model", "fixture-switch-alt"}, {"/tmp/flow.json"})
 	_, kind = parse_request("run", b)
 	testing.expect_value(t, kind, Parse_Kind.Usage)
 

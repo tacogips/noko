@@ -47,6 +47,10 @@ TEMP_ATTEMPTS :: 8
 LOCK_LIMIT :: 10 * time.Second
 @(private)
 LOCK_PAUSE_MAX :: 50 * time.Millisecond
+// Interrupted reads or writes accepted in a row. Progress starts the count anew.
+// The guard deadline does not cover them.
+@(private)
+TRANSFER_RETRIES :: 16
 // Fresh opens of one admission while other writers replace the file.
 @(private)
 ADMIT_ATTEMPTS :: 4
@@ -190,23 +194,33 @@ open_parent :: proc(path: string, create: bool, allocator: mem.Allocator) -> (fd
 }
 
 @(private)
-read_bounded :: proc(fd: i32, limit: int, allocator: mem.Allocator) -> (data: []u8, ok: bool) {
+read_bounded :: proc(fd: i32, limit: int, allocator: mem.Allocator, hook := Write_Hook{}) -> (data: []u8, ok: bool) {
 	out := make([dynamic]u8, allocator)
+	complete := false
+	defer if !complete {delete(out)}
 	chunk: [16 * 1024]u8
+	interruptions := 0
 	for len(out) <= limit {
-		n := posix.read(posix.FD(fd), raw_data(chunk[:]), len(chunk))
-		if n < 0 {
-			if ct_errno()^ == EINTR {continue}
-			return nil, false
+		n: int
+		err: i32
+		if hook.read != nil {
+			n, err = hook.read(hook.data, fd, chunk[:])
+		} else {
+			n = int(posix.read(posix.FD(fd), raw_data(chunk[:]), len(chunk)))
+			if n < 0 {err = ct_errno()^}
 		}
+		if n < 0 && err == EINTR && interruptions < TRANSFER_RETRIES {
+			interruptions += 1
+			continue
+		}
+		if n < 0 || n > len(chunk) {return nil, false}
 		if n == 0 {break}
+		interruptions = 0
 		// A short append would leave a prefix that can parse as a whole file.
 		added, append_err := append(&out, ..chunk[:n])
-		if append_err != nil || added != n {
-			delete(out)
-			return nil, false
-		}
+		if append_err != nil || added != n {return nil, false}
 	}
+	complete = true
 	return out[:], true
 }
 
@@ -316,7 +330,7 @@ admit_leaf :: proc(dir: i32, leaf: cstring, home: string, hook: Write_Hook, allo
 		fd := i32(posix.openat(posix.FD(dir), leaf, {.NOFOLLOW, .NONBLOCK, .CLOEXEC}))
 		if fd < 0 {return refused_admission(.Unreadable, "configuration file cannot be opened")}
 		reach(hook, .Opened)
-		admission, replaced := admit_opened(dir, leaf, fd, home, allocator)
+		admission, replaced := admit_opened(dir, leaf, fd, home, hook, allocator)
 		close_fd(fd)
 		if !replaced {return admission}
 	}
@@ -325,7 +339,7 @@ admit_leaf :: proc(dir: i32, leaf: cstring, home: string, hook: Write_Hook, allo
 
 // Inspect and read the opened file. replaced asks for a fresh open.
 @(private)
-admit_opened :: proc(dir: i32, leaf: cstring, fd: i32, home: string, allocator: mem.Allocator) -> (admission: Admission, replaced: bool) {
+admit_opened :: proc(dir: i32, leaf: cstring, fd: i32, home: string, hook: Write_Hook, allocator: mem.Allocator) -> (admission: Admission, replaced: bool) {
 	refuse := refused_admission
 	s: posix.stat_t
 	if posix.fstat(posix.FD(fd), &s) != .OK {return refuse(.Unreadable, "configuration file cannot be inspected"), false}
@@ -349,7 +363,7 @@ admit_opened :: proc(dir: i32, leaf: cstring, fd: i32, home: string, allocator: 
 		return refuse(.Insecure_Permissions, "configuration must be owned by the current user with mode 0600"), false
 	}
 	if m.size > MAX_CONFIG_BYTES {return refuse(.Unreadable, "configuration file is larger than 1 MiB"), false}
-	data, rok := read_bounded(fd, MAX_CONFIG_BYTES, allocator)
+	data, rok := read_bounded(fd, MAX_CONFIG_BYTES, allocator, hook)
 	if !rok || len(data) > MAX_CONFIG_BYTES {return refuse(.Unreadable, "configuration file cannot be read within 1 MiB"), false}
 	text := string(data)
 	if !utf8.valid_string(text) {return refuse(.Invalid_Utf8, "configuration file is not valid UTF-8"), false}
@@ -359,17 +373,25 @@ admit_opened :: proc(dir: i32, leaf: cstring, fd: i32, home: string, allocator: 
 }
 
 @(private)
-write_all_fd :: proc(fd: i32, data: []u8) -> bool {
-	done := 0
+write_all_fd :: proc(fd: i32, data: []u8, hook := Write_Hook{}) -> bool {
+	done, interruptions := 0, 0
 	for done < len(data) {
-		remaining := len(data) - done
-		n := posix.write(posix.FD(fd), raw_data(data[done:]), uint(remaining))
-		if n < 0 {
-			if ct_errno()^ == EINTR {continue}
-			return false
+		rest := data[done:]
+		n: int
+		err: i32
+		if hook.write != nil {
+			n, err = hook.write(hook.data, fd, rest)
+		} else {
+			n = int(posix.write(posix.FD(fd), raw_data(rest), uint(len(rest))))
+			if n < 0 {err = ct_errno()^}
 		}
-		if n == 0 {return false}
-		done += int(n)
+		if n < 0 && err == EINTR && interruptions < TRANSFER_RETRIES {
+			interruptions += 1
+			continue
+		}
+		if n <= 0 || n > len(rest) {return false}
+		done += n
+		interruptions = 0
 	}
 	return true
 }
@@ -515,7 +537,7 @@ publish_guarded :: proc(dir: i32, leaf: cstring, content: string, force: bool, h
 	if !identified {return .Io}
 	reach(hook, .Staged)
 	if posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o600)) != .OK {return .Io}
-	if !write_all_fd(fd, transmute([]u8)content) || !sync_handle(hook, fd, .Stage) {return .Io}
+	if !write_all_fd(fd, transmute([]u8)content, hook) || !sync_handle(hook, fd, .Stage) {return .Io}
 	// A close that reports an error may have lost bytes, so it stops the rename.
 	open = false
 	if !close_handle(hook, fd, .Stage) {return .Io}
@@ -565,6 +587,8 @@ Write_Hook :: struct {
 	pause:   proc(data: rawptr, duration: time.Duration),
 	sync:    proc(data: rawptr, fd: i32, handle: Write_Handle) -> bool,
 	close:   proc(data: rawptr, fd: i32, handle: Write_Handle) -> bool,
+	read:    proc(data: rawptr, fd: i32, bytes: []u8) -> (n: int, err: i32),
+	write:   proc(data: rawptr, fd: i32, bytes: []u8) -> (n: int, err: i32),
 }
 
 @(private)

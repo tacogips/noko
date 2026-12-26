@@ -7,6 +7,18 @@
 (function () {
   const note = text => printErr('EVENT ' + text);
   const nil = {isNil: () => true};
+  // world.trap_units: the first unit looked at in a longer string is noted and
+  // throws, so that a scan of a text already known to be too large is seen.
+  if (world.trap_units !== undefined) {
+    const unitAt = String.prototype.charCodeAt;
+    String.prototype.charCodeAt = function (i) {
+      if (this.length > world.trap_units) {
+        note('scan ' + this.length);
+        throw new Error('scan of an oversized string');
+      }
+      return unitAt.call(this, i);
+    };
+  }
   const seconds = value => ({timeIntervalSince1970: value});
   // Keys are sorted and the line is ASCII, so the cases can compare it whole.
   const write = (kind, data) => {
@@ -162,9 +174,14 @@
     });
   };
 
-  const noteOf = n => ({
+  // A large body is written as {head, unit, times, tail} and built once.
+  const expanded = b => b !== null && typeof b === 'object' ? b.head + b.unit.repeat(b.times) + b.tail : b;
+  // n.later: what a read of this one note answers, when it grew after the bulk call.
+  const noteOf = n => (n.body = expanded(n.body), n.later = expanded(n.later), {
     kind: 'note', id: () => n.id, name: () => { traced('read name ' + n.id); return n.name; },
-    get body() { return () => { traced('read body ' + n.id); return n.body; }; },
+    get body() {
+      return () => { traced('read body ' + n.id); return bulk || n.later === undefined ? n.body : n.later; };
+    },
     set body(value) { write('set_body', {id: n.id, body: value}); n.body = value; },
     attachments: collection(n.attachments || []),
     modificationDate: () => n.modified === null ? null : new Date(n.modified),

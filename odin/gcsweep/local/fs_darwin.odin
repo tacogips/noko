@@ -48,8 +48,20 @@ Fault_Point :: enum u8 {
 	Before_Leaf, // one listed leaf is about to be examined
 }
 
+// What a test makes of the next read of the configuration.
+Read_Fault :: enum u8 {
+	None,
+	Interrupt, // fails with EINTR, nothing is read
+	One_Byte, // at most one byte is asked for
+}
+
 when FAULTS {
 	fault_hook: proc(point: Fault_Point, name: string)
+	// probe is true for the read past the expected end.
+	read_fault: proc(probe: bool) -> Read_Fault
+	// True makes the close of "base", ".noko" or "config.json" report a failure.
+	// The descriptor is released either way.
+	close_fault: proc(name: string) -> bool
 }
 
 @(private)
@@ -229,50 +241,94 @@ Config_Read :: enum u8 {
 	Unsafe_Root,
 }
 
-// Read `base/.noko/config.json` without following links below the base.
+// Read `base/.noko/config.json` without following links below the base. data is
+// exactly the file and the caller's to delete; only .Read returns any.
 read_config :: proc(base: string, allocator: mem.Allocator) -> (data: []u8, state: Config_Read) {
 	root, _, ok := open_base(base)
 	if !ok {return nil, .Unreadable}
-	defer close_fd(root)
+	data, state = config_in_base(root, allocator)
+	return close_config(root, "base", data, state, allocator)
+}
+
+@(private)
+config_in_base :: proc(root: i32, allocator: mem.Allocator) -> (data: []u8, state: Config_Read) {
 	s, code := stat_at(root, ".noko")
 	if code != 0 {return nil, .Absent if code == ENOENT else .Unreadable}
 	if kind_of(s) != .Directory {return nil, .Unsafe_Root}
 	dir := open_checked(root, ".noko", s)
 	if dir < 0 {return nil, .Unreadable}
-	defer close_fd(dir)
+	data, state = config_in_dir(dir, allocator)
+	return close_config(dir, ".noko", data, state, allocator)
+}
+
+@(private)
+config_in_dir :: proc(dir: i32, allocator: mem.Allocator) -> (data: []u8, state: Config_Read) {
 	seen, seen_code := stat_at(dir, "config.json")
 	if seen_code != 0 {return nil, .Absent if seen_code == ENOENT else .Unreadable}
 	if kind_of(seen) != .Regular || seen.size > gs.MAX_CONFIG_BYTES {return nil, .Unreadable}
 	fd := i32(posix.openat(posix.FD(dir), "config.json", {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {return nil, .Unreadable}
-	defer close_fd(fd)
+	data, state = config_bytes(fd, seen, allocator)
+	return close_config(fd, "config.json", data, state, allocator)
+}
+
+// Exactly the examined size: an early end or one byte more refuses the file.
+@(private)
+config_bytes :: proc(fd: i32, seen: Stat, allocator: mem.Allocator) -> (data: []u8, state: Config_Read) {
 	opened, stated := stat_fd(fd)
 	if !stated || kind_of(opened) != .Regular || opened.dev != seen.dev || opened.ino != seen.ino {
 		return nil, .Unreadable
 	}
-	// One spare byte detects growth.
 	size := int(seen.size) // bounded by MAX_CONFIG_BYTES above
-	capacity: int = size + 1
-	buf, err := make([]u8, capacity, allocator)
+	buf, err := make([]u8, size, allocator)
 	if err != nil {return nil, .Unreadable}
-	// `done` only grows and never passes `capacity`, so it is always a valid offset.
-	done: int = 0
-	failed := false
-	for done < capacity {
-		room: int = capacity - done
-		n := int(posix.read(posix.FD(fd), raw_data(buf[done:]), uint(room)))
-		if n < 0 && gs_errno()^ == EINTR {continue}
-		if n <= 0 || n > room {
-			failed = n != 0
-			break
+	done := 0
+	for done < size {
+		n, ok := read_some(fd, buf[done:], false)
+		if !ok || n == 0 {
+			delete(buf, allocator)
+			return nil, .Unreadable
 		}
 		done += n
 	}
-	if failed || done != size {
+	extra: [1]u8
+	if n, ok := read_some(fd, extra[:], true); !ok || n != 0 {
 		delete(buf, allocator)
 		return nil, .Unreadable
 	}
-	return buf[:done], .Read
+	return buf, .Read
+}
+
+// One read, retried after at most EINTR_RETRIES consecutive interruptions.
+@(private)
+read_some :: proc(fd: i32, dst: []u8, probe: bool) -> (n: int, ok: bool) {
+	for interrupted := 0; ; interrupted += 1 {
+		dst := dst
+		injected := Read_Fault.None
+		when FAULTS {
+			if read_fault != nil {injected = read_fault(probe)}
+		}
+		if injected == .One_Byte {dst = dst[:min(1, len(dst))]}
+		code := i32(EINTR)
+		if injected != .Interrupt {
+			n = int(posix.read(posix.FD(fd), raw_data(dst), uint(len(dst))))
+			if n >= 0 {return n, n <= len(dst)}
+			code = gs_errno()^
+		}
+		if code != EINTR || interrupted >= EINTR_RETRIES {return 0, false}
+	}
+}
+
+// Release one handle of read_config. A failed close discards what was read.
+@(private)
+close_config :: proc(fd: i32, name: string, data: []u8, state: Config_Read, allocator: mem.Allocator) -> ([]u8, Config_Read) {
+	closed := posix.close(posix.FD(fd)) == .OK
+	when FAULTS {
+		if close_fault != nil && close_fault(name) {closed = false}
+	}
+	if closed {return data, state}
+	delete(data, allocator)
+	return nil, .Unreadable
 }
 
 // Copy of the canonical form of an existing directory.

@@ -6,6 +6,7 @@ package connector_notion
 import "core:encoding/json"
 import "core:mem"
 import "core:strconv"
+import "core:strings"
 import transport "../transport"
 
 // What a composite command did so far. The lists are comma separated JSON
@@ -20,6 +21,7 @@ Progress :: struct {
 	failed:   Sink,
 	requests: int,
 	blocks:   int,
+	bound:    Bound, // every id this publish writes through or may write through
 }
 
 @(private)
@@ -27,6 +29,7 @@ progress_destroy :: proc(p: ^Progress) {
 	sink_destroy(&p.created)
 	sink_destroy(&p.uploaded)
 	sink_destroy(&p.failed)
+	delete(p.bound)
 	p^ = {}
 }
 
@@ -293,32 +296,96 @@ pending :: proc(b: ^Block) -> bool {
 	return false
 }
 
-// Takes the id of one of Notion's blocks for list[i]. Its kind must be ours;
-// only an append answer (typed false) may leave it out. An id that an earlier
-// block of the list has is refused.
+// The ids of one publish as their 128 bits, so that every spelling of an id is
+// one key. The page is among them.
+Bound :: map[u128]bool
+
+// Keeps a checked id. .Bad_Response when another block or the page has it.
 @(private)
-take_id :: proc(item: json.Value, list: []Block, i: int, typed: bool) -> bool {
+bind :: proc(bound: ^Bound, id: string) -> Status {
+	key: u128
+	for i in 0 ..< len(id) {
+		if digit, ok := hex_value(id[i]); ok {key = key << 4 | u128(digit)}
+	}
+	_, _, fresh, err := map_entry(bound, key)
+	if err != nil {return .Memory}
+	return fresh ? .Ok : .Bad_Response
+}
+
+// Takes the id of one of Notion's blocks for b. Its kind must be ours; only an
+// append answer (typed false) may leave it out. An id that the publish already
+// has is refused.
+@(private)
+take_id :: proc(item: json.Value, b: ^Block, typed: bool, bound: ^Bound) -> Status {
 	object, is_object := item.(json.Object)
-	if !is_object {return false}
+	if !is_object {return .Bad_Response}
 	if raw, present := object["type"]; present {
 		kind, is_text := raw.(json.String)
-		if !is_text || kind != list[i].kind {return false}
+		if !is_text || kind != b.kind {return .Bad_Response}
 	} else if typed {
-		return false
+		return .Bad_Response
 	}
 	id, _ := object["id"].(json.String)
-	if !id_set(&list[i].id, id) {return false}
-	for &earlier in list[:i] {
-		if uuid_same(id_text(&earlier.id), id) {return false}
+	if !id_set(&b.id, id) {return .Bad_Response}
+	return bind(bound, id)
+}
+
+// Stands for one rich text element that is no text. No UTF-8 holds this byte.
+@(private)
+OTHER_ELEMENT :: "\xff"
+
+// True only as .Ok: the listed block item holds the text that was sent in b.
+// Both sides are read as decoded text runs, so that the reply may cut its
+// segments elsewhere; what Notion adds to an element is not looked at. All
+// memory comes from allocator, which should be an arena.
+@(private)
+same_text :: proc(item: json.Value, b: ^Block, allocator: mem.Allocator) -> Status {
+	if b.rich == "" {return .Ok}
+	want: Sink
+	want.b.buf.allocator = allocator
+	array := b.rich[strings.index_byte(b.rich, '['):]
+	at := 1
+	for {
+		element, more := elements_next(array, &at)
+		if !more {break}
+		text, _ := member(element, "text")
+		content, found := member(text, "content")
+		if !found || !strings.has_prefix(content, `"`) {
+			put(&want, OTHER_ELEMENT)
+			continue
+		}
+		run, f := string_of(content, "children", allocator)
+		if f.status != .Ok {return f.status}
+		put(&want, run)
 	}
-	return true
+	if want.failed {return .Memory}
+	object, _ := item.(json.Object)
+	body, _ := object[b.kind].(json.Object)
+	parts, is_array := body["rich_text"].(json.Array)
+	if !is_array {return .Bad_Response}
+	rest := sink_text(&want)
+	for part in parts {
+		element, is_object := part.(json.Object)
+		if !is_object {return .Bad_Response}
+		text, _ := element["text"].(json.Object)
+		run, is_text := text["content"].(json.String)
+		if !is_text {
+			if kind, _ := element["type"].(json.String); kind == "text" {return .Bad_Response}
+			run = OTHER_ELEMENT
+		}
+		if !strings.has_prefix(rest, run) {return .Bad_Response}
+		rest = rest[len(run):]
+	}
+	return rest == "" ? .Ok : .Bad_Response
 }
 
 // One page of the children of up, from place at. at moves past what was taken.
 // Nothing was appended to up yet, so the list is exactly the blocks that were
-// sent with it: a short list, a further entry or a further page is refused.
+// sent with it: a short list, a further entry or a further page is refused. A
+// block on the way to a later write must also hold the text that was sent, so
+// that blocks of one kind that changed places are not taken for each other.
 @(private)
-read_ids :: proc(body: []u8, up: ^Block, at: ^int) -> (next: string, st: Status) {
+read_ids :: proc(body: []u8, up: ^Block, at: ^int, bound: ^Bound) -> (next: string, st: Status) {
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 	defer mem.dynamic_arena_destroy(&arena)
@@ -328,7 +395,11 @@ read_ids :: proc(body: []u8, up: ^Block, at: ^int) -> (next: string, st: Status)
 	more, is_bool := page["has_more"].(json.Boolean)
 	if !is_array || !is_bool || len(results) > up.keep - at^ {return "", .Bad_Response}
 	for item in results {
-		if !take_id(item, up.children[:up.keep], at^, true) {return "", .Bad_Response}
+		child := &up.children[at^]
+		if pending(child) {
+			if same := same_text(item, child, mem.dynamic_arena_allocator(&arena)); same != .Ok {return "", same}
+		}
+		if taken := take_id(item, child, true, bound); taken != .Ok {return "", taken}
 		at^ += 1
 	}
 	if at^ >= up.keep {return "", bool(more) ? .Bad_Response : .Ok}
@@ -340,11 +411,11 @@ read_ids :: proc(body: []u8, up: ^Block, at: ^int) -> (next: string, st: Status)
 // Notion's id of a block that was sent with its parent: the parent's children
 // are listed once, and all of those sent with it get their ids.
 @(private)
-resolve :: proc(s: ^Session, b: ^Block) -> Fault {
+resolve :: proc(s: ^Session, b: ^Block, bound: ^Bound) -> Fault {
 	if b.id.n > 0 {return fault_of(.Ok)}
 	up := b.up
 	if up == nil {return fault_of(.Bad_Response)}
-	if f := resolve(s, up); f.status != .Ok {return f}
+	if f := resolve(s, up, bound); f.status != .Ok {return f}
 	pager: transport.Pager
 	transport.pager_open(&pager, MAX_PAGES, u64(MAX_PAGES) * MAX_BODY)
 	defer transport.pager_close(&pager)
@@ -360,7 +431,7 @@ resolve :: proc(s: ^Session, b: ^Block) -> Fault {
 		resp, f := call(s, {http = .Get, path = sink_text(&path)})
 		defer transport.response_destroy(&resp)
 		if f.status != .Ok {return f}
-		next, st := read_ids(resp.body, up, &at)
+		next, st := read_ids(resp.body, up, &at, bound)
 		if st != .Ok {return fault_of(st)}
 		delete(cursor)
 		cursor = next
@@ -372,7 +443,7 @@ resolve :: proc(s: ^Session, b: ^Block) -> Fault {
 
 // Reads the ids of the appended blocks when a later request needs them.
 @(private)
-appended :: proc(body: []u8, list: []Block) -> Status {
+appended :: proc(body: []u8, list: []Block, bound: ^Bound) -> Status {
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 	defer mem.dynamic_arena_destroy(&arena)
@@ -385,8 +456,8 @@ appended :: proc(body: []u8, list: []Block) -> Status {
 	if !needed {return .Ok}
 	results, is_array := answer["results"].(json.Array)
 	if !is_array || len(results) != len(list) {return .Bad_Response}
-	for _, i in list {
-		if !take_id(results[i], list, i, false) {return .Bad_Response}
+	for &b, i in list {
+		if taken := take_id(results[i], &b, false, bound); taken != .Ok {return taken}
 	}
 	return .Ok
 }
@@ -396,17 +467,19 @@ appended :: proc(body: []u8, list: []Block) -> Status {
 append_jobs :: proc(s: ^Session, p: ^Write_Plan, progress: ^Progress) -> Fault {
 	rendered: Sink
 	defer sink_destroy(&rendered)
+	// No block may be given the page's id.
+	if st := bind(&progress.bound, id_text(&progress.page)); st != .Ok {return fault_of(st)}
 	for i := 0; i < len(p.tree.jobs); i += 1 {
 		job := p.tree.jobs[i]
 		parent := id_text(&progress.page)
 		if job.parent != nil {
-			if f := resolve(s, job.parent); f.status != .Ok {return f}
+			if f := resolve(s, job.parent, &progress.bound); f.status != .Ok {return f}
 			parent = id_text(&job.parent.id)
 			// The blocks sent with the parent get their ids from its list before
 			// this run makes that list longer. One listing names them all.
 			for &c in job.parent.children[:job.parent.keep] {
 				if !pending(&c) {continue}
-				if f := resolve(s, &c); f.status != .Ok {return f}
+				if f := resolve(s, &c, &progress.bound); f.status != .Ok {return f}
 				break
 			}
 		}
@@ -428,7 +501,7 @@ append_jobs :: proc(s: ^Session, p: ^Write_Plan, progress: ^Progress) -> Fault {
 			mark_changed(progress)
 			progress.requests += 1
 			progress.blocks += n
-			if st := appended(resp.body, rest[:n]); st != .Ok {return lost_answer(st)}
+			if st := appended(resp.body, rest[:n], &progress.bound); st != .Ok {return lost_answer(st)}
 			rest = rest[n:]
 		}
 	}

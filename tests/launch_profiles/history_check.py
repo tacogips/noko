@@ -5,6 +5,8 @@ usage: history_check.py ABSOLUTE_PATH_TO_NOKO ABSOLUTE_PATH_TO_DRIVER_NOKO
 
 Offline only. Scratch writers make the earlier records. Every read is compared
 with the writer's own output and every refusal with a full store inventory.
+Earlier records are read by a scratch reader that knows the synthetic earlier
+model. Controls on current records run the original binaries.
 """
 import fcntl
 import hashlib
@@ -39,14 +41,15 @@ def inventory(root):
 
 def refused(c, args, what):
     before, launched = inventory(c.store), len(c.launches())
-    r = hf.invoke(BIN, args)
+    r = hf.invoke(check.reader(), args)
     ensure(r.returncode != 0 and r.stdout == "" and re.fullmatch(ERROR.format(verb=args[1]), r.stderr) is not None,
            f"{what}: {args[1]} is refused: {r.returncode} {r.stdout[:80]!r} {r.stderr!r}")
     ensure(inventory(c.store) == before, f"{what}: {args[1]} writes nothing")
     ensure(len(c.launches()) == launched, f"{what}: {args[1]} starts nothing")
 
 
-def same_reads(c, rid, status, resume, what, binary=BIN):
+def same_reads(c, rid, status, resume, what, binary=None):
+    binary = binary or check.reader()
     before, launched = inventory(c.store), len(c.launches())
     for args, want in ((hf.status_args(c, rid), status), (hf.resume_args(c, rid), resume),
                        (hf.resume_args(c, rid, grant=False), resume)) * 2:
@@ -124,14 +127,14 @@ def damage_cases(c, rid, earlier_receipt, other_receipt):
     }
     backup = c.dir / "backup"
     shutil.copytree(c.store, backup, symlinks=True)
-    good = hf.invoke(BIN, hf.status_args(c, rid))
+    good = hf.invoke(check.reader(), hf.status_args(c, rid))
     for name, cut in cuts.items():
         cut()
         refused(c, hf.status_args(c, rid), name)
         refused(c, hf.resume_args(c, rid), name)
         shutil.rmtree(c.store)
         shutil.copytree(backup, c.store, symlinks=True)
-        ensure(hf.invoke(BIN, hf.status_args(c, rid)).stdout == good.stdout, f"{name}: restoration reopens")
+        ensure(hf.invoke(check.reader(), hf.status_args(c, rid)).stdout == good.stdout, f"{name}: restoration reopens")
 
 
 def case_completed_earlier_run(writer):
@@ -153,7 +156,7 @@ def case_completed_earlier_run(writer):
     hidden = [p.rename(p.with_name("hidden-" + p.name)) for p in c.exe.values()]
     before = inventory(c.store)
     for args, want in ((hf.status_args(c, rid), status), (hf.resume_args(c, rid, grant=False), resume)):
-        r = hf.invoke(BIN, args)
+        r = hf.invoke(check.reader(), args)
         ensure((r.returncode, r.stdout) == (0, want.stdout), f"no provider is needed: {r.stderr!r}")
     ensure(inventory(c.store) == before, "provider-free reads write nothing")
     for path, original in zip(hidden, c.exe.values()):
@@ -162,17 +165,17 @@ def case_completed_earlier_run(writer):
     for rev, profile in (("0", "agy"), ("1", "codex")):
         args = ["workflow", "model", "set", *c.base(rid), "--if-revision", rev, "--step", "b", "--profile", profile]
         before = inventory(c.store)
-        r = hf.invoke(BIN, args)
+        r = hf.invoke(check.reader(), args)
         ensure(r.returncode == 1 and r.stdout == "" and inventory(c.store) == before,
                f"set and exact retry stay refused: {r.returncode} {r.stderr!r}")
     other, _ = hf.terminal_run(writer, 72)
     damage_cases(c, rid, earlier, (hf.host(other, 72) / "receipt").read_bytes())
 
     # A scratch reader that dies on any publication attempt still reads.
-    tree = sources.scratch_tree(check.WORK / "trap", [(
+    tree = sources.reader_tree(check.WORK / "trap", [(
         "odin/runhost/receipt_darwin.odin",
-        "publish_receipt :: proc(s: ^Session) -> st.Reason {\n",
-        "publish_receipt :: proc(s: ^Session) -> st.Reason {\n\tif true {posix.exit(97)}\n")])
+        "publish_receipt :: proc(s: ^Session, predecessor: st.Stamp = {}) -> st.Reason {\n",
+        "publish_receipt :: proc(s: ^Session, predecessor: st.Stamp = {}) -> st.Reason {\n\tif true {posix.exit(97)}\n")])
     trap = sources.build(tree / "odin/cmd/noko", tree / "noko")
     same_reads(c, rid, status, resume, "publication trap", binary=trap)
     current, _ = hf.terminal_run(BIN_DRIVER, 73, sealed=hf.CUR)
@@ -358,8 +361,10 @@ if __name__ == "__main__":
         sys.exit("usage: history_check.py ABSOLUTE_PATH_TO_NOKO ABSOLUTE_PATH_TO_DRIVER_NOKO")
     BIN_DRIVER = check.DRIVER
     legacy = hf.legacy_writer(check.WORK)
+    control = sources.reader_tree(check.WORK / "history-control-tree",
+                                  extra=("tests/launch_profiles/history_control",))
     for mode in check_modes.select(("none", "speed")):
-        public = sources.build(sources.ROOT / "tests/launch_profiles/history_control",
+        public = sources.build(control / "tests/launch_profiles/history_control",
                                check.WORK / f"history-control-{mode}", f"-o:{mode}")
         for case in (case_public_and_guarded_entries, case_allocation_failure):
             try:

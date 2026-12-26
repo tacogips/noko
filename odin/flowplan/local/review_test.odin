@@ -74,7 +74,7 @@ review_fake_driver :: proc(f: ^Review_Fake) -> Review_Driver {
    if f.want_route {
     testing.expect_value(f.t, job.grant.route, fr.Grant_Route.Codex)
     testing.expect(f.t, job.grant.effort_medium && job.grant.child_per_dispatch)
-    testing.expect_value(f.t, job.grant.model, "gpt-6.3-astra")
+    testing.expect_value(f.t, job.grant.model, "fixture-review")
     f.route_starts += 1
    }
    testing.expect_value(f.t, job.id.device, u64(12))
@@ -183,7 +183,7 @@ review_attempt_keeps_profile_grant_fields :: proc(t: ^testing.T) {
  defer fp.release(&p)
  f := Review_Fake{t=t, want_first="v:seed", executable="/driver", want_route=true}
  driver := review_fake_driver(&f)
- g := fr.Grant{executable="/driver",working_dir="/work",home="/home",model="gpt-6.3-astra",
+ g := fr.Grant{executable="/driver",working_dir="/work",home="/home",model="fixture-review",
                route=.Codex,effort_medium=true,child_per_dispatch=true}
  cfg := fr.Run_Config{run_id=1,max_steps=fr.MAX_BUDGET,deadline_ms=100,grant=&g}
  h, d := review_begin(&p, roles, review_test_caps, cfg, driver, context.allocator)
