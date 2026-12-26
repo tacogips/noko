@@ -4,10 +4,12 @@
 // and no kernel sandbox profile is claimed.
 package pluginexec_local
 
+import "base:runtime"
 import "core:c"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
+import "../../childfds"
 
 @(private)
 MAX_STDIN :: 8 * 1024 * 1024
@@ -26,68 +28,202 @@ Launch :: struct {
 	input:       posix.FD, // negative to inherit standard input
 }
 
-// Buffer standard input into an unlinked private file, so a child that never
-// reads cannot block the parent. ok is false when the bound is exceeded.
+// What buffering standard input came to. Only Ready admits a launch.
 @(private)
-buffer_input :: proc(dir: string) -> (fd: posix.FD, ok: bool) {
-	if posix.isatty(posix.STDIN_FILENO) {return -1, true}
-	data := make([dynamic]u8)
-	chunk: [64 * 1024]u8
-	for {
-		n := posix.read(posix.STDIN_FILENO, raw_data(chunk[:]), len(chunk))
-		if n < 0 && pxl_errno()^ == EINTR {continue}
-		if n < 0 {return -1, false}
-		if n == 0 {break}
-		if len(data) + int(n) > MAX_STDIN {return -1, false}
-		append(&data, ..chunk[:n])
-	}
-	path := join(dir, ".stdin")
-	_ = posix.unlink(cstr(path))
-	if !create_file(path, data[:], 0o600) {return -1, false}
-	fd = posix.open(cstr(path), {.NOFOLLOW, .CLOEXEC})
-	_ = posix.unlink(cstr(path))
-	return fd, fd >= 0
+Input_Status :: enum u8 {
+	Unbuffered, // the private copy could not be made or filled
+	Unreadable, // standard input failed
+	Too_Large,
+	Ready,
 }
 
-// code is the child's exit status. signaled covers signals and the deadline.
+// A file of this call alone: created exclusively and unlinked at once, so no
+// other launch can open, replace or remove it. The caller closes it.
 @(private)
-run_child :: proc(launch: Launch) -> (code: int, signaled, started: bool) {
-	argv := make([]cstring, len(launch.args) + 2)
-	argv[0] = cstr(launch.executable)
-	for arg, i in launch.args {argv[i + 1] = cstr(arg)}
-	envp := [?]cstring {
-		"PATH=/usr/bin:/bin",
-		"HOME=/var/empty",
-		"LC_ALL=C",
-		cstr(strings.concatenate({"NOKO_PLUGIN_ROOT=", launch.plugin_root})),
-		cstr(strings.concatenate({"NOKO_PLUGIN_ID=", launch.plugin_id})),
-		nil,
+private_input :: proc(dir: string) -> (fd: posix.FD, ok: bool) {
+	LEAF :: "/.stdin.XXXXXXXX\x00"
+	template, error := strings.concatenate({dir, LEAF})
+	if error != nil || len(template) != len(dir) + len(LEAF) {return -1, false}
+	// safety: mkstemp rewrites the random part of this owned, terminated buffer.
+	path := cstring(raw_data(transmute([]u8)template))
+	held := posix.mkstemp(path)
+	if held < 0 {return -1, false}
+	if posix.unlink(path) != .OK || posix.fcntl(held, .SETFD, c.int(posix.FD_CLOEXEC)) < 0 {
+		posix.close(held)
+		return -1, false
 	}
-	cwd := cstr(launch.cwd)
+	return held, true
+}
+
+// Copy source into a private file, so a child that never reads cannot block
+// the parent. Ready with a negative fd means source is a terminal, which the
+// child inherits. Otherwise a Ready fd is rewound and the caller's to close. A
+// source that is not open is refused before the private file exists, which
+// would otherwise take its number and be read as an empty input.
+@(private)
+buffer_input :: proc(dir: string, source := posix.FD(posix.STDIN_FILENO), fault: ^Faults = nil) -> (fd: posix.FD, status: Input_Status) {
+	if posix.isatty(source) {return -1, .Ready}
+	if posix.fcntl(source, .GETFD) < 0 {return -1, .Unreadable}
+	held, made := private_input(dir)
+	if !made {return -1, .Unbuffered}
+	reached(fault, .Stdin_Created)
+	status = fill_input(held, source, fault)
+	if status != .Ready {
+		posix.close(held)
+		return -1, status
+	}
+	return held, .Ready
+}
+
+@(private)
+fill_input :: proc(held, source: posix.FD, fault: ^Faults) -> Input_Status {
+	chunk: [64 * 1024]u8
+	total := 0
+	for {
+		n := posix.read(source, raw_data(chunk[:]), len(chunk))
+		if n < 0 && pxl_errno()^ == EINTR {continue}
+		if n < 0 {return .Unreadable}
+		if n == 0 {break}
+		total += int(n)
+		if total > MAX_STDIN {return .Too_Large}
+		if fault != nil && fault.stdin_write {
+			// A short write, then the failure.
+			_ = write_fd(held, chunk[:n / 2])
+			return .Unbuffered
+		}
+		if !write_fd(held, chunk[:n]) {return .Unbuffered}
+	}
+	if posix.lseek(held, 0, .SET) != 0 {return .Unbuffered}
+	return .Ready
+}
+
+// Everything a child is started with, built and checked before the fork.
+// lifetime: the slice and every string live in the allocator of
+// prepare_launch, which outlives the start. observe_data and close_data are the
+// caller's and stay valid for the call of run_child.
+@(private)
+Prepared :: struct {
+	argv:     []cstring, // ends in nil
+	envp:     [6]cstring, // ends in nil
+	cwd:      cstring,
+	input:    posix.FD,
+	deadline: time.Duration,
+	// Test only, and unset by every command. observe runs in the parent with the
+	// child started and not yet waited for; close stands in for the closing of
+	// inherited descriptors in the child.
+	observe:      proc(data: rawptr, pid: posix.pid_t),
+	observe_data: rawptr,
+	close:        childfds.Close,
+	close_data:   rawptr,
+}
+
+// The parts joined and terminated, or nothing: a lost, cut or NUL-bearing text
+// would otherwise end an argument list or change a word.
+@(private)
+launch_text :: proc(allocator: runtime.Allocator, parts: []string) -> (cstring, bool) {
+	size := 1
+	for part in parts {
+		if strings.index_byte(part, 0) >= 0 {return nil, false}
+		size += len(part)
+	}
+	text, error := make([]u8, size, allocator)
+	if error != nil || len(text) != size {return nil, false}
+	at := 0
+	for part in parts {at += copy(text[at:], part)}
+	return cstring(raw_data(text)), true
+}
+
+@(private)
+prepare_launch :: proc(launch: Launch, allocator := context.allocator) -> (out: Prepared, ok: bool) {
+	argv, error := make([]cstring, len(launch.args) + 2, allocator)
+	if error != nil {return}
+	argv[0] = launch_text(allocator, {launch.executable}) or_return
+	for arg, i in launch.args {argv[i + 1] = launch_text(allocator, {arg}) or_return}
+	built := Prepared{argv = argv, input = launch.input, deadline = CHILD_DEADLINE}
+	built.envp = {"PATH=/usr/bin:/bin", "HOME=/var/empty", "LC_ALL=C", nil, nil, nil}
+	built.envp[3] = launch_text(allocator, {"NOKO_PLUGIN_ROOT=", launch.plugin_root}) or_return
+	built.envp[4] = launch_text(allocator, {"NOKO_PLUGIN_ID=", launch.plugin_id}) or_return
+	built.cwd = launch_text(allocator, {launch.cwd}) or_return
+	return built, true
+}
+
+// Start the prepared child and wait for it. started is false when it could not
+// be forked, and code and end then say nothing. A child whose streams,
+// descriptors or directory cannot be set up exits 126 without exec.
+@(private)
+run_child :: proc(prepared: Prepared) -> (code: int, end: Child_End, started: bool) {
+	p := prepared
 	pid := posix.fork()
 	if pid < 0 {return}
 	if pid == 0 {
+		// Only async signal safe calls from here.
 		// SIG_DFL is the ABI value zero stored in a handler slot.
 		posix.signal(.SIGPIPE, transmute(proc "c" (_: posix.Signal))(SIG_DFL_ABI))
-		if launch.input >= 0 {_ = posix.dup2(launch.input, posix.STDIN_FILENO)}
-		for fd in 3 ..< 1024 {posix.close(posix.FD(fd))}
-		if posix.chdir(cwd) != .OK {posix._exit(c.int(126))}
-		_ = posix.execve(argv[0], raw_data(argv), raw_data(envp[:]))
+		if p.input == posix.STDIN_FILENO {
+			if posix.fcntl(p.input, .SETFD, c.int(0)) < 0 {posix._exit(c.int(126))}
+		} else if p.input >= 0 && posix.dup2(p.input, posix.STDIN_FILENO) != posix.STDIN_FILENO {
+			posix._exit(c.int(126))
+		}
+		if !childfds.close_inherited(p.close, p.close_data) {posix._exit(c.int(126))}
+		if posix.chdir(p.cwd) != .OK {posix._exit(c.int(126))}
+		_ = posix.execve(p.argv[0], raw_data(p.argv), raw_data(p.envp[:]))
 		posix._exit(c.int(127))
 	}
-	deadline := time.tick_now()
-	status: i32
+	if p.observe != nil {p.observe(p.observe_data, pid)}
+	code, end = await_child(pid, p.deadline)
+	return code, end, true
+}
+
+// How a started child ended. Only Exited carries its exit status.
+@(private)
+Child_End :: enum u8 {
+	Lost, // the wait failed: the child may no longer be ours and is not signalled
+	Exited,
+	Signaled, // by a signal, or killed at the deadline
+}
+
+// The wait and the kill of one child, which a test scripts.
+@(private)
+Child_Ops :: struct {
+	data: rawptr, // lifetime: owned by the caller of await_child for the call
+	wait: proc(data: rawptr, pid: posix.pid_t, status: ^c.int, options: posix.Wait_Flags) -> (posix.pid_t, i32),
+	kill: proc(data: rawptr, pid: posix.pid_t),
+}
+
+@(private)
+os_wait :: proc(_: rawptr, pid: posix.pid_t, status: ^c.int, options: posix.Wait_Flags) -> (posix.pid_t, i32) {
+	got := posix.waitpid(pid, status, options)
+	return got, got < 0 ? pxl_errno()^ : 0
+}
+
+@(private)
+os_kill :: proc(_: rawptr, pid: posix.pid_t) {
+	_ = posix.kill(pid, .SIGKILL)
+}
+
+@(private)
+OS_CHILD :: Child_Ops{nil, os_wait, os_kill}
+
+// Wait for the child of this process until the deadline, then kill and reap it.
+// An interrupted wait is retried; any other failure ends the ownership.
+@(private)
+await_child :: proc(pid: posix.pid_t, deadline: time.Duration, ops := OS_CHILD) -> (code: int, end: Child_End) {
+	started := time.tick_now()
+	status: c.int
 	for {
-		got := posix.waitpid(pid, &status, {.NOHANG})
+		got, failure := ops.wait(ops.data, pid, &status, {.NOHANG})
 		if got == pid {break}
-		if got < 0 && pxl_errno()^ != EINTR {return 0, false, false}
-		if time.tick_since(deadline) > CHILD_DEADLINE {
-			_ = posix.kill(pid, .SIGKILL)
-			_ = posix.waitpid(pid, &status, {})
-			return 0, true, true
+		if got < 0 && failure != EINTR {return 0, .Lost}
+		if time.tick_since(started) >= deadline {
+			ops.kill(ops.data, pid)
+			for {
+				got, failure = ops.wait(ops.data, pid, &status, {})
+				if got == pid {return 0, .Signaled}
+				if got >= 0 || failure != EINTR {return 0, .Lost}
+			}
 		}
 		time.sleep(2 * time.Millisecond)
 	}
-	if !posix.WIFEXITED(status) {return 0, true, true}
-	return int(posix.WEXITSTATUS(status)), false, true
+	if !posix.WIFEXITED(status) {return 0, .Signaled}
+	return int(posix.WEXITSTATUS(status)), .Exited
 }

@@ -399,3 +399,16 @@ a_lost_allocation_refuses_the_whole_document :: proc(t: ^testing.T) {
 		return
 	}
 }
+
+@(test)
+arguments_are_parsed_without_allocating :: proc(t: ^testing.T) {
+	argv: [MAX_ARGS + 1]string
+	for &word in argv {word = "--offline"}
+	argv[0], argv[1] = "action", "demo"
+	argv[2] = "report"
+	context.allocator = mem.panic_allocator()
+	request: Plugin_Request
+	testing.expect(t, parse_plugin(argv[:MAX_ARGS], &request))
+	testing.expect(t, request.offline && request.name == "report")
+	testing.expect(t, !parse_plugin(argv[:], &request))
+}

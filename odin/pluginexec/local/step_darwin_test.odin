@@ -119,6 +119,15 @@ resolve_refuses_every_drift :: proc(t: ^testing.T) {
 	want := px.Step_Want{id = "acme/send", version = "1.0.0", integrity = digest}
 	testing.expect_value(t, answer(w, want), px.Step_Refusal.None)
 
+	// An executable that could not be read for lack of memory is not drift.
+	for at in 1 ..= 4 {
+		faults := Faults{lost_pin = 1, lost_pin_at = at}
+		starved := w
+		starved.env.fault = &faults
+		testing.expect_value(t, answer(starved, want), px.Step_Refusal.Memory)
+		testing.expect_value(t, faults.pin_losses, 1)
+	}
+
 	testing.expect_value(t, answer(w, {id = "acme/other"}), px.Step_Refusal.Missing)
 	testing.expect_value(t, answer(w, {id = "kaiba/send"}), px.Step_Refusal.Missing)
 	testing.expect_value(t, answer(w, {id = "acme/send", version = "2.0.0"}), px.Step_Refusal.Version)

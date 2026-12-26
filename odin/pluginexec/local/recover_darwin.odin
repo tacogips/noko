@@ -3,11 +3,14 @@
 // Intents and project receipts live in the user's own store, so a project's
 // files can neither create an intent nor give one a release, and neither folder
 // is read for trust. Every decision is px.decide_recovery over what the stores
-// show under both locks; a stage is never read. No command calls these yet
-// (SYS-B23 part B2b.2). Contract: docs/migration/noko-legacy-plugin-exec-acquire.md
+// show under both locks; a stage is never read. Every acquisition reconciles
+// before it decides about a duplicate or a serial, and records its own intent
+// before its first effect. Contract: docs/migration/noko-legacy-plugin-exec-acquire.md
 package pluginexec_local
 
+import "base:runtime"
 import "core:crypto/sha2"
+import "core:mem/virtual"
 import "core:strings"
 import "core:sys/posix"
 import px ".."
@@ -35,6 +38,32 @@ Serial_Recovery :: struct {
 	kept:                         int, // these stay, each named in the diagnostics
 	unconfirmed:                  int, // removed, and a crash may bring them back
 }
+
+// What a caller needs to know about the pending intents before it goes on.
+@(private)
+Serial_Question :: struct {
+	registry_id: string, // empty when the operation raises no watermark
+	root_path:   string, // the installation it would make; empty when not yet known
+	read_only:   bool, // a dry run: judge, change and remove nothing
+}
+
+// The user store of a caller that already holds its transaction lock.
+// lifetime: the descriptor is the caller's and stays open for the call.
+@(private)
+Locked_Store :: struct {
+	fd: posix.FD,
+}
+
+@(private)
+Serial_Answer :: struct {
+	blocked: bool, // an intent that stays bears on the question
+	floor:   u64, // the watermark of registry_id that a reconciliation would reach
+}
+
+@(private)
+UNRESOLVED_INSTALL :: "an earlier plugin install is unresolved; nothing was installed"
+@(private)
+UNCHECKED_INSTALLS :: "pending plugin installs could not be checked; nothing was installed"
 
 // What became of the intent file that was judged.
 @(private)
@@ -93,7 +122,7 @@ durable_folder :: proc(home_root, name: string) -> (string, bool) {
 // means the install may not start; an intent that could not be confirmed stays
 // and is judged by the next reconciliation.
 @(private)
-persist_intent :: proc(s: ^Session, home_root: string, i: px.Serial_Intent) -> bool {
+persist_intent :: proc(s: ^Session, home_root: string, i: px.Serial_Intent, made: ^Object_Id = nil) -> bool {
 	if _, placed := intent_store(i, home_root); !placed {return false}
 	text, encoded := px.encode_intent(i)
 	stem, named := intent_stem(i.root_path)
@@ -109,7 +138,29 @@ persist_intent :: proc(s: ^Session, home_root: string, i: px.Serial_Intent) -> b
 	staged: Staged_File
 	defer close_staged(s, &staged)
 	if !stage_file(&staged, .Intent, folder, name, text, s.env.fault) {return false}
-	return commit_file(s, &staged) == .Recorded
+	if commit_file(s, &staged) != .Recorded {return false}
+	if made != nil {made^ = staged.id}
+	return true
+}
+
+// Remove the intent this install wrote, once its watermark is recorded. What
+// cannot be removed is judged, and found settled, by the next reconciliation.
+@(private)
+clear_persisted :: proc(s: ^Session, home_root, root_path: string, written: Object_Id) {
+	cleared := Clearance.Unknown
+	stem, named := intent_stem(root_path)
+	leaf, error := strings.concatenate({stem, INTENT_SUFFIX})
+	home, opened := open_bound_dir(home_root)
+	defer if opened {posix.close(home)}
+	if named && error == nil && len(leaf) == len(stem) + len(INTENT_SUFFIX) && opened {
+		if folder, there := dir_at(home, INTENTS_DIR); there {
+			defer posix.close(folder)
+			cleared, _ = clear_intent(s, folder, stem, leaf, written)
+		}
+	}
+	if cleared != .Cleared {
+		say(s, "the install intent is left for the next recovery below: ", home_root, "/", INTENTS_DIR)
+	}
 }
 
 // Keep the release a project publication is made from, bound to the exact record
@@ -168,7 +219,8 @@ publication_facts :: proc(s: ^Session, home, store: posix.FD, store_path: string
 	if described != .Ok {return}
 	files := make([dynamic]Tree_File)
 	total := 0
-	if !collect_at(folder, "", 0, &files, &total) {return}
+	// Listings and paths are freed as each branch ends; only the files stay.
+	if !collect_at(folder, "", 0, &files, &total, runtime.heap_allocator()) {return}
 	tree, summed := tree_digest(files[:])
 	if !summed {return}
 	manifest_hex := hex_of(manifest)
@@ -250,48 +302,79 @@ advance_serial :: proc(s: ^Session, home_root: string, home: posix.FD, serials: 
 	return commit_file(s, &staged, fault != nil && fault.serial_rename, fault != nil && fault.serial_sync) == .Recorded
 }
 
-// Judge one intent or captured intent under the transaction lock.
+// Name an intent that stays. It bears on a question about its registry or its
+// installation; one whose release cannot be learned bears on every registry.
+@(private)
+keep_intent :: proc(
+	s: ^Session,
+	q: Serial_Question,
+	report: ^Serial_Recovery,
+	answer: ^Serial_Answer,
+	why, path, leaf: string,
+	intent: Maybe(px.Serial_Intent) = nil,
+) {
+	report.kept += 1
+	say(s, "catalog serial recovery kept an intent (", why, "): ", path)
+	if known, decoded := intent.?; decoded {
+		if q.registry_id != "" && known.registry_id == q.registry_id {answer.blocked = true}
+		if q.root_path != "" && known.root_path == q.root_path {answer.blocked = true}
+		return
+	}
+	if q.registry_id != "" {answer.blocked = true}
+	if q.root_path == "" {return}
+	// Its name alone says which installation it is for.
+	stem, named := intent_stem(q.root_path)
+	if !named || strings.has_prefix(leaf, stem) {answer.blocked = true}
+}
+
+// Judge one intent or captured intent under the transaction lock. Everything it
+// reads lives in context.allocator, which the caller empties after the call;
+// only counters, the answer and copied diagnostics leave it.
 // lifetime: home and folder are the caller's and stay open for the call.
 @(private)
-recover_one :: proc(s: ^Session, home_root, folder_path: string, home, folder: posix.FD, leaf: string, report: ^Serial_Recovery) {
-	keep :: proc(s: ^Session, report: ^Serial_Recovery, why, path: string) {
-		report.kept += 1
-		say(s, "catalog serial recovery kept an intent (", why, "): ", path)
-	}
+recover_one :: proc(
+	s: ^Session,
+	home_root, folder_path: string,
+	home, folder: posix.FD,
+	leaf: string,
+	q: Serial_Question,
+	report: ^Serial_Recovery,
+	answer: ^Serial_Answer,
+) {
 	path, joined := walk_path(folder_path, leaf)
 	if !joined {
-		keep(s, report, "out of memory", folder_path)
+		keep_intent(s, q, report, answer, "out of memory", folder_path, leaf)
 		return
 	}
 	judged: Object_Id
 	data, mode, status := read_file_at(folder, leaf, px.MAX_INTENT_BYTES, &judged)
 	if status != .Ok || mode & 0o777 != 0o600 {
-		keep(s, report, "unreadable", path)
+		keep_intent(s, q, report, answer, "unreadable", path, leaf)
 		return
 	}
 	intent, decoded := px.decode_intent(data)
 	stem, named := intent_stem(intent.root_path)
 	suffix := CAPTURE_SUFFIX if strings.has_suffix(leaf, CAPTURE_SUFFIX) else INTENT_SUFFIX
 	if !decoded || !named || !strings.has_prefix(leaf, stem) || len(leaf) != len(stem) + len(suffix) {
-		keep(s, report, "damaged", path)
+		keep_intent(s, q, report, answer, "damaged", path, leaf)
 		return
 	}
 	store_path, placed := intent_store(intent, home_root)
 	if !placed {
-		keep(s, report, "names no store", path)
+		keep_intent(s, q, report, answer, "names no store", path, leaf, intent)
 		return
 	}
 	// Neither a link in place of a folder of the store nor a missing store is
 	// followed or made.
 	store, there := open_bound_dir(store_path)
 	if !there {
-		keep(s, report, "its store is not there", path)
+		keep_intent(s, q, report, answer, "its store is not there", path, leaf, intent)
 		return
 	}
 	defer posix.close(store)
 	index_lock, locked := lock_at(store, INDEX_LOCK)
 	if !locked {
-		keep(s, report, "plugin store is busy or has no lock", path)
+		keep_intent(s, q, report, answer, "plugin store is busy or has no lock", path, leaf, intent)
 		return
 	}
 	defer unlock(index_lock)
@@ -302,35 +385,41 @@ recover_one :: proc(s: ^Session, home_root, folder_path: string, home, folder: p
 	serials, known := parse_serials(serial_data, serial_mode, serial_status)
 	if known {facts.serial_known, facts.recorded_serial = true, serials[intent.registry_id]}
 	if !still_at(store_path, store) || !still_at(home_root, home) {
-		keep(s, report, "its store changed", path)
+		keep_intent(s, q, report, answer, "its store changed", path, leaf, intent)
 		return
 	}
 	decision, serial := px.decide_recovery(intent, facts)
 	count: ^int
 	switch decision {
 	case .Blocked:
-		keep(s, report, "evidence is missing", path)
+		keep_intent(s, q, report, answer, "evidence is missing", path, leaf, intent)
 		return
 	case .Mismatch:
-		keep(s, report, "what is installed differs", path)
+		keep_intent(s, q, report, answer, "what is installed differs", path, leaf, intent)
 		return
 	case .Advance:
+		if intent.registry_id == q.registry_id {answer.floor = max(answer.floor, serial)}
+		if q.read_only {return}
 		if !advance_serial(s, home_root, home, serials, intent.registry_id, serial) {
-			keep(s, report, "the catalog serial is not confirmed", path)
+			keep_intent(s, q, report, answer, "the catalog serial is not confirmed", path, leaf, intent)
 			return
 		}
 		count = &report.advanced
 	case .Settled:
+		if q.read_only {return}
 		// The recorded file may stem from a transfer that was never synced.
 		if posix.fsync(home) != .OK {
-			keep(s, report, "the catalog serial is not confirmed", path)
+			keep_intent(s, q, report, answer, "the catalog serial is not confirmed", path, leaf, intent)
 			return
 		}
 		count = &report.settled
 	case .Abandoned:
+		if q.read_only {return}
 		count = &report.abandoned
 	}
 	cleared, at := clear_intent(s, folder, stem, leaf, judged)
+	// The serial is recorded by now, so a file that stays bears on its path alone.
+	path_only := Serial_Question{root_path = q.root_path}
 	switch cleared {
 	case .Cleared:
 		count^ += 1
@@ -339,48 +428,105 @@ recover_one :: proc(s: ^Session, home_root, folder_path: string, home, folder: p
 		say(s, "catalog serial recovery removed an intent and could not confirm it: ", path)
 	case .Retained:
 		left := walk_path(folder_path, at) or_else folder_path
-		keep(s, report, "it could not be removed", left)
+		keep_intent(s, path_only, report, answer, "it could not be removed", left, leaf, intent)
 	case .Unknown:
-		keep(s, report, "its location is unconfirmed, check", folder_path)
+		keep_intent(s, path_only, report, answer, "its location is unconfirmed, check", folder_path, leaf, intent)
 	}
 }
 
-// Reconcile every pending intent with what the stores show. With none it takes
-// no lock and writes nothing. ok is false when the pending intents could not be
-// established, so nothing is known about them. Watermarks only ever rise, and
-// running it again is safe. The caller holds no store lock.
+// Reconcile every pending intent with what the stores show, captures first.
+// With none it takes no lock and writes nothing. ok is false when the pending
+// intents could not be established, so nothing is known about them: a user store
+// that is reached through a link or cannot be opened is such a case, and only a
+// folder that is not there holds no intent. home_root is used as it is spelled
+// and never resolved again. A caller that holds the transaction lock passes the
+// store it locked. Watermarks only ever rise, and running it again is safe. The
+// caller holds no index lock.
 @(private)
-recover_serials :: proc(s: ^Session, home_root: string) -> (report: Serial_Recovery, ok: bool) {
-	folder_path := walk_path(home_root, INTENTS_DIR) or_return
-	switch presence(folder_path) {
-	case .Absent:
-		return report, true
-	case .Unknown:
-		return
-	case .Present:
+reconcile :: proc(s: ^Session, home_root: string, q: Serial_Question, locked: Maybe(Locked_Store) = nil) -> (report: Serial_Recovery, answer: Serial_Answer, ok: bool) {
+	held, bound := locked.?
+	home := held.fd
+	if !bound {
+		found: Descent
+		home, found = walk_dir(home_root)
+		#partial switch found {
+		case .Missing:
+			ok = true
+			return
+		case .Failed:
+			say(s, "the user plugin store is not a readable folder without links: ", home_root)
+			return
+		}
 	}
-	home := open_bound_dir(home_root) or_return
-	defer posix.close(home)
-	transaction, held := lock_at(home, TRANSACTION_LOCK)
-	if !held {
-		say(s, "plugin store is busy or has no lock")
+	defer if !bound {posix.close(home)}
+	folder, found := descend(home, INTENTS_DIR)
+	#partial switch found {
+	case .Missing:
+		ok = true
+		return
+	case .Failed:
+		say(s, "the pending install folder cannot be opened below: ", home_root)
 		return
 	}
-	defer unlock(transaction)
-	folder := dir_at(home, INTENTS_DIR) or_return
 	defer posix.close(folder)
+	transaction := posix.FD(-1)
+	defer unlock(transaction)
+	if !bound {
+		taken: bool
+		transaction, taken = lock_at(home, TRANSACTION_LOCK)
+		if !taken {
+			say(s, "plugin store is busy or has no lock")
+			return
+		}
+	}
+	folder_path := walk_path(home_root, INTENTS_DIR) or_return
 	info: posix.stat_t
 	if posix.fstat(folder, &info) != .OK || mode_of(info) & 0o777 != 0o700 || u32(info.st_uid) != u32(posix.geteuid()) {
 		return
 	}
 	names := list_at(folder) or_return
+	// One record is held at a time, whatever the number of intents.
+	scratch: virtual.Arena
+	if virtual.arena_init_growing(&scratch) != nil {return}
+	defer virtual.arena_destroy(&scratch)
 	// Captures first: one would block the removal of the intent of its key.
 	for suffix in ([2]string{CAPTURE_SUFFIX, INTENT_SUFFIX}) {
 		for leaf in names {
 			// Holders of stages start with a dot and are no evidence.
 			if strings.has_prefix(leaf, ".") || !strings.has_suffix(leaf, suffix) {continue}
-			recover_one(s, home_root, folder_path, home, folder, leaf, &report)
+			{
+				context.allocator = virtual.arena_allocator(&scratch)
+				recover_one(s, home_root, folder_path, home, folder, leaf, q, &report, &answer)
+			}
+			if s.env.fault != nil {s.env.fault.recover_peak = max(s.env.fault.recover_peak, virtual.arena_total_used(&scratch))}
+			virtual.arena_free_all(&scratch)
 		}
 	}
-	return report, true
+	ok = true
+	return
+}
+
+@(private)
+recover_serials :: proc(s: ^Session, home_root: string) -> (report: Serial_Recovery, ok: bool) {
+	report, _, ok = reconcile(s, home_root, {})
+	return
+}
+
+// The reconciliation every acquisition makes before it decides anything. A
+// problem refuses it; floor raises the watermark a dry run compares with.
+@(private)
+pending_refusal :: proc(s: ^Session, home_root: string, q: Serial_Question, locked: Maybe(Locked_Store) = nil) -> (floor: u64, problem: string) {
+	_, answer, ok := reconcile(s, home_root, q, locked)
+	if !ok {return 0, UNCHECKED_INSTALLS}
+	if answer.blocked {return 0, UNRESOLVED_INSTALL}
+	return answer.floor, ""
+}
+
+// Records the watermarks of published installs before a duplicate is refused.
+// What stays unresolved is judged and named again by an acquisition.
+@(private)
+settle_pending :: proc(s: ^Session, home_root: string) {
+	mark := len(s.diag.buf)
+	_, _, _ = reconcile(s, home_root, {})
+	resize(&s.diag.buf, mark)
 }

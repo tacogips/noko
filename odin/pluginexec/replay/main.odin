@@ -145,9 +145,21 @@ recover :: proc(s: ^State, looked: int, cleared, known: bool) -> string {
 	}
 	decision, serial := px.decide_recovery(intent, facts)
 	if decision == .Advance {s.watermark = int(serial)}
+	// A confirmed publication is installed, whatever becomes of the intent.
+	if decision == .Advance || decision == .Settled {s.installed = true}
 	if cleared && (decision == .Advance || decision == .Settled || decision == .Abandoned) {s.intent = false}
 	name, _ := fmt.enum_value_to_string(decision)
 	return name
+}
+
+// The command run again: the production recovery, then the production
+// admission over what it left.
+retry :: proc(s: ^State, serial: int) -> string {
+	switch recover(s, s.iscope, true, true) {
+	case "Blocked", "Mismatch":
+		return "Unresolved"
+	}
+	return acquire(s, serial, true, false)
 }
 
 apply_step :: proc(s: ^State, a: Action) -> bool {
@@ -158,7 +170,7 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 	case "install":
 		s.installed, s.tier, s.disabled, s.drift, s.ambiguous = true, a.a, false, 0, false
 	case "remove":
-		s.installed = false
+		s.installed, s.pubd = false, 0
 	case "tamper":
 		s.drift = a.a
 	case "deny":
@@ -185,6 +197,10 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 		s.watermark = max(s.watermark, s.iserial)
 	case "recover":
 		s.out = recover(s, a.a, a.b == 1, a.c == 1)
+	case "retry":
+		s.out = retry(s, a.a)
+	case "intervene":
+		s.watermark = max(s.watermark, a.a)
 	case "acquire":
 		s.out = acquire(s, a.a, a.b == 1, a.c == 1)
 	case:

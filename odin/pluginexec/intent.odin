@@ -1,6 +1,6 @@
 // The durable intent of a catalog install and what a restart may do with it.
-// Pure: nothing here reads, writes or locks. No command persists an intent yet
-// (SYS-B23 part B2b). Contract: docs/migration/noko-legacy-plugin-exec-acquire.md
+// Pure: nothing here reads, writes or locks; the local adapter persists and
+// reconciles intents around every catalog acquisition. Contract: docs/migration/noko-legacy-plugin-exec-acquire.md
 package pluginexec
 
 import "core:strconv"

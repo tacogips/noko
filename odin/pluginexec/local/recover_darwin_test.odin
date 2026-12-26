@@ -100,26 +100,25 @@ spelled_record :: proc(t: ^testing.T, store: string) -> (string, bool) {
 	return text[len(RECORDS_PREFIX):len(text) - len(RECORDS_SUFFIX)], true
 }
 
-// An intent, then the production install cut before its serial is recorded. A
-// project publication also gets its receipt when asked.
+// The production install cut before its serial is recorded. It leaves its own
+// intent and, for a project, its own receipt, which can be taken away.
 @(private = "file")
 cut_publish :: proc(t: ^testing.T, c: ^Cut, scope: px.Intent_Scope, receipt := true) -> bool {
 	faults := Faults{serial_rename = true}
 	s := cut_session(&faults)
-	intent := cut_intent(c, scope)
-	if !testing.expect(t, persist_intent(&s, c.home, intent)) {return false}
 	manifest, parsed := px.parse_manifest(CUT_MANIFEST)
 	if !testing.expect(t, parsed) {return false}
 	defer px.destroy_manifest(&manifest)
 	store := c.home if scope == .User else c.work
-	code := install(&s, store, c.home, c.files[:], &manifest, c.release.archive_url, &c.release)
+	code := install(&s, store, c.home, store, c.files[:], &manifest, c.release.archive_url, &c.release)
 	said := strings.to_string(s.diag)
 	if !testing.expectf(t, code == EXIT_FAILURE && strings.contains(said, "recorded serial is unchanged"), "%d %s", code, said) {return false}
-	if scope == .Project && receipt {
-		spelled := spelled_record(t, store) or_return
-		return testing.expect(t, write_receipt(&s, c.home, store, intent.root_path, &c.release, c.tree, spelled))
-	}
-	return true
+	if !testing.expect(t, pending(c, scope)) {return false}
+	if scope != .Project {return true}
+	stem, _ := intent_stem(cut_intent(c, scope).root_path)
+	path := join(c.home, RECEIPTS_DIR, strings.concatenate({stem, ".json"}))
+	if !testing.expect(t, exists(path)) {return false}
+	return receipt || testing.expect(t, posix.unlink(cstr(path)) == .OK)
 }
 
 // Each reconciliation opens both stores afresh, as a restarted command would.
@@ -496,4 +495,65 @@ recovery_keeps_what_it_cannot_confirm :: proc(t: ^testing.T) {
 	if !testing.expect(t, posix.unlink(cstr(path)) == .OK && create_file(path, data[:len(data) - 1], 0o600)) {return}
 	if !reconciled(t, &c, {kept = 1}) {return}
 	testing.expect(t, exists(path))
+}
+
+// One record is held at a time: the scratch peak follows the largest tree and
+// not the number of intents.
+@(test)
+a_reconciliation_holds_one_record_at_a_time :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+	TREE :: 1024 * 1024
+	c: Cut
+	defer cut_close(&c)
+	if !cut_open(t, &c) {return}
+	program := make([]u8, TREE)
+	for &b in program {b = '#'}
+	copy(program, CUT_PROGRAM)
+	c.files[1].data = program
+	sum, summed := tree_digest(c.files[:])
+	if !testing.expect(t, summed) {return}
+	c.tree = strings.clone(string(sum[:]))
+
+	// Three equal trees: two projects and the user store. The projects are
+	// published while the user index is empty, which the user's duplicate check
+	// would otherwise refuse, and each cut is reconciled before the next: its
+	// serial is recorded once and the later ones are covered.
+	first_project := c.work
+	second := join(c.root, "second")
+	if !testing.expect(t, private_dir(second)) {return}
+	second_project, rooted := store_root(second)
+	if !testing.expect(t, rooted && create_store(second_project)) {return}
+	Place :: struct {store: string, scope: px.Intent_Scope}
+	places := [3]Place{{first_project, .Project}, {second_project, .Project}, {c.home, .User}}
+	for place, i in places {
+		c.work = place.store if place.scope == .Project else first_project
+		if !cut_publish(t, &c, place.scope) {return}
+		if place.scope == .User && !testing.expect(t, exists(join(c.home, "verified-releases", "demo.json"))) {return}
+		if !reconciled(t, &c, {advanced = 1} if i == 0 else {settled = 1}) {return}
+		if !testing.expect(t, !pending(&c, place.scope)) {return}
+		if !testing.expect_value(t, recorded_serial(t, &c), CUT_SERIAL) {return}
+	}
+	for place in places {
+		c.work = place.store if place.scope == .Project else first_project
+		s := cut_session(nil)
+		if !testing.expect(t, persist_intent(&s, c.home, cut_intent(&c, place.scope))) {return}
+	}
+	// The last one has lost its receipt and stays.
+	c.work = second_project
+	stem, _ := intent_stem(cut_intent(&c, .Project).root_path)
+	receipt := join(c.home, RECEIPTS_DIR, strings.concatenate({stem, ".json"}))
+	if !testing.expect(t, posix.unlink(cstr(receipt)) == .OK) {return}
+	retained := join(c.home, INTENTS_DIR, strings.concatenate({stem, INTENT_SUFFIX}))
+
+	faults: Faults
+	s := cut_session(&faults)
+	report, ok := recover_serials(&s, c.home)
+	said := strings.to_string(s.diag)
+	testing.expectf(t, ok && report == {settled = 2, kept = 1}, "%v: %s", report, said)
+	testing.expect_value(t, faults.recover_reads, 3)
+	testing.expectf(t, faults.recover_peak > TREE && faults.recover_peak < 2 * TREE, "peak %d", faults.recover_peak)
+	// The diagnostic outlives the record it was made from.
+	testing.expect(t, strings.contains(said, retained), said)
+	testing.expect_value(t, recorded_serial(t, &c), CUT_SERIAL)
 }

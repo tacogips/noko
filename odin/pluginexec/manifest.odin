@@ -321,6 +321,12 @@ same_command :: proc(a, b: Command) -> bool {
 	return same_strings(a.args, b.args) && same_strings(a.host_scopes, b.host_scopes)
 }
 
+// An auto-installed action must be the one the publisher signed.
+same_action :: proc(a, b: Action) -> bool {
+	if a.name != b.name || a.executable != b.executable || a.confine != b.confine {return false}
+	return same_strings(a.args, b.args) && same_strings(a.workflow_ids, b.workflow_ids) && same_strings(a.host_scopes, b.host_scopes)
+}
+
 // Hooks that only an explicit download may bring in.
 has_hooks :: proc(m: ^Manifest) -> bool {
 	return m.builds > 0 || m.events > 0 || m.startup > 0

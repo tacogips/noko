@@ -13,18 +13,18 @@ import "core:testing"
 import px ".."
 import reg "../../pluginregistry"
 
-@(private = "file")
+@(private)
 World :: struct {
 	root: string,
 	env:  Env,
 }
 
-@(private = "file")
+@(private)
 MANIFEST :: "id = \"demo\"\nname = \"Demo\"\nversion = \"1.0.0\"\n[[commands]]\nname = \"hello\"\nexecutable = \"run.sh\"\nstdin = \"stream\"\n"
 
 // root/relative, or false. An empty, escaping or cut path never reaches a
 // filesystem call. lifetime: the path lives in allocator.
-@(private = "file")
+@(private)
 within :: proc(root, relative: string, allocator := context.temp_allocator) -> (string, bool) {
 	if len(root) < 2 || root[0] != '/' || relative == "" || relative[0] == '/' {return "", false}
 	if strings.index_byte(root, 0) >= 0 || strings.index_byte(relative, 0) >= 0 {return "", false}
@@ -83,7 +83,7 @@ build_world :: proc(base: string, allocator: runtime.Allocator) -> (w: World, pr
 	return
 }
 
-@(private = "file")
+@(private)
 make_world :: proc(t: ^testing.T) -> (World, bool) {
 	base := string(posix.getenv("TMPDIR"))
 	if base == "" {base = "/tmp"}
@@ -92,7 +92,7 @@ make_world :: proc(t: ^testing.T) -> (World, bool) {
 }
 
 // Only a root that make_world claimed is removed.
-@(private = "file")
+@(private)
 remove_world :: proc(w: World) {
 	context.allocator = context.temp_allocator
 	if w.root == "" {return}
@@ -100,7 +100,7 @@ remove_world :: proc(w: World) {
 }
 
 // Every fixture operation is served from memory or refused before transport.
-@(private = "file")
+@(private)
 fixture_env :: proc(w: World, faults: ^Faults) -> Env {
 	faults.in_memory = true
 	env := w.env
@@ -117,7 +117,7 @@ expect :: proc(t: ^testing.T, result: Result, code: int, text: string) -> bool {
 	return coded && said
 }
 
-@(private = "file")
+@(private)
 installed :: proc(t: ^testing.T, w: World) -> bool {
 	source, placed := within(w.root, "source")
 	if !testing.expect(t, placed) {return false}
@@ -321,7 +321,7 @@ contested_publication :: proc(t: ^testing.T, what: Interference) {
 	session := Session{env = fixture_env(w, &faults)}
 	session.out = strings.builder_make()
 	session.diag = strings.builder_make()
-	code := install(&session, home_root, home_root, files, &manifest, "https://catalog.example.test/demo.zip", &release)
+	code := install(&session, home_root, home_root, home_root, files, &manifest, "https://catalog.example.test/demo.zip", &release)
 	testing.expect_value(t, code, EXIT_FAILURE)
 	diagnostic := strings.to_string(session.diag)
 
@@ -542,7 +542,7 @@ captured_cleanup :: proc(t: ^testing.T, what: Capture_Case) {
 	session := Session{env = fixture_env(w, &faults)}
 	session.out = strings.builder_make()
 	session.diag = strings.builder_make()
-	code := install(&session, home_root, home_root, files, &manifest, "https://catalog.example.test/demo.zip", &release)
+	code := install(&session, home_root, home_root, home_root, files, &manifest, "https://catalog.example.test/demo.zip", &release)
 	testing.expect_value(t, code, EXIT_FAILURE)
 	diagnostic := strings.to_string(session.diag)
 	testing.expect_value(t, rival.before, 2)
@@ -637,7 +637,7 @@ publication_faults_keep_what_the_index_names :: proc(t: ^testing.T) {
 		session := Session{env = fixture_env(w, &faults)}
 		session.out = strings.builder_make()
 		session.diag = strings.builder_make()
-		code := install(&session, home_root, home_root, files, &manifest, "https://catalog.example.test/demo.zip", &release)
+		code := install(&session, home_root, home_root, home_root, files, &manifest, "https://catalog.example.test/demo.zip", &release)
 		testing.expect_value(t, code, EXIT_FAILURE)
 
 		store, loaded := load_store(home_root)
@@ -781,7 +781,7 @@ tree_digest_matches_a_fixed_vector_without_copying_contents :: proc(t: ^testing.
 
 // Refuses allocation number `at`, or the first of `size` bytes, and grants the
 // others.
-@(private = "file")
+@(private)
 Fail_At :: struct {
 	backing:        mem.Allocator,
 	at, size:       int,
@@ -789,7 +789,7 @@ Fail_At :: struct {
 	later:          int, // allocations asked for after the refusal
 }
 
-@(private = "file")
+@(private)
 fail_at_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
 	f := (^Fail_At)(data)
 	#partial switch mode {
@@ -855,7 +855,7 @@ install_release :: proc(t: ^testing.T, w: Release_World, faults: ^Faults, projec
 	session.out = strings.builder_make()
 	session.diag = strings.builder_make()
 	target := project == "" ? w.home_root : project
-	code = install(&session, target, w.home_root, w.files, &manifest, "https://catalog.example.test/demo.zip", &release)
+	code = install(&session, target, w.home_root, target, w.files, &manifest, "https://catalog.example.test/demo.zip", &release)
 	return code, strings.to_string(session.diag)
 }
 
@@ -956,20 +956,20 @@ the_watermark_keeps_every_registry_and_never_falls :: proc(t: ^testing.T) {
 }
 
 // A publisher with a fixed synthetic key.
-@(private = "file")
+@(private)
 Publisher :: struct {
 	private: ed25519.Private_Key,
 	public:  [32]u8,
 }
 
-@(private = "file")
+@(private)
 hex_text :: proc(bytes: []u8) -> string {
 	b := strings.builder_make()
 	for v in bytes {fmt.sbprintf(&b, "%02x", v)}
 	return strings.to_string(b)
 }
 
-@(private = "file")
+@(private)
 publisher_make :: proc(t: ^testing.T, p: ^Publisher) -> bool {
 	seed: [32]u8
 	for &b, i in seed {b = u8(i + 1)}
@@ -981,8 +981,8 @@ publisher_make :: proc(t: ^testing.T, p: ^Publisher) -> bool {
 }
 
 // A ustar archive of the manifest and run.sh.
-@(private = "file")
-release_archive :: proc(manifest: string) -> []u8 {
+@(private)
+release_archive :: proc(manifest: string, script := "#!/bin/sh\nexit 7\n") -> []u8 {
 	out := make([dynamic]u8)
 	member :: proc(out: ^[dynamic]u8, name, mode, content: string) {
 		head: [512]u8
@@ -1001,39 +1001,48 @@ release_archive :: proc(manifest: string) -> []u8 {
 		for len(out) % 512 != 0 {append(out, 0)}
 	}
 	member(&out, "noko-plugin.toml", "0000600", manifest)
-	member(&out, "run.sh", "0000700", "#!/bin/sh\nexit 7\n")
+	member(&out, "run.sh", "0000700", script)
 	for _ in 0 ..< 1024 {append(&out, 0)}
 	return out[:]
 }
 
-@(private = "file")
+@(private)
 Package :: struct {
 	id, command: string,
 }
 
-@(private = "file")
+@(private)
 package_manifest :: proc(p: Package) -> string {
 	return strings.concatenate({"id = \"", p.id, "\"\nname = \"N\"\nversion = \"1.0.0\"\n[[commands]]\nname = \"", p.command,
 		"\"\nexecutable = \"run.sh\"\nstdin = \"stream\"\n"})
 }
 
-@(private = "file")
-signed_index :: proc(p: ^Publisher, packages: []Package, origin := "http://127.0.0.1:9") -> []u8 {
+@(private)
+signed_index :: proc(p: ^Publisher, packages: []Package, origin := "http://127.0.0.1:9", serial: u64 = 1) -> []u8 {
+	ids, manifests := make([]string, len(packages)), make([]string, len(packages))
+	for item, i in packages {ids[i], manifests[i] = item.id, package_manifest(item)}
+	return signed_manifests(p, ids, manifests, origin, serial)
+}
+
+// The index of the releases ids[i] made from manifests[i], each in an archive
+// with script.
+@(private)
+signed_manifests :: proc(p: ^Publisher, ids, manifests: []string, origin := "http://127.0.0.1:9", serial: u64 = 1, script := "#!/bin/sh\nexit 7\n") -> []u8 {
 	key_hex: [64]u8
 	key_id := strings.clone(reg.digest_hex(p.public[:], &key_hex))
 	b := strings.builder_make()
 	strings.write_string(&b, `{"registry":{"id":"local"},"packages":[`)
-	for item, i in packages {
-		manifest := package_manifest(item)
+	for id, i in ids {
+		manifest := manifests[i]
 		manifest_pin := strings.concatenate({"sha256:", hex_of(transmute([]u8)manifest)})
-		archive_pin := strings.concatenate({"sha256:", hex_of(release_archive(manifest))})
-		message := px.signing_message("local", item.id, "1.0.0", "any", manifest_pin, archive_pin, 1)
+		archive_pin := strings.concatenate({"sha256:", hex_of(release_archive(manifest, script))})
+		message := px.signing_message("local", id, "1.0.0", "any", manifest_pin, archive_pin, serial)
 		signature: [64]u8
 		ed25519.sign(&p.private, transmute([]u8)message, signature[:])
 		if i > 0 {strings.write_byte(&b, ',')}
-		fmt.sbprintf(&b, `{{"name":"%s","archiveURL":"%s/%s.tar","archiveSHA256":"%s","pluginRelease":`, item.id, origin, item.id, archive_pin)
-		fmt.sbprintf(&b, `{{"registryId":"local","pluginId":"%s","version":"1.0.0","target":"any","manifestSHA256":"%s",`, item.id, manifest_pin)
-		fmt.sbprintf(&b, `"archiveSHA256":"%s","catalogSerial":1,"manifest":`, archive_pin)
+		fmt.sbprintf(&b, `{{"name":"%s","archiveURL":"%s/%s.tar","archiveSHA256":"%s","pluginRelease":`, id, origin, id, archive_pin)
+		fmt.sbprintf(&b, `{{"registryId":"local","pluginId":"%s","version":"1.0.0","target":"any","manifestSHA256":"%s",`, id, manifest_pin)
+		fmt.sbprintf(&b, `"archiveSHA256":"%s","catalogSerial":%d,"manifest":`, archive_pin, serial)
 		json_string(&b, manifest)
 		fmt.sbprintf(&b, `,"signatures":[{{"algorithm":"ed25519","keyId":"%s","signature":"%s"}}]}}}}`, key_id, hex_text(signature[:]))
 	}
@@ -1042,7 +1051,7 @@ signed_index :: proc(p: ^Publisher, packages: []Package, origin := "http://127.0
 }
 
 // The parents are private directories of this world before anything is removed.
-@(private = "file")
+@(private)
 write_config :: proc(t: ^testing.T, w: World, p: ^Publisher, denied := "") -> bool {
 	for name in ([2]string{".config", ".config/noko"}) {
 		directory, placed := within(w.env.home, name)
@@ -1615,6 +1624,41 @@ a_walk_holds_only_its_active_directories :: proc(t: ^testing.T) {
 		testing.expect_value(t, file.path, wanted[i].path)
 		testing.expect_value(t, string(file.data), string(wanted[i].data))
 	}
+	walks_an_open_directory(t, w, source, wanted, &live, BRANCHES)
+}
+
+// The descriptor walk a reconciliation uses holds the same, whether it
+// finishes or refuses.
+@(private = "file")
+walks_an_open_directory :: proc(t: ^testing.T, w: World, source: string, wanted: []Tree_File, live: ^Live, branches: int) {
+	root, resolved := canonical(source)
+	if !testing.expect(t, resolved) {return}
+	folder, opened := open_bound_dir(root)
+	if !testing.expect(t, opened) {return}
+	defer posix.close(folder)
+	for refused in ([2]bool{false, true}) {
+		if refused {
+			link, named := within(w.root, "source/branches/b07/e07/link")
+			if !testing.expect(t, named && posix.symlink("/etc/hosts", cstr(link)) == .OK) {return}
+		}
+		live.peak = 0
+		files := make([dynamic]Tree_File)
+		total := 0
+		walked := collect_at(folder, "", 0, &files, &total, {live_proc, live})
+		testing.expect_value(t, walked, !refused)
+		testing.expect_value(t, len(live.sizes), 0)
+		testing.expectf(t, live.peak > branches && live.peak < 2 * branches + 60, "peak %d", live.peak)
+		if refused {continue}
+		if !testing.expect_value(t, len(files), len(wanted)) {return}
+		// Listings are sorted per directory and the source walk likewise.
+		for file, i in files {
+			testing.expect_value(t, file.path, wanted[i].path)
+			testing.expect_value(t, string(file.data), string(wanted[i].data))
+		}
+		got, got_ok := tree_digest(files[:])
+		want, want_ok := tree_digest(wanted)
+		testing.expect(t, got_ok && want_ok && got == want)
+	}
 }
 
 @(private = "file")
@@ -2139,4 +2183,97 @@ a_lost_release_name_stops_the_discovery :: proc(t: ^testing.T) {
 	unread := Faults{catalog_index = two, lost_admission = 1, lost_manifest_at = 1}
 	if !balanced(t, w, {"exec", "hello"}, &unread, EXIT_FAILURE, LOOKUP_FAILED, 0) {return}
 	testing.expect(t, unread.fetches == 0 && unread.launches == 0)
+}
+
+// Replaces the installed plugin with another one of the same name between its
+// publication and the reload, record and digests included.
+@(private = "file")
+Substitution :: struct {
+	w:         World,
+	home_root: string,
+	source:    string,
+	done:      bool,
+}
+
+@(private = "file")
+substitute_action :: proc(data: rawptr, point: Install_Point) {
+	x := (^Substitution)(data)
+	if point != .Published {return}
+	index, indexed := within(x.home_root, INDEX_NAME)
+	tree, placed := within(x.home_root, "installed/acting")
+	if !indexed || !placed || posix.unlink(cstr(index)) != .OK || !remove_tree(tree) {return}
+	result := run_node_install({"acting", "--source", x.source}, x.w.env, context.temp_allocator)
+	x.done = result.code == EXIT_OK
+}
+
+// A signed action has its whole argument list before its release is fetched,
+// and what is installed must declare what was signed.
+@(test)
+a_signed_action_is_prepared_before_it_is_acquired :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	ACTION :: "id = \"acting\"\nname = \"N\"\nversion = \"1.0.0\"\n[[actions]]\nname = \"report\"\nexecutable = \"run.sh\"\nargs = [\"fixed\"]\nworkflow_ids = [\"acting/report\"]\n"
+	SCRIPT :: "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$NOKO_PLUGIN_ROOT/words\"\nexit 7\n"
+	argv := []string{"action", "acting", "report", "--loud", "--", "tail", "two words", "--offline"}
+
+	// An action buffers standard input, which here is empty.
+	terminal := posix.dup(posix.STDIN_FILENO)
+	empty := posix.open("/dev/null", {.CLOEXEC})
+	if !testing.expect(t, terminal >= 0 && empty >= 0 && posix.dup2(empty, posix.STDIN_FILENO) == posix.STDIN_FILENO) {return}
+	posix.close(empty)
+	defer {
+		posix.dup2(terminal, posix.STDIN_FILENO)
+		posix.close(terminal)
+	}
+
+	for substituted in ([2]bool{false, true}) {
+		w, made := make_world(t)
+		if !made {return}
+		defer remove_world(w)
+		publisher: Publisher
+		if !publisher_make(t, &publisher) || !write_config(t, w, &publisher) {return}
+		index := signed_manifests(&publisher, {"acting"}, {ACTION}, script = SCRIPT)
+		archive := release_archive(ACTION, SCRIPT)
+		home_root, rooted := store_root(w.env.home)
+		if !testing.expect(t, rooted) {return}
+		words := join(home_root, "installed/acting/words")
+
+		if !substituted {
+			fail := Fail_At{backing = context.temp_allocator, at = 0}
+			faults := Faults{catalog_index = index, catalog_archive = archive, launch_memory = {fail_at_proc, &fail}}
+			result := run_plugin(argv, fixture_env(w, &faults), context.temp_allocator)
+			testing.expect_value(t, fail.hits, 1)
+			testing.expectf(t, result.code == EXIT_FAILURE && strings.contains(result.diagnostic, ARGUMENTS_LOST), "%s", result.diagnostic)
+			testing.expect(t, faults.archive_fetches == 0 && faults.launches == 0)
+			testing.expect(t, !exists(join(home_root, INDEX_NAME)) && !exists(join(home_root, "installed/acting")))
+
+			healthy := Faults{catalog_index = index, catalog_archive = archive}
+			result = run_plugin(argv, fixture_env(w, &healthy), context.temp_allocator)
+			testing.expectf(t, result.code == 7, "%d %s", result.code, result.diagnostic)
+			testing.expect(t, healthy.archive_fetches == 1 && healthy.launches == 1)
+			said, _, _ := read_file(words, 1 << 10)
+			testing.expect_value(t, string(said), "fixed\n--loud\ntail\ntwo words\n--offline\n")
+
+			// Installed, the list is complete before the action is admitted.
+			if !testing.expect(t, posix.unlink(cstr(words)) == .OK) {return}
+			again := Fail_At{backing = context.temp_allocator, at = 0}
+			lost := Faults{refuse_fetch = true, launch_memory = {fail_at_proc, &again}}
+			result = run_plugin(argv, fixture_env(w, &lost), context.temp_allocator)
+			testing.expect_value(t, again.hits, 1)
+			testing.expectf(t, result.code == EXIT_FAILURE && strings.contains(result.diagnostic, ARGUMENTS_LOST), "%s", result.diagnostic)
+			testing.expect(t, lost.launches == 0 && !exists(words))
+			continue
+		}
+
+		source, placed := within(w.root, "other")
+		if !testing.expect(t, placed && private_dir(source)) {return}
+		changed, _ := strings.replace(ACTION, `args = ["fixed"]`, `args = ["changed"]`, 1)
+		if !testing.expect(t, create_file(join(source, "noko-plugin.toml"), transmute([]u8)changed, 0o600)) {return}
+		if !testing.expect(t, create_file(join(source, "run.sh"), transmute([]u8)string(SCRIPT), 0o700)) {return}
+		x := Substitution{w = w, home_root = home_root, source = source}
+		faults := Faults{catalog_index = index, catalog_archive = archive, at = substitute_action, data = &x}
+		result := run_plugin(argv, fixture_env(w, &faults), context.temp_allocator)
+		testing.expect(t, x.done)
+		testing.expectf(t, result.code == EXIT_FAILURE && strings.contains(result.diagnostic, "differs from signed action"), "%d %s", result.code, result.diagnostic)
+		testing.expect(t, faults.launches == 0 && !exists(words))
+	}
 }

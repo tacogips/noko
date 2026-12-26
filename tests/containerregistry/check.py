@@ -93,7 +93,7 @@ def proof():
 
 def native():
     suites = [("odin/containerregistry", 6, []), ("odin/containerregistry/store", 6, [FAULTS]),
-              ("odin/containercli", 5, [])]
+              ("odin/containercli", 11, [])]
     binaries = {}
     for mode in check_modes.select(["-debug", "-o:speed"]):
         tag = mode.lstrip("-").replace(":", "-")
@@ -170,7 +170,7 @@ def model():
 
     for label, (file, before, after) in MUTANTS.items():
         tree = WORK / f"mutant-{label}"
-        for part in ["odin/containerregistry", "odin/containercli", "vendor/raven/quint-odin"]:
+        for part in ["odin/containerregistry", "odin/containercli", "odin/childfds", "vendor/raven/quint-odin"]:
             shutil.copytree(ROOT / part, tree / part, ignore=lambda d, names: [
                 n for n in names if not (pathlib.Path(d, n).is_dir() or n.endswith(".odin"))
                 or n.endswith("_test.odin")])

@@ -715,7 +715,7 @@ SUITES = {
         a_step_refuses_scopes_backends_and_long_arguments the_target_digest_changes_with_every_field
         a_serial_intent_round_trips_and_refuses_damage
         recovery_advances_only_a_confirmed_matching_publication
-        a_lost_allocation_refuses_the_whole_document
+        a_lost_allocation_refuses_the_whole_document arguments_are_parsed_without_allocating
     """,
     "pluginexec/local": """
         archive_addresses_follow_the_catalog zip_bounds_are_checked
@@ -743,6 +743,17 @@ SUITES = {
         resolve_refuses_what_a_step_cannot_confine resolve_releases_all_when_memory_fails
         a_cut_install_is_reconciled_from_what_was_published
         recovery_keeps_what_it_cannot_confirm
+        concurrent_launches_keep_their_own_input standard_input_is_whole_or_refused
+        a_child_without_its_input_never_runs a_plugin_child_inherits_no_high_descriptor
+        an_interrupted_wait_still_reaps a_child_is_given_every_argument_or_nothing
+        a_lost_argument_list_acquires_and_launches_nothing
+        a_request_needs_no_allocation_to_be_parsed a_lost_executable_read_is_not_drift
+        a_cut_acquisition_is_reconciled_before_the_next_decides
+        a_reconciliation_holds_one_record_at_a_time
+        a_plugin_child_that_cannot_close_a_descriptor_never_runs
+        a_signed_action_is_prepared_before_it_is_acquired
+        a_user_store_replaced_by_a_link_is_not_followed
+        a_publication_in_the_other_scope_is_seen_before_this_one
     """,
     "nodecatalog": """
         test_builtins_are_the_executable_kinds test_query_is_literal_contiguous_bytes

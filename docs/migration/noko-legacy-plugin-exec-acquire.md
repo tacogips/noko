@@ -193,10 +193,12 @@ child arguments so child operands cannot redirect store or policy roots.
   holder; anything else stays and is named. A failed rename or directory
   sync after the record is published keeps the plugin and fails, saying whether
   the recorded serial is unchanged, written but not confirmed durable, or not
-  confirmed at all. No command recovers such a serial before the next duplicate
-  check yet. The decision in `odin/pluginexec/intent.odin` is modelled and
-  replayed, and its storage and reconciliation are written in
-  `odin/pluginexec/local/recover_darwin.odin`; no command calls them. A confirmed publication
+  confirmed at all. The next acquisition recovers such a serial: registry
+  install, download and automatic acquisition reconcile the pending intents
+  home-wide before they judge a duplicate or a rollback, and the install does so
+  again under its transaction lock before the last admission. The decision is in
+  `odin/pluginexec/intent.odin`, its storage and reconciliation in
+  `odin/pluginexec/local/recover_darwin.odin`. A confirmed publication
   settles or advances it only when release evidence bound to that publication,
   supplied by the caller and never taken from the intent, the file digests or a
   stage, names the same registry, plugin, version, target and archive digest and
@@ -219,6 +221,10 @@ child arguments so child operands cannot redirect store or policy roots.
     A missing store or lock, a failed sync, a changed record, missing evidence
     or a damaged intent keeps the intent. With no intent folder it reads nothing
     and writes nothing.
+  * The user store is `.noko/plugins` below the resolved HOME, as spelled: it is
+    never resolved again, also under the transaction lock. Only a folder that is
+    not there holds no intent. A link, another kind of object or a failed open
+    on the way refuses every catalog acquisition and every install.
   * An intent is removed in two steps. It is moved to `<same>.capture`, and only
     the file that was judged is deleted there. Another file that was moved goes
     back while the intent name is free and otherwise stays captured. A captured
@@ -230,9 +236,21 @@ child arguments so child operands cannot redirect store or policy roots.
   * A watermark is only raised, for the intent's registry, and the intent goes
     only after that file is synced and confirmed, or already covers the serial,
     or nothing was published.
-  * Still open (SYS-B23 part B2b.2): every acquisition path has to reconcile
-    before its duplicate and rollback checks, without writing in a dry run, and
-    write the intent and the project receipt before its effects.
+  * A dry run reconciles read-only: it writes and removes nothing and judges
+    rollback against the watermark that recovery would record.
+  * A pending intent of the requested registry, or of the installation path,
+    that cannot be resolved refuses the acquisition and names the file that
+    stays. An intent that cannot be decoded refuses every registry. A project
+    store that was deleted with an intent pending keeps blocking its registry
+    until the named file is removed.
+  * The install persists the exact intent before its first effect, binding the
+    tree digest, and writes the user sidecar or the project receipt before the
+    index is published. A receipt grants no trust. An intent that cannot be
+    recorded installs nothing.
+  * A catalog install reads both scopes again under the transaction lock, so a
+    publication that finished in the other one refuses it as installed. It takes
+    the index locks in path order and does not create a store to look into it. A
+    source install looks at its target scope alone.
   The plugin index and a verified sidecar are replaced
   through the same kind of owned stage, in a `.index.*` or `.sidecar.*` holder
   beside the file: no staging name is removed before it is created, and a file
@@ -272,12 +290,21 @@ child arguments so child operands cannot redirect store or policy roots.
   if the action lacks a workflow binding or executable entrypoint, or if the
   manifest digest, manifest ID or pinned binary digest drifted since
   registration.
+* An action that is acquired first has its whole argument list (declaration,
+  options, trailing words) prepared before the release is downloaded. What is
+  then installed must declare the same executable, arguments, workflow bindings,
+  host scopes and confinement as the signed action. An installed action has its
+  list prepared before it is admitted.
 * Compute required trust tier from declared `host_scopes` (`Read` when empty,
   `Write` for write scopes, `Emit` for emit/admin scopes) and require the
   recorded `trust_tier` to be present and at least the required tier.
 * Launch the pinned fixture executable in a confined child process with a
   scrubbed environment, trailing arguments, bounded stdin up to 8 MiB and
   forwarded stdout and stderr.
+  Standard input is copied into a private file that is unlinked at creation and
+  belongs to one invocation. A short or failed transfer, or more than 8 MiB,
+  launches nothing. Every argument and environment string is prepared before the
+  fork, and the child keeps no descriptor above its three streams.
 
 ### `noko plugin exec`
 

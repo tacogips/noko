@@ -271,6 +271,7 @@ depends = ["builds:prepare", "build:http-tls"]
 run = [
   "python .agents/skills/odin-package-design/scripts/deps.py vendor/miko/agent --forbid vendor/miko/claude --forbid vendor/miko/codex",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/renameexcl --forbid vendor --forbid odin/cmd --forbid odin/pkgstore --forbid odin/pluginexec",
+  "python .agents/skills/odin-package-design/scripts/deps.py odin/childfds --forbid vendor --forbid odin/cmd --forbid odin/containercli --forbid odin/pluginexec",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/cliargs --forbid vendor/miko --forbid odin/adapter",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/adapter --require vendor/miko/agent --forbid odin/cliargs",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/storage --forbid vendor --forbid odin/cmd --forbid odin/adapter --forbid odin/runhost",

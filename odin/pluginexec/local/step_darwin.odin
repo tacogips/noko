@@ -112,8 +112,9 @@ resolve_scratch :: proc(env: Env, want: px.Step_Want, target: ^Step_Target, allo
 	action := matching[0].action
 	required, known := px.required_tier(action.host_scopes, false)
 	if !known {return .Untrusted}
-	data, binary_ok := pinned_executable(chosen, action.executable)
-	if refusal := px.step_admit(action, launch_facts(chosen, required, binary_ok)); refusal != .None {
+	data, pin := pinned_executable(chosen, action.executable, env.fault)
+	if pin == .Lost {return .Memory}
+	if refusal := px.step_admit(action, launch_facts(chosen, required, pin == .Pinned)); refusal != .None {
 		return refusal
 	}
 	found := px.Step_Facts {
