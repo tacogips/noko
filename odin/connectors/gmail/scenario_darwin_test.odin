@@ -83,11 +83,13 @@ Fault :: enum {
 	Begin_Refused, // no write or exclusive lock
 	Rollback_Refused, // the lock is not given back
 	Usage_Refused, // the budget row is not read
+	Step_Refused, // a gated step is judged as failed
 }
 
 // The store calls whose answer a scenario judges before its next step. Each one
 // is counted, and call number at of the faulted kind answers with the fault.
-// reconciles counts reconcile_commit, which is never faulted. copies counts the
+// reconciles counts reconcile_commit, which is never faulted. digests counts
+// runs of run_digest and compared the blocks that check their output. copies counts the
 // cursor copies of calls_stage, one before each of its transitions. statements
 // counts setup statements, runs the dispatched collection runs, steps the runs
 // of the provider host and reads its reads of the budget row.
@@ -102,6 +104,39 @@ Calls :: struct {
 	copies:                             int,
 	creates, locks, statements, runs:   int,
 	begins, rollbacks, reads, steps:    int,
+	gated:                              int, // calls of calls_step
+	digests, compared:                  int,
+}
+
+// One step that a later one depends on. The caller has made it and says in ok
+// what came of it; call number at of Step_Refused judges it as failed. On false
+// there is one report and nothing may follow. A caller that owns what the step
+// opened defers its release before asking.
+@(private)
+calls_step :: proc(c: ^Calls, ok: bool, what: string, loc := #caller_location) -> bool {
+	c.gated += 1
+	refused := c.fault == .Step_Refused && c.gated == c.at
+	return needed(ok && !refused, what, c.data, c.report, loc)
+}
+
+// Runs a scenario whose dependencies are gated by calls_step, clean and then
+// once more with each step refused in turn. A refused step is one report, and
+// no later step runs, so nothing that depends on it is sent, offered or
+// compared. counts judges what each run did, at being the refused step and 0 the
+// clean run.
+@(private)
+refuse_each_step :: proc(t: ^testing.T, run: proc(t: ^testing.T, calls: ^Calls), counts: proc(t: ^testing.T, calls: ^Calls, at: int) = nil, loc := #caller_location) {
+	clean := Calls{report = report_to_test, data = t}
+	run(t, &clean)
+	testing.expect(t, clean.gated > 0, "the scenario has no gated step", loc = loc)
+	if counts != nil {counts(t, &clean, 0)}
+	for at in 1 ..= clean.gated {
+		reports := 0
+		calls := Calls{report = count_report, data = &reports, fault = .Step_Refused, at = at}
+		run(t, &calls)
+		testing.expectf(t, reports == 1 && calls.gated == at, "step %d refused: %d reports, %d steps", at, reports, calls.gated, loc = loc)
+		if counts != nil {counts(t, &calls, at)}
+	}
 }
 
 // A statement that a scenario depends on, such as a trigger or an update of the

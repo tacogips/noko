@@ -43,16 +43,20 @@ drop_root ::proc(root: string) {
 }
 
 // Commits one page as a run does. uncertain says that the store may hold it,
-// so the handle may not be used again before a reconciliation.
+// so the handle may not be used again before a reconciliation. offers, when
+// given, counts the pages that reach the store.
 @(private)
-publish ::proc(s: ^Store, key: string, c: ^Collection, ids: []string, next: string) -> (st: Status, uncertain: bool) {
+publish ::proc(s: ^Store, key: string, c: ^Collection, ids: []string, next: string, offers: ^int = nil) -> (st: Status, uncertain: bool) {
 	before := c.gen
 	// Invalid is no answer of a commit: the page was never offered.
 	cursor, cerr := strings.clone(c.cursor, context.temp_allocator)
 	if cerr != nil {return .Invalid, false}
-	pg := Page{gen = c.gen, cursor = cursor, items = items(..ids), next = next}
+	rows, built := items(..ids)
+	if !built {return .Invalid, false}
+	pg := Page{gen = c.gen, cursor = cursor, items = rows, next = next}
 	if st = page_admit(c, .Granted, false); st != .Ok {return}
 	if st = page_commit(c, pg, .Granted, false); st != .Ok {return}
+	if offers != nil {offers^ += 1}
 	return store_commit_page(s, key, before, pg, c)
 }
 
@@ -135,8 +139,8 @@ scenario :: proc(t: ^testing.T, command, q: string, principal := "p1", loc := #c
 
 // publish with the expected status. A scenario stops on false.
 @(private)
-published :: proc(t: ^testing.T, s: ^Store, key: string, c: ^Collection, ids: []string, next: string, want := Status.Ok, loc := #caller_location) -> bool {
-	st, uncertain := publish(s, key, c, ids, next)
+published :: proc(t: ^testing.T, s: ^Store, key: string, c: ^Collection, ids: []string, next: string, want := Status.Ok, loc := #caller_location, offers: ^int = nil) -> bool {
+	st, uncertain := publish(s, key, c, ids, next, offers)
 	testing.expect_value(t, st, want, loc = loc)
 	testing.expect(t, !uncertain, "the outcome of the commit is unknown", loc = loc)
 	return may_continue(st, uncertain, want)
@@ -202,12 +206,16 @@ refused_copies :: proc(t: ^testing.T, calls: ^Calls) {
 	}
 	defer collection_destroy(&held)
 	if !loaded_head(there, lst, calls.data, calls.report) {return}
-	testing.expect(t, exec(&writer, "BEGIN IMMEDIATE"), "the load left its transaction open")
-	testing.expect(t, exec(&writer, "ROLLBACK"))
+	// The load left no transaction open. A lock that is not given back ends with
+	// the handle, which then writes nothing more.
+	if !calls_begin(calls, &writer, "BEGIN IMMEDIATE") || !calls_rollback(calls, &writer) {return}
 
 	// A page that is reported as written is durable for another handle.
 	before := held.gen
-	pg := Page{gen = held.gen, cursor = strings.clone(held.cursor, context.temp_allocator), items = items("B")}
+	more, built := items("B")
+	cursor, cerr := strings.clone(held.cursor, context.temp_allocator)
+	if !calls_step(calls, built && cerr == nil, "the next page was not built") {return}
+	pg := Page{gen = held.gen, cursor = cursor, items = more}
 	if !testing.expect_value(t, page_commit(&held, pg, .Granted, false), Status.Ok) {return}
 	writing := refusing(len("COMMIT") + 1)
 	wrote: Status
@@ -279,6 +287,9 @@ check_refused_copies :: proc(t: ^testing.T) {
 		{.Head_Missing, 3, 1, 3, 2},
 		{.Head_Failed, 3, 1, 3, 2},
 		{.Head_Empty, 3, 1, 3, 2},
+		{.Begin_Refused, 1, 0, 2, 1},
+		{.Rollback_Refused, 1, 0, 2, 1},
+		{.Step_Refused, 1, 0, 2, 1}, // the next page
 	}
 	for row in rows {
 		reports := 0
@@ -289,41 +300,55 @@ check_refused_copies :: proc(t: ^testing.T) {
 	}
 }
 
+// The rows of a page whose digest is measured: the first ones with snippet and
+// the last with last. ok is false when the rows or an id had no memory.
+@(private = "file")
+measured_rows :: proc(count: int, snippet, last: string) -> (rows: []Item, ok: bool) {
+	built, err := make([]Item, count, context.temp_allocator)
+	if err != nil {return nil, false}
+	for i in 0 ..< count {
+		id := fmt.tprintf("m%02d", i)
+		if len(id) == 0 {return nil, false}
+		built[i] = Item{id, "t1", snippet if i < count - 1 else last}
+	}
+	return built, true
+}
+
 // The answer of digest may be MAX_OUTPUT bytes, the envelope counted, and not
 // one more. Snippets with quotes and line breaks grow when they are written.
 @(private = "file")
-check_digest_cap :: proc(t: ^testing.T) {
+digest_cap :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
-	path := fmt.tprintf("%s/gmail.db", root)
+	path := db_path(root)
 	ctx := Context{principal = "p1"}
 	s, st := store_open(path, true)
-	testing.expect_value(t, st, Status.Ok)
 	defer store_close(&s)
+	if !calls_step(calls, len(path) > 0 && st == .Ok, "the store does not open") {return}
 
 	// 17 messages of 60000 bytes and a last one that takes up the rest.
 	ROWS :: 18
-	plain := strings.repeat("x", 59_996, context.temp_allocator)
-	snippet := strings.concatenate({`"\`, "\n\t", plain}, context.temp_allocator)
-	page :: proc(snippet, last: string) -> []Item {
-		rows := make([]Item, ROWS, context.temp_allocator)
-		for i in 0 ..< ROWS {rows[i] = Item{fmt.tprintf("m%02d", i), "t1", snippet if i < ROWS - 1 else last}}
-		return rows
-	}
+	plain, perr := strings.repeat("x", 59_996, context.temp_allocator)
+	if !calls_step(calls, perr == nil, "there is no filler") {return}
+	snippet, serr := strings.concatenate({`"\`, "\n\t", plain}, context.temp_allocator)
+	if !calls_step(calls, serr == nil, "there is no snippet") {return}
 	room := MAX_OUTPUT - len(`{"ok":true,"data":`) - len("}")
 	probe := collection_make(context.allocator)
 	defer collection_destroy(&probe)
-	testing.expect_value(t, page_commit(&probe, Page{items = page(snippet, "")}, .Granted, false), Status.Ok)
+	first, made_first := measured_rows(ROWS, snippet, "")
+	if !calls_step(calls, made_first, "there are no rows") {return}
+	if !calls_step(calls, page_commit(&probe, Page{items = first}, .Granted, false) == .Ok, "the measured page is refused") {return}
 	bare, made := digest(&probe, context.allocator)
 	defer delete(bare)
-	testing.expect(t, made)
+	if !calls_step(calls, made, "the measured digest was not rendered") {return}
 	// Each further byte of the last snippet is one byte of output.
 	pad := room - len(bare)
-	if !testing.expectf(t, pad > 0 && pad < 60_000, "pad %d", pad) {return}
+	if !calls_step(calls, pad > 0 && pad < 60_000, "the padding is out of range") {return}
 
 	// In the last row the items end exactly at the bound, two bytes past atcap
 	// with its closing brackets, and one of them has an attachment.
 	tail := [1]Attachment{att_of("m00", "k", "1")}
+	if !calls_step(calls, len(tail[0].filename) > 0, "there is no attachment") {return}
 	for row in ([]struct {
 		q:     string,
 		extra: int,
@@ -332,22 +357,26 @@ check_digest_cap :: proc(t: ^testing.T) {
 	}{{"atcap", 0, nil, .Ok}, {"over", 1, nil, .Limit}, {"tail", 2, tail[:], .Limit}}) {
 		req, key, keyed := scenario(t, "digest", row.q)
 		if !keyed {return}
-		testing.expect_value(t, store_create(&s, key), Status.Ok)
+		if !calls_step(calls, store_create(&s, key) == .Ok, "there is no new head") {return}
 		c, found, lst := store_load(&s, key, context.allocator)
-		testing.expect(t, found && lst == .Ok)
 		defer collection_destroy(&c)
-		last := strings.repeat("x", pad + row.extra, context.temp_allocator)
-		pg := Page{items = page(snippet, last), attachments = row.atts}
-		testing.expect_value(t, page_commit(&c, pg, .Granted, false), Status.Ok)
+		if !calls_step(calls, found && lst == .Ok, "there is no head to build on") {return}
+		last, lerr := strings.repeat("x", pad + row.extra, context.temp_allocator)
+		if !calls_step(calls, lerr == nil, "there is no last snippet") {return}
+		rows, built := measured_rows(ROWS, snippet, last)
+		if !calls_step(calls, built, "there are no rows") {return}
+		pg := Page{items = rows, attachments = row.atts}
+		if !calls_step(calls, page_commit(&c, pg, .Granted, false) == .Ok, "the page is refused") {return}
+		calls.commits += 1
 		wrote, uncertain := store_commit_page(&s, key, 0, pg, &c)
-		testing.expect(t, wrote == .Ok && !uncertain)
-		if !may_continue(wrote, uncertain, .Ok) {return}
+		if !calls_step(calls, wrote == .Ok && !uncertain, "the page was not written") {return}
 
 		env := Env{ctx = &ctx, store_root = root}
 		out := strings.builder_make(context.allocator)
 		defer strings.builder_destroy(&out)
-		strings.write_string(&out, "kept|")
+		if !calls_step(calls, strings.write_string(&out, "kept|") == len("kept|"), "there is no prefix") {return}
 		rendered = 0
+		calls.digests += 1
 		testing.expect_value(t, run_digest(&env, req, &out), row.want)
 		// No attachment is rendered when its list cannot follow the items.
 		if row.atts != nil {testing.expect_value(t, rendered, ROWS)}
@@ -359,104 +388,156 @@ check_digest_cap :: proc(t: ^testing.T) {
 		} else {
 			testing.expect_value(t, got, "kept|")
 		}
+		calls.compared += 1
 	}
+}
+
+// What digest_cap had done when step at was refused: each of the three rows
+// writes its page at step 14, 21 or 28 and is rendered after its prefix at step
+// 15, 22 or 29.
+@(private = "file")
+digest_cap_counts :: proc(t: ^testing.T, calls: ^Calls, at: int) {
+	offers, runs := 3, 3
+	if at > 0 {
+		offers, runs = 0, 0
+		for step in ([]int{14, 21, 28}) {
+			if step <= at {offers += 1}
+			if step + 1 < at {runs += 1}
+		}
+	}
+	testing.expectf(t, calls.commits == offers && calls.digests == runs && calls.compared == runs,
+		"step %d refused: %d offers, %d digests, %d compared", at, calls.commits, calls.digests, calls.compared)
+}
+
+// What digest_absence had done when step at was refused. The one page is
+// offered at step 8.
+@(private = "file")
+digest_absence_counts :: proc(t: ^testing.T, calls: ^Calls, at: int) {
+	offers := 1 if at == 0 || at >= 8 else 0
+	runs: int
+	switch {
+	case at == 0:
+		runs = 6
+	case at <= 2:
+		runs = 0
+	case at == 3:
+		runs = 2
+	case at == 4:
+		runs = 3
+	case:
+		runs = 4
+	}
+	testing.expectf(t, calls.commits == offers && calls.digests == runs && calls.compared == runs,
+		"step %d refused: %d offers, %d digests, %d compared", at, calls.commits, calls.digests, calls.compared)
 }
 
 // A digest says "not collected" only for a folder, file or key that is not
 // there; a store that cannot be opened is a storage failure. Nothing is made.
 @(private = "file")
-check_digest_absence :: proc(t: ^testing.T) {
+digest_absence :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
-	path := fmt.tprintf("%s/gmail.db", root)
-	cpath := strings.clone_to_cstring(path, context.temp_allocator)
+	path := db_path(root)
+	cpath, cerr := strings.clone_to_cstring(path, context.temp_allocator)
+	if !calls_step(calls, len(path) > 0 && cerr == nil, "there is no path") {return}
+	// A scenario that stops with the directory in the way still removes it.
+	defer posix.rmdir(cpath)
 	collected, key, ckeyed := scenario(t, "digest", "x")
 	other, _, okeyed := scenario(t, "digest", "y")
 	if !ckeyed || !okeyed {return}
 	ctx := Context{principal = "p1"}
 
-	run :: proc(t: ^testing.T, ctx: ^Context, folder: string, req: Request, want: Status, reason: Reason, output := "", loc := #caller_location) {
+	run :: proc(t: ^testing.T, calls: ^Calls, ctx: ^Context, folder: string, req: Request, want: Status, reason: Reason, output := "", loc := #caller_location) {
 		env := Env{ctx = ctx, store_root = folder}
 		out := strings.builder_make(context.allocator)
 		defer strings.builder_destroy(&out)
+		calls.digests += 1
 		testing.expect_value(t, run_digest(&env, req, &out), want, loc = loc)
 		testing.expect_value(t, env.reason, reason, loc = loc)
 		testing.expect_value(t, env.requests, 0, loc = loc)
 		testing.expect_value(t, strings.to_string(out), output, loc = loc)
+		calls.compared += 1
 	}
 	info: posix.stat_t
 	nowhere := fmt.tprintf("%s/none", root)
-	run(t, &ctx, nowhere, collected, .Invalid, .Not_Collected)
-	testing.expect(t, posix.lstat(strings.clone_to_cstring(nowhere, context.temp_allocator), &info) != .OK)
-	run(t, &ctx, root, collected, .Invalid, .Not_Collected)
+	cnowhere, nerr := strings.clone_to_cstring(nowhere, context.temp_allocator)
+	if !calls_step(calls, len(nowhere) > 0 && nerr == nil, "there is no missing path") {return}
+	run(t, calls, &ctx, nowhere, collected, .Invalid, .Not_Collected)
+	testing.expect(t, posix.lstat(cnowhere, &info) != .OK)
+	run(t, calls, &ctx, root, collected, .Invalid, .Not_Collected)
 	testing.expect(t, posix.lstat(cpath, &info) != .OK)
 
-	testing.expect(t, posix.mkdir(cpath, transmute(posix.mode_t)u16(0o700)) == .OK)
-	run(t, &ctx, root, collected, .Storage, .None)
-	testing.expect(t, posix.rmdir(cpath) == .OK)
+	if !calls_step(calls, posix.mkdir(cpath, transmute(posix.mode_t)u16(0o700)) == .OK, "there is no directory in the way") {return}
+	run(t, calls, &ctx, root, collected, .Storage, .None)
+	if !calls_step(calls, posix.rmdir(cpath) == .OK, "the directory stays") {return}
 
 	// Without the path of the database there is no answer about it.
 	short := refusing(len(path))
 	{
 		context.temp_allocator = flaky_allocator(&short)
-		run(t, &ctx, root, collected, .Storage, .None)
+		run(t, calls, &ctx, root, collected, .Storage, .None)
 	}
 	testing.expect_value(t, short.refused, len(path))
 
 	want: string
 	{
 		s, st := store_open(path, true)
-		testing.expect_value(t, st, Status.Ok)
 		defer store_close(&s)
-		testing.expect_value(t, store_create(&s, key), Status.Ok)
+		if !calls_step(calls, st == .Ok, "the store does not open") {return}
+		if !calls_step(calls, store_create(&s, key) == .Ok, "there is no new head") {return}
 		c, found, lst := store_load(&s, key, context.allocator)
-		testing.expect(t, found && lst == .Ok)
 		defer collection_destroy(&c)
-		if !published(t, &s, key, &c, {"A"}, "") {return}
-		want = strings.concatenate({`{"ok":true,"data":`, digest(&c, context.temp_allocator), "}"}, context.temp_allocator)
+		if !calls_step(calls, found && lst == .Ok, "there is no head to build on") {return}
+		if !calls_step(calls, published(t, &s, key, &c, {"A"}, "", offers = &calls.commits), "the page was not published") {return}
+		text, rendered_it := digest(&c, context.temp_allocator)
+		if !calls_step(calls, rendered_it, "the digest was not rendered") {return}
+		werr: mem.Allocator_Error
+		want, werr = strings.concatenate({`{"ok":true,"data":`, text, "}"}, context.temp_allocator)
+		if !calls_step(calls, werr == nil, "the expected answer was not kept") {return}
 	}
-	run(t, &ctx, root, other, .Invalid, .Not_Collected)
-	run(t, &ctx, root, collected, .Ok, .None, want)
+	run(t, calls, &ctx, root, other, .Invalid, .Not_Collected)
+	run(t, calls, &ctx, root, collected, .Ok, .None, want)
 }
 
 // A COMMIT that a reader blocks is uncertain. It is never a success, and the
 // reopened store decides what landed before any further page.
 @(private = "file")
-check_uncertain_commit :: proc(t: ^testing.T) {
+uncertain_commit :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
-	path := fmt.tprintf("%s/gmail.db", root)
+	path := db_path(root)
 	_, key, keyed := scenario(t, "collect", "x")
 	if !keyed {return}
 	writer, wst := store_open(path, true)
-	testing.expect_value(t, wst, Status.Ok)
 	defer store_close(&writer)
-	testing.expect_value(t, store_create(&writer, key), Status.Ok)
+	if !calls_step(calls, wst == .Ok, "the store does not open") {return}
+	if !calls_step(calls, store_create(&writer, key) == .Ok, "there is no new head") {return}
 	c, found, lst := store_load(&writer, key, context.allocator)
-	testing.expect(t, found && lst == .Ok)
 	defer collection_destroy(&c)
+	if !calls_step(calls, found && lst == .Ok, "there is no head to build on") {return}
 
 	reader, rst := store_open(path, false)
-	testing.expect_value(t, rst, Status.Ok)
 	defer store_close(&reader)
-	testing.expect(t, exec(&reader, "BEGIN; SELECT count(*) FROM heads"))
+	if !calls_step(calls, rst == .Ok, "the reader does not open") {return}
+	if !calls_step(calls, calls_lock(calls, &reader), "the reader holds no lock") {return}
 	before := c.gen
 	// One attempt. The scenarios stop here, and so nothing else uses writer.
+	calls.commits += 1
 	wrote, uncertain := publish(&writer, key, &c, {"A"}, "p2")
-	testing.expect_value(t, wrote, Status.Storage)
-	testing.expect(t, uncertain)
+	if !calls_step(calls, wrote == .Storage && uncertain, "the blocked COMMIT is not uncertain") {return}
 	testing.expect(t, !may_continue(wrote, uncertain, .Ok))
-	testing.expect(t, exec(&reader, "ROLLBACK"))
+	if !calls_step(calls, exec(&reader, "ROLLBACK"), "the read lock was not released") {return}
 
+	// The uncertain writer is retired. Only a live fresh handle reconciles.
 	store_close(&writer)
 	fresh, fst := store_open(path, true)
-	testing.expect_value(t, fst, Status.Ok)
 	writer = fresh
+	if !calls_step(calls, fst == .Ok, "the store does not reopen") {return}
 	// Nothing landed: the head is where it was and the page is not there.
-	testing.expect_value(t, store_reconcile(&writer, key, before, &c), Status.Storage)
+	if !calls_step(calls, store_reconcile(&writer, key, before, &c) == .Storage, "the reconciliation says otherwise") {return}
 	durable, there, dst := store_load(&writer, key, context.allocator)
-	testing.expect(t, there && dst == .Ok)
 	defer collection_destroy(&durable)
+	if !calls_step(calls, there && dst == .Ok, "there is no durable head") {return}
 	testing.expect_value(t, durable.gen, before)
 	testing.expect_value(t, len(durable.rows), 0)
 }
@@ -602,12 +683,12 @@ store_commits_reload_and_dedup_across_restart :: proc(t: ^testing.T) {
 	check_commit_guard(t)
 	check_insert_setup(t)
 	check_insert_work(t)
-	check_uncertain_commit(t)
+	refuse_each_step(t, uncertain_commit)
 	check_refused_copies(t)
 	check_kept_digests(t)
 	check_moved_continuation(t)
-	check_digest_absence(t)
-	check_digest_cap(t)
+	refuse_each_step(t, digest_absence, digest_absence_counts)
+	refuse_each_step(t, digest_cap, digest_cap_counts)
 	root := make_root(t)
 	defer drop_root(root)
 	path := fmt.tprintf("%s/gmail.db", root)
@@ -829,87 +910,102 @@ store_rejects_a_foreign_or_corrupt_head :: proc(t: ^testing.T) {
 	testing.expect_value(t, ost, Status.Storage)
 }
 
+// What the writer commits while the reader's load is between its reads.
+@(private = "file")
+Second :: struct {
+	// lifetime: the scenario's, which outlives the load that runs the hook.
+	calls: ^Calls,
+	s:     ^Store,
+	key:   string,
+	runs:  int,
+	ok:    bool, // the commit inside the load is known to have landed
+}
+
+// One page of id with an attachment, on the head that s holds. On false there
+// was one report and the page may or may not have been offered.
+@(private = "file")
+commit_page_of :: proc(calls: ^Calls, s: ^Store, key, id, next: string) -> bool {
+	c, found, st := store_load(s, key, context.allocator)
+	defer collection_destroy(&c)
+	if !calls_step(calls, found && st == .Ok, "there is no head to build on") {return false}
+	items := [?]Item{item_of(id, "t1")}
+	atts := [?]Attachment{att_of(id, "a1", "1")}
+	cursor, cerr := strings.clone(c.cursor, context.temp_allocator)
+	if !calls_step(calls, cerr == nil, "there is no copy of the cursor") {return false}
+	pg := Page{gen = c.gen, cursor = cursor, items = items[:], next = next, attachments = atts[:]}
+	before := c.gen
+	if !calls_step(calls, page_commit(&c, pg, .Granted, false) == .Ok, "the page is not admitted") {return false}
+	wrote, uncertain := store_commit_page(s, key, before, pg, &c)
+	return calls_step(calls, wrote == .Ok && !uncertain, "the page was not written")
+}
+
 // A load sees one committed generation, even when a writer commits between the
 // read of the rows and the read of their attachments.
-@(test)
-load_reads_one_committed_generation :: proc(t: ^testing.T) {
+@(private = "file")
+one_generation :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
-	path := fmt.tprintf("%s/gmail.db", root)
+	path := db_path(root)
 	defer {
 		for suffix in ([]string{"-wal", "-shm"}) {
-			posix.unlink(strings.clone_to_cstring(fmt.tprintf("%s%s", path, suffix), context.temp_allocator))
+			name, err := strings.clone_to_cstring(fmt.tprintf("%s%s", path, suffix), context.temp_allocator)
+			if err == nil {posix.unlink(name)}
 		}
 		drop_root(root)
 	}
 	_, key, keyed := scenario(t, "collect", "x")
 	if !keyed {return}
 	writer, wst := store_open(path, true)
-	testing.expect_value(t, wst, Status.Ok)
 	defer store_close(&writer)
+	if !calls_step(calls, wst == .Ok, "the store does not open") {return}
 	// Write ahead logging lets the writer commit while the reader holds a snapshot.
-	testing.expect(t, exec(&writer, "PRAGMA journal_mode=WAL"))
-	testing.expect_value(t, store_create(&writer, key), Status.Ok)
-	Second :: struct {
-		t:    ^testing.T,
-		s:    ^Store,
-		key:  string,
-		runs: int,
-		ok:   bool, // the commit inside the load is known to have landed
-	}
-	commit_page_of :: proc(t: ^testing.T, s: ^Store, key, id, next: string) -> bool {
-		c, found, st := store_load(s, key, context.allocator)
-		defer collection_destroy(&c)
-		if !testing.expect(t, found && st == .Ok) {return false}
-		items := [?]Item{item_of(id, "t1")}
-		atts := [?]Attachment{att_of(id, "a1", "1")}
-		pg := Page{gen = c.gen, cursor = strings.clone(c.cursor, context.temp_allocator), items = items[:], next = next, attachments = atts[:]}
-		before := c.gen
-		if !testing.expect_value(t, page_commit(&c, pg, .Granted, false), Status.Ok) {return false}
-		wrote, uncertain := store_commit_page(s, key, before, pg, &c)
-		testing.expect_value(t, wrote, Status.Ok)
-		testing.expect(t, !uncertain)
-		return may_continue(wrote, uncertain, .Ok)
-	}
-	if !commit_page_of(t, &writer, key, "A", "p2") {return}
+	if !calls_step(calls, exec(&writer, "PRAGMA journal_mode=WAL"), "there is no write ahead log") {return}
+	if !calls_step(calls, store_create(&writer, key) == .Ok, "there is no new head") {return}
+	if !commit_page_of(calls, &writer, key, "A", "p2") {return}
 
 	reader, rst := store_open(path, true)
-	testing.expect_value(t, rst, Status.Ok)
 	defer store_close(&reader)
-	second := Second{t = t, s = &writer, key = key}
+	if !calls_step(calls, rst == .Ok, "the reader does not open") {return}
+	second := Second{calls = calls, s = &writer, key = key}
 	reader.after_rows_data = &second // lifetime: second outlives the load below
 	reader.after_rows = proc(data: rawptr) {
 		x := (^Second)(data)
 		x.runs += 1
-		x.ok = commit_page_of(x.t, x.s, x.key, "B", "")
+		x.ok = commit_page_of(x.calls, x.s, x.key, "B", "")
 	}
 	old, found, st := store_load(&reader, key, context.allocator)
-	testing.expect(t, found && st == .Ok)
 	defer collection_destroy(&old)
-	testing.expect_value(t, second.runs, 1)
-	// The load has ended its snapshot. Nothing more is done after an unknown
-	// commit.
-	if !second.ok {return}
+	// The load has ended its snapshot. A commit that failed inside it was
+	// reported there, and nothing more is done after it.
+	if second.runs > 0 && !second.ok {return}
+	if !calls_step(calls, found && st == .Ok && second.runs == 1, "the load did not span the second commit") {return}
 	testing.expect_value(t, old.gen, u64(1))
 	testing.expect_value(t, len(old.rows), 1)
 	testing.expect_value(t, len(old.attachments), 1)
 	testing.expect_value(t, old.cursor, "p2")
 	reader.after_rows = nil
 	fresh, again, ast := store_load(&reader, key, context.allocator)
-	testing.expect(t, again && ast == .Ok)
 	defer collection_destroy(&fresh)
+	if !calls_step(calls, again && ast == .Ok, "there is no new head to read") {return}
 	testing.expect_value(t, fresh.gen, u64(2))
 	testing.expect_value(t, len(fresh.rows), 2)
 	testing.expect_value(t, len(fresh.attachments), 2)
 	testing.expect(t, fresh.done)
 
 	// A missing head and a bad row both release the transaction: a new one opens.
-	_, absent, mst := store_load(&reader, "no-such-key", context.allocator)
+	missing, absent, mst := store_load(&reader, "no-such-key", context.allocator)
+	defer collection_destroy(&missing)
 	testing.expect(t, !absent && mst == .Ok)
-	testing.expect(t, exec(&reader, "BEGIN IMMEDIATE"))
-	testing.expect(t, exec(&reader, "ROLLBACK"))
-	testing.expect(t, exec(&writer, "UPDATE attachments SET status='bogus'"))
-	_, bad, bst := store_load(&reader, key, context.allocator)
+	if !calls_step(calls, exec(&reader, "BEGIN IMMEDIATE"), "the absent load left its transaction open") {return}
+	if !calls_step(calls, exec(&reader, "ROLLBACK"), "the lock was not released") {return}
+	if !calls_step(calls, exec(&writer, "UPDATE attachments SET status='bogus'"), "there is no bad row") {return}
+	broken, bad, bst := store_load(&reader, key, context.allocator)
+	defer collection_destroy(&broken)
 	testing.expect(t, !bad && bst == .Storage)
-	testing.expect(t, exec(&reader, "BEGIN IMMEDIATE"))
-	testing.expect(t, exec(&reader, "ROLLBACK"))
+	if !calls_step(calls, exec(&reader, "BEGIN IMMEDIATE"), "the bad load left its transaction open") {return}
+	if !calls_step(calls, exec(&reader, "ROLLBACK"), "the lock was not released") {return}
+}
+
+@(test)
+load_reads_one_committed_generation :: proc(t: ^testing.T) {
+	refuse_each_step(t, one_generation)
 }

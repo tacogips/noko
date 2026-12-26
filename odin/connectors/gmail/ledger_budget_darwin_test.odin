@@ -102,3 +102,108 @@ check_last_recovery :: proc(t: ^testing.T) {
 		expect_usage(t, &s, key, MAX_REQUESTS, MAX_RESPONSE_TOTAL, 0, 0, 0)
 	}
 }
+
+// The primary result code of a refused constraint.
+@(private = "file")
+SQLITE_CONSTRAINT :: 19
+
+// Whether COMMIT is refused by a constraint and for no other reason. Fixed SQL:
+// no copy of it can fail and stand for the refusal.
+@(private = "file")
+deferred_key_refuses :: proc(s: ^Store) -> bool {
+	return sqlite3_exec(s.db, "COMMIT", nil, nil, nil) == SQLITE_CONSTRAINT
+}
+
+// One read of the budget row, which has to hold exactly want, the epoch
+// included. False, after one report: nothing may follow.
+@(private = "file")
+row_unchanged :: proc(calls: ^Calls, s: ^Store, key: string, want: Usage, loc := #caller_location) -> bool {
+	u, st := usage_read(s, key)
+	return calls_step(calls, st == .Ok && u == want, "the pending row is not as it was left", loc)
+}
+
+// A ledger left over from an earlier use. No field may survive a failed begin.
+@(private = "file")
+STALE_MARK :: 9
+
+@(private = "file")
+expect_refused_begin :: proc(t: ^testing.T, s: ^Store, key: string) {
+	l := Ledger{store = s, key = "old", gen = STALE_MARK, epoch = STALE_MARK, held = STALE_MARK, open = true, active = true}
+	testing.expect_value(t, ledger_begin(&l, s, key, 0), Status.Storage)
+	testing.expect_value(t, l, Ledger{})
+	// Inactive calls pass through and write nothing.
+	granted, st := ledger_reserve(&l, STALE_MARK)
+	testing.expect_value(t, st, Status.Ok)
+	testing.expect_value(t, granted, STALE_MARK)
+	testing.expect_value(t, ledger_settle(&l, STALE_MARK, false), Status.Ok)
+	testing.expect_value(t, ledger_refs(&l, STALE_MARK), Status.Ok)
+}
+
+@(private)
+failed_begin_publishes_nothing :: proc(t: ^testing.T, calls: ^Calls) {
+	root := make_root(t)
+	defer drop_root(root)
+	path := db_path(root)
+	key, keyed := test_key(t)
+	if !keyed {return}
+	s, st := store_open(path, true)
+	defer store_close(&s)
+	if !calls_step(calls, st == .Ok, "the store does not open") {return}
+	if !calls_step(calls, store_create(&s, key) == .Ok, "there is no new head") {return}
+	// A COMMIT outside a transaction fails for another reason than the key.
+	testing.expect(t, !deferred_key_refuses(&s))
+
+	// A nested BEGIN fails and the outer transaction stays open.
+	if !calls_step(calls, exec(&s, "BEGIN IMMEDIATE"), "there is no outer transaction") {return}
+	expect_refused_begin(t, &s, key)
+	if !calls_step(calls, exec(&s, "ROLLBACK"), "the outer transaction was ended") {return}
+
+	if !calls_step(calls, exec(&s, "CREATE TRIGGER fail_insert BEFORE INSERT ON budgets BEGIN SELECT RAISE(ABORT,'injected'); END"), "no trigger") {return}
+	expect_refused_begin(t, &s, key)
+	if !no_budget(&s, key, calls.data, calls.report) {return}
+	if !calls_step(calls, exec(&s, "DROP TRIGGER fail_insert"), "the trigger stays") {return}
+
+	// Leave one open reservation of 500 bytes for recovery to charge.
+	holder: Ledger
+	if !calls_step(calls, ledger_begin(&holder, &s, key, 0) == .Ok, "the ledger does not begin") {return}
+	granted, rst := ledger_reserve(&holder, 500)
+	if !calls_step(calls, rst == .Ok && granted == 500, "there is no reservation") {return}
+	before, bst := usage_read(&s, key)
+	pending := Usage{epoch = holder.epoch, pend_requests = 1, pend_bytes = 500}
+	if !calls_step(calls, bst == .Ok && before == pending, "the reservation is not read") {return}
+
+	if !calls_step(calls, exec(&s, "CREATE TRIGGER fail_recover BEFORE UPDATE ON budgets BEGIN SELECT RAISE(ABORT,'injected'); END"), "no trigger") {return}
+	expect_refused_begin(t, &s, key)
+	if !row_unchanged(calls, &s, key, before) {return}
+	if !calls_step(calls, exec(&s, "DROP TRIGGER fail_recover"), "the trigger stays") {return}
+
+	// A negative count is a corrupt row. Recovery before the check rolls back.
+	if !calls_step(calls, exec(&s, "UPDATE budgets SET refs=-1"), "no bad row") {return}
+	expect_refused_begin(t, &s, key)
+	if !calls_step(calls, exec(&s, "UPDATE budgets SET refs=0"), "the row stays bad") {return}
+	if !row_unchanged(calls, &s, key, before) {return}
+
+	// Every statement succeeds and only COMMIT fails on the deferred key.
+	for sql in ([]string {
+		"PRAGMA foreign_keys=ON",
+		"CREATE TABLE nowhere(id INTEGER PRIMARY KEY)",
+		"CREATE TABLE pin(id INTEGER PRIMARY KEY REFERENCES nowhere(id) DEFERRABLE INITIALLY DEFERRED)",
+		"CREATE TRIGGER fail_commit AFTER UPDATE ON budgets BEGIN INSERT INTO pin(id) VALUES(1); END",
+		"BEGIN IMMEDIATE",
+		"UPDATE budgets SET refs=refs",
+	}) {
+		if !calls_step(calls, exec(&s, sql), "the deferred key is not set up") {return}
+	}
+	if !calls_step(calls, deferred_key_refuses(&s), "the control commit is not refused by the key") {return}
+	if !calls_step(calls, exec(&s, "ROLLBACK"), "the control transaction stays") {return}
+	expect_refused_begin(t, &s, key)
+	if !expect_unlocked(calls, path) {return}
+	if !row_unchanged(calls, &s, key, before) {return}
+	if !calls_step(calls, exec(&s, "DROP TRIGGER fail_commit"), "the trigger stays") {return}
+
+	// The same handle now recovers once and publishes every field.
+	l: Ledger
+	if !calls_step(calls, ledger_begin(&l, &s, key, 0) == .Ok, "the recovery does not begin") {return}
+	testing.expect_value(t, l, Ledger{store = &s, key = key, epoch = before.epoch + 1, active = true})
+	expect_usage(t, &s, key, 1, 500, 0, 0, 0)
+}

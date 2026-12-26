@@ -176,6 +176,109 @@ def assertion_failure(code, text, test):
             and re.search(r"^\[ERROR\] --- (?:\[[^\]\n]*\] )?\[\w+_test\.odin:\d+(?::[^\]\n]*)?\] ", plain, re.M) is not None)
 
 
+LEAN_DIAGNOSTIC = re.compile(r"^(.+?):([0-9]+):[0-9]+: (error|warning|info)(?:\([\w.]+\))?: ?(.*)$")
+ODIN_DIAGNOSTIC = re.compile(r"^(.+?)\(([0-9]+):[0-9]+\) (Error|Syntax Error|Warning): (.*?)\s*$")
+
+
+def lean_source(path):
+    """The file a path names, a relative one from ROOT, where the probes run."""
+    return (ROOT / path).resolve()
+
+
+def proof_failure(code, text, source, mutated):
+    """True when Lean ended with a proof failure that the removed stale guard
+    explains: in the file source, whose text is mutated, the goal of
+    stale_refused stays unsolved beside the stale hypothesis. Theorems after it
+    may fail too. A diagnostic before it, in another file, even one of the same
+    name, or of a parser is another cause."""
+    expected = lean_source(source)
+    lines = mutated.splitlines()
+    first = next(i for i, l in enumerate(lines, 1) if l.startswith("theorem stale_refused "))
+    end = next(i for i, l in enumerate(lines, 1) if i > first and l.startswith("theorem "))
+    found = []
+    for line in text.splitlines():
+        match = LEAN_DIAGNOSTIC.match(line)
+        if match:
+            found.append([lean_source(match[1]), int(match[2]), match[3], match[4]])
+        elif found:
+            found[-1][3] += "\n" + line
+    errors = [(path, at, message) for path, at, severity, message in found if severity == "error"]
+    if code != 1 or any(path != expected or at < first or message.startswith("unexpected ") for path, at, message in errors):
+        return False
+    return any(at < end and message.startswith("unsolved goals") and "hs : p.gen ≠ s.gen" in message and "⊢" in message
+               for _, at, message in errors)
+
+
+def first_error(code, text, source, line, message):
+    """True when the compiler exited 1 and its first diagnostic is this error at
+    this line of source. An echo of the source is no diagnostic."""
+    found = next(filter(None, map(ODIN_DIAGNOSTIC.match, text.splitlines())), None)
+    return (code == 1 and found is not None and found[3] == "Error" and int(found[2]) == line
+            and os.path.realpath(found[1]) == os.path.realpath(source) and found[4] == message)
+
+
+def require_refused(probe, name, argv, source, needle, message):
+    """Runs one compile that must fail with message at the line of source that
+    holds needle."""
+    line = next(i for i, l in enumerate(Path(source).read_text().splitlines(), 1) if needle in l)
+    code, text = probe(name, argv, True)
+    if not first_error(code, text, source, line, message):
+        raise ValueError(f"{name} (exit {code}) did not fail at line {line} with: {message}")
+
+
+def lean_self_test():
+    """Stub Lean outputs for the mutated proof."""
+    mutated = ("def step := 0\n\ntheorem stale_refused (s : St) :\n    step s = none := by\n"
+               "  simp [step]\n\ntheorem denied_refused : True := trivial\n")
+    name = "GmailNoStaleGuard.lean"
+    expected = ROOT / "evidence/run" / name
+    sibling = ROOT / "evidence/other" / name
+    goal = "s : St\nhs : p.gen ≠ s.gen\n⊢ False\n"
+
+    def at(line, message="unsolved goals", source=expected):
+        return f"{source}:{line}:3: error: {message}\n{goal}"
+    relative = expected.relative_to(ROOT)
+    for text in (at(4), at(4) + at(7, "Type mismatch"), at(4, source=relative),
+                 at(4) + at(7, "Type mismatch", relative)):
+        if not proof_failure(1, text, expected, mutated):
+            raise RuntimeError("lean: refused the unsolved stale goal")
+    for what, code, text in (
+            ("the name in prose", 1, "stale_refused did not prove\n"),
+            ("the line in another file", 1, at(4, source=expected.with_name("Gmail.lean"))),
+            ("the same name in a sibling directory", 1, at(4, source=sibling)),
+            ("the same name relative to another directory", 1, at(4, source=sibling.relative_to(ROOT))),
+            ("an error of a sibling file beside it", 1, at(4) + at(7, "Type mismatch", sibling)),
+            ("a syntax failure", 1, at(4, "unexpected token 'theorem'; expected term")),
+            ("a signal", -11, at(4)),
+            ("a success", 0, at(4)),
+            ("an error before the theorem", 1, at(1) + at(4)),
+            ("only a later theorem", 1, at(7)),
+            ("another error in the theorem", 1, at(4, "unknown identifier 'step'")),
+            ("a goal without the stale hypothesis", 1, f"{expected}:4:3: error: unsolved goals\n⊢ False\n")):
+        rejected(what, lambda: proof_failure(code, text, expected, mutated))
+
+
+def access_self_test():
+    """Stub compiler outputs for the private access probes and the driver."""
+    source = "/private/evidence/probe.odin"
+    for message in ("'row_insert' is not exported by 'gm'", "'store_commit' is not declared by 'gm'",
+                    'Compile time assertion: gm.FIXTURE ("needs the switch")'):
+        head = f"{source}(6:6) Error: {message} \n"
+        echo = f"\t_ = gm.row_insert \n{source}(9:1) Error: {message}\n"
+        if not first_error(1, head + echo, source, 6, message):
+            raise RuntimeError("access: refused " + message)
+        for what, code, text in (
+                ("a source echo", 1, "\t_ = gm.row_insert\n\t// " + message + "\n"),
+                ("a syntax error", 1, f"{source}(6:6) Syntax Error: {message}\n"),
+                ("a signal", -11, head),
+                ("a success", 0, head),
+                ("another file", 1, head.replace("probe.odin", "other.odin")),
+                ("another line", 1, head.replace("(6:6)", "(7:6)")),
+                ("another name", 1, f"{source}(6:6) Error: 'other' is not exported by 'gm'\n"),
+                ("an unrelated failure first", 1, f"{source}(3:1) Error: unrelated\n" + head)):
+            rejected(what, lambda: first_error(code, text, source, 6, message))
+
+
 def rejected(what, judge):
     """RuntimeError unless judge answers False or raises ValueError."""
     try:
@@ -350,7 +453,10 @@ def probe_self_test():
         raise RuntimeError("probe: another source")
 
 
-PRIVATE_NAMES = ("row_insert", "attachment_insert", "remove_message_attachments", "attachment_merge", "store_commit")
+# How the compiler refuses each name: a private one is there and not exported, a
+# removed one stays undeclared.
+PRIVATE_NAMES = {"row_insert": "exported", "attachment_insert": "declared", "remove_message_attachments": "declared",
+                 "attachment_merge": "exported", "store_commit": "declared"}
 
 
 def caller_probe(evidence, summary, base_env, launch=subprocess.run):
@@ -367,15 +473,14 @@ def caller_probe(evidence, summary, base_env, launch=subprocess.run):
     return probe
 
 
-def private_access_checks(run, evidence):
+def private_access_checks(probe, evidence):
     """One consumer for each row mutator, the mutators that attachment_merge
     replaced and the removed commit wrapper, so that every name fails on its own."""
-    for name in PRIVATE_NAMES:
+    for name, refusal in PRIVATE_NAMES.items():
         probe_path = evidence / f"probe_{name}.odin"
         probe_path.write_text(private_probe(name, os.path.relpath(PKG, evidence)))
-        text = run("negative-" + name.replace("_", "-"), ["odin", "check", probe_path, "-file", "-vet"], expect_fail=True)
-        if re.search(rf"\b{name}\b", text) is None:
-            raise ValueError(f"the probe of {name} failed for the wrong reason")
+        require_refused(probe, "negative-" + name.replace("_", "-"), ["odin", "check", probe_path, "-file", "-vet"],
+                        probe_path, f"gm.{name}", f"'{name}' is not {refusal} by 'gm'")
 
 
 def replay_controls(run, probe, traces, work, evidence, base_env, summary, launch=subprocess.run):
@@ -428,18 +533,20 @@ def sequence_self_test(folder):
         traces.append(trace)
 
     def run(name, argv, env=None, expect_fail=False, cwd=None):
-        if name.startswith("negative-"):
-            wanted = name.removeprefix("negative-").replace("-", "_")
-            if f"gm.{wanted}\n" not in Path(argv[2]).read_text():
-                raise RuntimeError("sequence: no source for " + wanted)
-            prepared.append(wanted)
-            return f"Error: '{wanted}' is not exported"
         if name.startswith("shrink-"):
             Path(argv[-1]).write_text(json.dumps({"states": [{}, {}]}))
         return ""
 
     def launch(argv, stdout, **options):
         binary, given = Path(argv[0]).name, argv[1:]
+        if binary == "odin":
+            source = Path(argv[2])
+            wanted = source.stem.removeprefix("probe_")
+            if f"gm.{wanted}\n" not in source.read_text():
+                raise RuntimeError("sequence: no source for " + wanted)
+            prepared.append(wanted)
+            stdout.write(f"{source}(6:6) Error: '{wanted}' is not {PRIVATE_NAMES[wanted]} by 'gm' \n")
+            return types.SimpleNamespace(returncode=1)
         if binary == "replay-clean":
             taken = sum(len(json.loads(Path(t).read_text())["states"]) - 1 for t in given)
             stdout.write(f"{OWNERSHIP}\ngmail replay runs={len(given)} steps={taken}\n")
@@ -448,8 +555,8 @@ def sequence_self_test(folder):
         stdout.write(f"{OWNERSHIP}\n{given[0]} step 1 action page kind STATE_MISMATCH\n  field {field}: expected 1 actual 2\n")
         return types.SimpleNamespace(returncode=1)
 
-    private_access_checks(run, folder)
     probe = caller_probe(folder, summary, {}, launch)
+    private_access_checks(probe, folder)
     replay_controls(run, probe, traces, folder, folder, {}, summary, launch)
     steps = {step["name"]: step for step in summary["steps"]}
     final = steps.get("replay-clean-final")
@@ -480,6 +587,8 @@ def limits_self_test():
     traces_self_test()
     divergence_self_test()
     assertion_self_test()
+    lean_self_test()
+    access_self_test()
 
 
 def main():
@@ -600,14 +709,9 @@ def main():
     require(source_bytes.decode().count(guard) == 1, "stale guard line not found exactly once")
     mutated = evidence / "GmailNoStaleGuard.lean"
     mutated.write_text(source_bytes.decode().replace(guard, ""))
-    text = run("lean-mutant", [raven, "lean", "prove", mutated], expect_fail=True)
-    lines = source_bytes.decode().splitlines()
-    first = next(i for i, l in enumerate(lines, 1) if l.startswith("theorem stale_refused"))
-    end = next(i for i, l in enumerate(lines, 1) if i > first and l.startswith("theorem "))
-    # The mutated file has one line less after the guard, theorems before it keep their numbers.
-    errors = [int(m.group(1)) for m in re.finditer(r"Gmail[A-Za-z]*\.lean:(\d+):\d+: error", text)]
-    require(any(first - 1 <= n < end - 1 for n in errors) or "stale_refused" in text,
-            "the stale guard mutation did not fail stale_refused")
+    code, text = probe("lean-mutant", [raven, "lean", "prove", mutated], True)
+    require(proof_failure(code, text, mutated, mutated.read_text()),
+            "the stale guard mutation did not leave the goal of stale_refused unsolved")
     require("sorry" not in text, "mutant run reported a placeholder")
     require(lean.read_bytes() == source_bytes and hashlib.sha256(lean.read_bytes()).hexdigest() ==
             hashlib.sha256(source_bytes).hexdigest(), "the proof source changed")
@@ -631,12 +735,14 @@ def main():
         require(assertion_failure(code, text, test), f"control {mutant} did not fail an assertion of {test}")
 
     # Private helpers and fixture entry points are unreachable from outside.
-    text = run("negative-private", ["odin", "check", TESTS / "negative/private_access.odin", "-file", "-vet"], expect_fail=True)
-    require("valid_account" in text, "private access failed for the wrong reason")
-    private_access_checks(run, evidence)
+    access = TESTS / "negative/private_access.odin"
+    require_refused(probe, "negative-private", ["odin", "check", access, "-file", "-vet"], access,
+                    "gm.valid_account(", "'valid_account' is not exported by 'gm'")
+    private_access_checks(probe, evidence)
     run("negative-typed-ok", ["odin", "check", TESTS / "negative/typed_ok.odin", "-file", "-vet"])
-    text = run("negative-fixture-off", ["odin", "check", TESTS / "driver", "-vet"], expect_fail=True)
-    require("GMAIL_FIXTURE" in text, "the driver compiled without the fixture switch")
+    driver_main = TESTS / "driver/main.odin"
+    require_refused(probe, "negative-fixture-off", ["odin", "check", TESTS / "driver", "-vet"], driver_main, "#assert(gm.FIXTURE",
+                    'Compile time assertion: gm.FIXTURE ("the Gmail fixture driver needs -define:GMAIL_FIXTURE=true")')
     for mode in check_modes.select(("none", "speed")):
         binary = work / f"consumer-{mode}"
         run("consumer-build-" + mode, ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main", f"-o:{mode}", f"-out:{binary}"])

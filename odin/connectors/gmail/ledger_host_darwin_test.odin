@@ -319,6 +319,8 @@ when FIXTURE {
 			sync.atomic_add(&p.consumed, got)
 		}
 		head := string(buf[:n])
+		// A full buffer without the blank line is no head.
+		if !strings.contains(head, "\r\n\r\n") {return}
 		line := head[:max(strings.index(head, " HTTP/"), 0)]
 		status, body := 200, FAILURE
 		filler: [4096]u8
@@ -641,6 +643,52 @@ when FIXTURE {
 		testing.expect(t, requests == 0 && bytes == 0)
 	}
 
+	// A head of exactly the request buffer. Without the blank line it is closed
+	// unanswered and uncounted. With it, sent in two parts that split the
+	// terminator, it gets one reply.
+	@(private = "file")
+	only_a_whole_head_is_answered :: proc(t: ^testing.T) {
+		START :: "GET /gmail/v1/users/me/messages/mb?x HTTP/1.1\r\nX-Pad: "
+		head: [8192]u8
+		copy(head[:], START)
+		for i in len(START) ..< len(head) {head[i] = 'a'}
+		for terminated in ([]bool{false, true}) {
+			if terminated {copy(head[len(head) - 4:], "\r\n\r\n")}
+			p: Provider
+			provider_start(t, &p)
+			defer provider_stop(&p)
+			client, status := client_connect(&p)
+			if !testing.expect_value(t, status, Client_Status.Ok) {return}
+			defer net.close(client)
+			first := len(head) - 2 if terminated else len(head)
+			if !testing.expect_value(t, client_send(&p, client, string(head[:first])), Client_Status.Ok) {return}
+			if terminated {
+				// The first half of the terminator is read before the rest leaves.
+				if !testing.expect_value(t, await_count(&p, &p.consumed, first), Client_Status.Ok) {return}
+				if !testing.expect_value(t, client_send(&p, client, string(head[first:])), Client_Status.Ok) {return}
+			}
+			reply: [1024]u8
+			n, received := client_receive(&p, client, reply[:])
+			testing.expect_value(t, received, Client_Status.Closed)
+			testing.expect_value(t, sync.atomic_load(&p.consumed), len(head))
+			requests, bytes := provider_totals(&p)
+			if terminated {
+				testing.expect(t, strings.has_suffix(string(reply[:n]), DETAIL_B))
+				testing.expect_value(t, strings.count(string(reply[:n]), "HTTP/1.1 "), 1)
+				testing.expect_value(t, requests, 1)
+				testing.expect_value(t, bytes, len(DETAIL_B))
+			} else {
+				testing.expect_value(t, n, 0)
+				testing.expect_value(t, requests, 0)
+				testing.expect_value(t, bytes, 0)
+			}
+			start := time.tick_now()
+			provider_stop(&p)
+			testing.expect(t, time.tick_since(start) < 10 * time.Second)
+			testing.expect_value(t, p.joins, 1)
+		}
+	}
+
 	// Stops an idle provider, one with a half sent head and one with a silent
 	// client, and one whose accept failed, then uses a new one. Each stop ends the
 	// worker once, closes what it accepted and charges nothing for a head that
@@ -656,6 +704,7 @@ when FIXTURE {
 		stops_from(t, "partial head", "GET /gmail/v1/users/me/messages/mb?", true)
 		stops_from(t, "silent client", "", true)
 		a_failed_accept_reaches_the_client(t)
+		only_a_whole_head_is_answered(t)
 
 		p: Provider
 		provider_start(t, &p)
@@ -841,8 +890,11 @@ when FIXTURE {
 		if !step_run(t, &h, "resume", .Ok, 2, `"pages":1,"messages":3,"complete":true`) {return}
 		expect_state(t, &s, key, 2, 3, 1, 1, "")
 		if !step_run(t, &h, "resume", .Ok, 0, `"pages":0,"messages":3,"complete":true`) {return}
-		error_bodies_stay_inside_the_reservation(t)
-		nothing_leaves_after_the_deadline(t)
+		refuse_each_step(t, error_bodies_stay_inside_the_reservation)
+		check_expiry_clock(t)
+		check_unread_clock(t)
+		refuse_each_step(t, nothing_leaves_after_the_deadline)
+		check_commit_clock(t)
 		no_page_is_committed_after_the_deadline(t)
 		check_case_names(t)
 		// The cases that call execute, which frees the temporary allocator, may
@@ -860,7 +912,7 @@ when FIXTURE {
 		}
 		testing.expect_value(t, resets.count, 0)
 		testing.expect(t, root == kept_root && path == kept_path, "a name of the host changed")
-		execute_leaves_caller_scratch(t)
+		refuse_each_step(t, execute_leaves_caller_scratch)
 		scratch_does_not_grow_with_pages(t)
 		no_read_leaves_without_its_target(t)
 
@@ -905,7 +957,7 @@ when FIXTURE {
 	// cancellation the counter is zero, the mark is whole, and the output and the
 	// collection are exact.
 	@(private = "file")
-	execute_leaves_caller_scratch :: proc(t: ^testing.T) {
+	execute_leaves_caller_scratch :: proc(t: ^testing.T, calls: ^Calls) {
 		p: Provider
 		provider_start(t, &p)
 		defer provider_stop(&p)
@@ -931,9 +983,9 @@ when FIXTURE {
 			root := make_root(t)
 			defer drop_root(root)
 			s, sst := store_open(db_path(root), true)
-			testing.expect_value(t, sst, Status.Ok)
 			defer store_close(&s)
-			if row.fail_page {testing.expect(t, exec(&s, "CREATE TRIGGER fail_page BEFORE INSERT ON rows BEGIN SELECT RAISE(ABORT,'injected'); END"))}
+			if !calls_step(calls, sst == .Ok, "the store does not open") {return}
+			if row.fail_page && !calls_step(calls, exec(&s, "CREATE TRIGGER fail_page BEFORE INSERT ON rows BEGIN SELECT RAISE(ABORT,'injected'); END"), "no trigger") {return}
 			caller: mem.Dynamic_Arena
 			mem.dynamic_arena_init(&caller)
 			defer mem.dynamic_arena_destroy(&caller)
@@ -942,12 +994,14 @@ when FIXTURE {
 			env := Env{ctx = &ctx, token = "synthetic", store_root = root, port = p.port, stop_after = row.stop_after}
 			out := strings.builder_make(context.allocator)
 			defer strings.builder_destroy(&out)
-			strings.write_string(&out, "kept|")
+			if !calls_step(calls, strings.write_string(&out, "kept|") == len("kept|"), "there is no prefix") {return}
 			mark: string
 			st: Status
 			{
 				context.temp_allocator = {resets_proc, &resets}
-				mark = strings.clone(MARK, context.temp_allocator)
+				merr: mem.Allocator_Error
+				mark, merr = strings.clone(MARK, context.temp_allocator)
+				if !calls_step(calls, merr == nil, "there is no mark") {return}
 				st = execute(&env, req, &out)
 			}
 			testing.expectf(t, st == row.want, "row %d: %v", i, st)
@@ -1328,7 +1382,7 @@ when FIXTURE {
 	// A refusal may carry no more bytes than the collection reserved, so what is
 	// charged covers what was received.
 	@(private = "file")
-	error_bodies_stay_inside_the_reservation :: proc(t: ^testing.T) {
+	error_bodies_stay_inside_the_reservation :: proc(t: ^testing.T, calls: ^Calls) {
 		ALLOWANCE :: 260
 		root := make_root(t)
 		defer drop_root(root)
@@ -1339,11 +1393,11 @@ when FIXTURE {
 		provider_start(t, &p)
 		defer provider_stop(&p)
 		s, sst := store_open(path, true)
-		testing.expect_value(t, sst, Status.Ok)
 		defer store_close(&s)
-		testing.expect_value(t, store_create(&s, key), Status.Ok)
+		if !calls_step(calls, sst == .Ok, "the store does not open") {return}
+		if !calls_step(calls, store_create(&s, key) == .Ok, "there is no new head") {return}
 		l: Ledger
-		testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok)
+		if !calls_step(calls, ledger_begin(&l, &s, key, 0) == .Ok, "the ledger does not begin") {return}
 		env := Env{token = "synthetic", store_root = root, port = p.port}
 		cases := [?]struct {
 			status, declared, written: int,
@@ -1355,7 +1409,7 @@ when FIXTURE {
 			{500, 20, 20, .Http, 20},
 		}
 		for cs, i in cases {
-			testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET requests=0,bytes=%d", MAX_RESPONSE_TOTAL - ALLOWANCE)))
+			if !calls_step(calls, exec(&s, fmt.tprintf("UPDATE budgets SET requests=0,bytes=%d", MAX_RESPONSE_TOTAL - ALLOWANCE)), "no allowance") {return}
 			provider_reply(&p, cs.status, cs.declared, cs.written)
 			body, st := fetch(&env, PROFILE_TARGET, MAX_LIST_BODY, context.temp_allocator, ledger = &l)
 			testing.expectf(t, st == cs.want && body == nil, "case %d: %v", i, st)
@@ -1364,9 +1418,9 @@ when FIXTURE {
 			requests, _ := provider_totals(&p)
 			testing.expect_value(t, requests, i + 1)
 			fresh, ost := store_open(path, false)
-			testing.expect_value(t, ost, Status.Ok)
+			defer store_close(&fresh)
+			if !calls_step(calls, ost == .Ok, "the reader does not open") {return}
 			expect_usage(t, &fresh, key, 1, u64(MAX_RESPONSE_TOTAL - ALLOWANCE) + cs.charged, 0, 0, 0)
-			store_close(&fresh)
 		}
 	}
 
@@ -1379,7 +1433,11 @@ when FIXTURE {
 		begin:     Status,
 		reserve:   Status,
 		late:      bool,
+		unread:    bool, // the budget row was not read, so nothing is known of it
 		key:       string, // prepared by the test, which owns its memory
+		calls:     ^Calls, // lifetime: the test's; reads and reports the budget row
+		holder:    ^Ledger, // lifetime: the test's, the one fetch reserves on; nil: not watched
+		open_at_refusal: bool, // holder had a reservation when the read was refused
 	}
 
 	@(private = "file")
@@ -1395,18 +1453,119 @@ when FIXTURE {
 		return 2 * DEADLINE if (^Expiry)(env.user).late else 0
 	}
 
-	// Passes the deadline once a reservation is committed.
+	// Passes the deadline once a reservation is committed. A successor reserves
+	// only after it took over. A row that is not read says nothing, so nothing may
+	// be sent on it: that read is reported once, and it and every later call are
+	// past the deadline without a takeover.
 	@(private = "file")
 	late_at_reservation :: proc(env: ^Env) -> time.Duration {
 		x := (^Expiry)(env.user)
-		u, _ := usage_read(x.reader, x.key)
+		if x.unread {return 2 * DEADLINE}
+		u, ok := calls_usage(x.calls, x.reader, x.key)
+		if !ok {
+			x.unread = true
+			x.open_at_refusal = x.holder != nil && x.holder.open
+			return 2 * DEADLINE
+		}
 		if u.pend_requests == 0 {return 0}
 		if x.successor != nil && !x.late {
 			x.begin = ledger_begin(&x.taken, x.successor, x.key, 0)
-			_, x.reserve = ledger_reserve(&x.taken, 100)
+			if x.begin == .Ok {_, x.reserve = ledger_reserve(&x.taken, 100)}
 		}
 		x.late = true
 		return 2 * DEADLINE
+	}
+
+	// A takeover that fails reserves nothing, and an unread row stops the clock
+	// for good. The clock is asked directly, so nothing is sent.
+	@(private = "file")
+	check_expiry_clock :: proc(t: ^testing.T) {
+		root := make_root(t)
+		defer drop_root(root)
+		path := db_path(root)
+		key, keyed := test_key(t)
+		if !keyed {return}
+		s, sst := store_open(path, true)
+		defer store_close(&s)
+		other, ost := store_open(path, true)
+		defer store_close(&other)
+		if !testing.expect(t, sst == .Ok && ost == .Ok) {return}
+		if !testing.expect_value(t, store_create(&s, key), Status.Ok) {return}
+		l: Ledger
+		if !testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok) {return}
+		_, rst := ledger_reserve(&l, 50)
+		if !testing.expect_value(t, rst, Status.Ok) {return}
+
+		reports := 0
+		refused := Calls{report = count_report, data = &reports}
+		missing := Expiry{reader = &s, successor = &other, key = "no-such-key", calls = &refused, begin = .Missing, reserve = .Missing}
+		env := Env{user = &missing}
+		testing.expect_value(t, late_at_reservation(&env), 2 * DEADLINE)
+		testing.expect_value(t, late_at_reservation(&env), 2 * DEADLINE)
+		testing.expect(t, missing.unread && !missing.late)
+		testing.expect(t, reports == 1 && refused.reads == 1)
+		testing.expect_value(t, missing.begin, Status.Missing)
+
+		// The successor is inside a transaction, so its ledger cannot begin.
+		if !testing.expect(t, exec(&other, "BEGIN")) {return}
+		read := Calls{report = report_to_test, data = t}
+		taken := Expiry{reader = &s, successor = &other, key = key, calls = &read, begin = .Missing, reserve = .Missing}
+		env.user = &taken
+		testing.expect_value(t, late_at_reservation(&env), 2 * DEADLINE)
+		testing.expect_value(t, taken.begin, Status.Storage)
+		testing.expect_value(t, taken.reserve, Status.Missing)
+		testing.expect(t, exec(&other, "ROLLBACK"))
+		expect_usage(t, &s, key, 0, 0, 0, 1, 50)
+	}
+
+	// Through a real read: a refused budget read, before the reservation and
+	// after it commits, sends nothing, takes nothing over and leaves no
+	// reservation and no charge.
+	@(private = "file")
+	check_unread_clock :: proc(t: ^testing.T) {
+		p: Provider
+		provider_start(t, &p)
+		defer provider_stop(&p)
+		key, keyed := test_key(t)
+		if !keyed {return}
+		for at in 1 ..= 2 {
+			root := make_root(t)
+			defer drop_root(root)
+			path := db_path(root)
+			s, sst := store_open(path, true)
+			defer store_close(&s)
+			if !testing.expect_value(t, sst, Status.Ok) {return}
+			if !testing.expect_value(t, store_create(&s, key), Status.Ok) {return}
+			reader, rst := store_open(path, false)
+			defer store_close(&reader)
+			other, ost := store_open(path, true)
+			defer store_close(&other)
+			if !testing.expect(t, rst == .Ok && ost == .Ok) {return}
+			l: Ledger
+			if !testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok) {return}
+			initial, ist := usage_read(&reader, key)
+			if !testing.expect_value(t, ist, Status.Ok) {return}
+			reports := 0
+			clock := Calls{report = count_report, data = &reports, fault = .Usage_Refused, at = at}
+			x := Expiry{reader = &reader, successor = &other, key = key, calls = &clock, holder = &l, begin = .Missing, reserve = .Missing}
+			env := Env{token = "synthetic", store_root = root, port = p.port, user = &x, clock = late_at_reservation}
+			before, _ := provider_totals(&p)
+			body, st := fetch(&env, PROFILE_TARGET, MAX_METADATA, context.temp_allocator, ledger = &l, deadline = DEADLINE)
+			after, _ := provider_totals(&p)
+			testing.expectf(t, st == .Timeout && body == nil, "read %d: %v", at, st)
+			testing.expectf(t, reports == 1 && clock.reads == at, "read %d: %d reports, %d reads", at, reports, clock.reads)
+			testing.expectf(t, x.unread && !x.late, "read %d: counted as a deadline observation", at)
+			testing.expectf(t, x.open_at_refusal == (at == 2), "read %d: refused at another point", at)
+			testing.expectf(t, x.begin == .Missing && x.reserve == .Missing && x.taken == Ledger{}, "read %d: taken over", at)
+			testing.expectf(t, after == before && env.requests == 0, "read %d: a request left", at)
+			testing.expectf(t, !l.open, "read %d: the reservation stays", at)
+			fresh, fst := store_open(path, false)
+			defer store_close(&fresh)
+			if !testing.expect_value(t, fst, Status.Ok) {return}
+			u, ust := usage_read(&fresh, key)
+			testing.expect_value(t, ust, Status.Ok)
+			testing.expect_value(t, u, Usage{epoch = initial.epoch})
+		}
 	}
 
 	@(private = "file")
@@ -1423,7 +1582,7 @@ when FIXTURE {
 	// The deadline of a collection holds between its reads, after a renewal and
 	// after a reservation commits.
 	@(private = "file")
-	nothing_leaves_after_the_deadline :: proc(t: ^testing.T) {
+	nothing_leaves_after_the_deadline :: proc(t: ^testing.T, calls: ^Calls) {
 		p: Provider
 		provider_start(t, &p)
 		defer provider_stop(&p)
@@ -1436,9 +1595,9 @@ when FIXTURE {
 			root := make_root(t)
 			defer drop_root(root)
 			s, sst := store_open(db_path(root), true)
-			testing.expect_value(t, sst, Status.Ok)
 			defer store_close(&s)
-			testing.expect_value(t, store_create(&s, key), Status.Ok)
+			if !calls_step(calls, sst == .Ok, "the store does not open") {return}
+			if !calls_step(calls, store_create(&s, key) == .Ok, "there is no new head") {return}
 			ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
 			env := Env{ctx = &ctx, token = "synthetic", store_root = root, port = p.port, bind_mailbox = true, invocation = DEADLINE, clock = late_after_dispatch}
 			host_run(t, &env, "resume", "x", .Timeout)
@@ -1460,18 +1619,19 @@ when FIXTURE {
 			defer drop_root(root)
 			path := db_path(root)
 			s, sst := store_open(path, true)
-			testing.expect_value(t, sst, Status.Ok)
 			defer store_close(&s)
-			testing.expect_value(t, store_create(&s, key), Status.Ok)
+			if !calls_step(calls, sst == .Ok, "the store does not open") {return}
+			if !calls_step(calls, store_create(&s, key) == .Ok, "there is no new head") {return}
 			reader, rst := store_open(path, false)
-			testing.expect_value(t, rst, Status.Ok)
 			defer store_close(&reader)
+			if !calls_step(calls, rst == .Ok, "the reader does not open") {return}
 			other, ost := store_open(path, true)
-			testing.expect_value(t, ost, Status.Ok)
 			defer store_close(&other)
+			if !calls_step(calls, ost == .Ok, "the successor does not open") {return}
 			l: Ledger
-			testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok)
-			x := Expiry{reader = &reader, successor = &other if row.successor else nil, key = key}
+			if !calls_step(calls, ledger_begin(&l, &s, key, 0) == .Ok, "the ledger does not begin") {return}
+			clock_calls := Calls{report = calls.report, data = calls.data}
+			x := Expiry{reader = &reader, successor = &other if row.successor else nil, key = key, calls = &clock_calls, holder = &l, begin = .Missing, reserve = .Missing}
 			env := Env{token = "synthetic", store_root = root, port = p.port, user = &x}
 			status, sends := 401, 0
 			want := Status.Timeout
@@ -1487,6 +1647,8 @@ when FIXTURE {
 			provider_reply(&p, status, 0, 0)
 			before, _ := provider_totals(&p)
 			_, st := fetch(&env, PROFILE_TARGET, MAX_METADATA, context.temp_allocator, ledger = &l, deadline = DEADLINE)
+			// Already reported. The status of a stopped clock says nothing.
+			if x.unread {return}
 			testing.expectf(t, st == want, "%s: %v", row.name, st)
 			after, _ := provider_totals(&p)
 			testing.expectf(t, after - before == sends && env.requests == sends, "%s: %d sent", row.name, after - before)
@@ -1502,33 +1664,109 @@ when FIXTURE {
 		}
 	}
 
+	// What kept the commit clock from telling contention from failure.
+	@(private = "file")
+	Probe_Fault :: enum u8 {
+		None,
+		Begin, // refused for another reason than a held database
+		Rollback, // the probe could not give its lock back
+		Holder, // the reader got no lock
+	}
+
+	@(private = "file")
+	SQLITE_BUSY :: 5
+
 	@(private = "file")
 	Commit_Clock :: struct {
-		probe:  ^Store, // lifetime: the test's, which outlives the Env
-		holder: ^Store, // lifetime: the same; holds a read lock once late, nil: nobody
+		probe:   ^Store, // lifetime: the test's, which outlives the Env; waits for no lock
+		holder:  ^Store, // lifetime: the same; holds a read lock once late, nil: nobody
 		missing: string, // lifetime: the test's temporary arena; once late, the store root, "": unchanged
-		late:   bool, // a writer's transaction was seen
-		held:   time.Tick,
+		refuse_rollback: bool, // injected: the probe's ROLLBACK counts as refused
+		late:    bool, // a writer's transaction was seen
+		holding: bool, // holder has its read lock and has to release it
+		broken:  Probe_Fault,
+		held:    time.Tick,
 	}
 
 	// In time until a writer's transaction is open, which is where the page is
-	// committed: no ledger transaction reads the clock. With a holder, that one
-	// look still shows a little time left, so that COMMIT has to wait.
+	// committed: no ledger transaction reads the clock. Only SQLITE_BUSY shows
+	// that. A probe or holder that fails earns no late answer and ends probing.
+	// With a holder, that one look still shows a little time left, so that
+	// COMMIT has to wait.
 	@(private = "file")
 	late_in_commit :: proc(env: ^Env) -> time.Duration {
 		x := (^Commit_Clock)(env.user)
 		if x.late {return 2 * DEADLINE}
-		if exec(x.probe, "BEGIN IMMEDIATE") {
-			exec(x.probe, "ROLLBACK")
+		if x.broken != .None {return 0}
+		rc := sqlite3_exec(x.probe.db, "BEGIN IMMEDIATE", nil, nil, nil)
+		if rc == SQLITE_OK {
+			if !command(x.probe, "ROLLBACK") || x.refuse_rollback {x.broken = .Rollback}
 			return 0
+		}
+		if rc != SQLITE_BUSY {
+			x.broken = .Begin
+			return 0
+		}
+		if x.holder != nil {
+			if !command(x.holder, "BEGIN") {
+				x.broken = .Holder
+				return 0
+			}
+			if !command(x.holder, "SELECT count(*) FROM heads") {
+				command(x.holder, "ROLLBACK")
+				x.broken = .Holder
+				return 0
+			}
+			x.holding = true
+			x.held = time.tick_now()
 		}
 		x.late = true
 		if x.holder == nil {return 2 * DEADLINE}
-		exec(x.holder, "BEGIN; SELECT count(*) FROM heads")
-		x.held = time.tick_now()
 		// The run keeps its open handle. Only the reopen after COMMIT fails.
 		if x.missing != "" {env.store_root = x.missing}
 		return DEADLINE - 10 * time.Millisecond
+	}
+
+	// A probe error that is not contention, a refused ROLLBACK and a holder that
+	// cannot lock get no late answer. Contention with a locked holder does.
+	@(private = "file")
+	check_commit_clock :: proc(t: ^testing.T) {
+		root := make_root(t)
+		defer drop_root(root)
+		path := db_path(root)
+		writer, wst := store_open(path, true)
+		defer store_close(&writer)
+		probe, pst := store_open(path, true)
+		defer store_close(&probe)
+		holder, hst := store_open(path, true)
+		defer store_close(&holder)
+		if !testing.expect(t, wst == .Ok && pst == .Ok && hst == .Ok) {return}
+		if !testing.expect(t, sqlite3_busy_timeout(probe.db, 0) == SQLITE_OK) {return}
+
+		// A probe already inside a transaction: an error, and no contention.
+		if !testing.expect(t, command(&probe, "BEGIN")) {return}
+		x := Commit_Clock{probe = &probe, holder = &holder}
+		env := Env{user = &x}
+		testing.expect_value(t, late_in_commit(&env), time.Duration(0))
+		testing.expect(t, x.broken == .Begin && !x.late && !x.holding)
+		if !testing.expect(t, command(&probe, "ROLLBACK")) {return}
+
+		x = Commit_Clock{probe = &probe, holder = &holder, refuse_rollback = true}
+		testing.expect_value(t, late_in_commit(&env), time.Duration(0))
+		testing.expect(t, x.broken == .Rollback && !x.late && !x.holding)
+
+		if !testing.expect(t, command(&writer, "BEGIN IMMEDIATE")) {return}
+		if !testing.expect(t, command(&holder, "BEGIN")) {return}
+		x = Commit_Clock{probe = &probe, holder = &holder}
+		testing.expect_value(t, late_in_commit(&env), time.Duration(0))
+		testing.expect(t, x.broken == .Holder && !x.late && !x.holding)
+		if !testing.expect(t, command(&holder, "ROLLBACK")) {return}
+
+		x = Commit_Clock{probe = &probe, holder = &holder}
+		testing.expect_value(t, late_in_commit(&env), DEADLINE - 10 * time.Millisecond)
+		testing.expect(t, x.broken == .None && x.late && x.holding)
+		testing.expect(t, command(&holder, "ROLLBACK"))
+		testing.expect(t, command(&writer, "ROLLBACK"))
 	}
 
 	@(private = "file")
@@ -1569,7 +1807,7 @@ when FIXTURE {
 			probe, ost := store_open(path, true)
 			if !testing.expect_value(t, ost, Status.Ok) {return}
 			defer store_close(&probe)
-			sqlite3_busy_timeout(probe.db, 0)
+			if !testing.expect(t, sqlite3_busy_timeout(probe.db, 0) == SQLITE_OK) {return}
 			holder, hst := store_open(path, true)
 			if !testing.expect_value(t, hst, Status.Ok) {return}
 			defer store_close(&holder)
@@ -1584,14 +1822,17 @@ when FIXTURE {
 			// An unread head proves no late commit.
 			host_run(t, &env, "resume", q, .Storage if late == .Lost_Head else .Timeout)
 			env.store_root = root
+			// A fixture that failed proves nothing about the deadline: no retry.
+			if !testing.expectf(t, x.broken == .None, "%v: the commit clock failed: %v", late, x.broken) {return}
 			after, _ := provider_totals(&p)
 			testing.expectf(t, u64(after - before) == reads, "%v: %d sent", late, after - before)
 			testing.expectf(t, x.late == (late != .Last_Reply), "%v: transaction seen %v", late, x.late)
 			if waits {
+				if !testing.expectf(t, x.holding, "%v: the reader held no lock", late) {return}
 				// The wait for the reader ended with the deadline, not with the
 				// longest wait for a lock.
 				testing.expect(t, time.tick_since(x.held) < BUSY_WAIT * 3 / 4)
-				testing.expect(t, exec(&holder, "ROLLBACK"))
+				if !testing.expect(t, exec(&holder, "ROLLBACK")) {return}
 			}
 			{
 				fresh, fst := store_open(path, false)

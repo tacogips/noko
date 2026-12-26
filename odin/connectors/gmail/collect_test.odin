@@ -3,6 +3,7 @@ package gmail
 
 import "core:fmt"
 import "core:mem"
+import "core:strconv"
 import "core:strings"
 import "core:testing"
 
@@ -86,22 +87,108 @@ commit_with :: proc(c: ^Collection, rows: []Item, next: string, atts: []Attachme
 	return commit_only(c, rows, next, atts)
 }
 
-// Everything a refusal must leave alone, as one comparable text.
+// Everything a refusal must leave alone, as one text of its own in allocator.
+// Every part is written after its length, so that no two states read alike. ok
+// is false when it could not be rendered or kept.
 @(private)
-snapshot :: proc(c: ^Collection) -> string {
-	return fmt.tprintf(
-		"%s|gen=%d|cursor=%s|consumed=%s|calls=%d|done=%v",
-		digest(c, context.temp_allocator),
-		c.gen,
-		c.cursor,
-		strings.join(c.cursors[:], ",", context.temp_allocator),
-		c.calls,
-		c.done,
-	)
+snapshot :: proc(c: ^Collection, allocator: mem.Allocator) -> (text: string, ok: bool) {
+	items, rendered_it := digest(c, context.temp_allocator)
+	if !rendered_it || items == "" {return "", false}
+	b: strings.Builder
+	if _, err := strings.builder_init(&b, context.temp_allocator); err != nil {return "", false}
+	put :: proc(b: ^strings.Builder, value: string) -> bool {
+		digits: [32]u8
+		size := strconv.write_int(digits[:], i64(len(value)), 10)
+		for part in ([]string{size, ":", value}) {
+			if strings.write_string(b, part) != len(part) {return false}
+		}
+		return true
+	}
+	number :: proc(b: ^strings.Builder, value: u64) -> bool {
+		digits: [32]u8
+		return put(b, strconv.write_uint(digits[:], value, 10))
+	}
+	if !put(&b, items) || !number(&b, c.gen) || !put(&b, c.cursor) {return "", false}
+	if !number(&b, c.calls) || !number(&b, 1 if c.done else 0) || !number(&b, u64(len(c.cursors))) {return "", false}
+	for tok in c.cursors {
+		if !put(&b, tok) {return "", false}
+	}
+	kept, err := strings.clone(strings.to_string(b), allocator)
+	if err != nil {return "", false}
+	return kept, true
+}
+
+// The snapshot of c, or false after a report: nothing may be compared.
+@(private)
+snapped :: proc(t: ^testing.T, c: ^Collection, loc := #caller_location) -> (string, bool) {
+	text, ok := snapshot(c, context.temp_allocator)
+	testing.expect(t, ok, "the collection has no snapshot", loc = loc)
+	return text, ok
+}
+
+// Whether c is still what before shows. taken is false, and nothing was
+// compared, when c has no snapshot.
+@(private = "file")
+compared_with :: proc(c: ^Collection, before: string, allocator: mem.Allocator) -> (same, taken: bool) {
+	now, ok := snapshot(c, allocator)
+	if !ok {return false, false}
+	return now == before, true
+}
+
+// Reports unless c is still what before shows.
+@(private)
+expect_same :: proc(t: ^testing.T, c: ^Collection, before, label: string, loc := #caller_location) {
+	same, taken := compared_with(c, before, context.temp_allocator)
+	testing.expectf(t, taken, "%s: the collection has no snapshot", label, loc = loc)
+	if taken {testing.expectf(t, same, "%s changed the collection", label, loc = loc)}
+}
+
+// Two histories that joined text would not tell apart give two snapshots, and a
+// snapshot that cannot be rendered or kept compares with nothing.
+@(private = "file")
+check_snapshots :: proc(t: ^testing.T) {
+	a := collection_make(context.allocator)
+	defer collection_destroy(&a)
+	b := collection_make(context.allocator)
+	defer collection_destroy(&b)
+	histories := [2][2]string{{"a,b", "c"}, {"a", "b,c"}}
+	for c, i in ([]^Collection{&a, &b}) {
+		if !testing.expect_value(t, commit_only(c, {item_of("A", "t1")}, "p2", nil), Status.Ok) {return}
+		for tok in histories[i] {
+			copied, err := strings.clone(tok, c.alloc)
+			if !testing.expect(t, err == nil) {return}
+			if _, aerr := append(&c.cursors, copied); aerr != nil {
+				delete(copied, c.alloc)
+				testing.fail(t)
+				return
+			}
+		}
+	}
+	one, ok := snapped(t, &a)
+	two, also := snapped(t, &b)
+	if !ok || !also {return}
+	testing.expect(t, one != two, "two histories give one snapshot")
+	expect_same(t, &a, one, "a second look")
+
+	// The scratch of the rendering, then the copy that keeps it.
+	for retention in ([]bool{false, true}) {
+		f := Flaky{backing = context.allocator if retention else context.temp_allocator, fail_at = 1}
+		same, taken: bool
+		if retention {
+			same, taken = compared_with(&a, one, flaky_allocator(&f))
+		} else {
+			scratch := context.temp_allocator
+			context.temp_allocator = flaky_allocator(&f)
+			same, taken = compared_with(&a, one, context.allocator)
+			context.temp_allocator = scratch
+		}
+		testing.expectf(t, !taken && !same && f.refused > 0, "retention %v: compared", retention)
+	}
 }
 
 @(test)
 repeated_pages_and_messages_commit_once_and_same_thread_ids_stay :: proc(t: ^testing.T) {
+	check_snapshots(t)
 	c := collection_make(context.allocator)
 	defer collection_destroy(&c)
 	// Two different messages of one thread are both kept.
@@ -124,9 +211,10 @@ repeated_pages_and_messages_commit_once_and_same_thread_ids_stay :: proc(t: ^tes
 	testing.expect(t, strings.contains(d, `"messages":3`))
 	testing.expect(t, !strings.contains(d, "attachments"))
 	// A finished collection ignores a replay of an earlier page.
-	before := snapshot(&c)
+	before, ok := snapped(t, &c)
+	if !ok {return}
 	testing.expect_value(t, commit_only(&c, {item_of("A", "t1")}, "p2", nil), Status.Complete)
-	testing.expect_value(t, snapshot(&c), before)
+	expect_same(t, &c, before, "a replay")
 	testing.expect_value(t, page_admit(&c, .Granted, false), Status.Complete)
 	testing.expect_value(t, c.calls, u64(2))
 
@@ -187,7 +275,8 @@ attachments_deduplicate_by_message_and_key_and_keep_the_first_projection :: proc
 	testing.expect(t, has_c)
 
 	// Refused pages. Each leaves rows, attachments, head and history alone.
-	before := snapshot(&c)
+	before, ok := snapped(t, &c)
+	if !ok {return}
 	twice :=[?]Attachment{att_of("D", "x", "1"), att_of("D", "x", "2")}
 	unnamed := [?]Attachment{att_of("Z", "x", "1")}
 	no_key := [?]Attachment{att_of("D", "", "1")}
@@ -236,7 +325,7 @@ refused :: proc(t: ^testing.T, c: ^Collection, before, label: string, atts: []At
 	rows := [?]Item{item_of("D", "t3")}
 	got := commit_only(c, rows[:], "p4", atts)
 	testing.expectf(t, got == want, "%s: got %v, want %v", label, got, want)
-	testing.expectf(t, snapshot(c) == before, "%s changed the collection", label)
+	expect_same(t, c, before, label)
 	_, leaked := find_row(c, "D")
 	testing.expectf(t, !leaked, "%s left its message behind", label)
 }
@@ -277,7 +366,8 @@ refused_pages_keep_attachments_head_and_history :: proc(t: ^testing.T) {
 	kept := [?]Attachment{att_of("A", "k", "1")}
 	testing.expect_value(t, commit_with(&c, {item_of("A", "t1")}, "p2", kept[:]), Status.Ok)
 	testing.expect_value(t, commit_with(&c, {item_of("B", "t1")}, "p3", nil), Status.Ok)
-	before := snapshot(&c)
+	before, ok := snapped(t, &c)
+	if !ok {return}
 	extra := [?]Attachment{att_of("X", "k", "1")}
 	rows := [?]Item{item_of("X", "t2")}
 	moved := [?]Item{{"A", "t9", "s-A"}}
@@ -304,7 +394,7 @@ refused_pages_keep_attachments_head_and_history :: proc(t: ^testing.T) {
 	for p in pages {
 		got := page_commit(&c, p.page, p.auth, p.cancelled)
 		testing.expectf(t, got == p.want, "%s: got %v, want %v", p.label, got, p.want)
-		testing.expectf(t, snapshot(&c) == before, "%s changed the collection", p.label)
+		expect_same(t, &c, before, p.label)
 	}
 	// After every refusal the head still accepts the page it was waiting for.
 	testing.expect_value(t, commit_only(&c, rows[:], "p9", extra[:]), Status.Ok)
@@ -340,7 +430,8 @@ page_commit_rolls_back_or_completes_under_allocation_failure :: proc(t: ^testing
 	defer collection_destroy(&clean)
 	testing.expect_value(t, first_page(&clean), Status.Ok)
 	testing.expect_value(t, second_page(&clean, &clean_f, 0), Status.Ok)
-	want := snapshot(&clean)
+	want, wanted := snapped(t, &clean)
+	if !wanted {return}
 	steps := clean_f.calls
 	testing.expect(t, steps > 0)
 	failed := 0
@@ -349,18 +440,20 @@ page_commit_rolls_back_or_completes_under_allocation_failure :: proc(t: ^testing
 			backing = context.allocator,
 		}
 		c := collection_make(flaky_allocator(&f))
+		defer collection_destroy(&c)
 		testing.expect_value(t, first_page(&c), Status.Ok)
-		before := snapshot(&c)
+		before, taken := snapped(t, &c)
+		if !taken {return}
 		st := second_page(&c, &f, n)
-		after := snapshot(&c)
 		if st == .Ok {
+			after, shown := snapped(t, &c)
+			if !shown {return}
 			testing.expectf(t, after == want, "fail_at %d reported success with a different collection:\n%s\nwant:\n%s", n, after, want)
 		} else {
 			failed += 1
 			testing.expectf(t, st == .Storage, "fail_at %d reported %v", n, st)
-			testing.expectf(t, after == before, "fail_at %d changed the collection:\n%s\nwas:\n%s", n, after, before)
+			expect_same(t, &c, before, fmt.tprintf("fail_at %d", n))
 		}
-		collection_destroy(&c)
 	}
 	// A vacuous sweep proves nothing.
 	testing.expect(t, failed > 0)
@@ -483,7 +576,8 @@ a_page_commit_without_scratch_memory_changes_nothing :: proc(t: ^testing.T) {
 	c := collection_make(context.allocator)
 	defer collection_destroy(&c)
 	testing.expect_value(t, first_page(&c), Status.Ok)
-	before := snapshot(&c)
+	before, ok := snapped(t, &c)
+	if !ok {return}
 	items := [?]Item{item_of("B", "t1")}
 	atts := [?]Attachment{att_of("B", "att-b", "1")}
 	pg := Page{gen = c.gen, cursor = "p2", items = items[:], next = "p3", attachments = atts[:]}
@@ -500,7 +594,7 @@ a_page_commit_without_scratch_memory_changes_nothing :: proc(t: ^testing.T) {
 		}
 		refused += 1
 		testing.expectf(t, st == .Storage, "scratch %d: %v", at, st)
-		testing.expectf(t, snapshot(&c) == before, "scratch %d changed the collection", at)
+		expect_same(t, &c, before, fmt.tprintf("scratch %d", at))
 	}
 	// The item order and its buffer, the two item marks, the attachment order,
 	// its buffer and its marks, and the room for the clones.
@@ -566,7 +660,8 @@ check_page_order_work :: proc(t: ^testing.T) {
 	c := collection_make(context.allocator)
 	defer collection_destroy(&c)
 	testing.expect_value(t, commit_only(&c, {item_of("z", "t1")}, "p2", nil), Status.Ok)
-	before := snapshot(&c)
+	before, ok := snapped(t, &c)
+	if !ok {return}
 	items, clean := large_page(2000, true)
 	for fc in cases {
 		atts := make([]Attachment, len(clean), context.temp_allocator)
@@ -581,7 +676,7 @@ check_page_order_work :: proc(t: ^testing.T) {
 		if fc.second != 0 {place(atts, fc.second, .Orphan if fc.fault == .Repeat else .Repeat)}
 		got := commit_only(&c, items, "p3", atts)
 		testing.expectf(t, got == fc.want, "%v: %v", fc, got)
-		testing.expectf(t, snapshot(&c) == before, "%v changed the collection", fc)
+		expect_same(t, &c, before, fmt.tprintf("%v", fc))
 	}
 	testing.expect_value(t, commit_only(&c, items, "p3", clean), Status.Ok)
 	testing.expect_value(t, len(c.attachments), 2000)
@@ -641,7 +736,8 @@ check_merge_work :: proc(t: ^testing.T) {
 			c := collection_make(flaky_allocator(&f))
 			defer collection_destroy(&c)
 			testing.expect_value(t, commit_only(&c, {item_of("m", "t1")}, "p2", {att_of("m", "k", "1")}), Status.Ok)
-			before := snapshot(&c)
+			before, taken := snapped(t, &c)
+			if !taken {return}
 			f.calls, f.fail_at = 0, at
 			st := commit_only(&c, few_items[:], "", few[:])
 			f.fail_at = 0
@@ -652,7 +748,7 @@ check_merge_work :: proc(t: ^testing.T) {
 			} else {
 				refused += 1
 				testing.expectf(t, st == .Storage, "allocation %d: %v", at, st)
-				testing.expectf(t, snapshot(&c) == before, "allocation %d changed the collection", at)
+				expect_same(t, &c, before, fmt.tprintf("allocation %d", at))
 				testing.expect_value(t, commit_only(&c, few_items[:], "", few[:]), Status.Ok)
 			}
 		}

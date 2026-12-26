@@ -605,37 +605,111 @@ check_whole_lines :: proc(t: ^testing.T) {
 	testing.expect_value(t, strings.to_string(full), "kept|")
 }
 
+// The rows of one page: each id with its t- and s- fields. ok is false, and
+// there are no rows, when the slice or a field had no memory.
 @(private)
-items :: proc(ids: ..string) -> []Item {
-	out := make([]Item, len(ids), context.temp_allocator)
+items :: proc(ids: ..string) -> (rows: []Item, ok: bool) {
+	out, err := make([]Item, len(ids), context.temp_allocator)
+	if err != nil {return nil, false}
 	for id, i in ids {
-		out[i] = Item{id, strings.concatenate({"t-", id}, context.temp_allocator), strings.concatenate({"s-", id}, context.temp_allocator)}
+		thread, terr := strings.concatenate({"t-", id}, context.temp_allocator)
+		snippet, serr := strings.concatenate({"s-", id}, context.temp_allocator)
+		if terr != nil || serr != nil {return nil, false}
+		out[i] = Item{id, thread, snippet}
 	}
-	return out
+	return out, true
+}
+
+// Admits one read and commits its page. Invalid: the rows had no memory, and
+// nothing was admitted or offered.
+@(private = "file")
+step :: proc(c: ^Collection, ids: []string, next: string, auth: Authority = .Granted, cancelled := false) -> Status {
+	rows, built := items(..ids)
+	if !built {return .Invalid}
+	st := page_admit(c, auth, cancelled)
+	if st != .Ok {return st}
+	return page_commit(c, Page{gen = c.gen, cursor = c.cursor, items = rows, next = next}, auth, cancelled)
+}
+
+// Everything a collection holds. ids are its rows in their order of storage and
+// consumed the cursor history in the order of the commits.
+@(private = "file")
+Held :: struct {
+	ids, consumed: []string,
+	cursor:        string,
+	gen, calls:    u64,
+	done:          bool,
+}
+
+// Whether c holds exactly this: no other row, field, cursor or read.
+@(private = "file")
+holds :: proc(c: ^Collection, want: Held) -> bool {
+	if c.gen != want.gen || c.calls != want.calls || c.done != want.done || c.cursor != want.cursor {return false}
+	if len(c.attachments) != 0 || len(c.rows) != len(want.ids) || len(c.cursors) != len(want.consumed) {return false}
+	for id, i in want.ids {
+		r := c.rows[i]
+		if r.id != id || !strings.has_prefix(r.thread, "t-") || r.thread[2:] != id || !strings.has_prefix(r.snippet, "s-") || r.snippet[2:] != id {return false}
+	}
+	for tok, i in want.consumed {
+		if c.cursors[i] != tok {return false}
+	}
+	return true
 }
 
 @(private = "file")
-step :: proc(c: ^Collection, ids: []string, next: string, auth: Authority = .Granted, cancelled := false) -> Status {
-	st := page_admit(c, auth, cancelled)
-	if st != .Ok {return st}
-	return page_commit(c, Page{gen = c.gen, cursor = c.cursor, items = items(..ids), next = next}, auth, cancelled)
+expect_holds :: proc(t: ^testing.T, c: ^Collection, want: Held, loc := #caller_location) {
+	testing.expectf(t, holds(c, want), "rows %v, history %v, cursor %q, gen %d, calls %d, done %v; want %v",
+		c.rows[:], c.cursors[:], c.cursor, c.gen, c.calls, c.done, want, loc = loc)
+}
+
+// Each allocation of the rows refused in turn, the slice and both fields of the
+// first two rows: no rows come out, and a step neither admits nor commits.
+@(private = "file")
+check_items :: proc(t: ^testing.T) {
+	none, empty := items()
+	testing.expect(t, empty && len(none) == 0)
+	rows, built := items("A", "B")
+	testing.expect(t, built && len(rows) == 2 && rows[0] == Item{"A", "t-A", "s-A"} && rows[1] == Item{"B", "t-B", "s-B"})
+	scratch := context.temp_allocator
+	for at in 1 ..= 5 {
+		f := Flaky{backing = scratch, fail_at = at}
+		c := collection_make(context.allocator)
+		defer collection_destroy(&c)
+		context.temp_allocator = flaky_allocator(&f)
+		out, ok := items("A", "B")
+		f.calls = 0
+		st := step(&c, {"A", "B"}, "p2")
+		context.temp_allocator = scratch
+		testing.expectf(t, !ok && out == nil && f.refused > 0, "allocation %d gave rows", at)
+		testing.expectf(t, st == .Invalid, "allocation %d: %v", at, st)
+		expect_holds(t, &c, {})
+	}
 }
 
 @(test)
 pages_commit_the_union_and_advance_once :: proc(t: ^testing.T) {
+	check_items(t)
 	c := collection_make(context.allocator)
 	defer collection_destroy(&c)
 	testing.expect_value(t, step(&c, {"A", "B"}, "p2"), Status.Ok)
-	testing.expect_value(t, c.gen, u64(1))
-	testing.expect_value(t, c.cursor, "p2")
+	expect_holds(t, &c, {ids = {"A", "B"}, cursor = "p2", gen = 1, calls = 1})
 	testing.expect_value(t, step(&c, {"B", "C", "C"}, ""), Status.Ok)
-	testing.expect_value(t, c.gen, u64(2))
-	testing.expect_value(t, len(c.rows), 3)
-	testing.expect(t, c.done)
-	testing.expect_value(t, c.calls, u64(2))
+	all := Held{ids = {"A", "B", "C"}, consumed = {"p2"}, gen = 2, calls = 2, done = true}
+	expect_holds(t, &c, all)
 	testing.expect_value(t, step(&c, {"D"}, ""), Status.Complete)
-	testing.expect_value(t, c.calls, u64(2))
-	testing.expect_value(t, len(c.rows), 3)
+	expect_holds(t, &c, all)
+
+	// The comparison refuses as many rows under another name, another history
+	// and one read too many.
+	other := all
+	other.ids = {"A", "B", "D"}
+	testing.expect(t, !holds(&c, other))
+	other = all
+	other.consumed = {"p3"}
+	testing.expect(t, !holds(&c, other))
+	other = all
+	other.calls = 3
+	testing.expect(t, !holds(&c, other))
 }
 
 @(test)
@@ -643,46 +717,51 @@ every_refusal_preserves_rows_and_head :: proc(t: ^testing.T) {
 	c := collection_make(context.allocator)
 	defer collection_destroy(&c)
 	testing.expect_value(t, step(&c, {"A"}, "p2"), Status.Ok)
+	expect_holds(t, &c, {ids = {"A"}, cursor = "p2", gen = 1, calls = 1})
 	testing.expect_value(t, step(&c, {"B"}, "p3"), Status.Ok)
-	rows, gen, cursor, hist := len(c.rows), c.gen, strings.clone(c.cursor, context.temp_allocator), len(c.cursors)
-	same := proc(t: ^testing.T, c: ^Collection, rows: int, gen: u64, cursor: string, hist: int) {
-		testing.expect_value(t, len(c.rows), rows)
-		testing.expect_value(t, c.gen, gen)
-		testing.expect_value(t, c.cursor, cursor)
-		testing.expect_value(t, len(c.cursors), hist)
-	}
+	// Only the count of admitted reads moves from here on.
+	want := Held{ids = {"A", "B"}, consumed = {"p2"}, cursor = "p3", gen = 2, calls = 2}
+	expect_holds(t, &c, want)
+	x, built := items("X")
+	if !testing.expect(t, built, "there are no items") {return}
+	gen := c.gen
+	// A read that is not admitted is not charged.
 	testing.expect_value(t, step(&c, {"X"}, "p4", .Denied), Status.Denied)
-	same(t, &c, rows, gen, cursor, hist)
+	expect_holds(t, &c, want)
 	testing.expect_value(t, step(&c, {"X"}, "p4", .Expired), Status.Denied)
-	same(t, &c, rows, gen, cursor, hist)
+	expect_holds(t, &c, want)
 	testing.expect_value(t, step(&c, {"X"}, "p4", .Granted, true), Status.Cancelled)
-	same(t, &c, rows, gen, cursor, hist)
+	expect_holds(t, &c, want)
 	// A cursor cycle back to p2, an earlier consumed token, is refused.
 	testing.expect_value(t, step(&c, {"X"}, "p2"), Status.Cycle)
-	same(t, &c, rows, gen, cursor, hist)
+	want.calls = 3
+	expect_holds(t, &c, want)
 	// A self cycle is refused.
 	testing.expect_value(t, step(&c, {"X"}, "p3"), Status.Cycle)
-	same(t, &c, rows, gen, cursor, hist)
+	want.calls = 4
+	expect_holds(t, &c, want)
 	// Stale generation and stale cursor are refused.
-	stale := page_commit(&c, Page{gen = gen - 1, cursor = c.cursor, items = items("X"), next = "p9"}, .Granted, false)
+	stale := page_commit(&c, Page{gen = gen - 1, cursor = c.cursor, items = x, next = "p9"}, .Granted, false)
 	testing.expect_value(t, stale, Status.Stale)
-	stale = page_commit(&c, Page{gen = gen, cursor = "p1", items = items("X"), next = "p9"}, .Granted, false)
+	expect_holds(t, &c, want)
+	stale = page_commit(&c, Page{gen = gen, cursor = "p1", items = x, next = "p9"}, .Granted, false)
 	testing.expect_value(t, stale, Status.Stale)
-	same(t, &c, rows, gen, cursor, hist)
+	expect_holds(t, &c, want)
 	// Authority lost between the read and the commit.
 	testing.expect_value(t, page_admit(&c, .Granted, false), Status.Ok)
-	late := page_commit(&c, Page{gen = gen, cursor = c.cursor, items = items("X"), next = "p9"}, .Expired, false)
+	want.calls = 5
+	late := page_commit(&c, Page{gen = gen, cursor = c.cursor, items = x, next = "p9"}, .Expired, false)
 	testing.expect_value(t, late, Status.Denied)
-	same(t, &c, rows, gen, cursor, hist)
+	expect_holds(t, &c, want)
 	// Cancellation observed after the read and before the commit.
-	cancel_late := page_commit(&c, Page{gen = gen, cursor = c.cursor, items = items("X"), next = "p9"}, .Granted, true)
+	cancel_late := page_commit(&c, Page{gen = gen, cursor = c.cursor, items = x, next = "p9"}, .Granted, true)
 	testing.expect_value(t, cancel_late, Status.Cancelled)
-	same(t, &c, rows, gen, cursor, hist)
+	expect_holds(t, &c, want)
 	// Inconsistent identity of one message is refused.
 	clash := [?]Item{{"A", "other-thread", "s-A"}}
 	bad := page_commit(&c, Page{gen = gen, cursor = c.cursor, items = clash[:], next = "p9"}, .Granted, false)
 	testing.expect_value(t, bad, Status.Duplicate)
-	same(t, &c, rows, gen, cursor, hist)
+	expect_holds(t, &c, want)
 }
 
 @(test)

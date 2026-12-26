@@ -14,7 +14,9 @@ import "core:testing"
 check_kept_digests :: proc(t: ^testing.T) {
 	c := collection_make(context.allocator)
 	defer collection_destroy(&c)
-	if !testing.expect_value(t, page_commit(&c, Page{items = items("A")}, .Granted, false), Status.Ok) {return}
+	first_rows, built := items("A")
+	if !testing.expect(t, built, "there are no items") {return}
+	if !testing.expect_value(t, page_commit(&c, Page{items = first_rows}, .Granted, false), Status.Ok) {return}
 	Row :: struct {
 		a, b:    bool, // refuse keeping this digest
 		reports: int,

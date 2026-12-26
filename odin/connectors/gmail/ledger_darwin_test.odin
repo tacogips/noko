@@ -440,235 +440,243 @@ lost_commit_is_reconciled_from_the_durable_head_on_a_fresh_handle :: proc(t: ^te
 	reconcile_refuses_a_competing_final_page(t)
 }
 
-@(test)
-reservation_survives_a_crash_and_is_charged_in_full_on_recovery :: proc(t: ^testing.T) {
+// The budget row, read once and judged. False, after one report, when it was
+// not read or holds other totals: nothing may follow.
+@(private = "file")
+ledger_totals :: proc(calls: ^Calls, s: ^Store, key: string, requests, bytes, refs, pend_requests, pend_bytes: u64, loc := #caller_location) -> (Usage, bool) {
+	u, st := usage_read(s, key)
+	as_left := st == .Ok && u.requests == requests && u.bytes == bytes && u.refs == refs && u.pend_requests == pend_requests && u.pend_bytes == pend_bytes
+	return u, calls_step(calls, as_left, "the budget row is not what the step left", loc)
+}
+
+// ledger_reserve with its expected answer, a grant of zero for a refusal. False
+// after one report.
+@(private = "file")
+reserved :: proc(calls: ^Calls, l: ^Ledger, bytes, grant: int, want := Status.Ok, exact := false, loc := #caller_location) -> bool {
+	granted, st := ledger_reserve(l, bytes, exact)
+	return calls_step(calls, st == want && granted == grant, "the reservation answered otherwise", loc)
+}
+
+@(private = "file")
+crash_recovery :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)
 	key, keyed := test_key(t)
 	if !keyed {return}
 	first, fst := store_open(path, true)
-	testing.expect_value(t, fst, Status.Ok)
 	defer store_close(&first)
-	testing.expect_value(t, store_create(&first, key), Status.Ok)
+	if !calls_step(calls, fst == .Ok, "the store does not open") {return}
+	if !calls_step(calls, store_create(&first, key) == .Ok, "there is no new head") {return}
 	l1: Ledger
-	testing.expect_value(t, ledger_begin(&l1, &first, key, 0), Status.Ok)
-	granted, rst := ledger_reserve(&l1, 5000)
-	testing.expect_value(t, rst, Status.Ok)
-	testing.expect_value(t, granted, 5000)
+	if !calls_step(calls, ledger_begin(&l1, &first, key, 0) == .Ok, "the ledger does not begin") {return}
+	if !reserved(calls, &l1, 5000, 5000) {return}
 	// The reservation is durable before the request would leave.
-	expect_usage(t, &first, key, 0, 0, 0, 1, 5000)
-	opened, _ := usage_read(&first, key)
+	opened, held := ledger_totals(calls, &first, key, 0, 0, 0, 1, 5000)
+	if !held {return}
 
 	// The run dies here with no settle. A new process opens the file and begins.
 	second, sst := store_open(path, true)
-	testing.expect_value(t, sst, Status.Ok)
 	defer store_close(&second)
+	if !calls_step(calls, sst == .Ok, "the store does not reopen") {return}
 	l2: Ledger
-	testing.expect_value(t, ledger_begin(&l2, &second, key, 0), Status.Ok)
+	if !calls_step(calls, ledger_begin(&l2, &second, key, 0) == .Ok, "the recovery does not begin") {return}
 	// The unsettled request is charged in full and the epoch moves on.
-	expect_usage(t, &second, key, 1, 5000, 0, 0, 0)
-	recovered, _ := usage_read(&second, key)
-	testing.expect_value(t, recovered.epoch, opened.epoch + 1)
+	recovered, charged := ledger_totals(calls, &second, key, 1, 5000, 0, 0, 0)
+	if !charged {return}
+	if !calls_step(calls, recovered.epoch == opened.epoch + 1, "the epoch did not advance once") {return}
 	// A late reply of the dead run cannot charge a second time or dispatch more.
-	testing.expect_value(t, ledger_settle(&l1, 10, false), Status.Stale)
-	expect_usage(t, &second, key, 1, 5000, 0, 0, 0)
-	_, late := ledger_reserve(&l1, 10)
-	testing.expect_value(t, late, Status.Stale)
-	expect_usage(t, &second, key, 1, 5000, 0, 0, 0)
+	if !calls_step(calls, ledger_settle(&l1, 10, false) == .Stale, "the dead run settled") {return}
+	if _, same := ledger_totals(calls, &second, key, 1, 5000, 0, 0, 0); !same {return}
+	if !reserved(calls, &l1, 10, 0, .Stale) {return}
+	if _, same := ledger_totals(calls, &second, key, 1, 5000, 0, 0, 0); !same {return}
 	// The recovered run carries on from the recorded use.
-	g2, r2 := ledger_reserve(&l2, 100)
-	testing.expect_value(t, r2, Status.Ok)
-	testing.expect_value(t, g2, 100)
-	testing.expect_value(t, ledger_settle(&l2, 40, false), Status.Ok)
-	expect_usage(t, &second, key, 2, 5040, 0, 0, 0)
+	if !reserved(calls, &l2, 100, 100) {return}
+	if !calls_step(calls, ledger_settle(&l2, 40, false) == .Ok, "the reply is not settled") {return}
+	if _, same := ledger_totals(calls, &second, key, 2, 5040, 0, 0, 0); !same {return}
 	// A third handle, read only and opened later, sees the same totals.
 	third, tst := store_open(path, false)
-	testing.expect_value(t, tst, Status.Ok)
 	defer store_close(&third)
-	expect_usage(t, &third, key, 2, 5040, 0, 0, 0)
-
-	failed_begin_publishes_nothing(t)
+	if !calls_step(calls, tst == .Ok, "the reader does not open") {return}
+	if _, same := ledger_totals(calls, &third, key, 2, 5040, 0, 0, 0); !same {return}
 }
 
 @(test)
-durable_ceilings_hold_for_requests_bytes_references_and_corrupt_rows :: proc(t: ^testing.T) {
+reservation_survives_a_crash_and_is_charged_in_full_on_recovery :: proc(t: ^testing.T) {
+	refuse_each_step(t, crash_recovery)
+	refuse_each_step(t, failed_begin_publishes_nothing)
+}
+
+@(private = "file")
+ceilings :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
 	key, keyed := test_key(t)
 	if !keyed {return}
 	s, st := store_open(db_path(root), true)
-	testing.expect_value(t, st, Status.Ok)
 	defer store_close(&s)
-	testing.expect_value(t, store_create(&s, key), Status.Ok)
+	if !calls_step(calls, st == .Ok, "the store does not open") {return}
+	if !calls_step(calls, store_create(&s, key) == .Ok, "there is no new head") {return}
 	l: Ledger
-	testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok)
+	if !calls_step(calls, ledger_begin(&l, &s, key, 0) == .Ok, "the ledger does not begin") {return}
 
 	// Requests. The last allowed one goes out and the next is a limit failure.
-	testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET requests=%d", MAX_REQUESTS - 1)))
-	granted, rst := ledger_reserve(&l, 10)
-	testing.expect_value(t, rst, Status.Ok)
-	testing.expect_value(t, granted, 10)
-	testing.expect_value(t, ledger_settle(&l, 10, false), Status.Ok)
-	expect_usage(t, &s, key, MAX_REQUESTS, 10, 0, 0, 0)
-	_, rst = ledger_reserve(&l, 10)
-	testing.expect_value(t, rst, Status.Limit)
-	expect_usage(t, &s, key, MAX_REQUESTS, 10, 0, 0, 0)
+	if !calls_step(calls, exec(&s, fmt.tprintf("UPDATE budgets SET requests=%d", MAX_REQUESTS - 1)), "no setup") {return}
+	if !reserved(calls, &l, 10, 10) {return}
+	if !calls_step(calls, ledger_settle(&l, 10, false) == .Ok, "not settled") {return}
+	if _, ok := ledger_totals(calls, &s, key, MAX_REQUESTS, 10, 0, 0, 0); !ok {return}
+	if !reserved(calls, &l, 10, 0, .Limit) {return}
+	if _, ok := ledger_totals(calls, &s, key, MAX_REQUESTS, 10, 0, 0, 0); !ok {return}
 
 	// Bytes. A read that needs its whole envelope is refused when less remains.
-	testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET requests=0,bytes=%d", MAX_RESPONSE_TOTAL - 10)))
-	_, rst = ledger_reserve(&l, 100, true)
-	testing.expect_value(t, rst, Status.Limit)
-	expect_usage(t, &s, key, 0, MAX_RESPONSE_TOTAL - 10, 0, 0, 0)
+	if !calls_step(calls, exec(&s, fmt.tprintf("UPDATE budgets SET requests=0,bytes=%d", MAX_RESPONSE_TOTAL - 10)), "no setup") {return}
+	if !reserved(calls, &l, 100, 0, .Limit, true) {return}
+	if _, ok := ledger_totals(calls, &s, key, 0, MAX_RESPONSE_TOTAL - 10, 0, 0, 0); !ok {return}
 	// A shorter read gets only what remains and then the budget is spent.
-	granted, rst = ledger_reserve(&l, 100)
-	testing.expect_value(t, rst, Status.Ok)
-	testing.expect_value(t, granted, 10)
-	expect_usage(t, &s, key, 0, MAX_RESPONSE_TOTAL - 10, 0, 1, 10)
-	testing.expect_value(t, ledger_settle(&l, 10, false), Status.Ok)
-	expect_usage(t, &s, key, 1, MAX_RESPONSE_TOTAL, 0, 0, 0)
-	_, rst = ledger_reserve(&l, 1)
-	testing.expect_value(t, rst, Status.Limit)
-	expect_usage(t, &s, key, 1, MAX_RESPONSE_TOTAL, 0, 0, 0)
+	if !reserved(calls, &l, 100, 10) {return}
+	if _, ok := ledger_totals(calls, &s, key, 0, MAX_RESPONSE_TOTAL - 10, 0, 1, 10); !ok {return}
+	if !calls_step(calls, ledger_settle(&l, 10, false) == .Ok, "not settled") {return}
+	if _, ok := ledger_totals(calls, &s, key, 1, MAX_RESPONSE_TOTAL, 0, 0, 0); !ok {return}
+	if !reserved(calls, &l, 1, 0, .Limit) {return}
+	if _, ok := ledger_totals(calls, &s, key, 1, MAX_RESPONSE_TOTAL, 0, 0, 0); !ok {return}
 
 	// References. Exactly the ceiling is fine. One more is kept and refused.
-	testing.expect(t, exec(&s, "UPDATE budgets SET requests=0,bytes=0,refs=0"))
-	testing.expect_value(t, ledger_refs(&l, MAX_REFS), Status.Ok)
-	testing.expect_value(t, ledger_refs(&l, 0), Status.Ok)
-	testing.expect_value(t, ledger_refs(&l, -5), Status.Ok)
-	expect_usage(t, &s, key, 0, 0, MAX_REFS, 0, 0)
-	testing.expect_value(t, ledger_refs(&l, 1), Status.Limit)
-	expect_usage(t, &s, key, 0, 0, MAX_REFS + 1, 0, 0)
-	_, rst = ledger_reserve(&l, 10)
-	testing.expect_value(t, rst, Status.Limit)
+	if !calls_step(calls, exec(&s, "UPDATE budgets SET requests=0,bytes=0,refs=0"), "no setup") {return}
+	if !calls_step(calls, ledger_refs(&l, MAX_REFS) == .Ok, "the ceiling is refused") {return}
+	if !calls_step(calls, ledger_refs(&l, 0) == .Ok, "no references are refused") {return}
+	if !calls_step(calls, ledger_refs(&l, -5) == .Ok, "a negative count is refused") {return}
+	if _, ok := ledger_totals(calls, &s, key, 0, 0, MAX_REFS, 0, 0); !ok {return}
+	if !calls_step(calls, ledger_refs(&l, 1) == .Limit, "one reference too many passes") {return}
+	if _, ok := ledger_totals(calls, &s, key, 0, 0, MAX_REFS + 1, 0, 0); !ok {return}
+	if !reserved(calls, &l, 10, 0, .Limit) {return}
 
 	// A corrupt row stops every later step instead of resetting a limit.
-	testing.expect(t, exec(&s, "UPDATE budgets SET refs=0,bytes=-1"))
-	other: Ledger
-	testing.expect_value(t, ledger_begin(&other, &s, key, 0), Status.Storage)
-	_, rst = ledger_reserve(&l, 10)
-	testing.expect_value(t, rst, Status.Storage)
-	testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET bytes=0,requests=%d", MAX_REQUESTS + 1)))
-	testing.expect_value(t, ledger_begin(&other, &s, key, 0), Status.Storage)
-	testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET requests=0,bytes=%d", MAX_RESPONSE_TOTAL + 1)))
-	testing.expect_value(t, ledger_begin(&other, &s, key, 0), Status.Storage)
-	testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET bytes=0,refs=%d", MAX_REFS * 2 + 1)))
-	testing.expect_value(t, ledger_begin(&other, &s, key, 0), Status.Storage)
+	corrupt := [?]string {
+		"UPDATE budgets SET refs=0,bytes=-1",
+		fmt.tprintf("UPDATE budgets SET bytes=0,requests=%d", MAX_REQUESTS + 1),
+		fmt.tprintf("UPDATE budgets SET requests=0,bytes=%d", MAX_RESPONSE_TOTAL + 1),
+		fmt.tprintf("UPDATE budgets SET bytes=0,refs=%d", MAX_REFS * 2 + 1),
+	}
+	for sql, i in corrupt {
+		if !calls_step(calls, exec(&s, sql), "no setup") {return}
+		other: Ledger
+		if !calls_step(calls, ledger_begin(&other, &s, key, 0) == .Storage, "a corrupt row is accepted") {return}
+		if i == 0 && !reserved(calls, &l, 10, 0, .Storage) {return}
+	}
+}
 
+@(test)
+durable_ceilings_hold_for_requests_bytes_references_and_corrupt_rows :: proc(t: ^testing.T) {
+	refuse_each_step(t, ceilings)
 	check_corrupt_reservations(t)
 	check_last_recovery(t)
 }
 
-@(test)
-reservation_refuses_other_holders_a_moved_head_and_a_finished_collection :: proc(t: ^testing.T) {
+@(private = "file")
+holders :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)
 	key, keyed := test_key(t)
 	if !keyed {return}
 	s1, st1 := store_open(path, true)
-	testing.expect_value(t, st1, Status.Ok)
 	defer store_close(&s1)
+	if !calls_step(calls, st1 == .Ok, "the store does not open") {return}
 	s2, st2 := store_open(path, true)
-	testing.expect_value(t, st2, Status.Ok)
 	defer store_close(&s2)
-	testing.expect_value(t, store_create(&s1, key), Status.Ok)
+	if !calls_step(calls, st2 == .Ok, "the second handle does not open") {return}
+	if !calls_step(calls, store_create(&s1, key) == .Ok, "there is no new head") {return}
 	l1, l2: Ledger
-	testing.expect_value(t, ledger_begin(&l1, &s1, key, 0), Status.Ok)
-	testing.expect_value(t, ledger_begin(&l2, &s2, key, 0), Status.Ok)
+	if !calls_step(calls, ledger_begin(&l1, &s1, key, 0) == .Ok, "the ledger does not begin") {return}
+	if !calls_step(calls, ledger_begin(&l2, &s2, key, 0) == .Ok, "the second ledger does not begin") {return}
 
 	// Another live holder with an open reservation blocks the dispatch.
-	_, rst := ledger_reserve(&l2, 50)
-	testing.expect_value(t, rst, Status.Ok)
-	_, rst = ledger_reserve(&l1, 50)
-	testing.expect_value(t, rst, Status.Stale)
-	expect_usage(t, &s1, key, 0, 0, 0, 1, 50)
-	testing.expect_value(t, ledger_settle(&l2, 50, false), Status.Ok)
-	expect_usage(t, &s1, key, 1, 50, 0, 0, 0)
+	if !reserved(calls, &l2, 50, 50) {return}
+	if !reserved(calls, &l1, 50, 0, .Stale) {return}
+	if _, ok := ledger_totals(calls, &s1, key, 0, 0, 0, 1, 50); !ok {return}
+	if !calls_step(calls, ledger_settle(&l2, 50, false) == .Ok, "not settled") {return}
+	if _, ok := ledger_totals(calls, &s1, key, 1, 50, 0, 0, 0); !ok {return}
 	// After the other holder settled this one may go.
-	_, rst = ledger_reserve(&l1, 50)
-	testing.expect_value(t, rst, Status.Ok)
+	if !reserved(calls, &l1, 50, 50) {return}
 	// One open reservation per holder.
-	_, rst = ledger_reserve(&l1, 50)
-	testing.expect_value(t, rst, Status.Storage)
-	testing.expect_value(t, ledger_settle(&l1, 0, false), Status.Ok)
-	testing.expect_value(t, ledger_settle(&l1, 0, false), Status.Storage)
-	expect_usage(t, &s1, key, 2, 50, 0, 0, 0)
-	_, rst = ledger_reserve(&l1, 0)
-	testing.expect_value(t, rst, Status.Storage)
+	if !reserved(calls, &l1, 50, 0, .Storage) {return}
+	if !calls_step(calls, ledger_settle(&l1, 0, false) == .Ok, "not settled") {return}
+	if !calls_step(calls, ledger_settle(&l1, 0, false) == .Storage, "settled twice") {return}
+	if _, ok := ledger_totals(calls, &s1, key, 2, 50, 0, 0, 0); !ok {return}
+	if !reserved(calls, &l1, 0, 0, .Storage) {return}
 
 	// The head moves with a committed page. The old generation may not dispatch.
-	c, cok := loaded(t, &s1, key)
+	c, found, lst := store_load(&s1, key, context.allocator)
 	defer collection_destroy(&c)
-	if !cok {return}
-	if !published(t, &s1, key, &c, {"A"}, "p2") {return}
-	_, rst = ledger_reserve(&l1, 10)
-	testing.expect_value(t, rst, Status.Stale)
-	expect_usage(t, &s1, key, 2, 50, 0, 0, 0)
+	if !calls_step(calls, found && lst == .Ok, "there is no head to build on") {return}
+	if !calls_step(calls, published(t, &s1, key, &c, {"A"}, "p2"), "the page was not published") {return}
+	if !reserved(calls, &l1, 10, 0, .Stale) {return}
+	if _, ok := ledger_totals(calls, &s1, key, 2, 50, 0, 0, 0); !ok {return}
 	l1.gen = c.gen
-	_, rst = ledger_reserve(&l1, 10)
-	testing.expect_value(t, rst, Status.Ok)
-	testing.expect_value(t, ledger_settle(&l1, 10, false), Status.Ok)
+	if !reserved(calls, &l1, 10, 10) {return}
+	if !calls_step(calls, ledger_settle(&l1, 10, false) == .Ok, "not settled") {return}
 
 	// A finished collection dispatches nothing more.
-	if !published(t, &s1, key, &c, {"B"}, "") {return}
+	if !calls_step(calls, published(t, &s1, key, &c, {"B"}, ""), "the last page was not published") {return}
 	l1.gen = c.gen
-	_, rst = ledger_reserve(&l1, 10)
-	testing.expect_value(t, rst, Status.Complete)
-	expect_usage(t, &s1, key, 3, 60, 0, 0, 0)
+	if !reserved(calls, &l1, 10, 0, .Complete) {return}
+	if _, ok := ledger_totals(calls, &s1, key, 3, 60, 0, 0, 0); !ok {return}
 }
 
 @(test)
-settle_charges_received_bytes_or_the_whole_reservation_and_survives_reopen :: proc(t: ^testing.T) {
+reservation_refuses_other_holders_a_moved_head_and_a_finished_collection :: proc(t: ^testing.T) {
+	refuse_each_step(t, holders)
+}
+
+@(private = "file")
+settlement :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)
 	key, keyed := test_key(t)
 	if !keyed {return}
 	s, st := store_open(path, true)
-	testing.expect_value(t, st, Status.Ok)
 	defer store_close(&s)
-	testing.expect_value(t, store_create(&s, key), Status.Ok)
+	if !calls_step(calls, st == .Ok, "the store does not open") {return}
+	if !calls_step(calls, store_create(&s, key) == .Ok, "there is no new head") {return}
 	l: Ledger
-	testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok)
+	if !calls_step(calls, ledger_begin(&l, &s, key, 0) == .Ok, "the ledger does not begin") {return}
 
 	// A reply charges the bytes it carried, not what was reserved.
-	_, rst := ledger_reserve(&l, 800)
-	testing.expect_value(t, rst, Status.Ok)
-	testing.expect_value(t, ledger_settle(&l, 300, false), Status.Ok)
-	expect_usage(t, &s, key, 1, 300, 0, 0, 0)
+	if !reserved(calls, &l, 800, 800) {return}
+	if !calls_step(calls, ledger_settle(&l, 300, false) == .Ok, "not settled") {return}
+	if _, ok := ledger_totals(calls, &s, key, 1, 300, 0, 0, 0); !ok {return}
 	// A failed read charges the whole reservation. The provider may have sent it.
-	_, rst = ledger_reserve(&l, 700)
-	testing.expect_value(t, rst, Status.Ok)
-	testing.expect_value(t, ledger_settle(&l, 0, true), Status.Ok)
-	expect_usage(t, &s, key, 2, 1000, 0, 0, 0)
+	if !reserved(calls, &l, 700, 700) {return}
+	if !calls_step(calls, ledger_settle(&l, 0, true) == .Ok, "not settled") {return}
+	if _, ok := ledger_totals(calls, &s, key, 2, 1000, 0, 0, 0); !ok {return}
 	// A negative count charges nothing but still counts the request.
-	_, rst = ledger_reserve(&l, 50)
-	testing.expect_value(t, rst, Status.Ok)
-	testing.expect_value(t, ledger_settle(&l, -5, false), Status.Ok)
-	expect_usage(t, &s, key, 3, 1000, 0, 0, 0)
+	if !reserved(calls, &l, 50, 50) {return}
+	if !calls_step(calls, ledger_settle(&l, -5, false) == .Ok, "not settled") {return}
+	if _, ok := ledger_totals(calls, &s, key, 3, 1000, 0, 0, 0); !ok {return}
 	// Charges stop at the ceiling and never pass it.
-	testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET bytes=%d", MAX_RESPONSE_TOTAL - 5)))
-	granted, rst2 := ledger_reserve(&l, 100)
-	testing.expect_value(t, rst2, Status.Ok)
-	testing.expect_value(t, granted, 5)
-	testing.expect_value(t, ledger_settle(&l, 50, false), Status.Ok)
-	expect_usage(t, &s, key, 4, MAX_RESPONSE_TOTAL, 0, 0, 0)
+	if !calls_step(calls, exec(&s, fmt.tprintf("UPDATE budgets SET bytes=%d", MAX_RESPONSE_TOTAL - 5)), "no setup") {return}
+	if !reserved(calls, &l, 100, 5) {return}
+	if !calls_step(calls, ledger_settle(&l, 50, false) == .Ok, "not settled") {return}
+	if _, ok := ledger_totals(calls, &s, key, 4, MAX_RESPONSE_TOTAL, 0, 0, 0); !ok {return}
 
 	// A ledger that was never begun passes every call through and writes nothing.
 	idle: Ledger
-	through, idle_rst := ledger_reserve(&idle, 77)
-	testing.expect_value(t, idle_rst, Status.Ok)
-	testing.expect_value(t, through, 77)
-	testing.expect_value(t, ledger_settle(&idle, 1, false), Status.Ok)
-	testing.expect_value(t, ledger_refs(&idle, 5), Status.Ok)
-	expect_usage(t, &s, key, 4, MAX_RESPONSE_TOTAL, 0, 0, 0)
+	if !reserved(calls, &idle, 77, 77) {return}
+	if !calls_step(calls, ledger_settle(&idle, 1, false) == .Ok, "an idle settle fails") {return}
+	if !calls_step(calls, ledger_refs(&idle, 5) == .Ok, "idle references fail") {return}
+	if _, ok := ledger_totals(calls, &s, key, 4, MAX_RESPONSE_TOTAL, 0, 0, 0); !ok {return}
 
 	// The totals are what a later process reads.
-	r, rst3 := store_open(path, false)
-	testing.expect_value(t, rst3, Status.Ok)
+	r, rst := store_open(path, false)
 	defer store_close(&r)
-	expect_usage(t, &r, key, 4, MAX_RESPONSE_TOTAL, 0, 0, 0)
+	if !calls_step(calls, rst == .Ok, "the reader does not open") {return}
+	if _, ok := ledger_totals(calls, &r, key, 4, MAX_RESPONSE_TOTAL, 0, 0, 0); !ok {return}
+}
+
+@(test)
+settle_charges_received_bytes_or_the_whole_reservation_and_survives_reopen :: proc(t: ^testing.T) {
+	refuse_each_step(t, settlement)
 
 	reused_host_stays_empty_without_a_provider(t)
 	when FIXTURE {
@@ -681,10 +689,6 @@ settle_charges_received_bytes_or_the_whole_reservation_and_survives_reopen :: pr
 // Ownership scenarios. They run inside the tests above, so the declared test
 // counts of the gate stay exact.
 
-// A ledger left over from an earlier use. No field may survive a failed begin.
-@(private = "file")
-STALE_MARK :: 9
-
 // No connection holds a lock on the database of path. False after one report:
 // it did not open, or the exclusive lock was not taken and given back.
 @(private)
@@ -693,83 +697,6 @@ expect_unlocked :: proc(calls: ^Calls, path: string, loc := #caller_location) ->
 	if !needed(st == .Ok, "the store does not open", calls.data, calls.report, loc) {return false}
 	defer store_close(&s)
 	return calls_begin(calls, &s, "BEGIN EXCLUSIVE", loc) && calls_rollback(calls, &s, loc)
-}
-
-@(private = "file")
-expect_refused_begin :: proc(t: ^testing.T, s: ^Store, key: string) {
-	l := Ledger{store = s, key = "old", gen = STALE_MARK, epoch = STALE_MARK, held = STALE_MARK, open = true, active = true}
-	testing.expect_value(t, ledger_begin(&l, s, key, 0), Status.Storage)
-	testing.expect_value(t, l, Ledger{})
-	// Inactive calls pass through and write nothing.
-	granted, st := ledger_reserve(&l, STALE_MARK)
-	testing.expect_value(t, st, Status.Ok)
-	testing.expect_value(t, granted, STALE_MARK)
-	testing.expect_value(t, ledger_settle(&l, STALE_MARK, false), Status.Ok)
-	testing.expect_value(t, ledger_refs(&l, STALE_MARK), Status.Ok)
-}
-
-@(private = "file")
-failed_begin_publishes_nothing :: proc(t: ^testing.T) {
-	root := make_root(t)
-	defer drop_root(root)
-	path := db_path(root)
-	key, keyed := test_key(t)
-	if !keyed {return}
-	s, st := store_open(path, true)
-	testing.expect_value(t, st, Status.Ok)
-	defer store_close(&s)
-	testing.expect_value(t, store_create(&s, key), Status.Ok)
-
-	// A nested BEGIN fails and the outer transaction stays open.
-	testing.expect(t, exec(&s, "BEGIN IMMEDIATE"))
-	expect_refused_begin(t, &s, key)
-	testing.expect(t, exec(&s, "ROLLBACK"), "the outer transaction was ended")
-
-	testing.expect(t, exec(&s, "CREATE TRIGGER fail_insert BEFORE INSERT ON budgets BEGIN SELECT RAISE(ABORT,'injected'); END"))
-	expect_refused_begin(t, &s, key)
-	if !no_budget(&s, key, t, report_to_test) {return}
-	testing.expect(t, exec(&s, "DROP TRIGGER fail_insert"))
-
-	// Leave one open reservation of 500 bytes for recovery to charge.
-	holder: Ledger
-	testing.expect_value(t, ledger_begin(&holder, &s, key, 0), Status.Ok)
-	_, rst := ledger_reserve(&holder, 500)
-	testing.expect_value(t, rst, Status.Ok)
-	before, _ := usage_read(&s, key)
-
-	testing.expect(t, exec(&s, "CREATE TRIGGER fail_recover BEFORE UPDATE ON budgets BEGIN SELECT RAISE(ABORT,'injected'); END"))
-	expect_refused_begin(t, &s, key)
-	expect_usage(t, &s, key, 0, 0, 0, 1, 500)
-	testing.expect(t, exec(&s, "DROP TRIGGER fail_recover"))
-
-	// A negative count is a corrupt row. Recovery before the check rolls back.
-	testing.expect(t, exec(&s, "UPDATE budgets SET refs=-1"))
-	expect_refused_begin(t, &s, key)
-	testing.expect(t, exec(&s, "UPDATE budgets SET refs=0"))
-	expect_usage(t, &s, key, 0, 0, 0, 1, 500)
-
-	// Every statement succeeds and only COMMIT fails on the deferred key.
-	testing.expect(t, exec(&s, "PRAGMA foreign_keys=ON"))
-	testing.expect(t, exec(&s, "CREATE TABLE nowhere(id INTEGER PRIMARY KEY)"))
-	testing.expect(t, exec(&s, "CREATE TABLE pin(id INTEGER PRIMARY KEY REFERENCES nowhere(id) DEFERRABLE INITIALLY DEFERRED)"))
-	testing.expect(t, exec(&s, "CREATE TRIGGER fail_commit AFTER UPDATE ON budgets BEGIN INSERT INTO pin(id) VALUES(1); END"))
-	testing.expect(t, exec(&s, "BEGIN IMMEDIATE"))
-	testing.expect(t, exec(&s, "UPDATE budgets SET refs=refs"))
-	testing.expect(t, !exec(&s, "COMMIT"), "the control commit must fail")
-	testing.expect(t, exec(&s, "ROLLBACK"))
-	expect_refused_begin(t, &s, key)
-	clean := Calls{report = report_to_test, data = t}
-	if !expect_unlocked(&clean, path) {return}
-	expect_usage(t, &s, key, 0, 0, 0, 1, 500)
-	after, _ := usage_read(&s, key)
-	testing.expect_value(t, after.epoch, before.epoch)
-	testing.expect(t, exec(&s, "DROP TRIGGER fail_commit"))
-
-	// The same handle now recovers once and publishes every field.
-	l: Ledger
-	testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok)
-	testing.expect_value(t, l, Ledger{store = &s, key = key, epoch = before.epoch + 1, active = true})
-	expect_usage(t, &s, key, 1, 500, 0, 0, 0)
 }
 
 // A clock that is past every deadline of these tests.
