@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""mutations.py WORK: each control edits one line of a staged copy of the
+"""mutations.py WORK [LOGS]: each control edits one line of a staged copy of the
 sources and must make its named check fail for the stated reason. The unedited
-copy must pass every one of those checks first. The checkout is never edited."""
+copy must pass every one of those checks first. The checkout is never edited.
+The runner, its verdicts and the logs are those of
+tests/command_steps/mutations.py."""
 import importlib.util
 from pathlib import Path
 import shutil
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.append(str(ROOT / "tests" / "command_steps"))
-from children import run_jobs  # noqa: E402
-
 # The staging and test runners of the command controls.
 _spec = importlib.util.spec_from_file_location("command_controls", ROOT / "tests" / "command_steps" / "mutations.py")
 cm = importlib.util.module_from_spec(_spec)
@@ -37,13 +36,7 @@ def case(name):
             return code, "BUILD FAILED " + text
         return cm.sh([sys.executable, "-B", "tests/workflow_calls/check.py", "case", name, str(out),
                       str(copy / "scratch")], copy)
-    return run
-
-
-def model(copy):
-    # The model's own named run must notice a second child for one ticket.
-    return cm.sh(["quint", "test", str(copy / "odin/workflowcall/calls.qnt"), "--backend=rust",
-                  "--match", "reopen_run", "--seed=12345"], copy)
+    return cm.judged_by_case(run, "workflow_calls", name)
 
 
 # name, file, old, new, check, the text its failure must show
@@ -72,7 +65,7 @@ CONTROLS = [
      case("tampered"), "a tampered callees file is refused"),
     ("M8 the model creates after a published try", "odin/workflowcall/calls.qnt",
      "cur.tries.nth(i) != 1)", "cur.tries.nth(i) == 0)",
-     model, "reopen_run"),
+     cm.quint_run("odin/workflowcall/calls.qnt", "reopen_run"), "reopen_run"),
     ("M9 the consent for calls is not set on a create", "odin/runhost/execute.odin",
      "s.calls.granted = plan.calls > 0\n", "s.calls.granted = false\n",
      case("values"), "a call with a text parameter succeeds"),
@@ -89,33 +82,7 @@ CONTROLS = [
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    work = cm.claim_work(sys.argv[1])
-
-    def control(item):
-        index, (name, path, old, new, check, reason) = item
-        copy = stage(work, "m%d" % index)
-        source = copy / path
-        text = source.read_text()
-        if text.count(old) != 1:
-            return "%s: the edited text is found %d times" % (name, text.count(old))
-        code, out = check(copy)
-        if code != 0:
-            return "%s: the unedited copy fails\n%s" % (name, out[-1500:])
-        source.write_text(text.replace(old, new))
-        code, out = check(copy)
-        if code == 0 or "BUILD FAILED" in out or reason not in out:
-            return "%s: not caught for its reason (rc=%d)\n%s" % (name, code, out[-1500:])
-        print("caught " + name, flush=True)
-        shutil.rmtree(copy, ignore_errors=True)
-        return None
-
-    problems = [p for p in run_jobs(control, enumerate(CONTROLS, 1)) if p]
-    for p in problems:
-        print("FAIL " + p)
-    print("workflow_calls mutations: %d controls, %d failures" % (len(CONTROLS), len(problems)))
-    sys.exit(1 if problems else 0)
+    cm.run_suite("workflow_calls", __doc__, CONTROLS, stage, sys.argv)
 
 
 if __name__ == "__main__":

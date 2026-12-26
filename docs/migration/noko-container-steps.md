@@ -462,6 +462,13 @@ New file `odin/runhost/container_host_darwin.odin`.
 **Run**, in this order, all before `walk_root`: consent check; `container_endpoint`;
 `container_preflight(images = true)`; `granted = true`.
 
+A fresh root whose tree starts containers, also only in a called workflow, arms its
+stop signals before the first engine probe and disarms them once at its end. A stop
+joins the running probe, starts no other and reports `cancelled` with nothing
+published; this holds for the root's probes and for those of its callee checks. A
+refused arm probes nothing. A resume probes to the end and cancels the run durably
+afterwards.
+
 **Preflight** has two forms. `images` says whether a container may start afterwards.
 
 | # | Step | `images = true` | `images = false` |
@@ -764,7 +771,7 @@ in `stepKinds` and starts nothing; `workflow run` without a store, `node run
 container`, `rerun` and `call-step` refuse; `node list` does not list the kind as
 built in.
 
-Reuse `Home`, `view`, `cause`, `describe`, `group_gone`, `wait_file`, `crashed` from
+Reuse `Home`, `view`, `cause`, `describe`, `expect_gone`, `wait_file`, `crashed` from
 `tests/command_steps/check.py`, loaded as `tests/data_steps/check.py` does.
 
 ### 14.4 Mutation controls

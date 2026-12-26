@@ -32,3 +32,15 @@ block_frame :: proc "contextless" (b: ^Frame_Block($FRAMES), fd: i32, rev, last:
 	at := (rev-b.first)*FRAME_BYTES
 	return b.bytes[at:at+FRAME_BYTES], .None
 }
+
+// The bytes of a held block that chain the frame of rev to the one before it:
+// that frame's stored digest, then this frame's digested bytes, in one piece
+// (codec.odin, CHAINED_BYTES). nil for the first frame of a block, whose
+// predecessor is no longer held. rev must be the frame block_frame just gave,
+// and the caller must have verified the frame before it.
+@(private)
+block_chain :: proc "contextless" (b: ^Frame_Block($FRAMES), rev: u64) -> []u8 {
+	if rev <= b.first {return nil}
+	at := int(rev-b.first)*FRAME_BYTES
+	return b.bytes[at-size_of(Digest):at+FRAME_BYTES-size_of(Digest)]
+}

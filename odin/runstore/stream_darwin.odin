@@ -113,11 +113,7 @@ recheck_frames :: proc($FRAMES: int, fd: i32, revision, checkpoint_revision: u64
   if cancel != nil && cancel(cancel_ctx) {return {}, .Cancelled}
   frame, r := block_frame(&block, fd, rev, revision, transfer)
   if r != .None {return {}, r}
-  chained: []u8
-  if joined && rev > block.first {
-   at := int(rev-block.first)*FRAME_BYTES
-   chained = block.bytes[at-size_of(Digest):at+FRAME_BYTES-size_of(Digest)]
-  }
+  chained := block_chain(&block, rev) if joined else nil
   next, good := verify_mode_frame(frame, digest, contract, mode, chained)
   if !good {return {}, .Corrupt}
   digest = next

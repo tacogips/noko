@@ -416,3 +416,61 @@ a_wide_recheck_keeps_the_order_of_its_failures :: proc(t: ^testing.T) {
 		testing.expectf(t, frame_checks == row.checks, "row %d: %d frames checked", i, frame_checks)
 	}
 }
+
+// The copy of a carried scan gives the hash one span for every frame but the
+// first of its block, with or without a cancel callback. The candidate bytes are
+// the ones an independent build makes.
+@(test)
+a_carried_copy_hashes_each_chained_frame_in_one_update :: proc(t: ^testing.T) {
+	want, made := image_buffer(context.allocator)
+	if !testing.expect(t, made) {return}
+	defer free(want)
+	for frames in ([?]int{0, 1, 2, 15, 16, 17, 35}) {
+		summary, size := load(frames)
+		pin: Window_Pin
+		header, seen, scanned := validate_stream_prefixes_checked(0, u64(size), 0, {}, 0, nil, 0, nil, disk_transfer, pin_out = &pin)
+		if !testing.expectf(t, scanned == .None && seen == summary, "%d frames: %v", frames, scanned) {return}
+		record := rs.Record{identity = HEAD.identity, expected = summary.revision, revision = summary.revision+1}
+		last, want_size := build(want[:], HEAD, frames+1)
+		inputs := frames+(frames+15)/16
+		for cancellable in ([?]bool{false, true}) {
+			// Whole transfers first, then short and interrupted ones.
+			for step in ([?]int{0, 777}) {
+				disk.step, disk.interrupt = step, step != 0
+				disk.images[1] = {}
+				probe := Cancel_Fixture{}
+				check: Cancel_Check
+				if cancellable {check = cancel_fixture}
+				record_decodes, frame_checks, frame_inputs = 0, 0, 0
+				next, reason := stage_append(0, 1, u64(size), summary, record, disk_transfer, check, &probe, Scanned{header, pin})
+				testing.expectf(t, reason == .None && next.digest == last, "%d frames: %v", frames, reason)
+				testing.expectf(t, string(disk.images[1][:want_size]) == string(want[:want_size]), "%d frames: candidate bytes", frames)
+				testing.expectf(t, frame_inputs == inputs, "%d frames: %d updates", frames, frame_inputs)
+				testing.expect_value(t, frame_checks, frames)
+				testing.expect_value(t, record_decodes, 0)
+				testing.expect_value(t, probe.calls, frames if cancellable else 0)
+			}
+			disk.step, disk.interrupt = 0, false
+		}
+	}
+}
+
+// A damaged byte of the last frame of a block or of the first of the next one is
+// refused at that frame: in its body or in its stored digest.
+@(test)
+a_carried_copy_refuses_damage_on_both_sides_of_a_block :: proc(t: ^testing.T) {
+	frames :: 35
+	for frame in ([?]int{0, 1, FRAME_BLOCK-1, FRAME_BLOCK}) {
+		for offset in ([?]int{14, 1055, 1056, FRAME_BYTES-1}) {
+			summary, size := load(frames)
+			pin: Window_Pin
+			header, _, scanned := validate_stream_prefixes_checked(0, u64(size), 0, {}, 0, nil, 0, nil, disk_transfer, pin_out = &pin)
+			if !testing.expect_value(t, scanned, Reason.None) {return}
+			disk.images[0][HEADER_BYTES+frame*FRAME_BYTES+offset] ~= 1
+			record := rs.Record{identity = HEAD.identity, expected = summary.revision, revision = summary.revision+1}
+			frame_checks = 0
+			_, reason := stage_append(0, 1, u64(size), summary, record, disk_transfer, scanned = Scanned{header, pin})
+			testing.expectf(t, reason == .Corrupt && frame_checks == frame+1, "frame %d offset %d: %v after %d", frame, offset, reason, frame_checks)
+		}
+	}
+}

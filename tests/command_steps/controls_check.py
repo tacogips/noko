@@ -144,11 +144,16 @@ def command_verdicts(scratch):
     assertion = "FAIL it %s rc=0\n" % reason
     long = "first line\n" + "filler\n" * 2000 + "last line\n"
 
-    def judged(kind, edited, clean=(0, "")):
+    green = summary.replace("1 failures", "0 failures")
+
+    def judged(kind, edited, clean=None):
+        if clean is None:
+            clean = (0, green if kind == "case" else "")
+
         def check(copy):
             return clean if (copy / "f").read_text() == "old\n" else edited
         if kind == "case":
-            check.case_name = "crash_plain"
+            check.suite, check.case_name = "command_steps", "crash_plain"
         check.unit_verdict = kind == "unit"
         return check
 
@@ -176,7 +181,7 @@ def command_verdicts(scratch):
         source = "unit verdict" if kind == "unit" else "build exit" if what == "build failure" else "case exit"
         expect(log.read_text() == "%s %d\n%s" % (source, edited[0], edited[1]), "command verdict %s: the log" % what)
         clean = (work / "logs" / "m1-unedited.log").read_text()
-        expect(clean == ("unit verdict" if kind == "unit" else "case exit") + " 0\n",
+        expect(clean == ("unit verdict 0\n" if kind == "unit" else "case exit 0\n" + green),
                "command verdict %s: the clean log %r" % (what, clean))
 
     # The replay runner's own failures.
@@ -201,6 +206,17 @@ def command_verdicts(scratch):
            "baseline: %d lines saved" % len(saved))
     expect(not (work / "logs" / "m1-edited.log").exists(), "baseline: the edit still ran")
 
+    # A baseline without its own green summary stops the control before the edit.
+    for index, (what, out) in enumerate((("an empty one", ""), ("another case", green.replace("crash_plain", "sigkill")),
+                                         ("two summaries", green + green), ("no check", green.replace("4 checks", "0 checks")),
+                                         ("a failure", summary))):
+        work = scratch / ("green%d" % index)
+        check = judged("case", (1, assertion + summary), clean=(0, out))
+        got = command.run_controls(work, [(what, "f", "old", "new", check, reason)], stage)
+        expect(len(got) == 1 and "unedited copy fails" in got[0], "baseline with %s: %r" % (what, got[:1]))
+        expect((work / "logs" / "m1-unedited.log").read_text() == "case exit 0\n" + out, "baseline with %s: the log" % what)
+        expect(not (work / "logs" / "m1-edited.log").exists(), "baseline with %s: the edit still ran" % what)
+
     names = [c[0] for c in command.CONTROLS]
     expect([n.split()[0] for n in names] == ["M%d" % i for i in range(1, 13)], "M1 to M12 once each: %r" % names)
     survivors = [(n, "f", "old", "new", judged("unit", (0, "")), "r") for n in names]
@@ -223,12 +239,23 @@ def command_verdicts(scratch):
     expect(not (work / "logs" / "m1-edited.log").exists(), "unwritable: the edit still ran")
 
 
+# Each suite whose controls share the command runner, and the folder its task
+# keeps the logs in.
+SUITES = (("command_steps", "command-logs"), ("data_steps", "data-logs"), ("dynamic_fanout", "dynamic-logs"),
+          ("workflow_calls", "call-logs"), ("plugin_steps", "plugin-logs"), ("otlp_traces", "otlp-logs"))
+
+
 def retained_evidence(scratch):
-    """The destinations the feature task passes: the whole output of a failed
+    """The destinations each feature task passes: the whole output of a failed
     baseline is read back after the tree of the run is gone."""
-    command = load("command_evidence_controls", "tests/command_steps/mutations.py")
-    task = 'python -B tests/command_steps/mutations.py "$scratch/mutations" "$root/command-logs.${scratch##*/}"\n'
-    expect((ROOT / "mise.toml").read_text().count(task) == 1, "the task keeps its logs outside its scratch tree")
+    for suite, label in SUITES:
+        retained(scratch / suite, suite, label)
+
+
+def retained(scratch, suite, label):
+    module = load(suite + "_evidence_controls", "tests/%s/mutations.py" % suite)
+    task = 'python -B tests/%s/mutations.py "$scratch/mutations" "$root/%s.${scratch##*/}"\n' % (suite, label)
+    expect((ROOT / "mise.toml").read_text().count(task) == 1, suite + ": the task keeps its logs outside its scratch tree")
 
     def stage(work, name):
         copy = work / name
@@ -241,9 +268,9 @@ def retained_evidence(scratch):
     def check(copy):
         return 1, long
 
-    check.case_name = "crash_plain"
-    command.CONTROLS = [("baseline", "f", "old", "new", check, "r")]
-    command.command_stage = stage
+    check.suite, check.case_name = suite, "crash_plain"
+    module.CONTROLS = [("baseline", "f", "old", "new", check, "r")]
+    setattr(module, "command_stage" if suite == "command_steps" else "stage", stage)
     saved_root, saved_argv = os.environ.get("ODIN_BUILD_ROOT"), sys.argv
     output, code = io.StringIO(), None
     try:
@@ -251,20 +278,20 @@ def retained_evidence(scratch):
         root = odin_paths.build_dir(ROOT)
         run = root / "run.evidence"
         run.mkdir()
-        sys.argv = ["mutations.py", str(run / "mutations"), str(root / "command-logs.run.evidence")]
+        sys.argv = ["mutations.py", str(run / "mutations"), str(root / (label + ".run.evidence"))]
         with contextlib.redirect_stdout(output):
             try:
-                command.main()
+                module.main()
             except SystemExit as stopped:
                 code = stopped.code
         run.rename(root / "gone")
         sys.argv = ["mutations.py", str(root / "run.inside"), str(root / "run.inside" / "logs")]
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                command.main()
-            expect(False, "logs inside the work directory are accepted")
+                module.main()
+            expect(False, suite + ": logs inside the work directory are accepted")
         except SystemExit as stopped:
-            expect("inside the work directory" in str(stopped.code), "inside: %r" % stopped.code)
+            expect("inside the work directory" in str(stopped.code), "%s inside: %r" % (suite, stopped.code))
     finally:
         sys.argv = saved_argv
         if saved_root is None:
@@ -272,12 +299,97 @@ def retained_evidence(scratch):
         else:
             os.environ["ODIN_BUILD_ROOT"] = saved_root
     lines = output.getvalue().splitlines()
-    advertised = [line.split(": ", 1)[1] for line in lines if line.startswith("command_steps mutation logs: ")]
-    expect(code == 1 and len(advertised) == 1, "evidence: %r %r" % (code, advertised))
+    advertised = [line.split(": ", 1)[1] for line in lines if line.startswith(suite + " mutation logs: ")]
+    expect(code == 1 and len(advertised) == 1, "%s evidence: %r %r" % (suite, code, advertised))
     log = Path(advertised[0]) / "m1-unedited.log" if advertised else scratch / "none"
-    expect(any(str(log) in line for line in lines), "the failure names the retained log")
+    expect(any(str(log) in line for line in lines), suite + ": the failure names the retained log")
     text = log.read_text() if log.exists() else ""
-    expect(text == "case exit 1\n" + long, "the retained log holds %d bytes" % len(text))
+    expect(text == "case exit 1\n" + long, "%s: the retained log holds %d bytes" % (suite, len(text)))
+
+
+def suite_adapters(scratch):
+    """The real case and quint adapters of every suite over stated transcripts:
+    what counts as a green baseline and what as the control's own rejection.
+    Builds and checks are answered here; no compiler or quint runs."""
+    scratch.mkdir(parents=True)
+    for suite, _ in SUITES:
+        module = load(suite + "_adapter_controls", "tests/%s/mutations.py" % suite)
+        runner = module if suite == "command_steps" else module.cm
+        answer = []
+
+        def fake(argv, cwd, env=None, answer=answer):
+            if argv[:2] == ["odin", "build"]:
+                return 0, ""
+            answer[1].append(argv)
+            return answer[0]
+
+        runner.sh = fake
+        for control in module.CONTROLS:
+            name, check, reason = control[0], control[-2], control[-1]
+            case, run = getattr(check, "case_name", None), getattr(check, "run_name", None)
+            if case is None and run is None:
+                expect(check is getattr(module, "replay", None) or getattr(check, "unit_verdict", False),
+                       "%s %s: an adapter that nothing judges" % (suite, name))
+                continue
+            rows = case_transcripts(suite, case, reason) if case is not None else run_transcripts(run)
+            for what, phase, code, out, want in rows:
+                answer[:] = [(code, out), []]
+                got = check(scratch)
+                judged = (runner.accepted(check, *got) if phase == "unedited" else
+                          runner.rejected(check, *got, reason))
+                expect(judged is want, "%s %s, %s %s: %r" % (suite, name, phase, what, judged))
+                expect(len(answer[1]) == 1 and (case or run) in answer[1][0],
+                       "%s %s: the check ran %r" % (suite, name, answer[1]))
+
+
+def case_transcripts(suite, case, reason):
+    """(what, phase, exit, output, accepted or rejected) of a case adapter."""
+    # A case whose assertions could be mistaken for this one's.
+    other = {"gather": "refusals", "collector_faults": "failed_step"}.get(case, "another")
+
+    def summary(checks, failed, name=case):
+        return "%s case %s: %d checks, %d failures\n" % (suite, name, checks, failed)
+
+    assertion = "FAIL %s rc=1\n" % reason
+    rows = [
+        ("a green case", "unedited", 0, summary(3, 0), True),
+        ("an empty output", "unedited", 0, "", False),
+        ("no check", "unedited", 0, summary(0, 0), False),
+        ("a second summary", "unedited", 0, summary(3, 0) * 2, False),
+        ("another case", "unedited", 0, summary(3, 0, other), False),
+        ("a failing exit", "unedited", 1, summary(3, 0), False),
+        ("a signal", "unedited", -9, summary(3, 0), False),
+        ("its own failure", "edited", 1, assertion + summary(3, 1), True),
+        ("a signal", "edited", -11, assertion + summary(3, 1), False),
+        ("no summary", "edited", 1, assertion, False),
+        ("another case", "edited", 1, assertion + summary(3, 1, other), False),
+        ("no failure counted", "edited", 1, assertion + summary(3, 0), False),
+        ("a traceback that quotes it", "edited", 1, "Traceback (most recent call last):\n  %s\n" % reason, False),
+        ("another assertion", "edited", 1, "%s\nFAIL something else\n" % reason + summary(3, 1), False),
+        ("another status", "edited", 2, assertion + summary(3, 1), False),
+        ("a build failure", "edited", 1, "BUILD FAILED " + assertion + summary(3, 1), False),
+    ]
+    if case == "drift_live":
+        rows.append(("only the teardown", "edited", 1, "FAIL drift_live leaves no program\n" + summary(3, 1), False))
+    return rows
+
+
+def run_transcripts(run):
+    """The same for the adapter of a named quint run, in quint's report form."""
+    passed = "    ok %s passed 10000 test(s)\n\n  1 passing (3ms)\n" % run
+    failed = "    1) %s failed after 1 test(s)\n\n  1 failed\n" % run
+    return [
+        ("the run passed", "unedited", 0, passed, True),
+        ("no run matched", "unedited", 0, "", False),
+        ("another run", "unedited", 0, passed.replace(run, "other_run"), False),
+        ("a failing exit", "unedited", 1, passed, False),
+        ("the run failed", "edited", 1, failed, True),
+        ("in colour", "edited", 1, failed.replace("1)", "\x1b[31m1\x1b[39m)"), True),
+        ("a signal", "edited", -9, failed, False),
+        ("another run", "edited", 1, failed.replace(run, "other_run"), False),
+        ("a parse error", "edited", 1, "error: %s: [QNT000] parsing failed\n" % run, False),
+        ("a launch error", "edited", 127, "quint: cannot run %s\n" % run, False),
+    ]
 
 
 def load(name, relative):
@@ -446,6 +558,36 @@ time.sleep(100)
 """
 
 
+class Retiring:
+    """A liveness probe that forgets no exit: a number once seen ended is never
+    probed again, by whoever observes through it."""
+
+    def __init__(self, probe):
+        self.probe, self.retired = probe, set()
+
+    def __call__(self, pid):
+        if pid in self.retired:
+            return False
+        if self.probe(pid):
+            return True
+        self.retired.add(pid)
+        return False
+
+
+def settle(harness, children, what, recorded, release, started, report=None, seconds=10):
+    """The outer cleanup of a row that started a fake driver. The drivers are
+    reaped and their pipes closed, and the programs are only observed. A
+    survivor is reported first and then asked to end through `release`."""
+    report = report or expect
+    for child in started:
+        finish(children, child)
+    gone = ended(harness, recorded, seconds)
+    report(gone, "%s: a program survives %r" % (what, recorded))
+    if not gone:
+        release.write_text("")
+        ended(harness, recorded, seconds)
+
+
 def failing_once(real, error):
     calls = []
 
@@ -482,7 +624,8 @@ def case_cleanup(scratch):
         ("wait in running", "running", valid, "wait", 1),
         ("communicate in secret", "secret", valid, "communicate", 1),
     ]
-    real_popen, real_gone = subprocess.Popen, commands.group_gone
+    real_popen, real_gone, real_alive = subprocess.Popen, commands.expect_gone, commands.alive
+    children = load("command_case_children", "tests/command_steps/children.py")
     for index, (what, case, markers, call, count) in enumerate(rows):
         where = scratch / str(index)
         where.mkdir(parents=True)
@@ -501,36 +644,38 @@ def case_cleanup(scratch):
                 started.append(child)
             return child
 
-        def gone(pids, seconds=5):
-            ok = real_gone(pids, seconds)
+        def gone(pids, what, release=None, seconds=5):
+            ok = real_gone(pids, what, release, seconds)
             checked.append((list(pids), ok))
             return ok
 
         raised = None
-        subprocess.Popen, commands.group_gone = keep, gone
+        subprocess.Popen, commands.expect_gone = keep, gone
+        # One retirement for the case's own observations and the ones below.
+        commands.alive = Retiring(real_alive)
         try:
             cases[case](where)
         except (KeyError, RuntimeError) as error:
             raised = error
         finally:
-            subprocess.Popen, commands.group_gone = real_popen, real_gone
+            subprocess.Popen, commands.expect_gone = real_popen, real_gone
             # Observed before the fallback below can hide a defect.
             codes = [child.returncode for child in started]
-            for child in started:
-                finish(commands, child)
+            recorded = [int(x) for path in where.glob("*/fake.pids") for x in path.read_text().split()]
+            # The programs end with the driver's pipes, which finish closes.
+            settle(commands, children, what, recorded, where / "release", started)
+            commands.alive = real_alive
         if call:
             expect(raised is injected, "%s: the failure is %r" % (what, raised))
         else:
             expect(isinstance(raised, RuntimeError) and str(raised).startswith("no "),
                    "%s: the failure is %r" % (what, raised))
         expect(len(codes) == 1 and None not in codes, "%s: the driver is left %r" % (what, codes))
-        recorded = [int(x) for path in where.glob("*/fake.pids") for x in path.read_text().split()]
         if len(recorded) != 2:
             expect(False, what + ": the fake driver did not start its programs")
             continue
         want = [(recorded[:count], True)] if count else []
         expect(checked == want, "%s: group checks %r, not %r" % (what, checked, want))
-        expect(real_gone(recorded), what + ": a program survives")
         expect(not commands.failures, "%s: the harness failed %r" % (what, commands.failures))
         commands.failures.clear()
 
@@ -1135,13 +1280,13 @@ def cancelled_drivers(scratch):
 MARKING_DRIVER = """
 import json, os, signal, subprocess, sys, time
 signal.signal(signal.SIGINT, signal.SIG_IGN)
-root, markers, lasting = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3] == "1"
+root, markers, lasting, release = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3] == "1", sys.argv[4]
 code = ("import os, sys, time; end = time.monotonic() + 100; [time.sleep(0.05) for _ in iter(lambda: "
-        "not os.path.exists(sys.argv[1]) and time.monotonic() < end, False)]" if lasting else
+        "not any(map(os.path.exists, sys.argv[1:])) and time.monotonic() < end, False)]" if lasting else
         "import sys; sys.stdin.read()")
 # A program that lost its guard ends when the case asks it to.
 stop = os.path.join(root, "home", ".noko", "plugins", "state", "demo", "stop")
-held = [subprocess.Popen([sys.executable, "-c", code, stop], stdin=subprocess.DEVNULL if lasting else subprocess.PIPE,
+held = [subprocess.Popen([sys.executable, "-c", code, stop, release], stdin=subprocess.DEVNULL if lasting else subprocess.PIPE,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=lasting)
         for _ in range(2)]
 with open(os.path.join(root, "fake.pids"), "w") as out:
@@ -1201,8 +1346,10 @@ def remaining_drivers(scratch):
             harness.reap = lambda child: children.reap(child, grace=1)
             harness.Home.call = lambda home, verb, *args, env=None: subprocess.CompletedProcess([], 0, "{}", "")
             keep_alive = "1" if lasting and written else "0"
-            harness.Home.argv = lambda home, verb, args, written=written, keep_alive=keep_alive: [
-                sys.executable, "-B", "-c", MARKING_DRIVER, str(home.root), json.dumps(written), keep_alive]
+            release = where / "release"
+            harness.Home.argv = lambda home, verb, args, written=written, keep_alive=keep_alive, release=release: [
+                sys.executable, "-B", "-c", MARKING_DRIVER, str(home.root), json.dumps(written), keep_alive,
+                str(release)]
             harness.failures.clear()
             started, raised, signalled = [], None, []
 
@@ -1225,25 +1372,29 @@ def remaining_drivers(scratch):
                     return child
 
                 subprocess.Popen, os.kill = keep, kill
+                # One retirement for the case's own observations and the ones below.
+                real_alive = harness.alive
+                harness.alive = Retiring(real_alive)
                 try:
-                    case(where)
-                except (RuntimeError, subprocess.TimeoutExpired) as error:
-                    raised = error
+                    try:
+                        case(where)
+                    except (RuntimeError, subprocess.TimeoutExpired) as error:
+                        raised = error
+                    finally:
+                        subprocess.Popen = real
+                    # Observed before any fallback can hide a survivor.
+                    recorded = [int(x) for path in where.glob("*/fake.pids") for x in path.read_text().split()]
+                    expect(len(recorded) == 2, "%s: the fake driver recorded %r" % (what, recorded))
+                    expect(len(started) == 1, "%s: %d drivers" % (what, len(started)))
+                    for child in started:
+                        expect(child.returncode is not None, what + ": the driver survives")
+                        expect(child.stdout.closed and child.stderr.closed, what + ": the pipes stay open")
+                    settle(harness, children, what, recorded, release, started)
+                    # Every program ends without a signal to its number.
+                    expect(not set(signalled) & set(recorded), "%s: signalled %r" % (what, signalled))
                 finally:
                     subprocess.Popen, os.kill = real, real_kill
-                # Observed before any fallback can hide a survivor.
-                recorded = [int(x) for path in where.glob("*/fake.pids") for x in path.read_text().split()]
-                gone = len(recorded) == 2 and ended(harness, recorded)
-                for pid in recorded:
-                    if harness.alive(pid):
-                        os.kill(pid, signal.SIGKILL)
-                expect(gone, "%s: a program survives %r" % (what, recorded))
-                # Every program ends without a signal to its number.
-                expect(not set(signalled) & set(recorded), "%s: signalled %r" % (what, signalled))
-                expect(len(started) == 1, "%s: %d drivers" % (what, len(started)))
-                for child in started:
-                    expect(child.returncode is not None, what + ": the driver survives")
-                    expect(child.stdout.closed and child.stderr.closed, what + ": the pipes stay open")
+                    harness.alive = real_alive
             if mode == "missing":
                 expect(isinstance(raised, RuntimeError) and str(raised).startswith("no "),
                        "%s: the failure is %r" % (what, raised))
@@ -1372,29 +1523,102 @@ def plugin_fallback(scratch):
         expect(writer.poll() is None and not cs.failures, "held pipe: %r" % cs.failures)
 
 
-def departed_pids():
-    """A number seen to have ended gets no later probe and no signal, although
-    another process has it by then; a survivor is killed and reported."""
+def departed_pids(scratch):
+    """A number seen to have ended gets no later probe, although another process
+    has it by then. A survivor gets nothing but probes, fails the check before
+    its fixture is asked to end, and ends by that request: a real recorder with
+    its stubborn grandchild."""
     commands = load("command_departed", "tests/command_steps/check.py")
-    departed, survivor = 424242, 424243
-    probed, signalled = [], []
-
-    def alive(pid):
-        probed.append(pid)
-        # The departed number is taken again right after its exit was seen.
-        return pid == survivor or probed.count(pid) > 1
-
+    children = load("command_departed_children", "tests/command_steps/children.py")
+    scratch.mkdir(parents=True)
+    departed = 424242
+    log, marker = scratch / "starts.log", scratch / "pids"
+    child = subprocess.Popen([sys.executable, "-B", commands.RECORDER, str(log), "stubborn", str(marker)],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Reaped as soon as it ends, or its number would answer as a zombie.
+    waiter = threading.Thread(target=child.wait)
+    waiter.start()
     real_kill = os.kill
-    commands.alive, os.kill = alive, lambda pid, number: signalled.append((pid, number))
     try:
-        started = time.monotonic()
-        gone = commands.group_gone([departed, survivor], seconds=0.2)
+        commands.wait_file(marker)
+        survivors = commands.marked_pids(marker)
+        expect(len(survivors) == 2, "the recorder marked %r" % survivors)
+        probed, signalled, at_release = [], [], []
+
+        def kill(pid, number):
+            if pid == departed:
+                probed.append(pid)
+                signalled.extend([number] if number else [])
+                # Ended at the first probe, and the number is taken again at once.
+                if len(probed) == 1:
+                    raise ProcessLookupError()
+                return
+            signalled.extend([number] if number and pid in survivors else [])
+            real_kill(pid, number)
+
+        def release():
+            at_release.append(list(commands.failures))
+            commands.stopper(log)()
+
+        os.kill = kill
+        began = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()):
+            gone = commands.expect_gone([departed, *survivors], "a survivor", release, seconds=2)
+        expect(not gone, "a surviving program passes")
+        expect(probed == [departed], "the retired number is probed again: %r" % probed)
+        expect(not signalled, "signalled %r" % signalled)
+        expect(at_release == [["a survivor"]], "the failure comes after the release: %r" % at_release)
+        expect(commands.left_alive(survivors, 10) == [], "the released fixture stays")
+        expect(time.monotonic() - began < 30, "the wait is bounded")
     finally:
         os.kill = real_kill
-    expect(not gone, "a surviving child passes")
-    expect(probed.count(departed) == 1, "the retired number is probed again: %r" % probed)
-    expect(signalled == [(survivor, signal.SIGKILL)], "signalled %r" % signalled)
-    expect(time.monotonic() - started < 30, "the wait is bounded")
+        commands.failures.clear()
+        commands.stopper(log)()
+        waiter.join(150)
+        finish(children, child)
+
+
+def outer_cleanups(scratch):
+    """The cleanup that the rows with a fake driver end in, after the case's own
+    observation: one number that ended and was taken again, one that survives.
+    The numbers and probes are stand-ins; the driver and its pipes are real."""
+    commands = load("command_outer", "tests/command_steps/check.py")
+    children = load("command_outer_children", "tests/command_steps/children.py")
+    scratch.mkdir(parents=True)
+    departed, survivor = 424242, 424243
+    release = scratch / "release"
+    probed, signalled, reports = [], [], []
+
+    def probe(pid):
+        probed.append(pid)
+        if pid == survivor:
+            return not release.exists()
+        return probed.count(pid) > 1
+
+    def report(ok, what):
+        reports.append((ok, release.exists()))
+
+    real_kill = os.kill
+    commands.alive = Retiring(probe)
+    with contextlib.ExitStack() as owned:
+        child = subprocess.Popen(SLEEPER, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        owned.callback(finish, children, child)
+        os.kill = lambda pid, number: (signalled.append(pid) if pid in (departed, survivor) else None,
+                                       real_kill(pid, number) if pid == child.pid else None)
+        try:
+            began = time.monotonic()
+            # The case's own observation retires the departed number.
+            commands.left_alive([departed, survivor], 0.2)
+            settle(commands, children, "outer", [departed, survivor], release, [child], report, seconds=0.2)
+        finally:
+            os.kill = real_kill
+        expect(probed.count(departed) == 1, "the departed number is probed %d times" % probed.count(departed))
+        expect(not signalled, "signalled %r" % signalled)
+        expect(reports == [(False, False)], "the survivor is reported before its release: %r" % reports)
+        expect(release.exists(), "the survivor is not asked to end")
+        expect(child.returncode is not None and child.stdout.closed and child.stderr.closed,
+               "the driver or its pipes stay: %r" % child.returncode)
+        expect(time.monotonic() - began < 30, "the cleanup is bounded")
 
 
 def killed_guest(scratch):
@@ -2118,7 +2342,7 @@ def pooled_combinations(scratch):
 
 
 # The checks that run their cases through the shared job budget.
-POOLED = ["tests/command_steps/check.py", "tests/git_steps/check.py", "tests/git_steps/rules.py",
+POOLED = ["tests/command_steps/check.py", "tests/command_steps/mutations.py", "tests/otlp_traces/mutations.py", "tests/git_steps/check.py", "tests/git_steps/rules.py",
           "tests/state_steps/check.py", "tests/otlp_traces/check.py",
           "tests/data_steps/check.py", "tests/data_steps/mutations.py",
           "tests/dynamic_fanout/check.py", "tests/dynamic_fanout/mutations.py",
@@ -2179,7 +2403,9 @@ def jobs():
     expect(children.run_jobs(lambda i: i * 2, range(5)) == [0, 2, 4, 6, 8], "results in item order")
     for relative in POOLED:
         source = (ROOT / relative).read_text()
-        expect(("run_jobs(" in source or "collected_jobs(" in source) and "Executor" not in source,
+        # A suite's mutations.py may leave its jobs to the shared runner.
+        expect(("run_jobs(" in source or "collected_jobs(" in source or "cm.run_suite(" in source) and
+               "Executor" not in source,
                relative + " starts its own pool")
 
 
@@ -2190,6 +2416,7 @@ def main():
     staged_import(scratch / "stages")
     command_verdicts(scratch / "verdicts")
     retained_evidence(scratch / "evidence")
+    suite_adapters(scratch / "adapters")
     cleanup()
     case_cleanup(scratch / "cases")
     git_pause()
@@ -2201,7 +2428,8 @@ def main():
     cancelled_drivers(scratch / "cancelled")
     remaining_drivers(scratch / "drivers")
     plugin_pid_evidence(scratch / "pids")
-    departed_pids()
+    departed_pids(scratch / "departed")
+    outer_cleanups(scratch / "outer")
     plugin_fallback(scratch / "fallback")
     killed_guest(scratch / "killed")
     engine_cuts(scratch / "engine")

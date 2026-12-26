@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""mutations.py WORK: each control edits one line of a staged copy of the
+"""mutations.py WORK [LOGS]: each control edits one line of a staged copy of the
 sources and must make its named check fail for the stated reason. The unedited
-copy must pass every one of those checks first. The checkout is never edited."""
+copy must pass every one of those checks first. The checkout is never edited.
+The runner, its verdicts and the logs are those of
+tests/command_steps/mutations.py."""
 import importlib.util
 from pathlib import Path
 import shutil
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.append(str(ROOT / "tests" / "command_steps"))
-from children import run_jobs  # noqa: E402
-
 # The staging and test runners of the command controls.
 _spec = importlib.util.spec_from_file_location("command_controls", ROOT / "tests" / "command_steps" / "mutations.py")
 cm = importlib.util.module_from_spec(_spec)
@@ -40,13 +39,7 @@ def case(name, kind="driver"):
             return code, "BUILD FAILED " + text
         return cm.sh([sys.executable, "-B", "tests/data_steps/check.py", "case", name, str(out), str(copy / "scratch")],
                      copy)
-    return run
-
-
-def model(copy):
-    # M9: the invariant must fail on the model's own named run.
-    return cm.sh(["quint", "test", str(copy / "odin/runhost/data_step.qnt"), "--backend=rust",
-                  "--match", "cancel_beats_due_run", "--seed=12345"], copy)
+    return cm.judged_by_case(run, "data_steps", name)
 
 
 # name, file, old, new, check, the text its failure must show
@@ -83,7 +76,7 @@ CONTROLS = [
     ("M9 the model's clock outranks a cancel", "odin/runhost/data_step.qnt",
      "result:if (cur.sleep) (if (cur.cause != 0) 3 else 1) else",
      "result:if (cur.sleep) (if (cur.due == 1) 1 else 3) else",
-     model, "cancel_beats_due_run"),
+     cm.quint_run("odin/runhost/data_step.qnt", "cancel_beats_due_run"), "cancel_beats_due_run"),
     ("M10 a long number is paid at once", "odin/datastep/number.odin",
      "\tmeter := Scan{w = w}\n\tif w != nil {tick(w) or_return}\n\ti := 0",
      "\tif w != nil {tick_bytes(w, len(s)) or_return}\n\tmeter := Scan{}\n\ti := 0",
@@ -95,33 +88,7 @@ CONTROLS = [
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    work = cm.claim_work(sys.argv[1])
-
-    def control(item):
-        index, (name, path, old, new, check, reason) = item
-        copy = stage(work, "m%d" % index)
-        source = copy / path
-        text = source.read_text()
-        if text.count(old) != 1:
-            return "%s: the edited text is found %d times" % (name, text.count(old))
-        code, out = check(copy)
-        if code != 0:
-            return "%s: the unedited copy fails\n%s" % (name, out[-1500:])
-        source.write_text(text.replace(old, new))
-        code, out = check(copy)
-        if code == 0 or "BUILD FAILED" in out or reason not in out:
-            return "%s: not caught for its reason (rc=%d)\n%s" % (name, code, out[-1500:])
-        print("caught " + name, flush=True)
-        shutil.rmtree(copy, ignore_errors=True)
-        return None
-
-    problems = [p for p in run_jobs(control, enumerate(CONTROLS, 1)) if p]
-    for p in problems:
-        print("FAIL " + p)
-    print("data_steps mutations: %d controls, %d failures" % (len(CONTROLS), len(problems)))
-    sys.exit(1 if problems else 0)
+    cm.run_suite("data_steps", __doc__, CONTROLS, stage, sys.argv)
 
 
 if __name__ == "__main__":

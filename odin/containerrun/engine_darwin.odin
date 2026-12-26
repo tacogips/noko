@@ -41,7 +41,6 @@ Stop :: struct {stopped: cr.Cancel_Check, ctx: rawptr}
 Probe :: struct {engine: Engine, image: string, id: [IMAGE_ID_BYTES]u8}
 
 // commandrun.run, or a test's fake of it.
-@(private)
 Command :: #type proc(guard: string, r: cr.Request, l: cr.Limits, cancelled: cr.Cancel_Check, ctx: rawptr, out: ^cr.Capture, a: mem.Allocator) -> (cr.End, cr.Run_Status)
 
 @(private)
@@ -203,8 +202,9 @@ image_identity :: proc(command: Command, guard: string, e: Engine, image: string
 // Every check of the engines before a start: each runner's limits once, then
 // the identity of each image of a runner once. reason is None only when all
 // passed and no stop was seen; at names the probe that was refused.
-probe_images :: proc(guard: string, probes: []Probe, stop: Stop, a: mem.Allocator) -> (at: int, reason: Reason) {
-	return probe_with(cr.run, guard, probes, stop, a)
+// command replaces the process runner in a test; nil runs the engine.
+probe_images :: proc(guard: string, probes: []Probe, stop: Stop, a: mem.Allocator, command: Command = nil) -> (at: int, reason: Reason) {
+	return probe_with(cr.run if command == nil else command, guard, probes, stop, a)
 }
 
 @(private)

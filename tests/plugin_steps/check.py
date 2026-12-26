@@ -475,7 +475,8 @@ def case_drift_live(binary, scratch):
         h.plugin("demo", second + "\n# another build", version="1.0.1")
         (h.state("wait") / "go").touch()
         done = finished(child)
-    expect(cause(done) == "failed" and failure(done) == failed("demo", "changed"), "drift_live " + describe(done))
+    expect(cause(done) == "failed" and failure(done) == failed("demo", "changed"),
+           "drift_live refuses the changed program " + describe(done))
     expect(starts(h) == 0, "the changed program never ran")
 
 

@@ -60,7 +60,9 @@ stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary
   frame_read, r := block_frame(&block, source, rev, expected.revision, transfer)
   if r != .None {return {}, r}
   if trusted {
-   next, good := verify_mode_frame(frame_read, running, contract, mode)
+   // `running` is the stored digest of the frame before, verified just now,
+   // so within a block both parts of the chain reach the hash in one update.
+   next, good := verify_mode_frame(frame_read, running, contract, mode, block_chain(&block, rev))
    if !good {return {}, .Corrupt}
    running = next
   } else {

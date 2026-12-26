@@ -1,26 +1,22 @@
 #!/usr/bin/env python3
-"""mutations.py WORK: each control edits one line of a staged copy of the
+"""mutations.py WORK [LOGS]: each control edits one line of a staged copy of the
 sources and must make its named check fail for the stated reason. The unedited
-copy must pass every one of those checks first. The checkout is never edited."""
-import os
+copy must pass every one of those checks first. The checkout is never edited.
+The runner, its verdicts and the logs are those of
+tests/command_steps/mutations.py."""
+import importlib.util
 from pathlib import Path
 import shutil
-import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.append(str(ROOT / "scripts"))
-import check_modes  # noqa: E402
+
+# The runner of the command controls.
+_spec = importlib.util.spec_from_file_location("command_controls", ROOT / "tests" / "command_steps" / "mutations.py")
+cm = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(cm)
+import check_modes  # noqa: E402  (its folder is on the path since the import above)
 import mutation_unit  # noqa: E402
-from mutation_work import claim_work  # noqa: E402
-
-TIMEOUT = 1800
-
-
-def sh(argv, cwd):
-    done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=TIMEOUT)
-    return done.returncode, done.stdout + done.stderr
 
 
 def stage(work, name):
@@ -37,20 +33,22 @@ def stage(work, name):
 
 def unit(folder, package, test):
     """One test of odin/<folder>, whose package name is <package>."""
-    return mutation_unit.unit(folder, package, [test])
+    check = mutation_unit.unit(folder, package, [test])
+    check.unit_verdict = True
+    return check
 
 
 def case(name):
     def run(copy):
         out = copy / "driver-bin"
-        code, text = sh(["odin", "build", "odin/runhost/tests/driver", *check_modes.plain(),
+        code, text = cm.sh(["odin", "build", "odin/runhost/tests/driver", *check_modes.plain(),
                          "-define:RUNHOST_DRIVER=true", "-out:" + str(out)], copy)
         if code != 0:
             return code, "BUILD FAILED " + text
         scratch = copy / "scratch"
         scratch.mkdir(exist_ok=True)
-        return sh([sys.executable, "-B", "tests/otlp_traces/check.py", "case", name, str(out), str(scratch)], copy)
-    return run
+        return cm.sh([sys.executable, "-B", "tests/otlp_traces/check.py", "case", name, str(out), str(scratch)], copy)
+    return cm.judged_by_case(run, "otlp_traces", name)
 
 
 # name, file, old, new, check, the text its failure must show
@@ -77,34 +75,7 @@ CONTROLS = [
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    work = claim_work(sys.argv[1])
-
-    def control(item):
-        index, (name, path, old, new, check, reason) = item
-        copy = stage(work, "m%d" % index)
-        source = copy / path
-        text = source.read_text()
-        if text.count(old) != 1:
-            return "%s: the edited text is found %d times" % (name, text.count(old))
-        code, out = check(copy)
-        if code != 0:
-            return "%s: the unedited copy fails\n%s" % (name, out[-1500:])
-        source.write_text(text.replace(old, new))
-        code, out = check(copy)
-        if code == 0 or "BUILD FAILED" in out or reason not in out:
-            return "%s: not caught for its reason (rc=%d)\n%s" % (name, code, out[-1500:])
-        print("caught " + name, flush=True)
-        shutil.rmtree(copy, ignore_errors=True)
-        return None
-
-    with ThreadPoolExecutor(2) as pool:
-        problems = [p for p in pool.map(control, enumerate(CONTROLS, 1)) if p]
-    for p in problems:
-        print("FAIL " + p)
-    print("otlp_traces mutations: %d controls, %d failures" % (len(CONTROLS), len(problems)))
-    sys.exit(1 if problems else 0)
+    cm.run_suite("otlp_traces", __doc__, CONTROLS, stage, sys.argv)
 
 
 if __name__ == "__main__":

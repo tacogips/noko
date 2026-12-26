@@ -5,7 +5,11 @@ package runhost
 import "core:crypto/sha2"
 import "core:mem"
 import "core:slice"
+import "core:strings"
+import "core:sys/posix"
 import "core:testing"
+import cr "../commandrun"
+import cli "../containercli"
 import crun "../containerrun"
 import fr "../flowrun"
 import rs "../runstate"
@@ -193,4 +197,134 @@ a_failed_runner_copy_is_out_of_memory_and_pins_nothing :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.container.pins[0].runner, "/bin/sh")
 	delete(s.container.pins[0].runner, s.a)
 	s.container.pins[0].runner = ""
+}
+
+@(private = "file")
+TWO_CONTAINERS :: `{"format":"noko-plan-2","id":"c","entryStepId":"seed","nodes":[{"id":"seed","kind":"literal","text":"x"},{"id":"a","kind":"container","container":{"runtime":"docker","image":"tools:1","command":["say"],"output":"stdout"}},{"id":"b","kind":"container","container":{"runtime":"docker","image":"tools:2","command":["say"],"output":"stdout"}}],"steps":[{"id":"seed","nodeId":"seed"},{"id":"a","nodeId":"a"},{"id":"b","nodeId":"b"}],"transitions":[{"fromStepId":"seed","target":{"kind":"local","toStepId":"a"}},{"fromStepId":"a","target":{"kind":"local","toStepId":"b"}}]}`
+
+// Starts no container itself: only its callee does.
+@(private = "file")
+CALLS_CONTAINERS :: `{"format":"noko-plan-2","id":"t","entryStepId":"s","nodes":[{"id":"s","kind":"literal","text":"x"},{"id":"w","kind":"workflow","workflow":{"id":"c","inputAs":"none"}}],"steps":[{"id":"s","nodeId":"s"},{"id":"w","nodeId":"w"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"w"}}]}`
+
+// A machine and a signal that count what a fresh run asks of them. The engine
+// commands are answered here; nothing is launched.
+@(private = "file")
+Admission :: struct {
+	callee_only:             bool,
+	arm_fails:               bool,
+	signalled:               bool,
+	stop_at:                 int, // 1-based engine command during which the stop arrives
+	arms, disarms:           int,
+	commands, publications:  int,
+}
+
+@(private = "file")
+admission_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot {
+	f := (^Admission)(ctx)
+	text := string(TWO_CONTAINERS)
+	if f.callee_only && !strings.has_suffix(path, "/c.json") {text = CALLS_CONTAINERS}
+	buf, err := make([]u8, len(text), a)
+	if err != nil {return {status = .Out_Of_Memory}}
+	copy(buf, text)
+	return {status = .Ok, bytes = buf, backing = buf}
+}
+
+@(private = "file")
+admission_engine :: proc(guard: string, r: cr.Request, l: cr.Limits, cancelled: cr.Cancel_Check, ctx: rawptr, out: ^cr.Capture, a: mem.Allocator) -> (cr.End, cr.Run_Status) {
+	f := (^Admission)(ctx)
+	f.commands += 1
+	out.n, out.total = 0, 0
+	if f.commands == f.stop_at {
+		f.signalled = true
+		if cancelled != nil && cancelled(ctx) {return {}, .Cancelled}
+	}
+	// RUNNER --host --config VERB
+	answer := "linux true true true true\n/var/lib/docker\n" if r.argv[3] == "info" else
+		"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef linux 0\n"
+	out.n = copy(out.data[:], answer)
+	out.total = u64(out.n)
+	return {kind = .Exited, code = 0}, .Ended
+}
+
+@(private = "file")
+admission_platform :: proc(f: ^Admission) -> Platform {
+	return {
+		ctx = f, snapshot = admission_snapshot, wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot,
+		arm = proc(ctx: rawptr) -> bool {
+			f := (^Admission)(ctx)
+			f.arms += 1
+			return !f.arm_fails
+		},
+		disarm = proc(ctx: rawptr) {(^Admission)(ctx).disarms += 1},
+		signalled = proc(ctx: rawptr) -> bool {return (^Admission)(ctx).signalled},
+		// The last point before anything durable: refusing it ends the control
+		// run without a container.
+		before_create = proc(ctx: rawptr, device, inode: u64) -> bool {
+			(^Admission)(ctx).publications += 1
+			return false
+		},
+		containers = {
+			endpoint = proc(ctx: rawptr, a: mem.Allocator) -> (string, cli.Step_Reason) {
+				owned, err := strings.clone("unix:///fake.sock", a)
+				return owned, .None if err == nil else .Out_Of_Memory
+			},
+			target = proc(ctx: rawptr, want: cli.Step_Select, a: mem.Allocator) -> (cli.Step_Target, cli.Step_Reason) {
+				// The shell is a root owned program that passes the runner rule.
+				runner, rerr := strings.clone("/bin/sh", a)
+				image, ierr := strings.clone(want.image, a)
+				if rerr != nil || ierr != nil {
+					delete(runner, a)
+					delete(image, a)
+					return {}, .Out_Of_Memory
+				}
+				return {runner, image}, .None
+			},
+			command = admission_engine,
+		},
+	}
+}
+
+// A fresh run whose tree starts containers arms once before the first engine
+// probe, a stop reaches the probes of the root and of its callees, and neither a
+// refused arm nor a stop publishes anything.
+@(test)
+a_root_stop_ends_fresh_admission :: proc(t: ^testing.T) {
+	Row :: struct {
+		what:                    string,
+		arm_fails, stopped:      bool,
+		stop_at:                 int,
+		commands, publications:  int,
+		code:                    string,
+	}
+	rows := [?]Row{
+		{what = "arm refused", arm_fails = true, code = "io"},
+		{what = "stopped before", stopped = true, code = "cancelled"},
+		{what = "stop during info", stop_at = 1, commands = 1, code = "cancelled"},
+		{what = "stop during an image", stop_at = 2, commands = 2, code = "cancelled"},
+		// info and both images; the refusal of before_create is the control.
+		{what = "no stop", commands = 3, publications = 1, code = "denied"},
+	}
+	for callee_only in ([?]bool{false, true}) {
+		for row in rows {
+			tmpl: [posix.PATH_MAX + 1]u8
+			root := fixture_store(t, &tmpl, "/rh-admit-XXXXXX")
+			argv := [?]string{"--store", root, "--run-id", "7", "--containers", "--authorize-launch", "--workflows", "/defs", "wf.json"}
+			plain := [?]string{"--store", root, "--run-id", "7", "--containers", "--authorize-launch", "wf.json"}
+			req, kind := parse_request("run", argv[:] if callee_only else plain[:])
+			if !testing.expectf(t, kind == .Ok && req.containers, "%s: %v", row.what, kind) {return}
+			f := Admission{callee_only = callee_only, arm_fails = row.arm_fails, signalled = row.stopped, stop_at = row.stop_at}
+			out: Report
+			execute(req, admission_platform(&f), context.allocator, &out)
+			testing.expectf(t, report_code(&out) == row.code, "%s, callee %v: code %q", row.what, callee_only, report_code(&out))
+			testing.expectf(t, f.commands == row.commands, "%s, callee %v: %d commands", row.what, callee_only, f.commands)
+			testing.expectf(t, f.publications == row.publications, "%s, callee %v: %d publications", row.what, callee_only, f.publications)
+			testing.expectf(t, f.arms == 1 && f.disarms == (0 if row.arm_fails else 1),
+				"%s, callee %v: %d arms, %d disarms", row.what, callee_only, f.arms, f.disarms)
+			// Only the owner lock of the control may be left: no run, no grant.
+			lock := strings.clone_to_cstring(strings.concatenate({root, "/owner.lock"}, context.temp_allocator), context.temp_allocator)
+			if row.publications > 0 {posix.unlink(lock)}
+			testing.expectf(t, posix.rmdir(strings.clone_to_cstring(root, context.temp_allocator)) == .OK,
+				"%s, callee %v: the store is not empty", row.what, callee_only)
+		}
+	}
 }

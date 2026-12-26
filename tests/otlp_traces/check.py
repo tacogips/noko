@@ -684,7 +684,9 @@ def main():
         run_cases(rest[1], rest[2], [rest[0]])
     else:
         sys.exit(__doc__)
-    print("otlp_traces %s: %d checks, %d failures" % (mode, checks, len(failures)))
+    # mutations.py judges a case by a summary that names it.
+    label = mode + " " + rest[0] if mode == "case" else mode
+    print("otlp_traces %s: %d checks, %d failures" % (label, checks, len(failures)))
     sys.exit(1 if failures else 0)
 
 

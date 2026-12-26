@@ -6,6 +6,8 @@ package runhost
 // one live store owner, and a physical start happens only by consuming a
 // one-use Right minted from that owner's acknowledged Dispatch commit.
 
+import cli "../containercli"
+import crun "../containerrun"
 import statestephost "../statestep/host"
 import fr "../flowrun"
 import ms "../modelswitch"
@@ -390,6 +392,17 @@ Barrier_Point :: enum u8 {
 	Before_Answer,
 }
 
+// Test seam of the container preflight: what the machine answers. A nil member
+// asks the machine itself. The strings are allocated from a, as the machine's
+// own answers are, and the Session releases them.
+Container_Machine :: struct {
+	endpoint: proc(ctx: rawptr, a: mem.Allocator) -> (string, cli.Step_Reason),
+	target:   proc(ctx: rawptr, want: cli.Step_Select, a: mem.Allocator) -> (cli.Step_Target, cli.Step_Reason),
+	// The engine commands of the admission probes. Its ctx is the platform's,
+	// through the stop it is told to watch.
+	command:  crun.Command,
+}
+
 // Borrowed effect context. Production binds the native Darwin operations;
 // tests inject deterministic clocks, writes and snapshots without selecting
 // outcomes at any barrier.
@@ -420,6 +433,7 @@ Platform :: struct {
 	// Test seam of plugin_prepare, on the coordinator thread. Nil takes the path
 	// of the running program; "" is the failure to find it.
 	plugin_guard: proc(ctx: rawptr, buf: ^[1100]u8) -> string,
+	containers:   Container_Machine,
 	// Coordinator thread only; the clock callback's copy of this struct never
 	// touches it. lifetime: owned by the CLI entry's Trace, which outlives execute; nil when off.
 	trace: ^tm.Recorder,

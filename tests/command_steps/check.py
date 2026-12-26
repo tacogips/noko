@@ -46,6 +46,8 @@ BASE_COMMIT = "87ed07e355545334e789edacbd412ef755b715f1"
 TIMEOUT = 1800
 SECRET = "canary-6f1d0c9a-secret"
 KEEP, ESCAPED_ROOM, CAPTURE = 4097, 3936, 4097 + 4096
+# A shell program that lives until "$1".stop exists, at most about 100 s.
+LINGER = 'n=0; while [ ! -e "$1.stop" ] && [ $n -lt 2000 ]; do /bin/sleep 0.05; n=$((n+1)); done'
 # Seconds a case waits for the marker of the program it started.
 MARKER_SECONDS = 60
 
@@ -250,14 +252,22 @@ def left_alive(pids, seconds=5):
         time.sleep(0.05)
 
 
-def group_gone(pids, seconds=5):
-    """True when every pid ends in time. Only a survivor is killed."""
+def stopper(path):
+    """The release of a fixture program, which ends once `path`.stop exists."""
+    return lambda: Path(str(path) + ".stop").write_text("")
+
+
+def expect_gone(pids, what, release=None, seconds=5):
+    """Expects every pid to end within `seconds`, and returns whether they did.
+    Nothing is signalled: a number that ended may belong to another process by
+    then, and one that still answers is not proven to be ours. A survivor fails
+    the check first and is then asked through `release`, the private shutdown
+    of its fixture, to end; that exit is waited for with the same bound."""
     left = left_alive(pids, seconds)
-    for p in left:
-        try:
-            os.kill(p, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    expect(not left, what)
+    if left and release is not None:
+        release()
+        left_alive(left, seconds)
     return not left
 
 
@@ -310,15 +320,15 @@ def guard_cases(consumer, work):
         end, _ = run(name, [PYTHON, RECORDER, str(work / (name + ".log")), "stubborn", str(pids)], **kwargs)
         expect(end["status"] == want and (want != "Ended" or end["kind"] == "Timed_Out"), name + " %r" % end)
         leader = [int(x) for x in wait_file(pids).split()]
-        expect(group_gone(leader[:2]), name + " leaves no process of the group")
+        expect_gone(leader[:2], name + " leaves no process of the group", stopper(work / (name + ".log")))
     # A program that reads nothing keeps the input pipe full. Stop and the loss of
     # the owner must both still end the guard and its group.
-    full = ["/bin/sh", "-c", 'echo "$$" > "$1"; exec /bin/sleep 100', "x"]
+    full = ["/bin/sh", "-c", 'echo "$$" > "$1.part"; /bin/mv "$1.part" "$1"; ' + LINGER, "x"]
     pids, flag = work / "full-stop.pids", work / "full-stop.flag"
     threading.Thread(target=lambda: (wait_file(pids), flag.write_text(""))).start()
     end, _ = run("full-stop", full + [str(pids)], stdin=b"q" * 190000, cancel=flag)
     expect(end["status"] == "Cancelled", "stop with a full input pipe %r" % end)
-    expect(group_gone([int(wait_file(pids))]), "stop with a full input pipe leaves no process")
+    expect_gone([int(wait_file(pids))], "stop with a full input pipe leaves no process", stopper(pids))
     pids = work / "full-loss.pids"
     (work / "full-loss.in").write_bytes(b"q" * 190000)
     (work / "full-loss.json").write_text(json.dumps(
@@ -331,7 +341,7 @@ def guard_cases(consumer, work):
     finally:
         owner.kill()
         owner.wait(timeout=TIMEOUT)
-    expect(group_gone([leader]), "owner loss with a full input pipe leaves no process")
+    expect_gone([leader], "owner loss with a full input pipe leaves no process", stopper(pids))
 
 
 def recorded_pids(log):
@@ -368,12 +378,13 @@ def wait_pids(read, path):
 
 
 @contextlib.contextmanager
-def owned_driver(child, known, recorded, what, seconds=5):
+def owned_driver(child, known, recorded, what, release=None, seconds=5):
     """Owns a driver from its launch. `known` takes the PIDs of its programs as
     the case learns them; recorded() names those of complete private records.
     On every path the driver is reaped first and then every known process must
-    be gone within `seconds`. A failure of this cleanup is reported and replaces
-    nothing."""
+    be gone within `seconds`; `release` asks the programs to end when one is
+    not, or when none became known. A failure of this cleanup is reported and
+    replaces nothing."""
     try:
         yield
     finally:
@@ -381,7 +392,9 @@ def owned_driver(child, known, recorded, what, seconds=5):
             expect(reap(child), what + ": the driver is reaped")
             known.extend(pid for pid in recorded() if pid not in known)
             if known:
-                expect(group_gone(known, seconds), what)
+                expect_gone(known, what, release, seconds)
+            elif release is not None:
+                release()
         except Exception:
             expect(False, "%s: cleanup raised %s" % (what, traceback.format_exc()[-800:]))
 
@@ -583,7 +596,7 @@ def case_failed_sibling(binary, scratch):
     nodes = [{"id": "s", "kind": "literal", "text": "items"},
              {"id": "w", "kind": "command", "command": {
                  "argv": ["/bin/sh", "-c", 'if [ "$(cat)" = a ]; then while [ ! -s "$1" ]; do sleep 0.05; done; exit 7; fi; '
-                          'echo "$$" > "$1"; exec sleep 100', "x", str(pids)], "output": "stdout"}},
+                          'echo "$$" > "$1"; ' + LINGER, "x", str(pids)], "output": "stdout"}},
              {"id": "j", "kind": "command", "command": {"argv": ["/bin/cat"], "output": "report"}}]
     path = h.root / "plan.json"
     path.write_text(json.dumps({
@@ -595,7 +608,7 @@ def case_failed_sibling(binary, scratch):
     rows = view(done).get("commandFailures") or []
     expect(done.returncode == 1 and cause(done) == "failed" and len(rows) == 1 and
            rows[0].get("result", {}).get("code") == 7, "the failed worker is named " + describe(done))
-    expect(group_gone([int(wait_file(pids))]), "the live sibling is ended")
+    expect_gone([int(wait_file(pids))], "the live sibling is ended", stopper(pids))
     if Path(binary).name == "noko":
         session_reads(h, "failed worker with a sibling")
 
@@ -617,7 +630,7 @@ def case_stopping(binary, scratch, how):
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     group = []
     with owned_driver(child, group, lambda: marked_pids(pids) + recorded_pids(h.log),
-                      how + " ends the whole process group"):
+                      how + " ends the whole process group", stopper(h.log)):
         group.extend(wait_pids(marked_pids, pids))
         if how == "cancel":
             expect(h.call("cancel").returncode in (0, 1), "cancel is accepted")
@@ -775,7 +788,7 @@ def case_crash_running(binary, scratch, repeatable):
     child = subprocess.Popen(h.argv("run", [*h.grant(), plan]), env=h.env(None), cwd=h.root,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     group = []
-    with owned_driver(child, group, lambda: recorded_pids(h.log), "the command dies with its owner"):
+    with owned_driver(child, group, lambda: recorded_pids(h.log), "the command dies with its owner", stopper(h.log)):
         group.extend(wait_pids(recorded_pids, h.log))
         child.kill()
         child.wait(timeout=TIMEOUT)
@@ -857,7 +870,8 @@ def case_secret(binary, scratch, killed):
         child = subprocess.Popen(h.argv("run", [*h.grant(), plan]), env=h.env(env), cwd=h.root,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         group = []
-        with owned_driver(child, group, lambda: recorded_pids(h.log), "the killed secret run leaves nothing"):
+        with owned_driver(child, group, lambda: recorded_pids(h.log), "the killed secret run leaves nothing",
+                          stopper(h.log)):
             group.extend(wait_pids(recorded_pids, h.log))
             listing = subprocess.run(["/bin/ps", "-axo", "command="], capture_output=True, timeout=TIMEOUT).stdout
             child.kill()

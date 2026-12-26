@@ -304,7 +304,8 @@ def case_cancel(binary, scratch):
     t.define(chain("slow", [literal("v", "x"), command("c", t.h.recorder("stubborn", pids, output="stdout"))]))
     child = spawn(t, chain("t", [literal("s", "x"), call("w", "slow", inputAs="none")]), grant=True)
     started = []
-    with cs.owned_driver(child, started, lambda: cs.marked_pids(pids), "no process of the child is left"):
+    with cs.owned_driver(child, started, lambda: cs.marked_pids(pids), "no process of the child is left",
+                         cs.stopper(t.h.log)):
         started.extend(cs.wait_pids(cs.marked_pids, pids))
         child.send_signal(signal.SIGINT)
         out, err = child.communicate(timeout=TIMEOUT)

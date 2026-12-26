@@ -6171,7 +6171,8 @@ if [ -n "$check_release" ]; then
 fi
 python -B tests/data_steps/check.py process "$check_noko" "$scratch"
 python -B tests/data_steps/check.py noko "$check_noko" "$work/none/driver" "$scratch"
-python -B tests/data_steps/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/data_steps/mutations.py "$scratch/mutations" "$root/data-logs.${scratch##*/}"
 '''
 
 [tasks."verify:dynamic-fanout"]
@@ -6221,7 +6222,8 @@ if [ -n "$check_release" ]; then
 fi
 python -B tests/dynamic_fanout/check.py process "$check_noko" "$scratch"
 python -B tests/dynamic_fanout/check.py noko "$check_noko" "$scratch"
-python -B tests/dynamic_fanout/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/dynamic_fanout/mutations.py "$scratch/mutations" "$root/dynamic-logs.${scratch##*/}"
 '''
 
 [tasks."verify:container-steps"]
@@ -6565,7 +6567,8 @@ done
 python -B tests/otlp_traces/check.py source
 python -B tests/otlp_traces/check.py process "$check_noko" "$scratch"
 python -B tests/otlp_traces/check.py noko "$check_noko" "$scratch"
-python -B tests/otlp_traces/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/otlp_traces/mutations.py "$scratch/mutations" "$root/otlp-logs.${scratch##*/}"
 '''
 
 [tasks."verify:known-faults-runtime"]
@@ -6865,7 +6868,8 @@ if [ -n "$check_release" ]; then
 fi
 python -B tests/plugin_steps/check.py process "$check_noko" "$scratch"
 python -B tests/plugin_steps/check.py noko "$check_noko" "$work/none/driver" "$scratch"
-python -B tests/plugin_steps/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/plugin_steps/mutations.py "$scratch/mutations" "$root/plugin-logs.${scratch##*/}"
 '''
 
 [tasks."verify:workflow-calls"]
@@ -6916,7 +6920,8 @@ if [ -n "$check_release" ]; then
 fi
 python -B tests/workflow_calls/check.py process "$check_noko" "$scratch"
 python -B tests/workflow_calls/check.py noko "$check_noko" "$scratch"
-python -B tests/workflow_calls/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/workflow_calls/mutations.py "$scratch/mutations" "$root/call-logs.${scratch##*/}"
 '''
 
 [tasks."verify:step-combinations"]

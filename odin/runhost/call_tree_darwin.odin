@@ -541,6 +541,9 @@ call_probe_open :: proc(s: ^Session, ad: Admitted) -> (probe: ^Session, ok: bool
 		return nil, false
 	}
 	p.a, p.platform, p.req, p.rule = s.a, s.platform, s.req, s.rule
+	// The root's signals, which it armed, stop the probes of its callees too.
+	// The probe session arms and disarms nothing.
+	p.stops_probes = s.stops_probes
 	p.admitted = ad
 	p.plan = admitted_plan(&p.admitted)
 	apply_access_rule(p.plan, p.rule)

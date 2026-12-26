@@ -165,7 +165,13 @@ container_endpoint :: proc(s: ^Session, out: ^Report) -> bool {
 		s.container.endpoint = owned
 		return true
 	}
-	endpoint, reason := cli.step_endpoint(s.a)
+	endpoint: string
+	reason: cli.Step_Reason
+	if ask := s.platform.containers.endpoint; ask != nil {
+		endpoint, reason = ask(s.platform.ctx, s.a)
+	} else {
+		endpoint, reason = cli.step_endpoint(s.a)
+	}
 	if reason != .None {return container_refuse(s, out, -1, step_reason_word(reason))}
 	s.container.endpoint = endpoint
 	return true
@@ -279,7 +285,14 @@ container_preflight :: proc(s: ^Session, out: ^Report, images: bool) -> bool {
 			report_error(out, "internal")
 			return false
 		}
-		target, reason := cli.step_target({view.profile, view.runtime, view.image}, s.a)
+		target: cli.Step_Target
+		reason: cli.Step_Reason
+		want := cli.Step_Select{view.profile, view.runtime, view.image}
+		if ask := s.platform.containers.target; ask != nil {
+			target, reason = ask(s.platform.ctx, want, s.a)
+		} else {
+			target, reason = cli.step_target(want, s.a)
+		}
 		if reason != .None {return container_refuse(s, out, i, step_reason_word(reason))}
 		targets[i] = target
 		if !container_pin_runner(s, out, i, target.runner) {return false}
@@ -305,11 +318,12 @@ container_preflight :: proc(s: ^Session, out: ^Report, images: bool) -> bool {
 		nodes[n] = i
 		n += 1
 	}
-	// Only a called workflow can see its stop before its run exists: the parent
-	// job's cancel. A root has not armed its signals yet.
+	// A stop reaches the probes of a called workflow (the parent job's cancel)
+	// and of a fresh root and its callee checks (its armed signals). A resume
+	// probes to the end and cancels the run durably afterwards.
 	stop: crun.Stop
-	if s.calls.frame != nil {stop = {s.platform.signalled, s.platform.ctx}}
-	if at, r := crun.probe_images(guard, probes[:n], stop, s.a); r != .None {
+	if s.calls.frame != nil || s.stops_probes {stop = {s.platform.signalled, s.platform.ctx}}
+	if at, r := crun.probe_images(guard, probes[:n], stop, s.a, s.platform.containers.command); r != .None {
 		if r == .Cancelled {
 			report_error(out, "cancelled")
 			return false

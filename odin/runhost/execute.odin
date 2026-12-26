@@ -81,6 +81,9 @@ Session :: struct {
 	has_grant:   bool,
 	grant:       fr.Grant,
 	armed:       bool,
+	// A fresh root armed its signals before admission, so a stop reaches the
+	// engine probes of the root and of every callee (call_probe_open).
+	stops_probes: bool,
 	force_cancel: bool,
 	// In-place model selection (opted-in runs only; see model.odin).
 	model_on:    bool,
@@ -348,6 +351,19 @@ execute_with_host :: proc(
 	}
 	call_capture(s) // does nothing without a caller
 	return exit_for_report(out)
+}
+
+// Arms the stop signals of this session once; cleanup_session disarms them
+// once. False reports the refusal.
+@(private)
+arm_signals :: proc(s: ^Session, out: ^Report) -> bool {
+	if s.armed || s.platform.arm == nil {return true}
+	if !s.platform.arm(s.platform.ctx) {
+		report_error(out, "io")
+		return false
+	}
+	s.armed = true
+	return true
 }
 
 @(private)
@@ -680,6 +696,12 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	// Every check of the machine for the root and all callees, before anything
 	// durable exists.
+	// Admission probes a container engine when anything in the tree starts a
+	// container. The signals are armed first, so that a stop reaches the probes.
+	if s.calls.frame == nil && .Container in tree_need(s) {
+		if !arm_signals(s, out) {return}
+		s.stops_probes = true
+	}
 	if !step_preflight(s, out, true) || !calls_preflight(s, out) {
 		return
 	}
@@ -714,13 +736,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	s.root_fd = root_fd
 	s.device = device
 	s.inode = inode
-	if s.platform.arm != nil {
-		if !s.platform.arm(s.platform.ctx) {
-			report_error(out, "io")
-			return
-		}
-		s.armed = true
-	}
+	if !arm_signals(s, out) {return}
 	now, ok_now := now_of(s.platform)
 	boot, ok_boot := boot_of(s.platform)
 	if !ok_now || !ok_boot {
