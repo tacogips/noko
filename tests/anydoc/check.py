@@ -16,6 +16,8 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parent))
 import seeded  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1] / "web_editor"))
+from judgments import ANSI, diverged, one_summary, replayed, scripted_report  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/anydoc"
@@ -28,7 +30,7 @@ UNIT_CONTROLS = {
     "group_ok": seeded.Expect(
         "boundary_vectors", None,
         'testing.expectf(t, fmt.tprint(got) == f[11], "vector %q got %v", text, got)',
-        r'vector "read 0o100(?:644|660|604) [^"]* Not_Private" got Ok',
+        r'vector "read 0o100(?:644|660|604) 501 501 1 7 7 100 1000 5000 0 Not_Private" got Ok',
         'vector "read 0o100644 501 501 1 7 7 100 1000 5000 0 Not_Private" got Ok'),
     "cancel_beats_done": seeded.Expect(
         "advance_policies", "// Completion beats cancel even when nothing was ever admitted.",
@@ -43,16 +45,631 @@ UNIT_CONTROLS = {
         "testing.expect_value(t, s.phase, Phase.Stopped)",
         r"expected s\.phase to be Stopped, got Idle", "expected s.phase to be Stopped, got Idle"),
 }
-REPLAY_CONTROLS = {
-    # mutant: trace field that must differ
-    "cancel_beats_done": "st.phase",
-    "ignore_cancel": "st.phase",
-    "no_stop": "st.phase",
+# The other two vector rows that the group_ok mutant breaks, and wrong rows.
+UNIT_AUTHENTIC = {"group_ok": tuple(
+    f'vector "read {mode} 501 501 1 7 7 100 1000 5000 0 Not_Private" got Ok' for mode in ("0o100660", "0o100604"))}
+UNIT_NEAR = {"group_ok": tuple(
+    f'vector "read 0o100644 {row}" got {got}' for row, got in (
+        ("501 501 1 7 7 100 1000 5000 1 Not_Private", "Ok"),
+        ("501 501 1 7 7 100 1000 5000 0 Not_Private", "Linked")))}
+# The inputs after init: the kind of the event and its cancel flag.
+POLL, CANCEL = ("Poll", False), ("Poll", True)
+OK, FAIL = ("Commit_Ok", False), ("Commit_Failed", False)
+# The named runs of model.qnt, listed a second time: policy, total and the
+# ordered inputs of each.
+WITNESSES = {
+    "stop_run": ("Stop", 3, (POLL, FAIL)),
+    "stop_after_ok_run": ("Stop", 3, (POLL, OK, POLL, FAIL)),
+    "continue_run": ("Continue", 3, (POLL, FAIL, POLL, OK, POLL, OK)),
+    "continue_all_fail_run": ("Continue", 2, (POLL, FAIL, POLL, FAIL)),
+    "cancel_before_run": ("Continue", 2, (CANCEL,)),
+    "cancel_before_stop_run": ("Stop", 3, (CANCEL,)),
+    "cancel_after_progress_run": ("Continue", 3, (POLL, OK, CANCEL)),
+    "cancel_after_failure_run": ("Continue", 3, (POLL, FAIL, CANCEL)),
+    "complete_beats_cancel_run": ("Continue", 1, (POLL, OK, CANCEL)),
+    "cancel_while_busy_ignored_run": ("Continue", 2, (POLL, CANCEL)),
+    "terminal_absorbs_run": ("Stop", 2, (POLL, FAIL, CANCEL, OK, POLL)),
+    "commit_without_item_run": ("Continue", 2, (OK,)),
+    "empty_run": ("Stop", 0, (CANCEL,)),
+    "single_run": ("Stop", 1, (POLL, OK)),
+    "last_failure_under_stop_run": ("Stop", 1, (POLL, FAIL)),
 }
+# Each deliberately false invariant of model.qnt and when a state breaks it.
+FALSE_INVARIANTS = {
+    "neverCancelled": lambda st: st["phase"] == "Cancelled",
+    "neverStopped": lambda st: st["phase"] == "Stopped",
+    "failuresNeverCommit": lambda st: st["failed"] > 0,
+}
+# Quint 0.35's `run` report of a violated invariant.
+VIOLATION = re.compile(r"\[violation\] Found an issue \([0-9]+ms(?: at (?:[0-9]+|Infinity) traces/second)?\)\.")
+# A diagnostic of a model that Quint did not accept, anywhere in a report.
+REJECTED_MODEL = re.compile(r"QNT[0-9]+|(?i:syntax)")
+# The fields of the records `St` and `Inp` of model.qnt.
+ST_FIELDS = {"phase": str, "policy": str, "total": int, "completed": int, "succeeded": int, "failed": int}
+INP_FIELDS = {"kind": str, "cancel": bool, "policy": str, "total": int}
+# Each private negative file: the line of its one forbidden expression and the
+# compiler's diagnostic there.
+NEGATIVES = {
+    "private_parser": (8, r"'rtf_convert' is not exported by 'anydoc'"),
+    "private_meta": (7, r"'fd_meta' is not exported by 'local'"),
+    "bad_mode": (8, r"""Cannot convert untyped value '"convert"' to 'Operation' from 'untyped string'"""),
+}
+# The input columns of every row of proofs/vectors.txt, listed a second time, and
+# the field count of each kind of row.
+VECTOR_FIELDS = {"charge": 6, "read": 12, "epub_open": 3, "epub_import": 4}
+VECTOR_INPUTS = (
+    *("charge " + row for row in (
+        "10 0 10", "10 0 11", "10 4 6", "10 4 7", "10 10 0", "10 10 1", "0 0 0", "0 0 1", "5 6 0",
+        "18446744073709551615 18446744073709551615 0", "18446744073709551615 1 18446744073709551615",
+        "18446744073709551615 0 18446744073709551615")),
+    *(f"read {mode} 501 501 1 7 7 100 1000 5000 0" for mode in (
+        "0o100600", "0o100400", "0o100200", "0o100000", "0o100644", "0o100660", "0o100604",
+        "0o040700", "0o120777", "0o010600", "0o140600")),
+    *("read 0o100600 " + row for row in (
+        "502 501 1 7 7 100 1000 5000 0", "501 501 2 7 7 100 1000 5000 0", "501 501 0 7 7 100 1000 5000 0",
+        "501 501 1 8 7 100 1000 5000 0", "501 501 1 7 7 -1 1000 5000 0", "501 501 1 7 7 0 1000 5000 0",
+        "501 501 1 7 7 1000 1000 5000 0", "501 501 1 7 7 1001 1000 5000 0", "501 501 1 7 7 100 1000 5000 4900",
+        "501 501 1 7 7 100 1000 5000 4901", "501 501 1 7 7 100 1000 5000 5000", "501 501 1 7 7 0 1000 5000 5000")),
+    *(f"epub_open {size}" for size in (0, 1, 1000000, 1500000, 1572864, 4000000, 25000000, 256000000)),
+    *("epub_import " + row for row in (
+        "0 1", "1000000 1024", "4000000 1024", "4194304 0", "4194304 1", "25000000 1024")),
+)
+# mutant: the witness, row and action of the first difference, and the phase that
+# the model expects there against the one of the seeded transition.
+PHASE_CONTROLS = {
+    "cancel_beats_done": ("empty_run", 1, "Poll", "Done", "Cancelled"),
+    "ignore_cancel": ("cancel_before_run", 1, "Poll", "Cancelled", "Busy"),
+    "no_stop": ("stop_run", 2, "Commit_Failed", "Stopped", "Idle"),
+}
+# A recorded input of stop_run that the model cannot produce:
+# (label, row, action, field of `inp`, value).
+INPUT_CONTROLS = (
+    ("init-cancel", 0, "Init", "cancel", True),
+    ("poll-policy", 1, "Poll", "policy", "Continue"),
+    ("poll-total", 1, "Poll", "total", 2),
+)
+CONSUMER_OK = "anydoc consumer ok"
+# The record of each seeded consumer, from tests/anydoc/consumer/main.odin.
+GROUP_OK_RECORD = "FAIL: public.csv: failure None want Denied"
+EARLY_LEAF_RECORD = "FAIL: reject case 0: 1 leaf stats"
+GOLDEN_RECORD = ('FAIL: basic.csv: markdown "| name | value |\\n| --- | --- |\\n| alpha | 42 |"'
+                 ' want "| name | value |\\n| --- | --- |\\n| `lpha | 42 |"')
+FALSE_PROPOSITION = "Anydoc.charge 10 0 11 = some 11"
 ALLOWED_PURE_IMPORTS = {"base:runtime", "core:unicode/utf8"}
 EPUB_VENDOR = "vendor/odin-epub"
 EPUB_URL = "https://github.com/tacogips/odin-epub.git"
 EPUB_PIN = "3771251e21abf2e8ad1adf0c0260ea1951fbcd30"
+
+
+def require(ok, detail):
+    if not ok:
+        raise ValueError(detail)
+
+
+# ---- judgments of one command each. `run(name, argv, env, expect)` judges the exit
+# status and gives the output; no refusal repeats that output, its log has it. ----
+
+def unit(run, label, argv, count):
+    """One whole success of exactly `count` tests."""
+    require(one_summary(run(label, argv), count), f"{label}: expected {count} tests to finish and pass")
+
+
+def proof_controls(run, prover, source, directory):
+    """Two private copies of the proof, each rejected for its own reason: a false
+    example at its own line, and a use of the renamed theorem left unresolved."""
+    original = source.read_text()
+    seeded.false_example(run, prover, directory, original, "lean-false-theorem", "AnydocFalse.lean",
+                         FALSE_PROPOSITION)
+    require(original.count("theorem charge_some ") == 1, "the proof declares charge_some once")
+    broken = original.replace("theorem charge_some ", "theorem charge_gone ")
+    seeded.rejected_proof(run, prover, directory, original, "lean-broken-proof", "AnydocBroken.lean", broken,
+                          {number for number, line in enumerate(broken.split("\n"), 1)
+                           if re.search(r"\bcharge_some\b", line) and not line.lstrip().startswith("--")},
+                          r"[Uu]nknown identifier [`'](?:Anydoc\.)?charge_some[`']")
+
+
+def negative_caught(run, name, source):
+    """Exit 1 and the mapped diagnostic at its line of the invoked file, named by
+    its whole path. A source echo is indented, so only a line that starts with
+    the path counts."""
+    line, message = NEGATIVES[name]
+    text = run("negative-" + name, ["odin", "check", source, "-file", "-vet"], expect=(1,))
+    pattern = rf"(?m)^{re.escape(str(source))}\({line}:[0-9]+\) Error: {message}[ \t]*$"
+    require(re.search(pattern, text) is not None, f"{name} failed for the wrong reason")
+
+
+def plain_record(record):
+    """One ITF record with its integers read."""
+    return {key: int_of(value) if isinstance(value, dict) else value for key, value in record.items()}
+
+
+def trace_int(value):
+    """An ITF integer: a plain one or a decimal #bigint record."""
+    if type(value) is int:
+        return value
+    require(type(value) is dict and value.keys() == {"#bigint"} and type(value["#bigint"]) is str
+            and re.fullmatch(r"-?[0-9]+", value["#bigint"]) is not None, f"not an ITF integer: {value!r}")
+    return int(value["#bigint"])
+
+
+def model_record(value, fields):
+    """One record of the model with exactly `fields`, each of its type."""
+    require(type(value) is dict and value.keys() == fields.keys(), f"not a model record: {value!r}")
+    record = {key: trace_int(value[key]) if kind is int else value[key] for key, kind in fields.items()}
+    require(all(type(record[key]) is kind for key, kind in fields.items()), f"a field of another type: {value!r}")
+    return record
+
+
+def model_row(state):
+    """(st, prev, inp, eff) of one ITF state. Other keys are ITF metadata."""
+    require(type(state) is dict and type(state.get("eff")) is str, "a state without the model variables")
+    return (model_record(state.get("st"), ST_FIELDS), model_record(state.get("prev"), ST_FIELDS),
+            model_record(state.get("inp"), INP_FIELDS), state["eff"])
+
+
+def model_step(before, kind, cancel):
+    """(state, effect) after one input: `adv` of model.qnt, written here a second time."""
+    if before["phase"] in ("Done", "Stopped", "Cancelled"):
+        return before, "None"
+    if before["phase"] == "Idle":
+        if kind != "Poll":
+            return before, "None"
+        if before["completed"] >= before["total"]:
+            return {**before, "phase": "Done"}, "Finished"
+        if cancel:
+            return {**before, "phase": "Cancelled"}, "Finished"
+        return {**before, "phase": "Busy"}, "Start_Item"
+    if kind == "Poll":
+        return before, "None"
+    result = "succeeded" if kind == "Commit_Ok" else "failed"
+    counted = {**before, "completed": before["completed"] + 1, result: before[result] + 1}
+    if kind == "Commit_Failed" and before["policy"] == "Stop":
+        return {**counted, "phase": "Stopped"}, "Finished"
+    if counted["completed"] >= counted["total"]:
+        return {**counted, "phase": "Done"}, "Finished"
+    return {**counted, "phase": "Idle"}, "Committed"
+
+
+def first_violation(data, name):
+    """Whether the ITF trace `data` is a run of the model from its init that
+    breaks the false invariant `name` for the first time in its last row."""
+    broken = FALSE_INVARIANTS[name]
+    try:
+        states = data["states"]
+        require(type(states) is list and len(states) >= 2, "no list of two or more states")
+        st, prev, inp, eff = model_row(states[0])
+        policy, total = inp["policy"], inp["total"]
+        fresh = {"phase": "Idle", "policy": policy, "total": total, "completed": 0, "succeeded": 0, "failed": 0}
+        if (policy not in ("Stop", "Continue") or not 0 <= total <= 3 or st != fresh or prev != fresh
+                or (inp["kind"], inp["cancel"], eff) != ("Init", False, "None")):
+            return False
+        for number, state in enumerate(states[1:], 2):
+            before = st
+            st, prev, inp, eff = model_row(state)
+            if (inp["kind"] not in ("Poll", "Commit_Ok", "Commit_Failed") or prev != before
+                    or (inp["policy"], inp["total"]) != (policy, total)
+                    or (st, eff) != model_step(before, inp["kind"], inp["cancel"])
+                    or broken(st) != (number == len(states))):
+                return False
+        return True
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def quint_violation(run, model, name, directory):
+    """The false invariant `name`, selected alone, is violated: exit 1, the one
+    verdict and a trace that this run wrote and that shows the violation."""
+    witness = directory / f"{name}.itf.json"
+    require(not witness.exists(), f"{name}: the trace exists before its run")
+    text = run("quint-false-" + name, ["quint", "run", model, "--backend", "rust", "--invariant", name,
+                                       "--max-steps", "12", "--max-samples", "2000", "--seed", "7",
+                                       "--verbosity=1", "--out-itf", witness], expect=(1,))
+    plain = ANSI.sub("", text)
+    lines = [line.rstrip() for line in plain.splitlines()]
+    verdicts = [line for line in lines if line.startswith("[")]
+    require(len(verdicts) == 1 and VIOLATION.fullmatch(verdicts[0]) is not None
+            and [line.strip() for line in lines if "❌" in line] in ([], [f"❌ {name}"])
+            and [line for line in lines if line.startswith("error")] in ([], ["error: Invariant violated"])
+            and REJECTED_MODEL.search(plain) is None,
+            f"{name}: not one violation report")
+    require(witness.is_file() and first_violation(json.loads(witness.read_text()), name),
+            f"{name}: the trace does not show the violation")
+
+
+def consumer_clean(run, name, argv):
+    """Exit 0, and the clean marker once as the last line, with no failure."""
+    lines = run(name, argv).rstrip("\n").split("\n")
+    require(lines[-1] == CONSUMER_OK and lines.count(CONSUMER_OK) == 1
+            and not any(line.startswith(("FAIL: ", "anydoc consumer: ")) for line in lines),
+            f"{name}: no clean completion")
+
+
+def consumer_caught(run, name, argv, record):
+    """Exit 1, the mapped failure among the records, and as the last line the one
+    total that counts exactly those records."""
+    lines = run(name, argv, expect=(1,)).rstrip("\n").split("\n")
+    failed = sum(line.startswith("FAIL: ") for line in lines)
+    require(record in lines and CONSUMER_OK not in lines and lines[-1] == f"anydoc consumer: {failed} failures"
+            and sum(line.startswith("anydoc consumer: ") for line in lines) == 1,
+            f"{name}: the mapped failure {record!r} did not end the run")
+
+
+def trace_inputs(trace):
+    """(kind, cancel, policy, total) of every row of an ITF trace."""
+    rows = [plain_record(state["inp"]) for state in json.loads(trace.read_text())["states"]]
+    return [(row["kind"], row["cancel"], row["policy"], row["total"]) for row in rows]
+
+
+def witness_traces(model, directory):
+    """The one trace of each named witness. The model declares exactly these runs,
+    the directory holds exactly their files and each file has the inputs of its
+    own witness."""
+    declared = re.findall(r"^  run (\w+) =", model.read_text(), re.M)
+    require(sorted(declared) == sorted(WITNESSES), f"model.qnt declares other runs: {sorted(declared)}")
+    emitted = sorted(path.name for path in directory.glob("*.itf.json"))
+    require(emitted == sorted(f"{name}.itf.json" for name in WITNESSES), f"not one trace per witness: {emitted}")
+    for name, (policy, total, inputs) in WITNESSES.items():
+        expected = [(kind, cancel, policy, total) for kind, cancel in (("Init", False), *inputs)]
+        require(trace_inputs(directory / f"{name}.itf.json") == expected, f"{name}: the trace has other inputs")
+    return [directory / f"{name}.itf.json" for name in WITNESSES]
+
+
+def replay_clean(run, name, binary, traces, env=None):
+    """Exit 0, the one Raven success and the runner's own record, both with the
+    work that these traces hold: one Init row each, every other row a step."""
+    text = ANSI.sub("", run(name, [binary, *traces], env=env))
+    count = len(traces)
+    steps = sum(len(json.loads(trace.read_text())["states"]) - 1 for trace in traces)
+    local = [line for line in text.split("\n") if "anydoc replay ok" in line]
+    require(replayed(text, "anydoc", count) and local == [f"anydoc replay ok: {count} traces, {steps} steps"],
+            f"{name}: not one success for {count} traces and {steps} steps")
+
+
+def replay_caught(run, name, binary, trace, step, action, kind, fields=(), env=None):
+    """Exit 1 and the one intended Raven report."""
+    text = run(name, [binary, trace], env=env, expect=(1,))
+    require(diverged(text, binary, trace, step, action, kind, fields),
+            f"{name}: not the {kind} at step {step} action {action}")
+
+
+def input_controls(run, binary, source, directory, env=None):
+    """Each single impossible input is rejected at its row; the original replays."""
+    for label, row, action, field, value in INPUT_CONTROLS:
+        doc = json.loads(source.read_text())
+        inp = doc["states"][row]["inp"]
+        old = inp[field]
+        if isinstance(old, dict):
+            value = {"#bigint": str(value)}
+        require(inp["kind"] == action and old != value, f"{label}: row {row} of {source.name} is not as expected")
+        inp[field] = value
+        changed = directory / f"{label}.itf.json"
+        changed.write_text(json.dumps(doc))
+        replay_caught(run, "replay-input-" + label, binary, changed, row, action, "ACTION_REJECTED", env=env)
+    replay_clean(run, "replay-input-original", binary, [source], env)
+
+
+def changed_expectation(run, binary, source, directory, env=None):
+    """Only the final completed count of continue_run changes, from 3 to 4."""
+    doc = json.loads(source.read_text())
+    states = doc["states"]
+    last = states[-1]["st"]["completed"]
+    require(len(states) == 7 and int_of(last) == 3, "continue_run no longer ends at completed 3 after six steps")
+    states[-1]["st"]["completed"] = {"#bigint": "4"} if isinstance(last, dict) else 4
+    changed = directory / "changed.itf.json"
+    changed.write_text(json.dumps(doc))
+    replay_caught(run, "replay-changed-expectation", binary, changed, 6, "Commit_Ok", "STATE_MISMATCH",
+                  (("st.completed", 4, 3),), env)
+
+
+class Scripted:
+    """A runner that starts nothing. `answer(argv)` gives (exit status, output);
+    a status outside `expect` is refused as `run` of main refuses it."""
+
+    def __init__(self, answer):
+        self.answer = answer
+
+    def __call__(self, name, argv, env=None, expect=(0,)):
+        code, text = self.answer([str(a) for a in argv])
+        if code not in expect:
+            raise RuntimeError(f"{name}: exit {code}")
+        return text
+
+
+def refused(action, what):
+    try:
+        action()
+    except (RuntimeError, ValueError):
+        return
+    require(False, f"control of the controls: {what} was accepted")
+
+
+def check_unit_judgments():
+    for count in (seeded.test_count(PKG), seeded.test_count(LOCAL)):
+        line = f"Finished {count} tests in 1ms. All tests were successful.\n"
+        unit(Scripted(lambda argv: (0, "\x1b[32m" + line + "\x1b[0m")), "unit", [], count)
+        for what, code, text in (
+                ("silence", 0, ""),
+                ("a smaller run", 0, line.replace(f" {count} ", f" {count - 1} ")),
+                ("a cut second count", 0, line + "Finished 9 tests"),
+                ("a failed verdict", 0, line.replace("All tests were successful.", "1 test failed.")),
+                ("an unsuccessful exit", 1, line)):
+            refused(lambda: unit(Scripted(lambda argv: (code, text)), "unit", [], count), what)
+
+
+def check_proof_judgments(directory):
+    source = directory / "Scripted.lean"
+    source.write_text("theorem charge_some : True := trivial\nexample := charge_some\n")
+    good = {"AnydocFalse.lean": "/p/AnydocFalse.lean:4:60: error: Tactic `decide` proved that the proposition\n"
+                                "  Anydoc.charge 10 0 11 = some 11\nis false\n",
+            "AnydocBroken.lean": "/p/AnydocBroken.lean:2:11: error(lean.unknownIdentifier): "
+                                 "Unknown identifier `charge_some`\n"}
+
+    def check(reports, code=1):
+        proof_controls(Scripted(lambda argv: (code, reports[Path(argv[-1]).name])), ["prove"], source, directory)
+
+    check(good)
+    original = source.read_text()
+    refused(lambda: seeded.rejected_proof(Scripted(lambda argv: (1, good["AnydocFalse.lean"])), ["prove"], directory,
+                                          original, "unchanged", "AnydocFalse.lean", original, {4},
+                                          "Tactic"), "an unchanged private copy")
+    false, broken = good["AnydocFalse.lean"], good["AnydocBroken.lean"]
+    refused(lambda: check(good, -9), "a proof run ended by a signal")
+    for what, name, report in (
+            ("a missing file", "AnydocFalse.lean", "no such file or directory: AnydocFalse.lean\n"),
+            ("another error about charge", "AnydocFalse.lean", false.replace("is false", "about charge")),
+            ("the false example elsewhere", "AnydocFalse.lean", false.replace(":4:", ":1:")),
+            ("swapped reports", "AnydocFalse.lean", broken),
+            ("swapped reports", "AnydocBroken.lean", false),
+            ("another unresolved name", "AnydocBroken.lean", broken.replace("`charge_some`", "`charge`"))):
+        refused(lambda: check({**good, name: report}), what)
+    source.write_text("theorem other : True := trivial\nexample := other\n")
+    refused(lambda: check(good), "a proof without the theorem")
+
+
+def check_consumer_judgments():
+    ok = CONSUMER_OK + "\n"
+    consumer_clean(Scripted(lambda argv: (0, ok)), "clean", [])
+    for what, code, text in (
+            ("no marker", 0, ""), ("a quoted marker", 0, "saw " + ok), ("a marker twice", 0, ok + ok),
+            ("a failure beside the marker", 0, "FAIL: x\n" + ok), ("an unsuccessful exit", 1, ok)):
+        refused(lambda: consumer_clean(Scripted(lambda argv: (code, text)), "clean", []), what)
+    for record in (GROUP_OK_RECORD, EARLY_LEAF_RECORD, GOLDEN_RECORD):
+        total = "anydoc consumer: 2 failures\n"
+        good = f"{record}\nFAIL: a secondary failure\n{total}"
+        consumer_caught(Scripted(lambda argv: (1, good)), "caught", [], record)
+        name = record.split(":")[1]
+        for what, code, text in (
+                ("an unrelated failure with the same name", 1, f"FAIL:{name}: read error\nanydoc consumer: 1 failures\n"),
+                ("a signal", -11, good), ("a missing total", 1, f"{record}\n"),
+                ("a wrong total", 1, f"{record}\n{total}"), ("mixed success", 1, ok + good),
+                ("a zero exit", 0, good)):
+            refused(lambda: consumer_caught(Scripted(lambda argv: (code, text)), "caught", [], record), what)
+
+
+def scripted_itf(policy, total, steps):
+    """An ITF trace of one Init row and `steps`: (input, phase, completed,
+    succeeded, failed, effect) of each, the counts written by hand."""
+    def number(value):
+        return {"#bigint": str(value)}
+
+    def state(phase, completed, succeeded, failed):
+        return {"phase": phase, "policy": policy, "total": number(total), "completed": number(completed),
+                "succeeded": number(succeeded), "failed": number(failed)}
+
+    def row(kind, cancel, before, after, effect):
+        return {"st": after, "prev": before, "eff": effect,
+                "inp": {"kind": kind, "cancel": cancel, "policy": policy, "total": number(total)}}
+
+    first = state("Idle", 0, 0, 0)
+    states = [row("Init", False, first, first, "None")]
+    for (kind, cancel), phase, completed, succeeded, failed, effect in steps:
+        states.append(row(kind, cancel, states[-1]["st"], state(phase, completed, succeeded, failed), effect))
+    return {"states": states}
+
+
+def check_witness_judgments(directory):
+    traces = directory / "witnesses"
+    traces.mkdir()
+    model = directory / "scripted.qnt"
+    model.write_text("".join(f"  run {name} =\n" for name in reversed(WITNESSES)))
+
+    def emit(name, policy, total, inputs):
+        doc = scripted_itf(policy, total, [(given, "Idle", 0, 0, 0, "None") for given in inputs])
+        (traces / f"{name}.itf.json").write_text(json.dumps(doc))
+
+    for name, witness in WITNESSES.items():
+        emit(name, *witness)
+    require(len(witness_traces(model, traces)) == 15, "the fifteen traces were refused")
+    policy, total, inputs = WITNESSES["terminal_absorbs_run"]
+    for what, witness in (("another witness under this name", WITNESSES["single_run"]),
+                          ("a dropped final action", (policy, total, inputs[:-1])),
+                          ("another policy", ("Continue", total, inputs)),
+                          ("another total", (policy, total + 1, inputs)),
+                          ("another order", (policy, total, (inputs[1], inputs[0], *inputs[2:])))):
+        emit("terminal_absorbs_run", *witness)
+        refused(lambda: witness_traces(model, traces), what)
+    emit("terminal_absorbs_run", policy, total, inputs)
+    taken = traces / "terminal_absorbs_run.itf.json"
+    genuine = taken.read_text()
+    other = traces / "single_run_copy.itf.json"
+    taken.rename(other)
+    refused(lambda: witness_traces(model, traces), "another name among fifteen traces")
+    other.unlink()
+    refused(lambda: witness_traces(model, traces), "a missing trace")
+    taken.write_text(genuine)
+    other.write_text(genuine)
+    refused(lambda: witness_traces(model, traces), "an extra trace")
+    other.unlink()
+    model.write_text(model.read_text() + "  run extra_run =\n")
+    refused(lambda: witness_traces(model, traces), "an undeclared witness in the list")
+
+
+def check_negative_judgments():
+    for name, (line, message) in NEGATIVES.items():
+        plain = message.replace("\\", "")
+        head = f"/a b/negative/{name}.odin({line}:6) Error: {plain} "
+        genuine = f"{head}\n\t_ = x \n\t    ^~^ \n"
+
+        def caught(code, text):
+            negative_caught(Scripted(lambda argv: (code, text)), name, f"/a b/negative/{name}.odin")
+
+        caught(1, genuine)
+        swapped = next(other for other in NEGATIVES if other != name)
+        for what, code, text in (
+                ("a source echo", 1, f"\t{head}\n"),
+                ("another string error", 1, genuine.replace(plain, "Cannot convert string to 'int'")),
+                ("swapped names", 1, genuine.replace(f"{name}.odin", f"{swapped}.odin")),
+                ("another line", 1, genuine.replace(f"({line}:", f"({line + 1}:")),
+                ("another directory", 1, genuine.replace("/a b/negative/", "/other/")),
+                ("exit 2", 2, genuine), ("a signal", -11, genuine), ("a success", 0, genuine)):
+            refused(lambda: caught(code, text), f"{name}: {what}")
+
+
+def check_violation_judgments(directory):
+    failed = ((POLL, "Busy", 0, 0, 0, "Start_Item"), (FAIL, "Stopped", 1, 0, 1, "Finished"))
+    genuine = {
+        "neverCancelled": scripted_itf("Continue", 2, [(CANCEL, "Cancelled", 0, 0, 0, "Finished")]),
+        "neverStopped": scripted_itf("Stop", 3, failed),
+        "failuresNeverCommit": scripted_itf("Continue", 3, [failed[0], (FAIL, "Idle", 1, 0, 1, "Committed")]),
+    }
+    record = "[violation] Found an issue (5ms).\n"
+    made = iter(range(1000))
+
+    def judge(name, doc, code=1, said=None, stale=False):
+        folder = directory / f"violation-{next(made)}"
+        folder.mkdir()
+        text = doc if doc is None or isinstance(doc, str) else json.dumps(doc)
+
+        def answer(argv):
+            if text is not None:
+                Path(argv[-1]).write_text(text)
+            return code, record + f"  ❌ {name}\nerror: Invariant violated\n" if said is None else said
+
+        if stale:
+            (folder / f"{name}.itf.json").write_text(text)
+        quint_violation(Scripted(answer), "model.qnt", name, folder)
+
+    for name, doc in genuine.items():
+        judge(name, doc)
+        judge(name, doc, said=record)
+    # A Stop failure also commits a failure.
+    judge("failuresNeverCommit", genuine["neverStopped"])
+    stopped = genuine["neverStopped"]
+    for what, name, doc in (
+            ("no trace", "neverStopped", None),
+            ("a malformed trace", "neverStopped", "{"),
+            ("an empty trace", "neverStopped", {"states": []}),
+            ("the trace of another invariant", "neverCancelled", stopped),
+            ("a Continue failure", "neverStopped", genuine["failuresNeverCommit"]),
+            ("a violation before the last row", "neverStopped", {"states": [*stopped["states"], stopped["states"][-1]]}),
+            ("a transition that the model lacks", "neverStopped",
+             scripted_itf("Stop", 3, [failed[0], (FAIL, "Stopped", 2, 0, 1, "Finished")])),
+            ("another input", "neverStopped", scripted_itf("Stop", 3, [failed[0], (OK, *failed[1][1:])])),
+            ("a cancel that was not asked for", "neverCancelled",
+             scripted_itf("Continue", 2, [(POLL, "Cancelled", 0, 0, 0, "Finished")]))):
+        refused(lambda: judge(name, doc), f"{name}: {what}")
+    # A Boolean cancel of either value: a Busy commit does not read it.
+    cancelled = json.loads(json.dumps(stopped))
+    cancelled["states"][-1]["inp"]["cancel"] = True
+    judge("neverStopped", cancelled)
+
+    def missing(row):
+        del row["inp"]["cancel"]
+
+    # One field of one row of a fresh copy. The rows of a scripted trace share
+    # their records, which the JSON round trip separates.
+    for what, number, change in (
+            ("no cancel", -1, missing),
+            ("a numeric cancel", -1, lambda row: row["inp"].update(cancel=0)),
+            ("a commit while Idle", 1, lambda row: row["inp"].update(kind="Commit_Ok")),
+            ("an Init that is not fresh", 0, lambda row: row["st"].update(completed={"#bigint": "1"})),
+            ("a broken prev link", -1, lambda row: row["prev"].update(phase="Idle"))):
+        changed = json.loads(json.dumps(stopped))
+        change(changed["states"][number])
+        # As text: 0 equals False as a Python value.
+        require(json.dumps(changed) != json.dumps(stopped), f"control of the controls: {what} changed nothing")
+        refused(lambda: judge("neverStopped", changed), f"neverStopped: {what}")
+    named = record + "  ❌ neverStopped\n"
+    for what, code, said in (
+            ("exit 2", 2, "no violation found\n"), ("no violation", 1, "[ok] No violation found (5ms).\n"),
+            ("mixed verdicts", 1, "[ok] No violation found (5ms).\n" + named), ("a repeated report", 1, record + named),
+            ("another invariant", 1, record + "  ❌ safe\n"), ("another error", 1, named + "error: Runtime error\n"),
+            ("a signal", -9, named), ("a success", 0, named),
+            ("a model code", 1, named + "QNT123: invalid input\n"),
+            ("a model syntax report", 1, named + "Syntax error\n")):
+        refused(lambda: judge("neverStopped", stopped, code=code, said=said), what)
+    refused(lambda: judge("neverStopped", stopped, stale=True), "a trace from an earlier run")
+
+
+def check_vector_judgments():
+    text = (PKG / "proofs/vectors.txt").read_text()
+    check_vectors(text, require)
+    lines = text.splitlines()
+    check_vectors("\n".join(reversed(lines)), require)
+    charge = "charge 10 0 11 false 0"
+    mode = "read 0o100644 501 501 1 7 7 100 1000 5000 0 Not_Private"
+    for what, changed in (
+            ("a word for a Boolean", text.replace(charge, "charge 10 0 11 typo 0")),
+            ("an extra field", text.replace(charge, charge + " 0")),
+            ("invalid digits", text.replace(charge, "charge 1_0 0 11 false 0")),
+            ("a mode above u32", text.replace(mode, mode.replace("0o100644", "0o40000100644"))),
+            ("no EPUB prices", "\n".join(line for line in lines if not line.startswith("epub_"))),
+            ("a repeated row for another", text.replace("epub_open 1572864 56623104", "epub_open 1500000 54000000"))):
+        require(changed != text, f"control of the controls: {what} changed nothing")
+        refused(lambda: check_vectors(changed, require), what)
+
+
+def check_replay_judgments(directory):
+    traces = []
+    for name, rows in (("short", 3), ("long", 5)):
+        traces.append(directory / f"{name}.itf.json")
+        traces[-1].write_text(json.dumps({"states": [{}] * rows}))
+    raven = "Replayed 2 traces (anydoc) leaks=0 bad_frees=0\n"
+    local = "anydoc replay ok: 2 traces, 6 steps\n"
+    replay_clean(Scripted(lambda argv: (0, raven + local)), "clean", "/b", traces)
+    for what, code, text in (
+            ("no Raven record", 0, local), ("no local record", 0, raven),
+            ("another trace count", 0, raven.replace(" 2 ", " 1 ") + local),
+            ("another step count", 0, raven + local.replace("6 steps", "28 steps")),
+            ("a duplicate", 0, raven + local + local), ("an unsuccessful exit", 1, raven + local)):
+        refused(lambda: replay_clean(Scripted(lambda argv: (code, text)), "clean", "/b", traces), what)
+
+    path = "/with space/stop_run.itf.json"
+    fields = (("st.phase", "Stopped", "Idle"),)
+    report = scripted_report("/b", path, 2, "Commit_Failed", "STATE_MISMATCH", fields)
+
+    def caught(code, text):
+        replay_caught(Scripted(lambda argv: (code, text)), "caught", "/b", path, 2, "Commit_Failed",
+                      "STATE_MISMATCH", fields)
+
+    caught(1, report)
+    header = report.split("\n", 1)[0]
+    for what, code, text in (
+            ("another path", 1, report.replace(path, "/with space/other.itf.json")),
+            ("swapped values", 1, report.replace("Stopped actual Idle", "Idle actual Stopped")),
+            ("a quoted field", 1, report.replace("  field ", "  detail: field ")),
+            ("another row", 1, report.replace("step 2 ", "step 1 ")),
+            ("another kind", 1, report.replace("STATE_MISMATCH", "DECODE")),
+            ("a quoted header", 1, "saw " + report),
+            ("a second report", 1, report + header + "\n"),
+            ("values of another report", 1, report.replace("  field st.phase: expected Stopped actual Idle\n", "")
+             + "  field st.phase: expected Stopped actual Idle\n"),
+            ("a memory report", 1, report + "memory error: 1 leaked allocations, 0 bad frees\n"),
+            ("a memory exit", 3, report), ("a signal", -11, report), ("a success", 0, report)):
+        refused(lambda: caught(code, text), what)
+
+
+def check_judgments(directory):
+    """Before any build: every judgment accepts its own intended result and
+    refuses each single change."""
+    check_unit_judgments()
+    check_proof_judgments(directory)
+    check_negative_judgments()
+    check_violation_judgments(directory)
+    check_vector_judgments()
+    check_consumer_judgments()
+    check_witness_judgments(directory)
+    check_replay_judgments(directory)
 
 
 def check_epub_pin(run, require):
@@ -81,7 +698,7 @@ def main():
     sys.path.insert(0, str(TESTS))
     import fixtures
 
-    def run(name, argv, env=None, expect_fail=False, cwd=None, timeout=1800):
+    def run(name, argv, env=None, expect_fail=False, cwd=None, timeout=1800, expect=None):
         log = evidence / (name + ".log")
         merged = dict(os.environ, **(env or {}))
         with log.open("x") as output:
@@ -93,24 +710,25 @@ def main():
                 code = None
         text = log.read_text(errors="replace")
         if code is None:
-            raise RuntimeError(name + " timed out (a timeout is never a passing negative control)\n" + text[-1500:])
-        ok = (code != 0) if expect_fail else (code == 0)
+            raise RuntimeError(f"{name} timed out (a timeout is never a passing negative control), log {log}")
+        if expect is None:
+            ok = (code != 0) if expect_fail else (code == 0)
+        else:
+            ok, expect_fail = code in expect, 0 not in expect
         summary["steps"].append({"name": name, "exit": code, "expected_failure": expect_fail,
                                  "log": str(log.relative_to(ROOT))})
         print(name, "exit", code, "(expected failure)" if expect_fail else "", flush=True)
         if not ok:
-            raise RuntimeError(name + " failed:\n" + text[-2500:])
+            raise RuntimeError(f"{name} failed (exit {code}), log {log}")
         return text
-
-    def require(ok, detail):
-        if not ok:
-            raise ValueError(detail)
 
     def fresh_dir(label):
         d = work / label
         d.mkdir(mode=0o700)
         os.chmod(d, 0o700)
         return d
+
+    check_judgments(fresh_dir("judgments"))
 
     # ---- the pinned EPUB reader: declared submodule, exact gitlink, matching checkout --------
     check_epub_pin(run, require)
@@ -145,7 +763,7 @@ def main():
             require(banned not in text, f"{source.name} uses {banned}")
 
     # ---- independent evaluation of the shared boundary vectors ----------------------------
-    check_vectors(PKG / "proofs/vectors.txt", require)
+    check_vectors((PKG / "proofs/vectors.txt").read_text(), require)
 
     # ---- Lean: no holes, no axioms, false theorem rejected, pristine rerun -------------------
     lean = PKG / "proofs/Anydoc.lean"
@@ -153,29 +771,24 @@ def main():
     for banned in ("sorry", "admit", "axiom", "native_decide", "partial"):
         require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
     run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
-    false_dir = fresh_dir("lean-false")
-    false_copy = false_dir / "AnydocFalse.lean"
-    false_copy.write_text(lean.read_text() + "\nexample : Anydoc.charge 10 0 11 = some 11 := by decide\n")
-    text = run("lean-false-theorem", [ROOT / ".raven/raven", "lean", "prove", false_copy], expect_fail=True)
-    require("error" in text.lower() and "charge" in text, "false theorem was not rejected by the prover")
-    false_copy.write_text(lean.read_text().replace("charge_some", "charge_gone", 1) + "\n")
-    run("lean-broken-proof", [ROOT / ".raven/raven", "lean", "prove", false_copy], expect_fail=True)
+    proof_controls(run, [ROOT / ".raven/raven", "lean", "prove"], lean, fresh_dir("lean-false"))
 
     # ---- unit tests of the pure package, both modes, bad memory fatal ------------------------
     for mode in check_modes.select(("none", "speed")):
-        run("pure-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}",
-                             "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
-                             f"-out:{work}/pure-{mode}"])
+        unit(run, "pure-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}",
+                                   "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
+                                   f"-out:{work}/pure-{mode}"], seeded.test_count(PKG))
     require(len(UNIT_CONTROLS) == 4, "four pure mutants")
-    seeded.check_controls(work, PKG, "ANYDOC_MUTANT", "anydoc", UNIT_CONTROLS)
+    seeded.check_controls(work, PKG, "ANYDOC_MUTANT", "anydoc", UNIT_CONTROLS, UNIT_AUTHENTIC, UNIT_NEAR)
     seeded.controls(seeded.launcher(evidence, ROOT, summary["steps"]), work, PKG, "ANYDOC_MUTANT", "anydoc", UNIT_CONTROLS)
 
     # ---- in-package seams of the local adapter: page writer, bounded allocator, reader codes --------
     # (@(test) procedures in _test.odin files; the production closure above forbids them.)
     for mode in check_modes.select(("none", "speed")):
-        run("local-" + mode, ["odin", "test", LOCAL, "-vet", "-vet-packages:anydoc,anydoc_local,local", f"-o:{mode}",
-                              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
-                              f"-out:{work}/local-{mode}"])
+        unit(run, "local-" + mode, ["odin", "test", LOCAL, "-vet", "-vet-packages:anydoc,anydoc_local,local",
+                                    f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                                    "-define:ODIN_TEST_THREADS=1", f"-out:{work}/local-{mode}"],
+             seeded.test_count(LOCAL))
 
     # ---- compiled consumer on real private files -----------------------------------------------
     flavors = check_modes.select((("none", ["-debug"], []), ("speed", [], []),
@@ -187,15 +800,13 @@ def main():
                                         "-vet-packages:main,anydoc,local", f"-o:{mode}", *extra, *defines,
                                         f"-out:{binary}"])
         private, public = prepare(work, label, fixtures)
-        out = run("consumer-run-" + label, [binary, private, public, TESTS])
-        require("anydoc consumer ok" in out, "consumer did not finish")
+        consumer_clean(run, "consumer-run-" + label, [binary, private, public, TESTS])
     # The same real files with the seeded permission defect must be caught by the consumer.
     mutant_bin = work / "consumer-mutant"
     run("consumer-build-group_ok", ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main,anydoc,local",
                                     check_modes.tool(), "-define:ANYDOC_MUTANT=group_ok", f"-out:{mutant_bin}"])
     private, public = prepare(work, "mutant", fixtures)
-    text = run("consumer-run-group_ok", [mutant_bin, private, public, TESTS], expect_fail=True)
-    require("public.csv" in text, "the permission defect was not caught on public.csv")
+    consumer_caught(run, "consumer-run-group_ok", [mutant_bin, private, public, TESTS], GROUP_OK_RECORD)
 
     # A stat of the first name before the batch is admitted changes neither the
     # rejection nor the empty batch; only the observer of a hook build sees it.
@@ -204,8 +815,7 @@ def main():
                                       check_modes.tool(), "-define:ANYDOC_HOOKS=true", "-define:ANYDOC_MUTANT=early_leaf",
                                       f"-out:{early_bin}"])
     private, public = prepare(work, "early-leaf", fixtures)
-    text = run("consumer-run-early_leaf", [early_bin, private, public, TESTS], expect_fail=True)
-    require("leaf stats" in text, "an early leaf stat was not caught")
+    consumer_caught(run, "consumer-run-early_leaf", [early_bin, private, public, TESTS], EARLY_LEAF_RECORD)
 
     # A changed golden byte must fail the driver.
     shadow = work / "tests-shadow"
@@ -218,15 +828,12 @@ def main():
     data[data.index(b"alpha")] ^= 0x01
     golden.write_bytes(bytes(data))
     private, public = prepare(work, "golden", fixtures)
-    text = run("consumer-run-golden-mutation", [work / f"consumer-{check_modes.last()}", private, public, shadow], expect_fail=True)
-    require("basic.csv" in text, "golden mutation failed for the wrong reason")
+    consumer_caught(run, "consumer-run-golden-mutation",
+                    [work / f"consumer-{check_modes.last()}", private, public, shadow], GOLDEN_RECORD)
 
     # ---- negative compile controls: private symbols and closed tags -----------------------------
-    cases = {"private_parser": ("rtf_convert",), "private_meta": ("fd_meta",), "bad_mode": ("Operation", "string")}
-    for name, tokens in cases.items():
-        text = run("negative-" + name, ["odin", "check", TESTS / "negative" / (name + ".odin"), "-file", "-vet"],
-                   expect_fail=True)
-        require(any(token in text for token in tokens), f"{name} failed for the wrong reason")
+    for name in NEGATIVES:
+        negative_caught(run, name, TESTS / "negative" / (name + ".odin"))
     run("negative-public-ok", ["odin", "check", TESTS / "negative/public_ok.odin", "-file", "-vet"])
 
     # ---- Quint: model check, named witnesses, coverage, counterexamples ---------------------------
@@ -235,8 +842,7 @@ def main():
     witnesses = run("quint-witnesses", ["quint", "test", model, "--backend", "rust", "--match", "_run$",
                                          "--out-itf", str(evidence / "{test}.itf.json")])
     require("passing" in witnesses and "failing" not in witnesses, "witness runs did not all pass")
-    traces = sorted(evidence.glob("*_run*.itf.json"))
-    require(len(traces) >= 15, f"expected a trace per named witness, found {len(traces)}")
+    traces = witness_traces(model, evidence)
     witness_count = len(traces)
     for seed in range(1, SEEDS + 1):
         target = evidence / f"seed-{seed}.itf.json"
@@ -245,50 +851,34 @@ def main():
                                     "--out-itf", str(target)])
         traces.append(target)
     coverage(traces, require)
-    for bad in ("neverCancelled", "neverStopped", "failuresNeverCommit"):
-        text = run("quint-false-" + bad, ["quint", "run", model, "--backend", "rust", "--invariant", bad,
-                                           "--max-steps", "12", "--max-samples", "2000", "--seed", "7"],
-                   expect_fail=True, timeout=1800)
-        low = text.lower()
-        require("violat" in low and re.search(r"QNT\d+", text) is None and "syntax" not in low,
-                f"{bad}: expected a real counterexample, got:\n{text[-800:]}")
+    # Their traces stay outside the replayed inventory.
+    violations = fresh_dir("violations")
+    for bad in FALSE_INVARIANTS:
+        quint_violation(run, model, bad, violations)
 
     # ---- replay through production advance; every control must fail on its field --------------------
     clean = work / "replay-clean"
+    env = {"RAVEN_RUN_DIR": str(work)}
     run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
-    run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
-    for mutant, field in REPLAY_CONTROLS.items():
+    replay_clean(run, "replay-clean", clean, traces, env)
+    input_controls(run, clean, evidence / "stop_run.itf.json", work, env)
+    for mutant, (witness, step, action, wanted, got) in PHASE_CONTROLS.items():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
                                          f"-define:ANYDOC_MUTANT={mutant}", f"-out:{binary}"])
-        failing = None
-        for trace in traces[:witness_count]:
-            log = evidence / f"control-{mutant}-{trace.stem}.log"
-            with log.open("x") as output:
-                result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
-                                        env=dict(os.environ, RAVEN_RUN_DIR=str(work)), timeout=1800)
-            text = log.read_text(errors="replace")
-            if result.returncode == 1 and "kind STATE_MISMATCH" in text and f"field {field}:" in text:
-                failing = trace
-                break
-        require(failing is not None, f"replay control {mutant} never failed the {field} comparison")
-        run("replay-control-" + mutant + "-clean", [clean, failing], env={"RAVEN_RUN_DIR": str(work)})
+        trace = evidence / f"{witness}.itf.json"
+        replay_caught(run, "control-" + mutant, binary, trace, step, action, "STATE_MISMATCH",
+                      (("st.phase", wanted, got),), env)
+        replay_clean(run, "replay-control-" + mutant + "-clean", clean, [trace], env)
     # A changed expectation in a real trace is rejected by the clean build.
-    changed = work / "changed.itf.json"
-    source = next(t for t in traces if t.name.startswith("continue_run"))
-    doc = json.loads(source.read_text())
-    last = doc["states"][-1]["st"]["completed"]
-    doc["states"][-1]["st"]["completed"] = (
-        {"#bigint": str(int(last["#bigint"]) + 1)} if isinstance(last, dict) else last + 1)
-    changed.write_text(json.dumps(doc))
-    text = run("replay-changed-expectation", [clean, changed], expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})
-    require("st.completed" in text, "changed expectation failed for the wrong reason")
-    run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
+    changed_expectation(run, clean, evidence / "continue_run.itf.json", work, env)
+    replay_clean(run, "replay-clean-final", clean, traces, env)
 
     # ---- pristine rerun of the proof and the unit tests after every control -----------------------------
     run("lean-final", [ROOT / ".raven/raven", "lean", "prove", lean])
-    run("pure-final", ["odin", "test", PKG, "-vet", check_modes.tool(), "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                       "-define:ODIN_TEST_THREADS=1", f"-out:{work}/pure-final"])
+    unit(run, "pure-final", ["odin", "test", PKG, "-vet", check_modes.tool(),
+                             "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
+                             f"-out:{work}/pure-final"], seeded.test_count(PKG))
     summary["coverage"] = {"witnesses": witness_count, "seeds": SEEDS, "steps_per_seed": STEPS}
     # The witnesses replay the unchanged batch state machine only. EPUB parsing, native
     # allocation, Unicode and the admission prices are held by the consumer, the in-package
@@ -330,21 +920,36 @@ def coverage(traces, require):
     require(cancelled_at == {True, False}, "cancellation was not witnessed both before and after progress")
 
 
-def check_vectors(path, require):
-    """Python evaluation of the vector file with its own bit logic, never the Odin code."""
-    count = 0
-    for raw in path.read_text().splitlines():
+def vector_number(text, bits, signed=False):
+    """A decimal, or `0o` octal, number that fits its width. Anything else raises."""
+    pattern = r"-?(?:0|[1-9][0-9]*)" if signed else r"0o[0-7]+|0|[1-9][0-9]*"
+    require(re.fullmatch(pattern, text) is not None, "vector number " + text)
+    value = int(text, 0)
+    low, high = (-(1 << bits - 1), 1 << bits - 1) if signed else (0, 1 << bits)
+    require(low <= value < high, "vector number out of range " + text)
+    return value
+
+
+def check_vectors(text, require):
+    """Python evaluation of the vector file with its own bit logic, never the Odin
+    code. The rows are exactly the listed inputs, in any order."""
+    inputs = []
+    for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         f = line.split()
+        require(VECTOR_FIELDS.get(f[0]) == len(f), "vector fields " + line)
         if f[0] == "charge":
-            cap, used, n = int(f[1]), int(f[2]), int(f[3])
+            cap, used, n, after = (vector_number(f[at], 64) for at in (1, 2, 3, 5))
+            require(f[4] in ("true", "false"), "vector Boolean " + line)
             ok = used <= cap and n <= cap - used
-            require(ok == (f[4] == "true") and (used + n if ok else used) == int(f[5]), "vector " + line)
+            require(ok == (f[4] == "true") and (used + n if ok else used) == after, "vector " + line)
+            inputs.append(" ".join(f[:4]))
         elif f[0] == "read":
-            mode, uid, euid, links, dev, ddev = (int(f[1], 0), int(f[2]), int(f[3]), int(f[4]), int(f[5]), int(f[6]))
-            size, item_cap, batch_cap, used = int(f[7]), int(f[8]), int(f[9]), int(f[10])
+            mode, uid, euid = (vector_number(f[at], 32) for at in (1, 2, 3))
+            links, dev, ddev, item_cap, batch_cap, used = (vector_number(f[at], 64) for at in (4, 5, 6, 8, 9, 10))
+            size = vector_number(f[7], 64, signed=True)
             kind = mode & 0o170000
             if kind != 0o100000: verdict = "Not_Regular"
             elif uid != euid: verdict = "Wrong_Owner"
@@ -356,16 +961,16 @@ def check_vectors(path, require):
             elif used > batch_cap or size > batch_cap - used: verdict = "Batch_Input"
             else: verdict = "Ok"
             require(verdict == f[11], "vector " + line + " -> " + verdict)
+            inputs.append(" ".join(f[:11]))
         elif f[0] == "epub_open":
-            size = int(f[1])
-            require(4 * size + min(48 * 2**20, 32 * size) == int(f[2]), "vector " + line)
-        elif f[0] == "epub_import":
-            size, occ = int(f[1]), int(f[2])
-            require(min(128 * 2**20, 32 * size + 4096 * occ) == int(f[3]), "vector " + line)
+            size, price = vector_number(f[1], 64), vector_number(f[2], 64)
+            require(4 * size + min(48 * 2**20, 32 * size) == price, "vector " + line)
+            inputs.append(" ".join(f[:2]))
         else:
-            require(False, "unknown vector " + line)
-        count += 1
-    require(count >= 30, "too few vectors")
+            size, occ, price = (vector_number(f[at], 64) for at in (1, 2, 3))
+            require(min(128 * 2**20, 32 * size + 4096 * occ) == price, "vector " + line)
+            inputs.append(" ".join(f[:3]))
+    require(sorted(inputs) == sorted(VECTOR_INPUTS), "the vector rows are not the listed inputs")
 
 
 if __name__ == "__main__":

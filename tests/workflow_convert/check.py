@@ -27,7 +27,7 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 from workflow_fixture import DEPS, MEMORY, ROOT, Fixture, check_calls  # noqa: E402
 from workflow_process import ANY, Checkout, failures_of, memory_fault, source_line  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1] / "web_editor"))
-from judgments import one_summary  # noqa: E402
+from judgments import failed_row, one_summary  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR") or not os.environ.get("TMPDIR"):
     sys.exit("run through mise run verify:workflow-convert")
@@ -224,6 +224,14 @@ def assertion_broke(name, test, text):
     return False
 
 
+def caught(name, test, out):
+    """The one selected test failed, in its own row, on a mapped assertion."""
+    require(one_summary(out, 1, failed=True) and failed_row(out, f"workflowconvert.{test}"),
+            f"mutant {name} did not fail {test}")
+    require(assertion_broke(name, test, out) and not memory_fault(out),
+            f"mutant {name} failed {test} somewhere else")
+
+
 def mutant(case, launch, root):
     """Each mutant edits a private copy, so the checkout source never changes."""
     name, file, clean, broken, test = case
@@ -240,9 +248,7 @@ def mutant(case, launch, root):
                              f"-out:{binary}"])
     qualified = f"workflowconvert.{test}"
     out = launch(f"mutant-{name}", [binary, f"-tests:{qualified}"], expect=(1,))
-    require(one_summary(out, 1, failed=True) and qualified in out, f"mutant {name} did not fail {test}")
-    require(assertion_broke(name, test, out) and not memory_fault(out),
-            f"mutant {name} failed {test} somewhere else")
+    caught(name, test, out)
 
 
 def mutants(launch=run, root=RUN):
@@ -265,8 +271,12 @@ class Recorder:
     correct mutants would, except for the one fault it is given, or for `other`:
     (mutant, statement or None, message), the one record that mutant prints."""
 
-    def __init__(self, fault=None, other=None):
+    def __init__(self, fault=None, other=None, rows=None, quoted=False):
         self.fault, self.other, self.commands, self.started, self.ended = fault, other, [], 0, 0
+        # With `rows`, the failure rows, after a diagnostic that names the test.
+        self.rows = rows
+        # With `quoted`, that diagnostic continues with a line shaped as the row.
+        self.quoted = quoted
         self.lock = threading.Lock()
 
     def __call__(self, label, cmd, expect=(0,)):
@@ -310,7 +320,13 @@ class Recorder:
             record += f"[ERROR] --- [runner.odin:1:x()] Memory failure in `{name}` with 1 leak and 0 bad frees.\n"
         count = 2 if self.fault == "count" else 1
         summary = f"Finished {count} test{'s' if count > 1 else ''} in 1ms. The test failed.\n"
-        return 1, f"{record}{echo}{summary} - {name}\n"
+        if self.rows is None:
+            return 1, f"{record}{echo}{summary} - {name}\n"
+        note = f"[INFO ] --- selected {name}\n"
+        if self.quoted:
+            note += f" - {name}\n"
+        rows = "".join(f" - {row.format(name=name)}    \t\n" for row in self.rows)
+        return 1, f"{note}{record}{echo}{summary}{rows}"
 
 
 def check_import():
@@ -352,6 +368,7 @@ def check_controls():
             f"not one selected test for each mutant: {runs}")
     require(good.started == good.ended == 10, "a worker was not joined")
     check_other_records()
+    check_failed_rows()
     # A clean run exits 0 and holds one count; a second count is refused.
     unit(Recorder(), RUN / "controls" / "unit")
     try:
@@ -392,6 +409,25 @@ def check_other_records():
             require(bad.started == bad.ended and bad.started > 0, f"a worker was not joined after {other}")
         else:
             require(False, f"mutant {other[0]} got credit for {other[2]!r}")
+
+
+def check_failed_rows():
+    """Exactly one failure row names the test; the name in a diagnostic is none."""
+    for case in MUTANTS:
+        name, test = case[0], case[4]
+        command = [str(RUN / f"test-{name}"), f"-tests:workflowconvert.{test}"]
+        for what, rows, quoted, accepted in (
+                ("its row", ("{name}",), False, True), ("another row", ("workflowconvert.other",), False, False),
+                ("no row", (), False, False), ("two rows", ("{name}", "{name}"), False, False),
+                ("its name only inside a diagnostic", (), True, False)):
+            code, out = Recorder(rows=rows, quoted=quoted).answer(command)
+            require(code == 1, f"mutant {name} with {what} did not fail")
+            try:
+                caught(name, test, out)
+            except SystemExit:
+                require(not accepted, f"mutant {name} with {what} was refused")
+            else:
+                require(accepted, f"mutant {name} got credit with {what}")
 
 
 # -- processes ---------------------------------------------------------------

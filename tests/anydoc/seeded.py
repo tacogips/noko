@@ -2,11 +2,12 @@
 
 Each mutant is built once as a test binary, with fatal bad memory, and the build
 must succeed. The mapped test is then selected at run time. A control counts only
-when exactly that one test finished and the one expectation mapped to the mutant
-failed: its error line names the test source line and carries the compared values.
-A compiler error, a timeout, a trap, a memory report, another test or another
-expectation is refused. `check_controls` proves this against a runner that only
-records commands.
+when exactly that one test finished, its one failure row names it and the one
+expectation mapped to the mutant failed: an error record whose own source field
+names the test source line and whose whole message carries the compared values.
+A compiler error, a timeout, a trap, a memory report, another test, another
+expectation or a second count is refused. `check_controls` proves this against a
+runner that only records commands.
 """
 import re
 import subprocess
@@ -17,11 +18,20 @@ from pathlib import Path
 from typing import NamedTuple
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from workflow_process import RECORD  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1] / "web_editor"))
+from judgments import failed_row, one_summary  # noqa: E402
 
 WORKERS = 2
 LIMIT = 1800
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
-_NOT_AN_EXPECTATION = re.compile(r"Memory failure|Signal caught|Test timed out|returned without")
+_NOT_AN_EXPECTATION = re.compile(
+    r"Memory failure|Signal caught|Test timed out|returned without|(?m:^Test #[0-9]+ \S+ trapped,)")
+# An error record up to its message. The source field is the first one that names
+# an Odin file, so a location quoted in the message of another record is no source.
+_SOURCE = re.compile(r"\[ERROR\] --- (?:\[(?![^\]\n]*\.odin:)[^\]\n]*\] )*"
+                     r"\[([A-Za-z0-9_]+\.odin):([0-9]+)(?::([^\]\n]*))?\] ")
 
 
 class Expect(NamedTuple):
@@ -29,7 +39,7 @@ class Expect(NamedTuple):
     test: str           # the test selected at run time
     after: str | None   # a source line of that test that precedes `line`, when `line` repeats
     line: str           # the expectation, as written without indentation
-    message: str        # pattern at the start of its error message
+    message: str        # pattern of its whole error message
     sample: str         # one message it matches, for `check_controls`
 
 
@@ -39,6 +49,12 @@ class Place(NamedTuple):
     line: int
     message: str
     sample: str
+
+
+def test_count(package):
+    """The tests that the test files of `package` declare."""
+    return sum(len(re.findall(r"^@\(test\)", path.read_text(), re.M))
+               for path in Path(package).glob("*_test.odin"))
 
 
 def resolve(package, prefix, expect):
@@ -83,6 +99,25 @@ def launcher(evidence, cwd, steps=None):
     return launch
 
 
+def expectation_failed(plain, place):
+    """Whether one error record of `plain`, which holds no ANSI color, comes from
+    the source line of `place` and its whole message matches."""
+    procedure = place.test.rsplit(".", 1)[1] + "()"
+    records = RECORD.split(plain)
+    for record, following in zip(records, [*records[1:], ""]):
+        at = _SOURCE.match(record)
+        if not (at and (at[1], int(at[2])) == (place.file, place.line) and at[3] in (None, procedure)):
+            continue
+        said = record[at.end():]
+        # The runner ends a record with one newline and writes one blank line
+        # before the summary. Any other whitespace belongs to the message.
+        if following.startswith("Finished "):
+            said = said.removesuffix("\n")
+        if re.fullmatch(place.message, said.removesuffix("\n"), re.S):
+            return True
+    return False
+
+
 def judge(label, place, code, text):
     """Raises unless `text` is the intended failure of the one test of `place`."""
     plain = _ANSI.sub("", text)
@@ -95,16 +130,13 @@ def judge(label, place, code, text):
         refuse("timed out")
     if code != 1:
         refuse("the test run did not fail")
-    if re.findall(r"Finished (\d+) tests? in", plain) != ["1"]:
-        refuse("did not finish exactly one test")
-    failed = re.findall(r"^ - (\S+)[ \t]*(.*)$", plain, re.M)
-    if "The test failed." not in plain or [name for name, _ in failed] != [test]:
+    if not one_summary(plain, 1, failed=True):
+        refuse("did not finish exactly one failed test")
+    if not failed_row(plain, test):
         refuse(f"the failure is not {test}")
     if _NOT_AN_EXPECTATION.search(plain):
-        refuse("a memory report, a signal or a timeout")
-    proc = re.escape(test.rsplit(".", 1)[1])
-    at = rf"\[{re.escape(place.file)}:{place.line}(?::{proc}\(\))?\]"
-    if not re.search(rf"^\[ERROR\].*{at} (?:{place.message})", plain, re.M):
+        refuse("a memory report, a signal, a trap or a timeout")
+    if not expectation_failed(plain, place):
         refuse(f"the expectation at {place.file}:{place.line} did not fail as mapped")
 
 
@@ -138,18 +170,46 @@ def controls(launch, work, package, define, prefix, table):
         raise RuntimeError("\n".join(failures))
 
 
-def diagnostic(place, line=None):
+# ---- private false copies of a Lean proof. `run(name, argv, expect=...)` judges
+# the exit status and gives the output; no refusal repeats that output. ----
+
+def rejected_proof(run, prover, directory, original, name, copy, text, lines, message):
+    """`text`, a changed copy of `original`, is rejected with `message` as an
+    error at one of its `lines`, by the ordinary exit of the prover."""
+    if text == original:
+        raise ValueError(f"{name}: the private copy is unchanged")
+    path = directory / copy
+    path.write_text(text)
+    out = run(name, [*prover, path], expect=(1,))
+    found = re.finditer(rf"(?m)^(?:.*/)?{re.escape(copy)}:([0-9]+):[0-9]+: error(?:\([^)\n]*\))?: {message}", out)
+    if not any(int(at[1]) in lines for at in found):
+        raise ValueError(f"{name}: rejected for another reason")
+
+
+def false_example(run, prover, directory, original, name, copy, proposition):
+    """A private copy that ends in a `decide` of the false `proposition`, which
+    the prover refutes at that line."""
+    example = f"example : {proposition} := by decide"
+    false = original + "\n" + example + "\n"
+    rejected_proof(run, prover, directory, original, name, copy, false,
+                   {number for number, line in enumerate(false.split("\n"), 1) if line == example},
+                   rf"Tactic `decide` proved that the proposition\n  {re.escape(proposition)}\nis false$")
+
+
+def diagnostic(place, line=None, message=None):
     proc = place.test.rsplit(".", 1)[1]
-    return f"[ERROR] --- [{place.file}:{line or place.line}:{proc}()] {place.sample}\n"
+    said = place.sample if message is None else message
+    return f"[ERROR] --- [{place.file}:{line or place.line}:{proc}()] {said}\n"
 
 
 class Recorder:
     """A launcher that compiles nothing. It answers as the correct mutant of
     `places` would, except for the one fault it is given. `borrow` names another
-    mutant whose diagnostic is answered instead."""
+    mutant whose diagnostic is answered instead, and `said` is another message of
+    the mapped expectation."""
 
-    def __init__(self, places, fault=None, borrow=None):
-        self.places, self.fault, self.borrow = places, fault, borrow
+    def __init__(self, places, fault=None, borrow=None, said=None):
+        self.places, self.fault, self.borrow, self.said = places, fault, borrow, said
         self.commands, self.active, self.peak = [], 0, 0
         self.lock = threading.Lock()
 
@@ -173,7 +233,7 @@ class Recorder:
         mutant = Path(argv[0]).name.removeprefix("mutant-")
         place = self.places[mutant]
         test = argv[1].removeprefix("-tests:")
-        where = diagnostic(self.places[self.borrow or mutant])
+        where = diagnostic(self.places[self.borrow or mutant], message=self.said)
         if self.fault == "timeout":
             return None, ""
         if self.fault == "unfinished":
@@ -192,10 +252,29 @@ class Recorder:
             where = diagnostic(place, place.line + 1)
         if self.fault == "outside":
             where = "note: " + where.removeprefix("[ERROR] --- ") + diagnostic(place, place.line + 1)
+        if self.fault == "nested":
+            # The mapped location and message, quoted by an error of another file.
+            where = "[ERROR] --- [other.odin:9:setup()] " + where.removeprefix("[ERROR] --- ")
+        if self.fault == "trap":
+            # The runner's trap report beside a complete mapped failure.
+            where = f"Test #0 {test} trapped, which ends the test run.\n{where}"
+        if self.fault == "embedded":
+            where += "[INFO ] --- saw Finished 9 tests\n"
         count = 2 if self.fault == "two" else 1
         plural = "s" if count > 1 else ""
-        finished = "" if self.fault == "missing" else f"Finished {count} test{plural} in 1ms. The test failed.\n"
-        return 1, f"{where}{finished} - {test}\t{reason}\n"
+        verdict = "The test was successful." if self.fault == "verdict" else "The test failed."
+        # The blank line is the runner's, between its records and the summary.
+        finished = "" if self.fault == "missing" else f"\nFinished {count} test{plural} in 1ms. {verdict}\n"
+        out = f"{where}{finished} - {test}\t{reason}\n"
+        if self.fault == "second":
+            out += "Finished 9 tests in 1ms. All tests were successful.\n"
+        if self.fault == "cut":
+            out += "Finished 9 tests"
+        if self.fault == "dressed":
+            # Colors, a timestamp and other diagnostics around one genuine failure.
+            out = "[INFO ] --- starting\n" + out.replace(
+                "[ERROR] --- ", "\x1b[31m[ERROR]\x1b[0m --- [2000-01-01 00:00:00] ")
+        return 0 if self.fault == "exit" else 1, out
 
 
 def require(ok, detail):
@@ -203,12 +282,16 @@ def require(ok, detail):
         raise ValueError("seeded runner: " + detail)
 
 
-FAULTS = ("compile", "timeout", "unfinished", "other", "memory", "assertion", "wrong", "outside", "two", "missing")
+FAULTS = ("compile", "timeout", "unfinished", "other", "memory", "assertion", "wrong", "outside", "two", "missing",
+          "nested", "trap", "embedded", "verdict", "second", "cut", "exit")
 
 
-def check_controls(work, package, define, prefix, table):
+def check_controls(work, package, define, prefix, table, authentic=None, near=None):
     """Before any build: what is built and selected, and which results are refused.
-    Every refusal is tried one mutant at a time."""
+    Every refusal is tried one mutant at a time. `authentic` maps a mutant to
+    further messages that its expectation really prints, and `near` to wrong
+    messages that begin like a right one."""
+    authentic, near = authentic or {}, near or {}
     places = {mutant: resolve(package, prefix, expect) for mutant, expect in table.items()}
     good = Recorder(places)
     controls(good, work, package, define, prefix, table)
@@ -229,9 +312,24 @@ def check_controls(work, package, define, prefix, table):
             return
         require(False, f"{mutant}: {what} was accepted")
 
+    def accepted(mutant, recorder, what):
+        try:
+            control(recorder, work, package, define, mutant, places[mutant])
+        except RuntimeError as error:
+            require(False, f"{mutant}: {what} was refused: {error}")
+
     for mutant, place in places.items():
         for fault in FAULTS:
             refused(mutant, Recorder(places, fault), f"a {fault} result")
+        accepted(mutant, Recorder(places, "dressed"), "a colored failure among diagnostics")
+        said = place.sample
+        for message in (said, *authentic.get(mutant, ())):
+            # The same record twice, as when several cases of one test fail.
+            repeated = message + "\n" + diagnostic(place, message=message).rstrip("\n")
+            accepted(mutant, Recorder(places, said=message), f"the genuine {message!r}")
+            accepted(mutant, Recorder(places, said=repeated), f"a repeated {message!r}")
+        for message in (said + "Extra", said + "Other", said[:-1], *near.get(mutant, ())):
+            refused(mutant, Recorder(places, said=message), f"the message {message!r}")
         # The failure another mutant of the same test causes proves nothing here.
         for other, theirs in places.items():
             if other != mutant and theirs.test == place.test:

@@ -6,8 +6,8 @@ WORK_DIR holds `replay` (clean build) and the ITF traces written by
 `quint test`. This script builds one test binary without a seed and one for
 each test mutant, and selects tests from them at run time. A control counts
 only when its build succeeds and the failure is the intended one: replay
-mutants 1 and 2 are rejected by one named witness at the intended step and
-accept every other one, test mutants 3, 4 and 5 fail one named test while a
+mutants 1 and 2 are rejected by one named witness, with one Raven report at the
+intended step and fields, and accept every other one with one success record, test mutants 3, 4 and 5 fail one named test while a
 second named test still passes. The clean suite of the task cannot stand in for
 the unseeded binary: it is built with other mode flags.
 
@@ -16,14 +16,19 @@ commands, to check what is built and selected and which results are refused.
 
 A test mutant earns credit only when its one selected test fails in the row
 that names it, on one of the assertions in ASSERTIONS, with no trap and no
-memory report. A rejection names the log of the run; it never repeats output,
-which can hold bytes of a document.
+memory report. A rejection names the status and the log of the run; it never
+repeats output, which can hold bytes of a document. The log holds the combined
+bytes as the process wrote them; only a decoded copy is judged. A timeout never
+passes, whatever the output holds.
 """
+import contextlib
 import hashlib
+import io
 import json
 import re
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -32,9 +37,11 @@ PACKAGE = HERE.parent
 sys.path.insert(0, str(HERE.parents[2] / "scripts"))
 import check_modes  # noqa: E402
 sys.path.append(str(HERE.parents[2] / "tests"))
-from workflow_process import failures_of, memory_fault, source_line  # noqa: E402
+from workflow_process import (  # noqa: E402
+    ANY, ScriptedChild, failures_of, memory_fault, run_logged, source_line)
 sys.path.append(str(HERE.parents[2] / "tests" / "web_editor"))
-from judgments import ANSI, one_summary  # noqa: E402
+from judgments import (  # noqa: E402
+    diverged, failed_row, one_summary, replayed, scripted_report)
 
 TIMEOUT = 1800
 WORKERS = 2
@@ -42,8 +49,13 @@ WITNESSES = [
     "one_file_run", "three_parts_run", "part_failure_run", "short_batch_run", "collision_run",
     "residue_run", "late_report_run", "unconfirmed_run", "too_many_run",
 ]
-# mutant -> (witness it must reject, action at the first divergence)
-REPLAY = {1: ("short_batch_run", "Seal"), 2: ("collision_run", "Commit")}
+# mutant -> (witness it must reject, row and action of the first divergence, the
+# (field, expected, actual) that publish.qnt derives there)
+REPLAY = {
+    1: ("short_batch_run", 3, "Seal", (("phase", "Failed", "Sealed"), ("err", "Short_Batch", "None"))),
+    2: ("collision_run", 4, "Commit", (("phase", "Failed", "Committed"), ("err", "Collision", "None"))),
+}
+DRIVER = "pdfwrite-publish"
 # mutant -> (test it must fail, test that must still pass)
 TESTS = {
     3: ("test_removed_page_is_not_reachable", "test_merge_order"),
@@ -72,14 +84,19 @@ ASSERTIONS = {
 CLEAN = sorted({name for pair in TESTS.values() for name in pair})
 
 
-def execute(command):
-    """Runs one command and keeps its whole output in a log beside its binary.
-    A wrong key prints bytes that are no text."""
+def execute(command, popen=subprocess.Popen):
+    """Runs one command with both streams in one log of its own beside its
+    binary. Gives (exit status, the output decoded from a copy of those bytes); a
+    wrong key prints bytes that are no text. A command that timed out or gave no
+    status raises with its status and log, after it is reaped."""
     command = [str(c) for c in command]
-    result = subprocess.run(command, text=True, errors="replace", capture_output=True, timeout=TIMEOUT)
-    out = result.stdout + result.stderr
-    log_path(command).write_text(out)
-    return result.returncode, out
+    log = log_path(command)
+    done = run_logged(log.name, command, log, expect=ANY, timeout=TIMEOUT, popen=popen, quiet=True)
+    if done.interrupt is not None:
+        raise done.interrupt
+    if done.timed_out or done.returncode is None:
+        raise RuntimeError(f"{done.status}; see {log}")
+    return done.returncode, done.text
 
 
 def log_path(command):
@@ -91,9 +108,9 @@ def log_path(command):
 
 
 def build(run, what, command):
-    code, out = run(command)
+    code, _ = run(command)
     if code != 0:
-        raise RuntimeError(f"{what} does not build (exit {code})\n{out}")
+        raise RuntimeError(f"{what} does not build (exit {code}); see {log_path([str(c) for c in command])}")
 
 
 def build_tests(run, work, number):
@@ -137,13 +154,19 @@ def selected(run, binary, names, seed=None):
     fails = seed is not None
     ok = one_summary(out, len(names), failed=fails) and not memory_fault(out) and "trapped" not in out
     if fails:
-        rows = re.findall(r"(?m)^ - (\S+)", ANSI.sub("", out))
-        ok = ok and code == 1 and rows == full and broke(seed, names[0], out)
+        ok = ok and code == 1 and failed_row(out, full[0]) and broke(seed, names[0], out)
     else:
         ok = ok and code == 0
     if not ok:
         raise RuntimeError(f"{binary.name}: {names} must {'fail' if fails else 'pass'} (exit {code}); "
                            f"see {log_path(command)}")
+
+
+def accepts(run, command):
+    """Runs one replay of one trace. It passes only with exit 0 and the one
+    success record of the driver."""
+    code, out = run(command)
+    return code, code == 0 and replayed(out, DRIVER, 1)
 
 
 def clean_control(run, work):
@@ -152,18 +175,22 @@ def clean_control(run, work):
 
 
 def replay_control(run, work, traces, number):
-    target, action = REPLAY[number]
+    target, step, action, fields = REPLAY[number]
     binary = work / f"replay-mutant-{number}"
     build(run, f"mutant {number}", [
         "odin", "build", PACKAGE / "replay", *check_modes.plain(), "-vet", "-vet-packages:main,pdfwrite",
         f"-define:PDF_WRITE_MUTANT={number}", f"-out:{binary}"])
     for name, path in traces.items():
-        code, out = run([binary, path])
+        command = [str(binary), str(path)]
         if name == target:
-            if code != 1 or f"action {action} kind STATE_MISMATCH" not in out:
-                raise RuntimeError(f"mutant {number} must diverge at {action} of {name} (exit {code})\n{out}")
-        elif code != 0:
-            raise RuntimeError(f"mutant {number} must still pass {name} (exit {code})\n{out}")
+            code, out = run(command)
+            if code != 1 or not diverged(out, command[0], command[1], step, action, "STATE_MISMATCH", fields):
+                raise RuntimeError(f"mutant {number} must diverge at step {step} {action} of {name} "
+                                   f"(exit {code}); see {log_path(command)}")
+        else:
+            code, passed = accepts(run, command)
+            if not passed:
+                raise RuntimeError(f"mutant {number} must still pass {name} (exit {code}); see {log_path(command)}")
     return f"mutant {number} rejected on {target} at {action}"
 
 
@@ -194,7 +221,9 @@ class Recorder:
     """A runner that compiles nothing. It records each command and answers as
     correct binaries would, except for the one fault it is given. `where` limits
     a fault of the summary to the clean run, the failing run or the passing
-    companion. `pick` chooses the mapped assertion that a seed prints."""
+    companion. `pick` chooses the mapped assertion that a seed prints. A fault
+    of REPORT_FAULTS changes the report of a targeted replay, one of
+    SUCCESS_FAULTS every success record of a replay."""
 
     def __init__(self, traces, fault=None, where=None, pick=0):
         self.traces, self.fault, self.where, self.pick, self.commands = traces, fault, where, pick, []
@@ -205,11 +234,8 @@ class Recorder:
         if command[0] == "odin":
             return 0, ""
         name = Path(command[0]).name
-        if name.startswith("replay-mutant-"):
-            target, action = REPLAY[int(name.rsplit("-", 1)[1])]
-            if command[1] == str(self.traces[target]):
-                return 1, f"action {action} kind STATE_MISMATCH\n"
-            return 0, ""
+        if name.startswith("replay"):
+            return self.replay(command, name)
         number = int(name.rsplit("-", 1)[1])
         tests = [part.removeprefix("pdfwrite.") for part in command[1].removeprefix("-tests:").split(",")]
         fails = number in TESTS and tests == [TESTS[number][0]]
@@ -238,6 +264,38 @@ class Recorder:
             # A second count cut short, after everything that a clean run prints.
             text += "Finished 9 tests"
         return code, text
+
+    def replay(self, command, name):
+        if name.startswith("replay-mutant-"):
+            target, step, action, fields = REPLAY[int(name.rsplit("-", 1)[1])]
+            if command[1] == str(self.traces[target]):
+                runner, path, kind, code = command[0], command[1], "STATE_MISMATCH", 1
+                if self.fault == "r-path":
+                    path += ".old"
+                if self.fault == "r-step":
+                    step -= 1
+                if self.fault == "r-field":
+                    fields = fields[:1]
+                if self.fault == "r-kind":
+                    kind = "ACTION_REJECTED"
+                if self.fault == "r-exit":
+                    code = -9
+                out = scripted_report(runner, path, step, action, kind, fields)
+                if self.fault == "r-quoted":
+                    out = "[INFO ] --- saw " + out
+                return code, out
+        code, out = 0, f"Replayed 1 traces ({DRIVER}) leaks=0 bad_frees=0\n"
+        if self.fault == "s-empty":
+            out = ""
+        if self.fault == "s-driver":
+            out = out.replace(DRIVER, "anydoc")
+        if self.fault == "s-count":
+            out = out.replace(" 1 traces", " 2 traces")
+        if self.fault == "s-second":
+            out += out
+        if self.fault == "s-exit":
+            code = 1
+        return code, out
 
     def records(self, seed, test):
         """The error records of one failed test."""
@@ -274,28 +332,213 @@ SAMPLES = {
 }
 
 
+REPORT_FAULTS = ("r-path", "r-step", "r-field", "r-kind", "r-exit", "r-quoted")
+SUCCESS_FAULTS = ("s-empty", "s-driver", "s-count", "s-second", "s-exit")
+
+
 def require(cond, what):
     if not cond:
         sys.exit(f"mutant control of the controls: {what}")
 
 
+def clean_replay(run, work, traces):
+    """The unseeded replay accepts every witness."""
+    for name, path in traces.items():
+        command = [str(work / "replay"), str(path)]
+        code, passed = accepts(run, command)
+        if not passed:
+            raise RuntimeError(f"the clean replay must accept {name} (exit {code}); see {log_path(command)}")
+
+
+def check_execute(work):
+    """One launch keeps its bytes and its status apart: a normal, a failed and a
+    timed-out child that writes no UTF-8, CRLF and a cut line. Nothing runs."""
+    said, late = b"Finished 1 test in 1ms. The test was successful.\r\n\xff\xfe par", b"tial"
+    text = "Finished 1 test in 1ms. The test was successful.\r\n\ufffd\ufffd partial"
+    evidence = Path(tempfile.mkdtemp(prefix="evidence.", dir=work))
+    logs = []
+    for name, waits, status in (("normal", (0,), "exit 0"), ("nonzero", (3,), "exit 3"),
+                                ("timeout", (None, 0), f"exit 0, timeout after {TIMEOUT} s")):
+        command = [str(evidence / name), "-tests:pdfwrite.x"]
+        child = ScriptedChild(said, waits, late)
+        log = log_path(command)
+        logs.append(log)
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                result, error = execute(command, popen=child), None
+            except RuntimeError as caught:
+                result, error = None, str(caught)
+        if name == "timeout":
+            require(result is None and child.kills == 1 and error == f"{status}; see {log}",
+                    f"a timeout after a valid line was judged: {result} {error}")
+        else:
+            require(result == (waits[0], text) and child.kills == 0, f"a {name} launch gave {result} {error}")
+        head = ("$ " + " ".join(command) + "\n").encode()
+        require(log.read_bytes() == head + said + late + f"\n[{status}]\n".encode(), f"the {name} log differs")
+    require(len(set(logs)) == 3, "launches share a log")
+
+
+def check_errors(work):
+    """A refused build or replay names its status and log and repeats no output."""
+    def noisy(command):
+        return 2, "DOCUMENT-BYTES"
+
+    traces = {name: work / f"{name}.itf.json" for name in WITNESSES}
+    for what, job, log in (
+            ("a build", lambda: build(noisy, "mutant", ["odin", "build", *check_modes.plain(), f"-out:{work}/x"]),
+             f"{work}/x.build.log"),
+            ("a seeded replay", lambda: replay_control(
+                lambda command: (0, "") if command[0] == "odin" else noisy(command), work, traces, 1),
+             str(work / "replay-mutant-1.")),
+            ("a clean replay", lambda: clean_replay(noisy, work, traces), str(work / "replay."))):
+        try:
+            job()
+        except RuntimeError as error:
+            said = str(error)
+            require("exit 2" in said and log in said and "DOCUMENT-BYTES" not in said, f"{what} reported {said}")
+        else:
+            require(False, f"{what} with exit 2 was accepted")
+
+
+def chosen_names(command):
+    """The test names of a launch that has exactly one nonempty selector beside
+    its binary, else None."""
+    if len(command) != 2 or not command[1].startswith("-tests:"):
+        return None
+    names = command[1].removeprefix("-tests:").split(",")
+    return names if all(names) else None
+
+
+def clean_selection(commands):
+    """Whether the unseeded binary ran once, and then exactly every test that any
+    seeded binary runs, each once. CLEAN is not consulted."""
+    chosen = [chosen_names(c) for c in commands if Path(c[0]).name == "test-0"]
+    wanted = sorted({f"pdfwrite.{name}" for pair in TESTS.values() for name in pair})
+    return len(chosen) == 1 and chosen[0] is not None and sorted(chosen[0]) == wanted
+
+
+def seeded_selection(commands, number):
+    """Whether the binary of this seed ran twice, each time with one selector
+    and no other argument, for one test of its pair."""
+    chosen = sorted(c[1:] for c in commands if Path(c[0]).name == f"test-{number}")
+    return chosen == sorted([f"-tests:pdfwrite.{name}"] for name in TESTS[number])
+
+
+def check_clean_selection(commands):
+    """The judgment on the recorded command of the unseeded binary, changed."""
+    command = next(c for c in commands if Path(c[0]).name == "test-0")
+    binary, selector = command
+    names = selector.removeprefix("-tests:").split(",")
+
+    def chosen(changed):
+        return [binary, "-tests:" + ",".join(changed)]
+
+    for what, changed, accepted in (
+            ("in another order", chosen(names[::-1]), True),
+            ("with another test", chosen(["pdfwrite.test_reference_closure", *names[1:]]), False),
+            ("with a duplicate", chosen([*names, names[0]]), False),
+            ("with a duplicate for a name", chosen([names[0], *names[:-1]]), False),
+            ("with another package", chosen(["pdfcli." + names[0].removeprefix("pdfwrite."), *names[1:]]), False),
+            ("with a name missing", chosen(names[1:]), False),
+            ("without its flag", [binary, ",".join(names)], False),
+            ("without an argument", [binary], False),
+            ("with an empty name", chosen([*names, ""]), False),
+            ("with a second selector", [*command, "-tests:pdfwrite.test_reference_closure"], False)):
+        require(clean_selection([changed]) == accepted, f"a clean selection {what} was judged wrong")
+
+
+def check_seeded_selection(commands):
+    """The judgment on the two recorded commands of one seed, changed."""
+    number = min(TESTS)
+    pair = [c for c in commands if Path(c[0]).name == f"test-{number}"]
+    require(seeded_selection(pair[::-1], number), "the reordered pair of a seed was refused")
+    binary, selector = pair[0]
+    for what, changed in (
+            ("without its flag", [binary, selector.removeprefix("-tests:")]),
+            ("without an argument", [binary]),
+            ("with an empty name", [binary, selector + ","]),
+            ("with a second selector", [binary, selector, "-tests:pdfwrite.test_reference_closure"])):
+        require(not seeded_selection([changed, pair[1]], number), f"a seeded run {what} was accepted")
+
+
+def expected_builds(work):
+    """The six builds, spelled a second time: source, kind, seed, mode, flags and
+    output of each."""
+    builds = [["odin", "build", str(PACKAGE), "-build-mode:test", *check_modes.plain(), "-vet",
+               f"-define:PDF_WRITE_MUTANT={seed}", "-define:ODIN_TEST_THREADS=1",
+               "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-out:{work}/test-{seed}"]
+              for seed in (0, 3, 4, 5)]
+    builds += [["odin", "build", str(PACKAGE / "replay"), *check_modes.plain(), "-vet", "-vet-packages:main,pdfwrite",
+                f"-define:PDF_WRITE_MUTANT={seed}", f"-out:{work}/replay-mutant-{seed}"]
+               for seed in (1, 2)]
+    return builds
+
+
+def built_and_launched(commands, work, traces):
+    """Whether exactly the expected builds ran, in any order, exactly their
+    outputs were launched, and each replay mutant replayed each witness once."""
+    builds = [c for c in commands if c[0] == "odin"]
+    runs = [c for c in commands if c[0] != "odin"]
+    if sorted(builds) != sorted(expected_builds(work)):
+        return False
+    outputs = {part.removeprefix("-out:") for c in builds for part in c if part.startswith("-out:")}
+    if {c[0] for c in runs} != outputs:
+        return False
+    each = sorted([str(path)] for path in traces.values())
+    return all(sorted(c[1:] for c in runs if c[0] == f"{work}/replay-mutant-{seed}") == each for seed in REPLAY)
+
+
+def check_builds(commands, work, traces):
+    """The judgment on the recorded commands, changed one way at a time."""
+    require(built_and_launched(commands, work, traces), f"the builds or launches differ: {commands}")
+    builds = [c for c in commands if c[0] == "odin"]
+    runs = [c for c in commands if c[0] != "odin"]
+    require(built_and_launched(builds[::-1] + runs, work, traces), "builds in another order were refused")
+
+    def output(seed):
+        return next(c for c in builds if c[-1] == f"-out:{work}/test-{seed}")
+
+    def replaced(old, new):
+        return [new if c is old else c for c in commands]
+
+    third, fourth = output(3), output(4)
+    swapped = {id(third): [*third[:-1], fourth[-1]], id(fourth): [*fourth[:-1], third[-1]]}
+    replay = next(c for c in builds if c[2] == str(PACKAGE / "replay"))
+    unseeded = ["odin", "build", str(PACKAGE), "-build-mode:test", *check_modes.plain(), f"-out:{work}/test-9"]
+    for what, changed in (
+            ("swapped outputs", [swapped.get(id(c), c) for c in commands]),
+            ("another replay package", replaced(replay, [*replay[:2], str(PACKAGE), *replay[3:]])),
+            ("no memory flag", replaced(third, [p for p in third if "BAD_MEMORY" not in p])),
+            ("an added build without a seed", [*commands, unseeded])):
+        require(not built_and_launched(changed, work, traces), f"builds with {what} were accepted")
+
+
 def check_controls(work):
+    check_execute(work)
+    check_errors(work)
     traces = {name: work / f"{name}.itf.json" for name in WITNESSES}
     good = Recorder(traces)
     messages, failures = controls(good, work, traces)
     require(not failures and len(messages) == 6, f"correct binaries were refused: {failures}")
-    builds = [c for c in good.commands if c[0] == "odin"]
-    seeds = sorted((c[2] == str(PACKAGE), d.split("=")[1]) for c in builds for d in c
-                   if d.startswith("-define:PDF_WRITE_MUTANT="))
-    require(seeds == [(False, "1"), (False, "2"), (True, "0"), (True, "3"), (True, "4"), (True, "5")],
-            f"one build for each configuration: {seeds}")
+    check_builds(good.commands, work, traces)
     runs = [c for c in good.commands if Path(c[0]).name.startswith("test-")]
-    clean = [c[1].removeprefix("-tests:").split(",") for c in runs if Path(c[0]).name == "test-0"]
-    require(len(clean) == 1 and len(set(clean[0])) == len(clean[0]) == 5, f"five clean names once: {clean}")
-    for number, (must_fail, must_pass) in TESTS.items():
-        chosen = sorted(c[1] for c in runs if Path(c[0]).name == f"test-{number}")
-        require(chosen == sorted([f"-tests:pdfwrite.{must_fail}", f"-tests:pdfwrite.{must_pass}"]),
-                f"mutant {number} selected {chosen}")
+    require(clean_selection(runs), f"every seeded test once without a seed: {runs}")
+    check_clean_selection(runs)
+    for number in TESTS:
+        require(seeded_selection(runs, number), f"mutant {number} selected {runs}")
+    check_seeded_selection(runs)
+    clean_replay(good, work, traces)
+    # Another report, or a success that is not one whole record, earns nothing.
+    for fault in REPORT_FAULTS + SUCCESS_FAULTS:
+        messages, refused = controls(Recorder(traces, fault), work, traces)
+        require(len(refused) == len(REPLAY) and len(messages) == 6 - len(REPLAY),
+                f"a {fault} replay was accepted: {refused}")
+    for fault in SUCCESS_FAULTS:
+        try:
+            clean_replay(Recorder(traces, fault), work, traces)
+        except RuntimeError:
+            continue
+        require(False, f"a clean replay with {fault} was accepted")
     # Each mapped assertion alone, and all of them together, earn the credit.
     for fault, pick in (("all", 0), (None, 1)):
         messages, refused = controls(Recorder(traces, fault, pick=pick), work, traces)
@@ -330,10 +573,10 @@ def main(argv):
         if len(json.loads(path.read_text()).get("states", [])) < 2:
             sys.exit(f"witness {name} has no steps")
         traces[name] = path
-    for name, path in traces.items():
-        code, out = execute([work / "replay", path])
-        if code != 0:
-            sys.exit(f"the clean replay must accept {name} (exit {code})\n{out}")
+    try:
+        clean_replay(execute, work, traces)
+    except (RuntimeError, OSError) as error:
+        sys.exit(str(error))
     messages, failures = controls(execute, work, traces)
     for message in messages:
         print(message, flush=True)

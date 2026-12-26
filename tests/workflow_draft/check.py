@@ -27,7 +27,7 @@ sys.path.append(str(ROOT / "tests"))
 sys.path.append(str(ROOT / "tests/launch_profiles"))
 sys.path.append(str(ROOT / "tests/web_editor"))
 import check_modes  # noqa: E402
-from judgments import one_summary  # noqa: E402
+from judgments import failed_row, launch_controls, one_summary  # noqa: E402
 from sources import scratch_tree  # noqa: E402
 from workflow_process import (  # noqa: E402
     Checkout, Recorder, ScriptedChild, failures_of, memory_fault, source_line, test_build, test_launches,
@@ -222,7 +222,7 @@ def test_mutant(gate, name, tree_of=host_tree):
     # A build failure is fatal here, never a rejection of the mutant.
     binary = gate.build_tests(name, tree / "odin/webhost", check_modes.plain())
     text = gate.selected(f"mutant-{name}", binary, qualified("odin/webhost", [test]), 1, expect=(1,))
-    if test not in text:
+    if not failed_row(text, qualified("odin/webhost", [test])[0]):
         raise Failed(f"mutant {name} did not fail in {test}")
     if not diagnosed(name, text):
         raise Failed(f"mutant {name} did not fail its own assertion")
@@ -739,6 +739,34 @@ def check_diagnostics():
             check(not diagnosed(name, text), f"{name}: {what} was accepted")
 
 
+def check_mutant_rows(work, logs):
+    """A seeded test gets credit for its own failure row, not for its name in a
+    diagnostic or for the same test name of another package."""
+    test = qualified("odin/webhost", LISTED["odin/webhost"])[0]
+    for name in TEST_MUTANTS:
+        # The last case prints the row only as a second line of a diagnostic.
+        for number, (row, quoted, accepted) in enumerate((
+                (test, False, True), ("webcli." + LISTED["odin/webhost"][0], False, False), (test, True, False))):
+            def answer(command, name=name, row=row, quoted=quoted):
+                if command[0] == "odin":
+                    return 0, b""
+                note = f"[INFO ] --- selected {test}\n" + (f" - {row}\n" if quoted else "")
+                listed = "" if quoted else f" - {row}\n"
+                return 1, (f"{note}{record(name)}"
+                           f"Finished 1 test in 1ms. The test failed.\n{listed}").encode()
+
+            for root in (work, logs):
+                (root / f"row-{name}-{number}").mkdir(mode=0o700)
+            gate = Gate(work / f"row-{name}-{number}", logs / f"row-{name}-{number}",
+                        popen=Recorder(lambda command: answer([str(part) for part in command])))
+            try:
+                test_mutant(gate, name, lambda root, seed: root / f"tree-{seed}")
+                credited = True
+            except Failed:
+                credited = False
+            check(credited is accepted, f"{name}: the row {row}, quoted {quoted}, gave credit {credited}")
+
+
 def scripted_tests(command, fault=None):
     """What a correct build or test binary would answer, without compiling."""
     command = [str(part) for part in command]
@@ -844,14 +872,7 @@ def check_launches(work, logs):
         check(pooled(test_jobs(gate, modes, trees)), f"a {fault} fault was accepted")
         check(joined_within(recorder, WORKERS), f"{fault}: peak {recorder.peak}, {recorder.active} open, "
               f"{recorder.joined} of {len(recorder.commands)} joined")
-    # A name at build time, and a binary that is built and never run.
-    unrun = ["odin", "build", "x", "-build-mode:test", "-o:none", "-out:b"]
-    for extra in (["-define:ODIN_TEST_NAMES=a.b"], []):
-        try:
-            test_launches([[*unrun, *extra]])
-        except ValueError:
-            continue
-        check(False, f"launches accepted a build with {extra} and no run")
+    launch_controls(check, test_launches, ["odin", "build", "x", "-build-mode:test", "-o:none", "-out:b"])
 
 
 def check_stage(work):
@@ -888,6 +909,7 @@ def check_controls(work, logs):
     check_evidence(gate)
     check_divergences(gate)
     check_diagnostics()
+    check_mutant_rows(work, logs)
     check_transcripts(gate)
     check_counts()
     check_serials(work)
