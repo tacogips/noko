@@ -65,6 +65,7 @@ Fake :: struct {
 	installed_offer:           pkgcli.Offer, // of the last install, in the temp allocator
 	// Set: every install answers what the production conversion makes of it.
 	native:                    ^pkglocal.Outcome, // lifetime: owned by the test, outlives the reader
+	deny_reply:                bool, // that conversion gets no memory
 }
 
 @(private = "file")
@@ -183,7 +184,7 @@ fake_install :: proc(user: rawptr, offer: pkgcli.Offer, a: mem.Allocator) -> (st
 		text = kept
 	}
 	f.installed_offer = {texts[0], texts[1], texts[2], texts[3], texts[4], texts[5]}
-	if f.native != nil {return install_reply(f.native, a)}
+	if f.native != nil {return install_reply(f.native, mem.Allocator{procedure = no_memory} if f.deny_reply else a)}
 	if f.refusal != "" {return "", "", f.refusal, false}
 	if f.installs_change_installed {
 		f.listings[.Installed] = INSTALLED_APP
@@ -916,7 +917,9 @@ install_outcomes :: proc(t: ^testing.T) {
 
 // A command that fails without a word may have committed. The screen says that
 // it does not know, reads both listings again and installs only once. The other
-// replies of the command read as before, and every stream is released once.
+// replies of the command read as before, and every stream is released once. A
+// lost reply is told from its static text without memory: recovery, a partial
+// change, a refusal and each kind of committed install stay distinct.
 @(test)
 install_reply_publication :: proc(t: ^testing.T) {
 	Case :: struct {
@@ -924,19 +927,36 @@ install_reply_publication :: proc(t: ^testing.T) {
 		out, err: string,
 		want:     Act_Code,
 		text:     string,
+		// lost: err is the static text of the package store and no memory is left
+		// for the conversion.
+		lost, committed, unsynced, recovery: bool,
 	}
 	cases := [?]Case {
-		{1, "", "", .Unknown, INSTALL_UNKNOWN},
-		{1, "", "package: missing dependency: lib\n", .Failed, "missing dependency: lib"},
-		{0, REPORT_ONE, "", .Done, "Installed app 1.0.0."},
-		{0, REPORT_ONE, "package: store committed; database not synced: x\n", .Done, "Installed app 1.0.0. store committed; database not synced: x"},
+		{code = 1, want = .Unknown, text = INSTALL_UNKNOWN},
+		{code = 1, err = "package: missing dependency: lib\n", want = .Failed, text = "missing dependency: lib"},
+		{code = 0, out = REPORT_ONE, want = .Done, text = "Installed app 1.0.0."},
+		{code = 0, out = REPORT_ONE, err = "package: store committed; database not synced: x\n", want = .Done, text = "Installed app 1.0.0. store committed; database not synced: x"},
 	}
-	for c in cases {
+	lost := [?]Case {
+		{code = 1, err = pkglocal.LOST_RECOVERY, want = .Failed, text = "recovery required; the diagnosis was lost; check the store", recovery = true},
+		{code = 1, err = pkglocal.LOST_RECOVERY, want = .Failed, text = "recovery required; the diagnosis was lost; check the store", committed = true, unsynced = true, recovery = true},
+		{code = 1, err = pkglocal.LOST_PARTIAL, want = .Failed, text = "changes were made before the command failed; check the store; the diagnosis was lost", committed = true},
+		{code = 1, err = pkglocal.LOST_REPLY, want = .Failed, text = "out of memory; the reply was lost"},
+		{code = 0, err = pkglocal.LOST_UNSYNCED, want = .Done, text = "Installed app 1.0.0. store committed; database not synced; part of the reply was lost", committed = true, unsynced = true},
+		{code = 0, out = REPORT_ONE, err = pkglocal.LOST_COMMITTED, want = .Done, text = "Installed app 1.0.0. changes committed; part of the reply was lost", committed = true},
+	}
+	all: [len(cases) + len(lost)]Case
+	copy(all[:], cases[:])
+	for c, i in lost {
+		all[len(cases) + i] = c
+		all[len(cases) + i].lost = true
+	}
+	for c in all {
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, context.allocator)
 		defer mem.tracking_allocator_destroy(&track)
 		a := mem.tracking_allocator(&track)
-		result := pkglocal.Outcome{code = c.code}
+		result := pkglocal.Outcome{code = c.code, lost = c.lost, committed = c.committed, unsynced = c.unsynced, recovery = c.recovery}
 		// installed_of moves stdout out of the outcome, so it is kept here too.
 		report: string
 		defer {
@@ -946,11 +966,15 @@ install_reply_publication :: proc(t: ^testing.T) {
 		}
 		oerr, eerr: mem.Allocator_Error
 		if c.out != "" {result.out, oerr = strings.clone(c.out, a)}
-		if c.err != "" {result.err, eerr = strings.clone(c.err, a)}
+		if c.lost {
+			result.err = c.err // static: outcome_destroy does not release it
+		} else if c.err != "" {
+			result.err, eerr = strings.clone(c.err, a)
+		}
 		if !testing.expect(t, oerr == nil && eerr == nil) {return}
 		report = result.out
 
-		f := Fake{listings = #partial {.Offered = OFFER_APP}, native = &result}
+		f := Fake{listings = #partial {.Offered = OFFER_APP}, native = &result, deny_reply = c.lost}
 		defer fake_done(&f)
 		r, ready := opened(t, &f)
 		if !ready {return}
@@ -1311,6 +1335,10 @@ listing_output_moves_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(track.allocation_map), 0)
 }
 
+// The warning of a synced commit that could not be cloned.
+@(private = "file")
+COMMITTED_LOST :: "changes committed; part of the reply was lost"
+
 @(private = "file")
 Install_End :: enum {
 	Stopped, // before the conversion, or before the screen answered
@@ -1324,6 +1352,7 @@ Install_Case :: struct {
 	refuse:        int, // the allocation of the outcome or the warning that fails; -1: none
 	report:        string, // REPORT_ONE when ""
 	denied, leave: bool, // no memory once the outcome is made; return after the conversion
+	synced:        bool, // stderr is a warning of a commit whose database is in step
 	end:           Install_End,
 	warning, text: string,
 }
@@ -1336,7 +1365,7 @@ install_case :: proc(t: ^testing.T, track: ^mem.Tracking_Allocator, c: Install_C
 	// the moved strings are released below.
 	once := Once{mem.tracking_allocator(track), c.refuse, 0}
 	a := mem.Allocator{once_proc, &once}
-	result: pkglocal.Outcome
+	result := pkglocal.Outcome{committed = true, unsynced = c.stderr != "" && !c.synced}
 	defer pkglocal.outcome_destroy(&result, a)
 	oerr, eerr: mem.Allocator_Error
 	result.out, oerr = strings.clone(c.report if c.report != "" else REPORT_ONE, a)
@@ -1360,7 +1389,7 @@ install_case :: proc(t: ^testing.T, track: ^mem.Tracking_Allocator, c: Install_C
 	testing.expect_value(t, warning, c.warning)
 	// The outcome goes first: what was moved out of it stays.
 	pkglocal.outcome_destroy(&result, a)
-	cloned := c.warning != "" && c.warning != UNSYNCED
+	cloned := c.warning != "" && c.warning != UNSYNCED && c.warning != COMMITTED_LOST
 	testing.expect(t, raw_data(out) in track.allocation_map, "the report is not live")
 	testing.expect_value(t, raw_data(warning) in track.allocation_map, cloned)
 	testing.expect_value(t, len(track.allocation_map), 2 if cloned else 1)
@@ -1406,6 +1435,8 @@ unsynced_install_keeps_warning :: proc(t: ^testing.T) {
 		{stderr = WARNING, refuse = -1, leave = true, end = .Left, warning = CLONED},
 		{refuse = -1, denied = true, end = .Installed, text = CLEAN},
 		{refuse = -1, end = .Installed, text = CLEAN},
+		// A synced commit never says that the sync failed.
+		{stderr = "package: checked out; removing the previous destination failed\n", synced = true, refuse = 2, end = .Installed, warning = COMMITTED_LOST, text = "Installed app 1.0.0. " + COMMITTED_LOST},
 	}
 	for c in cases {
 		testing.expect_value(t, install_case(t, &track, c), c.end)
@@ -1447,8 +1478,27 @@ long_versions :: proc(t: ^testing.T, track: ^mem.Tracking_Allocator) {
 	}
 }
 
+// The detail pane of the one package of f: what it says and no install target.
+// duplicated: the listing holds the name more than once.
+@(private = "file")
+pane_of_ambiguous :: proc(t: ^testing.T, f: ^Fake, duplicated: bool, loc := #caller_location) -> bool {
+	r: Rig
+	if !rig_open(t, &r, f) {return false}
+	defer rig_close(&r)
+	if !feed(t, &r) || !draw(t, &r) {return false}
+	press(&r, 1304, 32) // Packages
+	if !draw(t, &r) {return false}
+	press(&r, LIST_X, 86)
+	if !draw(t, &r) {return false}
+	testing.expect_value(t, install_targets(&r), 0, loc = loc)
+	testing.expect_value(t, labels_with(&r, "More than one"), 1 if duplicated else 0, loc = loc)
+	testing.expect_value(t, labels_with(&r, "package install"), 1 if duplicated else 0, loc = loc)
+	return testing.expect_value(t, drawn(&r, UNRESOLVED_OFFER), !duplicated, loc = loc)
+}
+
 // An install names the source that was listed: another source of the same row is
-// another offer, and a row without exactly one source cannot be installed.
+// another offer, and a row without exactly one source cannot be installed. Only a
+// name that is listed twice is called a duplicate.
 @(test)
 install_names_the_listed_source :: proc(t: ^testing.T) {
 	first := [1]pkgcli.Offer{{"r", "/a", "app", "workflow", "app", "1.0.0"}}
@@ -1490,7 +1540,13 @@ install_names_the_listed_source :: proc(t: ^testing.T) {
 		}
 		testing.expect_value(t, act(r, VERB_INSTALL, current), u8(Act_Code.Gone))
 		testing.expect_value(t, f.installs, 1)
+		if !pane_of_ambiguous(t, &f, false) {return}
 	}
+
+	APP :: `{"name":"app","directory":"app","kind":"workflow","version":"1.0.0"}`
+	twice := Fake{listings = #partial {.Offered = `{"packages":[` + APP + `,` + APP + `]}`}}
+	defer fake_done(&twice)
+	pane_of_ambiguous(t, &twice, true)
 }
 
 // Writes one file of a private folder that already has its parents.
@@ -3101,6 +3157,8 @@ release_errors: int // closes that really failed
 owner_folders: [2]i32 // store, config
 @(private = "file")
 list_stamp: u64
+@(private = "file")
+unclean: bool // the next closes consume the owner and report a fault
 
 @(private = "file")
 is_folder :: proc(fd: i32) -> bool {
@@ -3109,13 +3167,16 @@ is_folder :: proc(fd: i32) -> bool {
 }
 
 @(private = "file")
-refusing_close :: proc(o: ^catalog.Owner) -> catalog.Error {
+refusing_close :: proc(o: ^catalog.Owner) -> (catalog.Close_State, catalog.Error) {
 	close_calls += 1
 	owner_folders = {o.root.store_fd, o.root.config_fd}
 	// The owner is closed while the folders under it are still open.
 	if !is_folder(o.root.store_fd) || !is_folder(o.root.config_fd) {closed_without_folders += 1}
-	if refusal != .None {return refusal}
-	return catalog.close(o)
+	if refusal != .None {return .Retained, refusal}
+	state, err := catalog.close_checked(o)
+	// The real owner is consumed, then reported as closed with a fault.
+	if unclean && state == .Closed {return .Cleanup_Failed, .Write_Failed}
+	return state, err
 }
 
 @(private = "file")
@@ -3509,6 +3570,77 @@ diagnosis_keeps_both :: proc(t: ^testing.T, home: string) -> bool {
 	return testing.expect_value(t, release_errors, 0)
 }
 
+@(private = "file")
+active_head :: proc(o: ^catalog.Owner, id: string, a: mem.Allocator) -> (catalog.Registry_Detail, catalog.Error) {
+	return {head = {sequence = 7, active = true}}, .None
+}
+
+// A consumed owner whose own descriptors did not close: the fault is told, both
+// folders are tried once, nothing read is handed out and nothing is retried.
+// Directly after a read, and when a busy owner is closed later, by shutdown's
+// release_kept or before the next open.
+@(private = "file")
+unclean_close_reported :: proc(t: ^testing.T, home: string) -> bool {
+	defer fail_release, refusal, unclean = -1, .None, false
+	// failing 0: a folder fails too.
+	for failing in -1 ..< 1 {
+		want := OWNER_UNCLOSED if failing < 0 else BOTH_UNCLOSED
+		n: Native
+		if !watched_open(t, &n, home) {return false}
+		defer native_close(&n)
+		n.reads.head = active_head
+		store := native_store(&n)
+		release_n, fail_release, refusal, unclean = 0, failing, .None, true
+		closes := close_calls
+		now, problem := store.activation(store.user, "daily", context.temp_allocator)
+		testing.expect_value(t, problem, want)
+		testing.expect_value(t, now, Activation{})
+		testing.expect_value(t, n.held, Held.None)
+		testing.expect_value(t, close_calls, closes + 1)
+		if !both_released(t, 0) || !nothing_again(t, &n) {return false}
+	}
+	// The read's own diagnosis stays in front.
+	{
+		n: Native
+		if !watched_open(t, &n, home) {return false}
+		defer native_close(&n)
+		store := native_store(&n)
+		release_n, fail_release, refusal, unclean = 0, -1, .None, true
+		def, problem := store.definition(store.user, "missing", context.temp_allocator)
+		testing.expect_value(t, problem, "This workflow is no longer registered. A workflow catalog file could not be closed.")
+		testing.expect_value(t, len(def.bytes), 0)
+		if !both_released(t, 0) || !nothing_again(t, &n) {return false}
+	}
+	// After Busy.
+	for through_read in ([2]bool{false, true}) {
+		for failing in -1 ..< 1 {
+			want := OWNER_UNCLOSED if failing < 0 else BOTH_UNCLOSED
+			n: Native
+			if !watched_open(t, &n, home) {return false}
+			defer native_close(&n)
+			store := native_store(&n)
+			release_n, fail_release, refusal, unclean = 0, -1, .Busy, false
+			_, problem := store.workflows(store.user, context.temp_allocator)
+			testing.expect_value(t, problem, CLOSE_REFUSED)
+			testing.expect_value(t, release_n, 0)
+			refusal, fail_release, unclean = .None, failing, true
+			closes := close_calls
+			if through_read {
+				_, problem = store.workflows(store.user, context.temp_allocator)
+			} else {
+				problem = release_kept(&n)
+			}
+			testing.expect_value(t, problem, want)
+			testing.expect_value(t, n.held, Held.None)
+			testing.expect_value(t, n.opens, 1)
+			testing.expect_value(t, close_calls, closes + 1)
+			testing.expect_value(t, [2]i32{n.kept.store, n.kept.config}, [2]i32{-1, -1})
+			if !both_released(t, 0) || !nothing_again(t, &n) {return false}
+		}
+	}
+	return testing.expect_value(t, release_errors, 0)
+}
+
 // One attempt to close the held owner, and nothing opened or released.
 @(private = "file")
 still_held :: proc(t: ^testing.T, n: ^Native, problem, want: string, closes, released, opens: int, loc := #caller_location) -> bool {
@@ -3722,13 +3854,13 @@ catalog_close_is_held :: proc(t: ^testing.T) {
 	home, made := catalog_home(t)
 	if !made {return}
 	refusal, close_calls, closed_without_folders, release_n = .None, 0, 0, 0
-	fail_release, release_errors = -1, 0
+	fail_release, release_errors, unclean = -1, 0, false
 	// The last refusal here is for good; no later test on this thread may meet it.
 	defer refusal = .None
 	if !detail_close_refused(t, home) || !activation_close_refused(t, home) || !shutdown_closes_held(t, home) {return}
 	if !folder_close_reported(t, home) || !partial_open_reported(t) {return}
 	if !diagnosis_keeps_both(t, home) || !refusal_is_remembered(t, home) {return}
-	if !quarantined_reads_refused(t, home) {return}
+	if !quarantined_reads_refused(t, home) || !unclean_close_reported(t, home) {return}
 
 	n: Native
 	if !watched_open(t, &n, home) {return}

@@ -37,7 +37,7 @@ Package_State :: enum u8 {
 	Offered, // can be installed
 	Installed, // same version offered, or not offered
 	Other_Version, // installed, and another version is offered
-	Ambiguous, // offered more than once
+	Ambiguous, // offered more than once, or without one source
 	Unsupported, // not a workflow package
 }
 

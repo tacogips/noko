@@ -456,6 +456,9 @@ pane_line :: proc(f: ^appshell.Frame, x, width: f32, y: ^f32, text: string, styl
 }
 
 @(private)
+UNRESOLVED_OFFER :: "The source of this offer is unclear. Cmd-R looks again."
+
+@(private)
 draw_package :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, data: ^Data, a: Areas, p: ^Package) {
 	theme := v.theme
 	x := a.detail.left + 16
@@ -499,8 +502,11 @@ draw_package :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, da
 		sentence = fmt.bprintf(text[:], "Run it with: noko package run %s --scope user", p.name)
 	case p.state == .Other_Version:
 		sentence = fmt.bprintf(text[:], "Update it with: noko package update %s --scope user", p.name)
-	case p.state == .Ambiguous:
+	case p.state == .Ambiguous && p.offers > 1:
 		sentence = fmt.bprintf(text[:], "More than one entry has this name. Use: noko package install %s --registry ID --scope user", p.name)
+	case p.state == .Ambiguous:
+		// One listed row without one source: not a duplicate, and nothing to install.
+		sentence = UNRESOLVED_OFFER
 	case p.state == .Unsupported:
 		sentence = "This package holds no workflow."
 	}
