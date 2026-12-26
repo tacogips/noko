@@ -46,12 +46,14 @@ REPLY_LIMIT = 60
 def reposts_answered_key(states):
     """ask.qnt: with no request open, a detail that is not on screen is asked for
     again under the key of the last one. The key is stamp * 10 + selection of the
-    screen, whatever list the reader has by now."""
+    screen, whatever list the reader has by now. That list is never older than
+    the screen's: change only raises it, take and answer copy it to the screen."""
     last = states[-1]
     event, seen = last["ev"], last["seen"]
     key = number(event["key"])
     selected, stamp, shown = number(last["selected"]), number(seen["stamp"]), number(seen["detail"])
-    return (selected in (1, 2) and stamp in (1, 2, 3) and key == stamp * 10 + selected
+    listed = number(last["list"])
+    return (selected in (1, 2) and stamp in (1, 2, 3) and stamp <= listed <= 3 and key == stamp * 10 + selected
             # Some other detail or none is on screen.
             and shown in (0, 1, 2) and shown != selected
             and number(last["a"]["asked"]) == key and number(last["a"]["ticket"]) == 0

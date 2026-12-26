@@ -742,7 +742,9 @@ window.
      the fixture's release file and observes that the fixture is gone. It never
      signals the recorded process group. A release or reap that fails is
      reported and the later steps still run. Once the agent showed running, and
-     on success, its launch record with a positive process number must be there.
+     on success, its launch record with a positive process number and a list of
+     argument texts must be there. A record that names a child is told, as this
+     scenario starts none; every valid number is still observed.
   3. Record the bytes of `tasks.sqlite`, then run the driver with the native
      store, a real hub and supervisor and `HOME` of the box. It refuses a HOME
      outside its base folder.

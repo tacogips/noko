@@ -69,6 +69,15 @@ def queued_keys(last):
     return [shell.number(entry["key"]) for entry in shell.sequence(last["queue"])]
 
 
+def posted(last, ticket):
+    """follow.qnt post: the request just queued, of this ticket, is the one the
+    screen now waits for, and it asks for what the screen wants."""
+    key = queued_keys(last)[-1]
+    return (last["held"] is False and shell.number(last["argument"]) == 0
+            and shell.number(last["ticket"]) == ticket and shell.number(last["nextTicket"]) == ticket + 1
+            and shell.number(last["asked"]) == key and shell.number(last["wanted"]) == key)
+
+
 def second_request(states):
     """follow.qnt: a post while a request is open, queued or already answered."""
     last = states[-1]
@@ -80,7 +89,9 @@ def second_request(states):
     # queue, and then the one just queued.
     older = (answered or queued)[0]
     # While ticket 1 is open nothing was delivered: sent is 0, so no post had key 0.
-    return queued[-1] == older + 1 and (older > 1 or 0 not in queued_keys(last))
+    return (queued[-1] == older + 1 and (older > 1 or 0 not in queued_keys(last))
+            # The source was open: the other broken rule is the one that posts before.
+            and last["ready"] is True and last["opened"] is True and posted(last, queued[-1]))
 
 
 def posted_before_open(states):
@@ -88,8 +99,8 @@ def posted_before_open(states):
     the first violation, so it is ticket 1, and key 0 is not due before it."""
     last = states[-1]
     queued, answered = requests(last)
-    return (last["lastAction"] == "post" and last["opened"] is False
-            and queued == [1] and answered == [] and queued_keys(last) != [0])
+    return (last["lastAction"] == "post" and last["ready"] is False and last["opened"] is False
+            and queued == [1] and answered == [] and queued_keys(last) != [0] and posted(last, 1))
 
 
 # rule in follow.qnt -> what replaces it, what that allows, and the trace of it

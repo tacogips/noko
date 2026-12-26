@@ -1714,8 +1714,189 @@ result_outlives_its_row :: proc(t: ^testing.T, r: ^Rig, f: ^Fake) -> bool {
 	return testing.expect_value(t, f.installs, 0)
 }
 
+@(private = "file")
+install_targets :: proc(r: ^Rig) -> (n: int) {
+	for command in ui.window_commands(&r.sh.scene) {
+		if command.kind == .Target && u64(command.id) >> 56 == u64(KIND_INSTALL) {n += 1}
+	}
+	return
+}
+
+// A retry after a refusal. Until a newer result is published the refusal is not
+// shown, also when the row is gone, and no other row offers a button that could
+// not do anything. A post the hub refuses keeps what was shown.
+@(private = "file")
+retry_hides_refusal :: proc(t: ^testing.T) -> bool {
+	CHANGED :: "The registry changed. Look at it again before you install."
+	DONE :: "Installed app 1.0.0."
+	GONE :: "This package is not offered any more."
+	INSTALLING :: "Installing app\u2026"
+	WAIT :: "Wait for the current install to finish."
+	BOTH :: `{"packages":[{"name":"app","directory":"app","kind":"workflow","version":"1.0.0"},{"name":"zed","directory":"zed","kind":"workflow","version":"1.0.0"}]}`
+	MOVED :: `{"packages":[{"name":"app","directory":"app","kind":"workflow","version":"2.0.0"},{"name":"zed","directory":"zed","kind":"workflow","version":"1.0.0"}]}`
+	ZED :: `{"packages":[{"name":"zed","directory":"zed","kind":"workflow","version":"1.0.0"}]}`
+	f := Fake{listings = #partial {.Offered = BOTH}, report = REPORT_ONE}
+	defer fake_done(&f)
+	r: Rig
+	if !rig_open(t, &r, &f) {return false}
+	defer rig_close(&r)
+	if !feed(t, &r) || !draw(t, &r) {return false}
+	press(&r, 1304, 32) // Packages
+	if !draw(t, &r) {return false}
+	press(&r, LIST_X, 86) // app
+	if !draw(t, &r) {return false}
+	// The registry moves and the screen has not seen it: the reader refuses.
+	f.listings[.Offered] = MOVED
+	f.stamps[.Offered] += 1
+	if _, settled := settle(t, r.reader); !settled {return false}
+	press(&r, 600, 144)
+	if !work(t, &r) || !feed(t, &r) || !draw(t, &r) {return false}
+	testing.expect_value(t, times_drawn(&r, CHANGED), 1)
+	testing.expect_value(t, f.installs, 0)
+
+	// The hub has no room: nothing is under way, so the refusal stays.
+	r.hub.room = 0
+	press(&r, 600, 144)
+	testing.expect_value(t, r.hub.queued, 0)
+	if !draw(t, &r) {return false}
+	testing.expect_value(t, times_drawn(&r, CHANGED), 1)
+	testing.expect(t, drawn(&r, "Too many requests are waiting. Try again."))
+	r.hub.room = appmodel.MAX_ACTIONS
+
+	press(&r, 600, 144)
+	testing.expect_value(t, r.hub.queued, 1)
+	if !draw(t, &r) {return false}
+	testing.expect_value(t, times_drawn(&r, CHANGED), 0)
+	testing.expect(t, drawn(&r, INSTALLING))
+	testing.expect_value(t, install_targets(&r), 0)
+
+	// Another offer while waiting: no button and no refusal.
+	press(&r, LIST_X, 130) // zed
+	if !draw(t, &r) {return false}
+	testing.expect(t, drawn(&r, WAIT))
+	testing.expect(t, !drawn(&r, "Install"))
+	testing.expect(t, !drawn(&r, CHANGED))
+	testing.expect_value(t, install_targets(&r), 0)
+	press(&r, 600, 144)
+	testing.expect_value(t, r.hub.queued, 1)
+	press(&r, LIST_X, 86)
+	if !draw(t, &r) {return false}
+
+	// The outcome alone: the result on hand is still the refusal.
+	if !work(t, &r) || !draw(t, &r) {return false}
+	testing.expect_value(t, f.installs, 1)
+	testing.expect_value(t, times_drawn(&r, CHANGED), 0)
+	testing.expect(t, drawn(&r, INSTALLING))
+	// The publication: the fresh result, and every button again.
+	if !feed(t, &r) || !draw(t, &r) {return false}
+	testing.expect_value(t, times_drawn(&r, DONE), 1)
+	testing.expect_value(t, times_drawn(&r, CHANGED), 0)
+	testing.expect(t, !drawn(&r, INSTALLING))
+	testing.expect_value(t, install_targets(&r), 1)
+	testing.expect_value(t, r.hub.queued, 0)
+	press(&r, LIST_X, 130)
+	if !draw(t, &r) {return false}
+	testing.expect_value(t, install_targets(&r), 1)
+	press(&r, LIST_X, 86)
+	if !draw(t, &r) {return false}
+
+	// The row leaves while its retry is on the way: the path without a row does
+	// not show the result of before either.
+	press(&r, 600, 144)
+	testing.expect_value(t, r.hub.queued, 1)
+	f.listings[.Offered] = ZED
+	f.stamps[.Offered] += 1
+	if !feed(t, &r) || !draw(t, &r) {return false}
+	testing.expect_value(t, times_drawn(&r, DONE), 0)
+	if !work(t, &r) || !draw(t, &r) {return false}
+	testing.expect_value(t, times_drawn(&r, DONE), 0)
+	if !feed(t, &r) || !draw(t, &r) {return false}
+	testing.expect_value(t, times_drawn(&r, GONE), 1)
+	return testing.expect_value(t, f.installs, 1)
+}
+
+// The labels of the last frame that hold this text.
+@(private = "file")
+labels_with :: proc(r: ^Rig, text: string) -> (n: int) {
+	for label in r.sh.frame.labels[:r.sh.frame.label_count] {
+		if strings.contains(label.text, text) {n += 1}
+	}
+	return
+}
+
+// The warning of a committed install is on screen once, also behind a sentence
+// far wider than the pane, and with the row gone. A later clean install shows
+// none.
+@(private = "file")
+warning_has_its_line :: proc(t: ^testing.T) -> bool {
+	WARNING :: "store committed; database not synced: x"
+	LEAD :: "database not synced"
+	// 745 bytes of version: the sentence with WARNING is 800 bytes, all the
+	// result holds. 1000 bytes of version do not fit and are left out.
+	long, lerr := strings.repeat("v", 745, context.temp_allocator)
+	wide, werr := strings.repeat("\u00e9", 500, context.temp_allocator)
+	if !testing.expect(t, lerr == nil && werr == nil) {return false}
+	Case :: struct {
+		report, warning, head: string,
+	}
+	warned := [?]Case {
+		{REPORT_ONE, WARNING, "Installed app 1.0.0."},
+		{versioned(long), WARNING, fmt.tprintf("Installed app %s.", long)},
+		{versioned(wide), WARNING, "Installed."},
+	}
+	f := Fake{listings = #partial {.Offered = OFFER_APP}}
+	defer fake_done(&f)
+	r: Rig
+	if !rig_open(t, &r, &f) {return false}
+	defer rig_close(&r)
+	if !feed(t, &r) || !draw(t, &r) {return false}
+	press(&r, 1304, 32) // Packages
+	if !draw(t, &r) {return false}
+	press(&r, LIST_X, 86)
+	if !draw(t, &r) {return false}
+
+	installed :: proc(t: ^testing.T, r: ^Rig, f: ^Fake, c: Case) -> bool {
+		f.report, f.warning = c.report, c.warning
+		installs, listed, offered := f.installs, f.calls[.Installed], f.calls[.Offered]
+		press(r, 600, 144)
+		if !work(t, r) || !feed(t, r) || !draw(t, r) {return false}
+		testing.expect_value(t, f.installs, installs + 1)
+		testing.expect(t, f.calls[.Installed] > listed && f.calls[.Offered] > offered, "both were not listed again")
+		data, ok := appmodel.model_data(&r.sh.model, ID, Data)
+		if !testing.expect(t, ok) {return false}
+		testing.expect_value(t, data.result.code, Act_Code.Done)
+		said := c.head if c.warning == "" else fmt.tprintf("%s %s", c.head, c.warning)
+		testing.expect_value(t, data.result.text, said)
+		testing.expect_value(t, data.result.warning_at, 0 if c.warning == "" else len(c.head) + 1)
+		return true
+	}
+
+	for c in warned {
+		if !installed(t, &r, &f, c) {return false}
+		testing.expect_value(t, times_drawn(&r, WARNING), 1)
+		testing.expect_value(t, labels_with(&r, LEAD), 1)
+	}
+	testing.expect_value(t, times_drawn(&r, "Installed."), 1)
+
+	f.listings[.Offered] = EMPTY
+	f.stamps[.Offered] += 1
+	if !feed(t, &r) || !draw(t, &r) {return false}
+	testing.expect_value(t, install_targets(&r), 0)
+	testing.expect_value(t, times_drawn(&r, "Installed."), 1)
+	testing.expect_value(t, times_drawn(&r, WARNING), 1)
+	testing.expect_value(t, labels_with(&r, LEAD), 1)
+
+	f.listings[.Offered] = OFFER_APP
+	f.stamps[.Offered] += 1
+	if !feed(t, &r) || !draw(t, &r) {return false}
+	if !installed(t, &r, &f, {REPORT_ONE, "", "Installed app 1.0.0."}) {return false}
+	testing.expect_value(t, times_drawn(&r, "Installed app 1.0.0."), 1)
+	return testing.expect_value(t, labels_with(&r, LEAD), 0)
+}
+
 @(test)
 install_by_click :: proc(t: ^testing.T) {
+	if !retry_hides_refusal(t) || !warning_has_its_line(t) {return}
 	f := Fake{listings = #partial {.Offered = OFFER_APP}, report = REPORT_ONE, installs_change_installed = true}
 	defer fake_done(&f)
 	r: Rig
@@ -1728,6 +1909,15 @@ install_by_click :: proc(t: ^testing.T) {
 	press(&r, LIST_X, 86)
 	if !draw(t, &r) {return}
 	testing.expect(t, drawn(&r, "Install"))
+	// The window ends 5 points into the button, 10 points before its title:
+	// there is nothing to press.
+	if !draw_at(t, &r, 542, 840) {return}
+	testing.expect(t, !drawn(&r, "Install"))
+	testing.expect_value(t, install_targets(&r), 0)
+	press(&r, 539, 144)
+	testing.expect_value(t, r.hub.queued, 0)
+	if !draw(t, &r) {return}
+	testing.expect_value(t, install_targets(&r), 1)
 
 	// The reader moves to 2.0.0 and its draft is dropped: the screen still shows
 	// 1.0.0, and a click there installs nothing.
@@ -1758,6 +1948,15 @@ install_by_click :: proc(t: ^testing.T) {
 	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_RETURN})
 	testing.expect_value(t, r.hub.queued, 0)
 	// Name at baseline 86, versions at 110; the button covers y 128 to 160.
+	// The button of the frame before stays in the scene until the next build:
+	// neither on the other tab nor before the screen is drawn again does it post.
+	press(&r, 1176, 32) // Workflows
+	press(&r, 600, 144)
+	testing.expect_value(t, r.hub.queued, 0)
+	press(&r, 1304, 32) // Packages
+	press(&r, 600, 144)
+	testing.expect_value(t, r.hub.queued, 0)
+	if !draw(t, &r) {return}
 	press(&r, 600, 144)
 	press(&r, 600, 144)
 	testing.expect_value(t, r.hub.queued, 1)
@@ -2811,9 +3010,12 @@ detail_close_refused :: proc(t: ^testing.T, home: string) -> bool {
 	status, shown := read(r)
 	testing.expect_value(t, status, appmodel.Read_Status.Published)
 	if !testing.expect(t, shown != nil) {return false}
-	testing.expect_value(t, shown.graph.problem, CLOSE_REFUSED)
+	testing.expect_value(t, shown.graph.problem, GONE_AND_REFUSED)
 	if !testing.expect_value(t, n.held, Held.Refused) {return false}
 	if !refused_again(t, &n, r) {return false}
+	// The blocked retry told the same: the retained graph is the first one.
+	if !testing.expect(t, r.graph != nil) {return false}
+	testing.expect_value(t, r.graph.graph.problem, GONE_AND_REFUSED)
 	cleared, closed := closed_on_fifth(t, &n, r)
 	if !closed {return false}
 	testing.expect_value(t, cleared.graph.problem, "This workflow is no longer registered.")
@@ -2972,6 +3174,158 @@ partial_open_reported :: proc(t: ^testing.T) -> bool {
 	return testing.expect_value(t, release_errors, 0)
 }
 
+@(private = "file")
+GONE_AND_REFUSED :: "This workflow is no longer registered. The workflow catalog could not be closed. Noko tries again."
+
+// A read that failed and a cleanup that failed after it are both told, and
+// nothing is handed out.
+@(private = "file")
+diagnosis_keeps_both :: proc(t: ^testing.T, home: string) -> bool {
+	UNREADABLE :: "The workflow catalog cannot be read."
+	BOTH :: "The workflow catalog cannot be read. A workflow catalog folder could not be closed."
+	defer fail_release, refusal, probe_answers = -1, .None, {}
+	// A probe that fails: alone, then with each of the two folders.
+	for failing in -1 ..< 2 {
+		n: Native
+		if !watched_open(t, &n, home) {return false}
+		defer native_close(&n)
+		n.probe, probe_answers = answered_probe, {.EIO, .EIO}
+		store := native_store(&n)
+		release_n, fail_release, refusal = 0, failing, .None
+		found, problem := store.workflows(store.user, context.temp_allocator)
+		testing.expect_value(t, problem, UNREADABLE if failing < 0 else BOTH)
+		testing.expect_value(t, len(found), 0)
+		testing.expect_value(t, n.opens, 0)
+		testing.expect_value(t, n.held, Held.None)
+		testing.expect_value(t, release_n, 2)
+		// Without memory for both, the one that needs an action is told.
+		if failing >= 0 {
+			release_n = 0
+			_, problem = store.workflows(store.user, {procedure = no_memory})
+			testing.expect_value(t, problem, FOLDERS_UNCLOSED)
+			testing.expect_value(t, release_n, 2)
+		}
+		fail_release, probe_answers = -1, {}
+		_, problem = store.workflows(store.user, context.temp_allocator)
+		testing.expect_value(t, problem, "")
+		testing.expect_value(t, n.opens, 1)
+	}
+	// A missing workflow and a catalog that is busy when it closes.
+	n: Native
+	if !watched_open(t, &n, home) {return false}
+	defer native_close(&n)
+	store := native_store(&n)
+	release_n, fail_release, refusal = 0, -1, .Busy
+	def, problem := store.definition(store.user, "missing", context.temp_allocator)
+	testing.expect_value(t, problem, GONE_AND_REFUSED)
+	testing.expect_value(t, len(def.bytes), 0)
+	if !testing.expect_value(t, n.held, Held.Refused) {return false}
+	testing.expect_value(t, release_n, 0)
+	fds := [2]i32{n.kept.store, n.kept.config}
+	refusal = .None
+	testing.expect_value(t, release_kept(&n), "")
+	testing.expect_value(t, release_n, 2)
+	testing.expect(t, released_once(0, fds, n.opens), "the folders were not released once")
+	_, problem = store.definition(store.user, "missing", context.temp_allocator)
+	testing.expect_value(t, problem, "This workflow is no longer registered.")
+	return testing.expect_value(t, release_errors, 0)
+}
+
+// One attempt to close the held owner, and nothing opened or released.
+@(private = "file")
+still_held :: proc(t: ^testing.T, n: ^Native, problem, want: string, closes, released, opens: int, loc := #caller_location) -> bool {
+	testing.expect_value(t, problem, want, loc = loc)
+	testing.expect_value(t, close_calls, closes + 1, loc = loc)
+	testing.expect_value(t, release_n, released, loc = loc)
+	testing.expect_value(t, n.opens, opens, loc = loc)
+	return testing.expect_value(t, n.held, Held.Refused, loc = loc)
+}
+
+// The diagnosis of a refused owner belongs to the read that failed, lives in
+// Native and goes with the owner.
+@(private = "file")
+refusal_is_remembered :: proc(t: ^testing.T, home: string) -> bool {
+	defer fail_release, refusal = -1, .None
+	n: Native
+	if !watched_open(t, &n, home) {return false}
+	defer native_close(&n)
+	store := native_store(&n)
+	scratch: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&scratch) == nil) {return false}
+	defer virtual.arena_destroy(&scratch)
+	a := virtual.arena_allocator(&scratch)
+	release_n, fail_release, refusal = 0, -1, .Busy
+
+	def, problem := store.definition(store.user, "missing", a)
+	testing.expect_value(t, problem, GONE_AND_REFUSED)
+	testing.expect_value(t, len(def.bytes), 0)
+	if !testing.expect_value(t, n.held, Held.Refused) {return false}
+	opens := n.opens
+
+	free_all(a)
+	closes := close_calls
+	def, problem = store.definition(store.user, "missing", a)
+	testing.expect_value(t, len(def.bytes), 0)
+	if !still_held(t, &n, problem, GONE_AND_REFUSED, closes, 0, opens) {return false}
+
+	// Another workflow, another read and the list hear of the close alone.
+	closes = close_calls
+	_, problem = store.definition(store.user, "other", a)
+	if !still_held(t, &n, problem, CLOSE_REFUSED, closes, 0, opens) {return false}
+	closes = close_calls
+	_, problem = store.activation(store.user, "missing", a)
+	if !still_held(t, &n, problem, CLOSE_REFUSED, closes, 0, opens) {return false}
+	closes = close_calls
+	_, problem = store.workflows(store.user, a)
+	if !still_held(t, &n, problem, CLOSE_REFUSED, closes, 0, opens) {return false}
+	// Without memory for the copy, the static sentence; the record stays.
+	closes = close_calls
+	_, problem = store.definition(store.user, "missing", {procedure = no_memory})
+	if !still_held(t, &n, problem, CLOSE_REFUSED, closes, 0, opens) {return false}
+	closes = close_calls
+	_, problem = store.definition(store.user, "missing", a)
+	if !still_held(t, &n, problem, GONE_AND_REFUSED, closes, 0, opens) {return false}
+
+	// Closing forgets it, also when a folder then fails.
+	refusal, fail_release = .None, release_n
+	testing.expect_value(t, release_kept(&n), FOLDERS_UNCLOSED)
+	testing.expect_value(t, n.held, Held.None)
+	testing.expect_value(t, n.refused.read, Held_Read.None)
+	// A new owner refused after a good read leaves nothing to repeat.
+	refusal, fail_release = .Busy, -1
+	_, problem = store.workflows(store.user, a)
+	testing.expect_value(t, problem, CLOSE_REFUSED)
+	_, problem = store.definition(store.user, "missing", a)
+	testing.expect_value(t, problem, CLOSE_REFUSED)
+	refusal = .None
+	testing.expect_value(t, release_kept(&n), "")
+
+	// A terminal owner forgets it too and is not closed again.
+	refusal = .Busy
+	_, problem = store.definition(store.user, "missing", a)
+	testing.expect_value(t, problem, GONE_AND_REFUSED)
+	refusal = .Write_Failed
+	_, problem = store.definition(store.user, "missing", a)
+	testing.expect_value(t, problem, CLOSE_FAILED)
+	testing.expect_value(t, n.held, Held.Terminal)
+	testing.expect_value(t, n.refused.read, Held_Read.None)
+	closes = close_calls
+	released := release_n
+	_, problem = store.definition(store.user, "missing", a)
+	testing.expect_value(t, problem, CLOSE_FAILED)
+	testing.expect_value(t, close_calls, closes)
+	testing.expect_value(t, release_n, released)
+	// The test gives back what the process would keep.
+	refusal = .None
+	testing.expect_value(t, catalog.close(&n.kept.owner), catalog.Error.None)
+	testing.expect(t, posix.close(posix.FD(n.kept.store)) == .OK)
+	testing.expect(t, posix.close(posix.FD(n.kept.config)) == .OK)
+	n.held = .None
+	testing.expect_value(t, release_errors, 0)
+	testing.expect_value(t, closed_without_folders, 0)
+	return testing.expect_value(t, n.opens, opens + 2)
+}
+
 @(test)
 catalog_close_is_held :: proc(t: ^testing.T) {
 	home, made := catalog_home(t)
@@ -2982,6 +3336,7 @@ catalog_close_is_held :: proc(t: ^testing.T) {
 	defer refusal = .None
 	if !detail_close_refused(t, home) || !activation_close_refused(t, home) || !shutdown_closes_held(t, home) {return}
 	if !folder_close_reported(t, home) || !partial_open_reported(t) {return}
+	if !diagnosis_keeps_both(t, home) || !refusal_is_remembered(t, home) {return}
 
 	n: Native
 	if !watched_open(t, &n, home) {return}
@@ -3018,10 +3373,10 @@ catalog_close_is_held :: proc(t: ^testing.T) {
 	testing.expect_value(t, n.held, Held.None)
 	testing.expect_value(t, n.opens, 2)
 
-	// The refusal is reported even though the read failed too.
+	// The refusal is reported beside the read that failed too.
 	refusal = .Busy
 	_, problem = store.definition(store.user, "missing", a)
-	testing.expect_value(t, problem, CLOSE_REFUSED)
+	testing.expect_value(t, problem, GONE_AND_REFUSED)
 	testing.expect_value(t, n.opens, 3)
 	refusal = .None
 	testing.expect_value(t, release_kept(&n), "")

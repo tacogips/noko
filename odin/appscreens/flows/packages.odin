@@ -253,7 +253,7 @@ merge_listings :: proc(installed, offered: []Listed, cut_off: bool, a: mem.Alloc
 // warning after it; "Installed." and the warning when that does not fit in
 // out. fallback is the offered version, for a report without one.
 @(private)
-install_text :: proc(out: []u8, name, fallback, report, warning: string, scratch: mem.Allocator) -> string {
+install_text :: proc(out: []u8, name, fallback, report, warning: string, scratch: mem.Allocator) -> (text: string, warning_at: int) {
 	version := fallback
 	others := 0
 	parsed, err := json.parse(transmute([]u8)report, .JSON, true, scratch)
@@ -282,8 +282,12 @@ install_text :: proc(out: []u8, name, fallback, report, warning: string, scratch
 	for part in parts {total += len(part)}
 	// A sentence that does not fit is not cut: that would lose the warning,
 	// which is the news, or end inside a version. The pane names the package.
-	if total > len(out) {parts = {"Installed.", space, warning, "", "", "", ""}}
+	warned := 6 // the part that is the warning
+	if total > len(out) {parts, warned = {"Installed.", space, warning, "", "", "", ""}, 2}
 	n := 0
-	for part in parts {n += copy(out[n:], cut(part, len(out) - n))}
-	return string(out[:n])
+	for part, i in parts {
+		if i == warned && warning != "" {warning_at = n}
+		n += copy(out[n:], cut(part, len(out) - n))
+	}
+	return string(out[:n]), warning_at
 }

@@ -21,34 +21,48 @@ GONE_LIMIT = 60
 GRACE = 5
 
 
+def process_number(value):
+    """bool is an int to Python and no process number."""
+    return type(value) is int and 0 < value <= 0x7fffffff
+
+
 def recorded(exe):
-    """(the process numbers of the complete launch records, what is wrong with
-    the record). A cut, unreadable or malformed line is a fault, since a process
-    may be missing from the answer; the valid launches are still returned. No
-    number that is no positive process number is ever returned."""
-    pids, faults = [], []
+    """(the process numbers of the complete launch records, the other numbers of
+    processes the record names, what is wrong with the record). A launch has a
+    process number and its arguments, a list of texts. A cut, unreadable or
+    malformed line is a fault, since a process may be missing from the answer,
+    and so is a child, which the held scenario does not start. The valid
+    launches are still returned, and of a faulty line its valid numbers, to be
+    observed. No value that is no positive process number is ever returned."""
+    pids, others, faults = [], [], []
     try:
         data = Path(f"{exe}.obs").read_bytes()
     except FileNotFoundError:
-        return pids, faults
+        return pids, others, faults
     except OSError as error:
-        return pids, [f"the fixture record cannot be read: {error}"]
+        return pids, others, [f"the fixture record cannot be read: {error}"]
     for line in data.splitlines(keepends=True):
         try:
             if not line.endswith(b"\n"):
                 raise ValueError("a cut record")
             row = strict_object(line)
+            if "child" in row:
+                faults.append(f"the fixture record names an unexpected child: {line!r}")
+                if process_number(row["child"]):
+                    others.append(row["child"])
             if "argv" not in row and "pid" not in row:
                 continue
-            pid = row.get("pid")
-            # bool is an int to Python and no process number.
-            if type(pid) is not int or not 0 < pid <= 0x7fffffff:
+            pid, argv = row.get("pid"), row.get("argv")
+            if not process_number(pid):
                 raise ValueError("a launch without a process number")
+            if type(argv) is not list or any(type(argument) is not str for argument in argv):
+                others.append(pid)
+                raise ValueError("a launch without its argument list")
         except ValueError as error:
             faults.append(f"the fixture record cannot be read: {error}: {line!r}")
         else:
             pids.append(pid)
-    return pids, faults
+    return pids, others, faults
 
 
 def settle(exe, held, passed, probe=alive, clock=time.monotonic, sleep=time.sleep, ready=False):
@@ -91,13 +105,14 @@ def settle(exe, held, passed, probe=alive, clock=time.monotonic, sleep=time.slee
     except (OSError, subprocess.TimeoutExpired) as error:
         forced = True
         problems.append(f"the held noko was not reaped: {error}")
-    left, faults = recorded(exe)
+    left, others, faults = recorded(exe)
     if faults:
         problems += faults
         let_go()
     if (passed or ready or forced) and not left:
         problems.append("no complete launch record of the fixture")
         let_go()
+    left += others
 
     if passed and left:
         left = gone_within(GRACE, left, probe, clock, sleep)

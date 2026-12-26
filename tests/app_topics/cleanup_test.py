@@ -256,6 +256,50 @@ class Cleanup(unittest.TestCase):
         self.assertTrue(all("cannot be read" in p for p in problems))
         self.assertEqual(probed, [PID])
 
+    def test_a_launch_needs_its_argument_list(self):
+        for argv in (None, '"x"', "[1]", '["a", null]', "{}", "null"):
+            field = "" if argv is None else f'"argv": {argv}, '
+            for stays in (False, True):
+                with self.subTest(argv=argv, stays=stays):
+                    self.record(f'{{{field}"pid": {PID}}}\n', '{"stdin": "x"}\n')
+                    probed = []
+                    raised = self.held(Held(ended=True), probe=lambda pid: probed.append(pid) or stays)
+                    told = str(raised)
+                    self.assertIsInstance(raised, AssertionError)
+                    self.assertIn("without its argument list", told)
+                    self.assertIn("no complete launch record", told)
+                    # The number is a valid one, so its end is still observed.
+                    self.assertEqual(set(probed), {PID})
+                    self.assertEqual("not observed" in told, stays)
+                    self.assertEqual(self.sent, [])
+
+    def test_a_child_is_unexpected(self):
+        self.record(f'{{"argv": ["-p"], "pid": {PID}}}\n', '{"stdin": "x"}\n', f'{{"child": {PID + 1}}}\n')
+        probed = []
+        [problem] = self.settle(Held(ended=True), False, lambda pid: probed.append(pid) or False)
+        self.assertIn("unexpected child", problem)
+        self.assertEqual(probed, [PID, PID + 1])
+        self.assertTrue(self.release.exists())
+        self.assertEqual(self.sent, [])
+        # Also of a run that passed until then.
+        self.release.unlink()
+        [problem] = self.settle(Held(ended=True), True, lambda pid: False)
+        self.assertIn("unexpected child", problem)
+        self.assertTrue(self.release.exists())
+
+    def test_a_child_is_no_launch(self):
+        for child, observed in ((str(PID), [PID]), ("true", []), ("0", []), ('"7"', [])):
+            with self.subTest(child=child):
+                self.record(f'{{"child": {child}}}\n')
+                probed = []
+                # A passed run, which must have a launch on record.
+                problems = self.settle(Held(ended=True), True, lambda pid: probed.append(pid) or False)
+                self.assertEqual(len(problems), 2)
+                self.assertIn("unexpected child", problems[0])
+                self.assertIn("no complete launch record", problems[1])
+                self.assertEqual(probed, observed)
+                self.assertEqual(self.sent, [])
+
     def test_two_process_numbers_are_no_launch(self):
         self.record(f'{{"argv": [], "pid": {PID + 1}, "pid": {PID + 2}}}\n', f'{{"argv": [], "pid": {PID}}}\n')
         probed = []

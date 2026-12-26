@@ -985,7 +985,8 @@ host file of the Timeline native store tests are made by
   request: the trace ends with two outstanding, the open one and then the next ticket,
   no key 0 while ticket 1 is open) and `r and t == 0` -> `t == 0` (a
   request before the source is open: the trace ends with the post of ticket 1 with a
-  nonzero key and no answer). The verdict
+  nonzero key and no answer). In both, the
+  screen's ticket, next ticket, asked and wanted are those of the queued tail. The verdict
   is read strictly (`noko-app-shell.md`, section 10).
 * `source`: in the new packages no `flock`, `O_CREAT`, `.CREAT`, `.WRONLY`, `.RDWR`,
   `unlink`, `rename`, `mkdir`, `status_snapshot`, `pinned_cancel` or `vendor:`. In

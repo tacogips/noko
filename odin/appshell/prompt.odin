@@ -85,6 +85,15 @@ draw_refusal :: proc(f: ^Frame, theme: ^Theme, bar: ui.Rect, question: string, x
 	frame_label(f, PROMPT_REVEAL, .Small, x, bar.top + advice, width, theme.ink_secondary)
 }
 
+// A button of a screen that is there only whole: its rectangle and its complete
+// title, pad from the left edge, inside the clip. False: it has no target, so a
+// person can not press what they can not read.
+frame_button :: proc(f: ^Frame, r: ui.Rect, t: Target, title: string, pad: f32, fill, ink: ui.Color) -> bool {
+	if !inside_clip(f, r) {return false}
+	if !whole_label(f, title, .Strong, r.left + pad, r.top + r.height / 2 + 5, r.width - pad - 2, ink) {return false}
+	return frame_target(f, r, t, fill)
+}
+
 // The title is admitted before the target, so a button is never clickable
 // without its whole title.
 @(private)

@@ -199,6 +199,7 @@ Shot :: struct {
 	rows, commands:       int,
 	strip_ink:            int,
 	held_workflows:       int, // in the model the capture drew
+	held_packages:        int,
 }
 
 shot :: proc(sh: ^appshell.Shell, scale: int, name: string, kind: u64) -> bool {
@@ -220,7 +221,7 @@ shot :: proc(sh: ^appshell.Shell, scale: int, name: string, kind: u64) -> bool {
 		shot = name, scale = scale, width = p.width, height = p.height,
 		bar = pixel(&p, 563 * scale, 328 * scale), canvas = pixel(&p, 210 * scale, 5 * scale),
 		rows = targets(sh, kind), commands = len(ui.window_commands(&sh.scene)),
-		strip_ink = strip_ink(&p, scale), held_workflows = len(data.workflows),
+		strip_ink = strip_ink(&p, scale), held_workflows = len(data.workflows), held_packages = len(data.packages),
 	})
 }
 

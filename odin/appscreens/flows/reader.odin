@@ -70,6 +70,7 @@ Reader :: struct {
 	result_code: Act_Code,
 	result_text: [MAX_RESULT_TEXT]u8,
 	result_n:    int,
+	result_warning_at: int,
 	relist:      bit_set[Part], // listings not tried since the last install
 	dirty:       bool, // something changed since the last publication
 }
@@ -527,7 +528,7 @@ publish :: proc(r: ^Reader, draft: ^appmodel.Draft) -> bool {
 		out.steps, out.edges = steps, edges
 		data.graph = out
 	}
-	data.result = {serial = r.serial, key = r.result_key, code = r.result_code, relisted = r.relist == {}}
+	data.result = {serial = r.serial, key = r.result_key, code = r.result_code, warning_at = r.result_warning_at, relisted = r.relist == {}}
 	data.result.text = keep(string(r.result_text[:r.result_n]), a) or_return
 	return true
 }
@@ -601,8 +602,9 @@ package_of :: proc(r: ^Reader, key: u64) -> ^Package {
 
 // Publishes the outcome of an install and has both listings read again.
 @(private)
-finish_install :: proc(r: ^Reader, key: u64, code: Act_Code, text: string) -> u8 {
+finish_install :: proc(r: ^Reader, key: u64, code: Act_Code, text: string, warning_at := 0) -> u8 {
 	r.serial += 1
+	r.result_warning_at = warning_at
 	r.result_key, r.result_code = key, code
 	r.result_n = copy(r.result_text[:], cut(text, MAX_RESULT_TEXT))
 	r.relist = {.Installed, .Offered}
@@ -640,7 +642,8 @@ install :: proc(r: ^Reader, offer: u64) -> u8 {
 	if unknown {return finish_install(r, key, .Unknown, INSTALL_UNKNOWN)}
 	if failure != "" {return finish_install(r, key, .Failed, failure)}
 	out: [MAX_RESULT_TEXT]u8
-	return finish_install(r, key, .Done, install_text(out[:], row.name, row.offered, report, warning, scratch))
+	said, warning_at := install_text(out[:], row.name, row.offered, report, warning, scratch)
+	return finish_install(r, key, .Done, said, warning_at)
 }
 
 reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {

@@ -342,6 +342,9 @@ settle_install :: proc(s: ^Screen_State, v: ^appshell.View) {
 
 @(private)
 post_install :: proc(s: ^Screen_State, v: ^appshell.View, offer: u64) -> bool {
+	// A target stays in the scene until the next build: after a change of tab the
+	// button of the earlier frame is not on screen any more.
+	if s.tab != .Packages || !appshell.view_presented(v) {return false}
 	data, ok := data_of(v)
 	if !ok || installing(s) || offer == 0 {return false}
 	index, found := selected_index(s, data, .Packages)
@@ -479,8 +482,11 @@ draw_package :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, da
 	switch {
 	case installing(s) && s.install.key == p.key:
 		sentence = fmt.bprintf(text[:], "Installing %s…", p.name)
+	case p.state == .Offered && installing(s):
+		// One install at a time: a button here could not do anything.
+		sentence = "Wait for the current install to finish."
 	case p.state == .Offered && p.offer != 0:
-		button(f, {x, y - 14, 140, 32}, {KIND_INSTALL, p.offer}, "Install", theme.pill, theme.ink_inverse)
+		_ = appshell.frame_button(f, {x, y - 14, 140, 32}, {KIND_INSTALL, p.offer}, "Install", 10, theme.pill, theme.ink_inverse)
 		y += 32
 	case p.state == .Offered:
 		sentence = "Install is not available. Restart Noko."
@@ -495,7 +501,7 @@ draw_package :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, da
 		sentence = "This package holds no workflow."
 	}
 	pane_line(f, x, width, &y, sentence, .Body, theme.ink)
-	if data.result.key == p.key {draw_result(v, f, data, x, width, &y)}
+	if data.result.key == p.key {draw_result(s, v, f, data, x, width, &y)}
 	if s.full {pane_line(f, x, width, &y, "Too many requests are waiting. Try again.", .Body, theme.coral)}
 }
 
@@ -538,13 +544,30 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 	key := s.selected[.Packages]
 	if key == 0 || data.result.key != key {return}
 	y := a.detail.top + 27 + LINE
-	draw_result(v, f, data, detail_x, max(a.detail.width - 32, 0), &y)
+	draw_result(s, v, f, data, detail_x, max(a.detail.width - 32, 0), &y)
+}
+
+// The last result is of this row and from before the install of it that is under
+// way: it says nothing about that one.
+@(private)
+superseded :: proc(s: ^Screen_State, result: ^Result) -> bool {
+	return installing(s) && result.key == s.install.key && result.serial <= s.install.serial
 }
 
 @(private)
-draw_result :: proc(v: ^appshell.View, f: ^appshell.Frame, data: ^Data, x, width: f32, y: ^f32) {
-	color := v.theme.ink if data.result.code == .Done else v.theme.coral
-	pane_line(f, x, width, y, data.result.text, .Body, color)
+draw_result :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, data: ^Data, x, width: f32, y: ^f32) {
+	result := &data.result
+	if superseded(s, result) {return}
+	color := v.theme.ink if result.code == .Done else v.theme.coral
+	// A warning at the end of a long sentence would be lost to the ellipsis, so
+	// it has a line of its own, after the space that joins the two.
+	at := result.warning_at
+	if at <= 0 || at >= len(result.text) {
+		pane_line(f, x, width, y, result.text, .Body, color)
+		return
+	}
+	pane_line(f, x, width, y, result.text[:at - 1], .Body, color)
+	pane_line(f, x, width, y, result.text[at:], .Body, v.theme.coral)
 }
 
 @(private)

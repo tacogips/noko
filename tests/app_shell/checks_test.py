@@ -39,6 +39,8 @@ shell = load("control_shell_check", "tests/app_shell/check.py")
 runs = load("control_runs_check", "tests/app_runs/check.py")
 gate = load("control_instances_gate", "tests/app_instances/gate.py")
 workflows = load("control_workflows_check", "tests/app_workflows/check.py")
+shell_mutants = load("control_shell_mutants", "tests/app_shell/mutants.py")
+runs_mutants = load("control_runs_mutants", "tests/app_runs/mutants.py")
 topics = load("control_topics_check", "tests/app_topics/check.py")
 
 
@@ -77,6 +79,11 @@ def sent(run=1, phase="Sent", ticket=0):
     return {"phase": phase, "run": big(run), "ticket": big(ticket)}
 
 
+def screened(ticket, key):
+    """What follow.qnt's screen holds after it posted this ticket for this key."""
+    return {"ticket": big(ticket), "nextTicket": big(ticket + 1), "asked": big(key), "wanted": big(key)}
+
+
 def confirmed(kind="confirm", run=0, ticket=0, live=True):
     return {"kind": kind, "run": big(run), "ticket": big(ticket), "live": live}
 
@@ -111,25 +118,42 @@ DEFECTS = {
          {"ev": {**need(11), "ticket": big(1)}}, {"ev": {**need(11), "done": True}}]),
     "second request": (
         runs.second_request,
-        {"lastAction": "post", "queue": [request(1), request(2, 2)], "answers": []},
-        [{"lastAction": "work"}, {"queue": [request(1)]}, {"queue": [request(1), request(2), request(3)]},
-         {"queue": [request(1), request(1, 2)]}, {"queue": [{}, {}]}, {"queue": [request(1), request(0)]},
-         {"queue": [request(1), request(2, 3)]},
+        {"lastAction": "post", "queue": [request(1), request(2, 2)], "answers": [], "ready": True, "opened": True,
+         "held": False, "argument": big(0), **screened(2, 2)},
+        # Where the queue changes, the screen's fields follow its new tail, so
+        # that the rule named alone refuses the state.
+        [{"lastAction": "work"}, {"queue": [request(1)], **screened(1, 1)},
+         {"queue": [request(1), request(2), request(3)], **screened(3, 1)},
+         {"queue": [request(1), request(1, 2)], **screened(1, 2)}, {"queue": [{}, {}]},
+         {"queue": [request(1), request(0)], **screened(0, 1)},
+         {"queue": [request(1), request(2, 3)], **screened(2, 3)},
          # No delivery before ticket 1 is answered: key 0 was never due.
-         {"queue": [request(1), request(2, 0)]}, {"queue": [request(1, 0), request(2, 2)]},
-         {"queue": [request(2, 0)], "answers": [{"ticket": big(1), "ok": False}]},
+         {"queue": [request(1), request(2, 0)], **screened(2, 0)}, {"queue": [request(1, 0), request(2, 2)]},
+         {"queue": [request(2, 0)], "answers": [{"ticket": big(1), "ok": False}], **screened(2, 0)},
          # The open ticket and the new one follow each other.
-         {"queue": [request(2), request(1)]}, {"queue": [request(1), request(3)]},
-         {"queue": [request(1)], "answers": [{"ticket": big(2), "ok": True}]},
+         {"queue": [request(2), request(1)], **screened(1, 1)}, {"queue": [request(1), request(3)], **screened(3, 1)},
+         {"queue": [request(1)], "answers": [{"ticket": big(2), "ok": True}], **screened(1, 1)},
          {"queue": [], "answers": [{"ticket": big(1), "ok": True}, {"ticket": big(2), "ok": True}]},
-         {"queue": [request(2)], "answers": [{"ticket": big(2), "ok": True}]},
-         {"queue": [request(2)], "answers": [{"ticket": big(1), "ok": 1}]}]),
+         {"queue": [request(2)], "answers": [{"ticket": big(2), "ok": True}], **screened(2, 1)},
+         {"queue": [request(2)], "answers": [{"ticket": big(1), "ok": 1}], **screened(2, 1)},
+         # One field that a post of this queue cannot leave.
+         {"ticket": big(1)}, {"ticket": big(0)}, {"nextTicket": big(2)}, {"nextTicket": big(4)},
+         {"asked": big(1)}, {"wanted": big(1)}, {"argument": big(1)}, {"held": True}, {"ready": False},
+         {"opened": False},
+         # The value in another type.
+         {"held": 0}, {"ready": 1}, {"opened": 1}, {"argument": False}, {"ticket": 2.0}, {"nextTicket": "3"},
+         {"asked": True}, {"wanted": {"#bigint": 2}}]),
     "post before open": (
         runs.posted_before_open,
-        {"lastAction": "post", "opened": False, "queue": [request(1, 1)], "answers": []},
-        [{"opened": True}, {"lastAction": "want"}, {"queue": []}, {"queue": [{}]},
-         {"queue": [request(1, 0)]}, {"queue": [request(2, 1)]},
-         {"queue": [request(1), request(2)]}, {"answers": [{"ticket": big(1), "ok": True}]}]),
+        {"lastAction": "post", "ready": False, "opened": False, "queue": [request(1, 1)], "answers": [],
+         "held": False, "argument": big(0), **screened(1, 1)},
+        [{"opened": True}, {"ready": True}, {"lastAction": "want"}, {"queue": []}, {"queue": [{}]},
+         {"queue": [request(1, 0)], **screened(1, 0)}, {"queue": [request(2, 1)], **screened(2, 1)},
+         {"queue": [request(1), request(2)], **screened(2, 1)}, {"answers": [{"ticket": big(1), "ok": True}]},
+         {"held": True}, {"argument": big(1)}, {"ticket": big(0)}, {"nextTicket": big(3)}, {"asked": big(2)},
+         {"wanted": big(2)},
+         {"ready": 0}, {"opened": 0}, {"held": 0}, {"argument": False}, {"ticket": True}, {"nextTicket": 2.0},
+         {"asked": "1"}, {"wanted": True}]),
 }
 
 
@@ -175,22 +199,36 @@ class Verdict(unittest.TestCase):
         for what, change in (
                 ("the reader has a newer list", {"list": big(3)}),
                 ("the other detail is shown", {"selected": big(2), "seen": screen(2, 1), "ev": need(22),
-                                               "a": pending(22)})):
+                                               "a": pending(22), "list": big(2)})):
             model = self.model()
             with self.subTest(what):
                 shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, {**good, **change}), model, shows)
 
+    def test_the_list_is_not_older_than_the_screen(self):
+        shows, good, _ = DEFECTS["ask"]
+        other = {**good, "selected": big(2), "seen": screen(2, 1), "ev": need(22), "a": pending(22)}
+        for listed in (big(2), big(3), 2, 3):
+            model = self.model()
+            with self.subTest(listed=listed):
+                shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, {**other, "list": listed}), model,
+                               shows)
+        for listed in (big(1), big(4), big(0), True, False, 2.0, 2.5, {"#bigint": "2.5"}, {"#bigint": 2}, "2", None):
+            model = self.model()
+            with self.subTest(listed=listed), self.assertRaises(AssertionError):
+                shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, {**other, "list": listed}), model,
+                               shows)
+
     def test_every_reachable_second_request(self):
         shows, good, _ = DEFECTS["second request"]
-        for queue, answers in (
+        for queue, answers, ticket, key in (
                 # Ticket 1 still open, answered or queued: both keys are nonzero.
-                ([request(2, 2)], [{"ticket": big(1), "ok": False}]),
-                ([request(1, 2), request(2, 1)], []),
+                ([request(2, 2)], [{"ticket": big(1), "ok": False}], 2, 2),
+                ([request(1, 2), request(2, 1)], [], 2, 1),
                 # After a delivery key 0, the pause, can be due.
-                ([request(2, 0), request(3, 0)], []),
-                ([request(3, 0)], [{"ticket": big(2), "ok": False}])):
+                ([request(2, 0), request(3, 0)], [], 3, 0),
+                ([request(3, 0)], [{"ticket": big(2), "ok": False}], 3, 0)):
             model = self.model()
-            state = {**good, "queue": queue, "answers": answers}
+            state = {**good, "queue": queue, "answers": answers, **screened(ticket, key)}
             with self.subTest(queue=queue, answers=answers):
                 shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, state), model, shows)
 
@@ -353,7 +391,7 @@ class Refusals(unittest.TestCase):
         def entry(name, needs):
             return {"name": name, "version": "1.0.0", "kind": "workflow", "registry": "one",
                     "source": {"kind": "Registry", "reference": f"/synthetic/registry/{name}"},
-                    "integrity": {"algorithm": "sha256", "digest": digests[name]},
+                    "integrity": {"algorithm": "sha256", "format": workflows.store_cli.FORMAT, "digest": digests[name]},
                     "dependencies": needs, "plugins": []}
 
         good = {"app": entry("app", ["lib"]), "lib": entry("lib", [])}
@@ -362,7 +400,25 @@ class Refusals(unittest.TestCase):
         def changed(package_key, **fields):
             return {**good, package_key: {**good[package_key], **fields}}
 
+        def pinned(name, **fields):
+            return {**good[name]["integrity"], **fields}
+
+        def without(name, field, inside=None):
+            entry_of = json.loads(json.dumps(good[name]))
+            del (entry_of[inside] if inside else entry_of)[field]
+            return {**good, name: entry_of}
+
+        unpinned = [(f"{name} without {field}", without(name, field, inside))
+                    for name in ("app", "lib")
+                    for field, inside in (("algorithm", "integrity"), ("format", "integrity"),
+                                          ("digest", "integrity"), ("kind", None), ("plugins", None))]
         for what, wrong in (
+                *unpinned,
+                ("another algorithm", changed("app", integrity=pinned("app", algorithm="sha1"))),
+                ("another format", changed("lib", integrity=pinned("lib", format="noko-pkg-sha256-v2"))),
+                ("another pinned kind", changed("app", kind="plugin")),
+                ("a plugin", changed("lib", plugins=["extra"])),
+                ("null plugins", changed("app", plugins=None)),
                 ("no map", None),
                 ("no package", {}),
                 ("a package missing", {"app": good["app"]}),
@@ -374,8 +430,8 @@ class Refusals(unittest.TestCase):
                 ("no registry", changed("lib", registry=None)),
                 ("another path", changed("app", source={"kind": "Registry", "reference": "/synthetic/home/app"})),
                 ("another kind", changed("app", source={"kind": "Source", "reference": "/synthetic/registry/app"})),
-                ("another pin", changed("app", integrity={"digest": "c" * 64})),
-                ("the other pin", changed("lib", integrity={"digest": "a" * 64})),
+                ("another pin", changed("app", integrity=pinned("app", digest="c" * 64))),
+                ("the other pin", changed("lib", integrity=pinned("lib", digest="a" * 64))),
                 ("no integrity", changed("lib", integrity=None)),
                 ("no dependency", changed("app", dependencies=[])),
                 ("a dependency of the leaf", changed("lib", dependencies=["app"]))):
@@ -1184,6 +1240,10 @@ class Servers(unittest.TestCase):
                                                  ("answer", ConnectionResetError, True, False),
                                                  ("answer", ConnectionResetError, True, True),
                                                  ("decoding", ValueError, True, True)):
+                # The update's reply may hold the private value, so its gate drops the
+                # decoder's error, which keeps the reply, for one of its own.
+                dropped = what == "update" and fails == "decoding"
+                error = AssertionError if dropped else error
                 with self.subTest(what, fails=fails, refuses=refuses, stuck=stuck):
                     child, connection = Piped(self, refuses=refuses, stuck=stuck), Connection(fails)
                     with self.assertRaises(AssertionError if refuses or stuck else error) as caught:
@@ -1199,6 +1259,9 @@ class Servers(unittest.TestCase):
                         self.assertIn(type(caught.exception.__cause__).__name__, str(caught.exception))
                         self.assertIn("could not be killed", str(caught.exception))
                     self.assertEqual("not reaped" in str(caught.exception), stuck)
+                    if dropped:
+                        self.assertIn("the reply is not one strict JSON object", str(caught.exception))
+                        self.assertNotIn("not JSON", str(caught.exception))
 
     def test_a_collected_server_is_not_signalled(self):
         child = Piped(self)
@@ -1313,7 +1376,7 @@ def topic_shots():
 def workflow_shots():
     bar = {"graph": [0xfa, 0x90, 0x2e, 0xff], "dark": [0xf8, 0xbd, 0x38, 0xff]}
     return [capture(name, scale, rows=18, strip_ink=0, commands=70, bar=bar.get(name, CANVAS),
-                    held_workflows=100 if name == "hundred" else 4096)
+                    held_workflows=100 if name == "hundred" else 4096, held_packages=2048)
             for name, scale in (("list", 1), ("graph", 1), ("graph", 2), ("dark", 1), ("dark", 2), ("hundred", 1),
                                 ("again", 1), ("tall", 1), ("tall", 2), ("packages", 1))]
 
@@ -1396,6 +1459,20 @@ class DrawnCounters(unittest.TestCase):
                     with self.subTest(suite, key=key, what=what), redirect_stdout(io.StringIO()), \
                             self.assertRaises(AssertionError):
                         pixels(got)
+
+    def test_the_packages_capture_held_every_package(self):
+        suite, pixels, shots, _, _ = self.suites()[2]
+        self.assertEqual((suite, shots()[-1]["shot"], shots()[-1]["rows"]), ("workflows", "packages", 18))
+        with redirect_stdout(io.StringIO()):
+            pixels(shots())
+        for value in (None, 0, 18, 2047, 2049, 2048.0, "2048", True):
+            got = shots()
+            if value is None:
+                del got[-1]["held_packages"]
+            else:
+                got[-1]["held_packages"] = value
+            with self.subTest(value=value), redirect_stdout(io.StringIO()), self.assertRaises(AssertionError):
+                pixels(got)
 
     def test_every_capture_has_its_viewport(self):
         suite, pixels, shots, pair, _ = self.suites()[-1]
@@ -1544,6 +1621,95 @@ class Replays(unittest.TestCase):
                 self.sweep(startup, end)
         with self.assertRaisesRegex(AssertionError, "no allocation was failed"):
             self.sweep(clean)
+
+
+class Mismatches(unittest.TestCase):
+    """Each caller of require_mismatch hands it what the replay said on both
+    streams: beside the right mismatch, stdout must be empty."""
+
+    CLEAN = b"replayed 1 traces, 2 steps\n"
+    BESIDE = (b"", CLEAN, b"\n")
+
+    def outcomes(self, call):
+        """call(stdout of the seeded replay): only silence passes."""
+        for stdout in self.BESIDE:
+            with self.subTest(stdout=stdout), redirect_stdout(io.StringIO()):
+                if stdout:
+                    with self.assertRaisesRegex(AssertionError, "no mismatch"):
+                        call(stdout)
+                else:
+                    call(stdout)
+
+    def test_the_checker(self):
+        shell.mismatch_selftest()
+        shell_mutants.check.mismatch_selftest()
+
+    def test_the_corrupted_feed(self):
+        def call(stdout):
+            base = Path(tempfile.mkdtemp())
+            for witness in ("replace_pending_run", "late_post_run"):
+                state = {"previous": big(0), "nextRevision": big(1), "nextTicket": big(1), "stopped": True}
+                (base / f"{witness}.itf.json").write_text(json.dumps({"states": [state] * 6}))
+
+            def run(command, **_):
+                copy = Path(command[1])
+                _, step, field, _ = shell.FEED_CORRUPTIONS[int(copy.parent.name)]
+                said = f"mismatch step={step} field={field} trace={copy}\n".encode()
+                return done(shell.MISMATCH_EXIT, stdout, said)
+
+            with mock.patch.object(shell.subprocess, "run", run):
+                shell.corrupted_feed("replay", base, base / "corrupted")
+
+        self.outcomes(call)
+
+    def test_the_shell_and_ask_controls(self):
+        # tests/app_instances/mutants.py goes through this one too, for ask.qnt.
+        for ignored in (None, "none"):
+            def call(stdout):
+                base = Path(tempfile.mkdtemp())
+                trace = base / "witness.itf.json"
+                step = {"ev": {"kind": "need"}}
+                trace.write_text(json.dumps({"states": [step] * 3}))
+
+                def run(command, **_):
+                    if command[0] == "odin":
+                        return done(0)
+                    if command[0].endswith("replay-clean"):
+                        return done(0, self.CLEAN)
+                    return done(shell.MISMATCH_EXIT, stdout, f"mismatch step=2 field=due trace={trace}\n".encode())
+
+                with mock.patch.object(shell_mutants.subprocess, "run", run):
+                    shell_mutants.replay_control(base, "program", "A=b", "witness", 2, "due", ignored)
+
+            with self.subTest(ignored=ignored):
+                self.outcomes(call)
+
+    def test_the_follow_controls(self):
+        # The whole witness, and one cut at the post where the defect shows.
+        for cut in (False, True):
+            def call(stdout):
+                base = Path(tempfile.mkdtemp())
+                states = [{"lastAction": "post"}] * 6
+
+                def quint(folder, *args, **_):
+                    (folder / "witness.itf.json").write_text(json.dumps({"states": states}))
+
+                def run(command, **_):
+                    if command[0] == "odin":
+                        return done(0)
+                    held = len(json.loads(Path(command[1]).read_text())["states"])
+                    self.assertEqual(held, 5 if cut else 6)
+                    if command[0].endswith("clean"):
+                        return done(0, f"replayed 1 traces, {held - 1} steps\n".encode())
+                    said = f"mismatch step=4 field=due trace={command[1]}\n".encode()
+                    return done(shell.MISMATCH_EXIT, stdout, said)
+
+                with mock.patch.object(runs_mutants.shell, "quint", quint), \
+                        mock.patch.object(runs_mutants.subprocess, "run", run):
+                    runs_mutants.replay_fails(base, "seeded", "witness", 4, "due", cut)
+
+            with self.subTest(cut=cut):
+                self.outcomes(call)
 
 
 if __name__ == "__main__":

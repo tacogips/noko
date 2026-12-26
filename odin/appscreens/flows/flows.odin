@@ -97,6 +97,9 @@ Result :: struct {
 	key:      u64,
 	code:     Act_Code,
 	text:     string,
+	// Where the warning of a committed install starts in text, after a space.
+	// 0: no warning.
+	warning_at: int,
 	relisted: bool, // both listings were tried again since that install
 }
 

@@ -190,9 +190,12 @@ def require_pinned(locks, registry, digests):
             entry = packages[name]
             integrity = entry.get("integrity") if type(entry) is dict else None
             require(type(integrity) is dict, f"{name} locked by {who}: {entry!r}")
-            got = [entry.get(key) for key in ("name", "version", "registry", "source", "dependencies")]
+            got = [entry.get(key)
+                   for key in ("name", "version", "kind", "registry", "source", "dependencies", "plugins")]
+            pinned = [integrity.get(key) for key in ("algorithm", "format", "digest")]
             source = {"kind": "Registry", "reference": str(registry / name)}
-            equal(got + [integrity.get("digest")], [name, "1.0.0", "one", source, needs, digests[name]],
+            equal(got + pinned,
+                  [name, "1.0.0", "workflow", "one", source, needs, [], "sha256", store_cli.FORMAT, digests[name]],
                   f"{name} locked by {who}")
     equal(locks[0], locks[1], "the lock entries of the CLI and the app")
 
@@ -399,6 +402,8 @@ def pixels(box, driver):
     # Equal costs say nothing unless the two captures drew different inputs.
     equal((by_name["hundred"].get("held_workflows"), by_name["again"].get("held_workflows")), (100, 4096),
           "the workflows held at capture")
+    # 18 rows are drawn of any long list, so the rows alone say nothing about it.
+    equal(by_name["packages"].get("held_packages"), 2048, "the packages held at capture")
     equal(by_name["hundred"]["commands"], by_name["again"]["commands"], "100 and 4096 workflows cost the same")
 
 

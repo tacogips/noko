@@ -452,6 +452,8 @@ frame_target    :: proc(f: ^Frame, r: ui.Rect, t: Target, color: ui.Color) -> bo
 frame_label     :: proc(f: ^Frame, text: string, style: Style, x, baseline, width: f32, color: ui.Color)
 frame_push_clip :: proc(f: ^Frame, r: ui.Rect) -> bool
 frame_pop_clip  :: proc(f: ^Frame)
+// A target only when the rectangle and the complete title are inside the clip.
+frame_button    :: proc(f: ^Frame, r: ui.Rect, t: Target, title: string, pad: f32, fill, ink: ui.Color) -> bool
 
 // list.odin
 List :: struct {offset: i64}

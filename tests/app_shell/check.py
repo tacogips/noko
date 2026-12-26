@@ -49,12 +49,13 @@ AGENT = {"format": "noko-plan-1", "id": "ask", "entryStepId": "a",
          "transitions": [{"fromStepId": "a", "target": {"kind": "local", "toStepId": "q"}}]}
 
 
-def require_mismatch(returncode, stderr, trace, step, field):
+def require_mismatch(returncode, stdout, stderr, trace, step, field):
     """Only the expected semantic mismatch of the replay of `trace`, the exact
-    argument the replay was given, counts as a caught defect."""
+    argument the replay was given, counts as a caught defect. Such a replay says
+    nothing on stdout."""
     found = MISMATCH_LINE.fullmatch(stderr)
-    require(returncode == MISMATCH_EXIT and found is not None,
-            f"{trace}: no mismatch, exit {returncode} {stderr!r}")
+    require(returncode == MISMATCH_EXIT and stdout == b"" and found is not None,
+            f"{trace}: no mismatch, exit {returncode} stdout {stdout[-500:]!r} stderr {stderr!r}")
     got = (os.fsdecode(found[3]), int(found[1]), found[2].decode())
     equal(got, (str(trace), step, field), f"{trace} mismatch")
 
@@ -63,7 +64,7 @@ def mismatch_selftest():
     """The checker itself refuses every other way a replay can end."""
     trace = "/a b/double_click_run.itf.json"
     good = b"mismatch step=2 field=phase trace=/a b/double_click_run.itf.json\n"
-    require_mismatch(MISMATCH_EXIT, good, trace, 2, "phase")
+    require_mismatch(MISMATCH_EXIT, b"", good, trace, 2, "phase")
     for what, code, stderr in (
             ("a clean run", 0, b""),
             ("a signal", -9, good),
@@ -74,7 +75,14 @@ def mismatch_selftest():
             ("a wrong step", MISMATCH_EXIT, good.replace(b"step=2", b"step=3")),
             ("a wrong field", MISMATCH_EXIT, good.replace(b"field=phase", b"field=sent"))):
         try:
-            require_mismatch(code, stderr, trace, 2, "phase")
+            require_mismatch(code, b"", stderr, trace, 2, "phase")
+        except AssertionError:
+            continue
+        raise AssertionError(what + " passed as a caught defect")
+    for what, stdout in (("a clean summary beside it", b"replayed 1 traces, 2 steps\n"),
+                         ("a stray byte beside it", b"\n")):
+        try:
+            require_mismatch(MISMATCH_EXIT, stdout, good, trace, 2, "phase")
         except AssertionError:
             continue
         raise AssertionError(what + " passed as a caught defect")
@@ -125,7 +133,7 @@ def corrupted_feed(replay, traces, directory):
         copy = folder / f"{witness}.itf.json"
         copy.write_text(json.dumps(trace))
         r = subprocess.run([str(Path(replay).resolve()), str(copy)], capture_output=True, timeout=PROCESS_LIMIT)
-        require_mismatch(r.returncode, r.stderr, str(copy), step, variable)
+        require_mismatch(r.returncode, r.stdout, r.stderr, str(copy), step, variable)
 
 
 # More than the allocations of the replay's lists over the witness below.

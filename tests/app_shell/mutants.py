@@ -57,7 +57,7 @@ def replay_control(traces, program, define, witness, step, field, ignored=None):
         if label == "clean":
             check.require_replayed(r, [trace], ignored)
         else:
-            check.require_mismatch(r.returncode, r.stderr, str(trace), step, field)
+            check.require_mismatch(r.returncode, r.stdout, r.stderr, str(trace), step, field)
     print(f"mutant {define} fails the replay of {witness}", flush=True)
 
 

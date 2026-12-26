@@ -49,6 +49,31 @@ Held :: enum u8 {
 	Terminal, // kept until the process ends; nothing of it is closed again
 }
 
+// The reads that open the catalog. None marks an empty record.
+@(private)
+Held_Read :: enum u8 {
+	None,
+	List,
+	Definition,
+	Activation,
+}
+
+// The catalog's bound of a workflow id, which it does not export. A longer id
+// is not recorded.
+@(private = "file")
+MAX_HELD_ID :: 128
+
+// What a read that failed was told when the owner then refused to close: a retry
+// of the same read, blocked by that owner, tells it again. Owned copies only.
+@(private)
+Refusal :: struct {
+	read:   Held_Read,
+	id:     [MAX_HELD_ID]u8, // the workflow asked for, none for List
+	id_n:   int,
+	text:   [MAX_PROBLEM_TEXT]u8,
+	text_n: int,
+}
+
 // home is borrowed from Env, which outlives the hub; real and db are owned.
 Native :: struct {
 	home:        string, // lifetime: borrowed from Env
@@ -59,6 +84,7 @@ Native :: struct {
 	// not None. It is kept here, not in the reader's scratch, which is reset.
 	kept:        Catalog,
 	held:        Held,
+	refused:     Refusal, // set only while held is Refused
 	close_owner: proc(o: ^catalog.Owner) -> catalog.Error, // catalog.close
 	close_folder: proc(fd: i32) -> bool, // once for each folder of a catalog
 	probe:       proc(dir: i32, name: cstring) -> posix.Errno, // probe_entry
@@ -204,34 +230,64 @@ open_text :: proc(e: catalog.Error) -> string {
 	return "The workflow catalog cannot be read."
 }
 
-// Reading creates nothing. exists is false when there is no catalog, which is no
-// problem. Never waits for a busy catalog.
+// A failed read and the failed close after it, both in one bounded text, so that
+// the cleanup never hides what failed. The result may be either argument or of a.
+// Without memory it is closing, which is static: it is what needs an action.
 @(private = "file")
-catalog_open :: proc(n: ^Native, c: ^Catalog, a: mem.Allocator) -> (exists: bool, problem: string) {
+diagnosis :: proc(failure, closing: string, a: mem.Allocator) -> string {
+	if closing == "" {return failure}
+	if failure == "" {return closing}
+	out, err := strings.concatenate({cut(failure, MAX_PROBLEM_TEXT - len(closing) - 1), " ", closing}, a)
+	return out if err == nil && out != "" else closing
+}
+
+// Records what a failed read was told. Nothing is kept of what does not fit.
+@(private = "file")
+remember :: proc(r: ^Refusal, read: Held_Read, id, said: string) {
+	if len(id) > len(r.id) || len(said) > len(r.text) {return}
+	r.read = read
+	r.id_n = copy(r.id[:], id)
+	r.text_n = copy(r.text[:], said)
+}
+
+// What a read blocked by the held owner is told: what it was told before, when it
+// is the read that failed, else closing alone. The result is of a or closing.
+@(private = "file")
+blocked :: proc(r: ^Refusal, read: Held_Read, id, closing: string, a: mem.Allocator) -> string {
+	if r.read != read || string(r.id[:r.id_n]) != id {return closing}
+	out, err := strings.clone(string(r.text[:r.text_n]), a)
+	return out if err == nil && out != "" else closing
+}
+
+// Reading creates nothing. exists is false when there is no catalog, which is no
+// problem. Never waits for a busy catalog. read and id name the caller.
+@(private = "file")
+catalog_open :: proc(n: ^Native, c: ^Catalog, read: Held_Read, id: string, a: mem.Allocator) -> (exists: bool, problem: string) {
 	c^ = {config = -1, store = -1}
-	if kept := release_kept(n); kept != "" {return false, kept}
+	if kept := release_kept(n); kept != "" {
+		// Still refused. A closed or terminal owner has its own thing to say.
+		if n.held == .Refused {return false, blocked(&n.refused, read, id, kept, a)}
+		return false, kept
+	}
 	home := n.home
 	absent: bool
 	c.config, absent, problem = area_open(home, .Catalog_Config, a)
 	if problem != "" || absent {return false, problem}
 	c.store, absent, problem = area_open(home, .Catalog_Store, a)
 	if problem != "" || absent {
-		unclosed := close_folders(n, c)
-		return false, unclosed if unclosed != "" else problem
+		return false, diagnosis(problem, close_folders(n, c), a)
 	}
 	authority := n.probe(c.config, "catalog.authority")
 	database := n.probe(c.store, "catalog.sqlite")
 	// Only ENOENT says that there is no file: any other answer tells nothing,
 	// and an empty catalog must not replace the rows that were read.
 	if (authority != .NONE && authority != .ENOENT) || (database != .NONE && database != .ENOENT) {
-		unclosed := close_folders(n, c)
-		return false, unclosed if unclosed != "" else "The workflow catalog cannot be read."
+		return false, diagnosis("The workflow catalog cannot be read.", close_folders(n, c), a)
 	}
 	if authority == .ENOENT && database == .ENOENT {return false, close_folders(n, c)}
 	cs, ds: posix.stat_t
 	if posix.fstat(posix.FD(c.config), &cs) != .OK || posix.fstat(posix.FD(c.store), &ds) != .OK {
-		unclosed := close_folders(n, c)
-		return false, unclosed if unclosed != "" else "The workflow catalog cannot be read."
+		return false, diagnosis("The workflow catalog cannot be read.", close_folders(n, c), a)
 	}
 	root := catalog.Verified_Root {
 		store_fd = c.store, config_fd = c.config, device = u64(ds.st_dev), inode = u64(ds.st_ino),
@@ -239,8 +295,7 @@ catalog_open :: proc(n: ^Native, c: ^Catalog, a: mem.Allocator) -> (exists: bool
 	}
 	owner, err := catalog.open(root, .Existing, a)
 	if err != .None {
-		unclosed := close_folders(n, c)
-		return false, unclosed if unclosed != "" else open_text(err)
+		return false, diagnosis(open_text(err), close_folders(n, c), a)
 	}
 	c.owner, c.open = owner, true
 	n.opens += 1
@@ -285,6 +340,15 @@ catalog_close :: proc(n: ^Native, c: ^Catalog) -> (problem: string) {
 	return close_folders(n, c)
 }
 
+// Closes after a read. failure is "" when the read succeeded. What both said is
+// remembered when the owner is then held and can be tried again.
+@(private = "file")
+close_after :: proc(n: ^Native, c: ^Catalog, read: Held_Read, id, failure: string, a: mem.Allocator) -> string {
+	said := diagnosis(failure, catalog_close(n, c), a)
+	if failure != "" && n.held == .Refused {remember(&n.refused, read, id, said)}
+	return said
+}
+
 // "" when no catalog is held any more and its folders closed.
 @(private)
 release_kept :: proc(n: ^Native) -> (problem: string) {
@@ -294,11 +358,11 @@ release_kept :: proc(n: ^Native) -> (problem: string) {
 	case .Refused:
 		if err := n.close_owner(&n.kept.owner); err != .None {
 			if err == .Busy {return CLOSE_REFUSED}
-			n.held = .Terminal
+			n.held, n.refused = .Terminal, {}
 			return CLOSE_FAILED
 		}
 		n.kept.open = false
-		n.held = .None
+		n.held, n.refused = .None, {}
 		return close_folders(n, &n.kept)
 	}
 	return ""
@@ -338,12 +402,11 @@ workflows :: proc(user: rawptr, a: mem.Allocator) -> ([]Found, string) {
 	n := (^Native)(user)
 	context.allocator = a
 	c: Catalog
-	exists, problem := catalog_open(n, &c, a)
+	exists, problem := catalog_open(n, &c, .List, "", a)
 	if problem != "" || !exists {return nil, problem}
 	found, failed := list_pages(&c, a)
 	// A catalog that stays open is reported even after a failed read.
-	if closed := catalog_close(n, &c); closed != "" {return nil, closed}
-	if failed != "" {return nil, failed}
+	if said := close_after(n, &c, .List, "", failed, a); said != "" {return nil, said}
 	return found, ""
 }
 
@@ -352,21 +415,22 @@ definition :: proc(user: rawptr, id: string, a: mem.Allocator) -> (Definition, s
 	n := (^Native)(user)
 	context.allocator = a
 	c: Catalog
-	exists, problem := catalog_open(n, &c, a)
+	exists, problem := catalog_open(n, &c, .Definition, id, a)
 	if problem != "" {return {}, problem}
 	if !exists {return {}, "This workflow is no longer registered."}
 	caller := CALLER
 	caller.source = true
 	detail, e := catalog.detail_inputs(&c.owner, caller, id, {}, true, {}, a)
-	if closed := catalog_close(n, &c); closed != "" {return {}, closed}
+	failure := ""
 	#partial switch e {
 	case .None:
-	case .Missing: return {}, "This workflow is no longer registered."
+	case .Missing: failure = "This workflow is no longer registered."
 	case .Invalid_Input, .Unauthorized, .Conflict, .Unsupported:
 		text := fmt.aprintf("The steps need inputs or permissions. See: noko workflow show %s", id, allocator = a)
-		return {}, text if text != "" else NO_MEMORY
-	case: return {}, "The steps of this workflow cannot be read."
+		failure = text if text != "" else NO_MEMORY
+	case: failure = "The steps of this workflow cannot be read."
 	}
+	if said := close_after(n, &c, .Definition, id, failure, a); said != "" {return {}, said}
 	return Definition{bytes = detail.bytes, sequence = detail.sequence, active = detail.active}, ""
 }
 
@@ -377,16 +441,14 @@ activation :: proc(user: rawptr, id: string, a: mem.Allocator) -> (now: Activati
 	n := (^Native)(user)
 	context.allocator = a
 	c: Catalog
-	exists, opened := catalog_open(n, &c, a)
+	exists, opened := catalog_open(n, &c, .Activation, id, a)
 	if opened != "" {return {}, opened}
 	if !exists {return {}, ""}
 	found, e := catalog.registry_detail(&c.owner, CALLER, id, false, a)
-	if closed := catalog_close(n, &c); closed != "" {return {}, closed}
-	#partial switch e {
-	case .None: return {active = found.head.active, known = true, sequence = found.head.sequence}, ""
-	case .Missing: return {}, ""
-	}
-	return {}, "The workflow catalog cannot be read."
+	failure := "" if e == .None || e == .Missing else "The workflow catalog cannot be read."
+	if said := close_after(n, &c, .Activation, id, failure, a); said != "" {return {}, said}
+	if e != .None {return {}, ""}
+	return {active = found.head.active, known = true, sequence = found.head.sequence}, ""
 }
 
 @(private = "file")

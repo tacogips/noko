@@ -327,7 +327,9 @@ workflow leaves the list, drop the wanted key and the graph.
    that cannot be copied is "store committed; database not synced". A result
    that does not fit its 800 bytes is not cut: it is "Installed." and the
    warning. The pane shows the result under the selected name also after its row
-   left the list.
+   left the list. `result.warning_at` says where the warning starts in the text,
+   0 without one, and the pane draws it on a line of its own, so that a long
+   sentence cannot push it behind the ellipsis.
    A command that fails with neither output nor error text is `Unknown`, "It is
    not known whether the package was installed. Check the installed packages
    before you try again.": pkgstore_local answers so when it cannot copy its
@@ -473,8 +475,12 @@ window draws less and never fails.
   `Other_Version`: "Update it with: noko package update NAME --scope user";
   `Ambiguous`: "More than one entry has this name. Use: noko package install NAME
   --registry ID --scope user"; `Unsupported`: "This package holds no workflow."
+  **Install** is drawn only whole: a window that cuts the button or its title
+  has no target. While an install is unanswered no other row has the button and
+  says "Wait for the current install to finish."
   Under it stands `data.result.text` when its key is this package; `coral` unless
-  `Done`.
+  `Done`, and the warning line always `coral`. The result of the package being
+  installed is not shown while its serial is not newer than the one at the post.
 
 Target kinds: 1 workflow row, 2 package row, 3 tab, 4 control, 5 map, 6 install.
 A row with key 0 is drawn without a target. The key of 6 is the package key; a
@@ -490,8 +496,10 @@ map is shown, the key the viewport belongs to, `show {ticket, key}`,
   the ticket, so a failing workflow is not asked for in a loop. Fast arrow keys
   therefore leave one request running and then ask for the last selection. A
   click on the selected row clears `show.key` first, which is a retry.
-* **Install**: post on click when none is unanswered. Outcome with that ticket
-  ends it. A refused post says "Too many requests are waiting. Try again."
+* **Install**: post on click when none is unanswered, the Packages tab is chosen
+  and what was built is on screen: the target of an earlier frame posts nothing.
+  Outcome with that ticket ends it. A refused post says "Too many requests are
+  waiting. Try again." and keeps the result shown before.
 * **Data**: a graph with a new key sets the viewport to 100 % and centres the
   entry step. The same key with a new world only limits it again.
 * **Keys**: Up and Down step the list of the tab. Return never installs.
@@ -511,12 +519,19 @@ nothing, replaces nothing, and `noko package remove` undoes it.
 | `Bundle` | the reader; heap allocated because its arena must not move | when replaced, `reader_close` |
 | `Native.real`, `Native.db` | source state | `source_close` |
 | Catalog owner, two descriptors | one store call | before it returns |
+| Catalog that refused to close, and what its failed read was told | `Native` | when the owner closes or becomes terminal |
 | `Data` | the draft arena | by the hub |
 | `pkgcli` and `pkgstore` outcomes | the store call | cloned to scratch, then `outcome_destroy` |
 
 * A failed bundle is destroyed and the old one stays (I7).
 * `catalog.close` can fail and then keeps its descriptors. Report the part as
-  failed.
+  failed. When the read had failed too, both sentences are told, the first cut so
+  that the second stays whole within the 310 bytes of a problem; without memory
+  for that, the one about closing. While the owner is held as busy, a retry of
+  the same read (list, steps or switch, and the same workflow) is told the same
+  two sentences; any other read is told the one about closing. `Native` keeps a
+  copy in fixed buffers, so it survives the reader's scratch reset, and forgets
+  it when the owner closes or cannot be tried again.
 * Quitting during an install: `shutdown` waits 3 seconds, then the process ends.
   The long part, copying and checking, only touches staging folders. The step
   that changes the store is short, but if the process ends inside it the store
@@ -673,7 +688,8 @@ literal JSON and literal definitions
   has the colour `sky`. No ink of a step name inside the map strip (y 682 to 812)
   apart from x 1168 to 1364 and its text. The Packages tab with 2048 packages
   draws 18 rows. Each capture says how many workflows its model held, 100 or
-  4096, before the two costs are compared.
+  4096, before the two costs are compared, and the Packages capture that its model
+  held all 2048 packages.
 * `real`: a private HOME, the real `noko`, no window.
   1. Without `~/.noko` the driver reports empty lists and creates nothing.
   2. `noko workflow register` adds `daily` (one step) and `wave` (a fan-out).
@@ -691,7 +707,8 @@ literal JSON and literal definitions
      second HOME
      `noko package install app --scope user` gives the same lock entries. Each of
      the two holds exactly `app` and `lib` with the version, registry, folder,
-     digest and dependencies of the fixture.
+     digest and dependencies of the fixture, kind `workflow`, no plugins and the
+     digest algorithm and format.
   6. The catalog files, including their times, are unchanged by the driver.
   7. With `lib` removed from the registry of a third HOME that already has another
      package: "missing dependency: lib", and store and lockfile are byte for byte
