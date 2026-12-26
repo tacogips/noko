@@ -311,7 +311,12 @@ fill_copy :: proc(e: ^Editor, project: i32, source: string, c: ^Copy) -> we.Stat
 	c.record = record
 	c.plan, status = compile_graph(e, record.base, source, &c.graph)
 	if status != .Ok {return status}
-	if !we.derived_from(&c.graph, record.base, record.current, e.allocator) {return .Corrupt}
+	// Refused storage says nothing about the copy, so it is not reported corrupt.
+	switch we.derivation(&c.graph, record.base, record.current, e.allocator) {
+	case .Unavailable: return .Unavailable
+	case .Mismatch: return .Corrupt
+	case .Match:
+	}
 	c.current, status = compile_graph(e, record.current, source, &c.now)
 	return status
 }

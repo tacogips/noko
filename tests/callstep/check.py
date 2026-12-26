@@ -84,7 +84,7 @@ class Fixture:
             (job / part).mkdir(mode=0o700)
             (job / part).chmod(0o700)
         models = job / "home" / ".noko" / "nokoapp" / "models.conf"
-        models.write_text(f"format=noko-models-1\nrevision=1\nroute=claude-code\nuser={"claude-sonnet-5-6"}\n")
+        models.write_text(f"format=noko-models-1\nrevision=1\nroute=claude-code\nuser=fixture-call\n")
         models.chmod(0o600)
         self.claude = job / "claude"
         command = [sys.executable, "-IB", str(HERE / "fake_claude.py"), str(job / "record")]

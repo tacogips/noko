@@ -15,7 +15,6 @@ import cv "../../consoleview"
 import fp "../../flowplan"
 import ins "../../instances"
 import x "../../instanceexecution"
-import rh "../../runhost"
 import sa "../../servingadmission"
 
 #assert(cv.MAX_KEYS == ins.PAGE_LIMIT)
@@ -413,12 +412,18 @@ console_overview_view :: proc(console: ^Console_Host, slot: ^Console_Slot, reply
 		id := slot.definitions[i].id
 		if evidence.id != id || evidence.revision != record.revision || record.selected != keys[i].selection.digests { return false }
 		root := fmt.aprintf("%s/run-%d", console.g.root, record.session, allocator = arena)
-		receipt := console.read(console.read_ctx, root, record.session) or_return
-		if !x.active(record.phase) {
-			end := rh.pinned_observe(root, record.session, record.selected.revision, record.selected.instance)
-			confirmed := (record.phase == .Completed && end == .Completed) || (record.phase == .Failed && end == .Failed) ||
-				(record.phase == .Cancelled && end == .Cancelled)
-			if !confirmed || receipt.cause == "" { return false }
+		// An ended run is read once: its end and its receipt facts come from the
+		// same head.
+		receipt: Console_Receipt
+		if x.active(record.phase) {
+			receipt = console.read(console.read_ctx, root, record.session) or_return
+		} else {
+			pinned := console.terminal(console.read_ctx, root, record.session, record.selected.revision, record.selected.instance)
+			confirmed := (record.phase == .Completed && pinned.end == .Completed) || (record.phase == .Failed && pinned.end == .Failed) ||
+				(record.phase == .Cancelled && pinned.end == .Cancelled)
+			if !confirmed { return false }
+			receipt = console_receipt({run_id = record.session, revision = pinned.revision, chain = pinned.chain, terminal = {cause = pinned.cause}})
+			if receipt.cause == "" { return false }
 		}
 		active, active_err := make([]string, evidence.actives, arena)
 		if active_err != nil { return false }

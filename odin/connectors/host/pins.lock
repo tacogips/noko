@@ -4,9 +4,9 @@
 # after reviewing the changed source. The gate prints the expected replacement lines.
 # The vendor line is checked against the gitlink revision of vendor/odin-pdf.
 vendor odin-pdf 06a826fcb491092f7c7994f50ca960277d7234d1
-pin noko.document.detect 1 7ff43d1b370dfedb63fddd18d9ca2611477b45e7b4d11612bbba85ec4cc2a799
-pin noko.document.detect 2 caf228b315cc1e33b36c615b4669fc905c8c4f968ff46cf9f29b68a6313732b5
-pin noko.document.convert 1 1053152ccdc8fd8dc8c27f029ad1de0a3592bd627503002d9f9f6ef6e321a189
-pin noko.document.convert 2 c28da1fb6c6a5f27430dee51e105eb135ac365fa3e2388bf951085903febe1ee
-pin noko.pdf.info 1 3f5bd433f056b37cbeed8c012c66a6f248f9597a8a79e3f9e5af7b0088a7a9dd
-pin noko.pdf.info 2 65cb92523c202868637bc267ed1fc472d3a2defbe582de96e8287740e3f01709
+pin noko.document.detect 1 e5330ac8516ef3f34a87018c4d325c19aeea972f6437e5596f8fc74f944775b1
+pin noko.document.detect 2 843844b4c7d9742cc943a631cb01748e762698dd0de630210eba53225772b31e
+pin noko.document.convert 1 79a260eb969ed27b0403f434b9deee10d4917249a1dcbc370c7a5cf027547838
+pin noko.document.convert 2 8b0bac43d72088477702c7911b10c9681c29af0555a5662497fc99df9b0015fb
+pin noko.pdf.info 1 c3b2be1e2e4474cfac536f61907de80286fad04cfe5912784075760cbf3b7eca
+pin noko.pdf.info 2 cf9b3845f145524ac499524c6cbd8f4f6931745219165d35410f4801c956b448

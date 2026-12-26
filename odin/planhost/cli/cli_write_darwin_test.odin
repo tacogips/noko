@@ -2,6 +2,7 @@
 #+test
 package cli
 
+import "core:c"
 import "core:strings"
 import "core:sync"
 import "core:sys/posix"
@@ -10,8 +11,8 @@ import "core:thread"
 import "core:time"
 import fr "../../flowrun"
 
-// `validate --help` over a full nonblocking pipe, through the production write
-// loop. Every wait here is bounded, so a write that never gives up is a failed
+// `validate --help` over a full pipe, nonblocking and blocking, through the
+// production write loop. Every wait here is bounded, so a write that never gives up is a failed
 // test and not a hung one.
 
 @(private = "file")
@@ -48,6 +49,17 @@ fill :: proc(fd: posix.FD) -> (filled: int, ok: bool) {
 		size /= 2
 	}
 	return filled, true
+}
+
+// Makes a filled pipe blocking again, as an inherited standard output is.
+@(private = "file")
+block :: proc(fd: posix.FD) -> bool {
+	return posix.fcntl(fd, .SETFL, posix.O_Flags{}) >= 0 && status_flags(fd) & c.int(posix.O_NONBLOCK) == 0
+}
+
+@(private = "file")
+status_flags :: proc(fd: posix.FD) -> c.int {
+	return posix.fcntl(fd, .GETFL)
 }
 
 // Closes the read end when the writer is still busy after five seconds, which
@@ -98,16 +110,24 @@ help :: proc(peer: ^Peer) -> Outcome {
 	return {code, time.tick_since(start), strings.contains(string(peer.err[:peer.err_n]), "write_failed")}
 }
 
-@(test)
-help_over_a_full_pipe_with_an_idle_reader_fails :: proc(t: ^testing.T) {
+// An idle reader over a full pipe: `validate --help` gives up by its own bound,
+// before the watchdog closes the read end, and leaves the flags it found, seen
+// through a duplicate of the descriptor.
+@(private = "file")
+idle_reader :: proc(t: ^testing.T, blocking: bool) {
 	ignore_sigpipe()
 	fds: [2]posix.FD
 	if !testing.expect_value(t, posix.pipe(&fds), posix.result.OK) {return}
 	defer posix.close(fds[1])
-	if _, ok := fill(fds[1]); !testing.expect(t, ok) {
+	_, ok := fill(fds[1])
+	if ok && blocking {ok = block(fds[1])}
+	alias := posix.dup(fds[1])
+	if !testing.expect(t, ok && alias >= 0) {
 		posix.close(fds[0])
 		return
 	}
+	defer posix.close(alias)
+	before := status_flags(alias)
 	done: i32
 	// lifetime: done is the local above; thread.destroy joins before the test returns.
 	reader := thread.create_and_start_with_poly_data(Watchdog{fd = fds[0], done = &done}, watch)
@@ -117,38 +137,76 @@ help_over_a_full_pipe_with_an_idle_reader_fails :: proc(t: ^testing.T) {
 	}
 	peer := Peer{fd = fds[1], idle_ms = 200}
 	got := help(&peer)
+	after := status_flags(alias)
 	sync.atomic_store(&done, 1)
 	thread.destroy(reader)
 	testing.expect_value(t, got.code, 1)
 	testing.expect(t, got.line)
 	testing.expectf(t, got.elapsed < 4 * time.Second, "gave up only after %v", got.elapsed)
+	testing.expect_value(t, after, before)
 }
 
 @(test)
-help_over_a_closed_pipe_fails :: proc(t: ^testing.T) {
+help_over_a_full_pipe_with_an_idle_reader_fails :: proc(t: ^testing.T) {
+	idle_reader(t, false)
+}
+
+// The first write of a blocking descriptor must not wait in the kernel.
+@(test)
+help_over_a_full_blocking_pipe_with_an_idle_reader_fails :: proc(t: ^testing.T) {
+	idle_reader(t, true)
+}
+
+// A closed reader over a full pipe fails at once, and the flags it found are
+// put back, seen through a duplicate of the descriptor.
+@(private = "file")
+closed_reader :: proc(t: ^testing.T, blocking: bool) {
 	ignore_sigpipe()
 	fds: [2]posix.FD
 	if !testing.expect_value(t, posix.pipe(&fds), posix.result.OK) {return}
 	defer posix.close(fds[1])
-	_, ok := fill(fds[1])
+	_, ok := fill(fds[1]) // leaves the writer nonblocking
+	if ok && blocking {ok = block(fds[1])}
 	posix.close(fds[0])
 	if !testing.expect(t, ok) {return}
+	alias := posix.dup(fds[1])
+	if !testing.expect(t, alias >= 0) {return}
+	defer posix.close(alias)
+	before := status_flags(alias)
+	if !testing.expect(t, before >= 0) {return}
+	testing.expect_value(t, before & c.int(posix.O_NONBLOCK) == 0, blocking)
 	peer := Peer{fd = fds[1], idle_ms = 2000}
 	got := help(&peer)
+	after := status_flags(alias)
+	testing.expect(t, after >= 0)
+	testing.expect_value(t, after, before) // restored after EPIPE
 	testing.expect_value(t, got.code, 1)
 	testing.expect(t, got.line)
 	testing.expectf(t, got.elapsed < time.Second, "a closed reader was waited for: %v", got.elapsed)
 }
 
 @(test)
-help_over_a_resumed_pipe_is_written_once :: proc(t: ^testing.T) {
+help_over_a_closed_pipe_fails :: proc(t: ^testing.T) {
+	closed_reader(t, false)
+}
+
+@(test)
+help_over_a_closed_blocking_pipe_fails :: proc(t: ^testing.T) {
+	closed_reader(t, true)
+}
+
+@(private = "file")
+resumed_reader :: proc(t: ^testing.T, blocking: bool) {
 	ignore_sigpipe()
 	fds: [2]posix.FD
 	if !testing.expect_value(t, posix.pipe(&fds), posix.result.OK) {return}
 	filled, ok := fill(fds[1])
+	if ok && blocking {ok = block(fds[1])}
+	alias := posix.dup(fds[1])
 	out, err := make([dynamic]u8, 0, filled + len(VALIDATE_HELP_TEXT))
 	defer delete(out)
-	if !testing.expect(t, ok && err == nil) {
+	if !testing.expect(t, ok && alias >= 0 && err == nil) {
+		if alias >= 0 {posix.close(alias)}
 		posix.close(fds[0])
 		posix.close(fds[1])
 		return
@@ -159,10 +217,14 @@ help_over_a_resumed_pipe_is_written_once :: proc(t: ^testing.T) {
 	if !testing.expect(t, reader != nil) {
 		posix.close(fds[0])
 		posix.close(fds[1])
+		posix.close(alias)
 		return
 	}
+	before := status_flags(alias)
 	peer := Peer{fd = fds[1], idle_ms = 3000}
 	got := help(&peer)
+	testing.expect_value(t, status_flags(alias), before)
+	posix.close(alias)
 	posix.close(fds[1]) // the reader ends at the end of the stream
 	thread.destroy(reader)
 	testing.expect_value(t, got.code, 0)
@@ -170,4 +232,14 @@ help_over_a_resumed_pipe_is_written_once :: proc(t: ^testing.T) {
 	if testing.expect_value(t, len(out), filled + len(VALIDATE_HELP_TEXT)) {
 		testing.expect_value(t, string(out[filled:]), VALIDATE_HELP_TEXT)
 	}
+}
+
+@(test)
+help_over_a_resumed_pipe_is_written_once :: proc(t: ^testing.T) {
+	resumed_reader(t, false)
+}
+
+@(test)
+help_over_a_resumed_blocking_pipe_is_written_once :: proc(t: ^testing.T) {
+	resumed_reader(t, true)
 }

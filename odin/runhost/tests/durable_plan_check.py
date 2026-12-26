@@ -126,7 +126,7 @@ MAGIC_LEN, CHECKED_LEN, BINDING_LEN = 8, 200, 232
 BOOT_FIELD, FINGERPRINT_FIELD = slice(152, 168), slice(168, 200)
 MAGIC_PLAN = {"ordinary": b"NOKOPLN1", "model": b"NOKOPLN2", "profile": b"NOKOPLN3"}
 MAGIC_LEGACY = {"ordinary": b"NOKOHST1", "model": b"NOKOHST2", "profile": b"NOKOHST3"}
-BASE_MODEL, ALT_MODEL = "opus-5.5", "opus-5.5-medium"
+BASE_MODEL, ALT_MODEL = "fixture-plan", "fixture-plan-alt"
 MODEL_FLAGS = ["--model", BASE_MODEL, "--allow-model", ALT_MODEL]
 ERROR_LINE = r"noko: workflow {verb}: [a-z_0-9]+\n"
 

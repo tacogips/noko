@@ -98,7 +98,7 @@ def make_fixture(base, fx, writer, default):
             exes[role].chmod(0o755)
         (d / "wf.json").write_text(json.dumps(WF))
         grant = ["--authorize-launch", "--workdir", wd, "--default-profile", default]
-        models = {"claude": FIXTURES[fx][0], "codex": "gpt-6.3-astra", "agy": "gemini-4-neon"}
+        models = {"claude": FIXTURES[fx][0], "codex": "fixture-code", "agy": "fixture-agy"}
         for role in roots:
             grant += ["--profile", role, exes[role], roots[role], "--grant-model", models[role]]
         common = ["--store", store, "--run-id", rid]
@@ -145,7 +145,8 @@ def main():
         make_fixture(fixtures, fx, writers[key], default)
 
     env = dict(os.environ, PROFILE_FIXTURES=str(fixtures))
-    binary = sources.build(ROOT / CONSUMER, work / "authority-replay")
+    reader = sources.reader_tree(work / "reader", extra=(CONSUMER,))
+    binary = sources.build(reader / CONSUMER, work / "authority-replay")
     itf = work / "itf"
     itf.mkdir()
     done = run(["quint", "test", MODEL, "--backend", "rust", "--match", "_run$", "--seed=12345",
@@ -165,7 +166,7 @@ def main():
         print(f"ok: replay {name}", flush=True)
 
     res = run([ROOT / ".raven/raven", "quint", "test", MODEL, "safe", "1000", "60", "12345"],
-              env=dict(env, RAVEN_RUNNER=CONSUMER))
+              env=dict(env, RAVEN_RUNNER=str(reader / CONSUMER)))
     print(res.stdout + res.stderr, flush=True)
     need(res.returncode == 0, "Raven random replay failed")
 
@@ -175,7 +176,7 @@ def main():
     need(res.returncode == 1 and "kind ACTION_REJECTED" in res.stderr, f"missing fixture: {res.stderr}")
 
     for name, (rel, old, new, witness, step, field) in MUTANTS.items():
-        tree = sources.scratch_tree(work / name, [(rel, old, new)], extra=(CONSUMER,))
+        tree = sources.reader_tree(work / name, [(rel, old, new)], extra=(CONSUMER,))
         mutant = sources.build(tree / CONSUMER, work / f"mutant-{name}")
         res = run([mutant, traces[witness]], env=env)
         need(res.returncode == 1 and f" step {step} action " in res.stderr and "kind STATE_MISMATCH" in res.stderr

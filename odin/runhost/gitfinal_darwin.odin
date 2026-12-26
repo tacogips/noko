@@ -57,10 +57,19 @@ gf_target_stat :: proc() -> Gf_Stat {
 }
 
 // The marker scan's visit limit. A driver build can force it to overflow at one
-// named scan; release builds always say the cap.
+// named scan, or give every scan one small limit (GF_VISIT_LIMIT); release
+// builds always say the cap.
 @(private)
 gf_visit_limit :: proc(point: string) -> int {
 	if gf_fault(point) {return 0}
+	when GF_DRIVER {
+		if text := posix.getenv("GF_VISIT_LIMIT"); text != nil {
+			// Decimal digits of a small fixture limit.
+			limit := 0
+			for digit in string(text) {limit = limit * 10 + int(digit - '0')}
+			return limit
+		}
+	}
 	return GF_VISIT_CAP
 }
 
@@ -410,18 +419,26 @@ gf_publish :: proc(s: ^Session, f: ^Gf_Final) -> (reason: gf.Reason, sent: bool)
 	bput(&lb, " ")
 	bput(&lb, string(req.p[:]))
 	bput(&lb, "\nprepare\n")
-	if !lb.ok || !gf_send(child, string(line[:lb.n])) || !gf_expect(child, "prepare: ok\n") {return .Unknown, false}
+	if !lb.ok || !gf_send(child, string(line[:lb.n])) || !gf_expect(child, "prepare: ok\n") {
+		// The lock may be held although the answer did not arrive.
+		gf_abort(child)
+		return .Unknown, false
+	}
 	child.n = 0
 	gf_cut("prepared")
 	// The last boundary. Nothing runs between approval and the commit line.
-	if denied := gf_gate(s, f, false); denied != .None {
-		// EOF before commit aborts the preparation and releases the ref lock.
-		gf_close_stdin(child)
-		_ = gf_child_finish(child)
-		return denied, false
-	}
-	reason, sent = gf_commit(child)
+	reason, sent = gf_conclude(child, gf_gate(s, f, false))
 	if reason == .None {gf_cut("cas")}
+	return reason, sent
+}
+
+// What follows prepare: the commit line when the guard passed, or its denial.
+// Without a commit byte sent the transaction is aborted.
+@(private)
+gf_conclude :: proc(child: ^Gf_Child, denied: gf.Reason) -> (reason: gf.Reason, sent: bool) {
+	reason = denied
+	if denied == .None {reason, sent = gf_commit(child)}
+	if !sent {gf_abort(child)}
 	return reason, sent
 }
 
@@ -617,9 +634,13 @@ gf_finalize :: proc(s: ^Session, a: ^Gf_Args, receipt: Receipt_Data, state: ^Gf_
 		gf_cut("intent")
 	case .Send_Cas, .Settle_Done:
 		// A malformed history is refused as it stands.
-		epoch, eok := gf_epoch(s.host_fd, s.device, gf_visit_limit("gf-visits"))
+		limit, visits := gf_visit_limit("gf-visits"), 0
+		epoch, eok := gf_epoch(s.host_fd, s.device, limit, &visits)
 		if !eok {return gf_fail(.Claim)}
 		if epoch >= GF_EPOCH_CAP {return gf_fail(.Exhausted)}
+		// The marker adds one entry, which every later scan counts. Without room
+		// for it the next guard would refuse the history this writes.
+		if visits >= limit {return gf_fail(.Claim)}
 		cur := state.intent
 		cur.claim.epoch = epoch
 		next, ar := gf.adopt(cur, claim)

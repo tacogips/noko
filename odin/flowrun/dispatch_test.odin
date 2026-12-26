@@ -49,7 +49,7 @@ child_is_exclusive_never_reused_and_removed_whole :: proc(t: ^testing.T) {
 profile_grants_require_a_model_and_a_child_per_dispatch :: proc(t: ^testing.T) {
 	legacy := Grant{executable = "/e", working_dir = "/w", home = "/h"}
 	testing.expect(t, grant_valid(&legacy), "legacy grant unchanged")
-	codex := Grant{executable = "/e", working_dir = "/w", home = "/w/r", model = "gpt-6.3-astra", route = .Codex, child_per_dispatch = true, effort_medium = true}
+	codex := Grant{executable = "/e", working_dir = "/w", home = "/w/r", model = "fixture-route-a", route = .Codex, child_per_dispatch = true, effort_medium = true}
 	testing.expect(t, grant_valid(&codex), "codex profile grant")
 	bad := codex
 	bad.child_per_dispatch = false
@@ -57,7 +57,7 @@ profile_grants_require_a_model_and_a_child_per_dispatch :: proc(t: ^testing.T) {
 	bad = codex
 	bad.model = ""
 	testing.expect(t, !grant_valid(&bad), "profile grants need a model")
-	agy := Grant{executable = "/e", working_dir = "/w", home = "/r", model = "gemini-4-neon", route = .Antigravity, child_per_dispatch = true}
+	agy := Grant{executable = "/e", working_dir = "/w", home = "/r", model = "fixture-route-b", route = .Antigravity, child_per_dispatch = true}
 	testing.expect(t, grant_valid(&agy), "agy profile grant")
 	agy.effort_medium = true
 	testing.expect(t, !grant_valid(&agy), "agy has no supported effort")

@@ -193,8 +193,50 @@ child arguments so child operands cannot redirect store or policy roots.
   holder; anything else stays and is named. A failed rename or directory
   sync after the record is published keeps the plugin and fails, saying whether
   the recorded serial is unchanged, written but not confirmed durable, or not
-  confirmed at all. Recovering such a serial before the next duplicate check
-  is not implemented yet. A tree left without a record by an interrupted
+  confirmed at all. No command recovers such a serial before the next duplicate
+  check yet. The decision in `odin/pluginexec/intent.odin` is modelled and
+  replayed, and its storage and reconciliation are written in
+  `odin/pluginexec/local/recover_darwin.odin`; no command calls them. A confirmed publication
+  settles or advances it only when release evidence bound to that publication,
+  supplied by the caller and never taken from the intent, the file digests or a
+  stage, names the same registry, plugin, version, target and archive digest and
+  the installed path, manifest and tree match. Missing or incomplete evidence
+  blocks and another release is a mismatch; both keep the intent, also when the
+  recorded serial already covers it. A user publication's evidence is its
+  verified sidecar. A project store has none, so its evidence is a receipt in
+  the user store, which nothing reads for trust.
+  * Intents are private files `serial-intents/<SHA-256 of the installed
+    path>.intent` in the user store, receipts `serial-receipts/<same>.json`. An
+    intent is made durable before any effect and never replaces a pending one.
+  * Reconciliation takes the transaction lock and the index lock of the intent's
+    store. It reaches the user store and that store one component at a time
+    without following a link, takes the existing lock files without creating
+    them, reads everything from the held directories and refuses when a path no
+    longer leads to them. It syncs the store before it calls anything absent or
+    confirmed, reads the installed manifest and tree again and requires the
+    evidence record to equal the index record. Only an enabled installed record
+    of the intended folder is followed: a linked or disabled one opens nothing.
+    A missing store or lock, a failed sync, a changed record, missing evidence
+    or a damaged intent keeps the intent. With no intent folder it reads nothing
+    and writes nothing.
+  * An intent is removed in two steps. It is moved to `<same>.capture`, and only
+    the file that was judged is deleted there. Another file that was moved goes
+    back while the intent name is free and otherwise stays captured. A captured
+    intent is reconciled like any other, before the intents, and nothing new is
+    persisted for its path while it exists. The diagnostic names the file that
+    stays. A removal whose folder sync fails is reported as unconfirmed and is
+    not counted as done; after a crash the file may be judged again, which
+    cannot lower a watermark.
+  * A watermark is only raised, for the intent's registry, and the intent goes
+    only after that file is synced and confirmed, or already covers the serial,
+    or nothing was published.
+  * Still open (SYS-B23 part B2b.2): every acquisition path has to reconcile
+    before its duplicate and rollback checks, without writing in a dry run, and
+    write the intent and the project receipt before its effects.
+  The plugin index and a verified sidecar are replaced
+  through the same kind of owned stage, in a `.index.*` or `.sidecar.*` holder
+  beside the file: no staging name is removed before it is created, and a file
+  another writer put in the holder stays and is named. A tree left without a record by an interrupted
   install is removed by the next install, after both removal paths were
   prepared and checked.
   A lock holder reads its store again: a root that cannot be looked up, or is

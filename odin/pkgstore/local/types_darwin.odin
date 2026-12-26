@@ -64,6 +64,14 @@ Scope_Evidence :: struct {
 	packages:   []Verified_Package, // one per lock entry, sorted by name
 }
 
+// What one download left behind.
+Download :: struct {
+	problem:   string, // "" means the file is complete
+	// The download failed after the file was made visible, so it may be lost in
+	// a crash. Nothing tells later whether the name still holds that file.
+	published: bool,
+}
+
 // The existing validated package service and the GitHub download. A non-empty
 // string is a refusal. Results are allocated with the allocator current at the
 // call.
@@ -83,6 +91,9 @@ Services :: struct {
 	// the branch of source. "" means the file is complete. nil means GitHub
 	// sources are unavailable. source borrows for the call.
 	github:       proc(ctx: rawptr, source: reg.Github_Source, revision, path: string) -> string,
+	// As github, also saying whether a failed download left a visible file. When
+	// set it is used instead of github. The bit needs no memory.
+	github_download: proc(ctx: rawptr, source: reg.Github_Source, revision, path: string) -> Download,
 }
 
 // Both streams are owned by the allocator given to run. When a stream could not

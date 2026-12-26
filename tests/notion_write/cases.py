@@ -700,6 +700,138 @@ def changed_siblings(c):
     equal(fake.tree(fake.child_page(root, "T")), normalize(blocks), "tree")
     equal(fake.problems, [], "no limit broken")
 
+    swapped_siblings(c)
+    reused_ids(c)
+
+
+def published(c, blocks, page_size=100, before=None, change=None, appended=None):
+    """The publish of blocks below the root. before sees each listing request
+    ahead of Notion, change and appended its answer to a listing or an append."""
+    fake = Fake(page_size=page_size)
+    fake.count = 0xabcde0  # the ids get letters, so that one has other spellings
+    root = fake.root()
+    listings = []
+
+    def script(request):
+        listing = request["method"] == "GET"
+        if listing:
+            listings.append(request["path"])
+            if before:
+                before(fake, root, len(listings))
+        made = fake(request)
+        edit = change if listing else appended if request["method"] == "PATCH" else None
+        if edit is None:
+            return made
+        data = json.loads(made["body"])
+        edit(fake, root, data, len(listings))
+        return answer(data)
+
+    with c.server(script=script) as server:
+        r = c.notion("publishPage", "-", servers={API: server}, stdin=json.dumps(
+            {"parentId": root, "title": "T", "children": blocks}).encode())
+    return r, server, fake, root
+
+
+def writes_of(server):
+    return [q["path"] for q in server.requests if q["method"] == "PATCH"]
+
+
+def refused_after(r, server, fake, root, targets, listings, label):
+    """A partial BAD_RESPONSE with no repeat: exactly the appends to targets and
+    that many listings were sent."""
+    e = failed(r, "BAD_RESPONSE", 6, "partial", False)
+    require("retryAfterSeconds" not in e, label)
+    equal(writes_of(server), [f"/v1/blocks/{t}/children" for t in targets], f"{label}: the appends")
+    equal(len([q for q in server.requests if q["method"] == "GET"]), listings, f"{label}: the listings")
+    equal(fake.problems, [], f"{label}: no limit broken")
+
+
+def swapped_siblings(c):
+    """Two siblings of one kind that changed places are told apart by their text,
+    so that no deferred block lands in the other branch."""
+    blocks = [toggle(bullet("Alpha", bullet("Inner", paragraph("alpha deep"))),
+                     bullet("Beta", bullet("Inner", paragraph("beta deep"))))]
+
+    def swap(fake, root, number):
+        if number == 1:
+            outer = fake.nodes[fake.child_page(root, "T")]["children"][0]
+            fake.nodes[outer]["children"].reverse()
+
+    def resegment(fake, root, data, number):
+        for block in data["results"]:
+            body = block[block["type"]]
+            parts = []
+            for part in body.get("rich_text", []):
+                content = part["text"]["content"]
+                for piece in (content[:2], "", content[2:]):
+                    parts.append({"type": "text", "text": {"content": piece, "link": None},
+                                  "annotations": {"bold": False}, "plain_text": piece, "href": None})
+            body["rich_text"] = parts
+            body["color"] = "default"
+
+    for page_size in (100, 1):
+        r, server, fake, root = published(c, blocks, page_size, before=swap)
+        page = fake.child_page(root, "T")
+        refused_after(r, server, fake, root, [page], 1, f"swapped, {page_size} a page")
+        r, server, fake, root = published(c, blocks, page_size, change=resegment)
+        equal(r.code, 0, f"other segments: {r.out[:600]!r} {fake.problems}")
+        equal(fake.tree(fake.child_page(root, "T")), normalize(blocks), "other segments: tree")
+
+
+def reused_ids(c):
+    """An id that the publish already has for the page or a block is refused
+    before it is used, in any spelling."""
+    first = []
+
+    def compact(identifier):
+        return identifier.replace("-", "").upper()
+
+    def mixed(identifier):
+        return identifier.replace("b", "B")
+
+    for spelling in (str, compact, mixed):
+        first.clear()
+
+        def again(fake, root, data, number):
+            if number == 2:
+                first.append(data["results"][0]["id"])
+            if number == 3:
+                require(spelling is str or spelling(first[0]) != first[0], "no other spelling")
+                data["results"][0]["id"] = spelling(first[0])
+
+        r, server, fake, root = published(c, SIBLINGS, change=again)
+        page = fake.child_page(root, "T")
+        label = f"a sibling branch's id, {spelling.__name__}"
+        refused_after(r, server, fake, root, [page, first[0]], 3, label)
+        outer = fake.nodes[page]["children"][0]
+        left, right = fake.nodes[outer]["children"]
+        held = [fake.tree(fake.nodes[inner]["children"][0]) for inner in (left, right)]
+        equal(held, [normalize([paragraph("deep")]), []], f"{label}: what each paragraph holds")
+
+        def page_id(fake, root, data, number):
+            data["results"][0]["id"] = spelling(fake.child_page(root, "T"))
+
+        def ancestor(fake, root, data, number):
+            if number == 2:
+                data["results"][0]["id"] = spelling(fake.nodes[fake.child_page(root, "T")]["children"][0])
+
+        for label, edits, listings in (("the page in an append answer", {"appended": page_id}, 0),
+                                       ("an ancestor in a listing", {"change": ancestor}, 2)):
+            r, server, fake, root = published(c, SIBLINGS, **edits)
+            refused_after(r, server, fake, root, [fake.child_page(root, "T")], listings,
+                          f"{label}, {spelling.__name__}")
+
+    # One parent that takes two appends keeps its one id. Bytes make the cut, as
+    # in large, so that the ceiling on the count has no part in it.
+    code = [{"type": "code", "code": {"language": "x" * 4960 + f"{n:02d}"}} for n in range(80)]
+    blocks = [toggle(toggle(toggle(*code)))]
+    r, server, fake, root = published(c, blocks)
+    equal(r.code, 0, f"two appends to one parent: {r.out[:600]!r} {fake.problems}")
+    equal(fake.tree(fake.child_page(root, "T")), normalize(blocks), "two appends: tree")
+    sent = writes_of(server)
+    equal((len(sent), sent[1] == sent[2]), (3, True), "two appends to one parent")
+    equal(fake.appends, [1, 79, 1], "two appends: cuts")
+
 
 DEFERRED = {"bulleted_list_item": {"rich_text": [], "children": [
     {"toggle": {"rich_text": [], "children": [{"paragraph": {"rich_text": [], "children": [paragraph("deep")]}}]}}]}}

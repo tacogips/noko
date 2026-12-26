@@ -324,6 +324,194 @@ def search_offsets(c, page, after):
           {"items": [], "next_cursor": None}, "a search of no notes")
 
 
+# MAX_CONTENT of apple.odin, the UTF-8 bytes of one note.
+NOTE_LIMIT = 25_165_824
+# "needle" and this many three-byte characters are exactly the limit.
+WIDE = 8_388_606
+
+
+def repeated(head, unit, times, tail=""):
+    return {"head": head, "unit": unit, "times": times, "tail": tail}
+
+
+def built(body):
+    return body["head"] + body["unit"] * body["times"] + body["tail"] if isinstance(body, dict) else body
+
+
+def search_limits(c):
+    """A selected hit over the limit of one note is refused before it is read
+    again. What is not returned is not judged."""
+    exact = repeated("needle", "\u30c6", WIDE)
+    wide = repeated("needle", "\u30c6", WIDE, "z")
+    plain = repeated("needle", "z", NOTE_LIMIT - len("needle") + 1)
+    pairs = repeated("needle", "\U0001F600", (NOTE_LIMIT - 8) // 4, "zz")
+    full = repeated("needle", "z", NOTE_LIMIT - len("needle"))
+    equal([len(built(b).encode()) - NOTE_LIMIT for b in (exact, wide, plain, pairs, full)], [0, 1, 1, 0, 0],
+          "sizes of the fixtures")
+
+    def run(*entries, first=20, after=(), **extra):
+        return c.apple("notes", "search", "--query", "needle", "--first", str(first), *after,
+                       world=notes_world(*entries, count_bodies=True, **extra))
+
+    def reads(result):
+        return [line for line in result.log.splitlines() if line.startswith("EVENT read ")]
+
+    # At the limit: the snippet and the traffic of any hit.
+    for body, snippet in ((exact, "needle" + "\u30c6" * 40), (pairs, "needle" + "\U0001F600" * 20),
+                          (full, "needle" + "z" * 40)):
+        result = run(note("1", body))
+        equal(result.data()["items"], [{"id": "1", "name": "n-1", "snippet": snippet}], "a hit at the limit")
+        require(notes_traffic(result.log, [built(body)], ["1"]), f"traffic at the limit: {result.log[-2000:]}")
+    # More units than the limit are over it in bytes: not one unit is counted.
+    result = run(note("1", plain), trap_units=NOTE_LIMIT)
+    require("EVENT scan " not in result.log, f"an oversized body was scanned: {result.log[-2000:]}")
+    result.failed("FILE_TOO_LARGE", 2)
+    equal(reads(result), [], "reads of a page refused by its length")
+    # One byte over, alone or behind a hit of the same page: no note is read.
+    for entries in ([note("1", wide)], [note("1", "needle"), note("2", plain)]):
+        result = run(*entries)
+        result.failed("FILE_TOO_LARGE", 2)
+        equal(reads(result), [], "reads of a refused page")
+    # Not returned, so not judged: a note that is no hit, and the look ahead.
+    for entries in ([note("1", repeated("", "z", NOTE_LIMIT + 1)), note("2", "needle")],
+                    [note("2", "needle"), note("3", plain)]):
+        result = run(*entries, first=1)
+        equal([h["id"] for h in result.data()["items"]], ["2"], "the hit beside an oversized note")
+        require(notes_traffic(result.log, [built(e["body"]) for e in entries], ["2"]),
+                f"traffic beside an oversized note: {result.log[-2000:]}")
+    # A later page skips the oversized hit of an earlier one.
+    cursor = run(note("1", "needle"), note("2", "needle"), first=1).data()["next_cursor"]
+    result = run(note("1", plain), note("2", "needle"), first=1, after=("--after", cursor))
+    equal([h["id"] for h in result.data()["items"]], ["2"], "the page behind an oversized hit")
+    equal(reads(result), ["EVENT read body 2", "EVENT read name 2"], "reads of the later page")
+    # The note grew after the bulk call.
+    result = run({**note("1", "needle"), "later": plain})
+    result.failed("FILE_TOO_LARGE", 2)
+    equal(reads(result), ["EVENT read body 1"], "reads of a note that grew")
+    search_reply_limit(c)
+
+
+# MAX_OUTPUT of apple.odin, the bytes of one list reply.
+REPLY_LIMIT = 2_097_152
+
+
+def search_reply_limit(c):
+    """A snippet holds the whole query, and U+007F is six bytes in a reply. A page
+    whose copies of the query alone are over the reply limit is refused before a
+    note is read by identifier."""
+    query = "\x7f" * 4096
+    copy = 6 * len(query)
+    require(85 * copy < REPLY_LIMIT < 86 * copy, "sizes of the reply fixtures")
+
+    def world(count, **first_note):
+        entries = [note(str(i), query) for i in range(1, count + 1)]
+        entries[0].update(first_note)
+        return notes_world(*entries, count_bodies=True)
+
+    def run(entries, first):
+        return c.apple("notes", "search", "--query", query, "--first", str(first), world=entries)
+
+    def traffic(result, count, ids):
+        require(notes_traffic(result.log, [query] * count, ids),
+                f"traffic of {count} notes and {len(ids)} hits read: {result.log[-2000:]}")
+
+    # Stable, and with a first note that would have grown before its own read.
+    for first_note in ({}, {"later": query * 2}):
+        result = run(world(86, **first_note), 100)
+        result.failed("FILE_TOO_LARGE", 2)
+        traffic(result, 86, [])
+    # One hit fewer fits, whether the page is cut or the hits end there.
+    ids = [str(i) for i in range(1, 86)]
+    for count, first, more in ((86, 85, True), (85, 100, False)):
+        result = run(world(count), first)
+        data = result.data()
+        equal([h["id"] for h in data["items"]], ids, f"the hits of {count} notes")
+        require(all(h["snippet"] == query for h in data["items"]), "a snippet that is not the query")
+        equal(data["next_cursor"] is not None, more, f"a cursor after {count} notes")
+        traffic(result, count, ids)
+    search_reply_growth(c, query)
+
+
+def reply_size(rows):
+    """The bytes of a last page on standard output: compact ASCII JSON, in which
+    U+007F is escaped, and the line end of the fake."""
+    items = [{"id": i, "name": name, "snippet": snippet} for i, name, snippet in rows]
+    return len(json.dumps({"ok": True, "value": {"more": False, "items": items}}, separators=(",", ":"))) + 1
+
+
+def search_reply_growth(c, query):
+    """85 hits pass the query check. The ids, then each snippet and name, decide
+    how far the page is read before it is known to be over the reply limit."""
+    ids = [str(i) for i in range(1, 86)]
+    padded = [i.zfill(64) for i in ids]
+    wide = "\u30c6" * 40 + query + "\u30c6" * 40
+    long_name = "\x7f" * 900
+    plain = [(i, "n-" + i, query) for i in ids]
+    widened = [(i, "n-" + i, wide) for i in ids[:10]] + [(i, "", query) for i in ids[10:]]
+    # Sizes less the line end, against the limit: what each step of a case knows.
+    require(reply_size([(i, "", query) for i in padded]) - 1 > REPLY_LIMIT, "the padded ids alone")
+    require(reply_size([(i, "", query) for i in ids]) - 1 <= REPLY_LIMIT, "the ordinary ids")
+    require(reply_size([("1", long_name, query)] + [(i, "", query) for i in ids[1:]]) - 1 > REPLY_LIMIT,
+            "the long first name")
+    require(reply_size(widened) - 1 <= REPLY_LIMIT, "ten wide snippets")
+    require(reply_size(widened[:10] + [("11", "", wide)] + widened[11:]) - 1 > REPLY_LIMIT, "the eleventh")
+
+    def run(entries):
+        result = c.apple("notes", "search", "--query", query, "--first", "100",
+                         world=notes_world(*entries, count_bodies=True))
+        noted = sorted(line for line in result.log.splitlines()
+                       if line.startswith(("EVENT bulk ", "EVENT acquired ", "EVENT read ")))
+        return result, noted
+
+    def expected(entries, reads):
+        size = sum(len(e["body"].encode()) for e in entries)
+        return sorted(["EVENT bulk id", "EVENT bulk body", f"EVENT acquired {len(entries)} {size}"]
+                      + [f"EVENT read {read}" for read in reads])
+
+    def pairs(hits):
+        return [f"{what} {hit}" for hit in hits for what in ("body", "name")]
+
+    def refused(entries, reads, what):
+        result, noted = run(entries)
+        result.failed("FILE_TOO_LARGE", 2)
+        require(not result.json.get("data"), f"a page of a refused search: {what}")
+        equal(noted, expected(entries, reads), f"traffic refused by {what}")
+
+    def notes_of(numbers):
+        return [note(i, query) for i in numbers]
+
+    for grown in ({}, {"later": query * 2}):
+        entries = notes_of(padded)
+        entries[0].update(grown)
+        refused(entries, [], "the ids")
+    entries = notes_of(ids)
+    entries[0]["name"] = long_name
+    refused(entries, pairs(["1"]), "the first name")
+    entries = notes_of(ids)
+    for entry in entries[:11]:
+        entry["later"] = wide
+    refused(entries, pairs(ids[:10]) + ["body 11"], "the eleventh snippet")
+
+    # Wide in the bulk answer and short when read: the page fits.
+    entries = notes_of(ids)
+    for entry in entries[:11]:
+        entry.update(body=wide, later=query)
+    result, noted = run(entries)
+    equal([(h["id"], h["name"], h["snippet"]) for h in result.data()["items"]], plain, "the shrunk page")
+    equal(noted, expected(entries, pairs(ids)), "traffic of the shrunk page")
+
+    # Exactly the limit is returned whole.
+    exact = [("1", "A" * 4853, query)] + plain[1:]
+    equal(reply_size(exact), REPLY_LIMIT, "size of the exact page")
+    entries = notes_of(ids)
+    entries[0]["name"] = exact[0][1]
+    result, noted = run(entries)
+    data = result.data()
+    equal([(h["id"], h["name"], h["snippet"]) for h in data["items"]], exact, "the exact page")
+    equal(data["next_cursor"], None, "a cursor after the exact page")
+    equal(noted, expected(entries, pairs(ids)), "traffic of the exact page")
+
+
 def reordered_notes(c):
     """A reorder between two events never pairs one note's identifier with another's values."""
     dates = ["2026-01-01T00:00:00Z", "2026-02-02T00:00:00Z"]
@@ -686,8 +874,8 @@ def lost_output_controls():
     equal(len(raised.__notes__), 2, "ownership control hung child, the refused kill and the wait")
 
 
-CASES = [transport, calendar, calendar_denied, reminders, notes, search, reordered_notes, mail_tree, mail_body,
-         paging, injection, permissions, deadline, output_limit, child_failure, shipped]
+CASES = [transport, calendar, calendar_denied, reminders, notes, search, search_limits, reordered_notes,
+         mail_tree, mail_body, paging, injection, permissions, deadline, output_limit, child_failure, shipped]
 
 
 class Run:

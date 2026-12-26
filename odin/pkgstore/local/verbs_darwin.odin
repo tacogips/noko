@@ -274,11 +274,20 @@ reacquire :: proc(w: ^Work, paths: Paths, e: Entry, pinned: bool) -> (c: Candida
 		// Staging replaces the tree, so copy it aside before admission.
 		stage, made := new_stage(w)
 		if !made {return c, "cannot create package staging"}
+		// An index, not a pointer: the list can grow.
+		registered := len(w.stages) - 1
 		parent, found := open_dir(stage)
 		if found != .Found {return c, "cannot create package staging"}
 		defer close_fd(parent)
-		if _, _, copied := copy_into(join(paths.store_root, view.installed_key(e.name)), parent, "tree"); !copied {return c, "installed package is unavailable"}
-		c, err = admit_directory(w, join(stage, "tree"), e.source_kind, e.reference)
+		tree := join(stage, "tree")
+		if tree == "" {return c, OUT_OF_MEMORY}
+		if _, _, copied := copy_into(w, join(paths.store_root, view.installed_key(e.name)), parent, "tree", tree); !copied {
+			// The unverified directory is inside the stage, so removing the
+			// stage would remove whatever holds that name now.
+			if w.residual.left {w.stages[registered].retained = true}
+			return c, "installed package is unavailable"
+		}
+		c, err = admit_directory(w, tree, e.source_kind, e.reference)
 	case KIND_GITHUB:
 		source, ok := reg.parse_github(e.reference)
 		if !ok {return c, "invalid GitHub package URL"}
@@ -651,7 +660,7 @@ checkout :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
 	owned_stage := false
 	defer if owned_stage {_ = remove_owned(parent, stage, stage_id, trash)}
 	copied_ok: bool
-	stage_id, owned_stage, copied_ok = copy_into(source, parent, stage)
+	stage_id, owned_stage, copied_ok = copy_into(w, source, parent, stage, staged_path)
 	if !copied_ok {return refuse("copying the package failed")}
 	copied, refused := w.services.validate(w.services.ctx, staged_path)
 	if refused != "" {return refuse(refused)}
@@ -825,6 +834,12 @@ execute :: proc(w: ^Work, o: Options) -> (code: int, out, err: string) {
 	context.temp_allocator = context.allocator
 	defer work_destroy(w)
 	code, out, err = dispatch(w, o)
+	if w.residual.left {
+		kept := string(w.residual.path[:w.residual.length])
+		code = max(code, 1)
+		err = fmt.aprintf("%s; an unverified directory was left at %s\n", strings.trim_suffix(err, "\n"), kept)
+		if err == "" {return code, out, LOST_RECOVERY}
+	}
 	// A result assembled from a lost allocation is not reported as success. A
 	// change that already happened keeps its own report.
 	// A run has already written its own report.

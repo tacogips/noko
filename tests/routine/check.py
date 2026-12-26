@@ -785,6 +785,9 @@ TRACES = {
     "fail-finish": ("selection", "owner", "roots"),
     "fail-close": ("selection", "owner", "owner", "roots"),
     "stuck-close": ("selection", "owner", "owner", "owner"),
+    # The owner is consumed by the failed release, so it is not tried again.
+    "fail-cleanup": ("selection", "owner", "roots"),
+    "fail-roots": ("selection", "owner", "roots"),
 }
 for number, (fault, released) in enumerate(TRACES.items()):
     create = create_args(request=56 + number)
@@ -798,15 +801,22 @@ for number, (fault, released) in enumerate(TRACES.items()):
     require(rows(LATE) == one and replayed["id"] in [row[0] for row in one[0]], f"{fault}: replay wrote again")
 
 # The same release under the loopback host.
-paused = ok(LATE, *create_args(request=60))
-ok(LATE, *edit("disable", paused["id"], 61, 1))
-status, payload, _ = ask(LATE, writes("set-status", 62, bound(paused["id"], 2)),
-                         document("setRoutineStatus", "routineId"), binary=FAULTY,
-                         extra={"NOKO_ROUTINE_FAULT": "fail-close"},
-                         variables={"input": {"routineId": paused["id"], "status": "ACTIVE"}})
-require(extensions(payload) == {"code": "ROUTINE_IO_FAILURE", "reason": "committed-unreleased"},
-        f"late release over HTTP {payload}")
-require(ok(LATE, "inspect", paused["id"])["revision"] == "3", "the commit is kept")
+for number, fault in enumerate(("fail-close", "fail-cleanup", "fail-roots")):
+    first = 70 + 3 * number
+    paused = ok(LATE, *create_args(request=first))
+    ok(LATE, *edit("disable", paused["id"], first + 1, 1))
+    tail = writes("set-status", first + 2, bound(paused["id"], 2))
+    wanted = {"input": {"routineId": paused["id"], "status": "ACTIVE"}}
+    injected = {"NOKO_ROUTINE_FAULT": fault}
+    activate = document("setRoutineStatus", "routineId")
+    status, payload, _ = ask(LATE, tail, activate, binary=FAULTY, extra=injected, variables=wanted)
+    require(extensions(payload) == {"code": "ROUTINE_IO_FAILURE", "reason": "committed-unreleased"},
+            f"{fault}: late release over HTTP {payload}")
+    require(ok(LATE, "inspect", paused["id"])["revision"] == "3", f"{fault}: the commit is kept")
+    once = rows(LATE)
+    status, payload, _ = ask(LATE, tail, activate, binary=FAULTY, extra=injected, variables=wanted)
+    require(status == 200 and "errors" not in json.loads(payload) and rows(LATE) == once,
+            f"{fault}: replay over HTTP {status} {payload}")
 
 # A due routine is not reported eligible when its admission cannot be released.
 DUE = new_root("due")

@@ -176,16 +176,17 @@ text_list :: proc(v: Value, key: string) -> []string {
 @(private)
 Hits :: struct {
 	rows:    [dynamic]Value,
+	indexed: [dynamic]bool, // per row: read from a registry index, so discover finds it
 	matches: [dynamic]idx.Match,
 	read:    u64, // aggregate index bytes
 	// lifetime: owned by the caller and outlives these hits. nil unless an offer is looked up.
 	watch:   ^Offer_Watch,
 }
 
-// rows and matches grow together, so every match.ref names its row. false means
-// nothing was added for want of memory.
+// rows, indexed and matches grow together, so every match.ref names its row.
+// at >= 0 replaces that row. false means nothing was added for want of memory.
 @(private)
-add_hit :: proc(h: ^Hits, row: Value, registry, root: string) -> bool {
+add_hit :: proc(h: ^Hits, row: Value, registry, root: string, indexed: bool, at := -1) -> bool {
 	typed := row
 	ids := text_list(typed, "workflowIds")
 	if len(ids) == 0 {
@@ -206,25 +207,31 @@ add_hit :: proc(h: ^Hits, row: Value, registry, root: string) -> bool {
 			if kind := text_of(execution, "kind"); kind != "" {append(&terms, kind)}
 		}
 	}
+	match := idx.Match {
+		name = text_of(typed, "name"),
+		directory = text_of(typed, "directory"),
+		title = text_of(typed, "title"),
+		description = text_of(typed, "description"),
+		tags = text_list(typed, "tags"),
+		backends = text_list(typed, "backends"),
+		workflow_ids = ids,
+		terms = terms[:],
+		registry = registry,
+		root = root,
+		ref = at if at >= 0 else len(h.rows),
+	}
+	if at >= 0 {
+		h.rows[at], h.indexed[at], h.matches[at] = typed, indexed, match
+		return true
+	}
 	if _, failed := append(&h.rows, typed); failed != nil {return false}
-	_, unmatched := append(
-		&h.matches,
-		idx.Match {
-			name = text_of(typed, "name"),
-			directory = text_of(typed, "directory"),
-			title = text_of(typed, "title"),
-			description = text_of(typed, "description"),
-			tags = text_list(typed, "tags"),
-			backends = text_list(typed, "backends"),
-			workflow_ids = ids,
-			terms = terms[:],
-			registry = registry,
-			root = root,
-			ref = len(h.rows) - 1,
-		},
-	)
-	if unmatched != nil {
+	if _, failed := append(&h.indexed, indexed); failed != nil {
 		pop(&h.rows)
+		return false
+	}
+	if _, failed := append(&h.matches, match); failed != nil {
+		pop(&h.rows)
+		pop(&h.indexed)
 		return false
 	}
 	return true
@@ -248,7 +255,7 @@ search_roots :: proc(config_root, home, wanted: string, h: ^Hits, stamp: ^string
 		if r.has_local && r.local == "" {return false, "empty registry localPath"}
 	}
 	visited := make(map[string]bool)
-	seen := make(map[string]bool)
+	seen := make(map[string]int) // the row of each registry, name and directory
 	for r in selected {
 		candidates := candidate_paths(config_root, home, r)
 		for path in candidates {
@@ -291,17 +298,88 @@ search_roots :: proc(config_root, home, wanted: string, h: ^Hits, stamp: ^string
 				continue
 			}
 			usable = true
+			// A root without an index is for browsing: discover skips it, so it
+			// offers no identity to install.
+			indexed := result == .Found
 			for row in rows {
-				if h.watch != nil {watch_row(h.watch, row, r.id, path)}
+				if h.watch != nil && indexed {watch_row(h.watch, row, r.id, path)}
 				key := strings.concatenate({r.id, "\x00", text_of(row, "name"), "\x00", text_of(row, "directory")})
-				if key in seen {continue}
-				seen[key] = true
+				if at, found := seen[key]; found {
+					// The indexed row of a key is the one an install reads.
+					if indexed && !h.indexed[at] && !add_hit(h, row, r.id, path, true, at) {return false, "out of memory"}
+					continue
+				}
 				if len(h.rows) >= INDEX_ROWS {return false, "too many registry rows"}
-				if !add_hit(h, row, r.id, path) {return false, "out of memory"}
+				if !add_hit(h, row, r.id, path, indexed) {return false, "out of memory"}
+				seen[key] = len(h.rows) - 1
 			}
 		}
 	}
 	return usable, ""
+}
+
+// What one reading of the configured roots selects. lifetime: all of it lives in
+// the context allocator of the reading.
+@(private)
+Sample :: struct {
+	rows:     [dynamic]Value,
+	indexed:  [dynamic]bool, // per row, as in Hits
+	selected: []idx.Match, // the rows to show, in order; ref names the row
+}
+
+// The matches with exactly this name and version; "" admits every one. Refs
+// keep naming rows.
+@(private)
+exact_matches :: proc(all: []idx.Match, rows: []Value, name, version: string) -> []idx.Match {
+	if name == "" && version == "" {return all}
+	out := make([dynamic]idx.Match)
+	for m in all {
+		if name != "" && m.name != name {continue}
+		if version != "" && text_of(rows[m.ref], "version") != version {continue}
+		append(&out, m)
+	}
+	return out[:]
+}
+
+// The roots of one scope and, with all, of the other, merged, filtered and cut as
+// `--all` does. name and version select exactly, before any cut. usable: the primary scope has a root; without one nothing else is
+// read. watch, when set, sees every identity, also those the cut leaves out.
+@(private)
+search_sample :: proc(
+	primary, other, home, wanted: string,
+	filter: idx.Filter,
+	limit: u64,
+	all: bool,
+	watch: ^Offer_Watch,
+	stamp: ^strings.Builder,
+	name := "",
+	version := "",
+) -> (sample: Sample, usable: bool, err: string) {
+	first: Hits
+	first.watch = watch
+	usable, err = search_roots(primary, home, wanted, &first, stamp)
+	if err != "" || !usable {return}
+	sample.selected = idx.select_matches(exact_matches(first.matches[:], first.rows[:], name, version), filter, limit)
+	sample.rows, sample.indexed = first.rows, first.indexed
+	if !all {return}
+	second: Hits
+	second.read = first.read
+	second.watch = watch
+	if _, failed := search_roots(other, home, wanted, &second, stamp); failed != "" {return sample, usable, failed}
+	base := len(sample.rows)
+	append(&sample.rows, ..second.rows[:])
+	append(&sample.indexed, ..second.indexed[:])
+	// Every shifted ref below needs its row.
+	if len(sample.rows) != base + len(second.rows) || len(sample.indexed) != len(sample.rows) {return sample, usable, "out of memory"}
+	combined := make([dynamic]idx.Match)
+	append(&combined, ..sample.selected)
+	for m in idx.select_matches(exact_matches(second.matches[:], second.rows[:], name, version), {}, max(u64)) {
+		shifted := m
+		shifted.ref += base
+		append(&combined, shifted)
+	}
+	sample.selected = idx.dedupe_identity(idx.select_matches(combined[:], filter, limit))
+	return
 }
 
 @(private)
@@ -311,30 +389,10 @@ search_once :: proc(c: Command, cwd, home: string, limit: u64) -> (output, stamp
 	if c.scope == "user" {primary, other = home, cwd}
 	wanted := c.registry if c.has_registry else ""
 	filter := idx.Filter{c.operands[0] if len(c.operands) == 1 else "", c.tags, c.backends}
-	first: Hits
-	usable, problem := search_roots(primary, home, wanted, &first, &evidence)
+	sample, usable, problem := search_sample(primary, other, home, wanted, filter, limit, c.all, nil, &evidence)
 	if problem != "" {return "", "", problem}
 	if !usable {return "", "", "no local registry roots found"}
-	selected := idx.select_matches(first.matches[:], filter, limit)
-	rows := first.rows
-	if c.all {
-		second: Hits
-		second.read = first.read
-		_, failed := search_roots(other, home, wanted, &second, &evidence)
-		if failed != "" {return "", "", failed}
-		base := len(rows)
-		append(&rows, ..second.rows[:])
-		// Every shifted ref below needs its row.
-		if len(rows) != base + len(second.rows) {return "", "", "out of memory"}
-		combined := make([dynamic]idx.Match)
-		append(&combined, ..selected)
-		for m in idx.select_matches(second.matches[:], {}, max(u64)) {
-			shifted := m
-			shifted.ref += base
-			append(&combined, shifted)
-		}
-		selected = idx.dedupe_identity(idx.select_matches(combined[:], filter, limit))
-	}
+	selected, rows := sample.selected, sample.rows
 	if c.json {
 		items, failed := make([]Value, len(selected))
 		if failed != nil || len(items) != len(selected) {return "", "", "out of memory"}
