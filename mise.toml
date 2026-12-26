@@ -3022,7 +3022,7 @@ for mode in $check_modes; do
   odin test odin/noderun $flags -out:"$d/noderun-$mode" > "$d/noderun-$mode.log" 2>&1 || { cat "$d/noderun-$mode.log"; exit 1; }
   grep -q "Finished 8 tests" "$d/noderun-$mode.log"
   odin test odin/noderun/host $flags -out:"$d/host-$mode" > "$d/host-$mode.log" 2>&1 || { cat "$d/host-$mode.log"; exit 1; }
-  grep -q "Finished 2 tests" "$d/host-$mode.log"
+  grep -q "Finished 3 tests" "$d/host-$mode.log"
   odin test tests/single_node_execution/native $flags -out:"$d/native-$mode" > "$d/native-$mode.log" 2>&1 || { cat "$d/native-$mode.log"; exit 1; }
   grep -q "Finished 2 tests" "$d/native-$mode.log"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,noderun,host -o:"$mode" -out:"$d/noko-$mode"
@@ -6275,7 +6275,8 @@ if [ -n "$check_release" ]; then
 fi
 python -B tests/container_steps/check.py process "$check_noko" "$scratch"
 python -B tests/container_steps/check.py noko "$check_noko" "$work/none/driver" "$scratch"
-python -B tests/container_steps/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/container_steps/mutations.py "$scratch/mutations" "$root/container-logs.${scratch##*/}"
 '''
 
 [tasks."verify:known-faults-tools"]
@@ -6762,7 +6763,8 @@ if [ -n "$check_release" ]; then
 fi
 python -B tests/state_steps/check.py process "$check_noko" "$scratch"
 python -B tests/state_steps/check.py noko "$check_noko" "$work/none/driver" "$scratch"
-python -B tests/state_steps/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/state_steps/mutations.py "$scratch/mutations" "$root/state-logs.${scratch##*/}"
 '''
 
 [tasks."verify:git-steps"]
@@ -6814,7 +6816,8 @@ if [ -n "$check_release" ]; then
 fi
 python -B tests/git_steps/check.py process "$check_noko" "$scratch"
 python -B tests/git_steps/check.py noko "$check_noko" "$scratch"
-python -B tests/git_steps/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/git_steps/mutations.py "$scratch/mutations" "$root/git-logs.${scratch##*/}"
 '''
 
 [tasks."verify:plugin-steps"]
@@ -6969,5 +6972,6 @@ if [ -n "$check_release" ]; then
   python -B tests/step_combinations/check.py process "$work/speed/driver" "$scratch"
 fi
 python -B tests/step_combinations/check.py noko "$check_noko" "$scratch"
-python -B tests/step_combinations/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/step_combinations/mutations.py "$scratch/mutations" "$root/combination-logs.${scratch##*/}"
 '''

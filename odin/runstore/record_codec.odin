@@ -2,6 +2,7 @@ package runstore
 
 import rs "../runstate"
 import fc "../flowcore"
+import "core:time"
 
 
 // Wire tags are fixed by design.md independent of Odin enum ordering. Fail
@@ -162,6 +163,27 @@ when ODIN_TEST {
 	frame_checks: int
 	@(private, thread_local)
 	frame_inputs: int // digest input updates of the frames checked
+	@(private, thread_local)
+	frame_input_bytes: int // bytes those updates hashed
+	@(private, thread_local)
+	frame_hash_ns: i64 // time inside those updates
+	@(private, thread_local)
+	full_flushes: int // F_FULLFSYNC requests
+	@(private, thread_local)
+	full_flush_ns: i64
+}
+
+// The clock of the cost counters. Only a test build reads it; elsewhere both
+// are empty and nothing here is a production clock.
+@(private)
+cost_start :: proc "contextless" () -> (start: time.Tick) {
+	when ODIN_TEST {start = time.tick_now()}
+	return
+}
+
+@(private)
+cost_add :: proc "contextless" (total: ^i64, start: time.Tick) {
+	when ODIN_TEST {total^ += i64(time.tick_since(start))}
 }
 
 // Checks byte tags and slot counts; production replay must still check the

@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""mutations.py WORK: each control edits one line of a staged copy of the
-sources and must make its named check fail for the stated reason. The unedited
-copy must pass that check first. The checkout is never edited."""
+"""mutations.py WORK [LOGS]: each control edits one line of a staged copy of the sources
+and must make its named check fail for the stated reason. The unedited copy must pass
+that check first. The checkout is never edited. The runner, its verdicts and the logs
+are those of tests/command_steps/mutations.py."""
 import importlib.util
 from pathlib import Path
 import shutil
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.append(str(ROOT / "tests" / "command_steps"))
-from children import run_jobs  # noqa: E402
-
 # The staging and test runners of the command controls.
 _spec = importlib.util.spec_from_file_location("command_controls", ROOT / "tests" / "command_steps" / "mutations.py")
 cm = importlib.util.module_from_spec(_spec)
@@ -39,25 +37,16 @@ def case(name):
             return code, "BUILD FAILED " + text
         return cm.sh([sys.executable, "-B", "tests/step_combinations/check.py", "case", name, str(out),
                       str(copy / "scratch")], copy)
-    return run
+    return cm.judged_by_case(run, "step_combinations", name)
 
 
-def stopped_replay(copy):
-    """The model's stop run, replayed by a runner of the staged sources."""
-    runner = copy / "replay-bin"
-    code, text = cm.sh(["odin", "build", "odin/stepgrant/replay", *cm.check_modes.plain(), "-out:" + str(runner)], copy)
-    if code != 0:
-        return code, "BUILD FAILED " + text
-    traces = copy / "traces"
-    traces.mkdir(exist_ok=True)
-    code, text = cm.sh(["quint", "test", str(copy / "odin/stepgrant/step_grants.qnt"), "--backend=rust",
-                        "--match", "^stop_run$", "--seed=12345", "--out-itf", str(traces / "{test}.itf.json")], copy)
-    if code != 0:
-        return code, "TRACES FAILED " + text
-    files = sorted(str(p) for p in traces.iterdir())
-    if not files:
-        return 1, "TRACES FAILED none written"
-    return cm.sh([str(runner), *files], copy)
+def stop_traces(copy, directory):
+    return ["quint", "test", str(copy / "odin/stepgrant/step_grants.qnt"), "--backend=rust",
+            "--match", "^stop_run$", "--seed=12345", "--out-itf", str(directory / "{test}.itf.json")]
+
+
+# The model's stop run, replayed by a runner of the staged sources.
+stopped_replay = cm.traced_replay("odin/stepgrant/replay", "step-grants", stop_traces)
 
 
 GATE = "odin/runhost/step_grant.odin"
@@ -91,7 +80,7 @@ CONTROLS = [
      "if e.present && (e.fanout || reached[u]) {reached[v] = true}",
      "if e.present && e.fanout {reached[v] = true}", case("call_git"), "a git callee 2 calls below"),
     ("U9 a stop keeps the authority", ADMIT,
-     "if safety {return .Stop_Only, {}}", "if safety {return .Stop_Only, need}", stopped_replay, "field live"),
+     "if safety {return .Stop_Only, {}}", "if safety {return .Stop_Only, need}", stopped_replay, "live"),
     ("U10 an allowed model is not looked at", GATE,
      "return len(req.allow_model) == 0 && !req.profile_mode", "return !req.profile_mode",
      case("modes"), "resume with an allowed model"),
@@ -107,38 +96,12 @@ CONTROLS = [
      cm.unit("runhost", "a_child_owns_its_endpoint"), "a_child_owns_its_endpoint"),
     ("U14 the root resolves no engine for a callee", AUTHORITY,
      "root_needs := s.calls.frame == nil && .Container in tree_need(s)", "root_needs := false",
-     case("deep"), "deep:"),
+     case("deep"), "deep: each step once"),
 ]
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    work = cm.claim_work(sys.argv[1])
-
-    def control(item):
-        index, (name, path, old, new, check, reason) = item
-        copy = stage(work, "m%d" % index)
-        source = copy / path
-        text = source.read_text()
-        if text.count(old) != 1:
-            return "%s: the edited text is found %d times" % (name, text.count(old))
-        code, out = check(copy)
-        if code != 0:
-            return "%s: the unedited copy fails\n%s" % (name, out[-1500:])
-        source.write_text(text.replace(old, new))
-        code, out = check(copy)
-        if code == 0 or "BUILD FAILED" in out or "TRACES FAILED" in out or reason not in out:
-            return "%s: not caught for its reason (rc=%d)\n%s" % (name, code, out[-1500:])
-        print("caught " + name, flush=True)
-        shutil.rmtree(copy, ignore_errors=True)
-        return None
-
-    problems = [p for p in run_jobs(control, enumerate(CONTROLS, 1)) if p]
-    for p in problems:
-        print("FAIL " + p)
-    print("step_combinations mutations: %d controls, %d failures" % (len(CONTROLS), len(problems)))
-    sys.exit(1 if problems else 0)
+    cm.run_suite("step_combinations", __doc__, CONTROLS, stage, sys.argv)
 
 
 if __name__ == "__main__":

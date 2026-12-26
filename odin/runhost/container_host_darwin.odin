@@ -321,8 +321,9 @@ container_preflight :: proc(s: ^Session, out: ^Report, images: bool) -> bool {
 	// A stop reaches the probes of a called workflow (the parent job's cancel)
 	// and of a fresh root and its callee checks (its armed signals). A resume
 	// probes to the end and cancels the run durably afterwards.
-	stop: crun.Stop
-	if s.calls.frame != nil || s.stops_probes {stop = {s.platform.signalled, s.platform.ctx}}
+	// lifetime: ctx belongs to the caller of execute, which outlives the probes.
+	stop := crun.Stop{ctx = s.platform.ctx}
+	if s.calls.frame != nil || s.stops_probes {stop.stopped = s.platform.signalled}
 	if at, r := crun.probe_images(guard, probes[:n], stop, s.a, s.platform.containers.command); r != .None {
 		if r == .Cancelled {
 			report_error(out, "cancelled")
@@ -366,7 +367,7 @@ container_sweep :: proc(s: ^Session, out: ^Report) -> bool {
 		if !ok {continue}
 		name: [crun.NAME_BYTES]u8
 		container_name(&name, s.binding_bytes[:], active.key)
-		if !crun.remove(guard, container_engine(s, node), string(name[:]), s.a) {
+		if !crun.remove(guard, container_engine(s, node), string(name[:]), s.a, s.platform.containers.command, s.platform.ctx) {
 			return container_refuse(s, out, node, engine_reason_word(.Engine_Unavailable))
 		}
 	}

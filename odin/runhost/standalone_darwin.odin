@@ -77,12 +77,22 @@ standalone_platform :: proc(run: ^Launch_Run) -> Platform {
 	return platform
 }
 
-// Test seam. It runs after the execution and before the reload, nil in
-// production, so tests can remove or replace saved state at that moment.
-standalone_after_execute: proc(ctx: rawptr)
-standalone_after_execute_ctx: rawptr
+// The barrier of one invocation. Each call carries its own, so nested and
+// concurrent invocations cannot reach each other's.
+Standalone_Hooks :: struct {
+	ctx:           rawptr, // lifetime: the caller's, borrowed for this call only
+	// After the execution and before the receipt is read back. nil in production.
+	after_execute: proc(ctx: rawptr),
+}
 
-standalone_execute :: proc(intent: ^Launch_Intent, admit: Standalone_Admit, ctx: rawptr, a: mem.Allocator) -> (report: Standalone_Report) {
+// The process-wide form of the same seam, kept for test builds only until its
+// last user passes Standalone_Hooks. Product builds have no mutable seam.
+when ODIN_TEST {
+	standalone_after_execute: proc(ctx: rawptr)
+	standalone_after_execute_ctx: rawptr // lifetime: the test that set it
+}
+
+standalone_execute :: proc(intent: ^Launch_Intent, admit: Standalone_Admit, ctx: rawptr, a: mem.Allocator, hooks := Standalone_Hooks{}) -> (report: Standalone_Report) {
 	if intent == nil || intent.agents != 0 || intent.req.has_grant || intent.req.profile_mode { return }
 	own := Standalone_Run{admit = admit, ctx = ctx}
 	run := Launch_Run{intent = intent, a = a, standalone = &own}
@@ -91,7 +101,10 @@ standalone_execute :: proc(intent: ^Launch_Intent, admit: Standalone_Admit, ctx:
 	report.started = own.started
 	report.out_of_memory = out.kind == .Error && report_code(&out) == "out_of_memory"
 	if !own.started || out.kind != .View_Report || !out.view.has_terminal { return }
-	if standalone_after_execute != nil { standalone_after_execute(standalone_after_execute_ctx) }
+	when ODIN_TEST {
+		if standalone_after_execute != nil { standalone_after_execute(standalone_after_execute_ctx) }
+	}
+	if hooks.after_execute != nil { hooks.after_execute(hooks.ctx) }
 	receipt, reason := session_read(intent.req.root, intent.req.run_id)
 	if reason != .None { return }
 	header, _, _, decoded := decode_binding(receipt.binding[:])

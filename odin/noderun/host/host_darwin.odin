@@ -26,6 +26,8 @@ Hooks :: struct {
 	prepared: proc(ctx: rawptr, source_path: string, root: string, id: u64),
 	// Inside the owner, after the one-use decision allowed the create.
 	admitted: proc(ctx: rawptr),
+	// After the execution and before its receipt is read back and exported.
+	after_execute: proc(ctx: rawptr),
 }
 
 @(private)
@@ -420,7 +422,7 @@ execute_staged :: proc(r: ^Run, req: ^nr.Request, prepared: ^nr.Prepared, state,
 	if r.hooks.prepared != nil {
 		r.hooks.prepared(r.hooks.ctx, path, state, id)
 	}
-	report := runhost.standalone_execute(&intent, admit, r, r.a)
+	report := runhost.standalone_execute(&intent, admit, r, r.a, {ctx = r.hooks.ctx, after_execute = r.hooks.after_execute})
 	if !report.confirmed {
 		if report.out_of_memory {
 			return fail(r, .Out_Of_Memory, "")

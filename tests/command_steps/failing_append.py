@@ -3,11 +3,13 @@
 
     failing_append.py MODE NAME LOG SCRIPT [ARGS...]
 
-MODE is zero, short, raise, none or encode. Only descriptors opened for a file
+MODE is zero, short, raise, close, none or encode. Only descriptors opened for a file
 called NAME are changed. LOG gets one line per write and close of such a
-descriptor, so a check can require one of each.
+descriptor, so a check can require one of each. In mode close the whole append
+succeeds and its close reports a failure.
 
-In mode encode the serialization of the agent's {"bytes": N} record fails
+In mode encode the serialization of the agent's {"bytes": N} record, or of a
+launch record with a "role", fails
 instead, and LOG also gets one line per such open."""
 import json
 import os
@@ -36,7 +38,7 @@ def opened(path, *args, **keywords):
 
 
 def dumps(value, *args, **keywords):
-    if type(value) is dict and set(value) == {"bytes"}:
+    if type(value) is dict and (set(value) == {"bytes"} or "role" in value):
         note("encode")
         raise MemoryError("injected encoding failure")
     return real_dumps(value, *args, **keywords)
@@ -57,6 +59,9 @@ def close(fd):
     if fd in ledger:
         ledger.discard(fd)
         note("close")
+        if mode == "close":
+            real_close(fd)
+            raise OSError("injected close failure")
     real_close(fd)
 
 

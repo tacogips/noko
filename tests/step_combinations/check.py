@@ -679,7 +679,9 @@ def main():
         {"records": records, "process": process, "noko": noko_pairs}[args[0]](binary, scratch)
     else:
         sys.exit(__doc__)
-    print("step_combinations %s: %d checks, %d failures" % (args[0], cs.checks, len(cs.failures)))
+    # A case summary names its case: the mutation controls judge by it.
+    mode = "case " + args[1] if args[0] == "case" else args[0]
+    print("step_combinations %s: %d checks, %d failures" % (mode, cs.checks, len(cs.failures)))
     sys.exit(1 if cs.failures else 0)
 
 

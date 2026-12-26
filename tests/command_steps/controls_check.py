@@ -128,6 +128,153 @@ def staged_import(scratch):
     expect(done.returncode != 0 and "check_modes" in done.stderr, "a stage without check_modes still imports it")
 
 
+def replay_phases(scratch, command):
+    """Each phase of the command replay control replays the traces it wrote
+    itself. An edited model run that writes none borrows nothing from the
+    unedited one."""
+    def stage(work, name):
+        copy = work / name
+        copy.mkdir(parents=True)
+        (copy / "f").write_text("old\n")
+        return copy
+
+    real = command.sh
+    driver = command.replay.driver
+    for what, counts, caught in (("two generations", (2, 3), True), ("an empty second generation", (2, 0), False)):
+        directories, replays, remaining = [], [], list(counts)
+
+        def fake(argv, cwd, env=None):
+            if argv[:2] == ["odin", "build"]:
+                return 0, ""
+            if argv[0] == "quint":
+                directory = Path(next(a for a in argv if a.startswith("--out-itf=")).split("=", 1)[1]).parent
+                directories.append(directory)
+                for number in range(remaining.pop(0)):
+                    (directory / ("t_%d.itf.json" % number)).write_text("{}")
+                return 0, ""
+            replays.append(argv[1:])
+            if len(replays) == 1:
+                return 0, "Replayed %d traces (%s) leaks=0 bad_frees=0\n" % (len(argv) - 1, driver)
+            return 1, raven_difference(directories[-1], "cause")
+
+        command.sh = fake
+        work = scratch / str(counts[1])
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output):
+                got = command.run_controls(work, [(what, "f", "old", "new", command.replay, "cause")], stage)
+        finally:
+            command.sh = real
+        expect((not got) == caught, "replay, %s: %r" % (what, got))
+        expect(len(directories) == 2 and directories[0] != directories[1],
+               "replay, %s: the phases share traces %r" % (what, directories))
+        expect([len(files) for files in replays] == [n for n in counts if n] and
+               all(Path(name).parent == directory for directory, files in zip(directories, replays) for name in files),
+               "replay, %s: replayed %r" % (what, replays))
+        edited = (work / "logs" / "m1-edited.log").read_text()
+        expect(edited.startswith("replay exit 1\n" if counts[1] else "synthetic status 1\n"),
+               "replay, %s: the edited log %r" % (what, edited[:80]))
+
+
+def raven_difference(directory, field, kind="STATE_MISMATCH"):
+    """The report of one failed trace in the form of print_failure in
+    vendor/raven/quint-odin/driver.odin."""
+    return ("%s/t_0.itf.json step 3 action stop kind %s\n"
+            "  trace: source=model.qnt seed=12345\n"
+            "  action: Action{op = \"stop\"}\n"
+            "  detail: implementation state differs from the model\n"
+            "  field %s: expected 5 actual 0\n"
+            "  replay: /staged/replay-bin %s/t_0.itf.json\n") % (directory, kind, field, directory)
+
+
+def replay_transcripts(runner, check, field, scratch):
+    """The replay adapter of a suite over stated phases: what counts as a green
+    baseline and what as the control's own difference in `field`."""
+    scratch.mkdir(parents=True)
+
+    def clean(directory, count=2, driver=check.driver):
+        return "Replayed %d traces (%s) leaks=0 bad_frees=0\n" % (count, driver)
+
+    def differs(directory):
+        return raven_difference(directory, field)
+
+    leak = "memory error: 1 leaked allocations, 0 bad frees\n  leak 8 bytes at driver.odin\n"
+    other = "rev" if field != "rev" else "phase"
+
+    def malformed(directory):
+        return ("%s/t_0.itf.json step 0 action ? kind DECODE\n"
+                "  detail: state: field %s is missing\n") % (directory, field)
+
+    # what, traces written, exit of the runner, its output, accepted, rejected
+    rows = [
+        ("a clean replay", 2, 0, clean, True, False),
+        ("a silent green", 2, 0, lambda d: "", False, False),
+        ("fewer traces than given", 2, 0, lambda d: clean(d, 1), False, False),
+        ("another driver", 2, 0, lambda d: clean(d, driver="other"), False, False),
+        ("a green with a leak", 2, 0, lambda d: clean(d) + leak, False, False),
+        ("the difference", 2, 1, differs, False, True),
+        ("a leak after the difference", 2, 3, lambda d: differs(d) + leak, False, False),
+        ("a memory report behind exit 1", 2, 1, lambda d: differs(d) + leak, False, False),
+        ("another field", 2, 1, lambda d: raven_difference(d, other), False, False),
+        ("a decode error", 2, 1, malformed, False, False),
+        ("a trace of another phase", 2, 1, lambda d: raven_difference("/elsewhere", field), False, False),
+        ("a usage error", 2, 2, lambda d: "usage: replay-bin TRACE... field %s\n" % field, False, False),
+        ("a signal", 2, -6, differs, False, False),
+        ("no trace written", 0, 1, differs, False, False),
+    ]
+    real = runner.sh
+    for what, traces, code, text, green, red in rows:
+        def fake(argv, cwd, env=None, traces=traces, code=code, text=text):
+            if argv[:2] == ["odin", "build"]:
+                return 0, ""
+            if argv[0] == "quint":
+                at = next(i for i, a in enumerate(argv) if a.startswith("--out-itf"))
+                pattern = argv[at].split("=", 1)[1] if "=" in argv[at] else argv[at + 1]
+                for number in range(traces):
+                    (Path(pattern).parent / ("t_%d.itf.json" % number)).write_text("{}")
+                return 0, ""
+            return code, text(Path(argv[1]).parent)
+
+        runner.sh = fake
+        try:
+            got = check(scratch)
+        finally:
+            runner.sh = real
+        judged = (runner.accepted(check, *got), runner.rejected(check, *got, field))
+        expect(judged == (green, red), "%s replay, %s: %r" % (check.driver, what, judged))
+
+
+def ordered_edits(scratch, command):
+    """Ordered edits of several files: every one matches once in the text the
+    earlier ones leave, or no check runs."""
+    def stage(work, name):
+        copy = work / name
+        copy.mkdir(parents=True)
+        (copy / "a").write_text("one\nkeep\n")
+        (copy / "b").write_text("two\ntwo\n")
+        return copy
+
+    seen = []
+
+    def check(copy):
+        seen.append(((copy / "a").read_text(), (copy / "b").read_text()))
+        return (0, "") if len(seen) == 1 else (1, "refused")
+
+    check.unit_verdict = True
+    for index, (what, second, found) in enumerate((("a missing target", ("b", "three", "3"), 0),
+                                                   ("a duplicate target", ("b", "two", "2"), 2))):
+        got = command.run_controls(scratch / str(index), [(what, [("a", "one", "1"), second], check, "refused")],
+                                   stage)
+        expect(len(got) == 1 and "is found %d times in b" % found in got[0] and not seen,
+               "%s: %r, checks %d" % (what, got, len(seen)))
+    # The second edit matches only the text that the first one leaves.
+    edits = [("a", "one\n", ""), ("a", "keep\n", "keep\none\n"), ("b", "two\ntwo\n", "2\n")]
+    with contextlib.redirect_stdout(io.StringIO()):
+        got = command.run_controls(scratch / "ordered", [("ordered", edits, check, "refused")], stage)
+    expect(not got and seen == [("one\nkeep\n", "two\ntwo\n"), ("keep\none\n", "2\n")],
+           "ordered edits: %r %r" % (got, seen))
+
+
 def command_verdicts(scratch):
     """The command controls credit only a completed rejection, keep every whole
     phase output and report their problems in order."""
@@ -184,17 +331,8 @@ def command_verdicts(scratch):
         expect(clean == ("unit verdict 0\n" if kind == "unit" else "case exit 0\n" + green),
                "command verdict %s: the clean log %r" % (what, clean))
 
-    # The replay runner's own failures.
-    real = command.replay
-    for what, edited, caught in (("divergence", (1, "cause differs"), True), ("signal", (-6, "cause"), False),
-                                 ("no traces", (1, "TRACES FAILED cause"), False)):
-        check = judged("replay", edited)
-        command.replay = check
-        try:
-            got = command.rejected(check, *edited, "cause")
-        finally:
-            command.replay = real
-        expect(got == caught, "replay verdict %s: %r" % (what, got))
+    replay_phases(scratch / "replay", command)
+    ordered_edits(scratch / "ordered", command)
 
     work = scratch / "baseline"
     got = command.run_controls(work, [("baseline", "f", "old", "new",
@@ -242,7 +380,9 @@ def command_verdicts(scratch):
 # Each suite whose controls share the command runner, and the folder its task
 # keeps the logs in.
 SUITES = (("command_steps", "command-logs"), ("data_steps", "data-logs"), ("dynamic_fanout", "dynamic-logs"),
-          ("workflow_calls", "call-logs"), ("plugin_steps", "plugin-logs"), ("otlp_traces", "otlp-logs"))
+          ("workflow_calls", "call-logs"), ("plugin_steps", "plugin-logs"), ("otlp_traces", "otlp-logs"),
+          ("container_steps", "container-logs"), ("step_combinations", "combination-logs"),
+          ("git_steps", "git-logs"), ("state_steps", "state-logs"))
 
 
 def retained_evidence(scratch):
@@ -312,8 +452,10 @@ def suite_adapters(scratch):
     what counts as a green baseline and what as the control's own rejection.
     Builds and checks are answered here; no compiler or quint runs."""
     scratch.mkdir(parents=True)
+    total = 0
     for suite, _ in SUITES:
         module = load(suite + "_adapter_controls", "tests/%s/mutations.py" % suite)
+        total += len(module.CONTROLS)
         runner = module if suite == "command_steps" else module.cm
         answer = []
 
@@ -328,8 +470,12 @@ def suite_adapters(scratch):
             name, check, reason = control[0], control[-2], control[-1]
             case, run = getattr(check, "case_name", None), getattr(check, "run_name", None)
             if case is None and run is None:
-                expect(check is getattr(module, "replay", None) or getattr(check, "unit_verdict", False),
-                       "%s %s: an adapter that nothing judges" % (suite, name))
+                if getattr(check, "driver", None) is not None:
+                    replay_transcripts(runner, check, reason, scratch / (suite + "-replay"))
+                    runner.sh = fake
+                else:
+                    expect(getattr(check, "unit_verdict", False),
+                           "%s %s: an adapter that nothing judges" % (suite, name))
                 continue
             rows = case_transcripts(suite, case, reason) if case is not None else run_transcripts(run)
             for what, phase, code, out, want in rows:
@@ -338,14 +484,17 @@ def suite_adapters(scratch):
                 judged = (runner.accepted(check, *got) if phase == "unedited" else
                           runner.rejected(check, *got, reason))
                 expect(judged is want, "%s %s, %s %s: %r" % (suite, name, phase, what, judged))
-                expect(len(answer[1]) == 1 and (case or run) in answer[1][0],
+                selected = case if case is not None else "^%s$" % run
+                expect(len(answer[1]) == 1 and selected in answer[1][0],
                        "%s %s: the check ran %r" % (suite, name, answer[1]))
+    expect(total == 110, "110 controls across the ten suites, not %d" % total)
 
 
 def case_transcripts(suite, case, reason):
     """(what, phase, exit, output, accepted or rejected) of a case adapter."""
     # A case whose assertions could be mistaken for this one's.
-    other = {"gather": "refusals", "collector_faults": "failed_step"}.get(case, "another")
+    other = {"gather": "refusals", "collector_faults": "failed_step",
+             "killed_receipt": "killed_write"}.get(case, "another")
 
     def summary(checks, failed, name=case):
         return "%s case %s: %d checks, %d failures\n" % (suite, name, checks, failed)
@@ -369,8 +518,26 @@ def case_transcripts(suite, case, reason):
         ("another status", "edited", 2, assertion + summary(3, 1), False),
         ("a build failure", "edited", 1, "BUILD FAILED " + assertion + summary(3, 1), False),
     ]
+    if (suite, case) == ("state_steps", "grants"):
+        # The host refuses the missing grant before it creates a store: these
+        # lines are written out here and not built from the configured reason.
+        refused = "FAIL no --state is refused rc=1 out= err=noko: workflow run: policy_acquire\n"
+        store = "FAIL no --state leaves the run store []\n"
+        partial = ("FAIL --state without records is refused rc=1 out= "
+                   "err=noko: workflow run: policy_acquire\n")
+        rows += [("the missing-grant refusal", "edited", 1, refused + summary(3, 1), True),
+                 ("only the store check", "edited", 1, store + summary(3, 1), False),
+                 ("the partial grant row", "edited", 1, partial + summary(3, 1), False)]
     if case == "drift_live":
         rows.append(("only the teardown", "edited", 1, "FAIL drift_live leaves no program\n" + summary(3, 1), False))
+    if "+" in case:
+        swapped = "+".join(reversed(case.split("+")))
+        rows += [("the pair swapped", "unedited", 0, summary(3, 0, swapped), False),
+                 ("the pair swapped", "edited", 1, assertion + summary(3, 1, swapped), False)]
+    if case == "deep":
+        rows.append(("only the setup", "edited", 1, "FAIL deep: the grandchild is sleeping\n" + summary(3, 1), False))
+    if case == "index_refs_held":
+        rows.append(("another index failure", "edited", 1, "FAIL refs_held: no lock stays []\n" + summary(3, 1), False))
     return rows
 
 
@@ -389,6 +556,12 @@ def run_transcripts(run):
         ("another run", "edited", 1, failed.replace(run, "other_run"), False),
         ("a parse error", "edited", 1, "error: %s: [QNT000] parsing failed\n" % run, False),
         ("a launch error", "edited", 127, "quint: cannot run %s\n" % run, False),
+        ("no test ran", "unedited", 0, passed.replace("passed 10000", "passed 0"), False),
+        ("two results", "unedited", 0, passed + passed, False),
+        ("both outcomes", "unedited", 0, passed + failed, False),
+        ("a failure after no test", "edited", 1, failed.replace("after 1 ", "after 0 "), False),
+        ("failed twice", "edited", 1, failed + failed, False),
+        ("both outcomes", "edited", 1, failed + passed, False),
     ]
 
 
@@ -1527,7 +1700,8 @@ def departed_pids(scratch):
     """A number seen to have ended gets no later probe, although another process
     has it by then. A survivor gets nothing but probes, fails the check before
     its fixture is asked to end, and ends by that request: a real recorder with
-    its stubborn grandchild."""
+    its stubborn grandchild, whose numbers are taken again as soon as each is
+    seen to have ended."""
     commands = load("command_departed", "tests/command_steps/check.py")
     children = load("command_departed_children", "tests/command_steps/children.py")
     scratch.mkdir(parents=True)
@@ -1539,25 +1713,42 @@ def departed_pids(scratch):
     waiter = threading.Thread(target=child.wait)
     waiter.start()
     real_kill = os.kill
+    # One retiring probe serves the wait, the release wait and the last look.
+    real_alive = commands.alive
+    commands.alive = Retiring(real_alive)
     try:
         commands.wait_file(marker)
         survivors = commands.marked_pids(marker)
         expect(len(survivors) == 2, "the recorder marked %r" % survivors)
         probed, signalled, at_release = [], [], []
+        ended_once, reused = [], []
 
         def kill(pid, number):
+            # No signal reaches a number of this row, and none is forwarded.
+            if number and (pid == departed or pid in survivors):
+                signalled.append(pid)
+                return
             if pid == departed:
                 probed.append(pid)
-                signalled.extend([number] if number else [])
                 # Ended at the first probe, and the number is taken again at once.
                 if len(probed) == 1:
                     raise ProcessLookupError()
                 return
-            signalled.extend([number] if number and pid in survivors else [])
+            if pid in survivors:
+                if pid in ended_once:
+                    # Another process has the number now.
+                    reused.append(pid)
+                    return
+                try:
+                    real_kill(pid, number)
+                except ProcessLookupError:
+                    ended_once.append(pid)
+                    raise
+                return
             real_kill(pid, number)
 
         def release():
-            at_release.append(list(commands.failures))
+            at_release.append((list(commands.failures), list(ended_once)))
             commands.stopper(log)()
 
         os.kill = kill
@@ -1566,16 +1757,20 @@ def departed_pids(scratch):
             gone = commands.expect_gone([departed, *survivors], "a survivor", release, seconds=2)
         expect(not gone, "a surviving program passes")
         expect(probed == [departed], "the retired number is probed again: %r" % probed)
-        expect(not signalled, "signalled %r" % signalled)
-        expect(at_release == [["a survivor"]], "the failure comes after the release: %r" % at_release)
+        expect(at_release == [(["a survivor"], [])], "the failure comes after the release: %r" % at_release)
         expect(commands.left_alive(survivors, 10) == [], "the released fixture stays")
+        expect(sorted(ended_once) == sorted(survivors), "the fixture is not seen to end: %r" % ended_once)
+        expect(not reused, "a number that was seen to end is probed again: %r" % reused)
+        expect(not signalled, "signalled %r" % signalled)
         expect(time.monotonic() - began < 30, "the wait is bounded")
     finally:
         os.kill = real_kill
+        commands.alive = real_alive
         commands.failures.clear()
         commands.stopper(log)()
         waiter.join(150)
         finish(children, child)
+    expect(not waiter.is_alive() and child.returncode == 0, "the recorder is not reaped: %r" % child.returncode)
 
 
 def outer_cleanups(scratch):
@@ -2047,6 +2242,38 @@ def fixture_ledgers(scratch):
     expect(done.returncode != 0 and done.stdout == b"" and not ledger.exists(), "agent encode: it goes on")
 
 
+def launch_records(scratch):
+    """The launch-profile fake records its launch in one whole append and one
+    close before it reaches its gate; after a failure of either it does neither."""
+    source = (ROOT / "tests" / "launch_profiles" / "fake_provider.py").read_text()
+    prompt = b'{"message": {"content": [{"text": "synthetic prompt"}]}}\n'
+    for mode in ("zero", "short", "raise", "close", "encode", "none"):
+        where = scratch / mode
+        record = where / "record"
+        record.mkdir(parents=True)
+        script, log = where / "claude", where / "appends"
+        script.write_text(source.replace("__RECORD__", str(record)))
+        # A launch that gets past its record marks the gate and passes it.
+        for name in ("hold-claude", "release-claude"):
+            (record / name).write_text("")
+        done = subprocess.run([sys.executable, "-IB", APPEND, mode, "launches.log", str(log), str(script),
+                               "--model", "fixture-model"], input=prompt, env={}, cwd=where,
+                              capture_output=True, timeout=120)
+        calls = log.read_text() if log.exists() else ""
+        gate, ledger = record / "launch-claude", record / "launches.log"
+        if mode == "none":
+            data = ledger.read_bytes() if ledger.exists() else b""
+            expect(done.returncode == 0 and done.stdout and gate.exists() and calls == "write\nclose\n" and
+                   data.endswith(b"\n") and data.count(b"\n") == 1 and json.loads(data)["role"] == "claude",
+                   "launch record: a whole line reaches the gate %r %r" % (done.returncode, done.stderr[-300:]))
+            continue
+        expect(calls == ("encode\n" if mode == "encode" else "write\nclose\n"),
+               "launch record %s: %r" % (mode, calls))
+        expect(done.returncode != 0 and done.stdout == b"" and not gate.exists(),
+               "launch record %s: it goes on %r %r" % (mode, done.returncode, done.stdout[:100]))
+        expect(mode != "encode" or not ledger.exists(), "launch record: an unencodable one opens the ledger")
+
+
 class Meter:
     """Counts the items that run at once. The first one waits for a second."""
 
@@ -2342,8 +2569,8 @@ def pooled_combinations(scratch):
 
 
 # The checks that run their cases through the shared job budget.
-POOLED = ["tests/command_steps/check.py", "tests/command_steps/mutations.py", "tests/otlp_traces/mutations.py", "tests/git_steps/check.py", "tests/git_steps/rules.py",
-          "tests/state_steps/check.py", "tests/otlp_traces/check.py",
+POOLED = ["tests/command_steps/check.py", "tests/command_steps/mutations.py", "tests/otlp_traces/mutations.py", "tests/git_steps/check.py", "tests/git_steps/mutations.py", "tests/git_steps/rules.py",
+          "tests/state_steps/check.py", "tests/state_steps/mutations.py", "tests/otlp_traces/check.py",
           "tests/data_steps/check.py", "tests/data_steps/mutations.py",
           "tests/dynamic_fanout/check.py", "tests/dynamic_fanout/mutations.py",
           "tests/workflow_calls/check.py", "tests/workflow_calls/mutations.py",
@@ -2434,6 +2661,7 @@ def main():
     killed_guest(scratch / "killed")
     engine_cuts(scratch / "engine")
     fixture_ledgers(scratch / "ledgers")
+    launch_records(scratch / "launches")
     (scratch / "jobs" / "pure").mkdir(parents=True)
     pooled_sites(scratch / "jobs")
     for failure in FAILURES:

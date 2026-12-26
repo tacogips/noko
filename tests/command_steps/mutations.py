@@ -6,13 +6,15 @@ The whole output of every phase stays in LOGS, a new directory outside WORK, or
 in WORK/logs without it.
 
 The runner and its verdicts (run_suite) also serve the controls of data steps,
-dynamic fan-out, workflow calls, plugin steps and OTLP traces."""
+dynamic fan-out, workflow calls, plugin steps, OTLP traces, container steps,
+step combinations, git steps and state steps."""
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tests" / "command_steps"))
@@ -25,6 +27,8 @@ from mutation_work import claim_work  # noqa: E402
 TIMEOUT = 1800
 # The one result of a replay that no process produced.
 NO_TRACES = "TRACES FAILED none written"
+# The line that states what the replay of one phase was given.
+REPLAY_INPUT = "replay input: %d traces in %s"
 
 
 def sh(argv, cwd, env=None):
@@ -58,7 +62,12 @@ def command_stage(work, name):
 
 def unit(package, *tests):
     """Tests of odin/<package>, whose package name is <package>."""
-    check = mutation_unit.unit(package, package, tests)
+    return unit_in(package, package, *tests)
+
+
+def unit_in(folder, package, *tests):
+    """Tests of odin/<folder>, whose package name is <package>."""
+    check = mutation_unit.unit(folder, package, tests)
     # Its status is the adapter's judgment of 0, 1 or 2, not a process exit.
     check.unit_verdict = True
     return check
@@ -89,29 +98,44 @@ def judged_by_case(run, suite, name):
 def quint_run(model, name):
     """The named run of the staged model, judged by that run's own result."""
     def run(copy):
-        return sh(["quint", "test", str(copy / model), "--backend=rust", "--match", name, "--seed=12345"], copy)
+        return sh(["quint", "test", str(copy / model), "--backend=rust", "--match", "^%s$" % name, "--seed=12345"], copy)
     run.run_name = name
     return run
 
 
-def replay(copy):
-    # Run directories of Raven belong to the checkout, so the traces of the
-    # staged model are replayed by a runner built from the staged sources.
-    runner = copy / "replay-bin"
-    code, text = sh(["odin", "build", "odin/runhost/command_replay", *check_modes.plain(), "-out:" + str(runner)], copy)
-    if code != 0:
-        return code, "BUILD FAILED " + text
-    traces = copy / "traces"
-    traces.mkdir(exist_ok=True)
-    code, text = sh(["quint", "run", str(copy / "odin/runhost/command_step.qnt"), "--backend=rust",
-                     "--n-traces=400", "--max-samples=400", "--max-steps=60", "--seed=12345",
-                     "--out-itf=" + str(traces / "t_{seq}.itf.json")], copy)
-    if code != 0:
-        return code, "TRACES FAILED " + text
-    files = sorted(str(p) for p in traces.iterdir())
-    if not files:
-        return 1, NO_TRACES
-    return sh([str(runner), *files], copy)
+def traced_replay(package, driver, traces):
+    """The traces of a staged model replayed by the runner `package`, built from
+    the staged sources, whose driver is named `driver`. traces(copy, directory)
+    is the quint command that writes them into `directory`, a new one for every
+    phase: no phase replays the files of another. It is judged by the report of
+    the runner, not by the exit status alone."""
+    def run(copy):
+        # Run directories of Raven belong to the checkout, so the traces of the
+        # staged model are replayed by a runner built from the staged sources.
+        runner = copy / "replay-bin"
+        code, text = sh(["odin", "build", package, *check_modes.plain(), "-out:" + str(runner)], copy)
+        if code != 0:
+            return code, "BUILD FAILED " + text
+        directory = Path(tempfile.mkdtemp(prefix="traces.", dir=copy))
+        code, text = sh(traces(copy, directory), copy)
+        if code != 0:
+            return code, "TRACES FAILED " + text
+        files = sorted(str(p) for p in directory.iterdir())
+        if not files:
+            return 1, NO_TRACES
+        code, text = sh([str(runner), *files], copy)
+        return code, "%s\n%s" % (REPLAY_INPUT % (len(files), directory), text)
+    run.driver = driver
+    return run
+
+
+def command_traces(copy, directory):
+    return ["quint", "run", str(copy / "odin/runhost/command_step.qnt"), "--backend=rust",
+            "--n-traces=400", "--max-samples=400", "--max-steps=60", "--seed=12345",
+            "--out-itf=" + str(directory / "t_{seq}.itf.json")]
+
+
+replay = traced_replay("odin/runhost/command_replay", "runhost-command-step", command_traces)
 
 
 # name, file, old, new, check, the text its failure must show
@@ -170,21 +194,46 @@ def report_lines(out):
 
 
 def run_result(lines, name, result):
-    """True when quint reports `result` for its run `name`."""
-    pattern = {"passed": r" *ok %s passed \d+ test\(s\)", "failed": r" *\d+\) %s failed after \d+ test\(s\)"}[result]
-    return any(re.fullmatch(pattern % re.escape(name), line) for line in lines)
+    """True when quint reports exactly one result of its run `name`, that
+    result, after at least one test."""
+    run = re.escape(name)
+    pattern = re.compile(r" *(?:ok %s (passed) (\d+) test\(s\)|\d+\) %s (failed) after (\d+) test\(s\))" % (run, run))
+    found = [(m[1] or m[3], int(m[2] or m[4])) for m in map(pattern.fullmatch, lines) if m]
+    return len(found) == 1 and found[0][0] == result and found[0][1] > 0
+
+
+def replay_input(lines):
+    """(count, directory) of the traces a replay phase was given, or None."""
+    found = [m for m in map(re.compile(r"replay input: (\d+) traces in (.+)").fullmatch, lines) if m]
+    if len(found) != 1 or int(found[0][1]) == 0:
+        return None
+    return int(found[0][1]), found[0][2]
+
+
+def memory_error(lines):
+    """Raven's report of a leak or a bad free, which it prints after any
+    difference it found."""
+    return any(line.startswith("memory error:") for line in lines)
 
 
 def accepted(check, code, out):
     """True when the unedited copy passed a check that ran to its end. A case
     exits 0 after exactly one summary, its own, with checks and no failure. A
-    named quint run reports that it passed."""
+    named quint run reports that it passed. A replay reports, by its own driver
+    and with clean memory, every trace it was given."""
     if code != 0 or "BUILD FAILED" in out or "TRACES FAILED" in out:
         return False
     name = getattr(check, "case_name", None)
     if name is not None:
         found = summaries(check.suite, out.splitlines())
         return len(found) == 1 and found[0][0] == name and found[0][1] > 0 and found[0][2] == 0
+    driver = getattr(check, "driver", None)
+    if driver is not None:
+        lines = out.splitlines()
+        given = replay_input(lines)
+        report = re.compile(r"Replayed (\d+) traces \(%s\) leaks=0 bad_frees=0" % re.escape(driver))
+        replayed = [int(m[1]) for m in map(report.fullmatch, lines) if m]
+        return given is not None and replayed == [given[0]] and not memory_error(lines)
     run = getattr(check, "run_name", None)
     return run is None or run_result(report_lines(out), run, "passed")
 
@@ -193,8 +242,9 @@ def rejected(check, code, out, reason):
     """True when the edited copy was refused for `reason` by a check that ran to
     its end. A case exits 1 after its own summary and a failing assertion that
     states the reason. The unit adapter answers 1 for exactly the named test. A
-    named quint run reports its own failure. The replay runner exits with a
-    positive status. A signal is never a rejection."""
+    named quint run reports its own failure. A replay exits 1 with clean memory
+    after a state difference in one of the traces of this phase, in the field
+    `reason`. A signal is never a rejection."""
     if "BUILD FAILED" in out or "TRACES FAILED" in out:
         return False
     name = getattr(check, "case_name", None)
@@ -206,8 +256,14 @@ def rejected(check, code, out, reason):
     run = getattr(check, "run_name", None)
     if run is not None:
         return code == 1 and run_result(report_lines(out), run, "failed")
-    if check is replay:
-        return code > 0 and reason in out
+    if getattr(check, "driver", None) is not None:
+        lines = out.splitlines()
+        given = replay_input(lines)
+        if code != 1 or given is None or memory_error(lines):
+            return False
+        mismatch = re.compile(re.escape(given[1]) + r"/[^/]+ step \d+ action .* kind STATE_MISMATCH")
+        field = "  field %s: expected " % reason
+        return any(map(mismatch.fullmatch, lines)) and any(line.startswith(field) for line in lines)
     return code == 1 and reason in out
 
 
@@ -221,27 +277,42 @@ def source_of(check, out):
         return "build exit"
     if out.startswith("TRACES FAILED") or getattr(check, "run_name", None) is not None:
         return "quint exit"
-    return "replay exit" if check is replay else "case exit"
+    return "replay exit" if getattr(check, "driver", None) is not None else "case exit"
+
+
+def edits_of(item):
+    """(name, [(file, old, new)], check, reason) of a control, stated as (name,
+    file, old, new, check, reason), as (name, file, [(old, new)], check, reason)
+    for several edits of one file, or as (name, [(file, old, new)], check,
+    reason) for ordered edits of several files."""
+    name, *edit, check, reason = item
+    if len(edit) == 3:
+        return name, [tuple(edit)], check, reason
+    if len(edit) == 2:
+        return name, [(edit[0], old, new) for old, new in edit[1]], check, reason
+    return name, edit[0], check, reason
 
 
 def run_controls(work, controls, stage_copy=command_stage, logs=None):
-    """The problems of the controls, in their order. A control is (name, file,
-    old, new, check, reason), or (name, file, [(old, new)], check, reason) for
-    several edits of one file. Every phase keeps its whole output and status in
-    `logs`, work/logs by default, outside the staged copy. A phase whose
-    evidence cannot be written fails its control."""
+    """The problems of the controls, in their order (edits_of). Every edit must
+    match once in the text that the edits before it leave, or nothing runs.
+    Every phase keeps its whole output and status in `logs`, work/logs by
+    default, outside the staged copy. A phase whose evidence cannot be written
+    fails its control."""
     logs = work / "logs" if logs is None else logs
     logs.mkdir(parents=True, exist_ok=True)
 
     def control(item):
-        index, (name, path, *edit, check, reason) = item
-        edits = edit[0] if len(edit) == 1 else [tuple(edit)]
+        index, stated = item
+        name, edits, check, reason = edits_of(stated)
         copy = stage_copy(work, "m%d" % index)
-        source = copy / path
-        text = source.read_text()
-        for old, _ in edits:
-            if text.count(old) != 1:
-                return "%s: the edited text is found %d times" % (name, text.count(old))
+        texts = {}
+        for path, old, new in edits:
+            if path not in texts:
+                texts[path] = (copy / path).read_text()
+            if texts[path].count(old) != 1:
+                return "%s: the edited text %r is found %d times in %s" % (name, old, texts[path].count(old), path)
+            texts[path] = texts[path].replace(old, new)
 
         def phase(what):
             code, out = check(copy)
@@ -254,9 +325,8 @@ def run_controls(work, controls, stage_copy=command_stage, logs=None):
             code, out, report = phase("unedited")
             if not accepted(check, code, out):
                 return "%s: the unedited copy fails %s" % (name, report)
-            for old, new in edits:
-                text = text.replace(old, new)
-            source.write_text(text)
+            for path, text in texts.items():
+                (copy / path).write_text(text)
             code, out, report = phase("edited")
         except OSError as error:
             return "%s: a phase has no saved evidence: %s" % (name, error)

@@ -398,8 +398,9 @@ Barrier_Point :: enum u8 {
 Container_Machine :: struct {
 	endpoint: proc(ctx: rawptr, a: mem.Allocator) -> (string, cli.Step_Reason),
 	target:   proc(ctx: rawptr, want: cli.Step_Select, a: mem.Allocator) -> (cli.Step_Target, cli.Step_Reason),
-	// The engine commands of the admission probes. Its ctx is the platform's,
-	// through the stop it is told to watch.
+	// The engine commands of the admission probes and of the removal of leftover
+	// containers. Both are handed the platform's ctx, borrowed until the command
+	// returns. A probe may also be told to watch the stop; a removal never is.
 	command:  crun.Command,
 }
 

@@ -204,8 +204,13 @@ verify_frame_wire :: proc (frame: []u8, previous: Digest, magic: string, version
 
 @(private)
 hash_frame_input :: proc (ctx: ^sha2.Context_256, data: []u8) {
-	when ODIN_TEST {frame_inputs += 1}
+	when ODIN_TEST {
+		frame_inputs += 1
+		frame_input_bytes += len(data)
+		start := cost_start()
+	}
 	sha2.update(ctx, data)
+	when ODIN_TEST {cost_add(&frame_hash_ns, start)}
 }
 
 // This constructs only the envelope. Callers must first establish that the

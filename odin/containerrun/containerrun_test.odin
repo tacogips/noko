@@ -373,3 +373,45 @@ a_stop_ends_the_admission_probes :: proc(t: ^testing.T) {
 	testing.expect_value(t, fake.launches, 1)
 	testing.expect(t, fake.verbs[0] == "rm" && !fake.watched[0])
 }
+
+// What each removal command was handed, and how rm and the list answer.
+@(private = "file")
+Removal :: struct {
+	commands:  int,
+	watched:   [2]bool,
+	verbs:     [2]string,
+	listed:    string,
+	list_code: i32,
+}
+
+@(private = "file")
+removal_command :: proc(guard: string, r: cr.Request, l: cr.Limits, cancelled: cr.Cancel_Check, ctx: rawptr, out: ^cr.Capture, a: mem.Allocator) -> (cr.End, cr.Run_Status) {
+	// lifetime: ctx is the Removal of the calling test.
+	f := (^Removal)(ctx)
+	// RUNNER --host --config VERB
+	verb := r.argv[3]
+	out.n, out.total = 0, 0
+	if f.commands < len(f.verbs) {
+		f.verbs[f.commands] = "rm" if verb == "rm" else "list"
+		f.watched[f.commands] = cancelled != nil
+	}
+	f.commands += 1
+	if verb == "rm" {return {kind = .Exited, code = 1}, .Ended}
+	out.n = copy(out.data[:], f.listed)
+	out.total = u64(out.n)
+	return {kind = .Exited, code = f.list_code}, .Ended
+}
+
+// A failed rm is confirmed only by a successful empty list. Both commands get
+// the caller's context and neither can be cancelled.
+@(test)
+a_failed_removal_is_confirmed_by_an_empty_list :: proc(t: ^testing.T) {
+	Row :: struct {listed: string, list_code: i32, absent: bool}
+	for row in ([?]Row{{"", 0, true}, {"\n", 0, true}, {"abc123\n", 0, false}, {"", 1, false}}) {
+		f := Removal{listed = row.listed, list_code = row.list_code}
+		got := remove_with(removal_command, "/bin/noko", ENGINE, "noko-abc", context.allocator, &f)
+		testing.expectf(t, got == row.absent, "%v: %v", row, got)
+		testing.expectf(t, f.commands == 2 && f.verbs[0] == "rm" && f.verbs[1] == "list", "%v: %d commands %v", row, f.commands, f.verbs)
+		testing.expectf(t, !f.watched[0] && !f.watched[1], "%v: a removal watched a stop", row)
+	}
+}

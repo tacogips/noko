@@ -600,7 +600,9 @@ def main():
     else:
         groups = {"pure": pure, "records": records_group, "process": process}
         groups[mode](str(Path(args[1]).resolve()), base)
-    print("state_steps %s: %d checks, %d failures" % (mode, cs.checks, len(cs.failures)))
+    # A case summary names its case: the mutation controls judge by it.
+    what = "case " + args[1] if mode == "case" else mode
+    print("state_steps %s: %d checks, %d failures" % (what, cs.checks, len(cs.failures)))
     sys.exit(1 if cs.failures else 0)
 
 

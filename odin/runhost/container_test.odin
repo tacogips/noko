@@ -216,7 +216,19 @@ Admission :: struct {
 	stop_at:                 int, // 1-based engine command during which the stop arrives
 	arms, disarms:           int,
 	commands, publications:  int,
+	// For a resumed run.
+	now:                     u64, // zero reads as the fixed clock
+	at_stop:                 Admission_Stop,
+	boot_lost:               bool,
+	removals, dispatches:    int,
+	break_at_dispatch:       int, // 1-based dispatch from which the store lock is moved away
+	lock, aside:             cstring,
+	moved, fixture_failed:   bool,
 }
+
+// What arrives during the engine command stop_at.
+@(private = "file")
+Admission_Stop :: enum u8 {Cancel, Deadline, Clock_Lost}
 
 @(private = "file")
 admission_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot {
@@ -234,8 +246,13 @@ admission_engine :: proc(guard: string, r: cr.Request, l: cr.Limits, cancelled: 
 	f := (^Admission)(ctx)
 	f.commands += 1
 	out.n, out.total = 0, 0
+	if r.argv[3] == "rm" {f.removals += 1}
 	if f.commands == f.stop_at {
-		f.signalled = true
+		switch f.at_stop {
+		case .Cancel:     f.signalled = true
+		case .Deadline:   f.now = 1_000_000
+		case .Clock_Lost: f.boot_lost = true
+		}
 		if cancelled != nil && cancelled(ctx) {return {}, .Cancelled}
 	}
 	// RUNNER --host --config VERB
@@ -326,5 +343,135 @@ a_root_stop_ends_fresh_admission :: proc(t: ^testing.T) {
 			testing.expectf(t, posix.rmdir(strings.clone_to_cstring(root, context.temp_allocator)) == .OK,
 				"%s, callee %v: the store is not empty", row.what, callee_only)
 		}
+	}
+}
+
+// Starts one repeatable container after a literal step.
+@(private = "file")
+REPEATABLE_CONTAINER :: `{"format":"noko-plan-2","id":"c","entryStepId":"seed","nodes":[{"id":"seed","kind":"literal","text":"x"},{"id":"a","kind":"container","container":{"runtime":"docker","image":"tools:1","command":["say"],"output":"stdout","repeatable":true}}],"steps":[{"id":"seed","nodeId":"seed"},{"id":"a","nodeId":"a"}],"transitions":[{"fromStepId":"seed","target":{"kind":"local","toStepId":"a"}}]}`
+
+// The machine of admission_platform for a run that is published and resumed.
+// No container is ever launched: the store lock is moved away right after the
+// chosen dispatch commit, so the ownership check before the start refuses. A
+// move that fails raises the stop instead, which refuses the start as well.
+@(private = "file")
+resume_platform :: proc(f: ^Admission) -> Platform {
+	p := admission_platform(f)
+	p.before_create = nil
+	p.snapshot = proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot {
+		buf, err := make([]u8, len(REPEATABLE_CONTAINER), a)
+		if err != nil {return {status = .Out_Of_Memory}}
+		copy(buf, REPEATABLE_CONTAINER)
+		return {status = .Ok, bytes = buf, backing = buf}
+	}
+	p.now_ms = proc(ctx: rawptr) -> (u64, bool) {
+		f := (^Admission)(ctx)
+		now := f.now if f.now != 0 else 1000
+		return now, true
+	}
+	p.boot_uuid = proc(ctx: rawptr) -> ([16]u8, bool) {return arr16(2 if (^Admission)(ctx).boot_lost else 1), true}
+	p.barrier = proc(ctx: rawptr, point: Barrier_Point) {
+		f := (^Admission)(ctx)
+		if point != .After_Dispatch {return}
+		f.dispatches += 1
+		if f.moved || f.dispatches < f.break_at_dispatch {return}
+		if posix.rename(f.lock, f.aside) == 0 {
+			f.moved = true
+		} else {
+			f.fixture_failed, f.signalled = true, true
+		}
+	}
+	return p
+}
+
+// root and name as one NUL-terminated path in buf, which the caller owns.
+@(private = "file")
+path_in :: proc(t: ^testing.T, buf: ^[posix.PATH_MAX + 1]u8, root, name: string) -> cstring {
+	if len(root) + len(name) >= len(buf) {testing.fail_now(t, "fixture path too long")}
+	n := copy(buf[:], root)
+	n += copy(buf[n:], name)
+	buf[n] = 0
+	return cstring(raw_data(buf[:]))
+}
+
+// Puts a moved store lock back. false when a move or this restore failed, so
+// that no later step reads a store in an unknown state.
+@(private = "file")
+restore_lock :: proc(f: ^Admission) -> bool {
+	if f.fixture_failed || !f.moved || posix.rename(f.aside, f.lock) != 0 {return false}
+	f.moved = false
+	return true
+}
+
+// The revision and the terminal state that a status read reports.
+@(private = "file")
+stored_head :: proc(t: ^testing.T, root: string, f: ^Admission) -> (revision: u64, terminal: bool) {
+	argv := [?]string{"--store", root, "--run-id", "7"}
+	req, kind := parse_request("status", argv[:])
+	if !testing.expect_value(t, kind, Parse_Kind.Ok) {return}
+	out: Report
+	execute(req, resume_platform(f), context.allocator, &out)
+	if !testing.expectf(t, out.kind == .View_Report, "status %s", report_code(&out)) {return}
+	return out.view.revision, out.view.has_terminal
+}
+
+// A stop that arrives while a live resume probes the engine decides the
+// recovery itself: one record settles the run, the leftover is removed and
+// nothing is dispatched again. A resume that was already stopped settles the
+// same way, and one that stays live replaces the attempt and dispatches it.
+@(test)
+a_stop_during_resume_probes_reaches_the_recovery :: proc(t: ^testing.T) {
+	Row :: struct {
+		what:            string,
+		at_stop:         Admission_Stop,
+		stop_at:         int, // engine command of the resume, zero for none
+		stopped, live:   bool,
+	}
+	rows := [?]Row{
+		{what = "cancel during info", stop_at = 1},
+		{what = "cancel during the image", stop_at = 2},
+		{what = "deadline during info", at_stop = .Deadline, stop_at = 1},
+		{what = "clock lost during the image", at_stop = .Clock_Lost, stop_at = 2},
+		{what = "already stopped", stopped = true},
+		{what = "still live", live = true},
+	}
+	for row in rows {
+		tmpl: [posix.PATH_MAX + 1]u8
+		root := fixture_store(t, &tmpl, "/rh-resume-XXXXXX")
+		lock_path, aside_path: [posix.PATH_MAX + 1]u8
+		// lifetime: f borrows both paths, which live until the end of this row.
+		f := Admission{lock = path_in(t, &lock_path, root, "/owner.lock"), aside = path_in(t, &aside_path, root, "/lock.aside"), break_at_dispatch = 2}
+		first := [?]string{"--store", root, "--run-id", "7", "--containers", "--authorize-launch", "--deadline-ms", "60000", "wf.json"}
+		req, kind := parse_request("run", first[:])
+		if !testing.expect_value(t, kind, Parse_Kind.Ok) {return}
+		out: Report
+		execute(req, resume_platform(&f), context.allocator, &out)
+		if !testing.expectf(t, restore_lock(&f) && f.dispatches == 2, "%s: %d dispatches, %s", row.what, f.dispatches, report_code(&out)) {return}
+		before, ended := stored_head(t, root, &f)
+		testing.expectf(t, before > 0 && !ended, "%s: revision %d before the resume", row.what, before)
+
+		probes := f.commands
+		f.signalled = row.stopped
+		f.at_stop = row.at_stop
+		if row.stop_at > 0 {f.stop_at = probes + row.stop_at}
+		// A third dispatch is expected only of a live resume. A stopped one that
+		// dispatches anyway is refused the start and fails its count below.
+		f.break_at_dispatch = 3
+		argv := [?]string{"--store", root, "--run-id", "7", "--containers", "--authorize-launch"}
+		req, kind = parse_request("resume", argv[:])
+		if !testing.expect_value(t, kind, Parse_Kind.Ok) {return}
+		out = {}
+		execute(req, resume_platform(&f), context.allocator, &out)
+		if !testing.expectf(t, !f.fixture_failed, "%s: the store lock was not moved", row.what) {return}
+		if row.live && !testing.expectf(t, restore_lock(&f), "%s: not dispatched, %s", row.what, report_code(&out)) {return}
+		testing.expectf(t, f.removals == 1, "%s: %d removals", row.what, f.removals)
+		testing.expectf(t, f.dispatches == (3 if row.live else 2), "%s: %d dispatches", row.what, f.dispatches)
+
+		f.signalled, f.boot_lost, f.now, f.stop_at = false, false, 0, 0
+		after, terminal := stored_head(t, root, &f)
+		// A live recovery replaces the attempt and dispatches it. A stopped one
+		// is the single record that ends the run.
+		testing.expectf(t, after == before + (2 if row.live else 1) && terminal == !row.live,
+			"%s: revision %d to %d, terminal %v", row.what, before, after, terminal)
 	}
 }

@@ -1595,6 +1595,14 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			// removal needs.
 			if !step_preflight(s, out, !safety) {return}
 			if plan.containers > 0 && !container_sweep(s, out) {return}
+			// The engine probes and the sweep take time. A resume or continue
+			// that began live samples again, so that a stop which arrived
+			// meanwhile reaches the recovery and nothing is authorized. An
+			// earlier safety-only sample is the one that stays.
+			if req.op != .Reconcile && !safety && .Container in need {
+				sample, lost = current_sample(s)
+				if safety_only(s, sample, lost) {safety, live = true, {}}
+			}
 			if s.calls.frame == nil && s.calls.tree != nil {
 				s.calls.tree.endpoint = s.container.endpoint
 				s.calls.tree.targets = s.targets[:]

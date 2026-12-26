@@ -6,6 +6,7 @@ package host
 
 import nr ".."
 import fr "../../flowrun"
+import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:sys/posix"
@@ -182,7 +183,8 @@ invoke :: proc(f: ^Fault) -> int {
 	return run_with(.Rrun, tail, {f, record}, {ctx = f, admitted = launched}, fault_files(f), context.allocator)
 }
 
-// The only test that writes the process environment.
+// This test and the nested one below write the process environment and restore
+// it. The task runs this package with one test thread.
 @(test)
 faults_of_the_staged_source_keep_the_outcome_and_the_ownership :: proc(t: ^testing.T) {
 	base := string(posix.getenv("NR_FIXTURE"))
@@ -397,5 +399,86 @@ the_fixture_runs_nothing_outside_its_private_environment :: proc(t: ^testing.T) 
 		stuck.writes_left = 2
 		ran, restored = with_private_env(fake_env(&stuck), "/fx", fake_body, &stuck)
 		testing.expect(t, ran && !restored)
+	}
+}
+
+// One invocation of a nested pair, with its own context and capture.
+@(private = "file")
+Nest :: struct {
+	seen:       Fault, // owner of out and err: the test
+	id:         u64,
+	variables:  string,
+	inner:      ^Nest, // lifetime: the test frame, nil for the inner one
+	replace:    bool, // damage the own receipt before it is read back
+	replaced:   bool,
+	calls:      int,
+	inner_code: int,
+}
+
+@(private = "file")
+nest_run :: proc(n: ^Nest) -> int {
+	tail := []string{"pass", "--variables", n.variables}
+	return run_with(.Rrun, tail, {&n.seen, record}, {ctx = n, fixed_id = n.id, after_execute = nest_after}, native_files(), context.allocator)
+}
+
+@(private = "file")
+nest_after :: proc(ctx: rawptr) {
+	n := (^Nest)(ctx)
+	n.calls += 1
+	if n.inner != nil {
+		n.inner_code = nest_run(n.inner)
+	}
+	if !n.replace {
+		return
+	}
+	path := fmt.ctprintf("%s/h-%016x/receipt", string(posix.getenv("NOKO_STATE_DIR")), n.id)
+	fd := posix.open(path, {.WRONLY, .NOFOLLOW})
+	if fd < 0 {
+		return
+	}
+	junk := "X"
+	n.replaced = posix.write(fd, raw_data(junk), uint(len(junk))) == 1
+	posix.close(fd)
+}
+
+@(test)
+nested_invocations_keep_their_own_barrier :: proc(t: ^testing.T) {
+	base := string(posix.getenv("NR_FIXTURE"))
+	if !testing.expect(t, len(base) > 0, "NR_FIXTURE is required") {
+		return
+	}
+	ran, restored := with_private_env(native_env(), base, nested_barriers, t)
+	testing.expect(t, ran, "the private environment was not installed, nothing was invoked")
+	testing.expect(t, restored, "the environment was not restored")
+}
+
+@(private = "file")
+nested_barriers :: proc(ctx: rawptr) {
+	t := (^testing.T)(ctx)
+	// Which of the pair replaces its receipt late. The other one still exports.
+	for outer_replaces in ([?]bool{false, true}) {
+		first: u64 = 101 if !outer_replaces else 303
+		inner := Nest{id = first + 1, variables = `{"k":"inner"}`, replace = !outer_replaces}
+		outer := Nest{id = first, variables = `{"k":"outer"}`, replace = outer_replaces, inner = &inner}
+		defer {
+			delete(inner.seen.out)
+			delete(inner.seen.err)
+			delete(outer.seen.out)
+			delete(outer.seen.err)
+		}
+		code := nest_run(&outer)
+		testing.expect_value(t, outer.calls, 1)
+		testing.expect_value(t, inner.calls, 1)
+		refused, exported := &inner, &outer
+		refused_code, exported_code := outer.inner_code, code
+		if outer_replaces {
+			refused, exported = &outer, &inner
+			refused_code, exported_code = code, outer.inner_code
+		}
+		testing.expect(t, refused.replaced && !exported.replaced)
+		testing.expect_value(t, refused_code, 1)
+		testing.expect_value(t, len(refused.seen.out), 0)
+		testing.expect_value(t, exported_code, 0)
+		testing.expect_value(t, string(exported.seen.out[:]), "{\"k\":\"outer\"}\n" if exported == &outer else "{\"k\":\"inner\"}\n")
 	}
 }

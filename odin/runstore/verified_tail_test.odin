@@ -2,6 +2,7 @@
 #+test
 package runstore
 
+import "core:log"
 import "core:sys/posix"
 import "core:testing"
 import fc "../flowcore"
@@ -134,6 +135,36 @@ same_as_full_scan :: proc(t: ^testing.T, r: ^Tail_Run) -> bool {
 	header, summary, reason := validate_stream_prefixes_checked(i32(fd), size, 0, {}, 0, nil, 0, nil, native_transfer, pin_out = &pin)
 	tail := r.owner.verified
 	return testing.expect(t, reason == .None && tail.live && header == tail.header && summary == tail.summary && pin == tail.pin)
+}
+
+// One live commit and the inspection its receipt takes, on r prior frames. The
+// selection, the copy and the synced candidate check r, r and r+1 frames, and
+// the successor inspection reads the r+1 frames twice: 5r+3 checks of 1088 hash
+// bytes each, the previous digest and the 1056 digested bytes of a frame. Only
+// the new record and the final record of the inspection are decoded. A volume
+// flush is requested twice by the selection barrier, once for the candidate,
+// once by the publication and twice by the inspection barrier. The times are
+// reported and not judged.
+@(test)
+a_live_commit_and_its_inspection_have_an_exact_cost :: proc(t: ^testing.T) {
+	for old in ([?]int{1, FRAME_BLOCK, FRAME_BLOCK + 1, 2 * FRAME_BLOCK, 2 * FRAME_BLOCK + 1}) {
+		r := Tail_Run{root = -1}
+		defer tail_close(&r)
+		if !tail_open(t, &r, old, "vtj") {return}
+		predecessor := r.stamp
+		record := tail_poll(&r)
+		record_decodes, frame_checks, frame_inputs, frame_input_bytes, full_flushes = 0, 0, 0, 0, 0
+		frame_hash_ns, full_flush_ns = 0, 0
+		if !testing.expect_value(t, tail_append(&r, record), Reason.None) {return}
+		summary, status := inspect_successor(&r.owner, r.token, predecessor, r.stamp, r.head)
+		testing.expect(t, status.reason == .None && summary.revision == r.stamp.revision)
+		want := 5 * old + 3
+		testing.expectf(t, frame_checks == want, "%d old: %d checks", old, frame_checks)
+		testing.expectf(t, frame_input_bytes == 1088 * want, "%d old: %d hash bytes", old, frame_input_bytes)
+		testing.expectf(t, record_decodes == 2, "%d old: %d decodes", old, record_decodes)
+		testing.expectf(t, full_flushes == 6, "%d old: %d volume flushes", old, full_flushes)
+		log.infof("%d old frames: frame hashing %d ns in %d updates, volume flushes %d ns", old, frame_hash_ns, frame_inputs, full_flush_ns)
+	}
 }
 
 // Rewrites the journal in place as another sound image of the same length: one

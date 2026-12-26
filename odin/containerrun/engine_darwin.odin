@@ -235,20 +235,26 @@ probe_with :: proc(command: Command, guard: string, probes: []Probe, stop: Stop,
 
 // True when the container of this name is confirmed absent. Neither command
 // observes a cancel: a cancelled step must still be cleaned.
-remove :: proc(guard: string, e: Engine, name: string, a: mem.Allocator) -> bool {
-	return remove_with(cr.run, guard, e, name, a)
+// command replaces the process runner in a test; nil runs the engine. ctx is
+// handed to both commands and is read by a test's runner only.
+// lifetime: ctx is the caller's and is borrowed until this returns; both
+// commands are joined by then.
+remove :: proc(guard: string, e: Engine, name: string, a: mem.Allocator, command: Command = nil, ctx: rawptr = nil) -> bool {
+	return remove_with(cr.run if command == nil else command, guard, e, name, a, ctx)
 }
 
 @(private)
-remove_with :: proc(command: Command, guard: string, e: Engine, name: string, a: mem.Allocator) -> bool {
+remove_with :: proc(command: Command, guard: string, e: Engine, name: string, a: mem.Allocator, ctx: rawptr = nil) -> bool {
 	client: Client
 	capture: cr.Capture
+	// No stopped callback: neither command can be cancelled.
+	unstopped := Stop{ctx = ctx}
 	if build_remove(&client, e, name) {
-		code, asked := ask(command, guard, client.argv[:client.argc], REMOVE_MS, &capture, {}, a)
+		code, asked := ask(command, guard, client.argv[:client.argc], REMOVE_MS, &capture, unstopped, a)
 		if asked == .Ran && code == 0 {return true}
 	}
 	if !build_list(&client, e, name) {return false}
-	code, asked := ask(command, guard, client.argv[:client.argc], REMOVE_MS, &capture, {}, a)
+	code, asked := ask(command, guard, client.argv[:client.argc], REMOVE_MS, &capture, unstopped, a)
 	if asked != .Ran || code != 0 {return false}
 	for b in capture.data[:capture.n] {
 		if b != ' ' && b != '\n' && b != '\r' && b != '\t' {return false}
