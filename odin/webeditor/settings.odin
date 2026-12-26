@@ -114,24 +114,36 @@ splice :: proc(doc: []u8, span: Span, token: []u8, allocator: mem.Allocator) -> 
 	return out, true
 }
 
+// The token of current that a choice replaces, and the base token it takes.
+@(private)
+choice_spans :: proc(base, current: []u8, node, step: string, choice: int) -> (target, token: Span, ok: bool) {
+	_, original, has_original := node_span(base, node)
+	_, found, has_target := node_span(current, node)
+	if !has_original || !has_target {return}
+	token = original
+	if choice == 1 {token = equals_span(base, step) or_return}
+	return found, token, true
+}
+
 // Replace one node's text token in current with an immutable base token.
 rewrite :: proc(base, current: []u8, node, step: string, choice: int, allocator: mem.Allocator) -> ([]u8, bool) {
-	_, original, has_original := node_span(base, node)
-	_, target, has_target := node_span(current, node)
-	if !has_original || !has_target {return nil, false}
-	token := original
-	if choice == 1 {
-		equals, has_equals := equals_span(base, step)
-		if !has_equals {return nil, false}
-		token = equals
-	}
+	target, token, found := choice_spans(base, current, node, step, choice)
+	if !found {return nil, false}
 	return splice(current, target, base[token.lo:token.hi], allocator)
 }
 
-// current must be base with only editable tokens replaced by base choices.
-derived_from :: proc(base_graph: ^Graph, base, current: []u8, allocator: mem.Allocator) -> bool {
+// What `derivation` established. The zero value is not a match.
+Derivation :: enum u8 {
+	Unavailable, // storage was refused, so nothing is known about current
+	Mismatch,
+	Match,
+}
+
+// Match when current is base with only editable tokens replaced by base
+// choices. Every copy made here is released before the return.
+derivation :: proc(base_graph: ^Graph, base, current: []u8, allocator: mem.Allocator) -> Derivation {
 	expected, err := make([]u8, len(base), allocator)
-	if err != nil {return false}
+	if err != nil {return .Unavailable}
 	copy(expected, base)
 	defer delete(expected, allocator)
 	for i in 0 ..< base_graph.count {
@@ -139,10 +151,12 @@ derived_from :: proc(base_graph: ^Graph, base, current: []u8, allocator: mem.All
 		step, ok := editable(base_graph, node)
 		if !ok || step != i {continue}
 		_, token, found := node_span(current, node)
-		if !found {return false}
+		if !found {return .Mismatch}
 		for choice in 0 ..= 1 {
-			candidate, built := rewrite(base, expected, node, base_graph.steps[i].id, choice, allocator)
-			if !built {return false}
+			target, replacement, located := choice_spans(base, expected, node, base_graph.steps[i].id, choice)
+			if !located {return .Mismatch}
+			candidate, built := splice(expected, target, base[replacement.lo:replacement.hi], allocator)
+			if !built {return .Unavailable}
 			_, chosen, has := node_span(candidate, node)
 			if has && string(candidate[chosen.lo:chosen.hi]) == string(current[token.lo:token.hi]) {
 				delete(expected, allocator)
@@ -152,7 +166,12 @@ derived_from :: proc(base_graph: ^Graph, base, current: []u8, allocator: mem.All
 			delete(candidate, allocator)
 		}
 	}
-	return string(expected) == string(current)
+	return .Match if string(expected) == string(current) else .Mismatch
+}
+
+// For a caller that need not tell a refused allocation from a mismatch.
+derived_from :: proc(base_graph: ^Graph, base, current: []u8, allocator: mem.Allocator) -> bool {
+	return derivation(base_graph, base, current, allocator) == .Match
 }
 
 Revision :: [REVISION_LEN]u8

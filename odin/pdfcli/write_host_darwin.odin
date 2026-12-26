@@ -45,33 +45,12 @@ write_cpath :: proc "contextless" (buf: []u8, path: string) -> (cstring, bool) {
 
 @(private)
 write_host_open_dir :: proc(ctx: rawptr, path: string) -> (fd: i32, err: pdfinspect.Fs_Err) {
-	pbuf: [MAX_PATH_BYTES + 1]u8
-	cpath, ok := write_cpath(pbuf[:], path)
-	if !ok {
-		return -1, .Denied
-	}
-	for {
-		got := c_open(cpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-		if got >= 0 {
-			return i32(got), .None
-		}
-		e := c_errno_loc()^
-		if e != EINTR {
-			return -1, .Missing if e == E_NOENT else .Denied
-		}
-	}
+	return open_dir_with(real_file_calls(), path)
 }
 
 @(private)
 write_host_sync :: proc(ctx: rawptr, fd: i32) -> pdfinspect.Fs_Err {
-	for {
-		if c_fsync(c.int(fd)) == 0 {
-			return .None
-		}
-		if c_errno_loc()^ != EINTR {
-			return .Io
-		}
-	}
+	return sync_bounded(real_file_calls(), c.int(fd))
 }
 
 // "/dev/fd/N" with digits only: a descriptor the caller handed over, which may
@@ -104,9 +83,9 @@ write_host_set_flags :: proc(ctx: rawptr, fd: c.int, flags: c.int) -> c.int {
 // regular file. A handed one may be anything; unless it is a regular file its
 // read could block, so it is made non-blocking for the transfer.
 @(private)
-write_host_transfer :: proc(fd: c.int, handed: bool, dst: []u8) -> (int, Secret_Status) {
-	stat: [STAT_BYTES / 8]u64
-	if fstat_retry(fd, raw_data(stat[:])) != 0 {
+write_host_transfer :: proc(files: File_Calls, fd: c.int, handed: bool, dst: []u8) -> (int, Secret_Status) {
+	stat: Stat_Words
+	if stat_bounded(files, fd, &stat) != 0 {
 		return 0, .Open_Failed
 	}
 	regular := u32((stat[0] >> 32) & 0xFFFF) & S_IFMT == S_IFREG
@@ -122,7 +101,7 @@ write_host_transfer :: proc(fd: c.int, handed: bool, dst: []u8) -> (int, Secret_
 }
 
 @(private)
-write_host_secret :: proc(ctx: rawptr, path: string, dst: []u8) -> (int, Secret_Status) {
+secret_with :: proc(files: File_Calls, path: string, dst: []u8) -> (int, Secret_Status) {
 	pbuf: [MAX_PATH_BYTES + 1]u8
 	cpath, ok := write_cpath(pbuf[:], path)
 	if !ok {
@@ -133,42 +112,27 @@ write_host_secret :: proc(ctx: rawptr, path: string, dst: []u8) -> (int, Secret_
 	if !handed {
 		flags |= O_NONBLOCK | O_NOFOLLOW | O_NOCTTY
 	}
-	fd: c.int
-	for {
-		fd = c_open(cpath, flags)
-		if fd >= 0 || c_errno_loc()^ != EINTR {
-			break
-		}
+	fd, err := open_bounded(files, cpath, flags)
+	if err != 0 {
+		return 0, .Not_Regular if err == ELOOP else .Open_Failed
 	}
-	if fd < 0 {
-		return 0, .Not_Regular if c_errno_loc()^ == ELOOP else .Open_Failed
-	}
-	n, st := write_host_transfer(fd, handed, dst)
+	n, st := write_host_transfer(files, fd, handed, dst)
 	// Closed once; a failed close is not retried.
-	if c_close(fd) != 0 && st == .Ok {
+	if files.close(files.user, fd) != 0 && st == .Ok {
 		mem.zero_explicit(raw_data(dst), len(dst))
 		return 0, .Read_Failed
 	}
 	return n, st
 }
 
-// A plain output must open with its page count; an encrypted one must be seen
-// as encrypted.
+@(private)
+write_host_secret :: proc(ctx: rawptr, path: string, dst: []u8) -> (int, Secret_Status) {
+	return secret_with(real_file_calls(), path, dst)
+}
+
 @(private)
 write_host_agree :: proc(ctx: rawptr, bytes: []u8, pages: int, encrypted: bool) -> bool {
-	q, ok := quiet_begin()
-	defer quiet_end(q)
-	if !ok {
-		return false
-	}
-	doc, facts := native_load(bytes, false)
-	defer if facts.status == .Ok {
-		native_close(&doc)
-	}
-	if encrypted {
-		return facts.status == .Encrypted
-	}
-	return facts.status == .Ok && facts.page_count == u64(pages)
+	return write_agree_guarded(real_quiet_calls(), real_native_calls(), bytes, pages, encrypted)
 }
 
 @(private)

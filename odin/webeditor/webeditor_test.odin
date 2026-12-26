@@ -1,6 +1,8 @@
 #+test
 package webeditor
 
+import "core:mem"
+import "core:strings"
 import "core:testing"
 
 DOC :: `{"format":"noko-local-v1","id":"w","entryStepId":"a","nodes":[{"id":"n","kind":"literal","te\u0078t":"lef\u0074"}],"steps":[],"transitions":[{"fromStepId":"a","target":{"kind":"local","toStepId":"b","equals":"right"}}]}`
@@ -78,6 +80,70 @@ tokens_are_replaced_and_restored_byte_for_byte :: proc(t: ^testing.T) {
 	defer delete(restored)
 	testing.expect(t, again && string(restored) == DOC)
 	testing.expect(t, root_id_is(base, "w") && !root_id_is(base, "n"))
+	derivations_tell_refused_storage_from_other_bytes(t, base, changed)
+}
+
+// Fails the fail_at-th allocation, counted from one, and counts what is live.
+@(private = "file")
+Refusing :: struct {
+	fail_at, attempts, live: int,
+}
+
+@(private = "file")
+refusing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int,
+	location := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	f := (^Refusing)(data)
+	inner := context.allocator
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		f.attempts += 1
+		if f.attempts == f.fail_at {return nil, .Out_Of_Memory}
+		out, err := inner.procedure(inner.data, mode, size, alignment, old_memory, old_size, location)
+		if err == nil && raw_data(out) != nil {f.live += 1}
+		return out, err
+	case .Free:
+		if old_memory != nil {f.live -= 1}
+		return inner.procedure(inner.data, mode, size, alignment, old_memory, old_size, location)
+	}
+	return nil, .Mode_Not_Implemented
+}
+
+// base is DOC and changed is DOC with the second choice.
+@(private = "file")
+derivations_tell_refused_storage_from_other_bytes :: proc(t: ^testing.T, base, changed: []u8) {
+	graph := new(Graph)
+	defer free(graph)
+	graph.count = 1
+	graph.steps[0] = {id = "a", node = "n", kind = .Literal, succ = .Branch, text = "left", equals = "right"}
+
+	// The copy of base, then one splice per choice that is tried.
+	Valid :: struct {
+		current:     []u8,
+		allocations: int,
+	}
+	for valid in ([]Valid{{base, 2}, {changed, 3}}) {
+		for fail_at in 1 ..= valid.allocations + 1 {
+			f := Refusing{fail_at = fail_at}
+			got := derivation(graph, base, valid.current, mem.Allocator{refusing_proc, &f})
+			want := Derivation.Unavailable if fail_at <= valid.allocations else .Match
+			testing.expectf(t, got == want && f.live == 0, "refusal %d: %v, %d live", fail_at, got, f.live)
+			testing.expect_value(t, f.attempts, min(fail_at, valid.allocations))
+		}
+		testing.expect(t, derived_from(graph, base, valid.current, context.allocator))
+	}
+	f := Refusing{fail_at = 1}
+	testing.expect(t, !derived_from(graph, base, base, mem.Allocator{refusing_proc, &f}) && f.live == 0)
+
+	// A space outside the token, and a document without the node.
+	spaced, spaced_made := strings.replace(string(changed), `"entryStepId":"a",`, `"entryStepId":"a", `, 1)
+	defer delete(spaced)
+	absent, absent_made := strings.replace(string(base), `"id":"n"`, `"id":"m"`, 1)
+	defer delete(absent)
+	testing.expect(t, spaced_made && absent_made)
+	for other in ([]string{spaced, absent}) {
+		testing.expect_value(t, derivation(graph, base, transmute([]u8)other, context.allocator), Derivation.Mismatch)
+		testing.expect(t, !derived_from(graph, base, transmute([]u8)other, context.allocator))
+	}
 }
 
 @(test)

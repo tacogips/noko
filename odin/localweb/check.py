@@ -3,9 +3,11 @@
 
 Run through `.raven/raven builds run` so RAVEN_RUN_DIR names private scratch.
 Stages: package boundaries, private import probe, public consumer, Lean proof,
-counted native tests in debug and speed, Quint witnesses and invariant,
-production replay with targeted mutants, and real CLI acceptance. Every stage
-is a foreground command with a complete log.
+counted native tests, Quint witnesses and invariant, production replay with
+targeted mutants, and real CLI acceptance. Every stage is a foreground command
+with a complete log. Each package's test binary is built once per mode and its
+tests are selected at run time. A replay counts only the traces and vectors it
+compared, and a mutant counts only by its own first divergence.
 """
 import json
 import os
@@ -16,7 +18,9 @@ import subprocess
 import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+sys.path.append(str(Path(__file__).resolve().parents[2] / "tests"))
 import check_modes  # noqa: E402
+from workflow_process import test_build, test_run  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
@@ -47,13 +51,18 @@ TESTS = {
                 "editor_jobs_interleave_and_cancel_only_their_target",
                 "combined_routes_select_one_operation", "combined_admission_refusals_reach_no_operation",
                 "combined_framing_is_bounded_and_recovers",
-                "reported_capabilities_follow_the_live_mounts"],
+                "reported_capabilities_follow_the_live_mounts",
+                "workers_client_requests", "workers_client_bootstrap", "workers_client_snapshot",
+                "workers_client_faults"],
     "webcli": ["host_options_take_separate_or_attached_values", "bad_arguments_are_usage_errors",
                "probes_and_help_are_exact",
                "store_selectors_are_paired", "session_allocation_failures_release_everything",
                "editor_options_need_an_explicit_root_and_profile",
-               "configuration_grant_needs_one_absolute_root"],
+               "configuration_grant_needs_one_absolute_root",
+               "webcli_catalog_registry_flags_need_the_catalog_and_pair_the_project"],
 }
+MEMORY = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
+WEB_VECTORS, BOOTSTRAP_VECTORS = 11, 12
 BOOTSTRAP_RUNS = ["launchRead", "changeRead", "disableRestore", "refusal", "rebind", "mounts"]
 BOOTSTRAP_OPS = {"init", "launch", "read", "commit", "damage", "repair", "stop"}
 # name -> (production text, mutated text, witness, first divergent row, field)
@@ -67,22 +76,87 @@ BOOTSTRAP_MUTANTS = {
 }
 RUNS = ["bindFailure", "publicationRollback", "repeatedReads", "inventoryChange", "badAuthority",
         "oversizedInput", "expiry", "staleCsrf", "refusedProbe", "successorPreservation"]
-# name -> (source file, production text, mutated text, witness that must diverge)
+# name -> (source file, production text, mutated text, witness that must diverge,
+#          first divergent row from zero, field, expected, actual)
 MUTANTS = {
     "cap_equality": ("admission.odin", "return announced <= cap && accumulated <= cap",
-                     "return announced < cap && accumulated <= cap", "oversizedInput"),
-    "wrong_port": ("admission.odin", "return number == int(port)", "return number > 0 && port > 0", "badAuthority"),
-    "stale_token": ("admission.odin", "return difference == 0", "return len(supplied) > 0", "staleCsrf"),
+                     "return announced < cap && accumulated <= cap", "oversizedInput", 3, "status", 404, 413),
+    "wrong_port": ("admission.odin", "return number == int(port)", "return number > 0 && port > 0", "badAuthority",
+                   3, "status", 403, 200),
+    "stale_token": ("admission.odin", "return difference == 0", "return len(supplied) > 0", "staleCsrf",
+                    8, "status", 403, 404),
     "fabricated_zero": ("projection.odin", 'return {503, `{"error":"unavailable","serviceName":"noko"}`, true}',
-                        'return {200, `{"error":"unavailable","serviceName":"noko"}`, true}', "inventoryChange"),
+                        'return {200, `{"error":"unavailable","serviceName":"noko"}`, true}', "inventoryChange",
+                        5, "status", 503, 200),
     "unconditional_unlink": ("discovery.odin",
                              "if !present || !safe || string(current) != string(published) {return .Preserve}",
                              "if !present || !safe || len(published) < 0 {return .Preserve}",
-                             "successorPreservation"),
+                             "successorPreservation", 4, "record", 99, 0),
 }
 
 
+def divergence_line(trace, row, field, want=None, got=None):
+    values = "" if want is None else f" {want} -> {got}"
+    return f"MISMATCH {trace} row {row} field {field}{values}"
+
+
+def diverged(code, text, line):
+    """A mutant is rejected only by exit 1 whose whole output is its first divergence."""
+    return code == 1 and text == line + "\n"
+
+
+def completed(code, text, record):
+    """A clean replay prints its whole success record once and nothing else."""
+    return code == 0 and text == record + "\n"
+
+
+def same_names(found, listed):
+    """Each listed name exactly once on both sides: no swap, repeat, gap or extra."""
+    return sorted(found) == sorted(listed) and len(set(listed)) == len(listed)
+
+
+def check_judgments():
+    """The gate's own judgments on literal values, before anything is compiled."""
+    trace = "/t/oversizedInput_run.itf.json"
+    good = divergence_line(trace, 3, "status", 404, 413)
+    bare = divergence_line(trace, 3, "status")
+    accepted = [good == f"MISMATCH {trace} row 3 field status 404 -> 413",
+                diverged(1, good + "\n", good), diverged(1, bare + "\n", bare),
+                completed(0, "replayed 10\n", "replayed 10"), completed(0, "vectors 11\n", "vectors 11")]
+    refused = [diverged(code, text, good) for code, text in (
+        (0, good + "\n"), (2, good + "\n"), (-5, good + "\n"), (-9, good + "\n"), (1, ""),
+        (1, "MISMATCH\n"), (1, bare + "\n"), (1, f"DECODE json\n{good}\n"),
+        (1, divergence_line("/t/badAuthority_run.itf.json", 3, "status", 404, 413) + "\n"),
+        (1, divergence_line(trace, 2, "status", 404, 413) + "\n"),
+        (1, divergence_line(trace, 3, "code", 404, 413) + "\n"),
+        (1, divergence_line(trace, 3, "status", 413, 404) + "\n"),
+        (1, divergence_line(trace, 2, "phase", "bound", "stopped") + f"\n{good}\n"))]
+    refused += [completed(code, text, record) for code, text, record in (
+        (0, "", "replayed 10"), (0, "replayed 9\n", "replayed 10"), (0, "replayed 100\n", "replayed 10"),
+        (0, "vectors 11\n", "replayed 11"), (0, "replayed 11\n", "vectors 11"),
+        (0, "replayed 10\nreplayed 10\n", "replayed 10"), (1, "replayed 10\n", "replayed 10"),
+        (-9, "replayed 10\n", "replayed 10"))]
+    names = ["a.x", "a.y"]
+    accepted.append(same_names(["a.y", "a.x"], names))
+    refused += [same_names(found, names) for found in (["a.x", "a.z"], ["a.x"], ["a.x", "a.y", "a.z"],
+                                                       ["a.x", "a.x"], ["a.x", "a.y", "a.y"])]
+    refused.append(same_names(["a.x", "a.x"], ["a.x", "a.x"]))
+    if not all(accepted) or any(refused):
+        sys.exit(f"the gate's own judgments failed: {accepted} {refused}")
+
+
+def omitted(run, label, replay, traces, vectors):
+    """The same binary and inputs with one comparison left out: a short record
+    with exit 0, which the full verdict refuses."""
+    for kind, arguments, noun, count in (("trace", traces, "replayed", len(traces)),
+                                         ("vector", ["vectors", *vectors], "vectors", len(vectors))):
+        text = run(f"{label}-omitted-{kind}", [replay, "omit-one", *arguments], record=f"{noun} {count - 1}")
+        if completed(0, text, f"{noun} {count}"):
+            sys.exit(f"the full verdict accepts an omitted {kind} comparison of {label}")
+
+
 def main():
+    check_judgments()
     if not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
     os.chdir(ROOT)
@@ -92,14 +166,19 @@ def main():
     print("logs", logs, flush=True)
     counter = [0]
 
-    def run(label, command, fails=False, timeout=1800):
+    def run(label, command, fails=False, timeout=1800, expect=(0,), record=None, divergence=None):
         counter[0] += 1
         log = logs / f"{counter[0]:02d}-{label}.log"
         with log.open("x") as output:
             result = subprocess.run([str(c) for c in command], stdout=output, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, timeout=timeout, cwd=ROOT)
         text = log.read_text(errors="replace")
-        good = (result.returncode != 0) if fails else (result.returncode == 0)
+        if divergence is not None:
+            good = diverged(result.returncode, text, divergence)
+        elif record is not None:
+            good = completed(result.returncode, text, record)
+        else:
+            good = (result.returncode != 0) if fails else (result.returncode in expect)
         print(f"{'ok  ' if good else 'FAIL'} {label}: exit {result.returncode} log {log}", flush=True)
         if not good:
             print(text[-6000:])
@@ -143,15 +222,14 @@ def main():
     for package, names in TESTS.items():
         sources = "".join(p.read_text() for p in (ROOT / "odin" / package).glob("*_test.odin"))
         declared = re.findall(r"^@\(test\)\n(\w+) ::", sources, re.M)
-        if sorted(declared) != sorted(names):
+        if not same_names(declared, names):
             sys.exit(f"test list of {package} differs from its sources")
-        qualified = ",".join(f"{package}.{name}" for name in names)
+        qualified = [f"{package}.{name}" for name in names]
         for mode, option in MODES.items():
-            text = run(f"test-{package}-{mode}",
-                       ["odin", "test", f"odin/{package}", "-vet", option, "-define:ODIN_TEST_THREADS=1",
-                        "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-define:ODIN_TEST_NAMES={qualified}",
-                        f"-out:{work}/{package}-{mode}"])
-            if not re.search(rf"Finished {len(names)} tests\b", text):
+            binary = work / f"{package}-{mode}"
+            test_build(run, f"test-build-{package}-{mode}", f"odin/{package}", binary, ["-vet", option, *MEMORY])
+            _, finished = test_run(run, f"test-{package}-{mode}", binary, qualified, len(names))
+            if not finished:
                 sys.exit(f"{package} {mode} did not finish {len(names)} tests")
 
     for mode, option in MODES.items():
@@ -172,14 +250,15 @@ def main():
 
     replay = work / "replay"
     run("replay-build", ["odin", "build", "odin/localweb/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
-    run("replay", [replay, *witnesses])
+    run("replay", [replay, *witnesses], record=f"replayed {len(RUNS)}")
     vectors = [",".join(row) for row in re.findall(r"^#guard (\w+) (\d+) (\d+) (\d+) == (true|false)$",
                                                   (ROOT / PROOF).read_text(), re.M)]
-    if len(vectors) != 11:
+    if len(vectors) != WEB_VECTORS:
         sys.exit("Lean decision vectors are missing")
-    run("replay-vectors", [replay, "vectors", *vectors])
+    run("replay-vectors", [replay, "vectors", *vectors], record=f"vectors {WEB_VECTORS}")
+    omitted(run, "replay", replay, witnesses, vectors)
 
-    for name, (source, old, new, witness) in MUTANTS.items():
+    for name, (source, old, new, witness, row, field, want, got) in MUTANTS.items():
         package = work / f"mutant-{name}" / "localweb"
         (package / "replay").mkdir(parents=True)
         for path in (ROOT / "odin/localweb").glob("*.odin"):
@@ -192,9 +271,8 @@ def main():
         (package / source).write_text(text.replace(old, new))
         exe = work / f"replay-{name}"
         run(f"mutant-build-{name}", ["odin", "build", package / "replay", *check_modes.plain(), f"-out:{exe}"])
-        output = run(f"mutant-{name}", [exe, traces / f"{witness}_run.itf.json"], fails=True)
-        if "MISMATCH" not in output:
-            sys.exit(f"mutant {name} failed without a divergence")
+        trace = traces / f"{witness}_run.itf.json"
+        run(f"mutant-{name}", [exe, trace], divergence=divergence_line(trace, row, field, want, got))
 
     live = work / "bootstrap-traces"
     live.mkdir()
@@ -212,12 +290,13 @@ def main():
         sys.exit(f"bootstrap witnesses cover {sorted(covered)}")
     bootstrap_replay = work / "bootstrap-replay"
     run("bootstrap-replay-build", ["odin", "build", BOOTSTRAP_REPLAY, *check_modes.plain(), "-vet", f"-out:{bootstrap_replay}"])
-    run("bootstrap-replay", [bootstrap_replay, *documents])
+    run("bootstrap-replay", [bootstrap_replay, *documents], record=f"replayed {len(BOOTSTRAP_RUNS)}")
     rows = [f"{','.join(inputs.split())}={expected.replace(' ', '')}" for inputs, expected in
             re.findall(r"^#guard row ([\d ]+) == \[([\d, ]+)\]$", (ROOT / BOOTSTRAP_PROOF).read_text(), re.M)]
-    if len(rows) != 12:
+    if len(rows) != BOOTSTRAP_VECTORS:
         sys.exit("Lean bootstrap vectors are missing")
-    run("bootstrap-vectors", [bootstrap_replay, "vectors", *rows])
+    run("bootstrap-vectors", [bootstrap_replay, "vectors", *rows], record=f"vectors {BOOTSTRAP_VECTORS}")
+    omitted(run, "bootstrap", bootstrap_replay, documents, rows)
 
     for name, (old, new, witness, row, field) in BOOTSTRAP_MUTANTS.items():
         tree = work / f"mutant-{name}"
@@ -236,9 +315,7 @@ def main():
         exe = work / f"replay-{name}"
         run(f"mutant-build-{name}", ["odin", "build", tree / BOOTSTRAP_REPLAY, *check_modes.plain(), f"-out:{exe}"])
         trace = live / f"{witness}_run.itf.json"
-        output = run(f"mutant-{name}", [exe, trace], fails=True)
-        if f"MISMATCH {trace} row {row} field {field}\n" not in output:
-            sys.exit(f"mutant {name} did not diverge at row {row} field {field}")
+        run(f"mutant-{name}", [exe, trace], divergence=divergence_line(trace, row, field))
 
     binaries = []
     for mode, option in MODES.items():

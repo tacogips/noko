@@ -123,7 +123,9 @@ put_bool :: proc(j: ^Buf_Writer, b: bool) {
 	put(j, b ? "true" : "false")
 }
 
-HEX := [16]u8{'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'}
+// Immutable and private: every later render reads it.
+@(private)
+HEX :: "0123456789abcdef"
 
 // A JSON string of valid UTF-8. Quote, backslash, controls and DEL are escaped;
 // everything else, including multibyte text, is preserved. Invalid UTF-8 fails the render.
@@ -134,6 +136,8 @@ put_string :: proc(j: ^Buf_Writer, s: string) {
 		return
 	}
 	put_byte(j, '"')
+	// A constant is indexed by a variable only through a local.
+	digits := HEX
 	for i in 0 ..< len(s) {
 		c := s[i]
 		switch {
@@ -149,8 +153,8 @@ put_string :: proc(j: ^Buf_Writer, s: string) {
 			put(j, `\t`)
 		case c < 0x20 || c == 0x7f:
 			put(j, `\u00`)
-			put_byte(j, HEX[c >> 4])
-			put_byte(j, HEX[c & 15])
+			put_byte(j, digits[c >> 4])
+			put_byte(j, digits[c & 15])
 		case:
 			put_byte(j, c)
 		}

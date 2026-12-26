@@ -78,9 +78,13 @@ UNTRACKED = ("heap_allocator", "default_allocator", "context.allocator =")
 # The private compile controls: (line of the offending expression, its whole diagnostic).
 NEGATIVES = {
     "private_table": (7, r"'TABLE' is not exported by 'catalog'"),
+    "private_hex": (13, r"'HEX' is not exported by 'documentcli'"),
     "private_resolve": (8, r"'resolve_table' is not exported by 'catalog'"),
     "bad_tag": (8, r"""Cannot convert untyped value '"convert"' to 'Request_Tag' from 'untyped string'"""),
 }
+# A control that is not a single file of negative/: its source and the define that
+# selects the private access. Without the define the same source must compile.
+ESCAPE_PROBE = ("escape_probe/private_hex.odin", "-define:DOCUMENTCLI_PRIVATE_PROBE=true")
 NO_GRANT = "noko: document: refused: no_grant"
 # The same verdict for the clean binary on a trace whose refusal was changed.
 CHANGED_EXPECTATION = ("st.refusal", "bad_value", "no_grant")
@@ -182,6 +186,7 @@ def check_negative_verdicts(require):
     """Before any check runs: only the mapped diagnostic proves a private control."""
     for name, (line, message) in NEGATIVES.items():
         plain = {"private_table": "'TABLE' is not exported by 'catalog'",
+                 "private_hex": "'HEX' is not exported by 'documentcli'",
                  "private_resolve": "'resolve_table' is not exported by 'catalog'",
                  "bad_tag": """Cannot convert untyped value '"convert"' to 'Request_Tag' from 'untyped string'"""}[name]
         head = f"/a b/negative/{name}.odin({line}:6) Error: {plain} "
@@ -654,9 +659,11 @@ def main():
         out = run("consumer-run-" + label, [binary])
         require("catalog consumer ok" in out, "consumer did not finish")
     for name in NEGATIVES:
-        text = run("negative-" + name, ["odin", "check", TESTS / "negative" / (name + ".odin"), "-file", "-vet"], expect_fail=True)
+        source, *defines = ESCAPE_PROBE if name == "private_hex" else (f"negative/{name}.odin",)
+        text = run("negative-" + name, ["odin", "check", TESTS / source, "-file", "-vet", *defines], expect_fail=True)
         require(negative_verdict(name, summary["steps"][-1]["exit"], text), f"{name} failed for the wrong reason:\n{text[-800:]}")
     run("negative-public-ok", ["odin", "check", TESTS / "negative/public_ok.odin", "-file", "-vet"])
+    run("escape-public-ok", ["odin", "check", TESTS / ESCAPE_PROBE[0], "-file", "-vet"])
     run("operator-consumer", ["odin", "check", ROOT / "tests/operator_consumer", "-vet", "-vet-packages:main,operator,catalog"])
 
     # ---- Quint: model check, named witnesses, coverage, counterexamples ----------------------------------------------------------

@@ -4,6 +4,7 @@ package main
 // inputs from `inp`, runs the public production admission, decision and encoder
 // and compares every field of `s`. Actual values never come from `s`.
 // `vectors` mode runs the Lean #guard rows against the production decision.
+// Success prints the number of traces or vectors that were compared completely.
 
 import "core:encoding/json"
 import "core:fmt"
@@ -195,7 +196,7 @@ check :: proc(same: bool, field, path: string, row: int) {
 	os.exit(1)
 }
 
-compare :: proc(run: ^Runner, want: json.Object, path: string, row: int) {
+compare :: proc(run: ^Runner, want: json.Object, path: string, row: int) -> (compared: bool) {
 	shown := object(want["shown"], "shown")
 	check(run.shown.status == number(shown, "status"), "status", path, row)
 	check(run.shown.configured == number(shown, "configuredPort"), "configuredPort", path, row)
@@ -216,9 +217,11 @@ compare :: proc(run: ^Runner, want: json.Object, path: string, row: int) {
 	check(run.broken == flag(want, "broken"), "broken", path, row)
 	check(run.owner_reads == number(want, "ownerReads"), "ownerReads", path, row)
 	check(run.refused == text(want, "refused"), "refused", path, row)
+	return true
 }
 
-replay :: proc(path: string) {
+// omitted is the one row the gate's control leaves uncompared, or -1.
+replay :: proc(path: string, omitted: int) -> (complete: bool) {
 	data, read_err := os.read_entire_file(path, context.allocator)
 	if read_err != nil {fail("DECODE read", path)}
 	defer delete(data)
@@ -229,15 +232,17 @@ replay :: proc(path: string) {
 	if !ok || len(states) < 2 {fail("DECODE states", path)}
 	// The model starts with an adopted owner at revision 2.
 	run := Runner{revision = 2}
+	compared := 0
 	for state, row in states {
 		fields := object(state, "state")
 		if row > 0 {step(&run, object(fields["inp"], "inp"))}
-		compare(&run, object(fields["s"], "s"), path, row)
+		if row != omitted && compare(&run, object(fields["s"], "s"), path, row) {compared += 1}
 	}
+	return compared == len(states)
 }
 
 // "requested,bound,granted,port,enabled,revision,mask=expected,..."
-vector :: proc(row: string) {
+vector :: proc(row: string) -> (compared: bool) {
 	input, _, expected := strings.partition(row, "=")
 	parts := strings.split(input, ",", context.temp_allocator)
 	if len(parts) != 7 {fail("DECODE vector", row)}
@@ -270,16 +275,29 @@ vector :: proc(row: string) {
 		)
 	}
 	if got != expected {fail("MISMATCH vector", row)}
+	return true
 }
 
+// `omit-one` is the gate's control of the counting: it leaves one comparison
+// out of the same inputs.
 main :: proc() {
-	if len(os.args) < 2 {fail("usage: bootstrap_replay TRACE... | bootstrap_replay vectors ROW...")}
-	if os.args[1] == "vectors" {
-		if len(os.args) < 3 {fail("no vectors")}
-		for row in os.args[2:] {vector(row)}
-		fmt.println("vectors", len(os.args) - 2)
+	args := os.args[1:]
+	omit := len(args) > 0 && args[0] == "omit-one"
+	if omit {args = args[1:]}
+	if len(args) == 0 {fail("usage: bootstrap_replay [omit-one] TRACE... | [omit-one] vectors ROW...")}
+	if args[0] == "vectors" {
+		if len(args) < 2 {fail("no vectors")}
+		checked := 0
+		for row, i in args[1:] {
+			if omit && i == 0 {continue}
+			if vector(row) {checked += 1}
+		}
+		fmt.println("vectors", checked)
 		return
 	}
-	for path in os.args[1:] {replay(path)}
-	fmt.println("replayed", len(os.args) - 1)
+	replayed := 0
+	for path, i in args {
+		if replay(path, 1 if omit && i == 0 else -1) {replayed += 1}
+	}
+	fmt.println("replayed", replayed)
 }

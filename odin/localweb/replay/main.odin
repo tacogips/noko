@@ -3,6 +3,8 @@ package main
 // ITF replay for odin/localweb/web.qnt. Every row decodes its inputs from
 // `inp`, runs the public production decisions and compares every field of `s`.
 // `vectors` mode runs the Lean #guard rows against the production comparisons.
+// A mismatch names the first differing field as `expected -> actual`. Success
+// prints the number of traces or vectors that were compared completely.
 
 import "core:encoding/json"
 import "core:fmt"
@@ -181,7 +183,13 @@ step :: proc(run: ^Runner, inp: json.Object) {
 	}
 }
 
-compare :: proc(run: ^Runner, want: json.Object, path: string, row: int) {
+agree :: proc(field: string, want, got: $T, path: string, row: int) {
+	if want == got {return}
+	fmt.eprintfln("MISMATCH %s row %d field %s %v -> %v", path, row, field, want, got)
+	os.exit(1)
+}
+
+compare :: proc(run: ^Runner, want: json.Object, path: string, row: int) -> (compared: bool) {
 	observed_record := 0
 	if run.record.n > 0 {
 		mine := string(bytes_of(&run.record)) == string(bytes_of(&run.published))
@@ -193,23 +201,20 @@ compare :: proc(run: ^Runner, want: json.Object, path: string, row: int) {
 	case .Present: inventory = "present"
 	case .Unreadable: inventory = "unreadable"
 	}
-	same :=
-		run.phase == text(want, "phase") &&
-		run.requested == integer(want, "requested") &&
-		run.port == integer(want, "port") &&
-		run.generation == integer(want, "generation") &&
-		observed_record == integer(want, "record") &&
-		inventory == text(want, "inventory") &&
-		text(want, "profile") == "default" &&
-		run.status == integer(want, "status") &&
-		run.code == text(want, "code")
-	if !same {
-		fmt.eprintfln("MISMATCH %s row %d: phase=%s port=%d record=%d status=%d code=%s", path, row, run.phase, run.port, observed_record, run.status, run.code)
-		os.exit(1)
-	}
+	agree("phase", text(want, "phase"), run.phase, path, row)
+	agree("requested", integer(want, "requested"), run.requested, path, row)
+	agree("port", integer(want, "port"), run.port, path, row)
+	agree("generation", integer(want, "generation"), run.generation, path, row)
+	agree("record", integer(want, "record"), observed_record, path, row)
+	agree("inventory", text(want, "inventory"), inventory, path, row)
+	agree("profile", text(want, "profile"), "default", path, row)
+	agree("status", integer(want, "status"), run.status, path, row)
+	agree("code", text(want, "code"), run.code, path, row)
+	return true
 }
 
-replay :: proc(path: string) {
+// omitted is the one row the gate's control leaves uncompared, or -1.
+replay :: proc(path: string, omitted: int) -> (complete: bool) {
 	data, read_err := os.read_entire_file(path, context.allocator)
 	if read_err != nil {fail("DECODE read", path)}
 	defer delete(data)
@@ -219,14 +224,16 @@ replay :: proc(path: string) {
 	states, ok := object(value, "trace")["states"].(json.Array)
 	if !ok || len(states) < 2 {fail("DECODE states", path)}
 	run := Runner{phase = "stopped", generation = 1}
+	compared := 0
 	for state, row in states {
 		fields := object(state, "state")
 		if row > 0 {step(&run, object(fields["inp"], "inp"))}
-		compare(&run, object(fields["s"], "s"), path, row)
+		if row != omitted && compare(&run, object(fields["s"], "s"), path, row) {compared += 1}
 	}
+	return compared == len(states)
 }
 
-vector :: proc(row: string) {
+vector :: proc(row: string) -> (compared: bool) {
 	parts := strings.split(row, ",")
 	defer delete(parts)
 	if len(parts) != 5 {fail("DECODE vector", row)}
@@ -243,16 +250,29 @@ vector :: proc(row: string) {
 	case: fail("DECODE vector name", row)
 	}
 	if got != (parts[4] == "true") {fail("MISMATCH vector", row)}
+	return true
 }
 
+// `omit-one` is the gate's control of the counting: it leaves one comparison
+// out of the same inputs.
 main :: proc() {
-	if len(os.args) < 2 {fail("usage: replay TRACE... | replay vectors ROW...")}
-	if os.args[1] == "vectors" {
-		if len(os.args) < 3 {fail("no vectors")}
-		for row in os.args[2:] {vector(row)}
-		fmt.println("vectors", len(os.args) - 2)
+	args := os.args[1:]
+	omit := len(args) > 0 && args[0] == "omit-one"
+	if omit {args = args[1:]}
+	if len(args) == 0 {fail("usage: replay [omit-one] TRACE... | [omit-one] vectors ROW...")}
+	if args[0] == "vectors" {
+		if len(args) < 2 {fail("no vectors")}
+		checked := 0
+		for row, i in args[1:] {
+			if omit && i == 0 {continue}
+			if vector(row) {checked += 1}
+		}
+		fmt.println("vectors", checked)
 		return
 	}
-	for path in os.args[1:] {replay(path)}
-	fmt.println("replayed", len(os.args) - 1)
+	replayed := 0
+	for path, i in args {
+		if replay(path, 1 if omit && i == 0 else -1) {replayed += 1}
+	}
+	fmt.println("replayed", replayed)
 }

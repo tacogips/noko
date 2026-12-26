@@ -214,6 +214,13 @@ class Server:
             left.append(f"no graceful shutdown: {type(failure).__name__}")
 
     def prove_gone(self, left):
+        # The server has been reaped, so no record can follow this read. It also
+        # sees an agent child that was named only during the shutdown.
+        try:
+            self.fixture.agent.records()
+        except BaseException as failure:
+            left.append(f"no final observation: {type(failure).__name__}")
+        # What an earlier read named stays known when this one failed.
         known = self.fixture.agent.known
         try:
             wait(lambda: not any(map(self.alive, known)), "the abandoned processes", self.gone_seconds)
@@ -436,6 +443,8 @@ class _Host:
         self.returncode, self.polls = code, list(polls)
         self.interrupts, self.kills = 0, 0
         self.stdout, self.stderr = _Pipe(), _Pipe()
+        # What happens while the server ends.
+        self.during = lambda: None
 
     def poll(self):
         if self.polls:
@@ -447,6 +456,7 @@ class _Host:
         self.interrupts += 1
 
     def communicate(self, timeout):
+        self.during()
         if self.returncode is None:
             self.returncode = 0
         return b"", b""
@@ -466,10 +476,13 @@ class _Evidence:
     def __init__(self, known=(), unreadable=None, folders=()):
         self.agent, self.known, self.unreadable = self, set(known), unreadable
         self.folders, self.folder_reads = list(folders), 0
+        # Processes that the record file names and no read has returned yet.
+        self.written = set()
 
     def records(self):
         if self.unreadable is not None:
             raise self.unreadable
+        self.known.update(self.written)
         return []
 
     def turn_folders(self):
@@ -533,6 +546,33 @@ def check_exit(work):
         cause, raised = _leave(host, evidence, alive_now)
         _incomplete(cause, raised, text, "control: a stopped server")
         check(host.interrupts == 0 and host.kills == 0, "control: a stopped server was signalled")
+
+    # A child that is recorded only while the server ends is probed too, with
+    # the one known before, whether or not the server still ran.
+    for code, survivor in ((None, None), (None, 222), (0, 222)):
+        probed.clear()
+        evidence = _Evidence(known=[111])
+        host = _Host(code=code)
+        host.during = lambda e=evidence: e.written.add(222)
+
+        def present(pid, survivor=survivor):
+            probed.append(pid)
+            return pid == survivor
+
+        cause, raised = _leave(host, evidence, present)
+        if survivor is None:
+            check(raised is None and sorted(probed) == [111, 222], "control: a late child was not probed", (probed, raised))
+        else:
+            _incomplete(cause, raised, "[111, 222] are not proved gone", "control: a surviving late child")
+
+    # A final read that fails keeps the known child and still reads the folders.
+    probed.clear()
+    evidence = _Evidence(known=[111], folders=["left"])
+    host = _Host()
+    host.during = lambda e=evidence: setattr(e, "unreadable", OSError("emfile"))
+    cause, raised = _leave(host, evidence, gone)
+    _incomplete(cause, raised, "no final observation", "control: a failed final read")
+    check(probed == [111] and "turn folders are left" in str(raised), "control: a failed final read", (probed, raised))
 
     # A read that fails later keeps what an earlier one named.
     agent = Agent(Path(tempfile.mkdtemp(prefix="exit.", dir=work)))

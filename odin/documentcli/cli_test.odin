@@ -434,6 +434,18 @@ json_size_holds_the_worst_case :: proc(t: ^testing.T) {
 	testing.expect(t, !sok && len(short) == 0)
 }
 
+// U+0001, U+001F and DEL, written twice: the second render reads the same digits.
+@(test)
+control_escapes_hold_across_renders :: proc(t: ^testing.T) {
+	for _ in 0 ..< 2 {
+		storage: [32]u8
+		w := Buf_Writer{buf = storage[:], ok = true}
+		put_string(&w, "\x01\x1f\x7f")
+		testing.expect(t, w.ok)
+		testing.expect_value(t, string(storage[:w.n]), `"\u0001\u001f\u007f"`)
+	}
+}
+
 // Records the sizes asked for and given back.
 @(private = "file")
 Sizes :: struct {
