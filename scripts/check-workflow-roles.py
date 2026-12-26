@@ -266,9 +266,12 @@ def check_completion(label, workflows):
         codex = node["model"].startswith("gpt-")
         key = "codexAdditionalArgs" if codex else "claudeAdditionalArgs"
         require(node["executionBackend"] == ("codex-agent" if codex else "claude-code-agent"), f"{label} {name} backend")
-        require(node["effort"] == "medium" and node[key] == (SOL_ARGS if node["model"] == "gpt-6.2-sol" else []),
+        variables = node.get("variables", {})
+        expected = SOL_ARGS if node["model"] == "gpt-6.2-sol" else []
+        require(node["effort"] == "medium" and variables.get(key) == expected,
                 f"{label} {name} effort or arguments")
-        require(not (FOREIGN_KEYS | (ARG_KEYS - {key})) & set(node), f"{label} {name} carries an override")
+        require(not (FOREIGN_KEYS | ARG_KEYS) & set(node), f"{label} {name} misplaced arguments")
+        require(not (FOREIGN_KEYS | (ARG_KEYS - {key})) & set(variables), f"{label} {name} carries an override")
         if name.endswith("review"):
             prompt = (workflows / label / node["promptTemplateFile"]).read_text()
             require("Review only." in prompt and "P0/P1" in prompt, f"{label} {name} lacks the review policy")
