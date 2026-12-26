@@ -16,16 +16,19 @@ loaded :: proc(t: ^testing.T, s: ^Store, key: string, loc := #caller_location) -
 	return c, ok
 }
 
+// Whether the head of key is there and in this state. False is already
+// reported, and nothing may be built on the head.
 @(private)
-expect_state :: proc(t: ^testing.T, s: ^Store, key: string, gen: u64, rows, atts, consumed: int, cursor: string) {
+expect_state :: proc(t: ^testing.T, s: ^Store, key: string, gen: u64, rows, atts, consumed: int, cursor: string) -> bool {
 	c, ok := loaded(t, s, key)
 	defer collection_destroy(&c)
-	if !ok {return}
-	testing.expect_value(t, c.gen, gen)
-	testing.expect_value(t, len(c.rows), rows)
-	testing.expect_value(t, len(c.attachments), atts)
-	testing.expect_value(t, len(c.cursors), consumed)
-	testing.expect_value(t, c.cursor, cursor)
+	if !ok {return false}
+	ok = testing.expect_value(t, c.gen, gen) && ok
+	ok = testing.expect_value(t, len(c.rows), rows) && ok
+	ok = testing.expect_value(t, len(c.attachments), atts) && ok
+	ok = testing.expect_value(t, len(c.cursors), consumed) && ok
+	ok = testing.expect_value(t, c.cursor, cursor) && ok
+	return ok
 }
 
 // One page staged in memory against the durable head and not yet written.

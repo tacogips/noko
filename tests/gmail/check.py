@@ -42,6 +42,16 @@ MUTANTS = {
     "dup_insert": ("pages_commit_the_union_and_advance_once", "cur.rows"),
     "early_cursor": ("every_refusal_preserves_rows_and_head", "cur.head"),
 }
+# mutant: the line that its mapped test logs only for the behavior that the
+# defect alone produces (gmail_test.odin). Another failed assertion of that test,
+# a setup that fails or a refusal such as Stale is no evidence of the defect.
+EVIDENCE = {
+    "bypass_grant": "gmail behavior: a denied read was admitted",
+    "ignore_cancel": "gmail behavior: a cancelled read was admitted",
+    "accept_cycle": "gmail behavior: a page that repeats a cursor was committed",
+    "dup_insert": "gmail behavior: a repeated message is stored twice",
+    "early_cursor": "gmail behavior: a late cancellation moved the cursor",
+}
 THEOREMS = ["stale_refused", "denied_refused", "cancelled_refused", "complete_refused", "refusal_preserves", "step_some",
             "commit_rows_exact", "commit_gen_once", "commit_not_cycle", "step_inv", "run_inv", "run_gen_mono", "run_rows_mono"]
 # Exact native test counts. The fixture configuration adds the OAuth test.
@@ -166,14 +176,17 @@ def divergence(code, text, trace, field):
             and any(line.startswith(f"  field {field}: expected ") for line in lines))
 
 
-def assertion_failure(code, text, test):
-    """True when exactly the named test ran to its end and failed an assertion."""
+def assertion_failure(code, text, test, evidence):
+    """True when exactly the named test ran to its end and failed an assertion
+    that logged the evidence, and the evidence of no other defect."""
     plain = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    logged = (r"^\[ERROR\] --- (?:\[[^\]\n]*\] )?\[\w+_test\.odin:\d+(?::[^\]\n]*)?\] "
+              + re.escape(evidence) + r"[ \t]*$")
     return (code == 1
+            and re.search(logged, plain, re.M) is not None
+            and not any(other in plain for other in EVIDENCE.values() if other != evidence)
             and re.search(r"^Finished 1 test in [^\n]*\. The test failed\.$", plain, re.M) is not None
-            and re.search(rf"^ - gmail\.{re.escape(test)}\s+(?!\s|Signal caught)", plain, re.M) is not None
-            # A time and the procedure are in the header unless the logs are short.
-            and re.search(r"^\[ERROR\] --- (?:\[[^\]\n]*\] )?\[\w+_test\.odin:\d+(?::[^\]\n]*)?\] ", plain, re.M) is not None)
+            and re.search(rf"^ - gmail\.{re.escape(test)}\s+(?!\s|Signal caught)", plain, re.M) is not None)
 
 
 LEAN_DIAGNOSTIC = re.compile(r"^(.+?):([0-9]+):[0-9]+: (error|warning|info)(?:\([\w.]+\))?: ?(.*)$")
@@ -332,19 +345,40 @@ def divergence_self_test():
 
 def assertion_self_test():
     """Stub test runner outputs for each seeded defect."""
-    error = "[ERROR] --- [2026-01-02 03:04:05] [gmail_test.odin:12:a_test()] expected st to be Stale, got Ok\n"
+    def header(message):
+        return f"[ERROR] --- [2026-01-02 03:04:05] [gmail_test.odin:12:a_test()] {message}\n"
     end = "Finished 1 test in 1.5ms. The test failed.\n"
-    for test, _ in MUTANTS.values():
-        summary = f" - gmail.{test}   \texpected st to be Stale, got Ok\n"
-        if not assertion_failure(1, error + end + summary, test):
+    if set(EVIDENCE) != set(MUTANTS):
+        raise RuntimeError("assertion: a mutant without evidence")
+    for mutant, (test, _) in MUTANTS.items():
+        evidence = EVIDENCE[mutant]
+        error = header(evidence)
+        summary = f" - gmail.{test}   \t{evidence}\n"
+        if not assertion_failure(1, error + end + summary, test, evidence):
             raise RuntimeError("assertion: refused a genuine failure of " + test)
-        for what, code, text in (
-                ("compile diagnostics", 1, f"gmail_test.odin(3:1) Error: {test}\n"),
-                ("a signal", -6, error + end + summary),
-                ("a caught signal", 1, error + end + f" - gmail.{test}   \tSignal caught: Illegal_Instruction\n"),
-                ("truncated output", 1, error + summary),
-                ("another test that names it", 1, error + end + f" - gmail.other_test   \t{test}\n")):
-            rejected(what, lambda: assertion_failure(code, text, test))
+        short = f"[ERROR] --- [gmail_test.odin:12] {evidence}\n"
+        if not assertion_failure(1, short + end + summary, test, evidence):
+            raise RuntimeError("assertion: refused a short log of " + test)
+        stale = "expected st to be Stale, got Ok"
+        setup = "the two pages were not set up"
+        cases = [
+            ("compile diagnostics", 1, f"gmail_test.odin(3:1) Error: {test}\n"),
+            ("a signal", -6, error + end + summary),
+            ("a caught signal", 1, error + end + f" - gmail.{test}   \tSignal caught: Illegal_Instruction\n"),
+            ("truncated output", 1, error + summary),
+            ("another test that names it", 1, error + end + f" - gmail.other_test   \t{test}\n"),
+            ("a setup failure", 1, header(setup) + end + f" - gmail.{test}   \t{setup}\n"),
+            ("the generic stale error", 1, header(stale) + end + f" - gmail.{test}   \t{stale}\n"),
+            ("the evidence in prose", 1, f"{evidence}\n" + header(stale) + end + f" - gmail.{test}   \t{stale}\n"),
+            ("the evidence in the summary alone", 1, header(stale) + end + summary),
+            ("longer evidence", 1, header(evidence + " twice") + end + summary),
+        ]
+        for other, swapped in EVIDENCE.items():
+            if other != mutant:
+                cases.append((f"the cause of {other}", 1, header(swapped) + end + f" - gmail.{test}   \t{swapped}\n"))
+                cases.append((f"{other} beside it", 1, error + header(swapped) + end + summary))
+        for what, code, text in cases:
+            rejected(what, lambda: assertion_failure(code, text, test, evidence))
 
 
 def replay_process(binary, trace, output, env, launch=subprocess.run):
@@ -732,7 +766,8 @@ def main():
         run("unit-build-" + mutant, ["odin", "build", PKG, "-build-mode:test", "-vet", "-o:none", f"-define:GMAIL_MUTANT={mutant}",
                                        "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1", f"-out:{binary}"])
         code, text = probe("unit-control-" + mutant, [binary, f"-tests:{test}"], True)
-        require(assertion_failure(code, text, test), f"control {mutant} did not fail an assertion of {test}")
+        require(assertion_failure(code, text, test, EVIDENCE[mutant]),
+                f"control {mutant} did not fail {test} with: {EVIDENCE[mutant]}")
 
     # Private helpers and fixture entry points are unreachable from outside.
     access = TESTS / "negative/private_access.odin"

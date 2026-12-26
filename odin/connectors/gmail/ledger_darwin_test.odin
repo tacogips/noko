@@ -26,14 +26,16 @@ db_path :: proc(root: string) -> string {
 }
 
 @(private)
-expect_usage :: proc(t: ^testing.T, s: ^Store, key: string, requests, bytes, refs, pend_requests, pend_bytes: u64) {
+expect_usage :: proc(t: ^testing.T, s: ^Store, key: string, requests, bytes, refs, pend_requests, pend_bytes: u64) -> bool {
 	u, st := usage_read(s, key)
-	testing.expect_value(t, st, Status.Ok)
-	testing.expect_value(t, u.requests, requests)
-	testing.expect_value(t, u.bytes, bytes)
-	testing.expect_value(t, u.refs, refs)
-	testing.expect_value(t, u.pend_requests, pend_requests)
-	testing.expect_value(t, u.pend_bytes, pend_bytes)
+	// A row that was not read has no charges to compare.
+	if !testing.expect_value(t, st, Status.Ok) {return false}
+	ok := testing.expect_value(t, u.requests, requests)
+	ok = testing.expect_value(t, u.bytes, bytes) && ok
+	ok = testing.expect_value(t, u.refs, refs) && ok
+	ok = testing.expect_value(t, u.pend_requests, pend_requests) && ok
+	ok = testing.expect_value(t, u.pend_bytes, pend_bytes) && ok
+	return ok
 }
 
 // A page whose ids and keys arrive in reverse, all of them before the committed

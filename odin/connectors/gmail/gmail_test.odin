@@ -633,7 +633,7 @@ step :: proc(c: ^Collection, ids: []string, next: string, auth: Authority = .Gra
 
 // Everything a collection holds. ids are its rows in their order of storage and
 // consumed the cursor history in the order of the commits.
-@(private = "file")
+@(private)
 Held :: struct {
 	ids, consumed: []string,
 	cursor:        string,
@@ -642,7 +642,7 @@ Held :: struct {
 }
 
 // Whether c holds exactly this: no other row, field, cursor or read.
-@(private = "file")
+@(private)
 holds :: proc(c: ^Collection, want: Held) -> bool {
 	if c.gen != want.gen || c.calls != want.calls || c.done != want.done || c.cursor != want.cursor {return false}
 	if len(c.attachments) != 0 || len(c.rows) != len(want.ids) || len(c.cursors) != len(want.consumed) {return false}
@@ -656,9 +656,9 @@ holds :: proc(c: ^Collection, want: Held) -> bool {
 	return true
 }
 
-@(private = "file")
-expect_holds :: proc(t: ^testing.T, c: ^Collection, want: Held, loc := #caller_location) {
-	testing.expectf(t, holds(c, want), "rows %v, history %v, cursor %q, gen %d, calls %d, done %v; want %v",
+@(private)
+expect_holds :: proc(t: ^testing.T, c: ^Collection, want: Held, loc := #caller_location) -> bool {
+	return testing.expectf(t, holds(c, want), "rows %v, history %v, cursor %q, gen %d, calls %d, done %v; want %v",
 		c.rows[:], c.cursors[:], c.cursor, c.gen, c.calls, c.done, want, loc = loc)
 }
 
@@ -686,8 +686,69 @@ check_items :: proc(t: ^testing.T) {
 	}
 }
 
+// The evidence that the gate asks of a seeded defect. Each line is logged only
+// for the outcome that the defect alone can produce, on a collection of its own:
+// another refusal, such as Stale, or a setup that fails logs something else.
+@(private = "file")
+check_duplicate_union :: proc(t: ^testing.T) {
+	c := collection_make(context.allocator)
+	defer collection_destroy(&c)
+	first := step(&c, {"A", "B"}, "p2")
+	second := step(&c, {"B"}, "")
+	if !testing.expect(t, first == .Ok && second == .Ok, "the union was not set up") {return}
+	repeated := false
+	for i in 1 ..< len(c.rows) {
+		if c.rows[i - 1].id == c.rows[i].id {repeated = true}
+	}
+	testing.expect(t, !repeated, "gmail behavior: a repeated message is stored twice")
+}
+
+// A collection of one message A then B, at cursor p3 with p2 consumed.
+@(private = "file")
+two_pages :: proc(t: ^testing.T, c: ^Collection) -> bool {
+	first := step(c, {"A"}, "p2")
+	second := step(c, {"B"}, "p3")
+	return testing.expect(t, first == .Ok && second == .Ok, "the two pages were not set up")
+}
+
+// One refusal for each defect that drops a guard of page_admit or page_commit.
+@(private = "file")
+check_refusal_evidence :: proc(t: ^testing.T) {
+	x, built := items("X")
+	if !testing.expect(t, built, "there are no items") {return}
+	{
+		c := collection_make(context.allocator)
+		defer collection_destroy(&c)
+		if !two_pages(t, &c) {return}
+		got := page_admit(&c, .Denied, false)
+		testing.expect(t, got != .Ok, "gmail behavior: a denied read was admitted")
+	}
+	{
+		c := collection_make(context.allocator)
+		defer collection_destroy(&c)
+		if !two_pages(t, &c) {return}
+		got := page_admit(&c, .Granted, true)
+		testing.expect(t, got != .Ok, "gmail behavior: a cancelled read was admitted")
+	}
+	{
+		c := collection_make(context.allocator)
+		defer collection_destroy(&c)
+		if !two_pages(t, &c) {return}
+		got := page_commit(&c, Page{gen = c.gen, cursor = c.cursor, items = x, next = "p2"}, .Granted, false)
+		testing.expect(t, got != .Ok, "gmail behavior: a page that repeats a cursor was committed")
+	}
+	{
+		c := collection_make(context.allocator)
+		defer collection_destroy(&c)
+		if !two_pages(t, &c) {return}
+		got := page_commit(&c, Page{gen = c.gen, cursor = c.cursor, items = x, next = "p9"}, .Granted, true)
+		testing.expect(t, got != .Cancelled || c.cursor == "p3", "gmail behavior: a late cancellation moved the cursor")
+	}
+}
+
 @(test)
 pages_commit_the_union_and_advance_once :: proc(t: ^testing.T) {
+	check_duplicate_union(t)
 	check_items(t)
 	c := collection_make(context.allocator)
 	defer collection_destroy(&c)
@@ -714,6 +775,7 @@ pages_commit_the_union_and_advance_once :: proc(t: ^testing.T) {
 
 @(test)
 every_refusal_preserves_rows_and_head :: proc(t: ^testing.T) {
+	check_refusal_evidence(t)
 	c := collection_make(context.allocator)
 	defer collection_destroy(&c)
 	testing.expect_value(t, step(&c, {"A"}, "p2"), Status.Ok)

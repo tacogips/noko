@@ -5,7 +5,6 @@ package gmail
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
-import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -183,8 +182,7 @@ refused_copies :: proc(t: ^testing.T, calls: ^Calls) {
 	}
 	testing.expect_value(t, unnamed.refused, len(path) + 1)
 	testing.expect_value(t, ost, Status.Storage)
-	info: posix.stat_t
-	testing.expect(t, posix.lstat(strings.clone_to_cstring(path, context.temp_allocator), &info) != .OK)
+	if !confirmed_absent(path, calls.data, calls.report) {return}
 
 	writer, wst := store_open(path, true)
 	if !testing.expect_value(t, wst, Status.Ok) {return}
@@ -348,7 +346,7 @@ digest_cap :: proc(t: ^testing.T, calls: ^Calls) {
 	// In the last row the items end exactly at the bound, two bytes past atcap
 	// with its closing brackets, and one of them has an attachment.
 	tail := [1]Attachment{att_of("m00", "k", "1")}
-	if !calls_step(calls, len(tail[0].filename) > 0, "there is no attachment") {return}
+	if !calls_step(calls, tail[0].filename == "k.txt", "unexpected attachment filename") {return}
 	for row in ([]struct {
 		q:     string,
 		extra: int,
@@ -458,14 +456,12 @@ digest_absence :: proc(t: ^testing.T, calls: ^Calls) {
 		testing.expect_value(t, strings.to_string(out), output, loc = loc)
 		calls.compared += 1
 	}
-	info: posix.stat_t
 	nowhere := fmt.tprintf("%s/none", root)
-	cnowhere, nerr := strings.clone_to_cstring(nowhere, context.temp_allocator)
-	if !calls_step(calls, len(nowhere) > 0 && nerr == nil, "there is no missing path") {return}
+	if !calls_step(calls, len(nowhere) > 0, "there is no missing path") {return}
 	run(t, calls, &ctx, nowhere, collected, .Invalid, .Not_Collected)
-	testing.expect(t, posix.lstat(cnowhere, &info) != .OK)
+	if !confirmed_absent(nowhere, calls.data, calls.report) {return}
 	run(t, calls, &ctx, root, collected, .Invalid, .Not_Collected)
-	testing.expect(t, posix.lstat(cpath, &info) != .OK)
+	if !confirmed_absent(path, calls.data, calls.report) {return}
 
 	if !calls_step(calls, posix.mkdir(cpath, transmute(posix.mode_t)u16(0o700)) == .OK, "there is no directory in the way") {return}
 	run(t, calls, &ctx, root, collected, .Storage, .None)
@@ -548,10 +544,21 @@ reversed_page :: proc(count: int) -> (Page, bool) {
 	rows, rerr := make([]Item, count, context.temp_allocator)
 	atts, aerr := make([]Attachment, 10 * count, context.temp_allocator)
 	if rerr != nil || aerr != nil {return {}, false}
-	for i in 0 ..< count {rows[i] = item_of(fmt.tprintf("m%04d", count - 1 - i), "t1")}
+	for i in 0 ..< count {
+		id, ok := named(context.temp_allocator, "m%04d", count - 1 - i)
+		if !ok {return {}, false}
+		row, built := built_item(id, "t1", context.temp_allocator)
+		if !built {return {}, false}
+		rows[i] = row
+	}
 	for i in 0 ..< len(atts) {
 		n := len(atts) - 1 - i
-		atts[i] = att_of(fmt.tprintf("m%04d", n / 10), fmt.tprintf("k%d", n % 10), "1")
+		message, ok := named(context.temp_allocator, "m%04d", n / 10)
+		key, keyed := named(context.temp_allocator, "k%d", n % 10)
+		if !ok || !keyed {return {}, false}
+		att, built := built_att(message, key, "1", context.temp_allocator)
+		if !built {return {}, false}
+		atts[i] = att
 	}
 	return Page{items = rows, next = "p2", attachments = atts}, true
 }
@@ -588,7 +595,7 @@ check_insert_setup :: proc(t: ^testing.T) {
 	testing.expect_value(t, refusal.calls, 1)
 	testing.expect(t, refusal.refused > 0)
 	testing.expect_value(t, reports, 1)
-	testing.expect(t, !os.exists(path), "a store was opened")
+	_ = confirmed_absent(path, t, report_to_test)
 
 	reports = 0
 	unused := Flaky{backing = context.temp_allocator}
@@ -597,7 +604,7 @@ check_insert_setup :: proc(t: ^testing.T) {
 	testing.expect(t, !parsed && none == "")
 	testing.expect_value(t, unused.calls, 0)
 	testing.expect_value(t, reports, 1)
-	testing.expect(t, !os.exists(path), "a store was opened")
+	_ = confirmed_absent(path, t, report_to_test)
 
 	// The shared parse and key step that every other scenario stops on.
 	for row in ([]struct {args: []string, fail_at: int}{{{"collect", "--account"}, 0}, {{"collect", "--account", "acct1", "--q", "x"}, 1}}) {
@@ -712,17 +719,25 @@ store_commits_reload_and_dedup_across_restart :: proc(t: ^testing.T) {
 	c, found, lst := store_load(&s, key, context.allocator)
 	defer collection_destroy(&c)
 	if !headed(t, found, lst) {return}
-	testing.expect_value(t, c.gen, u64(1))
-	testing.expect_value(t, c.cursor, "p2")
-	testing.expect_value(t, len(c.rows), 2)
+	prefix := Held{ids = {"A", "B"}, cursor = "p2", gen = 1, calls = 1}
+	if !expect_holds(t, &c, prefix) {return}
 	if !published(t, &s, key, &c, {"B", "C"}, "") {return}
 	d, dfound, dst := store_load(&s, key, context.allocator)
 	defer collection_destroy(&d)
 	if !headed(t, dfound, dst) {return}
-	testing.expect_value(t, len(d.rows), 3)
-	testing.expect(t, d.done)
-	testing.expect_value(t, d.gen, u64(2))
-	testing.expect_value(t, len(d.cursors), 1)
+	all := Held{ids = {"A", "B", "C"}, consumed = {"p2"}, gen = 2, calls = 2, done = true}
+	if !expect_holds(t, &d, all) {return}
+	// As many rows under another name, another consumed token and one read too
+	// many are not this state.
+	other := all
+	other.ids = {"A", "B", "D"}
+	testing.expect(t, !holds(&d, other))
+	other = all
+	other.consumed = {"p3"}
+	testing.expect(t, !holds(&d, other))
+	other = all
+	other.calls = 3
+	testing.expect(t, !holds(&d, other))
 }
 
 // Two writers load the same head and the second commit loses. Each load is
@@ -874,6 +889,87 @@ check_family_lookups :: proc(t: ^testing.T) {
 	}
 }
 
+// Another key finds no head, a head whose bound data was changed is refused and
+// a read only open of a missing file creates nothing. Every step is needed by
+// the next. swapped gives the lookup of the foreign key this key, a success that
+// must not be there, whose collection is released and after which nothing
+// follows.
+@(private = "file")
+foreign_and_corrupt_head :: proc(t: ^testing.T, calls: ^Calls, swapped: bool) {
+	root := make_root(t)
+	defer drop_root(root)
+	path := db_path(root)
+	_, key, keyed := scenario(t, "collect", "x")
+	_, other, okeyed := scenario(t, "collect", "x", "p2")
+	if !keyed || !okeyed {return}
+	s, st := calls_open(calls, path, true)
+	defer store_close(&s)
+	if !needed(st == .Ok, "the store does not open", calls.data, calls.report) {return}
+	if !needed(calls_create(calls, &s, key) == .Ok, "there is no new head", calls.data, calls.report) {return}
+	seed, seeded, sst := calls_load(calls, &s, key)
+	defer collection_destroy(&seed)
+	if !loaded_head(seeded, sst, calls.data, calls.report) {return}
+	if !calls_published(calls, &s, key, &seed, {"A"}, "p2") {return}
+
+	// Another principal or account derives another key and finds no head.
+	stranger, found, lst := calls_load(calls, &s, key if swapped else other)
+	defer collection_destroy(&stranger)
+	if !needed(!found && lst == .Ok, "another key finds a head", calls.data, calls.report) {return}
+	// A head whose bound data differs from its key is corrupt.
+	if !calls_statement(calls, &s, "UPDATE heads SET bound='tampered'") {return}
+	broken, there, bst := calls_load(calls, &s, key)
+	defer collection_destroy(&broken)
+	if !needed(!there && bst == .Storage, "the changed head is read", calls.data, calls.report) {return}
+	missing := fmt.tprintf("%s/missing.db", root)
+	if !confirmed_absent(missing, calls.data, calls.report) {return}
+	reader, ost := calls_open(calls, missing, false)
+	defer store_close(&reader)
+	testing.expect_value(t, ost, Status.Storage)
+	_ = confirmed_absent(missing, calls.data, calls.report)
+}
+
+// The clean scenario, then each prerequisite refused: one report and nothing
+// after it.
+@(private = "file")
+check_foreign_and_corrupt_head :: proc(t: ^testing.T) {
+	clean := Calls{report = report_to_test, data = t}
+	foreign_and_corrupt_head(t, &clean, false)
+	testing.expect(t, clean.opens == 2 && clean.creates == 1 && clean.loads == 3 && clean.commits == 1 && clean.statements == 1, "another number of store calls")
+	Row :: struct {
+		fault:                                       Fault,
+		at:                                          int,
+		swapped:                                     bool,
+		opens, creates, loads, commits, statements: int,
+	}
+	rows := [?]Row {
+		{.Open_Failed, 1, false, 1, 0, 0, 0, 0},
+		{.Create_Refused, 1, false, 1, 1, 0, 0, 0},
+		{.Head_Missing, 1, false, 1, 1, 1, 0, 0},
+		{.Commit_Doubted, 1, false, 1, 1, 1, 1, 0},
+		{.Head_Failed, 2, false, 1, 1, 2, 1, 0},
+		{.Head_Empty, 2, false, 1, 1, 2, 1, 0},
+		{.Statement_Refused, 1, false, 1, 1, 2, 1, 1},
+		{.Head_Missing, 3, false, 1, 1, 3, 1, 1},
+		{.Head_Empty, 3, false, 1, 1, 3, 1, 1},
+		// The unexpected success: the foreign lookup finds the head.
+		{.None, 0, true, 1, 1, 2, 1, 0},
+	}
+	for row in rows {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		reports := 0
+		calls := Calls{report = count_report, data = &reports, fault = row.fault, at = row.at}
+		{
+			context.allocator = mem.tracking_allocator(&track)
+			foreign_and_corrupt_head(t, &calls, row.swapped)
+		}
+		testing.expectf(t, reports == 1 && calls.opens == row.opens && calls.creates == row.creates && calls.loads == row.loads && calls.commits == row.commits && calls.statements == row.statements,
+			"%v at %d: %d reports, %d opens, %d creates, %d loads, %d commits, %d statements", row.fault, row.at, reports, calls.opens, calls.creates, calls.loads, calls.commits, calls.statements)
+		testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "%v at %d holds memory", row.fault, row.at)
+	}
+}
+
 @(test)
 store_rejects_a_foreign_or_corrupt_head :: proc(t: ^testing.T) {
 	check_family_lookups(t)
@@ -886,28 +982,8 @@ store_rejects_a_foreign_or_corrupt_head :: proc(t: ^testing.T) {
 	check_call_ceiling(t)
 	check_absence_probe(t)
 	check_record_copies(t)
-	root := make_root(t)
-	defer drop_root(root)
-	path := fmt.tprintf("%s/gmail.db", root)
-	_, key, keyed := scenario(t, "collect", "x")
-	_, other, okeyed := scenario(t, "collect", "x", "p2")
-	if !keyed || !okeyed {return}
-	s, st := store_open(path, true)
-	testing.expect_value(t, st, Status.Ok)
-	defer store_close(&s)
-	testing.expect_value(t, store_create(&s, key), Status.Ok)
-	// Another principal or account derives another key and finds no head.
-	_, found, lst := store_load(&s, other, context.allocator)
-	testing.expect(t, !found)
-	testing.expect_value(t, lst, Status.Ok)
-	// A head whose bound data differs from its key is corrupt.
-	testing.expect(t, exec(&s, "UPDATE heads SET bound='tampered'"))
-	_, found, lst = store_load(&s, key, context.allocator)
-	testing.expect(t, !found)
-	testing.expect_value(t, lst, Status.Storage)
-	// A read only open of a missing file creates nothing.
-	_, ost := store_open(fmt.tprintf("%s/missing.db", root), false)
-	testing.expect_value(t, ost, Status.Storage)
+	check_absent_file(t)
+	check_foreign_and_corrupt_head(t)
 }
 
 // What the writer commits while the reader's load is between its reads.
@@ -924,7 +1000,7 @@ Second :: struct {
 // One page of id with an attachment, on the head that s holds. On false there
 // was one report and the page may or may not have been offered.
 @(private = "file")
-commit_page_of :: proc(calls: ^Calls, s: ^Store, key, id, next: string) -> bool {
+commit_page_of :: proc(calls: ^Calls, s: ^Store, key: string, $id: string, next: string) -> bool {
 	c, found, st := store_load(s, key, context.allocator)
 	defer collection_destroy(&c)
 	if !calls_step(calls, found && st == .Ok, "there is no head to build on") {return false}
@@ -978,18 +1054,26 @@ one_generation :: proc(t: ^testing.T, calls: ^Calls) {
 	// reported there, and nothing more is done after it.
 	if second.runs > 0 && !second.ok {return}
 	if !calls_step(calls, found && st == .Ok && second.runs == 1, "the load did not span the second commit") {return}
+	// The rows and attachments as they were written, file names and snippets
+	// included.
+	first_att := Attachment{message = "A", key = "a1", part = "1", filename = "a1.txt", mime = "text/plain", size = 3, status = .Extracted, category = "text_attachment", summary = "abc"}
+	second_att := Attachment{message = "B", key = "a1", part = "1", filename = "a1.txt", mime = "text/plain", size = 3, status = .Extracted, category = "text_attachment", summary = "abc"}
 	testing.expect_value(t, old.gen, u64(1))
-	testing.expect_value(t, len(old.rows), 1)
-	testing.expect_value(t, len(old.attachments), 1)
 	testing.expect_value(t, old.cursor, "p2")
+	if !holds_rows(len(old.rows), 1, calls.data, calls.report) || !holds_rows(len(old.attachments), 1, calls.data, calls.report) {return}
+	testing.expect_value(t, old.rows[0], Item{"A", "t1", "s-A"})
+	testing.expect_value(t, old.attachments[0], first_att)
 	reader.after_rows = nil
 	fresh, again, ast := store_load(&reader, key, context.allocator)
 	defer collection_destroy(&fresh)
 	if !calls_step(calls, again && ast == .Ok, "there is no new head to read") {return}
 	testing.expect_value(t, fresh.gen, u64(2))
-	testing.expect_value(t, len(fresh.rows), 2)
-	testing.expect_value(t, len(fresh.attachments), 2)
 	testing.expect(t, fresh.done)
+	if !holds_rows(len(fresh.rows), 2, calls.data, calls.report) || !holds_rows(len(fresh.attachments), 2, calls.data, calls.report) {return}
+	testing.expect_value(t, fresh.rows[0], Item{"A", "t1", "s-A"})
+	testing.expect_value(t, fresh.rows[1], Item{"B", "t1", "s-B"})
+	testing.expect_value(t, fresh.attachments[0], first_att)
+	testing.expect_value(t, fresh.attachments[1], second_att)
 
 	// A missing head and a bad row both release the transaction: a new one opens.
 	missing, absent, mst := store_load(&reader, "no-such-key", context.allocator)

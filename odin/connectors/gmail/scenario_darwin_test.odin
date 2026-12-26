@@ -8,6 +8,7 @@ package gmail
 import "base:runtime"
 import "core:mem"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 
 // Records one thing that differs from what a scenario needs.
@@ -189,6 +190,50 @@ no_budget :: proc(s: ^Store, key: string, data: rawptr, report: Report, loc := #
 	if !needed(bind_text(h, 1, key), "the budget probe does not bind", data, report, loc) {return false}
 	if !needed(sqlite3_step(h.h) == SQLITE_ROW, "the budget probe has no answer", data, report, loc) {return false}
 	return needed(sqlite3_column_int64(h.h, 0) == 0, "there is a budget row", data, report, loc)
+}
+
+// True only when the system says that path names nothing. A name that could not
+// be copied, a lookup that failed for another cause and a file that is there are
+// each one report.
+@(private)
+confirmed_absent :: proc(path: string, data: rawptr, report: Report, loc := #caller_location) -> bool {
+	cpath, err := strings.clone_to_cstring(path, context.temp_allocator)
+	if !needed(len(path) > 0 && err == nil, "the path was not copied", data, report, loc) {return false}
+	info: posix.stat_t
+	got := posix.lstat(cpath, &info)
+	why := posix.errno()
+	if !needed(got != .OK, "there is a file", data, report, loc) {return false}
+	return needed(why == .ENOENT, "the absence was not confirmed", data, report, loc)
+}
+
+// The probe accepts a missing name alone: an empty file that was left behind, a
+// lookup that fails otherwise and a refused copy of the name are reports.
+@(private)
+check_absent_file :: proc(t: ^testing.T) {
+	root := make_root(t)
+	defer drop_root(root)
+	// drop_root removes a file of this name.
+	left, lerr := strings.concatenate({root, "/gmail.db"}, context.temp_allocator)
+	below, berr := strings.concatenate({left, "/child"}, context.temp_allocator)
+	missing, merr := strings.concatenate({root, "/none"}, context.temp_allocator)
+	cleft, cerr := strings.clone_to_cstring(left, context.temp_allocator)
+	if !testing.expect(t, lerr == nil && berr == nil && merr == nil && cerr == nil) {return}
+	fd := posix.open(cleft, {.WRONLY, .CREAT, .EXCL}, {.IRUSR, .IWUSR})
+	if !testing.expect(t, fd >= 0, "the empty file was not made") {return}
+	if !testing.expect(t, posix.close(fd) == .OK) {return}
+
+	reports := 0
+	testing.expect(t, confirmed_absent(missing, &reports, count_report) && reports == 0)
+	testing.expect(t, !confirmed_absent(left, &reports, count_report) && reports == 1)
+	// A name below a file is not missing: the lookup itself fails.
+	testing.expect(t, !confirmed_absent(below, &reports, count_report) && reports == 2)
+	refusal := Flaky{backing = context.temp_allocator, fail_at = 1}
+	found: bool
+	{
+		context.temp_allocator = flaky_allocator(&refusal)
+		found = confirmed_absent(missing, &reports, count_report)
+	}
+	testing.expect(t, !found && reports == 3 && refusal.refused > 0)
 }
 
 // The one text column that sql gives, kept in allocator. False, after one report,

@@ -914,7 +914,7 @@ when FIXTURE {
 		testing.expect(t, root == kept_root && path == kept_path, "a name of the host changed")
 		refuse_each_step(t, execute_leaves_caller_scratch)
 		scratch_does_not_grow_with_pages(t)
-		no_read_leaves_without_its_target(t)
+		refuse_each_step(t, no_read_leaves_without_its_target, target_dispatch_counts)
 
 		// Two pages in one run. Six reads cover both lists, three details and one part.
 		seen, _ := provider_totals(&h.provider)
@@ -1014,9 +1014,10 @@ when FIXTURE {
 
 	// The target of a read that names an id is refused: nothing is sent, charged
 	// or printed. In a collection that is the attachment download, after the list
-	// and the detail that stay charged.
+	// and the detail that stay charged. Every dispatch needs what was checked
+	// before it, and the resume needs both observations of the refused run.
 	@(private = "file")
-	no_read_leaves_without_its_target :: proc(t: ^testing.T) {
+	no_read_leaves_without_its_target :: proc(t: ^testing.T, calls: ^Calls) {
 		p: Provider
 		provider_start(t, &p)
 		defer provider_stop(&p)
@@ -1025,7 +1026,8 @@ when FIXTURE {
 		for op, i in ops {single[i] = Grant{account = "acct1", op = op, readonly = true, expires = HOST_EXPIRY}}
 		root := make_root(t)
 		defer drop_root(root)
-		save := strings.concatenate({root, "/saved.bin"}, context.temp_allocator)
+		save, serr := strings.concatenate({root, "/saved.bin"}, context.temp_allocator)
+		if !calls_step(calls, serr == nil && len(save) > 0, "there is no path to save to") {return}
 		reads := [?][]string {
 			{"message", "get", "--account", "acct1", "--id", "ma"},
 			{"thread", "get", "--account", "acct1", "--id", "t1"},
@@ -1034,14 +1036,15 @@ when FIXTURE {
 		}
 		for args in reads {
 			req, pst := parse(args)
-			testing.expect_value(t, pst, Status.Ok)
+			if !calls_step(calls, pst == .Ok, "the arguments do not parse") {return}
 			ctx := Context{principal = "p1", grants = single[:], now = HOST_NOW}
 			f := Flaky{backing = context.temp_allocator, fail_at = 1}
 			env := Env{ctx = &ctx, token = "synthetic", store_root = root, port = p.port, targets = flaky_allocator(&f)}
 			out := strings.builder_make(context.allocator)
 			defer strings.builder_destroy(&out)
-			strings.write_string(&out, "kept|")
+			if !calls_step(calls, strings.write_string(&out, "kept|") == len("kept|"), "there is no prefix") {return}
 			before, _ := provider_totals(&p)
+			calls.runs += 1
 			testing.expectf(t, execute(&env, req, &out) == .Storage, "%v", args)
 			after, _ := provider_totals(&p)
 			testing.expect_value(t, f.calls, 1)
@@ -1049,7 +1052,7 @@ when FIXTURE {
 			testing.expect_value(t, env.requests, 0)
 			testing.expect_value(t, strings.to_string(out), "kept|")
 		}
-		testing.expect(t, save_absent(save))
+		if !confirmed_absent(save, calls.data, calls.report) {return}
 
 		grants := host_grants()
 		_, key, keyed := scenario(t, "collect", "x")
@@ -1058,19 +1061,38 @@ when FIXTURE {
 		f := Flaky{backing = context.temp_allocator, fail_at = 1}
 		env := Env{ctx = &ctx, token = "synthetic", store_root = root, port = p.port, targets = flaky_allocator(&f)}
 		before, _ := provider_totals(&p)
-		host_run(t, &env, "collect", "x", .Storage)
+		calls_run(t, calls, &env, "collect", "x", .Storage)
 		after, _ := provider_totals(&p)
 		testing.expect_value(t, f.calls, 1)
 		testing.expect_value(t, after - before, 2)
 		{
 			s, sst := store_open(db_path(root), false)
-			testing.expect_value(t, sst, Status.Ok)
 			defer store_close(&s)
-			expect_state(t, &s, key, 0, 0, 0, 0, "")
-			expect_usage(t, &s, key, 2, u64(len(PAGE_ONE) + len(DETAIL_A)), 2, 0, 0)
+			if !calls_step(calls, sst == .Ok, "the store cannot be read") {return}
+			if !calls_step(calls, expect_state(t, &s, key, 0, 0, 0, 0, ""), "the refused run left another head") {return}
+			if !calls_step(calls, expect_usage(t, &s, key, 2, u64(len(PAGE_ONE) + len(DETAIL_A)), 2, 0, 0), "the refused run left other charges") {return}
 		}
 		env.targets = {}
-		host_run(t, &env, "resume", "x", .Ok, `"pages":2,"messages":3,"complete":true`)
+		calls_run(t, calls, &env, "resume", "x", .Ok, `"pages":2,"messages":3,"complete":true`)
+	}
+
+	// The dispatches before step at was refused: the four reads each follow their
+	// parse and their prefix, steps 2 to 9, the collection follows them and the
+	// resume needs the reader and both observations, steps 10 to 12.
+	@(private = "file")
+	target_dispatch_counts :: proc(t: ^testing.T, calls: ^Calls, at: int) {
+		runs: int
+		switch {
+		case at == 0:
+			runs = 6
+		case at == 1:
+			runs = 0
+		case at <= 9:
+			runs = (at - 2) / 2
+		case:
+			runs = 5
+		}
+		testing.expectf(t, calls.runs == runs, "step %d refused: %d dispatches", at, calls.runs)
 	}
 
 	// Collections of one and of eight pages of the same size with distinct ids.
@@ -1084,14 +1106,16 @@ when FIXTURE {
 		provider_start(t, &p)
 		defer provider_stop(&p)
 		grants := host_grants()
+		check_wide_judge(t)
 		Run :: struct {
+			pages:  int, // of the script of q
 			q:      string,
 			fail:   string, // a detail that answers 500 on the first run
 			peak:   i64,
 			asked:  int, // bytes asked of the temporary memory of the caller
 			digest: string,
 		}
-		runs := [?]Run{{q = "wide1"}, {q = "wide8"}, {q = "wide8", fail = "/messages/w3b?"}}
+		runs := [?]Run{{pages = 1, q = "wide1"}, {pages = 8, q = "wide8"}, {pages = 8, q = "wide8", fail = "/messages/w3b?"}}
 		defer for r in runs {delete(r.digest)}
 		for &r in runs {
 			root := make_root(t)
@@ -1114,12 +1138,10 @@ when FIXTURE {
 			}
 			testing.expect_value(t, st, Status.Http if r.fail != "" else Status.Ok)
 			testing.expect_value(t, track.current_memory_allocated, 0)
-			s, sst := store_open(db_path(root), true)
-			testing.expect_value(t, sst, Status.Ok)
-			defer store_close(&s)
 			if r.fail != "" {
 				testing.expect_value(t, strings.builder_len(out), 0)
-				expect_state(t, &s, key, 2, 6, 0, 1, "w3")
+				clean := Calls{report = report_to_test, data = t}
+				if !interrupted_prefix(&clean, db_path(root), key) {return}
 				provider_fail(&p, "")
 				again, ast := parse({"resume", "--account", "acct1", "--q", r.q})
 				if !testing.expect_value(t, ast, Status.Ok) {return}
@@ -1128,10 +1150,13 @@ when FIXTURE {
 			}
 			testing.expect_value(t, len(track.bad_free_array), 0)
 			r.peak, r.asked = track.peak_memory_allocated, caller.bytes
+			s, sst := store_open(db_path(root), true)
+			defer store_close(&s)
+			if !testing.expect_value(t, sst, Status.Ok) {return}
 			c, c_ok := loaded(t, &s, key)
 			defer collection_destroy(&c)
 			if !c_ok {return}
-			testing.expect(t, c.done)
+			if !testing.expectf(t, wide_holds(&c, r.pages, "", true), "%s: another collection than the script gives", r.q) {return}
 			// Kept past the collection; released by the defer above.
 			kept: bool
 			r.digest, kept = kept_digest(&c, context.allocator, t, report_to_test)
@@ -1141,6 +1166,79 @@ when FIXTURE {
 		testing.expectf(t, eight.peak < one.peak + i64(mem.DYNAMIC_ARENA_BLOCK_SIZE_DEFAULT), "peak scratch %d for one page, %d for eight", one.peak, eight.peak)
 		testing.expect_value(t, eight.asked, one.asked)
 		testing.expect_value(t, runs[2].digest, eight.digest)
+	}
+
+	// Whether c is what the first pages of a wide script give: page k holds the
+	// messages wka, wkb and wkc of thread tk, one generation and, after the
+	// first, one consumed cursor. Equal digests of two runs that ended early do
+	// not show this.
+	@(private = "file")
+	wide_holds :: proc(c: ^Collection, pages: int, cursor: string, done: bool) -> bool {
+		if c.gen != u64(pages) || c.done != done || c.cursor != cursor {return false}
+		if len(c.rows) != 3 * pages || len(c.cursors) != pages - 1 || len(c.attachments) != 0 {return false}
+		for row, i in c.rows {
+			id_buf, thread_buf: [16]u8
+			page := i / 3 + 1
+			letters := [3]string{"a", "b", "c"}
+			id := fmt.bprintf(id_buf[:], "w%d%s", page, letters[i % 3])
+			thread := fmt.bprintf(thread_buf[:], "t%d", page)
+			if row.id != id || row.thread != thread {return false}
+		}
+		return true
+	}
+
+	// The head that the run which failed in its third page left, read through a
+	// handle of its own. The resume may only follow true.
+	@(private = "file")
+	interrupted_prefix :: proc(calls: ^Calls, path, key: string) -> bool {
+		s, st := calls_open(calls, path, false)
+		defer store_close(&s)
+		if !needed(st == .Ok, "the store does not reopen", calls.data, calls.report) {return false}
+		c, found, lst := calls_load(calls, &s, key)
+		defer collection_destroy(&c)
+		if !loaded_head(found, lst, calls.data, calls.report) {return false}
+		return needed(wide_holds(&c, 2, "w3", false), "another prefix was left", calls.data, calls.report)
+	}
+
+	// pages of the wide script committed to c, the last one without missing of
+	// its messages.
+	@(private = "file")
+	wide_stub :: proc(c: ^Collection, pages, missing: int, done: bool) -> bool {
+		for page in 1 ..= pages {
+			thread, tok := named(context.temp_allocator, "t%d", page)
+			next, nok := named(context.temp_allocator, "w%d", page + 1)
+			if !tok || !nok {return false}
+			rows: [3]Item
+			for letter, i in ([]string{"a", "b", "c"}) {
+				id, ok := named(context.temp_allocator, "w%d%s", page, letter)
+				if !ok {return false}
+				rows[i] = Item{id, thread, "s"}
+			}
+			count := 3 - (missing if page == pages else 0)
+			if commit_only(c, rows[:count], "" if done && page == pages else next, nil) != .Ok {return false}
+		}
+		return true
+	}
+
+	// The judge of a wide collection refuses an ending after three pages, one
+	// missing row and, through interrupted_prefix, a reopen that fails.
+	@(private = "file")
+	check_wide_judge :: proc(t: ^testing.T) {
+		for row in ([]struct {
+			pages, missing: int,
+			accepted:       bool,
+		}{{8, 0, true}, {3, 0, false}, {8, 1, false}}) {
+			c := collection_make(context.allocator)
+			defer collection_destroy(&c)
+			if !testing.expect(t, wide_stub(&c, row.pages, row.missing, true)) {return}
+			testing.expect_value(t, wide_holds(&c, 8, "", true), row.accepted)
+		}
+		root := make_root(t)
+		defer drop_root(root)
+		reports := 0
+		calls := Calls{report = count_report, data = &reports, fault = .Open_Failed, at = 1}
+		testing.expect(t, !interrupted_prefix(&calls, db_path(root), "k"))
+		testing.expect(t, reports == 1 && calls.loads == 0)
 	}
 
 	// Stands for the temporary memory of a caller: counts the bytes asked for.
