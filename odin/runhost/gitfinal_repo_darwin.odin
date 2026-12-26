@@ -7,6 +7,7 @@ package runhost
 // direct loose ref by descriptor. Git only verifies objects and publishes.
 
 import gf "../gitfinalize"
+import gs "../gitstep"
 import "core:sys/posix"
 
 @(private)
@@ -120,9 +121,11 @@ gf_open_chain :: proc(dir: i32, names: []string) -> (fd: i32, found: bool, ok: b
 			return -1, false, false
 		}
 		next := i32(sys_openat(posix.FD(cur), cname_of(&nbuf), {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+		// Read before the close, which may overwrite it.
+		err := rh_errno()^ if next < 0 else 0
 		close_fd(cur)
 		if next < 0 {
-			if rh_errno()^ == ENOENT {return -1, false, true}
+			if err == ENOENT {return -1, false, true}
 			return -1, true, false
 		}
 		_, _, _, _, uid, mode, mok := fd_meta(next)
@@ -198,9 +201,54 @@ gf_config_ok :: proc(r: ^Gf_Repo) -> bool {
 	return true
 }
 
-// Reject everything outside the supported ordinary files-backend layout.
+// One no-follow stat of a ref file: zero when `out` was filled, else the errno.
+// nil is the real call. A test or the driver build replaces the lookup of the
+// target's own file; ctx is its own and is borrowed for the call.
 @(private)
-gf_layout_ok :: proc(r: ^Gf_Repo, ref: string, check_lock: bool) -> bool {
+Gf_Stat :: #type proc(ctx: rawptr, dir: i32, name: cstring, out: ^posix.stat_t) -> i32
+
+@(private = "file")
+gf_native_stat :: proc(ctx: rawptr, dir: i32, name: cstring, out: ^posix.stat_t) -> i32 {
+	if sys_lstatat(posix.FD(dir), name, out) == .OK {return 0}
+	return i32(rh_errno()^)
+}
+
+@(private = "file")
+Gf_Ident :: struct {
+	dev, ino: u64,
+}
+
+@(private = "file")
+Gf_Seen :: enum u8 {Uncertain, Absent, Present}
+
+// Which file a ref name opens. Only ENOENT is absence. A failed or interrupted
+// lookup and anything but an own regular file prove nothing.
+@(private = "file")
+gf_ref_identity :: proc(dir: i32, name: string, stat: Gf_Stat, ctx: rawptr) -> (id: Gf_Ident, seen: Gf_Seen) {
+	nbuf, ok := name_buffer(name)
+	if !ok {return {}, .Uncertain}
+	look: Gf_Stat = gf_native_stat
+	if stat != nil {look = stat}
+	for _ in 0 ..= 16 {
+		s: posix.stat_t
+		err := look(ctx, dir, cname_of(&nbuf), &s)
+		if err == 0 {
+			dev, ino, _, _, uid, mode, mok := meta_of(s)
+			if !mok || ino == 0 || mode & 0o170000 != 0o100000 || uid != u32(posix.geteuid()) {return {}, .Uncertain}
+			return {dev, ino}, .Present
+		}
+		if err == ENOENT {return {}, .Absent}
+		if err != EINTR {break}
+	}
+	return {}, .Uncertain
+}
+
+// Reject everything outside the supported ordinary files-backend layout.
+// check_lock refuses a lock file of the target: at entry and at settlement, not
+// while the prepared transaction holds it. live marks the two publication
+// guards, where the target must be positively found.
+@(private)
+gf_layout_ok :: proc(r: ^Gf_Repo, ref: string, check_lock, live: bool, stat: Gf_Stat = nil, ctx: rawptr = nil) -> bool {
 	if !gf_config_ok(r) {return false}
 	for rel in ([]string{"objects/info/alternates", "info/grafts", "shallow", "refs/replace", "packed-refs", "worktrees", "commondir", "gitdir", "modules"}) {
 		exists, uncertain := gf_exists_rel(r.git_fd, rel)
@@ -214,12 +262,61 @@ gf_layout_ok :: proc(r: ^Gf_Repo, ref: string, check_lock: bool) -> bool {
 		exists, uncertain := gf_exists_rel(r.git_fd, string(lock[:len(ref) + 5]))
 		if exists || uncertain {return false}
 	}
-	// HEAD must be a symbolic reference to some other branch.
+	return gf_head_ok(r, ref, live, stat, ctx)
+}
+
+// HEAD must be a symbolic reference to another local branch that is a direct
+// ref or unborn. A symbolic or linked branch, or the target under another
+// spelling, would move with the target while index and work tree stay. At entry
+// a truly missing target is left to the tip observation; at a live guard the
+// target must be there, and no failed lookup is ever read as absence.
+@(private = "file")
+gf_head_ok :: proc(r: ^Gf_Repo, ref: string, live: bool, stat: Gf_Stat, ctx: rawptr) -> bool {
 	head: [256]u8
 	n, found, ok := gf_read_small(r.git_fd, "HEAD", head[:])
 	if !ok || !found || n < 17 {return false}
 	text := string(head[:n])
 	if text[:16] != "ref: refs/heads/" || text[n - 1] != '\n' {return false}
 	branch := text[5:n - 1]
-	return branch != ref
+	// The whole name first: a missing leaf or parent must not admit a bad one.
+	if branch == ref || !gs.branch_ok(branch) {return false}
+	// Canonical components only, so each step opens exactly one entry.
+	names: [32]string
+	count, start := 0, 0
+	for i in 0 ..= len(branch) {
+		if i < len(branch) && branch[i] != '/' {continue}
+		if count == len(names) {return false}
+		names[count] = branch[start:i]
+		count += 1
+		start = i + 1
+	}
+	born := false
+	mine: Gf_Ident
+	dir, dfound, dok := gf_open_chain(r.git_fd, names[:count - 1])
+	if !dok {return false}
+	if dfound {
+		defer close_fd(dir)
+		leaf := names[count - 1]
+		buf: [64]u8
+		size, lfound, lok := gf_read_small(dir, leaf, buf[:])
+		if !lok {return false}
+		if lfound {
+			if size != gf.OID_LEN + 1 || buf[gf.OID_LEN] != '\n' || !gf.oid_valid(string(buf[:gf.OID_LEN])) {return false}
+			seen: Gf_Seen
+			mine, seen = gf_ref_identity(dir, leaf, nil, nil)
+			if seen != .Present {return false}
+			born = true
+		}
+	}
+	// An unborn branch names no file, so at entry there is nothing to compare.
+	if !born && !live {return true}
+	// A case or normalization alias reaches the target's own file.
+	target, tfound, tok := gf_open_chain(r.git_fd, {"refs", "heads", "noko-finalize"})
+	if !tok {return false}
+	if !tfound {return !live}
+	defer close_fd(target)
+	theirs, seen := gf_ref_identity(target, ref[len(gf.REF_PREFIX):], stat, ctx)
+	if seen == .Absent {return !live}
+	if seen != .Present {return false}
+	return !born || mine != theirs
 }

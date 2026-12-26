@@ -37,15 +37,15 @@ Package_State :: enum u8 {
 	Offered, // can be installed
 	Installed, // same version offered, or not offered
 	Other_Version, // installed, and another version is offered
-	Ambiguous, // offered more than once
+	Ambiguous, // offered more than once, or without one source
 	Unsupported, // not a workflow package
 }
 
 Package :: struct {
 	key:                                             u64,
 	// What VERB_INSTALL names: key << 32 | a serial that changes whenever the
-	// offered version, kind, directory, registry or root does. 0: cannot be
-	// installed.
+	// offered version, kind, directory, registry, root or a displayed text
+	// (title, description, workflows, tags) does. 0: cannot be installed.
 	offer:                                           u64,
 	name, title, description:                        string,
 	offered, installed:                              string, // versions, "" when none

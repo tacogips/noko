@@ -74,6 +74,30 @@ csv_malformed :: proc(t: ^testing.T) {
 	expect_fail(t, .Csv, "\xed\xa0\x80", .Malformed) // encoded surrogate
 }
 
+// The LF lent for a CR or CRLF belongs to its reader: a caller that writes to one
+// reaches neither another reader nor a later line end or conversion.
+@(test)
+a_normalized_line_end_is_not_shared :: proc(t: ^testing.T) {
+	for inputs in ([][2]string{{"\r\r", "\r\n"}, {"\r\n\r\n", "\r"}}) {
+		first, second := reader_make(bytes_of(inputs[0])), reader_make(bytes_of(inputs[1]))
+		_, mine, mine_ok, mine_end := reader_next(&first)
+		_, other, other_ok, other_end := reader_next(&second)
+		if !testing.expect(t, mine_ok && other_ok && !mine_end && !other_end && len(mine) == 1 && len(other) == 1) {continue}
+		kept := mine[0]
+		defer mine[0] = kept
+		mine[0] = 'X'
+		testing.expect_value(t, string(other), "\n")
+		expect_conv(t, .Text, "a\r\nb\rc\nd", "a\nb\nc\nd")
+		expect_conv(t, .Csv, "\"x\r\ny\",z\r", "| x<br>y | z |\n| --- | --- |")
+		cut, r := conv(.Text, "a\r\nb\r", 2)
+		testing.expect_value(t, cut, "a\n")
+		testing.expect(t, r.truncated)
+		c, again, ok, end := reader_next(&first)
+		testing.expect(t, c == '\n' && ok && !end)
+		testing.expect_value(t, string(again), "\n")
+	}
+}
+
 @(test)
 text_vectors :: proc(t: ^testing.T) {
 	expect_conv(t, .Text, "line1\r\nline2\rline3\n", "line1\nline2\nline3\n")

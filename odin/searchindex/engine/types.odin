@@ -23,7 +23,11 @@ MAX_KEY_BYTES :: 64
 MAX_IDENTITY_BYTES :: 4096
 MAX_MANIFEST_BYTES :: 256 * 1024 * 1024
 MAX_FILE_BYTES :: 4 * 1024 * 1024 * 1024
-MAX_GENERATION_PROBES :: 4096
+MAX_GENERATION_PROBES :: 4096 // ids a new stage tries past the head
+// Ids below the head that every publication examines for retirement.
+SWEEP_RECENT :: 4096
+// Older ids one publication examines.
+SWEEP_BUDGET :: 4096
 
 Mode :: enum u8 {
 	Literal,
@@ -85,6 +89,12 @@ Hooks :: struct {
 	// Called under the publication lock. False means a source pin or the grant moved.
 	recheck:   proc(data: rawptr) -> bool,
 	cancelled: proc(data: rawptr) -> bool,
+	// Lowers SWEEP_BUDGET for a test, zero for the real bound.
+	sweep_budget: int,
+	// Called with each id of the older sweep before it is examined.
+	swept:     proc(data: rawptr, id: u64),
+	// Called once the new sweep position is staged, before it is installed.
+	installing: proc(data: rawptr),
 }
 
 Report :: struct {

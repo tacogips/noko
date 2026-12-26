@@ -33,6 +33,8 @@ foreign gcrm_sqlite {
 	@(private)
 	sqlite3_column_int64 :: proc "c" (stmt: rawptr, col: i32) -> i64 ---
 	@(private)
+	sqlite3_stmt_status :: proc "c" (stmt: rawptr, op: i32, reset: i32) -> i32 ---
+	@(private)
 	sqlite3_changes :: proc "c" (db: rawptr) -> i32 ---
 	@(private)
 	sqlite3_extended_errcode :: proc "c" (db: rawptr) -> i32 ---
@@ -58,6 +60,8 @@ TYPE_TEXT :: i32(3)
 TYPE_NULL :: i32(5)
 @(private)
 CONSTRAINT :: i32(19)
+@(private)
+FULLSCAN_STEP :: i32(1)
 
 @(private)
 Arg :: union {

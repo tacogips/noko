@@ -97,4 +97,13 @@ The first increment is written and unverified. Nothing here has been compiled or
 * Crash cuts compile only with `-define:GF_DRIVER=true` and read `GF_CRASH_POINT`. Release builds contain no switch.
 * The fixed Git is `/usr/bin/git`. The update path needs Git with `update-ref --stdin` start, prepare and commit acknowledgements. Older Git fails closed by timeout.
 
+Boundary rules added by review, all unverified until the build phase:
+
+* Git starts through `vendor/miko/process.launch`. It inherits only stdin, stdout and a discarded stderr, whatever the parent holds, and runs in its own process group. Every write, including the commit line, obeys the command's monotonic deadline.
+* Each acknowledgement is the whole output. A surplus byte at start or prepare stops before the next write. After commit anything but `commit: ok` up to end of file and a clean exit is unknown with the update possibly sent.
+* HEAD must name another branch whose ref is direct or unborn. A symbolic ref, a link, the target under another spelling, or a branch name Git refuses (checked whole, also when its leaf or a parent is missing) is refused at entry and at both guards. At both guards the target ref file must be positively found and be a different file from a direct HEAD branch; a failed lookup is never read as absence. At entry a truly missing target is left to the tip observation.
+* Adoption markers are read record by record: a private eight byte epoch matching its name, contiguous from 2. The last epoch is 4096. A malformed history is refused with `claim` and nothing is repaired. One scan reads at most 36,929 directory entries of any name (4,095 markers, the two dot entries and 32,832 other host files, which is eight per possible revision plus 64); the first entry past that refuses the whole scan with `claim`.
+* The record decoder also rejects a nonzero ref tail, a workspace that is not lowercase hex and equal P and C.
+* Status takes only an existing owner lock, checks that the owned store holds the confirmed binding and receipt, and reports a recorded phase only when its generation is that one.
+
 Open items for the next attempt are the native allocation refusal and short write cases, the sibling commit and missing blob fixtures, and the hook, oversized output and unavailable Git fixtures.

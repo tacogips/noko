@@ -9,6 +9,7 @@ import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -1165,6 +1166,8 @@ documents_path_allocation_failures_stop_before_any_effect :: proc(t: ^testing.T)
 	input_close_failures_stop_before_publication(t)
 	discovery_failures_stop_at_the_entry(t)
 	discovery_keeps_only_registered_paths(t)
+	discovery_asks_nothing_for_real_files(t)
+	discovery_refuses_in_byte_order(t)
 
 	invalid := command
 	invalid.dir = "../out"
@@ -1493,14 +1496,18 @@ discovery_failures_stop_at_the_entry :: proc(t: ^testing.T) {
 	testing.expect_value(t, first.record.acquired, 0)
 	testing.expect_value(t, len(first.host.sources), 0)
 
-	// Looking an entry up asks for nothing. The last request before the first
-	// lookup is the entry buffer, the one before it belongs to the list of names.
+	// Listing asks for nothing: every entry, and the nested folder's definition,
+	// is looked up after the same request. The last three requests before it are
+	// the pool's slots, its order and the entry buffer.
 	at_file := count_at(clean, .Lookup, "file.json")
 	at_nested := count_at(clean, .Lookup, "nested")
-	if !testing.expect(t, at_file > 2 && at_nested == at_file + 1) {
+	if !testing.expect(t, at_file > 3 && at_nested == at_file) {
 		return
 	}
-	for k in ([2]int{at_file - 1, at_file}) {
+	testing.expect_value(t, count_at(clean, .Lookup, "workflow.json", at_nested), at_file)
+	// Then one copy of each kept path, and the bundle's definition path.
+	testing.expect_value(t, clean.requests, at_file + 3)
+	for k in ([3]int{at_file - 2, at_file - 1, at_file}) {
 		d := discover_with(t, arguments, k, a)
 		expect_stopped(t, d, clean, k)
 		testing.expect_value(t, len(d.host.sources), 1)
@@ -1508,12 +1515,14 @@ discovery_failures_stop_at_the_entry :: proc(t: ^testing.T) {
 		testing.expect(t, !saw(d, .Lookup, "nested"))
 		testing.expect(t, !saw(d, .Open, "nested"))
 	}
-	// The registered copy of the file's path: it is not registered without it.
-	copied := discover_with(t, arguments, at_nested, a)
-	expect_stopped(t, copied, clean, at_nested)
-	testing.expect_value(t, len(copied.host.sources), 1)
-	testing.expect(t, saw(copied, .Lookup, "file.json"))
-	testing.expect(t, !saw(copied, .Lookup, "nested"))
+	// The registrations, in byte order: the file's copy, then the folder's copy
+	// and its joined definition path.
+	for offset, i in ([3]int{1, 2, 3}) {
+		d := discover_with(t, arguments, at_file + offset, a)
+		expect_stopped(t, d, clean, at_file + offset)
+		testing.expect_value(t, len(d.host.sources), 1 if i == 0 else 2)
+		testing.expect(t, saw(d, .Open, "nested"))
+	}
 	// The leaf copy is the last request before the parent is held.
 	leaf_at := count_at(clean, .Acquired, "")
 	leaf := discover_with(t, arguments, leaf_at, a)
@@ -1521,15 +1530,6 @@ discovery_failures_stop_at_the_entry :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(leaf.host.sources), 0)
 	testing.expect_value(t, leaf.record.acquired, 1)
 	testing.expect(t, !saw(leaf, .Lookup, "direct") && !saw(leaf, .Lookup, ""))
-	// After the nested bundle's definition lookup: its joined definition path,
-	// then the copy of its folder.
-	join_at := count_at(clean, .Lookup, "workflow.json", at_nested) + 1
-	for k in ([2]int{join_at, join_at + 1}) {
-		joined := discover_with(t, arguments, k, a)
-		expect_stopped(t, joined, clean, k)
-		testing.expect_value(t, len(joined.host.sources), 2)
-		testing.expect(t, saw(joined, .Open, "nested"))
-	}
 
 	// A refusal whose text cannot be built is still a failure.
 	for refused in ([]string{"/src/empty", "/src/linked", "/src/missing"}) {
@@ -1543,66 +1543,286 @@ discovery_failures_stop_at_the_entry :: proc(t: ^testing.T) {
 	}
 }
 
-// Ignored entries keep nothing: with the same entries, a longer parent path
-// costs the same number of bytes more however many entries there are, and the
-// registered paths do not point into the reused buffer.
+// Two ignored regular files that a test creates in a folder before it asks
+// Reversed_Names to repeat them.
+@(private = "file")
+IGNORED_SEEDS := [2]string{"zz000000.txt", "zz000001.txt"}
+
+// A listing in reverse byte order, followed by `ignored` further reads of the
+// two seeds in turn, each written over the one before in a single buffer. The
+// lookup behind every read is real, so it finds a regular file. A folder that
+// lacks a seed, or cannot be listed whole, fails the read.
+@(private = "file")
+Reversed_Names :: struct {
+	names:                   [dynamic]string,
+	loaded:                  bool,
+	at, ignored, yielded:    int,
+	buffer:                  [16]u8,
+	read_fails, close_fails: bool,
+}
+
+@(private = "file")
+reversed_read :: proc(ctx: rawptr, handle: posix.DIR) -> (name: string, more, ok: bool) {
+	f := (^Reversed_Names)(ctx)
+	if !f.loaded {
+		f.names = make([dynamic]string, context.temp_allocator)
+		for {
+			posix.set_errno(.NONE)
+			entry := posix.readdir(handle)
+			if entry == nil {
+				if posix.errno() != .NONE {return "", false, false}
+				break
+			}
+			text, err := strings.clone(string(cstring(rawptr(&entry.d_name[0]))), context.temp_allocator)
+			if err != nil {return "", false, false}
+			if _, full := append(&f.names, text); full != nil {return "", false, false}
+		}
+		if f.ignored > 0 {
+			for seed in IGNORED_SEEDS {
+				if !slice.contains(f.names[:], seed) {return "", false, false}
+			}
+		}
+		slice.reverse_sort(f.names[:])
+		f.loaded, f.at = true, 0
+	}
+	if f.at < len(f.names) {
+		f.at += 1
+		f.yielded += 1
+		return f.names[f.at - 1], true, true
+	}
+	index := f.at - len(f.names)
+	if index < f.ignored {
+		f.at += 1
+		f.yielded += 1
+		return string(f.buffer[:copy(f.buffer[:], IGNORED_SEEDS[index % 2])]), true, true
+	}
+	return "", false, !f.read_fails
+}
+
+@(private = "file")
+reversed_close :: proc(ctx: rawptr, handle: posix.DIR) -> bool {
+	f := (^Reversed_Names)(ctx)
+	f.loaded = false
+	return posix.closedir(handle) == .OK && !f.close_fails
+}
+
+@(private = "file")
+Listed :: struct {
+	host:       Convert_Host,
+	status:     int,
+	diagnostic: string,
+	bytes:      int,
+}
+
+// One discovery over the reversed listing. bytes is what it asked a for.
+@(private = "file")
+discover_reversed :: proc(t: ^testing.T, names: ^Reversed_Names, arguments: []Convert_Argument, a: mem.Allocator, mark := 0, marked: ^[]u8 = nil) -> (out: Listed) {
+	made: bool
+	out.host, made = convert_host_make(a)
+	if !made {testing.fail_now(t, "the discovery fixture")}
+	out.host.names = {ctx = names, read = reversed_read, close = reversed_close}
+	unused: Probe
+	sweep := Sweep{backing = a, probe = &unused, mark = mark}
+	out.status, out.diagnostic = convert_discover(&out.host, arguments, {sweep_proc, &sweep})
+	out.bytes = sweep.bytes
+	if marked != nil {marked^ = sweep.marked}
+	return
+}
+
+@(private = "file")
+path_argument :: proc(path: string, base := false) -> Convert_Argument {
+	return {given = path, path = path, base = base, valid = true}
+}
+
+@(private = "file")
+make_private_folder :: proc(t: ^testing.T, path: string) {
+	testing.expect(t, posix.mkdir(strings.clone_to_cstring(path, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR}) == .OK)
+}
+
+@(private = "file")
+make_entry :: proc(t: ^testing.T, path: string) {
+	testing.expect(t, os.write_entire_file(path, transmute([]u8)string("{}")) == nil)
+}
+
+// Ignored entries keep nothing: a hundred times more reads of two ignored
+// regular files ask for not one byte more, and the registered paths do not point
+// into the reused buffers. The names repeat; distinct files are counted by
+// discovery_asks_nothing_for_real_files.
 @(private = "file")
 discovery_keeps_only_registered_paths :: proc(t: ^testing.T) {
 	base := documents_fixture(t)
-	make_folder :: proc(t: ^testing.T, path: string) {
-		testing.expect(t, posix.mkdir(strings.clone_to_cstring(path, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR}) == .OK)
+	folder := in_dir(base, "/src/group")
+	bundle := in_dir(base, "/src/group/a-bundle")
+	definition := in_dir(base, "/src/group/a-bundle/workflow.json")
+	source := in_dir(base, "/src/group/b.json")
+	make_private_folder(t, folder)
+	make_private_folder(t, bundle)
+	make_entry(t, definition)
+	make_entry(t, source)
+	for seed in IGNORED_SEEDS {
+		make_entry(t, fmt.tprintf("%s/%s", folder, seed))
 	}
+
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	// "path/", the longest name and "/workflow.json".
+	buffer := len(folder) + 1 + 1023 + 14
+	bytes: [2]int
+	for ignored, n in ([2]int{1000, 100_000}) {
+		names := Reversed_Names{ignored = ignored}
+		marked: []u8
+		d := discover_reversed(t, &names, {path_argument(folder)}, a, buffer, &marked)
+		testing.expect_value(t, d.status, 0)
+		// ".", "..", the two sources, the two seeds and every repeat were read.
+		testing.expect_value(t, names.yielded, ignored + 6)
+		bytes[n] = d.bytes
+		if !testing.expect_value(t, len(marked), buffer) {continue}
+		mem.set(raw_data(marked), 0xAA, len(marked))
+		mem.set(raw_data(d.host.pool.slots), 0xAA, len(d.host.pool.slots) * size_of(Convert_Candidate))
+		if !testing.expect_value(t, len(d.host.sources), 2) {continue}
+		testing.expect_value(t, d.host.sources[0].name, bundle)
+		testing.expect_value(t, d.host.folders[0], bundle)
+		testing.expect_value(t, d.host.definitions[0], definition)
+		testing.expect_value(t, d.host.sources[1].name, source)
+		testing.expect_value(t, d.host.folders[1], "")
+		testing.expect_value(t, d.host.definitions[1], source)
+	}
+	testing.expect(t, bytes[0] > 0)
+	testing.expect_value(t, bytes[1], bytes[0])
+}
+
+// Real directories read by the command's own reader: every ignored file is
+// looked up after the same request, and twenty times more of them ask for not
+// one byte more. The parent length is the control that the bytes are counted.
+@(private = "file")
+discovery_asks_nothing_for_real_files :: proc(t: ^testing.T) {
+	base := documents_fixture(t)
 	long_name := strings.concatenate({"zz", strings.repeat("p", 200, context.temp_allocator), ".txt"}, context.temp_allocator)
 	parents := [2]string{"s", strings.repeat("l", 100, context.temp_allocator)}
 	arena: virtual.Arena
 	defer virtual.arena_destroy(&arena)
 	a := virtual.arena_allocator(&arena)
 
-	bytes: [2][2]int
+	bytes: [2][2]int // by count, then by parent
 	for ignored, n in ([2]int{10, 200}) {
-		group := in_dir(base, fmt.tprintf("/src/%d", ignored))
-		make_folder(t, group)
+		// Both group names are equally long.
+		group := in_dir(base, fmt.tprintf("/src/g%03d", ignored))
+		make_private_folder(t, group)
 		for parent, p in parents {
 			folder := fmt.tprintf("%s/%s", group, parent)
 			bundle := fmt.tprintf("%s/a-bundle", folder)
-			make_folder(t, folder)
-			make_folder(t, bundle)
 			definition := fmt.tprintf("%s/workflow.json", bundle)
 			source := fmt.tprintf("%s/b.json", folder)
-			for name in ([]string{definition, source, fmt.tprintf("%s/%s", folder, long_name)}) {
-				testing.expect(t, os.write_entire_file(name, transmute([]u8)string("{}")) == nil)
-			}
+			make_private_folder(t, folder)
+			make_private_folder(t, bundle)
+			make_entry(t, definition)
+			make_entry(t, source)
+			make_entry(t, fmt.tprintf("%s/%s", folder, long_name))
 			for i in 0 ..< ignored {
-				testing.expect(t, os.write_entire_file(fmt.tprintf("%s/zz%03d.txt", folder, i), transmute([]u8)string("x")) == nil)
+				make_entry(t, fmt.tprintf("%s/zz%03d.txt", folder, i))
 			}
 
-			arguments := []Convert_Argument{{given = folder, path = folder, valid = true}}
-			buffer := len(folder) + 1 + len(long_name) + 1
-			d := discover_with(t, arguments, 0, a, buffer)
+			// "path/", the longest name and "/workflow.json".
+			buffer := len(folder) + 1 + 1023 + len("/workflow.json")
+			d := discover_with(t, {path_argument(folder)}, 0, a, buffer)
 			testing.expect_value(t, d.status, 0)
 			bytes[n][p] = d.bytes
-			// No request is made between the first and the last ignored entry.
-			first := count_at(d, .Lookup, "zz000.txt")
-			last := count_at(d, .Lookup, fmt.tprintf("zz%03d.txt", ignored - 1))
-			testing.expect(t, first > 0)
-			testing.expect_value(t, last, first)
-			// The one temporary allocation, poisoned: registered paths survive.
-			if !testing.expect_value(t, len(d.marked), buffer) {
-				continue
+			at := count_at(d, .Lookup, long_name)
+			testing.expect(t, at > 0)
+			for i in 0 ..< ignored {
+				testing.expect_value(t, count_at(d, .Lookup, fmt.tprintf("zz%03d.txt", i)), at)
 			}
+			if !testing.expect_value(t, len(d.marked), buffer) {continue}
 			mem.set(raw_data(d.marked), 0xAA, len(d.marked))
-			if !testing.expect_value(t, len(d.host.sources), 2) {
-				continue
-			}
+			mem.set(raw_data(d.host.pool.slots), 0xAA, len(d.host.pool.slots) * size_of(Convert_Candidate))
+			if !testing.expect_value(t, len(d.host.sources), 2) {continue}
 			testing.expect_value(t, d.host.sources[0].name, bundle)
 			testing.expect_value(t, d.host.folders[0], bundle)
 			testing.expect_value(t, d.host.definitions[0], definition)
 			testing.expect_value(t, d.host.sources[1].name, source)
+			testing.expect_value(t, d.host.folders[1], "")
 			testing.expect_value(t, d.host.definitions[1], source)
 		}
 	}
 	testing.expect(t, bytes[0][1] > bytes[0][0])
 	testing.expect_value(t, bytes[1][1] - bytes[1][0], bytes[0][1] - bytes[0][0])
+	testing.expect_value(t, bytes[1][0], bytes[0][0])
+	testing.expect_value(t, bytes[1][1], bytes[0][1])
+}
+
+// The limit of 256 under a reverse listing: which names are kept, which refusal
+// comes first, bases that repeat a PATH and late stream failures.
+@(private = "file")
+discovery_refuses_in_byte_order :: proc(t: ^testing.T) {
+	base := documents_fixture(t)
+	TOO_MANY :: "workflow convert accepts at most 256 sources"
+	many, two := in_dir(base, "/src/many"), in_dir(base, "/src/two")
+	three, four := in_dir(base, "/src/three"), in_dir(base, "/src/four")
+	extra := in_dir(base, "/src/extra")
+	for folder in ([]string{many, two, three, four, extra}) {
+		make_private_folder(t, folder)
+	}
+	for i in 0 ..< 254 {
+		make_entry(t, fmt.tprintf("%s/f%03d.json", many, i))
+	}
+	for name, i in ([]string{"c.json", "d.json", "e.json", "f.json"}) {
+		if i < 2 {make_entry(t, fmt.tprintf("%s/%s", two, name))}
+		if i < 3 {make_entry(t, fmt.tprintf("%s/%s", three, name))}
+		make_entry(t, fmt.tprintf("%s/%s", four, name))
+	}
+	make_entry(t, fmt.tprintf("%s/new.json", extra))
+
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	names: Reversed_Names
+
+	full := discover_reversed(t, &names, {path_argument(many), path_argument(two)}, a)
+	testing.expect_value(t, full.status, 0)
+	if testing.expect_value(t, len(full.host.sources), 256) {
+		testing.expect_value(t, full.host.definitions[0], in_dir(many, "/f000.json"))
+		testing.expect_value(t, full.host.definitions[253], in_dir(many, "/f253.json"))
+		testing.expect_value(t, full.host.definitions[254], in_dir(two, "/c.json"))
+		testing.expect_value(t, full.host.definitions[255], in_dir(two, "/d.json"))
+	}
+	for over in ([]string{three, four}) {
+		d := discover_reversed(t, &names, {path_argument(many), path_argument(over)}, a)
+		testing.expect_value(t, d.status, 1)
+		testing.expect_value(t, d.diagnostic, TOO_MANY)
+		testing.expect_value(t, len(d.host.sources), 254)
+	}
+
+	// A link before the 257th source in byte order wins; one after it does not.
+	// With four files, "e2" is after the kept e.json and before the dropped f.json.
+	for link, i in ([]string{"b-link", "d2-link", "e2-link"}) {
+		path := strings.clone_to_cstring(fmt.tprintf("%s/%s", four, link), context.temp_allocator)
+		testing.expect(t, posix.symlink("c.json", path) == .OK)
+		d := discover_reversed(t, &names, {path_argument(many), path_argument(four)}, a)
+		testing.expect_value(t, d.status, 1)
+		testing.expect_value(t, d.diagnostic, TOO_MANY if i == 2 else
+			strings.concatenate({"convert directory contains symlink: ", four, "/", link}, context.temp_allocator))
+		testing.expect(t, posix.unlink(path) == .OK)
+	}
+
+	// Bases that repeat a PATH take no place and leave their folder non-empty.
+	repeated := discover_reversed(t, &names, {path_argument(many), path_argument(two), path_argument(many, true), path_argument(two, true)}, a)
+	testing.expect_value(t, repeated.status, 0)
+	testing.expect_value(t, len(repeated.host.sources), 256)
+	added := discover_reversed(t, &names, {path_argument(many), path_argument(two), path_argument(extra, true)}, a)
+	testing.expect_value(t, added.diagnostic, TOO_MANY)
+
+	for seed in IGNORED_SEEDS {
+		make_entry(t, fmt.tprintf("%s/%s", two, seed))
+	}
+	for late_read in ([2]bool{true, false}) {
+		failing := Reversed_Names{ignored = 3, read_fails = late_read, close_fails = !late_read}
+		d := discover_reversed(t, &failing, {path_argument(two)}, a)
+		testing.expect_value(t, d.status, 1)
+		testing.expect_value(t, d.diagnostic, strings.concatenate({"cannot inspect '", two, "'"}, context.temp_allocator))
+		testing.expect_value(t, len(d.host.sources), 0)
+		testing.expect_value(t, failing.yielded, 9)
+	}
 }
 
 // The steps of one copy, with every acquisition and release recorded.

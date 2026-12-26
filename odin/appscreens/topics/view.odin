@@ -341,10 +341,10 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 }
 
 @(private)
-reveal_line :: proc(s: ^Screen_State, v: ^appshell.View, data: ^Data) {
+reveal_line :: proc(s: ^Screen_State, v: ^appshell.View, data: ^Data) -> bool {
 	row, ok := selected_row(s, data)
-	if !ok || s.picked_line < 0 {return}
-	appshell.list_reveal(&s.lines, lines_area(v), len(row.lines), LINE_ROW, s.picked_line)
+	if !ok || s.picked_line < 0 {return false}
+	return appshell.list_reveal(&s.lines, lines_area(v), len(row.lines), LINE_ROW, s.picked_line)
 }
 
 // Up and Down in the focused list. Headers and rows without a key are passed
@@ -367,19 +367,23 @@ move :: proc(s: ^Screen_State, v: ^appshell.View, key: u16, modified: bool) -> b
 		selectable := data.topics[next].key != 0 if topics else line_key(data, row.lines[next]) != 0
 		if selectable {break}
 		further, stepped := appshell.list_step(next, count, key, modified)
-		if !stepped || further == next {return false}
+		if !stepped || further == next {
+			// Nothing left in that direction: the selection stays, in view.
+			if !topics {return reveal_line(s, v, data)}
+			return at >= 0 && appshell.list_reveal(&s.topics, topic_area(v), len(data.topics), TOPIC_ROW, at)
+		}
 		next = further
 	}
 	if topics {
 		changed := select_topic(s, data, next)
-		appshell.list_reveal(&s.topics, topic_area(v), len(data.topics), TOPIC_ROW, next)
-		return changed
+		revealed := appshell.list_reveal(&s.topics, topic_area(v), len(data.topics), TOPIC_ROW, next)
+		return changed || revealed
 	}
 	line := row.lines[next]
 	changed := select_line(s, data, {line.kind, line_key(data, line)}, next)
 	when MUTANT == "rescan" {find_picked(s, data)}
-	reveal_line(s, v, data)
-	return changed
+	revealed := reveal_line(s, v, data)
+	return changed || revealed
 }
 
 @(private)

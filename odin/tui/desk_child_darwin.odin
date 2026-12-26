@@ -47,17 +47,22 @@ Child :: struct {
 	partial_n: int,
 }
 
-// Start this program with args. args[0] is the first word after the program
-// name. c is published only after the spawn.
-child_start :: proc(args: []string, child: ^Child) -> bool {
+// Start program, or this program when it is nil, with args. args[0] is the first
+// word after the program name. c is published only after the spawn.
+// lifetime: program is borrowed for the call.
+child_start :: proc(args: []string, child: ^Child, program: cstring = nil) -> bool {
 	if child.live || len(args) == 0 || len(args) > CHILD_ARGS {return false}
 	path: [4096]u8
-	size := u32(len(path))
-	if executable_path(raw_data(path[:]), &size) != 0 {return false}
+	name := program
+	if name == nil {
+		size := u32(len(path))
+		if executable_path(raw_data(path[:]), &size) != 0 {return false}
+		name = cstring(&path[0])
+	}
 	// The program path, the arguments and the closing nil.
 	argv: [CHILD_ARGS + 2]cstring
-	argv[0] = cstring(&path[0])
-	// argv[0] borrows path. Every other entry is a heap copy made below.
+	argv[0] = name
+	// argv[0] borrows path or program. Every other entry is a heap copy made below.
 	defer for copied in argv[1:] {delete(copied)}
 	for arg, i in args {
 		if strings.index_byte(arg, 0) >= 0 {return false}
@@ -99,7 +104,7 @@ child_start :: proc(args: []string, child: ^Child) -> bool {
 	environment := environ_address()
 	if environment == nil {return false}
 	pid: c.int
-	if spawn(&pid, cstring(&path[0]), &actions, &attr, raw_data(argv[:]), environment^) != 0 || pid <= 0 {return false}
+	if spawn(&pid, name, &actions, &attr, raw_data(argv[:]), environment^) != 0 || pid <= 0 {return false}
 	child^ = {pid = posix.pid_t(pid), err = ends[0], live = true}
 	published = true
 	return true

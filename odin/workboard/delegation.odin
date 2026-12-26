@@ -340,28 +340,30 @@ sha256 :: proc(data: []u8) -> (d: Digest) {
 }
 
 @(private)
-answer_snapshot :: proc(prior: Digest, choice: Choice, text: []u8) -> Digest {
-	buf := make([dynamic]u8, 0, 64 + len(text), context.temp_allocator)
-	defer delete(buf)
-	prior := prior
-	append(&buf, "NKANSW1")
-	append(&buf, ..prior[:])
-	append(&buf, u8(choice))
-	put_blob(&buf, text)
-	return sha256(buf[:])
+answer_snapshot :: proc(prior: Digest, choice: Choice, text: []u8) -> (d: Digest) {
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	c := Canon{hash = &ctx}
+	before := prior
+	canon_text(&c, "NKANSW1")
+	canon_bytes(&c, before[:])
+	canon_u8(&c, u8(choice))
+	put_blob(&c, text)
+	sha2.final(&ctx, d[:])
+	return
 }
 
-// Binds the typed input, the exact operation version and the ordered
-// predecessor evidence.
-snapshot_digest :: proc(input: []u8, predecessors: Digest) -> Digest {
-	buf := make([dynamic]u8, 0, 96 + len(input), context.temp_allocator)
-	defer delete(buf)
+snapshot_digest :: proc(input: []u8, predecessors: Digest) -> (d: Digest) {
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	c := Canon{hash = &ctx}
 	pre := predecessors
-	append(&buf, "NKSNAP1")
-	put_blob(&buf, input)
-	append(&buf, OPERATION_VERSION)
-	append(&buf, ..pre[:])
-	return sha256(buf[:])
+	canon_text(&c, "NKSNAP1")
+	put_blob(&c, input)
+	canon_text(&c, OPERATION_VERSION)
+	canon_bytes(&c, pre[:])
+	sha2.final(&ctx, d[:])
+	return
 }
 
 // Incoming links are prerequisites. The whole reachable graph must be Done
@@ -388,9 +390,10 @@ predecessors :: proc(s: ^State, task: Task_ID) -> (d: Digest, why: Reason) {
 		at += 1
 	}
 	slice.sort(seen[:])
-	buf := make([dynamic]u8, 0, 16 + 80 * len(seen), context.temp_allocator)
-	defer delete(buf)
-	append(&buf, "NKPRED1")
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	c := Canon{hash = &ctx}
+	canon_text(&c, "NKPRED1")
 	for id in seen {
 		i := find_task(s, id)
 		if i < 0 || s.tasks[i].topic != topic || s.tasks[i].status != .Done {return {}, .Bad_Predecessor}
@@ -398,12 +401,13 @@ predecessors :: proc(s: ^State, task: Task_ID) -> (d: Digest, why: Reason) {
 		if mi < 0 {return {}, .Bad_Predecessor}
 		m := s.handover.tasks[mi]
 		if m.phase != .Accepted || !delivery_verified(&s.handover, &m) {return {}, .Bad_Predecessor}
-		put_le(&buf, u64(id))
-		put_le(&buf, m.attempt)
-		append(&buf, ..m.delivery[:])
-		append(&buf, ..m.head[:])
+		put_le(&c, u64(id))
+		put_le(&c, m.attempt)
+		canon_bytes(&c, m.delivery[:])
+		canon_bytes(&c, m.head[:])
 	}
-	return sha256(buf[:]), .None
+	sha2.final(&ctx, d[:])
+	return d, .None
 }
 
 // The typed input saved at delegation. Borrowed from the state.
@@ -444,6 +448,16 @@ graph_check :: proc(s: ^State, req: ^Request) -> Reason {
 	return .None
 }
 
+@(private)
+request_digest :: proc(req: ^Request) -> (d: Digest) {
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	c := Canon{hash = &ctx}
+	request_emit(&c, req)
+	sha2.final(&ctx, d[:])
+	return
+}
+
 // The exact committed receipt of a repeated request identity, if any.
 @(private)
 repeated :: proc(s: ^State, req: ^Request, sig: Signature) -> (r: Result, found: bool) {
@@ -455,12 +469,9 @@ repeated :: proc(s: ^State, req: ^Request, sig: Signature) -> (r: Result, found:
 			if !p.present || e.req.topic != req.topic || p.id != req.delegation.id {continue}
 			found = true
 			r.version = s.version
-			a := request_canonical(&e.req, context.temp_allocator)
-			b := request_canonical(req, context.temp_allocator)
-			same := string(a) == string(b) && e.sig == sig
-			delete(a, context.temp_allocator)
-			delete(b, context.temp_allocator)
-			if !same {
+			// Streamed digests of both complete requests: two refused
+			// encodings can never compare equal.
+			if request_digest(&e.req) != request_digest(req) || e.sig != sig {
 				r.reason = .Conflict
 				return
 			}

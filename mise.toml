@@ -270,6 +270,7 @@ python -B scripts/odin-build.py test "$safety/examples" -vet -vet-nil-deref -vet
 depends = ["builds:prepare", "build:http-tls"]
 run = [
   "python .agents/skills/odin-package-design/scripts/deps.py vendor/miko/agent --forbid vendor/miko/claude --forbid vendor/miko/codex",
+  "python .agents/skills/odin-package-design/scripts/deps.py odin/renameexcl --forbid vendor --forbid odin/cmd --forbid odin/pkgstore --forbid odin/pluginexec",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/cliargs --forbid vendor/miko --forbid odin/adapter",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/adapter --require vendor/miko/agent --forbid odin/cliargs",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/storage --forbid vendor --forbid odin/cmd --forbid odin/adapter --forbid odin/runhost",
@@ -2375,7 +2376,7 @@ python -B "$deps" odin/pkgregistry --require odin/pkgview --forbid odin/connecto
 python -B "$deps" odin/pkgarchive --forbid odin/connectors --forbid odin/pkgregistry --forbid odin/cmd --forbid vendor
 python -B "$deps" odin/connectors/registry --forbid odin/connectors/transport --forbid odin/connectors/github --forbid vendor --forbid odin/cmd
 python -B "$deps" odin/connectors/github --require odin/connectors/transport --require odin/connectors/registry --require odin/pkgregistry --forbid odin/connectors/auth --forbid odin/pkgstore --forbid odin/pkgcli --forbid odin/cmd --forbid vendor/miko --forbid vendor/raven
-python -B "$deps" odin/pkgstore/local --require odin/pkgregistry --require odin/pkgarchive --forbid odin/connectors --forbid odin/pkgcli --forbid odin/cmd
+python -B "$deps" odin/pkgstore/local --require odin/pkgregistry --require odin/pkgarchive --require odin/renameexcl --forbid odin/connectors --forbid odin/pkgcli --forbid odin/cmd
 python -B "$deps" odin/cmd/noko --require odin/connectors/github --require odin/pkgstore/local
 for mode in $check_modes; do
   mkdir "$d/$mode"
@@ -5559,7 +5560,7 @@ set -eu
 . scripts/check-modes.sh
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/pluginexec --require odin/pluginregistry --forbid odin/pluginexec/local --forbid odin/cmd --forbid odin/aicli --forbid odin/adapter --forbid odin/runhost --forbid vendor
-python -B "$deps" odin/pluginexec/local --require odin/pluginexec --require odin/pluginregistry --require odin/pluginpolicy/local --require vendor/odin-http-client/odin/http --forbid odin/cmd --forbid odin/aicli --forbid odin/adapter --forbid odin/runhost
+python -B "$deps" odin/pluginexec/local --require odin/pluginexec --require odin/pluginregistry --require odin/pluginpolicy/local --require odin/renameexcl --require vendor/odin-http-client/odin/http --forbid odin/cmd --forbid odin/aicli --forbid odin/adapter --forbid odin/runhost
 python -B "$deps" odin/cmd/noko --require odin/pluginexec/local
 work="$RAVEN_RUN_DIR"
 root=$(python3 -B scripts/odin_paths.py)
@@ -6061,8 +6062,9 @@ for mode in $check_modes; do
   while read -r package count names; do
     name="$(echo "$package" | tr / -)"
     # One binary for each package; the tests are selected when it runs. The
-    # mutation controls reuse it.
-    odin build "odin/$package" -build-mode:test -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_LOG_STATE_CHANGES=true -out:"$d/$mode/$name-tests" </dev/null
+    # mutation controls reuse it. The read barrier lets a promotion test
+    # replace the board inside one read.
+    odin build "odin/$package" -build-mode:test -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_LOG_STATE_CHANGES=true -define:WORKBOARD_READ_BARRIER=true -out:"$d/$mode/$name-tests" </dev/null
     python -B tests/native_tests.py "$d/$mode/$name-tests" "$count" "$names" </dev/null
   done <<'ROWS'
 research 2 research.rounds_stop_at_three_turns_and_two_drones,research.batches_of_one_to_four_turns_keep_the_exact_bound

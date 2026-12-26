@@ -10,8 +10,8 @@ Scanned :: struct {
  pin:    Window_Pin,
 }
 
-// Copy a previously pinned image into an empty candidate, omitting its seal.
-// The copy pass re-verifies the header and every frame envelope inline, so
+// Copy a previously pinned image into an empty candidate, omitting its seal,
+// then write the new frame and seal as one tail. The copy pass re-verifies the header and every frame envelope inline, so
 // staging reads the source prefix exactly once. With `scanned`, the records are
 // not decoded a second time: every frame byte is still checked against the
 // chain, and a chain that ends at the scanned digest holds the records the scan
@@ -68,8 +68,11 @@ stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary
  if terminal_seen {return {}, .Frozen}
  if mode == .Window && !window_record_canonical(record, header, record.revision, pin) {return {}, .Invalid}
  prefix := u64(HEADER_BYTES)+(expected.revision-1)*FRAME_BYTES
- if _, good := transfer_all(candidate, frame[:], prefix, true, transfer); !good {return {}, .IO}
- if _, good := transfer_all(candidate, seal[:], prefix+FRAME_BYTES, true, transfer); !good {return {}, .IO}
+ // The new frame and its seal are adjacent, so one checked transfer places both.
+ tail: [FRAME_BYTES+SEAL_BYTES]u8
+ copy(tail[:FRAME_BYTES], frame[:])
+ copy(tail[FRAME_BYTES:], seal[:])
+ if _, good := transfer_all(candidate, tail[:], prefix, true, transfer); !good {return {}, .IO}
  return {identity = expected.identity, revision = record.revision, digest = digest, terminal = record.terminal, mode = mode, contract = contract}, .None
 }
 

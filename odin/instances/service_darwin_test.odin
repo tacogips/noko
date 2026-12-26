@@ -14,6 +14,7 @@ import "core:sys/posix"
 import "core:testing"
 import fp "../flowplan"
 import x "../instanceexecution"
+import d "decision"
 
 PLAN :: `{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"synthetic"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
 CHANGED_PLAN :: `{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"changed"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
@@ -1347,4 +1348,165 @@ execution_history_is_compacted_to_the_listed_rows :: proc(t: ^testing.T) {
 	testing.expect_value(t, write(t, then, .Reserve, 4097, .Starting, 3), Error.None)
 	seen = view(t, then)
 	testing.expect(t, seen.rows == 1 && seen.retired == 0 && seen.oldest == 4097)
+}
+
+// Admit the next session of one key and leave it in phase.
+@(private = "file")
+add_run :: proc(t: ^testing.T, to: Target, identity: string, phase: x.Phase) {
+	seen: Keyed
+	testing.expect_value(t, execution_transact(to, identity, false, nil, &seen, keyed_visit), Error.None)
+	seen.change = {effect = .Reserve, record = {session = seen.next, revision = 1, phase = .Starting}}
+	testing.expect_value(t, execution_transact(to, identity, true, nil, &seen, keyed_visit), Error.None)
+	if phase == .Starting { return }
+	seen.change = {effect = .Update, record = {session = seen.change.record.session, revision = 1, phase = phase}}
+	testing.expect_value(t, execution_transact(to, identity, true, nil, &seen, keyed_visit), Error.None)
+}
+
+// The image the next view_after_read call publishes.
+@(private = "file", thread_local)
+swap_path: string
+@(private = "file", thread_local)
+swap_bytes: string
+@(private = "file", thread_local)
+swap_test: ^testing.T
+
+@(private = "file")
+swap_image :: proc() {
+	put_file(swap_test, swap_path, swap_bytes)
+}
+
+// One generation: both names and the run count belong to the same image.
+@(private = "file")
+expect_generation :: proc(t: ^testing.T, v: View, name: string, runs: int, loc := #caller_location) {
+	v := v
+	testing.expect_value(t, v.error, Error.None, loc = loc)
+	if !testing.expect_value(t, len(v.items), 2, loc = loc) { return }
+	testing.expect_value(t, text_string(&v.items[0].identity), "alpha", loc = loc)
+	testing.expect_value(t, v.items[0].scope, Scope.User, loc = loc)
+	testing.expect_value(t, text_string(&v.items[1].identity), "beta", loc = loc)
+	testing.expect_value(t, v.items[1].scope, Scope.Project, loc = loc)
+	for &item in v.items {
+		testing.expect_value(t, text_string(&item.display_name), name, loc = loc)
+		testing.expect_value(t, int(item.env.used), 0, loc = loc)
+	}
+	testing.expect(t, v.found && v.selected == 0, loc = loc)
+	if !testing.expect_value(t, len(v.history), runs, loc = loc) { return }
+	testing.expect(t, v.history[0].record.session == 1 && v.history[0].record.phase == .Completed, loc = loc)
+	if runs == 2 {
+		testing.expect(t, v.history[1].record.session == 2 && v.history[1].record.phase == .Starting, loc = loc)
+	}
+}
+
+@(test)
+a_view_is_one_coherent_image :: proc(t: ^testing.T) {
+	f := fixture(t)
+	user, project_side := target(f), target(f, "local", .Project)
+	want := View_Want{set = true, scope = .User, identity = "alpha"}
+
+	empty := read_view(f.root, "local", want, nil)
+	testing.expect(t, empty.error == .None && empty.items == nil && !empty.found)
+	view_release(&empty)
+
+	create := create_op(f, "alpha")
+	create.display_name = "first"
+	create.env = []Env_Var{{"TOKEN", "synthetic-private-value"}}
+	create.configuration = patch_of(t, `{"defaultVariables":{"a":1},"nodePatches":{"n":{"model":"m"}}}`)
+	expect(t, user, create, .None, 1)
+	other_scope := create_op(f, "beta")
+	other_scope.display_name = "first"
+	expect(t, project_side, other_scope, .None, 1)
+	expect(t, target(f, "other"), create_op(f, "hidden"), .None, 1)
+	k := Keyed{change = select_change(1)}
+	testing.expect_value(t, execution_transact(user, "alpha", true, nil, &k, keyed_visit), Error.None)
+	add_run(t, user, "alpha", .Completed)
+	first := strings.clone(image_of(f), context.temp_allocator)
+	expect(t, user, {verb = .Update, identity = "alpha", display_name = "second", expected = 1}, .None, 2)
+	expect(t, project_side, {verb = .Update, identity = "beta", display_name = "second", expected = 1}, .None, 2)
+	add_run(t, user, "alpha", .Starting)
+	second := strings.clone(image_of(f), context.temp_allocator)
+
+	swap_test = t
+	swap_path = fmt.tprintf("%s/%s", f.root, IMAGE_NAME)
+	put_file(t, swap_path, first)
+	view_after_read = swap_image
+	defer view_after_read = nil
+	pin: Root_Pin
+	// Each view is overtaken by the other generation once it holds its image.
+	for generation, i in ([3]int{1, 2, 1}) {
+		swap_bytes = second if generation == 1 else first
+		view_reads = 0
+		v := read_view(f.root, "local", want, &pin)
+		testing.expect_value(t, view_reads, 1)
+		expect_generation(t, v, "first" if generation == 1 else "second", generation)
+		if i == 0 {
+			at := 0
+			name, more := d.env_next(&v.environment, &at)
+			testing.expect(t, more && name.name == "TOKEN" && name.value == "")
+			_, extra := d.env_next(&v.environment, &at)
+			testing.expect(t, !extra)
+			testing.expect(t, v.keys.defaults.count == 1 && key_name(&v.keys.defaults, 0) == "a")
+			testing.expect(t, v.keys.patches.count == 1 && key_name(&v.keys.patches, 0) == "n")
+		}
+		view_release(&v)
+	}
+	view_after_read = nil
+	testing.expect(t, pin.inode != 0)
+
+	// An identical directory at the same path is another store.
+	kept := fmt.tprintf("%s.original", f.root)
+	testing.expect(t, posix.rename(cpath(f.root), cpath(kept)) == 0)
+	testing.expect(t, posix.mkdir(cpath(f.root), transmute(posix.mode_t)u16(0o700)) == .OK)
+	put_file(t, swap_path, second)
+	view_reads = 0
+	refused := read_view(f.root, "local", want, &pin)
+	testing.expect(t, refused.error == .Unsafe && refused.items == nil && refused.history == nil)
+	testing.expect_value(t, view_reads, 0)
+	view_release(&refused)
+	testing.expect(t, posix.unlink(cpath(swap_path)) == .OK)
+	testing.expect(t, posix.rmdir(cpath(f.root)) == .OK)
+	testing.expect(t, posix.rename(cpath(kept), cpath(f.root)) == 0)
+	restored := read_view(f.root, "local", want, &pin)
+	// The last view above was overtaken by the second generation.
+	expect_generation(t, restored, "second", 2)
+	view_release(&restored)
+
+	// Another scope, another profile and a removed key have no detail.
+	expect(t, user, create_op(f, "gone"), .None, 1)
+	expect(t, user, {verb = .Remove, identity = "gone", expected = 1}, .None, 2)
+	for absent in ([]View_Want{{true, .Project, "alpha"}, {true, .User, "hidden"}, {true, .User, "gone"}, {}}) {
+		v := read_view(f.root, "local", absent, &pin)
+		testing.expect_value(t, v.error, Error.None)
+		testing.expect_value(t, len(v.items), 2)
+		testing.expect(t, !v.found && v.history == nil && v.environment.used == 0 && v.keys.defaults.count == 0)
+		view_release(&v)
+	}
+
+	// A run admitted before a removal stays with its reservation, not the view.
+	expect(t, user, create_op(f, "gamma"), .None, 1)
+	k = {change = select_change(1)}
+	testing.expect_value(t, execution_transact(user, "gamma", true, nil, &k, keyed_visit), Error.None)
+	add_run(t, user, "gamma", .Starting)
+	expect(t, user, {verb = .Remove, identity = "gamma", expected = 1}, .None, 2)
+	expect(t, user, create_op(f, "gamma", 2), .None, 3)
+	reborn := read_view(f.root, "local", {true, .User, "gamma"}, &pin)
+	testing.expect(t, reborn.error == .None && reborn.found && reborn.history == nil)
+	view_release(&reborn)
+
+	succeeded := false
+	for budget in 0 ..< 200 {
+		state := Failing{backing = context.allocator, remaining = budget}
+		v := read_view(f.root, "local", want, &pin, mem.Allocator{failing_proc, &state})
+		why := v.error
+		if why != .None {
+			testing.expect_value(t, why, Error.Resource)
+			testing.expect(t, v.items == nil && v.history == nil && !v.found && v.environment.used == 0)
+		}
+		view_release(&v)
+		testing.expect_value(t, state.outstanding, 0)
+		if why == .None {
+			succeeded = true
+			break
+		}
+	}
+	testing.expect(t, succeeded)
 }

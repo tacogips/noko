@@ -25,8 +25,8 @@ SPEC = f"{PACKAGE}/model.qnt"
 PROOF = f"{PACKAGE}/proofs/GcDelete.lean"
 NAMED = ["report", "delete", "late_claim", "busy", "crash_before_commit", "crash_after_commit",
          "resume", "resurrect"]
-CONTROLS = [("RECHECK", "liveKept"), ("FENCE", "retiredStays")]
-PURE_TESTS, NATIVE_TESTS = 13, 12
+CONTROLS = [("RECHECK", "liveKept"), ("FENCE", "retiredStays"), ("RECORD", "recoverable")]
+PURE_TESTS, NATIVE_TESTS = 13, 14
 # The tables a statement of this package may change.
 TABLES = {
     "workflow_nested_invocation_refs", "workflow_nested_invocations", "workflow_runtime_executions",

@@ -2,11 +2,14 @@
 #+test
 package runhost
 
+import libc "core:c"
 import "core:fmt"
+import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 import "core:time"
 import fr "../flowrun"
+import gf "../gitfinalize"
 
 // The reap of the finalization child. A shell stands in for git.
 
@@ -20,6 +23,8 @@ Reap_Probe :: struct {
 	failures:      int, // waits to answer with `failure`
 	failure:       posix.Errno,
 	taken:         bool, // the failing waits still collect an ended child
+	block:         bool, // a poll waits for the child to end instead
+	late_kills:    int, // kills asked for after the reap; none is sent
 }
 
 @(private = "file")
@@ -37,7 +42,7 @@ probe_wait :: proc(ctx: rawptr, pid: posix.pid_t, status: ^i32, poll: bool) -> (
 		if p.taken && posix.waitpid(pid, status, {}) == pid {p.reaps += 1}
 		return -1, p.failure
 	}
-	got := posix.waitpid(pid, status, {.NOHANG} if poll else {})
+	got := posix.waitpid(pid, status, {.NOHANG} if poll && !p.block else {})
 	if got == pid {p.reaps += 1}
 	if poll && p.expire != nil {
 		// A successful exit is collected, or the child is found running, and the
@@ -54,15 +59,20 @@ probe_wait :: proc(ctx: rawptr, pid: posix.pid_t, status: ^i32, poll: bool) -> (
 probe_kill :: proc(ctx: rawptr, pid: posix.pid_t) {
 	p := (^Reap_Probe)(ctx)
 	p.kills += 1
+	// A reaped pid may name another process by now.
+	if p.reaps > 0 {
+		p.late_kills += 1
+		return
+	}
 	p.interrupts = p.after_kill
 	_ = posix.kill(pid, .SIGKILL)
 }
 
 @(private = "file")
-shell :: proc(t: ^testing.T, c: ^Gf_Child, script: string, p: ^Reap_Probe, budget_ms: int) -> bool {
+shell :: proc(t: ^testing.T, c: ^Gf_Child, script: string, p: ^Reap_Probe, budget_ms: int, want_stdin := false) -> bool {
 	argv: Gf_Argv
 	pushed := gf_argv_push(&argv, "/bin/sh") && gf_argv_push(&argv, "-c") && gf_argv_push(&argv, script)
-	if !testing.expect(t, pushed && gf_spawn(c, &argv, false)) {return false}
+	if !testing.expect(t, pushed && gf_spawn(c, &argv, want_stdin)) {return false}
 	c.wait, c.kill, c.ctx = probe_wait, probe_kill, p
 	c.budget_ms = budget_ms
 	return true
@@ -250,33 +260,167 @@ a_failed_commit_is_unknown_and_sent_once :: proc(t: ^testing.T) {
 	free(c)
 }
 
+// The guard between prepare and commit can spend the rest of the budget while
+// the pipe stays writable.
+@(test)
+an_expired_git_budget_sends_no_commit_byte :: proc(t: ^testing.T) {
+	fr.native_ignore_sigpipe()
+	c, err := new(Gf_Child)
+	if !testing.expect(t, err == nil) {return}
+	defer free(c)
+	defer if c.live {
+		c.kill, c.wait = nil, nil
+		_ = gf_kill_wait(c)
+	}
+	// Reports how many bytes reached the child up to end of file.
+	COUNT :: "n=$(/usr/bin/wc -c | /usr/bin/tr -d ' '); printf %s \"$n\""
+	p := Reap_Probe{}
+	if !shell(t, c, COUNT, &p, 5000, true) {return}
+	c.budget_ms = 0
+	reason, sent := gf_commit(c)
+	testing.expect(t, reason == .Unknown && !sent, "an expired commit counted as sent")
+	// A fresh budget only to observe what the child received.
+	c.budget_ms = 60_000
+	testing.expect(t, gf_child_finish(c))
+	testing.expectf(t, string(c.buf[:c.n]) == "0", "received %q bytes", string(c.buf[:c.n]))
+	finished(t, c, &p, 0, "expired before commit")
+
+	// A child that never reads cannot hold the writer past the budget, and the
+	// accepted bytes are reported.
+	p = {}
+	if !shell(t, c, "exec /bin/sleep 30", &p, 500, true) {return}
+	text := make([]u8, 1 << 20)
+	defer delete(text)
+	for &b in text {b = 'x'}
+	start := time.tick_now()
+	wrote, ok := gf_write(c, string(text))
+	testing.expectf(t, !ok && wrote > 0 && wrote < len(text), "wrote %d, %v", wrote, ok)
+	testing.expect(t, time.tick_since(start) < 10 * time.Second, "the write was not bounded")
+	testing.expect(t, gf_kill_wait(c))
+	finished(t, c, &p, 1, "unread input")
+}
+
+@(test)
+a_git_acknowledgement_is_the_whole_output :: proc(t: ^testing.T) {
+	fr.native_ignore_sigpipe()
+	c, err := new(Gf_Child)
+	if !testing.expect(t, err == nil) {return}
+	defer free(c)
+	defer if c.live {
+		c.kill, c.wait = nil, nil
+		_ = gf_kill_wait(c)
+	}
+	p := Reap_Probe{}
+	// One write, so the surplus is buffered with the line.
+	if !shell(t, c, "printf 'start: ok\\nx'; read a", &p, 5000, true) {return}
+	testing.expect(t, !gf_expect(c, "start: ok\n"), "a surplus byte was accepted")
+	testing.expect(t, gf_kill_wait(c))
+
+	p = {}
+	if !shell(t, c, "printf 'start: '; /bin/sleep 0.2; printf 'ok\\n'; read a || :", &p, 5000, true) {return}
+	testing.expect(t, gf_expect(c, "start: ok\n"), "a split line was refused")
+	testing.expect(t, gf_child_finish(c))
+	finished(t, c, &p, 0, "split line")
+
+	Row :: struct {
+		name, script: string,
+		reason:       gf.Reason,
+	}
+	rows := [?]Row{
+		{"in time", "read a; printf 'commit: ok\\n'", .None},
+		{"split", "read a; printf 'commit:'; /bin/sleep 0.2; printf ' ok\\n'", .None},
+		{"late output", "read a; printf 'commit: ok\\n'; /bin/sleep 0.2; printf late", .Unknown},
+		{"surplus at once", "read a; printf 'commit: ok\\nlate'", .Unknown},
+	}
+	for row in rows {
+		p = {}
+		if !shell(t, c, row.script, &p, 5000, true) {return}
+		reason, sent := gf_commit(c)
+		testing.expectf(t, reason == row.reason && sent, "%s: %v %v", row.name, reason, sent)
+		gf_child_release(c)
+		testing.expectf(t, !c.live && p.reaps == 1, "%s: %d reaps", row.name, p.reaps)
+	}
+}
+
 // What an isolated fixture process reports through its exit status.
 @(private = "file")
 SETUP_EXACT :: 40
 @(private = "file")
 SETUP_REFUSED :: 41
-
-// Runs one command in a forked fixture that first closes the given standard
-// slots, so the runner's own descriptors are never touched. No allocation
-// happens in the fixture.
 @(private = "file")
-fixture :: proc(c: ^Gf_Child, argv: ^Gf_Argv, want_stdin: bool, refuse: Gf_Setup, closed: bit_set[0 ..< 3], want: string) -> int {
-	pid := posix.fork()
-	if pid < 0 {return -1}
-	if pid == 0 {
-		for slot in 0 ..< 3 {
-			if slot in closed {posix.close(posix.FD(slot))}
-		}
-		c.refuse = refuse
-		if !gf_spawn(c, argv, want_stdin) {posix._exit(1)}
-		if want_stdin {
-			// The child may already have refused; only the result below counts.
-			_ = gf_send(c, "in\n")
-		}
-		ok := gf_child_finish(c)
-		if !ok {posix._exit(SETUP_REFUSED)}
-		posix._exit(SETUP_EXACT if string(c.buf[:c.n]) == want else 2)
+SETUP_LEAKED :: 42
+@(private = "file")
+SETUP_HELD :: 43 // a writer or a surplus descriptor outlived the fixture's own
+@(private = "file")
+SETUP_UNCLEAN :: 44 // the cleanup left a child or a pipe, or signalled after the reap
+@(private = "file")
+SETUP_HANDSHAKE :: 45
+@(private = "file")
+SETUP_COLLECTED :: 46 // the child was gone at the liveness poll
+@(private = "file")
+SETUP_UNSURE :: 47 // the liveness poll showed nothing
+@(private = "file")
+SETUP_LOOK :: 48 // the writer's state could not be read
+@(private = "file")
+SETUP_UNFINISHED :: 49 // no end of file or clean exit within the budget
+
+// Above the soft limit the high writer row leaves the fixture with.
+@(private = "file")
+HIGH_WRITER :: posix.FD(900)
+@(private = "file")
+FIXTURE_LIMIT :: 1024
+
+// Forked child only: standard slots on /dev/null, everything above closed.
+@(private = "file")
+fixture_table :: proc() {
+	limit: posix.rlimit
+	if posix.getrlimit(.NOFILE, &limit) != .OK {posix._exit(10)}
+	if limit.rlim_cur < FIXTURE_LIMIT {
+		limit.rlim_cur = FIXTURE_LIMIT
+		if posix.setrlimit(.NOFILE, &limit) != .OK {posix._exit(11)}
 	}
+	// Only this fork's table changes.
+	for fd in 3 ..< FIXTURE_LIMIT {posix.close(posix.FD(fd))}
+	null := posix.open("/dev/null", {.RDWR})
+	for null >= 0 && null < 3 {null = posix.open("/dev/null", {.RDWR})}
+	if null != 3 {posix._exit(12)}
+	posix.close(null)
+}
+
+@(private = "file")
+soft_limit :: proc(n: int) -> bool {
+	limit: posix.rlimit
+	if posix.getrlimit(.NOFILE, &limit) != .OK {return false}
+	limit.rlim_cur = auto_cast n
+	return posix.setrlimit(.NOFILE, &limit) == .OK
+}
+
+// The seams of one forked fixture. p lives in the fixture's frame.
+@(private = "file")
+watch :: proc(c: ^Gf_Child, p: ^Reap_Probe) {
+	c.seams = {wait = probe_wait, kill = probe_kill, ctx = p}
+}
+
+// Forked child only, the one way out after a launch attempt; _exit runs no
+// defer. Releases a child that is still ours, closes what the launch left open
+// and reports SETUP_UNCLEAN instead of code if that was not exact. A record
+// that gf_spawn never reset is not for this: its zero descriptors are not ours.
+@(private = "file")
+fixture_done :: proc(c: ^Gf_Child, p: ^Reap_Probe, code: int) -> ! {
+	owned := c.live
+	kills, waits := p.kills, p.waits
+	gf_child_release(c)
+	if owned {kills, waits = p.kills, p.waits}
+	gf_close_pipes(c)
+	gf_child_release(c)
+	_ = gf_kill_wait(c)
+	clean := !c.live && c.in_fd == -1 && c.out_fd == -1 && p.kills == kills && p.waits == waits &&
+		p.reaps == (1 if c.pid != 0 else 0) && p.late_kills == 0
+	posix._exit(libc.int(code if clean else SETUP_UNCLEAN))
+}
+
+@(private = "file")
+fixture_exit :: proc(pid: posix.pid_t) -> int {
 	status: i32
 	for {
 		got := posix.waitpid(pid, &status, {})
@@ -286,8 +430,63 @@ fixture :: proc(c: ^Gf_Child, argv: ^Gf_Argv, want_stdin: bool, refuse: Gf_Setup
 	return int(posix.WEXITSTATUS(status)) if posix.WIFEXITED(status) else -1
 }
 
+// Runs one command in a forked fixture that first closes the given standard
+// slots, so the runner's own descriptors are never touched. `filled` occupies
+// the numbers below it, which puts the launch's own pipe ends above it.
+@(private = "file")
+closed_slots_fixture :: proc(c: ^Gf_Child, argv: ^Gf_Argv, want_stdin: bool, closed: bit_set[0 ..< 3], want: string, filled := 0) -> int {
+	pid := posix.fork()
+	if pid < 0 {return -1}
+	if pid == 0 {
+		fixture_table()
+		for fd in 3 ..< filled {
+			if posix.dup2(0, posix.FD(fd)) != posix.FD(fd) {posix._exit(14)}
+		}
+		for slot in 0 ..< 3 {
+			if slot in closed {posix.close(posix.FD(slot))}
+		}
+		p: Reap_Probe
+		watch(c, &p)
+		if !gf_spawn(c, argv, want_stdin) {fixture_done(c, &p, SETUP_REFUSED)}
+		if want_stdin {
+			_ = gf_send(c, "in\n")
+		}
+		if !gf_child_finish(c) {fixture_done(c, &p, SETUP_REFUSED)}
+		fixture_done(c, &p, SETUP_EXACT if string(c.buf[:c.n]) == want else 2)
+	}
+	return fixture_exit(pid)
+}
+
+// A launch that fails at a pipe or at the spawn. `limit` of zero keeps the
+// limit. Nothing may stay open.
+@(private = "file")
+refused_fixture :: proc(c: ^Gf_Child, argv: ^Gf_Argv, limit: int, probe := Reap_Probe{}) -> int {
+	pid := posix.fork()
+	if pid < 0 {return -1}
+	if pid == 0 {
+		fixture_table()
+		if limit > 0 && !soft_limit(limit) {posix._exit(13)}
+		p := probe
+		watch(c, &p)
+		// An unexpected launch is still ours to kill.
+		if gf_spawn(c, argv, true) {fixture_done(c, &p, SETUP_EXACT)}
+		if c.live || c.in_fd != -1 || c.out_fd != -1 {fixture_done(c, &p, SETUP_LEAKED)}
+		for fd in 3 ..< 16 {
+			if posix.fcntl(posix.FD(fd), .GETFD) != -1 {fixture_done(c, &p, SETUP_LEAKED)}
+		}
+		fixture_done(c, &p, SETUP_REFUSED)
+	}
+	return fixture_exit(pid)
+}
+
+@(private = "file")
+spawn_argv :: proc(argv: ^Gf_Argv, script: string) -> bool {
+	argv^ = {}
+	return gf_argv_push(argv, "/bin/sh") && gf_argv_push(argv, "-c") && gf_argv_push(argv, script)
+}
+
 @(test)
-a_git_child_execs_only_with_its_streams_mapped :: proc(t: ^testing.T) {
+a_git_child_execs_with_its_streams_mapped :: proc(t: ^testing.T) {
 	fr.native_ignore_sigpipe()
 	c, err := new(Gf_Child)
 	if !testing.expect(t, err == nil) {return}
@@ -307,152 +506,235 @@ a_git_child_execs_only_with_its_streams_mapped :: proc(t: ^testing.T) {
 	script_buf: [posix.PATH_MAX + 128]u8
 	script := fmt.bprintf(script_buf[:], ": >'%s'; read x || x=eof; echo lost >&2 && printf 'out:%%s' \"$x\"", path)
 	argv: Gf_Argv
-	pushed := gf_argv_push(&argv, "/bin/sh") && gf_argv_push(&argv, "-c") && gf_argv_push(&argv, script)
-	if !testing.expect(t, pushed) {return}
+	if !testing.expect(t, spawn_argv(&argv, script)) {return}
 	for want_stdin in ([2]bool{false, true}) {
 		want := "out:in" if want_stdin else "out:eof"
 		closed_rows := [?]bit_set[0 ..< 3]{{}, {0}, {1}, {2}, {0, 1}, {0, 1, 2}}
 		for closed in closed_rows {
 			posix.unlink(path)
-			code := fixture(c, &argv, want_stdin, .None, closed, want)
+			code := closed_slots_fixture(c, &argv, want_stdin, closed, want)
 			testing.expectf(t, code == SETUP_EXACT, "stdin %v closed %v: %d", want_stdin, closed, code)
 			testing.expectf(t, posix.access(path, {}) == .OK, "stdin %v closed %v: no exec", want_stdin, closed)
 		}
-		for refuse in Gf_Setup {
-			if refuse == .None {continue}
-			posix.unlink(path)
-			code := fixture(c, &argv, want_stdin, refuse, {}, want)
-			testing.expectf(t, code == SETUP_REFUSED, "stdin %v refused %v: %d", want_stdin, refuse, code)
-			testing.expectf(t, posix.access(path, {}) != .OK, "stdin %v refused %v: exec ran", want_stdin, refuse)
-		}
 	}
+	// Pipe ends above 255: a copy of the input writer left in the child would
+	// keep its read from ending.
+	for want_stdin in ([2]bool{false, true}) {
+		want := "out:in" if want_stdin else "out:eof"
+		posix.unlink(path)
+		code := closed_slots_fixture(c, &argv, want_stdin, {}, want, 300)
+		testing.expectf(t, code == SETUP_EXACT, "stdin %v above 255: %d", want_stdin, code)
+	}
+	// With descriptors 0 to 2 open, a limit of 4 fails the first pipe and 6 the
+	// second. Neither execs.
+	for limit in ([2]int{4, 6}) {
+		posix.unlink(path)
+		code := refused_fixture(c, &argv, limit)
+		testing.expectf(t, code == SETUP_REFUSED, "limit %d: %d", limit, code)
+		testing.expectf(t, posix.access(path, {}) != .OK, "limit %d: exec ran", limit)
+	}
+	missing: Gf_Argv
+	testing.expect(t, gf_argv_push(&missing, "/var/empty/no-such-binary"))
+	code := refused_fixture(c, &missing, 0)
+	testing.expectf(t, code == SETUP_REFUSED, "no executable: %d", code)
 }
 
-// Where the helper's descriptors must lie in one placement row.
 @(private = "file")
-Placement :: struct {
-	want_stdin: bool,
-	first:      posix.FD, // the lowest free descriptor when gf_spawn starts
-	control:    posix.FD, // open and unrelated, above what gf_spawn closes
-	want_closed: bool, // the negative control: a wrong claim about `control`
-}
+Writer_Look :: enum {Eof, Held, Unclear}
 
-// Above what any row uses.
+// End of file, a writer that stayed silent for ms, or nothing learned.
 @(private = "file")
-PLACEMENT_LIMIT :: 1024
-@(private = "file")
-PLACEMENT_CONTROL :: posix.FD(900)
-
-@(private = "file")
-descriptor_closed :: proc(fd: posix.FD) -> bool {
-	return posix.fcntl(fd, .GETFD) == -1 && posix.errno() == .EBADF
-}
-
-// Forked child, before the exec and before the descriptors up to 255 are swept.
-@(private = "file")
-inspect_placement :: proc(ctx: rawptr, used: Gf_Mapped) -> bool {
-	p := (^Placement)(ctx)
-	next := p.first
-	// outp, then inp, then /dev/null, then the three copies, without a gap.
-	for fd, i in used.originals {
-		if !p.want_stdin && (i == 2 || i == 3) {
-			if fd != -1 {return false}
+writer_look :: proc(fd: posix.FD, ms: int) -> Writer_Look {
+	pfd := [1]posix.pollfd{{fd = fd, events = {.IN}}}
+	for _ in 0 ..< 16 {
+		ready := posix.poll(raw_data(pfd[:]), 1, libc.int(ms))
+		if ready < 0 {
+			if posix.errno() != .EINTR {return .Unclear}
 			continue
 		}
-		if fd != next || !descriptor_closed(fd) {return false}
-		next += 1
+		if ready == 0 {return .Held}
+		byte_buf: [1]u8
+		return .Eof if posix.read(fd, raw_data(byte_buf[:]), 1) == 0 else .Unclear
 	}
-	for fd in used.moved {
-		if fd != next || !descriptor_closed(fd) {return false}
-		next += 1
-	}
-	for slot in 0 ..< 3 {
-		if descriptor_closed(posix.FD(slot)) {return false}
-	}
-	return descriptor_closed(p.control) == p.want_closed
+	return .Unclear
 }
 
-// Setup failures of the fixture have their own codes, so none reads as a result.
+// The fixture holds a writer at 900 that does not close on exec and lowers its
+// limit below it. Once the child answered and a poll found it running, the
+// fixture closes its own writer: end of file then proves the child holds none.
+// `keep` is the control, where the fixture keeps its writer and the same look
+// reports it.
 @(private = "file")
-placement_fixture :: proc(c: ^Gf_Child, argv: ^Gf_Argv, p: ^Placement, want: string) -> int {
+high_writer_fixture :: proc(c: ^Gf_Child, argv: ^Gf_Argv, want_stdin, keep: bool, probe := Reap_Probe{}) -> int {
 	pid := posix.fork()
 	if pid < 0 {return -1}
 	if pid == 0 {
-		limit: posix.rlimit
-		if posix.getrlimit(.NOFILE, &limit) != .OK {posix._exit(10)}
-		if limit.rlim_cur < PLACEMENT_LIMIT {
-			limit.rlim_cur = PLACEMENT_LIMIT
-			if posix.setrlimit(.NOFILE, &limit) != .OK {posix._exit(11)}
+		fixture_table()
+		fds: [2]posix.FD
+		if posix.pipe(&fds) != .OK {posix._exit(13)}
+		if posix.dup2(fds[1], HIGH_WRITER) != HIGH_WRITER {posix._exit(14)}
+		posix.close(fds[1])
+		if !soft_limit(64) {posix._exit(15)}
+		p := probe
+		watch(c, &p)
+		if !gf_spawn(c, argv, want_stdin) {fixture_done(c, &p, SETUP_REFUSED)}
+		if !gf_expect(c, "up\n") {fixture_done(c, &p, SETUP_HANDSHAKE)}
+		if !keep {posix.close(HIGH_WRITER)}
+		look := writer_look(fds[0], 500 if keep else 5000)
+		// Only a running child is a witness. A collected pid is never signalled.
+		status: i32
+		seen := Gf_Waited.Interrupted
+		for _ in 0 ..< GF_WAIT_FAILURES {
+			seen = gf_wait_once(c, &status, true)
+			if seen != .Interrupted {break}
 		}
-		// Only this fork's table changes.
-		for fd in 3 ..< PLACEMENT_LIMIT {
-			posix.close(posix.FD(fd))
+		switch seen {
+		case .Running:
+		case .Reaped, .Gone:
+			gf_close_pipes(c)
+			fixture_done(c, &p, SETUP_COLLECTED if p.kills == 0 && p.waits == 1 else SETUP_UNCLEAN)
+		case .Interrupted, .Failed:
+			fixture_done(c, &p, SETUP_UNSURE)
 		}
-		null := posix.open("/dev/null", {.RDWR})
-		for null >= 0 && null < 3 {
-			null = posix.open("/dev/null", {.RDWR})
+		switch look {
+		case .Eof:
+			fixture_done(c, &p, SETUP_EXACT)
+		case .Held:
+			fixture_done(c, &p, SETUP_HELD)
+		case .Unclear:
+			fixture_done(c, &p, SETUP_LOOK)
 		}
-		if null != 3 {posix._exit(12)}
-		for fd := posix.FD(4); fd < p.first; fd += 1 {
-			if posix.dup2(null, fd) != fd {posix._exit(13)}
-		}
-		if posix.dup2(null, p.control) != p.control {posix._exit(14)}
-		c.inspect, c.ctx = inspect_placement, p
-		if !gf_spawn(c, argv, p.want_stdin) {posix._exit(1)}
-		if p.want_stdin {
-			_ = gf_send(c, "in\n")
-		}
-		if !gf_child_finish(c) {posix._exit(SETUP_REFUSED)}
-		posix._exit(SETUP_EXACT if string(c.buf[:c.n]) == want else 2)
 	}
-	status: i32
-	for {
-		got := posix.waitpid(pid, &status, {})
-		if got == pid {break}
-		if got < 0 && posix.errno() != .EINTR {return -1}
-	}
-	return int(posix.WEXITSTATUS(status)) if posix.WIFEXITED(status) else -1
+	return fixture_exit(pid)
 }
 
-// The originals end at 255 while the copies start at 256, then everything lies
-// above 255.
 @(test)
-a_git_child_closes_its_high_stream_copies :: proc(t: ^testing.T) {
+a_git_child_inherits_no_high_descriptor :: proc(t: ^testing.T) {
 	fr.native_ignore_sigpipe()
 	c, err := new(Gf_Child)
 	if !testing.expect(t, err == nil) {return}
 	defer free(c)
-	tmpl: [posix.PATH_MAX + 1]u8
-	root := fixture_store(t, &tmpl, "/rh-gf-high-XXXXXX")
-	witness: [posix.PATH_MAX + 8]u8
-	n := copy(witness[:], root)
-	copy(witness[n:], "/ran")
-	path := cstring(&witness[0])
-	defer {
-		posix.unlink(path)
-		posix.rmdir(cstring(&tmpl[0]))
-	}
-	script_buf: [posix.PATH_MAX + 128]u8
-	script := fmt.bprintf(script_buf[:], ": >'%s'; read x || x=eof; printf 'out:%%s' \"$x\"", path)
-	argv: Gf_Argv
-	pushed := gf_argv_push(&argv, "/bin/sh") && gf_argv_push(&argv, "-c") && gf_argv_push(&argv, script)
-	if !testing.expect(t, pushed) {return}
 	for want_stdin in ([2]bool{false, true}) {
-		want := "out:in" if want_stdin else "out:eof"
-		// Originals 251..255 or 253..255, then every number above 255.
-		firsts := [2]posix.FD{251 if want_stdin else 253, 300}
-		for first in firsts {
-			p := Placement{want_stdin = want_stdin, first = first, control = PLACEMENT_CONTROL}
-			posix.unlink(path)
-			code := placement_fixture(c, &argv, &p, want)
+		// Stays alive after the handshake in both stdin modes.
+		argv: Gf_Argv
+		script := "echo up; read x" if want_stdin else "echo up; exec /bin/sleep 30"
+		if !testing.expect(t, spawn_argv(&argv, script)) {return}
+		code := high_writer_fixture(c, &argv, want_stdin, false)
+		testing.expectf(t, code == SETUP_EXACT, "stdin %v: %d", want_stdin, code)
+		code = high_writer_fixture(c, &argv, want_stdin, true)
+		testing.expectf(t, code == SETUP_HELD, "control, stdin %v: %d", want_stdin, code)
+	}
+}
+
+// Every way a fixture can fail after its launch. Each reports its own reason,
+// and SETUP_UNCLEAN instead if a child or a pipe stayed, the reap count was not
+// one or anything was signalled after it.
+@(test)
+a_failed_git_fixture_releases_its_child_exactly_once :: proc(t: ^testing.T) {
+	fr.native_ignore_sigpipe()
+	c, err := new(Gf_Child)
+	if !testing.expect(t, err == nil) {return}
+	defer free(c)
+	STAYS :: "echo up; exec /bin/sleep 30"
+	WRONG :: "echo no; exec /bin/sleep 30"
+	Row :: struct {
+		name, script: string,
+		probe:        Reap_Probe,
+		code:         int,
+	}
+	rows := [?]Row{
+		{"collected after the handshake", "echo up", {block = true}, SETUP_COLLECTED},
+		{"taken by another waiter", "echo up", {failures = 1, failure = .ECHILD, taken = true}, SETUP_COLLECTED},
+		{"inconclusive liveness", STAYS, {failures = 1, failure = .EINVAL}, SETUP_UNSURE},
+		{"bad handshake", WRONG, {}, SETUP_HANDSHAKE},
+		{"bad handshake, a failed cleanup phase", WRONG, {failures = GF_WAIT_FAILURES, failure = .EINVAL}, SETUP_HANDSHAKE},
+	}
+	for row in rows {
+		argv: Gf_Argv
+		if !testing.expect(t, spawn_argv(&argv, row.script)) {return}
+		code := high_writer_fixture(c, &argv, false, false, row.probe)
+		testing.expectf(t, code == row.code, "%s: %d", row.name, code)
+	}
+	argv: Gf_Argv
+	if !testing.expect(t, spawn_argv(&argv, "exec /bin/sleep 30")) {return}
+	probes := [2]Reap_Probe{{}, {failures = GF_WAIT_FAILURES, failure = .EINVAL}}
+	for probe in probes {
+		code := refused_fixture(c, &argv, 0, probe)
+		testing.expectf(t, code == SETUP_EXACT, "unexpected launch: %d", code)
+	}
+}
+
+// With descriptors 0 to 2 open and `first` the lowest free one, the launch's two
+// pipes take first to first+3. `leak` keeps a second writer of the input pipe
+// in the fixture.
+@(private = "file")
+placement_fixture :: proc(c: ^Gf_Child, argv: ^Gf_Argv, first: int, want_stdin, leak: bool, want: string) -> int {
+	pid := posix.fork()
+	if pid < 0 {return -1}
+	if pid == 0 {
+		fixture_table()
+		for fd in 3 ..< first {
+			if posix.dup2(0, posix.FD(fd)) != posix.FD(fd) {posix._exit(14)}
+		}
+		p: Reap_Probe
+		watch(c, &p)
+		if !gf_spawn(c, argv, want_stdin) {fixture_done(c, &p, SETUP_REFUSED)}
+		// The parent ends show that the placement is the intended one.
+		if int(c.out_fd) != first + 2 || (want_stdin && int(c.in_fd) != first + 1) {fixture_done(c, &p, 15)}
+		if leak {
+			if posix.dup(posix.FD(c.in_fd)) < 0 {fixture_done(c, &p, 16)}
+			c.budget_ms = 2000
+		}
+		if want_stdin {
+			_ = gf_send(c, "in\n")
+		}
+		if !gf_child_finish(c) {fixture_done(c, &p, SETUP_UNFINISHED)}
+		out := string(c.buf[:c.n])
+		if strings.contains(out, "held:") {fixture_done(c, &p, SETUP_HELD)}
+		fixture_done(c, &p, SETUP_EXACT if out == want else 2)
+	}
+	return fixture_exit(pid)
+}
+
+// Lists which of the four launch numbers the executed child holds, then reads
+// its line and one more, which only end of file ends. bash, for redirections of
+// numbers above 9 in the control.
+@(private = "file")
+placement_argv :: proc(argv: ^Gf_Argv, buf: []u8, first: int, extra: bool) -> bool {
+	opened_buf: [32]u8
+	opened := fmt.bprintf(opened_buf[:], "exec %d</dev/null; ", first + 3) if extra else ""
+	script := fmt.bprintf(
+		buf,
+		"%sp=''; for fd in %d %d %d %d; do [ -e /dev/fd/$fd ] && p=\"$p held:$fd\"; done; read x || x=eof; read y && x=more; printf 'out:%%s%%s' \"$x\" \"$p\"",
+		opened, first, first + 1, first + 2, first + 3,
+	)
+	argv^ = {}
+	return gf_argv_push(argv, "/bin/bash") && gf_argv_push(argv, "-c") && gf_argv_push(argv, script)
+}
+
+// Both launch pipes across 255 and 256, then wholly above 255.
+@(test)
+a_git_child_holds_no_surplus_stream_end :: proc(t: ^testing.T) {
+	fr.native_ignore_sigpipe()
+	c, err := new(Gf_Child)
+	if !testing.expect(t, err == nil) {return}
+	defer free(c)
+	for first in ([2]int{254, 300}) {
+		for want_stdin in ([2]bool{false, true}) {
+			want := "out:in" if want_stdin else "out:eof"
+			buf: [512]u8
+			argv: Gf_Argv
+			if !testing.expect(t, placement_argv(&argv, buf[:], first, false)) {return}
+			code := placement_fixture(c, &argv, first, want_stdin, false, want)
 			testing.expectf(t, code == SETUP_EXACT, "stdin %v from %d: %d", want_stdin, first, code)
-			testing.expectf(t, posix.access(path, {}) == .OK, "stdin %v from %d: no exec", want_stdin, first)
-			// The same look reports an open descriptor, so it can fail.
-			p.want_closed = true
-			posix.unlink(path)
-			code = placement_fixture(c, &argv, &p, want)
-			testing.expectf(t, code == SETUP_REFUSED, "control, stdin %v from %d: %d", want_stdin, first, code)
-			testing.expectf(t, posix.access(path, {}) != .OK, "control, stdin %v from %d: exec ran", want_stdin, first)
+			if want_stdin {
+				code = placement_fixture(c, &argv, first, true, true, want)
+				testing.expectf(t, code == SETUP_UNFINISHED, "leaked writer from %d: %d", first, code)
+			}
+			// The same probe reports a descriptor that is open.
+			if !testing.expect(t, placement_argv(&argv, buf[:], first, true)) {return}
+			code = placement_fixture(c, &argv, first, want_stdin, false, want)
+			testing.expectf(t, code == SETUP_HELD, "extra, stdin %v from %d: %d", want_stdin, first, code)
 		}
 	}
 }

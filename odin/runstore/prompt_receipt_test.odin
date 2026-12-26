@@ -836,3 +836,44 @@ prompt_committed_read_settles_both_descriptors :: proc(t: ^testing.T) {
 	_, _, _, damaged := committed_prompt_through(i32(f.root), f.header, f.plan, f.anchor, nil, nil, nil, nil, f.a, f.b, release_fixture, &release)
 	testing.expect_value(t, damaged.reason, Reason.Corrupt)
 }
+
+// reopen_prompt retires the cursor before it judges its arguments, so a refusal
+// leaves nothing in the storage it was handed. A wrong token retires nothing.
+@(test)
+prompt_reopen_refusal_wipes_retired_workspaces :: proc(t: ^testing.T) {
+	Case :: enum {No_Plan, Foreign_Identity, Alias, No_First, No_Second}
+	for which in Case {
+		f: Prompt_Fix
+		defer pf_close(&f)
+		if !pf_appended(t, &f) {return}
+		// f.out is the live head; f.a holds a copy of it.
+		f.a^ = f.out^
+		head, _, summary, stamp, status := reopen_prompt(&f.owner, f.token + 1, f.header, f.binding, f.anchor, nil, nil, nil, nil, f.out, f.a)
+		testing.expectf(t, status.reason == .Ownership_Lost && head == nil, "%v wrong token: %v", which, status.reason)
+		testing.expectf(t, f.out.revision == 2 && f.a.revision == 2 && f.owner.workspace == f.out && !f.owner.poisoned, "%v wrong token wiped", which)
+
+		binding := f.binding
+		a, b := f.out, f.a
+		switch which {
+		case .No_Plan: binding.plan = nil
+		case .Foreign_Identity: binding.identity.run_id += 1
+		case .Alias: b = a
+		case .No_First: a, b = nil, f.out
+		case .No_Second: b = nil
+		}
+		chain: Prompt_Chain
+		head, chain, summary, stamp, status = reopen_prompt(&f.owner, f.token, f.header, binding, f.anchor, nil, nil, nil, nil, a, b)
+		testing.expectf(t, status.reason == .Invalid && head == nil && chain == (Prompt_Chain{}) && summary == (Summary{}) && stamp == (Stamp{}), "%v: %v", which, status.reason)
+		testing.expectf(t, f.owner.workspace == nil, "%v kept the cursor", which)
+		for supplied in ([2]^rs.Workspace{a, b}) {
+			if supplied == nil {continue}
+			testing.expectf(t, supplied.revision == 0 && supplied.header == (rs.Header{}), "%v kept a head", which)
+		}
+	}
+
+	f: Prompt_Fix
+	defer pf_close(&f)
+	if !pf_appended(t, &f) {return}
+	head, _, summary, _, status := reopen_prompt(&f.owner, f.token, f.header, f.binding, f.anchor, nil, nil, nil, nil, f.a, f.b)
+	testing.expect(t, status.reason == .None && head != nil && summary.revision == 2 && f.owner.recovery_required)
+}

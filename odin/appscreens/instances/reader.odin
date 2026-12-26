@@ -107,6 +107,22 @@ error_text :: proc(why: instances.Error) -> string {
 	return "The instances cannot be read."
 }
 
+@(private = "file")
+CHANGED_WHILE_READ :: "The instances changed while they were read."
+
+// What a row shows of one instance, from a listing or from Show.
+@(private = "file")
+row_of :: proc(item: ^instances.Instance) -> Row {
+	return {
+		scope = item.scope,
+		identity = item.identity,
+		name = item.display_name,
+		workflow = item.binding.workflow,
+		workflow_scope = item.workflow_scope,
+		revision = item.revision,
+	}
+}
+
 // Appends the items of one scope to next. The caller releases result.
 @(private)
 append_rows :: proc(r: ^Reader, result: ^instances.Result, problem: ^appmodel.Problem) -> bool {
@@ -125,14 +141,7 @@ append_rows :: proc(r: ^Reader, result: ^instances.Result, problem: ^appmodel.Pr
 	}
 	for &item in result.items {
 		// Reserved above, so this cannot fail.
-		append(&r.next, Row{
-			scope = item.scope,
-			identity = item.identity,
-			name = item.display_name,
-			workflow = item.binding.workflow,
-			workflow_scope = item.workflow_scope,
-			revision = item.revision,
-		})
+		append(&r.next, row_of(&item))
 	}
 	return true
 }
@@ -205,12 +214,14 @@ find_wanted :: proc(r: ^Reader, rows: []Row, kept: bool) -> int {
 	return -1
 }
 
-// The details of the wanted instance. Empty when nothing is wanted, the instance
-// is not listed or it is gone.
+// The details of the wanted instance, whose listed row is row. Empty when nothing
+// is wanted, the instance is not listed (row nil) or it is gone. Show must give
+// the instance of that row and of profile: another revision of it, or another
+// profile's instance, is not published beside it.
 @(private)
-read_detail :: proc(r: ^Reader, listed: bool, profile: ^instances.Text, root: instances.Root_Pin, out: ^Detail, problem: ^appmodel.Problem) -> bool {
+read_detail :: proc(r: ^Reader, row: ^Row, profile: ^instances.Text, root: instances.Root_Pin, out: ^Detail, problem: ^appmodel.Problem) -> bool {
 	out^ = {}
-	if !listed {return true}
+	if row == nil {return true}
 	want := r.want
 	who := Who{
 		profile  = instances.text_string(profile),
@@ -223,6 +234,10 @@ read_detail :: proc(r: ^Reader, listed: bool, profile: ^instances.Text, root: in
 	if result.error == .Not_Found {return true}
 	if result.error != .None || len(result.items) != 1 {
 		appmodel.problem_set(problem, error_text(result.error))
+		return false
+	}
+	if result.items[0].profile != profile^ || row_of(&result.items[0]) != row^ {
+		appmodel.problem_set(problem, CHANGED_WHILE_READ)
 		return false
 	}
 	environment_names(&out.environment, &result.items[0].env)
@@ -309,14 +324,14 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 	changed := stale && (!r.published || profile != r.profile || root != r.root || !slice.equal(rows, r.rows[:]))
 	wanted := find_wanted(r, rows, !changed)
 	detail: Detail
-	if !read_detail(r, wanted >= 0, &profile, root, &detail, problem) {return .Failed}
+	if !read_detail(r, &rows[wanted] if wanted >= 0 else nil, &profile, root, &detail, problem) {return .Failed}
 	// Rows and detail are of one image of one folder: nothing is kept when either
 	// moved while the store was read. r.valid stays false, so the next poll reads again.
 	if stale || wanted >= 0 {
 		after, moved, moved_root := r.store.place(r.store.user, r.home, problem)
 		if after == .Refused {return .Failed}
 		if after != place || moved != image || moved_root != root {
-			appmodel.problem_set(problem, "The instances changed while they were read.")
+			appmodel.problem_set(problem, CHANGED_WHILE_READ)
 			return .Failed
 		}
 	}

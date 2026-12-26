@@ -571,9 +571,64 @@ def check_runner():
     check(sorted(ran) == list(range(5)), f"jobs after a failure: {ran}")
 
 
+def finish(proc, what, report=check):
+    """Waits for a child that must end by itself and returns its stderr. A child
+    still running after TIMEOUT is a failure: it is killed and reaped, its
+    stream is closed and None is returned, whatever it wrote or exited with."""
+    try:
+        return proc.communicate(timeout=TIMEOUT)[1]
+    except subprocess.TimeoutExpired:
+        report(False, f"{what}: still running after {TIMEOUT} s")
+        return None
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            try:
+                proc.communicate(timeout=TIMEOUT)
+            except subprocess.TimeoutExpired:
+                proc.stderr.close()
+                # Raises if the child cannot be reaped, which fails the run.
+                proc.wait(timeout=TIMEOUT)
+
+
+def check_finish():
+    """Control: the limits given to a child's waits, and a timeout that stays a
+    failure although the killed child then shows exit 1 and the expected bytes."""
+
+    class Child:
+        def __init__(self, expiries):
+            self.expiries, self.calls, self.returncode = expiries, [], None
+            self.stderr = SimpleNamespace(close=lambda: self.calls.append("close"))
+
+        def communicate(self, timeout=None):
+            self.calls.append(("communicate", timeout))
+            if self.expiries:
+                self.expiries -= 1
+                raise subprocess.TimeoutExpired("child", timeout)
+            self.returncode = 1
+            return None, b"expected"
+
+        def kill(self):
+            self.calls.append("kill")
+
+        def wait(self, timeout=None):
+            self.calls.append(("wait", timeout))
+            self.returncode = 1
+
+    first = ("communicate", 1800)
+    for expiries, err, calls in ((0, b"expected", [first]),
+                                 (1, None, [first, "kill", first]),
+                                 (2, None, [first, "kill", first, "close", ("wait", 1800)])):
+        child, reports = Child(expiries), []
+        got = finish(child, "control", lambda cond, what: reports.append(cond))
+        check(got == err and child.calls == calls and reports == ([False] if expiries else []),
+              f"finish after {expiries} timeouts: {got!r} {child.calls} {reports}")
+
+
 def stall_jobs():
-    """Silent password pipes and a full stdout end in a bounded failure (30 s
-    each). Returns the area and its six independent jobs; each closes its own
+    """Silent password pipes and a full stdout, non-blocking and blocking, end
+    in a bounded failure (30 s each) and leave the caller's flags as they were.
+    Returns the area and its eight independent jobs; each closes its own
     pipe."""
     area = Area("stall")
     a = area.put("a.pdf", oracle.document(A))
@@ -597,7 +652,7 @@ def stall_jobs():
             os.close(reader)
             os.close(writer)
 
-    def stalled(argv, diagnostic):
+    def stalled(blocking, argv, diagnostic):
         reader, writer = os.pipe()
         try:
             os.set_blocking(writer, False)
@@ -611,26 +666,38 @@ def stall_jobs():
                         os.write(writer, b"x" * size)
                 except BlockingIOError:
                     pass
-            proc = subprocess.run([NOKO, *argv], stdout=writer, stderr=subprocess.PIPE, timeout=TIMEOUT)
-            check(proc.returncode == 1, f"full stdout {argv[:2]}: exit {proc.returncode} {proc.stderr!r}")
-            check(proc.stderr == diagnostic, f"full stdout {argv[:2]}: {proc.stderr!r}")
+            what = f"full stdout blocking={blocking} {argv[:2]}"
+            os.set_blocking(writer, blocking)
+            if os.get_blocking(writer) != blocking:
+                check(False, f"{what}: the mode was not set")
+                return
+            # The reader stays open and idle until the command has ended.
+            proc = subprocess.Popen([NOKO, *argv], stdout=writer, stderr=subprocess.PIPE)
+            err = finish(proc, what)
+            if err is None:
+                return
+            check(proc.returncode == 1, f"{what}: exit {proc.returncode} {err!r}")
+            check(err == diagnostic, f"{what}: {err!r}")
+            check(os.get_blocking(writer) == blocking, f"{what}: the caller's flags changed")
         finally:
             os.close(reader)
             os.close(writer)
 
     jobs = [partial(silent, blocking, prefix) for blocking in (True, False) for prefix in (b"", secret)]
     # `workflow --help` is answered by flowgraph, which takes the injected writer.
-    jobs += [partial(stalled, ["pdf", "info", str(a)], b"noko: error: writing the result failed\n"),
-             partial(stalled, ["workflow", "--help"], b"noko: workflow: write_failed\n")]
+    for blocking in (True, False):
+        jobs += [partial(stalled, blocking, ["pdf", "info", str(a)], b"noko: error: writing the result failed\n"),
+                 partial(stalled, blocking, ["workflow", "--help"], b"noko: workflow: write_failed\n")]
     return area, jobs
 
 
 try:
     check_runner()
+    check_finish()
     check_native_reader()
     stall_area, stalls = stall_jobs()
     ended, peak = run_bounded([pages_section, metadata_section, encryption_section, refusal_section, *stalls])
-    check(ended == 10 and peak <= 2, f"{ended} jobs ended with a peak of {peak}")
+    check(ended == 12 and peak <= 2, f"{ended} jobs ended with a peak of {peak}")
     check(stall_area.names() == [], f"a failed password read left {stall_area.names()}")
     stall_area.inputs_unchanged()
 finally:

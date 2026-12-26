@@ -28,8 +28,9 @@ from held import held_run, launches, strict_object, strict_value  # noqa: E402
 MISMATCH_EXIT = 3
 BIGINT = re.compile(r"-?(0|[1-9][0-9]*)")
 MISMATCH_LINE = re.compile(rb"mismatch step=(\d+) field=(\w+) trace=(.+)\n")
-# The offline agent echoes this name. It is test data, never a product default.
-FIXTURE_MODEL = "claude-sonnet-5-6"
+# The offline agent echoes this name. It names no real model and differs from
+# what the fake says without a selection.
+FIXTURE_MODEL = "noko-echo-model"
 APP = ".noko/nokoapp"
 
 MODELS = {
@@ -414,16 +415,10 @@ def require_cancelled_run(returncode, newest, number):
     equal(newest, row(number, "ask", "cancelled"), "the held run after the cancel")
 
 
-def runs(driver, noko, directory):
-    box = Box(directory, "runs")
-    for document in (AGENT, DAILY):
-        path = box.base / (document["id"] + ".json")
-        path.write_text(json.dumps(document, separators=(",", ":")))
-        path.chmod(0o600)
-        box.run(noko, "workflow", "register", path.name)
-    box.run(noko, "run", "daily")
-
-    # The offline agent and its launch grant, as in tests/run_defaults/cli_check.py.
+def offline_agent(box):
+    """The offline agent of tests/direct_run, the route that selects
+    FIXTURE_MODEL, and the launch grant, as in tests/run_defaults/cli_check.py.
+    The app folder of the box's home must exist."""
     for name in ("record", "work", "agent-home"):
         private(box.base / name)
     claude = box.base / "claude"
@@ -434,9 +429,31 @@ def runs(driver, noko, directory):
     models = box.home / APP / "models.conf"
     models.write_text(f"format=noko-models-1\nrevision=1\nroute=claude-code\nuser={FIXTURE_MODEL}\n")
     models.chmod(0o600)
+    return ["--authorize-launch", "--claude", str(claude), "--workdir", str(box.base / "work"),
+            "--home", str(box.base / "agent-home")]
+
+
+def require_selected(ledger):
+    """Every launch the fake recorded was asked for FIXTURE_MODEL, once."""
+    lines = launches(ledger)
+    require(len(lines) > 0, "the fake was never launched")
+    for line in lines:
+        argv = strict_object(line)["argv"]
+        require(argv.count("--model") == 1 and argv[argv.index("--model") + 1:][:1] == [FIXTURE_MODEL],
+                "a launch did not select the fixture model")
+
+
+def runs(driver, noko, directory):
+    box = Box(directory, "runs")
+    for document in (AGENT, DAILY):
+        path = box.base / (document["id"] + ".json")
+        path.write_text(json.dumps(document, separators=(",", ":")))
+        path.chmod(0o600)
+        box.run(noko, "workflow", "register", path.name)
+    box.run(noko, "run", "daily")
+
+    grant = offline_agent(box)
     (box.base / "record" / "mode").write_text("hold")
-    grant = ["--authorize-launch", "--claude", str(claude), "--workdir", str(box.base / "work"),
-             "--home", str(box.base / "agent-home")]
     ledger = box.base / "record" / "ledger"
     earlier = len(launches(ledger))
 
@@ -456,6 +473,7 @@ def runs(driver, noko, directory):
             # The screen cancels the held run, which ends the noko that holds it.
             got = box.driver(driver, "runs")
 
+    require_selected(ledger)
     require_cancelled_run(held.returncode, listing(box, noko)[0], 2)
     equal(len(got), 5, f"driver lines {got}")
     ended = {"run": 1, "workflow": "daily", "state": "completed"}

@@ -785,14 +785,15 @@ specialist_preflight_skips_only_a_refused_job :: proc(t: ^testing.T) {
 Execute_Run :: struct {
 	runs:   int,
 	task:   string,
+	end:    Spec_End,
 	reason: string,
 }
 
 @(private = "file")
-execute_run :: proc(ctx: rawptr) -> (task_id, reason: string) {
+execute_run :: proc(ctx: rawptr) -> (task_id: string, end: Spec_End, reason: string) {
 	run := (^Execute_Run)(ctx)
 	run.runs += 1
-	return run.task, run.reason
+	return run.task, run.end, run.reason
 }
 
 @(private = "file")
@@ -810,30 +811,46 @@ execute_reply_is_written_whole_or_not_at_all :: proc(t: ^testing.T) {
 	record: Reply_Record
 	context.user_ptr = &record
 
-	healthy := Execute_Run{task = "t\n1"}
+	healthy := Execute_Run{task = "t\n1", end = .Completed}
 	testing.expect_value(t, spec_execute_once(`d"1`, `/w\x`, &healthy, execute_run, context.allocator, record_reply), 0)
 	testing.expect_value(t, healthy.runs, 1)
 	testing.expect_value(t, record.writes, 1)
 	testing.expect_value(t, string(record.text[:record.size]), `{"dispatchId":"d\"1","state":"completed","taskId":"t\n1","workingDir":"/w\\x"}` + "\n")
 
 	// A sink that fails keeps its status and the work is not repeated.
-	sunk := Execute_Run{task = "t"}
+	sunk := Execute_Run{task = "t", end = .Completed}
 	record = {}
 	testing.expect_value(t, spec_execute_once("d", "/w", &sunk, execute_run, context.allocator, refusing_sink), 3)
 	testing.expect_value(t, sunk.runs, 1)
 	testing.expect_value(t, record.writes, 1)
 
 	// A failed run writes nothing.
-	failed := Execute_Run{reason = "specialist workflow did not complete: fault"}
+	failed := Execute_Run{end = .Failed, reason = "specialist workflow did not complete: fault"}
 	record = {}
 	testing.expect_value(t, spec_execute_once("d", "/w", &failed, execute_run, context.allocator, record_reply), 1)
 	testing.expect_value(t, record.writes, 0)
+
+	// An end that is not Completed writes nothing, also when it has no text, and
+	// a Completed end that carries a reason is not success either.
+	for row in ([5]Execute_Run {
+		{task = "t", end = .Failed},
+		{task = "t", end = .Broken},
+		{task = "t", end = .Refused},
+		{task = "t", end = .Cancelled},
+		{task = "t", end = .Completed, reason = "settle failed"},
+	}) {
+		run := row
+		record = {}
+		testing.expect(t, spec_execute_once("d", "/w", &run, execute_run, context.allocator, record_reply) != 0)
+		testing.expect_value(t, record.writes, 0)
+		testing.expect_value(t, run.runs, 1)
+	}
 
 	// The first allocation, then every later growth.
 	faults := 0
 	for at := 0; ; at += 1 {
 		fault := Once_Fault{backing = context.allocator, at = at}
-		run := Execute_Run{task = LONG_FIELD}
+		run := Execute_Run{task = LONG_FIELD, end = .Completed}
 		record = {}
 		code := spec_execute_once(LONG_FIELD, LONG_FIELD, &run, execute_run, once_fault(&fault), record_reply)
 		if fault.hits == 0 {break}
@@ -851,7 +868,7 @@ execute_reply_is_written_whole_or_not_at_all :: proc(t: ^testing.T) {
 	dropped := 0
 	for skip := 0; ; skip += 1 {
 		fault := Growth_Fault{backing = virtual.arena_allocator(&arena), skip = skip}
-		run := Execute_Run{task = LONG_FIELD}
+		run := Execute_Run{task = LONG_FIELD, end = .Completed}
 		record = {}
 		code := spec_execute_once(LONG_FIELD, LONG_FIELD, &run, execute_run, {growth_fault_proc, &fault}, record_reply)
 		if fault.hits == 0 {break}

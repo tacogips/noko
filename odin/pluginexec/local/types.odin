@@ -26,6 +26,39 @@ Install_Point :: enum u8 {
 	Before_Capture, // an owned object was recognized and is about to be moved for removal
 	After_Capture, // it was moved into its holder and is not yet checked or removed
 	Published, // an automatic install is complete and its locks are released
+	Serial_Opened, // the serial stage exists and nothing is written to it
+	Serial_Published, // the index may name the plugin and the serial is not yet recorded
+	Serial_Cleanup, // an abandoned serial stage was recognized and is about to be captured
+}
+
+// How a test breaks the lookup of the locked root. Zero breaks nothing.
+Lookup_Fault :: struct {
+	names: runtime.Allocator, // the C name of the root, then the index path
+	io:    bool, // the root lookup fails with EIO
+}
+
+// What reading a tree allocates from, and how a test breaks it. Zero reads with
+// context.allocator and breaks nothing.
+Walk :: struct {
+	names, files: runtime.Allocator, // listings and paths; the collected files
+	eio_at:       int, // this directory read, counted from one, fails with EIO
+	reads:        int, // directory reads counted while eio_at is set
+	close_fails:  bool,
+}
+
+// The step of staging the catalog serial that a test makes fail.
+Create_Fault :: enum u8 {
+	None,
+	Create,
+	Write, // after part of the bytes
+	Sync,
+	Close,
+}
+
+// Stands in for the removal of install debris. It removes nothing itself.
+Removal :: struct {
+	data:   rawptr, // lifetime: owned by the test frame, which outlives the operation
+	remove: proc(data: rawptr, path: string) -> bool,
 }
 
 // Injected failures and observed effects of one test operation.
@@ -34,6 +67,13 @@ Faults :: struct {
 	stage_write, tree_sync:       bool, // fail that step of the tree publication
 	disposal:                     bool, // a captured object cannot be removed
 	serial_rename, serial_sync:   bool, // fail that step of the serial watermark
+	serial_stage:                 Create_Fault, // fail that step of staging it
+	locked_root:                  Lookup_Fault,
+	walk:                         Walk, // the reading of a source tree
+	// When set, the names an install removes and publishes are prepared here.
+	paths:                        runtime.Allocator,
+	removal:                      Removal,
+	catalog_names:                runtime.Allocator, // the listed release names
 	// When set, what an install prepares before it changes anything comes from here.
 	scratch:                      runtime.Allocator,
 	acquired, released:           int, // manifest and release arenas of one operation

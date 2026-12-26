@@ -1000,6 +1000,7 @@ arrow :: proc(r: ^Rig, code: u16) {
 // by hand; the rows are 44 high below a header of 64.
 @(test)
 index_follows_rows :: proc(t: ^testing.T) {
+	arrow_at_an_end_redraws(t)
 	f: Fake
 	defer fake_done(&f)
 	r: Rig
@@ -1100,5 +1101,40 @@ work_follows_view :: proc(t: ^testing.T) {
 		if !testing.expect(t, small_ok && large_ok) {return}
 		testing.expect_value(t, large, small)
 		testing.expect_value(t, large, [SAMPLES]int{17, 17, 17, 17, 17})
+	}
+}
+
+// An arrow at an end of the list brings its row back into view without moving
+// the selection, so it has to redraw. 100 rows of 44 in a list 720 high: the
+// offset of the last row is 4400 - 720 = 3680.
+@(private = "file")
+arrow_at_an_end_redraws :: proc(t: ^testing.T) {
+	f: Fake
+	defer fake_done(&f)
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	numbers: [100]u64
+	for &n, i in numbers {n = u64(100 - i)}
+	if !testing.expect(t, publish_rows(&r, .Running, numbers[:])) {return}
+	draw(t, &r)
+	s := state_of(&r)
+	for last in ([2]bool{false, true}) {
+		code: u16 = window.KEY_DOWN if last else window.KEY_UP
+		near := i64(3680 * 64) if last else 0
+		far := i64(0) if last else i64(3680 * 64)
+		for _ in 0 ..< len(numbers) {arrow(&r, code)}
+		appshell.shell_scroll(r.sh, {x = 600, y = 300, dy = 100000 if last else -100000, precise = true})
+		draw(t, &r)
+		testing.expect(t, !r.sh.dirty)
+		testing.expect_value(t, s.list.offset, far)
+		selected := s.selected
+		arrow(&r, code)
+		testing.expect(t, r.sh.dirty)
+		testing.expect_value(t, s.selected, selected)
+		testing.expect_value(t, s.list.offset, near)
+		draw(t, &r)
+		arrow(&r, code)
+		testing.expect(t, !r.sh.dirty)
 	}
 }

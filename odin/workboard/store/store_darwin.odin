@@ -74,6 +74,9 @@ Store :: struct {
 	cut:          int,
 	needs_reload: bool,
 	steps:        int,
+	// The last load was refused because a writer published a newer image over
+	// the one being read.
+	replaced:     bool,
 	// Test control: the confirming read after an external reference
 	// publication fails.
 	readback_fault: bool,
@@ -221,10 +224,25 @@ fullsync :: proc(fd: i32) -> wb.Reason {
 	}
 }
 
+// A private image of this store that may already be unlinked.
+@(private)
+private_image :: proc(m: Meta, device: u64) -> bool {
+	return m.mode == 0o100600 && m.links <= 1 && m.uid == u32(posix.geteuid()) && m.device == device && m.inode != 0
+}
+
+// A writer publishes by renaming a new image over the name: the name no longer
+// holds the image seen here, and what it holds now is a private image too.
+@(private)
+superseded :: proc(s: ^Store, seen: Meta) -> bool {
+	named, found, ok := named_meta(s.dir, IMAGE_NAME)
+	return ok && found && named.inode != seen.inode && file_ok(named, s.device)
+}
+
 // Load the current complete image. A missing file is the empty version zero
 // store and nothing is created.
 @(private)
 load :: proc(s: ^Store, allocator: mem.Allocator) -> (state: wb.State, why: wb.Reason) {
+	s.replaced = false
 	before, found, ok := named_meta(s.dir, IMAGE_NAME)
 	if !ok {return {}, .IO}
 	if !found {
@@ -242,6 +260,8 @@ load :: proc(s: ^Store, allocator: mem.Allocator) -> (state: wb.State, why: wb.R
 	defer posix.close(posix.FD(fd))
 	opened, mok := fd_meta(fd)
 	if !mok || !file_ok(opened, s.device) || opened.inode != before.inode || opened.size != before.size || !acl_private(fd) {
+		s.replaced = mok && private_image(opened, s.device) && (opened.inode != before.inode || opened.links == 0) &&
+			acl_private(fd) && superseded(s, before)
 		return {}, .Unsafe_Path
 	}
 	buf, err := make([]u8, int(before.size), allocator)
@@ -257,6 +277,7 @@ load :: proc(s: ^Store, allocator: mem.Allocator) -> (state: wb.State, why: wb.R
 	after, aok := fd_meta(fd)
 	named, nfound, nok := named_meta(s.dir, IMAGE_NAME)
 	if !aok || !nok || !nfound || after.size != before.size || named.inode != opened.inode || named.device != opened.device || !file_ok(named, s.device) {
+		s.replaced = aok && private_image(after, s.device) && after.size == before.size && superseded(s, opened)
 		return {}, .Unsafe_Path
 	}
 	state, why = decode_image(buf, allocator, true)
@@ -315,6 +336,14 @@ snapshot :: proc(s: ^Store, allocator := context.allocator) -> (state: wb.State,
 	when READ_BARRIER {s.barrier.live = false}
 	if why == .None {s.needs_reload = false}
 	return
+}
+
+// snapshot for a caller that can read everything again. replaced reports a
+// refusal whose only cause is a newer image published over the one being read;
+// every other refusal keeps replaced false. why is as from snapshot.
+snapshot_or_replaced :: proc(s: ^Store, allocator := context.allocator) -> (state: wb.State, replaced: bool, why: wb.Reason) {
+	state, why = snapshot(s, allocator)
+	return state, why != .None && s.replaced, why
 }
 
 Lookup_Query :: struct {
