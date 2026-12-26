@@ -54,7 +54,17 @@ def riela(workflow, cwd, log, attempts=3):
     """Run a workflow, and resume its session after a failure of the infrastructure."""
     session = load(log.with_suffix(".session.json"), {}).get("id")
     for attempt in range(attempts):
+        cancelled = None
         if session:
+            listing = subprocess.run(["riela", "session", "list", "--scope", "project", "--output", "json"],
+                                     cwd=cwd, capture_output=True, text=True, check=True)
+            cancelled = next((row["currentStepId"] for row in json.loads(listing.stdout)
+                              if row["sessionId"] == session and row["status"] == "cancelled"), None)
+        if cancelled:
+            command = ["riela", "session", "rerun", session, cancelled,
+                       "--scope", "project", "--output", "jsonl"]
+            session = None
+        elif session:
             command = ["riela", "session", "resume", session, "--retry-failed-step", "--output", "jsonl"]
         else:
             command = ["riela", "workflow", "run", workflow, "--scope", "project", "--max-steps", "80",
@@ -98,7 +108,8 @@ def copy_checkout(name):
         shutil.rmtree(target)
     COPIES.mkdir(parents=True, exist_ok=True)
     with LOCK:
-        subprocess.run(["cp", "-cR", str(ROOT), str(target)], check=True)
+        flags = "-cR" if ROOT.stat().st_dev == COPIES.stat().st_dev else "-R"
+        subprocess.run(["cp", flags, str(ROOT), str(target)], check=True)
     detach_build_links(target)
     shutil.rmtree(target / ".riela/sessions", ignore_errors=True)
     git("checkout", "-q", "-B", f"slice/{name}", cwd=target)
