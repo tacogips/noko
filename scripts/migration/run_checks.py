@@ -27,7 +27,8 @@ import pool  # noqa: E402
 SLOTS = 4
 # At most four at once is the rule of the handover. Two is the default of the pool.
 pool.MAX_WORKERS = SLOTS
-SHARED = ("noko:raven", "verify:packages", "build:noko-check")
+PACKAGES = "verify:packages"
+SHARED = ("noko:raven", PACKAGES, "build:noko-check")
 CHECKS = ("verify:", "test:")
 
 
@@ -51,20 +52,49 @@ def complete(table):
     return sorted(n for n in table if is_check(n) and n not in ("test:itf", "test:quint"))
 
 
-def closure(table, names):
+def closure(table, names, *, build_first=False):
     """The checks plus every task they need, split into builds and checks."""
     builds, checks = [], []
+    visiting, visited = set(), set()
 
     def visit(name):
-        if name in builds or name in checks:
+        if name in visited:
             return
+        if name in visiting:
+            raise ValueError(f"dependency cycle through {name}")
+        if name not in table:
+            raise ValueError(f"unknown dependency {name}")
+        visiting.add(name)
         for need in needs(table, name):
+            if build_first and not is_check(name) and is_check(need):
+                raise ValueError(f"build {name} depends on check {need}")
             visit(need)
+        visiting.remove(name)
+        visited.add(name)
         (checks if is_check(name) else builds).append(name)
 
     for name in names:
         visit(name)
     return builds, checks
+
+
+def result_keys(builds, checks):
+    return set(checks) | ({PACKAGES} if PACKAGES in builds else set())
+
+
+def round_graph(table, planned, history):
+    """Return current obligations, surviving history and expected result keys."""
+    missing = set(planned) - table.keys()
+    known = sorted((set(planned) | (set(history) - {"shared builds"})) & table.keys())
+    partial = result_keys(*closure(table, known, build_first=True))
+    full = result_keys(*closure(table, [*known, *complete(table)], build_first=True))
+    return {"known": known, "missing": sorted(missing), "partial": sorted(partial | missing),
+            "full": sorted(full)}
+
+
+def passed(row):
+    return (isinstance(row, dict) and row.get("outcome") == "passed"
+            and type(row.get("exit")) is int and row["exit"] == 0)
 
 
 def git(*args):
@@ -107,28 +137,140 @@ def take_slot(control):
                         return handle
                     except BlockingIOError:
                         handle.close()
+                    except BaseException:
+                        handle.close()
+                        raise
             control.stopping.wait(0.2)
     raise pool.Stopped()
 
 
+def take_checkout_lock(control, raven):
+    handle = (raven / "check-runner.lock").open("a")
+    try:
+        while not control.stopping.is_set():
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return handle
+            except BlockingIOError:
+                control.stopping.wait(0.2)
+        raise pool.Stopped()
+    except BaseException:
+        handle.close()
+        raise
+
+
+def not_run(log=""):
+    return {"outcome": "not run", "log": str(log), "seconds": 0}
+
+
+def return_status(control):
+    return 128 + control.received[0] if control.received else 1
+
+
 def main():
+    started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("names", nargs="*", metavar="task")
-    parser.add_argument("--all", action="store_true", help="every check of mise.toml")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--all", action="store_true", help="every check of mise.toml")
+    selection.add_argument("--integration", metavar="HEAD", help="run known checks before the rest of the suite")
+    parser.add_argument("--missing", action="append", default=[], metavar="TASK",
+                        help="a required task absent from the integration revision")
     parser.add_argument("--jobs", type=int, choices=range(1, SLOTS + 1), default=2)
     parser.add_argument("--timeout", type=int, default=9000, help="seconds for one check")
     parser.add_argument("--report", type=Path, help="write a JSON report")
     args = parser.parse_args()
+    if args.missing and args.integration is None:
+        parser.error("--missing requires --integration")
+    raven = (ROOT / ".raven").resolve()
+    lock_started = time.monotonic()
+    with pool.Control() as control:
+        try:
+            with take_checkout_lock(control, raven):
+                return run(args, parser, control, raven, started, time.monotonic() - lock_started)
+        except pool.Stopped:
+            return return_status(control)
+
+
+def run(args, parser, control, raven, started, checkout_wait):
+    integration = args.integration is not None
+    results, build_seconds = {}, {}
+    report_lock = threading.Lock()
+    full = args.all
+    snapshot = None
+    dirty = False
+    invalid = False
+
+    def stable():
+        nonlocal dirty, invalid
+        try:
+            observed = git("rev-parse", "HEAD")
+            dirty |= bool(git("status", "--porcelain"))
+            invalid |= observed != commit or dirty
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"cannot validate integration revision: {error}", file=sys.stderr)
+            invalid = True
+        return not invalid and not control.stopping.is_set()
+
+    def report(finished, status=None, *, publish=True):
+        data = {"commit": commit, "dirty": dirty, "all": full, "finished": finished, "logs": str(logs),
+                "time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+                "failed": sorted(n for n, r in results.items() if r["outcome"] != "passed"),
+                "results": dict(sorted(results.items())), "checkoutWaitSeconds": checkout_wait,
+                "wallSeconds": time.monotonic() - started, "buildSeconds": dict(build_seconds)}
+        if status is not None:
+            data["runnerExit"] = status
+        if snapshot is not None:
+            data["known"] = snapshot
+        if args.report and publish:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            part = args.report.with_name(args.report.name + ".part")
+            part.write_text(json.dumps(data, indent=1) + "\n")
+            part.replace(args.report)
+        return data
+
+    def finish(status, *, unfinished=False):
+        if integration and (not stable() or unfinished):
+            status = status or return_status(control)
+            report(False, status)
+            print("integration did not finish on the expected clean revision", file=sys.stderr)
+            return status
+        data = report(True, status)
+        print(f"{len(results) - len(data['failed'])} of {len(results)} passed at {commit[:12]}"
+              f"{' with local changes' if dirty else ''}")
+        for name in data["failed"]:
+            print(f"  {results[name]['outcome']}: {name}  {results[name]['log']}")
+        return status
+
+    if integration:
+        commit = args.integration
+        logs = Path(tempfile.mkdtemp(prefix="checks.", dir=raven))
+        results.update((name, not_run()) for name in args.missing)
+        report(False)
+        if not stable():
+            return finish(1)
+
     table = tasks()
     names = complete(table) if args.all else args.names
     unknown = [n for n in names if n not in table]
-    if unknown or not names:
+    if unknown or (not integration and not names):
         parser.error(f"unknown tasks {unknown}" if unknown else "name a task or use --all")
-    builds, checks = closure(table, names)
-    commit, dirty = git("rev-parse", "HEAD"), bool(git("status", "--porcelain"))
-    logs = Path(tempfile.mkdtemp(prefix="checks.", dir=os.path.realpath(ROOT / ".raven")))
-    results = {}
-    report_lock = threading.Lock()
+    if integration and set(args.missing) & table.keys():
+        parser.error("--missing named a task present in the table")
+    try:
+        builds, checks = closure(table, names, build_first=integration)
+        if integration:
+            all_builds, all_checks = closure(table, [*names, *complete(table)], build_first=True)
+            known_builds, known_checks = set(builds), set(checks)
+            delta_builds = [name for name in all_builds if name not in known_builds]
+            delta_checks = [name for name in all_checks if name not in known_checks]
+    except ValueError as error:
+        parser.error(str(error))
+
+    if not integration:
+        commit, dirty = git("rev-parse", "HEAD"), bool(git("status", "--porcelain"))
+        logs = Path(tempfile.mkdtemp(prefix="checks.", dir=raven))
+
     user_dir = Path.home()
     check_env = os.environ.copy()
     for variable, xdg, default in (
@@ -138,59 +280,69 @@ def main():
     ):
         check_env.setdefault(variable, str(Path(os.environ.get(xdg) or user_dir / default) / "mise"))
     check_env.setdefault("ODIN_BUILD_ROOT", str(user_dir / ".builds/odin"))
+    if (ROOT / ".raven").is_symlink():
+        check_env.setdefault("RAVEN_BUILD_ROOT", str(raven.parent))
+    quint_tools = user_dir / ".quint"
 
-    def report(finished, status=None):
-        data = {"commit": commit, "dirty": dirty, "all": args.all, "finished": finished, "logs": str(logs),
-                "time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-                "failed": sorted(n for n, r in results.items() if r["outcome"] != "passed"),
-                "results": dict(sorted(results.items()))}
-        if status is not None:
-            data["runnerExit"] = status
-        if args.report:
-            args.report.parent.mkdir(parents=True, exist_ok=True)
-            part = args.report.with_name(args.report.name + ".part")
-            part.write_text(json.dumps(data, indent=1) + "\n")
-            part.replace(args.report)
-        return data
-
-    with pool.Control() as control:
+    def build_phase(builds, checks, delta):
+        if not builds:
+            return 0
         print(f"shared builds: {' '.join(builds)}", flush=True)
-        build_log = logs / "builds.log"
-        build_started = time.monotonic()
-        build_exit = 0
-        if builds:
-            # One mise call, so that a build shared by several tasks runs once.
-            command = ["mise", "run", "--jobs", "1"]
-            for index, name in enumerate(builds):
+        base_command = ["mise", "run", "--jobs", "1"]
+        if delta:
+            batches = [(f"delta-build-{index}.log", [name]) for index, name in enumerate(builds, 1)]
+            base_command.append("--skip-deps")
+        else:
+            batches = [("builds.log", builds)]
+        for filename, batch in batches:
+            if control.stopping.is_set():
+                raise pool.Stopped()
+            log = logs / filename
+            command = base_command.copy()
+            for index, name in enumerate(batch):
                 command += ([":::"] if index else []) + [name]
-            with build_log.open("wb") as log:
-                done = subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
-            build_exit = pool.exit_status(done.returncode)
-        if build_exit:
-            print(f"shared builds failed, see {logs}/builds.log", flush=True)
-            for name in checks:
-                results[name] = {"outcome": "not run", "log": str(logs / "builds.log"), "seconds": 0}
-            results["shared builds"] = {"outcome": "failed", "log": str(build_log), "exit": build_exit,
-                                        "seconds": round(time.monotonic() - build_started)}
-            report(True, 1)
-            return 1
-        if "verify:packages" in builds:
-            results["verify:packages"] = {"outcome": "passed", "log": str(build_log), "exit": 0,
-                                          "seconds": round(time.monotonic() - build_started)}
-        if (ROOT / ".raven").is_symlink():
-            check_env.setdefault("RAVEN_BUILD_ROOT", str((ROOT / ".raven").resolve().parent))
-        quint_tools = user_dir / ".quint"
+            build_started = time.monotonic()
+            with log.open("wb") as out:
+                done = subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=out)
+            status = pool.exit_status(done.returncode)
+            duration = build_seconds[filename] = time.monotonic() - build_started
+            row = {"outcome": "failed" if status else "passed", "log": str(log),
+                   "exit": status, "seconds": round(duration)}
+            if PACKAGES in batch and (not status or delta):
+                results[PACKAGES] = row
+            if status:
+                print(f"shared builds failed, see {log}", flush=True)
+                results["shared builds"] = row
+                results.update((name, not_run(log)) for name in checks)
+                if integration and PACKAGES in builds:
+                    results.setdefault(PACKAGES, not_run(log))
+                return 1
+        return 0
+
+    def check_phase(checks):
+        if not checks:
+            return 0
+        odin_root = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/odin_paths.py")], cwd=ROOT,
+                                   check=True, capture_output=True, text=True).stdout.strip()
+        phase_names = set(checks)
 
         def job(name):
-            scratch = tempfile.mkdtemp(prefix="run.", dir=odin_paths_root)
+            predecessors = tuple(n for n in needs(table, name) if n in phase_names)
             log = logs / (name.replace(":", "-") + ".log")
 
             def action():
-                started, outcome = time.monotonic(), "failed"
-                status = None
-                slot = take_slot(control)
-                started = time.monotonic()
+                if integration:
+                    with report_lock:
+                        if not all(passed(results.get(n)) for n in predecessors):
+                            results[name] = not_run()
+                            return 1
+                scratch = tempfile.mkdtemp(prefix="run.", dir=odin_root)
+                outcome, status, slot = "failed", None, None
+                queue_started = time.monotonic()
+                queue_seconds, execution_seconds = None, None
                 try:
+                    slot = take_slot(control)
+                    queue_seconds = time.monotonic() - queue_started
                     home = Path(scratch) / "home"
                     home.mkdir(mode=0o700)
                     # Reuse installed tools without copying application configuration.
@@ -199,44 +351,83 @@ def main():
                             shutil.copytree(installed, home / ".quint" / installed.name)
                     env = dict(check_env, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
                                XDG_DATA_HOME=str(home / ".local/share"), XDG_STATE_HOME=str(home / ".local/state"),
-                               XDG_CACHE_HOME=str(home / ".cache"))
-                    with open(log, "wb") as out:
-                        status = pool.call(["mise", "run", "--skip-deps", name], cwd=str(ROOT), env=env, stdout=out,
-                                           stderr=subprocess.STDOUT, timeout=args.timeout)
+                               XDG_CACHE_HOME=str(home / ".cache"), TMPDIR=scratch, TMP=scratch, TEMP=scratch)
+                    with log.open("wb") as out:
+                        execution_started = time.monotonic()
+                        try:
+                            status = pool.call(["mise", "run", "--skip-deps", name], cwd=str(ROOT), env=env,
+                                               stdout=out, stderr=subprocess.STDOUT, timeout=args.timeout,
+                                               tokens=(scratch,))
+                        finally:
+                            execution_seconds = time.monotonic() - execution_started
                     outcome = "passed" if status == 0 else "failed"
                     status = pool.exit_status(status)
                     return status
                 except subprocess.TimeoutExpired:
-                    outcome = "timed out"
-                    status = 124
+                    outcome, status = "timed out", 124
                     return status
                 except pool.Stopped:
                     outcome = "stopped"
                     raise
                 finally:
-                    slot.close()
+                    if slot is not None:
+                        slot.close()
                     subprocess.run(["chmod", "-R", "u+rwX", scratch], stderr=subprocess.DEVNULL)
                     shutil.rmtree(scratch, ignore_errors=True)
-                    elapsed = round(time.monotonic() - started)
+                    elapsed = round(time.monotonic() - queue_started - (queue_seconds or 0))
                     with report_lock:
-                        results[name] = {"outcome": outcome, "log": str(log), "exit": status, "seconds": elapsed}
+                        results[name] = {"outcome": outcome, "log": str(log), "exit": status, "seconds": elapsed,
+                                         "queueSeconds": queue_seconds, "executionSeconds": execution_seconds}
                         print(f"{name} {outcome} {elapsed}s", flush=True)
                         report(False)
 
-            inside = tuple(n for n in needs(table, name) if n in checks)
-            return pool.Job(name, action, inside, temp=scratch)
+            return pool.Job(name, action, predecessors)
 
-        odin_paths_root = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/odin_paths.py")], cwd=ROOT,
-                                         check=True, capture_output=True, text=True).stdout.strip()
-        outcome = pool.run_jobs([job(n) for n in checks], args.jobs, control, keep_going=True)
-    for name in checks:
-        results.setdefault(name, {"outcome": "not run", "log": "", "seconds": 0})
-    data = report(True, outcome.status)
-    print(f"{len(results) - len(data['failed'])} of {len(results)} passed at {commit[:12]}"
-          f"{' with local changes' if dirty else ''}")
-    for name in data["failed"]:
-        print(f"  {results[name]['outcome']}: {name}  {results[name]['log']}")
-    return outcome.status
+        outcome = pool.run_jobs([job(name) for name in checks], args.jobs, control, keep_going=True)
+        if integration and (control.stopping.is_set() or pool.STOPPED in outcome.outcomes.values()):
+            raise pool.Stopped()
+        if integration and any(name not in results and outcome.outcomes.get(name) != pool.NOT_RUN for name in checks):
+            raise RuntimeError("check pool returned without recording an executed result")
+        for name in checks:
+            results.setdefault(name, not_run())
+        if integration:
+            failed = any(not passed(results[name]) for name in checks)
+            if bool(outcome.status) != failed:
+                raise RuntimeError("check pool status disagrees with recorded results")
+        return outcome.status
+
+    def phase(builds, checks, *, delta=False):
+        if integration and not stable():
+            raise pool.Stopped()
+        status = build_phase(builds, checks, delta)
+        if integration and not stable():
+            raise pool.Stopped()
+        if not status:
+            status = check_phase(checks)
+        if integration and not stable():
+            raise pool.Stopped()
+        if integration and not status and not all(passed(results.get(n)) for n in result_keys(builds, checks)):
+            raise RuntimeError("phase returned success without passing every expected result")
+        return status
+
+    try:
+        status = phase(builds, checks)
+        if not integration:
+            return finish(status)
+        status = status or int(bool(args.missing))
+        if status:
+            return finish(status)
+        snapshot = report(True, 0, publish=False)
+        full = True
+        report(False)
+        return finish(phase(delta_builds, delta_checks, delta=True))
+    except pool.Stopped:
+        return finish(return_status(control), unfinished=True)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        if not integration:
+            raise
+        print(f"integration phase failed: {error}", file=sys.stderr)
+        return finish(1, unfinished=True)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -186,35 +187,96 @@ def run_round(plan, number, width):
     return list(ended.values())
 
 
-def run_checks(report, names):
-    subprocess.run(["mise", "exec", "--", "python", "-B", "scripts/migration/run_checks.py", "--jobs", "4",
-                    "--report", str(report), *names], cwd=ROOT, stdin=subprocess.DEVNULL)
-    result = load(report)
-    if not result or not result["finished"]:
-        raise RuntimeError(f"the checks did not finish, see {report}")
-    return result
+def validate_report(report, head, full, expected, status, missing=()):
+    """Accept finished failures only if the report can explain the process exit."""
+    if (not isinstance(report, dict) or report.get("finished") is not True
+            or report.get("all") is not full or report.get("dirty") is not False
+            or report.get("commit") != head or type(report.get("runnerExit")) is not int
+            or report["runnerExit"] != status or status < 0):
+        raise ValueError("invalid completion, revision, phase or runner exit")
+    results = report.get("results")
+    if not isinstance(results, dict) or not set(expected) <= results.keys():
+        raise ValueError("missing expected results")
+    failed = []
+    explained = False
+    for name, row in results.items():
+        if not isinstance(row, dict):
+            raise ValueError(f"invalid result for {name}")
+        outcome, code = row.get("outcome"), row.get("exit")
+        if outcome == "not run":
+            valid = code is None
+        else:
+            valid = (name not in missing and outcome in ("passed", "failed", "timed out")
+                     and type(code) is int and (code == 0) == (outcome == "passed"))
+        if not valid:
+            raise ValueError(f"invalid outcome or exit for {name}")
+        if outcome != "passed":
+            failed.append(name)
+            explained |= outcome != "not run" or name in missing
+    if report.get("failed") != sorted(failed):
+        raise ValueError("failed list disagrees with results")
+    if bool(status) != bool(failed) or failed and not explained:
+        raise ValueError("results do not explain the process exit")
 
 
 def check_round(state, plan, number):
-    """Failed and touched checks first. The complete suite only when nothing known fails."""
+    """Run known checks and, on success, the remaining suite in one attempt."""
     folder = WORK / f"round-{number}"
-    known = set(state.get("knownFailures", []))
-    for piece in plan["slices"]:
-        known |= set(piece.get("checks") or []) | set(piece.get("newChecks") or [])
-    table = subprocess.run(["mise", "exec", "--", "python", "-B", "-c",
-                            "import sys; sys.path.insert(0, 'scripts/migration'); import run_checks;"
-                            "print(' '.join(run_checks.tasks()))"], cwd=ROOT, check=True, capture_output=True,
-                           text=True).stdout.split()
     head = git("rev-parse", "HEAD")
-    partial = load(folder / "checks.json")
-    if not partial or not partial["finished"] or partial["commit"] != head:
-        say(f"round {number}: {len(known)} known checks run")
-        partial = run_checks(folder / "checks.json", sorted(known & set(table)))
-    state.update(checks=str(folder / "checks.json"), knownFailures=partial["failed"])
-    if not partial["failed"]:
-        say(f"round {number}: the complete suite runs")
-        suite = run_checks(folder / "suite.json", ["--all"])
-        state.update(suite=suite, suiteReport=str(folder / "suite.json"), knownFailures=suite["failed"])
+    if git("status", "--porcelain"):
+        raise RuntimeError("integration checks require a clean checkout")
+    planned = sorted({name for piece in plan["slices"] for key in ("checks", "newChecks")
+                      for name in piece.get(key) or []})
+    discovery = subprocess.run(
+        ["mise", "exec", "--", "python", "-B", "-c",
+         "import sys,json; sys.path.insert(0, 'scripts/migration'); import run_checks;"
+         "print(json.dumps(run_checks.round_graph(run_checks.tasks(), *json.loads(sys.argv[1]))))",
+         json.dumps([planned, state.get("knownFailures", [])])],
+        cwd=ROOT, check=True, capture_output=True, text=True,
+    )
+    graph = json.loads(discovery.stdout)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = Path(tempfile.mkdtemp(prefix="integration.", dir=folder)) / "report.json"
+    say(f"round {number}: {len(graph['known'])} known check roots, {len(graph['missing'])} missing")
+    command = ["mise", "exec", "--", "python", "-B", "scripts/migration/run_checks.py", "--jobs", "4",
+               "--integration", head, "--report", str(path)]
+    for name in graph["missing"]:
+        command += ["--missing", name]
+    done = subprocess.run([*command, *graph["known"]], cwd=ROOT, stdin=subprocess.DEVNULL)
+    try:
+        terminal = load(path)
+        if not isinstance(terminal, dict):
+            raise ValueError("no terminal report")
+        full = terminal.get("all")
+        if full is True:
+            if graph["missing"]:
+                raise ValueError("full run with missing current requirements")
+            partial = terminal.get("known")
+            validate_report(partial, head, False, graph["partial"], 0)
+            validate_report(terminal, head, True, graph["full"], done.returncode)
+            if any(terminal["results"].get(name) != row for name, row in partial["results"].items()):
+                raise ValueError("full results disagree with the known snapshot")
+        else:
+            partial = terminal
+            if done.returncode == 0 or "known" in terminal:
+                raise ValueError("integration stopped at a successful known phase")
+            validate_report(partial, head, False, graph["partial"], done.returncode, graph["missing"])
+        if git("rev-parse", "HEAD") != head or git("status", "--porcelain"):
+            raise ValueError("integration checkout changed")
+    except (OSError, ValueError, RuntimeError) as error:
+        raise RuntimeError(f"integration evidence rejected (exit {done.returncode}), see {path}: {error}") from error
+
+    partial_path = folder / "checks.json"
+    save(partial_path, partial)
+    if full:
+        suite_path = folder / "suite.json"
+        suite = {key: value for key, value in terminal.items() if key != "known"}
+        save(suite_path, suite)
+        state.update(suite=suite, suiteReport=str(suite_path))
+    else:
+        state.pop("suite", None)
+        state.pop("suiteReport", None)
+    state.update(checks=str(partial_path), knownFailures=terminal["failed"])
     say(f"round {number}: {len(state['knownFailures'])} checks fail")
 
 
