@@ -10,6 +10,7 @@ import "core:sys/posix"
 import "core:testing"
 import reg "../pkgregistry"
 import view "../pkgview"
+import archives "../pkgarchive/testarchive"
 
 @(test)
 unavailable_verbs_are_claimed_and_refused :: proc(t: ^testing.T) {
@@ -1659,4 +1660,53 @@ installed_scope_cases :: proc(t: ^testing.T) {
 		testing.expectf(t, swept(refused, healed), "read: %d refused, healthy %v", refused, healed)
 	}
 	testing.expect_value(t, installed_identities(t, s), before)
+}
+
+// Writes one archive below folder and validates it.
+@(private = "file")
+validate_built :: proc(t: ^testing.T, folder, name: string, base, extra: []archives.Item) -> (p: Package, err: string, ok: bool) {
+	bytes, built := archives.build(base, extra)
+	if !testing.expect(t, built) {return}
+	dir, found := open_dir(folder)
+	if !testing.expect(t, found == .Found) {return}
+	defer close_fd(dir)
+	_, wrote := create_file(dir, name, string(bytes))
+	if !testing.expect(t, wrote) {return}
+	defer posix.unlinkat(posix.FD(dir), cstr(name), {})
+	p, err = validate_archive(join(folder, name))
+	return p, err, true
+}
+
+@(test)
+validate_refuses_paths_that_would_merge_on_disk :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	temporary := string(posix.getenv("TMPDIR"))
+	if temporary == "" {temporary = DEFAULT_TEMPORARY}
+	base_path, resolved := real_path(temporary)
+	if !testing.expect(t, resolved) {return}
+	pattern := join(base_path, "pkgcli-preflight.XXXXXXXX")
+	buffer := make([]u8, len(pattern) + 1)
+	copy(buffer, pattern)
+	if !testing.expect(t, posix.mkdtemp(raw_data(buffer)) != nil) {return}
+	folder := string(buffer[:len(pattern)])
+	defer remove_package(folder)
+
+	// A wrapper whose folders many entries share.
+	base := []archives.Item {
+		{name = "pkg", directory = true},
+		{name = "pkg/flows", directory = true},
+		{name = "pkg/noko-package.json", text = UNLISTED_MANIFEST},
+		{name = "pkg/flows/workflow.json", text = ROOT_DEFINITION},
+		{name = "pkg/flows/nested/workflow.json", text = NESTED_DEFINITION},
+	}
+	p, problem, ran := validate_built(t, folder, "valid.nokopkg", base, nil)
+	if !ran {return}
+	testing.expect_value(t, problem, "")
+	testing.expect_value(t, p.manifest.name, "fixture")
+	for conflict in archives.CONFLICTS {
+		extra := conflict.items
+		_, refused, done := validate_built(t, folder, "bad.nokopkg", base, extra[:])
+		if !done {return}
+		testing.expectf(t, refused == conflict.want, "%s: %s", conflict.name, refused)
+	}
 }

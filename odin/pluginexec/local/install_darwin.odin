@@ -30,7 +30,6 @@ install :: proc(
 	if reach == .Held {posix.close(probe)}
 	if reach == .Failed {return fail(s, UNSAFE_STORE)}
 	if !create_store(home_root) {return fail(s, UNSAFE_STORE)}
-	if !create_store(target_root) {return fail(s, UNSAFE_STORE)}
 	home, reached_home := open_bound_dir(home_root)
 	if !reached_home {return fail(s, UNSAFE_STORE)}
 	defer posix.close(home)
@@ -38,6 +37,20 @@ install :: proc(
 	transaction, taken := lock_at(home, TRANSACTION_LOCK)
 	if !taken {return fail(s, "plugin store is busy")}
 	defer unlock(transaction)
+	// A project store that is not laid out is not made while an install recorded
+	// for it is pending: reconciliation would find it empty and abandon it.
+	if target_root != home_root {
+		index_lock, placed := walk_path(target_root, INDEX_LOCK)
+		if !placed {return fail(s, UNSAFE_STORE)}
+		if presence(index_lock) != .Present {
+			evidence, known := awaiting_store(home_root, home, target_root)
+			if !known || evidence != "" {
+				say(s, "catalog serial recovery kept an intent (its store is not there): ", evidence)
+				return fail(s, UNRESOLVED_INSTALL)
+			}
+		}
+		if !create_store(target_root) {return fail(s, UNSAFE_STORE)}
+	}
 	// Under the transaction lock and before the index locks: pending installs
 	// are reconciled, so duplicates and serials are decided on what they left.
 	target := home_root

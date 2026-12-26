@@ -525,13 +525,31 @@ ARGUMENTS_LOST :: "preparing the plugin arguments failed"
 @(private)
 launch :: proc(s: ^Session, a: Admitted, data: []u8, args: []string, cwd: string, stream: bool, label: string) -> int {
 	state, placed := walk_path(a.store.root, "state")
-	// A private name per process, so no lock is held while the child runs.
-	name, error := strings.concatenate({".pinned.", process_name()})
-	own, named := walk_path(state, name)
-	if !placed || error != nil || len(name) <= len(".pinned.") || !named {return fail(s, "pinning the plugin executable failed")}
-	_ = posix.unlink(cstr(own))
-	if !create_file(own, data, 0o700) {return fail(s, "pinning the plugin executable failed")}
-	defer posix.unlink(cstr(own))
+	if !placed {return fail(s, "pinning the plugin executable failed")}
+	// A name of this launch alone, so no lock is held while the child runs.
+	own, owned, copied, left := private_copy(state, data, s.env.fault)
+	if !copied {
+		code := fail(s, "pinning the plugin executable failed")
+		if left {say(s, COPY_LEFT, state)}
+		return code
+	}
+	reached(s.env.fault, .Pinned)
+	code := launch_pinned(s, a, state, own, args, cwd, stream, label)
+	reached(s.env.fault, .Before_Discard)
+	// The cleanup is part of the result. It never replaces an earlier failure.
+	if !discard_copy(claimed_name(own), owned) {
+		say(s, COPY_LEFT, state)
+		if code == EXIT_OK {code = EXIT_FAILURE}
+	}
+	return code
+}
+
+@(private)
+COPY_LEFT :: "a private copy of the plugin executable could not be removed below "
+
+// Starts own and waits for it. The copy stays the caller's to remove.
+@(private)
+launch_pinned :: proc(s: ^Session, a: Admitted, state, own: string, args: []string, cwd: string, stream: bool, label: string) -> int {
 	input: posix.FD = -1
 	defer if input >= 0 {posix.close(input)}
 	if !stream {

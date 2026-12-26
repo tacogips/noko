@@ -13,6 +13,7 @@ import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 import view "../../pkgview"
+import archives "../../pkgarchive/testarchive"
 
 @(private)
 LIMIT :: 100_000
@@ -1035,4 +1036,44 @@ database_configuration_cases :: proc(t: ^testing.T) {
 		close_database(db, &observer)
 		testing.expect_value(t, observer.closed, 1)
 	}
+}
+
+// Install and temporary run refuse what validate refuses, before staging, and
+// leave the store as it was. Without the preflight the folder cases install.
+@(test)
+archives_with_merging_paths_change_nothing :: proc(t: ^testing.T) {
+	f := fixture(t)
+	defer fixture_destroy(f)
+	context.allocator = vmem.arena_allocator(&f.arena)
+	context.temp_allocator = context.allocator
+	base := []archives.Item {
+		{name = "pkg", directory = true},
+		{name = "pkg/" + MANIFEST_NAME, text = `{"name":"wrapped","version":"1.0.0","workflowDirectory":"."}`},
+		{name = "pkg/" + DEFINITION_NAME, text = `{"id":"wrapped"}`},
+	}
+	before := rows(f)
+	path := join(f.root, "wrapped" + ARCHIVE_SUFFIX)
+	for conflict in archives.CONFLICTS {
+		extra := conflict.items
+		bytes, built := archives.build(base, extra[:])
+		if !testing.expect(t, built) {return}
+		put(t, f.root, "wrapped" + ARCHIVE_SUFFIX, string(bytes))
+		installed := drive(f, {verb = .Install, target = path})
+		testing.expectf(t, installed.code != 0 && strings.contains(installed.err, conflict.want), "%s: %d %s", conflict.name, installed.code, installed.err)
+		// The temporary run admits its target through the same call.
+		w := Work{env = f.env, services = SERVICES}
+		_, refused := admit_path(&w, path)
+		testing.expectf(t, refused == conflict.want, "%s: %s", conflict.name, refused)
+		testing.expect_value(t, len(w.stages), 0)
+		work_destroy(&w)
+		testing.expect(t, !exists(store_file(f, "wrapped")))
+		testing.expect_value(t, rows(f), before)
+	}
+
+	bytes, built := archives.build(base, nil)
+	if !testing.expect(t, built) {return}
+	put(t, f.root, "wrapped" + ARCHIVE_SUFFIX, string(bytes))
+	installed := drive(f, {verb = .Install, target = path})
+	testing.expectf(t, installed.code == 0, "%s", installed.err)
+	testing.expect(t, exists(store_file(f, "wrapped")))
 }

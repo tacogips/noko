@@ -83,7 +83,14 @@ queued_work_storage_failures_lose_no_plan_and_run_nothing :: proc(t: ^testing.T)
 
 @(test)
 queued_work_refusals_are_skipped_only_on_request :: proc(t: ^testing.T) {
-	fake := Queue_Fake{refuse = "b", backing = context.allocator}
+	tracking: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracking, context.allocator)
+	// Runs after the releases below.
+	defer {
+		testing.expect_value(t, len(tracking.allocation_map), 0)
+		mem.tracking_allocator_destroy(&tracking)
+	}
+	fake := Queue_Fake{refuse = "b", backing = mem.tracking_allocator(&tracking)}
 	work: [dynamic]Spec_Work
 	defer release_work(&work)
 	reason, fatal := spec_collect(QUEUED_IDS[:], &work, true, &fake, queue_preflight)
@@ -92,7 +99,8 @@ queued_work_refusals_are_skipped_only_on_request :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(work), len(QUEUED_IDS) - 1)
 	testing.expect_value(t, fake.calls, len(QUEUED_IDS))
 
-	strict := Queue_Fake{refuse = "b", backing = context.allocator}
+	testing.expect(t, len(tracking.allocation_map) > 0, "the list owns no plan")
+	strict := Queue_Fake{refuse = "b", backing = mem.tracking_allocator(&tracking)}
 	partial: [dynamic]Spec_Work
 	defer release_work(&partial)
 	reason, fatal = spec_collect(QUEUED_IDS[:], &partial, false, &strict, queue_preflight)
@@ -272,10 +280,13 @@ queued_and_lane_lists_report_every_id_or_fail :: proc(t: ^testing.T) {
 		fault := Once_Fault{backing = context.allocator, at = 0}
 		report := report_in(context.allocator, context.allocator, once_fault(&fault), context.allocator)
 		defer report_delete(&report)
-		testing.expect_value(t, spec_queued_drive(world_effects(&world), work[:], &report), "out of memory")
+		reason, stop := spec_queued_drive(world_effects(&world), work[:], &report)
+		testing.expect_value(t, reason, "out of memory")
+		testing.expect(t, stop, "a lost report id did not stop the pass")
 		testing.expect_value(t, fault.hits, 1)
 		testing.expect_value(t, world.executions, [2]int{0, 0})
-		testing.expect_value(t, spec_queued_drive(world_effects(&world), work[:], &report), "")
+		reason, stop = spec_queued_drive(world_effects(&world), work[:], &report)
+		testing.expect(t, reason == "" && !stop, reason)
 		expect_list(t, report.executed[:], "d1", "d2")
 		testing.expect_value(t, world.executions, [2]int{1, 1})
 	}
@@ -396,7 +407,8 @@ strict_hosted :: proc(ctx: rawptr, work: ^[dynamic]Spec_Work) -> int {
 	}
 	report := report_in(context.allocator, context.allocator, context.allocator, context.allocator)
 	defer report_delete(&report)
-	return 0 if spec_queued_drive(effects, work[:], &report) == "" else 1
+	reason, _ := spec_queued_drive(effects, work[:], &report)
+	return 0 if reason == "" else 1
 }
 
 @(test)
@@ -694,23 +706,6 @@ unsupported_growth_in_the_reply_prints_nothing :: proc(t: ^testing.T) {
 	testing.expect(t, faults > 1, "no late growth was faulted")
 }
 
-// Counts preflights and answers the named job as refused or broken. Every other
-// job is prepared without a plan.
-@(private = "file")
-Fake_Preflight :: struct {
-	calls:           int,
-	refused, broken: string,
-}
-
-@(private = "file")
-fake_preflight :: proc(data: rawptr, id: string) -> (out: Spec_Prepared, reason: string, fatal: bool) {
-	fake := (^Fake_Preflight)(data)
-	fake.calls += 1
-	if id == fake.broken {return {}, "state store failed", true}
-	if id == fake.refused {return {}, "refused", false}
-	return {}, "", false
-}
-
 // Fails one allocation, counted from one. Zero fails none.
 @(private = "file")
 Growth :: struct {
@@ -733,6 +728,9 @@ growth_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int
 specialist_preflight_never_drops_a_prepared_plan :: proc(t: ^testing.T) {
 	ids: [64]string
 	for &id in ids {id = "a"}
+	tracking: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracking, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracking)
 	// Room for the whole list is made once, before the first preflight, also
 	// behind a prefix that is already full.
 	for prefix in 0 ..= 2 {
@@ -743,13 +741,17 @@ specialist_preflight_never_drops_a_prepared_plan :: proc(t: ^testing.T) {
 				defer delete(work)
 				before := growth.calls
 				if fails {growth.fail_at = before + 1}
-				fake: Fake_Preflight
-				reason, fatal := spec_collect(ids[:], &work, skip, &fake, fake_preflight)
+				fake := Queue_Fake{backing = mem.tracking_allocator(&tracking)}
+				reason, fatal := spec_collect(ids[:], &work, skip, &fake, queue_preflight)
 				testing.expect_value(t, growth.calls, before + 1)
 				testing.expect_value(t, fatal, fails)
 				testing.expect_value(t, reason, "out of memory" if fails else "")
 				testing.expect_value(t, fake.calls, 0 if fails else len(ids))
 				testing.expect_value(t, len(work), prefix if fails else prefix + len(ids))
+				// Every collected plan is alive until its owner releases it.
+				testing.expect_value(t, len(tracking.allocation_map) > 0, !fails)
+				for &item in work {flowrun.plan_release(&item.prepared.plan)}
+				testing.expect_value(t, len(tracking.allocation_map), 0)
 			}
 		}
 	}
@@ -759,25 +761,32 @@ specialist_preflight_never_drops_a_prepared_plan :: proc(t: ^testing.T) {
 specialist_preflight_skips_only_a_refused_job :: proc(t: ^testing.T) {
 	ids := []string{"a", "b", "c"}
 	Case :: struct {
-		fake:        Fake_Preflight,
+		fake:        Queue_Fake,
 		skip, fatal: bool,
 		reason:      string,
 		calls, kept: int,
 	}
 	for c in ([4]Case {
-		{{refused = "b"}, true, false, "refused", 3, 2},
-		{{refused = "b"}, false, false, "refused", 2, 1},
-		{{broken = "b"}, true, true, "state store failed", 2, 1},
+		{{refuse = "b"}, true, false, "workflow selection failed", 3, 2},
+		{{refuse = "b"}, false, false, "workflow selection failed", 2, 1},
+		{{fail = "b"}, true, true, "state store failed", 2, 1},
 		{{}, true, false, "", 3, 3},
 	}) {
+		tracking: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&tracking, context.allocator)
+		defer mem.tracking_allocator_destroy(&tracking)
 		fake := c.fake
+		fake.backing = mem.tracking_allocator(&tracking)
 		work := make([dynamic]Spec_Work)
-		defer delete(work)
-		reason, fatal := spec_collect(ids, &work, c.skip, &fake, fake_preflight)
+		reason, fatal := spec_collect(ids, &work, c.skip, &fake, queue_preflight)
 		testing.expect_value(t, reason, c.reason)
 		testing.expect_value(t, fatal, c.fatal)
 		testing.expect_value(t, fake.calls, c.calls)
 		testing.expect_value(t, len(work), c.kept)
+		// A partial list still owns its plans.
+		testing.expect(t, len(tracking.allocation_map) > 0, "the list owns no plan")
+		release_work(&work)
+		testing.expect_value(t, len(tracking.allocation_map), 0)
 	}
 }
 
@@ -879,4 +888,63 @@ execute_reply_is_written_whole_or_not_at_all :: proc(t: ^testing.T) {
 		testing.expect_value(t, run.runs, 1)
 	}
 	testing.expect(t, dropped > 1, "no late growth was dropped")
+}
+
+// The pin of a job is its stored payload and binding: another of either is not
+// executed, and a skipping pass goes on with the rest.
+@(private = "file")
+Pinned_Run :: struct {
+	pins:     [2][32]u8,
+	admitted: int,
+	ran:      [dynamic]string,
+}
+
+@(test)
+queued_jobs_that_changed_are_not_executed :: proc(t: ^testing.T) {
+	start := host.Dispatch_Start{task_id = "a", payload = `{"workflow":"plain"}`}
+	admitted := host.Binding{workflow = "plain", sequence = 1}
+	pin := spec_pin(&start, admitted)
+	testing.expect(t, spec_pin(&start, admitted) == pin)
+	other := start
+	other.payload = `{"workflow":"plain","body":"x"}`
+	testing.expect(t, spec_pin(&other, admitted) != pin)
+	other = start
+	other.has_binding = true
+	testing.expect(t, spec_pin(&other, admitted) != pin)
+	newer := admitted
+	newer.sequence = 2
+	testing.expect(t, spec_pin(&start, newer) != pin)
+
+	for skip in ([2]bool{false, true}) {
+		// The second job is admitted with another pin than it was collected with.
+		run := Pinned_Run{ran = make([dynamic]string, context.temp_allocator)}
+		run.pins = {pin, spec_pin(&start, newer)}
+		effects := Spec_Effects {
+			ctx = &run,
+			renew = proc(ctx: rawptr) -> bool {return true},
+			admit = proc(ctx: rawptr, dispatch_id: string) -> (out: Spec_Prepared, reason: string, fatal: bool) {
+				run := (^Pinned_Run)(ctx)
+				out.pin = run.pins[0 if dispatch_id != "b" else 1]
+				run.admitted += 1
+				return
+			},
+			execute = proc(ctx: rawptr, dispatch_id: string, prepared: ^Spec_Prepared) -> (reason: string) {
+				append(&(^Pinned_Run)(ctx).ran, dispatch_id)
+				return
+			},
+		}
+		work := [3]Spec_Work{{"a", {pin = pin}}, {"b", {pin = pin}}, {"c", {pin = pin}}}
+		report := report_in(context.allocator, context.allocator, context.allocator, context.allocator)
+		defer report_delete(&report)
+		reason, stop := spec_queued_drive(effects, work[:], &report, skip)
+		testing.expect_value(t, reason, CHANGED_SINCE_PREFLIGHT)
+		testing.expect(t, !stop, "a changed job stopped the pass")
+		testing.expect_value(t, run.admitted, 3 if skip else 2)
+		if skip {
+			expect_list(t, report.executed[:], "a", "c")
+		} else {
+			expect_list(t, report.executed[:], "a")
+		}
+		testing.expect_value(t, len(run.ran), len(report.executed))
+	}
 }

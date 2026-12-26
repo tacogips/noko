@@ -252,31 +252,223 @@ job_refusal :: proc(failed: catalog.Error) -> Job_Admission {
 	return .Out_Of_Memory if failed == .Out_Of_Memory else .Refused
 }
 
+// The immutable facts of one selection, kept so that a later job of the same
+// pass need not enumerate the catalog again. Nothing is trusted from them: the
+// head, the publication rule, the authority and both digests are read again.
+@(private)
+Job_Fact :: struct {
+	authority:          [16]u8,
+	sequence:           i64,
+	revision, instance: catalog.Digest,
+}
+
+// The selections of one pass by both roots and the workflow. lifetime: the pass
+// owns the map and its keys, in the allocator the map was made with.
+@(private)
+Job_Selections :: struct {
+	facts: map[string]Job_Fact,
+}
+
+// Catalog enumerations made by this thread.
+when ODIN_TEST {
+	@(private, thread_local)
+	job_scans: int
+}
+
+@(private = "file")
+job_selection_key :: proc(config_root, store_root, workflow: string) -> (string, bool) {
+	key, error := strings.concatenate({config_root, "\x00", store_root, "\x00", workflow}, context.temp_allocator)
+	return key, error == nil && len(key) == len(config_root) + len(store_root) + len(workflow) + 2
+}
+
+// A fact that cannot be kept is selected again by the next job.
+@(private = "file")
+job_remember :: proc(selections: ^Job_Selections, key: string, fact: Job_Fact) {
+	if kept, found := &selections.facts[key]; found {
+		kept^ = fact
+		return
+	}
+	allocator := selections.facts.allocator
+	owned, error := strings.clone(key, allocator)
+	if error != nil || len(owned) != len(key) {return}
+	if _, failed := map_insert(&selections.facts, owned, fact); failed != nil {delete(owned, allocator)}
+}
+
 // Admits one active user owned head through the public catalog API and releases
 // every catalog lock before returning. A plan is compiled from the verified
 // bytes only when asked, with plans, and the caller releases it. A busy catalog is tried
 // again: it waits up to two seconds in total, besides the attempts themselves.
-// Every other refusal is final at once.
+// Every other refusal is final at once. With selections a workflow that an
+// earlier call admitted is not enumerated again while its head stands.
 @(private)
-job_admit_workflow :: proc(config_root, store_root, workflow: string, plan: ^^flowrun.Plan = nil, message: ^Job_Message = nil, plans := context.allocator) -> (binding: host.Binding, result: Job_Admission) {
-	for attempt in 1 ..= ADMIT_ATTEMPTS {
-		admitted, done, busy := job_admit_once(config_root, store_root, workflow, plan, message, plans)
+job_admit_workflow :: proc(config_root, store_root, workflow: string, plan: ^^flowrun.Plan = nil, message: ^Job_Message = nil, plans := context.allocator, selections: ^Job_Selections = nil) -> (binding: host.Binding, result: Job_Admission) {
+	key: string
+	keyed: bool
+	if selections != nil {key, keyed = job_selection_key(config_root, store_root, workflow)}
+	for attempt := 1; attempt <= ADMIT_ATTEMPTS; attempt += 1 {
+		known: Maybe(Job_Fact)
+		if keyed {
+			if fact, found := selections.facts[key]; found {known = fact}
+		}
+		fact: Job_Fact
+		admitted, done, busy, stale := job_admit_once(config_root, store_root, workflow, plan, message, plans, known, &fact)
+		if stale {
+			// The head moved since it was read: it is selected afresh.
+			owned, _ := delete_key(&selections.facts, key)
+			delete(owned, selections.facts.allocator)
+			attempt -= 1
+			continue
+		}
+		if done == .Admitted && keyed {job_remember(selections, key, fact)}
 		if !busy || attempt == ADMIT_ATTEMPTS {return admitted, done}
 		time.sleep(ADMIT_WAIT)
 	}
 	return {}, .Refused
 }
 
+// Which release of an admission a test breaks. Held is the release of a catalog
+// that was kept.
+@(private)
+Job_Release :: enum u8 {
+	Reader,
+	Selection,
+	Owner,
+	Config_Root,
+	Store_Root,
+	Held,
+}
+
+// A release in fail is made and then reports an error. One in retain is not
+// made: the catalog owner stays open. roots_closed counts the closes of roots.
+@(private)
+Job_Release_Faults :: struct {
+	fail, retain: bit_set[Job_Release],
+	roots_closed: int,
+}
+
+// lifetime: a test owns the value and clears the seam before it ends. The seam
+// belongs to the thread that set it.
+when ODIN_TEST {
+	@(private, thread_local)
+	job_release_seam: ^Job_Release_Faults
+}
+
+// A catalog owner whose SQLite did not close, with the two roots it stands on.
+// The owner is closed before either root.
+// lifetime: the admitting thread holds it until a later admission on that
+// thread has closed the owner, or until the process ends.
+@(private)
+Job_Held :: struct {
+	owner:             catalog.Owner,
+	config_fd, store_fd: i32,
+	live:              bool,
+}
+
+@(private, thread_local)
+job_held: Job_Held
+
 @(private = "file")
-job_admit_once :: proc(config_root, store_root, workflow: string, plan: ^^flowrun.Plan, message: ^Job_Message, plans: mem.Allocator) -> (binding: host.Binding, result: Job_Admission, busy: bool) {
+job_close_owner :: proc(owner: ^catalog.Owner, which: Job_Release) -> catalog.Close_State {
+	when ODIN_TEST {
+		if f := job_release_seam; f != nil && which in f.retain {return .Retained}
+	}
+	state, _ := catalog.close_checked(owner)
+	when ODIN_TEST {
+		if f := job_release_seam; f != nil && which in f.fail && state == .Closed {return .Cleanup_Failed}
+	}
+	return state
+}
+
+// Consumes the selection. Retained leaves its owner open.
+@(private = "file")
+job_close_selection :: proc(selection: ^catalog.Durable_Selection) -> catalog.Close_State {
+	when ODIN_TEST {
+		if f := job_release_seam; f != nil && .Selection in f.retain {
+			// The pin and the bytes are released; the owner is left as a busy
+			// SQLite would leave it.
+			selection.owner = nil
+			_, _ = catalog.durable_release_checked(selection)
+			return .Retained
+		}
+	}
+	state, err := catalog.durable_release_checked(selection)
+	// A pin that did not close is a failed release of a consumed owner.
+	if state == .Closed && err != .None {state = .Cleanup_Failed}
+	when ODIN_TEST {
+		if f := job_release_seam; f != nil && .Selection in f.fail && state == .Closed {return .Cleanup_Failed}
+	}
+	return state
+}
+
+// The descriptor is closed once whatever it reports.
+@(private = "file")
+job_close_root :: proc(fd: i32, which: Job_Release) -> bool {
+	closed := posix.close(posix.FD(fd)) == .OK
+	when ODIN_TEST {
+		if f := job_release_seam; f != nil {
+			f.roots_closed += 1
+			if which in f.fail {return false}
+		}
+	}
+	return closed
+}
+
+// Closes a catalog kept from an earlier admission. false means that it is still
+// open, so no other admission may start. A failed descriptor release belongs to
+// the admission that was already refused.
+@(private)
+job_release_held :: proc() -> bool {
+	if !job_held.live {return true}
+	if job_close_owner(&job_held.owner, .Held) == .Retained {return false}
+	_ = job_close_root(job_held.config_fd, .Config_Root)
+	_ = job_close_root(job_held.store_fd, .Store_Root)
+	job_held = {}
+	return true
+}
+
+// One attempt. Nothing is published unless every catalog lock and both roots
+// were released. busy is set only when the release was complete, so a retry
+// never meets a fence of its own; stale only then too, and only for known.
+@(private = "file")
+job_admit_once :: proc(config_root, store_root, workflow: string, plan: ^^flowrun.Plan, message: ^Job_Message, plans: mem.Allocator, known: Maybe(Job_Fact), fact: ^Job_Fact) -> (binding: host.Binding, result: Job_Admission, busy, stale: bool) {
+	if !job_release_held() {return {}, .Refused, false, false}
 	config_fd := catalog_directory(config_root)
-	if config_fd < 0 {return {}, .Refused, false}
-	defer _ = posix.close(posix.FD(config_fd))
+	if config_fd < 0 {return {}, .Refused, false, false}
 	store_fd := catalog_directory(store_root)
-	if store_fd < 0 {return {}, .Refused, false}
-	defer _ = posix.close(posix.FD(store_fd))
+	if store_fd < 0 {
+		_ = job_close_root(config_fd, .Config_Root)
+		return {}, .Refused, false, false
+	}
+	compiled: ^flowrun.Plan
+	kept: catalog.Owner
+	binding, result, busy, stale = job_admit_under(config_fd, store_fd, workflow, plan != nil, &compiled, &kept, message, plans, known, fact)
+	refusal := Job_Admission.Out_Of_Memory if result == .Out_Of_Memory else Job_Admission.Refused
+	if kept.db != nil {
+		job_held = {kept, config_fd, store_fd, true}
+		flowrun.plan_release(&compiled)
+		return {}, refusal, false, false
+	}
+	config_closed := job_close_root(config_fd, .Config_Root)
+	store_closed := job_close_root(store_fd, .Store_Root)
+	if !config_closed || !store_closed {
+		flowrun.plan_release(&compiled)
+		return {}, refusal, false, false
+	}
+	if result != .Admitted {return {}, result, busy, stale}
+	binding.config_root, binding.store_root, binding.workflow = config_root, store_root, workflow
+	if plan != nil {plan^ = compiled}
+	return binding, .Admitted, false, false
+}
+
+// The catalog work of one attempt below two open roots, which stay the
+// caller's. kept receives an owner whose SQLite did not close. compiled_out
+// receives the plan, which is set only with Admitted. The binding lacks the
+// three names of the caller. With known the catalog is not enumerated, and stale
+// says that the head is no longer what known records.
+@(private = "file")
+job_admit_under :: proc(config_fd, store_fd: i32, workflow: string, wanted: bool, compiled_out: ^^flowrun.Plan, kept: ^catalog.Owner, message: ^Job_Message, plans: mem.Allocator, known: Maybe(Job_Fact), fact: ^Job_Fact) -> (binding: host.Binding, result: Job_Admission, busy, stale: bool) {
 	config_stat, store_stat: posix.stat_t
-	if posix.fstat(posix.FD(config_fd), &config_stat) != .OK || posix.fstat(posix.FD(store_fd), &store_stat) != .OK {return {}, .Refused, false}
+	if posix.fstat(posix.FD(config_fd), &config_stat) != .OK || posix.fstat(posix.FD(store_fd), &store_stat) != .OK {return {}, .Refused, false, false}
 	root := catalog.Verified_Root {
 		store_fd      = store_fd,
 		config_fd     = config_fd,
@@ -288,39 +480,51 @@ job_admit_once :: proc(config_root, store_root, workflow: string, plan: ^^flowru
 	caller := catalog.Caller{principal = "local", read = true, source = true}
 	sequence: i64
 	authority: [16]u8
-	{
+	digests: Maybe(catalog.Digest_Pair)
+	remembered, reused := known.?
+	if reused {
+		authority, sequence = remembered.authority, remembered.sequence
+		digests = catalog.Digest_Pair{remembered.revision, remembered.instance}
+	} else {
+		when ODIN_TEST {job_scans += 1}
 		reader, opened := catalog.open_reader(root)
-		if opened != .None {return {}, job_refusal(opened), opened == .Busy}
-		defer _ = catalog.close(&reader)
+		if opened != .None {return {}, job_refusal(opened), opened == .Busy, false}
 		set, listed := catalog.enumerate_active(&reader, caller, context.allocator)
-		if listed != .None {return {}, job_refusal(listed), listed == .Busy}
-		defer catalog.release_published(&set)
-		authority = set.authority
 		found := false
-		for &entry in set.entries[:set.count] {
-			if string(entry.id[:entry.id_len]) == workflow {
-				sequence, found = entry.sequence, true
+		if listed == .None {
+			authority = set.authority
+			for &entry in set.entries[:set.count] {
+				if string(entry.id[:entry.id_len]) == workflow {
+					sequence, found = entry.sequence, true
+				}
 			}
+			catalog.release_published(&set)
 		}
-		if !found {return {}, .Refused, false}
+		closed := job_close_owner(&reader, .Reader)
+		if closed == .Retained {kept^ = reader}
+		if listed != .None {return {}, job_refusal(listed), listed == .Busy && closed == .Closed, false}
+		if closed != .Closed || !found {return {}, .Refused, false, false}
 	}
 	owner, opened := catalog.open(root, .Existing, context.allocator)
-	if opened != .None {return {}, job_refusal(opened), opened == .Busy}
+	if opened != .None {return {}, job_refusal(opened), opened == .Busy, false}
 	expected := catalog.Snapshot{authority = authority, id = workflow, sequence = sequence}
-	selection, selected := catalog.select_durable(&owner, caller, expected, nil, {}, context.allocator)
+	selection, selected := catalog.select_durable(&owner, caller, expected, digests, {}, context.allocator)
 	if selected != .None {
-		_ = catalog.close(&owner)
-		return {}, job_refusal(selected), selected == .Busy
+		closed := job_close_owner(&owner, .Owner)
+		if closed == .Retained {kept^ = owner}
+		moved := reused && closed == .Closed && selected != .Busy && selected != .Out_Of_Memory
+		return {}, job_refusal(selected), selected == .Busy && closed == .Closed, moved
 	}
-	checked := catalog.durable_check(&selection)
-	revision := selection.revision
-	instance := selection.instance
+	// Without a listing the publication rule is asked of the head itself.
+	checked := catalog.durable_publishable(&selection) if reused else catalog.durable_check(&selection)
+	selection_revision := selection.revision
+	selection_instance := selection.instance
 	compiled: ^flowrun.Plan
 	code := flowrun.Code.None
-	if plan != nil && checked == .None {compiled, code = flowrun.plan_compile(selection.bytes, plans)}
+	if wanted && checked == .None {compiled, code = flowrun.plan_compile(selection.bytes, plans)}
 	// The message goes into the verified bytes after they compiled unchanged, and
 	// the result is compiled again. It is never cut.
-	if message != nil && checked == .None && code == .None && plan != nil {
+	if message != nil && checked == .None && code == .None && wanted {
 		context.temp_allocator = message.memory if message.memory.procedure != nil else context.temp_allocator
 		text := strings.builder_make(context.temp_allocator)
 		filled, understood := cli.fill_message(string(selection.bytes), message.text, &text)
@@ -336,37 +540,38 @@ job_admit_once :: proc(config_root, store_root, workflow: string, plan: ^^flowru
 			}
 		}
 	}
-	released := catalog.durable_release(&selection)
+	released := job_close_selection(&selection)
+	if released == .Retained {kept^ = owner}
 	// Lack of memory comes before every other verdict and is never retried.
-	if code == .Out_Of_Memory || checked == .Out_Of_Memory || released == .Out_Of_Memory {
+	if code == .Out_Of_Memory || checked == .Out_Of_Memory {
 		flowrun.plan_release(&compiled)
-		return {}, .Out_Of_Memory, false
+		return {}, .Out_Of_Memory, false, false
 	}
 	refused := message != nil && message.refused
-	if checked != .None || released != .None || code != .None || refused {
+	if checked != .None || released != .Closed || code != .None || refused {
 		flowrun.plan_release(&compiled)
-		return {}, .Refused, checked == .Busy
+		moved := reused && released == .Closed && (checked == .Missing || checked == .Conflict)
+		return {}, .Refused, checked == .Busy && released == .Closed, moved
 	}
 	// The strings are checked before anything is published: a failed encoding
 	// would leave a binding that names nothing.
 	authority_hex, authority_ok := job_hex(authority[:])
-	revision_hex, revision_ok := job_hex(revision[:])
-	instance_hex, instance_ok := job_hex(instance[:])
+	revision_hex, revision_ok := job_hex(selection_revision[:])
+	instance_hex, instance_ok := job_hex(selection_instance[:])
 	if !authority_ok || !revision_ok || !instance_ok {
 		flowrun.plan_release(&compiled)
-		return {}, .Out_Of_Memory, false
+		return {}, .Out_Of_Memory, false, false
 	}
-	if plan != nil {plan^ = compiled}
+	fact^ = {authority, sequence, selection_revision, selection_instance}
+	compiled_out^ = compiled
 	return host.Binding {
-			config_root = config_root,
-			store_root = store_root,
 			authority = authority_hex,
-			workflow = workflow,
 			sequence = sequence,
 			revision = revision_hex,
 			instance = instance_hex,
 		},
 		.Admitted,
+		false,
 		false
 }
 

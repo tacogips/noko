@@ -349,32 +349,84 @@ settings_present :: proc(p: ^Profile) -> (present: bool, r: Reason) {
 	return found, .None
 }
 
+// How many complete reads a reader makes while writers keep replacing the file.
+@(private)
+SETTINGS_READS :: 8
+
+// The steps of one read at which a test lets a second writer act.
+@(private)
+Read_Point :: enum u8 {
+	Before_Open,
+	Opened,
+	Before_Read,
+	After_Read,
+}
+
+when ODIN_TEST {
+	@(private, thread_local)
+	read_seam: proc(point: Read_Point)
+}
+
+@(private)
+read_reached :: proc(point: Read_Point) {
+	when ODIN_TEST {
+		if read_seam != nil {read_seam(point)}
+	}
+}
+
+// Proof that another file was renamed over the opened one: the opened file has no
+// link left and the name binds a different file.
+@(private)
+replaced :: proc(dir: i32, name: ^Cname, fd: i32) -> bool {
+	held, ok := fd_meta(fd)
+	if !ok || held.links != 0 {return false}
+	now, nok, found := named_meta(dir, cptr(name))
+	return nok && found && (now.inode != held.inode || now.device != held.device)
+}
+
 // Admit the settings file: check, bounded nonblocking no-follow read, and an
-// unchanged-binding verification. Missing never creates.
+// unchanged-binding verification. Missing never creates. A read that a publication
+// overtook is made again from the start, so the result is one complete revision,
+// or .Busy when every attempt was overtaken. No lock is taken.
 @(private)
 read_settings :: proc(p: ^Profile) -> (s: Settings, r: Reason) {
+	for _ in 0 ..< SETTINGS_READS {
+		moved: bool
+		s, r, moved = read_settings_once(p)
+		if !moved {return}
+	}
+	return {}, .Busy
+}
+
+@(private = "file")
+read_settings_once :: proc(p: ^Profile) -> (s: Settings, r: Reason, moved: bool) {
 	c := cname(SETTINGS_NAME)
 	_, ok, found := named_meta(p.dir, cptr(&c))
-	if !ok {return {}, .IO}
-	if !found {return {}, .Missing}
+	if !ok {return {}, .IO, false}
+	if !found {return {}, .Missing, false}
+	read_reached(.Before_Open)
 	fd := i32(posix.openat(posix.FD(p.dir), cptr(&c), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
-	if fd < 0 {return {}, open_error()}
+	if fd < 0 {return {}, open_error(), false}
 	defer close_fd(fd)
+	read_reached(.Opened)
 	m, pok := file_private(fd, p.device)
-	if !pok {return {}, .Unsafe}
+	if !pok {return {}, .Unsafe, replaced(p.dir, &c, fd)}
 	nm, nok, nfound := named_meta(p.dir, cptr(&c))
-	if !nok || !nfound || nm.inode != m.inode || nm.device != m.device {return {}, .Unsafe}
-	if m.size == 0 || m.size > MAX_SETTINGS_BYTES {return {}, .Invalid}
+	if !nok || !nfound || nm.inode != m.inode || nm.device != m.device {return {}, .Unsafe, replaced(p.dir, &c, fd)}
+	if m.size == 0 || m.size > MAX_SETTINGS_BYTES {return {}, .Invalid, false}
 	buf: [MAX_SETTINGS_BYTES + 1]u8
+	read_reached(.Before_Read)
 	n, rok := read_fd_exact(fd, buf[:m.size + 1])
-	if !rok {return {}, .IO}
-	if u64(n) != m.size {return {}, .Unsafe} // changed while reading
+	read_reached(.After_Read)
+	if !rok {return {}, .IO, false}
+	if u64(n) != m.size {return {}, .Unsafe, false} // changed while reading
 	m2, ok2 := fd_meta(fd)
 	nm2, nok2, nfound2 := named_meta(p.dir, cptr(&c))
 	if !ok2 || m2.size != m.size || m2.inode != m.inode || !nok2 || !nfound2 || nm2.inode != m.inode || nm2.links != 1 {
-		return {}, .Unsafe
+		return {}, .Unsafe, replaced(p.dir, &c, fd)
 	}
-	return parse_settings(buf[:n])
+	s, r = parse_settings(buf[:n])
+	return
 }
 
 @(private)

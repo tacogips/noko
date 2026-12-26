@@ -7,6 +7,7 @@ import "core:crypto/ed25519"
 import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
+import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -2276,4 +2277,11 @@ a_signed_action_is_prepared_before_it_is_acquired :: proc(t: ^testing.T) {
 		testing.expectf(t, result.code == EXIT_FAILURE && strings.contains(result.diagnostic, "differs from signed action"), "%d %s", result.code, result.diagnostic)
 		testing.expect(t, faults.launches == 0 && !exists(words))
 	}
+}
+
+// The decimal process ID, under which an earlier build named its stages.
+@(private = "file")
+process_name :: proc() -> string {
+	digits: [24]u8
+	return strings.clone(strconv.write_uint(digits[:], u64(posix.getpid()), 10))
 }

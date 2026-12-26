@@ -1,7 +1,6 @@
 package catalog
 
 import "core:mem"
-import "core:sys/posix"
 import fp "../flowplan"
 import host "../planhost"
 
@@ -74,21 +73,50 @@ durable_check :: proc(s: ^Durable_Selection) -> Error {
  return .None
 }
 
-// Wipes the copy, closes the pin and the owner. This is the single release
-// point, so a second call changes nothing and reports invalid input. A failed
-// close quarantines the owner and is never retried.
+// durable_check, and also the rule of a listing: the selected head is still
+// user owned and unclaimed. For a caller that selected without enumerating.
+durable_publishable :: proc(s: ^Durable_Selection) -> Error {
+ if e := durable_check(s); e != .None { return e }
+ head, exists, err := query_head(s.owner, string(s.id_buf[:s.id_len]))
+ if err != .None { return err }
+ return .None if exists && publishable(head) else .Missing
+}
+
+// durable_release_checked for a caller that does not act on the owner state.
+// Fails for a pin that did not close and for an owner that is retained; a
+// descriptor error after SQLite has closed is not reported here.
 durable_release :: proc(s: ^Durable_Selection) -> Error {
- if s == nil || !s.live { return .Invalid_Input }
+ state, pin_released, err := durable_release_with(s, release_descriptor, nil)
+ if state == .Cleanup_Failed && pin_released { return .None }
+ return err
+}
+
+// Wipes the copy, closes the pin and the owner. This is the single release
+// point: the selection is consumed whatever fails, so a second call changes
+// nothing and reports invalid input, and no close is retried here. state says
+// what became of the owner. Retained means that its SQLite is still open and it
+// still holds every descriptor, so its roots must stay open until close_checked
+// closes it; it is quarantined. err is set for any failure, also of the pin
+// alone. A call for a selection that holds nothing returns Retained with
+// Invalid_Input.
+durable_release_checked :: proc(s: ^Durable_Selection) -> (state: Close_State, err: Error) {
+ state, _, err = durable_release_with(s, release_descriptor, nil)
+ return
+}
+
+// release is the seam of the tests. It is called once per descriptor, the pin
+// first.
+@(private)
+durable_release_with :: proc(s: ^Durable_Selection, release: proc(fd: i32, data: rawptr) -> bool, data: rawptr) -> (state: Close_State, pin_released: bool, err: Error) {
+ if s == nil || !s.live { return .Retained, false, .Invalid_Input }
  if s.bytes != nil { mem.zero_slice(s.bytes); delete(s.bytes, s.allocator) }
- result := Error.None
- if posix.close(posix.FD(s.pin_fd)) != .OK { result = .Write_Failed }
- o := s.owner
- if o != nil {
-  if ce := close(o); ce != .None {
-   o.quarantined = true
-   if result == .None { result = ce }
-  }
+ pin_released = release(s.pin_fd, data)
+ state = .Closed
+ if o := s.owner; o != nil {
+  state, err = close_with(o, release, data)
+  if state == .Retained { o.quarantined = true }
  }
+ if !pin_released { err = .Write_Failed }
  s^ = {}
- return result
+ return
 }

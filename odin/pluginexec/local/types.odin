@@ -35,7 +35,10 @@ Install_Point :: enum u8 {
 	Sidecar_Opened,
 	Store_Bound, // a reconciliation holds its store and has not read it
 	Stdin_Created, // the private input file of one launch exists and is empty
-	Before_Transaction, // an install has made its stores and holds no lock
+	Before_Transaction, // an install has made the user store and holds no lock
+	Pinned, // the executable copy of one launch exists and its child is not started
+	Claimed, // a private file of one launch was just claimed and is empty
+	Before_Discard, // the child of one launch is reaped and its copy not yet removed
 }
 
 // How a test breaks the lookup of the locked root. Zero breaks nothing.
@@ -114,6 +117,7 @@ Faults :: struct {
 	clear_sync:                        bool, // the removal of an intent is not synced
 	recover_reads:                     int, // installed folders a reconciliation opened
 	stdin_write:                       bool, // buffering input fails after part of one write
+	copy_write:                        bool, // writing or syncing the executable copy fails
 	// When set, argument lists and everything a child is started with come from here.
 	launch_memory:                     runtime.Allocator,
 	// Refuse the lost_pin_at-th allocation, from one, of the lost_pin-th

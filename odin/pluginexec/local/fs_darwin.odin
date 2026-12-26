@@ -7,7 +7,6 @@ package pluginexec_local
 import "base:runtime"
 import "core:crypto/sha2"
 import "core:slice"
-import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
@@ -413,13 +412,6 @@ rename_in :: proc(dir, from, to: string, refuse_rename := false, refuse_sync := 
 	if refuse_rename || posix.renameat(fd, cstr(from), fd, cstr(to)) != .OK {return .Unpublished}
 	if refuse_sync || posix.fsync(fd) != .OK {return .Visible}
 	return .Durable
-}
-
-// The decimal process ID, used to keep private scratch names apart.
-@(private)
-process_name :: proc() -> string {
-	digits: [24]u8
-	return strings.clone(strconv.write_uint(digits[:], u64(posix.getpid()), 10))
 }
 
 // Atomic private replacement of dir/name through an owned stage. Only an

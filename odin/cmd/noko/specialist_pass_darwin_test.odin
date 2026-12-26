@@ -52,6 +52,14 @@ Pass_Fixture :: struct {
 	// What the seams saw.
 	reads:          int,
 	claims:         Claim_Hook,
+	// Stands for a signal, and how often a claim was about to be made.
+	stopping:       bool,
+	held_claims:    int,
+	settles:        int,
+	// The second preparation: the job whose read fails, the job that reads
+	// another payload than its preflight and how many reads there were.
+	broken_preview, changed_preview: string,
+	previews:       int,
 }
 
 // The before_claim hook and the takeover by B. A zero status is Ok, so only
@@ -437,6 +445,366 @@ specialist_preflight_skips_a_refused_middle_job :: proc(t: ^testing.T) {
 	expect_job(t, &f, "a", "completed", 3)
 	expect_job(t, &f, "b", "queued", 0)
 	expect_job(t, &f, "c", "completed", 3)
+}
+
+// A release that reports an error refuses a valid job, starts nothing and keeps
+// no plan. The next pass with healthy releases runs it.
+@(test)
+specialist_pass_retries_after_a_failed_release :: proc(t: ^testing.T) {
+	f: Pass_Fixture
+	defer pass_close(&f)
+	if !pass_open(t, &f, {{"a", RUN_PLAIN}}) {return}
+	defer job_release_seam = nil
+	for which in ([4]Job_Release{.Reader, .Selection, .Config_Root, .Store_Root}) {
+		faults := Job_Release_Faults{fail = {which}}
+		job_release_seam = &faults
+		reason, fatal := spec_queued_work(&f.ctx, &f.work)
+		job_release_seam = nil
+		testing.expectf(t, reason == "workflow selection failed" && !fatal && len(f.work) == 0, "%v: %s %v", which, reason, fatal)
+		testing.expect(t, !job_held.live)
+		expect_job(t, &f, "a", "queued", 0)
+	}
+	testing.expect_value(t, pass(&f), "")
+	expect_job(t, &f, "a", "completed", 3)
+}
+
+// Publishes another revision of the plain workflow between preflight and run.
+@(private = "file")
+revise_plain :: proc(t: ^testing.T, f: ^Pass_Fixture) -> bool {
+	config_path, store_path: string
+	config_ok, store_ok: bool
+	config_path, config_ok = joined(f.wd, "/.noko/config")
+	store_path, store_ok = joined(f.wd, "/state")
+	if !testing.expect(t, config_ok && store_ok) {return false}
+	dirs := Directories{-1, -1}
+	defer directories_close(t, &dirs)
+	if !testing.expect(t, directories_open(&dirs, config_path, store_path, open_directory, nil)) {return false}
+	root, rooted := verified_root(dirs)
+	if !testing.expect(t, rooted) {return false}
+	owner, opened := catalog.open(root, .Existing, context.allocator)
+	if !testing.expect_value(t, opened, catalog.Error.None) {return false}
+	revised, _ := strings.replace(PLAIN, `"one"`, `"two"`, 1, context.temp_allocator)
+	items := [1]catalog.Change_Item{{id = "plain", bytes = transmute([]u8)revised, expected = {authority = owner.root.authority, id = "plain", sequence = 1}}}
+	key: catalog.Request_ID
+	key[0] = 2
+	receipt, applied := catalog.apply(&owner, catalog.Caller{principal = "local", author = true}, key, catalog.Change{intent = .Update, items = items[:], reason = "revise"}, context.allocator)
+	if applied == .None {release_receipt(&receipt)}
+	closed := catalog.close(&owner)
+	return testing.expect(t, applied == .None && closed == .None)
+}
+
+// Q jobs keep no plan after their preflight, are prepared one at a time and
+// enumerate the catalog once for each workflow, in listing order.
+@(test)
+specialist_pass_holds_one_plan_and_scans_once_per_workflow :: proc(t: ^testing.T) {
+	ids := [8]string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	peaks: [2]i64
+	for count, round in ([2]int{2, 8}) {
+		for mixed in ([2]bool{false, true}) {
+			jobs: [8][2]string
+			for i in 0 ..< count {jobs[i] = {ids[i], RUN_ECHO if mixed && i % 2 == 1 else RUN_PLAIN}}
+			f: Pass_Fixture
+			defer pass_close(&f)
+			if !pass_open(t, &f, jobs[:count]) {return}
+			selections := Job_Selections{facts = make(map[string]Job_Fact, 16, context.temp_allocator)}
+			f.ctx.selections = &selections
+			tracking: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&tracking, context.allocator)
+			defer mem.tracking_allocator_destroy(&tracking)
+			defer f.faults.plans = {}
+			f.faults.plans = mem.tracking_allocator(&tracking)
+			job_scans = 0
+			reason, fatal := spec_queued_work(&f.ctx, &f.work)
+			testing.expect(t, reason == "" && !fatal, reason)
+			testing.expect_value(t, len(tracking.allocation_map), 0)
+			for item in f.work {testing.expect(t, item.prepared.plan == nil)}
+			testing.expect_value(t, job_scans, 2 if mixed else 1)
+			failed, broken := spec_queued_pass(&f.ctx, &f.store, &f.lease, f.work[:], &f.report)
+			testing.expect(t, failed == "" && !broken, failed)
+			testing.expect_value(t, job_scans, 2 if mixed else 1)
+			testing.expect_value(t, len(tracking.allocation_map), 0)
+			if !mixed {peaks[round] = tracking.peak_memory_allocated}
+			testing.expect_value(t, len(f.report.executed), count)
+			for id, i in f.report.executed {testing.expect_value(t, id, ids[i])}
+		}
+	}
+	// Four times the jobs hold no more at once.
+	testing.expect_value(t, peaks[1], peaks[0])
+}
+
+// A head that moved after the preflight refuses its job and no other.
+@(test)
+specialist_pass_claims_only_what_its_preflight_admitted :: proc(t: ^testing.T) {
+	for skip in ([2]bool{false, true}) {
+		f: Pass_Fixture
+		defer pass_close(&f)
+		if !pass_open(t, &f, {{"a", RUN_PLAIN}, {"b", RUN_ECHO}}) {return}
+		selections := Job_Selections{facts = make(map[string]Job_Fact, 16, context.temp_allocator)}
+		f.ctx.selections = &selections
+		reason, fatal := spec_queued_work(&f.ctx, &f.work)
+		testing.expect(t, reason == "" && !fatal, reason)
+		if !revise_plain(t, &f) {return}
+		job_scans = 0
+		refused, broken := spec_queued_pass(&f.ctx, &f.store, &f.lease, f.work[:], &f.report, skip)
+		testing.expect_value(t, refused, CHANGED_SINCE_PREFLIGHT)
+		testing.expect(t, !broken)
+		// The remembered head was stale and is read again, once.
+		testing.expect_value(t, job_scans, 1)
+		expect_job(t, &f, "a", "queued", 0)
+		expect_job(t, &f, "b", "completed" if skip else "queued", 3 if skip else 0)
+		testing.expect_value(t, len(f.report.executed), 1 if skip else 0)
+	}
+}
+
+// Sets the stop flag when one plan allocation, counted from one, is made. Zero
+// sets it never.
+// lifetime: as Plan_Memory.
+@(private = "file")
+Stop_Memory :: struct {
+	memory:  Plan_Memory,
+	stop_at: int,
+	stop:    ^bool,
+}
+
+@(private = "file")
+stop_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	m := (^Stop_Memory)(data)
+	bytes, error := plan_proc(&m.memory, mode, size, alignment, old_memory, old_size, loc)
+	if m.stop_at != 0 && m.memory.calls == m.stop_at {m.stop^ = true}
+	return bytes, error
+}
+
+// lifetime: dispatch_id is borrowed for this call only.
+@(private = "file")
+stop_under_lock :: proc(dispatch_id: string) {
+	f := seam_fixture
+	f.held_claims += 1
+	f.stopping = true
+}
+
+// A stop that arrives after the loop looked, during the second preparation or
+// under the run lock, claims nothing. A later pass completes the job once.
+@(test)
+specialist_pass_leaves_a_job_queued_on_a_stop_before_its_claim :: proc(t: ^testing.T) {
+	for under_lock in ([2]bool{false, true}) {
+		for matrix_form in ([2]bool{false, true}) {
+			f: Pass_Fixture
+			defer pass_close(&f)
+			if !pass_open(t, &f, {{"a", RUN_PLAIN}}) {return}
+			memory := Stop_Memory{stop = &f.stopping}
+			mem.tracking_allocator_init(&memory.memory.tracking, context.allocator)
+			memory.memory.tracking.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+			defer mem.tracking_allocator_destroy(&memory.memory.tracking)
+			// Before the allocator ends.
+			defer f.faults.plans = {}
+			f.faults.plans = {stop_proc, &memory}
+			// What one preflight allocates, to find the second preparation.
+			reason, fatal := spec_queued_work(&f.ctx, &f.work)
+			testing.expect(t, reason == "" && !fatal, reason)
+			preflight := memory.memory.calls
+			if !testing.expect(t, preflight > 0) {return}
+			if matrix_form {pass_release_work(&f)}
+			memory.memory.calls = 0
+			f.faults.stop = &f.stopping
+			if under_lock {
+				f.faults.before_claim = stop_under_lock
+			} else {
+				memory.stop_at = preflight + 1 if matrix_form else 1
+			}
+			broken: bool
+			if matrix_form {
+				reason = pass(&f)
+			} else {
+				reason, broken = spec_queued_pass(&f.ctx, &f.store, &f.lease, f.work[:], &f.report)
+			}
+			testing.expect_value(t, reason, "")
+			testing.expect(t, !broken)
+			testing.expect(t, f.stopping, "the stop was never set")
+			testing.expect_value(t, f.held_claims, 1 if under_lock else 0)
+			testing.expect_value(t, len(f.report.executed), 0)
+			expect_job(t, &f, "a", "queued", 0)
+			pass_release_work(&f)
+			testing.expect_value(t, len(memory.memory.tracking.allocation_map), 0)
+			testing.expect_value(t, len(memory.memory.tracking.bad_free_array), 0)
+
+			f.stopping, memory.stop_at = false, 0
+			f.faults.before_claim = nil
+			testing.expect_value(t, pass(&f), "")
+			testing.expect_value(t, len(f.report.executed), 1)
+			expect_job(t, &f, "a", "completed", 3)
+		}
+	}
+}
+
+@(private = "file")
+counted_settle :: proc(store: ^host.Store, limit: i64) -> (i64, host.Status) {
+	seam_fixture.settles += 1
+	return host.settle_cancelled(store, limit)
+}
+
+// lifetime: the ids are borrowed for this call only.
+@(private = "file")
+faulted_preview :: proc(store: ^host.Store, dispatch_id: string) -> (host.Dispatch_Start, host.Status) {
+	f := seam_fixture
+	f.previews += 1
+	if dispatch_id == f.broken_preview {return {}, .Store_Failed}
+	start, status := host.dispatch_preview(store, dispatch_id)
+	if dispatch_id == f.changed_preview {start.payload = `{"variables":{},"workflow":"plain"}`}
+	return start, status
+}
+
+// After a fatal second preparation the Matrix pass settles, renews and sends
+// nothing, also when an earlier job was only skipped.
+@(test)
+specialist_matrix_does_nothing_after_a_fatal_job :: proc(t: ^testing.T) {
+	Fault :: enum {
+		Preview,
+		Plan,
+		Scratch,
+		Preview_After_A_Skip,
+	}
+	for fault in Fault {
+		f: Pass_Fixture
+		defer pass_close(&f)
+		if !pass_open(t, &f, {{"a", RUN_PLAIN}, {"b", RUN_PLAIN}, {"c", RUN_PLAIN}}) {return}
+		cancel_c(t, &f)
+		memory: Plan_Memory
+		mem.tracking_allocator_init(&memory.tracking, context.allocator)
+		memory.tracking.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+		defer mem.tracking_allocator_destroy(&memory.tracking)
+		defer f.faults.plans = {}
+		f.faults.plans = {plan_proc, &memory}
+		reason, fatal := spec_queued_work(&f.ctx, &f.work)
+		testing.expect(t, reason == "" && !fatal, reason)
+		preflight := memory.calls
+		pass_release_work(&f)
+		memory.calls = 0
+		f.faults.settle = counted_settle
+		f.faults.preview = faulted_preview
+		want := "state store failed"
+		switch fault {
+		case .Preview:
+			f.broken_preview = "a"
+		case .Plan:
+			memory.fail_at, want = preflight + 1, OUT_OF_MEMORY
+		case .Scratch:
+			f.faults.no_scratch, want = true, OUT_OF_MEMORY
+		case .Preview_After_A_Skip:
+			f.changed_preview, f.broken_preview = "a", "b"
+		}
+		testing.expect_value(t, pass(&f), want)
+		switch fault {
+		case .Preview: testing.expect_value(t, f.previews, 1)
+		case .Plan: testing.expect(t, memory.calls >= memory.fail_at, "the fault was not reached")
+		case .Scratch: testing.expect_value(t, f.previews, 0)
+		case .Preview_After_A_Skip: testing.expect_value(t, f.previews, 2)
+		}
+		testing.expect_value(t, f.settles, 0)
+		testing.expect_value(t, f.deliveries, 0)
+		testing.expect_value(t, len(f.report.executed), 0)
+		expect_job(t, &f, "a", "queued", 0)
+		expect_job(t, &f, "b", "queued", 0)
+		expect_job(t, &f, "c", "cancel_requested", 1)
+		pass_release_work(&f)
+		testing.expect_value(t, len(memory.tracking.allocation_map), 0)
+		testing.expect_value(t, len(memory.tracking.bad_free_array), 0)
+
+		// Without the fault the same store is worked off, settled and sent.
+		memory.fail_at = 0
+		f.broken_preview, f.changed_preview, f.faults.no_scratch = "", "", false
+		testing.expect_value(t, pass(&f), "")
+		testing.expect_value(t, f.settles, 1)
+		testing.expect_value(t, f.deliveries, 1)
+		expect_job(t, &f, "a", "completed", 3)
+		expect_job(t, &f, "b", "completed", 3)
+	}
+}
+
+// Counts the bytes asked of an allocator, or refuses every request.
+// lifetime: the test owns it and keeps backing alive while it is in a context.
+@(private = "file")
+Outer_Memory :: struct {
+	backing:     mem.Allocator,
+	bytes, hits: int,
+	refuse:      bool,
+}
+
+@(private = "file")
+outer_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	m := (^Outer_Memory)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if m.refuse {
+			m.hits += 1
+			return nil, .Out_Of_Memory
+		}
+		m.bytes += size
+	}
+	return m.backing.procedure(m.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// A run reads the payload several times. None of that stays with the pass: its
+// scratch is as large as the largest job, whatever the number of jobs.
+@(test)
+specialist_pass_scratch_is_bounded_by_one_job :: proc(t: ^testing.T) {
+	PADDING :: 64 * 1024
+	ids := [8]string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	peaks: [2][2]uint
+	for padding, size in ([2]int{16, PADDING}) {
+		pad, padded := strings.repeat("x", padding, context.temp_allocator)
+		payload, joined_up := strings.concatenate({`{"variables":{"pad":"`, pad, `"},"workflow":"plain"}`}, context.temp_allocator)
+		if !testing.expect(t, padded == nil && joined_up == nil) {return}
+		for count, round in ([2]int{2, 8}) {
+			jobs: [8][2]string
+			for i in 0 ..< count {jobs[i] = {ids[i], payload}}
+			f: Pass_Fixture
+			defer pass_close(&f)
+			if !pass_open(t, &f, jobs[:count]) {return}
+			selections := Job_Selections{facts = make(map[string]Job_Fact, 16, context.temp_allocator)}
+			f.ctx.selections = &selections
+			reason, fatal := spec_queued_work(&f.ctx, &f.work)
+			testing.expect(t, reason == "" && !fatal, reason)
+			outer := Outer_Memory{backing = context.temp_allocator}
+			failed: string
+			broken: bool
+			{
+				context.temp_allocator = {outer_proc, &outer}
+				failed, broken = spec_queued_pass(&f.ctx, &f.store, &f.lease, f.work[:], &f.report)
+			}
+			testing.expect(t, failed == "" && !broken, failed)
+			testing.expectf(t, outer.bytes < 4096, "%d jobs of %d left %d bytes", count, padding, outer.bytes)
+			peaks[size][round] = spec_scratch_peak
+			testing.expect_value(t, len(f.report.executed), count)
+			for id, i in f.report.executed {testing.expect_value(t, id, ids[i])}
+		}
+		// Four times the jobs hold no more, up to the alignment of one job.
+		testing.expect(t, peaks[size][1] <= peaks[size][0] + 4096, "the scratch grew with the jobs")
+	}
+	testing.expect(t, peaks[1][0] >= PADDING, "the run did not use the scratch")
+	testing.expect(t, peaks[0][0] < peaks[1][0])
+
+	// The text of a failed run is formed in the scratch and kept past it.
+	for refuse in ([2]bool{false, true}) {
+		f: Pass_Fixture
+		defer pass_close(&f)
+		if !pass_open(t, &f, {{"a", RUN_PLAIN}, {"b", RUN_FAILS}, {"c", RUN_PLAIN}}) {return}
+		reason, fatal := spec_queued_work(&f.ctx, &f.work)
+		testing.expect(t, reason == "" && !fatal, reason)
+		outer := Outer_Memory{backing = context.temp_allocator, refuse = refuse}
+		failed: string
+		broken: bool
+		{
+			context.temp_allocator = {outer_proc, &outer}
+			failed, broken = spec_queued_pass(&f.ctx, &f.store, &f.lease, f.work[:], &f.report)
+		}
+		testing.expect_value(t, failed, OUT_OF_MEMORY if refuse else "specialist workflow did not complete: failed")
+		testing.expect_value(t, broken, refuse)
+		testing.expect_value(t, outer.hits, 1 if refuse else 0)
+		testing.expect_value(t, len(f.report.executed), 1)
+		if len(f.report.executed) == 1 {testing.expect_value(t, f.report.executed[0], "a")}
+		expect_job(t, &f, "b", "failed", 3)
+		expect_job(t, &f, "c", "queued", 0)
+	}
 }
 
 // Fails one plan allocation, counted from one, over a tracking allocator that
@@ -1029,6 +1397,8 @@ specialist_preflight_stops_on_an_unproven_grant :: proc(t: ^testing.T) {
 	testing.expect_value(t, reason, "")
 	testing.expect(t, !fatal)
 	if !testing.expect_value(t, len(f.work), 2) {return}
+	// What job a was admitted as, for the partial list of the last fault.
+	healthy_pin := f.work[0].prepared.pin
 	pass_release_work(&f)
 	total := memory.calls
 	// Two equal jobs; the grant is checked after the catalog of each.
@@ -1104,15 +1474,21 @@ specialist_preflight_stops_on_an_unproven_grant :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(plans.tracking.bad_free_array), 0)
 	testing.expect(t, testfds.same(before), "a grant check kept a descriptor")
 
-	// The first grant allocation of job b fails: the plan of job a stays held,
-	// and the deferred release is all that frees it.
+	// The first grant allocation of job b fails: job a stays in the list with
+	// its pin alone, because a queued preflight releases every plan.
 	memory = {fail_at = total / 2 + plain / 2 + 1}
 	job_probe_seam = {scratch = {digit_proc, &memory}}
 	reason, fatal = spec_queued_work(&f.ctx, &f.work)
 	testing.expect_value(t, reason, OUT_OF_MEMORY)
 	testing.expect(t, fatal)
-	testing.expect_value(t, len(f.work), 1)
-	testing.expect(t, len(plans.tracking.allocation_map) > 0, "no plan was held")
+	testing.expect(t, memory.calls >= memory.fail_at, "the fault was not reached")
+	if testing.expect_value(t, len(f.work), 1) {
+		testing.expect_value(t, f.work[0].dispatch_id, "a")
+		testing.expect(t, f.work[0].prepared.pin == healthy_pin, "job a lost its pin")
+		testing.expect(t, f.work[0].prepared.plan == nil, "a queued preflight kept a plan")
+	}
+	testing.expect_value(t, len(plans.tracking.allocation_map), 0)
+	testing.expect_value(t, len(plans.tracking.bad_free_array), 0)
 	before_end = true
 }
 

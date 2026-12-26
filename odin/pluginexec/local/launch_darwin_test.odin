@@ -7,10 +7,14 @@ package pluginexec_local
 
 import "core:c"
 import "core:fmt"
+import "core:mem"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 import "core:time"
+import reg "../../pluginregistry"
 import "../../specialisthost/testfds"
 
 @(private = "file")
@@ -528,4 +532,257 @@ a_lost_executable_read_is_not_drift :: proc(t: ^testing.T) {
 	if !testing.expect(t, posix.unlink(cstr(program)) == .OK && create_file(program, transmute([]u8)string("#!/bin/sh\nexit 0\n"), 0o700)) {return}
 	listed := run_plugin({"exec", "--list"}, w.env, context.temp_allocator)
 	testing.expectf(t, listed.code == EXIT_OK && listed.out == "hello\n" && strings.contains(listed.diagnostic, "skipping plugin wave"), "%s", listed.diagnostic)
+}
+
+// One launch on its own thread, held where its copy exists and its child does
+// not. lifetime: owned by the test frame, which joins the thread before it ends.
+@(private = "file")
+Held_Launch :: struct {
+	root:            string,
+	script:          string,
+	word, target:    string,
+	pinned, release: sync.Sema,
+	code:            int,
+	copies:          int,
+}
+
+@(private = "file")
+hold_at_pin :: proc(data: rawptr, point: Install_Point) {
+	h := (^Held_Launch)(data)
+	if point != .Pinned {return}
+	h.copies += 1
+	sync.sema_post(&h.pinned)
+	sync.sema_wait(&h.release)
+}
+
+@(private = "file")
+launch_held :: proc(h: ^Held_Launch) {
+	context.allocator = context.temp_allocator
+	faults := Faults{at = hold_at_pin, data = h}
+	s := Session{env = {fault = &faults}}
+	store := Store{root = h.root}
+	record := reg.Record{id = "demo", root_path = h.root}
+	h.code = launch(&s, {store = &store, record = &record}, transmute([]u8)h.script, {h.word, h.target}, h.root, true, "held")
+	// A launch that never pinned must not leave the test waiting.
+	if h.copies == 0 {sync.sema_post(&h.pinned)}
+}
+
+@(test)
+launches_of_one_process_keep_their_own_copy :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w, made := make_world(t)
+	if !made {return}
+	defer remove_world(w)
+	state, prepared := state_folder(t, w)
+	if !prepared {return}
+	SENTINEL :: "another caller's file"
+	sentinel := join(state, ".pinned")
+	if !testing.expect(t, create_file(sentinel, transmute([]u8)string(SENTINEL), 0o600)) {return}
+
+	first := Held_Launch{root = w.root, script = "#!/bin/sh\nprintf 'first:%s' \"$1\" > \"$2\"\nexit 3\n", word = "alpha", target = join(w.root, "first-out")}
+	second := Held_Launch{root = w.root, script = "#!/bin/sh\nprintf 'second:%s' \"$1\" > \"$2\"\nexit 4\n", word = "beta", target = join(w.root, "second-out")}
+	// lifetime: both threads are joined below, before first and second end.
+	one := thread.create_and_start_with_poly_data(&first, launch_held)
+	if !testing.expect(t, one != nil) {return}
+	sync.sema_wait(&first.pinned)
+	// lifetime: second is this frame's and two is joined before it returns.
+	two := thread.create_and_start_with_poly_data(&second, launch_held)
+	if !testing.expect(t, two != nil) {
+		sync.sema_post(&first.release)
+		thread.destroy(one)
+		return
+	}
+	sync.sema_wait(&second.pinned)
+
+	// Both copies exist. The first launch runs and removes its own while the
+	// second is still held.
+	names, read := entry_names(state)
+	testing.expect(t, read && len(names) == 3, "the two launches do not hold one copy each")
+	sync.sema_post(&first.release)
+	thread.destroy(one)
+	names, read = entry_names(state)
+	testing.expect(t, read && len(names) == 2, "the first launch did not remove exactly its own copy")
+	sync.sema_post(&second.release)
+	thread.destroy(two)
+
+	testing.expect_value(t, first.code, 3)
+	testing.expect_value(t, second.code, 4)
+	out, _, status := read_file(first.target, 1 << 10)
+	testing.expect(t, status == .Ok && string(out) == "first:alpha")
+	out, _, status = read_file(second.target, 1 << 10)
+	testing.expect(t, status == .Ok && string(out) == "second:beta")
+
+	// A launch that fails after pinning leaves no copy either.
+	fail := Fail_At{backing = context.temp_allocator, at = 1}
+	faults := Faults{launch_memory = {fail_at_proc, &fail}}
+	s := Session{env = {fault = &faults}}
+	store := Store{root = w.root}
+	record := reg.Record{id = "demo", root_path = w.root}
+	code := launch(&s, {store = &store, record = &record}, transmute([]u8)first.script, {}, w.root, true, "failed")
+	testing.expect(t, code == EXIT_FAILURE && fail.hits == 1 && faults.launches == 0)
+
+	names, read = entry_names(state)
+	testing.expect(t, read && len(names) == 1, "a private copy stayed")
+	text, _, held := read_file(sentinel, 1 << 10)
+	testing.expect(t, held == .Ok && string(text) == SENTINEL)
+}
+
+// Refuses and counts every allocation once armed.
+// lifetime: the test owns it and keeps backing alive while it is in a context.
+@(private = "file")
+Armed_Memory :: struct {
+	backing:  mem.Allocator,
+	armed:    bool,
+	attempts: int,
+}
+
+@(private = "file")
+armed_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	m := (^Armed_Memory)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if m.armed {
+			m.attempts += 1
+			return nil, .Out_Of_Memory
+		}
+	}
+	return m.backing.procedure(m.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// What happens to the copy between the end of its child and its removal.
+@(private = "file")
+Before_Removal :: enum u8 {
+	Nothing,
+	Substituted,
+	Unremovable, // the folder refuses the unlink
+	Unreadable, // the folder refuses the look
+}
+
+// lifetime: the test owns it and every pointee for the whole launch.
+@(private = "file")
+Cleanup_Probe :: struct {
+	state: string,
+	memory: ^Armed_Memory, // armed at the first claim; nil arms nothing
+	act:    Before_Removal,
+}
+
+@(private = "file")
+probe_cleanup :: proc(data: rawptr, point: Install_Point) {
+	p := (^Cleanup_Probe)(data)
+	// For this hook alone.
+	context.allocator = context.temp_allocator
+	#partial switch point {
+	case .Claimed:
+		if p.memory != nil {p.memory.armed = true}
+	case .Before_Discard:
+		switch p.act {
+		case .Nothing:
+		case .Substituted:
+			names, _ := entry_names(p.state)
+			for name in names {
+				if !strings.has_prefix(name, ".pinned.") {continue}
+				path := join(p.state, name)
+				_ = posix.unlink(cstr(path))
+				_ = create_file(path, transmute([]u8)string("replacement"), 0o600)
+			}
+		case .Unremovable:
+			_ = posix.chmod(cstr(p.state), {.IRUSR, .IXUSR})
+		case .Unreadable:
+			_ = posix.chmod(cstr(p.state), {})
+		}
+	}
+}
+
+// The private files of a launch are removed without a further allocation, on
+// success and on every failure. A removal that fails is reported and never
+// replaces an earlier result; a file that took the name stays.
+@(test)
+a_private_copy_is_removed_without_allocation :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w, made := make_world(t)
+	if !made {return}
+	defer remove_world(w)
+	state, prepared := state_folder(t, w)
+	if !prepared {return}
+	SENTINEL :: "another caller's file"
+	sentinel := join(state, ".pinned")
+	if !testing.expect(t, create_file(sentinel, transmute([]u8)string(SENTINEL), 0o600)) {return}
+	before, listed := testfds.take()
+	if !testing.expect(t, listed) {return}
+	defer testfds.destroy(&before)
+
+	Row :: struct {
+		exit:               string,
+		write_fails, early: bool, // early: preparing the launch fails
+		refuse:             bool,
+		act:                Before_Removal,
+		code, launches:     int,
+		reported:           bool,
+	}
+	rows := [8]Row {
+		{exit = "0", refuse = true, code = EXIT_OK, launches = 1},
+		{exit = "3", refuse = true, code = 3, launches = 1},
+		{exit = "0", refuse = true, write_fails = true, code = EXIT_FAILURE},
+		{exit = "0", refuse = true, early = true, code = EXIT_FAILURE},
+		{exit = "0", act = .Substituted, code = EXIT_OK, launches = 1},
+		{exit = "0", act = .Unremovable, code = EXIT_FAILURE, launches = 1, reported = true},
+		{exit = "3", act = .Unremovable, code = 3, launches = 1, reported = true},
+		{exit = "0", act = .Unreadable, code = EXIT_FAILURE, launches = 1, reported = true},
+	}
+	for row, index in rows {
+		memory := Armed_Memory{backing = context.temp_allocator}
+		probe := Cleanup_Probe{state = state, act = row.act, memory = &memory if row.refuse else nil}
+		lost := Fail_At{backing = context.temp_allocator, at = 1}
+		faults := Faults{at = probe_cleanup, data = &probe, copy_write = row.write_fails, launch_memory = context.temp_allocator}
+		if row.early {faults.launch_memory = {fail_at_proc, &lost}}
+		s := Session{env = {fault = &faults}}
+		s.diag = strings.builder_make_len_cap(0, 4096, context.temp_allocator)
+		store := Store{root = w.root}
+		record := reg.Record{id = "demo", root_path = w.root}
+		script := strings.concatenate({"#!/bin/sh\nexit ", row.exit, "\n"})
+		code: int
+		{
+			context.allocator = {armed_proc, &memory}
+			code = launch(&s, {store = &store, record = &record}, transmute([]u8)script, {}, w.root, true, "cleaned")
+		}
+		_ = posix.chmod(cstr(state), {.IRUSR, .IWUSR, .IXUSR})
+		said := strings.to_string(s.diag)
+		testing.expectf(t, code == row.code && faults.launches == row.launches, "row %d: %d %s", index, code, said)
+		testing.expectf(t, strings.contains(said, COPY_LEFT) == row.reported, "row %d: %s", index, said)
+		testing.expectf(t, memory.armed == row.refuse && memory.attempts == 0, "row %d: %d allocations in cleanup", index, memory.attempts)
+		if row.early {testing.expect_value(t, lost.hits, 1)}
+
+		// The sentinel, and the one file that was left on purpose.
+		names, read := entry_names(state)
+		kept := 2 if row.act != .Nothing else 1
+		if !testing.expectf(t, read && len(names) == kept, "row %d: %v", index, names) {return}
+		for name in names {
+			if name == ".pinned" {continue}
+			path := join(state, name)
+			if row.act == .Substituted {
+				text, _, held := read_file(path, 1 << 10)
+				testing.expect(t, held == .Ok && string(text) == "replacement")
+			}
+			if !testing.expect(t, posix.unlink(cstr(path)) == .OK) {return}
+		}
+		text, _, held := read_file(sentinel, 1 << 10)
+		testing.expect(t, held == .Ok && string(text) == SENTINEL)
+	}
+
+	// The input file is unlinked at once, also without memory.
+	memory := Armed_Memory{backing = context.temp_allocator}
+	probe := Cleanup_Probe{state = state, memory = &memory}
+	faults := Faults{at = probe_cleanup, data = &probe}
+	held: posix.FD
+	opened: bool
+	{
+		context.allocator = {armed_proc, &memory}
+		held, opened = private_input(state, &faults)
+	}
+	testing.expect(t, opened && memory.armed)
+	testing.expect_value(t, memory.attempts, 0)
+	if opened {testing.expect_value(t, posix.close(held), posix.result.OK)}
+	names, read := entry_names(state)
+	testing.expect(t, read && len(names) == 1, "an input file stayed")
+	testing.expect(t, testfds.same(before), "a launch kept a descriptor")
 }

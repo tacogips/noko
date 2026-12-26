@@ -4,12 +4,10 @@ package pkgcli
 
 import "core:slice"
 import "core:strings"
-import CF "core:sys/darwin/CoreFoundation"
 import "core:sys/posix"
-import "core:unicode/utf8"
+import zip "../pkgarchive"
 
 foreign import libsystem "system:c"
-foreign import foundation "system:CoreFoundation.framework"
 
 @(default_calling_convention = "c")
 foreign libsystem {
@@ -21,52 +19,14 @@ foreign libsystem {
 	c_flock :: proc(fd: i32, operation: i32) -> i32 ---
 }
 
-// CFStringCreateWithBytes and CFStringGetBytes come from the official package.
-@(default_calling_convention = "c")
-foreign foundation {
-	@(private)
-	CFStringCreateMutableCopy :: proc(alloc: rawptr, max: int, s: rawptr) -> rawptr ---
-	@(private)
-	CFStringNormalize :: proc(s: rawptr, form: int) ---
-	@(private)
-	CFStringGetLength :: proc(s: rawptr) -> int ---
-	@(private)
-	CFRelease :: proc(s: rawptr) ---
-}
-
-@(private)
-UTF8_ENCODING :: 0x08000100
-@(private)
-NFC_FORM :: 2
-
 @(private)
 ENOENT :: 2
 
 // NFC of a valid UTF-8 path.
 @(private)
-nfc :: proc(s: string) -> (string, bool) {
-	ascii := true
-	for i in 0 ..< len(s) {
-		if s[i] >= 0x80 {ascii = false}
-	}
-	if ascii {return s, true}
-	if !utf8.valid_string(s) {return "", false}
-	encoding := CF.StringEncoding(UTF8_ENCODING)
-	source := CF.StringCreateWithBytes(nil, raw_data(s), CF.Index(len(s)), encoding, false)
-	if source == nil {return "", false}
-	defer CFRelease(rawptr(source))
-	copy_ref := CFStringCreateMutableCopy(nil, 0, rawptr(source))
-	if copy_ref == nil {return "", false}
-	defer CFRelease(copy_ref)
-	CFStringNormalize(copy_ref, NFC_FORM)
-	units := CFStringGetLength(copy_ref)
-	buf, alloc_error := make([]u8, units * 3 + 1)
-	if alloc_error != nil {return "", false}
-	used: CF.Index
-	// The buffer holds three bytes for every UTF-16 unit, the UTF-8 worst case.
-	done := CF.StringGetBytes(CF.StringRef(copy_ref), CF.Range{0, CF.Index(units)}, encoding, 0, false, (^CF.UInt8)(raw_data(buf)), CF.Index(len(buf)), &used)
-	if done != CF.Index(units) {return "", false}
-	return string(buf[:used]), true
+nfc :: proc(path: string) -> (string, bool) {
+	composed, status := zip.compose_nfc(path, context.allocator)
+	return composed, status == .Composed
 }
 
 @(private)

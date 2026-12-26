@@ -10,9 +10,25 @@ import flowrun "../../flowrun"
 import cli "../../specialistcli"
 import host "../../specialisthost"
 import "core:mem"
+import "core:mem/virtual"
 import "core:strings"
 
 // The four lists of a --once reply. lifetime: the temporary allocator of the pass.
+@(private)
+CHANGED_SINCE_PREFLIGHT :: "queued job changed since its preflight"
+
+// A queued claim that a stop request held back. The pass ends as for a stop
+// before the job, so the text never reaches a reply.
+@(private = "file")
+STOPPED_BEFORE_CLAIM :: "stopped before the claim"
+
+// The most that one job of the last queued drive of this thread held in its
+// scratch arena.
+when ODIN_TEST {
+	@(private, thread_local)
+	spec_scratch_peak: uint
+}
+
 @(private)
 Spec_Report :: struct {
 	accepted, continuations, executed, delivered: [dynamic]string,
@@ -41,6 +57,11 @@ Spec_Effects :: struct {
 	// Without a preflighted plan the dispatch is admitted now.
 	execute: proc(ctx: rawptr, dispatch_id: string, prepared: ^Spec_Prepared) -> (reason: string),
 	deliver: proc(ctx: rawptr, task_id: string) -> (delivered: []string, reason: string),
+	// Prepares a queued job again just before its claim. Without it the queued
+	// work is executed as it was collected.
+	admit:   proc(ctx: rawptr, dispatch_id: string) -> (out: Spec_Prepared, reason: string, fatal: bool),
+	// lifetime: nil in every command. The test that owns it keeps it for the pass.
+	hooks:   ^Spec_Faults,
 }
 
 // lifetime: every pointer is owned by the hosted pass, which outlives the effects.
@@ -85,7 +106,8 @@ spec_live_execute :: proc(ctx: rawptr, dispatch_id: string, prepared: ^Spec_Prep
 	live := (^Spec_Live)(ctx)
 	end: Spec_End
 	if prepared != nil {
-		_, end, reason = spec_run(live.ctx, live.store, live.lease, dispatch_id, prepared)
+		_, end, reason = spec_run(live.ctx, live.store, live.lease, dispatch_id, prepared, guard_stop = true)
+		if end == .Stopped {return STOPPED_BEFORE_CLAIM}
 		live.broken |= end == .Broken
 		return
 	}
@@ -133,8 +155,18 @@ spec_live_deliver :: proc(ctx: rawptr, task_id: string) -> (delivered: []string,
 }
 
 @(private = "file")
+spec_live_admit :: proc(ctx: rawptr, dispatch_id: string) -> (out: Spec_Prepared, reason: string, fatal: bool) {
+	live := (^Spec_Live)(ctx)
+	read_preview := host.dispatch_preview
+	if hooks := live.ctx.specialist_test_hooks; hooks != nil && hooks.preview != nil {read_preview = hooks.preview}
+	preview, read := read_preview(live.store, dispatch_id)
+	if read != .Ok {return {}, job_status_text(read), true}
+	return spec_prepare(live.ctx, &preview, "")
+}
+
+@(private = "file")
 spec_live_effects :: proc(live: ^Spec_Live) -> Spec_Effects {
-	return {live, spec_live_renew, spec_live_ingest, spec_live_pick, spec_live_execute, spec_live_deliver}
+	return {live, spec_live_renew, spec_live_ingest, spec_live_pick, spec_live_execute, spec_live_deliver, spec_live_admit, live.ctx.specialist_test_hooks}
 }
 
 // The mock pass over an open store. --limit bounds the executions, which are
@@ -172,17 +204,73 @@ spec_mock_drive :: proc(effects: Spec_Effects, scenario: ^Spec_Scenario, report:
 	return ""
 }
 
-// Runs a completely preflighted list. The plans stay with the caller.
+// Runs a completely preflighted list. A job that is prepared again must still be
+// what its preflight admitted, or it is not claimed: that ends the pass, or with
+// skip only leaves the job out and returns the first such reason at the end.
+// stop means that the pass may do nothing more, whatever the reason says: the
+// store, the lease or memory failed. A failed workflow and a refused job do not
+// set it, and a stop request ends the list like its end.
+// The plans of the list stay with the caller.
+// lifetime: the report lists keep their own allocator. A reason that was formed
+// in the scratch of a job is copied to the temporary allocator of the caller.
 @(private)
-spec_queued_drive :: proc(effects: Spec_Effects, work: []Spec_Work, report: ^Spec_Report) -> string {
-	for &item in work {
-		if flowrun.darwin_cancelled(nil) {break}
-		if !effects.renew(effects.ctx) {return job_status_text(.Lease_Held)}
-		if !spec_reserve_one(&report.executed) {return "out of memory"}
-		if reason := effects.execute(effects.ctx, item.dispatch_id, &item.prepared); reason != "" {return reason}
-		if !spec_note(&report.executed, item.dispatch_id) {return "out of memory"}
+spec_queued_drive :: proc(effects: Spec_Effects, work: []Spec_Work, report: ^Spec_Report, skip := false) -> (reason: string, stop: bool) {
+	pass_memory := context.temp_allocator
+	// lifetime: what one job reads, is prepared from and runs with, emptied
+	// after it. A reason never leaves in it.
+	scratch: virtual.Arena
+	if effects.admit != nil {
+		if effects.hooks != nil && effects.hooks.no_scratch || virtual.arena_init_growing(&scratch) != nil {return OUT_OF_MEMORY, true}
 	}
-	return ""
+	defer if effects.admit != nil {virtual.arena_destroy(&scratch)}
+	when ODIN_TEST {spec_scratch_peak = 0}
+	refused := ""
+	for &item in work {
+		if spec_stopping(effects.hooks) {break}
+		// Holds for the whole iteration: renewals, preparation, claim, run and
+		// settlement.
+		// Assigned at the level of the loop body: a change of the context inside
+		// a nested block ends with that block.
+		job_memory := pass_memory
+		if effects.admit != nil {job_memory = virtual.arena_allocator(&scratch)}
+		context.temp_allocator = job_memory
+		// Runs after the plan of the job was released.
+		defer if effects.admit != nil {
+			when ODIN_TEST {spec_scratch_peak = max(spec_scratch_peak, virtual.arena_total_used(&scratch))}
+			virtual.arena_free_all(&scratch)
+		}
+		if !effects.renew(effects.ctx) {return job_status_text(.Lease_Held), true}
+		fresh: Spec_Prepared
+		defer flowrun.plan_release(&fresh.plan)
+		prepared := &item.prepared
+		if effects.admit != nil {
+			why: string
+			fatal: bool
+			fresh, why, fatal = effects.admit(effects.ctx, item.dispatch_id)
+			// The reasons of a preparation are static.
+			if fatal {return why if why != "" else OUT_OF_MEMORY, true}
+			if why == "" && fresh.pin != item.prepared.pin {why = CHANGED_SINCE_PREFLIGHT}
+			if why != "" {
+				if !skip {return why, false}
+				if refused == "" {refused = why}
+				continue
+			}
+			prepared = &fresh
+			// Preparing may have taken long.
+			if !effects.renew(effects.ctx) {return job_status_text(.Lease_Held), true}
+		}
+		if !spec_reserve_one(&report.executed) {return OUT_OF_MEMORY, true}
+		// A signal may have come while the job was prepared.
+		if spec_stopping(effects.hooks) {break}
+		if failed := effects.execute(effects.ctx, item.dispatch_id, prepared); failed != "" {
+			if failed == STOPPED_BEFORE_CLAIM {break}
+			kept, error := strings.clone(failed, pass_memory)
+			if error != nil || len(kept) != len(failed) {return OUT_OF_MEMORY, true}
+			return kept, false
+		}
+		if !spec_note(&report.executed, item.dispatch_id) {return OUT_OF_MEMORY, true}
+	}
+	return refused, false
 }
 
 @(private)
@@ -197,12 +285,14 @@ spec_mock_pass :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Leas
 }
 
 // Runs the preflighted work in order and stops at the first job that does not
-// complete. broken: see Spec_Live.
+// complete. broken: the store, the lease or memory failed, so that the caller
+// does nothing more.
 @(private)
-spec_queued_pass :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, work: []Spec_Work, report: ^Spec_Report) -> (reason: string, broken: bool) {
+spec_queued_pass :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, work: []Spec_Work, report: ^Spec_Report, skip := false) -> (reason: string, broken: bool) {
 	live := Spec_Live{ctx = ctx, store = store, lease = lease}
-	reason = spec_queued_drive(spec_live_effects(&live), work, report)
-	return reason, live.broken
+	stop: bool
+	reason, stop = spec_queued_drive(spec_live_effects(&live), work, report, skip)
+	return reason, stop || live.broken
 }
 
 @(private = "file")

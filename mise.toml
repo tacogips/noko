@@ -2381,7 +2381,7 @@ python -B "$deps" odin/pkgstore/local --require odin/pkgregistry --require odin/
 python -B "$deps" odin/cmd/noko --require odin/connectors/github --require odin/pkgstore/local
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in pkgregistry:4 pkgarchive:6 pkgstore:5 pkgstore/local:4 connectors/github:3 connectors/registry:2; do
+  for row in pkgregistry:4 pkgarchive:9 pkgstore:5 pkgstore/local:5 connectors/github:3 connectors/registry:2; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$fixture/tests" 2>&1) || { echo "$out"; exit 1; }
@@ -3743,7 +3743,7 @@ exact() {
   tail -n 3 "$log"
   grep -Eq "Finished $want tests" "$log" || { echo "failed: $tag did not finish $want tests, complete log $log" >&2; exit 1; }
 }
-catalog_names=durable_selection_copies_bytes_and_releases_once,durable_selection_requires_read_and_source,durable_selection_refuses_stale_missing_and_tombstoned_heads,durable_selection_detects_late_update_and_tombstone,durable_selection_checks_inputs_and_frees_on_refusal
+catalog_names=durable_selection_copies_bytes_and_releases_once,durable_selection_requires_read_and_source,durable_selection_refuses_stale_missing_and_tombstoned_heads,durable_selection_detects_late_update_and_tombstone,durable_selection_checks_inputs_and_frees_on_refusal,durable_checked_release_says_what_became_of_the_owner,durable_publishable_refuses_a_claimed_head
 runhost_names=catalog_snapshot_round_trips_and_requires_exact_eof,catalog_snapshot_rejects_invalid_coordinates,catalog_magics_are_distinct_and_unknown_to_older_readers,catalog_policy_binds_every_coordinate,catalog_token_is_canonical,catalog_parse_accepts_only_the_designed_forms,catalog_typed_requests_are_checked,catalog_create_releases_before_receipt_and_reopens_without_catalog,catalog_refusals_release_exactly_once,catalog_adapter_mismatch_is_refused_and_released,catalog_release_failure_keeps_commit_and_refuses_launch,catalog_inputs_bind_the_run_and_must_be_resupplied,catalog_start_frees_every_allocation_and_releases,catalog_edges_wrong_grants_refuse_before_any_staging,catalog_edges_resume_grants_must_match_exactly_without_catalog,catalog_edges_selected_run_ignores_later_source_changes_and_denial,catalog_edges_tampered_derived_state_is_refused_then_restored,catalog_edges_real_store_start_frees_every_allocation_and_releases
 cmd_names=catalog_run_status_keeps_distinct_classes,catalog_run_nested_uses_whole_components,catalog_run_callbacks_release_once_and_borrow_exact_bytes,catalog_run_begin_refusals_leave_nothing_held,catalog_run_roots_apart_rejects_aliases_and_nesting,catalog_edges_only_read_with_source_reaches_the_owner,catalog_edges_adapter_cycles_hold_exactly_one_owner,catalog_edges_selected_copy_survives_update_and_historical_delete,catalog_edges_issue_frees_every_allocation_on_every_exit,catalog_durable_issue_releases_exactly_once_on_every_exit,catalog_durable_issue_refuses_before_issue
 catalog_files=odin/catalog/durable_darwin_test.odin
@@ -5374,6 +5374,7 @@ python -B "$deps" odin/specialisthost --require odin/specialist --forbid odin/cm
 .raven/raven quint check odin/specialist/service.qnt
 python -B tests/test_completion/check.py
 for mode in $check_modes; do
+  # One binary for each mode; every selection below runs it.
   bin="$RAVEN_RUN_DIR/specialist-cmd-$mode"
   odin build odin/cmd/noko -build-mode:test -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$bin"
   status=0
@@ -5384,14 +5385,12 @@ done
 # Only the tests fill the seams of a preflight and a run.
 python -B tests/specialist_serve/seam_guard.py odin/cmd/noko
 preflight=main.specialist_preflight_never_drops_a_prepared_plan,main.specialist_preflight_skips_only_a_refused_job
-pass=main.specialist_pass_stops_once_on_lost_authority,main.specialist_pass_stops_on_an_unknown_state,main.specialist_pass_delivers_after_a_failed_job_only,main.specialist_preflight_skips_a_refused_middle_job,main.specialist_preflight_stops_when_a_plan_does_not_fit,main.specialist_pass_fixture_closes_what_it_opened,main.specialist_pass_fixture_leaves_no_state,main.specialist_binding_refuses_a_failed_encoding,main.specialist_pass_setup_unwinds_every_boundary,main.specialist_preflight_stops_on_an_unproven_path,main.specialist_preflight_stops_on_an_unproven_grant
+pass=main.specialist_pass_stops_once_on_lost_authority,main.specialist_pass_stops_on_an_unknown_state,main.specialist_pass_delivers_after_a_failed_job_only,main.specialist_preflight_skips_a_refused_middle_job,main.specialist_preflight_stops_when_a_plan_does_not_fit,main.specialist_pass_fixture_closes_what_it_opened,main.specialist_pass_fixture_leaves_no_state,main.specialist_binding_refuses_a_failed_encoding,main.specialist_pass_setup_unwinds_every_boundary,main.specialist_preflight_stops_on_an_unproven_path,main.specialist_preflight_stops_on_an_unproven_grant,main.specialist_pass_retries_after_a_failed_release,main.specialist_admission_keeps_nothing_after_a_failed_release,main.specialist_admission_keeps_the_roots_of_a_retained_catalog,main.specialist_pass_holds_one_plan_and_scans_once_per_workflow,main.specialist_pass_claims_only_what_its_preflight_admitted,main.queued_jobs_that_changed_are_not_executed,main.specialist_pass_leaves_a_job_queued_on_a_stop_before_its_claim,main.specialist_matrix_does_nothing_after_a_fatal_job,main.specialist_pass_scratch_is_bounded_by_one_job
 for mode in $check_modes; do
-  # One binary for each mode; the tests are selected when it runs.
-  odin build odin/cmd/noko -build-mode:test -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$RAVEN_RUN_DIR/cmd-tests-$mode"
-  for row in "2:$preflight" "11:$pass"; do
+  for row in "2:$preflight" "20:$pass"; do
     count="${row%%:*}"; names="${row#*:}"
     # The pass tests open a job store, so each selection gets a private fixture.
-    python -B scripts/private_fixture.py --log "$RAVEN_RUN_DIR/cmd-tests-$mode-$count.log" --tests "$count" -- "$RAVEN_RUN_DIR/cmd-tests-$mode" -tests:"$names"
+    python -B scripts/private_fixture.py --log "$RAVEN_RUN_DIR/cmd-tests-$mode-$count.log" --tests "$count" -- "$RAVEN_RUN_DIR/specialist-cmd-$mode" -tests:"$names"
   done
 done
 python -B tests/specialist_serve/check.py "$check_noko"

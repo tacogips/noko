@@ -221,6 +221,12 @@ child arguments so child operands cannot redirect store or policy roots.
     A missing store or lock, a failed sync, a changed record, missing evidence
     or a damaged intent keeps the intent. With no intent folder it reads nothing
     and writes nothing.
+  * A project store that is not laid out (no index lock) is not made while a
+    pending intent or capture records an installation in it, for any plugin, or
+    while one of them cannot be judged. The install refuses under the
+    transaction lock, before any project folder or lock exists, and names the
+    file. An empty store at that path would show a published install as never
+    made.
   * The user store is `.noko/plugins` below the resolved HOME, as spelled: it is
     never resolved again, also under the transaction lock. Only a folder that is
     not there holds no intent. A link, another kind of object or a failed open
@@ -301,6 +307,10 @@ child arguments so child operands cannot redirect store or policy roots.
 * Launch the pinned fixture executable in a confined child process with a
   scrubbed environment, trailing arguments, bounded stdin up to 8 MiB and
   forwarded stdout and stderr.
+  Each launch runs a copy of the verified executable under a name it alone
+  holds, and removes it after the child. The removal needs no memory, never
+  takes another file that holds the name, and its failure is reported without
+  replacing an earlier result; a successful child then ends in a failure.
   Standard input is copied into a private file that is unlinked at creation and
   belongs to one invocation. A short or failed transfer, or more than 8 MiB,
   launches nothing. Every argument and environment string is prepared before the

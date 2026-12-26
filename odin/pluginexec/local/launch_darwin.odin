@@ -37,22 +37,77 @@ Input_Status :: enum u8 {
 	Ready,
 }
 
-// A file of this call alone: created exclusively and unlinked at once, so no
-// other launch can open, replace or remove it. The caller closes it.
+// A new file below dir under a name that mkstemp claims, so no other launch of
+// this or another process can be holding it. leaf ends in eight X. The
+// descriptor closes on exec and is the caller's, as is the name.
+// lifetime: path lives in context.allocator and has a NUL after it, which
+// claimed_name relies on. Every cleanup uses that C name, so none allocates.
 @(private)
-private_input :: proc(dir: string) -> (fd: posix.FD, ok: bool) {
-	LEAF :: "/.stdin.XXXXXXXX\x00"
-	template, error := strings.concatenate({dir, LEAF})
-	if error != nil || len(template) != len(dir) + len(LEAF) {return -1, false}
+claim_file :: proc(dir, leaf: string, fault: ^Faults = nil) -> (path: string, fd: posix.FD, ok: bool) {
+	template, error := strings.concatenate({dir, leaf, "\x00"})
+	if error != nil || len(template) != len(dir) + len(leaf) + 1 {return "", -1, false}
 	// safety: mkstemp rewrites the random part of this owned, terminated buffer.
-	path := cstring(raw_data(transmute([]u8)template))
-	held := posix.mkstemp(path)
-	if held < 0 {return -1, false}
-	if posix.unlink(path) != .OK || posix.fcntl(held, .SETFD, c.int(posix.FD_CLOEXEC)) < 0 {
+	name := cstring(raw_data(transmute([]u8)template))
+	held := posix.mkstemp(name)
+	if held < 0 {return "", -1, false}
+	if posix.fcntl(held, .SETFD, c.int(posix.FD_CLOEXEC)) < 0 {
+		_ = posix.unlink(name)
+		posix.close(held)
+		return "", -1, false
+	}
+	reached(fault, .Claimed)
+	return template[:len(template) - 1], held, true
+}
+
+// The C name of a path that claim_file returned, borrowed from it.
+@(private)
+claimed_name :: proc(path: string) -> cstring {
+	// safety: claim_file leaves a NUL in the same buffer, right after path.
+	return cstring(raw_data(path))
+}
+
+// A file of this call alone, unlinked at once. The caller closes it.
+@(private)
+private_input :: proc(dir: string, fault: ^Faults = nil) -> (fd: posix.FD, ok: bool) {
+	path, held := claim_file(dir, "/.stdin.XXXXXXXX", fault) or_return
+	if posix.unlink(claimed_name(path)) != .OK {
 		posix.close(held)
 		return -1, false
 	}
 	return held, true
+}
+
+// The executable copy of one launch: data, mode 0700, synced and closed. owned
+// says which file it is. A copy that could not be completed is removed; left
+// means that this removal failed. path is as claim_file returns it.
+@(private)
+private_copy :: proc(dir: string, data: []u8, fault: ^Faults = nil) -> (path: string, owned: Object_Id, ok: bool, left: bool) {
+	claimed, fd, held := claim_file(dir, "/.pinned.XXXXXXXX", fault)
+	if !held {return}
+	info: posix.stat_t
+	identified := posix.fstat(fd, &info) == .OK
+	written := identified && posix.fchmod(fd, transmute(posix.mode_t)u16(0o700)) == .OK &&
+		write_fd(fd, data) && full_sync(fd)
+	if fault != nil && fault.copy_write {written = false}
+	if posix.close(fd) != .OK {written = false}
+	if !written {
+		name := claimed_name(claimed)
+		// Without an identity only the exclusive claim says that it is ours.
+		removed := discard_copy(name, object_id(info)) if identified else posix.unlink(name) == .OK
+		return "", {}, false, !removed
+	}
+	return claimed, object_id(info), true, false
+}
+
+// Removes the copy only while its name still holds the file this launch made;
+// another file stays. false means that the look or the removal failed, so that
+// the copy may still be there. Allocates nothing.
+@(private)
+discard_copy :: proc(name: cstring, owned: Object_Id) -> bool {
+	now: posix.stat_t
+	if posix.lstat(name, &now) != .OK {return pxl_errno()^ == ENOENT}
+	if object_id(now) != owned {return true}
+	return posix.unlink(name) == .OK || pxl_errno()^ == ENOENT
 }
 
 // Copy source into a private file, so a child that never reads cannot block
@@ -64,7 +119,7 @@ private_input :: proc(dir: string) -> (fd: posix.FD, ok: bool) {
 buffer_input :: proc(dir: string, source := posix.FD(posix.STDIN_FILENO), fault: ^Faults = nil) -> (fd: posix.FD, status: Input_Status) {
 	if posix.isatty(source) {return -1, .Ready}
 	if posix.fcntl(source, .GETFD) < 0 {return -1, .Unreadable}
-	held, made := private_input(dir)
+	held, made := private_input(dir, fault)
 	if !made {return -1, .Unbuffered}
 	reached(fault, .Stdin_Created)
 	status = fill_input(held, source, fault)

@@ -362,3 +362,105 @@ a_publication_in_the_other_scope_is_seen_before_this_one :: proc(t: ^testing.T) 
 	testing.expectf(t, alone.code == EXIT_OK, "%s", alone.said)
 	testing.expect(t, !exists(join(missing.w.env.cwd, ".noko")))
 }
+
+// A source plugin of the given identifier in the project of this world.
+@(private = "file")
+install_source :: proc(t: ^testing.T, c: ^Catalog_World, id: string) -> (Command, bool) {
+	source := join(c.w.root, strings.concatenate({"source-", id}))
+	manifest, _ := strings.replace(MANIFEST, `id = "demo"`, strings.concatenate({`id = "`, id, `"`}), 1)
+	if !exists(source) {
+		if !testing.expect(t, private_dir(source)) {return {}, false}
+		if !testing.expect(t, create_file(join(source, "noko-plugin.toml"), transmute([]u8)manifest, 0o600)) {return {}, false}
+		if !testing.expect(t, create_file(join(source, "run.sh"), transmute([]u8)string("#!/bin/sh\nexit 7\n"), 0o700)) {return {}, false}
+	}
+	result := run_node_install({id, "--source", source, "--scope", "project"}, c.w.env, context.temp_allocator)
+	return {result.code, result.out, result.diagnostic}, true
+}
+
+// A project install cut at the serial rename, and the project moved aside
+// before a source install of another plugin.
+@(private = "file")
+moved_project :: proc(t: ^testing.T, captured: bool) -> bool {
+	c, ready := open_catalog(t, "project")
+	defer remove_world(c.w)
+	if !ready {return false}
+	// A project without a pending install is made as before.
+	fresh, ran := install_source(t, &c, "first")
+	if !ran || !testing.expectf(t, fresh.code == EXIT_OK, "%s", fresh.said) {return false}
+
+	broken := cut_faults(.Serial_Rename)
+	first := download(&c, &broken, c.remote, c.remote_tar)
+	if !testing.expectf(t, first.code == EXIT_FAILURE, "%s", first.said) {return false}
+	intents, listed := entry_names(join(c.home_root, INTENTS_DIR))
+	leaf := ""
+	for name in intents {
+		if strings.has_suffix(name, INTENT_SUFFIX) {leaf = name}
+	}
+	if !testing.expect(t, listed && leaf != "") {return false}
+	if captured {
+		from := join(c.home_root, INTENTS_DIR, leaf)
+		to := join(c.home_root, INTENTS_DIR, strings.concatenate({leaf[:len(leaf) - len(INTENT_SUFFIX)], CAPTURE_SUFFIX}))
+		if !testing.expect(t, posix.rename(cstr(from), cstr(to)) == 0) {return false}
+	}
+
+	project := join(c.w.env.cwd, ".noko")
+	aside := join(c.w.root, "aside")
+	if !testing.expect(t, posix.rename(cstr(project), cstr(aside)) == 0) {return false}
+	before := held_by(c.home_root)
+	other, again := install_source(t, &c, "other")
+	if !again {return false}
+	testing.expectf(t, other.code == EXIT_FAILURE && strings.contains(other.said, UNRESOLVED_INSTALL) && strings.contains(other.said, INTENTS_DIR), "captured %v: %d %s", captured, other.code, other.said)
+	testing.expect_value(t, held_by(c.home_root), before)
+	if !testing.expect(t, !exists(project), "a replacement project was made") {return false}
+
+	if !testing.expect(t, posix.rename(cstr(aside), cstr(project)) == 0) {return false}
+	healthy: Faults
+	advanced := download(&c, &healthy, c.remote, c.remote_tar)
+	testing.expectf(t, advanced.code == EXIT_FAILURE && strings.contains(advanced.said, "already installed"), "captured %v: %s", captured, advanced.said)
+	testing.expect_value(t, pending_state(&c), `{"local":5}`)
+	for _ in 0 ..< 2 {
+		older := download(&c, &healthy, c.older, c.extra, "extra")
+		testing.expectf(t, older.code == EXIT_FAILURE && strings.contains(older.said, "older than the last accepted serial"), "%s", older.said)
+		testing.expect_value(t, pending_state(&c), `{"local":5}`)
+	}
+	return true
+}
+
+@(test)
+a_missing_project_with_a_pending_install_is_not_made :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+	for captured in ([2]bool{false, true}) {
+		if !moved_project(t, captured) {return}
+	}
+
+	// In a store that is still there, a publication that never happened is
+	// abandoned by the next install, as before.
+	c, ready := open_catalog(t, "project")
+	defer remove_world(c.w)
+	if !ready {return}
+	broken := cut_faults(.Index_Rename)
+	_ = download(&c, &broken, c.remote, c.remote_tar)
+	testing.expect(t, strings.contains(pending_state(&c), INTENT_SUFFIX))
+	other, ran := install_source(t, &c, "other")
+	if !ran || !testing.expectf(t, other.code == EXIT_OK, "%s", other.said) {return}
+	testing.expect_value(t, pending_state(&c), "")
+
+	// An intent that cannot be judged may name the project that is not there.
+	unread, made := open_catalog(t, "project")
+	defer remove_world(unread.w)
+	if !made {return}
+	first, seeded := install_source(t, &unread, "first")
+	if !seeded || !testing.expectf(t, first.code == EXIT_OK, "%s", first.said) {return}
+	if !testing.expect(t, posix.rename(cstr(join(unread.w.env.cwd, ".noko")), cstr(join(unread.w.root, "aside"))) == 0) {return}
+	folder := join(unread.home_root, INTENTS_DIR)
+	if !testing.expect(t, private_dir(folder)) {return}
+	damaged := join(folder, "damaged.intent")
+	if !testing.expect(t, create_file(damaged, transmute([]u8)string("not an intent"), 0o600)) {return}
+	refused, tried := install_source(t, &unread, "other")
+	if !tried {return}
+	testing.expectf(t, refused.code == EXIT_FAILURE && strings.contains(refused.said, damaged), "%s", refused.said)
+	testing.expect(t, !exists(join(unread.w.env.cwd, ".noko")))
+	text, _, status := read_file(damaged, 1 << 10)
+	testing.expect(t, status == .Ok && string(text) == "not an intent")
+}

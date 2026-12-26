@@ -6,7 +6,6 @@ package pkgcli
 import "core:strings"
 import "core:sys/posix"
 import zip "../pkgarchive"
-import view "../pkgview"
 
 @(private)
 STAGE_PREFIX :: "noko-validate."
@@ -27,18 +26,6 @@ is_archive_file :: proc(path: string) -> bool {
 	defer close_fd(parent)
 	m, result := stat_at(parent, path[slash + 1:])
 	return result == .Found && is_reg(m)
-}
-
-// Every component is spelled one way, so that a case or normalization variant
-// can never merge two archive folders on disk.
-@(private)
-claim_spelling :: proc(seen: ^map[string]string, path: string) -> bool {
-	normal, ok := nfc(path)
-	if !ok {return false}
-	folded := strings.to_lower(normal)
-	if prior, present := seen[folded]; present {return prior == path}
-	seen[folded] = path
-	return true
 }
 
 // Create the missing folders of one entry and, for a file, its content.
@@ -77,20 +64,8 @@ stage_chunk :: proc(data: rawptr, chunk: []u8) -> bool {
 extract_archive :: proc(source: zip.Source, root: i32) -> string {
 	entries, parsed := zip.read_entries(source, ENTRY_LIMIT)
 	if !parsed {return "invalid package archive"}
-	spellings := make(map[string]string)
-	seen := make(map[string]bool)
-	total: u64
-	for e in entries {
-		if !view.safe_inventory_path(e.name) || e.name in seen {return "unsafe package archive path"}
-		seen[e.name] = true
-		for i in 0 ..< len(e.name) {
-			if e.name[i] == '/' && !claim_spelling(&spellings, e.name[:i]) {return "duplicate normalized package path"}
-		}
-		if !claim_spelling(&spellings, e.name) {return "duplicate normalized package path"}
-		if strings.count(e.name, "/") >= DEPTH_LIMIT {return "package tree is too deep"}
-		if e.size > FILE_LIMIT || TOTAL_LIMIT - total < e.size {return "package is too large"}
-		total += e.size
-	}
+	admitted := zip.preflight(entries[:], {FILE_LIMIT, TOTAL_LIMIT, DEPTH_LIMIT}, zip.compose_nfc)
+	if admitted != .Admitted {return zip.preflight_text(admitted)}
 	for e in entries {
 		if !extract_entry(root, source, e) {return "invalid package archive"}
 	}

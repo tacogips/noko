@@ -29,7 +29,7 @@ grep -q outcome "$work/removal/url.log"
 vetted=pkgview,pkgcli,pkgarchive,pkgindex,pkgregistry
 for mode in $check_modes; do
   mkdir "$work/$mode"
-  for spec in pkgcli:8 pkgregistry:4; do
+  for spec in pkgcli:9 pkgregistry:4; do
     package=${spec%:*}
     out=$(odin test "odin/$package" -vet -vet-packages:"$vetted" -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode/$package-test" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"

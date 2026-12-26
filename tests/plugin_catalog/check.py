@@ -743,7 +743,7 @@ SUITES = {
         resolve_refuses_what_a_step_cannot_confine resolve_releases_all_when_memory_fails
         a_cut_install_is_reconciled_from_what_was_published
         recovery_keeps_what_it_cannot_confirm
-        concurrent_launches_keep_their_own_input standard_input_is_whole_or_refused
+        concurrent_launches_keep_their_own_input launches_of_one_process_keep_their_own_copy standard_input_is_whole_or_refused
         a_child_without_its_input_never_runs a_plugin_child_inherits_no_high_descriptor
         an_interrupted_wait_still_reaps a_child_is_given_every_argument_or_nothing
         a_lost_argument_list_acquires_and_launches_nothing
@@ -754,6 +754,8 @@ SUITES = {
         a_signed_action_is_prepared_before_it_is_acquired
         a_user_store_replaced_by_a_link_is_not_followed
         a_publication_in_the_other_scope_is_seen_before_this_one
+        a_missing_project_with_a_pending_install_is_not_made
+        a_private_copy_is_removed_without_allocation
     """,
     "nodecatalog": """
         test_builtins_are_the_executable_kinds test_query_is_literal_contiguous_bytes

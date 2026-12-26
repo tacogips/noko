@@ -114,7 +114,8 @@ spec_service_job :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Le
 		spec_service_note(dispatch_id, "failed", why)
 	case .Cancelled:
 		spec_service_note(dispatch_id, "cancelled", "")
-	case .Completed:
+	case .Completed, .Stopped:
+		// The service sets no stop guard, so nothing returns Stopped here.
 	}
 	return "", ""
 }

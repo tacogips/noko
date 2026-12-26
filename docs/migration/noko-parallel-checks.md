@@ -11,7 +11,7 @@ The work was designed and measured on base 87ed07e. It now sits on 3f1178b, whic
 - `documentcli/check.py` builds three `noko` binaries, not four,
 - the window plan has no optimized step. The builds started first are the two of the last mode that runs, so `-debug` in the default run.
 
-Both forms take their modes from `scripts/check_modes.py`. T14 writes out both. `scripts/verify_check_modes.py` got one exemption, for `tests/parallel/check.py`, which writes command lists and compiles nothing, as the two other command-list tests do. T13's fake build now takes 1.5 s: with 0.2 s the mutant M9 survived in the default run.
+Both forms take their modes from `scripts/check_modes.py`. T14 writes out both. `scripts/verify_check_modes.py` got one exemption, for `tests/parallel/check.py`, which writes command lists and compiles nothing, as the two other command-list tests do. T13's fake build takes 1.5 s: with 0.2 s the mutant M9 survived in the default run. With two workers both builds may still end together, so T13 also compares the jobs themselves.
 
 ## 1. Current gap
 
@@ -38,11 +38,13 @@ All numbers come from earlier logs of the `noko-suite-repair` checkout. That mac
 
 ## 2. Journey
 
-An engineer runs `mise run verify:cli-matrix`. Four builds run together, then up to four scripts. The terminal shows `start` and result lines while they run and prints each script's complete output in one block when it ends. At the first failure the other scripts are stopped, the last lines list all seven tasks as passed, failed, stopped or not run, and the exit code is that of the failure. Ctrl-C ends every process of the run. `NOKO_CHECK_WORKERS=1` restores one at a time in the old order.
+An engineer runs `mise run verify:cli-matrix`. Up to two builds run together, then up to two scripts. The terminal shows `start` and result lines while they run and prints each script's complete output in one block when it ends. At the first failure the other scripts are stopped, the last lines list all seven tasks as passed, failed, stopped or not run, and the exit code is that of the failure. Ctrl-C ends every process of the run. `NOKO_CHECK_WORKERS=1` restores one at a time in the old order.
 
 ## 3. Invariants
 
-- I1. At most `workers` jobs run at once, and `workers` is 1 to 4.
+The cap was 4 until REQ-app-08. The times measured below were taken with 4 workers.
+
+- I1. At most `workers` jobs run at once, and `workers` is 1 to 2. `run_jobs` refuses another number; `Schedule` alone takes any.
 - I2. With 1 worker, jobs start in plan order and never overlap.
 - I3. A job starts only after everything it needs has passed (or ended, in keep-going mode).
 - I4. After the first failure or a signal no job starts, except in keep-going mode after a failure.
@@ -102,7 +104,7 @@ New file `tests/parallel/pool.py`, standard library only, no effect on import. I
 
 ```python
 WORKERS_VARIABLE = "NOKO_CHECK_WORKERS"
-MAX_WORKERS = 4
+MAX_WORKERS = 2
 GRACE = 40.0          # seconds from SIGINT to SIGKILL
 KILL_WAIT = 10.0      # seconds until a survivor is reported
 PASSED, FAILED, STOPPED, NOT_RUN = "passed", "failed", "stopped", "not run"
@@ -144,7 +146,7 @@ def call(argv, *, cwd=None, env=None, stdout=None, stderr=None, timeout=None, to
 def say(text, end="\n")
 ```
 
-- `worker_count`: unset or empty gives `max(1, min(4, cpus // 2))`, with `cpus` from `os.process_cpu_count()` (1 if unknown). Otherwise the value must be exactly `1`, `2`, `3` or `4`. Anything else exits with status 2 and a message that names the variable.
+- `worker_count`: unset or empty gives `max(1, min(2, cpus // 2))`, with `cpus` from `os.process_cpu_count()` (1 if unknown). Otherwise the value must be exactly `1` or `2`. Anything else exits with status 2 and a message that names the variable.
 - `Schedule`: raises `ValueError` for duplicate names, unknown needs, cycles, or a second `finish`. `first` is ignored with 1 worker. With `keep_going` a failed need still releases its dependants, whose action decides.
 - `Control`: on entry, in the main thread only, installs handlers for SIGINT, SIGTERM and SIGHUP that append to `received` and set `stopping`. Restores the old handlers on exit.
 - `run_jobs`: with 1 worker it runs actions in the calling thread, and an exception from an action propagates after the job is marked failed. With more, each job has its own thread and an exception becomes status 1 with its traceback in the job's log. `Stopped` marks the job stopped. The main thread waits in steps of at most 0.1 s, so a signal acts promptly. It always joins every thread. On a stop it finally looks once more for processes whose environment names the caller's own `RAVEN_RUN_DIR`, except itself and its ancestors, and kills them.
@@ -210,7 +212,7 @@ The conditions `if ok_debug and ok_driver_debug` and `if ok_speed and ok_driver_
 | Front of `runhost/check.py`, all replay and mutation stages | Each uses the traces or binary of the one before. |
 | Rest of `documentcli/check.py` | About 190 s of short stages. Controls must run between clean passes. |
 | `verify:workflow-http`, `verify:research-threads` | Not measured inside. Left for a later slice. |
-| Several tasks under `mise run --jobs N` | Each has its own limit. Use `--jobs 1`, or set `NOKO_CHECK_WORKERS` so that the product is at most 4. |
+| Several tasks under `mise run --jobs N` | Each has its own limit. Use `--jobs 1`, or set `NOKO_CHECK_WORKERS` so that the product is at most 2. |
 
 ## 8. Real time
 
@@ -250,7 +252,7 @@ No `.odin` file changes, by the scope of the slice. It is a maintenance slice, l
 
 The seven `.sh` files, `plan.py`, both existing `check.py` files of the matrix and window gates, `vendor/` and the rest of `scripts/` do not change. `tests/parallel/check.py` must not contain the text `noko_artifact.py` or `noko_artifact.command(`, and `documentcli/check.py` must keep it, because `tests/noko_artifact/check.py:599` counts files by that text.
 
-**Lean and Quint: none.** The only arithmetic is a clamp to 1 to 4. The scheduler is a small state machine, but it is Python, and Raven replays bind Quint models to Odin code. A model without replay would prove nothing about this code. Instead `Schedule` is pure, and the check walks every reachable state of small plans (T1).
+**Lean and Quint: none.** The only arithmetic is a clamp to 1 to 2. The scheduler is a small state machine, but it is Python, and Raven replays bind Quint models to Odin code. A model without replay would prove nothing about this code. Instead `Schedule` is pure, and the check walks every reachable state of small plans (T1).
 
 **Gekko gaps:** none. No user interface or low-level code is touched. No duplication between Emaki and Bukko is involved.
 
@@ -261,18 +263,19 @@ The seven `.sh` files, `plan.py`, both existing `check.py` files of the matrix a
 | Test | Expectation and where it comes from |
 | --- | --- |
 | T1 `schedule_every_interleaving` | Walk all event orders for up to 4 jobs, 1 to 3 workers, every outcome, one signal at any point, with and without a dependency, both modes. The walker keeps its own set of running jobs and checks I1 to I6 after each event. |
-| T2 `worker_count` | Table: CPUs 1, 2, 3, 6, 8, 10, 64 give 1, 1, 1, 3, 4, 4, 4. Values `0`, `5`, `04`, `-1`, `two`, ` 2` are refused with status 2. |
-| T3 `four_run_together` | Each of 4 real scripts writes a file and waits up to 10 s for all four files. Passes with 4 workers. With 3 it must fail. |
+| T2 `worker_count` | Table: CPUs 1, 2, 3, 6, 8, 10, 64 give 1, 1, 1, 2, 2, 2, 2, with the variable unset and empty. Values `1` and `2` are kept. `0`, `3`, `4`, `5`, `02`, `04`, `-1`, `two`, ` 2` are refused with status 2. `run_jobs` refuses 0, 3 and 4 before a job starts. |
+| T3 `two_run_together` | 4 queued scripts, each waits up to 10 s for its partner's start file. Passes with 2 workers with a peak of 2, one build and `NOKO_CHECK_WORKERS=1` in every script. With 1 it must fail. With 3 or 4 no script starts. |
 | T4 `one_worker_keeps_the_old_order` | Scripts append start and end lines. The file is start 1, end 1, start 2, end 2 and so on, in `matrix.TASKS` order. |
-| T5 `first_failure` | 7 tasks, 4 workers. Task 2 exits 9 when tasks 1, 3 and 4 have started. Status 9. Outcomes: task 2 failed, 1, 3 and 4 stopped, 5 to 7 not run. No start file for 5 to 7. |
+| T5 `first_failure` | 7 tasks, 2 workers. Task 2 exits 9 when tasks 1 and 2 have started. Status 9. Outcomes: task 2 failed, 1 stopped, 3 to 7 not run. No start file for 3 to 7. |
 | T6 `finished_tasks_stay_passed` | A task that ended with 0 before the failure is reported as passed. |
 | T7 `stop_reaches_every_process` | Through the real `.raven/raven`, a script starts a child in its own session, a child that ignores SIGINT, and an orphan whose environment holds only `HOME` in the run directory. After a failure elsewhere none is alive. The test finds them by pids they wrote to files. |
 | T8 `interrupt` | For SIGINT, SIGTERM and SIGHUP: a separate runner process with the tree of T7 is signalled, during builds and during tasks. Exit 128 + signal, all pids gone, masters 0700. Once with its stdout pipe closed first. |
-| T9 `output_is_whole` | Four scripts write 20,000 numbered lines each at the same time, one without a final newline. Each block holds exactly its own lines in order. Also for a failed and a stopped task. |
-| T10 `masters` | Changing, adding, relinking or chmod of a master in one of four running tasks fails the run. A change seen only by the final comparison also fails it. A status 9 stays 9. |
+| T9 `output_is_whole` | Four scripts write 20,000 numbered lines each, two at a time, one without a final newline. Each block holds exactly its own lines in order. Also for a failed and a stopped task. |
+| T10 `masters` | Changing, adding, relinking or chmod of a master in one of two running tasks fails the run. A change seen only by the final comparison also fails it. A status 9 stays 9. |
 | T11 `leftover_is_removed_and_counted` | A passing script leaves an orphan. Outcome passed, `leftover=1`, pid gone. |
 | T12 `foreign_processes_are_untouched` | A process of another temp directory with a similar name (`t1` against `t10`) survives. `members` never returns the runner, its group or its ancestors. |
-| T13 `windows_plan_in_parallel` | With a recording runner and 4 workers, `plan("windows")` runs the same multiset of commands as with 1 worker. Every binary suite starts after the end of its two builds, every reuse after its producer. A failing build starts no suite that needs it. |
+| T13 `suite_jobs_need_their_producers` | No step runs. The prerequisites of every job of `plan("windows")` equal those derived in the test from the build outputs and shared records, with ordinary, driver and reuse edges present. It sees a lost edge that two builds ending together would hide. |
+| T13 `windows_plan_in_parallel` | With a recording runner and 2 workers, `plan("windows")` runs the same multiset of commands as with 1 worker. Every binary suite starts after the end of its two builds, every reuse after its producer. A failing build starts no suite that needs it. |
 | T14 `wiring` | `mise.toml`: the new task has the exact text below and is once in `[tasks.test]`. `tests/runhost_native.py` yields exactly the two `odin test` commands written out in the test. The four document builds are the four argument vectors written out in the test. |
 | T15 `no_shared_resource_appears` | Scan the seven scripts and the Python files they name, followed through their local imports, for `.bind(`, `.listen(`, `gettempdir`, a write below `"/tmp` and a fixed file directly under `.raven`. The allowed list holds the shared parents of section 4. |
 
@@ -288,7 +291,10 @@ Mutation controls. The check copies `pool.py`, `matrix.py` and `run.py` to a scr
 | M6 the status of a failed job becomes 0 | T5 |
 | M7 all jobs write to one log | T9 |
 | M8 final snapshot comparison removed | T10 |
-| M9 suite dependencies dropped in `run.py` | T13 |
+| M10 `run_jobs` accepts more than two workers | T2 |
+| M9 suite dependencies dropped in `run.py` | T13 jobs, naming the missing dependencies, and T13 run |
+
+The T13 run needs the whole plan to pass. It does not while `plan("windows")` requires `odin/flowrun/window.odin` and its test, which are under `odin/flowcore` (REQ-engine-02). The T13 jobs test does not depend on those files.
 
 The task, placed after `verify:cli-matrix`:
 
@@ -323,7 +329,7 @@ Add `"verify:parallel-checks"` to `[tasks.test]` `depends`, directly before `"ve
 11. After the last run, show with `ps` that no process names this checkout's `.raven`.
 12. Write `implementation.md` in the notes: commands, exit codes, times before and after with load, evidence comparison, what was not run. Add the measured times to section 12 here.
 
-Run commands in the foreground and wait for them. Use at most 4 workers. Do not commit.
+Run commands in the foreground and wait for them. Use at most 2 workers. Do not commit.
 
 ## 12. Expected and measured times
 

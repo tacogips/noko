@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Callable
 
 WORKERS_VARIABLE = "NOKO_CHECK_WORKERS"
-MAX_WORKERS = 4
+MAX_WORKERS = 2
 GRACE = 40.0  # seconds from SIGINT to SIGKILL
 KILL_WAIT = 10.0  # seconds until a survivor is reported
 POLL = 0.1
@@ -538,7 +538,12 @@ def _sweep():
 
 
 def run_jobs(jobs, workers, control, logs=None, emit=None, keep_going=False):
-    """Run the jobs with at most workers at once. Return the status and every outcome."""
+    """Run the jobs with at most workers at once. Return the status and every outcome.
+
+    workers is 1 to MAX_WORKERS. Schedule takes any limit; only this starts jobs.
+    """
+    if workers not in range(1, MAX_WORKERS + 1):
+        raise ValueError(f"workers must be 1 to {MAX_WORKERS}, not {workers!r}")
     jobs = tuple(jobs)
     schedule = Schedule(jobs, workers, keep_going)
     by_name = {job.name: job for job in jobs}

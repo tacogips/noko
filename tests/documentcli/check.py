@@ -337,11 +337,11 @@ def run_bounded(workers, jobs):
 
 
 def check_unit_plan(require, work):
-    """Before any build: the launches for one and four configured workers."""
+    """Before any build: the launches for one and two configured workers."""
     places = {mutant: seeded.resolve(package, prefix, expect)
               for package, prefix, table in UNIT_CONTROLS.values() for mutant, expect in table.items()}
     for release, clean_builds in (("", 2), ("1", 4)):
-        for setting, workers in (("1", 1), ("4", 2)):
+        for setting, workers in (("1", 1), ("2", 2)):
             with mock.patch.dict(os.environ, {"ODIN_CHECK_RELEASE": release, pool.WORKERS_VARIABLE: setting}):
                 launches, lock, gauge = [], threading.Lock(), {"now": 0, "peak": 0}
                 mutants = seeded.Recorder(places)

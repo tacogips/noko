@@ -255,3 +255,102 @@ durable_selection_checks_inputs_and_frees_on_refusal :: proc(t: ^testing.T) {
  f.owner, e = open(f.root, .Existing, context.allocator)
  testing.expect(t, e == .None)
 }
+
+// Releases for real and then reports an error for the calls in failing. The pin
+// is call 0, then the candidate, writer and configuration lock.
+@(private="file")
+Durable_Fault :: struct { failing: bit_set[0 ..< 4], calls: int }
+
+@(private="file")
+durable_faulty_release :: proc(fd: i32, data: rawptr) -> bool {
+ f := cast(^Durable_Fault)data
+ index := f.calls
+ f.calls += 1
+ released := posix.close(posix.FD(fd)) == .OK
+ return released && !(index < 4 && index in f.failing)
+}
+
+@(test)
+durable_checked_release_says_what_became_of_the_owner :: proc(t: ^testing.T) {
+ f: Durable_Fixture
+ if !open_durable_fixture(t, &f) { return }
+ defer _ = test_close(f.fd)
+ if !durable_apply(t, &f, .Import, DURABLE_V1, 0) { _ = close(&f.owner); return }
+ key := durable_snapshot(&f, "demo", 1)
+
+ // A healthy release consumes the owner.
+ s, e := select_durable(&f.owner, DURABLE_RUNNER, key, nil, {}, context.allocator)
+ testing.expect_value(t, e, Error.None)
+ if e != .None { _ = close(&f.owner); return }
+ state, err := durable_release_checked(&s)
+ testing.expect_value(t, state, Close_State.Closed)
+ testing.expect_value(t, err, Error.None)
+ testing.expect(t, f.owner.db == nil && !s.live)
+
+ // A lock or the pin that fails to close after SQLite did: consumed, with an error.
+ Case :: struct { failing: bit_set[0 ..< 4], state: Close_State }
+ for c in ([2]Case{{{2}, .Cleanup_Failed}, {{0}, .Closed}}) {
+  f.owner, e = open(f.root, .Existing, context.allocator)
+  testing.expect_value(t, e, Error.None)
+  if e != .None { return }
+  s, e = select_durable(&f.owner, DURABLE_RUNNER, key, nil, {}, context.allocator)
+  testing.expect_value(t, e, Error.None)
+  if e != .None { _ = close(&f.owner); return }
+  fault := Durable_Fault{failing = c.failing}
+  got, pin_released, failed := durable_release_with(&s, durable_faulty_release, &fault)
+  testing.expect_value(t, got, c.state)
+  testing.expect_value(t, pin_released, 0 not_in c.failing)
+  testing.expect_value(t, failed, Error.Write_Failed)
+  testing.expect_value(t, fault.calls, 4)
+  testing.expect(t, f.owner.db == nil && !s.live)
+  got, _, failed = durable_release_with(&s, durable_faulty_release, &fault)
+  testing.expect_value(t, failed, Error.Invalid_Input)
+  testing.expect_value(t, fault.calls, 4)
+ }
+
+ // A statement keeps SQLite open: the owner and its fences stay, also when the
+ // pin fails at the same time.
+ for failing in ([2]bit_set[0 ..< 4]{{}, {0}}) {
+  f.owner, e = open(f.root, .Existing, context.allocator)
+  testing.expect_value(t, e, Error.None)
+  if e != .None { return }
+  s, e = select_durable(&f.owner, DURABLE_RUNNER, key, nil, {}, context.allocator)
+  testing.expect_value(t, e, Error.None)
+  if e != .None { _ = close(&f.owner); return }
+  stmt, prepared := sql_prepare(f.owner.db, "SELECT 1")
+  testing.expect_value(t, prepared, Error.None)
+  before := f.owner
+  fault := Durable_Fault{failing = failing}
+  got, pin_released, failed := durable_release_with(&s, durable_faulty_release, &fault)
+  testing.expect_value(t, got, Close_State.Retained)
+  testing.expect_value(t, pin_released, failing == {})
+  testing.expect_value(t, failed, Error.Busy if failing == {} else Error.Write_Failed)
+  testing.expect_value(t, fault.calls, 1)
+  testing.expect(t, !s.live && f.owner.quarantined)
+  testing.expect(t, f.owner.db == before.db && f.owner.writer_fd == before.writer_fd && f.owner.candidate_fd == before.candidate_fd && f.owner.config_lock_fd == before.config_lock_fd)
+  testing.expect_value(t, sql_finish(stmt), Error.None)
+  closed, close_error := close_checked(&f.owner)
+  testing.expect_value(t, closed, Close_State.Closed)
+  testing.expect_value(t, close_error, Error.None)
+ }
+}
+
+@(test)
+durable_publishable_refuses_a_claimed_head :: proc(t: ^testing.T) {
+ f: Durable_Fixture
+ if !open_durable_fixture(t, &f) { return }
+ defer _ = test_close(f.fd)
+ if !durable_apply(t, &f, .Import, DURABLE_V1, 0) { _ = close(&f.owner); return }
+ s, e := select_durable(&f.owner, DURABLE_RUNNER, durable_snapshot(&f, "demo", 1), nil, {}, context.allocator)
+ testing.expect_value(t, e, Error.None)
+ if e != .None { _ = close(&f.owner); return }
+ testing.expect_value(t, durable_publishable(&s), Error.None)
+ // A claim leaves the sequence as it is, so only the publication rule sees it.
+ testing.expect_value(t, sql_execute(f.owner.db, "UPDATE heads SET claim=1 WHERE id='demo'"), Error.None)
+ testing.expect_value(t, durable_check(&s), Error.None)
+ testing.expect_value(t, durable_publishable(&s), Error.Missing)
+ testing.expect_value(t, sql_execute(f.owner.db, "UPDATE heads SET claim=0, ownership=0 WHERE id='demo'"), Error.None)
+ testing.expect_value(t, durable_publishable(&s), Error.Missing)
+ testing.expect_value(t, durable_release(&s), Error.None)
+ testing.expect_value(t, durable_publishable(&s), Error.Invalid_Input)
+}

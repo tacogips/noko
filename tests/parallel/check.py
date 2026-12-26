@@ -214,7 +214,7 @@ class Fixture:
         # matrix joins the script below the checkout; an absolute path replaces it.
         self.tasks.append((name, str(path)))
 
-    def spec(self, workers=4, grace=1.5, **extra):
+    def spec(self, workers=2, grace=1.5, **extra):
         return dict(
             path=MODULE_PATH, root=str(self.root), run_dir=str(self.run_dir), tasks=self.tasks,
             workers=workers, grace=grace, **extra,
@@ -352,32 +352,58 @@ class Plans(unittest.TestCase):
             self.assertEqual(pool.Schedule(jobs, workers).next(), wanted)
 
     def test_t2_worker_count(self):
-        for cpus, wanted in ((1, 1), (2, 1), (3, 1), (6, 3), (8, 4), (10, 4), (64, 4)):
+        for cpus, wanted in ((1, 1), (2, 1), (3, 1), (6, 2), (8, 2), (10, 2), (64, 2)):
             self.assertEqual(pool.worker_count({}, cpus), wanted, cpus)
             self.assertEqual(pool.worker_count({"NOKO_CHECK_WORKERS": ""}, cpus), wanted, cpus)
-        for value in ("1", "2", "3", "4"):
+        for value in ("1", "2"):
             self.assertEqual(pool.worker_count({"NOKO_CHECK_WORKERS": value}, 64), int(value))
-        for value in ("0", "5", "04", "-1", "two", " 2"):
+        for value in ("0", "3", "4", "5", "02", "04", "-1", "two", " 2"):
             with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as out:
                 pool.worker_count({"NOKO_CHECK_WORKERS": value}, 8)
             self.assertEqual(out.exception.code, 2, value)
             self.assertIn("NOKO_CHECK_WORKERS", err.getvalue())
+        # A caller's own number is bounded too, before anything starts.
+        for workers in (0, 3, 4):
+            started = []
+            job = pool.Job("a", lambda: started.append(1) or 0)
+            with pool.Control() as control, self.assertRaises(ValueError):
+                pool.run_jobs([job], workers, control)
+            self.assertEqual(started, [], workers)
 
 
 class Tasks(unittest.TestCase):
-    def test_t3_four_run_together(self):
-        for workers, passes in ((4, True), (3, False)):
+    def test_t3_two_run_together(self):
+        """Four queued scripts in pairs: each waits until its partner has started."""
+        for workers, wanted in ((2, 0), (1, 4)):
             fixture = Fixture(self)
             for number in range(4):
+                partner = f'"$EVENTS/in{number ^ 1}"'
                 fixture.script(
                     f"task{number}",
-                    f'touch "$EVENTS/in{number}"\nfor i in $(seq 100); do\n'
-                    '  [ "$(ls "$EVENTS" | grep -c "^in")" -ge 4 ] && exit 0\n  sleep 0.1\ndone\nexit 4\n',
+                    f'echo + >> "$BASE/active"\necho "${{NOKO_CHECK_WORKERS-unset}}" >> "$BASE/nested"\n'
+                    f'touch "$EVENTS/in{number}"\n'
+                    f'for i in $(seq 100); do [ -e {partner} ] && break; sleep 0.1; done\n'
+                    f'[ -e {partner} ] || exit 4\nsleep 0.5\necho - >> "$BASE/active"\n',
                 )
             status, out, err = fixture.run(workers=workers)
-            self.assertEqual(status == 0, passes, (workers, out, err))
-            if passes:
-                self.assertEqual(set(results(out).values()), {"passed"})
+            self.assertEqual(status, wanted, (workers, out, err))
+            if status:
+                continue
+            self.assertEqual(set(results(out).values()), {"passed"})
+            now = peak = 0
+            for edge in (fixture.base / "active").read_text().split():
+                now += 1 if edge == "+" else -1
+                peak = max(peak, now)
+            self.assertEqual(peak, 2)
+            self.assertEqual((fixture.base / "nested").read_text().split(), ["1"] * 4)
+            builds = [line for line in out.splitlines() if line.startswith("journal: result build ")]
+            self.assertEqual(len(builds), 1, out)
+        for workers in (3, 4):
+            fixture = Fixture(self)
+            fixture.script("never", 'touch "$EVENTS/ran"\n')
+            status, out, err = fixture.run(workers=workers)
+            self.assertNotEqual(status, 0, (workers, out, err))
+            self.assertEqual(list(fixture.events.iterdir()), [], workers)
 
     def test_t4_one_worker_keeps_the_old_order(self):
         fixture = Fixture(self)
@@ -398,19 +424,18 @@ class Tasks(unittest.TestCase):
         for number, name in enumerate(NAMES, 1):
             body = f'touch "$EVENTS/started{number}"\n'
             if number == 2:
-                body += wait_events(4, "started") + "exit 9\n"
-            elif number <= 4:
+                body += wait_events(2, "started") + "exit 9\n"
+            elif number == 1:
                 body += "exec sleep 120\n"
             fixture.script(name, body)
-        status, out, err = fixture.run(workers=4)
+        status, out, err = fixture.run(workers=2)
         self.assertEqual(status, 9, (out, err))
         wanted = dict.fromkeys(NAMES, "not run")
         wanted[NAMES[1]] = "failed"
-        for name in (NAMES[0], NAMES[2], NAMES[3]):
-            wanted[name] = "stopped"
+        wanted[NAMES[0]] = "stopped"
         self.assertEqual(results(out), wanted, out)
         self.assertEqual(sorted(p.name for p in fixture.events.iterdir()),
-                         [f"started{n}" for n in (1, 2, 3, 4)])
+                         ["started1", "started2"])
 
     def test_t6_finished_tasks_stay_passed(self):
         fixture = Fixture(self)
@@ -424,12 +449,12 @@ class Tasks(unittest.TestCase):
         fixture = Fixture(self)
         lines = 'import sys\nfor i in range(20000): sys.stdout.write(f"{sys.argv[1]} {i}" + ("" if i == 19999 and sys.argv[1] == "open" else "\\n"))\n'
         (fixture.base / "lines.py").write_text(lines)
-        for name, tail in (("passes", ""), ("fails", wait_events(3, "wrote") + "exit 5\n"),
-                           ("stops", "exec sleep 120\n"), ("open", "")):
+        for name, tail in (("passes", ""), ("open", ""),
+                           ("fails", wait_events(4, "wrote") + "exit 5\n"), ("stops", "exec sleep 120\n")):
             fixture.script(
                 name, f'"$PYTHON" "$BASE/lines.py" {name}\ntouch "$EVENTS/wrote-{name}"\n' + tail
             )
-        status, out, err = fixture.run(workers=4)
+        status, out, err = fixture.run(workers=2)
         self.assertEqual(status, 5, err)
         self.assertEqual(results(out), {"passes": "passed", "fails": "failed",
                                         "stops": "stopped", "open": "passed"})
@@ -450,11 +475,11 @@ class Tasks(unittest.TestCase):
                 with self.subTest(label=label, exit=exit_code):
                     fixture = Fixture(self)
                     fixture.script(
-                        "damages", wait_events(3, "up") + change + f"exit {exit_code}\n"
+                        "damages", wait_events(1, "up") + change + f"exit {exit_code}\n"
                     )
                     for number in range(3):
                         fixture.script(f"other{number}", f'touch "$EVENTS/up{number}"\nexec sleep 120\n')
-                    status, out, err = fixture.run(workers=4)
+                    status, out, err = fixture.run(workers=2)
                     self.assertEqual(status, wanted, (out, err))
                     self.assertIn("journal: masters changed\n", out)
                     if exit_code:
@@ -624,12 +649,43 @@ class Windows(unittest.TestCase):
                 failure = error
             return steps, [tuple(a.replace(work, "{work}") for a in c) for c in calls], events, failure
 
+    def test_t13_suite_jobs_need_their_producers(self):
+        """The jobs themselves, without running one: a timed run can hide a lost edge."""
+        steps = planner.plan("windows")
+        producers = {s.output: s.phase for s in steps if s.output and s.kind != "reuse"}
+        shared = {s.share: s.phase for s in steps if s.share and s.kind != "reuse"}
+        expected = {}
+        for step in steps:
+            wanted = set()
+            for needed in step.needs:
+                self.assertIn(needed, producers, "a suite needs what nothing builds")
+                wanted.add(producers[needed])
+            if step.kind == "reuse":
+                self.assertIn(step.share, shared, "a reuse has no producer")
+                wanted.add(shared[step.share])
+            expected[step.phase] = wanted
+        # No directory is made: jobs only names one for each job.
+        with mock.patch("tempfile.mkdtemp", return_value="unused"):
+            jobs = window.Executor(ROOT, "unused").jobs(steps, None, [])
+        self.assertEqual([job.name for job in jobs], [step.phase for step in steps])
+        self.assertEqual({job.name: set(job.needs) for job in jobs}, expected,
+                         "missing suite dependencies")
+        outputs = [needed for step in steps for needed in step.needs]
+        self.assertTrue([n for n in outputs if not n.startswith("driver-")], "no ordinary suite")
+        self.assertTrue([n for n in outputs if n.startswith("driver-")], "no driver suite")
+        self.assertTrue([s for s in steps if s.kind == "reuse"], "nothing is reused")
+
     def test_t13_windows_plan_in_parallel(self):
         steps, serial, _, failure = self.execute(1)
         self.assertIsNone(failure)
-        _, parallel, events, failure = self.execute(4)
+        _, parallel, events, failure = self.execute(2)
         self.assertIsNone(failure)
         self.assertEqual(collections.Counter(parallel), collections.Counter(serial))
+        now = peak = 0
+        for edge, _ in events:
+            now += 1 if edge == "start" else -1
+            peak = max(peak, now)
+        self.assertEqual(peak, 2)
         where = {(edge, step.phase): at for at, (edge, step) in enumerate(events)}
         producers = {s.output: s for s in steps if s.output and s.kind != "reuse"}
         shared = {s.share: s for s in steps if s.share and s.kind != "reuse"}
@@ -638,7 +694,7 @@ class Windows(unittest.TestCase):
                 self.assertLess(where["end", producers[needed].phase], where["start", step.phase])
             if step.kind == "reuse":
                 self.assertLess(where["end", shared[step.share].phase], where["start", step.phase])
-        _, _, events, failure = self.execute(4, fail="-out:{work}/debug/noko")
+        _, _, events, failure = self.execute(2, fail="-out:{work}/debug/noko")
         self.assertIsNotNone(failure)
         self.assertIn("compile noko debug", str(failure))
         started = [step for edge, step in events if edge == "start"]
@@ -784,11 +840,22 @@ MUTANTS = {
     "M8 no final comparison": ("matrix.py", [(
         "unchanged = snapshot(masters) == sealed", "unchanged = True")],
         "Tasks.test_t10_masters"),
+    "M10 no production cap": ("pool.py", [(
+        "if workers not in range(1, MAX_WORKERS + 1):", "if workers < 1:")],
+        "Plans.test_t2_worker_count"),
+    "M9 suites need nothing, seen in the jobs": ("run.py", [(
+        "needs = [producers[needed] for needed in step.needs if needed in producers]",
+        "needs = []")],
+        "Windows.test_t13_suite_jobs_need_their_producers"),
     "M9 suites need nothing": ("run.py", [(
         "needs = [producers[needed] for needed in step.needs if needed in producers]",
         "needs = []")],
         "Windows.test_t13_windows_plan_in_parallel"),
 }
+
+
+# What the failure of a mutant has to say, beside the name of its test.
+REASONS = {"M9 suites need nothing, seen in the jobs": "missing suite dependencies"}
 
 
 class Mutations(unittest.TestCase):
@@ -822,6 +889,7 @@ class Mutations(unittest.TestCase):
                 code, err = self.run_named(folder, test)
                 self.assertNotEqual(code, 0, (label, "survived"))
                 self.assertIn(test.rpartition(".")[2], err, label)
+                self.assertIn(REASONS.get(label, ""), err, label)
                 (folder / file).write_text(pristine)
                 code, err = self.run_named(folder, test)
                 self.assertEqual(code, 0, (label, "restored", err))

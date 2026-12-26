@@ -296,13 +296,12 @@ admit_archive :: proc(w: ^Work, path, kind, reference: string) -> (c: Candidate,
 	source := zip.Source{&file, archive_read, meta_of(s).size}
 	entries, parsed := zip.read_entries(source, ENTRY_LIMIT)
 	if !parsed {return c, bad}
+	// Before staging: what package validate refuses is refused here too.
+	admitted := zip.preflight(entries[:], {FILE_LIMIT, TOTAL_LIMIT, DEPTH_LIMIT}, zip.compose_nfc)
+	if admitted != .Admitted {return c, zip.preflight_text(admitted)}
 	stage, made := new_stage(w)
 	if !made {return c, "cannot create package staging"}
-	total: u64
 	for e in entries {
-		if !view.safe_inventory_path(e.name) || strings.count(e.name, "/") >= DEPTH_LIMIT {return c, "unsafe package archive path"}
-		if e.size > FILE_LIMIT || TOTAL_LIMIT - total < e.size {return c, "package is too large"}
-		total += e.size
 		if !extract_entry(stage, source, e) {return c, bad}
 	}
 	root := stage

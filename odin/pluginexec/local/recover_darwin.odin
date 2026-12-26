@@ -327,6 +327,44 @@ keep_intent :: proc(
 	if !named || strings.has_prefix(leaf, stem) {answer.blocked = true}
 }
 
+// The first pending intent or capture that records an installation in store, or
+// that cannot be judged, so it may. It is asked before a store that is not laid
+// out is made: an empty store at that path would show every publication recorded
+// for it as never made. It reads under the held user store and changes nothing.
+// Empty with ok means none. ok is false when the pending intents could not be
+// established; evidence then names what could not be read.
+// lifetime: home is the caller's and stays open for the call. evidence is in
+// context.allocator or borrows home_root.
+@(private)
+awaiting_store :: proc(home_root: string, home: posix.FD, store: string) -> (evidence: string, ok: bool) {
+	folder, found := descend(home, INTENTS_DIR)
+	#partial switch found {
+	case .Missing:
+		return "", true
+	case .Failed:
+		return home_root, false
+	}
+	defer posix.close(folder)
+	folder_path := walk_path(home_root, INTENTS_DIR) or_else home_root
+	names, listed := list_at(folder)
+	if !listed {return folder_path, false}
+	defer drop_names(names)
+	prefix, error := strings.concatenate({store, "/installed/"})
+	if error != nil || len(prefix) != len(store) + len("/installed/") {return folder_path, false}
+	for leaf in names {
+		// Holders of stages start with a dot and are no evidence.
+		if strings.has_prefix(leaf, ".") {continue}
+		if !strings.has_suffix(leaf, INTENT_SUFFIX) && !strings.has_suffix(leaf, CAPTURE_SUFFIX) {continue}
+		data, _, status := read_file_at(folder, leaf, px.MAX_INTENT_BYTES)
+		intent, decoded := px.decode_intent(data)
+		if status != .Ok || !decoded {
+			return walk_path(folder_path, leaf) or_else folder_path, false
+		}
+		if strings.has_prefix(intent.root_path, prefix) {return walk_path(folder_path, leaf) or_else folder_path, true}
+	}
+	return "", true
+}
+
 // Judge one intent or captured intent under the transaction lock. Everything it
 // reads lives in context.allocator, which the caller empties after the call;
 // only counters, the answer and copied diagnostics leave it.
