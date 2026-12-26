@@ -226,14 +226,23 @@
 
   // The window of Clock as System Events shows it: the Alarms tab has the
   // button Add Alarm and one group per alarm; adding and editing open a sheet.
+  // Each press of Add or Edit and each typed field is noted.
   const systemEvents = () => {
     const clock = world.clock || {running: false};
     const alarms = clock.alarms || [];
     let sheet = null;
+    // The alarm that a Save or a toggle changed, and the row lookups since then.
+    let target = null, lookups = 0;
+    // Set by a Delete that loses the Alarms view during the next query.
+    let losing = false;
     const open = editing => {
-      const typed = {Label: editing ? editing.label : '', Time: editing ? editing.time : ''};
+      // clock.opens: the editor shows the label of another alarm.
+      const typed = {Label: editing ? clock.opens || editing.label : '', Time: editing ? editing.time : ''};
       sheet = {
-        textFields: {byName: name => ({set value(v) { typed[name] = v; }})},
+        textFields: {byName: name => ({
+          get value() { return () => typed[name]; },
+          set value(v) { note('field ' + name); typed[name] = v; },
+        })},
         buttons: {byName: name => ({click: () => {
           if (name !== 'Save') return;
           write('save_alarm', {old: editing ? editing.label : null, label: typed.Label, time: typed.Time});
@@ -243,6 +252,7 @@
           const apply = () => {
             if (editing) Object.assign(editing, {label: typed.Label, time: clock.keeps_time ? editing.time : typed.Time});
             else alarms.push({label: typed.Label, time: typed.Time, enabled: true});
+            target = editing || alarms[alarms.length - 1];
           };
           sheet = null;
           if (clock.slow) pendingAlarm = {ticks: clock.slow, apply: apply};
@@ -250,26 +260,54 @@
         }})},
       };
     };
+    // clock.editing: someone's editor is open before the script starts.
+    if (clock.editing) open(null);
+    const press = (button, editing) => { note('click ' + button); open(editing); };
     const rowOf = a => ({
       staticTexts: {at: i => ({value: () => i === 0 ? a.label : a.time})},
       checkboxes: {at: () => ({
-        value: () => a.enabled ? 1 : 0,
-        click: () => { write('toggle_alarm', {label: a.label, enabled: !a.enabled}); a.enabled = !a.enabled; },
+        // a.checkbox: what the checkbox answers instead of 0 or 1.
+        value: () => 'checkbox' in a ? a.checkbox : a.enabled ? 1 : 0,
+        click: () => {
+          write('toggle_alarm', {label: a.label, enabled: !a.enabled});
+          a.enabled = !a.enabled;
+          target = a;
+          // clock.blurs: the checkbox answers this once it was clicked.
+          if ('blurs' in clock) a.checkbox = clock.blurs;
+        },
       })},
       buttons: {byName: name => ({click: () => {
-        if (name === 'Edit') return open(a);
+        if (name === 'Edit') return press('edit', a);
         write('delete_alarm', {label: a.label});
+        // clock.hides: Delete does nothing and the window shows another tab, at
+        // once or, for 'during', while the rows are next queried.
+        if (clock.hides === 'during') { losing = true; return; }
+        if (clock.hides) { clock.tab = 'timers'; return; }
         alarms.splice(alarms.indexOf(a), 1);
       }})},
     });
     const shown = () => clock.tab === 'alarms';
+    // clock.drift: the changed alarm differs from the second lookup after the change.
+    const look = () => {
+      if (target && clock.drift && ++lookups > 1) Object.assign(target, clock.drift);
+      return alarms.map(rowOf);
+    };
+    // clock.hides 'returns': a query of the other tab answers its empty list and
+    // Alarms is shown again before the script sees that answer.
+    const query = () => {
+      if (losing) { losing = false; clock.tab = 'timers'; }
+      if (shown()) return look();
+      if (clock.hides === 'returns') clock.tab = 'alarms';
+      return [];
+    };
     const win = {
       buttons: {byName: name => ({exists: () => name === 'Add Alarm' && shown(), click: () => {
         if (!shown()) absent();
-        open(null);
+        press('add', null);
       }})},
-      groups: {whose: match => () => match.description === 'Alarm' && shown() ? alarms.map(rowOf) : []},
-      get sheets() { return {length: sheet ? 1 : 0, at: () => sheet}; },
+      groups: {whose: match => () => match.description === 'Alarm' ? query() : []},
+      // clock.double: Add or Edit leaves two sheets.
+      get sheets() { return {length: sheet ? (clock.double ? 2 : 1) : 0, at: () => sheet}; },
     };
     const windows = clock.window === false ? [] : [win];
     const process = {exists: () => clock.running === true, windows: {length: windows.length, at: i => windows[i]}};

@@ -227,6 +227,12 @@ def clock_world(*alarms, **clock):
     return {"trusted": True, "clock": {"running": True, "tab": "alarms", "alarms": list(alarms), **clock}}
 
 
+def presses(result):
+    """The presses of Add or Edit and the typed fields, in order."""
+    return [line[len("EVENT "):] for line in result.log.splitlines()
+            if line.startswith(("EVENT click ", "EVENT field "))]
+
+
 def alarms(c):
     wake, nap = alarm("Wake", "07:00"), alarm("Nap", "13:00", False)
     world = clock_world(wake, nap)
@@ -238,9 +244,14 @@ def alarms(c):
         return ("save_alarm", {"old": old, "label": label, "time": time})
 
     done(run("list"), [wake, nap])
-    done(run("create", "--label", "Tea", "--time", "16:00"), alarm("Tea", "16:00"), save(None, "Tea", "16:00"))
-    done(run("update", "--label", "Wake", "--new-label", "Up", "--time", "06:30"), alarm("Up", "06:30"),
-         save("Wake", "Up", "06:30"))
+    create = ("create", "--label", "Tea", "--time", "16:00")
+    rename = ("update", "--label", "Wake", "--new-label", "Up", "--time", "06:30")
+    created = run(*create)
+    done(created, alarm("Tea", "16:00"), save(None, "Tea", "16:00"))
+    equal(presses(created), ["click add", "field Label", "field Time"], "one new editor")
+    renamed = run(*rename)
+    done(renamed, alarm("Up", "06:30"), save("Wake", "Up", "06:30"))
+    equal(presses(renamed), ["click edit", "field Label", "field Time"], "one edit of the named alarm")
     done(run("toggle", "--label", "Nap", "--enabled", "true"), alarm("Nap", "13:00"),
          ("toggle_alarm", {"label": "Nap", "enabled": True}))
     done(run("toggle", "--label", "Wake", "--enabled", "true"), wake)
@@ -251,6 +262,28 @@ def alarms(c):
     exists = "An alarm with this label exists."
     refused(run("create", "--label", "Nap", "--time", "1:00"), "CONFLICT", 2, exists)
     refused(run("update", "--label", "Wake", "--new-label", "Nap", "--time", "1:00"), "CONFLICT", 2, exists)
+
+    # An editor that is already open belongs to someone else.
+    for command in (create, rename):
+        busy = run(*command, world=clock_world(wake, editing=True))
+        refused(busy, "APP_UNAVAILABLE", 5)
+        equal(presses(busy), [], "an open editor was touched")
+
+    # A checkbox says on or off as 1, 0, true or false, and anything else is unknown.
+    for state, on in ((True, True), (False, False), (1, True), (0, False)):
+        done(run("list", world=clock_world({**wake, "checkbox": state})), [alarm("Wake", "07:00", on)])
+    done(run("toggle", "--label", "Wake", "--enabled", "true", world=clock_world({**wake, "checkbox": True})), wake)
+    for state in (None, 2):
+        unreadable = clock_world({**wake, "checkbox": state})
+        read_failure(run("list", world=unreadable), "NATIVE_FAILURE", 6)
+        for value in ("true", "false"):
+            refused(run("toggle", "--label", "Wake", "--enabled", value, world=unreadable), "NATIVE_FAILURE", 6)
+
+    # The answer is the row that was confirmed, not a later reading of the list.
+    for drift in ({"time": "23:59"}, {"label": "Other"}):
+        done(run(*rename, world=clock_world(wake, drift=drift)), alarm("Up", "06:30"), save("Wake", "Up", "06:30"))
+    done(run("toggle", "--label", "Nap", "--enabled", "true", world=clock_world(nap, drift={"enabled": False})),
+         alarm("Nap", "13:00"), ("toggle_alarm", {"label": "Nap", "enabled": True}))
 
     denied = {**world, "trusted": False}
     message = "noko may not use the Clock window yet. Run: noko apple permissions request --domain accessibility"
@@ -309,8 +342,31 @@ def outcome(c):
     ignored = c.apple(*retime, world=clock_world(wake, keeps_time=True))
     check(ignored, "NATIVE_FAILURE", 6, "unknown", MAYBE)
     equal([kind for kind, _ in writes(ignored)], ["save_alarm"], "one Save of an ignored time")
-    slow = c.apple(*retime, world=clock_world(wake, slow=3))
-    done(slow, alarm("Wake", "06:30"), ("save_alarm", {"old": "Wake", "label": "Wake", "time": "06:30"}))
+    retimed = ("save_alarm", {"old": "Wake", "label": "Wake", "time": "06:30"})
+    # The list is read once more after the last of the 50 delays.
+    for delays in (3, 50):
+        slow = c.apple(*retime, world=clock_world(wake, slow=delays))
+        done(slow, alarm("Wake", "06:30"), retimed)
+        started += 1
+    late = c.apple(*retime, world=clock_world(wake, slow=51))
+    check(late, "NATIVE_FAILURE", 6, "unknown", MAYBE)
+    equal(writes(late), [retimed], "one Save of a change that shows too late")
+    # After Add or Edit, only one new editor that shows the named alarm is filled.
+    for command, clock in ((("alarms", "create", "--label", "x", "--time", "1:00"), {"double": True}),
+                           (retime, {"double": True}), (retime, {"opens": "Nap"})):
+        foreign = c.apple(*command, world=clock_world(wake, **clock))
+        check(foreign, "NATIVE_FAILURE", 6, "unknown", MAYBE)
+        require(writes(foreign) == [] and "EVENT field" not in foreign.log, f"an unexpected editor was used {clock}")
+    # Another tab shows no alarms: that does not prove that Delete worked, also
+    # when Alarms is back after the empty list, or goes away while it is read.
+    for hides in (True, "returns", "during"):
+        hidden = c.apple("alarms", "delete", "--label", "Wake", world=clock_world(wake, hides=hides))
+        check(hidden, "APP_UNAVAILABLE", 5, "unknown", MAYBE)
+        equal(writes(hidden), [("delete_alarm", {"label": "Wake"})], f"one Delete {hides}")
+    blurred = c.apple("alarms", "toggle", "--label", "Wake", "--enabled", "false",
+                      world=clock_world(wake, blurs=None))
+    check(blurred, "NATIVE_FAILURE", 6, "unknown", MAYBE)
+    equal(writes(blurred), [("toggle_alarm", {"label": "Wake", "enabled": False})], "one click")
 
 
 def injection(c):

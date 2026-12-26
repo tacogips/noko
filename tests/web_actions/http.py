@@ -6,6 +6,7 @@ synthetic and lives below WORK. Only loopback is used. Durable outcomes are read
 by the ORACLE program from the run directory, never from HTTP responses.
 """
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -15,8 +16,10 @@ import signal
 import socket
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
+import types
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "local_web"))
 from owner import Owner  # noqa: E402
@@ -25,6 +28,11 @@ CANARY = "CANARY-actions-51c9"
 API_404 = b'{"error":{"code":"not_found","message":"Unknown API route"},"revision":2}'
 CAP = 2 * 1024 * 1024
 ROOT_PATH = "/api/v1/instances"
+# The host renders each reply of this journey, head and body, into 1536 bytes
+# (odin/webhost/serve_darwin.odin, respond). Bootstrap is the largest of them.
+REPLY_MAX = 1536
+EXCHANGE_SECONDS = 30
+HELD = b"held\n"
 
 
 def check(condition, what):
@@ -103,77 +111,159 @@ class World:
                       "policy_matches": "true"}, f"durable outcome {got}")
 
 
-class Hold:
-    """The test owns the run directory's runstore lock."""
+class Unconfirmed(BaseException):
+    """A child may still run. Not an Exception: no later case may continue."""
 
-    def __init__(self, world, identity):
+
+def running(process, errors):
+    """True while the child runs, False once it has ended, and None when the
+    probe failed, with that failure added to errors."""
+    try:
+        return process.poll() is None
+    except BaseException as error:
+        errors.append(error)
+        return None
+
+
+def reap(process, graceful=0, limit=10):
+    """Ends an owned child and closes its pipes, every step attempted once.
+
+    With graceful, closing input asks the child to leave and it gets that long.
+    Only a child seen running is signalled. Returns (exit confirmed, errors)."""
+    errors = []
+
+    def attempt(action):
+        try:
+            action()
+            return True
+        except BaseException as error:
+            errors.append(error)
+            return False
+
+    if process.stdin is not None:
+        attempt(process.stdin.close)
+    exited = bool(graceful) and attempt(lambda: process.wait(timeout=graceful))
+    if not exited:
+        if running(process, errors):
+            attempt(process.kill)
+        exited = attempt(lambda: process.wait(timeout=limit))
+    for stream in (process.stdout, process.stderr):
+        if stream is not None:
+            attempt(stream.close)
+    return exited, errors
+
+
+def conclude(exited, errors, primary=None):
+    """Reports a cleanup. The primary failure, which the caller raises, stays."""
+    if not exited:
+        failure = Unconfirmed(f"child exit not confirmed: {[type(error).__name__ for error in errors]}")
+        raise failure from (primary or (errors[0] if errors else None))
+    if primary is not None:
+        for error in errors:
+            primary.add_note(f"cleanup: {type(error).__name__}: {error}")
+    elif errors:
+        for error in errors[1:]:
+            errors[0].add_note(f"cleanup: {type(error).__name__}: {error}")
+        raise errors[0]
+
+
+class Hold:
+    """The test owns the run directory's runstore lock, from spawn to reap."""
+
+    def __init__(self, world, identity, spawn=subprocess.Popen, ready=select.select, read=os.read,
+                 clock=time.monotonic):
         path = world.child(identity)
         path.mkdir(mode=0o700, exist_ok=True)
         path.chmod(0o700)
-        self.process = subprocess.Popen([world.oracle, "hold", str(path)], env=world.env, cwd=world.base,
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        ready = select.select([self.process.stdout], [], [], 20)[0]
-        if not ready or self.process.stdout.readline() != b"held\n":
-            self.release()
-            raise AssertionError("the lock was not held")
+        self.released = False
+        self.process = spawn([world.oracle, "hold", str(path)], env=world.env, cwd=world.base,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            line, deadline = b"", clock() + 20
+            while line != HELD:
+                left = deadline - clock()
+                check(left > 0 and ready([self.process.stdout], [], [], left)[0], "the lock was not held")
+                chunk = read(self.process.stdout.fileno(), len(HELD) - len(line))
+                line += chunk
+                check(chunk and HELD.startswith(line), "the lock was not held")
+            check(self.process.poll() is None, "the holder ended early")
+        except BaseException as error:
+            self.released = True
+            conclude(*reap(self.process), primary=error)
+            raise
 
-    def release(self):
-        if self.process.poll() is None:
-            try:
-                self.process.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.communicate()
+    def release(self, primary=None):
+        if self.released:
+            return
+        self.released = True
+        errors = []
+        alive = running(self.process, errors)
+        exited, cleanup = reap(self.process, graceful=10)
+        errors += cleanup
+        if alive is False:
+            errors.append(AssertionError("the lock holder ended before its release"))
+        elif exited and not errors and self.process.returncode != 0:
+            errors.append(AssertionError(f"lock holder status {self.process.returncode}"))
+        conclude(exited, errors, primary)
 
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
-        self.release()
+    def __exit__(self, kind, value, trace):
+        self.release(primary=value)
 
 
-def read_all(sock):
-    data = b""
+def read_all(sock, deadline, clock=time.monotonic):
+    """The bytes until end of stream or reset, at most REPLY_MAX, by deadline."""
+    data = bytearray()
     while True:
+        left = deadline - clock()
+        check(left > 0, "response deadline")
+        sock.settimeout(left)
         try:
-            chunk = sock.recv(65536)
+            chunk = sock.recv(REPLY_MAX + 1 - len(data))
         except ConnectionResetError:
-            return data
+            return bytes(data)
         if not chunk:
-            return data
+            return bytes(data)
         data += chunk
+        check(len(data) <= REPLY_MAX, "response too large")
+
+
+def parse_reply(reply):
+    head, separator, body = reply.partition(b"\r\n\r\n")
+    check(separator, "incomplete response")
+    lengths = re.findall(rb"\r\nContent-Length: ([0-9]+)(?=\r\n|\Z)", head)
+    check(len(lengths) == 1 and int(lengths[0]) == len(body), "truncated response")
+    check(b"Cache-Control: no-store" in head or b" 404 " in head.split(b"\r\n")[0], "cacheable response")
+    return int(head.split(b" ")[1]), body
 
 
 class Server:
-    def __init__(self, world, profile="default", env=None, extra=()):
+    def __init__(self, world, profile="default", env=None, extra=(), spawn=subprocess.Popen, ready=select.select):
         argv = [world.binary, "serve", "--port", "0", "--profile", profile, "--store", str(world.store),
                 "--scope", "user", *extra]
         self.profile = profile
-        self.process = subprocess.Popen(argv, env=env or world.write_env(), cwd=world.base,
-                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.process = spawn(argv, env=env or world.write_env(), cwd=world.base,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            check(select.select([self.process.stdout], [], [], 30)[0], "no readiness line")
+            check(ready([self.process.stdout], [], [], 30)[0], "no readiness line")
             match = re.fullmatch(rb"http://127\.0\.0\.1:([1-9][0-9]*)\n", os.read(self.process.stdout.fileno(), 256))
             check(match, "readiness line shape")
             self.port = int(match.group(1))
             self.token = json.loads(self.raw("GET", "/api/v1/bootstrap")[1])["csrfToken"]
-        except BaseException:
-            self.kill()
+        except BaseException as error:
+            self.kill(primary=error)
             raise
 
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
-        self.kill()
+    def __exit__(self, kind, value, trace):
+        self.kill(primary=value)
 
-    def kill(self):
-        if self.process.poll() is None:
-            self.process.kill()
-        self.process.wait(timeout=10)
-        for stream in (self.process.stdout, self.process.stderr):
-            if not stream.closed:
-                stream.close()
+    def kill(self, primary=None):
+        conclude(*reap(self.process), primary=primary)
 
     def finish(self):
         out, err = self.process.communicate(timeout=30)
@@ -185,18 +275,15 @@ class Server:
         self.finish()
 
     def exchange(self, data, finish=False):
-        with socket.create_connection(("127.0.0.1", self.port), timeout=30) as sock:
+        deadline = time.monotonic() + EXCHANGE_SECONDS
+        with socket.create_connection(("127.0.0.1", self.port), timeout=EXCHANGE_SECONDS) as sock:
             try:
                 sock.sendall(data)
                 if finish:
                     sock.shutdown(socket.SHUT_WR)
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            reply = read_all(sock)
-        head, separator, body = reply.partition(b"\r\n\r\n")
-        check(separator, "incomplete response")
-        check(b"Cache-Control: no-store" in head or b" 404 " in head.split(b"\r\n")[0], "cacheable response")
-        return int(head.split(b" ")[1]), body
+            return parse_reply(read_all(sock, deadline))
 
     def raw(self, method, path, headers=(), body=b""):
         lines = [f"{method} {path} HTTP/1.1", f"Host: 127.0.0.1:{self.port}", *headers]
@@ -579,10 +666,272 @@ def faults(work, binary, oracle):
         s.stop()
 
 
+# ---- controls of the owners above, over recording doubles ------------------------
+
+class Stream:
+    def __init__(self, log, name, refuses):
+        self.log, self.name, self.refuses = log, name, refuses
+
+    def fileno(self):
+        return -1
+
+    def close(self):
+        self.log.append("close " + self.name)
+        if self.name in self.refuses:
+            raise OSError(self.name + " close refused")
+
+
+class Child:
+    """Each wait takes the next of waits: a status, or an exception to raise. Each
+    poll takes the next of polls the same way, then answers the known status."""
+
+    def __init__(self, waits, status=None, kill_error=None, refuses=(), piped=True, polls=()):
+        self.log, self.waits, self.returncode, self.kill_error = [], list(waits), status, kill_error
+        self.polls, self.timeouts = list(polls), []
+        self.stdin = Stream(self.log, "stdin", refuses) if piped else None
+        self.stdout, self.stderr = Stream(self.log, "stdout", refuses), Stream(self.log, "stderr", refuses)
+
+    def poll(self):
+        outcome = self.polls.pop(0) if self.polls else self.returncode
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    def kill(self):
+        self.log.append("kill")
+        if self.kill_error:
+            raise self.kill_error
+
+    def wait(self, timeout):
+        self.log.append("wait")
+        self.timeouts.append(timeout)
+        outcome = self.waits.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        self.returncode = outcome
+        return outcome
+
+
+def raised(action):
+    try:
+        action()
+    except BaseException as error:
+        return error
+    return None
+
+
+def late():
+    return subprocess.TimeoutExpired("child", 1)
+
+
+CLEAN = ["close stdin", "wait", "close stdout", "close stderr"]
+KILLED = ["close stdin", "kill", "wait", "close stdout", "close stderr"]
+UNSIGNALLED = ["close stdin", "wait", "wait", "close stdout", "close stderr"]
+
+
+def noted(error, kind):
+    return any(kind.__name__ in note for note in getattr(error, "__notes__", ()))
+
+
+def hold_controls(base):
+    world = types.SimpleNamespace(oracle="oracle", env={}, base=base, child=lambda name: base / name)
+
+    def held(child, chunks=(HELD,), readable=True):
+        pending = list(chunks)
+
+        def read(_, count):
+            chunk = pending.pop(0)
+            if isinstance(chunk, BaseException):
+                raise chunk
+            check(len(chunk) <= count, f"control: read past the line {chunk!r}")
+            return chunk
+
+        return Hold(world, "control", spawn=lambda *_, **__: child,
+                    ready=lambda watched, *_: (watched if readable and pending else [], [], []),
+                    read=read, clock=lambda: 0.0)
+
+    # A split line, then an explicit release followed by the context exit.
+    child = Child([0])
+    with held(child, (b"he", b"ld", b"\n")) as hold:
+        hold.release()
+    check(child.log == CLEAN, f"control split line: {child.log}")
+
+    for name, chunks, readable, wanted in (("stalled", (b"he",), True, AssertionError),
+                                           ("silent", (), False, AssertionError),
+                                           ("early death", (b"",), True, AssertionError),
+                                           ("other line", (b"gone\n",), True, AssertionError),
+                                           ("interrupted", (KeyboardInterrupt(),), True, KeyboardInterrupt)):
+        child = Child([-9])
+        error = raised(lambda: held(child, chunks, readable))
+        check(type(error) is wanted and child.log == KILLED, f"control {name}: {error!r} {child.log}")
+
+    child = Child([], status=1)
+    child.waits = [1]
+    error = raised(lambda: held(child))
+    check(type(error) is AssertionError and "kill" not in child.log, f"control dead at ready: {error!r}")
+
+    child = Child([late()], kill_error=PermissionError("kill refused"))
+    error = raised(lambda: held(child, (b"",)))
+    check(type(error) is Unconfirmed and type(error.__cause__) is AssertionError and child.log == KILLED,
+          f"control refused kill: {error!r} {child.log}")
+
+    for name, waits, status, wanted in (("ignored end of input", [late(), -9], None, subprocess.TimeoutExpired),
+                                        ("exhausted waits", [late(), late()], None, Unconfirmed),
+                                        ("bad status", [3], None, AssertionError),
+                                        ("ended early", [0], 0, AssertionError)):
+        child = Child(waits)
+        hold = held(child)
+        child.returncode = status
+        error = raised(hold.release)
+        check(type(error) is wanted and child.log[-2:] == ["close stdout", "close stderr"],
+              f"control {name}: {error!r} {child.log}")
+        check(raised(hold.release) is None, f"control {name}: released twice")
+
+    # The failure of the body stays; the cleanup adds to it.
+    child = Child([3])
+    body = KeyError("body")
+
+    def use():
+        with held(child):
+            raise body
+
+    check(raised(use) is body and body.__notes__, "control: the body failure was replaced")
+
+    # An interrupted probe at an explicit release: the cleanup still runs, once.
+    probe = KeyboardInterrupt()
+    child = Child([0], polls=(None, probe))
+
+    def release():
+        with held(child) as hold:
+            hold.release()
+
+    error = raised(release)
+    check(error is probe and child.log == CLEAN and child.timeouts == [10] and not child.polls,
+          f"control interrupted release: {error!r} {child.log} {child.timeouts}")
+
+    child, body = Child([0], polls=(None, KeyboardInterrupt())), KeyError("body")
+    error = raised(use)
+    check(error is body and noted(body, KeyboardInterrupt) and child.log == CLEAN,
+          f"control interrupted exit: {error!r} {child.log}")
+
+    # The probe before the escalation fails: no signal, but the second wait runs.
+    child = Child([late(), -9], polls=(None, None, KeyboardInterrupt()))
+    hold = held(child)
+    error = raised(hold.release)
+    check(type(error) is subprocess.TimeoutExpired and noted(error, KeyboardInterrupt) and not child.polls and
+          child.log == UNSIGNALLED and child.timeouts == [10, 10],
+          f"control failed escalation probe: {error!r} {child.log} {child.timeouts}")
+    check(raised(hold.release) is None and child.log == UNSIGNALLED, "control: released twice after a failed probe")
+
+    child = Child([late(), late()], polls=(None, None, KeyboardInterrupt()))
+    error = raised(held(child).release)
+    check(type(error) is Unconfirmed and type(error.__cause__) is subprocess.TimeoutExpired and
+          "KeyboardInterrupt" in str(error) and child.log == UNSIGNALLED and child.timeouts == [10, 10],
+          f"control failed probe, no exit: {error!r} {child.log}")
+
+    child, body = Child([late(), late()], polls=(None, None, KeyboardInterrupt())), KeyError("body")
+    error = raised(use)
+    check(type(error) is Unconfirmed and error.__cause__ is body and child.log == UNSIGNALLED,
+          f"control failed probe in a body, no exit: {error!r} {child.log}")
+
+
+def server_controls(base):
+    world = types.SimpleNamespace(binary="noko", store=base, base=base, write_env=dict)
+
+    def start(child):
+        return raised(lambda: Server(world, spawn=lambda *_, **__: child, ready=lambda *_: ([], [], [])))
+
+    tail = ["kill", "wait", "close stdout", "close stderr"]
+    for name, child, wanted, log in (
+            ("kill refused", Child([late()], kill_error=PermissionError("kill"), piped=False), Unconfirmed, tail),
+            ("wait timeout", Child([late()], piped=False), Unconfirmed, tail),
+            ("close refused", Child([-9], refuses=("stdout",), piped=False), AssertionError, tail),
+            ("exited", Child([1], status=1, piped=False), AssertionError, tail[1:])):
+        error = start(child)
+        check(type(error) is wanted and child.log == log, f"control host {name}: {error!r} {child.log}")
+        primary = error.__cause__ if wanted is Unconfirmed else error
+        check(str(primary) == "no readiness line", f"control host {name}: primary {primary!r}")
+
+    # The probe of the cleanup fails: no signal, and every other step still runs.
+    steps = ["wait", "close stdout", "close stderr"]
+    for name, waits, wanted in (("exit", -9, AssertionError), ("no exit", late(), Unconfirmed)):
+        child = Child([waits], piped=False, polls=(KeyboardInterrupt(),))
+        error = start(child)
+        check(type(error) is wanted and child.log == steps and child.timeouts == [10] and not child.polls,
+              f"control host probe, {name}: {error!r} {child.log} {child.timeouts}")
+        primary = error.__cause__ if wanted is Unconfirmed else error
+        check(str(primary) == "no readiness line", f"control host probe, {name}: primary {primary!r}")
+        if wanted is Unconfirmed:
+            check("KeyboardInterrupt" in str(error) and "TimeoutExpired" in str(error),
+                  f"control host probe, {name}: evidence {error}")
+        else:
+            check(noted(error, KeyboardInterrupt), f"control host probe, {name}: the probe failure was lost")
+
+
+class Wire:
+    """A socket that answers recv from chunks; an exception is raised."""
+
+    def __init__(self, chunks):
+        self.chunks, self.asked, self.given = iter(chunks), [], 0
+
+    def settimeout(self, value):
+        check(value > 0, "control: a socket without a limit")
+
+    def recv(self, count):
+        self.asked.append(count)
+        chunk = next(self.chunks, b"")
+        if isinstance(chunk, BaseException):
+            raise chunk
+        check(len(chunk) <= count or count <= 0, "control: the double exceeds the request")
+        return chunk
+
+
+def read_controls():
+    def read(chunks, step=0):
+        wire, now = Wire(chunks), [0.0]
+
+        def clock():
+            now[0] += step
+            return now[0]
+
+        value, error = None, None
+        try:
+            value = read_all(wire, 30.0, clock)
+        except AssertionError as failure:
+            error = str(failure)
+        return wire, value, error
+
+    head = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nCache-Control: no-store\r\n\r\n"
+    wire, value, error = read([head[:7], head[7:] + b"ab", b"cd"])
+    check(value == head + b"abcd" and parse_reply(value) == (200, b"abcd"), f"control split reply: {error}")
+    check(wire.asked[0] == REPLY_MAX + 1, f"control: first read asks {wire.asked[0]}")
+    _, value, error = read([b"x" * REPLY_MAX])
+    check(value == b"x" * REPLY_MAX, f"control exact cap: {error}")
+    wire, value, error = read([b"x" * REPLY_MAX, b"y"])
+    check(error == "response too large" and wire.asked == [REPLY_MAX + 1, 1], f"control extra byte: {wire.asked}")
+    _, value, error = read([head + b"ab", ConnectionResetError()])
+    check(value == head + b"ab", f"control partial reset: {error}")
+    check(str(raised(lambda: parse_reply(value))) == "truncated response", "control: a truncated body passed")
+    _, value, _ = read([head + b"abcd", ConnectionResetError()])
+    check(parse_reply(value) == (200, b"abcd"), "control: a whole reply before a reset was lost")
+    wire, value, error = read((b"x" for _ in iter(int, 1)), step=1)
+    check(error == "response deadline" and len(wire.asked) < 30, f"control trickle: {error} {len(wire.asked)}")
+
+
+def self_test(work):
+    base = Path(tempfile.mkdtemp(prefix="controls.", dir=work))
+    hold_controls(base)
+    server_controls(base)
+    read_controls()
+
+
 def main(argv):
     if len(argv) < 4:
         sys.exit("usage: http.py WORK ORACLE NOKO...")
+    standard = Path(sysconfig.get_path("stdlib"), "http", "client.py").resolve()
+    check(Path(http.client.__file__).resolve() == standard, f"http.client is {http.client.__file__}")
     work = Path(argv[1]).resolve(strict=True)
+    self_test(work)
     oracle = Path(argv[2]).resolve(strict=True)
     for binary in argv[3:]:
         binary = Path(binary).resolve(strict=True)
