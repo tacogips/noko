@@ -107,6 +107,8 @@ A failed change adds one field, except after `INVALID_ARGUMENT`:
 
 `write_outcome` is `not_dispatched` when it is certain that nothing changed, else `unknown`. For `unknown` the code stays and the message is replaced: `The change may have been made. Look before you repeat it.` After a timeout it is `No answer in time. If macOS shows a permission dialog, answer it. The change may have been made: look before you repeat it.`
 
+A script that the command gives up on is killed and reaped within 5 seconds. If its end is still not confirmed, the failure line of a read or a change also has `"process_exit":"unconfirmed"`; the code and message stay those of the first failure.
+
 | Reason in a script | Code | Exit | Message |
 | --- | --- | --- | --- |
 | `recurring` | `AMBIGUOUS_TARGET` | 2 | `The event repeats. Name one with --occurrence and its start from calendar events.` |

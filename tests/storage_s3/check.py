@@ -394,8 +394,17 @@ class Case:
         return server
 
     def close(self):
+        """Every server gets one close, whatever another does, and none of its
+        threads may outlive it. Returns the failures."""
+        problems = []
         for server in self.servers:
-            server.close()
+            try:
+                server.close()
+                require(not any(thread.is_alive() for thread in (server.acceptor, *server.threads)),
+                        "a server thread did not end")
+            except Exception:
+                problems.append(redact(traceback.format_exc()))
+        return problems
 
     def environment(self, home=None):
         return {"HOME": str(home or self.dir), "TMPDIR": str(self.dir), "PATH": "/usr/bin:/bin"}
@@ -1056,29 +1065,34 @@ EXCLUSIVE = (destination_drift,)
 
 def report_case(run, record, label, case, slots=1, make=Case):
     """One case as it is reported: its job, its files, what its service saw and
-    a failure that repeats no secret. Returns (name, failure or None)."""
+    a failure that repeats no secret. The files are scanned once, also when the
+    case did not get that far. The service's faults are read after its close.
+    Returns (name, failure or None)."""
     start = time.monotonic()
-    context = None
+    context, fault, due = None, None, True
     with record.job(f"{run.dir.name}/{case.__name__}", label, slots=slots) as entry:
         try:
             context = make(run, case.__name__)
             case(context)
+            due = False
             context.scan()
-            faults = [fault for server in context.servers for fault in server.failures]
-            require(not faults, f"the service saw a wrong request: {faults}")
-            fault = None
         except Exception as error:
             entry["failure"] = job_record.category(error)
             fault = redact(traceback.format_exc())
-            # The files are checked also when the case did not get that far.
-            try:
-                if context:
+            if context and due:
+                try:
                     context.scan()
-            except Exception:
-                fault += redact(traceback.format_exc())
+                except Exception:
+                    fault += redact(traceback.format_exc())
         finally:
             if context:
-                context.close()
+                problems = context.close()
+                late = [seen for server in context.servers for seen in server.failures]
+                if late:
+                    problems.append(redact(f"the service saw a wrong request: {late}"))
+                if problems:
+                    entry.setdefault("failure", "error")
+                    fault = "\n".join(([fault] if fault else []) + problems)
     print(f"{'ok  ' if fault is None else 'FAIL'} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
     return case.__name__, fault
 
@@ -1198,11 +1212,14 @@ class Offline(Case):
         server = S3.__new__(S3)
         server.objects, server.failures, server.requests, server.override = {}, [], [], None
         server.lock, server.port = threading.Lock(), 1
+        server.acceptor, server.threads, server.closes = SimpleNamespace(is_alive=lambda: False), [], 0
+
+        def close():
+            server.closes += 1
+
+        server.close = close
         self.servers.append(server)
         return server
-
-    def close(self):
-        pass
 
     def scan(self):
         self.scans += 1
@@ -1240,6 +1257,95 @@ def service_fault(c):
     c.server._answer(None, {"path": "/x"})
 
 
+def halves(c):
+    """One file that ends in the start of a mark and begins with its rest: joined
+    to itself it would hold one."""
+    (c.dir / "halves").write_bytes(b"ary- and no more: can")
+
+
+def halves_failing(c):
+    halves(c)
+    raise AssertionError("the early failure")
+
+
+class Unreadable(Offline):
+    def scan(self):
+        self.scans += 1
+        raise AssertionError("the scan failed canary-scan")
+
+
+def late_fault(c):
+    c.server.close = lambda: c.server.failures.append("canary-late-fault")
+
+
+def late_fault_after_failure(c):
+    late_fault(c)
+    raise AssertionError("the early failure")
+
+
+def thread_left(c):
+    c.server.acceptor = SimpleNamespace(is_alive=lambda: True)
+
+
+def refused_close(c):
+    second = c.serve()
+
+    def close():
+        c.server.closes += 1
+        raise RuntimeError("canary-close")
+
+    c.server.close = close
+    c.second = second
+
+
+def clean_close(c):
+    c.second = c.serve()
+
+
+def scan_and_close_self_test(run, record):
+    """One scan however a case ends, and one close of every server before the
+    verdict, whose failures join the case's own."""
+    made = []
+
+    def judged(case, kind=Offline):
+        def make(run, name):
+            made.append(kind(run, name))
+            return made[-1]
+
+        case_name = f"{case.__name__}_{len(made)}"
+
+        def renamed(c):
+            case(c)
+
+        renamed.__name__ = case_name
+        with redirect_stdout(io.StringIO()):
+            _, fault = report_case(run, record, "self", renamed, make=make)
+        require(fault is None or "canary-" not in fault, "a diagnostic repeats a secret")
+        return fault, made[-1]
+
+    def passes(c):
+        pass
+
+    for case, kind, texts, absent in (
+            (halves, Offline, [], None),
+            (halves_failing, Offline, ["the early failure"], LEAKED),
+            (service_fault, Offline, ["the service saw a wrong request"], None),
+            (passes, Unreadable, ["the scan failed [canary]"], None),
+            (wrong_exit, Unreadable, [LEAKED, "the scan failed [canary]"], None),
+            (late_fault, Offline, ["the service saw a wrong request: ['[canary]']"], None),
+            (late_fault_after_failure, Offline, ["the early failure", "the service saw a wrong request"], None),
+            (thread_left, Offline, ["a server thread did not end"], None),
+            (refused_close, Offline, ["RuntimeError: [canary]"], None),
+            (clean_close, Offline, [], None)):
+        fault, context = judged(case, kind)
+        equal(context.scans, 1, f"{case.__name__}: scans")
+        require((fault is None) == (not texts), f"{case.__name__}: {fault}")
+        require(all(text in fault for text in texts), f"{case.__name__}: {fault}")
+        require(absent is None or absent not in fault, f"{case.__name__}: a second scan")
+        if case in (refused_close, clean_close):
+            equal((context.server.closes, context.second.closes), (1, 1), f"{case.__name__}: closes")
+
+
 def diagnostics_self_test():
     """Canaries in a wrong exit, bad UTF-8, a split mark, a record mismatch and a
     service fault: each case fails by name through the runner's own report and no
@@ -1269,6 +1375,8 @@ def diagnostics_self_test():
         report = mismatch("seeded", "wrong_exit", failed)
         for text in (*failed.values(), said.getvalue(), evidence, report):
             require("canary-" not in text, "a diagnostic repeats a secret")
+
+        scan_and_close_self_test(run, record)
 
         # A mark across the edge of two chunks, two streams and two files is found.
         edge = folder / "edge"

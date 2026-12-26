@@ -26,7 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.append(str(ROOT / "tests"))
 import case_selection  # noqa: E402
 import check as base  # noqa: E402
-from check import API, ID, NOTICE, OTHER_ID, TOKEN, NEWER, PNG, PROCESS_LIMIT, VERSION, answer, arguments, equal, require  # noqa: E402
+from check import API, ID, NOTICE, OTHER_ID, TOKEN, NEWER, PNG, PROCESS_LIMIT, REAP_LIMIT, VERSION  # noqa: E402
+from check import answer, arguments, equal, feed, owned, require  # noqa: E402
 from fake_notion import Fake  # noqa: E402
 from server import reply  # noqa: E402
 
@@ -597,20 +598,15 @@ def stops(c):
                 r, server = c.publish(script, values)
             else:
                 with c.server(script=script) as server:
-                    process = subprocess.Popen(
-                        [str(c.run.driver), str(c.config({API: server})), "cli", "publishPage", "-"], cwd=c.dir,
-                        env=c.environment(c.dir), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                    try:
-                        process.stdin.write(json.dumps(values).encode())
-                        process.stdin.close()
+                    argv = [str(c.run.driver), str(c.config({API: server})), "cli", "publishPage", "-"]
+                    with owned(lambda: subprocess.Popen(argv, cwd=c.dir, env=c.environment(c.dir),
+                                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                        stderr=subprocess.PIPE)) as process:
+                        feed(process.stdin, json.dumps(values).encode(), REAP_LIMIT)
                         process.stdin = None
                         require(reached.wait(PROCESS_LIMIT), label + ": not reached")
                         process.send_signal(signal.SIGINT)
                         out, err = process.communicate(timeout=PROCESS_LIMIT)
-                    finally:
-                        if process.poll() is None:
-                            process.kill()
-                            process.wait()
                     c.seen += [out, err]
                     c.clean(out, err)
                     r = base.Result(process.returncode, out, err)
@@ -780,7 +776,7 @@ def files(c):
         r, server, _ = upload_once(c, {"path": path})
         failed(r, "FILE_REFUSED", 2, "not_sent", False)
         equal(server.requests, [], path)
-    # no_token reads every file of the case.
+    # files_are_clean reads every file of the case.
     (c.dir / "locked").chmod(0o600)
     r, server, _ = upload_once(c, {"path": "a.txt"}, options=("--allow-files", "nowhere"))
     failed(r, "INVALID_ARGUMENT", 2, "not_sent", False)

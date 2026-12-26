@@ -345,15 +345,14 @@ def redeliver(c):
     equal(c.sql("SELECT count(*) FROM specialist_matrix_sends"), [(0,)], "first-sent row removed")
 
 
-def malformed_page(c):
-    """A timeline of the wrong type keeps the stored position; the same page is asked again."""
+def refused_page(c, broken):
+    """A refused page keeps the stored position and makes no job; the same page is asked again."""
     with c.server(script({None: page("s0")})) as server:
         out, _ = c.drive(server, "once-intake")
         equal((out["halt"], out["accepted"]), ("", []), "first pass")
     equal(c.sql("SELECT cursor FROM specialist_provider_cursors"), [("s0",)], "stored position")
     equal(c.sql("SELECT count(*) FROM specialist_tasks"), [(0,)], "no job yet")
 
-    broken = {"next_batch": "s1", "rooms": {"join": {ROOM: {"timeline": {"events": {}}}}}}
     asked, stored = [], []
 
     def answer(request):  # on a server thread: record only, assert on the case thread
@@ -381,6 +380,18 @@ def malformed_page(c):
     equal(c.sql("SELECT cursor FROM specialist_provider_cursors"), [("s1",)], "position")
     equal(c.sql("SELECT count(*) FROM specialist_tasks"), [(1,)], "one task")
     equal(c.sql("SELECT source_event_id FROM specialist_intake_metadata"), [("$m",)], "one job")
+
+
+def malformed_page(c):
+    """A timeline of the wrong type."""
+    refused_page(c, {"next_batch": "s1", "rooms": {"join": {ROOM: {"timeline": {"events": {}}}}}})
+
+
+def oversized_position(c):
+    """A next_batch of the longest length that no following request could carry,
+    with a message that must not become a job."""
+    held = {"timeline": {"events": [event("$held", "too early")]}}
+    refused_page(c, {"next_batch": "+" * 4096, "rooms": {"join": {ROOM: held}}})
 
 
 def unauthorized_send(c):
@@ -512,7 +523,8 @@ def cli_message(c):
                 "ORDER BY seq DESC LIMIT 1", task), [(f"task {task} is completed\n\n{body}", ROOM)], "posted result")
 
 
-CASES = (first_start, message_to_job, control, redeliver, malformed_page, unauthorized_send, sync_refused, outage, foreign_rows,
+CASES = (first_start, message_to_job, control, redeliver, malformed_page, oversized_position,
+         unauthorized_send, sync_refused, outage, foreign_rows,
          stop_during_long_poll, secrets, cli_refusals, cli_message)
 
 

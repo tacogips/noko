@@ -21,6 +21,7 @@ Fake :: struct {
 	limits: Run_Limits,
 	reply:  string,
 	status: Run_Status,
+	unreaped: bool,
 	access: Access,
 	body:        string, // what load appends
 	load_status: Run_Status,
@@ -36,15 +37,15 @@ fake_load :: proc(ctx: rawptr, path: string, limit: int, out: ^[dynamic]u8) -> R
 }
 
 @(private)
-fake_run :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> Run_Status {
+fake_run :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> (Run_Status, bool) {
 	f := (^Fake)(ctx)
 	f.calls += 1
 	f.limits = limits
 	text, err := strings.clone(script, context.temp_allocator)
-	if err != nil {return .Memory}
+	if err != nil {return .Memory, false}
 	f.script = text
-	if _, e := append(out, f.reply); e != nil {return .Memory}
-	return f.status
+	if _, e := append(out, f.reply); e != nil {return .Memory, false}
+	return f.status, f.unreaped
 }
 
 @(private)

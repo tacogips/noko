@@ -10,8 +10,10 @@ through a grant and the real noko is never given a token it would send, so
 nothing leaves the machine. HOME and the credential folder are inside <dir>.
 """
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -50,6 +52,10 @@ FILE_URL = f"https://{FILES}/a/b.bin?X-Amz-Signature=abc%2F1"
 IMAGE_URL = f"https://{SHARED}/secure.notion-static.com/i.png"
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256))
 PROCESS_LIMIT = 1800
+REAP_LIMIT = 60
+CHUNK = 64 * 1024
+# What a terminal may show before a child counts as runaway.
+SHOWN_LIMIT = 64 * 1024
 
 
 def require(ok, what):
@@ -57,8 +63,348 @@ def require(ok, what):
         raise AssertionError(what)
 
 
+class Leaked(AssertionError):
+    """A canary in a stream. Its text is LEAKED and never the stream."""
+
+
 def equal(got, want, what):
     require(got == want, f"{what}: got {got!r}, want {want!r}")
+
+
+# Who owns a child, its pipes and its descriptors.
+
+def reap(process, descriptors, limit, close):
+    """Kills a child that still runs, waits for it within limit and closes every
+    owned end. No step is skipped because an earlier one raised. Returns (the exit
+    status or None while unconfirmed, whether it still ran, the cleanup errors)."""
+    errors = []
+
+    def attempt(action):
+        try:
+            return action()
+        except subprocess.TimeoutExpired:
+            return None  # the end stays unknown
+        except Exception as error:
+            errors.append(error)
+            return None
+
+    state, running = None, False
+    if process is not None:
+        state = attempt(process.poll)
+        if state is None:  # a child that has ended gets no signal
+            running = True
+            attempt(process.kill)
+            state = attempt(lambda: process.wait(timeout=limit))
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream:
+                attempt(stream.close)
+    for descriptor in descriptors:
+        attempt(lambda: close(descriptor))
+    return state, running, errors
+
+
+@contextmanager
+def owned(spawn, descriptors=(), limit=REAP_LIMIT, close=os.close):
+    """The child that spawn() starts, its pipes and the descriptors, from spawn to
+    reap. A failure of the block stays the failure and carries what became of the
+    child as notes, which hold no data of the child. After a block that did not
+    fail, a child that still ran, an unconfirmed end or a failed cleanup is."""
+    process, failure = None, None
+    try:
+        process = spawn()
+        yield process
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        state, running, errors = reap(process, descriptors, limit, close)
+        end = ("no child was started" if process is None else
+               "exit unconfirmed" if state is None else f"exit {state}")
+        notes = [f"child cleanup: {end}"] + [f"child cleanup: {type(e).__name__}" for e in errors]
+        found = None
+        if failure is None and process is not None:
+            if state is None:
+                found = AssertionError("the end of the child is not confirmed")
+            elif running:
+                found = AssertionError("the child was still running")
+            elif errors:
+                found = errors[0]
+        for target in (failure, found):
+            if target is not None:
+                for note in notes:
+                    target.add_note(note)
+        if found is not None:
+            raise found
+
+
+class Ends:
+    """The parent's ends of pipes, each owned from the call that makes it to one
+    close. An end is forgotten before its close, which is therefore never retried."""
+
+    def __init__(self, close, pipe):
+        self.open, self.close, self.make = [], close, pipe
+
+    def pipe(self):
+        reader, writer = self.make()
+        self.open += [reader, writer]
+        return reader, writer
+
+    def release(self, descriptor):
+        """The end has another owner now."""
+        self.open.remove(descriptor)
+
+    def shut(self, descriptor):
+        self.release(descriptor)
+        self.close(descriptor)
+
+
+@contextmanager
+def pipes(close=os.close, pipe=os.pipe):
+    """Every end made through it is closed on the way out, each on its own. A
+    failed close fails a block that did not fail and otherwise is only noted."""
+    ends, failure = Ends(close, pipe), None
+    try:
+        yield ends
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        errors = []
+        while ends.open:
+            try:
+                ends.shut(ends.open[0])
+            except Exception as error:
+                errors.append(error)
+        if errors and failure is None:
+            raise errors[0]
+        for error in errors:
+            failure.add_note(f"pipe cleanup: {type(error).__name__}")
+
+
+def feed(stream, data, limit):
+    """All of data into a child's standard input within limit, then closed."""
+    descriptor = stream.fileno()
+    os.set_blocking(descriptor, False)
+    rest, deadline = memoryview(data), time.monotonic() + limit
+    while rest:
+        left = deadline - time.monotonic()
+        require(left > 0, "the child did not take its input")
+        if select.select([], [descriptor], [], min(left, 0.1))[1]:
+            try:
+                rest = rest[os.write(descriptor, rest):]
+            except BlockingIOError:
+                pass
+    stream.close()
+
+
+def saturated(ends, write=os.write):
+    """A pipe of ends with no room left: (reader, writer). Blocking again."""
+    reader, writer = ends.pipe()
+    os.set_blocking(writer, False)
+    for size in (65536, 4096, 512, 1):
+        try:
+            while True:
+                write(writer, bytes(size))
+        except BlockingIOError:
+            pass
+    os.set_blocking(writer, True)
+    return reader, writer
+
+
+def taken(c, reader):
+    """Every byte the pipe still holds, scanned before anything looks at it."""
+    os.set_blocking(reader, False)
+    got = bytearray()
+    while len(got) < 4 << 20 and select.select([reader], [], [], 0)[0]:
+        chunk = os.read(reader, CHUNK)
+        if not chunk:
+            break
+        got += chunk
+    c.clean(bytes(got))
+    return got
+
+
+class Child:
+    """A child that records what was asked of it and refuses an unbounded wait."""
+
+    class Stream(io.BytesIO):
+        def __init__(self, broken):
+            super().__init__()
+            self.broken, self.asked = broken, 0  # broken: the text of a failed close
+
+        def close(self):
+            self.asked += 1
+            super().close()
+            if self.broken and self.asked == 1:
+                raise OSError(self.broken)
+
+    def __init__(self, state=None, late=None, refuses=False, broken=""):
+        self.stdin, self.stdout, self.stderr = self.Stream(broken), self.Stream(""), self.Stream("")
+        self.state, self.late, self.refuses, self.kills, self.waits = state, late, refuses, 0, []
+
+    def poll(self):
+        return self.state
+
+    def kill(self):
+        self.kills += 1
+        if self.refuses:
+            raise PermissionError("refused")
+        self.state = -9
+
+    def wait(self, timeout=None):
+        require(timeout is not None, "an unbounded wait")
+        self.waits.append(timeout)
+        if self.state is None:
+            self.state = self.late
+        if self.state is None:
+            raise subprocess.TimeoutExpired("child", timeout)
+        return self.state
+
+
+def ownership_self_test():
+    """Close errors, a timeout, a refused kill, a second timeout, a late exit 0, a
+    stalled writer, a refused spawn and refused pipes: waits are bounded, the
+    first failure stays and says how the child ended, nothing passes by accident,
+    every end is closed once and an ended child gets no signal."""
+    mark = "raw-child-data"
+    # (child, what the block raises, what comes out, noted exit, kills)
+    rows = [
+        (Child(state=0), None, None, None, 0),
+        (Child(state=0, broken=mark), None, OSError, "0", 0),
+        (Child(state=0, broken=mark), "failed", "same", "0", 0),
+        (Child(), None, AssertionError, "-9", 1),
+        (Child(), "timeout", "same", "-9", 1),
+        (Child(refuses=True), "failed", "same", "unconfirmed", 1),
+        (Child(refuses=True), "timeout", "same", "unconfirmed", 1),
+        (Child(refuses=True), None, AssertionError, "unconfirmed", 1),
+        (Child(refuses=True, late=0), "timeout", "same", "0", 1),
+        (Child(refuses=True, late=0), None, AssertionError, "0", 1),
+    ]
+    for number, (child, raises, expected, recorded, kills) in enumerate(rows):
+        closed, found, text = [], None, ""
+        raised = (None if raises is None else AssertionError("the block failed") if raises == "failed"
+                  else subprocess.TimeoutExpired("child", 1))
+        try:
+            with owned(lambda: child, (7, 8), 1, closed.append):
+                if raised:
+                    raise raised
+        except Exception as error:
+            found, text = error, traceback.format_exc()
+        if expected == "same":
+            require(found is raised and mark not in text, f"row {number}: {found!r}")
+        elif expected is None:
+            require(found is None, f"row {number}: {found!r}")
+        else:
+            require(isinstance(found, expected), f"row {number}: {found!r}")
+        require(recorded is None or f"child cleanup: exit {recorded}\n" in text, f"row {number}: the end is not noted")
+        equal((closed, child.kills), ([7, 8], kills), f"row {number}")
+        equal(child.waits, [1] if kills else [], f"row {number}: waits")
+        require(all(s.asked == 1 for s in (child.stdin, child.stdout, child.stderr)), f"row {number}: a pipe is open")
+
+    def refused_close(descriptor):
+        closed.append(descriptor)
+        raise OSError("the close failed")
+
+    primary = AssertionError("the block failed")
+
+    def refused_spawn():
+        raise primary
+
+    for spawn, expected in ((lambda: Child(state=0), OSError), (refused_spawn, AssertionError)):
+        closed, found = [], None
+        try:
+            with owned(spawn, (7, 8), 1, refused_close):
+                pass
+        except Exception as error:
+            found = error
+        require(isinstance(found, expected) and (spawn is not refused_spawn or found is primary), f"{found!r}")
+        equal(closed, [7, 8], "every end is tried")
+    require("child cleanup: no child was started" in primary.__notes__, "a refused spawn")
+
+    with pipes() as ends:
+        reader, writer = saturated(ends)
+        stream, child, text = os.fdopen(writer, "wb", buffering=0), Child(), ""
+        ends.release(writer)
+        try:
+            with owned(lambda: child, (), 1):
+                feed(stream, b"x", 0.2)
+        except AssertionError as error:
+            require("did not take its input" in str(error), str(error))
+            text = traceback.format_exc()
+        else:
+            raise AssertionError("a stalled writer passed")
+        finally:
+            stream.close()
+    require("child cleanup: exit -9\n" in text, "the end after a stalled writer")
+    equal(child.waits, [1], "after a stalled writer")
+    pipes_self_test(mark)
+
+
+def pipes_self_test(mark):
+    """A first close that fails, a refused fill and a refused second pipe."""
+    released = []
+
+    def recorded(descriptor):
+        released.append(descriptor)
+        os.close(descriptor)
+
+    def first_refused(descriptor):
+        recorded(descriptor)
+        if len(released) == 1:
+            raise OSError(mark)
+
+    for raised in (None, AssertionError("the block failed")):
+        released.clear()
+        found, text = None, ""
+        try:
+            with pipes(first_refused) as ends:
+                made = list(ends.pipe())
+                if raised:
+                    raise raised
+        except Exception as error:
+            found, text = error, traceback.format_exc()
+        if raised:
+            require(found is raised and "pipe cleanup: OSError" in text and mark not in text, f"{found!r}")
+        else:
+            require(isinstance(found, OSError), f"a failed close passed: {found!r}")
+        equal(released, made, "each end once")
+
+    def refused_fill(descriptor, data):
+        raise OSError("the fill was refused")
+
+    made, found = [], None
+
+    def first_only():
+        require(not made, "a third pipe")
+        made.extend(os.pipe())
+        return tuple(made)
+
+    def one_pipe():
+        if made:
+            raise OSError("no second pipe")
+        return first_only()
+
+    released.clear()
+    try:
+        with pipes(recorded, first_only) as ends:
+            saturated(ends, write=refused_fill)
+    except OSError as error:
+        found = error
+    require(found is not None, "a refused fill passed")
+    equal(released, made, "after a refused fill")
+
+    made.clear()
+    released.clear()
+    found = None
+    try:
+        with pipes(recorded, one_pipe) as ends:
+            gone, _ = ends.pipe()
+            ends.shut(gone)
+            saturated(ends)
+    except OSError as error:
+        found = error
+    require(found is not None, "a refused second pipe passed")
+    equal(released, made, "the first pipe after a refused second")
 
 
 class Run:
@@ -121,7 +467,8 @@ class Case:
 
     def clean(self, *streams):
         """Before any output is decoded or formatted, with a fixed text."""
-        require(not any(secret in stream for secret in self.canaries for stream in streams), LEAKED)
+        if any(secret in stream for secret in self.canaries for stream in streams):
+            raise Leaked(LEAKED)
 
     def report(self, text):
         for secret in self.canaries:
@@ -382,20 +729,15 @@ def find_child(c):
         equal(len(server.requests), sent, f"a cursor of {length} bytes")
     # A signal while the second page is awaited.
     with c.server(script=[answer(first), reply(silent=True)]) as server:
-        process = subprocess.Popen(
-            [str(c.run.driver), str(c.config({API: server})), "cli", "findChildPage", look], cwd=c.dir,
-            env=c.environment(c.dir), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
+        argv = [str(c.run.driver), str(c.config({API: server})), "cli", "findChildPage", look]
+        with owned(lambda: subprocess.Popen(argv, cwd=c.dir, env=c.environment(c.dir), stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)) as process:
             deadline = time.monotonic() + PROCESS_LIMIT
             while len(server.requests) < 2:
                 require(time.monotonic() < deadline and process.poll() is None, "no second request")
                 time.sleep(0.01)
             process.send_signal(signal.SIGINT)
             out, err = process.communicate(timeout=PROCESS_LIMIT)
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait(timeout=60)
         c.seen += [out, err]
         c.clean(out, err)
         Result(process.returncode, out, err).error("CANCELLED", 130)
@@ -540,20 +882,15 @@ def sizes(c):
 def cancel(c):
     c.put()
     with c.server(script=[reply(silent=True)]) as server:
-        process = subprocess.Popen(
-            [str(c.run.driver), str(c.config({API: server})), "cli", "page", arguments(id=ID)], cwd=c.dir,
-            env=c.environment(c.dir), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
+        argv = [str(c.run.driver), str(c.config({API: server})), "cli", "page", arguments(id=ID)]
+        with owned(lambda: subprocess.Popen(argv, cwd=c.dir, env=c.environment(c.dir), stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)) as process:
             deadline = time.monotonic() + PROCESS_LIMIT
             while not (c.dir / "arrived").exists():
                 require(time.monotonic() < deadline and process.poll() is None, "no request")
                 time.sleep(0.01)
             process.send_signal(signal.SIGINT)
             out, err = process.communicate(timeout=PROCESS_LIMIT)
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
         c.seen += [out, err]
         c.clean(out, err)
         Result(process.returncode, out, err).error("CANCELLED", 130)
@@ -630,42 +967,59 @@ def accounts(c):
     equal((r.code, r.json["status"]), (0, "ok"), "login after logout")
 
 
-def terminal(c, home, interrupt):
-    """auth login on a pseudo terminal: what the terminal showed, the result and whether echo is on again."""
+def terminal(c, home, interrupt, stderr=None):
+    """auth login on a pseudo terminal: what the terminal showed, the result and
+    whether echo is on again. stderr replaces the terminal as standard error, so
+    that the prompt cannot be shown there and nothing is typed."""
     master, slave = pty.openpty()
-    try:
-        require(termios.tcgetattr(slave)[3] & termios.ECHO, "echo starts on")
-        process = subprocess.Popen([str(c.run.noko), "notion", "auth", "login"], cwd=c.dir,
-                                   env=c.environment(home), stdin=slave, stdout=subprocess.PIPE, stderr=slave)
-        shown = b""
-        try:
-            def drain(wait):
-                nonlocal shown
-                while select.select([master], [], [], wait)[0]:
-                    shown += os.read(master, 4096)
+    shown, echo = b"", False
 
+    def drain(wait):
+        nonlocal shown
+        deadline = time.monotonic() + REAP_LIMIT
+        while select.select([master], [], [], wait)[0]:
+            require(len(shown) < SHOWN_LIMIT and time.monotonic() < deadline, "the terminal output does not end")
+            shown += os.read(master, 4096)
+
+    def spawn():
+        require(termios.tcgetattr(slave)[3] & termios.ECHO, "echo starts on")
+        return subprocess.Popen([str(c.run.noko), "notion", "auth", "login"], cwd=c.dir, env=c.environment(home),
+                                stdin=slave, stdout=subprocess.PIPE, stderr=slave if stderr is None else stderr)
+
+    with owned(spawn, (master, slave)) as process:
+        if stderr is None:
             deadline = time.monotonic() + PROCESS_LIMIT
             while b"Notion token: " not in shown:
-                require(time.monotonic() < deadline and process.poll() is None, f"no prompt: {shown!r}")
+                require(time.monotonic() < deadline and process.poll() is None, "no prompt")
                 drain(0.05)
             require(not termios.tcgetattr(slave)[3] & termios.ECHO, "echo is off at the prompt")
             if interrupt:
                 process.send_signal(signal.SIGINT)
             else:
+                # One short line into an empty terminal does not block.
                 os.write(master, b"ntn_short_canary_x\n")
-            out, _ = process.communicate(timeout=PROCESS_LIMIT)
-            drain(0.2)
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
+        out, _ = process.communicate(timeout=PROCESS_LIMIT)
+        drain(0.2)
         echo = bool(termios.tcgetattr(slave)[3] & termios.ECHO)
-    finally:
-        os.close(master)
-        os.close(slave)
     c.seen += [shown, out]
     c.clean(shown, out)
     return shown, Result(process.returncode, out, b""), echo
+
+
+def refused_prompt(c, home):
+    """A prompt that cannot be written: no token is read, echo comes back and no
+    account is stored."""
+    for closed in (False, True):
+        with pipes() as ends:
+            reader, writer = ends.pipe() if closed else saturated(ends)
+            if closed:
+                ends.shut(reader)
+            _, r, echo = terminal(c, home, False, stderr=writer)
+            r.error("UNSUPPORTED", 1)
+            require(echo, "echo is on again")
+            require(os.get_blocking(writer), "the flags of standard error")
+            if not closed:
+                taken(c, reader)
 
 
 def shipped(c):
@@ -695,13 +1049,39 @@ def shipped(c):
         r.error(code, exit_code)
         require(b"canary" not in shown, "the token was shown")
         require(echo, "echo is on again")
+    refused_prompt(c, home)
+    equal(noko("auth", "accounts").json, {"accounts": []}, "no account after a refused prompt")
     equal(sorted(os.listdir(home)), [], "HOME stays empty")
+    stalled_help(c, home)
     lost_result(c)
+
+
+def stalled_help(c, home):
+    """A signal while the help, written before any handler of a run, waits for a
+    reader still ends the process, with the flags of the pipe restored."""
+    with pipes() as ends:
+        reader, writer = saturated(ends)
+        with owned(lambda: subprocess.Popen([str(c.run.noko), "notion", "--help"], cwd=c.dir,
+                                            env=c.environment(home), stdin=subprocess.DEVNULL, stdout=writer,
+                                            stderr=subprocess.DEVNULL)) as process:
+            deadline = time.monotonic() + PROCESS_LIMIT
+            while os.get_blocking(writer):
+                require(process.poll() is None and time.monotonic() < deadline, "the help was not written")
+                time.sleep(0.01)
+            process.send_signal(signal.SIGTERM)
+            equal(process.wait(timeout=REAP_LIMIT), -signal.SIGTERM, "the signal")
+        require(os.get_blocking(writer), "the flags of standard output")
+        taken(c, reader)
+
+
+ADVICE = (b"noko notion: the account was changed, but the result could not be written. "
+          b"Check with: noko notion auth accounts\n")
 
 
 def lost_result(c):
     """A logout that succeeds while its result cannot be written still says that
-    the account was changed. The shipped command, with no reader on stdout."""
+    the account was changed. The shipped command: with no reader on stdout, with
+    a reader that takes nothing, and with no room for the advice either."""
     home = c.dir / "seeded"
     for path in (home, home / ".noko", home / ".noko" / "nokoapp"):
         path.mkdir(mode=0o700)
@@ -714,25 +1094,37 @@ def lost_result(c):
         return [row["account"] for row in Result(done.returncode, done.stdout, done.stderr).json["accounts"]]
 
     equal(accounts(), ["default", "work"], "seeded")
-    reader, writer = os.pipe()
-    os.close(reader)
-    try:
-        process = subprocess.Popen([str(c.run.noko), "notion", "auth", "logout"], cwd=c.dir,
-                                   env=c.environment(home), stdin=subprocess.DEVNULL, stdout=writer,
-                                   stderr=subprocess.PIPE)
-    finally:
-        os.close(writer)
-    try:
-        _, err = process.communicate(timeout=PROCESS_LIMIT)
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=PROCESS_LIMIT)
-    c.seen.append(err)
-    c.clean(err)
-    equal((process.returncode, err),
-          (1, b"noko notion: the account was changed, but the result could not be written. "
-              b"Check with: noko notion auth accounts\n"), "lost result")
+
+    def logout(stdout, stderr):
+        with owned(lambda: subprocess.Popen([str(c.run.noko), "notion", "auth", "logout"], cwd=c.dir,
+                                            env=c.environment(home), stdin=subprocess.DEVNULL, stdout=stdout,
+                                            stderr=stderr)) as process:
+            _, err = process.communicate(timeout=PROCESS_LIMIT)
+        if err is not None:
+            c.seen.append(err)
+            c.clean(err)
+        return process.returncode, err
+
+    for stalled in (False, True):
+        c.put(root=root)  # the account that this logout removes
+        with pipes() as ends:
+            reader, writer = saturated(ends) if stalled else ends.pipe()
+            if not stalled:
+                ends.shut(reader)
+            equal(logout(writer, subprocess.PIPE), (1, ADVICE), "lost result")
+            require(os.get_blocking(writer), "the flags of standard output")
+            if stalled:
+                taken(c, reader)
+        equal(accounts(), ["work"], "one removal")
+
+    c.put(root=root)
+    with pipes() as ends:
+        gone, closed = ends.pipe()
+        ends.shut(gone)
+        reader, writer = saturated(ends)
+        equal(logout(closed, writer)[0], 1, "no result and no advice")
+        require(os.get_blocking(writer), "the flags of standard error")
+        taken(c, reader)
     equal(accounts(), ["work"], "one removal")
 
 
@@ -758,14 +1150,104 @@ CASES = [search, reads, fidelity, errors, unauthorized, rate_limits, find_child,
          redaction, operation_read, sizes, cancel, sign_in, accounts, label_fallback, shipped]
 
 
-def no_token(c):
-    """No token in any output, or in any file but a credential record."""
-    needles = [TOKEN.encode(), NEWER.encode()]
+def holds(path, needles):
+    """Whether the file holds one of needles, read in chunks that overlap."""
+    keep = max(len(needle) for needle in needles) - 1
+    tail = b""
+    with path.open("rb") as stream:
+        while chunk := stream.read(CHUNK):
+            data = tail + chunk
+            if any(needle in data for needle in needles):
+                return True
+            tail = data[-keep:]
+    return False
+
+
+def streams_are_clean(c):
     for text in c.seen:
-        require(not any(n in text for n in needles), "a token was printed")
+        c.clean(text)
+
+
+def files_are_clean(c):
+    """No canary of the case in any file but a credential record."""
     for path in c.dir.rglob("*"):
         if path.is_file() and path.suffix != ".cred":
-            require(not any(n in path.read_bytes() for n in needles), f"a token is in {path}")
+            require(not holds(path, c.canaries), f"a token is in {path}")
+
+
+def report_case(run, case_class, case):
+    """One case, then its streams and its files, each checked whatever the case or
+    the other check did; the files once. Returns (name, failures or None), the
+    case's own first, with no canary."""
+    c, failures, leaked = None, [], False
+    try:
+        c = case_class(run, case.__name__)
+        case(c)
+    except Exception as error:
+        leaked = isinstance(error, Leaked)
+        failures.append(traceback.format_exc())
+    if c is not None:
+        # A stream that already failed the case is not reported twice.
+        for verify in ([] if leaked else [streams_are_clean]) + [files_are_clean]:
+            try:
+                verify(c)
+            except Exception:
+                failures.append(traceback.format_exc())
+    error = "".join(failures) or None
+    if c is not None and error is not None:
+        error = c.report(error)
+    return case.__name__, error
+
+
+def files_are_scanned(run, case_class):
+    """A canary that only one case added, planted across a chunk edge of a file
+    that is no record, fails a clean and an already failing case."""
+    planted = [b"abcdefabcdefabcdefabcdefabcdefab", SHORT.encode()]
+    for number, secret in enumerate(planted):
+        for failing in (False, True):
+            def case(c):
+                c.canaries.add(secret)
+                (c.dir / "notes.bin").write_bytes(b"x" * (CHUNK - 3) + secret)
+                require(not failing, "the primary reason")
+
+            case.__name__ = f"planted_{number}_{int(failing)}"
+            _, error = report_case(run, case_class, case)
+            require(error is not None and "a token is in" in error, f"{case.__name__}: not found")
+            require(("the primary reason" in error) == failing, f"{case.__name__}: the primary reason")
+            require(secret.decode() not in error, f"{case.__name__}: the report repeats it")
+
+    def near(c):
+        for number, secret in enumerate(planted):
+            c.canaries.add(secret)
+            (c.dir / f"notes-{number}.bin").write_bytes(b"x" * (CHUNK - 3) + secret[:-1])
+        (c.dir / "kept.cred").write_bytes(TOKEN.encode())
+
+    near.__name__ = "planted_clean"
+    equal(report_case(run, case_class, near)[1], None, "a clean case")
+
+    # A stream leak does not end the case before its files are read.
+    def both(c):
+        c.canaries.add(planted[0])
+        (c.dir / "notes.bin").write_bytes(b"x" * (CHUNK - 3) + planted[0])
+        c.spawn = lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, SHORT.encode(), b"")
+        c.process(["unused"])
+
+    scans, real = [], holds
+
+    def counted(path, needles):
+        scans.append(path.name)
+        return real(path, needles)
+
+    both.__name__ = "planted_stream_and_file"
+    globals()["holds"] = counted  # no case runs beside this
+    try:
+        _, error = report_case(run, case_class, both)
+    finally:
+        globals()["holds"] = real
+    equal(scans, ["notes.bin"], "the files are read once")
+    require(error is not None and error.count(LEAKED) == 1, "the stream failure, once")
+    require("a token is in" in error, "the file failure")
+    require(SHORT not in error and planted[0].decode() not in error, "the report repeats a marker")
 
 
 def diagnostics_are_clean(run, case_class):
@@ -807,21 +1289,13 @@ def run_cases(driver, noko, directory, names=None, cases=None, case_class=Case):
     run = Run(driver, noko, directory)
 
     diagnostics_are_clean(run, case_class)
+    files_are_scanned(run, case_class)
 
     def one(case):
         start = time.monotonic()
-        c = None
-        try:
-            c = case_class(run, case.__name__)
-            case(c)
-            no_token(c)
-            error = None
-        except Exception:
-            error = traceback.format_exc()
-            if c is not None:
-                error = c.report(error)
-        print(f"{'ok  ' if error is None else 'FAIL'} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
-        return case.__name__, error
+        name, error = report_case(run, case_class, case)
+        print(f"{'ok  ' if error is None else 'FAIL'} {name} {time.monotonic() - start:.1f}s", flush=True)
+        return name, error
 
     with ThreadPoolExecutor(2) as pool:
         results = list(pool.map(one, chosen))
@@ -836,6 +1310,7 @@ def parse(argv):
 def main():
     case_selection.self_test()
     case_selection.runner_control(parse, "search", "reads")
+    ownership_self_test()
     try:
         driver, noko, directory, names, chosen = parse(sys.argv[1:])
     except case_selection.Refused as refusal:

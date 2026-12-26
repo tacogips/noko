@@ -158,6 +158,67 @@ urls_are_encoded :: proc(t: ^testing.T) {
 	original_forms_answer_as_before(t, &config)
 	a_refused_growth_writes_nothing(t)
 	a_value_borrowed_from_the_builder_survives_growth(t)
+	a_position_must_fit_the_request_line(t, &config)
+}
+
+// "GET <target> HTTP/1.1\r\n" is one line of 8,192 bytes, so a target has at
+// most 8,177. A position of length bytes and its encoded size encoded: "+"
+// takes three bytes and "p" one.
+@(private = "file")
+position_of :: proc(encoded: int) -> string {
+	plus := (encoded - MAX_POSITION) / 2 + 10
+	return strings.concatenate({strings.repeat("+", plus, context.temp_allocator), strings.repeat("p", encoded - 3 * plus, context.temp_allocator)}, context.temp_allocator)
+}
+
+@(private = "file")
+a_position_must_fit_the_request_line :: proc(t: ^testing.T, config: ^Config) {
+	ORIGIN :: "https://matrix.example.test"
+	room: [2]int // encoded position bytes that a wait of 0 and of 25000 ms leave
+	for wait, i in ([]int{0, LONG_POLL_MS}) {
+		bare, code := sync_url_checked(config, "", wait)
+		testing.expect_value(t, code, transport.Code.None)
+		room[i] = 8177 - (len(bare) - len(ORIGIN)) - len("&since=")
+		position := position_of(room[i])
+		testing.expect(t, len(position) < MAX_POSITION)
+		full, fits := sync_url_checked(config, position, wait)
+		testing.expect_value(t, fits, transport.Code.None)
+		testing.expect_value(t, len(full) - len(ORIGIN), 8177)
+		_, over := sync_url_checked(config, strings.concatenate({position, "p"}, context.temp_allocator), wait)
+		testing.expect_value(t, over, transport.Code.Invalid_Request)
+	}
+	testing.expect_value(t, room[0] - room[1], 4) // the digits of the long poll
+
+	memory := Once{backing = context.temp_allocator}
+	wire := Wire{memory = &memory}
+	// lifetime: memory and wire outlive the polls, which are synchronous.
+	session := Session{config = config, client = &wire.client}
+	// An unusable explicit position halts before anything is sent.
+	_, unusable := poll_with(&session, position_of(room[1] + 1), LONG_POLL_MS, wire_perform)
+	testing.expect(t, unusable.end == .Halt && unusable.code == .Invalid_Request && wire.calls == 0)
+	Row :: struct {
+		next: string,
+		end:  Poll_End,
+	}
+	plus := strings.repeat("+", MAX_POSITION, context.temp_allocator)
+	for wait in ([]int{0, LONG_POLL_MS}) {
+		for row in ([]Row {
+			{plus, .Retry},
+			// Fits a request that does not wait, but not the long poll.
+			{position_of(room[0]), .Retry},
+			{position_of(room[1] + 1), .Retry},
+			{position_of(room[1]), .Page},
+		}) {
+			wire.answer = strings.concatenate({`{"next_batch":"`, row.next, `","rooms":{"join":{"!r:x":{"timeline":{"events":[` +
+				`{"type":"m.room.message","event_id":"$e","sender":"@a:x","content":{"body":"go"}}]}}}}}`}, context.temp_allocator)
+			page, report := poll_with(&session, "s", wait, wire_perform)
+			testing.expect_value(t, report.end, row.end)
+			if row.end == .Page {
+				testing.expect(t, page.next == row.next && len(page.events) == 1)
+			} else {
+				testing.expect(t, page.next == "" && len(page.events) == 0)
+			}
+		}
+	}
 }
 
 // An allocator whose resize always moves to a new block and overwrites the old

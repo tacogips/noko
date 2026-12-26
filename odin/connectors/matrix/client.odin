@@ -206,22 +206,47 @@ sync_url :: proc(c: ^Config, since: string, wait_ms: int) -> (string, bool) {
 	return url, code == .None
 }
 
+// The longest request target of a GET: the HTTP client bounds the whole line
+// "GET <target> HTTP/1.1\r\n".
+@(private)
+TARGET_LIMIT :: http.MAX_LINE_BYTES - len("GET ") - len(" HTTP/1.1\r\n")
+
 // sync_url, telling the two failures apart: Invalid_Request for a value that
 // cannot be sent and Memory when the URL could not be built.
 @(private)
 sync_url_checked :: proc(c: ^Config, since: string, wait_ms: int) -> (string, transport.Code) {
-	if wait_ms < 0 || (since != "" && !encodable(since, MAX_POSITION)) {return "", .Invalid_Request}
+	url, _, code := sync_url_sized(c, since, wait_ms)
+	return url, code
+}
+
+@(private = "file")
+decimal_digits :: proc(value: int) -> int {
+	count := 1
+	for rest := value; rest >= 10; rest /= 10 {count += 1}
+	return count
+}
+
+// sync_url_checked, also giving position_room: the longest encoded position
+// that a following request can carry, whether it waits or not. c.base is
+// "https://", c.host and the base path.
+@(private = "file")
+sync_url_sized :: proc(c: ^Config, since: string, wait_ms: int) -> (url: string, position_room: int, code: transport.Code) {
+	if wait_ms < 0 || (since != "" && !encodable(since, MAX_POSITION)) {return "", 0, .Invalid_Request}
 	wanted, filtered := filter(c.room)
-	if !filtered {return "", .Memory}
+	if !filtered {return "", 0, .Memory}
 	// The filter is longer than one field, and its length is bounded by the room.
-	if !encodable(wanted, 4 * MAX_POSITION) {return "", .Invalid_Request}
+	if !encodable(wanted, 4 * MAX_POSITION) {return "", 0, .Invalid_Request}
 	PATH :: "/_matrix/client/v3/sync?timeout="
 	FILTER_PARAMETER :: "&filter="
 	SINCE_PARAMETER :: "&since="
-	size := len(c.base) + len(PATH) + INT_DIGITS + len(FILTER_PARAMETER) + encoded_size(wanted)
-	if since != "" {size += len(SINCE_PARAMETER) + encoded_size(since)}
-	b, made := text_builder(size)
-	if !made {return "", .Memory}
+	wanted_size := encoded_size(wanted)
+	since_size := len(SINCE_PARAMETER) + encoded_size(since) if since != "" else 0
+	// The target without the timeout and the position.
+	fixed := len(c.base) - len("https://") - len(c.host) + len(PATH) + len(FILTER_PARAMETER) + wanted_size
+	if fixed + decimal_digits(wait_ms) + since_size > TARGET_LIMIT {return "", 0, .Invalid_Request}
+	position_room = TARGET_LIMIT - fixed - decimal_digits(max(wait_ms, LONG_POLL_MS)) - len(SINCE_PARAMETER)
+	b, made := text_builder(len(c.base) + len(PATH) + INT_DIGITS + len(FILTER_PARAMETER) + wanted_size + since_size)
+	if !made {return "", 0, .Memory}
 	strings.write_string(&b, c.base)
 	strings.write_string(&b, PATH)
 	strings.write_int(&b, wait_ms)
@@ -231,7 +256,7 @@ sync_url_checked :: proc(c: ^Config, since: string, wait_ms: int) -> (string, tr
 		strings.write_string(&b, SINCE_PARAMETER)
 		percent_write(&b, since)
 	}
-	return strings.to_string(b), .None
+	return strings.to_string(b), position_room, .None
 }
 
 // Temporary allocator. False as for sync_url.
@@ -443,7 +468,7 @@ poll :: proc(s: ^Session, since: string, wait_ms: int) -> (Page, Poll_Report) {
 @(private)
 poll_with :: proc(s: ^Session, since: string, wait_ms: int, exchange: Perform) -> (Page, Poll_Report) {
 	report := Poll_Report{end = .Halt, retry_after_s = -1}
-	url, built := sync_url_checked(s.config, since, wait_ms)
+	url, position_room, built := sync_url_sized(s.config, since, wait_ms)
 	if built != .None {
 		report.code = built
 		if built == .Memory {report.end = .Retry}
@@ -481,7 +506,9 @@ poll_with :: proc(s: ^Session, since: string, wait_ms: int, exchange: Perform) -
 	if response.status >= 200 && response.status < 300 {
 		// The page copies what it keeps, so the response may be destroyed.
 		page, good := page_parse(response.body, s.config.room, s.config.user)
-		if !good {
+		// A position that the next request could not carry is never saved: the
+		// same one is asked again.
+		if !good || encoded_size(page.next) > position_room {
 			report.end = .Retry
 			return {}, report
 		}

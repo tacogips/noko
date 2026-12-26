@@ -70,6 +70,7 @@ render_failure :: proc(out: ^strings.Builder, f: Failure, change := false) {
 		strings.write_string(out, `","write_outcome":"`)
 		strings.write_string(out, "not_dispatched" if f.untouched else "unknown")
 	}
+	if f.unreaped {strings.write_string(out, `","process_exit":"unconfirmed`)}
 	strings.write_string(out, "\"}\n")
 }
 

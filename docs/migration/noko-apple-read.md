@@ -129,7 +129,7 @@ Failure: `{"ok":false,"code":CODE,"message":TEXT}` on standard output. The text 
 | A3 | A script is a constant. User text reaches it only inside the JSON object `input`, written in ASCII with every quote, backslash, control and non-ASCII character escaped |
 | A4 | The scripts of `scripts.odin` only read; those of `change_scripts.odin` follow W1 and W2 of [noko-apple-write.md](noko-apple-write.md). `permissions request` changes a macOS permission after the user answers its dialog |
 | A5 | A missing permission is never reported as an empty result. EventKit status is read first, without asking |
-| A6 | A child has a deadline and an output limit, gets an empty environment, and is reaped on every path. Its standard error is discarded |
+| A6 | A child has a deadline and an output limit, gets an empty environment, and is reaped on every path or, when a killed child does not end within 5 seconds, reported as `"process_exit":"unconfirmed"`. Its standard error is discarded |
 | A7 | A cursor works only with the operation, filters and window it was made for. It detects mistakes; it is not a secret and grants nothing |
 | A8 | An offset at or past the end of the list is `Changed`, never an empty last page |
 | A9 | Titles, bodies and subjects are marked as untrusted. An attachment never becomes part of a mail body |

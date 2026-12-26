@@ -174,15 +174,11 @@ exchange :: proc(sys: ^System, r: ^Request, body: string, $T: typeid, allocator:
 	if !whole {return value, not_sent(failure(.Memory))}
 	output := make([dynamic]u8, allocator)
 	row := COMMANDS[r.op]
-	switch sys.run(sys.ctx, strings.to_string(script), {row.timeout, row.output}, &output) {
-	case .Ok:
-	case .Failed: return value, failure(.Native)
-	case .Setup: return value, not_sent(failure(.Native))
-	case .Launch: return value, not_sent(failure(.App))
-	case .Timeout: return value, failure(.Timeout)
-	case .Too_Large: return value, failure(.Too_Large)
-	case .Memory: return value, failure(.Memory)
-	case .Unsupported: return value, not_sent(failure(.Platform))
+	status, unreaped := sys.run(sys.ctx, strings.to_string(script), {row.timeout, row.output}, &output)
+	if status != .Ok {
+		f = run_failure(status)
+		f.unreaped = unreaped
+		return value, f
 	}
 	reply: Reply(T)
 	if err := json.unmarshal(output[:], &reply, allocator = allocator); err != nil {
@@ -197,6 +193,21 @@ exchange :: proc(sys: ^System, r: ^Request, body: string, $T: typeid, allocator:
 	f.untouched = reply.untouched
 	when MUTANT == "unknown_as_clean" {f.untouched = true}
 	return value, f
+}
+
+// A script that did not end with an answer. status is not Ok.
+@(private = "file")
+run_failure :: proc(status: Run_Status) -> Failure {
+	switch status {
+	case .Ok, .Failed: return failure(.Native)
+	case .Setup: return not_sent(failure(.Native))
+	case .Launch: return not_sent(failure(.App))
+	case .Timeout: return failure(.Timeout)
+	case .Too_Large: return failure(.Too_Large)
+	case .Memory: return failure(.Memory)
+	case .Unsupported: return not_sent(failure(.Platform))
+	}
+	return failure(.Native)
 }
 
 // Why a script stopped.
@@ -348,6 +359,7 @@ read :: proc(sys: ^System, r: ^Request, out: ^strings.Builder, allocator: mem.Al
 	if watched.failed {
 		short := failure(.Memory)
 		short.untouched = f.status != .Ok && f.untouched
+		short.unreaped = f.unreaped // the child may still run, whatever ran short
 		return short
 	}
 	if f.status != .Ok {return f}

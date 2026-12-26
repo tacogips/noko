@@ -33,7 +33,15 @@ Child_Ops :: struct {
 	flags: proc(ctx: rawptr, step: Flag_Step, fd: posix.FD) -> bool,
 	close: proc(ctx: rawptr, f: ^os.File),
 	start: proc(ctx: rawptr, desc: os.Process_Desc) -> (os.Process, os.Error),
+	// timeout is finite: 0 asks without waiting.
+	wait:      proc(ctx: rawptr, process: os.Process, timeout: time.Duration) -> (os.Process_State, os.Error),
+	kill:      proc(ctx: rawptr, process: os.Process) -> os.Error,
+	reap_time: time.Duration,
 }
+
+// How long a killed child may take to be reaped.
+@(private)
+REAP_TIME :: 5 * time.Second
 
 @(private)
 Flag_Step :: enum u8 {
@@ -64,26 +72,63 @@ child_close :: proc(ops: Child_Ops, f: ^os.File) {
 	os.close(f)
 }
 
+// Asks for the end of the child without waiting.
+@(private = "file")
+child_wait :: proc(ops: Child_Ops, process: os.Process) -> (os.Process_State, os.Error) {
+	if ops.wait != nil {return ops.wait(ops.ctx, process, 0)}
+	return os.process_wait(process, 0)
+}
+
+// No such child: it was reaped before and its id may name another process.
+@(private = "file")
+reaped_already :: proc(err: os.Error) -> bool {
+	return err == os.Platform_Error(posix.Errno.ECHILD)
+}
+
+// Ends a child that the run gives up on. It is ours until a wait succeeds, so
+// its id cannot name another process and it is signalled only then. False when
+// its end is not confirmed within the reap time.
+@(private = "file")
+reap_child :: proc(ops: Child_Ops, process: os.Process) -> bool {
+	_, err := child_wait(ops, process)
+	if err == nil || reaped_already(err) {return true}
+	// A refused kill is not the end: the child may still exit by itself.
+	if ops.kill != nil {
+		_ = ops.kill(ops.ctx, process)
+	} else {
+		_ = os.process_kill(process)
+	}
+	limit := ops.reap_time if ops.reap_time > 0 else REAP_TIME
+	started := time.tick_now()
+	for {
+		_, err = child_wait(ops, process)
+		if err == nil || reaped_already(err) {return true}
+		if time.tick_since(started) >= limit {return false}
+		time.sleep(time.Millisecond)
+	}
+}
+
 // Runs one script with an empty environment. The script goes through standard
 // input: an argument list is readable by other users of the Mac. Standard error
 // is discarded because it can quote user text. The child stays in the caller's
-// process group so that Ctrl-C reaches it, and it is always reaped.
+// process group so that Ctrl-C reaches it. It is reaped before this returns, or
+// reported as unreaped.
 @(private)
-native_run :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> Run_Status {
+native_run :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> (Run_Status, bool) {
 	return native_run_with((^Native)(ctx), Child_Ops{}, script, limits, out)
 }
 
 @(private)
-native_run_with :: proc(n: ^Native, ops: Child_Ops, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> Run_Status {
+native_run_with :: proc(n: ^Native, ops: Child_Ops, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> (Run_Status, bool) {
 	deadline := limits.timeout
 	when MUTANT == "deadline_ignored" {deadline = time.Hour}
 	child_in, to_child, in_err := child_pipe(ops)
-	if in_err != nil {return .Setup}
+	if in_err != nil {return .Setup, false}
 	from_child, child_out, out_err := child_pipe(ops)
 	if out_err != nil {
 		child_close(ops, child_in)
 		child_close(ops, to_child)
-		return .Setup
+		return .Setup, false
 	}
 	defer child_close(ops, from_child)
 	write_fd, read_fd := posix.FD(os.fd(to_child)), posix.FD(os.fd(from_child))
@@ -110,8 +155,8 @@ native_run_with :: proc(n: ^Native, ops: Child_Ops, script: string, limits: Run_
 	}
 	child_close(ops, child_in)
 	child_close(ops, child_out)
-	if !ready {return .Setup}
-	if start_err != nil {return .Launch}
+	if !ready {return .Setup, false}
+	if start_err != nil {return .Launch, false}
 
 	status := Run_Status.Ok
 	sent := 0
@@ -161,12 +206,13 @@ native_run_with :: proc(n: ^Native, ops: Child_Ops, script: string, limits: Run_
 	}
 
 	for status == .Ok {
-		state, err := os.process_wait(process, 0)
+		state, err := child_wait(ops, process)
 		if err == nil {
 			// Exited and reaped.
-			return .Ok if state.success && sent == len(script) else .Failed
+			return .Ok if state.success && sent == len(script) else .Failed, false
 		}
-		if err != os.General_Error.Timeout {
+		if reaped_already(err) {return .Failed, false}
+		if err != os.General_Error.Timeout && err != os.Platform_Error(posix.Errno.EINTR) {
 			status = .Failed
 		} else if time.tick_since(started) >= deadline {
 			status = .Timeout
@@ -174,9 +220,7 @@ native_run_with :: proc(n: ^Native, ops: Child_Ops, script: string, limits: Run_
 			time.sleep(time.Millisecond)
 		}
 	}
-	_ = os.process_kill(process)
-	_, _ = os.process_wait(process)
-	return status
+	return status, !reap_child(ops, process)
 }
 
 // Reads a regular file, or standard input for "-". A pipe or device by name is

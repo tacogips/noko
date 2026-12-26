@@ -53,14 +53,25 @@ SOURCE_MUTANTS = {
 }
 # Runner mutants built with -define:ST_MUTANT.
 DEFINE_MUTANTS = {"late": "stale_after_renewal_run"}
+# name: (theorem, binders, the obligation that must fail, tactic)
 LEAN_CONTROLS = {
-    "Generation": ("control_generation", "(g : Grant) (r : Req) (h : admitNoGen g r = true) : g.gen = r.gen",
+    "Generation": ("control_generation", "(g : Grant) (r : Req) (h : admitNoGen g r = true)", "g.gen = r.gen",
                    "simpa [admitNoGen] using h"),
-    "Effect": ("control_effect", "(g : Grant) (r : Req) (h : admitNoEffect g r = true) : r.verb ∈ g.verbs",
+    "Effect": ("control_effect", "(g : Grant) (r : Req) (h : admitNoEffect g r = true)", "r.verb ∈ g.verbs",
                "simpa [admitNoEffect] using h"),
-    "Bound": ("control_bound", "(g : Grant) (r : Req) (h : admitNoBound g r = true) : r.len ≤ g.maxBytes",
+    "Bound": ("control_bound", "(g : Grant) (r : Req) (h : admitNoBound g r = true)", "r.len ≤ g.maxBytes",
               "simpa [admitNoBound] using h"),
+    # Equality for every effect cannot give a get the strict ownership of a file.
+    "Equal": ("control_equal", "(g : Grant) (r : Req) (h : admitEqualFiles g r = true) (hv : r.verb = 1)",
+              "owns g.keyRoot r.key = true", "simpa [admitEqualFiles, hv] using h"),
 }
+# The start of one Lean message; it goes on until the next one.
+LEAN_MESSAGE = re.compile(r"^(?:[^\n]*/)?([\w.-]+\.lean):(\d+):(\d+): (error|warning|info)(?:\([\w.]+\))?:[ \t]*",
+                          re.M)
+# The whole of a failed `simpa ... using`, blanks collapsed, as Lean's Simpa.lean
+# and its type mismatch text write it: term, its simplified type, the goal.
+MISMATCH = re.compile(r"Type mismatch: After simplification, term (.+?) has type (.+) "
+                      r"but is expected to have type (.+)")
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 # One `#print axioms` message. Lean wraps a long list over several lines. The report ends
 # its line, so only blanks may follow it.
@@ -164,6 +175,75 @@ def unit_controls(script):
     require(task_problems("odin test odin/storagecli -vet") == [], "unit control: the host CLI suite was refused")
 
 
+def control_source(base, name):
+    theorem, binders, obligation, tactic = LEAN_CONTROLS[name]
+    return base + f"theorem {theorem} {binders} : {obligation} := by\n  {tactic}\nend Storage\n"
+
+
+def control_problems(name, source, code, out):
+    """A control counts only for its own obligation: Lean's exit 1, and nothing but
+    mismatches, located in the control's theorem, of the admission hypothesis h
+    against exactly that obligation."""
+    theorem, _, obligation, _ = LEAN_CONTROLS[name]
+    first = source[:source.index(f"theorem {theorem} ")].count("\n") + 1
+    last = source.count("\n") - 1  # the line before `end Storage`
+    bad = [] if code == 1 else [f"exit {code}, not 1"]
+    found = list(LEAN_MESSAGE.finditer(out))
+    ends = [message.start() for message in found[1:]] + [len(out)]
+    errors = [(message, out[message.end():end]) for message, end in zip(found, ends) if message[4] == "error"]
+    if not errors:
+        bad.append("no located error")
+    elif re.search(r"^error\b", out[:found[0].start()], re.M):
+        bad.append("an error without a location")
+    for message, body in errors:
+        text = " ".join(body.split())
+        if message[1] != f"{name}.lean" or not first <= int(message[2]) <= last:
+            bad.append(f"an error outside the control: {message[1]}:{message[2]}")
+        else:
+            # Every admission keeps the live flag through simplification.
+            mismatch = MISMATCH.fullmatch(text)
+            if not (mismatch and mismatch[1] == "h" and "g.live = true" in mismatch[2] and mismatch[3] == obligation):
+                bad.append(f"another error at line {message[2]}: {text[:120]}")
+    return bad
+
+
+def control_controls(base):
+    """The control verdict against saved diagnostics, without a proof build."""
+    name = "Generation"
+    source = control_source(base, name)
+    line = source.count("\n") - 1
+    place = f"/scratch/lean-controls/{name}.lean:{line}:2: "
+    intended = (place + "error: Type mismatch: After simplification, term\n  h\n has type\n"
+                "  g.live = true ∧ owns g.keyRoot r.key = true\nbut is expected to have type\n  g.gen = r.gen\n")
+    require(control_problems(name, source, 1, intended) == [], "diagnostic control: the intended failure was refused")
+    refused = {
+        "exit 0": (0, intended),
+        "exit 2": (2, intended),
+        "no output": (1, ""),
+        "a bare theorem name": (1, "control_generation\n"),
+        "a bare location": (1, f"{name}.lean:{line + 40}\n"),
+        "a later syntax error": (1, f"{name}.lean:{line + 2}:0: error: unexpected token 'end'; expected term\n"),
+        "an unknown identifier": (1, place + "error(lean.unknownIdentifier): Unknown identifier `admitNoGen`\n"),
+        "an unrelated type error": (1, place + "error: Type mismatch\n  g.live\nhas type\n  Bool\n"
+                                    "but is expected to have type\n  Nat\n"),
+        "another obligation": (1, intended.replace("  g.gen = r.gen\n", "  g.bucket = r.bucket\n")),
+        "a longer obligation": (1, intended.replace("  g.gen = r.gen\n", "  g.gen = r.gen + 1\n")),
+        "another term and type": (1, intended.replace("term\n  h\n", "term\n  0\n")
+                                  .replace("g.live = true ∧ owns g.keyRoot r.key = true", "Nat")),
+        "text after the mismatch": (1, intended + "more evidence\n"),
+        "an error without a location": (1, "error: something else\n" + intended),
+        "another file": (1, intended.replace(f"{name}.lean", "Effect.lean")),
+        "a second error": (1, intended + place + "error: unsolved goals\n"),
+        "a warning only": (1, intended.replace(": error: ", ": warning: ")),
+    }
+    for label, (code, text) in refused.items():
+        require(control_problems(name, source, code, text) != [], f"diagnostic control: {label} was accepted")
+
+
+# The last exit status of each stage.
+EXIT_CODES = {}
+
+
 def run(label, cmd, expect=(0,), timeout=1800):
     COUNTER[0] += 1
     log = RUN / f"{COUNTER[0]:02d}-{label}.log"
@@ -177,6 +257,7 @@ def run(label, cmd, expect=(0,), timeout=1800):
         code, out = -9, (e.stdout or b"") + b"\nTIMEOUT\n"
     log.write_bytes(b"$ " + " ".join(cmd).encode() + b"\n" + out + f"\n[exit {code}]\n".encode())
     ok = code in expect
+    EXIT_CODES[label] = code
     print(f"{'ok  ' if ok else 'FAIL'} {label}: exit {code} in {time.monotonic() - started:.1f}s log: {log}", flush=True)
     if not ok:
         FAILURES.append(f"{label}: exit {code}, log {log}")
@@ -220,7 +301,8 @@ controls = RUN / "lean-controls"
 controls.mkdir()
 base = proof.replace("end Storage\n", "")
 theorems = re.findall(r"^theorem ([\w']+)", proof, re.M)
-require({"admit_sound", "stop_blocks", "second_start_blocked", "start_sound", "stopped_stays", "owns_spec"}
+require({"admit_sound", "stop_blocks", "second_start_blocked", "start_sound", "stopped_stays", "owns_spec",
+         "owns_irrefl", "ownsFor_spec", "root_only_list", "started_root_only_list"}
         <= set(theorems), "a required theorem is missing")
 prints = "".join(f"#print axioms Storage.{t}\n" for t in theorems)
 (controls / "Axioms.lean").write_text(base + "end Storage\n" + prints)
@@ -229,14 +311,14 @@ if ok:
     problems = axiom_problems(out, theorems)
     require(not problems, "; ".join(problems))
 axiom_controls()
-for name, (theorem, stmt, tactic) in LEAN_CONTROLS.items():
-    (controls / f"{name}.lean").write_text(base + f"theorem {theorem} {stmt} := by\n  {tactic}\nend Storage\n")
-    ok, out = run(f"lean-control-{name.lower()}", [".raven/raven", "lean", "prove", controls / f"{name}.lean"],
-                  expect=(1, 2))
-    text = (controls / f"{name}.lean").read_text()
-    line = text[:text.index(f"theorem {theorem}")].count("\n") + 1
-    hit = theorem in out or any(int(n) >= line for n in re.findall(rf"{name}\.lean:(\d+)", out))
-    require(ok and hit, f"the {name} control did not fail on {theorem}")
+control_controls(base)
+for name in LEAN_CONTROLS:
+    source = control_source(base, name)
+    (controls / f"{name}.lean").write_text(source)
+    label = f"lean-control-{name.lower()}"
+    ok, out = run(label, [".raven/raven", "lean", "prove", controls / f"{name}.lean"], expect=(1,))
+    problems = control_problems(name, source, EXIT_CODES[label], out)
+    require(ok and not problems, f"the {name} control did not fail on its obligation: {'; '.join(problems)}")
 
 # 3. Native unit tests, the one clean compile and run of each mode, with the registrations
 # and the total both held to the fixed count.
@@ -324,6 +406,20 @@ if steps:
     require(seen(op="complete", accepted=True, outcome="Success"), "no visible success witness")
     require(any(s["op"] == "complete" and s["accepted"] and s["outcome"] == "Suppressed" and num(s["gGen"]) != num(s["rGen"])
                 for s in steps), "no stale completion after renewal witness")
+
+# The two witnesses of the grant root: a list of "a/" under the prefix "a/" is
+# admitted, while its siblings, "a" among them, are refused.
+def starts_of(witness):
+    path = traces / f"{witness}_run.itf.json"
+    if not path.is_file():
+        return []
+    return [(s["rVerb"], s["rKey"], s["dec"]) for s in load_states(path)[0] if s["op"] == "start"]
+
+
+require(("list", "a/", "Allow") in starts_of("list"), "list_run does not admit a list of the grant root")
+require(starts_of("sibling") == [(verb, key, "Outside_Prefix") for verb, key in
+                                 (("get", "ab/x"), ("get", "a"), ("get", "b/x"), ("list", "ab/"))],
+        "sibling_run is not the four refused requests")
 
 # 7. Replay through production, then the controls.
 def build(label, *defines, package="odin/storage/replay", extra=()):
