@@ -598,3 +598,35 @@ or independent review is claimed. The report postdates the checked base.
 Keep independent design and implementation review by Antigravity Gemini
 4 Neon and the final gate on the exact candidate revision open. No migration
 acceptance follows from this audit.
+
+### Implementation audit evidence
+
+Reproduced the 110-key inventory from the two pinned journals and checked
+each remainder predicate against the TSV. Every key matched exactly one
+subgroup with the counts above. The approved design revision was
+`f9695bee06a9fcf74b03aef24db22717ce672f8c`.
+
+On that clean revision, the foreground runner exited 0 with
+`ODIN_CHECK_RELEASE` unset and a private HOME for the records check.
+The finished runner report is `.raven/completion/checks.json`. Complete logs:
+
+* Shared builds and `verify:packages` exited 0 in 7 seconds.
+  `/Volumes/NVME 4TB/builds/raven/r1-parity-service-46845923fca40a5c/checks.j3vw8z_a/builds.log`
+* `verify:service-records` exited 0 in 83 seconds.
+  `/Volumes/NVME 4TB/builds/raven/r1-parity-service-46845923fca40a5c/checks.j3vw8z_a/verify-service-records.log`
+
+The records log confirms the 67-theorem axiom audit at line 374, 23
+accepted production replays and five rejected replay mutants at lines
+390–395, and 2,066 passing process assertions in a single checked mode
+with all 111 owner children reaped at line 473. Lines 474–476 confirm
+binary and fixture integrity and gate completion.
+
+The existing `deleted_revision_stale_write` witness covers the dedicated
+records CLI path. PS-R1 remains open at the workflow records caller.
+PS-H1 remains open for verified selective reuse. PS-C1, PS-X1 through
+PS-X5, PS-I1, PS-A1 through PS-A3, and PS-IG1 remain open at the shipped
+connector boundary. `first_start_takeover_join`,
+`mixed_grant_gather_restart`, and `forged_ancestor_zero_dispatch` remain
+open as integrated probes. Each keeps the consumer and acceptance
+observations in its section above. The final gate and independent
+implementation review apply to the revision that includes this evidence.
