@@ -21,7 +21,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import mutant_tests  # noqa: E402
+import native_tests  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR") or not os.environ.get("TMPDIR"):
     sys.exit("run through .raven/raven builds run with a private TMPDIR")
@@ -44,7 +47,8 @@ DECISION_TESTS = ["execution_first_selection_must_match_birth", "execution_one_r
 HOST_TESTS = ["instance_execution_runs_the_saved_selection", "instance_execution_cancels_the_active_run_only",
               "instance_execution_isolates_edits_and_recreation", "instance_execution_rejects_unsupported_input",
               "instance_execution_refuses_unsafe_and_foreign_targets",
-              "instance_execution_upgrades_only_on_write_and_keeps_crud"]
+              "instance_execution_upgrades_only_on_write_and_keeps_crud",
+              "instance_executions_skip_a_reservation_without_a_journal"]
 MARKER = "SYNTHETIC-EXECUTION-MARKER"
 # The minimized wrong-session witness, replayed even when the model changes.
 RETAINED = ROOT / "tests/instance_execution/traces/wrong_session.itf.json"
@@ -195,17 +199,31 @@ proof = (ROOT / proof_path).read_text()
 require(re.search(r"\b(sorry|admit|native_decide)\b|^\s*axiom\b", proof, re.M) is None, "the proof has a hole or axiom")
 run("lean", [".raven/raven", "lean", "prove", proof_path])
 
+
+
+def checked(label, cmd):
+    ok, out = run(label, cmd)
+    if not ok:
+        raise native_tests.Rejected(f"{label} failed")
+    return out
+
+
+broken = mutant_tests.selection_controls()
+require(not broken, f"selection controls: {broken}")
+suites = native_tests.Binaries(RUN, checked)
 binaries = []
 for mode in check_modes.select(("none", "speed")):
     for label, package, prefix, names, vet in (
             ("decision", PACKAGE, "instanceexecution", DECISION_TESTS, "instanceexecution"),
             ("host", "odin/cmd/noko", "main", HOST_TESTS, "main,instances,instanceexecution")):
-        ok, out = run(f"unit-{label}-{mode}", [
-            "odin", "test", package, "-vet", f"-vet-packages:{vet}", f"-o:{mode}", "-define:ODIN_TEST_THREADS=1",
-            "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-            "-define:ODIN_TEST_NAMES=" + ",".join(f"{prefix}.{n}" for n in names), f"-out:{RUN}/unit-{label}-{mode}"])
-        require(ok and re.search(rf"Finished {len(names)} tests", out) is not None,
-                f"unit-{label}-{mode} did not run exactly {len(names)} tests")
+        flags = ["-vet", f"-vet-packages:{vet}", f"-o:{mode}", "-define:ODIN_TEST_THREADS=1",
+                 "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
+        # One binary for each package, mode and flags; the names are selected
+        # when it runs and each must be recorded as run and successful.
+        try:
+            suites.select(f"unit-{label}-{mode}", package, flags, [f"{prefix}.{n}" for n in names])
+        except native_tests.Rejected as error:
+            require(False, f"unit-{label}-{mode}: {str(error).splitlines()[0]}")
     binary = RUN / f"noko-{mode}"
     ok, _ = run(f"build-noko-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet",
                                        "-vet-packages:main,instances,instanceexecution", f"-o:{mode}",

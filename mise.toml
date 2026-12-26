@@ -284,6 +284,9 @@ run = [
   "python .agents/skills/odin-package-design/scripts/deps.py odin/workplan/replay --require odin/workplan --require vendor/raven/quint-odin --forbid odin/workboard/store",
   "python .agents/skills/odin-package-design/scripts/deps.py tests/agent_usage_settlement/replay --require odin/agentusage --forbid odin/adapter --forbid odin/aicli --forbid odin/flowrun --forbid odin/flowusage",
   "python -B scripts/check-test-tags.py",
+  "python .agents/skills/odin-package-design/scripts/deps.py odin/flowcore --require odin/flowgraph --forbid odin/flowrun --forbid odin/adapter --forbid odin/httpgrant --forbid odin/httpturns --forbid odin/agentpolicy --forbid odin/runstate --forbid vendor",
+  "python .agents/skills/odin-package-design/scripts/deps.py odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/httpturns --forbid vendor",
+  "python .agents/skills/odin-package-design/scripts/deps.py odin/runstore --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/httpturns --forbid vendor",
 ]
 
 [tasks."build:noko"]
@@ -399,7 +402,7 @@ python -B odin/catalog/check_cli.py "$PWD/$check_noko"
 
 [tasks."verify:graphql-runtime"]
 description = "Verify noko workflow serve --runtime: one-read session wrapper (Lean, Quint replay, off-by-one controls), native tests, and real loopback acceptance against checked and optimized executables"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko-check"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -470,7 +473,7 @@ python -B tests/graphql_events/check.py "$work/events-none/noko" ${check_release
 
 [tasks."verify:graphql-work"]
 description = "Verify noko work serve: pure grant and prefix package (Lean with negative controls, Quint witnesses, production replay and mutants), native host tests, and real loopback acceptance against checked, optimized and shipped executables"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko-check"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -675,7 +678,7 @@ set -eu
 . scripts/check-modes.sh
 sh scripts/verify-design.sh runstate check
 deps=.agents/skills/odin-package-design/scripts/deps.py
-python -B "$deps" odin/runstate --require odin/flowrun --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
+python -B "$deps" odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/runstate/replay --require odin/runstate --require vendor/raven/quint-odin
 work="$RAVEN_RUN_DIR"
 for mode in $check_modes; do
@@ -696,7 +699,7 @@ set -eu
 . scripts/check-modes.sh
 sh scripts/verify-design.sh runstore check
 deps=.agents/skills/odin-package-design/scripts/deps.py
-python -B "$deps" odin/runstore --require odin/runstate --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
+python -B "$deps" odin/runstore --require odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/runstore/replay --require odin/runstore --require vendor/raven/quint-odin
 work="$RAVEN_RUN_DIR"
 package="$(pwd -P)/odin/runstore"
@@ -720,7 +723,7 @@ set -eu
 . scripts/check-modes.sh
 home=$(.raven/raven home)
 work=$(mktemp -d "$home/review-gate.XXXXXXXX")
-for suite in flowrun flowplan/local planhost/cli; do
+for suite in flowcore flowrun flowplan/local planhost/cli; do
   odin test "odin/$suite" $check_plain -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true \
     -define:ODIN_TEST_THREADS=1 -out:"$work/$(basename "$suite")"
 done
@@ -913,6 +916,14 @@ fi
 for name in root_result_stage Staged_Result wipe_staged session_result_main root_result_recheck Result_Trace trace_reader result_reader session_read_final_check native_result_write; do
   grep -q "'$name' is not exported by 'runhost'" "$d/probe-private.log"
 done
+here=$(pwd -P)
+# The observed export is a test seam: a normal program cannot name it.
+mkdir "$d/observed-probe"
+printf 'package main\nimport runhost "noko:runhost"\nmain :: proc() {_ = runhost.root_result_export_observed}\n' > "$d/observed-probe/main.odin"
+if odin check "$d/observed-probe" -vet -collection:noko="$here/odin" > "$d/observed-probe.log" 2>&1; then
+  echo "observed export probe compiled"; exit 1
+fi
+grep -q "'root_result_export_observed' is not declared by 'runhost'" "$d/observed-probe.log"
 mkdir -p "$d/itf"
 quint test tests/root_result/RootResult.qnt --backend rust --match '_run$' --seed=12345 --out-itf "$d/itf/{test}.itf.json"
 ls "$d"/itf/*.itf.json > "$d/itf.list"
@@ -924,7 +935,8 @@ for mode in $check_modes; do
   odin test odin/rootresult -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/rootresult-$mode"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,operator,rootresult -o:"$mode" -out:"$d/noko-$mode"
   # A fresh private fixture for each mode, seeded by the production writer of the checked build.
-  RR_FIXTURE="$d/fixture-$mode"
+  # The space in the name is part of the check: the manifest is split at spaces.
+  RR_FIXTURE="$d/root fixture-$mode"
   python -B tests/root_result/prepare.py "$d/noko-$mode" "$RR_FIXTURE"
   export RR_FIXTURE
   odin test tests/root_result/native -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/root-native-$mode"
@@ -1083,7 +1095,7 @@ python -B "$deps" tests/standalone_profiles/replay --require odin/flowrun --requ
 work="$RAVEN_RUN_DIR"
 mkdir "$work/none" ${check_release:+"$work/speed"} "$work/native"
 for mode in $check_modes; do
-  for suite in flowrun planhost/cli; do
+  for suite in flowcore flowrun planhost/cli; do
     odin test "odin/$suite" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/native/$mode-$(basename "$suite")"
   done
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator -o:"$mode" -out:"$work/$mode/noko"
@@ -1274,7 +1286,7 @@ run = '''
 set -eu
 . scripts/check-modes.sh
 deps=.agents/skills/odin-package-design/scripts/deps.py
-python -B "$deps" odin/runstate --require odin/flowrun --forbid odin/runstore --forbid odin/runhost --forbid odin/operator --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
+python -B "$deps" odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/runstore --forbid odin/runhost --forbid odin/operator --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/runstore --require odin/runstate --forbid odin/runhost --forbid odin/operator --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/runstate/family_replay --require odin/runstate --require vendor/raven/quint-odin --forbid odin/runstore --forbid odin/runhost --forbid odin/operator --forbid odin/flowapi --forbid odin/cmd
 python -B "$deps" odin/runhost --require odin/runstore --forbid odin/operator --forbid odin/cmd
@@ -1370,7 +1382,7 @@ python -B odin/eventstore/check.py
 
 [tasks."verify:graphql-control"]
 description = "Verify noko workflow serve --control: pure write-authority package (Lean, Quint replay, targeted mutants, boundary checks), owner-side and host native tests, and real loopback acceptance against checked and optimized executables"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko-check"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -2044,12 +2056,15 @@ sh tests/local_package_contracts/gate.sh
 
 [tasks."verify:workflow-copy"]
 description = "Verify noko workflow checkout and create: package boundaries, private import probe, Lean, Quint replay with targeted mutants, checked native tests, publisher fault consumer and real debug and speed CLIs over private catalogs"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls"]
+depends = ["noko:raven", "verify:packages", "verify:documents-host", "build:hako-sqlite", "build:http-tls"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 . scripts/check-modes.sh
 python -B odin/workflowcopy/check.py
+.raven/raven quint check odin/workflowcopy/report.qnt
+quint test odin/workflowcopy/report.qnt --match '_run$' --backend rust --seed=12345
+quint run odin/workflowcopy/report.qnt --invariant=safe --max-samples=1000 --max-steps=6 --seed=12345 --backend rust --verbosity=1
 # The release order and output order of the command itself.
 for mode in $check_modes; do
   out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES=main.workflow_copy_cleanup_failures_are_diagnosed_once -out:"$RAVEN_RUN_DIR/copy-cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
@@ -2167,7 +2182,7 @@ python -B "$deps" odin/connectors/transport --require odin/connectors/secret --r
 python -B "$deps" odin/connectors/auth --require odin/connectors/secret --forbid odin/connectors/transport --forbid odin/connectors/registry --forbid vendor --forbid odin/cmd
 python -B "$deps" odin/connectors/gmail --require odin/connectors/transport --require odin/connectors/registry --forbid odin/connectors/auth --forbid odin/cmd
 for mode in $check_modes; do
-  for row in secret:3 registry:2 transport:6 auth:6; do
+  for row in secret:3 registry:2 transport:7 auth:6; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$package-$mode" 2>&1) || { echo "$out"; exit 1; }
@@ -2175,6 +2190,11 @@ for mode in $check_modes; do
     echo "$out" | grep -Eq "Finished $count tests"
   done
 done
+# The cancellation watcher that the connector drivers share.
+fixture=$(mktemp -d "$d/canceller-fixture.XXXXXXXX")
+out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/tests/connector_base/canceller" -vet $check_plain -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/canceller-tests" 2>&1) || { echo "$out"; exit 1; }
+echo "$out"
+echo "$out" | grep -Eq "Finished 1 tests?"
 .raven/raven lean prove odin/connectors/transport/proofs/Hop.lean
 .raven/raven quint check odin/connectors/auth/refresh.qnt
 odin build tests/connector_base/vectors $check_plain -vet -out:"$d/vectors"
@@ -2211,7 +2231,7 @@ odin build odin/connectors/google/replay -vet -o:none -out:"$d/replay"
 python -B tests/google_auth/check.py model "$d/replay" "$d/model"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in google:10 registry:2 auth:6; do
+  for row in google:11 registry:2 auth:6; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2241,7 +2261,7 @@ python -B "$deps" odin/connectors/registry --forbid odin/connectors/googledocs -
 python -B "$deps" odin/cmd/noko --require odin/connectors/googledocs
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in googledocs:17 registry:2; do
+  for row in googledocs:26 registry:2; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2274,7 +2294,7 @@ odin build "$suite/vectors" -vet -o:none -out:"$d/vectors"
 python -B "$suite/write_check.py" proofs "$d/vectors" "$d/proofs"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in googledocs:17 registry:2; do
+  for row in googledocs:26 registry:2; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2392,7 +2412,7 @@ for mode in $check_modes; do
   fixture=$(mktemp -d "$d/$mode/s3-fixture.XXXXXXXX")
   out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/s3" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/s3-tests" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
-  echo "$out" | grep -Eq "Finished 12 tests"
+  echo "$out" | grep -Eq "Finished 15 tests"
   odin build "$suite/driver" -vet -o:"$mode" -out:"$d/$mode/driver"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_s3 -o:"$mode" -out:"$d/$mode/noko"
   python -B "$suite/check.py" run "$d/$mode/driver" "$d/$mode/noko" "$d/$mode/run"
@@ -2484,7 +2504,7 @@ done
 odin build "$suite/driver" -vet -o:none -out:"$d/driver"
 odin build odin/cmd/noko -vet -vet-packages:main,connector_apple -o:none -out:"$d/noko"
 python -B "$suite/check.py" run "$d/driver" "$d/noko" "$d/run"
-python -B "$suite/mutants.py" "$d/mutants"
+python -B "$suite/mutants.py" "$d/mutants" "$d/driver"
 '''
 
 [tasks."verify:apple-write"]
@@ -2508,7 +2528,7 @@ done
 odin build tests/apple_read/driver -vet -o:none -out:"$d/driver"
 odin build odin/cmd/noko -vet -vet-packages:main,connector_apple -o:none -out:"$d/noko"
 python -B "$suite/check.py" run "$d/driver" "$d/noko" "$d/run"
-python -B "$suite/mutants.py" "$d/mutants"
+python -B "$suite/mutants.py" "$d/mutants" "$d/driver"
 '''
 
 [tasks."verify:notion-read"]
@@ -2526,7 +2546,7 @@ python -B "$deps" odin/connectors/registry --forbid odin/connectors/notion --for
 python -B "$deps" odin/cmd/noko --require odin/connectors/notion
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in notion:23 registry:2 transport:6; do
+  for row in notion:27 registry:2 transport:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2555,13 +2575,18 @@ odin build tests/notion_write/vectors $check_plain -vet -out:"$d/vectors"
 python -B tests/notion_write/cases.py proofs "$d/vectors"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in notion:23 registry:2 transport:6; do
+  for row in notion:27 registry:2 transport:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
     echo "$out" | grep -Eq "Finished $count tests"
   done
+  fixture=$(mktemp -d "$d/$mode/notion-cmd-fixture.XXXXXXXX")
+  odin build odin/cmd/noko -build-mode:test -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/notion-cmd-tests"
+  out=$(cd "$fixture" && TMPDIR="$fixture" "$d/$mode/notion-cmd-tests" -tests:main.notion_wipes_its_token_storage_before_it_reports 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 1 tests?"
   odin build tests/notion_read/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   python -B tests/notion_write/cases.py run "$d/$mode/driver" "$root/$check_noko" "$d/$mode/run"
 done
@@ -2587,7 +2612,7 @@ odin build odin/connectors/calendar/replay -vet -o:none -out:"$d/replay"
 python -B "$suite/check.py" model "$d/replay" "$d/model"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in calendar:9 registry:2; do
+  for row in calendar:10 registry:2; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2616,7 +2641,7 @@ python -B "$deps" odin/connectors/gmail --forbid odin/connectors/auth --forbid o
 python -B "$deps" odin/cmd/noko --require odin/connectors/gmailcli
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in gmail:56 gmailcli:7; do
+  for row in gmail:62 gmailcli:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2647,7 +2672,7 @@ python -B "$deps" odin/cmd/noko --require odin/connectors/gmailwrite
 lean=odin/connectors/gmailwrite/proofs/Upload.lean
 .raven/raven lean prove "$lean"
 if grep -Enw 'sorry|admit|axiom|native_decide|partial|unsafe' "$lean"; then exit 1; fi
-for theorem in unsure_latched lost_is_unsure refused_is_certain offset_grows offset_inside requests_bounded run_refused_certain; do
+for theorem in unsure_latched lost_is_unsure refused_is_certain offset_grows offset_inside requests_bounded stalls_bounded admit_bounded run_refused_certain; do
   grep -q "^theorem $theorem" "$lean"
 done
 lean --run "$lean" >"$d/lean.txt"
@@ -2655,9 +2680,9 @@ for mode in $check_modes; do
   mkdir "$d/$mode"
   odin build tests/gmail_write/vectors -vet -o:"$mode" -out:"$d/$mode/vectors"
   "$d/$mode/vectors" >"$d/$mode/odin.txt"
-  test "$(wc -l <"$d/$mode/odin.txt")" -eq 324
+  test "$(wc -l <"$d/$mode/odin.txt")" -eq 352
   cmp "$d/lean.txt" "$d/$mode/odin.txt"
-  for row in gmailwrite:24 gmailcli:7; do
+  for row in gmailwrite:31 gmailcli:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -3019,9 +3044,11 @@ chmod 700 "$NR_FIXTURE"
 for mode in $check_modes; do
   flags="-vet -o:$mode -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1"
   odin test odin/noderun $flags -out:"$d/noderun-$mode" > "$d/noderun-$mode.log" 2>&1 || { cat "$d/noderun-$mode.log"; exit 1; }
-  grep -q "Finished 8 tests" "$d/noderun-$mode.log"
+  python -B tests/command_steps/names.py finished 8 < "$d/noderun-$mode.log"
+  odin test odin/noderun/host $flags -out:"$d/host-$mode" > "$d/host-$mode.log" 2>&1 || { cat "$d/host-$mode.log"; exit 1; }
+  python -B tests/command_steps/names.py finished 3 < "$d/host-$mode.log"
   odin test tests/single_node_execution/native $flags -out:"$d/native-$mode" > "$d/native-$mode.log" 2>&1 || { cat "$d/native-$mode.log"; exit 1; }
-  grep -q "Finished 2 tests" "$d/native-$mode.log"
+  python -B tests/command_steps/names.py finished 2 < "$d/native-$mode.log"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,noderun,host -o:"$mode" -out:"$d/noko-$mode"
   python -B tests/single_node_execution/check.py "$d/noko-$mode" "$d/cli-$mode"
 done
@@ -3071,10 +3098,8 @@ python -B tests/test_completion/check.py
 # Pure decisions: Lean with controls, native tests, Quint, replay and mutants.
 python -B tests/storage_soko/proofs/check.py
 # Package tests with exact counts, memory tracking and one thread, checked and speed.
+# The clean odin/storage suite runs once per mode, in check.py above.
 for mode in $check_modes; do
-  out=$(odin test odin/storage -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/storage-$mode" 2>&1) || { echo "$out"; exit 1; }
-  echo "$out"
-  echo "$out" | grep -Eq "Finished 23 tests"
   out=$(odin test odin/storagecli -vet -vet-packages:storagecli,storage -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/storagecli-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
   echo "$out" | grep -Eq "Finished 23 tests"
@@ -3211,7 +3236,8 @@ trap 'rm -rf "$scratch"' EXIT
 export TMPDIR="$scratch" TMP="$scratch" TEMP="$scratch"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/routine --forbid odin/routine/store --forbid odin/cmd --forbid odin/catalog --forbid odin/flowapi --forbid odin/operator --forbid vendor/odin-graphql
-python -B "$deps" odin/routine/store --require odin/routine --forbid odin/cmd --forbid odin/catalog --forbid odin/flowapi --forbid vendor/odin-graphql
+python -B "$deps" odin/routine/store --require odin/routine --require odin/sqlitefile --forbid odin/cmd --forbid odin/catalog --forbid odin/flowapi --forbid vendor/odin-graphql
+python -B "$deps" odin/sqlitefile --forbid odin/cmd --forbid odin/routine --forbid odin/research
 python -B "$deps" odin/routine/replay --require odin/routine --require vendor/raven/quint-odin --forbid odin/routine/store --forbid odin/cmd --forbid odin/flowapi --forbid vendor/odin-graphql
 python -B "$deps" odin/cmd/noko --require odin/routine --require odin/routine/store
 .raven/raven lean prove odin/routine/proofs/Routine.lean
@@ -3231,12 +3257,15 @@ for mode in $check_modes; do
   echo "$out" | grep -Eq "Finished 8 tests"
   out=$(odin test odin/routine/store -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/routine-store-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
-  echo "$out" | grep -Eq "Finished 7 tests"
+  echo "$out" | grep -Eq "Finished 9 tests"
+  out=$(odin test odin/sqlitefile -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/sqlitefile-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 3 tests"
   odin build tests/routine/consumer -vet -vet-packages:main -o:"$mode" -out:"$work/routine-consumer-$mode"
   mkdir -m 700 "$scratch/consumer-$mode"
   "$work/routine-consumer-$mode" "$scratch/consumer-$mode"
-  python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,operator,routine,routinestore -o:"$mode" -out:"$work/noko-routine-$mode"
-  odin build odin/cmd/noko -vet -vet-packages:main,operator,routine,routinestore -o:"$mode" -define:ROUTINE_FAULTS=true -out:"$work/noko-routine-fault-$mode"
+  python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,operator,routine,routinestore,sqlitefile -o:"$mode" -out:"$work/noko-routine-$mode"
+  odin build odin/cmd/noko -vet -vet-packages:main,operator,routine,routinestore,sqlitefile -o:"$mode" -define:ROUTINE_FAULTS=true -out:"$work/noko-routine-fault-$mode"
   python -B odin/catalog/check_link.py "$work/noko-routine-$mode"
   python -B odin/catalog/check_link.py "$work/noko-routine-fault-$mode"
   python -B tests/routine/check.py "$work/noko-routine-$mode" "$work/noko-routine-fault-$mode"
@@ -3257,7 +3286,7 @@ set -eu
 . scripts/check-modes.sh
 work="$RAVEN_RUN_DIR"
 deps=.agents/skills/odin-package-design/scripts/deps.py
-python -B "$deps" odin/runstate --require odin/flowrun --forbid odin/recovery --forbid odin/runstore --forbid odin/runhost --forbid odin/cmd --forbid vendor/raven
+python -B "$deps" odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/recovery --forbid odin/runstore --forbid odin/runhost --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/runstate/prompt_replay --require odin/runstate --require vendor/raven/quint-odin --forbid odin/runstore --forbid odin/runhost
 python -B "$deps" tests/prompt_park/consumer --require odin/runstate --forbid odin/runstore --forbid odin/runhost --forbid odin/cmd --forbid vendor/raven
 RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove odin/runstate/proofs/PromptPark.lean
@@ -3323,9 +3352,9 @@ set -eu
 . scripts/check-modes.sh
 work="$RAVEN_RUN_DIR"
 deps=.agents/skills/odin-package-design/scripts/deps.py
-python -B "$deps" odin/runstore --require odin/runstate --forbid odin/runhost --forbid odin/recovery --forbid odin/runprogress --forbid odin/cmd
-# runstore already reaches adapter through flowrun, so only a direct import can be forbidden.
-# The runhost file that does import it is the positive control of the scan.
+python -B "$deps" odin/runstore --require odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/runhost --forbid odin/recovery --forbid odin/runprogress --forbid odin/cmd
+# The line above forbids the whole closure. The direct scan stays as a second guard, and
+# the runhost file that does import adapter is its positive control.
 adapter_import='^[[:space:]]*import[[:space:]].*"(\.\./)+adapter"'
 grep -Eq "$adapter_import" odin/runhost/prompt_host_darwin.odin
 if grep -En "$adapter_import" odin/runstore/*.odin; then echo "runstore imports adapter directly" >&2; exit 1; fi
@@ -3575,7 +3604,7 @@ run = '''
 set -eu
 . scripts/check-modes.sh
 deps=.agents/skills/odin-package-design/scripts/deps.py
-python -B "$deps" odin/runstate --require odin/flowrun --forbid odin/flowapi --forbid odin/cmd --forbid odin/runstore --forbid odin/runhost --forbid vendor/raven
+python -B "$deps" odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/flowapi --forbid odin/cmd --forbid odin/runstore --forbid odin/runhost --forbid vendor/raven
 python -B "$deps" odin/runstate/replay --require odin/runstate --require vendor/raven/quint-odin
 test -s docs/migration/noko-run-reconcile.md
 work="$RAVEN_RUN_DIR"
@@ -3846,7 +3875,7 @@ python -B odin/envlive/check.py
 
 [tasks."verify:graphql-configuration"]
 description = "Verify noko workflow serve --configuration: pure grant package (boundaries, consumer and private probe, Lean with negative controls, Quint witnesses, production replay and mutants), native host tests and real loopback acceptance against checked and optimized executables"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -3932,7 +3961,7 @@ python -B tests/graphql_admin_configuration/gate.py
 
 [tasks."verify:configuration-owner"]
 description = "Verify the shared configuration owner: boundaries, store and mount tests, Lean fence proof, Quint model with production replay and mutants, and cross-mode acceptance of the debug and speed CLIs"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite", "build:http-tls"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -5114,14 +5143,13 @@ python -B "$deps" odin/modelcatalog --require odin/providers --forbid odin/confi
 python -B "$deps" odin/configadmin --forbid odin/modelcatalog --forbid odin/providers --forbid odin/localconfig --forbid odin/cmd --forbid vendor
 python -B "$deps" "$suite/replay" --require odin/modelcatalog --require odin/configadmin --forbid odin/providers/store --forbid odin/cmd --forbid vendor/odin-graphql --forbid vendor/miko
 python -B "$deps" odin/cmd/noko --require odin/modelcatalog --require odin/configadmin --require odin/providers/store
-package="$(pwd -P)/odin/cmd/noko"
+root="$(pwd -P)"
 names=main.runtime_catalog_keys_name_one_instance,main.runtime_catalog_registration_composes_for_a_second_caller,main.runtime_catalog_listener_observation_drives_server_state
 for mode in $check_modes; do
   fixture=$(mktemp -d "$d/native-fixture.XXXXXXXX")
   mkdir "$fixture/.raven"
-  out=$(cd "$fixture" && odin test "$package" -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -out:"$d/native-$mode" 2>&1) || { echo "$out"; exit 1; }
-  echo "$out"
-  echo "$out" | grep -Eq "Finished 3 tests"
+  odin build "$root/odin/cmd/noko" -build-mode:test -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_LOG_STATE_CHANGES=true -out:"$d/native-$mode"
+  (cd "$fixture" && python -B "$root/tests/native_tests.py" "$d/native-$mode" 3 "$names" </dev/null)
 done
 .raven/raven lean prove "$suite/RuntimeCatalog.lean"
 .raven/raven quint check "$suite/runtime_catalog.qnt"
@@ -5318,9 +5346,21 @@ set -eu
 python -B tests/specialist_lifecycle/check.py
 '''
 
+[tasks."verify:verdicts"]
+description = "Run the controls of the shared harness verdicts and clean test binaries"
+depends = ["noko:raven"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python -B tests/verdicts_test.py
+# Ownership and verdict controls of the delegate, GraphQL and passkey harnesses.
+python -B tests/adapters_test.py
+python -B -O tests/adapters_test.py
+'''
+
 [tasks."verify:specialist-serve"]
 description = "Verify noko specialist serve without --once and the settlement of unstarted cancels: package boundaries, Lean, two Quint models with production replay and mutants, native store tests, source mutation controls and the real noko CLI over private stores"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko-check"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -5339,6 +5379,19 @@ for mode in $check_modes; do
   out=$("$bin" -tests:main.queued_work_storage_failures_lose_no_plan_and_run_nothing,main.queued_work_refusals_are_skipped_only_on_request,main.mock_pass_keeps_the_limit_when_a_report_list_cannot_grow,main.queued_and_lane_lists_report_every_id_or_fail,main.scenario_decode_refuses_every_lost_allocation_before_the_store,main.mock_pages_at_limit_one_visit_both_events_in_order,main.strict_serve_dispatches_nothing_after_an_incomplete_preflight,main.serve_reply_is_written_whole_or_not_at_all,main.unsupported_growth_in_the_scenario_refuses_before_the_store,main.unsupported_growth_in_a_store_listing_fails_the_pass,main.unsupported_growth_in_the_reply_prints_nothing,main.execute_reply_is_written_whole_or_not_at_all 2>&1) || status=$?
   echo "$out"
   printf '%s\n' "$out" | python3 -B scripts/test_completion.py 12 "$status"
+done
+# Only the tests fill the seams of a preflight and a run.
+python -B tests/specialist_serve/seam_guard.py odin/cmd/noko
+preflight=main.specialist_preflight_never_drops_a_prepared_plan,main.specialist_preflight_skips_only_a_refused_job
+pass=main.specialist_pass_stops_once_on_lost_authority,main.specialist_pass_stops_on_an_unknown_state,main.specialist_pass_delivers_after_a_failed_job_only,main.specialist_preflight_skips_a_refused_middle_job,main.specialist_preflight_stops_when_a_plan_does_not_fit,main.specialist_pass_fixture_closes_what_it_opened,main.specialist_pass_fixture_leaves_no_state,main.specialist_binding_refuses_a_failed_encoding,main.specialist_pass_setup_unwinds_every_boundary,main.specialist_preflight_stops_on_an_unproven_path,main.specialist_preflight_stops_on_an_unproven_grant
+for mode in $check_modes; do
+  # One binary for each mode; the tests are selected when it runs.
+  odin build odin/cmd/noko -build-mode:test -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$RAVEN_RUN_DIR/cmd-tests-$mode"
+  for row in "2:$preflight" "11:$pass"; do
+    count="${row%%:*}"; names="${row#*:}"
+    # The pass tests open a job store, so each selection gets a private fixture.
+    python -B scripts/private_fixture.py --log "$RAVEN_RUN_DIR/cmd-tests-$mode-$count.log" --tests "$count" -- "$RAVEN_RUN_DIR/cmd-tests-$mode" -tests:"$names"
+  done
 done
 python -B tests/specialist_serve/check.py "$check_noko"
 python -B tests/specialist_serve/mutations.py "$RAVEN_RUN_DIR/specialist-mutations"
@@ -5369,15 +5422,10 @@ odin build odin/specialist/matrix_replay -vet $check_plain -define:SPECIALIST_MU
 python -B tests/matrix/check.py model "$d/replay" "$d/replay-mutant" "$d/model"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in specialist:20 specialisthost:15 specialistcli:9 connectors/matrix:7 connectors/registry:2; do
+  for row in specialist:20 specialisthost:34 specialistcli:9 specialistmatrix:9 connectors/matrix:7 connectors/registry:2; do
     package="${row%:*}"; count="${row#*:}"; name=$(basename "$package")
-    fixture=$(mktemp -d "$d/$mode/$name-fixture.XXXXXXXX")
     # open_store refuses a root below a directory that others can write.
-    if [ "$package" = specialisthost ]; then fixture=$(mktemp -d "$(getconf DARWIN_USER_TEMP_DIR)noko-matrix.XXXXXXXX"); fi
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$name-tests" 2>&1) || { echo "$out"; exit 1; }
-    if [ "$package" = specialisthost ]; then rm -rf "$fixture"; fi
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    python -B scripts/private_fixture.py --log "$d/$mode/$name-tests.log" --tests "$count" --chdir -- odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$name-tests"
   done
   odin build tests/matrix/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   python -B tests/matrix/check.py run "$d/$mode/driver" "$check_noko" "$d/$mode/run"
@@ -5610,7 +5658,7 @@ python -B tests/container_ops/check.py
 
 [tasks."verify:web-auth-accounts"]
 description = "Verify passkey account routes and credential revocation: boundaries, Lean, checked tests, Quint witnesses with production replay and built mutants, and the real debug and speed noko serve and auth over loopback"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite", "build:http-tls"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -5901,9 +5949,13 @@ for mode in $check_modes; do
   done
 done
 .raven/raven lean prove odin/modelconfig/proofs/ModelConfig.lean
+# Two homes publish at once; only the thread sanitizer sees a race on the stage counter.
+tsan=$(mktemp -d "$d/store-tsan-fixture.XXXXXXXX")
+(cd "$tsan" && odin test "$root/odin/modelconfig/store" -vet $check_plain -debug -sanitize:thread -define:MODELCONFIG_FAULTS=true -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/store-tsan")
 .raven/raven quint check odin/modelconfig/model.qnt
 odin build odin/modelconfig/replay $check_plain -vet -out:"$d/replay"
 python -B tests/model_discovery/replay_check.py "$d/replay" odin/modelconfig/model.qnt "$d/replay-run"
+python -B tests/model_discovery/limit_check.py
 python -B tests/model_discovery/mutants.py "$d/mutants"
 odin build tests/model_discovery/tls_client $check_plain -vet -out:"$d/tls-client"
 python -B tests/model_discovery/tls_check.py "$d/tls-client" "$d/tls"
@@ -5922,7 +5974,7 @@ python -B tests/model_discovery/check.py "$d/cli" "$d/noko-debug" "${check_relea
 
 [tasks."verify:delegate-agents"]
 description = "Verify noko send and noko drone with real agent launches: boundaries, Lean, Quint replay, unit tests, the debug and speed CLIs with fixture agents, and mutation controls"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-check"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -5950,10 +6002,11 @@ for witness in completed lost cancelQueued cancelRunning race; do
 done
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in delegate:8 delegate/store:8 delegate/agent:3; do
-    package="${row%:*}"; count="${row#*:}"
-    name="$(echo "$package" | tr / -)"
-    out=$(odin test "odin/$package" -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$d/$mode/$name-tests" 2>&1) || { echo "$out"; exit 1; }
+  # The binaries stay under their package names, with state changes logged, for the
+  # exact selections of mutations.py (tests/clean_tests.py).
+  for row in delegate:delegate:8 delegate/store:delegatestore:11 delegate/agent:delegateagent:4; do
+    package="${row%%:*}"; rest="${row#*:}"; name="${rest%:*}"; count="${rest#*:}"
+    out=$(odin test "odin/$package" -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_LOG_STATE_CHANGES=true -out:"$d/$mode/$name-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
     echo "$out" | grep -Eq "Finished $count tests"
   done
@@ -5967,12 +6020,12 @@ if [ -n "$check_release" ]; then
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,delegate,delegateagent,delegatestore -o:speed -out:"$d/noko-speed"
 fi
 python -B "$suite/check.py" "$d/cli" "$d/noko-debug" "${check_release:+$d/noko-speed}"
-python -B "$suite/mutations.py" "$d/mutations"
+python -B "$suite/mutations.py" "$d/mutations" "$d/none"
 '''
 
 [tasks."verify:research-mesh"]
 description = "Verify research drones and mesh tasks run by an agent: boundaries, Quint replay, unit tests, the debug and speed CLIs with fixture agents over loopback, and mutation controls"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-check"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -5994,24 +6047,27 @@ quint run "$model" --main=meshrun --invariant=safe --max-samples=5000 --max-step
 mkdir "$d/traces"
 quint test "$model" --main=meshrun --match='Test$' --backend rust --seed=12345 --out-itf "$d/traces/{test}.itf.json"
 odin build "$suite/replay" $check_plain -vet -out:"$d/replay"
-for witness in completed killedBeforeRow killedWhileLive killedAfterSettle cancelPending cancelRunning; do
+for witness in completed killedBeforeRow killedWhileLive killedAfterSettle cancelPending cancelRunning stopped stoppedAfterHandoff; do
   test -s "$d/traces/${witness}Test.itf.json"
   "$d/replay" "$d/traces/${witness}Test.itf.json"
 done
+# The replay must reject a trace whose stop signal does not match its operations.
+python -B "$suite/reject_stopping.py" "$d/replay" "$d/traces/stoppedTest.itf.json" "$d/stale-stopping.itf.json"
 for mode in $check_modes; do
   mkdir "$d/$mode"
   while read -r package count names; do
     name="$(echo "$package" | tr / -)"
-    out=$(odin test "odin/$package" -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_NAMES="$names" -out:"$d/$mode/$name-tests" </dev/null 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    # One binary for each package; the tests are selected when it runs. The
+    # mutation controls reuse it.
+    odin build "odin/$package" -build-mode:test -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_LOG_STATE_CHANGES=true -out:"$d/$mode/$name-tests" </dev/null
+    python -B tests/native_tests.py "$d/$mode/$name-tests" "$count" "$names" </dev/null
   done <<'ROWS'
 research 2 research.rounds_stop_at_three_turns_and_two_drones,research.batches_of_one_to_four_turns_keep_the_exact_bound
-research/store 2 researchstore.drone_turns_commit_between_question_and_answer,researchstore.bad_drone_ids_write_nothing
-researchcli 2 researchcli.a_drone_request_is_not_an_answer,researchcli.drone_output_is_redacted_before_it_is_cut
-delegate/host 3 delegatehost.a_refused_launch_is_recorded_and_settled,delegatehost.a_lost_owner_is_unknown,delegatehost.inspect_tells_absent_from_failure
-meshserve 7 meshserve.run_steps_follow_the_table,meshserve.bearer_is_required_once_and_exact,meshserve.tasks_run_once_and_settle_with_one_result,meshserve.a_crash_between_the_stores_never_launches_twice,meshserve.cancel_follows_the_phase,meshserve.capacity_refuses_without_a_row,meshserve.launch_runs_only_behind_the_injected_launcher
-meshagent 2 meshagent.serve_options_reuse_the_send_rules,meshagent.claims_only_the_agent_form
+research/store 11 researchstore.drone_turns_commit_between_question_and_answer,researchstore.bad_drone_ids_write_nothing,researchstore.every_failed_load_returns_nothing_and_releases_exact_sizes,researchstore.a_failed_receipt_or_link_copy_returns_nothing,researchstore.a_stale_writer_changes_no_intent_and_completes_nothing,researchstore.only_the_exact_request_settles_its_receipt,researchstore.a_swap_around_the_sqlite_open_is_refused,researchstore.an_append_stops_at_the_exact_transcript_bound,researchstore.a_second_preflight_keeps_the_writers_lock,researchstore.an_uncontended_append_sums_no_turn_under_the_writer,researchstore.an_append_after_a_competing_commit_recomputes_under_the_writer
+researchcli 15 researchcli.a_partly_built_fixture_unwinds,researchcli.close_and_promotion_read_the_history_once,researchcli.the_frozen_transcript_is_exact_or_absent,researchcli.a_reply_that_did_not_fit_commits_nothing,researchcli.the_transcript_bound_is_exact_through_close_and_promotion,researchcli.a_drone_request_is_not_an_answer,researchcli.drone_output_is_redacted_before_it_is_cut,researchcli.an_unrecorded_drone_answer_is_not_used,researchcli.a_rival_archive_is_adopted_and_publishes_one_note,researchcli.a_rival_promotion_publishes_one_card,researchcli.an_ask_receipt_binds_a_digest_and_not_the_question,researchcli.a_failed_allocation_never_publishes_an_altered_answer,researchcli.an_archive_claimed_after_the_load_publishes_the_new_transcript,researchcli.an_intent_for_another_transcript_publishes_nothing,researchcli.an_oversized_legacy_history_allocates_no_transcript
+delegate/host 5 delegatehost.a_failed_lock_check_is_a_read_failure,delegatehost.a_timed_out_drone_is_stopped_and_joined_before_teardown,delegatehost.a_refused_launch_is_recorded_and_settled,delegatehost.a_lost_owner_is_unknown,delegatehost.inspect_tells_absent_from_failure
+meshserve 26 meshserve.task_connections_check_sidecars_and_settings,meshserve.an_uncertain_commit_is_never_a_success,meshserve.a_missing_column_is_not_an_empty_one,meshserve.a_proven_live_look_reads_no_target,meshserve.a_failed_mesh_setup_keeps_nothing,meshserve.a_failed_probe_proves_nothing,meshserve.a_target_lookup_asks_the_arena_for_no_peer_row,meshserve.a_target_that_does_not_fit_changes_nothing,meshserve.records_follow_the_current_main_peer,meshserve.live_work_queries_visit_no_history,meshserve.the_live_index_is_upgraded_owned_and_retired_with_its_table,meshserve.an_idle_pass_reads_once_and_asks_for_no_writer,meshserve.a_swapped_database_is_refused_before_any_task_write,meshserve.a_stop_signal_starts_nothing_more_until_a_restart,meshserve.a_drone_that_cannot_be_checked_ends_the_drain_with_a_failure,meshserve.run_steps_follow_the_table,meshserve.bearer_is_required_once_and_exact,meshserve.tasks_run_once_and_settle_with_one_result,meshserve.a_crash_between_the_stores_never_launches_twice,meshserve.cancel_follows_the_phase,meshserve.capacity_refuses_without_a_row,meshserve.launch_runs_only_behind_the_injected_launcher,meshserve.a_reset_leaves_no_task_of_the_old_environment,meshserve.a_recorded_launch_failure_is_final_and_never_relaunched,meshserve.a_result_that_does_not_fit_in_memory_is_not_recorded,meshserve.a_task_reply_that_does_not_fit_is_not_a_success
+meshagent 7 meshagent.a_refused_answer_copy_is_recovered_by_reconciliation,meshagent.a_witness_needs_a_slot_an_active_row_and_a_held_lock,meshagent.a_failed_lock_check_is_unknown_to_the_server,meshagent.serve_options_reuse_the_send_rules,meshagent.claims_only_the_agent_form,meshagent.a_refused_launch_is_a_recorded_failure,meshagent.a_failed_answer_copy_settles_nothing
 ROWS
 done
 odin build tests/research/seed $check_plain -vet -out:"$d/seed"
@@ -6020,8 +6076,9 @@ odin build odin/cmd/noko -vet -vet-packages:$packages -debug -out:"$d/noko-debug
 if [ -n "$check_release" ]; then
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:$packages -o:speed -out:"$d/noko-speed"
 fi
+unset NOKO_RESEARCH_MESH_CASES
 python -B "$suite/check.py" "$d/cli" "$d/seed" "$d/noko-debug" "${check_release:+$d/noko-speed}"
-python -B "$suite/mutations.py" "$d/mutations" "$d/seed"
+python -B "$suite/mutations.py" "$d/mutations" "$d/seed" "$d/none"
 '''
 
 [tasks."verify:custom-models"]
@@ -6097,6 +6154,8 @@ python -B "$deps" odin/commandrun --require vendor/miko/process --forbid vendor/
 python -B "$deps" odin/flowplan --require odin/agentaccess --forbid odin/commandrun --forbid odin/flowrun --forbid odin/runhost --forbid vendor
 python -B "$deps" odin/flowrun --require odin/adapter --forbid odin/commandrun --forbid odin/runhost --forbid odin/cmd
 python -B "$deps" odin/runhost --require odin/commandrun --require odin/runstate --forbid odin/cmd --forbid vendor/raven
+python -B tests/command_steps/work_claim.py
+python -B tests/command_steps/controls_check.py
 opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 for mode in $check_modes; do
   mkdir "$work/$mode"
@@ -6110,7 +6169,7 @@ for mode in $check_modes; do
     names=$(python -B tests/command_steps/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build tests/command_steps/consumer -vet -vet-packages:main,commandrun -o:"$mode" -out:"$work/$mode/consumer"
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,commandrun -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
@@ -6127,7 +6186,8 @@ if [ -n "$check_release" ]; then
 fi
 python -B tests/command_steps/check.py process "$check_noko" "$scratch"
 python -B tests/command_steps/check.py noko "$check_noko" "$work/none/driver" "$scratch"
-python -B tests/command_steps/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/command_steps/mutations.py "$scratch/mutations" "$root/command-logs.${scratch##*/}"
 '''
 
 [tasks."verify:data-steps"]
@@ -6155,14 +6215,14 @@ for mode in $check_modes; do
   for suite in datastep flowplan flowplan/local runstate sessiondiff noderun; do
     odin test "odin/$suite" $opts -o:"$mode" -out:"$work/$mode/$(echo "$suite" | tr / -)-tests"
   done
-  for row in flowrun:4 runstore:2 runhost:5; do
+  for row in flowrun:4 runstore:2 runhost:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$work/$mode/$package.XXXXXXXX")
     mkdir "$fixture/.raven"
     names=$(python -B tests/data_steps/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build tests/data_steps/consumer -vet -vet-packages:main,datastep -o:"$mode" -out:"$work/$mode/consumer"
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,datastep -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
@@ -6180,7 +6240,8 @@ if [ -n "$check_release" ]; then
 fi
 python -B tests/data_steps/check.py process "$check_noko" "$scratch"
 python -B tests/data_steps/check.py noko "$check_noko" "$work/none/driver" "$scratch"
-python -B tests/data_steps/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/data_steps/mutations.py "$scratch/mutations" "$root/data-logs.${scratch##*/}"
 '''
 
 [tasks."verify:dynamic-fanout"]
@@ -6200,21 +6261,21 @@ work="$RAVEN_RUN_DIR"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/flowplan --require odin/datastep --forbid odin/flowrun --forbid odin/runhost --forbid vendor
 python -B "$deps" odin/flowrun --require odin/flowgraph --forbid odin/flowplan --forbid odin/runstate --forbid odin/runhost --forbid odin/cmd
-python -B "$deps" odin/runstate --require odin/flowrun --forbid odin/flowplan --forbid odin/runhost --forbid odin/cmd
+python -B "$deps" odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/flowplan --forbid odin/runhost --forbid odin/cmd
 opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 for mode in $check_modes; do
   mkdir "$work/$mode"
   for suite in flowplan flowplan/local runstate sessiondiff; do
     odin test "odin/$suite" $opts -o:"$mode" -out:"$work/$mode/$(echo "$suite" | tr / -)-tests"
   done
-  for row in flowrun:7 runstore:2 runhost:4; do
+  for row in flowcore:7 runstore:2 runhost:4; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$work/$mode/$package.XXXXXXXX")
     mkdir "$fixture/.raven"
     names=$(python -B tests/dynamic_fanout/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,runstate,flowrun -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
 done
@@ -6230,7 +6291,8 @@ if [ -n "$check_release" ]; then
 fi
 python -B tests/dynamic_fanout/check.py process "$check_noko" "$scratch"
 python -B tests/dynamic_fanout/check.py noko "$check_noko" "$scratch"
-python -B tests/dynamic_fanout/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/dynamic_fanout/mutations.py "$scratch/mutations" "$root/dynamic-logs.${scratch##*/}"
 '''
 
 [tasks."verify:container-steps"]
@@ -6258,14 +6320,14 @@ for mode in $check_modes; do
   for suite in commandrun containerrun containercli flowplan flowplan/local noderun; do
     odin test "odin/$suite" $opts -o:"$mode" -out:"$work/$mode/$(echo "$suite" | tr / -)-tests"
   done
-  for row in flowrun:1 runhost:5; do
+  for row in flowcore:1 runhost:6; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$work/$mode/$package.XXXXXXXX")
     mkdir "$fixture/.raven"
     names=$(python -B tests/container_steps/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build tests/container_steps/consumer -vet -vet-packages:main,containerrun -o:"$mode" -out:"$work/$mode/consumer"
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,containerrun -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
@@ -6282,7 +6344,8 @@ if [ -n "$check_release" ]; then
 fi
 python -B tests/container_steps/check.py process "$check_noko" "$scratch"
 python -B tests/container_steps/check.py noko "$check_noko" "$work/none/driver" "$scratch"
-python -B tests/container_steps/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/container_steps/mutations.py "$scratch/mutations" "$root/container-logs.${scratch##*/}"
 '''
 
 [tasks."verify:known-faults-tools"]
@@ -6317,7 +6380,7 @@ work="$RAVEN_RUN_DIR"
 opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 for mode in $check_modes; do
   mkdir "$work/$mode" "$work/run-$mode"
-  for suite in agentaccess flowplan flowplan/local flowrun runprogress; do
+  for suite in agentaccess flowplan flowplan/local flowcore flowrun runprogress; do
     odin test "odin/$suite" $opts -o:"$mode" -out:"$work/$mode/$(echo "$suite" | tr / -)-tests"
   done
   # The adapter suite needs test:adapter fixtures, and workflowdescription has two
@@ -6384,21 +6447,27 @@ if grep -nwE 'sorry|admit|native_decide|unsafe|partial|^axiom' "$proof"; then ec
 odin build odin/appshell/decide/replay -vet -o:none -out:"$d/confirm-replay"
 odin build odin/appmodel/replay -vet -o:none -out:"$d/feed-replay"
 python -B tests/app_shell/check.py model "$d/confirm-replay" "$d/feed-replay" "$d/model"
+python -B tests/app_shell/harness_test.py
+python -B tests/app_shell/checks_test.py
 python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appservice:11 appmodel:9 appshell/decide:8 appshell:11 appscreens/runs:12; do
+  for row in appservice:18 appmodel:11 appshell/decide:8 appshell:19 appscreens/runs:23 cmd/noko-app:6; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    # The mutation controls, and appservice below, run the kept binary again.
+    python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
+    if [ "$package" = appservice ] || [ "$package" = cmd/noko-app ]; then
+      # A join that fails ends the process before any owner is unwound or erased.
+      fixture=$(mktemp -d "$d/$mode/stuck.XXXXXXXX")
+      python -B tests/app_shell/harness.py stuck "$package" "$fixture" "$d/$mode/$label-tests"
+    fi
   done
   odin build tests/app_shell/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen,rundecide,runtrace,timeline_screen,operations_screen -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_shell/check.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_shell/mutants.py "$d/mutants"
+python -B tests/app_shell/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 
 [tasks."verify:app-topics"]
@@ -6413,18 +6482,17 @@ root="$(pwd -P)"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/appscreens/topics --require odin/appshell --require odin/topics/store --require odin/workboard/localdb --require odin/delegate/store --forbid odin/cmd --forbid odin/runhost --forbid odin/flowrun --forbid odin/adapter --forbid odin/delegate/agent --forbid vendor/raven
 python -B "$deps" odin/cmd/noko-app --require odin/appscreens/topics --forbid odin/cmd/noko --forbid vendor/raven
+python -B tests/app_topics/cleanup_test.py
 python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
   fixture=$(mktemp -d "$d/$mode/topics.XXXXXXXX")
-  out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/appscreens/topics" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/topics-tests" 2>&1) || { echo "$out"; exit 1; }
-  echo "$out"
-  echo "$out" | grep -Eq "Finished 21 tests"
+  python -B tests/app_shell/harness.py first-run appscreens/topics 32 "$fixture" odin test "$root/odin/appscreens/topics" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/appscreens-topics-tests" -keep-executable
   odin build tests/app_topics/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,topics_screen,delegatestore -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_topics/check.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_topics/mutants.py "$d/mutants"
+python -B tests/app_topics/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 
 [tasks."verify:app-workflows"]
@@ -6446,18 +6514,16 @@ if grep -nwE 'sorry|admit|native_decide|unsafe|partial|^axiom' "$proof"; then ec
 python -B tests/app_workflows/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/flows/canvas:10 appscreens/flows:15; do
+  for row in appscreens/flows/canvas:10 appscreens/flows:33; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
   done
   odin build tests/app_workflows/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,flows_screen,flowcanvas -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_workflows/check.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_workflows/mutants.py "$d/mutants"
+python -B tests/app_workflows/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 
 [tasks."verify:app-instances"]
@@ -6482,21 +6548,21 @@ if grep -nwE 'sorry|admit|native_decide|unsafe|partial|^axiom' "$proof"; then ec
 odin build odin/appscreens/fence/replay -vet -o:none -out:"$d/ask-replay"
 python -B tests/app_instances/gate.py model "$d/ask-replay" "$d/model"
 python -B tests/app_shell/check.py source
-client=webhost.workers_client_requests,webhost.workers_client_bootstrap,webhost.workers_client_snapshot,webhost.workers_client_faults
+python -B tests/app_instances/gate.py source
+python -B tests/app_instances/webhost_client_test.py
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/fence:6: appscreens/instances:15: appscreens/settings:14: "webhost:4:$client"; do
-    package="${row%%:*}"; rest="${row#*:}"; count="${rest%%:*}"; names="${rest#*:}"; label=$(echo "$package" | tr / -)
+  for row in appscreens/fence:6 appscreens/instances:26 appscreens/settings:23; do
+    package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" ${names:+-define:ODIN_TEST_NAMES=$names} -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
   done
+  python -B tests/app_instances/webhost_client.py "$d/$mode" "$mode"
   odin build tests/app_instances/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen,screenfence,screenprofiles,instances_screen,settings_screen -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_instances/gate.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_instances/mutants.py "$d/mutants"
+python -B tests/app_instances/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 
 [tasks."verify:app-runs"]
@@ -6524,18 +6590,16 @@ python -B tests/app_runs/check.py model "$d/follow-replay" "$d/model"
 python -B tests/app_runs/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/timeline/decide:6 appscreens/timeline/trace:7 appscreens/timeline:14 appscreens/operations:9; do
+  for row in appscreens/timeline/decide:6 appscreens/timeline/trace:7 appscreens/timeline:29 appscreens/operations:17; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
   done
   odin build tests/app_runs/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen,rundecide,runtrace,timeline_screen,operations_screen -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_runs/check.py run "$d/$mode/driver" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_runs/mutants.py "$d/mutants"
+python -B tests/app_runs/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 
 [tasks."verify:otlp-traces"]
@@ -6559,14 +6623,14 @@ python -B "$deps" odin/runhost --require odin/telemetry/export --forbid odin/cmd
 opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 for mode in $check_modes; do
   mkdir "$work/$mode"
-  for row in telemetry:7 telemetry/export:4 runhost:3; do
+  for row in telemetry:7 telemetry/export:5 runhost:3; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$work/$mode/$label.XXXXXXXX")
     mkdir "$fixture/.raven"
     names=$(python -B tests/otlp_traces/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,telemetry,telemetry_export -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
   python -B tests/otlp_traces/check.py process "$work/$mode/driver" "$scratch"
@@ -6574,7 +6638,8 @@ done
 python -B tests/otlp_traces/check.py source
 python -B tests/otlp_traces/check.py process "$check_noko" "$scratch"
 python -B tests/otlp_traces/check.py noko "$check_noko" "$scratch"
-python -B tests/otlp_traces/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/otlp_traces/mutations.py "$scratch/mutations" "$root/otlp-logs.${scratch##*/}"
 '''
 
 [tasks."verify:known-faults-runtime"]
@@ -6643,9 +6708,18 @@ python -B tests/cli_package/check.py "$work/noko-release" "$fixtures" "$product"
 python -B tests/cli_package/mutations.py "$scratch/mutations"
 '''
 
+[tasks."verify:documents-host"]
+description = "Run the host tests of noko workflow convert, checkout and create from one test binary of odin/cmd/noko, with exact test counts"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko-check"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python3 -B tests/documents_host/check.py
+'''
+
 [tasks."verify:workflow-convert"]
 description = "Verify noko workflow convert: boundaries, unit tests with hand-written documents, source mutants, and real CLI processes over private folders and catalogs"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko-check"]
+depends = ["noko:raven", "verify:packages", "verify:documents-host", "build:hako-sqlite", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -6656,6 +6730,10 @@ trap 'chmod -R u+rwx "$scratch"; rm -rf "$scratch"' EXIT
 # HOME stays for the pinned tool caches. Every product child gets its own HOME.
 export TMPDIR="$scratch" TMP="$scratch" TEMP="$scratch"
 python -B tests/workflow_convert/check.py $check_noko
+RAVEN_LEAN_SRC="${RAVEN_LEAN_SRC:-$PWD}" .raven/raven lean prove odin/workflowconvert/proofs/Report.lean
+.raven/raven quint check odin/workflowconvert/publish.qnt
+quint test odin/workflowconvert/publish.qnt --match '_run$' --backend rust --seed=12345
+quint run odin/workflowconvert/publish.qnt --invariant=safe --max-samples=2000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
 '''
 
 [tasks."verify:office-read"]
@@ -6699,7 +6777,8 @@ odin build odin/instanceexecution/replay -vet -vet-packages:main,instanceexecuti
 odin build odin/instanceexecution/replay -vet -vet-packages:main,instanceexecution "$attr" $check_plain -define:IE_MUTANT=authored -out:"$d/replay-authored"
 if out=$("$d/replay-authored" "$suite/traces/patched_selection.itf.json" 2>&1); then echo "the authored mutant passed"; exit 1; fi
 echo "$out" | grep -q STATE_MISMATCH
-opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
+# The clean mutation controls run these binaries again, so they are kept.
+opts="-vet -keep-executable -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_LOG_STATE_CHANGES=true"
 service=instances.agent_definitions_are_admitted_without_dependencies,instances.key_view_carries_the_configuration
 decision=instanceexecution.execution_selection_stores_the_applied_digests
 host=main.instance_agents_parse_only_the_documented_grant,main.instance_agents_need_consent,main.instance_agents_refuse_settings_by_name,main.instance_agents_missing_executable_releases_the_run
@@ -6718,9 +6797,10 @@ for mode in $check_modes; do
   done
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,instances,instanceexecution,instancepatch -o:"$mode" -out:"$d/$mode/noko"
   mkdir "$scratch/cli-$mode"
+  unset NOKO_INSTANCE_CASES
   python -B "$suite/check.py" "$scratch/cli-$mode" "$d/$mode/noko"
 done
-python -B "$suite/mutations.py" "$scratch/mutations"
+python -B "$suite/mutations.py" "$scratch/mutations" "$d/none"
 '''
 
 [tasks."verify:state-steps"]
@@ -6745,7 +6825,7 @@ python -B "$deps" odin/runhost --require odin/stepgrant --require odin/statestep
 opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 for mode in $check_modes; do
   mkdir "$work/$mode"
-  for suite in cachepolicy statestep statestep/host flowplan flowplan/local runstate; do
+  for suite in cachepolicy statestep statestep/host testdir workflowcache flowplan flowplan/local runstate; do
     odin test "odin/$suite" $opts -o:"$mode" -out:"$work/$mode/$(echo "$suite" | tr / -)-tests"
   done
   for row in flowrun:1 runhost:6; do
@@ -6755,7 +6835,7 @@ for mode in $check_modes; do
     names=$(python -B tests/state_steps/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build tests/state_steps/consumer -vet -vet-packages:main,statestep -o:"$mode" -out:"$work/$mode/consumer"
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,statestep,statestephost -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
@@ -6772,7 +6852,8 @@ if [ -n "$check_release" ]; then
 fi
 python -B tests/state_steps/check.py process "$check_noko" "$scratch"
 python -B tests/state_steps/check.py noko "$check_noko" "$work/none/driver" "$scratch"
-python -B tests/state_steps/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/state_steps/mutations.py "$scratch/mutations" "$root/state-logs.${scratch##*/}"
 '''
 
 [tasks."verify:git-steps"]
@@ -6807,7 +6888,7 @@ for mode in $check_modes; do
     names=$(python -B tests/git_steps/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build tests/git_steps/consumer -vet -vet-packages:main,gitstep -o:"$mode" -out:"$work/$mode/consumer"
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,gitstep,gitstep_local -o:"$mode" -define:RUNHOST_DRIVER=true -define:GITSTEP_LOCAL_REMOTES=true -out:"$work/$mode/driver"
@@ -6824,7 +6905,8 @@ if [ -n "$check_release" ]; then
 fi
 python -B tests/git_steps/check.py process "$check_noko" "$scratch"
 python -B tests/git_steps/check.py noko "$check_noko" "$scratch"
-python -B tests/git_steps/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/git_steps/mutations.py "$scratch/mutations" "$root/git-logs.${scratch##*/}"
 '''
 
 [tasks."verify:plugin-steps"]
@@ -6853,14 +6935,14 @@ for mode in $check_modes; do
   for suite in pluginrun pluginexec pluginexec/local datastep flowplan flowplan/local; do
     odin test "odin/$suite" $opts -o:"$mode" -out:"$work/$mode/$(echo "$suite" | tr / -)-tests"
   done
-  for row in flowrun:1 runhost:5; do
+  for row in flowrun:1 runhost:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$work/$mode/$package.XXXXXXXX")
     mkdir "$fixture/.raven"
     names=$(python -B tests/plugin_steps/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build tests/plugin_steps/consumer -vet -vet-packages:main,pluginrun -o:"$mode" -out:"$work/$mode/consumer"
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,pluginrun -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
@@ -6878,7 +6960,8 @@ if [ -n "$check_release" ]; then
 fi
 python -B tests/plugin_steps/check.py process "$check_noko" "$scratch"
 python -B tests/plugin_steps/check.py noko "$check_noko" "$work/none/driver" "$scratch"
-python -B tests/plugin_steps/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/plugin_steps/mutations.py "$scratch/mutations" "$root/plugin-logs.${scratch##*/}"
 '''
 
 [tasks."verify:workflow-calls"]
@@ -6906,14 +6989,14 @@ for mode in $check_modes; do
   for suite in workflowcall flowplan flowplan/local runstate noderun; do
     odin test "odin/$suite" $opts -o:"$mode" -out:"$work/$mode/$(echo "$suite" | tr / -)-tests"
   done
-  for row in flowrun:2 runhost:4; do
+  for row in flowcore:2 runhost:4; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$work/$mode/$package.XXXXXXXX")
     mkdir "$fixture/.raven"
     names=$(python -B tests/workflow_calls/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,workflowcall,flowrun -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
 done
@@ -6929,7 +7012,8 @@ if [ -n "$check_release" ]; then
 fi
 python -B tests/workflow_calls/check.py process "$check_noko" "$scratch"
 python -B tests/workflow_calls/check.py noko "$check_noko" "$scratch"
-python -B tests/workflow_calls/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/workflow_calls/mutations.py "$scratch/mutations" "$root/call-logs.${scratch##*/}"
 '''
 
 [tasks."verify:step-combinations"]
@@ -6962,7 +7046,7 @@ for mode in $check_modes; do
   names=$(python -B tests/step_combinations/names.py runhost 9)
   out=$(cd "$fixture" && odin test "$here/odin/runhost" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/runhost-tests" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
-  echo "$out" | grep -Eq "Finished 9 tests?"
+  printf '%s\n' "$out" | python -B tests/command_steps/names.py finished 9
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,stepgrant,workflowcall,flowrun -o:"$mode" -define:RUNHOST_DRIVER=true -define:GITSTEP_LOCAL_REMOTES=true -out:"$work/$mode/driver"
 done
 .raven/raven lean prove odin/stepgrant/proofs/StepGrant.lean
@@ -6977,5 +7061,6 @@ if [ -n "$check_release" ]; then
   python -B tests/step_combinations/check.py process "$work/speed/driver" "$scratch"
 fi
 python -B tests/step_combinations/check.py noko "$check_noko" "$scratch"
-python -B tests/step_combinations/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/step_combinations/mutations.py "$scratch/mutations" "$root/combination-logs.${scratch##*/}"
 '''

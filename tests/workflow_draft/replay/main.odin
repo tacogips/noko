@@ -1,18 +1,23 @@
 package main
 
 // ITF replay of odin/webeditor/drafts.qnt on the public draft store.
-// Usage: replay TRACE... Each step is performed from `op`, `inSlot`, `inRev`
-// and `inGood` alone. After every step `out` and the state, live flag and
-// revision of both slots are compared. A model revision maps to the production
+// Usage: replay [omit-one] TRACE... Each step is performed from `op`, `inSlot`,
+// `inRev` and `inGood` alone. After every step, the model's init included, `out`
+// the store's age, and the state, live flag, age and revision of both slots are
+// compared. A trace
+// counts only when every row was compared; `omit-one` is the gate's control of
+// that count and leaves one comparison of the first trace out. Naming the
+// expected revision of a step and the id of an admitted draft must ask the
+// temporary allocator for nothing, or the row diverges at "temporary". A model revision maps to the production
 // revision seen when it first appeared, and two model revisions never share
 // one. The first divergence prints "MISMATCH <trace> row <n> field <name>" and
 // exits 1. Bad input exits 2.
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strconv"
-import "core:strings"
 
 import we "../../../odin/webeditor"
 
@@ -59,6 +64,13 @@ number :: proc(path: string, object: json.Object, key: string) -> int {
 	return int(parsed)
 }
 
+// The model's age of the newest draft or of a slot.
+age :: proc(path: string, object: json.Object) -> u64 {
+	value := number(path, object, "serial")
+	if value < 0 {bad(path, "serial")}
+	return u64(value)
+}
+
 status_text :: proc(s: we.Status) -> string {
 	#partial switch s {
 	case .Ok: return "ok"
@@ -69,6 +81,31 @@ status_text :: proc(s: we.Status) -> string {
 	return "other"
 }
 
+// Counts the requests made of `inner`.
+Counter :: struct {
+	inner: mem.Allocator,
+	requests: int,
+}
+
+counting_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int,
+	loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	counter := (^Counter)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed: counter.requests += 1
+	}
+	return counter.inner.procedure(counter.inner.data, mode, size, alignment, old, old_size, loc)
+}
+
+// The id of the `number`th draft of a trace: 32 decimal digits.
+draft_id :: proc(number: int) -> (id: we.Token) {
+	rest := number
+	#reverse for &digit in id {
+		digit = u8('0' + rest % 10)
+		rest /= 10
+	}
+	return id
+}
+
 // A judged result with a document that no other step uses.
 judged :: proc(path: string, good: bool, counter: ^int) -> we.Checked {
 	counter^ += 1
@@ -77,7 +114,8 @@ judged :: proc(path: string, good: bool, counter: ^int) -> we.Checked {
 	return {state = .Ready if good else .Rejected, document = transmute([]u8)document}
 }
 
-replay :: proc(path: string) {
+// Whether every row was compared. `omitted` is the one row left out, or -1.
+replay :: proc(path: string, omitted: int) -> (complete: bool) {
 	data, read_err := os.read_entire_file(path, context.allocator)
 	if read_err != nil {bad(path, "read")}
 	defer delete(data)
@@ -94,31 +132,47 @@ replay :: proc(path: string) {
 	defer we.draft_store_destroy(&store)
 	seen: [REVISIONS]we.Revision
 	known: [REVISIONS]bool
-	documents, drafts := 0, 0
+	documents, drafts, compared := 0, 0, 0
+	counter := Counter{inner = context.temp_allocator}
+	// lifetime: `counter` lives in this frame, and `counting` is only installed in
+	// the two scopes below, which end before it does.
+	counting := mem.Allocator{counting_proc, &counter}
 
 	for value, row in states {
 		state, ok := value.(json.Object)
 		if !ok {bad(path, "state")}
 		op := text(path, state, "op")
 		if (row == 0) != (op == "init") {bad(path, "op order")}
+		// What the model's init records; every later step replaces it.
+		result := "ok"
 		if row > 0 {
 			slot := number(path, state, "inSlot")
 			expected := "stale"
 			wanted := number(path, state, "inRev")
-			if wanted > 0 && known[wanted] {expected = strings.clone(string(seen[wanted][:]), context.temp_allocator)}
-			result := ""
+			{
+				context.temp_allocator = counting
+				// Borrowed: a known slot of `seen` is never written again, and the store
+				// only compares it within the call.
+				if wanted > 0 && known[wanted] {expected = string(seen[wanted][:])}
+			}
+			if counter.requests != 0 {mismatch(path, row, "temporary")}
 			switch op {
 			case "begin":
 				got, room := we.draft_room(&store)
 				result = status_text(room)
+				// Every returned slot is compared, a refusal included: the trace records -1.
+				if got != slot {mismatch(path, row, "slot")}
 				if room == .Ok {
+					if got < 0 || got >= SLOTS {mismatch(path, row, "slot")}
 					drafts += 1
 					id: we.Token
-					name := fmt.tprintf("%032d", drafts)
-					copy(id[:], name)
+					{
+						context.temp_allocator = counting
+						id = draft_id(drafts)
+					}
+					if counter.requests != 0 {mismatch(path, row, "temporary")}
 					we.draft_begin(&store, got, id, "report")
 				}
-				if got != slot && (room == .Ok || slot != -1) {mismatch(path, row, "slot")}
 			case "answer", "fail":
 				if slot < 0 || slot >= SLOTS {bad(path, "inSlot")}
 				checked := we.Checked{state = .Failed, reason = "agent_failed"}
@@ -145,8 +199,10 @@ replay :: proc(path: string) {
 			case:
 				bad(path, "op")
 			}
-			if result != text(path, state, "out") {mismatch(path, row, "out")}
 		}
+		if row == omitted {continue}
+		if result != text(path, state, "out") {mismatch(path, row, "out")}
+		if store.serial != age(path, state) {mismatch(path, row, "store_serial")}
 		list, is_list := member(path, state, "slots").(json.Array)
 		if !is_list || len(list) != SLOTS {bad(path, "slots")}
 		for entry, i in list {
@@ -155,6 +211,8 @@ replay :: proc(path: string) {
 			d := &store.drafts[i]
 			if we.draft_state_text(d.state) != text(path, model, "state") {mismatch(path, row, "state")}
 			if d.live != flag(path, model, "live") {mismatch(path, row, "live")}
+			// Before the revision, which skips an empty slot.
+			if d.serial != age(path, model) {mismatch(path, row, "serial")}
 			rev := number(path, model, "rev")
 			if rev == 0 {
 				if d.revision != {} {mismatch(path, row, "rev")}
@@ -170,14 +228,22 @@ replay :: proc(path: string) {
 			}
 			if seen[rev] != d.revision {mismatch(path, row, "rev")}
 		}
+		compared += 1
 	}
+	return compared == len(states)
 }
 
 main :: proc() {
-	if len(os.args) < 2 {
-		fmt.println("usage: replay TRACE...")
+	args := os.args[1:]
+	omit := len(args) > 0 && args[0] == "omit-one"
+	if omit {args = args[1:]}
+	if len(args) == 0 {
+		fmt.println("usage: replay [omit-one] TRACE...")
 		os.exit(2)
 	}
-	for path in os.args[1:] {replay(path)}
-	fmt.printfln("replayed %d traces", len(os.args) - 1)
+	replayed := 0
+	for path, i in args {
+		if replay(path, 0 if omit && i == 0 else -1) {replayed += 1}
+	}
+	fmt.printfln("replayed %d traces", replayed)
 }

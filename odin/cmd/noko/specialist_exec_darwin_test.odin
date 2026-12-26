@@ -19,17 +19,19 @@ QUEUED_WORKFLOW := `{"format":"noko-local-v1","id":"t","entryStepId":"only","nod
 Queue_Fake :: struct {
 	calls:   int,
 	refuse:  string, // the id that is refused
+	fail:    string, // the id whose preflight fails
 	backing: mem.Allocator,
 }
 
 @(private = "file")
-queue_preflight :: proc(ctx: rawptr, dispatch_id: string) -> (prepared: Spec_Prepared, refused, failed: string) {
+queue_preflight :: proc(ctx: rawptr, dispatch_id: string) -> (prepared: Spec_Prepared, reason: string, fatal: bool) {
 	fake := (^Queue_Fake)(ctx)
 	fake.calls += 1
-	if dispatch_id == fake.refuse {return {}, "workflow selection failed", ""}
+	if dispatch_id == fake.refuse {return {}, "workflow selection failed", false}
+	if dispatch_id == fake.fail {return {}, "state store failed", true}
 	document := transmute([]u8)QUEUED_WORKFLOW
 	plan, code := flowrun.plan_compile(document, fake.backing)
-	if code != .None {return {}, "", "compile failed"}
+	if code != .None {return {}, "compile failed", true}
 	prepared.plan = plan
 	return
 }
@@ -64,17 +66,18 @@ QUEUED_IDS := [?]string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "
 @(test)
 queued_work_storage_failures_lose_no_plan_and_run_nothing :: proc(t: ^testing.T) {
 	// No storage at all: nothing is compiled.
-	// Storage for the first block only: every compiled plan is in the list.
+	// One grant is the room for every plan: each compiled plan is in the list.
 	for granted in 0 ..= 1 {
 		budget := Queue_Budget{context.allocator, granted}
 		fake := Queue_Fake{backing = context.allocator}
 		work := make([dynamic]Spec_Work, mem.Allocator{queue_budget_proc, &budget})
 		defer release_work(&work)
-		reason, complete := spec_collect_work(QUEUED_IDS[:], &work, true, &fake, queue_preflight)
-		testing.expect_value(t, reason, "out of memory")
-		testing.expect(t, !complete, "an incomplete preflight looked complete")
-		testing.expect_value(t, len(work), 8 * granted)
+		reason, fatal := spec_collect(QUEUED_IDS[:], &work, true, &fake, queue_preflight)
+		testing.expect_value(t, reason, "out of memory" if granted == 0 else "")
+		testing.expect(t, fatal == (granted == 0), "an incomplete preflight looked complete")
+		testing.expect_value(t, len(work), len(QUEUED_IDS) * granted)
 		testing.expect_value(t, fake.calls, len(work))
+		testing.expect_value(t, budget.left, 0)
 	}
 }
 
@@ -83,18 +86,18 @@ queued_work_refusals_are_skipped_only_on_request :: proc(t: ^testing.T) {
 	fake := Queue_Fake{refuse = "b", backing = context.allocator}
 	work: [dynamic]Spec_Work
 	defer release_work(&work)
-	reason, complete := spec_collect_work(QUEUED_IDS[:], &work, true, &fake, queue_preflight)
+	reason, fatal := spec_collect(QUEUED_IDS[:], &work, true, &fake, queue_preflight)
 	testing.expect_value(t, reason, "workflow selection failed")
-	testing.expect(t, complete)
+	testing.expect(t, !fatal)
 	testing.expect_value(t, len(work), len(QUEUED_IDS) - 1)
 	testing.expect_value(t, fake.calls, len(QUEUED_IDS))
 
 	strict := Queue_Fake{refuse = "b", backing = context.allocator}
 	partial: [dynamic]Spec_Work
 	defer release_work(&partial)
-	reason, complete = spec_collect_work(QUEUED_IDS[:], &partial, false, &strict, queue_preflight)
+	reason, fatal = spec_collect(QUEUED_IDS[:], &partial, false, &strict, queue_preflight)
 	testing.expect_value(t, reason, "workflow selection failed")
-	testing.expect(t, !complete)
+	testing.expect(t, !fatal)
 	testing.expect_value(t, len(partial), 1)
 	testing.expect_value(t, strict.calls, 2)
 }
@@ -376,7 +379,7 @@ Strict_Run :: struct {
 @(private = "file")
 strict_preflight :: proc(ctx: rawptr, work: ^[dynamic]Spec_Work) -> (reason: string) {
 	run := (^Strict_Run)(ctx)
-	reason, _ = spec_collect_work(QUEUED_IDS[:], work, false, &run.fake, queue_preflight)
+	reason, _ = spec_collect(QUEUED_IDS[:], work, false, &run.fake, queue_preflight)
 	return
 }
 
@@ -398,23 +401,25 @@ strict_hosted :: proc(ctx: rawptr, work: ^[dynamic]Spec_Work) -> int {
 
 @(test)
 strict_serve_dispatches_nothing_after_an_incomplete_preflight :: proc(t: ^testing.T) {
-	// The first reservation fails, then the growth after eight plans, then nothing.
-	for granted in ([3]int{0, 1, 100}) {
-		run := Strict_Run{fake = {backing = context.allocator}, budget = {context.allocator, granted}}
+	Case :: struct {
+		granted: int,
+		fail:    string,
+		calls:   int, // preflights; the last one is the failed one
+		code:    int,
+	}
+	// The one reservation fails, then the ninth preflight after eight plans, then nothing.
+	for c in ([3]Case{{0, "", 0, 1}, {1, "i", 9, 1}, {1, "", len(QUEUED_IDS), 0}}) {
+		run := Strict_Run{fake = {backing = context.allocator, fail = c.fail}, budget = {context.allocator, c.granted}}
 		work := make([dynamic]Spec_Work, mem.Allocator{queue_budget_proc, &run.budget})
 		defer delete(work)
 		code := spec_serve_decide(true, &work, &run, strict_preflight, strict_hosted)
 		// A plan released twice or never fails the tracked run.
 		for item in work {testing.expect(t, item.prepared.plan == nil, "a plan was not released")}
-		if granted < 100 {
-			testing.expect_value(t, code, 1)
-			testing.expect_value(t, run.budget.left, 0)
-			testing.expect_value(t, run.fake.calls, 8 * granted)
-			testing.expect_value(t, run.dispatches, 0)
-		} else {
-			testing.expect_value(t, code, 0)
-			testing.expect_value(t, run.dispatches, len(QUEUED_IDS))
-		}
+		testing.expect_value(t, len(work), 8 if c.fail != "" else c.calls)
+		testing.expect_value(t, code, c.code)
+		testing.expect_value(t, run.budget.left, 0)
+		testing.expect_value(t, run.fake.calls, c.calls)
+		testing.expect_value(t, run.dispatches, len(QUEUED_IDS) if c.code == 0 else 0)
 	}
 }
 
@@ -592,7 +597,7 @@ listed_preflight :: proc(ctx: rawptr, work: ^[dynamic]Spec_Work) -> (reason: str
 	latch: Typed_Latch
 	ids, unlisted := spec_listed(&latch, nil, unchecked_ids)
 	if unlisted != "" {return unlisted}
-	reason, _ = spec_collect_work(ids[:], work, false, &run.fake, queue_preflight)
+	reason, _ = spec_collect(ids[:], work, false, &run.fake, queue_preflight)
 	return
 }
 
@@ -687,6 +692,93 @@ unsupported_growth_in_the_reply_prints_nothing :: proc(t: ^testing.T) {
 		testing.expect_value(t, record.writes, 0)
 	}
 	testing.expect(t, faults > 1, "no late growth was faulted")
+}
+
+// Counts preflights and answers the named job as refused or broken. Every other
+// job is prepared without a plan.
+@(private = "file")
+Fake_Preflight :: struct {
+	calls:           int,
+	refused, broken: string,
+}
+
+@(private = "file")
+fake_preflight :: proc(data: rawptr, id: string) -> (out: Spec_Prepared, reason: string, fatal: bool) {
+	fake := (^Fake_Preflight)(data)
+	fake.calls += 1
+	if id == fake.broken {return {}, "state store failed", true}
+	if id == fake.refused {return {}, "refused", false}
+	return {}, "", false
+}
+
+// Fails one allocation, counted from one. Zero fails none.
+@(private = "file")
+Growth :: struct {
+	backing:        mem.Allocator,
+	calls, fail_at: int,
+}
+
+@(private = "file")
+growth_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	g := (^Growth)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		g.calls += 1
+		if g.calls == g.fail_at {return nil, .Out_Of_Memory}
+	}
+	return g.backing.procedure(g.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(test)
+specialist_preflight_never_drops_a_prepared_plan :: proc(t: ^testing.T) {
+	ids: [64]string
+	for &id in ids {id = "a"}
+	// Room for the whole list is made once, before the first preflight, also
+	// behind a prefix that is already full.
+	for prefix in 0 ..= 2 {
+		for skip in ([2]bool{false, true}) {
+			for fails in ([2]bool{false, true}) {
+				growth := Growth{backing = context.allocator}
+				work := make([dynamic]Spec_Work, prefix, prefix, mem.Allocator{growth_proc, &growth})
+				defer delete(work)
+				before := growth.calls
+				if fails {growth.fail_at = before + 1}
+				fake: Fake_Preflight
+				reason, fatal := spec_collect(ids[:], &work, skip, &fake, fake_preflight)
+				testing.expect_value(t, growth.calls, before + 1)
+				testing.expect_value(t, fatal, fails)
+				testing.expect_value(t, reason, "out of memory" if fails else "")
+				testing.expect_value(t, fake.calls, 0 if fails else len(ids))
+				testing.expect_value(t, len(work), prefix if fails else prefix + len(ids))
+			}
+		}
+	}
+}
+
+@(test)
+specialist_preflight_skips_only_a_refused_job :: proc(t: ^testing.T) {
+	ids := []string{"a", "b", "c"}
+	Case :: struct {
+		fake:        Fake_Preflight,
+		skip, fatal: bool,
+		reason:      string,
+		calls, kept: int,
+	}
+	for c in ([4]Case {
+		{{refused = "b"}, true, false, "refused", 3, 2},
+		{{refused = "b"}, false, false, "refused", 2, 1},
+		{{broken = "b"}, true, true, "state store failed", 2, 1},
+		{{}, true, false, "", 3, 3},
+	}) {
+		fake := c.fake
+		work := make([dynamic]Spec_Work)
+		defer delete(work)
+		reason, fatal := spec_collect(ids, &work, c.skip, &fake, fake_preflight)
+		testing.expect_value(t, reason, c.reason)
+		testing.expect_value(t, fatal, c.fatal)
+		testing.expect_value(t, fake.calls, c.calls)
+		testing.expect_value(t, len(work), c.kept)
+	}
 }
 
 @(private = "file")

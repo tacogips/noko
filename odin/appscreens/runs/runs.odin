@@ -10,7 +10,7 @@ MAX_RUNS :: 256
 MAX_BATCH :: 32
 MUTANT :: #config(RUNS_SCREEN_MUTANT, "")
 
-@(private)
+// The registered name of the source, for the screens that read its data.
 ID :: "runs"
 
 // Plain values, compared with ==.

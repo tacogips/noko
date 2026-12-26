@@ -3,7 +3,6 @@
 package nodecataloglocal
 
 import nc ".."
-import "core:fmt"
 import "core:strings"
 import "core:sys/posix"
 
@@ -98,7 +97,9 @@ select_registry :: proc(doc: Value, wanted: string) -> (selected: Registry, err:
 		   !has_url || url.kind != .String || !github_url(url.text) {
 			return {}, .Invalid_Registry_Config
 		}
-		seen[id.text] = true
+		if _, insert_error := map_insert(&seen, id.text, true); insert_error != nil {
+			return {}, .Out_Of_Memory
+		}
 		if branch, present := member(entry, "defaultBranch"); present {
 			if branch.kind != .String || !branch_name(branch.text) {
 				return {}, .Invalid_Registry_Config
@@ -150,7 +151,10 @@ add_index :: proc(c: ^nc.Collector, registry: string, doc: Value) -> nc.Error {
 		   !has_directory || directory.kind != .String || directory.text == "" {
 			return .Invalid_Registry_Index
 		}
-		ids := make([dynamic]string)
+		ids, ids_error := make([dynamic]string)
+		if ids_error != nil {
+			return .Out_Of_Memory
+		}
 		if list, present := member(entry, "workflowIds"); present {
 			if list.kind != .Array {
 				return .Invalid_Registry_Index
@@ -159,7 +163,9 @@ add_index :: proc(c: ^nc.Collector, registry: string, doc: Value) -> nc.Error {
 				if id.kind != .String || !nc.valid_id(id.text) {
 					return .Invalid_Registry_Index
 				}
-				append(&ids, id.text)
+				if _, append_error := append(&ids, id.text); append_error != nil {
+					return .Out_Of_Memory
+				}
 			}
 		}
 		if workflow, present := member(entry, "workflow"); present && workflow.kind != .Null {
@@ -174,7 +180,9 @@ add_index :: proc(c: ^nc.Collector, registry: string, doc: Value) -> nc.Error {
 					if !nc.valid_id(inferred) {
 						return .Invalid_Registry_Index
 					}
-					append(&ids, inferred)
+					if _, append_error := append(&ids, inferred); append_error != nil {
+						return .Out_Of_Memory
+					}
 				}
 			}
 		}
@@ -203,15 +211,31 @@ load_registry :: proc(c: ^nc.Collector, wanted: string, roots: Roots, total: ^in
 	if !strings.has_prefix(roots.home, "/") {
 		return .Home_Unavailable
 	}
-	candidates := make([dynamic]string)
+	// Local path, sibling checkout, home cache, in that order.
+	candidates: [3]string
+	count := 0
 	if local := registry.local_path; local != "" {
-		append(&candidates, strings.has_prefix(local, "/") ? local : fmt.aprintf("%s/%s", roots.cwd, local))
+		if !strings.has_prefix(local, "/") {
+			joined, join_error := strings.concatenate({roots.cwd, "/", local})
+			if join_error != nil {
+				return .Out_Of_Memory
+			}
+			local = joined
+		}
+		candidates[count] = local
+		count += 1
 	}
-	append(&candidates, fmt.aprintf("%s-packages", strings.trim_right(roots.cwd, "/")))
-	append(&candidates, fmt.aprintf("%s/.noko/registries/%s", roots.home, registry.id))
-	visited := make([dynamic]posix.stat_t)
+	sibling, sibling_error := strings.concatenate({strings.trim_right(roots.cwd, "/"), "-packages"})
+	cached, cached_error := strings.concatenate({roots.home, "/.noko/registries/", registry.id})
+	if sibling_error != nil || cached_error != nil {
+		return .Out_Of_Memory
+	}
+	candidates[count], candidates[count + 1] = sibling, cached
+	count += 2
+	visited: [len(candidates)]posix.stat_t
+	seen := 0
 	sources := 0
-	candidate_loop: for path in candidates {
+	candidate_loop: for path in candidates[:count] {
 		dir, found := open_root(path, false) or_return
 		if !found {
 			continue
@@ -221,12 +245,13 @@ load_registry :: proc(c: ^nc.Collector, wanted: string, roots: Roots, total: ^in
 		if posix.fstat(dir, &identity) != .OK {
 			return .Io
 		}
-		for earlier in visited {
+		for earlier in visited[:seen] {
 			if earlier.st_dev == identity.st_dev && earlier.st_ino == identity.st_ino {
 				continue candidate_loop
 			}
 		}
-		append(&visited, identity)
+		visited[seen] = identity
+		seen += 1
 		regular, has_index := stat_name_mode(dir, INDEX_NAME) or_return
 		if has_index {
 			if !regular {

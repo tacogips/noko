@@ -310,10 +310,24 @@ limit of command steps stays 64 in `flowplan/command.odin`.
 | runner | resolve links with `realpath`; regular file; owner root or this user; an execute bit; `mode & 0o6022 == 0`; each parent directory owned by root or this user, not world-writable, group-writable only for group 0 or 80 | `runner_untrusted` |
 | free space | `statvfs` of HOME, `f_bavail * f_frsize` with overflow check, at least the minimum | `storage_low` |
 | minimum | `NOKO_CONTAINER_MIN_FREE_MIB`, 1 to 1048576, default 1024; parse with `containerops.policy_apply_env` | `storage_config` |
-| engine answers | `info --format INFO_FORMAT` exits 0 within 10 s with at most 4096 bytes | `engine_unavailable` |
+| engine answers | `info --format INFO_FORMAT` exits 0 within the probe allowance with at most 4096 bytes | `engine_unavailable` |
 | engine limits | first line equals `linux true true true true`, second line is an absolute path, nothing follows but one LF | `engine_limits` |
 | image | `image inspect --format IMAGE_FORMAT -- IMAGE` exits 0 | `image_missing` |
 | image shape | `sha256:` and 64 lower-case hexadecimal digits, `linux`, `0` | `image_unsupported` |
+
+All probes of one admission share one allowance of 10 s on a monotonic clock, from the first
+`info` through the last image, callee checks included. Each command and its greeting get no more
+than is left. Nothing is launched once it is spent or the clock is lost or goes back, an answer at
+its end is refused, and time is reported as `engine_unavailable`, never as a missing image. The
+removal and list commands keep their own limits.
+
+The command runner is handed the allowance itself (`commandrun.Limits.budget`). It asks before
+the guard is launched, after the greeting and immediately before every request write, and no wait
+for the greeting or for the answer is longer than what is left. A request cut short is closed
+without a stop frame. The request carries the deadline to the guard, which refuses to fork at or
+after it, or on a lost or reversed clock. A completed request still gets its stop, grace, shutdown
+and confirmed reap with no time left. These are decisions of the two processes: they do not bound
+how the system schedules them, the time of a fork and exec already begun, or when the probe returns.
 
 A setting of 0 clears the value in `containerops`; here it is `storage_config`, as in
 Rust. The storage limit in `config.toml` is a cleanup policy and is not read.
@@ -462,6 +476,19 @@ New file `odin/runhost/container_host_darwin.odin`.
 **Run**, in this order, all before `walk_root`: consent check; `container_endpoint`;
 `container_preflight(images = true)`; `granted = true`.
 
+A fresh root whose tree starts containers, also only in a called workflow, arms its
+stop signals before the first engine probe and disarms them once at its end. A stop
+joins the running probe, starts no other and reports `cancelled` with nothing
+published; this holds for the root's probes and for those of its callee checks. A
+refused arm probes nothing.
+
+A signal also ends the probes of a root `resume` or `continue` that began live. Once the
+probe's guard is joined, this is no refusal: no further launch check runs, the sweep
+removes the leftovers without observing the signal, and only then does a safety recovery
+commit the cancellation. It grants no repeat and dispatches nothing. A probe whose guard
+is not reaped, or a removal that is not confirmed, answers `container_unavailable` and
+writes nothing. `reconcile` probes to the end.
+
 **Preflight** has two forms. `images` says whether a container may start afterwards.
 
 | # | Step | `images = true` | `images = false` |
@@ -484,7 +511,9 @@ plan node comes from `key.ticket.step`.
 
 **Resume**: if the flag is given, `container_endpoint`, then the grant comparison. After
 `refuse_access` and before any recovery write: preflight with `images = !safety`,
-then `container_sweep`, then `granted = !safety`. `safety` is true with a pending
+then `container_sweep`, then `granted = !safety`. A signal that ended a probe of the
+preflight makes the run `safety`; after the sweep the clock and the stops are sampled
+again. `safety` is true with a pending
 cancel mark, after the deadline or a lost clock, and also for each run with a
 dispatched step that is not repeatable (`safety_only`,
 `odin/runhost/execute.odin:1599`). The sweep must therefore work with
@@ -764,7 +793,7 @@ in `stepKinds` and starts nothing; `workflow run` without a store, `node run
 container`, `rerun` and `call-step` refuse; `node list` does not list the kind as
 built in.
 
-Reuse `Home`, `view`, `cause`, `describe`, `group_gone`, `wait_file`, `crashed` from
+Reuse `Home`, `view`, `cause`, `describe`, `expect_gone`, `wait_file`, `crashed` from
 `tests/command_steps/check.py`, loaded as `tests/data_steps/check.py` does.
 
 ### 14.4 Mutation controls

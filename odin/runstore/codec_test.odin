@@ -91,6 +91,21 @@ frame_construction_is_bounded_and_chained :: proc(t: ^testing.T) {
 	want := Digest{0xae,0x7d,0x31,0xf3,0x46,0x96,0xad,0xc8,0xfe,0x48,0x0d,0x88,0x9f,0xeb,0x5d,0xd5,0x3b,0xcf,0xfc,0x7d,0x6e,0xde,0xe7,0xbf,0xc0,0x78,0x55,0x26,0x17,0xb4,0x93,0x3b}
 	verified, valid := verify_frame_envelope(frame[:], previous)
 	testing.expect(t, ok && valid && digest == verified && digest == want)
+	// The same vector from one span: the predecessor, then the digested bytes.
+	chained: [CHAINED_BYTES]u8
+	prior := previous
+	copy(chained[:32], prior[:])
+	copy(chained[32:], frame[:1056])
+	joined, one := verify_frame_wire(frame[:], previous, "NOKOREC1", 1, chained[:])
+	testing.expect(t, one && joined == want)
+	for at in ([?]int{0, 31, 32, CHAINED_BYTES-1}) {
+		bad := chained
+		bad[at] ~= 1
+		_, accepted := verify_frame_wire(frame[:], previous, "NOKOREC1", 1, bad[:])
+		testing.expectf(t, !accepted, "byte %d", at)
+	}
+	_, cut := verify_frame_wire(frame[:], previous, "NOKOREC1", 1, chained[:CHAINED_BYTES-1])
+	testing.expect(t, !cut)
 	testing.expect(t, frame[14] == 17 && frame[1055] == 42)
 	_, _, short := encode_frame_envelope(body[:1041], previous)
 	oversized: [1043]u8

@@ -28,6 +28,31 @@ Data_Slot :: struct {
 	source_n: int,
 	limit:    int,
 	out:      [fr.MAX_RESULT_BYTES]u8,
+	gathered: bool, // items, decoded and source hold what a gather collected
+}
+
+// Bytes of gather storage wiped before reuse by this thread, for the cost test.
+when ODIN_TEST {
+	@(private, thread_local)
+	data_gather_cleared: int
+}
+
+// Makes a slot ready for its next job. The caller owns it: the previous job was
+// joined. The two gather buffers are wiped only after a gather used them, also
+// one that failed part way; the output and every other field are reset always.
+// The whole slot is wiped again when the session releases it.
+@(private)
+data_slot_reset :: proc(slot: ^Data_Slot) {
+	if slot.gathered {
+		mem.zero_explicit(&slot.decoded, size_of(slot.decoded))
+		mem.zero_explicit(&slot.source, size_of(slot.source))
+		when ODIN_TEST {data_gather_cleared += len(slot.decoded) + len(slot.source)}
+		slot.items = {}
+		slot.gathered = false
+	}
+	slot.a, slot.view, slot.join, slot.group = {}, {}, false, ""
+	slot.n_items, slot.source_n, slot.limit = 0, 0, 0
+	mem.zero_explicit(&slot.out, size_of(slot.out))
 }
 
 @(private)
@@ -41,11 +66,11 @@ data_prepare :: proc(s: ^Session, slot_idx: int, ticket: fr.Ticket) -> bool {
 	slot := s.steps.datas[slot_idx]
 	if slot == nil {
 		err: mem.Allocator_Error
-		slot, err = new(Data_Slot, s.a)
+		slot, err = new(Data_Slot, s.a) // zeroed
 		if err != nil {return false}
 		s.steps.datas[slot_idx] = slot
 	}
-	mem.zero_explicit(slot, size_of(Data_Slot))
+	data_slot_reset(slot)
 	slot.a = s.a
 	slot.view = view
 	slot.limit = fr.result_limit(.Data, ticket.wave)
@@ -58,6 +83,7 @@ data_prepare :: proc(s: ^Session, slot_idx: int, ticket: fr.Ticket) -> bool {
 // result of its latest success before the join.
 @(private)
 join_source :: proc(s: ^Session, ticket: fr.Ticket, slot: ^Data_Slot) -> bool {
+	slot.gathered = true // before anything is written, so a failure is covered
 	plan := s.plan
 	source := -1
 	for i in 0 ..< plan.n_steps {

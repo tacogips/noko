@@ -16,8 +16,6 @@ import json
 import os
 from pathlib import Path
 import re
-import select
-import socket
 import subprocess
 import sys
 import tempfile
@@ -25,6 +23,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(ROOT / "tests"))
+import one_shot  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -97,62 +97,49 @@ AGENT = workflow([lit("seed", "ask"), {"id": "ag", "kind": "agent"}, {"id": "cp"
                  [local("start", "a"), local("a", "end")])
 
 
-class Host:
-    """One serve process with its announced URL."""
+class Host(one_shot.Host):
+    """One serve process with its announced URL, owned from its launch."""
 
     def __init__(self, binary, tail):
-        self.token = hashlib.sha256(os.urandom(32)).hexdigest()
-        self.proc = subprocess.Popen([str(binary), *map(str, tail)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-        self.proc.stdin.write(self.token.encode() + b"\n")
-        self.proc.stdin.close()
-        ready = select.select([self.proc.stdout], [], [], 20)[0]
-        self.line = self.proc.stdout.readline().decode() if ready else ""
-        match = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
-        self.port = int(match.group(1)) if match else None
-
-    def post(self, body, token=None):
-        body = body.encode()
-        head = [b"POST /graphql HTTP/1.1", f"Host: 127.0.0.1:{self.port}".encode(), b"Content-Type: application/json",
-                f"Content-Length: {len(body)}".encode(), f"Authorization: Bearer {token or self.token}".encode()]
-        chunks = []
-        with socket.create_connection(("127.0.0.1", self.port), timeout=60) as s:
-            try:
-                s.sendall(b"\r\n".join(head) + b"\r\n\r\n" + body)
-                while chunk := s.recv(65536):
-                    chunks.append(chunk)
-            except OSError:
-                pass
-        return b"".join(chunks)
-
-    def finish(self, timeout=60):
-        try:
-            code = self.proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            code = None
-        out = self.proc.stdout.read().decode("utf-8", "replace")
-        err = self.proc.stderr.read().decode("utf-8", "replace")
-        self.proc.stdout.close()
-        self.proc.stderr.close()
-        LEAKS.append((self.token, self.line + out + err))
-        return code, out, err
+        super().__init__([str(binary), *map(str, tail)], ENV, RUN)
 
 
 def exchange(host, body, token=None):
     """One request, then reap the host. Returns (status, body text)."""
-    if not check(host.port is not None, f"no announced URL: {host.line!r}"):
-        host.finish(5)
+    if not check(host.port is not None, f"no announced URL: {host.line!r} {host.failure}"):
+        host.close()
         return None, ""
-    reply = host.post(body, token=token)
-    code, _, _ = host.finish()
-    check(code is not None, "the one-shot host never exited")
-    head, _, text = reply.partition(b"\r\n\r\n")
-    match = re.match(rb"HTTP/1\.[01] (\d{3}) ", head)
-    text = text.decode("utf-8", "replace")
-    LEAKS.append((host.token, text))
-    return (int(match.group(1)) if match else None), text
+    answer = host.send(body, token=token, seconds=60.0)
+    # A reply counts only if it arrived and the host then ended normally.
+    code = host.finish()[0]
+    check(answer.failure is None and answer.status is not None and code == 0,
+          f"the one-shot host: status {answer.status}, exit {code}, {answer.failure}")
+    LEAKS.append((host.token, answer.output + answer.text))
+    return answer.status, answer.text
+
+
+def executed(reply, rid, question, what):
+    """The reply of one executeWorkflow. A run that completes answers its id and
+    status. With question, the pending question of a run that parked instead,
+    the reply is the RESOLVER refusal and the question is there."""
+    if question is None:
+        answered(reply, "executeWorkflow", {"sessionId": rid, "status": "completed"}, what)
+        return
+    status, text = reply
+    try:
+        body = json.loads(text)
+    except ValueError:
+        body = {}
+    errors = body.get("errors") or [{}]
+    check(status == 200 and body.get("data") is None and errors[0].get("extensions", {}).get("code") == "RESOLVER"
+          and bool(question.get("id")), f"{what}: {status} {text}")
+
+
+def rerun_child(host):
+    """The typed rerun of run 1 from its end step: the child 2 completed. Its
+    lineage is read separately, by another host."""
+    body = json.dumps({"query": f'mutation {{ rerunSession(input: {{workflowId: "{WORKFLOW}", sessionId: "1", stepId: "end"}}) {{ sessionId status }} }}'})
+    answered(exchange(host, body), "rerunSession", {"sessionId": "2", "status": "completed"}, "typed rerun")
 
 
 class Case:
@@ -177,7 +164,9 @@ class Case:
         grant = self.grant() if any(n["kind"] == "agent" for n in definition["nodes"]) else []
         host = Host(binary, ["workflow", "serve", "--execute-workflow", self.rid, "--workflow-name", NAME,
                              "--workflow-id", WORKFLOW, "--store", self.store, "--once", *grant, source])
-        exchange(host, json.dumps({"query": f'mutation {{ executeWorkflow(input: {{workflowName: "{NAME}"}}) {{ sessionId status }} }}'}))
+        reply = exchange(host, json.dumps({"query": f'mutation {{ executeWorkflow(input: {{workflowName: "{NAME}"}}) {{ sessionId status }} }}'}))
+        parks = any("question" in t["target"].get("fanoutDecl", {}) for t in definition["transitions"])
+        executed(reply, self.rid, self.question() if parks else None, f"case{CASES[0]}: execute")
         check(self.session() is not None, f"case{CASES[0]}: the typed run was not created")
 
     def grant(self, home=None):
@@ -403,7 +392,7 @@ def transitions(binary):
     host = Host(binary, ["workflow", "serve", "--rerun-session", "--workflow-id", WORKFLOW, "--once", "--allow", "rerun",
                          "--if-revision", revision, "--store", case.store, "--run-id", "2", "--from-run", "1",
                          "--from-step", "end", *case.grant()])
-    exchange(host, json.dumps({"query": f'mutation {{ rerunSession(input: {{workflowId: "{WORKFLOW}", sessionId: "1", stepId: "end"}}) {{ sessionId status }} }}'}))
+    rerun_child(host)
     check(case.session("2") is not None, "the typed rerun created the child")
     answered(exchange(case.serve("resumeSession", rid="2"), document("resumeSession", rid="2")), "resumeSession",
              payload("2", True, "completed", "completed", parent="1", root="1"), "derived lineage")
@@ -417,16 +406,25 @@ def transitions(binary):
     check(status == 200 and re.search(rf'"workflowResume":"{revision}"', text) is not None, f"legacy resume: {text}")
 
 
-for binary in sys.argv[1:]:
-    discovery(binary)
-    refusals(binary)
-    transitions(binary)
+def main():
+    # Every host is owned from its launch, also those that a failure left
+    # without a request.
+    try:
+        for binary in sys.argv[1:]:
+            discovery(binary)
+            refusals(binary)
+            transitions(binary)
+    finally:
+        one_shot.close_all()
+    for token, data in LEAKS:
+        check(token not in data, "a token leaked into a host stream or reply")
+        check(PROMPT not in data, "the question prompt leaked into a host stream or reply")
+    check(CHECKED[0] > 150, f"too few checks ran: {CHECKED[0]}")
+    if FAILURES:
+        print(f"\n{len(FAILURES)} of {CHECKED[0]} checks failed", flush=True)
+        sys.exit(1)
+    print(f"graphql-session-mutations acceptance ok: {CHECKED[0]} checks over {CASES[0]} stores")
 
-for token, data in LEAKS:
-    check(token not in data, "a token leaked into a host stream or reply")
-    check(PROMPT not in data, "the question prompt leaked into a host stream or reply")
-check(CHECKED[0] > 150, f"too few checks ran: {CHECKED[0]}")
-if FAILURES:
-    print(f"\n{len(FAILURES)} of {CHECKED[0]} checks failed", flush=True)
-    sys.exit(1)
-print(f"graphql-session-mutations acceptance ok: {CHECKED[0]} checks over {CASES[0]} stores")
+
+if __name__ == "__main__":
+    main()

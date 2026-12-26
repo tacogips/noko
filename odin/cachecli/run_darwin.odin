@@ -176,7 +176,7 @@ maintain :: proc(store: cache.Store, command: Command, streams: Streams, memory:
 // memory latches every allocation of the invocation. Nothing reaches the store
 // after one failed: a root, an option or a parsed document may be incomplete.
 @(private)
-dispatch :: proc(command: Command, streams: Streams, app_root: string, memory: ^policy.Latch) -> (string, Failure) {
+dispatch :: proc(command: Command, streams: Streams, app_root: string, memory: ^policy.Latch, reconciles: ^int) -> (string, Failure) {
 	root, explicit := command.options["cache-root"]
 	if !explicit {
 		if app_root == "" {
@@ -323,6 +323,9 @@ dispatch :: proc(command: Command, streams: Streams, app_root: string, memory: ^
 		if memory.failed {
 			return "", EXHAUSTED
 		}
+		if reconciles != nil {
+			reconciles^ += 1
+		}
 		result, err := cache.reconcile(store, id, scope, snapshot, now_ms())
 		return finish(&result, err, false)
 	case .Prune:
@@ -342,8 +345,11 @@ run :: proc(args: []string, streams: Streams, app_root: string, allocator := con
 }
 
 // run over the allocator of one invocation, which releases everything at once.
+// reconciles, nil outside tests, counts the calls of cache.reconcile, which takes
+// no sequence, so a repeated one would leave no other trace. The caller owns it
+// until the call returns.
 @(private)
-run_in :: proc(args: []string, streams: Streams, app_root: string, allocator: mem.Allocator) -> int {
+run_in :: proc(args: []string, streams: Streams, app_root: string, allocator: mem.Allocator, reconciles: ^int = nil) -> int {
 	// lifetime: the latch outlives every use of context.allocator below.
 	memory := policy.Latch{backing = allocator}
 	context.allocator = policy.latch_allocator(&memory)
@@ -364,7 +370,7 @@ run_in :: proc(args: []string, streams: Streams, app_root: string, allocator: me
 		}
 	case:
 		line: string
-		line, failure = dispatch(command, streams, app_root, &memory)
+		line, failure = dispatch(command, streams, app_root, &memory, reconciles)
 		if failure.status == 0 {
 			output = strings.concatenate({line, "\n"})
 		}

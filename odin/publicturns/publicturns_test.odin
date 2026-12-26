@@ -60,9 +60,16 @@ Side :: struct {
 	result:       pt.Result,
 	unseen:       bool,
 	keep_handle:  bool,
+	drop_miss:    bool, // unreserve misses its bound and reports it once
+	drops:        u32, // atomic
+	holder_drop:  u64,
 	// A dial may wait for the other turn to have tried the gate.
 	other:        ^Side,
 	in_dial:      u32, // atomic
+	left_dial:    u32, // atomic: the wait in the dial is over
+	meet_steps:   int, // bound of that wait in milliseconds
+	met:          bool, // the other turn tried the gate during this dial
+	blocked:      bool, // and failed to claim it
 	opens, reserves, dials, releases: u32, // atomic
 	refused_slot: u32, // atomic: reserve found the slot busy
 	writes:       int,
@@ -72,7 +79,7 @@ Side :: struct {
 	model:        [32]u8,
 	model_len:    int,
 	dest:         pt.Destination,
-	steps:        [16]u8, // o r d i R
+	steps:        [16]u8, // o r d u i R
 	step_count:   int,
 	read_at:      int,
 	// Result of the thread body.
@@ -90,7 +97,7 @@ note :: proc(s: ^Side, c: u8) {
 
 @(private = "file")
 side_new :: proc(id: u32) -> Side {
-	return Side{id = id, now = 1000, deadline = 100_000, open_status = .Ok, reserve_status = .Ok}
+	return Side{id = id, now = 1000, deadline = 100_000, open_status = .Ok, reserve_status = .Ok, meet_steps = WAIT_STEPS}
 }
 
 @(private = "file")
@@ -183,14 +190,19 @@ f_dial :: proc(user: rawptr, t: ^http.Target, l: http.Limits) -> (http.Conn, htt
 	note(s, 'd')
 	sync.atomic_store(&s.in_dial, 1)
 	if o := s.other; o != nil {
-		// Until the other turn polled the gate three times, or got past a
-		// missing gate and was refused by the busy slot.
-		for _ in 0 ..< WAIT_STEPS {
-			if sync.atomic_load(&o.polls) >= 3 || sync.atomic_load(&o.refused_slot) > 0 {
+		// Until the other turn failed to claim the gate, which its second poll
+		// proves, or got past a missing gate and was refused by the busy slot.
+		for _ in 0 ..< s.meet_steps {
+			polled := sync.atomic_load(&o.polls) >= 2
+			refused := sync.atomic_load(&o.refused_slot) > 0
+			if polled || refused {
+				s.met = true
+				s.blocked = !refused
 				break
 			}
 			time.sleep(time.Millisecond)
 		}
+		sync.atomic_store(&s.left_dial, 1)
 	}
 	if s.dial_error != .None {
 		return {}, s.dial_error, .Dial
@@ -202,6 +214,20 @@ f_dial :: proc(user: rawptr, t: ^http.Target, l: http.Limits) -> (http.Conn, htt
 @(private = "file")
 f_dialer :: proc(h: pt.Handle) -> http.Dialer {
 	return http.Dialer{user = rawptr(h), dial = f_dial}
+}
+
+// A missed drop keeps the fake slot, which release then wipes without a trace.
+@(private = "file")
+f_unreserve :: proc(h: pt.Handle) -> bool {
+	s := (^Side)(rawptr(h))
+	sync.atomic_add(&s.drops, 1)
+	note(s, 'u')
+	s.holder_drop = sync.atomic_load(&g_rig.gate.holder)
+	if s.drop_miss {
+		return false
+	}
+	_, _ = sync.atomic_compare_exchange_strong(&g_rig.slot, s.id, 0)
+	return true
 }
 
 @(private = "file")
@@ -232,7 +258,7 @@ f_supervise :: proc() -> bool {
 }
 
 @(private = "file")
-FAKE_OPS :: Ops{f_open, f_reserve, f_dialer, f_inspect, f_release, f_supervise}
+FAKE_OPS :: Ops{f_open, f_reserve, f_dialer, f_unreserve, f_inspect, f_release, f_supervise}
 
 @(private = "file")
 request :: proc() -> http.Request {
@@ -358,24 +384,39 @@ a_failed_dial_keeps_the_gate_until_release_and_supervise :: proc(t: ^testing.T) 
 }
 
 // Also the two-thread case: A holds the gate while B asks, and A's dial only
-// returns after B polled. B may reserve only after A released and supervised.
+// returns after B failed to claim it. B may reserve only after A released and
+// supervised.
 @(private = "file")
 Job :: struct {
-	g: ^Gate,
-	s: ^Side,
+	g:     ^Gate,
+	s:     ^Side,
+	after: ^u32, // atomic, nil to ask at once
 }
 
 @(private = "file")
 job_run :: proc(j: Job) {
+	if j.after != nil {
+		for _ in 0 ..< WAIT_STEPS {
+			if sync.atomic_load(j.after) != 0 {
+				break
+			}
+			time.sleep(time.Millisecond)
+		}
+	}
 	turn(j.g, j.s)
 }
 
+// Runs A, then B once A is in its dial, or with late only after A's wait there is
+// over. Every started thread is joined. False when a turn did not start or the
+// two never met, which is a failure of the setup and says nothing of the gate.
 @(private = "file")
-two_turns :: proc(t: ^testing.T, a, b: ^Side, g: ^Gate) {
+two_turns :: proc(a, b: ^Side, g: ^Gate, late := false) -> bool {
 	a.other = b
-	first := thread.create_and_start_with_poly_data(Job{g, a}, job_run)
-	if !testing.expect(t, first != nil) {
-		return
+	// lifetime: g, a and b are the caller's and both threads are joined before
+	// this returns, so a.left_dial outlives B's wait.
+	first := thread.create_and_start_with_poly_data(Job{g = g, s = a}, job_run)
+	if first == nil {
+		return false
 	}
 	for _ in 0 ..< WAIT_STEPS {
 		if sync.atomic_load(&a.in_dial) != 0 {
@@ -383,12 +424,13 @@ two_turns :: proc(t: ^testing.T, a, b: ^Side, g: ^Gate) {
 		}
 		time.sleep(time.Millisecond)
 	}
-	second := thread.create_and_start_with_poly_data(Job{g, b}, job_run)
+	// lifetime: as for first, after points into the caller's a.
+	second := thread.create_and_start_with_poly_data(Job{g = g, s = b, after = &a.left_dial if late else nil}, job_run)
 	if second != nil {
 		thread.destroy(second) // joins
 	}
 	thread.destroy(first)
-	testing.expect(t, second != nil)
+	return second != nil && a.met
 }
 
 @(test)
@@ -398,7 +440,10 @@ a_waiting_turn_reserves_only_after_a_failed_turn_released :: proc(t: ^testing.T)
 	a, b := side_new(1), side_new(2)
 	a.dial_error = .Connect
 	a.result.fault = .Connect
-	two_turns(t, &a, &b, &g)
+	if !testing.expect(t, two_turns(&a, &b, &g), "setup: the two turns never met") {
+		return
+	}
+	testing.expect(t, a.blocked, "B was not made to wait for the gate")
 	testing.expect_value(t, b.refused_slot, u32(0))
 	testing.expect_value(t, b.fail.err, http.Error.None)
 	testing.expect(t, b.reserve_order > a.release_order)
@@ -411,11 +456,27 @@ two_turns_never_share_the_trust_slot :: proc(t: ^testing.T) {
 	g: Gate
 	rig_reset(&g)
 	a, b := side_new(1), side_new(2)
-	two_turns(t, &a, &b, &g)
+	if !testing.expect(t, two_turns(&a, &b, &g), "setup: the two turns never met") {
+		return
+	}
+	testing.expect(t, a.blocked, "B was not made to wait for the gate")
 	testing.expect_value(t, a.refused_slot + b.refused_slot, u32(0))
 	testing.expect_value(t, a.fail.err, http.Error.None)
 	testing.expect_value(t, b.fail.err, http.Error.None)
 	testing.expect_value(t, a.dials + b.dials, u32(2))
+	free_gate(t, &g)
+}
+
+// The control of the setup: B asks only after A stopped waiting for it.
+@(test)
+a_late_second_turn_fails_the_setup :: proc(t: ^testing.T) {
+	g: Gate
+	rig_reset(&g)
+	a, b := side_new(1), side_new(2)
+	a.meet_steps = 20
+	testing.expect(t, !two_turns(&a, &b, &g, late = true), "turns that never met were accepted")
+	testing.expect(t, !a.blocked)
+	testing.expect_value(t, b.refused_slot, u32(0))
 	free_gate(t, &g)
 }
 
@@ -448,6 +509,50 @@ a_request_refused_before_the_dial_releases_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.dials, u32(0))
 	testing.expect_value(t, s.releases, u32(1))
 	free_gate(t, &g)
+}
+
+@(test)
+a_reservation_never_dialed_is_dropped_before_inspect :: proc(t: ^testing.T) {
+	for miss in ([?]bool{false, true}) {
+		g: Gate
+		rig_reset(&g)
+		s := side_new(1)
+		s.drop_miss = miss
+		req := request()
+		req.uri = "not a url"
+		resp, fail, end := perform_ops(FAKE_OPS, &g, .OpenAi, "m-1", control_of(&s), req, context.allocator)
+		if fail.err == .None {
+			http.response_destroy(&resp)
+		}
+		testing.expect_value(t, fail.phase, http.Phase.Validate)
+		testing.expect_value(t, string(s.steps[:s.step_count]), "oruiR")
+		testing.expect(t, s.dials == 0 && s.writes == 0 && s.drops == 1 && s.releases == 1)
+		testing.expect_value(t, end.clean, !miss)
+		testing.expect(t, !end.possible_write)
+		testing.expect_value(t, g_rig.supervises, 1 if miss else 0)
+		if miss {
+			testing.expect(t, s.holder_drop != 0)
+			testing.expect_value(t, g_rig.holder_supervise, s.holder_drop)
+		}
+		testing.expect_value(t, sync.atomic_load(&g_rig.slot), u32(0))
+		free_gate(t, &g)
+	}
+}
+
+// Once the dial was entered the reservation is its own, whatever it returned.
+@(test)
+a_dialed_reservation_is_never_dropped :: proc(t: ^testing.T) {
+	for dial_error in ([?]http.Error{.None, .Connect}) {
+		g: Gate
+		rig_reset(&g)
+		s := side_new(1)
+		s.dial_error = dial_error
+		s.result.fault = .Connect if dial_error != .None else .None
+		turn(&g, &s)
+		testing.expect_value(t, s.drops, u32(0))
+		testing.expect_value(t, s.dials, u32(1))
+		free_gate(t, &g)
+	}
 }
 
 @(private = "file")
@@ -503,8 +608,16 @@ a_stopped_turn_never_opens_a_session_behind_a_held_gate :: proc(t: ^testing.T) {
 		now:            u64,
 		want:           http.Error,
 	}
-	for row in ([]Row{{1, 0, 1000, .Cancelled}, {0, 1, 1000, .Cancelled}, {0, 0, 100_000, .Timeout}}) {
+	rows := []Row{{1, 0, 1000, .Cancelled}, {0, 1, 1000, .Cancelled}, {0, 0, 100_000, .Timeout}}
+	for row in rows {
 		g: Gate
+		rig_reset(&g)
+		f := side_new(2)
+		f.cancel, f.revoke, f.now = row.cancel, row.revoke, row.now
+		turn(&g, &f)
+		testing.expect_value(t, f.fail.err, row.want)
+		testing.expect_value(t, f.opens, u32(0))
+		testing.expect_value(t, sync.atomic_load(&g.holder), u64(0)) // a free gate stays free
 		testing.expect(t, gate_try(&g, 99))
 		rig_reset(&g)
 		s := side_new(1)
@@ -547,9 +660,138 @@ a_deadline_past_the_signed_range_is_refused_before_open :: proc(t: ^testing.T) {
 GATE_TRACE_DIR :: #config(GATE_TRACE_DIR, "")
 
 @(private = "file")
+Stop_Source :: enum u8 {Cancel, Revoke, Deadline}
+
+@(private = "file")
+STOPPED_AS := [Stop_Source]Wait{.Cancel = .Cancelled, .Revoke = .Revoked, .Deadline = .Expired}
+
+@(private = "file")
+Gate_Kind :: enum u8 {None, Stopped, Try, Release}
+
+// One state of a witness. holder is the model's gate holder. The holder that a
+// decision saw is the same one, except for no decision, which always says 0.
+@(private = "file")
+Gate_Step :: struct {
+	kind:   Gate_Kind,
+	id:     u64, // 0 for no decision
+	won:    bool,
+	holder: u64,
+}
+
+// An ITF integer 0..2: {"#bigint": "n"}.
+@(private = "file")
+gate_int :: proc(value: json.Value) -> (n: u64, ok: bool) {
+	wrapped := value.(json.Object) or_return
+	if len(wrapped) != 1 {
+		return 0, false
+	}
+	digits := wrapped["#bigint"].(json.String) or_return
+	return gate_digit(string(digits))
+}
+
+@(private = "file")
+gate_digit :: proc(text: string) -> (u64, bool) {
+	switch text {
+	case "0": return 0, true
+	case "1": return 1, true
+	case "2": return 2, true
+	}
+	return 0, false
+}
+
+// Every type and value of a state is checked before anything is replayed from
+// it: nothing is read as turn 2 or as false because it is not turn 1 or true.
+@(private = "file")
+gate_step_decode :: proc(state: json.Value) -> (step: Gate_Step, ok: bool) {
+	fields := state.(json.Object) or_return
+	obs := fields["obs"].(json.Object) or_return
+	if len(obs) != 4 {
+		return {}, false
+	}
+	kind := obs["kind"].(json.String) or_return
+	id := obs["id"].(json.String) or_return
+	out := obs["out"].(json.String) or_return
+	seen := obs["holder"].(json.String) or_return
+	s: Gate_Step
+	switch string(kind) {
+	case "none":    s.kind = .None
+	case "stopped": s.kind = .Stopped
+	case "try":     s.kind = .Try
+	case "release": s.kind = .Release
+	case:           return {}, false
+	}
+	switch string(out) {
+	case "true":  s.won = true
+	case "false": s.won = false
+	case:         return {}, false
+	}
+	s.id = gate_digit(string(id)) or_return
+	said := gate_digit(string(seen)) or_return
+	s.holder = gate_int(fields["holder"]) or_return
+	if s.kind == .None {
+		if s.id != 0 || s.won || said != 0 {
+			return {}, false
+		}
+	} else if s.id == 0 || said != s.holder || (s.kind == .Stopped && s.won) {
+		return {}, false
+	}
+	return s, true
+}
+
+// The production gate holds exactly whom the model says, also with no decision.
+@(private = "file")
+gate_agrees :: proc(g: ^Gate, step: Gate_Step) -> bool {
+	return sync.atomic_load(&g.holder) == step.holder
+}
+
+@(test)
+the_witness_decoder_refuses_what_it_does_not_know :: proc(t: ^testing.T) {
+	Row :: struct {
+		name, text: string,
+		ok:         bool,
+	}
+	rows := []Row {
+		{"a try", `{"holder":{"#bigint":"1"},"obs":{"kind":"try","id":"1","out":"true","holder":"1"}}`, true},
+		{"a none behind a held gate", `{"holder":{"#bigint":"2"},"obs":{"kind":"none","id":"0","out":"false","holder":"0"}}`, true},
+		{"a stop", `{"holder":{"#bigint":"0"},"obs":{"kind":"stopped","id":"2","out":"false","holder":"0"}}`, true},
+		{"id 9", `{"holder":{"#bigint":"1"},"obs":{"kind":"try","id":"9","out":"true","holder":"1"}}`, false},
+		{"invalid Boolean text", `{"holder":{"#bigint":"1"},"obs":{"kind":"try","id":"1","out":"yes","holder":"1"}}`, false},
+		{"a Boolean, not its text", `{"holder":{"#bigint":"1"},"obs":{"kind":"try","id":"1","out":true,"holder":"1"}}`, false},
+		{"no id", `{"holder":{"#bigint":"1"},"obs":{"kind":"try","out":"true","holder":"1"}}`, false},
+		{"no holder of the model", `{"obs":{"kind":"try","id":"1","out":"true","holder":"1"}}`, false},
+		{"no obs", `{"holder":{"#bigint":"1"}}`, false},
+		{"an unknown kind", `{"holder":{"#bigint":"1"},"obs":{"kind":"take","id":"1","out":"true","holder":"1"}}`, false},
+		{"a none with an id", `{"holder":{"#bigint":"1"},"obs":{"kind":"none","id":"1","out":"false","holder":"0"}}`, false},
+		{"a none that says who holds", `{"holder":{"#bigint":"1"},"obs":{"kind":"none","id":"0","out":"false","holder":"1"}}`, false},
+		{"a none that won", `{"holder":{"#bigint":"0"},"obs":{"kind":"none","id":"0","out":"true","holder":"0"}}`, false},
+		{"a decision without a turn", `{"holder":{"#bigint":"0"},"obs":{"kind":"try","id":"0","out":"false","holder":"0"}}`, false},
+		{"a stop that won", `{"holder":{"#bigint":"0"},"obs":{"kind":"stopped","id":"1","out":"true","holder":"0"}}`, false},
+		{"a holder mismatch", `{"holder":{"#bigint":"2"},"obs":{"kind":"try","id":"1","out":"false","holder":"1"}}`, false},
+		{"a model holder of 9", `{"holder":{"#bigint":"9"},"obs":{"kind":"none","id":"0","out":"false","holder":"0"}}`, false},
+		{"a plain model holder", `{"holder":1,"obs":{"kind":"none","id":"0","out":"false","holder":"0"}}`, false},
+	}
+	for row in rows {
+		value, err := json.parse_string(row.text)
+		defer json.destroy_value(value)
+		if !testing.expect(t, err == .None, row.name) {continue}
+		step, ok := gate_step_decode(value)
+		testing.expectf(t, ok == row.ok, "%s: accepted %v", row.name, ok)
+		if !row.ok {
+			testing.expectf(t, step == {}, "%s: a refused state left %v", row.name, step)
+		}
+	}
+	g: Gate
+	testing.expect(t, gate_agrees(&g, {holder = 0}))
+	testing.expect(t, !gate_agrees(&g, {holder = 1}))
+	testing.expect(t, gate_try(&g, 2))
+	testing.expect(t, gate_agrees(&g, {kind = .None, holder = 2}))
+	testing.expect(t, !gate_agrees(&g, {holder = 0}))
+}
+
+@(private = "file")
 replay_witnesses :: proc(t: ^testing.T) {
-	tries, refused, foreign_release, released: int
-	for name in ([?]string{"both_run", "stop_wait_run", "dial_fail_run", "retained_run", "late_release_run"}) {
+	tries, refused, foreign_release, released, stopped_free, stopped_held: int
+	for name in ([?]string{"both_run", "stop_wait_run", "stop_free_run", "dial_fail_run", "retained_run", "late_release_run", "unreserve_miss_run"}) {
 		path := strings.concatenate({GATE_TRACE_DIR, "/", name, ".itf.json"}, context.temp_allocator)
 		data, read_err := os.read_entire_file(path, context.allocator)
 		defer delete(data)
@@ -561,34 +803,48 @@ replay_witnesses :: proc(t: ^testing.T) {
 		testing.expect(t, len(states) > 1, path)
 		g: Gate
 		for state, i in states {
-			obs := state.(json.Object)["obs"].(json.Object)
-			kind := string(obs["kind"].(json.String))
-			if kind == "none" {
-				continue
-			}
-			id := u64(1) if string(obs["id"].(json.String)) == "1" else u64(2)
-			want := string(obs["out"].(json.String)) == "true"
+			step, known := gate_step_decode(state)
+			if !testing.expectf(t, known, "%s step %d: an unknown state", name, i) {break}
 			got: bool
-			switch kind {
-			case "try":
-				got = gate_try(&g, id)
+			switch step.kind {
+			case .None:
+				got = step.won
+			case .Stopped:
+				// The real wait and the real turn, once per stop source.
+				before := sync.atomic_load(&g.holder)
+				stopped_free += int(before == 0)
+				stopped_held += int(before != 0)
+				for source in Stop_Source {
+					s := side_new(u32(step.id))
+					switch source {
+					case .Cancel:   s.cancel = 1
+					case .Revoke:   s.revoke = 1
+					case .Deadline: s.now = s.deadline
+					}
+					rig_reset(&g)
+					waited, w := gate_wait(&g, control_of(&s))
+					testing.expectf(t, waited == 0 && w == STOPPED_AS[source], "%s step %d %v: %d %v", name, i, source, waited, w)
+					turn(&g, &s)
+					testing.expectf(t, s.opens == 0, "%s step %d %v: a stopped turn opened", name, i, source)
+				}
+				got = false
+			case .Try:
+				got = gate_try(&g, step.id)
 				tries += 1
-				refused += int(!want)
-			case "release":
-				got = gate_release(&g, id)
-				released += int(want)
-				foreign_release += int(!want)
-			case:
-				testing.expect(t, false, kind)
+				refused += int(!step.won)
+			case .Release:
+				got = gate_release(&g, step.id)
+				released += int(step.won)
+				foreign_release += int(!step.won)
 			}
 			where_ := fmt.tprintf("%s step %d", name, i)
-			testing.expectf(t, got == want, "%s: %s %d gave %v", where_, kind, id, got)
-			holder := string(obs["holder"].(json.String))
-			testing.expectf(t, fmt.tprint(sync.atomic_load(&g.holder)) == holder, "%s: holder %d want %s", where_, g.holder, holder)
+			testing.expectf(t, got == step.won, "%s: %v %d gave %v", where_, step.kind, step.id, got)
+			testing.expectf(t, gate_agrees(&g, step), "%s: holder %d want %d", where_, sync.atomic_load(&g.holder), step.holder)
 		}
 	}
 	// The witnesses must have exercised every outcome.
 	testing.expect(t, tries > 0 && refused > 0 && released > 0 && foreign_release > 0)
+	testing.expect(t, stopped_free > 0 && stopped_held > 0)
 }
 
 when GATE_TRACE_DIR != "" {

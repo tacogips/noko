@@ -12,6 +12,7 @@ import "core:net"
 import "core:sys/posix"
 import "core:testing"
 import "core:time"
+import es "../eventstore"
 
 HOST_STORE :: "/nonexistent-hook-store"
 // The longest a test client waits for a server that has already returned.
@@ -292,6 +293,116 @@ fetched_records_are_dropped_without_a_write :: proc(t: ^testing.T) {
 	testing.expect_value(t, status, 204)
 	testing.expect(t, ex.dropped && ex.success && !ex.committed && !ex.has_relay)
 	free_all(context.temp_allocator)
+}
+
+foreign import hook_test_libc "system:c"
+
+@(default_calling_convention = "c")
+foreign hook_test_libc {
+	@(link_name = "flock")
+	host_flock :: proc(fd: i32, op: i32) -> i32 ---
+}
+
+// Darwin confstr name of the canonical per-user temporary directory, whose
+// ancestors satisfy the store's custody rules.
+HOST_USER_TEMP :: 65537
+HOST_LOCK_EX :: 2
+HOST_LOCK_NB :: 4
+
+@(private = "file")
+host_refusals: int
+
+// Stops the host from inside its own wait for the store lock.
+@(private = "file")
+host_stop_on_refusal :: proc() {
+	host_refusals += 1
+	stop_request()
+}
+
+// Removes one fixture leaf. A leaf that was never made is fine.
+@(private = "file")
+host_remove :: proc(t: ^testing.T, path: cstring, directory: bool) {
+	gone := (posix.rmdir(path) if directory else posix.unlink(path)) == .OK
+	testing.expectf(t, gone || posix.errno() == .ENOENT, "cannot remove %s", path)
+}
+
+// A held store lock spends the exchange deadline. The peer gets 408, nothing is
+// taken in late and the same signed request is admitted once afterwards.
+@(test)
+a_store_held_past_the_deadline_refuses_and_a_retry_admits_once :: proc(t: ^testing.T) {
+	// Registered first, so it runs last: the paths below live in this allocator
+	// until the cleanup has used them.
+	defer free_all(context.temp_allocator)
+	base, resolved: [1024]u8
+	length := posix.confstr(posix.CS(HOST_USER_TEMP), raw_data(base[:]), len(base))
+	if !testing.expect(t, length > 1 && length <= len(base)) { return }
+	real := posix.realpath(cstring(raw_data(base[:])), raw_data(resolved[:]))
+	if !testing.expect(t, real != nil) { return }
+	template := fmt.ctprintf("%s/hook-host.XXXXXXXX", real)
+	made := posix.mkdtemp(([^]u8)(rawptr(template)))
+	if !testing.expect(t, made != nil) { return }
+	root := string(template)
+	defer {
+		for leaf in ([]string{"lock", "events.db", "events.db-journal"}) {
+			host_remove(t, fmt.ctprintf("%s/%s", root, leaf), false)
+		}
+		for leaf in ([]string{"inbox", "sink"}) {
+			host_remove(t, fmt.ctprintf("%s/%s", root, leaf), true)
+		}
+		testing.expectf(t, posix.rmdir(template) == .OK, "cannot remove %s", template)
+	}
+	if !testing.expect_value(t, es.store_init(root, "inst"), es.Error.None) { return }
+
+	reg := make_reg(t, PROFILE_TIMESTAMP_BODY)
+	defer registration_wipe(&reg)
+	key := test_key()
+	body := envelope(`"t":1,"payload":{}`)
+	conf := host_cfg()
+	conf.store = root
+	exchange :: proc(t: ^testing.T, reg: ^Registration, conf: Serve_Config, body: string, key: []u8) -> (Exchange, int, int) {
+		l := host_listen(t)
+		defer listener_close(&l)
+		stamp := fmt.tprintf("%d", host_now())
+		client := host_connect(t, &l)
+		defer net.close(client)
+		host_send(t, client, host_request(&l, "/hooks/v1", body, stamp, sign(key, "", stamp, body, false)))
+		ex := serve_once(&l, reg, conf)
+		status, bytes := host_status(t, client)
+		return ex, status, bytes
+	}
+
+	lock := posix.open(fmt.ctprintf("%s/lock", root), {.RDWR})
+	if !testing.expect(t, lock >= 0) { return }
+	defer if lock >= 0 { _ = posix.close(lock) }
+	if !testing.expect(t, host_flock(i32(lock), HOST_LOCK_EX | HOST_LOCK_NB) == 0) { return }
+
+	// A stop while the store is held: no reply at all and nothing taken in.
+	stop_clear()
+	host_refusals = 0
+	es.test_lock_refused = host_stop_on_refusal
+	conf.deadline_ms = 5000
+	stopped, silent, sent := exchange(t, &reg, conf, body, key[:])
+	es.test_lock_refused = nil
+	stop_clear()
+	testing.expect_value(t, host_refusals, 1)
+	testing.expect(t, stopped.cancelled && !stopped.replied && !stopped.committed && !stopped.success)
+	testing.expect(t, silent == 0 && sent == 0)
+
+	conf.deadline_ms = 200
+	refused, status, _ := exchange(t, &reg, conf, body, key[:])
+	_ = posix.close(lock)
+	lock = -1
+	testing.expect_value(t, status, 408)
+	testing.expect(t, refused.expired && refused.replied && !refused.committed && !refused.success)
+	// Neither the stopped exchange nor the late one took anything in.
+	before, berr := es.hook_inspect(root, "inst")
+	testing.expect(t, berr == .None && before.intake == 0)
+
+	conf.deadline_ms = 5000
+	admitted, _, _ := exchange(t, &reg, conf, body, key[:])
+	testing.expect(t, admitted.committed && admitted.success && !admitted.expired)
+	after, aerr := es.hook_inspect(root, "inst")
+	testing.expect(t, aerr == .None && after.intake == 1)
 }
 
 @(test)

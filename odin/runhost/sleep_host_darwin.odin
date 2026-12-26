@@ -37,13 +37,23 @@ sleep_prepare :: proc(s: ^Session, slot_idx: int, step: u32) -> bool {
 }
 
 // Runs on the job's worker thread. The stop is tested before the clock, so a
-// cancel wins even when the time is already over.
+// cancel wins even when the time is already over or the clock is lost.
+// No usable clock. A stop that arrived with the loss still wins.
+@(private = "file")
+sleep_lost :: proc(job: ^fr.Job) {
+	if fr.job_cancelled(job) {
+		fr.job_command_stopped(job)
+		return
+	}
+	fr.job_command_lost(job, true)
+}
+
 @(private)
 sleep_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	slot := (^Sleep_Slot)(ctx)
 	start, known := fr.job_now_ms(job)
 	if !known || start > max(u64) - u64(slot.duration_ms) {
-		fr.job_command_lost(job, true)
+		sleep_lost(job)
 		return
 	}
 	due := start + u64(slot.duration_ms)
@@ -54,7 +64,7 @@ sleep_work :: proc(ctx: rawptr, job: ^fr.Job) {
 		}
 		now, ok := fr.job_now_ms(job)
 		if !ok {
-			fr.job_command_lost(job, true)
+			sleep_lost(job)
 			return
 		}
 		if now >= due {break}

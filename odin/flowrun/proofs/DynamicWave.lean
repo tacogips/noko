@@ -1,5 +1,5 @@
 /-!
-The dynamic wave of `odin/flowrun/dynamic_sched.odin`
+The dynamic wave of `odin/flowcore/dynamic_sched.odin`
 (docs/migration/noko-dynamic-fanout.md section 13).
 
 `issue` is `dynamic_issue`, `settle` is `dynamic_settled`. The theorems cover

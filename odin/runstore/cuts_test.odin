@@ -2,7 +2,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:sys/posix"
 import "core:testing"
 
@@ -57,9 +57,9 @@ append_rename_failure_is_unknown_then_resolves_not_selected :: proc(t: ^testing.
  defer posix.unlinkat(root, "0000000000000007/journal", {})
  defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
  defer posix.close(root)
- plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  binding := Binding{plan = plan, identity = h.identity}
  a, b := new(rs.Workspace), new(rs.Workspace)
@@ -71,7 +71,8 @@ append_rename_failure_is_unknown_then_resolves_not_selected :: proc(t: ^testing.
  if !testing.expect(t, d.status == .Prepared) {return}
  // Injected selection failure at the rename/barrier boundary: the outcome
  // is indeterminate, the owner is poisoned, and nothing is acked.
- failed, _ := append_internal(&owner, token, stamp, a, binding, {now_ms = 1}, cmd, d.record, nil, nil, b, false, nil, nil, fault_select)
+ failed, unpublished := append_internal(&owner, token, stamp, a, binding, {now_ms = 1}, cmd, d.record, nil, nil, b, false, nil, nil, fault_select)
+ testing.expect(t, unpublished == (Stamp{}))
  testing.expect(t, failed.status.reason == .Unknown_Commit && failed.revision == 2 && owner.poisoned)
  testing.expect(t, owner.workspace == nil)
  testing.expect(t, close(&owner, token).reason == .None)
@@ -102,9 +103,9 @@ dispatch_takeover_recover_is_ambiguous_and_frozen :: proc(t: ^testing.T) {
  defer posix.unlinkat(root, "0000000000000007/journal", {})
  defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
  defer posix.close(root)
- plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  binding := Binding{plan = plan, identity = h.identity}
  a, b := new(rs.Workspace), new(rs.Workspace)
@@ -155,9 +156,9 @@ deadline_equality_times_out_and_clock_regression_rejected :: proc(t: ^testing.T)
  defer posix.unlinkat(root, "0000000000000007/journal", {})
  defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
  defer posix.close(root)
- plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 10}
  binding := Binding{plan = plan, identity = h.identity}
  a, b := new(rs.Workspace), new(rs.Workspace)
@@ -201,9 +202,9 @@ copied_owner_handle_is_rejected_without_harming_live_owner :: proc(t: ^testing.T
  defer posix.unlinkat(root, "0000000000000007/journal", {})
  defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
  defer posix.close(root)
- plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  binding := Binding{plan = plan, identity = h.identity}
  a, b := new(rs.Workspace), new(rs.Workspace)
@@ -216,6 +217,14 @@ copied_owner_handle_is_rejected_without_harming_live_owner :: proc(t: ^testing.T
  if !testing.expect(t, d.status == .Prepared) {return}
  denied, _ := append(&copied, token, stamp, a, binding, {now_ms = 1}, cmd, d.record, nil, nil, b)
  testing.expect(t, denied.status.reason == .Ownership_Lost && !owner.poisoned)
+ // A stale stamp and a scratch that aliases the live head publish nothing,
+ // and the live head is not wiped.
+ stale := stamp
+ stale.cursor += 1
+ refused, unpublished := append(&owner, token, stale, a, binding, {now_ms = 1}, cmd, d.record, nil, nil, b)
+ testing.expect(t, refused.status.reason == .Stale && unpublished == (Stamp{}))
+ aliased, none := append(&owner, token, stamp, a, binding, {now_ms = 1}, cmd, d.record, nil, nil, a)
+ testing.expect(t, aliased.status.reason != .None && none == (Stamp{}) && a.revision == 1 && !owner.poisoned)
  saved, next := append(&owner, token, stamp, a, binding, {now_ms = 1}, cmd, d.record, nil, nil, b)
  testing.expect(t, saved.status.reason == .None && next.revision == 2)
 }
@@ -231,9 +240,9 @@ failed_appends_do_not_leak_descriptors :: proc(t: ^testing.T) {
  defer posix.unlinkat(root, "0000000000000007/journal", {})
  defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
  defer posix.close(root)
- plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  binding := Binding{plan = plan, identity = h.identity}
  a, b := new(rs.Workspace), new(rs.Workspace)
@@ -286,12 +295,12 @@ multi_run_isolation_with_corrupt_neighbor_and_abandoned_reservation :: proc(t: ^
  defer close(&owner, token)
  defer posix.unlinkat(root, "owner.lock", {})
  defer posix.close(root)
- plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  a, b := new(rs.Workspace), new(rs.Workspace)
  defer free(a); defer free(b)
- make_run :: proc(t: ^testing.T, owner: ^Owner, token: u64, plan: ^fr.Plan, id: u64, a, b: ^rs.Workspace) -> bool {
+ make_run :: proc(t: ^testing.T, owner: ^Owner, token: u64, plan: ^fc.Plan, id: u64, a, b: ^rs.Workspace) -> bool {
   h := rs.Header{identity = {run_id = id, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
   created, stamp := create(owner, token, h, {plan = plan, identity = h.identity}, a)
   return created.status.reason == .None && stamp.revision == 1
@@ -410,9 +419,9 @@ selection_barrier_failure_after_rename_resolves_selected :: proc(t: ^testing.T) 
 	defer posix.unlinkat(root, "0000000000000007/journal", {})
 	defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
 	defer posix.close(root)
-	plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
 	binding := Binding{plan = plan, identity = h.identity}
 	a, b := new(rs.Workspace), new(rs.Workspace)
@@ -422,7 +431,8 @@ selection_barrier_failure_after_rename_resolves_selected :: proc(t: ^testing.T) 
 	cmd := rs.Command{event = {op = .Reserve}}
 	d := rs.prepare(a, plan, h.identity, 1, {now_ms = 1}, cmd, b)
 	if !testing.expect(t, d.status == .Prepared) {return}
-	failed, _ := append_internal(&owner, token, stamp, a, binding, {now_ms = 1}, cmd, d.record, nil, nil, b, false, nil, nil, fault_select_after_rename)
+	failed, unpublished := append_internal(&owner, token, stamp, a, binding, {now_ms = 1}, cmd, d.record, nil, nil, b, false, nil, nil, fault_select_after_rename)
+	testing.expect(t, unpublished == (Stamp{}))
 	testing.expect(t, failed.status.reason == .Unknown_Commit && failed.revision == 2 && owner.poisoned && owner.workspace == nil)
 	testing.expect(t, close(&owner, token).reason == .None)
 	owner = {}
@@ -454,9 +464,9 @@ clock_regression_prepare_commits_timeout_and_replays :: proc(t: ^testing.T) {
 	defer posix.unlinkat(root, "0000000000000007/journal", {})
 	defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
 	defer posix.close(root)
-	plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 1000000}
 	binding := Binding{plan = plan, identity = h.identity}
 	a, b := new(rs.Workspace), new(rs.Workspace)
@@ -499,9 +509,9 @@ create_sync_failure_leaves_reservation_unresolved :: proc(t: ^testing.T) {
 	defer posix.unlinkat(root, "owner.lock", {})
 	defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
 	defer posix.close(root)
-	plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
 	binding := Binding{plan = plan, identity = h.identity}
 	a, b := new(rs.Workspace), new(rs.Workspace)
@@ -529,9 +539,9 @@ create_selection_failure_before_rename_resolves_initial_incomplete :: proc(t: ^t
 	defer posix.unlinkat(root, "0000000000000007/pending", {})
 	defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
 	defer posix.close(root)
-	plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
 	binding := Binding{plan = plan, identity = h.identity}
 	a, b := new(rs.Workspace), new(rs.Workspace)
@@ -564,9 +574,9 @@ create_selection_failure_after_rename_resolves_initial_selected :: proc(t: ^test
 	defer posix.unlinkat(root, "0000000000000007/journal", {})
 	defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
 	defer posix.close(root)
-	plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
 	binding := Binding{plan = plan, identity = h.identity}
 	a, b := new(rs.Workspace), new(rs.Workspace)

@@ -28,9 +28,15 @@ Basic :: struct {
 	att_params:    string,
 	annot:         string,
 	trailer_extra: string,
+	// Object 6, when there is no attachment: a body, or a stream dictionary.
+	info_body:     string,
+	info_stream:   bool,
 	drift:         int,
 	gen_fix:       int,
 	len_delta:     int,
+	catalog_extra: string,
+	content_data:  string, // "q Q" when empty
+	page_contents: string, // object 3's /Contents, "5 0 R" when empty
 }
 
 basic_default :: proc() -> Basic {
@@ -82,7 +88,7 @@ build_basic :: proc(o: Basic) -> Fx {
 	if o.with_att {
 		names = fmt.tprintf(" /Names << /EmbeddedFiles << /Names [(key.txt) 6 0 R] >> >>")
 	}
-	fx_obj(&fx, 1, fmt.tprintf("<< /Type /Catalog /Pages 2 0 R%s >>", names))
+	fx_obj(&fx, 1, fmt.tprintf("<< /Type /Catalog /Pages 2 0 R%s %s >>", names, o.catalog_extra))
 	kids := "[2 0 R]" if o.kids_self else "[3 0 R]"
 	fx_obj(&fx, 2, fmt.tprintf("<< /Type /Pages /Kids %s /Count %d >>", kids, o.count))
 	res := ""
@@ -93,12 +99,14 @@ build_basic :: proc(o: Basic) -> Fx {
 	if len(o.annot) > 0 {
 		annots = " /Annots [8 0 R]"
 	}
-	fx_obj(&fx, 3, fmt.tprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 5 0 R%s%s >>", res, annots))
+	contents := o.page_contents if o.page_contents != "" else "5 0 R"
+	fx_obj(&fx, 3, fmt.tprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents %s%s%s >>", contents, res, annots))
 	if o.with_image {
 		img := fmt.tprintf("/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceGray%s", o.image_extra)
 		fx_stream(&fx, 4, img, transmute([]u8)o.image_data)
 	}
-	fx_stream(&fx, 5, o.content_extra, transmute([]u8)string("q Q"), o.len_delta)
+	content := o.content_data if o.content_data != "" else "q Q"
+	fx_stream(&fx, 5, o.content_extra, transmute([]u8)content, o.len_delta)
 	if o.with_att {
 		fx_obj(&fx, 6, fmt.tprintf("<< /Type /Filespec /F %s /EF << /F 7 0 R >> >>", o.att_name))
 		hello := transmute([]u8)string("hello")
@@ -107,6 +115,13 @@ build_basic :: proc(o: Basic) -> Fx {
 			fx_stream(&fx, 7, fmt.tprintf("%s /Filter /FlateDecode", dict), HELLO_ZLIB[:])
 		} else {
 			fx_stream(&fx, 7, dict, hello)
+		}
+	}
+	if o.info_body != "" && !o.with_att {
+		if o.info_stream {
+			fx_stream(&fx, 6, o.info_body, transmute([]u8)string("x"))
+		} else {
+			fx_obj(&fx, 6, o.info_body)
 		}
 	}
 	if len(o.annot) > 0 {

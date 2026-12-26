@@ -14,6 +14,8 @@ import subprocess
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import native_tests  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "tests/task_attempts/Attempt.qnt"
@@ -90,13 +92,12 @@ def main():
     weak.write_text(text.replace(guard, guard.replace("f.now < f.expiry", "f.now ≤ f.expiry")))
     run("lean-weakened", [".raven/raven", "lean", "prove", weak], expect_fail=True)
 
+    binaries = native_tests.Binaries(work, run)
     for mode in check_modes.select(("none", "speed")):
         for package, names in UNIT.items():
-            label = f"unit-{package.replace('/', '-')}-{mode}"
-            out = run(label, ["odin", "test", package, "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                              "-define:ODIN_TEST_THREADS=1", f"-define:ODIN_TEST_NAMES={','.join(names)}",
-                              f"-out:{work / label}"])
-            need(re.search(rf"Finished {len(names)} tests?\b", out), f"{label} did not run {len(names)} tests")
+            binaries.select(f"unit-{package.replace('/', '-')}-{mode}", package,
+                            ["-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                             "-define:ODIN_TEST_THREADS=1"], names)
 
     # An outside consumer compiles against the public procedure. The same
     # program fails when it names a private one or passes another ID type.

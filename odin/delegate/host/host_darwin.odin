@@ -355,9 +355,21 @@ active :: proc(s: delegate.State) -> bool {
 	return s == .Starting || s == .Running
 }
 
+// Whether the drone still runs: an active stored row whose run lock is held. It
+// reads only and settles nothing, so false proves nothing.
+running :: proc(h: ^Host, id: string) -> bool {
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	if !h.ready {return false}
+	r, status := dstore.get(&h.store, id)
+	if status != .Ok || !active(r.state) {return false}
+	buffer: [64]u8
+	name, named := dstore.run_lock_name(&buffer, id)
+	return named && dstore.lock_probe(h.fd, name) == .Held
+}
+
 // An active row whose owner no longer holds its lock is settled as lost first.
-// "Cannot tell" reports a live drone or a failure, never an ended one. A
-// missing row is .Ok with found false.
+// A held lock is a live drone. "Cannot tell" is a failure with an empty view,
+// never a live or an ended drone. A missing row is .Ok with found false.
 inspect :: proc(h: ^Host, id: string, out: ^View) -> dstore.Status {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	out^ = {}
@@ -369,9 +381,15 @@ inspect :: proc(h: ^Host, id: string, out: ^View) -> dstore.Status {
 	if active(r.state) {
 		buffer: [64]u8
 		name, named := dstore.run_lock_name(&buffer, id)
+		if !named {return .Io}
 		lock: dstore.Lock
-		if named && dstore.lock_probe(h.fd, name) == .Free && dstore.lock_acquire(&lock, h.fd, name, false) == .Free {
-			defer dstore.lock_release(&lock)
+		owner := dstore.lock_probe(h.fd, name)
+		if owner == .Free {owner = dstore.lock_acquire(&lock, h.fd, name, false)}
+		defer dstore.lock_release(&lock)
+		switch owner {
+		case .Held:
+		case .Failed: return .Io
+		case .Free:
 			r, status = dstore.get(s, id)
 			if status != .Ok {return status}
 			if active(r.state) {
@@ -386,6 +404,9 @@ inspect :: proc(h: ^Host, id: string, out: ^View) -> dstore.Status {
 	if built.reason, err = strings.clone(r.reason, h.a); err != nil {return .Io}
 	if r.state == .Completed || r.state == .Truncated {
 		text, got := dstore.answer(s, id)
+		// The kept bytes must be all the row holds. answer_total also counts what
+		// was cut off before it was stored.
+		if got == .Ok && i64(len(text)) != r.answer_bytes {got = .Io}
 		if got != .Ok {
 			delete(built.reason, h.a)
 			return got

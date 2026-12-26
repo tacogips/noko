@@ -145,7 +145,7 @@ render_omitted :: proc(dst: []u8, op: Op) -> int {
 	return join_into(dst, parts[:])
 }
 
-@(private)
+// The one rule of an allowance name, for the argv form and for typed callers.
 allow_name_valid :: proc(kind: Allow_Kind, name: string) -> bool {
 	if len(name) < 1 || len(name) > MAX_ALLOW_NAME || !utf8.valid_string(name) {return false}
 	for i in 0 ..< len(name) {

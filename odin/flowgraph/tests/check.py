@@ -44,7 +44,7 @@ HELP_HEAD = "usage: noko workflow ACTION [ARGUMENTS]\n"
 # Authored here: every action of the command.
 ACTIONS = ["list", "show", "register", "import", "export", "update", "delete", "activate", "deactivate",
            "checkout", "create", "consolidate", "self-improve", "catalog", "versions", "version", "restore",
-           "definition", "inspect", "usage", "validate", "manifest", "package", "run", "review-run",
+           "definition", "inspect", "usage", "validate", "convert", "manifest", "package", "run", "review-run",
            "status", "cancel", "resume", "continue", "reconcile", "rerun", "run-child", "resume-child",
            "cancel-child", "model", "manager", "git-finalize", "serve"]
 failures = []
@@ -106,8 +106,9 @@ try:
     expect("help-short", run(["workflow", "-h"]), 0, help_text, "")
     checked += 1
     missing = [n for n in ACTIONS if f"\n  {n} " not in help_text]
-    if not help_text.startswith(HELP_HEAD) or missing:
-        failures.append(f"help text: missing {missing!r}")
+    convert = "\n  convert      PATH... [--base PATH]... [--dir DIR] [--output text|json]\n"
+    if not help_text.startswith(HELP_HEAD) or missing or help_text.count(convert) != 1:
+        failures.append(f"help text: missing {missing!r}, convert lines {help_text.count(convert)}")
     for i, tail in enumerate([[], ["-h", "x"], ["--help", "x"], ["inspect"], ["inspect", ""], ["inspect", "-x"],
                               ["inspect", "--", "x"], ["inspect", "a", "b"], ["validate", "a"],
                               ["inspect", MARKER, "--bogus"], [MARKER]]):

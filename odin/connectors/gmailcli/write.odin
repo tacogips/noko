@@ -23,25 +23,6 @@ write_need :: proc(op: gmailwrite.Operation) -> google.Need {
 	return {.Gmail, .Sender if gmailwrite.sends(op) else .Draft}
 }
 
-// The stored sign-in must name gmail.send itself. google.lease also accepts
-// wider scopes, which the user did not give for sending mail through noko. A
-// state that is not active is left to the lease, which says what is wrong.
-@(private)
-send_allowed :: proc(g: ^google.Env, account: string) -> google.Status {
-	if g.store == nil || !g.store.open {return .Not_Signed_In}
-	sum, st := auth.inspect(g.store, google.SERVICE, account)
-	defer auth.summary_destroy(&sum)
-	#partial switch st {
-	case .Ok:
-	case .Absent:
-		return .Not_Signed_In
-	case:
-		return .Store_Failed
-	}
-	if sum.state == .Active && !google.has_scope(sum.scopes, gmailwrite.SEND_SCOPE) {return .Scope_Missing}
-	return .Ok
-}
-
 // A command that prepare or the parser refused. Nothing was opened.
 write_refused :: proc(req: gmailwrite.Request, st: gmail.Status, t: gmailwrite.Trouble, out, err: ^strings.Builder) -> int {
 	code := gmail.write_failure(out, st)
@@ -53,12 +34,14 @@ write_refused :: proc(req: gmailwrite.Request, st: gmail.Status, t: gmailwrite.T
 // err at most one explaining line. Returns the exit code.
 run_write :: proc(h: ^Host, p: ^gmailwrite.Prepared, out, err: ^strings.Builder) -> int {
 	req := p.req
+	// The record that supplies the token must name gmail.send itself for a send:
+	// a wider scope is not something the user gave for sending mail through noko.
 	session := Session {
-		host       = h,
-		account    = req.account,
-		need       = write_need(req.op),
-		send_scope = gmailwrite.sends(req.op),
+		host    = h,
+		account = req.account,
+		need    = write_need(req.op),
 	}
+	if gmailwrite.sends(req.op) && gmailwrite.MUTANT != "wide_scope" {session.literal = gmailwrite.SEND_SCOPE}
 	defer auth.lease_destroy(&session.lease)
 	env := gmail.Env {
 		client     = h.client,
@@ -68,31 +51,49 @@ run_write :: proc(h: ^Host, p: ^gmailwrite.Prepared, out, err: ^strings.Builder)
 		invocation = h.invocation,
 		request    = h.request,
 	}
-	data := strings.builder_make(context.allocator)
-	defer strings.builder_destroy(&data)
+	line: gmail.Output
+	made := gmail.output_init(&line)
+	defer gmail.output_destroy(&line)
 	result: gmailwrite.Result
 	// The sign-in is checked before anything is asked of Gmail.
 	if st := renew(&env, false); st != .Ok {
 		result.st = st
+	} else if !made {
+		result.st = .Storage
 	} else {
+		// The lease above was taken from a record that passed the check.
 		permit := gmailwrite.Permit {
 			asked   = req.allow_send || gmailwrite.MUTANT == "flag_ignored",
-			granted = session.send_scope,
+			granted = gmailwrite.sends(req.op),
 		}
-		result = gmailwrite.execute(&env, p, permit, &data)
+		result = gmailwrite.execute(&env, p, permit, &line.text)
+	}
+	return finish_write_line(&line, result, req, session.signin, env.http, env.reason, out, err)
+}
+
+// Ends a draft or send command: the receipt reaches out whole, or out gets the
+// failure and err its explanation. A receipt of an accepted change that cannot
+// be published says that it must not be repeated.
+@(private)
+finish_write_line :: proc(line: ^gmail.Output, result: gmailwrite.Result, req: gmailwrite.Request, signin: google.Status, http: int, reason: gmail.Reason, out, err: ^strings.Builder) -> int {
+	result, reason := result, reason
+	if result.st == .Ok && !result.unknown {
+		if publish_line(line, out) {return 0}
+		// The receipt is lost. An accepted change must not be made again.
+		if gmailwrite.mutates(req.op) {
+			result = {st = .Bad_Response, trouble = {.Accepted_Unread, ""}}
+		} else {
+			result = {st = .Storage}
+			reason = .Answer_Lost
+		}
 	}
 	code: int
-	switch {
-	case result.unknown:
-		strings.write_string(out, "{\"ok\":false,\"status\":\"outcome_unknown\"}\n")
+	if result.unknown {
+		gmail.write_whole(out, "{\"ok\":false,\"status\":\"outcome_unknown\"}\n")
 		code = gmail.exit_code(.Transport)
-	case result.st == .Ok:
-		strings.write_string(out, strings.to_string(data))
-		strings.write_byte(out, '\n')
-		return 0
-	case:
+	} else {
 		code = gmail.write_failure(out, result.st)
 	}
-	explain_write(err, result, session.signin, req, env.http, env.reason)
+	explain_write(err, result, signin, req, http, reason)
 	return code
 }

@@ -253,9 +253,33 @@ unsafe_fixture_paths_are_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, fake.writes, 0)
 }
 
+// Procedures that only run while a result is encoded. cache.put encodes into its
+// own arena, which the refusal never sees procedure by procedure, so one of
+// these reaching it belongs to the encoding after the commit.
+@(private = "file")
+ENCODING := [?]string{"encode_result", "encode_sorted_stats", "field_string", "field_int", "field_bool", "write_entry", "write_stats", "write_string", "write_int"}
+
+@(private = "file")
+encoding_site :: proc(site: string) -> bool {
+	for name in ENCODING {
+		if site == name {return true}
+	}
+	return false
+}
+
+// The next exchange revision of a store, which shows how many writes it took.
+// It writes a row, so the store is not used again.
+@(private = "file")
+sequence_mark :: proc(t: ^testing.T, root: string, now: i64) -> string {
+	row := cache.Put{key = "mark", fetched_at = policy.format_ms(now, context.temp_allocator), payload = `0`}
+	revision, err := cache.exchange({root = root}, "c", "s", row, nil, now)
+	testing.expect_value(t, err, cache.Error.None)
+	return strings.clone(string(revision[:]), context.temp_allocator)
+}
+
 // Runs one command in scratch with its output captured. refusal may be nil.
 @(private = "file")
-invoke :: proc(t: ^testing.T, scratch, app_root: string, args: []string, refusal: ^Refusal, input: i32 = 0) -> Outcome {
+invoke :: proc(t: ^testing.T, scratch, app_root: string, args: []string, refusal: ^Refusal, input: i32 = 0, reconciles: ^int = nil) -> Outcome {
 	h := real_host()
 	out_path, out_joined := child(&h, scratch, "out")
 	err_path, err_joined := child(&h, scratch, "err")
@@ -284,7 +308,7 @@ invoke :: proc(t: ^testing.T, scratch, app_root: string, args: []string, refusal
 		refusal.inner = allocator
 		allocator = {refusal_proc, refusal}
 	}
-	status := run_in(args, Streams{input, i32(out), i32(err)}, app_root, allocator)
+	status := run_in(args, Streams{input, i32(out), i32(err)}, app_root, allocator, reconciles)
 	testing.expect(t, posix.lseek(out, 0, .SET) == 0)
 	context.allocator = context.temp_allocator
 	text, read := read_all(out)
@@ -359,19 +383,28 @@ a_lost_option_reaches_no_store :: proc(t: ^testing.T) {
 		explicit, home, default_root := stores.explicit, stores.home, stores.default_root
 		explicit_before := rows_of(t, explicit, OLD_MS, "a")
 		default_before := rows_of(t, default_root, OLD_MS, "a")
+		// A twin of the case's stores says what the unfaulted command prints.
+		twin, twinned := case_stores(t, &h, scratch, len(cases) + index)
 		args, unheld := make([]string, len(item.args), context.temp_allocator)
-		if !testing.expect(t, unheld == nil && len(args) == len(item.args)) {
+		twin_args, twin_unheld := make([]string, len(item.args), context.temp_allocator)
+		if !testing.expect(t, twinned && unheld == nil && twin_unheld == nil && len(args) == len(item.args) && len(twin_args) == len(item.args)) {
 			return
 		}
 		for arg, i in item.args {
 			args[i] = explicit if arg == ROOT else default_root if arg == OTHER else arg
+			twin_args[i] = twin.explicit if arg == ROOT else twin.default_root if arg == OTHER else arg
 		}
+		expected := invoke(t, scratch, twin.home, twin_args, nil)
+		testing.expect_value(t, expected.status, 0)
 		refused := 0
+		reached := false
 		for ordinal in 1 ..< 100 {
 			refusal := Refusal{procedure = item.procedure, ordinal = ordinal}
 			got := invoke(t, scratch, home, args, &refusal)
 			if !refusal.fired {
 				testing.expect_value(t, got.status, 0)
+				testing.expect_value(t, got.output, expected.output)
+				reached = got.status == 0 && got.output == expected.output
 				break
 			}
 			refused += 1
@@ -383,6 +416,9 @@ a_lost_option_reaches_no_store :: proc(t: ^testing.T) {
 			testing.expect_value(t, rows_of(t, default_root, OLD_MS, "a"), default_before)
 		}
 		testing.expectf(t, refused >= item.refusals, "%v fired %d times", args, refused)
+		testing.expectf(t, reached, "%v never ran without a fault", args)
+		testing.expect_value(t, rows_of(t, explicit, OLD_MS, "a"), rows_of(t, twin.explicit, OLD_MS, "a"))
+		testing.expect_value(t, rows_of(t, default_root, OLD_MS, "a"), rows_of(t, twin.default_root, OLD_MS, "a"))
 	}
 
 	// Healthy controls: the named root, the last of two, and the default.
@@ -465,19 +501,24 @@ an_incomplete_document_is_never_stored :: proc(t: ^testing.T) {
 			return
 		}
 		args[len(args) - 1] = twin
-		testing.expect_value(t, invoke(t, scratch, "", args, nil).status, 0)
+		expected := invoke(t, scratch, "", args, nil)
+		testing.expect_value(t, expected.status, 0)
 		complete := rows_of(t, twin, now, "a", "b")
 		before := rows_of(t, root, now, "a", "b")
 		testing.expectf(t, before != complete, "%v changes nothing", kind)
 
-		early := 0
+		early, late_encoding, late_newline := 0, 0, 0
+		reached := false
 		for ordinal in 1 ..< 10_000 {
 			args[len(args) - 1] = root
 			refusal := Refusal{ordinal = ordinal}
-			got := invoke(t, scratch, "", args, &refusal)
+			reconciles := 0
+			got := invoke(t, scratch, "", args, &refusal, reconciles = &reconciles)
 			if !refusal.fired {
 				testing.expect_value(t, got.status, 0)
+				testing.expect_value(t, got.output, expected.output)
 				testing.expect_value(t, rows_of(t, root, now, "a", "b"), complete)
+				reached = got.status == 0 && got.output == expected.output
 				break
 			}
 			after := rows_of(t, root, now, "a", "b")
@@ -489,8 +530,37 @@ an_incomplete_document_is_never_stored :: proc(t: ^testing.T) {
 			if !testing.expectf(t, got.status == 1 && got.output == "" && (after == before || (!early_site && after == complete)), "%v refusal %d in %s: status %d, rows %s", kind, ordinal, refusal.site, got.status, after) {
 				break
 			}
-			// A refusal after the commit leaves a mutated store: start over.
+			// A refusal after the commit leaves a mutated store: compare it with a
+			// fresh twin that ran once, then start over.
 			if after != before {
+				encoded := encoding_site(refusal.site)
+				// The one allocation run_in makes for a command is its output line.
+				newline := refusal.site == "run_in"
+				late_encoding += 1 if encoded else 0
+				late_newline += 1 if newline else 0
+				fresh, freshened := prepare(t, &h, scratch, kind, &stores, now)
+				if !testing.expect(t, freshened) {
+					return
+				}
+				args[len(args) - 1] = fresh
+				healthy := invoke(t, scratch, "", args, nil)
+				testing.expect_value(t, healthy.status, 0)
+				testing.expect_value(t, healthy.output, expected.output)
+				testing.expect_value(t, rows_of(t, fresh, now, "a", "b"), after)
+				// A retry would have taken another sequence.
+				// Reconcile takes none, so its calls are counted. A second one on the
+				// twin changes nothing that can be read and still counts two.
+				if kind == .Sole_Reference {
+					testing.expect_value(t, reconciles, 1)
+					calls := 0
+					for _ in 0 ..< 2 {
+						again := invoke(t, scratch, "", args, nil, reconciles = &calls)
+						testing.expect_value(t, again.status, 0)
+					}
+					testing.expect_value(t, calls, 2)
+					testing.expect_value(t, rows_of(t, fresh, now, "a", "b"), after)
+				}
+				testing.expect_value(t, sequence_mark(t, root, now), sequence_mark(t, fresh, now))
 				root, prepared = prepare(t, &h, scratch, kind, &stores, now)
 				if !testing.expect(t, prepared) {
 					return
@@ -499,6 +569,9 @@ an_incomplete_document_is_never_stored :: proc(t: ^testing.T) {
 			}
 		}
 		testing.expectf(t, early > 0, "%v refused nothing while the document was read", kind)
+		testing.expectf(t, reached, "%v never ran without a fault", kind)
+		testing.expectf(t, late_encoding > 0, "%v refused nothing while the result was encoded", kind)
+		testing.expectf(t, late_newline > 0, "%v refused nothing while the output line was made", kind)
 	}
 }
 

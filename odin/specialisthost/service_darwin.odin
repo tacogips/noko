@@ -6,6 +6,12 @@ package specialisthost
 import sp "../specialist"
 import "core:time"
 
+// The listings of the two job looks. Tests read their plans.
+@(private)
+SETTLE_CANDIDATES :: "SELECT t.task_id FROM specialist_tasks t INDEXED BY specialist_tasks_state WHERE t.state=?1 AND NOT EXISTS(SELECT 1 FROM specialist_dispatches d WHERE d.task_id=t.task_id AND d.state<>?2) AND t.version>=0 AND t.version<?4 ORDER BY t.task_id LIMIT ?3"
+@(private)
+NEXT_JOB :: "SELECT t.task_id,COALESCE(d.dispatch_id,t.task_id) FROM specialist_tasks t INDEXED BY specialist_tasks_state LEFT JOIN specialist_dispatches d ON d.task_id=t.task_id WHERE t.task_id>?1 AND t.state=?2 AND (t.owner IS NULL OR t.owner=?3) AND (d.state IS NULL OR d.state=?4) AND EXISTS(SELECT 1 FROM specialist_continuations c WHERE c.task_id=t.task_id AND CASE WHEN json_valid(c.payload) THEN json_type(c.payload,'$.workflow')='text' ELSE 0 END) ORDER BY t.task_id LIMIT 1"
+
 // Moves cancelled tasks that never started to cancelled. Each task has its own
 // transaction and its facts are read again under the write lock. A failure keeps
 // the tasks already settled. limit bounds one call; a negative limit means no
@@ -13,7 +19,7 @@ import "core:time"
 // never take a place in the limit.
 settle_cancelled :: proc(store: ^Store, limit: i64 = -1) -> (settled: i64, status: Status) {
 	ids, listed := query_texts(store.db,
-		"SELECT t.task_id FROM specialist_tasks t WHERE t.state=?1 AND NOT EXISTS(SELECT 1 FROM specialist_dispatches d WHERE d.task_id=t.task_id AND d.state<>?2) AND t.version>=0 AND t.version<?4 ORDER BY t.task_id LIMIT ?3",
+		SETTLE_CANDIDATES,
 		sp.state_name(.Cancel_Requested), sp.dispatch_state_name(.Prepared), limit, i64(max(i64)))
 	if !listed {return 0, .Store_Failed}
 	for id in ids {
@@ -59,7 +65,7 @@ Queued_Job :: struct {
 // are never empty, so "" starts at the front.
 next_dispatchable :: proc(store: ^Store, after: string) -> (job: Queued_Job, found: bool, status: Status) {
 	row, ok := query(store.db,
-		"SELECT t.task_id,COALESCE(d.dispatch_id,t.task_id) FROM specialist_tasks t LEFT JOIN specialist_dispatches d ON d.task_id=t.task_id WHERE t.task_id>?1 AND t.state=?2 AND (t.owner IS NULL OR t.owner=?3) AND (d.state IS NULL OR d.state=?4) AND EXISTS(SELECT 1 FROM specialist_continuations c WHERE c.task_id=t.task_id AND CASE WHEN json_valid(c.payload) THEN json_type(c.payload,'$.workflow')='text' ELSE 0 END) ORDER BY t.task_id LIMIT 1",
+		NEXT_JOB,
 		2, after, sp.state_name(.Queued), sp.RUNNER_OWNER, sp.dispatch_state_name(.Prepared))
 	if !ok {return {}, false, .Store_Failed}
 	if !row.found {return {}, false, .Ok}

@@ -20,17 +20,38 @@ PROBLEM_HEIGHT :: f32(32)
 @(private)
 COLORS :: f32(44)
 @(private)
+COLORS_STACKED :: f32(80) // the color buttons below their label
+@(private)
+COLORS_WIDTH :: f32(552) // 24, the label up to 200, three buttons (304) and 24
+@(private)
 FOLDERS :: f32(56)
 @(private)
 WORKERS :: f32(76)
 @(private)
+WORKERS_STACKED :: f32(116) // Start below the counts and Enable
+@(private)
+WORKERS_WIDTH :: f32(448) // 24, counts and Enable (296), 8, Start or Stop (96) and 24
+@(private)
 TITLE :: f32(36)
 @(private)
-BAR :: f32(56)
+BAR :: appshell.BAR_HEIGHT
 @(private)
 ROW :: f32(36)
 @(private)
 BUTTON :: f32(140)
+@(private)
+NOTICES :: f32(40) // the ~/.riela lines below the profile, without room beside it
+@(private)
+NOTICE_WIDTH :: f32(320)
+@(private)
+PROFILE_WIDTH :: f32(240) // the least left for the profile line beside them
+
+// Profile settings are read from ~/.noko alone. The package commands still read
+// the registry file of ~/.riela while ~/.noko has none.
+@(private)
+LEGACY_SETTINGS :: "~/.riela: its profile settings are ignored."
+@(private)
+LEGACY_REGISTRIES :: "Registry lookup can still use ~/.riela."
 
 @(private)
 KIND_ROW :: u8(1)
@@ -57,13 +78,21 @@ Screen_State :: struct {
 	has:            bool, // a selection, by name
 	name:           lc.Profile_Name,
 	index:          int, // of the selection in the latest data, -1 none
+	indexed:        u64, // the data stamp index is of; -1 then means not listed
+	visits:         int, // names compared to find the selection, counted in tests
 	confirm:        decide.Confirm,
 	prompt_drawn:   u64, // the subject whose prompt the last build drew
 	subject:        lc.Profile_Name, // of the confirmed removal
-	ticket:         u64, // of the last Use or color change, 0 none
-	ticket_verb:    u8,
-	ticket_name:    lc.Profile_Name,
-	workers_ticket: u64, // of the worker command on its way, 0 none
+	// One Use or color change at a time: until its result and a read that ran
+	// after it have both arrived.
+	write_ticket:   u64, // 0 when none is open
+	write_answered: bool, // the result of write_ticket came
+	write_verb:     u8,
+	write_name:     lc.Profile_Name,
+	// One worker command at a time. After Done or Uncertain it stays open until a
+	// good read that ran after it: the buttons on screen are still the old ones.
+	workers_ticket:   u64, // 0 when none is open
+	workers_answered: bool, // it came back Done or Uncertain
 	note:           [160]u8,
 	note_n:         int,
 }
@@ -87,11 +116,22 @@ data_of :: proc(v: ^appshell.View) -> (^Data, bool) {
 }
 
 @(private)
-reindex :: proc(s: ^Screen_State, part: ^Profile_Part) {
+is_selected :: proc(s: ^Screen_State, part: ^Profile_Part, index: int) -> bool {
+	when ODIN_TEST {s.visits += 1}
+	return part.names[index] == s.name
+}
+
+// Names of one stamp are the same names, so the index, or its absence, stands:
+// worker and health updates search nothing. Else the old place is tried first.
+@(private)
+reindex :: proc(s: ^Screen_State, data: ^Data) {
+	if !s.has || data.stamp == s.indexed {return}
+	s.indexed = data.stamp
+	part := &data.profiles
+	if s.index >= 0 && s.index < part.count && is_selected(s, part, s.index) {return}
 	s.index = -1
-	if !s.has {return}
 	for i in 0 ..< part.count {
-		if part.names[i] == s.name {
+		if is_selected(s, part, i) {
 			s.index = i
 			return
 		}
@@ -158,7 +198,11 @@ workers_line :: proc(part: ^Workers_Part, buf: []u8) -> string {
 	case .Unexpected_Exit: failure = " Last start failed: a worker ended by itself"
 	}
 	grant := "" if part.writable else " Changes need NOKO_WORKERS_WRITE_PROFILE."
-	return fmt.bprintf(buf, "%s%s%s", state, failure, grant)
+	// The header names the profile in use here; noko serve may run another.
+	served_buf: [96]u8
+	served := ""
+	if part.profile_n > 0 {served = fmt.bprintf(served_buf[:], "Serves profile %s. ", string(part.profile[:part.profile_n]))}
+	return fmt.bprintf(buf, "%s%s%s%s", served, state, failure, grant)
 }
 
 // Which worker buttons exist.
@@ -183,14 +227,56 @@ worker_buttons :: proc(part: ^Workers_Part) -> (b: Worker_Buttons) {
 	return
 }
 
+// Too narrow for Start or Stop right of the counts and Enable.
+@(private)
+action_fits :: proc "contextless" (area: ui.Rect) -> bool {
+	return area.width >= WORKERS_WIDTH
+}
+
+// Only a narrow section with both the counts and Start needs a second line. An
+// open command hides the buttons without moving what is below them.
+@(private)
+workers_height :: proc(v: ^appshell.View, data: ^Data, has: bool) -> f32 {
+	if !has || action_fits(v.area) {return WORKERS}
+	buttons := worker_buttons(&data.workers)
+	return WORKERS_STACKED if buttons.settings && buttons.start else WORKERS
+}
+
 @(private)
 workers_key :: proc "contextless" (enabled: bool, count: u8) -> u64 {
 	return u64(count) | (8 if enabled else 0)
 }
 
+// The ~/.riela lines stand beside the title while the profile line keeps room:
+// 24 margin, the profile, 20 between, the lines and 24 margin.
+@(private)
+notices_beside :: proc "contextless" (area: ui.Rect) -> bool {
+	return area.width >= PROFILE_WIDTH + NOTICE_WIDTH + 68
+}
+
+// The color buttons stand beside their label while all three fit.
+@(private)
+colors_beside :: proc "contextless" (area: ui.Rect) -> bool {
+	return area.width >= COLORS_WIDTH
+}
+
+// Only a section with buttons needs the second line.
+@(private)
+colors_height :: proc(v: ^appshell.View, data: ^Data, has: bool) -> f32 {
+	if has && data.profiles.has_settings && !colors_beside(v.area) {return COLORS_STACKED}
+	return COLORS
+}
+
+// The title, the profile line and, when they do not fit beside, the two lines.
+@(private)
+header_of :: proc(v: ^appshell.View, data: ^Data, has: bool) -> f32 {
+	if has && data.profiles.legacy && !notices_beside(v.area) {return HEADER + NOTICES}
+	return HEADER
+}
+
 @(private)
 top_of :: proc(v: ^appshell.View, data: ^Data, has: bool) -> f32 {
-	top := v.area.top + HEADER
+	top := v.area.top + header_of(v, data, has)
 	if has && data.profiles.state == .Refused {
 		top += PROBLEM_HEIGHT
 	} else if appshell.view_problem(v) != "" {
@@ -202,17 +288,12 @@ top_of :: proc(v: ^appshell.View, data: ^Data, has: bool) -> f32 {
 @(private)
 list_area :: proc(v: ^appshell.View) -> ui.Rect {
 	data, ok := data_of(v)
-	top := top_of(v, data, ok) + COLORS + FOLDERS + WORKERS + TITLE
+	top := top_of(v, data, ok) + colors_height(v, data, ok) + FOLDERS + workers_height(v, data, ok) + TITLE
 	return {v.area.left, top, v.area.width, max(v.area.top + v.area.height - BAR - top, 0)}
 }
 
 @(private)
-button :: proc(f: ^appshell.Frame, r: ui.Rect, t: appshell.Target, text: string, fill, ink: ui.Color) -> bool {
-	before := f.label_count
-	added := appshell.frame_target(f, r, t, fill)
-	appshell.frame_label(f, text, .Strong, r.left + 12, r.top + 21, r.width - 16, ink)
-	return added && f.label_count > before
-}
+BUTTON_PAD :: f32(12)
 
 @(private)
 draw_colors :: proc(v: ^appshell.View, f: ^appshell.Frame, data: ^Data, top: f32) {
@@ -227,11 +308,13 @@ draw_colors :: proc(v: ^appshell.View, f: ^appshell.Frame, data: ^Data, top: f32
 		title: string,
 	}
 	choices := [3]Choice{{.System, "System"}, {.Light, "Light"}, {.Dark, "Dark"}}
+	at := [2]f32{x + 200, top + 6}
+	if !colors_beside(v.area) {at = {x, top + 40}}
 	for choice, i in choices {
-		r := ui.Rect{x + 200 + f32(i) * 104, top + 6, 96, 32}
+		r := ui.Rect{at.x + f32(i) * 104, at.y, 96, 32}
 		chosen := stored == choice.color
 		key := screenfence.key_make(data.stamp, int(choice.color))
-		button(f, r, {KIND_COLOR, key}, choice.title, theme.pill if chosen else theme.subtle, theme.ink_inverse if chosen else theme.ink)
+		appshell.frame_button(f, r, {KIND_COLOR, key}, choice.title, BUTTON_PAD, theme.pill if chosen else theme.subtle, theme.ink_inverse if chosen else theme.ink)
 	}
 }
 
@@ -261,7 +344,8 @@ draw_workers :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, pa
 	x := v.area.left + 24
 	text: [256]u8
 	appshell.frame_label(f, workers_line(part, text[:]), .Body, x, top + 22, v.area.width - 48, theme.ink)
-	if s.workers_ticket != 0 {return}
+	// A used up stamp names no host.
+	if s.workers_ticket != 0 || part.stamp == 0 {return}
 	buttons := worker_buttons(part)
 	y := top + 34
 	if buttons.settings {
@@ -269,21 +353,26 @@ draw_workers :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, pa
 			digit: [4]u8
 			chosen := part.view.count == count
 			r := ui.Rect{x + f32(count - 1) * 48, y, 40, 32}
-			button(f, r, {KIND_WORKERS, workers_key(part.view.enabled, count)}, fmt.bprintf(digit[:], "%d", count), theme.pill if chosen else theme.subtle, theme.ink_inverse if chosen else theme.ink)
+			key := screenfence.key_make(part.stamp, int(workers_key(part.view.enabled, count)))
+			appshell.frame_button(f, r, {KIND_WORKERS, key}, fmt.bprintf(digit[:], "%d", count), BUTTON_PAD, theme.pill if chosen else theme.subtle, theme.ink_inverse if chosen else theme.ink)
 		}
 		enabled := part.view.enabled
 		r := ui.Rect{x + 200, y, 96, 32}
-		button(f, r, {KIND_WORKERS, workers_key(!enabled, part.view.count)}, "Disable" if enabled else "Enable", theme.subtle, theme.ink)
+		key := screenfence.key_make(part.stamp, int(workers_key(!enabled, part.view.count)))
+		appshell.frame_button(f, r, {KIND_WORKERS, key}, "Disable" if enabled else "Enable", BUTTON_PAD, theme.subtle, theme.ink)
 	}
+	// Right of Enable, else below the counts, or in their place without them.
 	r := ui.Rect{x + 304, y, 96, 32}
-	if buttons.start {button(f, r, {KIND_START, 0}, "Start", theme.pill, theme.ink_inverse)}
-	if buttons.stop {button(f, r, {KIND_STOP, 0}, "Stop", theme.pill, theme.ink_inverse)}
+	if !action_fits(v.area) {r.left, r.top = x, y + 40 if buttons.settings else y}
+	plain := screenfence.key_make(part.stamp, 0)
+	if buttons.start {appshell.frame_button(f, r, {KIND_START, plain}, "Start", BUTTON_PAD, theme.pill, theme.ink_inverse)}
+	if buttons.stop {appshell.frame_button(f, r, {KIND_STOP, plain}, "Stop", BUTTON_PAD, theme.pill, theme.ink_inverse)}
 }
 
 @(private)
 draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	theme := v.theme
-	bar := ui.Rect{v.area.left, v.area.top + max(v.area.height - BAR, 0), v.area.width, BAR}
+	bar := appshell.bar_area(v.area)
 	appshell.frame_rect(f, bar, theme.surface)
 	right := ui.Rect{bar.left + bar.width - 16 - BUTTON, bar.top + 12, BUTTON, 32}
 	left := ui.Rect{right.left - 8 - BUTTON, right.top, BUTTON, 32}
@@ -292,14 +381,15 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	text: [160]u8
 	if armed(s) {
 		key := s.confirm.run
-		before := f.label_count
-		prompt := fmt.bprintf(text[:], "Remove profile %s? Its settings are no longer reachable.", lc.name_string(&s.subject))
-		appshell.frame_label(f, prompt, .Strong, x, baseline, left.left - x - 16, theme.ink)
-		asked := f.label_count > before
-		yes := button(f, left, {KIND_YES, key}, "Yes, remove", theme.coral, theme.ink_inverse)
-		// Exactly where "Remove" was, so a second click keeps the profile.
-		keep := button(f, right, {KIND_KEEP, key}, "Keep", theme.subtle, theme.ink)
-		if asked && yes && keep {s.prompt_drawn = key}
+		prompt := appshell.Prompt {
+			question = fmt.bprintf(text[:], "Remove profile %s? Its settings are no longer reachable.", lc.name_string(&s.subject)),
+			yes = "Yes, remove",
+			// Exactly where "Remove" was, so a second click keeps the profile.
+			keep = "Keep",
+			yes_to = {KIND_YES, key},
+			keep_to = {KIND_KEEP, key},
+		}
+		if appshell.frame_confirm(f, theme, bar, prompt) {s.prompt_drawn = key}
 		return
 	}
 	line := string(s.note[:s.note_n])
@@ -309,8 +399,12 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	index, found := selected_index(s, &data.profiles)
 	if !found || index == data.profiles.active {return}
 	key := screenfence.key_make(data.stamp, index)
-	button(f, left, {KIND_USE, key}, "Use this profile", theme.pill, theme.ink_inverse)
-	button(f, right, {KIND_REMOVE, key}, "Remove", theme.subtle, theme.ink)
+	// The bar of a very narrow window reaches under the sidebar: a button that is
+	// not whole inside it is left out.
+	if !appshell.frame_push_clip(f, bar) {return}
+	if s.write_ticket == 0 {appshell.frame_button(f, left, {KIND_USE, key}, "Use this profile", BUTTON_PAD, theme.pill, theme.ink_inverse)}
+	appshell.frame_button(f, right, {KIND_REMOVE, key}, "Remove", BUTTON_PAD, theme.subtle, theme.ink)
+	appshell.frame_pop_clip(f)
 }
 
 @(private)
@@ -328,9 +422,7 @@ draw_row :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, area: 
 }
 
 @(private)
-screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
-	s := (^Screen_State)(state)
-	s.prompt_drawn = 0
+draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	theme := v.theme
 	area := v.area
 	x := area.left + 24
@@ -341,43 +433,59 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 	if !ok {
 		if problem == "" {problem = "Loading settings…"}
 		appshell.frame_label(f, problem, .Body, x, area.top + HEADER + 27, width, theme.ink_secondary)
-		draw_bar(s, v, f)
 		return
 	}
 	part := &data.profiles
+	beside := notices_beside(area)
 	if part.state != .Refused {
 		text: [128]u8
 		name := lc.name_string(&part.names[part.active])
 		sub := fmt.bprintf(text[:], "Profile %s, revision %d", name, part.settings_revision)
 		if !part.has_settings {sub = fmt.bprintf(text[:], "Profile %s", name)}
-		appshell.frame_label(f, sub, .Small, x, area.top + 50, width - 340, theme.ink_secondary)
+		room := width - NOTICE_WIDTH - 20 if part.legacy && beside else width
+		appshell.frame_label(f, sub, .Small, x, area.top + 50, room, theme.ink_secondary)
 	}
 	if part.legacy {
-		appshell.frame_label(f, "~/.riela is present. Noko does not read it.", .Small, area.left + area.width - 344, area.top + 50, 320, theme.ink_secondary)
-	}
-	if part.state == .Refused {
-		appshell.frame_label(f, string(part.problem.text[:part.problem.n]), .Body, x, area.top + HEADER + 21, width, theme.coral)
-	} else if problem != "" {
-		appshell.frame_label(f, problem, .Body, x, area.top + HEADER + 21, width, theme.coral)
-	}
-	// A low window cuts the parts above the list at the bar.
-	if appshell.frame_push_clip(f, {area.left, area.top, area.width, max(area.height - BAR, 0)}) {
-		top := top_of(v, data, ok)
-		draw_colors(v, f, data, top)
-		top += COLORS
-		draw_folders(v, f, data, top)
-		top += FOLDERS
-		draw_workers(s, v, f, &data.workers, top)
-		top += WORKERS
-		appshell.frame_label(f, "Profiles", .Strong, x, top + 23, width, theme.ink)
-		list := list_area(v)
-		if part.state != .Refused && appshell.frame_push_clip(f, list) {
-			first, end := appshell.list_range(&s.list, list, part.count, ROW)
-			for i in first ..< end {
-				draw_row(s, v, f, list, data, i)
-			}
-			appshell.frame_pop_clip(f)
+		// Beside the title, else below the profile line.
+		at := [2]f32{x, area.top + 70}
+		room := width
+		if beside {
+			at = {area.left + area.width - NOTICE_WIDTH - 24, area.top + 30}
+			room = NOTICE_WIDTH
 		}
+		appshell.frame_label(f, LEGACY_SETTINGS, .Small, at.x, at.y, room, theme.ink_secondary)
+		appshell.frame_label(f, LEGACY_REGISTRIES, .Small, at.x, at.y + 20, room, theme.ink_secondary)
+	}
+	header := header_of(v, data, ok)
+	if part.state == .Refused {
+		appshell.frame_label(f, string(part.problem.text[:part.problem.n]), .Body, x, area.top + header + 21, width, theme.coral)
+	} else if problem != "" {
+		appshell.frame_label(f, problem, .Body, x, area.top + header + 21, width, theme.coral)
+	}
+	top := top_of(v, data, ok)
+	draw_colors(v, f, data, top)
+	top += colors_height(v, data, ok)
+	draw_folders(v, f, data, top)
+	top += FOLDERS
+	draw_workers(s, v, f, &data.workers, top)
+	top += workers_height(v, data, ok)
+	appshell.frame_label(f, "Profiles", .Strong, x, top + 23, width, theme.ink)
+	list := list_area(v)
+	if part.state != .Refused && appshell.frame_push_clip(f, list) {
+		first, end := appshell.list_range(&s.list, list, part.count, ROW)
+		for i in first ..< end {
+			draw_row(s, v, f, list, data, i)
+		}
+		appshell.frame_pop_clip(f)
+	}
+}
+
+@(private)
+screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
+	s := (^Screen_State)(state)
+	s.prompt_drawn = 0
+	if appshell.frame_push_above_bar(f, v.area) {
+		draw_body(s, v, f)
 		appshell.frame_pop_clip(f)
 	}
 	draw_bar(s, v, f)
@@ -389,8 +497,9 @@ set_note :: proc(s: ^Screen_State, text: string) {
 }
 
 @(private)
-select_row :: proc(s: ^Screen_State, part: ^Profile_Part, index: int) -> bool {
-	name := part.names[index]
+select_row :: proc(s: ^Screen_State, data: ^Data, index: int) -> bool {
+	name := data.profiles.names[index]
+	s.indexed = data.stamp
 	if s.has && name == s.name {
 		s.index = index
 		return false
@@ -419,6 +528,8 @@ post_workers :: proc(s: ^Screen_State, v: ^appshell.View, verb: u8, key: u64) ->
 
 @(private)
 confirm_yes :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
+	// Only the prompt that is on screen now may be answered.
+	if s.prompt_drawn != s.confirm.run || !appshell.view_presented(v) {return false}
 	key := s.confirm.run
 	changed, send := step(s, {kind = .Confirm, live = is_live(v, key)})
 	if send {
@@ -432,22 +543,41 @@ confirm_yes :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
 	return changed
 }
 
-// The worker target exists in the latest data.
+// The worker target exists in the latest data, on the host it names.
 @(private)
 workers_allowed :: proc(part: ^Workers_Part, t: appshell.Target) -> bool {
+	index, ok := screenfence.key_open(t.key, part.stamp, WORKER_INDEXES)
+	if !ok {return false}
 	buttons := worker_buttons(part)
 	switch t.kind {
-	case KIND_START: return buttons.start
-	case KIND_STOP: return buttons.stop
+	case KIND_START: return buttons.start && index == 0
+	case KIND_STOP: return buttons.stop && index == 0
 	case KIND_WORKERS:
 		if !buttons.settings {return false}
 		enabled := part.view.enabled
-		if t.key == workers_key(!enabled, part.view.count) {return true}
+		if u64(index) == workers_key(!enabled, part.view.count) {return true}
 		for count in u8(1) ..= 4 {
-			if t.key == workers_key(enabled, count) {return true}
+			if u64(index) == workers_key(enabled, count) {return true}
 		}
 	}
 	return false
+}
+
+// Ends the open write once its result came and a read that ran after it reached
+// the screen. That read may have failed or found nothing new; a failure or a
+// snapshot from before the write ends nothing.
+@(private)
+settle_write :: proc(s: ^Screen_State, v: ^appshell.View) {
+	if s.write_ticket == 0 || !s.write_answered || appshell.view_acted(v) < s.write_ticket {return}
+	s.write_ticket, s.write_answered = 0, false
+}
+
+// Ends the open worker command once a good read that ran after it reached the
+// screen. That read may have found nothing new; a failed one ends nothing.
+@(private)
+settle_workers :: proc(s: ^Screen_State, v: ^appshell.View) {
+	if !s.workers_answered || appshell.view_acted(v) < s.workers_ticket || appshell.view_problem(v) != "" {return}
+	s.workers_ticket, s.workers_answered = 0, false
 }
 
 @(private)
@@ -467,7 +597,7 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 	case KIND_ROW:
 		index, opened := screenfence.key_open(t.key, data.stamp, part.count)
 		if !opened {return false}
-		return select_row(s, part, index)
+		return select_row(s, data, index)
 	case KIND_USE, KIND_REMOVE:
 		index, found := selected_index(s, part)
 		if !found || t.key != screenfence.key_make(data.stamp, index) || !is_live(v, t.key) {return false}
@@ -479,23 +609,25 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 			}
 			return changed
 		}
+		// A second click on the scene that showed Remove must not switch.
+		if armed(s) || s.confirm.phase == .Sent || !appshell.view_presented(v) || s.write_ticket != 0 {return false}
 		s.note_n = 0
 		ticket, posted := post(s, v, VERB_USE, t.key)
-		if posted {s.ticket, s.ticket_verb, s.ticket_name = ticket, VERB_USE, part.names[index]}
+		if posted {s.write_ticket, s.write_verb, s.write_name = ticket, VERB_USE, part.names[index]}
 		return true
 	case KIND_COLOR:
 		index, opened := screenfence.key_open(t.key, data.stamp, 4)
-		if !opened || index < 1 || !part.has_settings {return false}
+		if !opened || index < 1 || !part.has_settings || s.write_ticket != 0 || !appshell.view_presented(v) {return false}
 		s.note_n = 0
 		ticket, posted := post(s, v, VERB_COLOR, t.key)
-		if posted {s.ticket, s.ticket_verb = ticket, VERB_COLOR}
+		if posted {s.write_ticket, s.write_verb = ticket, VERB_COLOR}
 		return true
 	case KIND_WORKERS:
-		return workers_allowed(&data.workers, t) && post_workers(s, v, VERB_WORKERS, t.key)
+		return appshell.view_presented(v) && workers_allowed(&data.workers, t) && post_workers(s, v, VERB_WORKERS, t.key)
 	case KIND_START:
-		return workers_allowed(&data.workers, t) && post_workers(s, v, VERB_START, 0)
+		return appshell.view_presented(v) && workers_allowed(&data.workers, t) && post_workers(s, v, VERB_START, t.key)
 	case KIND_STOP:
-		return workers_allowed(&data.workers, t) && post_workers(s, v, VERB_STOP, 0)
+		return appshell.view_presented(v) && workers_allowed(&data.workers, t) && post_workers(s, v, VERB_STOP, t.key)
 	}
 	return false
 }
@@ -512,7 +644,7 @@ key_down :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool
 		modified := e.modifiers & {.Shift, .Control, .Option, .Command} != {}
 		next, moved := appshell.list_step(selected, part.count, e.key, modified)
 		if !moved {return false}
-		changed := select_row(s, part, next)
+		changed := select_row(s, data, next)
 		appshell.list_reveal(&s.list, list_area(v), part.count, ROW, next)
 		return changed
 	case window.KEY_ESCAPE:
@@ -560,17 +692,26 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 	case .Key:
 		return key_down(s, v, e)
 	case .Data:
-		if data, ok := data_of(v); ok {reindex(s, &data.profiles)}
+		if data, ok := data_of(v); ok {reindex(s, data)}
 		if armed(s) && !is_live(v, s.confirm.run) {step(s, {kind = .Data})}
+		settle_write(s, v)
+		settle_workers(s, v)
 		return true
 	case .Outcome:
 		ticket, code := e.outcome.ticket, e.outcome.code
 		if s.workers_ticket != 0 && ticket == s.workers_ticket {
-			s.workers_ticket = 0
-			outcome_note(s, VERB_WORKERS, code, &s.ticket_name)
-		} else if s.ticket != 0 && ticket == s.ticket {
-			s.ticket = 0
-			outcome_note(s, s.ticket_verb, code, &s.ticket_name)
+			// Only these may have changed the host. The others leave it as drawn.
+			if code == u8(Code.Done) || code == u8(Code.Uncertain) {
+				s.workers_answered = true
+				settle_workers(s, v)
+			} else {
+				s.workers_ticket = 0
+			}
+			outcome_note(s, VERB_WORKERS, code, &s.write_name)
+		} else if s.write_ticket != 0 && ticket == s.write_ticket {
+			s.write_answered = true
+			outcome_note(s, s.write_verb, code, &s.write_name)
+			settle_write(s, v)
 		} else {
 			changed, _ := step(s, {kind = .Outcome, ticket = ticket})
 			if changed {outcome_note(s, VERB_REMOVE, code, &s.subject)}

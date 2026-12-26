@@ -14,9 +14,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
-import select
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -25,6 +22,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(ROOT / "tests"))
+import one_shot  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -186,35 +185,16 @@ class World:
 
 
 def served_read(world, manager):
-    """The same query through the real one-shot loopback host of the product."""
-    token = hashlib.sha256(os.urandom(32)).hexdigest()
-    host = subprocess.Popen([str(world.binary), "workflow", "serve", "--manager", "lookup", "--store",
-                             str(world.store), "--once", "--allow", "read", "--legacy"],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-    try:
-        host.stdin.write(token.encode() + b"\n")
-        host.stdin.close()
-        ready = select.select([host.stdout], [], [], 20)[0]
-        found = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n",
-                             host.stdout.readline().decode() if ready else "")
-        if not check(found is not None, "the host did not announce a URL"):
-            return ""
-        body = json.dumps({"query": QUERY, "variables": {"id": manager}}).encode()
-        head = (f"POST /graphql HTTP/1.1\r\nHost: 127.0.0.1:{found.group(1)}\r\nContent-Type: application/json\r\n"
-                f"Content-Length: {len(body)}\r\nAuthorization: Bearer {token}\r\n\r\n").encode()
-        chunks = []
-        with socket.create_connection(("127.0.0.1", int(found.group(1))), timeout=30) as client:
-            client.sendall(head + body)
-            while chunk := client.recv(65536):
-                chunks.append(chunk)
-        host.wait(timeout=60)
-        return b"".join(chunks).partition(b"\r\n\r\n")[2].decode()
-    finally:
-        if host.poll() is None:
-            host.kill()
-        host.wait()
-        host.stdout.close()
-        host.stderr.close()
+    """The same query through the real one-shot loopback host of the product.
+    Its body counts only behind an HTTP 200 and a clean exit of the host."""
+    host = one_shot.Host([str(world.binary), "workflow", "serve", "--manager", "lookup", "--store", str(world.store),
+                          "--once", "--allow", "read", "--legacy"], ENV, RUN)
+    answer = host.send(json.dumps({"query": QUERY, "variables": {"id": manager}}), seconds=30.0)
+    code = host.finish()[0]
+    if not check(answer.failure is None and answer.status == 200 and code == 0,
+                 f"the served read: status {answer.status} exit {code} {answer.failure}"):
+        return ""
+    return answer.text
 
 
 def grammar(binary):
@@ -510,15 +490,22 @@ def snapshot_routes(w):
           "snapshot spellings differ")
 
 
-for product, driver in ((DEBUG, DRIVER_DEBUG), (SPEED, DRIVER_SPEED)):
-    grammar(product)
-    main_flow(World("main", product, driver))
-    store_flow(World("store", product, driver))
-    interrupted_flow(World("interrupted", product, driver, waves=True))
-    snapshot_routes(World("snapshot", product, driver))
-    bounds_flow(World("bounds", product, driver), World("other", product, driver))
+def main():
+    try:
+        for product, driver in ((DEBUG, DRIVER_DEBUG), (SPEED, DRIVER_SPEED)):
+            grammar(product)
+            main_flow(World("main", product, driver))
+            store_flow(World("store", product, driver))
+            interrupted_flow(World("interrupted", product, driver, waves=True))
+            snapshot_routes(World("snapshot", product, driver))
+            bounds_flow(World("bounds", product, driver), World("other", product, driver))
+    finally:
+        one_shot.close_all()
+    if FAILURES:
+        print("\nFAILED:", *FAILURES, sep="\n  ")
+        sys.exit(1)
+    print(f"graphql session manager acceptance ok: {CHECKED[0]} checks")
 
-if FAILURES:
-    print("\nFAILED:", *FAILURES, sep="\n  ")
-    sys.exit(1)
-print(f"graphql session manager acceptance ok: {CHECKED[0]} checks")
+
+if __name__ == "__main__":
+    main()

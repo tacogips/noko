@@ -163,6 +163,20 @@ event_failure :: proc(op: Operation, number: i64) -> Failure {
 	return failure(.Native)
 }
 
+// One run that also reports an unconfirmed end of the script's process.
+// System.run keeps its one result, so this stays inside the package.
+@(private)
+Run_Detailed :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> (status: Run_Status, unreaped: bool)
+
+// The request's own detailed run, else the native one behind native_run, else
+// the System's callback, which cannot tell.
+@(private = "file")
+run_script :: proc(sys: ^System, r: ^Request, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> (Run_Status, bool) {
+	if r.runner != nil {return r.runner(sys.ctx, script, limits, out)}
+	if sys.run == native_run {return native_run_detailed(sys.ctx, script, limits, out)}
+	return sys.run(sys.ctx, script, limits, out), false
+}
+
 // Runs the script of the request once and decodes its reply.
 @(private = "file")
 exchange :: proc(sys: ^System, r: ^Request, body: string, $T: typeid, allocator: mem.Allocator) -> (value: T, f: Failure) {
@@ -174,14 +188,11 @@ exchange :: proc(sys: ^System, r: ^Request, body: string, $T: typeid, allocator:
 	if !whole {return value, not_sent(failure(.Memory))}
 	output := make([dynamic]u8, allocator)
 	row := COMMANDS[r.op]
-	switch sys.run(sys.ctx, strings.to_string(script), {row.timeout, row.output}, &output) {
-	case .Ok:
-	case .Failed: return value, failure(.Native)
-	case .Launch: return value, not_sent(failure(.App))
-	case .Timeout: return value, failure(.Timeout)
-	case .Too_Large: return value, failure(.Too_Large)
-	case .Memory: return value, failure(.Memory)
-	case .Unsupported: return value, not_sent(failure(.Platform))
+	status, unreaped := run_script(sys, r, strings.to_string(script), {row.timeout, row.output}, &output)
+	if status != .Ok {
+		f = run_failure(status)
+		f.unreaped = unreaped
+		return value, f
 	}
 	reply: Reply(T)
 	if err := json.unmarshal(output[:], &reply, allocator = allocator); err != nil {
@@ -196,6 +207,21 @@ exchange :: proc(sys: ^System, r: ^Request, body: string, $T: typeid, allocator:
 	f.untouched = reply.untouched
 	when MUTANT == "unknown_as_clean" {f.untouched = true}
 	return value, f
+}
+
+// A script that did not end with an answer. status is not Ok.
+@(private = "file")
+run_failure :: proc(status: Run_Status) -> Failure {
+	switch status {
+	case .Ok, .Failed: return failure(.Native)
+	case .Setup: return not_sent(failure(.Native))
+	case .Launch: return not_sent(failure(.App))
+	case .Timeout: return failure(.Timeout)
+	case .Too_Large: return failure(.Too_Large)
+	case .Memory: return failure(.Memory)
+	case .Unsupported: return not_sent(failure(.Platform))
+	}
+	return failure(.Native)
 }
 
 // Why a script stopped.
@@ -241,8 +267,14 @@ paged :: proc(sys: ^System, r: ^Request, body: string, $T: typeid, allocator: me
 	reply, f := exchange(sys, r, body, Page_Reply(T), allocator)
 	if f.status != .Ok {return nil, f}
 	if len(reply.items) > r.first {return nil, failure(.Native)}
+	// A continuation never ends in an empty page (A8), and a first page that has
+	// more has an item to show.
+	if len(reply.items) == 0 {
+		if r.offset > 0 {return nil, failure(.Changed)}
+		if reply.more {return nil, failure(.Native)}
+	}
 	page := Page(T){items = reply.items}
-	if reply.more && len(reply.items) > 0 {
+	if reply.more {
 		next := r.offset + len(reply.items)
 		if next > MAX_OFFSET {return nil, failure(.Too_Large)}
 		cursor, ok := cursor_write(r, next, allocator)
@@ -347,6 +379,7 @@ read :: proc(sys: ^System, r: ^Request, out: ^strings.Builder, allocator: mem.Al
 	if watched.failed {
 		short := failure(.Memory)
 		short.untouched = f.status != .Ok && f.untouched
+		short.unreaped = f.unreaped // the child may still run, whatever ran short
 		return short
 	}
 	if f.status != .Ok {return f}

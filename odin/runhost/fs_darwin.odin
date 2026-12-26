@@ -87,21 +87,34 @@ named_meta :: proc(dir: i32, name: cstring) -> (device: u64, inode: u64, links: 
 	return 0, 0, 0, 0, 0, 0, false, false
 }
 
-// One no-follow lookup decides a reservation name. Only ENOENT means absent.
-// Any entry, even a dangling link, means occupied. A hard error is never
-// retried into absence.
+// One lookup of a name: found, or the errno. A test replaces the native one to
+// count and to fail.
 @(private)
-observe_name :: proc(dir: i32, name: string) -> Name_State {
+Name_Probe :: #type proc(ctx: rawptr, dir: i32, name: cstring) -> (found: bool, err: i32)
+
+@(private = "file")
+native_name_probe :: proc(ctx: rawptr, dir: i32, name: cstring) -> (found: bool, err: i32) {
+	s: posix.stat_t
+	if sys_lstatat(posix.FD(dir), name, &s) == .OK {return true, 0}
+	return false, i32(rh_errno()^)
+}
+
+// One no-follow lookup decides a name, a reservation or the cancel marker. Only
+// ENOENT means absent. Any entry, even a dangling link, means occupied. A hard
+// error is never retried into absence.
+@(private)
+observe_name :: proc(dir: i32, name: string, probe: Name_Probe = nil, ctx: rawptr = nil) -> Name_State {
 	nbuf, ok := name_buffer(name)
 	if !ok || dir < 0 {
 		return .Unknown
 	}
 	for _ in 0 ..= 16 {
-		s: posix.stat_t
-		if sys_lstatat(posix.FD(dir), cname_of(&nbuf), &s) == .OK {
+		look: Name_Probe = native_name_probe
+		if probe != nil {look = probe}
+		found, err := look(ctx, dir, cname_of(&nbuf))
+		if found {
 			return .Occupied
 		}
-		err := rh_errno()^
 		if err == ENOENT {
 			return .Absent
 		}
@@ -602,47 +615,61 @@ write_immutable :: proc(dir: i32, name: string, data: []u8, device: u64) -> st.R
 read_private_file :: proc(
 	dir: i32, name: string, dst: []u8, want_size: int, device: u64,
 ) -> (n: int, reason: st.Reason) {
+	fd: i32
+	fd, n, reason = open_private_file(dir, name, dst, want_size, device)
+	close_fd(fd)
+	return
+}
+
+// The same read, leaving the verified descriptor with the caller, who closes it
+// with close_fd. Every refusal returns -1.
+@(private)
+open_private_file :: proc(
+	dir: i32, name: string, dst: []u8, want_size: int, device: u64,
+) -> (opened_fd: i32, n: int, reason: st.Reason) {
+	opened_fd = -1
 	nbuf, ok := name_buffer(name)
 	cname := cname_of(&nbuf)
 	if !ok || dir < 0 {
-		return 0, .Invalid
+		return -1, 0, .Invalid
 	}
 	fd := i32(sys_openat(posix.FD(dir), cname, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {
 		err := rh_errno()^
 		if err == ENOENT {
-			return 0, .Missing
+			return -1, 0, .Missing
 		}
 		if err == ELOOP || err == ENOTDIR || err == 13 {
-			return 0, .Policy
+			return -1, 0, .Policy
 		}
-		return 0, .IO
+		return -1, 0, .IO
 	}
-	defer posix.close(posix.FD(fd))
+	keep := false
+	defer if !keep {posix.close(posix.FD(fd))}
 	// The file's own device must equal the expected (root) device;
 	// comparing the expectation to itself checked nothing.
 	if !file_binding_ok(dir, name, fd, device) {
-		return 0, .Policy
+		return -1, 0, .Policy
 	}
 	_, ino, _, size, _, _, mok := fd_meta(fd)
 	if !mok || ino == 0 {
-		return 0, .Policy
+		return -1, 0, .Policy
 	}
 	if want_size > 0 && int(size) != want_size {
-		return 0, .Bad_Result
+		return -1, 0, .Bad_Result
 	}
 	if int(size) > len(dst) {
-		return 0, .Bad_Result
+		return -1, 0, .Bad_Result
 	}
 	got, rok := read_exact_fd(fd, dst[:size])
 	if !rok || got != int(size) {
-		return 0, .IO
+		return -1, 0, .IO
 	}
 	// Bounded exact EOF: one more byte must not exist.
 	extra: [1]u8
 	n2, rok2 := read_exact_fd(fd, extra[:])
 	if !rok2 || n2 != 0 {
-		return 0, .IO
+		return -1, 0, .IO
 	}
 	// Revalidate after I/O: descriptor and name must still bind the
 	// same private inode at the same size.
@@ -650,9 +677,23 @@ read_private_file :: proc(
 	_, nino2, _, nsize2, _, _, nmok2, nfound2 := named_meta(dir, cname)
 	if !mok2 || !nfound2 || !nmok2 || ino2 != ino || nino2 != ino ||
 	   size2 != size || nsize2 != size || !file_binding_ok(dir, name, fd, device) {
-		return 0, .Policy
+		return -1, 0, .Policy
 	}
-	return int(size), .None
+	keep = true
+	return fd, int(size), .None
+}
+
+// A descriptor from open_private_file read once more into dst, which has the
+// size it then had: still the named private file and still those bytes.
+@(private)
+private_file_unchanged :: proc(dir: i32, name: string, fd: i32, device: u64, dst: []u8, digest: [32]u8) -> bool {
+	if !file_binding_size_ok(dir, name, fd, device, u64(len(dst))) {return false}
+	if posix.lseek(posix.FD(fd), 0, .SET) != 0 {return false}
+	got, read_ok := read_exact_fd(fd, dst)
+	if !read_ok || got != len(dst) || sha256(dst) != digest {return false}
+	extra: [1]u8
+	more, more_ok := read_exact_fd(fd, extra[:])
+	return more_ok && more == 0 && file_binding_size_ok(dir, name, fd, device, u64(len(dst)))
 }
 
 @(private)

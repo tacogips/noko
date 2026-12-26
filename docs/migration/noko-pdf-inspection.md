@@ -81,7 +81,9 @@ Walk tokens with checked offsets and bounded stacks. Match every live xref
 entry to its object and generation. Reject duplicate keys, overlaps, gaps
 containing unexplained syntax, missing references and trailing revisions.
 Use direct integer stream lengths and exact delimiters. Never scan payload
-bytes for syntax. Check catalog, page parents, Kids, Counts, boxes, name
+bytes for syntax. After parsing, require every indirect reference in the
+file, also one that nothing visits, to name a live object with its
+generation, and charge each like a visit. Check catalog, page parents, Kids, Counts, boxes, name
 pairs, file specifications and resource types. Track active traversal paths
 separately from shared references. Treat parent links as checked back edges.
 Reject cycles, inconsistent counts, native disagreement and ambiguous input.
@@ -132,14 +134,26 @@ Generate distinct ASCII leaves such as `attachment-0000.bin` and
 Precompute the manifest and validate all budgets before staging. Create an
 exclusive private sibling directory inside the grant. Use descriptor-relative
 exclusive no-follow creates with mode 0600. Handle short writes. Close and
-reopen each staged regular file without following links. Check identity,
-single link, exact length, every byte against the validated source and EOF.
-Check the complete staged set. Only then allow one atomic no-replace
+reopen each staged regular file without following links and without
+blocking. Require the identity recorded from the creating descriptor, the
+owner, mode 0600, a single link, exact length, every byte against the
+validated source, EOF and a successful close. Check the complete staged set,
+then recheck the stage and file names without following links. Only then allow one atomic no-replace
 directory rename with Darwin `renameatx_np` and `RENAME_EXCL`. Fail closed
 if unavailable. Never use a check followed by ordinary replacing rename.
 
-Before commit, failure leaves no published batch. Remove only known owned
-staging entries. Report cleanup failure and possible private residue.
+Before commit, failure leaves no published batch. Remove a staging entry only
+while its name still is the recorded one. Leave anything else and report it.
+A creation that fails after making an entry reports whether it may remain;
+an existing name is never removed, and only
+a collision that made nothing is tried again under another name. A new directory that cannot be opened is
+left in place, whatever the error: without a descriptor its name proves
+nothing. Admit the per-file tables before the
+staging directory exists. Report cleanup failure and possible private residue.
+A directory that does not close after the rename leaves the batch published:
+the command exits 7, warns that the output was published, prints no result
+line and records one failed report. A directory listing whose stream does not
+close is a failed listing, so nothing is renamed.
 Never remove a competitor or roll back a committed directory. Commit is
 the visibility boundary. No crash durability guarantee.
 

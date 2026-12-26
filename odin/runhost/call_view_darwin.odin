@@ -120,19 +120,29 @@ call_render_row :: proc(b: ^Builder, tree: ^Call_Tree, item: ^Call_Item, status:
 	bput(b, "\"}")
 }
 
-// Only the root of a run with calls has the member. On a terminal run the pool
-// is drained first, so every child has committed its own end before it is read.
+// Only the root of a run with calls has the member; a root that has tried no
+// call yet shows a total of zero. On a terminal run the pool is drained first,
+// so every child has committed its own end before it is read. False means the
+// member could not be produced: `out` holds the error and there is no report.
+// Nothing is retried and no effect is repeated.
 @(private)
-fill_calls :: proc(s: ^Session, v: ^View) {
+fill_calls :: proc(s: ^Session, v: ^View, out: ^Report) -> bool {
 	tree := s.calls.tree
-	if s.calls.frame != nil || tree == nil || tree.calls_fd < 0 {return}
+	if s.calls.frame != nil || tree == nil || tree.calls_fd < 0 {return true}
 	terminal := is_terminal(s)
 	if terminal {drain_slots(s)}
 	items, err := new(Call_Items, s.a)
-	if err != nil {return}
+	if err != nil {
+		report_error(out, "out_of_memory")
+		return false
+	}
 	defer free(items, s.a)
 	items.tree = tree
-	if !call_entries(tree.calls_fd, items, call_collect) {return}
+	entries := tree.entries if tree.entries != nil else call_entries
+	if !entries(tree.calls_fd, items, call_collect) {
+		set_store_error(out, .IO, .Read)
+		return false
+	}
 	rows := items.rows[:items.n]
 	slice.sort_by(rows, call_item_less)
 	b := Builder{buf = v.calls[:], ok = true}
@@ -144,5 +154,10 @@ fill_calls :: proc(s: ^Session, v: ^View) {
 		call_render_row(&b, tree, &rows[i], call_status(tree, &rows[i], terminal))
 	}
 	bput(&b, "]}")
-	if b.ok {v.calls_n = b.n}
+	if !b.ok {
+		set_store_error(out, .Limit, .Validate)
+		return false
+	}
+	v.calls_n = b.n
+	return true
 }

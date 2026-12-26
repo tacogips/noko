@@ -10,7 +10,6 @@ package runhost
 import "core:mem"
 import "core:sys/posix"
 import "core:testing"
-import ph "../planhost"
 
 @(private = "file")
 LITERAL :: `{"format":"noko-local-v1","id":"t","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"go"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
@@ -100,7 +99,7 @@ cat_platform :: proc(c: ^Cat_Run_Ctx) -> Platform {
 }
 
 @(private = "file")
-literal_fake :: proc(t: ^testing.T, source: string, id: string, seq: i64, in_: ph.Inputs, agent: bool) -> (f: Fake_Cat, ok: bool) {
+literal_fake :: proc(t: ^testing.T, source: string, id: string, seq: i64, in_: Inputs, agent: bool) -> (f: Fake_Cat, ok: bool) {
 	src := transmute([]u8)source
 	ad, code := admit_source_inputs(src, in_, agent, context.allocator)
 	if !testing.expect_value(t, code, "") {return}
@@ -200,9 +199,9 @@ catalog_parse_accepts_only_the_designed_forms :: proc(t: ^testing.T) {
 	_, rs_kind := parse_request("resume", {"--store", "/tmp/store-x", "--run-id", "9", "--catalog-snapshot", TOKEN_T3})
 	testing.expect(t, rs_kind == .Usage)
 	// Input capacity is bounded before any store.
-	many: [2 + 2 * (ph.MAX_INPUT_BINDINGS + 1)]string
+	many: [2 + 2 * (MAX_INPUT_BINDINGS + 1)]string
 	many[0], many[1] = "--catalog-snapshot", TOKEN_T3
-	for i in 0 ..< ph.MAX_INPUT_BINDINGS + 1 {
+	for i in 0 ..< MAX_INPUT_BINDINGS + 1 {
 		many[2 + 2 * i], many[3 + 2 * i] = "--param", "p=v"
 	}
 	big: [4 + len(many)]string
@@ -226,7 +225,7 @@ catalog_typed_requests_are_checked :: proc(t: ^testing.T) {
 	bad.file = "wf.json"
 	testing.expect(t, !validate_request(bad))
 	bad = req
-	bad.inputs.n_pairs = ph.MAX_INPUT_BINDINGS + 1
+	bad.inputs.n_pairs = MAX_INPUT_BINDINGS + 1
 	testing.expect(t, !validate_request(bad))
 	bad = req
 	bad.op = .Status
@@ -390,10 +389,10 @@ catalog_release_failure_keeps_commit_and_refuses_launch :: proc(t: ^testing.T) {
 catalog_inputs_bind_the_run_and_must_be_resupplied :: proc(t: ^testing.T) {
 	tmpl: [posix.PATH_MAX + 1]u8
 	root := fixture_store(t, &tmpl, "/rh-cat-XXXXXX")
-	set: ph.Input_Set
-	testing.expect_value(t, ph.input_add_binding(&set, "p", "a=b é"), ph.Input_Error.None)
-	testing.expect_value(t, ph.input_add_dependency(&set, "db"), ph.Input_Error.None)
-	f, ok := literal_fake(t, PARAMETERIZED, "w", 5, ph.input_view(&set), false)
+	set: Input_Set
+	testing.expect_value(t, input_add_binding(&set, "p", "a=b é"), Input_Error.None)
+	testing.expect_value(t, input_add_dependency(&set, "db"), Input_Error.None)
+	f, ok := literal_fake(t, PARAMETERIZED, "w", 5, input_view(&set), false)
 	if !ok {return}
 	// Missing, surplus and unknown inputs fail before any store exists.
 	for extra in ([?][]string{

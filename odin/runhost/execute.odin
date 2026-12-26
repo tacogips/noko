@@ -5,9 +5,9 @@ package runhost
 // operation. Cleanup drains workers, closes the owner with its token,
 // restores signals and releases every allocation exactly once.
 
+import crun "../containerrun"
 import fr "../flowrun"
 import ms "../modelswitch"
-import ph "../planhost"
 import rc "../recovery"
 import rs "../runstate"
 import st "../runstore"
@@ -70,6 +70,10 @@ Session :: struct {
 	review:      ^rs.Review_Workspace,
 	stamp:       st.Stamp,
 	summary:     st.Summary,
+	// Head inspections of receipt publication. Each one scans the image twice.
+	// The successor ones are those that decode the final record only.
+	receipt_inspects: u64,
+	receipt_successor_inspects: u64,
 	pool:        ^fr.Effect_Pool,
 	clock_ctx:   Clock_Ctx,
 	slots:       [fr.MAX_CONCURRENCY]Slot_State,
@@ -78,6 +82,17 @@ Session :: struct {
 	has_grant:   bool,
 	grant:       fr.Grant,
 	armed:       bool,
+	// A fresh root armed its signals before admission, so a stop reaches the
+	// engine probes of the root and of every callee (call_probe_open). A live
+	// root resume or continue sets it for its own probes.
+	stops_probes: bool,
+	// The caller of the probes settles a stop it observed there: a joined
+	// cancellation then sets probe_stopped and reports nothing.
+	recovers_stop, probe_stopped: bool,
+	// What the engine probes of the root's and the callees' admission share.
+	// lifetime: a local of execute, set only while those checks run; nil gives
+	// each probe list an allowance of its own.
+	probes:       ^crun.Allowance,
 	force_cancel: bool,
 	// In-place model selection (opted-in runs only; see model.odin).
 	model_on:    bool,
@@ -212,6 +227,7 @@ validate_request :: proc(req: Request) -> bool {
 			return false
 		}
 	}
+	if _, pinned := req.selected.?; pinned && req.op != .Cancel {return false}
 	switch req.op {
 	case .Run:
 		if !req.has_snapshot && (len(req.file) == 0 || !no_nul(req.file)) {
@@ -346,6 +362,19 @@ execute_with_host :: proc(
 	return exit_for_report(out)
 }
 
+// Arms the stop signals of this session once; cleanup_session disarms them
+// once. False reports the refusal.
+@(private)
+arm_signals :: proc(s: ^Session, out: ^Report) -> bool {
+	if s.armed || s.platform.arm == nil {return true}
+	if !s.platform.arm(s.platform.ctx) {
+		report_error(out, "io")
+		return false
+	}
+	s.armed = true
+	return true
+}
+
 @(private)
 cleanup_session :: proc(s: ^Session) {
 	a := s.a
@@ -455,6 +484,14 @@ acquire_existing_owner :: proc(s: ^Session) -> st.Status {
 	return ist
 }
 
+// The owner for the first attempt and every retry of a cancel. With a selected
+// plan a missing permanent lock is Missing and is never created.
+@(private)
+acquire_cancel_owner :: proc(s: ^Session) -> st.Status {
+	if _, selected := s.req.selected.?; selected {return acquire_existing_owner(s)}
+	return acquire_owner(s)
+}
+
 @(private)
 make_pool :: proc(s: ^Session, start_ms: u64, budget_ms: u64) -> bool {
 	pool, err := new(fr.Effect_Pool, s.a)
@@ -462,7 +499,7 @@ make_pool :: proc(s: ^Session, start_ms: u64, budget_ms: u64) -> bool {
 		return false
 	}
 	s.pool = pool
-	if !fr.effect_pool_create(pool, s.a, s.identity.run_id, start_ms, budget_ms, session_clock_now, &s.clock_ctx) {
+	if !fr.effect_pool_create(pool, s.a, s.identity.run_id, start_ms, budget_ms, session_clock_now, &s.clock_ctx, session_clock_sample) {
 		return false
 	}
 	return true
@@ -522,7 +559,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 		catalog_cut(CATALOG_CUT_AFTER_SELECT)
-		ad, acode = admit_source_inputs(s.source, ph.input_view(&s.req.inputs), supplied, s.a)
+		ad, acode = admit_source_inputs(s.source, input_view(&s.req.inputs), supplied, s.a)
 	} else {
 		if s.calls.frame != nil {
 			ad, acode = admit_bound(s.source, s.calls.frame.bindings[:s.calls.frame.n_bindings], s.a)
@@ -668,7 +705,18 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	// Every check of the machine for the root and all callees, before anything
 	// durable exists.
-	if !step_preflight(s, out, true) || !calls_preflight(s, out) {
+	// Admission probes a container engine when anything in the tree starts a
+	// container. The signals are armed first, so that a stop reaches the probes.
+	if s.calls.frame == nil && .Container in tree_need(s) {
+		if !arm_signals(s, out) {return}
+		s.stops_probes = true
+	}
+	// The engine probes of the root and of every callee share one allowance.
+	allowance := crun.Allowance{now = s.platform.raw_now, ctx = s.platform.ctx}
+	s.probes = &allowance
+	checked := step_preflight(s, out, true) && calls_preflight(s, out)
+	s.probes = nil
+	if !checked {
 		return
 	}
 	// The grant is sealed here once, before the first directory, so no crash can
@@ -702,13 +750,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	s.root_fd = root_fd
 	s.device = device
 	s.inode = inode
-	if s.platform.arm != nil {
-		if !s.platform.arm(s.platform.ctx) {
-			report_error(out, "io")
-			return
-		}
-		s.armed = true
-	}
+	if !arm_signals(s, out) {return}
 	now, ok_now := now_of(s.platform)
 	boot, ok_boot := boot_of(s.platform)
 	if !ok_now || !ok_boot {
@@ -1017,9 +1059,24 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 @(private)
 now_of :: proc(platform: Platform) -> (u64, bool) {
 	if platform.now_ms == nil {
-		return fr.native_now_ms(), true
+		return native_sample(platform)
 	}
 	return platform.now_ms(platform.ctx)
+}
+
+// One native clock sample: a single read, and zero is a failed one.
+@(private)
+native_sample :: proc(platform: Platform) -> (u64, bool) {
+	ms := platform.raw_now(platform.ctx) if platform.raw_now != nil else fr.native_now_ms()
+	return ms, ms != 0
+}
+
+// The CLI sample: the native one, valid only with a readable boot session.
+@(private)
+cli_sample :: proc(platform: Platform, boot: proc() -> ([16]u8, bool)) -> (u64, bool) {
+	_, booted := boot()
+	ms, read := native_sample(platform)
+	return ms, booted && read
 }
 
 @(private)
@@ -1072,7 +1129,9 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			ist = acquire_owner(s)
 		}
 	} else {
-		ist = acquire_owner(s)
+		// A cancel of a selected plan must not create the lock either: a foreign
+		// binding under this id has to stay exactly as it was.
+		ist = acquire_cancel_owner(s)
 	}
 	if ist.reason == .Busy && req.op == .Cancel && s.guard == nil {
 		if !cancel_busy(s, out) {
@@ -1116,6 +1175,12 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	}
 	if n != BINDING_BYTES {
 		set_store_error(out, .Corrupt, .Read)
+		return
+	}
+	// Under the owner, before any binding route and before any write. A busy
+	// cancel reads the binding again here, under the owner it then holds.
+	if !selected_binding_ok(req, binding_buf[:]) {
+		set_store_error(out, .Identity_Mismatch, .Validate)
 		return
 	}
 	if binding_is_review(binding_buf[:]) {
@@ -1312,7 +1377,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	acode: string
 	if s.is_catalog {
 		// Frozen bytes recompiled with the resupplied inputs. No catalog read.
-		ad, acode = admit_source_inputs(source_buf[:sn], ph.input_view(&s.req.inputs), true, s.a)
+		ad, acode = admit_source_inputs(source_buf[:sn], input_view(&s.req.inputs), true, s.a)
 	} else if s.calls.frame != nil {
 		ad, acode = admit_bound(source_buf[:sn], s.calls.frame.bindings[:s.calls.frame.n_bindings], s.a)
 	} else {
@@ -1542,8 +1607,27 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			// Leftovers are removed before any recovery write, so a repeat
 			// follows a confirmed absence. A safety resume checks only what the
 			// removal needs.
-			if !step_preflight(s, out, !safety) {return}
+			// A signal ends the probes of a live root resume or continue. The
+			// cancellation, joined with its guard, is no refusal: the stop goes on
+			// to a safety recovery, which checks nothing more and repeats nothing.
+			s.recovers_stop = req.op != .Reconcile && !safety && s.calls.frame == nil
+			if s.recovers_stop {s.stops_probes = true}
+			ready := step_preflight(s, out, !safety)
+			stopped := s.recovers_stop && s.probe_stopped
+			if s.recovers_stop {s.stops_probes, s.recovers_stop = false, false}
+			if !ready && !stopped {return}
+			// The removal observes no stop and precedes every recovery write.
 			if plan.containers > 0 && !container_sweep(s, out) {return}
+			// The stop seen in a probe is retained for the sample below.
+			if stopped {s.force_cancel = true}
+			// The engine probes and the sweep take time. A resume or continue
+			// that began live samples again, so that a stop which arrived
+			// meanwhile reaches the recovery and nothing is authorized. An
+			// earlier safety-only sample is the one that stays.
+			if req.op != .Reconcile && !safety && .Container in need {
+				sample, lost = current_sample(s)
+				if safety_only(s, sample, lost) {safety, live = true, {}}
+			}
 			if s.calls.frame == nil && s.calls.tree != nil {
 				s.calls.tree.endpoint = s.container.endpoint
 				s.calls.tree.targets = s.targets[:]
@@ -1688,6 +1772,11 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 		set_store_error(out, breason, .Read)
 		return false
 	}
+	// Before the marker, which goes into the directory these bytes came from.
+	if !selected_binding_ok(req, binding_buf[:]) {
+		set_store_error(out, .Identity_Mismatch, .Validate)
+		return false
+	}
 	if binding_is_review(binding_buf[:]) {
 		report_error(out, REVIEW_BINDING_REJECTED)
 		return false
@@ -1797,7 +1886,7 @@ cancel_mark_and_wait :: proc(s: ^Session, out: ^Report, host_fd: i32) -> bool {
 		} else {
 			fr.native_wait_ms(20)
 		}
-		ist := acquire_owner(s)
+		ist := acquire_cancel_owner(s)
 		if ist.reason == .None {
 			return true
 		}

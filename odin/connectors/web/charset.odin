@@ -60,12 +60,10 @@ allowed_rune :: proc "contextless" (r: rune) -> bool {
 	return true
 }
 
-// W7: removes controls, bidirectional controls and tag characters, turns CR LF
-// and CR into LF and makes every invalid sequence U+FFFD.
-@(private)
-clean_text :: proc(s: string, allocator := context.allocator) -> (string, Status) {
-	out, err := make([dynamic]u8, 0, len(s) + 4, allocator)
-	if err != nil {return "", .Memory}
+// Writes the clean form of s into out and returns its length. With no out it only
+// measures, so the caller can allocate exactly that.
+@(private = "file")
+clean_into :: proc(s: string, out: []u8) -> (n: int) {
 	for i := 0; i < len(s); {
 		c := s[i]
 		if c < 0x80 {
@@ -74,18 +72,30 @@ clean_text :: proc(s: string, allocator := context.allocator) -> (string, Status
 				if i < len(s) && s[i] == '\n' {continue}
 				c = '\n'
 			}
-			if allowed_rune(rune(c)) {
-				if _, e := append(&out, c); e != nil {return "", .Memory}
-			}
+			if !allowed_rune(rune(c)) {continue}
+			if out != nil {out[n] = c}
+			n += 1
 			continue
 		}
 		r, size := utf8.decode_rune_in_string(s[i:])
 		i += size
 		if !allowed_rune(r) {continue}
-		buf, n := utf8.encode_rune(r)
-		if _, e := append(&out, ..buf[:n]); e != nil {return "", .Memory}
+		buf, width := utf8.encode_rune(r)
+		if out != nil {copy(out[n:], buf[:width])}
+		n += width
 	}
-	return string(out[:]), .Ok
+	return
+}
+
+// W7: removes controls, bidirectional controls and tag characters, turns CR LF
+// and CR into LF and makes every invalid sequence U+FFFD. The text is one exact
+// allocation of the caller's.
+@(private)
+clean_text :: proc(s: string, allocator := context.allocator) -> (string, Status) {
+	out, err := make([]u8, clean_into(s, nil), allocator)
+	if err != nil {return "", .Memory}
+	clean_into(s, out)
+	return string(out), .Ok
 }
 
 // 0x80 to 0x9F of windows-1252; the five unassigned bytes are C1 controls.
@@ -95,17 +105,25 @@ WINDOWS_1252 := [32]rune {
 	0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178,
 }
 
+// The UTF-8 of a windows-1252 body, one exact allocation of the caller's.
 @(private)
-from_1252 :: proc(body: []u8, allocator := context.allocator) -> (string, Status) {
-	out, err := make([dynamic]u8, 0, len(body) + 16, allocator)
-	if err != nil {return "", .Memory}
-	for b in body {
-		r := rune(b)
-		if b >= 0x80 && b < 0xa0 {r = WINDOWS_1252[b - 0x80]}
-		buf, n := utf8.encode_rune(r)
-		if _, e := append(&out, ..buf[:n]); e != nil {return "", .Memory}
+from_1252 :: proc(body: []u8, allocator := context.allocator) -> ([]u8, Status) {
+	rune_of :: proc(b: u8) -> rune {
+		return WINDOWS_1252[b - 0x80] if b >= 0x80 && b < 0xa0 else rune(b)
 	}
-	return string(out[:]), .Ok
+	size := 0
+	for b in body {
+		_, width := utf8.encode_rune(rune_of(b))
+		size += width
+	}
+	out, err := make([]u8, size, allocator)
+	if err != nil {return nil, .Memory}
+	n := 0
+	for b in body {
+		buf, width := utf8.encode_rune(rune_of(b))
+		n += copy(out[n:], buf[:width])
+	}
+	return out, .Ok
 }
 
 // The value of name="..." or name=... in tag, any case.
@@ -223,18 +241,24 @@ decode_body :: proc(body: []u8, content_type: string, allocator := context.alloc
 		chosen = utf8.valid_string(string(data)) ? {"", "utf-8", ""} : {"", "windows-1252", ""}
 	}
 
-	decoded: string
+	// The owners of the decoded form live until it is cleaned; UTF-8 borrows body.
+	wide: []u8
+	converted: [dynamic]u8
+	defer delete(wide)
+	defer delete(converted)
+	decoded := string(data)
 	switch {
 	case chosen.iconv != "":
-		decoded, st = from_iconv(data, chosen.iconv, context.allocator)
+		converted, st = from_iconv(data, chosen.iconv, context.allocator)
+		decoded = string(converted[:])
 	case chosen.name == "windows-1252":
-		decoded, st = from_1252(data, context.allocator)
+		wide, st = from_1252(data, context.allocator)
+		decoded = string(wide)
 	case:
-		decoded = string(data)
+		st = .Ok
 	}
-	defer if raw_data(decoded) != raw_data(data) {delete(decoded)}
 	if st != .Ok {return "", "", "", st}
-	text, st = clean_text(decoded, allocator)
-	if st != .Ok {return "", "", "", st}
-	return text, chosen.name, source, .Ok
+	cleaned, cleaned_st := clean_text(decoded, allocator)
+	if cleaned_st != .Ok {return "", "", "", cleaned_st}
+	return cleaned, chosen.name, source, .Ok
 }

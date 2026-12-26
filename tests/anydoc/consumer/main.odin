@@ -322,13 +322,27 @@ scenario_limits :: proc(env: Env) {
 
 // ---- scenario G: rejection before any file access ----------------------------------------
 
-hook_calls: int
+// Stats of a leaf by name, counted in hook builds around the rejections.
+leaf_stats: int
+
+leaf_hook :: proc(ctx: rawptr, stage: local.Stage, index: int) {
+	if stage == .Before_Leaf {leaf_stats += 1}
+}
 
 scenario_reject :: proc(env: Env) {
 	valid := []string{"basic.csv"}
 	bad_last := []string{"basic.csv", "notes.txt", "a/b"}
 	dup := []string{"basic.csv", "basic.csv"}
-	before := hook_calls
+	when local.HOOKS {
+		local.set_hook(local.Hook{ctx = nil, call = leaf_hook})
+		// The observer is live: a valid batch reaches its leaf.
+		seen, seen_rej := run_batch(env.dirfd, .Convert, .Stop, valid, base_limits())
+		check(seen_rej == .None && seen.completed == 1, "reject control: %v", seen_rej)
+		anydoc.batch_release(&seen)
+		check(leaf_stats > 0, "reject control: the observer saw no leaf")
+		leaf_stats = 0
+	}
+	defer when local.HOOKS {local.set_hook({})}
 	// A descriptor that is not a directory: the grant looks present, so only the order of
 	// checks decides whether names or the directory are judged first.
 	filefd := i32(posix.open(strings.clone_to_cstring(fmt.tprintf("%s/basic.csv", env.dir), context.temp_allocator), {}))
@@ -374,6 +388,7 @@ scenario_reject :: proc(env: Env) {
 		b, rej := local.run(&req, &grant, nil)
 		check(rej == c.want, "reject case %d: got %v want %v", i, rej, c.want)
 		check(b.items == nil && b.arena == nil && b.completed == 0, "reject case %d: returned a batch", i)
+		check(leaf_stats == 0, "reject case %d: %d leaf stats", i, leaf_stats)
 		anydoc.batch_release(&b)
 	}
 	// A nil grant, a public directory and a non-directory descriptor.
@@ -396,7 +411,7 @@ scenario_reject :: proc(env: Env) {
 	check(rej == .Bad_Directory, "public directory: %v", rej)
 	anydoc.batch_release(&b)
 	posix.close(posix.FD(pubfd))
-	check(hook_calls == before, "a rejected batch reached a file (%d hook calls)", hook_calls - before)
+	check(leaf_stats == 0, "a rejected batch reached a file (%d leaf stats)", leaf_stats)
 }
 
 // ---- scenario H/I: allocation faults, handle balance, no aliasing -------------------------
@@ -507,6 +522,8 @@ Race_Mode :: enum {
 	Grow_After_Read,
 	Shrink_After_Read,
 	Chmod_After_Read,
+	Replace_After_Open,
+	Replace_After_Read,
 }
 
 Race :: struct {
@@ -515,6 +532,9 @@ Race :: struct {
 	target:  string, // the leaf the hook attacks
 	counter: int,
 	opens:   int,
+	content: string, // what a replacement of the target holds
+	swapped: bool, // the sole name of the first item's file was replaced
+	reads:   int, // After_Read of the first item
 }
 
 race: Race
@@ -542,8 +562,8 @@ fresh_file :: proc(target, content: string) -> bool {
 fresh_swap :: proc() -> bool {return fresh_file("swap.csv", "a,b\n1,2\n")}
 
 race_hook :: proc(ctx: rawptr, stage: local.Stage, index: int) {
-	hook_calls += 1
 	if stage == .After_Open {race.opens += 1}
+	if stage == .After_Read && index == 0 {race.reads += 1}
 	swap := path_in(race.target)
 	n := race.counter
 	switch race.mode {
@@ -577,6 +597,10 @@ race_hook :: proc(ctx: rawptr, stage: local.Stage, index: int) {
 		if stage == .After_Read {_ = posix.truncate(swap, 2)}
 	case .Chmod_After_Read:
 		if stage == .After_Read {_ = posix.chmod(swap, transmute(posix.mode_t)u16(0o644))}
+	case .Replace_After_Open:
+		if stage == .After_Open && index == 0 {race.swapped = fresh_file(race.target, race.content)}
+	case .Replace_After_Read:
+		if stage == .After_Read && index == 0 {race.swapped = fresh_file(race.target, race.content)}
 	}
 }
 
@@ -611,20 +635,163 @@ scenario_races :: proc(env: Env) {
 			{.Grow_After_Read, .Io},
 			{.Shrink_After_Read, .Io},
 			{.Chmod_After_Read, .Denied},
+			{.Replace_After_Open, .Io},
+			{.Replace_After_Read, .Io},
 		}
+		race.content = "a,b\n1,2\n"
 		pair := []string{"swap.csv", "basic.csv"}
 		for c in table {
 			check(fresh_swap(), "race %v: cannot prepare swap.csv", c.mode)
 			race.mode = c.mode
+			race.swapped = false
 			b, rej := run_batch(env.dirfd, .Convert, .Continue, pair, base_limits())
 			check(rej == .None && b.completed == 2, "race %v: completed %d", c.mode, b.completed)
 			check(b.items[0].failure == c.want, "race %v: got %v want %v", c.mode, b.items[0].failure, c.want)
 			if c.want != .None {check(len(b.items[0].markdown) == 0, "race %v: converted a refused file", c.mode)}
 			if c.want == .None {check(string(b.items[0].markdown) == "| a | b |\n| --- | --- |\n| 1 | 2 |", "race none: %q", string(b.items[0].markdown))}
 			check(b.items[1].failure == .None && string(b.items[1].markdown) == string(golden(env, "basic.out")), "race %v: next item disturbed", c.mode)
+			if c.mode == .Replace_After_Open || c.mode == .Replace_After_Read {check(race.swapped, "race %v: no replacement", c.mode)}
 			anydoc.batch_release(&b)
 		}
 		race.mode = .None
+		detect_races(env)
+		close_faults(env)
+	}
+}
+
+// The input of one item does not close. `failed` counts the closes asked about.
+Close_Fault :: struct {
+	index:  int,
+	closes: [2]int,
+}
+
+close_fails :: proc(ctx: rawptr, index: int) -> bool {
+	f := (^Close_Fault)(ctx)
+	if index >= 0 && index < len(f.closes) {f.closes[index] += 1}
+	return index == f.index
+}
+
+// A failed close turns a successful item into Io with no format and no Markdown,
+// keeps every debit and leaves the policy to the state machine. A refused item
+// keeps its refusal.
+close_faults :: proc(env: Env) {
+	when local.HOOKS {
+		Case :: struct {
+			op:          anydoc.Operation,
+			first, next: string,
+		}
+		// The two names differ: admission refuses a duplicate before anything is opened.
+		cases := [?]Case {
+			{.Detect, "japanese.csv", "basic.csv"},
+			{.Detect, "ten-0.epub", "basic.csv"},
+			{.Convert, "japanese.csv", "basic.csv"},
+			{.Convert, "ten-0.epub", "basic.csv"},
+		}
+		fault: Close_Fault
+		// lifetime: `fault` outlives the hook, which is restored before it ends.
+		local.set_hook(local.Hook{ctx = &fault, close_fails = close_fails})
+		defer local.set_hook(local.Hook{ctx = nil, call = race_hook})
+		fds_before := count_fds()
+		for c in cases {
+			names := []string{c.first, c.next}
+			// The clean batch keeps its arena until the suffix has been compared.
+			fault = {index = -1}
+			clean, clean_rej := run_batch(env.dirfd, c.op, .Continue, names, base_limits())
+			defer anydoc.batch_release(&clean)
+			if !two_slots(clean, clean_rej, "clean", c.op, c.first) {continue}
+			check(clean.completed == 2 && clean.succeeded == 2 && fault.closes == {1, 1}, "close %v %s: clean run %d %d %v", c.op, c.first, clean.completed, clean.succeeded, fault.closes)
+
+			fault = {index = 0}
+			b, rej := run_batch(env.dirfd, c.op, .Continue, names, base_limits())
+			defer anydoc.batch_release(&b)
+			if !two_slots(b, rej, "continue", c.op, c.first) {continue}
+			check(b.completed == 2 && b.succeeded == 1 && b.failed == 1, "close %v %s: completed %d succeeded %d", c.op, c.first, b.completed, b.succeeded)
+			check(fault.closes == {1, 1}, "close %v %s: %v closes", c.op, c.first, fault.closes)
+			item := b.items[0]
+			check(item.failure == .Io && item.format == .Unknown && len(item.markdown) == 0, "close %v %s: %v %v", c.op, c.first, item.failure, item.format)
+			check(b.items[1].failure == .None && b.items[1].format == .Csv, "close %v %s: next item disturbed", c.op, c.first)
+			check(string(b.items[1].markdown) == string(clean.items[1].markdown), "close %v %s: next Markdown %q", c.op, c.first, string(b.items[1].markdown))
+			check(b.budget == clean.budget, "close %v %s: budget %v want %v", c.op, c.first, b.budget, clean.budget)
+
+			fault = {index = 0}
+			stopped, stop_rej := run_batch(env.dirfd, c.op, .Stop, names, base_limits())
+			defer anydoc.batch_release(&stopped)
+			if !two_slots(stopped, stop_rej, "stop", c.op, c.first) {continue}
+			check(stopped.completed == 1 && stopped.reason == .Stopped && stopped.items[0].failure == .Io, "close %v %s: stop %d %v", c.op, c.first, stopped.completed, stopped.reason)
+			check(untouched(stopped.items[1]), "close %v %s: suffix touched", c.op, c.first)
+			check(fault.closes == {1, 0}, "close %v %s: stop %v closes", c.op, c.first, fault.closes)
+		}
+
+		// A refusal is not replaced by the failed close.
+		if !fresh_file("swap.csv", "a,b\n1,2\n") {
+			check(false, "close denied: cannot prepare swap.csv")
+		} else {
+			race.target, race.mode = "swap.csv", .Chmod_After_Read
+			fault = {index = 0}
+			local.set_hook(local.Hook{ctx = &fault, call = race_hook, close_fails = close_fails})
+			b, rej := run_batch(env.dirfd, .Convert, .Continue, []string{"swap.csv", "basic.csv"}, base_limits())
+			defer anydoc.batch_release(&b)
+			if two_slots(b, rej, "denied", .Convert, "swap.csv") {
+				check(b.completed == 2 && b.items[0].failure == .Denied, "close denied: %d %v", b.completed, b.items[0].failure)
+				check(fault.closes == {1, 1}, "close denied: %v closes", fault.closes)
+			}
+			race.mode = .None
+			check(fresh_file("swap.csv", "a,b\n1,2\n"), "close denied: cannot restore swap.csv")
+		}
+		check(count_fds() == fds_before, "close faults: %d descriptors before, %d after", fds_before, count_fds())
+	}
+}
+
+// A two-name batch that was admitted has two slots. Anything else is a failure and
+// its slots must not be read.
+two_slots :: proc(b: anydoc.Batch, rej: anydoc.Reject, run: string, op: anydoc.Operation, name: string) -> bool {
+	ok := rej == .None && len(b.items) == 2
+	check(ok, "close %v %s: %s run rejected %v with %d slots", op, name, run, rej, len(b.items))
+	return ok
+}
+
+// Detect reads only a head and still rechecks its descriptor, for text and Office names.
+detect_races :: proc(env: Env) {
+	when local.HOOKS {
+		Target :: struct {
+			name, content: string,
+			format:        anydoc.Format,
+		}
+		targets := [?]Target{{"swap.csv", "a,b\n1,2\n", .Csv}, {"swap.docx", "PK\x03\x04body", .Docx}}
+		Case :: struct {
+			mode: Race_Mode,
+			want: anydoc.Failure,
+		}
+		table := [?]Case{{.None, .None}, {.Grow_After_Read, .Io}, {.Chmod_After_Read, .Denied}, {.Replace_After_Open, .Io}, {.Replace_After_Read, .Io}}
+		for target in targets {
+			race.target, race.content = target.name, target.content
+			reads, input: u64
+			for c in table {
+				check(fresh_file(target.name, target.content), "detect %v: cannot prepare %s", c.mode, target.name)
+				race.mode, race.reads, race.swapped = c.mode, 0, false
+				b, rej := run_batch(env.dirfd, .Detect, .Continue, []string{target.name, "basic.csv"}, base_limits())
+				check(rej == .None && b.completed == 2, "detect %v: completed %d", c.mode, b.completed)
+				if b.completed == 2 {
+					item := b.items[0]
+					check(item.failure == c.want, "detect %s %v: got %v want %v", target.name, c.mode, item.failure, c.want)
+					check(len(item.markdown) == 0, "detect %v: published bytes", c.mode)
+					check(c.want != .None || item.format == target.format, "detect %v: format %v", c.mode, item.format)
+					check(c.want == .None || item.format == .Unknown, "detect %v: stale format %v", c.mode, item.format)
+					check(b.items[1].failure == .None && b.items[1].format == .Csv, "detect %v: next item disturbed", c.mode)
+				}
+				// A file replaced at the open is refused before anything is read or debited.
+				refused_early := c.mode == .Replace_After_Open
+				check(race.reads == (0 if refused_early else 1), "detect %v: %d After_Read hooks", c.mode, race.reads)
+				if c.mode == .Replace_After_Open || c.mode == .Replace_After_Read {check(race.swapped, "detect %v: no replacement", c.mode)}
+				if c.mode == .None {reads, input = b.budget.reads, b.budget.input}
+				if !refused_early {
+					check(b.budget.reads == reads && b.budget.input == input, "detect %v: debits %d %d", c.mode, b.budget.reads, b.budget.input)
+				}
+				anydoc.batch_release(&b)
+			}
+		}
+		race.mode = .None
+		race.target = "swap.csv"
 	}
 }
 

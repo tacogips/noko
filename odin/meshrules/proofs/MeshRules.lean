@@ -69,23 +69,27 @@ structure Ident where
 structure Store where
   cfg : Option Ident
   rows : Nat
+  -- A sub task that is neither pending nor ended.
+  active : Bool
 
 inductive Reply where
-  | none | roleChange | envChange
+  | none | roleChange | envChange | activeWork
   deriving DecidableEq
 
 -- The same order as decide_init.
 def reply (s : Store) (i : Ident) (reset : Bool) : Reply :=
   match s.cfg with
-  | Option.none => .none
+  | Option.none => if reset && s.active then .activeWork else .none
   | Option.some c =>
-    if reset then .none
+    if reset then (if s.active then .activeWork else .none)
     else if c.main ≠ i.main then .roleChange
     else if c.env ≠ i.env then .envChange
     else .none
 
 def step (s : Store) (i : Ident) (reset : Bool) : Store :=
-  if reply s i reset = .none then ⟨Option.some i, if reset then 0 else s.rows⟩ else s
+  if reply s i reset = .none then
+    ⟨Option.some i, if reset then 0 else s.rows, if reset then false else s.active⟩
+  else s
 
 theorem changed_identity_refuses (s : Store) (c i : Ident)
     (stored : s.cfg = Option.some c) (changed : c ≠ i) : reply s i false ≠ .none := by
@@ -110,6 +114,11 @@ theorem refusal_preserves (s : Store) (i : Ident) (reset : Bool)
   · contradiction
   · rfl
 
+theorem active_work_refuses_reset (s : Store) (i : Ident) (busy : s.active = true) :
+    reply s i true ≠ .none := by
+  unfold reply
+  cases s.cfg <;> simp [busy]
+
 -- Local rewrite of a taken branch, independent of core lemma deprecations.
 theorem iteT {c : Prop} {h : Decidable c} (hc : c) {α : Sort u} {t e : α} :
     (ite c t e) = t := by
@@ -119,12 +128,15 @@ theorem iteT {c : Prop} {h : Decidable c} (hc : c) {α : Sort u} {t e : α} :
 
 theorem replacement_idempotent (s : Store) (i : Ident) (reset : Bool)
     (admitted : reply s i reset = .none) : step (step s i reset) i reset = step s i reset := by
-  have stepped : step s i reset = ⟨Option.some i, if reset then 0 else s.rows⟩ := by
+  have stepped : step s i reset =
+      ⟨Option.some i, if reset then 0 else s.rows, if reset then false else s.active⟩ := by
     unfold step
     split
     · rfl
     · contradiction
-  have repeated : reply ⟨Option.some i, if reset then 0 else s.rows⟩ i reset = .none := by
+  have repeated : reply
+      ⟨Option.some i, if reset then 0 else s.rows, if reset then false else s.active⟩ i reset
+      = .none := by
     unfold reply
     cases reset <;> simp
   rw [stepped]

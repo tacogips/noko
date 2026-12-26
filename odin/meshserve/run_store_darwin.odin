@@ -38,12 +38,26 @@ Cancel_Outcome :: enum u8 {
 	Already_Terminal,
 }
 
+when ODIN_TEST {
+	// A column that holds this text reads as missing, as after a failed
+	// conversion. No product build has it.
+	@(private, thread_local)
+	column_lost: string
+}
+
+// A copy of the text of a column. SQLite returns no pointer for NULL and when it
+// is out of memory, so neither is taken for "": a query that allows NULL says
+// what stands for it.
 @(private)
-column :: proc(stmt: rawptr, col: i32) -> (string, bool) {
+column :: proc(stmt: rawptr, col: i32, allocator := context.temp_allocator) -> (string, bool) {
 	data := ([^]u8)(sqlite3_column_text(stmt, col))
 	size := int(sqlite3_column_bytes(stmt, col))
-	if data == nil || size <= 0 {return "", true}
-	out, err := strings.clone(string(data[:size]), context.temp_allocator)
+	when ODIN_TEST {
+		if column_lost != "" && data != nil && size == len(column_lost) && string(data[:size]) == column_lost {data = nil}
+	}
+	if data == nil || size < 0 {return "", false}
+	if size == 0 {return "", true}
+	out, err := strings.clone(string(data[:size]), allocator)
 	return out, err == nil
 }
 
@@ -72,13 +86,49 @@ move :: proc(db: rawptr, task_id: string, from: Phase, event: Run_Event) -> (nex
 	return to, sqlite3_changes(db) == 1, .None
 }
 
+// Bounds the literal text, the numbers and the digest of one JSON text here.
+@(private)
+JSON_FIXED :: 512
+
+// A builder whose one checked allocation holds the largest form of a JSON text
+// that quotes texts, so no later write grows it and none can be lost.
+@(private)
+json_builder :: proc(texts: ..string) -> (b: strings.Builder, ok: bool) {
+	size := JSON_FIXED
+	for text in texts {size += specialistcli.quoted_len(text)}
+	made, err := strings.builder_make_len_cap(0, size, context.temp_allocator)
+	return made, err == nil
+}
+
+// The SHA-256 of an answer, in lower case hex.
+@(private)
+Digest_Hex :: [64]u8
+
+when ODIN_TEST {
+	// Counts the digests of this thread. No product build has it.
+	@(private, thread_local)
+	digests_taken: int
+}
+
+@(private)
+answer_digest :: proc(answer: string) -> (out: Digest_Hex) {
+	when ODIN_TEST {digests_taken += 1}
+	raw: [32]u8
+	hash.hash_string_to_buffer(.SHA256, answer, raw[:])
+	digits := "0123456789abcdef"
+	for c, i in raw {
+		out[2 * i] = digits[c >> 4]
+		out[2 * i + 1] = digits[c & 0xf]
+	}
+	return
+}
+
 // One result record for the enrolled main node, with Rust's ResultParams.
 @(private)
-queue_result :: proc(db: rawptr, task_id, target, status: string, answer: string) -> store.Error {
-	digest: [32]u8
-	hash.hash_string_to_buffer(.SHA256, answer, digest[:])
+queue_result :: proc(db: rawptr, task_id, target, status, digest: string, byte_len: int) -> store.Error {
 	steps := status == "Completed" || status == "Truncated" ? 1 : 0
-	b := strings.builder_make(context.temp_allocator)
+	b, reserved := json_builder(task_id, task_id, status)
+	if !reserved {return .Out_Of_Memory}
 	strings.write_string(&b, `{"task_id":`)
 	specialistcli.write_string(&b, task_id)
 	strings.write_string(&b, `,"attempt_id":1,"receipt":{"status":`)
@@ -86,36 +136,27 @@ queue_result :: proc(db: rawptr, task_id, target, status: string, answer: string
 	fmt.sbprintf(&b, `,"exit_code":null,"steps_completed":%d,"artifact_count":0},"output":{{"purpose":"output","task_id":`, steps)
 	specialistcli.write_string(&b, task_id)
 	strings.write_string(&b, `,"attempt_id":1,"sha256":"`)
-	hex_digest(&b, digest)
-	fmt.sbprintf(&b, `","byte_len":%d,"media_type":"text/plain"}},"patch":null,"epoch":0}}`, len(answer))
+	strings.write_string(&b, digest)
+	fmt.sbprintf(&b, `","byte_len":%d,"media_type":"text/plain"}},"patch":null,"epoch":0}}`, byte_len)
 	key, kerr := strings.concatenate({"sub-result:", task_id}, context.temp_allocator)
 	if kerr != nil {return .Out_Of_Memory}
 	return run(db, "INSERT INTO outbox(message_key, target_env, payload) VALUES(?1, ?2, CAST(?3 AS BLOB))", key, target, strings.to_string(b))
 }
 
-@(private)
-hex_digest :: proc(b: ^strings.Builder, digest: [32]u8) {
-	digits := "0123456789abcdef"
-	for c in digest {
-		strings.write_byte(b, digits[c >> 4])
-		strings.write_byte(b, digits[c & 0xf])
-	}
-}
-
 // The run row of a claimed task. An empty status is stored as NULL.
 @(private)
-put_run :: proc(db: rawptr, task_id, drone_id, status, reason: string, answer: string, total, now: i64) -> store.Error {
-	digest := ""
-	if status != "" {
-		raw: [32]u8
-		hash.hash_string_to_buffer(.SHA256, answer, raw[:])
-		b := strings.builder_make(context.temp_allocator)
-		hex_digest(&b, raw)
-		digest = strings.to_string(b)
-	}
-	run(db, "INSERT OR REPLACE INTO sub_runs VALUES(?1, 1, ?2, NULLIF(?3, ''), ?4, ?5, ?6, ?7, ?8)", task_id, drone_id, status, reason, i64(len(answer)), total, digest, now) or_return
-	return .None
+put_run :: proc(db: rawptr, task_id, drone_id, status, reason, digest: string, bytes, total, now: i64) -> store.Error {
+	return run(db, "INSERT OR REPLACE INTO sub_runs VALUES(?1, 1, ?2, NULLIF(?3, ''), ?4, ?5, ?6, ?7, ?8)", task_id, drone_id, status, reason, bytes, total, digest, now)
 }
+
+// The live term is implied by status = 'pending' and lets SQLite use the live
+// index, whose order is (status, created_at, rowid).
+@(private)
+CLAIM_OLDEST :: "SELECT task_id, topic, payload FROM sub_tasks WHERE status <> 'terminal' AND status = 'pending' ORDER BY created_at, rowid LIMIT 1"
+
+// The same live term, then the two claimed phases, oldest first.
+@(private)
+UNSETTLED :: "SELECT t.task_id, COALESCE(r.drone_id, ''), t.status FROM sub_tasks t LEFT JOIN sub_runs r ON r.task_id = t.task_id WHERE t.status <> 'terminal' AND t.status IN ('running', 'cancelling') ORDER BY t.created_at, t.rowid"
 
 // Claim the oldest pending task for a new drone, in one transaction.
 @(private)
@@ -123,7 +164,7 @@ claim_oldest :: proc(root, drone_id: string, now: i64) -> (task: Sub_Task, found
 	db := open_db(root) or_return
 	defer close_db(db)
 	{
-		stmt := prepare(db, "SELECT task_id, topic, payload FROM sub_tasks WHERE status = 'pending' ORDER BY created_at, rowid LIMIT 1", nil) or_return
+		stmt := prepare(db, CLAIM_OLDEST, nil) or_return
 		defer sqlite3_finalize(stmt)
 		rc := sqlite3_step(stmt)
 		if rc == 101 {return {}, false, .None}
@@ -135,7 +176,7 @@ claim_oldest :: proc(root, drone_id: string, now: i64) -> (task: Sub_Task, found
 		task = {id, topic, payload}
 	}
 	claim_row(db, task.task_id, drone_id, now) or_return
-	run(db, "COMMIT") or_return
+	commit_task(db) or_return
 	return task, true, .None
 }
 
@@ -147,7 +188,7 @@ claim_task :: proc(root, task_id, drone_id: string, now: i64) -> (claimed: bool,
 	phase, found := read_phase(db, task_id) or_return
 	if !found || phase != .Pending {return false, .None}
 	claim_row(db, task_id, drone_id, now) or_return
-	run(db, "COMMIT") or_return
+	commit_task(db) or_return
 	return true, .None
 }
 
@@ -155,7 +196,7 @@ claim_task :: proc(root, task_id, drone_id: string, now: i64) -> (claimed: bool,
 claim_row :: proc(db: rawptr, task_id, drone_id: string, now: i64) -> store.Error {
 	_, changed := move(db, task_id, .Pending, .Claim) or_return
 	if !changed {return .Corrupt}
-	return put_run(db, task_id, drone_id, "", "", "", 0, now)
+	return put_run(db, task_id, drone_id, "", "", "", 0, 0, now)
 }
 
 // Every running or cancelling task, oldest first.
@@ -163,7 +204,7 @@ claim_row :: proc(db: rawptr, task_id, drone_id: string, now: i64) -> store.Erro
 unsettled :: proc(root: string) -> (tasks: []Unsettled, err: store.Error) {
 	db := open_db(root) or_return
 	defer close_db(db)
-	stmt := prepare(db, "SELECT t.task_id, COALESCE(r.drone_id, ''), t.status FROM sub_tasks t LEFT JOIN sub_runs r ON r.task_id = t.task_id WHERE t.status IN ('running', 'cancelling') ORDER BY t.created_at, t.rowid", nil) or_return
+	stmt := prepare(db, UNSETTLED, nil) or_return
 	defer sqlite3_finalize(stmt)
 	out := make([dynamic]Unsettled, context.temp_allocator)
 	for {
@@ -181,12 +222,13 @@ unsettled :: proc(root: string) -> (tasks: []Unsettled, err: store.Error) {
 	return out[:], .None
 }
 
-// The tasks that are not terminal.
+// The tasks that are not terminal, from one read snapshot. Zero proves there is
+// nothing to reconcile or claim; an error proves nothing.
 @(private)
 open_count :: proc(root: string) -> (n: i64, err: store.Error) {
-	db := open_db(root) or_return
+	db := open_read(root) or_return
 	defer close_db(db)
-	return number(db, "SELECT count(*) FROM sub_tasks WHERE status <> 'terminal'")
+	return number(db, LIVE_COUNT)
 }
 
 @(private)
@@ -226,8 +268,9 @@ cancel_task :: proc(root, task_id: string, now: i64) -> (outcome: Cancel_Outcome
 	next, changed := move(db, task_id, phase, .Cancel) or_return
 	if !changed {return .Already_Terminal, "", .None}
 	if next == .Terminal {
-		put_run(db, task_id, "", "Cancelled", "cancelled", "", 0, now) or_return
-		run(db, "COMMIT") or_return
+		digest := answer_digest("")
+		put_run(db, task_id, "", "Cancelled", "cancelled", string(digest[:]), 0, 0, now) or_return
+		commit_task(db) or_return
 		return .Ack, "", .None
 	}
 	stmt := prepare(db, "SELECT drone_id FROM sub_runs WHERE task_id = ?1", {task_id}) or_return
@@ -237,7 +280,7 @@ cancel_task :: proc(root, task_id: string, now: i64) -> (outcome: Cancel_Outcome
 	sqlite3_finalize(stmt)
 	if rc != 100 && rc != 101 {return .Not_Found, "", rc_error(rc)}
 	if !copied {return .Not_Found, "", .Out_Of_Memory}
-	run(db, "COMMIT") or_return
+	commit_task(db) or_return
 	return .Pending, drone, .None
 }
 
@@ -252,12 +295,13 @@ not_launched :: proc(root, task_id, target: string, now: i64) -> store.Error {
 	next, changed := move(db, task_id, phase, .Not_Launched) or_return
 	if !changed {return .None}
 	if next == .Terminal {
-		put_run(db, task_id, "", "Cancelled", "cancelled", "", 0, now) or_return
-		queue_result(db, task_id, target, "Cancelled", "") or_return
+		digest := answer_digest("")
+		put_run(db, task_id, "", "Cancelled", "cancelled", string(digest[:]), 0, 0, now) or_return
+		queue_result(db, task_id, target, "Cancelled", string(digest[:]), 0) or_return
 	} else {
 		run(db, "DELETE FROM sub_runs WHERE task_id = ?1", task_id) or_return
 	}
-	return run(db, "COMMIT")
+	return commit_task(db)
 }
 
 // End a claimed task with what its drone says and queue its result, once. The
@@ -270,7 +314,8 @@ settle_task :: proc(root, task_id, target, drone_id: string, result: Run_Result,
 	if !found {return .None}
 	_, changed := move(db, task_id, phase, .Settle) or_return
 	if !changed {return .None}
-	put_run(db, task_id, drone_id, result.state, result.reason, result.answer, result.total, now) or_return
-	queue_result(db, task_id, target, result.state, result.answer) or_return
-	return run(db, "COMMIT")
+	digest := answer_digest(result.answer)
+	put_run(db, task_id, drone_id, result.state, result.reason, string(digest[:]), i64(len(result.answer)), result.total, now) or_return
+	queue_result(db, task_id, target, result.state, string(digest[:]), len(result.answer)) or_return
+	return commit_task(db)
 }

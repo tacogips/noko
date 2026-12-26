@@ -282,10 +282,34 @@ admit_config_hooked :: proc(location: Location, home: string, hook: Write_Hook, 
 	return admit_leaf(dir, leaf, home, hook, allocator)
 }
 
+@(private)
+same_file :: proc(a, b: posix.stat_t) -> bool {
+	return a.st_dev == b.st_dev && a.st_ino == b.st_ino
+}
+
+// The entry under name, without following a link, when it is still the staged
+// file.
+@(private)
+staged_entry :: proc(dir: i32, name: cstring, staged: posix.stat_t) -> (m: Meta, same: bool) {
+	named: posix.stat_t
+	if posix.fstatat(posix.FD(dir), name, &named, {.SYMLINK_NOFOLLOW}) != .OK || !same_file(staged, named) {
+		return {}, false
+	}
+	return meta_of(named), true
+}
+
+// The staged file may take the target's name only while it is still what was
+// written: private, singly linked and exactly size bytes long.
+@(private)
+stage_intact :: proc(dir: i32, name: cstring, staged: posix.stat_t, size: int) -> bool {
+	m, same := staged_entry(dir, name, staged)
+	return same && m.mode == TYPE_REGULAR | 0o600 && m.uid == u32(posix.geteuid()) && m.links == 1 && m.size == i64(size)
+}
+
 // Admit the file named leaf below an already opened parent directory. A writer
-// that renames a new file over the name between the open and the inspection
-// leaves the opened one without any name: that is not a hard link, so the name
-// is opened again, a bounded number of times.
+// that renames a file over the name, or moves the file aside, between the open
+// and the inspection leaves the opened one behind: when the name then holds
+// another regular file, the name is opened again, a bounded number of times.
 @(private)
 admit_leaf :: proc(dir: i32, leaf: cstring, home: string, hook: Write_Hook, allocator: mem.Allocator) -> Admission {
 	for _ in 0 ..< ADMIT_ATTEMPTS {
@@ -306,18 +330,19 @@ admit_opened :: proc(dir: i32, leaf: cstring, fd: i32, home: string, allocator: 
 	s: posix.stat_t
 	if posix.fstat(posix.FD(fd), &s) != .OK {return refuse(.Unreadable, "configuration file cannot be inspected"), false}
 	m := meta_of(s)
-	if m.mode & TYPE_MASK == TYPE_REGULAR && m.links == 0 {
-		// Retried only when the name now holds another file.
-		named: posix.stat_t
-		if posix.fstatat(posix.FD(dir), leaf, &named, {.SYMLINK_NOFOLLOW}) != .OK {
-			return refuse(.Unreadable, "configuration file was removed while it was read"), false
-		}
-		if meta_of(named).mode & TYPE_MASK == TYPE_LINK {
-			return refuse(.Symlink_Or_Hardlink, "configuration path must not be a symbolic link"), false
-		}
+	// The opened file is read only while the name still holds it: one link
+	// alone does not say that this is the link at the name.
+	named: posix.stat_t
+	if posix.fstatat(posix.FD(dir), leaf, &named, {.SYMLINK_NOFOLLOW}) != .OK {
+		return refuse(.Unreadable, "configuration file was removed while it was read"), false
+	}
+	if meta_of(named).mode & TYPE_MASK == TYPE_LINK {
+		return refuse(.Symlink_Or_Hardlink, "configuration path must not be a symbolic link"), false
+	}
+	if !same_file(s, named) && m.mode & TYPE_MASK == TYPE_REGULAR && meta_of(named).mode & TYPE_MASK == TYPE_REGULAR {
 		return {}, true
 	}
-	if m.mode & TYPE_MASK != TYPE_REGULAR || m.links != 1 {
+	if !same_file(s, named) || m.mode & TYPE_MASK != TYPE_REGULAR || m.links != 1 {
 		return refuse(.Symlink_Or_Hardlink, "configuration must be a single-link regular file"), false
 	}
 	if m.uid != u32(posix.geteuid()) || m.mode & 0o7777 != 0o600 {
@@ -474,18 +499,28 @@ publish_guarded :: proc(dir: i32, leaf: cstring, content: string, force: bool, h
 		if fd >= 0 || ct_errno()^ != EEXIST {break}
 	}
 	if fd < 0 {return .Io}
+	// Which file the name must still hold before it is renamed or removed.
+	staged: posix.stat_t
+	identified := posix.fstat(posix.FD(fd), &staged) == .OK
 	open := true
 	published := false
 	defer {
 		if open {close_fd(fd)}
-		if !published {_ = posix.unlinkat(posix.FD(dir), temp, {})}
+		// An occupant that is not this stage is left alone, and so is a stage
+		// that has been given a second name.
+		if !published && identified {
+			if m, same := staged_entry(dir, temp, staged); same && m.links == 1 {_ = posix.unlinkat(posix.FD(dir), temp, {})}
+		}
 	}
+	if !identified {return .Io}
 	reach(hook, .Staged)
 	if posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o600)) != .OK {return .Io}
 	if !write_all_fd(fd, transmute([]u8)content) || !sync_handle(hook, fd, .Stage) {return .Io}
 	// A close that reports an error may have lost bytes, so it stops the rename.
 	open = false
 	if !close_handle(hook, fd, .Stage) {return .Io}
+	// A check covers changes visible when it runs.
+	if !stage_intact(dir, temp, staged, len(content)) {return .Io}
 	if !exists {
 		// A file that appeared since the check is never replaced.
 		if ct_renameatx(dir, temp, dir, leaf, RENAME_EXCL) != 0 {

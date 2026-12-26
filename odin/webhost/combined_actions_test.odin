@@ -17,6 +17,8 @@ import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 import "core:time"
+import "../envlive"
+import ins "../instances"
 import lw "../localweb"
 import wa "../webactions"
 import ww "../webworkers"
@@ -166,6 +168,8 @@ rig_close :: proc(r: ^Rig) {
 	editor_close(r.host.editor)
 	ww.destroy(&r.host.workers.pool)
 	control_close(&r.control)
+	envlive.destroy(&r.control.cache)
+	delete(r.control.store.root)
 	_ = unpublish(r.host.state, r.host.record)
 	close_fd(r.host.state)
 	project_remove(&r.project)
@@ -204,7 +208,7 @@ send_part :: proc(t: ^testing.T, peer: i32, part: string) {
 // status is 0 while the host still waits for input. At most one response is
 // ever written.
 @(private = "file")
-converse :: proc(t: ^testing.T, r: ^Rig, parts: []string, hang_up := false) -> (status: int, body: string) {
+converse :: proc(t: ^testing.T, r: ^Rig, parts: []string, hang_up := false, started: Maybe(time.Tick) = nil) -> (status: int, body: string) {
 	fds: [2]c.int
 	testing.expect(t, combined_socketpair(1, 1, 0, &fds) == 0) // AF_UNIX, SOCK_STREAM
 	server, peer := i32(fds[0]), i32(fds[1])
@@ -213,7 +217,7 @@ converse :: proc(t: ^testing.T, r: ^Rig, parts: []string, hang_up := false) -> (
 	conn := new(Connection)
 	conn.socket = net.TCP_Socket(server)
 	conn.loopback = true
-	conn.started = time.tick_now()
+	conn.started = started.? or_else time.tick_now()
 	defer release(conn, context.allocator)
 
 	reply := strings.builder_make(context.temp_allocator)
@@ -458,6 +462,124 @@ head_of :: proc(method, target: string, length: int) -> string {
 	return fmt.tprintf("%s %s HTTP/1.1\r\n%sContent-Length: %d\r\n\r\n", method, target, FULL, length)
 }
 
+// The injected clock reads before for the first `early` calls and after later.
+@(private = "file")
+Clock :: struct {
+	start:         time.Tick,
+	before, after: time.Duration,
+	reads, early:  int,
+}
+
+@(private = "file", thread_local)
+clock: Clock
+
+@(private = "file")
+scripted_clock :: proc() -> time.Tick {
+	clock.reads += 1
+	return time.tick_add(clock.start, clock.before if clock.reads <= clock.early else clock.after)
+}
+
+// The private team profile with one live alpha row in a real instance store, so
+// that a reload reaches the real visitor. rig_close releases both.
+@(private = "file")
+control_serves :: proc(t: ^testing.T, r: ^Rig) -> bool {
+	PLAN :: `{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"synthetic"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+	home := string(cstring(&r.home[0]))
+	root, joined := strings.concatenate({home, "/instances"}, context.allocator)
+	if !testing.expect(t, joined == nil) {return false}
+	r.control.store = {root = root, scope = .User}
+	r.control.profile = "team"
+	definition := fmt.tprintf("%s/plan.json", home)
+	if !testing.expect(t, posix.mkdir(strings.clone_to_cstring(root, context.temp_allocator), transmute(posix.mode_t)u16(0o700)) == .OK) {return false}
+	fd := posix.open(strings.clone_to_cstring(definition, context.temp_allocator), {.WRONLY, .CREAT, .EXCL}, transmute(posix.mode_t)u16(0o600))
+	if !testing.expect(t, fd >= 0) {return false}
+	plan := string(PLAN)
+	written := posix.write(fd, raw_data(plan), len(plan))
+	testing.expect(t, posix.close(fd) == .OK && written == len(plan))
+	created := ins.execute({root, "team", .User}, {verb = .Create, identity = "alpha", workflow = "report", display_name = "Report", definition = definition})
+	defer ins.result_release(&created)
+	if !testing.expect_value(t, created.error, ins.Error.None) {return false}
+	cached: bool
+	r.control.cache, cached = envlive.create(4)
+	return testing.expect(t, cached)
+}
+
+// Only a last read that ends before the deadline may change anything. The clock
+// is read once before the read and once before the dispatch.
+@(private = "file")
+deadlines :: proc(t: ^testing.T, r: ^Rig) {
+	LIMIT :: time.Duration(lw.READ_LIMIT_MS) * time.Millisecond
+	JUST :: LIMIT - time.Nanosecond
+	Case :: struct {
+		before, after: time.Duration,
+		status:        int,
+	}
+	payload: string = GENERATION
+	half := len(payload) / 2
+	head := head_of("POST", RUNS, len(GENERATION))
+	if !control_serves(t, r) {return}
+	for row in ([]Case {
+			{JUST, JUST, 200},
+			{LIMIT, LIMIT, 408},
+			{LIMIT + time.Second, LIMIT + time.Second, 408},
+			{JUST, LIMIT, 408},
+		}) {
+		start := time.tick_now()
+		clock = {start = start, before = row.before, after = row.after, early = 1}
+		test_clock = scripted_clock
+		writes := r.calls.count
+		// The first part does not complete the body, so only the last read counts.
+		status, _ := converse(t, r, {fmt.tprintf("%s%s", head, payload[:half]), payload[half:]}, started = start)
+		test_clock = nil
+		testing.expect_value(t, status, row.status)
+		testing.expect_value(t, r.calls.count, writes + (1 if row.status == 200 else 0))
+
+		// The control slot: a complete request whose end arrives in the last read.
+		control_limit := CONTROL_DEADLINE - (LIMIT - row.before)
+		control_after := CONTROL_DEADLINE - (LIMIT - row.after)
+		control_case(t, r, control_limit, control_after, row.status == 200)
+	}
+}
+
+@(private = "file")
+control_case :: proc(t: ^testing.T, r: ^Rig, before, after: time.Duration, answered: bool) {
+	fds: [2]c.int
+	testing.expect(t, combined_socketpair(1, 1, 0, &fds) == 0)
+	server, peer := i32(fds[0]), i32(fds[1])
+	defer close_fd(peer)
+	testing.expect(t, set_nonblocking(server) && set_nonblocking(peer))
+	start := time.tick_now()
+	slot: Control_Slot
+	slot.fd, slot.started = server, start
+	defer control_release(&slot)
+	frame: [512]u8
+	n, ok := encode_request(frame[:], {.Reload, "team", "alpha"})
+	testing.expect(t, ok)
+	send_part(t, peer, string(frame[:n]))
+	// The bytes arrive in time. The end of the request is the read under test.
+	testing.expect(t, !control_advance(&r.control, &slot))
+	testing.expect(t, net.shutdown(net.TCP_Socket(peer), .Send) == nil)
+	held, _ := envlive.inspect(r.control.cache, "alpha")
+	clock = {start = start, before = before, after = after, early = 1}
+	test_clock = scripted_clock
+	done := control_advance(&r.control, &slot)
+	test_clock = nil
+	testing.expect(t, done)
+	reply: [CONTROL_MAX]u8
+	got := posix.recv(posix.FD(peer), raw_data(reply[:]), len(reply), {})
+	now, _ := envlive.inspect(r.control.cache, "alpha")
+	if !answered {
+		testing.expectf(t, got <= 0, "control answered after %v: %v bytes", after, got)
+		testing.expect(t, now == held, "an expired request changed the cache")
+		return
+	}
+	// An error frame is an answer too: only a decoded reload of alpha counts.
+	decoded, ok_reply := decode_reply(reply[:max(int(got), 0)])
+	testing.expectf(t, ok_reply && decoded.code == .Ok && decoded.identity == "alpha" && decoded.generation == held.generation + 1,
+		"control reload after %v: %v bytes, %v", after, got, decoded.code)
+	testing.expect_value(t, now.generation, held.generation + 1)
+}
+
 @(test)
 combined_framing_is_bounded_and_recovers :: proc(t: ^testing.T) {
 	r := rig_open(t, ALL_GRANTS)
@@ -501,6 +623,9 @@ combined_framing_is_bounded_and_recovers :: proc(t: ^testing.T) {
 		_ = expect(t, r, {head, fmt.tprintf("%x\r\n", lw.API_BODY_MAX + 1)}, 413, "body_too_large")
 	}
 
+	deadlines(t, r)
+	testing.expect_value(t, r.calls.count, 3)
+
 	// The editor refuses surplus and any GET body.
 	untouched(t, r, fmt.tprintf("%sx", message("POST", DEFINITION, SOURCE_VIEW)), 400, "invalid_request_body")
 	surplus := fmt.tprintf("%s%s%sx", message("POST", DEFINITION, "", FULL + CHUNKED), as_chunk(SOURCE_VIEW), END)
@@ -523,4 +648,163 @@ combined_framing_is_bounded_and_recovers :: proc(t: ^testing.T) {
 	_ = expect(t, r, {message("POST", RUNS, GENERATION)}, 200, "recorded")
 	_ = expect(t, r, {message("POST", DEFINITION, SOURCE_VIEW)}, 200, `"revision":"`)
 	_ = expect(t, r, {message("GET", SETTINGS, "")}, 200, `"count":1`)
+
+	// Gates list the webhost tests by exact name, so these run here.
+	record_publication_needs_a_clean_stage_close(t)
+	record_publication_recovers_abandoned_stages(t)
+}
+
+// A private state folder below TMPDIR for the publication of the record.
+@(private = "file")
+State :: struct {
+	path: [posix.PATH_MAX + 1]u8,
+	fd:   i32,
+}
+
+@(private = "file")
+STAGES := [4]cstring{".serve-web.0.tmp", ".serve-web.1.tmp", ".serve-web.2.tmp", ".serve-web.3.tmp"}
+
+@(private = "file")
+state_open :: proc(t: ^testing.T, s: ^State) -> bool {
+	base := string(posix.getenv("TMPDIR"))
+	if base == "" {base = "/tmp"}
+	n := copy(s.path[:posix.PATH_MAX], base)
+	copy(s.path[n:posix.PATH_MAX], "/publish.XXXXXX")
+	s.fd = -1
+	if !testing.expect(t, posix.mkdtemp(raw_data(s.path[:])) != nil) {return false}
+	s.fd = i32(posix.open(cstring(&s.path[0]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
+	return testing.expect(t, s.fd >= 0)
+}
+
+@(private = "file")
+state_close :: proc(s: ^State) {
+	if s.fd < 0 {return}
+	for name in STAGES {_ = posix.unlinkat(posix.FD(s.fd), name, {})}
+	for name in ([]cstring{STATE_NAME, LOCK_NAME, "kept"}) {_ = posix.unlinkat(posix.FD(s.fd), name, {})}
+	close_fd(s.fd)
+	_ = posix.rmdir(cstring(&s.path[0]))
+}
+
+@(private = "file")
+state_file :: proc(t: ^testing.T, s: ^State, name: cstring, text: string, mode: u16) {
+	fd := i32(posix.openat(posix.FD(s.fd), name, {.WRONLY, .CREAT, .EXCL}, transmute(posix.mode_t)u16(0o600)))
+	if !testing.expect(t, fd >= 0) {return}
+	testing.expect(t, write_fd(fd, transmute([]u8)text))
+	testing.expect(t, posix.fchmod(posix.FD(fd), transmute(posix.mode_t)mode) == .OK)
+	close_fd(fd)
+}
+
+@(private = "file")
+state_has :: proc(s: ^State, name: cstring) -> bool {
+	st: posix.stat_t
+	return posix.fstatat(posix.FD(s.fd), name, &st, {.SYMLINK_NOFOLLOW}) == .OK
+}
+
+@(private = "file")
+state_holds :: proc(t: ^testing.T, s: ^State, want: string, loc := #caller_location) {
+	// A new descriptor, as a reader that arrives later.
+	fd := i32(posix.open(cstring(&s.path[0]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
+	testing.expect(t, fd >= 0, loc = loc)
+	defer close_fd(fd)
+	buf: [256]u8
+	n, found := read_private(fd, STATE_NAME, buf[:])
+	testing.expectf(t, found == .Safe && string(buf[:n]) == want, "%v %q", found, string(buf[:n]), loc = loc)
+}
+
+@(private = "file")
+record_publication_needs_a_clean_stage_close :: proc(t: ^testing.T) {
+	s: State
+	if !state_open(t, &s) {return}
+	defer state_close(&s)
+	defer test_stage_close = {}
+	older, newer := "older record", "newer record"
+	testing.expect(t, publish(s.fd, transmute([]u8)older))
+	test_stage_close = {fail_at = 1}
+	testing.expect(t, !publish(s.fd, transmute([]u8)newer))
+	testing.expect_value(t, test_stage_close.calls, 1)
+	state_holds(t, &s, older)
+	for name in STAGES {testing.expect(t, !state_has(&s, name))}
+	test_stage_close = {}
+	testing.expect(t, publish(s.fd, transmute([]u8)newer))
+	state_holds(t, &s, newer)
+}
+
+@(private = "file")
+record_publication_recovers_abandoned_stages :: proc(t: ^testing.T) {
+	record, newer := "record", "newer record"
+
+	// Four interrupted starts left every name behind.
+	s: State
+	if !state_open(t, &s) {return}
+	defer state_close(&s)
+	for name in STAGES {state_file(t, &s, name, "abandoned", 0o600)}
+	testing.expect(t, publish(s.fd, transmute([]u8)record))
+	state_holds(t, &s, record)
+	for name in STAGES {testing.expect(t, !state_has(&s, name))}
+
+	// The cleanup of an older publisher leaves a newer record.
+	testing.expect(t, publish(s.fd, transmute([]u8)newer))
+	testing.expect(t, unpublish(s.fd, transmute([]u8)record))
+	state_holds(t, &s, newer)
+
+	// A link, a second name of a file and a wrong mode are not ours to remove.
+	odd: State
+	if !state_open(t, &odd) {return}
+	defer state_close(&odd)
+	state_file(t, &odd, "kept", "kept", 0o600)
+	testing.expect(t, posix.symlinkat("kept", posix.FD(odd.fd), STAGES[0]) == .OK)
+	testing.expect(t, posix.linkat(posix.FD(odd.fd), "kept", posix.FD(odd.fd), STAGES[1], {}) == .OK)
+	state_file(t, &odd, STAGES[2], "open", 0o644)
+	state_file(t, &odd, STAGES[3], "abandoned", 0o600)
+	testing.expect(t, publish(odd.fd, transmute([]u8)record))
+	state_holds(t, &odd, record)
+	for name in STAGES[:3] {testing.expect(t, state_has(&odd, name))}
+	testing.expect(t, !state_has(&odd, STAGES[3]))
+	// With no usable name nothing is published and the record stays.
+	state_file(t, &odd, STAGES[3], "open", 0o644)
+	testing.expect(t, !publish(odd.fd, transmute([]u8)newer))
+	state_holds(t, &odd, record)
+	for name in STAGES {testing.expect(t, state_has(&odd, name))}
+
+	record_publication_refuses_an_unsafe_record(t)
+}
+
+@(private = "file")
+state_links_to :: proc(t: ^testing.T, s: ^State, name: cstring, target: string, loc := #caller_location) {
+	buf: [64]u8
+	n := posix.readlinkat(posix.FD(s.fd), name, raw_data(buf[:]), len(buf))
+	testing.expectf(t, n >= 0 && string(buf[:max(int(n), 0)]) == target, "link %v", n, loc = loc)
+}
+
+// An unsafe discovery record is never replaced. The last stage is free and the
+// link points to an ordinary private file, so only the check of the record
+// itself can refuse.
+@(private = "file")
+record_publication_refuses_an_unsafe_record :: proc(t: ^testing.T) {
+	s: State
+	if !state_open(t, &s) {return}
+	defer state_close(&s)
+	newer := "newer record"
+	state_file(t, &s, "kept", "kept", 0o600)
+	testing.expect(t, posix.symlinkat("kept", posix.FD(s.fd), STAGES[0]) == .OK)
+	state_file(t, &s, STAGES[1], "open", 0o644)
+	state_file(t, &s, STAGES[2], "open", 0o644)
+	testing.expect(t, posix.symlinkat("kept", posix.FD(s.fd), STATE_NAME) == .OK)
+
+	testing.expect(t, !publish(s.fd, transmute([]u8)newer))
+	state_links_to(t, &s, STATE_NAME, "kept")
+	state_links_to(t, &s, STAGES[0], "kept")
+	buf: [64]u8
+	n, found := read_private(s.fd, "kept", buf[:])
+	testing.expectf(t, found == .Safe && string(buf[:n]) == "kept", "%v %q", found, string(buf[:n]))
+	for name in STAGES[1:3] {testing.expect(t, state_has(&s, name))}
+	testing.expect(t, !state_has(&s, STAGES[3]))
+	testing.expect(t, state_has(&s, LOCK_NAME))
+
+	// The same stages with a safe record publish.
+	testing.expect(t, posix.unlinkat(posix.FD(s.fd), STATE_NAME, {}) == .OK)
+	testing.expect(t, publish(s.fd, transmute([]u8)newer))
+	state_holds(t, &s, newer)
+	state_links_to(t, &s, STAGES[0], "kept")
+	for name in STAGES[1:3] {testing.expect(t, state_has(&s, name))}
 }

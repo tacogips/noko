@@ -6,6 +6,25 @@ Try_State :: enum u8 {Absent, Debris, Published, Uncertain}
 
 Action :: enum u8 {Create, Reopen, Refuse, Uncertain}
 
+// What the reservation record of one try reads as. Foreign is a sound record of
+// another call. Unreadable is a read that proves nothing.
+Record_State :: enum u8 {Missing, Valid, Damaged, Foreign, Unreadable}
+
+// The journal under the child path derived from the try's name.
+Journal_State :: enum u8 {Absent, Present, Unreadable}
+
+// The journal is looked for whatever the record says, because the record is not
+// proof that nothing was published. A journal that no sound record of this call
+// accounts for is conflicting evidence. A later try may be created only after a
+// proven absence of the journal.
+try_state :: proc "contextless" (record: Record_State, journal: Journal_State) -> Try_State {
+	if record == .Unreadable || record == .Foreign || journal == .Unreadable {return .Uncertain}
+	if journal == .Present {
+		return .Published if record == .Valid else .Uncertain
+	}
+	return .Absent if record == .Missing else .Debris
+}
+
 // The tries are looked at in order. Nothing is created when any earlier try
 // could have a journal.
 decide :: proc(tries: [MAX_TRIES]Try_State) -> (action: Action, try: int) {
@@ -18,6 +37,18 @@ decide :: proc(tries: [MAX_TRIES]Try_State) -> (action: Action, try: int) {
 		}
 	}
 	return .Refuse, 0
+}
+
+// The decision the host acts on. Tries are made in order, so evidence behind an
+// absent try means that an earlier reservation was lost: nothing is created
+// then. A caller must have looked at every try it reports as absent.
+decide_call :: proc(tries: [MAX_TRIES]Try_State) -> (action: Action, try: int) {
+	action, try = decide(tries)
+	if action != .Create {return}
+	for i in try + 1 ..< MAX_TRIES {
+		if tries[i] != .Absent {return .Uncertain, try}
+	}
+	return
 }
 
 // How a child run ended. Uncertain covers every state that is not proven.
@@ -33,6 +64,12 @@ Reason :: enum u8 {
 }
 
 Outcome :: enum u8 {Done, Failed, Stopped, Lost}
+
+// The end of a child that may be consumed. A terminal head rebuilt from the
+// journal proves no publication: without its acknowledgement it is unproven.
+consumed_end :: proc "contextless" (end: Child_End, acknowledged: bool) -> Child_End {
+	return end if acknowledged else .Uncertain
+}
 
 // size is the length of the child's final text, limit the byte limit of the
 // calling step. An unproven child is never a definite outcome.

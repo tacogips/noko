@@ -38,7 +38,13 @@ Json_Error :: enum u8 {
 	None,
 	Syntax,
 	Memory,
+	Limit, // more members than the caller allows
 }
+
+// The members and elements that one answer of Google may hold, in all its
+// containers together. A tree takes at most 4 * size_of(Member) bytes for each.
+@(private)
+MAX_RESPONSE_MEMBERS :: 262_144
 
 Write_Error :: enum u8 {
 	None,
@@ -50,13 +56,15 @@ Write_Error :: enum u8 {
 Parser :: struct {
 	text:      string,
 	at:        int,
+	members:   int, // how many more may be added
 	allocator: mem.Allocator,
 }
 
 // lifetime: strings without an escape and numbers borrow from data; the rest
 // lives in allocator, which must be an arena. Both outlive the value.
-json_parse :: proc(data: []u8, allocator: mem.Allocator) -> (Value, Json_Error) {
-	p := Parser{text = string(data), allocator = allocator}
+// max_members bounds the tree of an answer; arguments are bounded by argv.
+json_parse :: proc(data: []u8, allocator: mem.Allocator, max_members := max(int)) -> (Value, Json_Error) {
+	p := Parser{text = string(data), members = max_members, allocator = allocator}
 	if !utf8.valid_string(p.text) {return {}, .Syntax}
 	skip_space(&p)
 	v, e := parse_value(&p, 0)
@@ -147,6 +155,9 @@ parse_container :: proc(p: ^Parser, depth: int, kind: Json_Kind, close: u8) -> (
 	skip_space(p)
 	if take(p, close) {return v, .None}
 	for {
+		// Refused before anything is allocated for it.
+		if p.members <= 0 {return {}, .Limit}
+		p.members -= 1
 		m: Member
 		if kind == .Object {
 			if peek(p) != '"' {return {}, .Syntax}
@@ -160,6 +171,8 @@ parse_container :: proc(p: ^Parser, depth: int, kind: Json_Kind, close: u8) -> (
 		child, e := parse_value(p, depth + 1)
 		if e != .None {return {}, e}
 		m.value = child
+		// Doubling from one, so that many small containers stay small.
+		if len(v.members) == cap(v.members) && reserve(&v.members, max(1, 2 * cap(v.members))) != nil {return {}, .Memory}
 		n, merr := append(&v.members, m)
 		if merr != nil || n != 1 {return {}, .Memory}
 		skip_space(p)
@@ -304,53 +317,29 @@ json_set_text :: proc(v: ^Value, key, text: string) -> bool {
 	return ok && e == nil
 }
 
-// The number of bytes at `at` that spell the token, any of them as %XX. 0 when
-// there is no occurrence or no token.
-token_at :: proc(text: string, at: int, token: string) -> int {
-	if len(token) == 0 {return 0}
-	i := at
-	for k in 0 ..< len(token) {
-		want := token[k]
-		if i + 2 < len(text) && text[i] == '%' {
-			high, a := hex_digit(text[i + 1])
-			low, b := hex_digit(text[i + 2])
-			if a && b && high << 4 | low == want {
-				i += 3
-				continue
-			}
-		}
-		if i >= len(text) || text[i] != want {return 0}
-		i += 1
-	}
-	return i - at
-}
-
-holds_token :: proc(text, token: string) -> bool {
-	for at in 0 ..< len(text) {
-		if token_at(text, at, token) > 0 {return true}
-	}
-	return false
-}
-
-// A JSON string as serde_json writes it, with every occurrence of token
-// replaced.
+// A JSON string as serde_json writes it, with every occurrence of the token
+// replaced. A nil hide replaces nothing.
 @(private)
-write_text :: proc(out: ^[dynamic]u8, s, token: string) -> bool {
+write_text :: proc(out: ^[dynamic]u8, s: string, hide: ^Matcher) -> bool {
 	HEX := "0123456789abcdef"
 	if !put(out, "\"") {return false}
+	start, end: int
+	found: bool
+	if hide != nil {start, end, found = matcher_find(hide, s, 0)}
 	from, i := 0, 0
 	for i < len(s) {
 		c := s[i]
-		hidden := token_at(s, i, token)
-		if hidden == 0 && c >= 0x20 && c != '"' && c != '\\' {
+		hidden := found && i == start
+		if !hidden && c >= 0x20 && c != '"' && c != '\\' {
 			i += 1
 			continue
 		}
 		if !put(out, s[from:i]) {return false}
-		if hidden > 0 {
+		if hidden {
 			if !put(out, REDACTED) {return false}
-			i += hidden
+			i = end
 			from = i
+			start, end, found = matcher_find(hide, s, i)
 			continue
 		}
 		escape: string
@@ -372,13 +361,14 @@ write_text :: proc(out: ^[dynamic]u8, s, token: string) -> bool {
 	return put(out, s[from:]) && put(out, "\"")
 }
 
-// Compact, in the order of the members. An empty token hides nothing.
-json_write :: proc(out: ^[dynamic]u8, v: Value, token: string) -> Write_Error {
+// Compact, in the order of the members. A nil hide hides nothing.
+@(private)
+json_write :: proc(out: ^[dynamic]u8, v: Value, hide: ^Matcher) -> Write_Error {
 	switch v.kind {
 	case .Null, .Bool, .Number:
 		return put(out, v.text) ? .None : .Memory
 	case .String:
-		return write_text(out, v.text, token) ? .None : .Memory
+		return write_text(out, v.text, hide) ? .None : .Memory
 	case .Object, .Array:
 	}
 	object := v.kind == .Object
@@ -387,25 +377,32 @@ json_write :: proc(out: ^[dynamic]u8, v: Value, token: string) -> Write_Error {
 		if i > 0 && !put(out, ",") {return .Memory}
 		if object {
 			// A key is never rewritten: a token in it refuses the whole text.
-			if holds_token(m.key, token) {return .Unsafe}
-			if !write_text(out, m.key, "") || !put(out, ":") {return .Memory}
+			if hide != nil && matcher_holds(hide, m.key) {return .Unsafe}
+			if !write_text(out, m.key, nil) || !put(out, ":") {return .Memory}
 		}
-		if e := json_write(out, m.value, token); e != .None {return e}
+		if e := json_write(out, m.value, hide); e != .None {return e}
 	}
 	return put(out, object ? "}" : "]") ? .None : .Memory
 }
 
 // One finished line for the user. It is searched once more for the token, and
-// out is cleared on every failure.
-json_line :: proc(out: ^[dynamic]u8, v: Value, token: string) -> Write_Error {
+// out is cleared on every failure. allocator holds the search tables until the
+// return.
+json_line :: proc(out: ^[dynamic]u8, v: Value, token: string, allocator := context.temp_allocator) -> Write_Error {
 	token := token
 	when MUTANT == "token_shown" {
 		token = ""
 	}
+	hide: Matcher
+	if !matcher_init(&hide, token, allocator) {
+		clear(out)
+		return .Memory
+	}
+	defer matcher_destroy(&hide)
 	start := len(out)
-	e := json_write(out, v, token)
+	e := json_write(out, v, &hide)
 	if e == .None && !put(out, "\n") {e = .Memory}
-	if e == .None && holds_token(string(out[start:]), token) {e = .Unsafe}
+	if e == .None && matcher_holds(&hide, string(out[start:])) {e = .Unsafe}
 	if e != .None {clear(out)}
 	return e
 }

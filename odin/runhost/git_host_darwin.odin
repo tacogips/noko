@@ -205,6 +205,8 @@ when RUNHOST_DRIVER {
 		switch at {
 		case .Before_Update: st.probe_cut("git_before_update")
 		case .After_Update:  st.probe_cut("git_after_update")
+		case .Index_Compared: st.probe_cut("git_index_compared")
+		case .Refs_Held:     st.probe_cut("git_refs_held")
 		case .After_Sync:    st.probe_cut("git_after_sync")
 		case .Before_Send:   st.probe_cut("git_before_send")
 		case .After_Send:    st.probe_cut("git_after_send")
@@ -246,7 +248,7 @@ git_work :: proc(ctx: rawptr, job: ^fr.Job) {
 		guard = string(g.guard[:g.guard_n]), git = g.git, repo = g.repo, env = g.env,
 		cancelled = fr.job_cancelled, ctx = job, a = g.a,
 	}
-	when RUNHOST_DRIVER {host.cut = git_cut}
+	when RUNHOST_DRIVER {host.cut, host.write = git_cut, git_write}
 	at := gl.Attempt{token = string(g.token[:]), repeated = g.repeated, now_s = time.time_to_unix(time.now())}
 
 	n: int

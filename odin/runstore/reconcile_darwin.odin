@@ -113,9 +113,8 @@ reconcile_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs
 	result.status.phase = .Validate
 	active: ^rs.Workspace
 	if owner != nil {active = owner.workspace}
-	defer if result.status.reason != .None {
-		successor = {}
-		if scratch != nil && scratch != current && scratch != active {mem.zero_explicit(scratch, size_of(rs.Workspace))}
+	defer if result.status.reason != .None && scratch != nil && scratch != current && scratch != active {
+		mem.zero_explicit(scratch, size_of(rs.Workspace))
 	}
 	if reason := validate_owner_binding(owner, token); reason != .None {result.status.reason = reason; return}
 	if !cursor_valid(owner, token, i32(posix.getpid()), stamp, current) {result.status.reason = .Stale; return}

@@ -22,10 +22,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tests"))
+import verdicts  # noqa: E402
 HERE = Path(__file__).resolve().parent
 RUN = Path(sys.argv[1]).resolve()
 BINARIES = [Path(p).resolve() for p in sys.argv[2:] if p]
-ONLY = [c for c in os.environ.get("NOKO_INSTANCE_CASES", "").split(",") if c]
+ONLY = os.environ.get("NOKO_INSTANCE_CASES", "")
 FAKE = (HERE / "fake.py").read_text(encoding="utf-8")
 LIMIT_SECONDS = 1800
 
@@ -346,13 +348,18 @@ def a11():
 
 
 def main():
+    try:
+        selected = verdicts.selection(ONLY, list(CASES), "NOKO_INSTANCE_CASES")
+    except verdicts.Rejected as error:
+        sys.exit(str(error))
+    if not BINARIES:
+        sys.exit("instance_agents: no binary was given, so no case can run")
     RUN.mkdir(parents=True, exist_ok=True)
-    selected = [n for n in CASES if not ONLY or n in ONLY]
     jobs = []
     for index, binary in enumerate(BINARIES):
         work = private_dir(RUN / f"binary-{index}")
         jobs += [(name, work, binary) for name in selected]
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(one, jobs))
     # A11 holds for whatever ran.
     try:

@@ -10,7 +10,7 @@ import "core:testing"
 @(test)
 launch_runs_only_behind_the_injected_launcher :: proc(t: ^testing.T) {
 	f: Mesh_Fixture
-	mesh_fixture(t, &f)
+	if !mesh_fixture(t, &f) {return}
 	defer mesh_done(&f)
 	body := `{"task_id":"t-1","topic":"topic:a","payload":"go"}`
 	offline := Server{root = f.root, config = &f.config}

@@ -2,7 +2,7 @@
 package runstate
 
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 
 RP_JSON :: `{"format":"noko-local-v1","id":"replace","entryStepId":"start",
 "nodes":[{"id":"seed","kind":"literal","text":"ok"}],
@@ -18,14 +18,14 @@ rp_header :: proc(monitored: bool) -> Header {
 
 @(private = "file")
 Rp :: struct {
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	h: Header,
 	cur, scr: ^Workspace,
 }
 
 @(private = "file")
 rp_open :: proc(monitored: bool) -> (rp: Rp, ok: bool) {
-	p, code := fr.plan_compile(transmute([]u8)string(RP_JSON), context.allocator)
+	p, code := fc.plan_compile(transmute([]u8)string(RP_JSON), context.allocator)
 	if code != .None || p == nil {return {}, false}
 	rp = {plan = p, h = rp_header(monitored), cur = new(Workspace), scr = new(Workspace)}
 	if !create(rp.cur, p, rp.h) {rp_close(&rp); return {}, false}
@@ -36,7 +36,7 @@ rp_open :: proc(monitored: bool) -> (rp: Rp, ok: bool) {
 rp_close :: proc(rp: ^Rp) {
 	free(rp.cur)
 	free(rp.scr)
-	fr.plan_release(&rp.plan)
+	fc.plan_release(&rp.plan)
 }
 
 // Prepare one command and take the scratch as the head only when it applies.

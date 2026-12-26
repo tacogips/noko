@@ -47,6 +47,10 @@ Launch_Job :: struct {
 	seam:        Spawn_Proc, // package tests only
 	seam_ctx:    rawptr,
 	seam_exchange: bool, // package tests only, run the startup exchange too
+	// Atomic, package tests only, and no reset clears them: a set flag holds the
+	// worker at its barrier, or its guard until a claim or an abort.
+	held:       [Barrier]u32,
+	guard_hold: u32,
 }
 
 @(private)
@@ -66,6 +70,9 @@ barrier :: proc(s: ^Trust_Slot, point: Barrier) {
 		ms := sync.atomic_load(&s.barrier_ms[point])
 		end := tick_ns() + ms * MS_TO_NS
 		for ms > 0 && tick_ns() < end {
+			_ = c_poll(nil, 0, 1)
+		}
+		for sync.atomic_load(&s.job.held[point]) != 0 {
 			_ = c_poll(nil, 0, 1)
 		}
 	}
@@ -166,6 +173,12 @@ Detect_Step :: enum u8 {
 @(private)
 detect_decide :: proc(current: i64) -> Detect_Step {
 	return .Latch if current == 0 else .Keep
+}
+
+// The shorter of the reservation end and the prepared lifetime. Equality has expired.
+@(private)
+claim_expired :: proc(now_ns, expire_ns: i64) -> bool {
+	return now_ns >= expire_ns
 }
 
 // reap is meaningful only for a nonzero pid.
@@ -469,8 +482,14 @@ launch_start :: proc(s: ^Trust_Slot, j: ^Launch_Job) -> bool {
 // change decides between the owner's claim and the expiry.
 @(private)
 launch_guard :: proc(s: ^Trust_Slot, j: ^Launch_Job) {
+	when ODIN_TEST {
+		// Keeps the guard from expiring the child first, until a claim or an abort.
+		for sync.atomic_load(&j.guard_hold) != 0 && sync.atomic_load(&j.state) == JOB_READY && sync.atomic_load(&j.abort) == 0 {
+			_ = c_poll(nil, 0, 1)
+		}
+	}
 	for sync.atomic_load(&j.state) != JOB_CLAIMED {
-		if sync.atomic_load(&j.abort) != 0 || tick_ns() >= sync.atomic_load(&j.expire_ns) {
+		if sync.atomic_load(&j.abort) != 0 || claim_expired(tick_ns(), sync.atomic_load(&j.expire_ns)) {
 			if _, won := sync.atomic_compare_exchange_strong(&j.state, JOB_READY, JOB_ENDED); won {
 				detect := drain_detect(s, j)
 				invalidate_mark(s, j)
@@ -507,8 +526,7 @@ timing_mark :: proc(s: ^Trust_Slot, field: ^i64, value: i64) {
 }
 
 @(private)
-launch_worker :: proc(t: ^thread.Thread) {
-	s := (^Trust_Slot)(t.data)
+launch_worker :: proc(s: ^Trust_Slot) {
 	j := &s.job
 	if launch_start(s, j) {
 		launch_guard(s, j)
@@ -596,7 +614,10 @@ launch_reserve :: proc(st: ^State, end_ns: i64, gen: u64) -> Op {
 	if ODIN_TEST == false {
 		if sync.atomic_load(&entry_ran) == 0 || !privilege_plain() { return .Failed }
 	}
-	if sync.atomic_load(&s.poisoned) != 0 { return .Failed }
+	if sync.atomic_load(&s.poisoned) != 0 {
+		_ = trust_slot_reap(s) // never admits, it disposes a job that finished late
+		return .Failed
+	}
 	if sync.atomic_load(&s.busy) != 0 && !trust_slot_reap(s) { return .Failed }
 	if _, won := sync.atomic_compare_exchange_strong(&s.busy, 0, 1); !won { return .Failed }
 
@@ -611,19 +632,19 @@ launch_reserve :: proc(st: ^State, end_ns: i64, gen: u64) -> Op {
 	j.seam_exchange = n.reservation.seam_exchange
 	sync.atomic_store(&j.state, JOB_STARTING)
 	sync.mutex_unlock(&s.mu)
-	t := thread.create(launch_worker)
-	if t == nil {
-		sync.mutex_lock(&s.mu)
+	// lifetime: s and the seam context it holds outlive the worker. In production s is
+	// trust_global_slot, in package tests the caller keeps both until disposal, and only
+	// a claim that saw the worker done joins it and returns the job to idle.
+	// The handle is published under the mutex that every claim of it takes.
+	sync.mutex_lock(&s.mu)
+	j.thread = thread.create_and_start_with_poly_data(s, launch_worker)
+	if j.thread == nil {
 		job_reset_locked(j)
 		sync.mutex_unlock(&s.mu)
 		sync.atomic_store(&s.busy, 0)
 		return .Alloc
 	}
-	t.data = s
-	sync.mutex_lock(&s.mu)
-	j.thread = t
 	sync.mutex_unlock(&s.mu)
-	thread.start(t)
 
 	for {
 		if op := check(st); op != .Ok {
@@ -647,12 +668,19 @@ launch_reserve :: proc(st: ^State, end_ns: i64, gen: u64) -> Op {
 
 // Exclusive transfer of the live reservation into the session. No spawn, no
 // wait on the worker. A reservation that expired or was drained fails closed.
+// Expiry is judged after the transfer is won, so a pause across the claim cannot
+// pass an expired child. A refused child stays in the slot, and the drop of the
+// untransferred reservation is its one teardown.
 @(private)
 launch_claim :: proc(st: ^State) -> Op {
 	n := &st.native
 	s := n.slot
 	j := &s.job
 	if _, won := sync.atomic_compare_exchange_strong(&j.state, JOB_READY, JOB_CLAIMED); !won { return .Failed }
+	if claim_expired(tick_ns(), sync.atomic_load(&j.expire_ns)) {
+		if op := check(st); op != .Ok { return op }
+		return .Timeout
+	}
 	sync.mutex_lock(&s.mu)
 	pid := s.live
 	sync.mutex_unlock(&s.mu)

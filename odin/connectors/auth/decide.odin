@@ -68,10 +68,37 @@ State :: enum u8 {
 	Revoked,
 }
 
+// One sign-in of an account. put chooses a fresh one; a refresh, a rejection and
+// a revoke keep it. Not a secret. The zero value belongs to a record of the
+// first format, which did not keep one, and it matches nothing.
+Login :: distinct [16]u8
+
+// True only for two records of the same known sign-in.
+same_login :: proc "contextless" (a, b: Login) -> bool {
+	return a != {} && a == b
+}
+
+// What a caller saw of a record, without its scopes. No record is .Absent with
+// generation 0 and no login.
+Observed :: struct {
+	state:      State,
+	generation: u64,
+	login:      Login,
+}
+
+// True when both observations can be of one sign-in: there was no record either
+// time, or both show one known login. A record without a login matches nothing,
+// not even itself. State and generation are the caller's to compare.
+same_sign_in :: proc "contextless" (seen, now: Observed) -> bool {
+	if seen.state == .Absent || now.state == .Absent {return seen == Observed{} && now == Observed{}}
+	return same_login(seen.login, now.login)
+}
+
 // No secret.
 Summary :: struct {
 	state:           State,
 	generation:      u64,
+	login:           Login,
 	expires_at:      i64,
 	subject, scopes: string,
 }
@@ -100,12 +127,25 @@ Acquire :: struct {
 	ctx:              rawptr,
 	rejected:         u64, // generation the service answered 401 to, or 0
 	wait:             i64, // nanoseconds to wait for the lock; 0 selects 30 s
+	// When set, only this sign-in is used or refreshed: .Conflict otherwise.
+	bound:            Maybe(Login),
+	// May be nil. Asked about the scopes of the record that is about to be used
+	// or refreshed, also after the lock: .Conflict when it says no.
+	allows:           proc(ctx: rawptr, scopes: string) -> bool,
+	allows_ctx:       rawptr,
+	// Forces one refresh for the sign-in of the record that this acquisition
+	// reads first: rejected becomes its generation, and its known login becomes
+	// bound unless the caller set one. A record without a login is held open
+	// until the locked read, which must find that same file: .Conflict
+	// otherwise, before anything is used, sent or written.
+	force:            bool,
 }
 
 Lease :: struct {
 	access:     secret.Secret,
 	generation: u64,
 	expires_at: i64,
+	login:      Login,
 }
 
 lease_destroy :: proc(l: ^Lease) {

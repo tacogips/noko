@@ -33,17 +33,96 @@ PAGES :: 41 // 41 * 100 >= the catalog's limit of 4096
 @(private = "file")
 PAGE :: 100 // the largest page of catalog.read
 
+// An open catalog: the two folders and the owner over them.
+@(private)
+Catalog :: struct {
+	config, store: i32, // descriptors, -1 when closed
+	owner:         catalog.Owner,
+	open:          bool,
+}
+
+// What became of a catalog whose owner refused to close.
+@(private)
+Held :: enum u8 {
+	None,
+	Refused, // busy: its connection is as before, so closing is tried again
+	Terminal, // kept until the process ends; nothing of it is closed again
+}
+
+// The reads that open the catalog. None marks an empty record.
+@(private)
+Held_Read :: enum u8 {
+	None,
+	List,
+	Definition,
+	Activation,
+}
+
+// The catalog's bound of a workflow id, which it does not export. A longer id
+// is not recorded.
+@(private = "file")
+MAX_HELD_ID :: 128
+
+// What a read that failed was told when the owner then refused to close: a retry
+// of the same read, blocked by that owner, tells it again. Owned copies only.
+@(private)
+Refusal :: struct {
+	read:   Held_Read,
+	id:     [MAX_HELD_ID]u8, // the workflow asked for, none for List
+	id_n:   int,
+	text:   [MAX_PROBLEM_TEXT]u8,
+	text_n: int,
+}
+
+// The three reads of an open catalog. A failed rollback quarantines the owner
+// after the result was already taken, so a success of any of them counts only
+// while the owner is not quarantined.
+@(private)
+Catalog_Reads :: struct {
+	page:   proc(o: ^catalog.Owner, q: catalog.Query, a: mem.Allocator) -> (catalog.Reply, catalog.Error),
+	detail: proc(o: ^catalog.Owner, id: string, a: mem.Allocator) -> (catalog.Detail, catalog.Error),
+	head:   proc(o: ^catalog.Owner, id: string, a: mem.Allocator) -> (catalog.Registry_Detail, catalog.Error),
+}
+
+@(private = "file")
+read_page :: proc(o: ^catalog.Owner, q: catalog.Query, a: mem.Allocator) -> (catalog.Reply, catalog.Error) {
+	return catalog.read(o, CALLER, q, a)
+}
+
+@(private = "file")
+read_detail :: proc(o: ^catalog.Owner, id: string, a: mem.Allocator) -> (catalog.Detail, catalog.Error) {
+	caller := CALLER
+	caller.source = true
+	return catalog.detail_inputs(o, caller, id, {}, true, {}, a)
+}
+
+@(private = "file")
+read_head :: proc(o: ^catalog.Owner, id: string, a: mem.Allocator) -> (catalog.Registry_Detail, catalog.Error) {
+	return catalog.registry_detail(o, CALLER, id, false, a)
+}
+
 // home is borrowed from Env, which outlives the hub; real and db are owned.
 Native :: struct {
-	home:      string, // lifetime: borrowed from Env
-	real:      string, // realpath of HOME, "" when it cannot be resolved
-	db:        string, // the package database path
-	allocator: mem.Allocator,
+	home:        string, // lifetime: borrowed from Env
+	real:        string, // realpath of HOME, "" when it cannot be resolved
+	db:          string, // the package database path
+	allocator:   mem.Allocator,
+	// The one catalog that could not be closed. No other is opened while held is
+	// not None. It is kept here, not in the reader's scratch, which is reset.
+	kept:        Catalog,
+	held:        Held,
+	refused:     Refusal, // set only while held is Refused
+	reads:       Catalog_Reads,
+	close_owner: proc(o: ^catalog.Owner) -> catalog.Error, // catalog.close
+	close_folder: proc(fd: i32) -> bool, // once for each folder of a catalog
+	probe:       proc(dir: i32, name: cstring) -> posix.Errno, // probe_entry
+	opens:       int, // catalogs opened
 }
 
 @(private)
 native_open :: proc(n: ^Native, home: string, a: mem.Allocator) -> bool {
-	n^ = {home = home, allocator = a}
+	n^ = {home = home, allocator = a, close_owner = catalog.close, close_folder = close_descriptor, probe = probe_entry}
+	n.reads = {page = read_page, detail = read_detail, head = read_head}
 	if !strings.has_prefix(home, "/") {return true}
 	buf: [posix.PATH_MAX]u8
 	typed: [posix.PATH_MAX]u8
@@ -64,9 +143,21 @@ native_open :: proc(n: ^Native, home: string, a: mem.Allocator) -> bool {
 
 @(private)
 native_close :: proc(n: ^Native) {
+	// A last try. A source close returns nothing, so what failed goes to stderr.
+	switch release_kept(n) {
+	case "":
+	case FOLDERS_UNCLOSED: fmt.eprintln(FOLDERS_UNCLOSED)
+	case: fmt.eprintln("A workflow catalog stays open until the process ends.")
+	}
 	delete(n.real, n.allocator)
 	delete(n.db, n.allocator)
 	n.real, n.db = "", ""
+}
+
+// Read-only folders: a failed close is not repeated, the number may be gone.
+@(private = "file")
+close_descriptor :: proc(fd: i32) -> bool {
+	return posix.close(posix.FD(fd)) == .OK
 }
 
 // The CLI's rule: NOKO_DB_PATH wins when it is absolute, with its existing
@@ -135,13 +226,6 @@ stamp :: proc(user: rawptr, part: Part) -> (out: Stamp) {
 // ---- the catalog -------------------------------------------------------------
 
 @(private = "file")
-Catalog :: struct {
-	config, store: i32, // descriptors, -1 when closed
-	owner:         catalog.Owner,
-	open:          bool,
-}
-
-@(private = "file")
 refusal_text :: proc(why: approot.Refusal, a: mem.Allocator) -> string {
 	text := fmt.aprintf("The workflow catalog cannot be used: %s %s.", why.part, approot.cause_text(why.cause), allocator = a)
 	return text if text != "" else NO_MEMORY
@@ -161,10 +245,12 @@ area_open :: proc(home: string, area: approot.Area, a: mem.Allocator) -> (fd: i3
 	return -1, false, "HOME is not set."
 }
 
-@(private = "file")
-present :: proc(dir: i32, name: cstring) -> bool {
+// .NONE when name is in dir, else why it was not seen. No link is followed.
+@(private)
+probe_entry :: proc(dir: i32, name: cstring) -> posix.Errno {
 	st: posix.stat_t
-	return posix.fstatat(posix.FD(dir), name, &st, {.SYMLINK_NOFOLLOW}) == .OK
+	if posix.fstatat(posix.FD(dir), name, &st, {.SYMLINK_NOFOLLOW}) == .OK {return .NONE}
+	return posix.errno()
 }
 
 @(private = "file")
@@ -173,29 +259,64 @@ open_text :: proc(e: catalog.Error) -> string {
 	return "The workflow catalog cannot be read."
 }
 
-// Reading creates nothing. exists is false when there is no catalog, which is no
-// problem. Never waits for a busy catalog.
+// A failed read and the failed close after it, both in one bounded text, so that
+// the cleanup never hides what failed. The result may be either argument or of a.
+// Without memory it is closing, which is static: it is what needs an action.
 @(private = "file")
-catalog_open :: proc(c: ^Catalog, home: string, a: mem.Allocator) -> (exists: bool, problem: string) {
+diagnosis :: proc(failure, closing: string, a: mem.Allocator) -> string {
+	if closing == "" {return failure}
+	if failure == "" {return closing}
+	out, err := strings.concatenate({cut(failure, MAX_PROBLEM_TEXT - len(closing) - 1), " ", closing}, a)
+	return out if err == nil && out != "" else closing
+}
+
+// Records what a failed read was told. Nothing is kept of what does not fit.
+@(private = "file")
+remember :: proc(r: ^Refusal, read: Held_Read, id, said: string) {
+	if len(id) > len(r.id) || len(said) > len(r.text) {return}
+	r.read = read
+	r.id_n = copy(r.id[:], id)
+	r.text_n = copy(r.text[:], said)
+}
+
+// What a read blocked by the held owner is told: what it was told before, when it
+// is the read that failed, else closing alone. The result is of a or closing.
+@(private = "file")
+blocked :: proc(r: ^Refusal, read: Held_Read, id, closing: string, a: mem.Allocator) -> string {
+	if r.read != read || string(r.id[:r.id_n]) != id {return closing}
+	out, err := strings.clone(string(r.text[:r.text_n]), a)
+	return out if err == nil && out != "" else closing
+}
+
+// Reading creates nothing. exists is false when there is no catalog, which is no
+// problem. Never waits for a busy catalog. read and id name the caller.
+@(private = "file")
+catalog_open :: proc(n: ^Native, c: ^Catalog, read: Held_Read, id: string, a: mem.Allocator) -> (exists: bool, problem: string) {
 	c^ = {config = -1, store = -1}
+	if kept := release_kept(n); kept != "" {
+		// Still refused. A closed or terminal owner has its own thing to say.
+		if n.held == .Refused {return false, blocked(&n.refused, read, id, kept, a)}
+		return false, kept
+	}
+	home := n.home
 	absent: bool
 	c.config, absent, problem = area_open(home, .Catalog_Config, a)
 	if problem != "" || absent {return false, problem}
 	c.store, absent, problem = area_open(home, .Catalog_Store, a)
 	if problem != "" || absent {
-		catalog_close(c)
-		return false, problem
+		return false, diagnosis(problem, close_folders(n, c), a)
 	}
-	authority := present(c.config, "catalog.authority")
-	database := present(c.store, "catalog.sqlite")
-	if !authority && !database {
-		catalog_close(c)
-		return false, ""
+	authority := n.probe(c.config, "catalog.authority")
+	database := n.probe(c.store, "catalog.sqlite")
+	// Only ENOENT says that there is no file: any other answer tells nothing,
+	// and an empty catalog must not replace the rows that were read.
+	if (authority != .NONE && authority != .ENOENT) || (database != .NONE && database != .ENOENT) {
+		return false, diagnosis("The workflow catalog cannot be read.", close_folders(n, c), a)
 	}
+	if authority == .ENOENT && database == .ENOENT {return false, close_folders(n, c)}
 	cs, ds: posix.stat_t
 	if posix.fstat(posix.FD(c.config), &cs) != .OK || posix.fstat(posix.FD(c.store), &ds) != .OK {
-		catalog_close(c)
-		return false, "The workflow catalog cannot be read."
+		return false, diagnosis("The workflow catalog cannot be read.", close_folders(n, c), a)
 	}
 	root := catalog.Verified_Root {
 		store_fd = c.store, config_fd = c.config, device = u64(ds.st_dev), inode = u64(ds.st_ino),
@@ -203,34 +324,88 @@ catalog_open :: proc(c: ^Catalog, home: string, a: mem.Allocator) -> (exists: bo
 	}
 	owner, err := catalog.open(root, .Existing, a)
 	if err != .None {
-		catalog_close(c)
-		return false, open_text(err)
+		return false, diagnosis(open_text(err), close_folders(n, c), a)
 	}
 	c.owner, c.open = owner, true
+	n.opens += 1
 	return true, ""
 }
 
-// The owner is closed first. A failed close keeps its descriptors, and ours.
+// Each folder is tried once, the second also after the first failed. A number
+// whose close failed may be gone, so both are forgotten.
 @(private = "file")
-catalog_close :: proc(c: ^Catalog) -> (problem: string) {
+close_folders :: proc(n: ^Native, c: ^Catalog) -> (problem: string) {
+	if c.store >= 0 && !n.close_folder(c.store) {problem = FOLDERS_UNCLOSED}
+	if c.config >= 0 && !n.close_folder(c.config) {problem = FOLDERS_UNCLOSED}
+	c.config, c.store = -1, -1
+	return
+}
+
+@(private)
+CLOSE_REFUSED :: "The workflow catalog could not be closed. Noko tries again."
+
+@(private)
+CLOSE_FAILED :: "The workflow catalog could not be closed. Restart Noko."
+
+// Nothing is held after it: the owner is closed.
+@(private)
+FOLDERS_UNCLOSED :: "A workflow catalog folder could not be closed."
+
+// Closes the owner, then the folders under it. A refused owner keeps everything
+// and moves into n. Only Busy, which leaves the connection open, is tried
+// again: after any other failure a descriptor may already be gone, so nothing is
+// closed a second time.
+@(private = "file")
+catalog_close :: proc(n: ^Native, c: ^Catalog) -> (problem: string) {
 	if c.open {
-		if catalog.close(&c.owner) != .None {return "The workflow catalog cannot be read."}
+		if err := n.close_owner(&c.owner); err != .None {
+			// At most one is held: catalog_open refuses while one is.
+			n.kept, n.held = c^, .Refused if err == .Busy else .Terminal
+			c^ = {config = -1, store = -1}
+			return CLOSE_REFUSED if n.held == .Refused else CLOSE_FAILED
+		}
 		c.open = false
 	}
-	if c.store >= 0 {_ = posix.close(posix.FD(c.store))}
-	if c.config >= 0 {_ = posix.close(posix.FD(c.config))}
-	c.config, c.store = -1, -1
+	return close_folders(n, c)
+}
+
+// Closes after a read. failure is "" when the read succeeded. What both said is
+// remembered when the owner is then held and can be tried again.
+@(private = "file")
+close_after :: proc(n: ^Native, c: ^Catalog, read: Held_Read, id, failure: string, a: mem.Allocator) -> string {
+	said := diagnosis(failure, catalog_close(n, c), a)
+	if failure != "" && n.held == .Refused {remember(&n.refused, read, id, said)}
+	return said
+}
+
+// "" when no catalog is held any more and its folders closed.
+@(private)
+release_kept :: proc(n: ^Native) -> (problem: string) {
+	switch n.held {
+	case .None:
+	case .Terminal: return CLOSE_FAILED
+	case .Refused:
+		if err := n.close_owner(&n.kept.owner); err != .None {
+			if err == .Busy {return CLOSE_REFUSED}
+			n.held, n.refused = .Terminal, {}
+			return CLOSE_FAILED
+		}
+		n.kept.open = false
+		n.held, n.refused = .None, {}
+		return close_folders(n, &n.kept)
+	}
 	return ""
 }
 
 @(private = "file")
-list_pages :: proc(c: ^Catalog, a: mem.Allocator) -> ([]Found, string) {
+list_pages :: proc(n: ^Native, c: ^Catalog, a: mem.Allocator) -> ([]Found, string) {
 	found, err := make([dynamic]Found, 0, 64, a)
 	if err != nil {return nil, NO_MEMORY}
 	query := catalog.Query{kind = .List, limit = PAGE}
 	for _ in 0 ..< PAGES {
-		reply, e := catalog.read(&c.owner, CALLER, query, a)
-		if e != .None {return nil, open_text(e)}
+		reply, e := n.reads.page(&c.owner, query, a)
+		// A quarantined reply was released by the catalog: it is not touched.
+		if e != .None || c.owner.quarantined {return nil, open_text(e)}
 		for i in 0 ..< reply.count {
 			entry := &reply.entries[i]
 			id, cerr := strings.clone(string(entry.id[:entry.id_len]), a)
@@ -257,12 +432,11 @@ workflows :: proc(user: rawptr, a: mem.Allocator) -> ([]Found, string) {
 	n := (^Native)(user)
 	context.allocator = a
 	c: Catalog
-	exists, problem := catalog_open(&c, n.home, a)
+	exists, problem := catalog_open(n, &c, .List, "", a)
 	if problem != "" || !exists {return nil, problem}
-	found, failed := list_pages(&c, a)
-	closed := catalog_close(&c)
-	if failed != "" {return nil, failed}
-	if closed != "" {return nil, closed}
+	found, failed := list_pages(n, &c, a)
+	// A catalog that stays open is reported even after a failed read.
+	if said := close_after(n, &c, .List, "", failed, a); said != "" {return nil, said}
 	return found, ""
 }
 
@@ -271,28 +445,54 @@ definition :: proc(user: rawptr, id: string, a: mem.Allocator) -> (Definition, s
 	n := (^Native)(user)
 	context.allocator = a
 	c: Catalog
-	exists, problem := catalog_open(&c, n.home, a)
+	exists, problem := catalog_open(n, &c, .Definition, id, a)
 	if problem != "" {return {}, problem}
 	if !exists {return {}, "This workflow is no longer registered."}
-	caller := CALLER
-	caller.source = true
-	detail, e := catalog.detail_inputs(&c.owner, caller, id, {}, true, {}, a)
-	closed := catalog_close(&c)
+	detail, e := n.reads.detail(&c.owner, id, a)
+	quarantined := c.owner.quarantined // before the close, which clears the owner
+	failure := ""
 	#partial switch e {
 	case .None:
-	case .Missing: return {}, "This workflow is no longer registered."
+	case .Missing: failure = "This workflow is no longer registered."
 	case .Invalid_Input, .Unauthorized, .Conflict, .Unsupported:
 		text := fmt.aprintf("The steps need inputs or permissions. See: noko workflow show %s", id, allocator = a)
-		return {}, text if text != "" else NO_MEMORY
-	case: return {}, "The steps of this workflow cannot be read."
+		failure = text if text != "" else NO_MEMORY
+	case: failure = "The steps of this workflow cannot be read."
 	}
-	if closed != "" {return {}, closed}
+	// The source of a quarantined detail was released with the rollback.
+	if quarantined && failure == "" {failure = "The steps of this workflow cannot be read."}
+	if said := close_after(n, &c, .Definition, id, failure, a); said != "" {return {}, said}
 	return Definition{bytes = detail.bytes, sequence = detail.sequence, active = detail.active}, ""
+}
+
+// The head alone: no source is read and no plan compiled. Only a workflow of the
+// user that is in the catalog has a switch.
+@(private = "file")
+activation :: proc(user: rawptr, id: string, a: mem.Allocator) -> (now: Activation, problem: string) {
+	n := (^Native)(user)
+	context.allocator = a
+	c: Catalog
+	exists, opened := catalog_open(n, &c, .Activation, id, a)
+	if opened != "" {return {}, opened}
+	if !exists {return {}, ""}
+	found, e := n.reads.head(&c.owner, id, a)
+	ok := (e == .None || e == .Missing) && !c.owner.quarantined
+	failure := "" if ok else "The workflow catalog cannot be read."
+	if said := close_after(n, &c, .Activation, id, failure, a); said != "" {return {}, said}
+	if e != .None {return {}, ""}
+	return {active = found.head.active, known = true, sequence = found.head.sequence}, ""
+}
+
+@(private = "file")
+owner_waits :: proc(user: rawptr) -> bool {
+	return (^Native)(user).held == .Refused
 }
 
 // ---- the package store -------------------------------------------------------
 
 // A refusal of a package command without its prefix, cut, and cloned into a.
+// When a refuses the clone, or nothing is left of the text, the result is a
+// static literal that is not of a: only an arena reset may release a reason.
 @(private = "file")
 reason :: proc(text: string, a: mem.Allocator) -> string {
 	trimmed := cut(strings.trim_suffix(strings.trim_prefix(text, "package: "), "\n"), 300)
@@ -314,20 +514,36 @@ packages :: proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (string, s
 	// pkgcli sets its own allocators for the call.
 	result := pkgcli.run(args, n.real, n.real, a)
 	defer pkgcli.outcome_destroy(&result, a)
+	return listing_of(&result, listing, a)
+}
+
+// What a list or search command answered. Its streams are of a: a successful
+// stdout is moved out of the outcome, not copied, and lives as long as a. A
+// refusal is told by reason, which may not be of a.
+@(private)
+listing_of :: proc(result: ^pkgcli.Outcome, listing: Listing, a: mem.Allocator) -> (text: string, problem: string) {
 	if result.code != 0 {
 		if listing == .Offered && strings.contains(result.err, NO_REGISTRIES) {return `{"packages":[]}`, ""}
 		return "", reason(result.err, a)
 	}
-	out, err := strings.clone(result.out, a)
-	if err != nil {return "", NO_MEMORY}
-	return out, ""
+	text = result.out
+	result.out = {}
+	return text, ""
+}
+
+// What one install was asked for: both services get it.
+@(private = "file")
+Request :: struct {
+	native:        ^Native, // lifetime: outlives the call of install_package
+	name, version: string, // lifetime: borrowed from the caller of install_package
 }
 
 // The validation service of pkgstore_local, as in odin/cmd/noko. Returned
 // strings are cloned with the allocator of the call, the arena of the run.
 @(private = "file")
 validate_service :: proc(ctx: rawptr, path: string) -> (v: pkglocal.Validated, err: string) {
-	n := (^Native)(ctx)
+	request := (^Request)(ctx)
+	n := request.native
 	result := pkgcli.run({"validate", path, "--output", "json"}, n.real, n.real)
 	defer pkgcli.outcome_destroy(&result)
 	if result.code != 0 {return v, refused(result.err)}
@@ -338,11 +554,59 @@ validate_service :: proc(ctx: rawptr, path: string) -> (v: pkglocal.Validated, e
 	version, versioned := object["version"].(json.String)
 	digest, digested := object["digest"].(json.String)
 	if !named || !versioned || !digested {return v, "unreadable package validation"}
+	// Before anything is committed: the registry's index names the version the
+	// screen showed, the tree has its own.
+	if !offer_matches(request.name, request.version, string(name), string(version)) {
+		return v, refused("package version differs from the one offered")
+	}
 	cloned_name, e1 := strings.clone(string(name))
 	cloned_version, e2 := strings.clone(string(version))
 	cloned_digest, e3 := strings.clone(string(digest))
 	if e1 != nil || e2 != nil || e3 != nil {return v, "package verification failed"}
 	return pkglocal.Validated{cloned_name, cloned_version, cloned_digest}, ""
+}
+
+// The definitions of one verified package, of the arena of the run.
+@(private = "file")
+owned_definitions :: proc(taken: []pkgcli.Snapshot_Workflow) -> ([]pkglocal.Workflow, bool) {
+	definitions, failed := make([]pkglocal.Workflow, len(taken))
+	if failed != nil {return nil, false}
+	for w, i in taken {definitions[i] = {w.id, w.path, w.bytes}}
+	return definitions, true
+}
+
+// The validated facts and definition bytes of one directory, from one sample, as
+// in odin/cmd/noko. Everything is of the arena of the run.
+@(private = "file")
+snapshot_service :: proc(ctx: rawptr, path: string) -> (v: pkglocal.Package_Snapshot, err: string) {
+	request := (^Request)(ctx)
+	taken, problem := pkgcli.snapshot(path, request.native.real)
+	if problem != "" {return {}, refused(problem)}
+	// The check of validate_service, on the sample that is admitted.
+	if !offer_matches(request.name, request.version, taken.name, taken.version) {
+		return {}, refused("package version differs from the one offered")
+	}
+	definitions, ok := owned_definitions(taken.workflows)
+	if !ok {return {}, refused("out of memory")}
+	v.validated = {taken.name, taken.version, taken.digest}
+	v.dependencies, v.workflows = taken.dependencies, definitions
+	return v, ""
+}
+
+// The verified installations of one scope with their definition bytes.
+@(private = "file")
+verified_service :: proc(ctx: rawptr, scope: string) -> (v: pkglocal.Scope_Evidence, err: string) {
+	n := (^Request)(ctx).native
+	taken, problem := pkgcli.verified_scope(scope, n.real, n.real)
+	if problem != "" {return {}, refused(problem)}
+	verified, failed := make([]pkglocal.Verified_Package, len(taken.packages))
+	if failed != nil {return {}, refused("out of memory")}
+	for p, i in taken.packages {
+		definitions, ok := owned_definitions(p.workflows)
+		if !ok {return {}, refused("out of memory")}
+		verified[i] = {p.name, p.version, definitions}
+	}
+	return {taken.lock_name, taken.lock_bytes, verified}, ""
 }
 
 // An empty refusal text would mean "accepted", so a failure always has one.
@@ -356,34 +620,89 @@ refused :: proc(text: string) -> string {
 // dependencies. pkgstore asks it before it writes the database.
 @(private = "file")
 verify_service :: proc(ctx: rawptr, scope: string) -> string {
-	n := (^Native)(ctx)
+	n := (^Request)(ctx).native
 	result := pkgcli.run({"list", "--scope", scope}, n.real, n.real)
 	defer pkgcli.outcome_destroy(&result)
 	if result.code != 0 {return refused(result.err)}
 	return ""
 }
 
+// The identities behind the offered listing: the same roots, read twice. Without
+// a registry there is none, as the listing is empty then.
 @(private = "file")
-install_package :: proc(user: rawptr, name: string, a: mem.Allocator) -> (out, warning, problem: string) {
+offered_identities :: proc(user: rawptr, a: mem.Allocator) -> ([]pkgcli.Offer, string) {
 	n := (^Native)(user)
-	if n.real == "" {return "", "", "HOME is not set."}
-	options := pkglocal.Options{verb = store.Verb.Install, target = name, scope = pkglocal.SCOPE_USER, json = true}
+	if n.real == "" {return nil, "HOME is not set."}
+	found, status := pkgcli.find_offers({user_scope = true}, n.real, n.real, a)
+	switch status {
+	case .Found: return found, ""
+	case .Missing: return nil, ""
+	case .Memory: return nil, NO_MEMORY
+	case .Unreadable, .Ambiguous:
+	}
+	return nil, CANNOT_READ_PACKAGES
+}
+
+@(private = "file")
+install_package :: proc(user: rawptr, offer: pkgcli.Offer, a: mem.Allocator) -> (out, warning, problem: string, unknown: bool) {
+	n := (^Native)(user)
+	if n.real == "" {return "", "", "HOME is not set.", false}
+	options := pkglocal.Options{verb = store.Verb.Install, target = offer.name, scope = pkglocal.SCOPE_USER, json = true}
 	env := pkglocal.Env{cwd = NO_FOLDER, home = n.real, db_path = n.db}
-	// lifetime: n outlives the call.
+	// lifetime: run is synchronous, so request outlives every use of ctx.
+	request := Request{native = n, name = offer.name, version = offer.version}
 	// The screen installs from the local registries only, so no GitHub fetcher.
-	services := pkglocal.Services{ctx = n, validate = validate_service, verify_scope = verify_service}
-	result := pkglocal.run(options, env, services, a)
+	services := pkglocal.Services {
+		ctx          = &request,
+		validate     = validate_service,
+		snapshot     = snapshot_service,
+		verified     = verified_service,
+		verify_scope = verify_service,
+	}
+	// lifetime: the six texts are borrowed from the caller for this call.
+	observed := pkglocal.Observed_Offer{offer.registry, offer.root, offer.directory, offer.kind, offer.name, offer.version}
+	result := pkglocal.install_observed(options, observed, env, services, a)
 	defer pkglocal.outcome_destroy(&result, a)
-	if result.code != 0 {return "", "", reason(result.err, a)}
-	text, err := strings.clone(result.out, a)
-	// Installed by now: without memory for the report the text names the offer.
-	if err != nil {return "{}", "", ""}
-	if result.err != "" {warning = reason(result.err, a)}
-	return text, warning, ""
+	return install_reply(&result, a)
+}
+
+// What one install command answered, as Store.install tells it. Its streams are
+// of a.
+@(private)
+install_reply :: proc(result: ^pkglocal.Outcome, a: mem.Allocator) -> (out, warning, problem: string, unknown: bool) {
+	if result.code != 0 {
+		// pkgstore_local gives no streams when it cannot copy its answer, before
+		// and also after the commit: neither a refusal nor an install is known.
+		if result.out == "" && result.err == "" {return "", "", "", true}
+		return "", "", reason(result.err, a), false
+	}
+	out, warning = installed_of(result, a)
+	return out, warning, "", false
+}
+
+// The warning of a committed install when it cannot be cloned. Static: it says
+// that the database lacks the package without any memory.
+@(private)
+UNSYNCED :: "store committed; database not synced"
+
+// What an install that committed answered, its streams of a. Installed by now,
+// so nothing here fails: stdout is moved out of the outcome, not copied, and
+// lives as long as a. warning is "" without stderr, and else a copy of a or
+// UNSYNCED, which is not of a.
+@(private)
+installed_of :: proc(result: ^pkglocal.Outcome, a: mem.Allocator) -> (out, warning: string) {
+	if result.err != "" {
+		trimmed := cut(strings.trim_suffix(strings.trim_prefix(result.err, "package: "), "\n"), 300)
+		copied, err := strings.clone(trimmed, a)
+		warning = copied if err == nil && copied != "" else UNSYNCED
+	}
+	out = result.out
+	result.out = {}
+	return
 }
 
 native_store :: proc(n: ^Native) -> Store {
-	return Store{user = n, stamp = stamp, workflows = workflows, definition = definition, packages = packages, install = install_package}
+	return Store{user = n, stamp = stamp, workflows = workflows, definition = definition, activation = activation, held = owner_waits, packages = packages, offers = offered_identities, install = install_package}
 }
 
 // ---- the source --------------------------------------------------------------

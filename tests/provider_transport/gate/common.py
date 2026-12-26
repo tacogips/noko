@@ -8,6 +8,7 @@ status and log path of each step.
 
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +20,7 @@ PT = ROOT / "tests" / "provider_transport"
 PKG = ROOT / "odin" / "providertransport"
 MODES = check_modes.select(("none", "speed"))
 STEP_TIMEOUT = 3600
+REAP_TIMEOUT = 60  # a killed step
 DEPS = ROOT / ".agents" / "skills" / "odin-package-design" / "scripts" / "deps.py"
 RAVEN = ROOT / ".raven" / "raven"
 
@@ -30,10 +32,16 @@ FORBIDDEN_DEPS = ("odin/httpturns", "odin/adapter", "odin/aicli", "odin/cmd", "o
 
 
 class Gate:
-    def __init__(self, logs, env):
+    def __init__(self, logs, env, spawn=subprocess.Popen, killpg=os.killpg):
+        self.spawn = spawn  # the controls inject both
+        self.killpg = killpg
         self.logs = logs
         self.env = env
         self.results = []  # (name, ok, status, log)
+        self.required = []  # step names that finish must find recorded
+
+    def require(self, *names):
+        self.required.extend(names)
 
     def record(self, name, ok, status, log):
         self.results.append((name, ok, status, log))
@@ -47,16 +55,46 @@ class Gate:
         output and returns a problem text or empty."""
         log = self.logs / (name.replace("/", "_").replace(" ", "_") + ".log")
         merged = dict(self.env if env is None else env)
+        proc, timed_out, errors = None, False, []
         try:
             with open(log, "wb") as out:
-                proc = subprocess.run(
+                proc = self.spawn(
                     [str(a) for a in argv], cwd=cwd, env=merged, stdin=stdin if stdin else subprocess.DEVNULL,
-                    stdout=out, stderr=subprocess.STDOUT, timeout=STEP_TIMEOUT, check=False)
-            status = proc.returncode
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            log.write_text(f"could not run: {type(exc).__name__}\n")
-            return self.record(name, False, "unstarted", log), ""
-        text = log.read_text(errors="replace")
+                    stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+                # Supervised before the close of the parent's handle, which can fail.
+                timed_out, errors = self.wait(proc)
+        except OSError as exc:
+            if proc is None:
+                try:
+                    log.write_text(f"could not run: {type(exc).__name__}\n")
+                except OSError as refused:
+                    self.lost(name, "written", refused)
+                return self.record(name, False, "unstarted", log), ""
+            interrupt = exc.__context__
+            if interrupt is not None and not isinstance(interrupt, Exception):
+                raise interrupt  # a failed close must not swallow it
+            errors.append(f"close {type(exc).__name__}")
+        # The child holds its own descriptor of the log, and what it wrote stays.
+        status = proc.returncode
+        if timed_out or errors:
+            # A timeout or a supervision error fails whatever was expected.
+            final = "unreaped" if status is None else status
+            what = f"timed out after {STEP_TIMEOUT} s" if timed_out else "failed after its start"
+            seen = f", errors: {', '.join(errors)}" if errors else ""
+            text = ""
+            self.append(name, log, f"\ngate: {what}{seen}, final status {final}\n")
+            try:
+                text = log.read_text(errors="replace")
+            except OSError as exc:
+                self.lost(name, "read", exc)
+            kind = "timeout" if timed_out else "error"
+            return self.record(name, False, f"{kind}({final})", log), text
+        try:
+            text = log.read_text(errors="replace")
+        except OSError as exc:
+            # Missing evidence is not judged: the status stands and the step fails.
+            self.lost(name, "read", exc)
+            return self.record(name, False, status, log), ""
         problem = ""
         if expect_fail is not None:
             if status == 0:
@@ -68,21 +106,76 @@ class Gate:
         if not problem and check is not None:
             problem = check(text)
         if problem:
-            with open(log, "a") as out:
-                out.write(f"\ngate: {problem}\n")
+            self.append(name, log, f"\ngate: {problem}\n")
         return self.record(name, not problem, status, log), text
+
+    def lost(self, name, what, exc):
+        """Only the operation and the exception type: no path content or detail."""
+        print(f"FAIL {name}: evidence not {what}: {type(exc).__name__}", flush=True)
+
+    def append(self, name, log, text):
+        try:
+            with open(log, "a") as out:
+                out.write(text)
+        except OSError as exc:
+            self.lost(name, "appended", exc)
+
+    def wait(self, proc):
+        """(timed out, types of the errors met). proc.returncode is the only
+        evidence of the end. The step owns its session, so on a timeout, an error
+        or an interrupt its whole group is killed and the leader reaped."""
+        timed_out, errors = False, []
+        try:
+            proc.wait(timeout=STEP_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            self.stop(proc, errors)
+        except OSError as exc:
+            errors.append(f"wait {type(exc).__name__}")
+        finally:
+            if proc.returncode is None:  # the second bounded opportunity
+                self.stop(proc, errors)
+        return timed_out, errors
+
+    def stop(self, proc, errors):
+        """Only for an unreaped leader, whose group id is therefore still ours.
+        A signal that fails still leaves the bounded wait."""
+        try:
+            self.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            errors.append(f"signal {type(exc).__name__}")
+        try:
+            proc.wait(timeout=REAP_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            pass  # still unreaped, the status says so
+        except OSError as exc:
+            errors.append(f"reap {type(exc).__name__}")
 
     def fail(self, name, why):
         log = self.logs / (name.replace("/", "_") + ".log")
-        log.write_text(why + "\n")
+        try:
+            log.write_text(why + "\n")
+        except OSError as exc:
+            self.lost(name, "written", exc)
         return self.record(name, False, "check", log)
 
     def ok(self, name, note):
         log = self.logs / (name.replace("/", "_") + ".log")
-        log.write_text(note + "\n")
+        try:
+            log.write_text(note + "\n")
+        except OSError as exc:
+            # A pass without its evidence is no pass.
+            self.lost(name, "written", exc)
+            return self.record(name, False, "check", log)
         return self.record(name, True, 0, log)
 
     def finish(self):
+        recorded = {r[0] for r in self.results}
+        for name in self.required:
+            if name not in recorded:
+                self.fail(name, "required evidence was not produced")
         bad = [r for r in self.results if not r[1]]
         print(f"provider-transport gate: {len(self.results) - len(bad)} of {len(self.results)} steps passed", flush=True)
         for name, _, status, log in bad:

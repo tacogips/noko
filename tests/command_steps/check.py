@@ -14,7 +14,9 @@ Everything runs below SCRATCH with its own HOME. No provider, network or user
 file is touched."""
 import base64
 import codecs
+import contextlib
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -28,7 +30,6 @@ import tempfile
 import threading
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -36,6 +37,8 @@ sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from fixture_fds import fixture_fds, fd_env  # noqa: E402
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(HERE))
+from children import reap, run_jobs  # noqa: E402
 FIXTURES = HERE / "fixtures"
 RECORDER = str(HERE / "recorder.py")
 PYTHON = sys.executable
@@ -43,19 +46,61 @@ BASE_COMMIT = "87ed07e355545334e789edacbd412ef755b715f1"
 TIMEOUT = 1800
 SECRET = "canary-6f1d0c9a-secret"
 KEEP, ESCAPED_ROOM, CAPTURE = 4097, 3936, 4097 + 4096
+# A shell program that lives until "$1".stop exists, at most about 100 s.
+LINGER = 'n=0; while [ ! -e "$1.stop" ] && [ $n -lt 2000 ]; do /bin/sleep 0.05; n=$((n+1)); done'
+# Seconds a case waits for the marker of the program it started.
+MARKER_SECONDS = 60
 
 LOCK = threading.Lock()
 checks = 0
 failures = []
+# The expectations of the job that runs on this thread: [checks, failed].
+COLLECTED = threading.local()
 
 
 def expect(condition, what):
     global checks
+    box = getattr(COLLECTED, "box", None)
+    if box is not None:
+        box[0] += 1
+        if not condition:
+            box[1].append(what)
+        return
     with LOCK:
         checks += 1
         if not condition:
             failures.append(what)
             print("FAIL " + what, flush=True)
+
+
+def publish(box):
+    global checks
+    with LOCK:
+        checks += box[0]
+        for what in box[1]:
+            failures.append(what)
+            print("FAIL " + what, flush=True)
+
+
+def collected_jobs(one, items):
+    """run_jobs, with the expectations of each job held back until all have
+    joined and then counted and printed job by job in item order."""
+    items = list(items)
+    boxes = [[0, []] for _ in items]
+
+    def job(index):
+        previous = getattr(COLLECTED, "box", None)
+        COLLECTED.box = boxes[index]
+        try:
+            return one(items[index])
+        finally:
+            COLLECTED.box = previous
+
+    try:
+        return run_jobs(job, range(len(items)))
+    finally:
+        for box in boxes:
+            publish(box)
 
 
 # ---------------------------------------------------------------- pure
@@ -182,8 +227,7 @@ def pure(consumer, scratch):
         if secrets:
             expect(SECRET[:6].encode() not in got.stdout and b"abcdefgh" not in got.stdout, name + " leaks")
 
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(one, enumerate(cases)))
+    run_jobs(one, enumerate(cases))
     guard_cases(consumer, work)
 
 
@@ -195,18 +239,36 @@ def alive(pid):
     return True
 
 
-def group_gone(pids, seconds=5):
+def left_alive(pids, seconds=5):
+    """The pids still alive after at most `seconds`; nothing is signalled. An
+    exit seen once retires its number: it is never probed again, as it may
+    belong to another process by then."""
     end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        if not any(alive(p) for p in pids):
-            return True
+    left = list(pids)
+    while True:
+        left = [p for p in left if alive(p)]
+        if not left or time.monotonic() >= end:
+            return left
         time.sleep(0.05)
-    for p in pids:
-        try:
-            os.kill(p, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    return False
+
+
+def stopper(path):
+    """The release of a fixture program, which ends once `path`.stop exists."""
+    return lambda: Path(str(path) + ".stop").write_text("")
+
+
+def expect_gone(pids, what, release=None, seconds=5):
+    """Expects every pid to end within `seconds`, and returns whether they did.
+    Nothing is signalled: a number that ended may belong to another process by
+    then, and one that still answers is not proven to be ours. A survivor fails
+    the check first and is then asked through `release`, the private shutdown
+    of its fixture, to end; that exit is waited for with the same bound."""
+    left = left_alive(pids, seconds)
+    expect(not left, what)
+    if left and release is not None:
+        release()
+        left_alive(left, seconds)
+    return not left
 
 
 def wait_file(path, seconds=60):
@@ -258,7 +320,83 @@ def guard_cases(consumer, work):
         end, _ = run(name, [PYTHON, RECORDER, str(work / (name + ".log")), "stubborn", str(pids)], **kwargs)
         expect(end["status"] == want and (want != "Ended" or end["kind"] == "Timed_Out"), name + " %r" % end)
         leader = [int(x) for x in wait_file(pids).split()]
-        expect(group_gone(leader[:2]), name + " leaves no process of the group")
+        expect_gone(leader[:2], name + " leaves no process of the group", stopper(work / (name + ".log")))
+    # A program that reads nothing keeps the input pipe full. Stop and the loss of
+    # the owner must both still end the guard and its group.
+    full = ["/bin/sh", "-c", 'echo "$$" > "$1.part"; /bin/mv "$1.part" "$1"; ' + LINGER, "x"]
+    pids, flag = work / "full-stop.pids", work / "full-stop.flag"
+    threading.Thread(target=lambda: (wait_file(pids), flag.write_text(""))).start()
+    end, _ = run("full-stop", full + [str(pids)], stdin=b"q" * 190000, cancel=flag)
+    expect(end["status"] == "Cancelled", "stop with a full input pipe %r" % end)
+    expect_gone([int(wait_file(pids))], "stop with a full input pipe leaves no process", stopper(pids))
+    pids = work / "full-loss.pids"
+    (work / "full-loss.in").write_bytes(b"q" * 190000)
+    (work / "full-loss.json").write_text(json.dumps(
+        {"argv": full + [str(pids)], "cwd": str(work), "env": [], "stdin_file": str(work / "full-loss.in"),
+         "out_file": "", "timeout_ms": 90000, "grace_ms": 500, "cancel_file": ""}))
+    owner = subprocess.Popen([consumer, "run", str(work / "full-loss.json")],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        leader = int(wait_file(pids))
+    finally:
+        owner.kill()
+        owner.wait(timeout=TIMEOUT)
+    expect_gone([leader], "owner loss with a full input pipe leaves no process", stopper(pids))
+
+
+def recorded_pids(log):
+    """The PID of the first complete record of a recorder log, as a list; empty
+    when there is none. The log is created before its line is written."""
+    try:
+        line, newline, _ = log.read_text().partition("\n")
+        pid = json.loads(line)["pid"] if newline else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    return [pid] if type(pid) is int and pid > 1 else []
+
+
+def marked_pids(marker):
+    """The two tracked PIDs of a complete stubborn marker; empty otherwise."""
+    try:
+        words = marker.read_text().split()
+    except (OSError, ValueError):
+        return []
+    if len(words) != 3 or not all(w.isascii() and w.isdigit() and int(w) > 1 for w in words):
+        return []
+    return [int(words[0]), int(words[1])]
+
+
+def wait_pids(read, path):
+    end = time.monotonic() + MARKER_SECONDS
+    while True:
+        found = read(path)
+        if found:
+            return found
+        if time.monotonic() > end:
+            raise RuntimeError("no " + str(path))
+        time.sleep(0.02)
+
+
+@contextlib.contextmanager
+def owned_driver(child, known, recorded, what, release=None, seconds=5):
+    """Owns a driver from its launch. `known` takes the PIDs of its programs as
+    the case learns them; recorded() names those of complete private records.
+    On every path the driver is reaped first and then every known process must
+    be gone within `seconds`; `release` asks the programs to end when one is
+    not, or when none became known. A failure of this cleanup is reported and
+    replaces nothing."""
+    try:
+        yield
+    finally:
+        try:
+            expect(reap(child), what + ": the driver is reaped")
+            known.extend(pid for pid in recorded() if pid not in known)
+            if known:
+                expect_gone(known, what, release, seconds)
+            elif release is not None:
+                release()
+        except Exception:
+            expect(False, "%s: cleanup raised %s" % (what, traceback.format_exc()[-800:]))
 
 
 # ---------------------------------------------------------------- runs
@@ -458,7 +596,7 @@ def case_failed_sibling(binary, scratch):
     nodes = [{"id": "s", "kind": "literal", "text": "items"},
              {"id": "w", "kind": "command", "command": {
                  "argv": ["/bin/sh", "-c", 'if [ "$(cat)" = a ]; then while [ ! -s "$1" ]; do sleep 0.05; done; exit 7; fi; '
-                          'echo "$$" > "$1"; exec sleep 100', "x", str(pids)], "output": "stdout"}},
+                          'echo "$$" > "$1"; ' + LINGER, "x", str(pids)], "output": "stdout"}},
              {"id": "j", "kind": "command", "command": {"argv": ["/bin/cat"], "output": "report"}}]
     path = h.root / "plan.json"
     path.write_text(json.dumps({
@@ -470,7 +608,7 @@ def case_failed_sibling(binary, scratch):
     rows = view(done).get("commandFailures") or []
     expect(done.returncode == 1 and cause(done) == "failed" and len(rows) == 1 and
            rows[0].get("result", {}).get("code") == 7, "the failed worker is named " + describe(done))
-    expect(group_gone([int(wait_file(pids))]), "the live sibling is ended")
+    expect_gone([int(wait_file(pids))], "the live sibling is ended", stopper(pids))
     if Path(binary).name == "noko":
         session_reads(h, "failed worker with a sibling")
 
@@ -490,8 +628,10 @@ def case_stopping(binary, scratch, how):
     flags = ["--deadline-ms", "30000"] if how == "run_deadline" else []
     child = subprocess.Popen(h.argv("run", [*h.grant(), *flags, plan]), env=h.env(None), cwd=h.root,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    try:
-        group = [int(x) for x in wait_file(pids).split()]
+    group = []
+    with owned_driver(child, group, lambda: marked_pids(pids) + recorded_pids(h.log),
+                      how + " ends the whole process group", stopper(h.log)):
+        group.extend(wait_pids(marked_pids, pids))
         if how == "cancel":
             expect(h.call("cancel").returncode in (0, 1), "cancel is accepted")
         elif how == "sigint":
@@ -499,11 +639,7 @@ def case_stopping(binary, scratch, how):
         elif how == "sigkill":
             child.send_signal(signal.SIGKILL)
         out, err = child.communicate(timeout=TIMEOUT)
-    finally:
-        if child.poll() is None:
-            child.kill()
     done = subprocess.CompletedProcess([], child.returncode, out, err)
-    expect(group_gone(group[:2]), how + " ends the whole process group")
     if how == "step_timeout":
         result = (view(done).get("commandFailures") or [{}])[0].get("result", {})
         expect(cause(done) == "failed" and result.get("status") == "timed_out", how + " " + describe(done))
@@ -516,9 +652,97 @@ def case_stopping(binary, scratch, how):
         expect(cause(after) == "ambiguous" and len(h.starts()) == 1, "a killed command never repeats " + describe(after))
 
 
-def crashed(h, point, plan, *flags):
-    done = h.run(plan, *flags, env={"RH_CRASH_POINT": point})
-    expect(done.returncode == 42, "crash point %s reached %s" % (point, describe(done)))
+class Cut(Exception):
+    """A crash cut that did not happen as asked. The case stops before anything
+    recovers or compares the store."""
+
+
+def crashed(h, point, plan, *flags, grant=None, result=None):
+    """A run cut at `point`, proved by its exit and by the journal it left.
+    `grant` replaces the default grant of the Home; an empty list asks for no
+    authority. `result` is the bytes a cut after the result sync has staged."""
+    done = h.run(plan, *flags, env={"RH_CRASH_POINT": point}, grant=grant)
+    if done.returncode != 42:
+        problem = describe(done)
+    else:
+        problem = cut_problem(h, point, result)
+    expect(problem is None, "crash point %s reached %s" % (point, problem))
+    if problem is not None:
+        raise Cut("crash point %s: %s" % (point, problem))
+
+
+def cut_operations(point):
+    """The operations of a serial run cut at `point`, or None for an unknown
+    point. Every earlier step committed reserve, dispatch and complete."""
+    name, _, occurrence = point.partition(":")
+    n, step = int(occurrence or "1"), ["reserve", "dispatch", "complete"]
+    if name == "after_reserve":
+        return step * (n - 1) + step[:1]
+    if name == "after_dispatch":
+        return step * (n - 1) + step[:2]
+    if name == "after_receipt_commit":
+        return step * n
+    # The literal first step stages nothing, so sync n is that of serial n + 1.
+    if name == "after_result_sync":
+        return step * n + step[:2]
+    return None
+
+
+def result_name(key, data):
+    """The blob name of `data` under the 104 wire bytes of its key."""
+    wire = key + len(data).to_bytes(4, "little") + hashlib.sha256(data).digest()
+    return "r-" + hashlib.sha256(wire).hexdigest()
+
+
+def cut_problem(h, point, result):
+    """Why the stored run is not the one cut at `point`, or None."""
+    journal = journal_decoder()
+    try:
+        records, _ = stored(journal, (h.store / RUN_JOURNAL).read_bytes())
+    except (OSError, journal.Bad) as error:
+        return "no readable journal: %s" % error
+    operations = [r["op"] for r in records]
+    if operations != cut_operations(point):
+        return "the journal holds %r" % operations
+    serial = 0
+    for index, record in enumerate(records):
+        key = record["key"]
+        if record["op"] == "reserve":
+            serial += 1
+            if [k.serial for k in record["issued"]] != [serial]:
+                return "record %d reserves another ticket" % index
+            continue
+        if key.serial != serial:
+            return "record %d names serial %d, not %d" % (index, key.serial, serial)
+        if record["op"] == "complete":
+            closed = [(c["ticket"], c["attempt"], c["disposition"]) for c in record["closed"]]
+            if closed != [(key.raw[72:96], key.attempt, journal.SUCCESS)]:
+                return "record %d is no success of its ticket" % index
+    ended = [r["cause"] for r in records]
+    last = (journal.CAUSE_NONE, journal.CAUSE_SUCCEEDED) if operations[-1] == "complete" else (journal.CAUSE_NONE,)
+    if any(c != journal.CAUSE_NONE for c in ended[:-1]) or ended[-1] not in last:
+        return "the journal ends the run early"
+    name = point.partition(":")[0]
+    if name not in ("after_dispatch", "after_result_sync"):
+        return None
+    # A dispatch and a later result sync leave the same journal: only the staged
+    # blob of the outstanding key tells them apart.
+    key = records[-1]["key"].raw
+    staged = []
+    try:
+        for path in (h.store / HOST_DIR).glob("r-*"):
+            data = path.read_bytes()
+            if path.name == result_name(key, data):
+                staged.append(data)
+    except OSError as error:
+        return "a staged result is unreadable: %s" % error
+    if name == "after_dispatch":
+        return "a result of the outstanding ticket is staged" if staged else None
+    if len(staged) != 1:
+        return "%d staged results of the outstanding ticket" % len(staged)
+    if result is not None and staged[0] != result:
+        return "the staged result is %r" % staged[0][:80]
+    return None
 
 
 def case_crash(binary, scratch, point, repeatable):
@@ -526,7 +750,7 @@ def case_crash(binary, scratch, point, repeatable):
     name = "crash_%s_%s" % (point, repeatable)
     h = Home(binary, scratch, name.replace(":", "_"))
     plan = h.plan(h.recorder("say", "done", output="stdout", repeatable=repeatable))
-    crashed(h, point, plan)
+    crashed(h, point, plan, result=b"done")
     before = len(h.starts())
     ran = point.startswith(("after_result_sync", "after_receipt_commit"))
     expect(before == (1 if ran else 0), name + " starts before recovery %d" % before)
@@ -563,11 +787,11 @@ def case_crash_running(binary, scratch, repeatable):
     plan = h.plan(h.recorder("sleep", 15, "say", "done", output="stdout", repeatable=repeatable))
     child = subprocess.Popen(h.argv("run", [*h.grant(), plan]), env=h.env(None), cwd=h.root,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    wait_file(h.log)
-    child.kill()
-    child.wait(timeout=TIMEOUT)
-    pid = h.starts()[0]["pid"]
-    expect(group_gone([pid]), "the command dies with its owner")
+    group = []
+    with owned_driver(child, group, lambda: recorded_pids(h.log), "the command dies with its owner", stopper(h.log)):
+        group.extend(wait_pids(recorded_pids, h.log))
+        child.kill()
+        child.wait(timeout=TIMEOUT)
     done = h.call("resume", *h.grant())
     if repeatable:
         expect(cause(done) == "succeeded" and len(h.starts()) == 2, "a repeatable command repeats " + describe(done))
@@ -645,13 +869,15 @@ def case_secret(binary, scratch, killed):
     if killed:
         child = subprocess.Popen(h.argv("run", [*h.grant(), plan]), env=h.env(env), cwd=h.root,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        wait_file(h.log)
-        listing = subprocess.run(["/bin/ps", "-axo", "command="], capture_output=True, timeout=TIMEOUT).stdout
-        child.kill()
-        out, err = child.communicate(timeout=TIMEOUT)
+        group = []
+        with owned_driver(child, group, lambda: recorded_pids(h.log), "the killed secret run leaves nothing",
+                          stopper(h.log)):
+            group.extend(wait_pids(recorded_pids, h.log))
+            listing = subprocess.run(["/bin/ps", "-axo", "command="], capture_output=True, timeout=TIMEOUT).stdout
+            child.kill()
+            out, err = child.communicate(timeout=TIMEOUT)
         after = h.call("resume", *h.grant(), env=env)
         output = out + err + (after.stdout + after.stderr).encode() + listing
-        expect(group_gone([h.starts()[0]["pid"]]), "the killed secret run leaves nothing")
     else:
         done = h.run(plan, env=env)
         status = h.call("status")
@@ -683,8 +909,244 @@ def process(binary, scratch):
         except Exception:
             expect(False, "%s%r raised %s" % (case[0].__name__, case[1:], traceback.format_exc()[-800:]))
 
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(one, cases))
+    collected_jobs(one, cases)
+
+
+# ------------------------------------------------------------ live dispatch
+
+# Run 7: its journal, host directory and host binding, below the store.
+RUN_ID = 7
+RUN_JOURNAL = "0000000000000007/journal"
+HOST_DIR = "h-0000000000000007"
+HOST_BINDING = HOST_DIR + "/binding"
+OBSERVE_SECONDS = 600
+
+
+def journal_decoder():
+    """The independent decoder of the answer checks. Loaded on first use, so a
+    staged copy of this folder alone still imports this module."""
+    spec = importlib.util.spec_from_file_location("journal_decoder", ROOT / "tests" / "answer_cross" / "journal.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# The header versions of a plain, a command and a dynamic fan-out run.
+HEADER_VERSIONS = (1, 4, 5)
+
+
+# The header bounds of odin/runstate/admission.odin header_valid.
+HEADER_MAX_BUDGET, HEADER_MAX_TIME_MS = 256, 86_399_000
+
+
+def bound_records(journal, image):
+    """The identity one whole sealed journal's header declares and its records.
+    Raises journal.Bad for an image the store would not open. The layout is that
+    of odin/runstore/codec.odin."""
+    records = journal.decode(image)
+    version = int.from_bytes(image[8:10], "little")
+    budget = int.from_bytes(image[84:88], "little")
+    deadline = int.from_bytes(image[96:104], "little")
+    stall = int.from_bytes(image[104:112], "little")
+    journal.need(version in HEADER_VERSIONS, "header version")
+    journal.need(1 <= budget <= HEADER_MAX_BUDGET, "header budget")
+    journal.need(1 <= deadline <= HEADER_MAX_TIME_MS, "header deadline")
+    # A command or dynamic run (versions 4 and 5) has no stall time.
+    journal.need(stall <= HEADER_MAX_TIME_MS and (version == 1 or stall == 0), "header stall")
+    journal.need(int.from_bytes(image[10:12], "little") == journal.FRAME_BYTES, "header frame size")
+    identity = bytes(image[12:84])
+    journal.need(identity[8:40] != bytes(32) and identity[40:72] != bytes(32), "header without identity")
+    return identity, records
+
+
+def closure_problem(journal, record, receipt):
+    """One closure as canonical_record_slots admits it in a run without a stop."""
+    journal.need(receipt["revision"] == record["revision"], "closure of another revision")
+    size, digest = receipt["output"]
+    disposition, failed = receipt["disposition"], receipt["failure"] != 0
+    own = record["op"] == "complete" and receipt["ticket"] == record["key"].raw[72:96]
+    stored = size > 0 and digest != bytes(32)
+    journal.need(disposition != 0, "an absent closure")
+    if disposition == journal.SUCCESS:
+        journal.need(own and record["outcome"] == 1, "a success without a successful completion")
+        journal.need(stored, "a success without its output")
+    else:
+        # Only the report of a failed command is kept beside a failure.
+        report = own and record["outcome"] == 2 and disposition == 2 and stored
+        journal.need(report or (size == 0 and digest == bytes(32)), "output on an unsuccessful closure")
+    journal.need((disposition == 2) == failed, "the failure of a closure")
+
+
+def replay(journal, identity, records):
+    """The tickets live after the decoded records of a run without recovery, as
+    {ticket bytes: (issued key, dispatched)}, empty once the run has ended.
+    Raises journal.Bad for a history such a run never writes."""
+    live, highest, ended = {}, 0, False
+    run = RUN_ID.to_bytes(8, "little")
+    journal.need(identity[:8] == run, "the header names another run")
+    for record in records:
+        op, key = record["op"], record["key"]
+        journal.need(not ended, "a record after the terminal one")
+        journal.need(record["identity"] == identity, "a record of another identity")
+        journal.need(op in ("reserve", "dispatch", "progress", "poll", "complete"), "operation " + op)
+        journal.need((op == "complete") == (record["outcome"] != 0), "the outcome of " + op)
+        journal.need(record["reason"] == 0, "a stop reason on " + op)
+        journal.need(op not in ("reserve", "poll") or key.raw == bytes(104), op + " names a key")
+        journal.need(op == "complete" or not record["closed"], op + " closes a ticket")
+        journal.need(op == "reserve" or not record["issued"], op + " issues a ticket")
+        if op == "dispatch":
+            held = live.get(key.raw[72:96])
+            journal.need(held is not None and held[0].raw == key.raw, "dispatch of a key that was not issued")
+            journal.need(not held[1], "dispatched twice")
+            live[key.raw[72:96]] = (held[0], True)
+        if op == "complete":
+            held = live.get(key.raw[72:96])
+            journal.need(held is not None and held[0].raw == key.raw and held[1], "completion of a key not dispatched")
+            journal.need(any(c["ticket"] == key.raw[72:96] for c in record["closed"]), "completion without its closure")
+        for receipt in record["closed"]:
+            held = live.pop(receipt["ticket"], None)
+            journal.need(held is not None and held[0].attempt == receipt["attempt"], "closure of another attempt")
+            closure_problem(journal, record, receipt)
+        for issued in record["issued"]:
+            ticket = issued.raw[72:96]
+            journal.need(issued.raw[:72] == identity and ticket[:8] == run, "a key of another run")
+            journal.need(ticket not in live, "a live ticket is issued again")
+            journal.need(issued.attempt > highest, "a stale attempt")
+            highest = issued.attempt
+            live[ticket] = (issued, False)
+        if record["cause"] != journal.CAUSE_NONE:
+            live.clear()
+            ended = True
+    return live
+
+
+# odin/flowcore/types.odin, the item limits of odin/runstate/dynamic.odin and
+# the causes a failed closure may name in odin/runstore/image.odin.
+MAX_STEPS, MAX_CONCURRENCY, MAX_JOINED_BYTES = 128, 2, 196_633
+SERIAL_ITEMS, DYNAMIC_ITEMS = 8, 254
+FAILURE_CAUSES = (2, 4, 5, 9, 10)
+
+
+def number(data):
+    return int.from_bytes(data, "little")
+
+
+def canonical(journal, image):
+    """The fields of one image that the decoder and replay() leave unread, under
+    the rules of odin/runstore/image.odin. `image` has passed bound_records().
+    Raises journal.Bad."""
+    identity = bytes(image[12:84])
+    limit, dynamic = number(image[84:88]), number(image[8:10]) == 5
+    items = DYNAMIC_ITEMS if dynamic else SERIAL_ITEMS
+
+    def key(raw, revision):
+        serial, step, wave, item = (number(raw[at:at + 4]) for at in (80, 84, 88, 92))
+        journal.need(raw[:72] == identity and raw[72:80] == identity[:8], "key identity")
+        journal.need(1 <= serial <= limit, "key serial")
+        journal.need(step < MAX_STEPS, "key step")
+        journal.need(1 <= number(raw[96:104]) <= 2 * (revision - 1), "key attempt")
+        journal.need((wave == 0 and item == 0) or (0 < wave < serial and item < items), "key wave and item")
+        return serial, number(raw[96:104])
+
+    def output(size, digest):
+        journal.need(size <= MAX_JOINED_BYTES and (size > 0 or not any(digest)), "output reference")
+
+    for at in range(journal.HEADER_BYTES, len(image) - journal.SEAL_BYTES, journal.FRAME_BYTES):
+        body = bytes(image[at + 14:at + 1056])
+        op, revision = body[96], number(body[80:88])
+        issued, closed = number(body[411:415]), number(body[571:575])
+        journal.need(not any(body[203 + 104 * issued:411]), "an unused issued slot")
+        journal.need(not any(body[415 + 78 * closed:571]), "an unused closed slot")
+        for i in range(issued):
+            key(body[203 + 104 * i:307 + 104 * i], revision)
+        if any(body[97:201]):
+            key(body[97:201], revision)
+        for i in range(closed):
+            slot = body[415 + 78 * i:493 + 78 * i]
+            key(identity + slot[:32], revision)
+            journal.need(1 <= slot[40] <= 4, "closure disposition")
+            output(number(slot[41:45]), slot[45:77])
+            journal.need(slot[77] in FAILURE_CAUSES if slot[40] == 2 else slot[77] == 0, "closure failure")
+
+        journal.need(body[575] <= 1, "route flag")
+        if body[575] == 0:
+            journal.need(not any(body[576:597]), "an unused route slot")
+        else:
+            journal.need(op == 3 and body[201] == 1, "a route without a success")
+            kind = body[576]
+            following, worker, join, count, at_once = (number(body[i:i + 4]) for i in range(577, 597, 4))
+            if kind == 0:
+                journal.need(not any(body[577:597]), "a sink route")
+            elif kind == 1:
+                journal.need(following < MAX_STEPS and not any(body[581:597]), "a local route")
+            else:
+                journal.need(kind == 2 and following == 0 and worker < MAX_STEPS and join < MAX_STEPS and
+                             count <= items and 1 <= at_once <= MAX_CONCURRENCY and
+                             (dynamic or 0 < count and at_once <= count), "a fan-out route")
+
+        end = body[597:1042]
+        cause = end[80]
+        if cause == journal.CAUSE_NONE:
+            journal.need(not any(end), "an absent terminal")
+            continue
+        journal.need(cause <= 10, "terminal cause")
+        uncertain = number(end[441:445])
+        journal.need(uncertain <= 2 and not any(end[233 + 104 * uncertain:441]), "an unused uncertain slot")
+        journal.need(end[:72] == identity and number(end[72:80]) == revision, "terminal identity and revision")
+        used, highest = number(end[185:189]), number(end[189:197])
+        journal.need(used <= limit and highest <= 2 * (revision - 1), "terminal counts")
+        size, digest, decisive = number(end[197:201]), end[201:233], end[81:185]
+        output(size, digest)
+        if cause == journal.CAUSE_SUCCEEDED:
+            journal.need(size > 0 and any(digest), "success without a sink")
+            journal.need(any(decisive) and uncertain == 0, "success without a decisive key")
+        else:
+            journal.need(not any(end[197:233]), "a sink on an unsuccessful end")
+        named = [decisive] if any(decisive) else []
+        for raw in named + [end[233 + 104 * i:337 + 104 * i] for i in range(uncertain)]:
+            serial, attempt = key(raw, revision)
+            journal.need(attempt <= highest and serial <= used, "a terminal key beyond its counts")
+
+
+def stored(journal, image):
+    """The records of one image the store would open, and its live tickets."""
+    identity, records = bound_records(journal, image)
+    live = replay(journal, identity, records)
+    canonical(journal, image)
+    return records, live
+
+
+def outstanding(journal, image):
+    """The (run, serial, step, wave, item) of every ticket that one image holds
+    dispatched and not closed, empty once it is terminal. None for bytes that
+    are not one whole sealed journal of a history without recovery."""
+    try:
+        _, live = stored(journal, image)
+    except journal.Bad:
+        return None
+    return {(int.from_bytes(k.raw[72:80], "little"), k.serial, k.step, k.wave, k.item)
+            for k, dispatched in live.values() if dispatched}
+
+
+def observe_dispatched(h, child, want, seconds=None):
+    """True once one selected image of the run holds exactly the tickets `want`
+    dispatched while the child lives. False when the child has exited or the
+    time is up."""
+    journal = journal_decoder()
+    deadline = time.monotonic() + (OBSERVE_SECONDS if seconds is None else seconds)
+    while child.poll() is None:
+        try:
+            # One read of one file: a publication replaces it by name.
+            image = (h.store / RUN_JOURNAL).read_bytes()
+            bound = (h.store / HOST_BINDING).stat().st_size > 0
+        except OSError:
+            image, bound = b"", False
+        if bound and outstanding(journal, image) == want and child.poll() is None:
+            return True
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    return False
 
 
 # ---------------------------------------------------------------- surfaces

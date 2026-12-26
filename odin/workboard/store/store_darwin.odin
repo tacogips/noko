@@ -10,6 +10,7 @@ package store
 
 import wb ".."
 import "core:c"
+import "core:crypto"
 import "core:mem"
 import "core:sys/posix"
 
@@ -76,7 +77,6 @@ Store :: struct {
 	// Test control: the confirming read after an external reference
 	// publication fails.
 	readback_fault: bool,
-	stage_seq:    u64,
 	barrier:      Read_Barrier,
 }
 
@@ -406,7 +406,7 @@ cut_here :: proc(s: ^Store) -> bool {
 }
 
 @(private)
-stage_name :: proc(buf: ^[96]u8, version: u64, attempt: u64) -> cstring {
+stage_name :: proc(buf: ^[96]u8, version: u64, nonce: u64) -> cstring {
 	n := copy(buf[:], STAGE_PREFIX)
 	put :: proc(out: ^[96]u8, at: ^int, v: u64) {
 		digits: [20]u8
@@ -427,9 +427,18 @@ stage_name :: proc(buf: ^[96]u8, version: u64, attempt: u64) -> cstring {
 	put(buf, &n, version)
 	buf[n] = '.'
 	n += 1
-	put(buf, &n, attempt)
+	put(buf, &n, nonce)
 	buf[n] = 0
 	return cstring(&buf[0])
+}
+
+// Remove a stage only while its name still holds the file this writer created.
+@(private)
+remove_stage :: proc(s: ^Store, name: cstring, staged: Meta) {
+	named, found, ok := named_meta(s.dir, name)
+	if ok && found && named.inode == staged.inode && named.device == staged.device {
+		_ = posix.unlinkat(posix.FD(s.dir), name, {})
+	}
 }
 
 // Publish a fully encoded image. Failure before the rename leaves the old
@@ -440,17 +449,23 @@ publish :: proc(s: ^Store, image: []u8, version: u64) -> wb.Reason {
 	name_buf: [96]u8
 	fd: i32 = -1
 	name: cstring
-	for attempt in u64(0) ..< 16 {
-		s.stage_seq += 1
-		name = stage_name(&name_buf, version, s.stage_seq)
+	// A random name, so that stages an earlier process left behind cannot use up
+	// the attempts of a new handle.
+	for _ in 0 ..< 16 {
+		nonce: u64
+		crypto.rand_bytes(mem.ptr_to_bytes(&nonce))
+		name = stage_name(&name_buf, version, nonce)
 		fd = i32(posix.openat(posix.FD(s.dir), name, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))
 		if fd >= 0 {break}
 		if sys_errno()^ != EEXIST {return .IO}
-		_ = attempt
 	}
 	if fd < 0 {return .Busy}
 	defer posix.close(posix.FD(fd))
 	staged, mok := fd_meta(fd)
+	// This call created the stage. Until the rename it is removed again, so a
+	// failed write leaves nothing behind.
+	unpublished := true
+	defer if unpublished && mok {remove_stage(s, name, staged)}
 	if !mok || !file_ok(staged, s.device) || !acl_private(fd) {return .Unsafe_Path}
 	if cut_here(s) {return .IO}
 	if !write_all(fd, image) {return .IO}
@@ -465,6 +480,7 @@ publish :: proc(s: ^Store, image: []u8, version: u64) -> wb.Reason {
 		if cut_here(s) {return .IO}
 	}
 	if posix.renameat(posix.FD(s.dir), name, posix.FD(s.dir), IMAGE_NAME) != .OK {return .IO}
+	unpublished = false
 	when wb.MUTANT == "premature_publish" {
 		if cut_here(s) {return .IO}
 	}

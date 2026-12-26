@@ -75,7 +75,7 @@ Every command takes `--account NAME`, default `google-personal`.
 | Finding the text to quote | Splits at the boundary anywhere; takes a text attachment too | Boundary at line start only; skips attachments | Wrong text would be quoted |
 | Draft above 5 MiB | One JSON request | Resumable upload, as for sending | Google documents 5 MB for the simple form |
 | Upload pieces | 256 KiB | The whole rest in one request | Each request here opens a new TLS connection |
-| Lost answer in an upload | Asks once | Asks again, 16 requests in all | The session can finish only one message |
+| Lost answer in an upload | Asks once | Asks again; 16 requests in all, at most three copies of the message | The session can finish only one message |
 | 401 | Fails | Renews once and repeats | Google did nothing. Same as the reads |
 | `drafts` page size | Any number, no default | 1 to 100, default 25 | Same as the other lists |
 | `draft` output | Whole answer, `format` chosen | Ids, labels, snippet and eight headers | Bodies are not printed by any `noko gmail` read |
@@ -337,7 +337,7 @@ The status of a refusal: `Cancelled`, `Timeout` or `Transport` when nothing was 
 
 1. `POST` (or `PUT` for an update) to `/upload/gmail/v1/users/me/messages/send`, `.../drafts` or `.../drafts/D`, each with `?uploadType=resumable`. Body: the payload without `raw`, so `{}`, `{"threadId":"T"}`, or `{"message":{"threadId":"T"}}`. Headers: `Content-Type: application/json; charset=UTF-8`, `X-Upload-Content-Type: message/rfc822`, `X-Upload-Content-Length: N`.
 2. This opens a session and sends no mail. If its outcome is `Unknown` or its answer has no usable `Location`, the result is a refusal with `Transport` or `Bad_Response`, not an unknown outcome.
-3. `Location` must start with `https://gmail.googleapis.com/`, have at most 4,096 bytes of 0x21 to 0x7e and no `#`. Copy it before the response is destroyed.
+3. Exactly one `Location` is accepted. It must start with `https://gmail.googleapis.com/`, have at most 4,096 bytes of 0x21 to 0x7e and no `#`. Copy it before the response is destroyed. The copy is a `secret.Secret`, so that it is zeroed when released.
 4. Run the machine below, starting with `{total = N, requests = 1}` and the step `Send`.
 
 `Send` is a `PUT` of `mime[offset:]` with `Content-Type: message/rfc822` and `Content-Range: bytes OFFSET-(N-1)/N`. `Ask` waits one second, in slices of 50 ms that check the cancel flag, then sends an empty `PUT` with `Content-Range: bytes */N`.
@@ -345,6 +345,8 @@ The status of a refusal: `Cancelled`, `Timeout` or `Transport` when nothing was 
 | Answer | Event |
 | --- | --- |
 | 200 to 299 | `Done` |
+| 308 that was not read to its end | `Lost` |
+| 308 with two `Range` fields | `Lost` |
 | 308 without `Range` | `Incomplete`, 0 |
 | 308 with `Range: bytes=0-K` | `Incomplete`, K + 1 |
 | 308 with another `Range` | `Lost` |
@@ -359,12 +361,15 @@ upload_next(u, e):
   Done        -> Accepted
   Refused     -> stop
   Incomplete  -> Unknown if have < offset or have >= total
-                 offset = have, asking = false; stop if not again; requests + 1, Send
+                 stalls = stalls + 1 if have = offset else 0
+                 offset = have, asking = false; stop if not again or stalls = 3; requests + 1, Send
   Lost        -> unsure = true, asking = true; Unknown if not again; requests + 1, Ask
   Unsent      -> stop if not again; requests + 1, Ask if asking else Send
 ```
 
-`unsure` is never cleared. If the user cancels, stop at once: `Unknown` if `unsure` is set or the last delivery was `Unknown`, else `Cancelled`. A `Refused` that comes from the request limit has the status `Transport`.
+`unsure` is never cleared. If the user cancels, stop at once: `Unknown` if `unsure` is set or the last delivery was `Unknown`, else `Cancelled`. A `Refused` that comes from the request or stall limit has the status `Transport`.
+
+`budget_admit` bounds what is dispatched: 16 requests in all, the opening one, every piece, every question and every repeat after a 401 included (OAuth requests are not counted), and 3 · N bytes of the message. `mutate` charges it before each dispatch. With the budget spent nothing is waited for, renewed or sent: the result is that of the last answer, unknown if `unsure` is set.
 
 ### 6.6 Reading the original
 
@@ -393,7 +398,7 @@ stdout is one JSON line. Fields that Gmail left out are left out.
 
 - Masks: `drafts(id,message(id,threadId)),nextPageToken,resultSizeEstimate` and, with `format=metadata`, `id,message(id,threadId,labelIds,snippet,payload(headers))`. Writes carry no mask.
 - `draft get` prints the headers From, To, Cc, Bcc, Subject, Date, In-Reply-To and References, in the order Gmail sent them.
-- `id` is required everywhere and must be valid; a label is a valid id. If a write was accepted and its answer does not fit, the status is `bad_response` with `Accepted_Unread`.
+- `id` is required everywhere and must be valid; a label is a valid id. A `draft update` is accepted only with a receipt for the draft it named. If a write was accepted and its answer does not fit, the status is `bad_response` with `Accepted_Unread`.
 - An unknown outcome prints `{"ok":false,"status":"outcome_unknown"}`, exit 5. All other statuses and exit codes are those of the reads.
 
 stderr has one line that starts with `noko gmail: `. Refusals of the parser print none, as today.
@@ -497,13 +502,13 @@ The upload machine decides whether the user is told "not sent" or "may have been
 
 `total` never changes, so the state after a step keeps `s.total`; state it as `total_fixed`. The step theorems follow from `cases e`, `simp only [next]`, `split` and `omega`. The proof uses no `sorry`, `admit`, `axiom`, `native_decide`, `partial` or `unsafe`.
 
-`main` prints one line per row for `total = 3`, offset 0 to 2, asking and unsure 0 and 1, requests 1, 15 and 16, and nine events (`done`, `incomplete 0` to `incomplete 4`, `refused`, `lost`, `unsent`), nested in this order. That is 3 · 2 · 2 · 3 · 9 = 324 rows: `OFFSET ASKING UNSURE REQUESTS EVENT HAVE -> OFFSET ASKING UNSURE REQUESTS STEP`. `HAVE` is 0 for events without one. `vectors/main.odin` prints the same from the Odin code, and the gate compares the bytes.
+`main` prints one line per row for `total = 3`, offset 0 to 2, asking and unsure 0 and 1, requests 1, 15 and 16, and nine events (`done`, `incomplete 0` to `incomplete 4`, `refused`, `lost`, `unsent`), nested in this order. That is 3 · 2 · 2 · 3 · 9 = 324 rows: `OFFSET ASKING UNSURE REQUESTS EVENT HAVE -> OFFSET ASKING UNSURE REQUESTS STEP`. `HAVE` is 0 for events without one. 16 rows of the stall rule and 12 of `budget_admit` follow, 352 in all. `vectors/main.odin` prints the same from the Odin code, and the gate compares the bytes.
 
 ## 11. Acceptance tests
 
 Expected values below were computed by hand or with Python, not with the code under test.
 
-### Unit tests, `gmailwrite`: exactly 24
+### Unit tests, `gmailwrite`: exactly 31
 
 | File | Tests and expectations |
 | --- | --- |
@@ -511,7 +516,8 @@ Expected values below were computed by hand or with Python, not with the code un
 | `mail_test` (4) | `fields_are_strict`: `bcc`, `html`, a missing `from`, `to: []`, `cc: "x"`, a duplicate key. `controls_never_reach_a_header`: `hello\r\nBcc: attacker`, U+0085, in each of from, to, cc, subject, inReplyTo, references, filename, contentType. `both_base64_alphabets`: `-_8` and `+/8=` give FB FF; `A`, `A===`, `AA=A` refused. `names_in_other_scripts`: `山田太郎 <y@example.jp>` gives `=?UTF-8?B?5bGx55Sw5aSq6YOO?= <y@example.jp>`; `山田` alone is refused |
 | `mime_test` (6) | `plain_mail_is_exact`: from `sender@example.test`, to `recipient@example.test`, `Hello`, `Text` gives the 168 header bytes of 6.4 and `VGV4dA==\r\n`. `multipart_is_exact`: one attachment, fixed boundary, whole text. `size_limit_is_exact`: the same headers with a text of 19,156,554 bytes give exactly 26,214,400; one byte more is `Too_Large` (26,214,404). `subjects_wrap`: `郵便` 20 times gives three words of 60, 60 and 40 base64 characters. `long_headers_fold`: 60 recipients and 100 references, no line above 998. `file_names`: `請求書.pdf` gives `filename="___.pdf";`, a fold, and `filename*=UTF-8''%E8%AB%8B%E6%B1%82%E6%9B%B8.pdf` |
 | `forward_test` (5) | `reply_headers`: the Rust case with `<old@example.test>` and `<new@example.test>`; an id already last is not repeated; `re: x` stays; no id is `Original_Id`. `quoted_forward`: the Rust `ORIGINAL`, whole text compared. `text_part_is_found`: nested multipart, boundary `ab` inside `abc`, `--ab` in mid-line, attached text skipped, HTML only refused, ISO-2022-JP refused, quoted-printable with a soft line break. `forwarded_file`: clean CRLF gives `7bit`, a byte above 0x7f `8bit`, a lone LF base64. `encoded_words_in_quotes`: `=?UTF-8?B?5bGx55Sw?= =?utf-8?Q?_x?=` gives `山田 x`; `=?ISO-2022-JP?B?...?=` stays |
-| `upload_test` (2) | `one_loss_then_done`: Lost, Incomplete 2, Done. `requests_end`: from `requests = 1`, 15 Lost all ask again and the 16th gives `Unknown`; 15 Unsent all send again and the 16th gives `Refused` |
+| `upload_test` and `upload_darwin_test` (8) | `one_loss_then_done`: Lost, Incomplete 2, Done. `requests_end`: from `requests = 1`, 15 Lost all ask again and the 16th gives `Unknown`; 15 Unsent all send again and the 16th gives `Refused`. `a_cancel_keeps_an_unknown_verdict`. `the_session_address_is_wiped_when_released`: accepted, refused, both cancels and no memory, with an allocator that records the release. `stalls_end_and_progress_resets_them`, `the_budget_counts_requests_and_bytes`, `an_unread_308_is_a_lost_answer`, `a_spent_budget_sends_nothing` |
+| `read_darwin_test` (1) | `an_early_end_is_not_a_whole_attachment` |
 | `answer_test` (3) | `outcomes`: every row of the table in 6.5. `answers_are_projected`: full and smallest answers of each command. `bad_answers_are_refused`: wrong id, duplicate key, label with a slash |
 
 `gmailcli/write_test.odin`, exactly 4: the need of each operation; the default account and `Work` refused; one line per row of 6.7, with a newline in the path; `is_help` for the three words. With the 3 existing tests this makes 7.
@@ -525,7 +531,7 @@ Expected values below were computed by hand or with Python, not with the code un
 | `needs_the_flag` | Each send without `--allow-send`, sign-in for sender: `denied`, 3, the line of 6.7, 0 requests |
 | `needs_the_send_scope` | Sends with the flag and the scopes of `gmail:reader`, `gmail:draft`, `gmail.modify` alone, `mail.google.com` alone: `denied`, 3, `--service gmail:sender` in the line, 0 requests to either server |
 | `draft_create` | Exact method, path, bearer and body keys; decoded headers and text; `--thread`; one attachment from JSON and one from `--attach` arrive byte for byte |
-| `draft_change` | `update` is `PUT drafts/d1`, `delete` is `DELETE drafts/d1` with an empty body and prints `null` for an empty 204 |
+| `draft_change` | `update` is `PUT drafts/d1`, `delete` is `DELETE drafts/d1` with an empty body and prints `null` for an empty 204. After a JSON write and after an upload, only a receipt for `d1` is printed; a receipt without an id or for `r1` is `bad_response` with the no-repeat line |
 | `draft_reads` | Exact targets and output for `drafts list` and `draft get`, full and smallest answers |
 | `reply_and_forward` | For `draft` and `send`: one GET, one POST; thread, subject and references; quoted and attached original |
 | `send_plain` | `send message` and `send draft`: exact path and body, one request each |
@@ -539,6 +545,8 @@ Expected values below were computed by hand or with Python, not with the code un
 | `upload_resumes` | The first `PUT` is cut, the question gets `308` with `Range: bytes=0-99999`, the rest starts at 100000: accepted, and the two parts join to the whole message |
 | `upload_lost` | The first `PUT` is cut and the question gets 404: `outcome_unknown` |
 | `upload_address` | `Location` with `http:`, another host, `https://gmail.googleapis.com.evil.test/`, absent: `bad_response`, no `PUT` |
+| `upload_cut`, `upload_conflicts` | A cut 308 and two `Range` fields are asked about, not believed; two `Location` fields open no session |
+| `upload_bounds`, `upload_doubt`, `upload_stalls` | 16 requests counted on the wire, three stalls, three copies; certain and uncertain ends |
 | `cancel` | SIGINT while the server holds the answer of a send: exit 5, `outcome_unknown`, within 10 s |
 | `noko_cli` | The shipped binary, empty HOME: `send message` without the flag 3; with it and a good mail 3 with the login command; `draft create` with a missing file 2; nothing created below HOME |
 
@@ -556,7 +564,7 @@ The text for the 5,242,880-byte message is found in Python from the size formula
 | `wide_scope` | The literal check in `renew` is skipped | `needs_the_send_scope` |
 | `repeat_unknown` | `mutate` repeats a JSON request once after `Unknown`, unless the user cancelled | `lost_answer` |
 | `update_sends` | The target of `Draft_Update` is `POST drafts/send`, and the check in `mutate` is off | `draft_change`, `drafts_never_send`, `upload` |
-| `loss_forgotten` | `upload_next` leaves `unsure` false on `Lost` | `upload_lost` |
+| `loss_forgotten` | `upload_next` leaves `unsure` false on `Lost` | `upload_lost`, `upload_cut`, `upload_conflicts`, `upload_doubt` |
 
 `update_sends` also fails `upload`: its last draft gets a session address ending in `/send`, and only the check in `mutate` keeps the piece back.
 

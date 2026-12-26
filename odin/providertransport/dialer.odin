@@ -475,8 +475,9 @@ conn_enter :: proc(user: rawptr) -> ^State {
 @(private)
 conn_read :: proc(user: rawptr, buf: []u8) -> (int, http.Io_Status) {
 	st := conn_enter(user)
-	if st == nil || len(buf) == 0 { return 0, .Error }
-	defer st.busy = false
+	if st == nil { return 0, .Error }
+	defer st.busy = false // every successful entry leaves, an empty buffer included
+	if len(buf) == 0 { return 0, .Error }
 	n, op := native_read(st, buf)
 	st.op_end = 0
 	if op == .Failed && st.sess.fault == .None {
@@ -489,8 +490,9 @@ conn_read :: proc(user: rawptr, buf: []u8) -> (int, http.Io_Status) {
 @(private)
 conn_write :: proc(user: rawptr, buf: []u8) -> (int, http.Io_Status) {
 	st := conn_enter(user)
-	if st == nil || len(buf) == 0 { return 0, .Error }
-	defer st.busy = false
+	if st == nil { return 0, .Error }
+	defer st.busy = false // every successful entry leaves, an empty buffer included
+	if len(buf) == 0 { return 0, .Error }
 	n, op := native_write(st, buf)
 	st.op_end = 0
 	if op == .Failed && st.sess.fault == .None {

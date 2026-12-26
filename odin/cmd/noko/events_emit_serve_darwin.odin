@@ -84,6 +84,10 @@ Ees_Run :: struct {
 	mode:   evs.Mode,
 	agents: Ees_Agents,
 	fault:  ^Ees_Faults, // test only
+	// Only tests set these: the dispatch of a rule without a catalog.
+	// lifetime: stand_in_user is owned by the test and outlives the run.
+	stand_in:      proc(user: rawptr, rule: Ees_Rule) -> Ees_Dispatch,
+	stand_in_user: rawptr,
 }
 
 ees_write :: proc(stream: pdfcli.Stream, text: string) -> bool {
@@ -312,14 +316,14 @@ ees_mock_valid :: proc(path: string, allocator: mem.Allocator) -> bool {
 }
 
 @(private = "file")
-ees_fallback_id :: proc(allocator: mem.Allocator) -> (id: string, seconds: i64) {
+ees_fallback_id :: proc(allocator: mem.Allocator) -> (id: string, seconds: i64, ok: bool) {
 	nanos := time.to_unix_nanoseconds(time.now())
-	out := make([dynamic]u8, allocator)
+	out := evs.writer(allocator)
 	evs.put(&out, evs.RECEIPT_PREFIX)
 	evs.put_integer(&out, i64(posix.getpid()))
 	evs.put(&out, "-")
 	evs.put_integer(&out, nanos)
-	return string(out[:]), nanos / 1_000_000_000
+	return string(out.bytes[:]), nanos / 1_000_000_000, !out.failed
 }
 
 @(private = "file")
@@ -353,11 +357,14 @@ ees_emit :: proc(opts: evs.Options, parent: mem.Allocator) -> int {
 	if !parsed {
 		return ees_fail(.Emit, "invalid event payload")
 	}
-	fallback, now := ees_fallback_id(allocator)
+	fallback, now, named := ees_fallback_id(allocator)
 	envelope := evs.envelope_for_emit(&events, opts.source, fallback, now)
-	rendered := make([dynamic]u8, allocator)
+	rendered := evs.writer(allocator)
 	evs.render_envelope(&events, envelope, &rendered)
-	if admit := evs.admit_envelope(envelope, opts.source, len(rendered)); admit != .Ok {
+	if !named || rendered.failed {
+		return ees_fail(.Emit, "out of memory")
+	}
+	if admit := evs.admit_envelope(envelope, opts.source, len(rendered.bytes)); admit != .Ok {
 		return ees_fail(.Emit, evs.ADMIT_MESSAGES[admit])
 	}
 	run := Ees_Run{config = &config, opts = opts, mock = opts.mock_scenario != "", mode = .Emit}
@@ -370,18 +377,18 @@ ees_emit :: proc(opts: evs.Options, parent: mem.Allocator) -> int {
 	}
 	// Every path from here waits for the runs that were started.
 	defer ees_agents_finish(&run.agents, false)
-	items, _, done := ees_process(&run, config.rules[:], &events, envelope, string(rendered[:]), &guard)
+	items, _, done := ees_process(&run, config.rules[:], &events, envelope, string(rendered.bytes[:]), &guard)
 	if reason, _ := ees_done_reason(done); reason != "" {
 		return ees_fail(.Emit, reason)
 	}
 	failures := guard.failures
-	out := make([dynamic]u8, allocator)
+	out := evs.writer(allocator)
 	lines := opts.output == "jsonl"
 	ees_render_items(&out, items[:], lines)
 	if !lines {
 		evs.put(&out, "\n")
 	}
-	if guard.failures != failures || (len(out) > 0 && !ees_write(.Out, string(out[:]))) {
+	if out.failed || guard.failures != failures || (len(out.bytes) > 0 && !ees_write(.Out, string(out.bytes[:]))) {
 		return ees_fail(.Emit, "writing the result failed")
 	}
 	if done == .Busy {
@@ -420,7 +427,10 @@ ees_intake :: proc(server: ^Ees_Server, body: []u8, parent: mem.Allocator) -> Ee
 	if !parsed {
 		return ees_error_reply(400, "bad_request", allocator)
 	}
-	fallback, now := ees_fallback_id(allocator)
+	fallback, now, named := ees_fallback_id(allocator)
+	if !named {
+		return ees_error_reply(500, "internal", allocator)
+	}
 	envelope, shaped := evs.envelope_for_intake(&events, fallback, now)
 	if !shaped {
 		return ees_error_reply(400, "invalid_envelope", allocator)
@@ -432,9 +442,12 @@ ees_intake :: proc(server: ^Ees_Server, body: []u8, parent: mem.Allocator) -> Ee
 	if !known {
 		return ees_error_reply(400, "unknown_source", allocator)
 	}
-	rendered := make([dynamic]u8, allocator)
+	rendered := evs.writer(allocator)
 	evs.render_envelope(&events, envelope, &rendered)
-	#partial switch evs.admit_envelope(envelope, envelope.source_id, len(rendered)) {
+	if rendered.failed {
+		return ees_error_reply(500, "internal", allocator)
+	}
+	#partial switch evs.admit_envelope(envelope, envelope.source_id, len(rendered.bytes)) {
 	case .Too_Large:
 		return ees_error_reply(413, "payload_too_large", allocator)
 	case .Empty_Event_Id, .Source_Mismatch:
@@ -443,7 +456,7 @@ ees_intake :: proc(server: ^Ees_Server, body: []u8, parent: mem.Allocator) -> Ee
 	if server.tracker.stopped || hookintake.stop_requested() {
 		return ees_error_reply(503, "stopped", allocator)
 	}
-	items, suppressed, done := ees_process(&server.run, server.run.config.rules[:], &events, envelope, string(rendered[:]), &guard)
+	items, suppressed, done := ees_process(&server.run, server.run.config.rules[:], &events, envelope, string(rendered.bytes[:]), &guard)
 	if _, code := ees_done_reason(done); code != "" {
 		status := 500
 		#partial switch done {
@@ -458,19 +471,19 @@ ees_intake :: proc(server: ^Ees_Server, body: []u8, parent: mem.Allocator) -> Ee
 	if done == .Stopped {
 		return ees_error_reply(503, "stopped", allocator)
 	}
-	out := make([dynamic]u8, allocator)
+	out := evs.writer(allocator)
 	// Past this point a short rendering is answered with a fixed body.
 	failures := guard.failures
 	// The sender repeats the same event, and the settled rules answer as
 	// duplicates. The event does not count against --limit.
-	if done == .Busy {
+	if done == .Busy || done == .Contended {
 		evs.put(&out, `{"error":"busy","receipts":`)
 		ees_render_items(&out, items[:], false)
 		evs.put(&out, "}")
-		if guard.failures != failures {
+		if out.failed || guard.failures != failures {
 			return {status = 500, body = `{"error":"out_of_memory"}`}
 		}
-		return {status = 503, body = string(out[:])}
+		return {status = 503, body = string(out.bytes[:])}
 	}
 	_ = evs.limit_step(&server.tracker)
 	evs.put(&out, `{"receipts":`)
@@ -483,10 +496,11 @@ ees_intake :: proc(server: ^Ees_Server, body: []u8, parent: mem.Allocator) -> Ee
 	}
 	evs.put(&out, `,"suppressed":`)
 	evs.put(&out, "true}" if suppressed else "false}")
-	if guard.failures != failures {
+	// The receipts are written, so a repeated event answers as a duplicate.
+	if out.failed || guard.failures != failures {
 		return {status = 500, body = `{"error":"out_of_memory"}`}
 	}
-	return {status = 200, body = string(out[:])}
+	return {status = 200, body = string(out.bytes[:])}
 }
 
 @(private = "file")
@@ -580,7 +594,7 @@ ees_reason :: proc(status: int) -> string {
 // connection and repeats the event.
 @(private = "file")
 ees_send :: proc(sock: net.TCP_Socket, reply: Ees_Reply, allocator: mem.Allocator) {
-	out := make([dynamic]u8, allocator)
+	out := evs.writer(allocator)
 	evs.put(&out, "HTTP/1.1 ")
 	evs.put_integer(&out, i64(reply.status))
 	evs.put(&out, " ")
@@ -593,13 +607,17 @@ ees_send :: proc(sock: net.TCP_Socket, reply: Ees_Reply, allocator: mem.Allocato
 	}
 	evs.put(&out, "\r\n\r\n")
 	evs.put(&out, reply.body)
+	// A truncated reply is not sent. The sender sees a closed connection.
+	if out.failed {
+		return
+	}
 	start := time.tick_now()
 	sent := 0
-	for sent < len(out) {
+	for sent < len(out.bytes) {
 		if !ees_wait_socket(sock, true, start) {
 			return
 		}
-		n, err := net.send_tcp(sock, out[sent:])
+		n, err := net.send_tcp(sock, out.bytes[sent:])
 		if err != nil || n <= 0 {
 			return
 		}
@@ -789,10 +807,16 @@ ees_serve :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
 	config_guard: Ees_Guard
 	_ = ees_guard_init(&config_guard, allocator)
 	config: Ees_Config
-	defer ees_close(&config)
 	if reason := ees_load(&config, &config_guard); reason != "" {
+		ees_close(&config)
 		return ees_fail(.Serve, reason)
 	}
+	return ees_serve_loaded(&config, opts, allocator)
+}
+
+// Serves a loaded configuration and closes its descriptor on every path.
+ees_serve_loaded :: proc(config: ^Ees_Config, opts: evs.Options, allocator: mem.Allocator) -> int {
+	defer ees_close(config)
 	if opts.mock_scenario != "" && !ees_mock_valid(opts.mock_scenario, allocator) {
 		return ees_fail(.Serve, "invalid mock scenario")
 	}
@@ -832,8 +856,11 @@ ees_serve :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
 	}
 	token := string(hex[:])
 
-	server := new(Ees_Server, allocator)
-	server.run = {config = &config, opts = opts, mock = opts.mock_scenario != "", mode = .Serve}
+	server, server_err := new(Ees_Server, allocator)
+	if server_err != nil || server == nil {
+		return ees_fail(.Serve, "out of memory")
+	}
+	server.run = {config = config, opts = opts, mock = opts.mock_scenario != "", mode = .Serve}
 	// The grant is checked before anything is bound.
 	if reason, exit := ees_agents_prepare(&server.run.agents, opts, allocator); exit != 0 {
 		return ees_fail(.Serve, reason, exit) if reason != "" else exit
@@ -859,8 +886,8 @@ ees_serve :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
 		return ees_fail(.Serve, "cannot mount the query schema")
 	}
 
-	ready := make([dynamic]u8, allocator)
-	defer mem.zero_explicit(raw_data(ready), len(ready))
+	ready := evs.writer(allocator)
+	defer mem.zero_explicit(raw_data(ready.bytes), len(ready.bytes))
 	evs.put(&ready, `{"ready":true,"host":"127.0.0.1","port":`)
 	evs.put_integer(&ready, i64(listener.port))
 	evs.put(&ready, `,"url":"http://`)
@@ -868,7 +895,7 @@ ees_serve :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
 	evs.put(&ready, `","probe_token":"`)
 	evs.put(&ready, token)
 	evs.put(&ready, "\"}\n")
-	if !ees_write(.Err, string(ready[:])) {
+	if ready.failed || !ees_write(.Err, string(ready.bytes[:])) {
 		return 1
 	}
 

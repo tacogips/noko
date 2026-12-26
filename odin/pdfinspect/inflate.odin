@@ -35,6 +35,10 @@ Inflater :: struct {
 	out:    [dynamic]u8,
 	cap:    int,
 	status: Inflate_Status,
+	// The tables of fixed blocks, built by the first one.
+	fixed_len, fixed_dist: Huffman,
+	fixed_built:           bool,
+	fixed_builds:          int, // constructions made, read by tests
 }
 
 @(private, rodata)
@@ -196,8 +200,7 @@ stored_block :: proc(s: ^Inflater) -> bool {
 }
 
 @(private)
-fixed_block :: proc(s: ^Inflater) -> bool {
-	lencode, distcode: Huffman
+build_fixed :: proc(s: ^Inflater) {
 	lengths: [FIX_LCODES]u16
 	for k in 0 ..< 144 {
 		lengths[k] = 8
@@ -211,13 +214,22 @@ fixed_block :: proc(s: ^Inflater) -> bool {
 	for k in 280 ..< FIX_LCODES {
 		lengths[k] = 8
 	}
-	construct(&lencode, lengths[:])
+	construct(&s.fixed_len, lengths[:])
 	dl: [MAX_DCODES]u16
 	for k in 0 ..< MAX_DCODES {
 		dl[k] = 5
 	}
-	construct(&distcode, dl[:])
-	return codes(s, &lencode, &distcode)
+	construct(&s.fixed_dist, dl[:])
+	s.fixed_built = true
+	s.fixed_builds += 1
+}
+
+@(private)
+fixed_block :: proc(s: ^Inflater) -> bool {
+	if !s.fixed_built {
+		build_fixed(s)
+	}
+	return codes(s, &s.fixed_len, &s.fixed_dist)
 }
 
 @(private)
@@ -295,54 +307,20 @@ adler32 :: proc "contextless" (data: []u8) -> u32 {
 // allocated from `a` with its exact length. On any other status nothing is
 // owned. `cap` bounds the output size.
 inflate_zlib :: proc(src: []u8, cap: u64, a: mem.Allocator) -> (out: []u8, status: Inflate_Status) {
-	if len(src) < 6 {
-		return nil, .Bad_Data
-	}
-	cmf, flg := u32(src[0]), u32(src[1])
-	if cmf & 0x0F != 8 || cmf >> 4 > 7 || (cmf << 8 | flg) % 31 != 0 || flg & 0x20 != 0 {
-		return nil, .Bad_Data
-	}
-	limit := int(min(cap, u64(MAX_STREAM)))
-	s := Inflater {
-		src = src,
-		pos = 2,
-		cap = limit,
-	}
-	s.out = make([dynamic]u8, 0, min(limit, 256), a)
+	return inflate_counted(src, cap, a, nil)
+}
+
+// inflate_zlib, adding the fixed table pairs it built to fixed_builds.
+@(private)
+inflate_counted :: proc(src: []u8, cap: u64, a: mem.Allocator, fixed_builds: ^int) -> (out: []u8, status: Inflate_Status) {
+	s: Inflater
 	defer delete(s.out)
-	for {
-		last, ok := get_bits(&s, 1)
-		if !ok {
-			return nil, s.status
-		}
-		kind: u32
-		kind, ok = get_bits(&s, 2)
-		if !ok {
-			return nil, s.status
-		}
-		switch kind {
-		case 0:
-			ok = stored_block(&s)
-		case 1:
-			ok = fixed_block(&s)
-		case 2:
-			ok = dynamic_block(&s)
-		case:
-			ok = bad(&s)
-		}
-		if !ok {
-			return nil, s.status
-		}
-		if last == 1 {
-			break
-		}
+	status = inflate_run(&s, src, cap, a)
+	if fixed_builds != nil {
+		fixed_builds^ += s.fixed_builds
 	}
-	if s.pos + 4 != len(src) {
-		return nil, .Bad_Data
-	}
-	want := u32(src[s.pos]) << 24 | u32(src[s.pos + 1]) << 16 | u32(src[s.pos + 2]) << 8 | u32(src[s.pos + 3])
-	if adler32(s.out[:]) != want {
-		return nil, .Bad_Data
+	if status != .Ok {
+		return nil, status
 	}
 	exact, err := make([]u8, len(s.out), a)
 	if err != nil {
@@ -350,4 +328,69 @@ inflate_zlib :: proc(src: []u8, cap: u64, a: mem.Allocator) -> (out: []u8, statu
 	}
 	copy(exact, s.out[:])
 	return exact, .Ok
+}
+
+// The decoded size of `src`, checked like inflate_zlib, without copying the
+// result out. Back references still need the decoded bytes while it runs.
+@(private)
+inflate_size :: proc(src: []u8, cap: u64, a: mem.Allocator) -> (n: int, status: Inflate_Status) {
+	s: Inflater
+	defer delete(s.out)
+	status = inflate_run(&s, src, cap, a)
+	if status != .Ok {
+		return 0, status
+	}
+	return len(s.out), .Ok
+}
+
+// Decodes and checks into `s.out`, which the caller deletes. The first
+// allocation is the checked reserve of the first byte.
+@(private)
+inflate_run :: proc(s: ^Inflater, src: []u8, cap: u64, a: mem.Allocator) -> Inflate_Status {
+	s.out.allocator = a
+	if len(src) < 6 {
+		return .Bad_Data
+	}
+	cmf, flg := u32(src[0]), u32(src[1])
+	if cmf & 0x0F != 8 || cmf >> 4 > 7 || (cmf << 8 | flg) % 31 != 0 || flg & 0x20 != 0 {
+		return .Bad_Data
+	}
+	s.src = src
+	s.pos = 2
+	s.cap = int(min(cap, u64(MAX_STREAM)))
+	for {
+		last, ok := get_bits(s, 1)
+		if !ok {
+			return s.status
+		}
+		kind: u32
+		kind, ok = get_bits(s, 2)
+		if !ok {
+			return s.status
+		}
+		switch kind {
+		case 0:
+			ok = stored_block(s)
+		case 1:
+			ok = fixed_block(s)
+		case 2:
+			ok = dynamic_block(s)
+		case:
+			ok = bad(s)
+		}
+		if !ok {
+			return s.status
+		}
+		if last == 1 {
+			break
+		}
+	}
+	if s.pos + 4 != len(src) {
+		return .Bad_Data
+	}
+	want := u32(src[s.pos]) << 24 | u32(src[s.pos + 1]) << 16 | u32(src[s.pos + 2]) << 8 | u32(src[s.pos + 3])
+	if adler32(s.out[:]) != want {
+		return .Bad_Data
+	}
+	return .Ok
 }

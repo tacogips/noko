@@ -30,8 +30,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
-import select
 import shutil
 import socket
 import subprocess
@@ -41,6 +39,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(ROOT / "tests"))
+import one_shot  # noqa: E402
 
 PAGE = 6
 # 40 aliases exceed the alias budget of 32. The document stays far below the 8 KiB,
@@ -151,69 +151,33 @@ def lanes_projection(j, offset, limit):
             "rows": [lanes_row(r) for r in rows[offset:offset + limit]]}
 
 
-class Host:
+class Host(one_shot.Host):
+    """One `work serve` process, owned from its launch. Leaving its context
+    reaps it on every path."""
+
     def __init__(self, binary, args, token):
-        self.token = token
-        self.proc = subprocess.Popen([str(binary), "work", "serve", *map(str, args)], stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-        self.proc.stdin.write(token.encode() + b"\n")
-        self.proc.stdin.close()
-        self.port = None
-        ready = select.select([self.proc.stdout], [], [], 20)[0]
-        self.line = self.proc.stdout.readline().decode() if ready else ""
-        m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
-        if m:
-            self.port = int(m.group(1))
+        super().__init__([str(binary), "work", "serve", *map(str, args)], ENV, RUN, token=token)
 
-    def request(self, raw, read=True):
-        s = socket.create_connection(("127.0.0.1", self.port), timeout=15)
-        try:
-            try:
-                s.sendall(raw)
-            except OSError:
-                pass
-            if not read:
-                return None
-            chunks = []
-            while True:
-                try:
-                    chunk = s.recv(65536)
-                except (socket.timeout, ConnectionResetError):
-                    break
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        finally:
-            s.close()
+    def request(self, raw, read=True, lossy=False):
+        """One request. Returns the reply. A failed transport is a failed check,
+        so that it cannot pass as an answer without data. lossy is for a request
+        whose refusal may be lost to a reset."""
+        reply, failure = super().request(raw, 15.0, read)
+        check(failure is None and (lossy or not read or bool(reply)), f"the exchange failed: {failure} {reply[:100]!r}")
+        return reply if read else None
 
-    def post(self, body, token=None, host=None, auth=True):
-        body = body if isinstance(body, bytes) else body.encode()
-        lines = [b"POST /graphql HTTP/1.1", f"Host: {host or '127.0.0.1:%d' % self.port}".encode(),
-                 b"Content-Type: application/json", f"Content-Length: {len(body)}".encode()]
-        if auth:
-            lines.append(f"Authorization: Bearer {token or self.token}".encode())
-        return self.request(b"\r\n".join(lines) + b"\r\n\r\n" + body)
+    def post(self, body, token=None, host=None, auth=True, lossy=False):
+        raw = one_shot.request_bytes(self.port, body, (token or self.token) if auth else None, host)
+        return self.request(raw, lossy=lossy)
 
-    def finish(self, timeout=30):
-        try:
-            code = self.proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            code = None
-        rest = self.proc.stdout.read().decode("utf-8", "replace")
-        err = self.proc.stderr.read().decode("utf-8", "replace")
-        self.proc.stdout.close()
-        self.proc.stderr.close()
-        LEAKS.append((self.token, self.line + rest + err))
-        return code, rest, err
+    def finish(self, seconds=30.0):
+        code, out, err = super().finish(seconds)
+        check(not self.echoed, one_shot.ECHOED)
+        LEAKS.append((self.token, self.line + out + err))
+        return code, out, err
 
 
-def parse(response):
-    head, _, body = (response or b"").partition(b"\r\n\r\n")
-    m = re.match(rb"HTTP/1\.[01] (\d{3}) ", head)
-    return (int(m.group(1)) if m else None), body.decode("utf-8", "replace")
+parse = one_shot.parse
 
 
 def graphql_body(document, variables=None):
@@ -228,12 +192,12 @@ def token():
 
 
 def serve_once(binary, args, send):
-    host = Host(binary, args, token())
-    if not check(host.port is not None, f"no announced URL for {args[:2]}: {host.line!r}"):
-        host.finish(5)
-        return None, None
-    reply = send(host)
-    code, out, err = host.finish()
+    with Host(binary, args, token()) as host:
+        if not check(host.port is not None, f"no announced URL for {args[:2]}: {host.failure}"):
+            host.finish(5)
+            return None, None
+        reply = send(host)
+        code, out, err = host.finish()
     gone = False
     try:
         socket.create_connection(("127.0.0.1", host.port), timeout=2).close()
@@ -335,17 +299,7 @@ def invalid_forms(binary):
         (SHOW_USAGE, ["--profile", "list", "--store", store, "--topic", t, "--once"]),
     ]
     for usage, bad in cases:
-        p = subprocess.Popen([str(binary), "work", "serve", *bad], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-        try:
-            code = p.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
-            code = None
-        stdout, stderr = p.stdout.read(), p.stderr.read()
-        for stream in (p.stdin, p.stdout, p.stderr):
-            stream.close()
+        code, stdout, stderr = one_shot.misuse([str(binary), "work", "serve", *bad], ENV, RUN)
         expected = usage if "lanes" in bad[:2] else SHOW_USAGE
         check(code == 2 and stdout == b"" and stderr.decode() == expected, f"invalid form {bad}: exit {code} {stdout!r} {stderr!r}")
 
@@ -386,6 +340,23 @@ def expect_resolver_null(binary, args, document, label, board):
         check(tree(board) == before, f"{label}: the board changed")
 
 
+def swapped_request(binary, args, query, swap, old, beta, label):
+    """Launches a host, replaces its board by one that registers only beta and
+    then posts. Returns (body, tree of the replacement), or None without a URL.
+    The host is collected also if the replacement or the post raises."""
+    with Host(binary, args, token()) as host:
+        if not check(host.port is not None, f"{label}: no announced URL"):
+            host.finish(5)
+            return None
+        os.rename(swap, old)
+        replacement = Board(binary, swap)
+        replacement.edit(beta, "register")
+        after = tree(swap)
+        body = parse(host.post(graphql_body(query)))[1]
+        host.finish()
+    return body, after
+
+
 def strict_suite(binary, board, suite_dir, alpha, beta, first):
     """Deterministic regressions for the committed-read contract.
 
@@ -411,16 +382,16 @@ def strict_suite(binary, board, suite_dir, alpha, beta, first):
             args, query = show_args(racing, alpha, first), show_query(0, 6)
         else:
             args, query = lanes_args(racing, alpha), lanes_query(0, 6)
-        host = Host(binary, args, token())
-        if not check(host.port is not None, f"strict race {profile}: no announced URL"):
-            host.finish(5)
-            continue
-        if profile == "show":
-            writer.edit(alpha, "comment", str(first), f"{SENTINEL} committed after bind")
-        else:
-            writer.edit(alpha, "retitle", str(first), "Committed after bind")
-        body = parse(host.post(graphql_body(query)))[1]
-        host.finish()
+        with Host(binary, args, token()) as host:
+            if not check(host.port is not None, f"strict race {profile}: no announced URL"):
+                host.finish(5)
+                continue
+            if profile == "show":
+                writer.edit(alpha, "comment", str(first), f"{SENTINEL} committed after bind")
+            else:
+                writer.edit(alpha, "retitle", str(first), "Committed after bind")
+            body = parse(host.post(graphql_body(query)))[1]
+            host.finish()
         root = "workShow" if profile == "show" else "workLanes"
         got = (graphql_data(body) or {}).get(root)
         if not check(got is not None, f"strict race {profile}: the commit after bind was refused or hidden: {body[:300]}"):
@@ -482,16 +453,11 @@ def strict_suite(binary, board, suite_dir, alpha, beta, first):
         shutil.copytree(board.path, swap)
         args = show_args(swap, alpha, first) if profile == "show" else lanes_args(swap, alpha)
         query = show_query(0, 6) if profile == "show" else lanes_query(0, 6)
-        host = Host(binary, args, token())
-        if not check(host.port is not None, f"strict swap {profile}: no announced URL"):
-            host.finish(5)
+        swapped = swapped_request(binary, args, query, swap, suite_dir / f"strict-swap-{profile}-old", beta,
+                                  f"strict swap {profile}")
+        if swapped is None:
             continue
-        os.rename(swap, suite_dir / f"strict-swap-{profile}-old")
-        replacement = Board(binary, swap)
-        replacement.edit(beta, "register")
-        after = tree(swap)
-        body = parse(host.post(graphql_body(query)))[1]
-        host.finish()
+        body, after = swapped
         parsed = json.loads(body) if body.startswith("{") else {}
         check("data" in parsed and parsed["data"] is None and "RESOLVER" in body,
               f"strict swap {profile}: not a null-data RESOLVER answer: {body[:300]}")
@@ -628,7 +594,7 @@ def suite(binary):
         ("no bearer", lambda h: h.post(graphql_body(show_query(0, 2)), auth=False)),
         ("wrong host", lambda h: h.post(graphql_body(show_query(0, 2)), host="localhost:1")),
         ("bad json", lambda h: h.post("not json")),
-        ("oversized body", lambda h: h.post(b"{" + b" " * (2 * 1024 * 1024))),
+        ("oversized body", lambda h: h.post(b"{" + b" " * (2 * 1024 * 1024), lossy=True)),
     ):
         reply, code = serve_once(binary, show, send)
         status, body = parse(reply)
@@ -656,37 +622,33 @@ def suite(binary):
         writer.binary, writer.path, writer.version = binary, racing, int(j["store_version"])
         args = show_args(racing, alpha, first) if profile == "show" else lanes_args(racing, alpha)
         query = show_query(0, 6) if profile == "show" else lanes_query(0, 6)
-        host = Host(binary, args, token())
-        if check(host.port is not None, f"racing {profile}: no announced URL"):
-            writer.edit(alpha, "comment", str(first), f"{SENTINEL} raced")
-            body = parse(host.post(graphql_body(query)))[1]
-            data = json.loads(body) if body.startswith("{") else {}
-            root = "workShow" if profile == "show" else "workLanes"
-            got = (data.get("data") or {}).get(root)
-            if got is not None:
-                code, j = cli_view(binary, racing, alpha, profile, *([first] if profile == "show" else []))
-                expected = None
-                if code == 0:
-                    expected = show_projection(j, 0, 6) if profile == "show" else lanes_projection(j, 0, 6)
-                check(code == 0 and got == expected,f"racing {profile}: an answer from neither snapshot: {body[:300]}")
-        host.finish()
+        with Host(binary, args, token()) as host:
+            if check(host.port is not None, f"racing {profile}: no announced URL"):
+                writer.edit(alpha, "comment", str(first), f"{SENTINEL} raced")
+                body = parse(host.post(graphql_body(query)))[1]
+                data = json.loads(body) if body.startswith("{") else {}
+                root = "workShow" if profile == "show" else "workLanes"
+                got = (data.get("data") or {}).get(root)
+                if got is not None:
+                    code, j = cli_view(binary, racing, alpha, profile, *([first] if profile == "show" else []))
+                    expected = None
+                    if code == 0:
+                        expected = show_projection(j, 0, 6) if profile == "show" else lanes_projection(j, 0, 6)
+                    check(code == 0 and got == expected,f"racing {profile}: an answer from neither snapshot: {body[:300]}")
+            host.finish()
 
     # The board is replaced after launch. The reply carries nothing from either store.
     swap = suite_dir / "swap"
     shutil.copytree(board.path, swap)
-    host = Host(binary, show_args(swap, alpha, first), token())
-    if check(host.port is not None, "swap: no announced URL"):
-        os.rename(swap, suite_dir / "swap-old")
-        replacement = Board(binary, swap)
-        replacement.edit(beta, "register")
-        after = tree(swap)
-        body = parse(host.post(graphql_body(show_query(0, 6))))[1]
+    swapped = swapped_request(binary, show_args(swap, alpha, first), show_query(0, 6), swap, suite_dir / "swap-old",
+                              beta, "swap")
+    if swapped is not None:
+        body, after = swapped
         got = ((json.loads(body) if body.startswith("{") else {}).get("data") or {}).get("workShow")
         code, j = cli_view(binary, suite_dir / "swap-old", alpha, "show", first)
         check(FOREIGN not in body and (got is None or (code == 0 and got == show_projection(j, 0, 6))),
               f"swap: an answer from neither store: {body[:300]}")
         check(tree(swap) == after, "swap: the replacement board changed")
-    host.finish()
 
     strict_suite(binary, board, suite_dir, alpha, beta, first)
 
@@ -717,10 +679,13 @@ def main():
     binaries = sys.argv[1:]
     if not binaries:
         sys.exit("usage: check.py BINARY [BINARY ...]")
-    for binary in binaries:
-        if not os.access(binary, os.X_OK):
-            sys.exit(f"missing executable {binary}")
-        suite(binary)
+    try:
+        for binary in binaries:
+            if not os.access(binary, os.X_OK):
+                sys.exit(f"missing executable {binary}")
+            suite(binary)
+    finally:
+        one_shot.close_all()
     for secret, text in LEAKS:
         check(secret not in text, "a launch bearer appeared in host output or a reply")
     check(CHECKED[0] >= 100 * len(binaries), f"only {CHECKED[0]} checks ran")
@@ -730,4 +695,5 @@ def main():
     shutil.rmtree(RUN, ignore_errors=True)
 
 
-main()
+if __name__ == "__main__":
+    main()

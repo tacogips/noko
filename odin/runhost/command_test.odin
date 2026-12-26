@@ -1,6 +1,10 @@
 #+test
+#+build darwin
 package runhost
 
+import "core:mem"
+import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 import fr "../flowrun"
 import rs "../runstate"
@@ -145,4 +149,146 @@ the_fingerprint_seals_the_directory_and_the_agent_grant :: proc(t: ^testing.T) {
 	other.model = "n"
 	testing.expect(t, commands("/w", true, grant) != commands("/w", true, other))
 	testing.expect(t, base != grant_fingerprint(false, {}))
+}
+
+@(private = "file")
+Failures_Fixture :: struct {
+	plan: ^fr.Plan,
+	s:    ^Session,
+	head: ^rs.Workspace,
+	v:    ^View,
+	out:  ^Report,
+}
+
+@(private = "file")
+failures_fixture_free :: proc(f: ^Failures_Fixture, a: mem.Allocator) {
+	free(f.plan, a)
+	free(f.s, a)
+	free(f.head, a)
+	free(f.v, a)
+	free(f.out, a)
+	f^ = {}
+}
+
+// All five owners or none.
+@(private = "file")
+failures_fixture :: proc(a: mem.Allocator) -> (Failures_Fixture, bool) {
+	f: Failures_Fixture
+	err: mem.Allocator_Error
+	f.plan, err = new(fr.Plan, a)
+	if err == nil {f.s, err = new(Session, a)}
+	if err == nil {f.head, err = new(rs.Workspace, a)}
+	if err == nil {f.v, err = new(View, a)}
+	if err == nil {f.out, err = new(Report, a)}
+	if err != nil {
+		failures_fixture_free(&f, a)
+		return {}, false
+	}
+	return f, true
+}
+
+@(test)
+a_failure_report_fixture_is_whole_or_absent :: proc(t: ^testing.T) {
+	for at in 1 ..= 5 {
+		fa := Fail_Alloc_RH{fail_at = at}
+		f, ok := failures_fixture({procedure = fail_alloc_rh, data = &fa})
+		testing.expectf(t, !ok && f == {}, "allocation %d: a partial fixture", at)
+		testing.expectf(t, fa.live == 0 && fa.count == at, "allocation %d: %d live", at, fa.live)
+	}
+	fa := Fail_Alloc_RH{}
+	a := mem.Allocator{procedure = fail_alloc_rh, data = &fa}
+	f, ok := failures_fixture(a)
+	if !testing.expect(t, ok && fa.live == 5) {return}
+	failures_fixture_free(&f, a)
+	testing.expect_value(t, fa.live, 0)
+}
+
+// Two recorded command failures, then the second one's evidence is damaged in
+// four ways. The view fails and shows neither row nor any output.
+@(test)
+a_failure_report_never_drops_a_failed_step :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fixture_store(t, &tmpl, "/rh-failures-XXXXXX")
+	root_fd, device, _, walked := walk_root(root)
+	if !testing.expect_value(t, walked, st_none()) {return}
+	defer close_fd(root_fd)
+	host, made := make_host_dir(root_fd, "h-0000000000000001")
+	if !testing.expect_value(t, made, st_none()) {return}
+	defer close_fd(host)
+
+	f, built := failures_fixture(context.allocator)
+	if !testing.expect(t, built, "fixture allocation") {return}
+	defer failures_fixture_free(&f, context.allocator)
+	plan, s, head, v, out := f.plan, f.s, f.head, f.v, f.out
+	plan.n_steps = 2
+	plan.nodes[0] = {kind = .Command}
+	s.a = context.allocator
+	s.plan, s.head = plan, head
+	s.header.commands = true
+	s.identity = {run_id = 1, definition = {0 = 1}, policy = {0 = 2}}
+	s.head.header.identity = s.identity
+	s.result_ctx = {host_fd = host, device = device, identity = s.identity}
+	s.head.scheduler.used = 3
+
+	REPORT :: `{"status":"exited","code":1,"stdoutBytes":6,"stdout":"SECRET"}`
+	keys: [2]rs.Key
+	for i in 0 ..< 2 {
+		keys[i] = {identity = s.identity, ticket = {run_id = 1, serial = u32(i + 1), step = u32(i)}, attempt = 1}
+		ref := ref_of(transmute([]u8)string(REPORT))
+		if !testing.expect_value(t, stage_result(&s.result_ctx, keys[i], ref, transmute([]u8)string(REPORT)), st_none()) {return}
+		s.head.receipts[i] = {ticket = keys[i].ticket, attempt = 1, disposition = .Failure, output = ref}
+	}
+	// A failure without evidence has no row and is not an error.
+	s.head.receipts[2] = {ticket = {run_id = 1, serial = 3}, attempt = 1, disposition = .Failure}
+	v.identity, v.receipt_count = s.identity, 3
+	copy(v.receipts[:], s.head.receipts[:3])
+	testing.expect_value(t, fill_command_failures(s, v), st_none())
+	if !testing.expect_value(t, v.failure_count, 2) {return}
+	for &row in v.failures[:2] {
+		testing.expect_value(t, string(row.text[:row.n]), `{"status":"exited","code":1,"stdoutBytes":6}`)
+	}
+
+	name := result_name(keys[1], s.head.receipts[1].output)
+	leaf: [128]u8
+	copy(leaf[:], name[:])
+	path := cstring(&leaf[0])
+	rewrite :: proc(t: ^testing.T, host: i32, path: cstring, text: string) -> bool {
+		fd := posix.openat(posix.FD(host), path, {.WRONLY, .TRUNC})
+		if !testing.expect(t, fd >= 0) {return false}
+		defer posix.close(fd)
+		return testing.expect(t, posix.write(fd, raw_data(text), len(text)) == len(text))
+	}
+	refused :: proc(t: ^testing.T, s: ^Session, v: ^View, out: ^Report, what: string) {
+		out^ = {}
+		fill_view(s, out)
+		testing.expectf(t, out.kind == .Error && out.view.failure_count == 0, "%s: %v", what, out.kind)
+		testing.expectf(t, !strings.contains(report_code(out), "SECRET"), "%s: output in the error", what)
+	}
+
+	// Another digest at the same size.
+	other := `{"status":"exited","code":2,"stdoutBytes":6,"stdout":"SECRET"}`
+	if !rewrite(t, host, path, other) {return}
+	refused(t, s, v, out, "digest")
+	// Another length.
+	if !rewrite(t, host, path, REPORT + " ") {return}
+	refused(t, s, v, out, "length")
+	// Unreadable.
+	if !rewrite(t, host, path, REPORT) {return}
+	if !testing.expect(t, posix.fchmodat(posix.FD(host), path, {}, {}) == .OK) {return}
+	refused(t, s, v, out, "read")
+	mode := transmute(posix.mode_t)u16(0o600)
+	if !testing.expect(t, posix.fchmodat(posix.FD(host), path, mode, {}) == .OK) {return}
+	// Stored and intact, but not a command report.
+	junk := "not a report"
+	ref := ref_of(transmute([]u8)junk)
+	if !testing.expect_value(t, stage_result(&s.result_ctx, keys[1], ref, transmute([]u8)junk), st_none()) {return}
+	s.head.receipts[1].output = ref
+	refused(t, s, v, out, "conversion")
+
+	// Healthy again, the same view reports both rows.
+	s.head.receipts[1].output = ref_of(transmute([]u8)string(REPORT))
+	out^ = {}
+	fill_view(s, out)
+	testing.expect_value(t, out.kind, Report_Kind.View_Report)
+	testing.expect_value(t, out.view.failure_count, 2)
 }

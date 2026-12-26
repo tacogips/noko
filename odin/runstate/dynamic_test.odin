@@ -7,11 +7,11 @@ package runstate
 import "core:crypto/sha2"
 import "core:strings"
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 
 @(private = "file")
 Run :: struct {
-	plan:          ^fr.Plan,
+	plan:          ^fc.Plan,
 	header:        Header,
 	head, scratch: ^Workspace,
 	now:           u64,
@@ -20,17 +20,17 @@ Run :: struct {
 // seed (literal) -> fan-out of "each" -> "end". text is the literal as written
 // inside the plan's JSON string. The pointer is "": the whole result.
 @(private = "file")
-dynamic_plan :: proc(text: string) -> ^fr.Plan {
+dynamic_plan :: proc(text: string) -> ^fc.Plan {
 	source := strings.concatenate({`{"format":"noko-local-v1","id":"t","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"`, text,
 		`"},{"id":"copy","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"copy"},{"id":"end","nodeId":"copy"}],"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["a","b"],"concurrency":2}}}]}`}, context.temp_allocator)
-	plan, code := fr.plan_compile(transmute([]u8)source, context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)source, context.allocator)
 	if code != .None {return nil}
 	lower_dynamic(plan, 0, 1)
 	return plan
 }
 
 @(private = "file")
-lower_dynamic :: proc(plan: ^fr.Plan, source, worker: int) {
+lower_dynamic :: proc(plan: ^fc.Plan, source, worker: int) {
 	plan.steps[source].n_items = 0
 	plan.steps[source].dynamic_source = true
 	plan.steps[source].items_from = {}
@@ -39,7 +39,7 @@ lower_dynamic :: proc(plan: ^fr.Plan, source, worker: int) {
 }
 
 @(private = "file")
-run_open :: proc(t: ^testing.T, plan: ^fr.Plan) -> (r: Run, ok: bool) {
+run_open :: proc(t: ^testing.T, plan: ^fc.Plan) -> (r: Run, ok: bool) {
 	if !testing.expect(t, plan != nil) {return}
 	r.plan = plan
 	r.head, r.scratch = new(Workspace), new(Workspace)
@@ -52,7 +52,7 @@ run_open :: proc(t: ^testing.T, plan: ^fr.Plan) -> (r: Run, ok: bool) {
 run_close :: proc(r: ^Run) {
 	free(r.head)
 	free(r.scratch)
-	fr.plan_release(&r.plan)
+	fc.plan_release(&r.plan)
 }
 
 @(private = "file")
@@ -126,7 +126,7 @@ bad_items_fail_the_source :: proc(t: ^testing.T) {
 	testing.expect(t, !record.has_route && record.issued_count == 0 && record.closed_count == 1)
 	testing.expect(t, record.closed[0].disposition == .Failure && record.closed[0].output == Ref{})
 	testing.expect_value(t, record.terminal.cause, Cause.Failed)
-	testing.expect_value(t, items_refusal(r.head), fr.Items_Refusal.Type)
+	testing.expect_value(t, items_refusal(r.head), fc.Items_Refusal.Type)
 	// The record replays to itself from the head before it.
 	testing.expect(t, apply_record(before, r.plan, record, nil, r.scratch))
 
@@ -164,7 +164,7 @@ the_join_limit_is_exact :: proc(t: ^testing.T) {
 		}
 		record := succeed(t, &r, start(t, &r), "x")
 		testing.expect_value(t, record.event.outcome, Outcome.Failed)
-		testing.expect_value(t, items_refusal(r.head), fr.Items_Refusal.Join_Size)
+		testing.expect_value(t, items_refusal(r.head), fc.Items_Refusal.Join_Size)
 		testing.expect(t, record.closed[0].output == Ref{} && record.terminal.cause == .Failed)
 	}
 }
@@ -173,8 +173,8 @@ the_join_limit_is_exact :: proc(t: ^testing.T) {
 a_pass_source_keeps_its_result_hash :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	SOURCE :: `{"format":"noko-local-v1","id":"t","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"[\"x\\ty\",\"z\"]"},{"id":"copy","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"list","nodeId":"copy"},{"id":"each","nodeId":"copy"},{"id":"end","nodeId":"copy"}],"transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"list"}},{"fromStepId":"list","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["a"],"concurrency":1}}}]}`
-	plan, code := fr.plan_compile(transmute([]u8)string(SOURCE), context.allocator)
-	if !testing.expect_value(t, code, fr.Code.None) {return}
+	plan, code := fc.plan_compile(transmute([]u8)string(SOURCE), context.allocator)
+	if !testing.expect_value(t, code, fc.Code.None) {return}
 	lower_dynamic(plan, 1, 2)
 	r, ok := run_open(t, plan)
 	if !ok {return}
@@ -194,13 +194,13 @@ a_pass_source_keeps_its_result_hash :: proc(t: ^testing.T) {
 @(test)
 the_dynamic_flag_follows_the_plan :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	fixed, code := fr.plan_compile(transmute([]u8)string(`{"format":"noko-local-v1","id":"t","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"go"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`), context.allocator)
-	if !testing.expect_value(t, code, fr.Code.None) {return}
-	defer fr.plan_release(&fixed)
+	fixed, code := fc.plan_compile(transmute([]u8)string(`{"format":"noko-local-v1","id":"t","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"go"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`), context.allocator)
+	if !testing.expect_value(t, code, fc.Code.None) {return}
+	defer fc.plan_release(&fixed)
 	fixed.versioned = 1
 	fanned := dynamic_plan(`[]`)
 	if !testing.expect(t, fanned != nil) {return}
-	defer fr.plan_release(&fanned)
+	defer fc.plan_release(&fanned)
 	s := new(Workspace)
 	defer free(s)
 	header := Header{identity = {run_id = 1, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 1000, commands = true}

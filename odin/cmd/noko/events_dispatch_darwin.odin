@@ -286,9 +286,6 @@ ees_dispatch_scripted :: proc(
 	guard: ^Ees_Guard,
 ) -> Ees_Dispatch {
 	if f.launch {
-		if room := ees_launch_room(log, guard, receipt, .Read_Only); room != .Ok {
-			return {held = room}
-		}
 		return {launch = true, access = .Read_Only}
 	}
 	session := ees_local_session(receipt.receipt_id, ees_guard_allocator(guard))
@@ -328,7 +325,8 @@ ees_dispatch :: proc(
 		}
 	} else {
 		rendered: bool
-		pairs, rendered = evs.render_template(&run.config.doc, rule.template, events, envelope, allocator)
+		limits := evs.Template_Limits{bindings = ph.MAX_INPUT_BINDINGS, bytes = ph.MAX_INPUT_BYTES}
+		pairs, rendered = evs.render_template(&run.config.doc, rule.template, events, envelope, limits, allocator)
 		if !rendered {
 			return ees_refused("invalid input template")
 		}
@@ -416,9 +414,6 @@ ees_dispatch :: proc(
 	#partial switch verdict {
 	case .In_Process:
 	case .Launch:
-		if room := ees_launch_room(log, guard, receipt, level); room != .Ok {
-			return {held = room}
-		}
 		if guard.failures != 0 {
 			return {held = .Memory}
 		}

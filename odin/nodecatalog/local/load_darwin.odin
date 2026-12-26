@@ -3,7 +3,7 @@
 package nodecataloglocal
 
 import nc ".."
-import "core:fmt"
+import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
 import "core:sys/posix"
@@ -16,9 +16,22 @@ Roots :: struct {
 	cwd, home: string,
 }
 
+// Tests put an allocator of their own in front of the request arena. The zero
+// value, as in production, uses the arena itself.
+@(private)
+Front :: struct {
+	ctx:  rawptr, // lifetime: the test's, for the whole call
+	wrap: proc(ctx: rawptr, arena: mem.Allocator) -> mem.Allocator,
+}
+
 // Resolve every selected source. The collector ends Complete or Failed and a
 // failed collector holds no rows. The caller releases it with nc.destroy.
 load :: proc(c: ^nc.Collector, request: nc.Request, roots: Roots, allocator := context.allocator) -> bool {
+	return load_through(c, request, roots, allocator, {})
+}
+
+@(private)
+load_through :: proc(c: ^nc.Collector, request: nc.Request, roots: Roots, allocator: mem.Allocator, front: Front) -> bool {
 	if !nc.begin(c, request, allocator) {
 		return false
 	}
@@ -28,6 +41,9 @@ load :: proc(c: ^nc.Collector, request: nc.Request, roots: Roots, allocator := c
 	}
 	defer virtual.arena_destroy(&arena)
 	context.allocator = virtual.arena_allocator(&arena)
+	if front.wrap != nil {
+		context.allocator = front.wrap(front.ctx, context.allocator)
+	}
 	context.temp_allocator = context.allocator
 	if !nc.add_builtins(c) {
 		return false
@@ -171,17 +187,22 @@ load_bundle :: proc(c: ^nc.Collector, parent: posix.FD, name: string, source: nc
 	if has_payloads {
 		listed = list_dir(payloads) or_return
 	}
-	declared := make(map[string]bool)
+	declared: map[string]bool
 	for node in nodes.items {
 		id, has_id := member(node, "id")
 		if !has_id || id.kind != .String || !nc.valid_id(id.text) || id.text in declared {
 			return .Invalid_Workflow
 		}
-		declared[id.text] = true
+		if _, insert_error := map_insert(&declared, id.text, true); insert_error != nil {
+			return .Out_Of_Memory
+		}
 		enabled := flag(node, "enabled", true) or_return
 		disabled := flag(node, "disabled", false) or_return
 		if reference, referenced := member(node, "nodeFile"); referenced {
-			expected := fmt.aprintf("nodes/node-%s.json", id.text)
+			expected, concat_error := strings.concatenate({"nodes/node-", id.text, ".json"})
+			if concat_error != nil {
+				return .Out_Of_Memory
+			}
 			if reference.kind != .String || reference.text != expected {
 				return .Invalid_Workflow
 			}

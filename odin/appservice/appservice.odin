@@ -57,10 +57,15 @@ Supervisor :: struct {
 	count:     int, // guarded by mutex
 	closing:   bool, // guarded by mutex
 	logs:      posix.FD, // owned; -1 without a log
+	close:     Close, // releases logs
 	log_mutex: sync.Mutex, // one append at a time in this process
 	failures:  u64, // atomic
 	timing:    Timing,
 	allocator: mem.Allocator,
+	// Test builds only: called by a service thread before it finishes. Set
+	// before spawn. lifetime: gate_data outlives the thread.
+	gate:      proc(data: rawptr),
+	gate_data: rawptr,
 }
 
 Spawn_Error :: enum u8 {
@@ -107,20 +112,36 @@ wants_restart :: proc "contextless" (policy: Policy, failed: bool) -> bool {
 	return false
 }
 
+// One release of a descriptor, false when it reports an error. It is never asked
+// twice for one descriptor.
+Close :: proc(fd: posix.FD) -> bool
+
+close_descriptor :: proc(fd: posix.FD) -> bool {
+	return posix.close(fd) == .OK
+}
+
 // logs is an open private directory whose ownership moves here, also on failure,
 // or -1 for no log. Without a log every event counts as a failure.
 open :: proc(logs: posix.FD, timing: Timing, a: mem.Allocator) -> (^Supervisor, bool) {
+	s, ok, _ := open_reported(logs, timing, a)
+	return s, ok
+}
+
+// open that also tells whether the release of logs after a failure worked.
+// released is true when nothing had to be released.
+open_reported :: proc(logs: posix.FD, timing: Timing, a: mem.Allocator, close := close_descriptor) -> (supervisor: ^Supervisor, ok, released: bool) {
 	s, err := new(Supervisor, a)
 	if err != nil {
-		if logs >= 0 {posix.close(logs)}
-		return nil, false
+		unreleased := logs >= 0 && !close(logs)
+		return nil, false, !unreleased
 	}
 	s.logs = logs
+	s.close = close
 	s.timing = timing
 	s.timing.first_ms = max(timing.first_ms, 1)
 	s.timing.last_ms = max(timing.last_ms, s.timing.first_ms)
 	s.allocator = a
-	return s, true
+	return s, true, true
 }
 
 log_failures :: proc(s: ^Supervisor) -> u64 {
@@ -229,12 +250,32 @@ service_main :: proc(start: Start) {
 		log_event(s, service.name, "restarted", "", LOG_LOCK_MS)
 		delay = next_delay_ms(delay, s.timing.last_ms)
 	}
-	note_disabled(s, start.index)
-	// The last access to the supervisor by this thread.
-	sync.mutex_lock(&s.mutex)
-	s.slots[start.index].finished = true
-	sync.cond_broadcast(&s.done)
-	sync.mutex_unlock(&s.mutex)
+	when ODIN_TEST {if s.gate != nil {s.gate(s.gate_data)}}
+	finish(s, start.index)
+}
+
+// Ends a service thread. Under one lock it either takes over a "disabled" that
+// nobody logged or marks the slot finished, so that disable, which logs only for
+// a finished slot, cannot fall between the two. The log call is made outside the
+// lock and the slot finishes after it, so shutdown waits for it within its grace.
+// The unlock that follows "finished" is the last access to the supervisor.
+@(private)
+finish :: proc(s: ^Supervisor, index: int) {
+	for {
+		sync.mutex_lock(&s.mutex)
+		slot := &s.slots[index]
+		name := slot.service.name
+		note := slot.disabled && !slot.disabled_noted
+		if note {
+			slot.disabled_noted = true
+		} else {
+			slot.finished = true
+			sync.cond_broadcast(&s.done)
+		}
+		sync.mutex_unlock(&s.mutex)
+		if !note {return}
+		log_event(s, name, "disabled", "", LOG_LOCK_MS)
+	}
 }
 
 // Caller holds s.mutex.
@@ -250,6 +291,14 @@ all_finished :: proc(s: ^Supervisor) -> bool {
 // within the grace time; s, data and signal must stay valid and the call may be
 // repeated.
 shutdown :: proc(s: ^Supervisor, grace_ms: int) -> bool {
+	joined, _ := shutdown_reported(s, grace_ms)
+	return joined
+}
+
+// shutdown that also tells whether the log folder was released. joined is the
+// answer of shutdown; released is false only for a release that reported an
+// error, after which s is freed all the same.
+shutdown_reported :: proc(s: ^Supervisor, grace_ms: int) -> (joined, released: bool) {
 	start := time.tick_now()
 	grace := time.Duration(max(grace_ms, 0)) * time.Millisecond
 	sync.mutex_lock(&s.mutex)
@@ -268,10 +317,10 @@ shutdown :: proc(s: ^Supervisor, grace_ms: int) -> bool {
 		for i in 0 ..< count {
 			thread.destroy(s.slots[i].thread)
 		}
-		if s.logs >= 0 {posix.close(s.logs)}
+		released = s.logs < 0 || s.close(s.logs)
 		a := s.allocator
 		free(s, a)
-		return true
+		return true, released
 	}
 	names: [MAX_SERVICES]string
 	n := 0
@@ -287,5 +336,5 @@ shutdown :: proc(s: ^Supervisor, grace_ms: int) -> bool {
 	for i in 0 ..< n {
 		log_event(s, names[i], "aborted", "", ABORT_LOCK_MS)
 	}
-	return false
+	return false, true
 }

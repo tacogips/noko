@@ -3,6 +3,7 @@
 package main
 
 import "core:c"
+import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
 import "core:os"
@@ -10,6 +11,7 @@ import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 import evs "../../eventsserve"
+import hookintake "../../hookintake"
 
 @(test)
 events_emit_serve_usage_and_help_exit_codes :: proc(t: ^testing.T) {
@@ -76,38 +78,6 @@ ees_box_close :: proc(box: ^Ees_Box) {
 	virtual.arena_destroy(&box.arena)
 }
 
-// Refuses the allocation with this number, counted from one, and no other.
-Ees_Refusing :: struct {
-	backing: mem.Allocator,
-	at:      int,
-	count:   int,
-}
-
-ees_refusing_allocator :: proc(f: ^Ees_Refusing) -> mem.Allocator {
-	refuse :: proc(
-		data: rawptr,
-		mode: mem.Allocator_Mode,
-		size, alignment: int,
-		old_memory: rawptr,
-		old_size: int,
-		loc := #caller_location,
-	) -> (
-		[]u8,
-		mem.Allocator_Error,
-	) {
-		f := (^Ees_Refusing)(data)
-		#partial switch mode {
-		case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
-			f.count += 1
-			if f.count == f.at {
-				return nil, .Out_Of_Memory
-			}
-		}
-		return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
-	}
-	return {procedure = refuse, data = f}
-}
-
 Ees_Shot :: struct {
 	done:      Ees_Done,
 	count:     int,
@@ -125,19 +95,19 @@ ees_box_emit :: proc(box: ^Ees_Box, event: string, rules := 1, fail_at := 0) -> 
 		return
 	}
 	defer virtual.arena_destroy(&arena)
-	refusing := Ees_Refusing{backing = virtual.arena_allocator(&arena), at = fail_at}
+	refusing := Ees_Refusing{backing = virtual.arena_allocator(&arena), fail_at = fail_at}
 	guard: Ees_Guard
 	allocator := ees_guard_init(&guard, ees_refusing_allocator(&refusing))
 	body := `{}`
 	events, parsed := evs.parse(transmute([]u8)body, allocator)
 	if !parsed {
-		shot.done, shot.reached = .Memory, fail_at > 0 && refusing.count >= fail_at
+		shot.done, shot.reached = .Memory, fail_at > 0 && refusing.calls >= fail_at
 		return
 	}
 	envelope := evs.Envelope{source_id = "hook", event_id = event, occurred_at = 1}
-	rendered := make([dynamic]u8, allocator)
+	rendered := evs.writer(allocator)
 	evs.render_envelope(&events, envelope, &rendered)
-	items, _, done := ees_process(&box.run, box.rules[:rules], &events, envelope, string(rendered[:]), &guard)
+	items, _, done := ees_process(&box.run, box.rules[:rules], &events, envelope, string(rendered.bytes[:]), &guard)
 	shot.done = done
 	shot.count = len(items)
 	for item, i in items {
@@ -146,7 +116,7 @@ ees_box_emit :: proc(box: ^Ees_Box, event: string, rules := 1, fail_at := 0) -> 
 			shot.unrelated ||= item.receipt.event_id != event || item.receipt.rule_id != box.rules[i].id
 		}
 	}
-	shot.reached = fail_at > 0 && refusing.count >= fail_at
+	shot.reached = fail_at > 0 && refusing.calls >= fail_at
 	return
 }
 
@@ -264,13 +234,13 @@ refused_allocations_never_shift_a_template :: proc(t: ^testing.T) {
 			return
 		}
 		defer virtual.arena_destroy(&arena)
-		refusing := Ees_Refusing{backing = virtual.arena_allocator(&arena), at = at}
+		refusing := Ees_Refusing{backing = virtual.arena_allocator(&arena), fail_at = at}
 		guard: Ees_Guard
 		_ = ees_guard_init(&guard, ees_refusing_allocator(&refusing))
 		config := Ees_Config{root = ees_box_path(&box), root_fd = -1}
 		text := THREE_RULES
 		reason := ees_bind_config(&config, transmute([]u8)text, &guard)
-		reached := refusing.count >= at
+		reached := refusing.calls >= at
 		if reason != "" {
 			testing.expectf(t, reached, "allocation %d: %s", at, reason)
 			continue
@@ -506,7 +476,8 @@ ees_zeros :: proc(count: int, prefix := "", suffix := "") -> string {
 	return strings.to_string(b)
 }
 
-// One emit of this event file, as ees_emit makes it.
+// One emit of this event file, as ees_emit makes it, but read under the larger
+// limit of the log so that a payload past the limit of an event gets here.
 @(private = "file")
 ees_box_emit_body :: proc(box: ^Ees_Box, event, body: string) -> (done: Ees_Done, duplicate: bool) {
 	arena: virtual.Arena
@@ -516,21 +487,21 @@ ees_box_emit_body :: proc(box: ^Ees_Box, event, body: string) -> (done: Ees_Done
 	defer virtual.arena_destroy(&arena)
 	guard: Ees_Guard
 	allocator := ees_guard_init(&guard, virtual.arena_allocator(&arena))
-	events, parsed := evs.parse(transmute([]u8)body, allocator)
+	events, parsed := evs.parse(transmute([]u8)body, allocator, evs.MAX_RECEIPT_NODES)
 	if !parsed {
 		return .Memory, false
 	}
 	envelope := evs.envelope_for_emit(&events, "hook", event, 1)
-	rendered := make([dynamic]u8, allocator)
+	rendered := evs.writer(allocator)
 	evs.render_envelope(&events, envelope, &rendered)
 	items: [dynamic]Ees_Item
-	items, _, done = ees_process(&box.run, box.rules[:1], &events, envelope, string(rendered[:]), &guard)
+	items, _, done = ees_process(&box.run, box.rules[:1], &events, envelope, string(rendered.bytes[:]), &guard)
 	return done, len(items) == 1 && items[0].duplicate
 }
 
-// A receipt is read back under the limit its payload was read under, so the
-// values a receipt adds are counted before anything is done. The largest array
-// of zeros that fits has 65536 - 12 values of wrapping and itself around it.
+// A receipt is read back with room for the values it adds, so every payload that
+// an event may have is taken. The largest array of zeros has 65536 - 1 of them.
+// Anything larger is refused before anything is done.
 @(test)
 payloads_past_the_reader_limit_are_refused_before_any_effect :: proc(t: ^testing.T) {
 	box: Ees_Box
@@ -538,7 +509,7 @@ payloads_past_the_reader_limit_are_refused_before_any_effect :: proc(t: ^testing
 		return
 	}
 	defer ees_box_close(&box)
-	LARGEST :: 65523
+	LARGEST :: 65535
 	largest := ees_zeros(LARGEST)
 	over := ees_zeros(LARGEST + 1)
 
@@ -598,9 +569,152 @@ payloads_past_the_reader_limit_are_refused_before_any_effect :: proc(t: ^testing
 	server.run = box.run
 	server.run.mode = .Serve
 	recorded := strings.clone(ees_box_log(&box), context.temp_allocator)
-	body := ees_zeros(LARGEST + 1, `{"source_id":"hook","event_id":"http","payload":`, "}")
+	// Three members and the array leave 65536 - 4 zeros. One more is no event.
+	body := ees_zeros(65533, `{"source_id":"hook","event_id":"http","payload":`, "}")
 	reply := ees_intake(server, transmute([]u8)body, context.temp_allocator)
-	testing.expect_value(t, reply.status, 413)
-	testing.expect_value(t, reply.body, `{"error":"payload_too_large"}`)
+	testing.expect_value(t, reply.status, 400)
+	testing.expect_value(t, reply.body, `{"error":"bad_request"}`)
 	testing.expect(t, ees_box_log(&box) == recorded)
+	body = ees_zeros(65532, `{"source_id":"hook","event_id":"http","payload":`, "}")
+	reply = ees_intake(server, transmute([]u8)body, context.temp_allocator)
+	testing.expect_value(t, reply.status, 200)
+	testing.expect_value(t, strings.count(ees_box_log(&box), "\n"), strings.count(recorded, "\n") + 1)
+	_, code := ees_done_reason(.Too_Large)
+	testing.expect_value(t, code, "payload_too_large")
+}
+
+@(test)
+events_load_binds_each_rule_to_its_own_template :: proc(t: ^testing.T) {
+	text := `{"sources":[{"kind":"webhook","id":"hook"}],"rules":[` +
+		`{"id":"a","source":"hook","workflow":"one","input_template":{"text":"alpha"}},` +
+		`{"id":"b","source":"hook","workflow":"two","input_template":{"text":"beta"}}]}`
+	for fail_at := 1; ; fail_at += 1 {
+		arena: virtual.Arena
+		if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+		defer virtual.arena_destroy(&arena)
+		r := Ees_Refusing{backing = virtual.arena_allocator(&arena), fail_at = fail_at}
+		config := Ees_Config{root = "/nonexistent-events-root", root_fd = -1}
+		guard: Ees_Guard
+		_ = ees_guard_init(&guard, ees_refusing_allocator(&r))
+		reason := ees_bind_config(&config, transmute([]u8)string(text), &guard)
+		if !r.refused {
+			testing.expect_value(t, reason, "")
+			testing.expect_value(t, len(config.rules), 2)
+			for rule, i in config.rules {
+				testing.expect_value(t, rule.workflow, "one" if i == 0 else "two")
+				n, found := evs.member(&config.doc, rule.template, "text")
+				if testing.expect(t, found) {
+					testing.expect_value(t, config.doc.nodes[n].text, "alpha" if i == 0 else "beta")
+				}
+			}
+			return
+		}
+		testing.expectf(t, reason != "", "allocation %d was accepted with %d rules", fail_at, len(config.rules))
+		if fail_at > 1000 {testing.fail_now(t, "the configuration never loaded")}
+	}
+}
+
+// A complete envelope or a bare array of zeros that is exactly the input cap.
+@(private = "file")
+ees_zeros_event :: proc(count: int, wrapped: bool, allocator: mem.Allocator) -> []u8 {
+	out := strings.builder_make(allocator)
+	if wrapped {
+		strings.write_string(&out, `{"event_id":"big","occurred_at":1,"source_id":"hook","payload":`)
+	}
+	strings.write_byte(&out, '[')
+	for i in 0 ..< count {
+		strings.write_string(&out, ",0" if i > 0 else "0")
+	}
+	strings.write_byte(&out, ']')
+	if wrapped {
+		strings.write_byte(&out, '}')
+	}
+	return out.buf[:]
+}
+
+@(test)
+events_emit_reopens_the_log_of_the_largest_admitted_event :: proc(t: ^testing.T) {
+	hookintake.stop_clear()
+	for each in ([2]struct { count: int, wrapped: bool }{{65_535, false}, {65_531, true}}) {
+		arena: virtual.Arena
+		if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+		defer virtual.arena_destroy(&arena)
+		allocator := virtual.arena_allocator(&arena)
+
+		// A private folder below TMPDIR for the receipt log. It is left behind.
+		base := os.get_env("TMPDIR", context.temp_allocator)
+		path: [1024]u8
+		text := fmt.bprintf(path[:len(path) - 1], "%s/events-emit-test.XXXXXXXX",
+			strings.trim_suffix(base if base != "" else "/tmp", "/"))
+		if !testing.expect(t, posix.mkdtemp(raw_data(path[:len(text) + 1])) != nil) {return}
+		folder := posix.open(cstring(raw_data(path[:])), {.DIRECTORY, .CLOEXEC}, {})
+		if !testing.expect(t, folder >= 0) {return}
+		defer posix.close(folder)
+
+		events, parsed := evs.parse(ees_zeros_event(each.count, each.wrapped, allocator), allocator)
+		if !testing.expect(t, parsed) {return}
+		envelope := evs.envelope_for_emit(&events, "hook", "big", 1)
+		rendered := evs.writer(allocator)
+		evs.render_envelope(&events, envelope, &rendered)
+		config := Ees_Config{root_fd = i32(folder)}
+		// A manual read only emit keeps the skipped receipt and starts nothing.
+		run := Ees_Run{config = &config, opts = {read_only = true}, mode = .Emit}
+		rules := []Ees_Rule{{id = "r", source = "hook"}}
+		for attempt in 0 ..< 3 {
+			guard: Ees_Guard
+			_ = ees_guard_init(&guard, allocator)
+			items, suppressed, done := ees_process(&run, rules, &events, envelope, string(rendered.bytes[:]), &guard)
+			testing.expect_value(t, done, Ees_Done.Ok)
+			testing.expect(t, suppressed)
+			if !testing.expect_value(t, len(items), 1) {return}
+			testing.expect_value(t, items[0].duplicate, attempt > 0)
+			testing.expect_value(t, items[0].receipt.outcome, evs.Outcome.Skipped)
+			testing.expect_value(t, items[0].receipt.envelope, string(rendered.bytes[:]))
+		}
+	}
+}
+
+@(test)
+events_serve_refuses_to_start_without_its_server_record :: proc(t: ^testing.T) {
+	text := `{"sources":[{"kind":"webhook","id":"hook"}],"rules":[` +
+		`{"id":"a","source":"hook","workflow":"one","input_template":{}}]}`
+	// The serve path takes over both signals; the test runner keeps its own.
+	interrupt, terminate: posix.sigaction_t
+	posix.sigaction(.SIGINT, nil, &interrupt)
+	posix.sigaction(.SIGTERM, nil, &terminate)
+	defer posix.sigaction(.SIGINT, &interrupt, nil)
+	defer posix.sigaction(.SIGTERM, &terminate, nil)
+	// The first round refuses the server record, the second starts and is told
+	// to stop, so it binds, reports ready and returns.
+	for refuse in ([2]bool{true, false}) {
+		arena: virtual.Arena
+		if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+		defer virtual.arena_destroy(&arena)
+		config := Ees_Config{root = "/nonexistent-events-root", root_fd = -1}
+		guard: Ees_Guard
+		_ = ees_guard_init(&guard, virtual.arena_allocator(&arena))
+		if !testing.expect_value(t, ees_bind_config(&config, transmute([]u8)string(text), &guard), "") {return}
+		config.root_fd = i32(posix.open("/", {.DIRECTORY, .CLOEXEC}, {}))
+		descriptor := config.root_fd
+		if !testing.expect(t, descriptor >= 0) {return}
+		r := Ees_Refusing{backing = virtual.arena_allocator(&arena), fail_at = 1 if refuse else 0}
+		if refuse {
+			hookintake.stop_clear()
+		} else {
+			hookintake.stop_request()
+		}
+		status := ees_serve_loaded(&config, {verb = .Serve}, mem.Allocator{ees_refusing_proc, &r})
+		hookintake.stop_clear()
+		testing.expect_value(t, config.root_fd, i32(-1))
+		testing.expect_value(t, posix.fcntl(posix.FD(descriptor), .GETFD), i32(-1))
+		if refuse {
+			testing.expect_value(t, status, 1)
+			testing.expect(t, r.refused && r.size == size_of(Ees_Server))
+			// Nothing was built after it: no listener, ready record or dispatch.
+			testing.expect_value(t, r.calls, 1)
+		} else {
+			testing.expect_value(t, status, 0)
+			testing.expect(t, r.calls > 1)
+		}
+	}
 }

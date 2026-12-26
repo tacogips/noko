@@ -7,9 +7,12 @@ package meshstore
 
 import rules "../meshrules"
 import "core:mem"
+import "core:strings"
 
 // Insert or replace the local configuration. A changed role or environment
 // needs reset, and reset alone confirms deletion of all peer state and queues.
+// It also retires the sub tasks. Reset is Busy while a server holds the store
+// and is refused while a task may still have a running agent.
 initialize :: proc(root: string, config: Config_Input, reset: bool) -> (refusal: rules.Refusal, err: Error) {
 	if !rules.env_valid(config.env_id) || !rules.socket_valid(config.socket) {
 		return .None, .Invalid
@@ -25,8 +28,11 @@ initialize :: proc(root: string, config: Config_Input, reset: bool) -> (refusal:
 	}
 	c, _ := open_conn(root, .Init) or_return
 	defer close_conn(&c)
+	// Held until close_conn: no server starts while the reset is in progress.
+	if reset {lock_directory(c.dir, LOCK_EX) or_return}
 
 	facts := rules.Init_Facts{reset = reset}
+	if reset {facts.active = active_tasks(c.db) or_return}
 	{
 		stmt := prepare(c.db, "SELECT role, env_id FROM mesh_config WHERE singleton=1", nil) or_return
 		defer sqlite3_finalize(stmt)
@@ -56,6 +62,7 @@ initialize :: proc(root: string, config: Config_Input, reset: bool) -> (refusal:
 		for sql in statements {
 			change(c.db, sql) or_return
 		}
+		retire_tasks(c.db) or_return
 	}
 	listen: Arg
 	if config.has_listen {
@@ -190,34 +197,37 @@ policy_set :: proc(root, env: string, tags: []string) -> (refusal: rules.Refusal
 }
 
 read_config :: proc(root: string, allocator := context.allocator) -> (config: Config, found: bool, err: Error) {
-	config.allocator = allocator
-	defer if err != .None {
-		config_destroy(&config)
-	}
 	c, present := open_conn(root, .Read) or_return
 	if !present {
-		return
+		return {allocator = allocator}, false, .None
 	}
 	defer close_conn(&c)
 	stmt := prepare(c.db, "SELECT env_id,role,listen,tailscale_socket FROM mesh_config WHERE singleton=1", nil) or_return
 	defer sqlite3_finalize(stmt)
 	more := next_row(stmt) or_return
 	if !more {
-		return
+		return {allocator = allocator}, false, .None
 	}
-	config.env_id = col_owned(stmt, 0, allocator) or_return
+	// Built aside and published once: a result is copied out before any defer runs.
+	built := Config{allocator = allocator}
+	published := false
+	defer if !published {
+		config_destroy(&built)
+	}
+	built.env_id = col_owned(stmt, 0, allocator) or_return
 	role := col_view(stmt, 1) or_return
 	parsed, ok := rules.role_parse(role)
 	if !ok {
-		return config, false, .Corrupt
+		return {}, false, .Corrupt
 	}
-	config.role = parsed
+	built.role = parsed
 	if !col_is_null(stmt, 2) {
-		config.listen = col_owned(stmt, 2, allocator) or_return
-		config.has_listen = true
+		built.listen = col_owned(stmt, 2, allocator) or_return
+		built.has_listen = true
 	}
-	config.socket = col_owned(stmt, 3, allocator) or_return
-	return config, true, .None
+	built.socket = col_owned(stmt, 3, allocator) or_return
+	published = true
+	return built, true, .None
 }
 
 @(private)
@@ -248,8 +258,57 @@ read_peer :: proc(stmt: rawptr, p: ^Peer, allocator: mem.Allocator) -> Error {
 		p.active_drones = snapshot.active_drones
 		p.has_telemetry = true
 	}
-	p.dead_letters = col_int(stmt, 6) or_return
 	return .None
+}
+
+// The peers, then every dead letter target counted once, both in binary order so
+// that one merge pairs them. Only a text target can name a peer.
+@(private)
+PEER_ROWS :: "SELECT p.env_id,p.peer_id,p.role,a.addr,t.received_at,t.snapshot FROM peers p LEFT JOIN mesh_peer_addrs a ON a.env_id=p.env_id LEFT JOIN telemetry_cache t ON t.env=p.env_id ORDER BY p.env_id COLLATE BINARY"
+@(private)
+DEAD_COUNTS :: "SELECT target_env,count(*) FROM dead_letters WHERE typeof(target_env)='text' GROUP BY target_env ORDER BY target_env COLLATE BINARY"
+
+when ODIN_TEST {
+	// A test fails the nth statement step of the next peer read, zero disables,
+	// and sums the virtual machine steps of its statements.
+	@(private, thread_local)
+	peer_fault, peer_steps: int
+	// Dead letter count queries prepared by this thread.
+	@(private, thread_local)
+	dead_queries: int
+}
+
+@(private)
+peer_next :: proc(stmt: rawptr) -> (more: bool, err: Error) {
+	when ODIN_TEST {
+		if peer_fault > 0 {
+			peer_fault -= 1
+			if peer_fault == 0 {return false, .IO}
+		}
+	}
+	return next_row(stmt)
+}
+
+@(private)
+peer_finish :: proc(stmt: rawptr) {
+	// SQLITE_STMTSTATUS_VM_STEP
+	when ODIN_TEST {peer_steps += int(sqlite3_stmt_status(stmt, 4, 0))}
+	_ = sqlite3_finalize(stmt)
+}
+
+// The count of one environment, zero without a group. counts stands on a row
+// while more is true, and environments are asked in increasing order, so the
+// groups passed over name no peer.
+@(private)
+dead_count :: proc(counts: rawptr, more: ^bool, env: string) -> (n: i64, err: Error) {
+	for more^ {
+		// Borrowed until counts steps.
+		target := col_view(counts, 0) or_return
+		if target > env {break}
+		if target == env {n = col_int(counts, 1) or_return}
+		more^ = peer_next(counts) or_return
+	}
+	return n, .None
 }
 
 // Every peer in binary environment order, with its cache and dead letter count.
@@ -258,33 +317,77 @@ read_peers :: proc(root: string, allocator := context.allocator) -> (list: Peer_
 	if aerr != nil {
 		return {}, .Out_Of_Memory
 	}
-	list = Peer_List{rows = rows, allocator = allocator}
-	defer if err != .None {
-		peers_destroy(&list)
+	built := Peer_List{rows = rows, allocator = allocator}
+	published := false
+	defer if !published {
+		peers_destroy(&built)
 	}
 	c, present := open_conn(root, .Read) or_return
 	if !present {
-		return
+		published = true
+		return built, .None
 	}
 	defer close_conn(&c)
-	stmt := prepare(c.db, "SELECT p.env_id,p.peer_id,p.role,a.addr,t.received_at,t.snapshot,(SELECT count(*) FROM dead_letters d WHERE d.target_env=p.env_id) FROM peers p LEFT JOIN mesh_peer_addrs a ON a.env_id=p.env_id LEFT JOIN telemetry_cache t ON t.env=p.env_id ORDER BY p.env_id COLLATE BINARY", nil) or_return
-	defer sqlite3_finalize(stmt)
+	stmt := prepare(c.db, PEER_ROWS, nil) or_return
+	defer peer_finish(stmt)
+	// The same transaction: the counts and the peers are one snapshot.
+	when ODIN_TEST {dead_queries += 1}
+	counts := prepare(c.db, DEAD_COUNTS, nil) or_return
+	defer peer_finish(counts)
+	counting := peer_next(counts) or_return
 	for {
-		more := next_row(stmt) or_return
+		more := peer_next(stmt) or_return
 		if !more {
 			break
 		}
 		peer: Peer
-		if failed := read_peer(stmt, &peer, allocator); failed != .None {
+		failed := read_peer(stmt, &peer, allocator)
+		if failed == .None {peer.dead_letters, failed = dead_count(counts, &counting, peer.env_id)}
+		if failed != .None {
 			peer_free(peer, allocator)
-			return list, failed
+			return {}, failed
 		}
-		if _, e := append(&list.rows, peer); e != nil {
+		if _, e := append(&built.rows, peer); e != nil {
 			peer_free(peer, allocator)
-			return list, .Out_Of_Memory
+			return {}, .Out_Of_Memory
 		}
 	}
-	return
+	// A failure in the groups after the last peer still fails the read.
+	for counting {
+		counting = peer_next(counts) or_return
+	}
+	published = true
+	return built, .None
+}
+
+// The environment of the first Main peer in binary order, "" without one. The
+// result is owned by allocator. Every peer is checked as read_peers checks it,
+// one at a time, and the whole listing must end before anything is returned. No
+// dead letter is counted. The read is over when this returns.
+read_target :: proc(root: string, allocator := context.allocator) -> (env: string, err: Error) {
+	c, present := open_conn(root, .Read) or_return
+	if !present {return "", .None}
+	defer close_conn(&c)
+	stmt := prepare(c.db, PEER_ROWS, nil) or_return
+	defer peer_finish(stmt)
+	// lifetime: kept is owned here until it is published by the last lines.
+	kept: string
+	published := false
+	defer if !published {delete(kept, allocator)}
+	for {
+		more := peer_next(stmt) or_return
+		if !more {break}
+		peer: Peer
+		failed := read_peer(stmt, &peer, allocator)
+		if failed == .None && kept == "" && peer.role == .Main {
+			copied, cerr := strings.clone(peer.env_id, allocator)
+			if cerr != nil {failed = .Out_Of_Memory} else {kept = copied}
+		}
+		peer_free(peer, allocator)
+		if failed != .None {return "", failed}
+	}
+	published = true
+	return kept, .None
 }
 
 // The ordered tags of one node. A missing policy is an empty list.
@@ -348,13 +451,15 @@ read_telemetry :: proc(root: string, filtered: bool, node: string, allocator := 
 	if aerr != nil {
 		return {}, .Out_Of_Memory
 	}
-	list = Telemetry_List{rows = rows, allocator = allocator}
-	defer if err != .None {
-		telemetry_destroy(&list)
+	built := Telemetry_List{rows = rows, allocator = allocator}
+	published := false
+	defer if !published {
+		telemetry_destroy(&built)
 	}
 	c, present := open_conn(root, .Read) or_return
 	if !present {
-		return
+		published = true
+		return built, .None
 	}
 	defer close_conn(&c)
 	sql: cstring = "SELECT env,snapshot,received_at FROM telemetry_cache ORDER BY env COLLATE BINARY"
@@ -374,12 +479,13 @@ read_telemetry :: proc(root: string, filtered: bool, node: string, allocator := 
 		row: Telemetry
 		if failed := read_entry(c.db, stmt, &row, allocator); failed != .None {
 			entry_free(&row, allocator)
-			return list, failed
+			return {}, failed
 		}
-		if _, e := append(&list.rows, row); e != nil {
+		if _, e := append(&built.rows, row); e != nil {
 			entry_free(&row, allocator)
-			return list, .Out_Of_Memory
+			return {}, .Out_Of_Memory
 		}
 	}
-	return
+	published = true
+	return built, .None
 }

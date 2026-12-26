@@ -6,12 +6,12 @@ Stages: source rules, the Lean axiom audit with a failure control, the Quint
 named runs with the spawn-before-record control, the production replay with two
 rejected mutants, native unit tests by exact count with mutants, and the cases
 P1 to P17 against real noko processes with only HOME set. The only agent is the
-offline fixture tests/direct_run/fake_claude.py. No network but owned loopback,
+offline fixture tests/services_claude.py. No network but owned loopback,
 no provider and no user data. The Lean proof, the Quint check and the model run
 are in the mise task.
 
 Run through `.raven/raven builds run` so RAVEN_RUN_DIR names private scratch.
-At most three jobs run at once.
+At most two jobs run at once.
 """
 import atexit
 from concurrent.futures import ThreadPoolExecutor
@@ -22,8 +22,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import select
-import shlex
 import shutil
 import signal
 import subprocess
@@ -34,21 +32,28 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
+sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import owned  # noqa: E402
+import services_agent  # noqa: E402
+import verdicts  # noqa: E402
 
 PKG = ROOT / "odin/eventsserve"
 PROOF = PKG / "proofs/EventsAgents.lean"
 SPEC = PKG / "agents.qnt"
-THEOREMS = ["launch_needs_grant", "launch_within_limit", "no_agents_in_process", "last_wins"]
+THEOREMS = ["launch_needs_grant", "launch_within_limit", "no_agents_in_process", "last_wins",
+            "accepted_append_fits", "admitted_line_readable", "receipt_allowance_is_tight"]
 NAMED = ["launch", "ungranted", "ceiling", "mock", "spawn_failed", "absent", "crash_before_spawn",
-         "crash_after_spawn", "redelivery"]
-REPLAY_MUTANTS = {"ignore_grant": "ungranted", "ignore_limit": "ceiling"}
+         "crash_after_spawn", "redelivery", "stop_before_record"]
+# mutant: (named run, the field that must differ)
+REPLAY_MUTANTS = {"ignore_grant": ("ungranted", "verdict"), "ignore_limit": ("ceiling", "verdict"),
+                  "ignore_stop": ("stop_before_record", "verdict")}
 UNIT_MUTANTS = {"ignore_grant": "verdict_table", "ignore_limit": "verdict_never_exceeds_the_limit",
-                "spawn_unrecorded": "launch_steps", "first_receipt": "the_last_receipt_wins"}
+                "spawn_unrecorded": "launch_steps", "first_receipt": "the_last_receipt_wins",
+                "ignore_stop": "a_stop_publishes_nothing"}
 ATTR = "-custom-attribute:raven_checked,raven_wrap"
 LIMIT = 3600
-# The fixture echoes this name. It is test data, never a product default.
-MODEL = "claude-sonnet-5-6"
+MODEL = services_agent.MODEL
 APP = ".noko/nokoapp"
 TESTS = re.compile(r"^@\(test\)\n(\w+) :: proc", re.M)
 PRINT = threading.Lock()
@@ -70,12 +75,37 @@ def source_rules():
         for imported in re.findall(r'^\s*import\s+(?:\w+\s+)?"([^"]+)"', source.read_text(), re.M):
             require(imported.startswith(("core:", "base:")), source.name, "imports", imported)
     text = PROOF.read_text()
+    proof_rules(text)
+    proof_rule_controls(text)
+
+
+def proof_rules(text):
     code = "\n".join(line.split("--")[0] for line in re.sub(r"/-.*?-/", "", text, flags=re.S).splitlines())
     for banned in ("sorry", "admit", "axiom", "native_decide", "unsafe", "implemented_by", "opaque"):
         require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses", banned)
     for theorem in THEOREMS:
         require(re.search(r"\btheorem " + theorem + r"\b", code), "missing theorem", theorem)
-        require(f"#print axioms {theorem}" in text, "no axiom audit of", theorem)
+        require(re.search(r"^#print axioms " + theorem + r"[ \t]*$", code, re.M), "no axiom audit of", theorem)
+
+
+def proof_rule_controls(text):
+    """Every theorem and every print is needed. The changes exist only in memory."""
+    for theorem in THEOREMS:
+        printing = "#print axioms " + theorem + "\n"
+        require(text.count(printing) == 1, "the source control lost the print of", theorem)
+        missing = "missing theorem " + theorem
+        unaudited = "no axiom audit of " + theorem
+        for label, changed, expected in (
+                ("declaration", re.sub(r"\btheorem " + theorem + r"\b", "", text), missing),
+                ("print", text.replace(printing, ""), unaudited),
+                ("commented print", text.replace(printing, "-- " + printing), unaudited)):
+            require(changed != text, "the source control changed nothing:", label, theorem)
+            try:
+                proof_rules(changed)
+            except ValueError as error:
+                require(str(error) == expected, "rejected for another reason:", label, theorem, error)
+            else:
+                require(False, "accepted a proof without its", label, theorem)
 
 
 # ---------------------------------------------------------------------------
@@ -157,10 +187,8 @@ class Box:
             "rules": [{"id": f"r{i + 1}", "source": "hook", "workflow": workflow,
                        "input_template": {} if workflow == "plain" else {"text": "{{ event.payload.text }}"}}
                       for i, workflow in enumerate(rules)]}))
-        put(self.home / APP / "models.conf", f"format=noko-models-1\nrevision=1\nroute=claude-code\nuser={MODEL}\n")
-        self.claude = self.base / "claude"
-        command = [sys.executable, "-IB", str(ROOT / "tests/direct_run/fake_claude.py"), str(self.record)]
-        put(self.claude, "#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n', 0o700)
+        put(self.home / APP / "models.conf", services_agent.settings())
+        self.claude = services_agent.install(self.base, self.record)
         self.grant = ["--authorize-launch", "--claude", str(self.claude), "--workdir", str(self.base / "work"),
                       "--home", str(self.base / "agent-home")]
 
@@ -196,15 +224,6 @@ class Box:
         put(path, compact({"source_id": "hook", "event_id": ident, "occurred_at": 1, "payload": {"text": text}}))
         return str(path)
 
-    def cleanup(self):
-        """Ends fixture agents that a killed server left behind."""
-        for start in self.starts():
-            if alive(start["pid"]):
-                try:
-                    os.kill(start["pid"], signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-
 
 class Server:
     def __init__(self, box, *args):
@@ -212,11 +231,14 @@ class Server:
         with self.log.open("wb") as err:
             self.process = subprocess.Popen([box.binary, "events", "serve", *args], cwd=box.cwd, env=box.env,
                                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
-        line = wait_until("the ready line", lambda: self.log.read_bytes().partition(b"\n")[0]
-                          if b"\n" in self.log.read_bytes() else None)
-        info = json.loads(line)
-        require(info.get("ready") is True, "not ready", info)
-        self.port, self.token = info["port"], info["probe_token"]
+
+        def ready(process):
+            # The ready line is the first one.
+            info = json.loads(owned.wait_line(self.log, process, seconds=120))
+            require(info.get("ready") is True, "not ready", info)
+            self.port, self.token = info["port"], info["probe_token"]
+
+        owned.started(self.process, ready)
 
     def request(self, method, path, body=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=300)
@@ -248,9 +270,8 @@ class Server:
         self.stopped()
 
     def close(self):
-        if self.process.poll() is None:
-            self.process.kill()
-            self.process.wait()
+        """Ends a server that is still running; a teardown, not a crash."""
+        owned.reap([self.process], grace=0.0)
 
 
 class Serving:
@@ -263,9 +284,9 @@ class Serving:
         self.server = Server(self.box, *self.args)
         return self.server
 
-    def __exit__(self, *exc):
+    def __exit__(self, _kind, failure, _trace):
         self.server.close()
-        self.box.cleanup()
+        services_agent.end(self.box.record, failure)
 
 
 def only(reply):
@@ -290,6 +311,7 @@ def p1_p4_launch_and_duplicate(scratch, binary):
         require("disk full" in starts[0]["prompt"] and "seed" not in starts[0]["prompt"], "P1 prompt", starts[0])
         argv = starts[0]["argv"]
         require(argv[argv.index("--permission-mode") + 1] == "bypassPermissions", "P1 argv", argv)
+        require(argv[argv.index("--model") + 1] == MODEL, "P1 model", argv)
         code, reply = server.event("e1")
         again = only(reply)
         require(code == 200 and again["duplicate"] is True and again["outcome"] == receipt["outcome"], "P4", reply)
@@ -417,6 +439,7 @@ def p11_crash(scratch, binary):
             code, reply = with_first.event("e1")
             require(code == 200 and only(reply)["outcome"]["kind"] == "dispatched", "P11", reply)
             wait_until("the agent", box.starts)
+            owned.crash(with_first.process)
         finally:
             with_first.close()
         second = Server(box, *box.grant)
@@ -428,7 +451,7 @@ def p11_crash(scratch, binary):
             second.close()
         require(len(box.starts()) == 1, "P11 started twice", box.starts())
     finally:
-        box.cleanup()
+        services_agent.end(box.record, sys.exception())
 
 
 def p12_emit(scratch, binary):
@@ -526,14 +549,21 @@ def p17_emit_stopped(scratch, binary):
         done(box, 1, "cancelled")
     finally:
         if process is not None and process.poll() is None:
-            process.kill()
-            process.communicate()
-        box.cleanup()
+            owned.reap([process], grace=0.0)
+        services_agent.end(box.record, sys.exception())
 
 
 CASES = [p1_p4_launch_and_duplicate, p2_no_grant, p3_ceiling, p5_p7_p14_held_run, p6_busy, p8_limit, p9_quiet,
          p10_not_recorded, p11_crash, p12_emit, p13_bad_start, p15_two_rules,
          p16_stop_loses_nothing, p17_emit_stopped]
+
+
+def run_case(case, scratch, binary):
+    """One case, after which no fixture of its boxes runs or can start."""
+    try:
+        case(scratch, binary)
+    finally:
+        services_agent.close_below(scratch, sys.exception())
 
 
 def private_scratch():
@@ -558,15 +588,19 @@ def main():
     cases = private_scratch()
     print("evidence", evidence.relative_to(ROOT), flush=True)
 
-    def run(name, argv, expect_fail=False):
+    def run(name, argv, expect_fail=False, replay=None, tmp=None):
         log = evidence / (name + ".log")
         with log.open("x") as output:
-            result = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT, env=env,
+            child_env = env if tmp is None else dict(env, TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp))
+            result = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT, env=child_env,
                                     cwd=ROOT, stdin=subprocess.DEVNULL, timeout=LIMIT)
         with PRINT:
             print(name, "exit", result.returncode, "log", log.relative_to(ROOT),
-                  "(expected failure)" if expect_fail else "", flush=True)
+                  "(expected failure)" if expect_fail or replay else "", flush=True)
         text = log.read_text(errors="replace")
+        if replay:
+            verdicts.replay_rejected(result.returncode, text, *replay)
+            return text
         require((result.returncode != 0) == expect_fail, name, "exit", result.returncode, text[-2500:])
         return text
 
@@ -600,17 +634,17 @@ def main():
         run("replay-build", ["odin", "build", "odin/eventsserve/agents_replay", check_modes.tool(), "-vet", ATTR,
                              f"-out:{replay}"])
         run("replay-named", [replay, *named.values()])
-        for mutant, rejected in REPLAY_MUTANTS.items():
+        for mutant, (rejected, field) in REPLAY_MUTANTS.items():
             bad = work / ("replay-" + mutant)
             run("replay-build-" + mutant,
                 ["odin", "build", "odin/eventsserve/agents_replay", check_modes.tool(), "-vet", ATTR,
                  f"-define:EVENTS_AGENTS_MUTANT={mutant}", f"-out:{bad}"])
-            run("replay-rejects-" + mutant, [bad, named[rejected]], expect_fail=True)
+            run("replay-rejects-" + mutant, [bad, named[rejected]], replay=(named[rejected], field))
 
     def units():
         pure = sum(len(declared(path)) for path in sorted(PKG.glob("*_test.odin")))
         host = declared(ROOT / "odin/cmd/noko/events_agents_darwin_test.odin")
-        require(pure > 0 and len(host) == 2, "unexpected test declarations", pure, host)
+        require(pure > 0 and len(host) == 12, "unexpected test declarations", pure, host)
         for mode in check_modes.select(("none", "speed")):
             for label, package, count, extra in (
                     ("decisions", "odin/eventsserve", pure, []),
@@ -618,7 +652,8 @@ def main():
                      ["-define:ODIN_TEST_NAMES=" + ",".join("main." + n for n in host)])):
                 name = f"unit-{label}-{mode}"
                 out = run(name, ["odin", "test", package, "-vet", f"-o:{mode}", ATTR, "-define:ODIN_TEST_THREADS=1",
-                                 "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", *extra, f"-out:{work}/{name}"])
+                                 "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", *extra, f"-out:{work}/{name}"],
+                          tmp=private(cases / name))
                 require(re.search(rf"Finished {count} tests?\b", out), name, "did not run exactly", count)
         for mutant, test in UNIT_MUTANTS.items():
             out = run("unit-rejects-" + mutant,
@@ -635,20 +670,20 @@ def main():
                                        f"-out:{binaries[mode]}"])
         for mode, binary in binaries.items():
             for case in CASES:
-                case(private(cases / f"{mode}-{case.__name__}"), str(binary))
+                run_case(case, private(cases / f"{mode}-{case.__name__}"), str(binary))
                 with PRINT:
                     print("ok  ", mode, case.__name__, flush=True)
         mutant = work / "noko-first-receipt"
         run("build-noko-first-receipt", ["odin", "build", "odin/cmd/noko", check_modes.tool(), ATTR,
                                          "-define:EVENTS_AGENTS_MUTANT=first_receipt", f"-out:{mutant}"])
         try:
-            p10_not_recorded(private(cases / "mutant"), str(mutant))
+            run_case(p10_not_recorded, private(cases / "mutant"), str(mutant))
         except ValueError as rejected:
             require("P10 resend" in str(rejected), "the mutant failed for another reason", rejected)
         else:
             require(False, "P10 did not reject first_receipt")
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         for future in [pool.submit(job) for job in (proofs_and_replay, units, processes)]:
             future.result()
     print("events agents check passed", evidence.relative_to(ROOT))
@@ -657,6 +692,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired, http.client.HTTPException) as error:
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired, http.client.HTTPException,
+            owned.RaceFailed) as error:
         print(f"{type(error).__name__}: {error}", file=sys.stderr)
         sys.exit(1)

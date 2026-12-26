@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""mutations.py WORK: each control edits a staged copy of the sources and must
-make its named check fail for the stated reason. The unedited copy must pass
-every one of those checks first. The checkout is never edited."""
+"""mutations.py WORK [LOGS]: each control edits a staged copy of the sources and must make
+its named check fail for the stated reason. The unedited copy must pass every one of
+those checks first. The checkout is never edited. The runner, its verdicts and the logs
+are those of tests/command_steps/mutations.py."""
 import importlib.util
 from pathlib import Path
 import shutil
 import sys
-from concurrent.futures import ThreadPoolExecutor
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -24,17 +24,6 @@ def stage(work, name):
     (copy / "scripts").mkdir()
     shutil.copy(ROOT / "scripts" / "check_modes.py", copy / "scripts" / "check_modes.py")
     return copy
-
-
-def unit(folder, package, test):
-    """One test of odin/<folder>, whose package name is <package>."""
-    def run(copy):
-        fixture = copy / ("fixture-" + package)
-        (fixture / ".raven").mkdir(parents=True, exist_ok=True)
-        return cm.sh(["odin", "test", str(copy / "odin" / folder), *cm.check_modes.plain(),
-                      "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_NAMES=%s.%s" % (package, test),
-                      "-out:" + str(fixture / "tests")], fixture)
-    return run
 
 
 def build(copy, kind):
@@ -62,13 +51,11 @@ def case(name, with_noko=False):
             return code, "BUILD FAILED " + text
         return cm.sh([sys.executable, "-B", "tests/state_steps/check.py", "case", name, str(driver),
                       str(copy / "scratch")], copy, env)
-    return run
+    return cm.judged_by_case(run, "state_steps", name)
 
 
-def model(copy):
-    # M12: the invariant run of the model itself must fail.
-    return cm.sh(["quint", "test", str(copy / "odin/runhost/state_step.qnt"), "--backend=rust",
-                  "--match", "write_crash_after_commit_run", "--seed=12345"], copy)
+# M12: the invariant run of the model itself must fail.
+model = cm.quint_run("odin/runhost/state_step.qnt", "write_crash_after_commit_run")
 
 
 STRIP_BLOCK = """	state_buf: [STATE_TOKENS]string
@@ -94,7 +81,7 @@ CONTROLS = [
          "case .Records: return true"),
         ("odin/stepgrant/admit.odin", "if given == need {return .Granted}",
          "if given - {.Records} == need - {.Records} {return .Granted}"),
-    ], case("grants"), "no --state leaves the run store"),
+    ], case("grants"), "no --state is refused"),
     ("M3 every name is allowed", [
         ("odin/statestep/types.odin",
          "		if entry.kind == kind && entry.name == name {return true}\n	}\n	return false\n",
@@ -108,12 +95,12 @@ CONTROLS = [
         ("odin/statestep/host/records_darwin.odin",
          "if w.effect != .Read && !status_definite(s) {return LOST}",
          "if w.effect != .Read && !status_definite(s) {return failed(.Storage)}"),
-    ], unit("statestep/host", "statestephost", "an_unclear_write_status_is_lost"), "an_unclear_write_status_is_lost"),
+    ], cm.unit_in("statestep/host", "statestephost", "an_unclear_write_status_is_lost"), "an_unclear_write_status_is_lost"),
     ("M6 a large write result is a failure", [
         ("odin/statestep/host/host_darwin.odin",
          "if w.effect != .Read {return statestep.render_omitted(out, r.op), .Done}",
          "if w.effect != .Read && len(end.text) == 0 {return statestep.render_omitted(out, r.op), .Done}"),
-    ], unit("statestep/host", "statestephost", "a_result_over_the_step_limit"), "a_result_over_the_step_limit"),
+    ], cm.unit_in("statestep/host", "statestephost", "a_result_over_the_step_limit"), "a_result_over_the_step_limit"),
     ("M7 the fingerprint omits the allowances", [
         ("odin/stepgrant/grant.odin", "for entry in g.allowances {payload += 5 + len(entry.name)}", ""),
         ("odin/stepgrant/grant.odin", "for entry in g.allowances {\n\t\t\t// One field",
@@ -136,7 +123,7 @@ CONTROLS = [
     ("M11 the state options are removed after the catalog options", [
         ("odin/runhost/parse.odin", STRIP_BLOCK, ""),
         ("odin/runhost/parse.odin", COMMANDS_BUF, STRIP_BLOCK + COMMANDS_BUF),
-    ], unit("runhost", "runhost", "state_options_fit_with_every_other_option"),
+    ], cm.unit("runhost", "state_options_fit_with_every_other_option"),
      "state_options_fit_with_every_other_option"),
     ("M12 the model repeats a plain write", [
         ("odin/runhost/state_step.qnt", "val doubtful = cur.phase == 2 and cur.cls == 2", "val doubtful = false"),
@@ -145,37 +132,7 @@ CONTROLS = [
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    work = Path(sys.argv[1]).resolve()
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
-
-    def control(item):
-        index, (name, edits, check, reason) = item
-        copy = stage(work, "m%d" % index)
-        code, out = check(copy)
-        if code != 0:
-            return "%s: the unedited copy fails\n%s" % (name, out[-1500:])
-        for path, old, new in edits:
-            source = copy / path
-            text = source.read_text()
-            if text.count(old) != 1:
-                return "%s: the edited text is found %d times in %s" % (name, text.count(old), path)
-            source.write_text(text.replace(old, new))
-        code, out = check(copy)
-        if code == 0 or "BUILD FAILED" in out or reason not in out:
-            return "%s: not caught for its reason (rc=%d)\n%s" % (name, code, out[-1500:])
-        print("caught " + name, flush=True)
-        shutil.rmtree(copy, ignore_errors=True)
-        return None
-
-    with ThreadPoolExecutor(3) as pool:
-        problems = [p for p in pool.map(control, enumerate(CONTROLS, 1)) if p]
-    for p in problems:
-        print("FAIL " + p)
-    print("state_steps mutations: %d controls, %d failures" % (len(CONTROLS), len(problems)))
-    sys.exit(1 if problems else 0)
+    cm.run_suite("state_steps", __doc__, CONTROLS, stage, sys.argv)
 
 
 if __name__ == "__main__":

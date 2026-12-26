@@ -59,6 +59,33 @@ wiping :: proc(
 // Read one live row under the writer lock and pass its names to visit. Every
 // error leaves visit uncalled. A removed or unknown identity is Not_Found.
 project :: proc(target: Target, identity: string, visit: Project_Proc, user: rawptr, allocator := context.allocator) -> Error {
+	return project_root(target, identity, nil, visit, user, allocator)
+}
+
+// project over the store a caller pinned earlier. A root that is not that
+// directory is Unsafe before the lock is taken or the image is read.
+project_pinned :: proc(
+	target: Target,
+	identity: string,
+	pin: Root_Pin,
+	visit: Project_Proc,
+	user: rawptr,
+	allocator := context.allocator,
+) -> Error {
+	// lifetime: expected is this frame's copy and project_root does not keep it.
+	expected := pin
+	return project_root(target, identity, &expected, visit, user, allocator)
+}
+
+@(private = "file")
+project_root :: proc(
+	target: Target,
+	identity: string,
+	pin: ^Root_Pin,
+	visit: Project_Proc,
+	user: rawptr,
+	allocator: mem.Allocator,
+) -> Error {
 	if visit == nil || !path_ok(target.root) || !public_id(target.profile) || !public_id(identity) {
 		return .Invalid_Input
 	}
@@ -67,6 +94,10 @@ project :: proc(target: Target, identity: string, visit: Project_Proc, user: raw
 	dir, device, why := open_root(target.root)
 	if why != .None {return why}
 	defer _ = close_fd(dir)
+	if pin != nil {
+		meta, ok := fd_meta(dir)
+		if !ok || meta.device != pin.device || meta.inode != pin.inode {return .Unsafe}
+	}
 	// Closing the descriptor releases the lock.
 	if held := lock_writer(dir); held != .None {return held}
 	image, read_why := read_image(dir, device, scrub)

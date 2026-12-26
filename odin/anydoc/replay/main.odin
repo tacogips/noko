@@ -95,8 +95,9 @@ kind_of :: proc(name: string) -> (ad.Event_Kind, bool) {
 	return .Poll, false
 }
 
+// model.qnt records an init without cancellation.
 apply_init :: proc(s: ^Replay_State, a: Action) -> bool {
-	if a.kind != "Init" {return false}
+	if a.kind != "Init" || a.cancel {return false}
 	policy, ok := policy_of(a.policy)
 	if !ok {return false}
 	s^ = {}
@@ -112,6 +113,9 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 	if !s.started {return false}
 	kind, ok := kind_of(a.kind)
 	if !ok {return false}
+	// Every input repeats the policy and total of the batch that init started.
+	policy, known := policy_of(a.policy)
+	if !known || policy != s.st.policy || a.total != u64(s.st.total) {return false}
 	s.prev = s.st
 	s.st, s.eff = ad.advance(s.st, ad.Event{kind = kind, cancel = a.cancel})
 	steps += 1

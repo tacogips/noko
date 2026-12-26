@@ -21,7 +21,7 @@ owns a running drone.
 | --- | --- |
 | An answer that asks for a drone is refused with `research drone execution is unavailable` | `odin/researchcli/agent_darwin.odin:64` |
 | `ask` runs exactly one agent turn and always prints `"drone_refs":[]` | `odin/researchcli/run_darwin.odin`, `ask` |
-| The stored format already has the `DroneRef` role: `drone` and `text` must both be UUIDs. No code writes one | `odin/research/store/store_darwin.odin`, `read_turns`, `commit_ask` |
+| The stored format already has the `DroneRef` role: `drone` and `text` must both hold the same UUID. No code writes one | `odin/research/store/store_darwin.odin`, `read_turns`, `commit_ask` |
 | `admit_append` admits a batch of 1 or 2 turns only; the Lean proof and the Quint model cover the same widths | `odin/research/decide.odin`, `odin/research/proofs/Research.lean`, `odin/research/research.qnt` |
 | `mesh serve` stores an accepted task as `pending` and never changes it again | `odin/meshserve/store_darwin.odin`, `admit_task` |
 | `POST /sub/launch` answers 503, because `process_main` never sets `Options.launcher` | `odin/meshserve/serve_darwin.odin`, `respond`; `odin/meshcli/run_darwin.odin`, `process_main` |
@@ -204,7 +204,9 @@ Answer the research question from the supplied snippets and drone_outputs only. 
 3. `new_id`, `start`. Print `Drone: ID` on stderr, in every output format.
 4. Every 100 ms: `tick(host, slot, interrupted)` until it reports the end.
 5. If `interrupted`: `cancelled`. If the state is not `Completed`:
-   `research drone failed: STATE` plus `: REASON` when there is one.
+   `research drone failed: STATE` plus `: REASON` when there is one. A completed
+   drone whose outcome the host could not store gives
+   `research drone failed: its outcome could not be stored`; its answer is not used.
 6. `drone_output(answer)`. Refused text (a NUL byte, for example):
    `research drone failed: invalid_output`. Then append to the trail.
 
@@ -215,8 +217,7 @@ gives `research drone execution is unavailable`. No other research command
 reads it.
 
 Problem texts may be temporary strings. They stay valid because nothing on this
-path calls `free_all`: `ask` keeps temporary data (`Run.request.input`) for the
-whole command. Section 7 says how the loop stays bounded.
+path calls `free_all`: `ask` keeps temporary data for the whole command. Section 7 says how the loop stays bounded.
 
 `ask` passes the trail to `commit_ask` and writes
 `"drone_refs":["ID",…]` in the order the drones ran. `trail_release` runs on
@@ -278,6 +279,12 @@ the reply is 500 `sub task output is unavailable`, never an empty answer.
 
 Column `sub_tasks.status` holds the phase: `pending`, `running`, `cancelling`,
 `terminal`. These are Rust's phases with `pending` for `queued`.
+
+The partial index `sub_tasks_live` on `(status, created_at)` holds the rows that
+are not `terminal`, unknown states included. The admission count, the idle count,
+the claim and reconciliation read it, so ended history is not visited.
+`prepare_sub_tasks` adds it to a store made without it and refuses another object
+of that name. A reset drops the owned index before it renames `sub_tasks`.
 
 ```odin
 // odin/meshserve/run.odin, pure and portable
@@ -589,11 +596,20 @@ at `limit - 4` (admitted) and `limit - 3` (refused). `decide_round` and
 
 **Quint**, new `tests/research_mesh/meshrun.qnt`, module `meshrun`: one task, its
 drone row and a server that can be killed between any two steps. State: `inp`
-(op, event), `phase`, `drone` (`absent`, `live`, `settled`), `up`, `launches`,
-`results`, `ended` (first terminal cause) and `lastRefused`. Actions: `admit`,
-`claim`, `insertDrone`, `launch`, `finishDrone`, `cancelTask`, `reconcile`,
-`kill` (a live drone whose server is gone is later observed as settled) and
-`restart`. `insertDrone` and `launch` are separate steps. Invariant `safe`:
+(op, event), `phase`, `drone` (`absent`, `live`, `settled`), `mine`, `up`,
+`stopping`, `launches`, `results`, `ended` (first terminal cause) and
+`lastRefused`. Actions: `admit`, `claim`, `handOff`, `launch`, `finishDrone`,
+`cancelTask`, `reconcile`, `signalStop`, `held`, `releaseClaim`, `kill` (a live
+drone whose server is gone is later observed as settled) and `restart`.
+
+A server that saw a stop signal claims and hands over nothing. It looks at the
+signal before each claim, before a launch and again after the topic check,
+immediately before the task is given to the runner. That is the handoff: the
+runner writes the drone row first, and what was handed off completes even when a
+signal arrives later. A claim that the signal overtook before the handoff goes
+back to `pending`; a task with a drone row never does.
+
+Invariant `safe`:
 
 * `launches <= 1`, and `launches == 1` implies the drone row was written;
 * `results <= 1`, and `results == 1` implies `phase == "terminal"`;
@@ -601,10 +617,14 @@ drone row and a server that can be killed between any two steps. State: `inp`
 * a task that was launched never returns to `pending`.
 
 Witnesses: `completedTest`, `killedBeforeRowTest`, `killedWhileLiveTest`,
-`killedAfterSettleTest`, `cancelPendingTest`, `cancelRunningTest`. The replay in
-`tests/research_mesh/replay` makes every phase change with
-`meshserve.run_step` and compares it with the model, in the form of
-`tests/delegate_agents/replay`.
+`killedAfterSettleTest`, `cancelPendingTest`, `cancelRunningTest`, `stoppedTest`
+and `stoppedAfterHandoffTest`. `stoppedKeepsHandoffTest` and
+`stoppedBeforeHandoffTest` expect their last action to be disabled. The replay
+in `tests/research_mesh/replay` makes every phase change with
+`meshserve.run_step`, asks `meshserve.may_start` at each claim and handoff, and
+compares the phase and the stop signal with the model.
+`tests/research_mesh/reject_stopping.py` is its negative control: a trace with
+a stale stop signal must be rejected on `stopping`.
 
 ## 11. Acceptance tests
 

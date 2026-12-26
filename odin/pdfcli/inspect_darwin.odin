@@ -4,15 +4,11 @@ package pdfcli
 import "../pdfinspect"
 
 // The real host of the inspection verbs. The native library is asked only
-// after strict preflight and descriptor 2 is silenced around the call.
+// after strict preflight and descriptor 2 is silenced around the call. Its
+// answer counts only when descriptor 2 was restored.
 @(private)
 host_agree :: proc(ctx: rawptr, bytes: []u8, pages: int) -> bool {
-	q, ok := quiet_begin()
-	defer quiet_end(q)
-	if !ok {
-		return false
-	}
-	return pdfinspect.native_agrees(bytes, pages)
+	return agree_guarded(real_quiet_calls(), real_native_calls(), bytes, pages)
 }
 
 real_inspect_host :: proc() -> Inspect_Host {

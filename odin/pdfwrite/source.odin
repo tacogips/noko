@@ -20,6 +20,15 @@ Role :: enum u8 {
 	Tree,
 }
 
+// What a destination key held by an object led to. Only where the name points
+// is kept, never whether a part's pages include it.
+@(private)
+Named_State :: enum u8 {
+	Unsought,
+	Miss,
+	Found,
+}
+
 @(private)
 Obj :: struct {
 	kind:    Obj_Kind,
@@ -35,7 +44,9 @@ Obj :: struct {
 	root:    u32, // node of the value
 	at:      u64,
 	pay_off: int, // stream: payload start; member: value start in the decoded stream
-	pay_len: int,
+	pay_len: int, // stream: payload length; member: length of its span
+	named:      Named_State,
+	named_next: u32, // Found: node of the named destination
 }
 
 // The inheritable page attributes in the order of `Page.inherit`.
@@ -183,7 +194,9 @@ load_offset :: proc(s: ^Source, num: u32, depth: int) -> Failure {
 	return nil
 }
 
-// Decodes an object stream once and records where each of its members starts.
+// Decodes an object stream once and records the span of each of its members:
+// from its offset to the next one, whether or not that neighbour is still in
+// use. Offsets must increase.
 @(private)
 open_object_stream :: proc(s: ^Source, stm: u32, depth: int) -> Failure {
 	if int(stm) >= len(s.objs) || s.objs[stm].kind != .Offset {
@@ -237,21 +250,33 @@ open_object_stream :: proc(s: ^Source, stm: u32, depth: int) -> Failure {
 	}
 	header := plain[:first]
 	pos := 0
+	body := len(plain) - int(first)
+	previous := -1
+	open := -1 // the live member whose span the next offset ends
 	for i in 0 ..< int(count) {
 		skip_space(header, &pos)
 		num, good_num := read_uint(header, &pos)
 		skip_space(header, &pos)
 		off, good_off := read_uint(header, &pos)
-		if !good_num || !good_off || off > u64(len(plain)) - u64(first) {
+		if !good_num || !good_off || off >= u64(body) || int(off) <= previous {
 			return damaged("object-stream")
+		}
+		previous = int(off)
+		if open >= 0 {
+			s.objs[open].pay_len = int(first) + int(off) - s.objs[open].pay_off
+			open = -1
 		}
 		if num < u64(len(s.objs)) {
 			m := &s.objs[num]
 			if m.kind == .Member && m.at == u64(stm) && m.index == u32(i) {
 				m.pay_off = int(first) + int(off)
 				m.located = true
+				open = int(num)
 			}
 		}
+	}
+	if open >= 0 {
+		s.objs[open].pay_len = len(plain) - s.objs[open].pay_off
 	}
 	if !push(&s.streams, plain) {
 		return no_memory()
@@ -272,9 +297,14 @@ load_member :: proc(s: ^Source, num: u32, depth: int) -> Failure {
 	if !o.located {
 		return damaged("object-stream")
 	}
-	buf := s.streams[s.objs[stm].decoded - 1]
-	pos := o.pay_off
-	root := parse_value(&s.pool, buf, &pos, 0) or_return
+	// Nothing of the next member can be read.
+	span := s.streams[s.objs[stm].decoded - 1][o.pay_off:o.pay_off + o.pay_len]
+	pos := 0
+	root := parse_value(&s.pool, span, &pos, 0) or_return
+	skip_space(span, &pos)
+	if pos != len(span) {
+		return damaged("object-stream")
+	}
 	s.objs[num].root = root
 	return nil
 }
@@ -297,22 +327,31 @@ ref_target :: proc "contextless" (s: ^Source, n: u32) -> (num: u32, ok: bool) {
 	return 0, false
 }
 
-// The value behind a node: references are followed, at most 32 deep.
+// The value behind a node: references are followed, at most 32 deep. owner is
+// the object the last one names, the one that holds v; owned is false for a
+// direct node or an invalid reference.
 @(private)
-resolve :: proc(s: ^Source, n: u32) -> (v: u32, f: Failure) {
+resolve_owned :: proc(s: ^Source, n: u32) -> (v: u32, owner: u32, owned: bool, f: Failure) {
 	cur := n
 	for _ in 0 ..< 32 {
 		if s.pool.nodes[cur].kind != .Ref {
-			return cur, nil
+			return cur, owner, owned, nil
 		}
 		num, good := ref_target(s, cur)
 		if !good {
-			return NULL_NODE, nil
+			return NULL_NODE, 0, false, nil
 		}
 		load(s, num, 0) or_return
+		owner, owned = num, true
 		cur = s.objs[num].root
 	}
-	return NULL_NODE, nil
+	return NULL_NODE, 0, false, nil
+}
+
+@(private)
+resolve :: proc(s: ^Source, n: u32) -> (v: u32, f: Failure) {
+	v, _, _ = resolve_owned(s, n) or_return
+	return
 }
 
 // The resolved value of a dictionary entry.

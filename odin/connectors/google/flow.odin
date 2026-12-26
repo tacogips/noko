@@ -326,13 +326,17 @@ token_parse :: proc(status: int, body: []u8, sign_in: bool, out: ^Tokens) -> Tok
 Seen :: struct {
 	state:      auth.State,
 	generation: u64,
+	login:      auth.Login,
 	scopes:     string,
 }
 
-// True when storing now replaces nothing that the sign-in did not see: the same
-// generation, or the same scopes of a record that a refresh rewrote.
+// True when storing now replaces nothing that the sign-in did not see: still no
+// record, the unchanged record of a known login, or that login with the same
+// scopes that a refresh or a rejection rewrote. Equal scopes or a generation that
+// a logout reset do not show that, and a record without a login is never known.
 may_replace :: proc(seen, now: Seen) -> bool {
-	if seen.generation == now.generation {return true}
+	if !auth.same_sign_in({seen.state, seen.generation, seen.login}, {now.state, now.generation, now.login}) {return false}
+	if seen.state == now.state && seen.generation == now.generation {return true}
 	held :: proc(s: auth.State) -> bool {return s == .Active || s == .Rejected}
 	return held(seen.state) && held(now.state) && seen.scopes == now.scopes
 }

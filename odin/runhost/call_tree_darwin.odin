@@ -11,7 +11,6 @@ import "core:strings"
 import "core:sys/posix"
 import fpl "../flowplan"
 import fr "../flowrun"
-import ph "../planhost"
 import sg "../stepgrant"
 import wc "../workflowcall"
 
@@ -48,6 +47,8 @@ Call_Tree :: struct {
 	// them, on worker threads. calls_release does not free them.
 	endpoint: string,
 	targets:  [][32]u8,
+	// Test seam of the report's listing; nil is call_entries.
+	entries:  proc(calls_fd: i32, ctx: rawptr, visit: proc(ctx: rawptr, leaf: string)) -> bool,
 }
 
 @(private)
@@ -540,6 +541,10 @@ call_probe_open :: proc(s: ^Session, ad: Admitted) -> (probe: ^Session, ok: bool
 		return nil, false
 	}
 	p.a, p.platform, p.req, p.rule = s.a, s.platform, s.req, s.rule
+	// The root's signals, which it armed, stop the probes of its callees too.
+	// The probe session arms and disarms nothing.
+	p.stops_probes = s.stops_probes
+	p.probes = s.probes // lifetime: the root's, which outlives this session
 	p.admitted = ad
 	p.plan = admitted_plan(&p.admitted)
 	apply_access_rule(p.plan, p.rule)
@@ -636,8 +641,8 @@ calls_release :: proc(s: ^Session) {
 // carry a name or a value.
 @(private)
 admit_bound :: proc(source: []u8, bindings: []fpl.Binding, a: mem.Allocator) -> (ad: Admitted, code: string) {
-	caps := ph.run_caps(true, true, true)
-	handle, d := ph.open(source, bindings, caps, a)
+	caps := source_run_caps(true, true, true)
+	handle, d := source_open(source, bindings, caps, a)
 	#partial switch d.code {
 	case .None:
 	case .Unknown_Binding: return {}, "input_unknown"

@@ -124,6 +124,15 @@ settings explicitly. Never consult ambient profiles, credentials or env files.
   crash between stores, uncertain commit or lost confirmation, block reuse
   until explicit owner reconciliation against the exact journal. Never
   retry automatically, infer idle or promise atomicity across stores.
+* Stored history is bounded per key. Every command write drops the settled rows
+  of removed births and all but the newest 100 settled rows of the current one,
+  in the same publication. Reservations are never dropped. A dropped session id
+  is never reused and reads as absent, so a cancellation of it is `NotFound`.
+  The 4,096-row limit therefore counts reservations and listed runs only.
+* A listing does not show a starting or running reservation whose journal
+  certainly does not exist yet. A cancellation is accepted only with a journal,
+  so a cancelling row without one fails the listing as `Corrupt`. Every other
+  listed row must be confirmed by its saved run.
 
 ## Acceptance before merge
 

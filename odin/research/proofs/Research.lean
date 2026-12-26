@@ -4,6 +4,8 @@ recovery. These theorems do not claim IO durability. -/
 namespace NokoResearch
 
 def limit : Int := 9223372036854775807
+/-- `TRANSCRIPT_MAX`, the knowledge Markdown limit. -/
+def byteLimit : Nat := 16777216
 
 structure Facts where
   owner : Nat
@@ -14,17 +16,31 @@ structure Facts where
   conflict : Bool
   revision : Nat
   last : Int
+  bytes : Nat
 
 structure Request where
   owner : Nat
   topic : Nat
   revision : Nat
   width : Int
+  added : Nat
+
+/-- `transcript_fits`: compared without a sum, which could wrap. -/
+def Fits (current added : Nat) : Prop := added ≤ byteLimit ∧ current ≤ byteLimit - added
+
+instance (current added : Nat) : Decidable (Fits current added) := by
+  unfold Fits
+  infer_instance
+
+/-- The checked comparison is exactly the bound on the unwrapped sum. -/
+theorem fits_iff_sum (current added : Nat) : Fits current added ↔ current + added ≤ byteLimit := by
+  unfold Fits
+  omega
 
 /-- The exact conditions the production comparison requires. -/
 def Admissible (f : Facts) (r : Request) : Prop :=
   f.owner = r.owner ∧ f.topic = r.topic ∧ f.isOpen = true ∧ f.failed = false ∧
-  f.archived = false ∧ f.conflict = false ∧ f.revision = r.revision ∧ f.last ≤ limit - r.width
+  f.archived = false ∧ f.conflict = false ∧ f.revision = r.revision ∧ f.last ≤ limit - r.width ∧ Fits f.bytes r.added
 
 instance (f : Facts) (r : Request) : Decidable (Admissible f r) := by
   unfold Admissible
@@ -54,7 +70,7 @@ theorem successors_ordered_in_range (f : Facts) (r : Request) (h : Admissible f 
     (hw : r.width = 1 ∨ r.width = 2 ∨ r.width = 3 ∨ r.width = 4) :
     (successors f.last r.width).Pairwise (· < ·) ∧
     ∀ s ∈ successors f.last r.width, f.last < s ∧ s ≤ limit := by
-  have hb : f.last ≤ limit - r.width := h.2.2.2.2.2.2.2
+  have hb : f.last ≤ limit - r.width := h.2.2.2.2.2.2.2.1
   unfold successors
   rcases hw with one | two | three | four
   · rw [one] at hb ⊢
@@ -69,6 +85,16 @@ theorem successors_ordered_in_range (f : Facts) (r : Request) (h : Admissible f 
   · rw [four] at hb ⊢
     simp
     omega
+
+theorem admitted_transcript_within_bound (f : Facts) (r : Request) (h : Admissible f r) :
+    f.bytes + r.added ≤ byteLimit :=
+  (fits_iff_sum f.bytes r.added).mp h.2.2.2.2.2.2.2.2
+
+/-- A match of at least eleven bytes becomes the ten byte marker, so a bounded
+raw transcript stays bounded when it is redacted. -/
+theorem redaction_never_grows (before matched after : Nat) (h : 11 ≤ matched) :
+    before + 10 + after ≤ before + matched + after := by
+  omega
 
 inductive Recovery where
   | apply
@@ -107,14 +133,17 @@ theorem adopt_only_the_as_created_card (v current edit revision : Nat) (present 
       cases present <;> cases content <;> by_cases h4 : edit = v + 1 ∧ revision = 0 <;>
         simp [h1, h2, h3, h4]
 
-private def base : Facts := ⟨7, 1, true, false, false, false, 3, 0⟩
+private def base : Facts := ⟨7, 1, true, false, false, false, 3, 0, 0⟩
 
-#guard decide (Admissible base ⟨7, 1, 3, 2⟩)
-#guard decide (Admissible { base with last := limit - 4 } ⟨7, 1, 3, 4⟩)
-#guard !decide (Admissible { base with last := limit - 3 } ⟨7, 1, 3, 4⟩)
-#guard decide (Admissible { base with last := limit - 2 } ⟨7, 1, 3, 2⟩)
-#guard !decide (Admissible { base with last := limit - 1 } ⟨7, 1, 3, 2⟩)
-#guard !decide (Admissible base ⟨8, 1, 3, 2⟩)
+#guard decide (Admissible base ⟨7, 1, 3, 2, 0⟩)
+#guard decide (Admissible { base with last := limit - 4 } ⟨7, 1, 3, 4, 0⟩)
+#guard !decide (Admissible { base with last := limit - 3 } ⟨7, 1, 3, 4, 0⟩)
+#guard decide (Admissible { base with last := limit - 2 } ⟨7, 1, 3, 2, 0⟩)
+#guard !decide (Admissible { base with last := limit - 1 } ⟨7, 1, 3, 2, 0⟩)
+#guard !decide (Admissible base ⟨8, 1, 3, 2, 0⟩)
+#guard decide (Admissible { base with bytes := byteLimit - 10 } ⟨7, 1, 3, 2, 10⟩)
+#guard !decide (Admissible { base with bytes := byteLimit - 10 } ⟨7, 1, 3, 2, 11⟩)
+#guard !decide (Admissible base ⟨7, 1, 3, 2, byteLimit + 1⟩)
 #guard decide (recover 9 9 0 0 false false = .apply)
 #guard decide (recover 9 12 10 0 true true = .adopt)
 #guard decide (recover 9 12 11 0 true true = .indeterminate)

@@ -2,13 +2,24 @@ package runstore
 
 import rs "../runstate"
 
+// What the validating scan of the same pinned image established, for the one
+// append that made it. `expected` of stage_append comes from that scan too.
+@(private)
+Scanned :: struct {
+ header: rs.Header,
+ pin:    Window_Pin,
+}
+
 // Copy a previously pinned image into an empty candidate, omitting its seal.
 // The copy pass re-verifies the header and every frame envelope inline, so
-// staging reads the source prefix exactly once. The caller must validate
-// runstate semantics and both bindings, then prepare (sync and revalidate)
-// and publish the candidate. This helper confers no commit authority.
+// staging reads the source prefix exactly once. With `scanned`, the records are
+// not decoded a second time: every frame byte is still checked against the
+// chain, and a chain that ends at the scanned digest holds the records the scan
+// decoded. The caller must validate runstate semantics and both bindings, then
+// prepare (sync and revalidate) and publish the candidate. This helper confers
+// no commit authority.
 @(private)
-stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary, record: rs.Record, transfer: Transfer, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (Summary, Reason) {
+stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary, record: rs.Record, transfer: Transfer, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, scanned: Maybe(Scanned) = nil) -> (Summary, Reason) {
  if source < 0 || candidate < 0 || source == candidate || transfer == nil {return {}, .Invalid}
  if expected.revision == 0 {return {}, .Invalid}
  want_size, size_valid := image_size(expected.revision)
@@ -21,10 +32,12 @@ stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary
  if _, r := transfer_all_checked(source, hbytes[:], 0, false, transfer); r != .None {return {}, r}
  header, contract, mode, decoded := decode_header_row(hbytes[:])
  if !decoded || header.identity != expected.identity || contract != expected.contract || mode != expected.mode {return {}, .Corrupt}
+ prior, trusted := scanned.?
+ if trusted && header != prior.header {return {}, .Corrupt}
  if record.identity != expected.identity || record.expected != expected.revision || record.revision != expected.revision+1 {return {}, .Invalid}
  // A window record is judged against the pin of its prefix after the copy.
  if mode == .Normal && !canonical_record_slots(record, header, record.revision, {}, contract) {return {}, .Invalid}
- pin := window_pin_start(mode)
+ pin := prior.pin if trusted else window_pin_start(mode)
  body := write_record_body(record)
  frame: [FRAME_BYTES]u8
  digest: Digest
@@ -40,18 +53,17 @@ stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary
  if _, good := transfer_all(candidate, hbytes[:], 0, true, transfer); !good {return {}, .IO}
  running: Digest
  copy(running[:], hbytes[112:])
+ frames := Copy_Frames{source = source, candidate = candidate, last = expected.revision, header = header, contract = contract, mode = mode, transfer = transfer}
  terminal_seen := false
- frame_buf: [FRAME_BYTES]u8
- for rev in u64(2)..=expected.revision {
-  if cancel != nil && cancel(cancel_ctx) {return {}, .Cancelled}
-  offset := u64(HEADER_BYTES)+(rev-2)*FRAME_BYTES
-  if _, r := transfer_all_checked(source, frame_buf[:], offset, false, transfer); r != .None {return {}, r}
-  next, prior_record, good := scan_frame(frame_buf[:], running, header, rev, contract, mode, &pin)
-  if !good || terminal_seen {return {}, .Corrupt}
-  if prior_record.terminal.cause != .None {terminal_seen = true}
-  if _, written := transfer_all(candidate, frame_buf[:], offset, true, transfer); !written {return {}, .IO}
-  running = next
+ // A scanned prefix that nothing samples between frames is read in the wide
+ // block, as a recheck is. Only the block that is used takes stack.
+ reason: Reason
+ if trusted && cancel == nil {
+  running, terminal_seen, reason = copy_frames(RECHECK_BLOCK, &frames, running, trusted, &pin, nil, nil)
+ } else {
+  running, terminal_seen, reason = copy_frames(FRAME_BLOCK, &frames, running, trusted, &pin, cancel, cancel_ctx)
  }
+ if reason != .None {return {}, reason}
  if running != expected.digest {return {}, .Corrupt}
  if terminal_seen {return {}, .Frozen}
  if mode == .Window && !window_record_canonical(record, header, record.revision, pin) {return {}, .Invalid}
@@ -63,3 +75,54 @@ stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary
 
 @(private)
 selected_terminal :: proc "contextless" (s: Summary) -> bool {return s.terminal.cause != .None}
+
+// What the copy of one prefix reads, writes and judges.
+@(private = "file")
+Copy_Frames :: struct {
+ source, candidate: i32,
+ last:              u64, // revision of the last frame of the prefix
+ header:            rs.Header,
+ contract:          Contract,
+ mode:              Image_Mode,
+ transfer:          Transfer,
+}
+
+// The frames of revisions 2 to c.last, read FRAMES at a time and written
+// FRAME_BLOCK at a time, so a failed copy leaves the same candidate bytes for
+// either read size. `digest` is the header's; the last frame's comes back with
+// whether a decoded record ended the run. A carried scan (`trusted`) decodes
+// nothing.
+@(private = "file")
+copy_frames :: proc($FRAMES: int, c: ^Copy_Frames, digest: Digest, trusted: bool, pin: ^Window_Pin, cancel: Cancel_Check, cancel_ctx: rawptr) -> (Digest, bool, Reason) {
+ #assert(FRAMES % FRAME_BLOCK == 0)
+ running := digest
+ terminal_seen := false
+ block: Frame_Block(FRAMES)
+ for rev in u64(2)..=c.last {
+  if cancel != nil && cancel(cancel_ctx) {return {}, false, .Cancelled}
+  frame_read, r := block_frame(&block, c.source, rev, c.last, c.transfer)
+  if r != .None {return {}, false, r}
+  if trusted {
+   // `running` is the stored digest of the frame before, verified just now,
+   // so both parts of the chain reach the hash in one update.
+   next, good := verify_mode_frame(frame_read, running, c.contract, c.mode, block_chain(&block, rev, running))
+   if !good {return {}, false, .Corrupt}
+   running = next
+  } else {
+   next, prior_record, good := scan_frame(frame_read, running, c.header, rev, c.contract, c.mode, pin)
+   if !good || terminal_seen {return {}, false, .Corrupt}
+   if prior_record.terminal.cause != .None {terminal_seen = true}
+   running = next
+  }
+  // A run of frames is written once every frame of it was checked: up to a
+  // FRAME_BLOCK boundary of the held block, or to the last frame it holds.
+  at := rev-block.first
+  if (at+1) % FRAME_BLOCK == 0 || at == block.whole-1 {
+   from := at - at % FRAME_BLOCK
+   offset := u64(HEADER_BYTES)+(block.first-2+from)*FRAME_BYTES
+   held := block.bytes[size_of(Digest):]
+   if _, written := transfer_all(c.candidate, held[from*FRAME_BYTES:(at+1)*FRAME_BYTES], offset, true, c.transfer); !written {return {}, false, .IO}
+  }
+ }
+ return running, terminal_seen, .None
+}

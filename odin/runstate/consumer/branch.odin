@@ -1,6 +1,6 @@
 package main
 
-import fr "../../flowrun"
+import fc "../../flowcore"
 import rs ".."
 
 // Separate steps deliberately reuse the same agent node. Expected ticket
@@ -14,7 +14,7 @@ PREFIX :: `{"format":"noko-local-v1","id":"chooser","entryStepId":"start",
 EQUAL :: `{"fromStepId":"choose","target":{"kind":"local","toStepId":"accept","equals":"green"}}`
 FALLBACK :: `{"fromStepId":"choose","target":{"kind":"local","toStepId":"reject","otherwise":true}}`
 
-reject_wrong_keys :: proc(s, scratch: ^rs.Workspace, plan: ^fr.Plan, key: rs.Key) {
+reject_wrong_keys :: proc(s, scratch: ^rs.Workspace, plan: ^fc.Plan, key: rs.Key) {
 	rev := rs.head_revision(s)
 	for i in 0..<9 {
 		bad := key
@@ -38,15 +38,15 @@ reject_wrong_keys :: proc(s, scratch: ^rs.Workspace, plan: ^fr.Plan, key: rs.Key
 	}
 }
 
-branch_case :: proc(plan: ^fr.Plan, spaces: []rs.Workspace, answer: string, invalid: bool) {
+branch_case :: proc(plan: ^fc.Plan, spaces: []rs.Workspace, answer: string, invalid: bool) {
 	s, scratch := &spaces[0], &spaces[1]
 	h := rs.Header{identity={run_id=5, definition={0=1}, policy={0=2}}, limit=3, deadline_ms=30}
 	assert(rs.create(s, plan, h))
-	direct, ok := fr.sched_init(plan, 5, 3)
+	direct, ok := fc.sched_init(plan, 5, 3)
 	assert(ok)
 	chosen := u32(2) if answer == "green" else u32(3)
 	for step in ([3]u32{0, 1, chosen}) {
-		ticket, issued := fr.sched_issue(&direct)
+		ticket, issued := fc.sched_issue(&direct)
 		assert(issued && ticket.step == step)
 		issue := rs.prepare(s, plan, h.identity, rs.head_revision(s), {}, {event={op=.Reserve}}, scratch)
 		assert(issue.status == .Prepared && issue.record.issued_count == 1)
@@ -69,13 +69,13 @@ branch_case :: proc(plan: ^fr.Plan, spaces: []rs.Workspace, answer: string, inva
 		assert(finish.status == .Prepared)
 		s, scratch = scratch, s
 		if step == 1 && invalid {
-			assert(fr.sched_settle_fail(&direct, ticket, .Failed))
+			assert(fc.sched_settle_fail(&direct, ticket, .Failed))
 			assert(finish.record.event.outcome == .Failed)
 			end, text, terminal := rs.terminal_result(s)
 			assert(terminal && end.cause == .Failed && end.used == 2 && text == "")
 			return
 		}
-		assert(fr.sched_settle_success(&direct, ticket, fr.plan_route(plan, step, bytes)))
+		assert(fc.sched_settle_success(&direct, ticket, fc.plan_route(plan, step, bytes)))
 	}
 	end, text, terminal := rs.terminal_result(s)
 	assert(terminal && end.cause == .Succeeded && end.used == 3)
@@ -93,9 +93,9 @@ branch_matrix :: proc() {
 	large: [4097]u8
 	for &b in large {b = 'x'}
 	for json in ([2]string{PREFIX + EQUAL + "," + FALLBACK + "]}", PREFIX + FALLBACK + "," + EQUAL + "]}"}) {
-		plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+		plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
 		assert(code == .None)
-		defer fr.plan_release(&plan)
+		defer fc.plan_release(&plan)
 		branch_case(plan, spaces, "green", false)
 		branch_case(plan, spaces, "Green", false)
 		for bad in ([5]string{"", " \t\n", "a\x00b", "\xff", string(large[:])}) {

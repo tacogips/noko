@@ -27,10 +27,7 @@ create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: B
  if owner != nil {active = owner.workspace}
  // A rejected create must not expose stale provisional output. Preserve the
  // live head if a caller mistakenly supplies it as the output buffer.
- defer if result.status.reason != .None && out != nil && out != active {
-  mem.zero_explicit(out, size_of(rs.Workspace))
-  stamp = {}
- }
+ defer if result.status.reason != .None && out != nil && out != active {mem.zero_explicit(out, size_of(rs.Workspace))}
  if reason := validate_owner_binding(owner, token); reason != .None {result.status.reason = reason; return}
  if out != nil && out == active {result.status.reason = .Invalid; return}
  invalidate_cursor(owner)

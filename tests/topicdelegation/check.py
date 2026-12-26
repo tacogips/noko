@@ -10,11 +10,16 @@ and reads, that no byte of either store changed.
 import json
 import os
 from pathlib import Path
-import select
 import subprocess
 import sys
 import tempfile
 import time
+
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import owned  # noqa: E402
+
+# The deadlines of a held commit: until it reports its locks, and until its exit.
+HOLD_SECONDS = 60.0
 
 NOKO, FORGE, CUTS = (str(Path(a).resolve()) for a in sys.argv[1:4])
 TOPIC = "topic:alpha"
@@ -537,6 +542,20 @@ def settings_fences():
     require(w.edit("specialist", "run", WORKER, w.status(), 1, payload="report ready")["reason"] == "stale_policy", "owner")
 
 
+def held_commit(argv, compete):
+    """Starts a command that holds both locks, runs compete while it does, then
+    releases it. It is collected on every path. Returns what it left."""
+    held = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    with owned.exchanging(held):
+        line = owned.read_line(held.stderr, HOLD_SECONDS)
+        require(line == b"holding\n", f"the commit never took the locks: {line[:200]!r}")
+        compete()
+        # stdin stayed open until here, so the locks were held all along.
+        held.stdin.write(b"x")
+        held.stdin.flush()
+        return owned.settle(held, HOLD_SECONDS)
+
+
 def settings_lock_orders():
     """Both orders of a settings edit against a guarded commit."""
     w = World("settings-order")
@@ -545,19 +564,13 @@ def settings_lock_orders():
     change = ["topic", "set-policy", "--store", w.topics, "--bot", BOT, "--topic", TOPIC, "--local-only",
               "--profile", "local", "--target", "local", "--operation", "noko.topic.set-policy", "--write",
               "--expected", 1]
-    held = subprocess.Popen([CUTS, str(w.board), str(w.topics), *signed, "hold", "0"], stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
-        ready, _, _ = select.select([held.stderr], [], [], 60)
-        require(ready and held.stderr.readline() == b"holding\n", "the commit never took the locks")
+    def compete():
         topics = tree(w.topics)
         require(b"locked" in run(change, 1).stderr and tree(w.topics) == topics, "edit was not Busy")
-        out, err = held.communicate(b"x", timeout=60)
-    finally:
-        if held.poll() is None:
-            held.kill()
-            held.wait()
-    require(held.returncode == 0 and b"reason=None" in out and b"calls=1" in out, (out, err))
+
+    ended = held_commit([CUTS, str(w.board), str(w.topics), *signed, "hold", "0"], compete)
+    require(not ended.timed_out and not ended.errors and ended.code == 0 and b"reason=None" in ended.out
+            and b"calls=1" in ended.out, ended)
     # The commit came first. The original edit inputs now succeed once.
     board = tree(w.board)
     run(change)
@@ -595,12 +608,18 @@ def help_and_usage():
     require(sorted(str(p) for p in BASE.rglob("*")) == before, "drone list wrote")
 
 
-with tempfile.TemporaryDirectory(dir=os.environ["RAVEN_RUN_DIR"]) as scratch:
-    BASE = Path(scratch).resolve()
-    KEYS = forge("keys")
-    for case in (help_and_usage, journeys, interruptions, expiry_and_policy, scope_and_predecessors, races,
-                 both_orders, historical, damaged_and_unsafe, interrupted_publication, runner_and_clock_faults,
-                 settings_fences, settings_lock_orders):
-        case()
-        print("ok", case.__name__, flush=True)
-print("topic delegation process acceptance passed")
+def main():
+    global BASE, KEYS
+    with tempfile.TemporaryDirectory(dir=os.environ["RAVEN_RUN_DIR"]) as scratch:
+        BASE = Path(scratch).resolve()
+        KEYS = forge("keys")
+        for case in (help_and_usage, journeys, interruptions, expiry_and_policy, scope_and_predecessors, races,
+                     both_orders, historical, damaged_and_unsafe, interrupted_publication, runner_and_clock_faults,
+                     settings_fences, settings_lock_orders):
+            case()
+            print("ok", case.__name__, flush=True)
+    print("topic delegation process acceptance passed")
+
+
+if __name__ == "__main__":
+    main()

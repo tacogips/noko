@@ -5,7 +5,7 @@ package runstore
 // Version 3 codec, the charge rule, chain refusals and interrupted
 // publication of creation. Append cuts are driven through the private seams.
 
-import fr "../flowrun"
+import fc "../flowcore"
 import rs "../runstate"
 import "core:sys/posix"
 import "core:testing"
@@ -165,9 +165,9 @@ prompt_cut_dir_synced :: proc "contextless" (dir, fd: i32) -> Reason {
 prompt_append_cuts_select_one_whole_prefix :: proc(t: ^testing.T) {
 	Cut :: enum {None, Cancel, Sync, Select, Renamed, Dir_Synced, Lost_Ack}
 	json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
-	plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	for cut in Cut {
 		path := [18]u8{'.', 'r', 'a', 'v', 'e', 'n', '/', 'p', 'a', 'c', '-', 'X', 'X', 'X', 'X', 'X', 'X', 0}
 		if !testing.expect(t, posix.mkdtemp(&path[0]) != nil) {return}
@@ -242,9 +242,9 @@ prompt_append_cuts_select_one_whole_prefix :: proc(t: ^testing.T) {
 @(test)
 prompt_create_cuts_never_acknowledge :: proc(t: ^testing.T) {
 	json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
-	plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	Cut :: enum {Sync, Cancel, Select, Renamed, Dir_Synced, Lost_Ack}
 	for cut in Cut {
 		path := [18]u8{'.', 'r', 'a', 'v', 'e', 'n', '/', 'p', 'c', 't', '-', 'X', 'X', 'X', 'X', 'X', 'X', 0}
@@ -469,4 +469,370 @@ prompt_older_formats_keep_golden_bytes :: proc(t: ^testing.T) {
 	copy(seal[48:], sum[:])
 	got_seal, sealed := encode_seal(2, {0 = 9})
 	testing.expect(t, sealed && got_seal == seal, "seal")
+}
+
+PROMPT_FIX_PLAN :: `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
+
+// A live prompt run on a private root. lifetime: the test frame. The owner
+// points at itself and is never copied.
+@(private = "file")
+Prompt_Fix :: struct {
+	path: [18]u8,
+	root: posix.FD,
+	owner: Owner,
+	token: u64,
+	plan: ^fc.Plan,
+	header: rs.Header,
+	anchor: Prompt_Anchor,
+	binding: Binding,
+	out, scratch, a, b: ^rs.Workspace,
+	stamp: Stamp,
+}
+
+@(private = "file")
+pf_close :: proc(f: ^Prompt_Fix) {
+	if f.owner.live {close(&f.owner, f.token)}
+	if f.root >= 0 {posix.close(f.root)}
+	if f.plan != nil {fc.plan_release(&f.plan)}
+	free(f.out)
+	free(f.scratch)
+	free(f.a)
+	free(f.b)
+}
+
+@(private = "file")
+pf_open :: proc(t: ^testing.T, f: ^Prompt_Fix) -> bool {
+	f.root = -1
+	f.path = {'.', 'r', 'a', 'v', 'e', 'n', '/', 'p', 'f', 'x', '-', 'X', 'X', 'X', 'X', 'X', 'X', 0}
+	if !testing.expect(t, posix.mkdtemp(&f.path[0]) != nil) {return false}
+	f.root = posix.open(cstring(&f.path[0]), {.DIRECTORY})
+	if !testing.expect(t, f.root >= 0) {return false}
+	meta, ok := fd_metadata(i32(f.root))
+	if !testing.expect(t, ok) {return false}
+	status: Status
+	f.token, status = acquire(&f.owner, i32(f.root), meta.device, meta.inode)
+	if !testing.expect_value(t, status.reason, Reason.None) {return false}
+	code: fc.Code
+	f.plan, code = fc.plan_compile(transmute([]u8)string(PROMPT_FIX_PLAN), context.allocator)
+	f.out, f.scratch, f.a, f.b = new(rs.Workspace), new(rs.Workspace), new(rs.Workspace), new(rs.Workspace)
+	if !testing.expect(t, code == .None && f.plan != nil && f.out != nil && f.scratch != nil && f.a != nil && f.b != nil) {return false}
+	f.header, f.anchor = prompt_test_header(), prompt_test_anchor()
+	f.binding = {plan = f.plan, identity = f.header.identity}
+	return true
+}
+
+@(private = "file")
+pf_create :: proc(t: ^testing.T, f: ^Prompt_Fix) -> bool {
+	if !pf_open(t, f) {return false}
+	created, stamp := create_prompt(&f.owner, f.token, f.header, f.binding, f.anchor, f.out)
+	f.stamp = stamp
+	return testing.expect_value(t, created.status.reason, Reason.None)
+}
+
+// One reservation on the created run, through the private seams.
+@(private = "file")
+pf_append :: proc(t: ^testing.T, f: ^Prompt_Fix, select_fn: Select_Fn = nil, writer_close: Release = native_release, writer_ctx: rawptr = nil) -> (result: Commit_Result, successor: Stamp) {
+	sample := rs.Sample{now_ms = 5}
+	command := rs.Command{event = {op = .Reserve}}
+	decision := rs.prepare(f.out, f.plan, f.header.identity, 1, sample, command, f.scratch)
+	if !testing.expect_value(t, decision.status, rs.Status.Prepared) {return}
+	receipt: Prompt_Receipt
+	receipt.kind, receipt.op, receipt.now_ms = .Carry, .Reserve, decision.record.now_ms
+	return append_prompt_internal(&f.owner, f.token, f.stamp, f.out, f.binding, f.anchor, sample, command, decision.record, receipt, nil, nil, f.scratch, nil, nil, select_fn, nil, writer_close, writer_ctx)
+}
+
+// A run at revision 2.
+@(private = "file")
+pf_appended :: proc(t: ^testing.T, f: ^Prompt_Fix) -> bool {
+	if !pf_create(t, f) {return false}
+	result, successor := pf_append(t, f)
+	f.out, f.scratch = f.scratch, f.out
+	f.stamp = successor
+	return testing.expect_value(t, result.status.reason, Reason.None)
+}
+
+@(private = "file")
+pf_wiped :: proc(f: ^Prompt_Fix) -> bool {
+	return f.a.revision == 0 && f.b.revision == 0 && f.a.header == (rs.Header{}) && f.b.header == (rs.Header{})
+}
+
+// Copies the selected image to a second private file beside it.
+@(private = "file")
+pf_copy_journal :: proc(t: ^testing.T, f: ^Prompt_Fix) -> bool {
+	from := posix.openat(f.root, "0000000000000007/journal", {})
+	if !testing.expect(t, from >= 0) {return false}
+	defer posix.close(from)
+	to := posix.openat(f.root, "0000000000000007/swap", {.CREAT, .EXCL, .RDWR}, transmute(posix.mode_t)u16(0o600))
+	if !testing.expect(t, to >= 0) {return false}
+	defer posix.close(to)
+	bytes := make([]u8, HEADER_BYTES + PROMPT_FRAME_BYTES + SEAL_BYTES)
+	defer delete(bytes)
+	n := posix.pread(from, raw_data(bytes), len(bytes), 0)
+	return testing.expect(t, n > 0 && posix.pwrite(to, raw_data(bytes), uint(n), 0) == n)
+}
+
+// Puts a same-header image under the journal name once it has been synced.
+@(private = "file")
+pf_swap_after_sync :: proc "contextless" (file, directory: i32) -> Reason {
+	if r := sync_selected(file, directory); r != .None {return r}
+	if posix.renameat(posix.FD(directory), "swap", posix.FD(directory), "journal") != .OK {return .Invalid}
+	return .None
+}
+
+@(private = "file")
+pf_replace_lock :: proc "contextless" (root: posix.FD) -> bool {
+	if posix.renameat(root, "owner.lock", root, "lock.aside") != .OK {return false}
+	fd := posix.openat(root, "owner.lock", {.CREAT, .EXCL, .RDWR}, transmute(posix.mode_t)u16(0o600))
+	return fd >= 0 && posix.close(fd) == .OK
+}
+
+@(private = "file")
+pf_lock_lost_during_replay :: proc(ctx: rawptr, prior, next: ^rs.Workspace, record: ^rs.Record, receipt: ^Prompt_Receipt, chain: ^Prompt_Chain) -> Reason {
+	f := cast(^Prompt_Fix)ctx
+	return pf_replace_lock(f.root) ? .None : .IO
+}
+
+// The cursor names the journal that was synced, or nothing is published.
+@(test)
+prompt_reopen_keeps_one_pinned_image :: proc(t: ^testing.T) {
+	Case :: enum {Stable, Swapped_Image, Replaced_Lock, Close_Image, Close_Directory, Close_Both, Exhausted_Cursor}
+	for which in Case {
+		f: Prompt_Fix
+		defer pf_close(&f)
+		if !pf_appended(t, &f) {return}
+		barrier: Barrier = sync_selected
+		observe: Prompt_Observer
+		release := Release_Fixture{}
+		want := Reason.None
+		switch which {
+		case .Stable:
+		case .Swapped_Image:
+			if !pf_copy_journal(t, &f) {return}
+			barrier, want = pf_swap_after_sync, .Ownership_Lost
+		case .Replaced_Lock: observe, want = pf_lock_lost_during_replay, .Ownership_Lost
+		case .Close_Image: release.fail, want = 1, .IO
+		case .Close_Directory: release.fail, want = 2, .IO
+		case .Close_Both: release.fail, want = 3, .IO
+		case .Exhausted_Cursor:
+			f.owner.cursor, want = max(u64), .Limit
+		}
+		head, chain, summary, stamp, status := reopen_prompt_through(&f.owner, f.token, f.header, f.binding, f.anchor, nil, nil, observe, &f, f.a, f.b, barrier, release_fixture, &release)
+		testing.expectf(t, status.reason == want, "%v: %v", which, status.reason)
+		if which == .Stable {
+			testing.expect(t, head != nil && summary.revision == 2 && stamp.revision == 2 && f.owner.recovery_required)
+			testing.expect(t, release.calls == 2 && !release.kinds[0] && release.kinds[1])
+			continue
+		}
+		testing.expectf(t, head == nil && chain == (Prompt_Chain{}) && summary == (Summary{}) && stamp == (Stamp{}) && status.revision == 0, "%v published", which)
+		testing.expectf(t, pf_wiped(&f) && f.owner.active_stamp == (Stamp{}) && f.owner.workspace == nil, "%v kept", which)
+		testing.expectf(t, f.owner.poisoned == (want == .Ownership_Lost), "%v owner", which)
+	}
+}
+
+@(private = "file")
+Pf_Replace :: enum {None, Journal, Directory, Lock}
+
+// lifetime: the test frame.
+@(private = "file")
+Pf_After :: struct {
+	f: ^Prompt_Fix,
+	what: Pf_Replace,
+}
+
+@(private = "file")
+pf_after_walk :: proc(ctx: rawptr) {
+	after := cast(^Pf_After)ctx
+	root := after.f.root
+	switch after.what {
+	case .None:
+	case .Journal: posix.renameat(root, "0000000000000007/swap", root, "0000000000000007/journal")
+	case .Directory: posix.renameat(root, "0000000000000007", root, "aside")
+	case .Lock: pf_replace_lock(root)
+	}
+}
+
+// The check approves only what is still selected after its walk, and only a
+// lost binding revokes the live owner.
+@(test)
+prompt_owner_check_confirms_after_the_walk :: proc(t: ^testing.T) {
+	for what in Pf_Replace {
+		f: Prompt_Fix
+		defer pf_close(&f)
+		if !pf_appended(t, &f) || !pf_copy_journal(t, &f) {return}
+		after := Pf_After{f = &f, what = what}
+		release := Release_Fixture{}
+		got := check_prompt_owner_through(&f.owner, f.token, f.stamp, f.out, f.anchor, pf_after_walk, &after, release_fixture, &release)
+		lost := what != .None
+		testing.expectf(t, got == (lost ? Reason.Ownership_Lost : .None), "%v: %v", what, got)
+		testing.expectf(t, f.owner.poisoned == lost && (f.owner.active_stamp == (Stamp{})) == lost, "%v owner", what)
+		testing.expectf(t, release.calls == 2, "%v: %d releases", what, release.calls)
+	}
+
+	f: Prompt_Fix
+	defer pf_close(&f)
+	if !pf_appended(t, &f) {return}
+	testing.expect_value(t, check_prompt_owner(&f.owner, f.token + 1, f.stamp, f.out, f.anchor), Reason.Ownership_Lost)
+	testing.expect(t, !f.owner.poisoned && f.owner.active_stamp == f.stamp)
+	stale := f.stamp
+	stale.cursor -= 1
+	testing.expect_value(t, check_prompt_owner(&f.owner, f.token, stale, f.out, f.anchor), Reason.Stale)
+	for mask in u8(1) ..= 3 {
+		release := Release_Fixture{fail = mask}
+		got := check_prompt_owner_through(&f.owner, f.token, f.stamp, f.out, f.anchor, nil, nil, release_fixture, &release)
+		testing.expectf(t, got == .IO && release.calls == 2 && !f.owner.poisoned, "close mask %d: %v", mask, got)
+	}
+	testing.expect_value(t, check_prompt_owner(&f.owner, f.token, f.stamp, f.out, f.anchor), Reason.None)
+}
+
+@(private = "file")
+pf_failed_close :: proc "contextless" (fd: i32, ctx: rawptr) -> bool {
+	posix.close(posix.FD(fd))
+	return false
+}
+
+// Closes the writer, then takes pending away or puts another file in its place.
+// lifetime: the test frame.
+@(private = "file")
+Pf_Substitute :: struct {
+	root: posix.FD,
+	replace: bool,
+}
+
+@(private = "file")
+pf_substitute_pending :: proc "contextless" (fd: i32, ctx: rawptr) -> bool {
+	s := cast(^Pf_Substitute)ctx
+	if posix.close(posix.FD(fd)) != .OK {return false}
+	if posix.unlinkat(s.root, "0000000000000007/pending", {}) != .OK {return false}
+	if !s.replace {return true}
+	other := posix.openat(s.root, "0000000000000007/pending", {.CREAT, .EXCL, .RDWR}, transmute(posix.mode_t)u16(0o600))
+	return other >= 0 && posix.close(other) == .OK
+}
+
+// Nothing is selected unless the writer closed and the same candidate reopens.
+// prompt_cut_select would report an unknown commit if it were reached.
+@(test)
+prompt_selection_follows_a_checked_writer_close :: proc(t: ^testing.T) {
+	Fault :: enum {Close, Missing, Substituted}
+	for fault in Fault {
+		for appending in ([2]bool{false, true}) {
+			f: Prompt_Fix
+			defer pf_close(&f)
+			if appending {
+				if !pf_create(t, &f) {return}
+			} else {
+				if !pf_open(t, &f) {return}
+			}
+			sub := Pf_Substitute{root = f.root, replace = fault == .Substituted}
+			close_fn: Release = pf_substitute_pending
+			if fault == .Close {close_fn = pf_failed_close}
+			result: Commit_Result
+			stamp: Stamp
+			if appending {
+				result, stamp = pf_append(t, &f, prompt_cut_select, close_fn, &sub)
+			} else {
+				result, stamp = create_prompt_internal(&f.owner, f.token, f.header, f.binding, f.anchor, f.out, nil, nil, prompt_cut_select, nil, close_fn, &sub)
+			}
+			want := fault == .Close ? Reason.IO : .Ownership_Lost
+			testing.expectf(t, result.status.reason == want && stamp == (Stamp{}), "%v append %v: %v", fault, appending, result.status.reason)
+			testing.expectf(t, f.owner.poisoned == (fault != .Close), "%v append %v owner", fault, appending)
+			head, _, summary, read := committed_prompt(i32(f.root), f.header, f.plan, f.anchor, nil, nil, nil, nil, f.a, f.b)
+			if appending {
+				testing.expectf(t, read.reason == .None && head != nil && summary.revision == 1, "%v kept journal: %v", fault, read.reason)
+			} else {
+				testing.expectf(t, read.reason == .Incomplete && head == nil, "%v absent journal: %v", fault, read.reason)
+			}
+		}
+	}
+}
+
+// lifetime: the test frame.
+@(private = "file")
+Pf_Detach :: struct {
+	root: posix.FD,
+	renamed: bool,
+}
+
+// Takes the pinned journal's name away, leaving the lock and the directory.
+@(private = "file")
+pf_detach_journal :: proc(ctx: rawptr) {
+	d := cast(^Pf_Detach)ctx
+	d.renamed = posix.renameat(d.root, "0000000000000007/journal", d.root, "0000000000000007/spare") == .OK
+}
+
+// An append that finds its journal detached before the cleanup revokes the
+// owner it validated. prompt_cut_select would report an unknown commit if the
+// publication were reached. A wrong token revokes nothing.
+@(test)
+prompt_append_revokes_on_early_binding_loss :: proc(t: ^testing.T) {
+	f: Prompt_Fix
+	defer pf_close(&f)
+	if !pf_create(t, &f) {return}
+	sample := rs.Sample{now_ms = 5}
+	command := rs.Command{event = {op = .Reserve}}
+	decision := rs.prepare(f.out, f.plan, f.header.identity, 1, sample, command, f.scratch)
+	if !testing.expect_value(t, decision.status, rs.Status.Prepared) {return}
+	receipt: Prompt_Receipt
+	receipt.kind, receipt.op, receipt.now_ms = .Carry, .Reserve, decision.record.now_ms
+
+	refused, none := append_prompt_internal(&f.owner, f.token + 1, f.stamp, f.out, f.binding, f.anchor, sample, command, decision.record, receipt, nil, nil, f.scratch, nil, nil, prompt_cut_select, nil)
+	testing.expect(t, refused.status.reason == .Ownership_Lost && none == (Stamp{}))
+	testing.expect(t, !f.owner.poisoned && f.owner.active_stamp == f.stamp && f.owner.workspace == f.out)
+
+	// A regular private pending file that the cleanup would otherwise unlink.
+	pending := posix.openat(f.root, "0000000000000007/pending", {.CREAT, .EXCL, .RDWR}, transmute(posix.mode_t)u16(0o600))
+	if !testing.expect(t, pending >= 0) {return}
+	left, described := fd_metadata(i32(pending))
+	testing.expect(t, posix.close(pending) == .OK)
+	if !testing.expect(t, described) {return}
+
+	decision = rs.prepare(f.out, f.plan, f.header.identity, 1, sample, command, f.scratch)
+	if !testing.expect_value(t, decision.status, rs.Status.Prepared) {return}
+	detach := Pf_Detach{root = f.root}
+	result, successor := append_prompt_internal(&f.owner, f.token, f.stamp, f.out, f.binding, f.anchor, sample, command, decision.record, receipt, nil, nil, f.scratch, nil, nil, prompt_cut_select, nil, native_release, nil, pf_detach_journal, &detach)
+	if !testing.expect(t, detach.renamed) {return}
+	testing.expectf(t, result.status.phase == .Validate && result.status.reason == .Ownership_Lost, "%v %v", result.status.phase, result.status.reason)
+	testing.expect(t, successor == (Stamp{}) && result.status.revision == 0)
+	testing.expect(t, f.owner.poisoned && f.owner.active_stamp == (Stamp{}))
+	testing.expect(t, f.owner.workspace == nil && f.owner.plan == nil)
+	testing.expect(t, f.scratch.revision == 0 && f.scratch.header == (rs.Header{}))
+
+	after := posix.openat(f.root, "0000000000000007/pending", {})
+	if !testing.expect(t, after >= 0) {return}
+	defer posix.close(after)
+	kept, read := fd_metadata(i32(after))
+	testing.expect(t, read && kept.inode == left.inode && kept.size == 0)
+	selected := posix.openat(f.root, "0000000000000007/journal", {})
+	testing.expect(t, selected < 0)
+	if selected >= 0 {posix.close(selected)}
+}
+
+// A read whose descriptors do not close publishes nothing and leaves the
+// borrowed root open. An earlier failure keeps its reason.
+@(test)
+prompt_committed_read_settles_both_descriptors :: proc(t: ^testing.T) {
+	f: Prompt_Fix
+	defer pf_close(&f)
+	if !pf_appended(t, &f) {return}
+	for mask in u8(1) ..= 3 {
+		release := Release_Fixture{fail = mask}
+		head, chain, summary, status := committed_prompt_through(i32(f.root), f.header, f.plan, f.anchor, nil, nil, nil, nil, f.a, f.b, release_fixture, &release)
+		testing.expectf(t, status.reason == .IO && status.revision == 0, "mask %d: %v", mask, status.reason)
+		testing.expectf(t, head == nil && chain == (Prompt_Chain{}) && summary == (Summary{}) && pf_wiped(&f), "mask %d published", mask)
+		testing.expectf(t, release.calls == 2 && !release.kinds[0] && release.kinds[1], "mask %d releases", mask)
+		_, open := fd_metadata(i32(f.root))
+		testing.expect(t, open)
+	}
+	head, _, summary, status := committed_prompt(i32(f.root), f.header, f.plan, f.anchor, nil, nil, nil, nil, f.a, f.b)
+	testing.expect(t, status.reason == .None && head != nil && summary.revision == 2)
+
+	fd := posix.openat(f.root, "0000000000000007/journal", {.RDWR})
+	if !testing.expect(t, fd >= 0) {return}
+	defer posix.close(fd)
+	byte_at: [1]u8
+	testing.expect(t, posix.pread(fd, &byte_at[0], 1, HEADER_BYTES + 40) == 1)
+	byte_at[0] ~= 0xff
+	testing.expect(t, posix.pwrite(fd, &byte_at[0], 1, HEADER_BYTES + 40) == 1)
+	release := Release_Fixture{fail = 3}
+	_, _, _, damaged := committed_prompt_through(i32(f.root), f.header, f.plan, f.anchor, nil, nil, nil, nil, f.a, f.b, release_fixture, &release)
+	testing.expect_value(t, damaged.reason, Reason.Corrupt)
 }

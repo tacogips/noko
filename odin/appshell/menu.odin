@@ -31,6 +31,7 @@ Menu_Row :: struct {
 
 Menu :: struct {
 	badge:   int, // screens add their number of active items
+	partial: bool, // a screen has not counted everything: the badge is incomplete
 	screen:  int, // the section whose menu proc is running
 	taken:   int, // rows of that screen
 	rows:    [MENU_CAP]Menu_Row,

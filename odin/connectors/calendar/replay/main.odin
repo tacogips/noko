@@ -27,6 +27,7 @@ evidence :: proc(answer, where_: string) -> calendar.Evidence {
 	case "lost_done", "lost_not": return {kind = .Lost}
 	case "limited":              return {kind = .Answered, status = 429, readable = true, retry_after = -1}
 	case "limited_long":         return {kind = .Answered, status = 403, readable = true, rate_limited = true, retry_after = 61}
+	case "limited_unread":       return {kind = .Answered, status = 429, retry_after = -1}
 	case "unauthorized":         return {kind = .Answered, status = 401, readable = true, retry_after = -1}
 	case "refused":              return {kind = .Answered, status = 404, readable = true, retry_after = -1}
 	}

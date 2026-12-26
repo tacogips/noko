@@ -155,11 +155,15 @@ write_password_ok :: proc "contextless" (password: []u8, algorithm: pdfwrite.Alg
 	return true
 }
 
-// The parts of one command: part i writes picks[ends[i - 1]:ends[i]].
+// The parts of one command. A split keeps only the boundary of each part in
+// `ends`: the end of its range in the --ranges text, or with --each-page its
+// page number. `picks` holds one part at a time, `write_fill_part` fills it.
+// Every other verb has one part, whose picks stay.
 @(private)
 Write_Parts :: struct {
 	picks: [dynamic]pdfwrite.Pick,
 	ends:  [dynamic]int,
+	list:  [dynamic]u32, // scratch for one resolved list
 	mode:  pdfwrite.Mode,
 	reordered: bool,
 }
@@ -175,20 +179,34 @@ write_add_pages :: proc(out: ^Write_Parts, source: u32, pages: []u32) -> bool {
 }
 
 @(private)
-write_end_part :: proc(out: ^Write_Parts) -> bool {
-	_, err := append(&out.ends, len(out.picks))
+write_end_part :: proc(out: ^Write_Parts, end: int) -> bool {
+	_, err := append(&out.ends, end)
 	return err == nil
+}
+
+// Puts the picks of split part `i` into `picks`. The planner has resolved every
+// range once and reserved room for the largest.
+@(private)
+write_fill_part :: proc(d: Write_Decision, out: ^Write_Parts, i: int, count: u32) -> Write_Fault {
+	memory := write_fault(1, "out of memory")
+	clear(&out.picks)
+	if d.each_page {
+		one := [1]u32{u32(out.ends[i] - 1)}
+		return {} if write_add_pages(out, 0, one[:]) else memory
+	}
+	start := out.ends[i - 1] + 1 if i > 0 else 0 // past the ';'
+	clear(&out.list)
+	if f := pdfwrite.list_resolve(d.list[start:out.ends[i]], count, &out.list); f != nil {
+		return write_failure(f)
+	}
+	return {} if write_add_pages(out, 0, out.list[:]) else memory
 }
 
 // Turns the page options into the picks of every part.
 @(private)
-write_plan_parts :: proc(d: Write_Decision, sources: []pdfwrite.Source, out: ^Write_Parts, a: mem.Allocator) -> Write_Fault {
+write_plan_parts :: proc(d: Write_Decision, sources: []pdfwrite.Source, out: ^Write_Parts) -> Write_Fault {
 	memory := write_fault(1, "out of memory")
-	list, err := make([dynamic]u32, 0, 16, a)
-	if err != nil {
-		return memory
-	}
-	defer delete(list)
+	list := &out.list
 	count := u32(pdfwrite.source_pages(&sources[0]))
 
 	// Every page of one source, in order.
@@ -217,31 +235,35 @@ write_plan_parts :: proc(d: Write_Decision, sources: []pdfwrite.Source, out: ^Wr
 				return write_fault(5, "a fixed limit was exceeded", "parts")
 			}
 			for page in 0 ..< count {
-				one := [1]u32{page}
-				if !write_add_pages(out, 0, one[:]) || !write_end_part(out) {
+				if !write_end_part(out, int(page) + 1) {
 					return memory
 				}
 			}
 			return {}
 		}
-		start := 0
+		// Every range is judged before anything is staged.
+		start, largest := 0, 0
 		for k in 0 ..= len(d.list) {
 			if k < len(d.list) && d.list[k] != ';' {
 				continue
 			}
-			clear(&list)
-			if f := pdfwrite.list_resolve(d.list[start:k], count, &list); f != nil {
+			clear(list)
+			if f := pdfwrite.list_resolve(d.list[start:k], count, list); f != nil {
 				return write_failure(f)
 			}
-			if !write_add_pages(out, 0, list[:]) || !write_end_part(out) {
+			largest = max(largest, len(list))
+			if !write_end_part(out, k) {
 				return memory
 			}
 			start = k + 1
 		}
+		if err := reserve(&out.picks, largest); err != nil {
+			return memory
+		}
 		return {}
 	case .Extract_Pages:
 		out.mode = .Subset
-		if f := pdfwrite.list_resolve(d.list, count, &list); f != nil {
+		if f := pdfwrite.list_resolve(d.list, count, list); f != nil {
 			return write_failure(f)
 		}
 		if !write_add_pages(out, 0, list[:]) {
@@ -249,11 +271,11 @@ write_plan_parts :: proc(d: Write_Decision, sources: []pdfwrite.Source, out: ^Wr
 		}
 	case .Delete_Pages:
 		out.mode = .Subset
-		if f := pdfwrite.list_resolve(d.list, count, &list); f != nil {
+		if f := pdfwrite.list_resolve(d.list, count, list); f != nil {
 			return write_failure(f)
 		}
 		gone: [(pdfwrite.MAX_PAGES + 63) / 64]u64
-		for page in list {
+		for page in list^ {
 			gone[page / 64] |= u64(1) << (page % 64)
 		}
 		for page in 0 ..< count {
@@ -268,26 +290,26 @@ write_plan_parts :: proc(d: Write_Decision, sources: []pdfwrite.Source, out: ^Wr
 			return write_fault(2, "no page would remain")
 		}
 	case .Reorder:
-		if f := pdfwrite.list_resolve(d.list, count, &list); f != nil {
+		if f := pdfwrite.list_resolve(d.list, count, list); f != nil {
 			return write_failure(f)
 		}
 		if len(list) != int(count) {
 			return write_fault(2, "--order must name every page once")
 		}
-		for page, i in list {
+		for page, i in list^ {
 			out.reordered |= page != u32(i)
 		}
 		if !write_add_pages(out, 0, list[:]) {
 			return memory
 		}
 	case .Rotate:
-		if f := pdfwrite.list_resolve(d.list, count, &list); f != nil {
+		if f := pdfwrite.list_resolve(d.list, count, list); f != nil {
 			return write_failure(f)
 		}
 		if !all(out, 0, int(count)) {
 			return memory
 		}
-		for page in list {
+		for page in list^ {
 			out.picks[page].delta = d.degrees
 		}
 	case:
@@ -295,7 +317,7 @@ write_plan_parts :: proc(d: Write_Decision, sources: []pdfwrite.Source, out: ^Wr
 			return memory
 		}
 	}
-	if !write_end_part(out) {
+	if !write_end_part(out, len(out.picks)) {
 		return memory
 	}
 	return {}
@@ -366,6 +388,7 @@ Write_Publish :: struct {
 	emitter: ^pdfwrite.Emitter,
 	before:  u64, // bytes of the first input
 	objects: int, // objects of the first input
+	pages:   u32, // pages of the first input
 }
 
 @(private)
@@ -422,8 +445,123 @@ write_render :: proc(w: ^Writer, p: ^Write_Publish, warnings: pdfwrite.Warnings,
 	w_str(w, "]}\n")
 }
 
-// Stages, checks, renames and reports. Every name this call created is removed
-// again unless it was published.
+// What the creating descriptor reported about one staged entry, and for a file
+// the bytes written to it.
+@(private)
+Write_Staged :: struct {
+	id:    pdfinspect.Stat_Info,
+	known: bool,
+	size:  u64,
+}
+
+@(private)
+write_identify :: proc(host: Write_Host, fd: i32, kind: pdfinspect.File_Kind) -> Write_Staged {
+	info, err := host.fs.stat(host.fs.ctx, fd)
+	return Write_Staged{id = info, known = err == .None && info.kind == kind}
+}
+
+// The split parts found in the stage directory.
+@(private)
+Write_Members :: struct {
+	count, found: int,
+	bad:          bool,
+	seen:         [pdfwrite.MAX_PARTS]bool,
+}
+
+// N of "part-N.pdf" as `write_part_name` spells it, 0 for any other name.
+@(private)
+write_part_number :: proc "contextless" (name: string) -> int {
+	if len(name) < 10 || len(name) > 13 || name[:5] != "part-" || name[len(name) - 4:] != ".pdf" {
+		return 0
+	}
+	digits := name[5:len(name) - 4]
+	number := 0
+	for k in 0 ..< len(digits) {
+		if digits[k] < '0' || digits[k] > '9' || k == 0 && digits[k] == '0' {
+			return 0
+		}
+		number = number * 10 + int(digits[k] - '0')
+	}
+	return number
+}
+
+@(private)
+write_visit_member :: proc(user: rawptr, name: string) -> bool {
+	m := (^Write_Members)(user)
+	if name == "." || name == ".." {
+		return true
+	}
+	number := write_part_number(name)
+	if number < 1 || number > min(m.count, len(m.seen)) || m.seen[number - 1] {
+		// The stage is already refused; nothing further is listed.
+		m.bad = true
+		return false
+	}
+	m.seen[number - 1] = true
+	m.found += 1
+	return true
+}
+
+// Whether the names about to be published still are what this command made: the
+// stage itself and, for a split, exactly its parts, each private and complete.
+// Nothing is followed. A later change before the rename is not seen.
+@(private)
+write_stage_intact :: proc(
+	host: Write_Host,
+	dir: i32,
+	stage: string,
+	stage_fd: i32,
+	split: bool,
+	entry: Write_Staged,
+	files: []Write_Staged,
+) -> bool {
+	euid := host.fs.euid(host.fs.ctx)
+	now, err := host.fs.stat_at(host.fs.ctx, dir, stage)
+	if err != .None {
+		return false
+	}
+	if !split {
+		return pdfinspect.file_intact(now, entry.id, entry.known, entry.size, euid)
+	}
+	if !pdfinspect.dir_intact(now, entry.id, entry.known, euid) {
+		return false
+	}
+	members := Write_Members{count = len(files)}
+	if host.fs.entries(host.fs.ctx, stage_fd, write_visit_member, &members) != .None || members.bad || members.found != len(files) {
+		return false
+	}
+	for file, k in files {
+		name: [24]u8
+		now, err = host.fs.stat_at(host.fs.ctx, stage_fd, write_part_name(&name, k + 1))
+		if err != .None || !pdfinspect.file_intact(now, file.id, file.known, file.size, euid) {
+			return false
+		}
+	}
+	return true
+}
+
+// Removes one entry only while its name still is what this command created.
+// False means something may remain.
+@(private)
+write_remove :: proc(host: Write_Host, dir: i32, name: string, entry: Write_Staged, is_dir: bool) -> bool {
+	switch pdfinspect.held_entry(host.fs, dir, name, entry.id, entry.known) {
+	case .Gone:
+		return true
+	case .Ours:
+		remove := host.fs.rmdir if is_dir else host.fs.unlink
+		err := remove(host.fs.ctx, dir, name)
+		return err == .None || err == .Missing
+	case .Unverified:
+	}
+	return false
+}
+
+// Stages, checks, renames and reports. Each created entry is remembered by the
+// identity its descriptor reported. Before the rename the names must still be
+// those entries, and a failure removes only the ones that still are; anything
+// else stays and `residue` reports it, as does a creation that failed after
+// making its entry. The check and the rename are two calls: another writer in
+// the output directory can still replace a name between them.
 @(private)
 write_publish :: proc(host: Write_Host, p: ^Write_Publish, a: mem.Allocator) -> Write_Fault {
 	d := &p.d
@@ -445,7 +583,11 @@ write_publish :: proc(host: Write_Host, p: ^Write_Publish, a: mem.Allocator) -> 
 		}
 		return write_fault(3, "the output directory is unusable")
 	}
-	defer _ = host.fs.close(host.fs.ctx, dir)
+	// Closed once: here on a refusal, or explicitly after the commit, where a failure counts.
+	dir_open := true
+	defer if dir_open {
+		_ = host.fs.close(host.fs.ctx, dir)
+	}
 	found, xerr := host.fs.exists(host.fs.ctx, dir, leaf)
 	if xerr != .None {
 		return write_fs_fault(xerr)
@@ -454,50 +596,69 @@ write_publish :: proc(host: Write_Host, p: ^Write_Publish, a: mem.Allocator) -> 
 		return write_fault(3, "the output already exists")
 	}
 
+	// The part identities have their room before anything exists on disk.
+	files, merr := make([]Write_Staged, len(p.parts.ends) if split else 0, a)
+	if merr != nil {
+		return write_fault(1, "out of memory")
+	}
+	defer delete(files, a)
+
 	// lifetime: the stage name lives until the end of this call.
 	stage_buf: [26]u8
 	stage: string
 	stage_fd := i32(-1) // the staged file, or the staged directory
 	serr := pdfinspect.Fs_Err.Exists
+	left := false // a failed creation may have left something behind
 	for _ in 0 ..< STAGE_TRIES {
 		stage = write_stage_name(host, &stage_buf)
+		partial: bool
 		if split {
-			stage_fd, serr = host.fs.mkdir(host.fs.ctx, dir, stage)
+			stage_fd, serr, partial = host.fs.mkdir(host.fs.ctx, dir, stage)
 		} else {
-			stage_fd, serr = host.fs.create(host.fs.ctx, dir, stage)
+			stage_fd, serr, partial = host.fs.create(host.fs.ctx, dir, stage)
 		}
-		if serr != .Exists {
+		left ||= partial
+		// Only a collision that made nothing is tried again under another name.
+		if serr != .Exists || partial {
 			break
 		}
 	}
 	state := pdfwrite.pub_step(pdfwrite.pub_init(), {op = .Begin, parts = u32(len(p.parts.ends)), ok = serr == .None})
 	if serr != .None {
-		if serr == .Exists {
-			return write_fault(7, "writing the output failed")
-		}
-		return write_fs_fault(serr)
+		refused := write_fault(7, "writing the output failed") if serr == .Exists else write_fs_fault(serr)
+		refused.residue = left
+		return refused
 	}
 	file_open := !split
 	made := 0 // part files created inside the staged directory
 
 	fault: Write_Fault
+	entry := write_identify(host, stage_fd, .Dir if split else .Regular)
+	if !entry.known {
+		fault = write_fault(7, "writing the output failed")
+		state = pdfwrite.pub_step(state, {op = .Part, ok = false})
+	}
 	warnings: pdfwrite.Warnings
 	after: u64
 	objects := 0
-	start := 0
-	for end, i in p.parts.ends {
+	for _, i in p.parts.ends {
 		if state.phase != .Staging {
 			break
 		}
+		if split {
+			if fault = write_fill_part(d^, &p.parts, i, p.pages); fault.code != 0 {
+				state = pdfwrite.pub_step(state, {op = .Part, ok = false})
+				break
+			}
+		}
 		plan := pdfwrite.Plan {
 			mode      = p.parts.mode,
-			picks     = p.parts.picks[start:end],
+			picks     = p.parts.picks[:],
 			reordered = p.parts.reordered,
 			info      = {clear = d.clear, set = d.info},
 			encrypt   = p.encrypt,
 			compress  = d.verb == .Optimize,
 		}
-		start = end
 		out, f := pdfwrite.emitter_write(p.emitter, plan)
 		if f != nil {
 			fault = write_failure(f)
@@ -509,17 +670,27 @@ write_publish :: proc(host: Write_Host, p: ^Write_Publish, a: mem.Allocator) -> 
 			objects = out.objects
 			fd := stage_fd
 			cerr := pdfinspect.Fs_Err.None
+			known := true
 			if split {
 				name: [24]u8
-				fd, cerr = host.fs.create(host.fs.ctx, stage_fd, write_part_name(&name, i + 1))
+				partial: bool
+				fd, cerr, partial = host.fs.create(host.fs.ctx, stage_fd, write_part_name(&name, i + 1))
+				left ||= partial
 				if cerr == .None {
 					made += 1
+					files[i] = write_identify(host, fd, .Regular)
+					files[i].size = after
+					known = files[i].known
 				}
 			} else {
 				file_open = false
+				entry.size = after
 			}
 			if cerr != .None {
 				fault = write_fs_fault(cerr)
+			} else if !known {
+				_ = host.fs.close(host.fs.ctx, fd)
+				fault = write_fault(7, "writing the output failed")
 			} else {
 				fault = write_file(host, fd, out.buf[:])
 			}
@@ -543,6 +714,9 @@ write_publish :: proc(host: Write_Host, p: ^Write_Publish, a: mem.Allocator) -> 
 		if fault.code == 0 && split && host.sync(host.base.ctx, stage_fd) != .None {
 			fault = write_fault(7, "writing the output failed")
 		}
+		if fault.code == 0 && !write_stage_intact(host, dir, stage, stage_fd, split, entry, files) {
+			fault = write_fault(7, "writing the output failed")
+		}
 		state = pdfwrite.pub_step(state, {op = .Seal, ok = fault.code == 0})
 	}
 	if state.may_commit {
@@ -554,24 +728,26 @@ write_publish :: proc(host: Write_Host, p: ^Write_Publish, a: mem.Allocator) -> 
 	}
 	if state.phase == .Failed && state.stage_exists {
 		removed := true
+		if split {
+			for k in 0 ..< made {
+				name: [24]u8
+				removed = write_remove(host, stage_fd, write_part_name(&name, k + 1), files[k], false) && removed
+			}
+			removed = write_remove(host, dir, stage, entry, true) && removed
+		} else {
+			removed = write_remove(host, dir, stage, entry, false)
+		}
 		if file_open {
-			removed = host.fs.close(host.fs.ctx, stage_fd) == .None
+			removed = host.fs.close(host.fs.ctx, stage_fd) == .None && removed
 			file_open = false
 		}
-		if split {
-			for k in 1 ..= made {
-				name: [24]u8
-				removed = host.fs.unlink(host.fs.ctx, stage_fd, write_part_name(&name, k)) == .None && removed
-			}
-			removed = host.fs.rmdir(host.fs.ctx, dir, stage) == .None && removed
-		} else {
-			removed = host.fs.unlink(host.fs.ctx, dir, stage) == .None && removed
-		}
 		state = pdfwrite.pub_step(state, {op = .Clean, ok = removed})
-		fault.residue = state.stage_exists
+		fault.residue = state.stage_exists || left
 	}
+	// A failed close before the commit keeps the earlier error.
+	stage_closed := true
 	if split {
-		_ = host.fs.close(host.fs.ctx, stage_fd)
+		stage_closed = host.fs.close(host.fs.ctx, stage_fd) == .None
 	}
 	if !state.committed {
 		if fault.code == 0 {
@@ -579,7 +755,11 @@ write_publish :: proc(host: Write_Host, p: ^Write_Publish, a: mem.Allocator) -> 
 		}
 		return fault
 	}
-	confirmed := host.sync(host.base.ctx, dir) == .None
+	// Every step is attempted; the output stays whatever they report.
+	synced := host.sync(host.base.ctx, dir) == .None
+	dir_open = false
+	dir_closed := host.fs.close(host.fs.ctx, dir) == .None
+	confirmed := stage_closed && synced && dir_closed
 	state = pdfwrite.pub_step(state, {op = .Confirm, ok = confirmed})
 	if !confirmed {
 		return write_fault(7, "the output was published but could not be confirmed on disk")
@@ -687,18 +867,21 @@ write_run :: proc(d: Write_Decision, host: Write_Host, a: mem.Allocator) -> Writ
 		d       = d,
 		before  = u64(len(snaps[0].bytes)),
 		objects = pdfwrite.source_objects(&sources[0]),
+		pages   = u32(pdfwrite.source_pages(&sources[0])),
 	}
-	perr, eerr: mem.Allocator_Error
+	perr, eerr, lerr: mem.Allocator_Error
 	publish.parts.picks, perr = make([dynamic]pdfwrite.Pick, 0, 16, a)
 	publish.parts.ends, eerr = make([dynamic]int, 0, 4, a)
+	publish.parts.list, lerr = make([dynamic]u32, 0, 16, a)
 	defer {
 		delete(publish.parts.picks)
 		delete(publish.parts.ends)
+		delete(publish.parts.list)
 	}
-	if perr != nil || eerr != nil {
+	if perr != nil || eerr != nil || lerr != nil {
 		return memory
 	}
-	if f := write_plan_parts(d, sources, &publish.parts, a); f.code != 0 {
+	if f := write_plan_parts(d, sources, &publish.parts); f.code != 0 {
 		return f
 	}
 

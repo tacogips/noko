@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -354,6 +355,54 @@ def historical():
             == ("failed", 1, ["ok", "pairs"], 1), f"mixed maintenance {report}")
 
 
+def layouts():
+    """Eviction orders names as bytes: a layout that would not is refused before
+    anything changes, and the continuation of a page stays an index range."""
+    root = private("layouts")
+    table = ("CREATE TABLE cache_entries(scope TEXT{scope} NOT NULL,key TEXT{key} NOT NULL,payload_json TEXT NOT NULL,"
+             "fetched_ms INTEGER NOT NULL,revision TEXT NOT NULL,byte_count INTEGER NOT NULL,access_seq INTEGER NOT NULL,"
+             "PRIMARY KEY({primary}));")
+
+    def build(name, scope="", key="", primary="scope,key", index="", encoding=""):
+        with database(root / f"{name}.cache.sqlite") as db:
+            db.executescript(
+                encoding + "PRAGMA application_id=1380533064; PRAGMA user_version=1;"
+                "CREATE TABLE cache_policy(id INTEGER PRIMARY KEY,ttl_seconds INTEGER NOT NULL,max_bytes INTEGER NOT NULL,sequence INTEGER NOT NULL);"
+                "INSERT INTO cache_policy VALUES(1,86400,10000,1);"
+                + table.format(scope=scope, key=key, primary=primary) + index)
+            db.execute("INSERT INTO cache_entries VALUES('s','a','42',?,?,514,1)", (int(time.time() * 1000), "a" * 64))
+        os.chmod(root / f"{name}.cache.sqlite", 0o644)
+
+    lru = "CREATE INDEX cache_lru ON cache_entries"
+    for name, change in (
+            ("nocase-key", {"key": " COLLATE NOCASE"}),
+            ("nocase-scope", {"primary": "scope COLLATE NOCASE,key"}),
+            ("nocase-column", {"scope": " COLLATE NOCASE", "primary": "scope COLLATE BINARY,key"}),
+            ("descending-key", {"primary": "scope,key DESC"}),
+            ("folded-lru", {"index": lru + "(access_seq,scope,key COLLATE NOCASE);"}),
+            ("descending-lru", {"index": lru + "(access_seq,scope DESC,key);"}),
+            ("partial-lru", {"index": lru + "(access_seq,scope,key) WHERE byte_count>0;"}),
+            ("wide", {"encoding": "PRAGMA encoding='UTF-16le';"})):
+        build(name, **change)
+        refused(root, name)
+    for name, change in (("plain", {}), ("spelled", {"key": " COLLATE BINARY"})):
+        build(name, **change)
+        require(keys(root, name) == ["a"], f"{name} layout was refused")
+
+    # The statements eviction prepares, planned on the index admission created.
+    source = (Path(__file__).resolve().parents[2] / "odin/cache/evict_darwin.odin").read_text()
+    pages = re.findall(r'"(SELECT [^"]*ORDER BY access_seq[^"]*)"', source)
+    require(len(pages) == 2, f"page statements {pages}")
+    value("prune", "plain", "--cache-root", root)  # commits the created index
+    with database(root / "plain.cache.sqlite") as db:
+        for sql in pages:
+            continued = "?4" in sql
+            plan = " ".join(row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql,
+                                                          (0, "s", "a", 64) if continued else (64,)))
+            require("cache_lru" in plan and "TEMP B-TREE" not in plan, f"page plan {plan}")
+            require(not continued or "(access_seq,scope,key)>(?,?,?)" in plan, f"continuation range {plan}")
+
+
 def recovery():
     root = private("recovery")
     put(root, "wal", "old", "1")
@@ -432,7 +481,7 @@ def lost_output():
 def main():
     HOME.mkdir(mode=0o700)
     FILES.mkdir(mode=0o700)
-    groups = {g.__name__: g for g in (grammar, boundaries, output_budget, batches, refusals, historical,
+    groups = {g.__name__: g for g in (grammar, boundaries, output_budget, batches, refusals, historical, layouts,
                                       recovery, contention, crashes, lost_output)}
     names = sys.argv[4:]
     if names:

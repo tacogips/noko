@@ -181,6 +181,8 @@ def illegal_step(before, step):
         return "L1-connection-call-during-dial"
     if op in ("set_deadline", "set_timeout") and mid_dial(before):
         return "L2-limit-setter-during-dial"
+    if op == "close" and not before["handed"]:
+        return "L9-close-without-connection"
     if op in ("handout", "peer") and inp.get("peer", 0) not in ADDRESS_IDS:
         return "L3-peer-id-outside-table"
     if op == "handout" and not inert(before) and before["handed"]:

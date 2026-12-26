@@ -1,7 +1,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:mem"
 
 // Private replay primitive. The caller supplies a verified immutable binding and
@@ -9,10 +9,36 @@ import "core:mem"
 // neither its contents nor a partially replayed workspace confer launch rights.
 Result_Reader :: #type proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) -> (n: int, status: Reason)
 
+// Bytes of the replay buffer cleared before reads and at the end, for the cost
+// test.
+when ODIN_TEST {
+ @(private, thread_local)
+ replay_bytes_cleared: int
+ @(private, thread_local)
+ replay_bytes_final: int
+}
+
+// The part of the reused buffer that one reader sees: exactly the reference's
+// size, which the caller bounded, zeroed so nothing of an earlier result shows.
+@(private)
+replay_exposed :: proc(buffer: []u8, size: int) -> []u8 {
+	dst := buffer[:size]
+	mem.zero_explicit(raw_data(dst), len(dst))
+	when ODIN_TEST {replay_bytes_cleared += len(dst)}
+	return dst
+}
+
+// The whole buffer is wiped on every exit of a replay.
+@(private)
+replay_wipe :: proc(buffer: []u8) {
+	mem.zero_explicit(raw_data(buffer), len(buffer))
+	when ODIN_TEST {replay_bytes_final += len(buffer)}
+}
+
 @(private)
 Replay_Image_Ctx :: struct {
 	data: []u8,
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	header: rs.Header,
 	contract: Contract,
 	final_revision: u64,
@@ -20,7 +46,7 @@ Replay_Image_Ctx :: struct {
 	reader: Result_Reader,
 	rctx: rawptr,
 	reason: Reason,
-	buffer: [fr.MAX_RESULT_BYTES]u8,
+	buffer: [fc.MAX_RESULT_BYTES]u8,
 }
 
 @(private)
@@ -38,19 +64,18 @@ replay_image_read :: proc(ctx: rawptr) -> (record: rs.Record, payload: []u8, sta
 	if needed {
 		if ref.size > len(c.buffer) {c.reason = .Corrupt; return {}, nil, .Failed}
 		if c.reader == nil {c.reason = .Missing_Result; return {}, nil, .Failed}
-		// Never expose bytes from an earlier result to a subsequent reader.
-		mem.zero_explicit(raw_data(c.buffer[:]), len(c.buffer))
-		n, rstatus := c.reader(c.rctx, rec.event.key, ref, c.buffer[:])
+		dst := replay_exposed(c.buffer[:], int(ref.size))
+		n, rstatus := c.reader(c.rctx, rec.event.key, ref, dst)
 		if rstatus != .None {c.reason = rstatus; return {}, nil, .Failed}
-		if n < 0 || n != int(ref.size) || n > len(c.buffer) {c.reason = .Bad_Result; return {}, nil, .Failed}
-		payload = c.buffer[:n]
+		if n != len(dst) {c.reason = .Bad_Result; return {}, nil, .Failed}
+		payload = dst
 		if !replay_text_ok(c.plan, rec, payload) || hash_bytes(payload) != ref.hash {c.reason = .Bad_Result; return {}, nil, .Failed}
 	}
 	return rec, payload, .Next
 }
 
 @(private)
-replay_image :: proc(data: []u8, expected: rs.Header, plan: ^fr.Plan, checkpoint_revision: u64, checkpoint: Digest, read_result: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, seed: ^rs.Seed = nil) -> (head: ^rs.Workspace, summary: Summary, reason: Reason) {
+replay_image :: proc(data: []u8, expected: rs.Header, plan: ^fc.Plan, checkpoint_revision: u64, checkpoint: Digest, read_result: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, seed: ^rs.Seed = nil) -> (head: ^rs.Workspace, summary: Summary, reason: Reason) {
  if a == nil || b == nil || a == b {return nil, {}, .Invalid}
  defer if reason != .None {
   mem.zero_explicit(a, size_of(rs.Workspace))
@@ -65,7 +90,7 @@ replay_image :: proc(data: []u8, expected: rs.Header, plan: ^fr.Plan, checkpoint
 	data = data, plan = plan, header = header, contract = info.contract, final_revision = info.revision,
 	next_rev = 2, reader = read_result, rctx = ctx,
  }
- defer mem.zero_explicit(raw_data(stream.buffer[:]), len(stream.buffer))
+ defer replay_wipe(stream.buffer[:])
  candidate: ^rs.Workspace
  replay_ok: bool
  if info.contract == .V2 {
@@ -87,8 +112,8 @@ replay_image :: proc(data: []u8, expected: rs.Header, plan: ^fr.Plan, checkpoint
 
 // A success text obeys the limit of its kind and wave; failure evidence is one text.
 @(private)
-replay_text_ok :: proc(plan: ^fr.Plan, record: rs.Record, payload: []u8) -> bool {
-	if record.event.outcome != .Success {return fr.text_valid(payload)}
+replay_text_ok :: proc(plan: ^fc.Plan, record: rs.Record, payload: []u8) -> bool {
+	if record.event.outcome != .Success {return fc.text_valid(payload)}
 	ticket := record.event.key.ticket
-	return fr.result_valid(fr.plan_node_kind(plan, ticket.step), ticket.wave, payload)
+	return fc.result_valid(fc.plan_node_kind(plan, ticket.step), ticket.wave, payload)
 }

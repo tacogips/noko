@@ -17,7 +17,6 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import shutil
 import signal
 import socket
@@ -29,6 +28,9 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(ROOT / "tests"))
+import one_shot  # noqa: E402
+import owned  # noqa: E402
 
 PROMPT_SENTINEL = "CANARY-SNAPSHOT-PROMPT-51c2"
 CLI_USAGE = "usage: noko graphql|gql session|inspect-session|workflow-session N --store ROOT [--output json|jsonl|text]\n"
@@ -91,13 +93,14 @@ def spawn(binary, args, stdin=subprocess.DEVNULL):
 
 
 def reap(p, timeout=60):
-    try:
-        out, err = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        p.kill()
-        out, err = p.communicate()
-        return None, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
-    return p.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+    """Collects one child under one deadline and drops it from CHILDREN. Returns
+    (exit status or None for one that did not end in time, stdout, stderr)."""
+    ended = owned.settle(p, timeout)
+    if owned.collected(p) is not None and p in CHILDREN:
+        CHILDREN.remove(p)
+    check(not ended.errors, f"cleanup failed: {ended.errors}")
+    code = None if ended.timed_out else ended.code
+    return code, ended.out.decode("utf-8", "replace"), ended.err.decode("utf-8", "replace")
 
 
 def tree(root):
@@ -206,39 +209,13 @@ class Fixtures:
         return store, p, dirs["record"]
 
 
-class Host:
-    def __init__(self, binary, store, run_id):
-        self.token = hashlib.sha256(os.urandom(32)).hexdigest()
-        SECRETS.append(self.token)
-        self.proc = spawn(binary, ["workflow", "serve", "--session-snapshot", run_id, "--store", store, "--once",
-                                   "--allow", "snapshot"], stdin=subprocess.PIPE)
-        self.proc.stdin.write(self.token.encode() + b"\n")
-        self.proc.stdin.close()
-        self.proc.stdin = None
-        ready = select.select([self.proc.stdout], [], [], 20)[0]
-        self.line = self.proc.stdout.readline().decode() if ready else ""
-        m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
-        self.port = int(m.group(1)) if m else None
+class Host(one_shot.Host):
+    """One snapshot host, owned from its launch."""
 
-    def request(self, raw):
-        s = socket.create_connection(("127.0.0.1", self.port), timeout=15)
-        try:
-            try:
-                s.sendall(raw)
-            except OSError:
-                pass
-            chunks = []
-            while True:
-                try:
-                    chunk = s.recv(65536)
-                except (socket.timeout, ConnectionResetError):
-                    break
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        finally:
-            s.close()
+    def __init__(self, binary, store, run_id):
+        super().__init__([str(binary), "workflow", "serve", "--session-snapshot", str(run_id), "--store", str(store),
+                          "--once", "--allow", "snapshot"], ENV, RUN)
+        SECRETS.append(self.token)
 
     def post(self, document=QUERY, run_id=None, token=None, body=None):
         if body is None:
@@ -248,14 +225,18 @@ class Host:
             body = json.dumps(payload).encode()
         lines = [b"POST /graphql HTTP/1.1", b"Host: 127.0.0.1:%d" % self.port, b"Content-Type: application/json",
                  b"Content-Length: %d" % len(body), f"Authorization: Bearer {token or self.token}".encode()]
-        reply = self.request(b"\r\n".join(lines) + b"\r\n\r\n" + body)
+        reply, failure = self.request(b"\r\n".join(lines) + b"\r\n\r\n" + body, seconds=15.0)
+        check(failure is None, f"the exchange failed: {failure}")
         head, _, text = reply.partition(b"\r\n\r\n")
         m = re.match(rb"HTTP/1\.[01] (\d{3}) ", head)
         CHANNELS.append(text.decode("utf-8", "replace"))
         return (int(m.group(1)) if m else None), text.decode("utf-8", "replace")
 
     def finish(self, timeout=30):
-        code, rest, err = reap(self.proc, timeout)
+        code, rest, err = super().finish(timeout)
+        # Also a host that got no request: its output is withheld, so the scan
+        # of CHANNELS cannot see the bearer that it wrote.
+        check(not self.echoed, one_shot.ECHOED)
         CHANNELS.append(self.line + rest + err)
         return code
 
@@ -271,7 +252,7 @@ def served(binary, store, host_id, **send):
     """One request to a fresh real host of host_id. The store never changes."""
     before = tree(store)
     host = Host(binary, store, host_id)
-    if not check(host.port is not None, f"{store.name}: no announced URL {host.line!r}"):
+    if not check(host.port is not None, f"{store.name}: no announced URL {host.line!r} {host.failure}"):
         host.finish(5)
         return None, ""
     status, body = host.post(**send)
@@ -507,10 +488,9 @@ def main():
             check(PROMPT_SENTINEL not in text and str(RUN) not in text and not any(s in text for s in SECRETS),
                   "a secret, prompt sentinel or private path reached an output")
     finally:
-        for p in CHILDREN:
-            if p.poll() is None:
-                p.kill()
-                p.wait()
+        one_shot.close_all()
+        owned.reap(CHILDREN, grace=0.0)
+        CHILDREN.clear()
         print(f"checked={CHECKED[0]} failures={len(FAILURES)} scratch={RUN}", flush=True)
     if FAILURES:
         print("FAILED:", *FAILURES, sep="\n  ")

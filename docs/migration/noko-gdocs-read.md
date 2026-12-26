@@ -78,7 +78,7 @@ The statements about Google in 2 and 3 come from the published Drive v3 referenc
 - **D5.** A request is sent at most twice: once, and once more after a 401 with a renewed token.
 - **D6.** On failure standard output is empty, and the target file is as before.
 - **D7.** A reply is used only as a whole: HTTP 200, one JSON object, at most 128 levels, within the limit.
-- **D8.** Paging ends: at most 100 pages and 64 MiB plus one page, and a repeated cursor is an error. A limit is not an error; the output keeps the next cursor.
+- **D8.** Paging ends: at most 100 pages and 64 MiB plus one page, and a repeated cursor, the one of `--page-token` included, is an error even when a limit is reached with it. A limit is not an error; the output keeps the next cursor. A cursor from Google that `--page-token` or the URL limit would refuse is an invalid reply and is neither followed nor returned.
 - **D9.** An existing file is replaced only with `--overwrite`, and only by a complete download.
 
 ## 4. Packages and public API
@@ -296,9 +296,10 @@ The length test keeps the cost low: the token is printable ASCII, so an escaped 
 
 ```
 pager_open(&pager, max_pages, 64 MiB)
-repeat: build the URL with the cursor, fetch, scan, append the page
+execute builds the first URL
+repeat: fetch the URL, scan, place the page in the output
         step = pager_advance(&pager, next, len(body))
-        More  -> cursor = next
+        More  -> cursor = next, build its URL once
         Done  -> stop, nextPageToken null
         Limit -> stop, nextPageToken next, or null when next is empty
         Cycle -> PROVIDER_RESPONSE_INVALID
@@ -330,7 +331,7 @@ repeat: build the URL with the cursor, fetch, scan, append the page
 | bad JSON, no object, bad cursor, transport `Protocol` or `Encoding` | `PROVIDER_RESPONSE_INVALID` | 5 | |
 | too long, 403 `exportSizeLimitExceeded` | `RESPONSE_LIMIT_EXCEEDED` | 5 | names `--max-bytes` for media commands |
 | no answer | `TRANSPORT_FAILURE` | 5 | `Google was not reached: ` and `transport.code_text` |
-| target cannot be written (transport `File`) | `OUTPUT_FAILED` | 5 | |
+| target cannot be written (transport `File`) | `OUTPUT_FAILED` | 5 | with `published`, the message says that the whole file is there but its folder was not synced |
 | cancelled | `CANCELLED` | 130 | |
 | memory; unsupported system | `MEMORY`; `UNSUPPORTED` | 1 | |
 

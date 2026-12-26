@@ -30,6 +30,7 @@ Ops :: struct {
 	open:      proc(dest: pt.Destination, model: string, ctl: pt.Control, a: mem.Allocator) -> (pt.Handle, pt.Open_Status),
 	reserve:   proc(h: pt.Handle, l: http.Limits) -> pt.Reserve_Status,
 	dialer:    proc(h: pt.Handle) -> http.Dialer,
+	unreserve: proc(h: pt.Handle) -> bool, // only for a reservation no dial claimed
 	inspect:   proc(h: pt.Handle) -> (pt.Result, bool),
 	release:   proc(h: ^pt.Handle),
 	supervise: proc() -> bool,
@@ -45,7 +46,7 @@ g_gate: Gate
 
 @(private)
 perform :: proc(route: adapter.Route, model: string, ctl: httpturns.Public_Control, req: http.Request, a: mem.Allocator) -> (http.Response, http.Failure, httpturns.Public_End) {
-	ops := Ops{open_session, pt.reserve, pt.dialer, pt.inspect, pt.release, pt.supervise}
+	ops := Ops{open_session, pt.reserve, pt.dialer, pt.unreserve, pt.inspect, pt.release, pt.supervise}
 	return perform_ops(ops, &g_gate, route, model, ctl, req, a)
 }
 
@@ -67,6 +68,7 @@ Turn :: struct {
 	gate:  ^Gate,
 	id:    u64, // zero once the gate was given back
 	inner: http.Dialer,
+	dialed: bool, // the inner dial was entered and owns the reservation
 }
 
 @(private)
@@ -104,6 +106,7 @@ turn_leave :: proc "contextless" (t: ^Turn) {
 @(private)
 turn_dial :: proc(user: rawptr, target: ^http.Target, l: http.Limits) -> (http.Conn, http.Error, http.Phase) {
 	t := (^Turn)(user)
+	t.dialed = true
 	conn, err, phase := t.inner.dial(t.inner.user, target, l)
 	if err == .None {
 		turn_leave(t)
@@ -160,16 +163,23 @@ perform_ops :: proc(ops: Ops, gate: ^Gate, route: adapter.Route, model: string, 
 	if opened != .Ok {
 		return {}, open_failure(opened), {}
 	}
-	if reserved := ops.reserve(h, req.limits); reserved == .Ok {
+	reserved := ops.reserve(h, req.limits)
+	if reserved == .Ok {
 		turn.inner = ops.dialer(h)
 		resp, fail = http.perform_with(req, http.Dialer{user = &turn, dial = turn_dial}, a)
 	} else {
 		fail = reserve_failure(reserved)
 	}
+	// A request refused before the dial leaves the reservation unclaimed. It is
+	// dropped here, before inspect, because release would wipe a missed drain.
+	dropped := true
+	if reserved == .Ok && !turn.dialed {
+		dropped = ops.unreserve(h)
+	}
 	r, seen := ops.inspect(h)
 	ops.release(&h)
 	end = httpturns.Public_End {
-		clean          = seen && h == nil && session_clean(r),
+		clean          = dropped && seen && h == nil && session_clean(r),
 		possible_write = !seen || r.possible_write,
 		dials          = int(r.dials),
 		writes         = int(r.writes),

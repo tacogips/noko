@@ -450,6 +450,17 @@ serve_once :: proc(l: ^Listener, reg: ^Registration, cfg: Serve_Config, allocato
 		return
 	}
 	defer record_destroy(&rec)
+	// A stop wins over a deadline that passed at the same time.
+	if stop_requested() {
+		ex.cancelled, ex.slug = true, "cancelled"
+		return
+	}
+	// The signature was checked first. Nothing past the deadline has an effect.
+	if remaining_ms(start, limit_ns) <= 0 {
+		ex.expired, ex.slug = true, "timeout"
+		finish(&ex, client, u16(policy.Status.Timeout), start, limit_ns)
+		return
+	}
 
 	if rec.drop {
 		ex.dropped, ex.slug = true, "dropped"
@@ -467,12 +478,14 @@ serve_once :: proc(l: ^Listener, reg: ^Registration, cfg: Serve_Config, allocato
 	}
 
 	req, _ := admit_request(&rec)
-	out, serr := store_admit(cfg.store, &req, Limits{key_quota = cfg.key_quota, outcome_quota = cfg.outcome_quota}, stop_requested())
+	budget := es.Budget{start = start, limit_ns = limit_ns}
+	out, serr := store_admit(cfg.store, &req, Limits{key_quota = cfg.key_quota, outcome_quota = cfg.outcome_quota}, stop_requested(), budget)
 	if serr == .Cancelled || (serr == .None && out.verdict == .Cancel) {
 		ex.cancelled, ex.slug = true, "cancelled"
 		return
 	}
 	status := admission_status(out, serr)
+	ex.expired = serr == .Expired
 	if serr != .None {
 		ex.slug = es.error_slug(serr)
 	} else {

@@ -1,15 +1,15 @@
 #+test
 package runstore
 
-import fr "../flowrun"
+import fc "../flowcore"
 import rs "../runstate"
 import "core:testing"
 
 // One data step and one agent step are enough: the limit is chosen by the kind
 // and the wave of the ticket.
 @(private = "file")
-limit_plan :: proc() -> ^fr.Plan {
-	plan := new(fr.Plan)
+limit_plan :: proc() -> ^fc.Plan {
+	plan := new(fc.Plan)
 	plan.n_nodes, plan.n_steps = 2, 2
 	plan.nodes[0].kind = .Data
 	plan.nodes[1].kind = .Agent

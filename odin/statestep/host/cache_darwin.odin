@@ -61,6 +61,8 @@ run_cache :: proc(w: ^Work) -> End {
 		workflow_id = w.r.workflow,
 		allowed_scopes = scopes,
 		maintenance_ids = maintained,
+		now_ms = w.r.now_ms,
+		now_data = w.r.now_data,
 	}
 	request := workflowcache.Request {
 		builtin = statestep.op_id(w.r.op),

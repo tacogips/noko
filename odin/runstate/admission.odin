@@ -1,6 +1,6 @@
 package runstate
 
-import fr "../flowrun"
+import fc "../flowcore"
 
 MAX_REVISION :: 4096
 
@@ -21,7 +21,7 @@ Header :: struct {
 	// and Prompt_Retry and refuses Replace_Reserve.
 	prompt_retry: bool,
 	// A run whose plan has a versioned step kind: command, sleep or data (journal
-	// header version 4; see flowrun.plan_versioned), or a dynamic fan-out (header
+	// header version 4; see flowcore.plan_versioned), or a dynamic fan-out (header
 	// version 5). The name is kept so that sibling slices do not conflict. It
 	// never combines with the monitored, prompt repair or stall modes.
 	commands: bool,
@@ -35,7 +35,7 @@ MAX_REPLACEMENTS :: 32
 
 Key :: struct {
 	identity: Identity,
-	ticket: fr.Ticket,
+	ticket: fc.Ticket,
 	attempt: u64,
 }
 
@@ -63,9 +63,9 @@ Guard_Result :: struct {
 
 header_valid :: proc "contextless" (h: Header) -> bool {
 	return h.identity.run_id != 0 && h.identity.definition != [32]u8{} &&
-	       h.identity.policy != [32]u8{} && h.limit > 0 && h.limit <= fr.MAX_BUDGET &&
-	       h.deadline_ms > 0 && h.deadline_ms <= fr.MAX_DEADLINE_MS &&
-	       h.stall_ms <= fr.MAX_DEADLINE_MS && (!h.monitored || h.stall_ms != 0) &&
+	       h.identity.policy != [32]u8{} && h.limit > 0 && h.limit <= fc.MAX_BUDGET &&
+	       h.deadline_ms > 0 && h.deadline_ms <= fc.MAX_DEADLINE_MS &&
+	       h.stall_ms <= fc.MAX_DEADLINE_MS && (!h.monitored || h.stall_ms != 0) &&
 	       (!h.prompt_retry || h.monitored) &&
 	       (!h.commands || !h.monitored && !h.prompt_retry && h.stall_ms == 0) &&
 	       (!h.dynamic_items || h.commands)
@@ -74,16 +74,16 @@ header_valid :: proc "contextless" (h: Header) -> bool {
 // Shape checks alone confer no authority. The scheduler and the committed
 // reservation must independently agree with the worker's complete key.
 worker_slot :: proc "contextless" (
-	h: Header, scheduler: ^fr.Sched, entries: []Active, key: Key, phase: Active_Phase,
+	h: Header, scheduler: ^fc.Sched, entries: []Active, key: Key, phase: Active_Phase,
 ) -> (index: int, ok: bool) {
 	t := key.ticket
 	if scheduler == nil || !scheduler.admitted || scheduler.phase != .Running ||
 	   scheduler.run_id != h.identity.run_id || scheduler.limit != h.limit ||
-	   scheduler.live_n > fr.MAX_CONCURRENCY || len(entries) != int(scheduler.live_n) ||
+	   scheduler.live_n > fc.MAX_CONCURRENCY || len(entries) != int(scheduler.live_n) ||
 	   key.identity != h.identity || t.run_id != h.identity.run_id || key.attempt == 0 ||
 	   t.serial == 0 || t.serial > h.limit || t.serial > scheduler.used ||
-	   t.step >= fr.MAX_STEPS || t.wave >= t.serial || t.item >= item_limit(h) ||
-	   (t.wave == 0 && t.item != 0) || !fr.sched_is_live(scheduler, t) {
+	   t.step >= fc.MAX_STEPS || t.wave >= t.serial || t.item >= item_limit(h) ||
+	   (t.wave == 0 && t.item != 0) || !fc.sched_is_live(scheduler, t) {
 		return 0, false
 	}
 	for entry, i in entries {
@@ -100,7 +100,7 @@ decide_priority :: proc "contextless" (
 ) -> Guard_Result {
 	if sample.cancel {return {priority = .Cancelled}}
 	now := sample.now_ms
-	_, remaining := fr.remaining_ms(h.start_ms, now, h.deadline_ms)
+	_, remaining := fc.remaining_ms(h.start_ms, now, h.deadline_ms)
 	if clock_lost || now < last_ms || !remaining {return {priority = .Timeout}}
 
 	result: Guard_Result
@@ -120,9 +120,9 @@ decide_priority :: proc "contextless" (
 // serial order. Never expose a partially fenced wave to a losing coordinator.
 replacement_wave :: proc "contextless" (
 	entries: []Active, revision, highest_attempt: u64,
-) -> (next: [fr.MAX_CONCURRENCY]Active, high: u64, ok: bool) {
+) -> (next: [fc.MAX_CONCURRENCY]Active, high: u64, ok: bool) {
 	if revision == 0 || revision >= MAX_REVISION-1 || highest_attempt > 2*(revision-1) ||
-	   len(entries) == 0 || len(entries) > fr.MAX_CONCURRENCY {
+	   len(entries) == 0 || len(entries) > fc.MAX_CONCURRENCY {
 		return {}, highest_attempt, false
 	}
 	for entry, i in entries {

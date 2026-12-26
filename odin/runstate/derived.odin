@@ -1,7 +1,7 @@
 package runstate
 
 import "core:crypto/sha2"
-import fr "../flowrun"
+import fc "../flowcore"
 
 SEED_DOMAIN :: "noko.runstate.derived-seed.v1"
 POLICY_DOMAIN :: "noko.runstate.derived-policy.v1"
@@ -32,7 +32,7 @@ seed_base :: proc "contextless" (kind: Seed_Kind) -> u32 {
 // The commitment covers the run, definition, kind, step, base and input.
 // The host records it in the manifest, so a changed seed changes the policy.
 seed_commitment :: proc(identity: Identity, seed: Seed) -> (digest: [32]u8, ok: bool) {
-	if identity.run_id == 0 || u8(seed.kind) > u8(Seed_Kind.Wave) || len(seed.input) > fr.MAX_JOINED_BYTES {
+	if identity.run_id == 0 || u8(seed.kind) > u8(Seed_Kind.Wave) || len(seed.input) > fc.MAX_JOINED_BYTES {
 		return {}, false
 	}
 	ref := result_ref(seed.input)
@@ -81,14 +81,14 @@ put_number :: proc "contextless" (dst: []u8, value: u64) {
 }
 
 // Shape and binding checks. No state is touched.
-seed_valid :: proc(plan: ^fr.Plan, header: Header, seed: Seed) -> bool {
+seed_valid :: proc(plan: ^fc.Plan, header: Header, seed: Seed) -> bool {
 	if plan == nil || !plan.admitted || !header_valid(header) || header.prompt_retry || header.commands || u8(seed.kind) > u8(Seed_Kind.Wave) {
 		return false
 	}
 	zero: [32]u8
 	manifest, grant := seed.manifest, seed.grant
 	if manifest == zero || grant == zero || int(seed.step) >= plan.n_steps ||
-	   len(seed.input) > fr.MAX_JOINED_BYTES || seed_base(seed.kind) >= header.limit {
+	   len(seed.input) > fc.MAX_JOINED_BYTES || seed_base(seed.kind) >= header.limit {
 		return false
 	}
 	step := &plan.steps[seed.step]
@@ -97,9 +97,9 @@ seed_valid :: proc(plan: ^fr.Plan, header: Header, seed: Seed) -> bool {
 		if step.role == .Worker {return false}
 	case .Wave:
 		if step.succ != .Fanout || len(seed.input) != 0 {return false}
-		route := fr.plan_route(plan, seed.step, nil)
-		if route.kind != .Fanout || route.c < 1 || route.c > fr.MAX_CONCURRENCY ||
-		   route.c > route.n || route.n > fr.MAX_ITEMS {return false}
+		route := fc.plan_route(plan, seed.step, nil)
+		if route.kind != .Fanout || route.c < 1 || route.c > fc.MAX_CONCURRENCY ||
+		   route.c > route.n || route.n > fc.MAX_ITEMS {return false}
 	}
 	commitment, ok := seed_commitment(header.identity, seed)
 	return ok && header.identity.policy == derived_policy(seed.manifest, seed.grant, commitment, seed.node_access)
@@ -108,7 +108,7 @@ seed_valid :: proc(plan: ^fr.Plan, header: Header, seed: Seed) -> bool {
 // Checked derived initializer. Only ready state and verified input are seeded.
 // The scheduler stays the sole authority. Nothing is active and no attempt
 // exists. On refusal the output is untouched.
-create_derived :: proc(out: ^Workspace, plan: ^fr.Plan, header: Header, seed: Seed) -> bool {
+create_derived :: proc(out: ^Workspace, plan: ^fc.Plan, header: Header, seed: Seed) -> bool {
 	if out == nil || !seed_valid(plan, header, seed) || !create(out, plan, header) {return false}
 	switch seed.kind {
 	case .Ready:
@@ -118,12 +118,12 @@ create_derived :: proc(out: ^Workspace, plan: ^fr.Plan, header: Header, seed: Se
 			out.input = result_ref(seed.input)
 		}
 	case .Wave:
-		route := fr.plan_route(plan, seed.step, nil)
+		route := fc.plan_route(plan, seed.step, nil)
 		s := &out.scheduler
 		s.has_ready = false
 		s.ready = 0
 		s.has_wave = true
-		s.wave = fr.Wave{id = 1, worker = route.worker, join = route.join, n = route.n, c = route.c}
+		s.wave = fc.Wave{id = 1, worker = route.worker, join = route.join, n = route.n, c = route.c}
 		s.used = 1
 		out.source_step = seed.step
 	}

@@ -1,21 +1,23 @@
 package main
 
 // ITF replay of tests/research_mesh/meshrun.qnt. Every change of the model's
-// phase is made by odin/meshserve.run_step and compared with the model.
+// phase is made by odin/meshserve.run_step and compared with the model. Every
+// claim and handoff asks odin/meshserve.may_start with the stop signal of the
+// decoded operations, which is compared with the model's.
 
 import "core:mem"
 import "core:os"
 import q "../../../vendor/raven/quint-odin"
 import serve "../../../odin/meshserve"
 
-STATE_VARS := [?]string{"inp", "phase", "drone", "mine", "up", "launches", "results", "ended", "cause", "lastRefused"}
+STATE_VARS := [?]string{"inp", "phase", "drone", "mine", "up", "stopping", "launches", "results", "ended", "cause", "lastRefused"}
 INPUT_FIELDS := [?]string{"op", "ev"}
 
 // In serve.Phase order, then "none".
 PHASES := [?]string{"pending", "running", "cancelling", "terminal", "none"}
 EVENTS := [?]string{"claim", "cancel", "notLaunched", "settle"}
 
-Op :: enum {Init, Admit, Event, Refused, Other}
+Op :: enum {Init, Admit, Event, Refused, Handoff, Stop, Held, Restart, Other}
 
 Step :: struct {
 	op:    Op,
@@ -23,7 +25,8 @@ Step :: struct {
 }
 
 State :: struct {
-	phase: int,
+	phase:    int,
+	stopping: bool,
 }
 
 fault :: proc(detail: string) -> q.Decode_Error {
@@ -61,7 +64,11 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (step: Step, err: q.De
 	case "admit": step.op = .Admit
 	case "event": step.op = .Event
 	case "refused": step.op = .Refused
-	case "insert", "launch", "finish", "look", "kill", "restart": step.op = .Other
+	case "handoff": step.op = .Handoff
+	case "stop": step.op = .Stop
+	case "held": step.op = .Held
+	case "restart": step.op = .Restart
+	case "launch", "finish", "look", "kill": step.op = .Other
 	case: return step, fault("unknown operation")
 	}
 	if step.op == .Event || step.op == .Refused {
@@ -81,7 +88,11 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: State, err: q.De
 	if code < 0 {
 		return e, fault("unknown phase")
 	}
-	return State{code}, nil
+	stopping, se := q.expect_bool(q.field_value(row, "stopping"))
+	if se != nil {
+		return e, q.in_field(se, "stopping")
+	}
+	return State{phase = code, stopping = stopping}, nil
 }
 
 apply_init :: proc(s: ^State, step: Step) -> bool {
@@ -105,6 +116,9 @@ apply_step :: proc(s: ^State, step: Step) -> bool {
 		if s.phase >= len(serve.Phase) {
 			return false
 		}
+		if step.event == .Claim && !serve.may_start(s.stopping, 0, 1) {
+			return false
+		}
 		next, ok := serve.run_step(serve.Phase(s.phase), step.event)
 		if !ok {
 			return false
@@ -118,13 +132,23 @@ apply_step :: proc(s: ^State, step: Step) -> bool {
 		if ok {
 			return false
 		}
+	case .Handoff:
+		return serve.may_start(s.stopping, 0, 1)
+	case .Stop:
+		s.stopping = true
+	case .Held:
+		return !serve.may_start(s.stopping, 0, 1)
+	case .Restart:
+		s.stopping = false
 	case .Other:
 	}
 	return true
 }
 
 compare :: proc(s: ^State, e: State, diffs: ^[dynamic]q.Field_Diff) -> bool {
-	return q.check_field(diffs, "phase", e.phase, s.phase)
+	phase := q.check_field(diffs, "phase", e.phase, s.phase)
+	stopping := q.check_field(diffs, "stopping", e.stopping, s.stopping)
+	return phase && stopping
 }
 
 action_name :: proc(step: Step) -> string {

@@ -1,7 +1,7 @@
 package main
 
-// Replays calls.qnt traces against the two decisions of production code,
-// workflowcall.decide and workflowcall.settle. It owns neither rule: it plays
+// Replays calls.qnt traces against the decisions of production code,
+// workflowcall.try_state, decide_call, consumed_end and settle. It owns none: it plays
 // the environment (the stored tries, the child, a dead owner and a cancel) and
 // compares every state field after every step.
 
@@ -12,8 +12,8 @@ import q "../../../vendor/raven/quint-odin"
 import wc ".."
 
 State :: struct {
-	tries: [wc.MAX_TRIES]wc.Try_State,
-	up: bool,
+	tries: [wc.MAX_TRIES]int, // the model's stored cells
+	up, acked: bool,
 	step, at, action, child, effect, starts, outcome: int,
 	repeatable, stopped: bool,
 }
@@ -47,18 +47,15 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Dec
 decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: State, err: q.Decode_Error) {
 	r := q.expect_record(q.field_value(row, "cur")) or_return
 	q.require_exact_fields(r, {"tries", "up", "step", "at", "action", "child", "effect", "starts", "repeatable",
-	                           "stopped", "outcome"}) or_return
+	                           "stopped", "outcome", "acked"}) or_return
 	cells := q.expect_list(q.field_value(r, "tries")) or_return
 	if len(cells) != wc.MAX_TRIES {return e, bad("tries")}
 	for cell, i in cells {
 		n := q.expect_int(cell, int) or_return
-		switch n {
-		case 0: e.tries[i] = .Absent
-		case 1: e.tries[i] = .Debris
-		case 2: e.tries[i] = .Published
-		case: return e, bad("try")
-		}
+		if n < 0 || n > 4 {return e, bad("try")}
+		e.tries[i] = n
 	}
+	e.acked = flag(r, "acked") or_return
 	e.up = flag(r, "up") or_return
 	e.step = number(r, "step") or_return
 	e.at = number(r, "at") or_return
@@ -74,17 +71,30 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: State, err: q.De
 
 apply_init :: proc(s: ^State, a: Action) -> bool {
 	if a.op != "init" || (count > 0 && steps == 0) {return false}
-	s^ = {up = true, repeatable = a.repeatable}
+	s^ = {up = true, acked = true, repeatable = a.repeatable}
 	count += 1
 	steps = 0
 	return true
+}
+
+// What the host would read from one stored cell, judged by production.
+probe :: proc(cell: int) -> wc.Try_State {
+	switch cell {
+	case 1: return wc.try_state(.Valid, .Absent)
+	case 2: return wc.try_state(.Valid, .Present)
+	case 3: return wc.try_state(.Damaged, .Absent)
+	case 4: return wc.try_state(.Damaged, .Present)
+	}
+	return wc.try_state(.Missing, .Absent)
 }
 
 apply_step :: proc(s: ^State, a: Action) -> bool {
 	steps += 1
 	switch a.op {
 	case "look":
-		action, try := wc.decide(s.tries)
+		tries: [wc.MAX_TRIES]wc.Try_State
+		for cell, i in s.tries {tries[i] = probe(cell)}
+		action, try := wc.decide_call(tries)
 		switch action {
 		case .Create: s.action, s.at, s.step = 1, try, 1
 		case .Reopen:
@@ -93,10 +103,17 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 				if s.repeatable {s.starts += 1} else {s.child, s.effect = 4, 2}
 			}
 		case .Refuse: s.action, s.at, s.step, s.outcome = 3, try, 3, 2
-		case .Uncertain: return false
+		case .Uncertain: s.action, s.at, s.step, s.outcome = 4, try, 3, 4
 		}
-	case "reserve": s.tries[s.at] = .Debris
-	case "publish": s.tries[s.at], s.child, s.step = .Published, 1, 2
+	case "reserve": s.tries[s.at] = 1
+	case "publish": s.tries[s.at], s.child, s.step = 2, 1, 2
+	case "unacked": s.acked = false
+	case "damage":
+		if a.value < 0 || a.value >= wc.MAX_TRIES {return false}
+		s.tries[a.value] += 2
+	case "forget":
+		if a.value < 0 || a.value >= wc.MAX_TRIES || s.tries[a.value] != 1 {return false}
+		s.tries[a.value] = 0
 	case "launch": s.effect, s.starts = 1, s.starts + 1
 	case "effect_end": s.effect = 2
 	case "child_end":
@@ -110,7 +127,7 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 		case 4: end = .Uncertain
 		case: return false
 		}
-		outcome, _ := wc.settle(end, s.stopped, 1, 16)
+		outcome, _ := wc.settle(wc.consumed_end(end, s.acked), s.stopped, 1, 16)
 		switch outcome {
 		case .Done: s.outcome = 1
 		case .Failed: s.outcome = 2
@@ -119,7 +136,7 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 		}
 		s.step = 3
 	case "cancel": s.stopped = true
-	case "crash": s.up, s.step, s.action, s.stopped = false, 0, 0, false
+	case "crash": s.up, s.step, s.action, s.stopped, s.acked = false, 0, 0, false, true
 	case "recover": s.up = true
 	case: return false
 	}
@@ -138,6 +155,7 @@ compare :: proc(s: ^State, e: State, diffs: ^[dynamic]q.Field_Diff) -> bool {
 	ok = q.check_field(diffs, "repeatable", e.repeatable, s.repeatable) && ok
 	ok = q.check_field(diffs, "stopped", e.stopped, s.stopped) && ok
 	ok = q.check_field(diffs, "outcome", e.outcome, s.outcome) && ok
+	ok = q.check_field(diffs, "acked", e.acked, s.acked) && ok
 	return ok
 }
 

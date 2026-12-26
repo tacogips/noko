@@ -1,28 +1,31 @@
 #+build darwin
 // Driver of tests/app_shell/check.py. Every mode prints one JSON object per line
 // and judges nothing: the expected values are in check.py. No window is ever
-// shown, no menu is opened and HOME must lie below the given scratch folder.
+// shown, no menu is opened and HOME must be a private folder directly in the given
+// scratch folder.
 //
-// usage: driver pixels|native|status|runs SCRATCH
+// usage: driver pixels|native|status|runs|records|session SCRATCH
 package main
 
 import "core:fmt"
 import "core:os"
-import "core:strings"
+import "core:reflect"
 import "core:sys/posix"
 import "core:time"
 
 import appmodel "../../../odin/appmodel"
 import runs_screen "../../../odin/appscreens/runs"
-import appservice "../../../odin/appservice"
 import appshell "../../../odin/appshell"
 import runhome "../../../odin/runhome"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
 import status_item "../../../vendor/emaki/odin/gekko/status_item"
 import ui "../../../vendor/emaki/odin/gekko/ui"
 import window "../../../vendor/emaki/odin/gekko/window"
+import kit "../kit"
 
 WAIT :: 30 * time.Second
+// The live session of runs: the periods of a hidden window.
+LIVE :: kit.Config{grace_ms = 10_000, visible = false}
 
 main :: proc() {
 	os.exit(run(os.args[1:]))
@@ -34,15 +37,19 @@ fail :: proc(why: string) -> int {
 }
 
 run :: proc(args: []string) -> int {
-	if len(args) != 2 {return fail("usage: driver pixels|native|status|runs SCRATCH")}
+	if len(args) != 2 {return fail("usage: driver pixels|native|status|runs|records|session SCRATCH")}
 	home := string(posix.getenv("HOME"))
-	below := strings.concatenate({args[1], "/"}, context.temp_allocator)
-	if !strings.has_prefix(home, below) {return fail("HOME is not below the scratch folder")}
+	if why := kit.check_home(home, args[1], context.temp_allocator); why != .None {
+		fmt.eprintfln("driver: HOME refused: %v", why)
+		return 1
+	}
 	switch args[0] {
 	case "pixels": return pixels()
 	case "native": return native()
 	case "status": return status()
 	case "runs": return runs(home)
+	case "records": return records()
+	case "session": return kit.session_control({LIVE}, home, args[1])
 	}
 	return fail("unknown mode")
 }
@@ -131,6 +138,14 @@ bar_ink :: proc(p: ^paint.Pixels, scale: int) -> int {
 	return n
 }
 
+Shot :: struct {
+	shot:                                     string,
+	scale, width, height:                     int,
+	sidebar, canvas:                          [4]u8,
+	bar_ink, row_targets, commands, labels: int,
+	held_rows:                              int, // in the model the capture drew
+}
+
 shot :: proc(sh: ^appshell.Shell, scale: int, name: string) -> bool {
 	p, err := appshell.shell_capture(sh, 1380, 840, f64(scale))
 	if err != .None {
@@ -138,17 +153,19 @@ shot :: proc(sh: ^appshell.Shell, scale: int, name: string) -> bool {
 		return false
 	}
 	defer paint.release(&p)
-	fmt.println(
-		`{"shot":"`, name, `","scale":`, scale, `,"width":`, p.width, `,"height":`, p.height,
-		`,"sidebar":`, pixel(&p, 10 * scale, 400 * scale),
-		`,"canvas":`, pixel(&p, 210 * scale, 5 * scale),
-		`,"bar_ink":`, bar_ink(&p, scale),
-		`,"row_targets":`, row_targets(sh),
-		`,"commands":`, len(ui.window_commands(&sh.scene)),
-		`,"labels":`, sh.frame.label_count,
-		`}`, sep = "",
-	)
-	return true
+	// Only its length is read, and nothing newer is taken.
+	data, held := appmodel.model_data(&sh.model, runs_screen.SCREEN.source.id, runs_screen.Data)
+	if !held {
+		fmt.eprintln("driver: the capture holds no runs")
+		return false
+	}
+	return kit.emit(Shot{
+		shot = name, scale = scale, width = p.width, height = p.height,
+		sidebar = pixel(&p, 10 * scale, 400 * scale), canvas = pixel(&p, 210 * scale, 5 * scale),
+		bar_ink = bar_ink(&p, scale), row_targets = row_targets(sh),
+		commands = len(ui.window_commands(&sh.scene)), labels = sh.frame.label_count,
+		held_rows = len(data.rows),
+	}, context.temp_allocator)
 }
 
 pixels :: proc() -> int {
@@ -222,6 +239,11 @@ native_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Reside
 	return appshell.shell_turn(event, sh)
 }
 
+Native_Line :: struct {
+	failure:                                   string,
+	frames, ended, failed, shown, forbidden: int,
+}
+
 native :: proc() -> int {
 	desk := appshell.Desk {
 		pump = nap,
@@ -232,14 +254,13 @@ native :: proc() -> int {
 	state := Native{sh = sh}
 	sh.intents.open = true
 	result := window.run_resident_unattended(native_turn, &state)
-	fmt.println(
-		`{"failure":"`, result.failure, `","frames":`, state.frames, `,"ended":`, state.ended,
-		`,"failed":`, state.failed, `,"shown":`, state.shown,
-		`,"forbidden":`, window.unattended_forbidden_count(), `}`, sep = "",
-	)
+	written := kit.emit(Native_Line{
+		failure = reflect.enum_string(result.failure), frames = state.frames, ended = state.ended,
+		failed = state.failed, shown = state.shown, forbidden = int(window.unattended_forbidden_count()),
+	}, context.temp_allocator)
 	// A stalled scope keeps the window and its hooks: nothing may be freed then.
 	if result.failure == .None {shell_close(hub, sh)}
-	return 0
+	return 0 if written else 1
 }
 
 // ---- status item, in no menu bar ---------------------------------------------
@@ -294,6 +315,12 @@ status_run :: proc(
 	return {}
 }
 
+Status_Line :: struct {
+	failure, begin, attach:  string,
+	updates:                 int,
+	first, second, detach:   string,
+}
+
 status :: proc() -> int {
 	state: Status
 	desk := appshell.Desk {
@@ -311,40 +338,36 @@ status :: proc() -> int {
 	defer shell_close(hub, sh)
 	state.hub = hub
 	result := appshell.shell_run(sh)
-	fmt.println(
-		`{"failure":"`, result.failure, `","begin":"`, state.begin, `","attach":"`, state.attached,
-		`","updates":`, state.count, `,"first":"`, state.updates[0], `","second":"`, state.updates[1],
-		`","detach":"`, state.detached, `"}`, sep = "",
-	)
-	return 0
+	written := kit.emit(Status_Line{
+		failure = reflect.enum_string(result.failure), begin = reflect.enum_string(state.begin),
+		attach = reflect.enum_string(state.attached), updates = state.count,
+		first = reflect.enum_string(state.updates[0]), second = reflect.enum_string(state.updates[1]),
+		detach = reflect.enum_string(state.detached),
+	}, context.temp_allocator)
+	return 0 if written else 1
 }
 
 // ---- real store, hub and supervisor ------------------------------------------
 
-// Takes snapshots until the run has the state. False after WAIT.
-wait_for :: proc(model: ^appmodel.Model, number: u64, state: runhome.State) -> bool {
-	start := time.tick_now()
-	for time.tick_since(start) < WAIT {
-		_ = appmodel.model_take(model)
-		if data, ok := appmodel.model_data(model, "runs", runs_screen.Data); ok && !data.loading {
-			for row in data.rows {
-				if row.number == number && row.state == state {return true}
-			}
-		}
-		time.sleep(10 * time.Millisecond)
+has_row :: proc(data: ^runs_screen.Data, number: u64, state: runhome.State) -> bool {
+	for row in data.rows {
+		if row.number == number && row.state == state {return true}
 	}
 	return false
 }
 
-print_rows :: proc(model: ^appmodel.Model) {
-	data, ok := appmodel.model_data(model, "runs", runs_screen.Data)
-	if !ok {return}
+Row_Line :: struct {
+	run:             u64,
+	workflow, state: string,
+}
+
+// The rows, oldest first. False at the first line that was not written.
+print_rows :: proc(data: ^runs_screen.Data, memory: kit.Memory) -> bool {
 	#reverse for &row in data.rows {
-		fmt.println(
-			`{"run":`, row.number, `,"workflow":"`, string(row.workflow[:row.workflow_n]),
-			`","state":"`, runhome.state_name(row.state), `"}`, sep = "",
-		)
+		line := Row_Line{row.number, string(row.workflow[:row.workflow_n]), runhome.state_name(row.state)}
+		if !kit.emit_step(line, memory) {return false}
 	}
+	return true
 }
 
 wait_outcome :: proc(model: ^appmodel.Model, ticket: u64) -> (appmodel.Outcome, bool) {
@@ -359,38 +382,133 @@ wait_outcome :: proc(model: ^appmodel.Model, ticket: u64) -> (appmodel.Outcome, 
 	return {}, false
 }
 
-// Run 1 has ended and run 2 is held by its agent; check.py made both.
-follow :: proc(hub: ^appmodel.Hub, model: ^appmodel.Model) -> int {
-	if !wait_for(model, 2, .Running) || !wait_for(model, 1, .Completed) {
-		print_rows(model)
+Code_Line :: struct {
+	code: u8,
+}
+
+// What the steps of follow read and ask.
+View :: struct {
+	ctx:    rawptr, // lifetime: owned by the caller of follow_rows
+	// The rows before the cancel, or after it; borrowed until the next call of
+	// either procedure. ok false: they were not shown in time.
+	rows:   proc(ctx: rawptr, cancelled: bool) -> (data: ^runs_screen.Data, ok: bool),
+	cancel: proc(ctx: rawptr, run: u64) -> (code: u8, ok: bool),
+}
+
+// The rows, only then the cancel of run 2, its outcome and the rows after it.
+follow_rows :: proc(view: View, memory: kit.Memory) -> int {
+	data, ok := view.rows(view.ctx, false)
+	if !ok {
+		if data != nil {_ = print_rows(data, memory)}
 		return fail("the runs were not shown")
 	}
-	print_rows(model)
-	ticket, posted := appmodel.hub_post(hub, 0, runs_screen.VERB_CANCEL, 2)
-	if !posted {return fail("the cancel was refused")}
-	outcome, done := wait_outcome(model, ticket)
+	if !print_rows(data, memory) {return 1}
+	code, done := view.cancel(view.ctx, 2)
 	if !done {return fail("no outcome")}
-	fmt.println(`{"code":`, outcome.code, `}`, sep = "")
-	if !wait_for(model, 2, .Cancelled) {
-		print_rows(model)
+	if !kit.emit_step(Code_Line{code}, memory) {return 1}
+	data, ok = view.rows(view.ctx, true)
+	if !ok {
+		if data != nil {_ = print_rows(data, memory)}
 		return fail("run 2 did not show cancelled")
 	}
-	print_rows(model)
+	return 0 if print_rows(data, memory) else 1
+}
+
+// Takes snapshots until run 2 is held and run 1 has ended, or run 2 is
+// cancelled. check.py made both.
+live_rows :: proc(ctx: rawptr, cancelled: bool) -> (data: ^runs_screen.Data, ok: bool) {
+	s := (^kit.Session)(ctx)
+	start := time.tick_now()
+	for time.tick_since(start) < WAIT {
+		_ = appmodel.model_take(&s.model)
+		got, has := appmodel.model_data(&s.model, "runs", runs_screen.Data)
+		data = got if has else nil
+		if has && !got.loading {
+			if cancelled && has_row(got, 2, .Cancelled) {return got, true}
+			if !cancelled && has_row(got, 2, .Running) && has_row(got, 1, .Completed) {return got, true}
+		}
+		time.sleep(10 * time.Millisecond)
+	}
+	return data, false
+}
+
+live_cancel :: proc(ctx: rawptr, run: u64) -> (code: u8, ok: bool) {
+	s := (^kit.Session)(ctx)
+	ticket, posted := appmodel.hub_post(s.hub, 0, runs_screen.VERB_CANCEL, run)
+	if !posted {
+		fmt.eprintln("driver: the cancel was refused")
+		return
+	}
+	outcome := wait_outcome(&s.model, ticket) or_return
+	return outcome.code, true
+}
+
+follow :: proc(s: ^kit.Session, user: rawptr) -> int {
+	return follow_rows({ctx = s, rows = live_rows, cancel = live_cancel}, kit.live_memory())
+}
+
+// ---- the steps of follow under refused output --------------------------------
+
+Control :: struct {
+	before, after: ^runs_screen.Data, // lifetime: owned by the caller of traced
+	memory:        kit.Memory,
+	steps:         ^kit.Steps, // lifetime: owned by the caller of traced
+}
+
+noted_rows :: proc(ctx: rawptr, cancelled: bool) -> (data: ^runs_screen.Data, ok: bool) {
+	c := (^Control)(ctx)
+	return c.after if cancelled else c.before, true
+}
+
+noted_cancel :: proc(ctx: rawptr, run: u64) -> (code: u8, ok: bool) {
+	kit.note_request((^Control)(ctx).steps, "cancel", run)
+	return 0, true
+}
+
+follow_control :: proc(s: ^kit.Session, user: rawptr) -> int {
+	c := (^Control)(user)
+	return follow_rows({ctx = c, rows = noted_rows, cancel = noted_cancel}, c.memory)
+}
+
+synthetic_row :: proc(number: u64, workflow: string, state: runhome.State) -> (row: runs_screen.Row) {
+	row.number, row.state = number, state
+	row.workflow_n = copy(row.workflow[:], workflow)
+	return
+}
+
+// A row before the cancel, the code line after it and the last row, each not
+// written whole; then every line through short writes. check.py holds what each
+// must have done.
+records :: proc() -> int {
+	// Quotes and a line separator, which stay inside their record.
+	QUOTED :: "the \"daily\"\u2028plan"
+	before := [?]runs_screen.Row{synthetic_row(2, "ask", .Running), synthetic_row(1, QUOTED, .Completed)}
+	after := [?]runs_screen.Row{synthetic_row(2, "ask", .Cancelled), synthetic_row(1, QUOTED, .Completed)}
+	first := runs_screen.Data{rows = before[:]}
+	second := runs_screen.Data{rows = after[:]}
+	cases := [?]struct {
+		name:          string,
+		whole, prefix: int,
+		step:          int,
+	}{
+		{"first row cut", 0, 5, max(int)},
+		{"second row unended", 1, kit.ALL, max(int)},
+		{"code unended", 2, kit.ALL, max(int)},
+		{"last row cut", 4, 5, max(int)},
+		{"short writes", kit.ALL, 0, 3},
+	}
+	for c in cases {
+		writer := kit.Faulty{whole = c.whole, prefix = c.prefix, step = c.step}
+		noted: kit.Steps
+		control := Control{before = &first, after = &second, memory = kit.live_memory(), steps = &noted}
+		control.memory.out = kit.faulty(&writer)
+		if !kit.traced(c.name, LIVE, follow_control, &control, &noted) {return 1}
+	}
 	return 0
 }
 
 runs :: proc(home: string) -> int {
-	supervisor, opened := appservice.open(posix.FD(-1), appservice.DEFAULT_TIMING, context.allocator)
-	if !opened {return fail("no supervisor")}
 	sources := [?]appmodel.Source{runs_screen.SCREEN.source}
-	hub, made := appmodel.hub_create({home = home}, sources[:], context.allocator)
-	if !made {return fail("no hub")}
-	if appservice.spawn(supervisor, appmodel.hub_service(hub)) != .None {return fail("no worker")}
-	model := appmodel.Model{hub = hub}
-	code := follow(hub, &model)
-	// The process ends here: a worker that did not stop keeps the hub.
-	if !appservice.shutdown(supervisor, 10_000) {return fail("the worker did not stop")}
-	appmodel.model_destroy(&model)
-	appmodel.hub_destroy(hub)
+	code, _ := kit.session_run(kit.production(), LIVE, {home = home}, sources[:], follow, nil)
 	return code
 }

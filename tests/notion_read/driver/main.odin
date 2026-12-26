@@ -82,12 +82,18 @@ main :: proc() {
 		if stored != .Ok {die(auth.status_text(stored))}
 		os.exit(0)
 	}
-	if os.args[2] != "cli" {die("usage")}
+	// "operation <account> <name> <json>" calls the exported read, not the CLI.
+	direct := os.args[2] == "operation"
+	if direct ? len(os.args) != 6 : os.args[2] != "cli" {die("usage")}
 
 	out: notion.Sink
-	request, parsed := notion.cli_parse(os.args[3:])
-	if !parsed {die("arguments")}
-	if code, done := notion.cli_refuse(&request, &out); done {finish(&out, code)}
+	request: notion.Request
+	if !direct {
+		parsed: bool
+		request, parsed = notion.cli_parse(os.args[3:])
+		if !parsed {die("arguments")}
+		if code, done := notion.cli_refuse(&request, &out); done {finish(&out, code)}
+	}
 
 	action: posix.sigaction_t
 	action.sa_handler = stop
@@ -95,16 +101,18 @@ main :: proc() {
 	posix.sigaction(.SIGINT, &action, nil)
 
 	token: string
-	switch request.input {
+	if !direct {switch request.input {
 	case .None:
 	case .Token:
 		token = strings.trim_right(read_input(), "\r\n ")
 	case .Json:
 		request.json = read_input()
+	}}
+	if !direct {
+		if code, done := notion.cli_check(&request, token, &out); done {finish(&out, code)}
 	}
-	if code, done := notion.cli_check(&request, token, &out); done {finish(&out, code)}
 
-	login := request.verb == .Login
+	login := !direct && request.verb == .Login
 	store, st := auth.open(config.root, login)
 	if st != .Ok && st != .Absent {die(auth.status_text(st))}
 
@@ -136,6 +144,30 @@ main :: proc() {
 		client = &client,
 		cancel = &cancel,
 		now = proc(_: rawptr) -> i64 {return time.time_to_unix(time.now())},
+	}
+	if direct {
+		op, known := notion.operation_find(os.args[4])
+		if !known {die("operation")}
+		plan: notion.Plan
+		if notion.plan_open(&plan, op, os.args[5]).status != .Ok {die("plan")}
+		// What the caller already holds stays in front of the value.
+		notion.put(&out, "prefix:")
+		fault := notion.run_operation(&env, os.args[3], &plan, &out)
+		notion.plan_close(&plan)
+		if fault.status != .Ok {
+			// The code's bytes are never written: only which of three shapes it has.
+			shape := "other"
+			if fault.code_n == 0 && fault.code == {} {
+				shape = "none"
+			} else if string(fault.code[:fault.code_n]) == "validation_error" {
+				shape = "kept"
+			}
+			fmt.eprintfln("fault %v status=%d code=%s message=%s", fault.status, fault.http_status, shape,
+				string(fault.message[:fault.message_n]))
+		}
+		if out.failed {die("output")}
+		os.write_string(os.stdout, strings.to_string(out.b))
+		os.exit(fault.status == .Ok ? 0 : 1)
 	}
 	code := notion.cli_run(&env, &request, token, &out)
 	finish(&out, code)

@@ -12,13 +12,13 @@ provider, account, network, user folder or desktop is used.
 The zero-read, load count and settlement faults are asserted by the Odin tests in
 odin/cmd/noko. Standard library only.
 """
+import contextlib
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import select
 import shutil
 import socket
 import subprocess
@@ -27,6 +27,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.append(str(ROOT / "tests"))
+import owned  # noqa: E402
 from noko_simulation import run_dir  # noqa: E402
 
 USAGE = "usage: noko workflow serve --loop-views DEFINITION ID@REV [ID@REV ...] --store ROOT --once\n"
@@ -127,12 +129,13 @@ class Host:
         args = [str(noko), "workflow", "serve", "--loop-views", definition, *grants, "--store", str(store), "--once"]
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      env=ENV, cwd=RUN)
-        self.proc.stdin.write(stdin if stdin is not None else self.token.encode() + b"\n")
-        self.proc.stdin.close()
-        ready = select.select([self.proc.stdout], [], [], 20)[0]
-        self.line = self.proc.stdout.readline().decode() if ready else ""
-        m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
-        self.port = int(m.group(1)) if m else None
+        owned.reap_at_exit(self.proc)
+
+        secret = stdin if stdin is not None else self.token.encode() + b"\n"
+        # Given stdin, the frame is wrong and the host is expected to refuse it.
+        self.line, self.port, failure, self.left = owned.announce(self.proc, secret, refusable=stdin is not None)
+        if failure:
+            check(False, f"host start: {failure}")
 
     def request(self, raw):
         with socket.create_connection(("127.0.0.1", self.port), timeout=20) as s:
@@ -159,18 +162,29 @@ class Host:
         return self.request(head.encode() + data)
 
     def finish(self, timeout=30):
-        try:
-            code = self.proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            code = None
-        out = self.proc.stdout.read().decode("utf-8", "replace")
-        err = self.proc.stderr.read().decode("utf-8", "replace")
-        self.proc.stdout.close()
-        self.proc.stderr.close()
+        """(exit code, rest of stdout, stderr). The code is None for a host that
+        had to be killed."""
+        ended = self.left or owned.settle(self.proc, timeout)
+        out = ended.out.decode("utf-8", "replace")
+        err = ended.err.decode("utf-8", "replace")
         STREAMS.append(self.line + out + err)
-        return code, out, err
+        check(not ended.errors, f"host cleanup: {ended.errors}")
+        return (None if ended.timed_out else ended.code), out, err
+
+    def exchanging(self):
+        """finish() is still due after the block. If it raises, the host is
+        reaped at once and its output kept for the token check."""
+        return kept(self)
+
+
+@contextlib.contextmanager
+def kept(host):
+    try:
+        with owned.exchanging(host.proc):
+            yield
+    except BaseException as error:
+        STREAMS.append(host.line + (error.left.out + error.left.err).decode("utf-8", "replace"))
+        raise
 
 
 def ask(noko, store, ids, document, variables=None, definition=None, grants=None):
@@ -182,7 +196,8 @@ def ask(noko, store, ids, document, variables=None, definition=None, grants=None
     body = {"query": document}
     if variables is not None:
         body["variables"] = variables
-    reply = host.post(json.dumps(body))
+    with host.exchanging():
+        reply = host.post(json.dumps(body))
     code, out, err = host.finish()
     check(code == 0 and out == "", f"host exit {code} {out!r} {err!r}")
     STREAMS.append(reply)
@@ -318,17 +333,19 @@ def refusals(noko, store):
     check(eight == {f"a{i}": {"sessions": 1} for i in range(8)}, f"eight roots are within the budget: {eight}")
     host = Host(noko, store.definition, store.grants(2), store.path)
     if check(host.port is not None, "duplicate key host starts"):
-        reply = host.post('{"query":"{ loopSessions { sessionId } }","query":"{ loopSessions { status } }"}')
+        with host.exchanging():
+            reply = host.post('{"query":"{ loopSessions { sessionId } }","query":"{ loopSessions { status } }"}')
         code, out, _ = host.finish()
         check(code == 0 and out == "" and '"loopSessions"' not in reply, f"duplicate request key: {code} {reply[:200]}")
         STREAMS.append(reply)
     host = Host(noko, store.definition, store.grants(2), store.path)
     if check(host.port is not None, "single request host starts"):
-        first = host.post(json.dumps({"query": two}))
-        try:
-            second = host.post(json.dumps({"query": two}))
-        except OSError:
-            second = ""
+        with host.exchanging():
+            first = host.post(json.dumps({"query": two}))
+            try:
+                second = host.post(json.dumps({"query": two}))
+            except OSError:
+                second = ""
         host.finish()
         check('"sessionId":"2"' in first and "sessionId" not in second, f"a second request was served: {second[:100]}")
         STREAMS.extend([first, second])
@@ -389,11 +406,12 @@ def transport(noko, store, deadline):
         if not check(host.port is not None, f"{label}: host starts"):
             host.finish(5)
             continue
-        first = send(host)
-        try:
-            second = host.post(two)
-        except OSError:
-            second = ""
+        with host.exchanging():
+            first = send(host)
+            try:
+                second = host.post(two)
+            except OSError:
+                second = ""
         host.finish()
         check(" 401 " in first.split("\r\n")[0] and "sessionId" not in first, f"{label}: {first[:100]}")
         check("sessionId" not in second, f"{label}: the attempt was not spent")
@@ -401,7 +419,8 @@ def transport(noko, store, deadline):
     # A client that connects and closes before sending any byte spends the attempt.
     host = Host(noko, store.definition, store.grants(2), store.path)
     if check(host.port is not None, "silent client host starts"):
-        socket.create_connection(("127.0.0.1", host.port), timeout=20).close()
+        with host.exchanging():
+            socket.create_connection(("127.0.0.1", host.port), timeout=20).close()
         code, out, err = host.finish()
         check(code == 1 and out == "" and '"data"' not in err, f"silent client: {code} {out!r} {err!r}")
     else:
@@ -588,15 +607,12 @@ def replaced_before_confirmation(probe, store):
         p = subprocess.Popen([str(probe), str(store.path), "20", str(revision(store.path, 20)), store.definition],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=RUN)
         try:
-            ready = select.select([p.stdout], [], [], 20)[0]
-            first = p.stdout.readline().decode() if ready else ""
+            first = owned.read_line(p.stdout).decode("utf-8", "replace")
             check(first == "loaded 2\n", f"probe {label} load: {first!r}")
             edit()
             out, err = p.communicate(b"\n", timeout=30)
         finally:
-            if p.poll() is None:
-                p.kill()
-                p.wait()
+            owned.reap([p], grace=0.0)
             restore()
         check(p.returncode == 0 and out.decode() == want, f"probe {label}: {p.returncode} {out!r} {err!r}")
     # Every reader allocation fails once. No partial set is ever exposed.

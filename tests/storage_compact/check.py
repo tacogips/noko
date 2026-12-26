@@ -7,13 +7,16 @@ WORK must not exist. Every HOME, TMPDIR and working directory lives below it.
 Sizes and page counts are compared with an independent SQLite reading. A
 writer that must hold SQLite locks runs in its own process.
 """
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import sys
+import time
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 
@@ -266,6 +269,62 @@ def check_output_failure(f):
         assert p.returncode == 1 and b"writing the result failed" in p.stderr, (p.returncode, p.stderr)
 
 
+def full_pipe():
+    """A pipe that takes nothing more; both ends belong to the caller."""
+    read_end, write_end = os.pipe()
+    try:
+        os.set_blocking(write_end, False)
+        for chunk in (b"\0" * 4096, b"\0"):
+            try:
+                while True:
+                    os.write(write_end, chunk)
+            except BlockingIOError:
+                pass
+        os.set_blocking(write_end, True)
+    except BaseException:
+        try:
+            os.close(read_end)
+        finally:
+            os.close(write_end)
+        raise
+    return read_end, write_end
+
+
+def check_output_interrupted(f):
+    """A signal while the finished report waits on a full stream: a bounded
+    failure, the stream's flags as before and no child left."""
+    for output in ("json", "text"):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            what = (output, signal.Signals(sig).name)
+            read_end, write_end = full_pipe()
+            p = None
+            try:
+                flags = fcntl.fcntl(write_end, fcntl.F_GETFL)
+                p = subprocess.Popen(f.command("--output", output), env=f.env(), cwd=f.home,
+                                     stdin=subprocess.DEVNULL, stdout=write_end, stderr=subprocess.PIPE)
+                end = time.monotonic() + 30
+                while not fcntl.fcntl(write_end, fcntl.F_GETFL) & os.O_NONBLOCK:
+                    assert time.monotonic() < end and p.poll() is None, ("never delivering", what)
+                    time.sleep(0.002)
+                p.send_signal(sig)
+                # Well inside the delivery's ten second bound, so the signal ended it.
+                _, err = p.communicate(timeout=5)
+                assert p.returncode == 1 and b"report" in err, (what, p.returncode, err)
+                assert fcntl.fcntl(write_end, fcntl.F_GETFL) == flags, ("flags not restored", what)
+            finally:
+                try:
+                    if p is not None:
+                        if p.poll() is None:
+                            p.kill()
+                        p.wait(timeout=60)
+                        p.stderr.close()
+                finally:
+                    try:
+                        os.close(read_end)
+                    finally:
+                        os.close(write_end)
+
+
 def check_config(f):
     config = f.home / ".config" / "noko" / "config.toml"
     put(config, b"[paths]\n")
@@ -432,7 +491,8 @@ def main():
     if len(sys.argv) != 5 or not (sys.argv[2] and sys.argv[4]):
         raise SystemExit("usage: check.py WORK CHECKED SPEED PAUSE (SPEED empty in the default run)")
     checked, speed, pause = (str(Path(a).resolve()) if a else "" for a in sys.argv[2:5])
-    cases = [check_plan_and_apply, check_roots, check_usage, check_output_failure, check_config,
+    cases = [check_plan_and_apply, check_roots, check_usage, check_output_failure, check_output_interrupted,
+             check_config,
              check_busy, check_journals, check_malformed, check_unsafe]
     for mode, binary in check_modes.given((("checked", checked), ("speed", speed))):
         for case in cases:

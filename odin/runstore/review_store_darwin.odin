@@ -1,6 +1,6 @@
 package runstore
 
-import fr "../flowrun"
+import fc "../flowcore"
 import rs "../runstate"
 import "core:mem"
 import "core:sys/posix"
@@ -32,15 +32,25 @@ review_size_ok :: proc "contextless" (size: u64) -> bool {
 	return (size - least) % REVIEW_FRAME_BYTES == 0
 }
 
+// Close the image and then the directory, each once, wipe and free the bytes
+// and leave an empty pin. False when a close failed.
 @(private)
-review_pin_close :: proc(pin: ^Review_Pin) {
-	if pin.fd >= 0 {posix.close(posix.FD(pin.fd))}
-	if pin.dir >= 0 {posix.close(posix.FD(pin.dir))}
+review_pin_release :: proc(pin: ^Review_Pin, release: Release, release_ctx: rawptr) -> bool {
+	released := pin.fd < 0 || release(pin.fd, release_ctx)
+	if pin.dir >= 0 && !release(pin.dir, release_ctx) {released = false}
 	if pin.data != nil {
 		mem.zero_explicit(raw_data(pin.data), len(pin.data))
 		delete(pin.data)
 	}
 	pin^ = {dir = -1, fd = -1}
+	return released
+}
+
+// For a pin whose observations are already settled: an earlier failure keeps its
+// reason and an acknowledged write is never undone by a close.
+@(private)
+review_pin_close :: proc(pin: ^Review_Pin) {
+	_ = review_pin_release(pin, native_release, nil)
 }
 
 // Pin the selected image, bound its size before allocating, read it, run the
@@ -48,15 +58,18 @@ review_pin_close :: proc(pin: ^Review_Pin) {
 // replay the records and confirm the bindings before exposing any head.
 @(private)
 review_pin_open :: proc(owner: ^Owner, token, run_id: u64, cancel: Cancel_Check, cancel_ctx: rawptr) -> (pin: Review_Pin, status: Status) {
-	pin.dir, pin.fd = -1, -1
+	pin = {dir = -1, fd = -1}
 	status.phase = .Read
 	dir, opened := open_run_directory(owner, token, run_id)
 	if opened.reason != .None {status = opened; return}
-	pin.dir = dir
-	defer if status.reason != .None {review_pin_close(&pin)}
+	// Acquisitions go into local first. The result stays empty until the whole
+	// pin is checked, so a failure never hands out a closed number or freed bytes.
+	local := Review_Pin{dir = dir, fd = -1}
+	moved := false
+	defer if !moved {review_pin_close(&local)}
 	fd, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
 	if reason != .None {status.reason = reason; return}
-	pin.fd = fd
+	local.fd = fd
 	status.phase = .Validate
 	if !private_named_binding(dir, fd, "journal", .Image, owner.root_device, owner.root_uid) {status.reason = .Ownership_Lost; return}
 	before, ok := fd_metadata(fd)
@@ -65,7 +78,7 @@ review_pin_open :: proc(owner: ^Owner, token, run_id: u64, cancel: Cancel_Check,
 	if cancel != nil && cancel(cancel_ctx) {status.reason = .Cancelled; return}
 	data, err := make([]u8, int(before.size))
 	if err != nil {status.reason = .IO; return}
-	pin.data = data
+	local.data = data
 	if _, read := transfer_all_checked(fd, data, 0, false, native_transfer); read != .None {status.reason = read; return}
 	if r := sync_selected(fd, dir); r != .None {status.reason = r; return}
 	if !private_named_binding(dir, fd, "journal", .Image, owner.root_device, owner.root_uid) {status.reason = .Ownership_Lost; return}
@@ -74,7 +87,8 @@ review_pin_open :: proc(owner: ^Owner, token, run_id: u64, cancel: Cancel_Check,
 	header, summary, valid := validate_review_envelope(data)
 	if !valid {status.reason = .Corrupt; return}
 	if header.base.identity.run_id != run_id {status.reason = .Identity_Mismatch; return}
-	pin.meta, pin.header, pin.summary = after, header, summary
+	local.meta, local.header, local.summary = after, header, summary
+	pin, moved = local, true
 	return
 }
 
@@ -238,19 +252,16 @@ review_publish :: proc(owner: ^Owner, token: u64, dir, source: i32, run_id: u64,
 // Create the review journal. The ID is reserved permanently before the first
 // sealed image is selected. A failure after the rename is indeterminate and
 // revokes the owner, and the caller resolves it after reopening.
-review_create :: proc(owner: ^Owner, token: u64, header: rs.Review_Header, plan: ^fr.Plan, out: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Commit_Result, stamp: Stamp) {
+review_create :: proc(owner: ^Owner, token: u64, header: rs.Review_Header, plan: ^fc.Plan, out: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Commit_Result, stamp: Stamp) {
 	return review_create_internal(owner, token, header, plan, out, cancel, cancel_ctx)
 }
 
 @(private)
-review_create_internal :: proc(owner: ^Owner, token: u64, header: rs.Review_Header, plan: ^fr.Plan, out: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil, sync_fn: Sync_Fn = nil) -> (result: Commit_Result, stamp: Stamp) {
+review_create_internal :: proc(owner: ^Owner, token: u64, header: rs.Review_Header, plan: ^fc.Plan, out: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil, sync_fn: Sync_Fn = nil) -> (result: Commit_Result, stamp: Stamp) {
 	result.status.phase = .Validate
 	active: ^rs.Review_Workspace
 	if owner != nil {active = owner.review}
-	defer if result.status.reason != .None && out != nil && out != active {
-		mem.zero_explicit(out, size_of(rs.Review_Workspace))
-		stamp = {}
-	}
+	defer if result.status.reason != .None && out != nil && out != active {mem.zero_explicit(out, size_of(rs.Review_Workspace))}
 	if reason := validate_owner_binding(owner, token); reason != .None {result.status.reason = reason; return}
 	if out != nil && out == active {result.status.reason = .Invalid; return}
 	invalidate_cursor(owner)
@@ -286,8 +297,14 @@ review_create_internal :: proc(owner: ^Owner, token: u64, header: rs.Review_Head
 // header, role steps, contract digest, limits and workspace identity must all
 // match, every chained record is replayed again and every stored payload and
 // finding set is read back by reference. A non terminal head requires recovery
-// before further work, and a terminal head is observational.
-review_open :: proc(owner: ^Owner, token: u64, expected: rs.Review_Header, plan: ^fr.Plan, reader: Result_Reader, ctx: rawptr, a, b: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (head: ^rs.Review_Workspace, stamp: Stamp, status: Status) {
+// before further work, and a terminal head is observational. The pin is closed
+// before a cursor is installed.
+review_open :: proc(owner: ^Owner, token: u64, expected: rs.Review_Header, plan: ^fc.Plan, reader: Result_Reader, ctx: rawptr, a, b: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (head: ^rs.Review_Workspace, stamp: Stamp, status: Status) {
+	return review_open_through(owner, token, expected, plan, reader, ctx, a, b, cancel, cancel_ctx, native_release, nil)
+}
+
+@(private)
+review_open_through :: proc(owner: ^Owner, token: u64, expected: rs.Review_Header, plan: ^fc.Plan, reader: Result_Reader, ctx: rawptr, a, b: ^rs.Review_Workspace, cancel: Cancel_Check, cancel_ctx: rawptr, release: Release, release_ctx: rawptr) -> (head: ^rs.Review_Workspace, stamp: Stamp, status: Status) {
 	status.phase = .Read
 	active: ^rs.Review_Workspace
 	if owner != nil {active = owner.review}
@@ -295,8 +312,6 @@ review_open :: proc(owner: ^Owner, token: u64, expected: rs.Review_Header, plan:
 	defer if status.reason != .None {
 		if a != nil && (retired || a != active) {mem.zero_explicit(a, size_of(rs.Review_Workspace))}
 		if b != nil && b != a && (retired || b != active) {mem.zero_explicit(b, size_of(rs.Review_Workspace))}
-		head = nil
-		stamp = {}
 	}
 	if reason := validate_owner_binding(owner, token); reason != .None {status.reason = reason; return}
 	invalidate_cursor(owner)
@@ -306,17 +321,12 @@ review_open :: proc(owner: ^Owner, token: u64, expected: rs.Review_Header, plan:
 	run_id := expected.base.identity.run_id
 	pin, pinned := review_pin_open(owner, token, run_id, cancel, cancel_ctx)
 	if pinned.reason != .None {status = pinned; return}
-	defer review_pin_close(&pin)
-	if pin.header != expected {status.reason = .Identity_Mismatch; return}
-	if owner.cursor == max(u64) {status.reason = .Limit; return}
-	status.phase = .Validate
-	candidate, summary, replayed := review_replay_image(pin.data, expected, plan, reader, ctx, a, b)
-	if replayed != .None {status.reason = replayed; return}
-	if summary != pin.summary {status.reason = .Corrupt; return}
-	if reason := review_pin_confirm(owner, token, &pin, run_id); reason != .None {status.reason = reason; return}
-	if cancel != nil && cancel(cancel_ctx) {status.reason = .Cancelled; return}
-	installed, reason := install_review_cursor(owner, token, i32(posix.getpid()), candidate, summary.identity, summary.revision, summary.digest)
+	candidate, summary, phase, reason := review_open_pinned(owner, token, &pin, expected, plan, reader, ctx, a, b, cancel, cancel_ctx)
+	if !review_pin_release(&pin, release, release_ctx) && reason == .None {reason = .IO}
+	status.phase = phase
 	if reason != .None {status.reason = reason; return}
+	installed, install_reason := install_review_cursor(owner, token, i32(posix.getpid()), candidate, summary.identity, summary.revision, summary.digest)
+	if install_reason != .None {status.reason = install_reason; return}
 	owner.plan = plan
 	owner.recovery_required = candidate.terminal.cause == .None
 	owner.review_claimed = false
@@ -325,60 +335,82 @@ review_open :: proc(owner: ^Owner, token: u64, expected: rs.Review_Header, plan:
 	return
 }
 
+// Everything review_open observes while the image is pinned. The caller closes
+// the pin and only then publishes what this returns.
+@(private = "file")
+review_open_pinned :: proc(owner: ^Owner, token: u64, pin: ^Review_Pin, expected: rs.Review_Header, plan: ^fc.Plan, reader: Result_Reader, ctx: rawptr, a, b: ^rs.Review_Workspace, cancel: Cancel_Check, cancel_ctx: rawptr) -> (candidate: ^rs.Review_Workspace, summary: Review_Summary, phase: Phase, reason: Reason) {
+	if pin.header != expected {return nil, {}, .Read, .Identity_Mismatch}
+	if owner.cursor == max(u64) {return nil, {}, .Read, .Limit}
+	replayed_head, replayed_summary, replayed := review_replay_image(pin.data, expected, plan, reader, ctx, a, b)
+	if replayed != .None {return nil, {}, .Validate, replayed}
+	if replayed_summary != pin.summary {return nil, {}, .Validate, .Corrupt}
+	if r := review_pin_confirm(owner, token, pin, expected.base.identity.run_id); r != .None {return nil, {}, .Validate, r}
+	if cancel != nil && cancel(cancel_ctx) {return nil, {}, .Validate, .Cancelled}
+	return replayed_head, replayed_summary, .Validate, .None
+}
+
 // Structural metadata of a review journal. It never grants a cursor.
 review_inspect :: proc(owner: ^Owner, token, run_id: u64, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (summary: Review_Summary, status: Status) {
-	status.phase = .Read
-	defer if status.reason == .Ownership_Lost && owner != nil {owner.poisoned = true; invalidate_cursor(owner)}
-	pin, pinned := review_pin_open(owner, token, run_id, cancel, cancel_ctx)
-	if pinned.reason != .None {status = pinned; return}
-	defer review_pin_close(&pin)
-	if reason := review_pin_confirm(owner, token, &pin, run_id); reason != .None {status.reason = reason; return}
-	if cancel != nil && cancel(cancel_ctx) {status.reason = .Cancelled; return}
-	summary = pin.summary
-	status.revision = summary.revision
-	return
+	return review_inspect_through(owner, token, run_id, 0, {}, cancel, cancel_ctx, native_release, nil)
 }
 
 // Structural metadata plus a check that an earlier revision carries the given
 // chain value. A zero revision checks nothing. It never grants a cursor.
 review_inspect_at :: proc(owner: ^Owner, token, run_id, revision: u64, digest: Digest, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (summary: Review_Summary, status: Status) {
+	return review_inspect_through(owner, token, run_id, revision, digest, cancel, cancel_ctx, native_release, nil)
+}
+
+@(private)
+review_inspect_through :: proc(owner: ^Owner, token, run_id, revision: u64, digest: Digest, cancel: Cancel_Check, cancel_ctx: rawptr, release: Release, release_ctx: rawptr) -> (summary: Review_Summary, status: Status) {
 	status.phase = .Read
 	defer if status.reason == .Ownership_Lost && owner != nil {owner.poisoned = true; invalidate_cursor(owner)}
 	pin, pinned := review_pin_open(owner, token, run_id, cancel, cancel_ctx)
 	if pinned.reason != .None {status = pinned; return}
-	defer review_pin_close(&pin)
-	if revision != 0 && (revision > pin.summary.revision || review_digest_at(pin.data, revision) != digest) {
-		status.reason = .Stale
-		return
+	observed := pin.summary
+	reason := Reason.None
+	if revision != 0 && (revision > observed.revision || review_digest_at(pin.data, revision) != digest) {
+		reason = .Stale
+	} else if reason = review_pin_confirm(owner, token, &pin, run_id); reason == .None && cancel != nil && cancel(cancel_ctx) {
+		reason = .Cancelled
 	}
-	if reason := review_pin_confirm(owner, token, &pin, run_id); reason != .None {status.reason = reason; return}
-	if cancel != nil && cancel(cancel_ctx) {status.reason = .Cancelled; return}
-	summary = pin.summary
-	status.revision = summary.revision
+	if !review_pin_release(&pin, release, release_ctx) && reason == .None {reason = .IO}
+	if reason != .None {status.reason = reason; return}
+	summary = observed
+	status.revision = observed.revision
 	return
 }
 
 // Read only the leading magic of the selected journal so a host can route a run
 // to the ordinary or the review operations. Nothing here validates the image.
 classify_run :: proc(owner: ^Owner, token, run_id: u64) -> (kind: Journal_Kind, status: Status) {
+	return classify_run_through(owner, token, run_id, native_release, nil)
+}
+
+@(private)
+classify_run_through :: proc(owner: ^Owner, token, run_id: u64, release: Release, release_ctx: rawptr) -> (kind: Journal_Kind, status: Status) {
 	status.phase = .Read
 	dir, opened := open_run_directory(owner, token, run_id)
 	if opened.reason != .None {return .Unknown, opened}
-	defer posix.close(posix.FD(dir))
-	defer if status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
-	fd, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
-	if reason != .None {status.reason = reason; return}
-	defer posix.close(posix.FD(fd))
 	lead: [8]u8
-	if _, read := transfer_all_checked(fd, lead[:], 0, false, native_transfer); read != .None {status.reason = read; return}
-	if !private_named_binding(dir, fd, "journal", .Image, owner.root_device, owner.root_uid) {status.reason = .Ownership_Lost; return}
+	image: i32 = -1
+	fd, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
+	if reason == .None {
+		image = fd
+		_, reason = transfer_all_checked(fd, lead[:], 0, false, native_transfer)
+		if reason == .None && !private_named_binding(dir, fd, "journal", .Image, owner.root_device, owner.root_uid) {reason = .Ownership_Lost}
+	}
+	released := image < 0 || release(image, release_ctx)
+	if !release(dir, release_ctx) {released = false}
+	if reason == .None && !released {reason = .IO}
+	if reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
+	if reason != .None {status.reason = reason; return}
 	return classify_journal(lead[:]), status
 }
 
 // Publish only the exact transition recomputed from the live cursor. Claim and
 // recovery records are committed through review_claim and review_recover, and
 // the stop for an exhausted journal is produced by the pure decision itself.
-review_append :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Review_Workspace, plan: ^fr.Plan, sample: rs.Sample, command: rs.Review_Command, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Commit_Result, successor: Stamp) {
+review_append :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Review_Workspace, plan: ^fc.Plan, sample: rs.Sample, command: rs.Review_Command, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Commit_Result, successor: Stamp) {
 	active: ^rs.Review_Workspace
 	if owner != nil {active = owner.review}
 	defer if result.status.reason != .None && scratch != nil && scratch != current && scratch != active {mem.zero_explicit(scratch, size_of(rs.Review_Workspace))}
@@ -387,15 +419,13 @@ review_append :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Revi
 }
 
 @(private)
-review_append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Review_Workspace, plan: ^fr.Plan, sample: rs.Sample, command: rs.Review_Command, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Review_Workspace, recovery: bool, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil, sync_fn: Sync_Fn = nil) -> (result: Commit_Result, successor: Stamp) {
+review_append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Review_Workspace, plan: ^fc.Plan, sample: rs.Sample, command: rs.Review_Command, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Review_Workspace, recovery: bool, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil, sync_fn: Sync_Fn = nil) -> (result: Commit_Result, successor: Stamp) {
 	result.status.phase = .Validate
 	active: ^rs.Review_Workspace
 	if owner != nil {active = owner.review}
-	defer if result.status.reason != .None {
-		// A failure never publishes a successor, even when scratch aliases a
-		// protected workspace and therefore must not be wiped.
-		successor = {}
-		if scratch != nil && scratch != current && scratch != active {mem.zero_explicit(scratch, size_of(rs.Review_Workspace))}
+	// successor is assigned only after a definite commit.
+	defer if result.status.reason != .None && scratch != nil && scratch != current && scratch != active {
+		mem.zero_explicit(scratch, size_of(rs.Review_Workspace))
 	}
 	if reason := validate_owner_binding(owner, token); reason != .None {result.status.reason = reason; return}
 	if !review_cursor_valid(owner, token, i32(posix.getpid()), stamp, current) {result.status.reason = .Stale; return}
@@ -449,7 +479,7 @@ review_append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current:
 // Commit the durable claim of a non terminal reopen. It must come first, once
 // per acquisition, and nothing else may be committed before it. A terminal
 // reopen never claims.
-review_claim :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Review_Workspace, plan: ^fr.Plan, sample: rs.Sample, scratch: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Commit_Result, successor: Stamp) {
+review_claim :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Review_Workspace, plan: ^fc.Plan, sample: rs.Sample, scratch: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Commit_Result, successor: Stamp) {
 	active: ^rs.Review_Workspace
 	if owner != nil {active = owner.review}
 	defer if result.status.reason != .None && scratch != nil && scratch != current && scratch != active {mem.zero_explicit(scratch, size_of(rs.Review_Workspace))}
@@ -463,14 +493,11 @@ review_claim :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Revie
 // is accepted only after the selected head is checked again. A prepared
 // decision opens the gate only after its record passes every publication
 // barrier. A live dispatched reservation is frozen as uncertain.
-review_recover :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Review_Workspace, plan: ^fr.Plan, sample: rs.Sample, scratch: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Recovery_Result, successor: Stamp) {
+review_recover :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Review_Workspace, plan: ^fc.Plan, sample: rs.Sample, scratch: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Recovery_Result, successor: Stamp) {
 	result.status.phase = .Validate
 	active: ^rs.Review_Workspace
 	if owner != nil {active = owner.review}
-	defer if result.status.reason != .None && scratch != nil && scratch != current && scratch != active {
-		mem.zero_explicit(scratch, size_of(rs.Review_Workspace))
-		successor = {}
-	}
+	defer if result.status.reason != .None && scratch != nil && scratch != current && scratch != active {mem.zero_explicit(scratch, size_of(rs.Review_Workspace))}
 	if reason := validate_owner_binding(owner, token); reason != .None {result.status.reason = reason; return}
 	if !review_cursor_valid(owner, token, i32(posix.getpid()), stamp, current) {result.status.reason = .Stale; return}
 	if plan == nil || plan != owner.plan || scratch == nil || scratch == current {result.status.reason = .Invalid; return}
@@ -511,35 +538,64 @@ review_digest_at :: proc(data: []u8, revision: u64) -> (digest: Digest) {
 	return
 }
 
-// Resolve an uncertain first selection. A missing journal stays Incomplete.
+// Resolve an uncertain first selection. A missing journal stays Incomplete. A
+// failed close leaves the outcome Unresolved.
 review_resolve_initial :: proc(owner: ^Owner, token: u64, identity: rs.Identity, proposed: Digest, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (outcome: Resolution, status: Status) {
+	return review_resolve_initial_through(owner, token, identity, proposed, cancel, cancel_ctx, native_release, nil)
+}
+
+@(private)
+review_resolve_initial_through :: proc(owner: ^Owner, token: u64, identity: rs.Identity, proposed: Digest, cancel: Cancel_Check, cancel_ctx: rawptr, release: Release, release_ctx: rawptr) -> (outcome: Resolution, status: Status) {
 	status.phase = .Validate
 	defer if status.reason == .Ownership_Lost && owner != nil {owner.poisoned = true; invalidate_cursor(owner)}
 	pin, pinned := review_pin_open(owner, token, identity.run_id, cancel, cancel_ctx)
 	if pinned.reason != .None {return .Unresolved, pinned}
-	defer review_pin_close(&pin)
-	if pin.header.base.identity != identity {status.reason = .Identity_Mismatch; return}
-	if reason := review_pin_confirm(owner, token, &pin, identity.run_id); reason != .None {status.reason = reason; return}
-	status.revision = pin.summary.revision
-	if review_digest_at(pin.data, 1) != proposed {return .Conflict, status}
-	return .Selected, status
+	found := Resolution.Unresolved
+	revision: u64
+	reason := Reason.Identity_Mismatch
+	if pin.header.base.identity == identity {reason = review_pin_confirm(owner, token, &pin, identity.run_id)}
+	if reason == .None {
+		revision = pin.summary.revision
+		found = review_digest_at(pin.data, 1) == proposed ? .Selected : .Conflict
+	}
+	if !review_pin_release(&pin, release, release_ctx) && reason == .None {reason = .IO}
+	if reason != .None {status.reason = reason; return}
+	status.revision = revision
+	return found, status
 }
 
 // Resolve an uncertain append from the retained predecessor and proposal.
 review_resolve :: proc(owner: ^Owner, token: u64, identity: rs.Identity, previous_revision: u64, previous: Digest, proposed_revision: u64, proposed: Digest, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (outcome: Resolution, status: Status) {
+	return review_resolve_through(owner, token, identity, previous_revision, previous, proposed_revision, proposed, cancel, cancel_ctx, native_release, nil)
+}
+
+@(private)
+review_resolve_through :: proc(owner: ^Owner, token: u64, identity: rs.Identity, previous_revision: u64, previous: Digest, proposed_revision: u64, proposed: Digest, cancel: Cancel_Check, cancel_ctx: rawptr, release: Release, release_ctx: rawptr) -> (outcome: Resolution, status: Status) {
 	status.phase = .Validate
 	if previous_revision == 0 || previous_revision >= rs.MAX_REVISION || proposed_revision != previous_revision+1 {status.reason = .Invalid; return}
 	defer if status.reason == .Ownership_Lost && owner != nil {owner.poisoned = true; invalidate_cursor(owner)}
 	pin, pinned := review_pin_open(owner, token, identity.run_id, cancel, cancel_ctx)
 	if pinned.reason != .None {return .Unresolved, pinned}
-	defer review_pin_close(&pin)
-	if pin.header.base.identity != identity {status.reason = .Identity_Mismatch; return}
+	found := Resolution.Unresolved
 	selected := pin.summary.revision
-	if selected < previous_revision {status.reason = .Corrupt; return}
-	if reason := review_pin_confirm(owner, token, &pin, identity.run_id); reason != .None {status.reason = reason; return}
+	reason := Reason.None
+	if pin.header.base.identity != identity {
+		reason = .Identity_Mismatch
+	} else if selected < previous_revision {
+		reason = .Corrupt
+	} else {
+		reason = review_pin_confirm(owner, token, &pin, identity.run_id)
+	}
+	if reason == .None {
+		switch {
+		case review_digest_at(pin.data, previous_revision) != previous: found = .Conflict
+		case selected == previous_revision: found = .Not_Selected
+		case review_digest_at(pin.data, proposed_revision) != proposed: found = .Conflict
+		case: found = .Selected
+		}
+	}
+	if !review_pin_release(&pin, release, release_ctx) && reason == .None {reason = .IO}
+	if reason != .None {status.reason = reason; return}
 	status.revision = selected
-	if review_digest_at(pin.data, previous_revision) != previous {return .Conflict, status}
-	if selected == previous_revision {return .Not_Selected, status}
-	if review_digest_at(pin.data, proposed_revision) != proposed {return .Conflict, status}
-	return .Selected, status
+	return found, status
 }

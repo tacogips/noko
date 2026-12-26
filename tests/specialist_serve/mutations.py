@@ -1,15 +1,14 @@
 """Source mutation controls of verify:specialist-serve.
 
 Copies the two packages into a scratch tree, shows that the clean tree passes,
-then applies one replacement at a time. Each mutant must compile and fail the
-named test.
+then applies one replacement at a time. Each mutant must compile, and the named
+test selected alone from its binary must be recorded as Failed.
 
 Usage: mutations.py <new scratch directory>
 """
 import atexit
 import os
 from pathlib import Path
-import re
 import shutil
 import stat
 import subprocess
@@ -18,7 +17,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
+sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import mutant_tests  # noqa: E402
+import verdicts  # noqa: E402
 
 LIMIT = 1800
 MUTANTS = (
@@ -55,43 +57,51 @@ def scratch_tmp(tree):
     return path
 
 
-def run_tests(tree, tmp, package, label, name=None):
-    cmd = ["odin", "test", str(tree / "odin" / package), *check_modes.plain(),
-           "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1", f"-out:{tree}/{label}"]
-    if name:
-        cmd.append(f"-define:ODIN_TEST_NAMES={package}.{name}")
-    env = dict(os.environ, TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp))
-    result = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT)
+def run(argv, cwd, env, log):
+    result = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT)
     out = (result.stdout + result.stderr).decode("utf-8", "replace")
-    (tree / f"{label}.log").write_text(f"$ {' '.join(cmd)}\n{out}\n[exit {result.returncode}]\n")
+    with log.open("a") as kept:
+        kept.write(f"$ {' '.join(map(str, argv))}\n{out}\n[exit {result.returncode}]\n")
     return result.returncode, out
 
 
+def run_clean(tree, env, package):
+    """The whole suite of one unmutated package."""
+    argv = ["odin", "test", str(tree / "odin" / package), *check_modes.plain(),
+            "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1", f"-out:{tree}/clean-{package}"]
+    return run(argv, tree, env, tree / f"clean-{package}.log")
+
+
 def main():
+    verdicts.refuse_optimized()
     if len(sys.argv) != 2:
         sys.exit("usage: mutations.py <new scratch directory>")
+    broken = mutant_tests.controls()
+    if broken:
+        sys.exit(f"mutant verdict controls: {broken}")
     tree = Path(sys.argv[1]).resolve()
     (tree / "odin").mkdir(parents=True)
     for package in ("specialist", "specialisthost"):
         shutil.copytree(ROOT / "odin" / package, tree / "odin" / package)
     (tree / "vendor").symlink_to(ROOT / "vendor")
     tmp = scratch_tmp(tree)
+    env = dict(os.environ, TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp))
 
     for package in ("specialist", "specialisthost"):
-        code, out = run_tests(tree, tmp, package, f"clean-{package}")
-        assert code == 0 and "successful" in out, out[-6000:]
+        code, out = run_clean(tree, env, package)
+        verdicts.succeeded(f"clean {package}", code, out, "successful")
         print(f"ok   clean {package}", flush=True)
 
+    log = [tree / "mutants.log"]
+    mutants = mutant_tests.Mutants(lambda argv, cwd: run(argv, cwd, env, log[0]))
     for label, package, leaf, original, changed, test in MUTANTS:
         path = tree / "odin" / package / leaf
-        source = path.read_text()
-        assert source.count(original) == 1, (label, source.count(original))
-        path.write_text(source.replace(original, changed))
+        source = verdicts.replace_once(path, original, changed, label)
+        log[0] = tree / f"{label}.log"
         try:
-            code, out = run_tests(tree, tmp, package, label, test)
+            mutants.kill(label, tree, package, f"{package}.{test}", tree / label)
         finally:
             path.write_text(source)
-        assert code != 0 and re.search(r"Finished 1 test\b", out), (label, code, out[-6000:])
         print(f"ok   mutant {label} rejected by {test}", flush=True)
 
 

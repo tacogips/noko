@@ -76,6 +76,9 @@ No implicit export or payload logging.
   after staging. Discard the candidate on any later failure. Only the caller
   after successful return may write. This validates a snapshot under existing
   immutable store assumptions. It cannot prevent changes after the last check.
+  The source descriptor is held from its first verified read to the final
+  check. Result files are checked again by name and content; their identities
+  are not yet compared with the first reads.
 
 Runhost owns the plan, buffers and workspaces. Check bounds before narrowing
 or slicing. Defer explicit wiping of private scratch and output, allocator

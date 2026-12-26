@@ -8,6 +8,7 @@ import "core:mem"
 
 import appmodel "../../appmodel"
 import appshell "../../appshell"
+import pkgcli "../../pkgcli"
 import flowcanvas "canvas"
 
 MAX_WORKFLOWS :: 4096 // the catalog's own limit
@@ -42,9 +43,16 @@ Package_State :: enum u8 {
 
 Package :: struct {
 	key:                                             u64,
+	// What VERB_INSTALL names: key << 32 | a serial that changes whenever the
+	// offered version, kind, directory, registry or root does. 0: cannot be
+	// installed.
+	offer:                                           u64,
 	name, title, description:                        string,
 	offered, installed:                              string, // versions, "" when none
 	directory, kind, workflows, needs, tags:         string, // lists are joined with ", "
+	registry, root:                                  string, // the source of the offer, "" without typed
+	// The listed row is that of exactly one offer, which an install names.
+	typed:                                           bool,
 	offers:                                          int, // entries of this name in the registries
 	state:                                           Package_State,
 }
@@ -78,11 +86,14 @@ Step :: struct {
 	place: flowcanvas.Place,
 }
 
+// The graph belongs to the version row_sequence of the workflow key: it is shown
+// under no other row.
 Graph :: struct {
 	key:          u64, // of the workflow; 0: none asked for
 	row_sequence: i64, // the row's sequence when this was read
 	sequence:     i64,
 	active:       bool,
+	unsure:       bool, // the switch is now read for another version: no advice
 	problem:      string, // no steps when set
 	entry:        int,
 	world:        flowcanvas.Size,
@@ -91,10 +102,14 @@ Graph :: struct {
 }
 
 Result :: struct {
-	serial: u64, // one more for each install that was asked for
-	key:    u64,
-	code:   Act_Code,
-	text:   string,
+	serial:   u64, // one more for each install that was asked for
+	key:      u64,
+	code:     Act_Code,
+	text:     string,
+	// Where the warning of a committed install starts in text, after a space.
+	// 0: no warning.
+	warning_at: int,
+	relisted: bool, // both listings were tried again since that install
 }
 
 Part :: enum u8 {
@@ -113,18 +128,24 @@ Data :: struct {
 	workflows:     []Workflow, // by id
 	packages:      []Package, // by name
 	more_packages: bool, // over MAX_PACKAGES
+	installed:     int, // packages with an installed version
+	offered:       int, // packages a registry names
+	wanted:        u64, // the workflow the reader reads the graph of; 0 none
+	starved:       u64, // the workflow whose graph waits for memory; 0 none
 	graph:         Graph,
 	result:        Result, // of the last install
 }
 
 VERB_SHOW :: u8(1)
-VERB_INSTALL :: u8(2)
+VERB_INSTALL :: u8(2) // key: Package.offer
 
 Act_Code :: enum u8 {
 	Done,
 	Gone,
 	Changed,
 	Failed,
+	// The install may or may not have committed: its answer was lost.
+	Unknown,
 }
 
 SCREEN :: appshell.Screen {
@@ -159,6 +180,13 @@ Definition :: struct {
 	active:   bool,
 }
 
+// The switch of one workflow. known false: it has no switch or is gone, so what
+// was read stays. sequence is the version the answer is of.
+Activation :: struct {
+	active, known: bool,
+	sequence:      i64,
+}
+
 Listing :: enum u8 {
 	Installed,
 	Offered,
@@ -176,9 +204,24 @@ Store :: struct {
 	stamp:      proc(user: rawptr, part: Part) -> Stamp,
 	workflows:  proc(user: rawptr, a: mem.Allocator) -> ([]Found, string),
 	definition: proc(user: rawptr, id: string, a: mem.Allocator) -> (Definition, string),
+	// Whether one workflow is switched on now.
+	activation: proc(user: rawptr, id: string, a: mem.Allocator) -> (now: Activation, problem: string),
+	// True while a catalog that refused to close waits to be closed again. The
+	// next call that opens the catalog closes it first.
+	held:       proc(user: rawptr) -> bool,
 	packages:   proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (json: string, problem: string),
-	install:    proc(user: rawptr, name: string, a: mem.Allocator) -> (json, warning, problem: string),
+	// Every identity behind the offered listing, to be called right after it.
+	offers:     proc(user: rawptr, a: mem.Allocator) -> (offers: []pkgcli.Offer, problem: string),
+	// Installs exactly offer, the identity that was shown; offer.version is ""
+	// when it showed none. It is refused when the roots no longer give it.
+	// unknown: the command failed and said nothing, so it may have committed;
+	// the other results are empty.
+	install:    proc(user: rawptr, offer: pkgcli.Offer, a: mem.Allocator) -> (json, warning, problem: string, unknown: bool),
 }
+
+@(private)
+INSTALL_UNKNOWN :: "It is not known whether the package was installed. Check the installed packages before you try again."
+
 
 // Problem of a source that is not open, shared by the store and the reader.
 @(private)

@@ -5,6 +5,7 @@ package gmail
 
 import "core:encoding/json"
 import "core:mem"
+import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 
@@ -40,11 +41,15 @@ Ref :: struct {
 @(private)
 hex_digit := [16]u8{'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F'}
 
+@(private)
+unreserved_byte :: proc "contextless" (c: u8) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'
+}
+
 // Percent-encode once. Only unreserved bytes pass through.
 encode_query_value :: proc(b: ^strings.Builder, s: string) {
 	for c in transmute([]u8)s {
-		keep := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'
-		if keep {
+		if unreserved_byte(c) {
 			strings.write_byte(b, c)
 		} else {
 			strings.write_byte(b, '%')
@@ -54,26 +59,44 @@ encode_query_value :: proc(b: ^strings.Builder, s: string) {
 	}
 }
 
-// Exact target for one metadata read. The id has been validated.
-message_target :: proc(id: string, allocator: mem.Allocator) -> (target: string, ok: bool) {
-	if !valid_id(id) {return "", false}
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, API_PREFIX)
-	strings.write_string(&b, "messages/")
-	strings.write_string(&b, id)
-	strings.write_string(&b, "?format=metadata&fields=")
-	encode_query_value(&b, "id,threadId,snippet")
-	return strings.to_string(b), true
+// The bytes that encode_query_value writes for s.
+@(private)
+encoded_size :: proc "contextless" (s: string) -> (n: int) {
+	for i in 0 ..< len(s) {
+		n += 1 if unreserved_byte(s[i]) else 3
+	}
+	return
 }
 
-// Exact target for one list page. first, after and q map to maxResults,
-// pageToken and q. Absent values are omitted.
-list_target :: proc(first: int, after, q: string, has_q: bool, allocator: mem.Allocator) -> (target: string, ok: bool) {
-	if first < 1 || first > MAX_FIRST || len(after) > MAX_TEXT || len(q) > MAX_TEXT {return "", false}
-	b := strings.builder_make(allocator)
+@(private)
+MESSAGE_QUERY :: "?format=metadata&fields=id%2CthreadId%2Csnippet"
+
+// Exact target for one metadata read. Invalid for an id that may not enter a
+// path, Storage without memory.
+message_target :: proc(id: string, allocator: mem.Allocator) -> (target: string, st: Status) {
+	if !valid_id(id) {return "", .Invalid}
+	return join_target({API_PREFIX, "messages/", id, MESSAGE_QUERY}, allocator)
+}
+
+// The target of one list page: maxResults, pageToken, q and the field mask of
+// the route, each encoded once. Absent values are omitted. The exact size is
+// allocated before anything is written, so a target is whole or absent: a
+// shorter query could otherwise be sent for the collection of the longer one.
+list_page_target :: proc(resource: string, first: int, after, q: string, has_q: bool, mask: string, allocator: mem.Allocator) -> (target: string, st: Status) {
+	if first < 1 || first > MAX_FIRST || len(after) > MAX_TEXT || len(q) > MAX_TEXT {return "", .Invalid}
+	digits: [8]u8
+	number := strconv.write_int(digits[:], i64(first), 10)
+	size := len(API_PREFIX) + len(resource) + len("?maxResults=") + len(number) + len("&fields=") + encoded_size(mask)
+	if len(after) > 0 {size += len("&pageToken=") + encoded_size(after)}
+	if has_q {size += len("&q=") + encoded_size(q)}
+	made, err := make([]u8, size, allocator)
+	if err != nil {return "", .Storage}
+	// The builder cannot grow, so a wrong size shows in its length.
+	b := strings.builder_from_bytes(made)
 	strings.write_string(&b, API_PREFIX)
-	strings.write_string(&b, "messages?maxResults=")
-	strings.write_int(&b, first)
+	strings.write_string(&b, resource)
+	strings.write_string(&b, "?maxResults=")
+	strings.write_string(&b, number)
 	if len(after) > 0 {
 		strings.write_string(&b, "&pageToken=")
 		encode_query_value(&b, after)
@@ -83,34 +106,22 @@ list_target :: proc(first: int, after, q: string, has_q: bool, allocator: mem.Al
 		encode_query_value(&b, q)
 	}
 	strings.write_string(&b, "&fields=")
-	encode_query_value(&b, "messages(id,threadId),nextPageToken")
-	return strings.to_string(b), true
+	encode_query_value(&b, mask)
+	if strings.builder_len(b) != size {
+		delete(made, allocator)
+		return "", .Storage
+	}
+	return string(made), .Ok
 }
 
-@(private)
-depth_ok :: proc(body: []u8) -> bool {
-	depth, max_depth := 0, 0
-	in_string, escaped := false, false
-	for c in body {
-		if in_string {
-			if escaped {escaped = false} else if c == '\\' {escaped = true} else if c == '"' {in_string = false}
-			continue
-		}
-		switch c {
-		case '"':
-			in_string = true
-		case '{', '[':
-			depth += 1
-			max_depth = max(max_depth, depth)
-		case '}', ']':
-			depth -= 1
-		}
-	}
-	return max_depth <= MAX_JSON_DEPTH && depth == 0
+// Exact target for one list page of messages. first, after and q map to
+// maxResults, pageToken and q.
+list_target :: proc(first: int, after, q: string, has_q: bool, allocator: mem.Allocator) -> (target: string, st: Status) {
+	return list_page_target("messages", first, after, q, has_q, "messages(id,threadId),nextPageToken", allocator)
 }
 
 parse_object :: proc(body: []u8, cap: int, allocator: mem.Allocator) -> (v: json.Value, obj: json.Object, ok: bool) {
-	if len(body) == 0 || len(body) > cap || !depth_ok(body) || !keys_unique(body) {return nil, nil, false}
+	if len(body) == 0 || len(body) > cap || !keys_unique(body) {return nil, nil, false}
 	value, err := json.parse(body, .JSON, true, allocator)
 	if err != .None {
 		json.destroy_value(value, allocator)
@@ -183,7 +194,7 @@ message_destroy :: proc(m: ^Message, allocator: mem.Allocator) {
 }
 
 // project_refs reads one list page. next is empty when the scan ends. A
-// present but empty token is invalid. Duplicate ids inside one page are kept
+// token that next_token refuses is invalid. Duplicate ids inside one page are kept
 // out by the caller through page_commit.
 project_refs :: proc(body: []u8, max_items: int, allocator: mem.Allocator) -> (refs: [dynamic]Ref, next: string, st: Status) {
 	tmp := context.temp_allocator
@@ -193,18 +204,16 @@ project_refs :: proc(body: []u8, max_items: int, allocator: mem.Allocator) -> (r
 	made, merr := make([dynamic]Ref, 0, 0, allocator)
 	if merr != nil {return nil, "", .Storage}
 	refs = made
-	if token, has := o["nextPageToken"]; has {
-		t, is_str := token.(json.String)
-		if !is_str || len(t) == 0 || len(t) > MAX_TEXT {
-			delete(refs)
-			return nil, "", .Bad_Response
-		}
-		nx, nok := clone_checked(string(t), allocator)
-		if !nok {
-			delete(refs)
-			return nil, "", .Storage
-		}
-		next = nx
+	token, token_ok := next_token(o)
+	if !token_ok {
+		delete(refs)
+		return nil, "", .Bad_Response
+	}
+	// The token borrows from the parsed value, which ends with this procedure.
+	cloned: bool
+	if next, cloned = clone_checked(token, allocator); !cloned {
+		delete(refs)
+		return nil, "", .Storage
 	}
 	fail :: proc(refs: ^[dynamic]Ref, next: string, allocator: mem.Allocator) {
 		for r in refs {
@@ -317,16 +326,19 @@ trim_incomplete :: proc(p: []u8) -> int {
 // trailing code point, replace invalid interior bytes, collapse whitespace and
 // cap the result at 2000 Unicode scalars.
 text_summary :: proc(data: []u8, allocator: mem.Allocator) -> string {
-	return text_normalize(data, MAX_SUMMARY_SCALARS, allocator)
+	s, _ := text_normalize(data, MAX_SUMMARY_SCALARS, allocator)
+	return s
 }
 
 // text_normalize is the shared pass behind the preview and the category. The
 // preview stops at 2000 scalars. The category reads the whole bounded prefix.
-text_normalize :: proc(data: []u8, max_scalars: int, allocator: mem.Allocator) -> string {
+// ok is false when the result could not grow.
+text_normalize :: proc(data: []u8, max_scalars: int, allocator: mem.Allocator) -> (text: string, ok: bool) #optional_ok {
 	n := min(len(data), MAX_TEXT_PREFIX)
 	prefix := data[:n]
 	prefix = prefix[:trim_incomplete(prefix)]
-	b := strings.builder_make(allocator)
+	b, err := strings.builder_make(allocator)
+	if err != nil {return "", false}
 	scalars := 0
 	pending_space := false
 	i := 0
@@ -339,24 +351,26 @@ text_normalize :: proc(data: []u8, max_scalars: int, allocator: mem.Allocator) -
 			continue
 		}
 		if pending_space {
-			strings.write_byte(&b, ' ')
+			if strings.write_byte(&b, ' ') != 1 {return "", false}
 			scalars += 1
 			pending_space = false
 			if scalars >= max_scalars {break}
 		}
-		strings.write_rune(&b, r)
+		encoded, width := utf8.encode_rune(r)
+		if strings.write_bytes(&b, encoded[:width]) != width {return "", false}
 		scalars += 1
 	}
-	return strings.to_string(b)
+	return strings.to_string(b), true
 }
 
 // Category by precedence: invoice or billing, contract, incident, report.
 // Case insensitive. Anything else is text_attachment.
-classify_text :: proc(text: string) -> string {
-	lower := strings.to_lower(text, context.temp_allocator)
-	if strings.contains(lower, "invoice") || strings.contains(lower, "billing") {return "billing"}
-	if strings.contains(lower, "contract") {return "contract"}
-	if strings.contains(lower, "incident") {return "incident_report"}
-	if strings.contains(lower, "report") {return "report"}
-	return "text_attachment"
+classify_text :: proc(text: string, allocator := context.temp_allocator) -> (category: string, ok: bool) #optional_ok {
+	lower, err := strings.to_lower(text, allocator)
+	if err != nil {return "", false}
+	if strings.contains(lower, "invoice") || strings.contains(lower, "billing") {return "billing", true}
+	if strings.contains(lower, "contract") {return "contract", true}
+	if strings.contains(lower, "incident") {return "incident_report", true}
+	if strings.contains(lower, "report") {return "report", true}
+	return "text_attachment", true
 }

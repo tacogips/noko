@@ -11,7 +11,7 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import q "../../../vendor/raven/quint-odin"
-import fr "../../flowrun"
+import fc "../../flowcore"
 import rs ".."
 
 PARENT :: `{"format":"noko-local-v1","id":"parent","entryStepId":"a","nodes":[{"id":"lit","kind":"literal","text":"seed"},{"id":"p","kind":"pass"}],"steps":[{"id":"a","nodeId":"lit"},{"id":"b","nodeId":"p"},{"id":"c","nodeId":"p"}],"transitions":[{"fromStepId":"a","target":{"kind":"local","toStepId":"b"}},{"fromStepId":"b","target":{"kind":"local","toStepId":"c"}}]}`
@@ -52,7 +52,7 @@ Expected :: struct {
 }
 
 State :: struct {
-	pp, cp: ^fr.Plan,
+	pp, cp: ^fc.Plan,
 	head, scratch: ^rs.Family_Workspace,
 	mirror, mirror_scratch: ^rs.Family_Workspace,
 	prev, cur, folded: Snapshot,
@@ -162,10 +162,10 @@ observe :: proc(w: ^rs.Family_Workspace) -> (o: Snapshot, ok: bool) {
 }
 
 make_heads :: proc(s: ^State, a: Action) -> bool {
-	pp, pcode := fr.plan_compile(transmute([]u8)string(PARENT), context.allocator)
+	pp, pcode := fc.plan_compile(transmute([]u8)string(PARENT), context.allocator)
 	if pcode != .None {return false}
 	s.pp = pp
-	cp, ccode := fr.plan_compile_seeded(transmute([]u8)string(CHILD), context.allocator)
+	cp, ccode := fc.plan_compile_seeded(transmute([]u8)string(CHILD), context.allocator)
 	if ccode != .None {return false}
 	s.cp = cp
 	call, shaped := rs.family_shape(s.pp, s.cp)
@@ -268,8 +268,8 @@ compare :: proc(s: ^State, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
 action_name :: proc(a: Action) -> string {return a.op}
 
 cleanup :: proc(s: ^State) {
-	if s.pp != nil {fr.plan_release(&s.pp)}
-	if s.cp != nil {fr.plan_release(&s.cp)}
+	if s.pp != nil {fc.plan_release(&s.pp)}
+	if s.cp != nil {fc.plan_release(&s.cp)}
 	if s.head != nil {free(s.head)}
 	if s.scratch != nil {free(s.scratch)}
 	if s.mirror != nil {free(s.mirror)}

@@ -11,9 +11,9 @@ built or run: no test, proof, model, replay, mutation control or driver mode.
 Differences from the text below, as implemented:
 
 * A service that is disabled during its back-off delay also logs `disabled`.
-* The reader marks the rows it read in the current round of batches and reuses
-  them until the round ends, so that more than 32 running runs cannot keep older
-  rows from being read.
+* The reader marks the listed entries it dealt with in the current round of
+  batches and leaves them until the round ends, so that more than 32 running runs
+  cannot keep older rows from being read.
 * Switching to another screen sends `Hidden` to the screen left, which closes an
   open confirmation.
 * While a cancel is on its way the bar says "Cancelling run N…"; a waiting run
@@ -112,6 +112,9 @@ Rules for every screen:
   proportion to the visible rows, never to the length of the data.
 * **Labels lie above every rectangle** (`scene_paint` draws all quads, then all
   text). Never place a panel over text; give it its own area.
+  A screen with an action bar draws everything else inside
+  `appshell.frame_push_above_bar`, so that a short window leaves its
+  confirmation alone in the bar; `appshell/barcheck` is how tests ask.
 * **Long text** (logs, transcripts) uses Emaki's `document_view` or `stream`, not
   one label per line. The single-line labels of this slice use `scene_paint`.
   List selection uses Emaki's `list_nav`.
@@ -127,6 +130,7 @@ and one line. They need no change in the other packages of this slice.
   `Hub.pending`, or in `Model.current`, never in two places. A newer draft
   replaces and frees an untaken pending one.
 * **I3 No stale borrow.** The frame copies every text it draws. Taking a snapshot
+  of the shown section, or of a source that its screen reads (`Screen.uses`),
   marks the scene dirty, and a dirty scene is rebuilt before it is drawn.
 * **I4 Every accepted action gives exactly one outcome.** Queued, running and
   undelivered actions together never exceed `MAX_ACTIONS`, so an outcome always
@@ -214,7 +218,9 @@ index}, service_main)`. The loop is that of the Rust `spawn`:
 
 A failure code that breaks the grammar is logged as `invalid_failure`. The last
 act of a service thread is to set `finished` under the supervisor mutex and
-signal `done`. `shutdown` stops all signals, waits on `done` until the deadline
+signal `done`. A `disable` that nobody has logged yet is taken over in the same
+critical section, logged outside the lock and only then is `finished` set, so a
+`disable` cannot fall between the two. `shutdown` stops all signals, waits on `done` until the deadline
 and joins only when all are finished. When it returns false it writes `aborted`
 once for each unfinished name, waiting at most `ABORT_LOCK_MS` for the log.
 
@@ -412,6 +418,7 @@ Screen :: struct {
 	build:   proc(state: rawptr, v: ^View, f: ^Frame),
 	event:   proc(state: rawptr, v: ^View, e: Event) -> (redraw: bool),
 	menu:    proc(state: rawptr, v: ^View, m: ^Menu), // may be nil
+	uses:    string, // id of another source that build reads, "" for none
 }
 
 // Valid for one call.
@@ -445,6 +452,8 @@ frame_target    :: proc(f: ^Frame, r: ui.Rect, t: Target, color: ui.Color) -> bo
 frame_label     :: proc(f: ^Frame, text: string, style: Style, x, baseline, width: f32, color: ui.Color)
 frame_push_clip :: proc(f: ^Frame, r: ui.Rect) -> bool
 frame_pop_clip  :: proc(f: ^Frame)
+// A target only when the rectangle and the complete title are inside the clip.
+frame_button    :: proc(f: ^Frame, r: ui.Rect, t: Target, title: string, pad: f32, fill, ink: ui.Color) -> bool
 
 // list.odin
 List :: struct {offset: i64}
@@ -468,6 +477,7 @@ Desk :: struct {
 	pump:   proc(user: rawptr, wait_ms: int) -> bool, // wait_ms is at least 1
 	run:    proc(user: rawptr, turn: proc(window.Resident_Event, rawptr) -> window.Resident_Request, data: rawptr) -> window.Result,
 	config: window.Config, // title, size and activation; copied for each open
+	pump_error: proc(user: rawptr) -> status_item.Result, // why pump was false; may be nil
 }
 native_desk :: proc() -> Desk // desk_darwin.odin: the only production binding
 
@@ -501,6 +511,13 @@ target is gone. If a step fails, the label list is emptied, the earlier scene is
 drawn and the scene stays dirty. After a successful draw of a new build the
 active screen gets `Shown`.
 
+**What rebuilds.** Only the shown screen is drawn. Data or health of its section,
+or of the source named in `uses`, dirties the scene; other sections still get
+`Data` and still update the menu, and their wish to redraw is ignored. An outcome
+always reaches its screen. It dirties the scene when it is the shown screen's, or
+when that screen was refused a `view_post` (the queue was full) and the outcome
+has freed room; the next `Shown` then lets the screen ask again.
+
 **Input.** Pointer events go through `ui.input_down`, `input_move` and `input_up`.
 A `Click` is a release over the target that got the press. Hover does nothing.
 Losing focus calls `ui.deactivate`, getting it `ui.activate`.
@@ -521,12 +538,19 @@ Losing focus calls `ui.deactivate`, getting it `ui.activate`.
    active screen and `Open_Key`.
 3. `model_take` and all `model_outcome`: send `Data` to the screens whose
    section changed and `Outcome` to its section; mark dirty.
-4. Rebuild the menu text. Call `update` only if it differs from what is
-   published.
+4. Build the menu again only when a section with a menu provider changed, the
+   window failure changed or a screen called `view_menu_changed`. Call `update`
+   only if the values differ from what is published; a refused update is sent
+   again without a build. A menu that a screen left incomplete (`Menu.partial`)
+   is titled `Noko N+`, also when N is 0.
 5. If dirty and Live, `window.request_display`.
 6. `decide_turn`. Focus calls `window.request_focus`.
 
-A pump that fails is an intent to quit. `shell_run` sets the intent open, attaches
+A pump that fails is an intent to quit and a painter that cannot be prepared
+leaves no window. When no window failed, `shell_run` returns either as a failure
+(`Loop_Exited`; `Allocation` or `Renderer`) with the operation and error in
+`diag`, so the command exits nonzero; a later open that works clears the painter
+failure. `shell_run` sets the intent open, attaches
 the status item, runs the desk and detaches. A failed attach returns
 `Result{failure = .Init_Rejected}` before any window opens.
 
@@ -546,7 +570,9 @@ maps through the table published with this menu; the status item drops queued
 events when it is updated, so an old id never meets a new table.
 
 **Layout**, in points: sidebar 200 wide, 36 per screen, theme toggle at its
-bottom; the rest is `View.area`. All widths are limited to zero or more, so any
+bottom, left out where it would lie on a screen's row. A frame that fails to
+build takes no click on its content, and a press held across it is dropped. The
+rest is `View.area`. All widths are limited to zero or more, so any
 window size is valid.
 
 ### 6.5 `odin/appscreens/runs` (package `runs_screen`)
@@ -600,17 +626,21 @@ reader_close :: proc(r: ^Reader)
 **Read.** The reader keeps the last rows, their stamps, a reused
 `runhost.Report` and a scratch arena.
 
-1. `numbers`, newest first. A failure gives a problem and `Failed`. Keep the
-   first 256; `total` counts all.
+1. At the start of a round, which is a `full` call or the first after a complete
+   round, list with `numbers`, newest first, into the scratch arena. A failure
+   gives a problem and `Failed`. Copy the first 256 and the count of all out of
+   the arena and release it. The later batches of the round use this copy.
 2. `full` marks every kept row as old.
-3. Walk the numbers and the kept rows together, both descending. A kept row that
-   is not old is reused if it ended (Completed, Cancelled, Failed). One that is
-   `Waiting` or `Nonterminal` is reused if its stamp is unchanged. All others are
-   read. The stamp is taken before the read, so a change during it is seen next
-   time.
-4. After 32 reads stop: the rows so far are published with `loading`, and the
-   status is `More`. Kept rows behind that point stay in the reader and are
-   published too, unless they are gone.
+3. Walk the listing and the kept rows together, both descending. An entry already
+   dealt with in this round keeps what it gave. A kept row that is not old is
+   reused if it ended (Completed, Cancelled, Failed). Every other entry can be
+   dealt with only while fewer than 32 rows were read; its stamp is then taken
+   once. A `Waiting` or `Nonterminal` row whose stamp is unchanged is reused. All
+   others are read. The stamp is taken before the read, so a change during it is
+   seen next time.
+4. Entries left after 32 reads make the status `More`: the rows so far are
+   published with `loading`. Kept rows behind that point stay in the reader and
+   are published too, unless they are gone.
 5. Between two rows look at `stop`; when set return `Unchanged`.
 6. If rows, total and loading equal the last publication return `Unchanged` (or
    continue at once while loading).
@@ -623,17 +653,20 @@ because that path was written for a process that ends. `cause` comes from
 `view.pending_prompt`, workflow and version from the snapshot token.
 
 **Cancel.** `reader_act` refuses a run that is not private or has no journal
-(`Unavailable`), else calls `runhost.pinned_cancel` and marks the row old. This
+(`Unavailable`), else calls `runhost.pinned_cancel`, marks the row old and lets a
+round in progress read it again. This
 takes about a second for a live run, on the worker.
 
 **Drawing**, inside the area: header 64 high with "Runs" and
-"N active, M in total" (or "Showing the newest 256 of M"); a 32 high problem line
+"N active, M in total" (or "Showing the newest 256 of M"), with "N+" and ", still
+reading" until every batch of the round is read; a 32 high problem line
 only when there is one; the list, 44 per row; a bar 56 high at the bottom. Row
 columns: number, workflow and version, state in its colour, cause or steps. A
 number of 1<<56 or more is drawn without a click target; the arrow keys reach it.
 
 The selection is a run number, not an index, so new rows do not move it. Up and
-Down step it and reveal it. The bar shows the selected run and, when it is live,
+Down step it and reveal it. Its row is remembered per publication
+(`row_place`), so a frame, a scroll step or an arrow searches no hidden row. The bar shows the selected run and, when it is live,
 **Cancel run** at the right edge. While armed, the bar shows "Cancel run N?" with
 **Keep running** exactly where **Cancel run** was and **Yes, cancel** to its left.
 Selecting another run, Escape and hiding the window are `Back`. Return confirms
@@ -670,9 +703,19 @@ other argument exits 2 before anything starts. `main`:
    open `logs` (0700, own user, no link). On failure use -1 and print the reason.
 3. `appservice.open`, `screen_sources`, `hub_create`, `shell_create`, `spawn`.
 4. `shell_run`.
-5. `appservice.shutdown(sup, 3000)`. True: destroy the shell, then the hub, free
-   HOME, and exit 0, or 1 if the last window result has a failure. False: print
-   "noko-app: a service did not stop", free nothing, exit 1.
+5. `appservice.shutdown_reported(sup, 3000)`. Joined: destroy the shell, then the
+   hub, free HOME, and exit 0, or 1 if the last window result has a failure.
+   Not joined: print "noko-app: a service did not stop", free nothing, exit 1.
+   A log folder whose release reports an error is printed as "noko-app: a log
+   folder could not be closed". After the join it also fails the exit; at startup
+   the app goes on, without the log when the parent folder was the one.
+
+`cleanup_darwin_test.odin` holds 6 tests of these releases. The two that run a
+service end it through one fixture procedure: a bounded shutdown that joins the
+thread, or a report and `_exit(1)` before any borrowed storage unwinds.
+`terminal_timeout_exits` does nothing in a normal run; `verify:app-shell` runs it
+alone with `NOKO_APP_STUCK` set and requires exit 1, the report and no cleanup
+line.
 
 ## 7. Ownership and failure paths
 
@@ -710,8 +753,8 @@ New: `odin/appservice/{appservice,signal,log_darwin}.odin` and
 `odin/appshell/{screen,frame,list,menu,theme,shell,input}.odin`,
 `desk_darwin.odin`, `appshell_test.odin`;
 `odin/appscreens/runs/{runs,reader,store_darwin,view}.odin`, `runs_test.odin`;
-`odin/cmd/noko-app/{main_darwin,logs_darwin,screens}.odin`;
-`tests/app_shell/{check.py,mutants.py,driver/main.odin}`.
+`odin/cmd/noko-app/{main_darwin,logs_darwin,screens}.odin` and
+`cleanup_darwin_test.odin`; `tests/app_shell/{check.py,mutants.py,driver/main.odin}`.
 
 Changed: `mise.toml` (two tasks, one entry in `tasks.test`), `ODIN-PACKAGES.md`
 (one section), `scripts/verify_check_modes.py` (one exemption line and one
@@ -784,7 +827,7 @@ with a limit of 10 s and never for a fixed time.
 7. `confirm_undrawn`: Arm, Confirm, Confirm sends nothing.
 8. `turn_table`: all 32 combinations as literals.
 
-**`appservice`, 11 tests**: `never_runs_once`; `on_failure_restarts_only_failure`;
+**`appservice`, 17 tests**: `never_runs_once`; `on_failure_restarts_only_failure`;
 `always_restarts`; `delays` (1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000);
 `duplicate_and_full`; `disable_order` (`started`, `disabled`, `exited`, no
 `restarted`); `shutdown_is_bounded` (a service held by a semaphore: false and one
@@ -794,6 +837,17 @@ file moves to `.1` unchanged); `insecure_and_link` (0644 file moved with its tex
 symlink target unchanged and failures above 0); `two_writers` (two supervisors, 16
 services each on one folder: 64 whole lines, no failure). `log_contention` is
 part of the last one: with the lock held, `disable` returns and `shutdown` ends.
+`disable_at_the_end_is_logged_once` holds a thread just before it finishes, under
+`Never` and after a back-off, and disables on both sides of its end.
+`occupied_folder_is_refused` leaves a folder it did not make alone.
+
+The threads borrow probes and gates from the test's stack, so each supervisor
+ends through one fixture procedure: a bounded shutdown that joins every thread,
+or a report and `_exit(1)` before any owner is unwound or erased.
+`held_thread_is_joined_before_cleanup`, `refused_spawn_waits_for_nothing` and
+`refused_contention_releases_the_lock` check it. `terminal_timeout_exits` does
+nothing in a normal run; `verify:app-shell` runs it alone with
+`NOKO_APPSERVICE_STUCK` set and requires exit 1, the report and no cleanup line.
 
 **`appmodel`, 9 tests**: `take_moves_once`; `newer_replaces_pending`;
 `typed_access` (another type gives false); `failed_keeps_data`; `room` (16 posts
@@ -802,16 +856,19 @@ after one outcome is taken); `actions_first`; `stop_closes_sources` (each
 `open` has one `close`); `create_refuses`; `allocation_failures` (fail at every
 allocation of create, publish and take; no leak).
 
-**`appshell`, 11 tests** with a fake desk and a fake screen:
+**`appshell`, 17 tests** with a fake desk and a fake screen:
 `frame_text` (`"a\nb"`, U+2028, byte 0xFF, a 2000 byte Japanese text: every label
 passes `text.validate_line_text`); `frame_limits` (2000 labels: 512 kept, 1488
 counted, capture succeeds); `label_clip`; `ellipsis` (the kept text fits by
 `text.font_measure`); `click_needs_same_target`; `target_gone_while_pressed`;
 `keys`; `menu_rows` (ids, titles, badge sum, `update` not called when equal);
 `turn_reopens` (open, Ended, open: new painter each time); `failure_does_not_loop`;
-`build_failure_keeps_scene`.
+`build_failure_keeps_scene`; `menu_is_built_on_change` (provider calls, a refused
+update, ids of the last accepted menu); `pump_failure_is_reported`;
+`painter_failure_is_reported`; `confirm_only_whole`; `refused_setup_stops`;
+`refused_history_is_reported`.
 
-**`runs_screen`, 12 tests** with a fake store that counts calls:
+**`runs_screen`, 23 tests** with a fake store that counts calls:
 `states` (each `Evidence` row of `noko-run-defaults.md` section 5.2);
 `ended_read_once` (10 reads: 1 status call); `running_probed_each_time`
 (10 reads: 10); `idle_read_on_change` (10 reads: 1, new stamp: 2);
@@ -819,7 +876,13 @@ counted, capture succeeds); `label_clip`; `ellipsis` (the kept text fits by
 true, true, true, false); `limit` (300 runs: 256 rows, total 300);
 `unchanged_not_published`; `selection_follows_run`; `cancel_flow` (one `cancel`
 call for the shown run after clicks on both buttons); `double_click_is_safe` (two
-clicks at the place of Cancel run: 0 calls, prompt closed); `problems`.
+clicks at the place of Cancel run: 0 calls, prompt closed); `problems`;
+`failed_reads_are_told` (health and retained rows); `refused_setup_stops`;
+`partial_counts_are_marked` (33 runs, header and badge); `index_follows_rows`;
+`work_follows_view` (17 rows visited for 100 and 256 runs, at both ends);
+`listing_is_released_with_its_arena`; `round_lists_once`;
+`vanished_names_do_not_stall`; `round_keeps_its_listing`;
+`changed_journals_probed_once`; `change_during_read_is_seen`.
 
 **`tests/app_shell/check.py`**
 
@@ -846,13 +909,59 @@ clicks at the place of Cancel run: 0 calls, prompt closed); `problems`.
   posts the cancel and prints the code and the final `cancelled`. Then
   `noko session list`, a separate program, must say `cancelled` for 2 and
   `completed` for 1. The files of run 1 are byte for byte the same before and
-  after, apart from `owner.lock`.
+  after, apart from the `owner.lock` at the root of its folder.
 * `entry`: `noko-app --help` exits 0 and `noko-app x` exits 2, both without
   creating anything below a private HOME. `noko-app` is never started without
   arguments in a check.
+* `session`: the HOME refusals and the session control of the shared helpers below.
 
-**Mutation controls** (`mutants.py`): each must fail exactly the named tests, with
-a clean run before and after.
+**Shared by the five app suites** (test code below `tests/app_shell`; the controls
+of the Python parts are `checks_test.py`, run by `verify:app-shell`):
+
+* `kit`, Odin, imported by every driver. `check_home`: a driver runs a mode only
+  when HOME is a direct child of its scratch argument that exists, is a real
+  directory of this user and is closed to others; a link, `..`, an empty or missing
+  path and refused memory are all refusals, before any store or worker call.
+  `session_run`: the one owner of a supervisor, hub and model. A failure to open,
+  create or start releases what exists; the worker is joined before the model and
+  then the hub are destroyed; a worker that does not stop keeps them and fails the
+  driver. `after_first` posts nothing without the first snapshot. The `session`
+  mode of each driver runs it against fakes with its own grace and visibility.
+* A record is built whole or not at all, and `emit` writes a line only after all of
+  it was serialized. The `records` modes (Timeline and Operations, Instances,
+  Workflows) refuse each request for memory in turn. They then run the live
+  "write the line, then ask" steps with `kit.traced`, a session on fake effects
+  that records requests instead of posting them: a refused record or line writes
+  nothing and no dependent request follows.
+* A seeded Quint model counts only with exit 1, on both streams together one
+  violation verdict (stdout) and one invariant error (stderr), and a new ITF
+  trace of that model, a nonempty regular file by `lstat`, whose last state
+  shows the seeded defect. An undrawn send is the step from that run Armed,
+  counts one send and has no ticket outstanding on either side. A repeated
+  request follows a success: the reader wants the selection, nothing is in flight
+  and not every post was refused; after a single success it has published no
+  detail or that of the selection, and none is on screen. A follow request beside
+  an open one names that one in `asked`, and while it is queued or has failed the
+  target is what was sent.
+* `held.py`: a failed check interrupts its own `noko`, waits, and kills only that
+  child as a last resort. A signal that cannot be sent is reported and never skips
+  a wait. Launches that are new in the private ledger are only
+  observed to end; no recorded number is signalled. A launch is complete only
+  with a text prompt, a list of argument texts and a process number; a number is
+  observed even when the other fields are wrong, and no message holds the line.
+
+**Mutation controls** (`mutants.py <dir> <kept test binaries>`): each must fail
+exactly the named tests, with a clean run before and after. The clean runs start
+the test binaries that the task compiled and kept, of the mode the mutants are
+built in; they compile nothing. `tests/app_shell/harness.py` is shared by the five
+app suites: it admits at most two jobs at once (fewer when `MISE_JOBS` says so),
+accepts only one complete test summary with the expected total, names and exit
+status, each failure row whole up to its line end, and compares file trees only after every listing and read worked.
+Only LF ends a line: a summary or failure row hidden behind a carriage return, on
+either stream, contradicts the report. So does a second record that begins the
+runner's count, whole or cut, at the start of a line or behind a carriage return.
+A forced exit has no such record at all.
+`harness_test.py` holds its controls.
 
 | Define | Defect | Must fail |
 | --- | --- | --- |
@@ -860,9 +969,11 @@ a clean run before and after.
 | `APPDECIDE_MUTANT=confirm_undrawn` | Confirm is accepted in Armed | `confirm_table`, `confirm_undrawn`, and the replay of `double_click_run` |
 | `APPMODEL_MUTANT=queue_room` | room counts only queued actions | `room` |
 | `RUNS_SCREEN_MUTANT=poll_idle` | the stamp is ignored | `idle_read_on_change` |
+| `RUNS_SCREEN_MUTANT=prefix_scan` | no row is remembered | `work_follows_view` |
 | `APPSHELL_MUTANT=label_unclipped` | labels ignore the clip stack | `label_clip` |
 
-A copy of `confirm.qnt` in which Confirm also works in Armed must violate `safe`.
+A copy of `confirm.qnt` in which Confirm also works in Armed must violate `safe`
+with a send whose prompt was not shown.
 
 ## 11. mise tasks
 
@@ -906,21 +1017,20 @@ if grep -nwE 'sorry|admit|native_decide|unsafe|partial|^axiom' "$proof"; then ec
 odin build odin/appshell/decide/replay -vet -o:none -out:"$d/confirm-replay"
 odin build odin/appmodel/replay -vet -o:none -out:"$d/feed-replay"
 python -B tests/app_shell/check.py model "$d/confirm-replay" "$d/feed-replay" "$d/model"
+python -B tests/app_shell/harness_test.py
 python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appservice:11 appmodel:9 appshell/decide:8 appshell:11 appscreens/runs:12; do
+  for row in appservice:18 appmodel:11 appshell/decide:8 appshell:19 appscreens/runs:23 cmd/noko-app:6; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
   done
   odin build tests/app_shell/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_shell/check.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_shell/mutants.py "$d/mutants"
+python -B tests/app_shell/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 ```
 
@@ -985,7 +1095,7 @@ Read `.agents/odin-safety/GUIDE.md` first. Check each package with
 `odin check <package> -vet -no-entry-point` when it is written. Do not build or
 run anything in this phase.
 
-1. `odin/appservice`: signal, decisions, supervisor, log, then its 11 tests.
+1. `odin/appservice`: signal, decisions, supervisor, log, then its 17 tests.
    Put a `// lifetime:` comment on `Start.s`, `Service.data` and
    `Service.signal`. Check the thread handle; if it is nil, clear the slot and
    return `.Thread`. Declare `flock` as `odin/connectors/auth/fs_darwin.odin`
@@ -1008,7 +1118,7 @@ run anything in this phase.
    `runs`, one JSON object per line; `check.py`; `mutants.py`. Follow
    `tests/google_auth/check.py` for the model part and
    `tests/run_defaults/cli_check.py` for the private HOME and the held agent. The
-   driver must refuse a HOME that is not below its scratch folder.
+   driver must refuse a HOME that is no private child of its scratch folder.
 8. `mise.toml` and both changes to `scripts/verify_check_modes.py` (the `R1 R4`
    exemption and `PRODUCT_TASKS`) exactly as in section 11. Add to
    `ODIN-PACKAGES.md` a section "Noko app" with the tree and the rules of section 4.

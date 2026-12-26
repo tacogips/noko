@@ -29,7 +29,7 @@ clock_now :: proc(clock: Clock, origin: time.Tick) -> i64 {
 maintain_one :: proc(store: Store, id: string, arena: ^Arena, expected: Identity, now_ms: i64, out: ^Result) -> Error {
 	conn := open_conn(store, id, true, expected) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, arena, apply_policy(conn.db, nil, now_ms, out))
+	return publish(store, &conn, arena, apply_policy(conn.db, nil, now_ms, arena, out))
 }
 
 @(private)

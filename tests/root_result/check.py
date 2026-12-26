@@ -70,7 +70,7 @@ def result(name):
 
 
 # Exact bytes for every kind, twice (reopen), against the independent oracle and the status sink.
-for name in ("literal", "pass", "agent", "join"):
+for name in ("literal", "pass", "agent", "join", "agents"):
     before = image(S[name])
     want = fx.expected[name]
     status = subprocess.run([BIN, "workflow", "status", "--store", str(S[name]), "--run-id", str(IDS[name])],

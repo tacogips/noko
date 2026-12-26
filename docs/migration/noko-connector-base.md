@@ -351,7 +351,9 @@ end
 
 Empty values are allowed for optional fields. Tokens must pass `secret.visible`. Other values are valid UTF-8 without control characters. The file is at most 96 KiB. A missing `end`, another order, or a service or account that differs from the path is `Corrupt`. Buffers that held a record are zeroed.
 
-**Write.** Under the lock: remove leftover `.<account>.*.tmp`, create a new one with `O_EXCL` and `0600`, write, `F_FULLFSYNC`, compare the directory identity again, rename, sync the directory. A failure after the rename is `Ambiguous`.
+**Write.** Under the lock: remove leftover `.<account>.*.tmp`, create a new one with `O_EXCL` and `0600`, write, `F_FULLFSYNC`, close (a failed close is `IO` and nothing is renamed), compare the directory identity again, rename, sync the directory. A failure after the rename is `Ambiguous`.
+
+**Last generation.** A record holds a generation up to 9223372036854775807. At that value `put`, a refresh and `revoke` answer `Too_Large` before the service is asked, a notice is given or anything is written; identity and admission conflicts are answered first, and a fresh token is still supplied.
 
 **Pure decision (`decide.odin`).**
 
