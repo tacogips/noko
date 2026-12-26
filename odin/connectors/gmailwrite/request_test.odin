@@ -126,6 +126,15 @@ repeats_and_bad_ids_are_refused :: proc(t: ^testing.T) {
 		_, st := parsed(line)
 		testing.expectf(t, st == .Invalid, "%s: %v", line, st)
 	}
+	for value in ([]string{"\x80", "ok\xbf", "a\xc3", "\xe2\x82"}) {
+		for flag in ([]string{"--q", "--after"}) {
+			_, st := parse({"drafts", "list", "--account", "acct1", flag, value}, "google-personal")
+			testing.expectf(t, st == .Invalid, "%s of %d bytes: %v", flag, len(value), st)
+		}
+	}
+	// Whole multibyte text is taken as it is.
+	accented, ast := parse({"drafts", "list", "--account", "acct1", "--q", "\u00e9\u20ac"}, "google-personal")
+	testing.expect(t, ast == .Ok && accented.q == "\u00e9\u20ac")
 	ids := [?]string{"", "a/b", "..", "a?b", "a#b", "a%b", "send"}
 	for id in ids {
 		for args in ([][]string{{"draft", "get", "--id", id}, {"draft", "reply", "--mail", "m", "--message", id}, {"draft", "create", "--mail", "m", "--thread", id}}) {

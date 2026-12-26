@@ -47,7 +47,10 @@ drop_root ::proc(root: string) {
 @(private)
 publish ::proc(s: ^Store, key: string, c: ^Collection, ids: []string, next: string) -> (st: Status, uncertain: bool) {
 	before := c.gen
-	pg := Page{gen = c.gen, cursor = strings.clone(c.cursor, context.temp_allocator), items = items(..ids), next = next}
+	// Invalid is no answer of a commit: the page was never offered.
+	cursor, cerr := strings.clone(c.cursor, context.temp_allocator)
+	if cerr != nil {return .Invalid, false}
+	pg := Page{gen = c.gen, cursor = cursor, items = items(..ids), next = next}
 	if st = page_admit(c, .Granted, false); st != .Ok {return}
 	if st = page_commit(c, pg, .Granted, false); st != .Ok {return}
 	return store_commit_page(s, key, before, pg, c)
@@ -57,123 +60,6 @@ publish ::proc(s: ^Store, key: string, c: ^Collection, ids: []string, next: stri
 @(private)
 may_continue :: proc(st: Status, uncertain: bool, want: Status) -> bool {
 	return !uncertain && st == want
-}
-
-// Records one thing that differs from what a scenario needs.
-@(private)
-Report :: #type proc(data: rawptr, what: string, loc: runtime.Source_Code_Location)
-
-// What a commit answered against what a scenario needs. Every difference is
-// reported, and false says that nothing may follow on the handle.
-@(private = "file")
-settled :: proc(st: Status, uncertain: bool, want: Status, data: rawptr, report: Report, loc := #caller_location) -> bool {
-	if st != want {report(data, "the commit answered another status", loc)}
-	if uncertain {report(data, "the outcome of the commit is unknown", loc)}
-	return may_continue(st, uncertain, want)
-}
-
-// What a later step needs. False is reported, and nothing may follow.
-@(private = "file")
-needed :: proc(ok: bool, what: string, data: rawptr, report: Report, loc := #caller_location) -> bool {
-	if !ok {report(data, what, loc)}
-	return ok
-}
-
-// Whether a load gave a head that a scenario may build on.
-@(private = "file")
-loaded_head :: proc(found: bool, st: Status, data: rawptr, report: Report, loc := #caller_location) -> bool {
-	return needed(found && st == .Ok, "there is no head to build on", data, report, loc)
-}
-
-// Whether a head holds the rows that a scenario is about to index.
-@(private = "file")
-holds_rows :: proc(got, want: int, data: rawptr, report: Report, loc := #caller_location) -> bool {
-	return needed(got == want, "the head holds another number of rows", data, report, loc)
-}
-
-@(private)
-report_to_test :: proc(data: rawptr, what: string, loc: runtime.Source_Code_Location) {
-	testing.expect((^testing.T)(data), false, what, loc = loc)
-}
-
-// loaded_head for a test.
-@(private)
-headed :: proc(t: ^testing.T, found: bool, st: Status, loc := #caller_location) -> bool {
-	return loaded_head(found, st, t, report_to_test, loc)
-}
-
-// settled for a test.
-@(private)
-committed :: proc(t: ^testing.T, st: Status, uncertain: bool, want: Status, loc := #caller_location) -> bool {
-	return settled(st, uncertain, want, t, report_to_test, loc)
-}
-
-// Counts the reports of a scenario that runs with an injected fault.
-@(private)
-count_report :: proc(data: rawptr, what: string, loc: runtime.Source_Code_Location) {
-	(^int)(data)^ += 1
-}
-
-@(private)
-Fault :: enum {
-	None,
-	Open_Failed,
-	Head_Missing, // no head, and no error
-	Head_Failed,
-	Head_Empty, // a head without rows
-	Commit_Doubted, // written, and reported as unknown
-}
-
-// The store calls whose answer a scenario judges before its next step. Each one
-// is counted, and call number at of the faulted kind answers with the fault.
-// reconciles counts reconcile_commit, which is never faulted.
-@(private)
-Calls :: struct {
-	report:                             Report,
-	// lifetime: owned by whoever runs the scenario with this value.
-	data:                               rawptr,
-	fault:                              Fault,
-	at:                                 int,
-	opens, loads, commits, reconciles: int,
-}
-
-@(private = "file")
-calls_open :: proc(c: ^Calls, path: string, write: bool) -> (Store, Status) {
-	c.opens += 1
-	if c.fault == .Open_Failed && c.opens == c.at {return {}, .Storage}
-	return store_open(path, write)
-}
-
-// The caller destroys the collection, as after store_load.
-@(private = "file")
-calls_load :: proc(c: ^Calls, s: ^Store, key: string) -> (Collection, bool, Status) {
-	c.loads += 1
-	if c.loads == c.at {
-		#partial switch c.fault {
-		case .Head_Missing:
-			return {}, false, .Ok
-		case .Head_Failed:
-			return {}, false, .Storage
-		case .Head_Empty:
-			return collection_make(context.allocator), true, .Ok
-		}
-	}
-	return store_load(s, key, context.allocator)
-}
-
-// settled for the answer of a commit, after the fault of this call.
-@(private)
-calls_committed :: proc(c: ^Calls, st: Status, uncertain: bool, want: Status, loc := #caller_location) -> bool {
-	c.commits += 1
-	doubted := c.fault == .Commit_Doubted && c.commits == c.at
-	return settled(st, uncertain || doubted, want, c.data, c.report, loc)
-}
-
-// publish judged as calls_committed. A scenario stops on false.
-@(private = "file")
-calls_published :: proc(c: ^Calls, s: ^Store, key: string, coll: ^Collection, ids: []string, next: string, want := Status.Ok, loc := #caller_location) -> bool {
-	st, uncertain := publish(s, key, coll, ids, next)
-	return calls_committed(c, st, uncertain, want, loc)
 }
 
 // The guard itself, with a recorder of its own: an unknown or unexpected outcome
@@ -718,6 +604,8 @@ store_commits_reload_and_dedup_across_restart :: proc(t: ^testing.T) {
 	check_insert_work(t)
 	check_uncertain_commit(t)
 	check_refused_copies(t)
+	check_kept_digests(t)
+	check_moved_continuation(t)
 	check_digest_absence(t)
 	check_digest_cap(t)
 	root := make_root(t)
@@ -908,6 +796,9 @@ check_family_lookups :: proc(t: ^testing.T) {
 @(test)
 store_rejects_a_foreign_or_corrupt_head :: proc(t: ^testing.T) {
 	check_family_lookups(t)
+	check_corrupt_head(t)
+	check_cursor_history(t)
+	check_blob_cursors(t)
 	root := make_root(t)
 	defer drop_root(root)
 	path := fmt.tprintf("%s/gmail.db", root)

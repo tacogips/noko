@@ -146,6 +146,16 @@ mailbox_binds_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, st, Status.Ok)
 	defer store_close(&s)
 	testing.expect_value(t, store_bind_mailbox(&s, "work", "a@example.test"), Status.Ok)
+	// A refused copy of the stored address is a storage failure, not another
+	// mailbox: Denied is what a run reports as one. The binding stays.
+	refused := Flaky{backing = context.temp_allocator, only = len("a@example.test")}
+	lost: Status
+	{
+		context.temp_allocator = flaky_allocator(&refused)
+		lost = store_bind_lower(&s, "work", "a@example.test")
+	}
+	testing.expect_value(t, lost, Status.Storage)
+	testing.expect_value(t, refused.refused, len("a@example.test"))
 	testing.expect_value(t, store_bind_mailbox(&s, "work", "A@Example.TEST"), Status.Ok)
 	testing.expect_value(t, store_bind_mailbox(&s, "work", "b@example.test"), Status.Denied)
 	// Another account name binds its own mailbox.

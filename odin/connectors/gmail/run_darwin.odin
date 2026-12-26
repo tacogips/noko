@@ -812,6 +812,9 @@ run_collect :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 		return .Invalid
 	}
 	defer collection_destroy(&c)
+	// Checked here and not by the load, so that replay can still load the history
+	// that a seeded cycle defect leaves. Nothing is charged or read before it.
+	if !history_sound(&c) {return .Storage}
 	// Budgets are durable. Recovery charges a reservation that a crash left.
 	// The ledger borrows store and key, so it lives and ends in this frame.
 	ledger: Ledger

@@ -244,6 +244,88 @@ one_checked_preflight :: proc(t: ^testing.T) {
 	}
 }
 
+// Refuses one growth of an id set: the at-th request that add_id makes through
+// this allocator. Everything else is served.
+@(private = "file")
+Set_Refusal :: struct {
+	backing:  mem.Allocator,
+	at, seen: int,
+}
+
+@(private = "file")
+set_refusal_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	f := (^Set_Refusal)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if loc.procedure == "add_id" {
+			f.seen += 1
+			if f.seen - 1 == f.at {return nil, .Out_Of_Memory}
+		}
+	}
+	return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(private = "file")
+Id_Set :: enum {
+	Labels,
+	Thread,
+	Threads,
+}
+
+// 20 entries, so that each set grows more than once, and then the first again.
+@(private = "file")
+id_body :: proc(route: Id_Set, repeat: bool) -> []u8 {
+	b := fresh()
+	switch route {
+	case .Labels:  strings.write_string(&b, `{"labels":[`)
+	case .Thread:  strings.write_string(&b, `{"id":"t1","messages":[`)
+	case .Threads: strings.write_string(&b, `{"threads":[`)
+	}
+	for i in 0 ..< (21 if repeat else 20) {
+		if i > 0 {strings.write_byte(&b, ',')}
+		n := i % 20
+		switch route {
+		case .Labels:  fmt.sbprintf(&b, `{{"id":"i%d","name":"x"}}`, n)
+		case .Thread:  fmt.sbprintf(&b, `{{"id":"i%d","threadId":"t1"}}`, n)
+		case .Threads: fmt.sbprintf(&b, `{{"id":"i%d"}}`, n)
+		}
+	}
+	strings.write_string(&b, "]}")
+	return as_bytes(strings.to_string(b))
+}
+
+// A set that cannot grow is Storage with nothing written, so an id is never
+// forgotten and a repeat never passes.
+@(private = "file")
+check_id_sets :: proc(t: ^testing.T) {
+	for route in Id_Set {
+		for repeat in ([]bool{false, true}) {
+			body := id_body(route, repeat)
+			refused := 0
+			for at in 0 ..< 16 {
+				out := fresh()
+				f := Set_Refusal{backing = context.temp_allocator, at = at}
+				st: Status
+				{
+					context.temp_allocator = {set_refusal_proc, &f}
+					switch route {
+					case .Labels:  st = project_labels(body, &out)
+					case .Thread:  st = project_thread(body, "t1", &out)
+					case .Threads: st = project_threads(body, 25, &out)
+					}
+				}
+				if f.seen <= at {
+					testing.expectf(t, st == (.Bad_Response if repeat else .Ok), "%v %v: %v", route, repeat, st)
+					break
+				}
+				refused += 1
+				testing.expectf(t, st == .Storage && strings.builder_len(out) == 0, "%v %v growth %d: %v", route, repeat, at, st)
+			}
+			testing.expectf(t, refused >= 2, "%v %v: %d growths were refused", route, repeat, refused)
+		}
+	}
+}
+
 @(test)
 profile_projection_keeps_the_four_selected_fields :: proc(t: ^testing.T) {
 	out := fresh()
@@ -283,6 +365,7 @@ profile_projection_keeps_the_four_selected_fields :: proc(t: ^testing.T) {
 
 @(test)
 labels_projection_keeps_ids_and_names_only :: proc(t: ^testing.T) {
+	check_id_sets(t)
 	out := fresh()
 	good := `{"labels":[{"id":"INBOX","name":"Inbox","type":"system"},{"id":"Label_1","name":"Work é","color":{"x":1}}]}`
 	testing.expect_value(t, project_labels(as_bytes(good), &out), Status.Ok)

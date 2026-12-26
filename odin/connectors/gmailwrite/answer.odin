@@ -189,8 +189,8 @@ project_drafts :: proc(body: []u8, max_items: int, out: ^strings.Builder) -> gma
 		draft, is_object := item.(json.Object)
 		if !is_object {return .Bad_Response}
 		id, _, _, fine := draft_fields(draft)
-		if !fine || id in seen {return .Bad_Response}
-		seen[id] = {}
+		if !fine {return .Bad_Response}
+		if st := gmail.add_id(&seen, id); st != .Ok {return st}
 	}
 	strings.write_string(out, "{\"drafts\":[")
 	for item, i in items {

@@ -246,6 +246,20 @@ cursor_seen :: proc(c: ^Collection, tok: string) -> bool {
 	return false
 }
 
+// Whether the consumed cursors can be the history of this head: one for every
+// committed page but the first, which had none, each a token that may be sent,
+// and none of them the next one. A shorter history would miss a cycle.
+@(private)
+history_sound :: proc(c: ^Collection) -> bool {
+	want := c.gen - 1 if c.gen > 0 else 0
+	if u64(len(c.cursors)) != want {return false}
+	if c.cursor != "" && !valid_text(c.cursor) {return false}
+	for tok in c.cursors {
+		if !valid_text(tok) || tok == c.cursor {return false}
+	}
+	return true
+}
+
 // True when both hold the same head, rows, attachments and consumed cursors.
 // Rows and attachments are sorted in both. The cursor history is compared as a
 // set, because a load returns it sorted and a commit appends to it.

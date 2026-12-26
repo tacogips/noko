@@ -73,25 +73,63 @@ host_run :: proc(t: ^testing.T, env: ^Env, command, q: string, want: Status, out
 }
 
 // A second connection that holds a read lock. A writer can run every statement
-// and then fails at COMMIT after the busy timeout.
+// and then fails at COMMIT after the busy timeout. On false there is no lock and
+// no handle, and the run that needs them may not start.
 @(private = "file")
-hold_reader :: proc(t: ^testing.T, path: string) -> Store {
-	s, st := store_open(path, true)
-	testing.expect_value(t, st, Status.Ok)
-	testing.expect(t, exec(&s, "BEGIN; SELECT count(*) FROM heads"))
-	return s
+hold_reader :: proc(calls: ^Calls, path: string) -> (Store, bool) {
+	s, st := calls_open(calls, path, true)
+	if !needed(st == .Ok, "the reader does not open", calls.data, calls.report) {return {}, false}
+	if !needed(calls_lock(calls, &s), "the reader holds no lock", calls.data, calls.report) {
+		store_close(&s)
+		return {}, false
+	}
+	return s, true
 }
 
+// Ends the read lock and closes the handle, also when the rollback fails.
 @(private = "file")
-release_reader :: proc(t: ^testing.T, s: ^Store) {
-	testing.expect(t, exec(s, "ROLLBACK"))
+release_reader :: proc(calls: ^Calls, s: ^Store) -> bool {
+	ended := exec(s, "ROLLBACK")
 	store_close(s)
+	return needed(ended, "the read lock was not released", calls.data, calls.report)
 }
 
-// Exits that need no provider. They hold in both build configurations.
+// host_run counted as one dispatched run.
+@(private = "file")
+calls_run :: proc(t: ^testing.T, calls: ^Calls, env: ^Env, command, q: string, want: Status, output := "", loc := #caller_location) {
+	calls.runs += 1
+	host_run(t, env, command, q, want, output, loc)
+}
+
+// Exits that need no provider. They hold in both build configurations. A refused
+// prerequisite is one report and no later step runs.
 @(private)
 reused_host_stays_empty_without_a_provider :: proc(t: ^testing.T) {
 	check_unparsed_dispatch(t)
+	clean := Calls{report = report_to_test, data = t}
+	unprovided_runs(t, &clean)
+	testing.expect(t, clean.opens == 2 && clean.creates == 1 && clean.locks == 1 && clean.runs == 6 && clean.loads == 1, "another number of steps")
+	Row :: struct {
+		fault:                             Fault,
+		at, opens, creates, locks, runs: int,
+	}
+	rows := [?]Row {
+		{.Open_Failed, 1, 1, 0, 0, 0},
+		{.Create_Refused, 1, 1, 1, 0, 1},
+		{.Open_Failed, 2, 2, 1, 0, 1},
+		{.Lock_Refused, 1, 2, 1, 1, 1},
+	}
+	for row in rows {
+		reports := 0
+		calls := Calls{report = count_report, data = &reports, fault = row.fault, at = row.at}
+		unprovided_runs(t, &calls)
+		testing.expectf(t, reports == 1 && calls.opens == row.opens && calls.creates == row.creates && calls.locks == row.locks && calls.runs == row.runs && calls.loads == 0,
+			"%v at %d: %d reports, %d opens, %d creates, %d locks, %d runs, %d loads", row.fault, row.at, reports, calls.opens, calls.creates, calls.locks, calls.runs, calls.loads)
+	}
+}
+
+@(private = "file")
+unprovided_runs :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)
@@ -100,28 +138,33 @@ reused_host_stays_empty_without_a_provider :: proc(t: ^testing.T) {
 	grants := host_grants()
 	ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
 	env := Env{ctx = &ctx, store_root = root}
-	s, st := store_open(path, true)
-	testing.expect_value(t, st, Status.Ok)
+	s, st := calls_open(calls, path, true)
+	if !needed(st == .Ok, "the store does not open", calls.data, calls.report) {return}
 	defer store_close(&s)
 
-	host_run(t, &env, "resume", "x", .Invalid)
-	testing.expect_value(t, store_create(&s, key), Status.Ok)
+	calls_run(t, calls, &env, "resume", "x", .Invalid)
+	if !needed(calls_create(calls, &s, key) == .Ok, "there is no new head", calls.data, calls.report) {return}
 	// The first budget row cannot commit.
-	reader := hold_reader(t, path)
-	host_run(t, &env, "resume", "x", .Storage)
-	release_reader(t, &reader)
+	reader, held := hold_reader(calls, path)
+	if !held {
+		expect_unlocked(t, path)
+		return
+	}
+	calls_run(t, calls, &env, "resume", "x", .Storage)
+	if !release_reader(calls, &reader) {return}
 	_, absent := usage_read(&s, key)
 	testing.expect_value(t, absent, Status.Storage)
 	ctx.grants = nil
-	host_run(t, &env, "resume", "x", .Denied)
+	calls_run(t, calls, &env, "resume", "x", .Denied)
 	ctx.grants = grants[:]
 	// No port means the first fetch fails after the ledger began.
-	host_run(t, &env, "resume", "x", .Unimplemented)
-	host_run(t, &env, "collect", "x", .Invalid)
-	c := loaded(t, &s, key)
+	calls_run(t, calls, &env, "resume", "x", .Unimplemented)
+	calls_run(t, calls, &env, "collect", "x", .Invalid)
+	c, found, lst := calls_load(calls, &s, key)
 	defer collection_destroy(&c)
+	if !loaded_head(found, lst, calls.data, calls.report) {return}
 	if !published(t, &s, key, &c, {"A"}, "") {return}
-	host_run(t, &env, "resume", "x", .Ok, `"pages":0,"messages":1,"complete":true`)
+	calls_run(t, calls, &env, "resume", "x", .Ok, `"pages":0,"messages":1,"complete":true`)
 	testing.expect_value(t, env.requests, 0)
 	testing.expect_value(t, env.bytes, 0)
 	testing.expect_value(t, ctx.now, i64(HOST_NOW))
@@ -685,9 +728,9 @@ when FIXTURE {
 		defer provider_stop(&h.provider)
 		h.env.port = h.provider.port
 		s, st := store_open(path, true)
-		testing.expect_value(t, st, Status.Ok)
+		if !testing.expect_value(t, st, Status.Ok) {return}
 		defer store_close(&s)
-		testing.expect_value(t, store_create(&s, key), Status.Ok)
+		if !testing.expect_value(t, store_create(&s, key), Status.Ok) {return}
 		// Creates the zero budget row.
 		ctx.grants = nil
 		step_run(t, &h, "resume", .Denied, 0)
@@ -701,9 +744,11 @@ when FIXTURE {
 		h.requests = 0
 
 		// The reservation cannot commit, so nothing is sent.
-		reader := hold_reader(t, path)
+		clean := Calls{report = report_to_test, data = t}
+		reader, held := hold_reader(&clean, path)
+		if !held {return}
 		host_run(t, &h.env, "resume", "x", .Storage)
-		release_reader(t, &reader)
+		if !release_reader(&clean, &reader) {return}
 		sent_now, _ := provider_totals(&h.provider)
 		testing.expect_value(t, sent_now, 0)
 		testing.expect_value(t, h.env.requests, 0)
@@ -986,10 +1031,14 @@ when FIXTURE {
 			}
 			testing.expect_value(t, len(track.bad_free_array), 0)
 			r.peak, r.asked = track.peak_memory_allocated, caller.bytes
-			c := loaded(t, &s, key)
+			c, c_ok := loaded(t, &s, key)
 			defer collection_destroy(&c)
+			if !c_ok {return}
 			testing.expect(t, c.done)
-			r.digest = strings.clone(digest(&c, context.temp_allocator))
+			// Kept past the collection; released by the defer above.
+			kept: bool
+			r.digest, kept = kept_digest(&c, context.allocator, t, report_to_test)
+			if !kept {return}
 		}
 		one, eight := runs[0], runs[1]
 		testing.expectf(t, eight.peak < one.peak + i64(mem.DYNAMIC_ARENA_BLOCK_SIZE_DEFAULT), "peak scratch %d for one page, %d for eight", one.peak, eight.peak)
@@ -1227,8 +1276,9 @@ when FIXTURE {
 		s, st := store_open(names.db, false)
 		testing.expect_value(t, st, Status.Ok)
 		defer store_close(&s)
-		c := loaded(t, &s, key)
+		c, c_ok := loaded(t, &s, key)
 		defer collection_destroy(&c)
+		if !c_ok {return}
 		testing.expect(t, c.gen == 1 && c.done)
 	}
 
@@ -1466,18 +1516,19 @@ when FIXTURE {
 			root := make_root(t)
 			defer drop_root(root)
 			path := db_path(root)
-			s, sst := store_open(path, true)
-			testing.expect_value(t, sst, Status.Ok)
+			clean := Calls{report = report_to_test, data = t}
+			s, ready := seed_open(t, &clean, path, key)
+			if !ready {return}
 			defer store_close(&s)
-			if !seed_two_pages(t, &s, key) {return}
-			seed := loaded(t, &s, key)
+			seed, seed_ok := loaded(t, &s, key)
 			defer collection_destroy(&seed)
+			if !seed_ok {return}
 			probe, ost := store_open(path, true)
-			testing.expect_value(t, ost, Status.Ok)
+			if !testing.expect_value(t, ost, Status.Ok) {return}
 			defer store_close(&probe)
 			sqlite3_busy_timeout(probe.db, 0)
 			holder, hst := store_open(path, true)
-			testing.expect_value(t, hst, Status.Ok)
+			if !testing.expect_value(t, hst, Status.Ok) {return}
 			defer store_close(&holder)
 
 			ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
@@ -1501,10 +1552,11 @@ when FIXTURE {
 			}
 			{
 				fresh, fst := store_open(path, false)
-				testing.expect_value(t, fst, Status.Ok)
+				if !testing.expect_value(t, fst, Status.Ok) {return}
 				defer store_close(&fresh)
-				now := loaded(t, &fresh, key)
+				now, now_ok := loaded(t, &fresh, key)
 				defer collection_destroy(&now)
+				if !now_ok {return}
 				testing.expectf(t, same_collection(&seed, &now) && !now.done, "%v moved the collection", late)
 				expect_usage(t, &fresh, key, reads, bytes, refs, 0, 0)
 			}
@@ -1529,21 +1581,36 @@ when FIXTURE {
 		tried, landed: int,
 		status:        Status,
 		uncertain:     bool,
+		locked:        bool, // reader holds its lock and has to release it
 	}
 
 	// The two seed pages in order, ending at the first whose outcome is not a
 	// known Ok. reader, when given, takes a shared lock before page number
-	// blocked, so that only the COMMIT of that page is refused.
+	// blocked, so that only the COMMIT of that page is refused. Without that lock
+	// the page is not offered.
 	@(private = "file")
-	seed_pages :: proc(t: ^testing.T, s: ^Store, key: string, blocked := 0, reader: ^Store = nil) -> (r: Seeding) {
+	seed_pages :: proc(t: ^testing.T, calls: ^Calls, s: ^Store, key: string, blocked := 0, reader: ^Store = nil) -> (r: Seeding) {
 		first := [?]Attachment{att_of("A", "att1", "1")}
 		for page in 1 ..= 2 {
-			if page == blocked {testing.expect(t, exec(reader, "BEGIN; SELECT count(*) FROM heads"))}
+			if page == blocked {
+				r.locked = needed(calls_lock(calls, reader), "the reader holds no lock", calls.data, calls.report)
+				if !r.locked {
+					r.status = .Missing
+					break
+				}
+			}
 			r.tried += 1
+			calls.commits += 1
+			staged: bool
 			if page == 1 {
-				r.status, r.uncertain = commit_staged(t, s, key, {item_of("A", "t1")}, "p2", first[:])
+				r.status, r.uncertain, staged = commit_staged(t, s, key, {item_of("A", "t1")}, "p2", first[:])
 			} else {
-				r.status, r.uncertain = commit_staged(t, s, key, {item_of("B", "t1")}, CURSOR, nil)
+				r.status, r.uncertain, staged = commit_staged(t, s, key, {item_of("B", "t1")}, CURSOR, nil)
+			}
+			// Never the Storage of a refused COMMIT: nothing was offered.
+			if !staged {
+				r.status = .Missing
+				break
 			}
 			if !may_continue(r.status, r.uncertain, .Ok) {break}
 			r.landed += 1
@@ -1551,55 +1618,98 @@ when FIXTURE {
 		return
 	}
 
-	// Two committed pages that end at the live cursor. On false the writer may
-	// not be used again.
+	// A writer with two committed pages that end at the live cursor. On false
+	// there is no handle to use or to close.
 	@(private = "file")
-	seed_two_pages :: proc(t: ^testing.T, s: ^Store, key: string) -> bool {
-		st := store_create(s, key)
-		testing.expect_value(t, st, Status.Ok)
-		if st != .Ok {return false}
-		r := seed_pages(t, s, key)
-		testing.expect_value(t, r.status, Status.Ok)
-		testing.expect(t, !r.uncertain, "the outcome of a seed commit is unknown")
-		return r.landed == 2
+	seed_open :: proc(t: ^testing.T, calls: ^Calls, path, key: string) -> (Store, bool) {
+		s, st := calls_open(calls, path, true)
+		if !needed(st == .Ok, "the store does not open", calls.data, calls.report) {return {}, false}
+		ready := needed(calls_create(calls, &s, key) == .Ok, "there is no new head", calls.data, calls.report)
+		if ready {
+			r := seed_pages(t, calls, &s, key)
+			testing.expect_value(t, r.status, Status.Ok)
+			testing.expect(t, !r.uncertain, "the outcome of a seed commit is unknown")
+			ready = r.landed == 2
+		}
+		if !ready {
+			store_close(&s)
+			return {}, false
+		}
+		return s, true
 	}
 
 	// A refused COMMIT of either seed page ends the seeding. A fresh handle
-	// holds exactly the pages before it.
+	// holds exactly the pages before it. A refused prerequisite, here and in
+	// seed_open, is one report and nothing follows it.
 	@(private = "file")
 	check_blocked_seed :: proc(t: ^testing.T) {
 		key, keyed := test_key(t)
 		if !keyed {return}
+		clean := Calls{report = report_to_test, data = t}
+		blocked_seeds(t, &clean, key)
+		testing.expect(t, clean.opens == 6 && clean.creates == 2 && clean.locks == 2 && clean.commits == 3, "another number of steps")
+		Row :: struct {
+			fault:                                Fault,
+			at, opens, creates, locks, commits: int,
+		}
+		rows := [?]Row {
+			{.Open_Failed, 1, 1, 0, 0, 0},
+			{.Create_Refused, 1, 1, 1, 0, 0},
+			{.Open_Failed, 2, 2, 1, 0, 0},
+			{.Lock_Refused, 1, 2, 1, 1, 0},
+			{.Lock_Refused, 2, 5, 2, 2, 2},
+		}
+		for row in rows {
+			reports := 0
+			calls := Calls{report = count_report, data = &reports, fault = row.fault, at = row.at}
+			blocked_seeds(t, &calls, key)
+			testing.expectf(t, reports == 1 && calls.opens == row.opens && calls.creates == row.creates && calls.locks == row.locks && calls.commits == row.commits,
+				"%v at %d: %d reports, %d opens, %d creates, %d locks, %d pages", row.fault, row.at, reports, calls.opens, calls.creates, calls.locks, calls.commits)
+		}
+		for fault in ([]Fault{.Open_Failed, .Create_Refused}) {
+			root := make_root(t)
+			defer drop_root(root)
+			reports := 0
+			calls := Calls{report = count_report, data = &reports, fault = fault, at = 1}
+			s, ready := seed_open(t, &calls, db_path(root), key)
+			if ready {store_close(&s)}
+			testing.expectf(t, !ready && reports == 1 && calls.commits == 0, "%v: %d reports, %d pages", fault, reports, calls.commits)
+		}
+	}
+
+	@(private = "file")
+	blocked_seeds :: proc(t: ^testing.T, calls: ^Calls, key: string) {
 		for blocked in 1 ..= 2 {
 			root := make_root(t)
 			defer drop_root(root)
 			path := db_path(root)
-			writer, wst := store_open(path, true)
-			testing.expect_value(t, wst, Status.Ok)
+			writer, wst := calls_open(calls, path, true)
+			if !needed(wst == .Ok, "the store does not open", calls.data, calls.report) {return}
 			defer store_close(&writer)
-			if wst != .Ok || store_create(&writer, key) != .Ok {
-				testing.expect(t, false, "seed setup")
+			if !needed(calls_create(calls, &writer, key) == .Ok, "there is no new head", calls.data, calls.report) {return}
+			reader, rst := calls_open(calls, path, false)
+			if !needed(rst == .Ok, "the reader does not open", calls.data, calls.report) {return}
+			defer store_close(&reader)
+
+			r := seed_pages(t, calls, &writer, key, blocked, &reader)
+			if !r.locked {
+				// Only a refused lock or setup, which was reported, may end here.
+				needed(r.status == .Missing, "the seeding ended before the blocked page", calls.data, calls.report)
 				return
 			}
-			reader, rst := store_open(path, false)
-			testing.expect_value(t, rst, Status.Ok)
-			defer store_close(&reader)
-			if rst != .Ok {return}
-
-			r := seed_pages(t, &writer, key, blocked, &reader)
 			testing.expect_value(t, r.tried, blocked)
 			testing.expect_value(t, r.landed, blocked - 1)
 			testing.expect_value(t, r.status, Status.Storage)
 			testing.expect(t, r.uncertain)
-			testing.expect(t, exec(&reader, "ROLLBACK"))
+			if !needed(exec(&reader, "ROLLBACK"), "the read lock was not released", calls.data, calls.report) {return}
 			store_close(&writer)
 
-			fresh, fst := store_open(path, false)
-			testing.expect_value(t, fst, Status.Ok)
+			fresh, fst := calls_open(calls, path, false)
+			if !needed(fst == .Ok, "the store does not reopen", calls.data, calls.report) {return}
 			defer store_close(&fresh)
-			if fst != .Ok {return}
-			c := loaded(t, &fresh, key)
+			c, c_ok := loaded(t, &fresh, key)
 			defer collection_destroy(&c)
+			if !c_ok {return}
 			testing.expect_value(t, c.gen, u64(blocked - 1))
 			testing.expect_value(t, len(c.rows), blocked - 1)
 			testing.expect_value(t, len(c.attachments), blocked - 1)
@@ -1656,8 +1766,9 @@ when FIXTURE {
 		s, sst := store_open(db_path(root), false)
 		testing.expect_value(t, sst, Status.Ok)
 		defer store_close(&s)
-		c := loaded(t, &s, key)
+		c, c_ok := loaded(t, &s, key)
 		defer collection_destroy(&c)
+		if !c_ok {return}
 		testing.expect(t, c.done)
 		testing.expect_value(t, c.gen, u64(2))
 		testing.expect_value(t, len(c.rows), 3)
@@ -1697,12 +1808,13 @@ when FIXTURE {
 				testing.expect(t, n < 200)
 				root := make_root(t)
 				defer drop_root(root)
-				s, sst := store_open(db_path(root), true)
-				testing.expect_value(t, sst, Status.Ok)
+				clean := Calls{report = report_to_test, data = t}
+				s, ready := seed_open(t, &clean, db_path(root), key)
+				if !ready {return}
 				defer store_close(&s)
-				if !seed_two_pages(t, &s, key) {return}
-				seed := loaded(t, &s, key)
+				seed, seed_ok := loaded(t, &s, key)
 				defer collection_destroy(&seed)
+				if !seed_ok {return}
 
 				ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
 				f := Flaky{backing = context.temp_allocator, fail_at = n, once = true}
@@ -1743,8 +1855,9 @@ when FIXTURE {
 					case:
 						failed_requests, failed_bytes, failed_refs = 3, clean_bytes, 1
 					}
-					now := loaded(t, &s, key)
+					now, now_ok := loaded(t, &s, key)
 					defer collection_destroy(&now)
+					if !now_ok {return}
 					testing.expectf(t, same_collection(&seed, &now) && !now.done, "%s allocation %d moved the collection", cs.q, n)
 					expect_usage(t, &s, key, failed_requests, failed_bytes, failed_refs, 0, 0)
 					env.staging = {}
@@ -1752,8 +1865,9 @@ when FIXTURE {
 				}
 				expect_usage(t, &s, key, failed_requests + 3, failed_bytes + clean_bytes, failed_refs + 1, 0, 0)
 				expect_state(t, &s, key, 3, 3, 3, 2, "")
-				c := loaded(t, &s, key)
+				c, c_ok := loaded(t, &s, key)
 				defer collection_destroy(&c)
+				if !c_ok {return}
 				testing.expect(t, c.done)
 				_, consumed := find_row(&c, cs.message)
 				testing.expect(t, consumed && cursor_seen(&c, CURSOR))
@@ -1761,7 +1875,8 @@ when FIXTURE {
 				testing.expect(t, has_text && c.attachments[text].summary == "abc" && c.attachments[text].status == .Extracted)
 				_, has_pdf := find_attachment(&c, cs.message, "a2")
 				testing.expect(t, has_pdf)
-				got := strings.clone(digest(&c, context.temp_allocator), context.temp_allocator)
+				got, kept := kept_digest(&c, context.temp_allocator, t, report_to_test)
+				if !kept {return}
 				if n == 0 {want = got}
 				testing.expect_value(t, got, want)
 				if n > 0 && !reached {break}
@@ -1779,12 +1894,13 @@ when FIXTURE {
 			for site in Scratch_Site {
 				root := make_root(t)
 				defer drop_root(root)
-				store, sst := store_open(db_path(root), true)
-				testing.expect_value(t, sst, Status.Ok)
+				clean := Calls{report = report_to_test, data = t}
+				store, ready := seed_open(t, &clean, db_path(root), key)
+				if !ready {return}
 				defer store_close(&store)
-				if !seed_two_pages(t, &store, key) {return}
-				seed := loaded(t, &store, key)
+				seed, seed_ok := loaded(t, &store, key)
 				defer collection_destroy(&seed)
+				if !seed_ok {return}
 
 				track: mem.Tracking_Allocator
 				mem.tracking_allocator_init(&track, context.allocator)
@@ -1804,8 +1920,9 @@ when FIXTURE {
 				testing.expect_value(t, len(track.allocation_map), 0)
 				testing.expect_value(t, len(track.bad_free_array), 0)
 				{
-					now := loaded(t, &store, key)
+					now, now_ok := loaded(t, &store, key)
 					defer collection_destroy(&now)
+					if !now_ok {return}
 					testing.expectf(t, same_collection(&seed, &now) && !now.done, "%s %v moved the collection", cs.q, site)
 				}
 				expect_usage(t, &store, key, 3, clean_bytes, 1, 0, 0)
@@ -1816,12 +1933,14 @@ when FIXTURE {
 				testing.expect_value(t, len(track.bad_free_array), 0)
 				expect_usage(t, &store, key, 6, 2 * clean_bytes, 2, 0, 0)
 				expect_state(t, &store, key, 3, 3, 3, 2, "")
-				c := loaded(t, &store, key)
+				c, c_ok := loaded(t, &store, key)
 				defer collection_destroy(&c)
+				if !c_ok {return}
 				testing.expect(t, c.done)
 				text, has_text := find_attachment(&c, cs.message, "a1")
 				testing.expect(t, has_text && c.attachments[text].summary == "abc" && c.attachments[text].category == "text_attachment")
-				got := digest(&c, context.temp_allocator)
+				got, kept := kept_digest(&c, context.temp_allocator, t, report_to_test)
+				if !kept {return}
 				testing.expect_value(t, got, want)
 			}
 		}

@@ -216,7 +216,10 @@ store_bind_lower :: proc(s: ^Store, account, lower: string) -> Status {
 	if !rok {return .Storage}
 	defer sqlite3_finalize(r.h)
 	if !bind_text(r, 1, account) || sqlite3_step(r.h) != SQLITE_ROW {return .Storage}
-	same := col_text(r, 0, context.temp_allocator) == lower
+	// A lost copy says nothing about which mailbox is bound.
+	stored: string
+	if !col_kept(r, 0, context.temp_allocator, &stored) {return .Storage}
+	same := stored == lower
 	when MUTANT == "mailbox_unbound" {
 		same = true
 	}
@@ -258,13 +261,16 @@ store_load :: proc(s: ^Store, key: string, allocator: mem.Allocator) -> (c: Coll
 // Fills c inside the caller's transaction. The caller destroys c on failure.
 @(private)
 load_snapshot :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.Allocator) -> (found: bool, status: Status) {
-	h, ok := prepare(s, "SELECT bound,version,gen,cursor,done,calls FROM heads WHERE key=?1")
+	// The last column says that every number and the cursor have the stored type,
+	// and that the numbers are in range. A BLOB cursor reads as text but never
+	// compares equal to it.
+	h, ok := prepare(s, "SELECT bound,version,gen,cursor,done,calls,typeof(version)='integer' AND typeof(gen)='integer' AND typeof(done)='integer' AND typeof(calls)='integer' AND typeof(cursor)='text' AND gen>=0 AND calls>=0 AND done IN (0,1) FROM heads WHERE key=?1")
 	if !ok {return false, .Storage}
 	defer sqlite3_finalize(h.h)
 	if !bind_text(h, 1, key) {return false, .Storage}
 	rc := sqlite3_step(h.h)
 	if rc == SQLITE_DONE {return false, .Ok}
-	if rc != SQLITE_ROW {return false, .Storage}
+	if rc != SQLITE_ROW || sqlite3_column_int64(h.h, 6) != 1 {return false, .Storage}
 	bound := col_text(h, 0, context.temp_allocator)
 	version := sqlite3_column_int64(h.h, 1)
 	c.gen = u64(sqlite3_column_int64(h.h, 2))
@@ -272,6 +278,16 @@ load_snapshot :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.All
 	c.done = sqlite3_column_int64(h.h, 4) == 1
 	c.calls = u64(sqlite3_column_int64(h.h, 5))
 	if bound != key || version != SCHEMA_VERSION {return false, .Storage}
+	// The head before the first page, a head with a page to read, or the end.
+	// Any other shape would skip pages or start over.
+	switch {
+	case c.gen == 0:
+		if c.done || c.cursor != "" {return false, .Storage}
+	case c.done:
+		if c.cursor != "" {return false, .Storage}
+	case c.cursor == "":
+		return false, .Storage
+	}
 	if st := load_rows(s, key, c, allocator); st != .Ok {return false, st}
 	if s.after_rows != nil {s.after_rows(s.after_rows_data)}
 	if st := load_attachments(s, key, c, allocator); st != .Ok {return false, st}
@@ -300,14 +316,14 @@ load_rows :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.Allocat
 
 @(private)
 load_cursors :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.Allocator) -> Status {
-	t, ok := prepare(s, "SELECT tok FROM cursors WHERE key=?1 ORDER BY tok")
+	t, ok := prepare(s, "SELECT tok,typeof(tok)='text' FROM cursors WHERE key=?1 ORDER BY tok")
 	if !ok {return .Storage}
 	defer sqlite3_finalize(t.h)
 	if !bind_text(t, 1, key) {return .Storage}
 	for {
 		step := sqlite3_step(t.h)
 		if step == SQLITE_DONE {return .Ok}
-		if step != SQLITE_ROW {return .Storage}
+		if step != SQLITE_ROW || sqlite3_column_int64(t.h, 1) != 1 {return .Storage}
 		if _, err := append(&c.cursors, ""); err != nil {return .Storage}
 		if !col_kept(t, 0, allocator, &c.cursors[len(c.cursors) - 1]) {return .Storage}
 	}
@@ -317,7 +333,7 @@ load_cursors :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.Allo
 // order. A row that does not parse is Storage, never a silent skip.
 @(private)
 load_attachments :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.Allocator) -> Status {
-	a, ok := prepare(s, "SELECT message,att,part,filename,mime,size,status,category,summary FROM attachments WHERE key=?1 ORDER BY message,att")
+	a, ok := prepare(s, "SELECT message,att,part,filename,mime,size,status,category,summary,typeof(size)='integer' FROM attachments WHERE key=?1 ORDER BY message,att")
 	if !ok {return .Storage}
 	defer sqlite3_finalize(a.h)
 	if !bind_text(a, 1, key) {return .Storage}
@@ -327,7 +343,8 @@ load_attachments :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.
 		if step != SQLITE_ROW {return .Storage}
 		status, sok := part_status_parse(col_text(a, 6, context.temp_allocator))
 		size := sqlite3_column_int64(a.h, 5)
-		if !sok || size < 0 || size > MAX_COUNT {return .Storage}
+		// Text and fractions would convert to a number.
+		if !sok || sqlite3_column_int64(a.h, 9) != 1 || size < 0 || size > MAX_COUNT {return .Storage}
 		if _, err := append(&c.attachments, Attachment{size = int(size), status = status}); err != nil {return .Storage}
 		at := &c.attachments[len(c.attachments) - 1]
 		if !col_kept(a, 0, allocator, &at.message) ||
@@ -407,7 +424,8 @@ insert_attachment :: proc(s: ^Store, r: Stmt, key: string, a: Attachment) -> boo
 
 // store_commit_page publishes one page in one immediate transaction. before is
 // the generation read at load. after is the collection state the pure
-// transition produced. A moved generation is Stale and writes nothing.
+// transition produced. A moved generation, another continuation than the page
+// was read from or a finished head is Stale and writes nothing.
 // It also says whether the outcome is uncertain. Uncertain means a failed
 // COMMIT or a failed ROLLBACK, so the page may or may not be durable. The
 // caller must reopen and reconcile before any further work and must never infer
@@ -429,9 +447,9 @@ store_commit_page :: proc(s: ^Store, key: string, before: u64, pg: Page, after: 
 	fail :: proc(s: ^Store, st: Status) -> (Status, bool) {
 		return st, !command(s, "ROLLBACK")
 	}
-	h, hok := prepare(s, "UPDATE heads SET gen=gen+1,cursor=?2,done=?3,calls=?4 WHERE key=?1 AND gen=?5")
+	h, hok := prepare(s, "UPDATE heads SET gen=gen+1,cursor=?2,done=?3,calls=?4 WHERE key=?1 AND gen=?5 AND cursor=?6 AND done=0")
 	if !hok {return fail(s, .Storage)}
-	good := bind_text(h, 1, key) && bind_text(h, 2, after.cursor) && bind_int(h, 3, u64(1) if after.done else u64(0)) && bind_int(h, 4, after.calls) && bind_int(h, 5, before)
+	good := bind_text(h, 1, key) && bind_text(h, 2, after.cursor) && bind_int(h, 3, u64(1) if after.done else u64(0)) && bind_int(h, 4, after.calls) && bind_int(h, 5, before) && bind_text(h, 6, pg.cursor)
 	if !good || sqlite3_step(h.h) != SQLITE_DONE {
 		sqlite3_finalize(h.h)
 		return fail(s, .Storage)
@@ -526,7 +544,9 @@ exec_bound :: proc(s: ^Store, sql: string, key: string, nums: []u64) -> (changes
 	return sqlite3_changes(s.db), true
 }
 
-// Budget row as stored. Values outside the ceilings mean a corrupt row.
+// Budget row as stored. A counter that is not an integer or is outside its
+// ceiling, or a reservation that is neither none nor one that fits what is left,
+// means a corrupt row.
 @(private)
 Usage :: struct {
 	requests:      u64,
@@ -539,19 +559,22 @@ Usage :: struct {
 
 @(private)
 usage_read :: proc(s: ^Store, key: string) -> (u: Usage, st: Status) {
-	h, ok := prepare(s, "SELECT requests,bytes,refs,epoch,pend_requests,pend_bytes FROM budgets WHERE key=?1")
+	// Text and fractions would convert to usable numbers, so the types are asked.
+	h, ok := prepare(s, "SELECT requests,bytes,refs,epoch,pend_requests,pend_bytes,typeof(requests)='integer' AND typeof(bytes)='integer' AND typeof(refs)='integer' AND typeof(epoch)='integer' AND typeof(pend_requests)='integer' AND typeof(pend_bytes)='integer' FROM budgets WHERE key=?1")
 	if !ok {return {}, .Storage}
 	defer sqlite3_finalize(h.h)
-	if !bind_text(h, 1, key) || sqlite3_step(h.h) != SQLITE_ROW {return {}, .Storage}
+	if !bind_text(h, 1, key) || sqlite3_step(h.h) != SQLITE_ROW || sqlite3_column_int64(h.h, 6) != 1 {return {}, .Storage}
 	vals: [6]i64
 	for i in 0 ..< 6 {
 		vals[i] = sqlite3_column_int64(h.h, i32(i))
 		if vals[i] < 0 {return {}, .Storage}
 	}
 	u = Usage{u64(vals[0]), u64(vals[1]), u64(vals[2]), u64(vals[3]), u64(vals[4]), u64(vals[5])}
-	if u.requests > MAX_REQUESTS || u.bytes > MAX_RESPONSE_TOTAL || u.refs > MAX_REFS * 2 || u.pend_requests > 1 || u.pend_bytes > MAX_RESPONSE_TOTAL {
-		return {}, .Storage
-	}
+	if u.requests > MAX_REQUESTS || u.bytes > MAX_RESPONSE_TOTAL || u.refs > MAX_REFS * 2 {return {}, .Storage}
+	// ledger_reserve writes one request and some of the bytes that are left.
+	idle := u.pend_requests == 0 && u.pend_bytes == 0
+	reserved := u.pend_requests == 1 && u.pend_bytes > 0 && u.requests < MAX_REQUESTS && u.pend_bytes <= MAX_RESPONSE_TOTAL - u.bytes
+	if !idle && !reserved {return {}, .Storage}
 	return u, .Ok
 }
 
@@ -577,18 +600,20 @@ ledger_begin :: proc(l: ^Ledger, s: ^Store, key: string, gen: u64) -> Status {
 	if !command(s, "BEGIN IMMEDIATE") {return .Storage}
 	_, ok := exec_bound(s, "INSERT OR IGNORE INTO budgets(key,requests,bytes,refs,epoch,pend_requests,pend_bytes) VALUES(?1,0,0,0,0,0,0)", key, nil)
 	if !ok {return tx_finish(s, .Storage)}
-	// Charge the full reservation, clamped at the ceilings.
-	_, ok = exec_bound(
-		s,
-		"UPDATE budgets SET requests=MIN(requests+pend_requests,?2),bytes=MIN(bytes+pend_bytes,?3),epoch=epoch+1,pend_requests=0,pend_bytes=0 WHERE key=?1 AND (pend_requests<>0 OR pend_bytes<>0)",
-		key,
-		[]u64{MAX_REQUESTS, MAX_RESPONSE_TOTAL},
-	)
-	if !ok {return tx_finish(s, .Storage)}
+	// The row is judged as it was found, before anything is added to it.
 	u, ust := usage_read(s, key)
 	if ust != .Ok {return tx_finish(s, ust)}
+	epoch := u.epoch
+	// Charge the full reservation. It fits, or the row was refused above.
+	if u.pend_requests != 0 {
+		// An epoch that cannot move would let the dead holder settle again.
+		if epoch >= u64(max(i64)) {return tx_finish(s, .Storage)}
+		changes, charged := exec_bound(s, "UPDATE budgets SET requests=requests+pend_requests,bytes=bytes+pend_bytes,epoch=epoch+1,pend_requests=0,pend_bytes=0 WHERE key=?1", key, nil)
+		if !charged || changes != 1 {return tx_finish(s, .Storage)}
+		epoch += 1
+	}
 	if st := tx_finish(s, .Ok); st != .Ok {return st}
-	l^ = Ledger{store = s, key = key, gen = gen, epoch = u.epoch, active = true}
+	l^ = Ledger{store = s, key = key, gen = gen, epoch = epoch, active = true}
 	return .Ok
 }
 

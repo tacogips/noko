@@ -1,6 +1,8 @@
 #+test
 package connector_gmailwrite
 
+import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import gmail "../gmail"
@@ -54,8 +56,63 @@ project :: proc(route: Route, body: string, out: ^strings.Builder) -> gmail.Stat
 	return .Missing
 }
 
+// Refuses one growth of the id set: the at-th request that gmail.add_id makes
+// through this allocator.
+@(private = "file")
+Set_Refusal :: struct {
+	backing:  mem.Allocator,
+	at, seen: int,
+}
+
+@(private = "file")
+set_refusal_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	f := (^Set_Refusal)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if loc.procedure == "add_id" {
+			f.seen += 1
+			if f.seen - 1 == f.at {return nil, .Out_Of_Memory}
+		}
+	}
+	return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// A set of draft ids that cannot grow is Storage with nothing written, with
+// unique ids and with the first one repeated at the end.
+@(private = "file")
+check_draft_id_set :: proc(t: ^testing.T) {
+	for repeat in ([]bool{false, true}) {
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, `{"drafts":[`)
+		for i in 0 ..< (21 if repeat else 20) {
+			if i > 0 {strings.write_byte(&b, ',')}
+			fmt.sbprintf(&b, `{{"id":"r%d"}}`, i % 20)
+		}
+		strings.write_string(&b, "]}")
+		body := transmute([]u8)strings.to_string(b)
+		refused := 0
+		for at in 0 ..< 16 {
+			out := strings.builder_make(context.temp_allocator)
+			f := Set_Refusal{backing = context.temp_allocator, at = at}
+			st: gmail.Status
+			{
+				context.temp_allocator = {set_refusal_proc, &f}
+				st = project_drafts(body, 25, &out)
+			}
+			if f.seen <= at {
+				testing.expectf(t, st == (repeat ? gmail.Status.Bad_Response : gmail.Status.Ok), "%v: %v", repeat, st)
+				break
+			}
+			refused += 1
+			testing.expectf(t, st == .Storage && strings.builder_len(out) == 0, "%v growth %d: %v", repeat, at, st)
+		}
+		testing.expectf(t, refused >= 2, "%v: %d growths were refused", repeat, refused)
+	}
+}
+
 @(test)
 answers_are_projected :: proc(t: ^testing.T) {
+	check_draft_id_set(t)
 	Case :: struct {
 		route:      Route,
 		body, want: string,

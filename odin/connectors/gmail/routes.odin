@@ -307,6 +307,15 @@ write_label :: proc(out: ^strings.Builder, l: Label) {
 	strings.write_byte(out, '}')
 }
 
+// Records one id of an answer in its set of ids. Bad_Response when it is there
+// already, Storage when the set cannot keep it: a forgotten id would let a
+// repeat through.
+add_id :: proc(seen: ^map[string]struct {}, id: string) -> Status {
+	if id in seen^ {return .Bad_Response}
+	if _, err := map_insert(seen, id, struct {}{}); err != nil {return .Storage}
+	return .Ok
+}
+
 // project_labels keeps the selected label fields. An absent list means no
 // labels. Ids must be unique. The whole list is checked before any is written.
 project_labels :: proc(body: []u8, out: ^strings.Builder) -> Status {
@@ -326,8 +335,8 @@ project_labels :: proc(body: []u8, out: ^strings.Builder) -> Status {
 		lo, is_obj := item.(json.Object)
 		if !is_obj {return .Bad_Response}
 		l, valid := label_fields(lo)
-		if !valid || l.id in seen {return .Bad_Response}
-		seen[l.id] = {}
+		if !valid {return .Bad_Response}
+		if st := add_id(&seen, l.id); st != .Ok {return st}
 	}
 	strings.write_string(out, "{\"labels\":[")
 	for item, i in arr {
@@ -382,8 +391,7 @@ project_thread :: proc(body: []u8, want_id: string, out: ^strings.Builder) -> St
 		parent, ok_parent := string_field(mo, "threadId")
 		if !ok_mid || !ok_parent || !valid_id(mid) || parent != id {return .Bad_Response}
 		if _, fine := extra_fields(mo, false); !fine {return .Bad_Response}
-		if mid in seen {return .Bad_Response}
-		seen[mid] = {}
+		if st := add_id(&seen, mid); st != .Ok {return st}
 	}
 	strings.write_string(out, "{\"id\":")
 	write_json_string(out, id)
@@ -432,9 +440,9 @@ project_threads :: proc(body: []u8, max_items: int, out: ^strings.Builder) -> St
 		to, is_obj := item.(json.Object)
 		if !is_obj {return .Bad_Response}
 		id, ok_id := string_field(to, "id")
-		if !ok_id || !valid_id(id) || id in seen {return .Bad_Response}
+		if !ok_id || !valid_id(id) {return .Bad_Response}
 		if _, fine := extra_fields(to, true); !fine {return .Bad_Response}
-		seen[id] = {}
+		if st := add_id(&seen, id); st != .Ok {return st}
 	}
 	strings.write_string(out, "{\"threads\":[")
 	for item, i in arr {

@@ -227,7 +227,7 @@ valid_account :: proc(s: string) -> bool {
 
 // Bounded printable ASCII or valid UTF-8 text without control bytes.
 valid_text :: proc(s: string) -> bool {
-	if len(s) < 1 || len(s) > MAX_TEXT {return false}
+	if len(s) < 1 || len(s) > MAX_TEXT || !utf8.valid_string(s) {return false}
 	for c in transmute([]u8)s {
 		if c < 0x20 || c == 0x7f {return false}
 	}

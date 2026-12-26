@@ -115,6 +115,30 @@ parse_refuses_malformed_arguments :: proc(t: ^testing.T) {
 	big := strings.repeat("q", MAX_TEXT + 1, context.temp_allocator)
 	_, st = parse({"messages", "search", "--account", "acct1", "--q", big})
 	testing.expect_value(t, st, Status.Invalid)
+	check_text_encoding(t)
+}
+
+// A query or token is valid UTF-8. A lone continuation byte and a cut sequence
+// are refused while the arguments are read, before anything is done.
+@(private = "file")
+check_text_encoding :: proc(t: ^testing.T) {
+	for value in ([]string{"\x80", "ok\xbf", "a\xc3", "\xe2\x82"}) {
+		for words in ([]string{"messages", "threads"}) {
+			for flag in ([]string{"--q", "--after"}) {
+				_, st := parse({words, "list", "--account", "acct1", flag, value})
+				testing.expectf(t, st == .Invalid, "%s %s of %d bytes: %v", words, flag, len(value), st)
+			}
+		}
+	}
+	// The limit counts bytes: two byte letters fill it and one byte more is over.
+	full := strings.concatenate({strings.repeat("\u00e9", MAX_TEXT / 2, context.temp_allocator), strings.repeat("a", MAX_TEXT % 2, context.temp_allocator)}, context.temp_allocator)
+	req, st := parse({"messages", "list", "--account", "acct1", "--q", full})
+	testing.expect(t, st == .Ok && req.q == full && len(req.q) == MAX_TEXT)
+	_, st = parse({"messages", "list", "--account", "acct1", "--q", strings.concatenate({full, "a"}, context.temp_allocator)})
+	testing.expect_value(t, st, Status.Invalid)
+	target, tst := list_target(25, "\u00e9\u20ac %", "\u00fc", true, context.temp_allocator)
+	testing.expect_value(t, tst, Status.Ok)
+	testing.expect_value(t, target, "/gmail/v1/users/me/messages?maxResults=25&pageToken=%C3%A9%E2%82%AC%20%25&q=%C3%BC&fields=messages%28id%2CthreadId%29%2CnextPageToken")
 }
 
 @(test)

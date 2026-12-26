@@ -48,11 +48,12 @@ THEOREMS = ["stale_refused", "denied_refused", "cancelled_refused", "complete_re
 # By file: gmail_test 17 (one is the fixture OAuth test), store_darwin_test 4,
 # routes_test 9, attach_test 9, collect_test 6, ledger_darwin_test 8,
 # real_mail_test 8, echo_test 1, echo_darwin_test 1, ledger_host_darwin_test 0
-# (helpers that the ledger tests call).
+# (helpers that the ledger tests call), and no test in the other helper files.
 UNIT_COUNT = {"shipping": 62, "fixture": 63}
 TEST_FILES = {"gmail_test.odin": 17, "store_darwin_test.odin": 4, "routes_test.odin": 9, "attach_test.odin": 9,
               "collect_test.odin": 6, "ledger_darwin_test.odin": 8, "ledger_host_darwin_test.odin": 0, "real_mail_test.odin": 8, "echo_test.odin": 1,
-              "echo_darwin_test.odin": 1}
+              "echo_darwin_test.odin": 1, "scenario_darwin_test.odin": 0, "store_resume_darwin_test.odin": 0,
+              "ledger_staging_darwin_test.odin": 0, "ledger_budget_darwin_test.odin": 0}
 # Tests of pure code, which every target discovers, and tests of the Darwin
 # routes, which only that target does. By package below odin/connectors.
 PORTABLE_TESTS = {"gmail": ("an_echoed_token_is_found_as_written_or_escaped",),
