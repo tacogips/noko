@@ -31,18 +31,18 @@ agents :: proc(steps: ..u32) -> ms.Mask {
 
 @(test)
 manifest_round_trip_and_commitment :: proc(t: ^testing.T) {
-	m, ok := manifest_for(test_grant("opus-5.5"), "opus-5.5-medium")
+	m, ok := manifest_for(test_grant("fixture-switch"), "fixture-switch-alt")
 	testing.expect(t, ok)
 	buf: [MANIFEST_MAX]u8
 	n := manifest_encode(m, buf[:])
 	testing.expect(t, n > 0)
 	got, dok := manifest_decode(buf[:n])
 	testing.expect(t, dok)
-	testing.expect_value(t, manifest_base(&got), "opus-5.5")
-	testing.expect_value(t, manifest_alt(&got), "opus-5.5-medium")
+	testing.expect_value(t, manifest_base(&got), "fixture-switch")
+	testing.expect_value(t, manifest_alt(&got), "fixture-switch-alt")
 	// Each fingerprint varies only the model and equals the ordinary one.
-	testing.expect(t, got.base_fp == grant_fingerprint(true, test_grant("opus-5.5")))
-	testing.expect(t, got.alt_fp == grant_fingerprint(true, test_grant("opus-5.5-medium")))
+	testing.expect(t, got.base_fp == grant_fingerprint(true, test_grant("fixture-switch")))
+	testing.expect(t, got.alt_fp == grant_fingerprint(true, test_grant("fixture-switch-alt")))
 	testing.expect(t, got.base_fp != got.alt_fp)
 	c := manifest_commitment(buf[:n])
 	// Any byte of the manifest changes the commitment or fails decoding.
@@ -58,13 +58,13 @@ manifest_round_trip_and_commitment :: proc(t: ^testing.T) {
 
 @(test)
 manifest_refuses_bad_alternates :: proc(t: ^testing.T) {
-	_, ok := manifest_for(test_grant("opus-5.5"), "opus-5.5")
+	_, ok := manifest_for(test_grant("fixture-switch"), "fixture-switch")
 	testing.expect(t, !ok)
-	_, ok = manifest_for(test_grant(""), "opus-5.5")
+	_, ok = manifest_for(test_grant(""), "fixture-switch")
 	testing.expect(t, !ok)
-	_, ok = manifest_for(test_grant("opus-5.5"), "bad model")
+	_, ok = manifest_for(test_grant("fixture-switch"), "bad model")
 	testing.expect(t, !ok)
-	_, ok = manifest_for(test_grant("opus-5.5"), "--flag")
+	_, ok = manifest_for(test_grant("fixture-switch"), "--flag")
 	testing.expect(t, !ok)
 }
 
@@ -130,13 +130,13 @@ history_round_trip_and_corruption :: proc(t: ^testing.T) {
 parse_model_set_grammar :: proc(t: ^testing.T) {
 	good := []string{
 		"--store", "/tmp/s", "--run-id", "7", "--if-revision", "0",
-		"--step", "review", "--step", "revision", "--model", "opus-5.5-medium",
+		"--step", "review", "--step", "revision", "--model", "fixture-switch-alt",
 	}
 	req, kind := parse_model_request("set", good)
 	testing.expect(t, kind == .Ok && req.op == .Model_Set)
 	testing.expect_value(t, req.step_count, 2)
 	testing.expect_value(t, req.if_revision, u32(0))
-	testing.expect_value(t, req.model, "opus-5.5-medium")
+	testing.expect_value(t, req.model, "fixture-switch-alt")
 	testing.expect_value(t, req.run_id, u64(7))
 	_, kind = parse_model_request("inspect", {"--store", "/tmp/s", "--run-id", "7"})
 	testing.expect(t, kind == .Ok)

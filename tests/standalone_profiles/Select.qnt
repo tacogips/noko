@@ -48,29 +48,29 @@ module Select {
   // rule: Pi needs provider/model and an ACP route takes visible text, its own
   // word included.
   pure def model_ok(r: str, m: str): bool =
-    if (r == "codex") Set("fake-codex-1", "fake-codex-2", "fake/codex", "openai/gpt-4o").contains(m)
-    else if (r == "agy") Set("vend/fake@1:free[x]", "openai/gpt-4o").contains(m)
-    else if (r == "pi-rpc") Set("openai/gpt-4o", "anthropic/claude-x").contains(m)
-    else Set("openai/gpt-4o", "anthropic/claude-x", "gpt-4o", "a/b/c", "muse", "opencode").contains(m)
+    if (r == "codex") Set("fake-codex-1", "fake-codex-2", "fake/codex", "vendor/fixture-a").contains(m)
+    else if (r == "agy") Set("vend/fake@1:free[x]", "vendor/fixture-a").contains(m)
+    else if (r == "pi-rpc") Set("vendor/fixture-a", "anthropic/claude-x").contains(m)
+    else Set("vendor/fixture-a", "anthropic/claude-x", "fixture-a", "a/b/c", "muse", "opencode").contains(m)
 
   pure def good_model(r: str): str =
     if (r == "codex") "fake-codex-1"
     else if (r == "agy") "vend/fake@1:free[x]"
-    else if (r == "pi-rpc") "openai/gpt-4o"
-    else "gpt-4o"
+    else if (r == "pi-rpc") "vendor/fixture-a"
+    else "fixture-a"
 
   // A model the route's own syntax refuses.
   pure def other_model(r: str): str =
     if (r == "codex") "fake codex"
     else if (r == "agy") "fake agy"
-    else if (r == "pi-rpc") "gpt-4o"
+    else if (r == "pi-rpc") "fixture-a"
     else "a b"
 
   pure def default_sentinel(r: str): str =
     if (r == "pi-rpc") "pi"
     else "bad model"
 
-  pure def other_valid_model(r: str): str = if (r == "pi-rpc") "anthropic/claude-x" else "openai/gpt-4o"
+  pure def other_valid_model(r: str): str = if (r == "pi-rpc") "anthropic/claude-x" else "vendor/fixture-a"
 
   pure def other_route(r: str): str = if (r == "muse-acp") "pi-rpc" else "muse-acp"
 

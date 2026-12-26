@@ -81,8 +81,8 @@ def check(cond, what):
         print(f"FAIL: {what}", flush=True)
 
 
-def run(args, timeout=60, env=None):
-    return subprocess.run([BIN, *args], capture_output=True, text=True, timeout=timeout, env=env or ENV)
+def run(args, timeout=60, env=None, binary=None):
+    return subprocess.run([binary or BIN, *args], capture_output=True, text=True, timeout=timeout, env=env or ENV)
 
 
 def spawn(args):
@@ -171,16 +171,16 @@ class Case:
             return []
         return [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
 
-    def inspect(self, rid):
-        r = run(["workflow", "model", "inspect", *self.base(rid)])
+    def inspect(self, rid, binary=None):
+        r = run(["workflow", "model", "inspect", *self.base(rid)], binary=binary)
         return r, (json.loads(r.stdout) if r.stdout.startswith("{") else {})
 
-    def set(self, rid, rev, steps, profile):
+    def set(self, rid, rev, steps, profile, binary=None):
         args = ["workflow", "model", "set", *self.base(rid), "--if-revision", str(rev)]
         for s in steps:
             args += ["--step", s]
         args += ["--profile", profile]
-        r = run(args)
+        r = run(args, binary=binary)
         return r, (json.loads(r.stdout) if r.stdout.startswith("{") else {})
 
     def write_wf(self, wf):
@@ -879,6 +879,18 @@ def writer(sealed, fingerprinted):
     return sources.build(tree / "odin/cmd/noko", tree / "noko", "-define:RUNHOST_DRIVER=true")
 
 
+@functools.cache
+def reader():
+    """The product as built, except that it reads sources.EARLIER as the earlier model.
+
+    LAUNCH_PROFILE_MODE names the mode of the binaries under test, so the reader
+    is compiled like the product it stands in for.
+    """
+    mode = os.environ.get("LAUNCH_PROFILE_MODE")
+    tree = sources.reader_tree(WORK / "reader")
+    return sources.build(tree / "odin/cmd/noko", tree / "noko", *([f"-o:{mode}"] if mode else []))
+
+
 def interrupted_mixed_run(binary, rid, sealed, default="claude", selected="codex"):
     """A resumable run: the default dispatched step a, then `selected` for b."""
     for n in range(1, 6):
@@ -906,8 +918,8 @@ def check_history_view(c, rid, model):
     for role, path in hidden.items():
         c.exe[role].rename(path)
     before = tree_bytes(c.store)
-    r1, v = c.inspect(rid)
-    r2, _ = c.inspect(rid)
+    r1, v = c.inspect(rid, binary=reader())
+    r2, _ = c.inspect(rid, binary=reader())
     for role, path in hidden.items():
         path.rename(c.exe[role])
     check(r1.returncode == 0 and r1.stdout == r2.stdout, f"history is readable twice: {r1.returncode} {r1.stderr!r}")
@@ -931,11 +943,11 @@ def check_no_new_authority(c, rid, set_refused, default="claude",
     before, launched = tree_bytes(c.store), len(c.launches())
     if set_refused:
         for rev, step, profile in sets:
-            r, v = c.set(rid, rev, [step], profile)
+            r, v = c.set(rid, rev, [step], profile, binary=reader())
             check(r.returncode == 1 and v == {}, f"set on an earlier binding is refused: {r.returncode} {r.stderr!r}")
     # Without --grant-model the sealed models are used, and with the earlier one named.
     for models in ({}, dict(MODELS, claude=sources.EARLIER)):
-        r = run(["workflow", "resume", *c.base(rid), *c.grant(default, models=models)])
+        r = run(["workflow", "resume", *c.base(rid), *c.grant(default, models=models)], binary=reader())
         check(r.returncode == 1 and r.stdout == "", f"resume is refused: {r.returncode} {r.stdout!r} {r.stderr!r}")
     check(tree_bytes(c.store) == before, "refusals leave every durable byte unchanged")
     check(len(c.launches()) == launched, "refusals start no provider")
@@ -962,7 +974,7 @@ def case_earlier_records_are_history_only():
         path = host / "model-manifest"
         with open(path, "r+b") as handle:
             handle.write(literal_manifest(c, new, new))
-        r, v = c.inspect(rid)
+        r, v = c.inspect(rid, binary=reader())
         check(r.returncode == 1 and r.stdout == "", f"bad commitment: {r.returncode} {r.stderr!r}")
         with open(path, "r+b") as handle:
             handle.write(manifest)
@@ -973,7 +985,7 @@ def case_earlier_records_are_history_only():
         data[-32:] = hashlib.sha256(bytes(data[:-32])).digest()
         with open(history, "r+b") as handle:
             handle.write(bytes(data))
-        r, v = c.inspect(rid)
+        r, v = c.inspect(rid, binary=reader())
         check(r.returncode == 1 and r.stdout == "", f"corrupt history: {r.returncode} {r.stderr!r}")
 
 
@@ -984,7 +996,7 @@ def case_unused_earlier_slot_blocks_the_catalog():
                               default="codex", selected="agy")
     if c is None:
         return
-    r, v = c.inspect(rid)
+    r, v = c.inspect(rid, binary=reader())
     check(r.returncode == 0, f"an unused earlier slot stays readable: {r.returncode} {r.stderr!r}")
     if r.returncode == 0:
         check(tuple_of(v["default"]) == ("codex", MODELS["codex"])

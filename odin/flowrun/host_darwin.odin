@@ -20,6 +20,8 @@ package flowrun
 import "base:intrinsics"
 import "core:c"
 import "core:mem"
+import "core:sync"
+import "core:sys/posix"
 import "core:thread"
 import "../adapter"
 import agent "../../vendor/miko/agent"
@@ -277,7 +279,83 @@ write_now :: proc(ctx: rawptr) -> (u64, bool) {
 // The caller ignores SIGPIPE.
 darwin_write_fd :: proc(fd: i32, data: string, idle_ms: u64 = WRITE_IDLE_MS) -> bool {
 	descriptor := c.int(fd)
-	return write_all_bytes(&descriptor, fd_write, fd_pause, write_now, idle_ms, transmute([]u8)data)
+	flags := Write_Flags{get = fd_get_flags, set = fd_set_flags}
+	return write_nonblocking(flags, &descriptor, descriptor, fd_write, fd_pause, write_now, idle_ms, transmute([]u8)data)
+}
+
+// The status flags of one descriptor, injected so that a failed setup or
+// restore is exercised without a broken descriptor.
+@(private)
+Write_Flags :: struct {
+	ctx: rawptr,
+	get: proc(ctx: rawptr, fd: c.int) -> (c.int, bool),
+	set: proc(ctx: rawptr, fd: c.int, flags: c.int) -> bool,
+	// Called just before the lock is taken, where a test observes a second
+	// writer arriving; nil outside tests.
+	entering: proc(ctx: rawptr),
+}
+
+// Status flags belong to the open file description, which duplicates share. One
+// lock from the snapshot to the restore keeps a second writer from taking the
+// temporary O_NONBLOCK for the original, or from restoring a blocking
+// descriptor under a write in progress.
+@(private)
+g_write_flags_lock: sync.Mutex
+
+// write_all_bytes with O_NONBLOCK set for the transfer: a write on a blocking
+// descriptor would wait in the kernel, past the idle bound. The caller keeps the
+// descriptor. A flag read, setup or restore that fails is a failed write; after
+// a failed setup nothing is written.
+@(private)
+write_nonblocking :: proc(
+	flags: Write_Flags, ctx: rawptr, fd: c.int, wr: Write_Fn, pause: Pause_Fn, now: Now_Fn, idle_ms: u64, data: []u8,
+) -> bool {
+	if len(data) == 0 {
+		return true
+	}
+	if flags.entering != nil {
+		flags.entering(flags.ctx)
+	}
+	sync.mutex_lock(&g_write_flags_lock)
+	defer sync.mutex_unlock(&g_write_flags_lock)
+	held, got := flags.get(flags.ctx, fd)
+	if !got {
+		return false
+	}
+	change := held & O_NONBLOCK == 0
+	if change && !flags.set(flags.ctx, fd, held | O_NONBLOCK) {
+		return false
+	}
+	written := write_all_bytes(ctx, wr, pause, now, idle_ms, data)
+	if change && !flags.set(flags.ctx, fd, held) {
+		return false
+	}
+	return written
+}
+
+@(private)
+fd_get_flags :: proc(ctx: rawptr, fd: c.int) -> (c.int, bool) {
+	for {
+		held := posix.fcntl(posix.FD(fd), .GETFL)
+		if held >= 0 {
+			return held, true
+		}
+		if posix.errno() != .EINTR {
+			return 0, false
+		}
+	}
+}
+
+@(private)
+fd_set_flags :: proc(ctx: rawptr, fd: c.int, flags: c.int) -> bool {
+	for {
+		if posix.fcntl(posix.FD(fd), .SETFL, flags) >= 0 {
+			return true
+		}
+		if posix.errno() != .EINTR {
+			return false
+		}
+	}
 }
 
 // All bytes or false, as write_all_bytes, over standard output or error.

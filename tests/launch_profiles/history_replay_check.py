@@ -146,7 +146,10 @@ def main():
         shutil.copytree(pristine, fixtures, symlinks=True)
         return run([binary, trace], env=dict(os.environ, HISTORY_FIXTURES=str(fixtures)))
 
-    binary = sources.build(ROOT / CONSUMER, work / "history-replay")
+    # The replay reads the earlier records, so it and its mutants know EARLIER.
+    # Both writers stay as they are.
+    reader = sources.reader_tree(work / "reader", extra=(CONSUMER,))
+    binary = sources.build(reader / CONSUMER, work / "history-replay")
     itf = work / "itf"
     itf.mkdir()
     done = run(["quint", "test", MODEL, "--backend", "rust", "--match", "_run$", "--seed=12345",
@@ -184,7 +187,7 @@ def main():
     need(res.returncode == 1 and "kind ACTION_REJECTED" in res.stderr, f"missing fixture: {res.stderr}")
 
     for name, (rel, old, new, witness, step) in MUTANTS.items():
-        tree = sources.scratch_tree(work / name, [(rel, old, new)], extra=(CONSUMER,))
+        tree = sources.reader_tree(work / name, [(rel, old, new)], extra=(CONSUMER,))
         mutant = sources.build(tree / CONSUMER, work / f"mutant-{name}")
         res = replay(mutant, traces[witness])
         need(res.returncode == 1 and f" step {step} action " in res.stderr and "kind STATE_MISMATCH" in res.stderr,

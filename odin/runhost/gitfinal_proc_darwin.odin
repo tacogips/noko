@@ -18,6 +18,10 @@ import "core:time"
 GF_GIT :: "/usr/bin/git"
 @(private)
 GF_COMMAND_MS :: 10_000
+// Cleanup only: how long an abandoned transaction may take to read end of file
+// and release its ref lock before it is killed. Nothing is published in it.
+@(private)
+GF_ABORT_MS :: 2000
 @(private)
 GF_STREAM_BYTES :: 65536
 @(private)
@@ -368,6 +372,20 @@ gf_child_finish :: proc(c: ^Gf_Child) -> (exit_ok: bool) {
 			time.sleep(time.Millisecond)
 		}
 	}
+}
+
+// Ends a child that was sent no commit byte. Closing its input first lets git
+// abort the transaction and remove its own lock, also when the command's budget
+// is spent: a kill before that would leave the lock behind. The wait has its own
+// small budget and ends in a kill; a child that could not be reaped stays owned.
+@(private)
+gf_abort :: proc(c: ^Gf_Child) {
+	if !c.live {return}
+	gf_close_stdin(c)
+	c.n = 0
+	c.started = time.tick_now()
+	c.budget_ms = GF_ABORT_MS
+	_ = gf_child_finish(c)
 }
 
 // Run one read-only Git command with no stdin and return its bounded stdout.
