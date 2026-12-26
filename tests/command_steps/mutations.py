@@ -101,9 +101,76 @@ def unit(package, *tests):
     return unit_in(package, package, *tests)
 
 
-def unit_in(folder, package, *tests):
-    """Tests of odin/<folder>, whose package name is <package>."""
-    check = mutation_unit.unit(folder, package, tests)
+def report_refusal(code, text, package, tests):
+    """Why `text`, the whole output of one run of the Odin test runner of
+    `tests` with exit `code`, is not a complete report, or None. A green run
+    exits 0 and a failed one 1. Each ends in exactly one whole verdict that
+    matches its Failed states, and its failure list names exactly those. No
+    line of it reports memory or holds a second completion or a bad row."""
+    plain = mutation_unit._COLOUR.sub("", text)
+    if code not in (0, 1):
+        return "exit %d" % code
+    if not plain.endswith("\n"):
+        return "the output is cut"
+    # The runner's marker for a leak or a bad free, with or without a summary.
+    if "+++ " in plain:
+        return "the output holds memory details"
+    lines = plain.split("\n")
+    failed = sorted(name for name, state in mutation_unit._STATE.findall(plain) if state == "Failed")
+    if (code == 1) != bool(failed):
+        return "exit %d with failed tests %r" % (code, failed)
+    count = len(tests)
+    if not failed:
+        verdict = "The test was successful." if count == 1 else "All tests were successful."
+    elif len(failed) == count:
+        verdict = "The test failed." if count == 1 else "All tests failed."
+    else:
+        verdict = "%d test%s failed." % (len(failed), "" if len(failed) == 1 else "s")
+    # Every line that starts a completion counts, clipped and quoted ones too.
+    found = [line for line in lines if "Finished" in line]
+    whole = r"Finished %d test%s in \S+\. %s" % (count, "" if count == 1 else "s", re.escape(verdict))
+    if len(found) != 1 or not re.fullmatch(whole, found[0]):
+        return "the verdict is not %r: %r" % (verdict, found)
+    listed = []
+    for line in (line for line in lines if line.startswith(" - ")):
+        row = re.fullmatch(r" - (\S+) *\t.*", line)
+        if not row:
+            return "a malformed failure row: %r" % line
+        listed.append(row[1])
+    if listed != failed:
+        return "the failure list %r is not %r" % (listed, failed)
+    return None
+
+
+def unit_in(folder, package, *tests, run=subprocess.run):
+    """Tests of odin/<folder>, whose package name is <package>. The raw exit and
+    output of the test binary are recorded and judged whole before the adapter
+    reduces them to 0, 1 or 2."""
+    # Refuses an unnamed failing test before any control runs.
+    mutation_unit.unit(folder, package, tests)
+
+    def check(copy):
+        refused = []
+
+        def guarded(argv, **keywords):
+            try:
+                done = run(argv, **keywords)
+            except subprocess.TimeoutExpired as expired:
+                record(argv, "timed out, output incomplete", text_of(expired.stdout) + text_of(expired.stderr))
+                raise
+            output = done.stdout + done.stderr
+            record(argv, done.returncode, output)
+            if argv[0] != "odin":
+                why = report_refusal(done.returncode, output, package, tests)
+                if why is not None:
+                    refused.append("%s\nexit %d\n%s" % (why, done.returncode, output))
+            return done
+
+        code, out = mutation_unit.unit(folder, package, tests, run=guarded)(copy)
+        if refused:
+            return 2, mutation_unit.INVALID + refused[0]
+        return code, out
+
     # Its status is the adapter's judgment of 0, 1 or 2, not a process exit.
     check.unit_verdict = True
     return check

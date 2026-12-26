@@ -155,5 +155,12 @@ consumers and fixtures; no exclusion is inherited.
    `store.append` at the Select sample (genuine sealed candidate,
    `pubcheck` asserts its exact revision-2 size) instead of hand-writing
    junk bytes. `cuts.py` kills at ack counts 1, 3, 9 and 30 (create,
-   seed wave, pre-terminal), each requiring reopen in
-   `[last_ack, last_ack+1]` twice.
+   seed wave, pre-terminal), each requiring SIGKILL, the unbroken run of
+   acknowledgements from 1 and two equal reopens in
+   `[last_ack, last_ack+1]`. The cut at 30 pauses the writer there, so the
+   kill cannot lose the race with its end. `check.py` runs `cuts.py` once per
+   mode into its own log; `publication_link.py` judges that whole log and the
+   witness log, and repeats neither run. It also judges the two rows of the
+   mode's one `contention.py` log and `check.py` requires its whole ordered
+   transcript. The sampled invariant needs one whole positive result line of
+   the pinned `quint run` report.

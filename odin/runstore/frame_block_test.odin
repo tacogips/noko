@@ -355,8 +355,8 @@ a_recheck_reads_wide_blocks_only_when_nothing_samples_it :: proc(t: ^testing.T) 
 	}
 }
 
-// An unsampled recheck gives the hash one span for every frame but the first of
-// its block; a sampled one keeps two parts per frame.
+// An unsampled recheck gives the hash one span for every frame, the first of a
+// block included; a sampled one keeps two parts per frame.
 @(test)
 a_wide_recheck_hashes_each_chained_frame_in_one_update :: proc(t: ^testing.T) {
 	for frames in ([?]int{0, 1, 2, RECHECK_BLOCK-1, RECHECK_BLOCK, RECHECK_BLOCK+1, MOST}) {
@@ -365,7 +365,7 @@ a_wide_recheck_hashes_each_chained_frame_in_one_update :: proc(t: ^testing.T) {
 		if !testing.expectf(t, scanned == .None, "%d frames: %v", frames, scanned) {return}
 		frame_inputs = 0
 		testing.expect_value(t, recheck_stream(0, u64(size), 0, {}, header, summary, disk_transfer), Reason.None)
-		testing.expectf(t, frame_inputs == frames+(frames+31)/32, "%d frames: %d updates", frames, frame_inputs)
+		testing.expectf(t, frame_inputs == frames, "%d frames: %d updates", frames, frame_inputs)
 		probe := Cancel_Fixture{}
 		frame_inputs = 0
 		testing.expect_value(t, recheck_stream(0, u64(size), 0, {}, header, summary, disk_transfer, cancel_fixture, &probe), Reason.None)
@@ -417,9 +417,8 @@ a_wide_recheck_keeps_the_order_of_its_failures :: proc(t: ^testing.T) {
 	}
 }
 
-// A carried copy that nothing samples between frames reads them 32 at a time and
-// gives the hash one span for every frame but the first of its block; with a
-// cancel callback it stays at 16. Either way the candidate is written 16 frames
+// A carried copy that nothing samples between frames reads them 32 at a time, with
+// a cancel callback 16, and gives the hash one span for every frame. Either way the candidate is written 16 frames
 // at a time and holds the bytes an independent build makes.
 @(test)
 a_carried_copy_hashes_each_chained_frame_in_one_update :: proc(t: ^testing.T) {
@@ -446,7 +445,7 @@ a_carried_copy_hashes_each_chained_frame_in_one_update :: proc(t: ^testing.T) {
 				next, reason := stage_append(0, 1, u64(size), summary, record, disk_transfer, check, &probe, Scanned{header, pin})
 				testing.expectf(t, reason == .None && next.digest == last, "%d frames: %v", frames, reason)
 				testing.expectf(t, string(disk.images[1][:want_size]) == string(want[:want_size]), "%d frames: candidate bytes", frames)
-				testing.expectf(t, frame_inputs == frames+(frames+per_read-1)/per_read, "%d frames: %d updates", frames, frame_inputs)
+				testing.expectf(t, frame_inputs == frames, "%d frames: %d updates", frames, frame_inputs)
 				testing.expect_value(t, frame_checks, frames)
 				testing.expect_value(t, record_decodes, 0)
 				testing.expect_value(t, probe.calls, frames if cancellable else 0)

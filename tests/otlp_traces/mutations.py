@@ -7,6 +7,7 @@ tests/command_steps/mutations.py."""
 import importlib.util
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,7 +17,6 @@ _spec = importlib.util.spec_from_file_location("command_controls", ROOT / "tests
 cm = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cm)
 import check_modes  # noqa: E402  (its folder is on the path since the import above)
-import mutation_unit  # noqa: E402
 
 
 def stage(work, name):
@@ -31,11 +31,9 @@ def stage(work, name):
     return copy
 
 
-def unit(folder, package, test):
+def unit(folder, package, test, run=subprocess.run):
     """One test of odin/<folder>, whose package name is <package>."""
-    check = mutation_unit.unit(folder, package, [test])
-    check.unit_verdict = True
-    return check
+    return cm.unit_in(folder, package, test, run=run)
 
 
 def case(name):

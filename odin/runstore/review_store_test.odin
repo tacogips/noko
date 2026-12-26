@@ -1,6 +1,7 @@
 #+test
 package runstore
 
+import "core:mem"
 import "core:sys/posix"
 import "core:testing"
 import fc "../flowcore"
@@ -625,4 +626,108 @@ review_store_resolves_an_interrupted_create :: proc(t: ^testing.T) {
 	status = rvs_open_header(d, second)
 	testing.expect(t, status.reason == .None && d.stamp.revision == 1 && d.stamp.digest == acked.digest)
 	testing.expect(t, d.owner.recovery_required && d.head.conv.claim == 1)
+}
+
+@(private = "file")
+rvs_refused_allocator :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	return nil, .Out_Of_Memory
+}
+
+@(private = "file")
+rvs_inert :: proc(t: ^testing.T, pin: ^Review_Pin, what: string) {
+	// A pin that is not empty may name closed numbers and freed bytes: stop
+	// before anything releases it.
+	if !testing.expectf(t, pin.dir == -1 && pin.fd == -1 && pin.data == nil, "%s: dir %d fd %d, %d bytes", what, pin.dir, pin.fd, len(pin.data)) {return}
+	release := Release_Fixture{}
+	testing.expectf(t, review_pin_release(pin, release_fixture, &release) && release.calls == 0, "%s: an empty pin released something", what)
+}
+
+// A refused pin holds no number and no storage, a granted one owns exactly its
+// two descriptors and bytes.
+@(test)
+review_pin_open_publishes_only_a_checked_pin :: proc(t: ^testing.T) {
+	d, ok := rvs_new(t)
+	if !ok {return}
+	defer rvs_free(d)
+	if !rvs_ok(t, rvs_create(d)) {return}
+
+	pin, status := review_pin_open(&d.owner, d.token, 7, nil, nil)
+	testing.expect(t, status.reason == .None && pin.dir >= 0 && pin.fd >= 0 && len(pin.data) == REVIEW_HEADER_BYTES + SEAL_BYTES)
+	release := Release_Fixture{}
+	testing.expect(t, review_pin_release(&pin, release_fixture, &release) && release.calls == 2)
+	testing.expect(t, pin.dir == -1 && pin.fd == -1 && pin.data == nil)
+
+	saved := context.allocator
+	context.allocator = {procedure = rvs_refused_allocator}
+	pin, status = review_pin_open(&d.owner, d.token, 7, nil, nil)
+	context.allocator = saved
+	testing.expect_value(t, status.reason, Reason.IO)
+	rvs_inert(t, &pin, "allocation")
+
+	// The bytes are read before the envelope fails.
+	fd := posix.openat(d.root, "0000000000000007/journal", {.RDWR})
+	if !testing.expect(t, fd >= 0) {return}
+	_, poked := rvs_poke(fd, 20, 1, true)
+	posix.close(fd)
+	if !testing.expect(t, poked) {return}
+	pin, status = review_pin_open(&d.owner, d.token, 7, nil, nil)
+	testing.expect_value(t, status.reason, Reason.Corrupt)
+	rvs_inert(t, &pin, "envelope")
+
+	// Only the run directory has been acquired.
+	testing.expect(t, posix.unlinkat(d.root, "0000000000000007/journal", {}) == .OK)
+	pin, status = review_pin_open(&d.owner, d.token, 7, nil, nil)
+	testing.expect_value(t, status.reason, Reason.Incomplete)
+	rvs_inert(t, &pin, "directory")
+}
+
+// A read whose pin does not close publishes no head, stamp, summary, kind or
+// resolution. An earlier failure keeps its reason.
+@(test)
+review_reads_settle_their_pin_before_publishing :: proc(t: ^testing.T) {
+	d, ok := rvs_new(t)
+	if !ok {return}
+	defer rvs_free(d)
+	if _, verified := rvs_verified(t, d); !verified {return}
+	before := d.stamp
+	if !rvs_ok(t, rvs_step(d, {event = {op = .Reserve}})) {return}
+	after := d.stamp
+	identity := d.header.base.identity
+
+	for mask in u8(1) ..= 3 {
+		release := Release_Fixture{fail = mask}
+		summary, status := review_inspect_through(&d.owner, d.token, 7, 0, {}, nil, nil, release_fixture, &release)
+		testing.expectf(t, status.reason == .IO && status.revision == 0 && summary == (Review_Summary{}) && release.calls == 2, "inspect %d: %v", mask, status.reason)
+
+		release = {fail = mask}
+		summary, status = review_inspect_through(&d.owner, d.token, 7, after.revision, after.digest, nil, nil, release_fixture, &release)
+		testing.expectf(t, status.reason == .IO && status.revision == 0 && summary == (Review_Summary{}) && release.calls == 2, "checkpoint %d: %v", mask, status.reason)
+
+		release = {fail = mask}
+		summary, status = review_inspect_through(&d.owner, d.token, 7, after.revision, Digest{0 = 1}, nil, nil, release_fixture, &release)
+		testing.expectf(t, status.reason == .Stale && release.calls == 2, "stale %d: %v", mask, status.reason)
+
+		release = {fail = mask}
+		kind, classified := classify_run_through(&d.owner, d.token, 7, release_fixture, &release)
+		testing.expectf(t, kind == .Unknown && classified.reason == .IO && release.calls == 2, "classify %d: %v", mask, classified.reason)
+
+		release = {fail = mask}
+		outcome, resolved := review_resolve_through(&d.owner, d.token, identity, before.revision, before.digest, after.revision, after.digest, nil, nil, release_fixture, &release)
+		testing.expectf(t, outcome == .Unresolved && resolved.reason == .IO && resolved.revision == 0 && release.calls == 2, "resolve %d: %v", mask, resolved.reason)
+
+		release = {fail = mask}
+		outcome, resolved = review_resolve_initial_through(&d.owner, d.token, identity, before.digest, nil, nil, release_fixture, &release)
+		testing.expectf(t, outcome == .Unresolved && resolved.reason == .IO && resolved.revision == 0 && release.calls == 2, "initial %d: %v", mask, resolved.reason)
+
+		release = {fail = mask}
+		head, stamp, opened := review_open_through(&d.owner, d.token, d.header, d.plan, rvs_read, d, d.head, d.spare, nil, nil, release_fixture, &release)
+		testing.expectf(t, head == nil && stamp == (Stamp{}) && opened.reason == .IO && opened.revision == 0 && release.calls == 2, "open %d: %v", mask, opened.reason)
+		testing.expectf(t, d.owner.review == nil && d.owner.active_stamp == (Stamp{}) && d.head.revision == 0 && d.spare.revision == 0 && !d.owner.poisoned, "open %d kept state", mask)
+		if !rvs_open(t, d) {return}
+	}
+
+	kind, classified := classify_run(&d.owner, d.token, 7)
+	testing.expect(t, kind == .Review && classified.reason == .None)
+	outcome, resolved := review_resolve(&d.owner, d.token, identity, before.revision, before.digest, after.revision, after.digest)
+	testing.expect(t, outcome == .Selected && resolved.reason == .None && resolved.revision == after.revision)
 }
