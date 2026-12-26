@@ -5,7 +5,9 @@ import "core:c"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
+import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import "core:sys/posix"
 import "../pdfinspect"
@@ -1466,6 +1468,591 @@ test_stall_real_pipes :: proc(t: ^testing.T) {
 	if !pipe_fill(flags, io, c.int(ends[1])) {testing.expect(t, false, "fill"); return}
 	io.limit = i64(200 * time.Millisecond)
 	testing.expect(t, !stall_write(io, c.int(ends[1]), "result\n"))
+}
+
+// A poll that uses up the time allows no further transfer; at 9 of 10 units it
+// does. An interrupted poll is checked too, with and without a prior prefix.
+@(test)
+test_stall_no_transfer_after_the_deadline :: proc(t: ^testing.T) {
+	whole := "abcdef"
+	for took in ([]i64{9, 10, 11}) {
+		for poll_err in ([]c.int{0, EINTR}) {
+			for prefix in ([]int{0, 2}) {
+				moves := []Stall_Step{{n = prefix}, {err = EAGAIN}, {n = 8}}
+				s := Stall_Script{moves = moves[1 if prefix == 0 else 0:], polls = {{revents = POLLOUT if poll_err == 0 else 0, err = poll_err, took = took}},
+					sent = strings.builder_make(context.temp_allocator)}
+				ok := stall_write(stall_script_io(&s), 1, "abcdef")
+				testing.expect_value(t, ok, took < 10)
+				testing.expect_value(t, strings.to_string(s.sent), whole if took < 10 else whole[:prefix])
+				testing.expect_value(t, s.move, len(s.moves) if took < 10 else len(s.moves) - 1)
+			}
+		}
+		for revents in ([]c.short{POLLIN, POLLHUP}) {
+			for prefix in ([]int{0, 1}) {
+				for last in ([]int{1, 0}) {
+					dst: [8]u8
+					moves := []Stall_Step{{n = prefix}, {n = last}, {n = 0}}
+					polls := []Stall_Step{{revents = POLLIN}, {revents = revents, took = took}, {revents = POLLIN}}
+					s := Stall_Script{source = "pw", moves = moves[1 if prefix == 0 else 0:], polls = polls[1 if prefix == 0 else 0:]}
+					n, st := stall_read(stall_script_io(&s), 3, dst[:])
+					if took < 10 {
+						testing.expect_value(t, st, Secret_Status.Ok)
+						testing.expect_value(t, n, prefix + last)
+					} else {
+						testing.expect_value(t, st, Secret_Status.Read_Failed)
+						testing.expect_value(t, n, 0)
+						testing.expect_value(t, s.move, prefix)
+					}
+				}
+			}
+		}
+	}
+	dst: [8]u8
+	s := Stall_Script{moves = {{n = 1}}, polls = {{err = EINTR, took = 10}}}
+	_, st := stall_read(stall_script_io(&s), 3, dst[:])
+	testing.expect_value(t, st, Secret_Status.Read_Failed)
+	testing.expect_value(t, s.move, 0)
+}
+
+// Fails the transfer with errno 99 unless the flag guard is held around it.
+@(private = "file")
+guarded_write :: proc(ctx: rawptr, fd: c.int, data: string) -> (int, c.int) {
+	if sync.mutex_try_lock(&stall_flags_guard) {
+		sync.mutex_unlock(&stall_flags_guard)
+		return -1, 99
+	}
+	return stall_script_write(ctx, fd, data)
+}
+
+@(private = "file")
+guarded_read :: proc(ctx: rawptr, fd: c.int, dst: []u8) -> (int, c.int) {
+	if sync.mutex_try_lock(&stall_flags_guard) {
+		sync.mutex_unlock(&stall_flags_guard)
+		return -1, 99
+	}
+	return stall_script_read(ctx, fd, dst)
+}
+
+// The guard is free after a transfer, whatever its result.
+@(private = "file")
+expect_guard_free :: proc(t: ^testing.T, loc := #caller_location) {
+	free := sync.mutex_try_lock(&stall_flags_guard)
+	testing.expect(t, free, loc = loc)
+	if free {
+		sync.mutex_unlock(&stall_flags_guard)
+	}
+}
+
+@(private = "file")
+transfer_write :: proc(s: ^Transfer_Script, data: string) -> bool {
+	s.stall.sent = strings.builder_make(context.temp_allocator)
+	io := stall_script_io(&s.stall)
+	io.write = guarded_write
+	return stall_write_nonblocking(transfer_flags(s), io, 3, data)
+}
+
+@(test)
+test_stall_write_is_nonblocking_and_restores_the_flags :: proc(t: ^testing.T) {
+	{
+		// Partial and interrupted writes, interrupted fcntl calls.
+		s := transfer_script({{err = EINTR}, {n = 2}, {err = EAGAIN}, {n = 4}})
+		s.stall.polls = {{revents = POLLOUT}}
+		s.get_errs = {EINTR, 0}
+		s.set_errs = {EINTR, 0, EINTR, 0}
+		testing.expect(t, transfer_write(&s, "abcdef"))
+		testing.expect_value(t, strings.to_string(s.stall.sent), "abcdef")
+		testing.expect_value(t, s.changed, 2)
+		testing.expect_value(t, s.history[0], NONBLOCKING_FLAGS)
+		testing.expect_value(t, s.history[1], BLOCKING_FLAGS)
+		expect_guard_free(t)
+	}
+	// A broken pipe and a stalled one restore too.
+	for moves in ([][]Stall_Step{{{err = 32}}, {{err = EAGAIN, took = 2}}}) {
+		s := transfer_script(moves)
+		s.stall.polls = {{revents = POLLOUT}}
+		testing.expect(t, !transfer_write(&s, "abc"))
+		testing.expect_value(t, s.flags, BLOCKING_FLAGS)
+		testing.expect_value(t, s.changed, 2)
+		expect_guard_free(t)
+	}
+	{
+		// Already non-blocking: nothing is changed.
+		s := transfer_script({{n = 3}})
+		s.flags = NONBLOCKING_FLAGS
+		testing.expect(t, transfer_write(&s, "abc"))
+		testing.expect_value(t, s.sets, 0)
+		testing.expect_value(t, s.flags, NONBLOCKING_FLAGS)
+	}
+	{
+		// An empty write makes no call at all.
+		s := transfer_script({{n = 0}})
+		testing.expect(t, transfer_write(&s, ""))
+		testing.expect_value(t, s.gets + s.sets + s.stall.move, 0)
+	}
+	// A denied read or change of the flags writes nothing.
+	{
+		s := transfer_script({{n = 3}})
+		s.get_errs = {9}
+		testing.expect(t, !transfer_write(&s, "abc"))
+		testing.expect_value(t, s.sets + s.stall.move, 0)
+		expect_guard_free(t)
+	}
+	for c_case in ([]struct {err: c.int, sets: int}{{EINTR, FLAG_TRIES}, {1, 1}}) {
+		s := transfer_script({{n = 3}})
+		errs := [1]c.int{c_case.err}
+		s.set_errs = errs[:]
+		testing.expect(t, !transfer_write(&s, "abc"))
+		testing.expect_value(t, s.sets, c_case.sets)
+		testing.expect_value(t, s.stall.move, 0)
+		expect_guard_free(t)
+	}
+	{
+		// A failed restore fails a write whose bytes all moved.
+		s := transfer_script({{n = 3}})
+		s.set_errs = {0, 9}
+		testing.expect(t, !transfer_write(&s, "abc"))
+		testing.expect_value(t, strings.to_string(s.stall.sent), "abc")
+		expect_guard_free(t)
+	}
+	{
+		// The read transfer holds the same guard.
+		s := transfer_script({{n = 2}, {n = 0}})
+		io := stall_script_io(&s.stall)
+		io.read = guarded_read
+		dst: [8]u8
+		n, st := stall_read_nonblocking(transfer_flags(&s), io, 3, dst[:])
+		testing.expect_value(t, st, Secret_Status.Ok)
+		testing.expect_value(t, n, 2)
+		expect_guard_free(t)
+	}
+}
+
+// Fails with errno 99 instead of entering a write that could block for ever.
+@(private = "file")
+never_blocking_write :: proc(ctx: rawptr, fd: c.int, data: string) -> (int, c.int) {
+	held, err := write_host_get_flags(nil, fd)
+	if err != 0 || held & O_NONBLOCK == 0 {
+		return -1, 99
+	}
+	return stall_host_write(ctx, fd, data)
+}
+
+// More than a pipe holds, so that the writer meets a full one.
+@(private = "file")
+LATE_BYTES :: 1_048_576
+
+@(private = "file")
+LATE_WAIT :: 30 * time.Second
+
+// The source and the destination of the late reader, one byte longer to show an
+// overrun.
+@(private = "file")
+Late_Buffers :: struct {
+	src, dst:  []u8,
+	allocator: mem.Allocator,
+}
+
+// Both buffers or neither. The source holds its modulo-251 pattern.
+@(private = "file")
+late_buffers :: proc(allocator: mem.Allocator) -> (b: Late_Buffers, ok: bool) {
+	b.allocator = allocator
+	src, src_err := make([]u8, LATE_BYTES, allocator)
+	if src_err != nil || len(src) != LATE_BYTES {
+		delete(src, allocator)
+		return {}, false
+	}
+	dst, dst_err := make([]u8, LATE_BYTES + 1, allocator)
+	if dst_err != nil || len(dst) != LATE_BYTES + 1 {
+		delete(dst, allocator)
+		delete(src, allocator)
+		return {}, false
+	}
+	for &byte_value, k in src {
+		byte_value = u8(k % 251)
+	}
+	b.src, b.dst = src, dst
+	return b, true
+}
+
+@(private = "file")
+late_release :: proc(b: Late_Buffers) {
+	delete(b.src, b.allocator)
+	delete(b.dst, b.allocator)
+}
+
+// The writer's side of the late reader and what the reader found.
+@(private = "file")
+Late_Reader :: struct {
+	fd:      posix.FD,
+	// lifetime: the test owns dst and this struct and joins the thread before
+	// it reads the results or releases either.
+	dst:     []u8,
+	start:   sync.Sema, // the writer met backpressure, or the test gave up
+	waits:   int,       // polls of the writer that found the pipe full
+	got:     int,
+	woken:   bool,      // start arrived in time
+	eof:     bool,      // the read ended with end of file, not an error
+}
+
+// The host poll, which starts the reader on the first actual backpressure.
+@(private = "file")
+Late_Writer :: struct {
+	// lifetime: both belong to the test and outlive the transfer.
+	tick:   ^time.Tick,
+	reader: ^Late_Reader,
+}
+
+@(private = "file")
+late_now :: proc(ctx: rawptr) -> i64 {
+	return stall_now((^Late_Writer)(ctx).tick)
+}
+
+@(private = "file")
+late_wait :: proc(ctx: rawptr, fd: c.int, events: c.short, timeout_ms: c.int) -> (c.short, c.int) {
+	w := (^Late_Writer)(ctx)
+	if w.reader.waits == 0 {
+		sync.sema_post(&w.reader.start)
+	}
+	w.reader.waits += 1
+	return stall_wait(nil, fd, events, timeout_ms)
+}
+
+@(private = "file")
+Late_Job :: struct {
+	// lifetime: the test's, joined before it ends.
+	reader: ^Late_Reader,
+}
+
+@(private = "file")
+drain_late :: proc(job: Late_Job) {
+	r := job.reader
+	r.woken = sync.sema_wait_with_timeout(&r.start, LATE_WAIT)
+	for r.got < len(r.dst) {
+		left := r.dst[r.got:]
+		n := posix.read(r.fd, raw_data(left), uint(len(left)))
+		if n == 0 {
+			r.eof = true
+			break
+		}
+		if n < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
+			break
+		}
+		r.got += int(n)
+	}
+}
+
+// A refused allocation leaves no block behind.
+@(test)
+test_stall_late_reader_buffers_are_all_or_nothing :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	for fail_at in 1 ..= 2 {
+		refusing := Refused_Late{inner = mem.tracking_allocator(&track), fail_at = fail_at}
+		_, ok := late_buffers(mem.Allocator{refused_late_proc, &refusing})
+		testing.expectf(t, !ok, "refusal %d was accepted", fail_at)
+		testing.expect_value(t, refusing.requests, fail_at)
+		testing.expect_value(t, len(track.allocation_map), 0)
+	}
+	b, ok := late_buffers(mem.tracking_allocator(&track))
+	if !testing.expect(t, ok, "buffers") {return}
+	testing.expect_value(t, len(b.src), LATE_BYTES)
+	testing.expect_value(t, len(b.dst), LATE_BYTES + 1)
+	late_release(b)
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+// Fails the fail_at-th allocation, counted from one.
+@(private = "file")
+Refused_Late :: struct {
+	inner:             mem.Allocator,
+	fail_at, requests: int,
+}
+
+@(private = "file")
+refused_late_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int,
+	location := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	f := (^Refused_Late)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		f.requests += 1
+		if f.requests == f.fail_at {return nil, .Out_Of_Memory}
+	}
+	return f.inner.procedure(f.inner.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+@(private = "file")
+is_blocking :: proc(fd: posix.FD) -> bool {
+	held, err := write_host_get_flags(nil, c.int(fd))
+	return err == 0 && held & O_NONBLOCK == 0
+}
+
+// Real blocking pipes: an idle reader that is held open, a duplicate of the
+// writer, a resumed reader that gets the exact bytes, and a broken pipe.
+@(test)
+test_stall_real_blocking_writer :: proc(t: ^testing.T) {
+	flags := Flag_Io{get = write_host_get_flags, set = write_host_set_flags}
+	// lifetime: start lives in this frame and every transfer is synchronous.
+	start := time.tick_now()
+	io := stall_host(&start)
+	io.write = never_blocking_write
+	{
+		ends: [2]posix.FD
+		if posix.pipe(&ends) != .OK {testing.expect(t, false, "pipe"); return}
+		defer _ = posix.close(ends[0])
+		defer _ = posix.close(ends[1])
+		alias := posix.dup(ends[1])
+		if alias < 0 {testing.expect(t, false, "dup"); return}
+		defer _ = posix.close(alias)
+		if !pipe_fill(flags, io, c.int(ends[1])) {testing.expect(t, false, "fill"); return}
+		held, _ := write_host_get_flags(nil, c.int(ends[1]))
+		testing.expect_value(t, write_host_set_flags(nil, c.int(ends[1]), held &~ O_NONBLOCK), 0)
+		testing.expect(t, is_blocking(ends[1]) && is_blocking(alias))
+		stall := io
+		stall.limit = i64(200 * time.Millisecond)
+		for fd in ([2]posix.FD{ends[1], alias}) {
+			testing.expect(t, !stall_write_nonblocking(flags, stall, c.int(fd), "result\n"))
+			testing.expect(t, is_blocking(ends[1]) && is_blocking(alias))
+		}
+	}
+	{
+		// The buffers come first: nothing is opened or started without them.
+		buffers, got_buffers := late_buffers(context.allocator)
+		if !testing.expect(t, got_buffers, "buffers") {return}
+		defer late_release(buffers)
+		ends: [2]posix.FD
+		if posix.pipe(&ends) != .OK {testing.expect(t, false, "pipe"); return}
+		defer _ = posix.close(ends[0])
+		reader := Late_Reader{fd = ends[0], dst = buffers.dst}
+		// lifetime: reader and its dst outlive the thread, which is destroyed (joined) below.
+		drain := thread.create_and_start_with_poly_data(Late_Job{&reader}, drain_late)
+		if drain == nil {_ = posix.close(ends[1]); testing.expect(t, false, "thread"); return}
+		// lifetime: tick, reader and writer live in this frame; the transfer is synchronous.
+		tick := time.tick_now()
+		writer := Late_Writer{tick = &tick, reader = &reader}
+		late := Stall_Io{ctx = &writer, limit = STALL_LIMIT, now = late_now, wait = late_wait, write = never_blocking_write}
+		wrote := stall_write_nonblocking(flags, late, c.int(ends[1]), string(buffers.src))
+		restored := is_blocking(ends[1])
+		sync.sema_post(&reader.start) // wakes the reader if the writer never waited
+		closed := posix.close(ends[1]) // end of file for the reader
+		thread.destroy(drain)
+		testing.expect(t, wrote, "write")
+		testing.expect(t, restored, "flags")
+		testing.expect_value(t, closed, posix.result.OK)
+		testing.expect(t, reader.waits > 0, "no backpressure")
+		testing.expect(t, reader.woken && reader.eof, "the reader did not reach end of file")
+		testing.expect_value(t, reader.got, LATE_BYTES)
+		testing.expect(t, string(reader.dst[:reader.got]) == string(buffers.src), "bytes differ")
+	}
+	{
+		ends: [2]posix.FD
+		if posix.pipe(&ends) != .OK {testing.expect(t, false, "pipe"); return}
+		defer _ = posix.close(ends[1])
+		_ = posix.close(ends[0])
+		ignore := Sigaction{handler = SIG_IGN}
+		old: Sigaction
+		if c_sigaction(SIGPIPE, &ignore, &old) != 0 {testing.expect(t, false, "sigaction"); return}
+		defer _ = c_sigaction(SIGPIPE, &old, nil)
+		testing.expect(t, !stall_write_nonblocking(flags, io, c.int(ends[1]), "result\n"))
+		testing.expect(t, is_blocking(ends[1]))
+	}
+}
+
+// Two writes on one open file description under two numbers. A is held inside its
+// write until B has found the guard taken.
+@(private = "file")
+Overlap_Kind :: enum {
+	Snapshot,
+	Set,
+	Data,
+	Blocking_Data,
+	Contended,
+	Restore,
+}
+
+@(private = "file")
+Overlap_Event :: struct {
+	who:   int,
+	kind:  Overlap_Kind,
+	value: c.int, // the flags read, set or seen at a write
+}
+
+@(private = "file")
+OVERLAP_WAIT :: 30 * time.Second
+
+// Darwin errno of the failure scripted for A.
+@(private = "file")
+OVERLAP_EPIPE :: c.int(32)
+
+@(private = "file")
+Overlap_Run :: struct {
+	fds:          [2]c.int, // the writer and its duplicate
+	saved:        c.int,
+	mu:           sync.Mutex, // the trace, independent of stall_flags_guard
+	events:       [16]Overlap_Event,
+	count:        int,        // may pass len(events); the extra events are dropped
+	a_inside:     sync.Sema,
+	a_go:         sync.Sema,
+	// Written by A before a_inside, read after A is joined.
+	views_ok:     bool,
+	released:     bool,
+	injected:     bool,
+}
+
+// One transfer: its number and descriptor. ok is read after the call ends.
+@(private = "file")
+Overlap_Call :: struct {
+	// lifetime: the test's, joined before it ends.
+	run:  ^Overlap_Run,
+	who:  int,
+	fd:   c.int,
+	ok:   bool,
+}
+
+@(private = "file")
+overlap_record :: proc(call: ^Overlap_Call, fd: c.int, kind: Overlap_Kind, value: c.int) {
+	r := call.run
+	sync.mutex_guard(&r.mu)
+	if r.count < len(r.events) {
+		// A descriptor other than the call's own shows as transfer 9.
+		r.events[r.count] = {who = call.who if fd == call.fd else 9, kind = kind, value = value}
+	}
+	r.count += 1
+}
+
+@(private = "file")
+overlap_get :: proc(ctx: rawptr, fd: c.int) -> (c.int, c.int) {
+	held, err := write_host_get_flags(nil, fd)
+	if err == 0 {
+		overlap_record((^Overlap_Call)(ctx), fd, .Snapshot, held)
+	}
+	return held, err
+}
+
+@(private = "file")
+overlap_set :: proc(ctx: rawptr, fd: c.int, value: c.int) -> c.int {
+	call := (^Overlap_Call)(ctx)
+	err := write_host_set_flags(nil, fd, value)
+	if err == 0 {
+		overlap_record(call, fd, .Set if value != call.run.saved else .Restore, value)
+	}
+	return err
+}
+
+// Scripted: no write syscall, so nothing here can block. A is held, then fails;
+// B takes every byte.
+@(private = "file")
+overlap_write :: proc(ctx: rawptr, fd: c.int, data: string) -> (int, c.int) {
+	call := (^Overlap_Call)(ctx)
+	r := call.run
+	held, err := write_host_get_flags(nil, fd)
+	if err != 0 || held & O_NONBLOCK == 0 {
+		overlap_record(call, fd, .Blocking_Data, held)
+		return -1, 99
+	}
+	overlap_record(call, fd, .Data, held)
+	if call.who != 0 {
+		return len(data), 0
+	}
+	// Both numbers, read outside the recording wrappers.
+	first, first_err := write_host_get_flags(nil, r.fds[0])
+	second, second_err := write_host_get_flags(nil, r.fds[1])
+	r.views_ok = first_err == 0 && second_err == 0 && first == r.saved | O_NONBLOCK && second == first
+	sync.sema_post(&r.a_inside)
+	r.released = sync.sema_wait_with_timeout(&r.a_go, OVERLAP_WAIT)
+	r.injected = true
+	return -1, OVERLAP_EPIPE
+}
+
+@(private = "file")
+overlap_blocked :: proc(ctx: rawptr) {
+	call := (^Overlap_Call)(ctx)
+	overlap_record(call, call.fd, .Contended, 0)
+	sync.sema_post(&call.run.a_go)
+}
+
+// Neither scripted answer asks for a poll or lets the clock run out.
+@(private = "file")
+overlap_now :: proc(ctx: rawptr) -> i64 {
+	return 0
+}
+
+@(private = "file")
+overlap_wait :: proc(ctx: rawptr, fd: c.int, events: c.short, timeout_ms: c.int) -> (c.short, c.int) {
+	return 0, 99
+}
+
+@(private = "file")
+Overlap_Job :: struct {
+	// lifetime: the test's, joined before it ends.
+	call: ^Overlap_Call,
+}
+
+@(private = "file")
+overlap_transfer :: proc(job: Overlap_Job) {
+	call := job.call
+	flags := Flag_Io{ctx = call, get = overlap_get, set = overlap_set}
+	io := Stall_Io{ctx = call, limit = 1, now = overlap_now, wait = overlap_wait, write = overlap_write, blocked = overlap_blocked}
+	call.ok = stall_write_nonblocking(flags, io, call.fd, "result\n")
+}
+
+@(test)
+test_stall_overlapping_writes_on_a_duplicate_keep_the_flags :: proc(t: ^testing.T) {
+	ends: [2]posix.FD
+	if posix.pipe(&ends) != .OK {testing.expect(t, false, "pipe"); return}
+	defer testing.expect(t, posix.close(ends[0]) == .OK, "close reader")
+	defer testing.expect(t, posix.close(ends[1]) == .OK, "close writer")
+	alias := posix.dup(ends[1])
+	if alias < 0 {testing.expect(t, false, "dup"); return}
+	defer testing.expect(t, posix.close(alias) == .OK, "close duplicate")
+	saved, saved_err := write_host_get_flags(nil, c.int(ends[1]))
+	saved_alias, alias_err := write_host_get_flags(nil, c.int(alias))
+	if !testing.expect(t, saved_err == 0 && alias_err == 0 && saved == saved_alias && saved & O_NONBLOCK == 0, "setup flags") {return}
+
+	run := Overlap_Run{fds = {c.int(ends[1]), c.int(alias)}, saved = saved}
+	a := Overlap_Call{run = &run, who = 0, fd = c.int(ends[1])}
+	b := Overlap_Call{run = &run, who = 1, fd = c.int(alias)}
+	// lifetime: run and a live in this frame; the thread is destroyed (joined) below.
+	worker := thread.create_and_start_with_poly_data(Overlap_Job{&a}, overlap_transfer)
+	if !testing.expect(t, worker != nil, "thread") {return}
+	inside := sync.sema_wait_with_timeout(&run.a_inside, OVERLAP_WAIT)
+	if inside {
+		overlap_transfer({&b})
+	}
+	sync.sema_post(&run.a_go) // releases A if B never found the guard taken
+	thread.destroy(worker)
+
+	testing.expect(t, inside && run.released, "A was not held and released")
+	testing.expect(t, run.views_ok, "the two numbers disagree while A writes")
+	testing.expect(t, run.injected, "A's failure was not injected")
+	testing.expect(t, !a.ok, "A succeeded")
+	testing.expect(t, b.ok, "B failed")
+	changed := saved | O_NONBLOCK
+	want := [?]Overlap_Event{
+		{0, .Snapshot, saved},
+		{0, .Set, changed},
+		{0, .Data, changed},
+		{1, .Contended, 0},
+		{0, .Restore, saved},
+		{1, .Snapshot, saved},
+		{1, .Set, changed},
+		{1, .Data, changed},
+		{1, .Restore, saved},
+	}
+	if testing.expect_value(t, run.count, len(want)) {
+		for event, k in want {
+			testing.expectf(t, run.events[k] == event, "event %d: %v, want %v", k, run.events[k], event)
+		}
+	}
+	after, after_err := write_host_get_flags(nil, c.int(ends[1]))
+	after_alias, after_alias_err := write_host_get_flags(nil, c.int(alias))
+	testing.expect(t, after_err == 0 && after_alias_err == 0)
+	testing.expect_value(t, after, saved)
+	testing.expect_value(t, after_alias, saved)
 }
 
 // Scripted descriptor flags beside a scripted transfer. An answer of 0 is

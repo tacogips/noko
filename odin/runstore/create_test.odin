@@ -390,4 +390,40 @@ create_selects_initial_image_and_fences_reuse :: proc(t: ^testing.T) {
  if !testing.expect(t, io_pwrite(i32(file), &original[0], 1, HEADER_BYTES) == 1) {return}
  initial_resolution, initial_status = resolve_initial(&owner, token, h.identity, result.digest)
  testing.expect(t, initial_resolution == .Selected && initial_status.reason == .None && initial_status.revision == 3)
+
+ // No verdict, matching or conflicting, survives a close that fails. The image
+ // is closed first and each descriptor once.
+ unsettled :: proc(t: ^testing.T, outcome: Resolution, status: Status, release: Release_Fixture, name: string) {
+  testing.expectf(t, outcome == .Unresolved && status.reason == .IO && status.revision == 0, "%s %d: %v %v", name, release.fail, outcome, status.reason)
+  testing.expectf(t, release.calls == 2 && !release.kinds[0] && release.kinds[1], "%s %d: %d releases", name, release.fail, release.calls)
+ }
+ flipped := result.digest
+ flipped[0] ~= 1
+ for fail in u8(1)..=3 {
+  for proposed in ([2]Digest{result.digest, flipped}) {
+   release := Release_Fixture{fail = fail}
+   outcome, held := resolve_initial_through(&owner, token, h.identity, proposed, nil, nil, release_fixture, &release)
+   unsettled(t, outcome, held, release, "initial")
+  }
+  // Selected, both conflicts and not selected.
+  Query :: struct {previous_revision: u64, previous, proposed: Digest}
+  queries := [?]Query{
+   {1, result.digest, committed.digest},
+   {1, flipped, committed.digest},
+   {1, result.digest, flipped},
+   {3, recovered.digest, flipped},
+  }
+  for q in queries {
+   release := Release_Fixture{fail = fail}
+   outcome, held := resolve_through(&owner, token, h.identity, q.previous_revision, q.previous, q.previous_revision + 1, q.proposed, nil, nil, release_fixture, &release)
+   unsettled(t, outcome, held, release, "append")
+  }
+ }
+ testing.expect(t, !owner.poisoned)
+ resolution, resolved = resolve(&owner, token, h.identity, 1, result.digest, 2, committed.digest)
+ testing.expect(t, resolution == .Selected && resolved.reason == .None && resolved.revision == 3)
+ resolution, resolved = resolve(&owner, token, h.identity, 1, result.digest, 2, flipped)
+ testing.expect(t, resolution == .Conflict && resolved.reason == .None)
+ resolution, resolved = resolve(&owner, token, h.identity, 3, recovered.digest, 4, flipped)
+ testing.expect(t, resolution == .Not_Selected && resolved.reason == .None)
 }

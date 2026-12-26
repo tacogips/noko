@@ -504,9 +504,9 @@ Spec_Execution :: struct {
 }
 
 @(private = "file")
-spec_execution_run :: proc(ctx: rawptr) -> (task_id, reason: string) {
+spec_execution_run :: proc(ctx: rawptr) -> (task_id: string, end: Spec_End, reason: string) {
 	execution := (^Spec_Execution)(ctx)
-	task_id, _, reason = spec_run(execution.ctx, execution.store, nil, execution.ctx.command.id, execution.prepared)
+	task_id, end, reason = spec_run(execution.ctx, execution.store, nil, execution.ctx.command.id, execution.prepared)
 	return
 }
 

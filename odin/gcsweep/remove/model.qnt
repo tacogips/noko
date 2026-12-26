@@ -4,7 +4,14 @@ module model {
   // `live` stands for every protection that can appear after planning.
   type F = {
     stored: bool, live: bool, held: bool, tombstone: bool, pending: bool,
-    artifact: bool, resurrected: bool
+    artifact: bool, resurrected: bool,
+    // The proof of ownership outside the default layout: the marker inside the
+    // directory, then the record beside it. `staged` is set once the tree is
+    // empty and the record step has run. `record` says the record name is taken
+    // and `valid` that what holds it is the record of this directory. `swapped`
+    // says the directory name holds another directory, and `lostOther` that one
+    // was removed.
+    marker: bool, staged: bool, record: bool, valid: bool, swapped: bool, lostOther: bool
   }
   type S = {
     fam: int -> F, mode: str, phase: str, current: int,
@@ -17,11 +24,13 @@ module model {
   // invariant.
   pure val RECHECK = true
   pure val FENCE = true
+  pure val RECORD = true
 
   pure val FAMILIES = Set(0, 1)
   pure val fresh: F = {
     stored: true, live: false, held: false, tombstone: false, pending: false,
-    artifact: true, resurrected: false
+    artifact: true, resurrected: false, marker: true, staged: false, record: false,
+    valid: false, swapped: false, lostOther: false
   }
 
   action start(m: str): bool =
@@ -89,15 +98,60 @@ module model {
     st.phase == "idle" or (st.phase == "committed" and st.current == f)
   }
 
+  // Another occupant of the record name is never replaced.
+  pure def proofUsable(f: F): bool = f.record implies f.valid
+
+  // The record is durable before the marker may go.
+  action stage(f: int): bool = all {
+    mayClean(s, f), s.fam.get(f).artifact, s.fam.get(f).marker,
+    not(s.fam.get(f).swapped), proofUsable(s.fam.get(f)),
+    s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), staged: true, record: RECORD, valid: RECORD }),
+           touched: true }
+  }
+
+  action loseMarker(f: int): bool = all {
+    mayClean(s, f), s.fam.get(f).staged, s.fam.get(f).marker,
+    not(s.fam.get(f).swapped), proofUsable(s.fam.get(f)),
+    s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), marker: false }), touched: true }
+  }
+
+  // Only a valid record of this very directory authorizes the removal of an
+  // unmarked one.
   action removeArtifact(f: int): bool = all {
-    mayClean(s, f),
-    s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), artifact: false }), touched: true }
+    mayClean(s, f), s.fam.get(f).artifact, not(s.fam.get(f).marker),
+    s.fam.get(f).record, s.fam.get(f).valid, not(s.fam.get(f).swapped),
+    s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), artifact: false,
+                                     lostOther: s.fam.get(f).swapped }), touched: true }
+  }
+
+  // The record cannot be dropped after the directory went: the cleanup stays
+  // pending and a later run finishes it.
+  action failForget(f: int): bool = all {
+    mayClean(s, f), not(s.fam.get(f).artifact), s.fam.get(f).record,
+    s' = { ...s, phase: "idle", verdict: "incomplete" }
   }
 
   action finish(f: int): bool = all {
-    mayClean(s, f), not(s.fam.get(f).artifact),
-    s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), pending: false }), phase: "idle",
-           touched: true, verdict: "finished" }
+    mayClean(s, f), not(s.fam.get(f).artifact), proofUsable(s.fam.get(f)),
+    s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), pending: false, record: false, valid: false }),
+           phase: "idle", touched: true, verdict: "finished" }
+  }
+
+  // Someone moves the directory aside and puts another under its name.
+  action replaceDirectory(f: int): bool = all {
+    s.fam.get(f).artifact, not(s.fam.get(f).swapped),
+    s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), swapped: true }) }
+  }
+
+  action restoreDirectory(f: int): bool = all {
+    s.fam.get(f).swapped,
+    s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), swapped: false }) }
+  }
+
+  // Someone else takes the free record name while the marker still stands.
+  action occupyRecord(f: int): bool = all {
+    s.fam.get(f).artifact, s.fam.get(f).marker, not(s.fam.get(f).record),
+    s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), record: true, valid: false }) }
   }
 
   // A run host needs the family lock to start a session.
@@ -134,8 +188,14 @@ module model {
       commit,
       abort,
       crash,
+      stage(f),
+      loseMarker(f),
       removeArtifact(f),
+      failForget(f),
       finish(f),
+      replaceDirectory(f),
+      restoreDirectory(f),
+      occupyRecord(f),
       competitorStart(f),
       competitorStop(f),
       competitorClaim(f),
@@ -154,7 +214,14 @@ module model {
     (s.fam.get(f).tombstone and not(s.fam.get(f).pending)) implies not(s.fam.get(f).artifact))
   val retiredStays: bool = FAMILIES.forall(f => not(s.fam.get(f).resurrected))
 
+  val recoverable: bool = FAMILIES.forall(f =>
+    s.fam.get(f).artifact implies
+      (s.fam.get(f).marker or (s.fam.get(f).record and s.fam.get(f).valid)))
+  val replacementKept: bool = FAMILIES.forall(f => not(s.fam.get(f).lostOther))
+
   val safe: bool = and {
+    recoverable,
+    replacementKept,
     previewChangesNothing,
     liveKept,
     rowsMatchTombstone,
@@ -167,7 +234,7 @@ module model {
     .expect(s.verdict == "reported" and s.phase == "idle" and s.fam.get(0).stored and not(s.touched))
 
   run delete_run = start("apply").then(plan(0)).then(lock).then(begin).then(commit)
-    .then(removeArtifact(0)).then(finish(0))
+    .then(stage(0)).then(loseMarker(0)).then(removeArtifact(0)).then(finish(0))
     .expect(and {
       not(s.fam.get(0).stored), s.fam.get(0).tombstone, not(s.fam.get(0).pending),
       not(s.fam.get(0).artifact), s.fam.get(1).stored, safe
@@ -188,7 +255,11 @@ module model {
     .expect(s.fam.get(0).tombstone and s.fam.get(0).pending and s.fam.get(0).artifact)
 
   run resume_run = start("apply").then(plan(0)).then(lock).then(begin).then(commit)
-    .then(crash).then(removeArtifact(0)).then(finish(0))
+    .then(stage(0)).then(loseMarker(0)).then(crash)
+    .then(replaceDirectory(0)).then(restoreDirectory(0))
+    .then(removeArtifact(0)).then(failForget(0))
+    .expect(s.fam.get(0).pending and s.fam.get(0).record and not(s.fam.get(0).artifact))
+    .then(finish(0))
     .expect(not(s.fam.get(0).pending) and not(s.fam.get(0).artifact) and safe)
 
   run resurrect_run = start("apply").then(plan(0)).then(lock).then(begin).then(commit)

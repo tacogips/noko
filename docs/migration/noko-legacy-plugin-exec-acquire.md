@@ -177,12 +177,31 @@ child arguments so child operands cannot redirect store or policy roots.
   and manifest digest, take the user store `.release-transaction.lock`,
   re-check serial monotonicity, stage the tree beside its destination in the
   selected scope store, write `verified-releases/<id>.json` for user scope,
-  publish the record and then persist `catalog-serials.json`. The new serial
-  text is complete before anything is installed. A failed write after the
-  record is published keeps the plugin and fails, saying whether the recorded
-  serial is unchanged or written but not confirmed durable. Recovering such a
-  serial before the next duplicate check is not implemented yet. A tree left
-  without a record by an interrupted install is removed by the next install.
+  publish the record and then persist `catalog-serials.json`. Before any tree
+  changes, the new serial file is written, synced and closed under both locks
+  as a private 0600 stage in a fresh 0700 holder directory below the user
+  store, known by the identity read from its open descriptor. A stage that
+  cannot be made installs nothing. One that is missing or replaced just before
+  publication leaves the plugin unpublished. After the record is published the
+  stage is captured under a second name, checked, renamed over the recorded
+  file and checked again. Both captures inside the holder, for transfer and for
+  removal, are exclusive renames: a file another writer put at the destination
+  is never replaced. It stays with the holder, which the diagnostic names, and
+  an operator inspects and removes both. A transfer collision leaves the
+  recorded serial unchanged and keeps the plugin; a removal collision also
+  keeps the stage. Cleanup removes only the file that was written and an empty
+  holder; anything else stays and is named. A failed rename or directory
+  sync after the record is published keeps the plugin and fails, saying whether
+  the recorded serial is unchanged, written but not confirmed durable, or not
+  confirmed at all. Recovering such a serial before the next duplicate check
+  is not implemented yet. A tree left without a record by an interrupted
+  install is removed by the next install, after both removal paths were
+  prepared and checked.
+  A lock holder reads its store again: a root that cannot be looked up, or is
+  no longer there, is an unsafe store and never an empty one. Only `ENOENT`
+  is absence, also during discovery.
+  A source tree or a list of catalog names that cannot be read or kept whole
+  refuses the operation.
   Both reads of `catalog-serials.json`, before the download and under the lock,
   treat only a missing file at the whole path as an empty watermark. A path,
   buffer or decode that cannot be allocated refuses the operation.

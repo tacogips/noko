@@ -49,15 +49,24 @@ store_root :: proc(base: string) -> (string, bool) {
 	return root, error == nil
 }
 
-// Read one store. Absence is not an error. An unsafe or malformed store is.
+// Read one store. Absence is not an error. An unsafe or malformed store is, and
+// so is a root or index name that could not be prepared or looked up.
 @(private)
-load_store :: proc(root: string) -> (s: Store, ok: bool) {
+load_store :: proc(root: string, probe := Lookup_Fault{}) -> (s: Store, ok: bool) {
+	names := probe.names.procedure != nil ? probe.names : context.allocator
 	s.root = root
-	if !exists(root) {return s, true}
+	switch presence(root, names, probe.io) {
+	case .Absent:
+		return s, true
+	case .Unknown:
+		return
+	case .Present:
+	}
 	resolved := canonical(root) or_return
 	s.root = resolved
 	s.present = true
-	data, _, status := read_file(join(resolved, INDEX_NAME), reg.MAX_DOCUMENT_BYTES)
+	index_path := walk_path(resolved, INDEX_NAME, names) or_return
+	data, _, status := read_file(index_path, reg.MAX_DOCUMENT_BYTES)
 	if status == .Missing {
 		s.document = reg.empty_document(context.allocator)
 		return s, true

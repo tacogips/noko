@@ -595,9 +595,9 @@ move_run :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event, modifie
 	if !moved {return false}
 	changed := select_run(s, data.rows[next].number)
 	s.run_place = {appshell.view_revision(v, runs_screen.ID), s.run, next}
-	appshell.list_reveal(&s.runs, runs_area(v), len(data.rows), RUN_ROW, next)
+	revealed := appshell.list_reveal(&s.runs, runs_area(v), len(data.rows), RUN_ROW, next)
 	follow_selection(s, v)
-	return changed
+	return changed || revealed
 }
 
 @(private)
@@ -619,9 +619,9 @@ move_row :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event, modifie
 	if !moved {return false}
 	changed := select_attempt(s, data.attempts[next].attempt)
 	s.attempt_place = {appshell.view_revision(v, ID), s.attempt, next}
-	appshell.list_reveal(&s.steps, steps_area(v), len(data.attempts), STEP_ROW, next)
+	revealed := appshell.list_reveal(&s.steps, steps_area(v), len(data.attempts), STEP_ROW, next)
 	follow_selection(s, v)
-	return changed
+	return changed || revealed
 }
 
 @(private)

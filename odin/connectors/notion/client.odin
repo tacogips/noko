@@ -331,9 +331,22 @@ lease_status :: proc(st: auth.Status, rejected: u64) -> Fault {
 	return fault_of(.Store_Failed)
 }
 
+// Tests only: runs where a sign-in used to fit between a read of the record and
+// the read of its token, so that a replacement there can be seen.
+when ODIN_TEST {
+	// lifetime: the test's, which clears it before its frame ends.
+	@(private, thread_local)
+	before_lease: proc(env: ^Env)
+}
+
+// The token and the description of the record that supplies it, from one read of
+// the store. The caller destroys both, also after a refusal.
 @(private)
-lease_for :: proc(env: ^Env, account: string, rejected: u64) -> (auth.Lease, auth.Status) {
-	return auth.acquire(env.store, {
+lease_for :: proc(env: ^Env, account: string, rejected: u64) -> (auth.Lease, auth.Summary, auth.Status) {
+	when ODIN_TEST {
+		if before_lease != nil {before_lease(env)}
+	}
+	return auth.acquire_with_summary(env.store, {
 		service = SERVICE,
 		account = account,
 		now = proc(ctx: rawptr) -> i64 {
@@ -348,17 +361,14 @@ lease_for :: proc(env: ^Env, account: string, rejected: u64) -> (auth.Lease, aut
 	})
 }
 
-// Whether the stored record lets the account write. known is false when the
-// record is not an active one; the lease then gives the exact status.
+// Whether the record that supplied a token lets it write.
 @(private)
-permitted :: proc(env: ^Env, account: string) -> (generation: u64, known: bool, f: Fault) {
-	summary, st := auth.inspect(env.store, SERVICE, account)
-	defer auth.summary_destroy(&summary)
-	if st != .Ok || summary.state != .Active {return 0, false, fault_of(.Ok)}
+may_write :: proc(summary: auth.Summary) -> bool {
 	when MUTANT != "grant_unchecked" {
-		if !scope_held(summary.scopes, "write") {return 0, false, fault_of(.Write_Not_Allowed)}
+		return scope_held(summary.scopes, "write")
+	} else {
+		return true
 	}
-	return summary.generation, true, fault_of(.Ok)
 }
 
 // The check of a write command before it opens a file or sends anything: the
@@ -368,15 +378,12 @@ permitted :: proc(env: ^Env, account: string) -> (generation: u64, known: bool, 
 // checks again.
 @(private)
 require_write :: proc(env: ^Env, account: string) -> Fault {
-	for _ in 0 ..< 3 {
-		_, known, f := permitted(env, account)
-		if f.status != .Ok || known {return f}
-		lease, st := lease_for(env, account, 0)
-		if st != .Ok {return lease_status(st, 0)}
-		// Somebody signed in between the two looks: look again.
-		auth.lease_destroy(&lease)
-	}
-	return fault_of(.Store_Failed)
+	lease, summary, st := lease_for(env, account, 0)
+	defer auth.lease_destroy(&lease)
+	defer auth.summary_destroy(&summary)
+	if st != .Ok {return lease_status(st, 0)}
+	if !may_write(summary) {return fault_of(.Write_Not_Allowed)}
+	return fault_of(.Ok)
 }
 
 // The outcome of a write that never left, or of one that was refused and then
@@ -401,28 +408,20 @@ call :: proc(s: ^Session, ask: Ask) -> (transport.Response, Fault) {
 	write := changes(ask.http)
 	if env.store == nil || !env.store.open {return {}, unsent(fault_of(.Not_Signed_In), write, 0)}
 	rejected: u64
-	restarts := 0
 	for {
 		if stopped(env) {return {}, unsent(fault_of(.Cancelled), write, rejected)}
 		asked := rejected
 		when MUTANT == "rejected_forgotten" {
 			asked = 0
 		}
-		allowed: u64
-		known: bool
-		if write {
-			generation, found, pf := permitted(env, s.account)
-			if pf.status != .Ok {return {}, unsent(pf, write, rejected)}
-			allowed, known = generation, found
-		}
-		lease, st := lease_for(env, s.account, asked)
+		lease, summary, st := lease_for(env, s.account, asked)
 		if st != .Ok {return {}, unsent(lease_status(st, rejected), write, rejected)}
-		if write && (!known || lease.generation != allowed) {
-			// Somebody signed in between the two looks: look again, never send.
+		// The grant is that of the record the token came from.
+		allowed := !write || may_write(summary)
+		auth.summary_destroy(&summary)
+		if !allowed {
 			auth.lease_destroy(&lease)
-			restarts += 1
-			if restarts > 3 {return {}, unsent(fault_of(.Store_Failed), write, rejected)}
-			continue
+			return {}, unsent(fault_of(.Write_Not_Allowed), write, rejected)
 		}
 		if held := hold_token(s, secret.expose(lease.access)); held != .Ok {
 			auth.lease_destroy(&lease)

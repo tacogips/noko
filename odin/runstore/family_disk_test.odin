@@ -556,3 +556,146 @@ fam_unknown_append_command :: proc(t: ^testing.T, fx: ^Fam_Fixture, now: u64, se
 	if !testing.expect(t, outcome == want && status.reason == .None) {return false}
 	return fam_reopen(t, fx)
 }
+
+@(private="file")
+fam_released :: proc(t: ^testing.T, status: Status, release: Release_Fixture, name: string) {
+	testing.expectf(t, status.reason == .IO && status.revision == 0, "%s %d: %v", name, release.fail, status.reason)
+	testing.expectf(t, release.calls == 2 && !release.kinds[0] && release.kinds[1], "%s %d: %d releases", name, release.fail, release.calls)
+}
+
+// A family rebuild installs no cursor over a close that failed.
+@(test)
+family_rebuild_installs_nothing_when_a_descriptor_does_not_close :: proc(t: ^testing.T) {
+	fx := fam_open(t, CHILD_SINK, 6)
+	if fx == nil {return}
+	defer fam_cleanup(fx)
+	if !fam_create(t, fx) {return}
+	reason, status := fam_step(fx, 1, {op = .Parent, event = {op = .Reserve}})
+	if !testing.expect(t, reason == .None && status == .Prepared) {return}
+	key := fx.head.parent.active[0].key
+	reason, status = fam_step(fx, 2, {op = .Parent, event = {op = .Dispatch, key = key}})
+	if !testing.expect(t, reason == .None && status == .Prepared) {return}
+
+	for fail in u8(1)..=3 {
+		if !testing.expect(t, fam_reacquire(fx).reason == .None) {return}
+		release := Release_Fixture{fail = fail}
+		cursor := fx.owner.cursor
+		fx.head.revision, fx.scratch.revision = 99, 99
+		head, stamp, rebuilt := rebuild_family_through(&fx.owner, fx.token, fx.header, fx.plans, fx.head, fx.scratch, nil, nil, release_fixture, &release)
+		fam_released(t, rebuilt, release, "rebuild")
+		testing.expect(t, head == nil && stamp == (Stamp{}))
+		testing.expect(t, fx.owner.cursor == cursor && fx.owner.workspace == nil && !fx.owner.poisoned && !fx.owner.recovery_required)
+		testing.expect(t, fx.head.revision == 0 && fx.scratch.revision == 0)
+	}
+
+	// An earlier failure keeps its reason.
+	changed := fx.header
+	changed.pins.boot += 1
+	family_bind_policy(&changed.family, changed.pins)
+	release := Release_Fixture{fail = 3}
+	_, _, mismatched := rebuild_family_through(&fx.owner, fx.token, changed, fx.plans, fx.head, fx.scratch, nil, nil, release_fixture, &release)
+	testing.expect(t, mismatched.reason == .Identity_Mismatch && release.calls == 2)
+
+	// A clean rebuild finds the open dispatch and stays fenced.
+	if !fam_reopen(t, fx) {return}
+	testing.expect(t, fx.owner.recovery_required && family_needs_recovery(fx.head))
+
+	// A wrong generation closes nothing and leaves the live parent.
+	release = {fail = 3}
+	revision := fx.head.revision
+	_, _, stale := rebuild_family_through(&fx.owner, fx.token + 1, fx.header, fx.plans, fx.head, fx.scratch, nil, nil, release_fixture, &release)
+	testing.expect(t, stale.reason == .Ownership_Lost && release.calls == 0)
+	testing.expect(t, fx.head.revision == revision && fx.owner.workspace == &fx.head.parent)
+}
+
+@(test)
+family_snapshot_publishes_nothing_when_a_descriptor_does_not_close :: proc(t: ^testing.T) {
+	fx := fam_open(t, CHILD_SINK, 6)
+	if fx == nil {return}
+	defer fam_cleanup(fx)
+	if !fam_create(t, fx) {return}
+	for durable in ([2]bool{false, true}) {
+		for fail in u8(1)..=3 {
+			release := Release_Fixture{fail = fail}
+			header, head, status := family_committed_releasing(i32(fx.root), 7, nil, nil, nil, nil, durable, release_fixture, &release)
+			fam_released(t, status, release, "snapshot")
+			testing.expect(t, header == (Family_Image_Header{}) && head == (Family_Head{}))
+		}
+		// The borrowed root stays open and reads again.
+		release := Release_Fixture{}
+		header, head, status := family_committed_releasing(i32(fx.root), 7, nil, nil, nil, nil, durable, release_fixture, &release)
+		testing.expect(t, status.reason == .None && status.revision == 1 && header == fx.header && head.summary.revision == 1 && release.calls == 2)
+	}
+	release := Release_Fixture{fail = 3}
+	_, _, rejected := family_committed_releasing(i32(fx.root), 7, committed_reject_check, nil, nil, nil, false, release_fixture, &release)
+	testing.expect(t, rejected.reason == .Ownership_Lost && release.calls == 2)
+
+	// A singleton run still asks the caller to fall back.
+	json := SINGLE_JSON
+	plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+	if !testing.expect(t, code == .None) {return}
+	defer fc.plan_release(&plan)
+	h := rs.Header{identity = {run_id = 8, definition = {0 = 1}, policy = {0 = 2}}, limit = 1, deadline_ms = 10}
+	ws := new(rs.Workspace)
+	defer free(ws)
+	made, _ := create(&fx.owner, fx.token, h, {plan = plan, identity = h.identity}, ws)
+	if !testing.expect(t, made.status.reason == .None) {return}
+	release = {fail = 3}
+	_, _, single := family_committed_releasing(i32(fx.root), 8, nil, nil, nil, nil, false, release_fixture, &release)
+	testing.expect(t, single.reason == .Unsupported && release.calls == 2)
+}
+
+@(test)
+family_resolution_holds_its_verdict_until_both_close :: proc(t: ^testing.T) {
+	fx := fam_open(t, CHILD_SINK, 6)
+	if fx == nil {return}
+	defer fam_cleanup(fx)
+	if !fam_create(t, fx) {return}
+	identity := fx.header.family.root.identity
+	first := fx.stamp
+	reason, status := fam_step(fx, 1, {op = .Parent, event = {op = .Reserve}})
+	if !testing.expect(t, reason == .None && status == .Prepared) {return}
+	second := fx.stamp
+	other := Digest{0 = 1}
+
+	Query :: struct {previous_revision: u64, previous: Digest, proposed_revision: u64, proposed: Digest, want: Resolution}
+	queries := [?]Query{
+		{1, first.digest, 2, second.digest, .Selected},
+		{1, other, 2, second.digest, .Conflict},
+		{1, first.digest, 2, other, .Conflict},
+		{2, second.digest, 3, other, .Not_Selected},
+	}
+	for fail in u8(1)..=3 {
+		for proposed in ([2]Digest{first.digest, other}) {
+			release := Release_Fixture{fail = fail}
+			outcome, resolved := resolve_family_initial_through(&fx.owner, fx.token, identity, proposed, nil, nil, release_fixture, &release)
+			testing.expect_value(t, outcome, Resolution.Unresolved)
+			fam_released(t, resolved, release, "initial")
+		}
+		for q in queries {
+			release := Release_Fixture{fail = fail}
+			outcome, resolved := resolve_family_through(&fx.owner, fx.token, identity, q.previous_revision, q.previous, q.proposed_revision, q.proposed, nil, nil, release_fixture, &release)
+			testing.expect_value(t, outcome, Resolution.Unresolved)
+			fam_released(t, resolved, release, "append")
+		}
+	}
+	testing.expect(t, !fx.owner.poisoned)
+
+	selected, initial := resolve_family_initial(&fx.owner, fx.token, identity, first.digest)
+	testing.expect(t, selected == .Selected && initial.reason == .None && initial.revision == 2)
+	for q in queries {
+		outcome, resolved := resolve_family(&fx.owner, fx.token, identity, q.previous_revision, q.previous, q.proposed_revision, q.proposed)
+		testing.expectf(t, outcome == q.want && resolved.reason == .None && resolved.revision == 2, "%v: %v %v", q.want, outcome, resolved.reason)
+	}
+
+	// Earlier refusals keep their reason: foreign pins and a missing journal.
+	outsider := identity
+	outsider.policy[0] ~= 1
+	release := Release_Fixture{fail = 3}
+	_, mismatched := resolve_family_initial_through(&fx.owner, fx.token, outsider, first.digest, nil, nil, release_fixture, &release)
+	testing.expect(t, mismatched.reason == .Identity_Mismatch && release.calls == 2)
+	if !testing.expect(t, posix.unlinkat(fx.root, "0000000000000007/journal", {}) == .OK) {return}
+	release = {fail = 3}
+	_, missing := resolve_family_initial_through(&fx.owner, fx.token, identity, first.digest, nil, nil, release_fixture, &release)
+	testing.expect(t, missing.reason == .Incomplete && release.calls == 1 && release.kinds[0])
+}

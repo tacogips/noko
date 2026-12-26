@@ -52,10 +52,7 @@ inspect_selected :: proc(owner: ^Owner, token: u64, identity: rs.Identity, check
 // revokes the owner's cursor, after the descriptors are closed.
 @(private = "file")
 inspect_released :: proc(owner: ^Owner, read: Status, image, dir: i32, release: Release, release_ctx: rawptr) -> Status {
- status := read
- released := image < 0 || release(image, release_ctx)
- if !release(dir, release_ctx) {released = false}
- if status.reason == .None && !released {status.reason = .IO; status.revision = 0}
+ status := settle_read(read, image, dir, release, release_ctx)
  if status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
  return status
 }
@@ -98,7 +95,9 @@ Barrier :: proc "contextless" (file, directory: i32) -> Reason
 // those bytes, so both passes here recompute the chain without decoding the
 // prefix again.
 // Both are bound to the successor digest and to the predecessor's as checkpoint.
-// Only the final record is decoded, from the first pass, for the terminal facts.
+// With the facts that append left for this cursor, and no cancel callback, no
+// record is decoded. Otherwise only the final record is, from the first pass,
+// for the terminal facts.
 // Every other query, and every cold one, is inspect.
 inspect_successor :: proc(owner: ^Owner, token: u64, predecessor, successor: Stamp, head: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (summary: Summary, status: Status) {
  return inspect_successor_through(owner, token, predecessor, successor, head, sync_selected, cancel, cancel_ctx)
@@ -112,10 +111,18 @@ inspect_successor_through :: proc(owner: ^Owner, token: u64, predecessor, succes
   status.reason = .Stale
   return
  }
+ // The terminal facts of the append that installed this very cursor. It keeps
+ // them only for a nonterminal window image, after decoding its new record.
+ known := false
+ if tail := owner.verified; cancel == nil && tail.live && tail.stamp == successor && tail.head == head && tail.header == head.header {
+  s := tail.summary
+  known = s.identity == successor.identity && s.revision == successor.revision && s.digest == successor.digest &&
+          s.mode == .Window && s.contract == .V1 && s.terminal == (rs.Terminal{})
+ }
  dir, opened := open_run_directory(owner, token, successor.identity.run_id)
  if opened.reason != .None {return {}, opened}
  image: i32 = -1
- result, read := successor_opened(owner, token, predecessor, successor, head, barrier, cancel, cancel_ctx, dir, &image)
+ result, read := successor_opened(owner, token, predecessor, successor, head, known, barrier, cancel, cancel_ctx, dir, &image)
  status = inspect_released(owner, read, image, dir, release, release_ctx)
  if status.reason != .None {return}
  summary = result
@@ -124,7 +131,7 @@ inspect_successor_through :: proc(owner: ^Owner, token: u64, predecessor, succes
 
 // The successor inspection below the opened run directory, like inspect_opened.
 @(private = "file")
-successor_opened :: proc(owner: ^Owner, token: u64, predecessor, successor: Stamp, head: ^rs.Workspace, barrier: Barrier, cancel: Cancel_Check, cancel_ctx: rawptr, dir: i32, image: ^i32) -> (summary: Summary, status: Status) {
+successor_opened :: proc(owner: ^Owner, token: u64, predecessor, successor: Stamp, head: ^rs.Workspace, known: bool, barrier: Barrier, cancel: Cancel_Check, cancel_ctx: rawptr, dir: i32, image: ^i32) -> (summary: Summary, status: Status) {
  status.phase = .Read
  fd, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
  if reason != .None {status.reason = reason; return}
@@ -136,9 +143,13 @@ successor_opened :: proc(owner: ^Owner, token: u64, predecessor, successor: Stam
  expected := Summary{identity = successor.identity, revision = successor.revision, digest = successor.digest, mode = .Window, contract = .V1}
  tail: [FRAME_BYTES]u8
  if r := recheck_stream(fd, before.size, predecessor.revision, predecessor.digest, head.header, expected, native_transfer, cancel, cancel_ctx, last = &tail); r != .None {status.reason = r; return}
- record, decoded := read_record_body(tail[14:1056], expected.contract)
- if !decoded || record.identity != head.header.identity || record.expected != successor.revision-1 || record.revision != successor.revision {status.reason = .Corrupt; return}
- expected.terminal = record.terminal
+ // A known successor is nonterminal, and the recheck above matched its digest,
+ // which commits to every byte of the record the append decoded.
+ if !known {
+  record, decoded := read_record_body(tail[14:1056], expected.contract)
+  if !decoded || record.identity != head.header.identity || record.expected != successor.revision-1 || record.revision != successor.revision {status.reason = .Corrupt; return}
+  expected.terminal = record.terminal
+ }
  if r := barrier(fd, dir); r != .None {status.reason = r; return}
  if !private_named_binding(dir, fd, "journal", .Image, owner.root_device, owner.root_uid) {status.reason = .Ownership_Lost; return}
  after, found := fd_metadata(fd)

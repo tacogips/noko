@@ -777,6 +777,7 @@ target_gone_while_pressed :: proc(t: ^testing.T) {
 
 @(test)
 keys :: proc(t: ^testing.T) {
+	list_reveal_reports_movement(t)
 	r: Rig
 	if !rig_open(t, &r, 2) {return}
 	defer rig_close(&r)
@@ -1287,4 +1288,18 @@ outcome_draws_only_for_refusal :: proc(t: ^testing.T) {
 	if !testing.expect(t, posted) || !finish_next(t, r.hub) {return}
 	_ = shell_turn({phase = .Live}, r.sh)
 	testing.expect(t, r.sh.dirty)
+}
+
+// Revealing a row says whether the view moved. 10 rows of 30 in a list 100
+// high: the last row ends at 300, so the view starts at 200 for it.
+@(private = "file")
+list_reveal_reports_movement :: proc(t: ^testing.T) {
+	l: List
+	area := ui.Rect{0, 0, 200, 100}
+	testing.expect(t, !list_reveal(&l, area, 10, 30, 0))
+	testing.expect(t, list_reveal(&l, area, 10, 30, 9))
+	testing.expect_value(t, l.offset, i64(200 * 64))
+	testing.expect(t, !list_reveal(&l, area, 10, 30, 9))
+	testing.expect(t, list_reveal(&l, area, 10, 30, 0))
+	testing.expect_value(t, l.offset, i64(0))
 }

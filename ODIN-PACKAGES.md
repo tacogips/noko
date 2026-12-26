@@ -118,6 +118,11 @@ transport, with no credential. `pkgregistry` holds the address grammar,
 download as an injected service, so it links no TLS
 (`docs/migration/noko-package-github.md`, `mise run verify:package-github`).
 
+`odin/renameexcl` is the one descriptor-relative rename that never replaces its
+destination. `pkgstore/local` and `pluginexec/local` use it and keep their own
+recovery rules; it imports nothing from the repository. Other hosts still carry
+their own binding. It is a Gekko gap.
+
 ## Agent guides
 
 `odin/guides` holds the texts of `noko help`, one guide per top-level command of

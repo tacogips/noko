@@ -728,6 +728,13 @@ SUITES = {
         only_genuine_absence_starts_an_empty_watermark
         a_failed_serial_preflight_fetches_and_publishes_nothing
         the_in_memory_fixture_never_reaches_transport
+        a_failed_lookup_of_the_locked_root_is_not_an_empty_store
+        holder_interference_stays_in_the_fixture debris_removal_waits_for_every_prepared_path
+        an_incomplete_source_tree_is_never_installed a_serial_that_cannot_be_staged_installs_nothing
+        a_substituted_serial_stage_is_never_published
+        a_serial_lost_after_publication_keeps_the_plugin
+        a_serial_capture_never_replaces_its_destination
+        a_lost_release_name_stops_the_discovery
         resolve_reads_two_stores_and_creates_nothing resolve_refuses_every_drift
         resolve_refuses_what_a_step_cannot_confine resolve_releases_all_when_memory_fails
     """,

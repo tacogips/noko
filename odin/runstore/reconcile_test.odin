@@ -659,3 +659,34 @@ v2_reconcile_closes_reserved_sibling_unlaunched :: proc(t: ^testing.T) {
 	testing.expect_value(t, v2_reopen(t, &r, r.binding), Reason.None)
 	testing.expect(t, r.head.terminal.cause == .Failed && r.head.revision == next.revision)
 }
+
+// The dispatch evidence counts only when its read closed. Nothing is decided on
+// it otherwise, and a clean retry commits once.
+@(test)
+v2_reconcile_refuses_evidence_whose_read_did_not_close :: proc(t: ^testing.T) {
+	r: V2_Rig
+	defer v2_finish(&r)
+	if !v2_start(t, &r, V2_SINGLE, .V2) {return}
+	dispatch_digest, ok := v2_pause(t, &r)
+	if !ok {return}
+	req, _, requested := v2_request(t, &r, 3, dispatch_digest)
+	if !requested {return}
+	head_revision, head_digest := r.stamp.revision, r.stamp.digest
+
+	for fail in u8(1)..=3 {
+		release := Release_Fixture{fail = fail}
+		r.scratch.revision = 99
+		result, next := reconcile_internal(&r.owner, r.token, r.stamp, r.head, r.binding, {now_ms = 9}, req, r.scratch, nil, nil, nil, release_fixture, &release)
+		testing.expectf(t, result.status.reason == .IO && next == (Stamp{}) && !result.reconciled, "%d: %v", fail, result.status.reason)
+		testing.expectf(t, release.calls == 2 && !release.kinds[0] && release.kinds[1], "%d: %d releases", fail, release.calls)
+		testing.expect(t, r.scratch.revision == 0 && !r.owner.poisoned && r.owner.paused_uncertain)
+		testing.expect(t, cursor_valid(&r.owner, r.token, i32(posix.getpid()), r.stamp, r.head))
+		summary := v2_revision(t, &r)
+		testing.expect(t, summary.revision == head_revision && summary.digest == head_digest)
+	}
+
+	result, next := reconcile(&r.owner, r.token, r.stamp, r.head, r.binding, {now_ms = 9}, req, r.scratch)
+	testing.expect(t, result.status.reason == .None && result.reconciled && next.revision == head_revision + 1)
+	r.head, r.scratch, r.stamp = r.scratch, r.head, next
+	testing.expect_value(t, v2_revision(t, &r).revision, head_revision + 1)
+}

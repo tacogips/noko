@@ -147,10 +147,11 @@ MUTANT :: #config(GITHUB_MUTANT, "")
 ARCHIVE_LIMIT :: u64(1) << 30
 
 Status :: enum u8 { Failed, Ok, Not_Found, Limited, Http, Refused, Network, Timeout, Tls, Too_Large, File, Cancelled, Memory, Unsupported }
-Result :: struct { status: Status, http_status: int, wait: i64 } // wait: seconds, -1 when unknown
+// wait: seconds, -1 when unknown. published: a File result whose file is at path.
+Result :: struct { status: Status, http_status: int, wait: i64, published: bool }
 
 // Fills c in place; do not move it. allocator must be thread safe. test is nil in every command.
-open    :: proc(c: ^transport.Client, test: ^transport.Test_Setup = nil, allocator := context.allocator) -> bool
+open_public :: proc(c: ^transport.Client, allocator := context.allocator) -> bool
 // Writes one snapshot to the new file path. revision "" follows the branch.
 fetch   :: proc(c: ^transport.Client, s: reg.Github_Source, revision, path: string, cancel: ^transport.Cancel = nil) -> Result
 message :: proc(r: Result, allocator := context.allocator) -> string
@@ -180,7 +181,8 @@ message :: proc(r: Result, allocator := context.allocator) -> string
 | timeout | `the GitHub download took too long` |
 | certificate or TLS | `the connection to GitHub is not trusted` |
 | more than 1 GiB | `the GitHub repository is too large` |
-| part file | `cannot write the GitHub download` |
+| part file, nothing published | `cannot write the GitHub download` |
+| file renamed into place, folder not synced (`published`) | `the GitHub download was saved but its folder was not synced; it may be lost in a crash`. The file stays; nothing retries or removes it by name |
 | cancelled / memory / unsupported / anything else | `the GitHub download was cancelled` / `out of memory` / `GitHub packages need macOS` / `the GitHub download failed` |
 | archive not readable, no commit, bad CRC | `invalid GitHub archive` |
 | folder absent, link, special file, unsafe name | `unsafe or missing package directory` |
@@ -314,7 +316,7 @@ Read `shared/odin-safety/SKILL.md` first. Change nothing in `flowplan`, `flowrun
 5. **`odin/connectors/registry/family_github.odin`.** Id `github`, title `GitHub`, the two hosts, no credential, one operation `{"archive", .Read, "public_repository"}`.
 
 6. **`odin/connectors/github/github.odin`.**
-   - `open`: `registry.find("github")`; absent is false. `transport.client_open(c, {hosts = family.hosts, test = test}, allocator) == .None`.
+   - `open_public`: `registry.find("github")`; absent is false. `transport.client_open(c, {hosts = family.hosts}, allocator) == .None`. There is no other opener and no test parameter.
    - `archive_url(s, revision, tag: bool, allocator)`, private. The parts need no escaping because the grammar allows only unreserved bytes.
    - `fetch`: refuse a non-empty revision that is not `valid_revision`, and a source that does not survive `parse_github(github_reference(s))`, with `Failed`. Call `transport.download` with GET, the headers `User-Agent: noko-package/1` and `Accept: */*`, the cancel, and limits `body = ARCHIVE_LIMIT`, `connect 10 s`, `head 60 s`, `idle 30 s`, `total 15 min`, `redirects 3`, `attempts 3`. A 404 for `refs/heads` with a branch and no revision is followed by one request for `refs/tags`, except under `heads_only`. A 404 leaves no file, so the same path is free.
    - Map `Failure.code` in one exhaustive `switch` without a default. `Rate_Limited` carries `retry_after`; status 429 has `wait = -1`.
@@ -347,7 +349,7 @@ Read `shared/odin-safety/SKILL.md` first. Change nothing in `flowplan`, `flowrun
 
 12. **`odin/cmd/noko/package_store_darwin.odin`.** `Package_Store_Host` gets `client: transport.Client` and `connected: bool`. `package_github_service` opens on first use with `runtime.heap_allocator()`, calls `fetch`, and returns `""` or `message`. State the owner in a `// lifetime:` comment. `package_store_main` closes the client with `defer` when connected. The `Services` and host literals become named. Add the address form to `install`, `checkout` and `update` in `PACKAGE_STORE_USAGE`. In `package_store_darwin_test.odin` extend the three existing tests with an address as the operand of `install`, `checkout` and `update`; add no test, so the count of 3 stays.
 
-13. **`tests/package_github/driver/main.odin`.** Copy the setup of `tests/web_fetch/driver/main.odin`. Usage: `driver CONFIG VERB [TARGET] [flags]`, flags `--overwrite --dry-run --json --no-dependencies --locked --source S`. The config has `cwd`, `home`, `db`, `grants`, `roots`. It calls `pkglocal.run` with `validate` and `verify_scope` through `pkgcli.run`, as the command does, and `github` through `connector_github` opened with the `Test_Setup`. The injected resolver returns no address. It writes both streams, each dial to stderr as `dialed …`, and exits with the code; its own errors exit 70.
+13. **`tests/package_github/driver/main.odin`.** Copy the setup of `tests/web_fetch/driver/main.odin`. Usage: `driver CONFIG VERB [TARGET] [flags]`, flags `--overwrite --dry-run --json --no-dependencies --locked --source S`. The config has `cwd`, `home`, `db`, `grants`, `roots`. It calls `pkglocal.run` with `validate` and `verify_scope` through `pkgcli.run`, as the command does, and `github` through `connector_github.fetch` over a client that the driver opens itself with `transport.client_open` and its `Test_Setup`. The injected resolver returns no address. It writes both streams, each dial to stderr as `dialed …`, and exits with the code; its own errors exit 70.
 
 14. **`tests/package_github/check.py`, `mutants.py`.** Structure of `tests/web_fetch`. Use `Pki.generate(home, domain=…)`, and `Server(..., script=function)` keyed on the request path. Create repositories with `git` from `PATH`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `HOME` in the case folder, fixed author and dates. Hand-made archives for `damaged` come from `zipfile` with the comment set; damage bytes afterwards. In `links` compute the digest with the link target as content and the executable flag 1, so that the mutant really installs it. `shipped` is excluded from the mutant runs. Compile modes come from `scripts/check_modes.py`.
 

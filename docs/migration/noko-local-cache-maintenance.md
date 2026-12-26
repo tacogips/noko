@@ -47,10 +47,12 @@ and a recognized seed or exact historical layout. Check columns, keys,
 indexes, policy singleton and values. Refuse unexpected objects, ambiguous
 NFC pairs, forged lookalikes, foreign and future files without changing bytes,
 mode or sidecars. Recheck identity and generation under transaction lock.
-Eviction orders names as bytes. Require UTF-8 storage, no declared collation
-other than binary on `cache_entries`, an ascending binary primary key on
+Eviction orders names as bytes. Require UTF-8 storage, a binary effective
+collation on every `cache_entries` column as SQLite's column metadata reports
+it (any spelling of `COLLATE BINARY` is accepted), an ascending binary primary key on
 (scope, key) and, when `cache_lru` exists, a full ascending binary index on
-(access_seq, scope, key). Refuse other layouts as foreign before and under the
+(access_seq, scope, key). No layout has a generated or hidden `cache_entries` column,
+so each one is refused. Refuse other layouts as foreign before and under the
 writer lock. A missing index is created in that form.
 Upgrade only recognized layouts to version 2 with missing protection default
 zero. Preserve `cache_policy` sequence and `cache_entries` keyed by scope and key,

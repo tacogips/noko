@@ -759,3 +759,104 @@ combined_preview_matches_apply :: proc(t: ^testing.T) {
 		testing.expect_value(t, count(g, "SELECT count(*) FROM session_message_retention_tombstones"), i64(0))
 	}
 }
+
+@(private = "file")
+add_invocation :: proc(f: Fixture, key, parent, child: string) {
+	execute(f, "INSERT INTO workflow_nested_invocations VALUES (?1,?2,?3,'{}')", {key, parent, child})
+}
+
+// An invocation inside a family counts once against the bound in the planning
+// read and in the recheck, and every change between them refuses the family.
+@(test)
+internal_invocations_count_once_against_the_bound :: proc(t: ^testing.T) {
+	when !FAULTS {
+		testing.fail_now(t, "build the deletion tests with GCDELETE_FAULTS")
+	} else {
+		test_link_cap = 2
+		defer test_link_cap = 0
+		// Two parallel rows, then one beside a self-link: exactly at the bound.
+		for second in ([2][2]string{{"old", "old-c"}, {"old-c", "old-c"}}) {
+			f := fixture()
+			add_old_family(f)
+			add_invocation(f, "k1", "old", "old-c")
+			add_invocation(f, "k2", second[0], second[1])
+			out := apply(request(f))
+			testing.expect_value(t, out.state, gs.Store_State.Done)
+			testing.expect_value(t, out.results.removed_count, u64(1))
+			testing.expect_value(t, out.results.changed, u64(0))
+			testing.expect_value(t, stored(f, "old") + stored(f, "old-c"), i64(0))
+			testing.expect_value(t, count(f, "SELECT count(*) FROM workflow_nested_invocations"), i64(0))
+		}
+		{
+			f := fixture()
+			add_old_family(f)
+			for key in ([3]string{"k1", "k2", "k3"}) {add_invocation(f, key, "old", "old-c")}
+			before := dump(f)
+			out := apply(request(f))
+			testing.expect_value(t, out.state, gs.Store_State.Unsupported)
+			testing.expect_value(t, dump(f), before)
+		}
+
+		test_link_cap = 0
+		changes := [?]proc(f: Fixture) {
+			proc(f: Fixture) {add_invocation(f, "in", "outsider", "old-c")},
+			proc(f: Fixture) {add_invocation(f, "out", "old-c", "outsider")},
+			proc(f: Fixture) {add_session(f, "old-d", "old", "old", "completed", OLD_TIME)},
+		}
+		fault_hook = inject
+		defer fault_hook = nil
+		for act, i in changes {
+			f := fixture()
+			add_old_family(f)
+			add_invocation(f, "k1", "old", "old-c")
+			armed = {point = .Before_Begin, fixture = f, act = act}
+			out := apply(request(f))
+			testing.expectf(t, armed.ran == 1 && armed.act == nil, "change %d did not run", i)
+			testing.expectf(t, out.results.changed == 1 && out.results.removed_count == 0, "change %d: %v", i, out.results)
+			testing.expectf(t, stored(f, "old") == 1 && stored(f, "old-c") == 1, "change %d: rows are gone", i)
+		}
+		fault_hook = nil
+		recheck_visits_each_row_once(t)
+	}
+}
+
+// Star and chain families of growing size beside the same unrelated rows: the
+// recheck steps through each table once, not once per member.
+@(private = "file")
+recheck_visits_each_row_once :: proc(t: ^testing.T) {
+	when FAULTS {
+		UNRELATED :: 40
+		for chain in ([2]bool{false, true}) {
+			for size in ([2]int{4, 32}) {
+				f := fixture()
+				ids := make([]string, size, context.temp_allocator)
+				for i in 0 ..< size {
+					ids[i] = fmt.tprintf("m%03d", i)
+					parent := "" if i == 0 else ids[i - 1 if chain else 0]
+					add_session(f, ids[i], "m000", parent, "completed", OLD_TIME)
+					if i > 0 {add_invocation(f, fmt.tprintf("k%d", i), parent, ids[i])}
+				}
+				for i in 0 ..< UNRELATED {
+					id := fmt.tprintf("u%03d", i)
+					add_session(f, id, id, "", "completed", FRESH_TIME)
+					add_invocation(f, fmt.tprintf("x%d", i), id, id)
+				}
+				db: Db
+				db.allocator = context.temp_allocator
+				if !testing.expect(t, db_open(&db, f.database, OPEN_READWRITE)) {return}
+				defer db_close(&db)
+				schema, admitted := admit_schema(&db)
+				testing.expect(t, admitted)
+				sessions, state := read_family(&db, schema, ids, context.temp_allocator)
+				testing.expect_value(t, state, Read_State.Ok)
+				testing.expect_value(t, len(sessions), size)
+				links, link_state := read_links(&db, schema, ids, context.temp_allocator)
+				testing.expect_value(t, link_state, Read_State.Ok)
+				testing.expect_value(t, len(links), size - 1)
+				rows, invocations := size + UNRELATED, size - 1 + UNRELATED
+				testing.expectf(t, recheck_family_steps > rows / 2 && recheck_family_steps <= rows, "%d members: %d snapshot steps of %d rows", size, recheck_family_steps, rows)
+				testing.expectf(t, recheck_link_steps > invocations / 2 && recheck_link_steps <= invocations, "%d members: %d link steps of %d rows", size, recheck_link_steps, invocations)
+			}
+		}
+	}
+}

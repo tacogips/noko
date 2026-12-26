@@ -5,10 +5,13 @@ package webcli
 // The writer over real private directories and the real instance store, with
 // its descriptor boundaries replaced by recording doubles.
 
+import "core:fmt"
 import "core:mem"
+import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
+import ins "../instances"
 import store "../runstore"
 import wa "../webactions"
 
@@ -591,4 +594,94 @@ definition_read_publishes_nothing_after_a_failed_close :: proc(t: ^testing.T) {
 	testing.expect_value(t, code, 200)
 	writer_close(w)
 	testing.expect_value(t, len(track.allocation_map), 0)
+}
+
+// Moves the store aside and puts a byte-identical private copy at its path.
+@(private = "file")
+substitute_store :: proc(root: string) -> (kept: string, ok: bool) {
+	kept = fmt.tprintf("%s.kept", root)
+	if os.rename(root, kept) != nil || os.make_directory(root) != nil {return}
+	if os.change_mode(root, os.Permissions{.Read_User, .Write_User, .Execute_User}) != nil {return}
+	files, err := os.read_all_directory_by_path(kept, context.temp_allocator)
+	if err != nil || len(files) == 0 {return}
+	for file in files {
+		if file.type != .Regular {return}
+		data, read_err := os.read_entire_file(fmt.tprintf("%s/%s", kept, file.name), context.temp_allocator)
+		if read_err != nil {return}
+		copied := fmt.tprintf("%s/%s", root, file.name)
+		if os.write_entire_file(copied, data, os.Permissions{.Read_User, .Write_User}) != nil {return}
+	}
+	return kept, true
+}
+
+@(private = "file")
+restore_store :: proc(root, kept: string, round: int) -> bool {
+	return os.rename(root, fmt.tprintf("%s.copy%d", root, round)) == nil && os.rename(kept, root) == nil
+}
+
+@(test)
+a_substituted_store_is_refused_before_any_projection :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	p, made := places(t)
+	if !made {return}
+	w := opened_writer(t, p, context.allocator)
+	if w == nil {return}
+	defer writer_close(w)
+	kept, swapped := substitute_store(p.root)
+	if !testing.expect(t, swapped) {return}
+
+	// The copy holds the same bytes, yet nothing of it is visited.
+	pin, why := project_row(w, "alpha")
+	testing.expect_value(t, why, ins.Error.Unsafe)
+	testing.expect_value(t, pin, Pin{})
+
+	// A repeated create and a changed reload.
+	code, body := call(w, {op = .Create, workflow = name("report")})
+	testing.expect_value(t, code, 500)
+	testing.expect_value(t, body, `{"error":"storage"}`)
+	changed, _ := strings.replace(PLAN, "synthetic", "changed", 1, context.temp_allocator)
+	testing.expect(t, os.write_entire_file(p.definition, changed) == nil)
+	live := raw_data(w.entries[0].live.source)
+	code, body = call(w, {op = .Reload, generation = 1})
+	testing.expect_value(t, code, 500)
+	testing.expect_value(t, body, `{"error":"storage"}`)
+	testing.expect(t, raw_data(w.entries[0].live.source) == live)
+	testing.expect_value(t, w.entries[0].target.generation, u64(1))
+
+	// A launch: no session, no run directory, no new generation.
+	code, _ = call(w, {op = .Action, action = .Start, generation = 1})
+	testing.expect_value(t, code, 200)
+	code, body = call(w, {op = .Run, generation = 2})
+	testing.expect_value(t, code, 500)
+	testing.expect_value(t, body, `{"error":"storage"}`)
+	testing.expect(t, w.entries[0].session == nil && w.entries[0].target.phase == .Open)
+	testing.expect_value(t, w.entries[0].target.generation, u64(2))
+	testing.expect_value(t, run_count(p.runs), 0)
+
+	// The original store works again.
+	if !testing.expect(t, restore_store(p.root, kept, 0)) {return}
+	code, _ = call(w, {op = .Create, workflow = name("report")})
+	testing.expect_value(t, code, 200)
+	code, _ = call(w, {op = .Reload, generation = 2})
+	testing.expect_value(t, code, 200)
+	code, _ = call(w, {op = .Run, generation = 3})
+	testing.expect_value(t, code, 202)
+	drain(w)
+
+	// A second host that meets the existing instance: the create itself and then
+	// the read of its row stay with the directory selected at its start.
+	other := writer_open({root = p.root, profile = "local", scope = .User, definition = p.definition, runs = p.runs}, context.allocator)
+	if !testing.expect(t, other != nil) {return}
+	defer writer_close(other)
+	kept, swapped = substitute_store(p.root)
+	if !testing.expect(t, swapped) {return}
+	code, body = call(other, {op = .Create, workflow = name("report")})
+	testing.expect_value(t, code, 500)
+	testing.expect_value(t, body, `{"error":"storage"}`)
+	testing.expect_value(t, other.used, 0)
+	if !testing.expect(t, restore_store(p.root, kept, 1)) {return}
+	// The definition is the changed one, the stored row is the admitted one.
+	testing.expect(t, os.write_entire_file(p.definition, PLAN) == nil)
+	code, _ = call(other, {op = .Create, workflow = name("report")})
+	testing.expect_value(t, code, 200)
 }

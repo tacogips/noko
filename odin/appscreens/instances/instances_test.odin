@@ -57,6 +57,10 @@ Fake :: struct {
 	swap_root_at_list: int, // that list call finds another folder; 0 none
 	swap_root_at_runs: bool, // once: the folder moves before the history is read
 	swap_root_after_runs: bool, // once: the folder moves after the history was read
+	show_revision:    u64, // Show answers this revision instead of the listed one; 0 none
+	show_workflow:    string, // and this workflow; "" none
+	show_profile:     string, // and this profile; "" none
+	runs_calls:       int,
 	removed:          int, // instances really removed
 	stops_done:       int, // stops that reached the folder they were pinned to
 }
@@ -159,6 +163,9 @@ fake_show :: proc(user: rawptr, home: string, who: Who, a: mem.Allocator) -> (re
 			return
 		}
 		items[0] = instance_of(item)
+		if f.show_revision != 0 {items[0].revision = f.show_revision}
+		if f.show_workflow != "" {items[0].binding.workflow = text_of(f.show_workflow)}
+		if f.show_profile != "" {items[0].profile = text_of(f.show_profile)}
 		env_add(&items[0].env, "A", "secret-one")
 		env_add(&items[0].env, "B", "secret-two")
 		keys[0].defaults.count = 1
@@ -173,6 +180,7 @@ fake_show :: proc(user: rawptr, home: string, who: Who, a: mem.Allocator) -> (re
 @(private = "file")
 fake_runs :: proc(user: rawptr, home: string, who: Who, detail: ^Detail, a: mem.Allocator) -> instances.Error {
 	f := (^Fake)(user)
+	f.runs_calls += 1
 	if f.swap_at_runs {
 		f.swap_at_runs = false
 		f.image.inode += 1
@@ -463,6 +471,36 @@ read_across_images_is_refused :: proc(t: ^testing.T) {
 		if !recovered_again {return}
 		testing.expect_value(t, moved.stamp, stamp + 1)
 		testing.expect(t, r.root == f.root)
+	}
+
+	// Equal stamps do not make Show of the row's revision: a contradiction with
+	// the listed row publishes nothing and reads no history.
+	if !testing.expect(t, add_run(&f, Run{session = 3, revision = 1, phase = .Running})) {return}
+	f.image.size += 1
+	if _, running := must_publish(t, r, 3); !running {return}
+	testing.expect(t, r.stop != 0)
+	for field in 0 ..< 3 {
+		f.show_revision = 9 if field == 0 else 0
+		f.show_workflow = "weekly" if field == 1 else ""
+		f.show_profile = "work" if field == 2 else ""
+		root, stamp, stop, stops, image_before := r.root, r.stamp, r.stop, r.stops, r.image
+		runs := f.runs_calls
+		refused = read(r, full = true)
+		testing.expect_value(t, refused.status, appmodel.Read_Status.Failed)
+		testing.expect_value(t, appmodel.problem_text(&refused.problem), CHANGED)
+		testing.expect(t, refused.data == nil)
+		testing.expect_value(t, f.runs_calls, runs)
+		testing.expect_value(t, r.stamp, stamp)
+		testing.expect_value(t, r.stop, stop)
+		testing.expect_value(t, r.stops, stops)
+		testing.expect(t, r.root == root && r.image == image_before && len(r.rows) == 3 && !r.valid)
+		// The next read, with Show in agreement, reads again and finds what was kept.
+		f.show_revision, f.show_workflow, f.show_profile = 0, "", ""
+		lists := f.list_calls
+		testing.expect_value(t, read(r).status, appmodel.Read_Status.Unchanged)
+		testing.expect_value(t, f.list_calls, lists + 2)
+		testing.expect(t, r.valid && r.detail_done)
+		testing.expect_value(t, r.stop, stop)
 	}
 
 	// An idle read looks at the image once and reads nothing.
@@ -2059,6 +2097,7 @@ drawn_cost :: proc(t: ^testing.T, count: int) -> (rows, commands, labels: int) {
 // The list is 840 - 64 - 176 - 56 = 544 points high: 544 / 44 = 12.4, so 13 rows.
 @(test)
 visible_rows_only :: proc(t: ^testing.T) {
+	arrow_at_an_end_redraws(t)
 	rows, commands, labels := drawn_cost(t, 4096)
 	few_rows, few_commands, few_labels := drawn_cost(t, 100)
 	testing.expect_value(t, rows, 13)
@@ -2510,5 +2549,41 @@ refused_release_case :: proc(user: rawptr, home: string) {
 		testing.expect_value(t, again.status, appmodel.Read_Status.Unchanged)
 		testing.expect_value(t, releases.count, 3)
 		testing.expect_value(t, len(r.rows), 1)
+	}
+}
+
+// An arrow at an end of the list brings its row back into view without moving
+// the selection, so it has to redraw. 100 rows of 44 in a list 544 high: the
+// offset of the last row is 4400 - 544 = 3856.
+@(private = "file")
+arrow_at_an_end_redraws :: proc(t: ^testing.T) {
+	f := fake_make()
+	defer fake_done(&f)
+	for i in 0 ..< 100 {
+		if !testing.expect(t, add(&f, fmt.tprintf("i%04d", i))) {return}
+	}
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	if !rows_fed(t, &r, 100) {return}
+	draw(t, &r)
+	s := state_of(&r)
+	for last in ([2]bool{false, true}) {
+		code: u16 = window.KEY_DOWN if last else window.KEY_UP
+		near := i64(3856 * 64) if last else 0
+		far := i64(0) if last else i64(3856 * 64)
+		for _ in 0 ..< 100 {appshell.shell_key(r.sh, {kind = .Down, key_code = code})}
+		appshell.shell_scroll(r.sh, {x = 600, y = 500, dy = 100000 if last else -100000, precise = true})
+		draw(t, &r)
+		testing.expect(t, !r.sh.dirty)
+		testing.expect_value(t, s.list.offset, far)
+		index := s.index
+		appshell.shell_key(r.sh, {kind = .Down, key_code = code})
+		testing.expect(t, r.sh.dirty)
+		testing.expect_value(t, s.index, index)
+		testing.expect_value(t, s.list.offset, near)
+		draw(t, &r)
+		appshell.shell_key(r.sh, {kind = .Down, key_code = code})
+		testing.expect(t, !r.sh.dirty)
 	}
 }
