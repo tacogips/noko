@@ -237,7 +237,14 @@ or warnings. This proves arithmetic only.
 
 `odin/webactions` decides, `odin/webhost/writes_darwin.odin` transports and
 `odin/webcli/{writes,session,paths}_darwin.odin` execute.
-`verify:web-instance-actions` runs `tests/web_actions/check.py`.
+`verify:web-instance-actions` runs `tests/web_actions/check.py`. Besides the
+acceptance above it proves the four theorems and five decisions on a checked
+copy of the proof, refuses replay inputs outside the model, and runs
+`tests/web_actions/oracle` with injected read, close, replay and allocation
+faults over one finished run of the HTTP journey. The oracle's running form is
+forced by a fault, not produced by an unfinished journal, and so is its refused
+result read. Failure messages give statuses, byte counts and the private log
+paths, never reply or report bytes.
 
 * The live plan is held as owned source bytes and digests. Each session
   compiles its own copy before its thread starts, so no compiled plan is kept

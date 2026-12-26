@@ -5,9 +5,9 @@ Run through `.raven/raven builds run` so RAVEN_RUN_DIR names private scratch.
 Stages: package boundaries, private probe, Lean proof, counted native tests,
 public consumer, Quint witnesses, seeded traces and invariant, (in debug, and in
 speed with ODIN_CHECK_RELEASE=1)
-production replay with corrupted expectations and targeted mutants, and real
-loopback acceptance with durable read-back. Every stage is a foreground command
-with a complete log. A log is read back only for a stage whose report is judged,
+production replay with corrupted expectations and targeted mutants, real
+loopback acceptance with durable read-back, and the fault controls of the
+independent oracle. Every stage is a foreground command with a complete log. A log is read back only for a stage whose report is judged,
 and the named witness traces are checked against the scenarios written here.
 """
 import copy
@@ -36,6 +36,22 @@ SAMPLES = 20
 # The cases tests/web_actions/http.py reports for each binary, in its order.
 HTTP_CASES = ["startup", "disabled", "granted", "gates", "lifecycle", "shutdown", "reload", "faults"]
 MAX_VERSION = 2 ** 64 - 1
+PROBE = "tests/web_actions/probe_private/main.odin"
+# The line, name and package of each private access of the probe.
+PRIVATE = [(9, "take", "webactions"), (10, "read_string", "webactions"), (11, "accept", "webactions"),
+           (12, "select_write", "webhost"), (13, "dispatch_write", "webhost"), (14, "publication_live", "webhost")]
+# The statements the proof must establish, written here and not read from it.
+TOP_U64 = "18446744073709551615"
+THEOREMS = [
+    ("version_fits_iff", f"∀ (generation change : Nat), generation ≤ {TOP_U64} → "
+                         f"(WebActions.versionFits generation change = true ↔ generation + change ≤ {TOP_U64})"),
+    ("accepted_change_increases", "∀ (generation : Nat), WebActions.versionFits generation 1 = true → "
+                                  "generation < WebActions.advance generation 1"),
+    ("unchanged_preserves", "∀ (generation : Nat), WebActions.advance generation 0 = generation"),
+    ("refused_preserves", "∀ (generation change : Nat), WebActions.versionFits generation change = false → "
+                          "WebActions.advance generation change = generation"),
+]
+AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 # The #guard rows the proof must hold: only the last addition leaves u64.
 VECTORS = [(0, 0, "true"), (0, 1, "true"), (MAX_VERSION - 1, 1, "true"), (MAX_VERSION, 0, "true"),
            (MAX_VERSION, 1, "false")]
@@ -572,6 +588,8 @@ def stage_controls():
     expect("expected failure", stage([1], fails=True), None, none, [], "ok   control: exit 1")
     expect("expected code", stage([1], code=1), None, none, [], "ok   control: exit 1")
     expect("other code", stage([0], code=1), None, SystemExit, ["tail"], "FAIL control: exit 0")
+    expect("refusal ended by a signal", stage([-6], code=1, report=True), None, SystemExit, ["tail"],
+           "FAIL control: exit -6")
     expect("overlong", stage([0], data=b"x" * (REPORT_MAX + 1), report=True), None, SystemExit,
            ["report", "tail"], f"FAIL control: exit 0 report longer than {REPORT_MAX} bytes")
     expect("close", stage([0], refuses=True, report=True), None, SystemExit, ["tail"],
@@ -694,6 +712,180 @@ def divergence_problems(text, field, state):
     return line_problems(text, f"MISMATCH {field} state {state}\n")
 
 
+def lean_code(text):
+    """The source without its comments: line comments and nested block comments."""
+    kept, depth, at = [], 0, 0
+    while at < len(text):
+        pair = text[at:at + 2]
+        if pair == "/-":
+            depth, at = depth + 1, at + 2
+        elif depth and pair == "-/":
+            depth, at = depth - 1, at + 2
+        elif not depth and pair == "--":
+            end = text.find("\n", at)
+            at = len(text) if end < 0 else end
+        else:
+            if not depth or text[at] == "\n":
+                kept.append(text[at])
+            at += 1
+    return "".join(kept)
+
+
+def active_guards(text):
+    """(line index, row) of each #guard row that Lean elaborates. #exit would end
+    the file before them. lean_code keeps every newline, so the index is that of
+    text too."""
+    code = lean_code(text)
+    if re.search(r"^\s*#exit\b", code, re.M):
+        return []
+    found = []
+    for at, line in enumerate(code.split("\n")):
+        match = re.fullmatch(r"#guard versionFits (\d+) (\d+) == (true|false)", line)
+        if match:
+            found.append((at, match.groups()))
+    return found
+
+
+def guard_rows(text):
+    return [row for _, row in active_guards(text)]
+
+
+def commented_guards(source):
+    """source with a block comment around the lines from its first active #guard
+    row to its last, and every other byte as it was."""
+    found, lines = active_guards(source), source.split("\n")
+    lines.insert(found[-1][0] + 1, "-/")
+    lines.insert(found[0][0], "/-")
+    return "\n".join(lines)
+
+
+def obligations(source):
+    """A copy of the proof followed by the typed obligations, the axiom audit of
+    each theorem and the five decisions, with the lines that name each theorem."""
+    lines, named = source.rstrip("\n").split("\n"), {}
+    for name, statement in THEOREMS:
+        lines.append(f"example : {statement} := @WebActions.{name}")
+        typed = len(lines)
+        lines.append(f"#print axioms WebActions.{name}")
+        named[name] = (typed, len(lines))
+    for generation, change, _ in VECTORS:
+        lines.append(f'#eval IO.println s!"decision {generation} {change} '
+                     f'{{WebActions.versionFits {generation} {change}}}"')
+    return "\n".join(lines) + "\n", named
+
+
+def proof_problems(text):
+    """The whole output of the checked copy: one audit per theorem over the
+    allowed axioms, then the five decisions, and nothing else."""
+    lines = text.splitlines()
+    if len(lines) != len(THEOREMS) + len(VECTORS):
+        return [f"proof evidence differs: {text[-2000:]!r}"]
+    found = []
+    for (name, _), line in zip(THEOREMS, lines):
+        head = f"'WebActions.{name}' "
+        if line == head + "does not depend on any axioms":
+            continue
+        used = re.fullmatch(re.escape(head) + r"depends on axioms: \[([^\]]*)\]", line)
+        if not used or not set(used[1].split(", ")) <= AXIOMS:
+            found.append(f"axiom audit of {name}: {line!r}")
+    decisions = [f"decision {generation} {change} {fits}" for generation, change, fits in VECTORS]
+    if lines[len(THEOREMS):] != decisions:
+        found.append(f"decisions differ: {lines[len(THEOREMS):]}")
+    return found
+
+
+def diagnostics(text):
+    """([file, line, severity, message lines] of each Lean diagnostic, the lines
+    that belong to none and are no evidence). A diagnostic ends at the next one
+    or at an evidence line of the obligations."""
+    found, stray, current = [], [], None
+    for line in text.splitlines():
+        match = re.match(r"(.+?\.lean):(\d+):\d+: (error|warning)(?:\([\w.]+\))?: ?(.*)$", line)
+        if match:
+            current = [match[1], int(match[2]), match[3], [match[4]]]
+            found.append(current)
+        elif line.startswith(("'WebActions.", "decision ")):
+            current = None
+        elif re.match(r"(error|warning)\b|.*: (error|warning)[:(]", line):
+            stray.append(line)
+        elif current:
+            current[3].append(line)
+        elif line:
+            stray.append(line)
+    return found, stray
+
+
+def refusal_problems(text, path, kind, theorem, named):
+    """Lean refused the copy at path for the damage of this kind to theorem:
+    "Missing" is the unknown name at its typed use, and maybe at its audit,
+    "Weakened" the type mismatch at its typed use that the extra premise makes.
+    named is the (typed, audit) lines of theorem in that copy."""
+    typed, audit = named
+    name = f"WebActions.{theorem}"
+    found, stray = diagnostics(text)
+
+    def intended(row, message):
+        body = "\n".join(message).strip()
+        if kind == "Missing":
+            return body == {typed: f"Unknown identifier `{name}`", audit: f"Unknown constant `{name}`"}.get(row)
+        given, separator, expected = body.partition("but is expected to have type")
+        return bool(row == typed and body.startswith("Type mismatch") and separator and name in given
+                    and "has type" in given and "generation < 1" in given and "generation < 1" not in expected)
+
+    rows = [row for _, row, _, _ in found]
+    if (not stray and typed in rows and len(rows) == len(set(rows))
+            and all(where == str(path) and severity == "error" and intended(row, message)
+                    for where, row, severity, message in found)):
+        return []
+    return [f"not only the {kind} refusal of {name} at line {typed}: {text[-2000:]!r}"]
+
+
+def probe_problems(text):
+    """Exactly the six private-access errors of the probe, each at its line, and
+    no other diagnostic."""
+    found = []
+    for line in text.splitlines():
+        match = re.match(r"(?:(.*)\((\d+):\d+\) )?((?:Syntax )?Error|Warning): (.*)$", line)
+        if match:
+            where, row, kind, message = match.groups()
+            found.append((int(row or 0), kind, bool(where) and where.endswith(PROBE), message.rstrip()))
+    wanted = [(row, "Error", True, f"'{name}' is not exported by '{package}'") for row, name, package in PRIVATE]
+    return [] if sorted(found) == wanted else [f"private probe diagnostics differ: {found}"]
+
+
+def releases(*names):
+    """The record of these releases, then of an allocation tracker that saw
+    nothing live and no bad free and was destroyed."""
+    return "".join(f"release {name}\n" for name in names) + "outstanding 0 bad 0\ntracker destroyed\n"
+
+
+# What a read of a finished run releases, in order.
+READ_RELEASES = ("workspace", "workspace", "owner", "plan", "source", "directory", "name")
+
+
+def held_report(reads, failure=None):
+    """The whole output of a faulted hold: one release of each handle, and the
+    failure when there is one."""
+    end = f"oracle: {failure}\n" if failure else ""
+    return f"held\nreads {reads}\n" + releases("lock", "directory", "name") + end
+
+
+def sweep_problems(text):
+    """Every refused allocation ends with nothing outstanding, no bad free and no
+    report that differs from the clean one."""
+    lines = text.splitlines()
+    head = re.fullmatch(r"allocations (\d+)", lines[0]) if lines else None
+    if not head or len(lines) != int(head[1]) + 1:
+        return [f"allocation report differs: {text[-2000:]!r}"]
+    rows = [re.fullmatch(rf"allocation {at} (refused|reported) outstanding 0 bad 0", line)
+            for at, line in enumerate(lines[1:], 1)]
+    if not all(rows):
+        return [f"allocation report differs: {text[-2000:]!r}"]
+    # The name, the definition and both workspaces cannot be done without.
+    refused = [row[1] for row in rows].count("refused")
+    return [] if refused >= 4 and rows[0][1] == "refused" else [f"only {refused} allocations were refused"]
+
+
 def vector_problems(rows):
     wanted = [(str(generation), str(change), fits) for generation, change, fits in VECTORS]
     return [] if sorted(rows) == sorted(wanted) else [f"Lean decision vectors differ: {rows}"]
@@ -755,10 +947,156 @@ def self_test():
             "inverted": vector_problems(rows[:4] + [(*rows[4][:2], "true")])})
     expect("vector report", vectors_report_problems("vectors 5\n"),
            {"silence": vectors_report_problems(""), "four": vectors_report_problems("vectors 4\n")})
+    errors = [f"/a checkout/{PROBE}({row}:6) Error: '{name}' is not exported by '{package}'\n"
+              f"\t_ = {package}.{name}\n\t    ^\n" for row, name, package in PRIVATE]
+    genuine = "".join(errors)
+    expect("probe", probe_problems(genuine),
+           {"unrelated": probe_problems(genuine + f"/a checkout/{PROBE}(5:1) Error: Undeclared name: x\n"),
+            "unplaced": probe_problems(genuine + "Error: out of memory\n"),
+            "duplicate": probe_problems(genuine + errors[0]),
+            "omission": probe_problems("".join(errors[1:])),
+            "substitution": probe_problems(genuine.replace("'take' is", "'commit' is")),
+            "other file": probe_problems(genuine.replace("probe_private/", "consumer/")),
+            "silence": probe_problems("")})
+    active = "".join(f"#guard versionFits {generation} {change} == {fits}\n" for generation, change, fits in VECTORS)
+    prefix, suffix = "/-- doc -/\n-- The `#guard` rows are run.\n\n", "\nend X\n"
+    fixture = prefix + active + suffix
+    hidden = commented_guards(fixture)
+    if (len(guard_rows(fixture)) != len(VECTORS) or hidden != prefix + "/-\n" + active + "-/\n" + suffix
+            or guard_rows(hidden)):
+        sys.exit("control: the guard mutation does not comment exactly the active rows")
+    expect("active guards", vector_problems(guard_rows("/-- doc -/\n" + active)),
+           {"block": vector_problems(guard_rows("/- /- nested -/\n" + active + "-/\n")),
+            "line": vector_problems(guard_rows("".join("-- " + row + "\n" for row in active.splitlines()))),
+            "exit": vector_problems(guard_rows("#exit\n" + active))})
+    audit = "".join(f"'WebActions.{name}' depends on axioms: [propext, Quot.sound]\n" for name, _ in THEOREMS)
+    decided = "".join(f"decision {generation} {change} {fits}\n" for generation, change, fits in VECTORS)
+    expect("proof evidence", proof_problems(audit + decided),
+           {"missing audit": proof_problems(audit.split("\n", 1)[1] + decided),
+            "missing decision": proof_problems(audit + decided.split("\n", 1)[1]),
+            "warning": proof_problems("warning: unused variable\n" + audit + decided),
+            "axiom": proof_problems(audit.replace("Quot.sound", "sorryAx", 1) + decided),
+            "inverted": proof_problems(audit + decided.replace("false", "true"))})
+    theorem, named = "unchanged_preserves", (7, 8)
+    absent, weak = "/a b/Missing.lean", "/a b/Weakened.lean"
+    evidence = "'WebActions.refused_preserves' depends on axioms: [propext]\ndecision 0 0 true\n"
+    unknown = f"{absent}:7:57: error(lean.unknownIdentifier): Unknown identifier `WebActions.{theorem}`\n"
+    audited = f"{absent}:8:14: error(lean.unknownIdentifier): Unknown constant `WebActions.{theorem}`\n"
+    mismatch = (f"{weak}:7:57: error: Type mismatch\n  @WebActions.{theorem}\nhas type\n"
+                "  forall (generation : Nat), generation < 1 -> WebActions.advance generation 0 = generation\n"
+                "but is expected to have type\n"
+                "  forall (generation : Nat), WebActions.advance generation 0 = generation\n")
+    for label, kind, path, honest in (("missing", "Missing", absent, unknown + evidence),
+                                      ("missing and audit", "Missing", absent, unknown + audited + evidence),
+                                      ("weakened", "Weakened", weak, mismatch + evidence)):
+        def refusal(text, path=path, kind=kind, theorem=theorem, named=named):
+            return refusal_problems(text, path, kind, theorem, named)
+
+        other = mismatch if kind == "Missing" else unknown
+        first = honest.split("\n", 1)[0]
+        expect("proof refusal " + label, refusal(honest), {
+            "other kind": refusal(other.replace(weak if kind == "Missing" else absent, path) + evidence),
+            "path": refusal(honest, path="/a b/Other.lean"),
+            "theorem": refusal(honest, theorem="refused_preserves"),
+            "position": refusal(honest, named=(9, 10)),
+            "warning": refusal(f"{path}:2:0: warning: unused variable\n" + honest),
+            "same line elsewhere": refusal(honest + f"/a b/Other.lean:7:0: error: unknown\n"),
+            "generic": refusal(f"{path}:7:57: error: failed\n" + evidence),
+            "unplaced": refusal(honest + "error: out of memory\n"),
+            "repeated": refusal(first + "\n" + honest),
+            "another error": refusal(honest + f"{path}:2:0: error: unknown\n"),
+            "silence": refusal("")})
+    sweep = "allocations 4\n" + "".join(f"allocation {at} refused outstanding 0 bad 0\n" for at in range(1, 5))
+    expect("allocations", sweep_problems(sweep),
+           {"leak": sweep_problems(sweep.replace("3 refused outstanding 0", "3 refused outstanding 1")),
+            "bad free": sweep_problems(sweep.replace("3 refused outstanding 0 bad 0", "3 refused outstanding 0 bad 1")),
+            "partial": sweep_problems(sweep.replace("allocation 4 refused outstanding 0 bad 0\n", "")),
+            "differs": sweep_problems(sweep.replace("2 refused", "2 differs")),
+            "tolerated": sweep_problems(sweep.replace("refused", "reported")),
+            "silence": sweep_problems("")})
+    read = releases(*READ_RELEASES) + "oracle: result read\n"
+    expect("oracle releases", line_problems(read, read),
+           {name: line_problems(text, read) for name, text in {
+               "missing release": read.replace("release owner\n", ""),
+               "one workspace": read.replace("release workspace\n", "", 1),
+               "repeated release": "release plan\n" + read,
+               "leak": read.replace("outstanding 0", "outstanding 1"),
+               "bad free": read.replace("bad 0", "bad 1"),
+               "tracker left": read.replace("tracker destroyed\n", ""),
+               "success": read + "cause=Succeeded\n"}.items()})
     report = "".join(f"ok debug {case}\n" for case in HTTP_CASES)
     expect("completions", completion_problems(report, ["debug"]),
            {"silence": completion_problems("", ["debug"]),
             "missing": completion_problems(report.replace("ok debug faults\n", ""), ["debug"])})
+
+
+def proof_copies(run, work):
+    """The checked copy of the proof and its damaged copies, through the pinned
+    Lean itself, so that the whole evidence is in the log."""
+    where = run("lean-where", ["mise", "where", "github:leanprover/lean4"], report=True).strip().splitlines()
+    install = Path(where[-1] if where else "")
+    binary = next((p for p in (install / ".mise-bins/lean", install / "bin/lean") if p.is_file()), None)
+    if not install.is_absolute() or binary is None:
+        sys.exit("missing prerequisite: the pinned lean")
+    source = (ROOT / PROOF).read_text()
+
+    def check(label, text, **expected):
+        path = work / f"{label}.lean"
+        path.write_text(text)
+        return run(label, [binary, "-DwarningAsError=true", path], report=True, **expected)
+
+    require_clean(vector_problems(guard_rows(source)))
+    commented = commented_guards(source)
+    if guard_rows(commented) or not vector_problems(guard_rows(commented)):
+        sys.exit("control: commented guards were accepted")
+    require_clean(proof_problems(check("Obligations", obligations(source)[0])))
+
+    statement = "theorem unchanged_preserves (generation : Nat) :"
+    if source.count(statement) != 1:
+        sys.exit("control: the weakened theorem is not named once")
+    first = source.index("/-- A step without a change")
+    after = source.index("/-- A refused step")
+    for label, damaged in (
+            ("Missing", source[:first] + source[after:]),
+            ("Weakened", source.replace(statement, statement[:-2] + " (_small : generation < 1) :"))):
+        text, named = obligations(damaged)
+        require_clean(refusal_problems(check(label, text, code=1), work / f"{label}.lean", label,
+                                       "unchanged_preserves", named["unchanged_preserves"]))
+
+
+def oracle_controls(run, oracle, work, fixtures):
+    """The faults of the oracle, over a private directory and over the finished
+    run that http.py named."""
+    held = work / "oracle-hold"
+    held.mkdir(mode=0o700)
+    held.chmod(0o700)
+
+    def expect(label, arguments, wanted, code=0):
+        require_clean(line_problems(run(label, [oracle, *arguments], report=True, code=code), wanted))
+
+    expect("oracle-hold", ["hold", held], "held\n")
+    expect("oracle-hold-interrupted", ["fault", "read-interrupted", "hold", held], held_report(2))
+    for label, fault, failure in (("oracle-hold-read", "read-failed", "read"),
+                                  ("oracle-hold-lock", "lock-close", "lock close"),
+                                  ("oracle-hold-directory", "directory-close", "directory close")):
+        expect(label, ["fault", fault, "hold", held], held_report(1, failure), code=1)
+
+    named = json.loads((fixtures / "oracle-run.json").read_text())
+    read = ["read", named["directory"], named["id"], named["definition"]]
+    absent = ["read", named["directory"], str(int(named["id"]) % (2 ** 63) + 1), named["definition"]]
+    clean = run("oracle-read", [oracle, *read], report=True)
+    if not re.fullmatch(r"cause=Succeeded\nsink_size=\d+\nsink=[0-9a-f]{64}\n"
+                        r"definition_matches=true\npolicy_matches=true\n", clean):
+        sys.exit(f"oracle read differs: {len(clean)} characters, see the oracle-read log")
+    expect("oracle-missing", absent, "missing\n")
+    expect("oracle-missing-directory", ["fault", "directory-close", *absent],
+           releases("directory", "name") + "oracle: directory close\n", code=1)
+    released = releases(*READ_RELEASES)
+    expect("oracle-running", ["fault", "running", *read], released + "running\n")
+    expect("oracle-replay", ["fault", "replay", *read], released + "oracle: replay\n", code=1)
+    expect("oracle-result-read", ["fault", "result-read", *read], released + "oracle: result read\n", code=1)
+    expect("oracle-directory", ["fault", "directory-close", *read], released + "oracle: directory close\n", code=1)
+    require_clean(sweep_problems(run("oracle-allocation", [oracle, "fault", "allocation", *read], report=True)))
 
 
 def terminated(number, _):
@@ -773,7 +1111,7 @@ def main():
     self_test()
     if not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
-    for tool in ("odin", "quint", "python"):
+    for tool in ("odin", "quint", "python", "mise"):
         if not shutil.which(tool):
             sys.exit(f"missing prerequisite: {tool}")
     if not (ROOT / ".raven/raven").is_file():
@@ -806,19 +1144,17 @@ def main():
     deps("consumer", "tests/web_actions/consumer", require=["odin/webactions"], forbid=["odin/webhost", "vendor"])
     deps("replay", REPLAY, require=["odin/webactions"], forbid=["odin/webhost", "vendor"])
 
+    # Exit 1 is the compiler's refusal. A signal or another status is not.
     refused = run("private-probe", ["odin", "build", "tests/web_actions/probe_private", *check_modes.plain(), "-vet",
-                                    "-max-error-count:20", f"-out:{work}/probe-private"], fails=True, report=True)
-    for name, package in (("take", "webactions"), ("read_string", "webactions"), ("accept", "webactions"),
-                          ("select_write", "webhost"), ("dispatch_write", "webhost"),
-                          ("publication_live", "webhost")):
-        if f"'{name}' is not exported by '{package}'" not in refused:
-            sys.exit(f"private probe failed for another reason: {name}")
+                                    "-max-error-count:20", f"-out:{work}/probe-private"], code=1, report=True)
+    require_clean(probe_problems(refused))
 
     run("lean", [".raven/raven", "lean", "prove", PROOF])
     proof = re.sub(r"--[^\n]*", "", (ROOT / PROOF).read_text())
     for hole in ("sorry", "admit", "axiom", "native_decide", "unsafe", "implemented_by", "extern"):
         if re.search(rf"\b{hole}\b", proof):
             sys.exit(f"proof mentions {hole}")
+    proof_copies(run, work)
 
     for package, names in TESTS.items():
         sources = "".join(p.read_text() for p in (ROOT / "odin" / package).glob("*_test.odin"))
@@ -864,7 +1200,7 @@ def main():
             documents[path.name.removesuffix("_run.itf.json")] = document
     require_clean(witness_controls(documents))
     require_clean(replay_problems(run("replay", [replay, *witnesses, *samples], report=True), counts))
-    rows = re.findall(r"^#guard versionFits (\d+) (\d+) == (true|false)$", (ROOT / PROOF).read_text(), re.M)
+    rows = guard_rows((ROOT / PROOF).read_text())
     require_clean(vector_problems(rows))
     require_clean(vectors_report_problems(
         run("replay-vectors", [replay, "vectors", *(",".join(r) for r in rows)], report=True)))
@@ -918,9 +1254,31 @@ def main():
     corrupt("map-row", "launch", lambda states: pairs(states[LAUNCH_LAST], "targets").append(["a:x"]),
             "DECODE map row targets\n")
 
+    # `prior` is the state before the step, over all four keys.
+    corrupt("prior-phase", "launch", lambda states: row(states[3], "prior")[1].update(phase="stopped"),
+            "MISMATCH prior state 3\n")
+    corrupt("prior-missing", "launch",
+            lambda states: pairs(states[0], "prior").remove(row(states[0], "prior")),
+            "DECODE map missing key prior\n")
+    # An absent latest command is the model's NOLATEST in every field.
+    for label, change in (
+            ("sentinel-generation", lambda latest: latest.update(gen={"#bigint": "1"})),
+            ("sentinel-receipt", lambda latest: latest["receipt"].update(out="accepted"))):
+        corrupt(label, "launch", lambda states, change=change: change(row(states[0], "targets")[1]["latest"]),
+                "MISMATCH latest state 0\n")
+    # An input outside the model is refused before any transition takes it.
+    for label, name, at, change, line in (
+            ("init-authority", "launch", 0, lambda given: given.update(authority=True), "DECODE fixed authority\n"),
+            ("settle-plan", "launch", 8, lambda given: given["command"].update(plan={"#bigint": "1"}),
+             "DECODE fixed plan\n"),
+            ("start-plan", "launch", 2, lambda given: given["command"].update(plan={"#bigint": "-1"}),
+             "DECODE domain plan\n"),
+            ("seed-absent", "exhausted", 2, lambda given: given.update(key="a:y"), "DECODE seed absent\n")):
+        corrupt(label, name, lambda states, at=at, change=change: change(states[at]["input"]), line)
+
     def permute(states):
         for state in states:
-            for name in MAPS:
+            for name in (*MAPS, "prior"):
                 pairs(state, name).reverse()
 
     permuted = copied("map-permuted", "launch", permute)
@@ -978,6 +1336,7 @@ def main():
     report = run("http", ["python", "-IB", "tests/web_actions/http.py", fixtures, oracle, *binaries], report=True)
     require_clean(completion_problems(report, list(MODES)))
     print(report, end="")
+    oracle_controls(run, oracle, work, fixtures)
     print("web-instance-actions gate ok; logs", logs)
 
 
