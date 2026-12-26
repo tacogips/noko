@@ -251,16 +251,23 @@ def seeded(directory, model, shows, run=None):
 def sent_before_display(states):
     """confirm.qnt: a confirmation sent the cancel of a live run whose prompt was
     not drawn. Arming clears `shown` and only the draw of the armed run sets it
-    and makes Ready, so an undrawn send has shown 0 and a new Sent record."""
-    last = states[-1]
+    and makes Ready, so an undrawn send has shown 0 and a new Sent record. The
+    step before it left that run Armed, and the send is counted once."""
+    before, last = states[-2] if len(states) > 1 else {}, states[-1]
     record, event = last["c"], last["ev"]
     run = number(record["run"])
     if not (last["bad"] is True and last["sent"] is True and event["kind"] == "confirm"
             and event["live"] is True and record["phase"] == "Sent" and run in (1, 2)):
         return False
+    if not before:
+        return False
+    armed = before["c"]
     live = members(last["live"])
     return (run in live and live <= {1, 2} and number(record["ticket"]) == 0 and number(event["run"]) == 0
-            and number(event["ticket"]) == 0 and number(last["shown"]) == 0)
+            and number(event["ticket"]) == 0 and number(last["shown"]) == 0
+            and armed["phase"] == "Armed" and number(armed["run"]) == run and number(armed["ticket"]) == 0
+            and number(before["shown"]) == 0 and before["bad"] is False and run in members(before["live"])
+            and number(last["sends"]) == number(before["sends"]) + 1)
 
 
 def model(confirm_replay, feed_replay, directory):

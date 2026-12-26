@@ -247,9 +247,13 @@ confirm_yes :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
 arm :: proc(s: ^Screen_State, v: ^appshell.View, key: u64) -> bool {
 	data, ok := data_of(v)
 	if !ok || s.picked.kind != .Agent || s.picked.key != key {return false}
-	i, found := agent_by_key(data, key)
-	if !found || !can_cancel(&data.agents[i]) {return false}
-	agent := &data.agents[i]
+	// The picked line of the selected topic, not any agent with this key.
+	row, selected := selected_row(s, data)
+	if !selected || row.key != s.topic || s.picked_line < 0 || s.picked_line >= len(row.lines) {return false}
+	line := row.lines[s.picked_line]
+	if line.kind != .Agent {return false}
+	agent := &data.agents[line.value]
+	if agent.key != key || int(agent.topic) != s.topic_index || !can_cancel(agent) {return false}
 	title := "-"
 	if agent.topic >= 0 {title = data.topics[agent.topic].title}
 	// Nothing is asked about a task that cannot be named whole.
@@ -283,7 +287,7 @@ edit_verb :: proc(row: ^Topic_Row) -> u8 {
 @(private)
 edit :: proc(s: ^Screen_State, v: ^appshell.View, key: u64, verb: u8) -> bool {
 	data, ok := data_of(v)
-	if !ok || key == 0 || key != s.topic || s.edit_ticket != 0 {return false}
+	if !ok || key == 0 || key != s.topic || s.edit_ticket != 0 || !appshell.view_presented(v) {return false}
 	row, selected := selected_row(s, data)
 	if !selected || row.key != key || edit_verb(row) != verb {return false}
 	ticket, posted := appshell.view_post(v, verb, key)
@@ -306,7 +310,8 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 		if i, found := topic_by_key(data, t.key); found {select_topic(s, data, i)}
 		return true
 	case KIND_TASK, KIND_AGENT:
-		if !ok {return false}
+		// A line of a frame that is to be drawn again may be of another topic.
+		if !ok || !appshell.view_presented(v) {return false}
 		s.focus = .Lines
 		kind: Line_Kind = .Task if t.kind == KIND_TASK else .Agent
 		select_line(s, data, {kind, t.key})
@@ -316,7 +321,7 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 	case KIND_RESUME:
 		return edit(s, v, t.key, VERB_RESUME)
 	case KIND_CANCEL:
-		return arm(s, v, t.key)
+		return appshell.view_presented(v) && arm(s, v, t.key)
 	case KIND_KEEP:
 		changed, _ := step(s, {kind = .Back})
 		return changed

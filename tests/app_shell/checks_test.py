@@ -88,12 +88,23 @@ def confirmed(kind="confirm", run=0, ticket=0, live=True):
     return {"kind": kind, "run": big(run), "ticket": big(ticket), "live": live}
 
 
+def armed(run=1, live=(1, 2), sends=0):
+    """confirm.qnt: the state before an undrawn send of this run."""
+    return {"c": sent(run, "Armed"), "shown": big(0), "bad": False, "live": members(*live), "sends": big(sends)}
+
+
+# The states before the last one, for the defects that are a step.
+BEFORE = {"confirm": armed()}
+
+
 # predicate -> (a final state that shows the seeded defect, changes of it that do not)
 DEFECTS = {
     "confirm": (
         shell.sent_before_display,
-        {"bad": True, "sent": True, "ev": confirmed(), "shown": big(0), "c": sent(), "live": members(1, 2)},
-        [{"bad": False}, {"sent": False}, {"ev": confirmed("arm")}, {"ev": confirmed(live=False)},
+        {"bad": True, "sent": True, "ev": confirmed(), "shown": big(0), "c": sent(), "live": members(1, 2),
+         "sends": big(1)},
+        [{"sends": big(0)}, {"sends": big(2)}, {"sends": True},
+         {"bad": False}, {"sent": False}, {"ev": confirmed("arm")}, {"ev": confirmed(live=False)},
          {"ev": confirmed(run=1)}, {"ev": confirmed(ticket=1)}, {"live": members(2)},
          {"live": members(1, 3)}, {"live": members(0, 1)}, {"c": sent(phase="Armed")}, {"c": sent(ticket=1)},
          # The prompt of this run was drawn, or of the other one: no undrawn send.
@@ -104,14 +115,20 @@ DEFECTS = {
         gate.reposts_answered_key,
         # answered_waits_run of ask.qnt and then the mutant's second request.
         {"post": True, "posting": True, "ev": need(11), "a": pending(11), "selected": big(1),
-         "seen": screen(1, 0), "list": big(1)},
-        [{"post": False}, {"posting": False}, {"ev": {**need(11), "kind": "outcome"}}, {"a": pending(0)},
+         "seen": screen(1, 0), "list": big(1), "want": big(1), "flight": {"#set": []}, "posts": big(1),
+         "refusals": big(0), "nextTicket": big(2)},
+        [{"want": big(0)}, {"want": big(2)}, {"flight": {"#set": [{"ticket": big(1), "key": big(11)}]}},
+         {"refusals": big(1)}, {"refusals": big(-1)}, {"posts": big(0), "nextTicket": big(1)},
+         {"nextTicket": big(1)}, {"nextTicket": big(3)},
+         {"want": True}, {"flight": []}, {"flight": {"#set": {}}}, {"posts": True}, {"refusals": False},
+         {"nextTicket": 2.0},
+         {"post": False}, {"posting": False}, {"ev": {**need(11), "kind": "outcome"}}, {"a": pending(0)},
          {"ev": need(11, shown=True)}, {"a": pending(11, ticket=1)},
          {"ev": need(0), "a": pending(0)}, {"ev": need(13), "a": pending(13)},
          {"ev": need(41), "a": pending(41)},
          # The key is not that of the screen.
-         {"selected": big(2)}, {"selected": big(0)}, {"seen": screen(2, 0)},
-         {"selected": big(3), "ev": need(13), "a": pending(13)},
+         {"selected": big(2), "want": big(2)}, {"selected": big(0), "want": big(0)}, {"seen": screen(2, 0)},
+         {"selected": big(3), "want": big(3), "ev": need(13), "a": pending(13)},
          {"seen": screen(4, 0), "ev": need(41), "a": pending(41)},
          # The detail is on screen already, or is none of ask.qnt.
          {"seen": screen(1, 1)}, {"seen": screen(1, 3)},
@@ -119,7 +136,7 @@ DEFECTS = {
     "second request": (
         runs.second_request,
         {"lastAction": "post", "queue": [request(1), request(2, 2)], "answers": [], "ready": True, "opened": True,
-         "held": False, "argument": big(0), **screened(2, 2)},
+         "held": False, "argument": big(0), "known": True, "sent": big(0), **screened(2, 2)},
         # Where the queue changes, the screen's fields follow its new tail, so
         # that the rule named alone refuses the state.
         [{"lastAction": "work"}, {"queue": [request(1)], **screened(1, 1)},
@@ -136,6 +153,9 @@ DEFECTS = {
          {"queue": [], "answers": [{"ticket": big(1), "ok": True}, {"ticket": big(2), "ok": True}]},
          {"queue": [request(2)], "answers": [{"ticket": big(2), "ok": True}], **screened(2, 1)},
          {"queue": [request(2)], "answers": [{"ticket": big(1), "ok": 1}], **screened(2, 1)},
+         # What is wanted was sent already, and a first history that cannot be.
+         {"sent": big(2)}, {"sent": big(1)}, {"known": False},
+         {"known": 1}, {"sent": False}, {"sent": big(3)}, {"sent": "0"},
          # One field that a post of this queue cannot leave.
          {"ticket": big(1)}, {"ticket": big(0)}, {"nextTicket": big(2)}, {"nextTicket": big(4)},
          {"asked": big(1)}, {"wanted": big(1)}, {"argument": big(1)}, {"held": True}, {"ready": False},
@@ -146,10 +166,11 @@ DEFECTS = {
     "post before open": (
         runs.posted_before_open,
         {"lastAction": "post", "ready": False, "opened": False, "queue": [request(1, 1)], "answers": [],
-         "held": False, "argument": big(0), **screened(1, 1)},
+         "held": False, "argument": big(0), "known": True, "sent": big(0), **screened(1, 1)},
         [{"opened": True}, {"ready": True}, {"lastAction": "want"}, {"queue": []}, {"queue": [{}]},
          {"queue": [request(1, 0)], **screened(1, 0)}, {"queue": [request(2, 1)], **screened(2, 1)},
          {"queue": [request(1), request(2)], **screened(2, 1)}, {"answers": [{"ticket": big(1), "ok": True}]},
+         {"sent": big(1)}, {"sent": big(2)}, {"known": False}, {"known": 1}, {"sent": False}, {"sent": "0"},
          {"held": True}, {"argument": big(1)}, {"ticket": big(0)}, {"nextTicket": big(3)}, {"asked": big(2)},
          {"wanted": big(2)},
          {"ready": 0}, {"opened": 0}, {"held": 0}, {"argument": False}, {"ticket": True}, {"nextTicket": 2.0},
@@ -170,43 +191,71 @@ class Verdict(unittest.TestCase):
         model.write_text("")
         return model
 
-    def trace(self, model, state, status="violation", source=None):
+    def trace(self, model, state, status="violation", source=None, before=None):
         path = model.parent / "seeded-violation.itf.json"
         path.write_text(json.dumps({"#meta": {"status": status, "source": str(source or model)},
-                                    "states": [{}, state]}))
+                                    "states": [before or {}, state]}))
         return path
 
     def test_each_seeded_defect(self):
         for name, (shows, good, others) in DEFECTS.items():
+            before = BEFORE.get(name)
             model = self.model()
-            shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, good), model, shows)
+            shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, good, before=before), model, shows)
             for change in others:
                 model = self.model()
                 with self.subTest(name, change=change), self.assertRaises(AssertionError):
-                    shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, {**good, **change}), model, shows)
+                    path = self.trace(model, {**good, **change}, before=before)
+                    shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
 
     def test_every_reachable_undrawn_send(self):
         shows, good, _ = DEFECTS["confirm"]
         # arm(1) and the mutant confirm; run 2 armed again after run 1 was drawn.
         for run, live in ((1, (1, 2)), (1, (1,)), (2, (1, 2)), (2, (2,))):
             model = self.model()
-            state = {**good, "c": sent(run), "live": members(*live)}
+            # Run 2 follows a run 1 that was drawn and sent once.
+            earlier = run - 1
+            state = {**good, "c": sent(run), "live": members(*live), "sends": big(earlier + 1)}
             with self.subTest(run=run, live=live):
-                shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, state), model, shows)
+                path = self.trace(model, state, before=armed(run, live, earlier))
+                shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
+
+    def test_the_send_leaves_an_armed_run(self):
+        shows, good, _ = DEFECTS["confirm"]
+        before = BEFORE["confirm"]
+        for what, other in (
+                ("no state before", None),
+                ("idle", {**before, "c": sent(0, "Idle")}),
+                ("ready", {**before, "c": sent(1, "Ready")}),
+                ("another run", {**before, "c": sent(2, "Armed")}),
+                ("a ticket", {**before, "c": sent(1, "Armed", 1)}),
+                ("drawn", {**before, "shown": big(1)}),
+                ("bad already", {**before, "bad": True}),
+                ("a run that had ended", {**before, "live": members(2)}),
+                ("no new send", {**before, "sends": big(1)})):
+            model = self.model()
+            with self.subTest(what), self.assertRaises(AssertionError):
+                path = self.trace(model, good, before=other)
+                shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
 
     def test_every_reachable_repost(self):
         shows, good, _ = DEFECTS["ask"]
         for what, change in (
                 ("the reader has a newer list", {"list": big(3)}),
-                ("the other detail is shown", {"selected": big(2), "seen": screen(2, 1), "ev": need(22),
-                                               "a": pending(22), "list": big(2)})):
+                ("an earlier post was refused", {"refusals": big(1), "posts": big(2), "nextTicket": big(3),
+                                                 "list": big(2), "seen": screen(2, 0), "ev": need(21),
+                                                 "a": pending(21)}),
+                ("the other detail is shown", {"selected": big(2), "want": big(2), "seen": screen(2, 1),
+                                               "ev": need(22), "a": pending(22), "list": big(2), "posts": big(2),
+                                               "nextTicket": big(3)})):
             model = self.model()
             with self.subTest(what):
                 shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, {**good, **change}), model, shows)
 
     def test_the_list_is_not_older_than_the_screen(self):
         shows, good, _ = DEFECTS["ask"]
-        other = {**good, "selected": big(2), "seen": screen(2, 1), "ev": need(22), "a": pending(22)}
+        other = {**good, "selected": big(2), "want": big(2), "seen": screen(2, 1), "ev": need(22), "a": pending(22),
+                 "posts": big(2), "nextTicket": big(3)}
         for listed in (big(2), big(3), 2, 3):
             model = self.model()
             with self.subTest(listed=listed):
@@ -220,16 +269,22 @@ class Verdict(unittest.TestCase):
 
     def test_every_reachable_second_request(self):
         shows, good, _ = DEFECTS["second request"]
-        for queue, answers, ticket, key in (
+        for queue, answers, ticket, key, delivered in (
                 # Ticket 1 still open, answered or queued: both keys are nonzero.
-                ([request(2, 2)], [{"ticket": big(1), "ok": False}], 2, 2),
-                ([request(1, 2), request(2, 1)], [], 2, 1),
-                # After a delivery key 0, the pause, can be due.
-                ([request(2, 0), request(3, 0)], [], 3, 0),
-                ([request(3, 0)], [{"ticket": big(2), "ok": False}], 3, 0)):
+                ([request(2, 2)], [{"ticket": big(1), "ok": False}], 2, 2, {}),
+                ([request(1, 2), request(2, 1)], [], 2, 1, {}),
+                # The same key again: nothing says it was sent.
+                ([request(1, 2), request(2, 2)], [], 2, 2, {}),
+                # After a delivery key 0, the pause, can be due: another key was
+                # sent, or the last answer left it unknown.
+                ([request(2, 0), request(3, 0)], [], 3, 0, {"sent": big(1)}),
+                ([request(3, 0)], [{"ticket": big(2), "ok": False}], 3, 0, {"known": False}),
+                # Ticket 3 is still undelivered, so two earlier deliveries: a
+                # success for another key, then the failure that left it unknown.
+                ([request(4, 0)], [{"ticket": big(3), "ok": False}], 4, 0, {"known": False, "sent": big(1)})):
             model = self.model()
-            state = {**good, "queue": queue, "answers": answers, **screened(ticket, key)}
-            with self.subTest(queue=queue, answers=answers):
+            state = {**good, "queue": queue, "answers": answers, **screened(ticket, key), **delivered}
+            with self.subTest(queue=queue, answers=answers, delivered=delivered):
                 shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, state), model, shows)
 
     def test_every_other_end_is_refused(self):
@@ -266,7 +321,8 @@ class Verdict(unittest.TestCase):
             shows, good, _ = DEFECTS[name]
             model = self.model()
             with self.subTest(what), self.assertRaises(AssertionError):
-                shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, {**good, **change}), model, shows)
+                path = self.trace(model, {**good, **change}, before=BEFORE.get(name))
+                shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
 
     def test_a_repeated_field_is_refused(self):
         shows, good, _ = DEFECTS["post before open"]
@@ -769,6 +825,31 @@ class Held(unittest.TestCase):
                 problems = self.settle(Child(), True, records=launch(100) + launch(pid))
                 self.assertEqual(len(problems), 2, problems)
                 self.assertEqual(self.probed, [])
+
+    def test_a_number_alone_is_no_launch(self):
+        secret = "a secret prompt"
+        for what, record in (
+                ("a number alone", {"pid": 200}),
+                ("no prompt", {"argv": [], "pid": 200}),
+                ("no arguments", {"prompt": secret, "pid": 200}),
+                ("a prompt that is no text", {"prompt": [secret], "argv": [], "pid": 200}),
+                ("arguments that are no list", {"prompt": secret, "argv": "-p", "pid": 200}),
+                ("an argument that is no text", {"prompt": secret, "argv": ["-p", 1], "pid": 200})):
+            with self.subTest(what):
+                self.probed = []
+                bad = json.dumps(record).encode() + b"\n"
+                problems = self.settle(Child(), True, records=launch(100) + bad)
+                self.assertEqual(len(problems), 2, problems)
+                self.assertIn("line 2", problems[0])
+                self.assertIn("no complete launch record", problems[1])
+                self.assertNotIn(secret, str(problems))
+                # The number is still watched.
+                self.assertEqual(self.probed, [200])
+                # A genuine record after it is a launch; the fault stays told.
+                self.probed = []
+                [problem] = self.settle(Child(), True, records=launch(100) + bad + launch(300))
+                self.assertIn("line 2", problem)
+                self.assertEqual(self.probed, [200, 300])
 
     def test_a_delayed_exit_is_waited_for(self):
         self.assertEqual(self.settle(Child(), True, alive=3), [])

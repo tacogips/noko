@@ -187,12 +187,7 @@ state_color :: proc(theme: ^appshell.Theme, a: ^Agent_Row) -> ui.Color {
 }
 
 @(private)
-button :: proc(f: ^appshell.Frame, r: ui.Rect, t: appshell.Target, text: string, fill, ink: ui.Color) -> bool {
-	before := f.label_count
-	added := appshell.frame_target(f, r, t, fill)
-	appshell.frame_label(f, text, .Strong, r.left + 16, r.top + 21, r.width - 24, ink)
-	return added && f.label_count > before
-}
+BUTTON_PAD :: f32(16)
 
 @(private)
 draw_topic :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, area: ui.Rect, row: ^Topic_Row, index: int, known: bit_set[Part]) {
@@ -263,12 +258,17 @@ draw_detail :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, dat
 	)
 	if row.listed && row.key != 0 && s.edit_ticket == 0 {
 		place := ui.Rect{head.left + head.width - 16 - BUTTON, head.top + 12, BUTTON, 32}
-		switch edit_verb(row) {
-		case VERB_PAUSE:
-			button(f, place, {KIND_PAUSE, row.key}, "Pause topic", theme.subtle, theme.ink)
-		case VERB_RESUME:
-			button(f, place, {KIND_RESUME, row.key}, "Resume topic", theme.subtle, theme.ink)
-		case:
+		// In a header narrower than the button it would cover the topic list, so
+		// it is left out.
+		if appshell.frame_push_clip(f, head) {
+			switch edit_verb(row) {
+			case VERB_PAUSE:
+				appshell.frame_button(f, place, {KIND_PAUSE, row.key}, "Pause topic", BUTTON_PAD, theme.subtle, theme.ink)
+			case VERB_RESUME:
+				appshell.frame_button(f, place, {KIND_RESUME, row.key}, "Resume topic", BUTTON_PAD, theme.subtle, theme.ink)
+			case:
+			}
+			appshell.frame_pop_clip(f)
 		}
 	}
 	list := lines_area(v)
@@ -345,8 +345,9 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	appshell.frame_label(f, shown, .Body, x, baseline, right.left - x - 16, theme.ink)
 	if found && line.kind == .Agent && s.confirm.phase != .Sent {
 		agent := &data.agents[line.value]
-		if can_cancel(agent) {
-			button(f, right, {KIND_CANCEL, agent.key}, "Cancel task", theme.pill, theme.ink_inverse)
+		if can_cancel(agent) && appshell.frame_push_clip(f, bar) {
+			appshell.frame_button(f, right, {KIND_CANCEL, agent.key}, "Cancel task", BUTTON_PAD, theme.pill, theme.ink_inverse)
+			appshell.frame_pop_clip(f)
 		}
 	}
 }

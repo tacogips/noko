@@ -645,7 +645,19 @@ Buttons exist only when `writable`, the fault is None and no worker command is o
 its way (`workers_ticket == 0`): counts and Enable or Disable in Stopped, Start in
 Stopped when enabled, Stop in Starting and Running. A count keeps `enabled`,
 Enable keeps the count. While a command is on its way the line stays and clicks
-do nothing.
+do nothing. After Done or Uncertain it stays on its way until a successful read
+that ran after it (`view_acted` at least the ticket, no problem), since the
+buttons on screen are still those of before. Any other code ends it at once.
+
+The worker keys carry a host stamp of their own. It changes with the port,
+profile and write grant of the session and with the observed `enabled`, `count`,
+phase, pool generation and fault, also when the read cannot publish. So a click
+on an older button cannot come to mean another command. Only observed changes
+count.
+
+Use, the colors and the worker buttons act only on a presented frame
+(`view_presented`), and Use not while a removal is asked. A button that is not
+whole inside its clip, header or bar, is not drawn and has no target.
 
 Bar, for a selected profile that is not active: **Use this profile** at the left
 place, **Remove** at the right edge. Remove is confirmed as in 6.4 ("Remove

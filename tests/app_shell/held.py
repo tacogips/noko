@@ -106,28 +106,41 @@ def launches(ledger):
 
 
 def new_launches(ledger, before):
-    """(the process numbers of the complete launch records after the first
-    `before` lines, what is wrong with the record)."""
+    """(the process numbers named after the first `before` lines, how many of
+    those lines are complete launch records, what is wrong with the record).
+
+    A complete record is what tests/direct_run/fake_claude.py writes: a text
+    `prompt`, a list of texts `argv` and a process number `pid`. A number read
+    without doubt is returned even when another field is wrong, so that its exit
+    is still observed. No message holds a line: it has the prompt."""
     try:
         lines = launches(ledger)
     except OSError as error:
-        return [], [f"the ledger cannot be read: {error}"]
-    pids, faults = [], []
+        return [], 0, [f"the ledger cannot be read: {error}"]
+    pids, complete, faults = [], 0, []
     if len(lines) < before:
         faults.append(f"the ledger lost lines: {len(lines)} of {before}")
-    for line in lines[before:]:
+    for number, line in enumerate(lines[before:], before + 1):
         try:
             if not line.endswith(b"\n"):
                 raise ValueError("a cut record")
-            pid = strict_object(line).get("pid")
+            record = strict_object(line)
+            pid = record.get("pid")
             # bool is an int to Python and no process number.
             if type(pid) is not int or not 0 < pid <= 0x7fffffff:
                 raise ValueError("a launch without a process number")
-        except ValueError as error:
-            faults.append(f"the ledger cannot be read: {error}: {line!r}")
-        else:
             pids.append(pid)
-    return pids, faults
+            argv = record.get("argv")
+            if type(record.get("prompt")) is not str or type(argv) is not list or any(type(a) is not str for a in argv):
+                raise ValueError("a launch without its prompt and arguments")
+        except UnicodeDecodeError:
+            # Its text holds bytes of the line.
+            faults.append(f"the ledger cannot be read: line {number} is not UTF-8")
+        except ValueError as error:
+            faults.append(f"the ledger cannot be read: line {number}: {error}")
+        else:
+            complete += 1
+    return pids, complete, faults
 
 
 def reap(held, passed, limit=REAP_LIMIT):
@@ -184,9 +197,9 @@ def settle_launch(ledger, held, before, passed, ready, probe=alive, clock=time.m
     before: the ledger lines of earlier, finished launches, which are left
     alone."""
     problems = reap(held, passed)
-    pids, faults = new_launches(ledger, before)
+    pids, complete, faults = new_launches(ledger, before)
     problems += faults
-    if (passed or ready) and not pids:
+    if (passed or ready) and not complete:
         problems.append("no complete launch record of the held agent")
     left = gone_within(GONE_LIMIT, pids, probe, clock, sleep)
     if left:

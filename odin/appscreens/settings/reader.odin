@@ -11,12 +11,24 @@ import lw "../../localweb"
 import webhost "../../webhost"
 import screenfence "../fence"
 import screenprofiles "../profiles"
+import ww "../../webworkers"
 
 // The store of the active profile as it was diagnosed.
 @(private)
 Target :: struct {
 	locator:    lc.Locator,
 	generation: u64, // of the catalog member
+}
+
+// What the worker buttons were last drawn from. A change to any of it gives the
+// host a new stamp, so a click on an older button cannot mean something else.
+@(private)
+Controls :: struct {
+	fault:      webhost.Workers_Fault,
+	enabled:    bool,
+	count:      u8,
+	phase:      ww.Phase,
+	generation: u64, // of the worker pool
 }
 
 // What was last seen of the host, without its token.
@@ -26,6 +38,7 @@ Served :: struct {
 	profile:   [lw.PROFILE_MAX]u8,
 	profile_n: int,
 	writable:  bool,
+	controls:  Controls,
 }
 
 // Heap allocated; it holds large values and the live token of noko serve.
@@ -42,6 +55,7 @@ Reader :: struct {
 	next_target: Target, // of next
 	served:    Served,
 	served_stamp: u64, // of served, from 1; 0 used up
+	controls:  Controls, // of the last read, also one that was not published
 	observed:  screenprofiles.Observed,
 	session:   webhost.Workers_Session,
 }
@@ -100,6 +114,7 @@ observe_served :: proc(r: ^Reader) {
 		profile = r.session.profile,
 		profile_n = r.session.profile_n,
 		writable = r.session.writable,
+		controls = r.controls,
 	}
 	if now == r.served {return}
 	r.served = now
@@ -168,6 +183,11 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 	r.next.legacy = r.store.legacy(r.store.user, r.home)
 
 	view, fault := r.store.workers(r.store.user, r.home, &r.session)
+	r.controls = {fault = fault}
+	if fault == .None {
+		r.controls = {enabled = view.enabled, count = view.count, phase = view.phase, generation = view.generation}
+	}
+	// Before the snapshot: a change that cannot be published still counts.
 	observe_served(r)
 	workers := Workers_Part{
 		stamp = r.served_stamp,
@@ -265,9 +285,10 @@ send :: proc(r: ^Reader, command: webhost.Workers_Command) -> Code {
 	return .Failed
 }
 
-// A command goes only to the host that was on screen: the key carries the stamp
-// of that observation. A read or a command since then may have replaced the
-// session. The host can still be replaced inside send.
+// A command goes only to the host and controls that were on screen: the key
+// carries the stamp of that observation. A read or a command since then may have
+// replaced the session or changed what the buttons mean. Only observed changes
+// count: the host can still be replaced inside send.
 @(private)
 change_workers :: proc(r: ^Reader, verb: u8, key: u64) -> Code {
 	observe_served(r)

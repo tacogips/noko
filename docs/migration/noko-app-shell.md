@@ -933,11 +933,16 @@ of the Python parts are `checks_test.py`, run by `verify:app-shell`):
   nothing and no dependent request follows.
 * A seeded Quint model counts only with exit 1, on both streams together one
   violation verdict (stdout) and one invariant error (stderr), and a new ITF
-  trace of that model whose last state shows the seeded defect.
+  trace of that model whose last state shows the seeded defect. An undrawn send
+  is the step from that run Armed, and counts one send. A repeated request
+  follows a success: the reader wants the selection, nothing is in flight and not
+  every post was refused.
 * `held.py`: a failed check interrupts its own `noko`, waits, and kills only that
   child as a last resort. A signal that cannot be sent is reported and never skips
   a wait. Launches that are new in the private ledger are only
-  observed to end; no recorded number is signalled.
+  observed to end; no recorded number is signalled. A launch is complete only
+  with a text prompt, a list of argument texts and a process number; a number is
+  observed even when the other fields are wrong, and no message holds the line.
 
 **Mutation controls** (`mutants.py <dir> <kept test binaries>`): each must fail
 exactly the named tests, with a clean run before and after. The clean runs start

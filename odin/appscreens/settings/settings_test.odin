@@ -885,6 +885,56 @@ double_click_is_safe :: proc(t: ^testing.T) {
 	draw(t, &r)
 	testing.expect_value(t, r.hub.queued, 0)
 	testing.expect_value(t, f.change_calls, 0)
+
+	// Remove, then Use on the scene that still shows it.
+	press(&r, RIGHT_X, BAR_Y)
+	press(&r, LEFT_X, BAR_Y)
+	testing.expect_value(t, state_of(&r).write_ticket, u64(0))
+	testing.expect_value(t, r.hub.queued, 0)
+	// Drawn, a Use that names the right row is still refused while asked.
+	draw(t, &r)
+	send_click(&r, {KIND_USE, screenfence.key_make(r.reader.stamp, 1)})
+	testing.expect_value(t, r.hub.queued, 0)
+	press(&r, RIGHT_X, BAR_Y)
+	draw(t, &r)
+	press(&r, LEFT_X, BAR_Y)
+	testing.expect_value(t, r.hub.queued, 1)
+	testing.expect_value(t, run_queued(t, &r), Code.Done)
+	testing.expect_value(t, f.change_calls, 1)
+
+	unpresented_writes_nothing(t)
+}
+
+// A click on another row leaves the frame to be drawn again: no write is taken
+// from it.
+@(private = "file")
+unpresented_writes_nothing :: proc(t: ^testing.T) {
+	Case :: struct {
+		x, y: f64,
+		verb: u8,
+	}
+	for c in ([?]Case{{LIGHT_X, COLOR_Y, VERB_COLOR}, {RUN_X, WORKER_Y, VERB_START}, {TWO_X, WORKER_Y, VERB_WORKERS}}) {
+		f, built := fake_make({"default", "work"})
+		if !testing.expect(t, built) {return}
+		defer fake_done(&f)
+		f.fault, f.writable, f.port, f.served = .None, true, 1, "a"
+		f.view = {enabled = true, count = 1, phase = .Stopped}
+		r: Rig
+		if !testing.expect(t, rig_open(&r, &f)) {return}
+		defer rig_close(&r)
+		feed(t, &r)
+		draw(t, &r)
+		press(&r, 400, 330)
+		press(&r, c.x, c.y)
+		testing.expect_value(t, r.hub.queued, 0)
+		draw(t, &r)
+		press(&r, c.x, c.y)
+		testing.expect_value(t, r.hub.queued, 1)
+		action, ok := appmodel.hub_begin_action(r.hub)
+		if !testing.expect(t, ok) {return}
+		testing.expect_value(t, action.verb, c.verb)
+		appmodel.hub_finish_action(r.hub, action, u8(Code.Done))
+	}
 }
 
 // The list is 840 - 64 - 212 - 56 = 508 points high: 508 / 36 = 14.1, so 15 rows.
@@ -1304,6 +1354,7 @@ workers_bound_to_host :: proc(t: ^testing.T) {
 	f.served = "b"
 	observe_read(t, &r)
 	for x in ([?]f64{RUN_X, TWO_X}) {
+		draw(t, &r) // the same old host: no snapshot is taken by a draw
 		press(&r, x, WORKER_Y)
 		testing.expect_value(t, r.hub.queued, 1)
 		testing.expect_value(t, run_queued(t, &r), Code.Stale)
@@ -1350,6 +1401,150 @@ workers_bound_to_host :: proc(t: ^testing.T) {
 	press(&r, RUN_X, WORKER_Y)
 	testing.expect_value(t, run_queued(t, &r), Code.Done)
 	testing.expect_value(t, f.command_calls, calls + 1)
+
+	stale_controls(t)
+	stale_stop(t)
+	open_worker_command(t)
+}
+
+// Disabled, the button "2" sends {enabled = false, count = 2}. Enabled with two
+// workers that is what Disable sends, so the observation must change the stamp.
+@(private = "file")
+stale_controls :: proc(t: ^testing.T) {
+	for broken in ([?]bool{false, true}) {
+		f, built := fake_make({"default"})
+		if !testing.expect(t, built) {return}
+		defer fake_done(&f)
+		f.fault, f.writable, f.port, f.served = .None, true, 1, "a"
+		f.view = {count = 1, phase = .Stopped}
+		r: Rig
+		if !testing.expect(t, rig_open(&r, &f)) {return}
+		defer rig_close(&r)
+		feed(t, &r)
+		draw(t, &r)
+		f.view = {enabled = true, count = 2, phase = .Stopped}
+		observe_read(t, &r, broken)
+		press(&r, TWO_X, WORKER_Y)
+		testing.expect_value(t, r.hub.queued, 1)
+		testing.expect_value(t, run_queued(t, &r), Code.Stale)
+		testing.expect_value(t, f.command_calls, 0)
+
+		// The result and the next good read bring the buttons of what is there now.
+		turn(&r)
+		feed(t, &r)
+		draw(t, &r)
+		press(&r, TWO_X, WORKER_Y)
+		testing.expect_value(t, run_queued(t, &r), Code.Done)
+		testing.expect_value(t, f.command_calls, 1)
+		testing.expect_value(t, f.command, webhost.Workers_Command{verb = .Write, setting = {enabled = true, count = 2}})
+	}
+}
+
+// Stop held down while the pool is replaced under the same host.
+@(private = "file")
+stale_stop :: proc(t: ^testing.T) {
+	for taken in ([?]bool{false, true}) {
+		f, built := fake_make({"default"})
+		if !testing.expect(t, built) {return}
+		defer fake_done(&f)
+		f.fault, f.writable, f.port, f.served = .None, true, 1, "a"
+		f.view = {enabled = true, count = 1, phase = .Running, generation = 1, live = 1}
+		r: Rig
+		if !testing.expect(t, rig_open(&r, &f)) {return}
+		defer rig_close(&r)
+		feed(t, &r)
+		draw(t, &r)
+		appshell.shell_pointer(r.sh, {kind = .Down, x = RUN_X, y = WORKER_Y})
+		f.view.generation = 2
+		if taken {
+			// The new buttons are drawn before the release.
+			feed(t, &r)
+			draw(t, &r)
+			appshell.shell_pointer(r.sh, {kind = .Up, x = RUN_X, y = WORKER_Y})
+			testing.expect_value(t, r.hub.queued, 0)
+		} else {
+			observe_read(t, &r)
+			appshell.shell_pointer(r.sh, {kind = .Up, x = RUN_X, y = WORKER_Y})
+			testing.expect_value(t, r.hub.queued, 1)
+			testing.expect_value(t, run_queued(t, &r), Code.Stale)
+			turn(&r)
+		}
+		testing.expect_value(t, f.command_calls, 0)
+		draw(t, &r)
+		press(&r, RUN_X, WORKER_Y)
+		testing.expect_value(t, run_queued(t, &r), Code.Done)
+		testing.expect_value(t, f.command_calls, 1)
+		testing.expect_value(t, f.command.verb, webhost.Workers_Verb.Stop)
+	}
+}
+
+// Enable is at x = 424 to 520.
+@(private = "file")
+ENABLE_X :: 472.0
+
+// Done opens nothing until a good read after the command: the screen still says
+// one worker, and Enable drawn from that would overwrite the chosen two.
+@(private = "file")
+open_worker_command :: proc(t: ^testing.T) {
+	f, built := fake_make({"default"})
+	if !testing.expect(t, built) {return}
+	defer fake_done(&f)
+	f.fault, f.writable, f.port, f.served = .None, true, 1, "a"
+	f.view = {count = 1, phase = .Stopped}
+	r: Rig
+	if !testing.expect(t, rig_open(&r, &f)) {return}
+	defer rig_close(&r)
+	feed(t, &r)
+	draw(t, &r)
+	old_enable := screenfence.key_make(r.reader.served_stamp, int(workers_key(true, 1)))
+
+	// A read that finished before the command and is taken with its result.
+	f.revision += 1
+	observe_read(t, &r)
+	press(&r, TWO_X, WORKER_Y)
+	testing.expect_value(t, run_queued(t, &r), Code.Done)
+	testing.expect_value(t, f.command, webhost.Workers_Command{verb = .Write, setting = {enabled = false, count = 2}})
+	turn(&r) // Done, with the older snapshot
+	draw(t, &r)
+	testing.expect(t, state_of(&r).workers_ticket != 0)
+	press(&r, ENABLE_X, WORKER_Y)
+	send_click(&r, {KIND_WORKERS, old_enable})
+	testing.expect_value(t, r.hub.queued, 0)
+
+	// The read after it cannot be published: its failure settles nothing.
+	f.view = {count = 2, phase = .Stopped}
+	feed(t, &r, broken = true)
+	draw(t, &r)
+	testing.expect(t, state_of(&r).workers_ticket != 0)
+	press(&r, ENABLE_X, WORKER_Y + f64(PROBLEM_HEIGHT))
+	send_click(&r, {KIND_WORKERS, old_enable})
+	testing.expect_value(t, r.hub.queued, 0)
+
+	feed(t, &r)
+	draw(t, &r)
+	testing.expect_value(t, state_of(&r).workers_ticket, u64(0))
+	press(&r, ENABLE_X, WORKER_Y)
+	testing.expect_value(t, r.hub.queued, 1)
+	testing.expect_value(t, run_queued(t, &r), Code.Done)
+	testing.expect_value(t, f.command_calls, 2)
+	testing.expect_value(t, f.command, webhost.Workers_Command{verb = .Write, setting = {enabled = true, count = 2}})
+
+	// The fake host did not change: a poll that finds nothing new settles.
+	turn(&r)
+	testing.expect(t, state_of(&r).workers_ticket != 0)
+	stamp := r.reader.served_stamp
+	feed(t, &r)
+	draw(t, &r)
+	testing.expect_value(t, r.reader.served_stamp, stamp)
+	testing.expect_value(t, state_of(&r).workers_ticket, u64(0))
+	press(&r, ENABLE_X, WORKER_Y)
+	testing.expect_value(t, r.hub.queued, 1)
+
+	// The other order: the read is taken before the result is handled.
+	testing.expect_value(t, run_queued(t, &r), Code.Done)
+	observe_read(t, &r)
+	turn(&r)
+	testing.expect_value(t, state_of(&r).workers_ticket, u64(0))
 }
 
 // The workers section starts at 64 + 44 + 56 = 164, at 200 in a window too narrow
@@ -1450,6 +1645,56 @@ worker_action_fits :: proc(t: ^testing.T) {
 			testing.expect_value(t, first.y, f64(276) if width == 1380 else f64(312))
 		}
 	}
+
+	cut_buttons_take_no_click(t)
+}
+
+// A button cut by the window or reaching under the sidebar shows no title, so it
+// takes no click.
+@(private = "file")
+cut_buttons_take_no_click :: proc(t: ^testing.T) {
+	Case :: struct {
+		width, height: f64,
+		x, y:          f64, // on the visible strip
+		kind:          u64,
+		selected:      bool,
+	}
+	cases := [?]Case {
+		{1380, 258, RUN_X, 200, u64(KIND_STOP), false},
+		{1380, 130, DARK_X, 72, u64(KIND_COLOR), false},
+		{370, 840, 203, BAR_Y, u64(KIND_USE), true},
+	}
+	for c in cases {
+		f, built := fake_make({"default", "work"})
+		if !testing.expect(t, built) {return}
+		defer fake_done(&f)
+		f.fault, f.writable, f.port, f.served = .None, true, 1, "a"
+		f.view = {enabled = true, count = 1, phase = .Running, live = 1}
+		r: Rig
+		if !testing.expect(t, rig_open(&r, &f)) {return}
+		defer rig_close(&r)
+		feed(t, &r)
+		draw(t, &r)
+		if c.selected {
+			press(&r, 400, 330)
+			draw(t, &r)
+		}
+		capture(t, &r, c.width, c.height)
+		_, found := target_at(&r, c.kind)
+		testing.expectf(t, !found, "kind %d at %f by %f", c.kind, c.width, c.height)
+		press(&r, c.x, c.y)
+		testing.expect_value(t, r.hub.queued, 0)
+		draw(t, &r)
+		_, back := target_at(&r, c.kind)
+		testing.expectf(t, back, "kind %d is not back", c.kind)
+	}
+}
+
+@(private = "file")
+capture :: proc(t: ^testing.T, r: ^Rig, width, height: f64) {
+	pixels, err := appshell.shell_capture(r.sh, width, height, 1)
+	testing.expect_value(t, err, paint.Error.None)
+	paint.release(&pixels)
 }
 
 // x, y, width and height of the first drawn target of this kind.

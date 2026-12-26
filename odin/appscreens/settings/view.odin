@@ -89,7 +89,10 @@ Screen_State :: struct {
 	write_answered: bool, // the result of write_ticket came
 	write_verb:     u8,
 	write_name:     lc.Profile_Name,
-	workers_ticket: u64, // of the worker command on its way, 0 none
+	// One worker command at a time. After Done or Uncertain it stays open until a
+	// good read that ran after it: the buttons on screen are still the old ones.
+	workers_ticket:   u64, // 0 when none is open
+	workers_answered: bool, // it came back Done or Uncertain
 	note:           [160]u8,
 	note_n:         int,
 }
@@ -290,12 +293,7 @@ list_area :: proc(v: ^appshell.View) -> ui.Rect {
 }
 
 @(private)
-button :: proc(f: ^appshell.Frame, r: ui.Rect, t: appshell.Target, text: string, fill, ink: ui.Color) -> bool {
-	before := f.label_count
-	added := appshell.frame_target(f, r, t, fill)
-	appshell.frame_label(f, text, .Strong, r.left + 12, r.top + 21, r.width - 16, ink)
-	return added && f.label_count > before
-}
+BUTTON_PAD :: f32(12)
 
 @(private)
 draw_colors :: proc(v: ^appshell.View, f: ^appshell.Frame, data: ^Data, top: f32) {
@@ -316,7 +314,7 @@ draw_colors :: proc(v: ^appshell.View, f: ^appshell.Frame, data: ^Data, top: f32
 		r := ui.Rect{at.x + f32(i) * 104, at.y, 96, 32}
 		chosen := stored == choice.color
 		key := screenfence.key_make(data.stamp, int(choice.color))
-		button(f, r, {KIND_COLOR, key}, choice.title, theme.pill if chosen else theme.subtle, theme.ink_inverse if chosen else theme.ink)
+		appshell.frame_button(f, r, {KIND_COLOR, key}, choice.title, BUTTON_PAD, theme.pill if chosen else theme.subtle, theme.ink_inverse if chosen else theme.ink)
 	}
 }
 
@@ -356,19 +354,19 @@ draw_workers :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, pa
 			chosen := part.view.count == count
 			r := ui.Rect{x + f32(count - 1) * 48, y, 40, 32}
 			key := screenfence.key_make(part.stamp, int(workers_key(part.view.enabled, count)))
-			button(f, r, {KIND_WORKERS, key}, fmt.bprintf(digit[:], "%d", count), theme.pill if chosen else theme.subtle, theme.ink_inverse if chosen else theme.ink)
+			appshell.frame_button(f, r, {KIND_WORKERS, key}, fmt.bprintf(digit[:], "%d", count), BUTTON_PAD, theme.pill if chosen else theme.subtle, theme.ink_inverse if chosen else theme.ink)
 		}
 		enabled := part.view.enabled
 		r := ui.Rect{x + 200, y, 96, 32}
 		key := screenfence.key_make(part.stamp, int(workers_key(!enabled, part.view.count)))
-		button(f, r, {KIND_WORKERS, key}, "Disable" if enabled else "Enable", theme.subtle, theme.ink)
+		appshell.frame_button(f, r, {KIND_WORKERS, key}, "Disable" if enabled else "Enable", BUTTON_PAD, theme.subtle, theme.ink)
 	}
 	// Right of Enable, else below the counts, or in their place without them.
 	r := ui.Rect{x + 304, y, 96, 32}
 	if !action_fits(v.area) {r.left, r.top = x, y + 40 if buttons.settings else y}
 	plain := screenfence.key_make(part.stamp, 0)
-	if buttons.start {button(f, r, {KIND_START, plain}, "Start", theme.pill, theme.ink_inverse)}
-	if buttons.stop {button(f, r, {KIND_STOP, plain}, "Stop", theme.pill, theme.ink_inverse)}
+	if buttons.start {appshell.frame_button(f, r, {KIND_START, plain}, "Start", BUTTON_PAD, theme.pill, theme.ink_inverse)}
+	if buttons.stop {appshell.frame_button(f, r, {KIND_STOP, plain}, "Stop", BUTTON_PAD, theme.pill, theme.ink_inverse)}
 }
 
 @(private)
@@ -401,8 +399,12 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	index, found := selected_index(s, &data.profiles)
 	if !found || index == data.profiles.active {return}
 	key := screenfence.key_make(data.stamp, index)
-	if s.write_ticket == 0 {button(f, left, {KIND_USE, key}, "Use this profile", theme.pill, theme.ink_inverse)}
-	button(f, right, {KIND_REMOVE, key}, "Remove", theme.subtle, theme.ink)
+	// The bar of a very narrow window reaches under the sidebar: a button that is
+	// not whole inside it is left out.
+	if !appshell.frame_push_clip(f, bar) {return}
+	if s.write_ticket == 0 {appshell.frame_button(f, left, {KIND_USE, key}, "Use this profile", BUTTON_PAD, theme.pill, theme.ink_inverse)}
+	appshell.frame_button(f, right, {KIND_REMOVE, key}, "Remove", BUTTON_PAD, theme.subtle, theme.ink)
+	appshell.frame_pop_clip(f)
 }
 
 @(private)
@@ -570,6 +572,14 @@ settle_write :: proc(s: ^Screen_State, v: ^appshell.View) {
 	s.write_ticket, s.write_answered = 0, false
 }
 
+// Ends the open worker command once a good read that ran after it reached the
+// screen. That read may have found nothing new; a failed one ends nothing.
+@(private)
+settle_workers :: proc(s: ^Screen_State, v: ^appshell.View) {
+	if !s.workers_answered || appshell.view_acted(v) < s.workers_ticket || appshell.view_problem(v) != "" {return}
+	s.workers_ticket, s.workers_answered = 0, false
+}
+
 @(private)
 clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool {
 	if t.kind == KIND_KEEP {
@@ -599,24 +609,25 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 			}
 			return changed
 		}
-		if s.write_ticket != 0 {return false}
+		// A second click on the scene that showed Remove must not switch.
+		if armed(s) || s.confirm.phase == .Sent || !appshell.view_presented(v) || s.write_ticket != 0 {return false}
 		s.note_n = 0
 		ticket, posted := post(s, v, VERB_USE, t.key)
 		if posted {s.write_ticket, s.write_verb, s.write_name = ticket, VERB_USE, part.names[index]}
 		return true
 	case KIND_COLOR:
 		index, opened := screenfence.key_open(t.key, data.stamp, 4)
-		if !opened || index < 1 || !part.has_settings || s.write_ticket != 0 {return false}
+		if !opened || index < 1 || !part.has_settings || s.write_ticket != 0 || !appshell.view_presented(v) {return false}
 		s.note_n = 0
 		ticket, posted := post(s, v, VERB_COLOR, t.key)
 		if posted {s.write_ticket, s.write_verb = ticket, VERB_COLOR}
 		return true
 	case KIND_WORKERS:
-		return workers_allowed(&data.workers, t) && post_workers(s, v, VERB_WORKERS, t.key)
+		return appshell.view_presented(v) && workers_allowed(&data.workers, t) && post_workers(s, v, VERB_WORKERS, t.key)
 	case KIND_START:
-		return workers_allowed(&data.workers, t) && post_workers(s, v, VERB_START, t.key)
+		return appshell.view_presented(v) && workers_allowed(&data.workers, t) && post_workers(s, v, VERB_START, t.key)
 	case KIND_STOP:
-		return workers_allowed(&data.workers, t) && post_workers(s, v, VERB_STOP, t.key)
+		return appshell.view_presented(v) && workers_allowed(&data.workers, t) && post_workers(s, v, VERB_STOP, t.key)
 	}
 	return false
 }
@@ -684,11 +695,18 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 		if data, ok := data_of(v); ok {reindex(s, data)}
 		if armed(s) && !is_live(v, s.confirm.run) {step(s, {kind = .Data})}
 		settle_write(s, v)
+		settle_workers(s, v)
 		return true
 	case .Outcome:
 		ticket, code := e.outcome.ticket, e.outcome.code
 		if s.workers_ticket != 0 && ticket == s.workers_ticket {
-			s.workers_ticket = 0
+			// Only these may have changed the host. The others leave it as drawn.
+			if code == u8(Code.Done) || code == u8(Code.Uncertain) {
+				s.workers_answered = true
+				settle_workers(s, v)
+			} else {
+				s.workers_ticket = 0
+			}
 			outcome_note(s, VERB_WORKERS, code, &s.write_name)
 		} else if s.write_ticket != 0 && ticket == s.write_ticket {
 			s.write_answered = true

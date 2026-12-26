@@ -531,8 +531,11 @@ the first topic that can be selected and clears `picked`.
   prompt and both buttons were drawn. The prompt keeps its topic text when the
   data changes, because the agent is looked up by key.
 * **Pause topic** is drawn for a listed Active topic, **Resume topic** for a
-  listed Paused or Snoozed one; Settled and Archived have no button. A click on a
-  target whose key is not the selected topic does nothing. While `edit_ticket` is
+  listed Paused or Snoozed one; Settled and Archived have no button. In a header
+  narrower or lower than the button it is left out, so it never covers the topic
+  list or the bar. A click on a target whose key is not the selected topic does
+  nothing. Lines, Pause, Resume and Cancel act only on a presented frame, and a
+  cancel is armed only for the picked line of the selected topic. While `edit_ticket` is
   not 0 the button is not drawn and a click posts nothing. There is no
   confirmation, because the change is undone by the same button.
 * **Bar.** The prompt first; else the note; else "Cancelling…" while Sent; else

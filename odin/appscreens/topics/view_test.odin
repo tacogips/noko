@@ -157,6 +157,13 @@ draw :: proc(t: ^testing.T, r: ^Rig) {
 }
 
 @(private = "file")
+capture :: proc(t: ^testing.T, r: ^Rig, width, height: f64) {
+	pixels, err := appshell.shell_capture(r.sh, width, height, 1)
+	testing.expect_value(t, err, paint.Error.None)
+	paint.release(&pixels)
+}
+
+@(private = "file")
 press :: proc(r: ^Rig, x, y: f64) {
 	appshell.shell_pointer(r.sh, {kind = .Down, x = x, y = y})
 	appshell.shell_pointer(r.sh, {kind = .Up, x = x, y = y})
@@ -401,6 +408,45 @@ cancel_flow :: proc(t: ^testing.T) {
 	press(&r, RIGHT_X, BAR_Y)
 	key(&r, window.KEY_RETURN)
 	testing.expect_value(t, r.hub.queued, 0)
+
+	// The other topic is picked and the old scene is still there: its agent and
+	// its task are not picked into it, and nothing is asked. Line 4 is the task.
+	draw(t, &r)
+	press(&r, RIGHT_X, BAR_Y) // Keep
+	for line in ([]int{1, 4}) {
+		draw(t, &r)
+		press(&r, 300, 64 + 22)
+		draw(t, &r)
+		press(&r, LINE_X, line_y(1))
+		draw(t, &r)
+		if !testing.expect(t, drawn(&r, "Cancel task")) {return}
+		press(&r, 300, 64 + 44 + 22)
+		press(&r, LINE_X, line_y(line))
+		press(&r, RIGHT_X, BAR_Y)
+		testing.expect_value(t, state_of(&r).topic, key_of("topic:zeta"))
+		testing.expect_value(t, state_of(&r).picked, Picked{})
+		testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
+		testing.expect_value(t, r.hub.queued, 0)
+	}
+	// Events that name the other topic's agent on a drawn frame arm nothing.
+	draw(t, &r)
+	send(&r, {kind = .Click, target = {KIND_AGENT, key_of("agent-1")}})
+	send(&r, {kind = .Click, target = {KIND_CANCEL, key_of("agent-1")}})
+	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
+	// Back, a fresh selection is confirmed once.
+	draw(t, &r)
+	press(&r, 300, 64 + 22)
+	draw(t, &r)
+	press(&r, LINE_X, line_y(1))
+	draw(t, &r)
+	press(&r, RIGHT_X, BAR_Y)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, ASK_ONE))
+	press(&r, LEFT_X, BAR_Y)
+	testing.expect_value(t, r.hub.queued, 1)
+	action, action_ok := answered(t, &r, .Done)
+	if !action_ok {return}
+	testing.expect_value(t, action.key, key_of("agent-1"))
 }
 
 @(test)
@@ -511,6 +557,51 @@ pause_flow :: proc(t: ^testing.T) {
 	press(&r, RIGHT_X, EDIT_Y)
 	testing.expect_value(t, r.hub.queued, 0)
 	late_edit(t)
+	cut_edit(t)
+}
+
+// Narrow or low, the header does not hold the whole button, so there is none:
+// at 580 wide it would lie across topic row 0.
+@(private = "file")
+cut_edit :: proc(t: ^testing.T) {
+	Case :: struct {
+		life: tp.Lifecycle,
+		verb: u8,
+	}
+	for c in ([]Case{{.Active, VERB_PAUSE}, {.Paused, VERB_RESUME}}) {
+		f: Fake
+		defer fake_done(&f)
+		if !testing.expect(t, added(&f.topics, Topic_In{id = "topic:side", life = .Active}, Topic_In{id = "topic:zeta", life = c.life})) {return}
+		r: Rig
+		if !testing.expect(t, rig_open(&r, &f)) {return}
+		defer rig_close(&r)
+		if !fed(t, &r) {return}
+		draw(t, &r)
+		press(&r, 300, 64 + 44 + 22)
+		draw(t, &r)
+
+		capture(t, &r, 580, 840)
+		testing.expect_value(t, targets(&r, KIND_PAUSE) + targets(&r, KIND_RESUME), 0)
+		press(&r, 450, EDIT_Y)
+		testing.expect_value(t, state_of(&r).topic, key_of("topic:side"))
+		testing.expect_value(t, r.hub.queued, 0)
+
+		draw(t, &r)
+		press(&r, 300, 64 + 44 + 22)
+		// The header is cut at y 80, the button starts at 76.
+		capture(t, &r, 1380, 136)
+		testing.expect_value(t, targets(&r, KIND_PAUSE) + targets(&r, KIND_RESUME), 0)
+		press(&r, RIGHT_X, 78)
+		testing.expect_value(t, r.hub.queued, 0)
+
+		draw(t, &r)
+		press(&r, RIGHT_X, EDIT_Y)
+		if !testing.expect_value(t, r.hub.queued, 1) {return}
+		action, ok := answered(t, &r, .Done)
+		if !ok {return}
+		testing.expect_value(t, action.verb, c.verb)
+		testing.expect_value(t, action.key, key_of("topic:zeta"))
+	}
 }
 
 // An edit result belongs to its topic. Topic row 1 covers y = 108 to 152.
