@@ -33,6 +33,7 @@ class Mutants:
         self.run, self.built = run, {}
 
     def kill(self, variant, tree, package, test, out):
+        """Returns the output of the accepted run, for a caller's diagnostic."""
         key = (variant, package)
         if key not in self.built:
             argv = ["odin", "build", f"odin/{package}", "-build-mode:test", *check_modes.plain(), *clean_tests.FLAGS,
@@ -41,6 +42,7 @@ class Mutants:
             self.built[key] = out
         code, output = self.run([str(self.built[key]), "-tests:" + test], tree)
         rejected(variant, test, code, output)
+        return output
 
 
 def controls():

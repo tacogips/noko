@@ -2,16 +2,24 @@
 """Native checks of `noko send` and `noko drone` with fixture agents
 (docs/migration/noko-delegate-agents.md, section 12).
 
-Arguments: an absent or empty run directory and one or more noko binaries.
-Every case has a private HOME and private folders below the run directory and
-runs offline agents (fake.py). Expected values are literals from the design or
-computed by Python from the fixture's own text. Every process group that a
-fixture recorded is killed at the end and must be gone. With one binary argument
-and NOKO_DELEGATE_CASES=D4,D7 only those cases run (used by mutations.py).
+usage: check.py [--cases D4,D7] EMPTY_DIR NOKO...
+
+Without --cases every case runs for every binary and must complete; no
+environment variable narrows that. --cases is for mutations.py and other
+targeted runs. Every case has a private HOME and private folders below the run
+directory and runs offline agents (fake.py). Expected values are literals from
+the design or computed by Python from the fixture's own text. Every command is
+an owned child. A fixture and its child hold a lock in the agent's folder and end
+when that folder has the file `closed`, so their end is witnessed and no PID is
+signalled. tests/adapters_test.py is the control of this ownership.
+
+Exit 0 is a pass and exit 1 a run that completed and saw wrong behaviour. Exit 3
+is an invalid run, which says nothing about the product: an unexpected signal,
+a missing prerequisite, an exception, an incomplete case or a failed cleanup.
+The last line, printed after the cleanup, is the record that mutations.py reads.
 """
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -20,26 +28,61 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-RUN = Path(sys.argv[1]).resolve()
-BINARIES = [Path(p).resolve() for p in sys.argv[2:] if p]  # the optimized build is empty outside a release check
-ONLY = [c for c in os.environ.get("NOKO_DELEGATE_CASES", "").split(",") if c]
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import owned  # noqa: E402
+import verdicts  # noqa: E402
+
+RUN = None  # the run folder, set by main
+# One line that a command announces itself with.
+LINE_SECONDS = 40.0
+# A sender that is told to stop is inside one bounded command at most.
+SENDER_SECONDS = 120.0
 FAKE = (Path(__file__).resolve().parent / "fake.py").read_text(encoding="utf-8")
 LIMIT = 1048576
+RECORD = "delegate_agents: record "
 
 failures = []
+# What each failed check saw, for the verdict of a mutation control.
+observations = []
+# Why the run is not a verdict.
+invalid = []
 checked = 0
 lock = threading.Lock()
-groups = set()
 worlds = []
 
 
-def check(cond, what, detail=""):
+class Missing(Exception):
+    """A prerequisite of a case does not hold, so its checks would mean nothing."""
+
+
+def check(cond, what, detail="", observed=None):
     global checked
     with lock:
         checked += 1
         if not cond:
             failures.append(what)
+            observations.append({"check": what, "observed": observed})
             print(f"FAIL: {what} {str(detail)[:1500]}", flush=True)
+
+
+def require(cond, what, detail=""):
+    check(cond, what, detail)
+    if not cond:
+        raise Missing(what)
+
+
+def spoil(why):
+    with lock:
+        invalid.append(why)
+        print(f"INVALID: {why[:1500]}", flush=True)
+
+
+def record(jobs, completed, binaries):
+    """The final line: the cases, what failed with what it saw, and why the run
+    would be invalid."""
+    with lock:
+        return RECORD + json.dumps({"binaries": binaries, "jobs": jobs, "completed": completed, "checks": checked,
+                                    "failed": observations, "invalid": invalid}, sort_keys=True)
 
 
 class Agent:
@@ -76,6 +119,17 @@ class Agent:
     def release(self):
         Path(f"{self.exe}.release").touch()
 
+    def ended(self, seconds=10.0):
+        """True once no fixture of this agent, nor a child of one, runs. Asked
+        before World.close, so that a failed cancellation is not hidden."""
+        if not (self.dir / "fixture.lock").exists():
+            return False
+        try:
+            owned.wait_unlocked(self.dir, seconds)
+        except owned.RaceFailed:
+            return False
+        return True
+
 
 class World:
     def __init__(self, name):
@@ -95,14 +149,57 @@ class World:
         return {"PATH": "/usr/bin:/bin", "HOME": str(self.home), "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
 
     def noko(self, binary, *args, cwd=None, timeout=90):
-        return subprocess.run([str(binary), *map(str, args)], cwd=cwd or self.work, env=self.env(),
+        done = subprocess.run([str(binary), *map(str, args)], cwd=cwd or self.work, env=self.env(),
                               capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        if done.returncode < 0:
+            spoil(f"signal {-done.returncode} ended {args[:2]}")
+        return done
 
     def start(self, binary, *args, cwd=None):
         proc = subprocess.Popen([str(binary), *map(str, args)], cwd=cwd or self.work, env=self.env(),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.processes.append(proc)
         return proc
+
+    def line(self, proc):
+        """The next stderr line of a started command, under one deadline, read
+        from the pipe without a buffer, so that the rest stays for finish. A
+        command that does not write one is reaped before this raises."""
+        try:
+            return owned.started(proc, lambda p: owned.read_line(p.stderr, LINE_SECONDS))
+        except BaseException:
+            self.processes.remove(proc)
+            raise
+
+    def finish(self, proc, seconds=60, killed=False):
+        """Collects a started command once. With killed the caller ended it with
+        SIGKILL, and no other end is expected."""
+        self.processes.remove(proc)
+        ended = owned.settle(proc, seconds)
+        if ended.timed_out or ended.errors:
+            raise owned.RaceFailed(owned.evidence("command", ended))
+        if killed and ended.code != -signal.SIGKILL:
+            spoil(f"the killed command ended with {ended.code}")
+        elif not killed and ended.code < 0:
+            spoil(f"signal {-ended.code} ended a held command")
+        return subprocess.CompletedProcess(proc.args, ended.code, ended.out, ended.err)
+
+    def reap(self):
+        """Ends and collects the commands that are still held."""
+        held, self.processes = self.processes, []
+        return [error for left in owned.reap(held) for error in left.errors]
+
+    def close(self):
+        """The cleanup after every product check. Publishes the end to the
+        fixtures of every agent, reaps the commands, then waits for the
+        fixtures' exit. Returns what went wrong."""
+        errors = []
+        for agent in self.agents:
+            owned.guarded(errors, f"close {agent.dir.name}", (agent.dir / "closed").touch)
+        errors += self.reap()
+        for agent in self.agents:
+            owned.guarded(errors, f"fixtures of {agent.dir.name}", lambda: owned.wait_unlocked(agent.dir))
+        return errors
 
     def claude(self, scenario="ok", answer=None, model="fixture-model", **kw):
         agent = Agent(self, "claude", scenario, answer, **kw)
@@ -145,36 +242,6 @@ def wait(predicate, seconds=40.0):
     return predicate()
 
 
-def finish(proc, seconds=60):
-    out, err = proc.communicate(timeout=seconds)
-    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
-
-
-def note_groups(world):
-    for agent in world.agents:
-        for r in agent.records():
-            if "pgid" in r:
-                with lock:
-                    groups.add(r["pgid"])
-
-
-def group_gone(pgid):
-    def gone():
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            return True
-        except PermissionError:
-            return False
-        return False
-    return wait(gone, 10.0)
-
-
-def only_group(world, agent):
-    launches = agent.launches()
-    return launches[0]["pgid"] if launches else 0
-
-
 def running(world):
     """True once a drone row reads Running (state 2)."""
     return [r for r in world.rows() if r["state"] == 2]
@@ -212,7 +279,6 @@ def d1(binary, tag):
         world = World(f"{tag}-d1-{kind}")
         agent, args, model, _ = prepare(world, kind)
         r = world.send(binary, "say it", args)
-        note_groups(world)
         name = agent.exe.name
         label = f"D1 {kind}"
         check(r.returncode == 0 and r.stdout == f"answer-of-{name}".encode(), label, (r.returncode, r.stdout, r.stderr))
@@ -230,7 +296,6 @@ def d2(binary, tag):
         world = World(f"{tag}-d2-{i}")
         agent, args, _, _ = prepare(world, kind, level)
         r = world.send(binary, "say it", args)
-        note_groups(world)
         label = f"D2 {kind} {level}"
         check(r.returncode == 0 and len(agent.launches()) == 1, label, r.stderr)
         if not agent.launches():
@@ -261,7 +326,6 @@ def d3(binary, tag):
     stored = world.noko(binary, "model", "default", "set", "--route", "claude-code", "stored-model-7")
     check(stored.returncode == 0, "D3 store a default", stored.stderr)
     r = world.send(binary, "say it", args)
-    note_groups(world)
     check(r.returncode == 0 and agent.launches() and "stored-model-7" in agent.launches()[0]["argv"],
           "D3 the stored default reaches the agent", (r.returncode, r.stderr))
 
@@ -272,10 +336,10 @@ def d4(binary, tag):
     world = World(f"{tag}-d4")
     agent, args = world.claude()
     r = world.send(binary, "say it", args)
-    note_groups(world)
     drone = drone_of(r.stderr)
     seen = [x["rows"] for x in agent.records() if "rows" in x]
-    check(r.returncode == 0 and seen == [[[drone, 1]]], "D4 the row is Starting when the agent starts", (seen, r.stderr))
+    check(r.returncode == 0 and seen == [[[drone, 1]]], "D4 the row is Starting when the agent starts", (seen, r.stderr),
+          {"seen": seen, "drone": drone, "launches": len(agent.launches())})
     rows = world.rows()
     check(len(rows) == 1 and rows[0]["state"] == 3, "D4 settled once as completed", rows)
 
@@ -289,7 +353,6 @@ def d5(binary, tag):
         world = World(f"{tag}-d5-{fmt}")
         agent, args = world.claude(answer=text)
         r = world.send(binary, "say it", args, "--output", fmt)
-        note_groups(world)
         lines = r.stderr.decode().splitlines()
         rows = world.rows()
         drone = rows[0]["id"] if rows else ""
@@ -338,7 +401,6 @@ def d6(binary, tag):
         world = World(f"{tag}-d6-{scenario}")
         agent, args = world.claude(scenario)
         r = world.send(binary, "say it", args)
-        note_groups(world)
         drone = drone_of(r.stderr)
         rows = world.rows()
         check(r.returncode == 1 and r.stdout == b"" and f"drone {drone} ended: {state}: ".encode() in r.stderr,
@@ -355,7 +417,6 @@ def d7(binary, tag):
         world = World(f"{tag}-d7-{name}")
         agent, args = world.claude(answer=text)
         r = world.send(binary, "say it", args)
-        note_groups(world)
         total = len(text.encode())
         rows = world.rows()
         label = f"D7 {name}"
@@ -367,7 +428,8 @@ def d7(binary, tag):
         want = f"noko: drone {drone}: answer truncated: {kept} of {total} bytes stored\n".encode()
         check(r.returncode == 1 and len(r.stdout) == kept and r.stdout == text.encode()[:kept] and want in r.stderr,
               label, (r.returncode, len(r.stdout), r.stderr[-400:]))
-        check(len(rows) == 1 and rows[0]["state"] == 4 and rows[0]["length"] == kept, label + " row", rows)
+        check(len(rows) == 1 and rows[0]["state"] == 4 and rows[0]["length"] == kept, label + " row", rows,
+              {"rows": rows})
         record, _ = world.status(binary, drone)
         check(record.get("truncated") is True and record.get("answer_total_bytes") == total, label + " record", record)
         js = world.noko(binary, "drone", "status", drone, "--follow", "--output", "jsonl")
@@ -378,7 +440,6 @@ def d7(binary, tag):
     world = World(f"{tag}-d7-jsonl")
     agent, args = world.claude(answer="b" * (LIMIT + 2))
     r = world.send(binary, "say it", args, "--output", "jsonl")
-    note_groups(world)
     kinds = [json.loads(line)["type"] for line in r.stdout.decode().splitlines()]
     check(r.returncode == 1 and "truncated" in kinds and "completed" not in kinds, "D7 jsonl has no completed", kinds)
 
@@ -389,13 +450,13 @@ def d8(binary, tag):
     world = World(f"{tag}-d8")
     agent, args = world.claude("stall")
     proc = world.start(binary, "send", "say it", "--authorize-launch", *args)
-    check(wait(lambda: running(world)) and wait(lambda: agent.launches()), "D8 the drone runs")
-    note_groups(world)
+    require(wait(lambda: running(world)) and wait(lambda: agent.launches()), "D8 the drone runs")
     proc.kill()
-    finish(proc)
+    world.finish(proc, killed=True)
     drone = world.rows()[0]["id"]
     record, r = world.status(binary, drone)
-    check(record.get("state") == "Unknown" and record.get("reason") == "owner_lost", "D8 owner lost", (record, r.stderr))
+    check(record.get("state") == "Unknown" and record.get("reason") == "owner_lost", "D8 owner lost", (record, r.stderr),
+          {"code": r.returncode, "state": record.get("state"), "reason": record.get("reason")})
     host = world.noko(binary, "send", "--serve", "--once")
     check(host.returncode == 0, "D8 host pass", host.stderr)
     record, _ = world.status(binary, drone)
@@ -413,25 +474,24 @@ def d9(binary, tag):
         world = World(f"{tag}-d9-{how}")
         agent, args = world.claude("stall_with_child")
         proc = world.start(binary, "send", "say it", "--authorize-launch", *args)
-        check(wait(lambda: running(world)) and wait(lambda: any("child" in r for r in agent.records())),
-              f"D9 {how} the drone runs")
-        note_groups(world)
-        group = only_group(world, agent)
+        require(wait(lambda: running(world)) and wait(lambda: any("child" in r for r in agent.records())),
+                f"D9 {how} the drone runs")
         drone = world.rows()[0]["id"]
         if how == "command":
             cancel = world.noko(binary, "drone", "cancel", drone)
             check(cancel.returncode == 0 and cancel.stdout == b"Status: Cancelled\n", "D9 cancel command",
-                  (cancel.returncode, cancel.stdout, cancel.stderr))
-            r = finish(proc)
+                  (cancel.returncode, cancel.stdout, cancel.stderr),
+                  {"code": cancel.returncode, "stdout": cancel.stdout.decode("utf-8", "replace")})
+            r = world.finish(proc)
             check(r.returncode == 1 and f"drone {drone} ended: Cancelled".encode() in r.stderr, "D9 sender", r.stderr)
         else:
             proc.send_signal(signal.SIGINT)
-            r = finish(proc)
+            r = world.finish(proc)
             check(r.returncode == 1 and f"interrupted; drone {drone}".encode() in r.stderr, "D9 interrupt",
                   (r.returncode, r.stderr))
         record, _ = world.status(binary, drone)
         check(record.get("state") == "Cancelled", f"D9 {how} state", record.get("state"))
-        check(group != 0 and group_gone(group), f"D9 {how} the process group is gone", group)
+        check(agent.launches() and agent.ended(), f"D9 {how} the agent and its child are gone")
         check(len(agent.launches()) == 1, f"D9 {how} one launch")
 
 
@@ -448,7 +508,7 @@ def d10(binary, tag):
     world = World(f"{tag}-d10-host")
     agent, args = world.claude("gate", answer="from the host")
     host = world.start(binary, "send", "--serve")
-    check(wait(lambda: host.stderr.readline() == b"noko: send: host ready\n"), "D10 host ready")
+    require(world.line(host) == b"noko: send: host ready\n", "D10 host ready")
     second = world.noko(binary, "send", "--serve")
     check(second.returncode == 1 and b"a send host is already running" in second.stderr, "D10 one host", second.stderr)
     r = world.send(binary, "say it", args, "--detach", "--output", "json")
@@ -461,14 +521,12 @@ def d10(binary, tag):
     lines = text.stdout.decode().splitlines()
     check(lines[0] == "topic: topic:alpha" and lines[2] == "placement_node: local" and lines[1].startswith("drone_id: "),
           "D10 text receipt", lines)
-    check(wait(lambda: running(world)), "D10 the host runs it")
+    require(wait(lambda: running(world)), "D10 the host runs it")
     agent.release()
     follow = world.noko(binary, "drone", "status", drone, "--follow")
-    note_groups(world)
     check(follow.returncode == 0 and follow.stdout == b"from the host" and b"Progress: Completed" in follow.stderr,
           "D10 follow", (follow.returncode, follow.stdout, follow.stderr))
     waiting = world.send(binary, "say it", args)
-    note_groups(world)
     check(waiting.returncode == 0 and waiting.stdout == b"from the host", "D10 a waiting send through the host",
           (waiting.returncode, waiting.stderr))
 
@@ -479,14 +537,12 @@ def d10(binary, tag):
         sent = world.send(binary, "say it", stall_args, "--detach", "--output", "json")
         ids.append(json.loads(sent.stdout)["drone_id"])
     check(wait(lambda: len(running(world)) == 4), "D10 four at once", world.rows())
-    note_groups(world)
     host.send_signal(signal.SIGTERM)
-    host = finish(host)
+    host = world.finish(host)
     check(host.returncode == 0, "D10 host exit", (host.returncode, host.stderr))
     states = sorted(r["state"] for r in world.rows() if r["id"] in ids)
     check(states == [0, 6, 6, 6, 6], "D10 cancelled and still queued", states)
-    for launch in agent_stall.launches():
-        check(group_gone(launch["pgid"]), "D10 the group is gone")
+    check(len(agent_stall.launches()) == 4 and agent_stall.ended(), "D10 the agents are gone")
     queued = next(r["id"] for r in world.rows() if r["state"] == 0)
     cancel = world.noko(binary, "drone", "cancel", queued)
     check(cancel.returncode == 0 and cancel.stdout == b"Status: Cancelled\n" and len(agent_stall.launches()) == 4,
@@ -501,16 +557,14 @@ def d11(binary, tag):
     second, second_args = world.claude("gate", answer="second done")
     a = world.start(binary, "send", "say it", "--authorize-launch", *first_args)
     b = world.start(binary, "send", "say it", "--authorize-launch", *second_args)
-    check(wait(lambda: len(running(world)) == 2), "D11 both run", world.rows())
-    note_groups(world)
+    require(wait(lambda: len(running(world)) == 2), "D11 both run", world.rows())
     # The first line a sender prints names its own drone.
-    first_id = drone_of(a.stderr.readline())
+    first_id = drone_of(world.line(a))
     cancel = world.noko(binary, "drone", "cancel", first_id)
     check(cancel.returncode == 0, "D11 cancel one", cancel.stderr)
-    a = finish(a)
+    a = world.finish(a)
     second.release()
-    b = finish(b)
-    note_groups(world)
+    b = world.finish(b)
     check(a.returncode == 1 and b.returncode == 0 and b.stdout == b"second done", "D11 the other still completes",
           (a.returncode, b.returncode, b.stderr))
 
@@ -526,19 +580,18 @@ def d12(binary, tag):
         d.mkdir(mode=0o700)
     held, held_args = world.claude("gate", answer="held")
     owner = world.start(binary, "send", "say it", "--authorize-launch", *held_args, "--working-dir", base)
-    check(wait(lambda: running(world)), "D12 the first drone runs")
-    note_groups(world)
+    require(wait(lambda: running(world)), "D12 the first drone runs")
     first = world.rows()[0]["id"]
     for name, folder, extra, warned in (("same", base, [], True), ("nested", nested, [], True),
                                         ("sibling", sibling, [], False), ("read-only", base, ["--access", "read-only"],
                                                                           False)):
         agent, args = world.claude()
         r = world.send(binary, "say it", args, "--working-dir", folder, *extra)
-        note_groups(world)
         line = f"noko: warning: drone {first} may also write to {folder}\n".encode()
-        check(r.returncode == 0 and (line in r.stderr) == warned, f"D12 {name}", r.stderr)
+        check(r.returncode == 0 and (line in r.stderr) == warned, f"D12 {name}", r.stderr,
+              {"code": r.returncode, "warned": line in r.stderr})
     held.release()
-    check(finish(owner).returncode == 0, "D12 the first drone completes")
+    check(world.finish(owner).returncode == 0, "D12 the first drone completes")
 
 
 # --- D13: refusals cost nothing -----------------------------------------------
@@ -592,8 +645,7 @@ def d15(binary, tag):
     agents = [world.claude(answer=f"n{i}") for i in range(4)]
     procs = [world.start(binary, "send", "say it", "--authorize-launch", *args, "--working-dir", world.work)
              for _, args in agents]
-    results = [finish(p) for p in procs]
-    note_groups(world)
+    results = [world.finish(p) for p in procs]
     check([r.returncode for r in results] == [0] * 4 and [r.stdout for r in results] == [b"n0", b"n1", b"n2", b"n3"],
           "D15 four direct sends", [(r.returncode, r.stderr) for r in results])
     check(all(len(a.launches()) == 1 for a, _ in agents) and all(r["state"] == 3 for r in world.rows()),
@@ -601,7 +653,7 @@ def d15(binary, tag):
     fresh = World(f"{tag}-d15-detach")
     agents = [fresh.claude() for _ in range(4)]
     procs = [fresh.start(binary, "send", "say it", "--authorize-launch", *args, "--detach") for _, args in agents]
-    results = [finish(p) for p in procs]
+    results = [fresh.finish(p) for p in procs]
     check([r.returncode for r in results] == [1] * 4 and
           all(r.stderr == b"detach requires a persistent host\n" for r in results), "D15 detach without a host",
           [r.stderr for r in results])
@@ -610,44 +662,57 @@ def d15(binary, tag):
 
 # --- D16: host start and stop under load ----------------------------------------
 
-def d16(binary, tag):
+def d16(binary, tag, thread_factory=threading.Thread):
     world = World(f"{tag}-d16")
     agent, args = world.claude()
     stop = threading.Event()
-    sent = []
+    sent, broken, busy = [], [], []
 
     def sender():
-        while not stop.is_set() and len(sent) < 60:
-            r = world.send(binary, "say it", args, "--detach", "--output", "json")
-            if r.returncode == 0:
-                sent.append(json.loads(r.stdout)["drone_id"])
-            elif r.stderr != b"detach requires a persistent host\n":
-                check(False, "D16 a sender failed otherwise", r.stderr)
-            time.sleep(0.05)
+        try:
+            while not stop.is_set() and len(sent) < 60:
+                r = world.send(binary, "say it", args, "--detach", "--output", "json")
+                if r.returncode == 0:
+                    sent.append(json.loads(r.stdout)["drone_id"])
+                elif r.stderr != b"detach requires a persistent host\n":
+                    check(False, "D16 a sender failed otherwise", r.stderr)
+                time.sleep(0.05)
+        except Exception as error:  # Judged after the join.
+            broken.append(repr(error))
+            spoil(f"a D16 sender raised: {error!r}")
 
-    threads = [threading.Thread(target=sender) for _ in range(2)]
-    for t in threads:
-        t.start()
-    busy = []
-    for i in range(10):
-        host = world.start(binary, "send", "--serve")
-        first = host.stderr.readline()
-        if first != b"noko: send: host ready\n":
-            busy.append(first)
-        time.sleep(0.3)
-        if i == 0:
-            second = world.noko(binary, "send", "--serve")
-            check(second.returncode == 1 and b"a send host is already running" in second.stderr, "D16 second host",
-                  second.stderr)
-        host.send_signal(signal.SIGINT)
-        r = finish(host)
-        check(r.returncode == 0, "D16 host exit", (r.returncode, r.stderr))
-    stop.set()
-    for t in threads:
-        t.join()
+    threads = []
+    try:
+        for _ in range(2):
+            thread = thread_factory(target=sender, daemon=True)
+            thread.start()
+            threads.append(thread)
+        for i in range(10):
+            host = world.start(binary, "send", "--serve")
+            first = world.line(host)
+            if first != b"noko: send: host ready\n":
+                busy.append(first)
+            time.sleep(0.3)
+            if i == 0:
+                second = world.noko(binary, "send", "--serve")
+                check(second.returncode == 1 and b"a send host is already running" in second.stderr,
+                      "D16 second host", second.stderr)
+            host.send_signal(signal.SIGINT)
+            r = world.finish(host)
+            check(r.returncode == 0, "D16 host exit", (r.returncode, r.stderr))
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join(SENDER_SECONDS)
+        alive = any(thread.is_alive() for thread in threads)
+        check(not alive, "D16 the senders stop")
+        errors = world.reap()
+        check(not errors, "D16 the hosts are collected", errors)
+        if alive or errors:
+            spoil(f"D16 cleanup failed: {errors}")
+    check(not broken, "D16 no sender raised", broken)
     check(not busy, "D16 every host starts", busy)
     last = world.noko(binary, "send", "--serve", "--once", timeout=120)
-    note_groups(world)
     check(last.returncode == 0, "D16 drain", last.stderr)
     rows = world.rows()
     check(sent and len(rows) == len(sent) and not [r for r in rows if r["state"] == 0], "D16 none stays queued",
@@ -665,47 +730,81 @@ CASES = {"D1": d1, "D2": d2, "D3": d3, "D4": d4, "D5": d5, "D6": d6, "D7": d7, "
 
 
 def cleanup():
+    errors = []
     for world in worlds:
-        for proc in world.processes:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-        note_groups(world)
-    for pgid in groups:
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-    left = [pgid for pgid in groups if not group_gone(pgid)]
-    check(not left, "no fixture process group remains", left)
+        errors += world.close()
+    check(not errors, "every command and fixture ended", errors)
+    if errors:
+        spoil(f"cleanup failed: {errors}")
 
 
-def main():
-    assert BINARIES and (not RUN.exists() or not any(RUN.iterdir())), "usage: check.py EMPTY_DIR NOKO..."
+def arguments(argv, environ):
+    """Returns (run folder, binaries, case names) or refuses. argv has no
+    program name."""
+    if environ.get("NOKO_DELEGATE_CASES"):
+        raise verdicts.Rejected("NOKO_DELEGATE_CASES is not read: every case runs; select with --cases")
+    names = list(CASES)
+    if argv[:1] == ["--cases"]:
+        names = argv[1].split(",") if len(argv) > 1 else []
+        if not names or len(set(names)) != len(names) or any(name not in CASES for name in names):
+            raise verdicts.Rejected(f"--cases needs known cases, each once: {names}")
+        argv = argv[2:]
+    if len(argv) < 2:
+        raise verdicts.Rejected("usage: check.py [--cases D4,D7] EMPTY_DIR NOKO...")
+    run = Path(argv[0]).resolve()
+    # The optimized build is an empty argument outside a release check.
+    binaries = [Path(p).resolve() for p in argv[1:] if p]
+    if not binaries or not all(b.is_file() and os.access(b, os.X_OK) for b in binaries):
+        raise verdicts.Rejected(f"missing executable: {argv[1:]}")
+    if run.exists() and (not run.is_dir() or any(run.iterdir())):
+        raise verdicts.Rejected(f"the run folder is not empty: {run}")
+    return run, binaries, names
+
+
+def main(argv, environ):
+    global RUN
+    try:
+        RUN, binaries, names = arguments(argv, environ)
+    except verdicts.Rejected as refusal:
+        print(f"delegate_agents: {refusal}", file=sys.stderr)
+        return 2
     RUN.mkdir(parents=True, exist_ok=True)
-    names = ONLY or list(CASES)
     jobs = []
-    for i, binary in enumerate(BINARIES):
+    for i, binary in enumerate(binaries):
         jobs += [(name, binary, f"b{i}") for name in names]
+    completed = []
 
     def one(job):
         name, binary, tag = job
         try:
             CASES[name](binary, tag)
+            completed.append(job)
         except Exception as error:  # A crashed case is a failure, not a skip.
             import traceback
             check(False, f"{name} raised", "".join(traceback.format_exception(error)))
+            spoil(f"{name} {tag} raised {type(error).__name__}")
 
     try:
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            list(pool.map(one, jobs))
+        # D16 runs two senders of its own, so it runs alone.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(one, [job for job in jobs if job[0] != "D16"]))
+        for job in jobs:
+            if job[0] == "D16":
+                one(job)
     finally:
         cleanup()
+    missing = [f"{name} {tag}" for name, binary, tag in jobs if (name, binary, tag) not in completed]
+    check(not missing, "every case completed", missing)
+    if missing:
+        spoil(f"incomplete cases: {missing}")
+    print(f"delegate_agents: {len(completed)} of {len(jobs)} cases, {len(binaries)} binaries, {len(names)} cases each")
     print(f"delegate_agents: {checked} checks, {len(failures)} failures")
     for name in failures:
         print(f"  {name}")
-    return 1 if failures else 0
+    print(record([[name, tag] for name, _, tag in jobs], [[name, tag] for name, _, tag in completed], len(binaries)),
+          flush=True)
+    return 3 if invalid else 1 if failures else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:], os.environ))

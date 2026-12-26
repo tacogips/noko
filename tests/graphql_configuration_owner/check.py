@@ -5,13 +5,16 @@ usage: check.py NOKO [NOKO...]
 Each binary serves real authenticated loopback requests over one private
 synthetic root. The CLI and every GraphQL mode must see one revision.
 """
-import http.client
 import json
 import os
 import pathlib
 import subprocess
 import sys
 import tempfile
+
+sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
+import one_shot  # noqa: E402
+import owned  # noqa: E402
 
 TOKEN = "0123456789abcdef" * 4
 failures = []
@@ -50,44 +53,42 @@ class Env:
         return json.loads(done.stdout)["data"]["revision"] if done.returncode == 0 else None
 
     def serve(self, args):
-        proc = subprocess.Popen([self.bin, "workflow", "serve", *map(str, args)],
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, env=self.env, cwd=self.base)
-        proc.stdin.write((TOKEN + "\n").encode())
-        proc.stdin.close()
-        line = proc.stdout.readline().decode()
-        if not (line.startswith("http://127.0.0.1:") and line.endswith("/graphql\n")):
-            proc.kill()
-            proc.wait()
-            raise SystemExit(f"server did not start: {args} {line!r}")
-        return proc, int(line.split(":")[2].split("/")[0])
+        """A live host, owned before its secret is fed to it."""
+        host = one_shot.Host([self.bin, "workflow", "serve", *map(str, args)], self.env, self.base, token=TOKEN)
+        if host.port is None:
+            raise owned.RaceFailed(f"server did not start: {args} {host.line!r} {host.failure}")
+        return host
 
-    def post(self, server, document, variables=None):
-        proc, port = server
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    def post(self, host, document, variables=None):
         payload = {"query": document}
         if variables is not None:
             payload["variables"] = variables
-        try:
-            conn.request("POST", "/graphql", json.dumps(payload),
-                         {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
-            body = conn.getresponse().read()
-        finally:
-            conn.close()
-            try:
-                proc.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-            proc.stdout.close()
-            proc.stderr.close()
-        return json.loads(body)
+        answer = host.send(json.dumps(payload), seconds=60.0)
+        if answer.echoed or answer.failure is not None:
+            raise owned.RaceFailed(f"no answer: {answer.failure}")
+        return json.loads(answer.text)
+
+    def kill(self, host):
+        """The deliberate death of a host before its request."""
+        host.collected = True
+        owned.crash(host.proc)
 
     def unified(self, field):
         return ["--configuration", "--profiles", "--profile-dir", self.root, "--allow", field, "--once"]
 
     def ask(self, args, document, variables=None):
         return self.post(self.serve(args), document, variables)
+
+    def contend(self, field, document):
+        """Two live hosts hold the same expectation; the first is asked first."""
+        hosts = []
+        try:
+            for _ in range(2):
+                hosts.append(self.serve(self.unified(field)))
+            return [self.post(host, document) for host in hosts]
+        finally:
+            for host in hosts:
+                host.close()
 
     def mkdir(self, name):
         path = self.base / name
@@ -169,21 +170,14 @@ def scenario(binary):
 
     # Two live processes hold the same expectation. Exactly one commits.
     field = "switchProfileConfiguration"
-    first = env.serve(env.unified(field))
-    second = env.serve(env.unified(field))
-    won = env.post(first, switch_document(7, "other", "default"))
-    lost = env.post(second, switch_document(7, "other", "default"))
+    won, lost = env.contend(field, switch_document(7, "other", "default"))
     check(won.get("data", {}).get(field, {}).get("revision") == 8, "winner", won)
     check(code(lost) == "CONFIGURATION_CONFLICT", "loser", lost)
     check(env.revision() == "8", "exactly one commit")
 
     # A process that dies before its request leaves the store unchanged.
     before = (env.root / ".profiles").read_bytes()
-    proc, _ = env.serve(env.unified(field))
-    proc.kill()
-    proc.wait()
-    proc.stdout.close()
-    proc.stderr.close()
+    env.kill(env.serve(env.unified(field)))
     check((env.root / ".profiles").read_bytes() == before, "killed launch")
     check((env.root / "default" / "settings").read_bytes() == frozen, "older file frozen")
 
@@ -236,21 +230,10 @@ def refusals(binary):
 
     create = "createProfileConfiguration"
     document = mutation(create, 'expectedRevision: 1, expectedProfile: "default", name: "other"')
-    for label, headers in (("wrong bearer", {"Authorization": "Bearer " + "f" * 64}), ("no bearer", {})):
-        proc, port = env.serve(env.unified(create))
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-        try:
-            conn.request("POST", "/graphql", json.dumps({"query": document}),
-                         {**headers, "Content-Type": "application/json"})
-            response = conn.getresponse()
-            response.read()
-            check(response.status == 401, label, response.status)
-        finally:
-            conn.close()
-            proc.kill()
-            proc.wait()
-            proc.stdout.close()
-            proc.stderr.close()
+    for label, headers in (("wrong bearer", {"token": "f" * 64}), ("no bearer", {"auth": False})):
+        answer = env.serve(env.unified(create)).send(json.dumps({"query": document}), seconds=30, **headers)
+        check(not answer.echoed and answer.failure is None and answer.status == 401, label,
+              (answer.status, answer.failure))
     check(env.image() is None and not (env.root / ".adopted").exists(), "refusals do not adopt")
     check(settings.read_bytes() == before, "refusals keep the older settings")
 
@@ -423,12 +406,21 @@ def reference_fixture(binary):
         "workflowDirectories": [path_a, path_z]}}, "public snapshot", doc)
 
 
-if len(sys.argv) < 2 or not os.environ.get("RAVEN_RUN_DIR"):
-    sys.exit("usage: check.py NOKO [NOKO...] with RAVEN_RUN_DIR set")
-for binary in sys.argv[1:]:
-    scenario(binary)
-    refusals(binary)
-    reference_fixture(binary)
-if failures:
-    sys.exit(f"{len(failures)} checks failed")
-print("shared owner acceptance ok")
+
+def main():
+    if len(sys.argv) < 2 or not os.environ.get("RAVEN_RUN_DIR"):
+        sys.exit("usage: check.py NOKO [NOKO...] with RAVEN_RUN_DIR set")
+    try:
+        for binary in sys.argv[1:]:
+            scenario(binary)
+            refusals(binary)
+            reference_fixture(binary)
+    finally:
+        one_shot.close_all()
+    if failures:
+        sys.exit(f"{len(failures)} checks failed")
+    print("shared owner acceptance ok")
+
+
+if __name__ == "__main__":
+    main()

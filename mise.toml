@@ -398,7 +398,7 @@ python -B odin/catalog/check_cli.py "$PWD/$check_noko"
 
 [tasks."verify:graphql-runtime"]
 description = "Verify noko workflow serve --runtime: one-read session wrapper (Lean, Quint replay, off-by-one controls), native tests, and real loopback acceptance against checked and optimized executables"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko-check"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -469,7 +469,7 @@ python -B tests/graphql_events/check.py "$work/events-none/noko" ${check_release
 
 [tasks."verify:graphql-work"]
 description = "Verify noko work serve: pure grant and prefix package (Lean with negative controls, Quint witnesses, production replay and mutants), native host tests, and real loopback acceptance against checked, optimized and shipped executables"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko-check"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -1367,7 +1367,7 @@ python -B odin/eventstore/check.py
 
 [tasks."verify:graphql-control"]
 description = "Verify noko workflow serve --control: pure write-authority package (Lean, Quint replay, targeted mutants, boundary checks), owner-side and host native tests, and real loopback acceptance against checked and optimized executables"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko-check"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -3837,7 +3837,7 @@ python -B odin/envlive/check.py
 
 [tasks."verify:graphql-configuration"]
 description = "Verify noko workflow serve --configuration: pure grant package (boundaries, consumer and private probe, Lean with negative controls, Quint witnesses, production replay and mutants), native host tests and real loopback acceptance against checked and optimized executables"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -3923,7 +3923,7 @@ python -B tests/graphql_admin_configuration/gate.py
 
 [tasks."verify:configuration-owner"]
 description = "Verify the shared configuration owner: boundaries, store and mount tests, Lean fence proof, Quint model with production replay and mutants, and cross-mode acceptance of the debug and speed CLIs"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite", "build:http-tls"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -5316,6 +5316,9 @@ shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 python -B tests/verdicts_test.py
+# Ownership and verdict controls of the delegate, GraphQL and passkey harnesses.
+python -B tests/adapters_test.py
+python -B -O tests/adapters_test.py
 '''
 
 [tasks."verify:specialist-serve"]
@@ -5609,7 +5612,7 @@ python -B tests/container_ops/check.py
 
 [tasks."verify:web-auth-accounts"]
 description = "Verify passkey account routes and credential revocation: boundaries, Lean, checked tests, Quint witnesses with production replay and built mutants, and the real debug and speed noko serve and auth over loopback"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite", "build:http-tls"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -5921,7 +5924,7 @@ python -B tests/model_discovery/check.py "$d/cli" "$d/noko-debug" "${check_relea
 
 [tasks."verify:delegate-agents"]
 description = "Verify noko send and noko drone with real agent launches: boundaries, Lean, Quint replay, unit tests, the debug and speed CLIs with fixture agents, and mutation controls"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-check"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -5949,10 +5952,11 @@ for witness in completed lost cancelQueued cancelRunning race; do
 done
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in delegate:8 delegate/store:11 delegate/agent:4; do
-    package="${row%:*}"; count="${row#*:}"
-    name="$(echo "$package" | tr / -)"
-    out=$(odin test "odin/$package" -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$d/$mode/$name-tests" 2>&1) || { echo "$out"; exit 1; }
+  # The binaries stay under their package names, with state changes logged, for the
+  # exact selections of mutations.py (tests/clean_tests.py).
+  for row in delegate:delegate:8 delegate/store:delegatestore:11 delegate/agent:delegateagent:4; do
+    package="${row%%:*}"; rest="${row#*:}"; name="${rest%:*}"; count="${rest#*:}"
+    out=$(odin test "odin/$package" -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_LOG_STATE_CHANGES=true -out:"$d/$mode/$name-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
     echo "$out" | grep -Eq "Finished $count tests"
   done
@@ -5962,7 +5966,7 @@ if [ -n "$check_release" ]; then
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,delegate,delegateagent,delegatestore -o:speed -out:"$d/noko-speed"
 fi
 python -B "$suite/check.py" "$d/cli" "$d/noko-debug" "${check_release:+$d/noko-speed}"
-python -B "$suite/mutations.py" "$d/mutations"
+python -B "$suite/mutations.py" "$d/mutations" "$d/none"
 '''
 
 [tasks."verify:research-mesh"]
