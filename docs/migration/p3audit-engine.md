@@ -134,3 +134,92 @@ odin test "$scratch_package" "$MODE" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -
 | 12 | runstore 0 | Constructor allocation sweeps |
 
 Probes trapped unsafe continuations before dereference and reclaimed observed leftovers. The scratch driver collected child exits even when an assertion failed. Its own exit 0 for probes 2–12 does not override any child failure. No scratch change is a proposed source patch or a passing acceptance gate. The unexercised rows identified above, permanent regression and mutation controls, independent design review, implementation, fresh checks and independent implementation review remain open.
+
+## Implementation and regression evidence
+
+The implementation is based on the approved design at
+`61e3c289f8fcd82c3834a29be9541fb2805110b2`. Each test keeps its existing
+selection name and uses private fixture paths. Allocation probes record live
+identities and allocation sizes through the test allocator. Odin's unsized
+`free(ptr)` supplies zero for the size, so the probes resolve the identity and
+forward the recorded size for that call.
+
+| Finding | Implementation and observation |
+| --- | --- |
+| ENG-R086 | The issue fixture immediately owns its host and transfers it once. The refusal rows sweep Session, Prompt_Live, Progress_State, Effect_Pool and Runner. A separate return immediately after attach exercises that teardown boundary. Each row checks four host releases, no open fixture descriptors, and empty allocation tracking. The existing one-millisecond issue row and the three stopped rows still run. |
+| ENG-R093 | Replay and singleton create share checked workspace construction. Each refusal row reaches the requested allocation, unwinds its prefix, makes no create call, leaves the cursor and prior workspace unchanged, and finds no new run directory. The existing success and release-failure cases exercise the completed workspace sets. |
+| ENG-R094 | Family, review and V2 refuse every allocation through their full clean counts of nine, five and four. The non-allocation rows cover directory creation, open, metadata, shape/header where applicable, owner acquisition and V2 create after acquisition. Published pairs use stable owner storage. Teardown checks the root, the owner descriptors when acquired, and directory removal. |
+| ENG-R095 | The V2 creation test re-executes its own selection with private stdin. The child exercises clean create, plan refusal and second workspace refusal using a real acquired descriptor zero. It checks closure before reuse, a sentinel across repeated finish, and the original stdin identity across cleanup of a fresh rig. The parent runs the original V1 and V2 assertions and checks the child exit and all three completion records. |
+| ENG-R105 | The separate unread-input buffer is filled and verified before the second child launch. Explicit OOM and nil-without-error reach zero launches. The original 500 ms partial write and one reap still run. |
+| ENG-R108 | Both idle-reader modes exercise fill, dup, thread refusal and successful join. Blocking mode also exercises failure to restore the requested blocking mode. The cases check the operation prefix, valid unchanged flags on success, and exact close counts for both endpoints and the alias. |
+| ENG-R141 | The previously repaired staging paths remain separate. The standalone comparison in `completion/engine-standalone-layout.log` exited 0 with both links and fanout input resolved, a separate executable path, and the original arming assignment intact. |
+| ENG-R146 | Cancel and monitor run real private script refusal rows for failed write, one-byte prefix and reported close failure after a real close. The rows check the written length, one close and zero subsequent parse or execute calls. Cancel also exercises Report refusal while an owner is held. Git sweeps 13 allocations from path setup through saved revision and digest, including output copies and the child record, and refuses incomplete argv before allocation. Cleanup checks each saved output and exercises capture-copy refusal. The existing product release counts and verdict assertions run on clean fixtures. |
+
+The approved V2 design's file list omitted two direct constructors of
+`V2_Rig` in `odin/runstore/contract_matrix_test.odin`. The focused
+`test:runstore` retry exposed 11 leaked workspaces across
+`matrix_rows_round_trip_and_refuse_wrong_bindings` and
+`matrix_unsupported_bindings_reserve_nothing` because both bypassed root and
+allocator registration. Both callers now acquire through the same V2 helper and
+allocate checked workspaces. The failure is in
+`checks.7v7f501c/test-runstore.log` (exit 1). The next run passed all 291 native
+tests, the Lean proof, Quint replay and controls in
+`checks.7t_ukd_v/test-runstore.log` (exit 0). Production code, proof and model
+sources, CLI expectations, and gate definitions retain the reviewed revision.
+
+Scratch negative controls in `completion/engine-controls/` run one existing
+selection each with a private HOME and fatal memory tracking. Their final
+Odin exits are 1. The logs show the relevant assertion for skipped prompt
+progress release, leaked workspace prefix, incomplete family/review/V2 pair,
+skipped descriptor-zero release, an early second launch, an early dup,
+swallowed cancel and monitor script write/close failures, incomplete Git argv,
+and failed cleanup capture.
+
+The final scratch control manifest is `completion/engine-controls/results.json`.
+All 12 selected cases reached their expected assertion. AddressSanitizer and
+ThreadSanitizer each passed six focused runhost cases, six focused runstore
+cases, and both idle-reader cases. Their complete logs and individual exits are
+in `completion/engine-host-store-sanitizers.json` and
+`completion/engine-cli-sanitizers-retry.json`.
+
+The focused package retries finished with runner exit 0. Runhost completed at
+`checks.98lrb4p7/test-runhost.log` after the intermediate attempts at
+`checks.d8ynxcx6/test-runhost.log` and `checks.bcnwuui6/test-runhost.log` (exit 1).
+The first built while the V2 helper extraction was incomplete. The second
+caught an untyped script constant in a byte-slice conversion. Both causes were
+corrected before the successful retry. The checkout manifest
+`completion/engine-implementation-inputs.json` records the modified Odin inputs
+on the approved design commit for the combined run.
+
+The Lean gates checked the approved Runhost, Runstore and Planhost contracts.
+The Runhost and Runstore axiom audits covered 384 and 289 theorems respectively.
+The fixture allocation and descriptor lifetimes are exercised by the native
+tests and sanitizers.
+
+Quint and the production replayers covered 1,000 runhost traces and eight
+directed runstore traces with zero leaks and bad frees. Planhost replayed five
+directed and 100 random traces and passed its 1,000-sample invariant check.
+The combined run's runstore evidence in `runstore-check.evcclnbb/` includes
+`directed-none.log` (exit 0), `unarmed-cleanup.log` (exit 1, step 3),
+`unarmed-pending_cleanup.log` (exit 1, step 4), and `mutation.log` (exit 0).
+The refusal reader verified both `lateFail / ACTION_REJECTED` footers.
+
+### Combined verification
+
+```sh
+mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/completion/engine-implementation.json test:runhost test:runstore test:planhost verify:safety
+```
+
+The runner finished with exit 0 on `61e3c289f8fcd82c3834a29be9541fb2805110b2` with the local
+fixture edits. The final Odin inputs match the recorded manifest. The
+independent gate owns the implementation commit and its subsequent run.
+
+| Check | Exit | Complete log |
+| --- | --- | --- |
+| `test:runhost` | 0 | `/Volumes/NVME 4TB/builds/raven/r1-p3audit-engine-dea8e2c91e706932/checks.43oligcg/test-runhost.log` |
+| `test:runstore` | 0 | `/Volumes/NVME 4TB/builds/raven/r1-p3audit-engine-dea8e2c91e706932/checks.43oligcg/test-runstore.log` |
+| `test:planhost` | 0 | `/Volumes/NVME 4TB/builds/raven/r1-p3audit-engine-dea8e2c91e706932/checks.43oligcg/test-planhost.log` |
+| `verify:safety` | 0 | `/Volumes/NVME 4TB/builds/raven/r1-p3audit-engine-dea8e2c91e706932/checks.43oligcg/verify-safety.log` |
+| `verify:packages` | 0 | `/Volumes/NVME 4TB/builds/raven/r1-p3audit-engine-dea8e2c91e706932/checks.43oligcg/builds.log` |
+
+Runner report at `/Volumes/NVME 4TB/builds/raven/r1-p3audit-engine-dea8e2c91e706932/completion/engine-implementation.json`.

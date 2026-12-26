@@ -50,15 +50,51 @@ coverage_hold :: proc(fd: posix.FD, owner: ^Owner, token: ^u64, steps := Coverag
 }
 
 @(private)
-coverage_root :: proc(t: ^testing.T, owner: ^Owner, token: ^u64, prefix: string) -> (root: posix.FD, meta: Metadata, ok: bool) {
+coverage_root :: proc(t: ^testing.T, owner: ^Owner, token: ^u64, prefix: string, saved_path: ^[18]u8 = nil, audit: ^Fixture_Root_Audit = nil) -> (root: posix.FD, meta: Metadata, ok: bool) {
  path := [18]u8{'.','r','a','v','e','n','/',0,0,0,0,0,0,0,0,0,0,0}
  copy(path[7:], prefix)
  copy(path[7+len(prefix):], "XXXXXX")
+ if !fixture_stage(audit, .Directory) {return -1, {}, false}
  if posix.mkdtemp(&path[0]) == nil {testing.expect(t, false); return -1, {}, false}
+ if audit != nil {audit.path = path}
+ if !fixture_stage(audit, .Open) {
+  audit.removed = posix.rmdir(cstring(&path[0])) == .OK
+  return -1, {}, false
+ }
  opened := posix.open(cstring(&path[0]), {.DIRECTORY})
- if opened < 0 {testing.expect(t, false); return -1, {}, false}
- root, meta, ok = coverage_hold(opened, owner, token)
- testing.expect(t, ok, "the fixture owner")
+ if opened < 0 {
+  if saved_path != nil {posix.rmdir(cstring(&path[0]))}
+  testing.expect(t, false)
+  return -1, {}, false
+ }
+ steps := Coverage_Steps{fd_metadata, acquire, coverage_close}
+ if audit != nil {
+  audit.fd = opened
+  steps.close = counted_coverage_close
+  coverage_closes = 0
+ }
+ expected_refusal := true
+ if !fixture_stage(audit, .Metadata) {
+  steps.metadata = refused_metadata
+ } else if !fixture_stage(audit, .Acquire) {
+  steps.acquire = refused_acquire
+ } else {
+  expected_refusal = false
+ }
+ root, meta, ok = coverage_hold(opened, owner, token, steps)
+ if audit != nil && !ok {
+  audit.closes = coverage_closes
+  audit.closed = posix.fcntl(opened, .GETFL) < 0 && posix.errno() == .EBADF
+ }
+ if saved_path != nil {
+  if ok {
+   saved_path^ = path
+  } else {
+   removed := posix.rmdir(cstring(&path[0]))
+   if audit != nil {audit.removed = removed == .OK}
+  }
+ }
+ if !expected_refusal {testing.expect(t, ok, "the fixture owner")}
  return
 }
 

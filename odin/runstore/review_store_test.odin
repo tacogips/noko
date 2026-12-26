@@ -1,9 +1,9 @@
 #+test
 package runstore
 
-import "core:mem"
 import "core:sys/posix"
 import "core:testing"
+import "core:mem"
 import fc "../flowcore"
 import rp "../reviewpersist"
 import rs "../runstate"
@@ -32,7 +32,10 @@ Rvs_Blob :: struct {
 // the result reader resolves by reference.
 @(private = "file")
 Rvs :: struct {
+	test: ^testing.T,
 	path: [18]u8,
+	a: mem.Allocator,
+	directory, root_held: bool,
 	root: posix.FD,
 	owner: Owner,
 	token: u64,
@@ -59,61 +62,98 @@ rvs_acquire :: proc(t: ^testing.T, d: ^Rvs) -> bool {
 	d.owner = {}
 	status: Status
 	d.token, status = acquire(&d.owner, i32(d.root), meta.device, meta.inode)
-	return testing.expect_value(t, status.reason, Reason.None)
+	return testing.expect(t, d.token != 0 && status.reason == .None)
 }
 
 @(private = "file")
-rvs_new :: proc(t: ^testing.T) -> (d: ^Rvs, ok: bool) {
-	d = new(Rvs)
+rvs_new :: proc(t: ^testing.T) -> (^Rvs, bool) {
+	d := rvs_build(t, context.allocator)
+	return d, testing.expect(t, d != nil, "review fixture setup")
+}
+
+@(private = "file")
+rvs_build :: proc(t: ^testing.T, a: mem.Allocator, audit: ^Fixture_Root_Audit = nil) -> ^Rvs {
+	d, err := new(Rvs, a)
+	if err != nil || d == nil {return nil}
+	d.test, d.a = t, a
+	published := false
+	defer if !published {rvs_free(d, audit)}
 	d.path = [18]u8{'.', 'r', 'a', 'v', 'e', 'n', '/', 'r', 'v', 's', '-', 'X', 'X', 'X', 'X', 'X', 'X', 0}
-	if posix.mkdtemp(&d.path[0]) == nil {
-		testing.expect(t, false)
-		free(d)
-		return nil, false
-	}
+	if !fixture_stage(audit, .Directory) {return nil}
+	if posix.mkdtemp(&d.path[0]) == nil {return nil}
+	d.directory = true
+	if audit != nil {audit.path = d.path}
+	if !fixture_stage(audit, .Open) {return nil}
 	d.root = posix.open(cstring(&d.path[0]), {.DIRECTORY})
-	if !testing.expect(t, d.root >= 0) {
-		posix.rmdir(cstring(&d.path[0]))
-		free(d)
-		return nil, false
-	}
-	plan, code := fc.plan_compile(transmute([]u8)string(RVS_PLAN), context.allocator)
-	testing.expect_value(t, code, fc.Code.None)
+	if d.root < 0 {return nil}
+	d.root_held = true
+	if audit != nil {audit.fd, audit.path = d.root, d.path}
+	if !fixture_stage(audit, .Metadata) {return nil}
+	meta, found := fd_metadata(i32(d.root))
+	if !found {return nil}
+	plan, code := fc.plan_compile(transmute([]u8)string(RVS_PLAN), a)
+	if code != .None || plan == nil {return nil}
 	d.plan = plan
-	d.head, d.spare = new(rs.Review_Workspace), new(rs.Review_Workspace)
 	d.header = {
 		base = {identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 16, deadline_ms = 1000},
 		steps = {1, 2, 3, 4}, contract = {0 = 3},
 		max_visits = rp.MAX_VISITS, max_equal = rp.MAX_EQUAL, device = 5, inode = 6,
 	}
-	if code != .None || plan == nil || !rvs_acquire(t, d) {
-		rvs_free(d)
-		return nil, false
+	if !fixture_stage(audit, .Header) {return nil}
+	if !rs.review_header_valid(d.header) {return nil}
+	work, ready := fixture_workspaces(rs.Review_Workspace, 2, a)
+	if !ready {return nil}
+	d.head, d.spare = work[0], work[1]
+	// A mismatched inode makes the real acquire reject after its duplicate open.
+	inode := meta.inode
+	if !fixture_stage(audit, .Acquire) {inode ~= 1}
+	token, status := acquire(&d.owner, i32(d.root), meta.device, inode)
+	d.token = token
+	if token == 0 || status.reason != .None {return nil}
+	if audit != nil {
+		audit.owner_fds = {posix.FD(d.owner.root_fd), posix.FD(d.owner.lock_fd)}
+		audit.owner_held = true
 	}
-	return d, true
+	published = true
+	return d
 }
 
 @(private = "file")
-rvs_free :: proc(d: ^Rvs) {
-	if d.owner.live {close(&d.owner, d.token)}
-	for name in ([?]cstring{
-		"0000000000000007/journal", "0000000000000007/pending",
-		"0000000000000008/journal", "0000000000000008/pending",
-		"0000000000000009/journal", "0000000000000009/pending",
-	}) {
-		posix.unlinkat(d.root, name, {})
+rvs_free :: proc(d: ^Rvs, audit: ^Fixture_Root_Audit = nil) {
+	if d.owner.live {
+		status := close(&d.owner, d.token)
+		testing.expect_value(d.test, status.reason, Reason.None)
+		if audit != nil {audit.owner_closed = status.reason == .None && !d.owner.live}
 	}
-	for name in ([?]cstring{"0000000000000007", "0000000000000008", "0000000000000009"}) {
-		posix.unlinkat(d.root, name, {.REMOVEDIR})
+	if d.root_held {
+		for name in ([?]cstring{
+				"0000000000000007/journal", "0000000000000007/pending",
+				"0000000000000008/journal", "0000000000000008/pending",
+				"0000000000000009/journal", "0000000000000009/pending",
+			}) {
+			fixture_unlink(d.test, d.root, name, {})
+		}
+		for name in ([?]cstring{"0000000000000007", "0000000000000008", "0000000000000009"}) {
+			fixture_unlink(d.test, d.root, name, {.REMOVEDIR})
+		}
+		fixture_unlink(d.test, d.root, "owner.lock", {})
+		closed := posix.close(d.root)
+		testing.expect_value(d.test, closed, posix.result.OK)
+		if audit != nil {
+			audit.closes += 1
+			audit.closed = closed == .OK
+		}
 	}
-	posix.unlinkat(d.root, "owner.lock", {})
-	posix.close(d.root)
-	posix.rmdir(cstring(&d.path[0]))
+	if d.directory {
+		removed := posix.rmdir(cstring(&d.path[0]))
+		testing.expect_value(d.test, removed, posix.result.OK)
+		if audit != nil {audit.removed = removed == .OK}
+	}
 	for i in 0..<d.blob_n {delete(d.blobs[i].data)}
-	free(d.head)
-	free(d.spare)
-	if d.plan != nil {fc.plan_release(&d.plan)}
-	free(d)
+	work := [2]^rs.Review_Workspace{d.head, d.spare}
+	fixture_free_workspaces(work[:], d.a)
+	fc.plan_release(&d.plan)
+	free(d, d.a)
 }
 
 @(private = "file")
@@ -283,6 +323,29 @@ rvs_revision :: proc(d: ^Rvs) -> u64 {
 
 @(test)
 review_store_creates_appends_and_reopens :: proc(t: ^testing.T) {
+	for stage in ([5]Fixture_Stage{.Directory, .Open, .Metadata, .Header, .Acquire}) {
+		audit := Fixture_Root_Audit{fd = -1, refuse = stage}
+		candidate := rvs_build(t, context.allocator, &audit)
+		testing.expect(t, candidate == nil)
+		if candidate != nil {rvs_free(candidate, &audit)}
+		testing.expect_value(t, audit.last, stage)
+		fixture_check_root(t, audit, stage != .Directory && stage != .Open)
+	}
+	for at in 1..=6 {
+		f := Fixture_Alloc{backing = context.allocator, fail_at = at}
+		audit := Fixture_Root_Audit{fd = -1}
+		candidate := rvs_build(t, {fixture_allocate, &f}, &audit)
+		testing.expect_value(t, candidate != nil, at == 6)
+		if candidate != nil {
+			result, _ := review_create(&candidate.owner, candidate.token, candidate.header, candidate.plan, candidate.head)
+			testing.expect_value(t, result.status.reason, Reason.None)
+			rvs_free(candidate, &audit)
+		}
+		testing.expect_value(t, f.calls, min(at, 5))
+		testing.expect(t, f.live == 0 && f.bad == 0)
+		fixture_check_root(t, audit, at > 1)
+	}
+
 	d, ok := rvs_new(t)
 	if !ok {return}
 	defer rvs_free(d)
@@ -494,12 +557,14 @@ review_store_rejects_other_bindings_roles_and_versions :: proc(t: ^testing.T) {
 
 	// An ordinary journal is not a review journal and the reverse holds too.
 	ordinary_plan, code := fc.plan_compile(transmute([]u8)string(RVS_ORDINARY_PLAN), context.allocator)
-	if !testing.expect_value(t, code, fc.Code.None) {return}
+	if !testing.expect(t, code == .None && ordinary_plan != nil) {return}
 	defer fc.plan_release(&ordinary_plan)
 	plain := rs.Header{identity = {run_id = 9, definition = {0 = 1}, policy = {0 = 2}}, limit = 1, deadline_ms = 10}
-	workspace, scratch := new(rs.Workspace), new(rs.Workspace)
-	defer free(workspace)
-	defer free(scratch)
+	work, ready := fixture_workspaces(rs.Workspace, 2)
+	if !testing.expect(t, ready) {return}
+	defer fixture_free_workspaces(work[:], context.allocator)
+	defer if d.owner.live {close(&d.owner, d.token)}
+	workspace, scratch := work[0], work[1]
 	made, _ := create(&d.owner, d.token, plain, {plan = ordinary_plan, identity = plain.identity}, workspace)
 	if !testing.expect_value(t, made.status.reason, Reason.None) {return}
 	kind, _ := classify_run(&d.owner, d.token, 9)

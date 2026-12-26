@@ -5,6 +5,10 @@ import rs "../runstate"
 import fc "../flowcore"
 import "core:sys/posix"
 import "core:testing"
+import "core:mem"
+import "core:os"
+import "core:fmt"
+import "core:strings"
 
 V2_SINGLE :: `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
 
@@ -41,9 +45,10 @@ v2_build_image :: proc(header: rs.Header, header_contract: Contract, records: []
 // Reserve, Dispatch and the reconcile decision for one literal step.
 @(private)
 v2_records :: proc(t: ^testing.T, plan: ^fc.Plan, h: rs.Header) -> (records: [3]rs.Record, ok: bool) {
-	a, b := new(rs.Workspace), new(rs.Workspace)
-	defer free(a)
-	defer free(b)
+	work, ready := fixture_workspaces(rs.Workspace, 2)
+	if !testing.expect(t, ready) {return}
+	defer fixture_free_workspaces(work[:], context.allocator)
+	a, b := work[0], work[1]
 	if !testing.expect(t, rs.create_v2(a, plan, h)) {return}
 	current, scratch := a, b
 	for i in 0..<2 {
@@ -124,9 +129,10 @@ v2_images_reject_mixed_versions_and_forged_decisions :: proc(t: ^testing.T) {
 	h := v2_header()
 	records, ok := v2_records(t, plan, h)
 	if !ok {return}
-	a, b := new(rs.Workspace), new(rs.Workspace)
-	defer free(a)
-	defer free(b)
+	work, ready := fixture_workspaces(rs.Workspace, 2)
+	if !testing.expect(t, ready) {return}
+	defer fixture_free_workspaces(work[:], context.allocator)
+	a, b := work[0], work[1]
 
 	good, built := v2_build_image(h, .V2, records[:], .V2, -1, .V2)
 	if !testing.expect(t, built) {return}
@@ -182,9 +188,10 @@ v2_images_reject_mixed_versions_and_forged_decisions :: proc(t: ^testing.T) {
 // Reserve, Dispatch and the live loss event for one literal step.
 @(private)
 v2_loss_records :: proc(t: ^testing.T, plan: ^fc.Plan, h: rs.Header) -> (records: [3]rs.Record, ok: bool) {
-	a, b := new(rs.Workspace), new(rs.Workspace)
-	defer free(a)
-	defer free(b)
+	work, ready := fixture_workspaces(rs.Workspace, 2)
+	if !testing.expect(t, ready) {return}
+	defer fixture_free_workspaces(work[:], context.allocator)
+	a, b := work[0], work[1]
 	if !testing.expect(t, rs.create_v2(a, plan, h)) {return}
 	current, scratch := a, b
 	for i in 0..<3 {
@@ -207,9 +214,10 @@ v2_loss_event_has_versioned_wire_form_and_replays :: proc(t: ^testing.T) {
 	h := v2_header()
 	records, ok := v2_loss_records(t, plan, h)
 	if !ok {return}
-	a, b := new(rs.Workspace), new(rs.Workspace)
-	defer free(a)
-	defer free(b)
+	work, ready := fixture_workspaces(rs.Workspace, 2)
+	if !testing.expect(t, ready) {return}
+	defer fixture_free_workspaces(work[:], context.allocator)
+	a, b := work[0], work[1]
 
 	// The body codec accepts the tag only under the version two contract.
 	body := write_record_body(records[2])
@@ -276,9 +284,13 @@ v2_loss_event_has_versioned_wire_form_and_replays :: proc(t: ^testing.T) {
 // rig is initialized in place and never copied.
 @(private)
 V2_Rig :: struct {
+	test: ^testing.T,
 	owner: Owner,
 	token: u64,
 	root: posix.FD,
+	root_held: bool,
+	path: [18]u8,
+	a_allocator: mem.Allocator,
 	meta: Metadata,
 	plan: ^fc.Plan,
 	h: rs.Header,
@@ -289,34 +301,122 @@ V2_Rig :: struct {
 
 @(private)
 v2_start :: proc(t: ^testing.T, r: ^V2_Rig, json: string, contract: Contract) -> bool {
-	root, meta, ok := coverage_root(t, &r.owner, &r.token, "v2r")
+	return testing.expect(t, v2_build(t, r, json, contract, context.allocator), "V2 fixture setup")
+}
+
+@(private)
+v2_hold_root :: proc(t: ^testing.T, r: ^V2_Rig, prefix: string, a: mem.Allocator,
+	audit: ^Fixture_Root_Audit = nil) -> bool {
+	root, meta, ok := coverage_root(t, &r.owner, &r.token, prefix, &r.path, audit)
 	if !ok {return false}
-	r.root, r.meta = root, meta
-	plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
-	if !testing.expect(t, code == .None && plan != nil) {return false}
-	r.plan = plan
-	r.h = v2_header()
-	r.binding = Binding{plan = plan, identity = r.h.identity, contract = contract}
-	r.a, r.b = new(rs.Workspace), new(rs.Workspace)
-	created, stamp := create(&r.owner, r.token, r.h, r.binding, r.a)
-	if !testing.expect(t, created.status.reason == .None) {return false}
-	r.head, r.scratch, r.stamp = r.a, r.b, stamp
+	r.test, r.root, r.root_held, r.meta, r.a_allocator = t, root, true, meta, a
+	if audit != nil {
+		audit.fd = root
+		audit.path = r.path
+		audit.owner_fds = {posix.FD(r.owner.root_fd), posix.FD(r.owner.lock_fd)}
+		audit.owner_held = true
+	}
 	return true
 }
 
 @(private)
-v2_finish :: proc(r: ^V2_Rig) {
-	close(&r.owner, r.token)
-	if r.root > 0 {
-		posix.unlinkat(r.root, "0000000000000007/pending", {})
-		posix.unlinkat(r.root, "0000000000000007/journal", {})
-		posix.unlinkat(r.root, "0000000000000007", {.REMOVEDIR})
-		posix.unlinkat(r.root, "owner.lock", {})
-		posix.close(r.root)
+v2_build :: proc(t: ^testing.T, r: ^V2_Rig, json: string, contract: Contract, a: mem.Allocator,
+	audit: ^Fixture_Root_Audit = nil) -> bool {
+	if !v2_hold_root(t, r, "v2r", a, audit) {return false}
+	published := false
+	defer if !published {v2_finish(r, audit)}
+	plan, code := fc.plan_compile(transmute([]u8)json, a)
+	if code != .None || plan == nil {return false}
+	r.plan = plan
+	r.h = v2_header()
+	r.binding = Binding{plan = plan, identity = r.h.identity, contract = contract}
+	work, ready := fixture_workspaces(rs.Workspace, 2, a)
+	if !ready {return false}
+	r.a, r.b = work[0], work[1]
+	if !fixture_stage(audit, .Create) {return false}
+	created, stamp := create(&r.owner, r.token, r.h, r.binding, r.a)
+	if created.status.reason != .None {return false}
+	r.head, r.scratch, r.stamp = r.a, r.b, stamp
+	published = true
+	return true
+}
+
+@(private)
+Fixture_Stage :: enum {None, Directory, Open, Metadata, Shape, Header, Acquire, Create}
+
+@(private)
+fixture_stage :: proc(audit: ^Fixture_Root_Audit, stage: Fixture_Stage) -> bool {
+	if audit == nil {return true}
+	audit.last = stage
+	return audit.refuse != stage
+}
+
+@(private)
+Fixture_Root_Audit :: struct {
+	refuse, last: Fixture_Stage,
+	owner_fds: [2]posix.FD,
+	owner_held, owner_closed: bool,
+	fd: posix.FD,
+	path: [18]u8,
+	closes: int,
+	closed, removed: bool,
+}
+
+@(private)
+fixture_check_root :: proc(t: ^testing.T, audit: Fixture_Root_Audit, held: bool) {
+	testing.expect_value(t, audit.closes, int(held))
+	if held {
+		testing.expect(t, audit.closed && audit.removed)
+		testing.expect(t, posix.fcntl(audit.fd, .GETFL) < 0 && posix.errno() == .EBADF)
 	}
-	free(r.a)
-	free(r.b)
+	path := audit.path
+	if path[0] != 0 {
+		testing.expect(t, audit.removed && posix.access(cstring(&path[0]), {}) != .OK && posix.errno() == .ENOENT)
+	}
+	if audit.owner_held {
+		testing.expect(t, audit.owner_closed)
+		for fd in audit.owner_fds {
+			testing.expect(t, posix.fcntl(fd, .GETFL) < 0 && posix.errno() == .EBADF)
+		}
+	}
+}
+
+// Partial fixtures may never have created this entry.
+@(private)
+fixture_unlink :: proc(t: ^testing.T, root: posix.FD, name: cstring, flags: posix.AT_Flags) {
+	result := posix.unlinkat(root, name, flags)
+	testing.expectf(t, result == .OK || posix.errno() == .ENOENT, "fixture unlink %s", name)
+}
+
+@(private)
+v2_finish :: proc(r: ^V2_Rig, audit: ^Fixture_Root_Audit = nil) {
+	if r.owner.live {
+		status := close(&r.owner, r.token)
+		testing.expect_value(r.test, status.reason, Reason.None)
+		if audit != nil {audit.owner_closed = status.reason == .None && !r.owner.live}
+	}
+	r.binding, r.head, r.scratch = {}, nil, nil
+	if r.root_held {
+		root := r.root
+		r.root_held = false
+		fixture_unlink(r.test, root, "0000000000000007/pending", {})
+		fixture_unlink(r.test, root, "0000000000000007/journal", {})
+		fixture_unlink(r.test, root, "0000000000000007", {.REMOVEDIR})
+		fixture_unlink(r.test, root, "owner.lock", {})
+		closed := posix.close(root)
+		removed := posix.rmdir(cstring(&r.path[0]))
+		testing.expect_value(r.test, closed, posix.result.OK)
+		testing.expect_value(r.test, removed, posix.result.OK)
+		if audit != nil {
+			audit.closes += 1
+			audit.closed = closed == .OK
+			audit.removed = removed == .OK
+		}
+	}
+	work := [2]^rs.Workspace{r.a, r.b}
+	fixture_free_workspaces(work[:], r.a_allocator)
 	if r.plan != nil {fc.plan_release(&r.plan)}
+	r^ = {}
 }
 
 @(private)
@@ -375,8 +475,93 @@ v2_revision :: proc(t: ^testing.T, r: ^V2_Rig) -> Summary {
 	return summary
 }
 
+@(private = "file")
+V2_FD_CHILD :: "NOKO_TEST_V2_FD_ZERO"
+
+@(private = "file")
+v2_check_fd_zero_child :: proc(t: ^testing.T) {
+	for at in ([3]int{0, 1, 4}) {
+		rig: V2_Rig
+		audit := Fixture_Root_Audit{fd = -1}
+		before, after: posix.stat_t
+		if !testing.expect_value(t, posix.fstat(0, &before), posix.result.OK) {return}
+		v2_finish(&rig, &audit)
+		if !testing.expect_value(t, posix.fstat(0, &after), posix.result.OK) {return}
+		testing.expect(t, before.st_dev == after.st_dev && before.st_ino == after.st_ino && audit.closes == 0)
+		if !testing.expect_value(t, posix.close(0), posix.result.OK) {return}
+		f := Fixture_Alloc{backing = context.allocator, fail_at = at}
+		made := v2_build(t, &rig, V2_SINGLE, .V2, {fixture_allocate, &f}, &audit)
+		testing.expect_value(t, made, at == 0)
+		testing.expect_value(t, audit.fd, posix.FD(0))
+		v2_finish(&rig, &audit)
+		fixture_check_root(t, audit, true)
+		testing.expect(t, !rig.root_held && !rig.owner.live && f.live == 0 && f.bad == 0)
+
+		sentinel := posix.open("/dev/null", {})
+		if !testing.expect_value(t, sentinel, posix.FD(0)) {
+			if sentinel >= 0 {posix.close(sentinel)}
+			return
+		}
+		if !testing.expect_value(t, posix.fstat(0, &before), posix.result.OK) {return}
+		v2_finish(&rig, &audit)
+		if !testing.expect_value(t, posix.fstat(0, &after), posix.result.OK) {return}
+		testing.expect(t, before.st_dev == after.st_dev && before.st_ino == after.st_ino && audit.closes == 1)
+		fmt.println("V2 fd zero row complete")
+	}
+}
+
+@(private = "file")
+v2_check_fd_zero :: proc(t: ^testing.T) {
+	stdin, input_err := os.open("/dev/null")
+	if !testing.expect(t, input_err == nil && stdin != nil) {return}
+	defer os.close(stdin)
+	a := context.temp_allocator
+	env, env_err := os.environ(a)
+	if !testing.expect(t, env_err == nil) {return}
+	child_env, alloc_err := make([]string, len(env)+1, a)
+	if !testing.expect(t, alloc_err == nil && len(child_env) == len(env)+1) {return}
+	copy(child_env, env)
+	child_env[len(env)] = V2_FD_CHILD + "=1"
+	exe, path_err := os.get_executable_path(a)
+	if !testing.expect(t, path_err == nil && len(exe) > 0) {return}
+	state, stdout, stderr, err := os.process_exec({
+			command = {exe, "-tests:runstore.v2_creation_binds_contract_and_version_one_stays_exact"},
+			env = child_env, stdin = stdin,
+		}, a)
+	testing.expectf(t, err == nil && state.exit_code == 0 && strings.count(string(stdout), "V2 fd zero row complete") == 3,
+		"fd zero child exited %d (%v): %s%s", state.exit_code, err, stdout, stderr)
+}
+
 @(test)
 v2_creation_binds_contract_and_version_one_stays_exact :: proc(t: ^testing.T) {
+	if os.get_env(V2_FD_CHILD, context.temp_allocator) == "1" {
+		v2_check_fd_zero_child(t)
+		return
+	}
+	v2_check_fd_zero(t)
+	for stage in ([5]Fixture_Stage{.Directory, .Open, .Metadata, .Acquire, .Create}) {
+		candidate: V2_Rig
+		audit := Fixture_Root_Audit{fd = -1, refuse = stage}
+		made := v2_build(t, &candidate, V2_SINGLE, .V2, context.allocator, &audit)
+		testing.expect(t, !made && !candidate.root_held && !candidate.owner.live && candidate.plan == nil)
+		v2_finish(&candidate, &audit)
+		testing.expect_value(t, audit.last, stage)
+		fixture_check_root(t, audit, stage == .Metadata || stage == .Acquire || stage == .Create)
+	}
+	for at in 1..=5 {
+		f := Fixture_Alloc{backing = context.allocator, fail_at = at}
+		audit := Fixture_Root_Audit{fd = -1}
+		candidate: V2_Rig
+		made := v2_build(t, &candidate, V2_SINGLE, .V2, {fixture_allocate, &f}, &audit)
+		testing.expect_value(t, made, at == 5)
+		if !made {testing.expect(t, !candidate.owner.live && candidate.plan == nil && candidate.head == nil)}
+		v2_finish(&candidate, &audit)
+		v2_finish(&candidate, &audit)
+		testing.expect_value(t, f.calls, min(at, 4))
+		testing.expect(t, f.live == 0 && f.bad == 0)
+		fixture_check_root(t, audit, true)
+	}
+
 	// Version one through the default binding keeps its exact header tag.
 	one: V2_Rig
 	if v2_start(t, &one, V2_SINGLE, .V1) {

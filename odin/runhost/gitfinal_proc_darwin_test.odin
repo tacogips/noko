@@ -4,6 +4,7 @@ package runhost
 
 import libc "core:c"
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -133,7 +134,7 @@ a_finished_git_child_is_reaped_within_its_budget :: proc(t: ^testing.T) {
 @(test)
 a_git_exit_observed_after_the_budget_is_not_success :: proc(t: ^testing.T) {
 	c, err := new(Gf_Child)
-	if !testing.expect(t, err == nil) {return}
+	if !testing.expect(t, err == nil && c != nil) {return}
 	defer free(c)
 	defer if c.live {
 		c.kill, c.wait = nil, nil
@@ -260,13 +261,33 @@ a_failed_commit_is_unknown_and_sent_once :: proc(t: ^testing.T) {
 	free(c)
 }
 
+@(private = "file")
+unread_pipe :: proc(t: ^testing.T, c: ^Gf_Child, p: ^Reap_Probe, a: mem.Allocator, launches: ^int) -> ([]u8, bool) {
+	text, err := make([]u8, 1 << 20, a)
+	if err != nil || raw_data(text) == nil || len(text) != 1 << 20 {return nil, false}
+	for &b in text {b = 'x'}
+	launches^ += 1
+	for b in text {
+		if b != 'x' {
+			testing.expect(t, false, "unread pipe input is incomplete at launch")
+			delete(text, a)
+			return nil, false
+		}
+	}
+	if !shell(t, c, "exec /bin/sleep 30", p, 500, true) {
+		delete(text, a)
+		return nil, false
+	}
+	return text, true
+}
+
 // The guard between prepare and commit can spend the rest of the budget while
 // the pipe stays writable.
 @(test)
 an_expired_git_budget_sends_no_commit_byte :: proc(t: ^testing.T) {
 	fr.native_ignore_sigpipe()
 	c, err := new(Gf_Child)
-	if !testing.expect(t, err == nil) {return}
+	if !testing.expect(t, err == nil && c != nil) {return}
 	defer free(c)
 	defer if c.live {
 		c.kill, c.wait = nil, nil
@@ -288,10 +309,19 @@ an_expired_git_budget_sends_no_commit_byte :: proc(t: ^testing.T) {
 	// A child that never reads cannot hold the writer past the budget, and the
 	// accepted bytes are reported.
 	p = {}
-	if !shell(t, c, "exec /bin/sleep 30", &p, 500, true) {return}
-	text := make([]u8, 1 << 20)
+	launches := 0
+	f := Fixture_Alloc{backing = context.allocator, fail_at = 1}
+	for a in ([2]mem.Allocator{{fixture_allocate, &f}, mem.nil_allocator()}) {
+		refused, launched := unread_pipe(t, c, &p, a, &launches)
+		if !testing.expect(t, !launched && refused == nil && launches == 0 && !c.live) {
+			if refused != nil {delete(refused, a)}
+			return
+		}
+	}
+	testing.expect(t, f.calls == 1 && f.live == 0 && f.bad == 0)
+	text, launched := unread_pipe(t, c, &p, context.allocator, &launches)
+	if !testing.expect(t, launched && launches == 1) {return}
 	defer delete(text)
-	for &b in text {b = 'x'}
 	start := time.tick_now()
 	wrote, ok := gf_write(c, string(text))
 	testing.expectf(t, !ok && wrote > 0 && wrote < len(text), "wrote %d, %v", wrote, ok)

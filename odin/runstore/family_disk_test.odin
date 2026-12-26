@@ -5,6 +5,7 @@ import rs "../runstate"
 import fc "../flowcore"
 import "core:sys/posix"
 import "core:testing"
+import "core:mem"
 
 @(private="file")
 PARENT_JSON :: `{"format":"noko-local-v1","id":"parent","entryStepId":"a","nodes":[{"id":"lit","kind":"literal","text":"seed"},{"id":"p","kind":"pass"}],"steps":[{"id":"a","nodeId":"lit"},{"id":"b","nodeId":"p"},{"id":"c","nodeId":"p"}],"transitions":[{"fromStepId":"a","target":{"kind":"local","toStepId":"b"}},{"fromStepId":"b","target":{"kind":"local","toStepId":"c"}}]}`
@@ -17,7 +18,10 @@ SINGLE_JSON :: `{"format":"noko-local-v1","id":"test","entryStepId":"start","nod
 
 @(private="file")
 Fam_Fixture :: struct {
+	test: ^testing.T,
 	path: [18]u8,
+	a: mem.Allocator,
+	directory, root_held: bool,
 	root: posix.FD,
 	meta: Metadata,
 	owner: Owner,
@@ -37,23 +41,42 @@ fam_ref :: proc(text: string) -> rs.Ref {
 // Heap allocated because the owner points at itself and workspaces are large.
 @(private="file")
 fam_open :: proc(t: ^testing.T, child_json: string, limit: u32) -> ^Fam_Fixture {
-	fx := new(Fam_Fixture)
+	fx := fam_build(t, child_json, limit, context.allocator)
+	testing.expect(t, fx != nil, "family fixture setup")
+	return fx
+}
+
+@(private = "file")
+fam_build :: proc(t: ^testing.T, child_json: string, limit: u32, a: mem.Allocator, audit: ^Fixture_Root_Audit = nil) -> ^Fam_Fixture {
+	fx, err := new(Fam_Fixture, a)
+	if err != nil || fx == nil {return nil}
+	fx.test, fx.a = t, a
+	published := false
+	defer if !published {fam_cleanup(fx, audit)}
 	fx.path = [18]u8{'.','r','a','v','e','n','/','f','a','m','-','X','X','X','X','X','X',0}
-	if posix.mkdtemp(&fx.path[0]) == nil {testing.expect(t, false); free(fx); return nil}
+	if !fixture_stage(audit, .Directory) {return nil}
+	if posix.mkdtemp(&fx.path[0]) == nil {return nil}
+	fx.directory = true
+	if audit != nil {audit.path = fx.path}
+	if !fixture_stage(audit, .Open) {return nil}
 	fx.root = posix.open(cstring(&fx.path[0]), {.DIRECTORY})
-	if fx.root < 0 {testing.expect(t, false); posix.rmdir(cstring(&fx.path[0])); free(fx); return nil}
+	if fx.root < 0 {return nil}
+	fx.root_held = true
+	if audit != nil {audit.fd, audit.path = fx.root, fx.path}
+	if !fixture_stage(audit, .Metadata) {return nil}
 	meta, ok := fd_metadata(i32(fx.root))
-	if !ok {testing.expect(t, false); fam_cleanup(fx); return nil}
+	if !ok {return nil}
 	fx.meta = meta
 	code: fc.Code
-	fx.plans.parent, code = fc.plan_compile(transmute([]u8)string(PARENT_JSON), context.allocator)
-	if !testing.expect(t, code == .None) {fam_cleanup(fx); return nil}
-	fx.plans.child, code = fc.plan_compile_seeded(transmute([]u8)child_json, context.allocator)
-	if !testing.expect(t, code == .None) {fam_cleanup(fx); return nil}
-	fx.wrong_child, code = fc.plan_compile_seeded(transmute([]u8)string(CHILD_FAIL), context.allocator)
-	if !testing.expect(t, code == .None) {fam_cleanup(fx); return nil}
+	fx.plans.parent, code = fc.plan_compile(transmute([]u8)string(PARENT_JSON), a)
+	if code != .None || fx.plans.parent == nil {return nil}
+	fx.plans.child, code = fc.plan_compile_seeded(transmute([]u8)child_json, a)
+	if code != .None || fx.plans.child == nil {return nil}
+	fx.wrong_child, code = fc.plan_compile_seeded(transmute([]u8)string(CHILD_FAIL), a)
+	if code != .None || fx.wrong_child == nil {return nil}
+	if !fixture_stage(audit, .Shape) {return nil}
 	call, shaped := rs.family_shape(fx.plans.parent, fx.plans.child)
-	if !testing.expect(t, shaped) {fam_cleanup(fx); return nil}
+	if !shaped {return nil}
 	fx.header.family = {
 		root = {identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = limit, deadline_ms = 1000},
 		child_definition = {0 = 3}, child_policy = {0 = 4},
@@ -61,31 +84,57 @@ fam_open :: proc(t: ^testing.T, child_json: string, limit: u32) -> ^Fam_Fixture 
 	}
 	fx.header.pins = {device = meta.device, inode = meta.inode, boot = 9, policy_version = FAMILY_POLICY_VERSION, parent_length = 120, child_length = 140}
 	family_bind_policy(&fx.header.family, fx.header.pins)
-	if !testing.expect(t, family_image_header_valid(fx.header)) {fam_cleanup(fx); return nil}
-	fx.head, fx.scratch = new(rs.Family_Workspace), new(rs.Family_Workspace)
-	token, status := acquire(&fx.owner, i32(fx.root), meta.device, meta.inode)
-	if !testing.expect(t, status.reason == .None) {fam_cleanup(fx); return nil}
+	if !fixture_stage(audit, .Header) {return nil}
+	if !family_image_header_valid(fx.header) {return nil}
+	work, ready := fixture_workspaces(rs.Family_Workspace, 2, a)
+	if !ready {return nil}
+	fx.head, fx.scratch = work[0], work[1]
+	// A mismatched inode makes the real acquire reject after its duplicate open.
+	inode := meta.inode
+	if !fixture_stage(audit, .Acquire) {inode ~= 1}
+	token, status := acquire(&fx.owner, i32(fx.root), meta.device, inode)
 	fx.token = token
+	if token == 0 || status.reason != .None {return nil}
+	if audit != nil {
+		audit.owner_fds = {posix.FD(fx.owner.root_fd), posix.FD(fx.owner.lock_fd)}
+		audit.owner_held = true
+	}
+	published = true
 	return fx
 }
 
 @(private="file")
-fam_cleanup :: proc(fx: ^Fam_Fixture) {
-	if fx.token != 0 {close(&fx.owner, fx.token)}
-	for name in ([?]cstring{"0000000000000007/journal", "0000000000000007/pending", "0000000000000008/journal", "0000000000000008/pending"}) {
-		posix.unlinkat(fx.root, name, {})
+fam_cleanup :: proc(fx: ^Fam_Fixture, audit: ^Fixture_Root_Audit = nil) {
+	if fx.owner.live {
+		status := close(&fx.owner, fx.token)
+		testing.expect_value(fx.test, status.reason, Reason.None)
+		if audit != nil {audit.owner_closed = status.reason == .None && !fx.owner.live}
 	}
-	posix.unlinkat(fx.root, "0000000000000007", {.REMOVEDIR})
-	posix.unlinkat(fx.root, "0000000000000008", {.REMOVEDIR})
-	posix.unlinkat(fx.root, "owner.lock", {})
-	posix.close(fx.root)
-	posix.rmdir(cstring(&fx.path[0]))
-	free(fx.head)
-	free(fx.scratch)
-	fc.plan_release(&fx.plans.parent)
-	fc.plan_release(&fx.plans.child)
+	if fx.root_held {
+		for name in ([?]cstring{"0000000000000007/journal", "0000000000000007/pending", "0000000000000008/journal", "0000000000000008/pending"}) {
+			fixture_unlink(fx.test, fx.root, name, {})
+		}
+		fixture_unlink(fx.test, fx.root, "0000000000000007", {.REMOVEDIR})
+		fixture_unlink(fx.test, fx.root, "0000000000000008", {.REMOVEDIR})
+		fixture_unlink(fx.test, fx.root, "owner.lock", {})
+		closed := posix.close(fx.root)
+		testing.expect_value(fx.test, closed, posix.result.OK)
+		if audit != nil {
+			audit.closes += 1
+			audit.closed = closed == .OK
+		}
+	}
+	if fx.directory {
+		removed := posix.rmdir(cstring(&fx.path[0]))
+		testing.expect_value(fx.test, removed, posix.result.OK)
+		if audit != nil {audit.removed = removed == .OK}
+	}
+	work := [2]^rs.Family_Workspace{fx.head, fx.scratch}
+	fixture_free_workspaces(work[:], fx.a)
 	fc.plan_release(&fx.wrong_child)
-	free(fx)
+	fc.plan_release(&fx.plans.child)
+	fc.plan_release(&fx.plans.parent)
+	free(fx, fx.a)
 }
 
 @(private="file")
@@ -189,12 +238,14 @@ family_create_selects_reads_and_splits_versions :: proc(t: ^testing.T) {
 
 	json := SINGLE_JSON
 	plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
-	if !testing.expect(t, code == .None) {return}
+	if !testing.expect(t, code == .None && plan != nil) {return}
 	defer fc.plan_release(&plan)
 	h := rs.Header{identity = {run_id = 8, definition = {0 = 1}, policy = {0 = 2}}, limit = 1, deadline_ms = 10}
-	ws := new(rs.Workspace)
-	defer free(ws)
-	made, _ := create(&fx.owner, fx.token, h, {plan = plan, identity = h.identity}, ws)
+	binding := Binding{plan = plan, identity = h.identity}
+	work, made, ready := fixture_create(1, &fx.owner, fx.token, h, binding)
+	if !testing.expect(t, ready) {return}
+	defer fixture_free_workspaces(work[:], context.allocator)
+	defer if fx.owner.live {testing.expect_value(t, close(&fx.owner, fx.token).reason, Reason.None)}
 	if !testing.expect(t, made.status.reason == .None) {return}
 	_, _, unsupported := family_committed(i32(fx.root), 8)
 	testing.expect(t, unsupported.reason == .Unsupported)
@@ -610,6 +661,28 @@ family_rebuild_installs_nothing_when_a_descriptor_does_not_close :: proc(t: ^tes
 
 @(test)
 family_snapshot_publishes_nothing_when_a_descriptor_does_not_close :: proc(t: ^testing.T) {
+	for stage in ([6]Fixture_Stage{.Directory, .Open, .Metadata, .Shape, .Header, .Acquire}) {
+		audit := Fixture_Root_Audit{fd = -1, refuse = stage}
+		candidate := fam_build(t, CHILD_SINK, 6, context.allocator, &audit)
+		testing.expect(t, candidate == nil)
+		if candidate != nil {fam_cleanup(candidate, &audit)}
+		testing.expect_value(t, audit.last, stage)
+		fixture_check_root(t, audit, stage != .Directory && stage != .Open)
+	}
+	for at in 1..=10 {
+		f := Fixture_Alloc{backing = context.allocator, fail_at = at}
+		audit := Fixture_Root_Audit{fd = -1}
+		candidate := fam_build(t, CHILD_SINK, 6, {fixture_allocate, &f}, &audit)
+		testing.expect_value(t, candidate != nil, at == 10)
+		if candidate != nil {
+			fam_create(t, candidate)
+			fam_cleanup(candidate, &audit)
+		}
+		testing.expect_value(t, f.calls, min(at, 9))
+		testing.expect(t, f.live == 0 && f.bad == 0)
+		fixture_check_root(t, audit, at > 1)
+	}
+
 	fx := fam_open(t, CHILD_SINK, 6)
 	if fx == nil {return}
 	defer fam_cleanup(fx)
@@ -633,12 +706,15 @@ family_snapshot_publishes_nothing_when_a_descriptor_does_not_close :: proc(t: ^t
 	// A singleton run still asks the caller to fall back.
 	json := SINGLE_JSON
 	plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
-	if !testing.expect(t, code == .None) {return}
+	if !testing.expect(t, code == .None && plan != nil) {return}
 	defer fc.plan_release(&plan)
 	h := rs.Header{identity = {run_id = 8, definition = {0 = 1}, policy = {0 = 2}}, limit = 1, deadline_ms = 10}
-	ws := new(rs.Workspace)
-	defer free(ws)
-	made, _ := create(&fx.owner, fx.token, h, {plan = plan, identity = h.identity}, ws)
+	binding := Binding{plan = plan, identity = h.identity}
+	fixture_create_refusals(t, 1, &fx.owner, fx.token, fx.root, "0000000000000008", h, binding)
+	work, made, ready := fixture_create(1, &fx.owner, fx.token, h, binding)
+	if !testing.expect(t, ready) {return}
+	defer fixture_free_workspaces(work[:], context.allocator)
+	defer if fx.owner.live {testing.expect_value(t, close(&fx.owner, fx.token).reason, Reason.None)}
 	if !testing.expect(t, made.status.reason == .None) {return}
 	release = {fail = 3}
 	_, _, single := family_committed_releasing(i32(fx.root), 8, nil, nil, nil, nil, false, release_fixture, &release)
