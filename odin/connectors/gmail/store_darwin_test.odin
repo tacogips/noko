@@ -60,7 +60,7 @@ may_continue :: proc(st: Status, uncertain: bool, want: Status) -> bool {
 }
 
 // Records one thing that differs from what a scenario needs.
-@(private = "file")
+@(private)
 Report :: #type proc(data: rawptr, what: string, loc: runtime.Source_Code_Location)
 
 // What a commit answered against what a scenario needs. Every difference is
@@ -72,20 +72,114 @@ settled :: proc(st: Status, uncertain: bool, want: Status, data: rawptr, report:
 	return may_continue(st, uncertain, want)
 }
 
-// settled for a test.
+// What a later step needs. False is reported, and nothing may follow.
 @(private = "file")
+needed :: proc(ok: bool, what: string, data: rawptr, report: Report, loc := #caller_location) -> bool {
+	if !ok {report(data, what, loc)}
+	return ok
+}
+
+// Whether a load gave a head that a scenario may build on.
+@(private = "file")
+loaded_head :: proc(found: bool, st: Status, data: rawptr, report: Report, loc := #caller_location) -> bool {
+	return needed(found && st == .Ok, "there is no head to build on", data, report, loc)
+}
+
+// Whether a head holds the rows that a scenario is about to index.
+@(private = "file")
+holds_rows :: proc(got, want: int, data: rawptr, report: Report, loc := #caller_location) -> bool {
+	return needed(got == want, "the head holds another number of rows", data, report, loc)
+}
+
+@(private)
+report_to_test :: proc(data: rawptr, what: string, loc: runtime.Source_Code_Location) {
+	testing.expect((^testing.T)(data), false, what, loc = loc)
+}
+
+// loaded_head for a test.
+@(private)
+headed :: proc(t: ^testing.T, found: bool, st: Status, loc := #caller_location) -> bool {
+	return loaded_head(found, st, t, report_to_test, loc)
+}
+
+// settled for a test.
+@(private)
 committed :: proc(t: ^testing.T, st: Status, uncertain: bool, want: Status, loc := #caller_location) -> bool {
-	fail :: proc(data: rawptr, what: string, loc: runtime.Source_Code_Location) {
-		testing.expect((^testing.T)(data), false, what, loc = loc)
+	return settled(st, uncertain, want, t, report_to_test, loc)
+}
+
+// Counts the reports of a scenario that runs with an injected fault.
+@(private)
+count_report :: proc(data: rawptr, what: string, loc: runtime.Source_Code_Location) {
+	(^int)(data)^ += 1
+}
+
+@(private)
+Fault :: enum {
+	None,
+	Open_Failed,
+	Head_Missing, // no head, and no error
+	Head_Failed,
+	Head_Empty, // a head without rows
+	Commit_Doubted, // written, and reported as unknown
+}
+
+// The store calls whose answer a scenario judges before its next step. Each one
+// is counted, and call number at of the faulted kind answers with the fault.
+// reconciles counts reconcile_commit, which is never faulted.
+@(private)
+Calls :: struct {
+	report:                             Report,
+	// lifetime: owned by whoever runs the scenario with this value.
+	data:                               rawptr,
+	fault:                              Fault,
+	at:                                 int,
+	opens, loads, commits, reconciles: int,
+}
+
+@(private = "file")
+calls_open :: proc(c: ^Calls, path: string, write: bool) -> (Store, Status) {
+	c.opens += 1
+	if c.fault == .Open_Failed && c.opens == c.at {return {}, .Storage}
+	return store_open(path, write)
+}
+
+// The caller destroys the collection, as after store_load.
+@(private = "file")
+calls_load :: proc(c: ^Calls, s: ^Store, key: string) -> (Collection, bool, Status) {
+	c.loads += 1
+	if c.loads == c.at {
+		#partial switch c.fault {
+		case .Head_Missing:
+			return {}, false, .Ok
+		case .Head_Failed:
+			return {}, false, .Storage
+		case .Head_Empty:
+			return collection_make(context.allocator), true, .Ok
+		}
 	}
-	return settled(st, uncertain, want, t, fail, loc)
+	return store_load(s, key, context.allocator)
+}
+
+// settled for the answer of a commit, after the fault of this call.
+@(private)
+calls_committed :: proc(c: ^Calls, st: Status, uncertain: bool, want: Status, loc := #caller_location) -> bool {
+	c.commits += 1
+	doubted := c.fault == .Commit_Doubted && c.commits == c.at
+	return settled(st, uncertain || doubted, want, c.data, c.report, loc)
+}
+
+// publish judged as calls_committed. A scenario stops on false.
+@(private = "file")
+calls_published :: proc(c: ^Calls, s: ^Store, key: string, coll: ^Collection, ids: []string, next: string, want := Status.Ok, loc := #caller_location) -> bool {
+	st, uncertain := publish(s, key, coll, ids, next)
+	return calls_committed(c, st, uncertain, want, loc)
 }
 
 // The guard itself, with a recorder of its own: an unknown or unexpected outcome
 // is recorded and stops the scenario, and the matching certain one goes on.
 @(private = "file")
 check_commit_guard :: proc(t: ^testing.T) {
-	count :: proc(data: rawptr, what: string, loc: runtime.Source_Code_Location) {(^int)(data)^ += 1}
 	rows := [?]struct {
 		st:        Status,
 		uncertain: bool,
@@ -104,9 +198,53 @@ check_commit_guard :: proc(t: ^testing.T) {
 	}
 	for row in rows {
 		reports := 0
-		goes_on := settled(row.st, row.uncertain, row.want, &reports, count)
+		goes_on := settled(row.st, row.uncertain, row.want, &reports, count_report)
 		testing.expectf(t, goes_on == row.goes_on && reports == row.reports, "%v %v for %v: %v after %d reports", row.st, row.uncertain, row.want, goes_on, reports)
 	}
+	// A missing head, a failed load, and both.
+	for row in ([]struct {found: bool, st: Status, goes_on: bool}{{true, .Ok, true}, {false, .Ok, false}, {true, .Storage, false}, {false, .Storage, false}}) {
+		reports := 0
+		goes_on := loaded_head(row.found, row.st, &reports, count_report)
+		testing.expectf(t, goes_on == row.goes_on && reports == (row.goes_on ? 0 : 1), "load %v %v: %v after %d reports", row.found, row.st, goes_on, reports)
+	}
+	// An empty head, where a row is about to be read.
+	for row in ([]struct {got, want: int, goes_on: bool}{{1, 1, true}, {0, 1, false}, {0, 2, false}}) {
+		reports := 0
+		goes_on := holds_rows(row.got, row.want, &reports, count_report)
+		testing.expectf(t, goes_on == row.goes_on && reports == (row.goes_on ? 0 : 1), "rows %d of %d: %v after %d reports", row.got, row.want, goes_on, reports)
+	}
+}
+
+// The request of args. Arguments that do not parse are reported once, and the
+// caller stops.
+@(private)
+reported_request :: proc(args: []string, data: rawptr, report: Report, loc := #caller_location) -> (Request, bool) {
+	req, st := parse(args)
+	if st != .Ok {
+		report(data, "the arguments do not parse", loc)
+		return {}, false
+	}
+	return req, true
+}
+
+// The parsed request and the whole key of a scenario. Each failure is reported
+// once and the caller stops: an empty key, left by a refused allocation, would
+// name another collection.
+@(private)
+keyed_request :: proc(args: []string, principal: string, keys: mem.Allocator, data: rawptr, report: Report, loc := #caller_location) -> (req: Request, key: string, ok: bool) {
+	req = reported_request(args, data, report, loc) or_return
+	key = collection_key(principal, req, keys)
+	if key == "" {
+		report(data, "there is no memory for the key", loc)
+		return {}, "", false
+	}
+	return req, key, true
+}
+
+// keyed_request for a command of a test. The key lives in temporary memory.
+@(private)
+scenario :: proc(t: ^testing.T, command, q: string, principal := "p1", loc := #caller_location) -> (Request, string, bool) {
+	return keyed_request({command, "--account", "acct1", "--q", q}, principal, context.temp_allocator, t, report_to_test, loc)
 }
 
 // publish with the expected status. A scenario stops on false.
@@ -128,12 +266,12 @@ refusing :: proc(size: int) -> Flaky {
 // hit context.temp_allocator only, around one production call, and the size
 // picks the copy, so no count of earlier allocations matters.
 @(private = "file")
-check_refused_copies :: proc(t: ^testing.T) {
+refused_copies :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
 	path := fmt.tprintf("%s/gmail.db", root)
-	req, _ := parse({"collect", "--account", "acct1", "--q", "x"})
-	key := collection_key("p1", req, context.temp_allocator)
+	_, key, keyed := scenario(t, "collect", "x")
+	if !keyed {return}
 
 	// The injector does refuse the copy of a COMMIT, once.
 	control := refusing(len("COMMIT") + 1)
@@ -159,13 +297,13 @@ check_refused_copies :: proc(t: ^testing.T) {
 	testing.expect(t, posix.lstat(strings.clone_to_cstring(path, context.temp_allocator), &info) != .OK)
 
 	writer, wst := store_open(path, true)
-	testing.expect_value(t, wst, Status.Ok)
+	if !testing.expect_value(t, wst, Status.Ok) {return}
 	defer store_close(&writer)
-	testing.expect_value(t, store_create(&writer, key), Status.Ok)
-	seed, found, sst := store_load(&writer, key, context.allocator)
-	testing.expect(t, found && sst == .Ok)
+	if !testing.expect_value(t, store_create(&writer, key), Status.Ok) {return}
+	seed, found, sst := calls_load(calls, &writer, key)
 	defer collection_destroy(&seed)
-	if !published(t, &writer, key, &seed, {"A"}, "p2") {return}
+	if !loaded_head(found, sst, calls.data, calls.report) {return}
+	if !calls_published(calls, &writer, key, &seed, {"A"}, "p2") {return}
 
 	// A load ends its transaction: the same handle can begin another one.
 	reading := refusing(len("COMMIT") + 1)
@@ -174,17 +312,17 @@ check_refused_copies :: proc(t: ^testing.T) {
 	lst: Status
 	{
 		context.temp_allocator = flaky_allocator(&reading)
-		held, there, lst = store_load(&writer, key, context.allocator)
+		held, there, lst = calls_load(calls, &writer, key)
 	}
 	defer collection_destroy(&held)
-	testing.expect(t, there && lst == .Ok)
+	if !loaded_head(there, lst, calls.data, calls.report) {return}
 	testing.expect(t, exec(&writer, "BEGIN IMMEDIATE"), "the load left its transaction open")
 	testing.expect(t, exec(&writer, "ROLLBACK"))
 
 	// A page that is reported as written is durable for another handle.
 	before := held.gen
 	pg := Page{gen = held.gen, cursor = strings.clone(held.cursor, context.temp_allocator), items = items("B")}
-	testing.expect_value(t, page_commit(&held, pg, .Granted, false), Status.Ok)
+	if !testing.expect_value(t, page_commit(&held, pg, .Granted, false), Status.Ok) {return}
 	writing := refusing(len("COMMIT") + 1)
 	wrote: Status
 	uncertain: bool
@@ -192,8 +330,7 @@ check_refused_copies :: proc(t: ^testing.T) {
 		context.temp_allocator = flaky_allocator(&writing)
 		wrote, uncertain = store_commit_page(&writer, key, before, pg, &held)
 	}
-	testing.expect_value(t, wrote, Status.Ok)
-	testing.expect(t, !uncertain)
+	if !calls_committed(calls, wrote, uncertain, .Ok) {return}
 
 	// Built SQL whose copy is refused fails and runs nothing.
 	sql := "INSERT INTO mailboxes(account,address) VALUES('a','b')"
@@ -217,19 +354,17 @@ check_refused_copies :: proc(t: ^testing.T) {
 	testing.expect(t, !empty, "a statement without a handle")
 
 	store_close(&writer)
-	fresh, fst := store_open(path, false)
-	testing.expect_value(t, fst, Status.Ok)
+	fresh, fst := calls_open(calls, path, false)
 	defer store_close(&fresh)
-	landed, again, ast := store_load(&fresh, key, context.allocator)
-	testing.expect(t, again && ast == .Ok)
+	// A handle that did not open holds no database to read.
+	if !needed(fst == .Ok, "the store does not reopen", calls.data, calls.report) {return}
+	landed, again, ast := calls_load(calls, &fresh, key)
 	defer collection_destroy(&landed)
+	if !loaded_head(again, ast, calls.data, calls.report) || !holds_rows(len(landed.rows), 2, calls.data, calls.report) {return}
 	testing.expect_value(t, landed.gen, before + 1)
 	testing.expect(t, landed.done)
 	testing.expect_value(t, landed.cursor, "")
-	testing.expect_value(t, len(landed.rows), 2)
-	if len(landed.rows) == 2 {
-		testing.expect_value(t, landed.rows[1].id, "B")
-	}
+	testing.expect_value(t, landed.rows[1].id, "B")
 	testing.expect_value(t, len(landed.cursors), 1)
 	if len(landed.cursors) == 1 {
 		testing.expect_value(t, landed.cursors[0], "p2")
@@ -237,6 +372,35 @@ check_refused_copies :: proc(t: ^testing.T) {
 	absent, aok := prepare(&fresh, "SELECT account FROM mailboxes")
 	testing.expect(t, aok && sqlite3_step(absent.h) == SQLITE_DONE, "the refused SQL ran")
 	sqlite3_finalize(absent.h)
+}
+
+// refused_copies as it is, and then with one fault at each step that the next
+// one depends on: one report, and nothing after the faulted call.
+@(private = "file")
+check_refused_copies :: proc(t: ^testing.T) {
+	clean := Calls{report = report_to_test, data = t}
+	refused_copies(t, &clean)
+	testing.expect(t, clean.opens == 1 && clean.loads == 3 && clean.commits == 2, "another number of store calls")
+	Row :: struct {
+		fault:                  Fault,
+		at:                     int,
+		opens, loads, commits: int,
+	}
+	rows := [?]Row {
+		{.Open_Failed, 1, 1, 2, 2},
+		{.Commit_Doubted, 1, 0, 1, 1}, // the seed
+		{.Commit_Doubted, 2, 0, 2, 2}, // the page whose COMMIT has no copy
+		{.Head_Missing, 3, 1, 3, 2},
+		{.Head_Failed, 3, 1, 3, 2},
+		{.Head_Empty, 3, 1, 3, 2},
+	}
+	for row in rows {
+		reports := 0
+		calls := Calls{report = count_report, data = &reports, fault = row.fault, at = row.at}
+		refused_copies(t, &calls)
+		testing.expectf(t, reports == 1 && calls.opens == row.opens && calls.loads == row.loads && calls.commits == row.commits,
+			"%v at %d: %d reports, %d opens, %d loads, %d commits", row.fault, row.at, reports, calls.opens, calls.loads, calls.commits)
+	}
 }
 
 // The answer of digest may be MAX_OUTPUT bytes, the envelope counted, and not
@@ -280,9 +444,8 @@ check_digest_cap :: proc(t: ^testing.T) {
 		atts:  []Attachment,
 		want:  Status,
 	}{{"atcap", 0, nil, .Ok}, {"over", 1, nil, .Limit}, {"tail", 2, tail[:], .Limit}}) {
-		req, pst := parse({"digest", "--account", "acct1", "--q", row.q})
-		testing.expect_value(t, pst, Status.Ok)
-		key := collection_key("p1", req, context.temp_allocator)
+		req, key, keyed := scenario(t, "digest", row.q)
+		if !keyed {return}
 		testing.expect_value(t, store_create(&s, key), Status.Ok)
 		c, found, lst := store_load(&s, key, context.allocator)
 		testing.expect(t, found && lst == .Ok)
@@ -321,8 +484,9 @@ check_digest_absence :: proc(t: ^testing.T) {
 	defer drop_root(root)
 	path := fmt.tprintf("%s/gmail.db", root)
 	cpath := strings.clone_to_cstring(path, context.temp_allocator)
-	collected, _ := parse({"digest", "--account", "acct1", "--q", "x"})
-	other, _ := parse({"digest", "--account", "acct1", "--q", "y"})
+	collected, key, ckeyed := scenario(t, "digest", "x")
+	other, _, okeyed := scenario(t, "digest", "y")
+	if !ckeyed || !okeyed {return}
 	ctx := Context{principal = "p1"}
 
 	run :: proc(t: ^testing.T, ctx: ^Context, folder: string, req: Request, want: Status, reason: Reason, output := "", loc := #caller_location) {
@@ -358,7 +522,6 @@ check_digest_absence :: proc(t: ^testing.T) {
 		s, st := store_open(path, true)
 		testing.expect_value(t, st, Status.Ok)
 		defer store_close(&s)
-		key := collection_key("p1", collected, context.temp_allocator)
 		testing.expect_value(t, store_create(&s, key), Status.Ok)
 		c, found, lst := store_load(&s, key, context.allocator)
 		testing.expect(t, found && lst == .Ok)
@@ -377,8 +540,8 @@ check_uncertain_commit :: proc(t: ^testing.T) {
 	root := make_root(t)
 	defer drop_root(root)
 	path := fmt.tprintf("%s/gmail.db", root)
-	req, _ := parse({"collect", "--account", "acct1", "--q", "x"})
-	key := collection_key("p1", req, context.temp_allocator)
+	_, key, keyed := scenario(t, "collect", "x")
+	if !keyed {return}
 	writer, wst := store_open(path, true)
 	testing.expect_value(t, wst, Status.Ok)
 	defer store_close(&writer)
@@ -426,21 +589,13 @@ reversed_page :: proc(count: int) -> (Page, bool) {
 	return Page{items = rows, next = "p2", attachments = atts}, true
 }
 
-// The parsed request and the whole key of a scenario, then an open store with
-// its head. Each failure is reported once and nothing after it is tried: an
-// empty key, left by a refused allocation, would name another collection.
+// keyed_request, then an open store with its head. Each failure is reported
+// once and nothing after it is tried.
 @(private = "file")
 insert_setup :: proc(path: string, args: []string, keys: mem.Allocator, data: rawptr, report: Report, loc := #caller_location) -> (s: Store, key: string, ok: bool) {
-	req, parsed := parse(args)
-	if parsed != .Ok {
-		report(data, "the arguments do not parse", loc)
-		return
-	}
-	key = collection_key("p1", req, keys)
-	if key == "" {
-		report(data, "there is no memory for the key", loc)
-		return
-	}
+	_, named, keyed := keyed_request(args, "p1", keys, data, report, loc)
+	if !keyed {return}
+	key = named
 	opened, st := store_open(path, true)
 	if st != .Ok || store_create(&opened, key) != .Ok {
 		store_close(&opened)
@@ -454,14 +609,13 @@ insert_setup :: proc(path: string, args: []string, keys: mem.Allocator, data: ra
 // each, and no store is opened, so that no head is made.
 @(private = "file")
 check_insert_setup :: proc(t: ^testing.T) {
-	count :: proc(data: rawptr, what: string, loc: runtime.Source_Code_Location) {(^int)(data)^ += 1}
 	root := make_root(t)
 	defer drop_root(root)
 	path := fmt.tprintf("%s/gmail.db", root)
 
 	reports := 0
 	refusal := Flaky{backing = context.temp_allocator, fail_at = 1}
-	s, key, ok := insert_setup(path, {"collect", "--account", "acct1", "--q", "x"}, flaky_allocator(&refusal), &reports, count)
+	s, key, ok := insert_setup(path, {"collect", "--account", "acct1", "--q", "x"}, flaky_allocator(&refusal), &reports, count_report)
 	defer store_close(&s)
 	testing.expect(t, !ok && key == "")
 	testing.expect_value(t, refusal.calls, 1)
@@ -471,12 +625,21 @@ check_insert_setup :: proc(t: ^testing.T) {
 
 	reports = 0
 	unused := Flaky{backing = context.temp_allocator}
-	bad, none, parsed := insert_setup(path, {"collect", "--account"}, flaky_allocator(&unused), &reports, count)
+	bad, none, parsed := insert_setup(path, {"collect", "--account"}, flaky_allocator(&unused), &reports, count_report)
 	defer store_close(&bad)
 	testing.expect(t, !parsed && none == "")
 	testing.expect_value(t, unused.calls, 0)
 	testing.expect_value(t, reports, 1)
 	testing.expect(t, !os.exists(path), "a store was opened")
+
+	// The shared parse and key step that every other scenario stops on.
+	for row in ([]struct {args: []string, fail_at: int}{{{"collect", "--account"}, 0}, {{"collect", "--account", "acct1", "--q", "x"}, 1}}) {
+		reports = 0
+		keys := Flaky{backing = context.temp_allocator, fail_at = row.fail_at}
+		request, name, keyed := keyed_request(row.args, "p1", flaky_allocator(&keys), &reports, count_report)
+		testing.expect(t, !keyed && name == "" && request == Request{})
+		testing.expect_value(t, reports, 1)
+	}
 }
 
 // The commit prepares each statement once and reads each attachment once,
@@ -560,67 +723,97 @@ store_commits_reload_and_dedup_across_restart :: proc(t: ^testing.T) {
 	root := make_root(t)
 	defer drop_root(root)
 	path := fmt.tprintf("%s/gmail.db", root)
-	req, _ := parse({"collect", "--account", "acct1", "--q", "x"})
-	key := collection_key("p1", req, context.temp_allocator)
+	_, key, keyed := scenario(t, "collect", "x")
+	if !keyed {return}
 	{
 		s, st := store_open(path, true)
-		testing.expect_value(t, st, Status.Ok)
+		if !testing.expect_value(t, st, Status.Ok) {return}
 		defer store_close(&s)
-		testing.expect_value(t, store_create(&s, key), Status.Ok)
+		if !testing.expect_value(t, store_create(&s, key), Status.Ok) {return}
 		testing.expect_value(t, store_create(&s, key), Status.Invalid)
 		c, found, lst := store_load(&s, key, context.allocator)
-		testing.expect(t, found)
-		testing.expect_value(t, lst, Status.Ok)
 		defer collection_destroy(&c)
+		if !headed(t, found, lst) {return}
 		if !published(t, &s, key, &c, {"A", "B"}, "p2") {return}
 	}
 	// A fresh handle sees exactly the committed prefix and resumes from it.
 	s, st := store_open(path, true)
-	testing.expect_value(t, st, Status.Ok)
+	if !testing.expect_value(t, st, Status.Ok) {return}
 	defer store_close(&s)
 	c, found, lst := store_load(&s, key, context.allocator)
-	testing.expect(t, found)
-	testing.expect_value(t, lst, Status.Ok)
 	defer collection_destroy(&c)
+	if !headed(t, found, lst) {return}
 	testing.expect_value(t, c.gen, u64(1))
 	testing.expect_value(t, c.cursor, "p2")
 	testing.expect_value(t, len(c.rows), 2)
 	if !published(t, &s, key, &c, {"B", "C"}, "") {return}
 	d, dfound, dst := store_load(&s, key, context.allocator)
-	testing.expect(t, dfound)
-	testing.expect_value(t, dst, Status.Ok)
 	defer collection_destroy(&d)
+	if !headed(t, dfound, dst) {return}
 	testing.expect_value(t, len(d.rows), 3)
 	testing.expect(t, d.done)
 	testing.expect_value(t, d.gen, u64(2))
 	testing.expect_value(t, len(d.cursors), 1)
 }
 
-@(test)
-store_refuses_stale_generation_without_writing :: proc(t: ^testing.T) {
+// Two writers load the same head and the second commit loses. Each load is
+// judged before the next call starts.
+@(private = "file")
+stale_writer :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
 	path := fmt.tprintf("%s/gmail.db", root)
-	req, _ := parse({"collect", "--account", "acct1", "--q", "x"})
-	key := collection_key("p1", req, context.temp_allocator)
+	_, key, keyed := scenario(t, "collect", "x")
+	if !keyed {return}
 	s, st := store_open(path, true)
-	testing.expect_value(t, st, Status.Ok)
+	if !testing.expect_value(t, st, Status.Ok) {return}
 	defer store_close(&s)
-	testing.expect_value(t, store_create(&s, key), Status.Ok)
-	// Two writers load the same head. The second commit must lose.
-	first, _, _ := store_load(&s, key, context.allocator)
+	if !testing.expect_value(t, store_create(&s, key), Status.Ok) {return}
+	first, ffound, fst := calls_load(calls, &s, key)
 	defer collection_destroy(&first)
-	second, _, _ := store_load(&s, key, context.allocator)
+	if !loaded_head(ffound, fst, calls.data, calls.report) {return}
+	second, sfound, sst := calls_load(calls, &s, key)
 	defer collection_destroy(&second)
-	if !published(t, &s, key, &first, {"A"}, "p2") {return}
-	if !published(t, &s, key, &second, {"Z"}, "p9", want = .Stale) {return}
-	c, found, _ := store_load(&s, key, context.allocator)
-	testing.expect(t, found)
+	if !loaded_head(sfound, sst, calls.data, calls.report) {return}
+	if !needed(same_collection(&first, &second), "the writers start from different heads", calls.data, calls.report) {return}
+	if !calls_published(calls, &s, key, &first, {"A"}, "p2") {return}
+	if !calls_published(calls, &s, key, &second, {"Z"}, "p9", want = .Stale) {return}
+	c, found, lst := calls_load(calls, &s, key)
 	defer collection_destroy(&c)
-	testing.expect_value(t, len(c.rows), 1)
+	if !loaded_head(found, lst, calls.data, calls.report) || !holds_rows(len(c.rows), 1, calls.data, calls.report) {return}
 	testing.expect_value(t, c.rows[0].id, "A")
 	testing.expect_value(t, c.cursor, "p2")
 	testing.expect_value(t, c.gen, u64(1))
+}
+
+@(test)
+store_refuses_stale_generation_without_writing :: proc(t: ^testing.T) {
+	clean := Calls{report = report_to_test, data = t}
+	stale_writer(t, &clean)
+	testing.expect(t, clean.loads == 3 && clean.commits == 2, "another number of store calls")
+	Row :: struct {
+		fault:          Fault,
+		at:             int,
+		loads, commits: int,
+	}
+	rows := [?]Row {
+		{.Head_Missing, 1, 1, 0},
+		{.Head_Failed, 1, 1, 0},
+		{.Head_Missing, 2, 2, 0},
+		{.Head_Failed, 2, 2, 0},
+		{.Commit_Doubted, 1, 2, 1},
+		{.Commit_Doubted, 2, 2, 2},
+		{.Head_Missing, 3, 3, 2},
+		{.Head_Failed, 3, 3, 2},
+		{.Head_Empty, 3, 3, 2},
+	}
+	for row in rows {
+		reports := 0
+		calls := Calls{report = count_report, data = &reports, fault = row.fault, at = row.at}
+		stale_writer(t, &calls)
+		testing.expectf(t, reports == 1 && calls.loads == row.loads && calls.commits == row.commits,
+			"%v at %d: %d reports, %d loads, %d commits", row.fault, row.at, reports, calls.loads, calls.commits)
+	}
 }
 
 // The families asked for, in order. Each side has names of its own here, so
@@ -718,14 +911,14 @@ store_rejects_a_foreign_or_corrupt_head :: proc(t: ^testing.T) {
 	root := make_root(t)
 	defer drop_root(root)
 	path := fmt.tprintf("%s/gmail.db", root)
-	req, _ := parse({"collect", "--account", "acct1", "--q", "x"})
-	key := collection_key("p1", req, context.temp_allocator)
+	_, key, keyed := scenario(t, "collect", "x")
+	_, other, okeyed := scenario(t, "collect", "x", "p2")
+	if !keyed || !okeyed {return}
 	s, st := store_open(path, true)
 	testing.expect_value(t, st, Status.Ok)
 	defer store_close(&s)
 	testing.expect_value(t, store_create(&s, key), Status.Ok)
 	// Another principal or account derives another key and finds no head.
-	other := collection_key("p2", req, context.temp_allocator)
 	_, found, lst := store_load(&s, other, context.allocator)
 	testing.expect(t, !found)
 	testing.expect_value(t, lst, Status.Ok)
@@ -751,8 +944,8 @@ load_reads_one_committed_generation :: proc(t: ^testing.T) {
 		}
 		drop_root(root)
 	}
-	req, _ := parse({"collect", "--account", "acct1", "--q", "x"})
-	key := collection_key("p1", req, context.temp_allocator)
+	_, key, keyed := scenario(t, "collect", "x")
+	if !keyed {return}
 	writer, wst := store_open(path, true)
 	testing.expect_value(t, wst, Status.Ok)
 	defer store_close(&writer)

@@ -75,6 +75,8 @@ Config :: struct {
 	now:             i64,
 	rejected:        u64,
 	wait_ms:         int,
+	rendezvous:      string, // path prefix of the markers of spin_put and spin_inspect
+	wrong_scope_read: int, // spin_inspect: the read, from 1, that shows other scopes; 0 none
 	token_url:       string,
 	revoke_url:      string,
 	count:           int,
@@ -101,6 +103,15 @@ Result :: struct {
 	expires_at:                           i64,
 	accounts:                             []string,
 	reads:                                int,
+	met:                                  bool, // the other client of the rendezvous came
+	observed:                             [dynamic]Observation,
+}
+
+// One record as a read saw it; a new one for each change.
+Observation :: struct {
+	generation:     u64,
+	state, subject: string,
+	expires_at:     i64,
 }
 
 config: Config
@@ -119,8 +130,16 @@ die :: proc(what: string) -> ! {
 	os.exit(2)
 }
 
+// Releases the subjects that the observations own, and their array.
+observations_destroy :: proc() {
+	for o in result.observed {delete(o.subject)}
+	delete(result.observed)
+	result.observed = nil
+}
+
 emit :: proc() {
 	out, err := json.marshal(result)
+	observations_destroy()
 	if err != nil {die("marshal")}
 	os.write_string(os.stdout, string(out))
 	os.write_string(os.stdout, "\n")
@@ -359,12 +378,83 @@ sha :: proc(text: string) -> string {
 	return strings.to_string(b)
 }
 
+// An absent value stays absent; a supplied one that cannot become a secret is
+// refused.
+supplied :: proc(value: string, out: ^secret.Secret) -> bool {
+	if value == "" {return true}
+	ok: bool
+	out^, ok = secret.make_secret(value)
+	return ok
+}
+
+grant_destroy :: proc(g: ^auth.Grant) {
+	secret.destroy(&g.access)
+	secret.destroy(&g.refresh_key)
+	secret.destroy(&g.client_private)
+}
+
+// The caller releases the secrets with grant_destroy. Refusal ends the driver
+// with nothing owned.
 make_grant :: proc(subject: string) -> auth.Grant {
 	g := auth.Grant{subject = subject, scopes = "read", client_id = "fixture-client", expires_at = config.expires_at}
-	g.access, _ = secret.make_secret(secrets.access)
-	g.refresh_key, _ = secret.make_secret(secrets.refresh)
-	g.client_private, _ = secret.make_secret(secrets.client_private)
+	if !supplied(secrets.access, &g.access) || !supplied(secrets.refresh, &g.refresh_key) || !supplied(secrets.client_private, &g.client_private) {
+		grant_destroy(&g)
+		die("a supplied secret was refused")
+	}
 	return g
+}
+
+RENDEZVOUS_LIMIT :: 2 * time.Minute
+
+marker_of :: proc(name: string) -> string {
+	return fmt.tprintf("%s.%s", config.rendezvous, name)
+}
+
+mark :: proc(name: string) -> bool {
+	return os.write_entire_file(marker_of(name), "") == nil
+}
+
+// False when the other client does not come in time.
+await :: proc(name: string) -> bool {
+	path := marker_of(name)
+	start := time.tick_now()
+	for !os.exists(path) {
+		if time.tick_since(start) >= RENDEZVOUS_LIMIT {return false}
+		time.sleep(time.Millisecond)
+	}
+	return true
+}
+
+// Reads count times between the writes of spin_put. Every read is judged for
+// its scopes, and each changed record keeps its subject in result.observed
+// until emit. A refusal says that the run shows nothing; the caller releases
+// the observations.
+spin_inspect :: proc(s: ^auth.Store) -> (st: auth.Status, refusal: string) {
+	if !await("halfway") {return .Ok, "rendezvous"}
+	for i in 0 ..< config.count {
+		sum, ist := auth.inspect(s, config.service, config.account)
+		if ist != .Ok {return ist, ""}
+		defer auth.summary_destroy(&sum)
+		scopes := sum.scopes
+		if i + 1 == config.wrong_scope_read {scopes = "other"}
+		if scopes != "read" {return .Ok, "a read with other scopes"}
+		state := sum.state == .Active ? "Active" : "other"
+		changed := true
+		if n := len(result.observed); n > 0 {
+			last := &result.observed[n - 1]
+			changed = sum.generation != last.generation || state != last.state || sum.subject != last.subject || sum.expires_at != last.expires_at
+		}
+		if changed {
+			if _, err := append(&result.observed, Observation{sum.generation, state, sum.subject, sum.expires_at}); err != nil {return .Ok, "memory"}
+			sum.subject = "" // the observation owns it now
+		}
+		result.reads += 1
+		if i == 0 {
+			if !mark("seen") {return .Ok, "marker"}
+			result.met = true
+		}
+	}
+	return .Ok, ""
 }
 
 store_command :: proc(op: string) {
@@ -375,7 +465,9 @@ store_command :: proc(op: string) {
 	case "put":
 		expect: Maybe(u64)
 		if config.expect >= 0 {expect = u64(config.expect)}
-		result.generation, st = auth.put(&s, config.service, config.account, make_grant(config.subject), expect)
+		g := make_grant(config.subject)
+		result.generation, st = auth.put(&s, config.service, config.account, g, expect)
+		grant_destroy(&g)
 	case "inspect":
 		sum: auth.Summary
 		sum, st = auth.inspect(&s, config.service, config.account)
@@ -405,24 +497,29 @@ store_command :: proc(op: string) {
 		}
 		auth.lease_destroy(&lease)
 	case "spin_put":
+		// Half way it stops until the reader has read between two writes.
 		for i in 0 ..< config.count {
 			subject := fmt.aprintf("subject-%d", i)
-			result.generation, st = auth.put(&s, config.service, config.account, make_grant(subject))
+			g := make_grant(subject)
+			result.generation, st = auth.put(&s, config.service, config.account, g)
+			grant_destroy(&g)
+			delete(subject)
 			if st != .Ok {break}
+			if i + 1 == config.count / 2 {
+				if !mark("halfway") {die("marker")}
+				if !await("seen") {die("rendezvous")}
+				result.met = true
+			}
 		}
 	case "spin_inspect":
-		last: u64
-		for _ in 0 ..< config.count {
-			sum, ist := auth.inspect(&s, config.service, config.account)
-			if ist != .Ok || sum.generation < last || sum.state != .Active || !strings.has_prefix(sum.subject, "subject-") && sum.subject != "seed" {
-				st = ist != .Ok ? ist : .Corrupt
-				break
-			}
-			last = sum.generation
-			result.reads += 1
-			auth.summary_destroy(&sum)
+		refusal: string
+		st, refusal = spin_inspect(&s)
+		if refusal != "" {
+			observations_destroy()
+			auth.close(&s) // die runs no deferred release
+			die(refusal)
 		}
-		result.generation = last
+		if n := len(result.observed); n > 0 {result.generation = result.observed[n - 1].generation}
 	case:
 		die("unknown operation")
 	}
@@ -431,7 +528,10 @@ store_command :: proc(op: string) {
 
 // Every value that may hold a secret, printed through fmt to both streams.
 format_values :: proc() {
-	value, _ := secret.make_secret(secrets.access)
+	// The one owner; every value below borrows it.
+	value, ok := secret.make_secret(secrets.access)
+	if !ok {die("no secret to format")}
+	defer secret.destroy(&value)
 	credential := transport.Credential{host = "api.connector.test", header = "Authorization", prefix = "Bearer ", value = value}
 	grant := auth.Grant{subject = "me", access = value, refresh_key = value, client_private = value}
 	lease := auth.Lease{access = value, generation = 1}

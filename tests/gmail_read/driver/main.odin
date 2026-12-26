@@ -164,27 +164,36 @@ open_connections :: proc(service: string) {
 	open_client(&mail_client, service)
 }
 
-make_token :: proc(value: string) -> secret.Secret {
-	s, _ := secret.make_secret(value)
-	return s
+// An absent value stays absent; a supplied one that cannot become a secret is
+// refused.
+supplied :: proc(value: string, out: ^secret.Secret) -> bool {
+	if value == "" {return true}
+	ok: bool
+	out^, ok = secret.make_secret(value)
+	return ok
 }
 
-// Prepares a sign-in record in the given state.
+// Prepares a record in the given state and reads it back: a refused step must
+// not leave a case running against another record than it asked for.
 run_put :: proc() -> int {
 	opened, ost := auth.open(config.root, true)
 	if ost != .Ok {die(auth.status_text(ost))}
 	store = opened
-	grant := auth.Grant {
-		scopes         = config.scopes,
-		client_id      = "fixture-client",
-		expires_at     = config.expires_at,
-		access         = make_token(secrets.access),
-		refresh_key    = make_token(secrets.refresh),
-		client_private = make_token(secrets.client_private),
-	}
-	generation, st := auth.put(&store, google.SERVICE, config.account, grant)
+	grant := auth.Grant{scopes = config.scopes, client_id = "fixture-client", expires_at = config.expires_at}
+	built := supplied(secrets.access, &grant.access) && supplied(secrets.refresh, &grant.refresh_key) &&
+	         supplied(secrets.client_private, &grant.client_private)
+	generation: u64
+	st := auth.Status.Invalid
+	if built {generation, st = auth.put(&store, google.SERVICE, config.account, grant)}
+	// The store keeps its own copy; die below runs no deferred release.
+	secret.destroy(&grant.access)
+	secret.destroy(&grant.refresh_key)
+	secret.destroy(&grant.client_private)
+	if !built {die("a supplied secret was refused")}
 	if st != .Ok {die(auth.status_text(st))}
+	want := auth.State.Active
 	switch config.state {
+	case "", "active":
 	case "rejected":
 		_, got := auth.acquire(&store, {
 			service = google.SERVICE, account = config.account, rejected = generation,
@@ -192,9 +201,19 @@ run_put :: proc() -> int {
 			refresh = proc(_: rawptr, _: ^auth.Grant, _: ^auth.Refreshed) -> auth.Refresh_Result {return .Rejected},
 		})
 		if got != .Login_Required {die(auth.status_text(got))}
+		want = .Rejected
+		generation += 1
 	case "revoked":
 		if got := auth.revoke(&store, google.SERVICE, config.account, nil, nil); got != .Ok {die(auth.status_text(got))}
+		want = .Revoked
+		generation += 1
+	case:
+		die("unknown state")
 	}
+	// Login_Required alone also answers for a record that stayed active.
+	sum, ist := auth.inspect(&store, google.SERVICE, config.account)
+	defer auth.summary_destroy(&sum)
+	if ist != .Ok || sum.state != want || sum.generation != generation {die("the staged record differs")}
 	return 0
 }
 

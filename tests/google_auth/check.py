@@ -37,6 +37,7 @@ from server import Server, reply  # noqa: E402
 
 GOOGLE, GMAIL = "oauth2.googleapis.com", "gmail.googleapis.com"
 PROCESS_LIMIT = 1800
+SECRET_LIMIT = 16 * 1024  # odin/connectors/secret, MAX_BYTES
 URL_LIMIT = 32 * 1024  # odin/connectors/google, the longest URL it builds
 P = "https://www.googleapis.com/auth/"
 GMAIL_SCOPE = P + "gmail.readonly"
@@ -233,7 +234,7 @@ class Case:
 
     def put(self, scopes, account="google-personal", state="active", expires_at=None):
         self.finish(self.start("put", SECRETS, account=account, scopes=joined(*scopes), state=state,
-                               expires_at=expires_at or int(time.time()) + 3600))
+                               expires_at=int(time.time()) + 3600 if expires_at is None else expires_at))
 
     def run_logout(self, account="google-personal"):
         """Removes the record if there is one, as logout does."""
@@ -588,6 +589,7 @@ def crash_before_store(c):
     same(c.record_path().read_bytes(), before, "killed before the store")
     c.sign_in("--service", "docs")
     equal(c.summary(), ("active", 2, joined(GMAIL_SCOPE, DOCS_SCOPE)), "the next sign-in")
+    bounded_hold(c)
 
 
 def held_sign_in(c, service, name, tokens=None):
@@ -608,6 +610,32 @@ def held_sign_in(c, service, name, tokens=None):
     url.answer()
     c.exchanged(hold)
     return process, hold
+
+
+def bounded_hold(c):
+    """The hold ends with the release: without one nothing is stored, and a
+    release first seen by the look at the limit stores once. The driver scripts
+    its clock and its wait, and refuses any other number of looks than two."""
+    c.run_logout()  # so that the put below is generation 1
+    c.put([GMAIL_SCOPE])
+    before = c.record_path().read_bytes()
+
+    def scripted(name, script, code):
+        hold = c.dir / name
+        require(not hold.exists() and not c.marker(hold).exists(), script + ": a marker was there")
+        process, url = c.begin("--service", "docs", operation="hold", hold=str(hold), hold_ms=200, hold_script=script)
+        c.grants(url)
+        url.answer()
+        out, err = c.finish(process, code)
+        require(c.marker(hold).exists(), script + ": no exchange")
+        return out, err
+
+    out, err = scripted("never", "never", 2)
+    require(out == "" and "driver: the hold was never released" in err.split("\n"), "expired hold: result")
+    same(c.record_path().read_bytes(), before, "expired hold: record")
+    out, _ = scripted("at-limit", "release", 0)
+    equal(json.loads(out)["status"], "Ok", "released hold")
+    equal(c.summary(), ("active", 2, joined(GMAIL_SCOPE, DOCS_SCOPE)), "released hold: record")
 
 
 def two_sign_ins(c):
@@ -707,7 +735,25 @@ def refresh_outcomes(c):
     equal(c.summary()[0], "rejected", "state")
 
 
+def refused_seeds(c):
+    """A supplied field that cannot become a secret stores nothing, and each
+    state is staged as asked."""
+    for account, state, generation in (("seeded", "active", 1), ("refused", "rejected", 2), ("ended", "revoked", 2)):
+        c.put([GMAIL_SCOPE], account=account, state=state)
+        equal(c.summary(account)[:2], (state, generation), "staged " + state)
+    before = c.record_path("seeded").read_bytes()
+    for field in SECRETS:
+        for account in ("seeded", "never"):
+            supplied = {**SECRETS, field: "canary-" + "x" * SECRET_LIMIT}
+            out, err = c.finish(c.start("put", supplied, account=account, scopes=GMAIL_SCOPE, state="active",
+                                        expires_at=1), 2)
+            require(out == "" and err.startswith("driver:"), field + ": refused seed")
+    same(c.record_path("seeded").read_bytes(), before, "refused seeds: record")
+    require(not c.record_path("never").exists(), "refused seeds: a record was made")
+
+
 def missing_scope(c):
+    refused_seeds(c)
     c.put([GMAIL_SCOPE], account="work", expires_at=1)
     result = c.lease("calendar", account="work")
     same((result["status"], result["message"]), (
@@ -720,15 +766,18 @@ def missing_scope(c):
 def several_accounts(c):
     c.put([GMAIL_SCOPE], account="beta", state="rejected")
     c.put([DOCS_SCOPE], account="alpha", expires_at=4_000_000_000)
+    # 0 is a sign-in that never expires: the driver must store it as given.
+    c.put([DOCS_SCOPE], account="delta", expires_at=0)
+    equal(c.record("delta")["expires-at"], "0", "the stored zero")
     damaged = c.record_path("gamma")
     damaged.write_text("nonsense\n")
     damaged.chmod(0o600)
     out, _ = c.cli("accounts")
     rows = json.loads(out)["accounts"]
     equal([(r["account"], r["state"], r["services"]) for r in rows], [
-        ("alpha", "ready", ["docs:reader"]), ("beta", "sign_in_again", ["gmail:reader"]), ("gamma", "unreadable", [])],
-        "accounts")
-    equal(rows[0]["expiresAt"], 4_000_000_000, "expiry")
+        ("alpha", "ready", ["docs:reader"]), ("beta", "sign_in_again", ["gmail:reader"]), ("delta", "ready", ["docs:reader"]),
+        ("gamma", "unreadable", [])], "accounts")
+    equal([r["expiresAt"] for r in rows], [4_000_000_000, 0, 0, 0], "expiry")
     same(c.google.requests, [], "nothing sent")
 
 

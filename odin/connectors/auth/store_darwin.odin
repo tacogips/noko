@@ -140,6 +140,11 @@ Dir_Calls :: struct {
 @(private, thread_local)
 dir_calls: Dir_Calls
 
+// The close of a new record file, which a test can replace; nil calls the
+// system.
+@(private, thread_local)
+record_close: proc "c" (fd: posix.FD) -> posix.result
+
 // The names live in temporary memory. A scan that did not reach its end, or
 // could not be closed, gives no names: nobody acts on a part of a directory.
 @(private)
@@ -206,8 +211,10 @@ store_record :: proc(s: ^Store, dir: i32, service, account: string, generation: 
 	renamed := false
 	defer if !renamed {posix.unlinkat(posix.FD(dir), cstr(&temporary), {})}
 	ok := posix.fchmod(posix.FD(fd), {.IRUSR, .IWUSR}) == .OK && write_all(fd, data) && full_sync(fd)
-	posix.close(posix.FD(fd))
-	if !ok {return .IO}
+	// Once, also after a failure: the descriptor is gone whatever close says. A
+	// write that it reports late means that the file is not the record.
+	closed := record_close != nil ? record_close(posix.FD(fd)) : posix.close(posix.FD(fd))
+	if !ok || closed != .OK {return .IO}
 	if !same_dir(s, service, dir) {return .Unsafe}
 	if auth_renameat(dir, cstr(&temporary), dir, cstr(&final)) != 0 {return .IO}
 	renamed = true
@@ -317,7 +324,7 @@ put :: proc(s: ^Store, service, account: string, g: Grant, expect: Maybe(u64) = 
 			return current.generation, .Conflict
 		}
 	}
-	if current.generation >= u64(max(i64)) {return 0, .Too_Large}
+	if current.generation >= MAX_GENERATION {return 0, .Too_Large}
 	generation = current.generation + 1
 	login: Login
 	// The zero login means unknown, so a new sign-in never has it.
@@ -408,6 +415,8 @@ delete_account :: proc(s: ^Store, service, account: string) -> Status {
 	return posix.fsync(posix.FD(h.dir)) == .OK ? .Ok : .Ambiguous
 }
 
+// A record at MAX_GENERATION is .Too_Large and untouched, without a call of
+// remote or rejected_notice: nothing could record what happened.
 // Calls remote with the tokens first, so that a crash between the two steps
 // cannot leave a live token that nobody can revoke, then writes the revoked
 // state without any secret. With keep_on_failure a failed remote call leaves
@@ -429,6 +438,7 @@ revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: ra
 	if want, has := observed.?; has {
 		if !same_sign_in(want, {r.state, r.generation, r.login}) || want.state != r.state {return .Conflict}
 	}
+	if r.generation >= MAX_GENERATION {return .Too_Large}
 	failed := false
 	if remote != nil && (r.grant.access != nil || r.grant.refresh_key != nil) {
 		view := r.grant
@@ -576,6 +586,8 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 	}
 	if next == .Use {return supply(t, &current)}
 	if next != .Refresh {return {}, terminal(next)}
+	// Before the service is asked: its answer could not be stored.
+	if current.generation >= MAX_GENERATION {return {}, .Too_Large}
 
 	// Copied before the service is asked: a refresh keeps subject and scopes.
 	summary: Summary

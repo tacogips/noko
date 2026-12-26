@@ -4,6 +4,7 @@ makes exactly its named case fail; a clean run comes before and after.
 usage: mutants.py <dir>
 """
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import json
 from pathlib import Path
 import subprocess
@@ -252,6 +253,216 @@ def reap_stub():
                                 servers=0)
 
 
+POST = check.REFRESH_REQUEST
+WRONG_FORM = ("POST", "/token", b"grant_type=refresh&token=canary-other")
+
+
+def six(number, generation):
+    return [{"status_text": "ok", "generation": generation, "access_sha": check.token_digest(number)}] * 6
+
+
+@contextlib.contextmanager
+def stubbed_refresh(**changed):
+    """single_refresh against stubbed wires: yields the maker of its case, a
+    genuine run but for the rows changed. No process, file or socket."""
+    refused = [{"status_text": "login required", "generation": 0, "access_sha": ""}] * 6
+    row = {"first": six(2, 2), "second": six(3, 3), "waiter": six(4, 2)[0], "gone": refused,
+           "wire": [[POST], [POST] * 2, [POST] * 2, [POST]], **changed}
+
+    class Api:
+        port = 1
+
+        def __init__(self, waves):
+            self.waves, self.requests = waves, []
+
+        def send(self):
+            self.requests = [{"method": method, "path": path, "body": body, "headers": []}
+                             for method, path, body in next(self.waves)]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+    class Stub:
+        def __init__(self):
+            self.run, self.apis = self, 0
+            wire = row["wire"]
+            self.servers = iter([Api(iter(wire[:2])), Api(iter(wire[2:3])), Api(iter(wire[3:]))])
+            self.results = iter([row["first"], row["second"], row["gone"]])
+            self.dir = evidence.NullDir()
+
+        def server(self, script):
+            self.apis += 1
+            api = next(self.servers)
+            if self.apis == 2:  # the holder's and the waiter's requests have arrived
+                api.send()
+            return api
+
+        def start(self, operation, secrets=None, **values):
+            return types.SimpleNamespace(kill=lambda: None)
+
+        def finish(self, process, code=0):
+            return json.dumps(row["waiter"]).encode(), b""
+
+    def six_of(c, server, **values):
+        server.send()
+        return next(c.results)
+
+    saved = check.put, check.acquire_six, check.acquire_values, check.wait_for, check.record_paths, check.time
+    check.put = lambda *_, **__: None
+    check.acquire_six = six_of
+    check.acquire_values = lambda *_, **__: {}
+    check.wait_for = lambda *_: None
+    check.record_paths = lambda c: []
+    check.time = types.SimpleNamespace(sleep=lambda _: None)
+    try:
+        yield lambda name: Stub()
+    finally:
+        check.put, check.acquire_six, check.acquire_values, check.wait_for, check.record_paths, check.time = saved
+
+
+def token_stub():
+    """single_refresh's own comparisons: stale tokens, wrong forms and a wrong
+    waiter fail without credit; only repeated valid requests may credit
+    no_reread."""
+    def observe(**changed):
+        with stubbed_refresh(**changed) as make:
+            return evidence.run([check.single_refresh], make, lambda *_, **__: None)
+
+    evidence.expect("token stub, genuine waves", observe(), {})
+    again = [[POST] * 6, [POST] * 2, [POST] * 2, [POST]]
+    evidence.expect("token stub, repeated refresh", observe(wire=again), MUTANTS["no_reread"])
+    stale = six(1, 2)
+    for what, changed in (
+            ("all stale", {"first": stale}),
+            ("one wrong client", {"first": six(2, 2)[:5] + stale[:1]}),
+            ("a bad second wave", {"second": six(2, 3)}),
+            ("a bad waiter", {"waiter": six(3, 2)[0]}),
+            ("a wrong form", {"wire": [[WRONG_FORM], [WRONG_FORM] * 2, [POST] * 2, [POST]]}),
+            ("repeated wrong forms", {"wire": [[WRONG_FORM] * 6, [POST] * 2, [POST] * 2, [POST]]}),
+            ("a wrong waiter form", {"wire": [[POST], [POST] * 2, [POST, WRONG_FORM], [POST]]})):
+        got = {name: (f.phase, f.observation) for name, f in observe(**changed).items()}
+        if got != {"single_refresh": ("case", None)}:
+            raise RuntimeError(f"token stub: {what} gave {got}")
+
+
+def private_stub():
+    """A header, a form, a record and an unexpected request that differ fail at
+    a fixed label and show no value. No process, file or socket."""
+    header = "Bearer canary-wrong-header"
+
+    class Api:
+        port = 1
+
+        def __init__(self, requests):
+            self.requests = requests
+
+        def header_values(self, name):
+            return {"authorization": [[header]], "host": [[check.API]], "accept-encoding": [[]]}[name]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+    class Wire:
+        def __init__(self, requests):
+            self.requests, self.run = requests, self
+
+        def server(self, *args, **values):
+            return Api(self.requests)
+
+        def drive(self, operation, **values):
+            return {"code": "None" if self.requests == [] else "Tls_Validation", "status": 200, "body": "hello",
+                    "delivery": "Not_Sent"}
+
+    evidence.private_failure(check.get_bearer, lambda name: Wire([]), "bearer once", ("canary",))
+    sent = [{"headers": [("Authorization", header)], "body": b"canary-body"}]
+    evidence.private_failure(check.tls_refused, lambda name: Wire(sent), "another name: plaintext", ("canary",))
+
+    class Record:
+        """Reads back other bytes than the case wrote."""
+        def __init__(self):
+            self.reads = 0
+
+        def read_bytes(self):
+            self.reads += 1
+            if self.reads == 1:
+                return b"noko-credential 2\naccount work\naccess canary-access-1\nend\n"
+            return b"canary-other-record"
+
+        def write_bytes(self, data):
+            pass
+
+    class Store:
+        def __init__(self):
+            self.record = Record()
+            self.states = iter(["record from a newer version"] * 2)
+            self.dir = self
+
+        def __truediv__(self, name):
+            return self.record if name.endswith(".cred") else self
+
+        def drive(self, operation, secrets=None, **values):
+            if operation == "inspect":
+                return {"status_text": next(self.states)}
+            status = "ok" if self.record.reads == 0 else "record from a newer version"
+            return {"status_text": status, "generation": 1}
+
+    evidence.private_failure(check.bad_records, lambda name: Store(), "version 3: unchanged", ("canary",))
+
+    other_form = [("POST", "/token", b"token=canary-sent")]
+
+    def form(c):
+        check.same(other_form, [check.REFRESH_REQUEST], "refresh request")
+
+    evidence.private_failure(form, lambda name: None, "refresh request", ("canary", check.token_digest(2)))
+
+    # The reports of single_refresh itself: a wrong form in the right number of
+    # requests, and the stale token at the refreshed generation.
+    hidden = ("canary", check.token_digest(1), check.token_digest(2))
+    for label, changed in (
+            ("refresh request", {"wire": [[WRONG_FORM], [WRONG_FORM] * 2, [POST] * 2, [POST]]}),
+            ("six leases", {"first": six(1, 2)})):
+        with stubbed_refresh(**changed) as make:
+            evidence.private_failure(check.single_refresh, make, label, hidden)
+
+
+def read_checks():
+    """atomic_reads' judgement of what the reader saw."""
+    def row(generation, subject=None, expires=1, state="Active"):
+        return {"generation": generation, "state": state, "expires_at": expires,
+                "subject": f"subject-{generation - 2}" if subject is None else subject}
+
+    good = {"status_text": "ok", "reads": check.READS, "met": True,
+            "observed": [row(101), row(150), row(201)]}
+    check.checked_reads(good)
+    for what, changed in (
+            ("a mixed subject", {"observed": [row(101), row(150, "subject-1")]}),
+            ("a mixed expiry", {"observed": [row(101, expires=100)]}),
+            ("a generation that went back", {"observed": [row(101), row(150), row(149)]}),
+            ("no read between the writes", {"observed": [row(201)]}),
+            ("nothing read", {"observed": None}),
+            ("no rendezvous", {"met": False})):
+        try:
+            check.checked_reads({**good, **changed})
+        except evidence.Mismatch:
+            continue
+        raise RuntimeError("read checks: accepted " + what)
+    refusal = b"driver: a read with other scopes\n"
+    check.checked_refusal(2, b"", refusal)
+    for what, row in (("a result for other scopes", (0, b"{}\n", b"")),
+                      ("another refusal", (2, b"", b"driver: rendezvous\n"))):
+        try:
+            check.checked_refusal(*row)
+        except evidence.Mismatch:
+            continue
+        raise RuntimeError("read checks: accepted " + what)
+
+
 def build(directory, name):
     out = directory / f"driver-{name or 'clean'}"
     define = [f"-define:CONNECTOR_MUTANT={name}"] if name else []
@@ -361,6 +572,9 @@ def main():
     read_stub()
     retry_stub()
     reap_stub()
+    token_stub()
+    private_stub()
+    read_checks()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]

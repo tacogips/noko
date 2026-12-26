@@ -381,6 +381,8 @@ store_lifecycle :: proc(t: ^testing.T) {
 	a.account = "pair"
 	acquired_pairs_are_whole(t, s, a, &r)
 	forced_refresh_is_for_the_record_first_read(t, s, path)
+	the_last_generation_takes_no_write(t, s, path)
+	a_failed_close_publishes_nothing(t, s, path)
 }
 
 // These run inside store_lifecycle, so that the test count of the gate stays.

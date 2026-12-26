@@ -315,6 +315,81 @@ token_answers :: proc(t: ^testing.T) {
 		}
 		tokens_destroy(&tokens)
 	}
+	an_expiry_fits_a_record(t)
+}
+
+// The clock of one POST whose answer lives for an hour.
+@(private = "file")
+Dated :: struct {
+	now:   i64,
+	posts: int,
+}
+
+@(private = "file")
+dated_env :: proc(d: ^Dated) -> Env {
+	return {
+		ctx = d,
+		now = proc(ctx: rawptr) -> i64 {return (^Dated)(ctx).now},
+		say = proc(ctx: rawptr, line: string) {},
+		post = proc(env: ^Env, url: string, form: []u8) -> Post_Result {
+			(^Dated)(env.ctx).posts += 1
+			answer := `{"access_token":"canary-a","expires_in":3600,"refresh_token":"canary-r","scope":"https://www.googleapis.com/auth/gmail.readonly","token_type":"Bearer"}`
+			body := make([]u8, len(answer), context.temp_allocator)
+			copy(body, answer)
+			return {status = 200, body = body}
+		},
+	}
+}
+
+// 0 never expires and a record holds no time before it or after max(i64), so the
+// sum is one of 1 .. max(i64) or no token is published.
+@(private = "file")
+an_expiry_fits_a_record :: proc(t: ^testing.T) {
+	LAST :: i64(9223372036854775807)
+	rows := [?]struct {
+		now, expires_at: i64,
+		fits:            bool,
+	} {
+		{-3600, 0, false},
+		{-3599, 1, true},
+		{LAST - 3600, LAST, true},
+		{LAST - 3599, 0, false},
+	}
+	for row in rows {
+		// The exchange of a sign-in.
+		d := Dated{now = row.now}
+		env := dated_env(&d)
+		config := Client_Config{client_id = "cid", path = "/"}
+		requested, rerr := strings.clone(P + "gmail.readonly")
+		redirect, uerr := strings.clone("http://127.0.0.1:1/")
+		code, cok := secret.make_secret("canary-code")
+		verifier, vok := secret.make_secret("canary-verifier")
+		s := Sign_In{env = &env, account = "work", config = &config, phase = .Answered, requested = requested, redirect = redirect, code = code, verifier = verifier}
+		defer signin_end(&s)
+		if !testing.expect(t, rerr == nil && uerr == nil && cok && vok) {return}
+		testing.expect_value(t, signin_exchange(&s), row.fits ? Status.Ok : Status.Unsaved)
+		testing.expect_value(t, d.posts, 1)
+		testing.expect_value(t, s.expires_at, row.expires_at)
+		testing.expect_value(t, s.phase, row.fits ? Phase.Exchanged : Phase.Idle)
+		testing.expect_value(t, s.tokens.access != nil, row.fits)
+		testing.expect_value(t, s.tokens.refresh_key != nil, row.fits)
+
+		// The refresh.
+		d = {now = row.now}
+		key, kok := secret.make_secret("canary-old", context.temp_allocator)
+		if !testing.expect(t, kok) {return}
+		g := auth.Grant{client_id = "cid", refresh_key = key}
+		out: auth.Refreshed
+		result := refresh_grant(&env, &g, &out)
+		testing.expect_value(t, result, row.fits ? auth.Refresh_Result.Ok : auth.Refresh_Result.Failed)
+		testing.expect_value(t, d.posts, 1)
+		testing.expect_value(t, out.expires_at, row.expires_at)
+		testing.expect_value(t, out.access != nil, row.fits)
+		testing.expect_value(t, out.refresh_key != nil, row.fits)
+		testing.expect_value(t, env.detail, row.fits ? Token_Result.Ok : Token_Result.Bad_Response)
+		secret.destroy(&out.access)
+		secret.destroy(&out.refresh_key)
+	}
 }
 
 @(test)
@@ -351,6 +426,7 @@ replace_rule :: proc(t: ^testing.T) {
 	testing.expect(t, !may_replace({.Active, 1, {}, "a"}, {.Absent, 0, {}, ""}))
 	a_replacement_is_left_alone(t)
 	status_describes_the_supplier(t)
+	accounts_tell_each_state(t)
 	result_lines_are_whole(t)
 }
 
@@ -649,6 +725,54 @@ status_describes_the_supplier :: proc(t: ^testing.T) {
 		testing.expect_value(t, strings.to_string(err), "")
 		testing.expect_value(t, l.posts, 0)
 	}
+}
+
+// One row for each state of an account. 0 is a sign-in that never expires, and
+// a listing asks Google nothing.
+@(private = "file")
+accounts_tell_each_state :: proc(t: ^testing.T) {
+	fixture: Fixture
+	ready := fixture_begin(&fixture, REAL_OPS)
+	defer fixture_end(&fixture, REAL_OPS)
+	if !testing.expect(t, ready) {return}
+	store := &fixture.store
+	access, aok := secret.make_secret("canary-access", context.temp_allocator)
+	key, kok := secret.make_secret("canary-refresh", context.temp_allocator)
+	if !testing.expect(t, aok && kok) {return}
+	// The clock of the listing below reads 1000.
+	for row in ([]struct {account: string, expires_at: i64}{{"never", 0}, {"now", 1000}, {"later", 1001}, {"rejected", 10}, {"revoked", 5000}}) {
+		g := auth.Grant{scopes = P + "gmail.modify", access = access, refresh_key = key, expires_at = row.expires_at}
+		_, st := auth.put(store, SERVICE, row.account, g)
+		if !testing.expect_value(t, st, auth.Status.Ok) {return}
+	}
+	_, got := auth.acquire(store, {
+		service = SERVICE,
+		account = "rejected",
+		now = proc(_: rawptr) -> i64 {return 1000},
+		refresh = proc(_: rawptr, _: ^auth.Grant, _: ^auth.Refreshed) -> auth.Refresh_Result {return .Rejected},
+	})
+	if !testing.expect_value(t, got, auth.Status.Login_Required) {return}
+	if !testing.expect_value(t, auth.revoke(store, SERVICE, "revoked", nil, nil), auth.Status.Ok) {return}
+	damaged := strings.concatenate({fixture.root, "/store/google/unread.cred"}, context.temp_allocator)
+	if !testing.expect(t, os.write_entire_file(damaged, "nonsense\n", os.Permissions{.Read_User, .Write_User}) == nil) {return}
+
+	l := Lines{store = store}
+	env := lines_env(&l)
+	r := Request{verb = .Accounts}
+	out, err := strings.builder_make(), strings.builder_make()
+	defer strings.builder_destroy(&out)
+	defer strings.builder_destroy(&err)
+	testing.expect_value(t, cli_run(&env, &r, nil, &out, &err), 0)
+	ALL_MAIL :: `["gmail:draft","gmail:reader","gmail:sender","gmail:threads"]`
+	testing.expect_value(t, strings.to_string(out), `{"accounts":[` +
+		`{"account":"later","state":"ready","services":` + ALL_MAIL + `,"expiresAt":1001},` +
+		`{"account":"never","state":"ready","services":` + ALL_MAIL + `,"expiresAt":0},` +
+		`{"account":"now","state":"expired","services":` + ALL_MAIL + `,"expiresAt":1000},` +
+		`{"account":"rejected","state":"sign_in_again","services":` + ALL_MAIL + `,"expiresAt":0},` +
+		`{"account":"revoked","state":"revoked","services":[],"expiresAt":0},` +
+		`{"account":"unread","state":"unreadable","services":[],"expiresAt":0}]}` + "\n")
+	testing.expect_value(t, strings.to_string(err), "")
+	testing.expect_value(t, l.posts, 0)
 }
 
 // Every growth of the output is refused once. A line is whole or absent, its

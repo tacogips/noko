@@ -15,6 +15,10 @@ import secret "../secret"
 
 MAX_RECORD :: 96 * 1024
 
+// The last generation that a record can hold; nothing is written after it.
+@(private)
+MAX_GENERATION :: u64(max(i64))
+
 @(private)
 FORMAT :: "noko-credential "
 
@@ -106,7 +110,7 @@ unsigned :: proc(s: string) -> (u64, bool) {
 		if s[i] < '0' || s[i] > '9' {return 0, false}
 		v = v * 10 + u64(s[i] - '0')
 	}
-	return v, v <= u64(max(i64))
+	return v, v <= MAX_GENERATION
 }
 
 @(private)

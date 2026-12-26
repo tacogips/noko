@@ -33,14 +33,40 @@ host_grants :: proc() -> (grants: [len(HOST_OPS)]Grant) {
 	return
 }
 
+// Runs the request of args. Arguments that do not parse are reported once and
+// nothing is dispatched.
+@(private = "file")
+dispatched :: proc(args: []string, env: ^Env, out: ^strings.Builder, run: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status, data: rawptr, report: Report, loc := #caller_location) -> (Status, bool) {
+	req, ok := reported_request(args, data, report, loc)
+	if !ok {return .Invalid, false}
+	return run(env, req, out), true
+}
+
+// Arguments that do not parse reach no run and send nothing.
+@(private = "file")
+check_unparsed_dispatch :: proc(t: ^testing.T) {
+	// A run that was reached leaves a request behind.
+	reached :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
+		env.requests += 1
+		return .Ok
+	}
+	env: Env
+	out: strings.Builder
+	reports := 0
+	_, sent := dispatched({"nonsense", "--account", "acct1"}, &env, &out, reached, &reports, count_report)
+	testing.expect(t, !sent, "arguments that do not parse were dispatched")
+	testing.expect_value(t, reports, 1)
+	testing.expect_value(t, env.requests, 0)
+}
+
 // One collection run on a reused host. The host ledger must be empty after it.
 @(private)
 host_run :: proc(t: ^testing.T, env: ^Env, command, q: string, want: Status, output := "", loc := #caller_location) {
-	req, pst := parse({command, "--account", "acct1", "--q", q})
-	testing.expect_value(t, pst, Status.Ok, loc = loc)
 	out := strings.builder_make(context.allocator)
 	defer strings.builder_destroy(&out)
-	testing.expect_value(t, run_collect(env, req, &out), want, loc = loc)
+	st, sent := dispatched({command, "--account", "acct1", "--q", q}, env, &out, run_collect, t, report_to_test, loc)
+	if !sent {return}
+	testing.expect_value(t, st, want, loc = loc)
 	testing.expect_value(t, env.ledger, Ledger{}, loc = loc)
 	got := strings.to_string(out)
 	testing.expectf(t, strings.contains(got, output) && (len(output) > 0 || len(got) == 0), "output %q", got, loc = loc)
@@ -65,10 +91,12 @@ release_reader :: proc(t: ^testing.T, s: ^Store) {
 // Exits that need no provider. They hold in both build configurations.
 @(private)
 reused_host_stays_empty_without_a_provider :: proc(t: ^testing.T) {
+	check_unparsed_dispatch(t)
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
 	grants := host_grants()
 	ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
 	env := Env{ctx = &ctx, store_root = root}
@@ -632,7 +660,9 @@ when FIXTURE {
 		r, st := store_open(path, false)
 		testing.expect_value(t, st, Status.Ok, loc = loc)
 		defer store_close(&r)
-		u, ust := usage_read(&r, test_key())
+		key, keyed := test_key(t, loc)
+		if !keyed {return}
+		u, ust := usage_read(&r, key)
 		testing.expect_value(t, ust, Status.Ok, loc = loc)
 		testing.expect_value(t, u.requests, h.requests, loc = loc)
 		testing.expect_value(t, u.bytes, h.bytes, loc = loc)
@@ -646,7 +676,8 @@ when FIXTURE {
 		root := make_root(t)
 		defer drop_root(root)
 		path := db_path(root)
-		key := test_key()
+		key, keyed := test_key(t)
+		if !keyed {return}
 		grants := host_grants()
 		ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
 		h := Host{env = {ctx = &ctx, token = "synthetic", store_root = root, step = 1}}
@@ -791,8 +822,8 @@ when FIXTURE {
 		provider_start(t, &p)
 		defer provider_stop(&p)
 		grants := host_grants()
-		req, pst := parse({"collect", "--account", "acct1", "--q", "x"})
-		testing.expect_value(t, pst, Status.Ok)
+		req, key, keyed := scenario(t, "collect", "x")
+		if !keyed {return}
 		MARK :: "kept in the scratch of the caller"
 		Row :: struct {
 			fail_page:             bool,
@@ -835,7 +866,7 @@ when FIXTURE {
 			testing.expectf(t, resets.count == 0, "row %d: %d resets of the caller scratch", i, resets.count)
 			testing.expect_value(t, mark, MARK)
 			testing.expect_value(t, strings.to_string(out), row.printed)
-			expect_state(t, &s, collection_key("p1", req, context.temp_allocator), row.gen, row.rows, row.atts, row.consumed, row.cursor)
+			expect_state(t, &s, key, row.gen, row.rows, row.atts, row.consumed, row.cursor)
 		}
 	}
 
@@ -879,9 +910,8 @@ when FIXTURE {
 		testing.expect(t, save_absent(save))
 
 		grants := host_grants()
-		req, pst := parse({"collect", "--account", "acct1", "--q", "x"})
-		testing.expect_value(t, pst, Status.Ok)
-		key := collection_key("p1", req, context.temp_allocator)
+		_, key, keyed := scenario(t, "collect", "x")
+		if !keyed {return}
 		ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
 		f := Flaky{backing = context.temp_allocator, fail_at = 1}
 		env := Env{ctx = &ctx, token = "synthetic", store_root = root, port = p.port, targets = flaky_allocator(&f)}
@@ -924,9 +954,8 @@ when FIXTURE {
 		for &r in runs {
 			root := make_root(t)
 			defer drop_root(root)
-			req, pst := parse({"collect", "--account", "acct1", "--q", r.q})
-			testing.expect_value(t, pst, Status.Ok)
-			key := collection_key("p1", req, context.temp_allocator)
+			req, key, keyed := scenario(t, "collect", r.q)
+			if !keyed {return}
 			track: mem.Tracking_Allocator
 			mem.tracking_allocator_init(&track, context.allocator)
 			defer mem.tracking_allocator_destroy(&track)
@@ -951,7 +980,7 @@ when FIXTURE {
 				expect_state(t, &s, key, 2, 6, 0, 1, "w3")
 				provider_fail(&p, "")
 				again, ast := parse({"resume", "--account", "acct1", "--q", r.q})
-				testing.expect_value(t, ast, Status.Ok)
+				if !testing.expect_value(t, ast, Status.Ok) {return}
 				testing.expect_value(t, run_collect(&env, again, &out), Status.Ok)
 				testing.expect_value(t, track.current_memory_allocated, 0)
 			}
@@ -1069,9 +1098,9 @@ when FIXTURE {
 		req: Request
 		full: [3]Grant
 		for command in ([]string{"collect", "resume"}) {
-			pst: Status
-			req, pst = parse({command, "--account", "acct1", "--q", "mixed"})
-			testing.expect_value(t, pst, Status.Ok)
+			parsed: bool
+			req, parsed = reported_request({command, "--account", "acct1", "--q", "mixed"}, t, report_to_test)
+			if !parsed {return}
 			for op, i in ([]Operation{req.op, .Messages_List, .Message_Get}) {
 				full[i] = Grant{account = "acct1", op = op, readonly = true, expires = HOST_EXPIRY, store_read = true, store_write = true}
 			}
@@ -1090,9 +1119,9 @@ when FIXTURE {
 				{"profile", "--account", "acct1"},
 				{"attachment", "get", "--account", "acct1", "--message", "md", "--id", "a1"},
 			}) {
-				standalone, ast := parse(args)
-				testing.expect_value(t, ast, Status.Ok)
-				testing.expect_value(t, execute_apart(&env, standalone, &out), Status.Denied)
+				st, sent := dispatched(args, &env, &out, execute_apart, t, report_to_test)
+				if !sent {return}
+				testing.expect_value(t, st, Status.Denied)
 			}
 		}
 		refused, _ := provider_totals(&p)
@@ -1104,7 +1133,9 @@ when FIXTURE {
 
 		// Profile, list, detail and the text part. A download of the other part
 		// would be a fifth request.
-		req, _ = parse({"collect", "--account", "acct1", "--q", "mixed"})
+		parsed: bool
+		req, parsed = reported_request({"collect", "--account", "acct1", "--q", "mixed"}, t, report_to_test)
+		if !parsed {return}
 		full[0].op = .Collect
 		ctx.grants = full[:]
 		testing.expect_value(t, execute_apart(&env, req, &out), Status.Ok)
@@ -1191,11 +1222,12 @@ when FIXTURE {
 			testing.expectf(t, done, "row %d: the refusals never ended", which)
 		}
 		// The collection that lost its answer was committed once.
-		req, _ := parse({"collect", "--account", "acct1", "--q", "mixed"})
+		_, key, keyed := scenario(t, "collect", "mixed")
+		if !keyed {return}
 		s, st := store_open(names.db, false)
 		testing.expect_value(t, st, Status.Ok)
 		defer store_close(&s)
-		c := loaded(t, &s, collection_key("p1", req, context.temp_allocator))
+		c := loaded(t, &s, key)
 		defer collection_destroy(&c)
 		testing.expect(t, c.gen == 1 && c.done)
 	}
@@ -1208,7 +1240,8 @@ when FIXTURE {
 		root := make_root(t)
 		defer drop_root(root)
 		path := db_path(root)
-		key := test_key()
+		key, keyed := test_key(t)
+		if !keyed {return}
 		p: Provider
 		provider_start(t, &p)
 		defer provider_stop(&p)
@@ -1253,6 +1286,7 @@ when FIXTURE {
 		begin:     Status,
 		reserve:   Status,
 		late:      bool,
+		key:       string, // prepared by the test, which owns its memory
 	}
 
 	@(private = "file")
@@ -1272,10 +1306,10 @@ when FIXTURE {
 	@(private = "file")
 	late_at_reservation :: proc(env: ^Env) -> time.Duration {
 		x := (^Expiry)(env.user)
-		u, _ := usage_read(x.reader, test_key())
+		u, _ := usage_read(x.reader, x.key)
 		if u.pend_requests == 0 {return 0}
 		if x.successor != nil && !x.late {
-			x.begin = ledger_begin(&x.taken, x.successor, test_key(), 0)
+			x.begin = ledger_begin(&x.taken, x.successor, x.key, 0)
 			_, x.reserve = ledger_reserve(&x.taken, 100)
 		}
 		x.late = true
@@ -1300,7 +1334,8 @@ when FIXTURE {
 		p: Provider
 		provider_start(t, &p)
 		defer provider_stop(&p)
-		key := test_key()
+		key, keyed := test_key(t)
+		if !keyed {return}
 		grants := host_grants()
 
 		// The profile answers after the deadline: no list follows.
@@ -1343,7 +1378,7 @@ when FIXTURE {
 			defer store_close(&other)
 			l: Ledger
 			testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok)
-			x := Expiry{reader = &reader, successor = &other if row.successor else nil}
+			x := Expiry{reader = &reader, successor = &other if row.successor else nil, key = key}
 			env := Env{token = "synthetic", store_root = root, port = p.port, user = &x}
 			status, sends := 401, 0
 			want := Status.Timeout
@@ -1422,9 +1457,8 @@ when FIXTURE {
 		defer provider_stop(&p)
 		for late in Commit_Case {
 			q := "emptylast" if late == .Last_Reply else "textfirst"
-			req, pst := parse({"resume", "--account", "acct1", "--q", q})
-			testing.expect_value(t, pst, Status.Ok)
-			key := collection_key("p1", req, context.temp_allocator)
+			_, key, keyed := scenario(t, "resume", q)
+			if !keyed {return}
 			reads, bytes, refs, rows := u64(1), u64(len(PAGE_EMPTY)), u64(0), 2
 			if late != .Last_Reply {
 				reads, bytes, refs, rows = 3, u64(len(PAGE_FINAL) + len(DETAIL_D) + len(ENVELOPE)), 1, 3
@@ -1534,7 +1568,8 @@ when FIXTURE {
 	// holds exactly the pages before it.
 	@(private = "file")
 	check_blocked_seed :: proc(t: ^testing.T) {
-		key := test_key()
+		key, keyed := test_key(t)
+		if !keyed {return}
 		for blocked in 1 ..= 2 {
 			root := make_root(t)
 			defer drop_root(root)
@@ -1588,9 +1623,8 @@ when FIXTURE {
 	@(private = "file")
 	projected_list_is_charged_without_memory :: proc(t: ^testing.T, p: ^Provider) {
 		grants := host_grants()
-		req, pst := parse({"resume", "--account", "acct1", "--q", "x"})
-		testing.expect_value(t, pst, Status.Ok)
-		key := collection_key("p1", req, context.temp_allocator)
+		_, key, keyed := scenario(t, "resume", "x")
+		if !keyed {return}
 		root := make_root(t)
 		defer drop_root(root)
 		ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
@@ -1649,9 +1683,8 @@ when FIXTURE {
 			{"metafirst &%", "me", PAGE_SWAPPED, DETAIL_E, "GET /gmail/v1/users/me/messages?maxResults=25&pageToken=p%203%25%20the%20live%20cursor%20of%20page%20three&q=metafirst%20%26%25&fields=messages%28id%2CthreadId%29%2CnextPageToken", true},
 		}
 		for cs in cases {
-			req, pst := parse({"resume", "--account", "acct1", "--q", cs.q})
-			testing.expect_value(t, pst, Status.Ok)
-			key := collection_key("p1", req, context.temp_allocator)
+			req, key, keyed := scenario(t, "resume", cs.q)
+			if !keyed {return}
 			clean_bytes := u64(len(cs.page) + len(cs.detail) + len(ENVELOPE))
 			list, lst := list_target(req.first, CURSOR, cs.q, true, context.temp_allocator)
 			testing.expect_value(t, lst, Status.Ok)

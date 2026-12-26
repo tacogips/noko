@@ -34,6 +34,10 @@ Config :: struct {
 	url_file:    string, // the browser: the URL is written here
 	say_file:    string, // the record's state at each line for the user
 	hold:        string, // login stops between exchange and store until it exists
+	hold_ms:     int, // how long it may take to exist; 0 selects HOLD_LIMIT
+	// A scripted hold in place of the clock and the wait: "release" creates the
+	// marker before the last look, "never" does not. "" waits in real time.
+	hold_script: string,
 	need:        string,
 	rejected:    u64,
 	now:         i64,
@@ -147,6 +151,31 @@ run_cli :: proc() -> int {
 	return code
 }
 
+HOLD_LIMIT :: 30 * time.Minute
+
+// True once path exists. The last look is taken after the limit has passed.
+// With a script the clock reads 0 and then exactly the limit, the wait between
+// the two looks creates the marker or nothing, and a third look is refused.
+// looks counts them.
+released :: proc(path: string, limit: time.Duration, script: string) -> (found: bool, looks: int) {
+	start := time.tick_now()
+	for {
+		looks += 1
+		if script != "" && looks > 2 {return false, looks}
+		elapsed := time.tick_since(start)
+		if script != "" {elapsed = looks == 1 ? 0 : limit}
+		late := elapsed >= limit
+		if os.exists(path) {return true, looks}
+		if late {return false, looks}
+		switch script {
+		case "":        time.sleep(10 * time.Millisecond)
+		case "release": write_private(path, "")
+		case "never":
+		case:           die("unknown hold script")
+		}
+	}
+}
+
 // A sign-in in its public steps, with a stop between exchange and store.
 run_hold :: proc() -> int {
 	r := request_of()
@@ -164,9 +193,13 @@ run_hold :: proc() -> int {
 	if st == .Ok {st = google.signin_exchange(&s)}
 	if st == .Ok {
 		write_private(strings.concatenate({config.hold, ".exchanged"}), "")
-		for _ in 0 ..< 180_000 {
-			if os.exists(config.hold) {break}
-			time.sleep(10 * time.Millisecond)
+		limit := config.hold_ms > 0 ? time.Duration(config.hold_ms) * time.Millisecond : HOLD_LIMIT
+		found, looks := released(config.hold, limit, config.hold_script)
+		// A script allows exactly two looks: before the wait and at the limit.
+		counted := config.hold_script == "" || looks == 2
+		if !found || !counted {
+			google.signin_end(&s) // die runs no deferred release
+			die(counted ? "the hold was never released" : "a scripted hold did not look twice")
 		}
 		result: google.Result
 		st = google.signin_store(&s, &result)
@@ -215,24 +248,33 @@ run_gmail :: proc() -> int {
 	return gmail.run(&read, {"profile", "--account", config.account})
 }
 
-make_token :: proc(value: string) -> secret.Secret {
-	s, _ := secret.make_secret(value)
-	return s
+// An absent value stays absent; a supplied one that cannot become a secret is
+// refused.
+supplied :: proc(value: string, out: ^secret.Secret) -> bool {
+	if value == "" {return true}
+	ok: bool
+	out^, ok = secret.make_secret(value)
+	return ok
 }
 
-// Prepares a record in the given state.
+// Prepares a record in the given state and reads it back: a refused step must
+// not leave a case running against another record than it asked for.
 run_put :: proc() -> int {
-	grant := auth.Grant {
-		scopes         = config.scopes,
-		client_id      = "fixture-client",
-		expires_at     = config.expires_at,
-		access         = make_token(secrets.access),
-		refresh_key    = make_token(secrets.refresh),
-		client_private = make_token(secrets.client_private),
-	}
-	generation, st := auth.put(&store, google.SERVICE, config.account, grant)
+	grant := auth.Grant{scopes = config.scopes, client_id = "fixture-client", expires_at = config.expires_at}
+	built := supplied(secrets.access, &grant.access) && supplied(secrets.refresh, &grant.refresh_key) &&
+	         supplied(secrets.client_private, &grant.client_private)
+	generation: u64
+	st := auth.Status.Invalid
+	if built {generation, st = auth.put(&store, google.SERVICE, config.account, grant)}
+	// The store keeps its own copy; die below runs no deferred release.
+	secret.destroy(&grant.access)
+	secret.destroy(&grant.refresh_key)
+	secret.destroy(&grant.client_private)
+	if !built {die("a supplied secret was refused")}
 	if st != .Ok {die(auth.status_text(st))}
+	want := auth.State.Active
 	switch config.state {
+	case "", "active":
 	case "rejected":
 		_, got := auth.acquire(&store, {
 			service = google.SERVICE, account = config.account, rejected = generation,
@@ -240,9 +282,19 @@ run_put :: proc() -> int {
 			refresh = proc(_: rawptr, _: ^auth.Grant, _: ^auth.Refreshed) -> auth.Refresh_Result {return .Rejected},
 		})
 		if got != .Login_Required {die(auth.status_text(got))}
+		want = .Rejected
+		generation += 1
 	case "revoked":
 		if got := auth.revoke(&store, google.SERVICE, config.account, nil, nil); got != .Ok {die(auth.status_text(got))}
+		want = .Revoked
+		generation += 1
+	case:
+		die("unknown state")
 	}
+	// Login_Required alone also answers for a record that stayed active.
+	sum, ist := auth.inspect(&store, google.SERVICE, config.account)
+	defer auth.summary_destroy(&sum)
+	if ist != .Ok || sum.state != want || sum.generation != generation {die("the staged record differs")}
 	return 0
 }
 

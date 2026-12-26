@@ -13,10 +13,11 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 
+// The key of the collection "x". The caller stops on false.
 @(private)
-test_key :: proc() -> string {
-	req, _ := parse({"collect", "--account", "acct1", "--q", "x"})
-	return collection_key("p1", req, context.temp_allocator)
+test_key :: proc(t: ^testing.T, loc := #caller_location) -> (string, bool) {
+	_, key, ok := scenario(t, "collect", "x", loc = loc)
+	return key, ok
 }
 
 @(private)
@@ -103,7 +104,8 @@ expect_usage :: proc(t: ^testing.T, s: ^Store, key: string, requests, bytes, ref
 reversed_page_reloads :: proc(t: ^testing.T) {
 	root := make_root(t)
 	defer drop_root(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
 	s, st := store_open(db_path(root), true)
 	testing.expect_value(t, st, Status.Ok)
 	defer store_close(&s)
@@ -139,7 +141,8 @@ store_persists_attachments_and_reloads_the_same_digest_after_reopen :: proc(t: ^
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
 	want := ""
 	{
 		s, st := store_open(path, true)
@@ -196,7 +199,8 @@ store_persists_attachments_and_reloads_the_same_digest_after_reopen :: proc(t: ^
 injected_write_failure_before_commit_rolls_back_rows_attachments_and_cursors :: proc(t: ^testing.T) {
 	root := make_root(t)
 	defer drop_root(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
 	s, st := store_open(db_path(root), true)
 	testing.expect_value(t, st, Status.Ok)
 	defer store_close(&s)
@@ -238,7 +242,8 @@ injected_write_failure_before_commit_rolls_back_rows_attachments_and_cursors :: 
 busy_writer_is_refused_without_writing_and_the_page_commits_later :: proc(t: ^testing.T) {
 	root := make_root(t)
 	defer drop_root(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
 	a, ast := store_open(db_path(root), true)
 	testing.expect_value(t, ast, Status.Ok)
 	defer store_close(&a)
@@ -280,7 +285,8 @@ lost_commit :: proc(t: ^testing.T, block: Block) -> (landed_commits: int) {
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
 	s, st := store_open(path, true)
 	testing.expect_value(t, st, Status.Ok)
 	defer store_close(&s)
@@ -381,7 +387,7 @@ lost_commit_is_reconciled_from_the_durable_head_on_a_fresh_handle :: proc(t: ^te
 	testing.expect_value(t, lost_commit(t, .Moved), 1)
 	testing.expect_value(t, lost_commit(t, .None), 2)
 
-	reconcile_returns_the_borrow_only_when_proven(t)
+	check_borrow_reconciliation(t)
 	reconcile_refuses_the_page_of_another_writer(t)
 	reconcile_refuses_a_competing_final_page(t)
 }
@@ -391,7 +397,8 @@ reservation_survives_a_crash_and_is_charged_in_full_on_recovery :: proc(t: ^test
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
 	first, fst := store_open(path, true)
 	testing.expect_value(t, fst, Status.Ok)
 	defer store_close(&first)
@@ -440,7 +447,8 @@ reservation_survives_a_crash_and_is_charged_in_full_on_recovery :: proc(t: ^test
 durable_ceilings_hold_for_requests_bytes_references_and_corrupt_rows :: proc(t: ^testing.T) {
 	root := make_root(t)
 	defer drop_root(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
 	s, st := store_open(db_path(root), true)
 	testing.expect_value(t, st, Status.Ok)
 	defer store_close(&s)
@@ -505,7 +513,8 @@ reservation_refuses_other_holders_a_moved_head_and_a_finished_collection :: proc
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
 	s1, st1 := store_open(path, true)
 	testing.expect_value(t, st1, Status.Ok)
 	defer store_close(&s1)
@@ -562,7 +571,8 @@ settle_charges_received_bytes_or_the_whole_reservation_and_survives_reopen :: pr
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
 	s, st := store_open(path, true)
 	testing.expect_value(t, st, Status.Ok)
 	defer store_close(&s)
@@ -650,7 +660,8 @@ failed_begin_publishes_nothing :: proc(t: ^testing.T) {
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
 	s, st := store_open(path, true)
 	testing.expect_value(t, st, Status.Ok)
 	defer store_close(&s)
@@ -714,61 +725,83 @@ long_past :: proc(env: ^Env) -> time.Duration {
 	return time.Hour
 }
 
+@(private = "file")
+counted_reconcile :: proc(calls: ^Calls, env: ^Env, store: ^Store, ledger: ^Ledger, key: string, before: u64, after: ^Collection, deadline: time.Duration = 0) -> Status {
+	calls.reconciles += 1
+	return reconcile_commit(env, store, ledger, key, before, after, deadline)
+}
+
 // reconcile_commit detaches the borrow and returns it only for a proven page.
 @(private = "file")
-reconcile_returns_the_borrow_only_when_proven :: proc(t: ^testing.T) {
+reconcile_returns_the_borrow_only_when_proven :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
 	env := Env{store_root = root}
 	s, st := store_open(db_path(root), true)
-	testing.expect_value(t, st, Status.Ok)
+	if !testing.expect_value(t, st, Status.Ok) {return}
 	defer store_close(&s)
-	testing.expect_value(t, store_create(&s, key), Status.Ok)
+	if !testing.expect_value(t, store_create(&s, key), Status.Ok) {return}
 	l: Ledger
-	testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok)
+	if !testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok) {return}
 	rows := [?]Item{item_of("A", "t1")}
 	staged := stage(t, &s, key, rows[:], "p2", nil)
 	defer collection_destroy(&staged.coll)
 	published := l
 
 	// The page never landed.
-	testing.expect_value(t, reconcile_commit(&env, &s, &l, key, staged.before, &staged.coll), Status.Storage)
+	testing.expect_value(t, counted_reconcile(calls, &env, &s, &l, key, staged.before, &staged.coll), Status.Storage)
 	testing.expect_value(t, l, Ledger{})
 	// Past the deadline it is the late commit. A head that is not there proves
 	// nothing, and stays a storage failure.
 	env.clock = long_past
 	l = published
-	testing.expect_value(t, reconcile_commit(&env, &s, &l, key, staged.before, &staged.coll, time.Second), Status.Timeout)
+	testing.expect_value(t, counted_reconcile(calls, &env, &s, &l, key, staged.before, &staged.coll, time.Second), Status.Timeout)
 	testing.expect_value(t, l, Ledger{})
 	l = published
-	testing.expect_value(t, reconcile_commit(&env, &s, &l, "no-such-key", 0, &staged.coll, time.Second), Status.Storage)
+	testing.expect_value(t, counted_reconcile(calls, &env, &s, &l, "no-such-key", 0, &staged.coll, time.Second), Status.Storage)
 	testing.expect_value(t, l, Ledger{})
 	env.clock = nil
 	l = published
-	wrote, _ := store_commit_page(&s, key, staged.before, staged.page, &staged.coll)
-	testing.expect_value(t, wrote, Status.Ok)
+	wrote, uncertain := store_commit_page(&s, key, staged.before, staged.page, &staged.coll)
+	if !calls_committed(calls, wrote, uncertain, .Ok) {return}
 	// The page landed. The borrow returns unchanged, with no second recovery.
-	testing.expect_value(t, reconcile_commit(&env, &s, &l, key, staged.before, &staged.coll), Status.Ok)
+	testing.expect_value(t, counted_reconcile(calls, &env, &s, &l, key, staged.before, &staged.coll), Status.Ok)
 	testing.expect_value(t, l, published)
 	// Another continuation is not this page.
 	other := staged.coll
 	other.cursor = "zzz"
-	testing.expect_value(t, reconcile_commit(&env, &s, &l, key, staged.before, &other), Status.Stale)
+	testing.expect_value(t, counted_reconcile(calls, &env, &s, &l, key, staged.before, &other), Status.Stale)
 	testing.expect_value(t, l, Ledger{})
 	// A deadline that has passed changes neither a proven nor a competing result.
 	env.clock = long_past
 	l = published
-	testing.expect_value(t, reconcile_commit(&env, &s, &l, key, staged.before, &staged.coll, time.Second), Status.Ok)
+	testing.expect_value(t, counted_reconcile(calls, &env, &s, &l, key, staged.before, &staged.coll, time.Second), Status.Ok)
 	testing.expect_value(t, l, published)
-	testing.expect_value(t, reconcile_commit(&env, &s, &l, key, staged.before, &other, time.Second), Status.Stale)
+	testing.expect_value(t, counted_reconcile(calls, &env, &s, &l, key, staged.before, &other, time.Second), Status.Stale)
 	testing.expect_value(t, l, Ledger{})
 	env.clock = nil
 	// The reopen fails under a missing directory.
 	l = published
 	env.store_root = fmt.tprintf("%s/missing", root)
-	testing.expect_value(t, reconcile_commit(&env, &s, &l, key, staged.before, &staged.coll), Status.Storage)
+	testing.expect_value(t, counted_reconcile(calls, &env, &s, &l, key, staged.before, &staged.coll), Status.Storage)
 	testing.expect_value(t, l, Ledger{})
+}
+
+// The scenario as it is, and then with the outcome of its page unknown: one
+// report, no reconciliation after it and no borrow to recover.
+@(private = "file")
+check_borrow_reconciliation :: proc(t: ^testing.T) {
+	clean := Calls{report = report_to_test, data = t}
+	reconcile_returns_the_borrow_only_when_proven(t, &clean)
+	testing.expect(t, clean.commits == 1 && clean.reconciles == 8, "another number of store calls")
+	reports := 0
+	doubted := Calls{report = count_report, data = &reports, fault = .Commit_Doubted, at = 1}
+	reconcile_returns_the_borrow_only_when_proven(t, &doubted)
+	// Three reconciliations come before the page is written.
+	testing.expectf(t, reports == 1 && doubted.commits == 1 && doubted.reconciles == 3,
+		"%d reports, %d commits, %d reconciliations", reports, doubted.commits, doubted.reconciles)
 }
 
 // The next page that holds the id "lost" passes every statement and fails at
@@ -789,7 +822,8 @@ reconcile_refuses_a_competing_final_page :: proc(t: ^testing.T) {
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
 	s, st := store_open(path, true)
 	testing.expect_value(t, st, Status.Ok)
 	defer store_close(&s)
@@ -849,7 +883,8 @@ reconcile_refuses_the_page_of_another_writer :: proc(t: ^testing.T) {
 		root := make_root(t)
 		defer drop_root(root)
 		path := db_path(root)
-		key := test_key()
+		key, keyed := test_key(t)
+		if !keyed {return}
 		s, st := store_open(path, true)
 		testing.expect_value(t, st, Status.Ok)
 		defer store_close(&s)

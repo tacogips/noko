@@ -174,7 +174,7 @@ class Case:
 
     def put(self, scopes=ALL_SCOPES, state="active", expires_at=None):
         self.finish(self.start("put", SECRETS, scopes=" ".join(sorted(scopes)), state=state,
-                               expires_at=expires_at or int(time.time()) + 3600))
+                               expires_at=int(time.time()) + 3600 if expires_at is None else expires_at))
 
     def gdocs(self, *args, code=0, **values):
         return self.finish(self.start("run", args=list(args), **values), code)

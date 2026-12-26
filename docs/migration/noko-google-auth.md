@@ -208,7 +208,7 @@ Success is one JSON line on standard output:
 {"accounts":[{"account":"work","state":"ready","services":["gmail:reader"],"expiresAt":1766700000}]}
 ```
 
-`services` lists every pair that `allows` accepts, sorted. Account states: `ready`, `expired`, `sign_in_again`, `revoked`, `unreadable`. One unreadable record does not hide the others.
+`services` lists every pair that `allows` accepts, sorted. Account states: `ready`, `expired`, `sign_in_again`, `revoked`, `unreadable`. One unreadable record does not hide the others. A record with `expiresAt` 0 never expires and is `ready`.
 
 Failure is one JSON line on standard error, as in Rust: `{"error":{"code":"AUTH_REQUIRED","message":"..."}}`. `Env.say` lines also go to standard error.
 
@@ -309,7 +309,7 @@ Limits: body 64 KiB, total 30 s, redirects 0. Headers `Content-Type: application
 | 200 with missing or bad fields, or no JSON | `Bad_Response` | `.Failed` | `Bad_Response` |
 | No answer | | `.Failed`, or `.Cancelled` | `Network`, or `Cancelled` |
 
-Valid fields: `access_token` visible ASCII, `expires_in` from 1 to 31,536,000, and `token_type` absent or `Bearer` in any case. A sign-in also needs `refresh_token` and `scope`. An empty `scope` is valid here and ends in `Nothing_Granted`; a missing one is `Bad_Response`. On a refresh a missing `refresh_token` keeps the old one. `expires_at` is `now + expires_in`, with `now` read before the request.
+Valid fields: `access_token` visible ASCII, `expires_in` from 1 to 31,536,000, and `token_type` absent or `Bearer` in any case. A sign-in also needs `refresh_token` and `scope`. An empty `scope` is valid here and ends in `Nothing_Granted`; a missing one is `Bad_Response`. On a refresh a missing `refresh_token` keeps the old one. `expires_at` is `now + expires_in`, with `now` read before the request. It has to be in 1 .. 9223372036854775807, because 0 means that a record never expires: otherwise no token is published and nothing is stored (a sign-in is `Unsaved`, a refresh `Bad_Response`).
 
 JSON is parsed into an arena over one buffer that is zeroed afterwards. Values that stay are copied into secrets. An arena that is too small is `Bad_Response`.
 

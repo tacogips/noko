@@ -407,6 +407,16 @@ any_granted :: proc(requested, granted: string) -> bool {
 	return false
 }
 
+// The expiry of a token that lives for seconds from now. A record reads 0 as
+// "never expires" and holds no time before it, so only 1 .. max(i64) is one.
+@(private)
+expiry_after :: proc(now, seconds: i64) -> (i64, bool) {
+	if seconds < 1 || (now > 0 && seconds > max(i64) - now) {return 0, false}
+	at := now + seconds // cannot overflow: now is not positive, or the sum fits
+	if at < 1 {return 0, false}
+	return at, true
+}
+
 // Spends the code, once.
 signin_exchange :: proc(s: ^Sign_In) -> Status {
 	if s.phase != .Answered {return .Cancelled}
@@ -443,6 +453,12 @@ signin_exchange :: proc(s: ^Sign_In) -> Status {
 	}
 	result := token_parse(answer.status, answer.body, true, &s.tokens)
 	if result != .Ok {return status_of_token(result)}
+	expires_at, timed := expiry_after(now, s.tokens.expires_in)
+	if !timed {
+		// Google granted the access and the clock of this computer cannot date it.
+		tokens_destroy(&s.tokens)
+		return .Unsaved
+	}
 	if !any_granted(s.requested, s.tokens.scopes) {
 		tokens_destroy(&s.tokens)
 		return .Nothing_Granted
@@ -454,7 +470,7 @@ signin_exchange :: proc(s: ^Sign_In) -> Status {
 	}
 	delete(s.tokens.scopes)
 	s.tokens.scopes = sorted
-	s.expires_at = now + s.tokens.expires_in
+	s.expires_at = expires_at
 	s.phase = .Exchanged
 	return .Ok
 }
@@ -638,9 +654,14 @@ refresh_grant :: proc(ctx: rawptr, g: ^auth.Grant, out: ^auth.Refreshed) -> auth
 	case:
 		return .Failed
 	}
+	expires_at, timed := expiry_after(now, tokens.expires_in)
+	if !timed {
+		env.detail = .Bad_Response // the record is left as it is
+		return .Failed
+	}
 	out.access, tokens.access = tokens.access, nil
 	out.refresh_key, tokens.refresh_key = tokens.refresh_key, nil
-	out.expires_at = now + tokens.expires_in
+	out.expires_at = expires_at
 	return .Ok
 }
 

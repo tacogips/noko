@@ -317,7 +317,8 @@ accounts_line :: proc(env: ^Env, out: ^strings.Builder, names: []string) -> bool
 		state := "unreadable"
 		if st == .Ok {
 			switch sum.state {
-			case .Active:           state = sum.expires_at <= env.now(env.ctx) ? "expired" : "ready"
+			// 0 is a record that never expires.
+			case .Active:           state = sum.expires_at != 0 && sum.expires_at <= env.now(env.ctx) ? "expired" : "ready"
 			case .Rejected:         state = "sign_in_again"
 			case .Revoked:          state = "revoked"
 			case .Absent:

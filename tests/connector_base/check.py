@@ -25,8 +25,8 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
-from evidence import (arguments, collect, credit, equal, exited, hand, report, require, run_suite, select,  # noqa: E402
-                      self_test, teardown)
+from evidence import (arguments, collect, credit, equal, exited, hand, report, require, run_suite, same,  # noqa: E402
+                      select, self_test, teardown)
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 from source import altered, procedure_lines  # noqa: E402
@@ -34,6 +34,14 @@ from source import altered, procedure_lines  # noqa: E402
 API, OTHER, GMAIL = "api.connector.test", "other.connector.test", "gmail.googleapis.com"
 BEARER = "canary-access-1"
 REFRESH = "canary-refresh-1"
+# Sensitive comparisons name these, so that a traceback shows no value.
+BEARER_HEADER = "Bearer " + BEARER
+REFRESHED_HEADER = "Bearer canary-access-2"
+# The one POST that a refresh of the fixture record sends.
+REFRESH_REQUEST = ("POST", "/token", ("grant_type=refresh&token=" + REFRESH).encode())
+# How long the two clients of atomic_reads may wait for each other.
+READS, WRITES = 2000, 200
+SECRET_LIMIT = 16 * 1024  # odin/connectors/secret, MAX_BYTES
 NOW = 1_000_000_000
 PROCESS_LIMIT = 1800
 
@@ -122,7 +130,7 @@ def get_bearer(c):
     with c.run.server(script=[reply(body=b"hello")]) as api:
         r = c.drive("fetch", grants=[grant(api)], **bearer())
         equal((r["code"], r["status"], r["body"]), ("None", 200, "hello"), "GET")
-        equal(api.header_values("authorization"), [["Bearer " + BEARER]], "bearer once")
+        same(api.header_values("authorization"), [[BEARER_HEADER]], "bearer once")
         equal(api.header_values("host"), [[API]], "host")
         equal(api.header_values("accept-encoding"), [[]], "no accept-encoding")
 
@@ -133,7 +141,7 @@ def tls_refused(c):
         with c.run.server(leaf=leaf) as api:
             r = c.drive("fetch", grants=[grant(api)], system_roots=system, **bearer())
             equal((r["code"], r["delivery"]), ("Tls_Validation", "Not_Sent"), label)
-            equal(api.requests, [], label + ": plaintext")
+            same(api.requests, [], label + ": plaintext")
 
 
 def address_refused(c):
@@ -158,7 +166,7 @@ def redirect_credential(c):
         with c.run.server(script=[reply(302, headers=[("Location", f"https://{OTHER}/y")])]) as api:
             r = c.drive("fetch", grants=[grant(api), grant(other, OTHER)], redirects=3, **bearer())
             equal((r["code"], r["status"], r["hops"], r["body"]), ("None", 200, 1, "there"), "api to other")
-            equal(api.header_values("authorization"), [["Bearer " + BEARER]], "api saw the bearer")
+            same(api.header_values("authorization"), [[BEARER_HEADER]], "api saw the bearer")
             seen = other.header_values("authorization")
             credit(seen == [[]], {"redirect_credential/other-host/bearer": lambda: seen == [["Bearer " + BEARER]]},
                    "other saw no bearer")
@@ -167,7 +175,7 @@ def redirect_credential(c):
             r = c.drive("fetch", grants=[grant(api), grant(other, OTHER)], redirects=3, headers=[["X-Trace", "1"], ["Accept", "a/b"]], **bearer())
             equal((r["code"], r["hops"]), ("None", 2), "api, other, api")
             seen = api.header_values("authorization") + other.header_values("authorization")
-            equal(seen, [["Bearer " + BEARER], [], []], "bearer only in the first request")
+            same(seen, [[BEARER_HEADER], [], []], "bearer only in the first request")
             equal(api.header_values("x-trace"), [["1"], []], "other headers stay removed")
             equal(other.header_values("accept"), [["a/b"]], "accept travels")
 
@@ -374,21 +382,33 @@ def record_paths(c):
     return sorted(p.name for p in (c.dir / "store/gmail").iterdir())
 
 
+def token_digest(number):
+    return hashlib.sha256(f"canary-access-{number}".encode()).hexdigest()
+
+
+def sent_requests(server):
+    return [(r["method"], r["path"], r["body"]) for r in server.requests]
+
+
+def leases(results, number, generation, label):
+    """Every client holds the scripted token of that number at that generation."""
+    got = [(r["status_text"], r["generation"], r["access_sha"]) for r in results]
+    same(got, [("ok", generation, token_digest(number))] * len(results), label)
+
+
 def single_refresh(c):
     put(c)
     with c.run.server(script=[token_reply(2), token_reply(3)]) as tokens:
         results = acquire_six(c, tokens)
-        bodies = [r["body"] for r in tokens.requests]
-        grant_body = ("grant_type=refresh&token=" + REFRESH).encode()
-        credit(len(bodies) == 1, {"single_refresh/six-clients/refreshed-again": lambda:
-               len(bodies) > 1 and set(bodies) == {grant_body}}, "one token request")
-        equal({r["status_text"] for r in results}, {"ok"}, "six leases")
-        equal(len({(r["access_sha"], r["generation"]) for r in results}), 1, "equal leases")
-        equal(results[0]["generation"], 2, "generation")
-        equal(tokens.requests[0]["body"], ("grant_type=refresh&token=" + REFRESH).encode(), "refresh token sent")
+        sent = sent_requests(tokens)
+        credit(len(sent) == 1, {"single_refresh/six-clients/refreshed-again": lambda:
+               len(sent) > 1 and set(sent) == {REFRESH_REQUEST}}, "one token request")
+        same(sent, [REFRESH_REQUEST], "refresh request")
+        leases(results, 2, 2, "six leases")
         results = acquire_six(c, tokens, rejected=2)
         equal(len(tokens.requests), 2, "one request for a rejected generation")
-        equal({r["generation"] for r in results}, {3}, "generation 3")
+        same(sent_requests(tokens), [REFRESH_REQUEST] * 2, "request after a rejection")
+        leases(results, 3, 3, "leases after a rejection")
     put(c, "killed")
     with c.run.server(script=[reply(silent=True), token_reply(4, 0)]) as tokens:
         holder = c.start("acquire", **acquire_values(c, tokens, "killed"))
@@ -398,7 +418,9 @@ def single_refresh(c):
         holder.kill()
         c.finish(holder, None)
         result = json.loads(c.finish(waiter)[0])
-        equal((result["status_text"], result["generation"], len(tokens.requests)), ("ok", 2, 2), "holder killed")
+        equal(len(tokens.requests), 2, "holder killed")
+        same(sent_requests(tokens), [REFRESH_REQUEST] * 2, "requests of holder and waiter")
+        leases([result], 4, 2, "lease of the waiter")
         equal([n for n in record_paths(c) if n.endswith(".tmp")], [], "leftover temporary file")
     put(c, "gone")
     with c.run.server(script=[reply(400, b'{"error":"invalid_grant"}', delay=0.3)]) as tokens:
@@ -467,7 +489,20 @@ def revoke(c):
         equal(files_holding(c.dir / "store", b"canary"), [], "token bytes gone")
 
 
+def refused_grants(c):
+    """A supplied field that cannot become a secret refuses the whole put."""
+    store = c.dir / "store"
+    for field in ("access", "refresh", "client_private"):
+        supplied = {"access": BEARER, "refresh": REFRESH, "client_private": "canary-client"}
+        supplied[field] = "canary-" + "x" * SECRET_LIMIT
+        out, err = c.finish(c.start("put", supplied, root=str(store), service="gmail", account="refused",
+                                    expires_at=100, subject="seed"), 2)
+        require(out == b"" and err.startswith(b"driver:"), field + ": refused grant")
+        require(not (store / "gmail/refused.cred").exists(), field + ": stored")
+
+
 def accounts(c):
+    refused_grants(c)
     put(c, "work")
     put(c, "home")
     store = str(c.dir / "store")
@@ -481,15 +516,47 @@ def accounts(c):
     equal((r["status_text"], r["generation"]), ("conflict", 1), "expected generation")
 
 
+def checked_reads(read):
+    """Every observation is one whole record: the seed, or the put that made its
+    generation. The first one was made inside the rendezvous, between the writes."""
+    equal((read["status_text"], read["reads"], read["met"]), ("ok", READS, True), "2000 complete reads")
+    seen = read.get("observed") or []
+    for row in seen:
+        generation = row["generation"]
+        require(1 <= generation <= WRITES + 1, "generation of a read")
+        subject, expires = ("seed", 100) if generation == 1 else (f"subject-{generation - 2}", 1)
+        equal((row["state"], row["subject"], row["expires_at"]), ("Active", subject, expires), "a read of one record")
+    generations = [row["generation"] for row in seen]
+    equal(generations, sorted(generations), "generations never go back")
+    equal(generations[:1], [WRITES // 2 + 1], "the read between the writes")
+
+
+def checked_refusal(code, out, err):
+    """A read with other scopes ends the reader without a result."""
+    equal((code, out), (2, b""), "other scopes: refused")
+    require(b"driver: a read with other scopes" in err.split(b"\n"), "other scopes: diagnostic")
+
+
 def atomic_reads(c):
     put(c)
     store = str(c.dir / "store")
-    values = {"root": store, "service": "gmail", "account": "work", "expires_at": 1}
-    writer = c.start("spin_put", {"access": BEARER, "refresh": REFRESH}, count=200, **values)
-    reader = c.start("spin_inspect", count=2000, **values)
-    wrote, read = json.loads(c.finish(writer)[0]), json.loads(c.finish(reader)[0])
-    equal((wrote["status_text"], wrote["generation"]), ("ok", 201), "200 puts")
-    equal((read["status_text"], read["reads"]), ("ok", 2000), "2000 complete reads")
+    values = {"root": store, "service": "gmail", "account": "work", "expires_at": 1,
+              "rendezvous": str(c.dir / "rendezvous")}
+    writer = c.start("spin_put", {"access": BEARER, "refresh": REFRESH}, count=WRITES, **values)
+    reader = c.start("spin_inspect", count=READS, **values)
+    # Both are collected before either is judged.
+    ended = [(process, c.finish(process, None)) for process in (writer, reader)]
+    for process, (_, err) in ended:
+        exited(process.returncode, 0, err)
+    wrote, read = (json.loads(out) for _, (out, _) in ended)
+    equal((wrote["status_text"], wrote["generation"], wrote["met"]), ("ok", WRITES + 1, True), "200 puts")
+    checked_reads(read)
+    equal(inspect(c)["generation"], WRITES + 1, "final generation")
+    # The second read equals the first but for its scopes, which the reader
+    # judges before it drops a repeated record.
+    process = c.start("spin_inspect", count=READS, wrong_scope_read=2, **values)
+    out, err = c.finish(process, None)
+    checked_refusal(process.returncode, out, err)
 
 
 def unsafe_store(c):
@@ -501,7 +568,7 @@ def unsafe_store(c):
         equal(inspect(c)["status_text"], "unsafe file or directory", label + ": read")
         r = c.drive("put", {"access": BEARER}, root=str(store), service="gmail", account="work", expires_at=1, subject="seed")
         equal(r["status_text"], "unsafe file or directory", label + ": write")
-        equal(record.read_bytes(), original, label + ": unchanged")
+        same(record.read_bytes(), original, label + ": unchanged")
 
     record.chmod(0o644)
     refused("mode 0644")
@@ -537,7 +604,7 @@ def bad_records(c):
         equal(inspect(c)["status_text"], status, label)
         r = c.drive("put", {"access": BEARER}, root=str(c.dir / "store"), service="gmail", account="work", expires_at=1, subject="seed")
         equal(r["status_text"], status, label + ": put")
-        equal(record.read_bytes(), data, label + ": unchanged")
+        same(record.read_bytes(), data, label + ": unchanged")
     record.write_bytes(original)
     before = record_paths(c)
     for name in ("Work", "../x", ""):
@@ -550,6 +617,10 @@ def bad_records(c):
 # D. Secrets.
 
 def secrets(c):
+    # Nothing is formatted unless there is a secret that formatting could show.
+    for label, access in (("empty", ""), ("too long", "canary-" + "x" * SECRET_LIMIT)):
+        out, err = c.finish(c.start("format", {"access": access}), 2)
+        require(out == b"" and err.startswith(b"driver:"), label + ": formatted without a secret")
     out, err = c.finish(c.start("format", {"access": BEARER}))
     require(b"api.connector.test" in out and b"api.connector.test" in err, "formatted output missing")
     put(c, expires=NOW + 3600)
@@ -579,17 +650,17 @@ def gmail_consumer(c):
             equal(len(mail.requests), 1, "one request")
             require(mail.requests[0]["path"].startswith("/gmail/v1/users/me/profile"), mail.requests[0]["path"])
             equal(mail.header_values("host"), [[GMAIL]], "host")
-            equal(mail.header_values("authorization"), [["Bearer " + BEARER]], "bearer")
+            same(mail.header_values("authorization"), [[BEARER_HEADER]], "bearer")
             equal(len(tokens.requests), 0, "no refresh yet")
         put(c, expires=NOW - 1)
         with c.run.server(GMAIL, [reply(body=body)]) as mail:
             run(tokens, mail)
             equal(len(tokens.requests), 1, "token request first")
             require(tokens.requests[0]["time"] < mail.requests[0]["time"], "refresh before the read")
-            equal(mail.header_values("authorization"), [["Bearer canary-access-2"]], "new bearer")
+            same(mail.header_values("authorization"), [[REFRESHED_HEADER]], "new bearer")
         with c.run.server(GMAIL, [reply(body=body)], leaf="wrong_san") as mail:
             equal(run(tokens, mail, 5), {"ok": False, "status": "transport"}, "wrong certificate")
-            equal(mail.requests, [], "plaintext")
+            same(mail.requests, [], "plaintext")
 
 
 def noko_gmail_denied(c):

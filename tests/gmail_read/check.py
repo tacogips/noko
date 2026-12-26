@@ -32,6 +32,7 @@ from server import Server, reply  # noqa: E402
 
 GOOGLE, GMAIL = "oauth2.googleapis.com", "gmail.googleapis.com"
 PROCESS_LIMIT = 1800
+SECRET_LIMIT = 16 * 1024  # odin/connectors/secret, MAX_BYTES
 P = "https://www.googleapis.com/auth/"
 GMAIL_SCOPE = P + "gmail.readonly"
 DOCS_SCOPE = P + "documents.readonly"
@@ -275,7 +276,7 @@ class Case:
             expires_at=None):
         secrets = {"access": access, "refresh": "canary-refresh-0", "client_private": "canary-client-secret"}
         self.finish(self.start("put", secrets, account=account, scopes=scopes, state=state,
-                               expires_at=expires_at or int(time.time()) + 3600))
+                               expires_at=int(time.time()) + 3600 if expires_at is None else expires_at))
 
     def noko(self, *args, code=0):
         return self.finish(self.start("gmail", args=list(args)), code)
@@ -366,6 +367,29 @@ def broken_pipe():
     return write
 
 
+def refused_seeds(c):
+    """A supplied field that cannot become a secret stores nothing, and each
+    state is staged as asked."""
+    # The active seed never expires: an explicit zero is not the missing value.
+    for account, state, generation, expires_at in (("seeded", "active", 1, 0), ("refused", "rejected", 2, None),
+                                                   ("ended", "revoked", 2, None)):
+        c.put(account=account, state=state, expires_at=expires_at)
+        record = (c.store / f"google/{account}.cred").read_text().split("\n")
+        require(f"state {state}" in record and f"generation {generation}" in record, "staged " + state)
+        if expires_at == 0:
+            require("expires-at 0" in record, "staged without an expiry")
+    before = (c.store / "google/seeded.cred").read_bytes()
+    for field in ("access", "refresh", "client_private"):
+        for account in ("seeded", "never"):
+            supplied = {"access": "canary-access-0", "refresh": "canary-refresh-0",
+                        "client_private": "canary-client-secret", field: "canary-" + "x" * SECRET_LIMIT}
+            out, err = c.finish(c.start("put", supplied, account=account, scopes=GMAIL_SCOPE, state="active",
+                                        expires_at=1), 2)
+            require(out == "" and err.startswith("driver:"), field + ": refused seed")
+    same((c.store / "google/seeded.cred").read_bytes(), before, "refused seeds: record")
+    require(not (c.store / "google/never.cred").exists(), "refused seeds: a record was made")
+
+
 def not_signed_in(c):
     def refused(account):
         err = c.fails("denied", 3, "profile", "--account", account)
@@ -388,6 +412,7 @@ def not_signed_in(c):
         refused(account)
     equal((len(c.google.requests), len(c.gmail.requests)), (0, 0), "no request")
     require(not c.folder.exists(), "a folder was made without a sign-in")
+    refused_seeds(c)
 
 
 def reads(c):
