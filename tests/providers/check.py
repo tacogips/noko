@@ -23,6 +23,7 @@ import time
 SECRET = "sk-SENTINEL-providers-secret-0123456789"
 TOKEN = "0123456789abcdef" * 4
 KEY_NAME = "NOKO_SYNTHETIC_TEST_KEY"
+PRIVATE_TEXT = (SECRET, TOKEN, KEY_NAME, "NOKO_OTHER_NAME", "OPENAI_API_KEY")
 BUILTINS = ["claude-code", "codex", "cursor-acp", "kiro-acp", "muse-acp", "opencode-acp", "pi-rpc",
             "antigravity", "openai", "anthropic", "gemini", "openrouter", "typesafe"]
 FORBIDDEN = {"errors": [{"message": "scope_insufficient", "extensions": {"code": "FORBIDDEN"}}]}
@@ -35,8 +36,15 @@ def check(cond, what, detail=""):
     global checked
     checked += 1
     if not cond:
-        failures.append(what)
-        print(f"FAIL: {what} {detail}")
+        message = f"{what} {detail}"
+        for value in PRIVATE_TEXT:
+            message = message.replace(value, "[redacted]")
+        failures.append(message)
+        print(f"FAIL: {message}")
+
+
+def public_channel(channel, what):
+    check(all(value not in channel for value in PRIVATE_TEXT), what)
 
 
 class Env:
@@ -75,7 +83,7 @@ class Env:
         extra = ["--actor", actor] if actor else []
         result = self.raw("provider", *args, *self.loc(name), *extra)
         for channel in (result.stdout, result.stderr):
-            check(SECRET not in channel and TOKEN not in channel, "no secret on a channel", args)
+            public_channel(channel, "no secret on a channel")
         return result
 
     def ok(self, *args, **kw):
@@ -108,8 +116,14 @@ class Env:
         process.stdin.write(TOKEN + "\n")
         process.stdin.close()
         line = process.stdout.readline().strip()
-        check(line.startswith("http://127.0.0.1:") and line.endswith("/graphql"), "announcement", line)
-        return process, int(line.split(":")[2].split("/")[0])
+        public_channel(line, "listener announcement is redacted")
+        endpoint = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql", line)
+        check(endpoint is not None, "announcement", line)
+        if endpoint is None:
+            process.kill()
+            self.finish(process)
+            raise RuntimeError("invalid provider listener announcement")
+        return process, int(endpoint[1])
 
     def finish(self, process):
         try:
@@ -121,7 +135,7 @@ class Env:
         out, err = process.stdout.read(), process.stderr.read()
         process.stdout.close()
         process.stderr.close()
-        check(SECRET not in out + err and TOKEN not in out + err, "host channels are redacted")
+        public_channel(out + err, "host channels are redacted")
 
     def post(self, port, body, token=TOKEN, host=None):
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
@@ -131,7 +145,9 @@ class Env:
         try:
             connection.request("POST", "/graphql", body=body, headers=headers)
             response = connection.getresponse()
-            return response.status, response.read().decode()
+            text = response.read().decode()
+            public_channel(text, "HTTP response is redacted")
+            return response.status, text
         finally:
             connection.close()
 
@@ -152,13 +168,14 @@ class Env:
             except ConnectionResetError:
                 pass
         parts = reply.split(b" ", 2)
+        public_channel(reply.decode(errors="replace"), "raw HTTP response is redacted")
         return int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
 
     def graphql(self, operation, query, expected=None, name="dev"):
         process, port = self.serve(operation, expected, name)
         _, text = self.post(port, json.dumps({"query": query}))
         self.finish(process)
-        for secret in (SECRET, TOKEN, KEY_NAME, str(self.root)):
+        for secret in (*PRIVATE_TEXT, str(self.root)):
             check(secret not in text, "response is redacted", operation)
         return json.loads(text)
 
@@ -402,7 +419,7 @@ def send(env, operation, payload, revision):
     process, port = env.serve(operation, revision)
     _, text = env.post(port, json.dumps(payload))
     env.finish(process)
-    for secret in (SECRET, TOKEN, KEY_NAME, "NOKO_OTHER_NAME", str(env.root)):
+    for secret in (*PRIVATE_TEXT, str(env.root)):
         check(secret not in text, "typed response is redacted", operation)
     return json.loads(text)
 
@@ -413,19 +430,196 @@ def save(env, operation, values, revision):
 
 def private_row(env, columns="driver, env, label"):
     connection = sqlite3.connect(env.root / "dev" / "providers.db")
-    row = connection.execute(f"SELECT {columns} FROM registrations WHERE namespace='local' AND id='typed'").fetchone()
-    connection.close()
-    return row
+    try:
+        return connection.execute(
+            f"SELECT {columns} FROM registrations WHERE namespace='local' AND id='typed'").fetchone()
+    finally:
+        connection.close()
 
 
 def untouched(env):
     """Every private row that a typed write to local `typed` must leave alone."""
     connection = sqlite3.connect(env.root / "dev" / "providers.db")
-    rows = [sorted(connection.execute(f"SELECT * FROM {table} WHERE NOT (namespace='local' AND id='typed')").fetchall())
-            for table in ("registrations", "models", "observations")]
-    rows.append(sorted(connection.execute("SELECT * FROM heads WHERE namespace<>'local'").fetchall()))
-    connection.close()
-    return rows
+    try:
+        rows = [sorted(connection.execute(
+            f"SELECT * FROM {table} WHERE NOT (namespace='local' AND id='typed')").fetchall())
+                for table in ("registrations", "models", "observations")]
+        rows.append(sorted(connection.execute("SELECT * FROM heads WHERE namespace<>'local'").fetchall()))
+        return rows
+    finally:
+        connection.close()
+
+
+def publication_and_reopen(env):
+    """Distinguish replacement, guarded union and a lost reply from a refused write."""
+    config = (env.home / ".noko" / "nokoapp" / "models.conf").read_text()
+    defaults = dict(re.findall(r"^route=([^\n]+)\nuser=([^\n]+)$", config, re.MULTILINE))
+    routes = ("claude-code", "codex", "antigravity")
+    valid_defaults = set(defaults) == set(routes) and len(set(defaults.values())) == len(routes)
+    check(valid_defaults, "three distinct nonempty route IDs in the private configuration")
+    if not valid_defaults:
+        return
+    a = defaults["codex"]
+    b, c = sorted((defaults["claude-code"], defaults["antigravity"]), reverse=True)
+    label = "Retained label"
+    source = env.root / "dev" / "provider-observations"
+
+    def write_source(driver):
+        source.write_text(f"local typed {driver} configured\nlocal sibling codex failed\n"
+                          "other typed codex unavailable\n")
+        os.chmod(source, 0o600)
+
+    def custom_model(model):
+        return {"id": model, "sources": ["custom"], "reasoning_efforts": []}
+
+    def model_args(models):
+        return [arg for model in models for arg in ("--custom-model", model)]
+
+    def guard(revision):
+        return ("--expected-revision", str(revision))
+
+    def public_row(ident, driver, models, report, default=None):
+        state, reasons, stamp = report
+        return {"id": ident, "driver": driver, "built_in": False, "availability": state,
+                "failures": reasons, "probed_at": stamp, "custom_models": [{"id": m} for m in models],
+                "models": ([default] if default else []) + [custom_model(m) for m in models]}
+
+    def stamp(observation, driver, state):
+        valid = observation is not None and observation[:2] == (driver, state) and observation[2] > 0
+        check(valid, "reopen found a real observation with the selected driver and state")
+        return str(observation[2]) if valid else None
+
+    revision_zero = env.view()
+    check(revision_zero["revision"] == "0" and env.view(actor="other") == revision_zero,
+          "both actor heads start at zero")
+    builtins = revision_zero["providers"]
+    default_models = {route: {"id": defaults[route], "sources": ["default"],
+                              "reasoning_efforts": [] if route == "antigravity" else ["medium"]}
+                      for route in routes}
+    for row in builtins:
+        if row["id"] in default_models:
+            check(row["models"] == [default_models[row["id"]]], "configured built-in projection", row["id"])
+    check([row["id"] for row in builtins] == BUILTINS, "complete built-in baseline")
+    write_source("openai")
+    for ident, model, actor in (("sibling", b, "local"), ("typed", c, "other")):
+        check(env.ok("add", "--id", ident, "--driver", "codex", *model_args([model]), *guard(0), actor=actor) == "",
+              "sibling or foreign add is silent", actor)
+        env.ok("refresh", ident, *guard(1), actor=actor)
+
+    others = untouched(env)
+    check(others[0] == [("local", "sibling", "codex", "", ""), ("other", "typed", "codex", "", "")]
+          and others[1] == [("local", "sibling", 0, b), ("other", "typed", 0, c)]
+          and others[3] == [("other", 2, 1, 1, 1)], "exact populated sibling and foreign registrations and head")
+    reports = {(actor, ident): (driver, state, at) for actor, ident, driver, state, at in others[2]}
+    check(set(reports) == {("local", "sibling"), ("other", "typed")}, "both unrelated observations exist")
+    sibling_stamp = stamp(reports.get(("local", "sibling")), "codex", 4)
+    foreign_stamp = stamp(reports.get(("other", "typed")), "codex", 3)
+    codex_default = default_models["codex"]
+    siblings = builtins + [public_row("sibling", "codex", [b], ("failed", ["observation_failed"], sibling_stamp),
+                                     codex_default)]
+    foreign = {"revision": "2", "providers": builtins + [
+        public_row("typed", "codex", [c], ("unavailable", ["declared_unavailable"], foreign_stamp), codex_default)]}
+    check(env.view() == {"revision": "2", "providers": siblings}, "populated local baseline agrees with disk")
+    check(env.view(actor="other") == foreign, "populated foreign baseline agrees with disk")
+
+    def reopen(revision, driver, models, observed=False):
+        db = env.root / "dev" / "providers.db"
+        connection = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+        try:
+            declarations = connection.execute(
+                "SELECT position, model FROM models WHERE namespace='local' AND id='typed' ORDER BY position"
+            ).fetchall()
+            observation = connection.execute(
+                "SELECT driver, state, observed_at FROM observations WHERE namespace='local' AND id='typed'"
+            ).fetchone()
+            head = connection.execute(
+                "SELECT revision, registrations, models, observations FROM heads WHERE namespace='local'"
+            ).fetchone()
+        finally:
+            connection.close()
+
+        check(private_row(env) == ((driver, KEY_NAME, label) if driver else None), "exact private target registration")
+        check(declarations == list(enumerate(models)), "exact ordered private declarations")
+        check(head == (revision, 1 + bool(driver), 1 + len(models), 1 + observed), "exact local head and row counts")
+        if observed:
+            report = ("configured", [], stamp(observation, driver, 2))
+        else:
+            check(observation is None, "no obsolete target observation")
+            report = (None, [], None)
+        providers = siblings[:]
+        if driver:
+            target = public_row("typed", driver, models, report)
+            shown = json.loads(env.ok("show", "typed", "--output", "json"))
+            check(shown == {"revision": str(revision), "provider": target}, "exact fresh target show")
+            providers.append(target)
+        else:
+            env.refused(1, "missing", "show", "typed", "--output", "json")
+        listing = env.view()
+        check(listing == {"revision": str(revision), "providers": providers}, "exact fresh list")
+        check(untouched(env) == others, "unrelated private rows preserved")
+        check(env.view(actor="other") == foreign, "foreign public view preserved")
+        database = env.database()
+        check(SECRET.encode() not in database, "key material never reaches the database")
+        return database, observation, listing
+
+    reply = save(env, "add", {"instanceId": "typed", "driver": "openai", "label": label,
+                             "apiKeyEnvironment": KEY_NAME, "customModels": [a, b]}, 2)
+    payload = reply.get("data", {}).get("saveProviderInstance") or {}
+    row = payload.get("provider") or {}
+    check(payload.get("revision") == "3" and row.get("instanceId") == "typed" and row.get("driver") == "openai"
+          and row.get("label") == label and [m["id"] for m in row.get("models", [])] == [a, b],
+          "typed registration returns identity, label, declarations and advanced head")
+    reopen(3, "openai", [a, b])
+    env.ok("refresh", "typed", *guard(3))
+    _, observation, listing = reopen(4, "openai", [a, b], observed=True)
+    check(env.ok("update", "typed", "--driver", "openai", "--api-key-env", KEY_NAME, *model_args([a, b]),
+                 *guard(4)) == "", "equal update is silent")
+    equal = reopen(5, "openai", [a, b], observed=True)
+    check(equal[1] == observation and equal[2]["providers"] == listing["providers"],
+          "equal update retains the exact private observation and public report")
+    env.refused(2, "bad_value", "update", "typed", "--driver", "codex", *guard(5))
+    check(reopen(5, "openai", [a, b], observed=True) == equal, "incompatible inherited name refuses without change")
+    check(save(env, "update", {"instanceId": "typed", "driver": "anthropic"}, 5) == FAILED,
+          "typed update refuses a compatible driver change")
+    check(reopen(5, "openai", [a, b], observed=True) == equal, "typed driver refusal changes nothing")
+
+    check(env.ok("update", "typed", *model_args([b, c, c]), *guard(5)) == "", "replacement is silent")
+    reopen(6, "openai", [b, c])
+    env.ok("refresh", "typed", *guard(6))
+    _, _, listing = reopen(7, "openai", [b, c], observed=True)
+    old_head = listing["revision"]
+    declarations = [model["id"] for model in listing["providers"][-1]["custom_models"]]
+    union = list(dict.fromkeys(declarations + [c, a]))
+    competing_union = list(dict.fromkeys(declarations + [b]))
+    check(env.ok("update", "typed", *model_args(union), *guard(old_head)) == "", "guarded union is silent")
+    committed = reopen(8, "openai", [b, c, a])
+    env.refused(3, "stale_revision", "update", "typed", *model_args(competing_union), *guard(old_head))
+    check(reopen(8, "openai", [b, c, a]) == committed, "the stale union changes nothing")
+    env.ok("refresh", "typed", *guard(8))
+    reopen(9, "openai", [b, c, a], observed=True)
+    check(env.ok("update", "typed", "--driver", "anthropic", *guard(9)) == "", "driver change is silent")
+    reopen(10, "anthropic", [b, c, a])
+    write_source("anthropic")
+    env.ok("refresh", "typed", *guard(10))
+    before = reopen(11, "anthropic", [b, c, a], observed=True)
+
+    remove = ("remove", "typed", "--output", "json")
+    env.refused(3, "stale_revision", *remove, *guard(10))
+    check(reopen(11, "anthropic", [b, c, a], observed=True) == before, "precommit refusal changes nothing")
+    with open(os.devnull, "rb") as unwritable:
+        lost = subprocess.run([env.bin, "provider", *remove, *guard(11), *env.loc()],
+                              stdout=unwritable, stderr=subprocess.PIPE, text=True,
+                              timeout=60, env=env.env, cwd=env.base)
+    public_channel(lost.stderr, "lost-result diagnostic is redacted")
+    check(lost.returncode == 1, "lost-result exits 1", lost.returncode)
+    check(lost.stderr == "noko: error: writing the result failed\n", "exact lost-result diagnostic")
+    prior_failures = len(failures)
+    removed = reopen(12, None, [])
+    check(removed[2]["providers"] == before[2]["providers"][:-1], "lost-result removal committed exactly once")
+    env.refused(3, "stale_revision", *remove, *guard(11))
+    check(reopen(12, None, []) == removed, "stale retry changes nothing")
+    if len(failures) == prior_failures:
+        print("ok: reopened the committed lost-result removal and refused the stale retry")
 
 
 def typed(env):
@@ -686,6 +880,7 @@ def main():
         for scenario in (contract, observations, privacy, loopback, requests, typed, races, contention, killed_writer,
                          unsafe):
             scenario(env)
+        publication_and_reopen(Env(work, env.bin, f"reopen{index}"))
         print(f"ok: scenarios finished for {binary}" if not failures else f"failures so far: {len(failures)}")
     print(f"checked={checked} failures={len(failures)}")
     sys.exit(1 if failures or len(sys.argv) < 3 else 0)
