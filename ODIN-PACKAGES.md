@@ -1,11 +1,12 @@
 # Noko package decisions
 
-The first executable should compose two independent packages. The CLI
-package borrows argv and caller-owned option storage. It resolves a target
-without opening files, contacting providers or printing input. The adapter
-checks authority and invokes the chosen Miko driver. It owns worker outcome
-mapping and cleanup. A parser error or help request must cause zero dispatches.
-Copy borrowed inputs before work outlives argv.
+`odin/cmd/noko` composes the standalone CLI, workflow hosts and connector
+handlers. It routes embedded guides before choosing a handler that can do work.
+The pure CLI parser borrows argv and caller-owned option storage. It resolves
+a target without opening files, contacting providers or printing input. The
+agent adapter checks authority, invokes the chosen Miko driver and owns worker
+outcome mapping and cleanup. A parser error or help request must cause zero
+dispatches. Copy borrowed inputs before work outlives argv.
 
 Keep provider protocols in the pinned Miko submodule. Keep the shared
 agent contract independent of provider packages. Add service packages
@@ -76,46 +77,46 @@ protocol (`change.qnt`) and its own strict JSON; the host owns HOME, the store
 and the clients. `mise run verify:calendar` is its gate
 (`docs/migration/noko-calendar.md`).
 
-`odin/connectors/notion` is `noko notion`: reading Notion pages, blocks, files,
-databases and comments over `transport`, with an integration token in the
-`auth` store. It never writes to Notion. The host opens the store and the client
-(`docs/migration/noko-notion-read.md`, `mise run verify:notion-read`).
-
-`odin/connectors/notion` is `noko notion`: reading and writing Notion pages,
-blocks, files, databases and comments over `transport`, with an integration
-token in the `auth` store. A stored token writes only after the user allowed it
-at sign-in (`--allow-write`), and local files are read only below folders the
-user names. The host opens the store and the client
+`odin/connectors/notion` owns reads and writes for `noko notion`. Reads cover
+pages, blocks, files, databases and comments. The host opens the transport
+client and credential store. Login with `--allow-write` records write consent
+for the integration token, and the client checks that permission before writing.
+Local file reads for uploads stay within user-named folders
 (`docs/migration/noko-notion-read.md`, `docs/migration/noko-notion-write.md`,
 `mise run verify:notion-read`, `mise run verify:notion-write`).
 
-`odin/connectors/apple` is `noko apple`: Calendar, Reminders, Notes and Mail on
-this Mac, read only, through `osascript` behind an injected interface. It uses
-`connectors/registry` only and gets the text decoder from its host
-(`docs/migration/noko-apple-read.md`, `mise run verify:apple-read`).
+`odin/connectors/apple` owns local automation for `noko apple` behind an
+injected interface. Calendar, Reminders, Notes, Mail and Clock alarms have read
+operations and specific changes. Notes supports create and delete, Mail supports
+flag changes, and notifications support posting. `odin/cmd/noko/apple.odin`
+supplies `osascript` and the text decoder
+(`docs/migration/noko-apple-read.md`, `docs/migration/noko-apple-write.md`,
+`mise run verify:apple-read`, `mise run verify:apple-write`).
 
-`odin/connectors/apple` is `noko apple`: Calendar, Reminders, Notes, Mail,
-notifications and Clock alarms on this Mac, read and changed through `osascript`
-behind an injected interface. It uses `connectors/registry` only and gets the
-text decoder from its host (`docs/migration/noko-apple-read.md`,
-`mise run verify:apple-read`; changes: `docs/migration/noko-apple-write.md`,
-`mise run verify:apple-write`).
-
-`odin/sandbox` confines one command with macOS Seatbelt. It imports only `core:`
-and never falls back to an unconfined start; callers pass HOME, the app root and
-all grants. `odin/sandbox/cli` is `noko sandbox run`
+`odin/sandbox` uses the Odin standard library and `base:intrinsics`. It takes
+the caller's HOME, app root and grants, and uses `/usr/bin/sandbox-exec` to
+confine one command under macOS Seatbelt. If it cannot apply that policy, it
+refuses to start the command. `odin/sandbox/cli` owns `noko sandbox run`. The
+Darwin entry point uses `approot` and calls `sandbox.run`. Other platforms
+parse arguments and handle help but refuse execution. `odin/containercli`
+owns `noko sandbox container`
 (`docs/migration/noko-sandbox.md`, `mise run verify:sandbox-run`).
 
-`odin/connectors/s3` is `noko storage s3`: the objects of one bucket on an S3
-service, with a saved account that fixes the endpoint, bucket, key prefix and
-rights. It uses `transport`, `auth`, `secret` and Soko's pure `sigv4` and `s3xml`
-packages, not Soko's `s3` client. The local `storage` verbs and packages are
-unchanged (`docs/migration/noko-s3-live.md`, `mise run verify:s3-live`).
+`odin/connectors/s3` owns `noko storage s3`. The saved account determines the
+endpoint, region, bucket, key prefix, rights and object size limit. The host
+opens the credential store and configures the shared connector transport for
+the saved host. Soko's `sigv4` signs requests, its `s3xml` parses responses, and
+`connectors/transport` performs network I/O. The `cmd/noko` dispatcher matches
+`storage s3` before handing other `storage` arguments to `storagecli`
+(`docs/migration/noko-s3-live.md`, `mise run verify:s3-live`).
 
-`odin/connectors/github` downloads one public repository snapshot over that
-transport, with no credential. `pkgregistry` holds the address grammar,
-`pkgarchive` reads the `git archive` ZIP file, and `pkgstore/local` takes the
-download as an injected service, so it links no TLS
+`cmd/noko` distinguishes package store verbs from local `pkgcli` verbs.
+`pkgregistry` parses GitHub repository and tree URLs. The Darwin package
+store host injects an archive download implemented by `connectors/github`,
+which uses anonymous transport restricted to `github.com` and
+`codeload.github.com`. `pkgstore/local` consumes the download's publication
+status for staging and recovery, and uses `pkgarchive` to read and extract
+the ZIP archive
 (`docs/migration/noko-package-github.md`, `mise run verify:package-github`).
 
 `odin/renameexcl` is the one descriptor-relative rename that never replaces its
@@ -125,11 +126,18 @@ their own binding. It is a Gekko gap.
 
 ## Agent guides
 
-`odin/guides` holds the texts of `noko help`, one guide per top-level command of
-`cmd/noko`, the request decision and the rendering. It imports nothing, so the
-operator registry and its consumers do not carry the texts. A new top-level
-command adds a guide file, a table row and its words in
-`tests/help_guides/check.py`. Run `mise run verify:help-guides`.
+`odin/guides` embeds the guide index and texts and handles request selection
+and rendering for `noko help [COMMAND]`, `noko --skill` and
+`noko COMMAND --skill`. It has no production imports. `cmd/noko/help_main.odin`
+writes the rendered result. A new top-level command adds a guide file, a table
+row and its words in `tests/help_guides/check.py`. Run
+`mise run verify:help-guides`.
+
+For workflow command steps on macOS, `runhost` calls `odin/commandrun`.
+`commandrun` uses Miko's `process` package to launch and manage the guard,
+which enters through a private verb in `cmd/noko`. Standalone Seatbelt
+execution has its own `sandbox run` route. Run
+`mise run verify:command-steps`.
 
 ## Release packaging
 
@@ -142,12 +150,19 @@ command; `noko` imports neither. `mise run release:cli` builds a release into
 
 ## Run traces
 
-`odin/telemetry` judges the trace variables, records bounded spans and encodes
-OTLP/HTTP JSON; it does no IO. `telemetry/export` sends them to the one address
-the user typed through `connectors/transport`. `runhost` maps each committed
-record to a span (`trace.odin`) and sends once after the result was printed.
-See `docs/migration/noko-otlp-traces.md`; `mise run verify:otlp-traces` is the
-gate.
+`odin/telemetry` reads configuration values supplied by the host, records
+bounded spans and encodes OTLP/HTTP JSON in memory. `OTEL_SDK_DISABLED=true`
+disables tracing. `NOKO_OTEL_ENDPOINT`, when set, takes precedence over
+`OTEL_EXPORTER_OTLP_ENDPOINT`. An explicitly empty `NOKO_OTEL_ENDPOINT` disables
+export. `telemetry/export` trims the base path's trailing slashes and appends
+`/v1/traces`. It uses `connectors/transport`'s endpoint mode. Plain HTTP
+requires loopback, and the exporter maps HTTP `localhost` to `127.0.0.1`.
+
+`runhost` enables tracing for run, resume and continue, and maps selected
+committed events to step starts and ends. It renders the report and then
+attempts one best-effort flush, which may send multiple batches with one
+attempt per batch. Export preserves the report's exit code.
+See `docs/migration/noko-otlp-traces.md` and `mise run verify:otlp-traces`.
 
 ## Noko app
 
@@ -165,10 +180,18 @@ The Instances and Settings screens (`odin/appscreens/instances` and
 `noko serve` (`docs/migration/noko-app-instances.md`,
 `mise run verify:app-instances`).
 
+The sidebar registers Runs, Timeline, Operations, Instances, Settings,
+Workflows and Topics in that order. `cmd/noko-app` gathers screen sources into the
+`appmodel` hub, gives the hub and native desk to `appshell`, and starts the hub
+service through the `appservice` supervisor. On exit it stops the hub, then
+joins the service before freeing the shell, hub and HOME storage. If it
+cannot confirm the join, it retains the worker data and returns failure.
+
 ```
-odin/cmd/noko-app/          composition only: HOME, logs folder, exit status
+odin/cmd/noko-app/          startup, service lifecycle and exit status
   screens.odin              the registration list, one line per screen
 odin/appscreens/<name>/     one package per screen: its data type, its reader, its drawing
+odin/appscreens/runs/       Runs: browse and select runs (docs/migration/noko-app-runs.md, `mise run verify:app-runs`)
 odin/appscreens/flows/      Workflows: browse workflows, install packages (docs/migration/noko-app-workflows.md, `mise run verify:app-workflows`)
 odin/appscreens/flows/canvas/  pure canvas geometry: layout, edges, viewport
 odin/appshell/              window, status item, sidebar, input, frame builder
@@ -190,8 +213,8 @@ Rules for every screen:
   start a process.
 * Snapshots are immutable. Any screen may read another screen's data with
   `appshell.view_data`.
-* Draw what is visible, with `appshell.list_range`. A build costs time in
-  proportion to the visible rows, never to the length of the data.
+* Use `appshell.list_range` to draw the visible rows. Drawing cost must scale
+  with the number of visible rows.
 * Labels lie above every rectangle: never place a panel over text.
 * The desktop calls that show something are bound only in
   `odin/appshell/desk_darwin.odin`. Checks use their own `appshell.Desk`.

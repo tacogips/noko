@@ -13,7 +13,9 @@ Add your family file and your package `odin/connectors/<name>/`. Do not edit ano
 
 ## A family file
 
-`odin/connectors/registry/family_notion.odin`:
+This abbreviated example shows the family shape. The
+[shipped Notion family](../../odin/connectors/registry/family_notion.odin) also
+allows two file hosts for transport and restricts credentials to `api.notion.com`.
 
 ```odin
 package connector_registry
@@ -86,7 +88,10 @@ The refresh callback gets the stored `Grant`, posts to the token endpoint throug
 
 A service that says with 429 that it did not carry a request out: set `repeat_refused` on a write and give it `attempts`. It is then sent again after 429 only, whatever the method, never after a lost connection or a 5xx.
 
-**On 401:** call `acquire` once more with `rejected = lease.generation`, send once more, then stop.
+**On 401:** if the operation allows replay, acquire another lease for the same
+sign-in. Pass the rejected lease's generation as `rejected` and its login as
+`bound`, and preserve the original scope checks. Retry once after acquiring a
+usable lease. For Google connectors, use `google.lease` as described below.
 
 ## Paging, downloading, sending
 
@@ -122,13 +127,19 @@ change of local data reports `write_outcome`, `not_dispatched` or `unknown`
 ## An address the user typed
 
 `Options.endpoint` opens a client for one authority that the user named, such as
-a trace collector (`noko-otlp-traces.md`). Make it with
-`transport.endpoint_of(url)`. The client reaches that authority and nothing
-else: private addresses and any port are allowed, plain `http` only to a
-loopback literal, and a redirect to another authority is refused. It takes no
+a trace collector. Make it with `transport.endpoint_of(url)`. The client allows
+private addresses and any port on that authority. Plain HTTP requires a loopback
+literal, and the client refuses redirects to another authority. It takes no
 credential and excludes `hosts` and `any_host`. The zero `Endpoint` reaches
 nothing. Never fill it from anything but the user's own input: a service or a
 page must not choose the address.
+
+For [run traces](noko-otlp-traces.md), `OTEL_SDK_DISABLED=true` disables export.
+When `NOKO_OTEL_ENDPOINT` is set, it supplies the base URL, and an empty value
+disables export. When it is unset, `OTEL_EXPORTER_OTLP_ENDPOINT` supplies the
+base URL if set. The exporter removes trailing slashes from the base path and
+appends `/v1/traces`. It maps plain HTTP `localhost` to `127.0.0.1` before
+opening the endpoint. Remote collectors require HTTPS.
 
 ## Checklist
 
@@ -140,8 +151,9 @@ page must not choose the address.
 
 ## Google accounts
 
-A Gmail, Docs or Calendar connector does not sign in and does not refresh. It
-asks `odin/connectors/google` for a lease (`noko-google-auth.md`):
+`noko google auth` manages sign-in and accounts for Gmail, Docs and Calendar.
+These connectors ask `odin/connectors/google` for a lease. That package handles
+refresh. See the [Google account guide](noko-google-auth.md).
 
 ```odin
 env := google.Env{store = &store, client = &google_client, cancel = &cancel, now = now_seconds, ctx = &state}
@@ -152,41 +164,43 @@ if st != .Ok {
 defer auth.lease_destroy(&lease)
 ```
 
-`google_client` is opened with the hosts of `registry.find("google")`; the
-connector's own client keeps its own family's hosts. On 401 call `google.lease`
-once more with `rejected = lease.generation`. The store is
-`HOME/.noko/nokoapp/credentials`, the accounts are those of
+Open `google_client` with the hosts of `registry.find("google")`. Use the
+connector family's hosts for its own client. To renew a rejected token, pass
+the rejected lease's generation as `rejected` and the original lease's login as
+`bound` to `google.lease`. Keep the same access requirement and pass any required
+literal scope as `literal`. A replacement sign-in returns `.Replaced` before
+its token is used or refreshed. Replay an operation only if its delivery rules
+allow it.
+
+The store is `HOME/.noko/nokoapp/credentials`. List the Google accounts with
 `noko google auth accounts`.
 
-## Not there yet
+## Google connector commands on macOS
 
-Only Google has a sign-in and commands to list and revoke accounts. `noko gmail`
-reads and collects mail with it on macOS (N34, `noko-gmail-read.md`); its gate
-`verify:gmail-read` has not been run yet and nothing was checked against Google.
-It also creates drafts and, with `--allow-send`, sends (N35,
-`noko-gmail-write.md`); that code is type checked only, and its gate
-`verify:gmail-write` has not been run.
-There is no Docs or Calendar connector (N36, N38). Linux and Windows report
-Only Google has a sign-in and commands to list and revoke accounts. The shipped
-`noko gmail` still refuses every read: it does not call `google.lease` yet (N34),
-and there is no Docs connector (N36). `noko calendar`
-([noko-calendar.md](noko-calendar.md)) reads and changes Google Calendar; it is
-not yet built, tested or used with a real account. Linux and Windows report
-`Unsupported`.
-Only Google has a sign-in and commands to list and revoke accounts. The shipped
-`noko gmail` still refuses every read because it does not call `google.lease`
-yet (N34). `noko gdocs` reads Docs, Sheets and Drive (N36,
-`noko-gdocs-read.md`) and changes them (N37, `noko-gdocs-write.md`), but is not
-yet built or tried with a real account. There is no Calendar connector (N38).
-Linux and Windows report `Unsupported`.
+- `noko gmail` reads mail with Gmail reader access. Draft commands require
+  `gmail:draft`. Sending requires `gmail:sender` and `--allow-send`.
+  See the [read guide](noko-gmail-read.md) and [write guide](noko-gmail-write.md).
+- `noko gdocs` reads and changes Docs, Sheets and Drive. Each operation requires
+  reader or writer access for its product. See the [read guide](noko-gdocs-read.md)
+  and [write guide](noko-gdocs-write.md).
+- `noko calendar` reads and changes Google Calendar with Calendar reader or
+  writer access, according to the operation. See the [Calendar guide](noko-calendar.md).
 
+## S3 accounts
 
-S3 (`noko storage s3`) has its own `login` and no registry family: a family
-needs fixed hosts, and the S3 host belongs to the account. The client is given
-exactly that host, the store service is `s3`, and the record holds a secret
-access key that only signs and is never sent
-(`docs/migration/noko-s3-live.md`).
+`noko storage s3 login` reads the key JSON from standard input. The saved
+account sets the endpoint, region, bucket, key prefix, rights and object size
+limit. Rights default to read. Put and delete each require their own right,
+and object keys and listing prefixes must stay within the account prefix.
 
+The S3 client passes a one-entry host list built directly from the saved
+account to transport. The endpoint requires HTTPS and a lowercase dotted DNS
+name without a port. An optional base path must pass validation. The store uses
+service `s3`, and the secret access key signs requests locally. See the
+[S3 guide](noko-s3-live.md).
 
-GitHub is anonymous: `connectors/github` sends no credential, so `noko package`
-reaches public repositories only.
+## GitHub package sources
+
+For a public GitHub repository or tree URL, `noko package` uses an anonymous
+archive fetch restricted to `github.com` and `codeload.github.com`. The package
+store also accepts local sources. See the [GitHub package guide](noko-package-github.md).
