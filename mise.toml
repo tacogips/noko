@@ -6061,8 +6061,9 @@ for mode in $check_modes; do
   while read -r package count names; do
     name="$(echo "$package" | tr / -)"
     # One binary for each package; the tests are selected when it runs. The
-    # mutation controls reuse it.
-    odin build "odin/$package" -build-mode:test -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_LOG_STATE_CHANGES=true -out:"$d/$mode/$name-tests" </dev/null
+    # mutation controls reuse it. The read barrier lets a promotion test
+    # replace the board inside one read.
+    odin build "odin/$package" -build-mode:test -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_LOG_STATE_CHANGES=true -define:WORKBOARD_READ_BARRIER=true -out:"$d/$mode/$name-tests" </dev/null
     python -B tests/native_tests.py "$d/$mode/$name-tests" "$count" "$names" </dev/null
   done <<'ROWS'
 research 2 research.rounds_stop_at_three_turns_and_two_drones,research.batches_of_one_to_four_turns_keep_the_exact_bound

@@ -214,6 +214,7 @@ Routine_Refusal :: enum u8 {
 	Unsafe,
 	Storage,
 	Unknown_Commit,
+	Unreleased_Commit,
 	Memory,
 }
 
@@ -239,6 +240,7 @@ ROUTINE_REFUSALS := [Routine_Refusal][2]string {
 	.Unsafe           = {"ROUTINE_IO_FAILURE", "unsafe"},
 	.Storage          = {"ROUTINE_IO_FAILURE", "storage"},
 	.Unknown_Commit   = {"ROUTINE_IO_FAILURE", "unknown-commit"},
+	.Unreleased_Commit = {"ROUTINE_IO_FAILURE", "committed-unreleased"},
 	.Memory           = {"ROUTINE_IO_FAILURE", "memory"},
 }
 
@@ -958,12 +960,16 @@ routine_server_execute_proc :: proc(ctx, principal: rawptr, body: []byte, limits
 
 	if !rs.rs_dispatch(&server.session) { return gql.error_response(.Resolver, allocator = allocator), .None }
 	server.dispatches += 1
-	result, werr := routine_write(
+	result, written, werr := routine_write(
 		server.launch.root, routine_identity_owner(&server.identity), server.launch.request, server.command,
 		context.allocator, server.identity.scope == .Admin,
 	)
-	_ = rs.rs_settle(&server.session, werr == .None)
-	if werr != .None { return routine_refused_response(routine_refusal_of(werr), allocator) }
+	_ = rs.rs_settle(&server.session, written == .Committed)
+	switch written {
+	case .Refused: return routine_refused_response(routine_refusal_of(werr), allocator)
+	case .Unreleased: return routine_refused_response(.Unreleased_Commit, allocator)
+	case .Committed:
+	}
 	defer routinestore.destroy(&result)
 	server.phase, server.result = .Answer, &result
 	response, xerr := gql.execute_single_json(&mounted, principal, body, lim, allocator)

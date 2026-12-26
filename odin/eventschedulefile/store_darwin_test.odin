@@ -269,6 +269,111 @@ test_stale_snapshot_keeps_newer_file :: proc(t: ^testing.T) {
 	testing.expect_value(t, status, Status.Stale)
 	testing.expect_value(t, contents(t, dir), newer)
 	testing.expect_value(t, extra_entries(dir), 0)
+	check_replaced_between_open_and_stat(t)
+}
+
+// What happens to the open events.json before it is examined.
+@(private = "file")
+Change :: enum {
+	Replace,
+	Replace_Open_Mode, // the replaced file also became group readable
+	Hard_Link,
+}
+
+@(private = "file")
+Under_Read :: struct {
+	t:              ^testing.T,
+	dir, next:      string,
+	change:         Change,
+	times, calls:   int,
+	opened:         [8]posix.stat_t, // the file each attempt had opened
+}
+
+@(private = "file")
+under_read :: proc(data: rawptr) {
+	s := (^Under_Read)(data)
+	call := s.calls
+	s.calls += 1
+	if call < len(s.opened) {
+		testing.expect(s.t, posix.stat(config_path(s.dir), &s.opened[call]) == .OK)
+	}
+	if call >= s.times {
+		return
+	}
+	beside := strings.clone_to_cstring(fmt.tprintf("%s/next", s.dir), context.temp_allocator)
+	if s.change == .Hard_Link {
+		testing.expect(s.t, posix.link(config_path(s.dir), beside) == .OK)
+		return
+	}
+	fd := posix.open(beside, {.WRONLY, .CREAT, .EXCL}, {.IRUSR, .IWUSR})
+	testing.expect(s.t, fd >= 0 && write_exact(i32(fd), transmute([]u8)s.next))
+	posix.close(fd)
+	if s.change == .Replace_Open_Mode {
+		testing.expect(s.t, posix.chmod(config_path(s.dir), {.IRUSR, .IWUSR, .IRGRP}) == .OK)
+	}
+	testing.expect(s.t, posix.rename(beside, config_path(s.dir)) == 0)
+}
+
+// Descriptors of this process on any file an attempt opened. The inodes belong
+// to this fixture, so other tests of the process cannot add to the count.
+@(private = "file")
+still_open :: proc(s: ^Under_Read) -> (n: int) {
+	for fd in 0 ..< 1024 {
+		st: posix.stat_t
+		if posix.fstat(posix.FD(fd), &st) != .OK {
+			continue
+		}
+		for seen in s.opened[:min(s.calls, len(s.opened))] {
+			if st.st_dev == seen.st_dev && st.st_ino == seen.st_ino {
+				n += 1
+				break
+			}
+		}
+	}
+	return n
+}
+
+@(private = "file")
+check_replaced_between_open_and_stat :: proc(t: ^testing.T) {
+	// The newer file pauses b, so the row tells which file was read.
+	cases := []struct {
+		change:       Change,
+		times, calls: int,
+		status:       Status,
+		paused:       bool,
+	} {
+		{.Replace, 1, 2, .Ok, true},
+		{.Replace, SNAPSHOT_ATTEMPTS - 1, SNAPSHOT_ATTEMPTS, .Ok, true},
+		{.Replace, SNAPSHOT_ATTEMPTS, SNAPSHOT_ATTEMPTS, .Stale, false},
+		{.Replace_Open_Mode, 1, 1, .Unreadable, false},
+		{.Hard_Link, 1, 1, .Unreadable, false},
+	}
+	for each in cases {
+		dir := fixture(t, DOC)
+		s := Under_Read{t = t, dir = dir, next = paused_b(), change = each.change, times = each.times}
+		r, status := read_with(dir, "b", true, NOW, {after_open = under_read, data = &s}, context.allocator)
+		testing.expect_value(t, status, each.status)
+		testing.expect_value(t, s.calls, each.calls)
+		testing.expect_value(t, still_open(&s), 0)
+		if each.status == .Ok {
+			testing.expect(t, len(r.rows) == 1 && r.rows[0].id == "b" && r.rows[0].paused == each.paused)
+		} else {
+			testing.expect_value(t, len(r.rows), 0)
+		}
+		if each.status == .Stale {
+			testing.expect_value(t, r.message, "event configuration changed during read")
+		}
+		result_destroy(&r)
+	}
+	// A writer holds the lock and does not reopen: the unlinked file is refused.
+	dir := fixture(t, DOC)
+	s := Under_Read{t = t, dir = dir, next = paused_b(), change = .Replace, times = 1}
+	r, status := cancel_with(dir, "b", NOW, {after_open = under_read, data = &s}, context.allocator)
+	defer result_destroy(&r)
+	testing.expect_value(t, status, Status.Unreadable)
+	testing.expect_value(t, s.calls, 1)
+	testing.expect_value(t, still_open(&s), 0)
+	testing.expect_value(t, contents(t, dir), paused_b())
 }
 
 @(test)

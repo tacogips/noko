@@ -121,7 +121,9 @@ draft_judge :: proc(e: ^Editor, source, document: string) -> we.Checked {
 	copy(kept, document)
 	checked := we.Checked{state = .Ready, document = kept}
 	issue := ""
-	plan, code := fr.plan_compile(kept, e.allocator)
+	plan, code := editor_compile(kept, e.allocator)
+	// The one plan serves the identifier rules and the editor projection.
+	defer if code == .None {fr.plan_release(&plan)}
 	#partial switch code {
 	case .None:
 		if !we.root_id_is(kept, source) {issue = ISSUE_ID}
@@ -129,7 +131,6 @@ draft_judge :: proc(e: ^Editor, source, document: string) -> we.Checked {
 			step := u32(i)
 			if !we.public_id(fr.plan_step_id(plan, step)) || !we.public_id(fr.plan_node_id(plan, step)) {issue = ISSUE_STEP_ID}
 		}
-		fr.plan_release(&plan)
 	case .Limit: issue = ISSUE_LIMIT
 	case .Invalid_Json: issue = ISSUE_JSON
 	case .Invalid_Plan:
@@ -138,6 +139,10 @@ draft_judge :: proc(e: ^Editor, source, document: string) -> we.Checked {
 		if other != nil {
 			fp.release(&other)
 			break
+		}
+		if diagnostic.code == .Out_Of_Memory {
+			delete(kept, e.allocator)
+			return {state = .Failed, reason = "out_of_memory"}
 		}
 		text: [we.ISSUE_MAX]u8
 		if n, ok := fp.format_diagnostic(diagnostic, text[:]); ok {
@@ -158,9 +163,7 @@ draft_judge :: proc(e: ^Editor, source, document: string) -> we.Checked {
 		return {state = .Failed, reason = "out_of_memory"}
 	}
 	defer free(graph, e.allocator)
-	small_plan, status := compile_graph(e, kept, source, graph)
-	checked.editable = status == .Ok
-	fr.plan_release(&small_plan)
+	checked.editable = code == .None && project_graph(plan, kept, source, graph) == .Ok
 	return checked
 }
 
@@ -204,6 +207,11 @@ draft_edit :: proc(e: ^Editor, slot: int, request: ^we.Draft_Request, out: ^stri
 	store := &e.drafts.store
 	document := request.values[.Document]
 	if !we.document_text_ok(document) {return .Invalid}
+	// A stale edit is refused before anything is compiled.
+	// we.draft_edit applies the same guard again when it takes the judgment.
+	current := &store.drafts[slot]
+	if (current.state != .Ready && current.state != .Rejected) ||
+	   string(current.revision[:]) != request.values[.Expected_Revision] {return .Conflict}
 	checked := draft_judge(e, we.text(&store.drafts[slot].source), document)
 	status := we.draft_edit(store, slot, request.values[.Expected_Revision], checked)
 	if status != .Ok {

@@ -29,9 +29,7 @@ import verdicts  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 verdicts.refuse_optimized()
-if len(sys.argv) != 2:
-    sys.exit("usage: check.py <noko binary>")
-NOKO = Path(sys.argv[1]).resolve(strict=True)
+NOKO = None  # set by main from its argument
 
 spec = importlib.util.spec_from_file_location("specialist_lifecycle_check",
                                               ROOT / "tests/specialist_lifecycle/check.py")
@@ -366,9 +364,17 @@ CASES = (cancelled_before_start, picks_up_new_jobs, cancel_while_busy, bad_jobs_
 
 
 def main():
+    global NOKO
+    if len(sys.argv) != 2:
+        sys.exit("usage: check.py <noko binary>")
+    NOKO = Path(sys.argv[1]).resolve(strict=True)
     for needed in ("quint", "lean", "odin"):
         if not shutil.which(needed):
             sys.exit(f"missing pinned tool {needed}")
+    context = base.default()
+    context.activate()
+    base.import_control(Path(__file__).resolve(), context.run / "import-control")
+    base.context_control(context.run / "context-control", NOKO)
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         proofs()
         native(pool)

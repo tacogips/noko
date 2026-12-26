@@ -408,7 +408,101 @@ a_rival_promotion_publishes_one_card :: proc(t: ^testing.T) {
 	_, pending, ierr := store.promote_intent(root, OWNER, f.ref, TITLE)
 	testing.expect(t, ierr == .None && !pending)
 	testing.expect_value(t, note_count(t, &f), 1)
+	promotion_under_replacement(t)
 	free_all(context.temp_allocator)
+}
+
+// The board is replaced while one pass reads it: once, on every pass, and by an
+// unsafe file. Needs -define:WORKBOARD_READ_BARRIER=true, which the research
+// mesh gate sets.
+@(private = "file")
+promotion_under_replacement :: proc(t: ^testing.T) {
+	when board.READ_BARRIER {
+		for how in Board_Change {
+			f: Fixture
+			if !fixture(t, &f) {return}
+			defer discard(&f)
+			writer, why := board.open(f.binding.dirs[.Board].fd)
+			if !testing.expect_value(t, why, wb.Reason.None) {return}
+			defer board.close(writer)
+			topic, _ := rs.topic_normalize("ops")
+			if !testing.expect_value(t, board.apply(writer, 0, wb.Create{topic = topic, kind = .Task, title = "anchor"}).reason, wb.Reason.None) {return}
+			note, problem := ensure_archive(&f.binding, f.ref)
+			if !testing.expect_value(t, problem, "") {return}
+
+			change = {how = how, writer = writer, image = fmt.ctprintf("%s/board.img", f.binding.dirs[.Board].path)}
+			board_opened = arm_change
+			rival = count_pass
+			card, failure := publish_card(&f.binding, f.ref, topic, TITLE, note)
+			board_opened, rival = nil, nil
+
+			if how == .Once {
+				testing.expect_value(t, failure, "")
+				testing.expect(t, card.task != 0)
+				testing.expect_value(t, change.passes, 2)
+			} else {
+				testing.expect_value(t, failure, "research promotion failed")
+				testing.expect_value(t, card.task, u64(0))
+				// An unsafe file is not retried.
+				testing.expect_value(t, change.passes, how == .Always ? PUBLISH_ATTEMPTS : 1)
+			}
+			if how == .Unsafe {
+				testing.expect(t, posix.chmod(change.image, transmute(posix.mode_t)u16(0o600)) == .OK)
+			}
+			after, awhy := board.snapshot(writer)
+			if !testing.expect_value(t, awhy, wb.Reason.None) {return}
+			defer wb.state_release(&after)
+			cards := 0
+			for task in after.tasks {
+				if task.title == TITLE {cards += 1}
+			}
+			testing.expect_value(t, cards, how == .Once ? 1 : 0)
+		}
+	}
+}
+
+when board.READ_BARRIER {
+	@(private = "file")
+	Board_Change :: enum {Once, Always, Unsafe}
+
+	// lifetime: writer and image live until publish_card returns, and the armed
+	// handle belongs to that call.
+	@(private = "file")
+	Change :: struct {
+		how:            Board_Change,
+		writer, target: ^board.Store,
+		image:          cstring,
+		passes:         int,
+	}
+
+	@(private = "file", thread_local)
+	change: Change
+
+	@(private = "file")
+	arm_change :: proc(storage: ^board.Store) {
+		change.target = storage
+		board.set_read_barrier(storage, change_board, nil)
+	}
+
+	@(private = "file")
+	count_pass :: proc(point: string) {
+		if point == "promote_intent_read" {change.passes += 1}
+	}
+
+	@(private = "file")
+	change_board :: proc(_: rawptr) {
+		if change.how == .Unsafe {
+			posix.chmod(change.image, transmute(posix.mode_t)u16(0o644))
+			return
+		}
+		state, why := board.snapshot(change.writer)
+		if why != .None {return}
+		version := state.version
+		wb.state_release(&state)
+		topic, _ := rs.topic_normalize("ops")
+		board.apply(change.writer, version, wb.Create{topic = topic, kind = .Task, title = "bystander"})
+		if change.how == .Always {board.set_read_barrier(change.target, change_board, nil)}
+	}
 }
 
 @(test)

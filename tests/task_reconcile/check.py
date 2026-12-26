@@ -28,7 +28,8 @@ UNIT = {
                            "taskreconcile.every_missing_guard_refuses",
                            "taskreconcile.instants_compare_offsets_and_format",
                            "taskreconcile.output_and_config_text"],
-    "odin/taskreconcile/local": ["reconcilestore.renewal_between_scan_and_apply_refuses_without_writing"],
+    "odin/taskreconcile/local": ["reconcilestore.renewal_between_scan_and_apply_refuses_without_writing",
+                                 "reconcilestore.the_resolved_database_is_exact_owned_memory"],
     "odin/cmd/noko": ["main.task_reconcile_arguments_are_a_set"],
 }
 # Only the packages of this change and their hosts are vetted.

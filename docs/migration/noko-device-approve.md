@@ -153,6 +153,8 @@ render_devices :: proc(rows: []wdl.Device_Row, truncated: bool, output: Output, 
 
 Allowed imports: `authcli` adds `webdevice` and `webdevice/local`. `webhost` composes `webdevice/local` with `webauth/local` through the two callback records, so neither store package imports the other. `authcli` must not import `webhost` or `webauth`. `webdevice` stays pure.
 
+`devicelocal.approve_code` and `withdraw_code` find and change the device under one write lock and one clock reading. They consider the unexpired, unrevoked devices that show the code, waiting ones for approval and waiting or approved ones for withdrawal, and visit live rows only, so the listing limit hides no second match. Each returns the committed ID and a selection of none, one or several. `noko auth` still resolves a code through the listing until it adopts them.
+
 ### Decisions
 
 | `decide_exchange` input | next | revoked | error |
