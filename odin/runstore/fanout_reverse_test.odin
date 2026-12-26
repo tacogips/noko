@@ -2,7 +2,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:sys/posix"
 import "core:testing"
 
@@ -25,7 +25,7 @@ fanout_reverse_reader :: proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) 
 fanout_json :: `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"child","kind":"agent"},{"id":"join","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"child"},{"id":"end","nodeId":"join"}],"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["left","right"],"concurrency":2}}}]}`
 
 @(private)
-fanout_step :: proc(t: ^testing.T, owner: ^Owner, token: u64, stamp: ^Stamp, current: ^^rs.Workspace, scratch: ^^rs.Workspace, binding: Binding, plan: ^fr.Plan, h: rs.Header, cmd: rs.Command) -> bool {
+fanout_step :: proc(t: ^testing.T, owner: ^Owner, token: u64, stamp: ^Stamp, current: ^^rs.Workspace, scratch: ^^rs.Workspace, binding: Binding, plan: ^fc.Plan, h: rs.Header, cmd: rs.Command) -> bool {
 	d := rs.prepare(current^, plan, h.identity, current^.revision, {now_ms = 1}, cmd, scratch^)
 	if !testing.expect_value(t, d.status, rs.Status.Prepared) {return false}
 	saved, next := append(owner, token, stamp^, current^, binding, {now_ms = 1}, cmd, d.record, fanout_reverse_reader, nil, scratch^)
@@ -51,9 +51,9 @@ public_fanout_reverse_order_completion_joins :: proc(t: ^testing.T) {
 	defer posix.unlinkat(root, "0000000000000007/journal", {})
 	defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
 	defer posix.close(root)
-	plan, code := fr.plan_compile(transmute([]u8)string(fanout_json), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(fanout_json), context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 32, deadline_ms = 1000000}
 	binding := Binding{plan = plan, identity = h.identity}
 	a, b := new(rs.Workspace), new(rs.Workspace)
@@ -111,7 +111,7 @@ public_fanout_reverse_order_completion_joins :: proc(t: ^testing.T) {
 			cmd.key = current.active[0].key
 			if current.active[0].phase == .Reserved {cmd.op = .Dispatch} else {cmd.op, cmd.outcome = .Complete, .Success}
 		}
-		if cmd.op == .Complete && fr.plan_node_kind(plan, cmd.key.ticket.step) == .Agent {cmd.payload = transmute([]u8)fanout_payload(cmd.key)}
+		if cmd.op == .Complete && fc.plan_node_kind(plan, cmd.key.ticket.step) == .Agent {cmd.payload = transmute([]u8)fanout_payload(cmd.key)}
 		if !fanout_step(t, &owner, token, &stamp, &current, &scratch, binding, plan, h, cmd) {return}
 	}
 	if !testing.expect(t, current.terminal.cause == .Succeeded) {return}

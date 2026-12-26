@@ -195,6 +195,36 @@ Failure :: struct {
 	attempts:    int,
 	hops:        int,
 	retry_after: i64, // seconds; set with Rate_Limited
+	published:   bool, // download: the whole file has its name, but its folder was not synced
+}
+
+Save_Result :: enum u8 {
+	Failed, // nothing was published
+	Exists, // something else has the name; nothing was published
+	Unsynced, // published whole, but the folder could not be synced
+	Ok,
+}
+
+Save_Step :: enum u8 {
+	Write,
+	Close,
+	Publish,
+	Sync_Dir,
+	// The steps that create the part file, before Write.
+	Open_Folder, // the staging folder exists and is not open yet
+	Identify,    // the part file exists and is not identified yet
+	Chmod,       // the part file is identified
+}
+
+// For tests: called before each step, and false makes that step fail.
+Save_Probe :: struct {
+	at:   proc(data: rawptr, step: Save_Step) -> bool,
+	data: rawptr, // lifetime: the caller of save_exclusive or download
+}
+
+@(private)
+probe_passes :: proc(probe: Save_Probe, step: Save_Step) -> bool {
+	return probe.at == nil || probe.at(probe.data, step)
 }
 
 Response :: struct {
@@ -204,8 +234,26 @@ Response :: struct {
 	inner:  http.Response,
 }
 
+// A header field of a request or of a response.
+Field :: http.Field
+
+// The first field of the name, for a header of which a repeat changes nothing.
 header :: proc(r: ^Response, name: string) -> (string, bool) {
 	return http.head_get(&r.inner.head, name)
+}
+
+// The value of a header and how often it occurs, for a header of which a repeat
+// makes the answer ambiguous: value is the last one and means something only
+// with count 1. The name is matched without case and the value is trimmed.
+// lifetime: value borrows r.
+header_counted :: proc(r: ^Response, name: string) -> (value: string, count: int) {
+	for f in r.inner.head.fields {
+		if fold_equal(f.name, name) {
+			value = http.trim_ows(f.value)
+			count += 1
+		}
+	}
+	return
 }
 
 response_destroy :: proc(r: ^Response) {
@@ -221,12 +269,13 @@ perform :: proc(c: ^Client, r: Request) -> (Response, Failure) {
 // Streams a 200 body into a new file at path (mode 0600). The target must not
 // exist, unless replace is set and it is a regular file; it then stays whole
 // until the body is complete. Any other status is returned with code None and
-// leaves no file; any other 2xx is Protocol.
-download :: proc(c: ^Client, r: Request, path: string, replace := false) -> (bytes: u64, status: int, f: Failure) {
+// leaves no file; any other 2xx is Protocol. A File failure with published set
+// left the whole body at path. probe is for tests.
+download :: proc(c: ^Client, r: Request, path: string, replace := false, probe: Save_Probe = {}) -> (bytes: u64, status: int, f: Failure) {
 	if !c.ready {return 0, 0, {code = .Invalid_Request}}
 	if r.stream != nil {return 0, 0, {code = .Invalid_Request}}
 	part: Part
-	if !part_create(&part, path, replace) {return 0, 0, {code = .File}}
+	if !part_create(&part, path, replace, probe) {return 0, 0, {code = .File}}
 	defer part_abort(&part)
 	resp, failure := run(c, r, part.fd)
 	defer response_destroy(&resp)
@@ -237,8 +286,8 @@ download :: proc(c: ^Client, r: Request, path: string, replace := false) -> (byt
 		}
 		return 0, resp.status, failure
 	}
-	if !part_commit(&part) {
-		return 0, resp.status, {code = .File, delivery = .Answered, status = resp.status}
+	if saved := part_commit(&part, probe); saved != .Ok {
+		return 0, resp.status, {code = .File, delivery = .Answered, status = resp.status, published = saved == .Unsynced}
 	}
 	return resp.count, resp.status, {}
 }

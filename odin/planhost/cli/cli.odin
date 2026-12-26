@@ -322,30 +322,31 @@ validate_body :: proc(h: Host, tail: []string, a: mem.Allocator, windows: bool) 
 	case .Out_Of_Memory: return workflow_line(h, "out_of_memory", 1)
 	case .Limit:         return strict_line(h, ph.limit_diagnostic())
 	}
-	plan, diag := open_for(snap.bytes, ph.run_caps(check_agent, check_agent), a, windows)
+	plan, diag := open_for(snap.bytes, ph.run_caps(check_agent, check_agent, true), a, windows)
 	wipe_snapshot(snap, a)
 	if diag.code != .None { return strict_line(h, diag) }
 
 	s, sok := fp.summary(&plan)
 	// Built before release: the node IDs borrow the plan.
-	access: strings.Builder
-	strings.builder_init(&access, a)
-	defer strings.builder_destroy(&access)
+	access: Report
+	_, made := strings.builder_init(&access.text, a)
+	access.short = made != nil
+	defer strings.builder_destroy(&access.text)
 	if sok {
 		for i in 0 ..< s.nodes {
 			n, found := fp.node(&plan, fp.Node_Index(i))
 			if !found { sok = false; break }
 			if n.kind != .Agent { continue }
-			strings.write_string(&access, ",\"agentAccess\":[" if strings.builder_len(access) == 0 else ",")
-			strings.write_string(&access, "{\"node\":\"")
-			strings.write_string(&access, n.id)
-			strings.write_string(&access, "\",\"agentSandbox\":\"")
-			strings.write_string(&access, agentaccess.name(n.access.level))
-			strings.write_string(&access, "\",\"source\":\"")
-			strings.write_string(&access, agentaccess.source_name(n.access.source))
-			strings.write_string(&access, "\"}")
+			report_add(&access, ",\"agentAccess\":[" if strings.builder_len(access.text) == 0 else ",")
+			report_add(&access, "{\"node\":\"")
+			report_add(&access, n.id)
+			report_add(&access, "\",\"agentSandbox\":\"")
+			report_add(&access, agentaccess.name(n.access.level))
+			report_add(&access, "\",\"source\":\"")
+			report_add(&access, agentaccess.source_name(n.access.source))
+			report_add(&access, "\"}")
 		}
-		if strings.builder_len(access) != 0 { strings.write_string(&access, "]") }
+		if strings.builder_len(access.text) != 0 { report_add(&access, "]") }
 		// Present only when the plan runs a command.
 		commands := false
 		for i in 0 ..< s.nodes {
@@ -353,26 +354,27 @@ validate_body :: proc(h: Host, tail: []string, a: mem.Allocator, windows: bool) 
 			if !found { sok = false; break }
 			view, is_command := fp.command(&plan, fp.Node_Index(i))
 			if !is_command { continue }
-			strings.write_string(&access, ",\"commandSteps\":[" if !commands else ",")
+			report_add(&access, ",\"commandSteps\":[" if !commands else ",")
 			commands = true
-			strings.write_string(&access, "{\"node\":\"")
-			strings.write_string(&access, n.id)
-			strings.write_string(&access, "\",\"output\":\"")
+			report_add(&access, "{\"node\":\"")
+			report_add(&access, n.id)
+			report_add(&access, "\",\"output\":\"")
 			switch view.output {
-			case .Stdout: strings.write_string(&access, "stdout")
-			case .Status: strings.write_string(&access, "status")
-			case .Report: strings.write_string(&access, "report")
+			case .Stdout: report_add(&access, "stdout")
+			case .Status: report_add(&access, "status")
+			case .Report: report_add(&access, "report")
 			}
-			strings.write_string(&access, "\",\"accept\":\"")
-			strings.write_string(&access, "any" if view.accept_any else "success")
-			strings.write_string(&access, "\",\"repeatable\":")
-			strings.write_string(&access, "true}" if view.repeatable else "false}")
+			report_add(&access, "\",\"accept\":\"")
+			report_add(&access, "any" if view.accept_any else "success")
+			report_add(&access, "\",\"repeatable\":")
+			report_add(&access, "true}" if view.repeatable else "false}")
 		}
-		if commands { strings.write_string(&access, "]") }
+		if commands { report_add(&access, "]") }
 		sok = sok && write_step_kinds(&access, &plan, s.nodes)
 	}
 	fp.release(&plan)
 	if !sok { return workflow_line(h, "internal", 1) }
+	if access.short { return workflow_line(h, "out_of_memory", 1) }
 	buf: [512]u8
 	n := copy(buf[:], "{\"revision\":\"")
 	rev: [64]u8
@@ -394,7 +396,8 @@ validate_body :: proc(h: Host, tail: []string, a: mem.Allocator, windows: bool) 
 	}
 	n += copy(buf[n:], tmp[ti:])
 	// One line: the fixed head, then the agent levels of the compiled plan.
-	line := strings.concatenate({string(buf[:n]), strings.to_string(access), "}\n"}, a)
+	line, err := strings.concatenate({string(buf[:n]), strings.to_string(access.text), "}\n"}, a)
+	if err != nil { return workflow_line(h, "out_of_memory", 1) }
 	defer delete(line, a)
 	if !write_all(h, .Out, line) { return workflow_line(h, "write_failed", 1) }
 	return 0

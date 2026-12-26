@@ -236,6 +236,12 @@ session_read :: proc(root: string, id: u64) -> (projection: Receipt_Data, reason
  return session_read_observed(root, id, nil, nil)
 }
 
+// Confirmed stream walks of this thread, for tests.
+when ODIN_TEST {
+ @(private, thread_local)
+ session_stream_walks: int
+}
+
 // The one confirmed read. The optional observer is private and synchronous. It
 // sees each validated frame and its data counts only when this returns None.
 @(private)
@@ -273,16 +279,19 @@ session_read_observed :: proc(root: string, id: u64, observe: st.Observer, obser
  // the checked fold refuses. It reads without the fold, as before the join.
  if header.monitored {
   if contract == .V2 {return {}, .Bad_Result}
+  when ODIN_TEST {session_stream_walks += 1}
   selected, summary, status := st.committed(root_fd, id, session_read_final_check, &check, observe, observe_ctx)
   if status.reason != .None {return {}, status.reason}
   if !session_stream_matches(selected, summary, header, receipt, contract) {return {}, session_mismatch_reason(selected, summary, header, receipt, typed)}
   return receipt, .None
  }
- tracker := new(Read_Fold)
+ tracker, tracker_err := new(Read_Fold)
+ if tracker_err != nil {return {}, .IO}
  defer free(tracker)
  policy := sd.Policy{kind = binding_kind(&binding), fingerprint = fingerprint, limit = header.limit, deadline_ms = header.deadline_ms, stall_ms = header.stall_ms}
  if !sd.fold_init_contract(&tracker.fold, header, policy, contract == .V2, check.value.base_used) {return {}, .Bad_Result}
  tracker.next, tracker.ctx = observe, observe_ctx
+ when ODIN_TEST {session_stream_walks += 1}
  selected, summary, status := st.committed(root_fd, id, session_read_final_check, &check, read_fold_observe, tracker)
  if status.reason != .None {return {}, status.reason}
  if !session_stream_matches(selected, summary, header, receipt, contract) {return {}, session_mismatch_reason(selected, summary, header, receipt, typed)}

@@ -245,3 +245,283 @@ registry_summaries_carry_verified_digests_and_guard_source :: proc(t: ^testing.T
  _, err = registry_summaries(&f.owner, WRITER, false, context.temp_allocator)
  testing.expect_value(t, err, Error.Damaged_Snapshot)
 }
+
+@(private = "file")
+refuse_registry_rollback :: proc "c" (arg: rawptr, action: i32, first, second, database, trigger: cstring) -> i32 {
+ if action == 22 && first != nil && string(first) == "ROLLBACK" {
+  (^int)(arg)^ += 1
+  return 1
+ }
+ return 0
+}
+
+@(test)
+registry_summaries_rollback_returns_empty :: proc(t: ^testing.T) {
+ modes := [2]bool{false, true}
+ for with_source in modes {
+  f: Registry_Fixture
+  if !registry_fixture_open(t, &f) { return }
+  publish(t, &f, WRITER, {operation = .Register, id = "demo", bytes = document("one")}, .Publish)
+  good, ge := registry_summaries(&f.owner, WRITER, with_source, context.allocator)
+  testing.expect_value(t, ge, Error.None)
+  testing.expect(t, len(good) == 1 && good[0].head.id == "demo" && good[0].revision != (Digest{}))
+  if with_source && len(good) == 1 { testing.expect(t, string(good[0].bytes) == string(document("one"))) }
+  release_registry_summaries(good, context.allocator)
+  hits := 0
+  testing.expect_value(t, sqlite3_set_authorizer(f.owner.db, refuse_registry_rollback, &hits), i32(0))
+  failed, why := registry_summaries(&f.owner, WRITER, with_source, context.allocator)
+  testing.expect_value(t, hits, 1)
+  testing.expect_value(t, why, Error.Unknown)
+  testing.expect(t, f.owner.quarantined && failed == nil && len(failed) == 0)
+  release_registry_summaries(failed, context.allocator)
+  _ = sqlite3_set_authorizer(f.owner.db, nil, nil)
+  registry_fixture_close(&f)
+ }
+}
+
+// Counts releases whose size differs from the allocation, refuses once the
+// budget is spent and tracks everything still held.
+@(private = "file")
+Sized :: struct {
+ track: mem.Tracking_Allocator,
+ left, wrong: int,
+}
+
+@(private = "file")
+sized_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+ s := cast(^Sized)data
+ #partial switch mode {
+ case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+  if s.left == 0 { return nil, .Out_Of_Memory }
+  s.left -= 1
+ case .Free:
+  if old_memory != nil && old_size != 0 {
+   if entry, found := s.track.allocation_map[old_memory]; found && entry.size != old_size { s.wrong += 1 }
+  }
+ }
+ return mem.tracking_allocator_proc(&s.track, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(private = "file")
+Read_Kind :: enum { Heads, Detail_Plain, Detail_Source, Summaries_Plain, Summaries_Source }
+
+// Read through s, release a successful result and report whether it was empty on failure.
+@(private = "file")
+sized_read :: proc(t: ^testing.T, f: ^Registry_Fixture, kind: Read_Kind, s: ^Sized, rows: int) -> Error {
+ a := mem.Allocator{sized_proc, s}
+ switch kind {
+ case .Heads:
+  got, err := registry_heads(&f.owner, WRITER, a)
+  if err == .None { testing.expect_value(t, len(got), rows) } else { testing.expect(t, got == nil) }
+  release_registry_heads(got, a)
+  return err
+ case .Detail_Plain, .Detail_Source:
+  got, err := registry_detail(&f.owner, WRITER, "demo", kind == .Detail_Source, a)
+  if err == .None {
+   testing.expect_value(t, got.head.id, "demo")
+   testing.expect_value(t, got.bytes != nil, kind == .Detail_Source)
+  } else {
+   testing.expect(t, got.head.id == "" && got.bytes == nil)
+  }
+  release_registry_detail(&got, a)
+  return err
+ case .Summaries_Plain, .Summaries_Source:
+  got, err := registry_summaries(&f.owner, WRITER, kind == .Summaries_Source, a)
+  if err == .None {
+   testing.expect_value(t, len(got), rows)
+   for item in got { testing.expect_value(t, item.bytes != nil, kind == .Summaries_Source) }
+  } else {
+   testing.expect(t, got == nil)
+  }
+  release_registry_summaries(got, a)
+  return err
+ }
+ return .Invalid_Input
+}
+
+@(private = "file")
+sized_open :: proc(s: ^Sized, budget: int) {
+ mem.tracking_allocator_init(&s.track, context.allocator)
+ s.track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+ s.left, s.wrong = budget, 0
+}
+
+@(private = "file")
+sized_check :: proc(t: ^testing.T, s: ^Sized) {
+ testing.expect_value(t, len(s.track.allocation_map), 0)
+ testing.expect_value(t, len(s.track.bad_free_array), 0)
+ testing.expect_value(t, s.wrong, 0)
+ mem.tracking_allocator_destroy(&s.track)
+}
+
+@(private = "file")
+ROW_IDS := [3]string{"demo", "extra", "zulu"}
+
+@(private = "file")
+publish_rows :: proc(t: ^testing.T, f: ^Registry_Fixture, rows: int) {
+ for id in ROW_IDS[:rows] {
+  text, _ := strings.replace_all(string(document("one")), `"id":"demo"`, strings.concatenate({`"id":"`, id, `"`}, context.temp_allocator), context.temp_allocator)
+  publish(t, f, WRITER, {operation = .Register, id = id, bytes = transmute([]u8)text}, .Publish)
+ }
+}
+
+@(test)
+registry_reads_release_exactly_what_they_allocate :: proc(t: ^testing.T) {
+ for rows in ([3]int{0, 1, 3}) {
+  f: Registry_Fixture
+  if !registry_fixture_open(t, &f) { return }
+  defer registry_fixture_close(&f)
+  publish_rows(t, &f, rows)
+  for kind in Read_Kind {
+   if rows == 0 && (kind == .Detail_Plain || kind == .Detail_Source) { continue }
+   completed := false
+   for budget in 0 ..< 400 {
+    s: Sized
+    sized_open(&s, budget)
+    err := sized_read(t, &f, kind, &s, rows)
+    sized_check(t, &s)
+    testing.expect(t, !f.owner.quarantined)
+    if err == .None { completed = true; break }
+    testing.expect(t, err != .Unknown)
+   }
+   testing.expectf(t, completed, "%v with %d rows never completed", kind, rows)
+  }
+ }
+}
+
+@(test)
+registry_reads_return_nothing_when_rollback_fails :: proc(t: ^testing.T) {
+ for kind in Read_Kind {
+  // A complete read, then one refused part of the way.
+  for budget in ([2]int{400, 2}) {
+   f: Registry_Fixture
+   if !registry_fixture_open(t, &f) { return }
+   defer registry_fixture_close(&f)
+   publish_rows(t, &f, 3)
+   hits := 0
+   testing.expect_value(t, sqlite3_set_authorizer(f.owner.db, refuse_registry_rollback, &hits), i32(0))
+   s: Sized
+   sized_open(&s, budget)
+   err := sized_read(t, &f, kind, &s, 3)
+   sized_check(t, &s)
+   testing.expect_value(t, hits, 1)
+   testing.expect_value(t, err, Error.Unknown)
+   testing.expect(t, f.owner.quarantined)
+   _ = sqlite3_set_authorizer(f.owner.db, nil, nil)
+  }
+ }
+}
+
+@(test)
+registry_publication_reports_a_failed_rollback :: proc(t: ^testing.T) {
+ register := Registry_Request{operation = .Register, id = "demo", bytes = document("one")}
+ {
+  f: Registry_Fixture
+  if !registry_fixture_open(t, &f) { return }
+  defer registry_fixture_close(&f)
+  publish(t, &f, WRITER, register, .Publish)
+  publish(t, &f, WRITER, register, .Duplicate)
+  testing.expect_value(t, high_water(t, &f), i64(1))
+  hits := 0
+  testing.expect_value(t, sqlite3_set_authorizer(f.owner.db, refuse_registry_rollback, &hits), i32(0))
+  // A commit owes no rollback.
+  update := Registry_Request{operation = .Update, id = "demo", expected = {authority = f.owner.root.authority, id = "demo", sequence = 1}, bytes = document("two")}
+  publish(t, &f, WRITER, update, .Publish)
+  testing.expect_value(t, hits, 0)
+  testing.expect(t, !f.owner.quarantined)
+  sequence, outcome, err := registry_publish(&f.owner, WRITER, register, context.temp_allocator)
+  testing.expect_value(t, hits, 1)
+  testing.expect_value(t, err, Error.Unknown)
+  testing.expect_value(t, outcome, Registry_Outcome.Publish)
+  testing.expect_value(t, sequence, i64(0))
+  testing.expect(t, f.owner.quarantined)
+  _ = sqlite3_set_authorizer(f.owner.db, nil, nil)
+ }
+ {
+  f: Registry_Fixture
+  if !registry_fixture_open(t, &f) { return }
+  defer registry_fixture_close(&f)
+  publish(t, &f, WRITER, register, .Publish)
+  update := Registry_Request{operation = .Update, id = "demo", expected = {authority = f.owner.root.authority, id = "demo", sequence = 1}, bytes = document("two")}
+  backing: [1]u8
+  empty: mem.Arena
+  mem.arena_init(&empty, backing[:0])
+  hits := 0
+  testing.expect_value(t, sqlite3_set_authorizer(f.owner.db, refuse_registry_rollback, &hits), i32(0))
+  sequence, _, err := registry_publish(&f.owner, WRITER, update, mem.arena_allocator(&empty))
+  testing.expect_value(t, hits, 1)
+  testing.expect_value(t, err, Error.Unknown)
+  testing.expect_value(t, sequence, i64(0))
+  testing.expect(t, f.owner.quarantined)
+  _ = sqlite3_set_authorizer(f.owner.db, nil, nil)
+ }
+}
+
+// Releases for real and then reports an error for the releases in failing.
+@(private = "file")
+Release_Fault :: struct {
+ failing: bit_set[0 ..< 3],
+ seen: [3]i32,
+ calls: int,
+}
+
+@(private = "file")
+faulty_release :: proc(fd: i32, data: rawptr) -> bool {
+ f := cast(^Release_Fault)data
+ index := f.calls
+ f.calls += 1
+ released := posix.close(posix.FD(fd)) == .OK
+ if index >= len(f.seen) { return released }
+ f.seen[index] = fd
+ return released && index not_in f.failing
+}
+
+@(test)
+close_consumes_the_owner_whatever_the_releases_report :: proc(t: ^testing.T) {
+ for mask in 0 ..< 8 {
+  f: Registry_Fixture
+  if !registry_fixture_open(t, &f) { return }
+  defer registry_fixture_close(&f)
+  fault: Release_Fault
+  for i in 0 ..< 3 { if mask & (1 << uint(i)) != 0 { fault.failing += {i} } }
+  held := [3]i32{f.owner.candidate_fd, f.owner.writer_fd, f.owner.config_lock_fd}
+  state, err := close_with(&f.owner, faulty_release, &fault)
+  testing.expect_value(t, state, Close_State.Closed if mask == 0 else Close_State.Cleanup_Failed)
+  testing.expect_value(t, err, Error.None if mask == 0 else Error.Write_Failed)
+  testing.expect_value(t, fault.calls, 3)
+  testing.expect_value(t, fault.seen, held)
+  testing.expect(t, f.owner.db == nil && f.owner.writer_fd == -1 && f.owner.candidate_fd == -1)
+  // Every fence is gone, so a new owner is admitted.
+  reopened: Error
+  f.owner, reopened = open(f.root, .Existing, context.allocator)
+  testing.expect_value(t, reopened, Error.None)
+ }
+}
+
+@(test)
+close_retains_every_fence_while_sqlite_is_busy :: proc(t: ^testing.T) {
+ f: Registry_Fixture
+ if !registry_fixture_open(t, &f) { return }
+ defer registry_fixture_close(&f)
+ stmt, pe := sql_prepare(f.owner.db, "SELECT 1")
+ testing.expect_value(t, pe, Error.None)
+ before := f.owner
+ fault: Release_Fault
+ state, err := close_with(&f.owner, faulty_release, &fault)
+ testing.expect_value(t, state, Close_State.Retained)
+ testing.expect_value(t, err, Error.Busy)
+ testing.expect_value(t, close(&f.owner), Error.Busy)
+ testing.expect_value(t, fault.calls, 0)
+ testing.expect(t, f.owner.db == before.db && f.owner.writer_fd == before.writer_fd && f.owner.candidate_fd == before.candidate_fd && f.owner.config_lock_fd == before.config_lock_fd)
+ second, se := open(f.root, .Existing, context.temp_allocator)
+ testing.expect(t, se == .Busy || se == .In_Use)
+ if se == .None { _ = close(&second) }
+ testing.expect_value(t, sql_finish(stmt), Error.None)
+ state, err = close_with(&f.owner, faulty_release, &fault)
+ testing.expect_value(t, state, Close_State.Closed)
+ testing.expect_value(t, err, Error.None)
+ testing.expect_value(t, fault.calls, 3)
+ reopened: Error
+ f.owner, reopened = open(f.root, .Existing, context.allocator)
+ testing.expect_value(t, reopened, Error.None)
+}

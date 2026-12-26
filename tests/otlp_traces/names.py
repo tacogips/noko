@@ -19,6 +19,7 @@ TABLE = {
         "only_the_chosen_authority_is_reachable",
         "a_private_address_needs_the_users_choice",
         "losses_are_counted_and_named",
+        "the_budget_covers_setup_and_encoding",
     ],
     "runhost": [
         "a_trace_is_opened_by_run_resume_and_continue_only",

@@ -119,4 +119,48 @@ job_clock_is_the_pool_clock :: proc(t: ^testing.T) {
 	testing.expect(t, clock.ok && clock.seen == 1234)
 	_, known := job_now_ms(nil)
 	testing.expect(t, !known)
+
+	// A checked clock decides validity: a lost read is not time zero, and a
+	// real zero is a time. now_fn stays the run's clock.
+	for valid in ([2]bool{false, true}) {
+		reading := Clock{ok = valid}
+		lost := new(Effect_Pool, a)
+		defer free(lost, a)
+		defer effect_pool_destroy(lost)
+		if !testing.expect(t, effect_pool_create(lost, a, 9, 1000, 60000, fixed_now, &reading, checked_now)) {return}
+		clock = {seen = 7, ok = !valid}
+		job, started = effect_pool_begin_command(lost, {kind = .Sleep}, {ctx = &clock, run = clock_work})
+		if !testing.expect(t, started) {return}
+		effect_pool_join(lost, job)
+		testing.expectf(t, clock.ok == valid && clock.seen == 0, "valid %v: %v %d", valid, clock.ok, clock.seen)
+	}
+}
+
+@(private = "file")
+checked_now :: proc(ctx: rawptr) -> (u64, bool) {
+	return 0, (^Clock)(ctx).ok
+}
+
+@(test)
+records_steps_repeat_only_when_marked :: proc(t: ^testing.T) {
+	traits := kind_traits(.Records)
+	testing.expect(t, traits.input && traits.recorded && traits.evidence && traits.versioned)
+	testing.expect(t, traits.repeat == .Declared && traits.limit == 65536)
+	plan := new(Plan)
+	defer free(plan)
+	plan.nodes[0] = {kind = .Records}
+	plan.nodes[1] = {kind = .Records, repeatable = true}
+	plan.steps[1].node = 1
+	testing.expect(t, !plan_repeatable(plan, 0))
+	testing.expect(t, plan_repeatable(plan, 1))
+}
+
+@(test)
+git_traits_and_limit :: proc(t: ^testing.T) {
+	step := kind_traits(.Git)
+	testing.expect(t, step.input && step.recorded && step.evidence && step.versioned)
+	// Declared: it has outside effects and repeats only because it reconciles.
+	testing.expect(t, step.repeat == .Declared && step.limit == 65536)
+	testing.expect_value(t, result_limit(.Git, 0), 65536)
+	testing.expect_value(t, result_limit(.Git, 1), 4096)
 }

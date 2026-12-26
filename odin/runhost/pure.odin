@@ -6,6 +6,7 @@ package runhost
 // a matching reply is honoured only through the sampled settlement path.
 
 import fr "../flowrun"
+import sg "../stepgrant"
 import rs "../runstate"
 import st "../runstore"
 import "core:crypto/sha2"
@@ -75,31 +76,10 @@ matches_reply :: proc(slot: Slot, active: []rs.Active, env: Envelope) -> bool {
 	return false
 }
 
-// Grant fingerprint: presence byte, then executable, working directory,
-// home and model in order, each a u32 little-endian length plus exact bytes.
-// An absent group hashes only the zero byte. Grant strings are never stored.
+// The value of a single agent grant, as the model, profile and progress
+// manifests store it. Every grant of a run is sealed by odin/stepgrant.
 grant_fingerprint :: proc(has_grant: bool, grant: fr.Grant) -> [32]u8 {
-	ctx: sha2.Context_256
-	out: [32]u8
-	sha2.init_256(&ctx)
-	if !has_grant {
-		zero := [1]u8{0}
-		sha2.update(&ctx, zero[:])
-		sha2.final(&ctx, out[:])
-		return out
-	}
-	sha2.update(&ctx, transmute([]u8)string("\x01"))
-	fields := [4]string{grant.executable, grant.working_dir, grant.home, grant.model}
-	for f in fields {
-		lenb: [4]u8
-		put_le(lenb[:], u64(u32(len(f))))
-		sha2.update(&ctx, lenb[:])
-		if len(f) > 0 {
-			sha2.update(&ctx, transmute([]u8)f)
-		}
-	}
-	sha2.final(&ctx, out[:])
-	return out
+	return sg.agent_seal(has_grant, {grant.executable, grant.working_dir, grant.home, grant.model})
 }
 
 // Policy preimage, exactly 129 bytes (53-byte ASCII tag plus 76 bytes of

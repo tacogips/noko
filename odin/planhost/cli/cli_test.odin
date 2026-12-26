@@ -1,6 +1,7 @@
 #+test
 package cli
 
+import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:testing"
@@ -24,6 +25,7 @@ Fake :: struct {
 	now_calls: int,
 	arm_fails:  bool,
 	write_fails: bool,
+	out_calls:   int,
 	out:       strings.Builder,
 	err:       strings.Builder,
 }
@@ -56,6 +58,7 @@ fake_snap :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot {
 @(private)
 fake_write :: proc(ctx: rawptr, stream: fr.Stream, data: string) -> bool {
 	f := (^Fake)(ctx)
+	if stream == .Out { f.out_calls += 1 }
 	if f.write_fails { return false }
 	switch stream {
 	case .Out: strings.write_string(&f.out, data)
@@ -235,4 +238,101 @@ test_execute_admitted_borrows_selected_plan :: proc(t: ^testing.T) {
 	testing.expect_value(t, strings.to_string(f.out), "[\"left\",\"right\"]\n")
 	_, ok := fp.summary(&plan)
 	testing.expect(t, ok)
+}
+
+// Refuses request number fail_at among those the validate report makes: the
+// ones whose call site is cli.odin or kind_views.odin. Zero refuses none.
+@(private="file")
+Report_Heap :: struct {
+	asked, fail_at: int,
+	text_grew:      bool, // the report builder asked for storage
+	line_size:      int,  // the size of the finished line, when known
+	line_asked:     bool, // the concatenation asked for exactly that
+	backing:        mem.Allocator,
+}
+
+@(private="file")
+report_heap :: proc(
+	data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, loc := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	h := (^Report_Heap)(data)
+	body := strings.has_suffix(loc.file_path, "/cli.odin")
+	views := strings.has_suffix(loc.file_path, "/kind_views.odin")
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if (body || views) && size > old_size {
+			h.asked += 1
+			if views { h.text_grew = true }
+			if body && mode == .Alloc_Non_Zeroed && size == h.line_size { h.line_asked = true }
+			if h.asked == h.fail_at { return nil, .Out_Of_Memory }
+		}
+	}
+	return h.backing.procedure(h.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// The head of the validate line, from a compile of its own and not from the
+// renderer under test.
+@(private="file")
+expected_line :: proc(t: ^testing.T, source, member: string) -> (string, bool) {
+	plan, diag := ph.open(transmute([]u8)source, nil, ph.run_caps(true, true, true), context.allocator)
+	if !testing.expect_value(t, diag.code, fp.Code.None) { return "", false }
+	defer fp.release(&plan)
+	s, ok := fp.summary(&plan)
+	if !testing.expect(t, ok) { return "", false }
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, "{\"revision\":\"")
+	for x in s.revision { fmt.sbprintf(&b, "%02x", x) }
+	strings.write_string(&b, "\",\"instance\":\"")
+	for x in s.instance { fmt.sbprintf(&b, "%02x", x) }
+	fmt.sbprintf(&b, "\",\"maxIssues\":%d", s.max_issues)
+	strings.write_string(&b, member)
+	strings.write_string(&b, "}\n")
+	return strings.to_string(b), true
+}
+
+@(test)
+test_validate_report_without_memory_prints_nothing :: proc(t: ^testing.T) {
+	COMMAND :: `{"format":"noko-plan-2","id":"t","entryStepId":"s","nodes":[{"id":"s","kind":"literal","text":"hi"},{"id":"c","kind":"command","command":{"argv":["/bin/true"],"output":"status"}}],"steps":[{"id":"s","nodeId":"s"},{"id":"c","nodeId":"c"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"c"}}]}`
+	SLEEP :: `{"format":"noko-plan-2","id":"t","entryStepId":"s","nodes":[{"id":"s","kind":"literal","text":"hi"},{"id":"c","kind":"sleep","sleep":{"durationMs":5}}],"steps":[{"id":"s","nodeId":"s"},{"id":"c","nodeId":"c"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"c"}}]}`
+	cases := [?]struct{ source, member: string }{
+		{AGENT, `,"agentAccess":[{"node":"a","agentSandbox":"danger-full-access","source":"default"}]`},
+		{COMMAND, `,"commandSteps":[{"node":"c","output":"status","accept":"success","repeatable":false}]`},
+		{SLEEP, `,"stepKinds":[{"node":"c","kind":"sleep"}]`},
+	}
+	run :: proc(f: ^Fake, rh: ^Report_Heap) -> int {
+		strings.builder_init(&f.out, context.temp_allocator)
+		strings.builder_init(&f.err, context.temp_allocator)
+		h := Host{ctx = f, snapshot_plain = fake_snap, snapshot_strict = fake_snap, write = fake_write,
+			arm = fake_arm, disarm = fake_disarm, driver = fake_driver}
+		return execute_validate(h, {"--check-agent", "--file", "f"}, mem.Allocator{report_heap, rh})
+	}
+	for c in cases {
+		want, ok := expected_line(t, c.source, c.member)
+		if !ok { return }
+
+		healthy := Report_Heap{line_size = len(want), backing = context.allocator}
+		f := Fake{data = transmute([]u8)c.source}
+		testing.expect_value(t, run(&f, &healthy), 0)
+		testing.expect_value(t, f.out_calls, 1)
+		testing.expect_value(t, strings.to_string(f.out), want)
+		if !testing.expectf(t, healthy.text_grew && healthy.line_asked && healthy.asked >= 2 && healthy.asked <= 64,
+			"report requests: %d, builder %v, line %v", healthy.asked, healthy.text_grew, healthy.line_asked) {
+			return
+		}
+
+		for fail_at in 1 ..= healthy.asked {
+			rh := Report_Heap{fail_at = fail_at, backing = context.allocator}
+			faulted := Fake{data = transmute([]u8)c.source}
+			code := run(&faulted, &rh)
+			testing.expectf(t, rh.asked >= fail_at, "request %d was not reached", fail_at)
+			testing.expect_value(t, code, 1)
+			testing.expect_value(t, faulted.out_calls, 0)
+			testing.expect_value(t, strings.to_string(faulted.err), "noko: workflow: out_of_memory\n")
+		}
+
+		refusing := Fake{data = transmute([]u8)c.source, write_fails = true}
+		testing.expect_value(t, validate_fake(&refusing, {"--check-agent", "--file", "f"}), 1)
+		testing.expect_value(t, refusing.out_calls, 1)
+	}
 }

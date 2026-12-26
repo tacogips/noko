@@ -132,6 +132,11 @@ requests_are_strict :: proc(t: ^testing.T) {
 		`{"sourceId":"a"}`,
 		`[]`,
 		``,
+		// A name the compiler can never save, written plainly or escaped.
+		`{"sourceId":"_report","description":"d"}`,
+		`{"sourceId":"-report","description":"d"}`,
+		`{"sourceId":"\u005freport","description":"d"}`,
+		`{"sourceId":"\u002dreport","description":"d"}`,
 	}
 	for body in refused {
 		r, status := decode_start(body)
@@ -144,6 +149,15 @@ requests_are_strict :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.values[.Description], "A")
 	testing.expect(t, r.present == {.Source_Id, .Description})
 	we.draft_request_release(&r, context.allocator)
+
+	for body in ([]string{`{"sourceId":"r_1","description":"d"}`, `{"sourceId":"r-1","description":"d"}`, `{"sourceId":"9","description":"d"}`}) {
+		kept, accepted := decode_start(body)
+		testing.expectf(t, accepted == .Ok, "%q gave %v", body, accepted)
+		we.draft_request_release(&kept, context.allocator)
+	}
+	prompt, built := we.draft_prompt("report", "d", context.allocator)
+	defer delete(prompt)
+	testing.expect(t, built && strings.contains(prompt, `"_" or "-", and begin with a letter or a digit.`))
 }
 
 @(private = "file")

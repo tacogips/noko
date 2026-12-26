@@ -102,18 +102,20 @@ Launch_Report :: struct {
 // Live-ness supplied by the host: false after a stop, expiry or lost authority.
 Launch_Live_Proc :: #type proc(ctx: rawptr) -> bool
 
+// One invocation, and the Platform.ctx of its callbacks. lifetime: the frame of
+// launch_execute or standalone_execute, which outlives its execute() call:
+// workers are drained and joined before that returns. Nothing is process wide,
+// so one invocation never sees or clears another's. A child session gets its own
+// platform and context (child_platform).
 @(private)
 Launch_Run :: struct {
-	intent:   ^Launch_Intent,
-	gate:     ^lg.Gate,
-	live:     Launch_Live_Proc,
-	live_ctx: rawptr,
-	a:        mem.Allocator,
+	intent:     ^Launch_Intent,
+	gate:       ^lg.Gate,
+	live:       Launch_Live_Proc,
+	live_ctx:   rawptr,
+	a:          mem.Allocator,
+	standalone: ^Standalone_Run, // set by standalone_execute only, same frame
 }
-
-// One launch per process. Set only for the duration of launch_execute.
-@(private)
-launch_active: ^Launch_Run
 
 @(private)
 launch_file_meta :: proc(path: string) -> (device, inode, links, size: u64, uid: u32, mode: u32, ok: bool) {
@@ -260,7 +262,7 @@ launch_grant_unchanged :: proc(l: ^Launch_Run) -> bool {
 // bytes it admits are the bytes the intent pinned.
 @(private)
 launch_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot {
-	l := launch_active
+	l := (^Launch_Run)(ctx)
 	if l == nil || path != l.intent.req.file { return {status = .Io} }
 	snap := fr.native_snapshot(path, a)
 	if snap.status != .Ok { return snap }
@@ -273,7 +275,7 @@ launch_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snaps
 
 @(private)
 launch_before_create :: proc(ctx: rawptr, device, inode: u64) -> bool {
-	l := launch_active
+	l := (^Launch_Run)(ctx)
 	if l == nil { return false }
 	live := l.live == nil || l.live(l.live_ctx)
 	facts := lg.Facts {
@@ -290,7 +292,7 @@ launch_before_create :: proc(ctx: rawptr, device, inode: u64) -> bool {
 // stopped, expired or lost authority. The run then drains and joins as usual.
 @(private)
 launch_signalled :: proc(ctx: rawptr) -> bool {
-	l := launch_active
+	l := (^Launch_Run)(ctx)
 	if l == nil { return true }
 	if l.live != nil && !l.live(l.live_ctx) { return true }
 	return fr.native_signalled()
@@ -298,9 +300,20 @@ launch_signalled :: proc(ctx: rawptr) -> bool {
 
 @(private)
 launch_after_create :: proc(ctx: rawptr) {
-	l := launch_active
+	l := (^Launch_Run)(ctx)
 	if l == nil || !lg.lg_create(l.gate) { return }
 	if l.intent.identified { launch_identity_persist(l) }
+}
+
+@(private)
+launch_platform :: proc(run: ^Launch_Run) -> Platform {
+	platform := native_platform()
+	platform.ctx = run
+	platform.snapshot = launch_snapshot
+	platform.signalled = launch_signalled
+	platform.before_create = launch_before_create
+	platform.after_create = launch_after_create
+	return platform
 }
 
 // Run the prepared intent through the production durable path. The gate must be
@@ -310,15 +323,8 @@ launch_execute :: proc(
 	intent: ^Launch_Intent, gate: ^lg.Gate, live: Launch_Live_Proc, live_ctx: rawptr, a: mem.Allocator,
 ) -> (report: Launch_Report) {
 	run := Launch_Run{intent = intent, gate = gate, live = live, live_ctx = live_ctx, a = a}
-	launch_active = &run
-	defer launch_active = nil
-	platform := native_platform()
-	platform.snapshot = launch_snapshot
-	platform.signalled = launch_signalled
-	platform.before_create = launch_before_create
-	platform.after_create = launch_after_create
 	out: Report
-	report.exit_code = execute(intent.req, platform, a, &out)
+	report.exit_code = execute(intent.req, launch_platform(&run), a, &out)
 	report.committed = gate.ever_committed
 	report.started = gate.starts == 1
 	if out.kind != .View_Report || !report.started {

@@ -63,14 +63,15 @@ call_close :: proc(c: ^Call) {
 	c.open = false
 }
 
-// Everything borrowed for the duration of one exchange.
+// Everything borrowed for the duration of one exchange. lease holds the raw key
+// and is destroyed by call_send once the request is signed, before a connection.
 @(private)
 Exchange :: struct {
 	verb:        Verb,
 	method:      http.Method,
 	url, host:   string,
 	account:     Account,
-	private_key: string,
+	lease:       ^auth.Lease, // lifetime: the caller's, which outlives call_send
 	extra:       []http.Field,
 	body:        []u8,
 }
@@ -80,9 +81,10 @@ call_send :: proc(call: ^Call, env: ^Env, x: ^Exchange) -> (Answer, Status) {
 	signed: Signed
 	defer signed_destroy(&signed)
 	now := env.now(env.ctx)
-	if st := signed_make(&signed, x.method, x.url, x.account.key_id, x.private_key, x.account.region, x.extra, x.body, now); st != .Ok {
-		return {}, st
-	}
+	signed_st := signed_make(&signed, x.method, x.url, x.account.key_id, secret.expose(x.lease.access), x.account.region, x.extra, x.body, now)
+	// Nothing after the signature needs the key.
+	auth.lease_destroy(x.lease)
+	if signed_st != .Ok {return {}, signed_st}
 	call.hosts[0] = x.host
 	if code := env.connect(env.ctx, &call.client, call.hosts[:]); code != .None {
 		return {code = code, delivery = .Not_Sent}, .Ok
@@ -163,6 +165,20 @@ list_lines :: proc(t: ^Text, page: ^s3xml.List_Objects_V2_Result, next_cursor: s
 	text_put(t, "}")
 }
 
+// The next request of a listing, built by the rules that will send it: .Ok when
+// its target is within MAX_TARGET.
+@(private)
+continuation_fits :: proc(binding: Binding, token: string, allocator := context.allocator) -> Status {
+	query, query_st := list_query(binding.list_prefix, binding.delimiter, token, binding.limit, allocator)
+	if query_st != .Ok {return query_st}
+	defer delete(query, allocator)
+	_, host, ok := endpoint_parse(binding.endpoint)
+	if !ok {return .Store_Failed}
+	url, url_st := url_build({endpoint = binding.endpoint, bucket = binding.bucket}, host, "", query, allocator)
+	delete(url, allocator)
+	return url_st
+}
+
 // What is written after an answer that classify calls Ok.
 @(private)
 succeed :: proc(env: ^Env, r: ^Request, call: ^Call, binding: Binding, sent_token: string, sent_bytes: int) -> Status {
@@ -207,6 +223,8 @@ succeed :: proc(env: ^Env, r: ^Request, call: ^Call, binding: Binding, sent_toke
 		defer delete(next)
 		if page.is_truncated {
 			token, _ := page.next_continuation_token.?
+			// A cursor is published only if the request that it asks for can be sent.
+			if st = continuation_fits(binding, token); st != .Ok {return st}
 			next, st = cursor_seal(binding, token)
 			if st != .Ok {return st}
 		}
@@ -222,11 +240,13 @@ succeed :: proc(env: ^Env, r: ^Request, call: ^Call, binding: Binding, sent_toke
 }
 
 // Reads the body of put. A command the account refuses never reads its input.
+// approved is the record the input was admitted against; the caller destroys it
+// after every outcome and compares it with the record that signs.
 @(private)
-put_body :: proc(env: ^Env, r: ^Request, body: ^[dynamic]u8) -> Status {
+put_body :: proc(env: ^Env, r: ^Request, body: ^[dynamic]u8, approved: ^auth.Summary) -> Status {
 	summary, st := auth.inspect(env.store, SERVICE, r.name)
 	if st != .Ok {return status_of(st)}
-	defer auth.summary_destroy(&summary)
+	approved^ = summary
 	if summary.state != .Active {return .No_Account}
 	a, ok := account_decode(summary.subject, summary.scopes)
 	if !ok {return .Store_Failed}
@@ -245,20 +265,32 @@ put_body :: proc(env: ^Env, r: ^Request, body: ^[dynamic]u8) -> Status {
 	return len(body) > a.max_bytes ? .Too_Large : .Ok
 }
 
+// Whether both reads saw one active record. A record that was replaced, or
+// deleted and made again, differs in its generation, destination or rights.
+@(private)
+same_record :: proc(approved, opened: auth.Summary) -> bool {
+	return opened.state == .Active && approved.generation == opened.generation &&
+		approved.subject == opened.subject && approved.scopes == opened.scopes
+}
+
 // check, put, get, head, list and delete.
 @(private)
 object :: proc(env: ^Env, r: ^Request) -> Status {
 	if env.store == nil || !env.store.open {return .No_Account}
 	body: [dynamic]u8
 	defer delete(body)
+	approved: auth.Summary // of put only
+	defer auth.summary_destroy(&approved)
 	if r.verb == .Put {
-		if st := put_body(env, r, &body); st != .Ok {return st}
+		if st := put_body(env, r, &body, &approved); st != .Ok {return st}
 	}
 	if env.armed != nil {env.armed(env.ctx)}
 
 	opened: Opened
 	defer opened_destroy(&opened)
 	if st := account_open(env, r.name, &opened); st != .Ok {return st}
+	// The bytes were read for one destination; they are signed for no other.
+	if r.verb == .Put && !same_record(approved, opened.summary) {return .Store_Busy}
 	a := opened.account
 	list_prefix := r.prefix.? or_else a.prefix
 	if st := admit(a, r, list_prefix); st != .Ok {return st}
@@ -331,7 +363,7 @@ object :: proc(env: ^Env, r: ^Request) -> Status {
 		url         = url,
 		host        = host,
 		account     = a,
-		private_key = secret.expose(opened.lease.access),
+		lease       = &opened.lease,
 		extra       = extra[:count],
 		body        = body[:],
 	}
@@ -343,10 +375,36 @@ object :: proc(env: ^Env, r: ^Request) -> Status {
 	return succeed(env, r, &call, binding, token, len(body))
 }
 
-// Saves the account. The key file is read from the input and not kept.
+// Tests only: replaces what the store reported for a change it already made or
+// refused, so that an uncertain or damaged answer can be checked.
+when ODIN_TEST {
+	// lifetime: the test's, which clears it before its frame ends.
+	@(private, thread_local)
+	store_answer: proc(st: auth.Status) -> auth.Status
+}
+
 @(private)
-login :: proc(env: ^Env, r: ^Request) -> Status {
-	if env.store == nil || !env.store.open {return .Store_Failed}
+answered :: proc(st: auth.Status) -> auth.Status {
+	when ODIN_TEST {
+		if store_answer != nil {return store_answer(st)}
+	}
+	return st
+}
+
+// The success line of a change of one account, built before the change so that
+// reporting it needs no allocation after it.
+@(private)
+account_line :: proc(t: ^Text, name: string) -> bool {
+	text_put(t, `{"status":"ok","account":`)
+	text_json(t, name)
+	text_put(t, "}\n")
+	return !t.bad
+}
+
+// Reads the key file and stores the account. The input and the parsed key are
+// wiped when this returns, before anything is written.
+@(private)
+login_store :: proc(env: ^Env, r: ^Request, t: ^Text) -> Status {
 	// The callback reserves limit + 1 bytes once, so no copy of the secret is
 	// left in freed memory.
 	input: [dynamic]u8
@@ -377,19 +435,24 @@ login :: proc(env: ^Env, r: ^Request) -> Status {
 	if encoded != .Ok {return encoded}
 	defer delete(subject)
 	defer delete(scopes)
+	if !account_line(t, r.name) {return .Memory}
 	// Without --replace the record must not exist yet.
 	expect: Maybe(u64)
 	if !r.replace {expect = 0}
 	_, put_st := auth.put(env.store, SERVICE, r.name, {subject = subject, scopes = scopes, access = private_key}, expect)
-	if put_st == .Conflict {return .Account_Exists}
-	if put_st != .Ok {return status_of(put_st)}
+	stored := answered(put_st)
+	if stored == .Conflict {return .Account_Exists}
+	return stored == .Ok ? .Ok : status_of(stored)
+}
 
+// Saves the account. The key file is read from the input and not kept.
+@(private)
+login :: proc(env: ^Env, r: ^Request) -> Status {
+	if env.store == nil || !env.store.open {return .Store_Failed}
 	t: Text
 	defer delete(t.buf)
-	text_put(&t, `{"status":"ok","account":`)
-	text_json(&t, r.name)
-	text_put(&t, "}")
-	return emit(env, r.verb, &t)
+	if st := login_store(env, r, &t); st != .Ok {return st}
+	return env.write(env.ctx, .Out, t.buf[:]) ? .Ok : .Saved_Unreported
 }
 
 // One unreadable record does not hide the others.
@@ -444,13 +507,11 @@ accounts :: proc(env: ^Env) -> Status {
 @(private)
 logout :: proc(env: ^Env, r: ^Request) -> Status {
 	if env.store == nil || !env.store.open {return .No_Account}
-	if st := auth.delete_account(env.store, SERVICE, r.name); st != .Ok {return status_of(st)}
 	t: Text
 	defer delete(t.buf)
-	text_put(&t, `{"status":"ok","account":`)
-	text_json(&t, r.name)
-	text_put(&t, "}")
-	return emit(env, r.verb, &t)
+	if !account_line(&t, r.name) {return .Memory}
+	if st := answered(auth.delete_account(env.store, SERVICE, r.name)); st != .Ok {return status_of(st)}
+	return env.write(env.ctx, .Out, t.buf[:]) ? .Ok : .Saved_Unreported
 }
 
 // Writes the result or one error line and returns the exit code.

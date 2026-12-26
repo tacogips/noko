@@ -1,6 +1,8 @@
 #+test
 package connector_gmailwrite
 
+import "core:encoding/json"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import gmail "../gmail"
@@ -51,6 +53,47 @@ routes_take_their_own_flags :: proc(t: ^testing.T) {
 	testing.expect_value(t, full.account, "google-personal")
 	plain, _ := parsed("drafts list")
 	testing.expect_value(t, plain.first, 25)
+	// The request of drafts list, also for a page token as it was printed.
+	mask := "&fields=drafts%28id%2Cmessage%28id%2CthreadId%29%29%2CnextPageToken%2CresultSizeEstimate"
+	target, tst := drafts_target(plain, context.temp_allocator)
+	testing.expect_value(t, tst, gmail.Status.Ok)
+	testing.expect_value(t, target, strings.concatenate({"/gmail/v1/users/me/drafts?maxResults=25", mask}, context.temp_allocator))
+	paged, pst := parse({"drafts", "list", "--account", "acct1", "--first", "3", "--after", "a b%c", "--q", "x&y"}, "google-personal")
+	testing.expect_value(t, pst, gmail.Status.Ok)
+	target, tst = drafts_target(paged, context.temp_allocator)
+	testing.expect_value(t, tst, gmail.Status.Ok)
+	testing.expect_value(t, target, strings.concatenate({"/gmail/v1/users/me/drafts?maxResults=3&pageToken=a%20b%25c&q=x%26y", mask}, context.temp_allocator))
+	// A printed draft cursor, read back and given as --after, reaches the request
+	// whole. The expected bytes are spelled here, not taken from the encoder.
+	Token :: struct {
+		token, sent: string,
+	}
+	most := strings.repeat("k", gmail.MAX_TEXT, context.temp_allocator)
+	tokens := [?]Token {
+		{"a b%c", "a%20b%25c"},
+		{" % ", "%20%25%20"},
+		{most, most},
+		{strings.repeat(" %", gmail.MAX_TEXT / 2, context.temp_allocator), strings.repeat("%20%25", gmail.MAX_TEXT / 2, context.temp_allocator)},
+	}
+	for row, i in tokens {
+		body := strings.concatenate({`{"nextPageToken":"`, row.token, `"}`}, context.temp_allocator)
+		out := strings.builder_make(context.temp_allocator)
+		testing.expect_value(t, project_drafts(transmute([]u8)body, 25, &out), gmail.Status.Ok)
+		value, perr := json.parse(transmute([]u8)strings.to_string(out), .JSON, true, context.temp_allocator)
+		testing.expect_value(t, perr, json.Error.None)
+		object, _ := value.(json.Object)
+		printed, _ := object["nextPageToken"].(json.String)
+		again, ast := parse({"drafts", "list", "--account", "acct1", "--after", string(printed)}, "google-personal")
+		testing.expect_value(t, ast, gmail.Status.Ok)
+		sent, sst := drafts_target(again, context.temp_allocator)
+		testing.expect_value(t, sst, gmail.Status.Ok)
+		want := strings.concatenate({"/gmail/v1/users/me/drafts?maxResults=25&pageToken=", row.sent, mask}, context.temp_allocator)
+		testing.expectf(t, sent == want, "token %d: %d bytes, want %d", i, len(sent), len(want))
+	}
+	// Without memory there is no target, never a shortened one.
+	none, nst := drafts_target(paged, mem.nil_allocator())
+	testing.expect_value(t, nst, gmail.Status.Storage)
+	testing.expect_value(t, none, "")
 	// Without --allow-send the command is read; prepare denies it.
 	unasked, st := parsed("send draft --id d1")
 	testing.expect_value(t, st, gmail.Status.Ok)
@@ -83,6 +126,15 @@ repeats_and_bad_ids_are_refused :: proc(t: ^testing.T) {
 		_, st := parsed(line)
 		testing.expectf(t, st == .Invalid, "%s: %v", line, st)
 	}
+	for value in ([]string{"\x80", "ok\xbf", "a\xc3", "\xe2\x82"}) {
+		for flag in ([]string{"--q", "--after"}) {
+			_, st := parse({"drafts", "list", "--account", "acct1", flag, value}, "google-personal")
+			testing.expectf(t, st == .Invalid, "%s of %d bytes: %v", flag, len(value), st)
+		}
+	}
+	// Whole multibyte text is taken as it is.
+	accented, ast := parse({"drafts", "list", "--account", "acct1", "--q", "\u00e9\u20ac"}, "google-personal")
+	testing.expect(t, ast == .Ok && accented.q == "\u00e9\u20ac")
 	ids := [?]string{"", "a/b", "..", "a?b", "a#b", "a%b", "send"}
 	for id in ids {
 		for args in ([][]string{{"draft", "get", "--id", id}, {"draft", "reply", "--mail", "m", "--message", id}, {"draft", "create", "--mail", "m", "--thread", id}}) {

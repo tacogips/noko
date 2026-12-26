@@ -263,12 +263,18 @@ app.displayNotification(input.body, {withTitle: input.title});
 return true;
 `
 
+// ALARMS_VISIBLE guards the start of a script and PREFLIGHT every reading of the
+// rows before a change. The seeded defect removes both.
 when MUTANT == "clock_tab_ignored" {
 	@(private)
 	ALARMS_VISIBLE :: ""
+	@(private)
+	PREFLIGHT :: "const preflight = read => read();"
 } else {
 	@(private)
 	ALARMS_VISIBLE :: "if (!add.exists()) refuse('clock');"
+	@(private)
+	PREFLIGHT :: "const preflight = read => shown(read);"
 }
 
 // Clock has no scripting interface: System Events reads and presses its window.
@@ -283,65 +289,118 @@ const win = clock.windows.at(0);
 const add = win.buttons.byName('Add Alarm');
 ` + ALARMS_VISIBLE + `
 const rows = () => win.groups.whose({description: 'Alarm'})();
-const labelOf = row => str(row.staticTexts.at(0).value());
-const enabled = row => Boolean(row.checkboxes.at(0).value());
+// A label that cannot be read proves neither absence nor uniqueness.
+const labelOf = row => {
+  const label = row.staticTexts.at(0).value();
+  if (typeof label !== 'string') refuse('native');
+  return label;
+};
+// A missing or mixed checkbox (null, 2) says neither on nor off.
+const enabled = row => {
+  const state = row.checkboxes.at(0).value();
+  if (state === true || state === 1) return true;
+  if (state === false || state === 0) return false;
+  refuse('native');
+};
 const alarm = row => ({label: labelOf(row), time: str(row.staticTexts.at(1).value()), enabled: enabled(row)});
 const named = label => rows().filter(row => labelOf(row) === label);
+// What read finds, with the Alarms view shown both before and after the reading:
+// another view has no alarm groups and looks like an empty list. The two checks
+// do not make the reading atomic, and a view that leaves and returns between them
+// is not seen.
+const shown = read => {
+  if (!add.exists()) refuse('clock');
+  const found = read();
+  if (!add.exists()) refuse('clock');
+  return found;
+};
+` + PREFLIGHT + `
 const only = label => {
-  const found = named(label);
+  const found = preflight(() => named(label));
   if (found.length === 0) refuse('not_found');
   if (found.length > 1) refuse('ambiguous');
   return found[0];
 };
-const settled = check => {
-  for (let i = 0; i < 50; i++) { if (check()) return; delay(0.1); }
-  refuse('native');
+// The one row with this label, read once, or null.
+const sole = label => {
+  const found = named(label);
+  if (found.length !== 1) return null;
+  const seen = alarm(found[0]);
+  return seen.label === label ? seen : null;
 };
-const fill = () => {
+// What check finds. It runs once more after the last of the 50 delays.
+const settled = check => {
+  for (let i = 0; ; i++) {
+    const found = check();
+    if (found) return found;
+    if (i === 50) refuse('native');
+    delay(0.1);
+  }
+};
+// What read finds in the rows after a change. Alarms may come back while another
+// view's empty list is read, so both checks of shown are needed. They are not
+// removed by the seeded defect.
+const confirmed = read => settled(() => win.sheets.length > 0 ? null : shown(read));
+// An editor that is already open is someone else's: it is left as it is.
+const vacant = () => { if (win.sheets.length > 0) refuse('clock'); };
+// old is the label the opened editor must show, or null for a new alarm.
+const fill = old => {
   settled(() => win.sheets.length > 0);
+  if (win.sheets.length !== 1) refuse('native');
   const sheet = win.sheets.at(0);
-  sheet.textFields.byName('Label').value = input.label;
+  const field = sheet.textFields.byName('Label');
+  if (old !== null && str(field.value()) !== old) refuse('native');
+  field.value = input.label;
   sheet.textFields.byName('Time').value = input.time;
   sheet.buttons.byName('Save').click();
-  settled(() => win.sheets.length === 0 && named(input.label).length === 1);
-  return alarm(only(input.label));
+  // A sheet that closes does not prove that the time was taken: an alarm with
+  // the label is confirmed only when it also shows the requested time.
+  return confirmed(() => {
+    const seen = sole(input.label);
+    return seen && seen.time === input.time ? seen : null;
+  });
 };
 `
 
 @(private)
 ALARMS_LIST :: CLOCK + `
-return rows().map(alarm);
+return preflight(() => rows().map(alarm));
 `
 
 // input: label, time.
 @(private)
 ALARMS_CREATE :: CLOCK + `
-if (named(input.label).length > 0) refuse('exists');
+if (preflight(() => named(input.label)).length > 0) refuse('exists');
+vacant();
 will();
 add.click();
-return fill();
+return fill(null);
 `
 
 // input: old, label, time.
 @(private)
 ALARMS_UPDATE :: CLOCK + `
 const row = only(input.old);
-if (input.label !== input.old && named(input.label).length > 0) refuse('exists');
+if (input.label !== input.old && preflight(() => named(input.label)).length > 0) refuse('exists');
+vacant();
 will();
 row.buttons.byName('Edit').click();
-return fill();
+return fill(input.old);
 `
 
 // input: label, value.
 @(private)
 ALARMS_TOGGLE :: CLOCK + `
 const row = only(input.label);
-if (enabled(row) !== input.value) {
-  will();
-  row.checkboxes.at(0).click();
-  settled(() => named(input.label).some(r => enabled(r) === input.value));
-}
-return alarm(only(input.label));
+const before = preflight(() => alarm(row));
+if (before.label !== input.label) refuse('native');
+if (before.enabled === input.value) return before;
+will();
+row.checkboxes.at(0).click();
+return confirmed(() => {
+  const seen = sole(input.label);
+  return seen && seen.enabled === input.value ? seen : null;
+});
 `
 
 // input: label.
@@ -350,8 +409,7 @@ ALARMS_DELETE :: CLOCK + `
 const row = only(input.label);
 will();
 row.buttons.byName('Delete').click();
-settled(() => named(input.label).length === 0);
-return true;
+return confirmed(() => named(input.label).length === 0);
 `
 
 // Opens the macOS prompt when noko may not control other apps. The answer comes

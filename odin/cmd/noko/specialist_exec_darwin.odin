@@ -491,17 +491,23 @@ specialist_execute :: proc(command: ^cli.Command, cwd, job_root: string) -> int 
 	defer host.close_store(&store)
 	if !flowrun.darwin_arm(nil) {return job_error("cannot install signal handlers")}
 	defer flowrun.darwin_disarm(nil)
-	task_id, _, reason := spec_run(&ctx, &store, nil, command.id, &prepared)
-	if reason != "" {return job_error(reason)}
-	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, `{"dispatchId":`)
-	cli.write_string(&b, command.id)
-	strings.write_string(&b, `,"state":"completed","taskId":`)
-	cli.write_string(&b, task_id)
-	strings.write_string(&b, `,"workingDir":`)
-	cli.write_string(&b, cwd)
-	strings.write_string(&b, "}\n")
-	return job_reply(strings.to_string(b))
+	execution := Spec_Execution{&ctx, &store, &prepared}
+	return spec_execute_once(command.id, cwd, &execution, spec_execution_run, context.temp_allocator)
+}
+
+// lifetime: every pointer is owned by specialist_execute for the one run.
+@(private = "file")
+Spec_Execution :: struct {
+	ctx:      ^Spec_Context,
+	store:    ^host.Store,
+	prepared: ^Spec_Prepared,
+}
+
+@(private = "file")
+spec_execution_run :: proc(ctx: rawptr) -> (task_id, reason: string) {
+	execution := (^Spec_Execution)(ctx)
+	task_id, _, reason = spec_run(execution.ctx, execution.store, nil, execution.ctx.command.id, execution.prepared)
+	return
 }
 
 // http only, a numeric loopback address and an explicit port.
@@ -566,12 +572,12 @@ spec_transport_reason :: proc(path: string) -> string {
 	return ""
 }
 
-@(private = "file")
+@(private)
 Spec_Event :: struct {
 	id, task_id, principal, payload, cursor: string,
 }
 
-@(private = "file")
+@(private)
 Spec_Scenario :: struct {
 	events:     [dynamic]Spec_Event,
 	cursor_key: string,
@@ -581,6 +587,9 @@ Spec_Scenario :: struct {
 	first:      int,
 	count:      int,
 	limit:      int,
+	// Remembers a lost decode allocation. It stays here because the event list
+	// keeps the latched allocator.
+	latch:      Typed_Latch,
 }
 
 @(private = "file")
@@ -604,9 +613,28 @@ spec_scenario_events :: proc(document: string, out: ^Spec_Scenario) -> bool {
 		payload, has_payload := cli.json_member(item, "payload")
 		event.payload = payload if has_payload else "null"
 		if event.id == "" || event.task_id == "" || event.cursor == "" {return false}
-		append(&out.events, event)
+		added, error := append(&out.events, event)
+		if added != 1 || error != nil {return false}
 	}
 	return true
+}
+
+// Decodes the whole scenario and its cursor key. A lost allocation anywhere in
+// it refuses the scenario: an event left out would be skipped by a later cursor.
+// lifetime: everything out holds lives in the temporary allocator of the caller.
+@(private)
+spec_scenario_decode :: proc(text, path: string, out: ^Spec_Scenario) -> string {
+	context.temp_allocator = typed_latch(&out.latch, context.temp_allocator, strict = true)
+	b := strings.builder_make(context.temp_allocator)
+	readable := cli.canonical(text, &b) && strings.has_prefix(strings.to_string(b), "{")
+	understood := readable
+	provider := DEFAULT_MOCK_NAME
+	if understood {provider, understood = spec_optional_text(strings.to_string(b), "provider", DEFAULT_MOCK_NAME)}
+	if understood {understood = spec_scenario_events(strings.to_string(b), out)}
+	if understood {out.cursor_key = host.deterministic_id({provider, path})}
+	if out.latch.failed {return "out of memory"}
+	if !readable {return "cannot read mock scenario"}
+	return "" if understood else "invalid mock scenario"
 }
 
 // Reads the scenario, picks the slice after the cursor and preflights all of
@@ -622,11 +650,9 @@ spec_scenario :: proc(ctx: ^Spec_Context, out: ^Spec_Scenario) -> string {
 	}
 	path, found := spec_real_path(spec_joined(ctx.cwd, command.values[.Mock_Scenario]), job_probe())
 	if found != .Real {return "cannot read mock scenario"}
-	document, ok := spec_document(path)
-	if !ok {return "cannot read mock scenario"}
-	provider, has_provider := spec_optional_text(document, "provider", DEFAULT_MOCK_NAME)
-	if !has_provider || !spec_scenario_events(document, out) {return "invalid mock scenario"}
-	out.cursor_key = host.deterministic_id({provider, path})
+	text, read_text := job_read_config(path)
+	if !read_text {return "cannot read mock scenario"}
+	if refused := spec_scenario_decode(text, path, out); refused != "" {return refused}
 	if out.cursor_key == "" {return "cannot read mock scenario"}
 	if .Cursor in command.present {
 		out.cursor, out.has_cursor = command.values[.Cursor], true
@@ -661,7 +687,8 @@ spec_scenario :: proc(ctx: ^Spec_Context, out: ^Spec_Scenario) -> string {
 	return ""
 }
 
-// Queued work of an existing store, preflighted before the pass writes.
+// Queued work of an existing store, preflighted before the pass writes. The
+// list owns every plan in it.
 @(private)
 Spec_Work :: struct {
 	dispatch_id: string,
@@ -675,8 +702,8 @@ Spec_Work :: struct {
 Spec_Preflight :: proc(data: rawptr, id: string) -> (out: Spec_Prepared, reason: string, fatal: bool)
 
 // Room for every job is made once, before the first is prepared, so that every
-// prepared plan has an owner. skip leaves out a refused job and returns the first such reason at
-// the end. A fatal reason ends the preflight in either mode: nothing may be
+// prepared plan has an owner. skip leaves out a refused job and returns the first
+// such reason at the end. A fatal reason ends the preflight in either mode: nothing may be
 // dispatched from a partial list.
 @(private)
 spec_collect :: proc(ids: []string, work: ^[dynamic]Spec_Work, skip: bool, data: rawptr, preflight: Spec_Preflight) -> (reason: string, fatal: bool) {
@@ -690,7 +717,11 @@ spec_collect :: proc(ids: []string, work: ^[dynamic]Spec_Work, skip: bool, data:
 			if refused == "" {refused = why}
 			continue
 		}
-		append(work, Spec_Work{id, prepared})
+		added, error := append(work, Spec_Work{id, prepared})
+		if added != 1 || error != nil {
+			flowrun.plan_release(&prepared.plan)
+			return OUT_OF_MEMORY, true
+		}
 	}
 	return refused, false
 }
@@ -717,79 +748,13 @@ spec_queued_work :: proc(ctx: ^Spec_Context, work: ^[dynamic]Spec_Work, skip := 
 	if status == .Absent {return "", false}
 	if status != .Ok {return job_status_text(status), true}
 	defer host.close_store(&reader)
-	ids, listed := host.list_dispatchable(&reader)
-	if listed != .Ok {return job_status_text(listed), true}
+	latch: Typed_Latch
+	ids, unlisted := spec_listed(&latch, &reader, proc(ctx: rawptr) -> ([dynamic]string, host.Status) {
+		return host.list_dispatchable((^host.Store)(ctx))
+	})
+	if unlisted != "" {return unlisted, true}
 	queue := Spec_Queue{ctx, &reader}
 	return spec_collect(ids[:], work, skip, &queue, spec_queued_preflight)
-}
-
-@(private)
-Spec_Report :: struct {
-	accepted, continuations, executed, delivered: [dynamic]string,
-}
-
-@(private = "file")
-spec_mock_pass :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, scenario: ^Spec_Scenario, report: ^Spec_Report) -> string {
-	if scenario.stored {
-		cursor, found, read := host.get_cursor(store, scenario.cursor_key)
-		if read != .Ok {return job_status_text(read)}
-		if !found || cursor != scenario.cursor {return "mock cursor moved during preflight"}
-	}
-	for event in scenario.events[scenario.first:][:scenario.count] {
-		if !spec_lease_renew(lease) {return job_status_text(.Lease_Held)}
-		created, status := host.ingest_mock_event(store, event.task_id, event.principal, event.id, event.payload, scenario.cursor_key, event.cursor)
-		if status != .Ok {return job_status_text(status)}
-		if created {append(&report.accepted, event.id)}
-		scenario.cursor, scenario.has_cursor = event.cursor, true
-	}
-	// Only events at or before the durable cursor belong to this pass.
-	for event in scenario.events {
-		if len(report.executed) >= scenario.limit || flowrun.darwin_cancelled(nil) {break}
-		if !spec_lease_renew(lease) {return job_status_text(.Lease_Held)}
-		dispatch_id, eligible, status := host.select_mock_dispatchable(store, event.task_id, event.principal, event.id)
-		if status != .Ok {return job_status_text(status)}
-		if dispatch_id != "" {
-			if eligible {
-				preview, read := host.dispatch_preview(store, dispatch_id)
-				if read != .Ok {return job_status_text(read)}
-				prepared, reason, _ := spec_prepare(ctx, &preview, ctx.command.values[.Mock_Workflow])
-				if reason != "" {return reason}
-				_, _, reason = spec_run(ctx, store, lease, dispatch_id, &prepared)
-				flowrun.plan_release(&prepared.plan)
-				if reason != "" {return reason}
-				append(&report.executed, dispatch_id)
-			}
-			delivered, sent := host.deliver_mock_outbox(store, event.task_id)
-			if sent != .Ok {return job_status_text(sent)}
-			append(&report.delivered, ..delivered[:])
-		}
-		if scenario.has_cursor && event.cursor == scenario.cursor {break}
-	}
-	return ""
-}
-
-// Runs the preflighted work in order and stops at the first job that does not
-// complete. broken means that the store is unknown or the lease is lost: the
-// caller then settles, renews, delivers and reports nothing as success.
-@(private)
-spec_queued_pass :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, work: []Spec_Work, report: ^Spec_Report) -> (reason: string, broken: bool) {
-	for &item in work {
-		if flowrun.darwin_cancelled(nil) {break}
-		if !spec_lease_renew(lease) {return job_status_text(.Lease_Held), true}
-		_, end, why := spec_run(ctx, store, lease, item.dispatch_id, &item.prepared)
-		if end == .Broken {return why, true}
-		if why != "" {return why, false}
-		append(&report.executed, item.dispatch_id)
-	}
-	return "", false
-}
-
-// The --once lists of the lanes, copied before the lanes are closed.
-@(private = "file")
-spec_matrix_report :: proc(m: ^Spec_Matrix, report: ^Spec_Report) {
-	for id in m.lanes.lanes[.Intake].first {append(&report.accepted, strings.clone(id, context.temp_allocator))}
-	for id in m.lanes.lanes[.Intake].second {append(&report.continuations, strings.clone(id, context.temp_allocator))}
-	for id in m.lanes.lanes[.Delivery].first {append(&report.delivered, strings.clone(id, context.temp_allocator))}
 }
 
 // Sends what waits in the outbox once.
@@ -833,8 +798,10 @@ Spec_Delivery :: struct {
 spec_matrix_deliver :: proc(data: rawptr) -> string {
 	delivery := (^Spec_Delivery)(data)
 	sent := spec_matrix_run_lane(delivery.m, delivery.lease, .Delivery)
-	spec_matrix_report(delivery.m, delivery.report)
-	return sent
+	intake, posted := &delivery.m.lanes.lanes[.Intake], &delivery.m.lanes.lanes[.Delivery]
+	listed := spec_lane_report(intake.first[:], intake.second[:], posted.first[:], delivery.report)
+	if sent != "" {return sent}
+	return "" if listed else OUT_OF_MEMORY
 }
 
 // One intake, the jobs and one delivery.
@@ -858,14 +825,99 @@ spec_matrix_service :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec
 	return spec_service(ctx, store, lease, m)
 }
 
-@(private = "file")
-spec_write_list :: proc(b: ^strings.Builder, items: []string) {
-	strings.write_byte(b, '[')
-	for item, index in items {
-		if index > 0 {strings.write_byte(b, ',')}
-		cli.write_string(b, item)
+// The strict order of serve: a one shot queued or mock pass preflights
+// everything first, and any reason ends the command before the store is opened
+// for writing. Every plan in work is released here, once, on every path.
+// ctx is borrowed for the call.
+@(private)
+spec_serve_decide :: proc(
+	strict: bool,
+	work: ^[dynamic]Spec_Work,
+	ctx: rawptr,
+	preflight: proc(ctx: rawptr, work: ^[dynamic]Spec_Work) -> (reason: string),
+	hosted: proc(ctx: rawptr, work: ^[dynamic]Spec_Work) -> int,
+) -> int {
+	defer for &item in work {
+		flowrun.plan_release(&item.prepared.plan)
 	}
-	strings.write_byte(b, ']')
+	if strict {
+		if reason := preflight(ctx, work); reason != "" {return job_error(reason)}
+	}
+	return hosted(ctx, work)
+}
+
+// lifetime: specialist_serve owns everything here for the whole call.
+@(private = "file")
+Spec_Serve :: struct {
+	ctx:                    Spec_Context,
+	matrix_state:           ^Spec_Matrix,
+	scenario:               Spec_Scenario,
+	job_root:               string,
+	mock, once, use_matrix: bool,
+}
+
+@(private = "file")
+spec_serve_preflight :: proc(ctx: rawptr, work: ^[dynamic]Spec_Work) -> (reason: string) {
+	serve := (^Spec_Serve)(ctx)
+	if serve.mock {return spec_scenario(&serve.ctx, &serve.scenario)}
+	// Without skip every incomplete preflight carries its reason, also a fatal one.
+	reason, _ = spec_queued_work(&serve.ctx, work)
+	return
+}
+
+@(private = "file")
+spec_serve_hosted :: proc(data: rawptr, work: ^[dynamic]Spec_Work) -> int {
+	serve := (^Spec_Serve)(data)
+	ctx := &serve.ctx
+	matrix_state := serve.matrix_state
+	once, mock, use_matrix := serve.once, serve.mock, serve.use_matrix
+	store, status := host.open_store(serve.job_root, .Create, catalog_directory)
+	if status != .Ok {return job_error(job_status_text(status))}
+	defer host.close_store(&store)
+	holder := fmt.tprintf("%d-%d", posix.getpid(), time.to_unix_nanoseconds(time.now()))
+	acquired, leased := host.acquire_lease(&store, LEASE_NAME, holder, LEASE_TTL_SECONDS)
+	if leased != .Ok {return job_error(job_status_text(leased))}
+	lease := Spec_Lease{&store, holder, acquired.generation, flowrun.darwin_now_ms(nil)}
+
+	report := Spec_Report {
+		accepted      = make([dynamic]string, context.temp_allocator),
+		continuations = make([dynamic]string, context.temp_allocator),
+		executed      = make([dynamic]string, context.temp_allocator),
+		delivered     = make([dynamic]string, context.temp_allocator),
+	}
+	reason := ""
+	if _, recovered := host.recover_orphans(&store, serve.job_root); recovered != .Ok {
+		reason = job_status_text(recovered)
+	} else if !flowrun.darwin_arm(nil) {
+		reason = "cannot install signal handlers"
+	} else {
+		switch {
+		case !once && use_matrix:
+			reason = spec_matrix_service(ctx, &store, &lease, matrix_state)
+		case !once:
+			reason = spec_service(ctx, &store, &lease, matrix_state)
+		case use_matrix:
+			reason = spec_matrix_pass(ctx, &store, &lease, matrix_state, work, &report)
+		case mock:
+			reason = spec_mock_pass(ctx, &store, &lease, &serve.scenario, &report)
+		case:
+			if _, settled := host.settle_cancelled(&store); settled != .Ok {
+				reason = job_status_text(settled)
+			} else {
+				reason, _ = spec_queued_pass(ctx, &store, &lease, work[:], &report)
+			}
+		}
+		// A signal is the normal end of the continuous form only.
+		if once && reason == "" && flowrun.darwin_cancelled(nil) {reason = "serve interrupted"}
+		// Joins the lanes while the lease is still held.
+		spec_matrix_close(matrix_state)
+		flowrun.darwin_disarm(nil)
+	}
+	released := host.release_lease(&store, LEASE_NAME, holder, lease.generation)
+	if reason != "" {return job_error(reason)}
+	if released != .Ok {return job_error(job_status_text(released))}
+	if !once {return spec_service_reply()}
+	return spec_once_reply(&report, context.temp_allocator)
 }
 
 specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
@@ -900,84 +952,18 @@ specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 		if reason := spec_matrix_config(&ctx, &matrix_state); reason != "" {return job_error(reason)}
 	}
 
-	scenario: Spec_Scenario
+	serve := Spec_Serve {
+		ctx          = ctx,
+		matrix_state = &matrix_state,
+		job_root     = job_root,
+		mock         = mock,
+		once         = once,
+		use_matrix   = use_matrix,
+	}
 	work, unmade := make([dynamic]Spec_Work, context.temp_allocator)
 	if unmade != nil {return job_error(OUT_OF_MEMORY)}
-	defer for &item in work {
-		flowrun.plan_release(&item.prepared.plan)
-	}
 	// The continuous form preflights each job when its turn comes, so that one
 	// bad job cannot stop the service.
 	// With Matrix the jobs arrive later, and spec_matrix_pass preflights them.
-	if once && !use_matrix {
-		preflight: string
-		fatal: bool
-		if mock {
-			preflight = spec_scenario(&ctx, &scenario)
-		} else {
-			preflight, fatal = spec_queued_work(&ctx, &work)
-		}
-		if fatal || preflight != "" {return job_error(preflight)}
-	}
-
-	store, status := host.open_store(job_root, .Create, catalog_directory)
-	if status != .Ok {return job_error(job_status_text(status))}
-	defer host.close_store(&store)
-	holder := fmt.tprintf("%d-%d", posix.getpid(), time.to_unix_nanoseconds(time.now()))
-	acquired, leased := host.acquire_lease(&store, LEASE_NAME, holder, LEASE_TTL_SECONDS)
-	if leased != .Ok {return job_error(job_status_text(leased))}
-	lease := Spec_Lease{&store, holder, acquired.generation, flowrun.darwin_now_ms(nil)}
-
-	report := Spec_Report {
-		accepted      = make([dynamic]string, context.temp_allocator),
-		continuations = make([dynamic]string, context.temp_allocator),
-		executed      = make([dynamic]string, context.temp_allocator),
-		delivered     = make([dynamic]string, context.temp_allocator),
-	}
-	reason := ""
-	if _, recovered := host.recover_orphans(&store, job_root); recovered != .Ok {
-		reason = job_status_text(recovered)
-	} else if !flowrun.darwin_arm(nil) {
-		reason = "cannot install signal handlers"
-	} else {
-		switch {
-		case !once && use_matrix:
-			reason = spec_matrix_service(&ctx, &store, &lease, &matrix_state)
-		case !once:
-			reason = spec_service(&ctx, &store, &lease, &matrix_state)
-		case use_matrix:
-			reason = spec_matrix_pass(&ctx, &store, &lease, &matrix_state, &work, &report)
-		case mock:
-			reason = spec_mock_pass(&ctx, &store, &lease, &scenario, &report)
-		case:
-			if _, settled := host.settle_cancelled(&store); settled != .Ok {
-				reason = job_status_text(settled)
-			} else {
-				reason, _ = spec_queued_pass(&ctx, &store, &lease, work[:], &report)
-			}
-		}
-		// A signal is the normal end of the continuous form only.
-		if once && reason == "" && flowrun.darwin_cancelled(nil) {reason = "serve interrupted"}
-		// Joins the lanes while the lease is still held.
-		spec_matrix_close(&matrix_state)
-		flowrun.darwin_disarm(nil)
-	}
-	released := host.release_lease(&store, LEASE_NAME, holder, lease.generation)
-	if reason != "" {return job_error(reason)}
-	if released != .Ok {return job_error(job_status_text(released))}
-	if !once {return spec_service_reply()}
-
-	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, `{"acceptedInbound":`)
-	spec_write_list(&b, report.accepted[:])
-	strings.write_string(&b, `,"continuations":`)
-	spec_write_list(&b, report.continuations[:])
-	strings.write_string(&b, `,"deliveries":`)
-	spec_write_list(&b, report.delivered[:])
-	strings.write_string(&b, `,"executed":`)
-	spec_write_list(&b, report.executed[:])
-	strings.write_string(&b, `,"mode":`)
-	cli.write_string(&b, SERVE_MODE)
-	strings.write_string(&b, "}\n")
-	return job_reply(strings.to_string(b))
+	return spec_serve_decide(once && !use_matrix, &work, &serve, spec_serve_preflight, spec_serve_hosted)
 }

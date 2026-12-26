@@ -39,6 +39,9 @@ Events_Server :: struct {
 	read:      Events_Read_Proc,
 	read_ctx:  rawptr,
 	reads:     int,
+	// Tests only: replaces the request arena for the page projection, so that it
+	// can fail while the response is still rendered. Zero in production.
+	projection: mem.Allocator,
 }
 
 events_principal :: proc(server: ^Events_Server) -> rawptr {
@@ -187,7 +190,9 @@ events_resolve :: proc(host, principal: rawptr, kind: gql.Op_Kind, field: string
 	page, read_ok := server.read(server.read_ctx, server.root, server.run_id, after, limit)
 	value: gql.Value
 	projected := false
-	if read_ok { value, projected = events_project(page, arena) }
+	if read_ok {
+		value, projected = events_project(page, server.projection if server.projection.procedure != nil else arena)
+	}
 	publish := eventquery.may_publish(true, read_ok, projected, server.reads)
 	_ = rs.rs_settle(&server.session, publish)
 	if !publish { return {}, .Failed }

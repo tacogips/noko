@@ -1,6 +1,9 @@
 #+test
 package gmail
 
+import "core:encoding/json"
+import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 
@@ -59,42 +62,77 @@ thread_body :: proc(n: int) -> string {
 
 @(test)
 route_targets_are_exact_masked_and_validated :: proc(t: ^testing.T) {
-	testing.expect_value(t, profile_target(context.temp_allocator), "/gmail/v1/users/me/profile?fields=emailAddress%2CmessagesTotal%2CthreadsTotal%2ChistoryId")
-	testing.expect_value(t, labels_target(context.temp_allocator), "/gmail/v1/users/me/labels?fields=labels%28id%2Cname%2Ctype%2CmessageListVisibility%2ClabelListVisibility%2Ccolor%28textColor%2CbackgroundColor%29%29")
-	thread, thread_ok := thread_target("thread-1", context.temp_allocator)
-	testing.expect(t, thread_ok)
+	testing.expect_value(t, PROFILE_TARGET, "/gmail/v1/users/me/profile?fields=emailAddress%2CmessagesTotal%2CthreadsTotal%2ChistoryId")
+	testing.expect_value(t, LABELS_TARGET, "/gmail/v1/users/me/labels?fields=labels%28id%2Cname%2Ctype%2CmessageListVisibility%2ClabelListVisibility%2Ccolor%28textColor%2CbackgroundColor%29%29")
+	thread, thread_st := thread_target("thread-1", context.temp_allocator)
+	testing.expect_value(t, thread_st, Status.Ok)
 	testing.expect_value(t, thread, "/gmail/v1/users/me/threads/thread-1?format=minimal&fields=id%2ChistoryId%2Csnippet%2Cmessages%28id%2CthreadId%2Csnippet%29")
-	plain, plain_ok := threads_target(25, "", "", false, context.temp_allocator)
-	testing.expect(t, plain_ok)
+	plain, plain_st := threads_target(25, "", "", false, context.temp_allocator)
+	testing.expect_value(t, plain_st, Status.Ok)
 	testing.expect_value(t, plain, "/gmail/v1/users/me/threads?maxResults=25&fields=threads%28id%2Csnippet%2ChistoryId%29%2CnextPageToken%2CresultSizeEstimate")
-	paged, paged_ok := threads_target(2, "tok en", "a&b", true, context.temp_allocator)
-	testing.expect(t, paged_ok)
+	paged, paged_st := threads_target(2, "tok en", "a&b", true, context.temp_allocator)
+	testing.expect_value(t, paged_st, Status.Ok)
 	testing.expect_value(t, paged, "/gmail/v1/users/me/threads?maxResults=2&pageToken=tok%20en&q=a%26b&fields=threads%28id%2Csnippet%2ChistoryId%29%2CnextPageToken%2CresultSizeEstimate")
-	attachment, attachment_ok := attachment_target("m1", "a-1", context.temp_allocator)
-	testing.expect(t, attachment_ok)
+	attachment, attachment_st := attachment_target("m1", "a-1", context.temp_allocator)
+	testing.expect_value(t, attachment_st, Status.Ok)
 	testing.expect_value(t, attachment, "/gmail/v1/users/me/messages/m1/attachments/a-1?fields=size%2Cdata")
 	// Nothing outside the id alphabet or the page bounds is ever encoded.
 	for bad in ([]string{"", "../x", "a?b", "a/b", "a b", "a%2Fb"}) {
-		_, ok_thread := thread_target(bad, context.temp_allocator)
-		testing.expectf(t, !ok_thread, "thread id %q", bad)
-		_, ok_message := attachment_target(bad, "a1", context.temp_allocator)
-		testing.expectf(t, !ok_message, "attachment message %q", bad)
-		_, ok_id := attachment_target("m1", bad, context.temp_allocator)
-		testing.expectf(t, !ok_id, "attachment id %q", bad)
+		_, st_thread := thread_target(bad, context.temp_allocator)
+		testing.expectf(t, st_thread == .Invalid, "thread id %q", bad)
+		_, st_message := attachment_target(bad, "a1", context.temp_allocator)
+		testing.expectf(t, st_message == .Invalid, "attachment message %q", bad)
+		_, st_id := attachment_target("m1", bad, context.temp_allocator)
+		testing.expectf(t, st_id == .Invalid, "attachment id %q", bad)
 	}
 	_, zero := threads_target(0, "", "", false, context.temp_allocator)
-	testing.expect(t, !zero)
+	testing.expect_value(t, zero, Status.Invalid)
 	_, over := threads_target(MAX_FIRST + 1, "", "", false, context.temp_allocator)
-	testing.expect(t, !over)
+	testing.expect_value(t, over, Status.Invalid)
 	_, exact := threads_target(MAX_FIRST, "", "", false, context.temp_allocator)
-	testing.expect(t, exact)
+	testing.expect_value(t, exact, Status.Ok)
 	long := strings.repeat("a", MAX_TEXT + 1, context.temp_allocator)
 	_, long_after := threads_target(1, long, "", false, context.temp_allocator)
-	testing.expect(t, !long_after)
+	testing.expect_value(t, long_after, Status.Invalid)
 	_, long_query := threads_target(1, "", long, true, context.temp_allocator)
-	testing.expect(t, !long_query)
+	testing.expect_value(t, long_query, Status.Invalid)
 	_, exact_after := threads_target(1, strings.repeat("a", MAX_TEXT, context.temp_allocator), "", false, context.temp_allocator)
-	testing.expect(t, exact_after)
+	testing.expect_value(t, exact_after, Status.Ok)
+	// Without memory there is no target, never a shortened one.
+	f := Flaky{backing = context.temp_allocator, fail_at = 1}
+	none, nst := threads_target(2, "tok en", "a&b", true, flaky_allocator(&f))
+	testing.expect_value(t, nst, Status.Storage)
+	testing.expect_value(t, none, "")
+	// A target that names an id is one allocation of its exact size, so it is
+	// refused whole at the longest ids too.
+	long_id := strings.repeat("i", MAX_ID, context.temp_allocator)
+	long_attachment := strings.repeat("a", MAX_ATTACHMENT_ID, context.temp_allocator)
+	for site in 0 ..< 3 {
+		refusing := Flaky{backing = context.temp_allocator, fail_at = 1}
+		made := Flaky{backing = context.temp_allocator}
+		lost, whole: string
+		lost_st, whole_st: Status
+		want: string
+		switch site {
+		case 0:
+			lost, lost_st = message_target(long_id, flaky_allocator(&refusing))
+			whole, whole_st = message_target(long_id, flaky_allocator(&made))
+			want = strings.concatenate({"/gmail/v1/users/me/messages/", long_id, "?format=metadata&fields=id%2CthreadId%2Csnippet"}, context.temp_allocator)
+		case 1:
+			lost, lost_st = thread_target(long_id, flaky_allocator(&refusing))
+			whole, whole_st = thread_target(long_id, flaky_allocator(&made))
+			want = strings.concatenate({"/gmail/v1/users/me/threads/", long_id, "?format=minimal&fields=id%2ChistoryId%2Csnippet%2Cmessages%28id%2CthreadId%2Csnippet%29"}, context.temp_allocator)
+		case 2:
+			lost, lost_st = attachment_target(long_id, long_attachment, flaky_allocator(&refusing))
+			whole, whole_st = attachment_target(long_id, long_attachment, flaky_allocator(&made))
+			want = strings.concatenate({"/gmail/v1/users/me/messages/", long_id, "/attachments/", long_attachment, "?fields=size%2Cdata"}, context.temp_allocator)
+		}
+		testing.expectf(t, lost == "" && lost_st == .Storage && refusing.calls == 1, "site %d: %v %q", site, lost_st, lost)
+		testing.expect_value(t, refusing.refused, len(want))
+		testing.expect_value(t, whole_st, Status.Ok)
+		testing.expect_value(t, whole, want)
+		testing.expect_value(t, made.calls, 1)
+	}
 }
 
 @(test)
@@ -131,15 +169,161 @@ duplicate_keys_escapes_and_depth_are_refused_before_decoding :: proc(t: ^testing
 	testing.expect(t, keys_unique(as_bytes(exact)))
 	deep := strings.concatenate({strings.repeat("[", MAX_JSON_DEPTH + 1, context.temp_allocator), strings.repeat("]", MAX_JSON_DEPTH + 1, context.temp_allocator)}, context.temp_allocator)
 	testing.expect(t, !keys_unique(as_bytes(deep)))
-	testing.expect(t, depth_ok(as_bytes(exact)))
-	testing.expect(t, !depth_ok(as_bytes(deep)))
-	// The shared parser applies both checks before the decoder runs.
+	// The shared parser applies the preflight before the decoder runs.
 	_, _, parsed := parse_object(as_bytes(`{"a":1,"a":2}`), 100, context.temp_allocator)
 	testing.expect(t, !parsed)
 	_, _, parsed = parse_object(as_bytes(`{"a":1,"b":2}`), 100, context.temp_allocator)
 	testing.expect(t, parsed)
 	_, _, parsed = parse_object(as_bytes(`{"a":1,"b":2}`), 5, context.temp_allocator)
 	testing.expect(t, !parsed)
+	one_checked_preflight(t)
+}
+
+// The one pass of parse_object: the depth limit, the delimiters, escapes and
+// keys, and a refusal when a key cannot be recorded.
+@(private = "file")
+one_checked_preflight :: proc(t: ^testing.T) {
+	nested :: proc(arrays: int) -> string {
+		return strings.concatenate({`{"a":`, strings.repeat("[", arrays, context.temp_allocator), strings.repeat("]", arrays, context.temp_allocator), `}`}, context.temp_allocator)
+	}
+	Row :: struct {
+		body: string,
+		ok:   bool,
+	}
+	rows := [?]Row {
+		{nested(MAX_JSON_DEPTH - 1), true},
+		{nested(MAX_JSON_DEPTH), false},
+		{`{"a":"\"}]","b":1}`, true},
+		{`{"a":"x\"","a":1}`, false},
+		{`{"a":{"k":1},"b":{"k":2}}`, true},
+		{`{"a":"\x"}`, false},
+		{`{"a":"b\"}`, false},
+		{`{"a":[1}]`, false},
+		{`{"a":{]}}`, false},
+		{`[{"a":1}]`, false}, // the top value is an object
+	}
+	for row in rows {
+		before := preflights
+		_, _, ok := parse_object(as_bytes(row.body), 4096, context.temp_allocator)
+		testing.expectf(t, ok == row.ok, "%s: %v", row.body, ok)
+		testing.expectf(t, preflights - before == 1, "%s: %d preflights", row.body, preflights - before)
+	}
+	for body in ([]string{`{"a":[1}]`, `{"a":{]}}`}) {
+		testing.expectf(t, !keys_unique(as_bytes(body)), "preflight accepted %s", body)
+	}
+
+	// Enough keys that the key map grows several times, and the same with a
+	// repeat of the first key at the end. Each allocation of the preflight is
+	// refused in turn.
+	keys := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< 60 {fmt.sbprintf(&keys, `%s"k%02d":1`, "," if i > 0 else "", i)}
+	unique := strings.concatenate({"{", strings.to_string(keys), "}"}, context.temp_allocator)
+	late := strings.concatenate({"{", strings.to_string(keys), `,"k00":2}`}, context.temp_allocator)
+	for body, which in ([]string{unique, late}) {
+		refused := 0
+		for at in 0 ..< 64 {
+			arena: mem.Dynamic_Arena
+			mem.dynamic_arena_init(&arena)
+			defer mem.dynamic_arena_destroy(&arena)
+			refusal := Refused_At{backing = mem.dynamic_arena_allocator(&arena), at = at}
+			decoding := Refused_At{backing = mem.dynamic_arena_allocator(&arena), at = -1}
+			scratch := context.temp_allocator
+			context.temp_allocator = refused_at(&refusal)
+			_, _, ok := parse_object(as_bytes(body), 4096, refused_at(&decoding))
+			context.temp_allocator = scratch
+			if refusal.hit {
+				refused += 1
+				testing.expectf(t, !ok, "body %d accepted without allocation %d", which, at)
+				testing.expectf(t, decoding.seen == 0, "body %d was decoded without allocation %d", which, at)
+				continue
+			}
+			testing.expect_value(t, ok, which == 0)
+			break
+		}
+		testing.expectf(t, refused >= 2, "body %d: %d refusals, no growth was refused", which, refused)
+	}
+}
+
+// Refuses one growth of an id set: the at-th request that add_id makes through
+// this allocator. Everything else is served.
+@(private = "file")
+Set_Refusal :: struct {
+	backing:  mem.Allocator,
+	at, seen: int,
+}
+
+@(private = "file")
+set_refusal_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	f := (^Set_Refusal)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if loc.procedure == "add_id" {
+			f.seen += 1
+			if f.seen - 1 == f.at {return nil, .Out_Of_Memory}
+		}
+	}
+	return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(private = "file")
+Id_Set :: enum {
+	Labels,
+	Thread,
+	Threads,
+}
+
+// 20 entries, so that each set grows more than once, and then the first again.
+@(private = "file")
+id_body :: proc(route: Id_Set, repeat: bool) -> []u8 {
+	b := fresh()
+	switch route {
+	case .Labels:  strings.write_string(&b, `{"labels":[`)
+	case .Thread:  strings.write_string(&b, `{"id":"t1","messages":[`)
+	case .Threads: strings.write_string(&b, `{"threads":[`)
+	}
+	for i in 0 ..< (21 if repeat else 20) {
+		if i > 0 {strings.write_byte(&b, ',')}
+		n := i % 20
+		switch route {
+		case .Labels:  fmt.sbprintf(&b, `{{"id":"i%d","name":"x"}}`, n)
+		case .Thread:  fmt.sbprintf(&b, `{{"id":"i%d","threadId":"t1"}}`, n)
+		case .Threads: fmt.sbprintf(&b, `{{"id":"i%d"}}`, n)
+		}
+	}
+	strings.write_string(&b, "]}")
+	return as_bytes(strings.to_string(b))
+}
+
+// A set that cannot grow is Storage with nothing written, so an id is never
+// forgotten and a repeat never passes.
+@(private = "file")
+check_id_sets :: proc(t: ^testing.T) {
+	for route in Id_Set {
+		for repeat in ([]bool{false, true}) {
+			body := id_body(route, repeat)
+			refused := 0
+			for at in 0 ..< 16 {
+				out := fresh()
+				f := Set_Refusal{backing = context.temp_allocator, at = at}
+				st: Status
+				{
+					context.temp_allocator = {set_refusal_proc, &f}
+					switch route {
+					case .Labels:  st = project_labels(body, &out)
+					case .Thread:  st = project_thread(body, "t1", &out)
+					case .Threads: st = project_threads(body, 25, &out)
+					}
+				}
+				if f.seen <= at {
+					testing.expectf(t, st == (.Bad_Response if repeat else .Ok), "%v %v: %v", route, repeat, st)
+					break
+				}
+				refused += 1
+				testing.expectf(t, st == .Storage && strings.builder_len(out) == 0, "%v %v growth %d: %v", route, repeat, at, st)
+			}
+			testing.expectf(t, refused >= 2, "%v %v: %d growths were refused", route, repeat, refused)
+		}
+	}
 }
 
 @(test)
@@ -181,6 +365,7 @@ profile_projection_keeps_the_four_selected_fields :: proc(t: ^testing.T) {
 
 @(test)
 labels_projection_keeps_ids_and_names_only :: proc(t: ^testing.T) {
+	check_id_sets(t)
 	out := fresh()
 	good := `{"labels":[{"id":"INBOX","name":"Inbox","type":"system"},{"id":"Label_1","name":"Work é","color":{"x":1}}]}`
 	testing.expect_value(t, project_labels(as_bytes(good), &out), Status.Ok)
@@ -289,6 +474,44 @@ threads_projection_checks_pages_tokens_and_repeats :: proc(t: ^testing.T) {
 	strings.builder_reset(&out)
 	too_long := strings.concatenate({`{"nextPageToken":"`, strings.repeat("k", MAX_TEXT + 1, context.temp_allocator), `"}`}, context.temp_allocator)
 	check_refused(t, "token above the cap", project_threads(as_bytes(too_long), 25, &out), .Bad_Response, &out)
+	// A token that is printed can be given back as --after.
+	testing.expect_value(t, project_threads(as_bytes(`{"nextPageToken":"a b%c"}`), 25, &out), Status.Ok)
+	testing.expect_value(t, strings.to_string(out), `{"threads":[],"nextPageToken":"a b%c"}`)
+	req, pst := parse({"threads", "list", "--account", "acct1", "--after", "a b%c"})
+	testing.expect_value(t, pst, Status.Ok)
+	testing.expect_value(t, req.after, "a b%c")
+	strings.builder_reset(&out)
+	// What is printed, read back and given as --after reaches the request whole.
+	// The expected bytes are spelled here, not taken from the encoder.
+	Token :: struct {
+		token, sent: string,
+	}
+	most := strings.repeat("k", MAX_TEXT, context.temp_allocator)
+	tokens := [?]Token {
+		{"a b%c", "a%20b%25c"},
+		{" % ", "%20%25%20"},
+		{most, most},
+		{strings.repeat(" %", MAX_TEXT / 2, context.temp_allocator), strings.repeat("%20%25", MAX_TEXT / 2, context.temp_allocator)},
+	}
+	for row, i in tokens {
+		body := strings.concatenate({`{"nextPageToken":"`, row.token, `"}`}, context.temp_allocator)
+		testing.expect_value(t, project_threads(as_bytes(body), 25, &out), Status.Ok)
+		value, perr := json.parse(as_bytes(strings.to_string(out)), .JSON, true, context.temp_allocator)
+		testing.expect_value(t, perr, json.Error.None)
+		object, _ := value.(json.Object)
+		printed, _ := object["nextPageToken"].(json.String)
+		again, ast := parse({"threads", "list", "--account", "acct1", "--after", string(printed)})
+		testing.expect_value(t, ast, Status.Ok)
+		target, tst := threads_target(again.first, again.after, again.q, again.has_q, context.temp_allocator)
+		testing.expect_value(t, tst, Status.Ok)
+		want := strings.concatenate({"/gmail/v1/users/me/threads?maxResults=25&pageToken=", row.sent, "&fields=threads%28id%2Csnippet%2ChistoryId%29%2CnextPageToken%2CresultSizeEstimate"}, context.temp_allocator)
+		testing.expectf(t, target == want, "token %d: %d bytes, want %d", i, len(target), len(want))
+		strings.builder_reset(&out)
+	}
+	// One that could not be given back is a bad response.
+	for body in ([]string{`{"nextPageToken":"a\nb"}`, `{"nextPageToken":"a` + JSON_U + `0000b"}`, `{"nextPageToken":"a` + JSON_U + `007fb"}`}) {
+		check_refused(t, "token with a control byte", project_threads(as_bytes(body), 25, &out), .Bad_Response, &out)
+	}
 	cases := [?]struct {
 		label: string,
 		body:  string,
@@ -378,6 +601,19 @@ base64url_length_is_exact_for_every_remainder :: proc(t: ^testing.T) {
 	for text in ([]string{"Y", "YQ=", "YQ===", "Y Q", "Y+Q", "Y/Q", "YWJjZ", "====", "=", "YWI==", "YW\x00"}) {
 		_, ok := base64url_decoded_len(text)
 		testing.expectf(t, !ok, "%q must be refused", text)
+	}
+	// The metadata read takes the same padding, however it is spelled, as the
+	// streaming decoder of save and collection.
+	out := fresh()
+	for data in ([]string{"YQ==", "YQ=" + JSON_U + "003d", "YQ" + JSON_U + "003D="}) {
+		body := strings.concatenate({`{"size":1,"data":"`, data, `"}`}, context.temp_allocator)
+		testing.expectf(t, project_attachment(as_bytes(body), "m1", "a1", &out) == .Ok, "%s", data)
+		testing.expect_value(t, strings.to_string(out), `{"messageId":"m1","id":"a1","size":1}`)
+		strings.builder_reset(&out)
+	}
+	for data in ([]string{"YWJj" + JSON_U + "003d", "YQ" + JSON_U + "003dAA", "YQ==" + JSON_U + "003d"}) {
+		body := strings.concatenate({`{"size":3,"data":"`, data, `"}`}, context.temp_allocator)
+		check_refused(t, data, project_attachment(as_bytes(body), "m1", "a1", &out), .Bad_Response, &out)
 	}
 }
 

@@ -1,7 +1,7 @@
 -- Durable sliding window fold (docs/migration/noko-window-durable.md).
 --
 -- The model mirrors `odin/runstate/window.odin` and the flowrun kernel it
--- folds over (`odin/flowrun/window.odin`). `step` is `window_apply` for one
+-- folds over (`odin/flowcore/window.odin`). `step` is `window_apply` for one
 -- committed `Window_Event`. `fold` is `window_fold`, so a restart is a fold of
 -- the selected prefix and no cursor is ever stored. A rejected record is
 -- `none` and rejects the whole prefix, as in Odin. Event names map as follows.

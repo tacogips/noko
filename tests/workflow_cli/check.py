@@ -49,7 +49,8 @@ PURE_TESTS = tuple("workflowcli." + n for n in (
     "grammar_refuses_every_other_shape",
     "visibility_follows_the_historical_scope_rules",
     "list_filters_and_mutations_keep_their_guard_order",
-    "output_is_sorted_and_keeps_number_text"))
+    "output_is_sorted_and_keeps_number_text",
+    "refused_allocations_never_shorten_a_rendering"))
 CATALOG_TESTS = tuple("catalog." + n for n in (
     "registry_publication_is_fenced_atomic_and_durable",
     "registry_decision_orders_refusals",
@@ -62,7 +63,13 @@ COMMAND_TESTS = tuple("main." + n for n in (
     "workflow_cli_input_is_bounded",
     "workflow_cli_maps_errors_to_distinct_refusals",
     "definition_cli_dispatch_claims_only_its_words",
-    "definition_cli_paths_collapse_and_refuse_parents"))
+    "definition_cli_paths_collapse_and_refuse_parents",
+    "workflow_export_refuses_before_placement",
+    "entry_visitor_streams_a_large_directory_with_one_release",
+    "sorted_entry_names_survive_on_top_of_the_visitor",
+    "import_discovery_holds_only_its_selection",
+    "import_discovery_refuses_the_first_failure_in_name_order",
+    "import_discovery_takes_eight_sources_and_refuses_nine"))
 
 
 def unit():

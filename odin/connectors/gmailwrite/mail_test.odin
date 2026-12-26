@@ -73,6 +73,127 @@ fields_are_strict :: proc(t: ^testing.T) {
 		_, got := mail_parse(file(members), true, a)
 		testing.expectf(t, got.problem == .Mail_Field && got.detail == c.detail, "%s %s: %v %s", c.key, c.value, got.problem, got.detail)
 	}
+	// Each element of to and cc is one mailbox.
+	one := [?]string {
+		`["a@x.test"]`,
+		`["\"Doe, John\" <j@x.test>"]`,
+		`["\"a \\\"b\\\", c\" <j@x.test>"]`,
+		`["\"a,b\"@x.test"]`,
+		`["=?UTF-8?B?5bGx?= <y@x.test>"]`,
+		`["Doe (home, work) <j@x.test>"]`,
+		`["山田, 太郎 <y@example.jp>"]`,
+		`[" <j@x.test> "]`,
+		`["j@[192.0.2.1]"]`,
+		`["j@[IPv6:2001:db8::1]"]`,
+		`["\"Doe, Jane\" <j@[IPv6:2001:db8::1]>"]`,
+		`["\"a\"@[IPv6:::ffff:192.0.2.1] (office)"]`,
+	}
+	more := [?]string {
+		`["a@x.test, b@x.test"]`,
+		`["a@x.test,"]`,
+		`["group: a@x.test;"]`,
+		`[","]`,
+		`[" "]`,
+		`[""]`,
+		`["a@x.test b@x.test"]`,
+		`["<a@x.test> <b@x.test>"]`,
+		`["Doe, John <j@x.test>"]`,
+		`["a@x.test <c@x.test>"]`,
+		`["\"open <j@x.test>"]`,
+		`["<a@x.test"]`,
+		`["a@x.test (open"]`,
+		`["a@"]`,
+		`["@x.test"]`,
+		`["山田 <a@x.test,b>"]`,
+		`["j@\"\""]`,
+		`["j@\"x.test\""]`,
+		`["j@x\"y\""]`,
+		`["j@[]"]`,
+		`["j@[x.test"]`,
+		`["j@x.test]"]`,
+		`["j@x[1]"]`,
+		`["[j@x.test]"]`,
+		`["[x]@x.test"]`,
+		`["j@[[x]]"]`,
+		`["j@[x]]"]`,
+		`["j@[x,b@y.test]"]`,
+		`["j@[x b@y.test]"]`,
+		`["j@[192.0.2.1]x"]`,
+		`["j@[192.0.2.1] b@x.test"]`,
+		`["j@[192.0.2.1], b@x.test"]`,
+		`["j@[192.0.2.1]@x.test"]`,
+		`["<j@[192.0.2.1]> <b@x.test>"]`,
+		`["j@[192.0.2.1] <b@x.test>"]`,
+	}
+	for key in ([]string{"to", "cc"}) {
+		for value in one {
+			members := make(map[string]string, context.temp_allocator)
+			members[key] = value
+			_, got := mail_parse(file(members), true, a)
+			testing.expectf(t, got.problem == .None, "%s %s: %v %s", key, value, got.problem, got.detail)
+		}
+		for value in more {
+			members := make(map[string]string, context.temp_allocator)
+			members[key] = value
+			_, got := mail_parse(file(members), true, a)
+			testing.expectf(t, got.problem == .Mail_Field && got.detail == key, "%s %s: %v %s", key, value, got.problem, got.detail)
+		}
+	}
+	// The accepted element is written as it was.
+	quoted := make(map[string]string, context.temp_allocator)
+	quoted["to"] = `["\"Doe, John\" <j@x.test>"]`
+	named, fine := mail_parse(file(quoted), true, a)
+	testing.expect_value(t, fine.problem, Problem.None)
+	mime, built := mime_build(&named, "unused", a)
+	testing.expect_value(t, built.problem, Problem.None)
+	testing.expectf(t, strings.contains(string(mime), "To: \"Doe, John\" <j@x.test>\r\n"), "%s", string(mime))
+	// A domain literal leaves as it was written, in both lists.
+	literal := make(map[string]string, context.temp_allocator)
+	literal["to"] = `["\"Doe, Jane\" <j@[IPv6:2001:db8::1]>"]`
+	literal["cc"] = `["k@[192.0.2.1]"]`
+	lit, taken := mail_parse(file(literal), true, a)
+	testing.expect_value(t, taken.problem, Problem.None)
+	wire, made := mime_build(&lit, "unused", a)
+	testing.expect_value(t, made.problem, Problem.None)
+	testing.expectf(t, strings.contains(string(wire), "To: \"Doe, Jane\" <j@[IPv6:2001:db8::1]>\r\nCc: k@[192.0.2.1]\r\n"), "%s", string(wire))
+	// The limit holds across to and cc, and a pair in one element does not pass it.
+	list :: proc(count: int, last := "") -> string {
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_byte(&b, '[')
+		for i in 0 ..< count {
+			if i > 0 {strings.write_byte(&b, ',')}
+			strings.write_string(&b, `"r@x.test"`)
+		}
+		if last != "" {
+			if count > 0 {strings.write_byte(&b, ',')}
+			strings.write_byte(&b, '"')
+			strings.write_string(&b, last)
+			strings.write_byte(&b, '"')
+		}
+		strings.write_byte(&b, ']')
+		return strings.to_string(b)
+	}
+	Limit :: struct {
+		to, cc, field: string, // field "" when the mail is taken
+	}
+	limits := [?]Limit {
+		{list(250), list(250), ""},
+		{list(251), list(250), "cc"},
+		{list(500), list(1), "cc"},
+		{list(501), list(1), "to"},
+		{list(499), list(0, "a@x.test, b@x.test"), "cc"},
+		{list(499, "a@x.test, b@x.test"), list(1), "to"},
+	}
+	for row, i in limits {
+		members := make(map[string]string, context.temp_allocator)
+		members["to"], members["cc"] = row.to, row.cc
+		parsed, got := mail_parse(file(members), true, a)
+		if row.field == "" {
+			testing.expectf(t, got.problem == .None && len(parsed.to) + len(parsed.cc) == MAX_RECIPIENTS, "limit %d: %v %s", i, got.problem, got.detail)
+		} else {
+			testing.expectf(t, got.problem == .Mail_Field && got.detail == row.field, "limit %d: %v %s", i, got.problem, got.detail)
+		}
+	}
 	// A reply or forward needs no subject.
 	no_subject := make(map[string]string, context.temp_allocator)
 	no_subject["subject"] = ""

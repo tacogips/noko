@@ -5,6 +5,8 @@
 --   3. Any sequence of refused requests keeps the whole committed state.
 --   4. `checkout` and `temp-run` change nothing, and an installed run is
 --      admitted only for a synced, valid and idle store.
+--   5. A visible lockfile publication is never undone, and while it is pending
+--      every guarded request is refused and keeps the database state.
 -- Out of scope: Odin compilation, parsing, hashing, locking and SQLite.
 
 namespace Pkgstore
@@ -146,5 +148,40 @@ theorem run_admitted_synced (s : Store) (r : Req) (hv : r.verb = .run)
   rw [hv] at h
   cases hl : s.lockValid <;> cases hp : s.pending <;> cases hi : s.installed <;>
     by_cases hs : s.synced = some s.lockDigest <;> simp_all
+
+inductive Publication where
+  | unpublished | visible | durable
+
+def writesLock : Verb → Bool
+  | .install | .update | .remove => true
+  | _ => false
+
+def publish (s : Store) (r : Req) (p : Publication) : Store :=
+  match p with
+  | .unpublished => s
+  | .visible => { step s r with pending := true }
+  | .durable => step s r
+
+theorem visible_keeps_new_lock (s : Store) (r : Req)
+    (h : judge s r = .committed) (hw : writesLock r.verb = true) :
+    (publish s r .visible).lockDigest = r.newDigest ∧
+    (publish s r .visible).synced = s.synced ∧
+    (publish s r .visible).pending = true := by
+  unfold publish step
+  rw [h]
+  cases hv : r.verb <;> simp_all [writesLock, effect]
+
+theorem pending_blocks (s : Store) (r : Req) (hp : s.pending = true) (hv : r.verb ≠ .tempRun) :
+    judge s r = .refused := by
+  unfold judge guarded
+  cases h : r.verb <;> simp_all
+
+theorem uncertain_blocks (s : Store) (r q : Req)
+    (h : judge s r = .committed) (hw : writesLock r.verb = true) (hq : q.verb ≠ .tempRun) :
+    judge (publish s r .visible) q = .refused ∧
+    step (publish s r .visible) q = publish s r .visible := by
+  have hp := (visible_keeps_new_lock s r h hw).2.2
+  have hr := pending_blocks _ q hp hq
+  exact ⟨hr, refused_keeps _ _ hr⟩
 
 end Pkgstore

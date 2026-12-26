@@ -414,37 +414,47 @@ changed_targets :: proc(items: []Retention_Item) -> (changed: i64) {
 retention_result :: proc(items: []Retention_Item, digest: Digest, a: mem.Allocator) -> (result: Retention_Result, err: Error) {
  targets, allocation_error := make([]Retention_Target, len(items), a)
  if allocation_error != nil { return {}, .Out_Of_Memory }
- result = {targets = targets, plan = digest, allocator = a}
+ local := Retention_Result{targets = targets, plan = digest, allocator = a}
  success := false
- defer if !success { release_retention_result(&result) }
+ defer if !success { release_retention_result(&local) }
  for item, i in items {
   id, id_error := strings.clone(item.id, a)
   if id_error != nil { err = .Out_Of_Memory; return }
-  result.targets[i].id = id
+  local.targets[i].id = id
   removed, removed_error := make([]i64, len(item.decision.removed), a)
   if removed_error != nil { err = .Out_Of_Memory; return }
   copy(removed, item.decision.removed)
-  result.targets[i].removed = removed
+  local.targets[i].removed = removed
  }
  success = true
- return
+ return local, .None
 }
 
 // The same eligibility, integrity and limits as apply_retention on one
 // consistent read. Nothing is written and no request key is reserved.
-preview_retention :: proc(o: ^Owner, caller: Caller, req: Retention_Request, a: mem.Allocator) -> (result: Retention_Result, err: Error) {
+preview_retention :: proc(o: ^Owner, caller: Caller, req: Retention_Request, a: mem.Allocator) -> (Retention_Result, Error) {
  if o == nil || o.db == nil || o.quarantined { return {}, .Invalid_Input }
- check_retention_request(caller, req, false) or_return
- sql_execute(o.db, "BEGIN") or_return
- defer if sql_rollback(o.db) != .None { o.quarantined = true; release_retention_result(&result); err = .Unknown }
+ if err := check_retention_request(caller, req, false); err != .None { return {}, err }
+ if err := sql_execute(o.db, "BEGIN"); err != .None { return {}, err }
+ local, err := preview_retention_in_transaction(o, req, a)
+ if sql_rollback(o.db) != .None {
+  o.quarantined = true
+  release_retention_result(&local)
+  return {}, .Unknown
+ }
+ if err != .None { release_retention_result(&local); return {}, err }
+ return local, .None
+}
+
+@(private)
+preview_retention_in_transaction :: proc(o: ^Owner, req: Retention_Request, a: mem.Allocator) -> (result: Retention_Result, err: Error) {
  sql_check_authority(o.db, o.root.authority) or_return
  check_layout(o.db, o.root.authority) or_return
  items, digest := plan_retention(o, req, a) or_return
  defer release_retention_items(items, a)
  for item in items { check_fence(o, item.head.ordinal) or_return }
  _ = load_limits(o.db, changed_targets(items), 0) or_return
- result = retention_result(items, digest, a) or_return
- return
+ return retention_result(items, digest, a)
 }
 
 // The recorded outcome of an exact retry. found is false for a new key.
@@ -472,13 +482,13 @@ replay_retention :: proc(o: ^Owner, principal: string, request: Request_ID, fing
  if stored != fingerprint { err = .Request_Conflict; return }
  targets, allocation_error := make([]Retention_Target, int(total), a)
  if allocation_error != nil { err = .Out_Of_Memory; return }
- result = {targets = targets, plan = plan, replayed = true, allocator = a}
+ local := Retention_Result{targets = targets, plan = plan, replayed = true, allocator = a}
  success := false
- defer if !success { release_retention_result(&result) }
+ defer if !success { release_retention_result(&local) }
  rows := sql_prepare_checked(o.db, "SELECT id, removed FROM retention_targets WHERE retention_id=?1 ORDER BY position") or_return
  defer _ = sql_finish(rows)
  sql_error(sqlite3_bind_int64(rows, 1, retention_id)) or_return
- for &target, position in result.targets {
+ for &target, position in local.targets {
   if sqlite3_step(rows) != SQLITE_ROW || sqlite3_column_type(rows, 1) != SQLITE_INTEGER { err = .Corrupt; return }
   name: [MAX_ID_BYTES]u8
   size := sql_column_text(rows, 0, name[:]) or_return
@@ -493,8 +503,7 @@ replay_retention :: proc(o: ^Owner, principal: string, request: Request_ID, fing
   load_removed(o.db, retention_id, i64(position), target.removed) or_return
  }
  success = true
- found = true
- return
+ return local, true, .None
 }
 
 // Fresh internal receipt key of one changed workflow.
@@ -636,7 +645,18 @@ fence_retention :: proc(o: ^Owner, items: []Retention_Item, fences: []i32, a: me
 @(private)
 prepare_retention :: proc(o: ^Owner, caller: Caller, req: Retention_Request, fingerprint: Digest, a: mem.Allocator) -> (result: Retention_Result, found: bool, digest: Digest, err: Error) {
  sql_execute(o.db, "BEGIN") or_return
- defer if sql_rollback(o.db) != .None { o.quarantined = true; release_retention_result(&result); err = .Unknown }
+ local, matched, planned, failure := prepare_retention_in_transaction(o, caller, req, fingerprint, a)
+ if sql_rollback(o.db) != .None {
+  o.quarantined = true
+  release_retention_result(&local)
+  return {}, false, {}, .Unknown
+ }
+ if failure != .None { release_retention_result(&local); return {}, false, {}, failure }
+ return local, matched, planned, .None
+}
+
+@(private)
+prepare_retention_in_transaction :: proc(o: ^Owner, caller: Caller, req: Retention_Request, fingerprint: Digest, a: mem.Allocator) -> (result: Retention_Result, found: bool, digest: Digest, err: Error) {
  sql_check_authority(o.db, o.root.authority) or_return
  check_layout(o.db, o.root.authority) or_return
  result, found = replay_retention(o, caller.principal, req.request, fingerprint, a) or_return
@@ -666,35 +686,47 @@ apply_retention :: proc(o: ^Owner, caller: Caller, req: Retention_Request, a: me
  }
  sql_execute(o.db, "BEGIN IMMEDIATE") or_return
  active := true
- success := false
- defer if !success { release_retention_result(&result) }
- defer if active { if sql_rollback(o.db) != .None { o.quarantined = true } }
+ candidate: Retention_Result
+ fences: []i32
+ failure := apply_retention_in_transaction(o, caller, req, fingerprint, expected, &guard, &active, &candidate, &fences, a)
+ if active && sql_rollback(o.db) != .None {
+  o.quarantined = true
+  failure = .Unknown
+ }
+ for fd in fences { if fd >= 0 { _ = posix.close(posix.FD(fd)) } }
+ delete(fences, a)
+ if failure != .None {
+  release_retention_result(&candidate)
+  return {}, failure
+ }
+ return candidate, .None
+}
+
+// Holds acquired fences until the caller has completed the transaction.
+@(private)
+apply_retention_in_transaction :: proc(o: ^Owner, caller: Caller, req: Retention_Request, fingerprint, expected: Digest, guard: ^Operation_Guard, active: ^bool, candidate: ^Retention_Result, fences: ^[]i32, a: mem.Allocator) -> Error {
  sql_check_authority(o.db, o.root.authority) or_return
  check_layout(o.db, o.root.authority) or_return
  replay, found := replay_retention(o, caller.principal, req.request, fingerprint, a) or_return
  if found {
-  success = true
-  return replay, .None
+  candidate^ = replay
+  return .None
  }
  items, digest := plan_retention(o, req, a) or_return
  defer release_retention_items(items, a)
- if digest != expected { return {}, .Conflict }
- fences, fence_error := make([]i32, len(items), a)
- if fence_error != nil { return {}, .Out_Of_Memory }
- for &fd in fences { fd = -1 }
- defer {
-  for fd in fences { if fd >= 0 { _ = posix.close(posix.FD(fd)) } }
-  delete(fences, a)
- }
- fence_retention(o, items, fences, a) or_return
+ if digest != expected { return .Conflict }
+ allocated_fences, fence_error := make([]i32, len(items), a)
+ if fence_error != nil { return .Out_Of_Memory }
+ fences^ = allocated_fences
+ for &fd in fences^ { fd = -1 }
+ fence_retention(o, items, fences^, a) or_return
  changed := changed_targets(items)
  limits := load_limits(o.db, changed, 0) or_return
- if limits.high_water > max(i64) - changed { return {}, .Full }
- result = retention_result(items, digest, a) or_return
+ if limits.high_water > max(i64) - changed { return .Full }
+ candidate^ = retention_result(items, digest, a) or_return
  // Nothing to remove reserves no key and keeps the schema.
  if changed == 0 {
-  success = true
-  return
+  return .None
  }
  from := layout_of(o.db) or_return
  if !from.retention {
@@ -703,7 +735,7 @@ apply_retention :: proc(o: ^Owner, caller: Caller, req: Retention_Request, a: me
  retention_id := insert_retention_request(o, caller, req, fingerprint, digest, len(items)) or_return
  high_water := limits.high_water
  for &item, position in items {
-  guard_check(&guard) or_return
+  guard_check(guard) or_return
   commit: i64
   if item.decision.status == .Applied {
    commit = publish_retention(o, caller, req, &item, position, fingerprint, high_water, a) or_return
@@ -714,9 +746,8 @@ apply_retention :: proc(o: ^Owner, caller: Caller, req: Retention_Request, a: me
  check_layout(o.db, o.root.authority) or_return
  verify_retention(o, items, a) or_return
  after, still := validate_identity(o.root.store_fd, o.candidate_fd, "catalog.sqlite", false)
- if !still || after != o.identity { return {}, .Corrupt }
- commit_publication(o, &guard, &active) or_return
+ if !still || after != o.identity { return .Corrupt }
+ commit_publication(o, guard, active) or_return
  o.activation = true
- success = true
- return
+ return .None
 }

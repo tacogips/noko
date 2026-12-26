@@ -10,7 +10,7 @@ package runstate
 // Reserve_Call for the same parent key. A call is published at most once.
 // A committed stop freezes both members and no later record is legal.
 
-import fr "../flowrun"
+import fc "../flowcore"
 
 Link_Phase :: enum u8 {None, Reserved, Started, Settled, Consumed}
 
@@ -75,26 +75,26 @@ Family_View :: struct {
 
 // The only accepted shapes. Parent is literal, pass, pass. Child is a pass
 // followed by a literal, pass or fail. Edges are unconditional and local.
-family_shape :: proc(parent, child: ^fr.Plan) -> (call_step: u32, ok: bool) {
+family_shape :: proc(parent, child: ^fc.Plan) -> (call_step: u32, ok: bool) {
 	if parent == nil || child == nil || !parent.admitted || !child.admitted ||
 	   parent.n_steps != 3 || child.n_steps != 2 || parent.agents != 0 || child.agents != 0 {return 0, false}
 	s0 := parent.entry
-	r0 := fr.plan_route(parent, s0, nil)
+	r0 := fc.plan_route(parent, s0, nil)
 	if r0.kind != .Local || parent.steps[s0].succ != .Local {return 0, false}
 	s1 := r0.next
-	r1 := fr.plan_route(parent, s1, nil)
+	r1 := fc.plan_route(parent, s1, nil)
 	if r1.kind != .Local || parent.steps[s1].succ != .Local {return 0, false}
 	s2 := r1.next
-	if fr.plan_route(parent, s2, nil).kind != .Sink || parent.steps[s2].succ != .Finish {return 0, false}
+	if fc.plan_route(parent, s2, nil).kind != .Sink || parent.steps[s2].succ != .Finish {return 0, false}
 	if s0 == s1 || s1 == s2 || s0 == s2 {return 0, false}
-	if fr.plan_node_kind(parent, s0) != .Literal || fr.plan_node_kind(parent, s1) != .Pass ||
-	   fr.plan_node_kind(parent, s2) != .Pass {return 0, false}
+	if fc.plan_node_kind(parent, s0) != .Literal || fc.plan_node_kind(parent, s1) != .Pass ||
+	   fc.plan_node_kind(parent, s2) != .Pass {return 0, false}
 	c0 := child.entry
-	rc := fr.plan_route(child, c0, nil)
-	if rc.kind != .Local || child.steps[c0].succ != .Local || fr.plan_node_kind(child, c0) != .Pass {return 0, false}
+	rc := fc.plan_route(child, c0, nil)
+	if rc.kind != .Local || child.steps[c0].succ != .Local || fc.plan_node_kind(child, c0) != .Pass {return 0, false}
 	c1 := rc.next
-	if c1 == c0 || fr.plan_route(child, c1, nil).kind != .Sink || child.steps[c1].succ != .Finish {return 0, false}
-	if fr.plan_node_kind(child, c1) == .Agent {return 0, false}
+	if c1 == c0 || fc.plan_route(child, c1, nil).kind != .Sink || child.steps[c1].succ != .Finish {return 0, false}
+	if fc.plan_node_kind(child, c1) == .Agent {return 0, false}
 	return s1, true
 }
 
@@ -103,7 +103,7 @@ family_header_valid :: proc(h: Family_Header) -> bool {
 	       h.child_definition != ([32]u8{}) && h.child_policy != ([32]u8{}) &&
 	       h.child_definition != h.root.identity.definition &&
 	       h.child_policy != h.root.identity.policy &&
-	       h.input.size > 0 && h.input.size <= fr.MAX_TEXT_BYTES && h.input.hash != ([32]u8{})
+	       h.input.size > 0 && h.input.size <= fc.MAX_TEXT_BYTES && h.input.hash != ([32]u8{})
 }
 
 family_child_header :: proc(h: Family_Header) -> Header {
@@ -113,11 +113,11 @@ family_child_header :: proc(h: Family_Header) -> Header {
 	}
 }
 
-family_create :: proc(out: ^Family_Workspace, parent, child: ^fr.Plan, header: Family_Header) -> bool {
+family_create :: proc(out: ^Family_Workspace, parent, child: ^fc.Plan, header: Family_Header) -> bool {
 	if out == nil || !family_header_valid(header) {return false}
 	call, ok := family_shape(parent, child)
 	if !ok || call != header.call_step {return false}
-	literal := transmute([]u8)fr.plan_literal(parent, parent.entry)
+	literal := transmute([]u8)fc.plan_literal(parent, parent.entry)
 	if len(literal) == 0 || result_ref(literal) != header.input {return false}
 	if !create(&out.parent, parent, header.root) {return false}
 	// A reused workspace must not carry link, charge or child state from an
@@ -137,7 +137,7 @@ family_view :: proc(w: ^Family_Workspace) -> (v: Family_View, ok: bool) {
 }
 
 family_prepare :: proc(
-	current: ^Family_Workspace, parent, child: ^fr.Plan, expected: Identity, revision: u64,
+	current: ^Family_Workspace, parent, child: ^fc.Plan, expected: Identity, revision: u64,
 	sample: Sample, command: Family_Command, scratch: ^Family_Workspace,
 ) -> Family_Decision {
 	return family_propose(current, parent, child, expected, revision, sample, command, scratch, false)
@@ -146,7 +146,7 @@ family_prepare :: proc(
 // Reconstruct without launch authority. A rejected record leaves the
 // candidate unusable even on a matching prefix.
 family_apply :: proc(
-	current: ^Family_Workspace, parent, child: ^fr.Plan, record: Family_Record, scratch: ^Family_Workspace,
+	current: ^Family_Workspace, parent, child: ^fc.Plan, record: Family_Record, scratch: ^Family_Workspace,
 ) -> bool {
 	c := Family_Command{op = record.op, key = record.link.key}
 	switch record.op {
@@ -195,7 +195,7 @@ freeze_members :: proc(cur, scratch: ^Family_Workspace, rec: ^Family_Record, now
 
 @(private)
 family_propose :: proc(
-	cur: ^Family_Workspace, pp, cp: ^fr.Plan, expected: Identity, revision: u64,
+	cur: ^Family_Workspace, pp, cp: ^fc.Plan, expected: Identity, revision: u64,
 	sample: Sample, cmd: Family_Command, scratch: ^Family_Workspace, replay: bool,
 ) -> Family_Decision {
 	if cur == nil || scratch == nil || scratch == cur || pp == nil || cp == nil || !pp.admitted || !cp.admitted ||

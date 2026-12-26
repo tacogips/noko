@@ -9,125 +9,119 @@ package gmail
 // is the production code and nothing is replaced.
 
 import "core:fmt"
-import "core:net"
 import "core:strings"
 import "core:testing"
-import "core:thread"
+import "core:time"
 
-@(private = "file")
-test_key :: proc() -> string {
-	req, _ := parse({"collect", "--account", "acct1", "--q", "x"})
-	return collection_key("p1", req, context.temp_allocator)
+// The key of the collection "x". The caller stops on false.
+@(private)
+test_key :: proc(t: ^testing.T, loc := #caller_location) -> (string, bool) {
+	_, key, ok := scenario(t, "collect", "x", loc = loc)
+	return key, ok
 }
 
-@(private = "file")
+@(private)
 db_path :: proc(root: string) -> string {
 	return fmt.tprintf("%s/gmail.db", root)
 }
 
-@(private = "file")
-loaded :: proc(t: ^testing.T, s: ^Store, key: string) -> Collection {
-	c, found, st := store_load(s, key, context.allocator)
-	testing.expect(t, found)
-	testing.expect_value(t, st, Status.Ok)
-	return c
-}
-
-@(private = "file")
-expect_state :: proc(t: ^testing.T, s: ^Store, key: string, gen: u64, rows, atts, consumed: int, cursor: string) {
-	c := loaded(t, s, key)
-	defer collection_destroy(&c)
-	testing.expect_value(t, c.gen, gen)
-	testing.expect_value(t, len(c.rows), rows)
-	testing.expect_value(t, len(c.attachments), atts)
-	testing.expect_value(t, len(c.cursors), consumed)
-	testing.expect_value(t, c.cursor, cursor)
-}
-
-// One page staged in memory against the durable head and not yet written.
-@(private = "file")
-Staged :: struct {
-	coll:   Collection,
-	page:   Page,
-	before: u64,
-}
-
-@(private = "file")
-stage :: proc(t: ^testing.T, s: ^Store, key: string, rows: []Item, next: string, atts: []Attachment) -> Staged {
-	c := loaded(t, s, key)
-	// The page borrows its cursor, so it must not point into c.
-	pg := Page {
-		gen         = c.gen,
-		cursor      = strings.clone(c.cursor, context.temp_allocator),
-		items       = rows,
-		next        = next,
-		attachments = atts,
-	}
-	before := c.gen
-	testing.expect_value(t, page_commit(&c, pg, .Granted, false), Status.Ok)
-	return Staged{c, pg, before}
-}
-
-// stage_commit stages one page and writes it. uncertain is the store's own
-// report that the commit may or may not be durable.
-@(private = "file")
-stage_commit :: proc(t: ^testing.T, s: ^Store, key: string, rows: []Item, next: string, atts: []Attachment) -> (st: Status, uncertain: bool) {
-	staged := stage(t, s, key, rows, next, atts)
-	defer collection_destroy(&staged.coll)
-	return store_commit_page(s, key, staged.before, staged.page, &staged.coll)
-}
-
-@(private = "file")
-expect_usage :: proc(t: ^testing.T, s: ^Store, key: string, requests, bytes, refs, pend_requests, pend_bytes: u64) {
+@(private)
+expect_usage :: proc(t: ^testing.T, s: ^Store, key: string, requests, bytes, refs, pend_requests, pend_bytes: u64) -> bool {
 	u, st := usage_read(s, key)
-	testing.expect_value(t, st, Status.Ok)
-	testing.expect_value(t, u.requests, requests)
-	testing.expect_value(t, u.bytes, bytes)
-	testing.expect_value(t, u.refs, refs)
-	testing.expect_value(t, u.pend_requests, pend_requests)
-	testing.expect_value(t, u.pend_bytes, pend_bytes)
+	// A row that was not read has no charges to compare.
+	if !testing.expect_value(t, st, Status.Ok) {return false}
+	ok := testing.expect_value(t, u.requests, requests)
+	ok = testing.expect_value(t, u.bytes, bytes) && ok
+	ok = testing.expect_value(t, u.refs, refs) && ok
+	ok = testing.expect_value(t, u.pend_requests, pend_requests) && ok
+	ok = testing.expect_value(t, u.pend_bytes, pend_bytes) && ok
+	return ok
 }
 
-@(test)
-store_persists_attachments_and_reloads_the_same_digest_after_reopen :: proc(t: ^testing.T) {
+// A page whose ids and keys arrive in reverse, all of them before the committed
+// ones, reloads in the order of storage and matches what was merged in memory.
+@(private = "file")
+reversed_page_reloads :: proc(t: ^testing.T) {
+	root := make_root(t)
+	defer drop_root(root)
+	key, keyed := test_key(t)
+	if !keyed {return}
+	s, st := store_open(db_path(root), true)
+	if !testing.expect_value(t, st, Status.Ok) {return}
+	defer store_close(&s)
+	if !testing.expect_value(t, store_create(&s, key), Status.Ok) {return}
+	prefix := [?]Attachment{att_of("y", "k1", "1"), att_of("z", "k1", "1")}
+	if !stage_commit(t, &s, key, {item_of("y", "t1"), item_of("z", "t1")}, "p2", prefix[:]) {return}
+	added := [?]Attachment{att_of("b", "k2", "2"), att_of("b", "k1", "1"), att_of("a", "k2", "2"), att_of("a", "k1", "1")}
+	rows := [?]Item{item_of("b", "t1"), item_of("a", "t1")}
+	staged, ok := stage(t, &s, key, rows[:], "", added[:])
+	if !ok {return}
+	defer collection_destroy(&staged.coll)
+	wrote, uncertain := store_commit_page(&s, key, staged.before, staged.page, &staged.coll)
+	testing.expect_value(t, wrote, Status.Ok)
+	testing.expect(t, !uncertain)
+	if !may_continue(wrote, uncertain, .Ok) {return}
+	testing.expect_value(t, added[0].message, "b")
+	d, dok := loaded(t, &s, key)
+	defer collection_destroy(&d)
+	if !dok {return}
+	testing.expect(t, same_collection(&staged.coll, &d))
+	same_digests(&d, &staged.coll, context.temp_allocator, context.temp_allocator, t, report_to_test)
+	if !testing.expect_value(t, len(d.attachments), 6) {return}
+	order := [?][2]string{{"a", "k1"}, {"a", "k2"}, {"b", "k1"}, {"b", "k2"}, {"y", "k1"}, {"z", "k1"}}
+	for want, i in order {
+		testing.expect(t, d.attachments[i].message == want[0] && d.attachments[i].key == want[1])
+	}
+	// The head that was written is the one a reconciliation looks for.
+	outcome, unchanged := reconcile_head(&s, key, staged.before, &staged.coll)
+	testing.expect_value(t, outcome, Status.Ok)
+	testing.expect(t, !unchanged)
+}
+
+// Two pages, a reload on a fresh read only handle and rows that do not parse.
+// Every step that a later one needs is judged, and stops the scenario.
+@(private = "file")
+restart_reloads :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
 	want := ""
 	{
-		s, st := store_open(path, true)
-		testing.expect_value(t, st, Status.Ok)
+		s, st := calls_open(calls, path, true)
+		if !needed(st == .Ok, "the store does not open", calls.data, calls.report) {return}
 		defer store_close(&s)
-		testing.expect_value(t, store_create(&s, key), Status.Ok)
+		if !needed(store_create(&s, key) == .Ok, "there is no new head", calls.data, calls.report) {return}
 		first := [?]Attachment{att_of("A", "att1", "1"), att_of("B", "p.1", "1")}
-		wrote, uncertain := stage_commit(t, &s, key, {item_of("A", "t1"), item_of("B", "t1")}, "p2", first[:])
-		testing.expect_value(t, wrote, Status.Ok)
-		testing.expect(t, !uncertain)
+		if !stage_commit(t, &s, key, {item_of("A", "t1"), item_of("B", "t1")}, "p2", first[:]) {return}
 		// Page two repeats A with other attachments and adds C. Only C keeps its own.
 		changed := att_of("A", "att1", "1")
 		changed.summary = "changed"
 		second := [?]Attachment{changed, att_of("A", "att2", "2"), att_of("C", "att1", "1")}
-		wrote, uncertain = stage_commit(t, &s, key, {item_of("A", "t1"), item_of("C", "t2")}, "", second[:])
-		testing.expect_value(t, wrote, Status.Ok)
-		testing.expect(t, !uncertain)
-		c := loaded(t, &s, key)
+		if !stage_commit(t, &s, key, {item_of("A", "t1"), item_of("C", "t2")}, "", second[:]) {return}
+		c, found, lst := calls_load(calls, &s, key)
 		defer collection_destroy(&c)
-		want = digest(&c, context.temp_allocator)
+		if !loaded_head(found, lst, calls.data, calls.report) {return}
+		rendered_it: bool
+		want, rendered_it = kept_digest(&c, context.temp_allocator, calls.data, calls.report)
+		if !rendered_it {return}
 	}
 	// A read only handle opened later sees exactly the committed prefix.
-	r, rst := store_open(path, false)
-	testing.expect_value(t, rst, Status.Ok)
+	r, rst := calls_open(calls, path, false)
+	if !needed(rst == .Ok, "the store does not reopen", calls.data, calls.report) {return}
 	defer store_close(&r)
-	d := loaded(t, &r, key)
+	d, dfound, dst := calls_load(calls, &r, key)
 	defer collection_destroy(&d)
-	testing.expect_value(t, digest(&d, context.temp_allocator), want)
+	if !loaded_head(dfound, dst, calls.data, calls.report) {return}
+	if !needed(len(d.rows) == 3 && len(d.attachments) == 3, "the head holds other counts", calls.data, calls.report) {return}
+	at, found := find_attachment(&d, "A", "att1")
+	if !needed(found, "the head lost an attachment", calls.data, calls.report) {return}
+	got, rendered_it := kept_digest(&d, context.temp_allocator, calls.data, calls.report)
+	if !rendered_it {return}
+	testing.expect_value(t, got, want)
 	testing.expect_value(t, d.gen, u64(2))
 	testing.expect(t, d.done)
-	testing.expect_value(t, len(d.rows), 3)
-	testing.expect_value(t, len(d.attachments), 3)
-	at, found := find_attachment(&d, "A", "att1")
-	testing.expect(t, found)
 	testing.expect_value(t, d.attachments[at].summary, "abc")
 	testing.expect_value(t, d.attachments[at].status, Part_Status.Extracted)
 	_, extra := find_attachment(&d, "A", "att2")
@@ -136,849 +130,793 @@ store_persists_attachments_and_reloads_the_same_digest_after_reopen :: proc(t: ^
 
 	// A stored row that does not parse is a storage failure, never a skipped row.
 	w, wst := store_open(path, true)
-	testing.expect_value(t, wst, Status.Ok)
+	if !testing.expect_value(t, wst, Status.Ok) {return}
 	defer store_close(&w)
 	corrupt := [?]string {
 		"UPDATE attachments SET status='bogus' WHERE message='A'",
 		"UPDATE attachments SET status='extracted' WHERE message='A'; UPDATE attachments SET size=-1 WHERE message='A'",
 		"UPDATE attachments SET size=2147483648 WHERE message='A'",
+		// SQLite would read these as 3 and 2.
+		"UPDATE attachments SET size='3x' WHERE message='A'",
+		"UPDATE attachments SET size=2.5 WHERE message='A'",
+		// The same after a row that is sound.
+		"UPDATE attachments SET size=3 WHERE message='A'; UPDATE attachments SET size='3x' WHERE message='B'",
+		"UPDATE attachments SET size=2.5 WHERE message='B'",
 	}
 	for sql in corrupt {
 		testing.expectf(t, exec(&w, sql), "setup %s", sql)
-		_, loaded_back, lst := store_load(&w, key, context.allocator)
+		broken, loaded_back, lst := store_load(&w, key, context.allocator)
 		testing.expectf(t, !loaded_back && lst == .Storage, "%s gave %v", sql, lst)
+		collection_destroy(&broken)
+	}
+	// Both ends of the range are read.
+	if !testing.expect(t, exec(&w, "UPDATE attachments SET size=0 WHERE message='A'; UPDATE attachments SET size=2147483647 WHERE message='B'")) {return}
+	ends, eok := loaded(t, &w, key)
+	defer collection_destroy(&ends)
+	if !eok || !testing.expect_value(t, len(ends.attachments), 3) {return}
+	testing.expect_value(t, ends.attachments[0].size, 0)
+	testing.expect_value(t, ends.attachments[1].size, MAX_COUNT)
+}
+
+// The restart as it is, and then with one fault at each step that the next one
+// depends on.
+@(private = "file")
+check_restart :: proc(t: ^testing.T) {
+	clean := Calls{report = report_to_test, data = t}
+	restart_reloads(t, &clean)
+	testing.expect(t, clean.opens == 2 && clean.loads == 2, "another number of store calls")
+	Row :: struct {
+		fault:            Fault,
+		at, opens, loads: int,
+	}
+	rows := [?]Row {
+		{.Open_Failed, 1, 1, 0},
+		{.Head_Missing, 1, 1, 1},
+		{.Open_Failed, 2, 2, 1},
+		{.Head_Missing, 2, 2, 2},
+		{.Head_Failed, 2, 2, 2},
+		{.Parts_Dropped, 2, 2, 2},
+		{.Parts_Renamed, 2, 2, 2},
+	}
+	for row in rows {
+		reports := 0
+		calls := Calls{report = count_report, data = &reports, fault = row.fault, at = row.at}
+		restart_reloads(t, &calls)
+		testing.expectf(t, reports == 1 && calls.opens == row.opens && calls.loads == row.loads,
+			"%v at %d: %d reports, %d opens, %d loads", row.fault, row.at, reports, calls.opens, calls.loads)
 	}
 }
 
 @(test)
-injected_write_failure_before_commit_rolls_back_rows_attachments_and_cursors :: proc(t: ^testing.T) {
+store_persists_attachments_and_reloads_the_same_digest_after_reopen :: proc(t: ^testing.T) {
+	reversed_page_reloads(t)
+	check_restart(t)
+}
+
+// Each refused statement rolls the whole page back.
+@(private = "file")
+rollback_scenario :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
 	s, st := store_open(db_path(root), true)
-	testing.expect_value(t, st, Status.Ok)
+	if !testing.expect_value(t, st, Status.Ok) {return}
 	defer store_close(&s)
-	testing.expect_value(t, store_create(&s, key), Status.Ok)
+	if !testing.expect_value(t, store_create(&s, key), Status.Ok) {return}
 	atts := [?]Attachment{att_of("A", "att1", "1")}
+	// A page offered to the store. On false the scenario stops.
+	offer :: proc(t: ^testing.T, c: ^Calls, s: ^Store, key: string, rows: []Item, next: string, atts: []Attachment, want := Status.Ok) -> bool {
+		c.commits += 1
+		return stage_commit(t, s, key, rows, next, atts, want)
+	}
 
 	// The second row fails after the head and the first row were written.
-	testing.expect(t, exec(&s, "CREATE TRIGGER fail_row BEFORE INSERT ON rows WHEN NEW.id='bad' BEGIN SELECT RAISE(ABORT,'injected'); END"))
-	wrote, uncertain := stage_commit(t, &s, key, {item_of("A", "t1"), item_of("bad", "t1")}, "p2", atts[:])
-	testing.expect_value(t, wrote, Status.Storage)
-	testing.expect(t, !uncertain)
+	if !calls_statement(calls, &s, "CREATE TRIGGER fail_row BEFORE INSERT ON rows WHEN NEW.id='bad' BEGIN SELECT RAISE(ABORT,'injected'); END") {return}
+	if !offer(t, calls, &s, key, {item_of("A", "t1"), item_of("bad", "t1")}, "p2", atts[:], .Storage) {return}
 	expect_state(t, &s, key, 0, 0, 0, 0, "")
-	testing.expect(t, exec(&s, "DROP TRIGGER fail_row"))
+	if !calls_statement(calls, &s, "DROP TRIGGER fail_row") {return}
 
 	// An attachment fails after its row was written.
-	testing.expect(t, exec(&s, "CREATE TRIGGER fail_att BEFORE INSERT ON attachments WHEN NEW.att='boom' BEGIN SELECT RAISE(ABORT,'injected'); END"))
+	if !calls_statement(calls, &s, "CREATE TRIGGER fail_att BEFORE INSERT ON attachments WHEN NEW.att='boom' BEGIN SELECT RAISE(ABORT,'injected'); END") {return}
 	boom := [?]Attachment{att_of("A", "boom", "1")}
-	wrote, uncertain = stage_commit(t, &s, key, {item_of("A", "t1")}, "p2", boom[:])
-	testing.expect_value(t, wrote, Status.Storage)
-	testing.expect(t, !uncertain)
+	if !offer(t, calls, &s, key, {item_of("A", "t1")}, "p2", boom[:], .Storage) {return}
 	expect_state(t, &s, key, 0, 0, 0, 0, "")
-	testing.expect(t, exec(&s, "DROP TRIGGER fail_att"))
+	if !calls_statement(calls, &s, "DROP TRIGGER fail_att") {return}
 
 	// A good page lands, then later failures leave it exactly as it was.
-	wrote, uncertain = stage_commit(t, &s, key, {item_of("A", "t1")}, "p2", atts[:])
-	testing.expect_value(t, wrote, Status.Ok)
-	testing.expect(t, !uncertain)
+	if !offer(t, calls, &s, key, {item_of("A", "t1")}, "p2", atts[:]) {return}
 	expect_state(t, &s, key, 1, 1, 1, 0, "p2")
 	next_atts := [?]Attachment{att_of("B", "att1", "1")}
-	testing.expect(t, exec(&s, "CREATE TRIGGER fail_cursor BEFORE INSERT ON cursors BEGIN SELECT RAISE(ABORT,'injected'); END"))
-	wrote, uncertain = stage_commit(t, &s, key, {item_of("B", "t1")}, "p3", next_atts[:])
-	testing.expect_value(t, wrote, Status.Storage)
-	testing.expect(t, !uncertain)
+	if !calls_statement(calls, &s, "CREATE TRIGGER fail_cursor BEFORE INSERT ON cursors BEGIN SELECT RAISE(ABORT,'injected'); END") {return}
+	if !offer(t, calls, &s, key, {item_of("B", "t1")}, "p3", next_atts[:], .Storage) {return}
 	expect_state(t, &s, key, 1, 1, 1, 0, "p2")
-	testing.expect(t, exec(&s, "DROP TRIGGER fail_cursor"))
-	testing.expect(t, exec(&s, "CREATE TRIGGER fail_head BEFORE UPDATE ON heads BEGIN SELECT RAISE(ABORT,'injected'); END"))
-	wrote, uncertain = stage_commit(t, &s, key, {item_of("B", "t1")}, "p3", next_atts[:])
-	testing.expect_value(t, wrote, Status.Storage)
-	testing.expect(t, !uncertain)
+	if !calls_statement(calls, &s, "DROP TRIGGER fail_cursor") {return}
+	if !calls_statement(calls, &s, "CREATE TRIGGER fail_head BEFORE UPDATE ON heads BEGIN SELECT RAISE(ABORT,'injected'); END") {return}
+	if !offer(t, calls, &s, key, {item_of("B", "t1")}, "p3", next_atts[:], .Storage) {return}
 	expect_state(t, &s, key, 1, 1, 1, 0, "p2")
-	testing.expect(t, exec(&s, "DROP TRIGGER fail_head"))
+	if !calls_statement(calls, &s, "DROP TRIGGER fail_head") {return}
 
 	// Nothing of the failed pages lingers. The same page now commits once.
-	wrote, uncertain = stage_commit(t, &s, key, {item_of("B", "t1")}, "p3", next_atts[:])
-	testing.expect_value(t, wrote, Status.Ok)
-	testing.expect(t, !uncertain)
+	if !offer(t, calls, &s, key, {item_of("B", "t1")}, "p3", next_atts[:]) {return}
 	expect_state(t, &s, key, 2, 2, 2, 1, "p3")
 }
 
 @(test)
-busy_writer_is_refused_without_writing_and_the_page_commits_later :: proc(t: ^testing.T) {
+injected_write_failure_before_commit_rolls_back_rows_attachments_and_cursors :: proc(t: ^testing.T) {
+	clean := Calls{report = report_to_test, data = t}
+	rollback_scenario(t, &clean)
+	testing.expect(t, clean.statements == 8 && clean.commits == 6, "another number of steps")
+	// Statement at is refused after commits pages were offered.
+	Row :: struct {
+		at, commits: int,
+	}
+	for row in ([]Row{{1, 0}, {2, 1}, {3, 1}, {4, 2}, {5, 3}, {6, 4}, {7, 4}, {8, 5}}) {
+		reports := 0
+		calls := Calls{report = count_report, data = &reports, fault = .Statement_Refused, at = row.at}
+		rollback_scenario(t, &calls)
+		testing.expectf(t, reports == 1 && calls.statements == row.at && calls.commits == row.commits,
+			"statement %d: %d reports, %d statements, %d pages", row.at, reports, calls.statements, calls.commits)
+	}
+}
+
+// The contention itself: the page is offered only while the other writer holds
+// the database, and again only after it has let go.
+@(private = "file")
+busy_writer :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
-	key := test_key()
-	a, ast := store_open(db_path(root), true)
-	testing.expect_value(t, ast, Status.Ok)
+	key, keyed := test_key(t)
+	if !keyed {return}
+	a, ast := calls_open(calls, db_path(root), true)
+	if !needed(ast == .Ok, "the store does not open", calls.data, calls.report) {return}
 	defer store_close(&a)
-	b, bst := store_open(db_path(root), true)
-	testing.expect_value(t, bst, Status.Ok)
+	// Closing also ends a lock that a refused ROLLBACK left.
+	b, bst := calls_open(calls, db_path(root), true)
+	if !needed(bst == .Ok, "the other writer does not open", calls.data, calls.report) {return}
 	defer store_close(&b)
-	testing.expect_value(t, store_create(&a, key), Status.Ok)
+	if !needed(calls_create(calls, &a, key) == .Ok, "there is no new head", calls.data, calls.report) {return}
 	// Another writer holds the database for longer than the busy timeout.
-	testing.expect(t, exec(&b, "BEGIN IMMEDIATE"))
-	wrote, uncertain := stage_commit(t, &a, key, {item_of("A", "t1")}, "p2", nil)
-	testing.expect_value(t, wrote, Status.Storage)
+	if !calls_begin(calls, &b, "BEGIN IMMEDIATE") {return}
 	// A refused BEGIN wrote nothing, so the outcome is known, not uncertain.
-	testing.expect(t, !uncertain)
-	testing.expect(t, exec(&b, "ROLLBACK"))
+	calls.commits += 1
+	if !stage_commit(t, &a, key, {item_of("A", "t1")}, "p2", nil, .Storage) {return}
+	if !calls_rollback(calls, &b) {return}
 	expect_state(t, &a, key, 0, 0, 0, 0, "")
-	wrote, uncertain = stage_commit(t, &a, key, {item_of("A", "t1")}, "p2", nil)
-	testing.expect_value(t, wrote, Status.Ok)
-	testing.expect(t, !uncertain)
+	calls.commits += 1
+	if !stage_commit(t, &a, key, {item_of("A", "t1")}, "p2", nil) {return}
 	expect_state(t, &b, key, 1, 1, 0, 0, "p2")
 }
 
 @(test)
-lost_commit_is_reconciled_from_the_durable_head_on_a_fresh_handle :: proc(t: ^testing.T) {
+busy_writer_is_refused_without_writing_and_the_page_commits_later :: proc(t: ^testing.T) {
+	clean := Calls{report = report_to_test, data = t}
+	busy_writer(t, &clean)
+	testing.expect(t, clean.begins == 1 && clean.rollbacks == 1 && clean.commits == 2, "another number of steps")
+	Row :: struct {
+		fault:                 Fault,
+		begins, rolls, offers: int,
+	}
+	for row in ([]Row{{.Begin_Refused, 1, 0, 0}, {.Rollback_Refused, 1, 1, 1}}) {
+		reports := 0
+		calls := Calls{report = count_report, data = &reports, fault = row.fault, at = 1}
+		busy_writer(t, &calls)
+		testing.expectf(t, reports == 1 && calls.begins == row.begins && calls.rollbacks == row.rolls && calls.commits == row.offers,
+			"%v: %d reports, %d begins, %d rollbacks, %d pages", row.fault, reports, calls.begins, calls.rollbacks, calls.commits)
+	}
+}
+
+// The ordinary setup commit that a run of the scenario blocks.
+@(private = "file")
+Block :: enum {
+	None,
+	Landed,
+	Moved,
+}
+
+// Writes a staged page. The scenario may go on only on true.
+@(private = "file")
+setup_commit :: proc(t: ^testing.T, s: ^Store, key: string, staged: ^Staged, blocked: bool, loc := #caller_location) -> bool {
+	wrote, uncertain := store_commit_page(s, key, staged.before, staged.page, &staged.coll)
+	testing.expect_value(t, wrote, blocked ? Status.Storage : Status.Ok, loc = loc)
+	testing.expect(t, !uncertain, "the outcome of the commit is unknown", loc = loc)
+	return may_continue(wrote, uncertain, .Ok)
+}
+
+// Returns how many of the two setup commits landed. It stops after the first
+// that does not, with the durable head checked on a fresh handle.
+@(private = "file")
+lost_commit :: proc(t: ^testing.T, block: Block) -> (landed_commits: int) {
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
 	s, st := store_open(path, true)
-	testing.expect_value(t, st, Status.Ok)
+	if !testing.expect_value(t, st, Status.Ok) {return}
 	defer store_close(&s)
-	testing.expect_value(t, store_create(&s, key), Status.Ok)
-	// Staged pages borrow these rows until the end of the test.
+	if !testing.expect_value(t, store_create(&s, key), Status.Ok) {return}
+	// Staged pages borrow these rows until the end of the scenario.
 	rows_a := [?]Item{item_of("A", "t1")}
 	rows_b := [?]Item{item_of("B", "t1")}
 	rows_lost := [?]Item{item_of("lost", "t1")}
+	if block != .None {
+		sql := block == .Landed \
+			? "CREATE TRIGGER block_setup BEFORE INSERT ON rows WHEN NEW.id='A' BEGIN SELECT RAISE(ABORT,'injected'); END" \
+			: "CREATE TRIGGER block_setup BEFORE INSERT ON rows WHEN NEW.id='B' BEGIN SELECT RAISE(ABORT,'injected'); END"
+		if !testing.expect(t, exec(&s, sql), "block") {return}
+	}
 
 	// The page landed and its reply was lost. A reopened handle proves it.
-	landed := stage(t, &s, key, rows_a[:], "p2", nil)
+	landed, lok := stage(t, &s, key, rows_a[:], "p2", nil)
+	if !lok {return}
 	defer collection_destroy(&landed.coll)
-	wrote, uncertain := store_commit_page(&s, key, landed.before, landed.page, &landed.coll)
-	testing.expect_value(t, wrote, Status.Ok)
-	testing.expect(t, !uncertain)
+	if !setup_commit(t, &s, key, &landed, block == .Landed) {
+		r, rst := store_open(path, false)
+		if !testing.expect_value(t, rst, Status.Ok) {return}
+		defer store_close(&r)
+		expect_state(t, &r, key, 0, 0, 0, 0, "")
+		return
+	}
+	landed_commits = 1
 	f1, f1st := store_open(path, true)
-	testing.expect_value(t, f1st, Status.Ok)
+	if !testing.expect_value(t, f1st, Status.Ok) {return}
 	defer store_close(&f1)
-	testing.expect_value(t, store_reconcile(&f1, key, landed.before, landed.page), Status.Ok)
+	testing.expect_value(t, store_reconcile(&f1, key, landed.before, &landed.coll), Status.Ok)
 	// A head that holds another continuation than the page is not this page.
-	other_next := landed.page
-	other_next.next = "zzz"
-	testing.expect_value(t, store_reconcile(&f1, key, landed.before, other_next), Status.Stale)
-	ended := landed.page
-	ended.next = ""
-	testing.expect_value(t, store_reconcile(&f1, key, landed.before, ended), Status.Stale)
+	// Read only copies that share the storage of landed.coll.
+	other_next := landed.coll
+	other_next.cursor = "zzz"
+	testing.expect_value(t, store_reconcile(&f1, key, landed.before, &other_next), Status.Stale)
+	ended := landed.coll
+	ended.cursor, ended.done = "", true
+	testing.expect_value(t, store_reconcile(&f1, key, landed.before, &ended), Status.Stale)
 
 	// A page that never landed: the head did not move, so the read repeats.
-	never := stage(t, &s, key, rows_b[:], "p3", nil)
+	never, nok := stage(t, &s, key, rows_b[:], "p3", nil)
+	if !nok {return}
 	defer collection_destroy(&never.coll)
-	testing.expect_value(t, store_reconcile(&f1, key, never.before, never.page), Status.Storage)
+	testing.expect_value(t, store_reconcile(&f1, key, never.before, &never.coll), Status.Storage)
 	expect_state(t, &f1, key, 1, 1, 0, 0, "p2")
 	// The head moved past the page. Another writer got further.
-	wrote, uncertain = store_commit_page(&s, key, never.before, never.page, &never.coll)
-	testing.expect_value(t, wrote, Status.Ok)
-	testing.expect(t, !uncertain)
-	testing.expect_value(t, store_reconcile(&f1, key, landed.before, landed.page), Status.Stale)
+	if !setup_commit(t, &s, key, &never, block == .Moved) {
+		expect_state(t, &f1, key, 1, 1, 0, 0, "p2")
+		return
+	}
+	landed_commits = 2
+	testing.expect_value(t, store_reconcile(&f1, key, landed.before, &landed.coll), Status.Stale)
 	// A page the head does not know at all.
-	testing.expect_value(t, store_reconcile(&f1, "no-such-key", 0, landed.page), Status.Storage)
+	testing.expect_value(t, store_reconcile(&f1, "no-such-key", 0, &landed.coll), Status.Storage)
 	expect_state(t, &f1, key, 2, 2, 0, 1, "p3")
 
 	// A real failed COMMIT. A deferred foreign key is violated at the end of the
 	// transaction, so every statement succeeds and only COMMIT fails. The store
 	// must report the outcome as uncertain and leave the head where it was.
-	testing.expect(t, exec(&s, "PRAGMA foreign_keys=ON"))
-	testing.expect(t, exec(&s, "CREATE TABLE nowhere(id INTEGER PRIMARY KEY)"))
-	testing.expect(t, exec(&s, "CREATE TABLE pin(id INTEGER PRIMARY KEY REFERENCES nowhere(id) DEFERRABLE INITIALLY DEFERRED)"))
-	testing.expect(t, exec(&s, "CREATE TRIGGER lose_commit AFTER INSERT ON rows WHEN NEW.id='lost' BEGIN INSERT INTO pin(id) VALUES(1); END"))
-	doomed := stage(t, &s, key, rows_lost[:], "p4", nil)
+	for sql in ([]string {
+		"PRAGMA foreign_keys=ON",
+		"CREATE TABLE nowhere(id INTEGER PRIMARY KEY)",
+		"CREATE TABLE pin(id INTEGER PRIMARY KEY REFERENCES nowhere(id) DEFERRABLE INITIALLY DEFERRED)",
+		"CREATE TRIGGER lose_commit AFTER INSERT ON rows WHEN NEW.id='lost' BEGIN INSERT INTO pin(id) VALUES(1); END",
+	}) {
+		if !testing.expectf(t, exec(&s, sql), "setup %s", sql) {return}
+	}
+	doomed, dok := stage(t, &s, key, rows_lost[:], "p4", nil)
+	if !dok {return}
 	defer collection_destroy(&doomed.coll)
-	wrote, uncertain = store_commit_page(&s, key, doomed.before, doomed.page, &doomed.coll)
+	wrote, uncertain := store_commit_page(&s, key, doomed.before, doomed.page, &doomed.coll)
 	testing.expect_value(t, wrote, Status.Storage)
 	testing.expect(t, uncertain)
+	if wrote != .Storage || !uncertain {return}
+	// The writer of an unknown outcome is retired.
+	store_close(&s)
 	f2, f2st := store_open(path, true)
-	testing.expect_value(t, f2st, Status.Ok)
+	if !testing.expect_value(t, f2st, Status.Ok) {return}
 	defer store_close(&f2)
-	testing.expect_value(t, store_reconcile(&f2, key, doomed.before, doomed.page), Status.Storage)
+	testing.expect_value(t, store_reconcile(&f2, key, doomed.before, &doomed.coll), Status.Storage)
 	expect_state(t, &f2, key, 2, 2, 0, 1, "p3")
-	// With the fault removed the same page commits and reconciles as landed.
-	testing.expect(t, exec(&s, "DROP TRIGGER lose_commit"))
-	testing.expect(t, exec(&s, "PRAGMA foreign_keys=OFF"))
-	retry := stage(t, &s, key, rows_lost[:], "p4", nil)
-	defer collection_destroy(&retry.coll)
-	wrote, uncertain = store_commit_page(&s, key, retry.before, retry.page, &retry.coll)
-	testing.expect_value(t, wrote, Status.Ok)
-	testing.expect(t, !uncertain)
-	testing.expect_value(t, store_reconcile(&f2, key, retry.before, retry.page), Status.Ok)
-	expect_state(t, &f2, key, 3, 3, 0, 2, "p4")
 
-	reconcile_returns_the_borrow_only_when_proven(t)
+	// With the fault removed a fresh writer commits the same page once. Foreign
+	// keys are off on a new connection.
+	w, wst := store_open(path, true)
+	if !testing.expect_value(t, wst, Status.Ok) {return}
+	defer store_close(&w)
+	if !testing.expect(t, exec(&w, "DROP TRIGGER lose_commit"), "drop") {return}
+	retry, rok := stage(t, &w, key, rows_lost[:], "p4", nil)
+	if !rok {return}
+	defer collection_destroy(&retry.coll)
+	if !setup_commit(t, &w, key, &retry, false) {return}
+	testing.expect_value(t, store_reconcile(&f2, key, retry.before, &retry.coll), Status.Ok)
+	expect_state(t, &f2, key, 3, 3, 0, 2, "p4")
+	return
+}
+
+@(test)
+lost_commit_is_reconciled_from_the_durable_head_on_a_fresh_handle :: proc(t: ^testing.T) {
+	testing.expect_value(t, lost_commit(t, .Landed), 0)
+	testing.expect_value(t, lost_commit(t, .Moved), 1)
+	testing.expect_value(t, lost_commit(t, .None), 2)
+
+	check_refused_staging(t)
+	check_borrow_reconciliation(t)
+	reconcile_refuses_the_page_of_another_writer(t)
+	reconcile_refuses_a_competing_final_page(t)
+}
+
+// The budget row, read once and judged. False, after one report, when it was
+// not read or holds other totals: nothing may follow.
+@(private = "file")
+ledger_totals :: proc(calls: ^Calls, s: ^Store, key: string, requests, bytes, refs, pend_requests, pend_bytes: u64, loc := #caller_location) -> (Usage, bool) {
+	u, st := usage_read(s, key)
+	as_left := st == .Ok && u.requests == requests && u.bytes == bytes && u.refs == refs && u.pend_requests == pend_requests && u.pend_bytes == pend_bytes
+	return u, calls_step(calls, as_left, "the budget row is not what the step left", loc)
+}
+
+// ledger_reserve with its expected answer, a grant of zero for a refusal. False
+// after one report.
+@(private = "file")
+reserved :: proc(calls: ^Calls, l: ^Ledger, bytes, grant: int, want := Status.Ok, exact := false, loc := #caller_location) -> bool {
+	granted, st := ledger_reserve(l, bytes, exact)
+	return calls_step(calls, st == want && granted == grant, "the reservation answered otherwise", loc)
+}
+
+@(private = "file")
+crash_recovery :: proc(t: ^testing.T, calls: ^Calls) {
+	root := make_root(t)
+	defer drop_root(root)
+	path := db_path(root)
+	key, keyed := test_key(t)
+	if !keyed {return}
+	first, fst := store_open(path, true)
+	defer store_close(&first)
+	if !calls_step(calls, fst == .Ok, "the store does not open") {return}
+	if !calls_step(calls, store_create(&first, key) == .Ok, "there is no new head") {return}
+	l1: Ledger
+	if !calls_step(calls, ledger_begin(&l1, &first, key, 0) == .Ok, "the ledger does not begin") {return}
+	if !reserved(calls, &l1, 5000, 5000) {return}
+	// The reservation is durable before the request would leave.
+	opened, held := ledger_totals(calls, &first, key, 0, 0, 0, 1, 5000)
+	if !held {return}
+
+	// The run dies here with no settle. A new process opens the file and begins.
+	second, sst := store_open(path, true)
+	defer store_close(&second)
+	if !calls_step(calls, sst == .Ok, "the store does not reopen") {return}
+	l2: Ledger
+	if !calls_step(calls, ledger_begin(&l2, &second, key, 0) == .Ok, "the recovery does not begin") {return}
+	// The unsettled request is charged in full and the epoch moves on.
+	recovered, charged := ledger_totals(calls, &second, key, 1, 5000, 0, 0, 0)
+	if !charged {return}
+	if !calls_step(calls, recovered.epoch == opened.epoch + 1, "the epoch did not advance once") {return}
+	// A late reply of the dead run cannot charge a second time or dispatch more.
+	if !calls_step(calls, ledger_settle(&l1, 10, false) == .Stale, "the dead run settled") {return}
+	if _, same := ledger_totals(calls, &second, key, 1, 5000, 0, 0, 0); !same {return}
+	if !reserved(calls, &l1, 10, 0, .Stale) {return}
+	if _, same := ledger_totals(calls, &second, key, 1, 5000, 0, 0, 0); !same {return}
+	// The recovered run carries on from the recorded use.
+	if !reserved(calls, &l2, 100, 100) {return}
+	if !calls_step(calls, ledger_settle(&l2, 40, false) == .Ok, "the reply is not settled") {return}
+	if _, same := ledger_totals(calls, &second, key, 2, 5040, 0, 0, 0); !same {return}
+	// A third handle, read only and opened later, sees the same totals.
+	third, tst := store_open(path, false)
+	defer store_close(&third)
+	if !calls_step(calls, tst == .Ok, "the reader does not open") {return}
+	if _, same := ledger_totals(calls, &third, key, 2, 5040, 0, 0, 0); !same {return}
 }
 
 @(test)
 reservation_survives_a_crash_and_is_charged_in_full_on_recovery :: proc(t: ^testing.T) {
+	refuse_each_step(t, crash_recovery)
+	refuse_each_step(t, failed_begin_publishes_nothing)
+}
+
+@(private = "file")
+ceilings :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
-	path := db_path(root)
-	key := test_key()
-	first, fst := store_open(path, true)
-	testing.expect_value(t, fst, Status.Ok)
-	defer store_close(&first)
-	testing.expect_value(t, store_create(&first, key), Status.Ok)
-	l1: Ledger
-	testing.expect_value(t, ledger_begin(&l1, &first, key, 0), Status.Ok)
-	granted, rst := ledger_reserve(&l1, 5000)
-	testing.expect_value(t, rst, Status.Ok)
-	testing.expect_value(t, granted, 5000)
-	// The reservation is durable before the request would leave.
-	expect_usage(t, &first, key, 0, 0, 0, 1, 5000)
-	opened, _ := usage_read(&first, key)
+	key, keyed := test_key(t)
+	if !keyed {return}
+	s, st := store_open(db_path(root), true)
+	defer store_close(&s)
+	if !calls_step(calls, st == .Ok, "the store does not open") {return}
+	if !calls_step(calls, store_create(&s, key) == .Ok, "there is no new head") {return}
+	l: Ledger
+	if !calls_step(calls, ledger_begin(&l, &s, key, 0) == .Ok, "the ledger does not begin") {return}
 
-	// The run dies here with no settle. A new process opens the file and begins.
-	second, sst := store_open(path, true)
-	testing.expect_value(t, sst, Status.Ok)
-	defer store_close(&second)
-	l2: Ledger
-	testing.expect_value(t, ledger_begin(&l2, &second, key, 0), Status.Ok)
-	// The unsettled request is charged in full and the epoch moves on.
-	expect_usage(t, &second, key, 1, 5000, 0, 0, 0)
-	recovered, _ := usage_read(&second, key)
-	testing.expect_value(t, recovered.epoch, opened.epoch + 1)
-	// A late reply of the dead run cannot charge a second time or dispatch more.
-	testing.expect_value(t, ledger_settle(&l1, 10, false), Status.Stale)
-	expect_usage(t, &second, key, 1, 5000, 0, 0, 0)
-	_, late := ledger_reserve(&l1, 10)
-	testing.expect_value(t, late, Status.Stale)
-	expect_usage(t, &second, key, 1, 5000, 0, 0, 0)
-	// The recovered run carries on from the recorded use.
-	g2, r2 := ledger_reserve(&l2, 100)
-	testing.expect_value(t, r2, Status.Ok)
-	testing.expect_value(t, g2, 100)
-	testing.expect_value(t, ledger_settle(&l2, 40, false), Status.Ok)
-	expect_usage(t, &second, key, 2, 5040, 0, 0, 0)
-	// A third handle, read only and opened later, sees the same totals.
-	third, tst := store_open(path, false)
-	testing.expect_value(t, tst, Status.Ok)
-	defer store_close(&third)
-	expect_usage(t, &third, key, 2, 5040, 0, 0, 0)
+	// Requests. The last allowed one goes out and the next is a limit failure.
+	if !calls_step(calls, exec(&s, fmt.tprintf("UPDATE budgets SET requests=%d", MAX_REQUESTS - 1)), "no setup") {return}
+	if !reserved(calls, &l, 10, 10) {return}
+	if !calls_step(calls, ledger_settle(&l, 10, false) == .Ok, "not settled") {return}
+	if _, ok := ledger_totals(calls, &s, key, MAX_REQUESTS, 10, 0, 0, 0); !ok {return}
+	if !reserved(calls, &l, 10, 0, .Limit) {return}
+	if _, ok := ledger_totals(calls, &s, key, MAX_REQUESTS, 10, 0, 0, 0); !ok {return}
 
-	failed_begin_publishes_nothing(t)
+	// Bytes. A read that needs its whole envelope is refused when less remains.
+	if !calls_step(calls, exec(&s, fmt.tprintf("UPDATE budgets SET requests=0,bytes=%d", MAX_RESPONSE_TOTAL - 10)), "no setup") {return}
+	if !reserved(calls, &l, 100, 0, .Limit, true) {return}
+	if _, ok := ledger_totals(calls, &s, key, 0, MAX_RESPONSE_TOTAL - 10, 0, 0, 0); !ok {return}
+	// A shorter read gets only what remains and then the budget is spent.
+	if !reserved(calls, &l, 100, 10) {return}
+	if _, ok := ledger_totals(calls, &s, key, 0, MAX_RESPONSE_TOTAL - 10, 0, 1, 10); !ok {return}
+	if !calls_step(calls, ledger_settle(&l, 10, false) == .Ok, "not settled") {return}
+	if _, ok := ledger_totals(calls, &s, key, 1, MAX_RESPONSE_TOTAL, 0, 0, 0); !ok {return}
+	if !reserved(calls, &l, 1, 0, .Limit) {return}
+	if _, ok := ledger_totals(calls, &s, key, 1, MAX_RESPONSE_TOTAL, 0, 0, 0); !ok {return}
+
+	// References. Exactly the ceiling is fine. One more is kept and refused.
+	if !calls_step(calls, exec(&s, "UPDATE budgets SET requests=0,bytes=0,refs=0"), "no setup") {return}
+	if !calls_step(calls, ledger_refs(&l, MAX_REFS) == .Ok, "the ceiling is refused") {return}
+	if !calls_step(calls, ledger_refs(&l, 0) == .Ok, "no references are refused") {return}
+	if !calls_step(calls, ledger_refs(&l, -5) == .Ok, "a negative count is refused") {return}
+	if _, ok := ledger_totals(calls, &s, key, 0, 0, MAX_REFS, 0, 0); !ok {return}
+	if !calls_step(calls, ledger_refs(&l, 1) == .Limit, "one reference too many passes") {return}
+	if _, ok := ledger_totals(calls, &s, key, 0, 0, MAX_REFS + 1, 0, 0); !ok {return}
+	if !reserved(calls, &l, 10, 0, .Limit) {return}
+
+	// A corrupt row stops every later step instead of resetting a limit.
+	corrupt := [?]string {
+		"UPDATE budgets SET refs=0,bytes=-1",
+		fmt.tprintf("UPDATE budgets SET bytes=0,requests=%d", MAX_REQUESTS + 1),
+		fmt.tprintf("UPDATE budgets SET requests=0,bytes=%d", MAX_RESPONSE_TOTAL + 1),
+		fmt.tprintf("UPDATE budgets SET bytes=0,refs=%d", MAX_REFS * 2 + 1),
+	}
+	for sql, i in corrupt {
+		if !calls_step(calls, exec(&s, sql), "no setup") {return}
+		other: Ledger
+		if !calls_step(calls, ledger_begin(&other, &s, key, 0) == .Storage, "a corrupt row is accepted") {return}
+		if i == 0 && !reserved(calls, &l, 10, 0, .Storage) {return}
+	}
 }
 
 @(test)
 durable_ceilings_hold_for_requests_bytes_references_and_corrupt_rows :: proc(t: ^testing.T) {
+	refuse_each_step(t, ceilings)
+	check_corrupt_reservations(t)
+	check_last_recovery(t)
+}
+
+@(private = "file")
+holders :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
-	key := test_key()
-	s, st := store_open(db_path(root), true)
-	testing.expect_value(t, st, Status.Ok)
-	defer store_close(&s)
-	testing.expect_value(t, store_create(&s, key), Status.Ok)
-	l: Ledger
-	testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok)
+	path := db_path(root)
+	key, keyed := test_key(t)
+	if !keyed {return}
+	s1, st1 := store_open(path, true)
+	defer store_close(&s1)
+	if !calls_step(calls, st1 == .Ok, "the store does not open") {return}
+	s2, st2 := store_open(path, true)
+	defer store_close(&s2)
+	if !calls_step(calls, st2 == .Ok, "the second handle does not open") {return}
+	if !calls_step(calls, store_create(&s1, key) == .Ok, "there is no new head") {return}
+	l1, l2: Ledger
+	if !calls_step(calls, ledger_begin(&l1, &s1, key, 0) == .Ok, "the ledger does not begin") {return}
+	if !calls_step(calls, ledger_begin(&l2, &s2, key, 0) == .Ok, "the second ledger does not begin") {return}
 
-	// Requests. The last allowed one goes out and the next is a limit failure.
-	testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET requests=%d", MAX_REQUESTS - 1)))
-	granted, rst := ledger_reserve(&l, 10)
-	testing.expect_value(t, rst, Status.Ok)
-	testing.expect_value(t, granted, 10)
-	testing.expect_value(t, ledger_settle(&l, 10, false), Status.Ok)
-	expect_usage(t, &s, key, MAX_REQUESTS, 10, 0, 0, 0)
-	_, rst = ledger_reserve(&l, 10)
-	testing.expect_value(t, rst, Status.Limit)
-	expect_usage(t, &s, key, MAX_REQUESTS, 10, 0, 0, 0)
+	// Another live holder with an open reservation blocks the dispatch.
+	if !reserved(calls, &l2, 50, 50) {return}
+	if !reserved(calls, &l1, 50, 0, .Stale) {return}
+	if _, ok := ledger_totals(calls, &s1, key, 0, 0, 0, 1, 50); !ok {return}
+	if !calls_step(calls, ledger_settle(&l2, 50, false) == .Ok, "not settled") {return}
+	if _, ok := ledger_totals(calls, &s1, key, 1, 50, 0, 0, 0); !ok {return}
+	// After the other holder settled this one may go.
+	if !reserved(calls, &l1, 50, 50) {return}
+	// One open reservation per holder.
+	if !reserved(calls, &l1, 50, 0, .Storage) {return}
+	if !calls_step(calls, ledger_settle(&l1, 0, false) == .Ok, "not settled") {return}
+	if !calls_step(calls, ledger_settle(&l1, 0, false) == .Storage, "settled twice") {return}
+	if _, ok := ledger_totals(calls, &s1, key, 2, 50, 0, 0, 0); !ok {return}
+	if !reserved(calls, &l1, 0, 0, .Storage) {return}
 
-	// Bytes. A read that needs its whole envelope is refused when less remains.
-	testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET requests=0,bytes=%d", MAX_RESPONSE_TOTAL - 10)))
-	_, rst = ledger_reserve(&l, 100, true)
-	testing.expect_value(t, rst, Status.Limit)
-	expect_usage(t, &s, key, 0, MAX_RESPONSE_TOTAL - 10, 0, 0, 0)
-	// A shorter read gets only what remains and then the budget is spent.
-	granted, rst = ledger_reserve(&l, 100)
-	testing.expect_value(t, rst, Status.Ok)
-	testing.expect_value(t, granted, 10)
-	expect_usage(t, &s, key, 0, MAX_RESPONSE_TOTAL - 10, 0, 1, 10)
-	testing.expect_value(t, ledger_settle(&l, 10, false), Status.Ok)
-	expect_usage(t, &s, key, 1, MAX_RESPONSE_TOTAL, 0, 0, 0)
-	_, rst = ledger_reserve(&l, 1)
-	testing.expect_value(t, rst, Status.Limit)
-	expect_usage(t, &s, key, 1, MAX_RESPONSE_TOTAL, 0, 0, 0)
+	// The head moves with a committed page. The old generation may not dispatch.
+	c, found, lst := store_load(&s1, key, context.allocator)
+	defer collection_destroy(&c)
+	if !calls_step(calls, found && lst == .Ok, "there is no head to build on") {return}
+	if !calls_step(calls, published(t, &s1, key, &c, {"A"}, "p2"), "the page was not published") {return}
+	if !reserved(calls, &l1, 10, 0, .Stale) {return}
+	if _, ok := ledger_totals(calls, &s1, key, 2, 50, 0, 0, 0); !ok {return}
+	l1.gen = c.gen
+	if !reserved(calls, &l1, 10, 10) {return}
+	if !calls_step(calls, ledger_settle(&l1, 10, false) == .Ok, "not settled") {return}
 
-	// References. Exactly the ceiling is fine. One more is kept and refused.
-	testing.expect(t, exec(&s, "UPDATE budgets SET requests=0,bytes=0,refs=0"))
-	testing.expect_value(t, ledger_refs(&l, MAX_REFS), Status.Ok)
-	testing.expect_value(t, ledger_refs(&l, 0), Status.Ok)
-	testing.expect_value(t, ledger_refs(&l, -5), Status.Ok)
-	expect_usage(t, &s, key, 0, 0, MAX_REFS, 0, 0)
-	testing.expect_value(t, ledger_refs(&l, 1), Status.Limit)
-	expect_usage(t, &s, key, 0, 0, MAX_REFS + 1, 0, 0)
-	_, rst = ledger_reserve(&l, 10)
-	testing.expect_value(t, rst, Status.Limit)
-
-	// A corrupt row stops every later step instead of resetting a limit.
-	testing.expect(t, exec(&s, "UPDATE budgets SET refs=0,bytes=-1"))
-	other: Ledger
-	testing.expect_value(t, ledger_begin(&other, &s, key, 0), Status.Storage)
-	_, rst = ledger_reserve(&l, 10)
-	testing.expect_value(t, rst, Status.Storage)
-	testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET bytes=0,requests=%d", MAX_REQUESTS + 1)))
-	testing.expect_value(t, ledger_begin(&other, &s, key, 0), Status.Storage)
-	testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET requests=0,bytes=%d", MAX_RESPONSE_TOTAL + 1)))
-	testing.expect_value(t, ledger_begin(&other, &s, key, 0), Status.Storage)
-	testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET bytes=0,refs=%d", MAX_REFS * 2 + 1)))
-	testing.expect_value(t, ledger_begin(&other, &s, key, 0), Status.Storage)
+	// A finished collection dispatches nothing more.
+	if !calls_step(calls, published(t, &s1, key, &c, {"B"}, ""), "the last page was not published") {return}
+	l1.gen = c.gen
+	if !reserved(calls, &l1, 10, 0, .Complete) {return}
+	if _, ok := ledger_totals(calls, &s1, key, 3, 60, 0, 0, 0); !ok {return}
 }
 
 @(test)
 reservation_refuses_other_holders_a_moved_head_and_a_finished_collection :: proc(t: ^testing.T) {
+	refuse_each_step(t, holders)
+}
+
+@(private = "file")
+settlement :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)
-	key := test_key()
-	s1, st1 := store_open(path, true)
-	testing.expect_value(t, st1, Status.Ok)
-	defer store_close(&s1)
-	s2, st2 := store_open(path, true)
-	testing.expect_value(t, st2, Status.Ok)
-	defer store_close(&s2)
-	testing.expect_value(t, store_create(&s1, key), Status.Ok)
-	l1, l2: Ledger
-	testing.expect_value(t, ledger_begin(&l1, &s1, key, 0), Status.Ok)
-	testing.expect_value(t, ledger_begin(&l2, &s2, key, 0), Status.Ok)
+	key, keyed := test_key(t)
+	if !keyed {return}
+	s, st := store_open(path, true)
+	defer store_close(&s)
+	if !calls_step(calls, st == .Ok, "the store does not open") {return}
+	if !calls_step(calls, store_create(&s, key) == .Ok, "there is no new head") {return}
+	l: Ledger
+	if !calls_step(calls, ledger_begin(&l, &s, key, 0) == .Ok, "the ledger does not begin") {return}
 
-	// Another live holder with an open reservation blocks the dispatch.
-	_, rst := ledger_reserve(&l2, 50)
-	testing.expect_value(t, rst, Status.Ok)
-	_, rst = ledger_reserve(&l1, 50)
-	testing.expect_value(t, rst, Status.Stale)
-	expect_usage(t, &s1, key, 0, 0, 0, 1, 50)
-	testing.expect_value(t, ledger_settle(&l2, 50, false), Status.Ok)
-	expect_usage(t, &s1, key, 1, 50, 0, 0, 0)
-	// After the other holder settled this one may go.
-	_, rst = ledger_reserve(&l1, 50)
-	testing.expect_value(t, rst, Status.Ok)
-	// One open reservation per holder.
-	_, rst = ledger_reserve(&l1, 50)
-	testing.expect_value(t, rst, Status.Storage)
-	testing.expect_value(t, ledger_settle(&l1, 0, false), Status.Ok)
-	testing.expect_value(t, ledger_settle(&l1, 0, false), Status.Storage)
-	expect_usage(t, &s1, key, 2, 50, 0, 0, 0)
-	_, rst = ledger_reserve(&l1, 0)
-	testing.expect_value(t, rst, Status.Storage)
+	// A reply charges the bytes it carried, not what was reserved.
+	if !reserved(calls, &l, 800, 800) {return}
+	if !calls_step(calls, ledger_settle(&l, 300, false) == .Ok, "not settled") {return}
+	if _, ok := ledger_totals(calls, &s, key, 1, 300, 0, 0, 0); !ok {return}
+	// A failed read charges the whole reservation. The provider may have sent it.
+	if !reserved(calls, &l, 700, 700) {return}
+	if !calls_step(calls, ledger_settle(&l, 0, true) == .Ok, "not settled") {return}
+	if _, ok := ledger_totals(calls, &s, key, 2, 1000, 0, 0, 0); !ok {return}
+	// A negative count charges nothing but still counts the request.
+	if !reserved(calls, &l, 50, 50) {return}
+	if !calls_step(calls, ledger_settle(&l, -5, false) == .Ok, "not settled") {return}
+	if _, ok := ledger_totals(calls, &s, key, 3, 1000, 0, 0, 0); !ok {return}
+	// Charges stop at the ceiling and never pass it.
+	if !calls_step(calls, exec(&s, fmt.tprintf("UPDATE budgets SET bytes=%d", MAX_RESPONSE_TOTAL - 5)), "no setup") {return}
+	if !reserved(calls, &l, 100, 5) {return}
+	if !calls_step(calls, ledger_settle(&l, 50, false) == .Ok, "not settled") {return}
+	if _, ok := ledger_totals(calls, &s, key, 4, MAX_RESPONSE_TOTAL, 0, 0, 0); !ok {return}
 
-	// The head moves with a committed page. The old generation may not dispatch.
-	c := loaded(t, &s1, key)
-	defer collection_destroy(&c)
-	testing.expect_value(t, publish(&s1, key, &c, {"A"}, "p2"), Status.Ok)
-	_, rst = ledger_reserve(&l1, 10)
-	testing.expect_value(t, rst, Status.Stale)
-	expect_usage(t, &s1, key, 2, 50, 0, 0, 0)
-	l1.gen = c.gen
-	_, rst = ledger_reserve(&l1, 10)
-	testing.expect_value(t, rst, Status.Ok)
-	testing.expect_value(t, ledger_settle(&l1, 10, false), Status.Ok)
+	// A ledger that was never begun passes every call through and writes nothing.
+	idle: Ledger
+	if !reserved(calls, &idle, 77, 77) {return}
+	if !calls_step(calls, ledger_settle(&idle, 1, false) == .Ok, "an idle settle fails") {return}
+	if !calls_step(calls, ledger_refs(&idle, 5) == .Ok, "idle references fail") {return}
+	if _, ok := ledger_totals(calls, &s, key, 4, MAX_RESPONSE_TOTAL, 0, 0, 0); !ok {return}
 
-	// A finished collection dispatches nothing more.
-	testing.expect_value(t, publish(&s1, key, &c, {"B"}, ""), Status.Ok)
-	l1.gen = c.gen
-	_, rst = ledger_reserve(&l1, 10)
-	testing.expect_value(t, rst, Status.Complete)
-	expect_usage(t, &s1, key, 3, 60, 0, 0, 0)
+	// The totals are what a later process reads.
+	r, rst := store_open(path, false)
+	defer store_close(&r)
+	if !calls_step(calls, rst == .Ok, "the reader does not open") {return}
+	if _, ok := ledger_totals(calls, &r, key, 4, MAX_RESPONSE_TOTAL, 0, 0, 0); !ok {return}
 }
 
 @(test)
 settle_charges_received_bytes_or_the_whole_reservation_and_survives_reopen :: proc(t: ^testing.T) {
-	root := make_root(t)
-	defer drop_root(root)
-	path := db_path(root)
-	key := test_key()
-	s, st := store_open(path, true)
-	testing.expect_value(t, st, Status.Ok)
-	defer store_close(&s)
-	testing.expect_value(t, store_create(&s, key), Status.Ok)
-	l: Ledger
-	testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok)
-
-	// A reply charges the bytes it carried, not what was reserved.
-	_, rst := ledger_reserve(&l, 800)
-	testing.expect_value(t, rst, Status.Ok)
-	testing.expect_value(t, ledger_settle(&l, 300, false), Status.Ok)
-	expect_usage(t, &s, key, 1, 300, 0, 0, 0)
-	// A failed read charges the whole reservation. The provider may have sent it.
-	_, rst = ledger_reserve(&l, 700)
-	testing.expect_value(t, rst, Status.Ok)
-	testing.expect_value(t, ledger_settle(&l, 0, true), Status.Ok)
-	expect_usage(t, &s, key, 2, 1000, 0, 0, 0)
-	// A negative count charges nothing but still counts the request.
-	_, rst = ledger_reserve(&l, 50)
-	testing.expect_value(t, rst, Status.Ok)
-	testing.expect_value(t, ledger_settle(&l, -5, false), Status.Ok)
-	expect_usage(t, &s, key, 3, 1000, 0, 0, 0)
-	// Charges stop at the ceiling and never pass it.
-	testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET bytes=%d", MAX_RESPONSE_TOTAL - 5)))
-	granted, rst2 := ledger_reserve(&l, 100)
-	testing.expect_value(t, rst2, Status.Ok)
-	testing.expect_value(t, granted, 5)
-	testing.expect_value(t, ledger_settle(&l, 50, false), Status.Ok)
-	expect_usage(t, &s, key, 4, MAX_RESPONSE_TOTAL, 0, 0, 0)
-
-	// A ledger that was never begun passes every call through and writes nothing.
-	idle: Ledger
-	through, idle_rst := ledger_reserve(&idle, 77)
-	testing.expect_value(t, idle_rst, Status.Ok)
-	testing.expect_value(t, through, 77)
-	testing.expect_value(t, ledger_settle(&idle, 1, false), Status.Ok)
-	testing.expect_value(t, ledger_refs(&idle, 5), Status.Ok)
-	expect_usage(t, &s, key, 4, MAX_RESPONSE_TOTAL, 0, 0, 0)
-
-	// The totals are what a later process reads.
-	r, rst3 := store_open(path, false)
-	testing.expect_value(t, rst3, Status.Ok)
-	defer store_close(&r)
-	expect_usage(t, &r, key, 4, MAX_RESPONSE_TOTAL, 0, 0, 0)
+	refuse_each_step(t, settlement)
 
 	reused_host_stays_empty_without_a_provider(t)
-	when FIXTURE {reused_host_stays_empty_with_a_provider(t)}
+	when FIXTURE {
+		the_provider_stops_from_every_state(t)
+		reused_host_stays_empty_with_a_provider(t)
+		no_staged_item_is_lost_without_memory(t)
+	}
 }
 
 // Ownership scenarios. They run inside the tests above, so the declared test
 // counts of the gate stay exact.
 
-// A ledger left over from an earlier use. No field may survive a failed begin.
-@(private = "file")
-STALE_MARK :: 9
-
-@(private = "file")
-expect_unlocked :: proc(t: ^testing.T, path: string) {
-	s, st := store_open(path, true)
-	testing.expect_value(t, st, Status.Ok)
+// No connection holds a lock on the database of path. False after one report:
+// it did not open, or the exclusive lock was not taken and given back.
+@(private)
+expect_unlocked :: proc(calls: ^Calls, path: string, loc := #caller_location) -> bool {
+	s, st := calls_open(calls, path, true)
+	if !needed(st == .Ok, "the store does not open", calls.data, calls.report, loc) {return false}
 	defer store_close(&s)
-	testing.expect(t, exec(&s, "BEGIN EXCLUSIVE"), "a transaction or lock lingers")
-	testing.expect(t, exec(&s, "ROLLBACK"))
+	return calls_begin(calls, &s, "BEGIN EXCLUSIVE", loc) && calls_rollback(calls, &s, loc)
+}
+
+// A clock that is past every deadline of these tests.
+@(private = "file")
+long_past :: proc(env: ^Env) -> time.Duration {
+	return time.Hour
 }
 
 @(private = "file")
-expect_refused_begin :: proc(t: ^testing.T, s: ^Store, key: string) {
-	l := Ledger{store = s, key = "old", gen = STALE_MARK, epoch = STALE_MARK, held = STALE_MARK, open = true, active = true}
-	testing.expect_value(t, ledger_begin(&l, s, key, 0), Status.Storage)
-	testing.expect_value(t, l, Ledger{})
-	// Inactive calls pass through and write nothing.
-	granted, st := ledger_reserve(&l, STALE_MARK)
-	testing.expect_value(t, st, Status.Ok)
-	testing.expect_value(t, granted, STALE_MARK)
-	testing.expect_value(t, ledger_settle(&l, STALE_MARK, false), Status.Ok)
-	testing.expect_value(t, ledger_refs(&l, STALE_MARK), Status.Ok)
-}
-
-@(private = "file")
-failed_begin_publishes_nothing :: proc(t: ^testing.T) {
-	root := make_root(t)
-	defer drop_root(root)
-	path := db_path(root)
-	key := test_key()
-	s, st := store_open(path, true)
-	testing.expect_value(t, st, Status.Ok)
-	defer store_close(&s)
-	testing.expect_value(t, store_create(&s, key), Status.Ok)
-
-	// A nested BEGIN fails and the outer transaction stays open.
-	testing.expect(t, exec(&s, "BEGIN IMMEDIATE"))
-	expect_refused_begin(t, &s, key)
-	testing.expect(t, exec(&s, "ROLLBACK"), "the outer transaction was ended")
-
-	testing.expect(t, exec(&s, "CREATE TRIGGER fail_insert BEFORE INSERT ON budgets BEGIN SELECT RAISE(ABORT,'injected'); END"))
-	expect_refused_begin(t, &s, key)
-	_, absent := usage_read(&s, key)
-	testing.expect_value(t, absent, Status.Storage)
-	testing.expect(t, exec(&s, "DROP TRIGGER fail_insert"))
-
-	// Leave one open reservation of 500 bytes for recovery to charge.
-	holder: Ledger
-	testing.expect_value(t, ledger_begin(&holder, &s, key, 0), Status.Ok)
-	_, rst := ledger_reserve(&holder, 500)
-	testing.expect_value(t, rst, Status.Ok)
-	before, _ := usage_read(&s, key)
-
-	testing.expect(t, exec(&s, "CREATE TRIGGER fail_recover BEFORE UPDATE ON budgets BEGIN SELECT RAISE(ABORT,'injected'); END"))
-	expect_refused_begin(t, &s, key)
-	expect_usage(t, &s, key, 0, 0, 0, 1, 500)
-	testing.expect(t, exec(&s, "DROP TRIGGER fail_recover"))
-
-	// A negative count is a corrupt row. Recovery before the check rolls back.
-	testing.expect(t, exec(&s, "UPDATE budgets SET refs=-1"))
-	expect_refused_begin(t, &s, key)
-	testing.expect(t, exec(&s, "UPDATE budgets SET refs=0"))
-	expect_usage(t, &s, key, 0, 0, 0, 1, 500)
-
-	// Every statement succeeds and only COMMIT fails on the deferred key.
-	testing.expect(t, exec(&s, "PRAGMA foreign_keys=ON"))
-	testing.expect(t, exec(&s, "CREATE TABLE nowhere(id INTEGER PRIMARY KEY)"))
-	testing.expect(t, exec(&s, "CREATE TABLE pin(id INTEGER PRIMARY KEY REFERENCES nowhere(id) DEFERRABLE INITIALLY DEFERRED)"))
-	testing.expect(t, exec(&s, "CREATE TRIGGER fail_commit AFTER UPDATE ON budgets BEGIN INSERT INTO pin(id) VALUES(1); END"))
-	testing.expect(t, exec(&s, "BEGIN IMMEDIATE"))
-	testing.expect(t, exec(&s, "UPDATE budgets SET refs=refs"))
-	testing.expect(t, !exec(&s, "COMMIT"), "the control commit must fail")
-	testing.expect(t, exec(&s, "ROLLBACK"))
-	expect_refused_begin(t, &s, key)
-	expect_unlocked(t, path)
-	expect_usage(t, &s, key, 0, 0, 0, 1, 500)
-	after, _ := usage_read(&s, key)
-	testing.expect_value(t, after.epoch, before.epoch)
-	testing.expect(t, exec(&s, "DROP TRIGGER fail_commit"))
-
-	// The same handle now recovers once and publishes every field.
-	l: Ledger
-	testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok)
-	testing.expect_value(t, l, Ledger{store = &s, key = key, epoch = before.epoch + 1, active = true})
-	expect_usage(t, &s, key, 1, 500, 0, 0, 0)
+counted_reconcile :: proc(calls: ^Calls, env: ^Env, store: ^Store, ledger: ^Ledger, key: string, before: u64, after: ^Collection, deadline: time.Duration = 0) -> Status {
+	calls.reconciles += 1
+	return reconcile_commit(env, store, ledger, key, before, after, deadline)
 }
 
 // reconcile_commit detaches the borrow and returns it only for a proven page.
 @(private = "file")
-reconcile_returns_the_borrow_only_when_proven :: proc(t: ^testing.T) {
+reconcile_returns_the_borrow_only_when_proven :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
 	env := Env{store_root = root}
 	s, st := store_open(db_path(root), true)
-	testing.expect_value(t, st, Status.Ok)
+	if !testing.expect_value(t, st, Status.Ok) {return}
 	defer store_close(&s)
-	testing.expect_value(t, store_create(&s, key), Status.Ok)
+	if !testing.expect_value(t, store_create(&s, key), Status.Ok) {return}
 	l: Ledger
-	testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok)
+	if !testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok) {return}
 	rows := [?]Item{item_of("A", "t1")}
-	staged := stage(t, &s, key, rows[:], "p2", nil)
+	staged, ok := calls_stage(calls, &s, key, rows[:], "p2", nil)
+	if !ok {return}
 	defer collection_destroy(&staged.coll)
 	published := l
 
 	// The page never landed.
-	testing.expect_value(t, reconcile_commit(&env, &s, &l, key, staged.before, staged.page), Status.Storage)
+	testing.expect_value(t, counted_reconcile(calls, &env, &s, &l, key, staged.before, &staged.coll), Status.Storage)
+	testing.expect_value(t, l, Ledger{})
+	// Past the deadline it is the late commit. A head that is not there proves
+	// nothing, and stays a storage failure.
+	env.clock = long_past
+	l = published
+	testing.expect_value(t, counted_reconcile(calls, &env, &s, &l, key, staged.before, &staged.coll, time.Second), Status.Timeout)
 	testing.expect_value(t, l, Ledger{})
 	l = published
-	wrote, _ := store_commit_page(&s, key, staged.before, staged.page, &staged.coll)
-	testing.expect_value(t, wrote, Status.Ok)
+	testing.expect_value(t, counted_reconcile(calls, &env, &s, &l, "no-such-key", 0, &staged.coll, time.Second), Status.Storage)
+	testing.expect_value(t, l, Ledger{})
+	env.clock = nil
+	l = published
+	wrote, uncertain := store_commit_page(&s, key, staged.before, staged.page, &staged.coll)
+	if !calls_committed(calls, wrote, uncertain, .Ok) {return}
 	// The page landed. The borrow returns unchanged, with no second recovery.
-	testing.expect_value(t, reconcile_commit(&env, &s, &l, key, staged.before, staged.page), Status.Ok)
+	testing.expect_value(t, counted_reconcile(calls, &env, &s, &l, key, staged.before, &staged.coll), Status.Ok)
 	testing.expect_value(t, l, published)
 	// Another continuation is not this page.
-	other := staged.page
-	other.next = "zzz"
-	testing.expect_value(t, reconcile_commit(&env, &s, &l, key, staged.before, other), Status.Stale)
+	other := staged.coll
+	other.cursor = "zzz"
+	testing.expect_value(t, counted_reconcile(calls, &env, &s, &l, key, staged.before, &other), Status.Stale)
 	testing.expect_value(t, l, Ledger{})
+	// A deadline that has passed changes neither a proven nor a competing result.
+	env.clock = long_past
+	l = published
+	testing.expect_value(t, counted_reconcile(calls, &env, &s, &l, key, staged.before, &staged.coll, time.Second), Status.Ok)
+	testing.expect_value(t, l, published)
+	testing.expect_value(t, counted_reconcile(calls, &env, &s, &l, key, staged.before, &other, time.Second), Status.Stale)
+	testing.expect_value(t, l, Ledger{})
+	env.clock = nil
 	// The reopen fails under a missing directory.
 	l = published
 	env.store_root = fmt.tprintf("%s/missing", root)
-	testing.expect_value(t, reconcile_commit(&env, &s, &l, key, staged.before, staged.page), Status.Storage)
+	testing.expect_value(t, counted_reconcile(calls, &env, &s, &l, key, staged.before, &staged.coll), Status.Storage)
 	testing.expect_value(t, l, Ledger{})
 }
 
+// The scenario as it is, and then with the outcome of its page unknown: one
+// report, no reconciliation after it and no borrow to recover.
 @(private = "file")
-HOST_NOW :: 10
-@(private = "file")
-HOST_EXPIRY :: 1_000_000
-@(private = "file")
-HOST_OPS := [?]Operation{.Collect, .Resume, .Messages_List, .Message_Get}
+check_borrow_reconciliation :: proc(t: ^testing.T) {
+	clean := Calls{report = report_to_test, data = t}
+	reconcile_returns_the_borrow_only_when_proven(t, &clean)
+	testing.expect(t, clean.commits == 1 && clean.reconciles == 8, "another number of store calls")
+	reports := 0
+	doubted := Calls{report = count_report, data = &reports, fault = .Commit_Doubted, at = 1}
+	reconcile_returns_the_borrow_only_when_proven(t, &doubted)
+	// Three reconciliations come before the page is written.
+	testing.expectf(t, reports == 1 && doubted.commits == 1 && doubted.reconciles == 3,
+		"%d reports, %d commits, %d reconciliations", reports, doubted.commits, doubted.reconciles)
+}
 
+// The next page that holds the id "lost" passes every statement and fails at
+// COMMIT on this handle only, which is the one with foreign keys on.
 @(private = "file")
-host_grants :: proc() -> (grants: [len(HOST_OPS)]Grant) {
-	for op, i in HOST_OPS {
-		grants[i] = Grant{account = "acct1", op = op, readonly = true, expires = HOST_EXPIRY, store_read = true, store_write = true}
+lose_commit_of_lost :: proc(t: ^testing.T, s: ^Store) -> bool {
+	for sql in ([]string {
+		"PRAGMA foreign_keys=ON",
+		"CREATE TABLE nowhere(id INTEGER PRIMARY KEY)",
+		"CREATE TABLE pin(id INTEGER PRIMARY KEY REFERENCES nowhere(id) DEFERRABLE INITIALLY DEFERRED)",
+		"CREATE TRIGGER lose_commit AFTER INSERT ON rows WHEN NEW.id='lost' BEGIN INSERT INTO pin(id) VALUES(1); END",
+	}) {
+		if !testing.expectf(t, exec(s, sql), "setup %s", sql) {return false}
 	}
-	return
+	return true
 }
 
-// One collection run on a reused host. The host ledger must be empty after it.
+// Our final page is lost and another writer finishes the collection with other
+// rows: same generation, empty continuation and done. Nothing of ours may be
+// counted, and a resume reports what the winner stored.
 @(private = "file")
-host_run :: proc(t: ^testing.T, env: ^Env, command, q: string, want: Status, output := "", loc := #caller_location) {
-	req, pst := parse({command, "--account", "acct1", "--q", q})
-	testing.expect_value(t, pst, Status.Ok, loc = loc)
-	out := strings.builder_make(context.allocator)
-	defer strings.builder_destroy(&out)
-	testing.expect_value(t, run_collect(env, req, &out), want, loc = loc)
-	testing.expect_value(t, env.ledger, Ledger{}, loc = loc)
-	got := strings.to_string(out)
-	testing.expectf(t, strings.contains(got, output) && (len(output) > 0 || len(got) == 0), "output %q", got, loc = loc)
-}
-
-// A second connection that holds a read lock. A writer can run every statement
-// and then fails at COMMIT after the busy timeout.
-@(private = "file")
-hold_reader :: proc(t: ^testing.T, path: string) -> Store {
-	s, st := store_open(path, true)
-	testing.expect_value(t, st, Status.Ok)
-	testing.expect(t, exec(&s, "BEGIN; SELECT count(*) FROM heads"))
-	return s
-}
-
-@(private = "file")
-release_reader :: proc(t: ^testing.T, s: ^Store) {
-	testing.expect(t, exec(s, "ROLLBACK"))
-	store_close(s)
-}
-
-// Exits that need no provider. They hold in both build configurations.
-@(private = "file")
-reused_host_stays_empty_without_a_provider :: proc(t: ^testing.T) {
+reconcile_refuses_a_competing_final_page :: proc(t: ^testing.T) {
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)
-	key := test_key()
+	key, keyed := test_key(t)
+	if !keyed {return}
+	s, st := store_open(path, true)
+	if !testing.expect_value(t, st, Status.Ok) {return}
+	defer store_close(&s)
+	if !testing.expect_value(t, store_create(&s, key), Status.Ok) {return}
+	if !lose_commit_of_lost(t, &s) {return}
+	l: Ledger
+	if !testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok) {return}
+	ours := [?]Item{item_of("lost", "t1")}
+	doomed, dok := stage(t, &s, key, ours[:], "", nil)
+	if !dok {return}
+	defer collection_destroy(&doomed.coll)
+	wrote, uncertain := store_commit_page(&s, key, doomed.before, doomed.page, &doomed.coll)
+	testing.expect_value(t, wrote, Status.Storage)
+	testing.expect(t, uncertain)
+
+	w, wst := store_open(path, true)
+	if !testing.expect_value(t, wst, Status.Ok) {return}
+	defer store_close(&w)
+	theirs := [?]Item{item_of("C", "t2"), item_of("D", "t2")}
+	if !stage_commit(t, &w, key, theirs[:], "", nil) {return}
+	c, cok := loaded(t, &w, key)
+	defer collection_destroy(&c)
+	if !cok {return}
+	want, kept := kept_digest(&c, context.temp_allocator, t, report_to_test)
+	if !kept {return}
+
+	env := Env{store_root = root}
+	testing.expect_value(t, reconcile_commit(&env, &s, &l, key, doomed.before, &doomed.coll), Status.Stale)
+	testing.expect_value(t, l, Ledger{})
+	d, ok := loaded(t, &s, key)
+	defer collection_destroy(&d)
+	if !ok {return}
+	testing.expect_value(t, d.gen, doomed.before + 1)
+	testing.expect(t, d.done)
+	testing.expect_value(t, d.cursor, "")
+	testing.expect_value(t, len(d.rows), 2)
+	for id in ([]string{"C", "D"}) {
+		_, found := find_row(&d, id)
+		testing.expectf(t, found, "row %s", id)
+	}
+	_, lost := find_row(&d, "lost")
+	testing.expect(t, !lost)
+	got, rendered_it := kept_digest(&d, context.temp_allocator, t, report_to_test)
+	if !rendered_it {return}
+	testing.expect_value(t, got, want)
+
+	// No port and no token: any provider request would fail the run.
 	grants := host_grants()
 	ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
-	env := Env{ctx = &ctx, store_root = root}
-	s, st := store_open(path, true)
-	testing.expect_value(t, st, Status.Ok)
-	defer store_close(&s)
-
-	host_run(t, &env, "resume", "x", .Invalid)
-	testing.expect_value(t, store_create(&s, key), Status.Ok)
-	// The first budget row cannot commit.
-	reader := hold_reader(t, path)
-	host_run(t, &env, "resume", "x", .Storage)
-	release_reader(t, &reader)
-	_, absent := usage_read(&s, key)
-	testing.expect_value(t, absent, Status.Storage)
-	ctx.grants = nil
-	host_run(t, &env, "resume", "x", .Denied)
-	ctx.grants = grants[:]
-	// No port means the first fetch fails after the ledger began.
-	host_run(t, &env, "resume", "x", .Unimplemented)
-	host_run(t, &env, "collect", "x", .Invalid)
-	c := loaded(t, &s, key)
-	defer collection_destroy(&c)
-	testing.expect_value(t, publish(&s, key, &c, {"A"}, ""), Status.Ok)
-	host_run(t, &env, "resume", "x", .Ok, `"pages":0,"messages":1,"complete":true`)
-	testing.expect_value(t, env.requests, 0)
-	testing.expect_value(t, env.bytes, 0)
-	testing.expect_value(t, ctx.now, i64(HOST_NOW))
-	expect_usage(t, &s, key, 0, 0, 0, 0, 0)
-	expect_unlocked(t, path)
+	host := Env{ctx = &ctx, store_root = root}
+	host_run(t, &host, "resume", "x", .Ok, `"pages":0,"messages":2,"complete":true`)
+	testing.expect_value(t, host.requests, 0)
 }
 
-// Keeps the imports used when the provider is excluded.
+// Our COMMIT fails, then another writer commits a different page that ends at
+// the same generation and continuation. It is not our page, whether it holds
+// other rows or none, and a resume continues from what is durable.
 @(private = "file")
-_Socket :: net.TCP_Socket
-@(private = "file")
-_Worker :: thread.Thread
-
-when FIXTURE {
-	// Synthetic loopback provider. Page one lists ma and mb, page two mb and mc.
-	// ma carries one three byte text attachment.
-	@(private = "file")
-	PAGE_ONE := `{"messages":[{"id":"ma","threadId":"t1"},{"id":"mb","threadId":"t1"}],"nextPageToken":"p2"}`
-	@(private = "file")
-	PAGE_TWO := `{"messages":[{"id":"mb","threadId":"t1"},{"id":"mc","threadId":"t2"}]}`
-	@(private = "file")
-	DETAIL_A := `{"id":"ma","threadId":"t1","snippet":"a","payload":{"partId":"","mimeType":"multipart/mixed","filename":"","body":{"size":0},"parts":[{"partId":"1","mimeType":"text/plain","filename":"n.txt","body":{"attachmentId":"a1","size":3}}]}}`
-	@(private = "file")
-	DETAIL_B := `{"id":"mb","threadId":"t1","snippet":"b"}`
-	@(private = "file")
-	DETAIL_C := `{"id":"mc","threadId":"t2","snippet":"c"}`
-	@(private = "file")
-	ENVELOPE := `{"size":3,"data":"YWJj"}`
-	@(private = "file")
-	FAILURE := `{}`
-
-	@(private = "file")
-	Provider :: struct {
-		listener:  net.TCP_Socket,
-		port:      int,
-		worker:    ^thread.Thread,
-		fail_from: string, // a target holding this text answers 500
-		requests:  int,
-		bytes:     int,
-	}
-
-	// Answers one connection. False ends the provider.
-	@(private = "file")
-	provider_answer :: proc(p: ^Provider, client: net.TCP_Socket) -> bool {
-		buf: [8192]u8
-		n := 0
-		for n < len(buf) && !strings.contains(string(buf[:n]), "\r\n\r\n") {
-			got, rerr := net.recv_tcp(client, buf[n:])
-			if rerr != nil || got <= 0 {break}
-			n += got
-		}
-		head := string(buf[:n])
-		if strings.has_prefix(head, "GET /quit ") {return false}
-		line := head[:max(strings.index(head, " HTTP/"), 0)]
-		status, body := 200, FAILURE
-		switch {
-		case len(p.fail_from) > 0 && strings.contains(line, p.fail_from):
-			status = 500
-		case strings.contains(line, "/attachments/a1"):
-			body = ENVELOPE
-		case strings.contains(line, "/messages/ma?"):
-			body = DETAIL_A
-		case strings.contains(line, "/messages/mb?"):
-			body = DETAIL_B
-		case strings.contains(line, "/messages/mc?"):
-			body = DETAIL_C
-		case strings.contains(line, "pageToken=p2"):
-			body = PAGE_TWO
-		case:
-			body = PAGE_ONE
-		}
-		// Counted before the reply, so the client reads settled totals.
-		p.requests += 1
-		p.bytes += len(body)
-		reply: [1024]u8
-		text := fmt.bprintf(reply[:], "HTTP/1.1 %d X\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", status, len(body), body)
-		net.send_tcp(client, transmute([]u8)text)
-		return true
-	}
-
-	@(private = "file")
-	provider_serve :: proc(data: rawptr) {
-		p := (^Provider)(data)
-		for {
-			client, _, aerr := net.accept_tcp(p.listener)
-			if aerr != nil {return}
-			more := provider_answer(p, client)
-			net.close(client)
-			if !more {return}
-		}
-	}
-
-	@(private = "file")
-	provider_start :: proc(t: ^testing.T, p: ^Provider) {
-		listener, lerr := net.listen_tcp({address = net.IP4_Loopback, port = 0})
-		if lerr != nil {testing.fail_now(t, "cannot listen on loopback")}
-		bound, berr := net.bound_endpoint(listener)
-		if berr != nil {testing.fail_now(t, "cannot read the loopback port")}
-		p.listener = listener
-		p.port = bound.port
-		p.worker = thread.create_and_start_with_data(p, provider_serve)
-	}
-
-	@(private = "file")
-	provider_stop :: proc(t: ^testing.T, p: ^Provider) {
-		client, derr := net.dial_tcp(net.Endpoint{address = net.IP4_Loopback, port = p.port})
-		if derr != nil {testing.fail_now(t, "cannot stop the provider")}
-		quit := "GET /quit HTTP/1.1\r\n\r\n"
-		net.send_tcp(client, transmute([]u8)quit)
-		thread.join(p.worker)
-		thread.destroy(p.worker)
-		net.close(client)
-		net.close(p.listener)
-	}
-
-	// One reused host and the totals its durable row must hold.
-	@(private = "file")
-	Host :: struct {
-		env:      Env,
-		provider: Provider,
-		requests: u64, // settled requests of collection x
-		bytes:    u64,
-		refs:     u64,
-	}
-
-	// Runs once and checks dispatches, the host counters, the clock, the durable
-	// row of collection x as a fresh handle reads it, and that no lock remains.
-	@(private = "file")
-	step_run :: proc(t: ^testing.T, h: ^Host, command: string, want: Status, dispatches: int, output := "", pending := 0, loc := #caller_location) {
-		seen, sent, requests, now := h.provider.requests, h.provider.bytes, h.env.requests, h.env.ctx.now
-		received := h.env.bytes
-		host_run(t, &h.env, command, "x", want, output, loc)
-		testing.expect_value(t, h.provider.requests - seen, dispatches, loc = loc)
-		testing.expect_value(t, h.env.requests - requests, dispatches, loc = loc)
-		testing.expect_value(t, h.env.ctx.now - now, i64(dispatches), loc = loc)
-		// The host counts only bodies that were both successful and settled.
-		if len(h.provider.fail_from) == 0 && pending == 0 {testing.expect_value(t, h.env.bytes - received, h.provider.bytes - sent, loc = loc)}
-		if pending == 0 {
-			h.requests += u64(dispatches)
-			h.bytes += u64(h.provider.bytes - sent)
-		}
-		path := db_path(h.env.store_root)
-		r, st := store_open(path, false)
-		testing.expect_value(t, st, Status.Ok, loc = loc)
-		defer store_close(&r)
-		u, ust := usage_read(&r, test_key())
-		testing.expect_value(t, ust, Status.Ok, loc = loc)
-		testing.expect_value(t, u.requests, h.requests, loc = loc)
-		testing.expect_value(t, u.bytes, h.bytes, loc = loc)
-		testing.expect_value(t, u.refs, h.refs, loc = loc)
-		testing.expect_value(t, u.pend_requests, u64(pending), loc = loc)
-		expect_unlocked(t, path)
-	}
-
-	@(private = "file")
-	reused_host_stays_empty_with_a_provider :: proc(t: ^testing.T) {
+reconcile_refuses_the_page_of_another_writer :: proc(t: ^testing.T) {
+	ours := [?]Item{item_of("lost", "t1")}
+	theirs := [?]Item{item_of("C", "t2")}
+	for other_rows in ([]([]Item){theirs[:], nil}) {
 		root := make_root(t)
 		defer drop_root(root)
 		path := db_path(root)
-		key := test_key()
-		grants := host_grants()
-		ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
-		h := Host{env = {ctx = &ctx, token = "synthetic", store_root = root, step = 1}}
-		provider_start(t, &h.provider)
-		defer provider_stop(t, &h.provider)
-		h.env.port = h.provider.port
+		key, keyed := test_key(t)
+		if !keyed {return}
 		s, st := store_open(path, true)
-		testing.expect_value(t, st, Status.Ok)
+		if !testing.expect_value(t, st, Status.Ok) {return}
 		defer store_close(&s)
-		testing.expect_value(t, store_create(&s, key), Status.Ok)
-		// Creates the zero budget row.
-		ctx.grants = nil
-		step_run(t, &h, "resume", .Denied, 0)
-		ctx.grants = grants[:]
+		if !testing.expect_value(t, store_create(&s, key), Status.Ok) {return}
+		if !lose_commit_of_lost(t, &s) {return}
+		l: Ledger
+		if !testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok) {return}
+		doomed, dok := stage(t, &s, key, ours[:], "p2", nil)
+		if !dok {return}
+		defer collection_destroy(&doomed.coll)
+		wrote, uncertain := store_commit_page(&s, key, doomed.before, doomed.page, &doomed.coll)
+		testing.expect_value(t, wrote, Status.Storage)
+		testing.expect(t, uncertain)
 
-		// Budget refusal at the request ceiling.
-		testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET requests=%d", MAX_REQUESTS)))
-		h.requests = MAX_REQUESTS
-		step_run(t, &h, "resume", .Limit, 0)
-		testing.expect(t, exec(&s, "UPDATE budgets SET requests=0"))
-		h.requests = 0
+		// The other writer has foreign keys off, so its commit lands.
+		w, wst := store_open(path, true)
+		if !testing.expect_value(t, wst, Status.Ok) {return}
+		defer store_close(&w)
+		if !stage_commit(t, &w, key, other_rows, "p2", nil) {return}
+		c, cok := loaded(t, &w, key)
+		defer collection_destroy(&c)
+		if !cok {return}
+		want, kept := kept_digest(&c, context.temp_allocator, t, report_to_test)
+		if !kept {return}
 
-		// The reservation cannot commit, so nothing is sent.
-		reader := hold_reader(t, path)
-		host_run(t, &h.env, "resume", "x", .Storage)
-		release_reader(t, &reader)
-		testing.expect_value(t, h.provider.requests, 0)
-		testing.expect_value(t, h.env.requests, 0)
-		expect_usage(t, &s, key, 0, 0, 0, 0, 0)
-
-		// The reference charge fails after the list reply was settled.
-		testing.expect(t, exec(&s, "CREATE TRIGGER fail_refs BEFORE UPDATE OF refs ON budgets BEGIN SELECT RAISE(ABORT,'injected'); END"))
-		step_run(t, &h, "resume", .Storage, 1)
-		testing.expect(t, exec(&s, "DROP TRIGGER fail_refs"))
-
-		// Settlement fails and leaves the list reservation open. The next run then
-		// fails in recovery and sends nothing.
-		testing.expect(t, exec(&s, "CREATE TRIGGER fail_settle BEFORE UPDATE ON budgets WHEN OLD.pend_requests=1 AND NEW.pend_requests=0 BEGIN SELECT RAISE(ABORT,'injected'); END"))
-		step_run(t, &h, "resume", .Storage, 1, pending = 1)
-		step_run(t, &h, "resume", .Storage, 0, pending = 1)
-		testing.expect(t, exec(&s, "DROP TRIGGER fail_settle"))
-
-		// Recovery charges the whole list reservation once. Then the provider fails.
-		h.requests += 1
-		h.bytes += MAX_LIST_BODY
-		h.provider.fail_from = "messages?"
-		step_run(t, &h, "resume", .Http, 1)
-		h.provider.fail_from = ""
-
-		// The page cannot be written. Its four reads and two references stay charged.
-		testing.expect(t, exec(&s, "CREATE TRIGGER fail_page BEFORE INSERT ON rows BEGIN SELECT RAISE(ABORT,'injected'); END"))
-		h.refs += 2
-		step_run(t, &h, "resume", .Storage, 4)
-		expect_state(t, &s, key, 0, 0, 0, 0, "")
-		testing.expect(t, exec(&s, "DROP TRIGGER fail_page"))
-
-		// Cancellation after one committed page.
-		h.env.stop_after = 1
-		h.refs += 2
-		step_run(t, &h, "resume", .Cancelled, 4)
-		h.env.stop_after = 0
-		expect_state(t, &s, key, 1, 2, 1, 0, "p2")
-
-		// A later read fails and the committed prefix stays.
-		h.provider.fail_from = "/messages/mc?"
-		h.refs += 2
-		step_run(t, &h, "resume", .Http, 2)
-		h.provider.fail_from = ""
-		expect_state(t, &s, key, 1, 2, 1, 0, "p2")
-
-		h.refs += 2
-		step_run(t, &h, "resume", .Ok, 2, `"pages":1,"messages":3,"complete":true`)
-		expect_state(t, &s, key, 2, 3, 1, 1, "")
-		step_run(t, &h, "resume", .Ok, 0, `"pages":0,"messages":3,"complete":true`)
-
-		// Two pages in one run. Six reads cover both lists, three details and one part.
-		seen := h.provider.requests
-		host_run(t, &h.env, "collect", "y", .Ok, `"pages":2,"messages":3,"complete":true`)
-		testing.expect_value(t, h.provider.requests - seen, 6)
+		env := Env{store_root = root}
+		testing.expect_value(t, reconcile_commit(&env, &s, &l, key, doomed.before, &doomed.coll), Status.Stale)
+		testing.expect_value(t, l, Ledger{})
+		d, ok := loaded(t, &s, key)
+		defer collection_destroy(&d)
+		if !ok {return}
+		got, rendered_it := kept_digest(&d, context.temp_allocator, t, report_to_test)
+		if !rendered_it {return}
+		testing.expect_value(t, got, want)
+		testing.expect_value(t, len(d.rows), len(other_rows))
+		// The id that did not land is still to be read, and lands on resume.
+		testing.expect(t, exec(&s, "DROP TRIGGER lose_commit"))
+		if !stage_commit(t, &s, key, ours[:], "", nil) {return}
+		expect_state(t, &s, key, 2, len(other_rows) + 1, 0, 1, "")
 	}
 }

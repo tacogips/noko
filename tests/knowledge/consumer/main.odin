@@ -10,6 +10,7 @@ import "core:c"
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:sync"
 import "core:sys/posix"
 import "core:thread"
 import kn "../../../odin/knowledge"
@@ -18,6 +19,7 @@ import store "../../../odin/knowledge/store"
 root: string
 cases: int
 passes: int
+open_dirs: int // directories given out by fresh_dir and not yet closed
 
 check :: proc(ok: bool, name: string, loc := #caller_location) {
 	passes += 1
@@ -39,37 +41,76 @@ user :: proc() -> kn.Grant {
 	}
 }
 
+// The caller owns the descriptor and gives it back with close_dir.
 fresh_dir :: proc(name: string) -> i32 {
 	cases += 1
 	path := fmt.ctprintf("%s/%s", root, name)
 	check(posix.mkdir(path, transmute(posix.mode_t)u16(0o700)) == .OK, "mkdir")
 	fd := i32(posix.open(path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
 	check(fd >= 0, "open dir")
+	open_dirs += 1
 	return fd
 }
 
-entries :: proc(dir: i32) -> int {
-	fd := i32(posix.openat(posix.FD(dir), ".", {.DIRECTORY, .CLOEXEC}))
-	check(fd >= 0, "reopen dir")
+close_dir :: proc(dir: i32) {
+	check(posix.close(posix.FD(dir)) == .OK, "close dir")
+	open_dirs -= 1
+}
+
+open_store :: proc(dir: i32) -> ^store.Store {
+	h, why := store.open(dir)
+	check(why == .None, "open store")
+	return h
+}
+
+Listing_Fault :: enum u8 {
+	None,
+	Late_Error, // the listing fails after its last entry
+}
+
+// Count the entries of the directory fd, which this call takes over. ok is true
+// only for a listing read to a clean end and closed; the count means nothing
+// without it.
+list_entries :: proc(fd: i32, fault: Listing_Fault) -> (count: int, ok: bool) {
 	d := posix.fdopendir(posix.FD(fd))
-	check(d != nil, "fdopendir")
-	n := 0
+	if d == nil {
+		posix.close(posix.FD(fd))
+		return 0, false
+	}
 	for {
+		posix.errno(.NONE)
 		e := posix.readdir(d)
 		if e == nil {break}
 		name := string(cstring(&e.d_name[0]))
-		if name != "." && name != ".." {n += 1}
+		if name != "." && name != ".." {count += 1}
 	}
-	posix.closedir(d)
-	return n
+	if fault == .Late_Error {posix.errno(.EIO)}
+	clean := posix.errno() == .NONE
+	closed := posix.closedir(d) == .OK
+	return count, clean && closed
 }
 
-// Physical objects under objects/; zero when the directory does not exist.
-object_count :: proc(dir: i32) -> int {
+entries :: proc(dir: i32) -> (count: int, ok: bool) {
+	fd := i32(posix.openat(posix.FD(dir), ".", {.DIRECTORY, .CLOEXEC}))
+	if fd < 0 {return 0, false}
+	return list_entries(fd, .None)
+}
+
+// Physical objects under objects/. A missing directory, and only that, is zero.
+object_count :: proc(dir: i32, fault := Listing_Fault.None) -> (count: int, ok: bool) {
 	od := i32(posix.openat(posix.FD(dir), "objects", {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
-	if od < 0 {return 0}
-	defer posix.close(posix.FD(od))
-	return entries(od)
+	if od < 0 {return 0, posix.errno() == .ENOENT}
+	return list_entries(od, fault)
+}
+
+expect_entries :: proc(dir: i32, want: int, name: string, loc := #caller_location) {
+	count, ok := entries(dir)
+	check(ok && count == want, name, loc)
+}
+
+expect_objects :: proc(dir: i32, want: int, name: string, loc := #caller_location) {
+	count, ok := object_count(dir)
+	check(ok && count == want, name, loc)
 }
 
 object_name :: proc(digest: kn.Content_ID) -> cstring {
@@ -175,8 +216,80 @@ title_of :: proc(h: ^store.Store, id: kn.Note_ID) -> (title: string, rev: u64, w
 
 // ---- Cases -----------------------------------------------------------------
 
+// The listing helpers that judge the other cases report what they could not see.
+case_observations :: proc() {
+	dir := fresh_dir("observations")
+	defer close_dir(dir)
+	expect_objects(dir, 0, "genuine absence")
+	check(posix.mkdirat(posix.FD(dir), "objects", transmute(posix.mode_t)u16(0o700)) == .OK, "objects dir")
+	expect_objects(dir, 0, "a clean empty directory")
+	one := posix.openat(posix.FD(dir), "objects/one", {.CREAT, .EXCL, .WRONLY, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
+	check(one >= 0 && posix.close(one) == .OK, "plant one")
+	expect_objects(dir, 1, "one object")
+	late, late_ok := object_count(dir, .Late_Error)
+	check(late == 1 && !late_ok, "an error after the expected entries is not an observation")
+
+	// A file where the directory belongs fails the open with another error.
+	bad := fresh_dir("observations-file")
+	defer close_dir(bad)
+	file := posix.openat(posix.FD(bad), "objects", {.CREAT, .EXCL, .WRONLY, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
+	check(file >= 0 && posix.close(file) == .OK, "plant a file")
+	_, counted := object_count(bad)
+	check(!counted, "a failed open counted zero objects")
+	_, listed := entries(-1)
+	check(!listed, "a failed open listed a directory")
+}
+
+// Writes that fail before the rename leave no stage, however often one version
+// is tried from a fresh handle. Stages that others left are never touched.
+case_image_stages :: proc() {
+	dir := fresh_dir("stages")
+	defer close_dir(dir)
+	w := open_w(dir)
+	make_note(&w, 1, "# before")
+	store.close(w.h)
+	before := image_id(dir)
+	edit := kn.Edit{id = 1, expected_revision = 1, markdown = "# after"}
+	for i in 0 ..< 16 {
+		h := open_w(dir)
+		h.h.cut = 1 + i % 4
+		r := store.apply(h.h, h.ver, user(), edit)
+		h.h.cut = 0
+		store.close(h.h)
+		check(r == kn.Result{reason = .IO}, "cut before the rename")
+		expect_entries(dir, 1, "the failed stage is gone")
+		check(image_id(dir) == before, "the old image stays")
+	}
+	w = open_w(dir)
+	must(&w, edit, "the next edit of the same version")
+	store.close(w.h)
+
+	// The sixteen names that a handle counting from one would take for version 2.
+	old := fresh_dir("stages-old")
+	defer close_dir(old)
+	w = open_w(old)
+	make_note(&w, 1, "# before")
+	store.close(w.h)
+	for n in 1 ..= 16 {
+		fd := posix.openat(posix.FD(old), fmt.ctprintf("knowledge.stage.2.%d", n), {.CREAT, .EXCL, .WRONLY, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
+		check(fd >= 0, "plant a stage")
+		text := "old"
+		check(posix.write(fd, raw_data(text), uint(len(text))) == len(text) && posix.close(fd) == .OK, "write a stage")
+	}
+	w = open_w(old) // a fresh handle, which has taken no name yet
+	must(&w, edit, "an edit beside abandoned stages")
+	store.close(w.h)
+	expect_entries(old, 17, "the image and the sixteen old stages")
+	for n in 1 ..= 16 {
+		left := slurp(old, fmt.ctprintf("knowledge.stage.2.%d", n))
+		check(string(left) == "old", "an old stage is preserved")
+		delete(left)
+	}
+}
+
 case_missing_read :: proc() {
 	dir := fresh_dir("missing")
+	defer close_dir(dir)
 	h, why := store.open(dir)
 	check(why == .None, "open empty")
 	defer store.close(h)
@@ -187,11 +300,12 @@ case_missing_read :: proc() {
 	kn.page_release(&p, context.allocator)
 	_, orc := store.read_attachment(h, user(), 1, 1, kn.Content_ID{})
 	check(orc == .Missing, "missing attachment")
-	check(entries(dir) == 0, "reads create nothing")
+	expect_entries(dir, 0, "reads create nothing")
 }
 
 case_roundtrip :: proc() {
 	dir := fresh_dir("roundtrip")
+	defer close_dir(dir)
 	w := open_w(dir)
 	secret := "sk-abcdefgh12345"
 	one := make_note(&w, 1, fmt.tprintf("# 東京\n本文 %s\n", secret))
@@ -200,7 +314,7 @@ case_roundtrip :: proc() {
 	a1 := attach(&w, 1, one.revision, blob)
 	a2 := attach(&w, 2, two.revision, blob)
 	check(a1.reason == .None && a2.reason == .None && a1.revision == 2, "attach twice")
-	check(object_count(dir) == 1, "identical bytes are one physical object")
+	expect_objects(dir, 1, "identical bytes are one physical object")
 	l := must(&w, kn.Link{src = 1, src_revision = a1.revision, dst = 2, dst_revision = a2.revision}, "link")
 	check(l.revision == 3, "link bumps source")
 	store.close(w.h)
@@ -237,7 +351,7 @@ case_roundtrip :: proc() {
 	store.close(w.h)
 
 	// Size-one pages across reopen concatenate to the whole feed.
-	h, _ := store.open(dir)
+	h := open_store(dir)
 	full, frc := store.changes_since(h, user(), 0, 100)
 	check(frc == .None && len(full.rows) > 0, "full feed")
 	store.close(h)
@@ -252,7 +366,7 @@ case_roundtrip :: proc() {
 		kn.change_page_release(&page, context.allocator)
 		store.close(page_h)
 	}
-	h, _ = store.open(dir)
+	h = open_store(dir)
 	last, lrc := store.changes_since(h, user(), cursor, 1)
 	check(lrc == .None && len(last.rows) == 0 && last.next == cursor, "end of feed keeps cursor")
 	tomb, trc2 := store.tombstone(h, user(), 2)
@@ -277,6 +391,7 @@ contains :: proc(hay, needle: string) -> bool {
 
 case_policy :: proc() {
 	dir := fresh_dir("policy")
+	defer close_dir(dir)
 	w := open_w(dir)
 	defer store.close(w.h)
 	ok := make_note(&w, 1, "# 日本語 title\nbody")
@@ -344,31 +459,162 @@ case_policy :: proc() {
 	check(store.apply(w.h, w.ver, ai, kn.Edit{id = 1, expected_revision = 1, markdown = "x"}).reason == .Denied, "AI cannot edit User notes")
 }
 
-Race :: struct {
-	dir:    i32,
-	id:     kn.Note_ID,
-	ver:    u64,
-	reason: kn.Reason,
+// Holds the winner inside store.apply, under the directory lock: the first
+// allocation of a gated apply is made by the reload after the lock is taken.
+Gate :: struct {
+	passed:  bool, // only the gated worker uses it
+	held:    bool, // read by the controller after holding
+	holding: sync.Sema,
+	release: sync.Sema,
 }
 
-race_worker :: proc(t: ^thread.Thread) {
-	r := cast(^Race)t.data
+gate_alloc :: proc(allocator_data: rawptr, mode: mem.Allocator_Mode, size: int, alignment: int, old_memory: rawptr, old_size: int, location: runtime.Source_Code_Location) -> ([]byte, mem.Allocator_Error) {
+	g := cast(^Gate)allocator_data
+	if !g.passed && (mode == .Alloc || mode == .Alloc_Non_Zeroed) {
+		g.passed, g.held = true, true
+		sync.sema_post(&g.holding)
+		sync.sema_wait(&g.release)
+	}
+	backing := runtime.heap_allocator()
+	return backing.procedure(backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+// One contender with its own handle. The controller sets the inputs before the
+// thread starts, reads an outcome only after the post that follows it, and owns
+// the struct until the join.
+Race :: struct {
+	dir:       i32,
+	id:        kn.Note_ID,
+	ver:       u64,
+	budget:    int, // first attempt repeats while Busy, up to this many calls
+	gate:      ^Gate, // lifetime: owned by race(), which joins the worker first
+	ready:     sync.Sema,
+	start:     sync.Sema,
+	reported:  sync.Sema,
+	resume:    sync.Sema,
+	cancelled: bool, // set before start and resume are posted
+	retry:     bool, // set before resume is posted
+	open:      kn.Reason,
+	first:     kn.Reason,
+	final:     kn.Reason,
+	attempts:  int,
+}
+
+race_apply :: proc(r: ^Race, h: ^store.Store) -> kn.Reason {
+	a := runtime.heap_allocator()
+	if r.gate != nil {a = mem.Allocator{data = r.gate, procedure = gate_alloc}}
+	r.attempts += 1
+	return store.apply(h, r.ver, user(), kn.Create{id = r.id, library = "lib", notebook = "book", markdown = "# race"}, a).reason
+}
+
+race_worker :: proc(r: ^Race) {
 	h, why := store.open(r.dir, runtime.heap_allocator())
-	if why != .None {
-		r.reason = why
-		return
+	r.open = why
+	sync.sema_post(&r.ready)
+	sync.sema_wait(&r.start)
+	if why == .None && !r.cancelled {
+		for _ in 0 ..< r.budget {
+			r.first = race_apply(r, h)
+			if r.first != .Busy {break}
+			posix.sched_yield()
+		}
+		r.final = r.first
 	}
-	defer store.close(h)
-	for _ in 0 ..< 100000 {
-		res := store.apply(h, r.ver, user(), kn.Create{id = r.id, library = "lib", notebook = "book", markdown = "# race"}, runtime.heap_allocator())
-		r.reason = res.reason
-		if res.reason != .Busy {return}
-		posix.sched_yield()
+	// A gated worker that never reached the gate must not strand the controller.
+	if r.gate != nil {sync.sema_post(&r.gate.holding)}
+	sync.sema_post(&r.reported)
+	sync.sema_wait(&r.resume)
+	if r.retry {r.final = race_apply(r, h)}
+	if why == .None {store.close(h)}
+}
+
+SPIN_BUDGET :: 100000
+
+// Two concurrent first attempts at one version on independent handles. A Busy
+// contender tries once more, only after its peer reported success: that call
+// has returned, so its lock is released. With forced set, the first contender
+// is held under the lock while the second exhausts the spin budget.
+race :: proc(dir: i32, forced: bool) -> (winner: kn.Note_ID) {
+	gate: Gate
+	races := [2]Race{{dir = dir, id = 10, ver = 2, budget = 1}, {dir = dir, id = 11, ver = 2, budget = 1}}
+	if forced {
+		races[0].gate = &gate
+		races[1].budget = SPIN_BUDGET
 	}
+	threads: [2]^thread.Thread
+	started := true
+	for &r, i in races {
+		// lifetime: races and gate outlive both threads, joined below
+		threads[i] = thread.create_and_start_with_poly_data(&r, race_worker)
+		if threads[i] == nil {
+			started = false
+			break
+		}
+	}
+	for &r, i in races {
+		if threads[i] == nil {continue}
+		sync.sema_wait(&r.ready)
+		r.cancelled = !started
+	}
+	if started && forced {
+		sync.sema_post(&races[0].start)
+		sync.sema_wait(&gate.holding)
+		sync.sema_post(&races[1].start)
+		sync.sema_wait(&races[1].reported) // the winner is still held
+		sync.sema_post(&gate.release)
+		sync.sema_wait(&races[0].reported)
+	} else {
+		for &r, i in races {
+			if threads[i] != nil {sync.sema_post(&r.start)}
+		}
+		for &r, i in races {
+			if threads[i] != nil {sync.sema_wait(&r.reported)}
+		}
+	}
+	// Contention is retried, never counted: the peer's success is confirmed first.
+	for &r, i in races {
+		if threads[i] == nil {continue}
+		r.retry = r.first == .Busy && races[1 - i].first == .None
+		sync.sema_post(&r.resume)
+	}
+	for t in threads {
+		if t == nil {continue}
+		thread.join(t)
+		thread.destroy(t)
+	}
+	check(started, "race threads start")
+	for r in races {
+		fmt.println("race forced", forced, "id", r.id, "open", r.open, "first", r.first, "final", r.final, "attempts", r.attempts)
+	}
+	for r in races {
+		check(r.open == .None, "contender opens")
+		check(r.first == .None || r.first == .Stale_Version || r.first == .Busy, "expected first outcome")
+	}
+	if forced {
+		check(gate.held, "winner held inside apply")
+		check(races[1].first == .Busy && races[1].attempts >= SPIN_BUDGET, "busy through the whole spin budget under exclusion")
+		check(races[0].first == .None, "held writer succeeds")
+	}
+	wins, stale := 0, 0
+	for r in races {
+		if r.final == .None {
+			wins += 1
+			winner = r.id
+		}
+		if r.final == .Stale_Version {stale += 1}
+	}
+	check(wins == 1 && stale == 1, "one winner, one stale")
+	return
 }
 
 case_stale_writers :: proc() {
-	dir := fresh_dir("writers")
+	stale_writer_case("writers", false)
+	stale_writer_case("writers-contended", true)
+}
+
+stale_writer_case :: proc(name: string, forced: bool) {
+	dir := fresh_dir(name)
+	defer close_dir(dir)
 	one := open_w(dir)
 	two := open_w(dir)
 	defer store.close(one.h)
@@ -386,24 +632,21 @@ case_stale_writers :: proc() {
 	check(run(&one, kn.Edit{id = 1, expected_revision = 7, markdown = "# x"}).reason == .Stale_Revision, "stale revision")
 
 	// Two racing writers from one version: exactly one wins.
-	racers := [2]Race{{dir = dir, id = 10, ver = 2}, {dir = dir, id = 11, ver = 2}}
-	threads: [2]^thread.Thread
-	for i in 0 ..< 2 {
-		threads[i] = thread.create(race_worker)
-		threads[i].data = &racers[i]
-		thread.start(threads[i])
-	}
-	for i in 0 ..< 2 {
-		thread.join(threads[i])
-		thread.destroy(threads[i])
-	}
-	wins, stale := 0, 0
-	for r in racers {
-		if r.reason == .None {wins += 1}
-		if r.reason == .Stale_Version {stale += 1}
-	}
-	check(wins == 1 && stale == 1, "one winner, one stale")
+	winner := race(dir, forced)
 	check(version_of(one.h) == 3, "exactly one more version")
+	reopened, why := store.open(dir)
+	check(why == .None, "reopen after race")
+	defer store.close(reopened)
+	listed, lrc := store.list(reopened, user(), kn.Filter{}, 0, 10)
+	check(lrc == .None && len(listed.rows) == 3, "two original notes and one racer")
+	kn.page_release(&listed, context.allocator)
+	for id in ([?]kn.Note_ID{1, 2, 10, 11}) {
+		title, _, trc := title_of(reopened, id)
+		if id == 1 {check(trc == .None && title == "first", "first note kept")}
+		if id == 2 {check(trc == .None && title == "late", "second note kept")}
+		if id >= 10 {check(trc == (kn.Reason.None if id == winner else .Missing), "only the winner is stored")}
+		delete(title)
+	}
 }
 
 case_faults :: proc() {
@@ -413,6 +656,7 @@ case_faults :: proc() {
 	// for the image. Boundaries 1-10 leave the old image; 11-13 are durable.
 	for cut in 1 ..= store.CUT_POINTS {
 		dir := fresh_dir(fmt.tprintf("cut%d", cut))
+		defer close_dir(dir)
 		w := open_w(dir)
 		make_note(&w, 1, "# note")
 		w.h.cut = cut
@@ -423,12 +667,14 @@ case_faults :: proc() {
 		want := kn.Reason.IO
 		if durable {want = .Indeterminate}
 		check(r.reason == want, "fault class")
-		fresh, _ := store.open(dir)
+		fresh := open_store(dir)
+		expect_entries(dir, 2, "the image and objects/, no image stage")
 		d, drc := store.detail(fresh, user(), 1)
 		check(drc == .None, "reader never sees a broken note")
 		check(len(d.bindings) == (1 if durable else 0) && d.revision == (2 if durable else 1), "durable state matches the cut")
 		kn.summary_release(&d, context.allocator)
-		check(object_count(dir) <= 1, "at most one object")
+		count, counted := object_count(dir)
+		check(counted && count <= 1, "at most one object")
 		// The existing handle and the fresh one agree on what is durable.
 		listed, erc := store.list(w.h, user(), kn.Filter{}, 0, 10)
 		check(erc == .None && len(listed.rows) == 1 && listed.rows[0].revision == (2 if durable else 1), "existing handle agrees")
@@ -445,7 +691,7 @@ case_faults :: proc() {
 			again := attach(&w, 1, 1, blob)
 			check(again.reason == .None && again.changed && again.revision == 2, "retry after interruption")
 		}
-		check(object_count(dir) == 1, "one object after recovery")
+		expect_objects(dir, 1, "one object after recovery")
 		att, arc := store.read_attachment(fresh, user(), 1, 2, digest)
 		check(arc == .None && string(att.bytes) == string(blob), "bytes after recovery")
 		store.attachment_release(&att, context.allocator)
@@ -455,13 +701,15 @@ case_faults :: proc() {
 	// Image-only boundaries on an edit.
 	for cut in 1 ..= 7 {
 		dir := fresh_dir(fmt.tprintf("edit%d", cut))
+		defer close_dir(dir)
 		w := open_w(dir)
 		make_note(&w, 1, "# before")
 		w.h.cut = cut
 		r := store.apply(w.h, w.ver, user(), kn.Edit{id = 1, expected_revision = 1, markdown = "# after"})
 		w.h.cut = 0
 		check(r.version == 0 && !r.changed, "no receipt")
-		fresh, _ := store.open(dir)
+		expect_entries(dir, 1, "no image stage is left")
+		fresh := open_store(dir)
 		title, rev, why := title_of(fresh, 1)
 		check(why == .None, "readable")
 		if cut <= 4 {
@@ -481,25 +729,29 @@ case_faults :: proc() {
 case_unsafe :: proc() {
 	// Wrong mode, a closed descriptor and descriptor reuse are refused.
 	loose := fresh_dir("loose")
+	defer close_dir(loose)
 	check(posix.fchmod(posix.FD(loose), transmute(posix.mode_t)u16(0o755)) == .OK, "loosen")
 	_, lrc := store.open(loose)
 	check(lrc == .Unsafe_Path, "loose directory")
 	_, irc := store.open(-1)
 	check(irc == .Invalid, "invalid descriptor")
 	spare := fresh_dir("spare")
-	posix.close(posix.FD(spare))
+	close_dir(spare)
 	reused := i32(posix.open(fmt.ctprintf("%s/reused-file", root), {.CREAT, .RDWR, .CLOEXEC}, transmute(posix.mode_t)u16(0o600)))
+	check(reused == spare, "the closed descriptor number is reused")
 	_, rrc := store.open(reused)
 	check(rrc == .Unsafe_Path || rrc == .Invalid, "reused descriptor is not a private directory")
-	posix.close(posix.FD(reused))
+	check(posix.close(posix.FD(reused)) == .OK, "close reused")
 	// The caller's descriptor survives close.
 	own := fresh_dir("borrowed")
-	h, _ := store.open(own)
+	defer close_dir(own)
+	h := open_store(own)
 	store.close(h)
 	st: posix.stat_t
 	check(posix.fstat(posix.FD(own), &st) == .OK, "borrowed descriptor still open")
 
 	dir := fresh_dir("unsafe")
+	defer close_dir(dir)
 	w := open_w(dir)
 	blob := transmute([]u8)string("object bytes!")
 	n := make_note(&w, 1, "# keep")
@@ -511,7 +763,7 @@ case_unsafe :: proc() {
 	od := i32(posix.openat(posix.FD(dir), "objects", {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
 	check(od >= 0, "objects dir")
 	good := image_id(dir)
-	reader, _ := store.open(dir)
+	reader := open_store(dir)
 	ok_read :: proc(h: ^store.Store) -> kn.Reason {
 		d, why := store.detail(h, user(), 1)
 		if why == .None {kn.summary_release(&d, context.allocator)}
@@ -576,18 +828,20 @@ case_unsafe :: proc() {
 
 	// A symlinked image is never followed.
 	sdir := fresh_dir("symlink")
+	defer close_dir(sdir)
 	sw := open_w(sdir)
 	make_note(&sw, 1, "# s")
 	store.close(sw.h)
 	check(posix.renameat(posix.FD(sdir), IMAGE, posix.FD(sdir), "moved") == .OK, "move")
 	check(posix.symlinkat("moved", posix.FD(sdir), IMAGE) == .OK, "symlink image")
-	sh, _ := store.open(sdir)
+	sh := open_store(sdir)
 	check(ok_read(sh) == .Unsafe_Path, "symlinked image")
 	store.close(sh)
 }
 
 case_limits :: proc() {
 	dir := fresh_dir("limits")
+	defer close_dir(dir)
 	w := open_w(dir)
 	defer store.close(w.h)
 	big := make([]u8, kn.MAX_MARKDOWN + 1)
@@ -603,7 +857,7 @@ case_limits :: proc() {
 	data := make([]u8, kn.MAX_ATTACHMENT + 1)
 	defer delete(data)
 	check(attach(&w, 1, 1, data).reason == .Too_Large, "attachment beyond limit")
-	check(object_count(dir) == 0, "refused attachment stored nothing")
+	expect_objects(dir, 0, "refused attachment stored nothing")
 	ok := attach(&w, 1, 1, data[:kn.MAX_ATTACHMENT])
 	check(ok.reason == .None, "attachment at limit")
 	d, _ := store.detail(w.h, user(), 1)
@@ -633,8 +887,60 @@ fail_alloc :: proc(allocator_data: rawptr, mode: mem.Allocator_Mode, old_size: i
 	return st.backing.procedure(st.backing.data, mode, old_size, alignment, old_memory, new_size, location)
 }
 
+Read_API :: enum u8 {
+	List,
+	Attachment,
+	Markdown,
+}
+
+// Each read gets its own rising budget until it succeeds, except the starved
+// one, which keeps an empty budget to the cap. Returns the reads that succeeded.
+// Every failure must be out of memory and return nothing.
+sweep_reads :: proc(h: ^store.Store, digest: kn.Content_ID, starved: Maybe(Read_API)) -> (succeeded: bit_set[Read_API]) {
+	state := Fail_State{backing = context.allocator}
+	failing := mem.Allocator{data = &state, procedure = fail_alloc}
+	for api in Read_API {
+		skip, starve := starved.?
+		for limit in 0 ..< 600 {
+			state.limit, state.count = 0 if starve && skip == api else limit, 0
+			switch api {
+			case .List:
+				p, why := store.list(h, user(), kn.Filter{}, 0, 10, failing)
+				if why == .None {
+					check(len(p.rows) == 2 && p.rows[0].id == 1 && p.rows[0].revision == 3 && p.rows[1].id == 2, "listed notes")
+					kn.page_release(&p, failing)
+					succeeded += {api}
+				} else {
+					check(why == .Out_Of_Memory && len(p.rows) == 0, "a failed list is empty")
+				}
+			case .Attachment:
+				att, why := store.read_attachment(h, user(), 1, 3, digest, failing)
+				if why == .None {
+					check(string(att.bytes) == "alloc bytes", "attachment bytes")
+					store.attachment_release(&att, failing)
+					succeeded += {api}
+				} else {
+					check(why == .Out_Of_Memory && len(att.bytes) == 0 && att.media == "", "a failed attachment is empty")
+				}
+			case .Markdown:
+				text, why := store.read_markdown(h, user(), 1, 3, failing)
+				if why == .None {
+					check(text == "# edited", "markdown")
+					kn.drop(text, failing)
+					succeeded += {api}
+				} else {
+					check(why == .Out_Of_Memory && text == "", "a failed markdown read is empty")
+				}
+			}
+			if api in succeeded {break}
+		}
+	}
+	return
+}
+
 case_allocation_failure :: proc() {
 	dir := fresh_dir("allocfail")
+	defer close_dir(dir)
 	w := open_w(dir)
 	defer store.close(w.h)
 	make_note(&w, 1, "# base", "東京")
@@ -679,32 +985,12 @@ case_allocation_failure :: proc() {
 	}
 	check(done, "attach eventually succeeds")
 	digest := kn.content_id_of(blob)
-	ok_reads := 0
-	for limit in 0 ..< 600 {
-		state.limit, state.count = limit, 0
-		p, lrc := store.list(w.h, user(), kn.Filter{}, 0, 10, failing)
-		if lrc == .None {
-			kn.page_release(&p, failing)
-			ok_reads += 1
-		} else {
-			check(lrc == .Out_Of_Memory, "list allocation failure reason")
-		}
-		att, arc := store.read_attachment(w.h, user(), 1, 3, digest, failing)
-		if arc == .None {
-			store.attachment_release(&att, failing)
-			ok_reads += 1
-		} else {
-			check(arc == .Out_Of_Memory, "attachment allocation failure reason")
-		}
-		text, trc := store.read_markdown(w.h, user(), 1, 3, failing)
-		if trc == .None {
-			kn.drop(text, failing)
-			ok_reads += 1
-		} else {
-			check(trc == .Out_Of_Memory, "markdown allocation failure reason")
-		}
+	all := bit_set[Read_API]{.List, .Attachment, .Markdown}
+	check(sweep_reads(w.h, digest, nil) == all, "every read succeeds with enough memory")
+	// A read that never succeeds is seen even while the other two do.
+	for api in Read_API {
+		check(sweep_reads(w.h, digest, api) == all - {api}, "a starved read is missing from the sweep")
 	}
-	check(ok_reads > 0, "reads succeed with enough memory")
 
 	// Multi-tag notes fail at the second and later tag without a double free,
 	// for both the summary copy and the detail copy.
@@ -732,6 +1018,13 @@ case_allocation_failure :: proc() {
 	}
 }
 
+// The number the next open would take; it moves when a descriptor is kept.
+next_descriptor :: proc() -> i32 {
+	fd := posix.open("/dev/null", {.CLOEXEC})
+	check(fd >= 0 && posix.close(fd) == .OK, "descriptor probe")
+	return i32(fd)
+}
+
 main :: proc() {
 	if len(os.args) < 2 {
 		fmt.eprintln("usage: consumer <private scratch directory>")
@@ -742,14 +1035,22 @@ main :: proc() {
 	mem.tracking_allocator_init(&tracking, context.allocator)
 	context.allocator = mem.tracking_allocator(&tracking)
 
-	case_missing_read()
-	case_roundtrip()
-	case_policy()
-	case_stale_writers()
-	case_faults()
-	case_unsafe()
-	case_limits()
-	case_allocation_failure()
+	for run_case in ([]proc(){
+		case_observations,
+		case_missing_read,
+		case_roundtrip,
+		case_policy,
+		case_stale_writers,
+		case_faults,
+		case_image_stages,
+		case_unsafe,
+		case_limits,
+		case_allocation_failure,
+	}) {
+		lowest := next_descriptor()
+		run_case()
+		check(open_dirs == 0 && next_descriptor() == lowest, "a case kept a descriptor")
+	}
 
 	leaks, bad := len(tracking.allocation_map), len(tracking.bad_free_array)
 	for _, leak in tracking.allocation_map {

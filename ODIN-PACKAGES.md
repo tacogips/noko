@@ -190,3 +190,9 @@ Rules for every screen:
 * Labels lie above every rectangle: never place a panel over text.
 * The desktop calls that show something are bound only in
   `odin/appshell/desk_darwin.odin`. Checks use their own `appshell.Desk`.
+
+`odin/stepgrant` is the one permission value of a run with steps: the canonical
+order of every step authority, the function that seals it and the rule that
+compares it. It imports only `core:`. `odin/workflowcall` holds call graphs and
+frozen callees and imports only `core:`; the host gives it the seal
+(`docs/migration/noko-step-union.md`, `mise run verify:step-combinations`).

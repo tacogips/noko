@@ -50,7 +50,9 @@ ROOT = HERE.parents[2]
 PKG = ROOT / "odin" / "flowrun"
 MODEL = PKG / "window.qnt"
 PROOF = PKG / "proofs" / "Window.lean"
-KERNEL = PKG / "window.odin"
+# The pure kernel. flowrun re-exports its names, which the replay uses.
+CORE = ROOT / "odin" / "flowcore"
+KERNEL = CORE / "window.odin"
 REPLAY = PKG / "window_replay"
 DEPS = ROOT / ".agents" / "skills" / "odin-package-design" / "scripts" / "deps.py"
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -70,9 +72,9 @@ WITNESSES = [
     "refusedStartTest", "limitTest",
 ]
 PROTECTED = [
-    "odin/flowrun/window.odin", "odin/flowrun/window.qnt", "odin/flowrun/proofs/Window.lean",
-    "odin/flowrun/window_run.odin", "odin/flowrun/window_test.odin",
-    "odin/flowrun/window_invariant_test.odin", "odin/flowrun/window_run_test.odin",
+    "odin/flowcore/window.odin", "odin/flowrun/window.qnt", "odin/flowrun/proofs/Window.lean",
+    "odin/flowrun/window_run.odin", "odin/flowcore/window_set.odin", "odin/flowcore/window_test.odin",
+    "odin/flowcore/window_invariant_test.odin", "odin/flowrun/window_run_test.odin",
     "docs/migration/noko-fanout-window.md",
 ]
 # Every reply of every action must occur in the directed witnesses.
@@ -269,7 +271,10 @@ class Gate:
         self.cmd(f"deps-flowplan-{label}", [py, DEPS, "odin/flowplan", "--forbid", "odin/flowrun",
                                             "--forbid", "odin/planhost"])
         self.cmd(f"deps-flowrun-{label}", [py, DEPS, "odin/flowrun", "--require", "odin/flowgraph",
-                                           "--require", "odin/adapter", "--require", "vendor/miko/agent", *flowrun])
+                                           "--require", "odin/adapter", "--require", "vendor/miko/agent",
+                                           "--require", "odin/flowcore", *flowrun])
+        self.cmd(f"deps-flowcore-{label}", [py, DEPS, "odin/flowcore", "--forbid", "odin/flowrun",
+                                            "--forbid", "odin/adapter", "--forbid", "vendor/miko", *flowrun])
         self.cmd(f"deps-replay-{label}", [py, DEPS, "odin/flowrun/window_replay", "--require", "odin/flowrun",
                                           "--require", "vendor/raven/quint-odin", *flowrun])
         self.direct_imports()
@@ -279,7 +284,7 @@ class Gate:
 
         The transitive closure cannot be forbidden: flowgraph/read_view.odin, which
         flowrun requires, imports both. Only the direct imports are ours to check."""
-        files = [p for p in sorted(PKG.glob("*.odin")) if not p.name.endswith("_test.odin")]
+        files = [p for p in sorted([*PKG.glob("*.odin"), *CORE.glob("*.odin")]) if not p.name.endswith("_test.odin")]
         files.append(REPLAY / "main.odin")
         for path in files:
             for m in re.finditer(r'^import\s+(?:\w+\s+)?"([^"]+)"', path.read_text(), re.M):
@@ -351,7 +356,7 @@ class Gate:
     def build(self, name, source, mode, out_dir):
         exe = Path(out_dir) / name
         flags = ["-debug"] if mode == "debug" else [check_modes.tool()]
-        self.cmd(f"build-{name}", ["odin", "build", source, "-vet", "-vet-packages:main,flowrun", *flags, f"-out:{exe}"])
+        self.cmd(f"build-{name}", ["odin", "build", source, "-vet", "-vet-packages:main,flowrun,flowcore", *flags, f"-out:{exe}"])
         return exe
 
     def replay(self, name, exe, traces, code=0):
@@ -492,9 +497,11 @@ class Gate:
         # Sibling packages #load fixtures relative to the checkout root.
         (stage / "examples").symlink_to(ROOT / "examples", target_is_directory=True)
         for p in (ROOT / "odin").iterdir():
-            if p.is_dir() and p != PKG:
+            if p.is_dir() and p not in (PKG, CORE):
                 (odin / p.name).symlink_to(p, target_is_directory=True)
         shutil.copytree(PKG, odin / "flowrun", ignore=shutil.ignore_patterns("tests", "review_replay", "replay"))
+        # The mutants edit the kernel, so the core is a private copy too.
+        shutil.copytree(CORE, odin / "flowcore")
         return stage
 
     def parse_failure(self, out):
@@ -506,7 +513,7 @@ class Gate:
     def stage_mutants(self):
         self.stage("mutants")
         stage = self.make_stage()
-        kernel = stage / "odin" / "flowrun" / "window.odin"
+        kernel = stage / "odin" / "flowcore" / "window.odin"
         original = KERNEL.read_text()
         self.need(kernel.read_text() == original, "staged window.odin differs from the source")
         entry = stage / "odin" / "flowrun" / "window_replay"
@@ -567,11 +574,11 @@ main :: proc() {
         bad.mkdir()
         (bad / "main.odin").write_text('''package main
 
-import flowrun "../flowrun"
+import flowcore "../flowcore"
 
 main :: proc() {
-	w: flowrun.Window
-	flowrun.window_release(&w, 0)
+	w: flowcore.Window
+	flowcore.window_release(&w, 0)
 }
 ''')
         out = self.cmd("consumer-private", ["odin", "check", bad, "-vet"], expect=1)

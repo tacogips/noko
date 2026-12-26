@@ -2,6 +2,9 @@
 // the post decision after each step.
 //
 // usage: replay <trace.itf.json>...
+//
+// Exit 3 with "mismatch step=N field=NAME trace=PATH" when production differs
+// from a trace; exit 1 when a trace cannot be replayed.
 package main
 
 import "core:encoding/json"
@@ -14,6 +17,14 @@ fail :: proc(where_: string, what: string, args: ..any) -> ! {
 	fmt.eprintf("replay %s: ", where_)
 	fmt.eprintfln(what, ..args)
 	os.exit(1)
+}
+
+MISMATCH :: 3
+
+// Production differs from the trace; a trace that cannot be read is fail's.
+mismatch :: proc(path: string, step: int, field: string) -> ! {
+	fmt.eprintfln("mismatch step=%d field=%s trace=%s", step, field, path)
+	os.exit(MISMATCH)
 }
 
 integer :: proc(where_: string, value: json.Value) -> u64 {
@@ -80,10 +91,9 @@ main :: proc() {
 			}
 			want, wok := state["a"].(json.Object)
 			if !wok {fail(where_, "no record")}
-			if a.ticket != integer(where_, want["ticket"]) || a.asked != integer(where_, want["asked"]) {
-				fail(where_, "production %v, model %v", a, want)
-			}
-			if post != boolean(where_, state["post"]) {fail(where_, "post is %v", post)}
+			if a.ticket != integer(where_, want["ticket"]) {mismatch(path, n, "ticket")}
+			if a.asked != integer(where_, want["asked"]) {mismatch(path, n, "asked")}
+			if post != boolean(where_, state["post"]) {mismatch(path, n, "post")}
 		}
 		json.destroy_value(value)
 		delete(data)

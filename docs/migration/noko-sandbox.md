@@ -330,7 +330,7 @@ One loop, no threads. Each stream has a 64 KiB buffer. Poll the reader while the
 - The caller's descriptor stays blocking, because changing it would change the user's terminal. Write at most 512 bytes (`PIPE_BUF`) after a successful poll, which cannot block. A regular file gets the whole buffer without a poll.
 - On the caller's descriptor any of `OUT`, `HUP`, `ERR` or `NVAL` counts as ready and leads to `write`. `HUP` must be in this set: when the reader of a pipe is gone, macOS reports `HUP` without `OUT` (`poll(2)`: the two are mutually exclusive), and only the `EPIPE` from `write` marks the sink dead. `NVAL` and `ERR` are in it because some devices cannot be polled; a real error then shows in `write`.
 - On the child's pipes any of `IN`, `HUP`, `ERR` or `NVAL` counts as ready and leads to `read`. `HUP` alone is not the end, because data may remain. Only a `read` of 0 bytes, or an error other than `EINTR` and `EAGAIN`, ends the reader.
-- `EINTR` and `EAGAIN` retry through the next poll. Any other write error marks that sink dead: later output is read and dropped, so the command does not block. This is the Rust behaviour.
+- `EINTR` and `EAGAIN` retry through the next poll. Any other write error marks that sink dead: later output is read and dropped, so the command does not block. This is the Rust behaviour. A write error other than `EPIPE`, and a read error of a command stream, also set `output_lost`, whether or not the drain completes.
 - The poll waits at most 50 ms. With no open pipe, wait 2 ms and double up to 50 ms. In Killing and Confirming, wait 2 ms.
 
 ### State machine
@@ -512,6 +512,7 @@ The replay reads the ITF traces as `odin/connectors/google/replay/main.odin` doe
 | `cancelled` | SIGINT after `started` appears: code 1, `sandbox error: cancelled`, the command is gone |
 | `slow_reader` | 300,000 bytes, read only after 1.5 s: all arrive, code 0 |
 | `closed_reader` | The check closes the read end of stdout at once. With `--timeout-ms 20000`, 1,000,000 bytes, then `exit 7`: code 7, not 125. Once more with stderr |
+| `unwritable_output` | stdout is a file opened read only: code 7, exactly `sandbox warning: some output was lost` on stderr |
 | `inherited_signals` | Noko is started with SIGCHLD and SIGHUP ignored; the command prints its process number, sleeps 1 s and exits 7; the check sends SIGHUP to Noko after that line: code 7, stderr empty |
 | `empty_input` | `/bin/cat` with data on Noko's stdin prints nothing |
 | `folder_removed` | The command makes 100 nested folders and one of mode 000 in `TMPDIR`: no `sandbox-run-*` remains, stderr is empty |

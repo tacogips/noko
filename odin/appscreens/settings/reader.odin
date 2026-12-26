@@ -7,9 +7,40 @@ import "core:mem"
 import appmodel "../../appmodel"
 import appservice "../../appservice"
 import lc "../../localconfig"
+import lw "../../localweb"
 import webhost "../../webhost"
 import screenfence "../fence"
 import screenprofiles "../profiles"
+import ww "../../webworkers"
+
+// The store of the active profile as it was diagnosed.
+@(private)
+Target :: struct {
+	locator:    lc.Locator,
+	generation: u64, // of the catalog member
+}
+
+// What the worker buttons were last drawn from. A change to any of it gives the
+// host a new stamp, so a click on an older button cannot mean something else.
+@(private)
+Controls :: struct {
+	fault:      webhost.Workers_Fault,
+	enabled:    bool,
+	count:      u8,
+	phase:      ww.Phase,
+	generation: u64, // of the worker pool
+}
+
+// What was last seen of the host, without its token.
+@(private)
+Served :: struct {
+	port:      u16,
+	profile:   [lw.PROFILE_MAX]u8,
+	profile_n: int,
+	writable:  bool,
+	controls:  Controls,
+	observation: webhost.Workers_Observation, // of the session; 0 without one
+}
 
 // Heap allocated; it holds large values and the live token of noko serve.
 Reader :: struct {
@@ -21,7 +52,11 @@ Reader :: struct {
 	workers:   Workers_Part, // of the last publication
 	stamp:     u64, // of last
 	published: bool,
-	good:      bool, // a read saw the profiles
+	target:    Target, // of last
+	next_target: Target, // of next
+	served:    Served,
+	served_stamp: u64, // of served, from 1; 0 used up
+	controls:  Controls, // of the last read, also one that was not published
 	observed:  screenprofiles.Observed,
 	session:   webhost.Workers_Session,
 }
@@ -30,6 +65,7 @@ reader_open :: proc(store: Store, home: string, a: mem.Allocator) -> (^Reader, b
 	r, err := new(Reader, a)
 	if err != nil {return nil, false}
 	r.store, r.home, r.allocator = store, home, a
+	r.served_stamp = 1
 	return r, true
 }
 
@@ -39,6 +75,9 @@ reader_close :: proc(r: ^Reader) {
 	webhost.workers_session_clear(&r.session)
 	free(r, r.allocator)
 }
+
+@(private)
+WORKER_INDEXES :: 13 // enabled << 3 | count stays below this
 
 @(private)
 part_equal :: proc(a, b: ^Profile_Part) -> bool {
@@ -68,19 +107,46 @@ folder_view :: proc(settings: ^lc.Settings, key: lc.Key, status: lc.Check_Status
 	return
 }
 
+// Gives what the session now says of the host its stamp.
 @(private)
-read_profiles :: proc(r: ^Reader, out: ^Profile_Part) {
+observe_served :: proc(r: ^Reader) {
+	now := Served{
+		port = r.session.port,
+		profile = r.session.profile,
+		profile_n = r.session.profile_n,
+		writable = r.session.writable,
+		controls = r.controls,
+		observation = webhost.workers_observation(&r.session),
+	}
+	when MUTANT == "unbound_worker" {
+		now.observation = 0
+	}
+	if now == r.served {return}
+	r.served = now
+	// Fails closed: a stamp is never used twice.
+	if r.served_stamp != 0 && r.served_stamp < screenfence.MAX_STAMP {
+		r.served_stamp += 1
+	} else {
+		r.served_stamp = 0
+	}
+}
+
+@(private)
+read_profiles :: proc(r: ^Reader, out: ^Profile_Part, target: ^Target) {
 	r.store.observe(r.store.user, r.home, &r.observed)
 	out^ = {}
+	target^ = {}
 	switch r.observed.state {
 	case .Busy:
-		keep := r.good
+		// Only rows that reached the screen are kept.
+		keep := r.published && (r.last.state == .Ready || r.last.state == .Absent)
 		when MUTANT == "busy_clears" {
 			keep = false
 		}
 		if keep {
 			// The last part stays as it is.
 			out^ = r.last
+			target^ = r.target
 			return
 		}
 		busy: appmodel.Problem
@@ -92,7 +158,6 @@ read_profiles :: proc(r: ^Reader, out: ^Profile_Part) {
 		out.state = .Absent
 		out.names[0], _ = lc.profile_name(lc.CATALOG_DEFAULT_PROFILE)
 		out.count = 1
-		r.good = true
 	case .Ready:
 		catalog := &r.observed.catalog
 		out.state = .Ready
@@ -103,9 +168,9 @@ read_profiles :: proc(r: ^Reader, out: ^Profile_Part) {
 		}
 		active := screenprofiles.active_name(&r.observed)
 		out.active, _ = lc.catalog_find(catalog, active)
-		r.good = true
-		diagnosis, ok := r.store.diagnose(r.store.user, r.home, active)
+		diagnosis, locator, ok := r.store.diagnose(r.store.user, r.home, active)
 		if ok && diagnosis.has_settings {
+			target^ = {locator = locator, generation = catalog.members[out.active].generation}
 			out.has_settings = true
 			out.settings_revision = diagnosis.settings.revision
 			out.color = diagnosis.settings.color
@@ -118,12 +183,19 @@ read_profiles :: proc(r: ^Reader, out: ^Profile_Part) {
 // Fails only without memory: a damaged profile folder must not hide the workers,
 // so its problem is in the data.
 reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
-	read_profiles(r, &r.next)
+	read_profiles(r, &r.next, &r.next_target)
 	if stop != nil && appservice.signal_stopped(stop) {return .Unchanged}
 	r.next.legacy = r.store.legacy(r.store.user, r.home)
 
 	view, fault := r.store.workers(r.store.user, r.home, &r.session)
+	r.controls = {fault = fault}
+	if fault == .None {
+		r.controls = {enabled = view.enabled, count = view.count, phase = view.phase, generation = view.generation}
+	}
+	// Before the snapshot: a change that cannot be published still counts.
+	observe_served(r)
 	workers := Workers_Part{
+		stamp = r.served_stamp,
 		fault = fault,
 		profile = r.session.profile,
 		profile_n = r.session.profile_n,
@@ -131,7 +203,7 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 	}
 	if fault == .None {workers.view = view}
 
-	changed := !r.published || !part_equal(&r.next, &r.last)
+	changed := !r.published || r.next_target != r.target || !part_equal(&r.next, &r.last)
 	if r.published && !changed && workers == r.workers {return .Unchanged}
 	data, made := appmodel.draft_new(draft, Data)
 	if !made {
@@ -141,6 +213,7 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 	if changed {
 		r.stamp += 1
 		r.last = r.next
+		r.target = r.next_target
 	}
 	r.workers = workers
 	r.published = true
@@ -177,8 +250,25 @@ change_catalog :: proc(r: ^Reader, op: lc.Catalog_Op, key: u64) -> Code {
 change_color :: proc(r: ^Reader, key: u64) -> Code {
 	index, ok := screenfence.key_open(key, r.stamp, 4)
 	if !ok || index < 1 || !r.last.has_settings {return .Stale}
-	change := lc.Appearance_Change{color = lc.Color(index), expected = r.last.settings_revision}
-	#partial switch r.store.color(r.store.user, r.home, lc.name_string(&r.last.names[r.last.active]), change) {
+	// The catalog must still be the one the target was diagnosed in: a profile
+	// of the same name may be another store.
+	r.store.observe(r.store.user, r.home, &r.observed)
+	#partial switch r.observed.state {
+	case .Ready:
+	case .Busy: return .Busy
+	case: return .Stale
+	}
+	name := lc.name_string(&r.last.names[r.last.active])
+	catalog := &r.observed.catalog
+	if catalog.revision != r.last.catalog_revision || screenprofiles.active_name(&r.observed) != name {return .Stale}
+	member, found := lc.catalog_find(catalog, name)
+	if !found || catalog.members[member].generation != r.target.generation {return .Stale}
+	// lifetime: seen.active borrows from r.last for this call.
+	seen := lc.Observed_Selection{catalog_revision = r.last.catalog_revision, active = name, generation = r.target.generation, settings_revision = r.last.settings_revision}
+	when MUTANT == "unseen_color" {
+		seen.catalog_revision, seen.generation = 0, 0
+	}
+	#partial switch r.store.color(r.store.user, r.home, seen, lc.Color(index)) {
 	case .None: return .Done
 	case .Stale, .Bad_Profile, .Missing: return .Stale
 	case .Busy: return .Busy
@@ -189,10 +279,22 @@ change_color :: proc(r: ^Reader, key: u64) -> Code {
 
 @(private)
 send :: proc(r: ^Reader, command: webhost.Workers_Command) -> Code {
-	switch r.store.command(r.store.user, r.home, &r.session, command) {
+	// The host of the stamp that the key opened, read before the call.
+	seen := r.served.observation
+	when MUTANT == "unbound_worker" {
+		seen = webhost.workers_observation(&r.session)
+	}
+	fault := r.store.command(r.store.user, r.home, &r.session, command, seen)
+	// The command may have cleared or replaced the session. Stamp that before the
+	// next read can put back what was there.
+	observe_served(r)
+	switch fault {
 	case .None: return .Done
 	case .Not_Running: return .Not_Running
-	case .Not_Enabled, .Read_Only, .Refused: return .Not_Allowed
+	case .Not_Enabled, .Read_Only: return .Not_Allowed
+	// The host is not the one that was on screen. Nothing was repeated: the next
+	// read gives a new stamp.
+	case .Refused: return .Stale
 	case .Conflict: return .Conflict
 	case .Timeout, .Invalid_Reply: return .Uncertain
 	case .Unavailable: return .Failed
@@ -200,8 +302,28 @@ send :: proc(r: ^Reader, command: webhost.Workers_Command) -> Code {
 	return .Failed
 }
 
-// The worker commands carry no stamp: their values are absolute and the host
-// refuses a wrong phase.
+// A command goes only to the host and controls that were on screen: the key
+// carries the stamp of that observation. A read or a command since then may have
+// replaced the session or changed what the buttons mean. The command names the
+// observed host, so send refuses one that replaced it since.
+@(private)
+change_workers :: proc(r: ^Reader, verb: u8, key: u64) -> Code {
+	observe_served(r)
+	index, ok := screenfence.key_open(key, r.served_stamp, WORKER_INDEXES)
+	if !ok {return .Stale}
+	switch verb {
+	case VERB_WORKERS:
+		count := u8(index & 7)
+		if count < 1 || count > 4 {return .Failed}
+		return send(r, {verb = .Write, setting = {enabled = index >> 3 == 1, count = count}})
+	case VERB_START:
+		if index != 0 {return .Failed}
+		return send(r, {verb = .Start})
+	}
+	if index != 0 {return .Failed}
+	return send(r, {verb = .Stop})
+}
+
 reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
 	switch action.verb {
 	case VERB_USE:
@@ -210,14 +332,8 @@ reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
 		return u8(change_catalog(r, .Remove, action.key))
 	case VERB_COLOR:
 		return u8(change_color(r, action.key))
-	case VERB_WORKERS:
-		count := action.key & 7
-		if action.key > 12 || count < 1 || count > 4 {return u8(Code.Failed)}
-		return u8(send(r, {verb = .Write, setting = {enabled = action.key >> 3 == 1, count = u8(count)}}))
-	case VERB_START:
-		return u8(send(r, {verb = .Start}))
-	case VERB_STOP:
-		return u8(send(r, {verb = .Stop}))
+	case VERB_WORKERS, VERB_START, VERB_STOP:
+		return u8(change_workers(r, action.verb, action.key))
 	}
 	return appmodel.CODE_UNSUPPORTED
 }

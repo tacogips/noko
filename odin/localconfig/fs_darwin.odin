@@ -7,6 +7,7 @@ package localconfig
 // ACL-free; the settings file must be a single-link 0600 regular file with the
 // same owner. Reads never create anything. Handles close on every exit.
 
+import "base:intrinsics"
 import libc "core:c"
 import "core:sys/posix"
 
@@ -398,8 +399,30 @@ unlink_name :: proc(dir: i32, name: ^Cname) {
 	_ = posix.unlinkat(posix.FD(dir), cptr(name), {})
 }
 
+// One counter names the staging siblings of every publisher in this process. Root
+// locks do not serialize it, so a ticket is reserved atomically and formatted
+// from the local value. It wraps after 2^32 publications; the exclusive open
+// refuses a name that is still present.
 @(private)
 staging_seq: u32
+
+@(private)
+staging_ticket :: proc() -> u32 {
+	return intrinsics.atomic_add(&staging_seq, 1) + 1
+}
+
+// name, infix, process id and ticket, joined as "<name><infix><pid>.<ticket>".
+@(private)
+stage_name :: proc(name, infix: string, ticket: u32) -> Cname {
+	raw: [96]u8
+	pid, seq: [20]u8
+	i := copy(raw[:], name)
+	i += copy(raw[i:], infix)
+	i += copy(raw[i:], format_u64(&pid, u64(posix.getpid())))
+	i += copy(raw[i:], ".")
+	i += copy(raw[i:], format_u64(&seq, u64(ticket)))
+	return cname(string(raw[:i]))
+}
 
 // Publish s as the settings file: complete private sibling, sync, recheck
 // bindings, atomic rename, directory sync. exclusive refuses an existing
@@ -408,21 +431,10 @@ staging_seq: u32
 publish :: proc(p: ^Profile, s: ^Settings, exclusive: bool) -> Reason {
 	image: [MAX_SETTINGS_BYTES]u8
 	n := render_settings(s, &image)
-	pid: [20]u8
 	stage: Cname
 	fd: i32 = -1
 	for _ in 0 ..< 8 {
-		staging_seq += 1
-		seq: [20]u8
-		pid_text := format_u64(&pid, u64(posix.getpid()))
-		seq_text := format_u64(&seq, u64(staging_seq))
-		raw: [96]u8
-		i := copy(raw[:], ".settings.")
-		i += copy(raw[i:], pid_text)
-		raw[i] = '.'
-		i += 1
-		i += copy(raw[i:], seq_text)
-		stage = cname(string(raw[:i]))
+		stage = stage_name(".settings.", "", staging_ticket())
 		if !stage.ok {return .IO}
 		if fault_hit(.Create) {return .IO}
 		fd = i32(posix.openat(posix.FD(p.dir), cptr(&stage), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))

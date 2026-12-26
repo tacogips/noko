@@ -1,7 +1,9 @@
 #+test
 package pdfinspect
 
+import "core:fmt"
 import "core:mem"
+import "core:strings"
 import "core:testing"
 
 // --- counters ---------------------------------------------------------------------------
@@ -267,33 +269,18 @@ test_inspect_token_limit_is_exact :: proc(t: ^testing.T) {
 // --- allocation failure at every ownership transfer ---------------------------------------
 
 @(private = "file")
-Fail_Alloc :: struct {
-	inner:   mem.Allocator,
-	counter: int,
-	fail_at: int,
-}
-
-@(private = "file")
-fail_alloc_proc :: proc(
-	data: rawptr,
-	mode: mem.Allocator_Mode,
-	size, alignment: int,
-	old_memory: rawptr,
-	old_size: int,
-	loc := #caller_location,
-) -> (
-	[]byte,
-	mem.Allocator_Error,
-) {
-	fa := (^Fail_Alloc)(data)
-	#partial switch mode {
-	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
-		fa.counter += 1
-		if fa.counter == fa.fail_at {
-			return nil, .Out_Of_Memory
-		}
+inspect_once :: proc(user: rawptr, a: mem.Allocator) -> Run_Outcome {
+	bytes := (^[]u8)(user)^
+	b: Budget
+	ins, f := inspect(bytes, &b, a)
+	#partial switch f.status {
+	case .Ok:
+		release(&ins)
+		return .Ok
+	case .No_Memory:
+		return .No_Memory if ins.attachments == nil && ins.images == nil else .Other
 	}
-	return fa.inner.procedure(fa.inner.data, mode, size, alignment, old_memory, old_size, loc)
+	return .Other
 }
 
 @(test)
@@ -304,21 +291,254 @@ test_inspect_allocation_failures_leak_nothing :: proc(t: ^testing.T) {
 	o.att_flate = true
 	fx := build_basic(o)
 	defer delete(fx.buf)
-	completed := false
-	for n in 1 ..< 600 {
-		fa := Fail_Alloc{inner = context.allocator, fail_at = n}
-		alloc := mem.Allocator{procedure = fail_alloc_proc, data = &fa}
-		b: Budget
-		ins, f := inspect(fx.buf[:], &b, alloc)
-		if f.status == .Ok {
-			release(&ins)
-			completed = true
-			break
-		}
-		testing.expect_value(t, f.status, Status.No_Memory)
-		testing.expect(t, ins.attachments == nil && ins.images == nil)
+	bytes := fx.buf[:]
+	expect_swept(t, sweep(inspect_once, &bytes))
+}
+
+// --- rendered lines ------------------------------------------------------------------------
+
+@(private = "file")
+Render_Case :: struct {
+	ins:    ^Inspection,
+	render: int,
+}
+
+@(private = "file")
+render_line :: proc(ins: Inspection, render: int, a: mem.Allocator) -> (line: []u8, f: Failure) {
+	switch render {
+	case 0:
+		return render_validate(ins, a)
+	case 1:
+		return render_attachments(ins, a)
+	case 2:
+		return render_images(ins, a)
 	}
-	testing.expect(t, completed, "inspection must succeed once no allocation fails")
+	return render_files(ins, false, a)
+}
+
+@(private = "file")
+render_once :: proc(user: rawptr, a: mem.Allocator) -> Run_Outcome {
+	c := (^Render_Case)(user)
+	line, f := render_line(c.ins^, c.render, a)
+	#partial switch f.status {
+	case .Ok:
+		// delete frees exactly len(line): the strict allocator checks it.
+		ok := len(line) > 0 && line[len(line) - 1] == '\n'
+		delete(line, a)
+		return .Ok if ok else .Other
+	case .No_Memory:
+		return .No_Memory if line == nil else .Other
+	}
+	return .Other
+}
+
+@(test)
+test_rendered_lines_are_exact_allocations :: proc(t: ^testing.T) {
+	o := basic_default()
+	o.with_image = true
+	o.with_att = true
+	fx := build_basic(o)
+	defer delete(fx.buf)
+	b: Budget
+	ins, f := inspect(fx.buf[:], &b, context.allocator)
+	testing.expect_value(t, f.status, Status.Ok)
+	defer release(&ins)
+
+	// Small lines and lines that outgrow the first 256 bytes.
+	rows: [8]Attachment
+	for &row, k in rows {
+		row = ins.attachments[0]
+		row.index = k
+	}
+	grown := ins
+	grown.attachments = rows[:]
+	for source in ([2]^Inspection{&ins, &grown}) {
+		for render in 0 ..< 4 {
+			c := Render_Case{ins = source, render = render}
+			expect_swept(t, sweep(render_once, &c))
+		}
+	}
+	long, lf := render_attachments(grown, context.allocator)
+	testing.expect_value(t, lf.status, Status.Ok)
+	testing.expect(t, len(long) > 256, "the grown case really grows")
+	delete(long)
+
+	one := ins
+	one.pages = 1
+	line, rf := render_validate(one, context.allocator)
+	testing.expect_value(t, rf.status, Status.Ok)
+	testing.expect_value(t, string(line), "{\"schema\":\"noko.pdf.validate/1\",\"valid\":true,\"findings\":[],\"pageCount\":1}\n")
+	delete(line)
+
+	// The cap is inclusive of the newline: one name fills it, one more is refused.
+	row := [1]Attachment{ins.attachments[0]}
+	row[0].name = ""
+	capped := ins
+	capped.attachments = row[:]
+	empty, ef := render_attachments(capped, context.allocator)
+	testing.expect_value(t, ef.status, Status.Ok)
+	room := MAX_JSON - len(empty)
+	delete(empty)
+	name := make([]u8, room + 1, context.allocator)
+	defer delete(name)
+	for &ch in name {
+		ch = 'n'
+	}
+	for extra in 0 ..< 2 {
+		row[0].name = string(name[:room + extra])
+		ta: Test_Alloc
+		test_alloc_init(&ta)
+		defer test_alloc_destroy(&ta)
+		out, of := render_attachments(capped, test_allocator(&ta))
+		if extra == 0 {
+			testing.expect_value(t, of.status, Status.Ok)
+			testing.expect_value(t, len(out), MAX_JSON)
+			delete(out, test_allocator(&ta))
+		} else {
+			testing.expect_value(t, of.limit, Limit.Json)
+			testing.expect(t, out == nil)
+		}
+		testing.expect_value(t, len(ta.live), 0)
+		testing.expect_value(t, ta.bad, 0)
+	}
+}
+
+// --- references nobody visits ---------------------------------------------------------------
+
+@(test)
+test_every_parsed_reference_is_checked :: proc(t: ^testing.T) {
+	// Object 7 is free without an attachment, 99 is past the table and object 5
+	// is live with generation 0.
+	for target in ([]string{"7 0 R", "99 0 R", "0 0 R", "5 1 R"}) {
+		lang := basic_default()
+		lang.catalog_extra = fmt.tprintf("/Lang %s", target)
+		expect_refusal(t, lang, .Damaged, .Missing_Reference)
+		nested := basic_default()
+		nested.info_body = fmt.tprintf("[ 1 [ [ %s ] ] ]", target)
+		expect_refusal(t, nested, .Damaged, .Missing_Reference)
+		page := basic_default()
+		page.info_body = fmt.tprintf("<< /Type /Page /Parent 2 0 R /Contents %s >>", target)
+		expect_refusal(t, page, .Damaged, .Missing_Reference)
+	}
+
+	// The same on the page that /Kids reaches, not only on an unused one.
+	for target in ([]string{"7 0 R", "99 0 R", "5 1 R"}) {
+		reached := basic_default()
+		reached.page_contents = target
+		built := build_basic(reached)
+		defer delete(built.buf)
+		text := string(built.buf[:])
+		testing.expect(t, strings.contains(text, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"))
+		testing.expect(t, strings.contains(text, fmt.tprintf("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents %s >>\nendobj", target)))
+		expect_refusal(t, reached, .Damaged, .Missing_Reference)
+	}
+
+	// Valid forward references, and text that only looks like a reference.
+	ok := basic_default()
+	ok.catalog_extra = "/Lang 5 0 R"
+	ok.info_body = "[ (99 0 R) <393920302052> [ 2 0 R ] ]"
+	ok.content_data = "99 0 R"
+	ok.page_contents = "5 0 R"
+	fx := build_basic(ok)
+	defer delete(fx.buf)
+	b: Budget
+	ins, f := inspect(fx.buf[:], &b, context.allocator)
+	testing.expect_value(t, f.status, Status.Ok)
+	release(&ins)
+
+	// The visit is charged before the target is judged.
+	bad := basic_default()
+	bad.catalog_extra = "/Lang 7 0 R"
+	broken := build_basic(bad)
+	defer delete(broken.buf)
+	measured: Budget
+	_, mf := inspect(broken.buf[:], &measured, context.allocator)
+	testing.expect_value(t, mf.finding, Finding.Missing_Reference)
+	fits := Budget{tokens = MAX_TOKENS - measured.tokens}
+	_, ff := inspect(broken.buf[:], &fits, context.allocator)
+	testing.expect_value(t, ff.finding, Finding.Missing_Reference)
+	short := Budget{tokens = MAX_TOKENS - measured.tokens + 1}
+	_, sf := inspect(broken.buf[:], &short, context.allocator)
+	testing.expect_value(t, sf.status, Status.Limit)
+	testing.expect_value(t, sf.limit, Limit.Tokens)
+}
+
+// --- the decode copy ------------------------------------------------------------------------
+
+@(private = "file")
+Bits :: struct {
+	out:        ^[dynamic]u8,
+	acc, count: u32,
+}
+
+@(private = "file")
+put_bits :: proc(w: ^Bits, value, n: u32) {
+	w.acc |= value << w.count
+	w.count += n
+	for w.count >= 8 {
+		append(w.out, u8(w.acc))
+		w.acc >>= 8
+		w.count -= 8
+	}
+}
+
+// A Huffman code is sent from its high bit.
+@(private = "file")
+put_code :: proc(w: ^Bits, code, n: u32) {
+	for k := int(n) - 1; k >= 0; k -= 1 {
+		put_bits(w, (code >> u32(k)) & 1, 1)
+	}
+}
+
+// 8 MiB of zeros in one fixed block: a literal, 32513 matches of 258 bytes at
+// distance 1 and 253 literals: 1 + 32513 * 258 + 253 = 8388608.
+@(private = "file")
+zeros_8mib :: proc(out: ^[dynamic]u8) {
+	append(out, 0x78, 0x9c)
+	w := Bits{out = out}
+	put_bits(&w, 1, 1) // last block
+	put_bits(&w, 1, 2) // fixed codes
+	put_code(&w, 0x30, 8) // literal 0
+	for _ in 0 ..< 32513 {
+		put_code(&w, 0xC5, 8) // length code 285
+		put_code(&w, 0, 5) // distance 1
+	}
+	for _ in 0 ..< 253 {
+		put_code(&w, 0x30, 8)
+	}
+	put_code(&w, 0, 7) // end of block
+	if w.count > 0 {
+		put_bits(&w, 0, 8 - w.count)
+	}
+	// Adler-32 of n zeros is (n mod 65521) << 16 | 1: here 1920.
+	append(out, 0x07, 0x80, 0x00, 0x01)
+}
+
+@(test)
+test_validation_keeps_no_copy_of_a_decoded_stream :: proc(t: ^testing.T) {
+	N :: 8 << 20
+	z := make([dynamic]u8, context.allocator)
+	defer delete(z)
+	zeros_8mib(&z)
+	for keep in ([2]bool{false, true}) {
+		ta: Test_Alloc
+		test_alloc_init(&ta)
+		defer test_alloc_destroy(&ta)
+		a := test_allocator(&ta)
+		b: Budget
+		out, n, f := stream_bytes(z[:], 0, u64(len(z)), true, &b, keep, a)
+		testing.expect_value(t, f.status, Status.Ok)
+		testing.expect_value(t, n, u64(N))
+		testing.expect_value(t, b.charge, u64(len(z) + N))
+		// One buffer grows to the size; extraction adds one exact copy.
+		testing.expect_value(t, ta.allocs, 2 if keep else 1)
+		testing.expect_value(t, ta.peak, 2 * N if keep else N)
+		testing.expect_value(t, ta.used, N if keep else 0)
+		testing.expect_value(t, len(out), N if keep else 0)
+		delete(out, a)
+		testing.expect_value(t, len(ta.live), 0)
+		testing.expect_value(t, ta.bad, 0)
+	}
 }
 
 // --- publication decision -----------------------------------------------------------------
@@ -391,4 +611,123 @@ test_leaf_names_and_grant_paths :: proc(t: ^testing.T) {
 	testing.expect(t, !grant_path_ok("/a/../b"))
 	testing.expect(t, !grant_path_ok("/a/b\x00c"))
 	testing.expect(t, !grant_path_ok(""))
+}
+
+@(test)
+test_inspect_trailer_info_is_judged_after_parsing :: proc(t: ^testing.T) {
+	inventory :: proc(t: ^testing.T, o: Basic) -> (pages, embedded, images: int) {
+		fx := build_basic(o)
+		defer delete(fx.buf)
+		b: Budget
+		ins, f := inspect(fx.buf[:], &b, context.allocator)
+		testing.expectf(t, f.status == .Ok, "%v %v", f.status, f.finding)
+		if f.status != .Ok {
+			return -1, -1, -1
+		}
+		defer release(&ins)
+		return ins.pages, len(ins.attachments), len(ins.images)
+	}
+	plain := basic_default()
+	plain.with_image = true
+	// Missing Info stays valid.
+	pages, embedded, images := inventory(t, plain)
+	titled := plain
+	titled.info_body = "<< /Title (Synthetic) >>"
+	titled.trailer_extra = "/Info 6 0 R"
+	titled_pages, titled_embedded, titled_images := inventory(t, titled)
+	testing.expect_value(t, pages, 1)
+	testing.expect_value(t, images, 1)
+	testing.expect_value(t, titled_pages, pages)
+	testing.expect_value(t, titled_embedded, embedded)
+	testing.expect_value(t, titled_images, images)
+
+	scalar := titled
+	scalar.info_body = "42"
+	expect_refusal(t, scalar, .Damaged, .Trailer)
+	stream := titled
+	stream.info_body = "/Title (Synthetic)"
+	stream.info_stream = true
+	expect_refusal(t, stream, .Damaged, .Trailer)
+	free := titled
+	free.trailer_extra = "/Info 7 0 R"
+	expect_refusal(t, free, .Damaged, .Missing_Reference)
+	generation := titled
+	generation.trailer_extra = "/Info 6 1 R"
+	expect_refusal(t, generation, .Damaged, .Missing_Reference)
+	direct := titled
+	direct.trailer_extra = "/Info << /Title (Synthetic) >>"
+	expect_refusal(t, direct, .Damaged, .Missing_Reference)
+}
+
+// A zlib stream of `empty` empty fixed blocks, ten bits each, then a final one.
+@(private = "file")
+fixed_blocks :: proc(empty: int) -> []u8 {
+	out := make([dynamic]u8, context.temp_allocator)
+	append(&out, 0x78, 0x9c)
+	bits, used: u32
+	for i in 0 ..= empty {
+		// The last-block bit, block type 01 and the seven zero bits of end of block.
+		block: u32 = 0b011 if i == empty else 0b010
+		bits |= block << used
+		used += 10
+		for used >= 8 {
+			append(&out, u8(bits))
+			bits >>= 8
+			used -= 8
+		}
+	}
+	if used > 0 {
+		append(&out, u8(bits))
+	}
+	// Adler-32 of nothing.
+	append(&out, 0, 0, 0, 1)
+	return out[:]
+}
+
+@(test)
+test_inflate_fixed_tables_are_built_once :: proc(t: ^testing.T) {
+	// Stored "abc": no fixed block.
+	stored := [14]u8{0x78, 0x01, 0x01, 0x03, 0x00, 0xfc, 0xff, 'a', 'b', 'c', 0x02, 0x4d, 0x01, 0x27}
+	builds := 0
+	out, st := inflate_counted(stored[:], 3, context.allocator, &builds)
+	testing.expect_value(t, st, Inflate_Status.Ok)
+	testing.expect_value(t, builds, 0)
+	delete(out)
+	for empty in ([2]int{0, 10_000}) {
+		builds = 0
+		out, st = inflate_counted(fixed_blocks(empty), 0, context.allocator, &builds)
+		testing.expect_value(t, st, Inflate_Status.Ok)
+		testing.expect_value(t, len(out), 0)
+		testing.expect_value(t, builds, 1)
+		delete(out)
+	}
+	// Stored "ab" (not final), then a final fixed block holding "c": the code of
+	// 'c' is 0x30 + 99 in eight bits, sent from its high bit, then end of block.
+	mixed := [16]u8{0x78, 0x01, 0x00, 0x02, 0x00, 0xfd, 0xff, 'a', 'b', 0x4b, 0x06, 0x00, 0x02, 0x4d, 0x01, 0x27}
+	builds = 0
+	out, st = inflate_counted(mixed[:], 3, context.allocator, &builds)
+	testing.expect_value(t, st, Inflate_Status.Ok)
+	testing.expect_value(t, string(out), "abc")
+	testing.expect_value(t, builds, 1)
+	delete(out)
+
+	Case :: struct {
+		input:  []u8,
+		cap:    u64,
+		status: Inflate_Status,
+	}
+	wrong := mixed
+	wrong[15] = 0x28
+	trailing: [17]u8
+	copy(trailing[:], mixed[:])
+	for c in ([]Case{
+		{wrong[:], 3, .Bad_Data},
+		{mixed[:11], 3, .Bad_Data},
+		{trailing[:], 3, .Bad_Data},
+		{mixed[:], 2, .Over_Cap},
+	}) {
+		out, st = inflate_counted(c.input, c.cap, context.allocator, nil)
+		testing.expect_value(t, st, c.status)
+		testing.expect(t, out == nil)
+	}
 }

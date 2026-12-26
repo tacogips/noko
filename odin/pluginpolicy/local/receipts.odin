@@ -56,20 +56,25 @@ read_hosts :: proc(t: ^Table, a: runtime.Allocator) -> (out: []string, err: Erro
 	if !is_array || len(list.items) == 0 {return nil, .Invalid_Receipt}
 	hosts, alloc_err := make([]string, len(list.items), a)
 	if alloc_err != nil {return nil, .Memory}
-	defer if err != .None {
+	if !fill_hosts(hosts, list) {
 		delete(hosts, a)
-		out = nil
-	}
-	for item, n in list.items {
-		host, is_string := item.(string)
-		if !is_string || !policy.valid_host(host) {return nil, .Invalid_Receipt}
-		for j in 0 ..< len(host) {
-			if host[j] >= 'A' && host[j] <= 'Z' {return nil, .Invalid_Receipt}
-		}
-		if n > 0 && hosts[n - 1] >= host {return nil, .Invalid_Receipt}
-		hosts[n] = host
+		return nil, .Invalid_Receipt
 	}
 	return hosts, .None
+}
+
+@(private)
+fill_hosts :: proc(hosts: []string, list: ^Array) -> bool {
+	for item, n in list.items {
+		host, is_string := item.(string)
+		if !is_string || !policy.valid_host(host) {return false}
+		for j in 0 ..< len(host) {
+			if host[j] >= 'A' && host[j] <= 'Z' {return false}
+		}
+		if n > 0 && hosts[n - 1] >= host {return false}
+		hosts[n] = host
+	}
+	return true
 }
 
 // The hosts slice of the result is owned by the caller.
@@ -119,28 +124,39 @@ exec_table :: proc(root: ^Table) -> (out: ^Table, err: Error) {
 	return subtable(plugin, "exec", .Invalid_Exec)
 }
 
-// Both collections of an exec table, which may be nil.
+// Both collections of an exec table, which may be nil. The caller owns out only
+// when there is no error.
 @(private)
 stored_receipts :: proc(exec: ^Table, a: runtime.Allocator) -> (out: Stored, err: Error) {
-	out.allocator = a
-	out.receipts.allocator = a
-	out.positions.allocator = a
-	defer if err != .None {destroy_stored(&out)}
-	if exec == nil {return}
+	built := Stored{allocator = a}
+	built.receipts.allocator = a
+	built.positions.allocator = a
+	err = collect_receipts(&built, exec, a)
+	if err != .None {
+		destroy_stored(&built)
+		return {}, err
+	}
+	return built, .None
+}
+
+@(private)
+collect_receipts :: proc(out: ^Stored, exec: ^Table, a: runtime.Allocator) -> Error {
+	if exec == nil {return .None}
 	for kind in policy.Kind {
 		i, found := find(exec, KIND_KEYS[kind])
 		if !found {continue}
 		list, is_array := exec.entries[i].value.(^Array)
-		if !is_array {return out, .Invalid_Receipt}
+		if !is_array {return .Invalid_Receipt}
 		for item, position in list.items {
 			table, is_table := item.(^Table)
-			if !is_table {return out, .Invalid_Receipt}
+			if !is_table {return .Invalid_Receipt}
 			receipt := read_receipt(table, kind, a) or_return
+			// The hosts slice moves to out here, or is released here.
 			if _, append_err := append(&out.receipts, receipt); append_err != nil {
 				delete(receipt.hosts, a)
-				return out, .Memory
+				return .Memory
 			}
-			if _, append_err := append(&out.positions, position); append_err != nil {return out, .Memory}
+			if _, append_err := append(&out.positions, position); append_err != nil {return .Memory}
 		}
 	}
 	for first, i in out.receipts {
@@ -148,11 +164,11 @@ stored_receipts :: proc(exec: ^Table, a: runtime.Allocator) -> (out: Stored, err
 			if first.kind == second.kind && first.identity.plugin == second.identity.plugin &&
 			   first.identity.version == second.identity.version &&
 			   first.identity.artifact_sha256 == second.identity.artifact_sha256 {
-				return out, .Invalid_Receipt
+				return .Invalid_Receipt
 			}
 		}
 	}
-	return
+	return .None
 }
 
 @(private)

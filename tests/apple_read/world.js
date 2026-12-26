@@ -16,7 +16,26 @@
     if (world.fail && world.fail.kind === kind) throw {errorNumber: world.fail.number};
   };
 
-  globalThis.delay = () => {};
+  // A Save that Clock has not applied yet is applied on a later delay.
+  let pendingAlarm = null;
+  globalThis.delay = () => {
+    if (pendingAlarm && --pendingAlarm.ticks === 0) { pendingAlarm.apply(); pendingAlarm = null; }
+  };
+  // With world.count_bodies the Notes traffic is noted: each bulk call for ids or
+  // bodies, the number and UTF-8 bytes of the bodies a bulk call acquired, each
+  // name or body read from one note, and each body looked at in a bulk answer.
+  let bulk = false;
+  const traced = text => { if (world.count_bodies && !bulk) note(text); };
+  const acquired = values => {
+    const size = v => typeof v === 'string' ? unescape(encodeURIComponent(v)).length : 0;
+    note('acquired ' + values.length + ' ' + values.reduce((sum, v) => sum + size(v), 0));
+  };
+  const counted = values => new Proxy(values, {
+    get: (list, p) => {
+      if (typeof p === 'string' && /^[0-9]+$/.test(p)) note('candidate ' + p);
+      return list[p];
+    },
+  });
   globalThis.ObjC = {import: () => {}, unwrap: x => x, block: (result, args, f) => f};
 
   const state = Object.assign({'0': 3, '1': 3}, world.state);
@@ -111,20 +130,41 @@
     get: (_, p) => p === 'exists' ? () => false : absent(),
   });
   // Called, a collection returns its elements; a property returns their values.
-  const collection = (items, push) => new Proxy(() => items, {
-    get: (_, p) => {
-      if (p === 'push' && push) return push;
-      if (p === 'length') return items.length;
-      if (p === 'at') return i => items[i] || missing();
-      if (p === 'byId') return id => items.find(x => x.id() === id) || missing();
-      if (p === 'byName') return name => items.find(x => x.name() === name) || missing();
-      return () => items.map(x => x[p]());
-    },
-  });
+  // world.swap reorders the first two notes after id() has answered, as far as
+  // the other bulk properties show it: 'moved' for all of them, 'once' for the
+  // next one only. byId always finds the note itself.
+  const collection = (items, push) => {
+    let reordered = false;
+    return new Proxy(() => items, {
+      get: (_, p) => {
+        if (p === 'push' && push) return push;
+        if (p === 'length') return items.length;
+        if (p === 'at') return i => items[i] || missing();
+        if (p === 'byId') return id => items.find(x => x.id() === id) || missing();
+        if (p === 'byName') return name => items.find(x => x.name() === name) || missing();
+        return () => {
+          const notes = items.length > 0 && items[0].kind === 'note';
+          if (notes && (p === 'id' || p === 'body')) traced('bulk ' + p);
+          let values;
+          bulk = true;
+          try { values = items.map(x => x[p]()); } finally { bulk = false; }
+          if (notes && p === 'body' && world.count_bodies) acquired(values);
+          const given = () => world.count_bodies && p === 'body' ? counted(values) : values;
+          if (!world.swap || items.length < 2 || items[0].kind !== 'note') return given();
+          if (p === 'id') reordered = true;
+          else if (reordered) {
+            [values[0], values[1]] = [values[1], values[0]];
+            if (world.swap === 'once') reordered = false;
+          }
+          return given();
+        };
+      },
+    });
+  };
 
   const noteOf = n => ({
-    kind: 'note', id: () => n.id, name: () => n.name,
-    get body() { return () => n.body; },
+    kind: 'note', id: () => n.id, name: () => { traced('read name ' + n.id); return n.name; },
+    get body() { return () => { traced('read body ' + n.id); return n.body; }; },
     set body(value) { write('set_body', {id: n.id, body: value}); n.body = value; },
     attachments: collection(n.attachments || []),
     modificationDate: () => n.modified === null ? null : new Date(n.modified),
@@ -199,44 +239,91 @@
 
   // The window of Clock as System Events shows it: the Alarms tab has the
   // button Add Alarm and one group per alarm; adding and editing open a sheet.
+  // Each press of Add or Edit and each typed field is noted.
   const systemEvents = () => {
     const clock = world.clock || {running: false};
     const alarms = clock.alarms || [];
     let sheet = null;
+    // The alarm that a Save or a toggle changed, and the row lookups since then.
+    let target = null, lookups = 0;
+    // Set by a Delete that loses the Alarms view during the next query.
+    // clock.switches: the tab goes away while the rows are first queried.
+    let losing = clock.switches === true;
     const open = editing => {
-      const typed = {Label: editing ? editing.label : '', Time: editing ? editing.time : ''};
+      // clock.opens: the editor shows the label of another alarm.
+      const typed = {Label: editing ? clock.opens || editing.label : '', Time: editing ? editing.time : ''};
       sheet = {
-        textFields: {byName: name => ({set value(v) { typed[name] = v; }})},
+        textFields: {byName: name => ({
+          get value() { return () => typed[name]; },
+          set value(v) { note('field ' + name); typed[name] = v; },
+        })},
         buttons: {byName: name => ({click: () => {
           if (name !== 'Save') return;
           write('save_alarm', {old: editing ? editing.label : null, label: typed.Label, time: typed.Time});
           if (clock.stuck) return;
-          if (editing) Object.assign(editing, {label: typed.Label, time: typed.Time});
-          else alarms.push({label: typed.Label, time: typed.Time, enabled: true});
+          // clock.keeps_time: the sheet closes and the edited time is not taken.
+          // clock.slow: the change shows only after that many delays.
+          const apply = () => {
+            if (editing) Object.assign(editing, {label: typed.Label, time: clock.keeps_time ? editing.time : typed.Time});
+            else alarms.push({label: typed.Label, time: typed.Time, enabled: true});
+            target = editing || alarms[alarms.length - 1];
+          };
           sheet = null;
+          if (clock.slow) pendingAlarm = {ticks: clock.slow, apply: apply};
+          else apply();
         }})},
       };
     };
+    // clock.editing: someone's editor is open before the script starts.
+    if (clock.editing) open(null);
+    const press = (button, editing) => { note('click ' + button); open(editing); };
     const rowOf = a => ({
       staticTexts: {at: i => ({value: () => i === 0 ? a.label : a.time})},
       checkboxes: {at: () => ({
-        value: () => a.enabled ? 1 : 0,
-        click: () => { write('toggle_alarm', {label: a.label, enabled: !a.enabled}); a.enabled = !a.enabled; },
+        // a.checkbox: what the checkbox answers instead of 0 or 1.
+        value: () => 'checkbox' in a ? a.checkbox : a.enabled ? 1 : 0,
+        click: () => {
+          write('toggle_alarm', {label: a.label, enabled: !a.enabled});
+          a.enabled = !a.enabled;
+          target = a;
+          // clock.blurs: the checkbox answers this once it was clicked.
+          if ('blurs' in clock) a.checkbox = clock.blurs;
+        },
       })},
       buttons: {byName: name => ({click: () => {
-        if (name === 'Edit') return open(a);
+        if (name === 'Edit') return press('edit', a);
         write('delete_alarm', {label: a.label});
+        // clock.hides: Delete does nothing and the window shows another tab, at
+        // once or, for 'during', while the rows are next queried.
+        if (clock.hides === 'during') { losing = true; return; }
+        // clock.mutes: Delete does nothing and the label can no longer be read.
+        if (clock.mutes) { a.label = null; return; }
+        if (clock.hides) { clock.tab = 'timers'; return; }
         alarms.splice(alarms.indexOf(a), 1);
       }})},
     });
     const shown = () => clock.tab === 'alarms';
+    // clock.drift: the changed alarm differs from the second lookup after the change.
+    const look = () => {
+      if (target && clock.drift && ++lookups > 1) Object.assign(target, clock.drift);
+      return alarms.map(rowOf);
+    };
+    // clock.hides 'returns': a query of the other tab answers its empty list and
+    // Alarms is shown again before the script sees that answer.
+    const query = () => {
+      if (losing) { losing = false; clock.tab = 'timers'; }
+      if (shown()) return look();
+      if (clock.hides === 'returns') clock.tab = 'alarms';
+      return [];
+    };
     const win = {
       buttons: {byName: name => ({exists: () => name === 'Add Alarm' && shown(), click: () => {
         if (!shown()) absent();
-        open(null);
+        press('add', null);
       }})},
-      groups: {whose: match => () => match.description === 'Alarm' && shown() ? alarms.map(rowOf) : []},
-      get sheets() { return {length: sheet ? 1 : 0, at: () => sheet}; },
+      groups: {whose: match => () => match.description === 'Alarm' ? query() : []},
+      // clock.double: Add or Edit leaves two sheets.
+      get sheets() { return {length: sheet ? (clock.double ? 2 : 1) : 0, at: () => sheet}; },
     };
     const windows = clock.window === false ? [] : [win];
     const process = {exists: () => clock.running === true, windows: {length: windows.length, at: i => windows[i]}};

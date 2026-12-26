@@ -26,6 +26,26 @@ theorem owns_spec : ∀ (p k : List String), owns p k = true →
       obtain ⟨r, hr, hne⟩ := owns_spec p k hrest
       exact ⟨r, by simp [hab, hr], hne⟩
 
+theorem owns_irrefl : ∀ (p : List String), owns p p = false
+  | [] => by simp [owns]
+  | a :: p => by simp [owns, owns_irrefl p]
+
+/-- Ownership by effect (verbs: put 0, get 1, head 2, list 3, delete 4). A list
+names a listing prefix, which may be the grant root itself; every other effect
+names a file strictly below it. -/
+def ownsFor (verb : Nat) (p k : List String) : Bool :=
+  owns p k || (decide (verb = 3) && decide (p = k))
+
+theorem ownsFor_spec (verb : Nat) (p k : List String) (h : ownsFor verb p k = true) :
+    ∃ r, k = p ++ r ∧ (verb ≠ 3 → r ≠ []) := by
+  unfold ownsFor at h
+  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
+  cases h with
+  | inl hs =>
+      obtain ⟨r, hr, hne⟩ := owns_spec p k hs
+      exact ⟨r, hr, fun _ => hne⟩
+  | inr hl => exact ⟨[], by simp [hl.2], fun hv => absurd hl.1 hv⟩
+
 structure Grant where
   live : Bool
   gen : Nat
@@ -43,17 +63,30 @@ structure Req where
 
 def admit (g : Grant) (r : Req) : Bool :=
   g.live && decide (g.gen = r.gen) && decide (g.bucket = r.bucket) &&
-    decide (r.verb ∈ g.verbs) && owns g.keyRoot r.key && decide (r.len ≤ g.maxBytes)
+    decide (r.verb ∈ g.verbs) && ownsFor r.verb g.keyRoot r.key && decide (r.len ≤ g.maxBytes)
 
 /-- Every admitted request has a live matching generation, the exact bucket, an
-allowed effect, an owned key and a bounded length. -/
+allowed effect, an owned key (strictly below the root unless listed) and a
+bounded length. -/
 theorem admit_sound (g : Grant) (r : Req) (h : admit g r = true) :
     g.live = true ∧ g.gen = r.gen ∧ g.bucket = r.bucket ∧ r.verb ∈ g.verbs ∧
-      (∃ rest, r.key = g.keyRoot ++ rest ∧ rest ≠ []) ∧ r.len ≤ g.maxBytes := by
+      (∃ rest, r.key = g.keyRoot ++ rest ∧ (r.verb ≠ 3 → rest ≠ [])) ∧ r.len ≤ g.maxBytes := by
   unfold admit at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
   obtain ⟨⟨⟨⟨⟨hl, hg⟩, hb⟩, hv⟩, ho⟩, hm⟩ := h
-  exact ⟨hl, hg, hb, hv, owns_spec _ _ ho, hm⟩
+  exact ⟨hl, hg, hb, hv, ownsFor_spec _ _ _ ho, hm⟩
+
+/-- An admitted request for the grant root itself is a list. -/
+theorem root_only_list (g : Grant) (r : Req) (h : admit g r = true) (hk : r.key = g.keyRoot) :
+    r.verb = 3 := by
+  unfold admit ownsFor at h
+  simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨_, ho⟩, _⟩ := h
+  cases ho with
+  | inl hs =>
+      rw [hk, owns_irrefl] at hs
+      contradiction
+  | inr hl => exact hl.1
 
 /-- One attempt. A start needs no earlier stop, no earlier start and an admission. -/
 def startOk (stopped : Bool) (starts : Nat) (g : Grant) (r : Req) : Bool :=
@@ -74,6 +107,11 @@ theorem start_sound (stopped : Bool) (starts : Nat) (g : Grant) (r : Req)
     (h : startOk stopped starts g r = true) :
     stopped = false ∧ starts = 0 ∧ admit g r = true := by
   cases stopped <;> simp_all [startOk]
+
+/-- A start for the grant root itself is a list. -/
+theorem started_root_only_list (stopped : Bool) (starts : Nat) (g : Grant) (r : Req)
+    (h : startOk stopped starts g r = true) (hk : r.key = g.keyRoot) : r.verb = 3 :=
+  root_only_list g r (start_sound stopped starts g r h).2.2 hk
 
 /-- A revoked grant admits nothing, so it starts nothing. -/
 theorem revoked_blocks (g : Grant) (r : Req) (h : g.live = false) : admit g r = false := by
@@ -113,47 +151,75 @@ theorem stopped_stays : ∀ (l : List (Grant × Req)) (a : Att), a.stopped = tru
 /-- Negative control: dropping the generation check admits a stale request. -/
 def admitNoGen (g : Grant) (r : Req) : Bool :=
   g.live && decide (g.bucket = r.bucket) && decide (r.verb ∈ g.verbs) &&
-    owns g.keyRoot r.key && decide (r.len ≤ g.maxBytes)
+    ownsFor r.verb g.keyRoot r.key && decide (r.len ≤ g.maxBytes)
 
 example : admitNoGen ⟨true, 1, 0, ["a"], [0], 5⟩ ⟨2, 0, 0, ["a", "x"], 1⟩ = true := by
-  simp [admitNoGen, owns]
+  simp [admitNoGen, ownsFor, owns]
 
 example : admit ⟨true, 1, 0, ["a"], [0], 5⟩ ⟨2, 0, 0, ["a", "x"], 1⟩ = false := by
-  simp [admit, owns]
+  simp [admit, ownsFor, owns]
 
 /-- Negative control: dropping the effect check admits a denied verb. -/
 def admitNoEffect (g : Grant) (r : Req) : Bool :=
   g.live && decide (g.gen = r.gen) && decide (g.bucket = r.bucket) &&
-    owns g.keyRoot r.key && decide (r.len ≤ g.maxBytes)
+    ownsFor r.verb g.keyRoot r.key && decide (r.len ≤ g.maxBytes)
 
 example : admitNoEffect ⟨true, 1, 0, ["a"], [0], 5⟩ ⟨1, 0, 1, ["a", "x"], 1⟩ = true := by
-  simp [admitNoEffect, owns]
+  simp [admitNoEffect, ownsFor, owns]
 
 example : admit ⟨true, 1, 0, ["a"], [0], 5⟩ ⟨1, 0, 1, ["a", "x"], 1⟩ = false := by
-  simp [admit, owns]
+  simp [admit, ownsFor, owns]
 
 /-- Negative control: dropping the length bound admits excess bytes. -/
 def admitNoBound (g : Grant) (r : Req) : Bool :=
   g.live && decide (g.gen = r.gen) && decide (g.bucket = r.bucket) &&
-    decide (r.verb ∈ g.verbs) && owns g.keyRoot r.key
+    decide (r.verb ∈ g.verbs) && ownsFor r.verb g.keyRoot r.key
 
 example : admitNoBound ⟨true, 1, 0, ["a"], [0], 5⟩ ⟨1, 0, 0, ["a", "x"], 6⟩ = true := by
-  simp [admitNoBound, owns]
+  simp [admitNoBound, ownsFor, owns]
+
+/-- Negative control: equality for every effect admits a file at the root. -/
+def admitEqualFiles (g : Grant) (r : Req) : Bool :=
+  g.live && decide (g.gen = r.gen) && decide (g.bucket = r.bucket) &&
+    decide (r.verb ∈ g.verbs) && (owns g.keyRoot r.key || decide (g.keyRoot = r.key)) &&
+    decide (r.len ≤ g.maxBytes)
+
+example : admitEqualFiles ⟨true, 1, 0, ["a"], [1], 5⟩ ⟨1, 0, 1, ["a"], 0⟩ = true := by
+  simp [admitEqualFiles, owns]
+
+-- The root itself: a list is admitted and started, a get, put, head or delete is not.
+example : admit ⟨true, 1, 0, ["a"], [3], 5⟩ ⟨1, 0, 3, ["a"], 0⟩ = true := by
+  simp [admit, ownsFor, owns]
+
+example : startOk false 0 ⟨true, 1, 0, ["a"], [3], 5⟩ ⟨1, 0, 3, ["a"], 0⟩ = true := by
+  simp [startOk, admit, ownsFor, owns]
+
+example : admit ⟨true, 1, 0, ["a"], [1], 5⟩ ⟨1, 0, 1, ["a"], 0⟩ = false := by
+  simp [admit, ownsFor, owns]
+
+example : startOk false 0 ⟨true, 1, 0, ["a"], [1], 5⟩ ⟨1, 0, 1, ["a"], 0⟩ = false := by
+  simp [startOk, admit, ownsFor, owns]
+
+example : admit ⟨true, 1, 0, ["a"], [0, 2, 4], 5⟩ ⟨1, 0, 0, ["a"], 0⟩ = false := by
+  simp [admit, ownsFor, owns]
+
+example : admit ⟨true, 1, 0, ["a"], [3], 5⟩ ⟨1, 0, 3, ["b"], 0⟩ = false := by
+  simp [admit, ownsFor, owns]
 
 -- Boundary vectors.
 example : admit ⟨true, 1, 0, ["a"], [0], 5⟩ ⟨1, 0, 0, ["a", "x"], 5⟩ = true := by
-  simp [admit, owns]
+  simp [admit, ownsFor, owns]
 
 example : admit ⟨true, 1, 0, ["a"], [0], 5⟩ ⟨1, 0, 0, ["a", "x"], 6⟩ = false := by
-  simp [admit, owns]
+  simp [admit, ownsFor, owns]
 
 example : admit ⟨true, 1, 0, ["a"], [0], 5⟩ ⟨1, 0, 0, ["a"], 0⟩ = false := by
-  simp [admit, owns]
+  simp [admit, ownsFor, owns]
 
 example : admit ⟨true, 1, 0, ["a"], [0], 5⟩ ⟨1, 0, 0, ["ab", "x"], 0⟩ = false := by
-  simp [admit, owns]
+  simp [admit, ownsFor, owns]
 
 example : admit ⟨true, 1, 0, ["a"], [0], 5⟩ ⟨1, 0, 0, ["a", "x"], 0⟩ = true := by
-  simp [admit, owns]
+  simp [admit, ownsFor, owns]
 
 end Storage

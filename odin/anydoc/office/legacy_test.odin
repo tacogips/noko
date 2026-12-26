@@ -107,6 +107,7 @@ compound :: proc(streams: []Stream) -> []u8 {
 		at := int(mini_fat_start + 1) * 512
 		for i in 0 ..< 128 {set32(out, at + i * 4, NONE)}
 		for v, i in mini_fat {set32(out, at + i * 4, v)}
+		set32(out, 64, 1)
 		chain(out, mini_fat_start, 1)
 		chain(out, root_start, root_sectors)
 		copy(out[int(root_start + 1) * 512:], mini[:])
@@ -301,4 +302,73 @@ compound_damage :: proc(t: ^testing.T) {
 	for c, i in "WordDocument" {set16(inner, 1024 + 2 * 128 + i * 2, u16(c))}
 	set16(inner, 1024 + 2 * 128 + 64, 26)
 	expect_failure(t, .Doc, inner, .Malformed)
+}
+
+// Version 4 with 4,096 byte sectors: sector 0 is the FAT, 1 the directory, 2 the document
+// stream and 3 the table stream. `low` and `high` are the two words of the table's size.
+v4_doc :: proc(low, high: u32, version: u16 = 4, shift: u16 = 12) -> []u8 {
+	SECTOR :: 4096
+	word := word_stream(SECTOR, 0)
+	copy(word[TEXT_AT:], "wide")
+	table := table_stream(word, {{TEXT_AT, 4, true}})
+	out := make([]u8, 5 * SECTOR, context.temp_allocator)
+	copy(out, "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+	set16(out, 24, 0x3e)
+	set16(out, 26, version)
+	set16(out, 28, 0xfffe)
+	set16(out, 30, shift)
+	set16(out, 32, 6)
+	set32(out, 44, 1)
+	set32(out, 48, 1)
+	set32(out, 56, 4096)
+	set32(out, 60, END)
+	set32(out, 68, END)
+	for i in 0 ..< 109 {set32(out, 76 + i * 4, NONE)}
+	set32(out, 76, 0)
+	for i in 0 ..< SECTOR / 4 {set32(out, SECTOR + i * 4, NONE)}
+	set32(out, SECTOR, 0xffff_fffd)
+	for i in 1 ..< 4 {set32(out, SECTOR + i * 4, END)}
+	dir := 2 * SECTOR
+	entry(out, dir, "Root Entry", 5, NONE, 1, END, 0)
+	entry(out, dir + 128, "WordDocument", 2, 2, NONE, 2, SECTOR)
+	entry(out, dir + 256, "0Table", 2, NONE, NONE, 3, low)
+	set32(out, dir + 256 + 124, high)
+	copy(out[3 * SECTOR:], word)
+	copy(out[4 * SECTOR:], table)
+	return out
+}
+
+// The whole table stream is one sector, so 4,096 is its full declared size.
+@(test)
+compound_stream_sizes :: proc(t: ^testing.T) {
+	expect_text(t, .Doc, v4_doc(4096, 0), "wide")
+	expect_failure(t, .Doc, v4_doc(4096, 1), .Limit)
+	expect_failure(t, .Doc, v4_doc(0, 1), .Limit)
+	expect_failure(t, .Doc, v4_doc(max(u32), max(u32)), .Limit)
+	expect_failure(t, .Doc, v4_doc(4096, 0, 3, 12), .Malformed)
+	expect_failure(t, .Doc, v4_doc(4096, 0, 4, 9), .Malformed)
+	// Version 3 leaves the high word undefined.
+	v3 := one_piece("low")
+	set32(v3, 1024 + 2 * 128 + 124, 1)
+	expect_text(t, .Doc, v3, "low")
+}
+
+// The header's mini FAT count and the root's size bound every mini sector.
+@(test)
+mini_stream_bounds :: proc(t: ^testing.T) {
+	expect_text(t, .Doc, small_table_doc(), "mini")
+	// The piece table of "mini" is 5 + 16 bytes, so one mini sector of 64.
+	ROOT_SIZE :: 1024 + 120
+	whole := small_table_doc()
+	testing.expect_value(t, whole[ROOT_SIZE], u8(64))
+	for size in ([?]u32{0, 63}) {
+		short := small_table_doc()
+		set32(short, ROOT_SIZE, size)
+		expect_failure(t, .Doc, short, .Malformed)
+	}
+	for count in ([?]u32{0, 2}) {
+		counted := small_table_doc()
+		set32(counted, 64, count)
+		expect_failure(t, .Doc, counted, .Malformed)
+	}
 }

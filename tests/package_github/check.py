@@ -24,6 +24,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import warnings
@@ -44,7 +45,7 @@ compact, write, inventory = contracts.compact, contracts.write, contracts.invent
 SITE, FILES = "github.com", "codeload.github.com"
 BASE = "https://github.com/owner/repo"
 PROCESS_LIMIT = 1800
-WORKERS = 3
+WORKERS = 2
 BAD_ARCHIVE = "invalid GitHub archive"
 UNSAFE = "unsafe or missing package directory"
 NOT_FOUND = "GitHub repository, branch or commit not found, or it is private"
@@ -579,8 +580,60 @@ CASES = [whole_repository, one_folder, tag, update, replay, revision_pinned, dig
          conflicts, shipped]
 
 
+def driver_rules(source=None):
+    """The driver opens the transport itself: the shipped opener names no test setup."""
+    text = (HERE / "driver" / "main.odin").read_text() if source is None else source
+    require(re.search(r"\bconnector_github\.open\b", text) is None, LEGACY_OPENER)
+    require(re.search(r"\btransport\.client_open\(", text) is not None, NO_TRANSPORT)
+
+
+LEGACY_OPENER = "the driver depends on the GitHub opener again"
+NO_TRANSPORT = "the driver does not open the transport"
+
+
+def driver_rule_controls():
+    """Each rule alone rejects its own sample, with its own diagnosis."""
+    opened = "transport.client_open(&c, &setup)"
+    driver_rules(opened)
+    for wrong, diagnosis in ((f"connector_github.open(&c, &setup)\n{opened}", LEGACY_OPENER), ("die()", NO_TRANSPORT)):
+        try:
+            driver_rules(wrong)
+        except AssertionError as refused:
+            equal(str(refused), diagnosis, f"the driver rule for {wrong!r}")
+            continue
+        raise AssertionError(f"the driver rule accepted {wrong!r}")
+
+
+def pooled(work, items):
+    """work over items with at most WORKERS at once, results in item order."""
+    with ThreadPoolExecutor(WORKERS) as pool:
+        return list(pool.map(work, items))
+
+
+def pool_control():
+    """Stand-in cases meet in pairs: two run at once and never a third."""
+    lock, pair = threading.Lock(), threading.Barrier(2, timeout=PROCESS_LIMIT)
+    running, peak = [0], [0]
+
+    def stand_in(_):
+        with lock:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        try:
+            pair.wait()
+        finally:
+            with lock:
+                running[0] -= 1
+
+    pooled(stand_in, range(4))
+    equal((peak[0], running[0]), (2, 0), "peak and remaining cases")
+
+
 def run_cases(driver, noko, directory, names=None):
     """Runs the cases with at most WORKERS at once; returns {name: error} of the failed ones."""
+    driver_rule_controls()
+    pool_control()
+    driver_rules()
     run = Run(driver, noko, directory)
     chosen = [f for f in CASES if names is None or f.__name__ in names]
 
@@ -594,8 +647,7 @@ def run_cases(driver, noko, directory, names=None):
         print(f"{'ok  ' if error is None else 'FAIL'} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
         return case.__name__, error
 
-    with ThreadPoolExecutor(WORKERS) as pool:
-        return {name: error for name, error in pool.map(one, chosen) if error is not None}
+    return {name: error for name, error in pooled(one, chosen) if error is not None}
 
 
 def main():

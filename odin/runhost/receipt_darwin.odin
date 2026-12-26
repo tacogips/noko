@@ -25,19 +25,27 @@ RECEIPT_MODE_DIR :: 0o040000
 
 // Receipt_Hold keeps the observed destination. The descriptor stays open
 // through the decision and the final revalidation. An fd of -1 means the
-// entry was verified absent.
+// entry was verified absent. A nonzero checkpoint is an ancestry claim that
+// classification took from the caller and that the final head inspection
+// still has to confirm.
 @(private)
 Receipt_Hold :: struct {
 	fd: i32,
 	inode, size: u64,
 	bytes: [RECEIPT_BYTES]u8,
+	checkpoint: st.Stamp,
 }
 
 // Publish the confirmed receipt of the validated head. Ordinary writes and
 // repair share this one guarded decision. Exact current bytes are left
 // untouched. Anything untrusted fails closed and is preserved.
+//
+// `predecessor` is for a caller that has just had a definite live append on the
+// stamp it passes. A receipt naming exactly that stamp is then proven by the one
+// final head inspection instead of by two. Every other caller passes nothing
+// and keeps the separate ancestry query.
 @(private)
-publish_receipt :: proc(s: ^Session) -> st.Reason {
+publish_receipt :: proc(s: ^Session, predecessor: st.Stamp = {}) -> st.Reason {
 	if s == nil || !s.owner_live {return .Invalid}
 	run_id, terminal, viewed := receipt_view(s)
 	if !viewed {return .Invalid}
@@ -50,7 +58,7 @@ publish_receipt :: proc(s: ^Session) -> st.Reason {
 	defer if hold.fd >= 0 {close_fd(hold.fd)}
 	missing, reason := observe_receipt(s, &hold)
 	if reason != .None {return reason}
-	switch classify_receipt(s, want[:], hold.bytes, missing) {
+	switch classify_receipt(s, want[:], hold.bytes, missing, predecessor, &hold.checkpoint) {
 	case .Unchanged: return .None
 	case .Install, .Replace: return publish_receipt_bytes(s, want[:], &hold)
 	case .Reject: return .Policy
@@ -94,9 +102,19 @@ receipt_recheck_binding :: proc(s: ^Session) -> bool {
 	return sreason == .None && sha256(source[:sn]) == s.identity.definition
 }
 
+// The head facts for a receipt whose only older claim is the direct predecessor
+// of a definite live window append. Everything else is receipt_inspect.
+@(private)
+receipt_inspect_appended :: proc(s: ^Session, predecessor: st.Stamp) -> (summary: st.Summary, status: st.Status) {
+	s.receipt_inspects += 1
+	s.receipt_successor_inspects += 1
+	return st.inspect_successor(&s.owner, s.token, predecessor, s.stamp, s.head)
+}
+
 // Inspect the selected journal and confirm an earlier chain value when given.
 @(private)
 receipt_inspect :: proc(s: ^Session, revision: u64, chain: st.Digest) -> (summary: st.Summary, status: st.Status) {
+	s.receipt_inspects += 1
 	if s.review != nil {
 		found, checked := st.review_inspect_at(&s.owner, s.token, s.identity.run_id, revision, chain)
 		return {identity = found.identity, revision = found.revision, digest = found.digest, terminal = found.terminal}, checked
@@ -137,7 +155,15 @@ revalidate_receipt :: proc(s: ^Session, hold: ^Receipt_Hold) -> bool {
 	if !s.owner_live {return false}
 	_, terminal, viewed := receipt_view(s)
 	if !viewed {return false}
-	summary, status := receipt_inspect(s, 0, st.Digest{})
+	// A zero checkpoint revision asks for the head alone. A set one is the claim
+	// classify_receipt made for a live append, which only a window makes.
+	summary: st.Summary
+	status: st.Status
+	if hold.checkpoint.revision != 0 && s.review == nil && binding_is_window(s.binding_bytes[:]) {
+		summary, status = receipt_inspect_appended(s, hold.checkpoint)
+	} else {
+		summary, status = receipt_inspect(s, hold.checkpoint.revision, hold.checkpoint.digest)
+	}
 	if status.reason != .None || summary.identity != s.identity || summary.revision != s.stamp.revision ||
 		summary.digest != s.stamp.digest || summary.terminal != terminal {return false}
 	dev, ino, _, _, uid, mode, root_ok := fd_meta(s.root_fd)
@@ -177,10 +203,20 @@ receipt_decide :: proc "contextless" (o: Receipt_Obs) -> Receipt_Decision {
 	return .Reject
 }
 
+// True when the observed receipt names exactly the stamp a live append has just
+// replaced. Size and inode play no part. The revision must be the direct
+// predecessor of the head and the chain value must be the one that stamp held.
+receipt_is_predecessor :: proc "contextless" (old_revision: u64, old_chain: st.Digest, predecessor, head: st.Stamp) -> bool {
+	return predecessor.revision >= 1 && predecessor.identity == head.identity && predecessor.revision < head.revision &&
+		head.revision - predecessor.revision == 1 && old_revision == predecessor.revision && old_chain == predecessor.digest
+}
+
 // Classify the observed destination against the projection of the validated
-// head. Ancestry is only consulted for a canonical strict prefix.
+// head. Ancestry is only consulted for a canonical strict prefix. For the exact
+// predecessor of a live append it is claimed here and `checkpoint` is set, so
+// that revalidate_receipt confirms it in the same pinned head inspection.
 @(private)
-classify_receipt :: proc(s: ^Session, want: []u8, observed: [RECEIPT_BYTES]u8, missing: bool) -> Receipt_Decision {
+classify_receipt :: proc(s: ^Session, want: []u8, observed: [RECEIPT_BYTES]u8, missing: bool, predecessor: st.Stamp = {}, checkpoint: ^st.Stamp = nil) -> Receipt_Decision {
 	obs := Receipt_Obs{missing = missing}
 	run_id, terminal, viewed := receipt_view(s)
 	if !viewed {return .Reject}
@@ -191,7 +227,10 @@ classify_receipt :: proc(s: ^Session, want: []u8, observed: [RECEIPT_BYTES]u8, m
 		old, ok := decode_receipt(o[:])
 		obs.shape = ok && old.binding == s.binding_bytes && old.run_id == run_id &&
 			old.terminal == (rs.Terminal{}) && old.revision >= 1 && old.revision < s.stamp.revision
-		if obs.shape && !obs.exact {
+		if obs.shape && !obs.exact && checkpoint != nil && receipt_is_predecessor(old.revision, old.chain, predecessor, s.stamp) {
+			checkpoint^ = predecessor
+			obs.ancestry = true
+		} else if obs.shape && !obs.exact {
 			summary, status := receipt_inspect(s, old.revision, old.chain)
 			obs.ancestry = status.reason == .None && summary.identity == s.identity &&
 				summary.revision == s.stamp.revision && summary.digest == s.stamp.digest &&

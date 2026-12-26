@@ -31,7 +31,7 @@ Workers are a part of Settings and not a third screen: the shell has nine places
 3. Run 12 is running. **Stop run** asks "Stop run 12 of nightly?" with
    **Yes, stop** and **Keep**. The bar then says "Stop requested. Run 12 ends
    after its current work." The row changes when the run has settled.
-4. **Remove** asks "Remove instance nightly?". If somebody changed the instance
+4. **Remove** asks "Remove user instance nightly?". If somebody changed the instance
    in the meantime nothing is removed and the bar says so.
 5. In **Settings** they select the profile `work` and press **Use this
    profile**. Instances then shows the instances of `work`.
@@ -89,8 +89,13 @@ never creates the folder.
   the settings revision, that belonged to that list.
 * **S4 Removing and stopping are confirmed** with `appdecide.confirm_step`: once,
   for the subject on screen, only while the latest data still shows it.
-* **S5 A run is stopped only by its session.** Session numbers are unique in a
-  store and never reused. The request also carries the row revision of the run.
+* **S5 A run is stopped only by its session, in the folder it was shown in.**
+  Session numbers are unique in a store and never reused, but another folder under
+  the same path numbers its own. The screen therefore sends the stop key of the
+  publication (`Data.stop`): a number issued once, for one folder (device and
+  inode), profile, scope, identity, session and run revision. The request also
+  carries the row revision of the run. List, Show, history, Remove and Stop are
+  pinned to the published folder and refuse another one or a zero pin.
 * **S6 An instance with an active run is not removed from the app.** The check and
   the removal are two transactions; a run that starts between them continues, as
   with the CLI, and its history is retired. If the runs cannot be read, nothing is
@@ -350,29 +355,30 @@ Detail :: struct {
 }
 Names :: struct {text: [512]u8, n: int, count: int} // "A, B, C", cut at a name with "…"
 Data :: struct {
-	stamp:   u64,   // changes exactly when rows or profile change; from 1
+	stamp:   u64,   // changes exactly when rows, profile or store folder change; from 1
 	profile: instances.Text,
 	folder:  Folder,
 	rows:    []Row, // user then project, each in identity order
 	detail:  Detail,
+	stop:    u64,   // key that stops the newest active run, 0 none, never issued twice
 }
 Folder :: enum u8 {Ready, Absent}
 
 VERB_SHOW   :: u8(1) // key: screenfence key of a row
 VERB_REMOVE :: u8(2) // key: screenfence key of a row
-VERB_STOP   :: u8(3) // key: session
+VERB_STOP   :: u8(3) // key: Data.stop
 Code :: enum u8 {Done, Stale, Running, Settled, Busy, Unreachable, Uncertain, Failed}
 
 Place :: enum u8 {Ready, Absent, Refused}
 Stamp :: struct {device, inode, size: u64, seconds, nanoseconds: i64}
-Who   :: struct {profile: string, scope: instances.Scope, identity: string}
+Who   :: struct {profile: string, scope: instances.Scope, identity: string, root: instances.Root_Pin}
 
 // The effects of the reader. Production binds screenprofiles, instances and runhost.
 Store :: struct {
 	user:    rawptr,
 	profile: proc(user: rawptr, home: string, out: ^screenprofiles.Observed),
-	place:   proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place, Stamp),
-	list:    proc(user: rawptr, home, profile: string, scope: instances.Scope, a: mem.Allocator) -> instances.Result,
+	place:   proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place, Stamp, instances.Root_Pin),
+	list:    proc(user: rawptr, home, profile: string, scope: instances.Scope, root: instances.Root_Pin, a: mem.Allocator) -> instances.Result,
 	show:    proc(user: rawptr, home: string, who: Who, a: mem.Allocator) -> instances.Result,
 	runs:    proc(user: rawptr, home: string, who: Who, detail: ^Detail, a: mem.Allocator) -> instances.Error,
 	remove:  proc(user: rawptr, home: string, who: Who, revision: u64, a: mem.Allocator) -> instances.Error,
@@ -402,18 +408,23 @@ into a `Result` is kept.
    profiles are in use by another command." The profile name is the active one.
 2. `store.place`. Refused: Failed. The stamp is taken before any image is read,
    so a change during the read is seen next time.
-3. If `valid`, not `full`, the same profile, folder and image stamp, and
-   `detail_done`: Unchanged. (`read_always` skips this test.)
+3. If `valid`, not `full`, the same profile, folder, image stamp and folder pin,
+   and `detail_done`: Unchanged. (`read_always` skips this test.)
 4. If anything but the selection changed: Absent gives no rows. Otherwise `list`
    for `.User`, look at `stop`, `list` for `.Project`, look at `stop`. Copy each
    item into `next` and release each `Result` at once, on every path.
    `stop` set: `valid = false`, Unchanged. More than `MAX_ROWS` together:
    problem "There are too many instances."
-5. If the rows or the profile differ from the kept ones, or nothing was published
-   yet, `stamp += 1` and swap.
+5. If the rows, the profile or the folder pin differ from the kept ones, or
+   nothing was published yet, `stamp += 1` and swap. Equal rows of another folder
+   are other rows.
 6. Detail: `want` not set, or not in `rows`: empty. Otherwise `show` for the names
    and `runs` for the history. `Not_Found` gives an empty detail. Another error is
-   the problem of the read.
+   the problem of the read. If anything was listed or shown, `store.place`
+   again: another place, stamp or folder pin means nothing that was read is kept or
+   published, `valid` stays false and the read is Failed with "The instances
+   changed while they were read." A replacement that no stamp shows is not
+   detected.
 7. Draft a `Data`, copy rows and detail into the draft's arena, set `valid` and
    `detail_done`, Published. When nothing differs from the last publication,
    Unchanged. A failed allocation: `valid = false`, "Not enough memory.", Failed.
@@ -435,8 +446,10 @@ again after the period.
   4. A first run that is active (`instanceexecution.active`) is Running.
   5. `store.remove` with the row's revision. `.None` Done, `.Stale` and
      `.Not_Found` Stale, `.Busy` Busy, `.Indeterminate` Uncertain, others Failed.
-* `VERB_STOP`: the session must be in the kept `detail`, present and active, else
-  Stale. `store.stop` with that `Run`. `valid = false`.
+* `VERB_STOP`: the key must be that of the last publication and its newest run
+  active, else Stale. `store.stop` with that `Run` and the pinned folder.
+  `valid = false`. No key is issued after `MAX_TARGET_KEY` of them, or for a
+  session above it.
 * Another verb: `appmodel.CODE_UNSUPPORTED`.
 
 **`store_darwin.odin`**
@@ -447,10 +460,11 @@ again after the period.
   `…/instances.img`: missing gives a zero stamp and Ready.
 * `list`: `instances.execute({root, profile, scope}, {verb = .List, all = true}, a)`.
   `show` and `remove` likewise with `.Show` and `.Remove` (`expected = revision`).
-  Errors as problems: `.Unsafe` "The instances folder must be private (mode
-  0700).", `.Corrupt` and `.Unsupported` "The instance store cannot be read by
-  this version.", `.Busy` "The instance store is in use by another command.",
-  others "The instances cannot be read."
+  Errors as problems: `.Unsafe` "The instances folder changed or is not safe to
+  use." (the store does not say whether the folder was replaced under the pin or
+  is unsafe, so no cause is named), `.Corrupt` and `.Unsupported` "The instance
+  store cannot be read by this version.", `.Busy` "The instance store is in use
+  by another command.", others "The instances cannot be read."
 * `runs`: `execution_transact(target, identity, false, nil, &call, visit_runs, a)`.
   The visitor copies the newest runs that are not retired out of `p.history`
   (`#reverse for`), counts them and returns no change. It leaves names alone.
@@ -482,24 +496,36 @@ of 56. Row columns: name (or the identity), workflow, scope (`user`, `project`),
 "Run 12  running". While the detail is on its way it says "Loading…". An instance
 without runs says "No runs yet."
 
-The selection is scope and identity, not an index. Its index is computed once per
-`Data` event and per selection, not per frame. Up and Down step and reveal it.
+The selection is scope and identity, not an index. Its index is kept with the list
+stamp it was found in, also when it is -1 (not listed): a `Data` event of the same
+stamp compares no row, and a new stamp tries the old place before it searches. The
+reader keeps the place of the wanted instance the same way, starting from the
+index `VERB_SHOW` decoded, and commits it only with a read that completes. Up and
+Down step and reveal it.
 The bar has one button, at the right edge:
 
 * the newest run is active: **Stop run**;
 * otherwise, when the detail is present: **Remove**.
 
-`Confirm.run` is the subject: the row key for Remove, `session | 1 << 62` for
-Stop. A session of `1 << 56` or more gets no button. `live` for Remove: the key
-opens with the data's stamp and the detail shows no active run. For Stop: the
-detail shows this session active. While armed the bar shows the question,
+`Confirm.run` is the subject: the row key for Remove, `Data.stop | 1 << 62` for
+Stop. Without a stop key there is no Stop button. `live` for Remove: the key
+opens with the data's stamp and the detail shows no active run. For Stop: the key
+is still `Data.stop` and the newest run is active. The removal question names the
+scope and identity, and the label too when it differs: `Remove user instance
+"Nightly" (a1)?`. It is shown whole or without **Yes**.
+
+The detail panel has only the space below the header and the problem line and
+above the bar, and clips its lines there. While armed the bar shows the question,
 **Keep** where the button was and **Yes, remove** or **Yes, stop** to its left.
 Escape, another selection and `Hidden` are `Back`; Return confirms only in Ready
 and without repeat, as in Runs.
 
 `need(s, v)` runs after each selection, `Data` and `Outcome`: it sends `Need` with
 the key of the selected row and posts `VERB_SHOW` when told to. A `Stale` outcome
-sends `Outcome{done = false}` first.
+sends `Outcome{done = false}` first. When the hub refuses that post, because other
+screens' actions fill the queue, the next `Shown` runs `need` again: the shell
+remembers the refusal and draws one frame when an outcome has freed room, and
+each shown frame tries once.
 
 | Situation | Text |
 | --- | --- |
@@ -563,9 +589,9 @@ Store :: struct {
 	diagnose: proc(user: rawptr, home, profile: string) -> (localconfig.Diagnosis, bool),
 	legacy:   proc(user: rawptr, home: string) -> bool,
 	change:   proc(user: rawptr, home: string, input: localconfig.Catalog_Input) -> localconfig.Catalog_Reason,
-	color:    proc(user: rawptr, home, profile: string, change: localconfig.Appearance_Change) -> localconfig.Reason,
+	color:    proc(user: rawptr, home: string, seen: localconfig.Observed_Selection, color: localconfig.Color) -> localconfig.Reason,
 	workers:  proc(user: rawptr, home: string, s: ^webhost.Workers_Session) -> (webworkers.Snapshot, webhost.Workers_Fault),
-	command:  proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c: webhost.Workers_Command) -> webhost.Workers_Fault,
+	command:  proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c: webhost.Workers_Command, seen: webhost.Workers_Observation) -> webhost.Workers_Fault,
 }
 native_store, reader_open, reader_read, reader_act, reader_close // as in 6.4
 SCREEN :: appshell.Screen{...} // id "settings", 2000 ms visible, 3600000 ms hidden, no menu
@@ -598,18 +624,22 @@ gives the same `webworkers.Snapshot` every time, so it publishes nothing.
   catalog revision and the kept active name. `.None` Done, `.Conflict` Stale,
   `.Busy` Busy, `.Uncertain` Uncertain, `.Invalid_Operation` and `.Exhausted`
   Refused, `.IO` Failed.
-* `VERB_COLOR`: `key_open(key, stamp, 4)`, index 1 to 3, `has_settings`. The
-  change has the kept settings revision and the active name. `.Stale`,
+* `VERB_COLOR`: `key_open(key, stamp, 4)`, index 1 to 3, `has_settings`, and a
+  fresh `observe` that agrees. The store is told the kept catalog revision, active
+  name, profile generation and settings revision, and writes only while the root
+  still selects them. `.Stale`,
   `.Bad_Profile` and `.Missing` are Stale; `.Busy`, `.Uncertain` alike; others
   Failed.
 * `VERB_WORKERS`: refuse a key above 12 or a count outside 1 to 4 with Failed.
-  It, `VERB_START` and `VERB_STOP` call `command`. None Done, Not_Running the same,
-  Not_Enabled, Read_Only and Refused Not_Allowed, Conflict the same, Timeout and
-  Invalid_Reply Uncertain, Unavailable Failed. They carry no stamp: their values
-  are absolute and the host refuses a wrong phase with 409.
+  It, `VERB_START` and `VERB_STOP` call `command` with the observation of the host
+  that was on screen. None Done, Not_Running the same, Refused Stale (the host is
+  another one; nothing is repeated), Not_Enabled and Read_Only Not_Allowed, Conflict the same, Timeout and
+  Invalid_Reply Uncertain, Unavailable Failed. Their keys carry the host stamp
+  (below).
 
-`store_darwin.odin`: `diagnose` and `color` take the locator from
-`lc.catalog_locator(root, profile)`. `change` is `lc.catalog_change` with a local
+`store_darwin.odin`: `diagnose` takes the locator from
+`lc.catalog_locator(root, profile)`; `color` is `lc.set_observed_appearance`;
+`command` is `webhost.workers_send_bound`. `change` is `lc.catalog_change` with a local
 result. `legacy` is `stat` of `home/.riela` and tests for a folder. Another
 process can make a profile active between `observe` and `diagnose`; the next read
 corrects the picture, and S3 protects changes.
@@ -622,7 +652,7 @@ header, for `profiles.problem`):
 | Header: "Settings", "Profile P, revision R"; when `legacy`: "~/.riela is present. Noko does not read it." at the right | 64 |
 | "Web console colors" with **System**, **Light**, **Dark** (96 x 32 each); the stored one is marked, Unset counts as System; without settings no buttons | 44 |
 | "Runs folder  runs  ready" and "Artifacts folder  artifacts (standard)  missing" | 56 |
-| Workers: a line, then **1** **2** **3** **4** (40 x 32), **Enable** or **Disable**, **Start** or **Stop** | 76 |
+| Workers: a line, then **1** **2** **3** **4** (40 x 32), **Enable** or **Disable**, **Start** or **Stop**. In an area below 448 wide Start stands below the counts (116 high) and Stop, which has no counts, in their place | 76 or 116 |
 | "Profiles" | 36 |
 | The list of profiles, 36 per row, "in use" at the active one | rest |
 | Bar | 56 |
@@ -643,7 +673,19 @@ Buttons exist only when `writable`, the fault is None and no worker command is o
 its way (`workers_ticket == 0`): counts and Enable or Disable in Stopped, Start in
 Stopped when enabled, Stop in Starting and Running. A count keeps `enabled`,
 Enable keeps the count. While a command is on its way the line stays and clicks
-do nothing.
+do nothing. After Done or Uncertain it stays on its way until a successful read
+that ran after it (`view_acted` at least the ticket, no problem), since the
+buttons on screen are still those of before. Any other code ends it at once.
+
+The worker keys carry a host stamp of their own. It changes with the port,
+profile, write grant and observation of the session and with the observed `enabled`, `count`,
+phase, pool generation and fault, also when the read cannot publish. So a click
+on an older button cannot come to mean another command. Only observed changes
+count.
+
+Use, the colors and the worker buttons act only on a presented frame
+(`view_presented`), and Use not while a removal is asked. A button that is not
+whole inside its clip, header or bar, is not drawn and has no target.
 
 Bar, for a selected profile that is not active: **Use this profile** at the left
 place, **Remove** at the right edge. Remove is confirmed as in 6.4 ("Remove
@@ -786,6 +828,9 @@ its `realpath`, because `localconfig` and `instances` refuse linked spellings.
 
 1. `lists_both_scopes`: two user and one project instance; order, columns, stamp 1.
 2. `image_read_on_change`: 10 reads give 2 `list` calls; a new image stamp 4.
+   `read_across_images_is_refused`: the image replaced between the two scopes,
+   and between `show` and `runs`, gives no publication and no new stamp; the
+   next read is coherent and an idle read reads nothing.
 3. `absent_and_refused`: Absent publishes no rows; Refused fails with the text and
    the next good read publishes.
 4. `profile_change_reloads`: the other profile's rows, a new stamp.
@@ -795,8 +840,9 @@ its `realpath`, because `localconfig` and `instances` refuse linked spellings.
    action gives Stale, `want` unchanged, 0 `remove` calls; the fake gets the
    revision of the shown row otherwise.
 8. `remove_refuses_running`: active newest run: Running and 0 calls.
-9. `stop_is_fenced`: an ended or unknown session gives Stale and 0 calls; the
-   active one passes session and revision.
+9. `stop_is_fenced`: a key that was not issued gives Stale and 0 calls; the
+   current one passes session and revision. A replaced folder, published or not,
+   refuses the earlier key, also after returning to the first folder.
 10. `native_stop_without_journal`: a real store in a new folder, made with
     `instances.execute` and `execution_transact` (Reload, Run, Start) from a
     literal plan. `stop` gives Unreachable and the record is still running. `place`
@@ -838,14 +884,15 @@ from `tests/app_shell/check.py`.
 * `model REPLAY DIR`, in the form of `traces_of` and `model` of the shell's check:
   witnesses and 20 random traces of `ask.qnt`, the invariant
   over 2000 samples of 30 steps, the replay of all traces, and a copy of the model
-  whose Need ignores `asked`, which must violate `safe`.
+  whose Need ignores `asked`, which must violate `safe` with a repeated post of the
+  answered key.
 * `run DRIVER NOKO_APP NOKO DIR`, each with a private HOME:
   * `instances`: the check makes `~/.noko/nokoapp/instances` (0700), and
     `noko instance create` makes `nightly` (user) and `team` (project) from the
     literal plan `daily`; `noko instance run` runs `nightly` once after `reload`.
     The driver prints both rows and, after Show, run 1 `completed`. It removes
-    `team`. Then `noko instance show` must say `NotFound` for `team`, and `nightly`
-    is unchanged.
+    `team`. Then `noko instance show` must exit 1 with no output and exactly
+    `noko: instance: NotFound revision=2` for `team`, and `nightly` is unchanged.
   * `stop`: the driver reserves and starts session 2 through
     `instances.execution_transact`, runs it with `runhost.pinned_execute` and does
     not settle it, which is what a CLI killed at the last moment leaves behind. It
@@ -871,20 +918,22 @@ from `tests/app_shell/check.py`.
     driver output must have `GATE_NAME` and not the marker.
   * `entry`: `noko-app --help` exits 0 and changes nothing below HOME.
 
-The driver refuses a HOME that is not below its scratch folder, as that of the
-shell does, and never opens a window.
+  * `session` and `records`: the shared controls of `noko-app-shell.md`, section 10.
 
-**Mutation controls** (`mutants.py`, using `failed_tests` of
-`tests/app_shell/mutants.py`; a clean run before and after). Each fails exactly:
+The driver refuses a HOME that is no private child of its scratch folder, as that
+of the shell does, and never opens a window.
+
+**Mutation controls** (`mutants.py`, through `tests/app_shell/harness.py`; a clean
+run of the kept test binaries before and after). Each fails exactly:
 
 | Define | Package | Must fail |
 | --- | --- | --- |
 | `FENCE_MUTANT=stale_key` | fence | `key_is_fenced` |
 | `FENCE_MUTANT=stale_key` | instances | `show_is_fenced`, `remove_is_fenced` |
 | `FENCE_MUTANT=ask_repeats` | fence | `ask_path`, `ask_table`, and the replay of `answered_waits_run` |
-| `INSTANCES_SCREEN_MUTANT=read_always` | instances | `image_read_on_change` |
+| `INSTANCES_SCREEN_MUTANT=read_always` | instances | `image_read_on_change`, `read_across_images_is_refused` |
 | `INSTANCES_SCREEN_MUTANT=remove_unread` (ignores the error of `store.runs`) | instances | `remove_needs_runs` |
-| `SETTINGS_SCREEN_MUTANT=busy_clears` | settings | `busy_keeps_profiles` |
+| `SETTINGS_SCREEN_MUTANT=busy_clears` | settings | `busy_keeps_profiles`, `one_write_at_a_time` |
 
 ## 11. mise task
 
@@ -914,21 +963,21 @@ if grep -nwE 'sorry|admit|native_decide|unsafe|partial|^axiom' "$proof"; then ec
 odin build odin/appscreens/fence/replay -vet -o:none -out:"$d/ask-replay"
 python -B tests/app_instances/gate.py model "$d/ask-replay" "$d/model"
 python -B tests/app_shell/check.py source
-client=webhost.workers_client_requests,webhost.workers_client_bootstrap,webhost.workers_client_snapshot,webhost.workers_client_faults
+python -B tests/app_instances/webhost_client_test.py
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/fence:6: appscreens/instances:15: appscreens/settings:14: webhost:4:$client; do
-    package="${row%%:*}"; rest="${row#*:}"; count="${rest%%:*}"; names="${rest#*:}"; label=$(echo "$package" | tr / -)
+  for row in appscreens/fence:6 appscreens/instances:26 appscreens/settings:21; do
+    package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" ${names:+-define:ODIN_TEST_NAMES=$names} -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
   done
+  # The four workers client tests of odin/webhost: built once, selected at run time.
+  python -B tests/app_instances/webhost_client.py "$d/$mode" "$mode"
   odin build tests/app_instances/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen,screenfence,screenprofiles,instances_screen,settings_screen -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_instances/gate.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_instances/mutants.py "$d/mutants"
+python -B tests/app_instances/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 ```
 

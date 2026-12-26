@@ -132,13 +132,14 @@ set_code :: proc(s: ^State, key, value: string) -> i64 {
 	switch ct.set_config_key(s.location, s.home, key, value, s.allocator).status {
 	case .Updated: return 0
 	case .Usage: return 2
-	case .Corrupt_Existing, .Write_Failed: return 1
+	case .Corrupt_Existing, .Write_Failed, .Write_Unconfirmed: return 1
 	}
 	return 1
 }
 
 write_code :: proc(s: ^State, force: bool) -> i64 {
-	template := ct.default_template(s.home, s.allocator)
+	template, complete := ct.default_template(s.home, s.allocator)
+	if !complete {return 1}
 	return ct.write_config_atomic(s.location, template, force, s.allocator) == .None ? 0 : 1
 }
 

@@ -13,39 +13,151 @@ import rs "../runstate"
 import st "../runstore"
 import "base:runtime"
 import "core:mem"
+import "core:sys/posix"
 
 #assert(rr.MAX_BYTES == fr.MAX_JOINED_BYTES)
 
-// Every successful agent result file read during replay, kept so the same
-// files can be validated again after staging. Overflow denies.
+// What one verified read saw of a result file, taken from the descriptor the
+// bytes came from. The first read keeps that descriptor open until the export
+// ends, so its inode number cannot be reused and device and inode name the file.
+// The size and times additionally catch a rewrite in place.
+@(private)
+Result_Identity :: struct {
+	device, inode, size:  u64,
+	born_s, born_ns:      i64,
+	times:                Pin_Times,
+}
+
+@(private)
+result_identity :: proc(fd: i32) -> (id: Result_Identity, ok: bool) {
+	s: posix.stat_t
+	if fd < 0 || posix.fstat(posix.FD(fd), &s) != .OK {return {}, false}
+	device, inode, _, size, _, _, mok := meta_of(s)
+	if !mok || inode == 0 {return {}, false}
+	return Result_Identity{
+		device = device, inode = inode, size = size,
+		born_s = i64(s.st_birthtimespec.tv_sec), born_ns = i64(s.st_birthtimespec.tv_nsec),
+		times = {i64(s.st_mtim.tv_sec), i64(s.st_mtim.tv_nsec), i64(s.st_ctim.tv_sec), i64(s.st_ctim.tv_nsec)},
+	}, true
+}
+
+// Every result file read during replay, in replay order. The first replay
+// records each key, reference and file identity and keeps the descriptor in
+// pins[:n]. After result_trace_verify a second replay has to open and read
+// exactly those files again, in that order. A read past MAX_BUDGET sets
+// overflow, which the caller denies. The owner calls result_trace_release once,
+// before the memory is wiped or freed.
 @(private)
 Result_Trace :: struct {
-	inner:    Result_Ctx,
-	n:        int,
-	overflow: bool,
-	keys:     [fr.MAX_BUDGET]rs.Key,
-	refs:     [fr.MAX_BUDGET]rs.Ref,
+	inner:     Result_Ctx,
+	n:         int,
+	overflow:  bool,
+	verifying: bool,
+	seen:      int, // reads matched by the verifying replay
+	reads:     int, // result files read by both replays
+	probe:     ^Result_Probe, // lifetime: the caller's, outlives the release; nil in production
+	keys:      [fr.MAX_BUDGET]rs.Key,
+	refs:      [fr.MAX_BUDGET]rs.Ref,
+	ids:       [fr.MAX_BUDGET]Result_Identity,
+	pins:      [fr.MAX_BUDGET]i32, // only pins[:n] are descriptors
+}
+
+// Test seam: counts the result reads and pins of one export and refuses the pin
+// numbered deny_at.
+Result_Probe :: struct {
+	deny_at:                       int, // 0 refuses none
+	reads, pinned, released, peak: int,
+}
+
+// The test seams of one export. Both production entries pass the zero value.
+// lifetime: ctx and probe are the caller's and outlive the export.
+Result_Hooks :: struct {
+	// Runs after staging and before the final checks, so a test can replace a
+	// pinned file at that exact moment.
+	after_stage: proc(ctx: rawptr),
+	ctx:         rawptr,
+	probe:       ^Result_Probe,
+}
+
+// False when the probe refuses this pin.
+@(private)
+result_pin_allowed :: proc(p: ^Result_Probe) -> bool {
+	if p == nil {return true}
+	if p.deny_at == p.pinned + 1 {return false}
+	p.pinned += 1
+	p.peak = max(p.peak, p.pinned - p.released)
+	return true
+}
+
+// Closes every pinned descriptor once and forgets the records.
+@(private)
+result_trace_release :: proc(t: ^Result_Trace) {
+	for fd in t.pins[:t.n] {
+		close_fd(fd)
+		if t.probe != nil && fd >= 0 {t.probe.released += 1}
+	}
+	if t.probe != nil {t.probe.reads = t.reads}
+	t.n, t.seen, t.verifying = 0, 0, false
+}
+
+// The export holds up to MAX_BUDGET descriptors, above the usual Darwin soft
+// limit of 256. It only raises that limit; a refused raise leaves an export that
+// runs out of descriptors denied.
+@(private)
+raise_result_pin_limit :: proc() {
+	limit: posix.rlimit
+	if posix.getrlimit(.NOFILE, &limit) != .OK {return}
+	want := min(limit.rlim_max, 1024)
+	if limit.rlim_cur < want {
+		limit.rlim_cur = want
+		_ = posix.setrlimit(.NOFILE, &limit)
+	}
+}
+
+@(private)
+result_trace_verify :: proc(t: ^Result_Trace) {
+	t.verifying, t.seen = true, 0
+}
+
+// The verifying replay read every recorded file and nothing else.
+@(private)
+result_trace_complete :: proc(t: ^Result_Trace) -> bool {
+	return t.verifying && !t.overflow && t.seen == t.n
 }
 
 @(private)
 trace_reader :: proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) -> (int, st.Reason) {
 	t := (^Result_Trace)(ctx)
-	n, reason := result_reader(&t.inner, key, ref, dst)
+	fd, n, reason := result_open(&t.inner, key, ref, dst)
 	if reason != .None {return n, reason}
-	if t.n >= len(t.keys) {
-		t.overflow = true
-	} else {
-		t.keys[t.n] = key
-		t.refs[t.n] = ref
-		t.n += 1
+	// This read's descriptor is closed here unless it becomes a pin.
+	pinned := false
+	defer if !pinned {close_fd(fd)}
+	refused := st.Reason.Bad_Result
+	if id, identified := result_identity(fd); identified {
+		t.reads += 1
+		switch {
+		case t.verifying:
+			// An extra, reordered or substituted file, or one changed since.
+			if t.seen < t.n && t.keys[t.seen] == key && t.refs[t.seen] == ref && t.ids[t.seen] == id {
+				t.seen += 1
+				return n, .None
+			}
+		case t.n >= len(t.keys):
+			t.overflow = true
+			return n, .None
+		case result_pin_allowed(t.probe):
+			t.keys[t.n], t.refs[t.n], t.ids[t.n], t.pins[t.n] = key, ref, id, fd
+			t.n += 1
+			pinned = true
+			return n, .None
+		case:
+			refused = .IO
+		}
 	}
-	return n, reason
+	if len(dst) > 0 {mem.zero_explicit(raw_data(dst), len(dst))}
+	return 0, refused
 }
-
-// Test seam. It runs after staging and before the final checks, nil in
-// production, so tests can replace a pinned file at that exact moment.
-root_result_after_stage: proc(ctx: rawptr)
-root_result_after_stage_ctx: rawptr
 
 // Staged bytes are owned by the caller, who must wipe and delete them.
 @(private)
@@ -63,9 +175,12 @@ wipe_staged :: proc(s: ^Staged_Result, a: mem.Allocator) {
 	s^ = {}
 }
 
-// Collect evidence and stage the root bytes. Any failure returns no bytes.
+// Collect evidence and stage the root bytes. Any failure returns no bytes. With
+// `expected` the stored receipt must be that one in binding, run, chain,
+// revision and terminal, and every later check is made against the files of
+// this read.
 @(private)
-root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: Staged_Result, reason: st.Reason) {
+root_result_stage :: proc(root: string, id: u64, a: mem.Allocator, expected: ^Receipt_Data = nil, hooks := Result_Hooks{}) -> (staged: Staged_Result, reason: st.Reason) {
 	if id == 0 {return {}, .Invalid}
 	root_fd, device, _, rr_reason := walk_root(root)
 	if rr_reason != .None {return {}, rr_reason}
@@ -93,6 +208,7 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: S
 	receipt, info, pair_reason := session_pair_verified(host, device, &check, id)
 	if pair_reason != .None {return {}, pair_reason}
 	defer session_check_release(&check)
+	if expected != nil && receipt != expected^ {return {}, .Stale}
 	header := info.header
 	value := check.value
 	contract := check.contract
@@ -105,8 +221,10 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: S
 		mem.zero_explicit(raw_data(source), len(source))
 		delete(source, a)
 	}
-	sn, sreason := read_private_file(host, "source", source, 0, device)
+	// Held through staging and the final checks: the name must still be this file.
+	sfd, sn, sreason := open_private_file(host, "source", source, 0, device)
 	if sreason != .None {return {}, sreason}
+	defer close_fd(sfd)
 	if sha256(source[:sn]) != header.identity.definition {return {}, .Corrupt}
 	admitted, qplan, acode := admit_or_question(source[:sn], true, a, info.version, info.header.commands)
 	if len(acode) != 0 {return {}, .Bad_Result}
@@ -133,10 +251,13 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: S
 	trace, terr := new(Result_Trace, a)
 	if terr != nil {return {}, .IO}
 	defer {
+		result_trace_release(trace)
 		mem.zero_explicit(trace, size_of(Result_Trace))
 		free(trace, a)
 	}
 	trace.inner = {host_fd = host, device = device, identity = header.identity}
+	trace.probe = hooks.probe
+	raise_result_pin_limit()
 
 	// A derived child replays from its authenticated seed, never as an entry.
 	derived: ^Derived_Seed
@@ -173,25 +294,18 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: S
 		staged.data = data
 	}
 
-	if root_result_after_stage != nil {root_result_after_stage(root_result_after_stage_ctx)}
-	staged.evidence.final_ok = root_result_recheck(&check, host, device, header, source, trace) &&
+	if hooks.after_stage != nil {hooks.after_stage(hooks.ctx)}
+	staged.evidence.final_ok = root_result_recheck(&check, host, device, header, sfd, source[:sn]) &&
 		root_result_seed_unchanged(&check, root_fd, plan, derived, a) &&
 		root_result_rereplay(&check, root_fd, header, plan, receipt, contract, trace, ws_a, ws_b, staged.data, seed)
 	return staged, .None
 }
 
-// Recheck every file the staged bytes depend on against its verified
-// content, then the pinned store bindings.
+// Recheck the source against its verified content, then the pinned store
+// bindings. The result files are checked by the final replay.
 @(private)
-root_result_recheck :: proc(check: ^Session_Read_Check, host: i32, device: u64, header: rs.Header, source: []u8, trace: ^Result_Trace) -> bool {
-	sn, sreason := read_private_file(host, "source", source, 0, device)
-	if sreason != .None || sha256(source[:sn]) != header.identity.definition {return false}
-	buf: [fr.MAX_RESULT_BYTES]u8
-	defer mem.zero_explicit(raw_data(buf[:]), len(buf))
-	for i in 0 ..< trace.n {
-		n, reason := result_reader(&trace.inner, trace.keys[i], trace.refs[i], buf[:])
-		if reason != .None || n != int(trace.refs[i].size) {return false}
-	}
+root_result_recheck :: proc(check: ^Session_Read_Check, host: i32, device: u64, header: rs.Header, source_fd: i32, source: []u8) -> bool {
+	if !private_file_unchanged(host, "source", source_fd, device, source, header.identity.definition) {return false}
 	return session_read_final_check(check)
 }
 
@@ -214,19 +328,20 @@ root_result_seed_unchanged :: proc(check: ^Session_Read_Check, root_fd: i32, pla
 }
 
 // The selected journal was closed after the first replay. Replay it again from
-// the store and require the same checkpoint and the same root bytes, so a late
-// swap, corruption or unlink of the journal denies the export.
+// the store and require the same checkpoint, the same result files and the same
+// root bytes, so a late swap, corruption or unlink of the journal or of a
+// result denies the export.
 @(private)
 root_result_rereplay :: proc(check: ^Session_Read_Check, root_fd: i32, header: rs.Header, plan: ^fr.Plan, receipt: Receipt_Data, contract: st.Contract, trace: ^Result_Trace, ws_a, ws_b: ^rs.Workspace, want: []u8, seed: ^rs.Seed) -> bool {
 	mem.zero_explicit(ws_a, size_of(rs.Workspace))
 	mem.zero_explicit(ws_b, size_of(rs.Workspace))
 	trace.inner = {host_fd = check.host, device = check.device, identity = header.identity}
-	trace.n, trace.overflow = 0, false
+	result_trace_verify(trace)
 	head, summary, status := st.committed_replay(root_fd, header, plan, receipt.revision, receipt.chain, trace_reader, trace, ws_a, ws_b, session_read_final_check, check, seed)
 	if status.reason != .None || head == nil {return false}
 	if summary.identity != header.identity || summary.revision != receipt.revision || summary.digest != receipt.chain || summary.terminal != receipt.terminal || summary.contract != contract || summary.mode != .Normal {return false}
 	terminal, text, ok := rs.terminal_result(head)
-	if !ok || terminal != receipt.terminal || trace.overflow || len(text) != len(want) {return false}
+	if !ok || terminal != receipt.terminal || !result_trace_complete(trace) || len(text) != len(want) {return false}
 	return mem.compare(transmute([]u8)text, want) == 0
 }
 
@@ -235,7 +350,28 @@ Result_Outcome :: enum u8 {Written, Empty, Unavailable, Write_Failed}
 // Stage, decide and emit. The writer is called at most once with the whole
 // verified slice. Denials call no writer and leak no data.
 root_result_export :: proc(root: string, id: u64, write: rr.Writer, wctx: rawptr, a: mem.Allocator) -> Result_Outcome {
-	staged, reason := root_result_stage(root, id, a)
+	return root_result_emit(root, id, nil, write, wctx, a)
+}
+
+// The export for a caller that already confirmed one receipt of this run. Any
+// other stored receipt, also a valid one with the same id, revision and cause,
+// is refused before the writer is called.
+root_result_export_confirmed :: proc(root: string, id: u64, expected: Receipt_Data, write: rr.Writer, wctx: rawptr, a: mem.Allocator) -> Result_Outcome {
+	expected := expected
+	return root_result_emit(root, id, &expected, write, wctx, a)
+}
+
+// Test adapter: the export of root_result_export under one invocation's own
+// seams. It exists in test builds only, so no other program can pass hooks.
+when ODIN_TEST {
+	root_result_export_observed :: proc(root: string, id: u64, hooks: Result_Hooks, write: rr.Writer, wctx: rawptr, a: mem.Allocator) -> Result_Outcome {
+		return root_result_emit(root, id, nil, write, wctx, a, hooks)
+	}
+}
+
+@(private)
+root_result_emit :: proc(root: string, id: u64, expected: ^Receipt_Data, write: rr.Writer, wctx: rawptr, a: mem.Allocator, hooks := Result_Hooks{}) -> Result_Outcome {
+	staged, reason := root_result_stage(root, id, a, expected, hooks)
 	if reason != .None {return .Unavailable}
 	defer wipe_staged(&staged, a)
 	emitted, _ := rr.emit(staged.evidence, staged.data, write, wctx)

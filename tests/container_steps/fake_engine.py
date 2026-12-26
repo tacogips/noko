@@ -3,9 +3,12 @@ private bin directory of a case as `docker`, below a `#!PYTHON -IB` line. No
 container and no real engine is involved.
 
 The product starts it with an empty environment, so all state is beside the
-file: calls.jsonl, behavior.json, boxes/NAME (the guest's process id) and marks/.
+file: calls.jsonl, behavior.json, boxes/NAME (the guest's process id), marks/
+and `stop`, which a check writes to end the stubborn guests of its case.
 A guest runs in its own session, as a container does: killing the client does
-not stop it."""
+not stop it. It waits on a private pipe until its box names it, so no guest runs
+that a removal cannot find: a client that ends first ends it too. A guest says
+where it is in marks/started.PID and marks/released.PID."""
 import hashlib
 import json
 import os
@@ -41,7 +44,10 @@ def record(row):
     data = (json.dumps(row) + "\n").encode()
     fd = os.open(HERE / "calls.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
-        os.write(fd, data)
+        # One append holds one line. A rest written later could land behind
+        # another client's line.
+        if os.write(fd, data) != len(data):
+            raise OSError("short append to calls.jsonl")
     finally:
         os.close(fd)
 
@@ -49,7 +55,40 @@ def record(row):
 def stubborn():
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(number, signal.SIG_IGN)
-    time.sleep(600)
+    end = time.monotonic() + 600
+    while time.monotonic() < end:
+        # Seen on entry too: a guest that starts late ends at once.
+        if (HERE / "stop").exists():
+            sys.exit(71)
+        time.sleep(0.05)
+
+
+def cut(point):
+    """behavior "run" may name a point at which the client dies, as if killed."""
+    if behavior()["run"] == point:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
+def held_guest(gate, queue):
+    """The guest until its box names it. The end of the pipe without the byte
+    means the client is gone or could not name it: nothing has run yet."""
+    (MARKS / ("started.%d" % os.getpid())).write_text("")
+    released = os.read(gate, 1)
+    os.close(gate)
+    if released != b"g":
+        sys.exit(70)
+    (MARKS / ("released.%d" % os.getpid())).write_text("")
+    guest(queue)
+
+
+def abandon(child):
+    """Ends a guest that was never released. Its pipe is closed by now, so it
+    ends by itself; the kill bounds the wait."""
+    try:
+        child.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.communicate(timeout=30)
 
 
 def guest(queue):
@@ -136,13 +175,31 @@ def run(argv, args):
     if behavior()["run"] == "error":
         sys.exit(125)
     env = dict(line.split("=", 1) for line in env_bytes.decode().split("\n") if line)
-    child = subprocess.Popen([sys.executable, "-IB", os.path.abspath(__file__), "__guest__",
-                              values["--entrypoint="], *rest[1:]],
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             env=env, start_new_session=True)
-    pending = BOXES.parent / (name + ".pending")
-    pending.write_text(str(child.pid))
-    os.replace(pending, box)
+    gate, release = os.pipe()
+    try:
+        child = subprocess.Popen([sys.executable, "-IB", os.path.abspath(__file__), "__guest__", str(gate),
+                                  values["--entrypoint="], *rest[1:]],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 env=env, start_new_session=True, pass_fds=(gate,))
+    except BaseException:
+        os.close(release)
+        raise
+    finally:
+        os.close(gate)
+    released = False
+    try:
+        cut("cut_publish")
+        pending = BOXES.parent / (name + ".pending")
+        pending.write_text(str(child.pid))
+        os.replace(pending, box)
+        os.write(release, b"g")
+        released = True
+        cut("cut_release")
+    finally:
+        os.close(release)
+        if not released:
+            abandon(child)
+            box.unlink(missing_ok=True)
     out = child.communicate(data)[0]
     sys.stdout.buffer.write(out)
     sys.stdout.buffer.flush()
@@ -155,7 +212,7 @@ def main():
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, signal.SIG_DFL)
     if argv[:1] == ["__guest__"]:
-        guest(argv[1:])
+        held_guest(int(argv[1]), argv[2:])
         return
     BOXES.mkdir(exist_ok=True)
     MARKS.mkdir(exist_ok=True)

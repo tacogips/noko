@@ -62,8 +62,9 @@ safe_field :: proc(key: string) -> string {
 		"fanoutDecl","items","concurrency","window","question","item","prompt","response","required",
 		"agentSandbox","command","argv","cwd","env","timeoutMs","output","accept","repeatable","secret",
 		"sleep","durationMs","data","op","config","inputAs",
-		"container", "cpuMax", "image", "itemsFrom", "memoryMaxMb", "mode", "mountPath", "networkPolicy", "pidsMax", "profile", "resources", "runtime",
-		"workspace", "writeOwnership",
+		"allowCommit", "allowPush", "commitMessageTemplate", "committedFilesTemplate", "container", "cpuMax", "expectedCommitHashTemplate",
+		"git", "image", "integrityDigest", "itemsFrom", "memoryMaxMb", "mode", "mountPath", "networkPolicy", "parameter", "pidsMax", "plugin", "profile",
+		"records", "resources", "runtime", "version", "workflow", "workspace", "writeOwnership",
 	}) {
 		if name == key {return name}
 	}

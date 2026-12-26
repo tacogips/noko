@@ -49,24 +49,45 @@ bind_nodes :: proc(plan: ^fr.Plan, g: Grant, turns: []fr.Turn_Request, offers: [
 	return n, .None if n > 0 else .Denied
 }
 
+// The bound requests and offers of one admitted plan.
+// lifetime: every string borrows the plan or the grant. Both must outlive the
+// run that uses it.
+@(private)
+Bound :: struct {
+	turns:  [fr.MAX_TURN_NODES]fr.Turn_Request,
+	offers: [fr.MAX_TURN_NODES]fr.Turn_Offer,
+	n:      int,
+}
+
+@(private)
+bind_plan :: proc(plan: ^fr.Plan, g: Grant, bound: ^Bound) -> (code: fr.Code) {
+	bound.n, code = bind_nodes(plan, g, bound.turns[:], bound.offers[:])
+	return code
+}
+
 // Runs an admitted plan. `host` is borrowed through the call, and every worker
 // is joined before the return.
 run_plan :: proc(plan: ^fr.Plan, cfg: fr.Run_Config, host: fr.Host, g: Grant, credential: string, revoke: httpturns.Revoke, a: mem.Allocator) -> fr.Run_Result {
-	turns: [fr.MAX_TURN_NODES]fr.Turn_Request
-	offers: [fr.MAX_TURN_NODES]fr.Turn_Offer
-	n, code := bind_nodes(plan, g, turns[:], offers[:])
-	if code != .None {
+	bound: Bound
+	if code := bind_plan(plan, g, &bound); code != .None {
 		return {code = code, a = a}
 	}
-	b := Broker{provider = g.provider, model = g.model, endpoint = g.endpoint, credential = credential, nodes = u64(n), end_ms = host.now_ms(host.ctx) + cfg.deadline_ms}
+	return run_bound(plan, &bound, cfg, host, g, credential, revoke, a)
+}
+
+// run_plan for nodes that were already bound from this plan and grant. `bound`
+// is borrowed through the call.
+@(private)
+run_bound :: proc(plan: ^fr.Plan, bound: ^Bound, cfg: fr.Run_Config, host: fr.Host, g: Grant, credential: string, revoke: httpturns.Revoke, a: mem.Allocator) -> fr.Run_Result {
+	b := Broker{provider = g.provider, model = g.model, endpoint = g.endpoint, credential = credential, nodes = u64(bound.n), end_ms = host.now_ms(host.ctx) + cfg.deadline_ms}
 	ctx := fr.Turn_Context {
 		broker      = hg.Broker{ctx = &b, issuer = ISSUER, lease = broker_lease, attest = broker_attest, redeem = broker_redeem},
-		offers      = offers[:n],
+		offers      = bound.offers[:bound.n],
 		revoke      = revoke,
 		plan        = PLAN_ID,
 		owner_epoch = OWNER_EPOCH,
 		execution   = EXECUTION_ID,
 		clock_id    = CLOCK_ID,
 	}
-	return fr.run_with_turns(plan, cfg, host, turns[:n], ctx, a)
+	return fr.run_with_turns(plan, cfg, host, bound.turns[:bound.n], ctx, a)
 }

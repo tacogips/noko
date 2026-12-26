@@ -3,9 +3,11 @@
 
 Run through `.raven/raven builds run` so RAVEN_RUN_DIR names private scratch.
 Stages: package boundaries, private import probe, public consumer, Lean proof,
-counted native tests in debug and speed, Quint witnesses and invariant,
-production replay with targeted mutants, and real CLI acceptance. Every stage
-is a foreground command with a complete log.
+counted native tests, Quint witnesses and invariant, production replay with
+targeted mutants, and real CLI acceptance. Every stage is a foreground command
+with a complete log. Each package's test binary is built once per mode and its
+tests are selected at run time. A replay counts only the traces and vectors it
+compared, and a mutant counts only by its own first divergence.
 """
 import json
 import os
@@ -16,7 +18,11 @@ import subprocess
 import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+sys.path.append(str(Path(__file__).resolve().parents[2] / "tests"))
+sys.path.append(str(Path(__file__).resolve().parents[2] / "tests" / "web_editor"))
 import check_modes  # noqa: E402
+from judgments import one_summary  # noqa: E402
+from workflow_process import test_build, test_run  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
@@ -54,8 +60,35 @@ TESTS = {
                "probes_and_help_are_exact",
                "store_selectors_are_paired", "session_allocation_failures_release_everything",
                "editor_options_need_an_explicit_root_and_profile",
-               "configuration_grant_needs_one_absolute_root"],
+               "configuration_grant_needs_one_absolute_root",
+               "webcli_catalog_registry_flags_need_the_catalog_and_pair_the_project"],
 }
+# The bootstrap replay's own storage and label comparison.
+REPLAY_TESTS = ["replayed_reads_own_no_storage", "a_refused_allocation_observes_no_document",
+                "label_lists_differ_by_boundary_order_and_count"]
+# The web replay's authority headers ask for no temporary memory.
+WEB_REPLAY_TESTS = ["authority_formatting_uses_no_temporary_memory", "authority_buffers_hold_any_port"]
+MEMORY = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
+MAX = "18446744073709551615"
+# The boundary rows of the two proofs, inputs and results, written out here: a
+# repeated or edited row must not pass because the count is unchanged.
+WEB_VECTORS = [
+    "sizeAdmit,0,0,0,true", "sizeAdmit,10,10,10,true", "sizeAdmit,11,0,10,false", "sizeAdmit,0,11,10,false",
+    f"sizeAdmit,{MAX},0,10,false", "appendFits,0,0,0,true", "appendFits,4,6,10,true", "appendFits,4,7,10,false",
+    f"appendFits,1,{MAX},{MAX},false", f"appendFits,0,{MAX},{MAX},true", "appendFits,11,0,10,false",
+]
+BOOTSTRAP_VECTORS = [
+    "0,4100,0,0,0,0,1=1,4100,4100,1,0,0,1", "8787,8787,0,0,0,0,1=1,8787,8787,1,0,0,1",
+    "0,4100,1,4100,1,2,1=1,4100,4100,1,2,0,1", "0,4100,1,4200,1,3,1=1,4200,4100,1,3,1,1",
+    "4100,4100,1,4100,0,4,1=1,4100,4100,0,4,1,1",
+    "65535,65535,1,1,1,2147483647,63=1,1,65535,1,2147483647,1,63",
+    "0,0,0,0,0,0,1=0", "8787,8788,0,0,0,0,1=0", "0,4100,1,0,1,2,1=0", "0,4100,1,4100,1,0,1=0",
+    "0,4100,0,0,0,0,9=0", "0,4100,0,0,0,0,33=0",
+]
+# The cases of tests/local_web/cli.py, in the order it runs them for each binary.
+CLI_CASES = ["arguments", "lifecycle", "unsafe_startup", "client", "granted", "unset", "refused_grants",
+             "live_refusals", "mounts"]
+CONSUMER_RECORD = "localweb consumer ok"
 BOOTSTRAP_RUNS = ["launchRead", "changeRead", "disableRestore", "refusal", "rebind", "mounts"]
 BOOTSTRAP_OPS = {"init", "launch", "read", "commit", "damage", "repair", "stop"}
 # name -> (production text, mutated text, witness, first divergent row, field)
@@ -67,41 +100,252 @@ BOOTSTRAP_MUTANTS = {
                                   "if mounts.editor {set += {.Workflow_Editor_Write}}", "mounts", 2,
                                   "capabilities"),
 }
+# The mounts witness reads three labels at row 2 and six at row 5. Each change
+# to a private copy of row 2 must be refused there.
+THREE_LABELS = ["workflows", "workflow-editor", "workers"]
+LABEL_CONTROLS = {
+    "merged": ["workflows,workflow-editor", "workers"],
+    "swapped": ["workflow-editor", "workflows", "workers"],
+    "omitted": ["workflows", "workers"],
+}
 RUNS = ["bindFailure", "publicationRollback", "repeatedReads", "inventoryChange", "badAuthority",
         "oversizedInput", "expiry", "staleCsrf", "refusedProbe", "successorPreservation"]
-# name -> (source file, production text, mutated text, witness that must diverge)
+# name -> (source file, production text, mutated text, witness that must diverge,
+#          first divergent row from zero, field, expected, actual)
 MUTANTS = {
     "cap_equality": ("admission.odin", "return announced <= cap && accumulated <= cap",
-                     "return announced < cap && accumulated <= cap", "oversizedInput"),
-    "wrong_port": ("admission.odin", "return number == int(port)", "return number > 0 && port > 0", "badAuthority"),
-    "stale_token": ("admission.odin", "return difference == 0", "return len(supplied) > 0", "staleCsrf"),
+                     "return announced < cap && accumulated <= cap", "oversizedInput", 3, "status", 404, 413),
+    "wrong_port": ("admission.odin", "return number == int(port)", "return number > 0 && port > 0", "badAuthority",
+                   3, "status", 403, 200),
+    "stale_token": ("admission.odin", "return difference == 0", "return len(supplied) > 0", "staleCsrf",
+                    8, "status", 403, 404),
     "fabricated_zero": ("projection.odin", 'return {503, `{"error":"unavailable","serviceName":"noko"}`, true}',
-                        'return {200, `{"error":"unavailable","serviceName":"noko"}`, true}', "inventoryChange"),
+                        'return {200, `{"error":"unavailable","serviceName":"noko"}`, true}', "inventoryChange",
+                        5, "status", 503, 200),
+    "renamed_overview_error": ("projection.odin",
+                               'return {503, `{"error":"unavailable","serviceName":"noko"}`, true}',
+                               'return {503, `{"error":"busy","serviceName":"noko"}`, true}', "inventoryChange",
+                               5, "code", "unavailable", "busy"),
     "unconditional_unlink": ("discovery.odin",
                              "if !present || !safe || string(current) != string(published) {return .Preserve}",
                              "if !present || !safe || len(published) < 0 {return .Preserve}",
-                             "successorPreservation"),
+                             "successorPreservation", 4, "record", 99, 0),
 }
 
 
+def divergence_line(trace, row, field, want=None, got=None):
+    values = "" if want is None else f" {want} -> {got}"
+    return f"MISMATCH {trace} row {row} field {field}{values}"
+
+
+def diverged(code, text, line):
+    """A mutant is rejected only by exit 1 whose whole output is its first divergence."""
+    return code == 1 and text == line + "\n"
+
+
+def completed(code, text, record):
+    """A clean replay prints its whole success record once and nothing else."""
+    return code == 0 and text == record + "\n"
+
+
+PRIVATE_PROBE = "tests/local_web/probe_private/main.odin"
+# line of the probe -> the private declaration it names
+PRIVATE_NAMES = {8: "read_port", 9: "publish", 10: "unpublish", 11: "mint_token", 12: "parse_head"}
+# The compiler prints each error as PATH(LINE:COLUMN) Error: TEXT with an
+# absolute path. Source excerpts below it are indented.
+DIAGNOSTIC = re.compile(r"(?m)^(\S[^\n]*\.odin)\((\d+):\d+\) ([^\n]*)$")
+
+
+def private_refusal(code, text, path):
+    """Exit 1 and exactly the five private-name errors of the probe: no other
+    file, line, name or error, and none twice."""
+    found = sorted((match[1], int(match[2]), match[3].rstrip()) for match in DIAGNOSTIC.finditer(text))
+    wanted = sorted((path, line, f"Error: '{name}' is not exported by 'webhost'")
+                    for line, name in PRIVATE_NAMES.items())
+    return code == 1 and found == wanted and text.count("Error:") == len(wanted)
+
+
+def same_names(found, listed):
+    """Each listed name exactly once on both sides: no swap, repeat, gap or extra."""
+    return sorted(found) == sorted(listed) and len(set(listed)) == len(listed)
+
+
+def same_rows(found, expected):
+    """Every row, its inputs and result, once and in the order of the proof."""
+    return found == expected
+
+
+def read_log(path):
+    """A log as it was written: CR and CRLF are not read as LF."""
+    with path.open("r", encoding="utf-8", errors="replace", newline="") as log:
+        return log.read()
+
+
+def check_line_endings(work):
+    """The verdict over bytes in a file, read as `run` reads a log."""
+    cases = [(CONSUMER_RECORD, (CONSUMER_RECORD + "\n").encode(), True),
+             (CONSUMER_RECORD, (CONSUMER_RECORD + "\r").encode(), False),
+             (CONSUMER_RECORD, (CONSUMER_RECORD + "\r\n").encode(), False)]
+    for modes in (["first"], ["first", "second"]):
+        record = journey_record(modes)
+        clean = (record + "\n").encode()
+        cases.append((record, clean, True))
+        for mode in modes:
+            line = f"ok {mode} {CLI_CASES[0]}\n".encode()
+            cases += [(record, clean.replace(line, line[:-1] + ending), False) for ending in (b"\r", b"\r\n")]
+    path = work / "line-endings.log"
+    for number, (record, data, good) in enumerate(cases):
+        path.write_bytes(data)
+        if completed(0, read_log(path), record) != good:
+            sys.exit(f"the gate's own line ending control {number} failed")
+
+
+def run_suite(run, work, label, directory, names):
+    """One test build for each mode; `names` are selected at run time and must
+    all finish."""
+    for mode, option in MODES.items():
+        binary = work / f"{label}-test-{mode}"
+        test_build(run, f"test-build-{label}-{mode}", directory, binary, ["-vet", option, *MEMORY])
+        text, _ = test_run(run, f"test-{label}-{mode}", binary, names, len(names))
+        if not one_summary(text, len(names)):
+            sys.exit(f"{label} {mode} did not finish {len(names)} tests")
+
+
+def check_suite_counts():
+    """A suite is done only by one summary of its exact count. Nothing runs."""
+    line = "Finished 2 tests in 1ms. All tests were successful.\n"
+    nine = "Finished 9 tests in 1ms. All tests were successful.\n"
+    for said, good in ((line, True), (line + nine, False), (line * 2, False),
+                       ("Finished 2 tests in 1ms.\n", False), ("Finished 2 tests in 1ms. All tests failed.\n", False),
+                       ("Finished 1 test in 1ms. The test was successful.\n", False), ("", False)):
+        def run(label, command, expect=(0,), said=said):
+            return "" if label.startswith("test-build-") else said
+
+        try:
+            run_suite(run, Path("/t"), "control", "odin/control", ["control.a", "control.b"])
+        except SystemExit:
+            passed = False
+        else:
+            passed = True
+        if passed != good:
+            sys.exit(f"the gate's suite count control failed on {said!r}")
+
+
+def check_judgments():
+    """The gate's own judgments on literal values, before anything is compiled."""
+    check_suite_counts()
+    trace = "/t/oversizedInput_run.itf.json"
+    good = divergence_line(trace, 3, "status", 404, 413)
+    bare = divergence_line(trace, 3, "status")
+    accepted = [good == f"MISMATCH {trace} row 3 field status 404 -> 413",
+                diverged(1, good + "\n", good), diverged(1, bare + "\n", bare),
+                completed(0, "replayed 10\n", "replayed 10"), completed(0, "vectors 11\n", "vectors 11")]
+    refused = [diverged(code, text, good) for code, text in (
+        (0, good + "\n"), (2, good + "\n"), (-5, good + "\n"), (-9, good + "\n"), (1, ""),
+        (1, "MISMATCH\n"), (1, bare + "\n"), (1, f"DECODE json\n{good}\n"),
+        (1, divergence_line("/t/badAuthority_run.itf.json", 3, "status", 404, 413) + "\n"),
+        (1, divergence_line(trace, 2, "status", 404, 413) + "\n"),
+        (1, divergence_line(trace, 3, "code", 404, 413) + "\n"),
+        (1, divergence_line(trace, 3, "status", 413, 404) + "\n"),
+        (1, divergence_line(trace, 2, "phase", "bound", "stopped") + f"\n{good}\n"))]
+    refused += [completed(code, text, record) for code, text, record in (
+        (0, "", "replayed 10"), (0, "replayed 9\n", "replayed 10"), (0, "replayed 100\n", "replayed 10"),
+        (0, "vectors 11\n", "replayed 11"), (0, "replayed 11\n", "vectors 11"),
+        (0, "replayed 10\nreplayed 10\n", "replayed 10"), (1, "replayed 10\n", "replayed 10"),
+        (-9, "replayed 10\n", "replayed 10"))]
+    names = ["a.x", "a.y"]
+    accepted.append(same_names(["a.y", "a.x"], names))
+    refused += [same_names(found, names) for found in (["a.x", "a.z"], ["a.x"], ["a.x", "a.y", "a.z"],
+                                                       ["a.x", "a.x"], ["a.x", "a.y", "a.y"])]
+    refused.append(same_names(["a.x", "a.x"], ["a.x", "a.x"]))
+    probe = "/r/tests/local_web/probe_private/main.odin"
+    errors = [f"{probe}({line}:6) Error: '{name}' is not exported by 'webhost'\n\t_ = webhost.{name}\n\t    ^~~^\n"
+              for line, name in PRIVATE_NAMES.items()]
+    valid = "".join(errors)
+    accepted += [private_refusal(1, valid, probe), private_refusal(1, "".join(reversed(errors)), probe)]
+    swapped = valid.replace("(8:6)", "(0:6)").replace("(9:6)", "(8:6)").replace("(0:6)", "(9:6)")
+    refused += [private_refusal(code, text, probe) for code, text in (
+        (0, valid), (-11, valid), (-9, valid), (2, valid),
+        (1, valid.replace(probe, "/r/other/main.odin")),
+        (1, swapped),
+        (1, "".join(f"echo: {error}" for error in errors)),
+        (1, " ".join(f"'{name}' is not exported by 'webhost'" for name in PRIVATE_NAMES.values())),
+        (1, "".join(errors[1:])),
+        (1, valid + errors[0]),
+        (1, valid + f"{probe}(1:1) Error: Undeclared name: x\n"),
+        (1, valid + "Error: out of memory\n"))]
+    accepted.append(completed(0, CONSUMER_RECORD + "\n", CONSUMER_RECORD))
+    refused += [completed(code, text, CONSUMER_RECORD) for code, text in (
+        (0, ""), (0, CONSUMER_RECORD), (0, CONSUMER_RECORD + "\nx\n"), (1, CONSUMER_RECORD + "\n"))]
+    for modes in (["first"], ["first", "second"]):
+        record = journey_record(modes)
+        lines = record.split("\n")
+        accepted += [completed(0, record + "\n", record), len(lines) == 1 + 9 * len(modes)]
+        refused += [completed(code, "".join(f"{line}\n" for line in found), record) for code, found in (
+            (0, []), (0, lines[1:]), (0, lines[:-1]), (0, lines[:-9]), (0, [*lines, lines[-1]]),
+            (0, [lines[0], lines[2], lines[1], *lines[3:]]), (0, [*lines, "x"]), (1, lines))]
+    # An equal count with a repeated row, a changed boundary or a changed answer.
+    for rows, answer, other in ((WEB_VECTORS, "true", "false"), (BOOTSTRAP_VECTORS, "=1,", "=0,")):
+        repeated = [*rows[:-1], rows[0]]
+        boundary = [rows[0].replace("0", "7", 1), *rows[1:]]
+        changed = [rows[0].replace(answer, other, 1), *rows[1:]]
+        accepted.append(same_rows(list(rows), rows))
+        refused += [same_rows(found, rows) for found in (repeated, boundary, changed)]
+    if not all(accepted) or any(refused):
+        sys.exit(f"the gate's own judgments failed: {accepted} {refused}")
+
+
+def journey_record(modes):
+    """The whole output of cli.py over one binary for each of `modes`."""
+    return "\n".join(["ok harness controls", *(f"ok {mode} {case}" for mode in modes for case in CLI_CASES)])
+
+
+def web_rows(proof):
+    return [",".join(row) for row in re.findall(r"^#guard (\w+) (\d+) (\d+) (\d+) == (true|false)$", proof, re.M)]
+
+
+def bootstrap_rows(proof):
+    return [f"{','.join(inputs.split())}={expected.replace(' ', '')}" for inputs, expected in
+            re.findall(r"^#guard row ([\d ]+) == \[([\d, ]+)\]$", proof, re.M)]
+
+
+def omitted(run, label, replay, traces, vectors):
+    """The same binary and inputs with one comparison left out: a short record
+    with exit 0, which the full verdict refuses."""
+    for kind, arguments, noun, count in (("trace", traces, "replayed", len(traces)),
+                                         ("vector", ["vectors", *vectors], "vectors", len(vectors))):
+        text = run(f"{label}-omitted-{kind}", [replay, "omit-one", *arguments], record=f"{noun} {count - 1}")
+        if completed(0, text, f"{noun} {count}"):
+            sys.exit(f"the full verdict accepts an omitted {kind} comparison of {label}")
+
+
 def main():
+    check_judgments()
     if not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
     os.chdir(ROOT)
     run_dir = Path(os.environ["RAVEN_RUN_DIR"]).resolve(strict=True)
     work = Path(tempfile.mkdtemp(prefix="web.", dir=run_dir))
+    check_line_endings(work)
     logs = Path(tempfile.mkdtemp(prefix="web-bootstrap-logs.", dir=ROOT / ".raven"))
     print("logs", logs, flush=True)
     counter = [0]
 
-    def run(label, command, fails=False, timeout=1800):
+    def run(label, command, timeout=1800, expect=(0,), record=None, divergence=None, judged=None):
         counter[0] += 1
         log = logs / f"{counter[0]:02d}-{label}.log"
         with log.open("x") as output:
             result = subprocess.run([str(c) for c in command], stdout=output, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, timeout=timeout, cwd=ROOT)
-        text = log.read_text(errors="replace")
-        good = (result.returncode != 0) if fails else (result.returncode == 0)
+        text = read_log(log)
+        if judged is not None:
+            good = judged(result.returncode, text)
+        elif divergence is not None:
+            good = diverged(result.returncode, text, divergence)
+        elif record is not None:
+            good = completed(result.returncode, text, record)
+        else:
+            good = result.returncode in expect
         print(f"{'ok  ' if good else 'FAIL'} {label}: exit {result.returncode} log {log}", flush=True)
         if not good:
             print(text[-6000:])
@@ -129,11 +373,9 @@ def main():
     deps("consumer", "tests/local_web/consumer", require=["odin/localweb"], forbid=["odin/webhost", "vendor"])
     deps("replay", "odin/localweb/replay", require=["odin/localweb"], forbid=["odin/webhost", "vendor"])
 
-    refused = run("private-probe", ["odin", "build", "tests/local_web/probe_private", *check_modes.plain(), "-vet", "-max-error-count:20",
-                                    f"-out:{work}/probe-private"], fails=True)
-    for name in ("read_port", "publish", "unpublish", "mint_token", "parse_head"):
-        if f"'{name}' is not exported by 'webhost'" not in refused:
-            sys.exit(f"private probe failed for another reason: {name}")
+    run("private-probe", ["odin", "build", str(Path(PRIVATE_PROBE).parent), *check_modes.plain(), "-vet",
+                          "-max-error-count:20", f"-out:{work}/probe-private"],
+        judged=lambda code, text: private_refusal(code, text, str(ROOT / PRIVATE_PROBE)))
 
     for label, path in (("lean", PROOF), ("lean-bootstrap", BOOTSTRAP_PROOF)):
         run(label, [".raven/raven", "lean", "prove", path])
@@ -142,24 +384,20 @@ def main():
             if re.search(rf"\b{hole}\b", proof):
                 sys.exit(f"proof {path} mentions {hole}")
 
-    for package, names in TESTS.items():
-        sources = "".join(p.read_text() for p in (ROOT / "odin" / package).glob("*_test.odin"))
+    suites = [(package, f"odin/{package}", package, names) for package, names in TESTS.items()]
+    suites.append(("bootstrap-replay", BOOTSTRAP_REPLAY, "main", REPLAY_TESTS))
+    suites.append(("web-replay", "odin/localweb/replay", "main", WEB_REPLAY_TESTS))
+    for label, directory, package, names in suites:
+        sources = "".join(p.read_text() for p in (ROOT / directory).glob("*_test.odin"))
         declared = re.findall(r"^@\(test\)\n(\w+) ::", sources, re.M)
-        if sorted(declared) != sorted(names):
-            sys.exit(f"test list of {package} differs from its sources")
-        qualified = ",".join(f"{package}.{name}" for name in names)
-        for mode, option in MODES.items():
-            text = run(f"test-{package}-{mode}",
-                       ["odin", "test", f"odin/{package}", "-vet", option, "-define:ODIN_TEST_THREADS=1",
-                        "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-define:ODIN_TEST_NAMES={qualified}",
-                        f"-out:{work}/{package}-{mode}"])
-            if not re.search(rf"Finished {len(names)} tests\b", text):
-                sys.exit(f"{package} {mode} did not finish {len(names)} tests")
+        if not same_names(declared, names):
+            sys.exit(f"test list of {label} differs from its sources")
+        run_suite(run, work, label, directory, [f"{package}.{name}" for name in names])
 
     for mode, option in MODES.items():
         run(f"consumer-build-{mode}", ["odin", "build", "tests/local_web/consumer", "-vet", option,
                                        f"-out:{work}/consumer-{mode}"])
-        run(f"consumer-{mode}", [f"{work}/consumer-{mode}"])
+        run(f"consumer-{mode}", [f"{work}/consumer-{mode}"], record=CONSUMER_RECORD)
 
     traces = work / "traces"
     traces.mkdir()
@@ -174,14 +412,14 @@ def main():
 
     replay = work / "replay"
     run("replay-build", ["odin", "build", "odin/localweb/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
-    run("replay", [replay, *witnesses])
-    vectors = [",".join(row) for row in re.findall(r"^#guard (\w+) (\d+) (\d+) (\d+) == (true|false)$",
-                                                  (ROOT / PROOF).read_text(), re.M)]
-    if len(vectors) != 11:
-        sys.exit("Lean decision vectors are missing")
-    run("replay-vectors", [replay, "vectors", *vectors])
+    run("replay", [replay, *witnesses], record=f"replayed {len(RUNS)}")
+    vectors = web_rows((ROOT / PROOF).read_text())
+    if not same_rows(vectors, WEB_VECTORS):
+        sys.exit("Lean decision vectors differ from the boundary rows")
+    run("replay-vectors", [replay, "vectors", *vectors], record=f"vectors {len(WEB_VECTORS)}")
+    omitted(run, "replay", replay, witnesses, vectors)
 
-    for name, (source, old, new, witness) in MUTANTS.items():
+    for name, (source, old, new, witness, row, field, want, got) in MUTANTS.items():
         package = work / f"mutant-{name}" / "localweb"
         (package / "replay").mkdir(parents=True)
         for path in (ROOT / "odin/localweb").glob("*.odin"):
@@ -194,9 +432,8 @@ def main():
         (package / source).write_text(text.replace(old, new))
         exe = work / f"replay-{name}"
         run(f"mutant-build-{name}", ["odin", "build", package / "replay", *check_modes.plain(), f"-out:{exe}"])
-        output = run(f"mutant-{name}", [exe, traces / f"{witness}_run.itf.json"], fails=True)
-        if "MISMATCH" not in output:
-            sys.exit(f"mutant {name} failed without a divergence")
+        trace = traces / f"{witness}_run.itf.json"
+        run(f"mutant-{name}", [exe, trace], divergence=divergence_line(trace, row, field, want, got))
 
     live = work / "bootstrap-traces"
     live.mkdir()
@@ -214,12 +451,22 @@ def main():
         sys.exit(f"bootstrap witnesses cover {sorted(covered)}")
     bootstrap_replay = work / "bootstrap-replay"
     run("bootstrap-replay-build", ["odin", "build", BOOTSTRAP_REPLAY, *check_modes.plain(), "-vet", f"-out:{bootstrap_replay}"])
-    run("bootstrap-replay", [bootstrap_replay, *documents])
-    rows = [f"{','.join(inputs.split())}={expected.replace(' ', '')}" for inputs, expected in
-            re.findall(r"^#guard row ([\d ]+) == \[([\d, ]+)\]$", (ROOT / BOOTSTRAP_PROOF).read_text(), re.M)]
-    if len(rows) != 12:
-        sys.exit("Lean bootstrap vectors are missing")
-    run("bootstrap-vectors", [bootstrap_replay, "vectors", *rows])
+    run("bootstrap-replay", [bootstrap_replay, *documents], record=f"replayed {len(BOOTSTRAP_RUNS)}")
+    rows = bootstrap_rows((ROOT / BOOTSTRAP_PROOF).read_text())
+    if not same_rows(rows, BOOTSTRAP_VECTORS):
+        sys.exit("Lean bootstrap vectors differ from the boundary rows")
+    run("bootstrap-vectors", [bootstrap_replay, "vectors", *rows], record=f"vectors {len(BOOTSTRAP_VECTORS)}")
+    omitted(run, "bootstrap", bootstrap_replay, documents, rows)
+    mounts = json.loads((live / "mounts_run.itf.json").read_text())
+    shown = [state["s"]["shown"]["capabilities"] for state in mounts["states"]]
+    if shown[2] != THREE_LABELS or len(shown[5]) != 6:
+        sys.exit(f"the mounts witness no longer reads three and six labels: {shown}")
+    for name, labels in LABEL_CONTROLS.items():
+        mounts["states"][2]["s"]["shown"]["capabilities"] = labels
+        changed = work / f"labels-{name}.itf.json"
+        changed.write_text(json.dumps(mounts))
+        run(f"labels-{name}", [bootstrap_replay, changed],
+            divergence=divergence_line(changed, 2, "capabilities"))
 
     for name, (old, new, witness, row, field) in BOOTSTRAP_MUTANTS.items():
         tree = work / f"mutant-{name}"
@@ -238,9 +485,7 @@ def main():
         exe = work / f"replay-{name}"
         run(f"mutant-build-{name}", ["odin", "build", tree / BOOTSTRAP_REPLAY, *check_modes.plain(), f"-out:{exe}"])
         trace = live / f"{witness}_run.itf.json"
-        output = run(f"mutant-{name}", [exe, trace], fails=True)
-        if f"MISMATCH {trace} row {row} field {field}\n" not in output:
-            sys.exit(f"mutant {name} did not diverge at row {row} field {field}")
+        run(f"mutant-{name}", [exe, trace], divergence=divergence_line(trace, row, field))
 
     binaries = []
     for mode, option in MODES.items():
@@ -251,7 +496,8 @@ def main():
         binaries.append(work / mode / "noko")
     fixtures = work / "cli"
     fixtures.mkdir()
-    print(run("cli", ["python", "-B", "tests/local_web/cli.py", fixtures, *binaries]), end="")
+    print(run("cli", ["python", "-B", "tests/local_web/cli.py", fixtures, *binaries],
+              record=journey_record(MODES)), end="")
     print("web-bootstrap gate ok; logs", logs)
 
 

@@ -68,6 +68,7 @@ Status :: enum u8 {
 	Revoke_Failed,
 	Partial,
 	Cancelled,
+	Replaced, // another sign-in took the account while a command ran
 }
 
 Post_Result :: struct {
@@ -90,6 +91,9 @@ Env :: struct {
 	ctx:    rawptr,
 	detail: Token_Result, // why the last refresh failed
 	code:   transport.Code, // the transport failure of the last refresh
+	// The last refused store or revoke met a record without a login, which no
+	// later try can match either (unidentified_message).
+	unidentified: bool,
 }
 
 Sign_In_Options :: struct {
@@ -239,7 +243,7 @@ read_seen :: proc(env: ^Env, account: string) -> (Seen, bool) {
 	if st == .Absent {return {}, true}
 	if st != .Ok {return {}, false}
 	delete(sum.subject)
-	return {state = sum.state, generation = sum.generation, scopes = sum.scopes}, true
+	return {state = sum.state, generation = sum.generation, login = sum.login, scopes = sum.scopes}, true
 }
 
 @(private)
@@ -403,6 +407,16 @@ any_granted :: proc(requested, granted: string) -> bool {
 	return false
 }
 
+// The expiry of a token that lives for seconds from now. A record reads 0 as
+// "never expires" and holds no time before it, so only 1 .. max(i64) is one.
+@(private)
+expiry_after :: proc(now, seconds: i64) -> (i64, bool) {
+	if seconds < 1 || (now > 0 && seconds > max(i64) - now) {return 0, false}
+	at := now + seconds // cannot overflow: now is not positive, or the sum fits
+	if at < 1 {return 0, false}
+	return at, true
+}
+
 // Spends the code, once.
 signin_exchange :: proc(s: ^Sign_In) -> Status {
 	if s.phase != .Answered {return .Cancelled}
@@ -439,6 +453,12 @@ signin_exchange :: proc(s: ^Sign_In) -> Status {
 	}
 	result := token_parse(answer.status, answer.body, true, &s.tokens)
 	if result != .Ok {return status_of_token(result)}
+	expires_at, timed := expiry_after(now, s.tokens.expires_in)
+	if !timed {
+		// Google granted the access and the clock of this computer cannot date it.
+		tokens_destroy(&s.tokens)
+		return .Unsaved
+	}
 	if !any_granted(s.requested, s.tokens.scopes) {
 		tokens_destroy(&s.tokens)
 		return .Nothing_Granted
@@ -450,24 +470,29 @@ signin_exchange :: proc(s: ^Sign_In) -> Status {
 	}
 	delete(s.tokens.scopes)
 	s.tokens.scopes = sorted
-	s.expires_at = now + s.tokens.expires_in
+	s.expires_at = expires_at
 	s.phase = .Exchanged
 	return .Ok
 }
 
+// True when the scopes of another need of by already hold those of need.
 @(private)
 covered :: proc(need: Need, by: []Need) -> bool {
+	wanted, ok := scopes_for(need)
+	if !ok {return false}
 	for other in by {
 		if other == need {continue}
-		wanted, _ := scopes_for(other)
-		joined := strings.join(wanted, " ", context.temp_allocator)
-		if allows(joined, need) {return true}
+		held, _ := scopes_for(other)
+		if all_held(held, wanted) {return true}
 	}
 	return false
 }
 
+// The whole result for granted, owned by the caller. On failure out is empty, so
+// no truncated list is ever reported.
 @(private)
-fill_result :: proc(s: ^Sign_In, granted: string, out: ^Result) -> Status {
+prepare_result :: proc(s: ^Sign_In, granted: string, out: ^Result) -> bool {
+	out^ = {}
 	refused: [len(ALL_NEEDS)]Need
 	count := 0
 	for n in ALL_NEEDS {
@@ -478,14 +503,30 @@ fill_result :: proc(s: ^Sign_In, granted: string, out: ^Result) -> Status {
 			}
 		}
 	}
-	missing: [dynamic]Need
+	wanted: [len(ALL_NEEDS)]Need
+	kept := 0
 	for n in refused[:count] {
-		if !covered(n, refused[:count]) {append(&missing, n)}
+		if !covered(n, refused[:count]) {
+			wanted[kept] = n
+			kept += 1
+		}
 	}
-	text, err := strings.clone(granted)
-	out^ = {granted = text, expires_at = s.expires_at, missing = missing[:]}
-	if err != nil {return .Memory}
-	return len(missing) > 0 ? .Partial : .Ok
+	missing, merr := make([]Need, kept)
+	if merr != nil {return false}
+	copy(missing, wanted[:kept])
+	text, terr := strings.clone(granted)
+	if terr != nil {
+		delete(missing)
+		return false
+	}
+	out^ = {granted = text, expires_at = s.expires_at, missing = missing}
+	return true
+}
+
+// A record that is there and names no login, so that it matches no observation.
+@(private)
+nameless :: proc(seen: Seen) -> bool {
+	return seen.state != .Absent && seen.login == {}
 }
 
 // Writes the record, unless another sign-in or a revoke changed it since
@@ -495,6 +536,7 @@ signin_store :: proc(s: ^Sign_In, out: ^Result) -> Status {
 	if s.phase != .Exchanged {return .Cancelled}
 	s.phase = .Idle
 	env := s.env
+	env.unidentified = false
 	config := s.config
 	scopes := s.tokens.scopes
 	when MUTANT == "scopes_requested" {
@@ -508,22 +550,33 @@ signin_store :: proc(s: ^Sign_In, out: ^Result) -> Status {
 		client_private = config.client_private,
 		expires_at     = s.expires_at,
 	}
-	expect := s.seen.generation
+	// Built before the record is written, so that a shortage of memory keeps the
+	// earlier sign-in and a saved sign-in is always reported whole.
+	prepared: Result
+	if !prepare_result(s, scopes, &prepared) {return .Memory}
+	published := false
+	defer if !published {result_destroy(&prepared)}
+	expect := auth.Observed{s.seen.state, s.seen.generation, s.seen.login}
 	for _ in 0 ..= STORE_RETRIES {
-		wanted: Maybe(u64) = expect
+		observed: Maybe(auth.Observed) = expect
 		when MUTANT == "store_blind" {
-			wanted = nil
+			observed = nil
 		}
-		_, st := auth.put(env.store, SERVICE, s.account, grant, wanted)
+		_, st := auth.put(env.store, SERVICE, s.account, grant, observed = observed)
 		#partial switch st {
 		case .Ok:
-			return fill_result(s, scopes, out)
+			out^ = prepared
+			published = true
+			return len(out.missing) > 0 ? .Partial : .Ok
 		case .Conflict:
 			now, read := read_seen(env, s.account)
 			if !read {return .Unsaved}
 			defer delete(now.scopes)
-			if !may_replace(s.seen, now) {return .Changed}
-			expect = now.generation
+			if !may_replace(s.seen, now) {
+				env.unidentified = nameless(now)
+				return .Changed
+			}
+			expect = {now.state, now.generation, now.login}
 		case:
 			return .Unsaved
 		}
@@ -601,9 +654,14 @@ refresh_grant :: proc(ctx: rawptr, g: ^auth.Grant, out: ^auth.Refreshed) -> auth
 	case:
 		return .Failed
 	}
+	expires_at, timed := expiry_after(now, tokens.expires_in)
+	if !timed {
+		env.detail = .Bad_Response // the record is left as it is
+		return .Failed
+	}
 	out.access, tokens.access = tokens.access, nil
 	out.refresh_key, tokens.refresh_key = tokens.refresh_key, nil
-	out.expires_at = now + tokens.expires_in
+	out.expires_at = expires_at
 	return .Ok
 }
 
@@ -662,32 +720,70 @@ usable :: proc(env: ^Env, account: string) -> (auth.Summary, Status) {
 	return sum, .Ok
 }
 
+// What the record that supplies a token must hold.
+@(private)
+Policy :: struct {
+	need:    Need,
+	literal: string, // a scope that must be named itself; "" for none
+	denied:  bool, // the record did not allow the need
+}
+
+@(private)
+policy_allows :: proc(ctx: rawptr, scopes: string) -> bool {
+	p := (^Policy)(ctx)
+	if allows(scopes, p.need) && (p.literal == "" || has_scope(scopes, p.literal)) {return true}
+	p.denied = true
+	return false
+}
+
 // A token that allows need, for a connector. The caller destroys the lease.
-lease :: proc(env: ^Env, account: string, need: Need, rejected: u64 = 0) -> (auth.Lease, Status) {
-	sum, st := usable(env, account)
-	defer auth.summary_destroy(&sum)
-	if st != .Ok {return {}, st}
-	if !allows(sum.scopes, need) {return {}, .Scope_Missing}
+// literal, when set, must be one of the stored scopes itself: a wider scope does
+// not stand in for it. A command that renews passes the login of its first lease
+// as bound: another sign-in is then .Replaced, and nothing of it is used or
+// refreshed. Both are checked on the record that supplies the token.
+lease :: proc(env: ^Env, account: string, need: Need, rejected: u64 = 0, bound: Maybe(auth.Login) = nil, literal := "") -> (auth.Lease, Status) {
+	if env.store == nil || !env.store.open {return {}, .Not_Signed_In}
 	env.detail, env.code = .Ok, .None
-	got, ast := auth.acquire(env.store, acquisition(env, account, rejected))
+	// lifetime: read by acquire only, which ends before this frame does.
+	policy := Policy{need = need, literal = literal}
+	a := acquisition(env, account, rejected)
+	a.bound, a.allows, a.allows_ctx = bound, policy_allows, &policy
+	got, ast := auth.acquire(env.store, a)
+	// Only the binding and the policy answer .Conflict here.
+	if ast == .Conflict {return got, policy.denied ? .Scope_Missing : .Replaced}
 	return got, status_of_acquire(env, ast)
 }
 
-// A usable token; force refreshes it even when it is not yet due.
+// A usable token, and the description of the record that supplied it, which the
+// caller owns (summary_destroy); empty on every status but Ok. force refreshes
+// even a token that is not yet due, and only for the sign-in of the record that
+// auth reads first (auth.Acquire.force): another one that took the account
+// before the lock is .Replaced, unused and unrefreshed.
 @(private)
-obtain :: proc(env: ^Env, account: string, force: bool) -> Status {
-	sum, st := usable(env, account)
-	defer auth.summary_destroy(&sum)
-	if st != .Ok {return st}
+obtain :: proc(env: ^Env, account: string, force: bool) -> (auth.Summary, Status) {
+	if env.store == nil || !env.store.open {return {}, .Not_Signed_In}
+	// A forced refresh makes no earlier read that it could disagree with.
+	if !force {
+		seen, st := usable(env, account)
+		auth.summary_destroy(&seen)
+		if st != .Ok {return {}, st}
+	}
 	env.detail, env.code = .Ok, .None
-	got, ast := auth.acquire(env.store, acquisition(env, account, force ? sum.generation : 0))
+	env.unidentified = false
+	a := acquisition(env, account, 0)
+	a.force = force
+	got, sum, ast := auth.acquire_with_summary(env.store, a)
 	auth.lease_destroy(&got)
-	return status_of_acquire(env, ast)
+	// Only the binding answers .Conflict here.
+	if ast == .Conflict {return {}, .Replaced}
+	return sum, status_of_acquire(env, ast)
 }
 
 // Forces one refresh.
 refresh :: proc(env: ^Env, account: string) -> Status {
-	return obtain(env, account, true)
+	sum, st := obtain(env, account, true)
+	auth.summary_destroy(&sum)
+	return st
 }
 
 // Removes the local tokens only.
@@ -752,23 +848,56 @@ revoke_remote :: proc(ctx: rawptr, g: ^auth.Grant) -> bool {
 revoke :: proc(env: ^Env, account: string) -> Status {
 	sum, st := usable(env, account)
 	defer auth.summary_destroy(&sum)
+	return revoke_seen(env, account, {sum.state, sum.generation, sum.login}, st)
+}
+
+// Said by auth.revoke under the lock, after it accepted the rejected record and
+// before it rewrites it. ctx is the Revocation of revoke_seen.
+@(private)
+say_refused :: proc(ctx: rawptr) {
+	r := (^Revocation)(ctx)
+	tell(r.env, "Google already refuses the sign-in of \"", r.account, "\", so there is nothing to revoke there.")
+}
+
+// The rest of revoke, for the record as usable saw it. The store compares it
+// under the lock: a sign-in that replaced it is left alone, Google is not asked
+// about it and nothing is said about it.
+@(private)
+revoke_seen :: proc(env: ^Env, account: string, seen: auth.Observed, st: Status) -> Status {
+	// lifetime: env and account outlive this frame, and auth.revoke calls back
+	// only before it returns.
+	r := Revocation{env = env, account = account}
+	env.unidentified = false
+	// The store left the record alone; why decides what the user can do.
+	left :: proc(env: ^Env, account: string) -> Status {
+		now, read := read_seen(env, account)
+		defer delete(now.scopes)
+		env.unidentified = read && nameless(now)
+		return .Replaced
+	}
 	#partial switch st {
 	case .Ok:
 	case .Sign_In_Again:
-		tell(env, "Google already refuses the sign-in of \"", account, "\", so there is nothing to revoke there.")
-		marked := auth.revoke(env.store, SERVICE, account, nil, nil)
-		return marked == .Ok ? .Ok : marked == .Busy ? .Busy : .Store_Failed
+		#partial switch auth.revoke(env.store, SERVICE, account, nil, &r, observed = seen, rejected_notice = say_refused) {
+		case .Ok:
+			return .Ok
+		case .Busy:     return .Busy
+		case .Conflict: return left(env, account)
+		case .Absent:   return .Not_Signed_In
+		}
+		return .Store_Failed
 	case:
 		return st
 	}
-	r := Revocation{env = env, account = account}
 	keep := true
 	when MUTANT == "revoke_forgets" {
 		keep = false
 	}
-	#partial switch auth.revoke(env.store, SERVICE, account, revoke_remote, &r, keep) {
+	#partial switch auth.revoke(env.store, SERVICE, account, revoke_remote, &r, keep, seen) {
 	case .Ok:
 		return .Ok
+	case .Conflict:
+		return left(env, account)
 	case .Remote_Revoke_Failed:
 		return .Revoke_Failed
 	case .Busy:
@@ -780,116 +909,4 @@ revoke :: proc(env: ^Env, account: string) -> Status {
 		tell(env, "Google ended the access, but the local record of \"", account, "\" could not be changed.")
 	}
 	return .Store_Failed
-}
-
-@(private)
-write_needs :: proc(b: ^strings.Builder, needs: []Need) {
-	for n in needs {
-		buf: [32]u8
-		strings.write_string(b, " --service ")
-		strings.write_string(b, need_text(n, buf[:]))
-	}
-}
-
-// The text for a failure, naming the command that helps.
-message :: proc(b: ^strings.Builder, st: Status, account: string, needs: []Need) {
-	login :: proc(b: ^strings.Builder, account: string, needs: []Need) {
-		strings.write_string(b, "Run: noko google auth login --account ")
-		strings.write_string(b, account)
-		write_needs(b, needs)
-	}
-	quoted :: proc(b: ^strings.Builder, account: string) {
-		strings.write_byte(b, '"')
-		strings.write_string(b, account)
-		strings.write_byte(b, '"')
-	}
-	w :: strings.write_string
-	switch st {
-	case .Ok:
-		w(b, "ok")
-	case .Store_Failed:
-		w(b, "The credential store could not be used.")
-	case .Unsaved:
-		w(b, "Google signed you in, but the result could not be saved. Google still lists noko: remove it at https://myaccount.google.com/permissions")
-	case .Changed:
-		w(b, "The sign-in of ")
-		quoted(b, account)
-		w(b, " changed while you signed in, so it was left as it is. ")
-		login(b, account, needs)
-	case .Memory:
-		w(b, "Out of memory.")
-	case .Unsupported:
-		w(b, "Google sign-in is not supported on this system.")
-	case .No_Client:
-		w(b, "There is no client file.")
-	case .Client_Unsafe:
-		w(b, "The client file is not private.")
-	case .Client_Invalid:
-		w(b, "The client file is not a Google OAuth client file.")
-	case .Client_Redirect:
-		w(b, "The client file has no usable redirect address. Register http://127.0.0.1:PORT/PATH for a Web client.")
-	case .Client_Refused:
-		w(b, "Google refused the OAuth client. Check the client file.")
-	case .Listen_Failed:
-		w(b, "The callback port on 127.0.0.1 could not be opened.")
-	case .Browser_Failed:
-		w(b, "The browser could not be opened. Try --no-browser.")
-	case .Not_Signed_In:
-		w(b, "There is no Google sign-in for ")
-		quoted(b, account)
-		w(b, ". ")
-		login(b, account, needs)
-	case .Sign_In_Again:
-		w(b, "Google no longer accepts the sign-in of ")
-		quoted(b, account)
-		w(b, ". ")
-		login(b, account, nil)
-	case .Revoked:
-		w(b, "The access of ")
-		quoted(b, account)
-		w(b, " was revoked. ")
-		login(b, account, needs)
-	case .Scope_Missing:
-		w(b, "The Google account ")
-		quoted(b, account)
-		w(b, " has not allowed ")
-		for n, i in needs {
-			buf: [32]u8
-			if i > 0 {w(b, ", ")}
-			w(b, need_text(n, buf[:]))
-		}
-		w(b, ". ")
-		login(b, account, needs)
-	case .Denied:
-		w(b, "The sign-in was refused in the browser.")
-	case .Consent_Failed:
-		w(b, "Google did not complete the sign-in.")
-	case .Nothing_Granted:
-		w(b, "Google granted none of the requested services. Nothing was changed.")
-	case .Code_Refused:
-		w(b, "Google refused the sign-in code. Sign in again.")
-	case .Network:
-		w(b, "Google was not reached. The sign-in of ")
-		quoted(b, account)
-		w(b, " is unchanged. Try again.")
-	case .Service_Failed:
-		w(b, "Google could not answer. Nothing was changed. Try again later.")
-	case .Bad_Response:
-		w(b, "Google sent an answer that noko does not understand. Nothing was changed.")
-	case .Timed_Out:
-		w(b, "No answer arrived from the browser in time.")
-	case .Busy:
-		w(b, "Another noko process is using this account. Try again.")
-	case .Too_Many_Answers:
-		w(b, "Too many wrong answers arrived at the callback address. Sign in again.")
-	case .Revoke_Failed:
-		w(b, "Google did not confirm the revoke. The local sign-in of ")
-		quoted(b, account)
-		w(b, " is kept.")
-	case .Partial:
-		w(b, "Saved, but Google did not allow every service. ")
-		login(b, account, needs)
-	case .Cancelled:
-		w(b, "Cancelled.")
-	}
 }

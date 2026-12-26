@@ -471,3 +471,18 @@ reader_is_strict :: proc(t: ^testing.T) {
 	testing.expect_value(t, st, client.Status.None)
 	testing.expect_value(t, text, "[1,2.0,\"é\\n\"]")
 }
+
+// A row also counts its two timestamps, so a set that could not be read back is
+// refused before anything is sent. Key "k" plus a quoted value of 999,960 bytes
+// is one over the bound.
+@(test)
+a_set_without_room_for_its_timestamps_is_not_sent :: proc(t: ^testing.T) {
+	r := make_rig(t)
+	defer drop_rig(&r)
+	filler := strings.repeat("x", 999_958, context.temp_allocator)
+	input := strings.concatenate({`{"key":"k","value":"`, filler, `"}`}, context.temp_allocator)
+	_, rev, st := run(&r, NODE_SET, input, "")
+	testing.expect_value(t, st, client.Status.Too_Large)
+	testing.expect_value(t, rev, u64(0))
+	testing.expect(t, !client.link_peer_ready(&r.peer))
+}

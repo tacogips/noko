@@ -134,6 +134,131 @@ index_bytes :: proc(root: string, dst: []u8) -> string {
 	return file_bytes(path_in(&path, root, "/.profiles"), dst)
 }
 
+// The settings bytes of one member store.
+@(private = "file")
+settings_bytes :: proc(loc: ^Locator, rest: string, dst: []u8) -> string {
+	path: [posix.PATH_MAX + 1]u8
+	return file_bytes(path_in(&path, locator_root(loc), rest), dst)
+}
+
+// A color offered for what a client saw lands only while that is still selected.
+@(private = "file")
+observed_writes_refuse_a_moved_selection :: proc(t: ^testing.T) {
+	buf: [posix.PATH_MAX + 1]u8
+	root := catalog_root(t, &buf)
+	first := must_loc(t, root, "default")
+
+	// Revision zero: no index yet, the single default member is selected.
+	seen := Observed_Selection{catalog_revision = 0, active = "default", settings_revision = 1}
+	ahead := seen
+	ahead.catalog_revision = 1
+	_, r := set_observed_appearance(root, ahead, .Light)
+	testing.expect_value(t, r, Reason.Stale)
+	written: Settings
+	written, r = set_observed_appearance(root, seen, .Light)
+	testing.expect_value(t, r, Reason.None)
+	testing.expect_value(t, written.revision, u64(2))
+	testing.expect_value(t, written.color, Color.Light)
+
+	// The client sees default at catalog revision 1, then the selection moves to work,
+	// whose settings revision is brought to the same number.
+	testing.expect_value(t, apply(root, .Create, 0, "default", "work"), Catalog_Reason.None)
+	seen = {catalog_revision = 1, active = "default", settings_revision = 2}
+	testing.expect_value(t, apply(root, .Switch, 1, "default", "work"), Catalog_Reason.None)
+	work, lr := catalog_locator(root, "work")
+	testing.expect_value(t, lr, Catalog_Reason.None)
+	_, r = set(&work, .Run_Store, "work runs", 1)
+	testing.expect_value(t, r, Reason.None)
+	before_first, before_work, after_first, after_work: [1024]u8
+	default_bytes := settings_bytes(&first, "/default/settings", before_first[:])
+	work_bytes := settings_bytes(&work, "/work/settings", before_work[:])
+	testing.expect(t, len(default_bytes) > 0 && len(work_bytes) > 0)
+	_, r = set_observed_appearance(root, seen, .Dark)
+	testing.expect_value(t, r, Reason.Stale)
+	testing.expect_value(t, settings_bytes(&first, "/default/settings", after_first[:]), default_bytes)
+	testing.expect_value(t, settings_bytes(&work, "/work/settings", after_work[:]), work_bytes)
+
+	// Remove and recreate work between the view and the write, at equal settings revision.
+	members: Catalog
+	testing.expect_value(t, catalog_observe(root, &members), Catalog_Reason.None)
+	index, found := catalog_find(&members, "work")
+	testing.expect(t, found)
+	old := Observed_Selection {
+		catalog_revision  = 2,
+		active            = "work",
+		generation        = members.members[index].generation,
+		settings_revision = 2,
+	}
+	testing.expect_value(t, apply(root, .Switch, 2, "work", "default"), Catalog_Reason.None)
+	testing.expect_value(t, apply(root, .Remove, 3, "default", "work"), Catalog_Reason.None)
+	testing.expect_value(t, apply(root, .Create, 4, "default", "work"), Catalog_Reason.None)
+	testing.expect_value(t, apply(root, .Switch, 5, "default", "work"), Catalog_Reason.None)
+	recreated, lr2 := catalog_locator(root, "work")
+	testing.expect_value(t, lr2, Catalog_Reason.None)
+	_, r = set(&recreated, .Run_Store, "new runs", 1)
+	testing.expect_value(t, r, Reason.None)
+	before_new: [1024]u8
+	new_bytes := settings_bytes(&recreated, "/work/settings", before_new[:])
+	testing.expect(t, len(new_bytes) > 0)
+	_, r = set_observed_appearance(root, old, .Dark)
+	testing.expect_value(t, r, Reason.Stale)
+	// The current catalog revision with the removed store's generation is stale too.
+	old.catalog_revision = 6
+	_, r = set_observed_appearance(root, old, .Dark)
+	testing.expect_value(t, r, Reason.Stale)
+	testing.expect_value(t, settings_bytes(&recreated, "/work/settings", after_work[:]), new_bytes)
+	testing.expect_value(t, settings_bytes(&first, "/default/settings", after_first[:]), default_bytes)
+
+	testing.expect_value(t, catalog_observe(root, &members), Catalog_Reason.None)
+	index, found = catalog_find(&members, "work")
+	testing.expect(t, found)
+	fresh := Observed_Selection {
+		catalog_revision  = 6,
+		active            = "work",
+		generation        = members.members[index].generation,
+		settings_revision = 2,
+	}
+	written, r = set_observed_appearance(root, fresh, .Dark)
+	testing.expect_value(t, r, Reason.None)
+	testing.expect_value(t, written.revision, u64(3))
+
+	// Adopted ROOT: the shared revision fences the catalog and the settings alike.
+	txn: Owner_Txn
+	testing.expect_value(t, owner_begin(root, &txn), Owner_Outcome.Admit)
+	testing.expect_value(t, owner_create(&txn, "other"), Owner_Outcome.Admit)
+	testing.expect_value(t, owner_commit(&txn), Owner_Outcome.Admit)
+	owner_end(&txn)
+	testing.expect_value(t, catalog_observe(root, &members), Catalog_Reason.None)
+	index, found = catalog_find(&members, "work")
+	testing.expect(t, found)
+	adopted := Observed_Selection {
+		catalog_revision  = members.revision,
+		active            = "work",
+		generation        = members.members[index].generation,
+		settings_revision = u64(members.revision),
+	}
+	moved := adopted
+	moved.active = "default"
+	moved.generation = 0
+	stored_before := make([]u8, SHARED_MAX_BYTES)
+	defer delete(stored_before)
+	stored_after := make([]u8, SHARED_MAX_BYTES)
+	defer delete(stored_after)
+	stored := index_bytes(root, stored_before)
+	testing.expect(t, len(stored) > 0)
+	_, r = set_observed_appearance(root, moved, .Light)
+	testing.expect_value(t, r, Reason.Stale)
+	old_shared := adopted
+	old_shared.settings_revision -= 1
+	_, r = set_observed_appearance(root, old_shared, .Light)
+	testing.expect_value(t, r, Reason.Stale)
+	testing.expect_value(t, index_bytes(root, stored_after), stored)
+	written, r = set_observed_appearance(root, adopted, .Light)
+	testing.expect_value(t, r, Reason.None)
+	testing.expect_value(t, written.revision, u64(members.revision) + 1)
+	testing.expect_value(t, written.color, Color.Light)
+}
+
 @(private = "file")
 apply :: proc(root: string, op: Catalog_Op, revision: i64, expected, name: string) -> Catalog_Reason {
 	out: Catalog
@@ -227,6 +352,7 @@ catalog_removal_keeps_files_and_recreation_is_fresh :: proc(t: ^testing.T) {
 	testing.expect_value(t, leaf_string(&kept.run_store), "kept runs")
 	untouched, _ := inspect(&stray)
 	testing.expect_value(t, leaf_string(&untouched.run_store), "stray")
+	observed_writes_refuse_a_moved_selection(t)
 }
 
 @(test)

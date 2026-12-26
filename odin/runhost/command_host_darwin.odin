@@ -5,12 +5,13 @@ package runhost
 // (docs/migration/noko-command-steps.md sections 6.5 and 8).
 
 import "core:mem"
-import "core:os"
 import "core:strings"
+import "core:sys/posix"
 import cr "../commandrun"
 import fpl "../flowplan"
 import fr "../flowrun"
 import rs "../runstate"
+import st "../runstore"
 
 @(private)
 SECRET_MIN :: 8
@@ -38,7 +39,6 @@ Command_Slot :: struct {
 
 @(private)
 Command_Session :: struct {
-	granted: bool, // the matching --commands grant of this process
 	secrets: [dynamic]Secret,
 	slots:   [fr.MAX_CONCURRENCY]^Command_Slot,
 }
@@ -71,6 +71,58 @@ secret_value :: proc(s: ^Session, name: string) -> (string, bool) {
 	return "", false
 }
 
+@(private)
+Secret_Fault :: enum u8 {None, Missing, Invalid, Out_Of_Memory}
+
+@(private)
+secret_fault_code :: proc(fault: Secret_Fault) -> string {
+	switch fault {
+	case .None:          return ""
+	case .Missing:       return "secret_missing"
+	case .Invalid:       return "secret_invalid"
+	case .Out_Of_Memory: return "out_of_memory"
+	}
+	return "internal"
+}
+
+// Reads one variable of noko's own environment into `list`, which then owns a
+// copy of the name and of the value; command_release and container_release
+// wipe and free their own list. Room for the entry and the name are made before
+// the value is copied, so a refusal never leaves a copy of a value behind.
+@(private)
+secret_take :: proc(list: ^[dynamic]Secret, variable: string, a: mem.Allocator) -> Secret_Fault {
+	key: [1024]u8
+	if len(variable) == 0 || len(variable) >= len(key) {return .Missing}
+	copy(key[:], variable)
+	// lifetime: the environment owns these bytes; they are copied before return.
+	found := posix.getenv(cstring(raw_data(key[:])))
+	if found == nil {return .Missing}
+	text := string(found)
+	if len(text) < SECRET_MIN || len(text) > cr.MAX_SECRET {return .Invalid}
+	if reserve(list, len(list) + 1) != nil {return .Out_Of_Memory}
+	name, name_err := strings.clone(variable, a)
+	if name_err != nil {return .Out_Of_Memory}
+	value, value_err := strings.clone(text, a)
+	if value_err != nil {
+		delete(name, a)
+		return .Out_Of_Memory
+	}
+	// Cannot fail: the room was reserved above.
+	append(list, Secret{name, value})
+	return .None
+}
+
+// The refusal of one secret. It names the node and the variable, never a value.
+@(private)
+report_secret_fault :: proc(out: ^Report, handle: ^fpl.Plan, index: fpl.Node_Index, variable: string, fault: Secret_Fault) {
+	report_error(out, secret_fault_code(fault))
+	if fault == .Out_Of_Memory {return}
+	node, _ := fpl.node(handle, index)
+	out.command.set = true
+	out.command.node_len = copy(out.command.node[:], node.id)
+	out.command.name_len = copy(out.command.name[:], variable)
+}
+
 // Every secret of every command node, before the first directory or write of a
 // run that may launch. A missing or unusable variable names node and variable
 // only.
@@ -96,25 +148,10 @@ command_secrets :: proc(s: ^Session, out: ^Report) -> bool {
 			}
 			if !entry.is_secret {continue}
 			if _, seen := secret_value(s, entry.secret); seen {continue}
-			value, found := os.lookup_env_alloc(entry.secret, s.a)
-			code := ""
-			if !found {
-				code = "secret_missing"
-			} else if len(value) < SECRET_MIN || len(value) > cr.MAX_SECRET {
-				mem.zero_explicit(raw_data(value), len(value))
-				delete(value, s.a)
-				code = "secret_invalid"
-			}
-			if code != "" {
-				report_error(out, code)
-				node, _ := fpl.node(handle, index)
-				out.command.set = true
-				out.command.node_len = copy(out.command.node[:], node.id)
-				out.command.name_len = copy(out.command.name[:], entry.secret)
+			if fault := secret_take(&s.command.secrets, entry.secret, s.a); fault != .None {
+				report_secret_fault(out, handle, index, entry.secret, fault)
 				return false
 			}
-			name, _ := strings.clone(entry.secret, s.a)
-			append(&s.command.secrets, Secret{name, value})
 		}
 	}
 	return true
@@ -202,20 +239,26 @@ command_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	}
 }
 
-// The report of a failed step, without its output, for every view.
+// The report of a failed step, without its output, for every view. In a run with
+// commands every failure that names evidence has it stored, so evidence that
+// cannot be read or shown is a reason, never a shorter list. A failure without
+// evidence has no row.
 @(private)
-fill_command_failures :: proc(s: ^Session, v: ^View) {
-	if !s.header.commands || s.plan == nil {return}
+fill_command_failures :: proc(s: ^Session, v: ^View) -> st.Reason {
+	if !s.header.commands || s.plan == nil {return .None}
 	for i in 0 ..< v.receipt_count {
 		r := v.receipts[i]
-		if r.disposition != .Failure || r.output.size == 0 || r.output.size > fr.MAX_TEXT_BYTES ||
-		   v.failure_count >= len(v.failures) || int(r.ticket.step) >= s.plan.n_steps {
+		if r.disposition != .Failure || r.output.size == 0 || v.failure_count >= len(v.failures) {
 			continue
+		}
+		if r.output.size > fr.MAX_TEXT_BYTES || int(r.ticket.step) >= s.plan.n_steps {
+			return .Bad_Result
 		}
 		key := rs.Key{identity = v.identity, ticket = r.ticket, attempt = r.attempt}
 		buf: [fr.MAX_TEXT_BYTES]u8
 		n, reason := result_reader(&s.result_ctx, key, r.output, buf[:])
-		if reason != .None || n < 0 || n > len(buf) || ref_of(buf[:n]) != r.output {continue}
+		if reason != .None {return reason}
+		if n < 0 || n > len(buf) || ref_of(buf[:n]) != r.output {return .Bad_Result}
 		row := &v.failures[v.failure_count]
 		kind := fr.plan_node_kind(s.plan, r.ticket.step)
 		// A fan-out refusal is one of seven constants and is shown whole.
@@ -228,11 +271,12 @@ fill_command_failures :: proc(s: ^Session, v: ^View) {
 		} else {
 			m, ok = step_failure_text(kind, buf[:n], row.text[:])
 		}
-		if !ok {continue}
+		if !ok {return .Bad_Result}
 		row.fanout = fanout
 		row.key = key
 		row.kind = kind
 		row.n = m
 		v.failure_count += 1
 	}
+	return .None
 }

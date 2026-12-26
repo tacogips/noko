@@ -269,7 +269,9 @@ status_of :: proc(st: auth.Status) -> Status {
 		return .Unsupported
 	case .Memory:
 		return .Memory
-	case .Invalid, .Refresh_Failed, .Remote_Revoke_Failed, .Unsafe, .Corrupt, .Too_New, .Too_Large, .IO, .Ambiguous:
+	case .Ambiguous:
+		return .Store_Uncertain
+	case .Invalid, .Refresh_Failed, .Remote_Revoke_Failed, .Unsafe, .Corrupt, .Too_New, .Too_Large, .IO:
 		return .Store_Failed
 	}
 	return .Store_Failed

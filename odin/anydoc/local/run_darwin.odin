@@ -29,6 +29,8 @@ Probe :: struct {
 HOOKS :: #config(ANYDOC_HOOKS, false)
 
 Stage :: enum u8 {
+	// Before any stat of a leaf by name; index is -1.
+	Before_Leaf,
 	After_Precheck,
 	After_Open,
 	After_Read,
@@ -37,6 +39,9 @@ Stage :: enum u8 {
 Hook :: struct {
 	ctx:  rawptr,
 	call: proc(ctx: rawptr, stage: Stage, index: int),
+	// Asked after the input of an item was really closed: true reports that
+	// close as failed.
+	close_fails: proc(ctx: rawptr, index: int) -> bool,
 }
 
 when HOOKS {
@@ -86,9 +91,21 @@ fd_meta :: proc(fd: i32) -> (m: Meta, ok: bool) {
 	return {}, false
 }
 
+// Closes the input of item `index`. It is tried once: after a failure the state
+// of the descriptor is unspecified, and its number may already be in use again.
+@(private)
+close_input :: proc(fd: i32, index: int) -> bool {
+	closed := posix.close(posix.FD(fd)) == .OK
+	when HOOKS {
+		if hook.close_fails != nil && hook.close_fails(hook.ctx, index) {return false}
+	}
+	return closed
+}
+
 // found=false with ok=true means the name does not exist.
 @(private)
 named_meta :: proc(dir: i32, name: cstring) -> (m: Meta, found: bool, ok: bool) {
+	fire(.Before_Leaf, -1)
 	for _ in 0 ..= EINTR_RETRIES {
 		s: posix.stat_t
 		if posix.fstatat(posix.FD(dir), name, &s, {.SYMLINK_NOFOLLOW}) == .OK {
@@ -121,6 +138,15 @@ Run :: struct {
 // has touched no input. `request`, `grant` and `probe` are borrowed through the return.
 run :: proc(request: ^anydoc.Request, grant: ^Grant, probe: ^Probe, allocator := context.allocator) -> (batch: anydoc.Batch, reject: anydoc.Reject) {
 	granted := grant != nil && grant.read && grant.dir >= 0
+	// The seeded defect of the rejection observer: the first name is looked at
+	// before the whole batch was admitted.
+	when anydoc.MUTANT == "early_leaf" {
+		if granted && len(request.names) > 0 {
+			early: [anydoc.MAX_NAME_BYTES + 1]u8
+			copy(early[:anydoc.MAX_NAME_BYTES], request.names[0])
+			_, _, _ = named_meta(grant.dir, cstring(&early[0]))
+		}
+	}
 	if r := anydoc.admit(request, granted); r != .None {return {}, r}
 	euid := u32(posix.geteuid())
 	dm, dok := fd_meta(grant.dir)
@@ -173,8 +199,11 @@ open_failure :: proc() -> anydoc.Failure {
 	return .Io
 }
 
+// Opens one input, works on the held descriptor and closes it before the item is
+// returned. An item whose input does not close is Io and publishes nothing; its
+// debits stay. An item that failed already keeps its failure.
 @(private)
-process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
+process :: proc(c: ^Run, index: int) -> anydoc.Item {
 	l := c.req.limits
 	b := &c.batch.budget
 	name := c.req.names[index]
@@ -186,7 +215,7 @@ process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
 	// Precheck relative to the directory, never following a link.
 	pre, found, ok := named_meta(c.dir, cname)
 	if !ok || !found {return {failure = .Io}}
-	// Detect reads only a bounded head and charges it below, so admission is checked against
+	// Detect reads a bounded head (and, for an EPUB candidate, more) and charges it below, so admission is checked against
 	// an empty budget and cannot refuse on earlier items' usage. Convert admits against the live budget.
 	admit_budget := b^
 	if detect_only {admit_budget = {}}
@@ -197,15 +226,25 @@ process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
 
 	fd := i32(posix.openat(posix.FD(c.dir), cname, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {return {failure = open_failure()}}
-	defer posix.close(posix.FD(fd))
+	item := process_held(c, index, fd, pre, admit_budget)
+	if !close_input(fd, index) && item.failure == .None {return {failure = .Io}}
+	return item
+}
+
+// Everything done with the open input. `fd` is borrowed: `process` closes it.
+// The returned Markdown borrows the batch arena, never the input.
+@(private)
+process_held :: proc(c: ^Run, index: int, fd: i32, pre: Meta, admit_budget: anydoc.Budget) -> anydoc.Item {
+	l := c.req.limits
+	b := &c.batch.budget
+	name := c.req.names[index]
+	detect_only := c.req.operation == .Detect
 	fire(.After_Open, index)
 
 	// The descriptor must be the file that was checked.
 	opened, mok := fd_meta(fd)
 	if !mok {return {failure = .Io}}
-	if v := anydoc.admit_read(facts_of(opened, c.euid, c.dir_device), l, admit_budget); v != .Ok {
-		return {failure = anydoc.verdict_failure(v)}
-	}
+	if f := held_failure(c, opened, admit_budget); f != .None {return {failure = f}}
 	if opened.device != pre.device || opened.inode != pre.inode || opened.size != pre.size {return {failure = .Io}}
 	size := u64(opened.size)
 
@@ -219,6 +258,9 @@ process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
 		if anydoc.epub_candidate(name, head[:int(want)]) {
 			return detect_epub(c, index, fd, opened, head[:], int(want))
 		}
+		fire(.After_Read, index)
+		// The head answers only for the file that was admitted.
+		if rc := recheck(c, fd, opened, admit_budget); rc != .None {return {failure = rc}}
 		if of := anydoc.office_candidate(name, head[:int(want)]); of != .Unknown {
 			return {format = of, input_bytes = size}
 		}
@@ -263,6 +305,24 @@ process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
 	_ = anydoc.charge(&b.output, l.batch_output_bytes, u64(res.charged))
 	if res.failure != .None {return {failure = res.failure}}
 	return anydoc.Item{format = format, input_bytes = size, markdown = c.batch.arena[offset:offset + res.length], truncated = res.truncated}
+}
+
+// Admission of a held descriptor. Without any name left the file was replaced or removed
+// after the open: the input changed, which is not a forbidden link.
+@(private)
+held_failure :: proc(c: ^Run, m: Meta, admit: anydoc.Budget) -> anydoc.Failure {
+	if m.links == 0 {return .Io}
+	return anydoc.verdict_failure(anydoc.admit_read(facts_of(m, c.euid, c.dir_device), c.req.limits, admit))
+}
+
+// After the reads: the descriptor is still an admitted file, the one `opened`, at its size.
+@(private)
+recheck :: proc(c: ^Run, fd: i32, opened: Meta, admit: anydoc.Budget) -> anydoc.Failure {
+	last, ok := fd_meta(fd)
+	if !ok {return .Io}
+	if f := held_failure(c, last, admit); f != .None {return f}
+	if last.device != opened.device || last.inode != opened.inode || last.size != opened.size {return .Io}
+	return .None
 }
 
 // Fill dst completely or fail. Every attempt, including an interrupted one, is charged.
@@ -310,42 +370,74 @@ convert_pdf :: proc(input: []u8, out: []u8, b: ^anydoc.Budget, l: anydoc.Limits,
 	}
 	defer pdf.close(&doc)
 	if !anydoc.charge_pages(b, facts.page_count) {return {failure = .Limit}}
-	sink := anydoc.Sink {
-		buf    = out,
-		active = true,
-	}
-	request_units := min(anydoc.PDF_PAGE_UNITS, u64(len(out)) + 1)
-	failure := anydoc.Failure.None
-	for page in u64(1) ..= facts.page_count {
-		if !anydoc.charge_work(b, l, request_units) {
-			failure = .Limit
-			break
-		}
-		text := pdf.text(doc, u32(page), request_units, allocator)
-		switch text.status {
-		case .Ok:
-		case .Missing:
-			failure = .Missing_Text
-		case .No_Memory:
-			failure = .Allocation
-		}
-		if failure != .None {break}
-		if text.total_units > anydoc.PDF_PAGE_UNITS {
-			delete(text.units, allocator)
-			failure = .Limit
-			break
-		}
-		units := text.units
-		short := u64(len(units)) < text.total_units
-		// A bounded prefix may end inside a surrogate pair: that half is not examined.
-		if short && len(units) > 0 && units[len(units) - 1] >= 0xD800 && units[len(units) - 1] <= 0xDBFF {
-			units = units[:len(units) - 1]
-		}
-		failure = anydoc.pdf_append_page(&sink, units, page == 1)
-		if short {sink.omitted = true} // tail not examined
-		delete(text.units, allocator)
-		if failure != .None {break}
-	}
-	if failure != .None {return {charged = sink.high, failure = failure}}
-	return {length = sink.len, charged = sink.high, truncated = sink.omitted}
+ // lifetime: doc is owned by convert_pdf and stays live through all synchronous reads.
+ return pdf_write_pages(pdf_native_read, &doc, facts.page_count, out, b, l, allocator)
+}
+
+@(private)
+pdf_native_read :: proc(ctx: rawptr, page: u32, count: u64, allocator: runtime.Allocator) -> pdf.Page_Units {
+ // lifetime: ctx borrows the document owned by convert_pdf for this synchronous call.
+ return pdf.text((cast(^pdf.Document)ctx)^, page, count, allocator)
+}
+
+// The reader and its context are borrowed synchronously. Each owned result is released
+// before another read. A short prefix is appended only when it already proves loss.
+@(private)
+pdf_write_pages :: proc(read: proc(rawptr, u32, u64, runtime.Allocator) -> pdf.Page_Units, ctx: rawptr, pages: u64, out: []u8, b: ^anydoc.Budget, l: anydoc.Limits, allocator: runtime.Allocator) -> anydoc.Convert_Result {
+ sink := anydoc.Sink{buf = out, active = true}
+ request_units := min(anydoc.PDF_PAGE_UNITS, u64(len(out)) + 1)
+ failure := anydoc.Failure.None
+ for page in u64(1) ..= pages {
+  if !anydoc.charge_work(b, l, request_units) {failure = .Limit; break}
+  text := read(ctx, u32(page), request_units, allocator)
+  if text.status != .Ok {
+   if text.status == .Missing {failure = .Missing_Text} else {failure = .Allocation}
+   delete(text.units, allocator)
+   break
+  }
+  total := text.total_units
+  if total > anydoc.PDF_PAGE_UNITS {
+   delete(text.units, allocator)
+   failure = .Limit
+   break
+  }
+  if u64(len(text.units)) > total || u64(len(text.units)) > request_units {
+   delete(text.units, allocator)
+   failure = .Malformed
+   break
+  }
+  if u64(len(text.units)) < total {
+   loss, inspect_failure := anydoc.pdf_prefix_loss(&sink, text.units, page == 1)
+   if inspect_failure != .None {delete(text.units, allocator); failure = inspect_failure; break}
+   if loss {
+    // Retain the full allocation for deletion, excluding a split pair only from the view.
+    view := text.units
+    if len(view) > 0 && view[len(view)-1] >= 0xD800 && view[len(view)-1] <= 0xDBFF {view = view[:len(view)-1]}
+    failure = anydoc.pdf_append_page(&sink, view, page == 1)
+    sink.omitted = true
+    sink.full = true
+    delete(text.units, allocator)
+    if failure != .None {break}
+    continue
+   }
+   delete(text.units, allocator)
+   if !anydoc.charge_work(b, l, total) {failure = .Limit; break}
+   text = read(ctx, u32(page), total, allocator)
+   if text.status != .Ok {
+    if text.status == .Missing {failure = .Missing_Text} else {failure = .Allocation}
+    delete(text.units, allocator)
+    break
+   }
+   if text.total_units != total || u64(len(text.units)) != total {
+    delete(text.units, allocator)
+    failure = .Malformed
+    break
+   }
+  }
+  failure = anydoc.pdf_append_page(&sink, text.units, page == 1)
+  delete(text.units, allocator)
+  if failure != .None {break}
+ }
+ if failure != .None {return {charged = sink.high, failure = failure}}
+ return {length = sink.len, charged = sink.high, truncated = sink.omitted}
 }

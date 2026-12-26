@@ -65,6 +65,21 @@ read_token :: proc() -> string {
 	return strings.trim_space(strings.to_string(out))
 }
 
+// The calls a consumer of the connector wrote before requests were checked. It
+// only has to compile: a changed signature or a fifth Session field fails here.
+original_calls :: proc(config: ^mx.Config, client: ^transport.Client, cancel: ^transport.Cancel) {
+	session := mx.Session{config, client, {}, cancel}
+	b := strings.builder_make(context.temp_allocator)
+	encoded: bool = mx.encode(&b, config.room)
+	sync_text: string
+	send_text: string
+	synced, sendable: bool
+	sync_text, synced = mx.sync_url(session.config, "", 0)
+	send_text, sendable = mx.send_url(session.config, "txn")
+	body: string = mx.send_body("", "text")
+	if !encoded || !synced || !sendable || sync_text == "" || send_text == "" || body == "" {die("original calls")}
+}
+
 main :: proc() {
 	if len(os.args) != 2 {die("usage: driver INPUT")}
 	_ = posix.signal(.SIGTERM, on_term)
@@ -76,6 +91,7 @@ main :: proc() {
 
 	config: mx.Config
 	if failed := mx.config_parse(input.config, &config); failed != .None {die(mx.config_error_text(failed))}
+	original_calls(&config, nil, nil)
 	roots: cert_store.Store
 	cert_store.init(&roots)
 	pem, pem_error := os.read_entire_file(input.ca, context.allocator)

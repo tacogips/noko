@@ -1,7 +1,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 
 // Fixed wire limits. The journal never stores runstate workspaces or payloads.
 HEADER_BYTES :: 144
@@ -78,11 +78,29 @@ Owner :: struct {
 	paused_uncertain: bool,
 	active_stamp: Stamp,
 	workspace: ^rs.Workspace,
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	// The review cursor is exclusive with the ordinary one. A claim is
 	// committed once per non terminal reopen before any recovery decision.
 	review: ^rs.Review_Workspace,
 	review_claimed: bool,
+	// Set only beside the cursor of a definite window append, and cleared with it.
+	verified: Verified_Tail,
+}
+
+// What one window append established by reading its synced candidate back in
+// full: the image its own cursor selected. Every record of it was decoded, by
+// that append or by the earlier verification whose facts it extended. The next
+// selection for that cursor still reads every byte and recomputes the chain and
+// the seal; only when they end at this summary does it take these facts without
+// decoding. It holds no record bodies.
+@(private)
+Verified_Tail :: struct {
+	live: bool,
+	stamp: Stamp, // generation and cursor of the append that installed it
+	head: ^rs.Workspace, // lifetime: the caller's, only compared with the live cursor
+	header: rs.Header,
+	summary: Summary, // revision, digest, mode and contract of a nonterminal image
+	pin: Window_Pin,
 }
 
 Stamp :: struct {

@@ -115,6 +115,9 @@ Request :: struct {
 	window:                               [2]Maybe(i64), // milliseconds
 	first:                                int, // 1 to MAX_ITEMS
 	offset:                               int,
+	// Runs the script of this request and also says whether its process may
+	// still run. nil asks the System, see run_script.
+	runner:                               Run_Detailed,
 }
 
 @(private)
@@ -277,7 +280,12 @@ parse_arguments :: proc(args: []string, now: i64, allocator: mem.Allocator) -> (
 			if !valid {return r, "--end is not an RFC 3339 time with an offset."}
 			r.window[1] = ms
 		}
-		if r.op == .Calendar_Events {
+	}
+	// A cursor carries the window of its first page, so it comes before the range
+	// is judged: a default taken from a later `now` would not be that window.
+	if .After in seen && !cursor_apply(&r, after) {return r, "The cursor does not belong to this list."}
+	if .Start in row.allowed {
+		if r.op == .Calendar_Events && .After not_in seen {
 			year := i64(365) * 86_400
 			if _, ok := r.window[0].?; !ok {r.window[0] = (now - year) * 1000}
 			if _, ok := r.window[1].?; !ok {r.window[1] = (now + year) * 1000}
@@ -287,7 +295,6 @@ parse_arguments :: proc(args: []string, now: i64, allocator: mem.Allocator) -> (
 		if has_low && has_high && low > high {return r, "--start is after --end."}
 		if r.op == .Calendar_Events && high - low > MAX_RANGE_MS {return r, "Choose at most 1460 days."}
 	}
-	if .After in seen && !cursor_apply(&r, after) {return r, "The cursor does not belong to this list."}
 	if .Mailbox in seen {
 		account, path, st := mailbox_parse(r.mailbox.?, allocator)
 		if st == .Memory {return r, MEMORY_PROBLEM}

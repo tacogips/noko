@@ -15,6 +15,7 @@ Env :: struct { // borrowed pointers only; one thread
 	google: ^google.Env, // store, token client, clock
 	client: ^transport.Client, // opened with the hosts of registry.find("googledocs")
 	cancel: ^transport.Cancel, // may be nil
+	save_probe: transport.Save_Probe, // for tests of a download; zero in the command
 }
 
 @(private)
@@ -38,6 +39,7 @@ Session :: struct {
 	env:   ^Env,
 	r:     ^Request,
 	lease: auth.Lease,
+	login: Maybe(auth.Login), // of the first lease; every later one must match
 }
 
 @(private)
@@ -47,16 +49,19 @@ session_destroy :: proc(s: ^Session) {
 
 // Takes a token, or a renewed one when rejected is the generation of the token
 // that Google refused. The old lease ends first; only .Ok publishes a new one.
+// The pages and writes of one command go to one sign-in: a renewal that finds
+// another one fails.
 @(private)
 session_lease :: proc(s: ^Session, rejected: u64) -> Outcome {
 	auth.lease_destroy(&s.lease)
-	lease, st := google.lease(s.env.google, s.r.values[.Account], COMMANDS[s.r.op].need, rejected)
+	lease, st := google.lease(s.env.google, s.r.values[.Account], COMMANDS[s.r.op].need, rejected, s.login)
 	if st != .Ok {
 		auth.lease_destroy(&lease)
 		if st == .Cancelled {return {status = .Cancelled}}
 		return {status = .Sign_In, sign_in = st}
 	}
 	s.lease = lease
+	s.login = lease.login
 	return {status = .Ok}
 }
 
@@ -192,6 +197,7 @@ send_once :: proc(s: ^Session, call: Call) -> (sent: Sent) {
 				{method = .GET, url = call.url, headers = {{"Accept", "*/*"}}, credential = credential, limits = limits, cancel = s.env.cancel},
 				call.path,
 				replace,
+				s.env.save_probe,
 			)
 		} else {
 			accept := media ? "*/*" : "application/json"
@@ -258,7 +264,7 @@ outcome_of :: proc(kind: Kind, sent: ^Sent) -> Outcome {
 	case .Rate_Limited:
 		return {status = .Rate_Limited}
 	case .File:
-		return {status = .Output_Failed}
+		return {status = .Output_Failed, detail = f.published ? UNSYNCED_TEXT : ""}
 	case .Memory:
 		return {status = .Memory}
 	case .Unsupported:
@@ -296,6 +302,43 @@ fetch :: proc(s: ^Session, call: Call) -> (Sent, Outcome) {
 	}
 }
 
+// A continuation from Google is followed or returned only when the command line
+// would accept it as --page-token and the request with it still fits a URL.
+// lifetime: url borrows buffer.
+@(private)
+usable_cursor :: proc(r: ^Request, cursor: string, buffer: []u8) -> (url: string, usable: bool) {
+	if !accept_value(r, .Page_Token, cursor) {return "", false}
+	return build_url(r, cursor, buffer)
+}
+
+// The most bytes that stand around the pages. The cursor is shorter than
+// URL_LIMIT, as its URL fits, and no byte takes more than 6 when quoted.
+@(private)
+ENVELOPE_ROOM :: len(`{"nextPageToken":`) + 2 + 6 * URL_LIMIT + len(`,"pages":[`) + len("]}\n")
+
+// {"nextPageToken":...,"pages":[...]} is built in the caller's builder, so the
+// pages are held once. The cursor is known only after the last page: room for it
+// is left before them. False, with out as it was, when out could not grow.
+@(private)
+envelope_open :: proc(out: ^strings.Builder) -> (start: int, ok: bool) {
+	start = len(out.buf)
+	return start, resize(&out.buf, start + ENVELOPE_ROOM) == nil
+}
+
+// Writes what goes before the pages into the room, moves the pages up to it once
+// and ends the object. Nothing grows: the room holds the end too.
+@(private)
+envelope_close :: proc(out: ^strings.Builder, start: int, cursor: string) -> bool {
+	head := strings.builder_from_bytes(out.buf[start:][:ENVELOPE_ROOM])
+	ok := emit(&head, `{"nextPageToken":`)
+	if ok {ok = cursor == "" ? emit(&head, "null") : emit_string(&head, cursor)}
+	if !ok || !emit(&head, `,"pages":[`) {return false}
+	n := len(head.buf)
+	moved := copy(out.buf[start + n:], out.buf[start + ENVELOPE_ROOM:])
+	resize(&out.buf, start + n + moved)
+	return emit(out, "]}\n")
+}
+
 // False when the builder could not grow.
 @(private)
 emit :: proc(b: ^strings.Builder, text: string) -> bool {
@@ -311,7 +354,7 @@ trimmed :: proc(body: []u8) -> string {
 @(private)
 check_reply :: proc(page: Reply) -> Status {
 	if !page.valid || !page.object {return .Response_Invalid}
-	if page.leak {return .Redaction_Failure}
+	if page.leak || page.hidden {return .Redaction_Failure}
 	return .Ok
 }
 
@@ -321,54 +364,63 @@ read_one :: proc(s: ^Session, url: string, input: []u8, out: ^strings.Builder) -
 	if o.status != .Ok {return o}
 	defer transport.response_destroy(&sent.response)
 	body := sent.response.body
-	page, err := scan(body, secret.expose(s.lease.access))
-	defer delete(page.next)
+	page, err := scan(body, secret.expose(s.lease.access), paged = false)
 	if err != nil {return {status = .Memory}}
 	if st := check_reply(page); st != .Ok {return {status = st}}
 	if !emit(out, trimmed(body)) || !emit(out, "\n") {return {status = .Memory}}
 	return {status = .Ok}
 }
 
-// Writes {"nextPageToken":...,"pages":[...]}. A page or byte limit is not an
-// error: the cursor of the next page stays in the output.
+// How read_pages asks for one page: fetch, or a fixture of it.
 @(private)
-read_pages :: proc(s: ^Session, buffer: []u8, out: ^strings.Builder) -> Outcome {
+Page_Fetch :: #type proc(s: ^Session, call: Call) -> (Sent, Outcome)
+
+// Writes {"nextPageToken":...,"pages":[...]}. A page or byte limit is not an
+// error: the cursor of the next page stays in the output. url is the first
+// request, built into buffer, and each later one is built there once, after the
+// answer that names it. A failure leaves nothing of the answer in out.
+@(private)
+read_pages :: proc(s: ^Session, url: string, buffer: []u8, out: ^strings.Builder, get: Page_Fetch = fetch) -> Outcome {
+	url := url // lifetime: buffer
 	pager: transport.Pager
 	transport.pager_open(&pager, s.r.max_pages, MAX_PAGE_BYTES)
 	defer transport.pager_close(&pager)
-	pages: strings.Builder
-	defer strings.builder_destroy(&pages)
-	cursor: string // owned; the one to send, or after the loop the one that is left
-	defer delete(cursor)
+	cursor: string // owned; the one that is left after a limit
+	defer release_decoded(cursor)
+	if !transport.pager_seed(&pager, s.r.values[.Page_Token]) {return {status = .Memory}}
+	start, opened := envelope_open(out)
+	if !opened {return {status = .Memory}}
+	published := false
+	defer if !published {resize(&out.buf, start)}
 	first := true
 	loop: for {
-		url, fits := build_url(s.r, cursor, buffer)
-		if !fits {return {status = .Input_Too_Large}}
-		sent, o := fetch(s, {kind = .Read, url = url, host = COMMANDS[s.r.op].host})
+		sent, o := get(s, {kind = .Read, url = url, host = COMMANDS[s.r.op].host})
 		if o.status != .Ok {return o}
 		defer transport.response_destroy(&sent.response)
 		body := sent.response.body
 		page, err := scan(body, secret.expose(s.lease.access))
-		defer delete(page.next)
+		defer release_decoded(page.next)
 		if err != nil {return {status = .Memory}}
 		if st := check_reply(page); st != .Ok {return {status = st}}
 		if page.bad_next {return {status = .Response_Invalid}}
-		if !first && !emit(&pages, ",") {return {status = .Memory}}
+		if !first && !emit(out, ",") {return {status = .Memory}}
 		first = false
-		if !emit(&pages, trimmed(body)) {return {status = .Memory}}
+		if !emit(out, trimmed(body)) {return {status = .Memory}}
+		next: string // lifetime: buffer, which the request above no longer reads
+		if page.next != "" {
+			usable: bool
+			next, usable = usable_cursor(s.r, page.next, buffer)
+			if !usable {return {status = .Response_Invalid}}
+		}
 		switch transport.pager_advance(&pager, page.next, u64(len(body))) {
 		case .More:
-			delete(cursor)
-			cursor, page.next = page.next, {}
+			url = next
 		case .Done:
-			delete(cursor)
-			cursor = {}
 			break loop
 		case .Limit:
-			delete(cursor)
 			cursor, page.next = page.next, {}
 			when MUTANT == "cursor_lost" {
-				delete(cursor)
+				release_decoded(cursor)
 				cursor = {}
 			}
 			break loop
@@ -378,26 +430,27 @@ read_pages :: proc(s: ^Session, buffer: []u8, out: ^strings.Builder) -> Outcome 
 			return {status = .Memory}
 		}
 	}
-	if !emit(out, `{"nextPageToken":`) {return {status = .Memory}}
-	if cursor == "" {
-		if !emit(out, "null") {return {status = .Memory}}
-	} else {
-		before := strings.builder_len(out^)
-		google.write_json_string(out, cursor)
-		// The quoted form is at least two bytes longer than the text.
-		if strings.builder_len(out^) - before < len(cursor) + 2 {return {status = .Memory}}
-	}
-	if !emit(out, `,"pages":[`) || !emit(out, strings.to_string(pages)) || !emit(out, "]}\n") {
-		return {status = .Memory}
-	}
+	if !envelope_close(out, start, cursor) {return {status = .Memory}}
+	published = true
 	return {status = .Ok}
 }
 
-// A file: into --output, or onto standard output when it is text.
+// The longest {"bytes":N} line: a u64 has at most 20 digits.
 @(private)
-read_media :: proc(s: ^Session, url: string, out: ^strings.Builder) -> Outcome {
+RECEIPT_ROOM :: len(`{"bytes":`) + 20 + len("}\n")
+
+// A file: into --output, or onto standard output when it is text. The room for
+// the line of a saved file is made first: once the file has replaced the target,
+// nothing is left that could fail for lack of memory. get is fetch or a fixture.
+@(private)
+read_media :: proc(s: ^Session, url: string, out: ^strings.Builder, get: Page_Fetch = fetch) -> Outcome {
 	path := s.r.values[.Output]
-	sent, o := fetch(s, {kind = .Read, url = url, host = COMMANDS[s.r.op].host, path = path})
+	if path != "" {
+		if len(out.buf) > max(int) - RECEIPT_ROOM || reserve(&out.buf, len(out.buf) + RECEIPT_ROOM) != nil {
+			return {status = .Memory}
+		}
+	}
+	sent, o := get(s, {kind = .Read, url = url, host = COMMANDS[s.r.op].host, path = path})
 	if o.status != .Ok {return o}
 	defer transport.response_destroy(&sent.response)
 	if path != "" {
@@ -416,8 +469,7 @@ read_media :: proc(s: ^Session, url: string, out: ^strings.Builder) -> Outcome {
 	token := secret.expose(s.lease.access)
 	if token != "" && strings.contains(text, token) {return {status = .Redaction_Failure}}
 	// An export can be JSON, where the token may be written with escapes.
-	found, err := scan(sent.response.body, token)
-	defer delete(found.next)
+	found, err := scan(sent.response.body, token, paged = false)
 	if err != nil {return {status = .Memory}}
 	if found.leak {return {status = .Redaction_Failure}}
 	if !emit(out, text) {return {status = .Memory}}
@@ -430,8 +482,7 @@ load_input :: proc(path: string) -> ([]u8, Outcome) {
 	bad := Outcome{status = .Invalid_Argument, detail = "The --input-file must be a regular file of at most 8 MiB that holds a JSON object."}
 	data, st := read_input(path, INPUT_LIMIT)
 	if st != .Ok {return nil, st == .Invalid_Argument ? bad : Outcome{status = st}}
-	found, err := scan(data, "")
-	delete(found.next)
+	found, err := scan(data, "", paged = false)
 	if err != nil {
 		delete(data)
 		return nil, {status = .Memory}
@@ -444,21 +495,22 @@ load_input :: proc(path: string) -> ([]u8, Outcome) {
 }
 
 // The answer to an accepted change. Once here the change happened, so no
-// failure says that nothing did.
+// failure says that nothing did. An answer that holds one of hidden is not
+// printed.
 @(private)
-finish_change :: proc(s: ^Session, sent: ^Sent, out: ^strings.Builder) -> Outcome {
+finish_change :: proc(s: ^Session, sent: ^Sent, out: ^strings.Builder, hidden: []string = nil) -> Outcome {
 	body := sent.response.body
 	unusable := Outcome{status = .Outcome_Unknown, detail = UNUSABLE_TEXT}
 	if len(trimmed(body)) == 0 {
 		return emit(out, "{}\n") ? Outcome{status = .Ok} : unusable
 	}
-	reply, err := scan(body, secret.expose(s.lease.access))
-	defer delete(reply.next)
+	// No cursor: nothing of the answer is kept, so no copy of it outlives the scan.
+	reply, err := scan(body, secret.expose(s.lease.access), hidden = hidden, paged = false)
 	if err != nil {return unusable}
 	#partial switch check_reply(reply) {
 	case .Ok:
 	case .Redaction_Failure:
-		return {status = .Redaction_Failure, detail = LEAKED_TEXT}
+		return {status = .Redaction_Failure, detail = reply.leak ? LEAKED_TEXT : ADDRESS_TEXT}
 	case:
 		return unusable
 	}
@@ -548,7 +600,7 @@ execute :: proc(env: ^Env, r: ^Request, out: ^strings.Builder) -> Outcome {
 	if .Upload in c.traits {return run_upload(&s, url, body.buf[:], file, out)}
 	if c.change != .None {return run_change(&s, url, body.buf[:], out)}
 	if .Media in c.traits {return read_media(&s, url, out)}
-	if .Page_All in r.seen {return read_pages(&s, buffer, out)}
+	if .Page_All in r.seen {return read_pages(&s, url, buffer, out)}
 	return read_one(&s, url, input, out)
 }
 

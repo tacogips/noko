@@ -7,7 +7,6 @@ package runhost
 // stable request of one live step, its worker and its failure view.
 
 import "core:mem"
-import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import cr "../commandrun"
@@ -53,8 +52,7 @@ Container_Slot :: struct {
 
 @(private)
 Container_Session :: struct {
-	granted:  bool, // the matching --containers grant of this process
-	endpoint: string,
+	endpoint: string, // owned by s.a, in a root, a probe and a child alike
 	guard:    [1100]u8,
 	guard_n:  int,
 	config:   crun.Config_Dir,
@@ -124,6 +122,7 @@ engine_reason_word :: proc(reason: crun.Reason) -> string {
 	case .Image_Unsupported: return "image_unsupported"
 	case .Out_Of_Memory: return "out_of_memory"
 	case .Io: return "io"
+	case .Cancelled: return "cancelled"
 	}
 	return "io"
 }
@@ -148,7 +147,31 @@ container_refuse :: proc(s: ^Session, out: ^Report, node: int, reason: string) -
 
 @(private)
 container_endpoint :: proc(s: ^Session, out: ^Report) -> bool {
-	endpoint, reason := cli.step_endpoint(s.a)
+	// A reopen resolves it for the seal and the preflight asks again. A second
+	// value would leak the first.
+	if s.container.endpoint != "" {return true}
+	if frame := s.calls.frame; frame != nil {
+		// A child never reads the environment, so it cannot reach another
+		// engine. The clone is its own, because container_release frees it.
+		if frame.tree.endpoint == "" {
+			report_error(out, "internal")
+			return false
+		}
+		owned, err := strings.clone(frame.tree.endpoint, s.a)
+		if err != nil {
+			report_error(out, "out_of_memory")
+			return false
+		}
+		s.container.endpoint = owned
+		return true
+	}
+	endpoint: string
+	reason: cli.Step_Reason
+	if ask := s.platform.containers.endpoint; ask != nil {
+		endpoint, reason = ask(s.platform.ctx, s.a)
+	} else {
+		endpoint, reason = cli.step_endpoint(s.a)
+	}
 	if reason != .None {return container_refuse(s, out, -1, step_reason_word(reason))}
 	s.container.endpoint = endpoint
 	return true
@@ -173,34 +196,10 @@ container_secrets :: proc(s: ^Session, out: ^Report) -> bool {
 			}
 			if !entry.is_secret {continue}
 			if _, seen := container_secret(s, entry.secret); seen {continue}
-			value, found := os.lookup_env_alloc(entry.secret, s.a)
-			code := ""
-			if !found {
-				code = "secret_missing"
-			} else if len(value) < SECRET_MIN || len(value) > cr.MAX_SECRET {
-				code = "secret_invalid"
+			if fault := secret_take(&s.container.secrets, entry.secret, s.a); fault != .None {
+				report_secret_fault(out, handle, index, entry.secret, fault)
+				return false
 			}
-			name := ""
-			if code == "" {
-				owned, err := strings.clone(entry.secret, s.a)
-				if err == nil {
-					name = owned
-					if _, append_err := append(&s.container.secrets, Secret{name, value}); append_err == nil {continue}
-				}
-				code = "out_of_memory"
-			}
-			// The value was not handed to the session.
-			if len(value) > 0 {mem.zero_explicit(raw_data(value), len(value))}
-			delete(value, s.a)
-			delete(name, s.a)
-			report_error(out, code)
-			if code != "out_of_memory" {
-				node, _ := fpl.node(handle, index)
-				out.command.set = true
-				out.command.node_len = copy(out.command.node[:], node.id)
-				out.command.name_len = copy(out.command.name[:], entry.secret)
-			}
-			return false
 		}
 	}
 	return true
@@ -232,6 +231,15 @@ container_engine :: proc(s: ^Session, node: int) -> crun.Engine {
 		endpoint = s.container.endpoint,
 		config_dir = string(s.container.config.path[:s.container.config.n]),
 	}
+}
+
+// Pins the trusted form of one resolved runner for a plan node.
+@(private)
+container_pin_runner :: proc(s: ^Session, out: ^Report, node: int, runner: string) -> bool {
+	resolved, reason := crun.trusted_runner(runner, s.a)
+	if reason != .None {return container_refuse(s, out, node, engine_reason_word(reason))}
+	s.container.pins[node].runner = resolved
+	return true
 }
 
 // The checks of section 10. With images a start may follow, so everything is
@@ -277,12 +285,17 @@ container_preflight :: proc(s: ^Session, out: ^Report, images: bool) -> bool {
 			report_error(out, "internal")
 			return false
 		}
-		target, reason := cli.step_target({view.profile, view.runtime, view.image}, s.a)
+		target: cli.Step_Target
+		reason: cli.Step_Reason
+		want := cli.Step_Select{view.profile, view.runtime, view.image}
+		if ask := s.platform.containers.target; ask != nil {
+			target, reason = ask(s.platform.ctx, want, s.a)
+		} else {
+			target, reason = cli.step_target(want, s.a)
+		}
 		if reason != .None {return container_refuse(s, out, i, step_reason_word(reason))}
 		targets[i] = target
-		resolved, trusted := crun.trusted_runner(target.runner, s.a)
-		if !trusted {return container_refuse(s, out, i, engine_reason_word(.Runner_Untrusted))}
-		s.container.pins[i].runner = resolved
+		if !container_pin_runner(s, out, i, target.runner) {return false}
 	}
 	if images {
 		home := posix.getenv("HOME")
@@ -294,39 +307,35 @@ container_preflight :: proc(s: ^Session, out: ^Report, images: bool) -> bool {
 	}
 	if !images {return true}
 	guard := string(s.container.guard[:s.container.guard_n])
+	// lifetime: the image strings borrow targets, the engines s; both outlive
+	// the probes, which are joined before probe_images returns.
+	probes: [128]crun.Probe
+	nodes: [128]int
+	n := 0
 	for i in 0 ..< plan.n_nodes {
 		if !wanted[i] {continue}
-		seen := false
-		for j in 0 ..< i {
-			if wanted[j] && s.container.pins[j].runner == s.container.pins[i].runner {seen = true; break}
-		}
-		if seen {continue}
-		if r := crun.check_engine(guard, container_engine(s, i), s.a); r != .None {
-			return container_refuse(s, out, i, engine_reason_word(r))
-		}
+		probes[n] = {engine = container_engine(s, i), image = targets[i].image}
+		nodes[n] = i
+		n += 1
 	}
-	for i in 0 ..< plan.n_nodes {
-		if !wanted[i] {continue}
-		source := -1
-		for j in 0 ..< i {
-			if wanted[j] && s.container.pins[j].runner == s.container.pins[i].runner && targets[j].image == targets[i].image {
-				source = j
-				break
-			}
+	// A stop reaches the probes of a called workflow (the parent job's cancel),
+	// of a fresh root and its callee checks and of a live root resume or
+	// continue (its armed signals). The last one then settles the run durably.
+	// lifetime: ctx belongs to the caller of execute, which outlives the probes.
+	stop := crun.Stop{ctx = s.platform.ctx}
+	if s.calls.frame != nil || s.stops_probes {stop.stopped = s.platform.signalled}
+	if at, r := crun.probe_images(guard, probes[:n], stop, s.a, s.platform.containers.command, s.probes); r != .None {
+		if r == .Cancelled {
+			s.probe_stopped = true
+			if !s.recovers_stop {report_error(out, "cancelled")}
+			return false
 		}
-		identity: [crun.IMAGE_ID_BYTES]u8
-		id := ""
-		if source >= 0 {
-			id = s.container.pins[source].image_id
-		} else {
-			if r := crun.image_identity(guard, container_engine(s, i), targets[i].image, &identity, s.a); r != .None {
-				return container_refuse(s, out, i, engine_reason_word(r))
-			}
-			id = string(identity[:])
-		}
-		owned, err := strings.clone(id, s.a)
-		if err != nil {return container_refuse(s, out, i, "out_of_memory")}
-		s.container.pins[i].image_id = owned
+		return container_refuse(s, out, nodes[at], engine_reason_word(r))
+	}
+	for k in 0 ..< n {
+		owned, err := strings.clone(string(probes[k].id[:]), s.a)
+		if err != nil {return container_refuse(s, out, nodes[k], "out_of_memory")}
+		s.container.pins[nodes[k]].image_id = owned
 	}
 	return true
 }
@@ -359,21 +368,11 @@ container_sweep :: proc(s: ^Session, out: ^Report) -> bool {
 		if !ok {continue}
 		name: [crun.NAME_BYTES]u8
 		container_name(&name, s.binding_bytes[:], active.key)
-		if !crun.remove(guard, container_engine(s, node), string(name[:]), s.a) {
+		if !crun.remove(guard, container_engine(s, node), string(name[:]), s.a, s.platform.containers.command, s.platform.ctx) {
 			return container_refuse(s, out, node, engine_reason_word(.Engine_Unavailable))
 		}
 	}
 	return true
-}
-
-// The resume grant of a plan with container steps: the command rule, the flag
-// and the fingerprint that also seals the engine endpoint.
-@(private)
-container_grant_matches :: proc(s: ^Session, plan: ^fr.Plan, fp: [32]u8) -> bool {
-	req := s.req
-	return req.containers && req.commands == (plan.commands > 0) && len(req.allow_model) == 0 && !req.profile_mode &&
-		(!req.has_grant || fr.grant_valid(&req.grant)) && (plan.agents == 0 || req.has_grant) &&
-		container_fingerprint(s.container.endpoint, req.command_dir, req.commands, req.has_grant, req.grant) == fp
 }
 
 // Fills the stable request of one dispatched container step.

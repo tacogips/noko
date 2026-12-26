@@ -1,7 +1,7 @@
 package runstate
 
 import "core:crypto/sha2"
-import fr "../flowrun"
+import fc "../flowcore"
 
 Ref :: struct {
 	size: u32,
@@ -16,7 +16,7 @@ Cause :: enum u8 {
 Disposition :: enum u8 {Absent, Success, Failure, Unlaunched, Uncertain}
 
 Receipt :: struct {
-	ticket: fr.Ticket,
+	ticket: fc.Ticket,
 	attempt, revision: u64,
 	disposition: Disposition,
 	output: Ref,
@@ -31,7 +31,7 @@ Terminal :: struct {
 	used: u32,
 	highest_attempt: u64,
 	sink: Ref,
-	uncertain: [fr.MAX_CONCURRENCY]Key,
+	uncertain: [fc.MAX_CONCURRENCY]Key,
 	uncertain_count: u32,
 }
 
@@ -75,12 +75,12 @@ Record :: struct {
 	identity: Identity,
 	expected, revision, now_ms: u64,
 	event: Event,
-	issued: [fr.MAX_CONCURRENCY]Key,
+	issued: [fc.MAX_CONCURRENCY]Key,
 	issued_count: u32,
-	closed: [fr.MAX_CONCURRENCY]Receipt,
+	closed: [fc.MAX_CONCURRENCY]Receipt,
 	closed_count: u32,
 	has_route: bool,
-	route: fr.Route,
+	route: fc.Route,
 	terminal: Terminal,
 }
 
@@ -96,38 +96,38 @@ Decision :: struct {
 Workspace :: struct {
 	header: Header,
 	revision, last_ms, highest_attempt: u64,
-	scheduler: fr.Sched,
-	active: [fr.MAX_CONCURRENCY]Active,
+	scheduler: fc.Sched,
+	active: [fc.MAX_CONCURRENCY]Active,
 	active_n: int,
-	receipts: [fr.MAX_BUDGET]Receipt,
+	receipts: [fc.MAX_BUDGET]Receipt,
 	terminal: Terminal,
 	pause_uncertain: bool, // version two contract, fixed at creation, never inferred
 	source_step: u32,
 	wait: Wait,
 	prompt: Prompt_State,
 	input: Ref,
-	slots: [fr.MAX_ITEMS]Ref,
-	text: [fr.MAX_JOINED_BYTES]u8,
-	items: [fr.MAX_ITEMS][fr.MAX_TEXT_BYTES]u8,
+	slots: [fc.MAX_ITEMS]Ref,
+	text: [fc.MAX_JOINED_BYTES]u8,
+	items: [fc.MAX_ITEMS][fc.MAX_TEXT_BYTES]u8,
 	// A dynamic fan-out keeps its items in text and its results here (dynamic.odin).
 	dyn: Dynamic_Wave,
-	arena: [fr.MAX_JOINED_BYTES]u8,
+	arena: [fc.MAX_JOINED_BYTES]u8,
 }
 
 #assert(size_of(Workspace) <= 512*1024)
 #assert(size_of(Record) <= 2048)
 
-create :: proc(out: ^Workspace, plan: ^fr.Plan, header: Header) -> bool {
+create :: proc(out: ^Workspace, plan: ^fc.Plan, header: Header) -> bool {
 	if out == nil || !header_valid(header) {return false}
-	if plan == nil || header.commands != fr.plan_versioned(plan) {return false}
-	if header.dynamic_items != fr.plan_dynamic(plan) {return false}
-	scheduler, ok := fr.sched_init(plan, header.identity.run_id, header.limit)
+	if plan == nil || header.commands != fc.plan_versioned(plan) {return false}
+	if header.dynamic_items != fc.plan_dynamic(plan) {return false}
+	scheduler, ok := fc.sched_init(plan, header.identity.run_id, header.limit)
 	if !ok {return false}
 	out^ = {header = header, revision = 1, last_ms = header.start_ms, scheduler = scheduler}
 	return true
 }
 
-receipt :: proc(s: ^Workspace, ticket: fr.Ticket) -> (Receipt, bool) {
+receipt :: proc(s: ^Workspace, ticket: fc.Ticket) -> (Receipt, bool) {
 	if s == nil || s.revision == 0 || ticket.serial == 0 || ticket.serial > s.scheduler.used || ticket.serial > len(s.receipts) {return {}, false}
 	r := s.receipts[ticket.serial-1]
 	if r.ticket != ticket || r.disposition == .Absent {return {}, false}
@@ -145,22 +145,22 @@ result_ref :: proc(data: []u8) -> (result: Ref) {
 }
 
 // Borrow only until workspace reuse. Never use a view as dispatch authority.
-reservation_input :: proc(s: ^Workspace, plan: ^fr.Plan, key: Key) -> (kind: fr.Node_Kind, input: string, ok: bool) {
+reservation_input :: proc(s: ^Workspace, plan: ^fc.Plan, key: Key) -> (kind: fc.Node_Kind, input: string, ok: bool) {
 	if s == nil || s.revision == 0 || plan == nil || !plan.admitted || s.active_n < 0 || s.active_n > len(s.active) || s.input.size > len(s.text) {return {}, "", false}
 	_, live := worker_slot(s.header, &s.scheduler, s.active[:s.active_n], key, .Reserved)
 	if !live || wait_blocks_dispatch(s, plan, key) {return {}, "", false}
-	return fr.plan_node_kind(plan, key.ticket.step), input_for(s, plan, key.ticket), true
+	return fc.plan_node_kind(plan, key.ticket.step), input_for(s, plan, key.ticket), true
 }
 
 @(private)
-input_for :: proc(s: ^Workspace, plan: ^fr.Plan, t: fr.Ticket) -> string {
+input_for :: proc(s: ^Workspace, plan: ^fc.Plan, t: fc.Ticket) -> string {
 	if t.wave != 0 {
 		if answer, ok := answer_for(s, t); ok {return "true" if answer else "false"}
 		if s.dyn.on {
 			span := s.dyn.items[t.item]
 			return string(s.text[span.off:][:span.len])
 		}
-		return fr.plan_item(plan, s.source_step, t.item)
+		return fc.plan_item(plan, s.source_step, t.item)
 	}
 	return string(s.text[:s.input.size])
 }
@@ -168,12 +168,12 @@ input_for :: proc(s: ^Workspace, plan: ^fr.Plan, t: fr.Ticket) -> string {
 @(private)
 join_items :: proc(s: ^Workspace, n: u32) -> bool {
 	hex := "0123456789abcdef"
-	if n == 0 || n > fr.MAX_ITEMS {return false}
+	if n == 0 || n > fc.MAX_ITEMS {return false}
 	s.text[0] = '['
 	pos := 1
 	for i in 0..<n {
 		size := s.slots[i].size
-		if size == 0 || size > fr.MAX_TEXT_BYTES {return false}
+		if size == 0 || size > fc.MAX_TEXT_BYTES {return false}
 		// Reserve the worst case for this item, both quotes, optional
 		// separator and the final bracket before writing a single byte.
 		need := 6*int(size) + 3 + int(i > 0)

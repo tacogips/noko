@@ -43,11 +43,11 @@ check_layer_duplicates :: proc(s: ^State, root: Node) -> Problem {
 			if id in seen {
 				switch section {
 				case "steps":
-					return {.Duplicate_Id, join(s.a, "step ", id), "id", ""}
+					return {.Duplicate_Id, location(s.a, "step ", id), "id", ""}
 				case "memories":
 					return {.Duplicate_Id, "workflow", "memories", ""}
 				case:
-					return {.Duplicate_Id, join(s.a, "node ", id), "id", ""}
+					return {.Duplicate_Id, location(s.a, "node ", id), "id", ""}
 				}
 			}
 			seen[id] = true
@@ -240,7 +240,9 @@ resolve_parent :: proc(s: ^State, id: string, stack: ^Stack) -> (parent: Workflo
 		return {}, inheritance_problem("too deep")
 	}
 	parent, problem = resolve(s, at, stack)
-	if problem.code != .None && problem.code != .Inheritance {
+	// The call's search allowance is not the parent's fault: it keeps its name.
+	spent := s.scan_refused && problem.code == .Too_Large
+	if problem.code != .None && problem.code != .Inheritance && !spent {
 		return {}, inheritance_problem("parent unusable")
 	}
 	return

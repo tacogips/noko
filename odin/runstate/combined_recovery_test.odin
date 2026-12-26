@@ -2,7 +2,7 @@
 package runstate
 
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 
 // One Dispatch prefix driven under every recovery mode through the public
 // prepare, apply and rebuild operations.
@@ -20,7 +20,7 @@ Cr_Mode :: enum {Legacy, Paused, Monitored, Prompt}
 Cr :: struct {
 	t: ^testing.T,
 	mode: Cr_Mode,
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	h: Header,
 	cur, scr: ^Workspace,
 	journal: Journal,
@@ -32,7 +32,7 @@ Cr :: struct {
 cr_close :: proc(c: ^Cr) {
 	free(c.cur)
 	free(c.scr)
-	fr.plan_release(&c.plan)
+	fc.plan_release(&c.plan)
 	free(c)
 }
 
@@ -55,7 +55,7 @@ cr_step :: proc(c: ^Cr, now: u64, event: Event) -> (Record, bool) {
 // the agent. Every mode commits exactly these five records.
 @(private = "file")
 cr_open :: proc(t: ^testing.T, mode: Cr_Mode) -> (c: ^Cr, ok: bool) {
-	plan, code := fr.plan_compile(transmute([]u8)string(CR_AGENT), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(CR_AGENT), context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return nil, false}
 	c = new(Cr)
 	c^ = {t = t, mode = mode, plan = plan, cur = new(Workspace), scr = new(Workspace)}

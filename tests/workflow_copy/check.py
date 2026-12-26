@@ -16,6 +16,10 @@ import stat
 import subprocess
 import sys
 
+# Every verdict here is an assert. Refused before any setup.
+if not __debug__:
+    sys.exit('tests/workflow_copy/check.py: assertions are disabled, run without -O')
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'odin' / 'catalog'))
 from fixture_fds import fixture_fds, fd_env  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1]))
@@ -54,7 +58,7 @@ class Fixture:
     def process(self, *args, env=None, **kw):
         kw.setdefault('capture_output', True)
         return subprocess.run([self.binary, *args], cwd=self.work, env=self.env if env is None else env,
-                              pass_fds=self.fds, timeout=60, **kw)
+                              pass_fds=self.fds, timeout=PROCESS_LIMIT, **kw)
 
     def catalog(self, *args):
         result = self.process('workflow', 'catalog', *args)
@@ -103,6 +107,150 @@ def tree(path):
         kind = stat.S_IFMT(p.lstat().st_mode)
         out.append((str(p.relative_to(path)), kind, p.read_bytes() if stat.S_ISREG(p.lstat().st_mode) else None))
     return out
+
+
+# The bound on one child process. The product's own stall deadline is shorter.
+PROCESS_LIMIT = 1800
+
+
+def reap(children, error):
+    """Stops the live children, then drains and waits for each one. A step that fails
+    is noted on `error` and never replaces it."""
+
+    def attempt(step, action):
+        try:
+            action()
+        except BaseException as failure:
+            error.add_note(f'cleanup {step}: {failure!r}')
+            return False
+        return True
+
+    def stop(child):
+        if child.poll() is None:
+            child.kill()
+
+    # Every writer is stopped before any of them is waited for.
+    for child in children:
+        attempt('kill', lambda: stop(child))
+    for child in children:
+        if attempt('drain', lambda: child.communicate(timeout=PROCESS_LIMIT)):
+            continue
+        for pipe in (child.stdout, child.stderr):
+            if pipe is not None:
+                attempt('close', pipe.close)
+        attempt('wait', lambda: child.wait(timeout=PROCESS_LIMIT))
+
+
+def race(spawn, attempts=4, active=2):
+    """Runs `attempts` children, at most `active` at once, and returns their exit
+    codes. Every started child has ended when this returns or raises."""
+    running, codes, started = [], [], 0
+    try:
+        while started < attempts or running:
+            while started < attempts and len(running) < active:
+                running.append(spawn())
+                started += 1
+            child = running[0]
+            child.communicate(timeout=PROCESS_LIMIT)
+            codes.append(child.returncode)
+            running.pop(0)
+    except BaseException as error:
+        reap(running, error)
+        raise
+    return codes
+
+
+class FakeChild:
+    """A child of `check_race`. `fail` lists the communicate calls that raise."""
+
+    def __init__(self, fail=(), ended=False):
+        self.fail, self.ended = list(fail), ended
+        self.returncode, self.stdout, self.stderr = None, FakePipe(), FakePipe()
+        self.calls, self.kills, self.waits = 0, 0, 0
+        self.limits = []  # every timeout supplied, also by a call that raises
+
+    def poll(self):
+        return 0 if self.ended else None
+
+    def kill(self):
+        self.kills += 1
+        self.ended = True
+
+    def communicate(self, timeout):
+        self.limits.append(timeout)
+        self.calls += 1
+        if self.calls in self.fail:
+            raise subprocess.TimeoutExpired('fake', timeout)
+        self.ended, self.returncode = True, 0
+
+    def wait(self, timeout):
+        self.limits.append(timeout)
+        self.waits += 1
+        self.ended, self.returncode = True, -9
+
+
+class FakePipe:
+    closes = 0
+
+    def close(self):
+        self.closes += 1
+
+
+def check_race():
+    """Before any binary runs: the bound, and that no failure leaves a writer."""
+    started = []
+
+    def spawner(children, failure=None):
+        queue = list(children)
+
+        def spawn():
+            if not queue:
+                raise failure
+            child = queue.pop(0)
+            started.append(child)
+            assert sum(not c.ended for c in started) <= 2, 'more than two active'
+            return child
+        return spawn
+
+    def settled():
+        """Every started child has a result, and no wait was bounded below 1800 s."""
+        assert all(c.ended and c.returncode is not None for c in started), 'a child has no result'
+        # The floor is written out: it must not follow PROCESS_LIMIT.
+        limits = [limit for c in started for limit in c.limits]
+        assert limits and all(limit is not None and limit >= 1800 for limit in limits), limits
+
+    def failed(children, failure=None):
+        started.clear()
+        try:
+            race(spawner(children, failure))
+        except (OSError, subprocess.TimeoutExpired) as error:
+            settled()
+            return error
+        raise AssertionError('the failure was lost')
+
+    started.clear()
+    assert race(spawner([FakeChild() for _ in range(4)])) == [0, 0, 0, 0]
+    assert len(started) == 4 and all(c.calls == 1 and c.kills == 0 for c in started)
+    settled()
+    # The second start fails: the first child is stopped and drained.
+    one, refused = FakeChild(), OSError('spawn')
+    assert failed([one], refused) is refused
+    assert (one.kills, one.calls, one.waits) == (1, 1, 0)
+    # The first child times out; the other one is still live.
+    one, two = FakeChild(fail=[1]), FakeChild()
+    assert isinstance(failed([one, two]), subprocess.TimeoutExpired)
+    assert [(c.kills, c.ended) for c in (one, two)] == [(1, True), (1, True)]
+    # Its drain fails too: pipes are closed and it is waited for on its own.
+    one, two = FakeChild(fail=[1, 2]), FakeChild()
+    error = failed([one, two])
+    assert (one.waits, one.stdout.closes, one.stderr.closes) == (1, 1, 1) and two.calls == 1
+    assert any(note.startswith('cleanup drain') for note in error.__notes__), error.__notes__
+    # The first wait, its drain and the fallback wait were each bounded.
+    assert len(one.limits) == 3, one.limits
+    # A child that already ended is drained and not killed.
+    one, two = FakeChild(fail=[1]), FakeChild(ended=True)
+    failed([one, two])
+    assert two.kills == 0 and two.calls == 1
 
 
 def usage(f):
@@ -230,15 +378,30 @@ def lifecycle(f):
     assert result.returncode == 1 and b'reporting failed' in result.stderr, result
     assert (work / 'silent' / 'workflow.json').read_bytes() == one
 
+    # A full stdout with a reader that never reads ends in a bounded failure
+    # (30 s) and the published tree stays.
+    read_end, write_end = os.pipe()
+    try:
+        os.set_blocking(write_end, False)
+        for size in (4096, 1):
+            try:
+                while True:
+                    os.write(write_end, b'x' * size)
+            except BlockingIOError:
+                pass
+        result = f.copy('checkout', 'one', '--destination', 'stalled', capture_output=False,
+                        stdout=write_end, stderr=subprocess.PIPE)
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+    assert result.returncode == 1 and b'reporting failed' in result.stderr, result
+    assert (work / 'stalled' / 'workflow.json').read_bytes() == one
+
     # Competing creators leave one complete tree.
-    racers = [subprocess.Popen([f.binary, 'workflow', 'checkout', 'one', '--destination', 'raced'], cwd=work,
-                               env=f.env, pass_fds=f.fds, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-              for _ in range(4)]
-    codes = []
-    for racer in racers:
-        racer.communicate(timeout=60)
-        codes.append(racer.returncode)
-    assert codes.count(0) == 1 and set(codes) <= {0, 1}, codes
+    codes = race(lambda: subprocess.Popen(
+        [f.binary, 'workflow', 'checkout', 'one', '--destination', 'raced'], cwd=work,
+        env=f.env, pass_fds=f.fds, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+    assert codes.count(0) == 1 and sorted(codes) == [0, 1, 1, 1], codes
     assert (work / 'raced' / 'workflow.json').read_bytes() == one and f.remnants() == []
 
     f.change('delete', 'one', '--expected', s3)
@@ -310,6 +473,7 @@ def main():
         only.append(args[1])
         args = args[2:]
     assert args, 'no executables'
+    check_race()
     # Removed at exit by the helper.
     scratch = private_scratch(os.environ['TMPDIR'])
     for index, binary in enumerate(args):

@@ -7,6 +7,10 @@ here.
 
 ## Progress
 
+The current inventory is the two pinned lists in `tests/noko_artifact/check.py`:
+`ROLLOUT_MISE_SITES` (80 wrapped mise lines, one entry per task and line) and
+`ROLLOUT_SCRIPTS` (69 check scripts). The counts below record the first rollout.
+
 Supported sites are the 64 eligible inline `mise.toml` recipes (the original 63
 plus `verify:plugin-exec-acquire`), `build:noko`, the manager pilot and the 60
 other check scripts in the rollout list below (`ROLLOUT_MISE_SITES = 64`,
@@ -132,7 +136,8 @@ the supplied tree. Never select builds by line number at runtime.
 
 ## Ownership and equivalence
 
-Use one standard-library module, `scripts/noko_artifact.py`. Opt in with
+Use one standard-library entry point, `scripts/noko_artifact.py`, with child
+supervision and the deadline in `scripts/noko_child.py`. Opt in with
 
 ```sh
 mise exec -- python -IB scripts/noko_artifact.py run -- mise run --jobs 1 --continue-on-error test
@@ -183,12 +188,32 @@ No PATH tricks, global tool changes, persistent lookup or command rewriting.
   existing timed runner for compiler children so killing an adapter cannot
   strand Odin. Keep one deadline and log per original operation, including
   validation, check and copy. Preserve launch errors and signal mapping.
+  A watchdog that fails to set up, leaves early, exits nonzero or cannot be
+  stood down fails that operation before publication or delivery. It is reaped,
+  and it is killed first when it could otherwise signal a reaped compiler.
+  An earlier failure keeps precedence.
 * Absent opt-in or unsupported recipe means the original build unchanged.
   This includes wrappers, target, CPU, allocator, defines, attributes,
   collections, different output kinds and unknown or duplicate flags.
   Never strip options to manufacture a hit. Explicitly modified trees build
   locally. Unexpected drift during a session invalidates reuse and fails
   visibly. Never retry a failed build, vet, validation or copy as a hit.
+* One deadline of 3600 seconds covers an acquisition: the publication lock wait,
+  every identity probe and the compiler. It is checked on each lock attempt and
+  on admission, before each child starts, after each full identity sample,
+  before a fallback, before staging and around the publication marker. Passing
+  it rejects the operation, collects the owned children and watchdog and
+  releases the lock. It never falls back to a second build.
+* Each metadata probe and compiler child owns a process group with a
+  parent-death watchdog, so a helper started by a probe ends with it. A probe
+  keeps the caller's own signal handling.
+* Once an output exists, any later failure retires it (only while it still names
+  the file this call produced), invalidates the session and is final. A copy
+  takes its identity before the first write, and verifies and sets its mode
+  through the same descriptor. A file whose identity is unknown is left alone.
+* An input tree that cannot be listed completely, contains itself or is a
+  dangling placed link has no identity and is rejected. Only an absent tree is
+  empty.
 * Fingerprint live bytes before and after production and around each delivery.
   Use sorted, length-framed names and SHA-256 contents including additions
   and deletions. Cover the full Odin and vendor source trees, generated

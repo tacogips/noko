@@ -250,3 +250,117 @@ every_allocation_failure_is_reported_without_a_leak :: proc(t: ^testing.T) {
 		if reason != .Out_Of_Memory {break}
 	}
 }
+
+// Every item reads its bounds again. A long spelling of zero costs that much
+// each time, and the work budget and the stop poll both see it.
+@(test)
+repeated_bound_scans_are_work :: proc(t: ^testing.T) {
+	ITEMS :: 100
+	PADDING :: 6400
+	list :: proc(item: string) -> string {
+		items := make([]string, ITEMS, context.temp_allocator)
+		for &slot in items {slot = item}
+		return strings.join(items, ",", context.temp_allocator)
+	}
+	config :: proc(item, keyword, bound: string) -> string {
+		return strings_join({`{"payload":{"xs":[`, list(item), `]},"jsonSchema":{"properties":{"xs":{"items":{"`, keyword, `":`, bound, `}}}}}`})
+	}
+	run :: proc(text: string, limits: Limits, stop: Stop = {}) -> Reason {
+		out: [1024]u8
+		_, reason := evaluate_with({op = .Compose, config = text, input = "null", stop = stop}, out[:], context.allocator, limits)
+		return reason
+	}
+	defer free_all(context.temp_allocator)
+	long := strings_join({"0.", strings.repeat("0", PADDING, context.temp_allocator)})
+	// Parsing reads the long bound once, about PADDING/64 = 101 ticks. The items
+	// read it ITEMS times, more than 10000 ticks.
+	tight := default_limits()
+	tight.work = 5000
+	for keyword in ([?]string{"minimum", "maximum"}) {
+		short, padded := config("0", keyword, "0"), config("0", keyword, long)
+		testing.expectf(t, run(short, tight) == .None, "%s: the short bound", keyword)
+		testing.expectf(t, run(padded, tight) == .Limit, "%s: the padded bound is not paid for", keyword)
+		testing.expectf(t, run(padded, default_limits()) == .None, "%s: the decision changed", keyword)
+
+		// Stop one poll after all the polls of the short evaluation.
+		count := Poll{after = max(int)}
+		testing.expect_value(t, run(short, default_limits(), {&count, poll_stop}), Reason.None)
+		same := Poll{after = count.calls}
+		testing.expect_value(t, run(short, default_limits(), {&same, poll_stop}), Reason.None)
+		late := Poll{after = count.calls}
+		testing.expect_value(t, run(padded, default_limits(), {&late, poll_stop}), Reason.Cancelled)
+
+		// The decisions themselves: signed zero is inside, one step past is not.
+		testing.expect_value(t, run(config("-0", keyword, long), default_limits()), Reason.None)
+		outside := "-1" if keyword == "minimum" else "1"
+		testing.expect_value(t, run(config(outside, keyword, long), default_limits()), Reason.Schema)
+	}
+}
+
+// One spelling of 196608 bytes is about 3072 ticks. The stop holds at the first
+// poll and ends the scan at the second, so the polls fall inside the one scan.
+@(test)
+a_single_long_number_is_polled_as_it_is_read :: proc(t: ^testing.T) {
+	ZEROS :: 196_608
+	defer free_all(context.temp_allocator)
+	parsed: Work
+	work_begin(&parsed, context.allocator, {}, default_limits())
+	defer work_end(&parsed)
+	zero, zr := parse_json(&parsed, "0")
+	testing.expect_value(t, zr, Reason.None)
+	long := strings_join({"0.", strings.repeat("0", ZEROS, context.temp_allocator)})
+	for keyword in ([?]string{"minimum", "maximum"}) {
+		schema, sr := parse_json(&parsed, strings_join({`{"`, keyword, `":`, long, `}`}))
+		testing.expect_value(t, sr, Reason.None)
+		if zr != .None || sr != .None {return}
+		poll := Poll{after = 1}
+		w: Work
+		work_begin(&w, context.allocator, {&poll, poll_stop}, default_limits())
+		ok, r := validate_schema(&w, schema, zero)
+		testing.expectf(t, !ok && r == .Cancelled, "%s: %v", keyword, r)
+		testing.expect_value(t, poll.calls, 2)
+		testing.expectf(t, w.ticks < ZEROS/64, "%s: charged %d ticks before the stop", keyword, w.ticks)
+		work_end(&w)
+	}
+}
+
+// Two normalized integers of 196608 digits: a comparison reads twice that, about
+// 6144 ticks. Nothing is parsed or normalized under the measured Work.
+@(test)
+a_long_comparison_is_charged_and_polled :: proc(t: ^testing.T) {
+	DIGITS :: 196_608
+	defer free_all(context.temp_allocator)
+	ones := strings.repeat("1", DIGITS-1, context.temp_allocator)
+	a, a_ok := decimal_of(strings_join({ones, "1"}))
+	b, b_ok := decimal_of(strings_join({ones, "2"}))
+	testing.expect(t, a_ok && b_ok)
+	testing.expect_value(t, a.count, DIGITS)
+
+	compare :: proc(x, y: Decimal, limits: Limits, stop: Stop = {}) -> (order: int, r: Reason, ticks: int) {
+		w: Work
+		work_begin(&w, context.allocator, stop, limits)
+		defer work_end(&w)
+		order, r = decimal_compare(&w, x, y)
+		ticks = w.ticks
+		return
+	}
+	order, r, ticks := compare(a, a, default_limits())
+	testing.expect(t, order == 0 && r == .None)
+	testing.expect(t, ticks >= DIGITS/32)
+	order, r, _ = compare(a, b, default_limits())
+	testing.expect(t, order == -1 && r == .None)
+	order, r, _ = compare(b, a, default_limits())
+	testing.expect(t, order == 1 && r == .None)
+
+	poll := Poll{after = 1}
+	_, r, ticks = compare(a, a, default_limits(), {&poll, poll_stop})
+	testing.expect_value(t, r, Reason.Cancelled)
+	testing.expect_value(t, poll.calls, 2)
+	testing.expect(t, ticks < DIGITS/32)
+
+	tight := default_limits()
+	tight.work = 100
+	_, r, ticks = compare(a, a, tight)
+	testing.expect_value(t, r, Reason.Limit)
+	testing.expect(t, ticks <= 100)
+}

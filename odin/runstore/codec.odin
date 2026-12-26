@@ -172,19 +172,48 @@ verify_frame_version :: proc (frame: []u8, previous: Digest, version: u16) -> (d
 	return verify_frame_wire(frame, previous, frame_magic(.V1), u64(version))
 }
 
+// Digest input that a read block already holds in one piece: the previous
+// frame's stored digest, then this frame's digested bytes.
 @(private)
-verify_frame_wire :: proc (frame: []u8, previous: Digest, magic: string, version: u64) -> (digest: Digest, ok: bool) {
+CHAINED_BYTES :: size_of(Digest)+1056
+
+// One frame's envelope and chain digest. `chained`, when given, is the
+// CHAINED_BYTES that end where the frame's digest begins, so that both parts
+// reach the hash in one update. Its first 32 bytes must equal `previous`, which
+// the caller computed and verified itself.
+@(private)
+verify_frame_wire :: proc (frame: []u8, previous: Digest, magic: string, version: u64, chained: []u8 = nil) -> (digest: Digest, ok: bool) {
+	when ODIN_TEST {frame_checks += 1}
 	if len(frame) != FRAME_BYTES || string(frame[:8]) != magic ||
 	   get_le(frame[8:10]) != version || get_le(frame[10:12]) != 1042 ||
 	   get_le(frame[12:14]) != 0 {return {}, false}
+	prior := previous
+	if chained != nil && (len(chained) != CHAINED_BYTES || string(chained[:size_of(Digest)]) != string(prior[:])) {return {}, false}
+	when ODIN_TEST {
+		frame_hash_intervals += 1
+		start := cost_start()
+	}
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
-	prior := previous
-	sha2.update(&ctx, prior[:])
-	sha2.update(&ctx, frame[:1056])
+	if chained != nil {
+		hash_frame_input(&ctx, chained)
+	} else {
+		hash_frame_input(&ctx, prior[:])
+		hash_frame_input(&ctx, frame[:1056])
+	}
 	sha2.final(&ctx, digest[:])
+	when ODIN_TEST {cost_add(&frame_hash_ns, start)}
 	for b, i in digest {if b != frame[1056+i] {return {}, false}}
 	return digest, true
+}
+
+@(private)
+hash_frame_input :: proc (ctx: ^sha2.Context_256, data: []u8) {
+	when ODIN_TEST {
+		frame_inputs += 1
+		frame_input_bytes += len(data)
+	}
+	sha2.update(ctx, data)
 }
 
 // This constructs only the envelope. Callers must first establish that the
@@ -208,12 +237,17 @@ encode_frame_wire :: proc (body: []u8, previous: Digest, magic: string, version:
 	put_le(frame[8:10], version)
 	put_le(frame[10:12], 1042)
 	copy(frame[14:1056], body)
+	when ODIN_TEST {
+		frame_encodes += 1
+		start := cost_start()
+	}
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
 	prior := previous
 	sha2.update(&ctx, prior[:])
 	sha2.update(&ctx, frame[:1056])
 	sha2.final(&ctx, digest[:])
+	when ODIN_TEST {cost_add(&frame_encode_ns, start)}
 	copy(frame[1056:], digest[:])
 	return frame, digest, true
 }

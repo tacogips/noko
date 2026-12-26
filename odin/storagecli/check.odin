@@ -80,6 +80,13 @@ mutates :: proc(v: storage.Verb) -> bool {
 	return v == .Put || v == .Delete
 }
 
+// A success counts only from a worker that was told to start: the whole start frame
+// went out, as in the one start rule of odin/storage. written is what of it was
+// accepted, clean and silent are the exit and stderr, matched is reply_ok.
+success_ok :: proc(written, start_len: int, clean, silent, matched: bool) -> bool {
+	return start_len > 0 && written == start_len && clean && silent && matched
+}
+
 // A loss the worker did not report. When the start frame may have reached a mutating
 // worker, the outcome is unknown and the loss becomes the cause.
 Failure :: struct {

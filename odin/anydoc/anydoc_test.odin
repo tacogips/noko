@@ -2,6 +2,7 @@
 package anydoc
 
 import "core:fmt"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
@@ -243,6 +244,32 @@ pdf_page_text :: proc(t: ^testing.T) {
 }
 
 @(test)
+pdf_page_capacity_after_trim :: proc(t: ^testing.T) {
+ buf: [3]u8
+ s := Sink{buf = buf[:], active = true}
+ a := [?]u16{'a', ' ', ' ', ' '}
+ b := [?]u16{'b'}
+ testing.expect_value(t, pdf_append_page(&s, a[:], true), Failure.None)
+ testing.expect_value(t, s.len, 1)
+ testing.expect_value(t, s.high, 3)
+ testing.expect_value(t, pdf_append_page(&s, b[:], false), Failure.None)
+ testing.expect_value(t, string(buf[:s.len]), "a\nb")
+ testing.expect_value(t, s.high, 3)
+ testing.expect(t, !s.omitted)
+ one: [1]u8
+ x := Sink{buf = one[:], active = true}
+ testing.expect_value(t, pdf_append_page(&x, a[:1], true), Failure.None)
+ testing.expect_value(t, pdf_append_page(&x, nil, false), Failure.None)
+ testing.expect(t, x.omitted)
+ y := Sink{buf = buf[:], active = true}
+ euro := [?]u16{'a', 0x20ac}
+ testing.expect_value(t, pdf_append_page(&y, euro[:], true), Failure.None)
+ testing.expect_value(t, pdf_append_page(&y, b[:], false), Failure.None)
+ testing.expect_value(t, string(buf[:y.len]), "a")
+ testing.expect(t, y.omitted)
+}
+
+@(test)
 detect_vectors :: proc(t: ^testing.T) {
 	Case :: struct {
 		name: string,
@@ -358,63 +385,220 @@ admit_batches :: proc(t: ^testing.T) {
 	testing.expect_value(t, admit(&r, true), Reject.Duplicate_Name)
 }
 
+@(private = "file")
+Vector_Kind :: enum {
+	Charge,
+	Read,
+	Epub_Open,
+	Epub_Import,
+}
+
+// The input columns of one row of VECTORS; no two rows share them.
+@(private = "file")
+Vector_Input :: struct {
+	kind: Vector_Kind,
+	n:    [9]u64, // the unsigned inputs in column order
+	size: i64, // of a read row
+}
+
+@(private = "file")
+Vector :: struct {
+	input:    Vector_Input,
+	f:        []string, // every column, in the temporary allocator
+	accepted: bool, // of a charge row
+	want:     u64, // the used units after a charge, or a price
+}
+
+// A decimal without a leading zero, or an `0o` octal number, at most `limit`.
+@(private = "file")
+vector_number :: proc(s: string, limit: u64 = max(u64)) -> (u64, bool) {
+	digits := s
+	top := u8('9')
+	if strings.has_prefix(s, "0o") {
+		digits, top = s[2:], '7'
+	} else if len(s) > 1 && s[0] == '0' {
+		return 0, false
+	}
+	if digits == "" {return 0, false}
+	for i in 0 ..< len(digits) {
+		if digits[i] < '0' || digits[i] > top {return 0, false}
+	}
+	value, ok := strconv.parse_u64_maybe_prefixed(s)
+	if !ok || value > limit {return 0, false}
+	return value, true
+}
+
+// The size of a read row: a decimal that may be negative.
+@(private = "file")
+vector_size :: proc(s: string) -> (i64, bool) {
+	digits := strings.trim_prefix(s, "-")
+	if _, ok := vector_number(digits); !ok || strings.has_prefix(digits, "0o") {return 0, false}
+	return strconv.parse_i64_maybe_prefixed(s)
+}
+
+// One row with its field count, Booleans, digits and widths checked before any
+// column is indexed or narrowed.
+@(private = "file")
+parse_vector :: proc(row: string) -> (Vector, bool) {
+	f := strings.fields(row, context.temp_allocator)
+	if len(f) == 0 {return {}, false}
+	v := Vector{f = f}
+	inputs := 0 // the number of numeric input columns
+	answer := 0 // the column of the numeric answer, 0 for none
+	switch f[0] {
+	case "charge":
+		if len(f) != 6 || (f[4] != "true" && f[4] != "false") {return {}, false}
+		v.input.kind, inputs, answer = .Charge, 3, 5
+		v.accepted = f[4] == "true"
+	case "read":
+		if len(f) != 12 {return {}, false}
+		v.input.kind, inputs = .Read, 9
+		size, ok := vector_size(f[7])
+		if !ok {return {}, false}
+		v.input.size = size
+	case "epub_open":
+		if len(f) != 3 {return {}, false}
+		v.input.kind, inputs, answer = .Epub_Open, 1, 2
+	case "epub_import":
+		if len(f) != 4 {return {}, false}
+		v.input.kind, inputs, answer = .Epub_Import, 2, 3
+	case:
+		return {}, false
+	}
+	read := v.input.kind == .Read
+	for i in 0 ..< inputs {
+		// A read row has its size in column 7; its mode and user ids are 32 bits wide.
+		column := read && i >= 6 ? i + 2 : i + 1
+		limit := read && i < 3 ? u64(max(u32)) : max(u64)
+		number, ok := vector_number(f[column], limit)
+		if !ok {return {}, false}
+		v.input.n[i] = number
+	}
+	if answer > 0 {
+		number, ok := vector_number(f[answer])
+		if !ok {return {}, false}
+		v.want = number
+	}
+	return v, true
+}
+
+// Whether `text` holds 12 charge, 23 read, 8 epub_open and 6 epub_import rows,
+// all of which parse and no two of which have the same inputs.
+@(private = "file")
+vector_inventory :: proc(text: string) -> bool {
+	seen: [12 + 23 + 8 + 6]Vector_Input
+	count := 0
+	rows: [Vector_Kind]int
+	rest := text
+	for line in strings.split_lines_iterator(&rest) {
+		row := strings.trim_space(line)
+		if row == "" || row[0] == '#' {continue}
+		v, ok := parse_vector(row)
+		if !ok || count == len(seen) || slice.contains(seen[:count], v.input) {return false}
+		seen[count] = v.input
+		count += 1
+		rows[v.input.kind] += 1
+	}
+	return rows == [Vector_Kind]int{.Charge = 12, .Read = 23, .Epub_Open = 8, .Epub_Import = 6}
+}
+
 @(test)
 boundary_vectors :: proc(t: ^testing.T) {
-	seen := 0
+	testing.expect(t, vector_inventory(VECTORS), "not the expected rows")
 	rest := VECTORS
 	for line in strings.split_lines_iterator(&rest) {
 		text := strings.trim_space(line)
 		if len(text) == 0 || text[0] == '#' {continue}
-		f := strings.fields(text, context.temp_allocator)
-		switch f[0] {
-		case "charge":
-			cap, _ := strconv.parse_u64_maybe_prefixed(f[1])
-			used, _ := strconv.parse_u64_maybe_prefixed(f[2])
-			n, _ := strconv.parse_u64_maybe_prefixed(f[3])
-			want_ok := f[4] == "true"
-			want_used, _ := strconv.parse_u64_maybe_prefixed(f[5])
-			got := charge(&used, cap, n)
-			testing.expectf(t, got == want_ok && used == want_used, "vector %q", text)
-		case "read":
-			mode, _ := strconv.parse_u64_maybe_prefixed(f[1])
-			uid, _ := strconv.parse_u64_maybe_prefixed(f[2])
-			euid, _ := strconv.parse_u64_maybe_prefixed(f[3])
-			links, _ := strconv.parse_u64_maybe_prefixed(f[4])
-			dev, _ := strconv.parse_u64_maybe_prefixed(f[5])
-			dir_dev, _ := strconv.parse_u64_maybe_prefixed(f[6])
-			size, _ := strconv.parse_i64_maybe_prefixed(f[7])
-			item_cap, _ := strconv.parse_u64_maybe_prefixed(f[8])
-			batch_cap, _ := strconv.parse_u64_maybe_prefixed(f[9])
-			batch_used, _ := strconv.parse_u64_maybe_prefixed(f[10])
+		v, parsed := parse_vector(text)
+		if !parsed {
+			testing.expectf(t, false, "vector %q does not parse", text)
+			continue
+		}
+		f, n := v.f, v.input.n
+		switch v.input.kind {
+		case .Charge:
+			used := n[1]
+			got := charge(&used, n[0], n[2])
+			testing.expectf(t, got == v.accepted && used == v.want, "vector %q", text)
+		case .Read:
 			facts := File_Facts {
-				mode       = u32(mode),
-				uid        = u32(uid),
-				euid       = u32(euid),
-				links      = links,
-				device     = dev,
-				dir_device = dir_dev,
-				size       = size,
+				mode       = u32(n[0]),
+				uid        = u32(n[1]),
+				euid       = u32(n[2]),
+				links      = n[3],
+				device     = n[4],
+				dir_device = n[5],
+				size       = v.input.size,
 			}
 			l := DEFAULT_LIMITS
-			l.input_bytes = item_cap
-			l.batch_input_bytes = batch_cap
-			got := admit_read(facts, l, Budget{input = batch_used})
+			l.input_bytes = n[6]
+			l.batch_input_bytes = n[7]
+			got := admit_read(facts, l, Budget{input = n[8]})
 			testing.expectf(t, fmt.tprint(got) == f[11], "vector %q got %v", text, got)
-		case "epub_open":
-			size, _ := strconv.parse_u64_maybe_prefixed(f[1])
-			want, _ := strconv.parse_u64_maybe_prefixed(f[2])
-			testing.expectf(t, epub_open_price(size) == want, "vector %q got %d", text, epub_open_price(size))
-		case "epub_import":
-			size, _ := strconv.parse_u64_maybe_prefixed(f[1])
-			occ, _ := strconv.parse_u64_maybe_prefixed(f[2])
-			want, _ := strconv.parse_u64_maybe_prefixed(f[3])
-			testing.expectf(t, epub_import_price(size, occ) == want, "vector %q got %d", text, epub_import_price(size, occ))
-		case:
-			testing.expectf(t, false, "unknown vector %q", text)
+		case .Epub_Open:
+			testing.expectf(t, epub_open_price(n[0]) == v.want, "vector %q got %d", text, epub_open_price(n[0]))
+		case .Epub_Import:
+			testing.expectf(t, epub_import_price(n[0], n[1]) == v.want, "vector %q got %d", text, epub_import_price(n[0], n[1]))
 		}
-		seen += 1
 	}
-	testing.expect(t, seen >= 30)
+}
+
+@(test)
+vector_readers_are_strict :: proc(t: ^testing.T) {
+	refused := [?]string {
+		"charge 10 0 11 typo 0",
+		"charge 10 0 11 false",
+		"charge 10 0 11 false 0 0",
+		"charge 1_0 0 11 false 0",
+		"charge +10 0 11 false 0",
+		"charge 010 0 11 false 0",
+		"charge 0x10 0 11 false 0",
+		"charge 10 0 18446744073709551616 false 0",
+		"read 0o100600 501 501 1 7 7 100 1000 5000 0 Ok extra",
+		"read 0o100600 501 501 1 7 7 100 1000 5000 0",
+		"read 0o40000100600 501 501 1 7 7 100 1000 5000 0 Ok",
+		"read 0o100600 4294967296 501 1 7 7 100 1000 5000 0 Ok",
+		"read 0o100608 501 501 1 7 7 100 1000 5000 0 Ok",
+		"read 0o100600 501 501 1 7 7 9223372036854775808 1000 5000 0 Ok",
+		"read 0o100600 501 501 1 7 7 --1 1000 5000 0 Ok",
+		"epub_open 1 36 1",
+		"epub_import 0 1",
+		"other 1 2",
+	}
+	for row in refused {
+		_, ok := parse_vector(row)
+		testing.expectf(t, !ok, "accepted %q", row)
+	}
+	accepted := [?]string {
+		"charge 18446744073709551615 1 18446744073709551615 false 1",
+		"read 0o37777777777 4294967295 501 1 7 7 -1 1000 5000 0 Bad_Size",
+	}
+	for row in accepted {
+		_, ok := parse_vector(row)
+		testing.expectf(t, ok, "refused %q", row)
+	}
+
+	lines := strings.split_lines(VECTORS, context.temp_allocator)
+	slice.reverse(lines)
+	reordered := strings.join(lines, "\n", context.temp_allocator)
+	testing.expect(t, vector_inventory(reordered), "reordered rows refused")
+	unpriced := strings.builder_make(context.temp_allocator)
+	for line in lines {
+		if strings.has_prefix(line, "epub_") {continue}
+		strings.write_string(&unpriced, line)
+		strings.write_byte(&unpriced, '\n')
+	}
+	testing.expect(t, !vector_inventory(strings.to_string(unpriced)), "rows without EPUB prices accepted")
+	repeated, changed := strings.replace(
+		VECTORS,
+		"epub_open 1572864 56623104",
+		"epub_open 1500000 54000000",
+		1,
+		context.temp_allocator,
+	)
+	testing.expect(t, changed && !vector_inventory(repeated), "a repeated row accepted for another")
+	longer := strings.concatenate({VECTORS, "\nepub_open 2 72\n"}, context.temp_allocator)
+	testing.expect(t, !vector_inventory(longer), "an extra row accepted")
 }
 
 @(test)

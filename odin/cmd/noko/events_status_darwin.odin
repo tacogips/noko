@@ -36,7 +36,9 @@ ees_authorize :: proc(host, principal: rawptr, kind: gql.Op_Kind, field: string,
 	return .Allow if known else .Deny
 }
 
-@(private = "file")
+// Every allocation is checked before it is used. A refusal yields an empty value
+// and .Failed, never a partial reply.
+@(private)
 ees_resolve :: proc(
 	host, principal: rawptr,
 	kind: gql.Op_Kind,
@@ -53,9 +55,15 @@ ees_resolve :: proc(
 	}
 	config := server.run.config
 	if field == "eventSources" {
-		items := make([]gql.Value, len(config.sources), arena)
+		items, items_error := make([]gql.Value, len(config.sources), arena)
+		if items_error != nil {
+			return {}, .Failed
+		}
 		for source, i in config.sources {
-			fields := make([]gql.Field_Value, 2, arena)
+			fields, fields_error := make([]gql.Field_Value, 2, arena)
+			if fields_error != nil {
+				return {}, .Failed
+			}
 			fields[0] = {"id", gql.v_str(source.id)}
 			fields[1] = {"kind", gql.v_str(source.kind)}
 			items[i] = gql.v_obj(fields)
@@ -65,7 +73,10 @@ ees_resolve :: proc(
 	if field == "eventSchedules" {
 		return ees_schedule_values(server, arena)
 	}
-	fields := make([]gql.Field_Value, 7, arena)
+	fields, fields_error := make([]gql.Field_Value, 7, arena)
+	if fields_error != nil {
+		return {}, .Failed
+	}
 	fields[0] = {"readOnly", gql.v_bool(server.run.opts.read_only)}
 	remaining := gql.v_int(i64(server.tracker.remaining)) if server.tracker.enabled else gql.v_null()
 	fields[1] = {"limitRemaining", remaining}
@@ -95,7 +106,16 @@ ees_schedule_values :: proc(server: ^Ees_Server, arena: mem.Allocator) -> (gql.V
 			return {}, .Failed
 		}
 		cron := row.source >= 0
-		id := config.sources[row.source].id if cron else ees_join({row.routine.record.id, "-cron"}, arena)
+		id: string
+		if cron {
+			id = config.sources[row.source].id
+		} else {
+			joined, join_error := strings.concatenate({row.routine.record.id, "-cron"}, arena)
+			if join_error != nil {
+				return {}, .Failed
+			}
+			id = joined
+		}
 		next := gql.v_null()
 		if row.state.has_next {
 			buf: [20]u8

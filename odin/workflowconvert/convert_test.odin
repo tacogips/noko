@@ -3,6 +3,8 @@ package workflowconvert
 
 // Expected documents are written here by hand, never taken from the converter.
 
+import "base:runtime"
+import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
@@ -19,21 +21,26 @@ File :: struct {
 Table :: struct {
 	files: []File,
 	reads: int,
+	kept:  int, // bytes copied into the converter's memory
 }
 
 @(private)
-table_read :: proc(data: rawptr, source: int, path: string, a: mem.Allocator) -> ([]u8, Read_Status) {
+table_read :: proc(data: rawptr, source: int, path: string, limit: int, a: mem.Allocator) -> ([]u8, Read_Status) {
 	table := (^Table)(data)
 	table.reads += 1
 	for file in table.files {
 		if file.source != source || file.path != path {
 			continue
 		}
+		if len(file.text) > limit {
+			return nil, .Too_Large
+		}
 		bytes, err := make([]u8, len(file.text), a)
 		if err != nil {
 			return nil, .Out_Of_Memory
 		}
 		copy(bytes, file.text)
+		table.kept += len(file.text)
 		return bytes, .Ok
 	}
 	return nil, .Unreadable
@@ -421,4 +428,169 @@ allocation_failure_publishes_nothing :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, converted, "conversion never succeeded")
 	testing.expect(t, refused > 0)
+}
+
+@(test)
+reads_are_bounded_before_bytes_are_kept :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	table := Table{files = {{0, "ten", "0123456789"}, {0, "eleven", "0123456789a"}, {0, "one", "1"}}}
+	watched := Watched{backing = a}
+	start := State{files = {data = &table, read = table_read}, a = a, watched = &watched, read_bytes = MAX_READ_BYTES - 10}
+
+	exact := start
+	bytes, code := read_file(&exact, 0, "ten")
+	testing.expect_value(t, code, Code.None)
+	testing.expect_value(t, len(bytes), 10)
+	testing.expect_value(t, exact.read_bytes, MAX_READ_BYTES)
+	testing.expect_value(t, table.kept, 10)
+	// No byte is left: the host is not asked again, not even for an empty or a
+	// missing file.
+	table.files = {{0, "empty", ""}, {0, "one", "1"}}
+	for name in ([]string{"empty", "missing", "one", "empty", "missing", "one"}) {
+		data, refused := read_file(&exact, 0, name)
+		testing.expect_value(t, refused, Code.Too_Large)
+		testing.expect_value(t, len(data), 0)
+	}
+	testing.expect_value(t, table.reads, 1)
+	testing.expect_value(t, exact.read_files, 1)
+	testing.expect_value(t, table.kept, 10)
+	testing.expect_value(t, exact.read_bytes, MAX_READ_BYTES)
+	table.files = {{0, "ten", "0123456789"}, {0, "eleven", "0123456789a"}, {0, "one", "1"}}
+
+	table.reads, table.kept = 0, 0
+	over := start
+	_, code = read_file(&over, 0, "eleven")
+	testing.expect_value(t, code, Code.Too_Large)
+	testing.expect_value(t, table.kept, 0)
+	testing.expect_value(t, over.read_bytes, MAX_READ_BYTES - 10)
+	// Exhausted: not even a file that would fit is asked for again.
+	for _ in 0 ..< 100 {
+		_, code = read_file(&over, 0, "one")
+		testing.expect_value(t, code, Code.Too_Large)
+	}
+	testing.expect_value(t, table.reads, 1)
+	testing.expect_value(t, table.kept, 0)
+
+	// A file over the limit of one file does not end the reading of others.
+	large := strings.repeat("x", MAX_FILE_BYTES + 1, context.temp_allocator)
+	table.files = {{0, "large", large}, {0, "one", "1"}}
+	fresh := State{files = {data = &table, read = table_read}, a = a, watched = &watched}
+	_, code = read_file(&fresh, 0, "large")
+	testing.expect_value(t, code, Code.Too_Large)
+	_, code = read_file(&fresh, 0, "one")
+	testing.expect_value(t, code, Code.None)
+}
+
+// count node entries naming one payload file, and one step on the first.
+@(private = "file")
+file_nodes :: proc(count: int) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `{"id":"base","nodes":[`)
+	for i in 0 ..< count {
+		if i > 0 {
+			strings.write_byte(&b, ',')
+		}
+		fmt.sbprintf(&b, `{{"id":"n%d","nodeFile":"p.json"}`, i)
+	}
+	strings.write_string(&b, `],"steps":[{"id":"s","nodeId":"n0"}]}`)
+	return strings.to_string(b)
+}
+
+@(test)
+oversized_node_lists_read_no_payload :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	payload :: `{"prompt":"P"}`
+	for c in ([]struct {
+		count, reads: int,
+	}{{512, 513}, {513, 1}}) {
+		table := Table{files = {{0, "", file_nodes(c.count)}, {0, "p.json", payload}}}
+		results, ok := convert({bundle("/w")}, {data = &table, read = table_read}, a, context.allocator)
+		if !testing.expect(t, ok) || !testing.expect_value(t, len(results), 1) {
+			continue
+		}
+		testing.expect_value(t, table.reads, c.reads)
+		testing.expect_value(t, len(results[0].bytes) > 0, c.count == 512)
+		testing.expect_value(t, has(results[0].refusals, .Too_Large, "workflow", "nodes"), c.count == 513)
+	}
+	// A patch still knows the nodes of an oversized parent.
+	table := Table{files = {
+		{0, "", `{"workflowId":"child","extends":{"workflowId":"base","nodePatch":{"n512":{"effort":"low"}}}}`},
+		{1, "", file_nodes(513)},
+		{1, "p.json", payload},
+	}}
+	results, ok := convert({bundle("/c"), bundle("/p", true)}, {data = &table, read = table_read}, a, context.allocator)
+	if testing.expect(t, ok) && testing.expect_value(t, len(results), 1) {
+		testing.expect_value(t, table.reads, 2)
+		testing.expect(t, has(results[0].refusals, .Too_Large, "workflow", "nodes"))
+		testing.expect(t, !has_code(results[0].refusals, .Inheritance))
+	}
+}
+
+// Counts the bytes alive, refuses past limit and overwrites what is freed.
+@(private)
+Live :: struct {
+	sizes:             map[rawptr]int,
+	live, peak, limit: int,
+	requests:          int, // allocations and resizes asked for
+}
+
+@(private)
+live_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> ([]u8, mem.Allocator_Error) {
+	l := (^Live)(data)
+	heap := runtime.heap_allocator()
+	held := l.sizes[old_memory] if old_memory != nil else 0
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		l.requests += 1
+		if size - held > l.limit - l.live {
+			return nil, .Out_Of_Memory
+		}
+		bytes, err := heap.procedure(heap.data, mode, size, alignment, old_memory, old_size, location)
+		if err == nil {
+			delete_key(&l.sizes, old_memory)
+			if raw_data(bytes) != nil {
+				l.sizes[raw_data(bytes)] = size
+			}
+			l.live += size - held
+			l.peak = max(l.peak, l.live)
+		}
+		return bytes, err
+	case .Free:
+		if old_memory != nil {
+			mem.set(old_memory, 0xaa, held)
+			delete_key(&l.sizes, old_memory)
+			l.live -= held
+		}
+		return heap.procedure(heap.data, mode, size, alignment, old_memory, old_size, location)
+	}
+	return nil, .Mode_Not_Implemented
+}
+
+@(test)
+missing_scratch_is_refused_before_any_work :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	table := Table{files = {{0, "", `{"id":"w","nodes":[{"id":"n","kind":"agent","prompt":"Go."}]}`}}}
+	results, ok := convert({bundle("/w")}, {data = &table, read = table_read}, a, {})
+	testing.expect(t, !ok)
+	testing.expect_value(t, len(results), 0)
+	testing.expect_value(t, table.reads, 0)
+
+	results, ok = convert({bundle("/w")}, {data = &table, read = table_read}, a, context.allocator)
+	testing.expect(t, ok)
+	if testing.expect_value(t, len(results), 1) {
+		testing.expect(t, len(results[0].bytes) > 0)
+	}
 }

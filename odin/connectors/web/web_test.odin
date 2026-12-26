@@ -1,6 +1,7 @@
 #+test
 package connector_web
 
+import "base:runtime"
 import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
@@ -139,7 +140,105 @@ charset_decode :: proc(t: ^testing.T) {
 		text, _, _, st := decode_body(transmute([]u8)row.body, content_type, context.temp_allocator)
 		testing.expectf(t, st == .Ok && text == row.want, "%q %s: %v %q", row.body, row.label, st, text)
 	}
+	decode_releases_what_it_allocates(t)
 	free_all(context.temp_allocator)
+}
+
+// Records every allocation, so that a release with another size or of an unknown
+// pointer is counted. Refuses every request after the first `limit`.
+@(private = "file")
+Sized :: struct {
+	inner: runtime.Allocator,
+	ptrs:  [16]rawptr,
+	sizes: [16]int,
+	live:  int,
+	wrong: int,
+	seen:  int,
+	limit: int,
+}
+
+@(private = "file")
+sized_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	s := (^Sized)(data) // lifetime: the test's, which outlives every use of the allocator
+	at := -1
+	for i in 0 ..< s.live {
+		if old_memory != nil && s.ptrs[i] == old_memory {at = i}
+	}
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		s.seen += 1
+		if s.seen > s.limit {return nil, .Out_Of_Memory}
+	}
+	got, err := s.inner.procedure(s.inner.data, mode, size, alignment, old_memory, old_size, loc)
+	if err != nil {return got, err}
+	#partial switch mode {
+	case .Free:
+		if old_memory == nil {break}
+		if at < 0 {
+			s.wrong += 1
+			break
+		}
+		if s.sizes[at] != old_size {s.wrong += 1}
+		s.live -= 1
+		s.ptrs[at], s.sizes[at] = s.ptrs[s.live], s.sizes[s.live]
+	case .Alloc, .Alloc_Non_Zeroed:
+		if len(got) == 0 {break}
+		if s.live == len(s.ptrs) {
+			s.wrong += 1
+			break
+		}
+		s.ptrs[s.live], s.sizes[s.live] = raw_data(got), size
+		s.live += 1
+	case .Resize, .Resize_Non_Zeroed:
+		if at < 0 || s.sizes[at] != old_size {
+			s.wrong += 1
+			break
+		}
+		s.ptrs[at], s.sizes[at] = raw_data(got), size
+	}
+	return got, err
+}
+
+// Scratch comes from context.allocator and the text from the given allocator; each
+// sees every byte it gave released, with the size it gave.
+@(private = "file")
+decode_releases_what_it_allocates :: proc(t: ^testing.T) {
+	euros := strings.repeat("\x80", 100, context.temp_allocator)
+	Row :: struct {
+		body, content_type, want: string,
+	}
+	for row in ([]Row {
+		{"a", "text/plain; charset=windows-1252", "a"},
+		{"\x93\xfa", "text/plain; charset=shift_jis", "\u65e5"},
+		{"", "text/plain", ""},
+		{"\x01\x02", "text/plain; charset=shift_jis", ""}, // every character is filtered
+		{"abc", "text/plain", "abc"},
+		{euros, "text/plain; charset=windows-1252", strings.repeat("\u20ac", 100, context.temp_allocator)},
+	}) {
+		body := strings.clone(row.body, context.temp_allocator)
+		// Refusing the first, the second and no allocation of each side.
+		for scratch_limit in ([]int{0, 1, max(int)}) {
+			for result_limit in ([]int{0, max(int)}) {
+				scratch := Sized{inner = context.allocator, limit = scratch_limit}
+				result := Sized{inner = context.allocator, limit = result_limit}
+				into := runtime.Allocator{sized_proc, &result}
+				text: string
+				st: Status
+				{
+					context.allocator = runtime.Allocator{sized_proc, &scratch}
+					text, _, _, st = decode_body(transmute([]u8)body, row.content_type, into)
+				}
+				testing.expectf(t, scratch.live == 0 && scratch.wrong == 0, "%q %d/%d: %d scratch live, %d wrong", row.content_type, scratch_limit, result_limit, scratch.live, scratch.wrong)
+				refused := scratch.seen > scratch_limit || result.seen > result_limit
+				testing.expectf(t, st == (refused ? Status.Memory : .Ok), "%q %d/%d: %v", row.content_type, scratch_limit, result_limit, st)
+				testing.expect_value(t, text, "" if refused else row.want)
+				testing.expect_value(t, result.live, 1 if len(text) > 0 else 0)
+				delete(text, into)
+				testing.expectf(t, result.live == 0 && result.wrong == 0, "%q: %d result live, %d wrong", row.content_type, result.live, result.wrong)
+				testing.expect_value(t, body, row.body)
+			}
+		}
+	}
 }
 
 @(test)

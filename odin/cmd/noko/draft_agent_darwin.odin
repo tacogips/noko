@@ -24,16 +24,31 @@ import "core:thread"
 @(private = "file")
 DRAFTS :: "drafts"
 
-@(private = "file")
+@(private)
+DRAFT_UNAVAILABLE :: "the draft folder ~/.noko/nokoapp/drafts is unavailable"
+@(private)
+DRAFT_RETAINED :: "a draft folder under ~/.noko/nokoapp/drafts could not be removed"
+
+// The zero value never means that folders were made.
+@(private)
+Draft_Folders :: enum u8 {
+	Unavailable, // nothing was made, or what was made is gone again
+	Ok,
+	Retained, // a folder of ours is left behind
+}
+
+@(private)
 Draft_Slot :: struct {
 	turn:      delegateagent.Turn, // the strings are owned copies
 	folder:    string, // owned; the turn's private folder
 	worker:    ^thread.Thread, // nil when the slot is free
 	allocator: mem.Allocator,
+	remove:    proc(path: string) -> bool, // flowrun.remove_child, a test refuses it
+	retained:  bool, // the folder is left; written by the worker before finished
 	finished:  bool, // atomic, stored last by the worker
 }
 
-@(private = "file")
+@(private)
 Draft_Agent :: struct {
 	slots:                              [we.DRAFTS]Draft_Slot,
 	base, executable, home, model:      string, // owned
@@ -42,6 +57,7 @@ Draft_Agent :: struct {
 	level:                              agentaccess.Level,
 	deadline_ms:                        u64,
 	allocator:                          mem.Allocator,
+	create, remove:                     proc(path: string) -> bool,
 }
 
 @(private = "file")
@@ -51,28 +67,53 @@ draft_say :: proc(parts: ..string) {
 	_ = pdfcli.write_all(.Err, "\n")
 }
 
-// HOME/.noko/nokoapp/drafts, created private. The path is owned.
+// A turn's id is a random token, so the line names no private path.
 @(private = "file")
-draft_base :: proc(home: string, a: mem.Allocator) -> (path: string, ok: bool) {
+draft_cleanup_say :: proc(id: string) {
+	draft_say("draft folder ", id, " under ~/.noko/nokoapp/drafts could not be removed")
+}
+
+// Releases one descriptor of draft_base. False is a failed close; the descriptor
+// is gone either way and is never closed again.
+@(private)
+draft_release :: proc(data: rawptr, fd: posix.FD) -> bool {
+	return posix.close(fd) == .OK
+}
+
+// DRAFTS below root, made when missing and checked to be private. The caller
+// releases fd whenever it is not negative, also when ok is false.
+@(private = "file")
+draft_dir :: proc(root: posix.FD) -> (fd: posix.FD, ok: bool) {
+	if posix.mkdirat(root, DRAFTS, {.IRUSR, .IWUSR, .IXUSR}) != .OK && posix.errno() != .EEXIST {return -1, false}
+	fd = posix.openat(root, DRAFTS, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if fd < 0 {return -1, false}
+	st: posix.stat_t
+	ok = posix.fstat(fd, &st) == .OK &&
+	     approot.component_private({mode = u32(transmute(posix._mode_t)st.st_mode), uid = u32(st.st_uid), euid = u32(posix.geteuid())})
+	return fd, ok
+}
+
+// HOME/.noko/nokoapp/drafts, created private. The path is owned and published
+// only when both folders were also released. release and its data are used
+// before the return only.
+@(private)
+draft_base :: proc(home: string, a: mem.Allocator, release := draft_release, data: rawptr = nil) -> (path: string, ok: bool) {
 	root, status := approot.open(home, .App, true)
 	if status != .Ready {return "", false}
-	defer posix.close(posix.FD(root))
-	if posix.mkdirat(posix.FD(root), DRAFTS, {.IRUSR, .IWUSR, .IXUSR}) != .OK && posix.errno() != .EEXIST {return "", false}
-	fd := posix.openat(posix.FD(root), DRAFTS, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	if fd < 0 {return "", false}
-	defer posix.close(fd)
-	st: posix.stat_t
-	if posix.fstat(fd, &st) != .OK ||
-	   !approot.component_private({mode = u32(transmute(posix._mode_t)st.st_mode), uid = u32(st.st_uid), euid = u32(posix.geteuid())}) {
-		return "", false
-	}
+	fd, private := draft_dir(posix.FD(root))
+	released := true
+	if fd >= 0 {released = release(data, fd)}
+	// Also after a failed release of the child.
+	if !release(data, posix.FD(root)) {released = false}
+	if !private || !released {return "", false}
 	buf: [approot.MAX_PATH]u8
 	app := approot.locate(home, .App, buf[:]) or_return
 	out, err := strings.concatenate({app, "/", DRAFTS}, a)
-	return out, err == nil
+	if err != nil {return "", false}
+	return out, true
 }
 
-@(private = "file")
+@(private)
 draft_slot_free :: proc(s: ^Draft_Slot) {
 	delegateagent.release(&s.turn.result, s.allocator)
 	for text in ([]string{s.turn.id, s.turn.text, s.turn.executable, s.turn.home, s.turn.model, s.turn.working_dir, s.turn.scratch, s.folder}) {
@@ -82,9 +123,10 @@ draft_slot_free :: proc(s: ^Draft_Slot) {
 }
 
 // FOLDER, FOLDER/work and, for Codex, FOLDER/work/home. Fills the paths of the
-// slot. On false nothing is left on disk.
-@(private = "file")
-draft_folders :: proc(d: ^Draft_Agent, s: ^Draft_Slot, id: string) -> bool {
+// slot. A FOLDER that this call did not create is never removed.
+@(private)
+draft_folders :: proc(d: ^Draft_Agent, s: ^Draft_Slot, id: string) -> Draft_Folders {
+	s.remove = d.remove
 	e1, e2, e3, e4: mem.Allocator_Error
 	s.folder, e1 = strings.concatenate({d.base, "/", id}, s.allocator)
 	s.turn.working_dir, e2 = strings.concatenate({s.folder, "/work"}, s.allocator)
@@ -94,19 +136,40 @@ draft_folders :: proc(d: ^Draft_Agent, s: ^Draft_Slot, id: string) -> bool {
 	} else {
 		s.turn.home, e4 = strings.clone(d.home, s.allocator)
 	}
-	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || !flowrun.create_child(s.folder) {return false}
-	if !flowrun.create_child(s.turn.working_dir) || (d.agent == .Codex && !flowrun.create_child(s.turn.home)) {
-		_ = flowrun.remove_child(s.folder)
-		return false
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || !d.create(s.folder) {return .Unavailable}
+	if !d.create(s.turn.working_dir) || (d.agent == .Codex && !d.create(s.turn.home)) {
+		return .Unavailable if d.remove(s.folder) else .Retained
 	}
-	return true
+	return .Ok
+}
+
+// A failed process cleanup may leave a process, so its folder is not touched.
+@(private)
+draft_settle :: proc(s: ^Draft_Slot) {
+	s.retained = s.turn.result.facts.cleanup_failed || !s.remove(s.folder)
+}
+
+// The reply of one finished turn. A turn that left its folder never answers.
+@(private)
+draft_outcome :: proc(r: ^delegateagent.Result, retained: bool, allocator: mem.Allocator) -> (outcome: webhost.Draft_Outcome, answer: string, reason: string) {
+	if retained {return .Failed, "", "cleanup_failed"}
+	if r.facts.succeeded && r.facts.full_evidence {
+		text, err := strings.clone(r.answer, allocator)
+		if err != nil {return .Failed, "", "out_of_memory"}
+		return .Answered, text, ""
+	}
+	reason = delegate.reason_of(r.facts, r.reason)
+	// noko send stores a deadline after the prompt as "outcome_unknown". A draft
+	// is never retried on its own, so the reply names the deadline.
+	if r.reason == "timed_out" {reason = r.reason}
+	if reason == "" {reason = "agent_failed"}
+	return .Failed, "", reason
 }
 
 @(private = "file")
 draft_work :: proc(s: ^Draft_Slot) {
 	delegateagent.run(&s.turn, s.allocator)
-	// A failed cleanup may leave a process, so its folder stays.
-	if !s.turn.result.facts.cleanup_failed {_ = flowrun.remove_child(s.folder)}
+	draft_settle(s)
 	intrinsics.atomic_store(&s.finished, true)
 }
 
@@ -124,14 +187,17 @@ draft_agent_start :: proc(user: rawptr, launch: ^webhost.Draft_Launch) -> we.Sta
 	s.turn.text, e2 = strings.clone(launch.prompt, s.allocator)
 	s.turn.executable, e3 = strings.clone(d.executable, s.allocator)
 	s.turn.model, e4 = strings.clone(model, s.allocator)
-	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || !draft_folders(d, s, launch.id) {
+	made := Draft_Folders.Unavailable
+	if e1 == nil && e2 == nil && e3 == nil && e4 == nil {made = draft_folders(d, s, launch.id)}
+	if made != .Ok {
+		if made == .Retained {draft_cleanup_say(launch.id)}
 		draft_slot_free(s)
 		return .Unavailable
 	}
 	// lifetime: slots is inside the heap object d; draft_join joins the worker before the slot or d is freed.
 	s.worker = thread.create_and_start_with_poly_data(s, draft_work)
 	if s.worker == nil {
-		_ = flowrun.remove_child(s.folder)
+		if !s.remove(s.folder) {draft_cleanup_say(launch.id)}
 		draft_slot_free(s)
 		return .Unavailable
 	}
@@ -143,6 +209,7 @@ draft_join :: proc(s: ^Draft_Slot) {
 	thread.join(s.worker)
 	thread.destroy(s.worker)
 	s.worker = nil
+	if s.retained {draft_cleanup_say(s.turn.id)}
 }
 
 @(private = "file")
@@ -152,18 +219,7 @@ draft_agent_poll :: proc(user: rawptr, slot: int, allocator := context.allocator
 	if !intrinsics.atomic_load(&s.finished) {return .Running, "", ""}
 	draft_join(s)
 	defer draft_slot_free(s)
-	r := &s.turn.result
-	if r.facts.succeeded && r.facts.full_evidence && !r.facts.cleanup_failed {
-		text, err := strings.clone(r.answer, allocator)
-		if err != nil {return .Failed, "", "out_of_memory"}
-		return .Answered, text, ""
-	}
-	reason = delegate.reason_of(r.facts, r.reason)
-	// noko send stores a deadline after the prompt as "outcome_unknown". A draft
-	// is never retried on its own, so the reply names the deadline.
-	if r.reason == "timed_out" && !r.facts.cleanup_failed {reason = r.reason}
-	if reason == "" {reason = "agent_failed"}
-	return .Failed, "", reason
+	return draft_outcome(&s.turn.result, s.retained, allocator)
 }
 
 @(private = "file")
@@ -220,6 +276,7 @@ draft_agent_open :: proc(config: webcli.Draft_Config, allocator: mem.Allocator) 
 	if err != nil {return {}, 1}
 	drafter = {user = d, start = draft_agent_start, poll = draft_agent_poll, cancel = draft_agent_cancel, stop = draft_agent_stop}
 	d.allocator, d.agent, d.route, d.level, d.deadline_ms = allocator, agent, route, access.level, config.deadline_ms
+	d.create, d.remove = flowrun.create_child, flowrun.remove_child
 	if config.model != "" {
 		model, model_err := strings.clone(config.model, allocator)
 		if model_err != nil {
@@ -251,32 +308,40 @@ draft_agent_open :: proc(config: webcli.Draft_Config, allocator: mem.Allocator) 
 	based: bool
 	d.base, based = draft_base(process_home(), allocator)
 	if !based {
-		draft_say("the draft folder ~/.noko/nokoapp/drafts is unavailable")
+		draft_say(DRAFT_UNAVAILABLE)
 		draft_agent_close(&drafter)
 		return {}, 1
 	}
-	// Try the launch rules once on folders like those of a turn.
-	probe := Draft_Slot{allocator = allocator}
-	defer draft_slot_free(&probe)
 	token, minted := webhost.draft_token()
-	if !minted || !draft_folders(d, &probe, string(token[:])) {
-		draft_say("the draft folder ~/.noko/nokoapp/drafts is unavailable")
-		draft_agent_close(&drafter)
-		return {}, 1
-	}
-	checked := delegateagent.check(agent, access.level, d.executable, probe.turn.working_dir, probe.turn.home)
-	_ = flowrun.remove_child(probe.folder)
-	message := ""
-	switch checked {
-	case .Ok: return drafter, 0
-	case .Access_Unsupported: message = "this agent does not support this access level"
-	case .Executable: message = "--editor-agent-executable is not a usable executable for this agent"
-	case .Working_Dir: message = "the draft folder ~/.noko/nokoapp/drafts is unavailable"
-	case .Home: message = "the agent home is not a usable directory"
-	}
+	message, code := DRAFT_UNAVAILABLE, 1
+	if minted {message, code = draft_probe(d, string(token[:]))}
+	if code == 0 {return drafter, 0}
 	draft_say(message)
 	draft_agent_close(&drafter)
-	return {}, 2 if checked != .Working_Dir else 1
+	return {}, code
+}
+
+// Tries the launch rules once on folders like those of a turn, then removes
+// them. A nonzero exit comes with its message.
+@(private)
+draft_probe :: proc(d: ^Draft_Agent, id: string) -> (message: string, exit: int) {
+	probe := Draft_Slot{allocator = d.allocator}
+	defer draft_slot_free(&probe)
+	switch draft_folders(d, &probe, id) {
+	case .Unavailable: return DRAFT_UNAVAILABLE, 1
+	case .Retained: return DRAFT_RETAINED, 1
+	case .Ok:
+	}
+	checked := delegateagent.check(d.agent, d.level, d.executable, probe.turn.working_dir, probe.turn.home)
+	if !d.remove(probe.folder) {return DRAFT_RETAINED, 1}
+	switch checked {
+	case .Ok: return "", 0
+	case .Access_Unsupported: return "this agent does not support this access level", 2
+	case .Executable: return "--editor-agent-executable is not a usable executable for this agent", 2
+	case .Working_Dir: return DRAFT_UNAVAILABLE, 1
+	case .Home: return "the agent home is not a usable directory", 2
+	}
+	return DRAFT_UNAVAILABLE, 1
 }
 
 // Installed before main, so main.odin needs no change.

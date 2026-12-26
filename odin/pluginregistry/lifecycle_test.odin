@@ -2,6 +2,7 @@
 package pluginregistry
 
 import "base:runtime"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 
@@ -139,12 +140,19 @@ allocation_failures_publish_nothing :: proc(t: ^testing.T) {
 	first, _, status := publish_intent(t, "", intent_of(.Link, "fixture", DIGEST))
 	testing.expect_value(t, status, Status.Ok)
 	succeeded := false
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
 	for limit in 0 ..< 256 {
-		budget := Budget{limit, context.allocator}
+		budget := Budget{limit, mem.tracking_allocator(&track)}
 		allocator := runtime.Allocator{budgeted, &budget}
 		doc, decoded := decode(first, ROOT, allocator)
 		if decoded != .Ok {
 			testing.expect_value(t, decoded, Status.Memory)
+			testing.expect(t, doc.records == nil && raw_data(doc.text) == nil && doc.src == "")
+			destroy_document(&doc)
+			testing.expect_value(t, len(track.allocation_map), 0)
 			continue
 		}
 		_, decided := decide(&doc, intent_of(.Install, "other", DIGEST), false)
@@ -155,14 +163,17 @@ allocation_failures_publish_nothing :: proc(t: ^testing.T) {
 				delete(data)
 			} else {
 				testing.expect_value(t, encoded, Status.Memory)
+				testing.expect(t, raw_data(data) == nil && len(data) == 0)
 			}
 		} else {
 			testing.expect_value(t, decided, Status.Memory)
 		}
 		destroy_document(&doc)
+		testing.expect_value(t, len(track.allocation_map), 0)
 		if succeeded {break}
 	}
 	testing.expect(t, succeeded)
+	testing.expect_value(t, len(track.bad_free_array), 0)
 }
 
 @(test)

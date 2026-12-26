@@ -2,13 +2,14 @@
 
 Item N10 of `noko-remaining`. Base commit `a7b0d28b`. Rust reference: commit `3c7ee38`, read with `git show`.
 
-Status: the code, unit tests, gate script and task of this design are written (2026-12-26). They pass the type check
-only. No unit test, mutant, CLI case or mise task has been run, so N10 stays open until the build phase.
+Status: the code, unit tests, proofs, model, gate script and tasks of this design are written. The type check covers the
+checked Odin sources, test sources included, parses the Python files and `mise.toml`, and runs the safety scan. Lean and
+Quint files were neither parsed nor run, and no unit test, proof, model check, mutant, CLI case or mise task has been
+run, so N10 stays open until the build phase.
 Every expected value below was worked out by hand from the Rust source and the current Odin schema.
 
 Where the code differs from the sections below:
 
-- section 6 and 10: the `Watched` wrapper is allocated in the result arena, not in the frame of `convert`.
 - section 3: paths in the text report are cut at 4096 bytes, not 256, so a written file can be found.
 - section 7: the detail of `output-exists` and `write-failed` is the file name `ID.json`.
 - section 3: a folder that holds only `workflow.yaml`, `workflow.yml` or `workflow.toml` is reported as
@@ -21,7 +22,7 @@ Where the code differs from the sections below:
 | --- | --- |
 | The Odin schema accepts only `noko-local-v1` and `noko-plan-1`, and refuses any unknown root key. | `odin/flowplan/schema.odin`, `schema_check` |
 | No Odin source reads `nodeFile`, `nodeRegistry` or `promptTemplateFile`. | search of `odin/` |
-| `noko workflow import` refuses a folder with anything beside `workflow.json`: "the catalog cannot store 'NAME'". | `odin/cmd/noko/workflow_transfer_darwin.odin`, `check_bundle` |
+| `noko workflow import` refuses a folder with anything beside `workflow.json`: "the catalog cannot store 'NAME'". | `odin/cmd/noko/workflow_transfer_darwin.odin`, `bundle_refusal` |
 | It also refuses YAML and TOML: "only JSON workflow definitions are supported". | same file, `NOT_JSON`; `odin/workflowcli/transfer.odin:73` |
 | `noko workflow convert` is unknown. It reaches `flowgraph.process_main`, which prints usage and exits 2. | `odin/cmd/noko/main.odin`, last `workflow` route (about line 621) |
 | Rust stored such folders in its database, including assets, YAML, TOML and parents. | `src/commands/workflow/import.rs`, `src/composition/execution/build/db_stage.rs:397` |
@@ -102,9 +103,17 @@ JSON output is one compact line plus newline, keys in this order (already sorted
 9. When memory runs out, nothing is published: `convert` returns `ok = false` and no file is written.
 10. The command opens neither the catalog nor `~/.noko`, and starts no agent.
 
-**Lean and Quint: none.** The converter is a pure function with no state that survives a call, no concurrency and no
-arithmetic beyond bounded sums. The independent check on its result is the production compiler (invariant 1).
-Publishing is one exclusive rename per file with no recovery state.
+**Independent checks.** The check on a result is the production compiler (invariant 1). Two others cover the arithmetic
+and the order of effects; neither runs the Odin code, and neither has been run yet.
+
+- `odin/workflowconvert/proofs/Report.lean`: the report capacity bounds every combination of publication outcomes,
+  including the commas between JSON entries, and is reached by one of them; the admission of a report size; and the read
+  and search allowances of `load.odin` and `derive.odin`. It says nothing about allocators, the host or the file system.
+- `odin/workflowconvert/publish.qnt`: the order of effects of `--dir` (walk, preparation, mkdir, parent sync for a new
+  directory, stage, rename or removal, one directory sync, report, close of the destination). A failed close is a late
+  failure, distinct from a refusal before publication, and its blind variant must violate `safe`. It assumes that no process of the same user replaces
+  the stage between the identity comparison and the rename or removal, that a successful `fsync` persists what it names,
+  and two results. Its blind variants and the skipped parent sync must violate `safe`.
 
 ## 5. Packages and public API
 
@@ -127,6 +136,7 @@ MAX_DEPTH        :: 16       // parents
 MAX_REPLACEMENTS :: 256
 MAX_REPLACED     :: 16777216 // bytes of replaced strings in one workflow
 MAX_TEXT         :: 4096     // one authored text of the current format
+MAX_SCANNED      :: 1073741824 // bytes searched for replacements per call
 
 Command :: struct {
 	paths, bases: []string, // borrow args
@@ -143,12 +153,12 @@ Source :: struct {
 	only_base:   bool,
 }
 
-Read_Status :: enum u8 {Ok, Unreadable, Out_Of_Memory}
+Read_Status :: enum u8 {Ok, Unreadable, Out_Of_Memory, Too_Large}
 Files :: struct {
 	data: rawptr,
 	// path is "" for the definition itself, else a checked relative path.
 	// The bytes belong to a.
-	read: proc(data: rawptr, source: int, path: string, a: mem.Allocator) -> ([]u8, Read_Status),
+	read: proc(data: rawptr, source: int, path: string, limit: int, a: mem.Allocator) -> ([]u8, Read_Status),
 }
 
 Finding :: struct {
@@ -167,11 +177,13 @@ Result :: struct {
 
 // lifetime: everything reachable from results belongs to a, which must be an
 // arena that outlives them. sources and files are borrowed for the call.
-// scratch serves flowplan.compile and is empty again on return.
+// scratch holds the work of one workflow at a time, its steps' own memory and the
+// compiler's; it is empty again on return.
 convert :: proc(sources: []Source, files: Files, a, scratch: mem.Allocator) -> (results: []Result, ok: bool)
 
-// Used by the host for output-exists and write-failed. Clears bytes.
-refuse_result :: proc(r: ^Result, code: Code, detail: string)
+// Used by the host for output-exists and write-failed. Clears bytes. false when the
+// refusal could not be recorded.
+refuse_result :: proc(r: ^Result, code: Code, detail: string) -> bool
 code_name     :: proc "contextless" (code: Code) -> string
 format_text   :: proc(sources: []Source, results: []Result, written: bool, a: mem.Allocator) -> (string, bool)
 format_json   :: proc(sources: []Source, results: []Result, a: mem.Allocator) -> (string, bool)
@@ -239,6 +251,21 @@ A replaced node also replaces its payload.
 - a patch to an `official/*` backend without `agentSandbox` removes `agentSandbox` from the payload
 
 The size after a replacement is `len(text) + count * (len(target) - len(source))`. It is computed and checked before anything is allocated.
+
+Limits on work that keeps nothing:
+
+- `Files.read` takes the most bytes it may copy, `min(MAX_FILE_BYTES, what is left of MAX_READ_BYTES)`, and answers
+  `Too_Large` without copying a longer file. After the first file that did not fit what was left, no further file is read
+  in that call: each is `too-large`. Once exactly `MAX_READ_BYTES` were read, the reader is not called again, since a
+  host reads a file before it compares: each further file is `too-large`, empty or missing ones too.
+- A source whose `nodes` and `nodeRegistry` hold more than `MAX_NODES` entries has no payload file read.
+- Every search for a replacement costs one more than the bytes it searches, whether it finds anything or not, and is
+  charged to `MAX_SCANNED` before it runs, over the whole call. A workflow that needs more is `too-large`, also when
+  the refused search belongs to one of its parents: that is not reported as `inheritance`.
+
+Each workflow is resolved and judged in memory taken from `scratch` and returned before the next; its findings and
+document are copied into `a`. The variables of a node file are classified once per resolved workflow, at the first use of
+one. A prompt is counted exactly while at most `MAX_TEXT` bytes of it are kept.
 
 Parents are looked up by id among all sources. Missing, ambiguous, cyclic, deeper than `MAX_DEPTH`, or itself unusable: `inheritance`.
 Each layer works on a deep copy, since one parent can serve many children.
@@ -399,17 +426,65 @@ The `value` has 78 + 2 + 120 + 9 = 209 bytes. Its notes, in order: `description-
 
 ## 10. Ownership and failure
 
-- **Library memory.** `convert` wraps `a` in a `Watched` allocator: it forwards every call and sets `failed` when an allocating call
-  returns an error. The JSON reader, builders and arrays all use it, so an unchecked `append` cannot hide a failure. A `make` whose
-  result is indexed is still checked at once. `convert` tests `failed` after each source and before it returns.
-  `// lifetime:` the wrapper lives in the frame of `convert`. Nothing in `results` may keep it, so before returning, the
-  `allocator` field of each `[dynamic]` in `results` is set back to `a`.
-- **Compile memory.** `flowplan.compile` uses `scratch`, and `release` follows at once on success. `.Out_Of_Memory` sets `failed`.
+- **Library memory.** `convert` wraps `a` in a `Watched` allocator, itself allocated in `a`, so its address stays valid for
+  as long as anything built with it. The wrapper forwards every call and sets `failed` when an allocating call returns an
+  error. `convert` tests `failed` after each source and each workflow and once before it returns, then sets the
+  `allocator` field of each `[dynamic]` in `results` back to `a`. No missing `scratch` or reader reaches any work.
+- **Work memory** (`scratch.odin`). One workflow is resolved, judged and emitted on its own `Scratch` over `scratch`,
+  released before the next one. Its findings and document are copied into `a` (equal texts once); only a result with
+  bytes gets a spare refusal slot. A step that needs its own memory (the written schema, the noted variable names) uses a
+  second `Scratch`, released with the step; a literal step asks nothing of it.
+- **Scratch blocks.** A request reaches the backing allocator once; a header of six words (48 bytes on 64-bit targets,
+  rounded up to the alignment) sits in front of the bytes. A block is in a list, for constant time unlink and linear
+  release, and in a digital search tree rooted in the `Scratch`, one address bit for each level. Free and resize find a
+  pointer in that tree and read only headers of live blocks. Each walk of the tree, to find a pointer, to add a block or
+  to descend to the leaf that replaces a removed one, reads at most 61 headers however many blocks are live. A pointer
+  that is not found is only compared: a free does nothing, and a resize copies into a new block and leaves the input with
+  its owner. The copy is apart from the walks: it takes min(old size, new size) bytes, for an owned block also no more
+  than that block holds. A failed resize leaves the old block valid. Each block returns once to the allocator that made it, with its own base and size.
+- **Result watches.** A failed allocation on the work memory or a step's memory sets `failed` on the workflow's watch, and
+  from there on the call's: every exit of a step does so, also the early return of a part above the file limit. A failed
+  call publishes no result.
+- **Compile memory.** `flowplan.compile` uses `scratch` directly, and `release` follows at once on success.
+  `.Out_Of_Memory` sets `failed`.
 - **Host memory.** One growing virtual arena, destroyed at the end. Children never receive it. `catalog.read_input_file`
-  allocates 1 MiB for each read, so the callback calls it with `context.allocator`, copies the bytes into `a`, then deletes the original on every path.
-- **Handles.** One descriptor for `/` during the command. Discovery closes each folder before it opens the next.
-  `open_leaf_parent` returns an owned descriptor, closed by the caller with `defer`.
-- **Threads.** None. `Files.data` points to a host struct in the frame of `workflow_convert_main`, which outlives `convert`.
+  takes 1 MiB for each read, so it never reads into the arena.
+- **Discovery.** The three source lists are reserved at their maximum before the first registration. Discovery allocates
+  through a watch and looks at it right after each shared helper, before the leaf or the list of names is used. A failed
+  full path or C name of an entry ends the walk with `not enough memory` before that entry is looked up, opened or
+  registered. A scanned folder has one buffer for `path/name` and its NUL, sized for the longest name and reused for
+  every entry; only a registered path, a definition path and a diagnostic are copied from it, so an ignored entry keeps
+  nothing beyond its name in the sorted list. A failed buffer ends the walk before any entry. A bundle's definition path is joined later, after the folder is open and `workflow.json` was looked up: its
+  failure ends the walk with the bundle unregistered. A directory whose path to it could not be walked ends the call
+  without building a diagnostic. Other diagnostics fall back to the same text. Only absolute paths are registered or
+  read.
+- **Read memory.** The read callback joins the folder and the relative path in `convert`'s memory, reads with
+  `catalog.read_input_file` into `runtime.heap_allocator()`, checks the length against the limit before copying into the
+  caller's allocator, and wipes and frees the heap bytes on every exit after a successful read. Its result tells apart
+  out of memory, unreadable and too large. The host passes `context.allocator` to `convert` as `scratch`.
+- **Handles.** For each argument, discovery holds the parent that `open_leaf_parent` returned and, for a folder, the
+  scanned directory, both until the argument is done. Each child directory is closed before the next one is opened.
+  One descriptor for `/` is held during conversion. The destination's parent, and the directory when it exists, stay
+  held from the walk until the report is written. The root is closed after conversion, before the first effect.
+- **Threads.** None, and the host is synchronous: `Files.data` points to a host struct in the frame of the call, which
+  outlives `convert`.
+- **Publication barriers.** A directory the command made is confirmed by one `fsync` of its parent before the first
+  stage file. Each stage is synced before its exclusive rename. One `fsync` of the directory follows the last rename,
+  when any rename committed.
+
+One call runs in this order:
+
+1. Preparation: every path is made absolute, and an invalid `--dir` ends the call.
+2. Discovery: the sources in order, with the identity of every source folder.
+3. With `--dir`, the walk to the destination, which is held and must lie outside every source folder. Nothing is made.
+4. `/` is opened for reading, and `convert` runs synchronously.
+5. Preallocation: output names, diagnostics, and the report buffer for the longest possible report.
+6. With `--dir`, a missing directory is made (and its parent synced), the held directory is checked again, and the
+   results are published.
+7. The report is written, then the directory and its parent are closed, in that order.
+
+A close of a discovery handle, of the root or of a directory on the destination walk that fails stops the call there,
+after every other handle it holds was closed once; an earlier refusal stays the message.
 
 | Failure | Result |
 | --- | --- |
@@ -418,15 +493,49 @@ The `value` has 78 + 2 + 120 + 9 = 209 bytes. Its notes, in order: `description-
 | a link or `..` in a `nodeFile` path | that workflow is refused with `file-unreadable` |
 | `DIR/ID.json` exists | `output-exists`, the others go on |
 | `DIR` missing | created with 0700 when its parent exists. Else stderr, exit 1, before the first write |
+| the parent of a new `DIR` cannot be synced | stderr `cannot confirm the new directory DIR`, exit 1, no stage file |
 | `DIR` equal to or inside a source folder | exit 2 before any effect |
+| `DIR` not owned by the caller, writable by group or others, or with any ACL | stderr `workflow convert: --dir must be owned by you, ...`, exit 1, no file written |
+| the stage name no longer holds the created file, or cannot be read | `write-failed`; that entry is neither renamed nor removed |
 | disk full or write error | the staged file is removed, `write-failed`, the others go on |
 | killed during a write | at most one `.noko-convert-*` file remains. `workflow import` ignores it, since it has no `.json` ending |
+| a source folder, a scanned folder or `/` cannot be closed | stderr `cannot close '...'` or `cannot close the file system root`, exit 1, nothing made or written |
+| `DIR` or its parent cannot be closed after publication | stderr `cannot close the destination DIR`, exit 1. Written files and the report stay |
 | `fsync` of `DIR` fails | stderr `cannot confirm the files in DIR`, exit 1. The report still lists the files |
 | stdout closed | exit 1. Written files stay |
 | out of memory | stderr `not enough memory`, exit 1, nothing written |
 
-Writing one file: `write_new_file` to `.noko-convert-` + 16 random hex digits in `DIR` (0600, exclusive, synced), then
-`dc_renameatx` with `RENAME_EXCL`. `EEXIST` is `output-exists`. On every failure the staged name is unlinked. `DIR` is synced once after the last rename.
+Writing one file: a stage file `.noko-convert-` + 16 random hex digits is created in `DIR` (0600, exclusive, no-follow).
+At most four names are tried; a create that fails with `EEXIST` or `EINTR` moves to the next one. A call that never
+creates a stage unlinks nothing and reports `write-failed`, also when every name was taken. A created stage is written,
+synced and closed, then renamed with `RENAME_EXCL`. A final name that already exists (`EEXIST` from the rename) is
+`output-exists`; a stage collision is not. After a failure that follows the create, removal of the stage name is
+attempted.
+
+Files are written only into a directory the caller alone can change. This is checked on the held directory after it is
+opened or made (also when somebody else made it first), before the first stage. A deny-only ACL, as macOS sets on
+`~/Desktop` itself, is refused too, since ACL entries are not read; a subdirectory made there does not inherit it. The
+identity of the created file is taken from its descriptor and compared with the name before the rename and before a
+removal. A rename goes by name, so this comparison cannot be atomic with it: **processes of the same user are assumed not
+to replace the stage during a publication.** If any rename committed, one sync of `DIR` is attempted after the last one.
+
+### Destination, publication and report bounds
+
+- Before anything is converted, `DIR` is walked from `/` one component at a time without following links. Every directory
+  held on the way is compared by device and inode with every source folder. A source folder or a path below one is exit 2.
+  Any open or identity that cannot be verified is exit 1. Only a missing last component is accepted; it is made after
+  conversion below the held parent and checked again, also when somebody else made it first.
+- Names, stage storage, refusal slots, diagnostics and the report buffer are prepared before the first effect. Nothing is
+  allocated afterwards.
+- The report has at most 16 MiB (`MAX_REPORT_BYTES`), bounded over every combination of publication outcomes and
+  counting only bytes that combination writes, separators included. A larger one fails the call before anything is
+  written; no finding is left out.
+- `--dir`, every PATH and every `--base` are made absolute before anything is looked at. A failed allocation there is
+  `not enough memory`, exit 1; no partial path is used.
+- The host tests of the publication and of `workflow checkout|create` run from one test binary in
+  `verify:documents-host`, which `verify:workflow-convert` and `verify:workflow-copy` depend on.
+- A node or step id longer than 128 bytes is shown as a UTF-8 prefix of at most 128 bytes that ends on a rune boundary,
+  followed by `…[`, 32 lowercase hex digits (the first 16 bytes of the SHA-256 of the whole id) and `]`.
 
 ## 11. Differences from Rust
 
@@ -459,7 +568,11 @@ Writing one file: `write_new_file` to `.noko-convert-` + 16 random hex digits in
 | `odin/workflowconvert/prompt.odin` | new: placeholders and prompt text |
 | `odin/workflowconvert/emit.odin` | new: result tree, compile, `convert` |
 | `odin/workflowconvert/report.odin` | new: text and JSON reports |
-| `odin/workflowconvert/*_test.odin` | new: `convert_test`, `inherit_test`, `prompt_test`, `refusal_test`, `args_test` |
+| `odin/workflowconvert/scratch.odin` | new: memory returned per workflow and per step |
+| `odin/workflowconvert/*_test.odin` | new: `convert_test`, `inherit_test`, `prompt_test`, `refusal_test`, `args_test`, `scratch_test` |
+| `odin/workflowconvert/proofs/Report.lean`, `publish.qnt` | the checks of section 4 |
+| `odin/cmd/noko/workflow_convert_publish_darwin.odin` | the effects of `--dir` |
+| `odin/cmd/noko/documents_host_darwin_test.odin`, `tests/documents_host/check.py` | host tests of the publication and discovery |
 | `odin/workflowcli/json.odin` | five names public, one comment |
 | `odin/cmd/noko/workflow_convert_darwin.odin` | new: host |
 | `odin/cmd/noko/workflow_transfer_darwin.odin` | four attributes |
@@ -516,8 +629,12 @@ Host tests in `check.py`, in a private HOME, with real processes:
 11. Read-only `DIR`: `write-failed`, no `.noko-convert-*` left.
 12. Closed stdout: exit 1, not a signal.
 
-**Mutation controls.** Each edits a private copy of `odin/workflowconvert` with its two imports, checks that the text occurs exactly once, and
-requires the named unit test to fail:
+**Mutation controls.** Each edits a private copy of `odin/workflowconvert` with what it imports (`odin/workflowcli`,
+`odin/flowplan`, and its `odin/datastep` and `odin/agentaccess`), after checking that every relative import of the copy
+leads to sources; a copy without `datastep` must fail that check. It checks that the text occurs exactly once, builds
+the copy, and requires the named unit test, selected at run time, to fail. At most two run at a time. Before anything is
+compiled, the same code runs against a recording launcher that must refuse a wrong count, a missing name, a build
+error and a timeout. The clean unit run uses an unchanged private copy.
 
 | Mutant | Must fail |
 | --- | --- |
@@ -527,14 +644,16 @@ requires the named unit test to fail:
 | an unknown placeholder renders as empty text | `unknown_placeholder_is_refused_by_name` |
 | the final test of `failed` is dropped | `allocation_failure_publishes_nothing` |
 
-## 14. mise task
+## 14. mise tasks
 
-Place it after `verify:operator-gaps`:
+`verify:workflow-convert` depends on `verify:documents-host`, which builds one test binary of `odin/cmd/noko` for the
+host tests of conversion, checkout and create. After the gate script it proves `Report.lean` and checks, tests and
+simulates `publish.qnt`. As written in `mise.toml`:
 
 ```toml
 [tasks."verify:workflow-convert"]
 description = "Verify noko workflow convert: boundaries, unit tests with hand-written documents, source mutants, and real CLI processes over private folders and catalogs"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko-check"]
+depends = ["noko:raven", "verify:packages", "verify:documents-host", "build:hako-sqlite", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -545,10 +664,14 @@ trap 'chmod -R u+rwx "$scratch"; rm -rf "$scratch"' EXIT
 # HOME stays for the pinned tool caches. Every product child gets its own HOME.
 export TMPDIR="$scratch" TMP="$scratch" TEMP="$scratch"
 python -B tests/workflow_convert/check.py $check_noko
+RAVEN_LEAN_SRC="${RAVEN_LEAN_SRC:-$PWD}" .raven/raven lean prove odin/workflowconvert/proofs/Report.lean
+.raven/raven quint check odin/workflowconvert/publish.qnt
+quint test odin/workflowconvert/publish.qnt --match '_run$' --backend rust --seed=12345
+quint run odin/workflowconvert/publish.qnt --invariant=safe --max-samples=2000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
 '''
 ```
 
-Append `"verify:workflow-convert"` to `depends` of `[tasks.test]` (mise.toml:51).
+`[tasks.test]` depends on `verify:workflow-convert`. None of these has been run.
 
 `check.py` checks the boundaries with:
 
@@ -581,16 +704,18 @@ Write everything else and list it as NOT RUN in the notes file `implementation.m
 8. `prompt.odin`: `render(text, values) -> (string, missing_name)` and `compose(step)`. Copy the schema with `copy_tree` before `write_value`, which sorts in place.
 9. `emit.odin`: build the tree, write it, compile it in `scratch`, release the plan. Compile only when there is no refusal.
    A document above 1 MiB is `too-large`. Two reported sources with one id are both `duplicate-id`. `convert` ends with the test of `failed`.
-10. `report.odin`: text replaces bytes below 0x20 and 0x7F with `?` and cuts each user value at 256 bytes on a rune boundary.
-    JSON uses `workflowcli.write_string`. Both return `false` when a write came up short.
+10. `report.odin`: one `Sink` counts and writes, so a report's size is known before its buffer exists. Text replaces bytes
+    below 0x20 and 0x7F with `?` and cuts on a rune boundary: source and output paths at 4096 bytes, ids and finding
+    fields at 256. JSON uses `put_json`, which escapes as `workflowcli.write_string` does for its builder, and cuts
+    nothing. `format_text` and `format_json` return `false` out of memory or past `MAX_REPORT_BYTES`.
 11. `workflow_transfer_darwin.odin`: the four attributes of section 5.
-12. `workflow_convert_darwin.odin`, in this order: `fr.native_ignore_sigpipe()`, arena, `parse_args`, help, working directory, absolute paths with
-    `definition_cli_path`, the check that `DIR` is outside every source folder, discovery, open `/`, `convert`, open or create `DIR`, write, sync, report, exit code.
-    - Discovery is its own proc, because `discover` applies the import rule for extra files. It appends `Source` and the matching definition path.
-      A `--base` with the same path as a `PATH` is dropped. More than `MAX_SOURCES` is an error.
-    - The read callback joins the folder and the relative path, then calls `catalog.read_input_file(top, full[1:], nil, context.allocator)`.
-      `.Out_Of_Memory` maps to `Out_Of_Memory`, all else to `Unreadable`.
-    - The compile scratch is `context.allocator`.
+12. `workflow_convert_darwin.odin`: `fr.native_ignore_sigpipe()`, arena, `parse_args`, help, working directory, then the
+    order, handles, read memory and publication barriers of section 10.
+    - Discovery is its own proc, `convert_discover`, because `discover` applies the import rule for extra files. It appends
+      each source with its definition path and folder. A `--base` with the same definition as a `PATH` is dropped. More
+      than `MAX_SOURCES` is an error. An optional observer is told the lookup of each inspected entry, the open
+      of each scanned directory, and the acquisition and release of the descriptors discovery holds itself. The lookups for
+      the refused definition formats and the handles the shared helpers open and close have no event.
     - Print with `pdfcli.write_all(.Out, …)`. A failed write is exit 1.
 13. `main.odin`, before the `workflowcli.claims` route:
 
@@ -602,12 +727,13 @@ Write everything else and list it as NOT RUN in the notes file `implementation.m
     ```
 
 14. Unit tests of section 13. Every file starts with `#+test`.
-15. `tests/workflow_convert/check.py`: load `tests/definition_edits/check.py` as `tests/operator_gaps/check.py` does and reuse `RUN`, `run`, `require`,
-    `Fixture`, `DEPS` and `MEMORY`. Modes from `check_modes.select(("none", "speed"))`, mutants with `check_modes.plain()`.
+15. `tests/workflow_convert/check.py`: its own run directory. Take `Fixture`, `DEPS` and `MEMORY` from `tests/workflow_fixture.py` and the
+    launcher from `tests/workflow_process.py`; do not load another gate. Modes from `check_modes.select(("none", "speed"))`, mutants with `check_modes.plain()`.
     The expected count of `Finished N tests` is the number of `@(test)` lines in the package, and at least 24.
-    For a mutant copy `odin/workflowconvert`, `odin/workflowcli`, `odin/flowplan` and `odin/agentaccess`. Require exit 1 and the test name in the output.
+    For a private copy take `odin/workflowconvert`, `odin/workflowcli`, `odin/flowplan`, `odin/datastep` and `odin/agentaccess`.
+    Require a successful build, exit 1, one finished test, its name in the output and the failed assertion of the mutated rule.
 16. `mise.toml`: section 14.
-17. Run the package checks, the whole type check, and `odin-safety/check.py --base a7b0d28bbd318f084929d665c3460d527815c80e`.
+17. Run the package checks (`odin check PACKAGE -vet`, with `-no-entry-point` for a library), the whole type check, and `odin-safety/check.py --base a7b0d28bbd318f084929d665c3460d527815c80e`.
     Repair each finding on a changed line or explain it with `// safety:`.
 18. In `implementation.md` list each unit test, host case and mutant as NOT RUN. Name what needs attention at the first run:
     the literal document of section 9, the allocation test, and the import and `show` step of host case 3.

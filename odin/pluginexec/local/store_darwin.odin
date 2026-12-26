@@ -3,6 +3,7 @@
 // installed trees, verified release sidecars and catalog serials.
 package pluginexec_local
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:slice"
 import "core:strconv"
@@ -20,6 +21,8 @@ INDEX_LOCK :: ".registry.lock"
 TRANSACTION_LOCK :: ".release-transaction.lock"
 @(private)
 SERIALS_NAME :: "catalog-serials.json"
+@(private)
+MAX_SERIALS_BYTES :: 1024 * 1024
 @(private)
 MANIFEST_NAME :: "noko-plugin.toml"
 @(private)
@@ -42,7 +45,8 @@ Store :: struct {
 store_root :: proc(base: string) -> (string, bool) {
 	resolved, ok := canonical(base)
 	if !ok || !is_directory(resolved) {return "", false}
-	return strings.concatenate({resolved == "/" ? "" : resolved, "/.noko/plugins"}), true
+	root, error := strings.concatenate({resolved == "/" ? "" : resolved, "/.noko/plugins"})
+	return root, error == nil
 }
 
 // Read one store. Absence is not an error. An unsafe or malformed store is.
@@ -154,7 +158,7 @@ record_json :: proc(r: New_Record) -> string {
 // Add one record, keeping every peer spelled as stored and IDs ascending.
 // The caller holds the index lock.
 @(private)
-publish_record :: proc(s: ^Store, id, spelled: string) -> bool {
+publish_record :: proc(s: ^Store, id, spelled: string, fault: ^Faults = nil) -> Publication {
 	b := strings.builder_make()
 	strings.write_string(&b, RECORDS_PREFIX)
 	added := false
@@ -169,7 +173,7 @@ publish_record :: proc(s: ^Store, id, spelled: string) -> bool {
 		}
 		one := reg.Document{src = s.document.src, records = s.document.records[i:i + 1], allocator = context.allocator}
 		encoded, status := reg.encode(&one, context.allocator)
-		if status != .Ok {return false}
+		if status != .Ok {return .Unpublished}
 		text := string(encoded[:])
 		if written > 0 {strings.write_byte(&b, ',')}
 		strings.write_string(&b, text[len(RECORDS_PREFIX):len(text) - len(RECORDS_SUFFIX)])
@@ -182,8 +186,8 @@ publish_record :: proc(s: ^Store, id, spelled: string) -> bool {
 	strings.write_string(&b, RECORDS_SUFFIX)
 	text := strings.to_string(b)
 	_, status := reg.decode(text, s.root, context.allocator)
-	if status != .Ok {return false}
-	return replace_file(s.root, INDEX_NAME, transmute([]u8)text)
+	if status != .Ok {return .Unpublished}
+	return replace_file(s.root, INDEX_NAME, transmute([]u8)text, fault != nil && fault.index_rename, fault != nil && fault.index_sync)
 }
 
 // The recorded digest of each pinned executable of one plugin.
@@ -208,42 +212,73 @@ pinned_binaries :: proc(index, id: string) -> (out: map[string]string, ok: bool)
 @(private)
 Serials :: distinct map[string]u64
 
+// Every recorded watermark, or nothing. An empty map means the file is absent
+// at home_root: a path or buffer that could not be prepared is a refusal.
+// lifetime: the path, the file, keys and map live in allocator.
 @(private)
-read_serials :: proc(home_root: string) -> (serials: Serials, ok: bool) {
-	data, mode, status := read_file(join(home_root, SERIALS_NAME), 1024 * 1024)
+read_serials :: proc(home_root: string, allocator := context.allocator) -> (serials: Serials, ok: bool) {
+	if home_root == "" {return}
+	path, path_error := strings.concatenate({home_root, "/", SERIALS_NAME}, allocator)
+	if path_error != nil || len(path) != len(home_root) + 1 + len(SERIALS_NAME) {return}
+	data, mode, status := read_file(path, MAX_SERIALS_BYTES, allocator)
 	if status == .Missing {return serials, true}
 	if status != .Ok || mode & 0o777 != 0o600 {return}
-	parsed, err := json.parse(data, parse_integers = true)
+	parsed, err := json.parse(data, parse_integers = true, allocator = allocator)
 	if err != .None {return}
 	object := parsed.(json.Object) or_return
+	read, made := make(Serials, len(object), allocator)
+	if made != nil {return}
 	for key, value in object {
 		serial := value.(json.Integer) or_return
 		if serial < 0 {return}
-		serials[key] = u64(serial)
+		read[key] = u64(serial)
 	}
-	return serials, true
+	// A key that was not admitted would be a serial that can be rolled back.
+	if len(read) != len(object) {return}
+	return read, true
 }
 
+// The complete watermark file that follows one release: every recorded
+// registry in key order, none lowered. Nothing is written. It fails without a
+// partial result, also when the file could not be read back.
 @(private)
-write_serials :: proc(home_root: string, serials: Serials) -> bool {
-	keys := make([dynamic]string)
-	for key in serials {append(&keys, key)}
-	slice.sort(keys[:])
-	b := strings.builder_make()
+render_serials :: proc(serials: Serials, registry_id: string, serial: u64, allocator: runtime.Allocator) -> (text: []u8, ok: bool) {
+	_, recorded := serials[registry_id]
+	keys, error := make([]string, len(serials) + (recorded ? 0 : 1), allocator)
+	if error != nil {return}
+	n := 0
+	for key in serials {
+		keys[n] = key
+		n += 1
+	}
+	if !recorded {keys[n] = registry_id}
+	// Braces, then per key: six bytes for each byte, quotes, colon, comma, number.
+	bound := 2
+	for key in keys {bound += 6 * len(key) + 4 + 20}
+	buffer, buffer_error := make([]u8, bound, allocator)
+	if buffer_error != nil {return}
+	slice.sort(keys)
+	// The builder cannot grow, and the bound leaves it no reason to.
+	b := strings.builder_from_bytes(buffer)
 	strings.write_byte(&b, '{')
 	for key, i in keys {
 		if i > 0 {strings.write_byte(&b, ',')}
 		json_string(&b, key)
 		strings.write_byte(&b, ':')
+		value := serials[key]
+		if key == registry_id {value = max(value, serial)}
 		digits: [24]u8
-		strings.write_string(&b, strconv.write_uint(digits[:], serials[key], 10))
+		strings.write_string(&b, strconv.write_uint(digits[:], value, 10))
 	}
 	strings.write_byte(&b, '}')
-	return replace_file(home_root, SERIALS_NAME, transmute([]u8)strings.to_string(b))
+	written := strings.to_string(b)
+	if len(written) > MAX_SERIALS_BYTES {return}
+	return buffer[:len(written)], true
 }
 
+// made names the sidecar once it is in place, also when its sync failed.
 @(private)
-write_verified :: proc(store_path: string, release: ^px.Release, tree, spelled: string) -> bool {
+write_verified :: proc(store_path: string, release: ^px.Release, tree, spelled: string, made: ^Object_Id) -> bool {
 	b := strings.builder_make()
 	strings.write_string(&b, `{"record":`)
 	strings.write_string(&b, spelled)
@@ -267,7 +302,7 @@ write_verified :: proc(store_path: string, release: ^px.Release, tree, spelled: 
 	_, status := reg.decode_verified(text, store_path, context.allocator)
 	if status != .Ok {return false}
 	name := strings.concatenate({release.plugin_id, ".json"})
-	return replace_file(join(store_path, "verified-releases"), name, transmute([]u8)text)
+	return replace_file(join(store_path, "verified-releases"), name, transmute([]u8)text, made = made) == .Durable
 }
 
 @(private)

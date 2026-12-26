@@ -434,6 +434,64 @@ read_orphans :: proc(db: ^Db, schema: Schema, id: string, out: ^[dynamic]gs.Sess
 	}
 }
 
+// Turn the facts read before the results pass into the facts after it, without a
+// write: each retired session loses its row and its nested invocations, and one
+// that has messages stays as an orphan dated by its newest message, as
+// read_orphans would report it.
+@(private)
+project_retired :: proc(db: ^Db, schema: Schema, retired: []gs.Session, sessions: ^[dynamic]gs.Session, links: ^[dynamic]gs.Link, allocator: mem.Allocator) -> Read_State {
+	if len(retired) == 0 {return .Ok}
+	gone, gone_err := make(map[string]bool, len(retired), allocator)
+	if gone_err != nil {return .Failed}
+	for s in retired {
+		if map_insert(&gone, s.id, true) == nil {return .Failed}
+	}
+	kept := 0
+	for s in sessions {
+		if s.id in gone {continue}
+		sessions[kept] = s
+		kept += 1
+	}
+	resize(sessions, kept)
+	kept = 0
+	for l in links {
+		if l.parent in gone || l.child in gone {continue}
+		links[kept] = l
+		kept += 1
+	}
+	resize(links, kept)
+	if .Messages not_in schema.tables {return .Ok}
+	stmt, ok := prepare_text(db, "SELECT count(*), COALESCE(sum(COALESCE(length(CAST(payload_json AS BLOB)),0)+COALESCE(length(CAST(artifact_refs_json AS BLOB)),0)),0), max(CAST(strftime('%s', created_at) AS INTEGER)) FROM workflow_messages WHERE workflow_execution_id=?1")
+	if !ok {return .Failed}
+	defer sqlite3_finalize(stmt)
+	for s in retired {
+		_ = sqlite3_reset(stmt)
+		if !bind(db, stmt, {s.id}) {return .Failed}
+		if sqlite3_step(stmt) != STEP_ROW || sqlite3_column_type(stmt, 0) != TYPE_INTEGER || sqlite3_column_type(stmt, 1) != TYPE_INTEGER {
+			note(db)
+			return .Failed
+		}
+		if sqlite3_column_int64(stmt, 0) == 0 {continue}
+		bytes := sqlite3_column_int64(stmt, 1)
+		if bytes < 0 {return .Invalid}
+		orphan := gs.Session {
+			id            = s.id,
+			root          = s.id,
+			workflow      = s.workflow,
+			status        = .Completed,
+			consistent    = sc.session_id_ok(s.id),
+			message_bytes = u64(bytes),
+			orphan        = true,
+		}
+		if sqlite3_column_type(stmt, 2) == TYPE_INTEGER {
+			orphan.has_time, orphan.updated_s = true, sqlite3_column_int64(stmt, 2)
+		}
+		if len(sessions) >= MAX_SESSIONS {return .Invalid}
+		if _, err := append(sessions, orphan); err != nil {return .Failed}
+	}
+	return .Ok
+}
+
 // Append the nested invocations of the whole store (`ids` empty) or of the
 // named sessions. A pair may appear twice, which changes nothing.
 @(private)

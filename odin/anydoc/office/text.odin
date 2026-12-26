@@ -158,7 +158,10 @@ xml_text :: proc(part: []u8, flavor: Flavor, o: ^Out) -> anydoc.Failure {
 			if x.depth + 1 == text_depth {text_depth = 0}
 			if ends_line(flavor, t.name) {out_break(o)}
 		case .Text, .Cdata:
-			if skip_depth != 0 || (text_depth == 0 && MUTANT != "keep_deleted") {continue}
+			if skip_depth != 0 || (text_depth == 0 && MUTANT != "keep_deleted") {
+				if !token_valid(t) {return .Malformed}
+				continue
+			}
 			if !out_token(o, t) {return .Malformed}
 		}
 	}

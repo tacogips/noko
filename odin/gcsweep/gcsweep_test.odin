@@ -1,6 +1,7 @@
 #+test
 package gcsweep
 
+import "core:mem"
 import "core:testing"
 
 @(private = "file")
@@ -320,6 +321,21 @@ report_maps_store_and_target_states :: proc(t: ^testing.T) {
 			testing.expect(t, !report.results.examined)
 		}
 	}
+	// Messages kept forever do not leave with an expired result.
+	kept_config: Config
+	kept_config.category[.Messages] = {supplied = true, limits = {keep_forever = true}}
+	kept, kept_ok := resolve(kept_config)
+	testing.expect(t, kept_ok && kept.independent)
+	forever := [?]Target_Input{{kind = .User, root = "u", policy = kept, logs = .Missing}}
+	expired := Store{bound = true, database_path = "db", run = {state = .Done, results = examined, followed_bytes = 4}}
+	separate, separate_ok := build(.Apply, forever[:], expired, kept, NOW)
+	defer report_destroy(&separate)
+	testing.expect(t, separate_ok)
+	testing.expect_value(t, separate.targets[0].results.removed_count, u64(1))
+	testing.expect_value(t, separate.targets[0].messages.removed_count, u64(0))
+	testing.expect_value(t, separate.targets[0].messages.removed_bytes, u64(0))
+	testing.expect(t, !separate.messages.follows)
+
 	preview, ok := build(.Preview, inputs[:1], {bound = true, database_path = "db", run = {state = .Absent}}, policy, NOW)
 	defer report_destroy(&preview)
 	testing.expect(t, ok)
@@ -358,4 +374,68 @@ overflow_and_unsafe_inputs_never_claim_success :: proc(t: ^testing.T) {
 	testing.expect(t, !unsafe.results.cap_achieved && !unsafe.logs.cap_achieved)
 	testing.expect(t, node_aged(NOW - GENERATED_AGE_NANOS - 1, NOW))
 	testing.expect(t, !node_aged(NOW - GENERATED_AGE_NANOS, NOW))
+	failed_reports_are_empty(t)
+}
+
+// The heap behind a tracker, refusing one growth.
+@(private = "file")
+Growth_Refusal :: struct {
+	backing:          mem.Allocator,
+	calls, refuse_at: int,
+}
+
+@(private = "file")
+growth_refuse :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	s := (^Growth_Refusal)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		s.calls += 1
+		if s.calls == s.refuse_at {return nil, .Out_Of_Memory}
+	}
+	return s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+// A report that could not be completed holds nothing, and every block it took
+// was released once.
+@(private = "file")
+failed_reports_are_empty :: proc(t: ^testing.T) {
+	tracking: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracking, context.allocator)
+	tracking.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+	defer mem.tracking_allocator_destroy(&tracking)
+	policy, _ := resolve({})
+	// More paths than the first capacity of the list, so it has to grow.
+	paths: [20]string
+	for &p in paths {p = "generated/old"}
+	listed := [?]Target_Input{{kind = .User, root = "u", policy = policy, logs = .Missing, aged = paths[:]}}
+	// lifetime: state and tracking outlive every report built here.
+	state := Growth_Refusal{backing = mem.tracking_allocator(&tracking)}
+	allocator := mem.Allocator{growth_refuse, &state}
+
+	healthy, healthy_ok := build(.Apply, listed[:], {bound = true}, policy, NOW, allocator)
+	testing.expect(t, healthy_ok && len(healthy.skipped) == len(paths))
+	report_destroy(&healthy)
+	testing.expect_value(t, len(tracking.allocation_map), 0)
+
+	// The second growth fails with a prefix already collected.
+	state.calls, state.refuse_at = 0, 2
+	partial, partial_ok := build(.Apply, listed[:], {bound = true}, policy, NOW, allocator)
+	testing.expect(t, state.calls >= 2)
+	testing.expect(t, !partial_ok && len(partial.skipped) == 0 && cap(partial.skipped) == 0 && partial.count == 0)
+	report_destroy(&partial)
+	testing.expect_value(t, len(tracking.allocation_map), 0)
+
+	// The log bytes of two targets overflow after the first one's paths were kept.
+	large := [?]Log_Entry{log_entry("a", max(u64) - 1, 2 * DAY_NANOS)}
+	small := [?]Log_Entry{log_entry("b", 5, 2 * DAY_NANOS)}
+	both := [?]Target_Input {
+		{kind = .User, root = "u", policy = policy, logs = .Listed, entries = large[:], aged = paths[:]},
+		{kind = .Project, root = "p", policy = policy, logs = .Listed, entries = small[:]},
+	}
+	state.calls, state.refuse_at = 0, 0
+	overflowed, overflow_ok := build(.Apply, both[:], {bound = true}, policy, NOW, allocator)
+	testing.expect(t, !overflow_ok && len(overflowed.skipped) == 0 && cap(overflowed.skipped) == 0 && overflowed.count == 0)
+	report_destroy(&overflowed)
+	testing.expect_value(t, len(tracking.allocation_map), 0)
+	testing.expect_value(t, len(tracking.bad_free_array), 0)
 }

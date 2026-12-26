@@ -1,14 +1,21 @@
 // Replays traces of odin/connectors/google/signin.qnt against a real store,
 // real loopback listeners and the production sign-in, refresh and revoke
 // procedures. Env.post answers for Google. After every step the record's state,
-// generation and scopes, the lock owner and both listeners must match the
-// model. docs/migration/noko-google-auth.md, section 7, gives the mapping.
+// generation, scopes and login, the lock owner and both listeners must match the
+// model. The model numbers the logins; the store draws them at random, so the
+// replay checks that equal numbers mean the same login and new numbers a new
+// one. Each comparison reads the record once. Everything one step borrows for
+// itself is scratch that the step releases, and after each trace neither the
+// trace's own allocations nor a summary or login may still be held.
+// docs/migration/noko-google-auth.md, section 7, gives the mapping.
 //
 // usage: replay <private scratch directory> <trace.itf.json>...
 package main
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
+import "core:mem/virtual"
 import "core:net"
 import "core:os"
 import "core:slice"
@@ -48,9 +55,8 @@ Player :: struct {
 	attempt: auth.Attempt,
 	phase:   Phase,
 	answer:  string, // what Google says next
-	url:     string,
-	before:  string, // the record's scopes at begin
-	body:    string,
+	url:     string, // owned, the trace's allocator; empty when no sign-in runs
+	before:  string, // the record's scopes at begin; owned, World.records
 	port:    u16,
 }
 
@@ -62,6 +68,10 @@ World :: struct {
 	refreshes: int,
 	revoker:   Player,
 	players:   [2]Player,
+	logins:    map[int]auth.Login, // the real login behind each number of the model
+	// Holds every summary, Player.before and the logins; empty after a trace.
+	records:  mem.Allocator,
+	inspects: int,
 }
 
 fail :: proc(where_: string, what: string, args: ..any) -> ! {
@@ -76,7 +86,10 @@ clock :: proc(ctx: rawptr) -> i64 {
 
 opened :: proc(ctx: rawptr, url: string) -> bool {
 	p := (^Player)(ctx)
-	p.url = strings.clone(url)
+	copied, err := strings.clone(url)
+	if err != nil {return false}
+	delete(p.url)
+	p.url = copied
 	return true
 }
 
@@ -112,26 +125,22 @@ post :: proc(env: ^google.Env, url: string, form: []u8) -> google.Post_Result {
 		case "refused": return reply(400, `{"error":"invalid_grant"}`)
 		case "network": return {failed = .Connect}
 		}
-		wanted := strings.fields(parameter(p.url, "scope"), context.temp_allocator)
-		had := strings.fields(p.before, context.temp_allocator)
-		granted: [dynamic]string
-		for scope in wanted {
-			if p.answer == "all" || slice.contains(had, scope) {append(&granted, scope)}
-		}
-		p.body = fmt.aprintf(
+		granted, gerr := granted_text(parameter(p.url, "scope"), p.before, p.answer == "all", context.temp_allocator)
+		if gerr != nil {fail("post", "out of memory for the granted scopes: %v", gerr)}
+		// The body is borrowed until the step that posted ends.
+		body := fmt.tprintf(
 			`{{"access_token":"replay-access","expires_in":%d,"refresh_token":"replay-refresh","scope":"%s"}}`,
 			LIFETIME,
-			strings.join(granted[:], " "),
+			granted,
 		)
-		return reply(200, p.body)
+		return reply(200, body)
 	case strings.has_prefix(text, "grant_type=refresh_token&"):
 		switch p.answer {
 		case "gone":    return reply(400, `{"error":"invalid_grant"}`)
 		case "network": return {failed = .Connect}
 		}
 		p.world.refreshes += 1
-		p.body = fmt.aprintf(`{{"access_token":"replay-access","expires_in":%d}}`, LIFETIME)
-		return reply(200, p.body)
+		return reply(200, fmt.tprintf(`{{"access_token":"replay-access","expires_in":%d}}`, LIFETIME))
 	}
 	fail("post", "unexpected form")
 }
@@ -141,16 +150,119 @@ player_open :: proc(w: ^World, p: ^Player) {
 	p.env = {store = &w.store, cancel = &p.cancel, now = clock, open = opened, say = heard, post = post, ctx = p}
 }
 
-record_scopes :: proc(w: ^World) -> (auth.State, u64, string) {
-	sum, st := auth.inspect(&w.store, google.SERVICE, ACCOUNT)
-	if st == .Absent {return .Absent, 0, ""}
-	if st != .Ok {fail("record", "%v", st)}
-	return sum.state, sum.generation, sum.scopes
+// The one read of the record. No record is the zero summary. The caller
+// releases it with record_release.
+record :: proc(w: ^World) -> auth.Summary {
+	w.inspects += 1
+	sum, st := auth.inspect(&w.store, google.SERVICE, ACCOUNT, w.records)
+	if st != .Ok && st != .Absent {fail("record", "%v", st)}
+	return sum
+}
+
+record_release :: proc(w: ^World, sum: ^auth.Summary) {
+	auth.summary_destroy(sum, w.records)
+}
+
+record_generation :: proc(w: ^World) -> u64 {
+	sum := record(w)
+	defer record_release(w, &sum)
+	return sum.generation
+}
+
+// What is wrong with the login that the record shows for the model's number, or
+// "". The record's login changes exactly when the model's does. A new number is
+// remembered.
+login_trouble :: proc(logins: ^map[int]auth.Login, number: int, got: auth.Login) -> string {
+	if number == 0 {return got == {} ? "" : "a login without a record"}
+	if want, known := logins[number]; known {return got == want ? "" : "the login changed"}
+	if got == {} {return "no login"}
+	for _, earlier in logins {
+		if got == earlier {return "a login reuses an earlier one"}
+	}
+	if _, err := map_insert(logins, number, got); err != nil {return "the login could not be kept"}
+	return ""
+}
+
+// login_trouble must refuse a reused and a changed login, and must not pass a
+// login that it could not remember.
+self_test :: proc() {
+	refuse :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+		return nil, .Out_Of_Memory
+	}
+	first, second := auth.Login{0 = 1}, auth.Login{0 = 2}
+	logins := make(map[int]auth.Login)
+	defer delete(logins)
+	rows := [?]struct {
+		number: int,
+		got:    auth.Login,
+		want:   string,
+	} {
+		{0, {}, ""},
+		{0, first, "a login without a record"},
+		{1, {}, "no login"},
+		{1, first, ""},
+		{1, first, ""},
+		{1, second, "the login changed"},
+		{2, first, "a login reuses an earlier one"},
+		{2, second, ""},
+	}
+	for row, i in rows {
+		if got := login_trouble(&logins, row.number, row.got); got != row.want {fail("self test", "row %d: %q", i, got)}
+	}
+	unkept := make(map[int]auth.Login, mem.Allocator{procedure = refuse})
+	defer delete(unkept)
+	if got := login_trouble(&unkept, 1, first); got != "the login could not be kept" {fail("self test", "insertion fault: %q", got)}
+}
+
+// The status that the exchange has to report when Google answers answer. held is
+// what the record had before the sign-in. It is worked out apart from the grant
+// that granted_text fakes. Without a whole split there is an error and no status.
+// The lists belong to allocator, which is scratch of the step.
+exchange_status :: proc(asked, held, answer: string, allocator: mem.Allocator) -> (want: google.Status, err: mem.Allocator_Error) {
+	switch answer {
+	case "refused": return .Code_Refused, nil
+	case "network": return .Network, nil
+	}
+	wanted := strings.fields(asked, allocator) or_return
+	had: []string
+	if answer == "part" {had = strings.fields(held, allocator) or_return}
+	for scope in wanted {
+		if answer == "all" || slice.contains(had, scope) {return .Ok, nil}
+	}
+	return .Nothing_Granted, nil
+}
+
+// What storing reports: a scope that was asked for and not granted must be told.
+// As exchange_status for errors and allocator.
+store_status :: proc(asked, granted: string, allocator: mem.Allocator) -> (want: google.Status, err: mem.Allocator_Error) {
+	wanted := strings.fields(asked, allocator) or_return
+	got := strings.fields(granted, allocator) or_return
+	for scope in wanted {
+		if !slice.contains(got, scope) {return .Partial, nil}
+	}
+	return .Ok, nil
+}
+
+// The scopes that Google grants, in the order asked for: all of them, or those
+// held before. Empty with an error when the text could not be built whole. The
+// text and the lists belong to allocator, which is scratch of the step.
+granted_text :: proc(asked, held: string, all: bool, allocator: mem.Allocator) -> (text: string, err: mem.Allocator_Error) {
+	wanted := strings.fields(asked, allocator) or_return
+	had := strings.fields(held, allocator) or_return
+	// Reserved whole, so no append can be refused.
+	granted := make([dynamic]string, 0, len(wanted), allocator) or_return
+	for scope in wanted {
+		if all || slice.contains(had, scope) {append(&granted, scope)}
+	}
+	return strings.join(granted[:], " ", allocator)
 }
 
 // The model's service names as the exact scope text that Google would name.
-concrete :: proc(names: []string) -> string {
-	out: [dynamic]string
+// Empty with an error when the text could not be built whole. The text and the
+// list belong to allocator, which is scratch of the step.
+concrete :: proc(names: []string, allocator: mem.Allocator) -> (text: string, err: mem.Allocator_Error) {
+	// Calendar is three scopes. Reserved whole, so no append can be refused.
+	out := make([dynamic]string, 0, 3 * len(names), allocator) or_return
 	for name in names {
 		switch name {
 		case "gmail":    append(&out, P + "gmail.readonly")
@@ -160,7 +272,126 @@ concrete :: proc(names: []string) -> string {
 		}
 	}
 	slice.sort(out[:])
-	return strings.join(out[:], " ")
+	return strings.join(out[:], " ", allocator)
+}
+
+// Passes to backing until the allocation numbered refuse_at, which it refuses.
+Refusing :: struct {
+	backing:   mem.Allocator,
+	count:     int,
+	refuse_at: int,
+}
+
+refusing :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	r := (^Refusing)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		r.count += 1
+		if r.count == r.refuse_at {return nil, .Out_Of_Memory}
+	}
+	return r.backing.procedure(r.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// Both status predictions must report every split that was refused, split the
+// held scopes once however many were asked, and leave no scratch behind.
+status_test :: proc() {
+	THREE :: P + "calendar.freebusy " + P + "documents.readonly " + P + "gmail.readonly"
+	TWO :: P + "gmail.readonly " + P + "calendar.freebusy"
+	Row :: struct {
+		store:       bool, // store_status, else exchange_status
+		asked, held: string, // held is the grant for store_status
+		answer:      string,
+		want:        google.Status,
+		allocations: int, // one per non-empty text that is split
+	}
+	rows := [?]Row {
+		{asked = THREE, held = TWO, answer = "refused", want = .Code_Refused},
+		{asked = THREE, held = TWO, answer = "network", want = .Network},
+		{asked = THREE, held = "", answer = "part", want = .Nothing_Granted, allocations = 1},
+		{asked = THREE, held = P + "other", answer = "part", want = .Nothing_Granted, allocations = 2},
+		// Three asked, one of them held last: one split of each.
+		{asked = THREE, held = P + "gmail.readonly", answer = "part", want = .Ok, allocations = 2},
+		{asked = THREE, held = THREE, answer = "part", want = .Ok, allocations = 2},
+		{asked = THREE, held = "", answer = "all", want = .Ok, allocations = 1},
+		{asked = "", held = "", answer = "all", want = .Nothing_Granted},
+		{store = true, asked = THREE, held = "", want = .Partial, allocations = 1},
+		{store = true, asked = THREE, held = TWO, want = .Partial, allocations = 2},
+		{store = true, asked = TWO, held = THREE, want = .Ok, allocations = 2},
+		{store = true, asked = "", held = "", want = .Ok},
+	}
+	arena: virtual.Arena
+	if virtual.arena_init_growing(&arena) != nil {fail("self test", "no arena")}
+	defer virtual.arena_destroy(&arena)
+	// Nothing may come from anywhere but the scratch that is passed in.
+	context.allocator = mem.panic_allocator()
+	context.temp_allocator = mem.panic_allocator()
+	for row, i in rows {
+		for refuse_at in 0 ..= row.allocations {
+			r := Refusing{backing = virtual.arena_allocator(&arena), refuse_at = refuse_at}
+			allocator := mem.Allocator{procedure = refusing, data = &r}
+			want: google.Status
+			err: mem.Allocator_Error
+			if row.store {
+				want, err = store_status(row.asked, row.held, allocator)
+			} else {
+				want, err = exchange_status(row.asked, row.held, row.answer, allocator)
+			}
+			if refuse_at == 0 {
+				if err != nil || want != row.want || r.count != row.allocations {fail("self test", "status %d: %v, %v, %d allocations", i, want, err, r.count)}
+			} else if err != .Out_Of_Memory || r.count != refuse_at {
+				fail("self test", "status %d refused at %d: %v, %d allocations", i, refuse_at, err, r.count)
+			}
+			virtual.arena_free_all(&arena)
+			if held := virtual.arena_total_used(&arena); held != 0 {fail("self test", "status %d: %d bytes held", i, held)}
+		}
+	}
+}
+
+// Both scope texts must report a refused allocation and publish nothing, and
+// keep the empty grant, the sorted expectation and the order of a grant.
+scope_text_test :: proc() {
+	ASKED :: P + "calendar.freebusy " + P + "documents.readonly " + P + "gmail.readonly"
+	HELD :: P + "gmail.readonly " + P + "calendar.freebusy"
+	Row :: struct {
+		grant:       bool, // granted_text, else concrete
+		names:       []string, // the model's, for concrete
+		asked, held: string, // for granted_text
+		all:         bool,
+		want:        string,
+		allocations: int, // each of them is refused once
+	}
+	rows := [?]Row {
+		{want = ""},
+		{grant = true, want = ""},
+		// The list, then the join.
+		{names = {"gmail", "calendar", "docs"}, want = P + "calendar.calendarlist.readonly " + P + "calendar.events.readonly " + P + "calendar.freebusy " + P + "documents.readonly " + P + "gmail.readonly", allocations = 2},
+		{names = {"calendar"}, want = P + "calendar.calendarlist.readonly " + P + "calendar.events.readonly " + P + "calendar.freebusy", allocations = 2},
+		// Asked, held, the list, then the join.
+		{grant = true, asked = ASKED, held = HELD, all = true, want = ASKED, allocations = 4},
+		{grant = true, asked = ASKED, held = HELD, want = P + "calendar.freebusy " + P + "gmail.readonly", allocations = 4},
+	}
+	// The rows own nothing: everything they build is released with the arena.
+	arena: virtual.Arena
+	if virtual.arena_init_growing(&arena) != nil {fail("self test", "no arena")}
+	defer virtual.arena_destroy(&arena)
+	for row, i in rows {
+		for refuse_at in 0 ..= row.allocations {
+			r := Refusing{backing = virtual.arena_allocator(&arena), refuse_at = refuse_at}
+			allocator := mem.Allocator{procedure = refusing, data = &r}
+			text: string
+			err: mem.Allocator_Error
+			if row.grant {
+				text, err = granted_text(row.asked, row.held, row.all, allocator)
+			} else {
+				text, err = concrete(row.names, allocator)
+			}
+			if refuse_at == 0 {
+				if err != nil || text != row.want || r.count != row.allocations {fail("self test", "scopes %d: %q, %v, %d allocations", i, text, err, r.count)}
+			} else if err == nil || text != "" || r.count != refuse_at {
+				fail("self test", "scopes %d refused at %d: %q, %v, %d allocations", i, refuse_at, text, err, r.count)
+			}
+		}
+	}
 }
 
 need_of :: proc(name: string) -> google.Need {
@@ -209,6 +440,10 @@ answer_browser :: proc(p: ^Player, kind: string, where_: string) -> (bool, googl
 
 finish_sign_in :: proc(p: ^Player) {
 	google.signin_end(&p.sign)
+	delete(p.url)
+	p.url = ""
+	delete(p.before, p.world.records)
+	p.before = ""
 	p.phase = .Idle
 }
 
@@ -225,7 +460,10 @@ step :: proc(w: ^World, name: string, n: int, arg: string, where_: string) {
 	switch name {
 	case "begin":
 		p.cancel = {}
-		_, _, before := record_scopes(w)
+		sum := record(w)
+		defer record_release(w, &sum)
+		before, cerr := strings.clone(sum.scopes, w.records)
+		if cerr != nil {fail(where_, "out of memory")}
 		p.before = before
 		needs := [1]google.Need{need_of(arg)}
 		expect(where_, google.signin_begin(&p.sign, &p.env, {account = ACCOUNT, needs = needs[:], config = &w.config}), .Ok)
@@ -265,28 +503,21 @@ step :: proc(w: ^World, name: string, n: int, arg: string, where_: string) {
 		finish_sign_in(p)
 	case "exchange":
 		p.answer = arg
-		kept := 0
-		for scope in strings.fields(parameter(p.url, "scope"), context.temp_allocator) {
-			if arg == "all" || (arg == "part" && slice.contains(strings.fields(p.before, context.temp_allocator), scope)) {kept += 1}
-		}
-		want: google.Status = arg == "refused" ? .Code_Refused : arg == "network" ? .Network : kept == 0 ? .Nothing_Granted : .Ok
+		want, split_error := exchange_status(parameter(p.url, "scope"), p.before, arg, context.temp_allocator)
+		if split_error != nil {fail(where_, "out of memory for the scopes: %v", split_error)}
 		got := google.signin_exchange(&p.sign)
 		expect(where_, got, want)
 		if got == .Ok {p.phase = .Exchanged} else {finish_sign_in(p)}
 	case "store":
-		_, before_generation, _ := record_scopes(w)
-		asked := strings.fields(parameter(p.url, "scope"), context.temp_allocator)
+		before_generation := record_generation(w)
+		asked := parameter(p.url, "scope")
 		result: google.Result
 		st := google.signin_store(&p.sign, &result)
-		_, after_generation, _ := record_scopes(w)
+		after_generation := record_generation(w)
 		if after_generation != before_generation {
-			// A scope that was asked for and not granted must be reported.
-			granted := strings.fields(result.granted, context.temp_allocator)
-			left_out := false
-			for scope in asked {
-				if !slice.contains(granted, scope) {left_out = true}
-			}
-			expect(where_, st, left_out ? .Partial : .Ok)
+			want, split_error := store_status(asked, result.granted, context.temp_allocator)
+			if split_error != nil {fail(where_, "out of memory for the scopes: %v", split_error)}
+			expect(where_, st, want)
 			// The new tokens are fresh for the clock of this world.
 			w.now = result.expires_at - LIFETIME
 		} else {
@@ -301,8 +532,9 @@ step :: proc(w: ^World, name: string, n: int, arg: string, where_: string) {
 			finish_sign_in(p)
 		}
 	case "expire":
-		sum, st := auth.inspect(&w.store, google.SERVICE, ACCOUNT)
-		if st != .Ok {fail(where_, "inspect %v", st)}
+		sum := record(w)
+		defer record_release(w, &sum)
+		if sum.state == .Absent {fail(where_, "no record to expire")}
 		w.now = sum.expires_at
 	case "ask":
 		next, lease, _ := auth.attempt_begin(&p.attempt, &w.store, google.acquisition(&p.env, ACCOUNT, 0))
@@ -318,6 +550,8 @@ step :: proc(w: ^World, name: string, n: int, arg: string, where_: string) {
 		auth.lease_destroy(&lease)
 		abandon(p)
 		// A refresh writes a token that is fresh for the current clock.
+	case "logout":
+		expect(where_, google.logout(&w.revoker.env, ACCOUNT), .Ok)
 	case "revoke":
 		w.revoker.answer = arg
 		expect(where_, google.revoke(&w.revoker.env, ACCOUNT), arg == "gone" ? .Ok : .Revoke_Failed)
@@ -345,8 +579,10 @@ names_of :: proc(v: json.Value) -> []string {
 	o, ok := v.(json.Object)
 	list, lok := o["#set"].(json.Array)
 	if !ok || !lok {fail("trace", "not a set")}
-	out: [dynamic]string
-	for item in list {append(&out, text_of(item))}
+	out := make([dynamic]string, context.temp_allocator)
+	for item in list {
+		if _, err := append(&out, text_of(item)); err != nil {fail("trace", "out of memory")}
+	}
 	return out[:]
 }
 
@@ -360,13 +596,20 @@ lock_is_free :: proc(w: ^World) -> bool {
 }
 
 compare :: proc(w: ^World, state: json.Object, where_: string) {
-	record, rok := state["record"].(json.Object)
+	model_record, rok := state["record"].(json.Object)
 	if !rok {fail(where_, "no record")}
-	got_state, generation, scopes := record_scopes(w)
+	inspected := w.inspects
+	got := record(w)
+	defer record_release(w, &got)
 	names := [auth.State]string{.Absent = "absent", .Active = "active", .Rejected = "rejected", .Revoked = "revoked"}
-	if want := text_of(record["state"]); want != names[got_state] {fail(where_, "state %s, model %s", names[got_state], want)}
-	if want := integer(record["gen"]); u64(want) != generation {fail(where_, "generation %d, model %d", generation, want)}
-	if want := concrete(names_of(record["scopes"])); want != scopes {fail(where_, "scopes %q, model %q", scopes, want)}
+	if want := text_of(model_record["state"]); want != names[got.state] {fail(where_, "state %s, model %s", names[got.state], want)}
+	if want := integer(model_record["gen"]); u64(want) != got.generation {fail(where_, "generation %d, model %d", got.generation, want)}
+	want_scopes, scopes_error := concrete(names_of(model_record["scopes"]), context.temp_allocator)
+	if scopes_error != nil {fail(where_, "out of memory for the model's scopes: %v", scopes_error)}
+	if want_scopes != got.scopes {fail(where_, "scopes %q, model %q", got.scopes, want_scopes)}
+	number := integer(model_record["login"])
+	if trouble := login_trouble(&w.logins, number, got.login); trouble != "" {fail(where_, "login %d: %s", number, trouble)}
+	if w.inspects != inspected + 1 {fail(where_, "a comparison reads the record once")}
 	if want := integer(state["refreshes"]); want != w.refreshes {fail(where_, "refreshes %d, model %d", w.refreshes, want)}
 	owner := integer(state["owner"])
 	if lock_is_free(w) != (owner == -1) {fail(where_, "lock does not match owner %d", owner)}
@@ -388,44 +631,85 @@ compare :: proc(w: ^World, state: json.Object, where_: string) {
 	}
 }
 
+// Replays one trace. context.allocator owns what lasts for the trace and
+// context.temp_allocator, which is scratch, what lasts for one step.
+replay_trace :: proc(scratch: ^virtual.Arena, records: mem.Allocator, directory: string, index: int, path: string) -> (steps: int) {
+	// Declared in the order in which they are released, last first: the players
+	// and the store are closed below, before any of these.
+	data, read_error := os.read_entire_file(path, context.allocator)
+	if read_error != nil {fail(path, "cannot read the trace")}
+	defer delete(data)
+	value, parse_error := json.parse(data, .JSON, true)
+	if parse_error != .None {fail(path, "cannot read the trace")}
+	defer json.destroy_value(value)
+	root, _ := value.(json.Object)
+	states, ok := root["states"].(json.Array)
+	if !ok || len(states) < 2 {fail(path, "no states")}
+	w: World
+	w.now = 1_000_000
+	w.config = {client_id = "replay-client", path = "/"}
+	w.records = records
+	w.logins = make(map[int]auth.Login, w.records)
+	defer delete(w.logins)
+	dir := fmt.aprintf("%s/trace-%d", directory, index)
+	if dir == "" {fail(path, "out of memory")}
+	defer delete(dir)
+	lock_path, lock_error := strings.clone_to_cstring(fmt.tprintf("%s/google/%s.lock", dir, ACCOUNT))
+	if lock_error != nil {fail(path, "out of memory")}
+	defer delete(lock_path)
+	st: auth.Status
+	w.store, st = auth.open(dir, true)
+	if st != .Ok {fail(path, "cannot open a store: %v", st)}
+	w.lock_path = lock_path
+	player_open(&w, &w.revoker)
+	for &p in w.players {player_open(&w, &p)}
+	free_all(context.temp_allocator)
+	for item, n in states {
+		if held := virtual.arena_total_used(scratch); held != 0 {fail(path, "step %d: %d bytes of the step before are held", n, held)}
+		defer free_all(context.temp_allocator)
+		state, _ := item.(json.Object)
+		action, _ := state["lastAction"].(json.Object)
+		name := text_of(action["name"])
+		where_ := fmt.tprintf("%s step %d %s", path, n, name)
+		if n == 0 {
+			if name != "init" {fail(where_, "first state is not init")}
+		} else {
+			step(&w, name, integer(action["p"]), text_of(action["arg"]), where_)
+			steps += 1
+		}
+		compare(&w, state, where_)
+	}
+	for &p in w.players {
+		finish_sign_in(&p)
+		abandon(&p)
+	}
+	auth.close(&w.store)
+	return
+}
+
 main :: proc() {
 	if len(os.args) < 3 {fail("usage", "replay <directory> <trace>...")}
+	self_test()
+	scope_text_test()
+	status_test()
+	// Both trackers and the arena take their own memory from the process heap,
+	// and live until the last trace ends.
+	general, records: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&general, context.allocator)
+	defer mem.tracking_allocator_destroy(&general)
+	mem.tracking_allocator_init(&records, context.allocator)
+	defer mem.tracking_allocator_destroy(&records)
+	scratch: virtual.Arena
+	if virtual.arena_init_growing(&scratch) != nil {fail("memory", "no scratch arena")}
+	defer virtual.arena_destroy(&scratch)
 	steps := 0
 	for path, index in os.args[2:] {
-		data, err := os.read_entire_file(path, context.allocator)
-		value, jerr := json.parse(data, .JSON, true)
-		if err != nil || jerr != .None {fail(path, "cannot read the trace")}
-		root, _ := value.(json.Object)
-		states, ok := root["states"].(json.Array)
-		if !ok || len(states) < 2 {fail(path, "no states")}
-		w: World
-		w.now = 1_000_000
-		w.config = {client_id = "replay-client", path = "/"}
-		dir := fmt.aprintf("%s/trace-%d", os.args[1], index)
-		st: auth.Status
-		w.store, st = auth.open(dir, true)
-		if st != .Ok {fail(path, "cannot open a store: %v", st)}
-		w.lock_path = strings.clone_to_cstring(fmt.tprintf("%s/google/%s.lock", dir, ACCOUNT))
-		player_open(&w, &w.revoker)
-		for &p in w.players {player_open(&w, &p)}
-		for item, n in states {
-			state, _ := item.(json.Object)
-			action, _ := state["lastAction"].(json.Object)
-			name := text_of(action["name"])
-			where_ := fmt.tprintf("%s step %d %s", path, n, name)
-			if n == 0 {
-				if name != "init" {fail(where_, "first state is not init")}
-			} else {
-				step(&w, name, integer(action["p"]), text_of(action["arg"]), where_)
-				steps += 1
-			}
-			compare(&w, state, where_)
-		}
-		for &p in w.players {
-			finish_sign_in(&p)
-			abandon(&p)
-		}
-		auth.close(&w.store)
+		context.allocator = mem.tracking_allocator(&general)
+		context.temp_allocator = virtual.arena_allocator(&scratch)
+		steps += replay_trace(&scratch, mem.tracking_allocator(&records), os.args[1], index, path)
+		free_all(context.temp_allocator)
+		if held := len(general.allocation_map); held != 0 {fail(path, "%d blocks of the trace still held", held)}
+		if held := len(records.allocation_map); held != 0 {fail(path, "%d summaries or logins still held", held)}
 	}
 	fmt.printfln("replayed %d traces, %d steps", len(os.args) - 2, steps)
 }

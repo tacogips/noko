@@ -1,9 +1,9 @@
 package runstate
 
-import fr "../flowrun"
+import fc "../flowcore"
 
 // Durable sliding window cursor (docs/migration/noko-window-durable.md).
-// Pure fold of committed window records over the admitted flowrun decisions.
+// Pure fold of committed window records over the admitted flowcore decisions.
 // No IO, no allocation, no clock. The cursor is never serialized. It is always
 // rebuilt from the selected prefix, so a restart cannot invent a start.
 // The record codec, host binding and driver are not part of this stage.
@@ -14,16 +14,16 @@ Window_Op :: enum u8 {Open, Issue, Dispatch, Settle, Claim, Stop}
 // recomputed decision and any difference rejects the whole prefix.
 Window_Event :: struct {
 	op: Window_Op,
-	ticket: fr.Ticket,
+	ticket: fc.Ticket,
 	slot: u32,
 	ok: bool,
 	escaped: u32,
-	cause: fr.Window_Stop,
+	cause: fc.Window_Stop,
 	n, c, worker, join: u32, // Open only
 }
 
 Window_Cursor :: struct {
-	window: fr.Window,
+	window: fc.Window,
 	used, limit: u32,
 }
 
@@ -40,16 +40,16 @@ window_apply :: proc(c: ^Window_Cursor, run_id: u64, e: Window_Event) -> Window_
 	switch e.op {
 	case .Open:
 		if w.phase != .Idle {return .Rejected}
-		if fr.window_open(w, run_id, w.id, e.worker, e.join, e.n, e.c, c.used, c.limit) != .Opened {return .Rejected}
+		if fc.window_open(w, run_id, w.id, e.worker, e.join, e.n, e.c, c.used, c.limit) != .Opened {return .Rejected}
 	case .Issue:
-		t, slot, r := fr.window_issue(w, &c.used, c.limit)
+		t, slot, r := fc.window_issue(w, &c.used, c.limit)
 		if r != .Issued || t != e.ticket || slot != e.slot {return .Rejected}
 	case .Dispatch:
 		// A stopped window never grants a start, even to an exact reserved ticket.
 		if w.phase != .Running {return .Rejected}
-		if fr.window_start(w, e.slot, e.ticket) != .Authorized {return .Rejected}
+		if fc.window_start(w, e.slot, e.ticket) != .Authorized {return .Rejected}
 	case .Settle:
-		switch fr.window_settle(w, e.slot, e.ticket, e.ok, e.escaped) {
+		switch fc.window_settle(w, e.slot, e.ticket, e.ok, e.escaped) {
 		case .Committed:
 			if !e.ok {return .Rejected}
 		case .Failed:
@@ -59,13 +59,13 @@ window_apply :: proc(c: ^Window_Cursor, run_id: u64, e: Window_Event) -> Window_
 			return .Rejected
 		}
 	case .Claim:
-		t, r := fr.window_claim_join(w, &c.used, c.limit)
+		t, r := fc.window_claim_join(w, &c.used, c.limit)
 		if r != .Claimed || t != e.ticket {return .Rejected}
 	case .Stop:
 		if w.phase != .Running || e.cause == .None {return .Rejected}
-		fr.window_stop(w, e.cause)
+		fc.window_stop(w, e.cause)
 	}
-	return .Applied if fr.window_invariant(w) else .Rejected
+	return .Applied if fc.window_invariant(w) else .Rejected
 }
 
 // Folds a whole prefix. On rejection the cursor is unspecified and `applied`
@@ -99,7 +99,7 @@ window_next :: proc(c: ^Window_Cursor) -> Window_Next {
 	}
 	if w.joined {return .Join_Claimed}
 	busy, started: u32
-	for i in 0 ..< fr.MAX_CONCURRENCY {
+	for i in 0 ..< fc.MAX_CONCURRENCY {
 		if w.slots[i].busy {
 			busy += 1
 			if w.slots[i].started {started += 1}
@@ -107,6 +107,6 @@ window_next :: proc(c: ^Window_Cursor) -> Window_Next {
 	}
 	if started > 0 {return .Ambiguous}
 	if busy > 0 {return .Replace}
-	if fr.window_join_ready(w) {return .Claim_Join}
+	if fc.window_join_ready(w) {return .Claim_Join}
 	return .Issue
 }

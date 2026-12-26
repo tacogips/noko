@@ -60,6 +60,7 @@ Control :: enum u8 {
 @(private)
 Show :: struct {
 	ticket, key: u64, // ticket 0: no show is unanswered
+	posted:      u64, // the ticket that asked for key
 }
 
 @(private)
@@ -73,6 +74,8 @@ Screen_State :: struct {
 	tab:        Tab,
 	lists:      [Tab]appshell.List,
 	selected:   [Tab]u64, // keys, so that new rows do not move it; 0 none
+	at:         [Tab]int, // where selected was; true only while its row is there
+	visits:     int, // list rows looked at, counted in tests
 	view:       flowcanvas.Viewport,
 	hide_map:   bool,
 	view_key:   u64, // the workflow the viewport belongs to
@@ -167,29 +170,72 @@ areas_of :: proc(s: ^Screen_State, v: ^appshell.View) -> (out: Areas) {
 	return
 }
 
+// Counts the list rows this screen looks at: a frame, a scroll step and an arrow
+// look at the visible ones and a few more.
 @(private)
-workflow_index :: proc(data: ^Data, key: u64) -> (int, bool) {
-	if key == 0 {return 0, false}
-	for row, i in data.workflows {
-		if row.key == key {return i, true}
-	}
-	return 0, false
+visit :: proc(s: ^Screen_State) {
+	when ODIN_TEST {s.visits += 1}
 }
 
 @(private)
-package_index :: proc(data: ^Data, key: u64) -> (int, bool) {
-	if key == 0 {return 0, false}
-	for row, i in data.packages {
-		if row.key == key {return i, true}
-	}
-	return 0, false
+row_count :: proc(data: ^Data, tab: Tab) -> int {
+	return len(data.workflows) if tab == .Workflows else len(data.packages)
 }
 
-// The graph of the selected workflow that can be drawn.
+@(private)
+row_key :: proc(s: ^Screen_State, data: ^Data, tab: Tab, i: int) -> u64 {
+	visit(s)
+	return data.workflows[i].key if tab == .Workflows else data.packages[i].key
+}
+
+// The row of the selection, without a search.
+@(private)
+selected_index :: proc(s: ^Screen_State, data: ^Data, tab: Tab) -> (int, bool) {
+	key, i := s.selected[tab], s.at[tab]
+	if key == 0 || i < 0 || i >= row_count(data, tab) || row_key(s, data, tab, i) != key {return 0, false}
+	return i, true
+}
+
+// Finds the selections again in new rows. Only a publication pays for a search.
+@(private)
+reindex :: proc(s: ^Screen_State, data: ^Data) {
+	for tab in Tab {
+		if s.selected[tab] == 0 {continue}
+		if _, found := selected_index(s, data, tab); found {continue}
+		s.at[tab] = -1
+		for i in 0 ..< row_count(data, tab) {
+			if row_key(s, data, tab, i) == s.selected[tab] {
+				s.at[tab] = i
+				break
+			}
+		}
+	}
+}
+
+// The index of a clicked row: among the visible ones, and anywhere only when the
+// click is of an older frame. -1: it is gone.
+@(private)
+clicked_index :: proc(s: ^Screen_State, v: ^appshell.View, data: ^Data, tab: Tab, key: u64) -> int {
+	count := row_count(data, tab)
+	if count == 0 || key == 0 {return -1}
+	first, end := appshell.list_range(&s.lists[tab], areas_of(s, v).list, count, ROW)
+	for i in first ..< end {
+		if row_key(s, data, tab, i) == key {return i}
+	}
+	for i in 0 ..< count {
+		if row_key(s, data, tab, i) == key {return i}
+	}
+	return -1
+}
+
+// The graph of the selected workflow that can be drawn: its own, and of the
+// version the row shows.
 @(private)
 drawable :: proc(s: ^Screen_State, data: ^Data) -> (^Graph, bool) {
 	g := &data.graph
 	if g.key == 0 || g.key != s.selected[.Workflows] || g.problem != "" || len(g.steps) == 0 {return nil, false}
+	i, found := selected_index(s, data, .Workflows)
+	if !found || data.workflows[i].sequence != g.row_sequence {return nil, false}
 	return g, true
 }
 
@@ -204,13 +250,29 @@ want_graph :: proc(s: ^Screen_State, v: ^appshell.View) {
 	key := s.selected[.Workflows]
 	data, ok := data_of(v)
 	if !ok || key == 0 || s.show.ticket != 0 {return}
-	if _, found := workflow_index(data, key); !found {return}
+	if _, found := selected_index(s, data, .Workflows); !found {return}
 	stale := data.graph.key != key && s.show.key != key
 	retry := data.graph.key == key && data.graph.problem != "" && s.show.key == 0
 	if !stale && !retry {return}
 	ticket, posted := appshell.view_post(v, VERB_SHOW, key)
 	s.full = !posted
-	if posted {s.show = {ticket = ticket, key = key}}
+	if posted {s.show = {ticket = ticket, key = key, posted = ticket}}
+}
+
+// Forgets a request the reader no longer has, so that the row is asked for again
+// once it is there: the row left the list, or a good read made after the request
+// was served does not want it, which also covers a removal and return between
+// two turns. Before such a read the publication of the request is only pending.
+@(private)
+retire_show :: proc(s: ^Screen_State, v: ^appshell.View) {
+	data, ok := data_of(v)
+	if !ok || s.show.key == 0 || !data.notes[.Workflows].ready {return}
+	if _, found := selected_index(s, data, .Workflows); !found {
+		s.show.key = 0
+		return
+	}
+	if s.show.ticket != 0 || appshell.view_problem(v) != "" || appshell.view_acted(v) < s.show.posted {return}
+	if data.wanted != s.show.key {s.show.key = 0}
 }
 
 @(private)
@@ -230,31 +292,36 @@ home_view :: proc(s: ^Screen_State, v: ^appshell.View, g: ^Graph) -> bool {
 	return true
 }
 
-// Follows the data: a graph of another workflow starts at home, a changed world
-// only limits the view again.
+// Fits the view to a graph and the canvas as they are now: a graph of another
+// workflow starts at home, else only the pan is limited again. Without a canvas
+// nothing moves, and the next build that has one does it.
 @(private)
-follow_graph :: proc(s: ^Screen_State, v: ^appshell.View) {
-	data, ok := data_of(v)
-	if !ok {return}
-	g, usable := drawable(s, data)
-	if !usable {return}
+fit_view :: proc(s: ^Screen_State, v: ^appshell.View, g: ^Graph) {
 	if g.key != s.view_key {
 		_ = home_view(s, v, g)
 		return
 	}
 	size := canvas_size(areas_of(s, v))
-	if g.world != s.view_world && size.w > 0 && size.h > 0 {
-		s.view = flowcanvas.pan_by(s.view, {}, size, g.world)
-		s.view_world = g.world
-	}
+	if size.w < 1 || size.h < 1 {return}
+	s.view = flowcanvas.pan_by(s.view, {}, size, g.world)
+	s.view_world = g.world
+}
+
+// Follows the data.
+@(private)
+follow_graph :: proc(s: ^Screen_State, v: ^appshell.View) {
+	data, ok := data_of(v)
+	if !ok {return}
+	g, usable := drawable(s, data)
+	if usable {fit_view(s, v, g)}
 }
 
 @(private)
-select_workflow :: proc(s: ^Screen_State, v: ^appshell.View, key: u64) -> bool {
+select_workflow :: proc(s: ^Screen_State, v: ^appshell.View, key: u64, index: int) -> bool {
 	if key == 0 {return false}
 	// A click on the selected row is a retry.
 	if key == s.selected[.Workflows] {s.show.key = 0}
-	s.selected[.Workflows] = key
+	s.selected[.Workflows], s.at[.Workflows] = key, index
 	want_graph(s, v)
 	follow_graph(s, v)
 	return true
@@ -265,23 +332,30 @@ installing :: proc(s: ^Screen_State) -> bool {
 	return s.install.key != 0
 }
 
-// The install ended once its outcome came and a newer result was published.
+// The install ended once its outcome came and a newer result was published with
+// both listings tried since. Until then no other install is admitted, so that
+// none takes the place of the listings still to be read.
 @(private)
 settle_install :: proc(s: ^Screen_State, v: ^appshell.View) {
 	if !installing(s) || !s.install.answered {return}
 	data, ok := data_of(v)
-	if ok && data.result.serial > s.install.serial {s.install = {}}
+	if ok && data.result.serial > s.install.serial && data.result.relisted {s.install = {}}
 }
 
 @(private)
-post_install :: proc(s: ^Screen_State, v: ^appshell.View, key: u64) -> bool {
+post_install :: proc(s: ^Screen_State, v: ^appshell.View, offer: u64) -> bool {
+	// A target stays in the scene until the next build: after a change of tab the
+	// button of the earlier frame is not on screen any more.
+	if s.tab != .Packages || !appshell.view_presented(v) {return false}
 	data, ok := data_of(v)
-	if !ok || installing(s) || key != s.selected[.Packages] {return false}
-	index, found := package_index(data, key)
-	if !found || data.packages[index].state != .Offered {return false}
-	ticket, posted := appshell.view_post(v, VERB_INSTALL, key)
+	if !ok || installing(s) || offer == 0 {return false}
+	index, found := selected_index(s, data, .Packages)
+	if !found {return false}
+	row := &data.packages[index]
+	if row.offer != offer || row.state != .Offered {return false}
+	ticket, posted := appshell.view_post(v, VERB_INSTALL, offer)
 	s.full = !posted
-	if posted {s.install = {ticket = ticket, key = key, serial = data.result.serial}}
+	if posted {s.install = {ticket = ticket, key = row.key, serial = data.result.serial}}
 	return true
 }
 
@@ -291,13 +365,9 @@ count_text :: proc(out: []u8, data: ^Data, tab: Tab) -> string {
 		n := len(data.workflows)
 		return fmt.bprintf(out, "%d %s", n, "workflow" if n == 1 else "workflows")
 	}
-	if data.more_packages {return fmt.bprintf(out, "Showing the first %d packages.", MAX_PACKAGES)}
-	installed, offered := 0, 0
-	for &p in data.packages {
-		if p.installed != "" {installed += 1}
-		if p.offers > 0 {offered += 1}
-	}
-	return fmt.bprintf(out, "%d installed, %d offered. Cmd-R looks for new packages.", installed, offered)
+	// A search cut short keeps fewer rows than the maximum, and may keep none.
+	if data.more_packages {return fmt.bprintf(out, "Showing %d packages. The list is incomplete.", len(data.packages))}
+	return fmt.bprintf(out, "%d installed, %d offered. Cmd-R looks for new packages.", data.installed, data.offered)
 }
 
 @(private)
@@ -330,7 +400,12 @@ draw_list :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, data:
 	count := len(data.workflows) if s.tab == .Workflows else len(data.packages)
 	if count == 0 || !appshell.frame_push_clip(f, list) {return}
 	first, end := appshell.list_range(&s.lists[s.tab], list, count, ROW)
+	when MUTANT == "prefix_scan" {
+		// The same picture at a cost that grows with the scroll position.
+		for i in 0 ..< first {_ = row_key(s, data, s.tab, i)}
+	}
 	for i in first ..< end {
+		visit(s)
 		if s.tab == .Workflows {
 			row := &data.workflows[i]
 			version: [32]u8
@@ -360,8 +435,17 @@ empty_text :: proc(s: ^Screen_State, v: ^appshell.View, data: ^Data, have: bool)
 		return "" if problem != "" else "Loading…"
 	}
 	if len(data.packages) > 0 {return ""}
-	if data.notes[.Installed].ready && data.notes[.Offered].ready {return "No packages. Add a registry with: noko package registry add"}
+	if text := no_packages_text(data); text != "" {return text}
 	return "" if problem != "" else "Loading…"
+}
+
+// What a list without any package says, "" while the listings are not read. A
+// list left empty by a cut search is not an empty registry.
+@(private)
+no_packages_text :: proc(data: ^Data) -> string {
+	if data.more_packages {return "The list is incomplete: a registry offers more than one search returns."}
+	if data.notes[.Installed].ready && data.notes[.Offered].ready {return "No packages. Add a registry with: noko package registry add"}
+	return ""
 }
 
 @(private)
@@ -398,11 +482,19 @@ draw_package :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, da
 	y += 8
 	sentence := ""
 	switch {
-	case installing(s) && s.install.key == p.key:
+	case installing(s) && s.install.key == p.key && data.result.serial <= s.install.serial:
 		sentence = fmt.bprintf(text[:], "Installing %s…", p.name)
-	case p.state == .Offered:
-		button(f, {x, y - 14, 140, 32}, {KIND_INSTALL, p.key}, "Install", theme.pill, theme.ink_inverse)
+	case p.state == .Offered && installing(s) && s.install.key == p.key:
+		// The result is up and says it all: only the listings are still read.
+	case p.state == .Offered && installing(s):
+		// One install at a time: a button here could not do anything.
+		sentence = "Wait for the current install to finish."
+	case p.state == .Offered && p.offer != 0:
+		_ = appshell.frame_button(f, {x, y - 14, 140, 32}, {KIND_INSTALL, p.offer}, "Install", 10, theme.pill, theme.ink_inverse)
 		y += 32
+	case p.state == .Offered:
+		sentence = "Install is not available. Restart Noko."
+
 	case p.state == .Installed:
 		sentence = fmt.bprintf(text[:], "Run it with: noko package run %s --scope user", p.name)
 	case p.state == .Other_Version:
@@ -413,11 +505,12 @@ draw_package :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, da
 		sentence = "This package holds no workflow."
 	}
 	pane_line(f, x, width, &y, sentence, .Body, theme.ink)
-	if data.result.key == p.key {
-		color := theme.ink if data.result.code == .Done else theme.coral
-		pane_line(f, x, width, &y, data.result.text, .Body, color)
-	}
+	if data.result.key == p.key {draw_result(s, v, f, data, x, width, &y)}
 	if s.full {pane_line(f, x, width, &y, "Too many requests are waiting. Try again.", .Body, theme.coral)}
+	// Below everything else: a source line must not move the button.
+	if p.registry != "" {
+		pane_line(f, x, width, &y, fmt.bprintf(text[:], "Registry: %s, %s", p.registry, p.root), .Body, theme.ink_secondary)
+	}
 }
 
 @(private)
@@ -443,17 +536,46 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 	appshell.frame_rect(f, a.line, theme.hairline)
 	detail_x := a.detail.left + 16
 	if ok {draw_list(s, v, f, data, a.list)}
-	if text := empty_text(s, v, data, ok); text != "" {
-		appshell.frame_label(f, text, .Body, detail_x, a.detail.top + 27, a.detail.width - 32, theme.ink_secondary)
-		return
-	}
+	text := empty_text(s, v, data, ok)
+	if text != "" {appshell.frame_label(f, text, .Body, detail_x, a.detail.top + 27, a.detail.width - 32, theme.ink_secondary)}
 	if !ok {return}
 	if s.tab == .Workflows {
-		draw_workflow(s, v, f, data, a)
+		if text == "" {draw_workflow(s, v, f, data, a)}
 		return
 	}
-	index, found := package_index(data, s.selected[.Packages])
-	if found {draw_package(s, v, f, data, a, &data.packages[index])}
+	if index, found := selected_index(s, data, .Packages); found {
+		draw_package(s, v, f, data, a, &data.packages[index])
+		return
+	}
+	// The selected row left the list. What its install said stays, below the
+	// line of an empty list.
+	key := s.selected[.Packages]
+	if key == 0 || data.result.key != key {return}
+	y := a.detail.top + 27 + LINE
+	draw_result(s, v, f, data, detail_x, max(a.detail.width - 32, 0), &y)
+}
+
+// The last result is of this row and from before the install of it that is under
+// way: it says nothing about that one.
+@(private)
+superseded :: proc(s: ^Screen_State, result: ^Result) -> bool {
+	return installing(s) && result.key == s.install.key && result.serial <= s.install.serial
+}
+
+@(private)
+draw_result :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, data: ^Data, x, width: f32, y: ^f32) {
+	result := &data.result
+	if superseded(s, result) {return}
+	color := v.theme.ink if result.code == .Done else v.theme.coral
+	// A warning at the end of a long sentence would be lost to the ellipsis, so
+	// it has a line of its own, after the space that joins the two.
+	at := result.warning_at
+	if at <= 0 || at >= len(result.text) {
+		pane_line(f, x, width, y, result.text, .Body, color)
+		return
+	}
+	pane_line(f, x, width, y, result.text[:at - 1], .Body, color)
+	pane_line(f, x, width, y, result.text[at:], .Body, v.theme.coral)
 }
 
 @(private)
@@ -461,10 +583,17 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool 
 	t := e.target
 	switch t.kind {
 	case KIND_WORKFLOW:
-		return select_workflow(s, v, t.key)
+		// A row stays in the scene until the next build: after a change of tab it
+		// is not on screen any more. Its own tab keeps clicks between builds.
+		if s.tab != .Workflows {return false}
+		data, ok := data_of(v)
+		return ok && select_workflow(s, v, t.key, clicked_index(s, v, data, .Workflows, t.key))
 	case KIND_PACKAGE:
+		if s.tab != .Packages {return false}
+		data, ok := data_of(v)
+		if !ok {return false}
 		changed := s.selected[.Packages] != t.key
-		s.selected[.Packages] = t.key
+		s.selected[.Packages], s.at[.Packages] = t.key, clicked_index(s, v, data, .Packages, t.key)
 		s.full = false
 		return changed
 	case KIND_TAB:
@@ -488,25 +617,21 @@ key_down :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool
 	if e.key != window.KEY_UP && e.key != window.KEY_DOWN {return false}
 	data, ok := data_of(v)
 	if !ok {return false}
-	count := len(data.workflows) if s.tab == .Workflows else len(data.packages)
+	count := row_count(data, s.tab)
 	selected: Maybe(int)
-	if s.tab == .Workflows {
-		if i, found := workflow_index(data, s.selected[.Workflows]); found {selected = i}
-	} else {
-		if i, found := package_index(data, s.selected[.Packages]); found {selected = i}
-	}
+	if i, found := selected_index(s, data, s.tab); found {selected = i}
 	// Arrow keys carry the Function and Numeric_Pad flags.
 	modified := e.modifiers & {.Shift, .Control, .Option, .Command} != {}
 	next, moved := appshell.list_step(selected, count, e.key, modified)
 	if !moved {return false}
-	key := data.workflows[next].key if s.tab == .Workflows else data.packages[next].key
+	key := row_key(s, data, s.tab, next)
 	if key == 0 {return false}
 	changed := s.selected[s.tab] != key
 	if s.tab == .Workflows {
 		// Arrows never retry: only a click does.
-		if changed {changed = select_workflow(s, v, key)}
+		if changed {changed = select_workflow(s, v, key, next)}
 	} else {
-		s.selected[.Packages] = key
+		s.selected[.Packages], s.at[.Packages] = key, next
 		s.full = false
 	}
 	appshell.list_reveal(&s.lists[s.tab], areas_of(s, v).list, count, ROW, next)
@@ -545,6 +670,8 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 	case .Key:
 		return key_down(s, v, e)
 	case .Data:
+		if data, ok := data_of(v); ok {reindex(s, data)}
+		retire_show(s, v)
 		want_graph(s, v)
 		follow_graph(s, v)
 		settle_install(s, v)
@@ -560,6 +687,7 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 			if e.outcome.code == appmodel.CODE_UNSUPPORTED {s.install = {}}
 		}
 		settle_install(s, v)
+		retire_show(s, v)
 		want_graph(s, v)
 		return true
 	case .Shown, .Hidden, .Open_Key:

@@ -52,12 +52,16 @@ MUTANTS = [
      'c.release_url, "/v", version', 'c.release_url, "/", version',
      [unit("packaging", "formula_text"), installed("companion_fixture", "install noko 0.1.0")]),
     ("M5 publish renames instead of linking", "odin/cmd/noko-release/files.odin",
-     "link_err := os.link(temporary, final)", "link_err := os.rename(temporary, final)",
+     "linked := posix.linkat(staging.fd, STAGED_NAME, staging.parent, leaf, {})",
+     "linked := posix.renameat(staging.fd, STAGED_NAME, staging.parent, leaf)",
      [unit("cmd/noko-release", "publish_never_replaces"), installed("archive_repeat")]),
     ("M6 the version run result is ignored", "odin/cmd/noko-release/main.odin",
-     "fault := run_version(path, u.version_command, expected, args.values[.Out_Dir], allocator)",
-     "_ = run_version(path, u.version_command, expected, args.values[.Out_Dir], allocator)\n\t\tfault := Fault.None",
+     "fault := run_version(&stage, launched, u.version_command, expected, allocator, captured)",
+     "_ = run_version(&stage, launched, u.version_command, expected, allocator, captured)\n\t\tfault := Fault.None",
      [installed("version_run")]),
+    ("M7 the input name is probed instead of the captured bytes", "odin/cmd/noko-release/main.odin",
+     'join_path({"./", program}, allocator)', 'join_path({args.values[.Bin_Dir], "/", program}, allocator)',
+     [unit("cmd/noko-release", "swap_after_capture_probes_the_captured_bytes")]),
 ]
 
 
@@ -84,6 +88,8 @@ def control(tree, work, fixtures, item):
         binary = f"{work}/test-{number}"
         build = ["odin", "build", f"odin/{first}", "-build-mode:test", *check_modes.plain(),
                  f"-define:ODIN_TEST_NAMES={test}", "-define:ODIN_TEST_THREADS=1", f"-out:{binary}"]
+        if first == "cmd/noko-release":
+            build.append(f"-define:RELEASE_FIXTURES={fixtures}")
         code, output = run(tree, build)
         assert code == 0, f"did not build {build}:\n{output[-3000:]}"
         return run(tree, [binary])

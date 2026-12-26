@@ -2,7 +2,7 @@
 package runstate
 
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 
 @(private)
 CUT_PLAN :: `{"format":"noko-local-v1","id":"test","entryStepId":"start",
@@ -45,14 +45,14 @@ append_cut :: proc(store: ^Cut_Store, epoch: int, d: Decision, bytes: []u8, cut:
 
 @(private)
 exercise_cut :: proc(t: ^testing.T, crash: int, cut: Store_Cut, overlap: bool) {
-	p, code := fr.plan_compile(transmute([]u8)string(CUT_PLAN), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(CUT_PLAN), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
-	q, qc := fr.plan_compile(transmute([]u8)string(CUT_PLAN), context.allocator)
-	testing.expect_value(t, qc, fr.Code.None)
+	defer fc.plan_release(&p)
+	q, qc := fc.plan_compile(transmute([]u8)string(CUT_PLAN), context.allocator)
+	testing.expect_value(t, qc, fc.Code.None)
 	if q == nil {return}
-	defer fr.plan_release(&q)
+	defer fc.plan_release(&q)
 	h := Header{identity = {run_id = 41, definition = {0 = 7}, policy = {0 = 5}}, limit = 4, deadline_ms = 500}
 	s, tmp := new(Workspace), new(Workspace)
 	a, b := new(Workspace), new(Workspace)
@@ -178,14 +178,14 @@ test_all_commit_cuts :: proc(t: ^testing.T) {
 // before any completion is proposed. Takeover must preserve uncertainty.
 @(test)
 test_failed_staging_after_dispatch :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile(transmute([]u8)string(CUT_PLAN), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(CUT_PLAN), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
-	q, qc := fr.plan_compile(transmute([]u8)string(CUT_PLAN), context.allocator)
-	testing.expect_value(t, qc, fr.Code.None)
+	defer fc.plan_release(&p)
+	q, qc := fc.plan_compile(transmute([]u8)string(CUT_PLAN), context.allocator)
+	testing.expect_value(t, qc, fc.Code.None)
 	if q == nil {return}
-	defer fr.plan_release(&q)
+	defer fc.plan_release(&q)
 	h := Header{identity = {run_id = 42, definition = {0 = 7}, policy = {0 = 5}}, limit = 4, deadline_ms = 500}
 	s, scratch, a, b := new(Workspace), new(Workspace), new(Workspace), new(Workspace)
 	defer free(s); defer free(scratch); defer free(a); defer free(b)

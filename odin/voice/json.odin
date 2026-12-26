@@ -55,9 +55,10 @@ json_hex4 :: proc(j: ^Json) -> (v: int, ok: bool) {
 	return v, true
 }
 
-// Reads a string. Decoded bytes are appended to out when it is not nil.
+// Reads a string. Decoded bytes are appended to out when it is not nil, and
+// out.failed records a byte that did not fit.
 @(private)
-json_string :: proc(j: ^Json, out: ^strings.Builder) -> bool {
+json_string :: proc(j: ^Json, out: ^Text) -> bool {
 	if !json_take(j, '"') {return false}
 	for j.pos < len(j.text) {
 		c := j.text[j.pos]
@@ -65,7 +66,7 @@ json_string :: proc(j: ^Json, out: ^strings.Builder) -> bool {
 		if c == '"' {return true}
 		if c < 0x20 {return false}
 		if c != '\\' {
-			if out != nil {strings.write_byte(out, c)}
+			if out != nil {text_byte(out, c)}
 			continue
 		}
 		if j.pos >= len(j.text) {return false}
@@ -92,7 +93,7 @@ json_string :: proc(j: ^Json, out: ^strings.Builder) -> bool {
 			}
 		case: return false
 		}
-		if out != nil {strings.write_rune(out, rune(r))}
+		if out != nil {text_rune(out, rune(r))}
 	}
 	return false
 }
@@ -182,9 +183,9 @@ header_ok :: proc(line: []u8) -> bool {
 	key_store, value_store: [MAX_HEADER_BYTES]u8
 	if !json_take(&j, '}') {
 		for {
-			key := strings.builder_from_bytes(key_store[:])
-			if !json_string(&j, &key) || !json_take(&j, ':') {return false}
-			name := strings.to_string(key)
+			key := text_fixed(key_store[:])
+			if !json_string(&j, &key) || key.failed || !json_take(&j, ':') {return false}
+			name := text_string(&key)
 			start := j.pos
 			switch name {
 			case "protocol", "sampleRate", "channels":
@@ -199,10 +200,10 @@ header_ok :: proc(line: []u8) -> bool {
 				case: channels = is_number && text == "1"
 				}
 			case "format":
-				value := strings.builder_from_bytes(value_store[:])
+				value := text_fixed(value_store[:])
 				if json_peek(&j) == '"' {
 					json_string(&j, &value) or_return
-					format = strings.to_string(value) == "s16le"
+					format = !value.failed && text_string(&value) == "s16le"
 				} else {
 					json_skip(&j, 1) or_return
 					format = false

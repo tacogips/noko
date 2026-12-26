@@ -7,6 +7,7 @@ package pkgstore_local
 
 import "base:runtime"
 import "core:encoding/json"
+import "core:fmt"
 import "core:slice"
 import "core:strings"
 import "core:sys/posix"
@@ -38,22 +39,39 @@ Fetched :: struct {
 	owner, repository, revision, path: string,
 }
 
-// Private staging folders removed when the command ends.
+@(private)
+Stage :: struct {
+	path: string,
+	id:   Identity,
+}
+
+// One command. Private staging folders are removed when it ends.
 @(private)
 Work :: struct {
-	env:      Env,
-	services: Services,
-	stages:   [dynamic]string,
-	fetched:  [dynamic]Fetched,
+	env:       Env,
+	services:  Services,
+	stages:    [dynamic]Stage,
+	fetched:   [dynamic]Fetched,
+	strict:    Strict,
+	probe:     Probe,
+	committed: bool, // the store, a destination or the database changed
+	unsynced:  bool, // a store change whose database reconcile failed
+	// An interrupted or unconfirmed change may need recovery. Set by the effect
+	// that leaves it in doubt and cleared only by verified cleanup.
+	recovery:  bool,
+	receipt_limit: int, // tests lower the receipt size bound; 0 is DOCUMENT_LIMIT
+	// lifetime: owned by the caller of the command. nil unless the install is guarded.
+	observed:  ^Observed_Offer,
 }
 
 @(private)
 work_destroy :: proc(w: ^Work) {
 	for stage in w.stages {
-		parent, leaf := parent_of(stage)
+		parent, leaf := parent_of(stage.path)
 		dir, found := open_dir(parent)
 		if found != .Found {continue}
-		remove_tree(dir, leaf)
+		storage: Path_Buffer
+		_ = remove_owned(dir, leaf, stage.id, fmt.bprintf(storage[:], "%s.gone", leaf))
 		close_fd(dir)
 	}
 }
@@ -130,6 +148,16 @@ read_tree :: proc(tree: string) -> (info: Tree_Info, err: string) {
 
 @(private)
 admit_directory :: proc(w: ^Work, path, kind, reference: string) -> (c: Candidate, err: string) {
+	if w.services.snapshot != nil {
+		taken, refused := w.services.snapshot(w.services.ctx, path)
+		if refused != "" {return c, refused}
+		if !complete(w) {return c, OUT_OF_MEMORY}
+		if taken.name == "" || taken.version == "" || taken.digest == "" || len(taken.workflows) == 0 {return c, UNREADABLE_VALIDATION}
+		c.info = {taken.name, taken.version, taken.dependencies, taken.workflows}
+		c.digest, c.tree = taken.digest, path
+		c.source_kind, c.reference = kind, reference
+		return c, ""
+	}
 	validated, refused := w.services.validate(w.services.ctx, path)
 	if refused != "" {return c, refused}
 	info, problem := read_tree(path)
@@ -143,16 +171,23 @@ admit_directory :: proc(w: ^Work, path, kind, reference: string) -> (c: Candidat
 
 @(private)
 new_stage :: proc(w: ^Work) -> (string, bool) {
+	// Room for the registration exists before the folder does.
+	if reserve(&w.stages, len(w.stages) + 1) != nil {return "", false}
 	temporary := string(posix.getenv("TMPDIR"))
 	if temporary == "" {temporary = "/tmp"}
 	buf: [posix.PATH_MAX]u8
-	if posix.realpath(cstr(temporary), raw_data(buf[:])) == nil {return "", false}
-	pattern := join(strings.clone(string(cstring(raw_data(buf[:])))), "noko-package.XXXXXXXX")
-	buffer := make([]u8, len(pattern) + 1)
+	b: Path_Buffer
+	if posix.realpath(cstr(temporary, &b), raw_data(buf[:])) == nil {return "", false}
+	pattern := join(string(cstring(raw_data(buf[:]))), "noko-package.XXXXXXXX")
+	if pattern == "" {return "", false}
+	buffer, failed := make([]u8, len(pattern) + 1)
+	if failed != nil {return "", false}
 	copy(buffer, pattern)
 	if posix.mkdtemp(raw_data(buffer)) == nil {return "", false}
 	stage := string(buffer[:len(pattern)])
-	append(&w.stages, stage)
+	m, found := path_kind(stage)
+	if found != .Found {return "", false}
+	append(&w.stages, Stage{stage, m.id})
 	return stage, true
 }
 
@@ -197,7 +232,8 @@ open_output :: proc(root, name: string, executable: bool) -> i32 {
 	if found != .Found {return -1}
 	defer close_fd(dir)
 	mode: u16 = 0o700 if executable else 0o600
-	return i32(posix.openat(posix.FD(dir), cstr(leaf), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, private_mode(mode)))
+	b: Path_Buffer
+	return i32(posix.openat(posix.FD(dir), cstr(leaf, &b), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, private_mode(mode)))
 }
 
 @(private)
@@ -214,7 +250,8 @@ extract_entry :: proc(root: string, source: zip.Source, e: zip.Entry) -> bool {
 @(private)
 admit_archive :: proc(w: ^Work, path, kind, reference: string) -> (c: Candidate, err: string) {
 	bad := "invalid package archive"
-	fd := i32(posix.open(cstr(path), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	b: Path_Buffer
+	fd := i32(posix.open(cstr(path, &b), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {return c, "cannot open package archive"}
 	defer close_fd(fd)
 	s: posix.stat_t
@@ -329,9 +366,30 @@ registry_roots :: proc(w: ^Work, o: Options, config_root: string) -> ([]Registry
 	return roots[:], ""
 }
 
+// Where a discovered candidate was listed. record borrows the parsed index.
+@(private)
+Index_Selection :: struct {
+	root, directory: string,
+	record:          json.Object,
+}
+
+// The kind of an index record or manifest as package search reports it.
+@(private)
+offer_kind :: proc(o: json.Object) -> (kind: string, ok: bool) {
+	value, has := o["kind"]
+	if !has {return "workflow", true}
+	text, is_text := value.(json.String)
+	if !is_text {return "", false}
+	switch text {
+	case "workflow", "plugin", "combined": return text, true
+	case "node-addon": return "plugin", true
+	}
+	return "", false
+}
+
 // The first local index record with this name. found is false when none has it.
 @(private)
-discover :: proc(w: ^Work, roots: []Registry_Root, name: string) -> (c: Candidate, found: bool, err: string) {
+discover :: proc(w: ^Work, roots: []Registry_Root, name: string, selected: ^Index_Selection = nil) -> (c: Candidate, found: bool, err: string) {
 	for root in roots {
 		data, result := read_path(join(root.path, "registry-index.json"))
 		if result == .Absent {continue}
@@ -350,6 +408,7 @@ discover :: proc(w: ^Work, roots: []Registry_Root, name: string) -> (c: Candidat
 			if refused != "" {return c, false, refused}
 			if admitted.name != name {return c, false, "registry record does not match its package"}
 			admitted.registry = root.id
+			if selected != nil {selected^ = {root.path, directory, record}}
 			return admitted, true, ""
 		}
 	}
@@ -357,9 +416,12 @@ discover :: proc(w: ^Work, roots: []Registry_Root, name: string) -> (c: Candidat
 }
 
 // The snapshot file of source at revision, "" for the newest commit of its
-// branch. A pinned commit is downloaded once per command.
+// branch. A pinned commit is downloaded once per command. Every path and cache
+// slot exists before the service is called: a lost one makes no effect and
+// returns no path.
 @(private)
 github_archive :: proc(w: ^Work, source: reg.Github_Source, revision: string) -> (path, err: string) {
+	if !complete(w) {return "", OUT_OF_MEMORY}
 	if revision != "" {
 		for f in w.fetched {
 			if f.owner == source.owner && f.repository == source.repository && f.revision == revision {return f.path, ""}
@@ -368,9 +430,17 @@ github_archive :: proc(w: ^Work, source: reg.Github_Source, revision: string) ->
 	stage, made := new_stage(w)
 	if !made {return "", "cannot create package staging"}
 	target := join(stage, "source.zip")
+	if target == "" || !complete(w) {return "", OUT_OF_MEMORY}
+	if revision != "" && len(w.fetched) == cap(w.fetched) {
+		if reserve(&w.fetched, max(4, 2 * cap(w.fetched))) != nil {return "", OUT_OF_MEMORY}
+	}
 	if problem := w.services.github(w.services.ctx, source, revision, target); problem != "" {return "", problem}
-	// lifetime: the strings live in the arena of run, like w itself.
-	if revision != "" {append(&w.fetched, Fetched{source.owner, source.repository, revision, target})}
+	if !complete(w) {return "", OUT_OF_MEMORY}
+	if revision != "" {
+		// lifetime: the strings live in the arena of run, like w itself.
+		added, failed := append(&w.fetched, Fetched{source.owner, source.repository, revision, target})
+		if added != 1 || failed != nil {return "", OUT_OF_MEMORY}
+	}
 	return target, ""
 }
 
@@ -383,7 +453,9 @@ admit_github :: proc(w: ^Work, source: reg.Github_Source, revision: string) -> (
 	if w.services.github == nil {return c, "GitHub package sources are not available"}
 	path, problem := github_archive(w, source, revision)
 	if problem != "" {return c, problem}
-	fd := i32(posix.open(cstr(path), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	b: Path_Buffer
+	if !proceed(w, .Archive_Open) {return c, bad}
+	fd := i32(posix.open(cstr(path, &b), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {return c, bad}
 	defer close_fd(fd)
 	s: posix.stat_t
@@ -403,6 +475,7 @@ admit_github :: proc(w: ^Work, source: reg.Github_Source, revision: string) -> (
 	tree := join(stage, "tree")
 	if !make_directory(stage, "tree") {return c, "cannot create package staging"}
 	total: u64
+	if !proceed(w, .Archive_Extract) {return c, bad}
 	for e in archive.entries {
 		if !view.safe_inventory_path(e.name) || strings.count(e.name, "/") >= DEPTH_LIMIT {return c, unsafe_directory}
 		if e.size > FILE_LIMIT || TOTAL_LIMIT - total < e.size {return c, "package is too large"}

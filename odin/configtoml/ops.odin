@@ -5,6 +5,9 @@ import "core:mem"
 import "core:strings"
 
 @(private)
+OUT_OF_MEMORY :: "out of memory while reading the configuration"
+
+@(private)
 invalid :: proc(kind: Admission_Kind, message: string) -> Admission_Error {
 	return {kind, message}
 }
@@ -97,16 +100,19 @@ validate_document :: proc(root: ^Table, home: string, allocator: mem.Allocator) 
 	if !(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11) {
 		return config, invalid(.Toml_Syntax, "a managed value must be a string")
 	}
-	keys := make([dynamic]string, allocator)
+	keys: []string
 	if catalog != nil {
 		if v, found := table_get(catalog, "keys"); found {
 			list, is_array := v.(^Array)
 			if !is_array {return config, invalid(.Toml_Syntax, "plugin.catalog.keys must be a string array")}
-			for item in list.items {
+			exact, err := make([]string, len(list.items), allocator)
+			if err != nil || len(exact) != len(list.items) {return config, invalid(.Unreadable, OUT_OF_MEMORY)}
+			for item, i in list.items {
 				s, is_string := item.(string)
 				if !is_string {return config, invalid(.Toml_Syntax, "plugin.catalog.keys must be a string array")}
-				append(&keys, s)
+				exact[i] = s
 			}
+			keys = exact
 		}
 	}
 
@@ -123,7 +129,9 @@ validate_document :: proc(root: ^Table, home: string, allocator: mem.Allocator) 
 		return config, invalid(.Invalid_Url, "invalid URL for plugin.catalog.url")
 	}
 
-	config.paths = default_runtime_paths(home, allocator)
+	defaults, joined := default_runtime_paths(home, allocator)
+	if !joined {return config, invalid(.Unreadable, OUT_OF_MEMORY)}
+	config.paths = defaults
 	p := &config.paths
 	good: [6]bool
 	p.database, good[0] = override_path(database, p.database)
@@ -137,7 +145,7 @@ validate_document :: proc(root: ^Table, home: string, allocator: mem.Allocator) 
 	}
 	p.plugin_catalog_url = url
 	p.default_container = {profile, runtime, image}
-	config.plugin_catalog = {url, registry, keys[:]}
+	config.plugin_catalog = {url, registry, keys}
 	return config, {}
 }
 
@@ -154,9 +162,14 @@ path_depth :: proc(p: string) -> int {
 	return n
 }
 
-default_template :: proc(home: string, allocator: mem.Allocator) -> string {
-	d := default_runtime_paths(home, allocator)
-	b := strings.builder_make(allocator)
+// The first configuration file. False, with no text, when any path or part
+// could not be allocated.
+default_template :: proc(home: string, allocator: mem.Allocator) -> (string, bool) {
+	latch := Alloc_Latch{backing = allocator}
+	a := latch_allocator(&latch)
+	d, joined := default_runtime_paths(home, a)
+	if !joined {return "", false}
+	b := strings.builder_make(a)
 	strings.write_string(&b, "# Noko configuration (mode 0600)\n\n[paths]\n")
 	for field in ([][2]string{{"database", d.database}, {"artifact_root", d.artifact_root}, {"event_root", d.event_root}, {"web_auth_root", d.web_auth_root}}) {
 		strings.write_string(&b, field[0])
@@ -164,11 +177,18 @@ default_template :: proc(home: string, allocator: mem.Allocator) -> string {
 		write_quoted(&b, field[1])
 		strings.write_byte(&b, '\n')
 	}
-	return strings.to_string(b)
+	if latch.failed {return "", false}
+	return strings.to_string(b), true
+}
+
+Apply_Outcome :: enum u8 {
+	Out_Of_Memory, // the zero value: the tree may hold part of the edit
+	Applied,
+	Not_A_Table,
 }
 
 // Set or, when value is absent, remove one dotted key. Unrelated content stays.
-apply_dotted_key :: proc(root: ^Table, key: string, value: Maybe(string), allocator: mem.Allocator) -> bool {
+apply_dotted_key :: proc(root: ^Table, key: string, value: Maybe(string), allocator: mem.Allocator) -> Apply_Outcome {
 	target := root
 	rest := key
 	for {
@@ -178,22 +198,21 @@ apply_dotted_key :: proc(root: ^Table, key: string, value: Maybe(string), alloca
 		rest = rest[dot + 1:]
 		existing, found := table_get(target, part)
 		if !found {
-			if value == nil {return true}
-			child := table_new(.Header, allocator)
-			table_put(target, part, child)
-			target = child
+			if value == nil {return .Applied}
+			target = child_table(target, part, .Header, allocator)
+			if target == nil {return .Out_Of_Memory}
 			continue
 		}
 		child, is_table := existing.(^Table)
-		if !is_table {return value == nil}
+		if !is_table {return value == nil ? .Applied : .Not_A_Table}
 		target = child
 	}
 	if s, set := value.?; set {
-		table_put(target, rest, s)
+		if !table_put(target, rest, s) {return .Out_Of_Memory}
 	} else {
 		table_remove(target, rest)
 	}
-	return true
+	return .Applied
 }
 
 allowed_keys_message :: proc(allocator: mem.Allocator) -> string {

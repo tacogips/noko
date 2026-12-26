@@ -6,7 +6,7 @@ import "core:testing"
 
 @(test)
 table_is_sorted_and_unique :: proc(t: ^testing.T) {
-	testing.expect_value(t, count(), 53)
+	testing.expect_value(t, count(), 57)
 	previous := ""
 	for i in 0 ..< count() {
 		g, ok := at(i)

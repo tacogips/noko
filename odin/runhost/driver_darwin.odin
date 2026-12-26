@@ -36,6 +36,26 @@ when RUNHOST_DRIVER {
 		driver__exit :: proc(code: i32) ---
 	}
 
+	// Workflow calls: the cut right after a child made its host directory, and
+	// with RH_CALL_BARRIER=1 the parent's named barriers inside child runs.
+	@(private)
+	driver_call_host :: proc(ctx: rawptr) {
+		st.probe_cut("call_host")
+	}
+
+	@(private)
+	driver_call_barrier_wanted :: proc() -> bool {
+		value := os.get_env_alloc("RH_CALL_BARRIER", context.allocator)
+		defer delete(value, context.allocator)
+		return value == "1"
+	}
+
+	@(private)
+	driver_call_barrier :: proc(ctx: rawptr, point: Barrier_Point) {
+		parent := (^Call_Frame)(ctx).parent
+		if parent.barrier != nil {parent.barrier(parent.ctx, point)}
+	}
+
 	@(private)
 	driver_point_name :: proc(point: Barrier_Point) -> string {
 		switch point {
@@ -241,8 +261,7 @@ when RUNHOST_DRIVER {
 		strict := os.get_env_alloc("RH_FAKE_STRICT", context.allocator)
 		defer delete(strict, context.allocator)
 		if mode == "" && strict == "" {
-			_, ok := fr.native_boot_uuid()
-			return fr.native_now_ms(), ok
+			return cli_sample({}, fr.native_boot_uuid)
 		}
 		if mode != "exact" && mode != "regress" && mode != "lost" {
 			driver__exit(DRIVER_CLOCK_EXIT)
@@ -261,8 +280,7 @@ when RUNHOST_DRIVER {
 					driver__exit(DRIVER_CLOCK_EXIT)
 				}
 				if !os.exists(gate) {
-					_, ok := fr.native_boot_uuid()
-					return fr.native_now_ms(), ok
+					return cli_sample({}, fr.native_boot_uuid)
 				}
 				driver_gate_armed = true
 			}
@@ -271,7 +289,7 @@ when RUNHOST_DRIVER {
 		}
 		header, state := driver_header()
 		if state == .Absent && strict == "" {
-			return fr.native_now_ms(), true
+			return native_sample({})
 		}
 		if state != .Valid {
 			driver__exit(DRIVER_CLOCK_EXIT)
@@ -432,4 +450,12 @@ history_crash_cut :: proc(name: string) {
 			driver__exit(42)
 		}
 	}
+}
+
+// A named crash cut of a workflow call (call_record, call_dir,
+// call_child_done). Release builds compile this to nothing.
+@(private)
+call_cut :: proc(name: string) {
+	_ = name
+	when RUNHOST_DRIVER {st.probe_cut(name)}
 }

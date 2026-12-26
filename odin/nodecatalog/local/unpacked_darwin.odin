@@ -201,14 +201,21 @@ selected_directory :: proc(path: string) -> (directory: string, ok: bool) {
 // base itself is selected when no string selects anything.
 @(private)
 selections :: proc(doc: Value) -> (out: []string, err: nc.Error) {
-	paths := make([dynamic]string)
-	seen := make(map[string]bool)
-	values := make([dynamic]Value)
+	// Every growth is checked: a dropped value or directory would select another
+	// workflow without saying so.
+	paths, paths_error := make([dynamic]string)
+	seen := make(map[string]bool) // no storage until the first insert
+	values, values_error := make([dynamic]Value)
+	if paths_error != nil || values_error != nil {
+		return nil, .Out_Of_Memory
+	}
 	if single, found := declared(doc, "workflow"); found {
 		if single.kind != .String && single.kind != .Object {
 			return nil, .Invalid_Package
 		}
-		append(&values, single)
+		if _, append_error := append(&values, single); append_error != nil {
+			return nil, .Out_Of_Memory
+		}
 	}
 	if list, found := declared(doc, "workflows"); found {
 		if list.kind != .Array {
@@ -221,7 +228,9 @@ selections :: proc(doc: Value) -> (out: []string, err: nc.Error) {
 			if item.kind != .String && item.kind != .Object {
 				return nil, .Invalid_Package
 			}
-			append(&values, item)
+			if _, append_error := append(&values, item); append_error != nil {
+				return nil, .Out_Of_Memory
+			}
 		}
 	}
 	for value in values {
@@ -233,12 +242,18 @@ selections :: proc(doc: Value) -> (out: []string, err: nc.Error) {
 			return nil, .Invalid_Package
 		}
 		if directory not_in seen {
-			seen[directory] = true
-			append(&paths, directory)
+			if _, insert_error := map_insert(&seen, directory, true); insert_error != nil {
+				return nil, .Out_Of_Memory
+			}
+			if _, append_error := append(&paths, directory); append_error != nil {
+				return nil, .Out_Of_Memory
+			}
 		}
 	}
 	if len(paths) == 0 {
-		append(&paths, "")
+		if _, append_error := append(&paths, ""); append_error != nil {
+			return nil, .Out_Of_Memory
+		}
 	}
 	// safety: the slice lives in the request arena of `load` and is never deleted.
 	return paths[:], .None
@@ -247,14 +262,19 @@ selections :: proc(doc: Value) -> (out: []string, err: nc.Error) {
 // The one ID of `<base>/<directory>/workflow.json` below the package.
 @(private)
 definition_id :: proc(dir: posix.FD, base, directory: string, total: ^int) -> (id: string, err: nc.Error) {
-	parts := make([dynamic]string)
+	parts, parts_error := make([dynamic]string)
+	if parts_error != nil {
+		return "", .Out_Of_Memory
+	}
 	for path in ([]string{base, directory}) {
 		if path == "" || path == "." {
 			continue
 		}
 		rest := path
 		for part in strings.split_iterator(&rest, "/") {
-			append(&parts, part)
+			if _, append_error := append(&parts, part); append_error != nil {
+				return "", .Out_Of_Memory
+			}
 		}
 	}
 	folder, found := open_chain(dir, parts[:]) or_return
@@ -312,7 +332,10 @@ load_package :: proc(c: ^nc.Collector, registry: string, dir: posix.FD, relative
 		return .Invalid_Package
 	}
 
-	ids := make([dynamic]string)
+	ids, ids_error := make([dynamic]string)
+	if ids_error != nil {
+		return .Out_Of_Memory
+	}
 	if !has_kind || kind == "workflow" {
 		directories := selections(doc) or_return
 		seen := make(map[string]bool)
@@ -321,8 +344,12 @@ load_package :: proc(c: ^nc.Collector, registry: string, dir: posix.FD, relative
 			if id in seen {
 				return .Invalid_Package
 			}
-			seen[id] = true
-			append(&ids, id)
+			if _, insert_error := map_insert(&seen, id, true); insert_error != nil {
+				return .Out_Of_Memory
+			}
+			if _, append_error := append(&ids, id); append_error != nil {
+				return .Out_Of_Memory
+			}
 		}
 	}
 	if native_manifest(doc) {
@@ -339,7 +366,9 @@ load_package :: proc(c: ^nc.Collector, registry: string, dir: posix.FD, relative
 			if !nc.valid_id(inferred) {
 				return .Invalid_Package
 			}
-			append(&ids, inferred)
+			if _, append_error := append(&ids, inferred); append_error != nil {
+				return .Out_Of_Memory
+			}
 		}
 	}
 	directory, joined_error := strings.concatenate({"packages/", relative, wrapper})

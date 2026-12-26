@@ -33,6 +33,8 @@ NODE_PAGE :: "noko/page-state"
 
 VERSION_ONE :: "1"
 MAX_PAGE_STATE :: 65536
+// "YYYY-MM-DDTHH:MM:SSZ", the owner's system clock.
+STAMP_BYTES :: 20
 CHECKPOINT_PREFIX :: records.PAGE_STATE_PREFIX + "checkpoint/"
 MAX_PAGE_ID :: (records.MAX_KEY - len(records.PAGE_STATE_PREFIX)) / 2
 MAX_CHECKPOINT_KEY :: (records.MAX_KEY - len(CHECKPOINT_PREFIX)) / 2
@@ -422,7 +424,9 @@ node_set :: proc(w: ^Work) -> (revision: u64, st: client.Status) {
 	key := key_field(w) or_return
 	value := value_field(w) or_return
 	text := compact_text(value, records.MAX_JSON, w.alloc) or_return
-	if len(key) + len(text) > records.MAX_JSON {
+	// The row read back below also counts its two timestamps. They are admitted
+	// here, so that a committed set is never reported as too large.
+	if len(key) + len(text) > records.MAX_JSON - 2 * STAMP_BYTES {
 		return 0, .Too_Large
 	}
 	expected := pinned(w, key) or_return

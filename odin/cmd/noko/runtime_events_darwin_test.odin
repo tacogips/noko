@@ -2,6 +2,7 @@
 #+build darwin
 package main
 
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import runhost "../../runhost"
@@ -137,6 +138,32 @@ unconfirmed_page_is_a_resolver_error_with_null_data :: proc(t: ^testing.T) {
 	testing.expect(t, outcome != .Data, text)
 	testing.expect(t, strings.contains(text, "RESOLVER") && strings.contains(text, `"data":null`), text)
 	testing.expect(t, !strings.contains(text, "CANARY") && !strings.contains(text, "store") && !strings.contains(text, "headRevision\":\"5"), text)
+	testing.expect_value(t, fake.calls, 1)
+	testing.expect_value(t, server.session.read, rs.Read_State.Unavailable)
+}
+
+// Refuses every allocation and counts the refusals.
+refusing_projection :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		(cast(^int)data)^ += 1
+		return nil, .Out_Of_Memory
+	}
+	return nil, .None
+}
+
+@(test)
+failed_projection_of_a_read_page_is_a_resolver_error_with_null_data :: proc(t: ^testing.T) {
+	fake := Fake_Events{ok = true, page = two_row_page()}
+	server: Events_Server
+	events_request_server(t, &server, &fake)
+	refused := 0
+	server.projection = mem.Allocator{refusing_projection, &refused}
+	text, outcome := events_run(&server, `{ sessionEvents { headRevision } }`)
+	testing.expect(t, refused > 0, "the projection did not fail")
+	testing.expect(t, outcome != .Data, text)
+	testing.expect(t, strings.contains(text, "RESOLVER") && strings.contains(text, `"data":null`), text)
+	testing.expect(t, !strings.contains(text, `"headRevision":`), text)
 	testing.expect_value(t, fake.calls, 1)
 	testing.expect_value(t, server.session.read, rs.Read_State.Unavailable)
 }

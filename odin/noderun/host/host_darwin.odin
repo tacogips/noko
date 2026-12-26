@@ -26,6 +26,8 @@ Hooks :: struct {
 	prepared: proc(ctx: rawptr, source_path: string, root: string, id: u64),
 	// Inside the owner, after the one-use decision allowed the create.
 	admitted: proc(ctx: rawptr),
+	// After the execution and before its receipt is read back and exported.
+	after_execute: proc(ctx: rawptr),
 }
 
 @(private)
@@ -35,7 +37,56 @@ Run :: struct {
 	spelling: nr.Spelling,
 	a:        mem.Allocator,
 	gate:     nr.Gate,
+	files:    Files,
+	signals:  ^Signal_Scope, // lifetime: the caller's, outlives the invocation; nil arms its own
 }
+
+// The signal handlers of an invocation. The invocation that finds the scope
+// unarmed owns it: it arms, and alone disarms after its last path. A nested
+// invocation is lent the armed scope, because arming again would clear a stop
+// the owner has not acted on and disarming would drop the owner's handlers.
+@(private)
+Signal_Scope :: struct {
+	ctx:    rawptr, // lifetime: the caller's, as long as the scope
+	arm:    proc(ctx: rawptr) -> bool, // false leaves nothing installed
+	disarm: proc(ctx: rawptr),
+	armed:  bool,
+}
+
+@(private)
+native_signals :: proc() -> Signal_Scope {
+	return {
+		arm = proc(ctx: rawptr) -> bool {return fr.native_arm()},
+		disarm = proc(ctx: rawptr) {fr.native_disarm()},
+	}
+}
+
+// The calls on the staged source that can fail after something was acquired.
+// Each invocation carries its own, so a test fault reaches no other run.
+@(private)
+Files :: struct {
+	ctx:    rawptr, // lifetime: the caller's, for the whole invocation
+	open:   proc(ctx: rawptr, path: cstring) -> posix.FD, // exclusive, 0600
+	close:  proc(ctx: rawptr, fd: posix.FD) -> bool,
+	unlink: proc(ctx: rawptr, path: cstring) -> bool, // true when the name is gone
+	rmdir:  proc(ctx: rawptr, path: cstring) -> bool, // true when the name is gone
+}
+
+@(private)
+native_files :: proc() -> Files {
+	return {
+		open = proc(ctx: rawptr, path: cstring) -> posix.FD {
+			return posix.open(path, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
+		},
+		close = proc(ctx: rawptr, fd: posix.FD) -> bool {return posix.close(fd) == .OK},
+		unlink = proc(ctx: rawptr, path: cstring) -> bool {return posix.unlink(path) == .OK || posix.errno() == .ENOENT},
+		rmdir = proc(ctx: rawptr, path: cstring) -> bool {return posix.rmdir(path) == .OK || posix.errno() == .ENOENT},
+	}
+}
+
+// Says that a staged file or its directory was left behind. No path is named.
+@(private)
+CLEANUP_WARNING :: "node cleanup incomplete\n"
 
 @(private)
 Capture :: struct {
@@ -56,7 +107,12 @@ process_main :: proc(spelling: nr.Spelling, tail: []string) -> int {
 
 // One invocation. Returns the process exit code.
 run :: proc(spelling: nr.Spelling, tail: []string, io: IO, hooks: Hooks, a: mem.Allocator) -> int {
-	r := Run{io = io, hooks = hooks, spelling = spelling, a = a}
+	return run_with(spelling, tail, io, hooks, native_files(), a)
+}
+
+@(private)
+run_with :: proc(spelling: nr.Spelling, tail: []string, io: IO, hooks: Hooks, files: Files, a: mem.Allocator, signals: ^Signal_Scope = nil) -> int {
+	r := Run{io = io, hooks = hooks, spelling = spelling, a = a, files = files, signals = signals}
 	req, rerr := new(nr.Request, a)
 	if rerr != nil {
 		return fail(&r, .Out_Of_Memory, "")
@@ -175,27 +231,39 @@ read_input_file :: proc(path: string, dst: []u8) -> (int, bool) {
 	return done, true
 }
 
-// A private 0700 directory holding the one generated source file.
+// A private 0700 directory holding the one generated source file. Only what
+// this invocation made is marked and removed.
 @(private)
 Scratch :: struct {
-	dir:  [1100]u8, // NUL terminated
-	file: [1200]u8, // NUL terminated
-	n:    int,      // file path length
-	made: bool,
+	dir:       [1100]u8, // NUL terminated
+	file:      [1200]u8, // NUL terminated
+	n:         int,      // file path length
+	dir_made:  bool,
+	file_made: bool,
 }
 
+// Removes what is owned. False leaves the marks of what is still there.
 @(private)
-scratch_remove :: proc(s: ^Scratch) {
-	if !s.made {
-		return
+scratch_remove :: proc(s: ^Scratch, files: Files) -> bool {
+	if s.file_made {
+		if !files.unlink(files.ctx, cstring(raw_data(s.file[:]))) {
+			return false
+		}
+		s.file_made = false
 	}
-	_ = posix.unlink(cstring(raw_data(s.file[:])))
-	_ = posix.rmdir(cstring(raw_data(s.dir[:])))
-	s.made = false
+	if s.dir_made {
+		if !files.rmdir(files.ctx, cstring(raw_data(s.dir[:]))) {
+			return false
+		}
+		s.dir_made = false
+	}
+	return true
 }
 
+// True only when the whole source was written and the file closed. The caller
+// removes what was acquired, after either answer.
 @(private)
-scratch_stage :: proc(s: ^Scratch, source: []u8) -> bool {
+scratch_stage :: proc(s: ^Scratch, source: []u8, files: Files) -> bool {
 	base := string(posix.getenv("TMPDIR"))
 	if len(base) == 0 {
 		base = "/private/tmp"
@@ -220,24 +288,26 @@ scratch_stage :: proc(s: ^Scratch, source: []u8) -> bool {
 	if posix.mkdtemp(raw_data(s.dir[:])) == nil {
 		return false
 	}
+	s.dir_made = true
 	s.n = copy(s.file[:], s.dir[:n])
 	s.n += copy(s.file[s.n:], FILE)
-	s.made = true
-	fd := posix.open(cstring(raw_data(s.file[:])), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
+	fd := files.open(files.ctx, cstring(raw_data(s.file[:])))
 	if fd < 0 {
 		return false
 	}
-	defer posix.close(fd)
+	s.file_made = true
 	done := 0
 	for done < len(source) {
 		rest := len(source) - done
 		w := posix.write(fd, raw_data(source[done:]), uint(rest))
 		if w <= 0 {
-			return false
+			break
 		}
 		done += int(w)
 	}
-	return true
+	// Closed exactly once, whatever it answers: the descriptor is gone either way.
+	closed := files.close(files.ctx, fd)
+	return closed && done == len(source)
 }
 
 @(private)
@@ -327,16 +397,37 @@ execute_prepared :: proc(r: ^Run, req: ^nr.Request, prepared: ^nr.Prepared) -> i
 		return fail(r, .Storage, "")
 	}
 	// Signals stay armed through completion, so a cancellation is never lost.
-	if !fr.native_arm() {
-		return fail(r, .Storage, "")
+	own := native_signals()
+	scope := r.signals if r.signals != nil else &own
+	owner := !scope.armed
+	if owner {
+		if !scope.arm(scope.ctx) {
+			return fail(r, .Storage, "")
+		}
+		scope.armed = true
 	}
-	defer fr.native_disarm()
+	defer if owner {
+		scope.disarm(scope.ctx)
+		scope.armed = false
+	}
 	scratch: Scratch
-	defer scratch_remove(&scratch)
-	if !scratch_stage(&scratch, prepared.source) {
-		return fail(r, .Storage, "")
+	code: int
+	if scratch_stage(&scratch, prepared.source, r.files) {
+		code = execute_staged(r, req, prepared, state, string(scratch.file[:scratch.n]))
+	} else {
+		code = fail(r, .Storage, "")
 	}
-	path := string(scratch.file[:scratch.n])
+	// After every path of the run. The outcome stays; a committed effect is not
+	// undone by a file that could not be removed.
+	if !scratch_remove(&scratch, r.files) {
+		_ = r.io.write(r.io.ctx, .Err, CLEANUP_WARNING)
+	}
+	return code
+}
+
+// The run of the staged source at `path`, which the caller owns.
+@(private)
+execute_staged :: proc(r: ^Run, req: ^nr.Request, prepared: ^nr.Prepared, state, path: string) -> int {
 	id := r.hooks.fixed_id if r.hooks.fixed_id != 0 else fresh_id()
 	id_buf: [20]u8
 	id_text := decimal(id_buf[:], id)
@@ -361,7 +452,7 @@ execute_prepared :: proc(r: ^Run, req: ^nr.Request, prepared: ^nr.Prepared) -> i
 	if r.hooks.prepared != nil {
 		r.hooks.prepared(r.hooks.ctx, path, state, id)
 	}
-	report := runhost.standalone_execute(&intent, admit, r, r.a)
+	report := runhost.standalone_execute(&intent, admit, r, r.a, {ctx = r.hooks.ctx, after_execute = r.hooks.after_execute})
 	if !report.confirmed {
 		if report.out_of_memory {
 			return fail(r, .Out_Of_Memory, "")
@@ -385,12 +476,12 @@ execute_prepared :: proc(r: ^Run, req: ^nr.Request, prepared: ^nr.Prepared) -> i
 	}
 	verified := false
 	if cause == .Succeeded {
-		exported := runhost.root_result_export(state, id, capture_write, capture, r.a)
+		exported := runhost.root_result_export_confirmed(state, id, report.receipt, capture_write, capture, r.a)
 		verified = exported == .Written && capture.ok
 	}
 	// The receipt must still say the same after the output was captured.
 	again, reason := runhost.session_read(state, id)
-	stable := reason == .None && again.revision == report.revision && runhost.session_status(again).cause == report.cause
+	stable := reason == .None && again == report.receipt
 	outcome, has_output := nr.project({
 		confirmed = report.confirmed && stable,
 		same_run = report.same_run,

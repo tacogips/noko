@@ -9,7 +9,7 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import q "../../../vendor/raven/quint-odin"
-import fr "../../flowrun"
+import fc "../../flowcore"
 import rs ".."
 
 PLAN :: `{"format":"noko-local-v1","id":"repair","entryStepId":"start",
@@ -26,11 +26,11 @@ Snapshot :: struct {
 }
 Expected :: struct {cur, prev: Snapshot, status: string}
 State :: struct {
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	current, scratch: ^rs.Workspace,
 	prev, cur: Snapshot,
 	status: string,
-	ticket: fr.Ticket,
+	ticket: fc.Ticket,
 	mode, launches: u64,
 }
 count, steps: int
@@ -127,7 +127,7 @@ observe :: proc(s: ^State) -> bool {
 }
 
 release :: proc(s: ^State) {
-	if s.plan != nil {fr.plan_release(&s.plan)}
+	if s.plan != nil {fc.plan_release(&s.plan)}
 	if s.current != nil {free(s.current); s.current = nil}
 	if s.scratch != nil {free(s.scratch); s.scratch = nil}
 }
@@ -152,7 +152,7 @@ apply_init :: proc(s: ^State, a: Action) -> bool {
 	count += 1
 	steps = 0
 	release(s)
-	plan, code := fr.plan_compile(transmute([]u8)string(PLAN), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(PLAN), context.allocator)
 	if code != .None {return false}
 	s.plan = plan
 	s.current, s.scratch = new(rs.Workspace), new(rs.Workspace)

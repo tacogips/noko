@@ -15,6 +15,7 @@ import "core:sys/posix"
 import "core:testing"
 import "core:time"
 import evs "../../eventsserve"
+import runhome "../../runhome"
 import hookintake "../../hookintake"
 import oc "../../occurrence"
 import sch "../../eventschedules"
@@ -45,6 +46,84 @@ agent_slots_are_bounded :: proc(t: ^testing.T) {
 	agents.slots[2] = {}
 	testing.expect_value(t, ees_agents_free(&agents), 2)
 	testing.expect_value(t, ees_agents_active(&agents), 3)
+
+	full_log_keeps_room_for_the_correction(t)
+	failed_correction_keeps_the_dispatch(t)
+}
+
+// The dispatch and its correction fit before an agent is started.
+@(private = "file")
+full_log_keeps_room_for_the_correction :: proc(t: ^testing.T) {
+	box: Ees_Box
+	if !ees_box_open(t, &box) {
+		return
+	}
+	defer ees_box_close(&box)
+	box.faults = {dispatch = true, launch = true}
+	testing.expect_value(t, ees_box_emit(&box, "e1").done, Ees_Done.Ok)
+	testing.expect_value(t, box.faults.spawned, 1)
+	lines := ees_box_log(&box)
+	testing.expect_value(t, strings.count(lines, "\n"), 2)
+	// The session of this run is one digit and room is asked for the longest.
+	room := len(lines) + runhome.MAX_NAME - 1
+
+	ees_box_write(t, &box, EES_MAX_LOG - room + 1, "")
+	testing.expect_value(t, ees_box_emit(&box, "e2").done, Ees_Done.Full)
+	testing.expect_value(t, box.faults.spawned, 1)
+	testing.expect_value(t, ees_box_size(&box), EES_MAX_LOG - room + 1)
+
+	ees_box_write(t, &box, EES_MAX_LOG - room, "")
+	shot := ees_box_emit(&box, "e2")
+	testing.expect_value(t, shot.done, Ees_Done.Ok)
+	testing.expect_value(t, shot.outcome[0], evs.Outcome.Failed)
+	testing.expect_value(t, box.faults.spawned, 2)
+	testing.expect(t, ees_box_size(&box) <= EES_MAX_LOG)
+	repeat := ees_box_emit(&box, "e2")
+	testing.expect(t, repeat.done == .Ok && repeat.duplicate[0])
+	testing.expect_value(t, repeat.outcome[0], evs.Outcome.Failed)
+	testing.expect_value(t, box.faults.spawned, 2)
+}
+
+@(private = "file")
+failed_correction_keeps_the_dispatch :: proc(t: ^testing.T) {
+	box: Ees_Box
+	if !ees_box_open(t, &box) {
+		return
+	}
+	defer ees_box_close(&box)
+	// The second append is the correction.
+	box.faults = {dispatch = true, launch = true, fail_append = 2, short = 10, error = .ENOSPC}
+	testing.expect_value(t, ees_box_emit(&box, "e1").done, Ees_Done.Uncorrected)
+	testing.expect_value(t, strings.count(ees_box_log(&box), "\n"), 1)
+	repeat := ees_box_emit(&box, "e1")
+	testing.expect(t, repeat.done == .Ok && repeat.duplicate[0])
+	testing.expect_value(t, repeat.outcome[0], evs.Outcome.Dispatched)
+	testing.expect_value(t, box.faults.spawned, 1)
+
+	// A dispatch that is not confirmed durable starts no agent.
+	box.faults = {dispatch = true, launch = true, fail_append = 1, sync = true}
+	testing.expect_value(t, ees_box_emit(&box, "e2").done, Ees_Done.Uncertain)
+	testing.expect(t, box.faults.failed_syncs == 1 && box.faults.write_errors == 0 && box.faults.cuts == 0)
+	testing.expect_value(t, box.faults.spawned, 0)
+	testing.expect_value(t, strings.count(ees_box_log(&box), "\n"), 2)
+	box.faults = {dispatch = true, launch = true}
+	again := ees_box_emit(&box, "e2")
+	testing.expect(t, again.done == .Ok && again.duplicate[0])
+	testing.expect_value(t, box.faults.spawned, 0)
+
+	// The correction is cut but the cut is not synced. The dispatch stays whole.
+	box.faults = {dispatch = true, launch = true, fail_append = 2, short = 10, error = .ENOSPC, sync = true}
+	testing.expect_value(t, ees_box_emit(&box, "e3").done, Ees_Done.Cut_Unconfirmed)
+	testing.expect(t, box.faults.short_writes == 1 && box.faults.write_errors == 1)
+	testing.expect(t, box.faults.cuts == 1 && box.faults.failed_syncs == 1)
+	testing.expect_value(t, box.faults.spawned, 1)
+	testing.expect_value(t, strings.count(ees_box_log(&box), "\n"), 3)
+	testing.expect(t, strings.has_suffix(ees_box_log(&box), "\n"))
+	box.faults = {dispatch = true, launch = true}
+	third := ees_box_emit(&box, "e3")
+	testing.expect(t, third.done == .Ok && third.duplicate[0])
+	testing.expect_value(t, third.outcome[0], evs.Outcome.Dispatched)
+	testing.expect_value(t, box.faults.spawned, 0)
 }
 
 // Refuses one allocation or growth, counted from one, and with sticky every
@@ -70,6 +149,21 @@ ees_refusing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignmen
 		}
 	}
 	return r.backing.procedure(r.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// lifetime: r outlives every value allocated through it.
+ees_refusing_allocator :: proc(r: ^Ees_Refusing) -> mem.Allocator {
+	return {ees_refusing_proc, r}
+}
+
+// The document of an event without a payload, from context.temp_allocator, so
+// that no counted allocator sees it.
+ees_empty_document :: proc() -> (doc: evs.Doc) {
+	text := `{}`
+	parsed: bool
+	doc, parsed = evs.parse(transmute([]u8)text, context.temp_allocator)
+	assert(parsed)
+	return
 }
 
 @(private = "file")
@@ -145,7 +239,12 @@ ees_offer_recorded :: proc(f: ^Ees_Folder, mode: evs.Mode, allocator: mem.Alloca
 	run := Ees_Run{config = &config, opts = {read_only = mode == .Emit}, mode = mode}
 	rules := []Ees_Rule{{id = "r", source = "s"}, {id = "fresh", source = "s"}}
 	envelope := evs.Envelope{source_id = "s", event_id = "a", occurred_at = 1}
-	items, _, done = ees_process(&run, rules, nil, envelope, EES_TEST_ENVELOPE, allocator)
+	events := ees_empty_document()
+	// lifetime: only the arena of the caller outlives this call. Nobody grows or
+	// frees items, so its allocator is not used again.
+	guard: Ees_Guard
+	_ = ees_guard_init(&guard, allocator)
+	items, _, done = ees_process(&run, rules, &events, envelope, EES_TEST_ENVELOPE, &guard)
 	return
 }
 
@@ -173,7 +272,7 @@ events_log_refuses_every_lost_copy_before_it_writes :: proc(t: ^testing.T) {
 				testing.expect(t, ees_log_size(t, &f) > len(text))
 				break
 			}
-			testing.expectf(t, done == .Log_Failed, "allocation %d: %v", fail_at, done)
+			testing.expectf(t, done == .Memory, "allocation %d: %v", fail_at, done)
 			testing.expectf(t, ees_log_size(t, &f) == len(text), "allocation %d wrote", fail_at)
 			if fail_at > 1000 {testing.fail_now(t, "the log never opened")}
 		}
@@ -189,7 +288,8 @@ events_log_never_grows_past_what_is_read_again :: proc(t: ^testing.T) {
 	arena: virtual.Arena
 	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
 	defer virtual.arena_destroy(&arena)
-	allocator := virtual.arena_allocator(&arena)
+	guard: Ees_Guard
+	allocator := ees_guard_init(&guard, virtual.arena_allocator(&arena))
 
 	// The record of rule r for the offered event.
 	r := evs.Receipt{receipt_id = "evt-1", event_id = "a", rule_id = "r", source_id = "s", envelope = EES_TEST_ENVELOPE, detail = "read-only", outcome = .Skipped}
@@ -199,19 +299,19 @@ events_log_never_grows_past_what_is_read_again :: proc(t: ^testing.T) {
 	// An exact fit reopens.
 	ees_put_blank_log(t, &f, evs.MAX_LOG_BYTES - length)
 	log: Ees_Log
-	testing.expect_value(t, ees_log_open(&log, f.fd, true, .Emit, nil, allocator), Ees_Done.Ok)
-	testing.expect(t, ees_log_append(&log, r, allocator))
-	testing.expect(t, !ees_log_append(&log, r, allocator))
+	testing.expect_value(t, ees_log_open(&log, f.fd, true, .Emit, nil, &guard), Ees_Done.Ok)
+	testing.expect_value(t, ees_log_append(&log, &guard, r), Ees_Append.Ok)
+	testing.expect_value(t, ees_log_append(&log, &guard, r), Ees_Append.Full)
 	ees_log_close(&log)
 	testing.expect_value(t, ees_log_size(t, &f), evs.MAX_LOG_BYTES)
 	reopened: Ees_Log
-	testing.expect_value(t, ees_log_open(&reopened, f.fd, true, .Emit, nil, allocator), Ees_Done.Ok)
+	testing.expect_value(t, ees_log_open(&reopened, f.fd, true, .Emit, nil, &guard), Ees_Done.Ok)
 	testing.expect_value(t, len(reopened.receipts), 1)
 	ees_log_close(&reopened)
 	// The duplicate is still answered when the log is full; the other rule has
 	// no room and writes nothing.
 	items, done := ees_offer_recorded(&f, .Emit, allocator)
-	testing.expect_value(t, done, Ees_Done.Log_Failed)
+	testing.expect_value(t, done, Ees_Done.Full)
 	if testing.expect_value(t, len(items), 1) {
 		testing.expect(t, items[0].duplicate)
 	}
@@ -224,10 +324,10 @@ events_log_never_grows_past_what_is_read_again :: proc(t: ^testing.T) {
 		line = {}
 		ees_put_blank_log(t, &f, evs.MAX_LOG_BYTES - short)
 		tight: Ees_Log
-		testing.expect_value(t, ees_log_open(&tight, f.fd, true, .Emit, nil, allocator), Ees_Done.Ok)
+		testing.expect_value(t, ees_log_open(&tight, f.fd, true, .Emit, nil, &guard), Ees_Done.Ok)
 		tight.needs_lf = short == length
-		testing.expect(t, !ees_log_append(&tight, r, allocator))
-		testing.expect(t, !ees_log_room(&tight, r, 2, allocator))
+		testing.expect_value(t, ees_log_append(&tight, &guard, r), Ees_Append.Full)
+		testing.expect_value(t, ees_log_room(&tight, &guard, r, r), Ees_Done.Full)
 		ees_log_close(&tight)
 		testing.expect_value(t, ees_log_size(t, &f), evs.MAX_LOG_BYTES - short)
 	}
@@ -236,12 +336,12 @@ events_log_never_grows_past_what_is_read_again :: proc(t: ^testing.T) {
 	free_all(allocator)
 	ees_put_blank_log(t, &f, evs.MAX_LOG_BYTES - length)
 	full: Ees_Log
-	testing.expect_value(t, ees_log_open(&full, f.fd, true, .Emit, nil, allocator), Ees_Done.Ok)
+	testing.expect_value(t, ees_log_open(&full, f.fd, true, .Emit, nil, &guard), Ees_Done.Ok)
 	defer ees_log_close(&full)
 	run: Ees_Run
 	run.agents.home = "/nonexistent-events-home"
 	receipt := r
-	testing.expect_value(t, ees_launch(&run, &full, &receipt, {launch = true, access = .Read_Only}, allocator), Ees_Done.Log_Failed)
+	testing.expect_value(t, ees_launch(&run, &full, &receipt, {launch = true, access = .Read_Only}, &guard), Ees_Done.Full)
 	testing.expect_value(t, ees_agents_active(&run.agents), 0)
 	testing.expect_value(t, ees_log_size(t, &f), evs.MAX_LOG_BYTES - length)
 }
@@ -323,7 +423,11 @@ ees_agent_run :: proc(run: ^Ees_Run, config: ^Ees_Config, f: ^Ees_Folder) {
 ees_offer_agent :: proc(run: ^Ees_Run, event: string, rule: string, envelope: string, allocator: mem.Allocator) -> (items: [dynamic]Ees_Item, done: Ees_Done) {
 	rules := []Ees_Rule{{id = rule, source = "s"}}
 	offered := evs.Envelope{source_id = "s", event_id = event, occurred_at = 1}
-	items, _, done = ees_process(run, rules, nil, offered, envelope, allocator)
+	events := ees_empty_document()
+	// lifetime: as in ees_offer_recorded.
+	guard: Ees_Guard
+	_ = ees_guard_init(&guard, allocator)
+	items, _, done = ees_process(run, rules, &events, offered, envelope, &guard)
 	return
 }
 
@@ -430,26 +534,30 @@ ees_padded_envelope :: proc(size: int, allocator: mem.Allocator) -> string {
 @(private = "file")
 EES_ESCAPED_ID :: "a\"\\\n\x01"
 
-// An envelope and a rule id with which the first line of a dispatch fills its
-// buffer exactly, so that the last line feed has to grow it. capacity is that
-// of the full buffer.
+// An envelope and a rule id with which the larger record of a launch fills the
+// line buffer exactly, so that the reserve of the two line feeds has to grow it.
+// capacity is that of the full buffer. The records are those that the host asks
+// room for: the longest run number and the correction.
 @(private = "file")
 ees_full_line :: proc(allocator: mem.Allocator) -> (envelope, rule: string, capacity: int, found: bool) {
 	rules := strings.repeat("r", 1024, allocator)
+	longest := strings.repeat("9", runhome.MAX_NAME, allocator)
 	for size in 0 ..< 256 {
 		envelope = ees_padded_envelope(size, allocator)
 		for length in 1 ..= len(rules) {
 			rule = rules[:length]
 			id := evs.receipt_id("s", EES_ESCAPED_ID, rule)
-			// The dispatched receipt of the first run of a home.
-			r := evs.Receipt{receipt_id = string(id[:]), event_id = EES_ESCAPED_ID, rule_id = rule, source_id = "s", envelope = envelope, outcome = .Dispatched, detail = "1", agent_access = .Read_Only}
+			r := evs.Receipt{receipt_id = string(id[:]), event_id = EES_ESCAPED_ID, rule_id = rule, source_id = "s", envelope = envelope, outcome = .Dispatched, detail = longest, agent_access = .Read_Only}
 			line := evs.writer(context.allocator)
 			defer delete(line.bytes)
-			// The history lacks its line feed.
-			evs.put(&line, "\n")
 			evs.render_receipt(&line, r)
-			if len(line.bytes) == cap(line.bytes) {
-				return envelope, rule, cap(line.bytes), true
+			largest := len(line.bytes)
+			clear(&line.bytes)
+			r.outcome, r.detail, r.agent_access = .Failed, "agent run was not recorded", .None
+			evs.render_receipt(&line, r)
+			largest = max(largest, len(line.bytes))
+			if largest == cap(line.bytes) {
+				return envelope, rule, largest, true
 			}
 		}
 	}
@@ -498,7 +606,7 @@ events_dispatch_is_recorded_whole_before_its_one_start :: proc(t: ^testing.T) {
 			ees_agents_finish(&run.agents, false)
 			log := ees_read(t, &f, "receipts.jsonl")
 			starts := ees_starts(t, &f)
-			if each.history != "" && r.refused && r.old_size == full_capacity && r.size == 2 * full_capacity + 8 {
+			if each.history != "" && r.refused && r.old_size == full_capacity && r.size == full_capacity + 2 {
 				last_feed = true
 				testing.expect_value(t, log, each.history)
 			}
@@ -516,7 +624,7 @@ events_dispatch_is_recorded_whole_before_its_one_start :: proc(t: ^testing.T) {
 			if log == each.history {
 				// Nothing was published, so a retry dispatches once.
 				unwritten = true
-				testing.expectf(t, done == .Log_Failed && starts == 0, "allocation %d: %v, %d starts", fail_at, done, starts)
+				testing.expectf(t, done == .Memory && starts == 0, "allocation %d: %v, %d starts", fail_at, done, starts)
 				again, settled := ees_offer_agent(&run, EES_ESCAPED_ID, each.rule, each.envelope, healthy)
 				ees_agents_finish(&run.agents, false)
 				testing.expect_value(t, settled, Ees_Done.Ok)
@@ -530,7 +638,7 @@ events_dispatch_is_recorded_whole_before_its_one_start :: proc(t: ^testing.T) {
 			correction := strings.contains(log, `"kind":"failed"`)
 			if log != each.history && !correction {
 				retained ||= starts == 0
-				testing.expectf(t, done == .Log_Failed, "allocation %d: %v with an uncorrected dispatch", fail_at, done)
+				testing.expectf(t, done == .Uncorrected, "allocation %d: %v with an uncorrected dispatch", fail_at, done)
 			}
 			if correction && starts == 0 {
 				corrected = true
@@ -547,8 +655,12 @@ events_dispatch_is_recorded_whole_before_its_one_start :: proc(t: ^testing.T) {
 			testing.expect_value(t, ees_starts(t, &f), starts)
 		}
 	}
-	testing.expect(t, unwritten && corrected && retained)
-	testing.expect(t, last_feed, "the growth for the last line feed was not refused")
+	testing.expect(t, unwritten && corrected)
+	// The room of the correction is held before the first write, so no refusal
+	// leaves a dispatch uncorrected. failed_correction_keeps_the_dispatch covers
+	// a correction that the disk refuses.
+	testing.expect(t, !retained)
+	testing.expect(t, last_feed, "the reserve of the line feeds was not refused")
 }
 
 // Counts the requests of at least floor bytes, the size of the history lists.
@@ -583,6 +695,8 @@ events_history_storage_is_reserved_once :: proc(t: ^testing.T) {
 
 	PRIOR :: 512
 	config := Ees_Config{root_fd = f.fd}
+	events := ees_empty_document()
+	guard: Ees_Guard
 	for fresh in ([2]int{512, 1024}) {
 		free_all(allocator)
 		// PRIOR dispatched keys and a correction of the first.
@@ -603,7 +717,8 @@ events_history_storage_is_reserved_once :: proc(t: ^testing.T) {
 		run := Ees_Run{config = &config, opts = {read_only = true}, mode = .Emit}
 		counted := Ees_Large{backing = allocator, floor = PRIOR * size_of(evs.Key)}
 		envelope := evs.Envelope{source_id = "s", event_id = "a", occurred_at = 1}
-		items, _, done := ees_process(&run, rules, nil, envelope, EES_TEST_ENVELOPE, mem.Allocator{ees_large_proc, &counted})
+		_ = ees_guard_init(&guard, {ees_large_proc, &counted})
+		items, _, done := ees_process(&run, rules, &events, envelope, EES_TEST_ENVELOPE, &guard)
 		testing.expect_value(t, done, Ees_Done.Ok)
 		if !testing.expect_value(t, len(items), 1 + fresh) {return}
 		testing.expect(t, items[0].duplicate)
@@ -623,14 +738,15 @@ events_history_storage_is_reserved_once :: proc(t: ^testing.T) {
 		if fail_at > 100 {testing.fail_now(t, "the event was never processed")}
 		free_all(allocator)
 		r := Ees_Refusing{backing = allocator, fail_at = fail_at}
-		items, _, done := ees_process(&run, rules, nil, envelope, EES_TEST_ENVELOPE, mem.Allocator{ees_refusing_proc, &r})
+		_ = ees_guard_init(&guard, ees_refusing_allocator(&r))
+		items, _, done := ees_process(&run, rules, &events, envelope, EES_TEST_ENVELOPE, &guard)
 		testing.expect_value(t, ees_read(t, &f, "receipts.jsonl"), "")
 		if !r.refused {
 			testing.expect_value(t, done, Ees_Done.Ok)
 			testing.expect_value(t, len(items), 2)
 			break
 		}
-		testing.expectf(t, done == .Log_Failed, "allocation %d: %v", fail_at, done)
+		testing.expectf(t, done == .Memory, "allocation %d: %v", fail_at, done)
 	}
 }
 
@@ -913,8 +1029,10 @@ events_schedule_offers_again_after_a_held_log_without_a_free_slot :: proc(t: ^te
 	if !testing.expect(t, plain_ok) {return}
 	defer ees_scheduled_free(plain)
 	row := &plain.schedules.rows[0]
+	guard: Ees_Guard
+	_ = ees_guard_init(&guard, allocator)
 	holder: Ees_Log
-	testing.expect_value(t, ees_log_open(&holder, f.fd, true, .Emit, nil, allocator), Ees_Done.Ok)
+	testing.expect_value(t, ees_log_open(&holder, f.fd, true, .Emit, nil, &guard), Ees_Done.Ok)
 	ees_pass(plain, allocator)
 	testing.expect_value(t, ees_read(t, &f, "receipts.jsonl"), EES_UNRELATED + "\n")
 	testing.expect(t, row.state.has_current && !row.state.blocked)
@@ -987,8 +1105,10 @@ events_server_answers_busy_and_records_once_after_release :: proc(t: ^testing.T)
 	allocator := virtual.arena_allocator(&arena)
 
 	// Another open file description holds the lock, as another process would.
+	guard: Ees_Guard
+	_ = ees_guard_init(&guard, allocator)
 	holder: Ees_Log
-	testing.expect_value(t, ees_log_open(&holder, f.fd, true, .Emit, nil, allocator), Ees_Done.Ok)
+	testing.expect_value(t, ees_log_open(&holder, f.fd, true, .Emit, nil, &guard), Ees_Done.Ok)
 	items, done := ees_offer_recorded(&f, .Serve, allocator)
 	testing.expect_value(t, done, Ees_Done.Contended)
 	testing.expect_value(t, len(items), 0)

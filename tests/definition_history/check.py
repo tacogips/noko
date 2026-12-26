@@ -16,6 +16,10 @@ import sqlite3
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from workflow_process import ScriptedTests, test_build, test_launches, test_run  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1] / "web_editor"))
+from judgments import Verdicts, declared_tests, one_summary, unit_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path("tests/definition_history")
@@ -33,6 +37,12 @@ web = load("graphql_web_cli", "tests/graphql_web_host/cli.py")
 
 require, run, RUN = edits.require, edits.run, edits.RUN
 CATALOG_TEST = "odin/catalog/definition_history_darwin_test.odin"
+CATALOG_TESTS = ("definition_history_orders_movement_and_resets", "definition_history_follows_cleanup_and_deletion",
+                 "definition_history_damaged_store_fails_closed",
+                 "definition_history_allocation_failure_returns_nothing",
+                 "definition_history_prefixes_over_the_largest_page",
+                 "definition_publication_records_audited_branch_starts",
+                 "definition_history_audit_upgrade_keeps_rows_and_fails_closed")
 COMMAND_TESTS = ("definition_public_catalog_lifecycle", "definition_public_history_projects_every_row",
                  "web_history_public_reads_one_granted_catalog", "web_history_projection_follows_the_principal_policy",
                  "web_history_grant_refuses_unsafe_roots")
@@ -62,18 +72,64 @@ def boundaries():
                         "--require", "odin/definitionretention", "--forbid", "odin/catalog", "--forbid", "odin/cmd"])
 
 
-def unit():
-    catalog = re.findall(r"^@\(test\)\s*\n(\w+)\s*::\s*proc", (ROOT / CATALOG_TEST).read_text(), re.M)
-    require(len(catalog) == 7, "the catalog history tests changed in number")
-    suites = (("odin/catalog", ["catalog." + n for n in catalog], []),
-              ("odin/cmd/noko", ["main." + n for n in COMMAND_TESTS], ["-vet-packages:main"]))
+def unit(run=run, root=RUN, source=ROOT / CATALOG_TEST):
+    declared = declared_tests([source])
+    require(declared is not None and sorted(declared) == sorted(CATALOG_TESTS),
+            "the catalog history tests are not the pinned ones")
     for mode in check_modes.select(("none", "speed")):
-        for package, names, extra in suites:
+        for package, names, extra in SUITES:
             label = f"unit-{Path(package).name}-{mode}"
-            out = run(label, ["odin", "test", package, "-vet", f"-o:{mode}", *edits.MEMORY, *extra,
-                              "-define:ODIN_TEST_NAMES=" + ",".join(names), f"-out:{RUN}/{label}"])
-            require(re.search(rf"Finished {len(names)} tests?\b", out) and "All tests were successful" in out,
-                    f"{label} did not finish exactly {len(names)} tests")
+            test_build(run, f"build-{label}", package, root / label,
+                       ["-vet", f"-o:{mode}", *edits.MEMORY, *extra])
+            text, _ = test_run(run, label, root / label, names, len(names))
+            require(one_summary(text, len(names)), f"{label} did not finish exactly {len(names)} tests")
+
+
+SUITES = (("odin/catalog", tuple("catalog." + n for n in CATALOG_TESTS), ()),
+          ("odin/cmd/noko", tuple("main." + n for n in COMMAND_TESTS), ("-vet-packages:main",)))
+
+
+def check_units():
+    """The unit stage launches the pinned tests and refuses what it must, before
+    anything is compiled."""
+    modes = check_modes.select(("none", "speed"))
+    labels = [f"unit-{Path(package).name}-{mode}" for mode in modes for package, _, _ in SUITES]
+    controls = RUN / "controls-history"
+    controls.mkdir()
+
+    def scripted(**faults):
+        return Verdicts(ScriptedTests(require, {}, **faults))
+
+    expected = {(package, f"-o:{mode}"): [names] for mode in modes for package, names, _ in SUITES}
+    unit_controls(require, lambda run: unit(run, controls), scripted, expected, test_launches, labels)
+
+    clean = (ROOT / CATALOG_TEST).read_text()
+    last = f"@(test)\n{CATALOG_TESTS[2]} ::"
+    require(clean.count(last) == 1, "the damaged store test moved")
+    changed = {
+        "replaced": clean.replace(CATALOG_TESTS[2], "definition_history_substitute"),
+        "duplicated": clean + f"\n@(test)\n{CATALOG_TESTS[2]} :: proc(t: ^testing.T) {{\n}}\n",
+        "removed": clean.replace(last, f"{CATALOG_TESTS[2]} ::"),
+        "added": clean + "\n@(test)\ndefinition_history_extra :: proc(t: ^testing.T) {\n}\n",
+        "split": clean + "\n@(\n    test,\n)\ndefinition_history_split :: proc(t: ^testing.T) {\n}\n",
+    }
+    for what, text in changed.items():
+        path = controls / f"{what}.odin"
+        path.write_text(text)
+        recorder = scripted()
+        try:
+            unit(recorder, controls, path)
+        except SystemExit:
+            require(not recorder.commands, f"a {what} catalog test ran a command")
+        else:
+            require(False, f"a {what} catalog test was accepted")
+    # Declaration order and private helpers do not matter.
+    path = controls / "reordered.odin"
+    path.write_text('package catalog\n\n@(private = "file")\nhelper :: proc() {}\n\n'
+                    + "".join(f"@(test)\n{name} :: proc(t: ^testing.T) {{\n}}\n" for name in reversed(CATALOG_TESTS)))
+    recorder = scripted()
+    unit(recorder, controls, path)
+    require(test_launches(recorder.test_commands()) == expected, "a reordered catalog file changed the selection")
 
 
 def model():
@@ -593,6 +649,7 @@ def processes():
 
 def main():
     os.chdir(ROOT)
+    check_units()
     boundaries()
     edits.lean(str(HERE / "History.lean"), "DefinitionHistory", 7)
     unit()

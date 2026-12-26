@@ -236,6 +236,15 @@ assemble :: proc(
 		}
 	}
 	data.working = active
+	// A menu entry must open something: an agent that can be selected, on a
+	// topic that is shown and can be selected.
+	for i in active {
+		if data.menu_n == len(data.menu) {break}
+		agent := &agent_rows[i]
+		if agent.key == 0 || agent.topic < 0 || rows[agent.topic].key == 0 {continue}
+		data.menu[data.menu_n] = i
+		data.menu_n += 1
+	}
 
 	// Two passes and no sort: count, then fill in input order.
 	counts, nerr := make([][Group]int, shown, scratch)

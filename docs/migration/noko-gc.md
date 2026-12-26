@@ -799,14 +799,30 @@ command, `check_modes` for every compile mode, private run directory. Stages in 
 1. `deps.py`: `remove` requires `odin/gcsweep` and `odin/gcsweep/local`, forbids `odin/cmd`,
    `odin/runhost`, `odin/memory`, `odin/adapter`, `vendor/miko`; `odin/gcsweep` and
    `odin/gcsweep/local` forbid `odin/gcsweep/remove`; `odin/cmd/noko` requires `remove`.
-2. Text rule: every `DELETE FROM`, `UPDATE` and `INSERT INTO` literal in the production files of
-   `remove` names a table of 6.4 (steps 5 to 7 and 10) or a message
-   tombstone table. Lines of the trigger constants (`CREATE TRIGGER`) are left out. An unlisted table fails the gate (N12).
+2. Statement rule: the SQL of every string literal in the production files of `remove` is read
+   (Odin escapes decoded, unknown ones refused, SQL comments blank). The tables written must be
+   exactly the closed set of the gate; any other write or schema change fails it (N12). The
+   generated fences must stay as written. Controls in the gate use a synthetic inventory.
 3. Lean proof, with the check for `sorry`, `axiom` and `admit`.
 4. Quint check, exact witness set, invariant run, both negative controls.
 5. Pure tests, exactly 13. Native tests with `GCDELETE_FAULTS=true`, exactly 12.
 6. The mutants.
 7. The CLI build and `tests/gcsweep/check.py`.
+
+Both gc gates and the harness own their processes through `scripts/noko_children.py`: a harness
+run has one budget, every real child is started only while its whole 1800 s allowance and a
+cleanup margin are left, and a timeout stops the process group and is written to the log.
+SIGTERM and SIGINT are only recorded while children are owned, and raised after cleanup. A group
+is signalled at most once and only while its leader is known to be unreaped. A failed concurrent
+run prints each child's status and streams, marked incomplete where they are.
+
+A child started in its own session cannot be reached by stopping its parent's group, so only the
+two gates, which nothing supervises, start one. Each gate runs the supervision controls once, as
+its own statement ahead of the harness, and owns the real timeout fixture directly. The harness
+runs none of them and every child it starts stays in its group. `require_gate_controls` reads both
+gates and the harness and refuses a moved or missing control. A log that cannot be written is
+reported on the error stream with its path and cause and marked incomplete. It does not replace a
+failure or request that is already leaving; a run with no other failure fails with it.
 
 ## 13. Scope and open items
 

@@ -9,6 +9,8 @@ package runhost
 // grant or second driver exists here.
 
 import fr "../flowrun"
+import rs "../runstate"
+import st "../runstore"
 import "core:mem"
 
 Pinned_Run :: struct {
@@ -35,7 +37,30 @@ Pinned_Cancel :: enum u8 {
 	Requested, // a live owner holds the run and the marker is placed
 	Settled, // the saved state is terminal, read it with pinned_observe
 	Unavailable, // no journal or a busy store, nothing was written
-	Failed,
+	Failed, // also: the saved run is not the selected plan, nothing was written
+}
+
+// The selected plan of one instance.
+Plan_Pin :: struct {
+	revision, instance: [32]u8,
+}
+
+// Only the ordinary Plan_1 binding of exactly this run, definition and
+// instance matches. The policy digest of that version binds the instance.
+@(private)
+selected_plan_matches :: proc(info: Binding_Info, run_id: u64, pin: Plan_Pin) -> bool {
+	return info.version == .Plan_1 && info.header.identity.run_id == run_id &&
+		info.header.identity.definition == pin.revision && binding_policy_ok(info, pin.instance)
+}
+
+// Whether a request may act on these binding bytes. A request without a
+// selected plan acts on any.
+@(private)
+selected_binding_ok :: proc(req: Request, binding: []u8) -> bool {
+	pin, selected := req.selected.?
+	if !selected {return true}
+	info, ok := decode_binding_info(binding)
+	return ok && selected_plan_matches(info, req.run_id, pin)
 }
 
 // The digests of a source these commands can run. Agents, questions and every
@@ -103,19 +128,18 @@ pinned_journaled :: proc(root: string, run_id: u64) -> bool {
 	return exists && !uncertain
 }
 
-// Read only. A terminal answer needs the receipt, the journal head and chain,
-// the definition digest and the plan instance pin to agree.
-pinned_observe :: proc(root: string, run_id: u64, revision, instance: [32]u8) -> Pinned_End {
-	exists, uncertain := pinned_journal(root, run_id)
-	if uncertain { return .Unconfirmed }
-	if !exists { return .Unstarted }
-	receipt, reason := session_read(root, run_id)
-	if reason != .None { return .Unconfirmed }
-	info, ok := decode_binding_info(receipt.binding[:])
-	if !ok || info.version != .Plan_1 || info.header.identity.definition != revision || !binding_policy_ok(info, instance) {
-		return .Unconfirmed
-	}
-	#partial switch receipt.terminal.cause {
+// Every terminal fact of one run, all from the same confirmed receipt. cause,
+// revision and chain are zero unless end is a terminal one.
+Pinned_Terminal :: struct {
+	end:      Pinned_End,
+	cause:    rs.Cause,
+	revision: u64,
+	chain:    [32]u8,
+}
+
+@(private)
+pinned_end :: proc(cause: rs.Cause) -> Pinned_End {
+	#partial switch cause {
 	case .None: return .Unconfirmed
 	case .Succeeded: return .Completed
 	case .Cancelled: return .Cancelled
@@ -123,12 +147,54 @@ pinned_observe :: proc(root: string, run_id: u64, revision, instance: [32]u8) ->
 	return .Failed
 }
 
+// Read only. A terminal answer needs the receipt, the journal head and chain,
+// the definition digest and the plan instance pin to agree. One confirmed read
+// answers all of it, so a caller needs no second read for the receipt facts.
+pinned_terminal :: proc(root: string, run_id: u64, revision, instance: [32]u8) -> Pinned_Terminal {
+	return pinned_confirm(root, run_id, {revision, instance}, nil, nil)
+}
+
+// The observer sees each frame of the one confirmed walk, as in session_read.
+@(private)
+pinned_confirm :: proc(root: string, run_id: u64, pin: Plan_Pin, observe: st.Observer, observe_ctx: rawptr) -> Pinned_Terminal {
+	exists, uncertain := pinned_journal(root, run_id)
+	if uncertain { return {end = .Unconfirmed} }
+	if !exists { return {end = .Unstarted} }
+	receipt, reason := session_read_observed(root, run_id, observe, observe_ctx)
+	if reason != .None { return {end = .Unconfirmed} }
+	info, ok := decode_binding_info(receipt.binding[:])
+	if !ok || !selected_plan_matches(info, run_id, pin) {return {end = .Unconfirmed}}
+	end := pinned_end(receipt.terminal.cause)
+	if end == .Unconfirmed {return {end = .Unconfirmed}}
+	return {end, receipt.terminal.cause, receipt.revision, receipt.chain}
+}
+
+// pinned_terminal for callers that only need the end.
+pinned_observe :: proc(root: string, run_id: u64, revision, instance: [32]u8) -> Pinned_End {
+	return pinned_terminal(root, run_id, revision, instance).end
+}
+
+// Cancels whatever run the id names. Callers that selected a plan use
+// pinned_cancel_checked.
 pinned_cancel :: proc(root: string, run_id: u64, a: mem.Allocator) -> Pinned_Cancel {
+	return cancel_request(root, run_id, nil, native_platform(), a)
+}
+
+// pinned_cancel bound to the selected plan. Both pins travel with the request
+// and are compared with the binding under the owner and before the busy
+// marker, so a run of another definition or instance under the same id is
+// left untouched.
+pinned_cancel_checked :: proc(root: string, run_id: u64, revision, instance: [32]u8, a: mem.Allocator) -> Pinned_Cancel {
+	return cancel_request(root, run_id, Plan_Pin{revision, instance}, native_platform(), a)
+}
+
+@(private)
+cancel_request :: proc(root: string, run_id: u64, selected: Maybe(Plan_Pin), platform: Platform, a: mem.Allocator) -> Pinned_Cancel {
 	exists, uncertain := pinned_journal(root, run_id)
 	if uncertain || !exists { return .Unavailable }
-	req := Request{op = .Cancel, verb = operation_name(.Cancel), root = root, run_id = run_id}
+	req := Request{op = .Cancel, verb = operation_name(.Cancel), root = root, run_id = run_id, selected = selected}
 	out: Report
-	_ = execute(req, native_platform(), a, &out)
+	_ = execute(req, platform, a, &out)
 	#partial switch out.kind {
 	case .Pending_Cancel: return .Requested
 	case .View_Report: return .Settled if out.view.has_terminal else .Failed

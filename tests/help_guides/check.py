@@ -29,16 +29,18 @@ WORKERS = 3
 ACTIONS = """list show register import export update delete activate deactivate checkout create consolidate
 self-improve catalog versions version restore definition inspect usage validate manifest package run
 review-run status cancel resume continue reconcile rerun run-child resume-child cancel-child model manager
-git-finalize serve""".split()
+git-finalize convert serve""".split()
 
 GRAPHQL = """execute document schema session inspect-session workflow-session session-health session-progress
 manager-session send-manager-message replay-communication retry-communication retry-communication-delivery"""
 
 WORDS = {word: actions.split() for word, actions in {
     "ai": "run quota",
+    "apple": "permissions status request calendar sources list events reminders notes accounts folders get search mail mailboxes messages create update delete replace move create-folder delete-folder set-read set-flagged notifications post alarms toggle",
     "auth": "invite users revoke-user revoke-key",
     "board": "create move locate unlocate status comment promote list show view link",
     "cache": "configure put get keys protect reconcile maintain delete prune",
+    "calendar": "calendars events event free-busy graphql raw-api create update delete",
     "call-step": "",
     "config": "path show init validate set",
     "connector": "list create install inspect activate resolve invoke revoke remove upgrade",
@@ -48,6 +50,7 @@ WORDS = {word: actions.split() for word, actions in {
     "environment": "status reload session",
     "events": "init receive replay deliver ack reconcile occurrence schedules validate emit serve list replies",
     "gc": "",
+    "gdocs": "document spreadsheet values developer-metadata about changes shared-drives files permissions comments replies revisions sheet folders get get-by-data-filter batch-get batch-get-by-data-filter search start-token list download export create batch-update copy-to append update clear batch-clear batch-clear-by-data-filter batch-update-by-data-filter upload copy rename move trash untrash delete",
     "gmail": "message messages collect resume digest profile labels thread threads attachment",
     "google": "auth login accounts status refresh logout revoke",
     "gql": GRAPHQL,
@@ -60,6 +63,7 @@ WORDS = {word: actions.split() for word, actions in {
     "mesh": "init peer serve nodes telemetry delegate-policy",
     "model": "list show refresh default",
     "node": "list search run install",
+    "notion": "auth login accounts logout searchPages searchDataSources page pageMarkdown pageProperty block blockChildren findChildPage fileUpload downloadBlockFile downloadBlockImage database dataSource queryDataSource comments comment createPage updatePage archivePage restorePage appendBlocks updateBlock deleteBlock updateMarkdown createFileUpload createAttachmentUpload ensurePagePath uploadLocalFile publishPage",
     "package": "init validate list status pack search registry publish install ci update remove checkout sync run temp-run",
     "pdf": "info pages text outline validate attachments images extract-attachments extract-images",
     "plugin": "list enable disable log install link unlink uninstall update trust search download action exec config config-dir",
@@ -133,6 +137,32 @@ def word_problems(texts):
             if not holds_word(texts.get(word, ""), action)]
 
 
+# The promise of the old report-only build. gc deletes with --yes, so no text may
+# make it, whatever else it says.
+GC_OLD_PROMISE = re.compile(r"removes? nothing|deletes? nothing|nothing in any mode|never (removes|deletes) anything", re.I)
+GC_ROOT_LINE = "Preview expired local storage, or delete it with --yes."
+GC_WARNINGS = ("--yes", "--dry-run", "preview", "cannot be recovered")
+
+
+def gc_problems(body, root_line):
+    """What the gc guide body and its root summary get wrong about deletion."""
+    problems = []
+    for what, text in (("guide", body), ("root line", root_line)):
+        if GC_OLD_PROMISE.search(text):
+            problems.append(f"{what} promises that nothing is deleted")
+    flat = " ".join(body.split())
+    problems.extend(f"guide lacks {word}" for word in GC_WARNINGS if word not in flat)
+    if root_line != GC_ROOT_LINE:
+        problems.append("root line differs")
+    return problems
+
+
+def gc_summary():
+    table = (ROOT / "odin/guides/guides.odin").read_text()
+    found = re.search(r'\{"gc", "([^"]*)"', table)
+    return found.group(1) if found else ""
+
+
 def guide_texts():
     return {path.stem: path.read_text() for path in TEXTS.glob("*.md")}
 
@@ -143,6 +173,8 @@ def source():
     check(not problems, "main.odin, the words and the guide files agree", problems)
     missing = word_problems(texts)
     check(not missing, "every expected word is in its guide", missing)
+    wrong = gc_problems(texts.get("gc", ""), gc_summary())
+    check(not wrong, "the gc guide and root line warn about deletion", wrong)
 
 
 def private_dir(parent, name):
@@ -188,6 +220,12 @@ def run(noko, work):
         check((other.returncode, other.stdout, other.stderr) == (0, root.stdout, b""), f"{args} equals help", shown(other))
     for word in WORDS:
         check(f"\n- `{word}`: ".encode() in root.stdout, f"root lists {word}")
+
+    # What the built command prints, not only what the files hold.
+    line = re.search(r"\n- `gc`: ([^\n]*)", root.stdout.decode())
+    for form, shown_text in (("help gc", call("help", "gc")), ("gc --skill", call("gc", "--skill"))):
+        wrong = gc_problems(shown_text.stdout.decode(), line.group(1) if line else "")
+        check(shown_text.returncode == 0 and not wrong, f"{form} warns about deletion", wrong)
 
     for args in (("help", "nosuch-canary"), ("help", "a", "b")):
         result = call(*args)
@@ -296,9 +334,22 @@ def controls(work):
     problems = dispatch_problems(seeded, texts)
     check(any("zzcommand" in problem for problem in problems), "new_command is noticed", problems)
 
+    # The old promise is noticed even beside both flags.
+    seeded_gc = texts["gc"] + "\nThis build removes nothing in any mode.\n"
+    check(gc_problems(seeded_gc, GC_ROOT_LINE) == ["guide promises that nothing is deleted"],
+          "old_promise is noticed", gc_problems(seeded_gc, GC_ROOT_LINE))
+    check(gc_problems(texts["gc"], "Report expired local storage and remove nothing.")
+          == ["root line promises that nothing is deleted", "root line differs"], "old_summary is noticed")
+
     check(not word_problems(texts), "the unchanged guides hold every word")
     lost = dict(texts, session=re.sub(r"(?<![a-z0-9-])lineage(?![a-z0-9-])", "x", texts["session"]))
     check(word_problems(lost) == ["session lineage"], "lost_action is noticed", word_problems(lost))
+    # A connector write and the conversion action cannot drop out of their guides.
+    for word, action in (("notion", "publishPage"), ("gdocs", "untrash"), ("apple", "set-flagged"),
+                         ("calendar", "free-busy"), ("workflow", "convert")):
+        lost = dict(texts)
+        lost[word] = re.sub(rf"(?<![a-z0-9-]){action}(?![a-z0-9-])", "x", texts[word])
+        check(word_problems(lost) == [f"{word} {action}"], f"lost {word} {action} is noticed", word_problems(lost))
 
 
 def main():

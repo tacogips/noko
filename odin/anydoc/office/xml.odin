@@ -27,6 +27,7 @@ Xml :: struct {
 	data:  []u8,
 	pos:   int,
 	depth: int, // open elements after the last token
+	checked: bool, // every character of this data was already validated
 }
 
 // Skips one BOM. False unless the whole part is UTF-8.
@@ -246,4 +247,15 @@ reference :: proc(c: ^Chars) -> (r: rune, ok: bool) {
 	if digits == 0 || i >= len(rest) {return 0, false}
 	c.pos += i + 1
 	return rune(value), true
+}
+
+// Text that is not printed still has to be XML characters.
+@(private)
+token_valid :: proc(t: Token) -> bool {
+	c := chars_of(t)
+	for {
+		_, ok, end := chars_next(&c)
+		if end {return true}
+		if !ok {return false}
+	}
 }

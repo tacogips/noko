@@ -5,7 +5,8 @@
 --   3. A segment is emitted exactly when voiced length reaches the minimum,
 --      and speech ends a segment only when it is full.
 --   4. The idle suffix is shorter than the maximum, a take is positive and
---      bounded, and splitting a run conserves every sample.
+--      bounded, and a split speech run with enough fuel consumes every sample
+--      in positive bounded takes, the first within the remaining space.
 -- Levels are modelled as naturals. Floating point RMS, encoding and operating
 -- system behavior are checked by native tests and are out of scope here.
 
@@ -95,36 +96,120 @@ def total : List Nat → Nat
   | [] => 0
   | head :: rest => head + total rest
 
-/-- The takes of one speech run. A full segment restarts at zero. -/
-def takes (maximum : Nat) : Nat → Nat → Nat → List Nat
-  | 0, _, rem => [rem]
-  | fuel + 1, used, rem =>
-    if rem = 0 then []
-    else if used + takeLen maximum used rem = maximum then
-      takeLen maximum used rem :: takes maximum fuel 0 (rem - takeLen maximum used rem)
-    else [takeLen maximum used rem]
+/-- The takes of one speech run and the samples it has not consumed. A full
+segment restarts at zero. Fuel only bounds the recursion: what is left when it
+runs out is left over, never a take. -/
+structure Split where
+  takes : List Nat
+  left : Nat
+  deriving DecidableEq
 
-theorem takes_conserve (maximum : Nat) :
-    ∀ fuel used rem, used ≤ maximum → total (takes maximum fuel used rem) = rem
-  | 0, used, rem, _ => by simp only [takes, total, Nat.add_zero]
-  | fuel + 1, used, rem, within => by
-    have later := takes_conserve maximum fuel 0 (rem - takeLen maximum used rem) (Nat.zero_le maximum)
-    unfold takes
+def splitRun (maximum : Nat) : Nat → Nat → Nat → Split
+  | 0, _, rem => ⟨[], rem⟩
+  | fuel + 1, used, rem =>
+    if rem = 0 then ⟨[], 0⟩
+    else if used + takeLen maximum used rem = maximum then
+      let later := splitRun maximum fuel 0 (rem - takeLen maximum used rem)
+      ⟨takeLen maximum used rem :: later.takes, later.left⟩
+    else ⟨[takeLen maximum used rem], rem - takeLen maximum used rem⟩
+
+theorem split_accounts (maximum : Nat) :
+    ∀ fuel used rem, total (splitRun maximum fuel used rem).takes + (splitRun maximum fuel used rem).left = rem
+  | 0, _, rem => by simp only [splitRun, total, Nat.zero_add]
+  | fuel + 1, used, rem => by
+    have later := split_accounts maximum fuel 0 (rem - takeLen maximum used rem)
+    have le : takeLen maximum used rem ≤ rem := by unfold takeLen; omega
+    unfold splitRun
     split
     · next empty =>
-      simp only [empty, total]
+      show 0 + 0 = rem
+      omega
     · split
-      · next full =>
-        simp only [total]
-        rw [later]
-        unfold takeLen
+      · show takeLen maximum used rem + total (splitRun maximum fuel 0 (rem - takeLen maximum used rem)).takes
+            + (splitRun maximum fuel 0 (rem - takeLen maximum used rem)).left = rem
         omega
+      · show takeLen maximum used rem + 0 + (rem - takeLen maximum used rem) = rem
+        omega
+
+/-- Fuel of at least the remaining samples consumes all of them. -/
+theorem split_completes (maximum : Nat) (positive : 0 < maximum) :
+    ∀ fuel used rem, used < maximum → rem ≤ fuel → (splitRun maximum fuel used rem).left = 0
+  | 0, _, rem, _, enough => by
+    show rem = 0
+    omega
+  | fuel + 1, used, rem, room, enough => by
+    unfold splitRun
+    split
+    · rfl
+    · next nonempty =>
+      have some_taken := take_positive maximum used rem room (by omega)
+      split
+      · exact split_completes maximum positive fuel 0 (rem - takeLen maximum used rem) positive (by omega)
       · next short =>
-        simp only [total]
+        show rem - takeLen maximum used rem = 0
         unfold takeLen at short ⊢
         omega
 
-example : takes 240 4 160 320 = [80, 240] := by decide
-example : total (takes 240 4 0 480) = 480 := by decide
+theorem split_takes_bounded (maximum : Nat) (positive : 0 < maximum) :
+    ∀ fuel used rem, used < maximum → ∀ x ∈ (splitRun maximum fuel used rem).takes, 0 < x ∧ x ≤ maximum
+  | 0, _, rem, _, x, member => by
+    have none : x ∈ ([] : List Nat) := member
+    cases none
+  | fuel + 1, used, rem, room, x, member => by
+    unfold splitRun at member
+    split at member
+    · have none : x ∈ ([] : List Nat) := member
+      cases none
+    · next nonempty =>
+      have some_taken := take_positive maximum used rem room (by omega)
+      have fits : takeLen maximum used rem ≤ maximum := by unfold takeLen; omega
+      split at member
+      · have found : x ∈ takeLen maximum used rem ::
+            (splitRun maximum fuel 0 (rem - takeLen maximum used rem)).takes := member
+        cases List.mem_cons.mp found with
+        | inl head => exact ⟨by omega, by omega⟩
+        | inr tail =>
+          exact split_takes_bounded maximum positive fuel 0 (rem - takeLen maximum used rem) positive x tail
+      · have found : x ∈ [takeLen maximum used rem] := member
+        have same := List.mem_singleton.mp found
+        exact ⟨by omega, by omega⟩
+
+theorem split_first_fits (maximum fuel used rem x : Nat) (rest : List Nat)
+    (first : (splitRun maximum fuel used rem).takes = x :: rest) : x ≤ maximum - used := by
+  have fits : takeLen maximum used rem ≤ maximum - used := by unfold takeLen; omega
+  cases fuel with
+  | zero =>
+    have none : ([] : List Nat) = x :: rest := first
+    cases none
+  | succ fuel =>
+    unfold splitRun at first
+    split at first
+    · have none : ([] : List Nat) = x :: rest := first
+      cases none
+    · split at first
+      · have found : takeLen maximum used rem ::
+            (splitRun maximum fuel 0 (rem - takeLen maximum used rem)).takes = x :: rest := first
+        injection found with head _
+        omega
+      · have found : [takeLen maximum used rem] = x :: rest := first
+        injection found with head _
+        omega
+
+/-- A successful delivery: before filtering, the takes add up to the input. -/
+theorem split_delivers_all (maximum used rem : Nat) (positive : 0 < maximum) (room : used < maximum) :
+    total (splitRun maximum rem used rem).takes = rem ∧ (splitRun maximum rem used rem).left = 0 := by
+  have done := split_completes maximum positive rem used rem room (Nat.le_refl rem)
+  have all := split_accounts maximum rem used rem
+  constructor
+  · omega
+  · exact done
+
+-- One unit of fuel is not a completed split: 144 samples are left over.
+example : splitRun 16 1 0 160 = ⟨[16], 144⟩ := by decide
+example : (splitRun 16 1 0 160).left ≠ 0 := by decide
+example : splitRun 16 160 0 160 = ⟨List.replicate 10 16, 0⟩ := by decide
+example : splitRun 16 0 0 0 = ⟨[], 0⟩ := by decide
+example : splitRun 240 320 160 320 = ⟨[80, 240], 0⟩ := by decide
+example : total (splitRun 240 480 0 480).takes = 480 := by decide
 
 end Voice

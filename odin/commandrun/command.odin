@@ -20,10 +20,14 @@ Spawn_Stage :: enum u8 {None, Pipe, Fork, Chdir, Exec}
 // code: exit status, signal number or errno.
 End  :: struct {kind: End_Kind, stage: Spawn_Stage, code: i32, timeout_ms: u64}
 Form :: enum u8 {Stdout, Status, Report}
-Capture :: struct {data: [CAPTURE_BYTES]u8, n: int, total: u64}
+// sink, when set, is given every output byte before the head is kept. It is for
+// callers that need more than the head; a command step leaves it nil.
+Sink    :: #type proc(ctx: rawptr, data: []u8)
+Capture :: struct {data: [CAPTURE_BYTES]u8, n: int, total: u64, sink: Sink, sink_ctx: rawptr}
 
 // Keeps the head and counts every byte, saturating.
 capture_add :: proc(c: ^Capture, data: []u8) {
+	if c.sink != nil {c.sink(c.sink_ctx, data)}
 	room := CAPTURE_BYTES - c.n
 	if room > 0 {
 		c.n += copy(c.data[c.n:], data[:min(room, len(data))])

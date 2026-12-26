@@ -48,7 +48,7 @@ main :: proc() {
 
 	dests := [?]pt.Destination{.OpenAi, .Anthropic, .Gemini, .OpenRouter, .Cursor_Api}
 	for d in dests {
-		model := d == .Gemini ? "gemini-pro" : ""
+		model := d == .Gemini ? "synthetic-segment" : ""
 		h, status := pt.open(d, model, ctl)
 		expect(status == .Ok && h != nil, "open succeeds for every row")
 		if status != .Ok { continue }

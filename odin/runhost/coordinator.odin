@@ -54,10 +54,10 @@ pin_clock_sample :: proc(sample: rs.Sample, last_ms: u64) -> rs.Sample {
 @(private)
 session_clock_now :: proc(ctx: rawptr) -> u64 {
 	c := cast(^Clock_Ctx)ctx
-	if c == nil || c.platform.now_ms == nil {
+	if c == nil {
 		return fr.native_now_ms()
 	}
-	ms, ok := c.platform.now_ms(c.platform.ctx)
+	ms, ok := now_of(c.platform)
 	if !ok {
 		// Clock loss: never invent continuity. Zero fails every
 		// remaining-time check against a real (positive) start.
@@ -66,22 +66,18 @@ session_clock_now :: proc(ctx: rawptr) -> u64 {
 	return ms
 }
 
+// session_clock_now for step workers, which must tell a lost clock from zero.
+@(private)
+session_clock_sample :: proc(ctx: rawptr) -> (u64, bool) {
+	c := cast(^Clock_Ctx)ctx
+	if c == nil {return 0, false}
+	return now_of(c.platform)
+}
+
 @(private)
 current_sample :: proc(s: ^Session) -> (sample: rs.Sample, clock_lost: bool) {
-	now: u64
-	ok_now := true
-	if s.platform.now_ms != nil {
-		now, ok_now = s.platform.now_ms(s.platform.ctx)
-	} else {
-		now = fr.native_now_ms()
-	}
-	boot: [16]u8
-	ok_boot := true
-	if s.platform.boot_uuid != nil {
-		boot, ok_boot = s.platform.boot_uuid(s.platform.ctx)
-	} else {
-		boot, ok_boot = fr.native_boot_uuid()
-	}
+	now, ok_now := now_of(s.platform)
+	boot, ok_boot := boot_of(s.platform)
 	clock_lost = !ok_now || !ok_boot || boot != s.boot
 	cancel := s.force_cancel
 	if s.platform.signalled != nil && s.platform.signalled(s.platform.ctx) {
@@ -418,7 +414,10 @@ fill_view :: proc(s: ^Session, out: ^Report) {
 			v.receipt_count += 1
 		}
 	}
-	fill_command_failures(s, &v)
+	if reason := fill_command_failures(s, &v); reason != .None {
+		set_store_error(out, reason, .Validate)
+		return
+	}
 	term, has := rs.terminal_view(s.head)
 	v.terminal = term
 	v.has_terminal = has
@@ -439,6 +438,7 @@ fill_view :: proc(s: ^Session, out: ^Report) {
 		http := s.typed != nil || kind == .Http || catalog_binding_kind(s.binding_bytes[:]) == .Http
 		v.agent_access_n = render_agent_access(v.agent_access[:], plan, http)
 	}
+	if !fill_calls(s, &v, out) {return}
 	out.view = v
 	out.kind = .View_Report
 }
@@ -1145,11 +1145,7 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 	sample2, lost2 := current_sample(s)
 	_, rem_ok := fr.remaining_ms(s.head.header.start_ms, sample2.now_ms, s.head.header.deadline_ms)
 	rem_ok = rem_ok && sample2.now_ms >= s.head.last_ms
-	has_auth := kind != .Agent || (s.has_grant && fr.grant_valid(&s.grant) && grant_ok)
-	if kind == .Command {
-		has_auth = s.command.granted
-	}
-	if kind == .Container {has_auth = s.container.granted}
+	has_auth := step_authority(s, kind, key.ticket.step, s.has_grant && fr.grant_valid(&s.grant) && grant_ok)
 	if http_agent {
 		// No legacy grant ever stands in for HTTP authority.
 		has_auth = s.http_on && s.http != nil && !s.has_grant && http_prompt_ok(input_copy) &&
@@ -1244,7 +1240,7 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 		job, started = fr.effect_pool_begin_turn(s.pool, eff, s.http, bind)
 	} else if fr.kind_traits(kind).recorded && kind != .Agent {
 		// The slot keeps the request stable until the job is joined.
-		if w, ready := step_worker(s, slot_idx, kind, key.ticket); ready {
+		if w, ready := step_worker(s, slot_idx, kind, key); ready {
 			job, started = fr.effect_pool_begin_command(s.pool, eff, w)
 		}
 	} else {

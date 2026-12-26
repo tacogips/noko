@@ -34,6 +34,31 @@ Exporter :: struct {
 	url_n:    int,
 	endpoint: transport.Endpoint,
 	total:    time.Duration, // FLUSH_TOTAL; tests may shorten it
+	seam:     Seam,
+}
+
+// Replaces the clock and the POST in a test. nil procedures, as in production,
+// use the monotonic clock and the transport.
+@(private)
+Seam :: struct {
+	ctx:     rawptr, // lifetime: the test's, for the whole flush
+	elapsed: proc(ctx: rawptr) -> time.Duration, // since flush began
+	post:    proc(ctx: rawptr, request: transport.Request) -> (status: int, code: transport.Code),
+}
+
+@(private)
+spent :: proc(e: ^Exporter, start: time.Tick) -> time.Duration {
+	if e.seam.elapsed != nil {return e.seam.elapsed(e.seam.ctx)}
+	return time.tick_since(start)
+}
+
+@(private)
+post :: proc(e: ^Exporter, client: ^transport.Client, request: transport.Request) -> (status: int, code: transport.Code) {
+	if e.seam.post != nil {return e.seam.post(e.seam.ctx, request)}
+	response, failure := transport.perform(client, request)
+	status = response.status
+	transport.response_destroy(&response)
+	return status, failure.code
 }
 
 Result :: struct {
@@ -97,11 +122,13 @@ has_prefix_fold :: proc "contextless" (text, prefix: string) -> bool {
 	return true
 }
 
-// Sends every stored span in batches within e.total. A batch is never
+// Sends every stored span in batches within e.total, counted from the call, so
+// setup and encoding use the same budget as the POSTs. A batch is never
 // repeated: a lost answer does not say whether the collector stored it. The
 // first failure stops; what was not sent is counted as lost. a must be thread
 // safe.
 flush :: proc(e: ^Exporter, r: ^telemetry.Recorder, service: string, a: mem.Allocator) -> (res: Result) {
+	start := time.tick_now()
 	if r == nil {return}
 	res.lost = r.dropped
 	total := telemetry.recorder_len(r)
@@ -123,11 +150,10 @@ flush :: proc(e: ^Exporter, r: ^telemetry.Recorder, service: string, a: mem.Allo
 
 	url := string(e.url[:e.url_n])
 	headers := [1]http.Field{{"Content-Type", "application/json"}}
-	start := time.tick_now()
 	first := 0
 	for first < total {
-		left := e.total - time.tick_since(start)
-		if left <= 0 {
+		// Nothing is encoded for a budget that is already gone.
+		if e.total - spent(e, start) <= 0 {
 			res.code = .Timeout
 			break
 		}
@@ -136,7 +162,13 @@ flush :: proc(e: ^Exporter, r: ^telemetry.Recorder, service: string, a: mem.Allo
 			res.code = .Too_Large
 			break
 		}
-		response, failure := transport.perform(&client, {
+		// Encoding took time: the POST gets only what is left now.
+		left := e.total - spent(e, start)
+		if left <= 0 {
+			res.code = .Timeout
+			break
+		}
+		status, code := post(e, &client, {
 			method = .POST,
 			url = url,
 			headers = headers[:],
@@ -149,10 +181,8 @@ flush :: proc(e: ^Exporter, r: ^telemetry.Recorder, service: string, a: mem.Allo
 				attempts = 1,
 			},
 		})
-		status := response.status
-		transport.response_destroy(&response)
-		if failure.code != .None {
-			res.code = failure.code
+		if code != .None {
+			res.code = code
 			break
 		}
 		if status < 200 || status >= 300 {

@@ -47,6 +47,11 @@ and a recognized seed or exact historical layout. Check columns, keys,
 indexes, policy singleton and values. Refuse unexpected objects, ambiguous
 NFC pairs, forged lookalikes, foreign and future files without changing bytes,
 mode or sidecars. Recheck identity and generation under transaction lock.
+Eviction orders names as bytes. Require UTF-8 storage, no declared collation
+other than binary on `cache_entries`, an ascending binary primary key on
+(scope, key) and, when `cache_lru` exists, a full ascending binary index on
+(access_seq, scope, key). Refuse other layouts as foreign before and under the
+writer lock. A missing index is created in that form.
 Upgrade only recognized layouts to version 2 with missing protection default
 zero. Preserve `cache_policy` sequence and `cache_entries` keyed by scope and key,
 with LRU and expiry indexes. Keep host `durable_bindings` outside eviction
@@ -120,7 +125,12 @@ CLI emits even a failed report. Workflow fails on failed status.
   Use core Swift-compatible compact sorted JSON including numeric formatting.
   Ordinary revision is SHA-256 over input scope bytes, NUL and canonical
   JSON containing key, normalized fetchedAt and payload. Replace the first
-  digit with 1 if the digest begins with 32 zero digits.
+  digit with 1 if the digest begins with 32 zero digits. It names content
+  only: equal puts keep it, whatever their protection or recency.
+* The last writable time is 9999-12-31T23:59:59.999Z. A put or exchange whose
+  time plus TTL is later is refused as invalid. So is a longer TTL that would
+  give a stored row such an expiry. Get and protect refuse an older row of
+  that kind as a foreign database, publishing no part of the operation.
 * Charge payload encoding bytes plus key and scope bytes plus 512 per row.
   Limit the batch to the smaller of policy capacity and 67108864.
   Preserve protection by OR on replacement. Require protected bytes outside
@@ -134,6 +144,11 @@ CLI emits even a failed report. Workflow fails on failed status.
   now minus TTL in milliseconds. Evict only while total bytes strictly
   exceed capacity. Remove the least unprotected tuple in ascending access
   sequence, binary scope, binary key order. Fail if none remains.
+  Every rank type and the checked size total are read once. Over capacity the
+  LRU index is then walked in pages of 64 rows, continued after the last rank
+  of the page, so eviction scratch does not grow with the number of rows.
+  A rank that cannot be held or a deletion that removes no single row fails
+  the whole operation.
   Scope isolates row operations. Policy, expiry and capacity span the ID.
 * Expire before protect, delete and reconcile. Check every live revision.
   Missing protect conflicts. Missing delete is a no-op. Exact delete can
@@ -214,13 +229,17 @@ providers, UI, network or external services.
    above capacity. Use binary order ranks and test their Odin mapping.
    Evaluate equality and adjacent witnesses. This proves comparisons only.
 5. Model two scopes, rows, revisions, policy, sequence, clock, staged and
-   durable state, admission and contention in Quint. Record operation and
+   durable state, admission and contention in Quint. Model a transaction as
+   begin, applied candidate, refused commit, rollback and reopen apart from
+   the durable state, and a lost COMMIT as an ambiguous outcome. Record operation and
    inputs after init. Parenthesize boolean action expressions and avoid
    reserved names. Require deterministic commit, refusal, crash and retry
    witnesses. Replay decoded inputs through production decisions and compare
    every observable from init onward. Fail if isolated mutants survive
-   changed equality, reversed ties, ignored protection, stale acceptance
-   or partial commit. Restore and replay cleanly. Retain seeds and minimized
+   changed equality, reversed ties, ignored protection, stale acceptance,
+   partial commit or a fresh revision for an equal put. Each defect must fail
+   exactly its unit tests and differ in its named field on its own witness,
+   before and after shrinking. Restore and replay cleanly. Retain seeds and minimized
    failing traces under tests only when adopted as regressions.
 
 Verification owns `git diff --check HEAD` and
