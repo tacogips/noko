@@ -67,12 +67,15 @@ Release_Error :: enum u8 {
 	Digest_Mismatch,
 	Archive_Mismatch,
 	Platform,
+	Resource, // memory ran out: the release was not judged
 }
 
 release_error_text :: proc(e: Release_Error) -> string {
 	switch e {
 	case .None:
 		return ""
+	case .Resource:
+		return "out of memory while reading release metadata"
 	case .Invalid:
 		return "invalid release metadata"
 	case .Registry_Mismatch:
@@ -125,7 +128,8 @@ signing_message :: proc(
 	serial: u64,
 	allocator := context.allocator,
 ) -> string {
-	b := strings.builder_make(allocator)
+	b, error := strings.builder_make(allocator)
+	if error != nil {return ""}
 	strings.write_string(&b, SIGNING_DOMAIN)
 	for part in ([6]string{registry_id, plugin_id, version, target, manifest_digest, archive_digest}) {
 		strings.write_string(&b, part)
@@ -190,8 +194,7 @@ verified_signature :: proc(signatures: json.Array, keys: [][32]u8, message: stri
 }
 
 @(private)
-read_release :: proc(data: []u8, plugin, registry_id: string, keys: [][32]u8, out: ^Release) -> Release_Error {
-	allocator := virtual.arena_allocator(out.arena)
+read_release :: proc(data: []u8, plugin, registry_id: string, keys: [][32]u8, out: ^Release, allocator: runtime.Allocator) -> Release_Error {
 	parsed, err := json.parse(data, parse_integers = true, allocator = allocator)
 	if err != .None {return .Invalid}
 	root, is_object := parsed.(json.Object)
@@ -288,16 +291,16 @@ release_names :: proc(data: []u8, allocator := context.allocator, list_allocator
 }
 
 // Verify the one release named plugin in the index. Serial monotonicity is a
-// separate decide_acquire fact.
-verify_release :: proc(data: []u8, plugin, registry_id: string, keys: [][32]u8) -> (out: Release, status: Release_Error) {
+// separate decide_acquire fact. Lost memory is .Resource whatever else was found.
+verify_release :: proc(data: []u8, plugin, registry_id: string, keys: [][32]u8, memory: ^Reader_Memory = nil) -> (out: Release, status: Release_Error) {
 	if len(data) > MAX_INDEX_BYTES {return {}, .Invalid}
-	arena := new(virtual.Arena)
-	if virtual.arena_init_growing(arena) != nil {
-		free(arena)
-		return {}, .Invalid
-	}
+	own: Reader_Memory
+	m := memory != nil ? memory : &own
+	arena := reader_arena(m)
+	if arena == nil {return {}, .Resource}
 	out.arena = arena
-	status = read_release(data, plugin, registry_id, keys, &out)
+	status = read_release(data, plugin, registry_id, keys, &out, watched(m, virtual.arena_allocator(arena)))
+	if m.lost {status = .Resource}
 	if status != .None {destroy_release(&out)}
 	return
 }

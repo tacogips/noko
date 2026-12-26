@@ -60,7 +60,8 @@ lookup_string :: proc(t: ^Table, key: string) -> (string, bool) {
 
 @(private)
 new_table :: proc(a: runtime.Allocator) -> ^Table {
-	t := new(Table, a)
+	t, error := new(Table, a)
+	if error != nil {return nil}
 	t.keys.allocator = a
 	t.values.allocator = a
 	return t
@@ -68,16 +69,19 @@ new_table :: proc(a: runtime.Allocator) -> ^Table {
 
 @(private)
 new_list :: proc(a: runtime.Allocator, tables: bool) -> ^List {
-	l := new(List, a)
+	l, error := new(List, a)
+	if error != nil {return nil}
 	l.items.allocator = a
 	l.tables = tables
 	return l
 }
 
+// Keys and values stay paired: the value goes first and a refused one adds no key.
 @(private)
-put_key :: proc(t: ^Table, key: string, value: Value) {
-	append(&t.keys, key)
-	append(&t.values, value)
+put_key :: proc(t: ^Table, key: string, value: Value) -> bool {
+	if _, error := append(&t.values, value); error != nil {return false}
+	_, error := append(&t.keys, key)
+	return error == nil
 }
 
 @(private)
@@ -124,7 +128,8 @@ quoted :: proc(r: ^Reader) -> (out: string, ok: bool) {
 	quote := peek(r)
 	if quote != '"' && quote != '\'' {return}
 	r.i += 1
-	b := strings.builder_make(r.allocator)
+	b, error := strings.builder_make(r.allocator)
+	if error != nil {return}
 	for r.i < len(r.s) {
 		c := r.s[r.i]
 		if c == quote {
@@ -180,6 +185,7 @@ toml_value :: proc(r: ^Reader, depth: int) -> (out: Value, ok: bool) {
 	case '[':
 		r.i += 1
 		list := new_list(r.allocator, false)
+		if list == nil {return}
 		for {
 			skip_blank(r)
 			if peek(r) == ']' {break}
@@ -197,6 +203,7 @@ toml_value :: proc(r: ^Reader, depth: int) -> (out: Value, ok: bool) {
 	case '{':
 		r.i += 1
 		table := new_table(r.allocator)
+		if table == nil {return}
 		table.defined = true
 		for {
 			skip_space(r)
@@ -241,8 +248,7 @@ pair :: proc(r: ^Reader, table: ^Table, depth: int) -> bool {
 	r.i += 1
 	skip_space(r)
 	v := toml_value(r, depth) or_return
-	put_key(table, key, v)
-	return true
+	return put_key(table, key, v)
 }
 
 // A [table] or [[table array]] header, walking into the last array element.
@@ -266,9 +272,10 @@ header :: proc(r: ^Reader, root: ^Table) -> (out: ^Table, ok: bool) {
 				if !list.tables {return}
 			} else {
 				list = new_list(r.allocator, true)
-				put_key(current, key, list)
+				if list == nil || !put_key(current, key, list) {return}
 			}
 			item := new_table(r.allocator)
+			if item == nil {return}
 			item.defined = true
 			append(&list.items, Value(item))
 			current = item
@@ -284,7 +291,7 @@ header :: proc(r: ^Reader, root: ^Table) -> (out: ^Table, ok: bool) {
 			}
 		} else {
 			made := new_table(r.allocator)
-			put_key(current, key, made)
+			if made == nil || !put_key(current, key, made) {return}
 			current = made
 		}
 		if last {break}
@@ -310,6 +317,7 @@ parse_toml :: proc(text: string, allocator: runtime.Allocator) -> (root: ^Table,
 	owned := strings.clone(text, allocator)
 	r := Reader{owned, 0, allocator}
 	root = new_table(allocator)
+	if root == nil {return}
 	current := root
 	for {
 		skip_blank(&r)

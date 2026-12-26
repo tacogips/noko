@@ -1482,6 +1482,70 @@ nested_world :: proc(t: ^testing.T) -> (w: World, source: string, ready: bool) {
 	return w, source, true
 }
 
+// Counts what a walk holds and fills what it releases, so that a retained
+// result that borrowed it would read as something else.
+@(private = "file")
+Live :: struct {
+	sizes: map[rawptr]int,
+	peak:  int,
+}
+
+@(private = "file")
+live_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	live := (^Live)(data)
+	heap := runtime.heap_allocator()
+	#partial switch mode {
+	case .Free:
+		if held, known := live.sizes[old_memory]; known {
+			mem.set(old_memory, 0xaa, held)
+			delete_key(&live.sizes, old_memory)
+		}
+	}
+	out, error := heap.procedure(heap.data, mode, size, alignment, old_memory, old_size, loc)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if error == nil && len(out) > 0 {
+			if old_memory != nil {delete_key(&live.sizes, old_memory)}
+			live.sizes[raw_data(out)] = size
+			live.peak = max(live.peak, len(live.sizes))
+		}
+	}
+	return out, error
+}
+
+// Empty branches add to what is visited, not to what is held.
+@(private = "file")
+a_walk_holds_only_its_active_directories :: proc(t: ^testing.T) {
+	BRANCHES :: 20
+	w, source, ready := nested_world(t)
+	if !ready {return}
+	defer remove_world(w)
+	wanted, read := read_tree(source)
+	if !testing.expect(t, read) {return}
+	branches, named := within(w.root, "source/branches")
+	if !testing.expect(t, named && private_dir(branches)) {return}
+	for i in 0 ..< BRANCHES {
+		branch := fmt.tprintf("%s/b%02d", branches, i)
+		if !testing.expect(t, private_dir(branch)) {return}
+		for j in 0 ..< BRANCHES {
+			if !testing.expect(t, private_dir(fmt.tprintf("%s/e%02d", branch, j))) {return}
+		}
+	}
+	live := Live{sizes = make(map[rawptr]int, runtime.heap_allocator())}
+	defer delete(live.sizes)
+	walk := Walk{names = {live_proc, &live}}
+	got, walked := read_tree(source, &walk)
+	if !testing.expect(t, walked) {return}
+	testing.expect_value(t, len(live.sizes), 0)
+	// The two wide listings and a few paths per level; 420 directories were visited.
+	testing.expectf(t, live.peak > BRANCHES && live.peak < 2 * BRANCHES + 60, "peak %d", live.peak)
+	if !testing.expect_value(t, len(got), len(wanted)) {return}
+	for file, i in got {
+		testing.expect_value(t, file.path, wanted[i].path)
+		testing.expect_value(t, string(file.data), string(wanted[i].data))
+	}
+}
+
 @(private = "file")
 installs_whole_tree :: proc(t: ^testing.T, w: World, source: string) {
 	home_root, rooted := store_root(w.env.home)
@@ -1538,6 +1602,8 @@ an_incomplete_source_tree_is_never_installed :: proc(t: ^testing.T) {
 		testing.expect(t, faulted >= (2 if files else 20))
 		installs_whole_tree(t, w, source)
 	}
+
+	a_walk_holds_only_its_active_directories(t)
 
 	// A directory read that fails after any prefix, the end included.
 	w, source, ready := nested_world(t)
@@ -1612,6 +1678,7 @@ Serial_Rival :: struct {
 	remove_only:       bool,
 	destination:       string,
 	home_root:         string,
+	prefix:            string, // of the holder; empty is the serial's
 	hits:              int,
 	failed:            bool,
 	holder:            string,
@@ -1630,7 +1697,7 @@ serial_rival_at :: proc(data: rawptr, point: Install_Point) {
 	names, listed := entry_names(r.home_root)
 	if !listed {return}
 	for name in names {
-		if !strings.has_prefix(name, ".serial.") {continue}
+		if !strings.has_prefix(name, r.prefix != "" ? r.prefix : ".serial.") {continue}
 		if r.holder != "" {return}
 		placed: bool
 		r.holder, placed = within(r.home_root, name)
@@ -1640,15 +1707,17 @@ serial_rival_at :: proc(data: rawptr, point: Install_Point) {
 	saved, kept := within(r.home_root, "saved-serial")
 	if !staged || !kept {return}
 	found: bool
-	r.original, found = identity_of(stage)
-	if !found {return}
 	if r.destination != "" {
+		// The stage may not exist yet when its own name is the one taken.
+		r.original, _ = identity_of(stage)
 		occupied, inside := within(r.holder, r.destination)
 		if !inside || !create_file(occupied, transmute([]u8)string(FOREIGN_SERIAL), 0o600) {return}
 		r.planted, found = identity_of(occupied)
 		r.failed = !found
 		return
 	}
+	r.original, found = identity_of(stage)
+	if !found {return}
 	if posix.rename(cstr(stage), cstr(saved)) != 0 {return}
 	if !r.remove_only {
 		if !create_file(stage, transmute([]u8)string(FOREIGN_SERIAL), 0o600) {return}
@@ -1828,6 +1897,87 @@ a_serial_capture_never_replaces_its_destination :: proc(t: ^testing.T) {
 	}
 }
 
+// The index and the sidecar are staged like the serial: another writer's file at
+// a stage name, or in place of the stage, is kept and never published.
+@(test)
+a_foreign_file_at_a_stage_is_never_removed :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	Row :: struct {
+		point:    Install_Point,
+		occupy:   bool, // take the stage name before it is created
+		step:     Create_Fault,
+		rename:   bool, // refuse the transfer
+	}
+	rows := [4]Row {
+		{.Index_Holder, true, .None, false},
+		{.Index_Opened, false, .Write, false},
+		{.Index_Opened, false, .Close, false},
+		{.Index_Opened, false, .None, true},
+	}
+	for sidecar in ([2]bool{false, true}) {
+		for row in rows {
+			w, ready := release_world(t)
+			defer remove_world(w.world)
+			if !ready {return}
+			index := join(w.home_root, INDEX_NAME)
+			before, _, existed := read_file(index, 1 << 20)
+			folder := sidecar ? join(w.home_root, "verified-releases") : w.home_root
+			// A name an earlier build staged under. It is not this install's.
+			leaf := sidecar ? ".demo.json.stage." : ".registry.json.stage."
+			old := join(folder, strings.concatenate({leaf, process_name()}))
+			if !testing.expect(t, create_file(old, transmute([]u8)string(FOREIGN_SERIAL), 0o600)) {return}
+			old_id, found := identity_of(old)
+			if !testing.expect(t, found) {return}
+			point := row.point
+			if sidecar {point = row.occupy ? .Sidecar_Holder : .Sidecar_Opened}
+			rival := Serial_Rival {
+				point       = point,
+				destination = row.occupy ? "stage" : "",
+				home_root   = folder,
+				prefix      = sidecar ? ".sidecar." : ".index.",
+			}
+			faults := Faults{at = serial_rival_at, data = &rival}
+			if sidecar {
+				faults.sidecar_stage, faults.sidecar_rename = row.step, row.rename
+			} else {
+				faults.index_stage, faults.index_rename = row.step, row.rename
+			}
+			code, diagnostic := install_release(t, w, &faults, w.home_root)
+			testing.expect_value(t, code, EXIT_FAILURE)
+			testing.expect(t, rival.hits == 1 && !rival.failed, diagnostic)
+
+			kept := join(rival.holder, "stage")
+			held, there := identity_of(kept)
+			testing.expect(t, there && held == rival.planted, diagnostic)
+			testing.expect(t, holds(kept, FOREIGN_SERIAL), diagnostic)
+			testing.expect(t, strings.contains(diagnostic, kept), diagnostic)
+			if !row.occupy {
+				saved, original := identity_of(join(folder, "saved-serial"))
+				testing.expect(t, original && saved == rival.original)
+			}
+			now, present := identity_of(old)
+			testing.expect(t, present && now == old_id && holds(old, FOREIGN_SERIAL))
+			after, _, remains := read_file(index, 1 << 20)
+			testing.expect_value(t, remains, existed)
+			testing.expect_value(t, string(after), string(before))
+			testing.expect_value(t, serial_file(t, w), RECORDED)
+			for left in ([3]string{"installed/demo", "installed/.stage.demo", "verified-releases/demo.json"}) {
+				testing.expect(t, !exists(join(w.home_root, left)), left)
+			}
+			no_serial_stage(t, w.home_root)
+
+			retry: Faults
+			code, diagnostic = install_release(t, w, &retry, w.home_root)
+			testing.expectf(t, code == EXIT_OK, "%s", diagnostic)
+			testing.expect_value(t, serial_file(t, w), `{"local":3,"other-reg":9}`)
+			testing.expect(t, exists(join(w.home_root, "installed/demo/run.sh")))
+			testing.expect(t, exists(join(w.home_root, "verified-releases/demo.json")))
+			// The other writer's files are still where they were.
+			testing.expect(t, holds(kept, FOREIGN_SERIAL) && holds(old, FOREIGN_SERIAL))
+		}
+	}
+}
+
 @(private = "file")
 no_serial_stage :: proc(t: ^testing.T, home_root: string, loc := #caller_location) {
 	names, listed := entry_names(home_root)
@@ -1866,7 +2016,39 @@ a_lost_release_name_stops_the_discovery :: proc(t: ^testing.T) {
 
 	ambiguous := Faults{catalog_index = three}
 	if !balanced(t, w, {"exec", "hello"}, &ambiguous, EXIT_FAILURE, px.launch_refusal_text(.Ambiguous), 6) {return}
+	// Every allocation of either reader of either match, one at a time. The
+	// other match is readable and its archive is at hand. The candidate before
+	// twin is held while twin is read and must be released.
+	for candidate in ([2]int{1, 3}) {
+		for manifest in ([2]bool{false, true}) {
+			fired := 0
+			for at := 1; ; at += 1 {
+				if at > 10_000 {testing.fail_now(t, "the reader does not end")}
+				short := Faults{catalog_index = three, catalog_archive = release_archive(package_manifest(twin)), lost_offer = candidate}
+				if manifest {short.lost_manifest_at = at} else {short.lost_release_at = at}
+				result := run_plugin({"exec", "hello"}, fixture_env(w, &short), context.temp_allocator)
+				if strings.contains(result.diagnostic, px.launch_refusal_text(.Ambiguous)) {break}
+				fired += 1
+				testing.expectf(t, result.code == EXIT_FAILURE && strings.contains(result.diagnostic, LOOKUP_FAILED), "offer %d, manifest %v, %d: %s", candidate, manifest, at, result.diagnostic)
+				testing.expect_value(t, short.acquired, candidate == 1 ? 0 : 4)
+				testing.expect_value(t, short.released, short.acquired)
+				testing.expect(t, short.archive_fetches == 0 && short.launches == 0 && short.transports == 0)
+				for id in ([2]string{".noko/plugins/installed/remote", ".noko/plugins/installed/twin"}) {
+					path, placed := within(w.env.home, id)
+					if !testing.expect(t, placed && !exists(path), id) {return}
+				}
+			}
+			// The arena and its start at the least, then what the reader builds.
+			testing.expect(t, fired > 2)
+		}
+	}
+
 	single := Faults{catalog_index = two, catalog_archive = release_archive(package_manifest(remote))}
 	if !balanced(t, w, {"exec", "hello"}, &single, 7, "", 5) {return}
 	testing.expect_value(t, single.launches, 1)
+
+	// An installed manifest that could not be read is not one that lacks the command.
+	unread := Faults{catalog_index = two, lost_admission = 1, lost_manifest_at = 1}
+	if !balanced(t, w, {"exec", "hello"}, &unread, EXIT_FAILURE, LOOKUP_FAILED, 0) {return}
+	testing.expect(t, unread.fetches == 0 && unread.launches == 0)
 }

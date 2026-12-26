@@ -194,7 +194,19 @@ child arguments so child operands cannot redirect store or policy roots.
   sync after the record is published keeps the plugin and fails, saying whether
   the recorded serial is unchanged, written but not confirmed durable, or not
   confirmed at all. Recovering such a serial before the next duplicate check
-  is not implemented yet. A tree left without a record by an interrupted
+  is not implemented yet. The decision and the bounded, checksummed intent it
+  will rest on exist in `odin/pluginexec/intent.odin` and are modelled and
+  replayed; no command writes or reads an intent. A confirmed publication
+  settles or advances it only when release evidence bound to that publication,
+  supplied by the caller and never taken from the intent, the file digests or a
+  stage, names the same registry, plugin, version, target and archive digest and
+  the installed path, manifest and tree match. Missing or incomplete evidence
+  blocks and another release is a mismatch; both keep the intent, also when the
+  recorded serial already covers it. A project store has no sidecar to take
+  that evidence from, so B2b has to provide it for both scopes. The plugin index and a verified sidecar are replaced
+  through the same kind of owned stage, in a `.index.*` or `.sidecar.*` holder
+  beside the file: no staging name is removed before it is created, and a file
+  another writer put in the holder stays and is named. A tree left without a record by an interrupted
   install is removed by the next install, after both removal paths were
   prepared and checked.
   A lock holder reads its store again: a root that cannot be looked up, or is

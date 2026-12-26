@@ -1,6 +1,7 @@
 // The executable plugin manifest (noko-plugin.toml). Unknown keys refuse.
 package pluginexec
 
+import "base:runtime"
 import "core:mem/virtual"
 import "core:strings"
 import reg "../pluginregistry"
@@ -92,7 +93,9 @@ strings_of :: proc(t: ^Table, key: string) -> (out: []string, ok: bool) {
 	v, found := lookup(t, key)
 	if !found {return nil, true}
 	list := v.(^List) or_return
-	out = make([]string, len(list.items), list.items.allocator)
+	error: runtime.Allocator_Error
+	out, error = make([]string, len(list.items), list.items.allocator)
+	if error != nil {return nil, false}
 	for item, i in list.items {out[i] = item.(string) or_return}
 	return out, true
 }
@@ -160,7 +163,9 @@ read_flags :: proc(t: ^Table, c: ^Command) -> bool {
 	// A single empty table declares an empty grammar.
 	if len(items) == 1 && len(items[0].(^Table).keys) == 0 {return true}
 	list := v.(^List) or_return
-	c.flags = make([]Flag, len(items), list.items.allocator)
+	flags, error := make([]Flag, len(items), list.items.allocator)
+	if error != nil {return false}
+	c.flags = flags
 	for item, i in items {
 		f := item.(^Table)
 		only_keys(f, {"name", "takes_value", "repeatable"}) or_return
@@ -177,7 +182,7 @@ read_flags :: proc(t: ^Table, c: ^Command) -> bool {
 }
 
 @(private)
-decode_manifest :: proc(root: ^Table, m: ^Manifest) -> bool {
+decode_manifest :: proc(root: ^Table, m: ^Manifest, allocator: runtime.Allocator) -> bool {
 	only_keys(root, {"id", "name", "version", "min_noko_version", "description", "platforms", "build", "actions", "commands", "events", "startup"}) or_return
 	m.id = lookup_string(root, "id") or_return
 	name := lookup_string(root, "name") or_return
@@ -200,10 +205,11 @@ decode_manifest :: proc(root: ^Table, m: ^Manifest) -> bool {
 	startup := tables_of(root, "startup") or_return
 	m.builds, m.events, m.startup = len(builds), len(events), len(startup)
 
-	allocator := virtual.arena_allocator(m.arena)
 	paths := make([dynamic]string, allocator)
 	actions := tables_of(root, "actions") or_return
-	m.actions = make([]Action, len(actions), allocator)
+	listed, listing := make([]Action, len(actions), allocator)
+	if listing != nil {return false}
+	m.actions = listed
 	for item, i in actions {
 		t := item.(^Table)
 		only_keys(t, {"name", "executable", "args", "workflow_ids", "host_scopes", "description", "sandbox", "timeout_seconds"}) or_return
@@ -217,7 +223,9 @@ decode_manifest :: proc(root: ^Table, m: ^Manifest) -> bool {
 		append(&paths, a.executable)
 	}
 	commands := tables_of(root, "commands") or_return
-	m.commands = make([]Command, len(commands), allocator)
+	declared, declaring := make([]Command, len(commands), allocator)
+	if declaring != nil {return false}
+	m.commands = declared
 	for item, i in commands {
 		t := item.(^Table)
 		only_keys(t, {"name", "executable", "args", "description", "host_scopes", "timeout_seconds", "stdin", "cwd_access", "flags"}) or_return
@@ -263,15 +271,17 @@ decode_manifest :: proc(root: ^Table, m: ^Manifest) -> bool {
 	return true
 }
 
-parse_manifest :: proc(text: string) -> (m: Manifest, ok: bool) {
-	arena := new(virtual.Arena)
-	if virtual.arena_init_growing(arena) != nil {
-		free(arena)
-		return {}, false
-	}
+// memory.lost tells a text that was not judged from one that was refused.
+parse_manifest :: proc(text: string, memory: ^Reader_Memory = nil) -> (m: Manifest, ok: bool) {
+	own: Reader_Memory
+	lent := memory != nil ? memory : &own
+	arena := reader_arena(lent)
+	if arena == nil {return {}, false}
 	m.arena = arena
-	root, parsed := parse_toml(text, virtual.arena_allocator(arena))
-	if !parsed || !decode_manifest(root, &m) {
+	allocator := watched(lent, virtual.arena_allocator(arena))
+	root, parsed := parse_toml(text, allocator)
+	// A lost append leaves a shorter manifest that still decodes.
+	if !parsed || !decode_manifest(root, &m, allocator) || lent.lost {
 		destroy_manifest(&m)
 		return {}, false
 	}

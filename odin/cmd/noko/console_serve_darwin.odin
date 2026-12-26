@@ -84,7 +84,7 @@ console_serve_run :: proc(opts: Generation_Serve_Options, profile: string, start
 	g.start = start
 	g.console, g.executor = rawptr(console), console_execute
 	console.g, console.profile = &g, profile
-	console.read = console_read_confirmed
+	console.read, console.terminal = console_read_confirmed, console_terminal_confirmed
 	if !gen_private_pipes(g.in_fd, g.out_fd) { return catalog_serve_fail("pipes", 1) }
 	if !console_boot(console) { return catalog_serve_fail("grant", 1) }
 	// Before any descriptor is opened, so descriptor 3 is the inherited one.

@@ -5585,7 +5585,7 @@ done
 quint run odin/pluginexec/model.qnt --backend rust --invariant safe --max-steps 30 --max-samples 500 --seed 5162887
 odin build odin/pluginexec/replay $check_plain -vet -out:"$work/replay"
 "$work/replay" "$work"/itf/*.itf.json
-for pair in allow_denied:denied_run skip_drift:drift_run skip_trust:trust_run allow_serial_rollback:rollback_run allow_build_hook:hook_run; do
+for pair in allow_denied:denied_run skip_drift:drift_run skip_trust:trust_run allow_serial_rollback:rollback_run allow_build_hook:hook_run advance_from_stage:stage_only_run repeat_advance:second_recovery_run ignore_release:user_registry_covered_run; do
   mutant=${pair%:*}
   witness=${pair#*:}
   odin build odin/pluginexec/replay $check_plain -define:PLUGINEXEC_MUTANT="$mutant" -out:"$work/replay-$mutant"
@@ -6155,6 +6155,7 @@ python -B "$deps" odin/flowplan --require odin/agentaccess --forbid odin/command
 python -B "$deps" odin/flowrun --require odin/adapter --forbid odin/commandrun --forbid odin/runhost --forbid odin/cmd
 python -B "$deps" odin/runhost --require odin/commandrun --require odin/runstate --forbid odin/cmd --forbid vendor/raven
 python -B tests/command_steps/work_claim.py
+python -B scripts/mutation_work_control.py
 python -B tests/command_steps/controls_check.py
 opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 for mode in $check_modes; do

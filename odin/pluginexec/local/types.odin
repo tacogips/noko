@@ -29,6 +29,10 @@ Install_Point :: enum u8 {
 	Serial_Opened, // the serial stage exists and nothing is written to it
 	Serial_Published, // the index may name the plugin and the serial is not yet recorded
 	Serial_Cleanup, // an abandoned serial stage was recognized and is about to be captured
+	Index_Holder, // the index holder exists and its stage does not
+	Index_Opened, // the index stage exists and nothing is written to it
+	Sidecar_Holder,
+	Sidecar_Opened,
 }
 
 // How a test breaks the lookup of the locked root. Zero breaks nothing.
@@ -46,7 +50,7 @@ Walk :: struct {
 	close_fails:  bool,
 }
 
-// The step of staging the catalog serial that a test makes fail.
+// The step of staging a replaced file that a test makes fail.
 Create_Fault :: enum u8 {
 	None,
 	Create,
@@ -68,6 +72,8 @@ Faults :: struct {
 	disposal:                     bool, // a captured object cannot be removed
 	serial_rename, serial_sync:   bool, // fail that step of the serial watermark
 	serial_stage:                 Create_Fault, // fail that step of staging it
+	index_stage, sidecar_stage:   Create_Fault, // fail that step of those stages
+	sidecar_rename:               bool, // refuse the transfer of the sidecar
 	locked_root:                  Lookup_Fault,
 	walk:                         Walk, // the reading of a source tree
 	// When set, the names an install removes and publishes are prepared here.
@@ -89,6 +95,12 @@ Faults :: struct {
 	data:                         rawptr,
 	collect_at:                   int, // lose this store or match collection, from 1
 	collected, fetches, launches: int,
+	// Refuse one allocation, counted from one, while reading the lost_offer-th
+	// offer (its release or its manifest) or the lost_admission-th installed
+	// manifest. Zero breaks nothing.
+	lost_offer, lost_admission:        int,
+	lost_release_at, lost_manifest_at: int,
+	offers, admissions:                int,
 }
 
 // out and diagnostic are owned. Release with destroy_result.

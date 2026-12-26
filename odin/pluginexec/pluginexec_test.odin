@@ -1,6 +1,7 @@
 #+test
 package pluginexec
 
+import "core:mem"
 import "core:crypto/ed25519"
 import "core:strings"
 import "core:testing"
@@ -205,4 +206,144 @@ official_names_are_reserved :: proc(t: ^testing.T) {
 	refused, untrusted := verify_release(official, "gmail", "default", keys[:])
 	destroy_release(&refused)
 	testing.expect_value(t, untrusted, Release_Error.Untrusted)
+}
+
+@(private = "file")
+INTENT_DIGEST :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+@(private = "file")
+sample_intent :: proc(scope: Intent_Scope) -> Serial_Intent {
+	return Serial_Intent {
+		scope = scope, registry_id = "local", plugin_id = "demo", version = "1.0.0", target = "any",
+		archive_sha256 = INTENT_DIGEST, serial = 18446744073709551615, root_path = "/store/installed/demo",
+		manifest_sha256 = INTENT_DIGEST, tree_sha256 = INTENT_DIGEST,
+	}
+}
+
+@(private = "file")
+refuse_allocation :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	return nil, .Out_Of_Memory
+}
+
+@(test)
+a_serial_intent_round_trips_and_refuses_damage :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	for scope in ([2]Intent_Scope{.User, .Project}) {
+		want := sample_intent(scope)
+		text, ok := encode_intent(want)
+		if !testing.expect(t, ok) {return}
+		got, read := decode_intent(text)
+		testing.expect(t, read)
+		testing.expect(t, got == want)
+
+		for n in 0 ..< len(text) {
+			_, cut := decode_intent(text[:n])
+			testing.expectf(t, !cut, "cut at %d", n)
+		}
+		for n in 0 ..< len(text) {
+			text[n] ~= 1
+			_, changed := decode_intent(text)
+			testing.expectf(t, !changed, "changed at %d", n)
+			text[n] ~= 1
+		}
+		extended := make([]u8, len(text) + 1)
+		copy(extended, text)
+		extended[len(text)] = '\n'
+		_, more := decode_intent(extended)
+		testing.expect(t, !more)
+
+		lost, made := encode_intent(want, mem.Allocator{refuse_allocation, nil})
+		testing.expect(t, !made && lost == nil)
+	}
+	for bad in ([3]Serial_Intent{sample_intent(.Invalid), {}, sample_intent(.User)}) {
+		intent := bad
+		// The third row carries a line break, which would forge a field.
+		if intent.scope == .User {intent.version = "1.0.0\nserial 1"}
+		_, ok := encode_intent(intent)
+		testing.expect(t, !ok)
+	}
+}
+
+@(test)
+recovery_advances_only_a_confirmed_matching_publication :: proc(t: ^testing.T) {
+	intent := sample_intent(.User)
+	intent.serial = 5
+	confirmed := Recovery_Facts {
+		scope = .User, state = .Confirmed, root_path = intent.root_path,
+		manifest_sha256 = INTENT_DIGEST, tree_sha256 = INTENT_DIGEST, serial_known = true, recorded_serial = 4,
+		// Spelled out, so that the comparison is against the published release
+		// and not against the intent's own words.
+		release = {registry = "local", plugin = "demo", version = "1.0.0", target = "any", artifact_sha256 = INTENT_DIGEST},
+		release_known = true,
+	}
+	Row :: struct {
+		facts:    Recovery_Facts,
+		decision: Recovery,
+		serial:   u64,
+	}
+	rows: [10]Row
+	for &row in rows {row = {confirmed, .Mismatch, 0}}
+	rows[0] = {confirmed, .Advance, 5}
+	rows[1].facts.scope = .Project
+	rows[2].facts.root_path = "/store/installed/other"
+	rows[3].facts.manifest_sha256 = ""
+	rows[4].facts.tree_sha256 = ""
+	rows[5].facts.state, rows[5].decision = .Unknown, .Blocked
+	rows[6].facts.state, rows[6].decision = .Unconfirmed, .Blocked
+	rows[7].facts.state, rows[7].decision = .Absent, .Abandoned
+	rows[8].facts.serial_known, rows[8].decision = false, .Blocked
+	// What the first recovery recorded, or a later release.
+	rows[9].facts.recorded_serial, rows[9].decision = 5, .Settled
+	for row, i in rows {
+		decision, serial := decide_recovery(intent, row.facts)
+		testing.expectf(t, decision == row.decision && serial == row.serial, "row %d: %v %d", i, decision, serial)
+	}
+	later := confirmed
+	later.recorded_serial = 9
+	decision, serial := decide_recovery(intent, later)
+	testing.expect(t, decision == .Settled && serial == 0)
+	invalid, _ := decide_recovery({}, confirmed)
+	testing.expect_value(t, invalid, Recovery.Blocked)
+
+	// The installed files stay as intended while one part of the release differs,
+	// in both scopes and whether or not the watermark already covers the serial.
+	for scope in ([2]Intent_Scope{.User, .Project}) {
+		intended := intent
+		intended.scope = scope
+		published := confirmed
+		published.scope = scope
+		for recorded in ([3]u64{4, 5, 9}) {
+			published.recorded_serial = recorded
+			match, proposed := decide_recovery(intended, published)
+			if recorded < 5 {
+				testing.expect(t, match == .Advance && proposed == 5)
+			} else {
+				testing.expect(t, match == .Settled && proposed == 0)
+			}
+			others: [5]Recovery_Facts
+			for &other in others {other = published}
+			others[0].release.registry = "other"
+			others[1].release.plugin = "other"
+			others[2].release.version = "1.0.1"
+			others[3].release.target = "darwin-arm64"
+			others[4].release.artifact_sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+			for other, part in others {
+				got, at := decide_recovery(intended, other)
+				testing.expectf(t, got == .Mismatch && at == 0, "%v recorded %d part %d: %v %d", scope, recorded, part, got, at)
+			}
+			gaps: [7]Recovery_Facts
+			for &gap in gaps {gap = published}
+			gaps[0].release_known = false
+			gaps[1].release = {}
+			gaps[2].release.registry = ""
+			gaps[3].release.plugin = ""
+			gaps[4].release.version = ""
+			gaps[5].release.target = ""
+			gaps[6].release.artifact_sha256 = ""
+			for gap, part in gaps {
+				got, at := decide_recovery(intended, gap)
+				testing.expectf(t, got == .Blocked && at == 0, "%v recorded %d gap %d: %v %d", scope, recorded, part, got, at)
+			}
+		}
+	}
 }

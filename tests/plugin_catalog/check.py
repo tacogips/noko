@@ -713,6 +713,8 @@ SUITES = {
         release_needs_the_enrolled_signature official_names_are_reserved
         step_ids_match_by_action_package_and_workflow_id the_timeout_is_the_shorter_one
         a_step_refuses_scopes_backends_and_long_arguments the_target_digest_changes_with_every_field
+        a_serial_intent_round_trips_and_refuses_damage
+        recovery_advances_only_a_confirmed_matching_publication
     """,
     "pluginexec/local": """
         archive_addresses_follow_the_catalog zip_bounds_are_checked
@@ -734,6 +736,7 @@ SUITES = {
         a_substituted_serial_stage_is_never_published
         a_serial_lost_after_publication_keeps_the_plugin
         a_serial_capture_never_replaces_its_destination
+        a_foreign_file_at_a_stage_is_never_removed
         a_lost_release_name_stops_the_discovery
         resolve_reads_two_stores_and_creates_nothing resolve_refuses_every_drift
         resolve_refuses_what_a_step_cannot_confine resolve_releases_all_when_memory_fails

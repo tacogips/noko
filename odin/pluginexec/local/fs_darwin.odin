@@ -326,21 +326,26 @@ process_name :: proc() -> string {
 	return strings.clone(strconv.write_uint(digits[:], u64(posix.getpid()), 10))
 }
 
-// Atomic private replacement of dir/name. Only an Unpublished result leaves the
-// previous file in place. made names the new file unless it is Unpublished.
+// Atomic private replacement of dir/name through an owned stage. Only an
+// Unpublished result leaves the previous file in place. made names the new file
+// unless it is Unpublished. A foreign object is never removed; session, when
+// given, names what stays. The refusals are only set by a test.
 @(private)
-replace_file :: proc(dir, name: string, data: []u8, refuse_rename := false, refuse_sync := false, made: ^Object_Id = nil) -> Publication {
-	staged := strings.concatenate({".", name, ".stage.", process_name()})
-	path := join(dir, staged)
-	_ = posix.unlink(cstr(path))
-	created: Object_Id
-	if !create_file(path, data, 0o600, &created) {return .Unpublished}
-	publication := rename_in(dir, staged, name, refuse_rename, refuse_sync)
-	if publication == .Unpublished {
-		_ = posix.unlink(cstr(path))
-	} else if made != nil {
-		made^ = created
+replace_file :: proc(dir, name: string, data: []u8, refuse_rename := false, refuse_sync := false, made: ^Object_Id = nil, session: ^Session = nil, kind := Staged_Kind.Index) -> Publication {
+	staged: Staged_File
+	defer close_staged(session, &staged)
+	fault := session != nil ? session.env.fault : nil
+	if !stage_file(&staged, kind, dir, name, data, fault) {return .Unpublished}
+	publication: Publication
+	switch commit_file(session, &staged, refuse_rename, refuse_sync) {
+	case .Refused, .Lost:
+		return .Unpublished
+	case .Unsynced, .Unconfirmed:
+		publication = .Visible
+	case .Recorded:
+		publication = .Durable
 	}
+	if made != nil {made^ = staged.id}
 	return publication
 }
 
@@ -369,10 +374,17 @@ walk_path :: proc(parent, leaf: string, allocator := context.allocator) -> (stri
 	return path, true
 }
 
-// Every name of an open directory, through its end. A failed read is not the end.
+// Release a listing and the names in it.
 @(private)
-read_names :: proc(stream: posix.DIR, walk: ^Walk, allocator: runtime.Allocator) -> (names: []string, ok: bool) {
-	list := make([dynamic]string, allocator)
+drop_names :: proc(names: [dynamic]string) {
+	for name in names {delete(name, names.allocator)}
+	delete(names)
+}
+
+// Every name of an open directory, through its end. A failed read is not the
+// end. names holds what was read, also on failure, and is the caller's.
+@(private)
+read_names :: proc(stream: posix.DIR, walk: ^Walk, names: ^[dynamic]string) -> (ok: bool) {
 	for {
 		pxl_errno()^ = 0
 		entry := posix.readdir(stream)
@@ -384,36 +396,49 @@ read_names :: proc(stream: posix.DIR, walk: ^Walk, allocator: runtime.Allocator)
 			}
 		}
 		if entry == nil {
-			if pxl_errno()^ != 0 {return}
-			break
+			return pxl_errno()^ == 0
 		}
 		name := string(cstring(rawptr(&entry.d_name[0])))
 		if name == "." || name == ".." {continue}
-		if len(list) >= MAX_TREE_FILES {return}
-		copied, copy_error := strings.clone(name, allocator)
-		if copy_error != nil || len(copied) != len(name) {return}
-		if _, append_error := append(&list, copied); append_error != nil {return}
+		if len(names) >= MAX_TREE_FILES {return false}
+		copied, copy_error := strings.clone(name, names.allocator)
+		if copy_error != nil || len(copied) != len(name) {return false}
+		if _, append_error := append(names, copied); append_error != nil {
+			delete(copied, names.allocator)
+			return false
+		}
 	}
-	// safety: the slice lives in the operation or walk arena and is never deleted.
-	return list[:], true
 }
 
-// The complete sorted listing of one directory, or nothing.
-// lifetime: the names live in the walk's allocator.
+// The complete sorted listing of one directory, or nothing. The caller releases
+// it with drop_names.
 @(private)
-entry_names :: proc(dir: string, walk: ^Walk = nil) -> (names: []string, ok: bool) {
-	allocator := walk_names(walk)
+list_directory :: proc(dir: string, walk: ^Walk, allocator: runtime.Allocator) -> (names: [dynamic]string, ok: bool) {
 	if dir == "" {return}
 	path, path_error := strings.clone_to_cstring(dir, allocator)
 	if path_error != nil || path == nil {return}
+	defer delete(path, allocator)
 	stream := posix.opendir(path)
 	if stream == nil {return}
-	listed, complete := read_names(stream, walk, allocator)
+	listed := make([dynamic]string, allocator)
+	complete := read_names(stream, walk, &listed)
 	closed := posix.closedir(stream) == .OK
 	if walk != nil && walk.close_fails {closed = false}
-	if !complete || !closed {return}
-	slice.sort(listed)
+	if !complete || !closed {
+		drop_names(listed)
+		return
+	}
+	slice.sort(listed[:])
 	return listed, true
+}
+
+// list_directory for a caller whose allocator ends the whole operation.
+// lifetime: the names live in the walk's allocator.
+@(private)
+entry_names :: proc(dir: string, walk: ^Walk = nil) -> (names: []string, ok: bool) {
+	listed := list_directory(dir, walk, walk_names(walk)) or_return
+	// safety: the slice lives in the operation or walk arena and is never deleted.
+	return listed[:], true
 }
 
 @(private)
@@ -439,41 +464,53 @@ remove_named :: proc(path: string, name: cstring, depth := 0) -> bool {
 	return posix.rmdir(name) == .OK
 }
 
+// Listings and paths live in scratch only while their directory is walked, so
+// what is held follows the active depth and widths and not the tree visited. A
+// file's bytes and relative path go to the result.
 @(private)
-collect :: proc(root, prefix: string, depth: int, out: ^[dynamic]Tree_File, total: ^int, walk: ^Walk) -> bool {
+collect :: proc(root, prefix: string, depth: int, out: ^[dynamic]Tree_File, total: ^int, walk: ^Walk, scratch: runtime.Allocator) -> bool {
 	if depth > MAX_TREE_DEPTH {return false}
-	allocator := walk_names(walk)
 	folder := root
-	if prefix != "" {folder = walk_path(root, prefix, allocator) or_return}
-	names := entry_names(folder, walk) or_return
+	if prefix != "" {folder = walk_path(root, prefix, scratch) or_return}
+	defer if prefix != "" {delete(folder, scratch)}
+	names := list_directory(folder, walk, scratch) or_return
+	defer drop_names(names)
 	for name in names {
 		relative := name
-		if prefix != "" {relative = walk_path(prefix, name, allocator) or_return}
-		path := walk_path(root, relative, allocator) or_return
-		spelled, spelled_error := strings.clone_to_cstring(path, allocator)
+		if prefix != "" {relative = walk_path(prefix, name, scratch) or_return}
+		defer if prefix != "" {delete(relative, scratch)}
+		path := walk_path(root, relative, scratch) or_return
+		defer delete(path, scratch)
+		spelled, spelled_error := strings.clone_to_cstring(path, scratch)
 		if spelled_error != nil || spelled == nil {return false}
+		defer delete(spelled, scratch)
 		s: posix.stat_t
 		if posix.lstat(spelled, &s) != .OK {return false}
 		if mode_of(s) & TYPE_MASK == TYPE_DIR {
-			collect(root, relative, depth + 1, out, total, walk) or_return
+			collect(root, relative, depth + 1, out, total, walk, scratch) or_return
 			continue
 		}
 		data, mode, status := read_file(path, MAX_TREE_BYTES)
 		if status != .Ok || len(out) >= MAX_TREE_FILES {return false}
 		total^ += len(data)
 		if total^ > MAX_TREE_BYTES || !px.valid_relative_path(relative) {return false}
-		if _, append_error := append(out, Tree_File{relative, mode & 0o100 != 0, data}); append_error != nil {return false}
+		kept, kept_error := strings.clone(relative, out.allocator)
+		if kept_error != nil || len(kept) != len(relative) {return false}
+		if _, append_error := append(out, Tree_File{kept, mode & 0o100 != 0, data}); append_error != nil {return false}
 	}
 	return true
 }
 
 // Every regular file below root, or nothing. Links and special files refuse the
-// tree. lifetime: the files live in the walk's allocators and context.allocator.
+// tree. lifetime: the files and their paths live in walk.files, when set, and
+// context.allocator.
 @(private)
 read_tree :: proc(root: string, walk: ^Walk = nil) -> (files: []Tree_File, ok: bool) {
 	list := make([dynamic]Tree_File, walk != nil && walk.files.procedure != nil ? walk.files : context.allocator)
 	total := 0
-	collect(root, "", 0, &list, &total, walk) or_return
+	// Scratch is freed piece by piece, which an arena would not do.
+	scratch := walk != nil && walk.names.procedure != nil ? walk.names : runtime.heap_allocator()
+	collect(root, "", 0, &list, &total, walk, scratch) or_return
 	// safety: the slice lives in the operation or walk arena and is never deleted.
 	return list[:], true
 }

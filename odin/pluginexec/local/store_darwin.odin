@@ -167,7 +167,7 @@ record_json :: proc(r: New_Record) -> string {
 // Add one record, keeping every peer spelled as stored and IDs ascending.
 // The caller holds the index lock.
 @(private)
-publish_record :: proc(s: ^Store, id, spelled: string, fault: ^Faults = nil) -> Publication {
+publish_record :: proc(s: ^Store, id, spelled: string, fault: ^Faults = nil, session: ^Session = nil) -> Publication {
 	b := strings.builder_make()
 	strings.write_string(&b, RECORDS_PREFIX)
 	added := false
@@ -196,7 +196,7 @@ publish_record :: proc(s: ^Store, id, spelled: string, fault: ^Faults = nil) -> 
 	text := strings.to_string(b)
 	_, status := reg.decode(text, s.root, context.allocator)
 	if status != .Ok {return .Unpublished}
-	return replace_file(s.root, INDEX_NAME, transmute([]u8)text, fault != nil && fault.index_rename, fault != nil && fault.index_sync)
+	return replace_file(s.root, INDEX_NAME, transmute([]u8)text, fault != nil && fault.index_rename, fault != nil && fault.index_sync, session = session)
 }
 
 // The recorded digest of each pinned executable of one plugin.
@@ -287,7 +287,7 @@ render_serials :: proc(serials: Serials, registry_id: string, serial: u64, alloc
 
 // made names the sidecar once it is in place, also when its sync failed.
 @(private)
-write_verified :: proc(store_path: string, release: ^px.Release, tree, spelled: string, made: ^Object_Id) -> bool {
+write_verified :: proc(store_path: string, release: ^px.Release, tree, spelled: string, made: ^Object_Id, session: ^Session = nil) -> bool {
 	b := strings.builder_make()
 	strings.write_string(&b, `{"record":`)
 	strings.write_string(&b, spelled)
@@ -311,7 +311,8 @@ write_verified :: proc(store_path: string, release: ^px.Release, tree, spelled: 
 	_, status := reg.decode_verified(text, store_path, context.allocator)
 	if status != .Ok {return false}
 	name := strings.concatenate({release.plugin_id, ".json"})
-	return replace_file(join(store_path, "verified-releases"), name, transmute([]u8)text, made = made) == .Durable
+	refused := session != nil && session.env.fault != nil && session.env.fault.sidecar_rename
+	return replace_file(join(store_path, "verified-releases"), name, transmute([]u8)text, refused, made = made, session = session, kind = .Sidecar) == .Durable
 }
 
 @(private)

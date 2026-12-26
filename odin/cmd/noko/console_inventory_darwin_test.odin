@@ -124,7 +124,7 @@ inv_init :: proc(t: ^testing.T, h: ^Inv_Harness, allow: []string, nest: []string
 
 	h.console = new(Console_Host)
 	h.console.g, h.console.profile = &h.g, "local"
-	h.console.read = console_read_confirmed
+	h.console.read, h.console.terminal = console_read_confirmed, console_terminal_confirmed
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, "noko-console-grant-v2\nscope\tconsole-read\nprofile\tlocal\ngeneration\t3\nrun\t7\nbearer\t")
 	strings.write_string(&b, INV_BEARER)
@@ -438,19 +438,51 @@ inv_budget_alloc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment
 	return budget.backing.procedure(budget.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
+// Counts the reads of an overview and damages what the terminal sample says.
 @(private = "file")
-inv_no_receipt :: proc(ctx: rawptr, root: string, id: u64) -> (Console_Receipt, bool) {
-	return {}, false
+Inv_Fault :: enum u8 {
+	None,
+	Other_Head, // a head that ended otherwise than the record says
+	No_Cause,
+	Wrong_Pin, // another plan instance is asked for
+	Unconfirmed,
+}
+
+@(private = "file")
+Inv_Reads :: struct {
+	fault:             Inv_Fault,
+	terminal, generic: int,
+}
+
+@(private = "file")
+inv_counted_read :: proc(ctx: rawptr, root: string, id: u64) -> (Console_Receipt, bool) {
+	(^Inv_Reads)(ctx).generic += 1
+	return console_read_confirmed(nil, root, id)
+}
+
+@(private = "file")
+inv_counted_terminal :: proc(ctx: rawptr, root: string, id: u64, revision, instance: [32]u8) -> rh.Pinned_Terminal {
+	reads := (^Inv_Reads)(ctx)
+	reads.terminal += 1
+	asked := instance
+	if reads.fault == .Wrong_Pin { asked[0] ~= 1 }
+	out := console_terminal_confirmed(nil, root, id, revision, asked)
+	#partial switch reads.fault {
+	case .Other_Head: out.end, out.cause = .Cancelled, .Cancelled
+	case .No_Cause: out.cause = .None
+	case .Unconfirmed: out = {end = .Unconfirmed}
+	}
+	return out
 }
 
 // The generation retires while the host is reading run stores.
 @(private = "file")
-inv_retiring_read :: proc(ctx: rawptr, root: string, id: u64) -> (Console_Receipt, bool) {
+inv_retiring_terminal :: proc(ctx: rawptr, root: string, id: u64, revision, instance: [32]u8) -> rh.Pinned_Terminal {
 	g := cast(^Gen_Serve)ctx
 	sync.mutex_lock(&g.mu)
 	sa.retire(&g.st)
 	sync.mutex_unlock(&g.mu)
-	return console_read_confirmed(nil, root, id)
+	return console_terminal_confirmed(nil, root, id, revision, instance)
 }
 
 @(private = "file")
@@ -602,10 +634,20 @@ console_inventory_refuses_bad_run_evidence_and_keeps_the_publication :: proc(t: 
 	reuse := inv_records("publication\treuse\t1\n", INV_SAMPLES)
 	good := inv_call(t, &h, INV_LIST, "list", inv_records(inv_load(&h, 1, three[:]), INV_SAMPLES))
 
-	h.console.read = inv_no_receipt
-	inv_refused(t, inv_call(t, &h, INV_OVERVIEW, "overview", inv_records(inv_load(&h, 2, three[:]), INV_SAMPLES, evidence)))
-	testing.expect_value(t, inv_call(t, &h, INV_LIST, "list", reuse), good)
-	h.console.read = console_read_confirmed
+	// Both shown runs have ended: one terminal sample each and no other read.
+	reads := Inv_Reads{}
+	h.console.read, h.console.terminal, h.console.read_ctx = inv_counted_read, inv_counted_terminal, rawptr(&reads)
+	for fault in ([4]Inv_Fault{.Other_Head, .No_Cause, .Wrong_Pin, .Unconfirmed}) {
+		reads = {fault = fault}
+		inv_refused(t, inv_call(t, &h, INV_OVERVIEW, "overview", inv_records(inv_load(&h, 2, three[:]), INV_SAMPLES, evidence)))
+		testing.expect(t, reads.terminal == 1 && reads.generic == 0)
+		testing.expect_value(t, inv_call(t, &h, INV_LIST, "list", reuse), good)
+	}
+	reads = {}
+	counted := inv_call(t, &h, INV_OVERVIEW, "overview", inv_records(reuse, evidence))
+	inv_has(t, counted, {`"sessionId":"2"`, `"sessionId":"1"`})
+	testing.expect(t, reads.terminal == 2 && reads.generic == 0)
+	h.console.read, h.console.terminal, h.console.read_ctx = console_read_confirmed, console_terminal_confirmed, nil
 
 	// A status that contradicts the receipt, then another admission revision.
 	for wrong in ([2]string{"run\tbeta\t2\t1\tx", "run\tbeta\t2\t9\t"}) {
@@ -650,7 +692,7 @@ console_inventory_retirement_during_a_read_discards_the_load :: proc(t: ^testing
 	inv_store(t, &h)
 	three := INV_THREE
 	evidence := inv_evidence(t, &h)
-	h.console.read, h.console.read_ctx = inv_retiring_read, rawptr(&h.g)
+	h.console.terminal, h.console.read_ctx = inv_retiring_terminal, rawptr(&h.g)
 	inv_refused(t, inv_call(t, &h, INV_OVERVIEW, "overview", inv_records(inv_load(&h, 1, three[:]), INV_SAMPLES, evidence)))
 	testing.expect(t, h.g.st.retired && h.g.st.running == 0 && h.g.st.ticket == 0)
 	testing.expect(t, !h.console.publication.published && !h.console.inventory.staged)
