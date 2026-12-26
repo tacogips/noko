@@ -77,7 +77,9 @@ specialist: more than 256 jobs wait, further ones are not listed
    Store failure and lost lease stop the service.
 6. **A refused preflight writes nothing.** The job stays `queued`.
 7. **The lease is held at all times**, idle or busy. A service whose lease was taken starts no further job. It is
-   therefore renewed once more between the preflight, which can wait for a busy catalog, and the start.
+   therefore renewed once more between the preflight, which can wait for a busy catalog, and the start. A
+   renewal cannot close the pause after it, so every leased start also reads holder and generation in the
+   transaction that claims the job. An explicit `execute` claims without a lease.
 8. **Bounded memory.** Idle ticks, passes and polls during a job leave no memory behind.
 
 ## 4. Differences from Rust
@@ -261,13 +263,26 @@ call keeps memory constant and lets a job submitted behind the current one run i
 
   | Exit in `spec_run` | End |
   | --- | --- |
-  | `hold_run` fails | `.Refused` |
-  | `start_dispatch` not `.Ok` | `.Broken` for `.Store_Failed`, else `.Refused` |
-  | `finish_dispatch` refused and no cancel requested | `.Broken` for `.Store_Failed` or `runner.store_lost`, else `.Failed` |
+  | run lock live or unusable | `.Refused` |
+  | `start_dispatch` not `.Ok` | `.Broken` for `.Store_Failed` or `.Lease_Held`, else `.Refused` |
+  | cancel state unreadable, before or after the finish | `.Broken`, nothing recorded, the dispatch stays running |
+  | `store_lost` and no cancel requested | `.Broken`, nothing recorded, the dispatch stays running |
+  | `finish_dispatch` refused and no cancel requested | `.Broken` for `.Store_Failed`, else `.Failed` |
   | `fence_cancelled_dispatch` not `.Ok` | `.Broken` for `.Store_Failed` or `runner.store_lost`, else `.Failed` |
   | cancel fenced | `.Broken` if `runner.store_lost`, else `.Cancelled` |
-  | not succeeded | `.Broken` if `runner.store_lost`, else `.Failed` |
+  | not succeeded | `.Failed` |
   | success | `.Completed`, empty reason |
+
+  `specialisthost.settle_run` makes these decisions after the run. A dispatch left running is moved to
+  `recovery_required` by the next start, because its run lock is then free; it is never run again by itself.
+
+  The run lock is a private regular file of this user, opened without blocking. Any other leaf, a FIFO for one,
+  refuses the dispatch, and orphan recovery then leaves that dispatch unchanged and ends the start with
+  `unsafe state path`.
+
+  Release compares the open file with the leaf and then unlinks the leaf in a second call. A leaf replaced before
+  that comparison is left in place. A replacement between the two calls would be removed: the job directory must be
+  private, and its users must not swap a held lock file during release.
 
   A lost lease sets `store_lost`, and a repeated `spec_lease_renew` within one second answers true because
   `renewed_ms` was already advanced. The loop must therefore trust `.Broken` and not ask again. Also move the
@@ -287,6 +302,21 @@ call keeps memory constant and lets a job submitted behind the current one run i
   6. With a reason: release, `job_error(reason)`, exit 1, empty stdout.
 
   Put the continuous reply in a small procedure next to the loop. The report for `--once` does not change.
+
+**Matrix stop rule.** A pass of `serve --once` with Matrix preflights after intake, runs the jobs, settles, renews
+and delivers. It ends at once, with no later claim, settlement, renewal, delivery or success line, when
+
+* the lease could not be renewed, or a claim found another holder;
+* a run ended `.Broken`: the store or the cancel state could not be read, even if a later renewal would succeed;
+* the preflight ran out of memory, so that no job starts;
+* the preflight could not check the state root or a launch grant path (`cannot check the launch grant path`): a
+  call failed for a reason that proves nothing about the path. A missing, looping or too long grant path, a wrong
+  owner or mode and an overlap with a work tree are proven, and refuse the job like any other refusal;
+* the settlement after the jobs failed. The first job's reason is still the one reported.
+
+A job that ran and failed is not broken: the pass settles, delivers once and returns the job's reason. A job that
+the preflight refuses is left out and the others run. Lack of memory and an unchecked path are never treated as such
+a refusal, and the continuous service stops with their reason.
 
 ### 8.2 New file `specialist_service_darwin.odin`
 
@@ -419,8 +449,7 @@ revision and every other refusal are still final at once. This also covers `subm
 | Second service | `specialist service lease is held`, exit 1 |
 
 Cost: idle, ten one-row pragmas per second and one lease write per second. One table look per finished job. The look
-has no index on `specialist_dispatches.task_id`; SQLite builds a temporary one. That is small next to a job. An index
-would change the stored format and is left open.
+uses the index on `specialist_dispatches(task_id,state)` (docs/migration/noko-matrix.md, section 8.1).
 
 ## 10. Quint and Lean
 
@@ -642,7 +671,7 @@ Do not change `flowplan`, `flowrun`, `runhost`, `runstore`, `planhost`, `vendor`
 * Several jobs at the same time. Rust also runs one after another.
 * Recovery of a dispatch whose separate `execute` process dies while the service runs. It happens at the next start, as
   in Rust.
-* An index for the job look, and installation as a background service of the system.
+* Installation as a background service of the system.
 
 ## 15. Most likely to need attention in the build phase
 

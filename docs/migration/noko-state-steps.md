@@ -201,6 +201,19 @@ The store wants an expected revision, so the host:
 5. on `.Request_Conflict` knows that this step has already committed: only this step has this id, and its config and
    input are frozen. It returns the current routine, or for `delete` just the id.
 
+**The nested catalog read.** A Records grant carries one read outside the state directory: a routine command that
+leaves a routine active asks the catalog, through the injected route, to admit a definition. The whole table is
+`NESTED_READS` in `odin/statestep/host/routine_darwin.odin`:
+
+| Operation | Action | Target status | Snapshot |
+| --- | --- | --- | --- |
+| `noko/routine-create` | create | active | the supplied `catalogToken` and routine texts |
+| `noko/routine-update-status` | set status | active | the link and texts saved in the routine, as just read |
+
+No other operation, action or status reads the catalog, and nothing writes it. The saved row is read again on every
+stale retry, and a missing row asks nothing, so the receipt decides. A called workflow has the route only when it is
+given Records.
+
 **A new state directory.** Only `create` makes `routines.db`. Until then `list`, `get` and every other `apply` of the Odin store
 return `.Missing_Store`, while Rust opens its database up front. The host hides the difference and creates no database for it:
 `routine-list` returns the normal result with `count:0` and `routines:[]`; `routine-get`, `-update-status`, `-complete` and

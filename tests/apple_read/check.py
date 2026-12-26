@@ -18,9 +18,12 @@ import subprocess
 import sys
 import time
 import traceback
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
+sys.path.append(str(ROOT / "tests"))
+import case_selection  # noqa: E402
 PROCESS_LIMIT = 1800
 NOW = 1767323045  # 2026-01-02T03:04:05Z
 
@@ -28,6 +31,12 @@ NOW = 1767323045  # 2026-01-02T03:04:05Z
 def require(ok, what):
     if not ok:
         raise AssertionError(what)
+
+
+def observed(ok, fault, what):
+    """The behaviour one seeded fault of the mutation run shows. The run counts a
+    mutant only when its case fails here, so each fault has its own line."""
+    require(ok, f"[{fault}] {what}")
 
 
 def equal(got, want, what):
@@ -137,6 +146,8 @@ def calendar_denied(c):
     for state, message in messages.items():
         for command in ("events", "list"):
             r = c.apple("calendar", command, world={"state": {"0": state}, "calendars": CALENDARS})
+            observed(not (r.code == 0 and r.json and r.json["ok"]), "denied_as_empty",
+                     "a refused calendar was answered as data")
             equal(r.failed("PERMISSION_DENIED", 4), message, f"state {state} {command}")
             require("EVENT store" not in r.log, "the store was created without permission")
 
@@ -197,6 +208,106 @@ def search(c):
     found = c.apple("notes", "search", "--query", "needle", world=world).data()
     equal(found["items"], [{"id": "1", "name": "n-1", "snippet": "x" * 40 + "needle" + "y" * 40}], "the hit")
     c.apple("notes", "search", "--query", "needle", world={**world, "short": True}).failed("CONFLICT", 2)
+    snippets(c)
+    search_pages(c)
+
+
+def snippets(c):
+    """An edge that would cut a UTF-16 pair moves inward; a whole pair stays."""
+    face = "\U0001F600"
+    # With 39 units the pair straddles the edge; with 38 it lies inside.
+    for plain, kept in ((39, False), (38, True)):
+        body = "ab" + face + "x" * plain + "needle" + "y" * plain + face + "cd"
+        edge = face if kept else ""
+        found = c.apple("notes", "search", "--query", "needle", world=notes_world(note("1", body))).data()
+        snippet = found["items"][0]["snippet"]
+        equal(snippet, edge + "x" * plain + "needle" + "y" * plain + edge, f"snippet with {plain} units")
+        snippet.encode()  # raises on an unpaired surrogate
+        require("\ufffd" not in snippet, "a replaced character")
+
+
+def notes_traffic(log, bodies, hits):
+    """Whether the log shows one bulk call for the ids and one for the bodies,
+    every body acquired once with its UTF-8 size, and from single notes only the
+    body and the name of each returned hit."""
+    lines = log.splitlines()
+
+    def noted(prefix):
+        return sorted(line for line in lines if line.startswith("EVENT " + prefix))
+
+    size = sum(len(body.encode()) for body in bodies if body is not None)
+    return (noted("bulk ") == ["EVENT bulk body", "EVENT bulk id"]
+            and noted("acquired ") == [f"EVENT acquired {len(bodies)} {size}"]
+            and noted("read ") == sorted(f"EVENT read {what} {hit}" for hit in hits for what in ("body", "name")))
+
+
+def traffic_controls():
+    """A second bulk call, a read of a note that is no hit, a missing read and a
+    wrong volume are each refused."""
+    good = ["EVENT bulk id", "EVENT bulk body", "EVENT acquired 2 9", "EVENT read body 1", "EVENT read name 1"]
+
+    def accepted(lines):
+        return notes_traffic("\n".join(lines), ["needle", "\u30c6"], ["1"])
+
+    require(accepted(good), "control: the exact traffic was refused")
+    for name, damaged in (("second bulk call", good + ["EVENT bulk body"]),
+                          ("non-hit reread", good + ["EVENT read body 2"]),
+                          ("repeated hit read", good + ["EVENT read body 1"]),
+                          ("missing name", good[:-1]),
+                          ("volume", [line.replace(" 2 9", " 2 7") for line in good])):
+        require(not accepted(damaged), f"control {name}: accepted")
+
+
+def search_pages(c):
+    def candidates(result):
+        return result.log.count("EVENT candidate ")
+
+    def page(world, first, after=()):
+        result = c.apple("notes", "search", "--query", "needle", "--first", str(first), *after, world=world)
+        data = result.data()
+        ids = [h["id"] for h in data["items"]]
+        bodies = [n["body"] for n in world["notes"]["accounts"][0]["folders"][0]["notes"]]
+        require(notes_traffic(result.log, bodies, ids), f"the Notes traffic of {ids}: {result.log[-2000:]}")
+        return ids, data["next_cursor"], candidates(result)
+
+    traffic_controls()
+    # A large last body that is no hit: it is acquired and never read again.
+    tail = "\u30c6" * 20000
+    dense = notes_world(*[note(str(i), "needle") for i in range(1, 8)], note("8", tail), count_bodies=True)
+    ids, cursor, inspected = page(dense, 1)
+    equal((ids, inspected), (["1"], 2), "one hit and one look ahead")
+    require(cursor is not None, "no next page")
+
+    # Hits at the positions 1, 3 and 5.
+    sparse = notes_world(*[note(str(i), "needle" if i % 2 else "other") for i in range(6)], note("6", tail),
+                         count_bodies=True)
+    seen, after = [], ()
+    for want, inspected_want in ((["1"], 4), (["3"], 6), (["5"], 7)):
+        ids, cursor, inspected = page(sparse, 1, after)
+        equal((ids, inspected), (want, inspected_want), "a sparse page")
+        seen += ids
+        after = ("--after", cursor) if cursor else ()
+    equal((seen, cursor), (["1", "3", "5"], None), "no hit skipped and the end reached")
+
+    ids, cursor, _ = page(sparse, 2)
+    equal(ids, ["1", "3"], "two hits")
+    ids, last, _ = page(sparse, 2, ("--after", cursor))
+    equal((ids, last), (["5"], None), "the rest")
+    # The hits are gone: the offset is stale.
+    fewer = notes_world(note("1", "needle"), note("3", "needle"))
+    c.apple("notes", "search", "--query", "needle", "--after", cursor, world=fewer).failed("CONFLICT", 2)
+
+
+def reordered_notes(c):
+    """A reorder between two events never pairs one note's identifier with another's values."""
+    dates = ["2026-01-01T00:00:00Z", "2026-02-02T00:00:00Z"]
+    for swap in ("moved", "once"):
+        world = notes_world(note("A", "nothing", dates[0]), note("B", "a needle", dates[1]), swap=swap)
+        c.apple("notes", "search", "--query", "needle", world=world).failed("CONFLICT", 2)
+        listed = c.apple("notes", "list", "--folder", "F", world=world).data()["items"]
+        equal(listed, [{"id": "A", "name": "n-A", "modificationDate": "2026-01-01T00:00:00.000Z"},
+                       {"id": "B", "name": "n-B", "modificationDate": "2026-02-02T00:00:00.000Z"}],
+              "a list after a reorder, " + swap)
 
 
 def box(name, subject=None, mailboxes=(), messages=None):
@@ -244,8 +355,8 @@ def mail_body(c):
         box("Outer", None, [box("Inner", messages=messages)])]}], "local": []}}
     for number, body in ((1, "\u30c6\u30b9\u30c8"), (2, "\u30c6\u30b9\u30c8"), (3, "body")):
         got = c.apple("mail", "get", "--id", str(number), world=world)
+        observed("SECRET" not in got.out.decode(), "attachment_in_body", "an attachment is in the body")
         equal(got.data(), {"id": str(number), "subject": f"s{number}", "body": body}, f"message {number}")
-        require("SECRET" not in got.out.decode(), "an attachment is in the body")
     large = c.apple("mail", "get", "--id", "4", world=world)
     large.failed("FILE_TOO_LARGE", 2)
     require("EVENT source" not in large.log, "the source was read")
@@ -268,8 +379,9 @@ def paging(c):
     equal(pages, [["1", "2"], ["3", "4"], ["5"]], "pages")
     equal(cursors[2], None, "the last page")
     before = len(c.records())
-    c.apple("mail", "messages", "--mailbox", "imap://acct/Other", "--after", cursors[0],
-            world=world(5)).failed("INVALID_ARGUMENT", 2)
+    foreign = c.apple("mail", "messages", "--mailbox", "imap://acct/Other", "--after", cursors[0], world=world(5))
+    observed(foreign.code != 0, "cursor_unbound", "the cursor of another mailbox was accepted")
+    foreign.failed("INVALID_ARGUMENT", 2)
     equal(len(c.records()), before, "a process ran for a foreign cursor")
     c.apple(*args, "--after", cursors[0], world=world(1)).failed("CONFLICT", 2)
 
@@ -279,7 +391,7 @@ def injection(c):
     query = '"}; Application("Mail"); const rest = {"x":"'
     world = notes_world(note("1", "before " + query + " after"))
     found = c.apple("notes", "search", "--query", query, world=world)
-    require("EVENT app Mail" not in found.log, "the query ran as a program")
+    observed("EVENT app Mail" not in found.log, "raw_input", "the query ran as a program")
     equal([h["id"] for h in found.data()["items"]], ["1"], "the note with that text")
 
 
@@ -308,10 +420,23 @@ def permissions(c):
 
 
 def deadline(c):
+    slept = c.dir / "slept.json"
+    slept.unlink(missing_ok=True)
+    before = len(c.records())
     # Ten seconds, not one: the fake has to start and record itself on a loaded machine.
     r = c.apple("notes", "accounts", mode={"kind": "sleep"}, limit=10_000)
+    started = c.records()[before:]
+    require(len(started) == 1, f"{len(started)} starts of the program, not one")
+    pid = started[0]["pid"]
+    require(gone(pid), "the child is alive")
+    completed = json.loads(slept.read_text()) if slept.exists() else None
+    answer = (r.code, r.json and r.json.get("ok"), r.json and r.json.get("code"))
+    # A child left to end by itself wrote nothing, which is a native failure. The
+    # same answer without this child's completion says nothing about the limit.
+    observed(not (completed == {"pid": pid} and answer == (6, False, "NATIVE_FAILURE")), "deadline_ignored",
+             "the child ran to its own end past the limit")
+    require(completed is None, f"a child finished its sleep: {completed}")
     r.failed("TIMEOUT", 6)
-    require(gone(c.records()[-1]["pid"]), "the child is alive")
 
 
 def output_limit(c):
@@ -345,11 +470,198 @@ def shipped(c):
                  ("notes", "list", "--folder", "f", "--after", "x")):
         r = noko(*args)
         equal((r.returncode, json.loads(r.stdout)["code"]), (2, "INVALID_ARGUMENT"), f"arguments {args}")
+    # Help stops before a process, so a lost stream is safe to try on the shipped command.
+    for reader_closes, stderr_full in ((False, False), (True, True), (False, True)):
+        lost_output(c, reader_closes, stderr_full)
     equal(sorted(os.listdir(c.home)), [], "HOME stays empty")
 
 
-CASES = [transport, calendar, calendar_denied, reminders, notes, search, mail_tree, mail_body, paging, injection,
-         permissions, deadline, output_limit, child_failure, shipped]
+# Writes of one size before a pipe that still takes them counts as never full.
+FILL_LIMIT = 4096
+
+
+def full_pipe(ends, io=os):
+    """A pipe with no room left: (reader, writer), blocking again. Both ends are
+    in ends from the call that makes them, so a failed fill leaks neither. The
+    last size is one byte: nothing fits once that would block."""
+    reader, writer = io.pipe()
+    ends += [reader, writer]
+    io.set_blocking(writer, False)
+    for size in (65536, 4096, 512, 1):
+        for _ in range(FILL_LIMIT):
+            try:
+                require(io.write(writer, bytes(size)) > 0, "a write to the pipe made no progress")
+            except BlockingIOError:
+                break
+        else:
+            raise AssertionError("the pipe does not fill")
+    io.set_blocking(writer, True)
+    require(io.get_blocking(writer), "the pipe stayed nonblocking")
+    return reader, writer
+
+
+def release(child, ends, io):
+    """Ends and reaps the child within a bound and closes every owned end, each
+    with one attempt. No step is skipped because an earlier one failed. Returns
+    the failed steps."""
+    problems = []
+
+    def attempt(step, action):
+        try:
+            action()
+        except Exception as error:
+            problems.append(f"{step}: {type(error).__name__}")
+
+    if child is not None:
+        attempt("kill", lambda: child.poll() is None and child.kill())
+        attempt("wait", lambda: child.wait(timeout=PROCESS_LIMIT))
+        if child.stderr:
+            attempt("stderr", child.stderr.close)
+    while ends:
+        end = ends.pop(0)  # forgotten before its close, which is never retried
+        attempt("close", lambda: io.close(end))
+    return problems
+
+
+def lost_output(c, reader_closes, stderr_full, io=os, spawn=subprocess.Popen, pause=time.sleep):
+    """Standard output takes nothing: it is held open, or held and then closed.
+    The command ends by itself and leaves both streams as it got them."""
+    what = f"lost output, closes {reader_closes}, stderr full {stderr_full}"
+    ends, child, failure = [], None, None
+    try:
+        out_reader, out_writer = full_pipe(ends, io)
+        errors = subprocess.PIPE
+        if stderr_full:
+            _, errors = full_pipe(ends, io)
+        child = spawn([str(c.run.noko), "apple", "--help"], cwd=c.dir, env=c.environment(),
+                      stdin=subprocess.DEVNULL, stdout=out_writer, stderr=errors)
+        if reader_closes:
+            pause(1)
+            ends.remove(out_reader)
+            io.close(out_reader)
+        _, said = child.communicate(timeout=PROCESS_LIMIT)
+        equal(child.returncode, 5, what)
+        require(io.get_blocking(out_writer), f"{what}: standard output was left nonblocking")
+        if stderr_full:
+            require(io.get_blocking(errors), f"{what}: standard error was left nonblocking")
+        else:
+            equal(said, b"noko apple: output failed\n", what)
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        problems = release(child, ends, io)
+        if problems and failure is None:
+            raise AssertionError(f"{what}: cleanup failed: {problems}")
+        for problem in problems:
+            failure.add_note(f"{what}: cleanup failed: {problem}")
+
+
+class ScriptedPipes:
+    """The pipe calls of lost_output without a descriptor. A pipe is full at
+    once unless its write is scripted otherwise."""
+
+    def __init__(self, refused_pipe=0, write=None, refused_close=None):
+        self.refused_pipe, self.written, self.refused_close = refused_pipe, write, refused_close
+        self.made, self.acquired, self.closed, self.blocking = 0, [], [], {}
+
+    def pipe(self):
+        self.made += 1
+        if self.made == self.refused_pipe:
+            raise OSError("scripted pipe")
+        ends = (self.made * 10, self.made * 10 + 1)
+        self.acquired += ends
+        return ends
+
+    def set_blocking(self, end, blocking):
+        self.blocking[end] = blocking
+
+    def get_blocking(self, end):
+        return self.blocking.get(end, True)
+
+    def write(self, end, data):
+        if self.written:
+            return self.written(data)
+        raise BlockingIOError
+
+    def close(self, end):
+        self.closed.append(end)
+        if end == self.refused_close:
+            raise OSError("scripted close")
+
+
+class ScriptedChild:
+    """A command that ends with exit 5, or one that hangs and refuses a signal."""
+    stderr = None
+
+    def __init__(self, hung):
+        self.hung, self.returncode, self.kills, self.waits = hung, None, 0, []
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.kills += 1
+        raise PermissionError("scripted kill")
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if self.hung:
+            raise subprocess.TimeoutExpired("scripted", timeout)
+        return self.returncode
+
+    def communicate(self, timeout=None):
+        if self.hung:
+            raise subprocess.TimeoutExpired("scripted", timeout)
+        self.returncode = 5
+        return None, b"noko apple: output failed\n"
+
+
+def lost_output_controls():
+    """The ownership of lost_output against scripted pipes and children: no child
+    before both pipes are full, bounded waits and one close per acquired end."""
+    case = SimpleNamespace(run=SimpleNamespace(noko="noko"), dir=".", environment=dict)
+
+    def refused_write(data):
+        raise OSError("scripted write")
+
+    def refused_spawn(*_, **__):
+        raise OSError("scripted spawn")
+
+    def attempt(label, pipes, expected, hung=False, spawn=None):
+        children = []
+
+        def start(*_, **__):
+            children.append(ScriptedChild(hung))
+            return children[-1]
+
+        raised = None
+        try:
+            lost_output(case, True, True, io=pipes, spawn=spawn or start, pause=lambda _: None)
+        except Exception as error:
+            raised = error
+        equal(type(raised), expected, f"ownership control {label}")
+        equal(sorted(pipes.closed), sorted(pipes.acquired), f"ownership control {label}, closes")
+        return children, raised
+
+    for label, pipes, expected in (("first pipe", ScriptedPipes(refused_pipe=1), OSError),
+                                   ("second pipe", ScriptedPipes(refused_pipe=2), OSError),
+                                   ("fill", ScriptedPipes(write=refused_write), OSError),
+                                   ("no progress", ScriptedPipes(write=lambda _: 0), AssertionError),
+                                   ("never full", ScriptedPipes(write=len), AssertionError)):
+        children, _ = attempt(label, pipes, expected)
+        equal(children, [], f"ownership control {label}, children")
+    attempt("spawn", ScriptedPipes(), OSError, spawn=refused_spawn)
+    children, _ = attempt("clean", ScriptedPipes(), type(None))
+    equal((len(children), children[0].kills, children[0].waits), (1, 0, [PROCESS_LIMIT]), "ownership control clean")
+    attempt("refused close", ScriptedPipes(refused_close=11), AssertionError)
+    children, raised = attempt("hung child", ScriptedPipes(), subprocess.TimeoutExpired, hung=True)
+    equal((children[0].kills, children[0].waits), (1, [PROCESS_LIMIT]), "ownership control hung child")
+    equal(len(raised.__notes__), 2, "ownership control hung child, the refused kill and the wait")
+
+
+CASES = [transport, calendar, calendar_denied, reminders, notes, search, reordered_notes, mail_tree, mail_body,
+         paging, injection, permissions, deadline, output_limit, child_failure, shipped]
 
 
 class Run:
@@ -361,8 +673,8 @@ class Run:
 
 def run_cases(driver, noko, directory, names=None, cases=None):
     """Runs the cases with at most two at once; returns {name: error} of the failed ones."""
+    chosen = case_selection.select(cases or CASES, names)
     run = Run(driver, noko, directory)
-    chosen = [f for f in cases or CASES if names is None or f.__name__ in names]
 
     def one(case):
         start = time.monotonic()
@@ -375,18 +687,22 @@ def run_cases(driver, noko, directory, names=None, cases=None):
         return case.__name__, error
 
     with ThreadPoolExecutor(2) as pool:
-        return {name: error for name, error in pool.map(one, chosen) if error is not None}
+        results = list(pool.map(one, chosen))
+    failed = {name: error for name, error in results if error is not None}
+    return {**failed, **case_selection.completion(chosen, [name for name, _ in results])}
 
 
 def main():
-    mode, driver, noko, directory, *names = sys.argv[1:]
-    require(mode == "run", "usage: check.py run <driver> <noko> <dir> [<case>...]")
-    failed = run_cases(driver, noko, directory, names or None)
+    case_selection.self_test()
+    lost_output_controls()
+    try:
+        driver, noko, directory, names, chosen = case_selection.command(sys.argv[1:], CASES, {"run": False})
+    except case_selection.Refused as refusal:
+        sys.exit(f"selection refused: {refusal}")
+    failed = run_cases(driver, noko, directory, names)
     for name, error in failed.items():
         print(f"--- {name}\n{error}")
-    total = len([f for f in CASES if not names or f.__name__ in names])
-    print(f"{total - len(failed)} of {total} cases passed")
-    sys.exit(1 if failed or total == 0 else 0)
+    sys.exit(case_selection.verdict(chosen, failed))
 
 
 if __name__ == "__main__":

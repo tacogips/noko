@@ -21,7 +21,8 @@ assertions of every scenario). Python standard library only.
   installed, no store is edited, validation is never disabled.
 * Private keys stay `0600` in a `0700` directory. Request payload is never
   printed or stored; only length, SHA-256, and the synthetic Host/Origin values.
-* Bounded: at most 4 served connections (more are accepted, counted, closed),
+* Bounded: at most 4 served connections. More are accepted, counted and closed
+  at once: the first 2 keep a detail record, `omitted` counts the rest,
   16 KiB head, 4 MiB body, 120 s maximum lifetime, every wait sliced at 20 ms.
   `stop()` joins every thread, force closes and re-joins stragglers, and records
   `thread_leak` / `thread_forced` as an observation error.

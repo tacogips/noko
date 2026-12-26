@@ -2,7 +2,7 @@
 package runstate
 
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 import rp "../reviewpersist"
 
 // start -> verify -> review, review picks repair on "x" or accept otherwise.
@@ -26,7 +26,7 @@ digest :: proc(n: u8) -> (d: [32]u8) {
 
 @(private = "file")
 Rig :: struct {
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	cur, scratch: ^Review_Workspace,
 	header: Review_Header,
 	clock: u64,
@@ -35,8 +35,8 @@ Rig :: struct {
 
 @(private = "file")
 rig_new :: proc(t: ^testing.T, limit: u32 = 16) -> (r: Rig, ok: bool) {
-	plan, code := fr.plan_compile(transmute([]u8)string(REVIEW_PLAN), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	plan, code := fc.plan_compile(transmute([]u8)string(REVIEW_PLAN), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if code != .None || plan == nil {return {}, false}
 	r.plan = plan
 	r.cur, r.scratch = new(Review_Workspace), new(Review_Workspace)
@@ -54,7 +54,7 @@ rig_new :: proc(t: ^testing.T, limit: u32 = 16) -> (r: Rig, ok: bool) {
 rig_free :: proc(r: ^Rig) {
 	free(r.cur)
 	free(r.scratch)
-	fr.plan_release(&r.plan)
+	fc.plan_release(&r.plan)
 	delete(r.records)
 }
 
@@ -76,7 +76,7 @@ reserve :: proc(r: ^Rig) -> (key: Key, ok: bool) {
 }
 
 @(private = "file")
-complete :: proc(r: ^Rig, key: Key, verdict: fr.Review_Verdict, e: Review_Evidence) -> Status {
+complete :: proc(r: ^Rig, key: Key, verdict: fc.Review_Verdict, e: Review_Evidence) -> Status {
 	c := Review_Command{
 		event = {op = .Complete, key = key, claim = r.cur.conv.claim, content = r.cur.gate.revision, outcome = .Success, verdict = verdict},
 		evidence = e, output = {size = 40, hash = digest(77)},
@@ -86,7 +86,7 @@ complete :: proc(r: ^Rig, key: Key, verdict: fr.Review_Verdict, e: Review_Eviden
 
 // One whole role. It reserves, dispatches and completes with the evidence.
 @(private = "file")
-play :: proc(r: ^Rig, verdict: fr.Review_Verdict, e: Review_Evidence) -> Status {
+play :: proc(r: ^Rig, verdict: fc.Review_Verdict, e: Review_Evidence) -> Status {
 	key, ok := reserve(r)
 	if !ok {return .Invalid}
 	if d := step(r, {event = {op = .Dispatch, key = key, claim = r.cur.conv.claim}}); d.status != .Prepared {return d.status}
@@ -253,7 +253,7 @@ review_malformed_evidence_is_rejected_before_effects :: proc(t: ^testing.T) {
 	testing.expect(t, reserved)
 	testing.expect_value(t, step(&r, {event = {op = .Dispatch, key = key, claim = 1}}).status, Status.Prepared)
 	saved^ = r.cur^
-	bad := [?]struct{verdict: fr.Review_Verdict, e: Review_Evidence}{
+	bad := [?]struct{verdict: fc.Review_Verdict, e: Review_Evidence}{
 		{.Passed, {input = digest(1), tree = digest(20)}},
 		{.Passed, {input = digest(1), proof = digest(21)}},
 		{.Passed, {tree = digest(20), proof = digest(21)}},
@@ -284,7 +284,7 @@ review_malformed_evidence_is_rejected_before_effects :: proc(t: ^testing.T) {
 	testing.expect(t, reserved)
 	testing.expect_value(t, step(&r, {event = {op = .Dispatch, key = key, claim = 1}}).status, Status.Prepared)
 	saved^ = r.cur^
-	forged := [?]struct{verdict: fr.Review_Verdict, e: Review_Evidence}{
+	forged := [?]struct{verdict: fc.Review_Verdict, e: Review_Evidence}{
 		{.Passed, ev_verify(99, 21)},
 		{.Passed, ev_verify(20, 99)},
 		{.Passed, ev_reject(20, 21, 1)},

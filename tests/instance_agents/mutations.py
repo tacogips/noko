@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Mutation controls of docs/migration/noko-instance-agents.md section 9.3.
 
-Argument: an absent or empty scratch directory. For each mutant odin/ is copied
+Arguments: an absent or empty scratch directory and, optionally, the folder of
+the test binaries that the task kept, which the clean controls run. For each mutant odin/ is copied
 there, vendor/ is linked, and each anchor, which must occur exactly once, is
 replaced. A mutant must still compile and must fail with its label. The
-checkout is never edited. At most three mutants run at once. The fifth control,
+checkout is never edited. At most two mutants run at once. The fifth control,
 IE_MUTANT=authored, is run by the mise task against the retained trace.
 """
 import os
@@ -16,8 +17,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
+sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import clean_tests  # noqa: E402
+import verdicts  # noqa: E402
+verdicts.refuse_optimized()
 WORK = Path(sys.argv[1]).resolve()
+SUITE = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else None
 CHECK = ROOT / "tests" / "instance_agents" / "check.py"
 ACCESS = "odin/instancepatch/access.odin"
 RESOLVE = "odin/instancepatch/resolve.odin"
@@ -71,10 +77,7 @@ def one(mutant):
     shutil.copytree(ROOT / "odin", tree / "odin", symlinks=True)
     (tree / "vendor").symlink_to(ROOT / "vendor")
     for file, anchor, replacement in edits:
-        path = tree / file
-        text = path.read_text()
-        assert text.count(anchor) == 1, f"{name}: anchor occurs {text.count(anchor)} times in {file}"
-        path.write_text(text.replace(anchor, replacement))
+        verdicts.replace_once(tree / file, anchor, replacement, name)
     for i, control in enumerate(controls):
         if control[0] == "unit":
             _, package, full, label = control
@@ -83,28 +86,30 @@ def one(mutant):
             _, case, label = control
             binary = base / "noko"
             code, output = run(["odin", "build", "odin/cmd/noko", "-o:none", f"-out:{binary}"], tree)
-            assert code == 0, f"{name} does not compile:\n{output[-3000:]}"
+            verdicts.succeeded(f"{name} build", code, output)
             code, output = run([sys.executable, "-B", str(CHECK), str(base / f"cli-{i}"), str(binary)], ROOT,
                                {"NOKO_INSTANCE_CASES": case})
         # A label printed by a run proves that the mutant compiled.
-        assert code != 0 and label in output, f"{name} survived or did not compile ({code}):\n{output[-3000:]}"
+        verdicts.killed(name, code, output, label)
     print(f"killed {name}", flush=True)
 
 
 def main():
     WORK.mkdir(parents=True, exist_ok=True)
-    assert not any(WORK.iterdir()), f"scratch is not empty: {WORK}"
+    if any(WORK.iterdir()):
+        sys.exit(f"scratch is not empty: {WORK}")
     # The unmutated unit tests pass first; the unmutated CLI cases ran in check.py.
-    seen = set()
+    clean = clean_tests.CleanTests(ROOT, WORK / "control", run, SUITE)
     for _, _, controls in MUTANTS:
         for control in controls:
-            if control[0] != "unit" or control[2] in seen:
-                continue
-            seen.add(control[2])
-            code, output = run(test_argv(control[1], control[2], WORK / "control"), ROOT)
-            assert code == 0 and "Finished 1 test" in output, f"unmutated {control[2]} fails:\n{output[-3000:]}"
-    (WORK / "control").unlink(missing_ok=True)
-    with ThreadPoolExecutor(max_workers=3) as pool:
+            if control[0] == "unit":
+                clean.single(control[1], control[2])
+    clean.expect({
+        "instancepatch": ["instancepatch.access_reaches_every_layer",
+                          "instancepatch.resolve_needs_one_answer_for_every_agent"],
+        "cmd/noko": ["main.instance_agents_need_consent"],
+    })
+    with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(one, MUTANTS))
     print(f"instance_agents mutations: {len(MUTANTS)} killed")
 

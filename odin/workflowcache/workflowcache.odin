@@ -21,6 +21,19 @@ Host :: struct {
 	now_data:        rawptr,
 	now_ms:          proc(data: rawptr) -> i64,
 	monotonic:       cache.Clock,
+	// nil in production. The allocation fault tests make memory run out here.
+	probe:           Probe,
+	probe_data:      rawptr, // lifetime: the caller's, for one execute
+}
+
+// Where a call stands after its store operation: before the response is
+// encoded, and before it is copied to the caller.
+Stage :: enum u8 {Encoding, Cloning}
+Probe :: #type proc(data: rawptr, stage: Stage, latch: ^policy.Latch)
+
+@(private)
+reach :: proc(host: Host, stage: Stage, latch: ^policy.Latch) {
+	if host.probe != nil {host.probe(host.probe_data, stage, latch)}
 }
 
 // input and config are JSON documents. An empty config means none.
@@ -43,7 +56,9 @@ is_cache_builtin :: proc(id: string) -> bool {
 }
 
 // handled false leaves an unrelated call for the caller to delegate. The
-// output belongs to allocator and is released with delete.
+// output belongs to allocator and is released with delete. A response that ran
+// out of memory is .Io with no output; a write may then have committed, and it
+// is never repeated here.
 execute :: proc(host: Host, request: Request, allocator := context.allocator) -> (output: string, handled: bool, err: cache.Error) {
 	if !is_cache_builtin(request.builtin) {
 		return "", false, .None
@@ -59,7 +74,12 @@ execute :: proc(host: Host, request: Request, allocator := context.allocator) ->
 	if run_err != .None {
 		return "", true, run_err
 	}
-	return strings.clone(text, allocator), true, .None
+	// An encoding that ran out of memory is silently short.
+	if latch.failed {return "", true, .Io}
+	reach(host, .Cloning, &latch)
+	out, clone_err := strings.clone(text, allocator)
+	if clone_err != nil {return "", true, .Io}
+	return out, true, .None
 }
 
 @(private)
@@ -206,6 +226,7 @@ maintain :: proc(host: Host, call: Call, now: i64, latch: ^policy.Latch) -> (str
 	if report.status == "failed" {
 		return "", .Io
 	}
+	reach(host, .Encoding, latch)
 	return cache.encode_maintenance(report), .None
 }
 
@@ -232,6 +253,7 @@ exchange :: proc(host: Host, call: Call, cache_id, scope: string, now: i64, latc
 	if err != .None {
 		return "", err
 	}
+	reach(host, .Encoding, latch)
 	return strings.concatenate({`{"revision":"`, string(revision[:]), `"}`}), .None
 }
 
@@ -239,6 +261,10 @@ exchange :: proc(host: Host, call: Call, cache_id, scope: string, now: i64, latc
 mutate :: proc(host: Host, call: Call, builtin, cache_id, scope: string, now: i64, latch: ^policy.Latch) -> (string, cache.Error) {
 	result: cache.Result
 	err: cache.Error
+	// A single key needs no allocation. These outlive the synchronous cache call.
+	one_put: [1]cache.Put
+	one_key: [1]string
+	one_reference: [1]cache.Reference
 	switch builtin {
 	case "noko/cache-configure":
 		ttl, ttl_ok := integer(call, "ttlSeconds", policy.DEFAULT_TTL_SECONDS)
@@ -266,8 +292,8 @@ mutate :: proc(host: Host, call: Call, builtin, cache_id, scope: string, now: i6
 			if !has_key || !has_fetched || !has_payload {
 				return "", .Invalid
 			}
-			entries = make([]cache.Put, 1)
-			entries[0] = {key = key, fetched_at = fetched, payload = policy.canonical(payload)}
+			one_put[0] = {key = key, fetched_at = fetched, payload = policy.canonical(payload)}
+			entries = one_put[:]
 		}
 		references: Maybe(string)
 		if value, ok := field(call, "retainedReferences"); ok {
@@ -288,8 +314,8 @@ mutate :: proc(host: Host, call: Call, builtin, cache_id, scope: string, now: i6
 			if !has_key {
 				return "", .Invalid
 			}
-			wanted = make([]string, 1)
-			wanted[0] = key
+			one_key[0] = key
+			wanted = one_key[:]
 		}
 		max_output, max_ok := integer(call, "maxOutputBytes", cache.MAXIMUM_FRAME_BYTES)
 		if !max_ok {
@@ -311,8 +337,8 @@ mutate :: proc(host: Host, call: Call, builtin, cache_id, scope: string, now: i6
 			if !has_key || !has_revision {
 				return "", .Invalid
 			}
-			entries = make([]cache.Reference, 1)
-			entries[0] = {key, revision}
+			one_reference[0] = {key, revision}
+			entries = one_reference[:]
 		}
 		if latch.failed {return "", .Io}
 		result, err = cache.delete_entries(host.store, cache_id, scope, entries, now)
@@ -329,8 +355,9 @@ mutate :: proc(host: Host, call: Call, builtin, cache_id, scope: string, now: i6
 		if !has_references {
 			return "", .Invalid
 		}
+		snapshot := policy.canonical(value)
 		if latch.failed {return "", .Io}
-		result, err = cache.reconcile(host.store, cache_id, scope, policy.canonical(value), now)
+		result, err = cache.reconcile(host.store, cache_id, scope, snapshot, now)
 	case:
 		return "", .Invalid
 	}
@@ -338,5 +365,6 @@ mutate :: proc(host: Host, call: Call, builtin, cache_id, scope: string, now: i6
 		return "", err
 	}
 	defer cache.destroy_result(&result)
+	reach(host, .Encoding, latch)
 	return cache.encode_result(result), .None
 }

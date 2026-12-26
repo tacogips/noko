@@ -3,6 +3,7 @@ package workflowconvert
 // Placeholders and the one authored text of an agent step.
 
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:unicode"
 import "core:unicode/utf8"
@@ -15,13 +16,30 @@ INPUT_SUFFIX :: "\n\nInput:\n"
 @(private)
 MAX_NAME :: 128
 
+@(private)
+Variable :: struct {
+	text:    string,
+	has_nul: bool,
+}
+
+// The variables of one resolved payload that have a fixed value.
+@(private)
+Variables :: struct {
+	built: bool,
+	index: map[string]Variable,
+}
+
 // What a placeholder of one step may name.
 @(private)
 Values :: struct {
 	workflow_id, description, step_id, role: string,
-	variables:                               map[string]Node,
+	// The payload's variables member, or a zero node.
+	declared:                                Node,
+	// The index over declared, nil without a payload file.
+	// lifetime: both pointers outlive these Values: the index belongs to the
+	// workflow and the map to the frame that made them.
+	variables:                               ^Variables,
 	// Variables already reported, so a repeated placeholder costs nothing.
-	// lifetime: the map lives in the frame that made these Values.
 	noted:                                   ^map[string]bool,
 }
 
@@ -70,18 +88,50 @@ placeholder_at :: proc(text: string, at: int) -> (name: string, end: int, ok: bo
 	return text[start:stop], close + 2, true
 }
 
+// inspected is the number of bytes looked at.
 @(private)
-plain_integer :: proc(text: string) -> bool {
-	digits := strings.trim_prefix(text, "-")
-	if digits == "" {
-		return false
-	}
-	for c in transmute([]u8)digits {
-		if c < '0' || c > '9' {
-			return false
+plain_integer :: proc "contextless" (text: string) -> (integer: bool, inspected: int) {
+	first := 1 if len(text) > 0 && text[0] == '-' else 0
+	for i in first ..< len(text) {
+		if text[i] < '0' || text[i] > '9' {
+			return false, i + 1
 		}
 	}
-	return true
+	return len(text) > first, len(text)
+}
+
+// Classifies every declared variable once. One without a fixed value is left
+// out, so naming it is naming nothing.
+@(private)
+index_variables :: proc(j: Judge, variables: ^Variables, declared: Node) {
+	variables.built = true
+	variables.index = make(map[string]Variable, 8, j.s.a)
+	j.s.stats.index_builds += 1
+	if declared.kind != .Object {
+		return
+	}
+	for variable in declared.children {
+		j.s.stats.classified += 1
+		#partial switch variable.kind {
+		case .String:
+		case .Scalar:
+			if variable.text != "true" && variable.text != "false" {
+				integer, inspected := plain_integer(variable.text)
+				j.s.stats.digits += inspected
+				if !integer {
+					continue
+				}
+			}
+		case:
+			continue
+		}
+		entry := Variable{variable.text, strings.index_byte(variable.text, 0) >= 0}
+		// The workflow's memory records a failed insertion.
+		if _, err := map_insert(&variables.index, variable.key, entry); err != nil {
+			return
+		}
+		j.s.stats.index_inserts += 1
+	}
 }
 
 // found is false for a name that has no fixed value.
@@ -101,23 +151,25 @@ lookup :: proc(j: Judge, v: Values, name, where_: string) -> (value: string, fou
 	case "memoryCommandHelp":
 		return "", true
 	}
-	variable, known := v.variables[name]
+	if v.variables == nil {
+		return "", false
+	}
+	if !v.variables.built {
+		index_variables(j, v.variables, v.declared)
+	}
+	variable, known := v.variables.index[name]
 	if !known {
 		return "", false
 	}
-	#partial switch variable.kind {
-	case .String:
-	case .Scalar:
-		if variable.text != "true" && variable.text != "false" && !plain_integer(variable.text) {
-			return "", false
-		}
-	case:
-		return "", false
-	}
 	if name not_in v.noted^ {
+		// Only a step that names a variable pays for the map.
+		if cap(v.noted^) == 0 {
+			// The step's watch records a failure.
+			_ = reserve(v.noted, 8)
+		}
 		v.noted[name] = true
 		field := join(j.s.a, "variables.", name)
-		if strings.index_byte(variable.text, 0) >= 0 {
+		if variable.has_nul {
 			refuse(j, .Prompt_Not_Text, where_, field)
 		} else {
 			report_add(j.r, .Variable_Fixed, where_, field)
@@ -126,30 +178,83 @@ lookup :: proc(j: Judge, v: Values, name, where_: string) -> (value: string, fou
 	return variable.text, true
 }
 
-// Inserted values are not scanned again. An unknown name is refused, not
-// rendered empty. too_long stops output above the file limit.
+// The authored text of one step: the trimmed parts joined by blank lines. The
+// exact length is counted, the bytes are kept only up to MAX_TEXT.
 @(private)
-render :: proc(j: Judge, v: Values, text, where_, field: string) -> (result: string, too_long: bool) {
-	out := strings.builder_make(j.s.a)
+Candidate :: struct {
+	kept:   [MAX_TEXT]u8,
+	total:  int, // length of the finished parts and their separators
+	length: int, // of the current part, from its first non-space rune
+	solid:  int, // of the current part, up to its last non-space rune
+}
+
+// piece is whole UTF-8.
+@(private)
+candidate_write :: proc(c: ^Candidate, piece: string) {
+	rest := piece
+	if c.length == 0 {
+		rest = strings.trim_left_space(rest)
+	}
+	if rest == "" {
+		return
+	}
+	at := c.total + (2 if c.total > 0 else 0) + c.length
+	if at < MAX_TEXT {
+		copy(c.kept[at:], rest)
+	}
+	if solid := strings.trim_right_space(rest); solid != "" {
+		c.solid = c.length + len(solid)
+	}
+	c.length += len(rest)
+}
+
+// Ends the current part. false when nothing but space was written.
+@(private)
+candidate_finish :: proc "contextless" (c: ^Candidate) -> bool {
+	solid := c.solid
+	c.length, c.solid = 0, 0
+	if solid == 0 {
+		return false
+	}
+	if c.total > 0 {
+		if c.total < MAX_TEXT {
+			copy(c.kept[c.total:], "\n\n")
+		}
+		c.total += 2
+	}
+	c.total += solid
+	return true
+}
+
+// Inserted values are not scanned again. An unknown name is refused, not
+// rendered empty. false stops a part whose text is above the file limit.
+@(private)
+render :: proc(j: Judge, v: Values, text, where_, field: string, out: ^Candidate) -> (fits: bool) {
+	written := 0
 	i := 0
 	for i < len(text) {
-		piece := text[i:i + 1]
-		next := i + 1
-		if name, end, ok := placeholder_at(text, i); ok {
-			value, found := lookup(j, v, name, where_)
-			if !found {
-				refuse(j, .Prompt_Placeholder, where_, field, name[:min(len(name), MAX_NAME)])
+		piece := text[i:]
+		next := len(text)
+		if brace := strings.index_byte(piece, '{'); brace > 0 {
+			piece, next = piece[:brace], i + brace
+		} else if brace == 0 {
+			piece, next = piece[:1], i + 1
+			if name, end, ok := placeholder_at(text, i); ok {
+				value, found := lookup(j, v, name, where_)
+				if !found {
+					refuse(j, .Prompt_Placeholder, where_, field, name[:min(len(name), MAX_NAME)])
+				}
+				piece, next = value, end
 			}
-			piece, next = value, end
 		}
-		if len(piece) > MAX_FILE_BYTES - strings.builder_len(out) {
-			return "", true
+		if len(piece) > MAX_FILE_BYTES - written {
+			return false
 		}
-		strings.write_string(&out, piece)
+		written += len(piece)
+		candidate_write(out, piece)
 		i = next
 	}
-	// lifetime: the builder's buffer belongs to the arena.
-	return strings.to_string(out), false
+	return true
 }
 
 @(private)
@@ -180,11 +285,12 @@ schema_of :: proc(entry, payload: Node) -> ^Node {
 	return present(entry, "outputSchema")
 }
 
-// entry is the node entry, payload its node file or a zero scalar.
+// entry is the node entry, payload its node file or a zero scalar, variables the
+// index of that file or nil. The text belongs to j.s.a.
 @(private)
-compose :: proc(j: Judge, root: Node, step: Step, entry, payload: Node, node_id: string) -> (result: Composed, ok: bool) {
-	node_where := join(j.s.a, "node ", node_id)
-	step_where := join(j.s.a, "step ", step.id)
+compose :: proc(j: Judge, root: Node, step: Step, entry, payload: Node, node_id: string, variables: ^Variables) -> (result: Composed, ok: bool) {
+	node_where := location(j.s.a, "node ", node_id)
+	step_where := location(j.s.a, "step ", step.id)
 	role := "task"
 	if step.authored {
 		if authored := string_of(step.object, "role"); authored != "" {
@@ -196,19 +302,33 @@ compose :: proc(j: Judge, root: Node, step: Step, entry, payload: Node, node_id:
 	if workflow_id == "" {
 		workflow_id = string_of(root, "workflowId")
 	}
-	noted := make(map[string]bool, 8, j.s.a)
+	// What only this step needs: the reported names and the written schema.
+	// lifetime: temporary and watch live in this frame and nothing from them leaves it.
+	temporary := scratch_make(j.s.backing)
+	defer scratch_release(&temporary)
+	watch := Watched{backing = {scratch_proc, &temporary}}
+	step_memory := mem.Allocator{watched_proc, &watch}
+	// A failed request here fails the whole call, on every way out of this step.
+	// safety: j.s.watched outlives this frame; the flag is only ever set.
+	defer {
+		j.s.stats.step_requests += temporary.requests
+		if watch.failed {
+			j.s.watched.failed = true
+		}
+	}
+	// Nothing is allocated for a step whose text is literal.
+	noted: map[string]bool
+	noted.allocator = step_memory
 	values := Values{
 		workflow_id = workflow_id,
 		description = description,
 		step_id     = step.id,
 		role        = role,
-		variables   = make(map[string]Node, 8, j.s.a),
+		variables   = variables,
 		noted       = &noted,
 	}
-	if variables := present(payload, "variables"); variables != nil && variables.kind == .Object {
-		for variable in variables.children {
-			values.variables[variable.key] = variable
-		}
+	if declared := present(payload, "variables"); declared != nil {
+		values.declared = declared^
 	}
 	// A node file replaces the inline prompt keys of its entry.
 	source := payload if payload.kind == .Object else entry
@@ -233,7 +353,7 @@ compose :: proc(j: Judge, root: Node, step: Step, entry, payload: Node, node_id:
 	}
 	parts[4] = {main, main_where, main_key}
 
-	out := strings.builder_make(j.s.a)
+	out: Candidate
 	include := true
 	if flag := member(payload, "includeRuntimeVariablesInPrompt"); flag != nil {
 		include = flag.kind != .Scalar || flag.text != "false"
@@ -241,18 +361,17 @@ compose :: proc(j: Judge, root: Node, step: Step, entry, payload: Node, node_id:
 	limit := MAX_TEXT - len(INPUT_SUFFIX) if include else MAX_TEXT
 	complete, main_present := true, false
 	for part, i in parts {
-		piece := ""
 		if i == 2 {
 			// The schema is appended without placeholder rendering.
 			schema := schema_of(entry, payload)
 			if schema == nil {
 				continue
 			}
-			compact := strings.builder_make(j.s.a)
-			strings.write_string(&compact, SCHEMA_LEAD)
+			compact := strings.builder_make(step_memory)
 			// write_value sorts in place, so it gets a copy.
-			cli.write_value(&compact, copy_tree(schema^, j.s.a), false, 0)
-			piece = strings.to_string(compact)
+			cli.write_value(&compact, copy_tree(schema^, step_memory), false, 0)
+			candidate_write(&out, SCHEMA_LEAD)
+			candidate_write(&out, strings.to_string(compact))
 		} else {
 			if part.text == "" {
 				continue
@@ -262,32 +381,28 @@ compose :: proc(j: Judge, root: Node, step: Step, entry, payload: Node, node_id:
 				complete = false
 				continue
 			}
-			rendered, too_long := render(j, values, part.text, part.where_, part.field)
-			if too_long {
+			if !render(j, values, part.text, part.where_, part.field, &out) {
 				refuse(j, .Prompt_Too_Long, step_where, "prompt",
 					fmt.aprintf("over %d bytes, limit %d", MAX_FILE_BYTES, limit, allocator = j.s.a))
 				return {}, false
 			}
-			piece = strings.trim_space(rendered)
 		}
-		if piece == "" {
-			continue
+		if candidate_finish(&out) && i == 4 {
+			main_present = true
 		}
-		main_present = main_present || i == 4
-		if strings.builder_len(out) > 0 {
-			strings.write_string(&out, "\n\n")
-		}
-		strings.write_string(&out, piece)
+	}
+	if watch.failed {
+		return {}, false
 	}
 	if !main_present {
 		refuse(j, .Prompt_Missing, step_where, "prompt")
 		return {}, false
 	}
-	text := strings.to_string(out)
-	if len(text) > limit {
+	if out.total > limit {
 		refuse(j, .Prompt_Too_Long, step_where, "prompt",
-			fmt.aprintf("%d bytes, limit %d", len(text), limit, allocator = j.s.a))
+			fmt.aprintf("%d bytes, limit %d", out.total, limit, allocator = j.s.a))
 		return {}, false
 	}
+	text := strings.clone(string(out.kept[:out.total]), j.s.a)
 	return {text, !include}, complete
 }

@@ -1,10 +1,9 @@
 // `noko apple`: arguments are checked in full before a process starts (A2).
 package connector_apple
 
-import "core:fmt"
 import "core:mem/virtual"
-import "core:os"
 import "core:strings"
+import "core:time"
 import registry "../registry"
 
 @(private)
@@ -70,12 +69,24 @@ render_failure :: proc(out: ^strings.Builder, f: Failure, change := false) {
 		strings.write_string(out, `","write_outcome":"`)
 		strings.write_string(out, "not_dispatched" if f.untouched else "unknown")
 	}
+	if f.unreaped {strings.write_string(out, `","process_exit":"unconfirmed`)}
 	strings.write_string(out, "\"}\n")
 }
 
+// Room for any one failure line. It is reserved before anything runs, so that a
+// failure is always a whole line.
+@(private)
+FAILURE_ROOM :: 512
+
+// The exit status when not even a failure line has room: nothing was appended and
+// nothing was started.
+@(private)
+OUTPUT_FAILED :: 5
+
 // Checks args, runs at most one script and appends one line to out. Returns the
-// exit status.
+// exit status. What out held before stays in front of the line.
 run :: proc(sys: ^System, args: []string, out: ^strings.Builder) -> int {
+	if reserve(&out.buf, len(out.buf) + FAILURE_ROOM) != nil {return OUTPUT_FAILED}
 	arena: virtual.Arena
 	if virtual.arena_init_growing(&arena) != nil {
 		render_failure(out, failure(.Memory))
@@ -89,7 +100,12 @@ run :: proc(sys: ^System, args: []string, out: ^strings.Builder) -> int {
 	switch {
 	case problem == MEMORY_PROBLEM: f = not_sent(failure(.Memory)) // no process was started
 	case problem != "": f = {status = .Usage, message = problem}
-	case r.help: strings.write_string(out, HELP)
+	case r.help:
+		if reserve(&out.buf, len(out.buf) + len(HELP)) != nil {
+			f = not_sent(failure(.Memory))
+		} else {
+			strings.write_string(out, HELP)
+		}
 	case:
 		f = load_body(sys, &r, allocator)
 		if f.status == .Ok {f = read(sys, &r, out, allocator)}
@@ -98,25 +114,34 @@ run :: proc(sys: ^System, args: []string, out: ^strings.Builder) -> int {
 	return STATUS_ROWS[f.status].exit
 }
 
-// run, then writes the line to standard output; exit 5 when that fails.
+// How long one standard stream may take to accept its bytes.
+@(private)
+OUTPUT_TIME :: 10 * time.Second
+
+@(private = "file")
+OUTPUT_ADVICE := "noko apple: output failed\n"
+
+// run, then writes the line to standard output; exit 5 when that fails. Nothing
+// is run again.
 process_main :: proc(sys: ^System, args: []string) -> int {
+	return process_into(sys, args, 1, 2, OUTPUT_TIME)
+}
+
+// process_main with the streams and their budget, so that a test can lose them.
+// out_ops replaces calls of the standard output write only.
+@(private)
+process_into :: proc(sys: ^System, args: []string, out_fd, err_fd: int, budget: time.Duration, out_ops := Stream_Ops{}) -> int {
 	out := strings.builder_make()
 	defer strings.builder_destroy(&out)
-	code: int
+	code := OUTPUT_FAILED
 	if _, found := registry.find("apple"); found {
 		code = run(sys, args, &out)
-	} else {
+	} else if reserve(&out.buf, FAILURE_ROOM) == nil {
 		render_failure(&out, failure(.Platform))
 		code = STATUS_ROWS[.Platform].exit
 	}
-	text := strings.to_string(out)
-	for len(text) > 0 {
-		n, err := os.write_string(os.stdout, text)
-		if err != nil || n <= 0 {
-			fmt.eprintln("noko apple: output failed")
-			return 5
-		}
-		text = text[n:]
-	}
-	return code
+	if len(out.buf) > 0 && write_stream(out_fd, out.buf[:], budget, out_ops) {return code}
+	// The advice has its own budget; there is nothing left to tell when it fails.
+	_ = write_stream(err_fd, transmute([]u8)OUTPUT_ADVICE, budget)
+	return OUTPUT_FAILED
 }

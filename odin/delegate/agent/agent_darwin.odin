@@ -234,11 +234,13 @@ cancel_requested :: proc(ctx: rawptr) -> bool {
 	return intrinsics.atomic_load(&t.stop)
 }
 
-// The usage line of a successful turn, in the existing format. "" when the
-// agent reported nothing or the report does not apply; it is never estimated.
+// The usage line of a successful turn, in the existing format, owned by a. ""
+// when the agent reported nothing, the report does not apply or a did not have
+// the memory; it is never estimated.
 usage_line :: proc(agent: delegate.Agent, usage: miko.Usage, a: mem.Allocator) -> string {
 	if usage.present == {} {return ""}
-	ledger := new(agentusage.Ledger, a)
+	ledger, lerr := new(agentusage.Ledger, a)
+	if lerr != nil {return ""}
 	defer free(ledger, a)
 	key, bound := agentusage.bind(vendor_of(agent), 1, u64(route_of(agent)), {serial = 1})
 	if !bound || agentusage.init(ledger, 1) != .Applied || agentusage.settle_success(ledger, key, usage) != .Applied {
@@ -247,9 +249,12 @@ usage_line :: proc(agent: delegate.Agent, usage: miko.Usage, a: mem.Allocator) -
 	buf: [512]u8
 	line, status := agentusage.render(buf[:], ledger, 1)
 	if status != .Applied {return ""}
-	return strings.clone(strings.trim_right_space(line), a)
+	owned, cerr := strings.clone(strings.trim_right_space(line), a)
+	return cerr == nil ? owned : ""
 }
 
+// Takes the answer out of outcome, which a also allocated, and releases the
+// rest. Nothing is copied, so a successful turn cannot lose its answer.
 @(private)
 settle_outcome :: proc(t: ^Turn, outcome: ^adapter.Step_Outcome, a: mem.Allocator) {
 	succeeded := outcome.reason == .None
@@ -263,7 +268,8 @@ settle_outcome :: proc(t: ^Turn, outcome: ^adapter.Step_Outcome, a: mem.Allocato
 	}
 	t.result.reason = reason_names[outcome.reason]
 	if succeeded {
-		t.result.answer = strings.clone(outcome.result_text, a)
+		t.result.answer = outcome.result_text
+		outcome.result_text = ""
 		t.result.usage = usage_line(t.agent, outcome.usage, a)
 	}
 	adapter.free_step_outcome(outcome, a)

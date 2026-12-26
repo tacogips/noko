@@ -177,8 +177,15 @@ child arguments so child operands cannot redirect store or policy roots.
   and manifest digest, take the user store `.release-transaction.lock`,
   re-check serial monotonicity, stage the tree beside its destination in the
   selected scope store, write `verified-releases/<id>.json` for user scope,
-  publish the record and then persist `catalog-serials.json`. A tree left
+  publish the record and then persist `catalog-serials.json`. The new serial
+  text is complete before anything is installed. A failed write after the
+  record is published keeps the plugin and fails, saying whether the recorded
+  serial is unchanged or written but not confirmed durable. Recovering such a
+  serial before the next duplicate check is not implemented yet. A tree left
   without a record by an interrupted install is removed by the next install.
+  Both reads of `catalog-serials.json`, before the download and under the lock,
+  treat only a missing file at the whole path as an empty watermark. A path,
+  buffer or decode that cannot be allocated refuses the operation.
 
 ### `noko plugin action`
 

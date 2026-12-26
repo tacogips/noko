@@ -46,10 +46,11 @@ gdocs_fail :: proc(code, text: string) -> int {
 	return 1
 }
 
-// Writes what the command built and returns its exit code.
+// Writes text and then err, and returns code, or 5 for a success whose text
+// was lost.
 @(private = "file")
-gdocs_finish :: proc(code: int, out, err: ^strings.Builder) -> int {
-	if !gdocs_write(os.stdout, strings.to_string(out^)) && code == 0 {
+gdocs_finish :: proc(code: int, text: string, err: ^strings.Builder) -> int {
+	if !gdocs_write(os.stdout, text) && code == 0 {
 		gdocs_fail("OUTPUT_FAILED", "The result could not be written.")
 		return 5
 	}
@@ -58,18 +59,23 @@ gdocs_finish :: proc(code: int, out, err: ^strings.Builder) -> int {
 }
 
 gdocs_main :: proc(args: []string) -> int {
+	// Before anything is written, so that a closed pipe is a failed write.
+	flowrun.native_ignore_sigpipe()
 	// Usage, help and a dry run touch no store and no network.
 	request, parsed := googledocs.cli_parse(args)
 	out, err: strings.Builder
 	defer strings.builder_destroy(&out)
 	defer strings.builder_destroy(&err)
-	if parsed != .Ok {return gdocs_finish(googledocs.report_parse(parsed, &err), &out, &err)}
-	if request.help {
-		strings.write_string(&out, googledocs.USAGE)
-		return gdocs_finish(0, &out, &err)
+	if parsed != .Ok {
+		code := googledocs.report_parse(parsed, &err)
+		return gdocs_finish(code, strings.to_string(out), &err)
 	}
-	if .Dry_Run in request.seen {return gdocs_finish(googledocs.run(nil, &request, &out, &err), &out, &err)}
-	flowrun.native_ignore_sigpipe()
+	// The constant itself, which needs no memory to be whole.
+	if request.help {return gdocs_finish(0, googledocs.USAGE, &err)}
+	if .Dry_Run in request.seen {
+		code := googledocs.run(nil, &request, &out, &err)
+		return gdocs_finish(code, strings.to_string(out), &err)
+	}
 
 	// The store is only read here; `noko google auth login` creates it.
 	home := os.get_env("HOME", context.temp_allocator)
@@ -122,5 +128,6 @@ gdocs_main :: proc(args: []string) -> int {
 		now = proc(_: rawptr) -> i64 {return time.time_to_unix(time.now())},
 	}
 	env := googledocs.Env{google = &signin_env, client = &api_client, cancel = &gdocs_cancel}
-	return gdocs_finish(googledocs.run(&env, &request, &out, &err), &out, &err)
+	code := googledocs.run(&env, &request, &out, &err)
+	return gdocs_finish(code, strings.to_string(out), &err)
 }

@@ -295,19 +295,48 @@ sync_fd :: proc(fd: i32) -> bool {
 	return ev_fsync(fd) == 0
 }
 
-// Bounded non-blocking advisory lock. Contention is Busy, never a wait without end.
+when ODIN_TEST {
+	// Tests run this after each refused lock attempt, before the wait for the
+	// next one. No product build has it.
+	// lifetime: set and cleared by one test, which runs on one test thread.
+	test_lock_refused: proc()
+}
+
+// Bounded non-blocking advisory lock. Contention is Busy, never a wait without
+// end. A budgeted wait also stops for cancellation and then for expiry, before
+// and after every attempt, whether or not the attempt got the lock. The caller
+// closes fd on every error, which releases a lock taken too late.
 @(private)
-lock_fd :: proc(fd: i32, exclusive: bool) -> bool {
+lock_fd :: proc(fd: i32, exclusive: bool, budget := Budget{}) -> Error {
 	op: i32 = (LOCK_EX if exclusive else LOCK_SH) | LOCK_NB
-	for _ in 0 ..< LOCK_POLLS {
-		if ev_flock(fd, op) == 0 {
-			return true
+	for poll in 0 ..< LOCK_POLLS {
+		if e := read_halted(budget); e != .None {
+			return e
 		}
-		if ev_errno()^ != EINTR {
-			time.sleep(LOCK_WAIT)
+		locked := ev_flock(fd, op) == 0
+		errno: i32 = 0 if locked else ev_errno()^
+		when ODIN_TEST {
+			if !locked && test_lock_refused != nil {
+				test_lock_refused()
+			}
 		}
+		if e := read_halted(budget); e != .None {
+			return e
+		}
+		if locked {
+			return .None
+		}
+		if errno == EINTR || poll == LOCK_POLLS - 1 {
+			continue
+		}
+		wait := LOCK_WAIT
+		if budget.limit_ns > 0 {
+			left := time.Duration(budget.limit_ns) - time.tick_since(budget.start)
+			wait = clamp(left, 0, LOCK_WAIT)
+		}
+		time.sleep(wait)
 	}
-	return false
+	return .Busy
 }
 
 @(private)

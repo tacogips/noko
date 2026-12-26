@@ -210,9 +210,16 @@ control_dispatch :: proc(control: ^Control, frame: []u8) -> Control_Reply {
 	return {code = .Ok, generation = visit.outcome.generation, identity = request.identity, names = visit.outcome.names}
 }
 
-// One readable event. True when the connection is finished.
+@(private)
+control_expired :: proc(slot: ^Control_Slot) -> bool {
+	return time.tick_diff(slot.started, deadline_now()) >= CONTROL_DEADLINE
+}
+
+// One readable event. True when the connection is finished. An expired request
+// is dropped without an answer and never dispatched.
 @(private)
 control_advance :: proc(control: ^Control, slot: ^Control_Slot) -> bool {
+	if control_expired(slot) {return true}
 	room: int = len(slot.buf) - slot.used
 	got := posix.recv(posix.FD(slot.fd), raw_data(slot.buf[slot.used:]), uint(room), {})
 	if got < 0 {
@@ -225,7 +232,8 @@ control_advance :: proc(control: ^Control, slot: ^Control_Slot) -> bool {
 		control_answer(slot, {code = .Bad_Request})
 		return true
 	}
-	// End of request.
+	// End of request. The read may itself have crossed the deadline.
+	if control_expired(slot) {return true}
 	control_answer(slot, control_dispatch(control, slot.buf[:slot.used]))
 	return true
 }
@@ -273,7 +281,7 @@ control_service :: proc(control: ^Control, polled: []posix.pollfd) {
 			if entry.revents != {} && i32(entry.fd) == slot.fd {ready = true}
 		}
 		done := ready && control_advance(control, &slot)
-		if done || time.tick_since(slot.started) >= CONTROL_DEADLINE {control_release(&slot)}
+		if done || control_expired(&slot) {control_release(&slot)}
 	}
 	// Accept last, so a reused descriptor number cannot take an old event.
 	if accepting {control_accept(control)}

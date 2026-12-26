@@ -184,7 +184,7 @@ claim_open_files :: proc(h: ^Handle) -> Claim_Error {
 			return .Unsafe_Store
 		}
 	}
-	if !lock_fd(h.lock_fd, h.mode != .Read) {
+	if lock_fd(h.lock_fd, h.mode != .Read) != .None {
 		return .Busy
 	}
 	journal, jlisted := leaf_exists(h.root_fd, "claim.db-journal")

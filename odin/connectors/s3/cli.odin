@@ -30,7 +30,8 @@ has at most 1000 rows (100 by default); pass nextCursor back with --cursor.
 
 exit: 0 ok; 1 NOT_FOUND, NO_BUCKET, PRECONDITION, NOT_MODIFIED, RANGE, LIMIT,
 REJECTED, BAD_RESPONSE, INPUT, STORE, OUTPUT; 2 USAGE; 3 CONFIG; 4 ACCESS;
-5 TEMPORARY; 6 UNKNOWN_RESULT (a write may have happened); 130 CANCELLED.
+5 TEMPORARY; 6 UNKNOWN_RESULT (a write or an account change may have happened);
+130 CANCELLED.
 `
 
 @(private)

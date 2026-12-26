@@ -40,6 +40,7 @@ Halt :: enum u32 {
 	Address,
 	Unreachable,
 	Memory,
+	Cursor_Conflict,
 }
 
 // Static text.
@@ -59,6 +60,8 @@ halt_text :: proc(h: Halt) -> string {
 		return "Matrix homeserver did not answer"
 	case .Memory:
 		return "out of memory"
+	case .Cursor_Conflict:
+		return "another service moved the Matrix position; nothing was taken"
 	}
 	return "refused"
 }
@@ -268,17 +271,36 @@ session_of :: proc(l: ^Lanes, kind: Lane_Kind) -> mx.Session {
 	return {config = l.settings.config, client = &l.lanes[kind].client, token = l.token, cancel = &l.cancel}
 }
 
+@(private = "file")
+ROUTE_SCRATCH_BLOCK :: 64 * 1024
+
+when ODIN_TEST {
+	// A host test looks at each routed batch, with the scratch bytes it holds.
+	// No product build has this.
+	@(private, thread_local)
+	after_route_batch: proc(l: ^Lanes, scratch_used: uint)
+}
+
 // Routes every waiting job, in batches. False after setting a halt.
 @(private)
 route :: proc(l: ^Lanes, once: bool) -> bool {
 	if l.settings.routing == "" {return true}
 	lane := &l.lanes[.Intake]
+	// The ids and rows of one batch live in scratch until the next one, so a long
+	// backlog costs the memory of one batch. What the caller borrowed from its
+	// temporary allocator stays as it is, and once-report ids are copied into the
+	// lane's list before the reset.
+	scratch := runtime.Arena{backing_allocator = context.allocator, minimum_block_size = ROUTE_SCRATCH_BLOCK}
+	defer runtime.arena_destroy(&scratch)
+	context.temp_allocator = runtime.arena_allocator(&scratch)
 	for !cancelled(l) {
+		free_all(context.temp_allocator)
 		ids, status := host.matrix_route_waiting(&lane.store, scope_of(l), l.settings.routing)
 		if status != .Ok {
 			set_halt(l, .Store)
 			return false
 		}
+		when ODIN_TEST {if after_route_batch != nil {after_route_batch(l, scratch.total_used)}}
 		if once && !keep(&lane.second, ids[:]) {
 			set_halt(l, .Memory)
 			return false
@@ -293,9 +315,11 @@ intake_events :: proc(page: mx.Page) -> ([]host.Matrix_Event, bool) {
 	events, failed := make([]host.Matrix_Event, len(page.events), context.temp_allocator)
 	if failed != nil {return nil, false}
 	for event, i in page.events {
+		task := host.matrix_task_id(event.id)
+		if task == "" {return nil, false}
 		events[i] = host.Matrix_Event {
 			id      = event.id,
-			task_id = host.matrix_task_id(event.id),
+			task_id = task,
 			actor   = event.sender,
 			thread  = event.thread,
 			body    = event.body,
@@ -303,6 +327,29 @@ intake_events :: proc(page: mx.Page) -> ([]host.Matrix_Event, bool) {
 		}
 	}
 	return events, true
+}
+
+when ODIN_TEST {
+	// A host test answers the poll or a send on its own thread. No product build
+	// has these.
+	@(private, thread_local)
+	test_poll: proc(since: string) -> (mx.Page, mx.Poll_Report)
+	@(private, thread_local)
+	test_send: proc(txn, thread, text: string) -> mx.Send_Report
+}
+
+@(private)
+send_message :: proc(l: ^Lanes, send: host.Matrix_Send) -> mx.Send_Report {
+	when ODIN_TEST {if test_send != nil {return test_send(send.txn, send.thread, send.text)}}
+	session := session_of(l, .Delivery)
+	return mx.send(&session, send.txn, send.thread, send.text)
+}
+
+@(private)
+poll_page :: proc(l: ^Lanes, since: string, wait: int) -> (mx.Page, mx.Poll_Report) {
+	when ODIN_TEST {if test_poll != nil {return test_poll(since)}}
+	session := session_of(l, .Intake)
+	return mx.poll(&session, since, wait)
 }
 
 @(private)
@@ -318,6 +365,10 @@ intake_step :: proc(l: ^Lanes, once: bool, state: ^Intake_State) -> bool {
 	lane := &l.lanes[.Intake]
 	config := l.settings.config
 	key := host.matrix_position_key(config.base, config.user, config.room)
+	if key == "" {
+		set_halt(l, .Memory)
+		return false
+	}
 	stored, has_stored, read := host.get_cursor(&lane.store, key)
 	if read != .Ok {
 		set_halt(l, .Store)
@@ -326,8 +377,7 @@ intake_step :: proc(l: ^Lanes, once: bool, state: ^Intake_State) -> bool {
 	since := stored if has_stored else ""
 	if !state.positioned && l.settings.position != "" {since = l.settings.position}
 	wait := 0 if once || since == "" else mx.LONG_POLL_MS
-	session := session_of(l, .Intake)
-	page, report := mx.poll(&session, since, wait)
+	page, report := poll_page(l, since, wait)
 	switch report.end {
 	case .Cancelled:
 		return false
@@ -361,7 +411,13 @@ intake_step :: proc(l: ^Lanes, once: bool, state: ^Intake_State) -> bool {
 	#partial switch status {
 	case .Ok:
 	case .Conflict:
-		// Another service moved the position. Read it again.
+		// Another service moved the position and its checkpoint wins, also over
+		// --cursor: the page asked from there is dropped.
+		state.positioned = true
+		if once {
+			set_halt(l, .Cursor_Conflict)
+			return false
+		}
 		state.failures += 1
 		pause(l, sp.matrix_backoff_ms(state.failures, -1))
 		return true
@@ -425,8 +481,7 @@ delivery_step :: proc(l: ^Lanes, once: bool, state: ^Delivery_State) -> bool {
 		if expired == 0 {pause(l, IDLE_WAIT_MS)}
 		return true
 	}
-	session := session_of(l, .Delivery)
-	report := mx.send(&session, send.txn, send.thread, send.text)
+	report := send_message(l, send)
 	if report.outcome == .Sent {
 		state.failures = 0
 	} else {

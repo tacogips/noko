@@ -79,7 +79,7 @@ Repo :: struct {
 // "PREFIX value\n" or a bare path line, joined to base when relative.
 @(private)
 pointer_path :: proc(r: ^Run, file, prefix, base: string) -> (string, Problem) {
-	data, found := read_bounded(file, 4096, r.a)
+	data, found := read_bounded(file, 4096, r.a, r.probe, r.probe_ctx)
 	if found != .Found {return "", refuse(.Repository)}
 	text := strings.trim_right(string(data), "\n")
 	if !strings.has_prefix(text, prefix) {return "", refuse(.Repository)}
@@ -101,7 +101,7 @@ pointer_path :: proc(r: ^Run, file, prefix, base: string) -> (string, Problem) {
 
 @(private)
 admit_config :: proc(r: ^Run, path: string, worktree, optional: bool, into: ^gs.Repo_Config) -> Problem {
-	data, found := read_bounded(path, gs.MAX_CONFIG, r.a)
+	data, found := read_bounded(path, gs.MAX_CONFIG, r.a, r.probe, r.probe_ctx)
 	if found == .Missing && optional {return {}}
 	if found != .Found {return refuse(.Repository_Config)}
 	if reason := gs.config_admit(data, worktree, into, r.a); reason != .None {return refuse(reason)}
@@ -196,18 +196,20 @@ rev_of :: proc(r: ^Run, repo: ^Repo, revision: string, mode: Mode, missing: gs.R
 	return oid, {}
 }
 
-// The checked out branch and its tip.
+// The checked out branch and its tip. HEAD must name the branch directly: an
+// alias in between would be a ref that the index transaction does not lock.
 @(private)
 head :: proc(r: ^Run, repo: ^Repo, mode: Mode) -> (branch: string, tip: gs.Oid, p: Problem) {
-	end := git_run(r, {"symbolic-ref", "-q", "HEAD"}, nil, nil, mode)
+	end := git_run(r, {"symbolic-ref", "--no-recurse", "-q", "HEAD"}, nil, nil, mode)
 	if end.status == .Exit {return "", {}, refuse(.Detached)}
 	if q := check(end); q.kind != .Go {return "", {}, q}
 	name, ok := one_line(end.out)
 	if !ok || !gs.branch_ok(name) {return "", {}, refuse(.Detached)}
-	// The branch itself must be a real ref, not another symbolic one.
-	symbolic := git_run(r, {"symbolic-ref", "-q", name}, nil, nil, mode)
+	// The branch itself must be a real ref. Only exit 1, which git documents for
+	// a name that is not symbolic, shows that.
+	symbolic := git_run(r, {"symbolic-ref", "--no-recurse", "-q", name}, nil, nil, mode)
 	if symbolic.status == .Ok {return "", {}, refuse(.Detached)}
-	if symbolic.status != .Exit {return "", {}, check(symbolic)}
+	if symbolic.status != .Exit || symbolic.code != 1 {return "", {}, check(symbolic)}
 	at, unborn := rev_of(r, repo, "HEAD^{commit}", mode, .No_Commit)
 	if unborn.kind != .Go {return "", {}, unborn}
 	return name, at, {}

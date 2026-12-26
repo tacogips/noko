@@ -9,15 +9,20 @@ import subprocess
 import sys
 
 import cases
-from cases import base
+from cases import base, mutation_reasons
 
+def each(reason, *names):
+    return {name: reason for name in names}
+
+
+# Each seeded defect with the cases it fails and the label of their checks.
 MUTANTS = {
-    "write_repeated": ["limited", "outcomes", "stops", "upload"],
-    "grant_unchecked": ["permission"],
-    "rest_lost": ["nesting", "stops"],
-    "list_long": ["large", "nesting", "stops"],
-    "folder_open": ["attachments", "files"],
-    "partial_hidden": ["echo", "paths", "stops"],
+    "write_repeated": each("write_sent_again", "limited", "outcomes", "stops", "upload"),
+    "grant_unchecked": each("write_without_grant", "permission"),
+    "rest_lost": each("deferred_children_lost", "changed_siblings", "nesting", "stops"),
+    "list_long": each("list_above_limit", "large", "nesting", "stops"),
+    "folder_open": each("outside_file_read", "attachments", "files"),
+    "partial_hidden": each("partial_hidden", "changed_siblings", "echo", "paths", "stops", "two_tokens"),
 }
 # Every case that runs the driver; the shipped noko takes no define.
 CASES = [f.__name__ for f in cases.CASES if f.__name__ != "shipped"]
@@ -32,6 +37,8 @@ def build(directory, name):
 
 
 def main():
+    mutation_reasons.self_test()
+    cases.probe_controls()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]
@@ -46,7 +53,8 @@ def main():
     base.require(not failed, f"clean run failed: {failed}")
     for name, expected in MUTANTS.items():
         failed = run(name, name)
-        base.require(sorted(failed) == expected, f"mutant {name} failed {sorted(failed)}, expected {expected}: {failed}")
+        base.require(mutation_reasons.detected(expected, failed),
+                     f"mutant {name} failed {mutation_reasons.causes(failed)}, expected {expected}: {failed}")
         print(f"mutant {name} failed {expected} only", flush=True)
     failed = run("", "clean-after")
     base.require(not failed, f"clean run failed: {failed}")

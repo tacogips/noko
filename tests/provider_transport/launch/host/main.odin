@@ -79,18 +79,25 @@ report :: proc() {
 	say("return_ns", t.return_ns)
 }
 
-// Stalls the exact live helper repeatedly for a while, from a worker thread.
+// Stalls the exact live helper repeatedly for a while, from a worker thread. A
+// stall counts only when it took hold while the reservation had not returned.
 Stall :: struct {
-	ms: int,
+	ms:       int,
+	returned: ^u32, // atomic, set when reserve returned
+	stalled:  ^u32, // atomic
 }
 
-stall_loop :: proc(t: ^thread.Thread) {
-	s := (^Stall)(t.data)
+stall_loop :: proc(s: Stall) {
 	until := mono() + i64(s.ms) * 1_000_000
 	for mono() < until {
-		_ = pt.acceptance_stall_child()
+		if pt.acceptance_stall_child() && sync.atomic_load(s.returned) == 0 { sync.atomic_store(s.stalled, 1) }
 		time.sleep(time.Millisecond)
 	}
+}
+
+cancel_later :: proc(c: ^Ctl) {
+	time.sleep(60 * time.Millisecond)
+	sync.atomic_store(&c.cancel, 1)
 }
 
 // One full session: reserve, claim, one exchange with synthetic DER, release.
@@ -153,13 +160,11 @@ scenario_cancel :: proc() {
 	pt.acceptance_hold(true, 400)
 	h := open_session(20_000)
 	defer pt.release(&h)
-	canceller := thread.create(proc(th: ^thread.Thread) {
-		time.sleep(60 * time.Millisecond)
-		sync.atomic_store(&ctl.cancel, 1)
-	})
-	thread.start(canceller)
+	// lifetime: ctl is a global.
+	canceller := thread.create_and_start_with_poly_data(&ctl, cancel_later)
+	check(canceller != nil, "canceller thread")
+	if canceller == nil { return }
 	status := pt.reserve(h, LIM)
-	thread.join(canceller)
 	thread.destroy(canceller)
 	say("status", status)
 	check(status == .Cancelled, "cancellation wins")
@@ -192,19 +197,22 @@ scenario_stall :: proc(big: bool) {
 	check(pt.supervise(), "slot free after the stalled exchange")
 }
 
-// A stall loop during startup. The outcome depends on scheduling, so both are
-// accepted and the driver asserts the bounds of whichever happened.
+// A stall loop during startup. Whether the stall takes hold before the helper is
+// ready depends on scheduling: the driver retries that miss and requires a
+// measured stalled sample.
 scenario_startup :: proc() {
-	s := Stall{ms = 500}
-	t := thread.create(stall_loop)
-	t.data = &s
-	thread.start(t)
+	returned, stalled: u32
+	// lifetime: returned and stalled are in this frame and the thread is joined here.
+	t := thread.create_and_start_with_poly_data(Stall{ms = 500, returned = &returned, stalled = &stalled}, stall_loop)
+	check(t != nil, "stall thread")
+	if t == nil { return }
 	h := open_session(600)
 	defer pt.release(&h)
 	status := pt.reserve(h, LIM)
-	say("status", status)
-	thread.join(t)
+	sync.atomic_store(&returned, 1)
 	thread.destroy(t)
+	say("status", status)
+	say("stalled", sync.atomic_load(&stalled) != 0)
 	report()
 	pt.release(&h)
 	for _ in 0 ..< 3000 {

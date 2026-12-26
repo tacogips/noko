@@ -477,6 +477,17 @@ With no problem line the topic list is 720 high and shows 17 rows; the lines are
 * Empty texts: no data, "Loading topics…"; no topics,
   "No topics yet. Create one with: noko topic create <slug>"; a topic without
   lines, "No tasks yet. Add one with: noko board create --topic <slug> --title <title>".
+* `Data.known` names the parts that were read at least once. "No topics yet"
+  needs all three, "No tasks yet" the board and the agents ("Loading tasks…"
+  while one of them is on its first read; with a problem the problem line
+  speaks). A total is left out when its part is unknown, the number of topics
+  carries "+" while any is, a row says "Tasks not read yet" instead of "No open
+  tasks", an unlisted topic says "topic store not read" while the topic store is
+  unknown, and the status item marks its badge "+" while the agents are, or
+  while there is no data at all.
+* A part that was read and whose refresh failed keeps its rows and totals, and
+  no empty list kept that way invites creation: "No topics yet" needs no
+  current problem, "No tasks yet" none of the screen, the board or the agents.
 
 ```odin
 Focus :: enum u8 {Topics, Lines}
@@ -520,8 +531,11 @@ the first topic that can be selected and clears `picked`.
   prompt and both buttons were drawn. The prompt keeps its topic text when the
   data changes, because the agent is looked up by key.
 * **Pause topic** is drawn for a listed Active topic, **Resume topic** for a
-  listed Paused or Snoozed one; Settled and Archived have no button. A click on a
-  target whose key is not the selected topic does nothing. While `edit_ticket` is
+  listed Paused or Snoozed one; Settled and Archived have no button. In a header
+  narrower or lower than the button it is left out, so it never covers the topic
+  list or the bar. A click on a target whose key is not the selected topic does
+  nothing. Lines, Pause, Resume and Cancel act only on a presented frame, and a
+  cancel is armed only for the picked line of the selected topic. While `edit_ticket` is
   not 0 the button is not drawn and a click posts nothing. There is no
   confirmation, because the change is undone by the same button.
 * **Bar.** The prompt first; else the note; else "Cancelling…" while Sent; else
@@ -541,11 +555,12 @@ the first topic that can be selected and clears `picked`.
 
   "Not produced" pairs use the Failed text. A refused post says "Too many
   requests are waiting. Try again."
-* **Menu.** Runs about 20 times a second, so it reads only `data.working`:
-  `badge += len(data.working)`, then one row for each until `menu_add` refuses:
-  "codex  side  Running", with the agent's key. `Open_Key` selects the agent's
-  topic, picks the agent, focuses the lines and reveals it. An agent with topic -1
-  or an unknown key changes nothing.
+* **Menu.** Runs after a publication. `badge += len(data.working)`, then one row
+  for each agent of `data.menu`: "codex  side  Running", with the agent's key.
+  `assemble` puts there the newest working agents, at most a menu's five, that
+  have a key and a shown topic with a key, so every row opens something.
+  `Open_Key` selects the agent's topic, picks the agent, focuses the lines and
+  reveals it. An agent with topic -1 or an unknown key changes nothing.
 
 ## 7. Ownership and failure paths
 
@@ -684,11 +699,16 @@ not contain the words that `tests/app_shell/check.py source` forbids, so use
     `odin/appmodel/appmodel_test.odin:311`, limits 0 to 63 on open, read and
     `assemble` leak nothing and never publish a partial `Data`.
 
+Later additions: `refused_setup_does_nothing`, `unread_board_claims_no_tasks`,
+`failed_parts_claim_no_emptiness`, `unlisted_topic_after_failures`,
+`menu_offers_what_it_can_show`, `work_follows_view` (the rows a build reads in
+both lists, still, scrolled and after arrows, at both ends of 100 and 100 and of
+256 and 4,096) and, in `reader_test.odin`, `refused_folder_runs_nothing`.
+
 ### Mutation controls
 
 `tests/app_topics/mutants.py`: a clean run, then each mutant must fail exactly the
-named tests, then a clean run. Import `failed_tests` from
-`tests/app_shell/mutants.py` (add that folder to `sys.path`).
+named tests, then a clean run, all through `tests/app_shell/harness.py`.
 
 | `TOPICS_SCREEN_MUTANT` | Defect | Must fail |
 | --- | --- | --- |
@@ -696,6 +716,8 @@ named tests, then a clean run. Import `failed_tests` from
 | `header_count` | Header counts are one too high (T4) | `lines_match_filter`, `lines_values` |
 | `lost_is_working` | A dead owner is ignored (T5) | `lost_agent`, `native_store` |
 | `any_key` | A cancel takes the first agent (T6) | `act_resolves` |
+| `rescan` | An arrow searches its line again (T8) | `visible_only` |
+| `prefix_scan` | A build reads the rows above the view (T8) | `work_follows_view` |
 
 So that the lists are exact, no other test may assert board call counts after the
 first read, header counts, lost agents, or a cancel of an agent that is not the
@@ -715,11 +737,17 @@ window.
 * **`topics`**: `check.py` prepares a private HOME with the real `noko`:
   1. `topic create side`; `board create --topic side --title "Write the guide"
      --status todo`; the same with "Ship it" and `done`.
-  2. Start `tests/delegate_agents/fake.py` as a held agent (scenario `stall`) the
+  2. Start `tests/delegate_agents/fake.py` as a held agent (scenario `gate`) the
      way `tests/delegate_agents/check.py` does: `send "say it" --authorize-launch
      --topic side …` with the fixture executable, as a foreground child that is
-     always waited for or killed in `finally`. Wait until `drone list` shows it
-     running. The fixture ends itself after 40 seconds.
+     always waited for or killed. Wait until `drone list` shows it running. The
+     fixture ends itself after 40 seconds. `cleanup.py` ends a failed run through
+     the fixture's release file and observes that the fixture is gone. It never
+     signals the recorded process group. A release or reap that fails is
+     reported and the later steps still run. Once the agent showed running, and
+     on success, its launch record with a positive process number and a list of
+     argument texts must be there. A record that names a child is told, as this
+     scenario starts none; every valid number is still observed.
   3. Record the bytes of `tasks.sqlite`, then run the driver with the native
      store, a real hub and supervisor and `HOME` of the box. It refuses a HOME
      outside its base folder.
@@ -731,7 +759,12 @@ window.
   guide", "Done" 1 "Ship it"; `open` 1. Cancel gives `Requested`. After it the
   agent is under "Finished agent tasks" as Cancelled. Pause gives `Done`. Then
   `noko drone status <id> --output json` says Cancelled, `noko topic show`
-  for the topic says paused, and `tasks.sqlite` is byte for byte the same.
+  prints one complete UTF-8 row for the topic, with every field of the row once,
+  that says paused, and `tasks.sqlite` is byte for byte the same. `<id>` is
+  that of the one Running row of `topic:side` in `drone list`; the sender exits 1
+  with `drone <id> ended: Cancelled`, and the status command exits 0.
+* **`session`**: the shared HOME refusals and session control of
+  `noko-app-shell.md`, section 10.
 * **`empty`**: the driver on an empty HOME prints no topics and no problem, and
   HOME is still empty.
 * **`entry`**: `noko-app --help` exits 0 with its usage line and leaves HOME empty.
@@ -755,18 +788,17 @@ root="$(pwd -P)"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/appscreens/topics --require odin/appshell --require odin/topics/store --require odin/workboard/localdb --require odin/delegate/store --forbid odin/cmd --forbid odin/runhost --forbid odin/flowrun --forbid odin/adapter --forbid odin/delegate/agent --forbid vendor/raven
 python -B "$deps" odin/cmd/noko-app --require odin/appscreens/topics --forbid odin/cmd/noko --forbid vendor/raven
+python -B tests/app_topics/cleanup_test.py
 python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
   fixture=$(mktemp -d "$d/$mode/topics.XXXXXXXX")
-  out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/appscreens/topics" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/topics-tests" 2>&1) || { echo "$out"; exit 1; }
-  echo "$out"
-  echo "$out" | grep -Eq "Finished 21 tests"
+  python -B tests/app_shell/harness.py first-run appscreens/topics 32 "$fixture" odin test "$root/odin/appscreens/topics" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/appscreens-topics-tests" -keep-executable
   odin build tests/app_topics/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,topics_screen,delegatestore -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_topics/check.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_topics/mutants.py "$d/mutants"
+python -B tests/app_topics/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 ```
 

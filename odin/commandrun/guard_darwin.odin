@@ -59,6 +59,9 @@ POLLOUT :: 0x0004
 CHECK_SLICE_MS :: 20
 @(private)
 DRAIN_LIMIT :: 1 << 20
+// Interrupted reads of the output in a row before the capture counts as lost.
+@(private)
+EINTR_LIMIT :: 16
 
 @(private)
 Poll_Fd :: struct {
@@ -209,20 +212,39 @@ exec_child :: proc "contextless" (fds: Child_Fds, cwd: cstring, argv, envp: [^]c
 	g_exit(127)
 }
 
+// The calls a test may replace. A nil Guard.calls uses the system ones, and so
+// does a nil read, send or now. read reports a failure in errno, like read(2).
 @(private)
-open_pipe :: proc "contextless" () -> (rd, wr: c.int, ok: bool) {
-	fds: [2]c.int
-	if g_pipe(&fds) != 0 {return -1, -1, false}
-	if g_fcntl(fds[0], F_SETFD, c.int(1)) != 0 || g_fcntl(fds[1], F_SETFD, c.int(1)) != 0 {
-		return -1, -1, false
-	}
-	return fds[0], fds[1], true
+Guard_Calls :: struct {
+	ctx:   rawptr,
+	fcntl: proc(ctx: rawptr, fd, cmd, arg: c.int) -> c.int,
+	fork:  proc(ctx: rawptr) -> c.int,
+	read:  proc(ctx: rawptr, fd: c.int, buf: []u8) -> int,
+	send:  proc(ctx: rawptr, data: []u8) -> bool,
+	now:   proc(ctx: rawptr) -> u64,
 }
 
 @(private)
-nonblocking :: proc "contextless" (fd: c.int) {
-	flags := g_fcntl(fd, F_GETFL)
-	if flags >= 0 {g_fcntl(fd, F_SETFL, c.int(flags | O_NONBLOCK))}
+guard_fcntl :: proc(g: ^Guard, fd, cmd, arg: c.int) -> c.int {
+	if g.calls != nil {return g.calls.fcntl(g.calls.ctx, fd, cmd, arg)}
+	return g_fcntl(fd, cmd, arg)
+}
+
+// Both ends close on exec. On failure the ends that were made stay in `ends`
+// for the caller to close, and errno names the failing call.
+@(private)
+open_pipe :: proc(g: ^Guard, ends: ^[2]c.int) -> bool {
+	if g_pipe(ends) != 0 {
+		ends^ = {-1, -1}
+		return false
+	}
+	return guard_fcntl(g, ends[0], F_SETFD, 1) != -1 && guard_fcntl(g, ends[1], F_SETFD, 1) != -1
+}
+
+@(private)
+nonblocking :: proc(g: ^Guard, fd: c.int) -> bool {
+	flags := guard_fcntl(g, fd, F_GETFL, 0)
+	return flags >= 0 && guard_fcntl(g, fd, F_SETFL, flags | O_NONBLOCK) != -1
 }
 
 @(private)
@@ -236,6 +258,11 @@ Guard :: struct {
 	failed_start:         bool,
 	stop_since:           u64,
 	end:                  End,
+	// A probe's deadline in now_ms time, zero for an ordinary request, and when
+	// the request was read.
+	deadline, received:   u64,
+	// lifetime: borrowed from a test for the length of spawn; nil in the guard.
+	calls:                ^Guard_Calls,
 }
 
 @(private)
@@ -274,35 +301,57 @@ act :: proc(g: ^Guard, event: Guard_Event) -> bool {
 	return false
 }
 
+// Every descriptor is prepared before the fork, so a failure starts nothing and
+// leaves nothing open. The child ends stay blocking.
 @(private)
 spawn :: proc(g: ^Guard, cwd: cstring, argv, envp: [^]cstring, has_input: bool) -> bool {
-	fail :: proc(g: ^Guard, stage: Spawn_Stage, code: c.int) -> bool {
-		g.end = {kind = .Spawn_Failed, stage = stage, code = i32(code)}
+	Fds :: struct {
+		stdin, stdout, status: [2]c.int,
+		null:                  c.int,
+	}
+	release_fds :: proc(fds: ^Fds) {
+		for pair in ([?]^[2]c.int{&fds.stdin, &fds.stdout, &fds.status}) {
+			close_fd(&pair[0])
+			close_fd(&pair[1])
+		}
+		close_fd(&fds.null)
+	}
+	// errno is read before any close can change it.
+	fail :: proc(g: ^Guard, fds: ^Fds, stage: Spawn_Stage) -> bool {
+		g.end = {kind = .Spawn_Failed, stage = stage, code = i32(g_errno()^)}
+		release_fds(fds)
 		return false
 	}
-	in_rd, in_wr, ok1 := open_pipe()
-	if !ok1 {return fail(g, .Pipe, g_errno()^)}
-	out_rd, out_wr, ok2 := open_pipe()
-	if !ok2 {return fail(g, .Pipe, g_errno()^)}
-	st_rd, st_wr, ok3 := open_pipe()
-	if !ok3 {return fail(g, .Pipe, g_errno()^)}
-	null := g_open("/dev/null", c.int(O_WRONLY))
-	if null < 0 {return fail(g, .Pipe, g_errno()^)}
-	if g_fcntl(null, F_SETFD, c.int(1)) != 0 {return fail(g, .Pipe, g_errno()^)}
-	pid := g_fork()
-	if pid < 0 {return fail(g, .Fork, g_errno()^)}
+	fds := Fds{stdin = {-1, -1}, stdout = {-1, -1}, status = {-1, -1}, null = -1}
+	if !open_pipe(g, &fds.stdin) || !open_pipe(g, &fds.stdout) || !open_pipe(g, &fds.status) {
+		return fail(g, &fds, .Pipe)
+	}
+	fds.null = g_open("/dev/null", c.int(O_WRONLY))
+	if fds.null < 0 || guard_fcntl(g, fds.null, F_SETFD, 1) == -1 {return fail(g, &fds, .Pipe)}
+	// The parent ends: a full or empty pipe must never stop supervise.
+	if !nonblocking(g, fds.stdin[1]) || !nonblocking(g, fds.stdout[0]) || !nonblocking(g, fds.status[0]) {
+		return fail(g, &fds, .Pipe)
+	}
+	// The last thing before the fork: a request may have waited in the pipe.
+	if g.deadline != 0 {
+		now := g.calls.now(g.calls.ctx) if g.calls != nil && g.calls.now != nil else now_ms()
+		if now == 0 || g.received == 0 || now < g.received || now >= g.deadline {
+			release_fds(&fds)
+			g.end = {kind = .Timed_Out}
+			return false
+		}
+	}
+	pid := g.calls.fork(g.calls.ctx) if g.calls != nil else g_fork()
+	if pid < 0 {return fail(g, &fds, .Fork)}
 	if pid == 0 {
-		exec_child({stdin = in_rd, stdout = out_wr, status = st_wr, null = null}, cwd, argv, envp)
+		exec_child({stdin = fds.stdin[0], stdout = fds.stdout[1], status = fds.status[1], null = fds.null}, cwd, argv, envp)
 	}
 	g.pid = pid
-	g.child_in, g.child_out, g.status_rd = in_wr, out_rd, st_rd
-	g_close(in_rd)
-	g_close(out_wr)
-	g_close(st_wr)
-	g_close(null)
-	nonblocking(g.child_in)
-	nonblocking(g.child_out)
-	nonblocking(g.status_rd)
+	g.child_in, g.child_out, g.status_rd = fds.stdin[1], fds.stdout[0], fds.status[0]
+	g_close(fds.stdin[0])
+	g_close(fds.stdout[1])
+	g_close(fds.status[1])
+	g_close(fds.null)
 	if !has_input {close_fd(&g.child_in)}
 	return true
 }
@@ -318,18 +367,60 @@ drain_status :: proc "contextless" (g: ^Guard) {
 	if n == size_of(note) || n == 0 {close_fd(&g.status_rd)}
 }
 
-// One read of the program's output, forwarded as one frame. The second result
-// is false when the pipe had nothing more.
+// What one read of the program's output found. Lost: bytes may be missing, so
+// the run has no trustworthy result.
 @(private)
-forward_output :: proc(g: ^Guard) -> (moved: int, more: bool, owner: bool) {
-	if g.child_out < 0 {return 0, false, true}
+Output_Read :: enum u8 {Moved, Empty, Closed, Lost, Owner_Gone}
+
+// One read of the program's output, forwarded as one frame. Empty means the
+// pipe would block and Closed that it ended. An interrupted read is tried again
+// at most EINTR_LIMIT times; that and any other failure lose the capture.
+@(private)
+forward_output :: proc(g: ^Guard) -> (moved: int, found: Output_Read) {
+	if g.child_out < 0 {return 0, .Closed}
 	buf: [FRAME_MAX]u8
-	n := g_read(g.child_out, &buf[0], len(buf))
-	if n > 0 {
-		return n, true, send_frame('O', buf[:n])
+	for _ in 0 ..= EINTR_LIMIT {
+		n: int
+		if g.calls != nil && g.calls.read != nil {
+			n = g.calls.read(g.calls.ctx, g.child_out, buf[:])
+		} else {
+			n = g_read(g.child_out, &buf[0], len(buf))
+		}
+		if n > 0 {
+			sent: bool
+			if g.calls != nil && g.calls.send != nil {
+				sent = g.calls.send(g.calls.ctx, buf[:n])
+			} else {
+				sent = send_frame('O', buf[:n])
+			}
+			return n, .Moved if sent else .Owner_Gone
+		}
+		if n == 0 {
+			close_fd(&g.child_out)
+			return 0, .Closed
+		}
+		error := g_errno()^
+		if error == EAGAIN {return 0, .Empty}
+		if error != EINTR {break}
 	}
-	if n == 0 || g_errno()^ != EAGAIN && g_errno()^ != EINTR {close_fd(&g.child_out)}
-	return 0, false, true
+	close_fd(&g.child_out)
+	return 0, .Lost
+}
+
+// Forwards what the ended program left in the pipe, up to DRAIN_LIMIT bytes.
+// false: the capture or the owner is lost and no end may be reported.
+@(private)
+drain_output :: proc(g: ^Guard) -> bool {
+	drained := 0
+	for drained < DRAIN_LIMIT {
+		moved, found := forward_output(g)
+		#partial switch found {
+		case .Lost, .Owner_Gone: return false
+		case .Empty, .Closed: return true
+		}
+		drained += moved
+	}
+	return true
 }
 
 // Every decision comes from guard_step.
@@ -387,8 +478,10 @@ supervise :: proc(g: ^Guard, stdin: []u8) {
 			}
 			if g.written >= len(stdin) {close_fd(&g.child_in)}
 		}
+		// A lost capture ends like a lost owner: the group dies and no end frame
+		// is sent, so the attempt is Lost.
 		if out_at >= 0 && fds[out_at].revents != 0 {
-			if _, _, owner := forward_output(g); !owner {
+			if _, found := forward_output(g); found == .Lost || found == .Owner_Gone {
 				_ = act(g, .Owner_Gone)
 				return
 			}
@@ -396,15 +489,9 @@ supervise :: proc(g: ^Guard, stdin: []u8) {
 		status: c.int
 		if g_waitpid(g.pid, &status, WNOHANG) == g.pid {
 			drain_status(g)
-			drained := 0
-			for drained < DRAIN_LIMIT {
-				moved, more, owner := forward_output(g)
-				if !owner {
-					_ = act(g, .Owner_Gone)
-					return
-				}
-				if !more {break}
-				drained += moved
+			if !drain_output(g) {
+				_ = act(g, .Owner_Gone)
+				return
 			}
 			signal := status & 0x7f
 			if g.failed_start {
@@ -432,18 +519,26 @@ cstring_of :: proc(s: string, a: mem.Allocator) -> (cstring, bool) {
 }
 
 @(private)
-read_request :: proc(a: mem.Allocator) -> (r: Request, event: Guard_Event) {
+read_request :: proc(a: mem.Allocator) -> (r: Request, deadline: u64, event: Guard_Event) {
 	head: [FRAME_HEAD]u8
-	if !read_exact(0, head[:]) {return {}, .Owner_Gone}
+	if !read_exact(0, head[:]) {return {}, 0, .Owner_Gone}
 	size := int(load_u32(head[1:]))
-	if head[0] == 'T' && size == 0 {return {}, .Stop}
-	if head[0] != 'R' || size < 1 || size > MAX_REQUEST {return {}, .Request_Bad}
+	if head[0] == 'T' && size == 0 {return {}, 0, .Stop}
+	probe := head[0] == 'P'
+	extra := PROBE_HEAD if probe else 0
+	if head[0] != 'R' && !probe || size <= extra || size > MAX_REQUEST + extra {return {}, 0, .Request_Bad}
 	body, err := make([]u8, size, a)
-	if err != nil {return {}, .Request_Bad}
-	if !read_exact(0, body) {return {}, .Owner_Gone}
-	request, ok := decode_request(body, a)
-	if !ok {return {}, .Request_Bad}
-	return request, .Request_Ok
+	if err != nil {return {}, 0, .Request_Bad}
+	if !read_exact(0, body) {return {}, 0, .Owner_Gone}
+	request: Request
+	ok: bool
+	if probe {
+		request, deadline, ok = decode_probe(body, a)
+	} else {
+		request, ok = decode_request(body, a)
+	}
+	if !ok {return {}, 0, .Request_Bad}
+	return request, deadline, .Request_Ok
 }
 
 // The whole guard process. Its memory ends with it.
@@ -455,8 +550,8 @@ guard_main :: proc() -> int {
 	hello := HELLO
 	if !send_frame('H', transmute([]u8)hello) {return 1}
 	a := context.allocator
-	request, event := read_request(a)
-	g := Guard{child_in = -1, child_out = -1, status_rd = -1}
+	request, deadline, event := read_request(a)
+	g := Guard{child_in = -1, child_out = -1, status_rd = -1, deadline = deadline, received = now_ms()}
 	next, action := guard_step(g.phase, event)
 	g.phase = next
 	if action != .Spawn {return 0}

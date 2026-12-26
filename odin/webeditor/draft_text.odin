@@ -70,10 +70,17 @@ decode_draft :: proc(body: []u8, allowed, required: Draft_Fields, a: mem.Allocat
 		_, _ = read_string(&c, value)
 		r.values[field] = string(value)
 		r.present += {field}
+		if field == .Source_Id && !draft_source_ok(r.values[field]) {return r, .Invalid}
 	}
 	space(&c)
 	if c.i != len(c.d) || r.present & required != required {return r, .Invalid}
 	return r, .Ok
+}
+
+// The source ID of a draft. The compiler needs an ASCII letter or digit first
+// (flowgraph.valid_id), so no agent turn starts for a name it would refuse.
+draft_source_ok :: proc(s: string) -> bool {
+	return public_id(s) && s[0] != '_' && s[0] != '-'
 }
 
 // UTF-8 whose only control characters are tab, LF and CR.
@@ -169,7 +176,7 @@ Format:
 - A branch is exactly two transitions from one step to different steps. One target also has "equals":"TEXT", compared with the whole output. The other also has "otherwise":true.
 - A fanout target is {"kind":"fanout","targetStepId":"WORKER","joinStepId":"JOIN","fanoutDecl":{"items":["TEXT"],"concurrency":1}}. It has 1 to 8 items and concurrency 1 or 2, not above the number of items. Each item is the input of one run of the worker step. The worker step has no transition. The join step is a pass or agent step.
 - The entry step uses a literal or fail node. A fail step has no transition. There are no loops, and every step can be reached.
-- Ids are 1 to 64 letters, digits, "_" or "-". Texts are 1 to 4096 bytes. There are at most 128 nodes, 128 steps and 256 transitions.
+- Ids are 1 to 64 letters, digits, "_" or "-", and begin with a letter or a digit. Texts are 1 to 4096 bytes. There are at most 128 nodes, 128 steps and 256 transitions.
 - Use no other member.
 
 Example:

@@ -111,6 +111,8 @@ Status :: enum u8 {
 	Output_Failed,
 	Unsupported,
 	Memory,
+	Store_Uncertain, // an account change that may or may not be saved
+	Saved_Unreported, // an account change that was saved, with its result not written
 }
 
 Input :: enum u8 {
@@ -341,6 +343,10 @@ exit_of :: proc(st: Status) -> (int, string) {
 		return 6, "UNKNOWN_RESULT"
 	case .Cancelled:
 		return 130, "CANCELLED"
+	case .Store_Uncertain:
+		return 6, "UNKNOWN_RESULT"
+	case .Saved_Unreported:
+		return 1, "OUTPUT"
 	}
 	return 1, "STORE"
 }
@@ -410,6 +416,10 @@ message :: proc(st: Status) -> string {
 		return "noko storage s3 is not supported on this system."
 	case .Memory:
 		return "Out of memory."
+	case .Store_Uncertain:
+		return "The account may or may not have been changed. Check with: noko storage s3 accounts, before you try again."
+	case .Saved_Unreported:
+		return "The account was changed, but the result could not be written. Check with: noko storage s3 accounts"
 	}
 	return "Failure."
 }

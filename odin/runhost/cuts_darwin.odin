@@ -17,10 +17,12 @@ package runhost
 
 import fr "../flowrun"
 import rs "../runstate"
+import st "../runstore"
 import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
+import "core:time"
 
 @(private)
 cuts_import_anchor :: proc() {
@@ -30,9 +32,38 @@ cuts_import_anchor :: proc() {
 	_ = strconv.parse_u64_of_base
 	_ = strings.index
 	_ = posix.getpid
+	_ = st.Owner{}
+	_ = time.sleep
 }
 
 when RUNHOST_DRIVER {
+
+	// RH_GIT_SHORT is part of a path. The first write of a git step's index copy
+	// to such a file stops at the git_index_write cut and then writes only half,
+	// so the copy has to check its limits again. With RH_GIT_SHORT_UNTIL=cancel
+	// the half is written only after the job saw the cancel. ctx is the job.
+	@(private)
+	git_write :: proc(ctx: rawptr, fd: posix.FD, data: []u8) -> (int, posix.Errno) {
+		@(static) fired: bool // one git job per driver case
+		count := len(data)
+		wanted := os.get_env_alloc("RH_GIT_SHORT", context.temp_allocator)
+		path: [1024]u8
+		// F_GETPATH.
+		if !fired && wanted != "" && count > 1 && posix.fcntl(fd, transmute(posix.FCNTL_Cmd)i32(50), &path) == 0 &&
+		   strings.contains(string(cstring(raw_data(path[:]))), wanted) {
+			fired = true
+			st.probe_cut("git_index_write")
+			if os.get_env_alloc("RH_GIT_SHORT_UNTIL", context.temp_allocator) == "cancel" {
+				for _ in 0 ..< CUT_TIMEOUT_MS {
+					if fr.job_cancelled(ctx) {break}
+					time.sleep(time.Millisecond)
+				}
+			}
+			count /= 2
+		}
+		n := posix.write(fd, raw_data(data), uint(count))
+		return int(n), posix.errno() if n < 0 else .NONE
+	}
 
 	@(private)
 	CUT_FRAME :: 128

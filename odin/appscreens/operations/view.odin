@@ -37,9 +37,12 @@ LOG_ROW :: f32(24)
 @(private)
 Screen_State :: struct {
 	attention, log: appshell.List,
+	counted:        Tally, // of the Runs publication below; counts and row indices only
+	counted_of:     u64, // that publication, 0 none
+	visits:         int, // rows counted, in tests
 }
 
-// What the screen counts in the Runs data. Nothing of it is kept between calls.
+// What the screen counts in the Runs data.
 Tally :: struct {
 	active, waiting, failed, completed: int,
 	attention:                          [runs_screen.MAX_RUNS]u16, // row indices, newest first
@@ -64,6 +67,19 @@ tally :: proc(data: ^runs_screen.Data) -> (out: Tally) {
 	return
 }
 
+// One pass over the rows for each publication of the Runs data, whichever of a
+// build or an event comes first.
+@(private)
+tally_of :: proc(s: ^Screen_State, v: ^appshell.View, data: ^runs_screen.Data) -> ^Tally {
+	revision := appshell.view_revision(v, runs_screen.ID)
+	if revision != s.counted_of {
+		s.counted = tally(data)
+		s.counted_of = revision
+		when ODIN_TEST {s.visits += min(len(data.rows), runs_screen.MAX_RUNS)}
+	}
+	return &s.counted
+}
+
 @(private)
 screen_create :: proc(a: mem.Allocator) -> (rawptr, bool) {
 	s, err := new(Screen_State, a)
@@ -78,11 +94,6 @@ screen_destroy :: proc(state: rawptr, a: mem.Allocator) {
 @(private)
 log_of :: proc(v: ^appshell.View) -> (^Data, bool) {
 	return appshell.view_data(v, ID, Data)
-}
-
-@(private)
-runs_of :: proc(v: ^appshell.View) -> (^runs_screen.Data, bool) {
-	return appshell.view_data(v, RUNS_ID, runs_screen.Data)
 }
 
 @(private)
@@ -242,8 +253,13 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 	if problem := appshell.view_problem(v); problem != "" {
 		appshell.frame_label(f, problem, .Body, x + 220, v.area.top + 30, max(width - 220, 0), theme.coral)
 	}
-	runs, ok := runs_of(v)
-	if ok && !runs.loading {
+	runs, ok := runs_screen.data_of(v)
+	// The counts come from another source: its failures are told apart from ours.
+	if failed := runs_screen.problem_of(v); failed != "" {
+		stale: [200]u8
+		text := fmt.bprintf(stale[:], "%s %s", "Counts may be out of date." if ok else "Runs not counted.", failed)
+		appshell.frame_label(f, text, .Small, x, v.area.top + 50, width, theme.coral)
+	} else if ok && !runs.loading {
 		if runs.total > runs_screen.MAX_RUNS {
 			sub: [96]u8
 			text := fmt.bprintf(sub[:], "In the newest %d of %d runs", runs_screen.MAX_RUNS, runs.total)
@@ -253,9 +269,9 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 		appshell.frame_label(f, "Counting runs…", .Small, x, v.area.top + 50, width, theme.ink_secondary)
 	}
 	if ok {
-		t := tally(runs)
-		draw_tiles(v, f, &t)
-		draw_attention(s, v, f, runs, &t)
+		t := tally_of(s, v, runs)
+		draw_tiles(v, f, t)
+		draw_attention(s, v, f, runs, t)
 	}
 	if data, has := log_of(v); has {
 		draw_services(v, f, data)
@@ -268,8 +284,8 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 	s := (^Screen_State)(state)
 	#partial switch e.kind {
 	case .Scroll:
-		if runs, ok := runs_of(v); ok && ui.rect_contains(attention_area(v), e.point) {
-			t := tally(runs)
+		if runs, ok := runs_screen.data_of(v); ok && ui.rect_contains(attention_area(v), e.point) {
+			t := tally_of(s, v, runs)
 			return appshell.list_scroll(&s.attention, attention_area(v), t.count, ATTENTION_ROW, e)
 		}
 		data, ok := log_of(v)

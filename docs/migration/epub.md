@@ -58,11 +58,23 @@ IDs, version, help, flags, JSON shape and exit codes unchanged.
 
    | Case | Input | Work | Reads | Result |
    | --- | --- | --- | --- | --- |
-   | size < 8 or head not `PK 03 04`, any name | H | H | 1 | old behavior |
+   | size < 8 or head not `PK 03 04`, any name | H | H | 1 (0 when empty) | old behavior |
    | `PK 03 04`, size = 8, `.epub` | 8 | 8 | 1 | Unsupported |
    | 8 < size < 58, `.epub` | size | size | 2 | Unsupported |
    | size ≥ 58, marker mismatch (incl. flags bit 0 or 3), `.epub` | 58 | 58 | 2 | Unsupported |
    | size ≥ 58, marker ok, Detect continues | 58 | 58 | 2 | see step 4 |
+
+   The first row is not a candidate (a candidate has a full 8-byte head that
+   starts `PK 03 04` and the `.epub` suffix): it keeps the ordinary final
+   descriptor recheck before it is classified, with no EOF probe. The second to
+   fourth rows end at the marker decision: no EOF probe and no final recheck.
+   The descriptor is then closed once, as for every item; a failed close turns
+   a successful item into Io and leaves a refused one as it was.
+
+   The final recheck readmits the file, so permission bits need not be equal:
+   0600 changed to 0400 qualifies, 0644 is Denied. Growth past a cap is Limit
+   before sizes are compared; any other size change is Io, and so is a byte
+   found by the EOF probe.
 
    Old vectors keep every result. Only a `PK 03 04` head with `.epub` suffix
    changes charges (the 64-byte fixture moves from 8 to 58 input and work); it is

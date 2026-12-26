@@ -703,6 +703,139 @@ offer_cases :: proc(t: ^testing.T) {
 	testing.expect_value(t, offer, Offer{"r", second_root, "packages/fixture", "plugin", "fixture", "2.0.0"})
 }
 
+// Writes the index of root again at allocation number at of search_roots, or
+// only counts those allocations when at is 0.
+@(private = "file")
+Changing_Root :: struct {
+	backing:  mem.Allocator,
+	root:     string, // lifetime: borrowed from the test frame
+	t:        ^testing.T,
+	seen, at: int,
+}
+
+@(private = "file")
+change_between_samples :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	c := (^Changing_Root)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if size > 0 && loc.procedure == "search_roots" {
+			c.seen += 1
+			if c.seen == c.at {
+				context.allocator, context.temp_allocator = c.backing, c.backing
+				write_index(c.t, c.root, "9.0.0", "")
+			}
+		}
+	}
+	return c.backing.procedure(c.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+@(private = "file")
+listed_offers :: proc(t: ^testing.T, query: Offer_Query, cwd, home: string, wanted: []Offer, loc := #caller_location) {
+	offers, status := find_offers(query, cwd, home, context.allocator)
+	defer offers_destroy(offers, context.allocator)
+	testing.expect_value(t, status, Offer_Status.Found if len(wanted) > 0 else .Missing, loc = loc)
+	if !testing.expect_value(t, len(offers), len(wanted), loc = loc) {return}
+	for offer, i in offers {testing.expect_value(t, offer, wanted[i], loc = loc)}
+}
+
+@(test)
+find_offers_lists_every_identity :: proc(t: ^testing.T) {
+	arena: vmem.Arena
+	if !testing.expect(t, vmem.arena_init_growing(&arena) == nil) {return}
+	defer vmem.arena_destroy(&arena)
+	context.allocator = vmem.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
+	temporary := string(posix.getenv("TMPDIR"))
+	if temporary == "" {temporary = DEFAULT_TEMPORARY}
+	base, resolved := real_path(temporary)
+	if !testing.expect(t, resolved) {return}
+	pattern := join(base, "pkgcli-offers-test.XXXXXXXX")
+	buffer := make([]u8, len(pattern) + 1)
+	copy(buffer, pattern)
+	if !testing.expect(t, posix.mkdtemp(raw_data(buffer)) != nil) {return}
+	folder := string(buffer[:len(pattern)])
+	defer remove_package(folder)
+	cwd, home, empty := join(folder, "project"), join(folder, "home"), join(folder, "empty")
+	first_root, second_root := join(cwd, "a"), join(folder, "project-packages")
+	config := join(cwd, ".noko")
+	packages := join(config, "workflow-packages")
+	for directory in ([]string{cwd, home, empty, config, packages, first_root, second_root}) {
+		if !testing.expect(t, posix.mkdir(cstr(directory), transmute(posix.mode_t)u16(0o700)) == .OK) {return}
+	}
+	dir, opened := open_dir(packages)
+	if !testing.expect(t, opened == .Found) {return}
+	_, wrote := create_file(dir, "registries.json", `{"registries":[{"id":"r","url":"https://github.com/o/r","localPath":"a"}]}`)
+	close_fd(dir)
+	if !testing.expect(t, wrote) || !write_index(t, first_root, "1.0.0", "") || !write_index(t, second_root, "2.0.0", "") {return}
+
+	// The same ID and folder in both roots, and an empty name admits every name.
+	first_aaa := Offer{"r", first_root, "packages/aaa", "workflow", "aaa", "1.0.0"}
+	second_aaa := Offer{"r", second_root, "packages/aaa", "workflow", "aaa", "1.0.0"}
+	first_fixture := Offer{"r", first_root, "packages/fixture", "workflow", "fixture", "1.0.0"}
+	second_fixture := Offer{"r", second_root, "packages/fixture", "workflow", "fixture", "2.0.0"}
+	listed_offers(t, {}, cwd, home, {first_aaa, first_fixture, second_aaa, second_fixture})
+	listed_offers(t, {name = "fixture"}, cwd, home, {first_fixture, second_fixture})
+	listed_offers(t, {name = "fixture", version = "2.0.0"}, cwd, home, {second_fixture})
+	listed_offers(t, {version = "2.0.0"}, cwd, home, {second_fixture})
+	listed_offers(t, {name = "absent"}, cwd, home, {})
+
+	// Every refused scratch allocation of the named procedures, and every refused
+	// copy, is .Memory without offers.
+	refused := 0
+	for site in ([]string{"search_roots", "shaped", "add_hit", "text_list", "field", "watch_row", "read_offers"}) {
+		for ordinal in 1 ..< 10_000 {
+			state := Procedure_Refusal{backing = context.allocator, procedure = site, ordinal = ordinal}
+			offers, status := read_offers({}, cwd, home, mem.Allocator{refuse_in_procedure, &state}, context.allocator)
+			if state.seen < ordinal {
+				testing.expectf(t, status == .Found && len(offers) == 4, "%s: healthy %v %d", site, status, len(offers))
+				break
+			}
+			refused += 1
+			if !testing.expectf(t, status == .Memory && offers == nil, "%s %d: %v", site, ordinal, status) {break}
+		}
+	}
+	testing.expect(t, refused > 0)
+	for k in 1 ..< 1000 {
+		state := Nth_Refusal{backing = context.allocator, refuse_at = k}
+		offers, status := find_offers({}, cwd, home, mem.Allocator{refuse_nth, &state})
+		if state.calls < k {
+			testing.expect_value(t, status, Offer_Status.Found)
+			break
+		}
+		if !testing.expectf(t, status == .Memory && offers == nil, "copy %d: %v", k, status) {break}
+	}
+
+	// Both samples allocate alike, so the first allocation of the second one comes
+	// after half of them, before it reads the second root.
+	counting := Changing_Root{backing = context.allocator}
+	_, steady := read_offers({}, cwd, home, mem.Allocator{change_between_samples, &counting}, context.allocator)
+	testing.expect_value(t, steady, Offer_Status.Found)
+	if !testing.expect(t, counting.seen > 0 && counting.seen % 2 == 0, "the samples were not alike") {return}
+	changing := Changing_Root{backing = context.allocator, root = second_root, t = t, at = counting.seen / 2 + 1}
+	changed, changed_status := read_offers({}, cwd, home, mem.Allocator{change_between_samples, &changing}, context.allocator)
+	testing.expect_value(t, changed_status, Offer_Status.Unreadable)
+	testing.expect(t, changed == nil)
+
+	// A home without any registry or package folder.
+	user := Offer_Query{user_scope = true}
+	listed_offers(t, user, empty, empty, {})
+	_, status := find_offer({name = "fixture", user_scope = true}, empty, empty, context.allocator)
+	testing.expect_value(t, status, Offer_Status.Unreadable)
+	broken := join(empty, ".noko")
+	broken_packages := join(broken, "workflow-packages")
+	for directory in ([]string{broken, broken_packages}) {
+		if !testing.expect(t, posix.mkdir(cstr(directory), transmute(posix.mode_t)u16(0o700)) == .OK) {return}
+	}
+	bad, found := open_dir(broken_packages)
+	if !testing.expect(t, found == .Found) {return}
+	_, written := create_file(bad, "registries.json", "{")
+	close_fd(bad)
+	if !testing.expect(t, written) {return}
+	offers, unreadable := find_offers(user, empty, empty, context.allocator)
+	testing.expect_value(t, unreadable, Offer_Status.Unreadable)
+	testing.expect(t, offers == nil)
+}
+
 @(private = "file")
 Disk_Identity :: struct {
 	bytes:    string,

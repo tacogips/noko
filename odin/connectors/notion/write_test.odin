@@ -167,6 +167,7 @@ parts_of :: proc(t: ^testing.T, b: ^Block, loc := #caller_location) -> json.Arra
 @(test)
 normalized_blocks :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
+	members_around_rich_text(t)
 	long := strings.repeat("x", 200_001, context.temp_allocator)
 	{
 		p: Write_Plan
@@ -274,6 +275,7 @@ LEAF :: `{"paragraph":{}}`
 @(test)
 cut_lists :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
+	planning_is_linear(t)
 	{
 		p: Write_Plan
 		defer write_close(&p)
@@ -384,6 +386,7 @@ sized :: proc(t: ^testing.T, list: []Block, loc := #caller_location) {
 @(test)
 append_sizes :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
+	rich_text_sizes(t)
 	for children in ([]string {
 		`[{"paragraph":{}}]`,
 		`[{"paragraph":{}},{"type":"divider","divider":{},"object":"block"}]`,
@@ -410,8 +413,222 @@ append_sizes :: proc(t: ^testing.T) {
 	rejected(t, more, "a block is larger than Notion accepts")
 }
 
+// The answer of a page that was just made, echoing a sent token in its address,
+// with an id that is token shaped and was sent too. No later scrub runs here.
+@(private = "file")
+receipt_is_cleaned :: proc(t: ^testing.T) {
+	ADDRESS_TOKEN :: "ntn_canary_receipt_0123456789"
+	ID_TOKEN :: "abcdefabcdefabcdefabcdefabcdefab"
+	BODY :: `{"object":"page","id":"` + ID_TOKEN + `","url":"https://www.notion.so/` + ADDRESS_TOKEN + `"}`
+	s: Session
+	defer session_destroy(&s)
+	for token in ([?]string{ADDRESS_TOKEN, ID_TOKEN}) {
+		testing.expect(t, hold_token(&s, token) == .Ok, "a token was not held")
+	}
+	{
+		p: Write_Plan
+		mem.dynamic_arena_init(&p.arena, context.allocator, context.allocator)
+		p.open = true
+		defer write_close(&p)
+		progress: Progress
+		defer progress_destroy(&progress)
+		created, st := receive_page(&s, &p, transmute([]u8)string(BODY), "T", &progress, true)
+		testing.expect(t, st == .Ok, "the answer was refused")
+		testing.expect(t, id_text(&created) == ID_TOKEN, "the request id changed")
+		testing.expect(t, progress.url == "https://www.notion.so/[redacted]", "the kept address is not clean")
+		testing.expect(t, sink_text(&progress.created) == `{"id":"[redacted]","title":"T"}`, "the kept id is not clean")
+	}
+	{ // no memory for the kept address: a fault, and no address at all
+		countdown := Countdown{backing = context.allocator}
+		p: Write_Plan
+		// lifetime: countdown outlives the plan, which is closed first.
+		mem.dynamic_arena_init(&p.arena, {countdown_proc, &countdown}, {countdown_proc, &countdown})
+		p.open = true
+		defer write_close(&p)
+		progress: Progress
+		defer progress_destroy(&progress)
+		_, st := receive_page(&s, &p, transmute([]u8)string(BODY), "T", &progress, true)
+		testing.expect(t, countdown.refused && st == .Memory, "the lack of memory was not reported")
+		testing.expect(t, progress.url == "", "an address was kept")
+	}
+}
+
+// An allocator that refuses the fail_at-th allocation and every later one, and
+// notes any block that is released or moved while it still holds secret.
+@(private = "file")
+Watch :: struct {
+	backing:       mem.Allocator,
+	secret:        string,
+	fail_at:       int, // 0 never refuses
+	count:         int,
+	refused, left: bool,
+}
+
+@(private = "file")
+watch_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	w := (^Watch)(data) // lifetime: the Watch of the test
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		w.count += 1
+		if w.fail_at > 0 && w.count >= w.fail_at {
+			w.refused = true
+			return nil, .Out_Of_Memory
+		}
+	}
+	if old_memory != nil && (mode == .Free || mode == .Resize || mode == .Resize_Non_Zeroed) {
+		if strings.contains(string(([^]u8)(old_memory)[:old_size]), w.secret) {w.left = true}
+	}
+	return w.backing.procedure(w.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// The kept answer of a standalone upload holds no sent token in any spelling, an
+// attachment keeps none at all, and both refuse another upload's id.
+@(private = "file")
+upload_answer_is_cleaned :: proc(t: ^testing.T) {
+	TOKEN :: "ntn_canary_upload_0123456789"
+	// The second member spells the first letter of the token as an escape.
+	BODY :: `{"id":"` + ID + `", "status":"uploaded", "a":"` + TOKEN + `", "b":"\u006etn_canary_upload_0123456789"}`
+	WANT :: `{"id":"` + ID + `","status":"uploaded","a":"[redacted]","b":"[redacted]"}`
+	OTHER :: "00000000-0000-4000-8000-000000000002"
+	s: Session
+	defer session_destroy(&s)
+	testing.expect(t, hold_token(&s, TOKEN) == .Ok, "the token was not held")
+	for keep in ([?]bool{true, false}) {
+		id: Id
+		testing.expect(t, id_set(&id, OTHER))
+		watch := Watch{backing = context.allocator, secret = TOKEN}
+		answer: Sink
+		// lifetime: watch outlives answer, which is destroyed in this iteration.
+		answer.b.buf.allocator = {watch_proc, &watch}
+		defer sink_destroy(&answer)
+		got := uploaded_answer(&s, transmute([]u8)string(BODY), &id, keep, &answer)
+		testing.expect_value(t, got, Status.Bad_Response)
+		testing.expect_value(t, len(sink_text(&answer)), 0)
+		testing.expect_value(t, watch.count, 0)
+	}
+	{
+		id: Id
+		testing.expect(t, id_set(&id, ID))
+		watch := Watch{backing = context.allocator, secret = TOKEN}
+		answer: Sink
+		// lifetime: watch outlives answer, which is destroyed in this block.
+		answer.b.buf.allocator = {watch_proc, &watch}
+		defer sink_destroy(&answer)
+		testing.expect_value(t, uploaded_answer(&s, transmute([]u8)string(BODY), &id, false, &answer), Status.Ok)
+		testing.expect_value(t, watch.count, 0)
+		testing.expect_value(t, len(sink_text(&answer)), 0)
+	}
+	finished := false
+	for fail_at in 1 ..< 64 {
+		id: Id
+		testing.expect(t, id_set(&id, ID))
+		watch := Watch{backing = context.allocator, secret = TOKEN, fail_at = fail_at}
+		answer: Sink
+		// lifetime: watch outlives answer, which is destroyed in this iteration.
+		answer.b.buf.allocator = {watch_proc, &watch}
+		got := uploaded_answer(&s, transmute([]u8)string(BODY), &id, true, &answer)
+		if watch.refused {
+			testing.expect_value(t, got, Status.Memory)
+			testing.expect_value(t, len(sink_text(&answer)), 0)
+		} else {
+			testing.expect_value(t, got, Status.Ok)
+			testing.expect_value(t, sink_text(&answer), WANT)
+		}
+		sink_destroy(&answer)
+		testing.expect(t, !watch.left, "a released block still held the token")
+		if !watch.refused {
+			finished = true
+			break
+		}
+	}
+	testing.expect(t, finished, "the answer was never built")
+}
+
+// Refuses the fail_at-th allocation only, so that later rendering succeeds.
+@(private = "file")
+Single :: struct {
+	backing:        mem.Allocator,
+	count, fail_at: int,
+	refused:        bool,
+}
+
+@(private = "file")
+single_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	o := (^Single)(data) // lifetime: the Single of the test
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		o.count += 1
+		if o.count == o.fail_at {
+			o.refused = true
+			return nil, .Out_Of_Memory
+		}
+	}
+	return o.backing.procedure(o.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// Each growth of the list of made pages fails once, on the first and on the
+// second entry: what is reported stays JSON with exactly the whole entries.
+@(private = "file")
+a_receipt_is_recorded_whole_or_not_at_all :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	FIRST :: `{"id":"` + ID + `"}`
+	OTHER :: "00000000-0000-4000-8000-000000000002"
+	SECOND :: `{"id":"` + OTHER + `"}`
+	first_title := strings.repeat("f", 300, context.temp_allocator)
+	second_title := strings.repeat("s", 900, context.temp_allocator)
+	one := strings.concatenate({`{"id":"`, ID, `","title":"`, first_title, `"}`}, context.temp_allocator)
+	two := strings.concatenate({`{"id":"`, OTHER, `","title":"`, second_title, `"}`}, context.temp_allocator)
+	s: Session
+	defer session_destroy(&s)
+	p: Write_Plan
+	p.op, _ = write_find("ensurePagePath")
+	for on_second in ([?]bool{false, true}) {
+		refusals := 0
+		finished := false
+		for nth in 1 ..< 32 {
+			memory := Single{backing = context.allocator}
+			progress: Progress
+			// lifetime: memory outlives progress, destroyed in this iteration.
+			progress.created.b.buf.allocator = {single_proc, &memory}
+			defer progress_destroy(&progress)
+			if on_second {
+				_, made := receive_page(&s, &p, transmute([]u8)string(FIRST), first_title, &progress, false)
+				testing.expect_value(t, made, Status.Ok)
+			}
+			memory.fail_at = memory.count + nth
+			body, title := string(FIRST), first_title
+			if on_second {body, title = SECOND, second_title}
+			_, st := receive_page(&s, &p, transmute([]u8)body, title, &progress, false)
+			memory.fail_at = 0
+			want: string
+			if memory.refused {
+				refusals += 1
+				testing.expect_value(t, st, Status.Memory)
+				want = on_second ? strings.concatenate({`{"createdPages":[`, one, `]}`}, context.temp_allocator) : `{"createdPages":[]}`
+			} else {
+				testing.expect_value(t, st, Status.Ok)
+				entries := on_second ? strings.concatenate({one, ",", two}, context.temp_allocator) : one
+				want = strings.concatenate({`{"createdPages":[`, entries, `]}`}, context.temp_allocator)
+			}
+			out: Sink
+			defer sink_destroy(&out)
+			put_progress(&out, &s, &p, &progress, false)
+			testing.expect_value(t, sink_text(&out), want)
+			_ = object_of(t, sink_text(&out))
+			if !memory.refused {
+				finished = true
+				break
+			}
+		}
+		testing.expect(t, finished && refusals > 0, "no growth was refused, or the entry was never made")
+	}
+}
+
 @(test)
 outcomes :: proc(t: ^testing.T) {
+	receipt_is_cleaned(t)
+	upload_answer_is_cleaned(t)
+	a_receipt_is_recorded_whole_or_not_at_all(t)
 	for row in ([]struct {
 		code:     transport.Code,
 		delivery: transport.Delivery,
@@ -597,4 +814,153 @@ write_memory_fails :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, finished, "cli_check never ran without a refusal")
+}
+
+// The argument of one paragraph whose rich text list is the given elements.
+@(private = "file")
+rich_block :: proc(members: ..string) -> string {
+	return strings.concatenate({`[{"paragraph":{"rich_text":[`, strings.join(members, ",", context.temp_allocator), `]}}]`}, context.temp_allocator)
+}
+
+@(private = "file")
+padded :: proc(before: string, pad: int, after: string) -> string {
+	return strings.concatenate({before, strings.repeat("m", pad, context.temp_allocator), after}, context.temp_allocator)
+}
+
+@(private = "file")
+rich_text_sizes :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	LARGE :: "a block is larger than Notion accepts"
+	// {"type":"paragraph","paragraph":{"rich_text":[ ]}} is 49 bytes, so the
+	// elements and their commas have 399_486 - 49 = 399_437.
+	{ // one element, exactly
+		p: Write_Plan
+		defer write_close(&p)
+		if built(t, &p, rich_block(padded(`{"x":"`, 399_429, `"}`))) {
+			testing.expect_value(t, p.tree.roots[0].size, 399_486)
+			sized(t, p.tree.roots)
+		}
+	}
+	rejected(t, rich_block(padded(`{"x":"`, 399_430, `"}`)), LARGE)
+	{ // two elements and the comma, exactly
+		p: Write_Plan
+		defer write_close(&p)
+		if built(t, &p, rich_block(padded(`{"x":"`, 399_420, `"}`), `{"x":""}`)) {
+			testing.expect_value(t, p.tree.roots[0].size, 399_486)
+			sized(t, p.tree.roots)
+		}
+	}
+	rejected(t, rich_block(padded(`{"x":"`, 399_421, `"}`), `{"x":""}`), LARGE)
+	// A text of two parts copies the element's other members into both: each
+	// part is 2030 bytes and the padding.
+	content := strings.concatenate({`{"text":{"content":"`, strings.repeat("a", 4000, context.temp_allocator), `"},"x":"`}, context.temp_allocator)
+	{
+		p: Write_Plan
+		defer write_close(&p)
+		if built(t, &p, rich_block(padded(content, 197_688, `"}`))) {
+			testing.expect_value(t, p.tree.roots[0].size, 399_486)
+			sized(t, p.tree.roots)
+		}
+	}
+	rejected(t, rich_block(padded(content, 197_689, `"}`)), LARGE)
+	// The members beside the list are counted too.
+	rejected(t, strings.concatenate({`[{"paragraph":{"a":1,"rich_text":[`, padded(`{"x":"`, 399_429, `"}`), `]}}]`}, context.temp_allocator), LARGE)
+	rejected(t, strings.concatenate({`[{"paragraph":{"rich_text":[`, padded(`{"x":"`, 399_429, `"}`), `],"b":1}}]`}, context.temp_allocator), LARGE)
+}
+
+@(private = "file")
+members_around_rich_text :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	for pair in ([][2]string {
+		{`{"paragraph":{}}`, `{"type":"paragraph","paragraph":{}}`},
+		{`{"paragraph":{"a":1}}`, `{"type":"paragraph","paragraph":{"a":1}}`},
+		{`{"paragraph":{"rich_text":[]}}`, `{"type":"paragraph","paragraph":{"rich_text":[]}}`},
+		{`{"paragraph":{"a":1,"rich_text":[{}],"b":2}}`, `{"type":"paragraph","paragraph":{"a":1,"rich_text":[{}],"b":2}}`},
+		{`{"paragraph":{"rich_text":[{}],"b":2}}`, `{"type":"paragraph","paragraph":{"rich_text":[{}],"b":2}}`},
+	}) {
+		p: Write_Plan
+		defer write_close(&p)
+		if !built(t, &p, strings.concatenate({"[", pair[0], "]"}, context.temp_allocator)) {continue}
+		out: Sink
+		out.b.buf.allocator = context.temp_allocator
+		put_block(&out, &p.tree.roots[0])
+		testing.expect_value(t, sink_text(&out), pair[1])
+		sized(t, p.tree.roots)
+	}
+}
+
+// The bytes asked of an allocator.
+@(private = "file")
+Counter :: struct {
+	backing: mem.Allocator,
+	bytes:   int,
+}
+
+@(private = "file")
+counting_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	c := (^Counter)(data) // lifetime: the Counter of the test
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		c.bytes += size
+	}
+	return c.backing.procedure(c.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// Planning takes memory in line with the input, not with the number of parts
+// times the size of what stands beside them.
+@(private = "file")
+planning_is_linear :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	long := strings.repeat("a", 600_000, context.temp_allocator)
+	wide := strings.repeat("m", 300_000, context.temp_allocator)
+	// Refused: 300 parts would each copy the 300_000 bytes.
+	{
+		counter := Counter{backing = context.temp_allocator}
+		children := strings.concatenate({`[{"paragraph":{"rich_text":[{"text":{"content":"`, long, `"},"x":"`, wide, `"}]}}]`}, context.temp_allocator)
+		tree: Tree
+		f := tree_build(&tree, children, false, mem.Allocator{counting_proc, &counter})
+		testing.expect_value(t, f.status, Status.Invalid_Argument)
+		testing.expect_value(t, f.detail, "a block is larger than Notion accepts")
+		testing.expectf(t, counter.bytes < 2 * len(children), "%d bytes for %d", counter.bytes, len(children))
+	}
+	// Accepted: 20 blocks share the 100_000 bytes beside their lists.
+	{
+		counter := Counter{backing = context.temp_allocator}
+		elements := array_of(`{}`, 2000)
+		beside := strings.repeat("m", 100_000, context.temp_allocator)
+		children := strings.concatenate({`[{"paragraph":{"x":"`, beside, `","rich_text":`, elements, `}}]`}, context.temp_allocator)
+		tree: Tree
+		f := tree_build(&tree, children, false, mem.Allocator{counting_proc, &counter})
+		testing.expect_value(t, f.status, Status.Ok)
+		testing.expect_value(t, len(tree.roots), 20)
+		testing.expectf(t, counter.bytes < 16 * len(children), "%d bytes for %d", counter.bytes, len(children))
+		for b in tree.roots {testing.expect(t, raw_data(b.head) == raw_data(tree.roots[0].head), "one head for all")}
+		if len(tree.roots) > 0 {sized(t, tree.roots)}
+	}
+}
+
+// A continuation that will be followed is 1 to 2,000 bytes, in both scans. The
+// one that is not followed is refused before it is copied.
+@(test)
+followed_cursors_are_bounded :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	for length in ([]int{1, 2000, 2001, 0}) {
+		cursor := strings.repeat("c", length, context.temp_allocator)
+		body := strings.concatenate({`{"results":[],"has_more":true,"next_cursor":"`, cursor, `"}`}, context.temp_allocator)
+		fits := length >= 1 && length <= 2000
+
+		id: Id
+		next, done, st := scan_children("title", transmute([]u8)body, &id)
+		testing.expectf(t, st == (fits ? Status.Ok : Status.Bad_Response) && !done, "find, %d bytes: %v", length, st)
+		testing.expect(t, next == (fits ? cursor : ""))
+		delete(next)
+
+		list := [1]Block{{kind = "toggle"}}
+		up := Block{children = list[:], keep = 1}
+		at := 0
+		next, st = read_ids(transmute([]u8)body, &up, &at)
+		testing.expectf(t, st == (fits ? Status.Ok : Status.Bad_Response), "resolve, %d bytes: %v", length, st)
+		testing.expect(t, next == (fits ? cursor : "") && at == 0)
+		delete(next)
+	}
 }

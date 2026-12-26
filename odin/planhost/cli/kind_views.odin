@@ -8,9 +8,22 @@ import ds "../../datastep"
 import fp "../../flowplan"
 import statestep "../../statestep"
 
+// The open part of the validate line. short latches the first write that did
+// not fit, so a line missing text is never printed.
+@(private)
+Report :: struct {
+	text:  strings.Builder,
+	short: bool,
+}
+
+@(private)
+report_add :: proc(r: ^Report, s: string) {
+	if strings.write_string(&r.text, s) != len(s) {r.short = true}
+}
+
 // Node ids are validated identifiers, so they need no JSON escaping.
 @(private)
-write_step_kinds :: proc(out: ^strings.Builder, plan: ^fp.Plan, nodes: u32) -> bool {
+write_step_kinds :: proc(out: ^Report, plan: ^fp.Plan, nodes: u32) -> bool {
 	found := false
 	for i in 0 ..< nodes {
 		n, ok := fp.node(plan, fp.Node_Index(i))
@@ -42,22 +55,22 @@ write_step_kinds :: proc(out: ^strings.Builder, plan: ^fp.Plan, nodes: u32) -> b
 			kind, callee = "workflow", view.id // a validated identifier
 		}
 		if kind == "" {continue}
-		strings.write_string(out, ",\"stepKinds\":[" if !found else ",")
+		report_add(out, ",\"stepKinds\":[" if !found else ",")
 		found = true
-		strings.write_string(out, "{\"node\":\"")
-		strings.write_string(out, n.id)
-		strings.write_string(out, "\",\"kind\":\"")
-		strings.write_string(out, kind)
+		report_add(out, "{\"node\":\"")
+		report_add(out, n.id)
+		report_add(out, "\",\"kind\":\"")
+		report_add(out, kind)
 		if op != "" {
-			strings.write_string(out, "\",\"op\":\"")
-			strings.write_string(out, op)
+			report_add(out, "\",\"op\":\"")
+			report_add(out, op)
 		}
 		if callee != "" {
-			strings.write_string(out, "\",\"workflow\":\"")
-			strings.write_string(out, callee)
+			report_add(out, "\",\"workflow\":\"")
+			report_add(out, callee)
 		}
-		strings.write_string(out, "\"}")
+		report_add(out, "\"}")
 	}
-	if found {strings.write_string(out, "]")}
+	if found {report_add(out, "]")}
 	return true
 }

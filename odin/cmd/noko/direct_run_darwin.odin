@@ -85,6 +85,11 @@ direct_release_variables :: proc(v: ^Direct_Variables) {
 	v^ = {}
 }
 
+// The refusal of an allocation before anything was reserved or launched.
+direct_memory_failure :: proc() -> int {
+	return fail_direct(1, RUN_COMMAND, "out of memory")
+}
+
 @(private = "file")
 direct_invalid :: proc(err: callstep.Input_Error) -> int {
 	if err == .Out_Of_Memory {return fail_direct(1, RUN_COMMAND, "out of memory")}
@@ -188,7 +193,8 @@ direct_catalog_run :: proc(o: ^directrun.Run_Options, tail: []string) -> int {
 	req, kind := runhost.parse_request("run", tail)
 	if kind != .Ok || !req.has_snapshot {return fail_direct(2, RUN_COMMAND, "invalid arguments")}
 
-	variables := new(Direct_Variables)
+	variables, variables_err := new(Direct_Variables)
+	if variables_err != nil {return direct_memory_failure()}
 	defer free(variables)
 	defer direct_release_variables(variables)
 	if code := direct_load_variables(o, variables); code != 0 {return code}

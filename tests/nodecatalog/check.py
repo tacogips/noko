@@ -366,7 +366,7 @@ def boundaries():
     spelled = sorted(re.findall(r'case \.\w+:\s+return "(\w+)"', core))
     grammar = (ROOT / "odin/flowplan/graph.odin").read_text()
     admitted = sorted(word for word, name in re.findall(r'case "(\w+)": return \.(\w+)', grammar) if word == name.lower())
-    runner = re.search(r"Node_Kind :: enum u8 \{(.*?)\}", (ROOT / "odin/flowrun/plan.odin").read_text(), re.S)
+    runner = re.search(r"Node_Kind :: enum u8 \{(.*?)\}", (ROOT / "odin/flowcore/plan.odin").read_text(), re.S)
     executed = sorted(name.lower() for name in re.findall(r"^\s*(\w+)", re.sub(r"//.*", "", runner[1]).replace(",", "\n"), re.M))
     require(spelled == admitted == executed, ("kind spellings", spelled, admitted, executed))
     # The kinds add_builtins lists are the built-in ids.

@@ -14,7 +14,10 @@ package pdfcli
 // is ever made on another type. Size 0 and size above the cap stop before any
 // allocation. One buffer of size + 1 bytes is read in chunks of at most 1 MiB;
 // a total different from `size` is Input_Changed, so at most MAX_INPUT_BYTES + 1
-// bytes are ever read. The descriptor is closed before `snapshot` returns.
+// bytes are ever read. The descriptor is closed before `snapshot` returns, and
+// a close that fails after a complete read refuses the snapshot
+// (files_darwin.odin). The native calls run under the stderr guard
+// (quiet_darwin.odin).
 //
 // Allocation: one buffer of size + 1 bytes from `a` is returned as `backing`;
 // `bytes` is a view of its first `size` bytes. The shell frees `backing` once,
@@ -104,239 +107,51 @@ when ODIN_ARCH == .arm64 {
 
 @(private)
 host_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> Snapshot {
-	if len(path) == 0 || len(path) > MAX_PATH_BYTES {
-		return Snapshot{status = .Open_Failed}
-	}
-	pbuf: [MAX_PATH_BYTES + 1]u8
-	copy(pbuf[:], path)
-	pbuf[len(path)] = 0
-	cpath := cstring(raw_data(pbuf[:]))
-
-	fd: c.int
-	for {
-		fd = c_open(cpath, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_NOCTTY | O_CLOEXEC)
-		if fd >= 0 || c_errno_loc()^ != EINTR {
-			break
-		}
-	}
-	if fd < 0 {
-		if c_errno_loc()^ == ELOOP {
-			return Snapshot{status = .Not_Regular}
-		}
-		return Snapshot{status = .Open_Failed}
-	}
-	defer c_close(fd)
-
-	// 8-byte aligned storage; little-endian words, so st_mode (u16 at offset 4)
-	// is the high half of word 0 and st_size (i64 at offset 96) is word 12.
-	st: [STAT_BYTES / 8]u64
-	if fstat_retry(fd, raw_data(st[:])) != 0 {
-		return Snapshot{status = .Open_Failed}
-	}
-	mode := u32((st[0] >> 32) & 0xFFFF) // STAT_MODE_OFFSET == 4
-	if mode & S_IFMT != S_IFREG {
-		return Snapshot{status = .Not_Regular}
-	}
-	size := i64(st[STAT_SIZE_OFFSET / 8])
-	if size < 0 {
-		return Snapshot{status = .Open_Failed}
-	}
-	if size == 0 {
-		return Snapshot{status = .Empty}
-	}
-	if size > MAX_INPUT_BYTES {
-		return Snapshot{status = .Too_Large}
-	}
-	want := int(size)
-	buf, err := make([]u8, want + 1, a)
-	if err != nil {
-		return Snapshot{status = .No_Memory}
-	}
-	total := 0
-	for total < want + 1 {
-		chunk := min(READ_CHUNK, want + 1 - total)
-		got := c_read(fd, rawptr(&buf[total]), uint(chunk))
-		if got > 0 {
-			total += got
-			continue
-		}
-		if got == 0 {
-			break
-		}
-		if c_errno_loc()^ == EINTR {
-			continue
-		}
-		delete(buf, a)
-		return Snapshot{status = .Read_Failed}
-	}
-	if total != want {
-		delete(buf, a)
-		return Snapshot{status = .Changed}
-	}
-	return Snapshot{status = .Ok, bytes = buf[:want], backing = buf}
-}
-
-// CoreGraphics and PDFKit print their own diagnostics ("CoreGraphics PDF has
-// logged an error ...") on file descriptor 2. Design section 10 forbids native
-// error text on stderr, so descriptor 2 points at /dev/null during every
-// native call and is restored before this process writes anything itself. The
-// process is single threaded, so nothing else can write meanwhile.
-//
-// Only a closed descriptor 2 (fstat fails with EBADF) needs no guard. Any other
-// failure to set the guard up fails closed (ok = false): the caller refuses the
-// native call. A closed descriptor 0 or 1 stays closed: the temporary /dev/null
-// and saved descriptors may take those slots during the native call, but both
-// are closed again by quiet_end or on every failure path. Our own writes to a
-// closed stdout or stderr fail with EBADF and are reported by exit code.
-@(private)
-Quiet :: struct {
-	saved:  c.int,
-	active: bool,
-}
-
-// fstat that retries only EINTR; any other failure (EBADF included) is returned
-// with errno intact for the caller to distinguish.
-@(private)
-fstat_retry :: proc(fd: c.int, buf: rawptr) -> c.int {
-	for {
-		r := c_fstat(fd, buf)
-		if r == 0 || c_errno_loc()^ != EINTR {
-			return r
-		}
-	}
-}
-
-@(private)
-dup2_retry :: proc(from, to: c.int) -> c.int {
-	for {
-		r := c_dup2(from, to)
-		if r >= 0 || c_errno_loc()^ != EINTR {
-			return r
-		}
-	}
-}
-
-@(private)
-quiet_begin :: proc() -> (q: Quiet, ok: bool) {
-	st: [STAT_BYTES / 8]u64
-	if fstat_retry(2, raw_data(st[:])) != 0 {
-		// EBADF: stderr is closed, native text has nowhere to go. Any other
-		// error: the state of descriptor 2 is unknown, so refuse.
-		return {}, c_errno_loc()^ == EBADF
-	}
-	null: c.int
-	for {
-		null = c_open(cstring("/dev/null"), O_WRONLY | O_CLOEXEC)
-		if null >= 0 || c_errno_loc()^ != EINTR {
-			break
-		}
-	}
-	if null < 0 {
-		return {}, false
-	}
-	saved := c_dup(2)
-	if saved < 0 {
-		_ = c_close(null)
-		return {}, false
-	}
-	if dup2_retry(null, 2) < 0 {
-		_ = c_close(saved)
-		_ = c_close(null)
-		return {}, false
-	}
-	_ = c_close(null)
-	return Quiet{saved = saved, active = true}, true
-}
-
-@(private)
-quiet_end :: proc(q: Quiet) {
-	if q.active {
-		_ = dup2_retry(q.saved, 2)
-		_ = c_close(q.saved)
-	}
+	return snapshot_with(real_file_calls(), path, a)
 }
 
 @(private)
 host_load :: proc(ctx: rawptr, bytes: []u8, want_text: bool) -> (Doc, Doc_Facts) {
-	q, ok := quiet_begin()
-	defer quiet_end(q)
-	if !ok {
-		return {}, Doc_Facts{status = .No_Memory}
-	}
-	return native_load(bytes, want_text)
+	return load_guarded(real_quiet_calls(), real_native_calls(), bytes, want_text)
 }
 
 @(private)
 host_geometry :: proc(ctx: rawptr, doc: Doc, page: u32) -> (crop, media: Rect, angle: i32, ok: bool) {
-	q, qok := quiet_begin()
-	defer quiet_end(q)
-	if !qok {
-		return {}, {}, 0, false
-	}
-	return native_geometry(doc, page)
+	return geometry_guarded(real_quiet_calls(), real_native_calls(), doc, page)
 }
 
 @(private)
 host_text :: proc(ctx: rawptr, doc: Doc, page: u32, max_units: u64, a: mem.Allocator) -> Page_Units {
-	q, qok := quiet_begin()
-	defer quiet_end(q)
-	if !qok {
-		return Page_Units{status = .No_Memory}
-	}
-	return native_text(doc, page, max_units, a)
+	return text_guarded(real_quiet_calls(), real_native_calls(), doc, page, max_units, a)
 }
 
 @(private)
 host_outline :: proc(ctx: rawptr, doc: Doc, a: mem.Allocator) -> Outline_Result {
-	q, qok := quiet_begin()
-	defer quiet_end(q)
-	if !qok {
-		return Outline_Result{status = .No_Memory} // the guard failed: no native call
-	}
-	return native_outline(doc, a)
+	return outline_guarded(real_quiet_calls(), real_native_calls(), doc, a)
+}
+
+// The command's last native call. The document is always released; false means
+// stderr could not be guarded or restored around it.
+@(private)
+host_release :: proc(ctx: rawptr, doc: ^Doc) -> bool {
+	return close_guarded(real_quiet_calls(), real_native_calls(), doc)
+}
+
+// For a caller with no result left to refuse.
+@(private)
+host_close :: proc(ctx: rawptr, doc: ^Doc) {
+	_ = host_release(ctx, doc)
 }
 
 @(private)
-host_close ::proc(ctx: rawptr, doc: ^Doc) {
-	// Release must always run; closing a document logs nothing, so an
-	// unsilenced close is accepted when the guard cannot be set up.
-	q, _ := quiet_begin()
-	defer quiet_end(q)
-	native_close(doc)
-}
-
-@(private)
-fd_of :: proc "contextless" (stream: Stream) -> c.int {
+fd_of :: proc "contextless" (stream: Stream) -> i32 {
 	return 2 if stream == .Err else 1
 }
 
-// All bytes or false. EPIPE (SIGPIPE is ignored) and every other error fail.
+// All bytes or false, bounded as in stall_darwin.odin.
 @(private)
 host_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
-	fd := fd_of(stream)
-	base := raw_data(data)
-	off := 0
-	for off < len(data) {
-		wrote := c_write(fd, rawptr(&base[off]), uint(len(data)) - uint(off))
-		if wrote > 0 {
-			off += wrote
-			continue
-		}
-		if wrote == 0 {
-			return false
-		}
-		err := c_errno_loc()^
-		if err == EINTR {
-			continue
-		}
-		if err == EAGAIN {
-			pfd := Pollfd{fd = fd, events = POLLOUT}
-			_ = c_poll(&pfd, 1, 100)
-			continue
-		}
-		return false
-	}
-	return true
+	return write_descriptor(fd_of(stream), data)
 }
 
 // For the entrypoint's discovery suffix. All bytes or false.
@@ -351,22 +166,58 @@ real_host :: proc() -> Host {
 		geometry = host_geometry,
 		text     = host_text,
 		outline  = host_outline,
-		close   = host_close,
+		close    = host_close,
+		release  = host_release,
 		write    = host_write,
 	}
+}
+
+// The signal call and the three command routes of `process_main`, replaceable by
+// a test.
+@(private)
+Dispatch :: struct {
+	// lifetime: the caller of process_with owns `user` and outlives the call.
+	user:    rawptr,
+	// 0 on success. `act` is borrowed for the call.
+	install: proc(user: rawptr, sig: c.int, act: ^Sigaction) -> c.int,
+	inspect: proc(user: rawptr, tail: []string) -> int,
+	write:   proc(user: rawptr, tail: []string) -> int,
+	read:    proc(user: rawptr, tail: []string) -> int,
+}
+
+// Without an ignored SIGPIPE a closed stdout would end the process inside a
+// write, so a refused installation ends the call before anything is dispatched
+// or written.
+@(private)
+process_with :: proc(d: Dispatch, tail: []string) -> int {
+	ignore := Sigaction{handler = SIG_IGN}
+	if d.install(d.user, SIGPIPE, &ignore) != 0 {
+		return 1
+	}
+	if len(tail) > 0 && inspect_verb_of(tail[0]) != .None {
+		return d.inspect(d.user, tail)
+	}
+	if len(tail) > 0 && write_verb_of(tail[0]) != .None {
+		return d.write(d.user, tail)
+	}
+	return d.read(d.user, tail)
 }
 
 // `tail` is argv after "pdf". SIGPIPE is ignored so that a closed stdout is a
 // write error and not a signal death. No other signal handler is installed:
 // SIGINT and SIGTERM end the process by default action with nothing on stdout.
 process_main :: proc(tail: []string) -> int {
-	ignore := Sigaction{handler = SIG_IGN}
-	_ = c_sigaction(SIGPIPE, &ignore, nil)
-	if len(tail) > 0 && inspect_verb_of(tail[0]) != .None {
+	install :: proc(user: rawptr, sig: c.int, act: ^Sigaction) -> c.int {
+		return c_sigaction(sig, act, nil)
+	}
+	inspect :: proc(user: rawptr, tail: []string) -> int {
 		return execute_inspect(tail, real_inspect_host(), context.allocator)
 	}
-	if len(tail) > 0 && write_verb_of(tail[0]) != .None {
+	write :: proc(user: rawptr, tail: []string) -> int {
 		return execute_write(tail, real_write_host(), context.allocator)
 	}
-	return execute(tail, real_host(), context.allocator)
+	read :: proc(user: rawptr, tail: []string) -> int {
+		return execute(tail, real_host(), context.allocator)
+	}
+	return process_with({install = install, inspect = inspect, write = write, read = read}, tail)
 }

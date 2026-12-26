@@ -17,6 +17,8 @@ from contextlib import ExitStack
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import native_tests  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
     "definition_edit_gate", Path(__file__).resolve().parents[1] / "definition_edits" / "check.py")
@@ -40,30 +42,57 @@ def boundaries():
                         "odin/catalog", "--forbid", "odin/cmd"])
 
 
+# Every test of the pure package: the binary runs unfiltered.
+PURE_TESTS = tuple("workflowcli." + n for n in (
+    "removed_flags_refuse_for_every_verb_and_spelling",
+    "grammar_reads_every_admitted_option",
+    "grammar_refuses_every_other_shape",
+    "visibility_follows_the_historical_scope_rules",
+    "list_filters_and_mutations_keep_their_guard_order",
+    "output_is_sorted_and_keeps_number_text",
+    "refused_allocations_never_shorten_a_rendering"))
+CATALOG_TESTS = tuple("catalog." + n for n in (
+    "registry_publication_is_fenced_atomic_and_durable",
+    "registry_decision_orders_refusals",
+    "registry_faults_refuse_with_zero_writes",
+    "registry_reads_need_rights_and_refuse_damage",
+    "registry_summaries_carry_verified_digests_and_guard_source"))
+COMMAND_TESTS = tuple("main." + n for n in (
+    "workflow_cli_claims_only_the_direct_verbs",
+    "workflow_cli_grants_only_the_needed_rights",
+    "workflow_cli_input_is_bounded",
+    "workflow_cli_maps_errors_to_distinct_refusals",
+    "definition_cli_dispatch_claims_only_its_words",
+    "definition_cli_paths_collapse_and_refuse_parents",
+    "workflow_export_refuses_before_placement",
+    "entry_visitor_streams_a_large_directory_with_one_release",
+    "sorted_entry_names_survive_on_top_of_the_visitor",
+    "import_discovery_holds_only_its_selection",
+    "import_discovery_refuses_the_first_failure_in_name_order",
+    "import_discovery_takes_eight_sources_and_refuses_nine"))
+
+
 def unit():
-    suites = (("odin/workflowcli", "", 7, []),
-              ("odin/catalog", ",".join("catalog." + n for n in (
-                  "registry_publication_is_fenced_atomic_and_durable",
-                  "registry_decision_orders_refusals",
-                  "registry_faults_refuse_with_zero_writes",
-                  "registry_reads_need_rights_and_refuse_damage",
-                  "registry_summaries_carry_verified_digests_and_guard_source")), 5, []),
-              ("odin/cmd/noko", ",".join("main." + n for n in (
-                  "workflow_cli_claims_only_the_direct_verbs",
-                  "workflow_cli_grants_only_the_needed_rights",
-                  "workflow_cli_input_is_bounded",
-                  "workflow_cli_maps_errors_to_distinct_refusals",
-                  "definition_cli_dispatch_claims_only_its_words",
-                  "definition_cli_paths_collapse_and_refuse_parents",
-                  "workflow_export_refuses_before_placement")), 7, ["-vet-packages:main,workflowcli"]))
+    # package, the tests it must report, whether they are selected by name
+    suites = (("odin/workflowcli", PURE_TESTS, False, []),
+              ("odin/catalog", CATALOG_TESTS, True, []),
+              ("odin/cmd/noko", COMMAND_TESTS, True, ["-vet-packages:main,workflowcli"]))
+    for _, names, _, _ in suites:
+        native_tests.clean_controls(names)
+    # run requires a zero exit, so a failed build stops before anything runs.
+    binaries = native_tests.Binaries(RUN, run)
     for mode in check_modes.select(("none", "speed")):
-        for package, names, count, extra in suites:
+        for package, names, selected, extra in suites:
             label = f"unit-{Path(package).name}-{mode}"
-            cmd = ["odin", "test", package, "-vet", f"-o:{mode}", *extra, *edits.MEMORY, f"-out:{RUN}/{label}"]
-            if names:
-                cmd.append(f"-define:ODIN_TEST_NAMES={names}")
-            out = run(label, cmd)
-            require(f"Finished {count} tests" in out, f"{label} did not run exactly {count} tests")
+            flags = ["-vet", f"-o:{mode}", *extra, *edits.MEMORY]
+            try:
+                if selected:
+                    out = binaries.select(label, package, flags, names)
+                else:
+                    out = binaries.suite(label, package, flags)
+                native_tests.clean(names, 0, out)
+            except native_tests.Rejected as error:
+                require(False, f"{label}: {error}")
 
 
 def model():

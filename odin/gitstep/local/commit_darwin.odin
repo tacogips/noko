@@ -8,6 +8,7 @@ import "core:mem"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:time"
 import gs ".."
 
 // Paths in one git call; commandrun takes 64 arguments.
@@ -25,7 +26,7 @@ Commit_Run :: struct {
 	parent:  gs.Oid, // the tip the commit is made on
 	known:   bool, // reconciliation settled what earlier attempts did
 	updating: bool,
-	made:    string, // the commit that exists, for index_not_updated; arena
+	made:    gs.Oid, // the commit that exists, for index_not_updated; empty for none
 }
 
 // What the reflogs of all branches say about this ticket.
@@ -37,13 +38,6 @@ Scan :: struct {
 	at_tip:          bool,
 	tip_is_parent:   bool,
 	chosen:          gs.Oid,
-}
-
-@(private)
-text_of :: proc(c: ^Commit_Run, o: gs.Oid) -> string {
-	copied := o
-	out, err := strings.clone(gs.oid_text(&copied), c.r.a)
-	return out if err == nil else ""
 }
 
 @(private)
@@ -101,8 +95,8 @@ scan :: proc(c: ^Commit_Run, mode: Mode) -> (found: Scan, p: Problem) {
 	found.ok = true
 	if len(entries) == 0 {return found, {}}
 	found.entry, found.chosen = true, entries[0]
-	for entry in entries {
-		yes, q := is_ancestor(r, text_of(c, entry), c.branch, mode)
+	for &entry in entries {
+		yes, q := is_ancestor(r, gs.oid_text(&entry), c.branch, mode)
 		if q.kind == .Refuse {return {}, {}}
 		if q.kind != .Go {return {}, q}
 		if yes {
@@ -119,7 +113,7 @@ relate :: proc(c: ^Commit_Run, found: ^Scan, tip: gs.Oid, mode: Mode) -> Problem
 	if !found.entry {return {}}
 	found.at_tip = found.chosen == tip
 	if found.contained {return {}}
-	parent_rev, ok := concat(c, text_of(c, found.chosen), "^")
+	parent_rev, ok := concat(c, gs.oid_text(&found.chosen), "^")
 	if !ok {return refuse(.Memory)}
 	parent, p := rev_of(c.r, c.repo, parent_rev, mode, .Git)
 	if p.kind == .Refuse {
@@ -333,7 +327,7 @@ candidate :: proc(c: ^Commit_Run, env: []Env_Pair) -> (commit: gs.Oid, p: Proble
 		{"GIT_COMMITTER_NAME", c.repo.config.name}, {"GIT_COMMITTER_EMAIL", c.repo.config.email},
 		{"GIT_COMMITTER_DATE", date},
 	}
-	end := git_run(r, {"commit-tree", tree, "-p", text_of(c, c.parent)}, transmute([]u8)message, who[:], .Normal)
+	end := git_run(r, {"commit-tree", tree, "-p", gs.oid_text(&c.parent)}, transmute([]u8)message, who[:], .Normal)
 	if q := check(end); q.kind != .Go {return {}, q}
 	line, ok4 := one_line(end.out)
 	oid, good := gs.oid_parse(line)
@@ -349,18 +343,98 @@ render :: proc(c: ^Commit_Run, hash: gs.Oid, already: bool) -> (int, Problem) {
 	return n, {}
 }
 
-// Step 16 for an attempt that did not make the commit in this process: the two
-// tree merge from the commit's parent keeps everything else in the index.
+// Brings the real index in step with `commit` as one transaction under git's own
+// index lock. A private copy of the index as it is now is edited: with `later`
+// by the two tree merge from the commit's parent, otherwise by `info`, after the
+// listed entries proved to be still `listing`. Then HEAD and the branch are
+// locked as git locks them, HEAD must still name c.branch at that commit, and
+// the copy is installed. A foreign lock, a switched branch, a moved tip or a
+// changed entry leaves the index as it is. The commit exists in every case, so
+// c.made holds it before anything can fail.
 @(private)
-sync_later :: proc(c: ^Commit_Run, commit: gs.Oid) -> Problem {
-	text := text_of(c, commit)
-	parent, ok := concat(c, text, "^1")
-	if !ok {return refuse(.Memory)}
-	c.made = text
-	end := git_run(c.r, {"read-tree", "-m", "-i", parent, text}, nil, nil, .Settle)
+sync_index :: proc(c: ^Commit_Run, commit: gs.Oid, later: bool, listing, info: []u8) -> Problem {
+	c.made = commit
+	// lifetime: borrows c.made, which outlives every use of text.
+	text := gs.oid_text(&c.made)
+	index, ok1 := concat(c, c.repo.git_dir, "/index")
+	lock, ok2 := concat(c, c.repo.git_dir, "/index.lock")
+	next, ok3 := concat(c, c.repo.git_dir, "/noko-sync-", c.at.token)
+	next_lock, ok4 := concat(c, next, ".lock")
+	parent, ok5 := concat(c, text, "^1")
+	head_lock, ok6 := concat(c, c.repo.git_dir, "/HEAD.lock")
+	ref_lock, ok7 := concat(c, c.repo.common_dir, "/", c.branch, ".lock")
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 {return refuse(.Index_Not_Updated)}
+	held, taken := index_lock_take(index, lock)
+	if !taken {return refuse(.Index_Not_Updated)}
+	defer index_lock_release(&held)
+	// Settlement: cancel is ignored and the file work has its own limit, so an
+	// attempted update is never abandoned half way.
+	control := Copy_Control{begun = start_tick(), limit = gs.SETTLE_MS * time.Millisecond}
+	control.probe, control.probe_ctx = c.r.probe, c.r.probe_ctx
+	control.write, control.write_ctx = c.r.write, c.r.write_ctx
+	// A lock at the scratch name belongs to another writer and stays.
+	if claim_copy_index(index, next, next_lock, &control) != .Done {return refuse(.Index_Not_Updated)}
+	defer remove_stale_private(next, next_lock, c.r.probe, c.r.probe_ctx)
+	env := [?]Env_Pair{{"GIT_INDEX_FILE", next}}
+	if !later {
+		current, s := listed_entries(c, env[:], .Settle)
+		if s.kind == .Lost {return s}
+		if s.kind != .Go || string(current) != string(listing) {return refuse(.Index_Not_Updated)}
+	}
+	at_cut(c.r, .Index_Compared)
+	end: Git_End
+	if later {
+		end = git_run(c.r, {"read-tree", "-m", "-i", parent, text}, nil, env[:], .Settle)
+	} else {
+		end = git_run(c.r, {"update-index", "-z", "--index-info"}, info, env[:], .Settle)
+	}
 	if end.status == .Lost {return {kind = .Lost}}
 	if end.status != .Ok {return refuse(.Index_Not_Updated)}
+	// Neither lock is waited for, so the order cannot deadlock with git.
+	head_held, head_taken := ref_lock_take(c.repo.git_dir, head_lock)
+	if !head_taken {return refuse(.Index_Not_Updated)}
+	defer index_lock_release(&head_held)
+	ref_held, ref_taken := ref_lock_take(c.repo.common_dir, ref_lock)
+	if !ref_taken {return refuse(.Index_Not_Updated)}
+	defer index_lock_release(&ref_held)
+	branch, tip, h := head(c.r, c.repo, .Settle)
+	if h.kind == .Lost {return h}
+	if h.kind != .Go || branch != c.branch || tip != commit {return refuse(.Index_Not_Updated)}
+	at_cut(c.r, .Refs_Held)
+	if !index_lock_owned(&head_held) || !index_lock_owned(&ref_held) || !index_lock_install(&held, next, &control) {
+		return refuse(.Index_Not_Updated)
+	}
 	return {}
+}
+
+// The texts of the ref transaction, all in the call arena.
+@(private)
+Update_Request :: struct {message, transaction, revision: string}
+
+// Both ids are borrowed from live values and copied by the concatenations, so a
+// failed allocation leaves no request at all, never one with an empty id.
+@(private)
+update_request :: proc(c: ^Commit_Run, commit: ^gs.Oid) -> (u: Update_Request, ok: bool) {
+	message := concat(c, "noko-git-step:", c.at.token) or_return
+	transaction := concat(c, "start\x00option no-deref\x00update ", c.branch, "\x00", gs.oid_text(commit), "\x00",
+		gs.oid_text(&c.parent), "\x00prepare\x00commit\x00") or_return
+	revision := concat(c, c.branch, "^{commit}") or_return
+	return {message, transaction, revision}, true
+}
+
+// A later attempt that found the ticket's commit makes no private index, so it
+// clears the one a kill left, before a sync that may refuse or expire. The names
+// are built without memory and a cleanup that cannot proceed changes nothing, so
+// it never replaces the outcome of the step.
+@(private)
+clear_private_index :: proc(c: ^Commit_Run) {
+	// lifetime: both names borrow buf until remove_stale_private returns.
+	buf: [2100]u8
+	n, named := join_into(buf[:], 0, c.repo.git_dir, "/noko-index-", c.at.token)
+	if !named {return}
+	m, locked := join_into(buf[:], n, ".lock")
+	if !locked {return}
+	remove_stale_private(string(buf[:n]), string(buf[:m]), c.r.probe, c.r.probe_ctx)
 }
 
 // Steps 4 to 17 once reconciliation said that no commit of this ticket exists.
@@ -383,14 +457,19 @@ prepare_and_update :: proc(c: ^Commit_Run) -> (n: int, p: Problem) {
 	shared := git_run(r, {"rev-parse", "--shared-index-path"}, nil, nil, .Normal)
 	if q := check(shared); q.kind != .Go {return 0, q}
 	if len(strings.trim_space(string(shared.out))) != 0 {return 0, refuse(.Index)}
-	remove_file(private_lock)
-	defer {
-		remove_file(private)
-		remove_file(private_lock)
+	control := Copy_Control{begun = r.begun, limit = gs.STEP_MS * time.Millisecond, cancelled = r.h.cancelled, ctx = r.h.ctx}
+	control.probe, control.probe_ctx = r.probe, r.probe_ctx
+	control.write, control.write_ctx = r.write, r.write_ctx
+	#partial switch claim_copy_index(index, private, private_lock, &control) {
+	case .Done:
+	case .Stopped: return 0, {kind = .Stopped}
+	case .Expired: return 0, refuse(.Timeout)
+	case .Contested: return 0, refuse(.Locked)
+	case: return 0, refuse(.Index)
 	}
-	if !copy_index(index, private) {return 0, refuse(.Index)}
+	defer remove_stale_private(private, private_lock, r.probe, r.probe_ctx)
 	env := [?]Env_Pair{{"GIT_INDEX_FILE", private}}
-	parent := text_of(c, c.parent)
+	parent := gs.oid_text(&c.parent) // lifetime: borrows c.parent, which outlives the call
 
 	states, listing, s1 := examine(c, env[:], parent)
 	if s1.kind != .Go {return 0, s1}
@@ -419,20 +498,17 @@ prepare_and_update :: proc(c: ^Commit_Run) -> (n: int, p: Problem) {
 	if branch != c.branch || tip != c.parent {return 0, refuse(.Moved)}
 	if cancel_seen(r) {return 0, {kind = .Stopped}}
 
-	// Step 14.
+	// Step 14. The request is whole before the update counts as attempted.
+	update_texts, built := update_request(c, &commit)
+	if !built {return 0, refuse(.Memory)}
 	c.updating = true
-	text := text_of(c, commit)
-	message, ok5 := concat(c, "noko-git-step:", c.at.token)
-	transaction, ok6 := concat(c, "start\x00option no-deref\x00update ", c.branch, "\x00", text, "\x00", parent,
-		"\x00prepare\x00commit\x00")
-	if !ok5 || !ok6 {return 0, refuse(.Memory)}
-	moved := git_run(r, {"update-ref", "--create-reflog", "-m", message, "--stdin", "-z"},
-		transmute([]u8)transaction, nil, .Settle)
+	moved := git_run(r, {"update-ref", "--create-reflog", "-m", update_texts.message, "--stdin", "-z"},
+		transmute([]u8)update_texts.transaction, nil, .Settle)
 	if moved.status == .Lost {return 0, {kind = .Lost}}
 	at_cut(r, .After_Update)
 
 	// Step 15.
-	now, tip_problem := rev_of(r, c.repo, concat_commit(c, c.branch), .Settle, .Git)
+	now, tip_problem := rev_of(r, c.repo, update_texts.revision, .Settle, .Git)
 	found: Scan
 	scan_problem: Problem
 	if tip_problem.kind == .Go {
@@ -453,17 +529,11 @@ prepare_and_update :: proc(c: ^Commit_Run) -> (n: int, p: Problem) {
 	switch gs.after_update(seen) {
 	case .Sync_Candidate:
 		// The listed entries of the real index are still what step 6 saw.
-		c.made = text
-		current, s := listed_entries(c, nil, .Settle)
-		if s.kind == .Lost {return 0, s}
-		if s.kind != .Go || string(current) != string(listing) {return 0, refuse(.Index_Not_Updated)}
-		synced := git_run(r, {"update-index", "-z", "--index-info"}, info, nil, .Settle)
-		if synced.status == .Lost {return 0, {kind = .Lost}}
-		if synced.status != .Ok {return 0, refuse(.Index_Not_Updated)}
+		if unsynced := sync_index(c, commit, false, listing, info); unsynced.kind != .Go {return 0, unsynced}
 		at_cut(r, .After_Sync)
 		return size, {}
 	case .Sync_Own:
-		if s := sync_later(c, found.chosen); s.kind != .Go {return 0, s}
+		if s := sync_index(c, found.chosen, true, nil, nil); s.kind != .Go {return 0, s}
 		at_cut(r, .After_Sync)
 		return render(c, found.chosen, found.chosen != commit)
 	case .Done_Own:
@@ -473,12 +543,6 @@ prepare_and_update :: proc(c: ^Commit_Run) -> (n: int, p: Problem) {
 	case .Lost:       return 0, {kind = .Lost}
 	}
 	return 0, {kind = .Lost}
-}
-
-@(private)
-concat_commit :: proc(c: ^Commit_Run, revision: string) -> string {
-	out, ok := concat(c, revision, "^{commit}")
-	return out if ok else ""
 }
 
 @(private)
@@ -498,6 +562,12 @@ commit_steps :: proc(c: ^Commit_Run) -> (n: int, p: Problem) {
 	if found.ok {
 		if q := relate(c, &found, tip, .Normal); q.kind != .Go {return 0, q}
 	}
+	return act_on(c, &found)
+}
+
+// What before_commit says to do with what scan and relate showed.
+@(private)
+act_on :: proc(c: ^Commit_Run, found: ^Scan) -> (n: int, p: Problem) {
 	decision := gs.before_commit({
 		scan_ok = found.ok, elsewhere = found.elsewhere, entry = found.entry, contained = found.contained,
 		at_tip = found.at_tip, tip_is_parent = found.tip_is_parent, repeated = c.at.repeated,
@@ -508,16 +578,29 @@ commit_steps :: proc(c: ^Commit_Run) -> (n: int, p: Problem) {
 	case .Prepare:
 		c.known = true
 		return prepare_and_update(c)
-	case .Sync:
+	case .Sync, .Done:
+		// The ticket's commit exists.
 		c.known = true
-		if q := sync_later(c, found.chosen); q.kind != .Go {return 0, q}
-		at_cut(r, .After_Sync)
-		return render(c, found.chosen, true)
-	case .Done:
-		c.known = true
+		clear_private_index(c)
+		if decision == .Sync {
+			if q := sync_index(c, found.chosen, true, nil, nil); q.kind != .Go {return 0, q}
+			at_cut(c.r, .After_Sync)
+		}
 		return render(c, found.chosen, true)
 	}
 	return 0, {kind = .Lost}
+}
+
+// The outcome of the steps, with the evidence of a refusal in out. Allocates
+// nothing, so the hash of an existing commit is reported also without memory.
+@(private)
+conclude :: proc(c: ^Commit_Run, size: int, p: Problem, out: []u8) -> (int, Outcome) {
+	if p.kind == .Go {return size, .Done}
+	// lifetime: borrows c.made until finish has copied it into out.
+	evidence_commit := gs.oid_text(&c.made) if p.kind == .Refuse && p.reason == .Index_Not_Updated else ""
+	// The commit exists, so the failure is definite also before reconciliation
+	// was marked as known.
+	return finish(c.r, c.at, .Commit, p, c.known || evidence_commit != "", c.updating, out, evidence_commit)
 }
 
 // out holds the result for Done and the evidence for Refused.
@@ -525,12 +608,8 @@ commit :: proc(h: ^Host, at: Attempt, in_: gs.Commit_Input, out: []u8) -> (n: in
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, h.a, h.a)
 	defer mem.dynamic_arena_destroy(&arena)
-	r := Run{h = h, a = mem.dynamic_arena_allocator(&arena), begun = start_tick()}
+	r := Run{h = h, a = mem.dynamic_arena_allocator(&arena), begun = start_tick(), write = h.write, write_ctx = h.ctx}
 	c := Commit_Run{r = &r, at = at, in_ = in_, out = out[:min(len(out), gs.MAX_RESULT)]}
 	size, p := commit_steps(&c)
-	if p.kind == .Go {return size, .Done}
-	evidence_commit := c.made if p.kind == .Refuse && p.reason == .Index_Not_Updated else ""
-	// The commit exists, so the failure is definite also before reconciliation
-	// was marked as known.
-	return finish(&r, at, .Commit, p, c.known || evidence_commit != "", c.updating, out, evidence_commit)
+	return conclude(&c, size, p, out)
 }

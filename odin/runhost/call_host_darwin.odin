@@ -12,6 +12,8 @@ import fpl "../flowplan"
 import fr "../flowrun"
 import rs "../runstate"
 import sg "../stepgrant"
+import pxl "../pluginexec/local"
+import px "../pluginexec"
 import wc "../workflowcall"
 
 @(private)
@@ -133,39 +135,53 @@ call_bindings :: proc(slot: ^Call_Slot, input: []u8) -> wc.Reason {
 	return .None
 }
 
-// What one try of this ticket looks like. No journal proves that nothing was
-// launched: drive runs only after st.create returned success.
+// The reservation record of one try.
 @(private)
-call_probe :: proc(tree: ^Call_Tree, slot: ^Call_Slot, name: wc.Call_Name, run_id: u64) -> wc.Try_State {
+call_record_state :: proc(tree: ^Call_Tree, slot: ^Call_Slot, name: wc.Call_Name, run_id: u64) -> wc.Record_State {
 	leaf: [34]u8
 	record_name := wc.entry_name('r', name, &leaf)
 	data: [wc.RECORD_BYTES + 1]u8
 	n, reason := read_private_file(tree.calls_fd, record_name, data[:], 0, tree.device)
 	#partial switch reason {
 	case .None:
-	case .Missing: return .Absent
-	case .Bad_Result: return .Debris // longer than a record
-	case: return .Uncertain
+	case .Missing: return .Missing
+	case .Bad_Result: return .Damaged // longer than a record
+	case: return .Unreadable
 	}
 	record, ok := wc.record_decode(name, data[:n])
-	if !ok {return .Debris}
+	if !ok {return .Damaged}
 	if record.parent != slot.parent_name || record.serial != slot.serial || record.callee != u32(slot.callee) ||
 	   record.run_id != run_id {
-		return .Uncertain
+		return .Foreign
 	}
+	return .Valid
+}
+
+// The child journal under the path that the try's name and run id give. It does
+// not depend on the reservation record.
+@(private)
+call_journal_state :: proc(tree: ^Call_Tree, name: wc.Call_Name, run_id: u64) -> wc.Journal_State {
+	leaf: [34]u8
 	child := wc.entry_name('c', name, &leaf)
 	child_fd, child_reason := open_named_dir(tree.calls_fd, child)
-	if child_reason == .Missing {return .Debris}
-	if child_reason != .None {return .Uncertain}
+	if child_reason == .Missing {return .Absent}
+	if child_reason != .None {return .Unreadable}
 	defer close_fd(child_fd)
 	idname := id_hex(run_id)
 	run_fd, run_reason := open_named_dir(child_fd, string(idname[:]))
-	if run_reason == .Missing {return .Debris}
-	if run_reason != .None {return .Uncertain}
+	if run_reason == .Missing {return .Absent}
+	if run_reason != .None {return .Unreadable}
 	defer close_fd(run_fd)
 	exists, uncertain := entry_exists(run_fd, "journal")
-	if uncertain {return .Uncertain}
-	return .Published if exists else .Debris
+	if uncertain {return .Unreadable}
+	return .Present if exists else .Absent
+}
+
+// What one try of this ticket looks like. No journal proves that nothing was
+// launched: drive runs only after st.create returned success.
+@(private)
+call_probe :: proc(tree: ^Call_Tree, slot: ^Call_Slot, name: wc.Call_Name, run_id: u64) -> wc.Try_State {
+	return wc.try_state(call_record_state(tree, slot, name, run_id), call_journal_state(tree, name, run_id))
 }
 
 @(private)
@@ -247,6 +263,13 @@ child_wait :: proc(ctx: rawptr, ms: u64) {
 	}
 }
 
+// The resolver seam of the parent, for a child session.
+@(private)
+child_resolve_plugin :: proc(ctx: rawptr, env: pxl.Env, want: px.Step_Want, target: ^pxl.Step_Target, a: mem.Allocator) -> px.Step_Refusal {
+	parent := (^Call_Frame)(ctx).parent
+	return parent.resolve_plugin(parent.ctx, env, want, target, a)
+}
+
 // Only the root arms signals, writes output and gates creation.
 @(private)
 child_platform :: proc(frame: ^Call_Frame) -> Platform {
@@ -258,6 +281,7 @@ child_platform :: proc(frame: ^Call_Frame) -> Platform {
 		now_ms = child_now,
 		boot_uuid = child_boot,
 	}
+	if frame.parent.resolve_plugin != nil {platform.resolve_plugin = child_resolve_plugin}
 	when RUNHOST_DRIVER {
 		platform.after_create = driver_call_host
 		if driver_call_barrier_wanted() {platform.barrier = driver_call_barrier}
@@ -265,26 +289,37 @@ child_platform :: proc(frame: ^Call_Frame) -> Platform {
 	return platform
 }
 
+// True when the run ended in a view report and the stored receipt names exactly
+// this head. A failed receipt repair leaves the rebuilt head but neither.
+@(private)
+call_view_acknowledged :: proc(s: ^Session) -> bool {
+	return s.out.kind == .View_Report && control_receipt_exact(s)
+}
+
 // The terminal cause of a child, and its final text after a success, copied
-// while the child still owns its store. Without a frame nothing happens.
+// while the child still owns its store. Without a frame nothing happens. A head
+// whose publication is not acknowledged ends the call as unproven.
 @(private)
 call_capture :: proc(s: ^Session) {
 	frame := s.calls.frame
 	if frame == nil || s.head == nil {return}
 	terminal, text, ok := rs.terminal_result(s.head)
 	if !ok {return}
+	end: wc.Child_End
 	switch terminal.cause {
 	case .None: return
-	case .Succeeded: frame.end = .Succeeded
-	case .Failed: frame.end = .Failed
-	case .Step_Limit: frame.end = .Step_Limit
-	case .Timeout: frame.end = .Timeout
-	case .Cancelled: frame.end = .Cancelled
-	case .Exhausted: frame.end = .Exhausted
-	case .Internal, .Out_Of_Memory: frame.end = .Internal
-	case .Ambiguous, .Stalled: frame.end = .Uncertain
+	case .Succeeded: end = .Succeeded
+	case .Failed: end = .Failed
+	case .Step_Limit: end = .Step_Limit
+	case .Timeout: end = .Timeout
+	case .Cancelled: end = .Cancelled
+	case .Exhausted: end = .Exhausted
+	case .Internal, .Out_Of_Memory: end = .Internal
+	case .Ambiguous, .Stalled: end = .Uncertain
 	}
+	frame.end = wc.consumed_end(end, call_view_acknowledged(s))
 	frame.has_end = true
+	if frame.end == .Uncertain {return}
 	frame.text_n = len(text)
 	if len(text) <= len(frame.text) {copy(frame.text[:], text)}
 }
@@ -341,7 +376,10 @@ call_child :: proc(slot: ^Call_Slot, job: ^fr.Job, name: wc.Call_Name, run_id: u
 		frame.end, frame.has_end, frame.text_n = {}, false, 0
 		_ = execute_with_host(req, child_platform(frame), nil, tree.a, report, nil, false, nil, nil, frame)
 		busy := report.kind == .Error && strings.has_prefix(report_code(report), "busy")
-		if op != .Resume || frame.has_end || !busy || fr.job_cancelled(job) {break}
+		// The admission probes of a reopen saw the stop and wrote nothing. The
+		// next try sees it first, prepares only the removal and records the end.
+		stopped := report.kind == .Error && report_code(report) == "cancelled"
+		if op != .Resume || frame.has_end || !(stopped || busy && !fr.job_cancelled(job)) {break}
 		child_wait(frame, 20)
 	}
 	call_cut("call_child_done")
@@ -367,9 +405,16 @@ call_settle :: proc(slot: ^Call_Slot, job: ^fr.Job, report: ^Report, name: wc.Ca
 	}
 	code := report_code(report) if report.kind == .Error else ""
 	state := call_probe(frame.tree, slot, name, run_id)
-	// Admission refusals: no journal, so nothing ran.
-	if state != .Published {
+	// Admission refusals: no journal, so nothing ran. Conflicting evidence
+	// proves no such thing.
+	if state == .Debris || state == .Absent {
 		switch code {
+		case "cancelled":
+			// The child's admission saw the parent job's stop. Nothing ran.
+			if fr.job_cancelled(job) {
+				fr.job_command_stopped(job)
+				return
+			}
 		case "input_unknown":
 			call_fail(job, .Input_Unknown, name)
 			return
@@ -396,12 +441,13 @@ call_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	names: [wc.MAX_TRIES]wc.Call_Name
 	ids: [wc.MAX_TRIES]u64
 	tries: [wc.MAX_TRIES]wc.Try_State
+	// An absent try does not end the walk: a later one may hold evidence.
 	for t in 0 ..< wc.MAX_TRIES {
 		names[t], ids[t] = wc.call_name(slot.parent_name, slot.serial, u8(t))
 		tries[t] = call_probe(slot.frame.tree, slot, names[t], ids[t])
-		if tries[t] != .Debris {break}
+		if tries[t] == .Published || tries[t] == .Uncertain {break}
 	}
-	action, t := wc.decide(tries)
+	action, t := wc.decide_call(tries)
 	switch action {
 	case .Refuse: fr.job_command_lost(job, true)
 	case .Uncertain: fr.job_command_lost(job, false)

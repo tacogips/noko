@@ -20,7 +20,7 @@ Agent_Request :: struct {
 AGENT_REQUEST_MEMBERS :: 10
 
 @(private)
-put_unsigned :: proc(out: ^[dynamic]u8, value: u64) {
+put_unsigned :: proc(out: ^Writer, value: u64) {
 	buf: [24]u8
 	i := len(buf)
 	x := value
@@ -57,7 +57,7 @@ parse_unsigned :: proc "contextless" (text: string) -> (u64, bool) {
 }
 
 // Members are written in sorted order.
-render_agent_request :: proc(out: ^[dynamic]u8, r: Agent_Request) {
+render_agent_request :: proc(out: ^Writer, r: Agent_Request) {
 	put(out, `{"claude":`)
 	put_quoted(out, r.claude)
 	put(out, `,"deadline_ms":`)

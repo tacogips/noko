@@ -4,11 +4,13 @@
 Usage: cli.py WORK NOKO... Every HOME, project and record is synthetic and lives
 below WORK. Only loopback is used. Each child is owned, bounded and reaped.
 """
+import contextlib
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
-import select
+import re
 import signal
 import socket
 import subprocess
@@ -16,13 +18,141 @@ import sys
 import tempfile
 import time
 
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+sys.path.append(str(Path(__file__).resolve().parents[1] / "local_web"))
+from owned_server import Owned, check_release  # noqa: E402
+from owner import announced_port, decode_reply  # noqa: E402
+from wire import parse, read_all  # noqa: E402
+from workflow_process import PROCESS_LIMIT  # noqa: E402
+import editor_controls  # noqa: E402
+from judgments import admitted, bound, copied, is_revision, is_token, refused, route_label  # noqa: E402
+import scripted  # noqa: E402
+
 CANARY = "CANARY-editor-91ab"
 BASE = "/api/v1/"
+# The largest body the editor serves, and room for the reply's header lines.
+EDITOR_BODY = 2 * 1024 * 1024
+HEADER_BYTES = 64 * 1024
+REPLY_LIMIT = EDITOR_BODY + HEADER_BYTES
 
 
 def check(condition, what):
     if not condition:
         raise AssertionError(what)
+
+
+# The routes that this journey asks for, with the label of each. None keeps the
+# path: its one variable part is a source name that the test chose.
+ROUTES = (
+    (r"workflow-editor/(definition|node-settings|launches)", None),
+    (r"workflows/sources/[a-z0-9_-]+/editable-copy", None),
+    (r"workflow-editor/launches/[^/]+", "workflow-editor/launches/{id}"),
+    (r"workflow-editor/runs/[^/]+", "workflow-editor/runs/{id}"),
+    (r"workflow-editor/runs/[^/]+/steps/[^/]+", "workflow-editor/runs/{id}/steps/{execution}"),
+)
+# The node that the fixture of `workflow` gives each step.
+NODES = {"choose": "pick", "one": "keep", "two": "other", "tail": "note"}
+# What the editor shows of the graph of `workflow`, written out on its own: the
+# ordered step, node and kind triples and the edges. The kind of `other` varies.
+STEPS = (("choose", "pick", "literal"), ("one", "keep", "pass"), ("two", "other", "pass"),
+         ("tail", "note", "literal"))
+EDGES = (("choose", "one", "equals"), ("choose", "two", "otherwise"), ("one", "tail", "always"))
+# The outcomes of an ended step in odin/webeditor/registry.odin.
+OUTCOMES = ("succeeded", "failed", "cancelled")
+
+
+def holds(value, needle):
+    """Whether a decoded string, key or value, contains `needle`."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            if needle in item:
+                return True
+        elif isinstance(item, dict):
+            pending.extend(item)
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return False
+
+
+def decoded(reply):
+    """The one decoding of a reply that carries no instruction text, neither as
+    bytes nor inside an escaped string. The reply is never quoted."""
+    check(CANARY.encode() not in reply, "instruction text leaked")
+    value = decode_reply(reply)
+    check(not holds(value, CANARY), "instruction text leaked")
+    return value
+
+
+def choice_is(value, wanted):
+    """The integer `wanted`: a Boolean or a float that compares equal is not."""
+    return type(value) is int and value == wanted
+
+
+def choices_are(value):
+    """The two integer choices, in order."""
+    return (isinstance(value, list) and len(value) == 2
+            and choice_is(value[0], 0) and choice_is(value[1], 1))
+
+
+def settings_checked(definition):
+    """An editable node of a definition or a settings reply names its choice and
+    both choices as integers, and `editable` as a Boolean."""
+    nodes = definition.get("nodes", [definition]) if isinstance(definition, dict) else []
+    for node in nodes:
+        if "editable" in node:
+            check(type(node["editable"]) is bool, "editable is not a Boolean")
+        if node.get("editable") is True or "choice" in node:
+            check(type(node.get("choice")) is int and node["choice"] in (0, 1), "choice is not an integer choice")
+            check(choices_are(node.get("choices")), "choices are not the integers 0 and 1")
+    return definition
+
+
+def graph_checked(definition, name, other="pass"):
+    """The definition of the fixture workflow `name`: exactly its ordered steps
+    and edges and one metadata entry for each node, of which `pick` alone is
+    editable. `other` is the kind of the node of that name."""
+    check(definition.get("workflowId") == name and definition.get("entryStepId") == "choose", "identity")
+    steps = [{"stepId": step, "nodeId": node, "kind": other if node == "other" else kind}
+             for step, node, kind in STEPS]
+    check(definition.get("steps") == steps, "ordered steps")
+    edges = [{"fromStepId": source, "toStepId": target, "condition": condition}
+             for source, target, condition in EDGES]
+    check(definition.get("edges") == edges, "edges")
+    nodes = definition.get("nodes")
+    check(isinstance(nodes, list) and len(nodes) == 4
+          and [node.get("nodeId") for node in nodes] == ["pick", "keep", "other", "note"], "ordered nodes")
+    pick, *fixed = nodes
+    check(set(pick) == {"nodeId", "kind", "editable", "choice", "choices", "assetRevision"}
+          and pick["kind"] == "literal" and pick["editable"] is True and is_revision(pick["assetRevision"]),
+          "editable node")
+    check(fixed == [{"nodeId": "keep", "kind": "pass", "editable": False},
+                    {"nodeId": "other", "kind": other, "editable": False},
+                    {"nodeId": "note", "kind": "literal", "editable": False}], "fixed nodes")
+    return definition
+
+
+def editor_reply(data, head_only):
+    """(status, header lines, body) of a whole reply: the exact status line, one
+    declared length and no transfer encoding. Only a HEAD reply has no body; its
+    length is that of the body a GET would send."""
+    end = data.find(b"\r\n\r\n", 0, HEADER_BYTES)
+    # A prefix shorter than the bound is only incomplete and `parse` says so.
+    check(end >= 0 or len(data) < HEADER_BYTES, "header too long")
+    status, lines, body = parse(data)
+    fields = [line.partition(":") for line in lines]
+    check(all(separator and name == name.strip() for name, separator, _ in fields), "header line")
+    names = [name.lower() for name, _, _ in fields]
+    check("transfer-encoding" not in names, "transfer encoding")
+    lengths = [value.strip() for name, _, value in fields if name.lower() == "content-length"]
+    check(len(lengths) == 1 and re.fullmatch(r"[0-9]{1,7}", lengths[0]), "one declared length")
+    if head_only:
+        check(body == b"", "HEAD reply carried a body")
+    else:
+        check(int(lengths[0]) == len(body) <= EDITOR_BODY, "complete body")
+    return status, lines, body
 
 
 def workflow(name, first="left", then="right", failing=False):
@@ -73,56 +203,60 @@ class Fixture:
 
 
 class Server:
+    popen = staticmethod(subprocess.Popen)
+    announce = staticmethod(announced_port)
+    connect = staticmethod(socket.create_connection)
+    clock = staticmethod(time.monotonic)
+
     def __init__(self, fixture, *args):
-        self.process = subprocess.Popen([fixture.binary, "serve", "--port", "0", *args], env=fixture.env,
-                                        cwd=fixture.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE)
+        self.process = self.popen([fixture.binary, "serve", "--port", "0", *args], env=fixture.env,
+                                  cwd=fixture.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE)
+        self.owned = Owned(self.process, "editor host")
         try:
-            ready, _, _ = select.select([self.process.stdout], [], [], 30)
-            check(ready, "no readiness line")
-            line = os.read(self.process.stdout.fileno(), 256)
-            check(line.startswith(b"http://127.0.0.1:"), "readiness line")
-            self.port = int(line.decode().strip().rsplit(":", 1)[1])
-            self.token = json.loads(self.raw("GET", BASE + "bootstrap", [])[2])["csrfToken"]
-        except BaseException:
-            self.kill()
+            self.port = self.announce(self.process.stdout.fileno(), seconds=PROCESS_LIMIT)
+            status, _, body = self.raw("GET", BASE + "bootstrap", [])
+            check(status == 200, "bootstrap status")
+            self.token = decode_reply(body)["csrfToken"]
+        except BaseException as error:
+            self.owned.release(error)
             raise
 
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
-        self.kill()
-
-    def kill(self):
-        if self.process.poll() is None:
-            self.process.kill()
-        self.process.wait(timeout=10)
-        for stream in (self.process.stdout, self.process.stderr):
-            if not stream.closed:
-                stream.close()
+    def __exit__(self, _kind, error, _trace):
+        self.owned.release(error)
 
     def stop(self):
         self.process.send_signal(signal.SIGINT)
-        out, err = self.process.communicate(timeout=10)
+        out, err = self.process.communicate(timeout=PROCESS_LIMIT)
         check(self.process.returncode == 0 and out == b"" and err == b"", "clean host exit")
 
+    def open(self):
+        return self.connect(("127.0.0.1", self.port), timeout=30)
+
+    def reply(self, sock, head_only=False):
+        return editor_reply(read_all(sock, REPLY_LIMIT, clock=self.clock), head_only)
+
     def exchange(self, data, finish=False, head_only=False):
-        with socket.create_connection(("127.0.0.1", self.port), timeout=30) as sock:
+        with self.open() as sock:
             sock.sendall(data)
             if finish:
                 sock.shutdown(socket.SHUT_WR)
-            reply = b""
-            while chunk := sock.recv(65536):
-                reply += chunk
-        head, separator, body = reply.partition(b"\r\n\r\n")
-        check(separator, "incomplete response")
-        lines = head.decode("ascii").split("\r\n")
-        if head_only:
-            check(body == b"", "HEAD reply carried a body")
-        else:
-            check(f"Content-Length: {len(body)}" in lines, "complete body")
-        return int(lines[0].split(" ")[1]), lines[1:], body
+            return self.reply(sock, head_only)
+
+    def split_definition(self, head, data, definition):
+        """The request body in pieces; the reply is the whole `definition`."""
+        with self.open() as sock:
+            sock.sendall(head)
+            for at in range(0, len(data), 5):
+                sock.sendall(data[at:at + 5])
+                time.sleep(0.01)
+            status, _, body = self.reply(sock)
+        check(status == 200, f"split body: status {status}, wanted 200")
+        value = settings_checked(decoded(body))
+        check(definition["workflowId"] == "demo" and value == definition, "split body: another reply")
 
     def raw(self, method, path, headers, body=None, host=None):
         lines = [f"{method} {path} HTTP/1.1", f"Host: {host or f'127.0.0.1:{self.port}'}", *headers]
@@ -135,54 +269,122 @@ class Server:
                 "Content-Type: application/json", "X-Noko-Profile: team"]
 
     def post(self, path, body, status=200, headers=None):
+        label = route_label(ROUTES, path)
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         got, _, reply = self.raw("POST", BASE + path, self.headers() if headers is None else headers, data)
-        check(got == status, f"POST {path}: {got} {reply} wanted {status}")
-        check(CANARY.encode() not in reply, "instruction text leaked")
-        return json.loads(reply)
+        check(got == status, f"POST {label}: status {got}, wanted {status}")
+        return decoded(reply)
 
     def get(self, path, status=200):
+        label = route_label(ROUTES, path)
         got, _, reply = self.raw("GET", BASE + path, ["X-Noko-Profile: team"])
-        check(got == status, f"GET {path}: {got} {reply} wanted {status}")
-        check(CANARY.encode() not in reply, "instruction text leaked")
-        return json.loads(reply)
+        check(got == status, f"GET {label}: status {got}, wanted {status}")
+        return decoded(reply)
 
     def definition(self, source, view, status=200):
-        return self.post("workflow-editor/definition", {"sourceId": source, "view": view}, status)
+        value = self.post("workflow-editor/definition", {"sourceId": source, "view": view}, status)
+        return settings_checked(value) if status == 200 else value
 
     def create(self, source, status=200):
         revision = self.definition(source, "source")["revision"]
-        return self.post(f"workflows/sources/{source}/editable-copy", {"expectedRevision": revision}, status)
+        value = self.post(f"workflows/sources/{source}/editable-copy", {"expectedRevision": revision}, status)
+        if status == 200:
+            copied(value, source, revision)
+        return value
+
+    def copy_node(self, source):
+        """(revision, asset revision, choice) of `pick` in the copy of `source`."""
+        definition = self.definition(source, "copy")
+        nodes = [n for n in definition["nodes"] if n.get("nodeId") == "pick"]
+        check(definition.get("workflowId") == source and len(nodes) == 1 and is_revision(definition.get("revision"))
+              and is_revision(nodes[0].get("assetRevision")) and type(nodes[0].get("choice")) is int, "copy read")
+        return definition["revision"], nodes[0]["assetRevision"], nodes[0]["choice"]
 
     def settings(self, source, status=200, **change):
-        definition = self.definition(source, "copy")
-        node = next(n for n in definition["nodes"] if n["nodeId"] == "pick")
-        body = {"sourceId": source, "nodeId": "pick", "expectedRevision": definition["revision"],
-                "expectedAssetRevision": node["assetRevision"], **change}
-        return self.post("workflow-editor/node-settings", body, status)
+        """Reads or changes the setting of `pick`. A successful reply names the
+        expected choice and both revisions. A read repeats the copy; a change
+        replaces both revisions, which the next read of the copy returns."""
+        revision, asset, choice = self.copy_node(source)
+        body = {"sourceId": source, "nodeId": "pick", "expectedRevision": revision,
+                "expectedAssetRevision": asset, **change}
+        value = self.post("workflow-editor/node-settings", body, status)
+        if status != 200:
+            return value
+        check(isinstance(value, dict) and value.get("sourceId") == source and value.get("nodeId") == "pick",
+              "settings binding")
+        settings_checked(value)
+        wanted = 0 if change.get("restore") else change.get("choice", choice)
+        check(choice_is(value.get("choice"), wanted), "settings choice")
+        check(is_revision(value.get("revision")) and is_revision(value.get("assetRevision")), "settings revisions")
+        if not change:
+            check((value["revision"], value["assetRevision"]) == (revision, asset), "settings read")
+            return value
+        check(value["revision"] != revision and value["assetRevision"] != asset, "settings advance")
+        check(self.copy_node(source) == (value["revision"], value["assetRevision"], wanted), "settings read back")
+        return value
 
     def launch(self, source, status=202):
         revision = self.definition(source, "copy")["revision"]
-        return self.post("workflow-editor/launches", {"sourceId": source, "expectedRevision": revision}, status)
+        value = self.post("workflow-editor/launches", {"sourceId": source, "expectedRevision": revision}, status)
+        return admitted(value, source, revision) if status == 202 else value
 
     def finish(self, launch):
         for _ in range(600):
             state = self.get(f"workflow-editor/launches/{launch['launchId']}")
-            for key in ("sessionId", "revision"):
-                check(state[key] == launch[key], "stable launch binding")
+            bound(state, launch, "stable launch binding")
             if state["state"] not in ("accepted", "running"):
                 return state["state"]
             time.sleep(0.05)
         raise AssertionError("launch never finished")
 
-    def evidence(self, launch):
+    def evidence(self, launch, ended):
+        """The step outcomes and the run of `launch`, whose poll reported `ended`."""
         run = self.get(f"workflow-editor/runs/{launch['sessionId']}")
-        check(run["launchId"] == launch["launchId"] and run["revision"] == launch["revision"], "run binding")
+        bound(run, launch, "run binding")
+        check(run.get("state") == ended, "final run state")
+        seen = set()
         for ordinal, entry in enumerate(run["executions"], 1):
-            step = self.get(f"workflow-editor/runs/{launch['sessionId']}/steps/{entry['executionId']}")
-            check(step["ordinal"] == ordinal and step["sessionId"] == launch["sessionId"], "execution join")
-            check(step["stepId"] == entry["stepId"] and step["outcome"] == entry["outcome"], "execution facts")
+            ident = entry.get("executionId")
+            check(is_token(ident) and ident not in seen, "execution id")
+            seen.add(ident)
+            step = self.get(f"workflow-editor/runs/{launch['sessionId']}/steps/{ident}")
+            check(step.get("executionId") == ident and step.get("sessionId") == launch["sessionId"]
+                  and type(step.get("ordinal")) is int and step["ordinal"] == ordinal, "execution join")
+            check(entry.get("stepId") in NODES and step.get("nodeId") == NODES[entry["stepId"]], "execution node")
+            outcome = entry.get("outcome")
+            check(step.get("stepId") == entry["stepId"] and outcome in OUTCOMES and step.get("outcome") == outcome,
+                  "execution facts")
         return [(e["stepId"], e["outcome"]) for e in run["executions"]], run
+
+
+def reopened(server, edited):
+    """The copy that another host reads is the last edit."""
+    value = server.settings(edited["sourceId"])
+    check(value["revision"] == edited["revision"] and value["assetRevision"] == edited["assetRevision"]
+          and choice_is(value["choice"], edited["choice"]), "reopened copy")
+
+
+def distinct_tokens(launches):
+    """No launch or session token of jobs admitted together is used twice, in
+    either role."""
+    tokens = [launch[key] for launch in launches for key in ("launchId", "sessionId")]
+    check(len(set(tokens)) == len(tokens), "distinct tokens")
+
+
+def edited_runs(server, one, two):
+    """Two edited jobs admitted together: both succeed, both take the equals arm
+    and no execution id is another job's or any admission token. Returns the run
+    of each."""
+    distinct_tokens((one, two))
+    check(server.finish(two) == "succeeded" and server.finish(one) == "succeeded", "edited runs")
+    found = [server.evidence(launch, "succeeded") for launch in (one, two)]
+    for path, _ in found:
+        check(path == [("choose", "succeeded"), ("one", "succeeded"), ("tail", "succeeded")], "equals path")
+    # `evidence` refused a repeat within one run.
+    ids = [entry["executionId"] for _, run in found for entry in run["executions"]]
+    tokens = [launch[key] for launch in (one, two) for key in ("launchId", "sessionId")]
+    check(len(set(ids)) == len(ids) and not set(ids) & set(tokens), "execution tokens")
+    return found[0][1], found[1][1]
 
 
 def journey(work, binary):
@@ -193,65 +395,64 @@ def journey(work, binary):
     mount = ["--profile", "team", "--editor-root", str(f.projects), "--editor-write"]
     record = f.team / "copies" / "demo.rec"
     with Server(f, *mount) as server:
-        source = server.definition("demo", "source")
-        check(source["workflowId"] == "demo" and source["entryStepId"] == "choose", "identity")
-        check([s["stepId"] for s in source["steps"]] == ["choose", "one", "two", "tail"], "ordered steps")
-        check([e["condition"] for e in source["edges"]] == ["equals", "otherwise", "always"], "edges")
+        source = graph_checked(server.definition("demo", "source"), "demo")
         server.definition("demo", "copy", 404)
         made = server.create("demo")
         check(made["baseRevision"] == source["revision"] and made["revision"] != source["revision"], "copy revisions")
         first_record = record.read_bytes()
         server.create("demo", 409)
         check(record.read_bytes() == first_record, "conflicting copy left bytes")
+        graph_checked(server.definition("demo", "copy"), "demo")
         read = server.settings("demo")
-        check(read["choice"] == 0 and read["choices"] == [0, 1] and read["revision"] == made["revision"], "read")
+        check(choice_is(read["choice"], 0) and choices_are(read["choices"])
+              and read["revision"] == made["revision"], "read")
 
         # Original choice takes the otherwise arm, so the tail is skipped.
         launch = server.launch("demo")
         check(launch["state"] == "accepted", "accepted")
         check(server.finish(launch) == "succeeded", "original run")
-        path, before = server.evidence(launch)
-        check(path == [("choose", "succeeded"), ("two", "succeeded")], f"otherwise path {path}")
+        path, before = server.evidence(launch, "succeeded")
+        check(path == [("choose", "succeeded"), ("two", "succeeded")], "otherwise path")
 
         stale = {"sourceId": "demo", "nodeId": "pick", "expectedRevision": read["revision"],
                  "expectedAssetRevision": read["assetRevision"], "choice": 1}
         edited = server.settings("demo", choice=1)
-        check(edited["choice"] == 1 and edited["revision"] != read["revision"], "edit")
+        check(choice_is(edited["choice"], 1) and edited["revision"] != read["revision"], "edit")
         server.post("workflow-editor/node-settings", stale, 409)
         server.post("workflow-editor/launches", {"sourceId": "demo", "expectedRevision": read["revision"]}, 409)
         server.settings("demo", 400, choice=1)
-        check(server.evidence(launch)[1] == before, "old evidence changed with an edit")
+        check(server.evidence(launch, "succeeded")[1] == before, "old evidence changed with an edit")
         server.stop()
 
     old_launch = launch
     with Server(f, *mount) as server:
         server.get(f"workflow-editor/launches/{old_launch['launchId']}", 404)
         server.get(f"workflow-editor/runs/{old_launch['sessionId']}", 404)
-        check(server.settings("demo")["revision"] == edited["revision"], "reopened copy")
+        reopened(server, edited)
         one, two = server.launch("demo"), server.launch("demo")
-        check(one["sessionId"] != two["sessionId"], "distinct jobs")
-        check(server.finish(two) == "succeeded" and server.finish(one) == "succeeded", "edited runs")
-        path, run = server.evidence(one)
-        check(path == [("choose", "succeeded"), ("one", "succeeded"), ("tail", "succeeded")], f"equals path {path}")
-        check(server.evidence(one)[1] == run, "repeated evidence")
-        foreign = server.evidence(two)[1]["executions"][0]["executionId"]
+        run, other = edited_runs(server, one, two)
+        check(server.evidence(one, "succeeded")[1] == run, "repeated evidence")
+        foreign = other["executions"][0]["executionId"]
         server.get(f"workflow-editor/runs/{one['sessionId']}/steps/{foreign}", 404)
         server.get(f"workflow-editor/runs/{one['sessionId']}/steps/missing", 404)
         server.get("workflow-editor/runs/missing", 404)
         server.get("workflow-editor/launches/missing", 404)
 
         restored = server.settings("demo", restore=True)
-        check(restored["choice"] == 0 and restored["assetRevision"] == read["assetRevision"], "restore")
+        check(choice_is(restored["choice"], 0) and restored["assetRevision"] == read["assetRevision"], "restore")
         check(restored["revision"] not in (made["revision"], edited["revision"]), "restore advances")
         check(record.read_bytes().count(originals[0]) == 2, "restore is byte exact")
         launch = server.launch("demo")
         check(server.finish(launch) == "succeeded", "restored run")
-        check(server.evidence(launch)[0] == [("choose", "succeeded"), ("two", "succeeded")], "other branch")
+        check(server.evidence(launch, "succeeded")[0] == [("choose", "succeeded"), ("two", "succeeded")],
+              "other branch")
 
         server.create("broken")
+        graph_checked(server.definition("broken", "copy"), "broken", "fail")
         launch = server.launch("broken")
         check(server.finish(launch) == "failed", "real failure")
-        check(server.evidence(launch)[0] == [("choose", "succeeded"), ("two", "failed")], "failure evidence")
+        check(server.evidence(launch, "failed")[0] == [("choose", "succeeded"), ("two", "failed")],
+              "failure evidence")
         server.stop()
     check((demo.read_bytes(), broken.read_bytes()) == originals, "sources changed")
     check(sorted(p.name for p in (f.team / "copies").iterdir()) == ["broken.rec", "demo.rec"], "residue")
@@ -267,12 +468,69 @@ def read_only_and_default(work, binary):
         server.stop()
     with Server(f, "--profile", "team", "--editor-root", str(f.projects)) as server:
         revision = server.definition("demo", "source")["revision"]
-        server.post("workflows/sources/demo/editable-copy", {"expectedRevision": revision}, 403)
-        server.post("workflow-editor/launches", {"sourceId": "demo", "expectedRevision": revision}, 403)
-        server.post("workflow-editor/node-settings", {"sourceId": "demo", "nodeId": "pick",
-                    "expectedRevision": revision, "expectedAssetRevision": revision, "choice": 1}, 403)
+        denied_writes(server, revision)
         server.stop()
     check(f.snapshot() == before, "read-only host wrote")
+
+
+def denied_writes(server, revision):
+    """Copy, launch and settings are each refused for the grant alone."""
+    refused(server.post("workflows/sources/demo/editable-copy", {"expectedRevision": revision}, 403),
+            "write_denied")
+    refused(server.post("workflow-editor/launches", {"sourceId": "demo", "expectedRevision": revision}, 403),
+            "write_denied")
+    refused(server.post("workflow-editor/node-settings", {"sourceId": "demo", "nodeId": "pick",
+                        "expectedRevision": revision, "expectedAssetRevision": revision, "choice": 1}, 403),
+            "write_denied")
+
+
+def header_refusals(server, path, body, definition):
+    """A mutation whose headers are missing, repeated or wrong gets the refusal
+    of exactly that header. A legacy profile header is still accepted and reads
+    the saved `definition`."""
+    headers = server.headers()
+    for index, status, code in ((0, 403, "invalid_origin"), (1, 403, "invalid_csrf"),
+                                (2, 415, "json_content_type_required"), (3, 409, "conflict")):
+        refused(server.post(path, body, status, headers[:index] + headers[index + 1:]), code)
+    refused(server.post(path, body, 409, headers[:3] + ["X-Noko-Profile: other"]), "conflict")
+    refused(server.post(path, body, 403, headers[:3] + ["X-Noko-Profile: team", "X-Noko-Profile: team"]),
+            "invalid_profile")
+    refused(server.post(path, body, 403, [headers[0], "X-Noko-CSRF: " + "0" * 64, *headers[2:]]), "invalid_csrf")
+    legacy = settings_checked(server.post(path, body, 200, headers[:3] + ["X-Riela-Profile: team"]))
+    check(definition["workflowId"] == "demo" and legacy == definition, "header profile: another reply")
+    data = json.dumps(body).encode()
+    status, _, reply = server.raw("POST", BASE + path, headers, data, host="example.test")
+    check(status == 403, "bad host")
+    refused(decoded(reply), "invalid_host")
+
+
+def framed(answer, status, code):
+    """A reply with `status` and exactly the refusal `code`."""
+    got, _, body = answer
+    check(got == status, f"framing: status {got}, wanted {status}")
+    refused(decoded(body), code)
+
+
+def framing_refusals(server, path, data, definition):
+    """A body that breaks its framing or a cap gets exactly that refusal. A
+    chunked or split body of `data` reads the saved `definition`."""
+    framed(server.raw("GET", BASE + "workflow-editor/runs/x", ["X-Noko-Profile: team"], b"x"),
+           400, "invalid_request_body")
+    head = "\r\n".join([f"POST {BASE}{path} HTTP/1.1", f"Host: 127.0.0.1:{server.port}", *server.headers()])
+    chunked = (head + "\r\nTransfer-Encoding: chunked\r\n\r\n").encode()
+    pieces = b"".join(b"%x\r\n%s\r\n" % (len(data[i:i + 7]), data[i:i + 7]) for i in range(0, len(data), 7))
+    status, _, reply = server.exchange(chunked + pieces + b"0\r\n\r\n")
+    check(status == 200, "chunked body")
+    check(settings_checked(decoded(reply)) == definition, "chunked body: another reply")
+    framed(server.exchange(chunked + pieces + b"0\r\n\r\nx"), 400, "invalid_request_body")
+    framed(server.exchange(chunked + b"zz\r\n"), 400, "invalid_request_body")
+    framed(server.exchange(chunked + b"200001\r\n"), 413, "body_too_large")
+    fixed = (head + f"\r\nContent-Length: {len(data)}\r\n\r\n").encode()
+    framed(server.exchange(fixed + data + b"x"), 400, "invalid_request_body")
+    framed(server.exchange(fixed + data[:5], finish=True), 400, "invalid_request_body")
+    over = (head + f"\r\nContent-Length: {EDITOR_BODY + 1}\r\n\r\n").encode()
+    framed(server.exchange(over), 413, "body_too_large")
+    server.split_definition(fixed, data, definition)
 
 
 def refusals(work, binary):
@@ -294,7 +552,8 @@ def refusals(work, binary):
     mount = ["--profile", "team", "--editor-root", str(f.projects), "--editor-write"]
     with Server(f, *mount) as server:
         before = f.snapshot()
-        revision = server.definition("demo", "source")["revision"]
+        definition = graph_checked(server.definition("demo", "source"), "demo")
+        revision = definition["revision"]
         body = {"sourceId": "demo", "view": "source"}
         path = "workflow-editor/definition"
         server.definition("agent", "source", 400)
@@ -309,41 +568,13 @@ def refusals(work, binary):
                     b'{"sourceId":null,"view":"source"}', b'{"sourceId":"../x","view":"source"}',
                     json.dumps(body).encode() + b"{}", b'{"sourceId":"demo","view":"other"}'):
             server.post(path, bad, 400)
-        headers = server.headers()
-        for index, status, code in ((0, 403, "invalid_origin"), (1, 403, "invalid_csrf"),
-                                    (2, 415, "json_content_type_required"), (3, 409, "conflict")):
-            reply = server.post(path, body, status, headers[:index] + headers[index + 1:])
-            check(reply["error"] == code, code)
-        server.post(path, body, 409, headers[:3] + ["X-Noko-Profile: other"])
-        server.post(path, body, 403, headers[:3] + ["X-Noko-Profile: team", "X-Noko-Profile: team"])
-        server.post(path, body, 403, [headers[0], "X-Noko-CSRF: " + "0" * 64, *headers[2:]])
-        server.post(path, body, 200, headers[:3] + ["X-Riela-Profile: team"])
-        data = json.dumps(body).encode()
-        check(server.raw("POST", BASE + path, headers, data, host="example.test")[0] == 403, "bad host")
+        header_refusals(server, path, body, definition)
+        headers, data = server.headers(), json.dumps(body).encode()
         for near in (path + "?x=1", path + "/x", "workflow-editor/%64efinition"):
             check(server.raw("POST", BASE + near, headers, data)[0] == 404, near)
-        check(server.raw("GET", BASE + "workflow-editor/runs/x", ["X-Noko-Profile: team"], b"x")[0] == 400, "GET body")
         server.get("workflow-editor/runs/x", 404)
         check(server.raw("GET", BASE + "workflow-editor/runs/x", [])[0] == 409, "profile on GET")
-
-        head = "\r\n".join([f"POST {BASE}{path} HTTP/1.1", f"Host: 127.0.0.1:{server.port}", *headers])
-        chunked = (head + "\r\nTransfer-Encoding: chunked\r\n\r\n").encode()
-        pieces = b"".join(b"%x\r\n%s\r\n" % (len(data[i:i + 7]), data[i:i + 7]) for i in range(0, len(data), 7))
-        check(server.exchange(chunked + pieces + b"0\r\n\r\n")[0] == 200, "chunked body")
-        check(server.exchange(chunked + pieces + b"0\r\n\r\nx")[0] == 400, "chunked surplus")
-        check(server.exchange(chunked + b"zz\r\n")[0] == 400, "malformed chunk")
-        check(server.exchange(chunked + b"200001\r\n")[0] == 413, "chunk over cap")
-        fixed = (head + f"\r\nContent-Length: {len(data)}\r\n\r\n").encode()
-        check(server.exchange(fixed + data + b"x")[0] == 400, "surplus")
-        check(server.exchange(fixed + data[:5], finish=True)[0] == 400, "truncated")
-        over = (head + f"\r\nContent-Length: {2 * 1024 * 1024 + 1}\r\n\r\n").encode()
-        check(server.exchange(over)[0] == 413, "length over cap")
-        with socket.create_connection(("127.0.0.1", server.port), timeout=30) as sock:
-            sock.sendall(fixed)
-            for at in range(0, len(data), 5):
-                sock.sendall(data[at:at + 5])
-                time.sleep(0.01)
-            check(sock.recv(64).startswith(b"HTTP/1.1 200 "), "split body")
+        framing_refusals(server, path, data, definition)
         # A write route requires its mutation checks even without any browser header.
         copy_path = "workflows/sources/demo/editable-copy"
         for bare in ([], ["Content-Type: application/json"]):
@@ -398,12 +629,26 @@ def refusals(work, binary):
         server.definition("demo", "source")
         server.stop()
 
-    for bad in (["--profile", "team", "--editor-root", str(f.projects / "absent")],
-                ["--profile", "absent", "--editor-root", str(f.projects)]):
-        result = subprocess.run([f.binary, "serve", "--port", "0", *bad], env=f.env, cwd=f.root,
-                                stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
-        check(result.returncode == 1 and not result.stdout, f"startup {bad}")
-        check(str(f.root).encode() not in result.stderr, "path leaked")
+    for label, bad in (("an absent root", ["--profile", "team", "--editor-root", str(f.projects / "absent")]),
+                       ("an absent profile", ["--profile", "absent", "--editor-root", str(f.projects)])):
+        startup_refused(f, label, refused_start(f, bad))
+
+
+# The whole standard error of a mount that cannot be opened.
+STARTUP_REFUSAL = b"noko serve: error: private server state is unavailable\n"
+
+
+def startup_refused(f, label, result):
+    """Exit 1, nothing on stdout and exactly the one refusal line."""
+    check(result.returncode == 1 and result.stdout == b"", f"startup with {label}: exit or output")
+    check(str(f.root).encode() not in result.stderr, "path leaked")
+    check(result.stderr == STARTUP_REFUSAL, f"startup with {label}: another refusal")
+
+
+def refused_start(f, args, run=subprocess.run):
+    """One `serve` that must end by itself."""
+    return run([f.binary, "serve", "--port", "0", *args], env=f.env, cwd=f.root, stdin=subprocess.DEVNULL,
+               capture_output=True, timeout=PROCESS_LIMIT)
 
 
 def capacity(work, binary):
@@ -411,17 +656,29 @@ def capacity(work, binary):
     f.source("demo", workflow("demo"))
     with Server(f, "--profile", "team", "--editor-root", str(f.projects), "--editor-write") as server:
         server.create("demo")
-        launches = [server.launch("demo") for _ in range(64)]
-        check(len({entry["sessionId"] for entry in launches}) == 64, "distinct sessions")
-        before = f.snapshot()
-        check(server.launch("demo", 503)["error"] == "unavailable", "capacity")
-        for entry in (launches[0], launches[-1]):
-            check(server.finish(entry) == "succeeded", "job kept at capacity")
-        check(f.snapshot() == before, "refused launch left residue")
+        at_capacity(server, f.snapshot)
         server.stop()
 
 
+def at_capacity(server, snapshot):
+    """64 jobs are admitted with distinct tokens, the next one is refused and
+    leaves the files as they are, and the first and last job are kept."""
+    launches = [server.launch("demo") for _ in range(64)]
+    distinct_tokens(launches)
+    before = snapshot()
+    check(server.launch("demo", 503)["error"] == "unavailable", "capacity")
+    for entry in (launches[0], launches[-1]):
+        check(server.finish(entry) == "succeeded", "job kept at capacity")
+    check(snapshot() == before, "refused launch left residue")
+
+
 def main():
+    # The one line the release controls print is judged and not repeated.
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        check_release(check)
+    check(said.getvalue() == scripted.RELEASE_DIAGNOSTIC, "release control diagnostic")
+    editor_controls.check_editor(sys.modules[__name__])
     work = Path(sys.argv[1])
     for index, binary in enumerate(sys.argv[2:]):
         for scenario in (journey, read_only_and_default, refusals, capacity):

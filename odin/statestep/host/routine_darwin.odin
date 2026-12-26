@@ -259,6 +259,32 @@ run_list :: proc(w: ^Work, root: string) -> End {
 	return done(strings.to_string(b))
 }
 
+// Where the catalog snapshot of a nested read comes from.
+@(private)
+Link_Source :: enum u8 {
+	None, // no catalog read
+	Supplied, // the step's catalogToken and routine texts
+	Saved, // the link and texts stored in the routine, as just read
+}
+
+// The one read outside the state directory that the Records grant carries: a
+// routine command that leaves a routine active asks the catalog, through
+// Request.link, to admit a definition. Every read is a row here, and no other
+// operation, action or target status reads anything (noko-state-steps.md 5.7).
+@(private)
+NESTED_READS := [?]struct {op: statestep.Op, action: routine.Action, status: routine.Status, source: Link_Source} {
+	{.Routine_Create, .Create, .Active, .Supplied},
+	{.Routine_Update_Status, .Set_Status, .Active, .Saved},
+}
+
+@(private)
+nested_read :: proc(op: statestep.Op, action: routine.Action, status: routine.Status) -> Link_Source {
+	for row in NESTED_READS {
+		if row.op == op && row.action == action && row.status == status {return row.source}
+	}
+	return .None
+}
+
 // One apply, made while the catalog is held when the command needs a link.
 @(private)
 Apply :: struct {
@@ -342,8 +368,9 @@ run_write :: proc(w: ^Work, root, id: string, command: routine.Command) -> End {
 	for {
 		if stopped(w) {return STOPPED}
 		call.command = command
-		// Set below for the two commands the catalog must admit.
-		linked := command.action == .Create
+		// Decided again on every attempt: a saved link is read with its row.
+		source := nested_read(w.r.op, command.action, command.status)
+		linked := source == .Supplied
 		authority := command.authority
 		workflow := command.workflow
 		sequence := command.sequence
@@ -354,7 +381,7 @@ run_write :: proc(w: ^Work, root, id: string, command: routine.Command) -> End {
 			#partial switch err {
 			case .None:
 				call.command.expected = prior.record.revision
-				if command.action == .Set_Status && command.status == .Active {
+				if source == .Saved {
 					linked = true
 					authority, sequence = prior.record.link.authority, prior.record.link.sequence
 					workflow = prior.record.workflow

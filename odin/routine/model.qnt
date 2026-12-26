@@ -225,6 +225,8 @@ module routine_model {
     s.deleted implies s.present,
     s.hasNote implies s.status == "completed",
     s.status != "completed" implies s.completedMs == 0,
+    s.status == "completed" implies and { s.anchorMs <= s.completedMs, s.completedMs <= s.updatedMs },
+    s.status == "completed" and not(s.deleted) implies s.completedMs == s.updatedMs,
     s.receiptCount == receipts.keys().size(),
   }
 

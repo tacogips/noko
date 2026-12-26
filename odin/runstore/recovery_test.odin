@@ -2,7 +2,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:testing"
 
 @(test)
@@ -53,9 +53,9 @@ recovery_early_failure_clears_only_distinct_scratch :: proc(t: ^testing.T) {
 @(test)
 recovery_proposal_fences_reserved_and_dispatched_work :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 2, deadline_ms = 100}
  a, b := new(rs.Workspace), new(rs.Workspace)
  defer free(a); defer free(b)
@@ -87,9 +87,9 @@ recovery_proposal_fences_reserved_and_dispatched_work :: proc(t: ^testing.T) {
 @(test)
 recovery_rejects_terminal_head_and_wipes_scratch :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 9, definition = {0 = 1}, policy = {0 = 2}}, limit = 2, deadline_ms = 100}
  a, b := new(rs.Workspace), new(rs.Workspace)
  defer free(a); defer free(b)

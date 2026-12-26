@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-"""mutations.py WORK: each control edits one line of a staged copy of the
-sources and must make its named check fail for the stated reason. The unedited
-copy must pass that check first. The checkout is never edited."""
+"""mutations.py WORK [LOGS]: each control edits one line of a staged copy of the sources
+and must make its named check fail for the stated reason. The unedited copy must pass
+that check first. The checkout is never edited. The runner, its verdicts and the logs
+are those of tests/command_steps/mutations.py."""
 import importlib.util
 from pathlib import Path
 import shutil
 import sys
-from concurrent.futures import ThreadPoolExecutor
 
 ROOT = Path(__file__).resolve().parents[2]
-
 # The helpers of the command controls.
 _spec = importlib.util.spec_from_file_location("command_mutations", ROOT / "tests" / "command_steps" / "mutations.py")
 cm = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cm)
-import check_modes  # noqa: E402  (its folder is on the path since the import above)
-sh, unit = cm.sh, cm.unit
+unit = cm.unit
 
 
 def stage(work, name):
@@ -28,32 +26,22 @@ def stage(work, name):
 def case(name):
     def run(copy):
         out = copy / "driver-bin"
-        code, text = sh(["odin", "build", "odin/runhost/tests/driver", *check_modes.plain(), "-define:RUNHOST_DRIVER=true",
-                         "-out:" + str(out)], copy)
+        code, text = cm.sh(["odin", "build", "odin/runhost/tests/driver", *cm.check_modes.plain(),
+                            "-define:RUNHOST_DRIVER=true", "-out:" + str(out)], copy)
         if code != 0:
             return code, "BUILD FAILED " + text
-        return sh([sys.executable, "-B", "tests/container_steps/check.py", "case", name, str(out),
-                   str(copy / "scratch")], copy)
-    return run
+        return cm.sh([sys.executable, "-B", "tests/container_steps/check.py", "case", name, str(out),
+                      str(copy / "scratch")], copy)
+    return cm.judged_by_case(run, "container_steps", name)
 
 
-def replay(copy):
-    runner = copy / "replay-bin"
-    code, text = sh(["odin", "build", "odin/runhost/container_replay", *check_modes.plain(), "-out:" + str(runner)], copy)
-    if code != 0:
-        return code, "BUILD FAILED " + text
-    traces = copy / "traces"
-    shutil.rmtree(traces, ignore_errors=True)
-    traces.mkdir()
-    code, text = sh(["quint", "run", str(copy / "odin/runhost/container_step.qnt"), "--backend=rust",
-                     "--n-traces=1000", "--max-samples=1000", "--max-steps=60", "--seed=12345",
-                     "--out-itf=" + str(traces / "t_{seq}.itf.json")], copy)
-    if code != 0:
-        return code, "TRACES FAILED " + text
-    files = sorted(str(p) for p in traces.iterdir())
-    if not files:
-        return 1, "TRACES FAILED none written"
-    return sh([str(runner), *files], copy)
+def container_traces(copy, directory):
+    return ["quint", "run", str(copy / "odin/runhost/container_step.qnt"), "--backend=rust",
+            "--n-traces=1000", "--max-samples=1000", "--max-steps=60", "--seed=12345",
+            "--out-itf=" + str(directory / "t_{seq}.itf.json")]
+
+
+replay = cm.traced_replay("odin/runhost/container_replay", "runhost-container-step", container_traces)
 
 
 OUTCOME = "odin/containerrun/outcome.odin"
@@ -89,42 +77,14 @@ CONTROLS = [
     ("M8 an unconfirmed removal is an engine failure", OUTCOME,
      "if !removed {return .Lost}", "if !removed {return .Engine_Failed}", replay, "outcome"),
     ("M9 a removal without its runner", HOST,
-     "s.container.pins[i].runner = resolved", "if images {s.container.pins[i].runner = resolved}",
+     "if !container_pin_runner(s, out, i, target.runner) {return false}",
+     "if images {if !container_pin_runner(s, out, i, target.runner) {return false}}",
      case("settle_only"), "settled without what a start needs"),
 ]
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    work = Path(sys.argv[1]).resolve()
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
-
-    def control(item):
-        index, (name, path, old, new, check, reason) = item
-        copy = stage(work, "m%d" % index)
-        source = copy / path
-        text = source.read_text()
-        if text.count(old) != 1:
-            return "%s: the edited text is found %d times" % (name, text.count(old))
-        code, out = check(copy)
-        if code != 0:
-            return "%s: the unedited copy fails\n%s" % (name, out[-1500:])
-        source.write_text(text.replace(old, new))
-        code, out = check(copy)
-        if code == 0 or "BUILD FAILED" in out or "TRACES FAILED" in out or reason not in out:
-            return "%s: not caught for its reason (rc=%d)\n%s" % (name, code, out[-1500:])
-        print("caught " + name, flush=True)
-        shutil.rmtree(copy, ignore_errors=True)
-        return None
-
-    with ThreadPoolExecutor(3) as pool:
-        problems = [p for p in pool.map(control, enumerate(CONTROLS, 1)) if p]
-    for p in problems:
-        print("FAIL " + p)
-    print("container_steps mutations: %d controls, %d failures" % (len(CONTROLS), len(problems)))
-    sys.exit(1 if problems else 0)
+    cm.run_suite("container_steps", __doc__, CONTROLS, stage, sys.argv)
 
 
 if __name__ == "__main__":

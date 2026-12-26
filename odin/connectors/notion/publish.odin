@@ -6,7 +6,6 @@ package connector_notion
 import "core:encoding/json"
 import "core:mem"
 import "core:strconv"
-import "core:strings"
 import transport "../transport"
 
 // What a composite command did so far. The lists are comma separated JSON
@@ -15,7 +14,7 @@ import transport "../transport"
 Progress :: struct {
 	changed:  bool, // a request changed the user's content
 	page:     Id,
-	url:      string, // borrowed from the plan's arena
+	url:      string, // borrowed from the plan's arena, holds no sent token
 	created:  Sink,
 	uploaded: Sink,
 	failed:   Sink,
@@ -55,15 +54,31 @@ settle :: proc(f: Fault, p: ^Progress) -> Fault {
 	return f
 }
 
-// The object of ensurePagePath and publishPage, for success and for incomplete.
+// Appends text as a JSON string with every sent token replaced. Without memory
+// out fails and gets none of text.
 @(private)
-put_progress :: proc(out: ^Sink, plan: ^Write_Plan, p: ^Progress, done: bool) {
+quote_clean :: proc(s: ^Session, out: ^Sink, text: string) {
+	clean: Sink
+	defer sink_destroy(&clean)
+	list: [MAX_TOKENS]string
+	if !redacted(&clean, text, held_tokens(s, &list)) {
+		out.failed = true
+		return
+	}
+	quote(out, sink_text(&clean))
+}
+
+// The object of ensurePagePath and publishPage, for success and for incomplete.
+// The ids in p stay as Notion gave them, for later requests; only what is
+// written here is cleaned.
+@(private)
+put_progress :: proc(out: ^Sink, s: ^Session, plan: ^Write_Plan, p: ^Progress, done: bool) {
 	number: [24]u8
 	if plan.op.kind == .Page_Path {
 		put(out, `{"createdPages":[`, sink_text(&p.created), "]")
 		if done {
 			put(out, `,"id":`)
-			quote(out, id_text(&p.page))
+			quote_clean(s, out, id_text(&p.page))
 		}
 		put(out, "}")
 		return
@@ -72,7 +87,7 @@ put_progress :: proc(out: ^Sink, plan: ^Write_Plan, p: ^Progress, done: bool) {
 	put(out, `,"blocks":`, strconv.write_int(number[:], i64(p.blocks), 10))
 	put(out, `,"createdPages":[`, sink_text(&p.created), `],"failedUploads":[`, sink_text(&p.failed), `],"pageId":`)
 	if p.page.n > 0 {
-		quote(out, id_text(&p.page))
+		quote_clean(s, out, id_text(&p.page))
 	} else {
 		put(out, "null")
 	}
@@ -112,9 +127,9 @@ upload_only :: proc(s: ^Session, r: ^Request, p: ^Write_Plan, out: ^Sink) -> Fau
 	defer files_close(&files)
 	up: Uploaded
 	defer uploaded_destroy(&up)
-	f := upload_file(s, &files, p.file, &up)
+	f := upload_file(s, &files, p.file, true, &up)
 	if f.status != .Ok {return f}
-	put_uploaded(out, &up)
+	put_uploaded(s, out, &up)
 	// The upload is there, so a failure to print it must not read as "not sent".
 	return out.failed ? lost_answer(.Memory) : fault_of(.Ok)
 }
@@ -145,7 +160,7 @@ upload_attachments :: proc(s: ^Session, r: ^Request, p: ^Write_Plan, progress: ^
 		if stopped(s.env) {return fault_of(.Cancelled)}
 		up: Uploaded
 		defer uploaded_destroy(&up)
-		f := upload_file(s, &files, {path = a.path}, &up)
+		f := upload_file(s, &files, {path = a.path}, false, &up)
 		if f.status == .Ok {
 			a.id, a.done = up.id, true
 			continue
@@ -166,7 +181,7 @@ upload_attachments :: proc(s: ^Session, r: ^Request, p: ^Write_Plan, progress: ^
 		if len(list.b.buf) > 0 {put(list, ",")}
 		if a.done {
 			put(list, `{"id":`)
-			quote(list, id_text(&a.id))
+			quote_clean(s, list, id_text(&a.id))
 		} else {
 			_, code := exit_of(a.fault.status)
 			put(list, `{"code":"`, code, `","error":"`, a.fault.status == .Files_Not_Allowed ? DISABLED_TEXT : UPLOAD_FAILED_TEXT, `"`)
@@ -194,30 +209,52 @@ create_page :: proc(s: ^Session, p: ^Write_Plan, parent: ^Id, title: string, pro
 	defer transport.response_destroy(&resp)
 	if f.status != .Ok {return f}
 	mark_changed(progress)
+	created, st := receive_page(s, p, resp.body, title, progress, last)
+	if st != .Ok {return lost_answer(st)}
+	parent^ = created
+	return fault_of(.Ok)
+}
+
+// Records the page that Notion's answer body says it made. created is the id as
+// given, for later requests. What progress keeps for the output is cleaned of
+// every sent token here, while the answer is at hand: a later sign-in never
+// leaves an earlier token in it.
+@(private)
+receive_page :: proc(s: ^Session, p: ^Write_Plan, body: []u8, title: string, progress: ^Progress, last: bool) -> (created: Id, status: Status) {
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 	defer mem.dynamic_arena_destroy(&arena)
-	page, st := parse_answer(resp.body, mem.dynamic_arena_allocator(&arena))
-	if st != .Ok {return lost_answer(st)}
+	page, st := parse_answer(body, mem.dynamic_arena_allocator(&arena))
+	if st != .Ok {return {}, st}
 	found, _ := page["id"].(json.String)
-	created: Id
-	if !id_set(&created, found) {return lost_answer(.Bad_Response)}
-	if len(progress.created.b.buf) > 0 {put(&progress.created, ",")}
+	id: Id
+	if !id_set(&id, found) {return {}, .Bad_Response}
+	list: [MAX_TOKENS]string
+	held := held_tokens(s, &list)
+	clean_id: Sink
+	defer sink_destroy(&clean_id)
+	if !redacted(&clean_id, id_text(&id), held) {return {}, .Memory}
+	mark := len(progress.created.b.buf)
+	if mark > 0 {put(&progress.created, ",")}
 	put(&progress.created, `{"id":`)
-	quote(&progress.created, id_text(&created))
+	quote(&progress.created, sink_text(&clean_id))
 	put(&progress.created, `,"title":`)
 	quote(&progress.created, title)
 	put(&progress.created, "}")
-	if progress.created.failed {return lost_answer(.Memory)}
+	if progress.created.failed {
+		// A failed put may keep part of itself: only whole entries are reported.
+		resize(&progress.created.b.buf, mark)
+		return {}, .Memory
+	}
 	if last {
 		if url, has := page["url"].(json.String); has {
-			copied, err := strings.clone(url, mem.dynamic_arena_allocator(&p.arena))
-			if err != nil {return lost_answer(.Memory)}
-			progress.url = copied
+			clean: Sink // owned by the plan's arena
+			clean.b.buf.allocator = mem.dynamic_arena_allocator(&p.arena)
+			if !redacted(&clean, url, held) {return {}, .Memory}
+			progress.url = sink_text(&clean)
 		}
 	}
-	parent^ = created
-	return fault_of(.Ok)
+	return id, .Ok
 }
 
 // Finds or creates the pages of the titles below the plan's parent. For publish
@@ -256,17 +293,30 @@ pending :: proc(b: ^Block) -> bool {
 	return false
 }
 
-// The id and kind of one of Notion's blocks against ours.
+// Takes the id of one of Notion's blocks for list[i]. Its kind must be ours;
+// only an append answer (typed false) may leave it out. An id that an earlier
+// block of the list has is refused.
 @(private)
-take_id :: proc(item: json.Value, b: ^Block) -> bool {
+take_id :: proc(item: json.Value, list: []Block, i: int, typed: bool) -> bool {
 	object, is_object := item.(json.Object)
 	if !is_object {return false}
-	if kind, has := object["type"].(json.String); has && kind != b.kind {return false}
+	if raw, present := object["type"]; present {
+		kind, is_text := raw.(json.String)
+		if !is_text || kind != list[i].kind {return false}
+	} else if typed {
+		return false
+	}
 	id, _ := object["id"].(json.String)
-	return id_set(&b.id, id)
+	if !id_set(&list[i].id, id) {return false}
+	for &earlier in list[:i] {
+		if uuid_same(id_text(&earlier.id), id) {return false}
+	}
+	return true
 }
 
 // One page of the children of up, from place at. at moves past what was taken.
+// Nothing was appended to up yet, so the list is exactly the blocks that were
+// sent with it: a short list, a further entry or a further page is refused.
 @(private)
 read_ids :: proc(body: []u8, up: ^Block, at: ^int) -> (next: string, st: Status) {
 	arena: mem.Dynamic_Arena
@@ -276,19 +326,15 @@ read_ids :: proc(body: []u8, up: ^Block, at: ^int) -> (next: string, st: Status)
 	if parsed != .Ok {return "", parsed}
 	results, is_array := page["results"].(json.Array)
 	more, is_bool := page["has_more"].(json.Boolean)
-	if !is_array || !is_bool || len(results) > MAX_RESULTS {return "", .Bad_Response}
+	if !is_array || !is_bool || len(results) > up.keep - at^ {return "", .Bad_Response}
 	for item in results {
-		if at^ >= up.keep {break}
-		if !take_id(item, &up.children[at^]) {return "", .Bad_Response}
+		if !take_id(item, up.children[:up.keep], at^, true) {return "", .Bad_Response}
 		at^ += 1
 	}
-	if at^ >= up.keep {return "", .Ok}
-	cursor, has_cursor := page["next_cursor"].(json.String)
+	if at^ >= up.keep {return "", bool(more) ? .Bad_Response : .Ok}
 	// The list ended early: somebody changed the page meanwhile.
-	if !bool(more) || !has_cursor || cursor == "" {return "", .Bad_Response}
-	copied, err := strings.clone(cursor)
-	if err != nil {return "", .Memory}
-	return copied, .Ok
+	if !bool(more) {return "", .Bad_Response}
+	return followed_cursor(page)
 }
 
 // Notion's id of a block that was sent with its parent: the parent's children
@@ -309,11 +355,7 @@ resolve :: proc(s: ^Session, b: ^Block) -> Fault {
 		if stopped(s.env) {return fault_of(.Cancelled)}
 		path: Sink
 		defer sink_destroy(&path)
-		put(&path, "blocks/", id_text(&up.id), "/children?page_size=100")
-		if cursor != "" {
-			put(&path, "&start_cursor=")
-			encode_query(&path, cursor)
-		}
+		put_children_path(&path, id_text(&up.id), cursor)
 		if path.failed {return fault_of(.Memory)}
 		resp, f := call(s, {http = .Get, path = sink_text(&path)})
 		defer transport.response_destroy(&resp)
@@ -323,13 +365,7 @@ resolve :: proc(s: ^Session, b: ^Block) -> Fault {
 		delete(cursor)
 		cursor = next
 		if at >= up.keep {break}
-		switch transport.pager_advance(&pager, cursor, u64(len(resp.body))) {
-		case .More:
-		case .Limit:  return fault_of(.Scan_Limit)
-		case .Memory: return fault_of(.Memory)
-		case .Cycle, .Done:
-			return fault_of(.Bad_Response)
-		}
+		if a := listing_advance(&pager, cursor, len(resp.body)); a.status != .Ok {return a}
 	}
 	return fault_of(b.id.n > 0 ? .Ok : .Bad_Response)
 }
@@ -349,8 +385,8 @@ appended :: proc(body: []u8, list: []Block) -> Status {
 	if !needed {return .Ok}
 	results, is_array := answer["results"].(json.Array)
 	if !is_array || len(results) != len(list) {return .Bad_Response}
-	for &b, i in list {
-		if !take_id(results[i], &b) {return .Bad_Response}
+	for _, i in list {
+		if !take_id(results[i], list, i, false) {return .Bad_Response}
 	}
 	return .Ok
 }
@@ -366,6 +402,13 @@ append_jobs :: proc(s: ^Session, p: ^Write_Plan, progress: ^Progress) -> Fault {
 		if job.parent != nil {
 			if f := resolve(s, job.parent); f.status != .Ok {return f}
 			parent = id_text(&job.parent.id)
+			// The blocks sent with the parent get their ids from its list before
+			// this run makes that list longer. One listing names them all.
+			for &c in job.parent.children[:job.parent.keep] {
+				if !pending(&c) {continue}
+				if f := resolve(s, &c); f.status != .Ok {return f}
+				break
+			}
 		}
 		path: Sink
 		defer sink_destroy(&path)
@@ -412,8 +455,8 @@ run_write :: proc(s: ^Session, r: ^Request, p: ^Write_Plan, out: ^Sink) -> Fault
 	defer progress_destroy(&progress)
 	env := s.env
 	if env.store == nil || !env.store.open {return settle(fault_of(.Not_Signed_In), &progress)}
-	// Before any file or request, so that a read-only account sends nothing.
-	if _, _, f := permitted(env, s.account); f.status != .Ok {return settle(f, &progress)}
+	// Before any file or request, so that an account that cannot write sends nothing.
+	if f := require_write(env, s.account); f.status != .Ok {return settle(f, &progress)}
 	switch p.op.kind {
 	case .Direct:
 		return settle(direct_write(s, p, out), &progress)
@@ -422,10 +465,10 @@ run_write :: proc(s: ^Session, r: ^Request, p: ^Write_Plan, out: ^Sink) -> Fault
 	case .Page_Path, .Publish:
 		f := settle(composite(s, r, p, &progress), &progress)
 		if f.status == .Ok {
-			put_progress(out, p, &progress, true)
+			put_progress(out, s, p, &progress, true)
 			if out.failed {return settle(lost_answer(.Memory), &progress)}
 		} else if progress.changed {
-			put_progress(&s.partial, p, &progress, false)
+			put_progress(&s.partial, s, p, &progress, false)
 		}
 		return f
 	}

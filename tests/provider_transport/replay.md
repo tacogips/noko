@@ -149,8 +149,10 @@ reentrant call that production answers with a `Policy` fault),
 `L2-limit-setter-during-dial`, `L3-peer-id-outside-table`, `L4-second-handout`,
 `L5-handout-limit-differs-from-dial` (against the model's `dialLim`),
 `L6-peer-outside-connected`, `L7-seal-outside-dialing`,
-`L8-connect-outside-resolved`. The model keeps the transitions of these steps
-defined, the exploration never takes them.
+`L8-connect-outside-resolved`, `L9-close-without-connection` (`close` before the
+hand-out gave the client a connection; releasing an unused handle stays legal).
+The model keeps the transitions of these steps defined, the exploration never
+takes them.
 
 ## Repair tasks
 

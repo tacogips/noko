@@ -27,8 +27,8 @@ Loopback_Address :: struct {
 	zero:           [8]u8,
 }
 
-// Connect within what is left of PROBE_LIMIT. A connection that failed after
-// the wait is reported by the first send.
+// Connect within what is left of PROBE_LIMIT. The socket stays nonblocking. A
+// connection that failed after the wait is reported by the first send.
 @(private)
 dial_loopback :: proc(port: u16, started: time.Tick) -> (socket: net.TCP_Socket, err: Probe_Error) {
 	fd := i32(posix.socket(.INET, .STREAM, posix.Protocol(0)))
@@ -41,7 +41,7 @@ dial_loopback :: proc(port: u16, started: time.Tick) -> (socket: net.TCP_Socket,
 	if posix.connect(posix.FD(fd), (^posix.sockaddr)(&address), posix.socklen_t(size_of(address))) != .OK {
 		if posix.errno() != .EINPROGRESS && posix.errno() != .EINTR {return {}, .Refused}
 		for {
-			left := PROBE_LIMIT - time.tick_since(started)
+			left := PROBE_LIMIT - time.tick_diff(started, deadline_now())
 			if left <= 0 {return {}, .Timeout}
 			fds := [1]posix.pollfd{{fd = posix.FD(fd), events = {.OUT}}}
 			found := posix.poll(raw_data(fds[:]), 1, i32(left / time.Millisecond) + 1)
@@ -51,7 +51,6 @@ dial_loopback :: proc(port: u16, started: time.Tick) -> (socket: net.TCP_Socket,
 			break
 		}
 	}
-	if net.set_blocking(socket, true) != nil {return {}, .Refused}
 	ready = true
 	return socket, .None
 }
@@ -91,7 +90,7 @@ graphql_probe :: proc(home: string, allocator: mem.Allocator) -> (body: []u8, st
 	attempt: lw.Graphql_Attempt
 	if !lw.graphql_send(&attempt, parsed) {return nil, 0, .State}
 
-	started := time.tick_now()
+	started := deadline_now()
 	socket, dial_err := dial_loopback(port, started)
 	if dial_err != .None {return nil, 0, dial_err}
 	defer net.close(socket)

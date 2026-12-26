@@ -28,6 +28,9 @@ Screen :: struct {
 	build:   proc(state: rawptr, v: ^View, f: ^Frame),
 	event:   proc(state: rawptr, v: ^View, e: Event) -> (redraw: bool),
 	menu:    proc(state: rawptr, v: ^View, m: ^Menu), // may be nil
+	// The id of another source whose data or health build reads, "" for none. A
+	// change of it rebuilds this screen while it is active.
+	uses:    string,
 }
 
 // Valid for one call.
@@ -38,20 +41,59 @@ View :: struct {
 	theme:   ^Theme,
 }
 
+// What the screen last built is on screen: no rebuild, resize or failed build
+// is pending. A confirmation is answered only then.
+view_presented :: proc(v: ^View) -> bool {
+	sh := v.shell
+	return sh.content_valid && !sh.dirty && !sh.shown_pending
+}
+
 // Borrowed until the next model update.
 view_data :: proc(v: ^View, id: string, $T: typeid) -> (^T, bool) {
 	return appmodel.model_data(&v.shell.model, id, T)
 }
 
+// Tells whether view_data returns the data it returned before. 0: no data.
+view_revision :: proc(v: ^View, id: string) -> u64 {
+	return appmodel.model_revision(&v.shell.model, id)
+}
+
 // "" when the last read worked. Borrowed for this call.
 view_problem :: proc(v: ^View) -> string {
-	health := &v.shell.model.health[v.section]
+	return problem_of(&v.shell.model.health[v.section])
+}
+
+// The same for the source with this id, "" also when there is none. Borrowed
+// until the next model update.
+view_problem_of :: proc(v: ^View, id: string) -> string {
+	health, ok := appmodel.model_health(&v.shell.model, id)
+	return problem_of(health) if ok else ""
+}
+
+@(private)
+problem_of :: proc(health: ^appmodel.Health) -> string {
 	if !health.failed {return ""}
 	return appmodel.problem_text(&health.problem)
 }
 
+// A menu provider reads something that no publication changes: build the menu
+// again on the next turn.
+view_menu_changed :: proc(v: ^View) {
+	v.shell.menu_stale = true
+}
+
+// The newest ticket of this screen's actions that the data and problem now held
+// were read after. An outcome alone does not move it. 0: none.
+view_acted :: proc(v: ^View) -> u64 {
+	return v.shell.model.health[v.section].acted
+}
+
+// A refusal is remembered: once an outcome frees room while this screen is
+// active, the shell draws one more frame, whose Shown lets the screen ask again.
 view_post :: proc(v: ^View, verb: u8, key: u64) -> (ticket: u64, ok: bool) {
-	return appmodel.hub_post(v.shell.model.hub, v.section, verb, key)
+	ticket, ok = appmodel.hub_post(v.shell.model.hub, v.section, verb, key)
+	if !ok {v.shell.refused += {v.section}}
+	return
 }
 
 Event_Kind :: enum u8 {

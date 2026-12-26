@@ -16,7 +16,6 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import shutil
 import socket
 import subprocess
@@ -29,33 +28,41 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
-
-if not os.environ.get("RAVEN_RUN_DIR"):
-    sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
-os.chdir(ROOT)
-
-OUT = run_dir(ROOT) / "graphql-document"
-OUT.mkdir()
-LOGS, BUILD, TRACES = OUT / "logs", OUT / "build", OUT / "traces"
-for directory in (LOGS, BUILD, TRACES):
-    directory.mkdir()
-
-BUILD_ROOT = subprocess.run([sys.executable, "-B", "scripts/odin_paths.py"], check=True, capture_output=True,
-                            text=True).stdout.strip()
-SCRATCH = Path(tempfile.mkdtemp(prefix="run.", dir=BUILD_ROOT)).resolve()
-TMP = SCRATCH / "tmp"
-HOME = SCRATCH / "home"
-TMP.mkdir(mode=0o700)
-HOME.mkdir(mode=0o700)
-# Toolchain commands keep their HOME. Product binaries get the isolated one.
-TOOL_ENV = dict(os.environ, TMPDIR=str(TMP), TMP=str(TMP), TEMP=str(TMP))
-PRODUCT_ENV = {"PATH": "/usr/bin:/bin", "HOME": str(HOME), "TMPDIR": str(TMP), "TMP": str(TMP), "TEMP": str(TMP)}
+sys.path.append(str(ROOT / "tests"))
+import one_shot  # noqa: E402
 
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 CANARY = "CANARY-9b1c"
 FAILURES = []
 CHECKED = [0]
 COUNTER = [0]
+
+
+def prepare():
+    """The scratch, tool setup and environments of one gate run. Nothing of it
+    happens at import, so that the controls set their own."""
+    global LOGS, BUILD, TRACES, SCRATCH, HOME, TOOL_ENV, PRODUCT_ENV
+    if not os.environ.get("RAVEN_RUN_DIR"):
+        sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
+    os.chdir(ROOT)
+
+    out = run_dir(ROOT) / "graphql-document"
+    out.mkdir()
+    LOGS, BUILD, TRACES = out / "logs", out / "build", out / "traces"
+    for directory in (LOGS, BUILD, TRACES):
+        directory.mkdir()
+
+    build_root = subprocess.run([sys.executable, "-B", "scripts/odin_paths.py"], check=True, capture_output=True,
+                                text=True, timeout=60).stdout.strip()
+    SCRATCH = Path(tempfile.mkdtemp(prefix="run.", dir=build_root)).resolve()
+    tmp = SCRATCH / "tmp"
+    HOME = SCRATCH / "home"
+    tmp.mkdir(mode=0o700)
+    HOME.mkdir(mode=0o700)
+    # Toolchain commands keep their HOME. Product binaries get the isolated one.
+    TOOL_ENV = dict(os.environ, TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp))
+    PRODUCT_ENV = {"PATH": "/usr/bin:/bin", "HOME": str(HOME), "TMPDIR": str(tmp), "TMP": str(tmp),
+                   "TEMP": str(tmp)}
 
 
 def check(cond, what):
@@ -361,44 +368,27 @@ def product(command, env=None, cwd=None):
 
 
 def loopback(binary, serve_tail, document, name, variables):
-    """One authenticated request to a fresh one-shot host. Returns the parsed body."""
-    token = hashlib.sha256(os.urandom(32)).hexdigest()
+    """One authenticated request to a fresh one-shot host. Returns the parsed
+    body of a complete exchange whose host then exited 0, else None."""
     body = '{"query":' + json.dumps(document)
     if name:
         body += ',"operationName":' + json.dumps(name)
     if variables:
         body += ',"variables":' + variables  # verbatim, so duplicate keys reach the server
-    body = (body + "}").encode()
-    host = subprocess.Popen([str(binary), *map(str, serve_tail)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, env=PRODUCT_ENV, cwd=HOME)
+    body += "}"
+    with one_shot.Host([str(binary), *map(str, serve_tail)], PRODUCT_ENV, HOME) as host:
+        trip = host.round_trip(body, seconds=15.0)
     try:
-        host.stdin.write(token.encode() + b"\n")
-        host.stdin.close()
-        ready = select.select([host.stdout], [], [], 20)[0]
-        line = host.stdout.readline().decode() if ready else ""
-        match = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", line)
-        if not check(match is not None, f"no announced URL: {line!r}"):
-            return None
-        port = int(match.group(1))
-        head = (f"POST /graphql HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
-                f"Content-Length: {len(body)}\r\nAuthorization: Bearer {token}\r\n\r\n").encode()
-        chunks = []
-        with socket.create_connection(("127.0.0.1", port), timeout=15) as client:
-            client.sendall(head + body)
-            while True:
-                chunk = client.recv(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-        host.wait(timeout=30)
-        _, _, payload = b"".join(chunks).partition(b"\r\n\r\n")
-        return json.loads(payload)
-    finally:
-        if host.poll() is None:
-            host.kill()
-        host.wait()
-        host.stdout.close()
-        host.stderr.close()
+        envelope = json.loads(trip.body)
+    except ValueError:
+        envelope = None
+    # A rejected request answers 400, every other envelope 200.
+    served = isinstance(envelope, dict) and (
+        trip.status == 200 or (trip.status == 400 and codes(envelope) == ["BAD_REQUEST"]))
+    if not check(trip.failure is None and trip.code == 0 and served and not host.echoed,
+                 f"loopback: {trip.failure}, status {trip.status}, exit {trip.code}, body {trip.body[:200]!r}"):
+        return None
+    return envelope
 
 
 def codes(envelope):
@@ -661,6 +651,7 @@ def suite(mode, binary, consumer):
 
 
 def main():
+    prepare()
     try:
         boundaries()
         proof()

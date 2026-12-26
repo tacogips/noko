@@ -193,6 +193,7 @@ callees_decode :: proc(data: []u8) -> (Callees, bool)
 Try_State :: enum u8 {Absent, Debris, Published, Uncertain}
 Action    :: enum u8 {Create, Reopen, Refuse, Uncertain}
 decide :: proc(tries: [MAX_TRIES]Try_State) -> (action: Action, try: int)
+decide_call :: proc(tries: [MAX_TRIES]Try_State) -> (action: Action, try: int)
 
 Child_End :: enum u8 {Succeeded, Failed, Step_Limit, Timeout, Cancelled, Exhausted, Internal, Uncertain}
 Reason :: enum u8 {None, Child_Failed, Child_Step_Limit, Child_Timeout, Child_Cancelled, Child_Exhausted,
@@ -237,6 +238,10 @@ length u8, source length u32, id, source. The decoder wants the exact end, valid
 
 **`decide`.** Look at tries 0 to 3 in order: `Absent` gives `Create`, `Published` gives `Reopen`, `Uncertain` gives
 `Uncertain`, `Debris` continues. After four debris tries the answer is `Refuse`.
+
+**`decide_call`** is what the host acts on. It is `decide`, except that a `Create` with any later try that is not
+`Absent` is `Uncertain`: tries are made in order, so such evidence means an earlier reservation was lost. The host
+therefore probes past an absent try, up to the fourth, and stops only at a published or uncertain one.
 
 **`settle`.** `Uncertain` gives `Lost`, also when the parent is stopped. The parent's own sample then still decides
 first. `Succeeded` gives `Done` when `1 <= size <= limit`, else `Failed, Result_Size`. For any other end, a stopped
@@ -617,6 +622,7 @@ and after a callee file was replaced. A changed byte in `callees` gives `corrupt
 | M7 | `calls_reopen` skips the digest comparison | Case tampered `callees` |
 | M8 | Model: `create` allowed after a published try | Named run `reopen_run` |
 | M9 | `execute_run`: the consent for calls is not set | Case values: a fresh root run with one call succeeds |
+| M12 | `decide_call`: an absent try hides later evidence | Case gap: a lost earlier reservation starts nothing |
 
 ### 15.6 Task `verify:workflow-calls`
 
@@ -735,7 +741,8 @@ State: `tries` (4 cells: 0 absent, 1 debris, 2 published), `up` (the owner lives
 3 cancelled, 4 ambiguous).
 
 Actions: `init` (both values of `repeatable`), `look` (applies `decide`), `reserve`, `publish`, `launch`, `effect_end`,
-`child_end`, `settle`, `cancel`, `crash` (the owner and all workers die, stored cells stay) and `recover`. On reopen a
+`child_end`, `settle`, `cancel`, `crash` (the owner and all workers die, stored cells stay), `forget` (a bare
+reservation is lost while no owner lives) and `recover`. On reopen a
 child with an open effect launches it again if it is repeatable and otherwise becomes uncertain.
 
 `safe` is written over the state, not over the actions:
@@ -747,8 +754,9 @@ child with an open effect launches it again if it is repeatable and otherwise be
 * a closed step has no child running while the owner lives
 
 Named runs: `plain_run`, `debris_run` (three crashes before publishing, then success at try 3), `reopen_run` (crash
-after publishing, same try), `uncertain_run`, `cancel_run`. `replay/main.odin` maps each state to `Try_State` and
-`Child_End`, calls `wc.decide` and `wc.settle` and compares action, try and outcome, following `runhost/data_replay`.
+after publishing, same try), `uncertain_run`, `cancel_run`, `gap_run` (two crashes, then the first reservation is lost
+and nothing is created). `replay/main.odin` maps each state to `Try_State` and
+`Child_End`, calls `wc.decide_call` and `wc.settle` and compares action, try and outcome, following `runhost/data_replay`.
 
 ## 16. Left open on purpose
 

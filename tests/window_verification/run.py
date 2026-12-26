@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 sys.path.append(str(ROOT / "tests/parallel"))
 import check_modes  # noqa: E402
+import test_completion  # noqa: E402
 import pool  # noqa: E402
 
 # The long builds that the longest suites wait for: those of the last mode that runs.
@@ -33,7 +34,6 @@ FIRST = (f"compile noko {LAST}", f"compile noko driver-{LAST}")
 FORBIDDEN = re.compile(r"\b(sorry|admit|axiom|native_decide)\b")
 AUDIT = re.compile(r"axiom audit ok: .*\([0-9]+ declarations, [1-9][0-9]* theorems?, "
                    r"only propext/Classical.choice/Quot.sound\)")
-FINISHED = re.compile(r"Finished (\d+) tests? in ")
 PROC = re.compile(r"\s*([A-Za-z_]\w*)\s*::\s*proc\(t: \^testing\.T\)")
 QUICK_UNIT = tuple(f"unit_check ok odin/{package} none {count} tests" for package, count in
                    (("runstate", 14), ("runhost", 49), ("runstore", 11), ("flowplan/local", 10)))
@@ -143,9 +143,10 @@ class Executor:
                 raise Failure(f"counted unit results differ: {found}")
         elif step.kind == "focused":
             require_selected(self.root / "odin/flowrun/window_test.odin")
-            counts = FINISHED.findall(self.command(step, capture=True))
-            if counts != [str(len(FOCUSED))]:
-                raise Failure(f"finished {counts}, expected {len(FOCUSED)} tests once")
+            # command has already refused a nonzero exit status.
+            found = test_completion.problem(self.command(step, capture=True), len(FOCUSED), 0)
+            if found:
+                raise Failure(f"expected {len(FOCUSED)} tests once: {found}")
         elif step.kind == "run":
             self.command(step)
         else:

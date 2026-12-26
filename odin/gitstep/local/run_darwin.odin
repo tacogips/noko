@@ -11,7 +11,7 @@ import "core:time"
 import cr "../../commandrun"
 import gs ".."
 
-Cut      :: enum u8 {Before_Update, After_Update, After_Sync, Before_Send, After_Send}
+Cut      :: enum u8 {Before_Update, After_Update, Index_Compared, Refs_Held, After_Sync, Before_Send, After_Send}
 // nil in production. The check driver stops or pauses the process here.
 Cut_Hook :: #type proc "contextless" (at: Cut)
 Env      :: struct {home, path, ssh_auth_sock, xdg_config_home, gh_config_dir: string}
@@ -27,6 +27,8 @@ Host :: struct {
 	cancelled: cr.Cancel_Check,
 	ctx:       rawptr,
 	cut:       Cut_Hook,
+	// nil in production. The check driver shortens a write of an index copy.
+	write:     Write_Once, // called with ctx
 	a:         mem.Allocator, // thread safe; all of it is freed before return
 }
 
@@ -40,6 +42,11 @@ Run :: struct {
 	a:       mem.Allocator, // the arena of the call
 	begun:   time.Tick,
 	started: bool, // a git child of this step ran
+	// nil in production. local_test.odin changes a file while it is being read.
+	probe:     File_Probe,
+	probe_ctx: rawptr, // lifetime: the test's, for the whole call
+	write:     Write_Once, // Host.write
+	write_ctx: rawptr, // lifetime: the Host's ctx
 }
 
 // Settle ignores cancel and has its own limit; it is used once an update or a

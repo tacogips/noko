@@ -12,9 +12,9 @@ import "core:fmt"
 import "core:mem/virtual"
 import "core:os"
 import "core:strings"
-import "core:thread"
 import "core:time"
 import auth "../../../odin/connectors/auth"
+import canceller "../../connector_base/canceller"
 import calendar "../../../odin/connectors/calendar"
 import google "../../../odin/connectors/google"
 import registry "../../../odin/connectors/registry"
@@ -45,13 +45,17 @@ Secrets :: struct {
 config: Config
 secrets: Secrets
 cancel: transport.Cancel
+watcher: canceller.Watcher
 store: auth.Store
 roots: cert_store.Store
 setup: transport.Test_Setup
 grants: [dynamic]transport.Test_Grant
 pauses: strings.Builder
 
+// A callback can end the driver with the watcher running; stop does nothing
+// when there is none.
 die :: proc(what: string) -> ! {
+	canceller.stop(&watcher)
 	fmt.eprintln("driver:", what)
 	os.exit(2)
 }
@@ -84,15 +88,16 @@ trust :: proc() {
 	setup = {grants = grants[:], roots = &roots}
 }
 
+// The caller ends the watcher with canceller.stop once the command is over.
 start_cancel :: proc() {
 	if config.cancel_after == "" {return}
-	// Reads globals only and frees its own handle, so nobody joins it.
-	th := thread.create_and_start(proc() {
-		for !os.exists(config.cancel_after) {time.sleep(5 * time.Millisecond)}
-		time.sleep(100 * time.Millisecond)
-		transport.cancel(&cancel)
-	}, self_cleanup = true)
-	if th == nil {die("no thread for the cancellation")}
+	job := canceller.Job {
+		marker = config.cancel_after,
+		delay = 100 * time.Millisecond,
+		wait = canceller.MARKER_WAIT,
+		cancel = &cancel,
+	}
+	if !canceller.start(&watcher, job) {die("no thread for the cancellation")}
 }
 
 make_token :: proc(value: string) -> secret.Secret {
@@ -146,6 +151,7 @@ run_command :: proc() -> int {
 	err := strings.builder_make()
 	defer strings.builder_destroy(&err)
 	code := calendar.run(&env, &plan, allocator, &out, &err)
+	canceller.stop(&watcher)
 	os.write_string(os.stderr, strings.to_string(err))
 	if _, werr := os.write(os.stdout, out[:]); werr != nil {die("output")}
 	return code

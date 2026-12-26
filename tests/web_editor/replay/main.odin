@@ -2,11 +2,14 @@ package main
 
 // ITF replay for odin/webeditor/model.qnt. Each row decodes `inp`, runs the
 // public production decisions and compares every field of `s`. `vectors` mode
-// runs the Lean #guard rows against the production guard.
+// runs the Lean #guard rows against the production guard. A mismatch names the
+// first differing field, status first. Success prints the number of checks
+// that completed.
 
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
+import "core:mem"
 import "core:strconv"
 import "core:strings"
 import we "../../../odin/webeditor"
@@ -21,6 +24,8 @@ Context :: struct {
 Runner :: struct {
 	ctxs:   [2]Context,
 	status: string,
+	// lifetime: a literal, or the text of an execution in ctxs. An issued step
+	// never changes, and the runner outlives every comparison.
 	shown:  string,
 	tokens: int,
 }
@@ -228,7 +233,7 @@ step :: proc(run: ^Runner, inp: json.Object) {
 			run.status = "not_found"
 			return
 		}
-		run.shown = strings.clone(we.text(&s.executions[at].step))
+		run.shown = we.text(&s.executions[at].step)
 	case "owner":
 		c.owner = flag(inp["ok"])
 	case:
@@ -236,41 +241,90 @@ step :: proc(run: ^Runner, inp: json.Object) {
 	}
 }
 
-same_job :: proc(s: ^we.Session, want: json.Object) -> bool {
-	steps, outcomes := array(want["steps"]), array(want["outcomes"])
-	if we.state_text(s.state) != text(want["state"]) || s.live != flag(want["live"]) {return false}
-	if s.count != len(steps) || s.count != len(outcomes) {return false}
-	for i in 0 ..< s.count {
-		e := &s.executions[i]
-		if we.text(&e.step) != text(steps[i]) || we.outcome_text(e.outcome) != text(outcomes[i]) {return false}
-	}
-	return true
+Mismatch :: struct {
+	field, want, got: string,
 }
 
-compare :: proc(run: ^Runner, want: json.Object, path: string, row: int) {
+job_difference :: proc(s: ^we.Session, want: json.Object, job: string) -> (Mismatch, bool) {
+	at :: proc(job, field: string) -> string {return fmt.tprintf("%s.%s", job, field)}
+	if got := we.state_text(s.state); got != text(want["state"]) {return {at(job, "state"), text(want["state"]), got}, true}
+	if s.live != flag(want["live"]) {return {at(job, "live"), fmt.tprint(flag(want["live"])), fmt.tprint(s.live)}, true}
+	steps, outcomes := array(want["steps"]), array(want["outcomes"])
+	if s.count != len(steps) {return {at(job, "steps"), fmt.tprint(len(steps)), fmt.tprint(s.count)}, true}
+	if s.count != len(outcomes) {return {at(job, "outcomes"), fmt.tprint(len(outcomes)), fmt.tprint(s.count)}, true}
+	for i in 0 ..< s.count {
+		e := &s.executions[i]
+		if got := we.text(&e.step); got != text(steps[i]) {
+			return {fmt.tprintf("%s.step%d", job, i), text(steps[i]), got}, true
+		}
+		if got := we.outcome_text(e.outcome); got != text(outcomes[i]) {
+			return {fmt.tprintf("%s.outcome%d", job, i), text(outcomes[i]), got}, true
+		}
+	}
+	return {}, false
+}
+
+// The first difference in a fixed order: status, shown, then each context and
+// its jobs.
+first_difference :: proc(run: ^Runner, want: json.Object) -> (Mismatch, bool) {
+	if run.status != text(want["status"]) {return {"status", text(want["status"]), run.status}, true}
+	if run.shown != text(want["shown"]) {return {"shown", text(want["shown"]), run.shown}, true}
 	ctxs := array(want["ctxs"])
-	same := len(ctxs) == 2 && run.status == text(want["status"]) && run.shown == text(want["shown"])
-	for i := 0; same && i < 2; i += 1 {
+	if len(ctxs) != 2 {return {"ctxs", fmt.tprint(len(ctxs)), "2"}, true}
+	for i in 0 ..< 2 {
 		c := &run.ctxs[i]
 		expected := object(ctxs[i])
 		jobs := array(expected["jobs"])
-		same =
-			c.present == flag(expected["present"]) &&
-			c.owner == flag(expected["owner"]) &&
-			c.counter == u64(integer(expected["counter"])) &&
-			c.choice == integer(expected["choice"]) &&
-			c.registry.count == len(jobs)
-		for k := 0; same && k < len(jobs); k += 1 {
-			same = same_job(&c.registry.sessions[k], object(jobs[k]))
+		at :: proc(i: int, field: string) -> string {return fmt.tprintf("ctx%d.%s", i, field)}
+		if c.present != flag(expected["present"]) {
+			return {at(i, "present"), fmt.tprint(flag(expected["present"])), fmt.tprint(c.present)}, true
+		}
+		if c.owner != flag(expected["owner"]) {
+			return {at(i, "owner"), fmt.tprint(flag(expected["owner"])), fmt.tprint(c.owner)}, true
+		}
+		if c.counter != u64(integer(expected["counter"])) {
+			return {at(i, "counter"), fmt.tprint(integer(expected["counter"])), fmt.tprint(c.counter)}, true
+		}
+		if c.choice != integer(expected["choice"]) {
+			return {at(i, "choice"), fmt.tprint(integer(expected["choice"])), fmt.tprint(c.choice)}, true
+		}
+		if c.registry.count != len(jobs) {
+			return {at(i, "jobs"), fmt.tprint(len(jobs)), fmt.tprint(c.registry.count)}, true
+		}
+		for k in 0 ..< len(jobs) {
+			m, found := job_difference(&c.registry.sessions[k], object(jobs[k]), fmt.tprintf("ctx%d.job%d", i, k))
+			if found {return m, true}
 		}
 	}
-	if !same {
-		fmt.eprintfln("MISMATCH %s row %d: status=%s shown=%s", path, row, run.status, run.shown)
-		os.exit(1)
-	}
+	return {}, false
 }
 
-replay :: proc(path: string) {
+// matched comes from the comparison itself; a row that was not compared has none.
+compare :: proc(run: ^Runner, want: json.Object, path: string, row: int) -> (matched: bool) {
+	m, differs := first_difference(run, want)
+	matched = !differs
+	if !matched {
+		fmt.eprintfln("MISMATCH %s row %d field %s want %s got %s", path, row, m.field, m.want, m.got)
+		os.exit(1)
+	}
+	return
+}
+
+// Two owners of two jobs each, as the model starts. Release with free.
+new_runner :: proc(allocator: mem.Allocator) -> (run: ^Runner, ok: bool) {
+	made, err := new(Runner, allocator)
+	if err != nil || made == nil {return nil, false}
+	for &c, i in made.ctxs {
+		c.owner = true
+		we.registry_init(&c.registry, u64(100 + i), 2)
+	}
+	made.status = "ok"
+	return made, true
+}
+
+// complete only when every state, row zero included, was compared and matched.
+// omitted is the one row the gate's control leaves uncompared, or -1.
+replay :: proc(path: string, omitted: int) -> (complete: bool) {
 	data, read_err := os.read_entire_file(path, context.allocator)
 	if read_err != nil {fail("DECODE read", path)}
 	defer delete(data)
@@ -279,21 +333,21 @@ replay :: proc(path: string) {
 	defer json.destroy_value(value)
 	states := array(object(value)["states"])
 	if len(states) < 2 {fail("DECODE states", path)}
-	run := new(Runner)
+	run, made := new_runner(context.allocator)
+	if !made {fail("ALLOCATE runner", path)}
 	defer free(run)
-	for &c, i in run.ctxs {
-		c.owner = true
-		we.registry_init(&c.registry, u64(100 + i), 2)
-	}
-	run.status = "ok"
+	compared := 0
 	for state, row in states {
 		fields := object(state)
 		if row > 0 {step(run, object(fields["inp"]))}
-		compare(run, object(fields["s"]), path, row)
+		if row != omitted && compare(run, object(fields["s"]), path, row) {compared += 1}
+		free_all(context.temp_allocator)
 	}
+	return compared == len(states)
 }
 
-vector :: proc(row: string) {
+// agreed comes from the guard comparison itself.
+vector :: proc(row: string) -> (agreed: bool) {
 	parts := strings.split(row, ",")
 	defer delete(parts)
 	if len(parts) != 4 {fail("DECODE vector", row)}
@@ -303,17 +357,31 @@ vector :: proc(row: string) {
 		if !ok {fail("DECODE vector number", row)}
 		numbers[i] = value
 	}
-	if we.fits(numbers[0], numbers[1], numbers[2]) != (parts[3] == "true") {fail("MISMATCH vector", row)}
+	agreed = we.fits(numbers[0], numbers[1], numbers[2]) == (parts[3] == "true")
+	if !agreed {fail("MISMATCH vector", row)}
+	return
 }
 
+// `omit-one` is the gate's control of its own counting: it leaves one comparison
+// out, row 1 of the first trace or the first vector, and changes nothing else.
 main :: proc() {
-	if len(os.args) < 2 {fail("usage: replay TRACE... | replay vectors ROW...")}
-	if os.args[1] == "vectors" {
-		if len(os.args) < 3 {fail("no vectors")}
-		for row in os.args[2:] {vector(row)}
-		fmt.println("vectors", len(os.args) - 2)
+	args := os.args[1:]
+	omit := len(args) > 0 && args[0] == "omit-one"
+	if omit {args = args[1:]}
+	if len(args) == 0 {fail("usage: replay [omit-one] TRACE... | [omit-one] vectors ROW...")}
+	if args[0] == "vectors" {
+		if len(args) < 2 {fail("no vectors")}
+		checked := 0
+		for row, i in args[1:] {
+			if omit && i == 0 {continue}
+			if vector(row) {checked += 1}
+		}
+		fmt.println("vectors", checked)
 		return
 	}
-	for path in os.args[1:] {replay(path)}
-	fmt.println("replayed", len(os.args) - 1)
+	replayed := 0
+	for path, i in args {
+		if replay(path, 1 if omit && i == 0 else -1) {replayed += 1}
+	}
+	fmt.println("replayed", replayed)
 }

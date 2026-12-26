@@ -46,10 +46,15 @@ query_field :: proc(w: ^google.Writer, first: ^bool, name, value: string) {
 	google.put_encoded(w, value)
 }
 
+// URLs built on this thread; only tests count.
+@(private, thread_local)
+url_builds: int
+
 // Writes into buffer and returns the used part; false when it does not fit.
 // cursor, when not empty, takes the place of --page-token.
 @(private)
 build_url :: proc(r: ^Request, cursor: string, buffer: []u8) -> (string, bool) {
+	when ODIN_TEST {url_builds += 1}
 	c := &COMMANDS[r.op]
 	w := google.Writer{buffer = buffer}
 	google.put(&w, "https://")

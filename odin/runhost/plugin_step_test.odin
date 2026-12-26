@@ -1,8 +1,205 @@
 #+test
 package runhost
 
+import "core:mem"
 import "core:testing"
+import fpl "../flowplan"
+import fr "../flowrun"
+import pr "../pluginrun"
+import pxl "../pluginexec/local"
+import px "../pluginexec"
 import sg "../stepgrant"
+
+@(private = "file")
+RESOLVE_PLAN :: `{"format":"noko-plan-2","id":"t","entryStepId":"s","nodes":[{"id":"s","kind":"literal","text":"hi"},{"id":"p","kind":"plugin","plugin":{"id":"acme/send"}}],"steps":[{"id":"s","nodeId":"s"},{"id":"p","nodeId":"p"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"p"}}]}`
+
+// A store whose target changes: every call after the first yields `later`.
+@(private = "file")
+Fake_Store :: struct {
+	calls:        int,
+	first, later: u8,
+}
+
+// The worker's own resolver and launch, which count what reaches them.
+@(private = "file")
+Fake_Worker :: struct {
+	digest:   u8,
+	resolves: int,
+	launches: int,
+	launched: [32]u8, // the program digest of the last launch
+}
+
+@(private = "file")
+HEX_A :: "0a00000000000000000000000000000000000000000000000000000000000000"
+
+@(private = "file")
+worker_resolve :: proc(ctx: rawptr, env: pxl.Env, want: px.Step_Want, target: ^pxl.Step_Target, a: mem.Allocator) -> px.Step_Refusal {
+	worker := (^Fake_Worker)(ctx)
+	worker.resolves += 1
+	// No arena: destroy_step_target then frees nothing. The texts are static.
+	target^ = {allocator = a}
+	target.digest[0] = worker.digest
+	target.facts = {plugin = "acme/send", action = "run", root = "/nonexistent", executable_digest = HEX_A}
+	return .None
+}
+
+@(private = "file")
+worker_launch :: proc(ctx: rawptr, request: pr.Request, a: mem.Allocator) -> (output: []u8, end: pr.End, status: pr.Status) {
+	worker := (^Fake_Worker)(ctx)
+	worker.launches += 1
+	worker.launched = request.digest
+	out, err := make([]u8, 2, a)
+	if err != nil {return nil, {}, .Not_Started}
+	copy(out, "{}")
+	return out, {kind = .Exited}, .Ended
+}
+
+@(private = "file")
+fake_resolve :: proc(ctx: rawptr, env: pxl.Env, want: px.Step_Want, target: ^pxl.Step_Target, a: mem.Allocator) -> px.Step_Refusal {
+	store := (^Fake_Store)(ctx)
+	store.calls += 1
+	target^ = {allocator = a}
+	target.digest[0] = store.first if store.calls == 1 else store.later
+	target.facts = {plugin = "acme/send", action = "run", root = "/nonexistent", executable_digest = HEX_A}
+	return .None
+}
+
+// Where the setup of the fixture is refused.
+@(private = "file")
+Setup_Fault :: enum u8 {None, Session, Guard_Path}
+
+@(private = "file")
+no_guard_path :: proc(ctx: rawptr, buf: ^[1100]u8) -> string {
+	return ""
+}
+
+@(private = "file")
+refuse_memory :: proc(
+	data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, loc := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	if mode == .Free || mode == .Free_All {return nil, nil}
+	return nil, .Out_Of_Memory
+}
+
+// What a resume does: resolve, compare the values with the grant, run the
+// preflight, fill the slot of the dispatched step and run its worker. `child` adds the subset
+// check of a child session against the root's approved values.
+@(private = "file")
+resume_keeps_the_approved_target :: proc(t: ^testing.T, later: u8, child: bool, fault := Setup_Fault.None) {
+	ad, code := admit_source(transmute([]u8)string(RESOLVE_PLAN), false, context.allocator)
+	if !testing.expect_value(t, code, "") {return}
+	sessions := context.allocator
+	if fault == .Session {sessions = mem.Allocator{refuse_memory, nil}}
+	s, session_err := new(Session, sessions)
+	if session_err != nil {
+		testing.expect_value(t, fault, Setup_Fault.Session)
+		admitted_release(&ad)
+		return
+	}
+	defer free(s, sessions)
+	store := Fake_Store{first = 0xa, later = later}
+	s.a = context.allocator
+	s.admitted, ad = ad, {} // the Session is the one owner from here
+	defer admitted_release(&s.admitted)
+	s.plan = admitted_plan(&s.admitted)
+	s.platform = {ctx = &store, resolve_plugin = fake_resolve}
+	if fault == .Guard_Path {s.platform.plugin_guard = no_guard_path}
+	s.req.plugin_dir = "/nonexistent"
+	defer plugin_release(s)
+	defer delete(s.targets)
+	approved: [32]u8
+	approved[0] = 0xa
+	value := sg.target_value("acme/send", approved)
+	values := [1][32]u8{value}
+	tree := Call_Tree{targets = values[:]}
+	frame: Call_Frame
+	frame.tree = &tree
+	if child {s.calls.frame = &frame}
+
+	out: Report
+	if !testing.expect(t, plugin_resolve(s, &out)) || !testing.expect(t, step_targets(s, &out)) {return}
+	testing.expect(t, len(s.targets) == 1 && s.targets[0] == value)
+	if !testing.expect(t, step_preflight(s, &out, true)) {return}
+	testing.expect_value(t, store.calls, 1)
+	at := -1
+	for i in 0 ..< s.plan.n_nodes {
+		if s.plugin.targets[i] != nil {at = i}
+	}
+	if !testing.expect(t, at >= 0) {return}
+	testing.expect_value(t, s.plugin.targets[at].digest[0], u8(0xa))
+	step := -1
+	for i in 0 ..< 2 {
+		sv, found := fpl.step(&s.admitted.handle, fpl.Step_Index(i))
+		if found && int(sv.node) == at {step = i}
+	}
+	if !testing.expect(t, step >= 0) {return}
+	// Before preparation: a refusal can leave the slot already filled.
+	defer if s.steps.plugins[0] != nil {free(s.steps.plugins[0], s.a)}
+	prepared := plugin_prepare(s, 0, {step = u32(step)})
+	if fault == .Guard_Path {
+		testing.expect(t, !prepared && s.steps.plugins[0] != nil)
+		return
+	}
+	if !testing.expect(t, prepared) {return}
+	slot := s.steps.plugins[0]
+	testing.expect(t, slot.target == s.plugin.targets[at])
+
+	// The production worker: it resolves once more and compares with the
+	// approved target before anything is launched.
+	worker := Fake_Worker{digest = later}
+	slot.seam = {ctx = &worker, resolve = worker_resolve, launch = worker_launch}
+	runner, runner_err := new(fr.Runner)
+	if !testing.expect(t, runner_err == nil) {return}
+	defer free(runner)
+	job, job_err := new(fr.Job)
+	if !testing.expect(t, job_err == nil) {return}
+	defer free(job)
+	// lifetime: the worker runs on this thread, so runner and job outlive it.
+	job.owner = runner
+	job.eff = {kind = .Plugin, input = "{}"}
+	plugin_work(slot, job)
+
+	testing.expect_value(t, store.calls, 1)
+	testing.expect_value(t, worker.resolves, 1)
+	text := string(job.out[:job.n])
+	if later == 0xa {
+		approved_program: [32]u8
+		approved_program[0] = 0x0a
+		testing.expect_value(t, worker.launches, 1)
+		testing.expect_value(t, worker.launched, approved_program)
+		testing.expect_value(t, job.status, fr.Status.Ok)
+		testing.expect_value(t, text, "{}")
+	} else {
+		testing.expect_value(t, worker.launches, 0)
+		testing.expect_value(t, job.status, fr.Status.Failed)
+		testing.expectf(t, job.command_failed && text == `{"status":"failed","plugin":"acme/send/run","reason":"changed"}`, "%s", text)
+	}
+}
+
+// Each refusal of the setup ends without a trap and with nothing left allocated.
+@(test)
+a_refused_plugin_setup_leaves_no_owner :: proc(t: ^testing.T) {
+	for fault in ([2]Setup_Fault{.Session, .Guard_Path}) {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		{
+			context.allocator = mem.tracking_allocator(&track)
+			resume_keeps_the_approved_target(t, 0xa, false, fault)
+		}
+		testing.expectf(t, len(track.allocation_map) == 0, "%v leaves %d allocations", fault, len(track.allocation_map))
+		testing.expectf(t, len(track.bad_free_array) == 0, "%v frees what it does not own", fault)
+	}
+}
+
+@(test)
+a_resume_keeps_the_targets_it_approved :: proc(t: ^testing.T) {
+	for later in ([2]u8{0xb, 0xa}) {
+		resume_keeps_the_approved_target(t, later, false)
+		resume_keeps_the_approved_target(t, later, true)
+	}
+}
 
 @(test)
 plugin_flags_leave_a_grant_for_the_next_parser :: proc(t: ^testing.T) {

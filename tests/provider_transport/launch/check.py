@@ -14,9 +14,11 @@ a name, connects, calls a provider, reads user configuration or touches the
 system trust store.
 """
 
+import contextlib
 import os
 import pathlib
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -36,7 +38,9 @@ CLEANUP_NS = 100_000_000  # kill to reap budget
 POLL_NS = 20_000_000  # one wait slice
 SLACK_NS = 5_000_000  # measurement slack of one 1 ms poll plus scheduling
 RUN_TIMEOUT = 60
+STARTUP_TRIES = 8  # a helper that was ready before the stall took hold
 BUILD_TIMEOUT = 600
+REAP_TIMEOUT = 10  # a killed probe leader
 
 OPEN_EVIDENCE = (
     "real helper stalled between its reply and its exit (needs a helper branch; covered only by the simulated Exit_Stall package test)",
@@ -174,23 +178,85 @@ def show(mode, name, d):
         log(f"  {mode}/{name} detection after end: {(base - t['end_ns']) / 1e6:.2f} ms")
 
 
-def bounds(mode, name, d, deadline_stop, missed_worker):
-    """Asserts every sample against the end, polling and 100 ms limits."""
+def bound_problems(d, deadline_stop, missed_worker):
+    """What one sample misses of the end, polling and 100 ms limits."""
     t = timing(d)
-    if not expect(t["detect_ns"] > 0, f"{mode}/{name}: no detection recorded"):
-        return
-    show(mode, name, d)
+    if t["detect_ns"] <= 0:
+        return ["no detection recorded"]
+    bad = []
     if deadline_stop:
         late = t["detect_ns"] - t["end_ns"]
-        expect(late <= POLL_NS + SLACK_NS, f"{mode}/{name}: detected {late / 1e6:.2f} ms after the end")
-        expect(late >= -SLACK_NS, f"{mode}/{name}: detected before the end")
+        if late > POLL_NS + SLACK_NS:
+            bad.append(f"detected {late / 1e6:.2f} ms after the end")
+        if late < -SLACK_NS:
+            bad.append("detected before the end")
     if t["reap_ns"]:
-        expect(t["kill_ns"] >= t["detect_ns"], f"{mode}/{name}: kill before detection")
-        expect(t["reap_ns"] - t["detect_ns"] <= CLEANUP_NS, f"{mode}/{name}: reap took {(t['reap_ns'] - t['detect_ns']) / 1e6:.2f} ms")
+        if t["kill_ns"] < t["detect_ns"]:
+            bad.append("kill before detection")
+        if t["reap_ns"] - t["detect_ns"] > CLEANUP_NS:
+            bad.append(f"reap took {(t['reap_ns'] - t['detect_ns']) / 1e6:.2f} ms")
     span = t["return_ns"] - t["detect_ns"]
-    expect(span <= CLEANUP_NS + SLACK_NS, f"{mode}/{name}: owner returned after {span / 1e6:.2f} ms")
-    if missed_worker:
-        expect(span >= CLEANUP_NS, f"{mode}/{name}: a blocked worker must be reported as a missed bound, owner returned after {span / 1e6:.2f} ms")
+    if span > CLEANUP_NS + SLACK_NS:
+        bad.append(f"owner returned after {span / 1e6:.2f} ms")
+    if missed_worker and span < CLEANUP_NS:
+        bad.append(f"a blocked worker must be reported as a missed bound, owner returned after {span / 1e6:.2f} ms")
+    return bad
+
+
+def bounds(mode, name, d, deadline_stop, missed_worker):
+    """Asserts every sample against the end, polling and 100 ms limits."""
+    if timing(d)["detect_ns"] > 0:
+        show(mode, name, d)
+    for problem in bound_problems(d, deadline_stop, missed_worker):
+        fail(f"{mode}/{name}: {problem}")
+
+
+def startup_problems(d):
+    """A startup stall sample: a timeout with a confirmed stall, the child reaped in order."""
+    if d.get("status") != "Timeout":
+        return [f"status {d.get('status')}"]
+    if d.get("stalled") != "true":
+        return ["timed out without a confirmed stall"]
+    t = timing(d)
+    bad = bound_problems(d, True, False)
+    order = ("admit_ns", "detect_ns", "kill_ns", "reap_ns")
+    if not all(0 < t[a] <= t[b] for a, b in zip(order, order[1:])):
+        bad.append("admission, detection, kill and reap are out of order or missing")
+    if t["invalidate_ns"] < t["detect_ns"] or t["return_ns"] < t["detect_ns"]:
+        bad.append("invalidation or return before detection")
+    return bad
+
+
+def startup_stall(sample):
+    """Takes samples until one stalled the startup. Returns (that sample, problems).
+    Only an Ok status is a scheduling miss; anything else ends the case."""
+    for _ in range(STARTUP_TRIES):
+        d = sample()
+        if d.get("status") != "Ok":
+            return d, startup_problems(d)
+    return None, [f"no startup stall sample in {STARTUP_TRIES} attempts"]
+
+
+def startup_controls():
+    """The judge of the startup stall against records that prove nothing."""
+    ms = 1_000_000
+    good = {"status": "Timeout", "stalled": "true", "admit_ns": 1 * ms, "end_ns": 600 * ms, "detect_ns": 601 * ms,
+            "invalidate_ns": 601 * ms, "kill_ns": 602 * ms, "reap_ns": 603 * ms, "return_ns": 604 * ms}
+    good = {k: str(v) for k, v in good.items()}
+    refused = {
+        "missing status": {k: v for k, v in good.items() if k != "status"},
+        "allocation": dict(good, status="Allocation"),
+        "launch failed": dict(good, status="Launch_Failed"),
+        "unstalled timeout": dict(good, stalled="false"),
+        "unreaped child": dict(good, reap_ns="0"),
+        "repeated early success": dict(good, status="Ok"),
+    }
+    for name, record in refused.items():
+        _, problems = startup_stall(lambda: record)
+        expect(bool(problems), f"startup stall control: {name} was accepted")
+    records = iter([dict(good, status="Ok"), good])
+    found, problems = startup_stall(lambda: next(records))
+    expect(found == good and not problems, f"startup stall control: a measured sample was refused {problems}")
 
 
 def scenario(mode, host, scratch, env, name, timeout=RUN_TIMEOUT, watch=False):
@@ -231,11 +297,11 @@ def native_scenarios(mode, host, scratch, env):
         expect(int(d.get("reap_ns", "0")) > 0, f"{mode}/{name}: the stalled helper was not reaped")
         bounds(mode, name, d, True, False)
 
-    r, d = scenario(mode, host, scratch, env, "stall_startup")
-    if d.get("status") == "Timeout":
-        bounds(mode, "stall_startup", d, True, False)
-    else:
-        log(f"{mode}/stall_startup: the helper started before the stall took hold (status {d.get('status')}), no bound sampled")
+    d, problems = startup_stall(lambda: scenario(mode, host, scratch, env, "stall_startup")[1])
+    if d is not None and timing(d)["detect_ns"] > 0:
+        show(mode, "stall_startup", d)
+    for problem in problems:
+        fail(f"{mode}/stall_startup: {problem}")
 
     expiry(mode, host, scratch, env)
 
@@ -253,6 +319,145 @@ def expiry(mode, host, scratch, env):
         life = gone[0] - reserved
         log(f"  {mode}/expiry: unused helper expired {life:.2f} s after reservation")
         expect(4.5 <= life <= 5.6, f"{mode}/expiry: expired after {life:.2f} s, want 5 s")
+
+
+def release_probe(proc, ends, killpg, report):
+    """Closes each channel end still ours and, only while the leader is unreaped
+    and its group id therefore still ours, kills that group and reaps the
+    leader. Every step is tried on its own. What fails is reported, never raised,
+    so the failure that brought us here stays."""
+    for end in ends:
+        if end is None:
+            continue
+        try:
+            end.close()
+        except OSError as exc:
+            report(f"direct probe: a channel end did not close: {type(exc).__name__}")
+    if proc is None or proc.returncode is not None:
+        return
+    try:
+        killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError as exc:
+        report(f"direct probe: process {proc.pid} was not signaled: {type(exc).__name__}")
+    try:
+        proc.wait(timeout=REAP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        report(f"direct probe: process {proc.pid} was not reaped in {REAP_TIMEOUT} s")
+    except OSError as exc:
+        report(f"direct probe: waiting for process {proc.pid} failed: {type(exc).__name__}")
+
+
+@contextlib.contextmanager
+def owned_probe(spawn, channel, pair=socket.socketpair, killpg=os.killpg, report=fail):
+    """One direct probe. `spawn(child_end)` starts it in its own group. Yields
+    (process, our end) and releases both on every way out, also when the channel
+    setup, the start, the exchange or a wait raised."""
+    mine = theirs = proc = None
+    try:
+        if channel:
+            mine, theirs = pair()
+        proc = spawn(theirs)
+        if theirs is not None:
+            # The child's alone, so an early exit reads as EOF. Given up before
+            # the close, so no cleanup retries a number that may be reused.
+            child_end, theirs = theirs, None
+            child_end.close()
+        yield proc, mine
+    finally:
+        release_probe(proc, (mine, theirs), killpg, report)
+
+
+class RecordedEnd:
+    def __init__(self, broken=False):
+        self.broken = broken
+        self.closes = 0
+
+    def close(self):
+        self.closes += 1
+        if self.broken:
+            raise OSError("broken close")
+
+
+class RecordedProbe:
+    """A process double. `waits` holds one outcome per wait: an exit status,
+    None for a timeout or an exception to raise."""
+
+    def __init__(self, waits):
+        self.pid = 4242
+        self.returncode = None
+        self.waits = list(waits)
+        self.timeouts = []
+
+    def wait(self, timeout=None):
+        self.timeouts.append(timeout)
+        outcome = self.waits.pop(0)
+        if outcome is None:
+            raise subprocess.TimeoutExpired("probe", timeout)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        self.returncode = outcome
+        return outcome
+
+
+def probe_controls():
+    """owned_probe against a refused start, a broken exchange, waits that time
+    out and every cleanup step that can fail."""
+    def drive(waits, refuse=False, exchange_error=False, broken=(), signal_error=False):
+        ends = [RecordedEnd(0 in broken), RecordedEnd(1 in broken)]
+        proc = RecordedProbe(waits)
+        signals, reports = [], []
+
+        def spawn(_):
+            if refuse:
+                raise OSError("refused start")
+            return proc
+
+        def killpg(pid, sig):
+            signals.append((pid, sig))
+            if signal_error:
+                raise PermissionError("refused signal")
+
+        raised = None
+        try:
+            with owned_probe(spawn, True, pair=lambda: tuple(ends), killpg=killpg,
+                             report=reports.append) as (child, _):
+                if exchange_error:
+                    raise ConnectionError("broken exchange")
+                child.wait(timeout=20)
+        except subprocess.TimeoutExpired as exc:
+            raised = (type(exc), exc.timeout)
+        except OSError as exc:
+            raised = (type(exc), str(exc))
+        return (raised, [end.closes for end in ends], signals, proc.timeouts, proc.returncode,
+                len(reports))
+
+    killed = [(4242, signal.SIGKILL)]
+    timed_out = (subprocess.TimeoutExpired, 20)
+    refused = (OSError, "refused start")
+    once, late = [1, 1], [20, REAP_TIMEOUT]
+    wanted = {
+        "clean exit": (drive([0]), (None, once, [], [20], 0, 0)),
+        "refused start": (drive([], refuse=True), (refused, once, [], [], None, 0)),
+        "broken exchange": (drive([-9], exchange_error=True),
+                            ((ConnectionError, "broken exchange"), once, killed, [REAP_TIMEOUT], -9, 0)),
+        "wait timeout": (drive([None, -9]), (timed_out, once, killed, late, -9, 0)),
+        "unreapable": (drive([None, None]), (timed_out, once, killed, late, None, 1)),
+        "close fails during a timeout": (drive([None, -9], broken=(0,)), (timed_out, once, killed, late, -9, 1)),
+        "close fails with both ends owned": (drive([], refuse=True, broken=(0,)),
+                                             (refused, once, [], [], None, 1)),
+        "both closes fail": (drive([], refuse=True, broken=(0, 1)), (refused, once, [], [], None, 2)),
+        "close fails after success": (drive([0], broken=(0,)), (None, once, [], [20], 0, 1)),
+        "signal fails": (drive([None, -9], signal_error=True), (timed_out, once, killed, late, -9, 1)),
+        "cleanup wait fails": (drive([None, OSError("broken wait")]),
+                               (timed_out, once, killed, late, None, 1)),
+        # The child end is given up before its close, which is then not retried.
+        "child end does not close": (drive([-9], broken=(1,)),
+                                     ((OSError, "broken close"), once, killed, [REAP_TIMEOUT], -9, 0)),
+    }
+    for name, (got, want) in wanted.items():
+        expect(got == want, f"probe ownership control {name}: {got}, want {want}")
 
 
 def challenge(pid, gen=1):
@@ -283,15 +488,25 @@ def direct(mode, host, scratch):
                                 stderr=subprocess.DEVNULL, env=env, close_fds=chan is None,
                                 preexec_fn=pre, start_new_session=True)
 
+    def reply_of(mine):
+        mine.settimeout(10)
+        try:
+            return mine.recv(64)
+        except OSError:
+            return b""
+
     # Wrong mode and extra arguments never reach ordinary dispatch.
     for args in (["--noko-trust-helper-v1", "extra"], ["--noko-trust-helper-v2"], ["--noko-trust-helper"], ["x", "--noko-trust-helper-v1"]):
-        p = run(args)
-        code = p.wait(timeout=20)
+        with owned_probe(lambda _, args=args: run(args), False) as (p, _):
+            code = p.wait(timeout=20)
         expect(code == 2, f"{mode}/direct {args}: exit {code}, want 2")
     # No channel on descriptor 3.
-    p = run(["--noko-trust-helper-v1"])
-    code = p.wait(timeout=20)
+    with owned_probe(lambda _: run(["--noko-trust-helper-v1"]), False) as (p, _):
+        code = p.wait(timeout=20)
     expect(code == 3, f"{mode}/direct without a channel: exit {code}, want 3")
+
+    def with_channel(theirs, env=clean):
+        return run(["--noko-trust-helper-v1"], chan=theirs, env=env)
 
     # A fabricated channel with a forged parent never gets an acknowledgement.
     cases = {
@@ -302,45 +517,28 @@ def direct(mode, host, scratch):
         "zero generation": (challenge(os.getpid(), 0), 4),
     }
     for name, (data, want) in cases.items():
-        mine, theirs = socket.socketpair()
-        p = run(["--noko-trust-helper-v1"], chan=theirs)
-        theirs.close()
-        try:
-            mine.sendall(data)
-            if name == "short challenge":
-                mine.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass  # an early child exit is judged by its status below
-        mine.settimeout(10)
-        try:
-            reply = mine.recv(64)
-        except OSError:
-            reply = b""
-        code = p.wait(timeout=20)
-        mine.close()
+        with owned_probe(with_channel, True) as (p, mine):
+            try:
+                mine.sendall(data)
+                if name == "short challenge":
+                    mine.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass  # an early child exit is judged by its status below
+            reply = reply_of(mine)
+            code = p.wait(timeout=20)
         expect(code == want, f"{mode}/direct {name}: exit {code}, want {want}")
         expect(reply == b"", f"{mode}/direct {name}: the helper answered a forged channel")
     # A valid channel with an injected variable is refused before any read.
-    mine, theirs = socket.socketpair()
-    p = run(["--noko-trust-helper-v1"], chan=theirs, env={"NOKO_SECRET_MARKER": "1"})
-    theirs.close()
-    mine.settimeout(10)
-    try:
-        reply = mine.recv(64)
-    except OSError:
-        reply = b""
-    code = p.wait(timeout=20)
-    mine.close()
+    with owned_probe(lambda theirs: with_channel(theirs, {"NOKO_SECRET_MARKER": "1"}), True) as (p, mine):
+        reply = reply_of(mine)
+        code = p.wait(timeout=20)
     expect(code == 3, f"{mode}/direct injected environment: exit {code}, want 3")
     expect(reply == b"", f"{mode}/direct injected environment: the helper answered")
     # No challenge at all ends by the helper's own startup bound.
-    mine, theirs = socket.socketpair()
     began = time.monotonic()
-    p = run(["--noko-trust-helper-v1"], chan=theirs)
-    theirs.close()
-    code = p.wait(timeout=20)
-    waited = time.monotonic() - began
-    mine.close()
+    with owned_probe(with_channel, True) as (p, _):
+        code = p.wait(timeout=20)
+        waited = time.monotonic() - began
     expect(code == 4 and 1.5 <= waited <= 4.0, f"{mode}/direct silent channel: exit {code} after {waited:.2f} s")
     log(f"{mode}/direct: negative cases checked")
 
@@ -356,6 +554,8 @@ def main():
         if k.endswith(("_API_KEY", "_TOKEN", "_SECRET")):
             del env[k]
     log(f"scratch {scratch}")
+    startup_controls()
+    probe_controls()
     if sys.platform != "darwin":
         fail("the Darwin trust launch can only be accepted on Darwin")
     else:

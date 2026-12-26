@@ -297,10 +297,10 @@ parse_container :: proc(p: ^Pool, buf: []u8, pos: ^int, depth: int, kind: Kind) 
 	}
 	first := len(p.kids)
 	if count > 0 {
-		if err := reserve(&p.kids, first + count); err != nil {
+		if !reserve_more(&p.kids, count) {
 			return 0, no_memory()
 		}
-		if _, err := append(&p.kids, ..p.pending[mark:]); err != nil {
+		if n, err := append(&p.kids, ..p.pending[mark:]); err != nil || n != count {
 			return 0, no_memory()
 		}
 	}
@@ -426,7 +426,7 @@ decode_string :: proc(src: []u8, out: ^[dynamic]u8) -> bool {
 	}
 	body := src[1:len(src) - 1]
 	// The result is never longer than the token body.
-	if err := reserve(out, len(out) + len(body) + 1); err != nil {
+	if !reserve_more(out, len(body) + 1) {
 		return false
 	}
 	if src[0] == '<' {

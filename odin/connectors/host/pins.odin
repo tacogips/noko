@@ -111,8 +111,47 @@ fingerprint_impl :: proc(route: catalog.Route) -> Digest {
 	return h_final(&h)
 }
 
+// The source fingerprints of one listing, so the rows that link the same sources hash
+// them once. It lives for one call; nothing is kept between calls.
+@(private)
+Pin_Cache :: struct {
+	adapter, impl:           [2]Digest, // by release 1 or 2, and by document or PDF route
+	have_adapter, have_impl: [2]bool,
+	adapter_hashes:          int,
+	impl_hashes:             int,
+}
+
+@(private = "file")
+cached_adapter :: proc(cache: ^Pin_Cache, release: u32) -> Digest {
+	if cache == nil {return fingerprint_adapter(release)}
+	i := 0 if release == 1 else 1
+	if !cache.have_adapter[i] {
+		cache.adapter[i] = fingerprint_adapter(release)
+		cache.have_adapter[i] = true
+		cache.adapter_hashes += 1
+	}
+	return cache.adapter[i]
+}
+
+@(private = "file")
+cached_impl :: proc(cache: ^Pin_Cache, route: catalog.Route) -> Digest {
+	if cache == nil {return fingerprint_impl(route)}
+	i := 1 if route == .Pdf_Info else 0
+	if !cache.have_impl[i] {
+		cache.impl[i] = fingerprint_impl(route)
+		cache.have_impl[i] = true
+		cache.impl_hashes += 1
+	}
+	return cache.impl[i]
+}
+
 // Canonical manifest digest of one registration with the vendor revision it links.
 manifest_pin :: proc(r: catalog.Registration, vendor: string) -> Digest {
+	return manifest_of(r, vendor, nil)
+}
+
+@(private = "file")
+manifest_of :: proc(r: catalog.Registration, vendor: string, cache: ^Pin_Cache) -> Digest {
 	h: Hasher
 	hasher_init(&h)
 	h_text(&h, PIN_DOMAIN)
@@ -133,8 +172,8 @@ manifest_pin :: proc(r: catalog.Registration, vendor: string) -> Digest {
 	h_u64(&h, r.input_ceiling)
 	h_u64(&h, r.output_ceiling)
 	h_u64(&h, catalog.ENCODED_OUTPUT_BYTES)
-	fa := fingerprint_adapter(r.release)
-	fi := fingerprint_impl(r.route)
+	fa := cached_adapter(cache, r.release)
+	fi := cached_impl(cache, r.route)
 	h_bytes(&h, fa[:])
 	h_bytes(&h, fi[:])
 	h_text(&h, vendor)
@@ -153,7 +192,12 @@ locked_vendor :: proc() -> string {
 }
 
 locked_pin :: proc(id: string, release: u32) -> (d: Digest, ok: bool) {
-	rest := PINS_LOCK
+	return locked_pin_in(PINS_LOCK, id, release)
+}
+
+@(private = "file")
+locked_pin_in :: proc(lock, id: string, release: u32) -> (d: Digest, ok: bool) {
+	rest := lock
 	for len(rest) > 0 {
 		line := next_line(&rest)
 		f, n := split_fields(line)
@@ -169,10 +213,27 @@ locked_pin :: proc(id: string, release: u32) -> (d: Digest, ok: bool) {
 computed_pin :: proc(id: string, release: u32) -> (d: Digest, ok: bool) {
 	r, rok := catalog.registration_lookup(id, release)
 	if !rok {return {}, false}
-	vendor := VENDOR_NONE
-	if r.route == .Pdf_Info {vendor = locked_vendor()}
+	vendor := linked_vendor(r)
 	if len(vendor) == 0 {return {}, false}
 	return manifest_pin(r, vendor), true
+}
+
+// Empty when the route needs a revision that the lock does not name.
+@(private = "file")
+linked_vendor :: proc(r: catalog.Registration) -> string {
+	if r.route == .Pdf_Info {return locked_vendor()}
+	return VENDOR_NONE
+}
+
+// What one row of a listing says: the recomputed pin, zero when it cannot be computed,
+// and whether `lock` names the same. `lock` is PINS_LOCK except in tests.
+@(private)
+listed_pin :: proc(r: catalog.Registration, lock: string, cache: ^Pin_Cache) -> (pin: Digest, verified: bool) {
+	vendor := linked_vendor(r)
+	if len(vendor) == 0 {return {}, false}
+	pin = manifest_of(r, vendor, cache)
+	expected, ok := locked_pin_in(lock, r.id, r.release)
+	return pin, ok && expected == pin
 }
 
 // The pin of one linked revision, accepted only when it equals the immutable table.

@@ -2,7 +2,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:sys/posix"
 import "core:testing"
 
@@ -40,7 +40,7 @@ v2_build_image :: proc(header: rs.Header, header_contract: Contract, records: []
 
 // Reserve, Dispatch and the reconcile decision for one literal step.
 @(private)
-v2_records :: proc(t: ^testing.T, plan: ^fr.Plan, h: rs.Header) -> (records: [3]rs.Record, ok: bool) {
+v2_records :: proc(t: ^testing.T, plan: ^fc.Plan, h: rs.Header) -> (records: [3]rs.Record, ok: bool) {
 	a, b := new(rs.Workspace), new(rs.Workspace)
 	defer free(a)
 	defer free(b)
@@ -118,9 +118,9 @@ v2_codec_keeps_version_one_bytes_and_separates_versions :: proc(t: ^testing.T) {
 
 @(test)
 v2_images_reject_mixed_versions_and_forged_decisions :: proc(t: ^testing.T) {
-	plan, code := fr.plan_compile(transmute([]u8)string(V2_SINGLE), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(V2_SINGLE), context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	h := v2_header()
 	records, ok := v2_records(t, plan, h)
 	if !ok {return}
@@ -181,7 +181,7 @@ v2_images_reject_mixed_versions_and_forged_decisions :: proc(t: ^testing.T) {
 
 // Reserve, Dispatch and the live loss event for one literal step.
 @(private)
-v2_loss_records :: proc(t: ^testing.T, plan: ^fr.Plan, h: rs.Header) -> (records: [3]rs.Record, ok: bool) {
+v2_loss_records :: proc(t: ^testing.T, plan: ^fc.Plan, h: rs.Header) -> (records: [3]rs.Record, ok: bool) {
 	a, b := new(rs.Workspace), new(rs.Workspace)
 	defer free(a)
 	defer free(b)
@@ -201,9 +201,9 @@ v2_loss_records :: proc(t: ^testing.T, plan: ^fr.Plan, h: rs.Header) -> (records
 
 @(test)
 v2_loss_event_has_versioned_wire_form_and_replays :: proc(t: ^testing.T) {
-	plan, code := fr.plan_compile(transmute([]u8)string(V2_SINGLE), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(V2_SINGLE), context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	h := v2_header()
 	records, ok := v2_loss_records(t, plan, h)
 	if !ok {return}
@@ -240,7 +240,7 @@ v2_loss_event_has_versioned_wire_form_and_replays :: proc(t: ^testing.T) {
 	_, _, reason = replay_image(legacy, h, plan, 0, {}, nil, nil, a, b)
 	testing.expect(t, reason != .None)
 
-	check :: proc(t: ^testing.T, h: rs.Header, plan: ^fr.Plan, a, b: ^rs.Workspace, name: string, recs: []rs.Record, envelope_ok: bool) {
+	check :: proc(t: ^testing.T, h: rs.Header, plan: ^fc.Plan, a, b: ^rs.Workspace, name: string, recs: []rs.Record, envelope_ok: bool) {
 		data, made := v2_build_image(h, .V2, recs, .V2, -1, .V2)
 		if !testing.expect(t, made) {return}
 		defer delete(data)
@@ -280,7 +280,7 @@ V2_Rig :: struct {
 	token: u64,
 	root: posix.FD,
 	meta: Metadata,
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	h: rs.Header,
 	binding: Binding,
 	a, b, head, scratch: ^rs.Workspace,
@@ -292,7 +292,7 @@ v2_start :: proc(t: ^testing.T, r: ^V2_Rig, json: string, contract: Contract) ->
 	root, meta, ok := coverage_root(t, &r.owner, &r.token, "v2r")
 	if !ok {return false}
 	r.root, r.meta = root, meta
-	plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return false}
 	r.plan = plan
 	r.h = v2_header()
@@ -316,7 +316,7 @@ v2_finish :: proc(r: ^V2_Rig) {
 	}
 	free(r.a)
 	free(r.b)
-	if r.plan != nil {fr.plan_release(&r.plan)}
+	if r.plan != nil {fc.plan_release(&r.plan)}
 }
 
 @(private)

@@ -1,7 +1,7 @@
 package runstate
 
 import "core:mem"
-import fr "../flowrun"
+import fc "../flowcore"
 
 // Host owned cache of one durable window (docs/migration/noko-window-durable.md,
 // One committed cursor). The cache is never serialized and holds no pointer into
@@ -14,11 +14,11 @@ import fr "../flowrun"
 // `window_cache_clear` wipes the committed bytes and keeps the allocation.
 // `window_cache_release` wipes everything and frees. Both are safe to repeat.
 
-WINDOW_CACHE_BYTES :: fr.WINDOW_MAX_ITEMS * fr.MAX_TEXT_BYTES
+WINDOW_CACHE_BYTES :: fc.WINDOW_MAX_ITEMS * fc.MAX_TEXT_BYTES
 
 Window_Cache :: struct {
 	cursor:      Window_Cursor,
-	refs:        [fr.WINDOW_MAX_ITEMS]Ref, // size zero means the index is not committed
+	refs:        [fc.WINDOW_MAX_ITEMS]Ref, // size zero means the index is not committed
 	data:        []u8,                     // WINDOW_CACHE_BYTES once initialized
 	source_step: u32,
 	opened:      bool,                     // the source completed and the window is pinned
@@ -36,10 +36,10 @@ window_cache_init :: proc(c: ^Window_Cache, a: mem.Allocator) -> bool {
 // Wipes every committed item and the cursor. The allocation stays.
 window_cache_clear :: proc(c: ^Window_Cache) {
 	if c == nil {return}
-	for i in 0 ..< fr.WINDOW_MAX_ITEMS {
+	for i in 0 ..< fc.WINDOW_MAX_ITEMS {
 		size := int(c.refs[i].size)
-		if size > 0 && size <= fr.MAX_TEXT_BYTES && len(c.data) >= (i + 1) * fr.MAX_TEXT_BYTES {
-			mem.zero_explicit(raw_data(c.data[i * fr.MAX_TEXT_BYTES:]), size)
+		if size > 0 && size <= fc.MAX_TEXT_BYTES && len(c.data) >= (i + 1) * fc.MAX_TEXT_BYTES {
+			mem.zero_explicit(raw_data(c.data[i * fc.MAX_TEXT_BYTES:]), size)
 		}
 	}
 	data, a := c.data, c.a
@@ -59,14 +59,14 @@ window_cache_release :: proc(c: ^Window_Cache) {
 window_cache_copy :: proc(dst, src: ^Window_Cache) -> bool {
 	if dst == nil || src == nil || dst == src || len(dst.data) != WINDOW_CACHE_BYTES || len(src.data) != WINDOW_CACHE_BYTES {return false}
 	window_cache_clear(dst)
-	for i in 0 ..< fr.WINDOW_MAX_ITEMS {
+	for i in 0 ..< fc.WINDOW_MAX_ITEMS {
 		size := int(src.refs[i].size)
-		if size > fr.MAX_TEXT_BYTES {
+		if size > fc.MAX_TEXT_BYTES {
 			window_cache_clear(dst)
 			return false
 		}
 		if size > 0 {
-			at := i * fr.MAX_TEXT_BYTES
+			at := i * fc.MAX_TEXT_BYTES
 			copy(dst.data[at:][:size], src.data[at:][:size])
 		}
 	}
@@ -77,20 +77,20 @@ window_cache_copy :: proc(dst, src: ^Window_Cache) -> bool {
 // The committed bytes of item i, borrowed until the cache changes. Nil when the
 // index is not committed.
 window_cache_item :: proc(c: ^Window_Cache, i: u32) -> []u8 {
-	if c == nil || i >= fr.WINDOW_MAX_ITEMS || len(c.data) != WINDOW_CACHE_BYTES {return nil}
+	if c == nil || i >= fc.WINDOW_MAX_ITEMS || len(c.data) != WINDOW_CACHE_BYTES {return nil}
 	size := int(c.refs[i].size)
-	if size == 0 || size > fr.MAX_TEXT_BYTES {return nil}
-	return c.data[int(i) * fr.MAX_TEXT_BYTES:][:size]
+	if size == 0 || size > fc.MAX_TEXT_BYTES {return nil}
+	return c.data[int(i) * fc.MAX_TEXT_BYTES:][:size]
 }
 
 // Stores one item once. A second store of an index is refused, so equal values
 // from different indices stay distinct and no index is rewritten.
 @(private)
 window_cache_store :: proc(c: ^Window_Cache, i: u32, bytes: []u8, ref: Ref) -> bool {
-	if c == nil || i >= fr.WINDOW_MAX_ITEMS || len(c.data) != WINDOW_CACHE_BYTES ||
-	   len(bytes) == 0 || len(bytes) > fr.MAX_TEXT_BYTES || ref.size != u32(len(bytes)) ||
+	if c == nil || i >= fc.WINDOW_MAX_ITEMS || len(c.data) != WINDOW_CACHE_BYTES ||
+	   len(bytes) == 0 || len(bytes) > fc.MAX_TEXT_BYTES || ref.size != u32(len(bytes)) ||
 	   c.refs[i].size != 0 {return false}
-	copy(c.data[int(i) * fr.MAX_TEXT_BYTES:], bytes)
+	copy(c.data[int(i) * fc.MAX_TEXT_BYTES:], bytes)
 	c.refs[i] = ref
 	return true
 }
@@ -101,17 +101,17 @@ window_cache_store :: proc(c: ^Window_Cache, i: u32, bytes: []u8, ref: Ref) -> b
 window_cache_verify :: proc(s: ^Workspace, c: ^Window_Cache) -> bool {
 	if s == nil || c == nil || s.revision == 0 || len(c.data) != WINDOW_CACHE_BYTES {return false}
 	if !c.opened {
-		return c.cursor == Window_Cursor{} && c.refs == [fr.WINDOW_MAX_ITEMS]Ref{}
+		return c.cursor == Window_Cursor{} && c.refs == [fc.WINDOW_MAX_ITEMS]Ref{}
 	}
 	w := &c.cursor.window
 	if w.phase == .Idle {return false}
 	// A finished join clears the wave. Only a successful run reaches it.
 	if w.phase == .Closed {return s.terminal.cause == .Succeeded}
-	if w.n > fr.WINDOW_MAX_ITEMS || !fr.window_invariant(w) {return false}
+	if w.n > fc.WINDOW_MAX_ITEMS || !fc.window_invariant(w) {return false}
 	done: u32
-	for i in 0 ..< u32(fr.WINDOW_MAX_ITEMS) {
+	for i in 0 ..< u32(fc.WINDOW_MAX_ITEMS) {
 		ref := c.refs[i]
-		if i >= w.n || !fr.window_committed(w, i) {
+		if i >= w.n || !fc.window_committed(w, i) {
 			if ref != (Ref{}) {return false}
 			continue
 		}

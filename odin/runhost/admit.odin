@@ -1,3 +1,4 @@
+#+private
 package runhost
 
 // Single shared admission point for durable file plans. Create, hydration
@@ -11,6 +12,52 @@ import fr "../flowrun"
 import local "../flowplan/local"
 import ph "../planhost"
 import "core:mem"
+
+// This file is the only one in runhost that imports planhost (the reviewed
+// admission dependency of odin/planhost/tests/review_persist_deps.py). The rest
+// of the package names the caller inputs and the source open through these, and
+// an importer of runhost gets them from planhost, not from here.
+// A constant alias takes no attribute, so the file tag above keeps the types and
+// limits package-private. Neither hides a procedure alias (it stays the exported
+// planhost entity), so the procedures are forwarded.
+Input_Set              :: ph.Input_Set
+Inputs                 :: ph.Inputs
+Input_Error            :: ph.Input_Error
+MAX_INPUT_BINDINGS     :: ph.MAX_INPUT_BINDINGS
+MAX_INPUT_DEPENDENCIES :: ph.MAX_INPUT_DEPENDENCIES
+
+// lifetime: the set borrows name, value and id from the caller.
+@(private)
+input_add_binding :: proc(s: ^Input_Set, name, value: string) -> Input_Error {
+	return ph.input_add_binding(s, name, value)
+}
+
+@(private)
+input_add_dependency :: proc(s: ^Input_Set, id: string) -> Input_Error {
+	return ph.input_add_dependency(s, id)
+}
+
+// lifetime: the view borrows the set.
+@(private)
+input_view :: proc(s: ^Input_Set) -> Inputs {
+	return ph.input_view(s)
+}
+
+@(private)
+check_inputs :: proc "contextless" (in_: Inputs) -> Input_Error {
+	return ph.check_inputs(in_)
+}
+
+// The caller owns a successful plan.
+@(private)
+source_open :: proc(source: []u8, bindings: []fpl.Binding, caps: fpl.Capabilities, a: mem.Allocator) -> (fpl.Plan, fpl.Diagnostic) {
+	return ph.open(source, bindings, caps, a)
+}
+
+@(private)
+source_run_caps :: proc(agent, command: bool, workflow := false) -> fpl.Capabilities {
+	return ph.run_caps(agent, command, workflow)
+}
 
 @(private)
 Admitted :: struct {

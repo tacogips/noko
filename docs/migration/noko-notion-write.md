@@ -60,7 +60,7 @@ Sources: `crates/plugins/notion/write/src/*`, `core/src/{catalog,lib}.rs`, `bins
 13. **Input of `publishPage` is at most 4 MiB.** Rust took it as one argument, which macOS limits to 1 MiB.
 14. **`sendFileUpload` and `sendAttachmentUpload` stay refused** and name `uploadLocalFile`. They never worked.
 15. **`ensurePagePath` works** and has its own output.
-16. **Found while implementing.** A composite command checks the permission once before its first file or request, so that a read-only account sends nothing at all. `failedUploads` and `uploadedFiles` are in order of first use in the blocks, not sorted by path. A write whose output cannot be built for lack of memory prints a fixed `MEMORY` failure with `outcome` `unknown`. A failed attachment that ends the command never leaves `outcome` `unknown`, since an upload that no page uses changes nothing of the user's. `resolve` reads through all the children sent with a parent. `Dir`, `Files` and `MAX_DIRS` are declared in `upload.odin` for both platforms.
+16. **Found while implementing.** Every write command requires a known account that may write before its first file or request, also a publish with nothing to send, so that a missing, revoked, rejected, damaged or read-only account sends nothing at all. `failedUploads` and `uploadedFiles` are in order of first use in the blocks, not sorted by path. A write whose output cannot be built for lack of memory prints a fixed `MEMORY` failure with `outcome` `unknown`. A failed attachment that ends the command never leaves `outcome` `unknown`, since an upload that no page uses changes nothing of the user's. `resolve` reads through all the children sent with a parent. `Dir`, `Files` and `MAX_DIRS` are declared in `upload.odin` for both platforms.
 
 ## 3. Invariants
 
@@ -341,7 +341,9 @@ All of `blocks.odin` works on compact text and never reads a number.
 ```odin
 Block :: struct {
 	kind:     string,  // raw text between the quotes
-	head:     string,  // {OUTER,"KIND":{INNER    then }}  or  ,"children":[...]}}
+	head:     string,  // {OUTER,"KIND":{INNER up to the rich text list
+	rich:     string,  // "rich_text":[...] or empty
+	tail:     string,  // the rest of INNER; then }}  or  ,"children":[...]}}
 	bare:     bool,    // INNER is empty, so no comma before "children"
 	children: []Block, // slice of a finished list; its elements do not move any more
 	up:       ^Block,  // lifetime: the tree's arena; nil for a root
@@ -364,6 +366,8 @@ Tree       :: struct {roots: []Block, jobs: [dynamic]Job, attachments: [dynamic]
 4. `type`, the kind, `children`, `rich_text` or `local_file` twice in one object: refuse.
 
 **Rich text.** For each element that is an object with an object `text` and a string `content`: cut the raw content with `cut_units(…, 2000)` until nothing is left and write the element once per part, with only the content replaced. The offsets of the content in the element come from the borrowed slices (`uintptr` difference of `raw_data`). An empty content stays one part. Other elements are copied. More than 100 parts: the first 100 stay; each further 100 become a block of the same kind with the same other members and without children, right after it. An empty array stays empty.
+
+**Planning memory.** The blocks cut from one input block share OUTER and INNER: `Block` holds `head` (up to the list), `rich` (its own list) and `tail`. A part is measured before it is built: with the other parts of its block, their commas and everything around the list it must fit 399,486 bytes (`part_fits`, which subtracts from what is left), else the block is refused as too large. So the copies of a large element cannot outgrow what can be sent.
 
 `cut_units` counts UTF-16 units in raw JSON text: an escape is 1 and is never split; an escaped high surrogate followed by an escaped low one is 2 and is never split; a 4-byte character is 2; every other character is 1.
 
@@ -449,9 +453,11 @@ Refusal details for `children`: `a block must be an object with a type`; `a bloc
 1. If there are attachments: with `--allow-files`, `files_open(dirs)` (a folder that cannot be opened is `Invalid_Argument` `allow-files`), then `upload_file` for each. Without it each gets `Files_Not_Allowed` and no file is touched. `Cancelled`, `Memory`, `Not_Signed_In`, `Token_Refused`, `Write_Not_Allowed`, `Store_Failed` and `Unsupported` end the command; other failures stay in `Attachment.fault`. An uploaded file that no page uses is not a change of the user's content (Notion drops it), so it does not set `Progress.changed`.
 2. Build the tree again with `final = true` from `p.children`, into the same arena. The attachments keep their order. A refusal here is still before the first page change.
 3. Page path and page, or the given `pageId`.
-4. For each job: the parent's id (`resolve`), then while blocks are left: `n = take(rest)`, render into one reused `Sink`, `PATCH blocks/PARENT/children`. On 2xx: `changed = true`, `requests += 1`, `blocks += n`. If a block of these `n`, or a kept block below one, has children left, the answer's `results` must be an array of exactly `n` objects with a Notion id and, if `type` is present, the kind of the block; store the ids. Otherwise the answer is only checked to be a JSON object.
+4. For each job: the parent's id (`resolve`), then while blocks are left: `n = take(rest)`, render into one reused `Sink`, `PATCH blocks/PARENT/children`. On 2xx: `changed = true`, `requests += 1`, `blocks += n`. If a block of these `n`, or a kept block below one, has children left, the answer's `results` must be an array of exactly `n` objects with a Notion id and, if `type` is present, the kind of the block, and no id twice; store the ids. Otherwise the answer is only checked to be a JSON object.
 
-`resolve(b)`: return if the id is known. Resolve `b.up` first (at most two steps up). Then read `blocks/UP/children?page_size=100` with a `transport.Pager` until the place of `b`, and store the ids of all children passed, up to `up.keep`. The entry at each place must have a Notion id and the kind of our child, else `Bad_Response`: somebody changed the page meanwhile, and later blocks must not go to a stranger's block. A list that ends early is `Bad_Response` too. Parse each answer in an arena of its own.
+`resolve(b)`: return if the id is known. Resolve `b.up` first (at most two steps up). Then read `blocks/UP/children?page_size=100` with a `transport.Pager` and store the ids of the `up.keep` children. The list must be exactly those: each entry has a Notion id that no earlier one has and a text `type` equal to the kind of our child at that place, the list is not short, and after the last one there is no further entry and `has_more` is false. Anything else is `Bad_Response`: somebody changed the page meanwhile, and later blocks must not go to a stranger's block. Parse each answer in an arena of its own.
+
+So that the list is still exactly those blocks, a job resolves the kept children of its parent that have blocks left below them before it appends to that parent. A parent's children are listed once.
 
 ### Upload
 
@@ -495,7 +501,7 @@ usage:
 - `cli_parse` sets `Verb.Write` if `write_find` knows the name, else `Read`; the unknown-name and `send*` refusals of `cli_refuse` stay.
 - `USAGE` lists reads and writes in two groups and says in one line each: writing needs `--allow-write` at login; without `--allow-files` uploadLocalFile reads below the working directory and publishPage uploads nothing; `local_file` as in `{"image":{"local_file":{"path":"a.png"}}}`.
 - `cli_check` opens and closes the write plan. `cli_run` opens it again.
-- `write_failure` gets the fault and the `incomplete` object text (`""` if none). The object is built in `Session.partial`, an owned `Sink`. The redaction of the finished text covers it.
+- `write_failure` gets the fault and the `incomplete` object text (`""` if none). The object is built in `Session.partial`, an owned `Sink`. The redaction of the finished text covers it, and it covers every token the command sent (`Session.tokens`). The page address and the ids that the output keeps are cleaned when the answer arrives (`receive_page`, `quote_clean`); later requests use the ids as Notion gave them. Without memory for a clean copy the command reports a memory fault and keeps no unclean one.
 
 `notion_darwin.odin`: the JSON buffer is `input_limit(&request) + 1`, and the client is opened for `Write` too. Nothing else changes; `main.odin` does not change.
 
@@ -521,7 +527,9 @@ usage:
 - `chunks_keep_everything`: the parts joined are the input.
 - `chunks_within_limits`: each part is not empty, has at most 100 blocks and 900 nested, and `2 + sum of bytes + (length - 1) ≤ 399488`.
 - `cut_keeps_order (k) (l : List α) : l.take k ++ l.drop k = l`.
-- `main` prints `fits COUNT NESTED BYTES N B RESULT` for count in 0, 1, 99, 100; nested in 0, 899, 900; bytes in 2, 399486, 399487, 399488; n in 0, 1; b in 0, 1: 192 rows, the last value changing fastest, result 1 or 0. `tests/notion_write/vectors/main.odin` prints the same from `append_fits`.
+- `guardFits used comma more room`, the same expression as `part_fits`; `guard_agrees`: applied to the parts in turn after `fixed` bytes, it admits them exactly when `fixed` plus their length joined by commas is within `room`, and then holds that length.
+- `main` prints `fits COUNT NESTED BYTES N B RESULT` for count in 0, 1, 99, 100; nested in 0, 899, 900; bytes in 2, 399486, 399487, 399488; n in 0, 1; b in 0, 1: 192 rows, the last value changing fastest, result 1 or 0. `tests/notion_write/vectors/main.odin` prints the same from `append_fits`. `cases.py` computes those 192 rows itself, and both printouts must equal them byte for byte, so two tables that agree and are both wrong fail.
+- The gate type-checks each of the four theorems applied to all its arguments and requires exactly their four axiom reports with standard axioms only. Private copies with a declaration left as a comment, weakened to `True` or resting on an added axiom are refused.
 
 Start from `chunkGo` and `chunkGo_sound` in `git show 3c7ee38:formal/NokoSpec/Plugins/Productivity/NotionOps.lean`, which prove the same for the Rust splitter. No `sorry`, `admit`, `axiom`, `native_decide`, `unsafe` or `partial`. The comment states the scope: not the tree walk, not JSON, not the network.
 
@@ -564,6 +572,9 @@ The driver of the reading part is used: `put ACCOUNT` gets an optional third wor
 | `publish` | New page, page below a path, existing page, no blocks: value field by field, server tree equal to the Python normalizer's tree |
 | `large` | 250 first-level paragraphs, a text of 200,001 letters, blocks of 5,000 bytes that reach the byte limit first: all blocks in order, request count written by hand |
 | `nesting` | Lists of 5 levels, 150 children, a table of 250 rows, a table in a list in a list, columns in a toggle, with a server page size of 40: the tree is equal; children of one parent are listed once |
+| `changed_siblings` | The listing that names two kept blocks has a further entry in front, an entry without or with a wrong `type`, one id twice, one entry only, or a further page: `BAD_RESPONSE`, `partial`, no append after the first. A parent that keeps a block with a deferred child and also gets blocks later is listed before it grows: the tree is equal |
+| `unreadable_children` | A child list with an entry that could be the wanted page: `BAD_RESPONSE`, nothing created |
+| `two_tokens` | A sign-in between two requests of a publish: neither token is printed |
 | `stops` | A publish with a found and a new path page, 101 blocks and one deferred list. Count the N requests of a clean run. Then for each k: 400, 503 and a closed connection at request k. No write after the failure, no write twice (a read may be sent three times), outcome `refused`, `unknown`, `not_sent` or `partial` as W4 says, and `incomplete` equal to what the server really holds. `SIGINT` while request k has no answer: exit 130 with the same fields |
 | `attachments` | Two blocks with one path and one with another: two uploads. A failing upload, a file outside, no `--allow-files`: exit 0, the text in the page, `failedUploads`, no path in any request body. Uploads come before the page. 401 during the upload: no page |
 | `upload` | The multipart body byte for byte with a file of all 256 byte values; the create body; image types; a wrong `contentType` for an image; created status `uploaded`: one request; sent status `pending`; send 503: `unknown`; file name in Japanese |
@@ -577,16 +588,24 @@ Changes in `tests/notion_read/check.py`: the `access` field in the expected logi
 
 ### Mutation controls, `tests/notion_write/mutants.py`
 
-A clean run before and after. Each defect must fail exactly the cases named here.
+A clean run before and after. Each defect must fail exactly the cases named here, each by the one check that tells that defect (`tests/mutation_reasons.py`). Another assertion, a timeout, a leak, a failed cleanup, a missing or extra case is not a detection. A label needs the defect's observed effect, such as the write sent twice or the outside file fully uploaded; `cases.py` runs the real cases against doubles to hold that.
+
+The observations are:
+
+- `rest_lost`: the page was made where it belongs, its roots were appended and accepted, nothing followed and it holds exactly the initial tree, written out by hand.
+- `list_long`: the one refused request is a `PATCH` of 101 first-level blocks to the expected block.
+- `partial_hidden`: the writes before the failed request were accepted, the failing request was sent, and the answer admits no change.
+
+The Lean reader takes the axiom reports whole: a cut off or further report, text after one, an empty list or a stray comma is refused.
 
 | `NOTION_MUTANT` | Defect | Fails |
 | --- | --- | --- |
 | `write_repeated` | writes set `repeatable = true` | `outcomes`, `limited`, `stops`, `upload` |
 | `grant_unchecked` | the scope word is not looked at | `permission` |
-| `rest_lost` | jobs after the first are not made | `nesting`, `stops` |
+| `rest_lost` | jobs after the first are not made | `changed_siblings`, `nesting`, `stops` |
 | `list_long` | `append_fits` and `take` allow 101 first-level blocks | `large`, `nesting`, `stops` |
 | `folder_open` | the real path is not compared with the folders | `files`, `attachments` |
-| `partial_hidden` | `Progress.changed` is never set | `paths`, `stops`, `echo` |
+| `partial_hidden` | `Progress.changed` is never set | `paths`, `stops`, `echo`, `two_tokens`, `changed_siblings` |
 
 The failing upload in `attachments` answers 400, so that `write_repeated` does not change it. Trace each row by hand against the final cases before writing it down; if a case changes, the table changes with it. For `folder_open` use the folder of the real path itself as the walk's start.
 

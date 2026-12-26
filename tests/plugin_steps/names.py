@@ -14,6 +14,8 @@ TABLE = {
         "plugin_requests_refuse_other_run_modes",
         "the_longest_plugin_failure_fits",
         "a_plugin_start_needs_its_grant",
+        "a_resume_keeps_the_targets_it_approved",
+        "a_refused_plugin_setup_leaves_no_owner",
     ],
 }
 

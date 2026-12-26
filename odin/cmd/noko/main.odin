@@ -645,7 +645,7 @@ main :: proc() {
 		os.exit(workflow_copy_main(args[2], args[3:]))
 	}
 	if len(args) >= 2 && args[1] == "workflow" {
-		os.exit(flowgraph.process_main(args[2:]))
+		os.exit(flowgraph.process_main(args[2:], pdfcli.write_descriptor))
 	}
 	if len(args) >= 2 && args[1] == "pdf" {
 		os.exit(pdfcli.process_main(args[2:]))

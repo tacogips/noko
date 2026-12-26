@@ -49,7 +49,6 @@ EES_WNOHANG :: c.int(1)
 EES_REQUEST_PREFIX :: ".agent-run."
 @(private = "file")
 EES_CONFIRM_LIMIT :: 15 * time.Second
-@(private = "file")
 EES_KILL_LIMIT :: 60 * time.Second
 @(private = "file")
 EES_POLL_WAIT_MS :: 20
@@ -60,6 +59,28 @@ Ees_Slot :: struct {
 	tag:        u32, // the schedule that started it, zero for any other event
 	cancelling: bool,
 	since:      time.Tick, // of the cancel
+}
+
+Ees_Wait :: enum u8 {
+	Running,
+	Exited,
+	Lost,
+}
+
+// The process calls of reaping and killing, and the age of a cancel. The zero
+// value means the real processes; only tests replace them.
+Ees_Child_Ops :: struct {
+	// lifetime: owned by the test, which outlives every use of the agents.
+	user:          rawptr,
+	wait:          proc(user: rawptr, pid: i32, status: ^c.int, block: bool) -> Ees_Wait,
+	kill:          proc(user: rawptr, pid: i32), // the group of the child and the child
+	cancelled_for: proc(user: rawptr, since: time.Tick) -> time.Duration,
+}
+
+Ees_Launch_Point :: enum u8 {
+	Reserved, // the run number is taken
+	Prepared, // the first line is complete, nothing is written
+	Published, // the line is durable, nothing is started
 }
 
 // Holds process ids, so it is never copied after ees_agents_prepare.
@@ -74,6 +95,36 @@ Ees_Agents :: struct {
 	executable:  [1100]u8, // this program, NUL terminated
 	slots:       [evs.MAX_AGENT_RUNS]Ees_Slot,
 	tag:         u32, // given to the next spawn
+	// Only tests set these.
+	// lifetime: hook_user is owned by the test and outlives the launch.
+	launch_hook:   proc(user: rawptr, point: Ees_Launch_Point),
+	hook_user:     rawptr,
+	children:      Ees_Child_Ops,
+}
+
+ees_launch_point :: proc(a: ^Ees_Agents, point: Ees_Launch_Point) {
+	if a.launch_hook != nil {
+		a.launch_hook(a.hook_user, point)
+	}
+}
+
+@(private = "file")
+ees_child_ops :: proc(a: ^Ees_Agents) -> Ees_Child_Ops {
+	if a.children.wait != nil {
+		return a.children
+	}
+	return {
+		wait = proc(_: rawptr, pid: i32, status: ^c.int, block: bool) -> Ees_Wait {
+			return ees_wait_child(pid, status, block)
+		},
+		kill = proc(_: rawptr, pid: i32) {
+			_ = posix.kill(posix.pid_t(-pid), .SIGKILL)
+			_ = posix.kill(posix.pid_t(pid), .SIGKILL)
+		},
+		cancelled_for = proc(_: rawptr, since: time.Tick) -> time.Duration {
+			return time.tick_since(since)
+		},
+	}
 }
 
 // A file that only its owner can change and that its owner can run.
@@ -184,6 +235,16 @@ ees_agents_tagged :: proc(a: ^Ees_Agents, tag: u32) -> u32 {
 	return n
 }
 
+// True while a run of the schedule was not yet asked to stop.
+ees_agents_uncancelled :: proc(a: ^Ees_Agents, tag: u32) -> bool {
+	for slot in a.slots {
+		if tag != 0 && slot.pid != 0 && slot.tag == tag && !slot.cancelling {
+			return true
+		}
+	}
+	return false
+}
+
 // Asks the running runs of one schedule to stop, once each, and never waits.
 // ees_agents_reap kills a run that does not end in time.
 ees_agents_cancel :: proc(a: ^Ees_Agents, tag: u32) {
@@ -246,14 +307,13 @@ ees_agents_spawn :: proc(a: ^Ees_Agents, slot: int, root_fd: i32, r: evs.Agent_R
 	if slot < 0 || slot >= len(a.slots) || a.slots[slot].pid != 0 {
 		return false
 	}
-	guard: Ees_Guard
-	body := make([dynamic]u8, ees_guard_init(&guard, allocator))
+	// A request that is not whole starts no child.
+	body := evs.writer(allocator, evs.MAX_AGENT_REQUEST_BYTES)
 	evs.render_agent_request(&body, r)
-	// A request that was not rendered whole never reaches an agent.
-	if guard.failures != 0 || len(body) > evs.MAX_AGENT_REQUEST_BYTES {
+	if body.failed {
 		return false
 	}
-	fd, written := ees_request_file(root_fd, body[:])
+	fd, written := ees_request_file(root_fd, body.bytes[:])
 	if !written {
 		return false
 	}
@@ -281,13 +341,6 @@ ees_agents_spawn :: proc(a: ^Ees_Agents, slot: int, root_fd: i32, r: evs.Agent_R
 	}
 	a.slots[slot] = {pid = i32(pid), run_id = r.run_id, tag = a.tag}
 	return true
-}
-
-@(private = "file")
-Ees_Wait :: enum u8 {
-	Running,
-	Exited,
-	Lost,
 }
 
 @(private = "file")
@@ -342,12 +395,12 @@ ees_agents_ended :: proc(a: ^Ees_Agents, slot: int, status: c.int) {
 // Kills the group of a child that did not stop, and reaps it.
 @(private = "file")
 ees_agents_kill :: proc(a: ^Ees_Agents, slot: int) {
+	ops := ees_child_ops(a)
 	pid := a.slots[slot].pid
 	ees_say(a, a.slots[slot].run_id, " was killed; check for leftover agent processes")
-	_ = posix.kill(posix.pid_t(-pid), .SIGKILL)
-	_ = posix.kill(posix.pid_t(pid), .SIGKILL)
+	ops.kill(ops.user, pid)
 	status: c.int
-	if ees_wait_child(pid, &status, true) == .Exited {
+	if ops.wait(ops.user, pid, &status, true) == .Exited {
 		ees_agents_ended(a, slot, status)
 	} else {
 		a.slots[slot] = {}
@@ -419,18 +472,19 @@ ees_agents_confirm :: proc(a: ^Ees_Agents, slot: int) -> evs.Launch_Event {
 
 // Reaps every ended child without waiting.
 ees_agents_reap :: proc(a: ^Ees_Agents) {
+	ops := ees_child_ops(a)
 	for i in 0 ..< len(a.slots) {
 		if a.slots[i].pid == 0 {
 			continue
 		}
 		status: c.int
-		switch ees_wait_child(a.slots[i].pid, &status, false) {
+		switch ops.wait(ops.user, a.slots[i].pid, &status, false) {
 		case .Exited:
 			ees_agents_ended(a, i, status)
 		case .Lost:
 			a.slots[i] = {}
 		case .Running:
-			if a.slots[i].cancelling && time.tick_since(a.slots[i].since) >= EES_KILL_LIMIT {
+			if a.slots[i].cancelling && ops.cancelled_for(ops.user, a.slots[i].since) >= EES_KILL_LIMIT {
 				ees_agents_kill(a, i)
 			}
 		}

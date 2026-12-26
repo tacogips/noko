@@ -12,14 +12,25 @@ package eventstore
 // constraints and never a production policy. The fault, cancel and process
 // loss tests exist only in a build with -define:EVENTSTORE_FAULTS=true.
 
+import "base:intrinsics"
 import "core:fmt"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
+import "core:time"
 
-// Keeps the posix import used in builds without the fault tests.
+foreign import test_sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+
+@(private = "file")
+foreign test_sqlite {
+	sqlite3_stmt_status :: proc "c" (stmt: rawptr, op, reset: i32) -> i32 ---
+}
+
+// Keep the posix and time imports used in builds without the fault tests.
 @(private = "file")
 Pid :: posix.pid_t
+@(private = "file")
+Tick :: time.Tick
 
 @(private = "file")
 hook_fixture: int
@@ -769,6 +780,164 @@ damaged_hook_state_is_refused_by_every_open :: proc(t: ^testing.T) {
 }
 
 @(test)
+a_missing_and_a_duplicate_original_key_are_refused_in_both_formats :: proc(t: ^testing.T) {
+	for bound in ([]bool{false, true}) {
+		root := hook_root(t)
+		if bound {
+			bindings := [2]Binding{{source = "feeda", sink = .Local_Sink_1, mode = .Skip}, {source = "feedb", sink = .Local_Sink_2, mode = .Skip}}
+			testing.expect_value(t, store_init_bound(root, "local", bindings[:]), Error.None)
+		} else {
+			testing.expect_value(t, store_init(root, "local"), Error.None)
+		}
+		c := Ctx{}
+		first := spec("feeda", "scopea", "k1", 1, 1)
+		admit_ok(t, root, first, &c, true, CODE_NEW)
+		alias := first
+		alias.key = "k2"
+		admit_ok(t, root, alias, &c, true, CODE_DUP)
+		admit_ok(t, root, spec("feedb", "scopeb", "k1", 1, 2), &c, true, CODE_NEW)
+		// A valid alias beside its original is accepted.
+		_, valid := hook_inspect(root, "local")
+		testing.expect_value(t, valid, Error.None)
+
+		// One intake loses its original and another gains a second one, so the
+		// number of originals still equals the number of intake rows.
+		raw(t, root, "UPDATE hook_keys SET role=1 WHERE source='feedb';UPDATE hook_keys SET role=0 WHERE source='feeda' AND replay_key='k2'")
+		_, ierr := hook_inspect(root, "local")
+		testing.expectf(t, ierr == .Corrupt, "bound %v: inspect got %v", bound, ierr)
+		_, aerr := admit(root, first, &c)
+		testing.expectf(t, aerr == .Corrupt, "bound %v: admit got %v", bound, aerr)
+	}
+}
+
+// What the probes below acquired, released and read from a statement.
+@(private = "file")
+Probe :: struct {
+	prepared, finished, reads: int,
+}
+
+// The first row of a one-row query, read only when there is one. A failed
+// prepare has nothing to finalize, and no column or counter is read after a
+// failed step.
+@(private = "file")
+probe_row :: proc(db: rawptr, sql: cstring, probe: ^Probe) -> (value: i64, steps: i32, ok: bool) {
+	stmt, err := sql_prepare(db, sql)
+	if err != .None {return}
+	probe.prepared += 1
+	defer {
+		_ = sql_finish(stmt)
+		probe.finished += 1
+	}
+	if sqlite3_step(stmt) != SQLITE_ROW {return}
+	probe.reads += 2
+	// SQLITE_STMTSTATUS_VM_STEP
+	return sqlite3_column_int64(stmt, 0), sqlite3_stmt_status(stmt, 4, 0), true
+}
+
+// One text column of every row, accepted only when the statement ends with DONE.
+// The strings are in the temporary allocator.
+@(private = "file")
+probe_column :: proc(db: rawptr, sql: cstring, column: i32, probe: ^Probe) -> (lines: []string, ok: bool) {
+	stmt, err := sql_prepare(db, sql)
+	if err != .None {return}
+	probe.prepared += 1
+	defer {
+		_ = sql_finish(stmt)
+		probe.finished += 1
+	}
+	out := make([dynamic]string, context.temp_allocator)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE {return out[:], true}
+		if rc != SQLITE_ROW {return nil, false}
+		probe.reads += 1
+		text, cerr := strings.clone(string(cstring(sqlite3_column_text(stmt, column))), context.temp_allocator)
+		if cerr != nil {return nil, false}
+		if _, aerr := append(&out, text); aerr != nil {return nil, false}
+	}
+}
+
+// Virtual machine steps of the original key check over its current rows.
+@(private = "file")
+original_key_steps :: proc(t: ^testing.T, db: rawptr, want: i64) -> (steps: i32, ok: bool) {
+	probe: Probe
+	value, taken, read := probe_row(db, ORIGINAL_KEY_INVARIANT, &probe)
+	testing.expect_value(t, probe.finished, probe.prepared)
+	if !testing.expect(t, read, "the original key check did not return a row") {return}
+	if !testing.expect_value(t, value, want) {return}
+	return taken, true
+}
+
+// Adds the dead intake rows first..last of one source with one original each.
+@(private = "file")
+add_intakes :: proc(t: ^testing.T, db: rawptr, first, last: i64) -> bool {
+	for sql in ([]cstring{
+		"WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i+1 FROM n WHERE i<?2) INSERT INTO hook_intake SELECT i,'s','push',1,zeroblob(32),0,printf('%064d',i),NULL FROM n",
+		"WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i+1 FROM n WHERE i<?2) INSERT INTO hook_keys SELECT 's',printf('k%d',i),0,i FROM n",
+	}) {
+		if !testing.expect_value(t, sql_write(db, sql, []Arg{first, last}, i32(last - first + 1)), Error.None) {return false}
+	}
+	return true
+}
+
+// A probe that cannot run reads nothing from a statement and accepts nothing,
+// and every statement it did prepare is finalized.
+@(private = "file")
+probes_fail_closed :: proc(t: ^testing.T, db: rawptr) {
+	probe: Probe
+	_, _, invalid := probe_row(db, "SELEC 1", &probe)
+	testing.expect(t, !invalid)
+	_, _, empty := probe_row(db, "SELECT 1 WHERE 0", &probe)
+	testing.expect(t, !empty)
+	testing.expect_value(t, probe.prepared, 1)
+	testing.expect_value(t, probe.finished, 1)
+	testing.expect_value(t, probe.reads, 0)
+
+	// One good row, then an overflow: the plan read so far is not returned.
+	lines, complete := probe_column(db, "SELECT 'first' UNION ALL SELECT abs(-9223372036854775807 - 1)", 0, &probe)
+	testing.expect(t, !complete)
+	testing.expect_value(t, len(lines), 0)
+	testing.expect_value(t, probe.reads, 1)
+	testing.expect_value(t, probe.finished, probe.prepared)
+}
+
+@(test)
+the_original_key_check_reads_each_table_once :: proc(t: ^testing.T) {
+	db: rawptr
+	opened := sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE | 0x4, nil)
+	// A failed open may still give a handle, and closing nil is harmless.
+	defer _ = sqlite3_close(db)
+	if !testing.expect_value(t, opened, i32(SQLITE_OK)) {return}
+	if !testing.expect_value(t, sql_execute(db, "PRAGMA automatic_index=OFF"), Error.None) {return}
+	if !testing.expect_value(t, sql_execute(db, "PRAGMA foreign_keys=OFF"), Error.None) {return}
+	for statement in HOOK_SCHEMA {
+		if !testing.expect_value(t, sql_execute(db, statement), Error.None) {return}
+	}
+	probes_fail_closed(t, db)
+
+	probe: Probe
+	plan, complete := probe_column(db, "EXPLAIN QUERY PLAN " + ORIGINAL_KEY_INVARIANT, 3, &probe)
+	testing.expect_value(t, probe.finished, probe.prepared)
+	if !testing.expect(t, complete && len(plan) > 0, "the plan was not read to its end") {return}
+	for detail in plan {
+		testing.expectf(t, !strings.contains(detail, "CORRELATED"), "%s", detail)
+	}
+
+	if !add_intakes(t, db, 1, 1000) {return}
+	small, small_ok := original_key_steps(t, db, 0)
+	if !small_ok || !add_intakes(t, db, 1001, 2000) {return}
+	large, large_ok := original_key_steps(t, db, 0)
+	if !large_ok {return}
+	// Twice the rows: about twice the work, where a scan per row takes four.
+	testing.expectf(t, small > 0 && large < 3 * small, "%d rows took %d steps, twice that took %d", 1000, small, large)
+
+	// One missing and one duplicate original leave the totals equal.
+	if !testing.expect_value(t, sql_execute(db, "UPDATE hook_keys SET role=1 WHERE seq=7"), Error.None) {return}
+	if !testing.expect_value(t, sql_execute(db, "INSERT INTO hook_keys VALUES('s','second',0,9)"), Error.None) {return}
+	_, _ = original_key_steps(t, db, 2)
+}
+
+@(test)
 tampered_stored_identity_conflicts_or_is_refused_and_writes_nothing :: proc(t: ^testing.T) {
 	// Changed digest, time and kind rows are read back and compared, never trusted.
 	for sql, i in ([?]string{"UPDATE hook_intake SET digest=zeroblob(32)", "UPDATE hook_intake SET recorded=999"}) {
@@ -795,17 +964,6 @@ tampered_stored_identity_conflicts_or_is_refused_and_writes_nothing :: proc(t: ^
 
 // Fault, cancel and process loss tests. They need the test-only fault build.
 when EVENTSTORE_FAULTS {
-	@(private = "file")
-	set_fault :: proc(text: string) {
-		posix.setenv("NOKO_EVENTS_FAULT", strings.clone_to_cstring(text, context.temp_allocator), true)
-	}
-
-	@(private = "file")
-	clear_fault :: proc() {
-		posix.unsetenv("NOKO_EVENTS_FAULT")
-		clear_cancel()
-	}
-
 	@(test)
 	a_failed_write_at_every_hook_point_rolls_back_and_a_retry_succeeds :: proc(t: ^testing.T) {
 		defer clear_fault()
@@ -850,6 +1008,198 @@ when EVENTSTORE_FAULTS {
 		testing.expect_value(t, tally(root).keys, 2)
 		admit_ok(t, root, alias, &c, true, CODE_DUP)
 		testing.expect_value(t, tally(root).keys, 3)
+	}
+
+	@(test)
+	an_admit_past_its_budget_has_no_late_intake_and_retries_once :: proc(t: ^testing.T) {
+		defer clear_fault()
+		s := spec("feeda", "scopea", "k1", 1, 1)
+		c := Ctx{}
+		ample :: proc() -> Budget { return {start = time.tick_now(), limit_ns = i64(time.Hour)} }
+
+		// Spent while another writer holds the store.
+		root := hook_fresh(t)
+		{
+			other: Handle
+			if !testing.expect_value(t, open_handle(&other, root, "local", .Write), Error.None) { return }
+			defer close_handle(&other)
+			short := Budget{start = time.tick_now(), limit_ns = i64(30 * time.Millisecond)}
+			res, err := hook_admit(root, build(s), decide, &c, short)
+			testing.expect_value(t, err, Error.Expired)
+			testing.expect(t, !res.applied && c.calls == 0)
+		}
+		testing.expect_value(t, tally(root).intake, 0)
+		retried, rerr := hook_admit(root, build(s), decide, &c, ample())
+		testing.expect_value(t, rerr, Error.None)
+		testing.expect(t, retried.applied)
+		testing.expect_value(t, tally(root).intake, 1)
+
+		for point in ([?]string{"hook-migrate", "hook-before", "hook-write"}) {
+			fresh_root := hook_fresh(t)
+			set_fault(fmt.tprintf("expire@%s", point))
+			res, err := hook_admit(fresh_root, build(s), decide, &c, ample())
+			clear_fault()
+			testing.expectf(t, err == .Expired && !res.applied, "%s got %v", point, err)
+			after := tally(fresh_root)
+			testing.expectf(t, after.err == .None && after.intake == 0 && after.keys == 0 && after.events == 0, "%s left %v", point, after)
+			again, aerr := hook_admit(fresh_root, build(s), decide, &c, ample())
+			testing.expect_value(t, aerr, Error.None)
+			testing.expect(t, again.applied)
+			testing.expect_value(t, tally(fresh_root).intake, 1)
+		}
+
+		// Spent after the commit: the outcome is durable and stays recoverable.
+		root = hook_fresh(t)
+		set_fault("expire@hook-committed")
+		first, ferr := hook_admit(root, build(s), decide, &c, ample())
+		clear_fault()
+		testing.expect_value(t, ferr, Error.None)
+		testing.expect(t, first.applied && first.receipt == 1)
+		second, serr := hook_admit(root, build(s), decide, &c, ample())
+		testing.expect_value(t, serr, Error.None)
+		testing.expect(t, !second.applied && second.receipt == 1)
+		testing.expect_value(t, tally(root).intake, 1)
+		testing.expect_value(t, tally(root).keys, 1)
+
+		// Spent between two reads of one call: no later read starts.
+		for scan in ([]Scan_Case {
+			// Before the event history self-join, on the first open.
+			{store = .Occurrence, during = BINDING_INVARIANTS[3]},
+			// The same place while the migrated catalog is validated again.
+			{store = .Occurrence, during = BINDING_INVARIANTS[3], skip = 1},
+			{store = .Occurrence, during = BINDING_INVARIANTS[3], skip = 1, cancel = true},
+			{store = .Bound, during = BOUND_INVARIANTS[0], skip = 1},
+			// Admission counts, after the tables were created.
+			{store = .Plain, during = "SELECT count(*) FROM hook_keys", migrated = true},
+			// The counts of a checkpoint repair.
+			{store = .Lagging, during = "SELECT checkpoint FROM hook_state WHERE singleton=1", migrated = true},
+		}) {
+			scan_case(t, s, scan)
+		}
+
+		// A stop that arrives while the lock is refused ends the wait at once,
+		// although the budget is spent too.
+		root = hook_fresh(t)
+		c = Ctx{}
+		{
+			other: Handle
+			if !testing.expect_value(t, open_handle(&other, root, "local", .Write), Error.None) { return }
+			defer close_handle(&other)
+			lock_refusals = 0
+			test_lock_refused = proc() {
+				lock_refusals += 1
+				request_cancel()
+				intrinsics.atomic_store(&expire_flag, 1)
+			}
+			defer test_lock_refused = nil
+			res, err := hook_admit(root, build(s), decide, &c, ample())
+			testing.expect_value(t, err, Error.Cancelled)
+			testing.expect_value(t, lock_refusals, 1)
+			testing.expect(t, !res.applied && c.calls == 0)
+		}
+		clear_cancel()
+		testing.expect_value(t, tally(root).intake, 0)
+		once, oerr := hook_admit(root, build(s), decide, &c, ample())
+		testing.expect_value(t, oerr, Error.None)
+		testing.expect(t, once.applied)
+		testing.expect_value(t, tally(root).intake, 1)
+	}
+
+	@(private = "file")
+	lock_refusals: int
+
+	@(private = "file")
+	Scan_Store :: enum u8 {
+		Plain, // version 1 without hook tables
+		Occurrence, // version 1 with occurrence bindings
+		Bound, // version 2 with a mapping for the hook source
+		Lagging, // hook tables with a checkpoint to repair
+	}
+
+	@(private = "file")
+	Scan_Case :: struct {
+		store:    Scan_Store,
+		during:   cstring,
+		skip:     int,
+		cancel:   bool,
+		migrated: bool, // the hook tables stay after the refusal
+	}
+
+	@(private = "file")
+	scan_case :: proc(t: ^testing.T, s: Spec, scan: Scan_Case) {
+		c := Ctx{}
+		s := s
+		root: string
+		switch scan.store {
+		case .Plain:
+			root = hook_fresh(t)
+		case .Occurrence:
+			root = hook_fresh(t)
+			made, merr := occurrence_run(root, Occurrence_Request{instance = "local", routine = "report",
+				observed = "2024-02-29T12:00:01Z", zone = "UTC", every = "5m", position = 1, accept = true})
+			defer occurrence_result_destroy(&made)
+			testing.expect_value(t, merr, Error.None)
+			testing.expect(t, made.accepted)
+		case .Bound:
+			root = hook_root(t)
+			list := [1]Binding{{source = "feeda", sink = .Local_Sink_1, mode = .Skip}}
+			testing.expect_value(t, store_init_bound(root, "local", list[:]), Error.None)
+		case .Lagging:
+			root = hook_fresh(t)
+			admit_ok(t, root, s, &c, true, CODE_NEW)
+			raw(t, root, "UPDATE hook_state SET checkpoint=0")
+			s = spec("feedb", "scopeb", "k1", 2, 2)
+			c = Ctx{}
+		}
+		before := tally(root)
+		testing.expect_value(t, before.err, Error.None)
+		held: i64 = 1 if scan.store == .Lagging else 0
+
+		scan_probe = {during = scan.during, skip = scan.skip, cancel = scan.cancel}
+		res, err := hook_admit(root, build(s), decide, &c, {start = time.tick_now(), limit_ns = i64(time.Hour)})
+		seen := scan_probe
+		scan_probe = {}
+		clear_cancel()
+
+		testing.expectf(t, err == (.Cancelled if scan.cancel else .Expired), "%v got %v", scan, err)
+		testing.expectf(t, seen.tripped && seen.later == 0, "%v: tripped %v, then %d reads", scan, seen.tripped, seen.later)
+		testing.expect(t, !res.applied && c.calls == 0)
+		after := tally(root)
+		if scan.migrated {
+			testing.expectf(t, after.present && after.intake == held && after.events == held && after.checkpoint == before.checkpoint, "%v left %v", scan, after)
+		} else {
+			testing.expectf(t, after == before, "%v left %v, not %v", scan, after, before)
+		}
+		// The store reopens and the same request is admitted once.
+		again, aerr := hook_admit(root, build(s), decide, &c, {start = time.tick_now(), limit_ns = i64(time.Hour)})
+		testing.expectf(t, aerr == .None && again.applied, "%v retry got %v", scan, aerr)
+		testing.expect_value(t, tally(root).intake, held + 1)
+	}
+
+	@(test)
+	a_hook_commit_that_cannot_be_ended_is_never_reported_admitted :: proc(t: ^testing.T) {
+		defer clear_fault()
+		s := spec("feeda", "scopea", "k1", 1, 1)
+		c := Ctx{}
+		root := hook_fresh(t)
+		set_fault("stuck@commit-hook")
+		res, err := admit(root, s, &c)
+		clear_fault()
+		testing.expect_value(t, err, Error.Storage)
+		testing.expect(t, !res.applied && res.receipt == 0)
+		after := tally(root)
+		testing.expectf(t, after.err == .None && after.intake == 0 && after.keys == 0 && after.events == 0, "left %v", after)
+		admit_ok(t, root, s, &c, true, CODE_NEW)
+		testing.expect_value(t, tally(root).intake, 1)
+
+		// Durable but reported failed: the fresh read recovers it once.
+		root = hook_fresh(t)
+		set_fault("lost@commit-hook")
+		first := admit_ok(t, root, s, &c, true, CODE_NEW)
+		clear_fault()
+		testing.expect(t, first.receipt == 1 && first.position == 1)
+		admit_ok(t, root, s, &c, false, CODE_DUP)
+		testing.expect_value(t, tally(root).intake, 1)
 	}
 
 	@(test)

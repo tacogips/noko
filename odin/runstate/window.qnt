@@ -8,7 +8,7 @@
 //
 // Scope of this evidence. The model and its production replay cover the
 // runstate fold kernel (window_apply, window_fold and window_next) over the
-// flowrun window decisions, plus the host rules around it that the kernel does
+// flowcore window decisions, plus the host rules around it that the kernel does
 // not own and the replay consumer keeps outside the kernel, which are the
 // per-index start count, the volatile start rights, the result references and
 // the ordered join array. Prepare, the runstore image, runhost consume_start,

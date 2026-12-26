@@ -113,24 +113,27 @@ sheets_convert :: proc(
 		if p.name == SHARED_STRINGS {strings_at = i}
 	}
 	if len(parts) == (1 if strings_at >= 0 else 0) {return .Malformed}
-	strings: []u8
-	defer delete(strings, allocator)
-	table: []Span
-	defer delete(table, allocator)
+	shared: Shared
+	defer delete(shared.part, allocator)
+	defer delete(shared.table, allocator)
+	defer cache_destroy(&shared.cache, allocator)
 	if strings_at >= 0 {
 		data, lf := zip_load(input, parts[strings_at], b, l, allocator)
 		if lf != .None {return lf}
-		strings = data
-		spans, tf := shared_table(strings, allocator)
+		shared.part = data
+		spans, tf := shared_table(shared.part, allocator)
 		if tf != .None {return tf}
-		table = spans
+		shared.table = spans
+		cache, cached := cache_make(len(spans), len(shared.part), allocator)
+		if !cached {return .Allocation}
+		shared.cache = cache
 	}
 	rows: u64
 	for p, i in parts {
 		if i == strings_at {continue}
 		data, lf := zip_load(input, p, b, l, allocator)
 		if lf != .None {return lf}
-		sf := sheet_text(data, strings, table, o, &rows, b, l)
+		sf := sheet_text(data, &shared, o, &rows, b, l)
 		delete(data, allocator)
 		if sf != .None {return sf}
 	}

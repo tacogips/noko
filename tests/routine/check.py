@@ -12,7 +12,6 @@ import hashlib
 import json
 import os
 import re
-import select
 import shutil
 import signal
 import socket
@@ -27,6 +26,8 @@ from pathlib import Path
 NOKO = os.path.abspath(sys.argv[1])
 FAULTY = os.path.abspath(sys.argv[2])
 REPO = Path(__file__).resolve().parents[2]
+sys.path.append(str(REPO / "tests"))
+import owned  # noqa: E402
 
 
 def private_run_dir():
@@ -355,16 +356,18 @@ class Host:
         self.proc = subprocess.Popen([binary, "routine", "serve", "--routine-store", root, "--once", *tail],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      env=dict(ENV, **(extra or {})), cwd=CWD)
-        self.proc.stdin.write(record.encode())
-        self.proc.stdin.close()
-        self.proc.stdin = None  # so a failure path can still collect diagnostics
-        ready = select.select([self.proc.stdout], [], [], 20)[0]
-        self.line = self.proc.stdout.readline().decode() if ready else ""
-        match = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
-        if match is None:
-            self.proc.kill()
-            require(False, f"no URL from serve {tail[:2]}: {self.proc.communicate()}")
-        self.port = int(match.group(1))
+        owned.reap_at_exit(self.proc)
+
+        def announce(process):
+            process.stdin.write(record.encode())
+            process.stdin.close()
+            process.stdin = None
+            self.line = owned.read_line(process.stdout).decode("utf-8", "replace")
+            match = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
+            require(match is not None, f"no URL from serve {tail[:2]}: {self.line!r}")
+            self.port = int(match.group(1))
+
+        owned.started(self.proc, announce)
 
     def post(self, query, token=None, variables=None, operation=None, auth=True):
         request = {"query": query}
@@ -395,16 +398,11 @@ class Host:
         return int(match.group(1)), payload.decode()
 
     def close(self):
-        try:
-            code = self.proc.wait(timeout=70)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            require(False, "serve did not stop")
-        out, err = self.proc.stdout.read(), self.proc.stderr.read()
-        self.proc.stdout.close()
-        self.proc.stderr.close()
-        require(self.token.encode() not in out + err, "token printed")
-        return code
+        ended = owned.settle(self.proc, 70)
+        require(not ended.timed_out, "serve did not stop")
+        require(not ended.errors, f"serve cleanup {ended.errors}")
+        require(self.token.encode() not in ended.out + ended.err, "token printed")
+        return ended.code
 
 
 def ask(root, tail, query, cred=None, binary=NOKO, extra=None, **request):

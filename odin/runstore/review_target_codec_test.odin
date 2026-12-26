@@ -4,7 +4,7 @@ package runstore
 import "base:builtin"
 import "base:runtime"
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 import rp "../reviewpersist"
 import rs "../runstate"
 
@@ -27,7 +27,7 @@ Blob :: struct {
 
 @(private = "file")
 Journal :: struct {
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	cur, scratch: ^rs.Review_Workspace,
 	header: rs.Review_Header,
 	clock: u64,
@@ -44,8 +44,8 @@ digest :: proc(n: u8) -> (d: [32]u8) {
 
 @(private = "file")
 journal_new :: proc(t: ^testing.T, initial: rp.Target) -> (j: ^Journal, ok: bool) {
-	plan, code := fr.plan_compile(transmute([]u8)string(PLAN), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	plan, code := fc.plan_compile(transmute([]u8)string(PLAN), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if code != .None || plan == nil {return nil, false}
 	j = new(Journal)
 	j.plan = plan
@@ -67,7 +67,7 @@ journal_free :: proc(j: ^Journal) {
 	delete(j.records)
 	free(j.cur)
 	free(j.scratch)
-	fr.plan_release(&j.plan)
+	fc.plan_release(&j.plan)
 	free(j)
 }
 
@@ -106,7 +106,7 @@ drive :: proc(j: ^Journal, c: rs.Review_Command) -> rs.Review_Decision {
 }
 
 @(private = "file")
-role :: proc(t: ^testing.T, j: ^Journal, verdict: fr.Review_Verdict, e: rs.Review_Evidence) {
+role :: proc(t: ^testing.T, j: ^Journal, verdict: fc.Review_Verdict, e: rs.Review_Evidence) {
 	key := drive(j, {event = {op = .Reserve}}).record.issued
 	testing.expect_value(t, drive(j, {event = {op = .Dispatch, key = key, claim = 1}}).status, rs.Status.Prepared)
 	pending, content := j.cur.gate.pending, j.cur.gate.revision

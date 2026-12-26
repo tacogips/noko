@@ -59,6 +59,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 RUNSTATE = ROOT / "odin" / "runstate"
 FLOWRUN = ROOT / "odin" / "flowrun"
+FLOWCORE = ROOT / "odin" / "flowcore"
 MODEL = RUNSTATE / "window.qnt"
 KERNEL = RUNSTATE / "window.odin"
 REPLAY = HERE / "replay"
@@ -71,7 +72,7 @@ CLOCK_WITNESSES = ["justBeforeTest", "equalityTest", "regressionTest", "lossTest
 CANCEL_FIRST = "\tif sample.cancel {return {priority = .Cancelled}}\n"
 # name, source under odin, edits, witness that diverges at step 1
 CLOCK_MUTANTS = [
-    ("inclusive-deadline", "flowrun/machine.odin",
+    ("inclusive-deadline", "flowcore/machine.odin",
      [("if elapsed >= budget {", "if elapsed > budget {")], "equalityTest"),
     ("reversed-priority", "runstate/admission.odin",
      [(CANCEL_FIRST, ""), ("{return {priority = .Timeout}}\n", "{return {priority = .Timeout}}\n" + CANCEL_FIRST)],
@@ -100,8 +101,8 @@ WITNESSES = [
 ]
 PROTECTED = [
     "odin/runstate/window.odin", "odin/runstate/window_test.odin", "odin/runstate/window.qnt",
-    "odin/flowrun/window.odin", "tests/durable_window/replay/main.odin",
-    "odin/flowrun/machine.odin", "odin/runstate/admission.odin", "tests/durable_window/clock.qnt",
+    "odin/flowcore/window.odin", "tests/durable_window/replay/main.odin",
+    "odin/flowcore/machine.odin", "odin/runstate/admission.odin", "tests/durable_window/clock.qnt",
     "tests/durable_window/clock_replay/main.odin", "tests/durable_window/StrictClock.lean",
     "docs/migration/noko-window-durable.md",
 ]
@@ -128,14 +129,14 @@ RANDOM_PAIRS = [
 # The conflict each one models is named in the first column.
 MUTANTS = [
     ("batch-wait",
-     [("flowrun/window.odin", "if w.live >= w.c { return {}, 0, .Full }", "if w.live > 0 { return {}, 0, .Full }")],
+     [("flowcore/window.odin", "if w.live >= w.c { return {}, 0, .Full }", "if w.live > 0 { return {}, 0, .Full }")],
      "refillTest",
      lambda s: s["inp"]["op"] == "issue" and s["rep"] == "Applied" and s["st"]["next"] == 2,
      "reply"),
     ("double-charge",
      [("runstate/window.odin",
-       "if fr.window_start(w, e.slot, e.ticket) != .Authorized {return .Rejected}",
-       "if fr.window_start(w, e.slot, e.ticket) != .Authorized {return .Rejected}\n\t\tc.used += 1")],
+       "if fc.window_start(w, e.slot, e.ticket) != .Authorized {return .Rejected}",
+       "if fc.window_start(w, e.slot, e.ticket) != .Authorized {return .Rejected}\n\t\tc.used += 1")],
      "refillTest",
      lambda s: s["inp"]["op"] == "dispatch" and s["rep"] == "Applied",
      "used"),
@@ -145,7 +146,7 @@ MUTANTS = [
      lambda s: s["inp"]["op"] == "settle" and s["rep"] == "Rejected",
      "reply"),
     ("start-before-confirmation",
-     [("flowrun/window.odin",
+     [("flowcore/window.odin",
        "w.slots[i] = Window_Slot{busy = true, ticket = t}",
        "w.slots[i] = Window_Slot{busy = true, started = true, ticket = t}")],
      "refillTest",
@@ -157,7 +158,7 @@ MUTANTS = [
      lambda s: s["st"]["nxt"] == "Ambiguous",
      "nxt"),
     ("completion-order-publication",
-     [("flowrun/window.odin", "word, bit := idx / 64, idx % 64", "word, bit := w.done / 64, w.done % 64")],
+     [("flowcore/window.odin", "word, bit := idx / 64, idx % 64", "word, bit := w.done / 64, w.done % 64")],
      "reverseTest",
      lambda s: s["inp"]["op"] == "settle" and s["rep"] == "Applied" and s["inp"]["tk"]["item"] == 1,
      "reply"),
@@ -169,8 +170,8 @@ MUTANTS = [
      lambda s: s["inp"]["op"] == "claim" and s["rep"] == "Rejected",
      "reply"),
     ("ignored-cancel",
-     [("runstate/window.odin", "\t\tfr.window_stop(w, e.cause)\n",
-       "\t\tif e.cause != .Cancelled {fr.window_stop(w, e.cause)}\n")],
+     [("runstate/window.odin", "\t\tfc.window_stop(w, e.cause)\n",
+       "\t\tif e.cause != .Cancelled {fc.window_stop(w, e.cause)}\n")],
      "cancelTieTest",
      lambda s: s["inp"]["op"] == "stop" and s["rep"] == "Applied",
      "nxt"),
@@ -295,7 +296,7 @@ class Gate:
         self.env["PATH"] = str(self.quint.parent) + os.pathsep + self.env.get("PATH", "")
         raven = ROOT / ".raven" / "raven"
         self.need(raven.is_file() and os.access(raven, os.X_OK), f"missing pinned {raven}")
-        for path in (MODEL, KERNEL, FLOWRUN / "window.odin", REPLAY / "main.odin", DEPS):
+        for path in (MODEL, KERNEL, FLOWCORE / "window.odin", REPLAY / "main.odin", DEPS):
             self.need(path.is_file(), f"missing prerequisite {path}")
         self.cmd("odin-version", ["odin", "version"])
         self.cmd("quint-version", [self.quint, "--version"])
@@ -306,7 +307,8 @@ class Gate:
     def stage_deps(self, label):
         self.stage(f"deps {label}")
         py = sys.executable
-        self.cmd(f"deps-runstate-{label}", [py, "-B", DEPS, "odin/runstate", "--require", "odin/flowrun",
+        self.cmd(f"deps-runstate-{label}", [py, "-B", DEPS, "odin/runstate", "--require", "odin/flowcore",
+                                            "--forbid", "odin/flowrun", "--forbid", "odin/adapter",
                                             "--forbid", "odin/flowapi", "--forbid", "odin/cmd",
                                             "--forbid", "odin/runstore", "--forbid", "odin/runhost",
                                             "--forbid", "vendor/raven"])
@@ -373,7 +375,7 @@ class Gate:
     def build(self, name, source, mode, out_dir):
         exe = Path(out_dir) / name
         flags = ["-debug"] if mode == "debug" else [check_modes.tool()]
-        self.cmd(f"build-{name}", ["odin", "build", source, "-vet", "-vet-packages:main,flowrun,runstate", *flags,
+        self.cmd(f"build-{name}", ["odin", "build", source, "-vet", "-vet-packages:main,flowrun,flowcore,runstate", *flags,
                                    f"-out:{exe}"])
         return exe
 
@@ -616,11 +618,11 @@ main :: proc() {
         bad.mkdir()
         (bad / "main.odin").write_text('''package main
 
-import fr "../../../odin/flowrun"
+import fc "../../../odin/flowcore"
 
 main :: proc() {
-	w: fr.Window
-	fr.window_release(&w, 0)
+	w: fc.Window
+	fc.window_release(&w, 0)
 }
 ''')
         out = self.cmd("consumer-private", ["odin", "check", bad, "-vet"], expect=1)

@@ -32,12 +32,19 @@ follow_due :: proc "contextless" (f: ^Follow) -> (key: u64, due: bool) {
 		free = true
 	}
 	due = open && free && !f.held && (!f.known || f.wanted != f.sent)
-	return f.wanted, due
+	key = f.wanted
+	when MUTANT == "wrong_key" {
+		key = f.sent
+	}
+	return
 }
 
 // After an accepted post of the due key.
 follow_posted :: proc "contextless" (f: ^Follow, ticket: u64) {
 	f.pending = f.wanted
+	when MUTANT == "wrong_pending" {
+		f.pending = f.sent
+	}
 	f.ticket = ticket
 }
 

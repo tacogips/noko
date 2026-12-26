@@ -1,7 +1,7 @@
 package runstate
 
 import "core:crypto/sha2"
-import fr "../flowrun"
+import fc "../flowcore"
 
 // Version two contract. A run created with pause_uncertain never freezes an
 // open dispatch into Ambiguous on takeover. The open dispatch stays pending
@@ -71,7 +71,7 @@ operation_id :: proc(header_digest: [32]u8, key: Key) -> (id: Operation_Id) {
 }
 
 // Select the version two contract at creation only.
-create_v2 :: proc(out: ^Workspace, plan: ^fr.Plan, header: Header) -> bool {
+create_v2 :: proc(out: ^Workspace, plan: ^fc.Plan, header: Header) -> bool {
 	if header.monitored || header.commands {return false}
 	if !create(out, plan, header) {return false}
 	out.pause_uncertain = true
@@ -80,7 +80,7 @@ create_v2 :: proc(out: ^Workspace, plan: ^fr.Plan, header: Header) -> bool {
 
 // Same as rebuild but replays under the version two contract.
 rebuild_v2 :: proc(
-	a, b: ^Workspace, plan: ^fr.Plan, header: Header, expected: Identity,
+	a, b: ^Workspace, plan: ^fc.Plan, header: Header, expected: Identity,
 	expected_revision: u64, read: Read_Record, ctx: rawptr,
 ) -> (head: ^Workspace, ok: bool) {
 	return rebuild_mode(a, b, plan, header, expected, expected_revision, read, ctx, true)
@@ -149,7 +149,7 @@ check_evidence :: proc(s: ^Workspace, ev: Evidence) -> Verdict {
 // clock loss in the sample still win and freeze their own cause. A rejected
 // verdict leaves both workspaces and the journal untouched.
 reconcile_failure :: proc(
-	current: ^Workspace, plan: ^fr.Plan, expected: Identity, revision: u64,
+	current: ^Workspace, plan: ^fc.Plan, expected: Identity, revision: u64,
 	sample: Sample, ev: Evidence, scratch: ^Workspace,
 ) -> (Decision, Verdict) {
 	verdict := check_evidence(current, ev)
@@ -163,7 +163,7 @@ reconcile_failure :: proc(
 // in the sample still wins and freezes its own cause. A rejected command
 // leaves both workspaces and the journal untouched.
 record_loss :: proc(
-	current: ^Workspace, plan: ^fr.Plan, expected: Identity, revision: u64,
+	current: ^Workspace, plan: ^fc.Plan, expected: Identity, revision: u64,
 	sample: Sample, key: Key, scratch: ^Workspace,
 ) -> Decision {
 	command := Command{event = {op = .Loss, key = key, outcome = .Lost}}

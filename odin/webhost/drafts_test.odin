@@ -367,4 +367,41 @@ check_saves :: proc(t: ^testing.T) {
 	close_fd(fd)
 	_ = act(t, e, third, "save", save_body(third_revision), 500)
 	testing.expect(t, present(project.fd, stage_path) && !present(project.fd, "team/sources/third"))
+	check_stage_closes(t)
+}
+
+// A save whose staged file or folder does not close publishes nothing.
+@(private = "file")
+check_stage_closes :: proc(t: ^testing.T) {
+	project: Project
+	root := project_make(t, &project)
+	defer {
+		close_fd(project.fd)
+		_ = fr.remove_child(root)
+	}
+	fake: Fake
+	e, ok := editor_open({root, true}, "team", 6, context.allocator, fake_drafter(&fake))
+	testing.expect(t, ok)
+	if !ok {return}
+	defer editor_close(e)
+	defer test_stage_close = {}
+	stage_path: cstring = "team/sources/.draft-stage"
+
+	id, revision := ready(t, e, &fake, "report")
+	// The first stage close is the file, the second the folder.
+	for fail_at in 1 ..= 2 {
+		test_stage_close = {fail_at = fail_at}
+		failed := act(t, e, id, "save", save_body(revision), 503)
+		testing.expect_value(t, member_of(failed, "error"), "unavailable")
+		testing.expect_value(t, test_stage_close.calls, 2)
+		testing.expect(t, !present(project.fd, "team/sources/report") && !present(project.fd, stage_path))
+		reply := show(t, e, id)
+		testing.expect_value(t, member_of(reply, "state"), "ready")
+		testing.expect_value(t, member_of(reply, "revision"), revision)
+	}
+	test_stage_close = {}
+	saved := act(t, e, id, "save", save_body(revision), 200)
+	testing.expect_value(t, member_of(saved, "state"), "saved")
+	testing.expect_value(t, test_stage_close.calls, 2)
+	source_bytes_are(t, e, "report", doc_of("report", "s", GOOD_NODE))
 }

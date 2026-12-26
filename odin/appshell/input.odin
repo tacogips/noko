@@ -40,6 +40,13 @@ shell_pointer :: proc(sh: ^Shell, e: window.Pointer) {
 			if effect.kind == .Down {sh.pressed = effect.id}
 		}
 		ui.deliver(&sh.scene, effects, effect_sink, sh)
+		if sh.pressed != ui.NO_ID && !sh.content_valid {
+			kind := target_of(u64(sh.pressed)).kind
+			if kind != KIND_SECTION && kind != KIND_THEME {
+				ui.deliver(&sh.scene, ui.input_cancel(&sh.scene), effect_sink, sh)
+				sh.pressed = ui.NO_ID
+			}
+		}
 	case .Drag:
 		ui.deliver(&sh.scene, ui.input_move(&sh.scene, p), effect_sink, sh)
 	case .Up:
@@ -52,7 +59,8 @@ shell_pointer :: proc(sh: ^Shell, e: window.Pointer) {
 		pressed := sh.pressed
 		sh.pressed = ui.NO_ID
 		if released != ui.NO_ID && released == pressed && ui.window_pick(&sh.scene, p).id == released {
-			click(sh, released, p)
+			kind := target_of(u64(released)).kind
+			if sh.content_valid || kind == KIND_SECTION || kind == KIND_THEME {click(sh, released, p)}
 		}
 	}
 	request_redraw(sh)

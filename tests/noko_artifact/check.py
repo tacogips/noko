@@ -7,7 +7,9 @@ Contract: docs/migration/noko-speed-build-ownership.md.
 """
 
 import contextlib
+import dataclasses
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -18,6 +20,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -33,10 +36,50 @@ RELEASE_VET = "-vet-packages:main,storagecli"
 SESSION_VARIABLES = (artifact.STATE_VARIABLE, artifact.CAPABILITY_VARIABLE)
 BUILD_EVENTS = ["build", "check", "copy"]
 ROLLOUT_PATTERNS = ("check.py", "gate.py", "run.py", "host_check.py", "snapshot_check.py", "gate.sh")
-# The manager pilot and every rollout script listed in the design.
-ROLLOUT_SCRIPTS = 64
-# Every mise line that names the helper's build mode, each in the exact wrapped form.
-ROLLOUT_MISE_SITES = 66
+# The inventory is written out here so that a removed, moved or added site is a reviewed change.
+# The manager pilot and every rollout script below `tests/`.
+ROLLOUT_SCRIPTS = (
+    "agenthook/gate.py", "auth_users/gate.py", "boardlinks/check.py", "cache_maintenance/check.py",
+    "connectorhost/check.py", "containerregistry/check.py", "default_root/check.py",
+    "definition_edits/check.py", "definition_retention/check.py", "derived_finalize/check.py",
+    "documentcli/check.py", "git_finalize/check.py", "gmail/check.py", "graphql_admin_configuration/gate.py",
+    "graphql_answer_task/check.py", "graphql_console_inventory/check.py",
+    "graphql_definition_contracts/check.py", "graphql_dispatch/check.py", "graphql_document/check.py",
+    "graphql_manager/check.py", "graphql_public_console/check.py", "graphql_web_host/check.py",
+    "httpgrant/host_check.py", "instance_execution/check.py", "instruction/gate.py", "knowledgecli/check.py",
+    "local_package_contracts/gate.sh", "loop_baseline/check.py", "loop_cli/check.py", "memory/check.py",
+    "memory/snapshot_check.py", "memory_defaults/check.py", "memory_records/check.py",
+    "memory_retention/check.py", "memory_versions/check.py", "meshlocal/check.py", "monitor_usage/check.py",
+    "operator_gaps/check.py", "package_lifecycle/gate.sh", "plugin_owner_policy/check.py",
+    "provider_transport/gate/run.py", "quotacli/check.py", "rerun_blocker/check.py", "research/gate.py",
+    "run_defaults/check.py", "sessionhandover/check.py", "specialist_catalog/check.py",
+    "task_attempts/check.py", "task_reconcile/check.py", "terminal_control/check.py", "terminal_input/check.py",
+    "topic_policy/check.py", "topiccli/check.py", "topicdelegation/gate.py", "tui_list/check.py",
+    "tui_topics/check.py", "usage_route/check.py", "voice/check.py", "web_actions/check.py",
+    "web_editor/check.py", "web_reads/check.py", "workdeliverables/processes/check.py",
+    "worker_settings/check.py", "workflow_cli/check.py", "workflow_description/check.py",
+    "workflow_manifest/gate.sh", "workhandover/processes/check.py", "workoperator/check.py",
+    "worktree/check.py",
+)
+# The `verify:` tasks with a mise line that names the helper's build mode, once per line.
+ROLLOUT_MISE_SITES = (
+    "answer-cross", "calendar", "catalog-admission", "catalog-lifecycle", "configuration-owner",
+    "configuration-profiles", "console-observation", "custom-models", "delegate-agents", "full-access",
+    "gdocs-read", "gdocs-write", "gmail-read", "gmail-write", "google-auth", "graphql-catalog-roots",
+    "graphql-configuration", "graphql-control", "graphql-diff", "graphql-events", "graphql-launch",
+    "graphql-loop-views", "graphql-models", "graphql-operations", "graphql-rerun", "graphql-runtime",
+    "graphql-runtime-catalog", "graphql-session-mutations", "graphql-session-snapshot", "graphql-session-views",
+    "graphql-work", "graphql-work-control", "graphql-work-detail", "http-turns", "instance-agents",
+    "legacy-profile", "legacy-sessioncli", "local-cursor", "local-plugin-lifecycle", "localconfig",
+    "manager-control", "model-discovery", "model-list", "node-catalog", "pdf-inspection", "pdf-write",
+    "plugin-exec-acquire", "progress-cuts", "prompt-stress", "prompt-turns", "protocol-routes", "providers",
+    "rerun-evidence", "research-mesh", "review-joint", "review-persist", "review-targets", "root-result",
+    "routines", "run-family", "run-identity", "run-reconcile", "s3-live", "service-generation", "service-keys",
+    "service-manifest", "service-records", "session-activity", "session-activity-delivery", "session-directory",
+    "session-events", "session-maintenance", "session-reports", "single-node-execution", "standalone-profiles",
+    "task-handover-packets", "worker-placement", "workflow-activation", "workflow-consolidation",
+    "workflow-usage",
+)
 # Bounds a broken child lifetime control. Healthy runs finish far sooner.
 CHILD_DEADLINE = 60
 
@@ -54,7 +97,7 @@ sys.exit(artifact.mirror_status(artifact.supervise(json.loads(sys.argv[2]))[0]))
 """
 
 FAKE_COMPILER = """#!{python}
-import hashlib, json, os, sys
+import hashlib, json, os, sys, time
 from pathlib import Path
 here = Path(__file__).resolve().parent
 if sys.argv[1] == "root":
@@ -67,6 +110,8 @@ with open(here / "calls", "a") as log:
     log.write(sys.argv[1] + "\\n")
 with open(here / "argv", "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
+if (here / ("stall-" + sys.argv[1])).exists():
+    time.sleep(600)
 if (here / ("fail-" + sys.argv[1])).exists():
     sys.exit(7)
 if sys.argv[1] == "build" and (here / "no-output").exists():
@@ -75,6 +120,8 @@ if sys.argv[1] == "build":
     out = Path(next(a[5:] for a in sys.argv if a.startswith("-out:")))
     out.write_bytes(hashlib.sha256(Path("odin/cmd/noko/main.odin").read_bytes()).digest())
     out.chmod(0o755)
+    if (here / "linger-build").exists():
+        time.sleep(600)
     if (here / "drift").exists():
         Path("odin/cmd/noko/main.odin").write_text("package drifted\\n")
 """
@@ -353,6 +400,787 @@ def cleanup_failure(scratch):
             require(status == expected, f"cleanup failure status {status} for {script}")
     finally:
         artifact.remove_session = original
+
+
+class LateFailure:
+    """A listing that reports every entry and then fails."""
+
+    def __init__(self, listing):
+        self.listing = listing
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.listing.close()
+
+    def __iter__(self):
+        yield from self.listing
+        raise OSError(errno.EIO, "forced late listing failure")
+
+
+@contextlib.contextmanager
+def failed_listing(target, late=False):
+    """Make every listing of one directory fail, at once or after its entries."""
+    original = os.scandir
+    hits = []
+
+    def scan(path="."):
+        if isinstance(path, int) or os.fspath(path) != str(target):
+            return original(path)
+        hits.append(path)
+        if late:
+            return LateFailure(original(path))
+        raise PermissionError(errno.EACCES, "forced listing failure")
+
+    os.scandir = scan
+    try:
+        yield hits
+    finally:
+        os.scandir = original
+
+
+def unreadable_inputs(scratch):
+    """A tree that cannot be listed completely has no identity."""
+    for late in (False, True):
+        fixture = Fixture(scratch, f"unreadable-{late}")
+        prepared = fixture.root / "vendor" / "hako" / ".raven"
+        prepared.mkdir(parents=True)
+        library = prepared / "libhako_sqlite.a"
+        library.write_text("first")
+        with fixture.session() as (state, environment, _):
+            # Both samples fail alike, so dropping the subtree would compare equal.
+            with failed_listing(prepared, late) as hits:
+                for name, content in (("first", "first"), ("second", "changed")):
+                    library.write_text(content)
+                    output = fixture.base / name
+                    raises(artifact.Rejected, lambda: fixture.acquire(environment, output), "an unlisted tree")
+                    require(not output.exists(), "an unlisted tree delivered")
+            require(len(hits) == 2 and not (state / artifact.PUBLISHED).exists(), "an unlisted tree published")
+            require(fixture.calls() == [], "an unlisted tree reached the compiler")
+            require(fixture.acquire(environment, fixture.base / "healthy") == 0, "producer after the failure")
+            library.write_text("hidden change")
+            output = fixture.base / "reused"
+            with failed_listing(prepared, late):
+                raises(artifact.Rejected, lambda: fixture.acquire(environment, output), "reuse of an unlisted tree")
+            require(not output.exists(), "an unlisted tree was reused")
+
+    fixture = Fixture(scratch, "linked-trees")
+    absent = artifact.tree_identity(fixture.root)
+    require(list(artifact.walk_files(fixture.root / "vendor" / "absent")) == [], "an absent top")
+    outside = fixture.base / "outside"
+    outside.mkdir()
+    (outside / "linked.odin").write_text("package linked\n")
+    (fixture.root / "odin" / "linked").symlink_to(outside)
+    linked = artifact.tree_identity(fixture.root)
+    (outside / "linked.odin").write_text("package changed\n")
+    require(len({absent, linked, artifact.tree_identity(fixture.root)}) == 3, "a valid link is not followed")
+    loop = fixture.root / "odin" / "loop"
+    for target in (fixture.root / "odin", fixture.root):
+        loop.symlink_to(target)
+        said = raises(artifact.Rejected, lambda: artifact.tree_identity(fixture.root), "an ancestor cycle")
+        require("cycle" in said, f"cycle reported as {said}")
+        loop.unlink()
+    placed = fixture.root / "vendor" / "hako" / ".raven"
+    placed.parent.mkdir(parents=True)
+    placed.symlink_to(fixture.base / "nowhere")
+    raises(artifact.Rejected, lambda: artifact.tree_identity(fixture.root), "a dangling placed tree")
+
+
+def run_build(fixture, config, environment, output):
+    """The CLI build path in this process. Returns (status, commands it would exec)."""
+    executed = []
+    original = artifact.execute_original
+
+    def record(argv):
+        executed.append(argv)
+        return 0
+
+    saved = {name: os.environ.get(name) for name in environment}
+    artifact.execute_original = record
+    os.environ.update(environment)
+    try:
+        with contextlib.chdir(fixture.root):
+            status = artifact.build(fixture.argv(output), config)
+    finally:
+        artifact.execute_original = original
+        for name, value in saved.items():
+            if value is None:
+                del os.environ[name]
+            else:
+                os.environ[name] = value
+    return status, executed
+
+
+def unconfirmed_delivery(scratch):
+    """A second sample that fails ends the acquisition without a rerun or a residue."""
+    failures = (artifact.Fallback("unproven-git"), OSError(errno.EIO, "forced sample failure"))
+    for delivering in (False, True):
+        for number, failure in enumerate(failures):
+            for substituted in (False, True):
+                fixture = Fixture(scratch, f"unconfirmed-{delivering}-{number}-{substituted}")
+                output = fixture.base / "out"
+                substitute = fixture.base / "substitute"
+                samples = []
+
+                def pins(root):
+                    samples.append(root)
+                    if len(samples) == 2:
+                        require(output.exists(), "the second sample ran before the output")
+                        if substituted:
+                            substitute.write_bytes(b"not ours")
+                            os.replace(substitute, output)
+                        raise failure
+                    return "pins"
+
+                with fixture.session() as (state, environment, _):
+                    if delivering:
+                        require(fixture.acquire(environment, fixture.base / "first") == 0, "producer")
+                    before = len(artifact.events(state))
+                    config = dataclasses.replace(fixture.config, gitlinks=pins)
+                    status, executed = run_build(fixture, config, environment, output)
+                    require(status == artifact.REJECTED and not executed, f"unconfirmed: {status} {executed}")
+                    require(fixture.calls() == (["build", "check"] if delivering else ["build"]),
+                            f"unconfirmed attempts {fixture.calls()}")
+                    found = [entry["event"] for entry in artifact.events(state)[before:]]
+                    require(found == ["check" if delivering else "build", "failure"], f"unconfirmed ledger {found}")
+                    require((state / artifact.PUBLISHED).exists() == delivering, "an unconfirmed result published")
+                    if substituted:
+                        require(output.read_bytes() == b"not ours", "a substituted file was removed")
+                    else:
+                        require(not output.exists(), "an unconfirmed output was left")
+                    later = fixture.base / "later"
+                    raises(artifact.Rejected, lambda: fixture.acquire(environment, later), "reuse after a failure")
+
+
+def output_replaced_at_first_observation(scratch):
+    """Cleanup owns the file that was validated, not a later one under its name."""
+    fixture = Fixture(scratch, "unconfirmed-first-observation")
+    output = fixture.base / "out"
+    substitute = fixture.base / "substitute"
+    original = os.lstat
+    samples, swaps = [], []
+
+    def observing(lstat):
+        def look(path, *rest, **options):
+            # The preflight lookup raises for the absent output and passes through.
+            info = lstat(path, *rest, **options)
+            if not swaps and os.fspath(path) == str(output):
+                substitute.write_bytes(b"not ours")
+                swaps.append((info, original(substitute)))
+                os.replace(substitute, output)
+            return info
+        return look
+
+    def pins(root):
+        samples.append(root)
+        if len(samples) == 2:
+            require(len(swaps) == 1, "the output was not replaced before the second sample")
+            require(artifact.file_identity(original(output)) == artifact.file_identity(swaps[0][1]),
+                    "the substitute is not in place")
+            raise OSError(errno.EIO, "forced sample failure")
+        return "pins"
+
+    with fixture.session() as (state, environment, _):
+        config = dataclasses.replace(fixture.config, gitlinks=pins)
+        with replaced(os, "lstat", observing):
+            status, executed = run_build(fixture, config, environment, output)
+        require(status == artifact.REJECTED and not executed, f"replaced: {status} {executed}")
+        require(len(samples) == 2 and len(swaps) == 1, f"replaced: {len(samples)} samples, {len(swaps)} swaps")
+        validated, other = map(artifact.file_identity, swaps[0])
+        require(validated != other, "the substitute shares the validated identity")
+        require(fixture.calls() == ["build"], f"replaced attempts {fixture.calls()}")
+        ledger = artifact.events(state)
+        require([entry["event"] for entry in ledger] == ["build", "failure"], f"replaced ledger {ledger}")
+        require("forced sample failure" in ledger[1]["reason"], f"replaced reason {ledger[1]['reason']}")
+        require(output.exists() and artifact.file_identity(original(output)) == other,
+                "the substituted file was removed")
+        require(output.read_bytes() == b"not ours", "the substituted file changed")
+        require((state / artifact.INVALID).exists(), "a replaced output left reuse open")
+        require(not (state / artifact.PUBLISHED).exists(), "a replaced output was published")
+        later = fixture.base / "later"
+        raises(artifact.Rejected, lambda: fixture.acquire(environment, later), "reuse after a replaced output")
+        require(fixture.calls() == ["build"] and not later.exists(), "a later acquisition built or delivered")
+
+
+def replaced_during_final_sample(scratch):
+    """A sample that succeeds cannot credit a file that took the name during it."""
+    # (name, a hit, a Raven output root exists, the swap happens in publish)
+    rows = (
+        ("producer", False, True, False),
+        ("hit", True, True, False),
+        ("producer-no-root", False, False, False),
+        ("no-root-decision", False, False, True),
+    )
+    for name, delivering, rooted, in_publish in rows:
+        fixture = Fixture(scratch, f"sampled-{name}")
+        output = fixture.base / "out"
+        substitute = fixture.base / "substitute"
+        samples, swaps = [], []
+
+        def swap():
+            substitute.write_bytes(b"not ours")
+            swaps.append(artifact.file_identity(os.lstat(substitute)))
+            os.replace(substitute, output)
+
+        def pins(root):
+            samples.append(root)
+            if len(samples) == 2 and not in_publish:
+                swap()
+            return "pins"
+
+        def publishing(original):
+            def stage(*arguments):
+                if not in_publish:
+                    return original(*arguments)
+                swap()
+                return None
+            return stage
+
+        with fixture.session() as (state, environment, _):
+            if delivering:
+                require(fixture.acquire(environment, fixture.base / "first") == 0, "producer")
+            if not rooted:
+                (fixture.root / ".raven").rmdir()
+            publication = (state / artifact.PUBLISHED).read_bytes() if delivering else None
+            before = len(artifact.events(state))
+            config = dataclasses.replace(fixture.config, gitlinks=pins)
+            with replaced(artifact, "stage_publication", publishing):
+                status, executed = run_build(fixture, config, environment, output)
+            require(status == artifact.REJECTED and not executed, f"{name}: {status} {executed}")
+            require(len(swaps) == 1, f"{name}: swapped {len(swaps)} times")
+            require(output.read_bytes() == b"not ours", f"{name}: the replacement changed")
+            require(artifact.file_identity(os.lstat(output)) == swaps[0], f"{name}: the replacement moved")
+            require((state / artifact.INVALID).exists(), f"{name}: the session stayed valid")
+            found = [entry["event"] for entry in artifact.events(state)[before:]]
+            require(found == ["check" if delivering else "build", "failure"], f"{name}: ledger {found}")
+            if delivering:
+                require((state / artifact.PUBLISHED).read_bytes() == publication, f"{name}: publication changed")
+            else:
+                require(not (state / artifact.PUBLISHED).exists(), f"{name}: published")
+            calls = ["build", "check"] if delivering else ["build"]
+            require(fixture.calls() == calls, f"{name}: compiler calls {fixture.calls()}")
+            later = fixture.base / "later"
+            raises(artifact.Rejected, lambda: fixture.acquire(environment, later), f"{name}: reuse")
+            require(fixture.calls() == calls and not later.exists(), f"{name}: built after the failure")
+
+
+@contextlib.contextmanager
+def producer_close(output, fired, closing):
+    """Run `closing` once, right after the real close of the producer's descriptor."""
+    product = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    held = []
+
+    def opened(original):
+        def open_file(path, flags, *rest, **options):
+            descriptor = original(path, flags, *rest, **options)
+            if not fired and flags == product and os.fspath(path) == str(output):
+                held.append(descriptor)
+            return descriptor
+        return open_file
+
+    def closed(original):
+        def close(descriptor):
+            original(descriptor)
+            # The number may name another file afterwards, so this fires once.
+            if not fired and descriptor in held:
+                held.clear()
+                fired.append(True)
+                closing()
+        return close
+
+    with replaced(os, "open", opened), replaced(os, "close", closed):
+        yield
+
+
+def producer_close_decides(scratch):
+    """The producer's close is finished, and judged, before anything is credited."""
+    # (name, a Raven output root exists, the second sample fails, the substitute
+    #  arrives in that sample, what the close does, words of the one reason)
+    rows = (
+        ("refused", True, False, False, "raise", "forced product close failure"),
+        ("refused-no-root", False, False, False, "raise", "forced product close failure"),
+        ("sample-first", True, True, False, "raise", "forced sample failure"),
+        ("sample-first-substituted", True, True, True, "raise", "forced sample failure"),
+        ("swapped", True, False, False, "swap", "the output was replaced"),
+        ("swapped-no-root", False, False, False, "swap", "the output was replaced"),
+        ("expired", True, False, False, "expire", "deadline"),
+        ("expired-no-root", False, False, False, "expire", "deadline"),
+    )
+    for name, rooted, sample_fails, in_sample, action, words in rows:
+        fixture = Fixture(scratch, f"closing-{name}")
+        output = fixture.base / "out"
+        substitute = fixture.base / "substitute"
+        samples, swaps, fired, written = [], [], [], []
+        clock = SteppedClock()
+
+        def swap():
+            substitute.write_bytes(b"not ours")
+            swaps.append(artifact.file_identity(os.lstat(substitute)))
+            os.replace(substitute, output)
+
+        def pins(root):
+            samples.append(root)
+            if sample_fails and len(samples) == 2:
+                if in_sample:
+                    swap()
+                raise OSError(errno.EIO, "forced sample failure")
+            return "pins"
+
+        def closing():
+            if action == "raise":
+                raise OSError(errno.EIO, "forced product close failure")
+            if action == "swap":
+                swap()
+            else:
+                clock.expire()
+
+        def recording(original):
+            def write(path, *rest):
+                written.append(path.name)
+                return original(path, *rest)
+            return write
+
+        with fixture.session() as (state, environment, _):
+            if not rooted:
+                (fixture.root / ".raven").rmdir()
+            config = dataclasses.replace(fixture.config, gitlinks=pins, clock=clock)
+            with replaced(artifact, "write_private", recording), producer_close(output, fired, closing):
+                status, executed = run_build(fixture, config, environment, output)
+            require(len(fired) == 1, f"{name}: the close fault fired {len(fired)} times")
+            require(status == artifact.REJECTED and not executed, f"{name}: {status} {executed}")
+            require(fixture.calls() == ["build"], f"{name}: compiler calls {fixture.calls()}")
+            ledger = artifact.events(state)
+            require([entry["event"] for entry in ledger] == ["build", "failure"], f"{name}: ledger {ledger}")
+            require(words in ledger[1]["reason"], f"{name}: reason {ledger[1]['reason']}")
+            require((state / artifact.INVALID).exists(), f"{name}: the session stayed valid")
+            require(artifact.PUBLISHED not in written and not (state / artifact.PUBLISHED).exists(),
+                    f"{name}: published")
+            if swaps:
+                require(output.read_bytes() == b"not ours", f"{name}: the substitute changed")
+                require(artifact.file_identity(os.lstat(output)) == swaps[0], f"{name}: the substitute moved")
+            else:
+                require(not os.path.lexists(output), f"{name}: the owned output was left")
+            later = fixture.base / "later"
+            raises(artifact.Rejected, lambda: fixture.acquire(environment, later), f"{name}: reuse")
+            require(fixture.calls() == ["build"] and not later.exists(), f"{name}: built after the failure")
+
+
+class FaultyHandle:
+    """A buffered destination whose write or close fails after `fire` has run."""
+
+    def __init__(self, handle, fault, fire):
+        self.handle, self.fault, self.fire = handle, fault, fire
+
+    def __enter__(self):
+        return self
+
+    def write(self, data):
+        if self.fault == "write":
+            self.handle.write(data[: len(data) // 2])
+            self.handle.flush()
+            self.fire()
+            raise OSError(errno.ENOSPC, "forced write failure")
+        return self.handle.write(data)
+
+    def __exit__(self, *_):
+        self.handle.close()
+        if self.fault == "close":
+            self.fire()
+            raise OSError(errno.EIO, "forced close failure")
+        return False
+
+
+@contextlib.contextmanager
+def faulted_destination(output, fault, replace):
+    """Fail one operation on the descriptor that exclusively created `output`.
+
+    With `replace` another file takes the name just before the failure.
+    """
+    real = (os.open, os.fdopen, os.fstat, os.fchmod, os.pread, os.close)
+    create, wrap, status, chmod, read, close = real
+    seen = {"descriptor": None, "fired": 0, "closed": False}
+
+    def mine(descriptor):
+        return descriptor == seen["descriptor"] and not seen["closed"]
+
+    def fire():
+        seen["fired"] += 1
+        if replace:
+            other = output.with_name("substitute")
+            other.write_bytes(b"not ours")
+            os.replace(other, output)
+
+    def opened(path, flags, *rest, **options):
+        descriptor = create(path, flags, *rest, **options)
+        if flags & os.O_CREAT and os.fspath(path) == str(output):
+            seen["descriptor"] = descriptor
+        return descriptor
+
+    def buffered(descriptor, *rest, **options):
+        handle = wrap(descriptor, *rest, **options)
+        if mine(descriptor) and fault in ("write", "close"):
+            return FaultyHandle(handle, fault, fire)
+        return handle
+
+    def identify(descriptor):
+        if fault == "identity" and mine(descriptor) and not seen["fired"]:
+            fire()
+            raise OSError(errno.EIO, "forced identity failure")
+        return status(descriptor)
+
+    def seal(descriptor, mode):
+        if fault == "mode" and mine(descriptor):
+            fire()
+            raise OSError(errno.EPERM, "forced mode failure")
+        return chmod(descriptor, mode)
+
+    def verify(descriptor, size, offset):
+        if fault == "verify" and mine(descriptor):
+            fire()
+            return b""
+        return read(descriptor, size, offset)
+
+    def closed(descriptor):
+        if mine(descriptor):
+            seen["closed"] = True
+        return close(descriptor)
+
+    os.open, os.fdopen, os.fstat, os.fchmod, os.pread, os.close = (
+        opened, buffered, identify, seal, verify, closed)
+    try:
+        yield seen
+    finally:
+        os.open, os.fdopen, os.fstat, os.fchmod, os.pread, os.close = real
+
+
+def destination_faults(scratch):
+    """From creation on, a failed copy is final and only a proven partial is removed."""
+    # (fault, name replaced, expected ledger reason, what the name holds afterwards)
+    rows = (
+        ("write", False, "copy: OSError", None),
+        ("write", True, "copy: OSError", b"not ours"),
+        ("close", True, "copy: OSError", b"not ours"),
+        ("identity", False, "copy: OSError", b""),
+        ("verify", False, "delivered bytes differ", None),
+        ("mode", False, "copy: PermissionError", None),
+    )
+    for fault, replace, reason, left in rows:
+        what = f"{fault}-{replace}"
+        fixture = Fixture(scratch, f"destination-{what}")
+        output = fixture.base / "out"
+        with fixture.session() as (state, environment, _):
+            require(fixture.acquire(environment, fixture.base / "first") == 0, "producer")
+            publication = (state / artifact.PUBLISHED).read_bytes()
+            before = len(artifact.events(state))
+            with faulted_destination(output, fault, replace) as seen:
+                status, executed = run_build(fixture, fixture.config, environment, output)
+            require(seen["fired"] == 1, f"{what}: injection fired {seen['fired']} times")
+            require(seen["closed"], f"{what}: the descriptor stayed open")
+            # A verification refusal is Rejected. An operating system failure keeps its own status.
+            expected = artifact.REJECTED if fault == "verify" else 126
+            require(status == expected and not executed, f"{what}: {status} {executed}")
+            found = artifact.events(state)[before:]
+            require([entry["event"] for entry in found] == ["check", "failure"], f"{what}: ledger {found}")
+            require(found[-1]["reason"] == reason, f"{what}: reason {found[-1]['reason']}")
+            if left is None:
+                require(not os.path.lexists(output), f"{what}: a proven partial was left")
+            else:
+                require(output.read_bytes() == left, f"{what}: the name was touched")
+            require((state / artifact.INVALID).exists(), f"{what}: the session stayed valid")
+            require((state / artifact.PUBLISHED).read_bytes() == publication, f"{what}: publication changed")
+            artifact.sealed_master(state)
+            later = fixture.base / "later"
+            raises(artifact.Rejected, lambda: fixture.acquire(environment, later), f"{what}: reuse")
+            require(fixture.calls() == ["build", "check"], f"{what}: compiler calls {fixture.calls()}")
+
+
+class SteppedClock:
+    """Stands still until a test moves it to the exact deadline."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.reached = 0
+
+    def __call__(self):
+        return self.now
+
+    def expire(self):
+        self.now = float(artifact.ACQUIRE_SECONDS)
+        self.reached += 1
+
+
+@contextlib.contextmanager
+def replaced(owner, name, make):
+    """Replace owner.name by make(original) for the block."""
+    original = getattr(owner, name)
+    setattr(owner, name, make(original))
+    try:
+        yield
+    finally:
+        setattr(owner, name, original)
+
+
+def expiring(boundary, clock, held):
+    """A patch that moves the clock to the deadline at one decision boundary."""
+    contended = []
+
+    def lock(original):
+        def flock(handle, operation):
+            if operation != fcntl.LOCK_EX | fcntl.LOCK_NB:
+                return original(handle, operation)
+            try:
+                result = original(handle, operation)
+            except BlockingIOError:
+                contended.append(True)
+                original(held, fcntl.LOCK_UN)
+                raise
+            if contended:
+                clock.expire()
+            return result
+        return flock
+
+    def event(name):
+        def make(original):
+            def record(state, environ, kind, *rest, **options):
+                original(state, environ, kind, *rest, **options)
+                if kind == name:
+                    clock.expire()
+            return record
+        return make
+
+    def preflight(original):
+        def parse(config, argv):
+            clock.expire()
+            raise artifact.Fallback("forced-preflight")
+        return parse
+
+    def after(original):
+        def call(*arguments):
+            result = original(*arguments)
+            clock.expire()
+            return result
+        return call
+
+    def written(name):
+        def make(original):
+            def write(path, *rest):
+                made = original(path, *rest)
+                if path.name == name:
+                    clock.expire()
+                return made
+            return write
+        return make
+
+    if boundary == "lock":
+        return replaced(fcntl, "flock", lock)
+    target, make = {
+        "before-build": ("record_event", event("build")),
+        "before-check": ("record_event", event("check")),
+        "fallback": ("parse_recipe", preflight),
+        "after-check": ("check_diagnostics", after),
+        "staging": ("write_private", written(artifact.RECEIPT)),
+        "commit": ("write_private", written(artifact.PUBLISHED)),
+        "no-root": ("stage_publication", after),
+    }.get(boundary, (None, None))
+    return replaced(artifact, target, make) if target else contextlib.nullcontext()
+
+
+def expired_decisions(scratch):
+    """The one deadline is enforced where an acquisition decides, not only while it waits."""
+    # (boundary, a hit, the compiler calls, an output existed before the refusal)
+    rows = (
+        ("lock", False, [], False),
+        ("before-build", False, [], False),
+        ("before-check", True, ["build"], False),
+        ("fallback", False, [], False),
+        ("after-check", True, ["build", "check"], False),
+        ("sample", False, ["build"], True),
+        ("sample", True, ["build", "check"], True),
+        ("staging", False, ["build"], True),
+        ("commit", False, ["build"], True),
+        ("no-root", False, ["build"], True),
+    )
+    for boundary, hit, calls, produced in rows:
+        what = f"{boundary}-{'hit' if hit else 'producer'}"
+        fixture = Fixture(scratch, f"expired-{what}")
+        output = fixture.base / "out"
+        with fixture.session() as (state, environment, _):
+            if hit:
+                require(fixture.acquire(environment, fixture.base / "first") == 0, "producer")
+            if boundary == "no-root":
+                (fixture.root / ".raven").rmdir()
+            publication = (state / artifact.PUBLISHED).read_bytes() if hit else None
+            before = len(artifact.events(state))
+            clock = SteppedClock()
+            samples = []
+
+            def toolchain(config, environ):
+                samples.append(True)
+                if boundary == "sample" and len(samples) == 2:
+                    clock.expire()
+                return fixture.toolchain
+
+            config = dataclasses.replace(fixture.config, clock=clock, toolchain=toolchain)
+            with open(state / artifact.PUBLISH_LOCK, "ab") as held:
+                if boundary == "lock":
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                with expiring(boundary, clock, held):
+                    status, executed = run_build(fixture, config, environment, output)
+            require(clock.reached == 1, f"{what}: the boundary was reached {clock.reached} times")
+            require(status == artifact.REJECTED and not executed, f"{what}: {status} {executed}")
+            found = artifact.events(state)[before:]
+            require(found[-1]["event"] == "failure" and "deadline" in found[-1]["reason"], f"{what}: {found}")
+            require(not any(entry["event"] == "copy" for entry in found), f"{what}: copied")
+            require(fixture.calls() == calls, f"{what}: compiler calls {fixture.calls()}")
+            require(not os.path.lexists(output), f"{what}: an output was left")
+            if hit:
+                require((state / artifact.PUBLISHED).read_bytes() == publication, f"{what}: publication")
+            else:
+                require(not (state / artifact.PUBLISHED).exists(), f"{what}: published")
+            with open(state / artifact.PUBLISH_LOCK, "ab") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            require((state / artifact.INVALID).exists() == produced, f"{what}: invalidation")
+            later = fixture.base / "later"
+            if produced:
+                raises(artifact.Rejected, lambda: fixture.acquire(environment, later), f"{what}: reuse")
+                require(fixture.calls() == calls, f"{what}: compiled after the failure")
+            else:
+                require(fixture.acquire(environment, later) == 0, f"{what}: healthy reuse")
+
+
+@contextlib.contextmanager
+def watchdog_signals():
+    """Record group signals sent by a forked watchdog, which only a pipe can report."""
+    reader, writer = os.pipe()
+    killpg, owner = os.killpg, os.getpid()
+    found = []
+
+    def record(group, number):
+        if os.getpid() != owner:
+            os.write(writer, b"k")
+        return killpg(group, number)
+
+    os.killpg = record
+    try:
+        yield found
+    finally:
+        os.killpg = killpg
+        os.close(writer)
+        # The caller has reaped every watchdog, so the pipe holds all of it.
+        while part := os.read(reader, 64):
+            found.append(part)
+        os.close(reader)
+
+
+def probe_streams():
+    """Only a probe's standard output can enter an identity."""
+    noisy = [sys.executable, "-IB", "-c", "import sys; sys.stdout.write('out\\n'); sys.stderr.write('err\\n')"]
+    require(artifact.command_output(noisy) == b"out", "diagnostics entered the probe output")
+    done = artifact.probe(noisy)
+    require((done.returncode, done.stdout, done.stderr) == (0, b"out\n", b"err\n"), f"probe streams {done}")
+
+
+class ShortClock:
+    """The first reading starts the acquisition. Later ones leave only `margin` real seconds."""
+
+    def __init__(self, margin=5.0):
+        self.margin = margin
+        self.start = None
+
+    def __call__(self):
+        if self.start is None:
+            self.start = time.monotonic()
+            return 0.0
+        return time.monotonic() - self.start + artifact.ACQUIRE_SECONDS - self.margin
+
+
+@contextlib.contextmanager
+def watched_children():
+    """Record every child and watchdog, and any signal sent to a collected group."""
+    popen, fork, killpg = subprocess.Popen, os.fork, os.killpg
+    seen = {"children": [], "watchdogs": [], "late": []}
+
+    def spawn(*arguments, **options):
+        seen["children"].append(popen(*arguments, **options))
+        return seen["children"][-1]
+
+    def split():
+        pid = fork()
+        if pid:
+            seen["watchdogs"].append(pid)
+        return pid
+
+    def kill(group, number):
+        if any(child.pid == group and child.returncode is not None for child in seen["children"]):
+            seen["late"].append((group, number))
+        return killpg(group, number)
+
+    subprocess.Popen, os.fork, os.killpg = spawn, split, kill
+    try:
+        yield seen
+    finally:
+        subprocess.Popen, os.fork, os.killpg = popen, fork, killpg
+
+
+def bounded_acquisition(scratch):
+    """A stalled lock, probe or compiler is refused at the deadline and leaves nothing."""
+    require(artifact.ACQUIRE_SECONDS >= 1800, "the acquisition deadline is too short")
+    probe_streams()
+    ready = scratch / "probe-helper"
+    # A probe that waits on a helper of its own, in the same process group.
+    wrapper = [sys.executable, "-IB", "-c",
+               "import subprocess, sys; "
+               "subprocess.Popen([sys.executable, '-IB', '-c', sys.argv[1], sys.argv[2]]).wait()",
+               SLEEPER, str(ready)]
+    handled = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    for stall in ("lock", "metadata", "check", "build"):
+        fixture = Fixture(scratch, f"stalled-{stall}")
+        output = fixture.base / "out"
+        with fixture.session() as (state, environment, _):
+            if stall == "check":
+                require(fixture.acquire(environment, fixture.base / "first") == 0, "producer")
+            published = (state / artifact.PUBLISHED).exists()
+            # The metadata row also starts two interpreters before the deadline.
+            config = dataclasses.replace(fixture.config, clock=ShortClock(20.0 if stall == "metadata" else 5.0))
+            if stall == "metadata":
+                config = dataclasses.replace(config, gitlinks=lambda root: artifact.command_output(wrapper))
+            marker = fixture.tools / f"stall-{stall}"
+            if stall in ("check", "build"):
+                marker.touch()
+            with open(state / artifact.PUBLISH_LOCK, "ab") as held:
+                if stall == "lock":
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                descriptors = sorted(os.listdir("/dev/fd"))
+                handlers = [signal.getsignal(number) for number in handled]
+                started = time.monotonic()
+                with watchdog_signals() as signalled, watched_children() as seen:
+                    status, executed = run_build(fixture, config, environment, output)
+                require(sorted(os.listdir("/dev/fd")) == descriptors, f"{stall}: descriptors are not balanced")
+                require([signal.getsignal(number) for number in handled] == handlers, f"{stall}: handlers")
+                require(not signalled, f"{stall}: a stood down watchdog signalled {signalled}")
+                require(time.monotonic() - started < CHILD_DEADLINE, f"{stall}: the refusal was not bounded")
+            require(status == artifact.REJECTED and not executed, f"{stall}: {status} {executed}")
+            require("deadline" in artifact.events(state)[-1]["reason"], f"{stall}: another refusal")
+            require(not output.exists(), f"{stall}: delivered")
+            require((state / artifact.PUBLISHED).exists() == published, f"{stall}: published")
+            require(bool(seen["children"]) == (stall != "lock"), f"{stall}: children {seen['children']}")
+            require(not seen["late"], f"{stall}: a collected group was signalled {seen['late']}")
+            if stall == "metadata":
+                require(len(seen["children"]) == 1 and len(seen["watchdogs"]) == 1, f"metadata: {seen}")
+                require(ready.exists(), "metadata: the helper never started")
+                helper = int(ready.read_text())
+                try:
+                    wait_until(lambda: not alive(helper), "metadata: the probe's helper outlived it")
+                finally:
+                    if alive(helper):
+                        os.kill(helper, signal.SIGKILL)
+            for pid in [child.pid for child in seen["children"]] + seen["watchdogs"]:
+                raises(ChildProcessError, lambda: os.waitpid(pid, os.WNOHANG), f"{stall}: child {pid} left")
+            with open(state / artifact.PUBLISH_LOCK, "ab") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            marker.unlink(missing_ok=True)
+            require(fixture.acquire(environment, fixture.base / "healthy") == 0, f"{stall}: healthy reuse")
 
 
 def alive(pid):
@@ -650,6 +1478,86 @@ def watchdog_failures(scratch):
     require(artifact.supervise(["sh", "-c", "exit 0"]) == (0, b""), "a healthy run after the failures")
 
 
+def unconfirmed_supervision(scratch):
+    """A supervision failure ends reuse when it may have left an executable."""
+    # (row, watchdog mode, the fake compiler's flag, what is raised, its words)
+    rows = (
+        ("watch", "status", None, OSError, "watchdog failed"),
+        # The lookup of the written output fails once, which proves no absence.
+        ("unreadable", "status", None, OSError, "watchdog failed"),
+        ("stalled", None, "linger-build", artifact.Rejected, "deadline"),
+        ("no-output", "status", "no-output", OSError, "watchdog failed"),
+    )
+    for row, mode, flag, kind, words in rows:
+        for substituted in (False,) if row == "no-output" else (False, True):
+            what = f"{row}-{substituted}"
+            fixture = Fixture(scratch, f"supervision-{what}")
+            output = fixture.base / "out"
+            substitute = fixture.base / "substitute"
+            made, armed, injected = [], [], []
+            if flag:
+                (fixture.tools / flag).touch()
+
+            def supervising(original):
+                def supervise(*arguments, **options):
+                    try:
+                        return original(*arguments, **options)
+                    except BaseException:
+                        made.append(output.exists())
+                        if substituted:
+                            substitute.write_bytes(b"not ours")
+                            os.replace(substitute, output)
+                        if row == "unreadable":
+                            armed.append(True)
+                        raise
+                return supervise
+
+            def looking(original):
+                def lstat(path, *rest, **options):
+                    if armed and os.fspath(path) == str(output):
+                        armed.clear()
+                        injected.append(True)
+                        raise OSError(errno.EIO, "forced lookup failure")
+                    return original(path, *rest, **options)
+                return lstat
+
+            with fixture.session() as (state, environment, _):
+                # Room for the fake compiler to start and write before it stalls.
+                clock = ShortClock(15.0) if row == "stalled" else time.monotonic
+                config = dataclasses.replace(fixture.config, clock=clock)
+                environ = dict(os.environ, **environment)
+                broken = broken_watchdog(mode) if mode else contextlib.nullcontext({"watchdogs": []})
+                supervised = replaced(artifact, "supervise", supervising)
+                with watched_children() as seen, broken as watched, supervised, replaced(os, "lstat", looking):
+                    said = raises(kind, lambda: artifact.acquire(
+                        config, fixture.argv(output), environ, fixture.root), what)
+                require(words in said, f"{what}: {said}")
+                require(made == [row != "no-output"], f"{what}: the output at the failure {made}")
+                require(len(injected) == (row == "unreadable"), f"{what}: lookup faults {len(injected)}")
+                pids = [child.pid for child in seen["children"]] + seen["watchdogs"] + watched["watchdogs"]
+                require(seen["children"] and (seen["watchdogs"] or watched["watchdogs"]), f"{what}: {seen}")
+                for pid in set(pids):
+                    raises(ChildProcessError, lambda: os.waitpid(pid, os.WNOHANG), f"{what}: child {pid} left")
+                require(not (state / artifact.PUBLISHED).exists(), f"{what}: published")
+                require(fixture.calls() == ["build"], f"{what}: compiler calls {fixture.calls()}")
+                found = [entry["event"] for entry in artifact.events(state)]
+                later = fixture.base / "later"
+                if flag:
+                    (fixture.tools / flag).unlink()
+                if row == "no-output":
+                    require(found == ["build"] and not (state / artifact.INVALID).exists(), f"{what}: {found}")
+                    require(fixture.acquire(environment, later) == 0, f"{what}: healthy recovery")
+                    continue
+                require(found == ["build", "failure"], f"{what}: ledger {found}")
+                require((state / artifact.INVALID).exists(), f"{what}: the session stayed valid")
+                if substituted:
+                    require(output.read_bytes() == b"not ours", f"{what}: the substituted file")
+                else:
+                    require(output.exists(), f"{what}: an unproven file was removed")
+                raises(artifact.Rejected, lambda: fixture.acquire(environment, later), f"{what}: reuse")
+                require(fixture.calls() == ["build"] and not later.exists(), f"{what}: a later build")
+
+
 def exact_compiler_argv(scratch):
     """The producer runs the caller's argv and each hit checks with the caller's own vet list."""
     fixture = Fixture(scratch, "argv")
@@ -671,9 +1579,31 @@ def missing_product(scratch):
     with fixture.session() as (state, environment, _):
         raises(artifact.Rejected, lambda: fixture.acquire(environment, output), "a missing product")
         require(not (state / artifact.PUBLISHED).exists(), "a missing product was published")
-        indirect = state.parent / state.name / ".." / state.name
-        replaced = dict(environment, **{artifact.STATE_VARIABLE: str(indirect)})
-        raises(artifact.Rejected, lambda: fixture.acquire(replaced, output), "a traversing session path")
+        require((state / artifact.INVALID).exists(), "a missing product left reuse open")
+        found = [entry["event"] for entry in artifact.events(state)]
+        require(found == ["build", "failure"], f"missing product ledger {found}")
+
+
+def traversing_session(scratch):
+    """Only the canonical session path is a member, judged apart from any build."""
+    fixture = Fixture(scratch, "traversing")
+    with fixture.session() as (state, environment, _):
+        def member(path):
+            chosen = dict(environment, **{artifact.STATE_VARIABLE: str(path)})
+            return artifact.member_state(fixture.config, chosen)
+
+        require(member(state) == state, "the canonical session path")
+        # The same directory and capability. Only the second keeps the parent's name,
+        # so nothing but the canonical comparison can refuse it.
+        aliases = fixture.base / "aliases"
+        aliases.mkdir()
+        (aliases / state.parent.name).symlink_to(state.parent, target_is_directory=True)
+        indirect = (state.parent / state.name / ".." / state.name, aliases / state.parent.name / state.name)
+        for path in indirect:
+            require(os.path.samefile(path, state), f"not the same session: {path}")
+            said = raises(artifact.Rejected, lambda: member(path), f"an indirect session path {path}")
+            require(said == "session path does not belong to this checkout", f"another refusal: {said}")
+        require(artifact.events(state) == [] and fixture.calls() == [], "a membership check built or recorded")
 
 
 def copy_failure(scratch):
@@ -820,17 +1750,57 @@ def relocated_root(scratch):
     require(temporary == state and not state.exists(), "relocated session scratch or residue")
 
 
+def mise_inventory(text):
+    """Every way the mise file differs from the pinned wrapper inventory."""
+    prefix = "python -IB scripts/noko_artifact.py build -- "
+    helper_sites = [line.strip() for line in text.splitlines() if "noko_artifact.py build" in line]
+    errors = [f"malformed wrapped mise site: {site[:120]}" for site in helper_sites
+              if not site.startswith(prefix + "odin build odin/cmd/noko ") or site.count("noko_artifact.py") != 1]
+    found = Counter()
+    for name, task in tomllib.loads(text)["tasks"].items():
+        run = task.get("run", "")
+        for script in run if isinstance(run, list) else [run]:
+            found[name] += sum("noko_artifact.py build" in line for line in script.splitlines())
+    expected = Counter(f"verify:{name}" for name in ROLLOUT_MISE_SITES)
+    errors += [f"missing wrapped site in {name}" for name in sorted(expected - +found)]
+    errors += [f"unlisted wrapped site in {name}" for name in sorted(+found - expected)]
+    if len(helper_sites) != len(ROLLOUT_MISE_SITES):
+        errors.append(f"{len(helper_sites)} mise lines use the helper, expected {len(ROLLOUT_MISE_SITES)}")
+    return errors
+
+
+def inventory_controls(text):
+    """The inventory refuses a removed, duplicated, broken and substituted site."""
+    wrapper = "python -IB scripts/noko_artifact.py build -- "
+    lines = text.splitlines(keepends=True)
+    sites = [at for at, line in enumerate(lines) if line.lstrip().startswith(wrapper)]
+    first, second = sites[0], sites[1]
+
+    def edited(changes):
+        return "".join(changes.get(at, line) for at, line in enumerate(lines))
+
+    unwrapped = lines[first].replace(wrapper, "")
+    broken = lines[first].replace("python -IB ", "python ")
+    for name, changed in (
+        ("a removed site", edited({first: unwrapped})),
+        ("a duplicate site", edited({first: lines[first] * 2})),
+        ("a broken prefix", edited({first: broken})),
+        # The total stays the same, so only the task names can tell.
+        ("an equal-count substitution", edited({first: unwrapped, second: lines[second] * 2})),
+    ):
+        require(changed != text and mise_inventory(changed), f"the inventory accepted {name}")
+
+
 def wired_sites():
     """Every eligible mise build and the pilot go through the helper."""
     prefix = "python -IB scripts/noko_artifact.py build -- "
     excluded = ("-define:", "-thread-count", "-custom-attribute", "-debug", "-o:none")
     plain, wrapped = [], 0
-    lines = (ROOT / "mise.toml").read_text().splitlines()
-    helper_sites = [line.strip() for line in lines if "noko_artifact.py build" in line]
-    malformed = [text for text in helper_sites if not text.startswith(prefix + "odin build odin/cmd/noko ")]
-    require(not malformed, f"malformed wrapped mise sites: {[text[:120] for text in malformed]}")
-    require(len(helper_sites) == ROLLOUT_MISE_SITES,
-            f"{len(helper_sites)} mise sites use the helper, expected {ROLLOUT_MISE_SITES}")
+    text = (ROOT / "mise.toml").read_text()
+    lines = text.splitlines()
+    errors = mise_inventory(text)
+    require(not errors, f"mise inventory: {errors}")
+    inventory_controls(text)
     for line in lines:
         text = line.strip()
         start = text.find("odin build odin/cmd/noko ")
@@ -840,7 +1810,6 @@ def wired_sites():
             wrapped += 1
         elif start == 0:
             plain.append(text)
-        require(text.count("noko_artifact.py") <= 1, "a site is wrapped twice")
     require(wrapped > 1, "no wrapped mise sites")
     require(len(plain) == 1 and "storagecli -o:speed" in plain[0],
             f"only the build:noko fallback stays direct, found {len(plain)}")
@@ -863,7 +1832,8 @@ def wired_sites():
                if path.parent.name != "noko_artifact"]
     routed = [path for path in scripts
               if any(word in path.read_text() for word in ("noko_artifact.py", "noko_artifact.command("))]
-    require(len(routed) == ROLLOUT_SCRIPTS, f"{len(routed)} scripts route builds, expected {ROLLOUT_SCRIPTS}")
+    found = sorted(str(path.relative_to(ROOT / "tests")) for path in routed)
+    require(found == sorted(ROLLOUT_SCRIPTS), f"routed scripts differ: {set(found) ^ set(ROLLOUT_SCRIPTS)}")
 
 
 def real_consumers(scratch):
@@ -923,8 +1893,11 @@ def main():
         scratch = Path(temporary).resolve()
         for case in (reuse_and_isolation, unsupported_recipes, forged_sessions, tampering, loaded_data,
                      independent_owners, failures, standalone, owner_status, cleanup_failure, child_lifetime,
-                     acquisition_failures, exact_compiler_argv, missing_product, toolchain_binding, gitlink_binding,
-                     routed_commands, release_dispatch, relocated_root):
+                     acquisition_failures, exact_compiler_argv, missing_product, traversing_session, producer_close_decides, toolchain_binding, gitlink_binding,
+                     routed_commands, release_dispatch, relocated_root, unreadable_inputs, unconfirmed_delivery,
+                     output_replaced_at_first_observation, replaced_during_final_sample,
+                     unconfirmed_supervision,
+                     bounded_acquisition, destination_faults, expired_decisions):
             case(scratch)
             print(f"ok   {case.__name__}", flush=True)
         wired_sites()

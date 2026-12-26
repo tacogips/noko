@@ -2,7 +2,7 @@
 package runstate
 
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 
 @(private = "file")
 RUN :: u64(9)
@@ -37,10 +37,10 @@ run_live :: proc(l: ^Log, live: ^Window_Cursor, n, c, limit: u32, reverse: bool)
 	for {
 		// Refill every free slot at once, without waiting for siblings.
 		for {
-			t, slot, r := fr.window_issue(&live.window, &live.used, limit)
+			t, slot, r := fc.window_issue(&live.window, &live.used, limit)
 			if r != .Issued {break}
 			push(l, {op = .Issue, ticket = t, slot = slot})
-			if fr.window_start(&live.window, slot, t) != .Authorized {return false}
+			if fc.window_start(&live.window, slot, t) != .Authorized {return false}
 			push(l, {op = .Dispatch, ticket = t, slot = slot})
 		}
 		// Settle the lowest or highest busy index.
@@ -52,10 +52,10 @@ run_live :: proc(l: ^Log, live: ^Window_Cursor, n, c, limit: u32, reverse: bool)
 		}
 		if pick < 0 {break}
 		s := live.window.slots[pick]
-		if fr.window_settle(&live.window, u32(pick), s.ticket, true, 3) != .Committed {return false}
+		if fc.window_settle(&live.window, u32(pick), s.ticket, true, 3) != .Committed {return false}
 		push(l, {op = .Settle, ticket = s.ticket, slot = u32(pick), ok = true, escaped = 3})
 	}
-	t, r := fr.window_claim_join(&live.window, &live.used, limit)
+	t, r := fc.window_claim_join(&live.window, &live.used, limit)
 	if r != .Claimed {return false}
 	push(l, {op = .Claim, ticket = t})
 	return true
@@ -129,8 +129,8 @@ window_restart_decisions_never_repeat_a_start :: proc(t: ^testing.T) {
 	rc, c3 := next(log, log.n)
 	testing.expect_value(t, rc, Window_Next.Join_Claimed)
 	// Refold of the claimed prefix refuses a second claim.
-	_, cr := fr.window_claim_join(&c3.window, &c3.used, 256)
-	testing.expect_value(t, cr, fr.Window_Join.Not_Ready)
+	_, cr := fc.window_claim_join(&c3.window, &c3.used, 256)
+	testing.expect_value(t, cr, fc.Window_Join.Not_Ready)
 	// Empty list. Join is the only step after open.
 	empty: Log
 	e: Window_Cursor
@@ -196,7 +196,7 @@ window_failure_and_cancel_stop_fold_without_a_join :: proc(t: ^testing.T) {
 	k, ok := window_fold(&c, RUN, events[:6])
 	testing.expect(t, ok && k == 6, "failure folds")
 	testing.expect_value(t, window_next(&c), Window_Next.Stopped)
-	testing.expect_value(t, c.window.stop, fr.Window_Stop.Failed)
+	testing.expect_value(t, c.window.stop, fc.Window_Stop.Failed)
 	// The sibling drains without publication or refill.
 	events[6] = {op = .Settle, ticket = events[3].ticket, slot = 1, ok = true, escaped = 3}
 	_, ok = window_fold(&c, RUN, events[6:7])
@@ -206,17 +206,17 @@ window_failure_and_cancel_stop_fold_without_a_join :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.used, u32(3))
 	// No claim after a stop and no new issue.
 	testing.expect_value(t, window_apply(&c, RUN, {op = .Claim}), Window_Apply.Rejected)
-	_, _, r := fr.window_issue(&c.window, &c.used, 256)
-	testing.expect_value(t, r, fr.Window_Issue.Stopped)
+	_, _, r := fc.window_issue(&c.window, &c.used, 256)
+	testing.expect_value(t, r, fc.Window_Issue.Stopped)
 	// Cancellation wins over a later stop and the first cause stays.
 	d := window_cursor_init(SOURCE, 1, 256)
 	window_fold(&d, RUN, events[:1])
 	testing.expect_value(t, window_apply(&d, RUN, {op = .Stop, cause = .Cancelled}), Window_Apply.Applied)
 	testing.expect_value(t, window_apply(&d, RUN, {op = .Stop, cause = .Timeout}), Window_Apply.Rejected)
-	testing.expect_value(t, d.window.stop, fr.Window_Stop.Cancelled)
+	testing.expect_value(t, d.window.stop, fc.Window_Stop.Cancelled)
 
 	// A reserved, unstarted ticket never gains a start after any terminal cause.
-	causes := [?]fr.Window_Stop{.Cancelled, .Failed, .Timeout}
+	causes := [?]fc.Window_Stop{.Cancelled, .Failed, .Timeout}
 	for cause in causes {
 		s := window_cursor_init(SOURCE, 1, 256)
 		pre: [4]Window_Event
@@ -271,14 +271,14 @@ window_fold_refuses_foreign_run_empty_cause_and_byte_overflow :: proc(t: ^testin
 	running := window_cursor_init(SOURCE, 1, 256)
 	testing.expect_value(t, window_apply(&running, RUN, log.events[0]), Window_Apply.Applied)
 	testing.expect_value(t, window_apply(&running, RUN, {op = .Stop}), Window_Apply.Rejected)
-	testing.expect_value(t, running.window.phase, fr.Window_Phase.Running)
+	testing.expect_value(t, running.window.phase, fc.Window_Phase.Running)
 	// An item at the join byte ceiling stops the window and commits nothing.
 	big := window_cursor_init(SOURCE, 1, 256)
 	_, ok := window_fold(&big, RUN, log.events[:3])
 	testing.expect(t, ok, "open, issue and dispatch fold")
-	over := Window_Event{op = .Settle, ticket = log.events[1].ticket, slot = 0, ok = true, escaped = u32(fr.WINDOW_MAX_RESULT_BYTES)}
+	over := Window_Event{op = .Settle, ticket = log.events[1].ticket, slot = 0, ok = true, escaped = u32(fc.WINDOW_MAX_RESULT_BYTES)}
 	testing.expect_value(t, window_apply(&big, RUN, over), Window_Apply.Applied)
-	testing.expect_value(t, big.window.stop, fr.Window_Stop.Limit)
+	testing.expect_value(t, big.window.stop, fc.Window_Stop.Limit)
 	testing.expect_value(t, big.window.done, u32(0))
 	testing.expect_value(t, window_next(&big), Window_Next.Stopped)
 }

@@ -261,8 +261,7 @@ when RUNHOST_DRIVER {
 		strict := os.get_env_alloc("RH_FAKE_STRICT", context.allocator)
 		defer delete(strict, context.allocator)
 		if mode == "" && strict == "" {
-			_, ok := fr.native_boot_uuid()
-			return fr.native_now_ms(), ok
+			return cli_sample({}, fr.native_boot_uuid)
 		}
 		if mode != "exact" && mode != "regress" && mode != "lost" {
 			driver__exit(DRIVER_CLOCK_EXIT)
@@ -281,8 +280,7 @@ when RUNHOST_DRIVER {
 					driver__exit(DRIVER_CLOCK_EXIT)
 				}
 				if !os.exists(gate) {
-					_, ok := fr.native_boot_uuid()
-					return fr.native_now_ms(), ok
+					return cli_sample({}, fr.native_boot_uuid)
 				}
 				driver_gate_armed = true
 			}
@@ -291,7 +289,7 @@ when RUNHOST_DRIVER {
 		}
 		header, state := driver_header()
 		if state == .Absent && strict == "" {
-			return fr.native_now_ms(), true
+			return native_sample({})
 		}
 		if state != .Valid {
 			driver__exit(DRIVER_CLOCK_EXIT)

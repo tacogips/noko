@@ -81,13 +81,20 @@ run_drone :: proc(b: ^Binding, host: ^delegatehost.Host, topic: string, plan: st
 		time.sleep(DRONE_POLL)
 	}
 	if sync.atomic_load(&interrupted) {return "cancelled"}
-	outcome := slot.outcome
+	return accept_drone(slot.outcome, id, trail)
+}
+
+// Hand a joined drone's answer to the next turn. It is used only when the drone
+// completed and the host recorded that outcome. outcome and id are borrowed.
+@(private)
+accept_drone :: proc(outcome: delegatehost.Outcome, id: string, trail: ^Drone_Trail) -> (problem: string) {
 	if outcome.state != .Completed {
 		if outcome.reason == "" {
 			return fmt.tprintf("research drone failed: %s", delegate.state_name(outcome.state))
 		}
 		return fmt.tprintf("research drone failed: %s: %s", delegate.state_name(outcome.state), outcome.reason)
 	}
+	if !outcome.stored {return "research drone failed: its outcome could not be stored"}
 	output, ok := drone_output(outcome.answer)
 	if !ok {return "research drone failed: invalid_output"}
 	if trail.count >= rs.MAX_DRONES {

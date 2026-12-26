@@ -45,7 +45,7 @@ These Rust parts had no caller among the reads, so they are not ported: the Mail
 | Page 2 of a read without dates used a new "now" | The cursor carries the window | Otherwise rows shift between pages |
 | Calendar cursors were bound to the page size | They are not | The offset does not depend on it |
 | `searchNotes` returned an unlimited array | A page like the other lists | One common word exceeded the output limit and failed the whole call |
-| Search read one body per event | One event per property, 120 seconds | A thousand notes did not fit in 30 seconds |
+| Search read one body per event | One event for all bodies, then two per hit of the page, 120 seconds | A thousand notes did not fit in 30 seconds |
 | `mailMessage` compared every message of every mailbox | One lookup by number per mailbox, 120 seconds | Same reason |
 | Mail text knew UTF-8 and Latin-1 | The decoder of `noko web` | Japanese mail was unreadable |
 | Every failed script was `APP_UNAVAILABLE` | -1743 and -1744 are `PERMISSION_DENIED`, -1728 and -1719 `NOT_FOUND`, -600, -609, -10810 and -10827 `APP_UNAVAILABLE`, -1712 `APPLE_EVENT_TIMEOUT` as in Rust, others `NATIVE_FAILURE` | The user has to do something different in each case |
@@ -129,7 +129,7 @@ Failure: `{"ok":false,"code":CODE,"message":TEXT}` on standard output. The text 
 | A3 | A script is a constant. User text reaches it only inside the JSON object `input`, written in ASCII with every quote, backslash, control and non-ASCII character escaped |
 | A4 | The scripts of `scripts.odin` only read; those of `change_scripts.odin` follow W1 and W2 of [noko-apple-write.md](noko-apple-write.md). `permissions request` changes a macOS permission after the user answers its dialog |
 | A5 | A missing permission is never reported as an empty result. EventKit status is read first, without asking |
-| A6 | A child has a deadline and an output limit, gets an empty environment, and is reaped on every path. Its standard error is discarded |
+| A6 | A child has a deadline and an output limit, gets an empty environment, and is reaped on every path or, when a killed child does not end within 5 seconds, reported as `"process_exit":"unconfirmed"`. Its standard error is discarded |
 | A7 | A cursor works only with the operation, filters and window it was made for. It detects mistakes; it is not a secret and grants nothing |
 | A8 | An offset at or past the end of the list is `Changed`, never an empty last page |
 | A9 | Titles, bodies and subjects are marked as untrusted. An attachment never becomes part of a mail body |
@@ -224,6 +224,8 @@ Decode :: #type proc(body: []u8, content_type: string, allocator: mem.Allocator)
 
 // The only contact with macOS. run appends the script's output to out, which
 // the caller owns; probe reports whether protected files can be read.
+// The native run also knows whether a killed child may still run; that reaches the
+// failure line inside the package and is not part of this callback.
 // lifetime: ctx is owned by the caller and outlives every call.
 System :: struct {
 	run:    proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> Run_Status,
@@ -459,11 +461,11 @@ parse_arguments :: proc(args: []string, now: i64, allocator: mem.Allocator) -> (
 parse_time :: proc(s: string) -> (ms: i64, ok: bool)
 ```
 
-**Arguments.** Two command words select a row of a table `[Operation]struct {area, verb: string, allowed, required: bit_set[Flag], timeout: time.Duration, output: int}`. An unknown word, an unknown, repeated or not allowed flag, a missing value or a missing required flag is a problem. `notes get`, `mail get` use `MAX_CONTENT_OUTPUT`, all others `MAX_OUTPUT`. `notes search` and `mail get` use `SEARCH_TIMEOUT`, the request `REQUEST_TIMEOUT`, all others `LIST_TIMEOUT`. `mail get --id` is 1 to 15 digits. After the flags: resolve the window, then read the cursor, then parse the mailbox identifier.
+**Arguments.** Two command words select a row of a table `[Operation]struct {area, verb: string, allowed, required: bit_set[Flag], timeout: time.Duration, output: int}`. An unknown word, an unknown, repeated or not allowed flag, a missing value or a missing required flag is a problem. `notes get`, `mail get` use `MAX_CONTENT_OUTPUT`, all others `MAX_OUTPUT`. `notes search` and `mail get` use `SEARCH_TIMEOUT`, the request `REQUEST_TIMEOUT`, all others `LIST_TIMEOUT`. `mail get --id` is 1 to 15 digits. After the flags: parse the typed bounds, read the cursor, resolve and judge the window, then parse the mailbox identifier.
 
 **Time.** `YYYY-MM-DDThh:mm:ss`, an optional fraction of 1 to 9 digits, then `Z` or `+hh:mm`/`-hh:mm` (hour at most 23, minute at most 59). `t`, `z` are accepted. Copy the first 19 bytes and the zone into a 25-byte buffer and call `time.rfc3339_to_time_and_offset`, whose own fraction reader takes two digits only; require that it consumed everything. The result is `(seconds - offset * 60) * 1000` plus the first three fraction digits, padded with zeros.
 
-**Window.** For events, a missing start is `(now - 365*86400)*1000` and a missing end `(now + 365*86400)*1000`. `start > end` is a problem for both lists. For events, `end - start > MAX_RANGE_MS` is a problem (`Choose at most 1460 days.`). Equal bounds are allowed.
+**Window.** For events on a first page, a missing start is `(now - 365*86400)*1000` and a missing end `(now + 365*86400)*1000`; with `--after` the window is the cursor's, applied before the range is judged. `start > end` is a problem for both lists. For events, `end - start > MAX_RANGE_MS` is a problem (`Choose at most 1460 days.`). Equal bounds are allowed.
 
 **Cursor.** The text is `1:START:END:OFFSET:CHECK` in unpadded base64url. START and END are the window for events and 0 otherwise. CHECK is the first 24 lower-case hexadecimal digits of the SHA-256 of
 
@@ -486,9 +488,13 @@ Reply :: struct($T: typeid) {ok: bool, reason: string, number: i64, value: T}
 Page_Reply :: struct($T: typeid) {items: []T, more: bool}
 ```
 
-A parse error is `Native` (`Memory` for an allocation error). With `ok` false: `permission` is `Permission` with the EventKit state in `number`; `changed`, `too_large`, `not_found`, `timeout` and `native` map by name; `event` maps by number as in section 2; anything else is `Native`. `Run_Status` maps as `Launch` to `App`, `Unsupported` to `Platform`, `Failed` to `Native`, others by name. `APPLE_MUTANT=denied_as_empty` turns `permission` into an empty page or array.
+A parse error is `Native` (`Memory` for an allocation error). With `ok` false: `permission` is `Permission` with the EventKit state in `number`; `changed`, `too_large`, `not_found`, `timeout` and `native` map by name; `event` maps by number as in section 2; anything else is `Native`. `Run_Status` maps as `Setup` (the pipes or their flags could not be prepared, so nothing was started) to `Native` and not dispatched, `Launch` to `App`, `Unsupported` to `Platform`, `Failed` to `Native`, others by name. `APPLE_MUTANT=denied_as_empty` turns `permission` into an empty page or array.
 
-**Next cursor.** Only when `more` is true and `items` is not empty: OFFSET is `offset + len(items)`. More than `first` items is `Native`. The sum is at most 1,000,000,100; when it is above 1,000,000,000, the answer is `Too_Large`.
+**Snippet.** At most 40 UTF-16 units on each side of the hit; an edge that would cut a surrogate pair moves inward.
+
+**Output.** `run` reserves room for one failure line before anything runs and reports a refusal of help or of the success line in that room. When not even that room exists nothing is appended or started, and the exit status is 5 with `output failed`. `process_main` gives standard output, and then standard error for `noko apple: output failed`, 10 seconds each: a reader that stalls or is gone ends the command with exit 5 and nothing is run again. A stream is written only once it is confirmed nonblocking; a regular file or the null device may also be written without the flag, and nothing else. Before returning, the flags, the no-SIGPIPE setting and the signal mask are each put back and each result checked, an interrupted call at most 16 times; when one cannot be put back the delivery fails with exit 5, even after all bytes left, and that setting may stay changed. SIGINT and SIGTERM wait until the restoration has been tried. Off macOS the write has no budget.
+
+**Next cursor.** Only when `more` is true: OFFSET is `offset + len(items)`. An empty page of a continuation is `Changed` (A8); an empty first page with `more` is `Native`. More than `first` items is `Native`. The sum is at most 1,000,000,100; when it is above 1,000,000,000, the answer is `Too_Large`.
 
 **Memory.** `run` opens one `virtual.Arena` for the request and destroys it at its end; the script, reply and records live there. `out` belongs to the caller. The script output is a `[dynamic]u8` on that arena. `read(sys, r, out, allocator) -> Failure` appends to `out` only after the whole data was encoded with `json.marshal`, so a failure never follows half a result. `read` wraps its allocator and answers `Memory` after any failed allocation, also one that a core library call hid.
 
@@ -634,14 +640,28 @@ const accounts = input.account === null ? app.accounts() : [app.accounts.byId(in
 return accounts.flatMap(a => a.folders().map(x => ({id: str(x.id()), name: str(x.name())})));
 `
 
+// Two events are not one snapshot: the notes can be reordered between them. Only
+// the identifiers are read together for what is returned, and every other value
+// of a row is read from the note of that identifier. A note that left meanwhile
+// is a change.
+@(private)
+NOTE_OF :: `
+const own = read => {
+  try { return read(); } catch (e) {
+    if (e && e.errorNumber === -1728) refuse('changed');
+    throw e;
+  }
+};
+`
+
 // input: folder, offset, first.
 @(private)
-NOTES_LIST :: `
+NOTES_LIST :: NOTE_OF + `
 const notes = Application('Notes').folders.byId(input.folder).notes;
-const ids = notes.id(), names = notes.name(), dates = notes.modificationDate();
-same(ids, names, dates);
-return page(ids.map((_, i) => i), i => ({id: str(ids[i]), name: str(names[i]),
-  modificationDate: dates[i] ? dates[i].toISOString() : null}));
+return page(notes.id(), id => own(() => {
+  const note = notes.byId(id), date = note.modificationDate();
+  return {id: str(id), name: str(note.name()), modificationDate: date ? date.toISOString() : null};
+}));
 `
 
 // input: id, limit.
@@ -653,19 +673,16 @@ if (body.length > input.limit) refuse('too_large');
 return {id: str(note.id()), name: str(note.name()), body: body};
 `
 
-// input: query, offset, first. One event per property instead of one per note.
+// input: query, offset, first. One event reads every body, so no note costs an
+// event unless it is a hit of the page. The position of a body only proposes an
+// identifier: the hit is read again from that note.
 @(private)
-NOTES_SEARCH :: `
+NOTES_SEARCH :: NOTE_OF + `
 const notes = Application('Notes').notes;
-const ids = notes.id(), names = notes.name(), bodies = notes.body();
-same(ids, names, bodies);
-const hits = [];
-bodies.forEach((body, i) => {
-  const at = typeof body === 'string' ? body.indexOf(input.query) : -1;
-  if (at >= 0) hits.push({i: i, at: at});
-});
-return page(hits, h => ({id: str(ids[h.i]), name: str(names[h.i]),
-  snippet: bodies[h.i].slice(Math.max(0, h.at - 40), h.at + input.query.length + 40)}));
+const ids = notes.id(), bodies = notes.body();
+same(ids, bodies);
+const found = body => typeof body === 'string' ? body.indexOf(input.query) : -1;
+// Matching stops at the first hit behind the page; scripts.odin has the text.
 `
 
 @(private)
@@ -914,7 +931,7 @@ It runs the script with `/System/Library/Frameworks/JavaScriptCore.framework/Ver
 
 ### 7.3 Mutation controls
 
-`mutants.py` builds the driver once per value of `APPLE_MUTANT` and expects exactly the named case to fail. A clean run comes before and after. `shipped` takes no define and is left out.
+`mutants.py` builds the driver once per value of `APPLE_MUTANT`, takes the clean driver the task has just built (or builds it when run alone), runs at most two builds at once and expects exactly the named case to fail, at the assertion that observes the seeded defect (`check.observed` with the mutant's name); any other exception in that case is no evidence. The `deadline` case tags its failure only when the one child it started left its own completion record after its whole sleep and the answer is `NATIVE_FAILURE` with exit 6. A clean run comes before and after. `shipped` takes no define and is left out.
 
 | Mutant | Fails |
 | --- | --- |
@@ -951,7 +968,7 @@ done
 odin build "$suite/driver" -vet -o:none -out:"$d/driver"
 odin build odin/cmd/noko -vet -vet-packages:main,connector_apple -o:none -out:"$d/noko"
 python -B "$suite/check.py" run "$d/driver" "$d/noko" "$d/run"
-python -B "$suite/mutants.py" "$d/mutants"
+python -B "$suite/mutants.py" "$d/mutants" "$d/driver"
 '''
 ```
 

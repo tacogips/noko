@@ -2,7 +2,7 @@
 package runstate
 
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 import rp "../reviewpersist"
 
 @(private = "file")
@@ -24,7 +24,7 @@ digest :: proc(n: u8) -> (d: [32]u8) {
 
 @(private = "file")
 Rig :: struct {
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	cur, scratch: ^Review_Workspace,
 	header: Review_Header,
 	clock: u64,
@@ -34,8 +34,8 @@ Rig :: struct {
 
 @(private = "file")
 rig_new :: proc(t: ^testing.T, initial: rp.Target) -> (r: Rig, ok: bool) {
-	plan, code := fr.plan_compile(transmute([]u8)string(PLAN), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	plan, code := fc.plan_compile(transmute([]u8)string(PLAN), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if code != .None || plan == nil {return {}, false}
 	r.plan, r.tree = plan, 20
 	r.cur, r.scratch = new(Review_Workspace), new(Review_Workspace)
@@ -54,7 +54,7 @@ rig_new :: proc(t: ^testing.T, initial: rp.Target) -> (r: Rig, ok: bool) {
 rig_free :: proc(r: ^Rig) {
 	free(r.cur)
 	free(r.scratch)
-	fr.plan_release(&r.plan)
+	fc.plan_release(&r.plan)
 	delete(r.records)
 }
 
@@ -80,7 +80,7 @@ start :: proc(t: ^testing.T, r: ^Rig) -> Key {
 }
 
 @(private = "file")
-finish :: proc(r: ^Rig, key: Key, verdict: fr.Review_Verdict, e: Review_Evidence) -> Status {
+finish :: proc(r: ^Rig, key: Key, verdict: fc.Review_Verdict, e: Review_Evidence) -> Status {
 	c := Review_Command{
 		event = {op = .Complete, key = key, claim = r.cur.conv.claim, content = r.cur.gate.revision, outcome = .Success, verdict = verdict},
 		evidence = e, output = {size = 40, hash = digest(77)},

@@ -83,23 +83,30 @@ class Server:
             raw.close()
 
     def _read(self, conn):
-        data = b""
-        while b"\r\n\r\n" not in data:
+        # One growing buffer each for the head and the body: a request in many
+        # fragments is copied a bounded number of times, and the body is frozen
+        # once. A request cut short is None: never logged and never answered.
+        data = bytearray()
+        at = -1
+        while at < 0:
             got = conn.recv(65536)
             if not got:
                 return None
+            searched = max(len(data) - 3, 0)
             data += got
-        head, _, body = data.partition(b"\r\n\r\n")
-        lines = head.decode("latin-1").split("\r\n")
+            at = data.find(b"\r\n\r\n", searched)
+        lines = data[:at].decode("latin-1").split("\r\n")
         method, path, _ = lines[0].split(" ", 2)
         headers = [tuple(part.strip() for part in line.split(":", 1)) for line in lines[1:]]
-        length = next((int(v) for k, v in headers if k.lower() == "content-length"), 0)
+        length = max(0, next((int(v) for k, v in headers if k.lower() == "content-length"), 0))
+        body = bytearray()
+        body += memoryview(data)[at + 4 : at + 4 + length]
         while len(body) < length:
             got = conn.recv(65536)
             if not got:
-                break
-            body += got
-        return {"method": method, "path": path, "headers": headers, "body": body, "time": time.monotonic()}
+                return None
+            body += memoryview(got)[: length - len(body)]
+        return {"method": method, "path": path, "headers": headers, "body": bytes(body), "time": time.monotonic()}
 
     def _answer(self, conn, request):
         with self.lock:

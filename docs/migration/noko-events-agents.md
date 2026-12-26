@@ -316,7 +316,7 @@ The child verb gives no new right. Whoever can start it can already run `noko ru
 ### 7.3 `ees_process`
 
 ```odin
-Ees_Done :: enum u8 {Ok, Log_Failed, Busy, Stopped}
+Ees_Done :: enum u8 {Ok, Log_Failed, Busy, Contended, Stopped}
 ```
 
 It replaces the `ok` result. For a rule whose step is `.Dispatch`:
@@ -331,7 +331,10 @@ else {
 	n, failure := runhome.reserve(home)          // failure: Failed "run folder unavailable"
 	store := runhome.root(home, n)
 	phase := Idle
-	append {Dispatched, number, d.access}; failure → Log_Failed, nothing was started
+	if !launch_may_record(phase, stop requested) → return Stopped (no line; the number stays unused)
+	encode the whole line of {Dispatched, number, d.access}; failure → Log_Failed
+	if !launch_may_record(phase, stop requested) → return Stopped (the last look, before the first byte)
+	write and sync the line; failure → Log_Failed, nothing was started
 	launch_step(&phase, .Recorded)
 	event := .Spawned if ees_agents_spawn(...) else .Spawn_Failed
 	launch_step(&phase, event)
@@ -344,9 +347,18 @@ Only the last receipt of a rule goes into the reply. If the correction cannot be
 
 `suppressed` becomes false when a rule reached `.Dispatch`, as now.
 
+Limits of the log:
+
+* Every line is encoded completely before it is written. An encoder or copy that cannot allocate fails the operation, and a child request that is not whole starts no child.
+* The log never grows past the 64 MiB that are read again. A dispatch needs room for one worst case line before it, a launch for two (the receipt and its correction). Without room the event fails with `Log_Failed`; duplicates are still answered and no history is discarded.
+* The wait for the log lock retries only contention and interruption, and reaps the children between attempts. A server answers `Contended` after one second (the sender or the schedule repeats it); a manual emit waits about six minutes and then fails with `Log_Failed`.
+* `Busy` means that no run slot is free; `Contended` means that another writer held the log. Over HTTP both are the same 503 `busy`. A schedule keeps a `Busy` occurrence until a slot is free. It offers a `Contended` one again on a later pass whatever the slots are, because its rules may need none.
+* A stop before the first byte of a line leaves no line. Once a byte is written, the line, the start and any correction are finished.
+* The history lists and the reply are reserved once for all matching rules, before any effect.
+
 Callers:
 
-* Intake: `Busy` gives 503 `{"error":"busy","receipts":[…]}` with the receipts already settled, and does not count against `--limit`. The sender repeats the same event ID; finished rules answer as duplicates. When the sender gave no ID, it takes `event_id` from a returned receipt.
+* Intake: `Busy` or `Contended` gives 503 `{"error":"busy","receipts":[…]}` with the receipts already settled, and does not count against `--limit`. The sender repeats the same event ID; finished rules answer as duplicates. When the sender gave no ID, it takes `event_id` from a returned receipt.
 * Emit: `Busy` prints the settled receipts, waits for the active runs and exits 1 with "all agent runs are in use; run the same command again to start the rest". A repeat needs an event file with a stable ID.
 * Intake: `Stopped` gives 503 `stopped` and does not count against `--limit`. The listener sends nothing after a stop request, so the sender normally sees a closed connection and repeats the event.
 * Emit: `Stopped` prints the settled receipts, waits for the cancelled runs and exits 130 with "stopped; run the same command again to start the rest". Emit also exits 130 when a stop request arrived while it waited for its runs.

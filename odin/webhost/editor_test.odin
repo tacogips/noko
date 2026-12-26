@@ -102,6 +102,41 @@ source_unchanged :: proc(t: ^testing.T, e: ^Editor) {
 	testing.expect(t, read == .Ok && string(data) == SOURCE)
 }
 
+// A change whose stage does not close leaves the old copy, also for an editor
+// that is opened afterwards. The retry then publishes.
+@(private = "file")
+copy_close_keeps_the_old_copy :: proc(t: ^testing.T, e: ^Editor, root: string, fd: i32) {
+	RECORD :: "team/copies/demo.rec"
+	before_buf, after_buf: [16384]u8
+	before, found := read_private(fd, RECORD, before_buf[:])
+	testing.expect_value(t, found, File_State.Safe)
+	view := call(t, e, "POST", "/api/v1/workflow-editor/definition", `{"sourceId":"demo","view":"copy"}`, 200)
+	revision := field(view, "revision")
+	body := strings.concatenate({
+		`{"sourceId":"demo","nodeId":"pick","expectedRevision":"`, revision,
+		`","expectedAssetRevision":"`, field(view, "assetRevision"), `","choice":1}`,
+	}, context.temp_allocator)
+
+	test_stage_close = {fail_at = 1}
+	refused := call(t, e, "POST", "/api/v1/workflow-editor/node-settings", body, 503)
+	testing.expect(t, field(refused, "error") == "unavailable")
+	testing.expect_value(t, test_stage_close.calls, 1)
+	test_stage_close = {}
+	stage: posix.stat_t
+	testing.expect(t, posix.fstatat(posix.FD(fd), "team/copies/demo.stage", &stage, {.SYMLINK_NOFOLLOW}) != .OK)
+
+	again, opened := editor_open({root, true}, "team", 2, context.allocator)
+	if !testing.expect(t, opened) {return}
+	defer editor_close(again)
+	after, read := read_private(fd, RECORD, after_buf[:])
+	testing.expect_value(t, read, File_State.Safe)
+	testing.expect(t, string(after_buf[:after]) == string(before_buf[:before]), "the old copy changed")
+	testing.expect(t, revision_of(t, again, "copy") == revision)
+
+	_ = call(t, again, "POST", "/api/v1/workflow-editor/node-settings", body, 200)
+	testing.expect(t, revision_of(t, again, "copy") != revision)
+}
+
 @(test)
 editor_publication_failures_keep_source_and_recover :: proc(t: ^testing.T) {
 	project: Project
@@ -116,6 +151,16 @@ editor_publication_failures_keep_source_and_recover :: proc(t: ^testing.T) {
 		st: posix.stat_t
 		return posix.fstatat(posix.FD(fd), path, &st, {.SYMLINK_NOFOLLOW}) == .OK
 	}
+
+	// A stage that does not close publishes no copy.
+	defer test_stage_close = {}
+	test_stage_close = {fail_at = 1}
+	refused := call(t, e, "POST", COPY_PATH, body, 503)
+	testing.expect(t, field(refused, "error") == "unavailable")
+	testing.expect_value(t, test_stage_close.calls, 1)
+	testing.expect(t, !exists(project.fd, "team/copies/demo.rec") && !exists(project.fd, "team/copies/demo.stage"))
+	source_unchanged(t, e)
+	test_stage_close = {}
 
 	e.fault = .Fail_Staged
 	_ = call(t, e, "POST", COPY_PATH, body, 503)
@@ -136,6 +181,7 @@ editor_publication_failures_keep_source_and_recover :: proc(t: ^testing.T) {
 	testing.expect(t, len(revision_of(t, e, "copy")) == we.REVISION_LEN)
 	_ = call(t, e, "POST", COPY_PATH, body, 409)
 	source_unchanged(t, e)
+	copy_close_keeps_the_old_copy(t, e, root, project.fd)
 	// Gates list the webhost tests by exact name, so the draft checks run here.
 	check_drafts(t)
 }

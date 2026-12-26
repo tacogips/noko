@@ -99,7 +99,7 @@ open_runner :: proc(ctx: rawptr, root: string, err_fd: i32) -> (runner: meshserv
 	}
 	return {
 		ctx = s, max_drones = s.req.max_drones, topic_ok = topic_ok, start = start_task,
-		tick = tick_drones, cancel = cancel_drone, inspect = inspect_drone,
+		tick = tick_drones, cancel = cancel_drone, inspect = inspect_drone, witness = witness_drone,
 	}, 0
 }
 
@@ -124,7 +124,7 @@ topic_ok :: proc(ctx: rawptr, topic: string) -> bool {
 }
 
 @(private)
-start_task :: proc(ctx: rawptr, task: meshserve.Run_Task) -> bool {
+start_task :: proc(ctx: rawptr, task: meshserve.Run_Task) -> meshserve.Launch_Result {
 	s := cast(^State)ctx
 	for &slot, i in s.slots {
 		if slot.used || delegatehost.slot_id(&slot) != "" {continue}
@@ -141,18 +141,19 @@ start_task :: proc(ctx: rawptr, task: meshserve.Run_Task) -> bool {
 		}
 		switch delegatehost.start(&s.host, &slot, task.drone_id, spec) {
 		case .Not_Recorded:
-			return false
+			return .Not_Recorded
 		case .Failed:
 			delegatehost.slot_release(&s.host, &slot)
+			return .Recorded_Failure
 		case .Started:
 			s.stops[i] = false
 			if slot.shared > 0 {
 				say(s.err_fd, "noko: warning: another drone may also write to ", spec.working_dir, "\n")
 			}
 		}
-		return true
+		return .Started
 	}
-	return false
+	return .Not_Recorded
 }
 
 @(private)
@@ -177,6 +178,17 @@ cancel_drone :: proc(ctx: rawptr, drone_id: string) {
 	for &slot, i in s.slots {
 		if slot.used && delegatehost.slot_id(&slot) == drone_id {s.stops[i] = true}
 	}
+}
+
+// Only a drone that one of our slots drives, whose row is active and whose run
+// lock is held.
+@(private)
+witness_drone :: proc(ctx: rawptr, drone_id: string) -> bool {
+	s := cast(^State)ctx
+	for &slot in s.slots {
+		if slot.used && delegatehost.slot_id(&slot) == drone_id {return delegatehost.running(&s.host, drone_id)}
+	}
+	return false
 }
 
 // A store failure proves nothing.

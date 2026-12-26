@@ -615,15 +615,28 @@ definition_history_reader_failures_end_cleanly :: proc(t: ^testing.T) {
  testing.expect(t, stopped.entries == nil && stopped.allocator == mem.Allocator{})
  testing.expect(t, watch.begins == 1 && watch.rollbacks == 1 && watch.closes == 1)
  release_definition_history(&stopped)
- failures := 0
- for allowed in 0 ..< 256 {
-  budget := History_Budget{context.allocator, allowed}
+ failures, completed := history_budget_sweep(t, s.root, 256, false)
+ testing.expect(t, completed, "no budget let the history read succeed")
+ // Four entries own labels, so several failures strike a partly labelled list.
+ testing.expectf(t, failures > 8, "only %d allocation failures", failures)
+ // Control: a budget that always refuses must fail the completion check above.
+ refused, reached := history_budget_sweep(t, s.root, 16, true)
+ testing.expect(t, refused == 16 && !reached, "an always-refusing budget looked complete")
+}
+
+// Reads with one more allowed allocation each time until a read succeeds.
+// `completed` is true only after that read passed its checks and was released.
+@(private = "file")
+history_budget_sweep :: proc(t: ^testing.T, root: Verified_Root, attempts: int, refuse_all: bool) -> (failures: int, completed: bool) {
+ for allowed in 0 ..< attempts {
+  budget := History_Budget{context.allocator, 0 if refuse_all else allowed}
   counted: History_Teardown
-  history, err := definition_history_with_hook(s.root, HISTORY_READER, "demo", 100, mem.Allocator{history_budget_proc, &budget}, nil, history_watch_reader, &counted)
+  history, err := definition_history_with_hook(root, HISTORY_READER, "demo", 100, mem.Allocator{history_budget_proc, &budget}, nil, history_watch_reader, &counted)
   testing.expect(t, counted.begins == 1 && counted.rollbacks == 1 && counted.closes == 1)
   if err == .None {
    testing.expect_value(t, len(history.entries), 4)
    release_definition_history(&history)
+   completed = true
    break
   }
   failures += 1
@@ -631,8 +644,7 @@ definition_history_reader_failures_end_cleanly :: proc(t: ^testing.T) {
   testing.expect(t, history.entries == nil && history.allocator == mem.Allocator{})
   release_definition_history(&history)
  }
- // Four entries own labels, so several failures strike a partly labelled list.
- testing.expectf(t, failures > 8, "only %d allocation failures", failures)
+ return
 }
 
 // Follows the copied document from allocation to its wiped release.

@@ -136,6 +136,9 @@ fetch_index :: proc(s: ^Session, catalog: Catalog) -> (body: []u8, problem: stri
 	if f := s.env.fault; f != nil {
 		f.fetches += 1
 		if f.refuse_fetch {return nil, problem_of(INDEX_FAILED, "refused by the test")}
+		if f.catalog_index != nil {return f.catalog_index, ""}
+		if f.in_memory {return nil, problem_of(INDEX_FAILED, "no in-memory index")}
+		f.transports += 1
 	}
 	switch route_of(catalog.url) {
 	case .Refused:
@@ -152,6 +155,12 @@ fetch_index :: proc(s: ^Session, catalog: Catalog) -> (body: []u8, problem: stri
 
 @(private)
 fetch_archive :: proc(s: ^Session, offer: ^Offer) -> (body: []u8, problem: string) {
+	if f := s.env.fault; f != nil {
+		f.archive_fetches += 1
+		if f.catalog_archive != nil {return f.catalog_archive, ""}
+		if f.in_memory {return nil, problem_of(ARCHIVE_FAILED, "no in-memory archive")}
+		f.transports += 1
+	}
 	switch offer.route {
 	case .Refused:
 		return nil, "invalid release archive address"

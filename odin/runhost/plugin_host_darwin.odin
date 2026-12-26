@@ -19,6 +19,16 @@ Plugin_Session :: struct {
 	targets: [fr.MAX_NODES]^pxl.Step_Target, // owned by s.a; nil for other nodes
 }
 
+// Test seam of the worker's own resolve and launch. A nil member uses the plugin
+// stores, or prepares the plugin's storage and runs the program confined.
+@(private)
+Plugin_Worker_Seam :: struct {
+	ctx:     rawptr, // lifetime: the test that set it, past the worker's return
+	resolve: proc(ctx: rawptr, env: pxl.Env, want: px.Step_Want, target: ^pxl.Step_Target, a: mem.Allocator) -> px.Step_Refusal,
+	// The output is owned by a.
+	launch:  proc(ctx: rawptr, request: pr.Request, a: mem.Allocator) -> (output: []u8, end: pr.End, status: pr.Status),
+}
+
 // Filled by the coordinator, then only read and written by one worker until the
 // job is joined.
 @(private)
@@ -32,6 +42,7 @@ Plugin_Slot :: struct {
 	home:    string, // lifetime: s.plugin.home
 	dir:     string, // borrows argv, which outlives the call
 	limit:   int,
+	seam:    Plugin_Worker_Seam, // zero in production
 	out:     [fr.MAX_RESULT_BYTES]u8,
 }
 
@@ -59,6 +70,11 @@ plugin_refuse :: proc(out: ^Report, code, node, name: string) -> bool {
 // Resolves every plugin node in the store of HOME and of the project directory.
 // Creates nothing. On refusal the report is set; the session owns what was
 // resolved before it.
+//
+// A node is resolved once per session. A resume compares the grant with the
+// values of exactly these targets, and the later preflight keeps them, so a
+// store that changes between the two cannot replace what was approved. Each
+// worker still resolves again and refuses a difference.
 @(private)
 plugin_resolve :: proc(s: ^Session, out: ^Report) -> bool {
 	plan := s.plan
@@ -67,34 +83,33 @@ plugin_resolve :: proc(s: ^Session, out: ^Report) -> bool {
 		report_error(out, "internal")
 		return false
 	}
-	home, found := os.lookup_env_alloc("HOME", s.a)
-	if !found || !root_spelling_ok(home) {
-		delete(home, s.a)
-		report_error(out, "plugin_store")
-		return false
+	if s.plugin.home == "" {
+		home, found := os.lookup_env_alloc("HOME", s.a)
+		if !found || !root_spelling_ok(home) {
+			delete(home, s.a)
+			report_error(out, "plugin_store")
+			return false
+		}
+		s.plugin.home = home
 	}
-	delete(s.plugin.home, s.a)
-	s.plugin.home = home
 	handle := &s.admitted.handle
 	env := pxl.Env{home = s.plugin.home, cwd = s.req.plugin_dir}
 	for i in 0 ..< plan.n_nodes {
 		index := fpl.Node_Index(i)
 		view, is_plugin := fpl.plugin(handle, index)
-		if !is_plugin {continue}
+		if !is_plugin || s.plugin.targets[i] != nil {continue}
 		target, err := new(pxl.Step_Target, s.a)
 		if err != nil {
 			report_error(out, "out_of_memory")
 			return false
 		}
 		want := px.Step_Want{view.id, view.version, view.integrity}
-		if refusal := pxl.resolve_step(env, want, target, s.a); refusal != .None {
+		resolve := s.platform.resolve_plugin
+		refusal := resolve(s.platform.ctx, env, want, target, s.a) if resolve != nil else pxl.resolve_step(env, want, target, s.a)
+		if refusal != .None {
 			free(target, s.a)
 			node, _ := fpl.node(handle, index)
 			return plugin_refuse(out, px.step_refusal_code(refusal), node.id, view.id)
-		}
-		if old := s.plugin.targets[i]; old != nil {
-			pxl.destroy_step_target(old)
-			free(old, s.a)
 		}
 		s.plugin.targets[i] = target
 	}
@@ -121,7 +136,8 @@ plugin_prepare :: proc(s: ^Session, slot_idx: int, ticket: fr.Ticket) -> bool {
 	}
 	mem.zero_explicit(slot, size_of(Plugin_Slot))
 	slot.a = s.a
-	exe := pr.self_path(&slot.guard)
+	guard := s.platform.plugin_guard
+	exe := guard(s.platform.ctx, &slot.guard) if guard != nil else pr.self_path(&slot.guard)
 	if exe == "" {return false}
 	slot.guard_n = len(exe)
 	slot.view = view
@@ -183,7 +199,13 @@ plugin_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	// Resolve again: a changed plugin never runs.
 	fresh: pxl.Step_Target
 	want := px.Step_Want{p.view.id, p.view.version, p.view.integrity}
-	refusal := pxl.resolve_step({home = p.home, cwd = p.dir}, want, &fresh, p.a)
+	env_of := pxl.Env{home = p.home, cwd = p.dir}
+	refusal: px.Step_Refusal
+	if p.seam.resolve != nil {
+		refusal = p.seam.resolve(p.seam.ctx, env_of, want, &fresh, p.a)
+	} else {
+		refusal = pxl.resolve_step(env_of, want, &fresh, p.a)
+	}
 	defer pxl.destroy_step_target(&fresh)
 	if refusal == .Memory {
 		fr.job_command_lost(job, true)
@@ -200,10 +222,6 @@ plugin_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	program_digest, digest_ok := digest_of_hex(fresh.facts.executable_digest)
 	if !digest_ok {
 		plugin_fail(job, p, .Changed)
-		return
-	}
-	if !pxl.prepare_step_storage(&fresh) {
-		plugin_fail(job, p, .Refused)
 		return
 	}
 	guard := string(p.guard[:p.guard_n])
@@ -229,7 +247,16 @@ plugin_work :: proc(ctx: rawptr, job: ^fr.Job) {
 		input       = input[:input_n],
 		timeout_ms  = px.step_timeout_ms(p.view.timeout_ms, fresh.facts.timeout_seconds),
 	}
-	output, end, status := pr.run(guard, request, fr.job_cancelled, job, p.a)
+	output: []u8
+	end: pr.End
+	status: pr.Status
+	if p.seam.launch != nil {
+		output, end, status = p.seam.launch(p.seam.ctx, request, p.a)
+	} else if !pxl.prepare_step_storage(&fresh) {
+		status = .Refused
+	} else {
+		output, end, status = pr.run(guard, request, fr.job_cancelled, job, p.a)
+	}
 	defer {
 		mem.zero_explicit(raw_data(output), len(output))
 		delete(output, p.a)

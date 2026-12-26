@@ -15,14 +15,14 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
-import select
 import shutil
-import socket
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tests"))
+import one_shot  # noqa: E402
+
 FAILURES = []
 CHECKED = [0]
 LEAKS = []
@@ -63,58 +63,6 @@ def token():
     return hashlib.sha256(os.urandom(32)).hexdigest()
 
 
-class Host:
-    def __init__(self, binary, store, run_id, tok, env, cwd, tail=None):
-        args = tail if tail is not None else ["workflow", "serve", "--runtime", str(run_id), "--store", str(store), "--once", "--models"]
-        self.token = tok
-        self.proc = subprocess.Popen([str(binary), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, env=env, cwd=cwd)
-        self.proc.stdin.write(tok.encode() + b"\n")
-        self.proc.stdin.close()
-        self.port = None
-        ready = select.select([self.proc.stdout], [], [], 20)[0]
-        self.line = self.proc.stdout.readline().decode() if ready else ""
-        m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
-        if m:
-            self.port = int(m.group(1))
-
-    def post(self, body, bearer=None, auth=True):
-        body = body.encode()
-        lines = [b"POST /graphql HTTP/1.1", f"Host: 127.0.0.1:{self.port}".encode(), b"Content-Type: application/json",
-                 f"Content-Length: {len(body)}".encode()]
-        if auth:
-            lines.append(f"Authorization: Bearer {bearer or self.token}".encode())
-        raw = b"\r\n".join(lines) + b"\r\n\r\n" + body
-        s = socket.create_connection(("127.0.0.1", self.port), timeout=15)
-        try:
-            s.sendall(raw)
-            chunks = []
-            while True:
-                try:
-                    chunk = s.recv(65536)
-                except (socket.timeout, ConnectionResetError):
-                    break
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        finally:
-            s.close()
-
-    def finish(self):
-        try:
-            code = self.proc.wait(timeout=30)
-        except Exception:
-            self.proc.kill()
-            self.proc.wait()
-            code = None
-        rest = self.proc.stdout.read().decode("utf-8", "replace")
-        err = self.proc.stderr.read().decode("utf-8", "replace")
-        self.proc.stdout.close()
-        self.proc.stderr.close()
-        return code, rest, err
-
-
 class Gate:
     """One binary, one scratch environment."""
 
@@ -126,28 +74,22 @@ class Gate:
         return r.returncode, r.stdout, r.stderr
 
     def one(self, store, rid, document=None, variables=None, tail=None, bearer=None, auth=True, label="", operation=None):
-        host = Host(self.binary, store, rid, token(), self.env, self.cwd, tail)
-        if not check(host.port is not None, f"{label}: no announced URL {host.line!r}"):
-            host.finish()
-            return None, None, None
+        args = tail if tail is not None else ["workflow", "serve", "--runtime", str(rid), "--store", str(store), "--once", "--models"]
         payload = {"query": document}
         if variables is not None:
             payload["variables"] = variables
         if operation is not None:
             payload["operationName"] = operation
-        reply = host.post(json.dumps(payload), bearer=bearer, auth=auth)
-        code, out, err = host.finish()
-        text = reply.decode("utf-8", "replace")
-        LEAKS.append((host.token, text + out + err))
-        head, _, body = text.partition("\r\n\r\n")
-        m = re.match(r"HTTP/1\.[01] (\d{3}) ", head)
-        status = int(m.group(1)) if m else None
+        with one_shot.Host([self.binary, *args], self.env, self.cwd, token=token()) as host:
+            trip = host.round_trip(json.dumps(payload), bearer=bearer, auth=auth)
+        LEAKS.append((host.token, trip.reply + trip.out + trip.err))
+        check(trip.failure is None and not host.echoed, f"{label}: the exchange failed: {trip.failure}")
+        check(trip.code is not None, f"{label}: host never exited")
         try:
-            parsed = json.loads(body)
+            parsed = json.loads(trip.body)
         except ValueError:
             parsed = None
-        check(code is not None, f"{label}: host never exited")
-        return status, parsed, code
+        return trip.status, parsed, trip.code
 
 
 CHOICE = "adapter model profile effort"

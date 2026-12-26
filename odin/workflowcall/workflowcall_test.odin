@@ -128,6 +128,60 @@ tries_are_taken_in_order :: proc(t: ^testing.T) {
 	}
 }
 
+// Every one of the 256 inputs, against an independent statement of the rule: a
+// Create needs nothing but absence behind it.
+@(test)
+nothing_is_created_before_later_evidence :: proc(t: ^testing.T) {
+	for n in 0 ..< 256 {
+		tries: [MAX_TRIES]Try_State
+		for i in 0 ..< MAX_TRIES {tries[i] = Try_State((n >> uint(2 * i)) & 3)}
+		action, try := decide_call(tries)
+		ordered, ordered_try := decide(tries)
+		gap := false
+		if ordered == .Create {
+			for i in ordered_try + 1 ..< MAX_TRIES {gap ||= tries[i] != .Absent}
+		}
+		testing.expectf(t, try == ordered_try, "%v: try %d", tries, try)
+		testing.expectf(t, action == (.Uncertain if gap else ordered), "%v: %v", tries, action)
+	}
+	// A nonadjacent journal and unreadable evidence behind the first try.
+	for tries in ([?][MAX_TRIES]Try_State{
+		{.Absent, .Absent, .Absent, .Published},
+		{.Debris, .Absent, .Uncertain, .Absent},
+		{.Absent, .Debris, .Absent, .Absent},
+	}) {
+		action, _ := decide_call(tries)
+		testing.expectf(t, action == .Uncertain, "%v: %v", tries, action)
+	}
+	action, try := decide_call({.Debris, .Debris, .Absent, .Absent})
+	testing.expect(t, action == .Create && try == 2)
+}
+
+@(test)
+a_journal_is_weighed_against_the_record :: proc(t: ^testing.T) {
+	// Rows are record states, columns are journal absent, present, unreadable.
+	want := [Record_State][Journal_State]Try_State {
+		.Missing    = {.Absent = .Absent, .Present = .Uncertain, .Unreadable = .Uncertain},
+		.Valid      = {.Absent = .Debris, .Present = .Published, .Unreadable = .Uncertain},
+		.Damaged    = {.Absent = .Debris, .Present = .Uncertain, .Unreadable = .Uncertain},
+		.Foreign    = {.Absent = .Uncertain, .Present = .Uncertain, .Unreadable = .Uncertain},
+		.Unreadable = {.Absent = .Uncertain, .Present = .Uncertain, .Unreadable = .Uncertain},
+	}
+	for record in Record_State {
+		for journal in Journal_State {
+			testing.expectf(t, try_state(record, journal) == want[record][journal], "%v %v", record, journal)
+		}
+	}
+}
+
+@(test)
+only_an_acknowledged_end_is_consumed :: proc(t: ^testing.T) {
+	for end in Child_End {
+		testing.expect_value(t, consumed_end(end, true), end)
+		testing.expect_value(t, consumed_end(end, false), Child_End.Uncertain)
+	}
+}
+
 @(test)
 records_and_callees_refuse_every_changed_byte :: proc(t: ^testing.T) {
 	name := Call_Name{0 = 1, 15 = 2}

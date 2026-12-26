@@ -110,19 +110,25 @@ next_row :: proc(stmt: rawptr) -> Status {
 	return .Io
 }
 
-// A temporary copy of a text column.
+// A temporary copy of one column. Io when the copy fails, so that a value is
+// never silently empty.
 @(private)
-text_at :: proc(stmt: rawptr, col: i32) -> string {
-	data := ([^]u8)(sqlite3_column_text(stmt, col))
-	size := int(sqlite3_column_bytes(stmt, col))
-	if data == nil || size <= 0 {return ""}
-	return strings.clone(string(data[:size]), context.temp_allocator)
+copied :: proc(data: rawptr, size: int) -> (string, Status) {
+	if size <= 0 {return "", .Ok}
+	if data == nil {return "", .Io}
+	out, err := strings.clone(string(([^]u8)(data)[:size]), context.temp_allocator)
+	if err != nil {return "", .Io}
+	return out, .Ok
 }
 
 @(private)
-blob_at :: proc(stmt: rawptr, col: i32) -> string {
-	data := ([^]u8)(sqlite3_column_blob(stmt, col))
-	size := int(sqlite3_column_bytes(stmt, col))
-	if data == nil || size <= 0 {return ""}
-	return strings.clone(string(data[:size]), context.temp_allocator)
+text_at :: proc(stmt: rawptr, col: i32) -> (string, Status) {
+	data := sqlite3_column_text(stmt, col)
+	return copied(data, int(sqlite3_column_bytes(stmt, col)))
+}
+
+@(private)
+blob_at :: proc(stmt: rawptr, col: i32) -> (string, Status) {
+	data := sqlite3_column_blob(stmt, col)
+	return copied(data, int(sqlite3_column_bytes(stmt, col)))
 }

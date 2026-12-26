@@ -4,6 +4,10 @@
 // Reading a row does not disturb a run: the owner lock is probed only when a
 // journal exists, and only if the row is new, was Running at the last look or
 // its journal changed. Ended runs are read once (invariant I6).
+//
+// A round lists the runs folder once and works through that listing in batches
+// of at most MAX_BATCH reads. The next call after a complete round, or a full
+// refresh, lists again.
 package runs_screen
 
 import "core:mem"
@@ -25,7 +29,8 @@ Stamp :: struct {
 // The effects of the reader. Production binds runhome and runhost.
 Store :: struct {
 	user:    rawptr,
-	numbers: proc(user: rawptr, home: string, a: mem.Allocator) -> ([]u64, runhome.Failure), // newest first; the caller deletes
+	// Newest first, allocated from a: an arena that the reader releases as a whole.
+	numbers: proc(user: rawptr, home: string, a: mem.Allocator) -> ([]u64, runhome.Failure),
 	inspect: proc(user: rawptr, home: string, n: u64) -> (runhome.Facts, runhome.Failure),
 	stamp:   proc(user: rawptr, home: string, n: u64) -> Stamp,
 	status:  proc(user: rawptr, home: string, n: u64, report: ^runhost.Report),
@@ -37,7 +42,6 @@ Kept :: struct {
 	row:   Row,
 	stamp: Stamp,
 	old:   bool, // a refresh or a cancel asks for a new read
-	done:  bool, // read in the current round of batches
 }
 
 Reader :: struct {
@@ -45,7 +49,12 @@ Reader :: struct {
 	home:      string, // lifetime: borrowed from Env, which outlives the hub
 	allocator: mem.Allocator,
 	report:    ^runhost.Report, // large, reused zeroed for each row
-	scratch:   virtual.Arena, // reset after each row
+	scratch:   virtual.Arena, // reset after the listing and after each row
+	// The listing of the current round, by value, and which of its entries the
+	// round has dealt with, whether a row came of it or not.
+	listed:    [MAX_RUNS]u64, // newest first
+	listed_n:  int,
+	handled:   [MAX_RUNS]bool,
 	kept:      [dynamic]Kept, // newest first
 	next:      [dynamic]Kept,
 	total:     int,
@@ -180,41 +189,42 @@ same_rows :: proc(r: ^Reader, rows: []Kept) -> bool {
 	return true
 }
 
-reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
-	free_all(virtual.arena_allocator(&r.scratch))
-	numbers, failure := r.store.numbers(r.store.user, r.home, r.allocator)
-	defer delete(numbers, r.allocator)
+// Starts a round. The numbers and their count are copied out of the scratch
+// arena before it is released; no slice of the listing is kept.
+@(private = "file")
+list_round :: proc(r: ^Reader, problem: ^appmodel.Problem) -> bool {
+	defer free_all(virtual.arena_allocator(&r.scratch))
+	numbers, failure := r.store.numbers(r.store.user, r.home, virtual.arena_allocator(&r.scratch))
 	if failure.reason != .None {
 		failure_problem(problem, failure)
-		return .Failed
+		return false
 	}
-	// A new round: rows read in the last one count as read again.
+	r.total = len(numbers)
+	r.listed_n = copy(r.listed[:], numbers)
+	return true
+}
+
+reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
+	free_all(virtual.arena_allocator(&r.scratch))
 	if full || !r.loading {
-		for &k in r.kept {
-			k.done = false
-			if full {k.old = true}
+		if !list_round(r, problem) {return .Failed}
+		r.handled = {}
+		if full {
+			for &k in r.kept {k.old = true}
 		}
 	}
-	listed := numbers[:min(len(numbers), MAX_RUNS)]
 	clear(&r.next)
+	handled := r.handled // committed with the rows of this batch
 	reads := 0
 	pending := false // a row was left for the next batch
 	j := 0
-	for n in listed {
+	for n, i in r.listed[:r.listed_n] {
 		for j < len(r.kept) && r.kept[j].row.number > n {j += 1}
 		has := j < len(r.kept) && r.kept[j].row.number == n
-		if has {
-			k := r.kept[j]
-			reuse := k.done || (!k.old && ended(k.row.state))
-			if !reuse && !k.old && (k.row.state == .Waiting || k.row.state == .Nonterminal) {
-				when MUTANT != "poll_idle" {
-					reuse = r.store.stamp(r.store.user, r.home, n) == k.stamp
-				}
-			}
-			if reuse {
-				append(&r.next, k)
-				continue
-			}
+		if handled[i] || (has && !r.kept[j].old && ended(r.kept[j].row.state)) {
+			if has {append(&r.next, r.kept[j])}
+			handled[i] = true
+			continue
 		}
 		if reads >= MAX_BATCH {
 			pending = true
@@ -222,15 +232,26 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 			continue
 		}
 		if stop != nil && appservice.signal_stopped(stop) {return .Unchanged}
-		// Before the read, so that a change during it is seen next time.
+		// Once per row and round, only when the row can be read now, and before
+		// the read, so that a change during it is seen next time.
 		stamp := r.store.stamp(r.store.user, r.home, n)
+		if has && !r.kept[j].old && (r.kept[j].row.state == .Waiting || r.kept[j].row.state == .Nonterminal) {
+			when MUTANT != "poll_idle" {
+				if stamp == r.kept[j].stamp {
+					append(&r.next, r.kept[j])
+					handled[i] = true
+					continue
+				}
+			}
+		}
 		row, present := read_row(r, n)
 		free_all(virtual.arena_allocator(&r.scratch))
 		reads += 1
-		if present {append(&r.next, Kept{row = row, stamp = stamp, done = true})}
+		handled[i] = true
+		if present {append(&r.next, Kept{row = row, stamp = stamp})}
 	}
 	r.kept, r.next = r.next, r.kept
-	r.total = len(numbers)
+	r.handled = handled
 	r.loading = pending
 
 	if r.published && !pending && r.total == r.last_total && !r.last_loading && same_rows(r, r.kept[:]) {
@@ -275,7 +296,11 @@ reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
 	}
 	free_all(virtual.arena_allocator(&r.scratch))
 	for &k in r.kept {
-		if k.row.number == n {k.old, k.done = true, false}
+		if k.row.number == n {k.old = true}
+	}
+	// A round in progress reads the run again.
+	for listed, i in r.listed[:r.listed_n] {
+		if listed == n {r.handled[i] = false}
 	}
 	return u8(code)
 }

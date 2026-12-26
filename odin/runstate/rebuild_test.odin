@@ -2,7 +2,7 @@
 package runstate
 
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 
 @(test)
 test_capacity_and_fail_replay_guards :: proc(t: ^testing.T) {
@@ -10,7 +10,7 @@ test_capacity_and_fail_replay_guards :: proc(t: ^testing.T) {
 	fail :: `{"format":"noko-local-v1","id":"test","entryStepId":"s","nodes":[{"id":"n","kind":"fail"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
 	for variant in 0..<2 {
 		json := literal if variant == 0 else fail
-		p, code := fr.plan_compile(transmute([]u8)string(json), context.allocator)
+		p, code := fc.plan_compile(transmute([]u8)string(json), context.allocator)
 		testing.expect(t, code == .None && p != nil)
 		if p == nil {return}
 		s, scratch, saved := new(Workspace), new(Workspace), new(Workspace)
@@ -46,7 +46,7 @@ test_capacity_and_fail_replay_guards :: proc(t: ^testing.T) {
 			testing.expect(t, !apply_record(s, p, bad, nil, scratch) && scratch.revision == 0)
 		}
 		free(s); free(scratch); free(saved)
-		fr.plan_release(&p)
+		fc.plan_release(&p)
 	}
 }
 
@@ -61,10 +61,10 @@ Journal :: struct {
 @(test)
 test_rebuild_rejects_impossible_times_and_payloads :: proc(t: ^testing.T) {
 	json :: `{"format":"noko-local-v1","id":"test","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"x"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
-	p, code := fr.plan_compile(transmute([]u8)string(json), context.allocator)
+	p, code := fc.plan_compile(transmute([]u8)string(json), context.allocator)
 	testing.expect(t, code == .None && p != nil)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	s, scratch, a, b := new(Workspace), new(Workspace), new(Workspace), new(Workspace)
 	defer free(s)
 	defer free(scratch)
@@ -154,10 +154,10 @@ read_extra_end :: proc(ctx: rawptr) -> (Record, []u8, Read_Status) {
 @(test)
 test_reject_unexpected_command_payload :: proc(t: ^testing.T) {
 	json :: `{"format":"noko-local-v1","id":"test","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"x"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
-	p, code := fr.plan_compile(transmute([]u8)string(json), context.allocator)
+	p, code := fc.plan_compile(transmute([]u8)string(json), context.allocator)
 	testing.expect(t, code == .None && p != nil)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	s, scratch, a, b, saved := new(Workspace), new(Workspace), new(Workspace), new(Workspace), new(Workspace)
 	defer free(s); defer free(scratch); defer free(a); defer free(b); defer free(saved)
 	h := Header{identity = {run_id = 44, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
@@ -200,12 +200,12 @@ test_reject_unexpected_command_payload :: proc(t: ^testing.T) {
 @(test)
 test_rebuild_after_prepare_rejections :: proc(t: ^testing.T) {
 	json :: `{"format":"noko-local-v1","id":"test","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"x"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
-	p, pc := fr.plan_compile(transmute([]u8)string(json), context.allocator)
-	q, qc := fr.plan_compile(transmute([]u8)string(json), context.allocator)
+	p, pc := fc.plan_compile(transmute([]u8)string(json), context.allocator)
+	q, qc := fc.plan_compile(transmute([]u8)string(json), context.allocator)
 	testing.expect(t, pc == .None && qc == .None && p != nil && q != nil)
 	if p == nil || q == nil {return}
-	defer fr.plan_release(&p)
-	defer fr.plan_release(&q)
+	defer fc.plan_release(&p)
+	defer fc.plan_release(&q)
 	s, scratch, a, b, saved := new(Workspace), new(Workspace), new(Workspace), new(Workspace), new(Workspace)
 	defer free(s)
 	defer free(scratch)
@@ -250,7 +250,7 @@ test_rebuild_after_prepare_rejections :: proc(t: ^testing.T) {
 }
 
 @(private)
-check_rebuild_guards :: proc(t: ^testing.T, plan: ^fr.Plan, h: Header) {
+check_rebuild_guards :: proc(t: ^testing.T, plan: ^fc.Plan, h: Header) {
 	a, b := new(Workspace), new(Workspace)
 	defer free(a)
 	defer free(b)
@@ -277,7 +277,7 @@ check_rebuild_guards :: proc(t: ^testing.T, plan: ^fr.Plan, h: Header) {
 }
 
 @(private)
-check_prefix :: proc(t: ^testing.T, j: ^Journal, plan: ^fr.Plan, current: ^Workspace) {
+check_prefix :: proc(t: ^testing.T, j: ^Journal, plan: ^fc.Plan, current: ^Workspace) {
 	a, b := new(Workspace), new(Workspace)
 	defer free(a)
 	defer free(b)
@@ -332,7 +332,7 @@ check_prefix :: proc(t: ^testing.T, j: ^Journal, plan: ^fr.Plan, current: ^Works
 		case 19: bad.event.op = .Complete; bad.event.outcome = .None
 		case 20: bad.event.op = .Stop; bad.event.reason = .Exhausted
 		case 21: bad.event.op = .Reserve; bad.event.key.attempt += 1
-		case 22: bad.route.kind = fr.Route_Kind(255)
+		case 22: bad.route.kind = fc.Route_Kind(255)
 		case 23: bad.route.worker += 1
 		case 24: bad.route.join += 1
 		case 25: bad.route.n += 1
@@ -410,10 +410,10 @@ test_reverse_join_rebuild_each_prefix :: proc(t: ^testing.T) {
 	"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"child"},{"id":"end","nodeId":"join"}],
 	"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each",
 	"joinStepId":"end","fanoutDecl":{"items":["left","right"],"concurrency":2}}}]}`
-	p, code := fr.plan_compile(transmute([]u8)string(json), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(json), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	for limit in 2..=4 {
 		s, scratch := new(Workspace), new(Workspace)
 		defer free(s)

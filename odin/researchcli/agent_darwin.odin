@@ -7,6 +7,7 @@ import "../adapter"
 import rs "../research"
 import agent "../../vendor/miko/agent"
 import "core:encoding/json"
+import "core:mem"
 import "core:strings"
 import "core:sync"
 import "core:sys/posix"
@@ -38,27 +39,30 @@ cancel_requested :: proc(ctx: rawptr) -> bool {
 
 @(private)
 Answer :: struct {
-	markdown: string,
-	cited:    []string,
+	allocator: mem.Allocator,
+	markdown:  string,
+	cited:     []string,
 }
 
 @(private)
 answer_release :: proc(a: ^Answer) {
-	delete(a.markdown)
-	for key in a.cited {delete(key)}
-	delete(a.cited)
+	delete(a.markdown, a.allocator)
+	for key in a.cited {delete(key, a.allocator)}
+	delete(a.cited, a.allocator)
 	a^ = {}
 }
 
 // Strict decoding of the structured turn. A plan is never an answer. When the
 // turn asks for a drone only the plan is returned, as an owned copy; else plan
-// is empty.
+// is empty. A failed allocation refuses the whole turn: no citation is dropped.
 @(private)
-decode_answer :: proc(text: string, sources: []Source) -> (out: Answer, plan: string, problem: string) {
+decode_answer :: proc(text: string, sources: []Source, allocator := context.allocator) -> (out: Answer, plan: string, problem: string) {
 	invalid :: "research agent returned an invalid answer"
-	value, err := json.parse(transmute([]u8)text, json.DEFAULT_SPECIFICATION, true)
+	exhausted :: "research answer did not fit in memory"
+	value, err := json.parse(transmute([]u8)text, json.DEFAULT_SPECIFICATION, true, allocator)
+	if err == .Out_Of_Memory {return {}, "", exhausted}
 	if err != .None {return {}, "", invalid}
-	defer json.destroy_value(value)
+	defer json.destroy_value(value, allocator)
 	object, ook := value.(json.Object)
 	if !ook {return {}, "", invalid}
 	markdown, mok := object["answer_markdown"].(json.String)
@@ -69,13 +73,18 @@ decode_answer :: proc(text: string, sources: []Source) -> (out: Answer, plan: st
 	if bool(drone) {
 		wanted := string(research_plan)
 		if len(strings.trim_space(wanted)) == 0 || len(wanted) > rs.MAX_TURN_BYTES {return {}, "", invalid}
-		copied, cerr := strings.clone(wanted)
-		if cerr != nil {return {}, "", invalid}
+		copied, cerr := strings.clone(wanted, allocator)
+		if cerr != nil {return {}, "", exhausted}
 		return {}, copied, ""
 	}
 	if len(strings.trim_space(string(markdown))) == 0 {return {}, "", invalid}
-	keys := make([dynamic]string)
-	for item in cited {
+	built := Answer{allocator = allocator}
+	published := false
+	defer if !published {answer_release(&built)}
+	keys, kerr := make([]string, len(cited), allocator)
+	if kerr != nil {return {}, "", exhausted}
+	built.cited = keys
+	for item, i in cited {
 		key, kok := item.(json.String)
 		found := false
 		if kok {
@@ -83,44 +92,43 @@ decode_answer :: proc(text: string, sources: []Source) -> (out: Answer, plan: st
 				if s.key == string(key) {found = true}
 			}
 		}
-		if !found {
-			partial := Answer{cited = keys[:]}
-			answer_release(&partial)
-			return {}, "", "answer cites a document outside retrieved sources"
-		}
-		append(&keys, strings.clone(string(key)))
+		if !found {return {}, "", "answer cites a document outside retrieved sources"}
+		own, cerr := strings.clone(string(key), allocator)
+		if cerr != nil {return {}, "", exhausted}
+		built.cited[i] = own
 	}
-	out.markdown = strings.clone(string(markdown))
-	out.cited = keys[:]
-	return out, "", ""
+	body, berr := strings.clone(string(markdown), allocator)
+	if berr != nil {return {}, "", exhausted}
+	built.markdown = body
+	published = true
+	return built, "", ""
 }
 
 @(private)
 run_agent :: proc(b: ^Binding, request_id: string, round: int, question: string, sources: []Source, outputs: []string) -> (out: Answer, plan: string, problem: string) {
-	prompt := strings.builder_make()
-	defer strings.builder_destroy(&prompt)
-	strings.write_string(&prompt, `{"question":`)
+	prompt := out_make(context.allocator)
+	defer out_release(&prompt)
+	put(&prompt, `{"question":`)
 	json_string(&prompt, question)
-	strings.write_string(&prompt, `,"snippets":[`)
+	put(&prompt, `,"snippets":[`)
 	for s, i in sources {
-		if i > 0 {strings.write_byte(&prompt, ',')}
-		strings.write_string(&prompt, `{"doc_key":`)
+		if i > 0 {put(&prompt, ",")}
+		put(&prompt, `{"doc_key":`)
 		json_string(&prompt, s.key)
-		strings.write_string(&prompt, `,"text":`)
+		put(&prompt, `,"text":`)
 		json_string(&prompt, s.text)
-		strings.write_byte(&prompt, '}')
+		put(&prompt, "}")
 	}
-	strings.write_string(&prompt, `],"drone_outputs":[`)
-	for output, i in outputs {
-		if i > 0 {strings.write_byte(&prompt, ',')}
-		json_string(&prompt, output)
-	}
-	strings.write_string(&prompt, "]}")
+	put(&prompt, `],"drone_outputs":`)
+	json_strings(&prompt, outputs)
+	put(&prompt, "}")
+	// A cut prompt is never sent.
+	if prompt.failed {return {}, "", "research prompt did not fit in memory"}
 
 	identity := adapter.Step_Identity{workflow_execution_id = request_id, step_id = "research", node_id = "research-answer", execution_index = u32(round + 1)}
 	step := adapter.Step{
 		identity = identity, route = .Claude_Code, permission = .Deny_All, effort = .Medium,
-		model = b.model, prompt = strings.to_string(prompt), system_prompt = SYSTEM_PROMPT,
+		model = b.model, prompt = out_string(&prompt), system_prompt = SYSTEM_PROMPT,
 	}
 	auth := adapter.authorize(identity, .Claude_Code, .Deny_All)
 	home := b.dirs[.Agent_Home].path

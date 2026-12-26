@@ -149,6 +149,64 @@ theorem chunks_within_limits (input : List B) (out : List (List B)) (h : chunks 
   subst e
   simp at v1
 
+/-- `part_fits`: the guard on the parts of one block, before a part is built.
+`Nat` subtraction stops at zero, as the Odin guard needs it to never go below. -/
+def guardFits (used comma more room : Nat) : Bool :=
+  decide (used ≤ room) && decide (comma ≤ room - used) && decide (more ≤ room - used - comma)
+
+theorem guardFits_iff (used comma more room : Nat) :
+    guardFits used comma more room = true ↔ used + comma + more ≤ room := by
+  simp [guardFits]
+  omega
+
+/-- The guard over the parts of one block: the bytes used, or a refusal. -/
+def guardGo (room used comma : Nat) : List Nat → Option Nat
+  | [] => some used
+  | p :: rest =>
+    if guardFits used comma p room then guardGo room (used + comma + p) 1 rest else none
+
+def tailLen : List Nat → Nat
+  | [] => 0
+  | p :: rest => 1 + p + tailLen rest
+
+/-- The serialized length of parts joined by commas. -/
+def joinedLen : List Nat → Nat
+  | [] => 0
+  | p :: rest => p + tailLen rest
+
+theorem guard_rest (room : Nat) (parts : List Nat) :
+    ∀ used, used ≤ room → guardGo room used 1 parts =
+      if used + tailLen parts ≤ room then some (used + tailLen parts) else none := by
+  induction parts with
+  | nil => intro used h; simp [guardGo, tailLen, h]
+  | cons p rest ih =>
+    intro used _
+    simp only [guardGo, tailLen]
+    split
+    · rename_i hf
+      rw [guardFits_iff] at hf
+      rw [ih _ hf]
+      have e : used + 1 + p + tailLen rest = used + (1 + p + tailLen rest) := by omega
+      rw [e]
+    · rename_i hf
+      rw [guardFits_iff] at hf
+      rw [if_neg (by omega)]
+
+/-- With `fixed` bytes around the list, the guard admits the parts exactly when
+the serialized block is within `room`, and then holds its length. -/
+theorem guard_agrees (room fixed p : Nat) (rest : List Nat) :
+    guardGo room fixed 0 (p :: rest) =
+      if fixed + joinedLen (p :: rest) ≤ room then some (fixed + joinedLen (p :: rest)) else none := by
+  simp only [guardGo, joinedLen]
+  split
+  · rename_i hf
+    rw [guardFits_iff] at hf
+    rw [guard_rest room rest (fixed + 0 + p) hf]
+    simp [Nat.add_assoc]
+  · rename_i hf
+    rw [guardFits_iff] at hf
+    rw [if_neg (by omega)]
+
 /-- A list sent in two pieces, the first with its parent, keeps its order. -/
 theorem cut_keeps_order {α : Type} (k : Nat) (l : List α) : l.take k ++ l.drop k = l :=
   List.take_append_drop k l

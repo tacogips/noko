@@ -33,6 +33,7 @@ foreign fs_libc {
 
 @(private) EINTR :: 4
 @(private) ENOENT :: 2
+@(private) EIO :: 5
 @(private) EEXIST :: 17
 @(private) ENOTDIR :: 20
 @(private) EWOULDBLOCK :: 35

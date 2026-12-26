@@ -2,6 +2,7 @@
 #+build darwin
 package containerrun
 
+import "core:mem"
 import "core:slice"
 import "core:strings"
 import "core:sys/posix"
@@ -176,9 +177,24 @@ program :: proc(t: ^testing.T, path: string, mode: u16) {
 	testing.expect(t, posix.chmod(c(path), transmute(posix.mode_t)mode) == .OK)
 }
 
+// A refusal of the path itself, never of memory, and no published path.
 @(private = "file")
 trusted :: proc(path: string) -> (string, bool) {
-	return trusted_runner(path, context.temp_allocator)
+	resolved, reason := trusted_runner(path, context.temp_allocator)
+	if reason == .None {return resolved, true}
+	// An impossible path marks a wrong reason or a path published with one.
+	return "" if reason == .Runner_Untrusted && resolved == "" else "wrong refusal", false
+}
+
+// Refuses every allocation and counts the attempts.
+@(private = "file")
+refusing :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		(^int)(data)^ += 1
+		return nil, .Out_Of_Memory
+	}
+	return nil, nil
 }
 
 @(test)
@@ -201,11 +217,26 @@ runner_trust_follows_owner_and_mode :: proc(t: ^testing.T) {
 		testing.expectf(t, ok && resolved == path, "mode %o refused", mode)
 		testing.expect(t, posix.unlink(c(path)) == .OK)
 	}
+	// The only allocation is the copy of an admitted path.
+	{
+		path := join(base, "/admitted")
+		program(t, path, 0o755)
+		attempts := 0
+		resolved, reason := trusted_runner(path, mem.Allocator{procedure = refusing, data = &attempts})
+		testing.expect_value(t, reason, Reason.Out_Of_Memory)
+		testing.expect(t, resolved == "" && attempts == 1)
+		// A refused path never asks for memory.
+		testing.expect(t, posix.chmod(c(path), transmute(posix.mode_t)u16(0o777)) == .OK)
+		attempts = 0
+		resolved, reason = trusted_runner(path, mem.Allocator{procedure = refusing, data = &attempts})
+		testing.expect(t, reason == .Runner_Untrusted && resolved == "" && attempts == 0)
+		testing.expect(t, posix.unlink(c(path)) == .OK)
+	}
 	for mode in ([]u16{0o775, 0o757, 0o777, 0o4755, 0o2755, 0o644}) {
 		path := join(base, "/bad")
 		program(t, path, mode)
-		_, ok := trusted(path)
-		testing.expectf(t, !ok, "mode %o admitted", mode)
+		refusal, ok := trusted(path)
+		testing.expectf(t, !ok && refusal == "", "mode %o admitted or refused for memory", mode)
 		testing.expect(t, posix.unlink(c(path)) == .OK)
 	}
 
@@ -254,4 +285,222 @@ the_private_configuration_directory_is_made_and_removed :: proc(t: ^testing.T) {
 	config_close(&dir)
 	config_close(&dir)
 	testing.expect(t, dir.n == 0 && posix.lstat(cstring(raw_data(kept.path[:])), &info) != .OK)
+}
+
+// A fake of commandrun.run that counts launches. The stop it is told about is
+// raised before the first probe or during the launch named by raise_at.
+@(private = "file")
+Engine_Fake :: struct {
+	raise_at: int, // 1-based launch during which the stop arrives; 0 is never
+	lost:     bool, // that launch could not be reaped
+	stopped:  bool,
+	launches: int,
+	verbs:    [8]string,
+	watched:  [8]bool, // whether the launch was given a stop to watch
+}
+
+@(private = "file", thread_local) fake: Engine_Fake
+
+@(private = "file")
+HEX_16 :: "0123456789abcdef"
+
+@(private = "file")
+fake_stopped :: proc(ctx: rawptr) -> bool {
+	return (^Engine_Fake)(ctx).stopped
+}
+
+@(private = "file")
+fake_command :: proc(guard: string, r: cr.Request, l: cr.Limits, cancelled: cr.Cancel_Check, ctx: rawptr, out: ^cr.Capture, a: mem.Allocator) -> (cr.End, cr.Run_Status) {
+	verb := r.argv[3] // RUNNER --host --config VERB
+	if fake.launches < len(fake.verbs) {
+		fake.verbs[fake.launches] = verb
+		fake.watched[fake.launches] = cancelled != nil
+	}
+	fake.launches += 1
+	out.n, out.total = 0, 0
+	if fake.launches == fake.raise_at {
+		fake.stopped = true
+		if cancelled != nil && cancelled(ctx) {return {}, .Lost if fake.lost else .Cancelled}
+	}
+	answer := ""
+	switch verb {
+	case "info": answer = "linux true true true true\n/var/lib/docker\n"
+	case "image": answer = "sha256:" + HEX_16 + HEX_16 + HEX_16 + HEX_16 + " linux 0\n"
+	}
+	out.n = copy(out.data[:], answer)
+	out.total = u64(out.n)
+	return {kind = .Exited, code = 0}, .Ended
+}
+
+@(private = "file")
+two_images :: proc() -> [3]Probe {
+	return {{engine = ENGINE, image = "tools:1"}, {engine = ENGINE, image = "other:3"}, {engine = ENGINE, image = "tools:1"}}
+}
+
+@(test)
+a_stop_ends_the_admission_probes :: proc(t: ^testing.T) {
+	stop := Stop{fake_stopped, &fake}
+	// Healthy: one info for the runner, then one inspect for each image.
+	fake = {}
+	probes := two_images()
+	_, reason := probe_with(fake_command, "/bin/noko", probes[:], stop, context.allocator)
+	testing.expect_value(t, reason, Reason.None)
+	testing.expect_value(t, fake.launches, 3)
+	testing.expect(t, fake.verbs[0] == "info" && fake.verbs[1] == "image" && fake.verbs[2] == "image")
+	testing.expect(t, fake.watched[0] && fake.watched[1] && fake.watched[2])
+	testing.expect(t, probes[0].id == probes[2].id && string(probes[1].id[:7]) == "sha256:")
+
+	// Already raised, during info, during the first image and during the last.
+	Row :: struct {raised: bool, raise_at, launches: int}
+	for row in ([?]Row{{true, 0, 0}, {false, 1, 1}, {false, 2, 2}, {false, 3, 3}}) {
+		fake = {stopped = row.raised, raise_at = row.raise_at}
+		probes = two_images()
+		_, got := probe_with(fake_command, "/bin/noko", probes[:], stop, context.allocator)
+		testing.expectf(t, got == .Cancelled, "%v: %v", row, got)
+		testing.expectf(t, fake.launches == row.launches, "%v: %d launches", row, fake.launches)
+	}
+
+	// A stop whose guard is lost stays the refusal of that probe.
+	fake = {raise_at = 1, lost = true}
+	probes = two_images()
+	_, reason = probe_with(fake_command, "/bin/noko", probes[:], stop, context.allocator)
+	testing.expect_value(t, reason, Reason.Engine_Unavailable)
+	testing.expect_value(t, fake.launches, 1)
+
+	// A removal ignores the stop.
+	fake = {stopped = true}
+	testing.expect(t, remove_with(fake_command, "/bin/noko", ENGINE, "noko-abc", context.allocator))
+	testing.expect_value(t, fake.launches, 1)
+	testing.expect(t, fake.verbs[0] == "rm" && !fake.watched[0])
+}
+
+// What each removal command was handed, and how rm and the list answer.
+@(private = "file")
+Removal :: struct {
+	commands:  int,
+	watched:   [2]bool,
+	verbs:     [2]string,
+	listed:    string,
+	list_code: i32,
+	budgeted:  bool, // a command was given a probe budget
+}
+
+@(private = "file")
+removal_command :: proc(guard: string, r: cr.Request, l: cr.Limits, cancelled: cr.Cancel_Check, ctx: rawptr, out: ^cr.Capture, a: mem.Allocator) -> (cr.End, cr.Run_Status) {
+	// lifetime: ctx is the Removal of the calling test.
+	f := (^Removal)(ctx)
+	// RUNNER --host --config VERB
+	verb := r.argv[3]
+	out.n, out.total = 0, 0
+	if f.commands < len(f.verbs) {
+		f.verbs[f.commands] = "rm" if verb == "rm" else "list"
+		f.watched[f.commands] = cancelled != nil
+	}
+	f.commands += 1
+	if l.budget.left != nil {f.budgeted = true}
+	if verb == "rm" {return {kind = .Exited, code = 1}, .Ended}
+	out.n = copy(out.data[:], f.listed)
+	out.total = u64(out.n)
+	return {kind = .Exited, code = f.list_code}, .Ended
+}
+
+// A failed rm is confirmed only by a successful empty list. Both commands get
+// the caller's context and neither can be cancelled.
+@(test)
+a_failed_removal_is_confirmed_by_an_empty_list :: proc(t: ^testing.T) {
+	Row :: struct {listed: string, list_code: i32, absent: bool}
+	for row in ([?]Row{{"", 0, true}, {"\n", 0, true}, {"abc123\n", 0, false}, {"", 1, false}}) {
+		f := Removal{listed = row.listed, list_code = row.list_code}
+		got := remove_with(removal_command, "/bin/noko", ENGINE, "noko-abc", context.allocator, &f)
+		testing.expectf(t, got == row.absent, "%v: %v", row, got)
+		testing.expectf(t, f.commands == 2 && f.verbs[0] == "rm" && f.verbs[1] == "list", "%v: %d commands %v", row, f.commands, f.verbs)
+		testing.expectf(t, !f.watched[0] && !f.watched[1], "%v: a removal watched a stop", row)
+		testing.expectf(t, !f.budgeted, "%v: a removal took a probe budget", row)
+	}
+}
+
+// A machine whose commands take stated times on a scripted clock.
+@(private = "file")
+Timed :: struct {
+	now:              u64, // zero is a clock that cannot be read
+	takes:            [3]u64,
+	lose, reverse:    int, // 1-based command during which the clock is lost or goes back; 0 is never
+	cut:              int, // 1-based command that its time limit ends
+	launches:         int,
+	limits, greeting: [3]u64,
+	left:             [3]u64, // what each command's budget answered at its launch
+}
+
+@(private = "file")
+timed_now :: proc(ctx: rawptr) -> u64 {
+	return (^Timed)(ctx).now
+}
+
+@(private = "file")
+timed_command :: proc(guard: string, r: cr.Request, l: cr.Limits, cancelled: cr.Cancel_Check, ctx: rawptr, out: ^cr.Capture, a: mem.Allocator) -> (cr.End, cr.Run_Status) {
+	// lifetime: ctx is the Timed of the calling test.
+	f := (^Timed)(ctx)
+	out.n, out.total = 0, 0
+	at := f.launches
+	f.launches += 1
+	if at >= len(f.takes) {return {}, .Lost}
+	f.limits[at], f.greeting[at] = l.timeout_ms, l.hello_ms
+	if l.budget.left != nil {f.left[at], _ = l.budget.left(l.budget.ctx)}
+	f.now += f.takes[at]
+	if f.lose == at + 1 {f.now = 0}
+	if f.reverse == at + 1 {f.now -= f.takes[at] + 1}
+	if f.cut == at + 1 {return {kind = .Timed_Out, timeout_ms = l.timeout_ms}, .Ended}
+	// RUNNER --host --config VERB
+	answer := "linux true true true true\n/var/lib/docker\n" if r.argv[3] == "info" else
+		"sha256:" + HEX_16 + HEX_16 + HEX_16 + HEX_16 + " linux 0\n"
+	out.n = copy(out.data[:], answer)
+	out.total = u64(out.n)
+	return {kind = .Exited, code = 0}, .Ended
+}
+
+// info and both images of two_images share PROBE_MS: each command is limited to
+// what is left, an answer at the end is no answer, and nothing is launched on a
+// spent, lost or reversed clock. Time never makes an image missing.
+@(test)
+the_probes_of_one_list_share_one_allowance :: proc(t: ^testing.T) {
+	Row :: struct {
+		what:              string,
+		start:             u64,
+		takes:             [3]u64,
+		lose, reverse, cut: int,
+		reason:            Reason,
+		at, launches:      int,
+		limits:            [3]u64,
+	}
+	rows := [?]Row{
+		{what = "just in time", start = 50, takes = {6000, 3999, 0}, launches = 3, limits = {10000, 4000, 1}},
+		{what = "first image ends at the end", start = 50, takes = {6000, 4000, 0}, reason = .Engine_Unavailable, launches = 2, limits = {10000, 4000, 0}},
+		{what = "second image ends at the end", start = 50, takes = {6000, 3999, 1}, reason = .Engine_Unavailable, at = 1, launches = 3, limits = {10000, 4000, 1}},
+		{what = "info takes all", start = 50, takes = {10000, 0, 0}, reason = .Engine_Unavailable, launches = 1, limits = {10000, 0, 0}},
+		{what = "no clock", start = 0, reason = .Engine_Unavailable},
+		{what = "clock lost", start = 50, takes = {1, 0, 0}, lose = 1, reason = .Engine_Unavailable, launches = 1, limits = {10000, 0, 0}},
+		{what = "clock reversed", start = 50, takes = {1, 0, 0}, reverse = 1, reason = .Engine_Unavailable, launches = 1, limits = {10000, 0, 0}},
+		{what = "image cut off", start = 50, takes = {1, 2, 0}, cut = 2, reason = .Engine_Unavailable, launches = 2, limits = {10000, 9999, 0}},
+	}
+	for row in rows {
+		f := Timed{now = row.start, takes = row.takes, lose = row.lose, reverse = row.reverse, cut = row.cut}
+		allowance := Allowance{now = timed_now, ctx = &f}
+		probes := two_images()
+		at, reason := probe_with(timed_command, "/bin/noko", probes[:], {ctx = &f}, context.allocator, &allowance)
+		testing.expectf(t, reason == row.reason && at == row.at, "%s: %v at %d", row.what, reason, at)
+		testing.expectf(t, f.launches == row.launches, "%s: %d launches", row.what, f.launches)
+		testing.expectf(t, f.limits == row.limits, "%s: limits %v", row.what, f.limits)
+		// The runner is handed the allowance itself, not only its first cap.
+		testing.expectf(t, f.left == row.limits, "%s: budgets %v", row.what, f.left)
+		for limit, i in f.limits {
+			testing.expectf(t, f.greeting[i] == min(limit, u64(cr.DEFAULT_HELLO_MS)), "%s: greeting %d", row.what, f.greeting[i])
+		}
+		if reason == .None {testing.expect(t, probes[0].id == probes[2].id && string(probes[1].id[:7]) == "sha256:")}
+		// What one list spent stays spent for the next. A cut command leaves time.
+		if reason != .None && row.cut == 0 {
+			launched := f.launches
+			_, again := probe_with(timed_command, "/bin/noko", probes[:], {ctx = &f}, context.allocator, &allowance)
+			testing.expectf(t, again == .Engine_Unavailable && f.launches == launched, "%s: a spent allowance launched", row.what)
+		}
+	}
 }

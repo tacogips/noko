@@ -2,7 +2,7 @@
 package runstate
 
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 import rp "../reviewpersist"
 
 PR_AGENT :: `{"format":"noko-local-v1","id":"repair","entryStepId":"start",
@@ -26,7 +26,7 @@ pr_header :: proc(monitored := true, prompt_retry := true) -> Header {
 
 @(private = "file")
 Pr :: struct {
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	h: Header,
 	cur, scr, saved: ^Workspace,
 	journal: Journal,
@@ -34,7 +34,7 @@ Pr :: struct {
 
 @(private = "file")
 pr_open :: proc(t: ^testing.T, h: Header, json: string = PR_AGENT) -> (p: ^Pr, ok: bool) {
-	plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return nil, false}
 	p = new(Pr)
 	p^ = {plan = plan, h = h, cur = new(Workspace), scr = new(Workspace), saved = new(Workspace)}
@@ -47,7 +47,7 @@ pr_close :: proc(p: ^Pr) {
 	free(p.cur)
 	free(p.scr)
 	free(p.saved)
-	fr.plan_release(&p.plan)
+	fc.plan_release(&p.plan)
 	free(p)
 }
 
@@ -509,9 +509,9 @@ test_prompt_retry_replay_rejects_tampering_and_old_modes :: proc(t: ^testing.T) 
 
 @(test)
 test_prompt_retry_stays_out_of_other_modes :: proc(t: ^testing.T) {
-	plan, code := fr.plan_compile(transmute([]u8)string(PR_AGENT), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(PR_AGENT), context.allocator)
 	if !testing.expect(t, code == .None) {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	review := Review_Header{base = pr_header(), steps = {0, 1, 2, 3}, contract = {0 = 1},
 		max_visits = rp.MAX_VISITS, max_equal = rp.MAX_EQUAL, inode = 1}
 	testing.expect(t, !review_header_valid(review))

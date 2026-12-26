@@ -21,7 +21,6 @@ import struct
 import subprocess
 import sys
 import traceback
-from concurrent.futures import ThreadPoolExecutor
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -304,17 +303,15 @@ def case_cancel(binary, scratch):
     # Ignores TERM, so the child commits its end only after the group is killed.
     t.define(chain("slow", [literal("v", "x"), command("c", t.h.recorder("stubborn", pids, output="stdout"))]))
     child = spawn(t, chain("t", [literal("s", "x"), call("w", "slow", inputAs="none")]), grant=True)
-    try:
-        started = [int(x) for x in cs.wait_file(pids).split()]
+    started = []
+    with cs.owned_driver(child, started, lambda: cs.marked_pids(pids), "no process of the child is left",
+                         cs.stopper(t.h.log)):
+        started.extend(cs.wait_pids(cs.marked_pids, pids))
         child.send_signal(signal.SIGINT)
         out, err = child.communicate(timeout=TIMEOUT)
-    finally:
-        if child.poll() is None:
-            child.kill()
     done = subprocess.CompletedProcess([], child.returncode, out, err)
     expect(done.returncode == 130 and cause(done) == "cancelled", "the root is cancelled " + describe(done))
     expect([r.get("status") for r in rows(done)] == ["cancelled"], "the child row is cancelled %r" % rows(done))
-    expect(cs.group_gone(started[:2]), "no process of the child is left")
 
 
 def case_timeout(binary, scratch):
@@ -523,6 +520,90 @@ def case_tampered(driver, scratch):
     expect(t.h.snapshot() == before, "nothing is written")
 
 
+def reopened_tree(driver, scratch, name):
+    """A root that stopped after its child finished and before it used the result.
+    A command follows the call, so a consumed result shows as a second mark."""
+    t = Tree(driver, scratch, name)
+    body = {"argv": ["/bin/sh", "-c", "echo x >> marks; printf done"], "output": "stdout", "repeatable": False}
+    after = {"argv": ["/bin/sh", "-c", "echo y >> marks; printf next"], "output": "stdout", "repeatable": False}
+    t.define(chain("child", [literal("v", "from-child"), command("c", body)]))
+    plan = chain("t", [literal("s", "x"), call("w", "child", inputAs="none"), command("after", after)])
+    done = t.run(plan, grant=True, env={"RH_CUT_EXIT": "call_child_done"})
+    expect(done.returncode == 42 and t.marks() == 1, name + " cut reached " + describe(done))
+    return t
+
+
+def only(t, pattern):
+    found = sorted((t.h.store / RUN_DIR / "calls").glob(pattern))
+    expect(len(found) == 1, "one %s: %r" % (pattern, found))
+    return found[0]
+
+
+def children(t):
+    return sorted(p.name for p in (t.h.store / RUN_DIR / "calls").iterdir())
+
+
+def case_damaged(driver, scratch):
+    """A published child behind a broken reservation is conflicting evidence.
+    No try is created beside it and its effect is not repeated."""
+    for damage in ("truncated", "oversized", "removed"):
+        t = reopened_tree(driver, scratch, "damaged_" + damage)
+        record = only(t, "r-*")
+        record.chmod(0o600)
+        if damage == "truncated":
+            record.write_bytes(record.read_bytes()[:20])
+        elif damage == "oversized":
+            record.write_bytes(record.read_bytes() + b"x" * 64)
+        else:
+            record.unlink()
+        before = children(t)
+        done = t.h.call("resume", *t.h.grant())
+        expect(cause(done) == "ambiguous" and t.marks() == 1,
+               "%s: a damaged reservation starts nothing, marks %d %s" % (damage, t.marks(), describe(done)))
+        expect(children(t) == before, "%s: no new child %r" % (damage, children(t)))
+
+
+def case_gap(driver, scratch):
+    """The reservation of try 0 is lost while try 1 holds a published child.
+    Absence of try 0 is then no proof, and the effect is not repeated."""
+    t = Tree(driver, scratch, "gap")
+    body = {"argv": ["/bin/sh", "-c", "echo x >> marks; printf done"], "output": "stdout", "repeatable": False}
+    t.define(chain("child", [literal("v", "from-child"), command("c", body)]))
+    plan = chain("t", [literal("s", "x"), call("w", "child", inputAs="none")])
+    done = t.run(plan, grant=True, env={"RH_CUT_EXIT": "call_record"})
+    expect(done.returncode == 42 and t.marks() == 0, "gap: the first cut is reached " + describe(done))
+    first = only(t, "r-*")
+    expect(not list(first.parent.glob("c-*")), "gap: the first try has no child directory")
+    done = t.h.call("resume", *t.h.grant(), env={"RH_CUT_EXIT": "call_child_done"})
+    expect(done.returncode == 42 and t.marks() == 1, "gap: the second cut is reached " + describe(done))
+    child = only(t, "c-*")
+    expect(child.name[2:] != first.name[2:], "gap: the child belongs to a later try")
+    expect(len(list(first.parent.glob("r-*"))) == 2, "gap: two reservations")
+    first.chmod(0o600)
+    first.unlink()
+    before = children(t)
+    done = t.h.call("resume", *t.h.grant())
+    expect(cause(done) == "ambiguous" and t.marks() == 1,
+           "gap: a lost earlier reservation starts nothing, marks %d %s" % (t.marks(), describe(done)))
+    expect(children(t) == before, "gap: no new child %r" % children(t))
+
+
+def case_unacknowledged(driver, scratch):
+    """The child ended and its receipt cannot be repaired, so its result is
+    neither consumed nor followed. The effect happened exactly once."""
+    t = reopened_tree(driver, scratch, "unacknowledged")
+    receipt = only(t, "c-*/h-*/receipt")
+    receipt.unlink()
+    receipt.mkdir(mode=0o700)
+    done = t.h.call("resume", *t.h.grant())
+    expect(cause(done) == "ambiguous" and t.marks() == 1,
+           "an unacknowledged child end authorizes nothing, marks %d %s" % (t.marks(), describe(done)))
+    receipt.rmdir()
+    done = t.h.call("resume", *t.h.grant())
+    expect(cause(done) == "ambiguous" and t.marks() == 1,
+           "the recovery starts nothing, marks %d %s" % (t.marks(), describe(done)))
+
+
 CUTS = (("RH_CRASH_POINT", "after_dispatch:2", 1, 0), ("RH_CUT_EXIT", "call_record", 2, 0),
         ("RH_CUT_EXIT", "call_dir", 2, 0), ("RH_CUT_EXIT", "call_host", 2, 0),
         ("RH_CUT_EXIT", "call_child_done", 1, 1))
@@ -535,16 +616,16 @@ def process(binary, scratch):
              (case_canary,)]
     if driver:
         cases += [(case_crash, *cut) for cut in CUTS]
-        cases += [(case_running, False), (case_running, True), (case_two_workers,), (case_tampered,)]
+        cases += [(case_running, False), (case_running, True), (case_two_workers,), (case_tampered,),
+                  (case_damaged,), (case_gap,), (case_unacknowledged,)]
 
     def one(case):
         try:
             case[0](binary, scratch, *case[1:])
         except Exception:
-            expect(False, "%s%r raised %s" % (case[0].__name__, case[1:], traceback.format_exc()[-800:]))
+            cs.expect(False, "%s%r raised %s" % (case[0].__name__, case[1:], traceback.format_exc()[-800:]))
 
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(one, cases))
+    cs.collected_jobs(one, cases)
 
 
 # ---------------------------------------------------------------- records
@@ -563,7 +644,7 @@ def old_stores(driver, scratch, base):
             path = h.root / "plan.json"
             path.write_text(json.dumps(plan))
             if point:
-                cs.crashed(h, point, str(path))
+                cs.crashed(h, point, str(path), grant=[])
             else:
                 done = h.call("run", str(path))
                 expect(cause(done) == "succeeded", name + " run " + describe(done))
@@ -651,7 +732,8 @@ def noko_cases(noko, scratch):
 
 
 CASES = {"refusals": case_refusals, "cancel": case_cancel, "tampered": case_tampered, "running": case_running,
-         "values": case_values}
+         "values": case_values, "damaged": case_damaged, "gap": case_gap,
+         "unacknowledged": case_unacknowledged}
 
 
 def main():

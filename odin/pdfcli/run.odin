@@ -10,8 +10,10 @@ import pdf "../../vendor/odin-pdf"
 //   - the snapshot buffer is freed exactly once, exactly when `snapshot`
 //     returned .Ok, right after `load` (or right after `machine_snapshot` when
 //     it refused to continue), before any `geometry` or `text` call;
-//   - `close` runs exactly once, exactly when `load` returned .Ok, after the
-//     last page call and before any write;
+//   - the document is released exactly once, exactly when `load` returned .Ok,
+//     after the last page call and before any write, through `release` when the
+//     host has it and `close` otherwise; a release that reports failure turns
+//     an otherwise successful rendering into Native_Failed;
 //   - the JSON line and the text buffers belong to `a` and are freed before
 //     `execute` returns; per-page UTF-16 units are freed right after use;
 //   - nothing reaches stdout before the machine reached Report.
@@ -54,7 +56,18 @@ Host :: struct {
 	text:     proc(ctx: rawptr, doc: Doc, page: u32, max_units: u64, a: mem.Allocator) -> Page_Units,
 	outline:  proc(ctx: rawptr, doc: Doc, a: mem.Allocator) -> Outline_Result, // the result owns its rows
 	close:    proc(ctx: rawptr, doc: ^Doc),
+	release:  proc(ctx: rawptr, doc: ^Doc) -> bool, // optional checked `close`; releases in every case
 	write:    proc(ctx: rawptr, stream: Stream, data: string) -> bool, // all bytes or false
+}
+
+// Releases the document once. True unless a checked release reports failure.
+@(private)
+release_document :: proc(host: Host, doc: ^Doc) -> bool {
+	if host.release != nil {
+		return host.release(host.ctx, doc)
+	}
+	host.close(host.ctx, doc)
+	return true
 }
 
 @(private)
@@ -269,11 +282,19 @@ execute :: proc(tail: []string, host: Host, a: mem.Allocator) -> int {
 				} else if writer_init(&w, output_limit(d.request.command, m.selected, d.request.max_text_bytes), a) {
 					status = render(&w, &m, d.request, facts, host, doc, a)
 				}
+				// Released before the result is judged, so that a failed release
+				// still refuses it. An earlier failure is kept.
+				if have_doc {
+					have_doc = false
+					if !release_document(host, &doc) && status == .Ok {
+						status = .Native_Failed
+					}
+				}
 				// A failed render leaves m.stdout at None: the buffer is never written.
 				_ = machine_rendered(&m, status)
 			}
 			if have_doc {
-				host.close(host.ctx, &doc) // exactly once, before any write
+				_ = release_document(host, &doc) // the run already failed
 			}
 		} else if snap.status == .Ok {
 			release_snapshot(snap, a)

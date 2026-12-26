@@ -4,8 +4,11 @@ consumer program by `check.py pure`."""
 from pathlib import Path
 import random
 import subprocess
+import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+
+sys.path.append(str(Path(__file__).resolve().parents[1] / "command_steps"))
+from children import run_jobs  # noqa: E402
 
 LIMIT = 65536
 
@@ -202,6 +205,5 @@ def pure(consumer, scratch, expect, TIMEOUT):
         got = done.stdout.decode("utf-8", "replace").rstrip("\n")
         expect(done.returncode == 0 and got == want, "url %d %r: got %r want %r" % (index, text, got, want))
 
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(one_config, enumerate(configs)))
-        list(pool.map(one_url, enumerate(urls)))
+    run_jobs(one_config, enumerate(configs))
+    run_jobs(one_url, enumerate(urls))

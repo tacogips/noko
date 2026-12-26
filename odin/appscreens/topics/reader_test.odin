@@ -158,11 +158,19 @@ read :: proc(r: ^Reader, full := false) -> (out: Read) {
 	return
 }
 
+// False with nothing left to close.
 @(private)
-opened :: proc(t: ^testing.T, f: ^Fake) -> ^Reader {
+opened :: proc(t: ^testing.T, f: ^Fake) -> (^Reader, bool) {
 	r, ok := reader_open(store_of(f), "/home", context.allocator)
-	testing.expect(t, ok)
-	return r
+	return r, testing.expect(t, ok && r != nil)
+}
+
+// Appends a fixture whole, or says that it could not.
+@(private)
+added :: proc(list: ^[dynamic]$T, items: ..T) -> bool {
+	before := len(list^)
+	n, err := append(list, ..items)
+	return err == nil && n == len(items) && len(list^) == before + len(items)
 }
 
 // The lines of a topic as text: "H<group>=<count>", "T<index>", "A<index>".
@@ -231,15 +239,15 @@ check_lines :: proc(t: ^testing.T, samples: []Sample, topic_count: int, scratch:
 	for s, i in samples {
 		if s.agent {
 			index[i] = len(agents)
-			append(&agents, Agent_In{id = fmt.aprintf("agent-%d", i, allocator = a), topic = names[s.topic], state = s.state, lost = s.lost})
+			if !testing.expect(t, added(&agents, Agent_In{id = fmt.aprintf("agent-%d", i, allocator = a), topic = names[s.topic], state = s.state, lost = s.lost})) {return}
 		} else {
 			index[i] = len(tasks)
-			append(&tasks, Task_In{id = u64(i + 1), topic = names[s.topic], title = "t", kind = .Task, status = s.status})
+			if !testing.expect(t, added(&tasks, Task_In{id = u64(i + 1), topic = names[s.topic], title = "t", kind = .Task, status = s.status})) {return}
 		}
 	}
 	data: Data
-	testing.expect(t, assemble(&data, stored[:topic_count], tasks[:], agents[:], false, a, a))
-	testing.expect_value(t, len(data.topics), topic_count)
+	if !testing.expect(t, assemble(&data, stored[:topic_count], tasks[:], agents[:], false, a, a)) {return}
+	if !testing.expect_value(t, len(data.topics), topic_count) {return}
 	for row, topic in data.topics {
 		want := strings.builder_make(a)
 		for group in Group {
@@ -315,10 +323,10 @@ lines_values :: proc(t: ^testing.T) {
 		{id = "old", topic = "topic:side", state = .Completed},
 	}
 	data: Data
-	testing.expect(t, assemble(&data, stored, tasks, agents, false, context.temp_allocator, context.temp_allocator))
-	testing.expect_value(t, len(data.topics), 1)
+	if !testing.expect(t, assemble(&data, stored, tasks, agents, false, context.temp_allocator, context.temp_allocator)) {return}
+	if !testing.expect_value(t, len(data.topics), 1) {return}
 	// The anchor is left out, so the folder is task 0.
-	testing.expect_value(t, len(data.tasks), 4)
+	if !testing.expect_value(t, len(data.tasks), 4) {return}
 	testing.expect_value(
 		t,
 		line_text(data.topics[0].lines),
@@ -327,7 +335,8 @@ lines_values :: proc(t: ^testing.T) {
 	testing.expect_value(t, data.open, 1)
 	testing.expect_value(t, data.topics[0].open, 1)
 	testing.expect_value(t, data.topics[0].working, 2)
-	testing.expect_value(t, len(data.working), 2)
+	if !testing.expect_value(t, len(data.working), 2) {return}
+	testing.expect_value(t, data.menu_n, 2)
 	testing.expect_value(t, data.working[0], i32(0))
 	testing.expect_value(t, data.working[1], i32(1))
 	testing.expect_value(t, data.topics[0].title, "Side")
@@ -342,26 +351,30 @@ key_vector :: proc(t: ^testing.T) {
 	testing.expect_value(t, key_of("a"), u64(0x63dc4c8601ec8c))
 	agents := []Agent_In{{id = "same", topic = "topic:x"}, {id = "same", topic = "topic:x"}}
 	data: Data
-	testing.expect(t, assemble(&data, nil, nil, agents, false, context.temp_allocator, context.temp_allocator))
+	if !testing.expect(t, assemble(&data, nil, nil, agents, false, context.temp_allocator, context.temp_allocator)) {return}
+	if !testing.expect_value(t, len(data.agents), 2) {return}
 	testing.expect(t, data.agents[0].key != 0)
 	testing.expect_value(t, data.agents[1].key, u64(0))
 }
 
 // ---- 4 to 6: when parts are read ---------------------------------------------
 
-@(private = "file")
-seed_fake :: proc(f: ^Fake) {
-	append(&f.topics, Topic_In{id = "topic:side", title = "Side", life = .Active})
-	append(&f.board, Task_In{id = 3, topic = "topic:side", title = "Write", kind = .Task, status = .Todo})
-	append(&f.agents, Agent_In{id = "agent-1", topic = "topic:side", state = .Running, agent = .Codex})
+@(private)
+seed_fake :: proc(f: ^Fake) -> bool {
+	return(
+		added(&f.topics, Topic_In{id = "topic:side", title = "Side", life = .Active}) &&
+		added(&f.board, Task_In{id = 3, topic = "topic:side", title = "Write", kind = .Task, status = .Todo}) &&
+		added(&f.agents, Agent_In{id = "agent-1", topic = "topic:side", state = .Running, agent = .Codex}) \
+	)
 }
 
 @(test)
 parts_read_on_change :: proc(t: ^testing.T) {
 	f: Fake
 	defer fake_done(&f)
-	seed_fake(&f)
-	r := opened(t, &f)
+	if !testing.expect(t, seed_fake(&f)) {return}
+	r, ok := opened(t, &f)
+	if !ok {return}
 	defer reader_close(r)
 	testing.expect_value(t, read(r).status, appmodel.Read_Status.Published)
 	testing.expect_value(t, f.calls, [Part]int{.Topics = 1, .Board = 1, .Agents = 1})
@@ -381,11 +394,14 @@ parts_read_on_change :: proc(t: ^testing.T) {
 topics_settle :: proc(t: ^testing.T) {
 	f: Fake
 	defer fake_done(&f)
-	seed_fake(&f)
+	if !testing.expect(t, seed_fake(&f)) {return}
 	f.stamps[.Topics] = {present = true, size = 1} // A
-	r := opened(t, &f)
+	r, ok := opened(t, &f)
+	if !ok {return}
 	defer reader_close(r)
-	read(r)
+	first := read(r)
+	if !testing.expect_value(t, first.status, appmodel.Read_Status.Published) {return}
+	if !testing.expect(t, first.data != nil) {return}
 	testing.expect_value(t, f.calls[.Topics], 1)
 	f.stamps[.Topics].size = 2 // B
 	read(r)
@@ -408,16 +424,18 @@ topics_settle :: proc(t: ^testing.T) {
 lost_agent :: proc(t: ^testing.T) {
 	f: Fake
 	defer fake_done(&f)
-	append(&f.agents, Agent_In{id = "agent-1", topic = "topic:side", state = .Running})
-	append(&f.agents, Agent_In{id = "agent-2", topic = "topic:side", state = .Queued})
+	if !testing.expect(t, added(&f.agents, Agent_In{id = "agent-1", topic = "topic:side", state = .Running}, Agent_In{id = "agent-2", topic = "topic:side", state = .Queued})) {return}
 	f.lost_id = "agent-1"
-	r := opened(t, &f)
+	r, ok := opened(t, &f)
+	if !ok {return}
 	defer reader_close(r)
 	got := read(r)
 	testing.expect_value(t, got.status, appmodel.Read_Status.Published)
-	if got.data == nil {testing.fail_now(t, "nothing published")}
+	if !testing.expect(t, got.data != nil) {return}
+	if !testing.expect_value(t, len(got.data.agents), 2) {return}
+	if !testing.expect_value(t, len(got.data.topics), 1) {return}
 	testing.expect(t, got.data.agents[0].lost)
-	testing.expect_value(t, len(got.data.working), 1)
+	if !testing.expect_value(t, len(got.data.working), 1) {return}
 	testing.expect_value(t, got.data.working[0], i32(1))
 	testing.expect(t, !can_cancel(&got.data.agents[0]))
 	testing.expect_value(t, line_text(got.data.topics[0].lines, headers = false), "HWorking;A1;HFinished;A0;")
@@ -440,9 +458,10 @@ union_of_topics :: proc(t: ^testing.T) {
 	}
 	agents := []Agent_In{{id = "1", topic = "topic:d"}, {id = "2", topic = "topic:c"}, {id = "3", topic = "nonsense"}}
 	data: Data
-	testing.expect(t, assemble(&data, stored, tasks, agents, false, context.temp_allocator, context.temp_allocator))
+	if !testing.expect(t, assemble(&data, stored, tasks, agents, false, context.temp_allocator, context.temp_allocator)) {return}
 	testing.expect_value(t, data.total_topics, 4)
-	if len(data.topics) != 4 {testing.fail_now(t, "not four rows")}
+	if !testing.expect_value(t, len(data.topics), 4) {return}
+	if !testing.expect_value(t, len(data.agents), 3) {return}
 	names := [4]string{"topic:b", "topic:a", "topic:c", "topic:d"}
 	listed := [4]bool{true, true, false, false}
 	for row, i in data.topics {
@@ -457,15 +476,22 @@ union_of_topics :: proc(t: ^testing.T) {
 partial_failure :: proc(t: ^testing.T) {
 	f: Fake
 	defer fake_done(&f)
-	seed_fake(&f)
-	r := opened(t, &f)
+	if !testing.expect(t, seed_fake(&f)) {return}
+	r, ok := opened(t, &f)
+	if !ok {return}
 	defer reader_close(r)
-	read(r)
+	// The failed refresh below needs rows that were read before it.
+	first := read(r)
+	if !testing.expect_value(t, first.status, appmodel.Read_Status.Published) {return}
+	if !testing.expect(t, first.data != nil) {return}
+	if !testing.expect_value(t, len(first.data.tasks), 1) {return}
 	f.results[.Board], f.why = .Failed, "the data is damaged."
 	touch(&f, .Board)
 	got := read(r)
 	testing.expect_value(t, got.status, appmodel.Read_Status.Published)
-	if got.data == nil {testing.fail_now(t, "nothing published")}
+	if !testing.expect(t, got.data != nil) {return}
+	// A part that was read once stays known while its refresh fails.
+	testing.expect_value(t, got.data.known, bit_set[Part]{.Topics, .Board, .Agents})
 	testing.expect_value(t, len(got.data.topics), 1)
 	testing.expect_value(t, len(got.data.agents), 1)
 	testing.expect_value(t, len(got.data.tasks), 1)
@@ -477,7 +503,7 @@ partial_failure :: proc(t: ^testing.T) {
 	f.results[.Board] = .Read
 	cleared := read(r)
 	testing.expect_value(t, cleared.status, appmodel.Read_Status.Published)
-	if cleared.data == nil {testing.fail_now(t, "nothing published")}
+	if !testing.expect(t, cleared.data != nil) {return}
 	testing.expect_value(t, cleared.data.problems[.Board], "")
 }
 
@@ -485,22 +511,24 @@ partial_failure :: proc(t: ^testing.T) {
 busy_is_quiet :: proc(t: ^testing.T) {
 	f: Fake
 	defer fake_done(&f)
-	seed_fake(&f)
+	if !testing.expect(t, seed_fake(&f)) {return}
 	f.results[.Agents] = .Busy
-	r := opened(t, &f)
+	r, ok := opened(t, &f)
+	if !ok {return}
 	defer reader_close(r)
 	first := read(r)
-	if first.data == nil {testing.fail_now(t, "nothing published")}
+	if !testing.expect(t, first.data != nil) {return}
+	testing.expect_value(t, first.data.known, bit_set[Part]{.Topics, .Board})
 	testing.expect_value(t, first.data.problems[.Agents], "")
 	testing.expect(t, first.data.loading)
 	read(r)
 	testing.expect_value(t, r.parts[.Agents].problem.n, 0)
 	third := read(r)
-	if third.data == nil {testing.fail_now(t, "nothing published")}
+	if !testing.expect(t, third.data != nil) {return}
 	testing.expect_value(t, third.data.problems[.Agents], "Agent tasks: in use by another program.")
 	f.results[.Agents] = .Read
 	good := read(r)
-	if good.data == nil {testing.fail_now(t, "nothing published")}
+	if !testing.expect(t, good.data != nil) {return}
 	testing.expect_value(t, good.data.problems[.Agents], "")
 	testing.expect(t, !good.data.loading)
 }
@@ -515,7 +543,8 @@ limits :: proc(t: ^testing.T) {
 		{id = 2, topic = "topic:t0", title = long, kind = .Task, status = .Done},
 	}
 	data: Data
-	testing.expect(t, assemble(&data, stored, tasks, nil, false, context.temp_allocator, context.temp_allocator))
+	if !testing.expect(t, assemble(&data, stored, tasks, nil, false, context.temp_allocator, context.temp_allocator)) {return}
+	if !testing.expect_value(t, len(data.tasks), 2) {return}
 	testing.expect_value(t, len(data.topics), 256)
 	testing.expect_value(t, data.total_topics, 300)
 	testing.expect_value(t, data.tasks[0].topic, i32(-1))
@@ -529,21 +558,29 @@ limits :: proc(t: ^testing.T) {
 act_resolves :: proc(t: ^testing.T) {
 	f: Fake
 	defer fake_done(&f)
-	append(&f.agents, Agent_In{id = "agent-new", topic = "topic:side", state = .Running})
-	append(&f.agents, Agent_In{id = "agent-old", topic = "topic:side", state = .Running})
+	if !testing.expect(t, added(&f.agents, Agent_In{id = "agent-new", topic = "topic:side", state = .Running}, Agent_In{id = "agent-old", topic = "topic:side", state = .Running})) {return}
 	f.cancel_code = .Requested
-	r := opened(t, &f)
+	r, ok := opened(t, &f)
+	if !ok {return}
 	defer reader_close(r)
-	read(r)
+	got := read(r)
+	if !testing.expect_value(t, got.status, appmodel.Read_Status.Published) {return}
+	if !testing.expect(t, got.data != nil) {return}
+	if !testing.expect_value(t, len(got.data.agents), 2) {return}
 	testing.expect_value(t, reader_act(r, {verb = VERB_CANCEL, key = key_of("agent-old")}), u8(Act_Code.Requested))
 	testing.expect_value(t, f.cancels, 1)
 	testing.expect_value(t, f.cancelled, "agent-old")
 	testing.expect_value(t, reader_act(r, {verb = VERB_CANCEL, key = key_of("zzz")}), u8(Act_Code.Gone))
 	testing.expect_value(t, reader_act(r, {verb = VERB_CANCEL, key = 0}), u8(Act_Code.Gone))
 	testing.expect_value(t, f.cancels, 1)
+	testing.expect_value(t, f.cancelled, "agent-old")
+	if !testing.expect_value(t, len(f.agents), 2) {return}
 	pop(&f.agents)
 	touch(&f, .Agents)
-	read(r)
+	fresh := read(r)
+	if !testing.expect_value(t, fresh.status, appmodel.Read_Status.Published) {return}
+	if !testing.expect(t, fresh.data != nil) {return}
+	if !testing.expect_value(t, len(fresh.data.agents), 1) {return}
 	testing.expect_value(t, reader_act(r, {verb = VERB_CANCEL, key = key_of("agent-old")}), u8(Act_Code.Gone))
 	testing.expect_value(t, f.cancels, 1)
 	testing.expect_value(t, reader_act(r, {verb = 9, key = key_of("agent-new")}), appmodel.CODE_UNSUPPORTED)
@@ -551,34 +588,54 @@ act_resolves :: proc(t: ^testing.T) {
 
 // ---- 12 and 13: the real stores ----------------------------------------------
 
-// A new private folder below TMPDIR, by its canonical path.
+// Runs with a new private folder below TMPDIR, by its canonical path, or not at
+// all. The folder is removed afterwards.
 @(private = "file")
-private_folder :: proc(t: ^testing.T) -> string {
+with_folder :: proc(a: mem.Allocator, user: rawptr, run: proc(user: rawptr, folder: string)) -> bool {
 	made, err := os.make_directory_temp("", "topics-screen-*", context.allocator)
-	testing.expect(t, err == nil)
+	if err != nil {return false}
 	defer delete(made)
+	defer os.remove_all(made)
+	spelled, serr := strings.clone_to_cstring(made, context.temp_allocator)
+	if serr != nil {return false}
 	buffer: [posix.PATH_MAX]u8
-	real := posix.realpath(strings.clone_to_cstring(made, context.temp_allocator), raw_data(buffer[:]))
-	return strings.clone(string(real), context.allocator)
+	real := posix.realpath(spelled, raw_data(buffer[:]))
+	if real == nil {return false}
+	folder, cerr := strings.clone(string(real), a)
+	if cerr != nil || folder == "" {return false}
+	defer delete(folder, a)
+	run(user, folder)
+	return true
 }
 
 @(private = "file")
-make_private :: proc(t: ^testing.T, path: string) {
-	testing.expect(t, posix.mkdir(strings.clone_to_cstring(path, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR}) == .OK)
+make_private :: proc(path: string) -> bool {
+	spelled, err := strings.clone_to_cstring(path, context.temp_allocator)
+	return err == nil && posix.mkdir(spelled, {.IRUSR, .IWUSR, .IXUSR}) == .OK
 }
 
 @(private = "file")
-open_folder :: proc(t: ^testing.T, path: string) -> i32 {
-	fd := i32(posix.open(strings.clone_to_cstring(path, context.temp_allocator), {.DIRECTORY, .CLOEXEC, .NOFOLLOW}))
-	testing.expect(t, fd >= 0)
-	return fd
+open_folder :: proc(path: string) -> (i32, bool) {
+	spelled, err := strings.clone_to_cstring(path, context.temp_allocator)
+	if err != nil {return -1, false}
+	fd := i32(posix.open(spelled, {.DIRECTORY, .CLOEXEC, .NOFOLLOW}))
+	return fd, fd >= 0
 }
 
+// The whole file in the temporary allocator, or nothing to compare.
 @(private = "file")
-file_bytes :: proc(t: ^testing.T, path: string) -> string {
+file_bytes :: proc(path: string) -> (string, bool) {
 	data, err := os.read_entire_file(path, context.temp_allocator)
-	testing.expect(t, err == nil)
-	return string(data)
+	if err != nil || len(data) == 0 {return "", false}
+	return string(data), true
+}
+
+// The lifecycle of the second topic, only from a list that succeeded with both:
+// views keeps what an earlier list wrote.
+@(private = "file")
+second_life :: proc(views: ^[tp.MAX_TOPICS]tp.View, n: int, why: tp.Reason) -> (tp.Lifecycle, bool) {
+	if why != .None || n != 2 {return .Active, false}
+	return views[1].life, true
 }
 
 @(private = "file")
@@ -606,18 +663,54 @@ record :: proc(id: string, started: i64) -> delegatestore.Record {
 	return r
 }
 
+// Setup that fails is reported and nothing is built on it.
+@(test)
+refused_folder_runs_nothing :: proc(t: ^testing.T) {
+	calls := 0
+	count :: proc(user: rawptr, folder: string) {
+		(^int)(user)^ += 1
+		// Later steps of the setup refuse as well.
+		_, opened := open_folder(fmt.tprintf("%s/absent", folder))
+		if opened {(^int)(user)^ += 100}
+		_, read_whole := file_bytes(fmt.tprintf("%s/absent", folder))
+		if read_whole {(^int)(user)^ += 100}
+		if make_private(folder) {(^int)(user)^ += 100}
+	}
+	none := Failing{backing = context.allocator}
+	testing.expect(t, !with_folder({procedure = failing_proc, data = &none}, &calls, count))
+	testing.expect(t, none.failed)
+	testing.expect_value(t, calls, 0)
+	testing.expect(t, with_folder(context.allocator, &calls, count))
+	testing.expect_value(t, calls, 1)
+
+	// A second list that failed or came short gives nothing, whatever an earlier
+	// one left in the views.
+	views, err := new([tp.MAX_TOPICS]tp.View, context.allocator)
+	if !testing.expect(t, err == nil) {return}
+	defer free(views)
+	views[1].life = .Paused
+	_, short := second_life(views, 1, .None)
+	_, failed := second_life(views, 2, .IO)
+	life, whole := second_life(views, 2, .None)
+	testing.expect(t, !short && !failed)
+	testing.expect(t, whole && life == .Paused)
+}
+
 @(test)
 native_store :: proc(t: ^testing.T) {
-	home := private_folder(t)
-	defer delete(home)
-	defer os.remove_all(home)
+	testing.expect(t, with_folder(context.allocator, t, native_store_case), "no private folder")
+}
+
+@(private = "file")
+native_store_case :: proc(user: rawptr, home: string) {
+	t := (^testing.T)(user)
 	{
 		r, ok := reader_open(production_store(), home, context.allocator)
-		testing.expect(t, ok)
+		if !testing.expect(t, ok) {return}
 		defer reader_close(r)
 		got := read(r)
 		testing.expect_value(t, got.status, appmodel.Read_Status.Published)
-		if got.data == nil {testing.fail_now(t, "nothing published")}
+		if !testing.expect(t, got.data != nil) {return}
 		testing.expect_value(t, len(got.data.topics), 0)
 		testing.expect_value(t, len(got.data.tasks), 0)
 		testing.expect_value(t, len(got.data.agents), 0)
@@ -628,104 +721,285 @@ native_store :: proc(t: ^testing.T) {
 	app := fmt.tprintf("%s/nokoapp", noko)
 	topics_dir := fmt.tprintf("%s/topics", app)
 	drones_dir := fmt.tprintf("%s/drones", app)
-	make_private(t, noko)
-	make_private(t, app)
-	make_private(t, topics_dir)
-	make_private(t, drones_dir)
+	for folder in ([]string{noko, app, topics_dir, drones_dir}) {
+		if !testing.expect(t, make_private(folder), folder) {return}
+	}
 
-	topics_fd := open_folder(t, topics_dir)
+	topics_fd, topics_open := open_folder(topics_dir)
+	if !testing.expect(t, topics_open) {return}
 	defer posix.close(posix.FD(topics_fd))
 	side, made := wb.topic_make("topic:side")
-	testing.expect(t, made)
+	if !testing.expect(t, made) {return}
 	created := ts.apply_default(topics_fd, tp.MainBot_ID(1), side, tp.Create{title = "Side", repository = {kind = .Local}}, context.temp_allocator)
-	testing.expect_value(t, created.reason, tp.Reason.None)
+	if !testing.expect_value(t, created.reason, tp.Reason.None) {return}
 
-	drones_fd := open_folder(t, drones_dir)
+	drones_fd, drones_open := open_folder(drones_dir)
+	if !testing.expect(t, drones_open) {return}
 	defer posix.close(posix.FD(drones_fd))
 	s, status := delegatestore.open(drones_fd, drones_dir, .Create)
-	testing.expect_value(t, status, delegatestore.Status.Ok)
+	if !testing.expect_value(t, status, delegatestore.Status.Ok) {return}
 	defer delegatestore.close(&s)
 	for id, i in ([]string{"drone-1", "drone-2"}) {
 		_, inserted := delegatestore.insert(&s, record(id, i64(1000 + i)), {}, .Running)
-		testing.expect_value(t, inserted, delegatestore.Status.Ok)
+		if !testing.expect_value(t, inserted, delegatestore.Status.Ok) {return}
 	}
 	// The newer one has a live owner; the older one has none.
 	buffer: [64]u8
 	name, named := delegatestore.run_lock_name(&buffer, "drone-2")
-	testing.expect(t, named)
+	if !testing.expect(t, named) {return}
 	lock: delegatestore.Lock
-	testing.expect_value(t, delegatestore.lock_acquire(&lock, drones_fd, name, false), delegatestore.Lock_State.Free)
+	if !testing.expect_value(t, delegatestore.lock_acquire(&lock, drones_fd, name, false), delegatestore.Lock_State.Free) {return}
 	defer delegatestore.lock_release(&lock)
 
 	image := fmt.tprintf("%s/topics.img", topics_dir)
 	database := fmt.tprintf("%s/drones.db", drones_dir)
-	image_before := strings.clone(file_bytes(t, image), context.allocator)
+	image_read, image_whole := file_bytes(image)
+	database_read, database_whole := file_bytes(database)
+	if !testing.expect(t, image_whole && database_whole) {return}
+	image_before, ierr := strings.clone(image_read, context.allocator)
 	defer delete(image_before)
-	database_before := strings.clone(file_bytes(t, database), context.allocator)
+	database_before, derr := strings.clone(database_read, context.allocator)
 	defer delete(database_before)
+	if !testing.expect(t, ierr == nil && derr == nil) {return}
 
 	r, ok := reader_open(production_store(), home, context.allocator)
-	testing.expect(t, ok)
+	if !testing.expect(t, ok) {return}
 	defer reader_close(r)
 	got := read(r)
-	if got.data == nil {testing.fail_now(t, "nothing published")}
+	if !testing.expect(t, got.data != nil) {return}
 	testing.expect_value(t, len(got.data.topics), 2) // General and side
-	testing.expect_value(t, len(got.data.agents), 2)
+	if !testing.expect_value(t, len(got.data.agents), 2) {return}
 	testing.expect_value(t, got.data.agents[0].id, "drone-2")
 	testing.expect(t, !got.data.agents[0].lost)
 	testing.expect(t, got.data.agents[1].lost)
 	testing.expect_value(t, len(got.data.working), 1)
-	testing.expect(t, file_bytes(t, image) == image_before)
-	testing.expect(t, file_bytes(t, database) == database_before)
+	image_after, image_again := file_bytes(image)
+	database_after, database_again := file_bytes(database)
+	if !testing.expect(t, image_again && database_again) {return}
+	testing.expect(t, image_after == image_before)
+	testing.expect(t, database_after == database_before)
 
 	testing.expect_value(t, reader_act(r, {verb = VERB_CANCEL, key = key_of("drone-2")}), u8(Act_Code.Requested))
 	asked, found := delegatestore.get(&s, "drone-2")
-	testing.expect_value(t, found, delegatestore.Status.Ok)
+	if !testing.expect_value(t, found, delegatestore.Status.Ok) {return}
 	testing.expect(t, asked.cancel_requested)
 	testing.expect_value(t, reader_act(r, {verb = VERB_PAUSE, key = key_of("topic:side")}), u8(Act_Code.Done))
-	views: ^[tp.MAX_TOPICS]tp.View = new([tp.MAX_TOPICS]tp.View, context.allocator)
+	views, verr := new([tp.MAX_TOPICS]tp.View, context.allocator)
+	if !testing.expect(t, verr == nil) {return}
 	defer free(views)
 	n, why := ts.list(topics_fd, tp.MainBot_ID(1), views, context.temp_allocator)
-	testing.expect_value(t, why, tp.Reason.None)
-	testing.expect_value(t, n, 2)
-	testing.expect_value(t, views[1].life, tp.Lifecycle.Paused)
+	paused, listed := second_life(views, n, why)
+	if !testing.expect(t, listed) {return}
+	testing.expect_value(t, paused, tp.Lifecycle.Paused)
 	testing.expect_value(t, reader_act(r, {verb = VERB_RESUME, key = key_of("topic:side")}), u8(Act_Code.Done))
 	n, why = ts.list(topics_fd, tp.MainBot_ID(1), views, context.temp_allocator)
-	testing.expect_value(t, views[1].life, tp.Lifecycle.Active)
+	active, relisted := second_life(views, n, why)
+	if !testing.expect(t, relisted) {return}
+	testing.expect_value(t, active, tp.Lifecycle.Active)
 
-	testing.expect(t, posix.chmod(strings.clone_to_cstring(topics_dir, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IXGRP, .IROTH, .IXOTH}) == .OK)
+	topics_spelled, serr := strings.clone_to_cstring(topics_dir, context.temp_allocator)
+	if !testing.expect(t, serr == nil) {return}
+	testing.expect(t, posix.chmod(topics_spelled, {.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IXGRP, .IROTH, .IXOTH}) == .OK)
 	refused := read(r, full = true)
-	if refused.data == nil {testing.fail_now(t, "nothing published")}
+	if !testing.expect(t, refused.data != nil) {return}
 	testing.expect_value(t, refused.data.problems[.Topics], "Topics: the folder or file is not private to you.")
 	testing.expect_value(t, len(refused.data.agents), 2)
 }
 
 @(test)
 recent_limit :: proc(t: ^testing.T) {
-	dir := private_folder(t)
-	defer delete(dir)
-	defer os.remove_all(dir)
-	fd := open_folder(t, dir)
+	testing.expect(t, with_folder(context.allocator, t, recent_case), "no private folder")
+}
+
+@(private = "file")
+recent_case :: proc(user: rawptr, dir: string) {
+	t := (^testing.T)(user)
+	fd, opened := open_folder(dir)
+	if !testing.expect(t, opened) {return}
 	defer posix.close(posix.FD(fd))
 	s, status := delegatestore.open(fd, dir, .Create)
-	testing.expect_value(t, status, delegatestore.Status.Ok)
+	if !testing.expect_value(t, status, delegatestore.Status.Ok) {return}
 	defer delegatestore.close(&s)
 	for i in 1 ..= 5 {
 		_, inserted := delegatestore.insert(&s, record(fmt.tprintf("id-%d", i), 1000), {}, .Queued)
-		testing.expect_value(t, inserted, delegatestore.Status.Ok)
+		if !testing.expect_value(t, inserted, delegatestore.Status.Ok) {return}
 	}
 	three, more, got := delegatestore.recent(&s, 3)
-	testing.expect_value(t, got, delegatestore.Status.Ok)
+	if !testing.expect_value(t, got, delegatestore.Status.Ok) {return}
 	testing.expect(t, more)
-	testing.expect_value(t, len(three), 3)
-	if len(three) == 3 {
-		testing.expect_value(t, three[0].id, "id-5")
-		testing.expect_value(t, three[2].id, "id-3")
-	}
-	all, older, _ := delegatestore.recent(&s, 5)
+	if !testing.expect_value(t, len(three), 3) {return}
+	testing.expect_value(t, three[0].id, "id-5")
+	testing.expect_value(t, three[2].id, "id-3")
+	all, older, all_got := delegatestore.recent(&s, 5)
+	if !testing.expect_value(t, all_got, delegatestore.Status.Ok) {return}
 	testing.expect_value(t, len(all), 5)
 	testing.expect(t, !older)
-	none, any_older, _ := delegatestore.recent(&s, 0)
+	none, any_older, none_got := delegatestore.recent(&s, 0)
+	if !testing.expect_value(t, none_got, delegatestore.Status.Ok) {return}
 	testing.expect_value(t, len(none), 0)
 	testing.expect(t, !any_older)
+}
+
+// The releases of one call, by the folder each number named, and the one that is
+// refused. Every release is made for real.
+@(private = "file")
+Releases :: struct {
+	seen:       [8]u64, // inodes, in order
+	count:      int,
+	refuse:     int, // from 1; 0 none
+	refuse_all: bool,
+	failures:   int, // releases that did not happen
+}
+
+@(private = "file")
+release_folder :: proc(user: rawptr, fd: i32) -> bool {
+	r := (^Releases)(user)
+	st: posix.stat_t
+	if posix.fstat(posix.FD(fd), &st) == .OK && r.count < len(r.seen) {r.seen[r.count] = u64(st.st_ino)}
+	r.count += 1
+	if posix.close(posix.FD(fd)) != .OK {r.failures += 1}
+	return !r.refuse_all && r.count != r.refuse
+}
+
+@(private = "file")
+inode_of :: proc(path: string) -> u64 {
+	spelled, err := strings.clone_to_cstring(path, context.temp_allocator)
+	st: posix.stat_t
+	if err != nil || posix.stat(spelled, &st) != .OK {return 0}
+	return u64(st.st_ino)
+}
+
+@(test)
+folder_releases :: proc(t: ^testing.T) {
+	testing.expect(t, with_folder(context.allocator, t, folder_releases_case), "no private folder")
+}
+
+@(private = "file")
+folder_releases_case :: proc(user: rawptr, home: string) {
+	t := (^testing.T)(user)
+	noko := fmt.tprintf("%s/.noko", home)
+	app := fmt.tprintf("%s/nokoapp", noko)
+	topics_dir := fmt.tprintf("%s/topics", app)
+	drones_dir := fmt.tprintf("%s/drones", app)
+	for folder in ([]string{noko, app}) {
+		if !testing.expect(t, make_private(folder), folder) {return}
+	}
+	releases: Releases
+	folders := Folders{user = &releases, close = release_folder}
+	store := production_store()
+	store.user = &folders
+	a := context.temp_allocator
+	why: appmodel.Problem
+
+	// An absent part behind a root that was not released is a failure.
+	{
+		releases = {refuse = 1}
+		out: []Topic_In
+		testing.expect_value(t, store.topics(store.user, home, a, &out, &why), Part_Result.Failed)
+		testing.expect_value(t, appmodel.problem_text(&why), "a folder could not be closed.")
+		testing.expect_value(t, releases.count, 1)
+		testing.expect_value(t, releases.seen[0], inode_of(app))
+	}
+	for folder in ([]string{topics_dir, drones_dir}) {
+		if !testing.expect(t, make_private(folder), folder) {return}
+	}
+	topics_fd, topics_open := open_folder(topics_dir)
+	if !testing.expect(t, topics_open) {return}
+	defer posix.close(posix.FD(topics_fd))
+	side, made := wb.topic_make("topic:side")
+	if !testing.expect(t, made) {return}
+	created := ts.apply_default(topics_fd, tp.MainBot_ID(1), side, tp.Create{title = "Side", repository = {kind = .Local}}, a)
+	if !testing.expect_value(t, created.reason, tp.Reason.None) {return}
+	drones_fd, drones_open := open_folder(drones_dir)
+	if !testing.expect(t, drones_open) {return}
+	defer posix.close(posix.FD(drones_fd))
+	s, status := delegatestore.open(drones_fd, drones_dir, .Create)
+	if !testing.expect_value(t, status, delegatestore.Status.Ok) {return}
+	defer delegatestore.close(&s)
+	for id, i in ([]string{"drone-1", "drone-2"}) {
+		_, inserted := delegatestore.insert(&s, record(id, i64(1000 + i)), {}, .Running)
+		if !testing.expect_value(t, inserted, delegatestore.Status.Ok) {return}
+	}
+	buffer: [64]u8
+	name, named := delegatestore.run_lock_name(&buffer, "drone-2")
+	if !testing.expect(t, named) {return}
+	lock: delegatestore.Lock
+	if !testing.expect_value(t, delegatestore.lock_acquire(&lock, drones_fd, name, false), delegatestore.Lock_State.Free) {return}
+	defer delegatestore.lock_release(&lock)
+
+	// Each call releases the root, then its own folder, once.
+	released :: proc(t: ^testing.T, r: ^Releases, root, part: u64, loc := #caller_location) {
+		testing.expect_value(t, r.count, 2, loc = loc)
+		testing.expect_value(t, r.seen[0], root, loc = loc)
+		testing.expect_value(t, r.seen[1], part, loc = loc)
+		testing.expect_value(t, r.failures, 0, loc = loc)
+	}
+	root_ino, topics_ino, drones_ino := inode_of(app), inode_of(topics_dir), inode_of(drones_dir)
+	for refuse in 0 ..= 2 {
+		out: []Topic_In
+		releases = {refuse = refuse}
+		want := Part_Result.Read if refuse == 0 else .Failed
+		testing.expect_value(t, store.topics(store.user, home, a, &out, &why), want)
+		released(t, &releases, root_ino, topics_ino)
+		agents: []Agent_In
+		more: bool
+		releases = {refuse = refuse}
+		testing.expect_value(t, store.agents(store.user, home, a, &agents, &more, &why), want)
+		released(t, &releases, root_ino, drones_ino)
+		// drone-1 has no owner, but only a probe that released everything says so.
+		releases = {refuse = refuse}
+		testing.expect_value(t, store.owner(store.user, home, "drone-1"), Owner.Lost if refuse == 0 else .Alive)
+		released(t, &releases, root_ino, drones_ino)
+	}
+
+	// Not applied behind a refused root release; applied once and told apart
+	// behind a refused release of the folder.
+	releases = {refuse = 1}
+	testing.expect_value(t, store.cancel(store.user, home, "drone-2"), Act_Code.Failed)
+	released(t, &releases, root_ino, drones_ino)
+	before, found := delegatestore.get(&s, "drone-2")
+	testing.expect(t, found == .Ok && !before.cancel_requested)
+	releases = {refuse = 2}
+	testing.expect_value(t, store.cancel(store.user, home, "drone-2"), Act_Code.Requested_Unclosed)
+	released(t, &releases, root_ino, drones_ino)
+	after, again := delegatestore.get(&s, "drone-2")
+	testing.expect(t, again == .Ok && after.cancel_requested)
+
+	views, verr := new([tp.MAX_TOPICS]tp.View, context.allocator)
+	if !testing.expect(t, verr == nil) {return}
+	defer free(views)
+	releases = {refuse = 1}
+	testing.expect_value(t, store.pause(store.user, home, "topic:side", true), Act_Code.Failed)
+	released(t, &releases, root_ino, topics_ino)
+	n, listed_why := ts.list(topics_fd, tp.MainBot_ID(1), views, a)
+	life, listed := second_life(views, n, listed_why)
+	testing.expect(t, listed && life == .Active)
+	releases = {refuse = 2}
+	testing.expect_value(t, store.pause(store.user, home, "topic:side", true), Act_Code.Done_Unclosed)
+	released(t, &releases, root_ino, topics_ino)
+	n, listed_why = ts.list(topics_fd, tp.MainBot_ID(1), views, a)
+	life, listed = second_life(views, n, listed_why)
+	testing.expect(t, listed && life == .Paused)
+
+	// The reader keeps its rows over refused releases and recovers.
+	releases = {}
+	r, ok := reader_open(store, home, context.allocator)
+	if !testing.expect(t, ok) {return}
+	defer reader_close(r)
+	clean := read(r)
+	if !testing.expect(t, clean.data != nil) {return}
+	testing.expect_value(t, len(clean.data.topics), 2)
+	testing.expect_value(t, len(clean.data.agents), 2)
+	releases = {refuse_all = true}
+	refused := read(r, full = true)
+	if !testing.expect(t, refused.data != nil) {return}
+	testing.expect_value(t, len(refused.data.topics), 2)
+	testing.expect_value(t, len(refused.data.agents), 2)
+	testing.expect_value(t, refused.data.problems[.Topics], "Topics: a folder could not be closed.")
+	testing.expect_value(t, refused.data.problems[.Agents], "Agent tasks: a folder could not be closed.")
+	releases = {}
+	recovered := read(r)
+	if !testing.expect(t, recovered.data != nil) {return}
+	testing.expect_value(t, recovered.data.problems[.Topics], "")
+	testing.expect_value(t, recovered.data.problems[.Agents], "")
 }

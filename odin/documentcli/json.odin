@@ -67,10 +67,20 @@ RESULT_NAMES := [catalog.Result_Tag]string {
 
 JSON_SLACK :: 64 * 1024
 
-// Six bytes per escaped control byte on the largest possible output arena, plus fixed
-// framing for at most 50 items.
-json_capacity :: proc(limits: anydoc.Limits, count: int) -> int {
-	return 6 * int(anydoc.arena_bytes(limits, count)) + JSON_SLACK
+// The buffer that holds the result of `b`: fixed framing for at most 50 items, plus six
+// bytes, what an escaped control byte takes, per published Markdown byte. Only a
+// converted item that succeeded publishes any; what a failed one was charged does not
+// count. ok is false when the size does not fit an int.
+json_size :: proc(plan: catalog.Plan, b: anydoc.Batch) -> (size: int, ok: bool) {
+	total := JSON_SLACK
+	if plan.op == .Convert {
+		for item in anydoc.batch_results(b) {
+			if item.failure != .None {continue}
+			if len(item.markdown) > (max(int) - total) / 6 {return 0, false}
+			total += 6 * len(item.markdown)
+		}
+	}
+	return total, true
 }
 
 put :: proc(j: ^Buf_Writer, s: string) {
@@ -113,7 +123,9 @@ put_bool :: proc(j: ^Buf_Writer, b: bool) {
 	put(j, b ? "true" : "false")
 }
 
-HEX := [16]u8{'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'}
+// Immutable and private: every later render reads it.
+@(private)
+HEX :: "0123456789abcdef"
 
 // A JSON string of valid UTF-8. Quote, backslash, controls and DEL are escaped;
 // everything else, including multibyte text, is preserved. Invalid UTF-8 fails the render.
@@ -124,6 +136,8 @@ put_string :: proc(j: ^Buf_Writer, s: string) {
 		return
 	}
 	put_byte(j, '"')
+	// A constant is indexed by a variable only through a local.
+	digits := HEX
 	for i in 0 ..< len(s) {
 		c := s[i]
 		switch {
@@ -139,8 +153,8 @@ put_string :: proc(j: ^Buf_Writer, s: string) {
 			put(j, `\t`)
 		case c < 0x20 || c == 0x7f:
 			put(j, `\u00`)
-			put_byte(j, HEX[c >> 4])
-			put_byte(j, HEX[c & 15])
+			put_byte(j, digits[c >> 4])
+			put_byte(j, digits[c & 15])
 		case:
 			put_byte(j, c)
 		}

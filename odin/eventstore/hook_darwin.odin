@@ -11,6 +11,7 @@ package eventstore
 // Hook tables exist only after an authorized writable hook open creates them.
 // A read never migrates, repairs or writes.
 
+import "base:intrinsics"
 import policy "./policy"
 
 @(private)
@@ -159,6 +160,9 @@ hook_binding :: proc(h: ^Handle, req: ^Hook_Request) -> (Hook_Binding, Error) {
 
 @(private)
 hook_scalar :: proc(h: ^Handle, sql: cstring, args: []Arg) -> (i64, Error) {
+	if e := read_halted(h.budget); e != .None {
+		return 0, e
+	}
 	v, found, err := sql_int(h.db, sql, args)
 	if err != .None {
 		return 0, err
@@ -200,6 +204,9 @@ hook_load_facts :: proc(h: ^Handle, req: ^Hook_Request, f: ^Hook_Facts, replay_k
 	}
 	f.key_quota = max(stored_keys, req.key_quota)
 	f.outcome_quota = max(stored_outcomes, req.outcome_quota)
+	if e = read_halted(h.budget); e != .None {
+		return 0, 0, e
+	}
 	if f.cursor, _, e = sql_int(h.db, "SELECT cursor FROM sources WHERE source=?1", []Arg{req.source}); e != .None {
 		return 0, 0, e
 	}
@@ -208,6 +215,9 @@ hook_load_facts :: proc(h: ^Handle, req: ^Hook_Request, f: ^Hook_Facts, replay_k
 		return 0, 0, e
 	}
 	f.next_position = top if top == max(i64) else top + 1
+	if e = read_halted(h.budget); e != .None {
+		return 0, 0, e
+	}
 	if f.unsettled, e = count_where(h, "SELECT count(*) FROM events WHERE source=?1 AND phase<3", []Arg{req.source}); e != .None {
 		return 0, 0, e
 	}
@@ -421,11 +431,11 @@ hook_validate_migrated :: proc(h: ^Handle) -> Error {
 	shape: Shape
 	err: Error
 	if h.format == .Bound_V2 {
-		if _, err = sql_validate_bound(h.db, scratch[:], &auth); err == .None {
+		if _, err = sql_validate_bound(h.db, scratch[:], &auth, h.budget); err == .None {
 			shape, err = sql_hook_shape(h.db)
 		}
 	} else {
-		_, shape, err = sql_validate(h.db, scratch[:], &auth)
+		_, shape, err = sql_validate(h.db, scratch[:], &auth, h.budget)
 	}
 	if err != .None {
 		return err
@@ -436,8 +446,8 @@ hook_validate_migrated :: proc(h: ^Handle) -> Error {
 // Creates the five hook tables in one transaction on a store that has none.
 @(private)
 hook_migrate :: proc(h: ^Handle, key_quota, outcome_quota: i64) -> Error {
-	if cancel_requested() {
-		return .Cancelled
+	if e := halted(h.budget); e != .None {
+		return e
 	}
 	if e := root_bound(h); e != .None {
 		return e
@@ -462,6 +472,9 @@ hook_migrate :: proc(h: ^Handle, key_quota, outcome_quota: i64) -> Error {
 	}
 	if fault("hook-migrate") {
 		return .Full
+	}
+	if e := halted(h.budget); e != .None {
+		return e
 	}
 	if e := sql_execute(h.db, "COMMIT"); e != .None {
 		return e
@@ -490,8 +503,8 @@ hook_repair :: proc(h: ^Handle) -> (repaired: bool, err: Error) {
 	if stored > count {
 		return false, .Corrupt
 	}
-	if cancel_requested() {
-		return false, .Cancelled
+	if e := halted(h.budget); e != .None {
+		return false, e
 	}
 	if e := root_bound(h); e != .None {
 		return false, e
@@ -509,6 +522,9 @@ hook_repair :: proc(h: ^Handle) -> (repaired: bool, err: Error) {
 	if fault("hook-repair") {
 		return false, .Full
 	}
+	if e := halted(h.budget); e != .None {
+		return false, e
+	}
 	if e := sql_execute(h.db, "COMMIT"); e != .None {
 		return false, e
 	}
@@ -520,14 +536,19 @@ hook_repair :: proc(h: ^Handle) -> (repaired: bool, err: Error) {
 // and an opaque context it owns. The store calls the procedure once, under the
 // writer lock, with facts reloaded in the same transaction. Returns the stored
 // outcome the caller reports. Cancellation is checked before the effects and
-// again immediately before commit. After commit nothing else is written.
-hook_admit :: proc(root: string, request: Hook_Request, decide: Hook_Decide, ctx: rawptr) -> (res: Hook_Result, err: Error) {
+// again immediately before commit. After commit nothing else is written. The
+// budget bounds lock retries, validation, migration and repair, and is checked
+// before each effect. A committed outcome is reported even past the budget.
+hook_admit :: proc(root: string, request: Hook_Request, decide: Hook_Decide, ctx: rawptr, budget := Budget{}) -> (res: Hook_Result, err: Error) {
+	when EVENTSTORE_FAULTS {
+		intrinsics.atomic_store(&expire_flag, 0)
+	}
 	req := request
 	if decide == nil || !hook_request_valid(&req) {
 		return {}, .Invalid_Input
 	}
 	h: Handle
-	if e := open_handle(&h, root, req.instance, .Write); e != .None {
+	if e := open_handle(&h, root, req.instance, .Write, nil, budget); e != .None {
 		return {}, e
 	}
 	defer close_handle(&h)
@@ -546,8 +567,8 @@ hook_admit :: proc(root: string, request: Hook_Request, decide: Hook_Decide, ctx
 	if fault("hook-before") {
 		return {}, .Full
 	}
-	if cancel_requested() {
-		return {}, .Cancelled
+	if e := halted(budget); e != .None {
+		return {}, e
 	}
 	if e := root_bound(&h); e != .None {
 		return {}, e
@@ -580,8 +601,8 @@ hook_admit :: proc(root: string, request: Hook_Request, decide: Hook_Decide, ctx
 		}
 		return res, .None
 	}
-	if cancel_requested() {
-		return {}, .Cancelled
+	if e := halted(budget); e != .None {
+		return {}, e
 	}
 	m := decision.mutation
 	if e := hook_apply(&h, &req, &facts, stored_keys, stored_outcomes, m); e != .None {
@@ -590,13 +611,15 @@ hook_admit :: proc(root: string, request: Hook_Request, decide: Hook_Decide, ctx
 	if fault("hook-write") {
 		return {}, .Full
 	}
-	if cancel_requested() {
-		return {}, .Cancelled
+	if e := halted(budget); e != .None {
+		return {}, e
 	}
-	if e := sql_execute(h.db, "COMMIT"); e != .None {
+	if e := commit(&h, "commit-hook"); e != .None {
 		// An ambiguous outcome is inspected before anything is reported.
-		rollback(&h)
 		finished = true
+		if !commit_ended(&h) {
+			return {}, e
+		}
 		want := m.seq if m.intake != .None else facts.relay.seq
 		seen, found, ierr := sql_int(h.db, "SELECT seq FROM hook_keys WHERE source=?1 AND replay_key=?2", []Arg{req.source, req.replay_key})
 		if ierr != .None || !found || seen != want {

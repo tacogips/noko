@@ -29,7 +29,9 @@ WITNESSES = ["modes_run", "retention_run", "reset_run", "incompatible_run", "leg
 THEOREMS = ["accepted_exact", "omitted_keeps_mode", "named_mode_needs_repository", "remote_ref_refused",
             "accepted_well_formed", "refusal_identity", "old_key_excluded"]
 HOST_TESTS = ["main.topic_paths_resolve_against_the_invocation_directory",
-              "main.topic_probe_refuses_missing_and_non_repository_roots"]
+              "main.topic_probe_refuses_missing_and_non_repository_roots",
+              "main.topic_child_is_collected_once_and_never_signalled_afterwards",
+              "main.topic_failed_signal_polls_for_an_exit_within_a_bound"]
 
 
 def main():

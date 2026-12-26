@@ -21,7 +21,7 @@ PROBLEM_HEIGHT :: f32(32)
 @(private)
 PANEL :: f32(176)
 @(private)
-BAR :: f32(56)
+BAR :: appshell.BAR_HEIGHT
 @(private)
 ROW :: f32(44)
 @(private)
@@ -38,7 +38,7 @@ KIND_KEEP :: u8(4)
 @(private)
 KIND_YES :: u8(5)
 
-// Marks the subject of a stop, which is a session; a row key is below 1<<56.
+// Marks the subject of a stop, which is a stop key; a row key is below 1<<56.
 @(private)
 STOP_SUBJECT :: u64(1) << 62
 
@@ -49,10 +49,13 @@ Screen_State :: struct {
 	scope:        instances.Scope,
 	identity:     instances.Text,
 	index:        int, // of the selection in the latest data, -1 none
+	indexed:      u64, // the list stamp index is of; -1 then means not listed
+	visits:       int, // rows compared to find the selection, counted in tests
 	ask:          screenfence.Ask,
+	ask_refused:  bool, // the hub had no room for the detail request
 	confirm:      decide.Confirm,
 	prompt_drawn: u64, // the subject whose prompt the last build drew
-	name:         instances.Text, // of the confirmed subject
+	name:         instances.Text, // label of the confirmed subject, or its identity
 	session:      u64, // of the confirmed stop
 	note:         [256]u8,
 	note_n:       int,
@@ -86,11 +89,22 @@ selected_index :: proc(s: ^Screen_State, data: ^Data) -> (int, bool) {
 }
 
 @(private)
+is_selected :: proc(s: ^Screen_State, data: ^Data, index: int) -> bool {
+	when ODIN_TEST {s.visits += 1}
+	row := &data.rows[index]
+	return row.scope == s.scope && row.identity == s.identity
+}
+
+// Rows of one stamp are the same rows, so the index, or its absence, stands.
+// Else the old place is tried before the list is searched.
+@(private)
 reindex :: proc(s: ^Screen_State, data: ^Data) {
+	if !s.has || data.stamp == s.indexed {return}
+	s.indexed = data.stamp
+	if s.index >= 0 && s.index < len(data.rows) && is_selected(s, data, s.index) {return}
 	s.index = -1
-	if !s.has {return}
-	for &row, i in data.rows {
-		if row.scope == s.scope && row.identity == s.identity {
+	for i in 0 ..< len(data.rows) {
+		if is_selected(s, data, i) {
 			s.index = i
 			return
 		}
@@ -114,11 +128,7 @@ is_live :: proc(v: ^appshell.View, subject: u64) -> bool {
 	data, ok := data_of(v)
 	if !ok || !data.detail.present {return false}
 	if subject & STOP_SUBJECT != 0 {
-		session := subject & ~STOP_SUBJECT
-		for run in data.detail.runs[:data.detail.run_count] {
-			if run.session == session {return execution.active(run.phase)}
-		}
-		return false
+		return data.stop != 0 && data.stop == subject & ~STOP_SUBJECT && newest_active(&data.detail)
 	}
 	index, opened := screenfence.key_open(subject, data.stamp, len(data.rows))
 	if !opened {return false}
@@ -143,6 +153,7 @@ step :: proc(s: ^Screen_State, e: decide.Confirm_Event) -> (changed: bool, send:
 // Asks the reader for the details of the selection when the rules say so.
 @(private)
 need :: proc(s: ^Screen_State, v: ^appshell.View) {
+	s.ask_refused = false
 	data, ok := data_of(v)
 	if !ok {return}
 	index, found := selected_index(s, data)
@@ -154,13 +165,21 @@ need :: proc(s: ^Screen_State, v: ^appshell.View) {
 	ticket, posted := appshell.view_post(v, VERB_SHOW, key)
 	if posted {
 		s.ask, _ = screenfence.ask_step(s.ask, {kind = .Posted, key = key, ticket = ticket})
+	} else {
+		s.ask_refused = true
 	}
 }
 
 @(private)
-list_area :: proc(v: ^appshell.View) -> ui.Rect {
+list_top :: proc(v: ^appshell.View) -> f32 {
 	top := HEADER
 	if appshell.view_problem(v) != "" {top += PROBLEM_HEIGHT}
+	return top
+}
+
+@(private)
+list_area :: proc(v: ^appshell.View) -> ui.Rect {
+	top := list_top(v)
 	return {v.area.left, v.area.top + top, v.area.width, max(v.area.height - top - PANEL - BAR, 0)}
 }
 
@@ -191,10 +210,24 @@ draw_row :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, area: 
 	appshell.frame_label(f, fmt.bprintf(text[:], "revision %d", row.revision), .Small, r.left + r.width - 128, baseline, 112, theme.ink_secondary)
 }
 
+// Only the space below the header and the problem line, and above the bar.
+@(private)
+panel_area :: proc(v: ^appshell.View) -> ui.Rect {
+	top := max(v.area.height - BAR - PANEL, list_top(v))
+	return {v.area.left, v.area.top + top, v.area.width, max(v.area.height - BAR - top, 0)}
+}
+
 @(private)
 draw_panel :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, data: ^Data) {
+	panel := panel_area(v)
+	if panel.height <= 0 || !appshell.frame_push_clip(f, panel) {return}
+	draw_detail(s, v, f, data, panel)
+	appshell.frame_pop_clip(f)
+}
+
+@(private)
+draw_detail :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, data: ^Data, panel: ui.Rect) {
 	theme := v.theme
-	panel := ui.Rect{v.area.left, v.area.top + max(v.area.height - BAR - PANEL, 0), v.area.width, PANEL}
 	x := panel.left + 24
 	width := panel.width - 48
 	appshell.frame_rect(f, {panel.left, panel.top, panel.width, 1}, theme.hairline)
@@ -233,39 +266,37 @@ draw_panel :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, data
 }
 
 @(private)
-button :: proc(f: ^appshell.Frame, r: ui.Rect, t: appshell.Target, text: string, fill, ink: ui.Color) -> bool {
-	before := f.label_count
-	added := appshell.frame_target(f, r, t, fill)
-	appshell.frame_label(f, text, .Strong, r.left + 16, r.top + 21, r.width - 24, ink)
-	return added && f.label_count > before
-}
-
-@(private)
 draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	theme := v.theme
-	bar := ui.Rect{v.area.left, v.area.top + max(v.area.height - BAR, 0), v.area.width, BAR}
+	bar := appshell.bar_area(v.area)
 	appshell.frame_rect(f, bar, theme.surface)
 	right := ui.Rect{bar.left + bar.width - 16 - BUTTON, bar.top + 12, BUTTON, 32}
-	left := ui.Rect{right.left - 8 - BUTTON, right.top, BUTTON, 32}
 	x := bar.left + 24
 	baseline := bar.top + 33
-	text: [320]u8
+	// The longest removal question: scope, a label and an identity.
+	text: [2 * instances.TEXT_BYTES + 64]u8
 	if armed(s) {
 		stopping := s.confirm.run & STOP_SUBJECT != 0
 		key := s.confirm.run & appshell.MAX_TARGET_KEY
-		before := f.label_count
-		prompt: string
+		question: string
 		if stopping {
-			prompt = fmt.bprintf(text[:], "Stop run %d of %s?", s.session, instances.text_string(&s.name))
+			question = fmt.bprintf(text[:], "Stop run %d of %s?", s.session, instances.text_string(&s.name))
+		} else if name, identity := instances.text_string(&s.name), instances.text_string(&s.identity); name != identity {
+			question = fmt.bprintf(text[:], "Remove %s instance \"%s\" (%s)?", scope_title(s.scope), name, identity)
 		} else {
-			prompt = fmt.bprintf(text[:], "Remove instance %s?", instances.text_string(&s.name))
+			// Selecting another instance withdraws the prompt: the selection is the subject.
+			question = fmt.bprintf(text[:], "Remove %s instance %s?", scope_title(s.scope), identity)
 		}
-		appshell.frame_label(f, prompt, .Strong, x, baseline, left.left - x - 16, theme.ink)
-		asked := f.label_count > before
-		yes := button(f, left, {KIND_YES, key}, "Yes, stop" if stopping else "Yes, remove", theme.coral, theme.ink_inverse)
-		// Exactly where the first button was, so a second click keeps.
-		keep := button(f, right, {KIND_KEEP, key}, "Keep", theme.subtle, theme.ink)
-		if asked && yes && keep {s.prompt_drawn = s.confirm.run}
+		prompt := appshell.Prompt {
+			question = question,
+			yes = "Yes, stop" if stopping else "Yes, remove",
+			// Exactly where the first button was, so a second click keeps.
+			keep = "Keep",
+			yes_to = {KIND_YES, key},
+			keep_to = {KIND_KEEP, key},
+		}
+		// The whole subject, with the stop tag the target key leaves out.
+		if appshell.frame_confirm(f, theme, bar, prompt) {s.prompt_drawn = s.confirm.run}
 		return
 	}
 	data, ok := data_of(v)
@@ -278,19 +309,16 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	index, found := selected_index(s, data)
 	if !found {return}
 	if newest_active(&data.detail) {
-		session := data.detail.runs[0].session
-		if session <= appshell.MAX_TARGET_KEY {
-			button(f, right, {KIND_STOP, session}, "Stop run", theme.pill, theme.ink_inverse)
+		if data.stop != 0 {
+			_ = appshell.frame_button(f, right, {KIND_STOP, data.stop}, "Stop run", 16, theme.pill, theme.ink_inverse)
 		}
 		return
 	}
-	button(f, right, {KIND_REMOVE, screenfence.key_make(data.stamp, index)}, "Remove", theme.pill, theme.ink_inverse)
+	_ = appshell.frame_button(f, right, {KIND_REMOVE, screenfence.key_make(data.stamp, index)}, "Remove", 16, theme.pill, theme.ink_inverse)
 }
 
 @(private)
-screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
-	s := (^Screen_State)(state)
-	s.prompt_drawn = 0
+draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	theme := v.theme
 	area := v.area
 	x := area.left + 24
@@ -327,6 +355,16 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 	} else if problem == "" {
 		appshell.frame_label(f, "Loading instances…", .Body, x, list.top + 27, width, theme.ink_secondary)
 	}
+}
+
+@(private)
+screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
+	s := (^Screen_State)(state)
+	s.prompt_drawn = 0
+	if appshell.frame_push_above_bar(f, v.area) {
+		draw_body(s, v, f)
+		appshell.frame_pop_clip(f)
+	}
 	draw_bar(s, v, f)
 }
 
@@ -335,10 +373,10 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 select_row :: proc(s: ^Screen_State, data: ^Data, index: int) -> bool {
 	row := &data.rows[index]
 	if s.has && row.scope == s.scope && row.identity == s.identity {
-		s.index = index
+		s.index, s.indexed = index, data.stamp
 		return false
 	}
-	s.has, s.scope, s.identity, s.index = true, row.scope, row.identity, index
+	s.has, s.scope, s.identity, s.index, s.indexed = true, row.scope, row.identity, index, data.stamp
 	s.note_n = 0
 	if armed(s) {step(s, {kind = .Back})}
 	return true
@@ -360,6 +398,8 @@ arm :: proc(s: ^Screen_State, data: ^Data, v: ^appshell.View, subject: u64, sess
 
 @(private)
 confirm_yes :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
+	// Only the prompt that is on screen now may be answered.
+	if s.prompt_drawn != s.confirm.run || !appshell.view_presented(v) {return false}
 	subject := s.confirm.run
 	changed, send := step(s, {kind = .Confirm, live = is_live(v, subject)})
 	if send {
@@ -393,8 +433,8 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 		if !found || t.key != screenfence.key_make(data.stamp, index) {return false}
 		return arm(s, data, v, t.key, 0)
 	case KIND_STOP:
-		if !detailed(s, data) || !newest_active(&data.detail) || data.detail.runs[0].session != t.key {return false}
-		return arm(s, data, v, t.key | STOP_SUBJECT, t.key)
+		if !detailed(s, data) || !newest_active(&data.detail) || data.stop == 0 || data.stop != t.key {return false}
+		return arm(s, data, v, t.key | STOP_SUBJECT, data.detail.runs[0].session)
 	case KIND_KEEP:
 		changed, _ := step(s, {kind = .Back})
 		return changed
@@ -491,6 +531,9 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 	case .Shown:
 		// Changes nothing that is drawn, so it asks for no rebuild.
 		if s.prompt_drawn != 0 {step(s, {kind = .Shown, run = s.prompt_drawn})}
+		// Other screens' results free the shared queue and tell this one nothing
+		// but a redraw: ask again here. A full hub is tried once per shown frame.
+		if s.ask_refused {need(s, v)}
 		return false
 	case .Hidden:
 		changed, _ := step(s, {kind = .Back})

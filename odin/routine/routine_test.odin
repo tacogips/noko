@@ -276,6 +276,25 @@ codec_round_trips_and_refuses_damage :: proc(t: ^testing.T) {
 	on, ook := encode_record(orphan, lone[:])
 	_, unowned := decode_record(lone[:on])
 	testing.expect(t, ook && !unowned)
+	// A deleted completion keeps its own time between the anchor and the update.
+	tomb := r
+	tomb.status, tomb.deleted, tomb.revision = .Completed, true, 3
+	tomb.updated_ms = tomb.anchor_ms + 3000
+	Case :: struct { completed: i64, deleted, valid: bool }
+	for c in ([]Case{
+		{tomb.anchor_ms, true, true}, {tomb.anchor_ms + 1000, true, true}, {tomb.updated_ms, true, true},
+		{tomb.anchor_ms - 1, true, false}, {tomb.updated_ms + 1, true, false},
+		{tomb.anchor_ms + 1000, false, false}, {tomb.updated_ms, false, true},
+	}) {
+		row := tomb
+		row.completed_ms, row.deleted = c.completed, c.deleted
+		raw: [RECORD_MAX]u8
+		rn, wrote := encode_record(row, raw[:])
+		kept, read_ok := decode_record(raw[:rn])
+		testing.expect(t, wrote)
+		testing.expect_value(t, read_ok, c.valid)
+		if c.valid { testing.expect(t, kept == row) }
+	}
 }
 
 @(test)

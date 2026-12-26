@@ -1,14 +1,14 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:mem"
 import "core:sys/posix"
 
 // Binding is supplied by the trusted host after independently hashing the
 // frozen definition and policy associated with the admitted plan.
 Binding :: struct {
- plan: ^fr.Plan,
+ plan: ^fc.Plan,
  identity: rs.Identity,
  mode: Image_Mode, // must equal the version of the selected image
  // Must equal the contract in the hashed image header. The zero value is the

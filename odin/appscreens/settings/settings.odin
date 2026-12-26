@@ -39,6 +39,9 @@ Profile_Part :: struct {
 }
 
 Workers_Part :: struct {
+	// Of the host the fields below were seen on: it changes when the port, the
+	// profile or the write grant does. 0: used up, no command is accepted.
+	stamp:     u64,
 	fault:     webhost.Workers_Fault,
 	profile:   [lw.PROFILE_MAX]u8, // the profile noko serve runs with
 	profile_n: int,
@@ -47,7 +50,7 @@ Workers_Part :: struct {
 }
 
 Data :: struct {
-	stamp:    u64, // changes exactly when profiles changes; from 1
+	stamp:    u64, // changes when profiles or the store behind them does; from 1
 	profiles: Profile_Part,
 	workers:  Workers_Part,
 }
@@ -55,9 +58,10 @@ Data :: struct {
 VERB_USE :: u8(1) // key: screenfence key of a profile
 VERB_REMOVE :: u8(2) // key: screenfence key of a profile
 VERB_COLOR :: u8(3) // key: key_make(stamp, int(color)), Light, Dark or System
-VERB_WORKERS :: u8(4) // key: enabled << 3 | count, count 1 to 4
-VERB_START :: u8(5) // key 0
-VERB_STOP :: u8(6) // key 0
+// The worker keys are screenfence keys of Workers_Part.stamp.
+VERB_WORKERS :: u8(4) // index: enabled << 3 | count, count 1 to 4
+VERB_START :: u8(5) // index 0
+VERB_STOP :: u8(6) // index 0
 
 Code :: enum u8 {
 	Done,
@@ -76,12 +80,14 @@ Code :: enum u8 {
 Store :: struct {
 	user:     rawptr,
 	observe:  proc(user: rawptr, home: string, out: ^screenprofiles.Observed),
-	diagnose: proc(user: rawptr, home, profile: string) -> (lc.Diagnosis, bool),
+	diagnose: proc(user: rawptr, home, profile: string) -> (lc.Diagnosis, lc.Locator, bool),
 	legacy:   proc(user: rawptr, home: string) -> bool,
 	change:   proc(user: rawptr, home: string, input: lc.Catalog_Input) -> lc.Catalog_Reason,
-	color:    proc(user: rawptr, home, profile: string, change: lc.Appearance_Change) -> lc.Reason,
+	// Writes only while the root still selects what seen names.
+	color:    proc(user: rawptr, home: string, seen: lc.Observed_Selection, color: lc.Color) -> lc.Reason,
 	workers:  proc(user: rawptr, home: string, s: ^webhost.Workers_Session) -> (ww.Snapshot, webhost.Workers_Fault),
-	command:  proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c: webhost.Workers_Command) -> webhost.Workers_Fault,
+	// Sends only to the host that seen names.
+	command:  proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c: webhost.Workers_Command, seen: webhost.Workers_Observation) -> webhost.Workers_Fault,
 }
 
 SCREEN :: appshell.Screen {

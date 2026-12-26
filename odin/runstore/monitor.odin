@@ -8,7 +8,7 @@ package runstore
 // pure: it owns no IO and never imports recovery. The host supplies the policy
 // digest, the image commitment and the canonical request commitment.
 
-import fr "../flowrun"
+import fc "../flowcore"
 import rs "../runstate"
 
 MONITOR_MAGIC :: "NOKOMON1"
@@ -168,7 +168,7 @@ monitor_valid :: proc(m: Monitor_Manifest, h: rs.Header) -> bool {
 	   m.root_limit != h.limit {return false}
 	if m.policy == (Digest{}) || m.grant == (Digest{}) {return false}
 	if m.check_ms == 0 || m.stall_ms == 0 || m.grace_ms == 0 || m.check_ms > m.stall_ms ||
-	   m.stall_ms >= m.deadline_ms || m.grace_ms > fr.MAX_DEADLINE_MS {return false}
+	   m.stall_ms >= m.deadline_ms || m.grace_ms > fc.MAX_DEADLINE_MS {return false}
 	if m.max_replacements > MONITOR_MAX_REPLACEMENTS || m.max_attempts != m.max_replacements + 1 {return false}
 	return m.max_revision >= 2 && m.max_revision <= MONITOR_MAX_REVISION
 }

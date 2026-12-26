@@ -1,9 +1,10 @@
 #+test
 package runstore
 
+import "core:mem"
 import "core:testing"
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 
 // Pure image tests of the window version. They build exact images in memory
 // with the production encoders and mutate bytes behind a valid chain only where
@@ -43,10 +44,56 @@ win_dispatch :: proc(h: rs.Header, revision: u64, key: rs.Key) -> rs.Record {
  return {identity = h.identity, expected = revision-1, revision = revision, event = {op = .Dispatch, key = key}}
 }
 
+// Refuses the `at`th allocation it sees and counts what is still owned.
 @(private)
-win_image :: proc(h: rs.Header, header_version: u16, frame_versions: []u16, records: []rs.Record) -> []u8 {
+Refuse_Nth :: struct {seen, at, live: int, backing: mem.Allocator}
+
+@(private)
+refuse_nth :: proc(
+ data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+ old_memory: rawptr, old_size: int, loc := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+ state := (^Refuse_Nth)(data)
+ #partial switch mode {
+ case .Alloc, .Alloc_Non_Zeroed:
+  state.seen += 1
+  if state.seen == state.at {return nil, .Out_Of_Memory}
+  out, err := state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, loc)
+  if err == nil {state.live += 1}
+  return out, err
+ case .Free:
+  if old_memory != nil {state.live -= 1}
+ }
+ return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// A buffer of `size` bytes that starts as src, for a test that damages it. The
+// caller owns it and frees it with `a`. False leaves nothing behind.
+@(private)
+win_buffer :: proc(size: int, src: []u8, a := context.allocator) -> (out: []u8, ok: bool) {
+ buf, err := make([]u8, size, a)
+ if err != nil {return nil, false}
+ copy(buf, src)
+ return buf, true
+}
+
+// The same setup with its one allocation refused: reported before any use.
+@(private)
+win_buffer_refused :: proc(t: ^testing.T, size: int, src: []u8, loc := #caller_location) {
+ state := Refuse_Nth{at = 1, backing = context.allocator}
+ out, ok := win_buffer(size, src, mem.Allocator{refuse_nth, &state})
+ testing.expect(t, !ok && out == nil, "a refused buffer was reported as built", loc = loc)
+ testing.expect(t, state.seen == 1 && state.live == 0, "the allocation was not refused", loc = loc)
+}
+
+// The caller owns the image and frees it with `a`. False leaves nothing behind.
+@(private)
+win_image :: proc(
+ h: rs.Header, header_version: u16, frame_versions: []u16, records: []rs.Record, a := context.allocator,
+) -> (out: []u8, ok: bool) {
  header, _ := encode_header_version(h, header_version)
- image := make([]u8, HEADER_BYTES+len(records)*FRAME_BYTES+SEAL_BYTES)
+ image, err := make([]u8, HEADER_BYTES+len(records)*FRAME_BYTES+SEAL_BYTES, a)
+ if err != nil {return nil, false}
  copy(image[:HEADER_BYTES], header[:])
  prior: Digest
  copy(prior[:], header[112:])
@@ -58,35 +105,60 @@ win_image :: proc(h: rs.Header, header_version: u16, frame_versions: []u16, reco
  }
  seal, _ := encode_seal(u64(len(records)+1), prior)
  copy(image[HEADER_BYTES+len(records)*FRAME_BYTES:], seal[:])
- return image
+ return image, true
 }
 
+// made is false when the image could not be built; nothing was validated then.
 @(private)
-win_valid :: proc(h: rs.Header, records: []rs.Record, window := true) -> bool {
- versions := make([]u16, len(records))
- defer delete(versions)
+win_check :: proc(h: rs.Header, records: []rs.Record, window: bool, a := context.allocator) -> (valid, made: bool) {
+ versions, err := make([]u16, len(records), a)
+ if err != nil {return false, false}
+ defer delete(versions, a)
  version := IMAGE_VERSION_WINDOW if window else IMAGE_VERSION_NORMAL
  for i in 0..<len(versions) {versions[i] = version}
- image := win_image(h, version, versions, records)
- defer delete(image)
+ image, built := win_image(h, version, versions, records, a)
+ if !built {return false, false}
+ defer delete(image, a)
  _, summary, ok := validate_image_envelope(image, 0, {})
- return ok && summary.mode == (Image_Mode.Window if window else Image_Mode.Normal) && summary.revision == u64(len(records)+1)
+ return ok && summary.mode == (Image_Mode.Window if window else Image_Mode.Normal) && summary.revision == u64(len(records)+1), true
+}
+
+// A setup failure fails the test, so a negative expectation cannot pass on it.
+@(private)
+win_valid :: proc(t: ^testing.T, h: rs.Header, records: []rs.Record, window := true, loc := #caller_location) -> bool {
+ valid, made := win_check(h, records, window)
+ testing.expect(t, made, "the image was not built", loc = loc)
+ return valid
 }
 
 // Chain digest of one frame over its first 1056 bytes, as the real format does.
 @(private)
-win_chain :: proc(prior: Digest, body: []u8) -> Digest {
- buf := make([]u8, len(prior)+len(body))
- defer delete(buf)
+win_chain :: proc(prior: Digest, body: []u8, a := context.allocator) -> (Digest, bool) {
+ buf, err := make([]u8, len(prior)+len(body), a)
+ if err != nil {return {}, false}
+ defer delete(buf, a)
  p := prior
  copy(buf[:len(p)], p[:])
  copy(buf[len(p):], body)
- return hash_bytes(buf)
+ return hash_bytes(buf), true
 }
 
 @(test)
 window_versions_are_distinct_and_bound_into_digests :: proc(t: ^testing.T) {
  h := win_header()
+ // Each setup allocation refused in turn: reported, and nothing stays owned.
+ one := [1]rs.Record{win_route(h, 2, 2, 2)}
+ for at in 1 ..= 2 {
+  state := Refuse_Nth{at = at, backing = context.allocator}
+  valid, made := win_check(h, one[:], true, mem.Allocator{refuse_nth, &state})
+  testing.expectf(t, !made && !valid && state.seen == at && state.live == 0, "allocation %d", at)
+ }
+ refused := Refuse_Nth{at = 1, backing = context.allocator}
+ none, built := win_image(h, IMAGE_VERSION_WINDOW, nil, nil, mem.Allocator{refuse_nth, &refused})
+ testing.expect(t, !built && none == nil && refused.live == 0)
+ refused = {at = 1, backing = context.allocator}
+ nothing, chained := win_chain({}, one[0].identity.definition[:], mem.Allocator{refuse_nth, &refused})
+ testing.expect(t, !chained && nothing == (Digest{}) && refused.live == 0)
  normal, ok1 := encode_header(h)
  window, ok2 := encode_window_header(h)
  testing.expect(t, ok1 && ok2)
@@ -148,7 +220,8 @@ window_versions_are_distinct_and_bound_into_digests :: proc(t: ^testing.T) {
   testing.expect(t, !ok5)
   other := f2
   put_le(other[8:10], u64(version))
-  chain := win_chain(prior, other[:1056])
+  chain, linked := win_chain(prior, other[:1056])
+  if !testing.expect(t, linked) {return}
   copy(other[1056:], chain[:])
   _, good = verify_frame_version(other[:], prior, IMAGE_VERSION_WINDOW)
   testing.expect(t, !good)
@@ -164,31 +237,31 @@ window_route_counts_and_capacities :: proc(t: ^testing.T) {
  for n in counts {
   for c in u32(1)..=2 {
    records := [1]rs.Record{win_route(h, 2, n, c)}
-   testing.expectf(t, win_valid(h, records[:]), "window n=%d c=%d", n, c)
+   testing.expectf(t, win_valid(t, h, records[:]), "window n=%d c=%d", n, c)
    // The old version keeps its own bounds exactly.
    legacy := n >= 1 && n <= 8 && c <= n
-   testing.expectf(t, win_valid(h, records[:], false) == legacy, "normal n=%d c=%d", n, c)
+   testing.expectf(t, win_valid(t, h, records[:], false) == legacy, "normal n=%d c=%d", n, c)
   }
  }
  bad := [?][2]u32{{255, 1}, {255, 2}, {256, 1}, {1, 0}, {1, 3}, {254, 3}, {max(u32), 1}}
  for pair in bad {
   records := [1]rs.Record{win_route(h, 2, pair[0], pair[1])}
-  testing.expectf(t, !win_valid(h, records[:]), "n=%d c=%d", pair[0], pair[1])
+  testing.expectf(t, !win_valid(t, h, records[:]), "n=%d c=%d", pair[0], pair[1])
  }
  // Worker and join must differ, stay below the step bound and the route must
  // not name a next step.
  variants := [4]rs.Record{win_route(h, 2, 2, 2), win_route(h, 2, 2, 2), win_route(h, 2, 2, 2), win_route(h, 2, 2, 2)}
  variants[0].route.join = variants[0].route.worker
- variants[1].route.worker = fr.MAX_STEPS
- variants[2].route.join = fr.MAX_STEPS
+ variants[1].route.worker = fc.MAX_STEPS
+ variants[2].route.join = fc.MAX_STEPS
  variants[3].route.next = 1
  for v, i in variants {
   records := [1]rs.Record{v}
-  testing.expectf(t, !win_valid(h, records[:]), "variant %d", i)
+  testing.expectf(t, !win_valid(t, h, records[:]), "variant %d", i)
  }
  // A second fanout route never verifies, even with the same shape.
  twice := [2]rs.Record{win_route(h, 2, 2, 2), win_route(h, 3, 2, 2)}
- testing.expect(t, !win_valid(h, twice[:]))
+ testing.expect(t, !win_valid(t, h, twice[:]))
 }
 
 @(test)
@@ -198,19 +271,19 @@ window_keys_use_pinned_count_and_tagged_join :: proc(t: ^testing.T) {
  for n in ([3]u32{9, 254, 1}) {
   last := n-1
   ok := [2]rs.Record{win_route(h, 2, n, 2), win_dispatch(h, 3, win_key(h, 2, WIN_WORKER, 1, last, 3))}
-  testing.expectf(t, win_valid(h, ok[:]), "last index n=%d", n)
+  testing.expectf(t, win_valid(t, h, ok[:]), "last index n=%d", n)
   past := [2]rs.Record{win_route(h, 2, n, 2), win_dispatch(h, 3, win_key(h, 2, WIN_WORKER, 1, n, 3))}
-  testing.expectf(t, !win_valid(h, past[:]), "index past n=%d", n)
+  testing.expectf(t, !win_valid(t, h, past[:]), "index past n=%d", n)
   join := [2]rs.Record{win_route(h, 2, n, 2), win_dispatch(h, 3, win_key(h, 2, WIN_JOIN, 1, 0, 3))}
-  testing.expectf(t, win_valid(h, join[:]), "join n=%d", n)
+  testing.expectf(t, win_valid(t, h, join[:]), "join n=%d", n)
   join_item := [2]rs.Record{win_route(h, 2, n, 2), win_dispatch(h, 3, win_key(h, 2, WIN_JOIN, 1, 1, 3))}
-  testing.expectf(t, !win_valid(h, join_item[:]), "join item n=%d", n)
+  testing.expectf(t, !win_valid(t, h, join_item[:]), "join item n=%d", n)
  }
  // Zero items has no worker key at all, but the join still has item zero.
  empty_worker := [2]rs.Record{win_route(h, 2, 0, 1), win_dispatch(h, 3, win_key(h, 2, WIN_WORKER, 1, 0, 3))}
- testing.expect(t, !win_valid(h, empty_worker[:]))
+ testing.expect(t, !win_valid(t, h, empty_worker[:]))
  empty_join := [2]rs.Record{win_route(h, 2, 0, 1), win_dispatch(h, 3, win_key(h, 2, WIN_JOIN, 1, 0, 3))}
- testing.expect(t, win_valid(h, empty_join[:]))
+ testing.expect(t, win_valid(t, h, empty_join[:]))
  // Wrong wave, a third step in the wave, a wave key before the route, and a
  // pinned step outside the wave.
  other := [4]rs.Record{
@@ -221,13 +294,13 @@ window_keys_use_pinned_count_and_tagged_join :: proc(t: ^testing.T) {
  }
  for r, i in other {
   records := [2]rs.Record{win_route(h, 2, 9, 2), r}
-  testing.expectf(t, !win_valid(h, records[:]), "other %d", i)
+  testing.expectf(t, !win_valid(t, h, records[:]), "other %d", i)
  }
  early := [1]rs.Record{win_dispatch(h, 2, win_key(h, 2, WIN_WORKER, 1, 0, 1))}
- testing.expect(t, !win_valid(h, early[:]))
+ testing.expect(t, !win_valid(t, h, early[:]))
  // The wave must be an earlier serial than the key.
  same := [2]rs.Record{win_route(h, 2, 9, 2), win_dispatch(h, 3, win_key(h, 1, WIN_WORKER, 1, 0, 3))}
- testing.expect(t, !win_valid(h, same[:]))
+ testing.expect(t, !win_valid(t, h, same[:]))
 }
 
 @(test)
@@ -236,13 +309,13 @@ normal_images_keep_index_eight_and_count_bounds :: proc(t: ^testing.T) {
  route := win_route(h, 2, 8, 2)
  seven := [2]rs.Record{route, win_dispatch(h, 3, win_key(h, 2, WIN_WORKER, 1, 7, 3))}
  eight := [2]rs.Record{route, win_dispatch(h, 3, win_key(h, 2, WIN_WORKER, 1, 8, 3))}
- testing.expect(t, win_valid(h, seven[:], false))
- testing.expect(t, !win_valid(h, eight[:], false))
+ testing.expect(t, win_valid(t, h, seven[:], false))
+ testing.expect(t, !win_valid(t, h, eight[:], false))
  // The same bytes are accepted by the window version only with a pinned count.
- testing.expect(t, !win_valid(h, eight[:]))
+ testing.expect(t, !win_valid(t, h, eight[:]))
  nine := [2]rs.Record{win_route(h, 2, 9, 2), win_dispatch(h, 3, win_key(h, 2, WIN_WORKER, 1, 8, 3))}
- testing.expect(t, win_valid(h, nine[:]))
- testing.expect(t, !win_valid(h, nine[:], false))
+ testing.expect(t, win_valid(t, h, nine[:]))
+ testing.expect(t, !win_valid(t, h, nine[:], false))
 }
 
 @(test)
@@ -258,7 +331,8 @@ window_mixed_versions_forged_counts_and_checksums_fail :: proc(t: ^testing.T) {
  }
  for v, i in versions {
   frames := [2]u16{v[1], v[2]}
-  image := win_image(h, v[0], frames[:], records[:])
+  image, built := win_image(h, v[0], frames[:], records[:])
+  if !testing.expect(t, built) {return}
   _, _, ok := validate_image_envelope(image, 0, {})
   delete(image)
   testing.expectf(t, ok == (i == 0), "mixed %d", i)
@@ -267,33 +341,39 @@ window_mixed_versions_forged_counts_and_checksums_fail :: proc(t: ^testing.T) {
  // Cross wire: a header of an unassigned or monitored version (2, 4) carries a
  // valid integrity hash over otherwise perfect window frames.
  for other_version in ([2]u16{2, 4}) {
-  crossed := win_image(h, other_version, frames[:], records[:])
+  crossed, built := win_image(h, other_version, frames[:], records[:])
+  if !testing.expect(t, built) {return}
   _, _, crossed_ok := validate_image_envelope(crossed, 0, {})
   delete(crossed)
   testing.expectf(t, !crossed_ok, "header version %d", other_version)
  }
- image := win_image(h, IMAGE_VERSION_WINDOW, frames[:], records[:])
+ image, built := win_image(h, IMAGE_VERSION_WINDOW, frames[:], records[:])
+ if !testing.expect(t, built) {return}
  defer delete(image)
  _, _, ok := validate_image_envelope(image, 0, {})
  testing.expect(t, ok)
  // Any single flipped byte fails, including the version bytes of a frame.
+ win_buffer_refused(t, len(image), image)
  for offset in 0..<len(image) {
-  copied := make([]u8, len(image))
-  copy(copied, image)
+  copied, made := win_buffer(len(image), image)
+  if !testing.expect(t, made) {return}
   copied[offset] ~= 1
   _, _, flipped := validate_image_envelope(copied, 0, {})
   delete(copied)
   if !testing.expectf(t, !flipped, "byte %d", offset) {break}
  }
  // Trailing data and truncation never verify.
- longer := make([]u8, len(image)+1)
+ win_buffer_refused(t, len(image)+1, image)
+ longer, grown := win_buffer(len(image)+1, image)
+ if !testing.expect(t, grown) {return}
  defer delete(longer)
- copy(longer, image)
  _, _, ok = validate_image_envelope(longer, 0, {})
  testing.expect(t, !ok)
  _, _, ok = validate_image_envelope(image[:len(image)-1], 0, {})
  testing.expect(t, !ok)
  // Rehashed forgeries behind a valid chain.
+ forged_size := HEADER_BYTES+2*FRAME_BYTES+SEAL_BYTES
+ win_buffer_refused(t, forged_size, image[:HEADER_BYTES])
  for variant in 0..<9 {
   r := records[1]
   body := write_record_body(r)
@@ -315,8 +395,8 @@ window_mixed_versions_forged_counts_and_checksums_fail :: proc(t: ^testing.T) {
   f1, d1, _ := encode_frame_version(route_body[:], prior, IMAGE_VERSION_WINDOW)
   f2, d2, _ := encode_frame_version(body[:], d1, IMAGE_VERSION_WINDOW)
   seal, _ := encode_seal(3, d2)
-  forged := make([]u8, HEADER_BYTES+2*FRAME_BYTES+SEAL_BYTES)
-  copy(forged[:HEADER_BYTES], header[:])
+  forged, forged_made := win_buffer(forged_size, header[:])
+  if !testing.expect(t, forged_made) {return}
   copy(forged[HEADER_BYTES:], f1[:])
   copy(forged[HEADER_BYTES+FRAME_BYTES:], f2[:])
   copy(forged[HEADER_BYTES+2*FRAME_BYTES:], seal[:])
@@ -332,7 +412,7 @@ window_wrong_run_and_noncanonical_fields_fail :: proc(t: ^testing.T) {
  route := win_route(h, 2, 9, 2)
  good_key := win_key(h, 2, WIN_WORKER, 1, 3, 3)
  control := [2]rs.Record{route, win_dispatch(h, 3, good_key)}
- testing.expect(t, win_valid(h, control[:]))
+ testing.expect(t, win_valid(t, h, control[:]))
  for variant in 0..<7 {
   r := win_dispatch(h, 3, good_key)
   switch variant {
@@ -345,14 +425,14 @@ window_wrong_run_and_noncanonical_fields_fail :: proc(t: ^testing.T) {
   case 6: r.issued[1] = good_key // slot beyond the count
   }
   records := [2]rs.Record{route, r}
-  testing.expectf(t, !win_valid(h, records[:]), "variant %d", variant)
+  testing.expectf(t, !win_valid(t, h, records[:]), "variant %d", variant)
  }
  // Any record after a terminal record is refused.
  stop := rs.Record{identity = h.identity, expected = 2, revision = 3, event = {op = .Stop, reason = .Cancel},
   terminal = {identity = h.identity, revision = 3, cause = .Cancelled, used = 1}}
  after := rs.Record{identity = h.identity, expected = 3, revision = 4, event = {op = .Poll}}
- testing.expect(t, win_valid(h, []rs.Record{route, stop}))
- testing.expect(t, !win_valid(h, []rs.Record{route, stop, after}))
+ testing.expect(t, win_valid(t, h, []rs.Record{route, stop}))
+ testing.expect(t, !win_valid(t, h, []rs.Record{route, stop, after}))
 }
 
 @(test)
@@ -389,7 +469,7 @@ window_terminal_receipt_and_issue_keys_are_checked :: proc(t: ^testing.T) {
    r.closed[0] = rs.Receipt{ticket = key.ticket, attempt = 3, revision = 3, disposition = .Unlaunched}
   }
   records := [2]rs.Record{route, r}
-  testing.expectf(t, win_valid(h, records[:]) == want, "variant %d", variant)
+  testing.expectf(t, win_valid(t, h, records[:]) == want, "variant %d", variant)
  }
 }
 
@@ -456,9 +536,9 @@ window_overflow_closure_is_gated_to_the_canonical_window_shape :: proc(t: ^testi
   r := good
   switch variant {
   case 0: r.event.outcome = .Failed
-  case 1: r.has_route, r.route = true, fr.Route{kind = .Sink}
+  case 1: r.has_route, r.route = true, fc.Route{kind = .Sink}
   case 2: r.closed[0].output.size = 0
-  case 3: r.closed[0].output.size = fr.MAX_TEXT_BYTES + 1
+  case 3: r.closed[0].output.size = fc.MAX_TEXT_BYTES + 1
   case 4: r.closed[0].output.hash = {}
   case 5: r.closed[0].attempt = 18 // no closure matches the event
   case 6: r.terminal.cause = .Cancelled

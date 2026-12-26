@@ -2,6 +2,7 @@
 // each answer, the two headers of an answer, and the loop over the parts.
 package connector_googledocs
 
+import "core:mem"
 import "core:strings"
 import transport "../transport"
 
@@ -52,19 +53,6 @@ upload_next :: proc "contextless" (u: Upload, end: u64, complete: bool, acked: u
 	return next, .Again
 }
 
-// The value of a header and how often it occurs: none and twice differ.
-// lifetime: value borrows the response.
-@(private)
-one_header :: proc(r: ^transport.Response, name: string) -> (value: string, count: int) {
-	for f in r.inner.head.fields {
-		if strings.equal_fold(f.name, name) {
-			value = strings.trim(f.value, " \t")
-			count += 1
-		}
-	}
-	return
-}
-
 // The number of bytes that "bytes=0-LAST" reports; none without the header.
 @(private)
 acked_bytes :: proc(value: string, count: int) -> (u64, bool) {
@@ -89,21 +77,44 @@ session_host :: proc(url: string) -> (string, bool) {
 	return "", false
 }
 
-// The session address of an upload, owned by the holder (delete).
+// The session addresses of an upload. Each is a private capability, so all of
+// them are kept to check the answer and are wiped on release. An address is at
+// most URL_LIMIT bytes, and upload_next allows fewer than MAX_PARTS moves.
 @(private)
 Address :: struct {
-	url:  string,
-	host: string, // a constant
+	url:   string, // the current one; borrows history
+	host:  string, // a constant
+	known: [dynamic]string, // owned copies, in the order they were given
 }
 
-// Replaces the address by a copy of url; the old one stays on failure.
+// Makes a copy of url the current address; the old one stays on failure.
 @(private)
 address_set :: proc(a: ^Address, url, host: string) -> bool {
-	copy, err := strings.clone(url)
+	if url == a.url {
+		a.host = host
+		return true
+	}
+	made, err := strings.clone(url)
 	if err != nil {return false}
-	delete(a.url)
-	a.url, a.host = copy, host
+	if _, aerr := append(&a.known, made); aerr != nil {
+		address_wipe(made)
+		return false
+	}
+	a.url, a.host = made, host
 	return true
+}
+
+@(private)
+address_wipe :: proc(url: string) {
+	mem.zero_explicit(raw_data(url), len(url))
+	delete(url)
+}
+
+@(private)
+address_destroy :: proc(a: ^Address) {
+	for url in a.known {address_wipe(url)}
+	delete(a.known)
+	a^ = {}
 }
 
 // Opens the session: the metadata goes out, the address comes back. No file
@@ -113,7 +124,7 @@ start_upload :: proc(s: ^Session, url: string, metadata: []u8, total: u64, a: ^A
 	sent, o := fetch(s, {kind = .Start, url = url, host = DRIVE_HOST, body = metadata, total = total})
 	if o.status != .Ok {return o}
 	defer transport.response_destroy(&sent.response)
-	location, count := one_header(&sent.response, "Location")
+	location, count := transport.header_counted(&sent.response, "Location")
 	host, ok := session_host(location)
 	if count != 1 || !ok {return {status = .Response_Invalid}}
 	if !address_set(a, location, host) {return {status = .Memory}}
@@ -125,7 +136,7 @@ start_upload :: proc(s: ^Session, url: string, metadata: []u8, total: u64, a: ^A
 run_upload :: proc(s: ^Session, url: string, metadata, data: []u8, out: ^strings.Builder) -> Outcome {
 	total := u64(len(data))
 	address: Address
-	defer delete(address.url)
+	defer address_destroy(&address)
 	if o := start_upload(s, url, metadata, total, &address); o.status != .Ok {return o}
 	u := Upload{total = total}
 	// upload_next allows at most MAX_PARTS answers, so the loop ends.
@@ -148,25 +159,27 @@ run_upload :: proc(s: ^Session, url: string, metadata, data: []u8, out: ^strings
 		acked: u64
 		location: string // lifetime: sent.response, destroyed at the end of this turn
 		host: string
+		bad_location := false
 		if !complete {
-			range, ranges := one_header(&sent.response, "Range")
+			range, ranges := transport.header_counted(&sent.response, "Range")
 			got, ok := acked_bytes(range, ranges)
 			if !ok {return {status = .Response_Invalid}}
 			acked = got
-			moved, count := one_header(&sent.response, "Location")
+			moved, count := transport.header_counted(&sent.response, "Location")
 			if count > 0 {
 				name, valid := session_host(moved)
-				if count != 1 || !valid {return {status = .Response_Invalid}}
-				location, host = moved, name
+				bad_location = count != 1 || !valid
+				if !bad_location {location, host = moved, name}
 			}
 		}
 		next, step := upload_next(u, end, complete, acked)
 		switch step {
 		case .Again:
+			if bad_location {return {status = .Response_Invalid}}
 			u = next
 			if location != "" && !address_set(&address, location, host) {return {status = .Memory}}
 		case .Done:
-			return finish_change(s, &sent, out)
+			return finish_change(s, &sent, out, address.known[:])
 		case .Unknown:
 			return {status = .Outcome_Unknown}
 		case .Invalid:

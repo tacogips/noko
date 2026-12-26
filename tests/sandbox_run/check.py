@@ -264,6 +264,17 @@ def closed_reader(c):
         equal(process.wait(timeout=PROCESS_LIMIT), 7, f"closed {stream}")
 
 
+def unwritable_output(c):
+    """A sink that refuses the write: one warning, and the command's status."""
+    blocked = c.work / "read-only"
+    blocked.write_bytes(b"")
+    with blocked.open("rb") as stdout:
+        process = c.start(("--", "/bin/sh", "-c", "echo lost; exit 7"), stdout=stdout)
+        _, err = process.communicate(timeout=PROCESS_LIMIT)
+    equal((process.returncode, err), (7, b"sandbox warning: some output was lost\n"), "unwritable output")
+    equal(blocked.read_bytes(), b"", "the sink")
+
+
 # Replaces itself with its arguments, two signals ignored.
 IGNORING = ("import os, signal, sys\n"
             "for s in (signal.SIGCHLD, signal.SIGHUP): signal.signal(s, signal.SIG_IGN)\n"
@@ -333,7 +344,8 @@ def plugin_caller(c):
 
 CASES = [writes_need_a_grant, reads_need_a_grant, exec_from_writable, network, environment, environment_names,
          reserved_refused, credential_overlap, exit_codes, time_limit, background_child, cancelled, slow_reader,
-         closed_reader, inherited_signals, empty_input, folder_removed, refused_backends, usage, plugin_caller]
+         closed_reader, unwritable_output, inherited_signals, empty_input, folder_removed, refused_backends, usage,
+         plugin_caller]
 
 
 def run_cases(program, prefix, directory):

@@ -391,7 +391,11 @@ def stage_external_visibility():
                   "ENOTDIR", "ELOOP", "Fullsync_Cmd", "native_write",
                   "native_snapshot", "native_arm", "native_disarm",
                   "native_signalled", "native_wait", "native_now", "native_boot",
-                  "native_platform", "driver_barrier_value", "RUNHOST_DRIVER"]
+                  "native_platform", "driver_barrier_value", "RUNHOST_DRIVER",
+                  "Input_Set", "Inputs", "Input_Error", "MAX_INPUT_BINDINGS",
+                  "MAX_INPUT_DEPENDENCIES", "input_add_binding",
+                  "input_add_dependency", "input_view", "check_inputs",
+                  "source_open", "source_run_caps"]
     refs = "\n".join(f"\t_ = runhost.{n}" for n in leak_names)
     (leak_dir / "main.odin").write_text(
         probe_import
@@ -713,6 +717,7 @@ def build_and_test_stages():
 
     def stores():
         odin_test("runstore-native", ROOT / "odin/runstore", "none")
+        odin_test("flowcore-native", ROOT / "odin/flowcore", "none")
         odin_test("flowrun-native", ROOT / "odin/flowrun", "none",
                   "-custom-attribute:raven_checked,raven_wrap")
 
@@ -810,25 +815,22 @@ def main():
                            "--forbid", "odin/flowapi", "--forbid", "odin/cmd"])
     # flowrun reaches planhost through flowgraph, so the closure cannot forbid
     # it. Runhost may import only the pure planhost package, as
-    # `import ph "../planhost"`, and only from the files listed here. admit.odin
-    # is the admission boundary. The other files were added by the accepted
-    # input-binding and catalog work (merge a89b738), which shares planhost's
-    # input value types; the list stays exact. Nothing else, no CLI or cmd.
-    importers = {"admit.odin", "types.odin", "execute.odin", "parse_catalog.odin",
-                 "catalog_edges_darwin_test.odin", "catalog_host_darwin_test.odin"}
+    # `import ph "../planhost"`, and only from admit.odin, the admission
+    # boundary. The rest of the package uses its package-private aliases.
+    # Nothing else, no CLI or cmd.
     direct = []
     for p in sorted((ROOT / "odin" / "runhost").rglob("*.odin")):
         for m in re.finditer(r'^\s*(?:import|foreign\s+import)\s+(?:\w+\s+)?"([^"]*)"', p.read_text(), re.M):
             path = m.group(1)
             if not re.search(r'(?:^|/)(?:planhost|cmd|flowapi)(?:/|$)', path):
                 continue
-            if p.name in importers and p.parent == ROOT / "odin" / "runhost" and path == "../planhost":
+            if p == ROOT / "odin" / "runhost" / "admit.odin" and path == "../planhost":
                 continue
             direct.append(p.name + ":" + path)
     admit = ROOT / "odin" / "runhost" / "admit.odin"
     has_admit = admit.is_file() and re.search(r'^import\s+ph\s+"\.\./planhost"\s*$', admit.read_text(), re.M)
     note("deps-runhost-direct", not direct and bool(has_admit),
-         "runhost imports only pure planhost from the listed files" if not direct and has_admit
+         "runhost imports only pure planhost from admit.odin" if not direct and has_admit
          else "forbidden or missing direct import: " + ", ".join(direct or ["admit.odin ../planhost"]))
     stage("deps-noko", [sys.executable, "-B",
                         ".agents/skills/odin-package-design/scripts/deps.py",

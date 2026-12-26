@@ -1455,3 +1455,109 @@ bound_operations_balance_allocations_and_descriptors_on_every_path :: proc(t: ^t
 	testing.expect_value(t, len(track.bad_free_array), 0)
 	testing.expect_value(t, b_next_fd(), fds)
 }
+
+// Failed COMMITs need the fault build; set_fault is in store_darwin_test.odin.
+when EVENTSTORE_FAULTS {
+	@(test)
+	bound_commits_that_cannot_be_ended_report_no_success_and_retry_once :: proc(t: ^testing.T) {
+		defer clear_fault()
+		// Receive.
+		root := b_default(t)
+		set_fault("stuck@commit-receive")
+		none := b_receive(t, root, FEED, "e1", 1, "hello")
+		clear_fault()
+		testing.expect(t, none.err == .Storage && !none.found)
+		rec := b_receive(t, root, FEED, "e1", 1, "hello")
+		testing.expect(t, rec.err == .None && !rec.duplicate)
+		tg := b_target(rec, FEED, "e1")
+
+		// Issue: nothing is staged or linked.
+		set_fault("stuck@commit-issue")
+		issue := b_deliver(root, tg, 1)
+		clear_fault()
+		testing.expect_value(t, issue.err, Error.Storage)
+		testing.expect_value(t, b_entries(root, SINK_ONE_DIR), 0)
+		still := b_replay(root, FEED, "e1")
+		testing.expect(t, still.phase == .Pending && still.revision == 1)
+
+		// Arm: the issue is durable, the stage is removed and nothing is linked.
+		set_fault("stuck@commit-arm")
+		arm := b_deliver(root, tg, 1)
+		clear_fault()
+		testing.expect_value(t, arm.err, Error.Storage)
+		testing.expect_value(t, b_entries(root, SINK_ONE_DIR), 0)
+		issued := b_replay(root, FEED, "e1")
+		testing.expect(t, issued.phase == .Issued && !issued.armed && issued.revision == 2)
+		lost := b_deliver(root, tg, 2)
+		testing.expect(t, lost.err == .Uncertain && lost.revision == 3)
+
+		// Marking the lost owner and granting the retry fail the same way.
+		set_fault("stuck@commit-reconcile")
+		refused := b_reconcile(root, tg, 3, .Retry)
+		clear_fault()
+		testing.expect_value(t, refused.err, Error.Storage)
+		testing.expect(t, b_replay(root, FEED, "e1").phase == .Uncertain)
+		granted := b_reconcile(root, tg, 3, .Retry)
+		b_want(t, granted, .None, .Pending)
+
+		// Mark: the link exists, and is confirmed later without a second one.
+		set_fault("stuck@commit-mark")
+		mark := b_deliver(root, tg, granted.revision)
+		clear_fault()
+		testing.expect_value(t, mark.err, Error.Uncertain)
+		testing.expect(t, !mark.found)
+		linked := b_replay(root, FEED, "e1")
+		testing.expect(t, linked.phase == .Issued && linked.armed && !linked.published)
+		testing.expect_value(t, b_entries(root, SINK_ONE_DIR), 1)
+		set_fault("stuck@commit-uncertain")
+		unmarked := b_deliver(root, tg, linked.revision)
+		clear_fault()
+		testing.expect_value(t, unmarked.err, Error.Storage)
+		testing.expect_value(t, b_replay(root, FEED, "e1").revision, linked.revision)
+		marked := b_deliver(root, tg, linked.revision)
+		testing.expect_value(t, marked.err, Error.Uncertain)
+
+		// Confirmation.
+		set_fault("stuck@commit-ack")
+		ack0 := b_ack(root, tg, marked.revision)
+		clear_fault()
+		testing.expect_value(t, ack0.err, Error.Storage)
+		testing.expect_value(t, b_replay(root, FEED, "e1").committed, 0)
+		ack1 := b_ack(root, tg, marked.revision)
+		b_want(t, ack1, .None, .Confirmed)
+		testing.expect_value(t, ack1.committed, 1)
+		testing.expect_value(t, b_entries(root, SINK_ONE_DIR), 1)
+	}
+
+	@(test)
+	durable_bound_commits_reported_failed_recover_once :: proc(t: ^testing.T) {
+		defer clear_fault()
+		root := b_default(t)
+		set_fault("lost@commit-receive")
+		rec := b_receive(t, root, FEED, "e1", 1, "hello")
+		clear_fault()
+		testing.expect(t, rec.err == .None && !rec.duplicate)
+		tg := b_target(rec, FEED, "e1")
+		revision := i64(1)
+		for point in ([?]string{"lost@commit-issue", "lost@commit-arm", "lost@commit-mark"}) {
+			root = b_default(t)
+			tg = b_target(b_receive(t, root, FEED, "e1", 1, "hello"), FEED, "e1")
+			set_fault(point)
+			done := b_deliver(root, tg, 1)
+			clear_fault()
+			testing.expectf(t, done.err == .None && done.published && done.armed && done.revision == 4, "%s: %v", point, done.err)
+			again := b_deliver(root, tg, 1)
+			testing.expect(t, again.err == .None && again.duplicate)
+			testing.expect_value(t, b_entries(root, SINK_ONE_DIR), 1)
+			testing.expect_value(t, b_count(t, root, "SELECT count(*) FROM attempts"), 1)
+			revision = done.revision
+		}
+		set_fault("lost@commit-ack")
+		acked := b_ack(root, tg, revision)
+		clear_fault()
+		b_want(t, acked, .None, .Confirmed)
+		testing.expect_value(t, acked.committed, 1)
+		repeat := b_ack(root, tg, revision)
+		testing.expect(t, repeat.err == .None && repeat.duplicate && repeat.committed == 1)
+	}
+}

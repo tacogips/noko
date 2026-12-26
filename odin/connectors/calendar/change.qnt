@@ -13,7 +13,7 @@ module change {
   var lastAction: Action
 
   pure val answers = Set("unreached", "unsent", "ok", "ok_unread", "error_done", "error_not",
-    "lost_done", "lost_not", "limited", "limited_long", "unauthorized", "refused")
+    "lost_done", "lost_not", "limited", "limited_long", "limited_unread", "unauthorized", "refused")
   pure def applies(a: str): bool = Set("ok", "ok_unread", "error_done", "lost_done").contains(a)
   pure def repeats(a: str): bool = Set("unreached", "limited").contains(a)
 
@@ -21,7 +21,7 @@ module change {
     if (a == "ok") "applied"
     else if (a == "ok_unread") "applied_unread"
     else if (a == "unreached" or a == "unsent") "not_sent"
-    else if (a == "limited" or a == "limited_long") "rate_limited"
+    else if (Set("limited", "limited_long", "limited_unread").contains(a)) "rate_limited"
     else if (a == "unauthorized") "unauthorized"
     else if (a == "refused") "refused"
     else "unknown"
@@ -93,6 +93,9 @@ module change {
   run longest_run = init.then(answer("unauthorized")).then(renew).then(answer("limited")).then(tick)
     .then(answer("limited")).then(tick).then(answer("limited")).then(tick).then(answer("limited"))
     .then(all { assert(sends == 5), assert(outcome == "rate_limited"), assert(safe), rest })
+  // A 429 whose answer did not arrive whole ends the change at once.
+  run unread_run = init.then(answer("limited_unread"))
+    .then(all { assert(sends == 1), assert(retries == 0), assert(outcome == "rate_limited"), assert(safe), rest })
   run cancel_run = init.then(answer("limited")).then(cancel)
     .then(all { assert(sends == 1), assert(outcome == "cancelled"), assert(safe), rest })
 }

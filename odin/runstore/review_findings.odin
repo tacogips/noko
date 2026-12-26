@@ -4,7 +4,7 @@ package runstore
 // format and no writer. review_check_payload hands it the canonical bytes only
 // after every reference, size, hash, canonical and domain digest check.
 
-import fr "../flowrun"
+import fc "../flowcore"
 import rp "../reviewpersist"
 import "base:runtime"
 import "core:mem"
@@ -14,7 +14,7 @@ REVIEW_FINDING_GROUPS :: 128
 // The rows borrow set. Both are owned by the collector.
 Review_Finding_Group :: struct {
 	revision: u64,
-	ticket:   fr.Ticket,
+	ticket:   fc.Ticket,
 	set:      []u8,
 	rows:     []rp.Finding,
 }
@@ -103,7 +103,7 @@ review_finding_decode :: proc "contextless" (set: []u8, rows: []rp.Finding) -> b
 
 // Copy before replay reuses its scratch.
 @(private)
-review_findings_add :: proc(c: ^Review_Finding_Collector, revision: u64, ticket: fr.Ticket, set: []u8) -> Reason {
+review_findings_add :: proc(c: ^Review_Finding_Collector, revision: u64, ticket: fc.Ticket, set: []u8) -> Reason {
 	if c.n >= REVIEW_FINDING_GROUPS {
 		c.exhausted = true
 		return .Limit

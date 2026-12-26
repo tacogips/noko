@@ -1,6 +1,6 @@
 package main
 
-import fr "../../flowrun"
+import fc "../../flowcore"
 import rs ".."
 
 ONE :: `{"format":"noko-local-v1","id":"one","entryStepId":"s","nodes":[{"id":"n","kind":"`
@@ -9,9 +9,9 @@ REST :: `"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
 clock_matrix :: proc(spaces: []rs.Workspace) {
 	for fail_node in ([2]bool{false, true}) {
 		json := string(ONE+"fail"+REST) if fail_node else string(ONE+"literal"+`","text":"ok`+REST)
-		plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+		plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
 		assert(code == .None)
-		defer fr.plan_release(&plan)
+		defer fc.plan_release(&plan)
 		for scenario in 0..=19 {
 			if fail_node && scenario != 0 {continue}
 			h := rs.Header{identity={run_id=9, definition={0=1}, policy={0=2}}, limit=1, deadline_ms=30, start_ms=10}
@@ -20,9 +20,9 @@ clock_matrix :: proc(spaces: []rs.Workspace) {
 			if scenario == 16 {h.deadline_ms = 10000}
 			s, scratch := &spaces[0], &spaces[1]
 			assert(rs.create(s, plan, h))
-			direct, ok := fr.sched_init(plan, 9, 1)
+			direct, ok := fc.sched_init(plan, 9, 1)
 			assert(ok)
-			ticket, issued := fr.sched_issue(&direct)
+			ticket, issued := fc.sched_issue(&direct)
 			assert(issued)
 			sample := rs.Sample{now_ms=h.start_ms}
 			first := rs.prepare(s, plan, h.identity, 1, sample, {event={op=.Reserve}}, scratch)
@@ -42,9 +42,9 @@ clock_matrix :: proc(spaces: []rs.Workspace) {
 			case 0..=5:
 				outcomes := [6]rs.Outcome{.Failed,.Internal,.Out_Of_Memory,.Timeout,.Cancelled,.Lost}
 				causes := [6]rs.Cause{.Failed,.Internal,.Out_Of_Memory,.Timeout,.Cancelled,.Ambiguous}
-				terms := [6]fr.Term{.Failed,.Internal,.Out_Of_Memory,.Timeout,.Cancelled,.Internal}
+				terms := [6]fc.Term{.Failed,.Internal,.Out_Of_Memory,.Timeout,.Cancelled,.Internal}
 				command.outcome, want = outcomes[scenario], causes[scenario]
-				if scenario != 5 {assert(fr.sched_settle_fail(&direct, ticket, terms[scenario]))}
+				if scenario != 5 {assert(fc.sched_settle_fail(&direct, ticket, terms[scenario]))}
 			case 6..=9:
 				reasons := [4]rs.Stop_Reason{.Cancel,.Clock_Lost,.Internal,.Out_Of_Memory}
 				causes := [4]rs.Cause{.Cancelled,.Timeout,.Internal,.Out_Of_Memory}

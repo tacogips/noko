@@ -2,7 +2,7 @@ package runstore
 
 import "core:crypto/sha2"
 import "core:mem"
-import fr "../flowrun"
+import fc "../flowcore"
 import rp "../reviewpersist"
 import rs "../runstate"
 
@@ -26,8 +26,8 @@ REVIEW_MAX_IMAGE_BYTES :: REVIEW_HEADER_BYTES + SEAL_BYTES + (rs.MAX_REVISION-1)
 
 #assert(u8(rs.Review_Op.Claim) == 0 && u8(rs.Review_Op.Reserve) == 1 && u8(rs.Review_Op.Dispatch) == 2 && u8(rs.Review_Op.Progress) == 3 && u8(rs.Review_Op.Complete) == 4 && u8(rs.Review_Op.Stop) == 5 && u8(rs.Review_Op.Poll) == 6 && u8(rs.Review_Op.Recover) == 7 && u8(rs.Review_Op.Invalidate) == 8 && u8(rs.Review_Op.Skip) == 9)
 #assert(u8(rs.Review_Stop.None) == 0 && u8(rs.Review_Stop.Cap) == 1 && u8(rs.Review_Stop.Repeat) == 2 && u8(rs.Review_Stop.Tree_Changed) == 3)
-#assert(u8(fr.Review_Role.Verify) == 0 && u8(fr.Review_Role.Review) == 1 && u8(fr.Review_Role.Repair) == 2 && u8(fr.Review_Role.Accept) == 3)
-#assert(u8(fr.Review_Verdict.Invalid) == 0 && u8(fr.Review_Verdict.Passed) == 1 && u8(fr.Review_Verdict.Rejected) == 2 && u8(fr.Review_Verdict.Repaired) == 3 && u8(fr.Review_Verdict.Accepted) == 4)
+#assert(u8(fc.Review_Role.Verify) == 0 && u8(fc.Review_Role.Review) == 1 && u8(fc.Review_Role.Repair) == 2 && u8(fc.Review_Role.Accept) == 3)
+#assert(u8(fc.Review_Verdict.Invalid) == 0 && u8(fc.Review_Verdict.Passed) == 1 && u8(fc.Review_Verdict.Rejected) == 2 && u8(fc.Review_Verdict.Repaired) == 3 && u8(fc.Review_Verdict.Accepted) == 4)
 
 Journal_Kind :: enum u8 {Unknown, Ordinary, Review}
 
@@ -213,9 +213,9 @@ read_review_body :: proc "contextless" (src: []u8) -> (v: rs.Review_Record, ok: 
 	reason := rvr_u8(&r)
 	verdict := rvr_u8(&r)
 	if op > u8(rs.Review_Op.Skip) || outcome > u8(rs.Outcome.Lost) ||
-	   reason > u8(rs.Stop_Reason.Exhausted) || verdict > u8(fr.Review_Verdict.Accepted) {return {}, false}
+	   reason > u8(rs.Stop_Reason.Exhausted) || verdict > u8(fc.Review_Verdict.Accepted) {return {}, false}
 	v.event.op, v.event.outcome = rs.Review_Op(op), rs.Outcome(outcome)
-	v.event.reason, v.event.verdict = rs.Stop_Reason(reason), fr.Review_Verdict(verdict)
+	v.event.reason, v.event.verdict = rs.Stop_Reason(reason), fc.Review_Verdict(verdict)
 	v.evidence = rvr_evidence(&r)
 	v.issued = rvr_key(&r)
 	v.has_issued = rvr_bool(&r)
@@ -233,8 +233,8 @@ read_review_body :: proc "contextless" (src: []u8) -> (v: rs.Review_Record, ok: 
 	v.verified = rvr_bool(&r)
 	v.approved = rvr_bool(&r)
 	stop := rvr_u8(&r)
-	if pending > u8(fr.Review_Role.Accept) || stop > u8(rs.Review_Stop.Tree_Changed) || r.bad {return {}, false}
-	v.pending, v.stop = fr.Review_Role(pending), rs.Review_Stop(stop)
+	if pending > u8(fc.Review_Role.Accept) || stop > u8(rs.Review_Stop.Tree_Changed) || r.bad {return {}, false}
+	v.pending, v.stop = fc.Review_Role(pending), rs.Review_Stop(stop)
 	terminal, terminal_ok := read_terminal(src[r.pos:r.pos+445])
 	if !terminal_ok {return {}, false}
 	v.terminal = terminal
@@ -475,7 +475,7 @@ validate_review_envelope :: proc(data: []u8) -> (header: rs.Review_Header, summa
 // attempt, role, verdict, durable claim, content revision and every evidence
 // identifier. It never carries reviewer text, prompts, grants or child logs.
 encode_review_payload :: proc "contextless" (
-	role: fr.Review_Role, verdict: fr.Review_Verdict, key: rs.Key, claim, content: u64, e: rs.Review_Evidence,
+	role: fc.Review_Role, verdict: fc.Review_Verdict, key: rs.Key, claim, content: u64, e: rs.Review_Evidence,
 ) -> (out: [REVIEW_PAYLOAD_BYTES]u8) {
 	w := Review_Wire{buf = out[:]}
 	rvw_u8(&w, 'N')
@@ -568,7 +568,7 @@ review_replay_read :: proc(ctx: rawptr, current: ^rs.Review_Workspace) -> (recor
 // reference. Neither the head nor any outstanding Dispatched record grants
 // launch rights. The caller must route only classified review images here.
 review_replay_image :: proc(
-	data: []u8, expected: rs.Review_Header, plan: ^fr.Plan, reader: Result_Reader, ctx: rawptr,
+	data: []u8, expected: rs.Review_Header, plan: ^fc.Plan, reader: Result_Reader, ctx: rawptr,
 	a, b: ^rs.Review_Workspace, findings: ^Review_Finding_Collector = nil,
 ) -> (head: ^rs.Review_Workspace, summary: Review_Summary, reason: Reason) {
 	review_findings_release(findings)

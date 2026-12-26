@@ -37,9 +37,15 @@ def permission_echo():
 
 
 def append_record(entry):
+    line = (json.dumps(entry, ensure_ascii=True) + "\n").encode()
     fd = os.open(os.path.join(RECORD, "launches.log"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    os.write(fd, (json.dumps(entry, ensure_ascii=True) + "\n").encode())
-    os.close(fd)
+    try:
+        # One append holds the whole line. A launch without it reaches no gate
+        # and never replies, and no suffix is written later.
+        if os.write(fd, line) != len(line):
+            raise OSError("short append to the launch record")
+    finally:
+        os.close(fd)
 
 
 def launch_number():

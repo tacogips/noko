@@ -6,7 +6,6 @@ package runhost
 // are collected into the request on that start and on resume. Names, values
 // and IDs borrow argv. Nothing is opened and no value is echoed on refusal.
 
-import ph "../planhost"
 import "core:unicode/utf8"
 
 HELP_RUN_CATALOG :: "usage: noko workflow run --store ROOT --run-id ID --catalog-snapshot AUTHORITY/ID/SEQ [--max-steps N] [--deadline-ms N] [--param K=V ...] [--allow-dependency ID ...] [GRANT]\n"
@@ -114,11 +113,11 @@ catalog_options :: proc(req: ^Request, rest: []string, buf: ^[32]string) -> (out
 						break
 					}
 				}
-				if eq <= 0 || ph.input_add_binding(&req.inputs, v[:eq], v[eq + 1:]) != .None {
+				if eq <= 0 || input_add_binding(&req.inputs, v[:eq], v[eq + 1:]) != .None {
 					return nil, false
 				}
 			case:
-				if len(v) == 0 || ph.input_add_dependency(&req.inputs, v) != .None {
+				if len(v) == 0 || input_add_dependency(&req.inputs, v) != .None {
 					return nil, false
 				}
 			}
@@ -142,8 +141,8 @@ catalog_options :: proc(req: ^Request, rest: []string, buf: ^[32]string) -> (out
 // Typed callers get the same invariants as argv. False means usage.
 @(private)
 catalog_request_ok :: proc(req: Request) -> bool {
-	if req.inputs.n_pairs < 0 || req.inputs.n_pairs > ph.MAX_INPUT_BINDINGS ||
-	   req.inputs.n_dependencies < 0 || req.inputs.n_dependencies > ph.MAX_INPUT_DEPENDENCIES {
+	if req.inputs.n_pairs < 0 || req.inputs.n_pairs > MAX_INPUT_BINDINGS ||
+	   req.inputs.n_dependencies < 0 || req.inputs.n_dependencies > MAX_INPUT_DEPENDENCIES {
 		return false
 	}
 	has_inputs := req.inputs.n_pairs != 0 || req.inputs.n_dependencies != 0
@@ -175,11 +174,11 @@ catalog_request_ok :: proc(req: Request) -> bool {
 	}
 	// A parameter is not addressable, so view a stable local copy.
 	set := req.inputs
-	return ph.check_inputs(catalog_inputs(&set)) == .None
+	return check_inputs(catalog_inputs(&set)) == .None
 }
 
 // Borrowed view of the request inputs.
 @(private)
-catalog_inputs :: proc(set: ^ph.Input_Set) -> ph.Inputs {
-	return ph.input_view(set)
+catalog_inputs :: proc(set: ^Input_Set) -> Inputs {
+	return input_view(set)
 }

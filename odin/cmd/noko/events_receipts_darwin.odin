@@ -9,6 +9,7 @@ import "core:c"
 import "core:mem"
 import "core:strings"
 import "core:sys/posix"
+import "core:time"
 import approot "../../approot"
 import evs "../../eventsserve"
 import fr "../../flowrun"
@@ -24,19 +25,24 @@ foreign ees_system {
 
 @(private = "file")
 EES_LOG_NAME :: "receipts.jsonl"
-EES_MAX_LOG :: 64 * 1024 * 1024
+// The size the reader accepts again.
+EES_MAX_LOG :: evs.MAX_LOG_BYTES
 // About six minutes, past the longest run without agents that may hold the
 // lock. Agent runs hold it only until the child has recorded them.
 @(private = "file")
-EES_LOCK_TRIES :: 72000
+EES_EMIT_WAIT :: 360 * time.Second
+// A server answers busy instead, and the sender or the schedule repeats.
+EES_SERVE_WAIT :: time.Second
+@(private = "file")
+EES_RETRY_MS :: 5
 
 // ---------------------------------------------------------------------------
 // Allocation guard
 // ---------------------------------------------------------------------------
 
-// The event library appends and clones without reporting a refusal, so a short
-// list or a short rendering would look complete. Every refusal is counted here
-// and the host asks before it acts on a result.
+// A clone or an append deep in a call can drop a refusal, so a short list would
+// look complete. Every refusal is counted here and the host asks before it acts
+// on a result. A text goes through evs.Writer, which also keeps its own limit.
 // lifetime: parent is borrowed. The guard outlives every value allocated through
 // ees_guard_allocator, so the frame that owns the arena declares it.
 Ees_Guard :: struct {
@@ -107,13 +113,79 @@ Ees_Append :: enum u8 {
 	Uncertain, // the whole record is in the log but was not synced
 }
 
+// What the lock wait observes and does. The tests replace all of it.
+Ees_Lock_Ops :: struct {
+	// lifetime: borrowed from the caller of ees_lock_wait for that call.
+	user:    rawptr,
+	try:     proc(user: rawptr) -> posix.Errno, // .NONE when the lock is held now
+	elapsed: proc(user: rawptr) -> time.Duration,
+	stopped: proc(user: rawptr) -> bool,
+	service: proc(user: rawptr), // looks after the children, then waits briefly
+}
+
+// Retries only contention and interruption, for at most budget. Any other
+// error is final after one attempt.
+ees_lock_wait :: proc(ops: Ees_Lock_Ops, budget: time.Duration) -> Ees_Done {
+	for {
+		errno := ops.try(ops.user)
+		#partial switch errno {
+		case .NONE:
+			return .Ok
+		case .EWOULDBLOCK, .EINTR:
+		case:
+			return .Log_Failed
+		}
+		if ops.stopped(ops.user) {
+			return .Stopped
+		}
+		if ops.elapsed(ops.user) >= budget {
+			return .Contended
+		}
+		ops.service(ops.user)
+	}
+}
+
+Ees_Flock :: struct {
+	fd, operation: i32,
+	start:         time.Tick,
+	agents:        ^Ees_Agents, // nil when there are none to look after
+}
+
+ees_flock_ops :: proc(wait: ^Ees_Flock) -> Ees_Lock_Ops {
+	return {
+		user = wait,
+		try = proc(user: rawptr) -> posix.Errno {
+			wait := (^Ees_Flock)(user)
+			if ees_flock(wait.fd, wait.operation) == 0 {
+				return .NONE
+			}
+			errno := posix.errno()
+			return errno if errno != .NONE else .EIO
+		},
+		elapsed = proc(user: rawptr) -> time.Duration {
+			return time.tick_since((^Ees_Flock)(user).start)
+		},
+		stopped = proc(user: rawptr) -> bool {
+			return hookintake.stop_requested()
+		},
+		// A cancelled run is still killed on time while this process waits.
+		service = proc(user: rawptr) {
+			wait := (^Ees_Flock)(user)
+			if wait.agents != nil {
+				ees_agents_reap(wait.agents)
+			}
+			fr.darwin_wait(nil, EES_RETRY_MS)
+		},
+	}
+}
+
 Ees_Log :: struct {
 	fd:       i32, // negative when a read only command found no log
 	needs_lf: bool,
 	size:     int, // the end of the last complete record
-	line:     [dynamic]u8, // one rendered record, reserved before any effect
+	line:     evs.Writer, // one rendered record, reserved before any effect
 	receipts: [dynamic]evs.Receipt,
-	keys:     [dynamic]evs.Key,
+	keys:     [dynamic]evs.Key, // one for each receipt, in the same order
 	fault:    ^Ees_Faults,
 }
 
@@ -125,12 +197,21 @@ ees_log_close :: proc(log: ^Ees_Log) {
 }
 
 // A writer holds the exclusive lock from the duplicate check to the append, so
-// two processes cannot dispatch the same event.
-ees_log_open :: proc(log: ^Ees_Log, root_fd: i32, writer: bool, guard: ^Ees_Guard) -> bool {
+// two processes cannot dispatch the same event. The list is complete or the
+// open fails.
+ees_log_open :: proc(
+	log: ^Ees_Log,
+	root_fd: i32,
+	writer: bool,
+	mode: evs.Mode,
+	agents: ^Ees_Agents,
+	guard: ^Ees_Guard,
+	extra := 0, // receipts the caller is about to add
+) -> Ees_Done {
 	allocator := ees_guard_allocator(guard)
 	failures := guard.failures
+	log.line = evs.writer(allocator)
 	log.fd = -1
-	log.line = make([dynamic]u8, allocator)
 	log.receipts = make([dynamic]evs.Receipt, allocator)
 	log.keys = make([dynamic]evs.Key, allocator)
 	flags := posix.O_Flags{.NOFOLLOW, .NONBLOCK, .CLOEXEC, .NOCTTY}
@@ -139,32 +220,30 @@ ees_log_open :: proc(log: ^Ees_Log, root_fd: i32, writer: bool, guard: ^Ees_Guar
 	}
 	fd := i32(posix.openat(posix.FD(root_fd), EES_LOG_NAME, flags, transmute(posix.mode_t)u16(0o600)))
 	if fd < 0 {
-		return !writer && posix.errno() == .ENOENT
+		if writer || posix.errno() != .ENOENT {
+			return .Log_Failed
+		}
+		return .Ok if ees_log_reserve(log, extra) else .Memory
 	}
 	log.fd = fd
 	operation := i32(2 | 4) if writer else i32(1 | 4) // LOCK_EX or LOCK_SH with LOCK_NB
-	locked := false
-	for _ in 0 ..< EES_LOCK_TRIES {
-		if ees_flock(fd, operation) == 0 {
-			locked = true
-			break
-		}
-		if hookintake.stop_requested() {
-			break
-		}
-		fr.darwin_wait(nil, 5)
+	wait := Ees_Flock{fd = fd, operation = operation, start = time.tick_now(), agents = agents}
+	budget := EES_SERVE_WAIT if mode == .Serve else EES_EMIT_WAIT
+	if held := ees_lock_wait(ees_flock_ops(&wait), budget); held != .Ok {
+		// A manual command does not repeat itself.
+		return .Log_Failed if held == .Contended && mode == .Emit else held
 	}
 	st: posix.stat_t
-	if !locked || posix.fstat(posix.FD(fd), &st) != .OK || !sch.file_admitted(ees_meta(st)) {
-		return false
+	if posix.fstat(posix.FD(fd), &st) != .OK || !sch.file_admitted(ees_meta(st)) {
+		return .Log_Failed
 	}
 	size := i64(st.st_size)
-	if size < 0 || size > EES_MAX_LOG {
-		return false
+	if size < 0 || size > evs.MAX_LOG_BYTES {
+		return .Log_Failed
 	}
 	data, err := make([]u8, int(size), allocator)
 	if err != nil {
-		return false
+		return .Memory
 	}
 	done := 0
 	for done < len(data) {
@@ -174,22 +253,42 @@ ees_log_open :: proc(log: ^Ees_Log, root_fd: i32, writer: bool, guard: ^Ees_Guar
 			continue
 		}
 		if n <= 0 {
-			return false
+			return .Log_Failed
 		}
 		done += int(n)
 	}
 	log.size = len(data)
 	log.needs_lf = len(data) > 0 && data[len(data) - 1] != '\n'
-	receipts := evs.parse_log(data, allocator) or_return
-	log.receipts = receipts
+	receipts, parsed := evs.parse_log(data, allocator)
 	// A dropped record or key would let its event run again.
-	if reserve(&log.keys, len(receipts)) != nil || guard.failures != failures {
-		return false
+	if !parsed || guard.failures != failures {
+		return .Memory if guard.failures != failures else .Log_Failed
+	}
+	log.receipts = receipts
+	if !ees_log_reserve(log, extra) {
+		return .Memory
 	}
 	for r in log.receipts {
 		append(&log.keys, evs.receipt_key(r))
 	}
-	return true
+	return .Ok
+}
+
+// Room for the receipts read and extra more, with their keys, taken once, so
+// that no list grows while rules run.
+@(private = "file")
+ees_log_reserve :: proc(log: ^Ees_Log, extra: int) -> bool {
+	if extra < 0 || extra > max(int) - len(log.receipts) {
+		return false
+	}
+	total := len(log.receipts) + extra
+	return reserve(&log.receipts, total) == nil && reserve(&log.keys, total) == nil
+}
+
+@(private = "file")
+ees_line_clear :: proc(log: ^Ees_Log) {
+	clear(&log.line.bytes)
+	log.line.failed = false
 }
 
 // Whether the log can take all of these records, and room to render the largest
@@ -199,20 +298,23 @@ ees_log_room :: proc(log: ^Ees_Log, guard: ^Ees_Guard, records: ..evs.Receipt) -
 	total := 1 if log.needs_lf else 0
 	largest := 0
 	for r in records {
-		clear(&log.line)
+		ees_line_clear(log)
 		evs.render_receipt(&log.line, r)
-		total += len(log.line) + 1
-		largest = max(largest, len(log.line))
+		if log.line.failed {
+			return .Memory
+		}
+		total += len(log.line.bytes) + 1
+		largest = max(largest, len(log.line.bytes))
 	}
 	// The separator and the final line feed.
-	if reserve(&log.line, largest + 2) != nil || guard.failures != failures {
+	if reserve(&log.line.bytes, largest + 2) != nil || guard.failures != failures {
 		return .Memory
 	}
-	return .Ok if total <= EES_MAX_LOG - log.size else .Full
+	return .Ok if evs.log_fits(log.size, total) else .Full
 }
 
 @(private = "file")
-ees_log_write :: proc(log: ^Ees_Log, data: []u8) -> (int, posix.Errno) {
+ees_log_put :: proc(log: ^Ees_Log, data: []u8) -> (int, posix.Errno) {
 	length := len(data)
 	f := log.fault
 	if f != nil && f.appends == f.fail_append && !f.delivered {
@@ -263,28 +365,33 @@ ees_log_restore :: proc(log: ^Ees_Log) -> Ees_Append {
 	return .Failed if ees_log_sync(log) else .Cut_Unconfirmed
 }
 
-ees_log_append :: proc(log: ^Ees_Log, guard: ^Ees_Guard, r: evs.Receipt) -> Ees_Append {
+// Renders the whole line of r as it goes into the log, with the line feed that
+// the file lacks. Nothing is written unless it is Ok.
+ees_log_line :: proc(log: ^Ees_Log, guard: ^Ees_Guard, r: evs.Receipt) -> Ees_Append {
 	failures := guard.failures
-	clear(&log.line)
+	ees_line_clear(log)
 	if log.needs_lf {
 		evs.put(&log.line, "\n")
 	}
 	evs.render_receipt(&log.line, r)
 	evs.put(&log.line, "\n")
 	// A record that was not rendered whole is never written.
-	if guard.failures != failures {
+	if log.line.failed || guard.failures != failures {
 		return .Failed
 	}
-	if len(log.line) > EES_MAX_LOG - log.size {
-		return .Full
-	}
+	return .Ok if evs.log_fits(log.size, len(log.line.bytes)) else .Full
+}
+
+// Writes the line of ees_log_line and syncs it. A line that could not be synced
+// stays, so its event is never repeated.
+ees_log_write :: proc(log: ^Ees_Log) -> Ees_Append {
 	if log.fault != nil {
 		log.fault.appends += 1
 	}
-	line := log.line[:]
+	line := log.line.bytes[:]
 	done := 0
 	for done < len(line) {
-		n, why := ees_log_write(log, line[done:])
+		n, why := ees_log_put(log, line[done:])
 		if n > 0 {
 			done += n
 			continue
@@ -302,6 +409,13 @@ ees_log_append :: proc(log: ^Ees_Log, guard: ^Ees_Guard, r: evs.Receipt) -> Ees_
 	return .Ok if ees_log_sync(log) else .Uncertain
 }
 
+ees_log_append :: proc(log: ^Ees_Log, guard: ^Ees_Guard, r: evs.Receipt) -> Ees_Append {
+	if result := ees_log_line(log, guard, r); result != .Ok {
+		return result
+	}
+	return ees_log_write(log)
+}
+
 Ees_Done :: enum u8 {
 	Ok,
 	Log_Failed,
@@ -315,14 +429,15 @@ Ees_Done :: enum u8 {
 	Unrecorded, // a workflow ran in this process and its receipt is not in the log
 	Uncorrected, // a failed agent run stays recorded as dispatched
 	Too_Large, // the receipt of this event could not be read back: nothing was done
-	Busy, // no free slot: this rule has no receipt and started nothing
+	Busy, // no free run slot: this rule has no receipt and started nothing
+	Contended, // another writer held the log: nothing was looked at or started
 	Stopped, // a stop arrived first: this rule has no receipt and started nothing
 }
 
-// Why a rule was not settled. Empty for Ok, Busy and Stopped.
+// Why a rule was not settled. Empty for Ok, Busy, Contended and Stopped.
 ees_done_reason :: proc "contextless" (done: Ees_Done) -> (text, code: string) {
 	switch done {
-	case .Ok, .Busy, .Stopped:
+	case .Ok, .Busy, .Contended, .Stopped:
 		return "", ""
 	case .Log_Failed:
 		return "receipt log unavailable", "receipt_log_unavailable"
@@ -400,7 +515,6 @@ ees_launch_room :: proc(
 
 // Records the receipt, then starts the child. The log lock is held by the
 // caller throughout. receipt becomes the state of the rule.
-@(private = "file")
 ees_launch :: proc(
 	run: ^Ees_Run,
 	log: ^Ees_Log,
@@ -413,6 +527,10 @@ ees_launch :: proc(
 	if hookintake.stop_requested() {
 		return .Stopped
 	}
+	// The dispatched line and a correction of it.
+	if room := ees_launch_room(log, guard, receipt^, d.access); room != .Ok {
+		return room
+	}
 	agents := &run.agents
 	ees_agents_reap(agents)
 	slot := ees_agents_free(agents)
@@ -422,21 +540,40 @@ ees_launch :: proc(
 	number, failure := runhome.reserve(agents.home)
 	path_buf: [approot.MAX_PATH]u8
 	path, named := runhome.root(agents.home, number, path_buf[:])
-	if failure.reason != .None || !named {
-		receipt.outcome, receipt.detail = .Failed, "run folder unavailable"
-		return ees_unsettled(ees_log_append(log, guard, receipt^), false)
-	}
-	digits: [runhome.MAX_NAME]u8
-	session, err := strings.clone(runhome.number_text(number, &digits), allocator)
-	if err != nil {
-		return .Memory
-	}
-	receipt.outcome, receipt.detail, receipt.agent_access = .Dispatched, session, d.access
+	ees_launch_point(agents, .Reserved)
 	phase := evs.Launch_Phase.Idle
+	// The number stays taken and unused.
+	if !evs.launch_may_record(phase, hookintake.stop_requested()) {
+		return .Stopped
+	}
+	refused := failure.reason != .None || !named
+	if refused {
+		receipt.outcome, receipt.detail = .Failed, "run folder unavailable"
+	} else {
+		digits: [runhome.MAX_NAME]u8
+		session, err := strings.clone(runhome.number_text(number, &digits), allocator)
+		if err != nil {
+			return .Memory
+		}
+		receipt.outcome, receipt.detail, receipt.agent_access = .Dispatched, session, d.access
+	}
+	if prepared := ees_log_line(log, guard, receipt^); prepared != .Ok {
+		return .Memory if guard.failures != 0 else ees_unsettled(prepared, false)
+	}
+	ees_launch_point(agents, .Prepared)
+	// The last look for a stop. Once a byte is written, the line, the start and
+	// any correction are finished.
+	if !evs.launch_may_record(phase, hookintake.stop_requested()) {
+		return .Stopped
+	}
 	// Durable before the child exists, so a redelivery never starts it again.
-	if result := ees_log_append(log, guard, receipt^); result != .Ok {
+	if result := ees_log_write(log); result != .Ok {
 		return ees_unsettled(result, false)
 	}
+	if refused {
+		return .Ok
+	}
+	ees_launch_point(agents, .Published)
 	if !evs.launch_step(&phase, .Recorded) {
 		return .Log_Failed
 	}
@@ -475,7 +612,7 @@ ees_launch :: proc(
 // the envelope with its event_id, occurred_at and source_id, event_id, the
 // outcome with its kind and its session or reason, receipt_id and rule_id.
 @(private = "file")
-EES_ROW_NODES :: 12
+EES_ROW_NODES :: evs.ENVELOPE_NODES + evs.RECEIPT_NODES
 
 @(private = "file")
 ees_count_nodes :: proc(d: ^evs.Doc, at: int) -> int {
@@ -487,12 +624,14 @@ ees_count_nodes :: proc(d: ^evs.Doc, at: int) -> int {
 	return count
 }
 
-// Whether a receipt holding this payload stays within the reader's node limit.
-// The byte limit of the log does not say that: a line past the node limit is
-// written and then refuses the whole log.
+// Whether a receipt holding this payload stays within the node limit of the log
+// reader. The byte limit of the log does not say that: a line past the node limit
+// is written and then refuses the whole log. The reader takes every payload that
+// evs.parse admits from outside, so only a document read under a larger limit is
+// refused here.
 @(private = "file")
 ees_payload_readable :: proc(d: ^evs.Doc, payload: int) -> bool {
-	return ees_count_nodes(d, payload) <= evs.MAX_NODES - EES_ROW_NODES
+	return ees_count_nodes(d, payload) <= evs.MAX_RECEIPT_NODES - EES_ROW_NODES
 }
 
 Ees_Item :: struct {
@@ -528,22 +667,19 @@ ees_process :: proc(
 	if matching == 0 {
 		return items, suppressed, .Ok
 	}
+	// Room for every result is made once, before any effect, so that nothing
+	// that ran goes unreported.
+	if reserve(&items, matching) != nil {
+		return items, suppressed, .Memory
+	}
 	log: Ees_Log
 	writer := run.mode == .Emit || !run.opts.read_only
-	opened := ees_log_open(&log, run.config.root_fd, writer, guard)
+	opened := ees_log_open(&log, run.config.root_fd, writer, run.mode, &run.agents, guard, matching)
 	log.fault = run.fault
 	defer ees_log_close(&log)
-	if !opened {
+	if opened != .Ok {
 		// The wait for the log lock also ends on a stop.
-		if hookintake.stop_requested() {
-			return items, suppressed, .Stopped
-		}
-		return items, suppressed, .Memory if guard.failures != 0 else .Log_Failed
-	}
-	// Room for every result, so that nothing is lost after an effect.
-	if reserve(&items, matching) != nil || reserve(&log.receipts, len(log.receipts) + matching) != nil ||
-	   reserve(&log.keys, len(log.keys) + matching) != nil {
-		return items, suppressed, .Memory
+		return items, suppressed, .Stopped if hookintake.stop_requested() else opened
 	}
 	readable := false
 	for rule in rules {
@@ -582,7 +718,12 @@ ees_process :: proc(
 		launched, ran := false, false
 		if plan.step == .Dispatch {
 			suppressed = false
-			d := ees_dispatch(run, rule, events, envelope, &log, receipt, guard)
+			d: Ees_Dispatch
+			if run.stand_in != nil {
+				d = run.stand_in(run.stand_in_user, rule)
+			} else {
+				d = ees_dispatch(run, rule, events, envelope, &log, receipt, guard)
+			}
 			if d.stopped {
 				return items, suppressed, .Stopped
 			}
@@ -606,6 +747,9 @@ ees_process :: proc(
 		// A launch appended its own lines.
 		if !launched && plan.append {
 			if result := ees_log_append(&log, guard, receipt); result != .Ok {
+				if !ran && guard.failures != 0 {
+					return items, suppressed, .Memory
+				}
 				return items, suppressed, ees_unsettled(result, ran)
 			}
 		}
@@ -616,7 +760,7 @@ ees_process :: proc(
 	return items, suppressed, .Ok
 }
 
-ees_render_items :: proc(out: ^[dynamic]u8, items: []Ees_Item, lines: bool) {
+ees_render_items :: proc(out: ^evs.Writer, items: []Ees_Item, lines: bool) {
 	if !lines {
 		evs.put(out, "[")
 	}

@@ -233,9 +233,12 @@ models_sink :: proc(ctx: rawptr, snap: ^runhost.Model_Snapshot) -> bool {
 }
 
 // Production read: the shared inspect path, projected while the snapshot is
-// borrowed. Plan and history storage never outlive this call.
+// borrowed. Plan and history storage never outlive this call. ctx is nil in
+// production; a test passes a ^mem.Allocator that the projection uses instead of
+// the request arena.
+// lifetime: the caller of the server owns that allocator for the whole request.
 models_read_inspect :: proc(ctx: rawptr, root: string, id: u64, arena: mem.Allocator) -> (gql.Value, bool) {
-	sink := Models_Sink{arena = arena}
+	sink := Models_Sink{arena = arena if ctx == nil else (cast(^mem.Allocator)ctx)^}
 	ok := runhost.model_inspect(root, id, context.allocator, models_sink, &sink)
 	if !ok || !sink.ok { return {}, false }
 	return sink.value, true

@@ -225,17 +225,25 @@ draft_stage_clear :: proc(sources: i32) -> bool {
 	       posix.unlinkat(posix.FD(sources), DRAFT_STAGE, {.REMOVEDIR}) == .OK
 }
 
+// True only when the stage, its file and both of their closes succeeded.
 @(private)
 draft_stage_fill :: proc(sources: i32, document: []u8) -> bool {
 	if posix.mkdirat(posix.FD(sources), DRAFT_STAGE, transmute(posix.mode_t)u16(0o700)) != .OK {return false}
 	stage, found := open_private(sources, DRAFT_STAGE)
 	if found != .Ok {return false}
-	defer close_fd(stage)
+	filled := draft_stage_write(stage, document) && posix.fsync(posix.FD(stage)) == .OK
+	closed := close_stage(stage)
+	return filled && closed
+}
+
+@(private = "file")
+draft_stage_write :: proc(stage: i32, document: []u8) -> bool {
 	fd := i32(posix.openat(posix.FD(stage), "workflow.json", {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600)))
 	if fd < 0 {return false}
-	defer close_fd(fd)
-	return posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o600)) == .OK && write_fd(fd, document) &&
-	       posix.fsync(posix.FD(fd)) == .OK && posix.fsync(posix.FD(stage)) == .OK
+	written := posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o600)) == .OK && write_fd(fd, document) &&
+	           posix.fsync(posix.FD(fd)) == .OK
+	closed := close_stage(fd)
+	return written && closed
 }
 
 // Create sources/SOURCE/workflow.json. An existing name is never replaced.

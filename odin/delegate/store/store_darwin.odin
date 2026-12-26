@@ -6,6 +6,7 @@ package delegatestore
 
 import delegate "../"
 import "../../agentaccess"
+import "../../sqlitefile"
 import "core:strings"
 import "core:sys/posix"
 
@@ -108,23 +109,59 @@ create_schema :: proc(db: rawptr) -> Status {
 	return status
 }
 
+when ODIN_TEST {
+	// A test reports the creator's close as failed after it really closed, and
+	// counts the connections this thread opens. No product build has these.
+	@(private, thread_local)
+	fail_creator_close: bool
+	@(private, thread_local)
+	sqlite_opens: int
+}
+
+// Closed once and never retried: the descriptor is gone whatever close reports.
+@(private)
+close_creator :: proc(fd: posix.FD) -> bool {
+	closed := posix.close(fd) == .OK
+	when ODIN_TEST {
+		if fail_creator_close {
+			fail_creator_close = false
+			closed = false
+		}
+	}
+	return closed
+}
+
+// The leaf, created when access asks for it. Creation and its close happen
+// under the process gate: a close of ours on a database that another thread
+// already opened would drop that thread's SQLite locks.
+@(private)
+admit_leaf :: proc(dir_fd: i32, access: Access) -> (status: Status) {
+	sqlitefile.lock_names()
+	defer sqlitefile.unlock_names()
+	status = leaf_status(dir_fd)
+	if status != .Absent || access != .Create {return}
+	fd, e := open_retry(dir_fd, DATABASE, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC})
+	if fd >= 0 {
+		// A new file whose close failed is not one to hand to SQLite.
+		if !close_creator(fd) {return .Io}
+	} else if e != .EEXIST {
+		return .Io
+	}
+	return leaf_status(dir_fd)
+}
+
 // .Absent when there is no database and access does not create one. Never
 // repairs a database that is not ours.
 open :: proc(dir_fd: i32, dir_path: string, access: Access) -> (s: Store, status: Status) {
-	status = leaf_status(dir_fd)
-	if status == .Absent {
-		if access != .Create {return {}, .Absent}
-		fd, e := open_retry(dir_fd, DATABASE, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC})
-		if fd >= 0 {
-			_ = posix.close(fd)
-		} else if e != .EEXIST {
-			return {}, .Io
-		}
-		status = leaf_status(dir_fd)
-	}
+	status = admit_leaf(dir_fd, access)
 	if status != .Ok {return {}, status}
-	path := strings.clone_to_cstring(strings.concatenate({dir_path, "/", DATABASE}, context.temp_allocator), context.temp_allocator)
+	// An empty path would open a private throwaway database.
+	full, ferr := strings.concatenate({dir_path, "/", DATABASE}, context.temp_allocator)
+	if ferr != nil {return {}, .Io}
+	path, perr := strings.clone_to_cstring(full, context.temp_allocator)
+	if perr != nil {return {}, .Io}
 	db: rawptr
+	when ODIN_TEST {sqlite_opens += 1}
 	// Reading may have to roll back a journal that a killed writer left.
 	if sqlite3_open_v2(path, &db, OPEN_READWRITE | OPEN_FULLMUTEX | OPEN_NOFOLLOW, nil) != SQLITE_OK {
 		_ = sqlite3_close(db)
@@ -147,17 +184,13 @@ close :: proc(s: ^Store) {
 	s^ = {}
 }
 
+// r is complete only when status is Ok.
 @(private)
-read_record :: proc(stmt: rawptr) -> (r: Record) {
-	r.id = text_at(stmt, 0)
-	r.topic = text_at(stmt, 1)
-	r.working_dir = text_at(stmt, 2)
-	r.model = text_at(stmt, 3)
-	r.reason = text_at(stmt, 4)
-	r.detail = text_at(stmt, 5)
-	r.usage = text_at(stmt, 6)
-	r.created_at = text_at(stmt, 7)
-	r.updated_at = text_at(stmt, 8)
+read_record :: proc(stmt: rawptr) -> (r: Record, status: Status) {
+	texts := [9]^string{&r.id, &r.topic, &r.working_dir, &r.model, &r.reason, &r.detail, &r.usage, &r.created_at, &r.updated_at}
+	for target, col in texts {
+		target^ = text_at(stmt, i32(col)) or_return
+	}
 	r.agent = delegate.Agent(clamp(sqlite3_column_int64(stmt, 9), 0, i64(max(delegate.Agent))))
 	r.access.level = agentaccess.Level(clamp(sqlite3_column_int64(stmt, 10), 0, i64(max(agentaccess.Level))))
 	r.access.source = agentaccess.Source(clamp(sqlite3_column_int64(stmt, 11), 0, i64(max(agentaccess.Source))))
@@ -171,14 +204,17 @@ read_record :: proc(stmt: rawptr) -> (r: Record) {
 	r.started_ms = sqlite3_column_int64(stmt, 17)
 	r.deadline_ms = sqlite3_column_int64(stmt, 18)
 	r.answer_bytes = sqlite3_column_int64(stmt, 19)
-	return
+	return r, .Ok
 }
 
 get :: proc(s: ^Store, id: string) -> (r: Record, status: Status) {
 	stmt := prepare(s.db, "SELECT " + COLUMNS + " FROM drones WHERE id=?", {id}) or_return
 	defer _ = sqlite3_finalize(stmt)
 	status = next_row(stmt)
-	if status == .Ok {r = read_record(stmt)}
+	if status == .Ok {
+		r, status = read_record(stmt)
+		if status != .Ok {r = {}}
+	}
 	return
 }
 
@@ -186,7 +222,7 @@ answer :: proc(s: ^Store, id: string) -> (text: string, status: Status) {
 	stmt := prepare(s.db, "SELECT answer FROM drones WHERE id=?", {id}) or_return
 	defer _ = sqlite3_finalize(stmt)
 	status = next_row(stmt)
-	if status == .Ok {text = blob_at(stmt, 0)}
+	if status == .Ok {text, status = blob_at(stmt, 0)}
 	return
 }
 
@@ -199,7 +235,9 @@ list :: proc(s: ^Store, topic: string) -> (records: []Record, status: Status) {
 		status = next_row(stmt)
 		if status == .Not_Found {return out[:], .Ok}
 		if status != .Ok {return nil, status}
-		append(&out, read_record(stmt))
+		record, read := read_record(stmt)
+		if read != .Ok {return nil, read}
+		if _, err := append(&out, record); err != nil {return nil, .Io}
 	}
 }
 
@@ -212,7 +250,8 @@ ids :: proc(s: ^Store, sql: cstring) -> (out: []string, status: Status) {
 		status = next_row(stmt)
 		if status == .Not_Found {return found[:], .Ok}
 		if status != .Ok {return nil, status}
-		append(&found, text_at(stmt, 0))
+		id := text_at(stmt, 0) or_return
+		if _, err := append(&found, id); err != nil {return nil, .Io}
 	}
 }
 
@@ -291,7 +330,11 @@ overlapping :: proc(s: ^Store, r: Record) -> (shared: []string, status: Status) 
 		status = next_row(stmt)
 		if status == .Not_Found {return out[:], .Ok}
 		if status != .Ok {return nil, status}
-		if delegate.overlaps(text_at(stmt, 1), r.working_dir) {append(&out, text_at(stmt, 0))}
+		folder := text_at(stmt, 1) or_return
+		if delegate.overlaps(folder, r.working_dir) {
+			id := text_at(stmt, 0) or_return
+			if _, err := append(&out, id); err != nil {return nil, .Io}
+		}
 	}
 }
 
@@ -302,11 +345,14 @@ apply :: proc(s: ^Store, id: string, event: delegate.Event, result: delegate.Sta
 	if status != .Ok {return status}
 	next, ok := delegate.step(r.state, event, result)
 	if !ok {return .Stale}
-	all := make([dynamic]Value, context.temp_allocator)
-	append(&all, i64(next))
-	append(&all, ..args)
-	append(&all, id, i64(r.state))
-	changed, ran := execute(s.db, sql, ..all[:])
+	// One checked allocation: a lost append would shift every later parameter.
+	all, err := make([]Value, len(args) + 3, context.temp_allocator)
+	if err != nil {return .Io}
+	all[0] = i64(next)
+	copy(all[1:], args)
+	all[len(all) - 2] = id
+	all[len(all) - 1] = i64(r.state)
+	changed, ran := execute(s.db, sql, ..all)
 	if ran != .Ok {return ran}
 	return changed == 1 ? .Ok : .Stale
 }
@@ -330,11 +376,14 @@ claim :: proc(s: ^Store, id: string, now_ms: i64) -> (r: Record, l: Launch, stat
 		status = prepared
 		if status == .Ok {
 			status = next_row(stmt)
-			if status == .Ok {l = {text_at(stmt, 0), text_at(stmt, 1), text_at(stmt, 2)}}
+			if status == .Ok {l.text, status = text_at(stmt, 0)}
+			if status == .Ok {l.executable, status = text_at(stmt, 1)}
+			if status == .Ok {l.home, status = text_at(stmt, 2)}
 			_ = sqlite3_finalize(stmt)
 		}
 	}
 	status = finish(s, status)
+	if status != .Ok {r, l = {}, {}}
 	return
 }
 

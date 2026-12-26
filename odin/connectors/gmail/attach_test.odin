@@ -72,8 +72,8 @@ DETAIL_SIGNATURE :: "1|att-a|one.txt|text/plain|20|true;10|att-b|ten.txt|text/pl
 
 @(test)
 detail_target_masks_nested_parts_and_never_selects_inline_data :: proc(t: ^testing.T) {
-	target, ok := detail_target("m1", context.temp_allocator)
-	testing.expect(t, ok)
+	target, st := detail_target("m1", context.temp_allocator)
+	testing.expect_value(t, st, Status.Ok)
 	unit := "partId%2Cfilename%2CmimeType%2Cbody%28attachmentId%2Csize%29"
 	b := fresh()
 	strings.write_string(&b, "/gmail/v1/users/me/messages/m1?format=full&fields=id%2CthreadId%2Csnippet%2Cpayload%28")
@@ -82,18 +82,26 @@ detail_target_masks_nested_parts_and_never_selects_inline_data :: proc(t: ^testi
 		strings.write_string(&b, "%2Cparts%28")
 		strings.write_string(&b, unit)
 	}
+	// Below the last level only the presence of children is asked for.
+	strings.write_string(&b, "%2Cparts%28partId%29")
 	for _ in 0 ..< MAX_PART_DEPTH + 1 {strings.write_string(&b, "%29")}
 	testing.expect_value(t, target, strings.to_string(b))
 	// The mask is balanced and names exactly the nesting limit.
 	testing.expect_value(t, strings.count(target, "%28"), strings.count(target, "%29"))
-	testing.expect_value(t, strings.count(target, "parts%28"), MAX_PART_DEPTH)
+	testing.expect_value(t, strings.count(target, "parts%28"), MAX_PART_DEPTH + 1)
 	for word in ([]string{"data", "headers", "from", "bcc", "subject", "raw"}) {
 		testing.expectf(t, !strings.contains(strings.to_lower(target, context.temp_allocator), word), "the mask names %s", word)
 	}
 	for bad in ([]string{"", "../x", "a?b", "a/b", "a b"}) {
-		_, bad_ok := detail_target(bad, context.temp_allocator)
-		testing.expectf(t, !bad_ok, "detail id %q", bad)
+		empty, bad_st := detail_target(bad, context.temp_allocator)
+		testing.expectf(t, bad_st == .Bad_Response && empty == "", "detail id %q: %v", bad, bad_st)
 	}
+	// Without memory there is no target at all, never a shorter one.
+	f := Flaky{backing = context.temp_allocator, fail_at = 1}
+	cut, cut_st := detail_target("m1", flaky_allocator(&f))
+	testing.expect_value(t, cut_st, Status.Storage)
+	testing.expect_value(t, cut, "")
+	testing.expect_value(t, f.calls, 1)
 }
 
 @(test)
@@ -342,6 +350,14 @@ envelope_decoding_requires_the_stated_size_and_a_clean_encoding :: proc(t: ^test
 		{"empty with data", `{"size":0,"data":""}`, 0, ""},
 		{"data before size", `{"data":"YWJj","size":3}`, 3, "abc"},
 		{"url alphabet", `{"size":2,"data":"-_8"}`, 2, "\xfb\xff"},
+		// Padding counts the same however it is spelled, in either order.
+		{"literal padding", `{"size":1,"data":"YQ=="}`, 1, "a"},
+		{"literal then escaped", `{"size":1,"data":"YQ=` + JSON_U + `003d"}`, 1, "a"},
+		{"escaped then literal", `{"size":1,"data":"YQ` + JSON_U + `003D="}`, 1, "a"},
+		{"two escapes", `{"size":1,"data":"YQ` + JSON_U + `003d` + JSON_U + `003D"}`, 1, "a"},
+		{"one escape", `{"size":2,"data":"YWI` + JSON_U + `003d"}`, 2, "ab"},
+		{"unpadded remainder two", `{"size":1,"data":"YQ"}`, 1, "a"},
+		{"unpadded remainder three", `{"size":2,"data":"YWI"}`, 2, "ab"},
 	}
 	for c in ok_cases {
 		prefix, st := decode_envelope(as_bytes(c.body), c.size, context.temp_allocator)
@@ -360,6 +376,12 @@ envelope_decoding_requires_the_stated_size_and_a_clean_encoding :: proc(t: ^test
 		{"standard alphabet", `{"size":3,"data":"YW+j"}`, 3, .Bad_Response},
 		{"single trailing sextet", `{"size":3,"data":"YWJjZ"}`, 3, .Bad_Response},
 		{"bad padding", `{"size":2,"data":"YWI=="}`, 2, .Bad_Response},
+		{"escaped padding after a whole group", `{"size":3,"data":"YWJj` + JSON_U + `003d"}`, 3, .Bad_Response},
+		{"interior escaped padding", `{"size":3,"data":"YQ` + JSON_U + `003dAA"}`, 3, .Bad_Response},
+		{"interior literal padding", `{"size":3,"data":"YQ=AA"}`, 3, .Bad_Response},
+		{"surplus mixed padding", `{"size":1,"data":"YQ==` + JSON_U + `003d"}`, 1, .Bad_Response},
+		{"too little padding", `{"size":1,"data":"YQ` + JSON_U + `003d"}`, 1, .Bad_Response},
+		{"padding of an impossible length", `{"size":3,"data":"YWJjZ` + JSON_U + `003d` + JSON_U + `003d"}`, 3, .Bad_Response},
 		{"unknown key", `{"size":3,"data":"YWJj","extra":1}`, 3, .Bad_Response},
 		{"repeated size", `{"size":3,"size":3,"data":"YWJj"}`, 3, .Bad_Response},
 		{"repeated data", `{"size":3,"data":"YWJj","data":"YWJj"}`, 3, .Bad_Response},

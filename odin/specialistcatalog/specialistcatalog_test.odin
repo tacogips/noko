@@ -294,8 +294,56 @@ test_allocation_failure_publishes_nothing :: proc(t: ^testing.T) {
  testing.expect_value(t, staging_left(working), 0)
 }
 
+// Fails one allocation, counted from one, over a tracking allocator.
+// lifetime: the loop iteration that declares it owns it.
+@(private = "file")
+Nth_Refusal :: struct {
+ tracking: mem.Tracking_Allocator,
+ calls, fail_at: int,
+}
+
+@(private = "file")
+nth_allocation :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location := #caller_location) -> ([]u8, mem.Allocator_Error) {
+ refusal := (^Nth_Refusal)(data)
+ if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+  refusal.calls += 1
+  if refusal.calls == refusal.fail_at { return nil, .Out_Of_Memory }
+ }
+ inner := mem.tracking_allocator(&refusal.tracking)
+ return inner.procedure(inner.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+// A relative path takes a join, a work buffer and the result; an absolute one
+// only the last two. Every refusal is told apart from a refused path and keeps
+// nothing.
+@(private = "file")
+expect_resolution_refusals :: proc(t: ^testing.T, path, expected: string, allocations: int) {
+ for fail_at in 1 ..= allocations + 1 {
+  refusal := Nth_Refusal{fail_at = fail_at}
+  mem.tracking_allocator_init(&refusal.tracking, context.allocator)
+  defer mem.tracking_allocator_destroy(&refusal.tracking)
+  a := mem.Allocator{nth_allocation, &refusal}
+  resolved, result := resolve_path_checked("/work", path, a)
+  if fail_at <= allocations {
+   testing.expect_value(t, result, Path_Result.Out_Of_Memory)
+   testing.expect_value(t, resolved, "")
+  } else {
+   testing.expect_value(t, result, Path_Result.Ok)
+   testing.expect_value(t, resolved, expected)
+   testing.expect_value(t, refusal.calls, allocations)
+   delete(resolved, a)
+  }
+  testing.expect_value(t, len(refusal.tracking.allocation_map), 0)
+ }
+}
+
 @(test)
 test_pure_order_decision_and_paths :: proc(t: ^testing.T) {
+ expect_resolution_refusals(t, "./state//x/", "/work/state/x", 3)
+ expect_resolution_refusals(t, "/abs//y", "/abs/y", 2)
+ nothing, refused := resolve_path_checked("/work", "../x", context.allocator)
+ testing.expect_value(t, refused, Path_Result.Refused)
+ testing.expect_value(t, nothing, "")
  testing.expect(t, compare_identity({"user", "db:a", "a"}, {"user", "db:a.b", "a.b"}) < 0)
  testing.expect(t, compare_identity({"user", "db:a", "a"}, {"user", "db:a", "a"}) == 0)
  testing.expect(t, compare_identity({"user", "db:a", "b"}, {"user", "db:a", "a"}) > 0)
