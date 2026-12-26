@@ -51,6 +51,8 @@ Every success has the same body, with this key order:
 
 `revision` and `document` are strings in `ready`, `rejected` and `saved`, otherwise null. `issue` is set only in `rejected`, `reason` only in `failed`. `editable` says whether the editor can copy and launch the workflow, which needs literal, pass and fail nodes only. A rejected answer without a storable document has `"document":""` and a valid revision, so it can still be edited.
 
+A source ID is a public ID of at most 64 bytes that begins with an ASCII letter or digit, as the compiler requires. A leading `_` or `-`, plain or escaped, answers 400 and no agent starts.
+
 | Refusal | HTTP, `error` |
 | --- | --- |
 | malformed request, bad source ID, control character, bad model | 400 `invalid_request` |
@@ -211,7 +213,7 @@ draft_install :: proc "contextless" (adapter: Draft_Adapter)
 
 Threads share two atomics: `turn.stop`, set by the listener, and `finished`, stored last by the worker. Everything else in a slot belongs to the worker until the join.
 
-Each turn gets a private folder `~/.noko/nokoapp/drafts/ID` with `work` as working folder, `scratch` for the agents that need one, and `work/home` for Codex. The worker removes it, except after `cleanup_failed`.
+Each turn gets a private folder `~/.noko/nokoapp/drafts/ID` with `work` as working folder, `scratch` for the agents that need one, and `work/home` for Codex. The worker removes it, except after a failed process cleanup, when a process may still use it. A turn whose folder is left, for either reason, never answers: the draft is `failed` with `cleanup_failed` and the server writes one line naming the draft id. The same holds at shutdown. The startup probe that cannot remove its folder exits 1 before the port is bound.
 
 Save, under the project lock:
 

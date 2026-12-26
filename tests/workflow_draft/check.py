@@ -27,7 +27,8 @@ sys.path.append(str(ROOT / "tests/launch_profiles"))
 import check_modes  # noqa: E402
 from sources import scratch_tree  # noqa: E402
 from workflow_process import (  # noqa: E402
-    Checkout, NONZERO, Recorder, ScriptedChild, test_build, test_launches, test_run)
+    Checkout, NONZERO, Recorder, ScriptedChild, failures_of, memory_fault, source_line, test_build, test_launches,
+    test_run)
 
 TESTS = "tests/workflow_draft"
 SUITE = f"{TESTS}/suite"
@@ -41,10 +42,13 @@ SUITE_COUNT = 10
 MEMORY = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
 RUNS = ["ready", "repair", "stale", "late", "failed", "full", "rejectedSave", "savedReuse"]
 MODEL_CONTROL = ('val accepted = s.state == "running"', 'val accepted = s.state != "none"')
-# package -> the tests of this slice that the older gates also list by name
+# package -> the tests of this slice that run by name, some also listed by the
+# older gates
 LISTED = {
     "odin/webhost": ["editor_publication_failures_keep_source_and_recover"],
     "odin/webcli": ["editor_options_need_an_explicit_root_and_profile"],
+    "odin/cmd/noko": ["draft_folders_keep_what_they_did_not_make", "draft_folders_report_a_failed_removal",
+                      "draft_probe_reports_a_retained_folder", "draft_turn_that_keeps_its_folder_never_answers"],
 }
 # name -> (file, production text, mutated text, witness, row and field of its first divergence)
 REPLAY_MUTANTS = {
@@ -66,6 +70,18 @@ TEST_MUTANTS = {
                         '&name, source, ""), 0) == 0'),
     "launch_before_check": ("odin/webhost/drafts_darwin.odin", "state != .Missing {return state}",
                             "state == .Corrupt {return state}"),
+}
+DRAFTS_TEST = "odin/webhost/drafts_test.odin"
+# name -> (procedure, its statement that must fail, the message of that
+# failure: the POST and the status it got instead of 409). The shared selected
+# test runs both statements and unrelated ones, so its failing alone proves
+# nothing.
+DIAGNOSTICS = {
+    "launch_before_check": ("check_refused_starts",
+                            'reply := send(t, e, "POST", DRAFTS_URL, start_body, 409)',
+                            "POST /api/v1/workflow-editor/drafts: 202 "),
+    "source_replaced": ("check_saves", 'conflict := act(t, e, taken, "save", save_body(taken_revision), 409)',
+                        "POST /api/v1/workflow-editor/drafts/[0-9a-f]{32}/save: 200 "),
 }
 # entry, required, forbidden
 BOUNDARIES = [
@@ -110,7 +126,7 @@ class Gate:
 
 
 def qualified(path, names):
-    package = path.rsplit("/", 1)[1]
+    package = "main" if path == "odin/cmd/noko" else path.rsplit("/", 1)[1]
     return [f"{package}.{name}" for name in names]
 
 
@@ -135,13 +151,24 @@ def suite(gate, mode):
 def listed(gate, path, mode):
     package = path.rsplit("/", 1)[1]
     names = qualified(path, LISTED[path])
-    binary = gate.build_tests(f"{package}-{mode}", path, [f"-o:{mode}"])
+    flags = ["-vet-packages:main"] if path == "odin/cmd/noko" else []
+    binary = gate.build_tests(f"{package}-{mode}", path, [f"-o:{mode}", *flags])
     gate.selected(f"{package}-{mode}", binary, names, len(names))
 
 
 def host_tree(work, name):
     rel, old, new = TEST_MUTANTS[name]
     return scratch_tree(work / f"tree-{name}", [(rel, old, new)], extra=(TESTS,))
+
+
+def diagnosed(name, text):
+    """The mutant's own assertion failed at its source line, without a memory
+    error."""
+    procedure, statement, message = DIAGNOSTICS[name]
+    line = source_line(ROOT / DRAFTS_TEST, procedure, statement)
+    return not memory_fault(text) and any(
+        file == Path(DRAFTS_TEST).name and at == line and re.match(message, said)
+        for file, at, said in failures_of(text))
 
 
 def test_mutant(gate, name, tree_of=host_tree):
@@ -152,6 +179,8 @@ def test_mutant(gate, name, tree_of=host_tree):
     text = gate.selected(f"mutant-{name}", binary, qualified("odin/webhost", [test]), 1, expect=(1,))
     if test not in text or "failed." not in text:
         raise Failed(f"mutant {name} did not fail in {test}")
+    if not diagnosed(name, text):
+        raise Failed(f"mutant {name} did not fail its own assertion")
 
 
 def replay_sources():
@@ -343,6 +372,34 @@ def check_divergences(gate):
                       f"a divergence with a {name} exit")
 
 
+def record(name, file=None, line=None, said=None):
+    """One error record of the test runner, by default the mutant's genuine one."""
+    procedure, statement, _ = DIAGNOSTICS[name]
+    genuine = {"launch_before_check": 'POST /api/v1/workflow-editor/drafts: 202 {"state":"running"}',
+               "source_replaced": f"POST /api/v1/workflow-editor/drafts/{'0' * 32}/save: 200 {{}}"}
+    line = line or source_line(ROOT / DRAFTS_TEST, procedure, statement)
+    return (f"[ERROR] --- [2026-01-01 00:00:00] [{file or Path(DRAFTS_TEST).name}:{line}:{procedure}()] "
+            f"{said or genuine[name]}\n")
+
+
+def check_diagnostics():
+    """The mutant judgment on literal records, before anything is compiled."""
+    swapped = {"launch_before_check": "source_replaced", "source_replaced": "launch_before_check"}
+    summary = " - webhost.editor_publication_failures_keep_source_and_recover\nThe test failed.\n"
+    for name, other in swapped.items():
+        check(diagnosed(name, record(name) + summary), f"{name}: the genuine diagnostic was refused")
+        refused = {
+            "the swapped record": record(other),
+            "a summary alone": summary,
+            "a copy failure": record(name, file="editor_test.odin") + summary,
+            "another line": record(name, line=1),
+            "another status": record(name, said="POST /api/v1/workflow-editor/drafts: 500 {}"),
+            "a memory error": record(name) + "Memory failure\n",
+        }
+        for what, text in refused.items():
+            check(not diagnosed(name, text), f"{name}: {what} was accepted")
+
+
 def scripted_tests(command, fault=None):
     """What a correct build or test binary would answer, without compiling."""
     command = [str(part) for part in command]
@@ -353,8 +410,9 @@ def scripted_tests(command, fault=None):
     if fault == "selection" and names:
         count = 0
     plural = "" if count == 1 else "s"
-    if "/tests-source_replaced" in command[0] or "/tests-launch_before_check" in command[0]:
-        return 1, f"Finished {count} test{plural} in 1ms. The test failed.\n - {names[0][0]}\n".encode()
+    for name in TEST_MUTANTS:
+        if command[0].endswith(f"/tests-{name}"):
+            return 1, f"{record(name)}Finished {count} test{plural} in 1ms. The test failed.\n - {names[0][0]}\n".encode()
     return 0, f"Finished {count} test{plural} in 1ms.\n".encode()
 
 
@@ -428,6 +486,7 @@ def check_controls(work, logs):
     gate = Gate(work, logs)
     check_evidence(gate)
     check_divergences(gate)
+    check_diagnostics()
     check_launches(work, logs)
     check_stage(work)
 

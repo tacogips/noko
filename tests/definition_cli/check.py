@@ -5,13 +5,10 @@ Run by `mise run verify:workflow-definition-cli`. It reuses the run directory,
 process, proof and fixture helpers of the definition edit gate. Every history
 is built through the public CLI over private synthetic catalogs.
 """
-import fcntl
 import importlib.util
 import json
 import os
 from pathlib import Path
-import select
-import signal
 import sqlite3
 import subprocess
 from contextlib import ExitStack
@@ -25,7 +22,7 @@ edits = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(edits)
 
 ROOT, RUN, require, run = edits.ROOT, edits.RUN, edits.require, edits.run
-request_id, document, fd_env = edits.request_id, edits.document, edits.fd_env
+request_id, document = edits.request_id, edits.document
 REPLAY = "tests/definition_cli/replay"
 
 
@@ -330,20 +327,53 @@ def paging(binary, stack):
     require(middle == ["51", "50"], "middle cursor")
 
 
+# A writer that lost the race says one of these and nothing else.
+BUSY, STALE = b"Busy\n", b"Conflict\n"
+
+
+def race_winner(texts, replies):
+    """The text of the one writer that committed, or None when lock contention
+    refused both. Every other outcome, as a crash beside a commit, fails."""
+    winners = [text for text, (code, _, _) in zip(texts, replies) if code == 0]
+    losers = [reply for reply in replies if reply[0] != 0]
+    require(len(winners) <= 1, f"two stale writers succeeded {replies}")
+    for code, out, err in losers:
+        require(code == 1 and out == b"" and err in (BUSY, STALE), f"a losing writer {(code, out, err)!r}")
+    if winners:
+        return winners[0]
+    require(all(err == BUSY for _, _, err in losers), f"both writers lost without contention {replies}")
+    return None
+
+
+def check_race_judgment():
+    """race_winner on literal replies, before anything is compiled."""
+    won, stale, busy = (0, b'{"version":"2"}', b""), (1, b"", b"Conflict\n"), (1, b"", b"Busy\n")
+    require(race_winner(("x", "y"), [won, stale]) == "x", "control: the first winner")
+    require(race_winner(("x", "y"), [busy, won]) == "y", "control: the second winner")
+    require(race_winner(("x", "y"), [busy, busy]) is None, "control: double contention")
+    crashed = (-9, b"", b"")
+    for what, replies in (("a signal beside a commit", [crashed, won]), ("two signals", [crashed, crashed]),
+                          ("a usage exit", [(2, b"", b"Conflict\n"), won]),
+                          ("an unrelated failure", [(1, b"", b"InvalidInput\n"), won]),
+                          ("partial output", [(1, b"{", b"Conflict\n"), won]),
+                          ("two commits", [won, won]), ("a stale loser with no winner", [busy, stale])):
+        error = edits.raised_by(lambda: race_winner(("x", "y"), replies))
+        require(isinstance(error, SystemExit), f"control: {what} was accepted")
+
+
 def race(binary, stack):
     f = Fixture(binary, stack)
     f.add("demo", "a")
-    children = [subprocess.Popen([binary, "workflow", "definition", "update", "demo", "--patch", patch(text),
-                                  "--expected-version", "1"], cwd=f.job / "cwd", env=f.env, pass_fds=f.fds,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE) for text in ("x", "y")]
-    codes = []
-    for child in children:
-        child.communicate(timeout=60)
-        codes.append(child.returncode)
-    require(codes.count(0) <= 1, f"two stale writers succeeded {codes}")
-    require(len(f.listed("demo")) == 1 + codes.count(0), "racing writers history")
+    texts = ("x", "y")
+    replies = edits.run_writers([[binary, "workflow", "definition", "update", "demo", "--patch", patch(text),
+                                  "--expected-version", "1"] for text in texts],
+                                cwd=f.job / "cwd", env=f.env, pass_fds=f.fds)
+    winner = race_winner(texts, replies)
+    # The stored text is the winner's before anything else writes.
+    require(f.text_of("demo") == ("a" if winner is None else winner), "the stored text is not the winner's")
+    require(len(f.listed("demo")) == (1 if winner is None else 2), "racing writers history")
     # Lock contention may refuse both. The store must then still admit one writer.
-    if not codes.count(0):
+    if winner is None:
         f.json("definition", "update", "demo", "--patch", patch("x"), "--expected-version", "1")
     refused(f, "definition", "update", "demo", "--patch", patch("z"), "--expected-version", "1", err="Conflict")
     require(f.listed("demo") == ["2", "1"], "one stale fence admitted more than one writer")
@@ -355,36 +385,10 @@ def interrupted(probe, binary, stack):
         f = Fixture(binary, stack)
         f.add("demo", "a")
         before = f.state()
-        sr, sw = os.pipe()
-        cr, cw = os.pipe()
-        safe = tuple(fcntl.fcntl(fd, fcntl.F_DUPFD, 40) for fd in f.fds)
-        sw2, cr2 = (fcntl.fcntl(fd, fcntl.F_DUPFD, 20) for fd in (sw, cr))
-        for fd in (sr, sw, cr, cw, sw2, cr2, *safe):
-            stack.callback(os.close, fd)
-        for fd in (*safe, sw2, cr2):
-            os.set_inheritable(fd, True)
-        env = dict(f.env, NOKO_CATALOG_DURABILITY_TEST=point)
-        fd_env(env, safe)
-
-        def setup():
-            os.dup2(sw2, 3)
-            os.dup2(cr2, 4)
-
         args = ["definition", "update", "demo", "--patch", patch("b"), "--request-id", request_id(1),
                 "--history-retention", "1"]
-        child = subprocess.Popen([probe, "workflow", *args], cwd=f.job / "cwd", env=env, close_fds=False,
-                                 preexec_fn=setup, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            os.write(cw, b"NOKODUR1")
-            require(select.select([sr], [], [], 15)[0], f"{point} was not reached")
-            require(os.read(sr, 2) == b"D\n", point)
-            child.kill()
-            child.communicate(timeout=30)
-            require(child.returncode == -signal.SIGKILL, point)
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.communicate(timeout=15)
+        edits.durability_cut([probe, "workflow", *args], f.job / "cwd",
+                             dict(f.env, NOKO_CATALOG_DURABILITY_TEST=point), f.fds, point)
         committed = point == "apply-after-commit-v1"
         require((f.state() != before) == committed, f"{point} durable state")
         require(f.json(*args) == {"version": "2"}, f"{point} retry")
@@ -421,6 +425,9 @@ def processes():
 
 def main():
     os.chdir(ROOT)
+    edits.check_writers()
+    edits.check_probe_isolation()
+    check_race_judgment()
     boundaries()
     edits.lean("odin/definitioncli/proofs/DefinitionCli.lean", "DefinitionCli", 5)
     unit()

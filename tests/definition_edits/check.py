@@ -18,11 +18,14 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import ExitStack
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tests"))
 import workflow_fixture  # noqa: E402
+from owned_server import Owned  # noqa: E402
 # fd_env and the constants stay part of this module's surface for the gates that load it.
 from workflow_fixture import DEPS, MEMORY, fd_env  # noqa: E402
 from workflow_process import (  # noqa: E402
@@ -217,42 +220,94 @@ class Fixture(workflow_fixture.Fixture):
         return schema, rows
 
 
+ANNOUNCEMENT = rb"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n"
+ANNOUNCEMENT_LIMIT = 256
+ANNOUNCEMENT_SECONDS = 20
+
+
+def read_announcement(fd, seconds, limit=ANNOUNCEMENT_LIMIT, ready=select.select):
+    """One line of at most `limit` bytes under one deadline, however it is split."""
+    end, line = time.monotonic() + seconds, b""
+    while b"\n" not in line:
+        left = end - time.monotonic()
+        require(left > 0, "no listener announcement")
+        if not ready([fd], [], [], left)[0]:
+            continue
+        chunk = os.read(fd, limit + 1 - len(line))
+        require(chunk, "the listener ended before its announcement")
+        line += chunk
+        require(len(line) <= limit, "the listener announcement is too long")
+    return line
+
+
 class Listener:
-    def __init__(self, fixture, *flags):
+    def __init__(self, fixture, *flags, popen=subprocess.Popen, seconds=ANNOUNCEMENT_SECONDS, ready=select.select,
+                 temporary=tempfile.TemporaryFile):
         self.token = secrets.token_hex(32)
-        self.stderr = tempfile.TemporaryFile(dir=SCRATCH)
-        self.proc = subprocess.Popen([fixture.binary, "workflow", "definition", "serve", *flags],
-                                     cwd=fixture.job / "cwd", env=fixture.env, pass_fds=fixture.fds,
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr)
+        # The log belongs to this object: every way out closes it.
+        self.stderr = temporary(dir=SCRATCH)
+        self.closed = False
+        try:
+            self.proc = popen([fixture.binary, "workflow", "definition", "serve", *flags],
+                              cwd=fixture.job / "cwd", env=fixture.env, pass_fds=fixture.fds,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr)
+        except BaseException:
+            try:
+                self.stderr.close()
+            except BaseException as error:
+                print(f"the listener log close also failed: {type(error).__name__}: {error}", flush=True)
+            raise
+        self.owned = Owned(self.proc, "definition listener")
         try:
             self.proc.stdin.write(self.token.encode() + b"\n")
             self.proc.stdin.close()
-            require(select.select([self.proc.stdout], [], [], 20)[0], "no listener announcement")
-            match = re.match(rb"^http://127\.0\.0\.1:([0-9]{1,5})/graphql\n$", self.proc.stdout.readline())
+            match = re.fullmatch(ANNOUNCEMENT, read_announcement(self.proc.stdout.fileno(), seconds, ready=ready))
             require(match, "bad listener announcement")
             self.port = int(match.group(1))
-        except BaseException:
-            self.close()
+        except BaseException as error:
+            self.close(error)
             raise
 
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
-        self.close()
+    def __exit__(self, _kind, error, _trace):
+        self.close(error)
 
-    def close(self):
-        if self.proc.poll() is None:
-            self.proc.terminate()
-            try:
+    def close(self, primary=None):
+        """Ends and reaps the listener, then reads its log. An error here is
+        raised only when `primary` is None."""
+        if self.closed:
+            return
+        self.closed = True
+        failure, leaked = None, False
+        try:
+            if self.proc.poll() is None:
+                self.proc.terminate()
                 self.proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=15)
-        self.proc.stdout.close()
-        self.stderr.seek(0)
-        require(SENTINEL.encode() not in self.stderr.read(), "the listener logged prompt text")
-        self.stderr.close()
+        except subprocess.TimeoutExpired:
+            pass  # the release kills it
+        except BaseException as error:
+            failure = error
+        try:
+            self.owned.release(primary or failure)
+        except BaseException as error:
+            failure = failure or error
+        try:
+            self.stderr.seek(0)
+            leaked = SENTINEL.encode() in self.stderr.read()
+        except BaseException as error:
+            failure = failure or error
+        if leaked:
+            failure = failure or SystemExit(f"FAIL the listener logged prompt text (logs in {RUN})")
+        try:
+            self.stderr.close()
+        except BaseException as error:
+            failure = failure or error
+        if failure is not None:
+            if primary is None:
+                raise failure
+            print(f"the listener cleanup also failed: {type(failure).__name__}: {failure}", flush=True)
 
     def post(self, query, variables=None, token=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
@@ -267,6 +322,375 @@ class Listener:
             return response.status, json.loads(response.read())
         finally:
             connection.close()
+
+
+def run_writers(argvs, popen=subprocess.Popen, **options):
+    """Starts every writer before it waits for one and gives (status, stdout,
+    stderr) of each. Every started writer is reaped and its pipes closed, also
+    after a failed start, wait or cleanup; the first error propagates."""
+    writers, primary = [], None
+    try:
+        for argv in argvs:
+            child = popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+            writers.append(Owned(child, f"writer {len(writers)}"))
+        replies = []
+        for writer in writers:
+            out, err = writer.process.communicate(timeout=PROCESS_LIMIT)
+            replies.append((writer.process.returncode, out, err))
+        return replies
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        failure = None
+        for writer in writers:
+            try:
+                writer.release(primary)
+            except BaseException as error:
+                failure = failure or error
+        if failure is not None and primary is None:
+            raise failure
+
+
+def durability_cut(argv, cwd, env, grants, point, popen=subprocess.Popen, pipe=os.pipe, duplicate=fcntl.fcntl):
+    """Runs one probe up to `point`, kills it there, reaps it and gives its
+    streams. Beyond the standard streams the child gets copies of `grants` and
+    the two probe pipes on 3 and 4, and nothing else of this process. Every
+    descriptor made here is closed before it returns."""
+    with ExitStack() as stack:
+        def own(fd):
+            stack.callback(os.close, fd)
+            return fd
+
+        def pair():
+            ends = pipe()
+            return own(ends[0]), own(ends[1])
+
+        # Occupy 3 and 4 so that no descriptor of the launch itself lands there.
+        while own(os.open(os.devnull, os.O_RDONLY)) <= 4:
+            pass
+        sr, sw = pair()
+        cr, cw = pair()
+        granted = tuple(own(duplicate(fd, fcntl.F_DUPFD, 40)) for fd in grants)
+        signal_end, control_end = (own(duplicate(fd, fcntl.F_DUPFD, 20)) for fd in (sw, cr))
+        env = dict(env)
+        fd_env(env, granted)
+
+        def setup():
+            os.dup2(signal_end, 3)
+            os.dup2(control_end, 4)
+
+        child = popen(argv, cwd=cwd, env=env, pass_fds=(3, 4, *granted), preexec_fn=setup,
+                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        owned, primary = Owned(child, f"probe {point}"), None
+        try:
+            os.write(cw, b"NOKODUR1")
+            require(select.select([sr], [], [], 15)[0], f"{point} was not reached")
+            require(os.read(sr, 2) == b"D\n", point)
+            child.kill()
+            out, err = child.communicate(timeout=PROCESS_LIMIT)
+            require(child.returncode == -signal.SIGKILL, point)
+            return out, err
+        except BaseException as error:
+            primary = error
+            raise
+        finally:
+            owned.release(primary)
+
+
+# -- the judgments of the process helpers, before anything is compiled --------
+
+def open_descriptors():
+    found = set()
+    for fd in range(256):
+        try:
+            os.fstat(fd)
+            found.add(fd)
+        except OSError:
+            pass
+    return found
+
+
+def raised_by(action):
+    try:
+        action()
+    except BaseException as error:
+        return error
+    return None
+
+
+class Writer:
+    """A scripted `Popen` child. `plan` answers communicate: an exception is
+    raised once, else (status, out, err)."""
+
+    def __init__(self, journal, plan, drain=None):
+        self.journal, self.plan, self.drain = journal, list(plan), drain
+        self.returncode, self.signals = None, 0
+        self.stdout, self.stderr = tempfile.TemporaryFile(dir=SCRATCH), tempfile.TemporaryFile(dir=SCRATCH)
+
+    def communicate(self, timeout):
+        self.journal.append("wait")
+        step = self.plan.pop(0) if self.plan else self.drain
+        if isinstance(step, BaseException):
+            raise step
+        if step is None:
+            self.returncode = -9 if self.returncode is None else self.returncode
+            return b"", b""
+        self.returncode = step[0]
+        return step[1], step[2]
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout):
+        self.returncode = -9 if self.returncode is None else self.returncode
+        return self.returncode
+
+    def kill(self):
+        self.signals += 1
+
+
+def check_writers():
+    def scripted(*plans, fail_start=None):
+        journal, started = [], []
+
+        def popen(argv, **options):
+            journal.append("start")
+            if fail_start is not None and len(started) == fail_start:
+                raise OSError("no second writer")
+            started.append(Writer(journal, *plans[len(started)]))
+            return started[-1]
+
+        replies, error = None, None
+        try:
+            replies = run_writers([["a"], ["b"]], popen=popen)
+        except BaseException as caught:
+            error = caught
+        require(all(w.returncode is not None and w.stdout.closed and w.stderr.closed for w in started),
+                "control: a writer or its stream was left")
+        return replies, error, journal
+
+    clean, error, journal = scripted(([(0, b"x", b"")],), ([(1, b"", b"Busy\n")],))
+    require(error is None and clean == [(0, b"x", b""), (1, b"", b"Busy\n")], f"control: replies {clean}")
+    require(journal[:3] == ["start", "start", "wait"], f"control: writers did not overlap {journal}")
+    _, error, journal = scripted(([],), fail_start=1)
+    require(isinstance(error, OSError) and journal[:2] == ["start", "start"], "control: a failed second start")
+    for first in (subprocess.TimeoutExpired("a", 1), KeyboardInterrupt()):
+        _, error, _ = scripted(([first],), ([(0, b"", b"")],))
+        require(error is first, "control: the first wait error was lost")
+    first = KeyboardInterrupt()
+    _, error, _ = scripted(([first], OSError("drain")), ([], OSError("drain again")))
+    require(error is first, "control: a failed cleanup drain replaced the first error")
+
+
+def check_listener():
+    class Input:
+        def __init__(self, failure):
+            self.failure, self.closed = failure, False
+
+        def write(self, data):
+            if self.failure is not None:
+                raise self.failure
+
+        def close(self):
+            self.closed = True
+
+    class Log:
+        """The listener's log file, whose close can fail after it closed."""
+
+        def __init__(self, failure):
+            self.file, self.failure = tempfile.TemporaryFile(dir=SCRATCH), failure
+
+        def write(self, data):
+            return self.file.write(data)
+
+        def seek(self, at):
+            return self.file.seek(at)
+
+        def read(self):
+            return self.file.read()
+
+        @property
+        def closed(self):
+            return self.file.closed
+
+        def close(self):
+            if self.file.closed:
+                return
+            self.file.close()
+            if self.failure is not None:
+                raise self.failure
+
+    class Child:
+        def __init__(self, said, ended, log, stderr, write_failure, drain_failure):
+            read, write = os.pipe()
+            os.write(write, said)
+            self.write = None if ended else write
+            if ended:
+                os.close(write)
+            self.stdout = os.fdopen(read, "rb", buffering=0)
+            self.stdin, self.drain_failure = Input(write_failure), drain_failure
+            self.stderr, self.returncode, self.waits = None, None, 0
+            stderr.write(log)
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = 0
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout):
+            self.waits += 1
+            return self.returncode
+
+        def communicate(self, timeout):
+            if self.drain_failure is not None:
+                raise self.drain_failure
+            return b"", None
+
+    fixture = SimpleNamespace(binary="scripted", job=SCRATCH, env={}, fds=())
+
+    def scripted(said, ended=False, log=b"", ready=select.select, write=None, drain=None, closing=None,
+                 spawn=None, body=None):
+        children, logs = [], []
+
+        def temporary(dir):
+            logs.append(Log(closing))
+            return logs[-1]
+
+        def popen(argv, stderr, **options):
+            if spawn is not None:
+                raise spawn
+            children.append(Child(said, ended, log, stderr, write, drain))
+            return children[-1]
+
+        listener, error = None, None
+        try:
+            listener = Listener(fixture, popen=popen, seconds=1, ready=ready, temporary=temporary)
+            with listener:
+                if body is not None:
+                    raise body
+        except BaseException as caught:
+            error = caught
+        require(len(logs) == 1 and logs[0].closed, "control: the listener log was left open")
+        for child in children:
+            require(child.returncode is not None and child.waits > 0 and child.stdin.closed and child.stdout.closed,
+                    "control: the listener was left")
+            if child.write is not None:
+                os.close(child.write)
+        return listener, error
+
+    line = b"http://127.0.0.1:4242/graphql\n"
+    listener, error = scripted(line)
+    require(error is None and listener.port == 4242, f"control: announcement {error}")
+    # One byte at a time: the reader joins the pieces.
+    read, write = os.pipe()
+    try:
+        pieces = iter([line[:1], line[1:9], line[9:]])
+
+        def feed(fds, *_):
+            os.write(write, next(pieces))
+            return fds, [], []
+
+        require(read_announcement(read, 1, ready=feed) == line, "control: a split announcement")
+    finally:
+        os.close(read)
+        os.close(write)
+    interrupted = KeyboardInterrupt()
+
+    def interrupt(*_):
+        raise interrupted
+
+    for what, options, reason in (("a silent prefix", {"said": line[:20]}, "no listener announcement"),
+                                  ("overflow", {"said": b"h" * 300}, "too long"),
+                                  ("EOF", {"said": line[:20], "ended": True}, "ended before"),
+                                  ("an extra line", {"said": line + b"x"}, "bad listener announcement")):
+        _, error = scripted(**options)
+        require(isinstance(error, SystemExit) and reason in str(error), f"control: {what} gave {error}")
+    _, error = scripted(line, ready=interrupt)
+    require(error is interrupted, "control: an interrupted read")
+    _, error = scripted(line, log=SENTINEL.encode())
+    require(isinstance(error, SystemExit) and "logged prompt text" in str(error), f"control: sentinel {error}")
+    _, error = scripted(b"h" * 300, log=SENTINEL.encode())
+    require(isinstance(error, SystemExit) and "too long" in str(error), "control: the first error was replaced")
+
+    # The token write is interrupted and the cleanup drain fails too.
+    _, error = scripted(line, write=interrupted, drain=OSError("drain"))
+    require(error is interrupted, f"control: an interrupted token write gave {error}")
+    # A log that cannot be closed replaces no earlier error and hides none.
+    closing = OSError("close")
+    refused = OSError("spawn")
+    _, error = scripted(line, spawn=refused, closing=closing)
+    require(error is refused, f"control: a refused spawn gave {error}")
+    _, error = scripted(line + b"x", closing=closing)
+    require(isinstance(error, SystemExit) and "bad listener announcement" in str(error),
+            f"control: close over a startup error {error}")
+    broken = ValueError("body")
+    _, error = scripted(line, closing=closing, body=broken)
+    require(error is broken, f"control: close over a body error {error}")
+    _, error = scripted(line, log=SENTINEL.encode(), closing=closing)
+    require(isinstance(error, SystemExit) and "logged prompt text" in str(error), "control: close over the sentinel")
+    _, error = scripted(line, closing=closing)
+    require(error is closing, f"control: a sole close failure gave {error}")
+
+
+PROBE_CHILD = """import os, time
+os.read(4, 8)
+found = []
+for fd in range(3, 256):
+    try:
+        os.fstat(fd)
+        found.append(fd)
+    except OSError:
+        pass
+print(*found, flush=True)
+os.write(3, b"D\\n")
+time.sleep(60)
+"""
+
+
+def check_probe_isolation():
+    """Two successive real children see their own grants and pipes and nothing
+    else; a refused pipe or duplicate leaves no descriptor behind."""
+    with ExitStack() as stack:
+        sentinel = os.open(os.devnull, os.O_RDONLY)
+        stack.callback(os.close, sentinel)
+        os.set_inheritable(sentinel, True)
+        grants = []
+        for _ in range(2):
+            grant = os.open(os.devnull, os.O_RDONLY)
+            stack.callback(os.close, grant)
+            grants.append(grant)
+        before = open_descriptors()
+        for point in ("first", "second"):
+            out, _ = durability_cut([sys.executable, "-I", "-c", PROBE_CHILD], SCRATCH, {}, grants, point)
+            seen = [int(fd) for fd in out.split()]
+            require(seen[:2] == [3, 4] and len(seen) == 4 and all(fd >= 40 for fd in seen[2:]),
+                    f"control: the {point} child saw {seen}")
+            require(open_descriptors() == before, f"control: the {point} point left descriptors")
+
+        def refuse_after(real, allowed):
+            calls = iter(range(allowed))
+
+            def call(*args):
+                if next(calls, None) is None:
+                    raise OSError("refused")
+                return real(*args)
+
+            return call
+
+        def no_child(*args, **options):
+            require(False, "control: a child was started after a refusal")
+
+        for name, real, count in (("pipe", os.pipe, 2), ("duplicate", fcntl.fcntl, 4)):
+            for allowed in range(count):
+                error = raised_by(lambda: durability_cut(["x"], SCRATCH, {}, grants, "refused", popen=no_child,
+                                                         **{name: refuse_after(real, allowed)}))
+                require(isinstance(error, OSError), f"control: {name} {allowed} gave {error}")
+                require(open_descriptors() == before, f"control: {name} {allowed} left descriptors")
 
 
 SELECT = "{ version { versionId revision documentJson } }"
@@ -410,12 +834,7 @@ def scenario(binary, consumer, stack):
     argv = [[f.binary, "workflow", "definition", "update-prompt", "demo", "--expected-version", "10",
              "--expected-revision", "10", "--node", "n", "--text", t, "--yes", "--request-id", request_id(n)]
             for n, t in ((30, "E"), (31, "F"))]
-    children = [subprocess.Popen(v, cwd=f.job / "cwd", env=f.env, pass_fds=f.fds, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE) for v in argv]
-    codes = []
-    for child in children:
-        child.communicate(timeout=PROCESS_LIMIT)
-        codes.append(child.returncode)
+    codes = [code for code, _, _ in run_writers(argv, cwd=f.job / "cwd", env=f.env, pass_fds=f.fds)]
     require(sorted(codes) == [0, 1], f"concurrent writers {codes}")
     require(f.current("demo")[1] == 11, "concurrent writers moved twice")
 
@@ -446,36 +865,9 @@ def interrupted(probe, binary, consumer, stack):
         f.call("catalog", "init")
         f.import_workflow("demo", document("demo", "a"))
         before = f.state()
-        sr, sw = os.pipe()
-        cr, cw = os.pipe()
-        safe = tuple(fcntl.fcntl(fd, fcntl.F_DUPFD, 40) for fd in f.fds)
-        sw2, cr2 = (fcntl.fcntl(fd, fcntl.F_DUPFD, 20) for fd in (sw, cr))
-        for fd in (sr, sw, cr, cw, sw2, cr2, *safe):
-            stack.callback(os.close, fd)
-        for fd in (*safe, sw2, cr2):
-            os.set_inheritable(fd, True)
-        env = dict(f.env, NOKO_CATALOG_DURABILITY_TEST=point)
-        fd_env(env, safe)
-
-        def setup():
-            os.dup2(sw2, 3)
-            os.dup2(cr2, 4)
-
         args = ["workflow", "definition", "update-prompt", "demo", "--expected-version", "1",
                 "--expected-revision", "1", "--node", "n", "--text", "b", "--yes", "--request-id", request_id(1)]
-        child = subprocess.Popen([probe, *args], cwd=f.job / "cwd", env=env, close_fds=False, preexec_fn=setup,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            os.write(cw, b"NOKODUR1")
-            require(select.select([sr], [], [], 15)[0], f"{point} was not reached")
-            require(os.read(sr, 2) == b"D\n", point)
-            child.kill()
-            child.communicate(timeout=PROCESS_LIMIT)
-            require(child.returncode == -signal.SIGKILL, point)
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.communicate(timeout=PROCESS_LIMIT)
+        durability_cut([probe, *args], f.job / "cwd", dict(f.env, NOKO_CATALOG_DURABILITY_TEST=point), f.fds, point)
         committed = point == "apply-after-commit-v1"
         require((f.state() != before) == committed, f"{point} durable state")
         f.edit("update-prompt", "demo", 1, 1, 1, "--node", "n", "--text", "b")
@@ -505,6 +897,9 @@ def processes():
 def main():
     os.chdir(ROOT)
     (RUN / "controls").mkdir()
+    check_writers()
+    check_listener()
+    check_probe_isolation()
     check_launches()
     workflow_fixture.check_calls(lambda stack, checkout: Fixture("noko", None, stack, checkout), run,
                                  RUN / "controls" / "calls", require)

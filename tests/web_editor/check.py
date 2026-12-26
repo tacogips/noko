@@ -34,22 +34,68 @@ TESTS = {
 }
 RUNS = ["create", "change", "stale", "staleAsset", "profile", "denied", "interrupt", "capacity",
         "evidence", "failure", "cancel", "isolation", "owner"]
-# name -> (source file, production text, mutated text, witness that must diverge)
+SEEDS = ["12345", "271828", "31337"]
+VECTORS = 8
+# name -> (source file, production text, mutated text, witness, and the row,
+# field, expected and actual value of its first divergence)
 MUTANTS = {
     "omitted_profile": ("types.odin", "if profile != grant.profile {return .Conflict}",
-                        'if profile == "" && grant.profile == "" {return .Conflict}', "profile"),
+                        'if profile == "" && grant.profile == "" {return .Conflict}', "profile",
+                        (1, "status", "conflict", "ok")),
     "stale_asset": ("settings.odin", "if expected_asset != asset {return .Conflict}",
-                    'if expected_asset == "" && asset != "" {return .Conflict}', "staleAsset"),
+                    'if expected_asset == "" && asset != "" {return .Conflict}', "staleAsset",
+                    (2, "status", "conflict", "ok")),
     "capacity_off_by_one": ("registry.odin", "!fits(u64(r.count), 1, u64(r.capacity))",
-                            "!fits(u64(r.count), 1, u64(r.capacity) + 1)", "capacity"),
+                            "!fits(u64(r.count), 1, u64(r.capacity) + 1)", "capacity",
+                            (4, "status", "unavailable", "accepted")),
     "cross_job_cancel": ("registry.odin", "if s.session != session {continue}",
-                         "if len(session) == 0 {continue}", "cancel"),
+                         "if len(session) == 0 {continue}", "cancel",
+                         (7, "ctx0.job0.state", "running", "cancelled")),
     "fabricated_step": ("registry.odin", "e.step = small(step)", "e.step = small(node if len(step) > 0 else step)",
-                        "evidence"),
+                        "evidence", (3, "ctx0.job0.step0", "s0", "n0")),
 }
 
 
+def mismatch_line(trace, row, field, want, got):
+    return f"MISMATCH {trace} row {row} field {field} want {want} got {got}"
+
+
+def diverged(code, text, line):
+    """A mutant is rejected by exit 1 whose first mismatch line is exactly `line`."""
+    first = next((item for item in text.splitlines() if item.startswith("MISMATCH")), None)
+    return code == 1 and first == line
+
+
+def completed(code, text, record):
+    """A clean run prints its whole success record once and nothing else."""
+    return code == 0 and text == record + "\n"
+
+
+def check_judgments():
+    """Both judgments on literal outputs, before anything is compiled."""
+    trace = Path("/t/evidence_run.itf.json")
+    good = mismatch_line(trace, 3, "ctx0.job0.step0", "s0", "n0")
+    accepted = [diverged(1, f"noise\n{good}\n", good)]
+    refused = [diverged(code, text, good) for code, text in (
+        (0, good + "\n"), (-9, good + "\n"), (2, good + "\n"), (1, ""), (1, "MISMATCH\n"), (1, "DECODE json\n"),
+        (1, mismatch_line("/t/cancel_run.itf.json", 3, "ctx0.job0.step0", "s0", "n0")),
+        (1, mismatch_line(trace, 4, "ctx0.job0.step0", "s0", "n0")),
+        (1, mismatch_line(trace, 3, "ctx0.job0.step1", "s0", "n0")),
+        (1, mismatch_line(trace, 3, "ctx0.job0.step0", "s1", "n0")),
+        (1, mismatch_line(trace, 3, "ctx0.job0.step0", "s0", "n1")),
+        (1, f"{mismatch_line(trace, 2, 'status', 'ok', 'conflict')}\n{good}\n"))]
+    accepted += [completed(0, "replayed 16\n", "replayed 16"), completed(0, "vectors 8\n", "vectors 8")]
+    refused += [completed(code, text, record) for code, text, record in (
+        (0, "", "replayed 16"), (0, "vectors 8\n", "replayed 16"), (0, "replayed 16\n", "vectors 8"),
+        (0, "replayed 15\n", "replayed 16"), (0, "vectors 7\n", "vectors 8"),
+        (0, "replayed 16\nreplayed 16\n", "replayed 16"), (0, "replayed 160\n", "replayed 16"),
+        (1, "replayed 16\n", "replayed 16"))]
+    if not all(accepted) or any(refused):
+        sys.exit(f"the gate's own judgments failed: {accepted} {refused}")
+
+
 def main():
+    check_judgments()
     if not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
     os.chdir(ROOT)
@@ -59,14 +105,19 @@ def main():
     print("logs", logs, flush=True)
     counter = [0]
 
-    def run(label, command, fails=False, timeout=1800):
+    def run(label, command, expect=0, record=None, divergence=None, timeout=1800):
         counter[0] += 1
         log = logs / f"{counter[0]:02d}-{label}.log"
         with log.open("x") as output:
             result = subprocess.run([str(c) for c in command], stdout=output, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, timeout=timeout, cwd=ROOT)
         text = log.read_text(errors="replace")
-        good = (result.returncode != 0) if fails else (result.returncode == 0)
+        if divergence is not None:
+            good = diverged(result.returncode, text, divergence)
+        elif record is not None:
+            good = completed(result.returncode, text, record)
+        else:
+            good = result.returncode == expect
         print(f"{'ok  ' if good else 'FAIL'} {label}: exit {result.returncode} log {log}", flush=True)
         if not good:
             print(text[-6000:])
@@ -91,7 +142,7 @@ def main():
     deps("replay", "tests/web_editor/replay", require=["odin/webeditor"], forbid=outer)
 
     refused = run("private-probe", ["odin", "build", "tests/web_editor/probe_private", *check_modes.plain(), "-vet", "-max-error-count:20",
-                                    f"-out:{work}/probe-private"], fails=True)
+                                    f"-out:{work}/probe-private"], expect=1)
     for name, package in (("digest", "webeditor"), ("splice", "webeditor"), ("token_used", "webeditor"),
                           ("editor_open", "webhost"), ("editor_cancel", "webhost"), ("publish_copy", "webhost")):
         alias = "we" if package == "webeditor" else package
@@ -138,23 +189,37 @@ def main():
     if sorted(traces.glob("*.itf.json")) != sorted(witnesses):
         sys.exit("witness traces differ from the required set")
     seeded = []
-    for seed in ("12345", "271828", "31337"):
+    for seed in SEEDS:
         trace = traces / f"seed-{seed}.itf.json"
         run(f"quint-seed-{seed}", ["quint", "run", MODEL, "--main=editor", "--invariant=safe", "--max-samples=1000",
                                    "--max-steps=40", f"--seed={seed}", "--backend", "rust", "--verbosity=1",
                                    "--out-itf", trace])
         seeded.append(trace)
 
+    text = run("replay-unit", ["odin", "test", "tests/web_editor/replay", "-vet", *check_modes.plain(),
+                               "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                               f"-out:{work}/replay-unit"])
+    if not re.search(r"Finished 3 tests\b", text):
+        sys.exit("the replay driver tests did not finish")
+
     replay = work / "replay"
     run("replay-build", ["odin", "build", "tests/web_editor/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
-    run("replay", [replay, *witnesses, *seeded])
+    run("replay", [replay, *witnesses, *seeded], record=f"replayed {len(RUNS) + len(SEEDS)}")
     vectors = [",".join(row) for row in re.findall(r"^#guard fits (\d+) (\d+) (\d+) == (true|false)$",
                                                   (ROOT / PROOF).read_text(), re.M)]
-    if len(vectors) != 8:
+    if len(vectors) != VECTORS:
         sys.exit("Lean decision vectors are missing")
-    run("replay-vectors", [replay, "vectors", *vectors])
+    run("replay-vectors", [replay, "vectors", *vectors], record=f"vectors {VECTORS}")
+    # The same binary and inputs with one comparison left out: a short record
+    # with exit 0, which the full verdict refuses.
+    traces_all = [*witnesses, *seeded]
+    for label, arguments, noun, count in (("replay-omitted-row", traces_all, "replayed", len(traces_all)),
+                                          ("replay-omitted-vector", ["vectors", *vectors], "vectors", VECTORS)):
+        text = run(label, [replay, "omit-one", *arguments], record=f"{noun} {count - 1}")
+        if completed(0, text, f"{noun} {count}"):
+            sys.exit(f"the full verdict accepts an omitted comparison: {label}")
 
-    for name, (source, old, new, witness) in MUTANTS.items():
+    for name, (source, old, new, witness, divergence) in MUTANTS.items():
         tree = work / f"mutant-{name}"
         package = tree / "odin/webeditor"
         package.mkdir(parents=True)
@@ -170,9 +235,8 @@ def main():
         (package / source).write_text(text.replace(old, new))
         exe = work / f"replay-{name}"
         run(f"mutant-build-{name}", ["odin", "build", consumer, *check_modes.plain(), f"-out:{exe}"])
-        output = run(f"mutant-{name}", [exe, traces / f"{witness}_run.itf.json"], fails=True)
-        if "MISMATCH" not in output:
-            sys.exit(f"mutant {name} failed without a divergence")
+        trace = traces / f"{witness}_run.itf.json"
+        run(f"mutant-{name}", [exe, trace], divergence=mismatch_line(trace, *divergence))
 
     binaries = []
     for mode, option in MODES.items():

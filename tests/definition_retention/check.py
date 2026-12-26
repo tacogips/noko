@@ -5,13 +5,10 @@ Run by `mise run verify:definition-edits` after the edit gate, whose fixture,
 process and proof helpers it reuses. Every history is built through the public
 CLI and catalog API. Loopback only, synthetic data.
 """
-import fcntl
 import importlib.util
 import json
 import os
 from pathlib import Path
-import signal
-import select
 import sqlite3
 import subprocess
 from contextlib import ExitStack
@@ -230,34 +227,8 @@ def interrupted(probe, binary, consumer, stack):
         f = edits.Fixture(binary, consumer, stack)
         build_history(f)
         before = f.state()
-        sr, sw = os.pipe()
-        cr, cw = os.pipe()
-        safe = tuple(fcntl.fcntl(fd, fcntl.F_DUPFD, 40) for fd in f.fds)
-        sw2, cr2 = (fcntl.fcntl(fd, fcntl.F_DUPFD, 20) for fd in (sw, cr))
-        for fd in (sr, sw, cr, cw, sw2, cr2, *safe):
-            stack.callback(os.close, fd)
-        for fd in (*safe, sw2, cr2):
-            os.set_inheritable(fd, True)
-        env = dict(f.env, NOKO_CATALOG_DURABILITY_TEST=point)
-        edits.fd_env(env, safe)
-
-        def setup():
-            os.dup2(sw2, 3)
-            os.dup2(cr2, 4)
-
-        child = subprocess.Popen([probe, "workflow", "definition", *args], cwd=f.job / "cwd", env=env,
-                                 close_fds=False, preexec_fn=setup, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            os.write(cw, b"NOKODUR1")
-            require(select.select([sr], [], [], 15)[0], f"{point} was not reached")
-            require(os.read(sr, 2) == b"D\n", point)
-            child.kill()
-            child.communicate(timeout=30)
-            require(child.returncode == -signal.SIGKILL, point)
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.communicate(timeout=15)
+        edits.durability_cut([probe, "workflow", "definition", *args], f.job / "cwd",
+                             dict(f.env, NOKO_CATALOG_DURABILITY_TEST=point), f.fds, point)
         # A new process recovers any journal before readback.
         f.current("demo")
         require((f.state() != before) == (point == "apply-after-commit-v1"), f"{point} durable state")

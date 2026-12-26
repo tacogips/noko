@@ -16,6 +16,9 @@ import sys
 import tempfile
 import time
 
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from owned_server import Owned, check_release  # noqa: E402
+
 CANARY = "CANARY-editor-91ab"
 BASE = "/api/v1/"
 
@@ -77,6 +80,7 @@ class Server:
         self.process = subprocess.Popen([fixture.binary, "serve", "--port", "0", *args], env=fixture.env,
                                         cwd=fixture.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE)
+        self.owned = Owned(self.process, "editor host")
         try:
             ready, _, _ = select.select([self.process.stdout], [], [], 30)
             check(ready, "no readiness line")
@@ -84,23 +88,15 @@ class Server:
             check(line.startswith(b"http://127.0.0.1:"), "readiness line")
             self.port = int(line.decode().strip().rsplit(":", 1)[1])
             self.token = json.loads(self.raw("GET", BASE + "bootstrap", [])[2])["csrfToken"]
-        except BaseException:
-            self.kill()
+        except BaseException as error:
+            self.owned.release(error)
             raise
 
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
-        self.kill()
-
-    def kill(self):
-        if self.process.poll() is None:
-            self.process.kill()
-        self.process.wait(timeout=10)
-        for stream in (self.process.stdout, self.process.stderr):
-            if not stream.closed:
-                stream.close()
+    def __exit__(self, _kind, error, _trace):
+        self.owned.release(error)
 
     def stop(self):
         self.process.send_signal(signal.SIGINT)
@@ -422,6 +418,7 @@ def capacity(work, binary):
 
 
 def main():
+    check_release(check)
     work = Path(sys.argv[1])
     for index, binary in enumerate(sys.argv[2:]):
         for scenario in (journey, read_only_and_default, refusals, capacity):

@@ -20,6 +20,15 @@ import sys
 import tempfile
 import time
 
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from owned_server import Owned, check_release  # noqa: E402
+
+# Makes a tree deeper than the server removes, in the turn's working folder,
+# when the file `<executable>.deep` exists.
+DEEP = """import os as _os, sys as _sys
+if _os.path.exists(_os.path.abspath(_sys.argv[0]) + ".deep"):
+    _os.makedirs("/".join(["d"] * 18), exist_ok=True)
+"""
 FAKE = (Path(__file__).resolve().parents[1] / "delegate_agents" / "fake.py").read_text(encoding="utf-8")
 BASE = "/api/v1/"
 DRAFTS = "workflow-editor/drafts"
@@ -85,9 +94,12 @@ class Agent:
         interpreter = sys.executable
         head = f"#!{interpreter}" if len(interpreter) < 100 and " " not in interpreter else \
             f'#!/bin/sh\n"exec" "{interpreter}" "$0" "$@"'
-        self.exe.write_text(f"{head}\n{FAKE}", encoding="utf-8")
+        self.exe.write_text(f"{head}\n{DEEP}{FAKE}", encoding="utf-8")
         self.exe.chmod(0o700)
         self.say("", "ok")
+        # Every agent and agent child that a successful read has named. A later
+        # failed read takes nothing from it.
+        self.known = set()
 
     def say(self, answer, scenario="ok"):
         path = self.dir / "answer.txt"
@@ -95,10 +107,13 @@ class Agent:
         Path(f"{self.exe}.cfg").write_text(json.dumps({"scenario": scenario, "answer_file": str(path)}))
 
     def records(self):
-        path = Path(f"{self.exe}.obs")
-        if not path.exists():
+        try:
+            text = Path(f"{self.exe}.obs").read_text()
+        except FileNotFoundError:
             return []
-        return [json.loads(line) for line in path.read_text().splitlines() if line.endswith("}")]
+        records = [json.loads(line) for line in text.splitlines() if line.endswith("}")]
+        self.known.update(r.get("child", r.get("pid")) for r in records if "argv" in r or "child" in r)
+        return records
 
     def launches(self):
         return [r for r in self.records() if "argv" in r]
@@ -128,8 +143,10 @@ class Fixture:
         return args + list(extra)
 
     def turn_folders(self):
-        path = self.home / ".noko" / "nokoapp" / "drafts"
-        return sorted(p.name for p in path.iterdir()) if path.exists() else []
+        try:
+            return sorted(p.name for p in (self.home / ".noko" / "nokoapp" / "drafts").iterdir())
+        except FileNotFoundError:
+            return []
 
     def source(self, name):
         return self.team / "sources" / name / "workflow.json"
@@ -137,9 +154,11 @@ class Fixture:
 
 class Server:
     def __init__(self, fixture, args):
+        self.fixture = fixture
         self.process = subprocess.Popen([fixture.binary, "serve", "--port", "0", *args], env=fixture.env,
                                         cwd=fixture.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE)
+        self.owned = Owned(self.process, "draft host")
         try:
             ready, _, _ = select.select([self.process.stdout], [], [], LIMIT)
             check(ready, "no readiness line")
@@ -150,15 +169,62 @@ class Server:
             status, body = self.raw("GET", BASE + "bootstrap", {})
             check(status == 200, "bootstrap", body)
             self.token = json.loads(body)["csrfToken"]
-        except BaseException:
-            self.kill()
+        except BaseException as error:
+            self.owned.release(error)
             raise
 
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
-        self.kill()
+    # The liveness probe and its bound, which the controls replace.
+    alive = staticmethod(alive)
+    gone_seconds = 15
+
+    def __exit__(self, _kind, error, _trace):
+        """Releases the server on every way out. After a failed step it first asks
+        for the ordinary shutdown, which stops the agents, and then proves that
+        the known processes and the turn folders are gone, also when the server
+        had already exited. Only the server is ever signalled."""
+        left = []
+        try:
+            if error is not None:
+                self.shut_down(left)
+        finally:
+            self.owned.release(error)
+        if error is not None:
+            self.prove_gone(left)
+            if left:
+                raise AssertionError(f"incomplete cleanup after a failure: {'; '.join(left)}") from error
+
+    def shut_down(self, left):
+        """Nothing that fails to be observed here holds back the request."""
+        try:
+            self.fixture.agent.records()
+        except BaseException as failure:
+            left.append(f"no observation: {type(failure).__name__}")
+        try:
+            if self.process.poll() is not None:
+                return
+        except BaseException as failure:
+            left.append(f"server state unknown: {type(failure).__name__}")
+        try:
+            self.process.send_signal(signal.SIGINT)
+            self.process.communicate(timeout=LIMIT)
+        except BaseException as failure:
+            left.append(f"no graceful shutdown: {type(failure).__name__}")
+
+    def prove_gone(self, left):
+        known = self.fixture.agent.known
+        try:
+            wait(lambda: not any(map(self.alive, known)), "the abandoned processes", self.gone_seconds)
+        except BaseException as failure:
+            left.append(f"processes {sorted(known)} are not proved gone: {type(failure).__name__}")
+        try:
+            folders = self.fixture.turn_folders()
+            if folders:
+                left.append(f"turn folders are left: {folders}")
+        except BaseException as failure:
+            left.append(f"turn folders unreadable: {type(failure).__name__}")
 
     def raw(self, method, path, headers, body=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=LIMIT)
@@ -204,11 +270,7 @@ class Server:
         self.process.send_signal(signal.SIGINT)
         out, err = self.process.communicate(timeout=LIMIT)
         check(self.process.returncode == 0 and out == b"", "clean shutdown", (self.process.returncode, out, err))
-
-    def kill(self):
-        if self.process.poll() is None:
-            self.process.kill()
-        self.process.communicate(timeout=LIMIT)
+        return err
 
 
 def success(value, source, state):
@@ -274,6 +336,12 @@ def answers(f, server):
     check(ready["document"] == literal("fenced"), "fenced document", ready)
     server.act(ready["draftId"], "discard", {})
 
+    for name in ("r_1", "r-1"):
+        f.agent.say(literal(name))
+        kept = success(server.settled(server.start(name)["draftId"]), name, "ready")
+        server.act(kept["draftId"], "save", {"expectedRevision": kept["revision"]})
+        check(f.source(name).read_bytes() == literal(name).encode(), "a saved name", name)
+
     f.agent.say("I would rather talk about it.")
     bad = success(server.settled(server.start("prose")["draftId"]), "prose", "rejected")
     check(bad["document"] == "" and bad["issue"] == "the answer holds no single workflow document", "prose", bad)
@@ -300,6 +368,13 @@ def refusals(f, server):
     server.get(f"{DRAFTS}/{'0' * 32}", 404)
     server.get(f"{DRAFTS}/{'0' * 32}", 409, profile="else")
     server.post("workflow-editor/generations", body, 404)
+    # A name that could never be saved starts no agent, written plainly or escaped.
+    for name in ("_report", "-report"):
+        check(server.post(DRAFTS, {**body, "sourceId": name}, 400) == {"error": "invalid_request"}, name)
+    for name in ("\\u005freport", "\\u002dreport"):
+        sent = ('{"sourceId":"%s","description":"%s"}' % (name, DESCRIPTION)).encode()
+        status, reply = server.raw("POST", BASE + DRAFTS, server.headers(), sent)
+        check(status == 400 and json.loads(reply) == {"error": "invalid_request"}, name, (status, reply))
     check(len(f.agent.launches()) == count, "a refused request launched an agent")
 
 
@@ -339,6 +414,172 @@ def discard_and_shutdown(f, server):
     for _, parent, child in (first, second):
         wait(lambda: not alive(parent) and not alive(child), "the processes of a stopped server", 15)
     check(not f.turn_folders(), "turn folders are left", f.turn_folders())
+
+
+class Interrupted(Exception):
+    pass
+
+
+# -- the judgments of the context exit, on a scripted host ----------------------
+
+class _Pipe:
+    closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class _Host:
+    """A server child. Each of `polls` fails one poll."""
+
+    def __init__(self, code=None, polls=()):
+        self.returncode, self.polls = code, list(polls)
+        self.interrupts, self.kills = 0, 0
+        self.stdout, self.stderr = _Pipe(), _Pipe()
+
+    def poll(self):
+        if self.polls:
+            raise self.polls.pop(0)
+        return self.returncode
+
+    def send_signal(self, number):
+        check(number == signal.SIGINT, "control: another signal", number)
+        self.interrupts += 1
+
+    def communicate(self, timeout):
+        if self.returncode is None:
+            self.returncode = 0
+        return b"", b""
+
+    def wait(self, timeout):
+        self.communicate(timeout)
+        return self.returncode
+
+    def kill(self):
+        self.kills += 1
+        self.returncode = -9
+
+
+class _Evidence:
+    """The fixture as the exit reads it: its agent records and turn folders."""
+
+    def __init__(self, known=(), unreadable=None, folders=()):
+        self.agent, self.known, self.unreadable = self, set(known), unreadable
+        self.folders, self.folder_reads = list(folders), 0
+
+    def records(self):
+        if self.unreadable is not None:
+            raise self.unreadable
+        return []
+
+    def turn_folders(self):
+        self.folder_reads += 1
+        return self.folders
+
+
+def _leave(host, evidence, alive=lambda pid: False):
+    """Runs the exit of a `Server` around a failed step: (cause, what it raised)."""
+    server = Server.__new__(Server)
+    server.fixture, server.process = evidence, host
+    server.owned = Owned(host, "control")
+    server.alive, server.gone_seconds = alive, 0.2
+    cause, raised = Interrupted(), None
+    try:
+        server.__exit__(Interrupted, cause, None)
+    except BaseException as error:
+        raised = error
+    check(host.stdout.closed and host.stderr.closed, "control: a pipe stayed open")
+    check(server.owned.records == [host.returncode] and host.returncode is not None,
+          "control: not one terminal record", server.owned.records)
+    check(evidence.folder_reads == 1, "control: the turn folders were not read")
+    return cause, raised
+
+
+def _incomplete(cause, raised, text, what):
+    check(isinstance(raised, AssertionError) and raised.__cause__ is cause and text in str(raised), what, raised)
+
+
+def check_exit(work):
+    probed = []
+
+    def gone(pid):
+        probed.append(pid)
+        return False
+
+    host = _Host()
+    cause, raised = _leave(host, _Evidence(known=[111]), gone)
+    check(raised is None and host.interrupts == 1 and probed == [111], "control: a complete cleanup", raised)
+
+    host = _Host()
+    cause, raised = _leave(host, _Evidence(known=[111], unreadable=OSError("emfile")), gone)
+    _incomplete(cause, raised, "no observation", "control: a failed read")
+    check(host.interrupts == 1 and probed == [111, 111], "control: a failed read held back the shutdown")
+
+    host = _Host(polls=[OSError("poll")])
+    cause, raised = _leave(host, _Evidence())
+    _incomplete(cause, raised, "server state unknown", "control: a failed poll")
+    check(host.interrupts == 1, "control: a failed poll held back the shutdown")
+
+    def refused(pid):
+        raise OSError("probe")
+
+    host = _Host()
+    cause, raised = _leave(host, _Evidence(known=[111]), refused)
+    _incomplete(cause, raised, "not proved gone", "control: a failed liveness probe")
+
+    for evidence, alive_now, text in ((_Evidence(known=[111]), lambda pid: True, "not proved gone"),
+                                      (_Evidence(folders=["left"]), lambda pid: False, "turn folders are left")):
+        host = _Host(code=0)
+        cause, raised = _leave(host, evidence, alive_now)
+        _incomplete(cause, raised, text, "control: a stopped server")
+        check(host.interrupts == 0 and host.kills == 0, "control: a stopped server was signalled")
+
+    # A read that fails later keeps what an earlier one named.
+    agent = Agent(Path(tempfile.mkdtemp(prefix="exit.", dir=work)))
+    record = Path(f"{agent.exe}.obs")
+    record.write_text('{"child": 111}\n')
+    agent.records()
+    record.unlink()
+    record.mkdir()
+    try:
+        agent.records()
+        check(False, "control: an unreadable record was read")
+    except OSError:
+        pass
+    check(agent.known == {111}, "control: a failed read lost a process", agent.known)
+
+
+def abandoned(work, binary):
+    """A failure between the agent's start and its end stops both processes and
+    removes the turn folder before it propagates, long before the fixture's own
+    40 s end."""
+    f = Fixture(work, binary)
+    began, seen = 0.0, []
+    try:
+        with Server(f, f.mount()) as server:
+            _, parent, child = stalled(f, server, "left")
+            began = time.monotonic()
+            seen += [parent, child]
+            raise Interrupted
+    except Interrupted:
+        pass
+    check(len(seen) == 2 and time.monotonic() - began < 30, "the failure was held up")
+    check(not any(map(alive, seen)), "processes survived the failure", seen)
+    check(not f.turn_folders(), "turn folders survived the failure", f.turn_folders())
+
+
+def retained(work, binary):
+    """A turn whose folder cannot be removed never answers, and says so."""
+    f = Fixture(work, binary)
+    Path(f"{f.agent.exe}.deep").touch()
+    with Server(f, f.mount()) as server:
+        f.agent.say(literal("deep"))
+        ident = server.start("deep")["draftId"]
+        value = success(server.settled(ident), "deep", "failed")
+        check(value["reason"] == "cleanup_failed", "retained folder reason", value)
+        check(f.turn_folders() == [ident], "the retained folder", f.turn_folders())
+        err = server.stop()
+        check(ident.encode() in err and str(f.root).encode() not in err, "the cleanup line", err)
 
 
 def deadline(work, binary):
@@ -394,6 +635,8 @@ def journey(work, binary):
         answers(f, server)
         refusals(f, server)
         discard_and_shutdown(f, server)
+    abandoned(work, binary)
+    retained(work, binary)
     deadline(work, binary)
     without_grants(work, binary)
     bad_options(work, binary)
@@ -401,7 +644,9 @@ def journey(work, binary):
 
 def main():
     check(len(sys.argv) >= 3, "usage: journey.py WORK NOKO...")
+    check_release(check)
     work = Path(sys.argv[1]).resolve(strict=True)
+    check_exit(work)
     for binary in sys.argv[2:]:
         journey(work, Path(binary).resolve(strict=True))
     print(f"workflow draft journey ok with {len(sys.argv) - 2} noko build(s)")
