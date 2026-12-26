@@ -142,6 +142,21 @@ def main():
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", replay, "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
+    prefix_env = {**{"RAVEN_RUN_DIR": str(work)}, "NOKO_TEST_REPLAY_PREFIX": "1"}
+    prefix_data = json.loads(traces[0].read_text())
+    initial = prefix_data["states"][0]
+    prefix_data["states"] = [initial]
+    prefix = evidence / "initial-prefix.itf.json"
+    prefix.write_text(json.dumps(prefix_data))
+    run("prefix-requires-opt-in", [clean, prefix], env={"RAVEN_RUN_DIR": str(work)}, expect_fail=True)
+    run("prefix-clean", [clean, prefix], env=prefix_env)
+    initial["cur"]["ph"][0] = {"#bigint": "5"}
+    corrupt = evidence / "corrupt-prefix.itf.json"
+    corrupt.write_text(json.dumps(prefix_data))
+    for mode, replay_options in (("ordinary", {"RAVEN_RUN_DIR": str(work)}), ("prefix", prefix_env)):
+        mismatch = run("corrupt-initial-" + mode, [clean, corrupt], env=replay_options, expect_fail=True)
+        require("field cur.ph:" in mismatch, "corrupted initial state did not fail its comparison")
+
     for mutant, (_, field) in CONTROLS.items():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", replay, "-vet", check_modes.tool(),
@@ -158,7 +173,7 @@ def main():
         require(failing is not None, f"control {mutant} never failed the {field} comparison")
         minimized = evidence / f"minimized-{mutant}.itf.json"
         run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
-            env={"RAVEN_RUNNER_BIN": str(binary), "RAVEN_RUN_DIR": str(work)})
+            env={"RAVEN_RUNNER_BIN": str(binary), **prefix_env})
         run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})
         run("minimized-" + mutant + "-clean", [clean, minimized], env={"RAVEN_RUN_DIR": str(work)})
         summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "minimized": str(minimized.relative_to(ROOT))}
@@ -306,8 +321,11 @@ def journey(c):
             and sorted(int(x) for x in view["blockers"]) == sorted([a, d]), "transitive blockers")
     rev_b = c.revision(root, b)
     c.edit("status", str(b), "todo", str(rev_b), code=1, reason="unsatisfied_dependency")
-    c.edit("unblock", str(b), str(rev_b), code=1, reason="unsatisfied_dependency")
-    # Finish the leaf then the middle. A Done bridge still gates through to the leaf.
+    c.edit("unblock", str(b), str(rev_b), code=1, reason="illegal_transition")
+    c.edit("status", str(b), "blocked", str(rev_b))
+    blocked_revision = c.revision(root, b)
+    c.edit("unblock", str(b), str(blocked_revision), code=1, reason="unsatisfied_dependency")
+    # Finish the leaf and verify that the middle task still blocks b.
     rev_d = c.revision(root, d)
     c.edit("status", str(d), "todo", str(rev_d))
     c.edit("status", str(d), "in-progress", str(c.revision(root, d)))
@@ -316,11 +334,15 @@ def journey(c):
     require(sorted(int(x) for x in c.read("dependencies", str(b))["view"]["blockers"]) == [a], "only a blocks b")
     c.edit("undepend", str(b), str(a))
     c.edit("undepend", str(b), str(a), code=1, reason="not_dependent")
+    c.edit("unblock", str(b), str(blocked_revision))
+    require(c.revision(root, b) == blocked_revision + 1, "unblock advances the task revision once")
+    c.edit("unblock", str(b), str(blocked_revision), code=1, reason="stale_revision")
+    c.edit("status", str(b), "blocked", str(c.revision(root, b)))
     c.edit("status", str(b), "todo", str(c.revision(root, b)))
-    c.edit("unblock", str(b), "1", code=1)
     # Stale writes, missing grants and usage errors.
     c.edit("depend", str(b), str(g), expected=1, code=1, reason="stale_version")
-    c.edit("depend", str(b), str(g), grants=False, code=2)
+    c.edit("depend", str(b), str(g), grants=False, code=1, reason="denied_profile")
+    c.edit("depend", str(b), code=2)
     c.edit("depend", str(b), str(g))
     c.edit("undepend", str(b), str(g))
     c.edit("undepend", str(a), str(d))

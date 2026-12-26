@@ -28,6 +28,7 @@ Api :: struct {
 Request :: struct {
 	api:         ^Api,
 	failure:     Domain_Error,
+	out_of_memory: bool,
 	over_budget: bool,
 	budget:      int, // escaped bytes that each selected document may occupy
 }
@@ -80,6 +81,7 @@ resolve :: proc(host, who: rawptr, kind: gql.Op_Kind, field: string, args: gql.V
 	case .Import: value, failure = import_definition(request, args, arena)
 	case .Export: value, failure = export_definition(request, args, arena)
 	}
+	if request.out_of_memory {return {}, .Failed}
 	if failure != .None {
 		request.failure = failure
 		return {}, .Failed
@@ -140,21 +142,31 @@ valid_reason :: proc(reason: string) -> bool {
 }
 
 @(private)
-object :: proc(a: mem.Allocator, fields: ..gql.Field_Value) -> gql.Value {
-	out := make([]gql.Field_Value, len(fields), a)
+object :: proc(a: mem.Allocator, out_of_memory: ^bool, fields: ..gql.Field_Value) -> gql.Value {
+	if out_of_memory^ {return {}}
+	out, err := make([]gql.Field_Value, len(fields), a)
+	if err != nil {
+		out_of_memory^ = true
+		return {}
+	}
 	copy(out, fields)
 	return gql.v_obj(out)
 }
 
 @(private)
-decimal :: proc(n: i64, a: mem.Allocator) -> gql.Value {
+decimal :: proc(n: i64, a: mem.Allocator, out_of_memory: ^bool) -> gql.Value {
 	digits: [20]u8
 	at := len(digits)
 	for rest := n; rest > 0; rest /= 10 {
 		at -= 1
 		digits[at] = u8('0' + rest % 10)
 	}
-	return gql.v_str(strings.clone(string(digits[at:]), a))
+	text, err := strings.clone(string(digits[at:]), a)
+	if err != nil {
+		out_of_memory^ = true
+		return {}
+	}
+	return gql.v_str(text)
 }
 
 @(private)
@@ -181,15 +193,20 @@ version_value :: proc(request: ^Request, info: Version_Info, a: mem.Allocator) -
 		tree, failure := projected(request, info.document, a)
 		if failure != .None {return {}, failure}
 		document = json_write(tree, a)
+		if document == "" {return {}, .Projection_Failed}
 	}
-	return object(a, {"versionId", decimal(info.version, a)}, {"revision", gql.v_int(info.revision)}, {"documentJson", gql.v_str(document)}), .None
+	return object(a, &request.out_of_memory, {"versionId", decimal(info.version, a, &request.out_of_memory)}, {"revision", gql.v_int(info.revision)}, {"documentJson", gql.v_str(document)}), .None
 }
 
 @(private)
-diff_value :: proc(rows: []Diff_Row, a: mem.Allocator) -> gql.Value {
-	items := make([]gql.Value, len(rows), a)
+diff_value :: proc(rows: []Diff_Row, a: mem.Allocator, out_of_memory: ^bool) -> gql.Value {
+	items, err := make([]gql.Value, len(rows), a)
+	if err != nil {
+		out_of_memory^ = true
+		return {}
+	}
 	for row, i in rows {
-		items[i] = object(a,
+		items[i] = object(a, out_of_memory,
 			{"path", gql.v_str(row.path)},
 			{"op", gql.v_str(row.op)},
 			{"before", optional_text(row.has_before, row.before)},
@@ -226,14 +243,18 @@ history_query :: proc(request: ^Request, args: gql.Value, a: mem.Allocator) -> (
 	rows := api.hooks.history(api.hooks.ctx, api.principal, workflow, int(limit), a) or_return
 	rows = rows[:min(len(rows), int(limit))]
 	name, _ := text_arg(args, "workflowName")
-	items := make([]gql.Value, len(rows), a)
+	items, err := make([]gql.Value, len(rows), a)
+	if err != nil {
+		request.out_of_memory = true
+		return {}, .Definition_Unavailable
+	}
 	for row, i in rows {
 		actor, reason, ok := api.hooks.project_audit(api.hooks.ctx, api.principal, row.actor, row.reason, a)
 		if !ok {return {}, .Projection_Failed}
-		items[i] = object(a,
-			{"auditId", decimal(row.audit_id, a)},
+		items[i] = object(a, &request.out_of_memory,
+			{"auditId", decimal(row.audit_id, a, &request.out_of_memory)},
 			{"workflowName", gql.v_str(name)},
-			{"versionId", decimal(row.version_id, a)},
+			{"versionId", decimal(row.version_id, a, &request.out_of_memory)},
 			{"operation", gql.v_str(row.operation)},
 			{"actor", gql.v_str(actor)},
 			{"reason", gql.v_str(reason)},
@@ -241,6 +262,7 @@ history_query :: proc(request: ^Request, args: gql.Value, a: mem.Allocator) -> (
 			{"retained", gql.v_bool(row.retained)},
 		)
 	}
+	if request.out_of_memory {return {}, .Definition_Unavailable}
 	return gql.v_list(items), .None
 }
 
@@ -296,7 +318,9 @@ diff_query :: proc(request: ^Request, args: gql.Value, a: mem.Allocator) -> (val
 	}
 	left := projected(request, before, a) or_return
 	right := projected(request, after, a) or_return
-	return diff_value(json_diff(left, right, a), a), .None
+	rows := json_diff(left, right, a, &request.out_of_memory)
+	if request.out_of_memory {return {}, .Definition_Unavailable}
+	return diff_value(rows, a, &request.out_of_memory), .None
 }
 
 // ---------------------------------------------------------------------------
@@ -325,7 +349,9 @@ admit :: proc(gate: rawptr, document: []u8) -> Domain_Error {
 		return .None
 	}
 	tree := projected(g.request, document, g.arena) or_return
-	if !fits(g.request, json_write(tree, g.arena)) {return .Definition_Unavailable}
+	document_json := json_write(tree, g.arena)
+	if document_json == "" {return .Projection_Failed}
+	if !fits(g.request, document_json) {return .Definition_Unavailable}
 	return .None
 }
 
@@ -364,8 +390,10 @@ patched :: proc(request: ^Request, workflow: string, revision: i64, patch: []Pat
 	tree, ok := json_parse(string(base), a)
 	if !ok {return nil, .Definition_Unavailable}
 	before := json_write(tree, a)
+	if before == "" {return nil, .Definition_Unavailable}
 	if !apply_patch(&tree, patch, a) {return nil, .Definition_Conflict_Or_Invalid}
 	after := json_write(tree, a)
+	if after == "" {return nil, .Definition_Unavailable}
 	if after == before || len(after) > MAX_PATCH_BYTES {return nil, .Definition_Conflict_Or_Invalid}
 	return transmute([]u8)after, .None
 }
@@ -420,7 +448,7 @@ navigate :: proc(request: ^Request, op: Operation, args: gql.Value, a: mem.Alloc
 	}
 	info := publish(request, publication, a) or_return
 	version_object := version_value(request, info, a) or_return
-	return object(a, {"version", version_object}), .None
+	return object(a, &request.out_of_memory, {"version", version_object}), .None
 }
 
 @(private)
@@ -469,11 +497,12 @@ import_definition :: proc(request: ^Request, args: gql.Value, a: mem.Allocator) 
 		outcome = "seeded"
 	case:
 		current_tree := projected(request, info.document, a) or_return
-		rows = json_diff(current_tree, source_tree, a)
+		rows = json_diff(current_tree, source_tree, a, &request.out_of_memory)
+		if request.out_of_memory {return {}, .Definition_Unavailable}
 		outcome = "unchanged" if len(rows) == 0 else "differs"
 	}
 	version_object := version_value(request, info, a) or_return
-	return object(a, {"outcome", gql.v_str(outcome)}, {"version", version_object}, {"diff", diff_value(rows, a)}), .None
+	return object(a, &request.out_of_memory, {"outcome", gql.v_str(outcome)}, {"version", version_object}, {"diff", diff_value(rows, a, &request.out_of_memory)}), .None
 }
 
 @(private)
@@ -488,16 +517,23 @@ export_definition :: proc(request: ^Request, args: gql.Value, a: mem.Allocator) 
 	if has_wanted {document = content_of(request, workflow, wanted, a) or_return}
 	tree := projected(request, document, a) or_return
 	content := json_write(tree, a)
+	if content == "" {return {}, .Projection_Failed}
 	write := flag_arg(input, "writeToSource")
+	files, err := make([]gql.Value, 1, a)
+	if err != nil {
+		request.out_of_memory = true
+		return {}, .Definition_Unavailable
+	}
+	files[0] = object(a, &request.out_of_memory, {"path", gql.v_str("workflow.json")}, {"content", gql.v_str(content)})
+	result := object(a, &request.out_of_memory, {"files", gql.v_list(files)}, {"wroteToSource", gql.v_bool(write)})
+	if request.out_of_memory {return {}, .Definition_Unavailable}
 	if write {
 		if !fits(request, content) {return {}, .Definition_Unavailable}
 		if !api.hooks.export_source(api.hooks.ctx, api.principal, workflow, transmute([]u8)content) {
 			return {}, .Definition_Unavailable
 		}
 	}
-	files := make([]gql.Value, 1, a)
-	files[0] = object(a, {"path", gql.v_str("workflow.json")}, {"content", gql.v_str(content)})
-	return object(a, {"files", gql.v_list(files)}, {"wroteToSource", gql.v_bool(write)}), .None
+	return result, .None
 }
 
 // ---------------------------------------------------------------------------
@@ -514,6 +550,7 @@ Probe :: struct {
 	any_grant: bool,
 	called:    bool,
 	failure:   Domain_Error,
+	out_of_memory: bool,
 }
 
 @(private)
@@ -536,16 +573,31 @@ probe_resolve :: proc(host, who: rawptr, kind: gql.Op_Kind, field: string, args:
 	op, known := operation_of(kind, field)
 	if !known {return {}, .Failed}
 	probe.called = true
+	value := probe_value(probe, op, a)
+	if probe.out_of_memory {return {}, .Failed}
+	return value, .None
+}
+
+@(private)
+probe_value :: proc(probe: ^Probe, op: Operation, a: mem.Allocator) -> gql.Value {
 	mark := gql.v_str(probe.mark)
 	one := gql.v_str("1")
-	version := object(a, {"versionId", one}, {"revision", gql.v_int(1)}, {"documentJson", mark})
-	row := object(a, {"path", gql.v_str("/a")}, {"op", gql.v_str("replace")}, {"before", mark}, {"after", mark})
-	rows := make([]gql.Value, 1, a)
+	version := object(a, &probe.out_of_memory, {"versionId", one}, {"revision", gql.v_int(1)}, {"documentJson", mark})
+	row := object(a, &probe.out_of_memory, {"path", gql.v_str("/a")}, {"op", gql.v_str("replace")}, {"before", mark}, {"after", mark})
+	rows, rows_err := make([]gql.Value, 1, a)
+	if rows_err != nil {
+		probe.out_of_memory = true
+		return {}
+	}
 	rows[0] = row
 	switch op {
 	case .History:
-		audit := make([]gql.Value, 1, a)
-		audit[0] = object(a,
+		audit, err := make([]gql.Value, 1, a)
+		if err != nil {
+			probe.out_of_memory = true
+			return {}
+		}
+		audit[0] = object(a, &probe.out_of_memory,
 			{"auditId", one},
 			{"workflowName", gql.v_str("w")},
 			{"versionId", one},
@@ -555,17 +607,21 @@ probe_resolve :: proc(host, who: rawptr, kind: gql.Op_Kind, field: string, args:
 			{"createdAt", gql.v_str("t")},
 			{"retained", gql.v_bool(true)},
 		)
-		return gql.v_list(audit), .None
-	case .Definition: return version, .None
-	case .Diff: return gql.v_list(rows), .None
-	case .Update, .Update_Prompt, .Restore, .Undo, .Redo: return object(a, {"version", version}), .None
-	case .Import: return object(a, {"outcome", gql.v_str("differs")}, {"version", version}, {"diff", gql.v_list(rows)}), .None
+		return gql.v_list(audit)
+	case .Definition: return version
+	case .Diff: return gql.v_list(rows)
+	case .Update, .Update_Prompt, .Restore, .Undo, .Redo: return object(a, &probe.out_of_memory, {"version", version})
+	case .Import: return object(a, &probe.out_of_memory, {"outcome", gql.v_str("differs")}, {"version", version}, {"diff", gql.v_list(rows)})
 	case .Export:
-		files := make([]gql.Value, 1, a)
-		files[0] = object(a, {"path", gql.v_str("workflow.json")}, {"content", mark})
-		return object(a, {"files", gql.v_list(files)}, {"wroteToSource", gql.v_bool(false)}), .None
+		files, err := make([]gql.Value, 1, a)
+		if err != nil {
+			probe.out_of_memory = true
+			return {}
+		}
+		files[0] = object(a, &probe.out_of_memory, {"path", gql.v_str("workflow.json")}, {"content", mark})
+		return object(a, &probe.out_of_memory, {"files", gql.v_list(files)}, {"wroteToSource", gql.v_bool(false)})
 	}
-	return {}, .Failed
+	return {}
 }
 
 @(private)
@@ -582,8 +638,14 @@ probe_run :: proc(probe: ^Probe, body: []byte, allocator: mem.Allocator) -> (gql
 	schema := gql.Schema{types = part.types, queries = part.queries, mutations = part.mutations}
 	lim := limits()
 	server, err := gql.mount(schema, probe_authorize, rawptr(probe), lim)
+	if err == .Out_Of_Memory {return {}, .Out_Of_Memory}
 	if err != .None {return refuse(.Internal, allocator)}
-	return gql.execute_json(&server, principal(probe.api), body, lim, allocator)
+	response, exec_err := gql.execute_json(&server, principal(probe.api), body, lim, allocator)
+	if probe.out_of_memory {
+		gql.destroy_response(&response, allocator)
+		return {}, .Out_Of_Memory
+	}
+	return response, exec_err
 }
 
 // True when the body is an operation of this schema. No effect and no grant
@@ -658,8 +720,13 @@ execute :: proc(api: ^Api, who: rawptr, body: []byte, allocator := context.alloc
 	if !cleared {return early, early_err}
 	request := Request{api = api, budget = budget}
 	server, err := gql.mount(api.schema, authorize, rawptr(&request), lim)
+	if err == .Out_Of_Memory {return {}, .Out_Of_Memory}
 	if err != .None {return refuse(.Internal, allocator)}
 	response, exec_err := gql.execute_json(&server, who, body, lim, allocator)
+	if request.out_of_memory {
+		gql.destroy_response(&response, allocator)
+		return {}, .Out_Of_Memory
+	}
 	if exec_err != .None {return response, exec_err}
 	if request.over_budget {
 		gql.destroy_response(&response, allocator)

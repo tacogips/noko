@@ -403,6 +403,10 @@ contract_allocation_failure_never_publishes_a_partial_document :: proc(t: ^testi
 		response, err := dg.execute(&b.api, dg.principal(&b.api), transmute([]u8)body, allocator)
 		// .Data is the zero outcome, so an absent body is not a success.
 		completed = err == .None && response.body != nil && response.outcome == .Data
+		if !completed {
+			testing.expect_value(t, err, gql.Exec_Error.Out_Of_Memory)
+			testing.expect(t, response.body == nil)
+		}
 		flow := find(&b.host, SAFE)
 		if b.host.publications == 0 {
 			testing.expect(t, !completed, "success without a publication")
@@ -418,15 +422,103 @@ contract_allocation_failure_never_publishes_a_partial_document :: proc(t: ^testi
 		stop(b)
 	}
 	testing.expect(t, completed, "no allocation budget completed the request")
+	allocation_read_sweep(t, `{ workflowDefinitionHistory(workflowName: "safe") { auditId } }`,
+		`{"data":{"workflowDefinitionHistory":[{"auditId":"1"}]}}`, {.Read})
+	allocation_read_sweep(t, `{ workflowDefinitionDiff(workflowName: "safe", againstFile: true) { path op } }`,
+		`{"data":{"workflowDefinitionDiff":[{"path":"/name","op":"replace"}]}}`, ALL)
+	allocation_read_sweep(t, `mutation { exportWorkflowDefinition(input: {workflowName: "safe"}) { files { path } wroteToSource } }`,
+		`{"data":{"exportWorkflowDefinition":{"files":[{"path":"workflow.json"}],"wroteToSource":false}}}`, ALL)
+}
+
+@(private = "file")
+allocation_read_sweep :: proc(t: ^testing.T, query, want: string, grants: dg.Grants) {
+	b := start(t, grants)
+	defer stop(b)
+	flow := find(&b.host, SAFE)
+	record(&b.host, flow, "import", "alice", "fixture")
+	set_source(&b.host, SAFE, `{"name":"changed","prompt":"first","secret":"private-sentinel"}`)
+	quoted := dg.json_write({kind = .String, text = query}, b.host.allocator)
+	body := strings.concatenate({`{"query":`, quoted, `}`}, b.host.allocator)
+	for allowed in 0 ..< 1000 {
+		failing := Failing{context.allocator, allowed}
+		allocator := mem.Allocator{failing_allocate, &failing}
+		response, err := dg.execute(&b.api, dg.principal(&b.api), transmute([]u8)body, allocator)
+		defer gql.destroy_response(&response, allocator)
+		testing.expect_value(t, b.host.publications, 0)
+		testing.expect_value(t, flow.docs[1], INITIAL_SAFE)
+		testing.expect_value(t, b.host.exported, "")
+		if err == .None {
+			testing.expect_value(t, response.outcome, gql.Outcome.Data)
+			testing.expect_value(t, string(response.body), want)
+			return
+		}
+		testing.expect_value(t, err, gql.Exec_Error.Out_Of_Memory)
+		testing.expect(t, response.body == nil)
+	}
+	testing.expect(t, false, "no allocation budget completed the read")
+}
+
+@(private = "file")
+Selection_Probe :: struct {
+	calls: int,
+	safe:  bool,
+	fields: [1]gql.Field_Value,
+}
+
+@(private = "file")
+record_selection :: proc(host, who: rawptr, kind: gql.Op_Kind, field: string, args: gql.Value, arena: mem.Allocator) -> (gql.Value, gql.Resolver_Error) {
+	probe := cast(^Selection_Probe)host
+	probe.calls += 1
+	name, found := gql.value_get(args, "workflowName")
+	probe.safe = found && name.kind == .String && name.s == SAFE && kind == .Query && field == "workflowDefinition"
+	if !probe.safe {return {}, .Failed}
+	probe.fields = {{"revision", gql.v_int(1)}}
+	return gql.v_obj(probe.fields[:]), .None
+}
+
+@(private = "file")
+allow_selection :: proc(host, who: rawptr, kind: gql.Op_Kind, field: string, args: gql.Value) -> gql.Decision {
+	return .Allow
 }
 
 @(test)
 contract_variables_operation_name_and_retention :: proc(t: ^testing.T) {
 	b := start(t)
 	defer stop(b)
-	body, outcome := send(t, b, `{"query":"query A($n: String!) { picked: workflowDefinition(workflowName: $n) { revision } } query B { workflowDefinition(workflowName: \"other\") { revision } }","operationName":"A","variables":{"n":"safe"}}`)
+	TWO :: `{"query":"query A($n: String!) { picked: workflowDefinition(workflowName: $n) { revision } } query B { workflowDefinition(workflowName: \"other\") { revision } }","operationName":"A","variables":{"n":"safe"}}`
+	ONE :: `{"query":"query A($n: String!) { picked: workflowDefinition(workflowName: $n) { revision } }","operationName":"%s","variables":{"n":"safe"}}`
+	WANT :: `{"data":{"picked":{"revision":1}}}`
+	body, outcome := send(t, b, TWO)
+	testing.expect_value(t, outcome, gql.Outcome.Rejected)
+	has(t, body, `"code":"RESOURCE_LIMIT"`)
+	has(t, body, `"limit":"root_fields"`)
+	testing.expect_value(t, b.host.publications, 0)
+	testing.expect_value(t, b.host.audit_id, 0)
+	testing.expect_value(t, b.host.resolutions, 0)
+	body, outcome = send(t, b, fill(ONE, "A"))
 	testing.expect_value(t, outcome, gql.Outcome.Data)
-	testing.expect_value(t, body, `{"data":{"picked":{"revision":1}}}`)
+	testing.expect_value(t, body, WANT)
+	_, outcome = send(t, b, fill(ONE, "Wrong"))
+	testing.expect_value(t, outcome, gql.Outcome.Rejected)
+	testing.expect_value(t, b.host.resolutions, 1)
+
+	storage: dg.Schema_Storage
+	registered := dg.register(&storage, record_selection)
+	schema := gql.Schema{types = registered.types, queries = registered.queries, mutations = registered.mutations}
+	lim := dg.limits()
+	lim.root_fields = 2
+	probe: Selection_Probe
+	server, mount_err := gql.mount(schema, allow_selection, &probe, lim)
+	testing.expect_value(t, mount_err, gql.Config_Error.None)
+	allocator := context.allocator
+	selected, err := gql.execute_json(&server, &probe, transmute([]u8)string(TWO), lim, allocator)
+	defer gql.destroy_response(&selected, allocator)
+	testing.expect_value(t, err, gql.Exec_Error.None)
+	testing.expect_value(t, selected.outcome, gql.Outcome.Data)
+	testing.expect_value(t, string(selected.body), WANT)
+	testing.expect_value(t, probe.calls, 1)
+	testing.expect(t, probe.safe)
+
 	has(t, ask(t, b, PATCH_NAME), `"revision":2`)
 	has(t, ask(t, b, `mutation { updateWorkflowDefinitionPrompt(input: {workflowName: "safe", expectedVersionId: "2", expectedRevision: 2, nodeId: "n", field: "prompt", text: "x"}) { version { revision } } }`), `"revision":3`)
 

@@ -26,6 +26,12 @@ TESTS = ROOT / "tests/knowledge_operations"
 CLI = ROOT / "odin/knowledgecli"
 PROFILE = CLI / "profile"
 ENGINE = ROOT / "odin/searchindex/engine"
+CLI_TEST = CLI / "knowledgecli_test.odin"
+SCRATCH_LOOP = (
+    'scratch_root :: proc() -> string {\n'
+    '\tfor name in ([]cstring{"TMPDIR", "RAVEN_RUN_DIR"}) {\n'
+    '\t\tv := posix.getenv(name)\n'
+)
 SEEDS = 20
 STEPS = 30
 WITNESSES = 4
@@ -34,6 +40,14 @@ MUTANT_WITNESS = "reject_keeps_document_run"
 MUTANT_FIELD = "doc1.live"
 FAULT = "fail_before_rename"
 VET_PACKAGES = "main,knowledgecli,profile,searchindex_engine"
+
+
+def environment_boundary(source, text):
+    if source == CLI_TEST:
+        if not text.startswith("#+test\n") or text.count("\n" + SCRATCH_LOOP) != 1:
+            return False
+        text = text.replace("\n" + SCRATCH_LOOP, "", 1)
+    return "getenv" not in text
 
 
 def main():
@@ -89,7 +103,14 @@ def main():
 
     # The profile adapter is the only environment reader of these commands.
     for source in sorted(CLI.glob("*.odin")) + sorted(ENGINE.glob("*.odin")):
-        require("getenv" not in source.read_text(), f"{source.name} reads the environment")
+        require(environment_boundary(source, source.read_text()), f"{source.name} reads the environment outside its boundary")
+    test_source = CLI_TEST.read_text()
+    for label, path, changed in (
+            ("second lookup", CLI_TEST, test_source.replace(SCRATCH_LOOP, SCRATCH_LOOP + '\t\t_ = posix.getenv(name)\n')),
+            ("missing test directive", CLI_TEST, test_source.removeprefix("#+test\n")),
+            ("different variables", CLI_TEST, test_source.replace('"RAVEN_RUN_DIR"', '"HOME"')),
+            ("production source", CLI / "knowledgecli.odin", test_source)):
+        require(not environment_boundary(path, changed), f"environment boundary accepted {label}")
     profile_text = "".join(p.read_text() for p in sorted(PROFILE.glob("*.odin")))
     require(profile_text.count("getenv(") == 1 and 'getenv("HOME")' in profile_text, "profile reads only HOME")
     for word in ("core:os", "core:net", "execvp", "fork(", "posix_spawn", "system(", "/Users", "/Volumes", "/tmp"):

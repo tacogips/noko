@@ -52,6 +52,8 @@ TESTS = {
         "session_public_list_filters_and_tree_of_a_root_run"]),
     "odin/workview": ("workview", "public_", [
         "public_children_break_ties_by_update_then_public_identifier",
+        "public_select_orders_all_by_identifier_and_children_by_placement",
+        "public_whole_reads_order_by_public_identifier",
         "public_whole_selection_orders_by_public_identifier", "public_time_is_rfc3339_utc"]),
     "odin/cmd/noko": ("main", "web_sessions_", [
         "web_sessions_filters_by_the_legacy_grammar_before_any_read",

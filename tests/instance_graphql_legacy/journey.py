@@ -41,6 +41,39 @@ def plan(identity):
             "steps": [{"id": "s", "nodeId": "n"}], "transitions": []}
 
 
+def catalog_process(world, project, *args, env=None):
+    return subprocess.run([world.binary, "workflow", "catalog", *map(str, args)],
+                          env=world.env if env is None else env, cwd=project,
+                          stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+
+
+def initialized(done):
+    check((done.returncode, done.stdout, done.stderr) == (0, b"catalog initialized\n", b""),
+          f"catalog init: {done.returncode} {done.stdout!r} {done.stderr!r}")
+
+
+def unsafe_catalog_ancestor(world):
+    parent = private_dir(world.base / "unsafe-ancestor")
+    config = private_dir(parent / "config")
+    store = private_dir(parent / "store")
+    project = private_dir(parent / "project")
+    env = dict(world.env, NOKO_CATALOG_CONFIG=str(config), NOKO_CATALOG_STORE=str(store),
+               NOKO_CATALOG_PROJECT=str(project))
+    home_before = sorted(world.home.rglob("*"))
+    parent.chmod(0o770)
+    try:
+        done = catalog_process(world, project, "init", env=env)
+        check((done.returncode, done.stdout, done.stderr) == (1, b"", b""),
+              f"unsafe catalog init: {done.returncode} {done.stdout!r} {done.stderr!r}")
+        check(set(parent.iterdir()) == {config, store, project}
+              and all(not list(path.iterdir()) for path in (config, store, project))
+              and sorted(world.home.rglob("*")) == home_before,
+              "unsafe catalog init changed directories or fell back to HOME")
+    finally:
+        parent.chmod(0o700)
+    initialized(catalog_process(world, project, "init", env=env))
+
+
 class Fixture:
     def __init__(self, work, binary, name):
         self.world = world = World(work, binary, name)
@@ -52,7 +85,7 @@ class Fixture:
         self.definition = definition
         world.env.update({"NOKO_CATALOG_CONFIG": str(config), "NOKO_CATALOG_STORE": str(catalog),
                           "NOKO_CATALOG_PROJECT": str(self.project)})
-        self.catalog("init")
+        initialized(catalog_process(world, self.project, "init"))
         self.heads = {}
         for identity in ("alpha-flow", "beta-flow", "gone-flow"):
             private_file(self.project / f"{identity}.json", json.dumps(plan(identity)))
@@ -67,9 +100,7 @@ class Fixture:
         self.args = ["--graphql-public", "--store", self.store, "--scope", "user", "--graphql-write"]
 
     def catalog(self, *args):
-        world = self.world
-        done = subprocess.run([world.binary, "workflow", "catalog", *map(str, args)], env=world.env,
-                              cwd=self.project, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        done = catalog_process(self.world, self.project, *args)
         check(done.returncode == 0, f"catalog {args[0]}: {done.returncode} {done.stderr[:300]!r}")
         return done.stdout
 
@@ -116,6 +147,7 @@ def public(rows):
 
 def journey(work, binary):
     fx = Fixture(work, binary, "journey")
+    unsafe_catalog_ancestor(fx.world)
     fx.world.create(fx.store, "alpha", fx.definition)
     with fx.server() as server:
         got = data(server, "{ workflowInstances }")

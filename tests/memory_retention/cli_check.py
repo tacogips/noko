@@ -16,6 +16,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import textwrap
 import time
 
 USAGE = b"noko: error: invalid memory arguments, see noko memory --help\n"
@@ -612,19 +613,88 @@ def crash_cases():
     put(s, "put", 0, "p2", b"two", key="k2")
     proc = harness(s, "after_row", "snapshot", "a", "s2")
     check(proc.returncode == 77, "snapshot stopped before commit")
-    # snapshot-get is strictly read-only, so it refuses the journal untouched.
-    journal = os.path.join(s, "memory.sqlite-journal")
-    check(os.path.exists(journal), "a stopped snapshot left no journal")
+    journal = Path(s, "memory.sqlite-journal")
+    check(journal.is_file(), "a stopped snapshot left no journal")
+    cold = journal.read_bytes()
+    check(cold.startswith(bytes(12)), "the stopped snapshot did not leave a cold journal")
     before = disk(s)
-    fails(["snapshot-get", *base(s), "--id", "s2", "--key", "k2"], 1, BUSY)
-    check(disk(s) == before, "a refused snapshot-get changed the store or journal")
+    inspect_journal(s, "s2", "k2", journal, before, cold)
     ok(["get", *key_args(s)], want=b"base")
-    check(not os.path.exists(journal), "the journal survived a recovering read")
+    inspect_journal(s, "s2", "k2", journal, before, cold)
+
+    def no_stopped_snapshot_rows():
+        for table in ("snapshots", "snapshot_members"):
+            check(sql(s, f"select count(*) from {table} where id='s2'") == [(0,)],
+                  f"a stopped snapshot left rows in {table}")
+
+    no_stopped_snapshot_rows()
+    ok(["snapshot", *base(s), "--id", "after-stopped-snapshot"])
+    check(not journal.exists(), "the cold journal survived a committed write")
     fails(["snapshot-get", *base(s), "--id", "s2", "--key", "k2"], 1, NOT_FOUND)
-    check(sql(s, "select count(*) from snapshots where id='s2'") == [(0,)] and sql(s, "select count(*) from snapshot_members where id='s2'") == [(0,)],
-          "a stopped snapshot left rows")
+    no_stopped_snapshot_rows()
     ok(["snapshot", *base(s), "--id", "s2"])
     ok(["snapshot-get", *base(s), "--id", "s2", "--key", "k2"], want=b"two")
+    ok(["snapshot-get", *base(s), "--id", "s", "--key", "k"], want=b"base")
+    hot_journal_case()
+
+
+def inspect_journal(s, ident, key, journal, before, kept):
+    fails(["snapshot-get", *base(s), "--id", ident, "--key", key], 1, BUSY)
+    check(disk(s) == before and journal.read_bytes() == kept,
+          "a refused snapshot-get changed the store or journal")
+
+
+def hot_journal_case():
+    source = store("hot-source")
+    values = {"k": b"base", **{f"spill-{i}": bytes([i + 1]) * 65536 for i in range(12)}}
+    for key, value in values.items():
+        put(source, "put", 0, key, value, key=key)
+    members = [(key, 1, True, hashlib.sha256(value).digest()) for key, value in sorted(values.items())]
+    manifest = seal("a", "committed", members)
+    ok(["snapshot", *base(source), "--id", "committed"], want=f"{len(members)}\t{manifest}\n".encode())
+    queries = ("select * from blobs order by digest", "select * from snapshots order by scope,id",
+               "select * from snapshot_members order by scope,id,key")
+    committed = [sql(source, query) for query in queries]
+    s = clone(source, "hot-copy")
+    database = Path(s, "memory.sqlite")
+    journal = Path(s, "memory.sqlite-journal")
+    original = database.read_bytes()
+    check(not journal.exists(), "hot fixture started with a journal")
+
+    # SQLite spills uncommitted updates to existing pages, then the child dies
+    # with the transaction open. No SQLite connection runs before product get.
+    magic = bytes.fromhex("d9d505f920a163d7")
+    stopped = subprocess.run([sys.executable, "-B", "-c", textwrap.dedent("""
+        import os
+        from pathlib import Path
+        import sqlite3
+        import sys
+
+        database, journal, magic = sys.argv[1:]
+        db = sqlite3.connect(database, isolation_level=None)
+        if db.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+            sys.exit("could not enable rollback journal")
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("PRAGMA cache_size=4")
+        db.execute("PRAGMA cache_spill=ON")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("UPDATE blobs SET bytes=zeroblob(size)")
+        with Path(journal).open("rb") as stream:
+            if stream.read(8) != bytes.fromhex(magic):
+                sys.exit("SQLite did not spill a hot journal")
+        os._exit(77)
+    """), str(database), str(journal), magic.hex()], env=ENV, cwd=SCRATCH,
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    check(stopped.returncode == 77, f"hot journal writer exit {stopped.returncode}: {stopped.stderr!r}")
+    hot = journal.read_bytes()
+    before = disk(s)
+    check(hot.startswith(magic) and before[0] != original,
+          "the hot journal fixture did not spill uncommitted main pages")
+    inspect_journal(s, "committed", "k", journal, before, hot)
+    ok(["get", *key_args(s)], want=b"base")
+    check(not journal.exists(), "the hot journal survived a recovering read")
+    check([sql(s, query) for query in queries] == committed, "recovery changed committed rows or manifest")
+    ok(["snapshot-get", *base(s), "--id", "committed", "--key", "k"], want=b"base")
 
 
 def cands_of(s):

@@ -85,38 +85,39 @@ hex_quad :: proc(r: ^Reader) -> (code: rune, ok: bool) {
 @(private)
 read_string :: proc(r: ^Reader) -> (result: string, ok: bool) {
 	if !take(r, '"') {return "", false}
-	out := strings.builder_make(r.a)
+	out, builder_err := strings.builder_make(r.a)
+	if builder_err != nil {return "", false}
 	for r.at < len(r.text) {
 		c := r.text[r.at]
 		r.at += 1
 		if c == '"' {return strings.to_string(out), true}
 		if c < 0x20 {return "", false}
-		if c != '\\' {
-			strings.write_byte(&out, c)
-			continue
-		}
-		if r.at >= len(r.text) {return "", false}
-		escape := r.text[r.at]
-		r.at += 1
-		switch escape {
-		case '"', '\\', '/': strings.write_byte(&out, escape)
-		case 'b': strings.write_byte(&out, '\b')
-		case 'f': strings.write_byte(&out, '\f')
-		case 'n': strings.write_byte(&out, '\n')
-		case 'r': strings.write_byte(&out, '\r')
-		case 't': strings.write_byte(&out, '\t')
-		case 'u':
-			code := hex_quad(r) or_return
-			if utf16.is_surrogate(code) {
-				if r.at + 2 > len(r.text) || r.text[r.at] != '\\' || r.text[r.at + 1] != 'u' {return "", false}
-				r.at += 2
-				low := hex_quad(r) or_return
-				code = utf16.decode_surrogate_pair(code, low)
-				if code == utf8.RUNE_ERROR {return "", false}
+		if c == '\\' {
+			if r.at >= len(r.text) {return "", false}
+			c = r.text[r.at]
+			r.at += 1
+			switch c {
+			case '"', '\\', '/':
+			case 'b': c = '\b'
+			case 'f': c = '\f'
+			case 'n': c = '\n'
+			case 'r': c = '\r'
+			case 't': c = '\t'
+			case 'u':
+				code := hex_quad(r) or_return
+				if utf16.is_surrogate(code) {
+					if r.at + 2 > len(r.text) || r.text[r.at] != '\\' || r.text[r.at + 1] != 'u' {return "", false}
+					r.at += 2
+					low := hex_quad(r) or_return
+					code = utf16.decode_surrogate_pair(code, low)
+					if code == utf8.RUNE_ERROR {return "", false}
+				}
+				if _, err := strings.write_rune(&out, code); err != nil {return "", false}
+				continue
+			case: return "", false
 			}
-			strings.write_rune(&out, code)
-		case: return "", false
 		}
+		if _, err := strings.write_byte(&out, c); err != nil {return "", false}
 	}
 	return "", false
 }
@@ -161,13 +162,15 @@ read_value :: proc(r: ^Reader, depth: int) -> (value: Json, ok: bool) {
 	case '{':
 		r.at += 1
 		value.kind = .Object
-		value.members = make([dynamic]Member, r.a)
+		members, make_err := make([dynamic]Member, r.a)
+		if make_err != nil {return {}, false}
+		value.members = members
 		if take(r, '}') {return value, true}
 		for {
 			key := read_string(r) or_return
 			if !take(r, ':') {return {}, false}
 			child := read_value(r, depth + 1) or_return
-			append(&value.members, Member{key, child})
+			if _, err := append(&value.members, Member{key, child}); err != nil {return {}, false}
 			if take(r, ',') {continue}
 			if !take(r, '}') {return {}, false}
 			break
@@ -180,11 +183,13 @@ read_value :: proc(r: ^Reader, depth: int) -> (value: Json, ok: bool) {
 	case '[':
 		r.at += 1
 		value.kind = .Array
-		value.items = make([dynamic]Json, r.a)
+		items, make_err := make([dynamic]Json, r.a)
+		if make_err != nil {return {}, false}
+		value.items = items
 		if take(r, ']') {return value, true}
 		for {
 			child := read_value(r, depth + 1) or_return
-			append(&value.items, child)
+			if _, err := append(&value.items, child); err != nil {return {}, false}
 			if take(r, ',') {continue}
 			if !take(r, ']') {return {}, false}
 			return value, true
@@ -217,67 +222,71 @@ json_parse :: proc(text: string, a: mem.Allocator) -> (Json, bool) {
 }
 
 @(private)
-write_text :: proc(out: ^strings.Builder, text: string) {
+write_text :: proc(out: ^strings.Builder, text: string) -> mem.Allocator_Error {
 	hex := "0123456789abcdef"
-	strings.write_byte(out, '"')
+	_ = strings.write_byte(out, '"') or_return
 	for i in 0 ..< len(text) {
 		c := text[i]
 		switch c {
-		case '"': strings.write_string(out, "\\\"")
-		case '\\': strings.write_string(out, "\\\\")
-		case '\b': strings.write_string(out, "\\b")
-		case '\f': strings.write_string(out, "\\f")
-		case '\n': strings.write_string(out, "\\n")
-		case '\r': strings.write_string(out, "\\r")
-		case '\t': strings.write_string(out, "\\t")
+		case '"': _ = strings.write_string(out, "\\\"") or_return
+		case '\\': _ = strings.write_string(out, "\\\\") or_return
+		case '\b': _ = strings.write_string(out, "\\b") or_return
+		case '\f': _ = strings.write_string(out, "\\f") or_return
+		case '\n': _ = strings.write_string(out, "\\n") or_return
+		case '\r': _ = strings.write_string(out, "\\r") or_return
+		case '\t': _ = strings.write_string(out, "\\t") or_return
 		case:
 			if c >= 0x20 {
-				strings.write_byte(out, c)
+				_ = strings.write_byte(out, c) or_return
 				continue
 			}
-			strings.write_string(out, "\\u00")
-			strings.write_byte(out, hex[c >> 4])
-			strings.write_byte(out, hex[c & 15])
+			_ = strings.write_string(out, "\\u00") or_return
+			_ = strings.write_byte(out, hex[c >> 4]) or_return
+			_ = strings.write_byte(out, hex[c & 15]) or_return
 		}
 	}
-	strings.write_byte(out, '"')
+	_ = strings.write_byte(out, '"') or_return
+	return nil
 }
 
 @(private)
-write_value :: proc(out: ^strings.Builder, value: Json) {
+write_value :: proc(out: ^strings.Builder, value: Json) -> mem.Allocator_Error {
 	switch value.kind {
-	case .Null, .Bool, .Number: strings.write_string(out, value.text)
-	case .String: write_text(out, value.text)
+	case .Null, .Bool, .Number: _ = strings.write_string(out, value.text) or_return
+	case .String: write_text(out, value.text) or_return
 	case .Array:
-		strings.write_byte(out, '[')
+		_ = strings.write_byte(out, '[') or_return
 		for item, i in value.items {
-			if i > 0 {strings.write_byte(out, ',')}
-			write_value(out, item)
+			if i > 0 {_ = strings.write_byte(out, ',') or_return}
+			write_value(out, item) or_return
 		}
-		strings.write_byte(out, ']')
+		_ = strings.write_byte(out, ']') or_return
 	case .Object:
-		strings.write_byte(out, '{')
+		_ = strings.write_byte(out, '{') or_return
 		for member, i in value.members {
-			if i > 0 {strings.write_byte(out, ',')}
-			write_text(out, member.key)
-			strings.write_byte(out, ':')
-			write_value(out, member.value)
+			if i > 0 {_ = strings.write_byte(out, ',') or_return}
+			write_text(out, member.key) or_return
+			_ = strings.write_byte(out, ':') or_return
+			write_value(out, member.value) or_return
 		}
-		strings.write_byte(out, '}')
+		_ = strings.write_byte(out, '}') or_return
 	}
+	return nil
 }
 
-// Compact JSON with sorted object keys.
+// Compact JSON with sorted object keys, backed by the caller’s arena.
+// An allocation failure returns an empty string.
 json_write :: proc(value: Json, a: mem.Allocator) -> string {
-	out := strings.builder_make(a)
-	write_value(&out, value)
+	out, err := strings.builder_make(a)
+	if err != nil || write_value(&out, value) != nil {return ""}
 	return strings.to_string(out)
 }
 
 canonical :: proc(document: []u8, a: mem.Allocator) -> (string, bool) {
 	value, ok := json_parse(string(document), a)
 	if !ok {return "", false}
-	return json_write(value, a), true
+	rendered := json_write(value, a)
+	return rendered, rendered != ""
 }
 
 // Upper bound of the bytes a string occupies inside a JSON response.
@@ -304,24 +313,24 @@ Diff_Row :: struct {
 }
 
 @(private)
-pointer_join :: proc(path, key: string, a: mem.Allocator) -> string {
-	out := strings.builder_make(a)
-	strings.write_string(&out, path)
-	strings.write_byte(&out, '/')
+pointer_join :: proc(path, key: string, a: mem.Allocator) -> (text: string, err: mem.Allocator_Error) {
+	out := strings.builder_make(a) or_return
+	_ = strings.write_string(&out, path) or_return
+	_ = strings.write_byte(&out, '/') or_return
 	for i in 0 ..< len(key) {
 		switch key[i] {
-		case '~': strings.write_string(&out, "~0")
-		case '/': strings.write_string(&out, "~1")
-		case: strings.write_byte(&out, key[i])
+		case '~': _ = strings.write_string(&out, "~0") or_return
+		case '/': _ = strings.write_string(&out, "~1") or_return
+		case: _ = strings.write_byte(&out, key[i]) or_return
 		}
 	}
-	return strings.to_string(out)
+	return strings.to_string(out), nil
 }
 
 // Objects are walked by the sorted union of their keys. Arrays and leaves
 // change as units. A missing side has no value.
 @(private)
-diff_walk :: proc(path: string, before, after: ^Json, rows: ^[dynamic]Diff_Row, a: mem.Allocator) {
+diff_walk :: proc(path: string, before, after: ^Json, rows: ^[dynamic]Diff_Row, a: mem.Allocator) -> mem.Allocator_Error {
 	if before != nil && after != nil && before.kind == .Object && after.kind == .Object {
 		i, k := 0, 0
 		for i < len(before.members) || k < len(after.members) {
@@ -339,22 +348,28 @@ diff_walk :: proc(path: string, before, after: ^Json, rows: ^[dynamic]Diff_Row, 
 				i += 1
 				k += 1
 			}
-			diff_walk(pointer_join(path, key, a), older, newer, rows, a)
+			child_path := pointer_join(path, key, a) or_return
+			diff_walk(child_path, older, newer, rows, a) or_return
 		}
-		return
+		return nil
 	}
 	row := Diff_Row{path = path}
 	if before != nil {row.before, row.has_before = json_write(before^, a), true}
 	if after != nil {row.after, row.has_after = json_write(after^, a), true}
-	if row.has_before && row.has_after && row.before == row.after {return}
+	if (row.has_before && row.before == "") || (row.has_after && row.after == "") {return .Out_Of_Memory}
+	if row.has_before && row.has_after && row.before == row.after {return nil}
 	row.op = "add" if before == nil else ("remove" if after == nil else "replace")
-	append(rows, row)
+	_, err := append(rows, row)
+	return err
 }
 
-json_diff :: proc(before, after: Json, a: mem.Allocator) -> []Diff_Row {
+json_diff :: proc(before, after: Json, a: mem.Allocator, out_of_memory: ^bool = nil) -> []Diff_Row {
 	left, right := before, after
-	rows := make([dynamic]Diff_Row, a)
-	diff_walk("", &left, &right, &rows, a)
+	rows, alloc_err := make([dynamic]Diff_Row, a)
+	if alloc_err != nil || diff_walk("", &left, &right, &rows, a) != nil {
+		if out_of_memory != nil {out_of_memory^ = true}
+		return nil
+	}
 	return rows[:]
 }
 
@@ -377,24 +392,26 @@ Patch_Operation :: struct {
 
 @(private)
 pointer_tokens :: proc(pointer: string, a: mem.Allocator) -> ([]string, bool) {
-	tokens := make([dynamic]string, a)
+	tokens, make_err := make([dynamic]string, a)
+	if make_err != nil {return nil, false}
 	if pointer == "" {return tokens[:], true}
 	if pointer[0] != '/' {return nil, false}
 	rest := pointer[1:]
 	for {
 		end := strings.index_byte(rest, '/')
 		part := rest if end < 0 else rest[:end]
-		out := strings.builder_make(a)
+		out, builder_err := strings.builder_make(a)
+		if builder_err != nil {return nil, false}
 		for i := 0; i < len(part); i += 1 {
 			if part[i] != '~' {
-				strings.write_byte(&out, part[i])
+				if _, err := strings.write_byte(&out, part[i]); err != nil {return nil, false}
 				continue
 			}
 			if i + 1 >= len(part) || (part[i + 1] != '0' && part[i + 1] != '1') {return nil, false}
 			i += 1
-			strings.write_byte(&out, '~' if part[i] == '0' else '/')
+			if _, err := strings.write_byte(&out, '~' if part[i] == '0' else '/'); err != nil {return nil, false}
 		}
-		append(&tokens, strings.to_string(out))
+		if _, err := append(&tokens, strings.to_string(out)); err != nil {return nil, false}
 		if end < 0 {break}
 		rest = rest[end + 1:]
 	}
@@ -416,7 +433,8 @@ parse_patch :: proc(text: string, a: mem.Allocator) -> (operations: []Patch_Oper
 	if len(text) > MAX_PATCH_BYTES {return nil, false}
 	root, parsed := json_parse(text, a)
 	if !parsed || root.kind != .Array || len(root.items) > MAX_PATCH_OPERATIONS {return nil, false}
-	out := make([]Patch_Operation, len(root.items), a)
+	out, err := make([]Patch_Operation, len(root.items), a)
+	if err != nil {return nil, false}
 	names := [Patch_Kind]string{.Add = "add", .Remove = "remove", .Replace = "replace", .Test = "test"}
 	for &row, i in root.items {
 		if row.kind != .Object {return nil, false}
@@ -458,7 +476,9 @@ apply_at :: proc(node: ^Json, path: []string, operation: Patch_Operation, a: mem
 		case .Add, .Replace:
 			node^ = operation.value
 			return true
-		case .Test: return json_write(node^, a) == json_write(operation.value, a)
+		case .Test:
+			actual := json_write(node^, a)
+			return actual != "" && actual == json_write(operation.value, a)
 		}
 		return false
 	}
@@ -469,8 +489,12 @@ apply_at :: proc(node: ^Json, path: []string, operation: Patch_Operation, a: mem
 		if !leaf {return found && apply_at(&node.members[at].value, path[1:], operation, a)}
 		switch operation.kind {
 		case .Add:
-			if found {node.members[at].value = operation.value} else {inject_at(&node.members, at, Member{token, operation.value})}
-			return true
+			if found {
+				node.members[at].value = operation.value
+				return true
+			}
+			inserted, err := inject_at(&node.members, at, Member{token, operation.value})
+			return inserted && err == nil
 		case .Remove:
 			if found {ordered_remove(&node.members, at)}
 			return found
@@ -482,8 +506,8 @@ apply_at :: proc(node: ^Json, path: []string, operation: Patch_Operation, a: mem
 			at, valid := len(node.items), token == "-"
 			if !valid {at, valid = array_index(token)}
 			if !valid || at > len(node.items) {return false}
-			inject_at(&node.items, at, operation.value)
-			return true
+			inserted, err := inject_at(&node.items, at, operation.value)
+			return inserted && err == nil
 		}
 		at, valid := array_index(token)
 		if !valid || at >= len(node.items) {return false}

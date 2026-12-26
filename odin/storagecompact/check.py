@@ -17,10 +17,14 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.insert(0, str(ROOT / "tests"))
+from private_scratch import private_scratch  # noqa: E402
+from storage_compact.check import Fixture, make_store, snapshot  # noqa: E402
 
 os.chdir(ROOT)
 RUN = run_dir(ROOT) / "storagecompact-check"
 RUN.mkdir()
+FIXTURES = private_scratch(RUN)
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 SPEC = "odin/storagecompact/model.qnt"
 NAMED = ["overlap", "zero_free", "bad_counts", "overflow", "plan_live", "busy_default", "live_success",
@@ -31,12 +35,12 @@ NATIVE_TESTS = 5
 COUNTER = [0]
 
 
-def run(label, cmd, expect=0, cwd=ROOT, contains=()):
+def run(label, cmd, expect=0, cwd=ROOT, contains=(), env=None, timeout=1800):
     COUNTER[0] += 1
     log = RUN / f"{COUNTER[0]:02d}-{label}.log"
     cmd = [str(c) for c in cmd]
-    p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       stdin=subprocess.DEVNULL, timeout=1800)
+    p = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       stdin=subprocess.DEVNULL, timeout=timeout)
     out = p.stdout.decode("utf-8", "replace")
     log.write_text("$ " + " ".join(cmd) + "\n" + out + f"\n[exit {p.returncode}]\n")
     ok = p.returncode == expect and all(needle in out for needle in contains)
@@ -67,8 +71,9 @@ run("lean", [".raven/raven", "lean", "prove", "odin/storagecompact/proofs/Storag
 
 # Native tests, checked memory and exact counts. Each mode has a fresh fixture.
 for mode in check_modes.select(("none", "speed")):
-    fixture = RUN / f"fixture-{mode}"
-    (fixture / ".raven").mkdir(parents=True, mode=0o700)
+    fixture = FIXTURES / f"fixture-{mode}"
+    fixture.mkdir(mode=0o700)
+    (fixture / ".raven").mkdir(mode=0o700)
     out = run(f"unit-{mode}", ["odin", "test", ROOT / "tests/storage_compact/native", "-vet", f"-o:{mode}",
                                "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                f"-out:{RUN}/native-{mode}"], cwd=fixture)
@@ -123,6 +128,21 @@ for label, extra in check_modes.select((("checked", ["-debug"]), ("speed", ["-o:
                                f"-out:{binary}"])
     binaries[label] = binary
 run("linkage", ["nm", RUN / f"noko-{check_modes.last('checked')}"], contains=["sqlite3_db_readonly", "sqlite3_file_control"])
-run("cli", ["python", "-B", "tests/storage_compact/check.py", RUN / "cli", binaries["checked"],
+run("cli", ["python", "-B", "tests/storage_compact/check.py", FIXTURES / "cli", binaries["checked"],
             check_modes.path(binaries, "speed"), binaries["pause"]])
+
+ancestor = FIXTURES / "unsafe-ancestor"
+ancestor.mkdir(mode=0o700)
+control = Fixture(ancestor / "control", binaries["checked"])
+database = control.app / "memory" / "existing.sqlite"
+make_store(database)
+before = snapshot(ancestor)
+ancestor.chmod(0o770)
+try:
+    run("cli-unsafe-ancestor", control.command("--apply"), expect=1, cwd=control.home,
+        contains=["noko: error: storage compact: ", "unsafe"], env=control.env(), timeout=60)
+finally:
+    ancestor.chmod(0o700)
+if snapshot(ancestor) != before:
+    sys.exit("compaction changed the fixture below an unsafe ancestor")
 print(f"\nstoragecompact gate ok: {COUNTER[0]} commands, logs in {RUN}", flush=True)

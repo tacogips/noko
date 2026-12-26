@@ -326,8 +326,12 @@ def case_fresh(binary, scratch):
     b = Box(binary, scratch, "fresh")
     succeeded(b.run([seed(), records("l", "routine-list", {})]), "list in a new directory")
     expect([r["count"] for r in b.outputs("list")] == [0], "no routine %r" % b.outputs("list"))
-    configs = {"routine-get": {"routineId": "r"}, "routine-update-status": {"routineId": "r", "status": "active"},
-               "routine-complete": {"routineId": "r"}, "routine-delete": {"routineId": "r"}}
+    absent = "a" * 32
+    configs = {"routine-get": {"routineId": absent},
+               "routine-update-status": {"routineId": absent, "status": "active"},
+               "routine-complete": {"routineId": absent}, "routine-delete": {"routineId": absent}}
+    refused(b.run([seed(), records("x", "routine-get", {"routineId": "r"})], run_id=12),
+            "routine-get", "config")
     for run_id, (op, config) in enumerate(sorted(configs.items()), 8):
         refused(b.run([seed(), records("x", op, config)], run_id=run_id), op, "missing")
     expect(not (b.state / "routines" / "routines.db").exists(), "a reader made no database")

@@ -38,6 +38,7 @@ Host :: struct {
 	flows:          [2]Flow,
 	receipts:       map[string]Receipt,
 	publications:   int,
+	resolutions:    int,
 	audit_id:       i64,
 	last_retention: int,
 	refuse_project: bool,
@@ -137,6 +138,8 @@ hooks :: proc(host: ^Host) -> dg.Host_Hooks {
 
 @(private)
 resolve_workflow :: proc(ctx: rawptr, _: dg.Principal, name: string) -> (string, bool) {
+	host := cast(^Host)ctx
+	host.resolutions += 1
 	switch name {
 	case SAFE: return SAFE, true
 	case OTHER: return OTHER, true
@@ -171,7 +174,8 @@ history :: proc(ctx: rawptr, _: dg.Principal, workflow: string, limit: int, a: m
 	host := cast(^Host)ctx
 	flow := find(host, workflow)
 	count := min(limit, len(flow.audit))
-	rows := make([]dg.Audit_Row, count, a)
+	rows, err := make([]dg.Audit_Row, count, a)
+	if err != nil {return nil, .Definition_Unavailable}
 	for i in 0 ..< count {rows[i] = flow.audit[len(flow.audit) - 1 - i]}
 	return rows, .None
 }
@@ -183,7 +187,8 @@ with_prompt :: proc(document, text: string, a: mem.Allocator) -> (string, bool) 
 	for &member in tree.members {
 		if member.key == "prompt" {
 			member.value = {kind = .String, text = text}
-			return dg.json_write(tree, a), true
+			document_json := dg.json_write(tree, a)
+			return document_json, document_json != ""
 		}
 	}
 	return "", false
@@ -289,7 +294,8 @@ project_document :: proc(ctx: rawptr, _: dg.Principal, raw: []u8, a: mem.Allocat
 			}
 		}
 	}
-	return transmute([]u8)dg.json_write(tree, a), true
+	text := dg.json_write(tree, a)
+	return transmute([]u8)text, text != ""
 }
 
 @(private)

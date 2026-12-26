@@ -19,6 +19,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import stat
@@ -81,14 +82,15 @@ class Gate:
 class Rig:
     """One accepted delivery on a private store and the processes around it."""
 
-    def __init__(self, lab, name):
+    def __init__(self, lab, name, accept=True):
         self.lab = lab
         self.b = hp.Board(lab, name, TOPIC)
         self.t, _ = self.b.task("deliver the report")
         self.b.step("assign", OWNER, self.t, worker=WORKER, reviewer=REVIEW)
         self.b.step("deliver", WORKER, self.t, payload=PAYLOAD)
         self.pending = self.fence()
-        self.b.step("accept", REVIEW, self.t)
+        if accept:
+            self.b.step("accept", REVIEW, self.t)
         self.f = self.fence()
 
     @property
@@ -158,6 +160,24 @@ class Rig:
     def has_dir(self):
         return (self.path / "deliverables").exists()
 
+    def edit_parent_with_rows(self, action, signer, **fields):
+        version = self.b.sv()
+        signed = self.b.request(action, signer, self.t, **fields)
+        argv = self.b.argv(action, signed, version)
+        before = snap(self.path)
+        rows = snap(self.path / "deliverables")
+        result = self.lab.obj(self.lab.run(argv), 0, argv)
+        require(result["outcome"] == "ok" and result["changed"] is True
+                and result["store_version"] == str(version + 1), f"{action}: board version")
+        require(re.fullmatch(r"[0-9a-f]{64}", result["fence"]["entry"]), f"{action}: signed entry")
+        after = snap(self.path)
+        require(set(before) == set(after) == {"board.img", "deliverables"}, f"{action}: directory entries")
+        mode, inode, _, links, _ = after["board.img"]
+        require(mode == stat.S_IFREG | 0o600 and links == 1 and inode != before["board.img"][1],
+                f"{action}: atomic private board replacement")
+        require(after["deliverables"] == before["deliverables"] and snap(self.path / "deliverables") == rows,
+                f"{action}: changed stored deliverables")
+
 
 def help_and_usage(lab):
     for action in ACTIONS:
@@ -190,15 +210,20 @@ def journey(lab, label):
                              "noko.work.deliverable-record"], "denied_version")):
         proc = rig.call(rig.args("deliverable-record", None, grants), frame(meta(1), PAYLOAD), 1)
         rig.obj(proc, "denied", reason)
-    rig.obj(rig.call(rig.args("deliverable-list", None, ["--write"]), b"", 1), "denied", "write_on_read")
+    read_write = rig.call(rig.args("deliverable-list", None, ["--write"]), b"", 2)
+    require(read_write.stdout == b"" and read_write.stderr.startswith(
+        b"noko work: usage: write options are not accepted by a read action\n"), "write option on read")
     require(snap(rig.path) == before and not rig.has_dir(), "denials changed the directory")
     j = rig.listing(outcome="empty")
     require(j["items"] == [] and j["more"] is False and j["high"] == 0, "empty list")
     require(not rig.has_dir(), "a read created storage")
     rig.verify("ab" * 32, code=1, outcome="rejected", reason="absent")
 
-    # Before acceptance the parent is not confirmed.
-    rig.record(1, fence=rig.pending, code=1, outcome="denied", reason="denied")
+    pending = Rig(lab, "pending", accept=False)
+    pending_before = snap(pending.path)
+    pending.record(1, code=1, outcome="denied", reason="denied")
+    require(snap(pending.path) == pending_before and not pending.has_dir(), "pending parent changed storage")
+    rig.record(1, fence=rig.pending, code=1, outcome="stale_task", reason="stale")
 
     # Record, repeat, second row, paging and fresh process reads.
     first = rig.record(1)
@@ -348,11 +373,11 @@ def journey(lab, label):
     ret = Rig(lab, "retire")
     ret.record(1)
     old = ret.f
-    ret.b.step("reopen", OWNER, ret.t, worker=OTHER, reviewer=SPARE)
+    ret.edit_parent_with_rows("reopen", OWNER, worker=OTHER, reviewer=SPARE)
     ret.listing(fence=old, code=1, outcome="denied", reason="denied")
     ret.record(2, fence=old, code=1, outcome="denied", reason="denied")
-    ret.b.step("deliver", OTHER, ret.t, payload=SAME_SIZE)
-    ret.b.step("accept", SPARE, ret.t)
+    ret.edit_parent_with_rows("deliver", OTHER, payload=SAME_SIZE)
+    ret.edit_parent_with_rows("accept", SPARE)
     new = ret.fence()
     ret.listing(fence=old, code=1, outcome="stale_task", reason="stale")
     require(ret.listing(fence=new, outcome="empty")["items"] == [], "retired rows are not served")

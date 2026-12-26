@@ -19,6 +19,9 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from private_scratch import private_scratch  # noqa: E402
+
 HERE = "tests/instance_graphql_legacy"
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 MODEL = f"{HERE}/legacy.qnt"
@@ -138,8 +141,7 @@ def main():
         run(f"noko-{mode}", ["odin", "build", "odin/cmd/noko", "-vet", VET_PACKAGES, option,
                              f"-out:{work}/{mode}/noko"])
         binaries.append(work / mode / "noko")
-    fixtures = work / "journey"
-    fixtures.mkdir(mode=0o700)
+    fixtures = private_scratch(work)
     print(run("journey", ["python", "-B", f"{HERE}/journey.py", fixtures, *binaries]), end="")
     print("instance-graphql-legacy gate ok; logs", logs)
 

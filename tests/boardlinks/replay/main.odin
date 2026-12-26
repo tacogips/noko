@@ -331,5 +331,9 @@ main :: proc() {
 		action_name = action_name, cleanup = cleanup,
 	}
 	if code := q.run_cli(driver); code != 0 {os.exit(code)}
-	if runs == 0 || steps == 0 {os.exit(1)}
+	if runs == 0 {os.exit(1)}
+	if steps == 0 {
+		prefix := os.get_env("NOKO_TEST_REPLAY_PREFIX", context.temp_allocator) == "1"
+		if !prefix || len(os.args) != 2 || runs != 1 {os.exit(1)}
+	}
 }

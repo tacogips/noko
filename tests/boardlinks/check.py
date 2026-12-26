@@ -190,6 +190,21 @@ def model(g):
     clean = g.work / "replay-clean"
     g.run("replay-build-clean", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     g.run("replay-clean", [clean, *traces], env=scratch)
+    prefix_env = {**scratch, "NOKO_TEST_REPLAY_PREFIX": "1"}
+    prefix_data = json.loads(traces[0].read_text())
+    initial = prefix_data["states"][0]
+    prefix_data["states"] = [initial]
+    prefix = g.evidence / "initial-prefix.itf.json"
+    prefix.write_text(json.dumps(prefix_data))
+    g.run("prefix-requires-opt-in", [clean, prefix], env=scratch, expect_fail=True)
+    g.run("prefix-clean", [clean, prefix], env=prefix_env)
+    initial["cur"]["ver"] = {"#bigint": "999"}
+    corrupt = g.evidence / "corrupt-prefix.itf.json"
+    corrupt.write_text(json.dumps(prefix_data))
+    for mode, replay_options in (("ordinary", scratch), ("prefix", prefix_env)):
+        mismatch = g.run("corrupt-initial-" + mode, [clean, corrupt], env=replay_options, expect_fail=True)
+        require("field cur.ver:" in mismatch, "corrupted initial state did not fail its comparison")
+
     for mutant, (_, _, field) in CONTROLS.items():
         binary = g.work / ("replay-" + mutant)
         g.run("replay-build-" + mutant, ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(),
@@ -200,14 +215,18 @@ def model(g):
             with log.open("x") as output:
                 result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
                                         env=dict(os.environ, **scratch), timeout=900)
-            if result.returncode != 0 and f"field {field}:" in log.read_text(errors="replace"):
+            diagnostic = log.read_text(errors="replace")
+            if result.returncode != 0 and f"field {field}:" in diagnostic:
                 failing = trace
                 break
         require(failing is not None, f"control {mutant} never failed the {field} comparison")
         minimized = g.evidence / f"minimized-{mutant}.itf.json"
         g.run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
-              env={"RAVEN_RUNNER_BIN": str(binary), **scratch})
-        g.run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env=scratch)
+              env={"RAVEN_RUNNER_BIN": str(binary), **prefix_env})
+        shrunk = g.run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env=scratch)
+        failure = re.search(r"step \d+ (action .+ kind \w+)", diagnostic)
+        require(failure is not None and failure[1] in shrunk and f"field {field}:" in shrunk,
+                f"minimized {mutant} did not preserve its failure")
         g.run("minimized-" + mutant + "-clean", [clean, minimized], env=scratch)
         g.summary.setdefault("controls", {})[mutant] = {"trace": failing.name,
                                                        "minimized": str(minimized.relative_to(ROOT))}

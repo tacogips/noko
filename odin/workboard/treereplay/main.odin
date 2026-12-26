@@ -168,6 +168,10 @@ reason_name :: proc(r: wb.Reason) -> string {
 }
 
 cleanup :: proc(s: ^Replay_State) {
+	delete(s.cur.lk)
+	delete(s.cur.lid)
+	delete(s.prev.lk)
+	delete(s.prev.lid)
 	if s.started {wb.state_release(&s.board)}
 	s^ = {}
 }
@@ -192,9 +196,9 @@ apply_init :: proc(s: ^Replay_State, a: Action) -> bool {
 	s.board.handover.device, s.board.handover.inode = 7, 9
 	s.owner, s.worker, s.reviewer = actor_make(1), actor_make(40), actor_make(80)
 	s.status = "Ok"
-	observe(s)
-	s.prev = s.cur
-	return true
+	if !observe(s) {return false}
+	s.prev, s.cur = s.cur, s.prev
+	return observe(s)
 }
 
 signed_action :: proc(op: string) -> (wb.Action, wp.Operation) {
@@ -299,7 +303,8 @@ run_read :: proc(s: ^Replay_State, q_: wp.Query) {
 
 apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 	if !s.started {return false}
-	s.prev = s.cur
+	// Reuse the older observation's buffers while retaining the last step.
+	s.prev, s.cur = s.cur, s.prev
 	s.chg, s.read = false, {}
 	req, cap, ok := build(s, a)
 	if !ok {return false}
@@ -323,12 +328,14 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 		s.status, s.chg = reason_name(r.reason), r.reason == .None && r.changed
 	}
 	steps += 1
-	observe(s)
-	return true
+	return observe(s)
 }
 
-observe :: proc(s: ^Replay_State) {
-	m: Model
+observe :: proc(s: ^Replay_State) -> bool {
+	m := &s.cur
+	clear(&m.lk)
+	clear(&m.lid)
+	m^ = {lk = m.lk, lid = m.lid}
 	m.ver, m.nl = s.board.version, s.board.next_link
 	for slot in 1 ..= 5 {
 		id := s.ids[slot]
@@ -337,12 +344,7 @@ observe :: proc(s: ^Replay_State) {
 		t := &s.board.tasks[ti]
 		m.st[slot - 1], m.rev[slot - 1] = u64(t.status), t.revision
 		if mi := wb.managed_index(&s.board.handover, id); mi >= 0 {
-			switch s.board.handover.tasks[mi].phase {
-			case .Active: m.ph[slot - 1] = 1
-			case .Pending: m.ph[slot - 1] = 2
-			case .Accepted: m.ph[slot - 1] = 3
-			case .Returned: m.ph[slot - 1] = 4
-			}
+			m.ph[slot - 1] = phase_code(s.board.handover.tasks[mi].phase)
 		}
 	}
 	for d in s.board.deps {
@@ -350,14 +352,14 @@ observe :: proc(s: ^Replay_State) {
 		if x >= 1 && x <= 4 && y >= 1 && y <= 4 {m.dm[(x - 1) * 4 + (y - 1)] = 1}
 	}
 	for l in s.board.links {
-		append(&m.lk, slot_of(s, l.from) * 10 + slot_of(s, l.to))
-		append(&m.lid, u64(l.id))
+		if _, err := append(&m.lk, slot_of(s, l.from) * 10 + slot_of(s, l.to)); err != nil {return false}
+		if _, err := append(&m.lid, u64(l.id)); err != nil {return false}
 	}
-	s.cur = m
 	for slot in 1 ..= 4 {
 		list, why := wb.blockers(&s.board, s.ids[slot], context.temp_allocator)
 		s.blk[slot - 1] = why == .None ? mask_of(s, list) : 1 << 20
 	}
+	return true
 }
 
 cmp_model :: proc(diffs: ^[dynamic]q.Field_Diff, label: string, want, got: Model) -> bool {
@@ -389,12 +391,33 @@ compare :: proc(s: ^Replay_State, e: Expected, diffs: ^[dynamic]q.Field_Diff) ->
 
 action_name :: proc(a: Action) -> string {return a.op}
 
+phase_code :: proc(phase: wb.Phase) -> u64 {
+	switch phase {
+	case .Active: return 1
+	case .Pending: return 2
+	case .Accepted: return 3
+	case .Returned: return 4
+	case .Suspended: return 5
+	case .Interrupted: return 6
+	case .Cancelled: return 7
+	}
+	unreachable()
+}
+
 main :: proc() {
+	phases := [?]wb.Phase{.Active, .Pending, .Accepted, .Returned, .Suspended, .Interrupted, .Cancelled}
+	for phase, i in phases {
+		if phase_code(phase) != u64(i + 1) {os.exit(1)}
+	}
 	driver := q.Driver(Replay_State, Expected, Action){
 		name = "worktree", decode_action = decode_action, decode_expected = decode_expected,
 		apply_init = apply_init, apply_step = apply_step, compare = compare,
 		action_name = action_name, cleanup = cleanup,
 	}
 	if code := q.run_cli(driver); code != 0 {os.exit(code)}
-	if runs == 0 || steps == 0 {os.exit(1)}
+	if runs == 0 {os.exit(1)}
+	if steps == 0 {
+		prefix := os.get_env("NOKO_TEST_REPLAY_PREFIX", context.temp_allocator) == "1"
+		if !prefix || len(os.args) != 2 || runs != 1 {os.exit(1)}
+	}
 }

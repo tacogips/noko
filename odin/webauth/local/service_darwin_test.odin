@@ -8,6 +8,7 @@ import wa ".."
 import au "../../authusers"
 import authlocal "../../authusers/local"
 import auth "../../../tests/web_auth_accounts/authenticator"
+import "core:os"
 import "core:strings"
 import "core:testing"
 
@@ -117,6 +118,28 @@ lifecycle_persists_expires_and_honors_revocation :: proc(t: ^testing.T) {
 	testing.expect_value(t, authlocal.revoke_key(&users, credential), authlocal.Error.None)
 	revoked, _ := status(service, string(held[:]), NOW + 9, context.temp_allocator)
 	testing.expect_value(t, revoked, "")
-	_, denied := sign_in(service, key, user, 4, NOW + 10)
-	testing.expect_value(t, denied, wa.Error.Unauthorized)
+	credentials := strings.concatenate({root, "/credentials.json"}, context.temp_allocator)
+	before, read_err := os.read_entire_file(credentials, context.temp_allocator)
+	if read_err != nil {testing.fail(t); return}
+	tally, counted := sql_count(service.db, "SELECT count(*) FROM web_auth_sessions")
+	testing.expect(t, counted)
+	reopened, reopened_err := open(root, ORIGIN)
+	testing.expect_value(t, reopened_err, wa.Error.None)
+	if reopened_err != .None {return}
+	defer close(reopened)
+	readers := [?]^Service{service, reopened}
+	rejected_keys := [?]auth.Key{{.Es256, 4}, key}
+	for reader in readers {
+		for rejected_key in rejected_keys {
+			refused, denied := sign_in(reader, rejected_key, user, 4, NOW + 10)
+			empty: Session_Issue
+			// Do not print tokens even if the assertion fails.
+			testing.expect(t, denied == .Unauthorized && refused == empty)
+			after_count, count_ok := sql_count(reader.db, "SELECT count(*) FROM web_auth_sessions")
+			testing.expect(t, count_ok && after_count == tally)
+			after, after_err := os.read_entire_file(credentials, context.temp_allocator)
+			// The unchanged record includes the persisted signature counter.
+			testing.expect(t, after_err == nil && string(after) == string(before))
+		}
+	}
 }

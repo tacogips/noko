@@ -190,7 +190,16 @@ open_conn :: proc(root_fd: i32, id: Binding_Id, mode: Mode) -> (c: Conn, found: 
 	begin: cstring = mode == .Read ? "BEGIN" : "BEGIN IMMEDIATE"
 	if e := exec(c.db, begin); e != .None {return c, false, e}
 	c.in_txn = true
-	if why = validate(&c, id, mode == .Write); why != .None {return c, false, why}
+	initialized := false
+	if why = validate(&c, id, mode == .Write, &initialized); why != .None {return c, false, why}
+	if initialized {
+		// Bind a valid empty store before the first row transaction. A first
+		// write that rolls back must leave an empty store readable on reopen.
+		if e := exec(c.db, "COMMIT"); e != .None {return c, false, .Indeterminate}
+		c.in_txn = false
+		if e := exec(c.db, begin); e != .None {return c, false, e}
+		c.in_txn = true
+	}
 	return c, true, .None
 }
 
@@ -214,7 +223,7 @@ count_table :: proc(db: rawptr, name: string, sql: string) -> (i64, wd.Reason) {
 // Inside the open transaction, check or create the format and the binding to
 // the board identity. Nothing is ever reset.
 @(private)
-validate :: proc(c: ^Conn, id: Binding_Id, may_init: bool) -> wd.Reason {
+validate :: proc(c: ^Conn, id: Binding_Id, may_init: bool, initialized: ^bool) -> wd.Reason {
 	app, e1 := scalar(c.db, "PRAGMA application_id")
 	if e1 != .None {return e1}
 	ver, e2 := scalar(c.db, "PRAGMA user_version")
@@ -239,6 +248,7 @@ validate :: proc(c: ^Conn, id: Binding_Id, may_init: bool) -> wd.Reason {
 		if e := exec(c.db, "PRAGMA user_version=1"); e != .None {return e}
 		if e := exec(c.db, "PRAGMA application_id=1313560388"); e != .None {return e}
 		app, ver = APP_ID, SCHEMA_VERSION
+		initialized^ = true
 	}
 	if app != APP_ID || ver != SCHEMA_VERSION {return .Corrupt}
 	n1, e4 := count_table(c.db, "binding", SCHEMA_BINDING)
