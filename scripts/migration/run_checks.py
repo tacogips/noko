@@ -76,19 +76,38 @@ def slot_directory():
     return path
 
 
+def earlier_waiter(folder, ticket):
+    """A killed waiter loses its lock even when its ticket is left behind."""
+    for path in folder.glob("waiting-*"):
+        if path.name >= ticket.name:
+            continue
+        try:
+            with path.open("r+") as other:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except FileNotFoundError:
+            continue
+        except BlockingIOError:
+            return True
+    return False
+
+
 def take_slot(control):
-    """Wait for one of the machine's slots. The kernel releases it if this process dies."""
+    """Order waiting checks by arrival, retaining the four machine-wide locks."""
     folder = slot_directory()
-    while True:
-        for number in range(SLOTS):
-            handle = open(folder / f"{number}.lock", "a")
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return handle
-            except OSError:
-                handle.close()
-        if control.stopping.wait(2):
-            raise pool.Stopped()
+    prefix = f"waiting-{time.monotonic_ns():020d}-"
+    with tempfile.NamedTemporaryFile(dir=folder, prefix=prefix) as ticket:
+        fcntl.flock(ticket, fcntl.LOCK_EX)
+        while not control.stopping.is_set():
+            if not earlier_waiter(folder, Path(ticket.name)):
+                for number in range(SLOTS):
+                    handle = open(folder / f"{number}.lock", "a")
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        return handle
+                    except BlockingIOError:
+                        handle.close()
+            control.stopping.wait(0.2)
+    raise pool.Stopped()
 
 
 def main():
