@@ -2,6 +2,7 @@
 // Installed evidence: lock selection, admission receipts and the tree join.
 package pkgcli
 
+import "base:runtime"
 import "core:fmt"
 import "core:slice"
 import "core:strings"
@@ -28,7 +29,8 @@ Locked :: struct {
 	dependencies: []string,
 }
 
-// Keep known keys only. A null optional member counts as absent.
+// Keep known keys only. A null optional member counts as absent. A refused
+// append refuses the object: get indexes items by the position of a key.
 @(private)
 pick :: proc(v: Value, fields: []string) -> (Value, bool) {
 	if v.kind != .Object {return {}, false}
@@ -37,8 +39,8 @@ pick :: proc(v: Value, fields: []string) -> (Value, bool) {
 	for k, i in v.keys {
 		if !slice.contains(fields, k) {return {}, false}
 		if v.items[i].kind == .Null {continue}
-		append(&keys, k)
-		append(&items, v.items[i])
+		if _, failed := append(&keys, k); failed != nil {return {}, false}
+		if _, failed := append(&items, v.items[i]); failed != nil {return {}, false}
 	}
 	return Value{kind = .Object, keys = keys[:], items = items[:]}, true
 }
@@ -51,18 +53,34 @@ strings_only :: proc(v: Value, except: []string) -> bool {
 	return true
 }
 
+// v with key set to value, moved to the end.
 @(private)
-replace :: proc(v: Value, key: string, value: Value) -> Value {
-	keys := make([dynamic]string)
-	items := make([dynamic]Value)
+replace :: proc(v: Value, key: string, value: Value) -> (Value, bool) {
+	keys, keys_failed := make([]string, len(v.keys) + 1)
+	items, items_failed := make([]Value, len(v.keys) + 1)
+	if keys_failed != nil || items_failed != nil {return {}, false}
+	count := 0
 	for k, i in v.keys {
 		if k == key {continue}
-		append(&keys, k)
-		append(&items, v.items[i])
+		keys[count], items[count] = k, v.items[i]
+		count += 1
 	}
-	append(&keys, key)
-	append(&items, value)
-	return Value{kind = .Object, keys = keys[:], items = items[:]}
+	keys[count], items[count] = key, value
+	return Value{kind = .Object, keys = keys[:count + 1], items = items[:count + 1]}, true
+}
+
+@(private)
+drop_member :: proc(v: Value, key: string) -> (Value, bool) {
+	keys, keys_failed := make([]string, len(v.keys))
+	items, items_failed := make([]Value, len(v.keys))
+	if keys_failed != nil || items_failed != nil {return {}, false}
+	count := 0
+	for k, i in v.keys {
+		if k == key {continue}
+		keys[count], items[count] = k, v.items[i]
+		count += 1
+	}
+	return Value{kind = .Object, keys = keys[:count], items = items[:count]}, true
 }
 
 @(private)
@@ -82,7 +100,7 @@ lock_entry :: proc(key: string, raw: Value) -> (l: Locked, ok: bool) {
 	name := text_of(v, "name")
 	if name != key || !view.valid_package_name(name) || !strings_only(v, {"integrity", "source", "dependencies", "plugins", "addons"}) {return}
 	kind := text_of(v, "kind")
-	if kind == "node-addon" {v = replace(v, "kind", str("plugin"))} else if kind != "workflow" && kind != "plugin" {return}
+	if kind == "node-addon" {v = replace(v, "kind", str("plugin")) or_return} else if kind != "workflow" && kind != "plugin" {return}
 
 	source_raw := get(v, "source") or_return
 	source := pick(source_raw, SOURCE_FIELDS) or_return
@@ -91,13 +109,13 @@ lock_entry :: proc(key: string, raw: Value) -> (l: Locked, ok: bool) {
 	case "Source", "Archive", "Installed", "Registry", "GitHub":
 	case: return
 	}
-	v = replace(v, "source", source)
+	v = replace(v, "source", source) or_return
 
 	if integrity, has := get(v, "integrity"); has {
 		n := normalize(integrity, .Integrity) or_return
 		_ = get(n, "digest") or_return
 		defaulted := with_default(n, "algorithm", str("sha256")) or_return
-		v = replace(v, "integrity", defaulted)
+		v = replace(v, "integrity", defaulted) or_return
 	}
 
 	dependencies, has_dependencies := get(v, "dependencies")
@@ -106,10 +124,10 @@ lock_entry :: proc(key: string, raw: Value) -> (l: Locked, ok: bool) {
 	names := make([dynamic]string)
 	for d in dependencies.items {
 		if d.kind != .String {return}
-		append(&names, d.s)
+		if _, failed := append(&names, d.s); failed != nil {return}
 	}
 	slice.sort(names[:])
-	v = replace(v, "dependencies", dependencies)
+	v = replace(v, "dependencies", dependencies) or_return
 
 	plugins, has_plugins := get(v, "plugins")
 	legacy, has_legacy := get(v, "addons")
@@ -124,25 +142,18 @@ lock_entry :: proc(key: string, raw: Value) -> (l: Locked, ok: bool) {
 		if !strings_only(n, {}) || text_of(n, "name") == "" || text_of(n, "version") == "" {return}
 		items[i] = n
 	}
-	if has_legacy {
-		keys := make([dynamic]string)
-		values := make([dynamic]Value)
-		for k, i in v.keys {
-			if k == "addons" {continue}
-			append(&keys, k)
-			append(&values, v.items[i])
-		}
-		v = Value{kind = .Object, keys = keys[:], items = values[:]}
-	}
-	v = replace(v, "plugins", Value{kind = .Array, items = items})
+	if has_legacy {v = drop_member(v, "addons") or_return}
+	v = replace(v, "plugins", Value{kind = .Array, items = items}) or_return
 
 	// The fingerprint covers the typed entry with sorted dependencies and plugins.
 	sorted_names, sorted_failed := make([]Value, len(names))
 	if sorted_failed != nil {return}
 	for n, i in names {sorted_names[i] = str(n)}
-	sorted_plugins := slice.clone(items)
+	sorted_plugins, clone_failed := slice.clone(items)
+	if clone_failed != nil {return}
 	slice.sort_by(sorted_plugins, compare_values)
-	canonical := replace(replace(v, "dependencies", Value{kind = .Array, items = sorted_names}), "plugins", Value{kind = .Array, items = sorted_plugins})
+	canonical := replace(v, "dependencies", Value{kind = .Array, items = sorted_names}) or_return
+	canonical = replace(canonical, "plugins", Value{kind = .Array, items = sorted_plugins}) or_return
 	text := encode_json(canonical)
 	return Locked{name, v, view.sha256_raw(transmute([]u8)text), names[:]}, true
 }
@@ -173,7 +184,7 @@ read_lock :: proc(root: i32) -> (l: Lock, err: string) {
 		for key, i in packages.keys {
 			entry, good := lock_entry(key, packages.items[i])
 			if !good {return l, "unsupported lockfile entry"}
-			append(&entries, entry)
+			if _, failed := append(&entries, entry); failed != nil {return l, "out of memory"}
 		}
 		slice.sort_by(entries[:], proc(a, b: Locked) -> bool {return a.name < b.name})
 		return Lock{name, data, entries[:]}, ""
@@ -255,6 +266,17 @@ Scope_Capture :: struct {
 @(private)
 ref_less :: proc(a, b: view.Workflow_Ref) -> bool {return a.id < b.id}
 
+// One slot per lock entry in each array, so that none can be shorter than
+// another when it is indexed.
+@(private = "file")
+scope_arrays :: proc(count: int) -> (rows: []view.Row, installed: []view.Installed_Row, shapes: [][2]int, ok: bool) {
+	rows_failed, installed_failed, shapes_failed: runtime.Allocator_Error
+	rows, rows_failed = make([]view.Row, count)
+	installed, installed_failed = make([]view.Installed_Row, count)
+	shapes, shapes_failed = make([][2]int, count) // definitions and required loop issues
+	return rows, installed, shapes, rows_failed == nil && installed_failed == nil && shapes_failed == nil
+}
+
 // Capture and admit every installed row of one scope.
 @(private)
 capture_scope :: proc(lock_root, store_root: string) -> (s: Scope_Capture, err: string) {
@@ -289,11 +311,9 @@ capture_scope :: proc(lock_root, store_root: string) -> (s: Scope_Capture, err: 
 	store_identity, _ := fd_meta(store)
 	fmt.sbprintf(&stamp, "%d %d %s %s %q\n", lock_identity.ino, store_identity.ino, lock.file, string(lock.bytes), store_root)
 
-	rows := make([dynamic]view.Row)
+	rows, installed, shapes, held := scope_arrays(len(lock.entries))
 	captured, captured_failed := make([]Captured_Package, len(lock.entries))
-	if captured_failed != nil {return s, "out of memory"}
-	installed := make([dynamic]view.Installed_Row)
-	shapes := make([dynamic][2]int) // definitions and required loop issues
+	if !held || captured_failed != nil {return s, "out of memory"}
 	for entry, at in lock.entries {
 		key := view.installed_key(entry.name)
 		installation := join(store_root, key)
@@ -324,7 +344,9 @@ capture_scope :: proc(lock_root, store_root: string) -> (s: Scope_Capture, err: 
 		if !has_refs || listed_refs.kind != .Array {return s, "malformed admission receipt"}
 		for x in listed_refs.items {
 			if x.kind != .Object || len(x.keys) != 2 {return s, "malformed admission receipt"}
-			append(&claimed_refs, view.Workflow_Ref{text_of(x, "id"), text_of(x, "relativePath")})
+			if _, failed := append(&claimed_refs, view.Workflow_Ref{text_of(x, "id"), text_of(x, "relativePath")}); failed != nil {
+				return s, "out of memory"
+			}
 		}
 		slice.sort_by(claimed_refs[:], ref_less)
 		observed_refs, refs_failed := make([]view.Workflow_Ref, len(p.definitions))
@@ -365,27 +387,29 @@ capture_scope :: proc(lock_root, store_root: string) -> (s: Scope_Capture, err: 
 		}
 
 		declared := make([dynamic]string)
-		for d in p.manifest.dependencies {append(&declared, d.name)}
+		for d in p.manifest.dependencies {
+			if _, failed := append(&declared, d.name); failed != nil {return s, "out of memory"}
+		}
 		slice.sort(declared[:])
 		if !slice.equal(declared[:], entry.dependencies) {return s, "stale installation evidence: dependencies"}
-		append(&installed, view.Installed_Row{entry.name, kind, text_of(entry.entry, "registry"), text_of(entry.entry, "branch"), true, p.manifest.dependencies})
+		installed[at] = {entry.name, kind, text_of(entry.entry, "registry"), text_of(entry.entry, "branch"), true, p.manifest.dependencies}
 		issues := 0
 		for d in p.definitions {
 			required, _ := loop_issues(d.value)
 			issues += len(required)
 		}
-		append(&shapes, [2]int{len(p.definitions), issues})
-		append(&rows, view.Row{entry.name, text_of(entry.entry, "version"), encode_json(entry.entry)})
+		shapes[at] = {len(p.definitions), issues}
+		rows[at] = {entry.name, text_of(entry.entry, "version"), encode_json(entry.entry)}
 		captured[at] = {entry.name, text_of(entry.entry, "version"), p.definitions}
 		fmt.sbprintf(&stamp, "%q %d %s %s\n%s", entry.name, p.identity.ino, p.digest, string(receipt.bytes), p.inventory)
 	}
 	states, states_failed := make([]view.State, len(installed))
 	if states_failed != nil {return s, "out of memory"}
 	for row, i in installed {
-		closure := view.dependency_closure(installed[:], row.name)
+		closure := view.dependency_closure(installed, row.name)
 		if !closure {return s, fmt.aprintf("unresolved package dependencies: %s", row.name)}
 		states[i], _ = view.classify(true, .None, shapes[i][0], closure, shapes[i][1])
 	}
-	view.sort_rows(rows[:])
-	return Scope_Capture{rows = rows[:], lock = lock, packages = captured, states = states, present = true, evidence = strings.to_string(stamp)}, ""
+	view.sort_rows(rows)
+	return Scope_Capture{rows = rows, lock = lock, packages = captured, states = states, present = true, evidence = strings.to_string(stamp)}, ""
 }

@@ -184,7 +184,7 @@ publish_reported :: proc(dir, name: string, data: []u8, replace: bool, allocator
 }
 
 @(private)
-run_archive :: proc(args: Args, allocator: mem.Allocator, captured := Capture_Hook{}) -> int {
+run_archive :: proc(args: Args, allocator: mem.Allocator, captured := Capture_Hook{}, budget := packaging.MAX_ARCHIVE_BYTES) -> int {
 	c, code := load_catalog(args.values[.Catalog], allocator)
 	if code != EXIT_OK {
 		return code
@@ -208,19 +208,23 @@ run_archive :: proc(args: Args, allocator: mem.Allocator, captured := Capture_Ho
 	}
 
 	members := make([dynamic]packaging.Member, allocator)
+	// What the programs still to be read may hold together. A program over it is
+	// refused before it is allocated.
+	remaining := budget
 	for list in ([2][]string{u.binaries, u.companions}) {
 		for program in list {
 			path, path_err := join_path({args.values[.Bin_Dir], "/", program}, allocator)
 			if path_err != .None {
 				return fail(fault_name(path_err), program)
 			}
-			data, fault := read_bounded(path, packaging.MAX_IMAGE_BYTES, true, allocator)
+			data, fault := read_bounded(path, min(remaining, packaging.MAX_IMAGE_BYTES), true, allocator)
 			if fault != .None {
 				return fail(fault_name(fault), program)
 			}
 			if _, image_err := packaging.inspect_image(data, target); image_err != .None {
 				return refuse(image_err, program)
 			}
+			remaining -= len(data)
 			if _, append_err := append(&members, packaging.Member{name = program, data = data}); append_err != nil {
 				return refuse(.Out_Of_Memory, program)
 			}

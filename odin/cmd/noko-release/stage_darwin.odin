@@ -68,7 +68,7 @@ close_once :: proc(fd: posix.FD, site: Close_Site, hooks: Capture_Hook) -> bool 
 	return closed
 }
 
-@(private = "file")
+@(private)
 Identity :: struct {
 	device, inode: u64,
 }
@@ -90,13 +90,13 @@ Stage :: struct {
 	entries:    [dynamic]Staged,
 }
 
-@(private = "file")
+@(private)
 identity_of :: proc(s: posix.stat_t) -> Identity {
 	return {u64(u32(s.st_dev)), u64(s.st_ino)}
 }
 
 // Whether name below dir, not following a link, is the object id.
-@(private = "file")
+@(private)
 is_at :: proc(dir: posix.FD, name: cstring, id: Identity) -> bool {
 	s: posix.stat_t
 	return posix.fstatat(dir, name, &s, {.SYMLINK_NOFOLLOW}) == .OK && identity_of(s) == id
@@ -166,13 +166,14 @@ open_workspace :: proc(path: string, guarded: []string, allocator: mem.Allocator
 	return fd, .None
 }
 
-// Says where a stage that could not be removed or held is, as far as is known.
-@(private = "file")
-report_left :: proc(parent: posix.FD, leaf: cstring, id: Identity, path: string) {
+// Says where a stage or staging directory that could not be removed or held is,
+// as far as is known.
+@(private)
+report_left :: proc(what: string, parent: posix.FD, leaf: cstring, id: Identity, path: string) {
 	if is_at(parent, leaf, id) {
-		fmt.eprintf("noko-release: warning: stage retained: %s\n", path)
+		fmt.eprintf("noko-release: warning: %s retained: %s\n", what, path)
 	} else {
-		fmt.eprintf("noko-release: warning: stage moved or changed, location unknown: %s\n", path)
+		fmt.eprintf("noko-release: warning: %s moved or changed, location unknown: %s\n", what, path)
 	}
 }
 
@@ -210,7 +211,7 @@ stage_open :: proc(workspace: string, guarded: []string, members: []packaging.Me
 	held := posix.openat(parent, cleaf, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	info: posix.stat_t
 	if held < 0 || posix.fstat(held, &info) != .OK || identity_of(info) != id || !is_at(parent, cleaf, id) {
-		report_left(parent, cleaf, id, path)
+		report_left("stage", parent, cleaf, id, path)
 		if held >= 0 {posix.close(held)}
 		posix.close(parent)
 		return {}, .Changed
@@ -241,22 +242,13 @@ stage_open :: proc(workspace: string, guarded: []string, members: []packaging.Me
 // and .Close when only closing a member failed.
 stage_intact :: proc(s: ^Stage, hooks := Capture_Hook{}) -> Fault {
 	if !is_at(s.parent, s.leaf, s.id) {return .Changed}
-	chunk: [32 * 1024]u8
 	for entry in s.entries {
 		if entry.data == nil {continue}
 		fd := posix.openat(s.fd, entry.name, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
 		if fd < 0 {return .Changed}
 		info: posix.stat_t
-		same := posix.fstat(fd, &info) == .OK && identity_of(info) == entry.id && int(info.st_size) == len(entry.data)
-		for at := 0; same && at < len(entry.data); {
-			n := posix.read(fd, raw_data(chunk[:]), len(chunk))
-			if n < 0 && posix.errno() == .EINTR {continue}
-			if n <= 0 || int(n) > len(entry.data) - at || mem.compare(chunk[:n], entry.data[at:at + int(n)]) != 0 {
-				same = false
-				break
-			}
-			at += int(n)
-		}
+		same := posix.fstat(fd, &info) == .OK && identity_of(info) == entry.id && int(info.st_size) == len(entry.data) &&
+			same_content(fd, entry.data)
 		closed := close_once(fd, .Compare, hooks)
 		if !same {return .Changed}
 		if !closed {return .Close}
@@ -264,12 +256,25 @@ stage_intact :: proc(s: ^Stage, hooks := Capture_Hook{}) -> Fault {
 	return .None
 }
 
+// What a test does while one owned name is removed. Both are optional.
+Remove_Hook :: struct {
+	data:    rawptr,
+	// Between the look at the name and its capture.
+	before:  proc(data: rawptr, dir: posix.FD, name: cstring),
+	// Before a captured object that is not ours goes back to its name.
+	restore: proc(data: rawptr, dir: posix.FD, name: cstring),
+}
+
 // Moves name to the unused aside name, checks that the captured object is id and
-// removes it. Another object goes back to its name, or stays aside.
-@(private = "file")
-remove_owned :: proc(dir: posix.FD, name, aside: cstring, id: Identity, flags: posix.AT_Flags) -> bool {
-	if !is_at(dir, name, id) || c_renameatx(i32(dir), name, i32(dir), aside, RENAME_EXCL) != 0 {return false}
+// removes it. Another object goes back to its name, or stays aside: the rename
+// back is exclusive, so a new occupant is never replaced.
+@(private)
+remove_owned :: proc(dir: posix.FD, name, aside: cstring, id: Identity, flags: posix.AT_Flags, hook := Remove_Hook{}) -> bool {
+	if !is_at(dir, name, id) {return false}
+	if hook.before != nil {hook.before(hook.data, dir, name)}
+	if c_renameatx(i32(dir), name, i32(dir), aside, RENAME_EXCL) != 0 {return false}
 	if is_at(dir, aside, id) && posix.unlinkat(dir, aside, flags) == .OK {return true}
+	if hook.restore != nil {hook.restore(hook.data, dir, name)}
 	_ = c_renameatx(i32(dir), aside, i32(dir), name, RENAME_EXCL)
 	return false
 }
@@ -292,7 +297,7 @@ stage_close :: proc(s: ^Stage) -> (clean: bool) {
 	aside[len(name)] = 0
 	// Removing a directory fails while it holds anything.
 	whole = remove_owned(s.parent, s.leaf, cstring(raw_data(aside[:])), s.id, {.REMOVEDIR}) && whole
-	if !whole {report_left(s.parent, s.leaf, s.id, s.path)}
+	if !whole {report_left("stage", s.parent, s.leaf, s.id, s.path)}
 	if posix.close(s.fd) != .OK {whole = false}
 	if posix.close(s.parent) != .OK {whole = false}
 	s^ = {}

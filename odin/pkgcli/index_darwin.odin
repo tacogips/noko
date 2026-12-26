@@ -270,7 +270,7 @@ Indexing :: struct {
 // Any refused allocation of the walk or the encoding refuses the whole index:
 // a shortened row or list would otherwise be written as the registry's index.
 @(private)
-generate_index :: proc(x: ^Indexing) -> (content, evidence, err: string) {
+generate_index :: proc(x: ^Indexing, limit: u64 = MANIFEST_LIMIT) -> (content, evidence, err: string) {
 	// lifetime: latch is this frame; every container using it dies with the call.
 	latch := Latch{backing = context.allocator}
 	context.allocator = latch_allocator(&latch)
@@ -288,10 +288,18 @@ generate_index :: proc(x: ^Indexing) -> (content, evidence, err: string) {
 	field(&top, "packages", array(rows))
 	// The default file sorts every key. An explicit file keeps typed order.
 	content = strings.concatenate({encode_json(ordered(top), true, x.explicit), "\n"})
-	evidence = strings.concatenate({strings.to_string(stamp), content})
+	// A shortened content must not pass the limit, and an oversized one is not
+	// copied into the evidence.
 	if latch.failed {return "", "", SNAPSHOT_MEMORY}
-	if u64(len(content)) > MANIFEST_LIMIT {return "", "", "registry index exceeds its output limit"}
+	if u64(len(content)) > limit {return "", "", "registry index exceeds its output limit"}
+	evidence = index_evidence(strings.to_string(stamp), content)
+	if latch.failed {return "", "", SNAPSHOT_MEMORY}
 	return
+}
+
+@(private = "file")
+index_evidence :: proc(stamp, content: string) -> string {
+	return strings.concatenate({stamp, content})
 }
 
 @(private)

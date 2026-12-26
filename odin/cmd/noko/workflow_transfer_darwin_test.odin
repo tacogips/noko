@@ -45,6 +45,38 @@ PRETTY :: `{
   }
 }`
 
+// Whether base can hold fixture paths: absolute, below the root, no trailing
+// slash.
+@(private)
+private_base :: proc(base: string) -> bool {
+	return len(base) > 1 && base[0] == '/' && base[len(base) - 1] != '/' && strings.index_byte(base, 0) < 0
+}
+
+// base/name, exactly. A refused or cut short join, a base that is not private and
+// a name that is not one plain component give nothing.
+@(private)
+child_of :: proc(base, name: string, a: mem.Allocator) -> (string, bool) {
+	if !private_base(base) || name == "" || name == "." || name == ".." ||
+	   strings.index_byte(name, '/') >= 0 || strings.index_byte(name, 0) >= 0 {
+		return "", false
+	}
+	out, err := strings.concatenate({base, "/", name}, a)
+	if err != nil || len(out) != len(base) + 1 + len(name) || out[:len(base)] != base ||
+	   out[len(base)] != '/' || out[len(base) + 1:] != name {
+		return "", false
+	}
+	return out, true
+}
+
+@(private)
+c_of :: proc(text: string, a: mem.Allocator) -> (cstring, bool) {
+	out, err := strings.clone_to_cstring(text, a)
+	if err != nil || out == nil || text == "" || string(out) != text {
+		return nil, false
+	}
+	return out, true
+}
+
 // Each allocation of one export fails in turn. A refusal prints nothing, leaves
 // no stage and keeps the old destination. The clean run has the exact bytes.
 @(private = "file")
@@ -95,10 +127,14 @@ workflow_export_refuses_before_placement :: proc(t: ^testing.T) {
 	}
 	defer os.remove_all(made)
 	resolved: [1024]u8 // PATH_MAX on Darwin
-	if !testing.expect(t, posix.realpath(strings.clone_to_cstring(made, context.temp_allocator), raw_data(resolved[:])) != nil) {
+	given, copied := c_of(made, context.temp_allocator)
+	if !testing.expect(t, copied && posix.realpath(given, raw_data(resolved[:])) != nil) {
 		return
 	}
 	directory := string(cstring(raw_data(resolved[:])))
+	if !testing.expect(t, private_base(directory)) {
+		return
+	}
 
 	file := workflowcli.Request{id = "demo", file = "out.json", has_file = true, output = .Json}
 	reply := strings.concatenate({`{"file":"`, directory, `/out.json","id":"demo"}`, "\n"}, context.temp_allocator)
@@ -118,18 +154,183 @@ workflow_export_refuses_before_placement :: proc(t: ^testing.T) {
 	testing.expect_value(t, diagnostic, "")
 	testing.expect_value(t, output, PRETTY + "\n")
 
+	export_write_faults(t, directory)
 	captured_child_owns_every_handle(t)
-	refused_import_arrays_change_nothing(t, directory)
+	refused_imports_change_nothing(t, directory)
+}
+
+// What the write steps of one export do, and what another writer puts inside the
+// private staging directory while the export runs.
+@(private = "file")
+Export_Fault :: struct {
+	rival:                                  bool, // takes the stage name before the open
+	unidentified:                           bool, // takes it after the open, and the look fails
+	swap:                                   bool, // takes it between the look and the capture
+	compete:                                bool, // and again before the capture is restored
+	changed:                                bool, // takes it just before publication
+	short_write, failed_sync, failed_close: bool,
+	writes:                                 int,
+	holder:                                 [64]u8, // the staging directory, NUL padded
+	opened:                                 posix.FD,
+	opened_inode:                           u64,
+	inode, competitor:                      u64, // the files the other writer put
+}
+
+// A file of another writer at name, which is free. 0 when it was not placed.
+@(private = "file")
+place_rival :: proc(dir: i32, name: cstring, text: string) -> u64 {
+	fd := posix.openat(posix.FD(dir), name, {.CREAT, .EXCL, .WRONLY, .CLOEXEC}, {.IRUSR, .IWUSR})
+	if fd < 0 {return 0}
+	defer _ = posix.close(fd)
+	st: posix.stat_t
+	if posix.write(fd, raw_data(text), uint(len(text))) != len(text) || posix.fstat(fd, &st) != .OK {return 0}
+	return u64(st.st_ino)
+}
+
+// Another writer takes name from its owner.
+@(private = "file")
+take_name :: proc(dir: i32, name: cstring, text: string) -> u64 {
+	if posix.unlinkat(posix.FD(dir), name, {}) != .OK {return 0}
+	return place_rival(dir, name, text)
 }
 
 @(private = "file")
+export_write_host :: proc(f: ^Export_Fault) -> File_Write {
+	return {
+		data = f,
+		staged = proc(data: rawptr, parent: i32, holder: cstring) {
+			f := (^Export_Fault)(data)
+			copy(f.holder[:len(f.holder) - 1], string(holder))
+		},
+		open = proc(data: rawptr, dir: i32, name: cstring) {
+			f := (^Export_Fault)(data)
+			if f.rival {f.inode = place_rival(dir, name, "rival")}
+		},
+		identify = proc(data: rawptr, dir: i32, name: cstring, fd: posix.FD, st: ^posix.stat_t) -> bool {
+			f := (^Export_Fault)(data)
+			looked := posix.fstat(fd, st) == .OK
+			if !f.unidentified {return looked}
+			f.opened, f.opened_inode = fd, u64(st.st_ino)
+			f.inode = take_name(dir, name, "rival")
+			return false
+		},
+		write = proc(data: rawptr, fd: posix.FD, bytes: []u8) -> int {
+			f := (^Export_Fault)(data)
+			f.writes += 1
+			if f.short_write && f.writes > 1 {return 0}
+			return int(posix.write(fd, raw_data(bytes), 1 if f.short_write else uint(len(bytes))))
+		},
+		sync = proc(data: rawptr, fd: posix.FD) -> bool {
+			return posix.fsync(fd) == .OK && !(^Export_Fault)(data).failed_sync
+		},
+		close = proc(data: rawptr, fd: posix.FD) -> bool {
+			return posix.close(fd) == .OK && !(^Export_Fault)(data).failed_close
+		},
+		publish = proc(data: rawptr, dir: i32, name: cstring) {
+			f := (^Export_Fault)(data)
+			if f.changed {f.inode = take_name(dir, name, "rival")}
+		},
+		remove = proc(data: rawptr, dir: i32, name: cstring) {
+			f := (^Export_Fault)(data)
+			if f.swap {f.inode = take_name(dir, name, "rival")}
+		},
+		restore = proc(data: rawptr, dir: i32, name: cstring) {
+			f := (^Export_Fault)(data)
+			if f.compete {f.competitor = place_rival(dir, name, "competitor")}
+		},
+	}
+}
+
+// The file still is the one placed, with its bytes.
+@(private = "file")
+survives :: proc(path: string, inode: u64, text: string) -> bool {
+	info, stat_error := os.lstat(path, context.temp_allocator)
+	content, content_error := os.read_entire_file(path, context.temp_allocator)
+	return inode != 0 && stat_error == nil && u64(info.inode) == inode && content_error == nil && string(content) == text
+}
+
+// A failed write removes the stage it made and keeps the old destination. A file
+// another writer put in the staging directory is neither published, written nor
+// removed, whenever it arrives. The healthy rows replace the old file and create
+// a new one.
+@(private = "file")
+export_write_faults :: proc(t: ^testing.T, directory: string) {
+	private, private_made := child_of(directory, "faults", context.temp_allocator)
+	target, target_made := child_of(private, "out.json", context.temp_allocator)
+	if !testing.expect(t, private_made && target_made) {
+		return
+	}
+	if !testing.expect(t, os.make_directory(private, {.Read_User, .Write_User, .Execute_User}) == nil && os.write_entire_file(target, "old") == nil) {
+		return
+	}
+	request := workflowcli.Request{id = "demo", file = "out.json", has_file = true, output = .Json}
+	for row, index in ([]Export_Fault{
+		{short_write = true},
+		{failed_sync = true},
+		{failed_close = true},
+		{rival = true},
+		{unidentified = true},
+		{failed_sync = true, swap = true},
+		{failed_sync = true, swap = true, compete = true},
+		{changed = true},
+	}) {
+		fault := row
+		output, diagnostic := workflow_export_reply({}, private, SOURCE, request, context.temp_allocator, export_write_host(&fault))
+		testing.expectf(t, output == "" && diagnostic == "export publication failed", "row %d: %q %q", index, output, diagnostic)
+		held, read_error := os.read_entire_file(target, context.temp_allocator)
+		testing.expectf(t, read_error == nil && string(held) == "old", "row %d: the destination changed", index)
+		entries, list_error := os.read_all_directory_by_path(private, context.temp_allocator)
+		if !testing.expect(t, list_error == nil) {return}
+		if !row.rival && !row.unidentified && !row.swap && !row.changed {
+			testing.expectf(t, len(entries) == 1, "row %d: the stage was left", index)
+			continue
+		}
+		holder := string(cstring(raw_data(fault.holder[:])))
+		if !testing.expectf(t, holder != "" && len(entries) == 2, "row %d: %d entries", index, len(entries)) {return}
+		staging, staging_made := child_of(private, holder, context.temp_allocator)
+		stage, stage_made := child_of(staging, PRIVATE_STAGE, context.temp_allocator)
+		if !testing.expect(t, staging_made && stage_made) {return}
+		if row.compete {
+			// Neither is replaced: the captured file stays aside.
+			aside, aside_made := child_of(staging, ASIDE_NAME, context.temp_allocator)
+			if !testing.expect(t, aside_made) {return}
+			testing.expectf(t, survives(aside, fault.inode, "rival"), "row %d: the captured rival changed", index)
+			testing.expectf(t, survives(stage, fault.competitor, "competitor"), "row %d: the competitor changed", index)
+		} else {
+			testing.expectf(t, survives(stage, fault.inode, "rival"), "row %d: the rival was replaced or removed", index)
+		}
+		if row.unidentified {
+			now: posix.stat_t
+			testing.expectf(t, fault.opened_inode != 0 && (posix.fstat(fault.opened, &now) != .OK || u64(now.st_ino) != fault.opened_inode), "row %d: the descriptor was left open", index)
+		}
+		if !testing.expect(t, os.remove_all(staging) == nil) {return}
+	}
+
+	for file in ([]string{"out.json", "new.json"}) {
+		healthy: Export_Fault
+		ask := request
+		ask.file = file
+		_, diagnostic := workflow_export_reply({}, private, SOURCE, ask, context.temp_allocator, export_write_host(&healthy))
+		testing.expect_value(t, diagnostic, "")
+		placed, placed_made := child_of(private, file, context.temp_allocator)
+		if !testing.expect(t, placed_made) {return}
+		held, read_error := os.read_entire_file(placed, context.temp_allocator)
+		testing.expectf(t, read_error == nil && string(held) == PRETTY, "%s: %q", file, string(held))
+	}
+	entries, list_error := os.read_all_directory_by_path(private, context.temp_allocator)
+	testing.expect(t, list_error == nil && len(entries) == 2)
+}
+
+@(private = "file")
+IMPORT_SECOND :: `{"format":"noko-local-v1","id":"demo2","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"one"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+@(private = "file")
 IMPORT_SOURCE :: `{"format":"noko-local-v1","id":"demo","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"one"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
 
-// Refuses the make at `refuse` among those of workflow_import_run: the entries,
-// then the records.
+// Counts the allocations one procedure makes and refuses the one at `refuse`.
 @(private = "file")
 Array_Fail :: struct {
 	backing:      mem.Allocator,
+	procedure:    string,
 	seen, refuse: int,
 }
 
@@ -143,7 +344,7 @@ array_fail_proc :: proc(
 	loc := #caller_location,
 ) -> ([]byte, mem.Allocator_Error) {
 	self := (^Array_Fail)(data)
-	if mode == .Alloc && loc.procedure == "workflow_import_run" {
+	if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && loc.procedure == self.procedure {
 		self.seen += 1
 		if self.seen - 1 == self.refuse {return nil, .Out_Of_Memory}
 	}
@@ -386,70 +587,268 @@ captured_child_owns_every_handle :: proc(t: ^testing.T) {
 	}
 }
 
+// A private catalog of one case, opened as the command opens its own.
 @(private = "file")
-Import_Child :: struct {
-	home:   cstring,
-	source: string,
-	refuse: int,
+Import_Root :: struct {
+	config, store: cstring,
+	acquired:      int,
 }
 
 @(private = "file")
-import_in_child :: proc(data: rawptr) {
-	child := (^Import_Child)(data)
-	if posix.setenv("HOME", child.home, true) != .OK {posix._exit(126)}
-	for name in ([?]cstring{
-		"NOKO_CATALOG_CONFIG", "NOKO_CATALOG_CONFIG_FD", "NOKO_CATALOG_STORE",
-		"NOKO_CATALOG_STORE_FD", "NOKO_CATALOG_PROJECT", "NOKO_CATALOG_PROJECT_FD",
-	}) {
-		_ = posix.unsetenv(name)
+open_import_root :: proc(root: ^Import_Root, mode: catalog.Open_Mode) -> (access: Catalog_Access, owner: catalog.Owner, ok: bool) {
+	config := i32(posix.open(root.config, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
+	if config < 0 {return}
+	store := i32(posix.open(root.store, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
+	if store < 0 {
+		_ = posix.close(posix.FD(config))
+		return
 	}
-	paths := [1]string{child.source}
-	fail := Array_Fail{backing = context.temp_allocator, refuse = child.refuse}
-	code := workflow_import_run(
-		{verb = .Import, paths = paths[:], output = .Json},
-		mem.Allocator{procedure = array_fail_proc, data = &fail},
-	)
-	posix._exit(c.int(code))
+	cs, ds: posix.stat_t
+	verified := catalog.Verified_Root{store_fd = store, config_fd = config}
+	if posix.fstat(posix.FD(config), &cs) != .OK || posix.fstat(posix.FD(store), &ds) != .OK {
+		catalog_close_root(verified)
+		return
+	}
+	verified.device, verified.inode = u64(ds.st_dev), u64(ds.st_ino)
+	verified.config_device, verified.config_inode = u64(cs.st_dev), u64(cs.st_ino)
+	err: catalog.Error
+	owner, err = catalog.open(verified, mode, context.allocator)
+	if err != .None {
+		catalog_close_root(verified)
+		return
+	}
+	return {root = verified}, owner, true
 }
 
-// The import reads HOME and writes to the process descriptors, so each case runs
-// in a child with its own HOME and private output files. A refused array leaves
-// that HOME without any catalog. The last case is the healthy control.
 @(private = "file")
-refused_import_arrays_change_nothing :: proc(t: ^testing.T, directory: string) {
-	source := strings.concatenate({directory, "/demo.json"}, context.temp_allocator)
-	if !testing.expect(t, os.write_entire_file(source, IMPORT_SOURCE) == nil) {return}
-	inside := strings.concatenate({directory, "/"}, context.temp_allocator)
-	for refuse, i in ([?]int{0, 1, -1}) {
-		home := fmt.tprintf("%s/home-%d", directory, i)
-		out_path := fmt.tprintf("%s/out-%d", directory, i)
-		err_path := fmt.tprintf("%s/err-%d", directory, i)
-		// A lost path would make the child use the caller's own HOME.
-		if !testing.expect(t, len(directory) > 1 && strings.has_prefix(home, inside) && strings.has_prefix(out_path, inside) && strings.has_prefix(err_path, inside)) {return}
-		if !testing.expect(t, os.make_directory(home) == nil) {return}
-		home_text := strings.clone_to_cstring(home, context.temp_allocator)
-		out_text := strings.clone_to_cstring(out_path, context.temp_allocator)
-		err_text := strings.clone_to_cstring(err_path, context.temp_allocator)
-		if !testing.expect(t, home_text != nil && out_text != nil && err_text != nil) {return}
+acquire_import_root :: proc(data: rawptr) -> (access: Catalog_Access, owner: catalog.Owner, code: int) {
+	root := (^Import_Root)(data)
+	root.acquired += 1
+	ok: bool
+	access, owner, ok = open_import_root(root, .Init)
+	return access, owner, 0 if ok else 1
+}
 
-		child := Import_Child{home = home_text, source = source, refuse = refuse}
-		status, reaped := captured_child({}, out_text, err_text, import_in_child, &child)
-		if !testing.expect(t, reaped, "the import child did not finish in time") {return}
-		testing.expect(t, posix.WIFEXITED(status))
+@(private = "file")
+Import_Case :: struct {
+	name, argument: string,
+	procedure:      string, // whose allocation is refused
+	refuse:         int,    // -1 refuses nothing
+	diagnostic:     string, // empty for a successful import
+	stored:         []string,
+}
 
-		printed, printed_error := os.read_entire_file(out_path, context.temp_allocator)
-		said, said_error := os.read_entire_file(err_path, context.temp_allocator)
-		if !testing.expect(t, printed_error == nil && said_error == nil) {return}
-		stored := os.exists(fmt.tprintf("%s/.noko", home))
-		if refuse < 0 {
-			testing.expectf(t, posix.WEXITSTATUS(status) == 0, "control: %s", string(said))
-			testing.expect(t, strings.contains(string(printed), `"demo"`))
-			testing.expect(t, stored)
-		} else {
-			testing.expect_value(t, posix.WEXITSTATUS(status), 1)
-			testing.expect_value(t, string(printed), "")
-			testing.expect_value(t, string(said), "cannot hold the import sources\n")
-			testing.expectf(t, !stored, "refusal %d opened a catalog", refuse)
+// The writes that build the import fixtures. A nil procedure means the real one.
+@(private = "file")
+Setup_Disk :: struct {
+	data:  rawptr,
+	mkdir: proc(data: rawptr, path: cstring) -> bool,
+	write: proc(data: rawptr, path, text: string) -> bool,
+	link:  proc(data: rawptr, target, name: cstring) -> bool,
+}
+
+@(private = "file")
+setup_mkdir :: proc(disk: Setup_Disk, path: cstring) -> bool {
+	if disk.mkdir != nil {return disk.mkdir(disk.data, path)}
+	return posix.mkdir(path, {.IRUSR, .IWUSR, .IXUSR}) == .OK
+}
+
+@(private = "file")
+setup_write :: proc(disk: Setup_Disk, path, text: string) -> bool {
+	if disk.write != nil {return disk.write(disk.data, path, text)}
+	return os.write_entire_file(path, text) == nil
+}
+
+@(private = "file")
+setup_link :: proc(disk: Setup_Disk, target, name: cstring) -> bool {
+	if disk.link != nil {return disk.link(disk.data, target, name)}
+	return posix.symlink(target, name) == .OK
+}
+
+// The arguments the import rows name, and the refusal the symlink row expects.
+@(private = "file")
+Sources :: struct {
+	single, mixed, both, symlink: string,
+}
+
+// Every path is built and checked before the first write.
+@(private = "file")
+prepare_sources :: proc(directory: string, a: mem.Allocator, disk := Setup_Disk{}) -> (s: Sources, ok: bool) {
+	s.single = child_of(directory, "demo.json", a) or_return
+	s.mixed = child_of(directory, "mixed", a) or_return
+	s.both = child_of(directory, "both", a) or_return
+	mixed_first := child_of(s.mixed, "a.json", a) or_return
+	link := child_of(s.mixed, "z.json", a) or_return
+	both_first := child_of(s.both, "a.json", a) or_return
+	both_second := child_of(s.both, "b.json", a) or_return
+	mixed_c := c_of(s.mixed, a) or_return
+	both_c := c_of(s.both, a) or_return
+	link_c := c_of(link, a) or_return
+	PREFIX :: "import directory contains symlink: "
+	refusal, err := strings.concatenate({PREFIX, link}, a)
+	if err != nil || len(refusal) != len(PREFIX) + len(link) {return}
+	s.symlink = refusal
+	ok = setup_write(disk, s.single, IMPORT_SOURCE) && setup_mkdir(disk, mixed_c) && setup_mkdir(disk, both_c) &&
+		setup_write(disk, mixed_first, IMPORT_SOURCE) && setup_link(disk, "a.json", link_c) &&
+		setup_write(disk, both_first, IMPORT_SOURCE) && setup_write(disk, both_second, IMPORT_SECOND)
+	return
+}
+
+// The private home of one import case and its catalog's database.
+@(private = "file")
+Case_Layout :: struct {
+	config, store: cstring,
+	database:      string,
+}
+
+@(private = "file")
+prepare_case :: proc(directory, name: string, a: mem.Allocator, disk := Setup_Disk{}) -> (layout: Case_Layout, ok: bool) {
+	leaf, err := strings.concatenate({"case-", name}, a)
+	if err != nil || name == "" || len(leaf) != len("case-") + len(name) {return}
+	home := child_of(directory, leaf, a) or_return
+	config := child_of(home, "config", a) or_return
+	store := child_of(home, "store", a) or_return
+	layout.database = child_of(store, "catalog.sqlite", a) or_return
+	home_c := c_of(home, a) or_return
+	layout.config = c_of(config, a) or_return
+	layout.store = c_of(store, a) or_return
+	ok = setup_mkdir(disk, home_c) && setup_mkdir(disk, layout.config) && setup_mkdir(disk, layout.store)
+	return
+}
+
+// Counts the writes of a fixture and those outside its private directory,
+// performing none.
+@(private = "file")
+Setup_Log :: struct {
+	inside:           string,
+	writes, escaped:  int,
+}
+
+@(private = "file")
+log_write :: proc(log: ^Setup_Log, path: string) -> bool {
+	log.writes += 1
+	if !strings.has_prefix(path, log.inside) || len(path) <= len(log.inside) || path[len(log.inside)] != '/' ||
+	   strings.contains(path, "/..") {
+		log.escaped += 1
+	}
+	return true
+}
+
+@(private = "file")
+logging_disk :: proc(log: ^Setup_Log) -> Setup_Disk {
+	return {
+		data = log,
+		mkdir = proc(data: rawptr, path: cstring) -> bool {return log_write((^Setup_Log)(data), string(path))},
+		write = proc(data: rawptr, path, text: string) -> bool {return log_write((^Setup_Log)(data), path)},
+		link = proc(data: rawptr, target, name: cstring) -> bool {return log_write((^Setup_Log)(data), string(name))},
+	}
+}
+
+// Each join and each C copy of the fixture setup is refused alone: nothing is
+// written then. The clean run writes only below the private directory.
+@(private = "file")
+unsafe_import_paths_write_nothing :: proc(t: ^testing.T, directory: string) {
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+
+	for base in ([]string{"", "/", "relative", "/trailing/"}) {
+		_, joined := child_of(base, "a", a)
+		testing.expectf(t, !joined, "base %q was accepted", base)
+	}
+	for name in ([]string{"", ".", "..", "a/b"}) {
+		_, joined := child_of(directory, name, a)
+		testing.expectf(t, !joined, "name %q was accepted", name)
+	}
+
+	for site in ([]string{"child_of", "c_of", "prepare_sources", "prepare_case"}) {
+		// The last two sites are the joins made outside the two helpers.
+		for layout in 0 ..< 2 {
+			if (site == "prepare_sources" && layout != 0) || (site == "prepare_case" && layout != 1) {continue}
+			refused := 0
+			for ordinal in 0 ..< 64 {
+				fail := Array_Fail{backing = a, procedure = site, refuse = ordinal}
+				allocator := mem.Allocator{procedure = array_fail_proc, data = &fail}
+				log := Setup_Log{inside = directory}
+				ok: bool
+				if layout == 0 {
+					_, ok = prepare_sources(directory, allocator, logging_disk(&log))
+				} else {
+					_, ok = prepare_case(directory, "one", allocator, logging_disk(&log))
+				}
+				if fail.seen <= ordinal {
+					testing.expectf(t, ok && log.writes == (7 if layout == 0 else 3) && log.escaped == 0, "%s: %d writes, %d outside", site, log.writes, log.escaped)
+					break
+				}
+				refused += 1
+				if !testing.expectf(t, !ok && log.writes == 0, "%s %d: %d writes", site, ordinal, log.writes) {break}
+			}
+			testing.expectf(t, refused > 0, "%s: nothing was refused", site)
 		}
 	}
+}
+
+// Runs one import against its own empty catalog. A refusal returns nothing to
+// print and never opens the catalog.
+@(private = "file")
+run_import_case :: proc(t: ^testing.T, directory: string, row: Import_Case) {
+	layout, prepared := prepare_case(directory, row.name, context.temp_allocator)
+	if !testing.expectf(t, prepared, "%s: the case was not prepared", row.name) {return}
+	root := Import_Root{config = layout.config, store = layout.store}
+
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	fail := Array_Fail{backing = virtual.arena_allocator(&arena), procedure = row.procedure, refuse = row.refuse}
+	paths := [1]string{row.argument}
+	reply, diagnostic, code := workflow_import(
+		{verb = .Import, paths = paths[:], output = .Json},
+		mem.Allocator{procedure = array_fail_proc, data = &fail},
+		acquire_import_root,
+		&root,
+	)
+	testing.expectf(t, row.refuse < 0 || fail.seen > row.refuse, "%s: the fault was not reached", row.name)
+	testing.expectf(t, diagnostic == row.diagnostic, "%s: %q", row.name, diagnostic)
+	if row.diagnostic != "" {
+		testing.expectf(t, code == 1 && reply == "" && root.acquired == 0, "%s: code %d, %q, %d opens", row.name, code, reply, root.acquired)
+		testing.expectf(t, !os.exists(layout.database), "%s: a catalog was created", row.name)
+		return
+	}
+	testing.expectf(t, code == 0 && root.acquired == 1, "%s: code %d, %d opens", row.name, code, root.acquired)
+	access, owner, opened := open_import_root(&root, .Existing)
+	if !testing.expectf(t, opened, "%s: the catalog did not reopen", row.name) {return}
+	defer catalog_close_root(access.root)
+	defer _ = catalog.close(&owner)
+	for id in row.stored {
+		testing.expectf(t, strings.contains(reply, fmt.tprintf(`"%s"`, id)), "%s: %q lacks %s", row.name, reply, id)
+		_, err := catalog.registry_detail(&owner, workflow_cli_caller({verb = .Export}), id, true, virtual.arena_allocator(&arena))
+		testing.expectf(t, err == .None, "%s: %s is not stored: %v", row.name, id, err)
+	}
+}
+
+// A refused array, diagnostic or path copy imports nothing, also when a valid
+// source was found before the refusal. The healthy rows are the controls.
+@(private = "file")
+refused_imports_change_nothing :: proc(t: ^testing.T, directory: string) {
+	unsafe_import_paths_write_nothing(t, directory)
+	sources, prepared := prepare_sources(directory, context.temp_allocator)
+	if !testing.expect(t, prepared) {
+		return
+	}
+	single, mixed, both := sources.single, sources.mixed, sources.both
+
+	// The entries, then the records.
+	for name, refuse in ([]string{"array-0", "array-1"}) {
+		run_import_case(t, directory, {name, single, "workflow_import", refuse, "cannot hold the import sources", nil})
+	}
+	run_import_case(t, directory, {"one", single, "", -1, "", {"demo"}})
+
+	run_import_case(t, directory, {"symlink", mixed, "", -1, sources.symlink, nil})
+	run_import_case(t, directory, {"diagnostic", mixed, "diagnose", 0, "not enough memory to import", nil})
+	// The joined path and the C name of each of the two entries.
+	for name, refuse in ([]string{"path-0", "path-1", "path-2", "path-3"}) {
+		run_import_case(t, directory, {name, mixed, "scan_directory", refuse, "not enough memory to import", nil})
+	}
+	run_import_case(t, directory, {"two", both, "", -1, "", {"demo", "demo2"}})
 }

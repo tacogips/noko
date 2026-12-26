@@ -1610,7 +1610,7 @@ python -B tests/window_verification/run.py windows
 '''
 
 [tasks."test:window-quick"]
-description = "Quick edit check: 94 counted window tests in debug only. Omits speed, full packages, boundaries, proofs, models, CLI builds and process suites; never a release gate"
+description = "Quick edit check: 95 counted window tests in debug only. Omits speed, full packages, boundaries, proofs, models, CLI builds and process suites; never a release gate"
 depends = ["noko:raven-bootstrap"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''

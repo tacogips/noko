@@ -8,6 +8,7 @@ import vmem "core:mem/virtual"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
+import reg "../pkgregistry"
 import view "../pkgview"
 
 @(test)
@@ -182,6 +183,7 @@ the_boundary_owns_its_result :: proc(t: ^testing.T) {
 	offer_cases(t)
 	registry_write_cases(t)
 	registry_text_cases(t)
+	installed_scope_cases(t)
 }
 
 // A definition replaced after it was framed, under the same id.
@@ -470,6 +472,94 @@ refuse_in_procedure :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignm
 	return s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
 }
 
+// A sweep proves something only when it refused at least once and then ran a
+// call that is healthy in every observed result.
+@(private = "file")
+swept :: proc(refused: int, healthy: bool) -> bool {
+	return refused > 0 && healthy
+}
+
+@(private = "file")
+healthy_offer :: proc(status: Offer_Status, offer, wanted: Offer) -> bool {
+	return status == .Found && offer == wanted
+}
+
+@(private = "file")
+healthy_index :: proc(content, evidence, failed, wanted_content, wanted_evidence: string) -> bool {
+	return failed == "" && content == wanted_content && evidence == wanted_evidence && wanted_evidence != ""
+}
+
+// Refuses each allocation of one index procedure in turn, at most cap - 1 times.
+@(private = "file")
+index_sweep :: proc(t: ^testing.T, x: ^Indexing, site: string, cap: int, content, evidence: string) -> (refused: int, healthy: bool) {
+	for ordinal in 1 ..< cap {
+		state := Procedure_Refusal{backing = context.allocator, procedure = site, ordinal = ordinal}
+		shortened, proof, failed: string
+		{
+			context.allocator = mem.Allocator{refuse_in_procedure, &state}
+			context.temp_allocator = context.allocator
+			shortened, proof, failed = generate_index(x)
+		}
+		if state.seen < ordinal {
+			return refused, healthy_index(shortened, proof, failed, content, evidence)
+		}
+		refused += 1
+		if !testing.expectf(t, failed == "out of memory" && shortened == "" && proof == "", "%s %d: %q", site, ordinal, failed) {break}
+	}
+	return refused, false
+}
+
+// An unconfigured repository URL builds its registry row and ID while the offer
+// and the search are read. Either refused yields no offer and no output.
+@(private = "file")
+refused_url_row_cases :: proc(t: ^testing.T, cwd, home: string) {
+	URL :: "https://github.com/nobody/else"
+	folder := home
+	for part in ([]string{".noko", "registries", "github-nobody-else"}) {
+		folder = join(folder, part)
+		if !testing.expect(t, posix.mkdir(cstr(folder), transmute(posix.mode_t)u16(0o700)) == .OK) {return}
+	}
+	if !write_index(t, folder, "1.0.0", "") {return}
+	query := Offer_Query{name = "fixture", registry = URL}
+	wanted := Offer{"github-nobody-else", folder, "packages/fixture", "workflow", "fixture", "1.0.0"}
+	command, usage := parse_command({"search", "fixture", "--registry", URL, "--output", "json"})
+	if !testing.expect_value(t, usage, "") {return}
+	code, healthy, diagnostic := run_search(command, cwd, home)
+	testing.expect_value(t, diagnostic, "")
+	testing.expect_value(t, code, 0)
+	// The printed row is the selected package alone. It names no registry or root:
+	// the offer and the generated registry row below do.
+	testing.expect_value(
+		t,
+		healthy,
+		`{"packages":[{"addons":[],"backends":[],"dependencies":[],"directory":"packages/fixture","kind":"workflow","name":"fixture","plugins":[],"requiredEnvironment":[],"tags":[],"version":"1.0.0","workflowIds":[]}]}` + "\n",
+	)
+	generated, unfound := reg.select_rows(nil, URL, context.allocator)
+	if testing.expect(t, unfound == "" && len(generated) == 1, unfound) {
+		row := generated[0]
+		testing.expect_value(t, row.id, "github-nobody-else")
+		testing.expect_value(t, row.url, URL)
+		testing.expect_value(t, row.branch, "main")
+	}
+	offer, status := read_offer(query, cwd, home, context.allocator, context.allocator)
+	testing.expectf(t, healthy_offer(status, offer, wanted), "%v %v", status, offer)
+
+	for ordinal in 1 ..= 2 {
+		state := Procedure_Refusal{backing = context.allocator, procedure = "select_rows", ordinal = ordinal}
+		offer, status = read_offer(query, cwd, home, mem.Allocator{refuse_in_procedure, &state}, context.allocator)
+		testing.expect(t, state.seen >= ordinal)
+		testing.expectf(t, status == .Memory && offer == {}, "row %d: %v", ordinal, status)
+		state.seen = 0
+		out: string
+		{
+			context.allocator = mem.Allocator{refuse_in_procedure, &state}
+			code, out, _ = run_search(command, cwd, home)
+		}
+		testing.expect(t, state.seen >= ordinal)
+		testing.expectf(t, code != 0 && out == "", "row %d: %d %q", ordinal, code, out)
+	}
+}
+
 // A list, row or paired member that cannot be held refuses the offer and the
 // search in either sample: no crash, no offer and no partial output.
 @(private = "file")
@@ -486,22 +576,23 @@ refused_sample_cases :: proc(t: ^testing.T, cwd, home, root: string, wanted: Off
 	// The last site holds the printed rows, which an offer lookup does not build.
 	sites := []string{"search_roots", "shaped", "add_hit", "text_list", "field", "search_once"}
 	for site, index in sites {
-		refused := 0
-		for ordinal in 1 ..< 10_000 {
-			if site == "search_once" {break}
-			state := Procedure_Refusal{backing = context.allocator, procedure = site, ordinal = ordinal}
-			offer, status := read_offer(query, cwd, home, mem.Allocator{refuse_in_procedure, &state}, context.allocator)
-			if state.seen < ordinal {
-				testing.expect_value(t, status, Offer_Status.Found)
-				testing.expect_value(t, offer, wanted)
-				break
+		// The printed rows are built by a search only.
+		if index != len(sites) - 1 {
+			refused, healed := 0, false
+			for ordinal in 1 ..< 10_000 {
+				state := Procedure_Refusal{backing = context.allocator, procedure = site, ordinal = ordinal}
+				offer, status := read_offer(query, cwd, home, mem.Allocator{refuse_in_procedure, &state}, context.allocator)
+				if state.seen < ordinal {
+					healed = healthy_offer(status, offer, wanted)
+					break
+				}
+				refused += 1
+				if !testing.expectf(t, status == .Memory && offer == {}, "%s %d: %v", site, ordinal, status) {break}
 			}
-			refused += 1
-			if !testing.expectf(t, status == .Memory && offer == {}, "%s %d: %v", site, ordinal, status) {break}
+			testing.expectf(t, swept(refused, healed), "%s: %d offers refused, healthy %v", site, refused, healed)
 		}
-		testing.expectf(t, refused > 0 || index == len(sites) - 1, "%s never refused an offer", site)
 
-		refused = 0
+		refused, healed := 0, false
 		for ordinal in 1 ..< 10_000 {
 			state := Procedure_Refusal{backing = context.allocator, procedure = site, ordinal = ordinal}
 			code: int
@@ -511,15 +602,20 @@ refused_sample_cases :: proc(t: ^testing.T, cwd, home, root: string, wanted: Off
 				code, out, _ = run_search(command, cwd, home)
 			}
 			if state.seen < ordinal {
-				testing.expect_value(t, code, 0)
-				testing.expect_value(t, out, healthy)
+				healed = code == 0 && out == healthy
 				break
 			}
 			refused += 1
 			if !testing.expectf(t, code != 0 && out == "", "%s %d: %d %q", site, ordinal, code, out) {break}
 		}
-		testing.expectf(t, refused > 0, "%s never refused a search", site)
+		testing.expectf(t, swept(refused, healed), "%s: %d searches refused, healthy %v", site, refused, healed)
 	}
+
+	// The predicates refuse a cap that stops after a refusal, a wrong healthy
+	// status and absent evidence.
+	testing.expect(t, swept(1, true) && !swept(1, false) && !swept(0, true))
+	testing.expect(t, healthy_offer(.Found, wanted, wanted) && !healthy_offer(.Memory, wanted, wanted) && !healthy_offer(.Found, {}, wanted))
+	testing.expect(t, healthy_index("c", "e", "", "c", "e") && !healthy_index("c", "", "", "c", "e") && !healthy_index("c", "", "", "c", ""))
 }
 
 // The offer lookup reports the same identity every time, never picks between two
@@ -568,6 +664,7 @@ offer_cases :: proc(t: ^testing.T) {
 	testing.expect_value(t, status, Offer_Status.Missing)
 
 	refused_sample_cases(t, cwd, home, first_root, wanted)
+	refused_url_row_cases(t, cwd, home)
 	if !write_index(t, first_root, "1.0.0", "") {return}
 
 	// Every refused copy refuses the whole offer.
@@ -750,6 +847,7 @@ registry_text_cases :: proc(t: ^testing.T) {
 		healthy,
 		"{\"registries\":[{\"defaultBranch\":\"main\",\"id\":\"one\",\"url\":\"https://github.com/o/one\"},{\"defaultBranch\":\"main\",\"id\":\"two\",\"url\":\"https://github.com/o/two\"}]}\n",
 	)
+	listed, listed_healthy := 0, false
 	for ordinal in 1 ..< 10_000 {
 		state := Nth_Refusal{backing = context.allocator, refuse_at = ordinal}
 		code: int
@@ -760,34 +858,47 @@ registry_text_cases :: proc(t: ^testing.T) {
 			code, out, _ = run_registry_list(list, folder)
 		}
 		if state.calls < ordinal {
-			testing.expect_value(t, out, healthy)
+			listed_healthy = code == 0 && out == healthy
 			break
 		}
+		listed += 1
 		if !testing.expectf(t, code != 0 && out == "", "list %d: %d %q", ordinal, code, out) {break}
 	}
+	testing.expectf(t, swept(listed, listed_healthy), "list: %d refused, healthy %v", listed, listed_healthy)
 
 	indexing := Indexing{root = folder, id = "local"}
-	content, _, problem := generate_index(&indexing)
+	content, evidence, problem := generate_index(&indexing)
 	if !testing.expect_value(t, problem, "") {return}
 	testing.expect(t, strings.contains(content, `"directory": "packages/pkg"`), content)
 	for site in ([]string{"field", "package_row", "gather_packages", "find_candidates"}) {
-		refused := 0
-		for ordinal in 1 ..< 10_000 {
-			state := Procedure_Refusal{backing = context.allocator, procedure = site, ordinal = ordinal}
-			shortened, evidence, failed: string
-			{
-				context.allocator = mem.Allocator{refuse_in_procedure, &state}
-				context.temp_allocator = context.allocator
-				shortened, evidence, failed = generate_index(&indexing)
-			}
-			if state.seen < ordinal {
-				testing.expect_value(t, shortened, content)
-				break
-			}
-			refused += 1
-			if !testing.expectf(t, failed == "out of memory" && shortened == "" && evidence == "", "%s %d: %q", site, ordinal, failed) {break}
+		refused, healed := index_sweep(t, &indexing, site, 10_000, content, evidence)
+		testing.expectf(t, swept(refused, healed), "%s: %d refused, healthy %v", site, refused, healed)
+	}
+	// A cap that ends the sweep on a refusal is not a completed sweep.
+	capped, capped_healthy := index_sweep(t, &indexing, "field", 2, content, evidence)
+	testing.expect(t, capped == 1 && !swept(capped, capped_healthy))
+
+	// The evidence is assembled once at the exact limit and not at all over it.
+	bound := u64(len(content))
+	for row in ([]struct {
+		limit:          u64,
+		refuse, copies: int,
+		failed:         string,
+	}{{bound, 0, 1, ""}, {bound - 1, 0, 0, "registry index exceeds its output limit"}, {bound, 1, 1, "out of memory"}}) {
+		state := Procedure_Refusal{backing = context.allocator, procedure = "index_evidence", ordinal = row.refuse}
+		shortened, proof, failed: string
+		{
+			context.allocator = mem.Allocator{refuse_in_procedure, &state}
+			context.temp_allocator = context.allocator
+			shortened, proof, failed = generate_index(&indexing, row.limit)
 		}
-		testing.expectf(t, refused > 0, "%s never refused an index", site)
+		testing.expect_value(t, state.seen, row.copies)
+		testing.expect_value(t, failed, row.failed)
+		if row.failed == "" {
+			testing.expect(t, healthy_index(shortened, proof, failed, content, evidence))
+		} else {
+			testing.expect(t, shortened == "" && proof == "")
+		}
 	}
 
 	// The record has one key list and one item list.
@@ -808,4 +919,303 @@ registry_text_cases :: proc(t: ^testing.T) {
 		testing.expect_value(t, state.seen >= ordinal, true)
 		testing.expect(t, !whole && short_compact == "" && short_staged == "")
 	}
+}
+
+// The files whose bytes and identity a read must leave alone.
+@(private = "file")
+Installed_Scope :: struct {
+	folder, store: string,
+	digest:        string,
+}
+
+// The steps of the installed fixture that a test refuses. A nil procedure means
+// the real one.
+@(private = "file")
+Scope_Host :: struct {
+	data:  rawptr,
+	open:  proc(data: rawptr, path: string) -> (i32, Stat_Result),
+	close: proc(data: rawptr, fd: i32),
+}
+
+@(private = "file")
+scope_open :: proc(host: Scope_Host, path: string) -> (i32, Stat_Result) {
+	if host.open != nil {return host.open(host.data, path)}
+	return open_dir(path)
+}
+
+@(private = "file")
+scope_close :: proc(host: Scope_Host, fd: i32) {
+	if host.close != nil {
+		host.close(host.data, fd)
+	} else {
+		close_fd(fd)
+	}
+}
+
+// base/name, whole or not at all.
+@(private = "file")
+fixture_join :: proc(base, name: string, a: mem.Allocator) -> (string, bool) {
+	if base == "" || name == "" {return "", false}
+	out, err := strings.concatenate({base, "/", name}, a)
+	return out, err == nil && len(out) == len(base) + len(name) + 1
+}
+
+@(private = "file")
+fixture_cstr :: proc(text: string, a: mem.Allocator) -> (cstring, bool) {
+	out, err := strings.clone_to_cstring(text, a)
+	return out, err == nil && out != nil && len(out) == len(text)
+}
+
+// One installed workflow package with its lockfile, guard and admission receipt,
+// written as `package list` expects them. The lock entry uses the legacy `addons`
+// member, so reading it converts it. a holds what the fixture itself builds; a
+// refusal of it, or of an open, ends the setup with every acquired handle closed.
+// s.folder is set once the private directory exists, for the caller to remove.
+@(private = "file")
+installed_scope :: proc(a: mem.Allocator, host := Scope_Host{}) -> (s: Installed_Scope, ok: bool) {
+	temporary := string(posix.getenv("TMPDIR"))
+	if temporary == "" {temporary = DEFAULT_TEMPORARY}
+	base, resolved := real_path(temporary)
+	if !resolved {return}
+	pattern := fixture_join(base, "pkgcli-installed-test.XXXXXXXX", a) or_return
+	buffer, buffer_error := make([]u8, len(pattern) + 1, a)
+	if buffer_error != nil || len(buffer) != len(pattern) + 1 {return}
+	copy(buffer, pattern)
+	if posix.mkdtemp(raw_data(buffer)) == nil {return}
+	s.folder = string(buffer[:len(pattern)])
+	config := fixture_join(s.folder, ".noko", a) or_return
+	s.store = fixture_join(config, "packages", a) or_return
+	admissions := fixture_join(s.store, ".pkg-admissions", a) or_return
+	installation := fixture_join(s.store, view.installed_key("app"), a) or_return
+	private := transmute(posix.mode_t)u16(0o700)
+	for directory in ([]string{config, s.store}) {
+		if posix.mkdir(fixture_cstr(directory, a) or_return, private) != .OK {return}
+	}
+	made := run({"init", installation}, s.folder, "", context.allocator)
+	if made.code != 0 {return}
+	p, problem := validate_package(installation)
+	if problem != "" {return}
+	s.digest = p.digest
+	if posix.mkdir(fixture_cstr(admissions, a) or_return, private) != .OK {return}
+
+	entry_text, entry_error := strings.concatenate({
+		`{"name":"app","version":"0.1.0","kind":"workflow","registry":"r","branch":"main",`,
+		`"integrity":{"algorithm":"sha256","format":"noko-pkg-sha256-v1","digest":"`, s.digest, `"},`,
+		`"source":{"kind":"Installed","reference":"x"},"addons":[]}`,
+	}, a)
+	if entry_error != nil {return}
+	lock_text, lock_error := strings.concatenate({`{"lockfileVersion":1,"generatedBy":"test","packages":{"app":`, entry_text, `}}`}, a)
+	if lock_error != nil {return}
+	entry_value, parsed := parse_json(transmute([]u8)entry_text)
+	locked, shaped := lock_entry("app", entry_value)
+	if !parsed || !shaped {return}
+
+	ref := object({"id", "relativePath"}, {str("example"), str("")})
+	refs, refs_error := make([]Value, 1, a)
+	if refs_error != nil || len(refs) != 1 {return}
+	refs[0] = ref
+	record := object(
+		{"storeRoot", "lockRoot", "installation", "name", "version", "kind", "packageDigest", "lockEntryDigest", "workflows", "plugin"},
+		{str(s.store), str(s.folder), str(installation), str("app"), str("0.1.0"), str("workflow"), str(s.digest), digest_array(locked.fingerprint), Value{kind = .Array, items = refs}, Value{kind = .Null}},
+	)
+	body := encode_json(record)
+	receipt := object(
+		{"digest", "record", "schemaVersion"},
+		{digest_array(view.sha256_raw(transmute([]u8)body)), record, Value{kind = .Int, s = "1"}},
+	)
+
+	root, found := scope_open(host, s.folder)
+	if found != .Found {return}
+	defer scope_close(host, root)
+	store, store_found := scope_open(host, s.store)
+	if store_found != .Found {return}
+	defer scope_close(host, store)
+	admitted, admitted_found := scope_open(host, admissions)
+	if admitted_found != .Found {return}
+	defer scope_close(host, admitted)
+	_, wrote_lock := create_file(root, "noko-lock.json", lock_text)
+	_, wrote_guard := create_file(store, ".packages.lock", "")
+	_, wrote_receipt := create_file(admitted, "app.json", encode_json(receipt))
+	// The receipt is trusted only while private.
+	chmod := posix.fchmodat(posix.FD(admitted), "app.json", {.IRUSR, .IWUSR}, {}) == .OK
+	return s, wrote_lock && wrote_guard && wrote_receipt && chmod
+}
+
+// The descriptors the fixture opened and how often each was closed.
+@(private = "file")
+Scope_Opens :: struct {
+	fail_at, opens, strays: int,
+	fds:                    [3]i32,
+	closes:                 [3]int,
+}
+
+@(private = "file")
+scope_opens_host :: proc(log: ^Scope_Opens) -> Scope_Host {
+	return {
+		data = log,
+		open = proc(data: rawptr, path: string) -> (i32, Stat_Result) {
+			log := (^Scope_Opens)(data)
+			log.opens += 1
+			if log.opens == log.fail_at {return -1, .Failed}
+			fd, found := open_dir(path)
+			if found == .Found && log.opens <= len(log.fds) {log.fds[log.opens - 1] = fd}
+			return fd, found
+		},
+		close = proc(data: rawptr, fd: i32) {
+			log := (^Scope_Opens)(data)
+			known := false
+			for held, i in log.fds {
+				if i < log.opens && held == fd && !known {
+					log.closes[i] += 1
+					known = true
+				}
+			}
+			if !known {log.strays += 1}
+			close_fd(fd)
+		},
+	}
+}
+
+// Each allocation of the fixture and each of its three opens is refused alone.
+@(private = "file")
+partial_scope_cases :: proc(t: ^testing.T) {
+	refused, healed := 0, false
+	for ordinal in 1 ..< 1000 {
+		state := Nth_Refusal{backing = context.allocator, refuse_at = ordinal}
+		log: Scope_Opens
+		s, ok := installed_scope(mem.Allocator{refuse_nth, &state}, scope_opens_host(&log))
+		if s.folder != "" {remove_package(s.folder)}
+		if state.calls < ordinal {
+			healed = ok && log.opens == 3 && log.closes == {1, 1, 1} && log.strays == 0
+			break
+		}
+		refused += 1
+		if !testing.expectf(t, !ok && log.opens == 0, "allocation %d: %v %d opens", ordinal, ok, log.opens) {break}
+	}
+	testing.expectf(t, swept(refused, healed), "%d refused, healthy %v", refused, healed)
+
+	for fail_at in 1 ..= 3 {
+		log := Scope_Opens{fail_at = fail_at}
+		s, ok := installed_scope(context.allocator, scope_opens_host(&log))
+		if s.folder != "" {remove_package(s.folder)}
+		testing.expectf(t, !ok && log.opens == fail_at && log.strays == 0, "open %d: %d opens", fail_at, log.opens)
+		for count, i in log.closes {
+			testing.expectf(t, count == (1 if i < fail_at - 1 else 0), "open %d: handle %d closed %d times", fail_at, i, count)
+		}
+	}
+}
+
+@(private = "file")
+installed_identities :: proc(t: ^testing.T, s: Installed_Scope) -> [2]Disk_Identity {
+	return {disk_identity(t, s.folder, "noko-lock.json"), disk_identity(t, join(s.store, ".pkg-admissions"), "app.json")}
+}
+
+// The lock entry, its conversions and the scope arrays are whole or the read is
+// refused, and the same holds for the printed replies of validate, list and
+// status. The healthy bytes are written out here.
+@(private = "file")
+installed_scope_cases :: proc(t: ^testing.T) {
+	arena: vmem.Arena
+	if !testing.expect(t, vmem.arena_init_growing(&arena) == nil) {return}
+	defer vmem.arena_destroy(&arena)
+	context.allocator = vmem.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
+	partial_scope_cases(t)
+	s, made := installed_scope(context.allocator)
+	defer if s.folder != "" {remove_package(s.folder)}
+	if !testing.expect(t, made, "the installed fixture was not built") {return}
+	before := installed_identities(t, s)
+
+	healthy, problem := capture_scope(s.folder, s.store)
+	if !testing.expect_value(t, problem, "") {return}
+	if !testing.expect(t, len(healthy.rows) == 1 && len(healthy.states) == 1 && healthy.evidence != "") {return}
+	testing.expect_value(t, healthy.states[0], view.State.Ready)
+	entry := strings.concatenate({
+		`{"branch":"main","dependencies":[],"integrity":{"algorithm":"sha256","digest":"`, s.digest,
+		`","format":"noko-pkg-sha256-v1"},"kind":"workflow","name":"app","plugins":[],"registry":"r",`,
+		`"source":{"kind":"Installed","reference":"x"},"version":"0.1.0"}`,
+	})
+	testing.expect_value(t, healthy.rows[0].payload, entry)
+
+	for site in ([]string{"pick", "replace", "drop_member", "scope_arrays"}) {
+		refused, healed := 0, false
+		for ordinal in 1 ..< 10_000 {
+			state := Procedure_Refusal{backing = context.allocator, procedure = site, ordinal = ordinal}
+			capture: Scope_Capture
+			failed: string
+			{
+				context.allocator = mem.Allocator{refuse_in_procedure, &state}
+				context.temp_allocator = context.allocator
+				capture, failed = capture_scope(s.folder, s.store)
+			}
+			if state.seen < ordinal {
+				healed = failed == "" && capture.evidence == healthy.evidence && len(capture.states) == 1 && capture.states[0] == .Ready
+				break
+			}
+			refused += 1
+			if !testing.expectf(t, failed != "" && capture.evidence == "" && capture.rows == nil && capture.states == nil, "%s %d: %q", site, ordinal, failed) {break}
+		}
+		testing.expectf(t, swept(refused, healed), "%s: %d refused, healthy %v", site, refused, healed)
+	}
+
+	validate, validate_usage := parse_command({"validate", join(s.store, "app"), "--output", "json"})
+	list, list_usage := parse_command({"list", "--output", "json"})
+	status, status_usage := parse_command({"status", "--output", "json"})
+	if !testing.expect(t, validate_usage == "" && list_usage == "" && status_usage == "") {return}
+	validated := strings.concatenate({`{"digest":"`, s.digest, `","name":"app","version":"0.1.0"}`, "\n"})
+	rendered := strings.concatenate({`{"packages":[`, entry, "]}\n"})
+
+	for ordinal_site in ([]string{"object", "write_value", "run_validate"}) {
+		refused, healed := 0, false
+		for ordinal in 1 ..< 10_000 {
+			state := Procedure_Refusal{backing = context.allocator, procedure = ordinal_site, ordinal = ordinal}
+			code: int
+			out: string
+			{
+				context.allocator = mem.Allocator{refuse_in_procedure, &state}
+				context.temp_allocator = context.allocator
+				code, out, _ = run_validate(validate, s.folder)
+			}
+			if state.seen < ordinal {
+				healed = code == 0 && out == validated
+				break
+			}
+			refused += 1
+			if !testing.expectf(t, code != 0 && out == "", "validate %s %d: %d %q", ordinal_site, ordinal, code, out) {break}
+		}
+		testing.expectf(t, swept(refused, healed), "validate %s: %d refused, healthy %v", ordinal_site, refused, healed)
+	}
+
+	empty := join(s.folder, "empty")
+	if !testing.expect(t, posix.mkdir(cstr(empty), transmute(posix.mode_t)u16(0o700)) == .OK) {return}
+	Read :: struct {
+		command:       Command,
+		cwd, expected: string,
+	}
+	for read in ([]Read{
+		{list, s.folder, rendered},
+		{status, s.folder, rendered},
+		{list, empty, `{"command":"list","dryRun":false,"message":"no packages found","packages":[],"scope":"package"}` + "\n"},
+	}) {
+		// The builder of the reply grows in run_read itself.
+		refused, healed := 0, false
+		for ordinal in 1 ..< 10_000 {
+			state := Procedure_Refusal{backing = context.allocator, procedure = "run_read", ordinal = ordinal}
+			code: int
+			out: string
+			{
+				context.allocator = mem.Allocator{refuse_in_procedure, &state}
+				context.temp_allocator = context.allocator
+				code, out, _ = run_read(read.command, read.cwd, "")
+			}
+			if state.seen < ordinal {
+				healed = code == 0 && out == read.expected
+				break
+			}
+			refused += 1
+			if !testing.expectf(t, code != 0 && out == "", "read %d: %d %q", ordinal, code, out) {break}
+		}
+		testing.expectf(t, swept(refused, healed), "read: %d refused, healthy %v", refused, healed)
+	}
+	testing.expect_value(t, installed_identities(t, s), before)
 }

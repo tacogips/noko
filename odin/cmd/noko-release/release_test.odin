@@ -6,6 +6,7 @@ import "core:mem"
 import "core:mem/virtual"
 import "core:os"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 import "../../packaging"
 
@@ -135,9 +136,11 @@ private_child :: proc(parent, name: string, a: mem.Allocator, disk := Disk{}) ->
 	return path, true
 }
 
-// The names in `dir`, which shows that no temporary file is left.
+// The names in `dir`, which shows that no temporary file is left. -1 for a path
+// that was lost.
 @(private = "file")
 count_entries :: proc(t: ^testing.T, dir: string, a: mem.Allocator) -> int {
+	if dir == "" {return -1}
 	entries, err := os.read_all_directory_by_path(dir, a)
 	testing.expectf(t, err == nil, "list: %v", err)
 	return len(entries)
@@ -185,6 +188,13 @@ record :: proc(data: rawptr, changed: ..string) -> bool {
 }
 
 @(private = "file")
+is_fixture_source :: proc(path: string) -> bool {
+	if len(path) <= len(FIXTURES) || path[:len(FIXTURES)] != FIXTURES || path[len(FIXTURES)] != '/' {return false}
+	// Without a fixture directory only the named variant counts.
+	return FIXTURES != "" || strings.has_prefix(path, "/0.1.0/")
+}
+
+@(private = "file")
 recording_disk :: proc(r: ^Recorded) -> Disk {
 	return {
 		data = r,
@@ -192,8 +202,12 @@ recording_disk :: proc(r: ^Recorded) -> Disk {
 		create = proc(data: rawptr, path: string, content: []u8) -> bool {return record(data, path)},
 		rename = proc(data: rawptr, from, to: string) -> bool {return record(data, from, to)},
 		remove = proc(data: rawptr, path: string) -> bool {return record(data, path)},
-		// Reading a fixture changes nothing, so its path is not checked.
-		load = proc(data: rawptr, path: string) -> ([]u8, bool) {return nil, record(data)},
+		// Reading a source fixture changes nothing and lies outside the private
+		// tree. Every other read is checked like a change.
+		load = proc(data: rawptr, path: string) -> ([]u8, bool) {
+			if is_fixture_source(path) {return nil, record(data)}
+			return nil, record(data, path)
+		},
 		identify = proc(data: rawptr, path: string) -> ([2]u128, bool) {return {1, 1}, record(data, path)},
 	}
 }
@@ -302,6 +316,648 @@ publish_never_replaces :: proc(t: ^testing.T) {
 		testing.expect_value(t, text_of(dir, "f", a), "old")
 	}
 	testing.expect_value(t, count_entries(t, dir, a), 1)
+	publish_requires_an_exact_match(t, a)
+	publish_removes_only_its_own_temporary(t, a)
+	redirect_fixture_stops_on_a_lost_path(t, a)
+	for replace in ([]bool{false, true}) {
+		publish_stays_in_held_directories(t, replace, a)
+	}
+	publish_removes_only_its_own_directory(t, a)
+}
+
+// What another writer does while the existing file is compared.
+@(private = "file")
+Compare_Fault :: struct {
+	grow, exchange:          bool,
+	looked, sized, injected: int,
+	content:                 []u8, // what the exchanged-in file holds
+}
+
+// Appends one byte through a second descriptor, so the reader's offset stays.
+@(private = "file")
+append_byte :: proc(dir: posix.FD, name: cstring) -> bool {
+	fd := posix.openat(dir, name, {.WRONLY, .APPEND, .NOFOLLOW, .CLOEXEC})
+	if fd < 0 {return false}
+	suffix := [1]u8{'+'}
+	written := posix.write(fd, raw_data(suffix[:]), 1) == 1
+	return posix.close(fd) == .OK && written
+}
+
+// Keeps the file as `kept` and puts another regular file with the same bytes at
+// its name.
+@(private = "file")
+exchange_file :: proc(dir: posix.FD, name: cstring, content: []u8) -> bool {
+	if posix.renameat(dir, name, dir, "kept") != .OK {return false}
+	fd := posix.openat(dir, name, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
+	if fd < 0 {return false}
+	written := posix.write(fd, raw_data(content), uint(len(content))) == len(content)
+	return posix.close(fd) == .OK && written
+}
+
+@(private = "file")
+compare_hook :: proc(f: ^Compare_Fault) -> Write_Hook {
+	return {compare = {
+		data = f,
+		looked = proc(data: rawptr, dir: posix.FD, name: cstring) {
+			f := (^Compare_Fault)(data)
+			f.looked += 1
+			if f.exchange && exchange_file(dir, name, f.content) {f.injected += 1}
+		},
+		sized = proc(data: rawptr, dir: posix.FD, name: cstring) {
+			f := (^Compare_Fault)(data)
+			f.sized += 1
+			if f.grow && append_byte(dir, name) {f.injected += 1}
+		},
+	}}
+}
+
+// An existing file is unchanged only when it is a regular file that was not
+// exchanged and holds exactly the bytes up to its end.
+@(private = "file")
+publish_requires_an_exact_match :: proc(t: ^testing.T, a: mem.Allocator) {
+	full, make_error := make([]u8, 32 * 1024, a)
+	if !testing.expect(t, make_error == nil) {return}
+	for &b, i in full {b = u8(i)}
+	for data in ([][]u8{full, full[:0]}) {
+		dir := private_directory(t, a)
+		if dir == "" {return}
+		defer os.remove_all(dir)
+		path, joined := child_path(dir, "f", a)
+		if !testing.expect(t, joined) {return}
+		_, first := publish(dir, "f", data, false, a)
+		original := placed_identity(path)
+		if !testing.expect(t, first == .None && original != {}) {return}
+
+		healthy: Compare_Fault
+		same, same_fault := publish(dir, "f", data, false, a, compare_hook(&healthy))
+		testing.expect_value(t, same_fault, Fault.None)
+		testing.expect_value(t, same, Outcome.Unchanged)
+		testing.expect(t, healthy.looked == 1 && healthy.sized == 1 && placed_identity(path) == original)
+
+		grown := Compare_Fault{grow = true}
+		_, grown_fault := publish(dir, "f", data, false, a, compare_hook(&grown))
+		testing.expectf(t, grown_fault == .Exists, "%d bytes: grown file got %v", len(data), grown_fault)
+		testing.expect_value(t, grown.injected, 1)
+		testing.expect(t, placed_identity(path) == original)
+		content, read_error := os.read_entire_file(path, a)
+		testing.expect(t, read_error == nil && len(content) == len(data) + 1 && string(content[:len(data)]) == string(data) && content[len(data)] == '+')
+		testing.expect_value(t, count_entries(t, dir, a), 1)
+	}
+
+	dir := private_directory(t, a)
+	if dir == "" {return}
+	defer os.remove_all(dir)
+	path, path_joined := child_path(dir, "f", a)
+	kept, kept_joined := child_path(dir, "kept", a)
+	if !testing.expect(t, path_joined && kept_joined) {return}
+	_, first := publish(dir, "f", full, false, a)
+	original := placed_identity(path)
+	if !testing.expect(t, first == .None && original != {}) {return}
+	exchanged := Compare_Fault{exchange = true, content = full}
+	_, got := publish(dir, "f", full, false, a, compare_hook(&exchanged))
+	testing.expect_value(t, got, Fault.Exists)
+	testing.expect(t, exchanged.injected == 1 && exchanged.sized == 0)
+	now := placed_identity(path)
+	testing.expect(t, now != {} && now != original)
+	testing.expect(t, kept_as(kept, original, string(full)) && kept_as(path, now, string(full)))
+	testing.expect_value(t, count_entries(t, dir, a), 2)
+
+	// What is not a regular file is refused without being opened.
+	link, link_joined := child_path(dir, "link", a)
+	fifo, fifo_joined := child_path(dir, "fifo", a)
+	sub, sub_joined := child_path(dir, "sub", a)
+	if !testing.expect(t, link_joined && fifo_joined && sub_joined) {return}
+	ckept, kept_error := strings.clone_to_cstring(kept, a)
+	clink, link_error := strings.clone_to_cstring(link, a)
+	cfifo, fifo_error := strings.clone_to_cstring(fifo, a)
+	if !testing.expect(t, kept_error == nil && link_error == nil && fifo_error == nil) {return}
+	if !testing.expect(t, posix.symlink(ckept, clink) == .OK && posix.mkfifo(cfifo, {.IRUSR, .IWUSR}) == .OK && os.make_directory(sub) == nil) {return}
+	for name in ([]string{"link", "fifo", "sub"}) {
+		refused: Compare_Fault
+		_, other := publish(dir, name, full, false, a, compare_hook(&refused))
+		testing.expectf(t, other == .Exists, "%s: got %v", name, other)
+		testing.expectf(t, refused.looked == 0 && refused.sized == 0, "%s: opened", name)
+	}
+	testing.expect_value(t, count_entries(t, dir, a), 5)
+}
+
+// Where another writer takes the private directory's name during one publish.
+@(private = "file")
+Redirect_Point :: enum {
+	Staged,  // before the staged file is created
+	Publish, // before the staged file is checked
+	Placing, // checked, just before the link or rename
+}
+
+// lifetime: every path lives in `a` and is made before the step that uses it.
+@(private = "file")
+Redirect :: struct {
+	point:                         Redirect_Point,
+	a:                             mem.Allocator,
+	disk:                          Disk,
+	broken:                        bool, // a path or a step was lost, nothing more is tried
+	moves:                         int,
+	// The output directory, where Placing moves it, and the paths below both.
+	out, moved:                    string,
+	out_file, moved_file:          string,
+	out_held, moved_held:          string,
+	// The private directory, and where it is after the output directory moved.
+	holder, holder_stage:          string,
+	moved_holder, moved_stage:     string,
+	decoy, source:                 [2]u128,
+}
+
+@(private = "file")
+prepare_redirect :: proc(f: ^Redirect, base: string) -> bool {
+	f.out = child_path(base, "out", f.a) or_return
+	f.moved = child_path(base, "moved", f.a) or_return
+	f.out_file = child_path(f.out, "f", f.a) or_return
+	f.moved_file = child_path(f.moved, "f", f.a) or_return
+	f.out_held = child_path(f.out, "held", f.a) or_return
+	f.moved_held = child_path(f.moved, "held", f.a) or_return
+	return true
+}
+
+// Keeps the private directory's path and makes every path that depends on it.
+@(private = "file")
+prepare_holder :: proc(f: ^Redirect, path: string) -> bool {
+	// It must be one name below the output directory.
+	if f.out == "" || len(path) <= len(f.out) + 1 || path[:len(f.out)] != f.out || path[len(f.out)] != '/' {return false}
+	leaf := path[len(f.out) + 1:]
+	if strings.index_byte(leaf, '/') >= 0 {return false}
+	holder, err := strings.clone(path, f.a)
+	if err != nil || len(holder) != len(path) {return false}
+	f.holder = holder
+	f.holder_stage = child_path(holder, "stage", f.a) or_return
+	f.moved_holder = child_path(f.moved, holder[len(f.out) + 1:], f.a) or_return
+	f.moved_stage = child_path(f.moved_holder, "stage", f.a) or_return
+	return true
+}
+
+// A file of another writer at path, which is free.
+@(private = "file")
+fixture_rival :: proc(f: ^Redirect, path, text: string) -> ([2]u128, bool) {
+	if path == "" || !disk_create(f.disk, path, transmute([]u8)text) {return {}, false}
+	id, found := disk_identify(f.disk, path, f.a)
+	return id, found && id != {}
+}
+
+// Moves the directory at holder aside and puts another one at its name, with a
+// decoy staged file when a path is given. False when any step failed.
+@(private = "file")
+substitute_holder :: proc(f: ^Redirect, holder, aside, decoy: string) -> bool {
+	if holder == "" || aside == "" {return false}
+	disk_rename(f.disk, holder, aside) or_return
+	disk_make_directory(f.disk, holder) or_return
+	if decoy != "" {
+		f.decoy = fixture_rival(f, decoy, SENTINEL) or_return
+	}
+	return true
+}
+
+// The output directory moves and another takes its name. In the moved one
+// another directory takes the private directory's name.
+@(private = "file")
+move_output :: proc(f: ^Redirect, temporary: string) -> bool {
+	if temporary == "" || f.moved_holder == "" {return false}
+	found: bool
+	f.source, found = disk_identify(f.disk, temporary, f.a)
+	if !found || f.source == {} {return false}
+	disk_rename(f.disk, f.out, f.moved) or_return
+	disk_make_directory(f.disk, f.out) or_return
+	return substitute_holder(f, f.moved_holder, f.moved_held, f.moved_stage)
+}
+
+@(private = "file")
+redirect_hook :: proc(f: ^Redirect) -> Write_Hook {
+	return {
+		data = f,
+		staged = proc(data: rawptr, path: string) {
+			f := (^Redirect)(data)
+			if f.broken {return}
+			if !prepare_holder(f, path) {
+				f.broken = true
+				return
+			}
+			if f.point != .Staged {return}
+			if substitute_holder(f, f.holder, f.out_held, "") {f.moves += 1} else {f.broken = true}
+		},
+		publish = proc(data: rawptr, temporary: string) {
+			f := (^Redirect)(data)
+			if f.broken || f.point != .Publish {return}
+			if substitute_holder(f, f.holder, f.out_held, f.holder_stage) {f.moves += 1} else {f.broken = true}
+		},
+		placing = proc(data: rawptr, temporary: string) {
+			f := (^Redirect)(data)
+			if f.broken || f.point != .Placing {return}
+			if move_output(f, temporary) {f.moves += 1} else {f.broken = true}
+		},
+	}
+}
+
+// Calls the hooks in the order of one publication.
+@(private = "file")
+drive_redirect :: proc(f: ^Redirect, holder: string) {
+	hook := redirect_hook(f)
+	hook.staged(hook.data, holder)
+	hook.publish(hook.data, f.holder_stage)
+	hook.placing(hook.data, f.holder_stage)
+}
+
+// A lost path or a refused step ends the fixture: no later operation is tried
+// and none reaches outside the private tree. The disk is a fake.
+@(private = "file")
+redirect_fixture_stops_on_a_lost_path :: proc(t: ^testing.T, a: mem.Allocator) {
+	base := "/noko-release-fake"
+	prefix := "/noko-release-fake/"
+	holder := "/noko-release-fake/out/.f.1.tmp"
+	for point in Redirect_Point {
+		healthy := Recorded{prefix = prefix}
+		f := Redirect{point = point, a = a, disk = recording_disk(&healthy)}
+		if !testing.expect(t, prepare_redirect(&f, base)) {return}
+		drive_redirect(&f, holder)
+		testing.expectf(t, !f.broken && f.moves == 1 && healthy.steps > 0 && healthy.outside == 0, "%v: healthy", point)
+
+		for step in 1 ..= healthy.steps {
+			refused := Recorded{prefix = prefix, refuse = step}
+			g := Redirect{point = point, a = a, disk = recording_disk(&refused)}
+			if !testing.expect(t, prepare_redirect(&g, base)) {return}
+			drive_redirect(&g, holder)
+			testing.expectf(t, g.broken && g.moves == 0, "%v: step %d ignored", point, step)
+			testing.expectf(t, refused.steps == step && refused.outside == 0, "%v: step %d, %d attempted", point, step, refused.steps)
+		}
+
+		// Every copy and join refused in turn, later ones allowed.
+		for ordinal in 1 ..< 100 {
+			starving := Recorded{prefix = prefix}
+			nth := Nth{backing = a, refuse = ordinal}
+			g := Redirect{point = point, a = mem.Allocator{nth_proc, &nth}, disk = recording_disk(&starving)}
+			prepared := prepare_redirect(&g, base)
+			if prepared {drive_redirect(&g, holder)}
+			if nth.seen < ordinal {
+				testing.expectf(t, prepared && !g.broken && g.moves == 1 && ordinal > 1, "%v: no allocation was refused", point)
+				break
+			}
+			testing.expectf(t, !prepared || g.broken, "%v: allocation %d ignored", point, ordinal)
+			testing.expectf(t, g.moves == 0 && starving.steps == 0 && starving.outside == 0, "%v: allocation %d, %d attempted", point, ordinal, starving.steps)
+		}
+	}
+
+	// A private directory that is not directly below the output is refused.
+	for wrong in ([]string{"", "/noko-release-fake/out", "/elsewhere/out/.f.1.tmp", "/noko-release-fake/out/a/b"}) {
+		r := Recorded{prefix = prefix}
+		f := Redirect{point = .Placing, a = a, disk = recording_disk(&r)}
+		if !testing.expect(t, prepare_redirect(&f, base)) {return}
+		drive_redirect(&f, wrong)
+		testing.expectf(t, f.broken && r.steps == 0, "%q accepted", wrong)
+	}
+}
+
+// The write and the publication go through the directories opened first. A name
+// that leads elsewhere afterwards receives nothing and gives nothing away.
+@(private = "file")
+publish_stays_in_held_directories :: proc(t: ^testing.T, replace: bool, a: mem.Allocator) {
+	for point in Redirect_Point {
+		base := private_directory(t, a)
+		if base == "" {
+			return
+		}
+		defer os.remove_all(base)
+		f := Redirect{point = point, a = a}
+		if !testing.expect(t, prepare_redirect(&f, base) && disk_make_directory(f.disk, f.out)) {
+			return
+		}
+		old: [2]u128
+		if replace {
+			placed: bool
+			old, placed = fixture_rival(&f, f.out_file, "old")
+			if !testing.expect(t, placed) {return}
+		}
+		_, got := publish(f.out, "f", transmute([]u8)string("payload"), replace, a, redirect_hook(&f))
+		if !testing.expectf(t, !f.broken && f.moves == 1, "%v %v: %d moves", point, replace, f.moves) {return}
+
+		if point == .Placing {
+			testing.expectf(t, got == .None, "%v %v: %v", point, replace, got)
+			testing.expectf(t, kept_as(f.moved_file, f.source, "payload"), "%v %v: the held destination", point, replace)
+			testing.expectf(t, count_entries(t, f.out, a) == 0, "%v %v: the substituted parent", point, replace)
+			testing.expectf(t, kept_as(f.moved_stage, f.decoy, SENTINEL), "%v %v: the decoy", point, replace)
+			testing.expectf(t, count_entries(t, f.moved_held, a) == 0, "%v %v: the owned stage was left", point, replace)
+			continue
+		}
+		testing.expectf(t, got == .Changed, "%v %v: %v", point, replace, got)
+		if replace {
+			testing.expectf(t, kept_as(f.out_file, old, "old"), "%v: the destination changed", point)
+		} else {
+			testing.expectf(t, f.out_file != "" && placed_identity(f.out_file) == {}, "%v: something was published", point)
+		}
+		testing.expectf(t, count_entries(t, f.out_held, a) == 0, "%v %v: the owned stage was left", point, replace)
+		if point == .Staged {
+			testing.expectf(t, placed_identity(f.holder) != {} && count_entries(t, f.holder, a) == 0, "%v: the substitute was written", replace)
+		} else {
+			testing.expectf(t, kept_as(f.holder_stage, f.decoy, SENTINEL), "%v: the decoy", replace)
+		}
+	}
+}
+
+// What another writer does around the removal of the private directory.
+@(private = "file")
+Holder_Fault :: struct {
+	substitute, occupy: bool,
+	substituted:        int,
+	name:               [64]u8, // the private directory's name, NUL padded
+	identity:           [2]u64, // device and inode of the substitute
+}
+
+@(private = "file")
+object_at :: proc(dir: posix.FD, name: cstring) -> [2]u64 {
+	st: posix.stat_t
+	if posix.fstatat(dir, name, &st, {.SYMLINK_NOFOLLOW}) != .OK {return {}}
+	return {u64(u32(st.st_dev)), u64(st.st_ino)}
+}
+
+@(private = "file")
+holder_hook :: proc(f: ^Holder_Fault) -> Write_Hook {
+	return {holder = {
+		data = f,
+		before = proc(data: rawptr, dir: posix.FD, name: cstring) {
+			f := (^Holder_Fault)(data)
+			copy(f.name[:len(f.name) - 1], string(name))
+			if f.substitute && posix.renameat(dir, name, dir, "held") == .OK && posix.mkdirat(dir, name, {.IRUSR, .IWUSR, .IXUSR}) == .OK {
+				f.identity = object_at(dir, name)
+				f.substituted += 1
+			}
+		},
+		restore = proc(data: rawptr, dir: posix.FD, name: cstring) {
+			f := (^Holder_Fault)(data)
+			if f.occupy && posix.mkdirat(dir, name, {.IRUSR, .IWUSR, .IXUSR}) == .OK {f.substituted += 1}
+		},
+	}}
+}
+
+// Whether some entry of dir is the object with this identity.
+@(private = "file")
+holds_object :: proc(dir: string, identity: [2]u64, a: mem.Allocator) -> bool {
+	entries, err := os.read_all_directory_by_path(dir, a)
+	if err != nil || identity == {} {return false}
+	for entry in entries {
+		path := child_path(dir, entry.name, a) or_return
+		info, stat_err := os.lstat(path, a)
+		if stat_err == nil && u64(info.inode) == identity[1] {return true}
+	}
+	return false
+}
+
+// The unrelated file of another writer in the private directory.
+@(private = "file")
+Contents :: struct {
+	a:            mem.Allocator,
+	holder, keep: string, // lifetime: in `a`
+	identity:     [2]u128,
+}
+
+// Only the verified empty private directory is removed. A directory put at its
+// name, contents of another writer and a directory below a parent that others
+// may change are all left.
+@(private = "file")
+publish_removes_only_its_own_directory :: proc(t: ^testing.T, a: mem.Allocator) {
+	data := transmute([]u8)string("payload")
+	for occupy in ([]bool{false, true}) {
+		dir := private_directory(t, a)
+		if dir == "" {
+			return
+		}
+		defer os.remove_all(dir)
+		f := Holder_Fault{substitute = true, occupy = occupy}
+		_, got := publish(dir, "f", data, false, a, holder_hook(&f))
+		testing.expect_value(t, got, Fault.None)
+		testing.expect_value(t, text_of(dir, "f", a), "payload")
+		if !testing.expect_value(t, f.substituted, 2 if occupy else 1) {return}
+		// The file, the moved directory, the substitute and, when the name was
+		// taken again, its new occupant.
+		testing.expect_value(t, count_entries(t, dir, a), 4 if occupy else 3)
+		testing.expectf(t, holds_object(dir, f.identity, a), "occupy=%v: the substitute is gone", occupy)
+		named, joined := child_path(dir, string(cstring(raw_data(f.name[:]))), a)
+		if !testing.expect(t, joined) {return}
+		now := placed_identity(named)
+		testing.expectf(t, now != {} && (u64(now[1]) == f.identity[1]) == !occupy, "occupy=%v: the name", occupy)
+	}
+
+	// Contents of another writer keep the directory, without the owned stage.
+	dir := private_directory(t, a)
+	if dir == "" {
+		return
+	}
+	defer os.remove_all(dir)
+	contents := Contents{a = a}
+	_, kept := publish(dir, "f", data, false, a, {
+		data = &contents,
+		staged = proc(data: rawptr, path: string) {
+			f := (^Contents)(data)
+			holder, err := strings.clone(path, f.a)
+			keep, joined := child_path(path, "keep", f.a)
+			if err != nil || len(holder) != len(path) || !joined {return}
+			f.holder, f.keep = holder, keep
+			f.identity = place_rival(keep, SENTINEL)
+		},
+	})
+	testing.expect_value(t, kept, Fault.None)
+	if !testing.expect(t, contents.identity != {}, "nothing was placed") {return}
+	testing.expect_value(t, count_entries(t, dir, a), 2)
+	testing.expect_value(t, count_entries(t, contents.holder, a), 1)
+	testing.expect(t, kept_as(contents.keep, contents.identity, SENTINEL))
+
+	// Others may change names in an open directory without the sticky bit.
+	Row :: struct {
+		mode:    posix.mode_t,
+		entries: int,
+	}
+	rows := []Row{
+		{{.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IWGRP, .IXGRP}, 2},
+		{{.IRUSR, .IWUSR, .IXUSR, .IROTH, .IWOTH, .IXOTH}, 2},
+		{{.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IWGRP, .IXGRP, .ISVXT}, 1},
+	}
+	for row in rows {
+		shared := private_directory(t, a)
+		if shared == "" {
+			return
+		}
+		defer os.remove_all(shared)
+		cshared, err := strings.clone_to_cstring(shared, a)
+		if !testing.expect(t, err == nil && posix.chmod(cshared, row.mode) == .OK) {return}
+		_, got := publish(shared, "f", data, false, a)
+		testing.expect_value(t, got, Fault.None)
+		testing.expectf(t, count_entries(t, shared, a) == row.entries, "%v", row.mode)
+		testing.expect_value(t, text_of(shared, "f", a), "payload")
+	}
+}
+
+// What the write steps of one publish do, and what another writer puts inside the
+// private staging directory while it runs.
+@(private = "file")
+Write_Fault :: struct {
+	rival:                                  bool, // takes the name before the open
+	unidentified:                           bool, // takes it after the open, and the look fails
+	swap:                                   bool, // takes it between the look and the capture
+	compete:                                bool, // and again before the capture is restored
+	changed:                                bool, // takes it just before publication
+	relink:                                 bool, // links final to the consumed name
+	short_write, failed_sync, failed_close: bool,
+	writes, links:                          int,
+	a:                                      mem.Allocator,
+	path, holder:                           string, // the staged file and its directory, in `a`
+	opened:                                 posix.FD,
+	opened_inode:                           u64,
+	placed, competitor:                     [2]u128, // device and inode
+}
+
+@(private = "file")
+placed_identity :: proc(path: string) -> [2]u128 {
+	info, err := os.lstat(path, context.temp_allocator)
+	return {u128(info.device), u128(info.inode)} if err == nil else {}
+}
+
+// A file of another writer at path, which is free.
+@(private = "file")
+place_rival :: proc(path, text: string) -> [2]u128 {
+	return placed_identity(path) if write_new(path, transmute([]u8)text) else {}
+}
+
+@(private = "file")
+faulty_write_hook :: proc(f: ^Write_Fault) -> Write_Hook {
+	return {
+		data = f,
+		staged = proc(data: rawptr, path: string) {
+			f := (^Write_Fault)(data)
+			holder, err := strings.clone(path, f.a)
+			staged, joined := child_path(path, "stage", f.a)
+			if err != nil || len(holder) != len(path) || !joined {return}
+			f.holder, f.path = holder, staged
+		},
+		open = proc(data: rawptr, path: string) {
+			f := (^Write_Fault)(data)
+			if f.rival {f.placed = place_rival(path, SENTINEL)}
+		},
+		identify = proc(data: rawptr, path: string, fd: posix.FD) -> bool {
+			f := (^Write_Fault)(data)
+			if !f.unidentified {return true}
+			f.opened = fd
+			st: posix.stat_t
+			if posix.fstat(f.opened, &st) == .OK {f.opened_inode = u64(st.st_ino)}
+			if os.remove(path) == nil {f.placed = place_rival(path, SENTINEL)}
+			return false
+		},
+		write = proc(data: rawptr, fd: posix.FD, bytes: []u8) -> int {
+			f := (^Write_Fault)(data)
+			f.writes += 1
+			if f.short_write && f.writes > 1 {return 0}
+			return int(posix.write(fd, raw_data(bytes), 1 if f.short_write else uint(len(bytes))))
+		},
+		sync = proc(data: rawptr, fd: posix.FD) -> bool {
+			return posix.fsync(fd) == .OK && !(^Write_Fault)(data).failed_sync
+		},
+		close = proc(data: rawptr, fd: posix.FD) -> bool {
+			return posix.close(fd) == .OK && !(^Write_Fault)(data).failed_close
+		},
+		publish = proc(data: rawptr, temporary: string) {
+			f := (^Write_Fault)(data)
+			if f.changed && os.remove(temporary) == nil {f.placed = place_rival(temporary, SENTINEL)}
+		},
+		published = proc(data: rawptr, temporary, final: string) {
+			f := (^Write_Fault)(data)
+			if f.relink && os.link(final, temporary) == nil {f.links += 1}
+		},
+		removal = {
+			data = f,
+			before = proc(data: rawptr, dir: posix.FD, name: cstring) {
+				f := (^Write_Fault)(data)
+				if f.swap && os.remove(f.path) == nil {f.placed = place_rival(f.path, SENTINEL)}
+			},
+			restore = proc(data: rawptr, dir: posix.FD, name: cstring) {
+				f := (^Write_Fault)(data)
+				if f.compete {f.competitor = place_rival(f.path, "competitor")}
+			},
+		},
+	}
+}
+
+// The file still is the one placed, with its bytes.
+@(private = "file")
+kept_as :: proc(path: string, placed: [2]u128, text: string) -> bool {
+	if path == "" || placed == {} {return false}
+	content, err := os.read_entire_file(path, context.temp_allocator)
+	return placed_identity(path) == placed && err == nil && string(content) == text
+}
+
+// A file another writer put in the staging directory is neither published nor
+// removed, whenever it arrives. A temporary this publish made is removed after
+// each failed step. A consumed name is never removed again, and the healthy link
+// and replace leave one file.
+@(private = "file")
+publish_removes_only_its_own_temporary :: proc(t: ^testing.T, a: mem.Allocator) {
+	dir := private_directory(t, a)
+	if dir == "" {
+		return
+	}
+	defer os.remove_all(dir)
+	data := transmute([]u8)string("release bytes")
+	for row in ([]Write_Fault{{short_write = true}, {failed_sync = true}, {failed_close = true}}) {
+		fault := row
+		fault.a = a
+		_, got := publish(dir, "f", data, false, a, faulty_write_hook(&fault))
+		testing.expect_value(t, got, Fault.Write)
+		testing.expectf(t, count_entries(t, dir, a) == 0, "%v: something was left", row)
+	}
+	for row, index in ([]Write_Fault{
+		{rival = true},
+		{unidentified = true},
+		{failed_sync = true, swap = true},
+		{failed_sync = true, swap = true, compete = true},
+		{changed = true},
+	}) {
+		fault := row
+		fault.a = a
+		_, got := publish(dir, "f", data, false, a, faulty_write_hook(&fault))
+		testing.expectf(t, got == (.Changed if row.changed else .Write), "row %d: %v", index, got)
+		// Only the staging directory is left: nothing was published.
+		if !testing.expectf(t, fault.path != "" && count_entries(t, dir, a) == 1, "row %d: entries", index) {return}
+		staging := fault.holder
+		if !testing.expectf(t, staging != "", "row %d: no staging path", index) {return}
+		if row.compete {
+			aside, joined := child_path(staging, ".gone", a)
+			if !testing.expect(t, joined) {return}
+			testing.expectf(t, kept_as(aside, fault.placed, SENTINEL), "row %d: the captured rival changed", index)
+			testing.expectf(t, kept_as(fault.path, fault.competitor, "competitor"), "row %d: the competitor changed", index)
+		} else {
+			testing.expectf(t, kept_as(fault.path, fault.placed, SENTINEL), "row %d: the rival was replaced or removed", index)
+		}
+		if row.unidentified {
+			now: posix.stat_t
+			testing.expectf(t, fault.opened_inode != 0 && (posix.fstat(fault.opened, &now) != .OK || u64(now.st_ino) != fault.opened_inode), "row %d: left open", index)
+		}
+		// The next publish finds the name taken and leaves it alone.
+		_, taken := publish(dir, "f", data, false, a)
+		testing.expect_value(t, taken, Fault.Write)
+		if !testing.expect(t, os.remove_all(staging) == nil) {return}
+	}
+
+	healthy := Write_Fault{a = a}
+	_, linked := publish(dir, "f", data, false, a, faulty_write_hook(&healthy))
+	testing.expect_value(t, linked, Fault.None)
+	testing.expect_value(t, count_entries(t, dir, a), 1)
+	_, replaced := publish(dir, "f", transmute([]u8)string("newer bytes"), true, a)
+	testing.expect_value(t, replaced, Fault.None)
+	testing.expect_value(t, text_of(dir, "f", a), "newer bytes")
+	testing.expect_value(t, count_entries(t, dir, a), 1)
+
+	// After the rename the old name is not ours, also when it names the same file.
+	relinked := Write_Fault{relink = true, a = a}
+	_, again := publish(dir, "f", transmute([]u8)string("third bytes"), true, a, faulty_write_hook(&relinked))
+	testing.expect_value(t, again, Fault.None)
+	final, final_joined := child_path(dir, "f", a)
+	if !testing.expect(t, final_joined && relinked.path != "") {return}
+	testing.expect_value(t, relinked.links, 1)
+	testing.expect(t, kept_as(relinked.path, placed_identity(final), "third bytes"), "the recreated name was removed")
+	testing.expect_value(t, text_of(dir, "f", a), "third bytes")
 }
 
 @(test)
@@ -330,7 +986,39 @@ publish_replaces_stable :: proc(t: ^testing.T) {
 Swap :: struct {
 	bin, variant: string,
 	remove:       bool,
+	disk:         Disk,
 	called:       int,
+	changed:      int, // programs removed, and replaced unless remove
+}
+
+// The hook ran once and finished with both programs.
+@(private = "file")
+swap_done :: proc(swap: ^Swap) -> bool {
+	return swap.called == 1 && swap.changed == 2
+}
+
+// Refuses one removal or one placement of the swap, 1-based, 0 none.
+@(private = "file")
+Swap_Fault :: struct {
+	removes, creates:         int,
+	fail_remove, fail_create: int,
+}
+
+@(private = "file")
+swap_fault_disk :: proc(f: ^Swap_Fault) -> Disk {
+	return {
+		data = f,
+		remove = proc(data: rawptr, path: string) -> bool {
+			f := (^Swap_Fault)(data)
+			f.removes += 1
+			return f.removes != f.fail_remove && os.remove(path) == nil
+		},
+		create = proc(data: rawptr, path: string, content: []u8) -> bool {
+			f := (^Swap_Fault)(data)
+			f.creates += 1
+			return f.creates != f.fail_create && write_new(path, content, {.Read_User, .Write_User, .Execute_User})
+		},
+	}
 }
 
 // Puts both programs of a fixture variant into bin, as new executable files. An
@@ -356,16 +1044,14 @@ swap_inputs :: proc(data: rawptr) {
 	for program in ([]string{"noko", "noko-storage"}) {
 		// An empty directory would name a program at the filesystem root.
 		target, joined := child_path(swap.bin, program, context.temp_allocator)
-		if !joined {return}
-		os.remove(target)
-		if swap.remove {
-			continue
+		if !joined || !disk_remove(swap.disk, target) {return}
+		if !swap.remove {
+			source, source_err := strings.concatenate({FIXTURES, "/", swap.variant, "/", program}, context.temp_allocator)
+			if source_err != nil || len(source) != len(FIXTURES) + len(swap.variant) + len(program) + 2 {return}
+			content, loaded := disk_load(swap.disk, source, context.temp_allocator)
+			if !loaded || !disk_create(swap.disk, target, content) {return}
 		}
-		source_buffer: [2048]u8
-		source := fmt.bprintf(source_buffer[:], "%s/%s/%s", FIXTURES, swap.variant, program)
-		if content, err := os.read_entire_file(source, context.temp_allocator); err == nil {
-			write_new(target, content, {.Read_User, .Write_User, .Execute_User})
-		}
+		swap.changed += 1
 	}
 }
 
@@ -399,13 +1085,19 @@ swap_after_capture_probes_the_captured_bytes :: proc(t: ^testing.T) {
 		remove:          bool,
 		code:            int,
 		entries:         int,
+		fault:           Swap_Fault,
+		changed:         int,
 	}
 	rows := []Row{
 		// The wrong version was captured: the right one appearing later is not used.
-		{captured = "0.2.0", later = "0.1.0", code = EXIT_FAILED, entries = 0},
-		{captured = "0.1.0", later = "0.2.0", code = EXIT_OK, entries = 2},
+		{captured = "0.2.0", later = "0.1.0", code = EXIT_FAILED, entries = 0, changed = 2},
+		{captured = "0.1.0", later = "0.2.0", code = EXIT_OK, entries = 2, changed = 2},
 		// This program answers only when its sibling is beside the program started.
-		{captured = "sibling", remove = true, code = EXIT_OK, entries = 2},
+		{captured = "sibling", remove = true, code = EXIT_OK, entries = 2, changed = 2},
+		// The archive is the expected one, yet the setup did not change the inputs
+		// and the verdict must say so.
+		{captured = "0.1.0", later = "0.2.0", code = EXIT_OK, entries = 2, fault = {fail_remove = 1}},
+		{captured = "0.1.0", later = "0.2.0", code = EXIT_OK, entries = 2, fault = {fail_create = 2}, changed = 1},
 	}
 	for row, i in rows {
 		bin := fmt.aprintf("%s/bin%d", dir, i, allocator = a)
@@ -415,13 +1107,15 @@ swap_after_capture_probes_the_captured_bytes :: proc(t: ^testing.T) {
 		   !testing.expect(t, place_programs(bin, row.captured, a)) {
 			return
 		}
-		swap := Swap{bin = bin, variant = row.later, remove = row.remove}
+		fault := row.fault
+		swap := Swap{bin = bin, variant = row.later, remove = row.remove, disk = swap_fault_disk(&fault)}
 		args, _, parsed := parse_args({"archive", "--catalog", "packaging/homebrew/units.toml", "--unit", "noko", "--version", "0.1.0", "--bin-dir", bin, "--out-dir", out})
 		testing.expect(t, parsed)
 		args.workspace = ws
 		code := run_archive(args, a, {data = &swap, call = swap_inputs})
 		testing.expectf(t, code == row.code, "row %d: exit %d", i, code)
-		testing.expect_value(t, swap.called, 1)
+		testing.expectf(t, swap.called == 1 && swap.changed == row.changed, "row %d: %d calls, %d changed", i, swap.called, swap.changed)
+		testing.expectf(t, swap_done(&swap) == (row.fault == Swap_Fault{}), "row %d: verdict", i)
 		testing.expectf(t, count_entries(t, out, a) == row.entries, "row %d: entries", i)
 		testing.expectf(t, count_entries(t, ws, a) == 0, "row %d: the workspace is not empty", i)
 		if row.code != EXIT_OK {
@@ -445,6 +1139,70 @@ swap_after_capture_probes_the_captured_bytes :: proc(t: ^testing.T) {
 		name, name_err := packaging.archive_name(u, "0.1.0", host_target(), a)
 		testing.expect(t, archive_err == .None && name_err == .None)
 		testing.expect(t, text_of(out, name, a) == string(expected), "the archive does not hold the captured bytes")
+	}
+	archive_budget_bounds_each_read(t, dir, a)
+}
+
+// The program reads and the hooks of one archive run under a reduced budget.
+@(private = "file")
+Budget :: struct {
+	backing:                 mem.Allocator,
+	sizes:                   [2]int, // one more than each program, as it is allocated
+	reads:                   int,
+	captured, staged, started: int,
+}
+
+@(private = "file")
+budget_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	self := (^Budget)(data)
+	if mode == .Alloc && loc.procedure == "read_bounded" && (size == self.sizes[0] || size == self.sizes[1]) {
+		self.reads += 1
+	}
+	return self.backing.procedure(self.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+// An exact fit is accepted. One byte less is refused before the program that
+// does not fit is allocated, and before any hook or later program.
+@(private = "file")
+archive_budget_bounds_each_read :: proc(t: ^testing.T, dir: string, a: mem.Allocator) {
+	bin, bin_made := private_child(dir, "budget-bin", a)
+	if !testing.expect(t, bin_made) || !testing.expect(t, place_programs(bin, "0.1.0", a)) {
+		return
+	}
+	sizes: [2]int
+	for program, at in ([2]string{"noko", "noko-storage"}) {
+		path, joined := child_path(bin, program, a)
+		info, err := os.lstat(path, a)
+		if !testing.expect(t, joined && err == nil && info.size > 0) {return}
+		sizes[at] = int(info.size)
+	}
+	Row :: struct {
+		budget, code, reads, hooks: int,
+	}
+	for row, i in ([]Row{
+		{sizes[0] + sizes[1], EXIT_OK, 2, 1},
+		{sizes[0] + sizes[1] - 1, EXIT_FAILED, 1, 0},
+		{sizes[0] - 1, EXIT_FAILED, 0, 0},
+	}) {
+		out, out_made := private_child(dir, fmt.aprintf("budget-out%d", i, allocator = a), a)
+		ws, ws_made := private_child(dir, fmt.aprintf("budget-ws%d", i, allocator = a), a)
+		if !testing.expect(t, out_made && ws_made) {return}
+		seen := Budget{backing = a, sizes = {sizes[0] + 1, sizes[1] + 1}}
+		args, _, parsed := parse_args({"archive", "--catalog", "packaging/homebrew/units.toml", "--unit", "noko", "--version", "0.1.0", "--bin-dir", bin, "--out-dir", out})
+		testing.expect(t, parsed)
+		args.workspace = ws
+		hooks := Capture_Hook{
+			data = &seen,
+			call = proc(data: rawptr) {(^Budget)(data).captured += 1},
+			staged = proc(data: rawptr, stage: string) {(^Budget)(data).staged += 1},
+			launched = proc(data: rawptr, stage: string) {(^Budget)(data).started += 1},
+		}
+		code := run_archive(args, mem.Allocator{budget_proc, &seen}, hooks, row.budget)
+		testing.expectf(t, code == row.code, "row %d: exit %d", i, code)
+		testing.expectf(t, seen.reads == row.reads, "row %d: %d programs read", i, seen.reads)
+		testing.expectf(t, seen.captured == row.hooks && seen.staged == row.hooks && (seen.started > 0) == (row.hooks == 1), "row %d: hooks %v", i, seen)
+		testing.expectf(t, count_entries(t, out, a) == (2 if row.code == EXIT_OK else 0), "row %d: entries", i)
+		testing.expectf(t, count_entries(t, ws, a) == 0, "row %d: the workspace is not empty", i)
 	}
 }
 

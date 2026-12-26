@@ -82,7 +82,13 @@ memory_failure :: proc() -> (int, string, string) {
 @(private)
 run_validate :: proc(c: Command, cwd: string) -> (int, string, string) {
 	if len(c.operands) != 1 {return failure("expected one package argument")}
+	// A reply built from a shortened object, order or text is refused whole.
+	// lifetime: latch is this frame; only strings in the backing allocator leave.
+	latch := Latch{backing = context.allocator}
+	context.allocator = latch_allocator(&latch)
+	context.temp_allocator = context.allocator
 	path, problem := typed_path(cwd, c.operands[0])
+	if latch.failed {return memory_failure()}
 	if problem != "" {return failure(problem)}
 	p: Package
 	err: string
@@ -91,12 +97,17 @@ run_validate :: proc(c: Command, cwd: string) -> (int, string, string) {
 	} else {
 		p, err = validate_package(path)
 	}
+	if latch.failed {return memory_failure()}
 	if err != "" {return failure(err)}
-	if !c.json {
-		return 0, fmt.aprintf("%s %s %s\n", p.manifest.name, p.manifest.version, p.digest), ""
+	out: string
+	if c.json {
+		v := object({"digest", "name", "version"}, {str(p.digest), str(p.manifest.name), str(p.manifest.version)})
+		out = strings.concatenate({encode_json(v), "\n"})
+	} else {
+		out = fmt.aprintf("%s %s %s\n", p.manifest.name, p.manifest.version, p.digest)
 	}
-	v := object({"digest", "name", "version"}, {str(p.digest), str(p.manifest.name), str(p.manifest.version)})
-	return 0, strings.concatenate({encode_json(v), "\n"}), ""
+	if latch.failed {return memory_failure()}
+	return 0, out, ""
 }
 
 @(private)
@@ -154,10 +165,18 @@ run_read :: proc(c: Command, cwd, home: string) -> (int, string, string) {
 			if view.unsupported_case(value) {return failure("unsupported filter value")}
 		}
 	}
+	// Rows, evidence and the printed text are lost silently when an allocation
+	// fails, so neither sample is compared or printed once one did.
+	// lifetime: latch is this frame; only strings in the backing allocator leave.
+	latch := Latch{backing = context.allocator}
+	context.allocator = latch_allocator(&latch)
+	context.temp_allocator = context.allocator
 	first, err := collect(c, cwd, home)
+	if latch.failed {return memory_failure()}
 	if err != "" {return failure(err)}
 	interrupt_point("read")
 	again, problem := collect(c, cwd, home)
+	if latch.failed {return memory_failure()}
 	if problem != "" {return failure(problem)}
 	reason: view.Reason = .None if first.stamp == again.stamp else .Evidence_Changed
 	previous: []view.Row
@@ -182,6 +201,7 @@ run_read :: proc(c: Command, cwd, home: string) -> (int, string, string) {
 		if c.verb == .List && len(rows) == 0 {strings.write_string(&b, "no packages found\n")}
 		for r in rows {fmt.sbprintf(&b, "%s\t%s\n", r.name, r.version)}
 	}
+	if latch.failed {return memory_failure()}
 	return 0, strings.to_string(b), ""
 }
 

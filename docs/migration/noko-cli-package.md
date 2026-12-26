@@ -250,11 +250,11 @@ Errors go to standard error as `noko-release: error: <name>: <subject>`, where t
 
 **Stage removal** happens before anything is published and on every outcome. Only files and the empty directory that this command created, confirmed by identity after capturing each under another name, are removed. Anything else, such as a replacement or an unexpected child, is left in place and reported as `noko-release: warning: stage retained: <path>` or `stage moved or changed, location unknown: <path>`. A removal that leaves something fails the command with `cleanup`, unless an earlier failure is already being reported. The output directory receives only the two publications.
 
-**Publishing** (`publish(dir, name, data, replace) -> (Outcome, Fault)`): write `.<name>.<pid>.tmp` with `Create` and `Excl`, loop over short writes, `sync`, `close`, and check each result.
+**Publishing** (`publish(dir, name, data, replace) -> (Outcome, Fault)`): `name` is one plain component. Open `dir` once and hold it through comparison and publication. Make the private directory `.<name>.<pid>.tmp` (mode 0700) below it, hold it, and create `stage` in it with `O_CREAT`, `O_EXCL` and `O_NOFOLLOW`; loop over short writes, `fsync`, `close`, and check each result. Every step after the two opens goes through the held descriptors, never through a reconstructed path.
 
-- `replace = false`: `os.link` it to the final name, which cannot overwrite. If the name exists, compare it with the new bytes: equal is `unchanged`, different is `exists`.
-- `replace = true`: an equal existing file is `unchanged`; else `os.rename`. Only the stable formula uses it.
-- The temporary name is removed on every path.
+- `replace = false`: `linkat` the staged file to the final name, which cannot overwrite. If the name exists, compare it with the new bytes: equal is `unchanged`, different is `exists`. Equal means a regular file seen without following a link, the same device and inode once opened, the expected size, the same bytes and then end of file, so a file that is exchanged or grows during the comparison is not equal. A compared file that does not close is reported as a warning.
+- `replace = true`: an equal existing file is `unchanged` and nothing is staged; else `renameat`. Only the stable formula uses it.
+- The staged file is removed on every path that did not consume it. The private directory is removed only as a verified empty directory captured under an unused name. Where another user may change names in the output directory (group or other write without the sticky bit, or another owner), it is left and reported as `noko-release: warning: staging retained: <path>`.
 
 `archive` publishes the archive first and the checksum file second. After a crash between them, a repeat with the same programs finds the archive unchanged and adds the checksum. `formula` refuses a missing checksum file. A checksum file is `<hex>  <archive name>` and LF, which `shasum -a 256 -c` accepts.
 

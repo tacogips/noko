@@ -7,8 +7,6 @@ package main
 // docs/migration/noko-workflow-convert.md.
 
 import "base:runtime"
-import "core:crypto"
-import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
@@ -264,23 +262,27 @@ open_output :: proc(path: string, a: mem.Allocator) -> (fd: i32, ok: bool) {
 
 // One exclusive rename of a synced staged file. None on success.
 @(private = "file")
-publish :: proc(dir: i32, leaf: cstring, bytes: []u8, a: mem.Allocator) -> wc.Code {
-	nonce: [8]u8
-	crypto.rand_bytes(nonce[:])
-	stage := fmt.caprintf("%s%02x%02x%02x%02x%02x%02x%02x%02x", STAGE_PREFIX, nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7], allocator = a)
-	if stage == nil {
+publish :: proc(dir: i32, output: string, leaf: cstring, bytes: []u8) -> wc.Code {
+	holder, holding := private_dir_open(dir, STAGE_PREFIX)
+	if !holding {
 		return .Write_Failed
 	}
-	if !write_new_file(dir, stage, bytes) {
-		_ = posix.unlinkat(posix.FD(dir), stage, {})
-		return .Write_Failed
+	code := wc.Code.Write_Failed
+	staged, complete := create_new_file(holder.fd, PRIVATE_STAGE, bytes)
+	if complete && still_at(holder.fd, PRIVATE_STAGE, staged) {
+		if dc_renameatx(holder.fd, PRIVATE_STAGE, dir, leaf, RENAME_EXCL) == 0 {
+			code = .None
+		} else if posix.errno() == .EEXIST {
+			code = .Output_Exists
+		}
 	}
-	if dc_renameatx(dir, stage, dir, leaf, RENAME_EXCL) == 0 {
-		return .None
+	if code != .None {
+		_ = remove_new_file(holder.fd, PRIVATE_STAGE, staged)
 	}
-	exists := posix.errno() == .EEXIST
-	_ = posix.unlinkat(posix.FD(dir), stage, {})
-	return .Output_Exists if exists else .Write_Failed
+	if !private_dir_close(&holder) {
+		report_left("conversion staging", output, &holder)
+	}
+	return code
 }
 
 // Write every converted result. synced is false when the directory could not be
@@ -298,7 +300,7 @@ write_results :: proc(dir: i32, path: string, results: []wc.Result, a: mem.Alloc
 		if name_error != nil || file_error != nil || leaf_error != nil {
 			return true, false
 		}
-		code := publish(dir, leaf, result.bytes, a)
+		code := publish(dir, path, leaf, result.bytes)
 		if code != .None {
 			if !wc.refuse_result(&result, code, name) {
 				return true, false
