@@ -38,7 +38,7 @@ NOT_JSON :: "only JSON workflow definitions are supported"
 NO_MEMORY :: "not enough memory to import"
 
 // One definition file to load. name is the path that diagnostics report.
-@(private = "file")
+@(private)
 Source :: struct {
 	name, file: string,
 }
@@ -239,31 +239,6 @@ add_source :: proc(sources: ^[dynamic]Source, name, file: string) -> (diagnostic
 	return ""
 }
 
-// A bundle holds workflow.json and nothing else, because the catalog stores one
-// self-contained document. Nothing is dropped silently.
-@(private = "file")
-check_bundle :: proc(fd: i32, path: string, names: []string, a: mem.Allocator) -> (diagnostic: string) {
-	for name in names {
-		c_name, c_error := strings.clone_to_cstring(name, a)
-		if c_error != nil {
-			return NO_MEMORY
-		}
-		st: posix.stat_t
-		if posix.fstatat(posix.FD(fd), c_name, &st, {.SYMLINK_NOFOLLOW}) != .OK {
-			return cannot_inspect(diagnose(a, path, "/", name), a)
-		}
-		if posix.S_ISLNK(st.st_mode) {
-			return diagnose(a, "import directory contains symlink: ", path, "/", name)
-		}
-	}
-	for name in names {
-		if name != BUNDLE_FILE {
-			return load_failure(path, diagnose(a, "the catalog cannot store '", name, "'"), a)
-		}
-	}
-	return ""
-}
-
 // The mode of one entry below fd without following it. A missing entry is zero.
 @(private)
 entry_mode :: proc(fd: i32, name: cstring) -> (mode: posix.mode_t, ok: bool) {
@@ -274,77 +249,231 @@ entry_mode :: proc(fd: i32, name: cstring) -> (mode: posix.mode_t, ok: bool) {
 	return st.st_mode, true
 }
 
-// One level of a directory that is not itself a bundle.
+// darwin's d_name, without its NUL.
 @(private = "file")
-scan_directory :: proc(fd: i32, path: string, names: []string, sources: ^[dynamic]Source, a: mem.Allocator) -> (diagnostic: string) {
-	found := 0
-	for name in names {
-		full, full_error := strings.concatenate({path, "/", name}, a)
-		c_name, c_error := strings.clone_to_cstring(name, a)
-		if full_error != nil || c_error != nil {
-			return NO_MEMORY
-		}
-		mode, ok := entry_mode(fd, c_name)
-		if !ok {
-			return cannot_inspect(full, a)
-		}
-		switch {
-		case posix.S_ISLNK(mode):
-			return diagnose(a, "import directory contains symlink: ", full)
-		case posix.S_ISREG(mode):
-			kind := workflowcli.import_name(name)
-			if kind == .Ignored {
-				continue
-			}
-			if kind == .Unsupported {
-				return load_failure(full, NOT_JSON, a)
-			}
-			if refused := add_source(sources, full, full); refused != "" {
-				return refused
-			}
-		case posix.S_ISDIR(mode):
-			child := i32(posix.openat(posix.FD(fd), c_name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
-			if child < 0 {
-				return cannot_inspect(full, a)
-			}
-			defer _ = posix.close(posix.FD(child))
-			inner, inner_ok := entry_mode(child, BUNDLE_FILE)
-			if !inner_ok {
-				return cannot_inspect(full, a)
-			}
-			if posix.S_ISLNK(inner) {
-				return diagnose(a, "import directory contains symlink: ", full, "/", BUNDLE_FILE)
-			}
-			if !posix.S_ISREG(inner) {
-				continue
-			}
-			child_names, listed := entry_names(child, a)
-			if !listed {
-				return cannot_inspect(full, a)
-			}
-			if refused := check_bundle(child, full, child_names, a); refused != "" {
-				return refused
-			}
-			definition, definition_error := strings.concatenate({full, "/", BUNDLE_FILE}, a)
-			if definition_error != nil {
-				return NO_MEMORY
-			}
-			if refused := add_source(sources, full, definition); refused != "" {
-				return refused
-			}
-		case:
-			continue
-		}
-		found += 1
+NAME_BYTES :: 1023
+
+// One entry name held by value, so that a listing allocates nothing per entry.
+@(private = "file")
+Entry_Name :: struct {
+	size:  int,
+	bytes: [NAME_BYTES + 1]u8, // NUL ended
+}
+
+@(private = "file")
+entry_name :: proc(text: string) -> (name: Entry_Name, ok: bool) {
+	if len(text) > NAME_BYTES {return}
+	name.size = copy(name.bytes[:NAME_BYTES], text)
+	return name, true
+}
+
+// Both borrow the value they are given.
+@(private = "file")
+name_text :: proc(name: ^Entry_Name) -> string {return string(name.bytes[:name.size])}
+@(private = "file")
+name_c :: proc(name: ^Entry_Name) -> cstring {return cstring(raw_data(name.bytes[:]))}
+
+// A bundle holds workflow.json and nothing else, because the catalog stores one
+// self-contained document. Nothing is dropped silently. Of a bundle's entries
+// only the first bad one and the first extra one in byte order are kept.
+@(private = "file")
+Bundle_Scan :: struct {
+	fd:                  i32,
+	has_bad, bad_link:   bool, // bad: not inspectable, or a link
+	has_stray:           bool, // stray: any other name
+	bad, stray:          Entry_Name,
+}
+
+@(private = "file")
+visit_bundle_entry :: proc(ctx: rawptr, text: string) -> bool {
+	scan := (^Bundle_Scan)(ctx)
+	name := entry_name(text) or_return
+	st: posix.stat_t
+	seen := posix.fstatat(posix.FD(scan.fd), name_c(&name), &st, {.SYMLINK_NOFOLLOW}) == .OK
+	if (!seen || posix.S_ISLNK(st.st_mode)) && (!scan.has_bad || text < name_text(&scan.bad)) {
+		scan.has_bad, scan.bad_link, scan.bad = true, seen, name
 	}
-	if found == 0 {
-		return diagnose(a, "no workflow files or bundles found in '", path, "'")
+	if text != BUNDLE_FILE && (!scan.has_stray || text < name_text(&scan.stray)) {
+		scan.has_stray, scan.stray = true, name
+	}
+	return true
+}
+
+// false when the bundle could not be listed.
+@(private = "file")
+scan_bundle :: proc(fd: i32) -> (scan: Bundle_Scan, listed: bool) {
+	scan.fd = fd
+	listed = visit_entry_names(fd, visit_bundle_entry, &scan)
+	return
+}
+
+// A link or a failed look comes before an extra entry.
+@(private = "file")
+bundle_refusal :: proc(scan: ^Bundle_Scan, path: string, a: mem.Allocator) -> (diagnostic: string) {
+	if scan.has_bad {
+		full, full_error := strings.concatenate({path, "/", name_text(&scan.bad)}, a)
+		if full_error != nil {return NO_MEMORY}
+		if !scan.bad_link {return cannot_inspect(full, a)}
+		return diagnose(a, "import directory contains symlink: ", full)
+	}
+	if scan.has_stray {
+		return load_failure(path, diagnose(a, "the catalog cannot store '", name_text(&scan.stray), "'"), a)
 	}
 	return ""
 }
 
-// The sources of one argument, appended in name order.
 @(private = "file")
+Entry_Fault :: enum u8 {
+	None,
+	Uninspectable,
+	Link,
+	Not_Json,
+	Definition_Link, // the bundle's workflow.json is a link
+	Bundle,          // the bundle holds a bad or an extra entry
+}
+
+// One source of a listing, by name.
+@(private = "file")
+Kept :: struct {
+	name:   Entry_Name,
+	bundle: bool,
+}
+
+// What one level of a directory keeps: the sources that come first in byte
+// order, one more than the batch still takes as the witness of too many, and
+// the first failing entry. lifetime: kept is owned by the caller.
+@(private = "file")
+Directory_Scan :: struct {
+	fd:         i32,
+	kept:       []Kept,
+	count:      int,
+	fault:      Entry_Fault,
+	fault_name: Entry_Name,
+	bundle:     Bundle_Scan, // of the failing bundle
+}
+
+@(private = "file")
+note_fault :: proc(scan: ^Directory_Scan, name: ^Entry_Name, fault: Entry_Fault) -> bool {
+	if scan.fault != .None && name_text(name) >= name_text(&scan.fault_name) {return false}
+	scan.fault, scan.fault_name = fault, name^
+	return true
+}
+
+@(private = "file")
+keep_source :: proc(scan: ^Directory_Scan, name: ^Entry_Name, bundle: bool) {
+	text := name_text(name)
+	at := scan.count
+	for at > 0 && text < name_text(&scan.kept[at - 1].name) {at -= 1}
+	if at == len(scan.kept) {return}
+	scan.count = min(scan.count + 1, len(scan.kept))
+	copy(scan.kept[at + 1:scan.count], scan.kept[at:scan.count - 1])
+	scan.kept[at] = {name^, bundle}
+}
+
+@(private = "file")
+visit_source_entry :: proc(ctx: rawptr, text: string) -> bool {
+	scan := (^Directory_Scan)(ctx)
+	name := entry_name(text) or_return
+	mode, ok := entry_mode(scan.fd, name_c(&name))
+	switch {
+	case !ok:
+		note_fault(scan, &name, .Uninspectable)
+	case posix.S_ISLNK(mode):
+		note_fault(scan, &name, .Link)
+	case posix.S_ISREG(mode):
+		switch workflowcli.import_name(text) {
+		case .Ignored:
+		case .Unsupported:
+			note_fault(scan, &name, .Not_Json)
+		case .Json:
+			keep_source(scan, &name, false)
+		}
+	case posix.S_ISDIR(mode):
+		child := i32(posix.openat(posix.FD(scan.fd), name_c(&name), {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
+		if child < 0 {
+			note_fault(scan, &name, .Uninspectable)
+			return true
+		}
+		defer _ = posix.close(posix.FD(child))
+		inner, inner_ok := entry_mode(child, BUNDLE_FILE)
+		switch {
+		case !inner_ok:
+			note_fault(scan, &name, .Uninspectable)
+		case posix.S_ISLNK(inner):
+			note_fault(scan, &name, .Definition_Link)
+		case posix.S_ISREG(inner):
+			bundle, listed := scan_bundle(child)
+			switch {
+			case !listed:
+				note_fault(scan, &name, .Uninspectable)
+			case bundle.has_bad || bundle.has_stray:
+				if note_fault(scan, &name, .Bundle) {scan.bundle = bundle}
+			case:
+				keep_source(scan, &name, true)
+			}
+		}
+	}
+	return true
+}
+
+@(private = "file")
+fault_refusal :: proc(scan: ^Directory_Scan, path: string, a: mem.Allocator) -> (diagnostic: string) {
+	full, full_error := strings.concatenate({path, "/", name_text(&scan.fault_name)}, a)
+	if full_error != nil {return NO_MEMORY}
+	switch scan.fault {
+	case .Uninspectable:
+		return cannot_inspect(full, a)
+	case .Link:
+		return diagnose(a, "import directory contains symlink: ", full)
+	case .Not_Json:
+		return load_failure(full, NOT_JSON, a)
+	case .Definition_Link:
+		return diagnose(a, "import directory contains symlink: ", full, "/", BUNDLE_FILE)
+	case .Bundle:
+		return bundle_refusal(&scan.bundle, full, a)
+	case .None:
+	}
+	return ""
+}
+
+// One level of a directory that is not itself a bundle. It refuses what an
+// in order walk would refuse first.
+@(private = "file")
+scan_directory :: proc(fd: i32, path: string, sources: ^[dynamic]Source, a: mem.Allocator) -> (diagnostic: string) {
+	room := max(catalog.default_limits().max_items - len(sources), 0)
+	kept, kept_error := make([]Kept, room + 1, a)
+	if kept_error != nil {return NO_MEMORY}
+	defer delete(kept, a)
+	scan := Directory_Scan{fd = fd, kept = kept}
+	if !visit_entry_names(fd, visit_source_entry, &scan) {
+		return cannot_inspect(path, a)
+	}
+	too_many := scan.count == len(kept) &&
+		(scan.fault == .None || name_text(&kept[room].name) < name_text(&scan.fault_name))
+	if too_many {return TOO_MANY}
+	if scan.fault != .None {return fault_refusal(&scan, path, a)}
+	if scan.count == 0 {
+		return diagnose(a, "no workflow files or bundles found in '", path, "'")
+	}
+	for &source in kept[:scan.count] {
+		full, full_error := strings.concatenate({path, "/", name_text(&source.name)}, a)
+		if full_error != nil {return NO_MEMORY}
+		file := full
+		if source.bundle {
+			definition, definition_error := strings.concatenate({full, "/", BUNDLE_FILE}, a)
+			if definition_error != nil {return NO_MEMORY}
+			file = definition
+		}
+		if refused := add_source(sources, full, file); refused != "" {
+			return refused
+		}
+	}
+	return ""
+}
+
+// The sources of one argument, appended in name order. Only the selection is
+// held, however many entries a directory has.
+@(private)
 discover :: proc(cwd, argument: string, sources: ^[dynamic]Source, a: mem.Allocator) -> (diagnostic: string) {
 	path, valid := definition_cli_path(cwd, argument, a)
 	if !valid {
@@ -376,13 +505,16 @@ discover :: proc(cwd, argument: string, sources: ^[dynamic]Source, a: mem.Alloca
 		return cannot_inspect(path, a)
 	}
 	defer _ = posix.close(posix.FD(fd))
-	names, listed := entry_names(fd, a)
 	mode, mode_ok := entry_mode(fd, BUNDLE_FILE)
-	if !listed || !mode_ok {
+	if !mode_ok {
 		return cannot_inspect(path, a)
 	}
 	if posix.S_ISREG(mode) {
-		if refused := check_bundle(fd, path, names, a); refused != "" {
+		bundle, listed := scan_bundle(fd)
+		if !listed {
+			return cannot_inspect(path, a)
+		}
+		if refused := bundle_refusal(&bundle, path, a); refused != "" {
 			return refused
 		}
 		definition, definition_error := strings.concatenate({path, "/", BUNDLE_FILE}, a)
@@ -391,7 +523,7 @@ discover :: proc(cwd, argument: string, sources: ^[dynamic]Source, a: mem.Alloca
 		}
 		return add_source(sources, path, definition)
 	}
-	return scan_directory(fd, path, names, sources, a)
+	return scan_directory(fd, path, sources, a)
 }
 
 // Load and compile one source. The reason is empty on success.

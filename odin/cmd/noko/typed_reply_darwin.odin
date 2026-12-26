@@ -13,9 +13,14 @@ import gql "../../../vendor/odin-graphql/graphql"
 // Remember every allocation failure until the host decides whether to dispatch.
 // Check the latch before entering the owner even if the resolver returned data.
 // The latch forwards each call. Either allocator can release a returned buffer.
+// strict also remembers any other request for storage that returned none. An
+// unsupported resize is one: the runtime allocates and copies instead, but an
+// allocator that then refuses to release the old block fails the append, which
+// drops the value.
 Typed_Latch :: struct {
 	backing: mem.Allocator,
 	failed:  bool,
+	strict:  bool,
 }
 
 @(private = "file")
@@ -23,12 +28,18 @@ typed_latch_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment
 	latch := cast(^Typed_Latch)data
 	bytes, err := latch.backing.procedure(latch.backing.data, mode, size, alignment, old_memory, old_size, loc)
 	if err == .Out_Of_Memory { latch.failed = true }
+	if latch.strict && size > 0 {
+		#partial switch mode {
+		case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+			if err != nil || raw_data(bytes) == nil { latch.failed = true }
+		}
+	}
 	return bytes, err
 }
 
 // latch must stay at a stable address while the allocator is in use.
-typed_latch :: proc(latch: ^Typed_Latch, backing: mem.Allocator) -> mem.Allocator {
-	latch^ = {backing = backing}
+typed_latch :: proc(latch: ^Typed_Latch, backing: mem.Allocator, strict := false) -> mem.Allocator {
+	latch^ = {backing = backing, strict = strict}
 	return mem.Allocator{procedure = typed_latch_proc, data = latch}
 }
 

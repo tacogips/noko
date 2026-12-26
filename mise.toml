@@ -3063,6 +3063,7 @@ python -B "$deps" odin/storagecli --require odin/storage --forbid vendor --forbi
 python -B "$deps" odin/cmd/noko-storage --require odin/storage --require vendor/soko/odin/objectfs --forbid odin/storagecli --forbid odin/adapter --forbid odin/runhost
 python -B "$deps" odin/cmd/noko --require odin/storagecli
 work="$RAVEN_RUN_DIR"
+python -B tests/test_completion/check.py
 # Pure decisions: Lean with controls, native tests, Quint, replay and mutants.
 python -B tests/storage_soko/proofs/check.py
 # Package tests with exact counts, memory tracking and one thread, checked and speed.
@@ -3073,9 +3074,10 @@ for mode in $check_modes; do
   out=$(odin test odin/storagecli -vet -vet-packages:storagecli,storage -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/storagecli-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
   echo "$out" | grep -Eq "Finished 23 tests"
-  out=$(odin test odin/cmd/noko-storage -vet -vet-packages:main,storage -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/noko-storage-test-$mode" 2>&1) || { echo "$out"; exit 1; }
+  status=0
+  out=$(odin test odin/cmd/noko-storage -vet -vet-packages:main,storage -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/noko-storage-test-$mode" 2>&1) || status=$?
   echo "$out"
-  echo "$out" | grep -Eq "Finished 30 tests"
+  printf '%s\n' "$out" | python3 -B scripts/test_completion.py 30 "$status"
 done
 # Real host and worker over private synthetic directories. Checked pair, then the speed pair from build:noko.
 mkdir "$work/none"
@@ -5325,10 +5327,12 @@ python -B "$deps" odin/specialisthost --require odin/specialist --forbid odin/cm
 .raven/raven lean prove odin/specialist/proofs/Specialist.lean
 .raven/raven quint check odin/specialist/model.qnt
 .raven/raven quint check odin/specialist/service.qnt
+python -B tests/test_completion/check.py
 for mode in $check_modes; do
-  out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES=main.queued_work_storage_failures_lose_no_plan_and_run_nothing,main.queued_work_refusals_are_skipped_only_on_request -out:"$RAVEN_RUN_DIR/specialist-cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
+  status=0
+  out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES=main.queued_work_storage_failures_lose_no_plan_and_run_nothing,main.queued_work_refusals_are_skipped_only_on_request,main.mock_pass_keeps_the_limit_when_a_report_list_cannot_grow,main.queued_and_lane_lists_report_every_id_or_fail,main.scenario_decode_refuses_every_lost_allocation_before_the_store,main.mock_pages_at_limit_one_visit_both_events_in_order,main.strict_serve_dispatches_nothing_after_an_incomplete_preflight,main.serve_reply_is_written_whole_or_not_at_all,main.unsupported_growth_in_the_scenario_refuses_before_the_store,main.unsupported_growth_in_a_store_listing_fails_the_pass,main.unsupported_growth_in_the_reply_prints_nothing -out:"$RAVEN_RUN_DIR/specialist-cmd-$mode" 2>&1) || status=$?
   echo "$out"
-  echo "$out" | grep -Eq "Finished 2 tests"
+  printf '%s\n' "$out" | python3 -B scripts/test_completion.py 11 "$status"
 done
 python -B tests/specialist_serve/check.py "$check_noko"
 python -B tests/specialist_serve/mutations.py "$RAVEN_RUN_DIR/specialist-mutations"

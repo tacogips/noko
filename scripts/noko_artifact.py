@@ -11,6 +11,7 @@ Without a session every delivery is the original compiler command.
 
 import contextlib
 import dataclasses
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -453,11 +454,45 @@ def usable(info):
     )
 
 
-def publish(config, state, produced, identity):
-    """Stage a sealed private copy of a verified build and rename it into place."""
+def require_name(path, made):
+    """The name must still be the file that was validated or delivered."""
+    try:
+        found = file_identity(os.lstat(path))
+    except FileNotFoundError:
+        found = None
+    if found != made:
+        raise Rejected("the output was replaced")
+
+
+@contextlib.contextmanager
+def held_product(path):
+    """One no-follow descriptor on the compiler output, or none when it cannot be one.
+
+    Holding it open also keeps its identity from being given to a later file. Yields
+    the list that owns it. A success path empties the list and closes the descriptor
+    itself; a close made here never replaces the failure that is unwinding.
+    """
+    held = []
+    try:
+        # O_NONBLOCK: a FIFO under this name must be refused, not waited for.
+        held.append(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK))
+    except OSError as error:
+        if error.errno not in (errno.ENOENT, errno.ELOOP):
+            raise
+    try:
+        yield held
+    finally:
+        if held:
+            with contextlib.suppress(OSError):
+                os.close(held.pop())
+
+
+def stage_publication(config, state, descriptor, identity):
+    """Seal a private copy of a verified build. Returns the marker to commit, or
+    None when there is no output root to seal it in."""
     placed = config.root / ".raven"
     if not placed.is_dir():
-        return False
+        return None
     output_root = Path(os.path.realpath(placed))
     if output_root.stat().st_uid != os.getuid():
         raise Rejected("the Raven output root has another owner")
@@ -468,32 +503,37 @@ def publish(config, state, produced, identity):
         holders.write(f"{holder}\n")
     staging = holder / "staging"
     staging.mkdir(mode=0o700)
-    data = produced.read_bytes()
+    # Bytes and mode come from the validated file, never from its name.
+    info = os.fstat(descriptor)
+    data = read_back(descriptor, info.st_size)
+    if len(data) != info.st_size:
+        raise Rejected("the product changed while it was read")
     write_private(staging / MASTER, data, MASTER_MODE)
     receipt = json.dumps({
         "identity": identity,
         "sha256": hashlib.sha256(data).hexdigest(),
-        "mode": stat.S_IMODE(os.lstat(produced).st_mode),
+        "mode": stat.S_IMODE(info.st_mode),
         "master": file_facts(os.lstat(staging / MASTER)),
     }).encode()
     write_private(staging / RECEIPT, receipt, RECEIPT_MODE)
     published = holder / "published"
     os.rename(staging, published)
     published.chmod(SEALED_MODE)
-    publication = json.dumps({
+    return json.dumps({
         "directory": str(published),
         "receipt": hashlib.sha256(receipt).hexdigest(),
         "facts": file_facts(os.lstat(published)),
     }).encode()
-    # Staging reads and writes the whole product, so both sides of the commit check.
-    time_left()
+
+
+def commit_publication(state, publication):
+    """Write the marker. One that lands after the deadline is retired."""
     made = write_private(state / PUBLISHED, publication)
     try:
         time_left()
     except Rejected:
         retire(state / PUBLISHED, made)
         raise
-    return True
 
 
 def sealed_master(state):
@@ -587,29 +627,65 @@ def copy_out(state, environ, data, destination, mode):
         return fill_private(destination, descriptor, data, mode, verify=True)
 
 
+def proven_absent(path):
+    """True only when the name is known to hold nothing. A lookup that fails for
+    any other reason proves nothing."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def produce(config, state, recipe, argv, environ, identity):
     destination = config.root / recipe.output
     record_event(state, environ, "build", recipe.output)
-    status, _ = supervise([config.compiler, *argv[1:]], config.root, environ)
+    try:
+        status, _ = supervise([config.compiler, *argv[1:]], config.root, environ)
+    except BaseException:
+        # A compiler nobody confirmed may have left an executable. It is not proven
+        # ours, so it stays, and no later acquisition trusts this session. A failure
+        # that made nothing leaves the session as it was.
+        if not proven_absent(destination):
+            with ending_reuse(state, environ, recipe.output, "supervision"):
+                raise
+        raise
     if status:
         record_event(state, environ, "failure", recipe.output, "build")
         return status
-    with ending_reuse(state, environ, recipe.output, "product"):
-        # One lookup both validates the product and names what cleanup may remove.
-        try:
-            info = os.lstat(destination)
-        except FileNotFoundError:
-            info = None
-        if info is None or not usable(info):
-            raise Rejected("the compiler succeeded without a usable product")
-        made = file_identity(info)
-    with delivered(state, destination, made):
-        # A compiler that returned late must not leave its product behind.
-        time_left()
-        require_unchanged(state, identity, current_identity(config, environ))
-        if not publish(config, state, destination, identity):
+    with contextlib.ExitStack() as owned_files:
+        with ending_reuse(state, environ, recipe.output, "product"):
+            # Opened first, so the one lookup that validates the product can only
+            # agree with the descriptor that supplies its bytes and mode.
+            held = owned_files.enter_context(held_product(destination))
+            try:
+                info = os.lstat(destination)
+            except FileNotFoundError:
+                info = None
+            if not held or info is None or not usable(info):
+                raise Rejected("the compiler succeeded without a usable product")
+            made = file_identity(info)
+            if file_identity(os.fstat(held[0])) != made:
+                raise Rejected("the output was replaced")
+        with delivered(state, destination, made):
+            # A compiler that returned late must not leave its product behind.
             time_left()
-            record_event(state, environ, "fallback", recipe.output, "no-output-root")
+            require_unchanged(state, identity, current_identity(config, environ))
+            require_name(destination, made)
+            publication = stage_publication(config, state, held[0], identity)
+            # Closed before any credit, so a failed close still retires the output.
+            # It is detached first and never retried.
+            os.close(held.pop())
+            # Staging reads and writes the whole product, so the output and the
+            # deadline are checked again before either kind of success.
+            require_name(destination, made)
+            time_left()
+            if publication is None:
+                record_event(state, environ, "fallback", recipe.output, "no-output-root")
+            else:
+                commit_publication(state, publication)
     return 0
 
 
@@ -627,10 +703,10 @@ def deliver(config, state, recipe, environ, identity):
     time_left()
     made = copy_out(state, environ, data, destination, receipt["mode"])
     with delivered(state, destination, made):
-        # The name must still be the file that was verified.
-        if file_identity(os.lstat(destination)) != made:
-            raise Rejected("the output was replaced")
+        require_name(destination, made)
         require_unchanged(state, identity, current_identity(config, environ))
+        # The last sample takes time, so the name is checked again before credit.
+        require_name(destination, made)
         time_left()
         record_event(state, environ, "copy", recipe.output)
     return 0

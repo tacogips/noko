@@ -917,10 +917,13 @@ refused_imports_change_nothing :: proc(t: ^testing.T, directory: string) {
 
 	run_import_case(t, directory, {"symlink", mixed, "", -1, sources.symlink, nil})
 	run_import_case(t, directory, {"diagnostic", mixed, "diagnose", 0, "not enough memory to import", nil})
-	// The joined path and the C name of each of the two entries.
-	for name, refuse in ([]string{"path-0", "path-1", "path-2", "path-3"}) {
-		run_import_case(t, directory, {name, mixed, "scan_directory", refuse, "not enough memory to import", nil})
+	// The kept selection, then the path of each of the two sources.
+	for name, refuse in ([]string{"kept", "path-a", "path-b"}) {
+		run_import_case(t, directory, {name, both, "scan_directory", refuse, "not enough memory to import", nil})
 	}
+	run_import_case(t, directory, {"kept-mixed", mixed, "scan_directory", 0, "not enough memory to import", nil})
+	// The path the diagnostic names.
+	run_import_case(t, directory, {"fault-path", mixed, "fault_refusal", 0, "not enough memory to import", nil})
 	run_import_case(t, directory, {"two", both, "", -1, "", {"demo", "demo2"}})
 }
 
@@ -1684,4 +1687,204 @@ sorted_entry_names_survive_on_top_of_the_visitor :: proc(t: ^testing.T) {
 	if len(names) == 4 {
 		testing.expect(t, names[0] == ".hidden" && names[1] == "a" && names[2] == "b" && names[3] == "c")
 	}
+}
+
+// Every byte asked of it, which an arena holds until the import ends.
+@(private = "file")
+Held :: struct {
+	backing: mem.Allocator,
+	bytes:   int,
+}
+
+@(private = "file")
+held_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	held := (^Held)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		held.bytes += size
+	}
+	return held.backing.procedure(held.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// Room for nine kept names and the joins of one refusal, far below one byte per
+// entry of the large listing.
+@(private = "file")
+HELD_LIMIT :: 64 * 1024
+
+// Makes a directory below parent with the given empty files and dangling links.
+@(private = "file")
+listing_fixture :: proc(t: ^testing.T, parent, name: string, files: []string, links: []string = {}) -> (path: string, ok: bool) {
+	path = child_of(parent, name, context.temp_allocator) or_return
+	path_c := c_of(path, context.temp_allocator) or_return
+	if !testing.expect(t, posix.mkdir(path_c, {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return path, false}
+	for file in files {
+		full := child_of(path, file, context.temp_allocator) or_return
+		full_c := c_of(full, context.temp_allocator) or_return
+		fd := posix.open(full_c, {.WRONLY, .CREAT, .EXCL}, {.IRUSR, .IWUSR})
+		if !testing.expectf(t, fd >= 0, "%s was not made", file) {return path, false}
+		posix.close(fd)
+	}
+	for link in links {
+		full := child_of(path, link, context.temp_allocator) or_return
+		full_c := c_of(full, context.temp_allocator) or_return
+		if !testing.expect(t, posix.symlink("nowhere", full_c) == .OK) {return path, false}
+	}
+	return path, true
+}
+
+@(private = "file")
+discovery_home :: proc(t: ^testing.T) -> (home: string, ok: bool) {
+	tmp := os.get_env_alloc("TMPDIR", context.temp_allocator)
+	home, ok = private_fixture_dir(tmp, "noko-discover.XXXXXX", context.temp_allocator)
+	testing.expect(t, ok, "no private directory")
+	return
+}
+
+// One discovery of path, with what it held.
+@(private = "file")
+discovered :: proc(a: mem.Allocator, path: string, sources: ^[dynamic]Source) -> (diagnostic: string, bytes: int) {
+	held := Held{backing = a}
+	diagnostic = discover("/", path, sources, mem.Allocator{held_proc, &held})
+	return diagnostic, held.bytes
+}
+
+@(test)
+import_discovery_holds_only_its_selection :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	home, made := discovery_home(t)
+	if !made {return}
+	defer os.remove_all(home)
+
+	many, listed := listing_fixture(t, home, "many", {"selected.json"})
+	if !listed {return}
+	many_c, cloned := c_of(many, context.temp_allocator)
+	if !testing.expect(t, cloned) {return}
+	directory := posix.open(many_c, {.DIRECTORY, .CLOEXEC})
+	if !testing.expect(t, directory >= 0) {return}
+	defer posix.close(directory)
+	name: [32]u8
+	// Regular files without an extension are ignored, not refused.
+	for index in 0 ..< IGNORED_ENTRIES {
+		name = {}
+		fmt.bprintf(name[:len(name) - 1], "n%06d", index)
+		fd := posix.openat(directory, cstring(raw_data(name[:])), {.WRONLY, .CREAT, .EXCL}, {.IRUSR, .IWUSR})
+		if !testing.expectf(t, fd >= 0, "entry %d was not made", index) {return}
+		posix.close(fd)
+	}
+	sources := make([dynamic]Source)
+	defer delete(sources)
+	diagnostic, bytes := discovered(a, many, &sources)
+	testing.expect_value(t, diagnostic, "")
+	testing.expectf(t, bytes < HELD_LIMIT, "%d bytes held for one selection", bytes)
+	selected := strings.concatenate({many, "/selected.json"}, context.temp_allocator)
+	testing.expect(t, len(sources) == 1 && sources[0].name == selected && sources[0].file == selected)
+
+	// A bundle with many extra entries, alone and below a directory.
+	extras := make([dynamic]string, context.temp_allocator)
+	append(&extras, "workflow.json")
+	for index in 0 ..< 2000 {append(&extras, fmt.tprintf("x%06d", index))}
+	append(&extras, "a-extra")
+	outer, outer_made := listing_fixture(t, home, "outer", {})
+	if !outer_made {return}
+	bundle, bundle_made := listing_fixture(t, outer, "bundle", extras[:])
+	if !bundle_made {return}
+	expected := strings.concatenate({"failed importing '", bundle, "': the catalog cannot store 'a-extra'"}, context.temp_allocator)
+	for path in ([2]string{bundle, outer}) {
+		clear(&sources)
+		refused, held := discovered(a, path, &sources)
+		testing.expect_value(t, refused, expected)
+		testing.expect_value(t, len(sources), 0)
+		testing.expectf(t, held < HELD_LIMIT, "%d bytes held for a refused bundle", held)
+	}
+}
+
+@(test)
+import_discovery_refuses_the_first_failure_in_name_order :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	home, made := discovery_home(t)
+	if !made {return}
+	defer os.remove_all(home)
+
+	// The directory order is the file system's own, so several failures of each
+	// kind are listed beside sources.
+	linked, linked_made := listing_fixture(t, home, "linked", {"z.toml", "m.yaml", "a.json"}, {"p-link", "k-link"})
+	yaml, yaml_made := listing_fixture(t, home, "yaml", {"z.toml", "y.yml", "c.yaml", "a.json"}, {"k-link"})
+	nested, nested_made := listing_fixture(t, home, "nested", {"z.toml", "a.json"}, {"k-link"})
+	if !linked_made || !yaml_made || !nested_made {return}
+	bundle, bundle_made := listing_fixture(t, nested, "b", {"y", "x", "workflow.json"})
+	if !bundle_made {return}
+	rows := [3][2]string {
+		{linked, strings.concatenate({"import directory contains symlink: ", linked, "/k-link"}, context.temp_allocator)},
+		{yaml, strings.concatenate({"failed importing '", yaml, "/c.yaml': only JSON workflow definitions are supported"}, context.temp_allocator)},
+		{nested, strings.concatenate({"failed importing '", bundle, "': the catalog cannot store 'x'"}, context.temp_allocator)},
+	}
+	for row in rows {
+		sources := make([dynamic]Source, context.temp_allocator)
+		diagnostic, _ := discovered(a, row[0], &sources)
+		testing.expect_value(t, diagnostic, row[1])
+		testing.expect_value(t, len(sources), 0)
+	}
+}
+
+@(test)
+import_discovery_takes_eight_sources_and_refuses_nine :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	home, made := discovery_home(t)
+	if !made {return}
+	defer os.remove_all(home)
+
+	TOO_MANY :: "workflow import accepts at most 8 workflows in one batch"
+	NINE := [9]string{"s9.json", "s8.json", "s7.json", "s6.json", "s5.json", "s4.json", "s3.json", "s2.json", "s1.json"}
+	rows := []struct {
+		directory: string,
+		files:     []string,
+		failing:   string, // the entry the refusal names, or TOO_MANY, or empty
+	} {
+		{"eight", NINE[1:], ""},
+		{"eight-then-bad", {"t.yaml", "s8.json", "s7.json", "s6.json", "s5.json", "s4.json", "s3.json", "s2.json", "s1.json"}, "t.yaml"},
+		{"nine", NINE[:], TOO_MANY},
+		{"nine-then-bad", {"t.yaml", "s9.json", "s8.json", "s7.json", "s6.json", "s5.json", "s4.json", "s3.json", "s2.json", "s1.json"}, TOO_MANY},
+		// s8.json < s85.yaml < s9.json: the failure comes before the ninth source.
+		{"bad-before-ninth", {"s9.json", "s85.yaml", "s8.json", "s7.json", "s6.json", "s5.json", "s4.json", "s3.json", "s2.json", "s1.json"}, "s85.yaml"},
+	}
+	for row in rows {
+		path, listed := listing_fixture(t, home, row.directory, row.files)
+		if !listed {return}
+		sources := make([dynamic]Source, context.temp_allocator)
+		diagnostic, _ := discovered(a, path, &sources)
+		switch row.failing {
+		case "":
+			testing.expectf(t, diagnostic == "", "%s: %s", row.directory, diagnostic)
+			testing.expect_value(t, len(sources), 8)
+			for source, index in sources {
+				testing.expect_value(t, source.name, fmt.tprintf("%s/s%d.json", path, index + 1))
+			}
+		case TOO_MANY:
+			testing.expectf(t, diagnostic == TOO_MANY, "%s: %s", row.directory, diagnostic)
+			testing.expect_value(t, len(sources), 0)
+		case:
+			expected := strings.concatenate({"failed importing '", path, "/", row.failing, "': only JSON workflow definitions are supported"}, context.temp_allocator)
+			testing.expectf(t, diagnostic == expected, "%s: %s", row.directory, diagnostic)
+		}
+	}
+
+	// Two arguments share the one limit.
+	five, five_made := listing_fixture(t, home, "five", NINE[4:])
+	four, four_made := listing_fixture(t, home, "four", NINE[:4])
+	if !five_made || !four_made {return}
+	sources := make([dynamic]Source, context.temp_allocator)
+	first, _ := discovered(a, five, &sources)
+	second, _ := discovered(a, four, &sources)
+	testing.expect_value(t, first, "")
+	testing.expect_value(t, second, TOO_MANY)
+	testing.expect_value(t, len(sources), 5)
 }

@@ -120,6 +120,8 @@ if sys.argv[1] == "build":
     out = Path(next(a[5:] for a in sys.argv if a.startswith("-out:")))
     out.write_bytes(hashlib.sha256(Path("odin/cmd/noko/main.odin").read_bytes()).digest())
     out.chmod(0o755)
+    if (here / "linger-build").exists():
+        time.sleep(600)
     if (here / "drift").exists():
         Path("odin/cmd/noko/main.odin").write_text("package drifted\\n")
 """
@@ -601,6 +603,169 @@ def output_replaced_at_first_observation(scratch):
         require(fixture.calls() == ["build"] and not later.exists(), "a later acquisition built or delivered")
 
 
+def replaced_during_final_sample(scratch):
+    """A sample that succeeds cannot credit a file that took the name during it."""
+    # (name, a hit, a Raven output root exists, the swap happens in publish)
+    rows = (
+        ("producer", False, True, False),
+        ("hit", True, True, False),
+        ("producer-no-root", False, False, False),
+        ("no-root-decision", False, False, True),
+    )
+    for name, delivering, rooted, in_publish in rows:
+        fixture = Fixture(scratch, f"sampled-{name}")
+        output = fixture.base / "out"
+        substitute = fixture.base / "substitute"
+        samples, swaps = [], []
+
+        def swap():
+            substitute.write_bytes(b"not ours")
+            swaps.append(artifact.file_identity(os.lstat(substitute)))
+            os.replace(substitute, output)
+
+        def pins(root):
+            samples.append(root)
+            if len(samples) == 2 and not in_publish:
+                swap()
+            return "pins"
+
+        def publishing(original):
+            def stage(*arguments):
+                if not in_publish:
+                    return original(*arguments)
+                swap()
+                return None
+            return stage
+
+        with fixture.session() as (state, environment, _):
+            if delivering:
+                require(fixture.acquire(environment, fixture.base / "first") == 0, "producer")
+            if not rooted:
+                (fixture.root / ".raven").rmdir()
+            publication = (state / artifact.PUBLISHED).read_bytes() if delivering else None
+            before = len(artifact.events(state))
+            config = dataclasses.replace(fixture.config, gitlinks=pins)
+            with replaced(artifact, "stage_publication", publishing):
+                status, executed = run_build(fixture, config, environment, output)
+            require(status == artifact.REJECTED and not executed, f"{name}: {status} {executed}")
+            require(len(swaps) == 1, f"{name}: swapped {len(swaps)} times")
+            require(output.read_bytes() == b"not ours", f"{name}: the replacement changed")
+            require(artifact.file_identity(os.lstat(output)) == swaps[0], f"{name}: the replacement moved")
+            require((state / artifact.INVALID).exists(), f"{name}: the session stayed valid")
+            found = [entry["event"] for entry in artifact.events(state)[before:]]
+            require(found == ["check" if delivering else "build", "failure"], f"{name}: ledger {found}")
+            if delivering:
+                require((state / artifact.PUBLISHED).read_bytes() == publication, f"{name}: publication changed")
+            else:
+                require(not (state / artifact.PUBLISHED).exists(), f"{name}: published")
+            calls = ["build", "check"] if delivering else ["build"]
+            require(fixture.calls() == calls, f"{name}: compiler calls {fixture.calls()}")
+            later = fixture.base / "later"
+            raises(artifact.Rejected, lambda: fixture.acquire(environment, later), f"{name}: reuse")
+            require(fixture.calls() == calls and not later.exists(), f"{name}: built after the failure")
+
+
+@contextlib.contextmanager
+def producer_close(output, fired, closing):
+    """Run `closing` once, right after the real close of the producer's descriptor."""
+    product = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    held = []
+
+    def opened(original):
+        def open_file(path, flags, *rest, **options):
+            descriptor = original(path, flags, *rest, **options)
+            if not fired and flags == product and os.fspath(path) == str(output):
+                held.append(descriptor)
+            return descriptor
+        return open_file
+
+    def closed(original):
+        def close(descriptor):
+            original(descriptor)
+            # The number may name another file afterwards, so this fires once.
+            if not fired and descriptor in held:
+                held.clear()
+                fired.append(True)
+                closing()
+        return close
+
+    with replaced(os, "open", opened), replaced(os, "close", closed):
+        yield
+
+
+def producer_close_decides(scratch):
+    """The producer's close is finished, and judged, before anything is credited."""
+    # (name, a Raven output root exists, the second sample fails, the substitute
+    #  arrives in that sample, what the close does, words of the one reason)
+    rows = (
+        ("refused", True, False, False, "raise", "forced product close failure"),
+        ("refused-no-root", False, False, False, "raise", "forced product close failure"),
+        ("sample-first", True, True, False, "raise", "forced sample failure"),
+        ("sample-first-substituted", True, True, True, "raise", "forced sample failure"),
+        ("swapped", True, False, False, "swap", "the output was replaced"),
+        ("swapped-no-root", False, False, False, "swap", "the output was replaced"),
+        ("expired", True, False, False, "expire", "deadline"),
+        ("expired-no-root", False, False, False, "expire", "deadline"),
+    )
+    for name, rooted, sample_fails, in_sample, action, words in rows:
+        fixture = Fixture(scratch, f"closing-{name}")
+        output = fixture.base / "out"
+        substitute = fixture.base / "substitute"
+        samples, swaps, fired, written = [], [], [], []
+        clock = SteppedClock()
+
+        def swap():
+            substitute.write_bytes(b"not ours")
+            swaps.append(artifact.file_identity(os.lstat(substitute)))
+            os.replace(substitute, output)
+
+        def pins(root):
+            samples.append(root)
+            if sample_fails and len(samples) == 2:
+                if in_sample:
+                    swap()
+                raise OSError(errno.EIO, "forced sample failure")
+            return "pins"
+
+        def closing():
+            if action == "raise":
+                raise OSError(errno.EIO, "forced product close failure")
+            if action == "swap":
+                swap()
+            else:
+                clock.expire()
+
+        def recording(original):
+            def write(path, *rest):
+                written.append(path.name)
+                return original(path, *rest)
+            return write
+
+        with fixture.session() as (state, environment, _):
+            if not rooted:
+                (fixture.root / ".raven").rmdir()
+            config = dataclasses.replace(fixture.config, gitlinks=pins, clock=clock)
+            with replaced(artifact, "write_private", recording), producer_close(output, fired, closing):
+                status, executed = run_build(fixture, config, environment, output)
+            require(len(fired) == 1, f"{name}: the close fault fired {len(fired)} times")
+            require(status == artifact.REJECTED and not executed, f"{name}: {status} {executed}")
+            require(fixture.calls() == ["build"], f"{name}: compiler calls {fixture.calls()}")
+            ledger = artifact.events(state)
+            require([entry["event"] for entry in ledger] == ["build", "failure"], f"{name}: ledger {ledger}")
+            require(words in ledger[1]["reason"], f"{name}: reason {ledger[1]['reason']}")
+            require((state / artifact.INVALID).exists(), f"{name}: the session stayed valid")
+            require(artifact.PUBLISHED not in written and not (state / artifact.PUBLISHED).exists(),
+                    f"{name}: published")
+            if swaps:
+                require(output.read_bytes() == b"not ours", f"{name}: the substitute changed")
+                require(artifact.file_identity(os.lstat(output)) == swaps[0], f"{name}: the substitute moved")
+            else:
+                require(not os.path.lexists(output), f"{name}: the owned output was left")
+            later = fixture.base / "later"
+            raises(artifact.Rejected, lambda: fixture.acquire(environment, later), f"{name}: reuse")
+            require(fixture.calls() == ["build"] and not later.exists(), f"{name}: built after the failure")
+
+
 class FaultyHandle:
     """A buffered destination whose write or close fails after `fire` has run."""
 
@@ -816,7 +981,7 @@ def expiring(boundary, clock, held):
         "after-check": ("check_diagnostics", after),
         "staging": ("write_private", written(artifact.RECEIPT)),
         "commit": ("write_private", written(artifact.PUBLISHED)),
-        "no-root": ("publish", after),
+        "no-root": ("stage_publication", after),
     }.get(boundary, (None, None))
     return replaced(artifact, target, make) if target else contextlib.nullcontext()
 
@@ -1313,6 +1478,86 @@ def watchdog_failures(scratch):
     require(artifact.supervise(["sh", "-c", "exit 0"]) == (0, b""), "a healthy run after the failures")
 
 
+def unconfirmed_supervision(scratch):
+    """A supervision failure ends reuse when it may have left an executable."""
+    # (row, watchdog mode, the fake compiler's flag, what is raised, its words)
+    rows = (
+        ("watch", "status", None, OSError, "watchdog failed"),
+        # The lookup of the written output fails once, which proves no absence.
+        ("unreadable", "status", None, OSError, "watchdog failed"),
+        ("stalled", None, "linger-build", artifact.Rejected, "deadline"),
+        ("no-output", "status", "no-output", OSError, "watchdog failed"),
+    )
+    for row, mode, flag, kind, words in rows:
+        for substituted in (False,) if row == "no-output" else (False, True):
+            what = f"{row}-{substituted}"
+            fixture = Fixture(scratch, f"supervision-{what}")
+            output = fixture.base / "out"
+            substitute = fixture.base / "substitute"
+            made, armed, injected = [], [], []
+            if flag:
+                (fixture.tools / flag).touch()
+
+            def supervising(original):
+                def supervise(*arguments, **options):
+                    try:
+                        return original(*arguments, **options)
+                    except BaseException:
+                        made.append(output.exists())
+                        if substituted:
+                            substitute.write_bytes(b"not ours")
+                            os.replace(substitute, output)
+                        if row == "unreadable":
+                            armed.append(True)
+                        raise
+                return supervise
+
+            def looking(original):
+                def lstat(path, *rest, **options):
+                    if armed and os.fspath(path) == str(output):
+                        armed.clear()
+                        injected.append(True)
+                        raise OSError(errno.EIO, "forced lookup failure")
+                    return original(path, *rest, **options)
+                return lstat
+
+            with fixture.session() as (state, environment, _):
+                # Room for the fake compiler to start and write before it stalls.
+                clock = ShortClock(15.0) if row == "stalled" else time.monotonic
+                config = dataclasses.replace(fixture.config, clock=clock)
+                environ = dict(os.environ, **environment)
+                broken = broken_watchdog(mode) if mode else contextlib.nullcontext({"watchdogs": []})
+                supervised = replaced(artifact, "supervise", supervising)
+                with watched_children() as seen, broken as watched, supervised, replaced(os, "lstat", looking):
+                    said = raises(kind, lambda: artifact.acquire(
+                        config, fixture.argv(output), environ, fixture.root), what)
+                require(words in said, f"{what}: {said}")
+                require(made == [row != "no-output"], f"{what}: the output at the failure {made}")
+                require(len(injected) == (row == "unreadable"), f"{what}: lookup faults {len(injected)}")
+                pids = [child.pid for child in seen["children"]] + seen["watchdogs"] + watched["watchdogs"]
+                require(seen["children"] and (seen["watchdogs"] or watched["watchdogs"]), f"{what}: {seen}")
+                for pid in set(pids):
+                    raises(ChildProcessError, lambda: os.waitpid(pid, os.WNOHANG), f"{what}: child {pid} left")
+                require(not (state / artifact.PUBLISHED).exists(), f"{what}: published")
+                require(fixture.calls() == ["build"], f"{what}: compiler calls {fixture.calls()}")
+                found = [entry["event"] for entry in artifact.events(state)]
+                later = fixture.base / "later"
+                if flag:
+                    (fixture.tools / flag).unlink()
+                if row == "no-output":
+                    require(found == ["build"] and not (state / artifact.INVALID).exists(), f"{what}: {found}")
+                    require(fixture.acquire(environment, later) == 0, f"{what}: healthy recovery")
+                    continue
+                require(found == ["build", "failure"], f"{what}: ledger {found}")
+                require((state / artifact.INVALID).exists(), f"{what}: the session stayed valid")
+                if substituted:
+                    require(output.read_bytes() == b"not ours", f"{what}: the substituted file")
+                else:
+                    require(output.exists(), f"{what}: an unproven file was removed")
+                raises(artifact.Rejected, lambda: fixture.acquire(environment, later), f"{what}: reuse")
+                require(fixture.calls() == ["build"] and not later.exists(), f"{what}: a later build")
+
+
 def exact_compiler_argv(scratch):
     """The producer runs the caller's argv and each hit checks with the caller's own vet list."""
     fixture = Fixture(scratch, "argv")
@@ -1334,9 +1579,31 @@ def missing_product(scratch):
     with fixture.session() as (state, environment, _):
         raises(artifact.Rejected, lambda: fixture.acquire(environment, output), "a missing product")
         require(not (state / artifact.PUBLISHED).exists(), "a missing product was published")
-        indirect = state.parent / state.name / ".." / state.name
-        replaced = dict(environment, **{artifact.STATE_VARIABLE: str(indirect)})
-        raises(artifact.Rejected, lambda: fixture.acquire(replaced, output), "a traversing session path")
+        require((state / artifact.INVALID).exists(), "a missing product left reuse open")
+        found = [entry["event"] for entry in artifact.events(state)]
+        require(found == ["build", "failure"], f"missing product ledger {found}")
+
+
+def traversing_session(scratch):
+    """Only the canonical session path is a member, judged apart from any build."""
+    fixture = Fixture(scratch, "traversing")
+    with fixture.session() as (state, environment, _):
+        def member(path):
+            chosen = dict(environment, **{artifact.STATE_VARIABLE: str(path)})
+            return artifact.member_state(fixture.config, chosen)
+
+        require(member(state) == state, "the canonical session path")
+        # The same directory and capability. Only the second keeps the parent's name,
+        # so nothing but the canonical comparison can refuse it.
+        aliases = fixture.base / "aliases"
+        aliases.mkdir()
+        (aliases / state.parent.name).symlink_to(state.parent, target_is_directory=True)
+        indirect = (state.parent / state.name / ".." / state.name, aliases / state.parent.name / state.name)
+        for path in indirect:
+            require(os.path.samefile(path, state), f"not the same session: {path}")
+            said = raises(artifact.Rejected, lambda: member(path), f"an indirect session path {path}")
+            require(said == "session path does not belong to this checkout", f"another refusal: {said}")
+        require(artifact.events(state) == [] and fixture.calls() == [], "a membership check built or recorded")
 
 
 def copy_failure(scratch):
@@ -1626,9 +1893,10 @@ def main():
         scratch = Path(temporary).resolve()
         for case in (reuse_and_isolation, unsupported_recipes, forged_sessions, tampering, loaded_data,
                      independent_owners, failures, standalone, owner_status, cleanup_failure, child_lifetime,
-                     acquisition_failures, exact_compiler_argv, missing_product, toolchain_binding, gitlink_binding,
+                     acquisition_failures, exact_compiler_argv, missing_product, traversing_session, producer_close_decides, toolchain_binding, gitlink_binding,
                      routed_commands, release_dispatch, relocated_root, unreadable_inputs, unconfirmed_delivery,
-                     output_replaced_at_first_observation,
+                     output_replaced_at_first_observation, replaced_during_final_sample,
+                     unconfirmed_supervision,
                      bounded_acquisition, destination_faults, expired_decisions):
             case(scratch)
             print(f"ok   {case.__name__}", flush=True)
