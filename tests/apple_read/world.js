@@ -19,6 +19,14 @@
       return unitAt.call(this, i);
     };
   }
+  // world.trace_search: each search in a longer string is noted.
+  if (world.trace_search !== undefined) {
+    const search = String.prototype.indexOf;
+    String.prototype.indexOf = function (...args) {
+      if (this.length > world.trace_search) note('search ' + this.length);
+      return search.apply(this, args);
+    };
+  }
   const seconds = value => ({timeIntervalSince1970: value});
   // Keys are sorted and the line is ASCII, so the cases can compare it whole.
   const write = (kind, data) => {

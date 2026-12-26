@@ -172,7 +172,8 @@ return {id: str(note.id()), name: str(note.name()), body: body};
 // get`, is too large. When the bulk answer already shows it, no note is read by
 // identifier. A note that grew after the bulk event is judged on the value read
 // from it: that read has already delivered the whole body, and only then is the
-// page refused. Skipped hits and the one behind the page are not judged.
+// page refused, before the body is matched, also when it lost the query. Skipped
+// hits and the one behind the page are not judged.
 // Every snippet holds the query, so a reply holds it at least once per picked
 // hit. When that alone is over `output`, the parent's limit on the reply, no note
 // is read by identifier. Then `size` is the shortest success the picked ids can
@@ -240,9 +241,11 @@ const snippet = (body, at) => {
   return body.slice(from, to);
 };
 return {more: more, items: picked.map(id => own(() => {
-  const note = notes.byId(id), body = note.body(), at = found(body);
-  if (at < 0) refuse('changed');
+  const note = notes.byId(id), body = note.body();
+  if (typeof body !== 'string') refuse('changed');
   bounded(body);
+  const at = found(body);
+  if (at < 0) refuse('changed');
   const part = snippet(body, at);
   size -= quoted - 2;
   written(part);

@@ -388,7 +388,42 @@ def search_limits(c):
     result = run({**note("1", "needle"), "later": plain})
     result.failed("FILE_TOO_LARGE", 2)
     equal(reads(result), ["EVENT read body 1"], "reads of a note that grew")
+    search_growth(c, run, reads, exact, wide, full)
     search_reply_limit(c)
+
+
+def search_growth(c, run, reads, exact, wide, full):
+    """A body read by identifier is judged by its size before it is matched."""
+
+    def lines(result, prefix):
+        return [line for line in result.log.splitlines() if line.startswith(prefix)]
+
+    def grown(later, **extra):
+        return run({**note("1", "needle"), "later": later}, note("2", "needle"), **extra)
+
+    def refused(result, code, what):
+        result.failed(code, 2)
+        equal(sorted(lines(result, "EVENT bulk ")), ["EVENT bulk body", "EVENT bulk id"], f"bulk calls, {what}")
+        equal(reads(result), ["EVENT read body 1"], f"reads, {what}")
+
+    # Over the limit without the query: too large, not a change.
+    refused(grown(repeated("", "z", NOTE_LIMIT + 1)), "FILE_TOO_LARGE", "a grown note that lost the query")
+    # Over the limit with the query at its end: it is never searched for.
+    result = grown(repeated("", "z", NOTE_LIMIT + 1 - len("needle"), "needle"), trace_search=NOTE_LIMIT)
+    refused(result, "FILE_TOO_LARGE", "a grown note with the query at its end")
+    equal(lines(result, "EVENT search "), [], "searches of an oversized body")
+    # The control of the trace: a body at the limit is searched once.
+    result = run({**note("1", "needle"), "later": full}, trace_search=NOTE_LIMIT - 1)
+    result.data()
+    equal(lines(result, "EVENT search "), [f"EVENT search {NOTE_LIMIT}"], "the traced search")
+    # Within the limit a body without the query is a change.
+    refused(grown("z" * 10), "CONFLICT", "a note that lost the query")
+    # Growth to exactly the limit in UTF-8 bytes, and one byte over.
+    result = run({**note("1", "needle"), "later": exact})
+    equal(result.data()["items"], [{"id": "1", "name": "n-1", "snippet": "needle" + "\u30c6" * 40}],
+          "a note that grew to the limit")
+    require(notes_traffic(result.log, ["needle"], ["1"]), f"traffic of growth to the limit: {result.log[-2000:]}")
+    refused(grown(wide), "FILE_TOO_LARGE", "a note that grew one byte over the limit")
 
 
 # MAX_OUTPUT of apple.odin, the bytes of one list reply.
