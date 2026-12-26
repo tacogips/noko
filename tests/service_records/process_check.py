@@ -1414,6 +1414,38 @@ def sc_exhaustion(ctx):
     R.check("hits before the byte cap are preserved", r.j is not None and r.j.get("keys") == ["big%d" % i for i in range(fits)] and r.j.get("reason") == "Bytes" and r.j.get("complete") is False, r.raw[:300])
     stop(s)
 
+    keys = [f"boundary{i}" for i in range(9)]
+    # A set also charges the key and two timestamps. Use the admitted large
+    # rows above and vary the final value around the separate query budget.
+    scanned = 8 * len(enc(val))
+    for delta in (-1, 0, 1):
+        tail = MAX_SCAN + delta - scanned
+        root = ctx.root(f"bytes-boundary-{tail}")
+        values = [val] * 8 + ["a" * (tail - 2)]
+        total = scanned + len(enc(values[-1]))
+        R.check("fixture counts encoded bytes including both quotes", total == MAX_SCAN + delta, total)
+        s = start(ctx, f"bytes-boundary-{tail}:seed", root, clients=CLIENTS3[:1])
+        if delta == -1:
+            oversized = s.call(ex(0, NODE_SET, {"key": "oversized", "value": "a" * (999_990 - 2)}, expected=0))
+            R.check("the set budget includes the key and timestamps", oversized.raw == err_reply("Too_Large"),
+                    oversized.raw[:120])
+        for key, value in zip(keys, values):
+            r = s.call(ex(0, NODE_SET, {"key": key, "value": value}, expected=0))
+            R.check(f"bytes {total}: stored {key}", r.status == "ok" and r.revision == 1, r.raw[:120])
+        stop(s)
+        s = start(ctx, f"bytes-boundary-{tail}:query", root, clients=CLIENTS3[:1], mode="open")
+        r = s.call(qy(0, "^a"))
+        if delta <= 0:
+            R.check(f"bytes {total}: all nine rows complete", r.j is not None and r.j.get("keys") == keys
+                    and r.j.get("status") == "ok" and r.j.get("complete") is True and r.j.get("visited") == 9
+                    and r.j.get("scanned") == total and r.j.get("reason") == "None", r.raw[:300])
+        else:
+            R.check("one byte over: stop before charging the ninth row", r.j is not None
+                    and r.j.get("status") == "incomplete" and r.j.get("keys") == keys[:8]
+                    and r.j.get("complete") is False and r.j.get("reason") == "Bytes"
+                    and r.j.get("visited") == 8 and r.j.get("scanned") == 7_200_016, r.raw[:300])
+        stop(s)
+
 
 def sc_call_cap(ctx):
     """At most 4096 calls after registration, then Invalid and exit 2."""

@@ -465,39 +465,57 @@ def case_historical_routes():
         sys.argv, sys.path[:] = saved_argv, saved_path
     failed = len(hf.check.failures)
     rid = 12
-    c, _ = hf.terminal_run(hf.legacy_writer(WORK), rid)
+    old_env = hf.check.ENV
+    hf.check.ENV = {**old_env, **ENV}
+    try:
+        c, _ = hf.terminal_run(hf.legacy_writer(WORK), rid)
+    finally:
+        hf.check.ENV = old_env
     check(len(hf.check.failures) == failed, f"the historical fixture is built: {hf.check.failures[failed:]}")
     binding = (hf.host(c, rid) / "binding").read_bytes()[:8]
     manifest = (hf.host(c, rid) / "model-manifest").read_bytes()
     check(binding == b"NOKOHST3" and hf.OLD.encode() in manifest, f"the fixture is a historical record: {binding}")
     before, launched = tree(c.store), c.launches()
 
-    def observe():
+    reader = hf.sources.reader_tree(WORK / "history-reader", extra=("tests/workflow_library/durable",))
+    cli = hf.sources.build(reader / "odin/cmd/noko", reader / "noko")
+    durable = hf.sources.build(reader / "tests/workflow_library/durable", reader / "durable")
+
+    def observe(binary):
         views = []
         for args in (hf.status_args(c, rid), hf.resume_args(c, rid)):
-            r = hf.invoke(NOKO, args)
+            r = hf.invoke(binary, args, extra=ENV)
             check(r.returncode == 0 and r.stdout.startswith("{"),
                   f"cli observes the completed run: {args[1]} {r.returncode} {r.stderr!r}")
             views.append(json.loads(r.stdout) if r.stdout.startswith("{") else {})
         check(views[0] == views[1] and "terminal" in views[0], f"cli status and resume agree: {views}")
         return views[0]
 
-    seen = observe()
+    ordinary = observe(NOKO)
+    seen = observe(cli)
     revision = str(seen.get("revision", ""))
     # The refusal precedes the revision fence, so a wrong value would not show below.
     check(revision.isdigit(), f"the observed run states its revision: {seen}")
     grant = [str(c.exe["claude"]), str(c.wd), str(c.roots["claude"])]
+    check(str(ordinary.get("revision")) == revision, "the production CLI confirms the same revision")
+    control = run(DURABLE, ["resume", str(c.store), str(rid), revision, *grant])
+    control_rows = records(control, "ordinary reader of the synthetic digest")
+    view = fields(control_rows[1]) if len(control_rows) >= 2 else {}
+    check(control.returncode == 0 and bool(control_rows) and fields(control_rows[0]).get("kind") == "View_Report"
+          and view.get("revision") == revision and view.get("terminal") not in (None, "none"),
+          f"ordinary reader confirms the terminal view: {control_rows}")
+    check(tree(c.store) == before and c.launches() == launched, "ordinary reads leave the store unchanged")
     for expected in ("-", revision):
         for supplied in (None, grant):
             what = f"typed resume of a historical run, expected={expected} grant={bool(supplied)}"
-            r = run(DURABLE, ["resume", str(c.store), str(rid), expected, *(supplied or ["-"])])
+            r = run(durable, ["resume", str(c.store), str(rid), expected, *(supplied or ["-"])])
             lines = records(r, what)
             head = fields(lines[0]) if lines else {}
             check(r.returncode != 0 and len(lines) == 1 and head.get("kind") == "Error"
-                  and head.get("code") not in (None, "none", "usage", "stale_revision"), f"{what}: {lines}")
+                  and head.get("code") == "corrupt_validate", f"{what}: {lines}")
             check(tree(c.store) == before, f"{what}: the store is unchanged")
             check(c.launches() == launched, f"{what}: no worker starts")
-    check(observe() == seen and tree(c.store) == before and c.launches() == launched,
+    check(observe(cli) == seen and tree(c.store) == before and c.launches() == launched,
           "cli observation is unchanged afterwards")
 
 

@@ -91,6 +91,15 @@ renewal_between_scan_and_apply_refuses_without_writing :: proc(t: ^testing.T) {
 	testing.expect_value(t, count(t, database, "SELECT version FROM work_tasks"), 1)
 
 	execute(t, database, {"UPDATE work_leases SET expires_at='1970-01-01T00:02:30Z'"})
+	testing.expect_value(t, apply(database, ids, now), tr.refusal_message(.Session_Unfenceable))
+	testing.expect_value(t, count(t, database, "SELECT fence FROM work_tasks"), 3)
+	testing.expect_value(t, count(t, database, "SELECT version FROM work_tasks"), 1)
+	testing.expect_value(t, count(t, database, "SELECT count(*) FROM work_leases WHERE state='active' AND fence=4"), 1)
+	testing.expect_value(t, count(t, database, "SELECT count(*) FROM work_evidence"), 0)
+
+	execute(t, database, {
+		`UPDATE workflow_runtime_snapshots SET header_json=json_set(header_json,'$.updatedAt','1970-01-01T00:01:40Z') WHERE session_id='s'`,
+	})
 	testing.expect_value(t, apply(database, ids, now), "")
 	testing.expect_value(t, count(t, database, "SELECT fence FROM work_tasks"), 5)
 	testing.expect_value(t, apply(database, ids, now), tr.refusal_message(.Not_Found))

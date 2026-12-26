@@ -5,6 +5,7 @@ Run by `mise run verify:graphql-definition-contracts`. The process helpers come
 from the definition edits gate, so both gates drive the listener the same way.
 All children are foreground or owned and reaped. Loopback only, synthetic data.
 """
+import http.client
 import importlib.util
 import json
 import os
@@ -151,6 +152,32 @@ WRITE_EXPORT = mutation("exportWorkflowDefinition", 'workflowName: "demo", write
 HISTORY = 'query { workflowDefinitionHistory(workflowName: "demo") { auditId } }'
 
 
+def operation_selection(server):
+    prior = data(server, HISTORY, "workflowDefinitionHistory")
+    a = "query A($n: String!) { picked: workflowDefinition(workflowName: $n) { revision } }"
+    b = ' query B { workflowDefinition(workflowName: "other") { revision } }'
+    for query, name in ((a, "A"), (a + b, "A"), (a, "Wrong")):
+        connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=30)
+        try:
+            payload = json.dumps({"query": query, "operationName": name, "variables": {"n": "demo"}}).encode()
+            connection.request("POST", "/graphql", payload,
+                               {"Content-Type": "application/json", "Authorization": "Bearer " + server.token})
+            response = connection.getresponse()
+            status, raw = response.status, response.read()
+        finally:
+            connection.close()
+        body = json.loads(raw)
+        if query == a and name == "A":
+            require(status == 200 and raw == b'{"data":{"picked":{"revision":1}}}', f"selected operation: {status} {body}")
+        else:
+            require(status == 200 and "data" not in body and body.get("errors"),
+                    f"operation should be rejected: {status} {body}")
+            if query == a + b:
+                require(body["errors"][0].get("extensions") == {"code": "RESOURCE_LIMIT", "limit": "root_fields"},
+                        f"two operations did not exceed root_fields: {body}")
+    require(data(server, HISTORY, "workflowDefinitionHistory") == prior, "operation selection changed history")
+
+
 def scenario(binary, stack):
     f = edits.Fixture(binary, None, stack)
     f.call("catalog", "init")
@@ -164,6 +191,7 @@ def scenario(binary, stack):
         seeded = data(server, IMPORT, "importWorkflowDefinition")
         require(seeded["outcome"] == "seeded" and seeded["diff"] == [], f"seed {seeded}")
         require(at(seeded, 1, 1) == json.loads(original), "seeded document differs")
+        operation_selection(server)
         require(data(server, IMPORT, "importWorkflowDefinition")["outcome"] == "unchanged", "not unchanged")
         written = data(server, prompt(1, 1, 1, "second"), "updateWorkflowDefinitionPrompt")
         at(written, 2, 2)

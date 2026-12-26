@@ -30,7 +30,7 @@ def main():
     print("evidence", evidence.relative_to(ROOT), flush=True)
     summary = {"steps": []}
 
-    def run(name, argv, timeout=1800):
+    def run(name, argv, timeout=1800, expected_exit=0):
         log = evidence / (name + ".log")
         with log.open("x") as output:
             result = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
@@ -38,7 +38,7 @@ def main():
         text = log.read_text(errors="replace")
         summary["steps"].append({"name": name, "exit": result.returncode, "log": str(log.relative_to(ROOT))})
         print(name, "exit", result.returncode, flush=True)
-        if result.returncode != 0:
+        if result.returncode != expected_exit:
             (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
             raise RuntimeError(name + " failed:\n" + text[-2000:])
         return text
@@ -50,15 +50,19 @@ def main():
     require(HAKO.is_file(), "missing Hako archive, run build:hako-sqlite")
 
     deps = ROOT / ".agents/skills/odin-package-design/scripts/deps.py"
-    shared = ["--forbid", "odin/adapter", "--forbid", "vendor/miko", "--forbid", "odin/cmd",
-              "--forbid", "odin/aicli", "--forbid", "odin/flowapi", "--forbid", "odin/runhost",
-              "--forbid", "odin/runstore", "--forbid", "odin/runstate", "--forbid", "odin/tui",
-              "--forbid", "odin/planhost", "--forbid", "vendor/raven", "--forbid", "vendor/hako"]
-    run("deps-pure", [sys.executable, "-B", deps, PKG, "--forbid", PKG / "store",
-                      "--forbid", ROOT / "odin/workboard/store", *shared])
+    shared = ["odin/adapter", "vendor/miko", "odin/cmd", "odin/aicli", "odin/flowapi", "odin/runhost",
+              "odin/runstore", "odin/runstate", "odin/tui", "odin/planhost", "vendor/raven", "vendor/hako"]
+
+    def forbid(paths):
+        return [arg for path in paths for arg in ("--forbid", path)]
+
+    run("deps-pure", [sys.executable, "-B", deps, PKG, *forbid([PKG / "store", ROOT / "odin/workboard/store", *shared])])
     run("deps-store", [sys.executable, "-B", deps, PKG / "store", "--require", PKG,
                        "--require", ROOT / "odin/workboard/store",
-                       *[a for a in shared if a != "vendor/hako"]])
+                       *forbid([p for p in shared if p != "vendor/hako"])])
+    forbidden = run("deps-store-negative", [sys.executable, "-B", deps, PKG / "store",
+                                            "--forbid", ROOT / "odin/workboard/store"], expected_exit=1)
+    require("forbidden odin/workboard/store" in forbidden.splitlines(), "store dependency probe missed its control")
     for source in sorted(PKG.glob("*.odin")):
         text = source.read_text()
         require(re.search(r"^\s*foreign\s+(import|\w+\s*\{)", text, re.M) is None,

@@ -42,10 +42,6 @@ def status(reason):
     return rf"field status: expected {reason} actual \S+"
 
 
-def field(name):
-    return rf"field {re.escape(name)}: expected \S+ actual \S+"
-
-
 A = "association.odin"
 P = "store/store_darwin.odin"
 # (name, file under odin/workdeliverables, old, nth, new, occurrences, divergence)
@@ -59,7 +55,8 @@ MUTANTS = [
     ("length-only", A, "if sha256_of(bytes) != sha256_of(a.payload) {return false}\n\treturn mem.compare(bytes, a.payload) == 0", 1,
      "return len(bytes) == len(a.payload)", 1, status("Invalid")),
     ("version-ignored", P, "\tif req.expected_version != d.state.version {\n\t\tr.reason = .Stale\n\t\treturn\n\t}\n", 1, "", 1, status("Stale")),
-    ("reversed-order", P, "ORDER BY seq ASC LIMIT ?9", 1, "ORDER BY seq DESC LIMIT ?9", 1, field("visible")),
+    ("reversed-order", P, "ORDER BY seq ASC LIMIT ?9", 1, "ORDER BY seq DESC LIMIT ?9", 1,
+     r"(?m)field list observation: expected Ok actual Corrupt$\n +field visible: expected [0-9,]+ actual *$"),
     ("uncertain-as-success", P, "\t\tr.reason = .Indeterminate\n\t\treturn\n\t}\n\n\t// Confirm by a fresh reopen", 1,
      "\t\tr.reason = .None\n\t\treturn\n\t}\n\n\t// Confirm by a fresh reopen", 1, status("Indeterminate")),
     ("retired-served", P, "if !rfound || row.fence != req.fence {", 1, "if !rfound {", 1, status("Absent")),
@@ -187,10 +184,28 @@ def main():
         binaries[mode] = binary
     clean = binaries["none"]
 
+    prefix_env = {**replay_env, "NOKO_TEST_REPLAY_PREFIX": "1"}
+    prefix_data = json.loads(traces[0].read_text())
+    initial = prefix_data["states"][0]
+    prefix_data["states"] = [initial]
+    prefix = evidence / "initial-prefix.itf.json"
+    prefix.write_text(json.dumps(prefix_data))
+    run("prefix-requires-opt-in", [clean, prefix], env=replay_env, expect_fail=True)
+    run("prefix-clean", [clean, prefix], env=prefix_env)
+    initial["cur"]["b"]["phase"] = {"#bigint": "5"}
+    corrupt = evidence / "corrupt-prefix.itf.json"
+    corrupt.write_text(json.dumps(prefix_data))
+    for mode, replay_options in (("ordinary", replay_env), ("prefix", prefix_env)):
+        mismatch = run("corrupt-initial-" + mode, [clean, corrupt], env=replay_options, expect_fail=True)
+        require("field phase:" in mismatch, "corrupted initial state did not fail its comparison")
+
     for name, filename, old, nth, new, total, expect in MUTANTS:
         tree = work / ("mutant-" + name)
         shutil.copytree(PKG, tree / "odin/workdeliverables", ignore=shutil.ignore_patterns("proofs", "*.qnt"))
-        shutil.copytree(BOARD, tree / "odin/workboard", ignore=shutil.ignore_patterns("proofs", "replay"))
+        for dependency in (BOARD, ROOT / "odin/taskattempt", ROOT / "odin/topics"):
+            # Keep relative imports inside the mutant tree, including topics' workboard types.
+            shutil.copytree(dependency, tree / "odin" / dependency.name,
+                            ignore=shutil.ignore_patterns("proofs", "replay"))
         shutil.copytree(REPLAY, tree / "tests/workdeliverables/model", ignore=shutil.ignore_patterns("*.py"))
         shutil.copytree(ROOT / "vendor/raven/quint-odin", tree / "vendor/raven/quint-odin")
         (tree / "vendor/hako/.raven").mkdir(parents=True)
@@ -212,7 +227,7 @@ def main():
         require(failing is not None, f"mutant {name} never printed a divergence matching {expect}")
         minimized = evidence / f"minimized-{name}.itf.json"
         run("shrink-" + name, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
-            env={"RAVEN_RUNNER_BIN": str(binary), **replay_env})
+            env={"RAVEN_RUNNER_BIN": str(binary), **prefix_env})
         run("minimized-" + name + "-fails", [binary, minimized], env=replay_env, expect_fail=True)
         run("minimized-" + name + "-clean", [clean, minimized], env=replay_env)
         summary.setdefault("mutants", {})[name] = {"trace": failing.name, "expect": expect,

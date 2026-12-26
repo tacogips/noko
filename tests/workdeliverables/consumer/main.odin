@@ -174,7 +174,7 @@ board_version :: proc(e: ^Env) -> u64 {
 }
 
 meta_for :: proc(i: int) -> []u8 {
-	text := fmt.aprintf(`{"kind":"localOnly","localOnly":{"kind":"scratch","path":"/p%d"}}`, i)
+	text := fmt.aprintf("%s%d%s", `{"kind":"localOnly","localOnly":{"kind":"scratch","path":"/p`, i, `"}}`)
 	return transmute([]u8)text
 }
 
@@ -189,9 +189,9 @@ list_all :: proc(e: ^Env, f: wd.Fence) -> (items: [dynamic]wds.Item, why: wd.Rea
 	after: u64
 	for {
 		r := wds.list(e.store, wds.List_Request{fence = f, after = after, limit = 2})
-		if r.reason != .None {
+		if reason := r.reason; reason != .None {
 			wds.list_release(&r, context.allocator)
-			return items, r.reason
+			return items, reason
 		}
 		for it in r.items {append(&items, it)}
 		more := r.more
@@ -355,7 +355,19 @@ case_cuts_and_uncertainty :: proc() {
 	assign_and_deliver(&e)
 	accept(&e)
 	f := fence_of(&e)
-	want(record(&e, f, 0).reason, .None, "baseline")
+	// A rollback on the first write leaves a valid empty store after reopen.
+	e.store.cut = 4
+	first := record(&e, f, 99)
+	want(first.reason, .Indeterminate, "first write loses rollback acknowledgement")
+	check(first.has_id, "the first candidate id is reported")
+	reopen_store(&e)
+	empty, empty_why := list_all(&e, f)
+	check(empty_why == .None && len(empty) == 0, "no rows after the first rollback")
+	delete(empty)
+	first_lookup := wds.verify(e.store, wds.Verify_Request{fence = f, id = first.id})
+	want(first_lookup.reason, .Absent, "the first candidate did not land")
+	baseline := record(&e, f, 0)
+	check(baseline.reason == .None && baseline.seq == 1, "the first commit uses sequence one")
 	// One and two are proven rollbacks with no new row and no sequence advance.
 	for cut in 1 ..= 2 {
 		e.store.cut = cut

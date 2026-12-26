@@ -136,6 +136,24 @@ contention_and_unsafe_files_are_refused :: proc(t: ^testing.T) {
 	testing.expect(t, posix.unlink(c(database)) == .OK)
 	testing.expect(t, posix.symlink("/dev/null", c(database)) == .OK)
 	testing.expect_value(t, read(&store, &state), Error.Unsafe)
+
+	parent := fmt.tprintf("%s/unsafe-ancestor", TEST_ROOT)
+	child := fmt.tprintf("%s/settings", parent)
+	private_mode := transmute(posix.mode_t)u16(0o700)
+	testing.expect(t, posix.mkdir(c(parent), private_mode) == .OK)
+	testing.expect(t, posix.mkdir(c(child), private_mode) == .OK)
+	testing.expect(t, posix.chmod(c(parent), transmute(posix.mode_t)u16(0o770)) == .OK)
+	_, err := open(child)
+	testing.expect_value(t, err, Error.Unsafe)
+	info: posix.stat_t
+	database_under_parent := c(fmt.tprintf("%s/settings.db", child))
+	testing.expect(t, posix.lstat(database_under_parent, &info) != .OK && posix.errno() == .ENOENT)
+	testing.expect(t, posix.chmod(c(parent), private_mode) == .OK)
+	// open validates and closes its SQLite session before returning.
+	trusted, trusted_err := open(child)
+	testing.expect_value(t, trusted_err, Error.None)
+	testing.expect_value(t, read(&trusted, &state), Error.None)
+	testing.expect(t, state.count == 0 && state.revision == 0)
 }
 
 @(test)

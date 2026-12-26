@@ -591,11 +591,11 @@ verify :: proc(h: ^Handle, req: Verify_Request) -> (r: Verify_Result) {
 		r.reason = rwhy
 		return
 	}
+	defer row_release(&row, h.allocator)
 	if !rfound || row.fence != req.fence {
 		r.reason = .Absent
 		return
 	}
-	defer row_release(&row, h.allocator)
 	if !row_valid(&row, h.allocator) {
 		r.reason = .Corrupt
 		return

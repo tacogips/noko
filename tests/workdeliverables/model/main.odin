@@ -55,6 +55,8 @@ Replay_State :: struct {
 	high:       u64,
 	vis:        string,
 	consistent: bool,
+	list_error: wd.Reason,
+	bad_sequence: bool,
 	started:    bool,
 }
 
@@ -83,7 +85,7 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Dec
 	v.sver = num(r, "sver") or_return
 	v.which = num(r, "which") or_return
 	v.cut = num(r, "cut") or_return
-	if v.meta > 3 || v.sstale > 2 || v.spay > 1 || v.sver > 1 || v.which > 8 || v.cut > 4 {return {}, bad("input outside the model")}
+	if v.meta > 3 || v.sstale > 2 || v.spay > 1 || v.sver > 1 || v.which > 9 || v.cut > 4 {return {}, bad("input outside the model")}
 	return v, nil
 }
 
@@ -189,7 +191,7 @@ current_fence :: proc(s: ^Replay_State) -> wd.Fence {
 
 meta_for :: proc(m: u64) -> []u8 {
 	if m == 0 {return transmute([]u8)string(`{"kind":"localOnly"}`)}
-	text := fmt.aprintf(`{"kind":"localOnly","localOnly":{"kind":"scratch","path":"/p%d"}}`, m)
+	text := fmt.aprintf("%s%d%s", `{"kind":"localOnly","localOnly":{"kind":"scratch","path":"/p`, m, `"}}`)
 	return transmute([]u8)text
 }
 
@@ -197,26 +199,25 @@ meta_for :: proc(m: u64) -> []u8 {
 observe :: proc(s: ^Replay_State) -> bool {
 	st, why := wbs.snapshot(s.board)
 	if why != .None {return false}
-	s.phase, s.att, s.high, s.vis, s.consistent = 0, 0, 0, "", true
+	s.phase, s.att, s.high, s.vis, s.consistent, s.list_error = 0, 0, 0, "", true, .None
 	if mi := wb.managed_index(&st.handover, s.task); mi >= 0 {
 		m := st.handover.tasks[mi]
 		s.att = m.attempt
-		switch m.phase {
-		case .Active: s.phase = 1
-		case .Pending: s.phase = 2
-		case .Accepted: s.phase = 3
-		case .Returned: s.phase = 4
-		}
+		s.phase = phase_code(m.phase)
 	}
 	wb.state_release(&st)
 	if s.phase != 3 {return true}
 	r := wds.list(s.store, wds.List_Request{fence = current_fence(s), limit = wd.MAX_PAGE})
 	defer wds.list_release(&r, context.allocator)
-	if r.reason != .None {return false}
+	s.list_error = r.reason
+	if s.list_error != .None {return true}
 	s.high = r.high
-	text := strings.builder_make()
+	// The driver compares this observation before resetting its step scratch.
+	text, alloc_err := strings.builder_make(context.temp_allocator)
+	if alloc_err != nil {return false}
 	for it in r.items {
-		fmt.sbprintf(&text, "%d,", it.seq)
+		if _, err := strings.write_u64(&text, it.seq); err != nil {return false}
+		if _, err := strings.write_byte(&text, ','); err != nil {return false}
 		if it.seq == 0 || it.seq > MAX_SEQ {
 			s.consistent = false
 			continue
@@ -262,6 +263,7 @@ status_of :: proc(r: wd.Reason) -> string {
 apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 	if !s.started {return false}
 	steps += 1
+	s.bad_sequence = false
 	switch a.op {
 	case "assign":
 		s.status = "Ok" if signed_step(s, 1, .Assign, 2, 3, nil) else "Illegal"
@@ -301,7 +303,7 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 		r := wds.record(s.store, wds.Record_Request{fence = f, expected_version = exp, meta = meta, payload = SAME_SIZE if a.spay == 1 else PAYLOAD})
 		s.store.cut = 0
 		s.status = status_of(r.reason)
-		if r.reason == .None && (r.seq == 0 || r.seq > MAX_SEQ) {return false}
+		s.bad_sequence = r.reason == .None && (r.seq == 0 || r.seq > MAX_SEQ)
 	case "list":
 		f := current_fence(s)
 		if a.sstale == 1 {f.attempt += 1}
@@ -330,6 +332,8 @@ compare :: proc(s: ^Replay_State, e: Expected, diffs: ^[dynamic]q.Field_Diff) ->
 	ok = q.check_field(diffs, "att", e.att, s.att) && ok
 	want_seq := e.seq if e.phase == 3 else 0
 	ok = q.check_field(diffs, "seq", want_seq, s.high) && ok
+	ok = q.check_field(diffs, "invalid record sequence", false, s.bad_sequence) && ok
+	ok = q.check_field(diffs, "list observation", "Ok", status_of(s.list_error)) && ok
 	ok = q.check_field(diffs, "visible", e.vis, s.vis) && ok
 	ok = q.check_field(diffs, "ids", true, s.consistent) && ok
 	return ok
@@ -344,12 +348,33 @@ cleanup :: proc(s: ^Replay_State) {
 	s^ = {}
 }
 
+phase_code :: proc(phase: wb.Phase) -> u64 {
+	switch phase {
+	case .Active: return 1
+	case .Pending: return 2
+	case .Accepted: return 3
+	case .Returned: return 4
+	case .Suspended: return 5
+	case .Interrupted: return 6
+	case .Cancelled: return 7
+	}
+	unreachable()
+}
+
 main :: proc() {
+	phases := [?]wb.Phase{.Active, .Pending, .Accepted, .Returned, .Suspended, .Interrupted, .Cancelled}
+	for phase, i in phases {
+		if phase_code(phase) != u64(i + 1) {os.exit(1)}
+	}
 	driver := q.Driver(Replay_State, Expected, Action){
 		name = "work-deliverables", decode_action = decode_action, decode_expected = decode_expected,
 		apply_init = apply_init, apply_step = apply_step, compare = compare,
 		action_name = action_name, cleanup = cleanup,
 	}
 	if code := q.run_cli(driver); code != 0 {os.exit(code)}
-	if runs == 0 || steps == 0 {os.exit(1)}
+	if runs == 0 {os.exit(1)}
+	if steps == 0 {
+		prefix := os.get_env("NOKO_TEST_REPLAY_PREFIX", context.temp_allocator) == "1"
+		if !prefix || len(os.args) != 2 || runs != 1 {os.exit(1)}
+	}
 }

@@ -154,6 +154,8 @@ module deliverables {
     (inp.op == "list" or inp.op == "verify" or inp.op == "restart") implies cur == prev,
     // Only an accepted parent shows rows, and only its own.
     (cur.b.phase != 3) implies (visOf(cur) == List()),
+    visOf(cur).indices().forall(i => cur.rows.indices().exists(j =>
+      cur.rows[j].seq == visOf(cur)[i] and cur.rows[j].att == cur.b.att and cur.rows[j].head == cur.b.head)),
     visOf(cur).indices().forall(i => i == 0 or visOf(cur)[i] > visOf(cur)[i - 1]),
     // A moved parent retires old rows without removing them.
     (inp.op == "reopen" and status == "Ok") implies and { visOf(cur) == List(), cur.rows == prev.rows },

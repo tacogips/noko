@@ -199,7 +199,27 @@ run_store_closes_cancellation_and_recovers_fenced_owners :: proc(t: ^testing.T) 
 	_, early := run_admit(database, request("late", "third", TTL_NANOS), NOW)
 	testing.expect_value(t, early, "task is not runnable")
 	rerun := Decide_Input{task = "late", principal = "local", decision_id = "d-1", expected = 3, choice = .Rerun}
-	testing.expect_value(t, decide_task(database, rerun, NOW), "")
+	testing.expect_value(t, decide_task(database, rerun, NOW), "task does not need a decision")
+	refuses_owner(t, database, stale)
+	for fence in ([2]i64{3, 2}) {
+		if fence == 3 {
+			execute_one(t, database, "UPDATE work_tasks SET fence=3,payload_json=json_set(payload_json,'$.fence',3) WHERE id='late'")
+			testing.expect_value(t, decide_recovering(database, rerun, NOW), "task does not need a decision")
+		} else {
+			execute_one(t, database, "UPDATE work_tasks SET fence=2,payload_json=json_set(payload_json,'$.fence',2) WHERE id='late'")
+			old_version := rerun
+			old_version.expected = 2
+			testing.expect_value(t, decide_recovering(database, old_version, NOW), "task version conflict")
+		}
+		testing.expect_value(t, integer(t, database, "SELECT fence FROM work_tasks WHERE id='late' AND state='running' AND version=3 AND json_extract(payload_json,'$.fence')=fence"), fence)
+		testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_attempts WHERE task_id='late' AND state='terminal' AND launch_phase='fenced'"), 1)
+		testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_decisions WHERE task_id='late'"), 1)
+		testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_decision_applications WHERE decision_id='d-1'"), 0)
+	}
+	testing.expect_value(t, decide_recovering(database, rerun, NOW), "")
+	testing.expect(t, decide_recovering(database, rerun, NOW) != "")
+	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_decisions WHERE task_id='late' AND json_extract(payload_json,'$.producer')='human' AND json_extract(payload_json,'$.kind.kind')='rerun'"), 1)
+	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_decision_applications WHERE decision_id='d-1' AND json_extract(payload_json,'$.fromVersion')=3 AND json_extract(payload_json,'$.toVersion')=4"), 1)
 	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_attempts WHERE session_id='session-second' AND state='reconciled'"), 1)
 	next := request("late", "fourth", TTL_NANOS)
 	next.expected_version = 4

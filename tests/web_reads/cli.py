@@ -121,9 +121,25 @@ class World:
 
     def patch(self, store, identity, names, profile="default", scope="user"):
         """Set environment names through the historical input of a one-shot host."""
+        where = {"profile": profile, "scope": scope}
+        old_revision = self.revision(store, identity, **where)
+        reply = self.send_patch(store, identity, names, int(old_revision), **where)
+        check(b'"errors"' in reply, "the numeric revision was accepted")
+        check(self.revision(store, identity, **where) == old_revision, "numeric revision changed the store")
+
+        reply = self.send_patch(store, identity, names, old_revision, **where)
+        check(b'"errors"' not in reply and b'"data"' in reply, "the patch was refused")
+        new_revision = self.revision(store, identity, **where)
+        check(int(new_revision) == int(old_revision) + 1, "the patch did not advance the revision once")
+
+        reply = self.send_patch(store, identity, names, old_revision, **where)
+        check(b'"errors"' in reply, "the stale revision was accepted")
+        check(self.revision(store, identity, **where) == new_revision, "stale revision changed the store")
+
+    def send_patch(self, store, identity, names, revision, profile, scope):
         token = hashlib.sha256(os.urandom(32)).hexdigest()
         variables = {"input": {"identity": identity,
-                               "ifRevision": int(self.revision(store, identity, profile=profile, scope=scope)),
+                               "ifRevision": revision,
                                "configuration": {"environmentVariables": {
                                    name: f"{CANARY}-{at}" for at, name in enumerate(names)}}}}
         process = subprocess.Popen(
@@ -150,7 +166,7 @@ class World:
                 process.wait()
             process.stdout.close()
             process.stderr.close()
-        check(b'"errors"' not in reply and b'"data"' in reply, "the patch was refused")
+        return reply
 
 
 def read_all(sock):
@@ -396,13 +412,24 @@ def refusals(server):
     for method in ("POST", "PUT", "DELETE", "PATCH"):
         expect(server.get("/api/v1/instances/alpha/environment", method=method), 404, API_404, what=method)
     expect(server.get(sources, method="HEAD"), 404, API_404, head=True)
-    for path in ("/api/v1/workflows", "/api/v1/instances", "/api/v1/instances/alpha",
-                 "/api/v1/instances/alpha/reload", "/api/v1/instances/alpha/executions/7/cancel",
-                 "/api/v1/executions/7/evidence", "/api/v1/workflow-editor/definition",
-                 "/api/v1/workflow-editor/launches/1", "/api/v1/workflow-editor/editable-copy"):
+    for path in ("/api/v1/workflows", "/api/v1/instances/alpha", "/api/v1/executions/7/evidence",
+                 "/api/v1/workflow-editor/definition", "/api/v1/workflow-editor/launches/1",
+                 "/api/v1/workflow-editor/editable-copy"):
         expect(server.get(path), 404, API_404, what=path)
         expect(server.get(path, method="POST", payload=b"{}"), 404, API_404, what=path)
     own = f"127.0.0.1:{server.port}"
+    status, _, bootstrap = server.get("/api/v1/bootstrap")
+    check(status == 200, "bootstrap refused")
+    token = json.loads(bootstrap).get("csrfToken", "")
+    check(re.fullmatch(r"[0-9a-f]{64}", token), "invalid bootstrap token")
+    admitted = [f"Origin: http://{own}", f"X-Noko-CSRF: {token}",
+                "X-Noko-Profile: default", "Content-Type: application/json"]
+    for path in ("/api/v1/instances", "/api/v1/instances/alpha/reload",
+                 "/api/v1/instances/alpha/executions/7/cancel"):
+        expect(server.get(path), 404, API_404, what=path)
+        expect(server.get(path, method="POST", payload=b"{}"), 403, b'{"error":"invalid_origin"}', what=path)
+        expect(server.get(path, admitted, method="POST", payload=b"{}"),
+               403, b'{"error":"writes_disabled"}', what=path)
     for headers, status, code in (
             (["Origin: http://example.test", "Content-Type: application/json"], 403, b'{"error":"invalid_origin"}'),
             ([f"Origin: http://{own}", "X-Noko-CSRF: " + "0" * 64, "Content-Type: application/json"], 403,

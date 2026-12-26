@@ -295,7 +295,7 @@ login_finish :: proc(
 	ceremony := wa.take_ceremony(&service.runtime, ceremony_id, .Login, at) or_return
 	admit_session(service, at) or_return
 	subject, find_err := authlocal.find_active_credential(&service.users, input.id, allocator)
-	if find_err != .None {return {}, from_store(find_err)}
+	if find_err != .None {return {}, .Unauthorized if find_err == .Missing else from_store(find_err)}
 	defer authlocal.release_subject(&subject, allocator)
 	wa.subject_admit_decision(true, true, true, subject.credential.revoked) or_return
 	response := input

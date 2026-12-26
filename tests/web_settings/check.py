@@ -20,6 +20,9 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from private_scratch import private_scratch  # noqa: E402
+
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 PACKAGE = "odin/websettings"
 STORE = f"{PACKAGE}/local"
@@ -63,6 +66,7 @@ def main():
     os.chdir(ROOT)
     run_dir = Path(os.environ["RAVEN_RUN_DIR"]).resolve(strict=True)
     work = Path(tempfile.mkdtemp(prefix="settings.", dir=run_dir))
+    fixture_base = private_scratch(work)
     logs = Path(tempfile.mkdtemp(prefix="web-settings-logs.", dir=ROOT / ".raven"))
     traces = work / "traces"
     print("logs", logs, "seed", SEED, flush=True)
@@ -93,7 +97,7 @@ def main():
         run("deps-" + label, command)
 
     def private(name):
-        path = work / name
+        path = fixture_base / name
         path.mkdir(mode=0o700)
         return path
 

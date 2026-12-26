@@ -7,7 +7,7 @@ import "core:strings"
 import "core:testing"
 
 REPO_OK :: `{"kind":"repository","repository":{"root":"/r","remote":"origin","branch":"main","baseRevision":"abc","dirtyPaths":[],"state":{"kind":"published"},"headCommit":"def"}}`
-DOC_OK :: `{"kind":"document","document":{"store":"docs","ids":[],"producedByStepIds":["s1"],"instance":""}}`
+DOC_OK :: `{"kind":"document","document":{"store":"docs","ids":[],"producedByStepIds":["s1"]}}`
 LOCAL_OK :: `{"kind":"localOnly","localOnly":{"kind":"scratch","path":"/tmp/x"}}`
 SHA :: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -25,9 +25,13 @@ bundle :: proc(files: int, each_bytes: u64, written := "2024-02-29T10:20:30.5+05
 	strings.write_string(&b, `{"kind":"artifactBundle","artifactBundle":{"files":[`)
 	for i in 0 ..< files {
 		if i > 0 {strings.write_byte(&b, ',')}
-		fmt.sbprintf(&b, `{"path":"f%d","sha256":"%s","bytes":%d}`, i, sha, each_bytes)
+		strings.write_byte(&b, '{')
+		fmt.sbprintf(&b, `"path":"f%d","sha256":"%s","bytes":%d`, i, sha, each_bytes)
+		strings.write_byte(&b, '}')
 	}
-	fmt.sbprintf(&b, `],"location":{"kind":"gitRef","locator":"refs/x","digest":"d","writtenAt":"%s"}}}`, written)
+	strings.write_string(&b, `],"location":{`)
+	fmt.sbprintf(&b, `"kind":"gitRef","locator":"refs/x","digest":"d","writtenAt":"%s"`, written)
+	strings.write_string(&b, "}}}")
 	return strings.clone(strings.to_string(b), context.temp_allocator)
 }
 
@@ -56,6 +60,7 @@ rejects_malformed_closed_unions :: proc(t: ^testing.T) {
 		`{"kind":"document","document":{"store":"  ","ids":[],"producedByStepIds":[]}}`,
 		`{"kind":"document","document":{"store":"s","ids":[" "],"producedByStepIds":[]}}`,
 		`{"kind":"document","document":{"store":"s","ids":[1],"producedByStepIds":[]}}`,
+		`{"kind":"document","document":{"store":"s","ids":[],"producedByStepIds":[],"instance":""}}`,
 		`{"kind":"document","document":{"store":"s","ids":[],"producedByStepIds":[],"instance":""}}x`,
 		`{"kind":"document","document":{"store":null,"ids":[],"producedByStepIds":[]}}`,
 		`{"kind":"document","document":{"store":"s","ids":[],"producedByStepIds":[],"instance":true}}`,
@@ -99,7 +104,7 @@ bundle_limits_dates_and_hashes :: proc(t: ^testing.T) {
 
 @(test)
 nesting_and_entry_bounds :: proc(t: ^testing.T) {
-	deep := strings.concatenate({`{"kind":"document","document":{"store":"s","ids":`, strings.repeat("[", 20), strings.repeat("]", 20), `,"producedByStepIds":[]}}`}, context.temp_allocator)
+	deep := strings.concatenate({`{"kind":"document","document":{"store":"s","ids":`, strings.repeat("[", 20, context.temp_allocator), strings.repeat("]", 20, context.temp_allocator), `,"producedByStepIds":[]}}`}, context.temp_allocator)
 	expect_meta(t, deep, .Limit)
 	b := strings.builder_make()
 	defer strings.builder_destroy(&b)
