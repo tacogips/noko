@@ -607,6 +607,12 @@ spec_matrix_close :: proc(m: ^Spec_Matrix)
   control character, the rule of `sync_url`: `invalid --cursor`.
 * Routing: `cli.canonical` of `{"body":"","specialistConfig":TEXT,"variables":V,"workflow":W}`, where TEXT is the
   file text as a JSON string and V defaults to `{}`.
+* The lanes' notes go to standard error through `spec_matrix_note_to`, which never waits for its reader, so a
+  lane can always be joined while the lease is held. One lane at a time takes the stream: the lock is tried 10
+  times, a millisecond apart, and a lane that cannot get it drops the line. The descriptor first gets
+  `F_SETNOSIGPIPE`, so that a closed reader is a refused write and no signal, and is then made nonblocking.
+  Nothing is written unless both hold. A refused write ends the line. Both settings are then put back, flags
+  first; an interrupted flag call is made at most 4 times. No signal handler is touched.
 * `spec_matrix_run_lane` starts one lane with `once`, then loops: `flowrun.darwin_wait(nil, 100)`, renew the lease,
   on a signal `transport.cancel`. It joins and returns the halt text. HTTP can take longer than the 5 s lease, so it must not run on the main thread.
 

@@ -251,3 +251,139 @@ a_failed_change_leaves_the_callers_sink_as_it_was :: proc(t: ^testing.T) {
 	testing.expect_value(t, sink_text(&small), PREFIX)
 	testing.expect_value(t, generation(t, root), u64(1))
 }
+
+// The stored account as a logout and a sign-in leave it: generation 1 again.
+@(private = "file")
+replace_record :: proc(t: ^testing.T, root, token, scopes: string) {
+	store, st := auth.open(root, true)
+	if !testing.expect_value(t, st, auth.Status.Ok) {return}
+	defer auth.close(&store)
+	_ = auth.delete_account(&store, SERVICE, DEFAULT_ACCOUNT)
+	access, made := secret.make_secret(token, context.temp_allocator)
+	testing.expect(t, made)
+	generation, put_st := auth.put(&store, SERVICE, DEFAULT_ACCOUNT, {subject = "W", scopes = scopes, access = access})
+	testing.expect_value(t, put_st, auth.Status.Ok)
+	testing.expect_value(t, generation, u64(1))
+}
+
+@(private = "file")
+Replacement :: struct {
+	t:             ^testing.T,
+	root:          string, // lifetime: the test's
+	token, scopes: string,
+	after_read:    bool, // replace once the record was read, else right before
+	done:          bool,
+}
+
+@(private = "file")
+replace_once :: proc(r: ^Replacement) {
+	if r.done {return}
+	r.done = true
+	// Another process writes: nothing of it comes from the command under test.
+	context.allocator = context.temp_allocator
+	replace_record(r.t, r.root, r.token, r.scopes)
+}
+
+@(private = "file")
+WRITER :: "secret_canary_writer_0123456789"
+@(private = "file")
+READER :: "secret_canary_reader_0123456789"
+
+@(private = "file")
+replacing_env :: proc(store: ^auth.Store, client: ^transport.Client, r: ^Replacement) -> Env {
+	return {
+		store = store,
+		client = client,
+		ctx = r, // lifetime: the caller's, for one operation
+		// The store asks for the time after it has read the record.
+		now = proc(ctx: rawptr) -> i64 {
+			r := (^Replacement)(ctx) // lifetime: the caller's, for one operation
+			if r.after_read {replace_once(r)}
+			return 1369353600
+		},
+	}
+}
+
+// A write never goes out with a token of a record that does not allow it,
+// although a sign-in replaces the record at the same generation, before or
+// right after the read.
+@(test)
+a_replaced_record_never_lends_its_grant :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	root, made := private_root(t)
+	if !made {return}
+	defer os.remove_all(root)
+	before_lease = proc(env: ^Env) {
+		r := (^Replacement)(env.ctx) // lifetime: the caller's, for one operation
+		if !r.after_read {replace_once(r)}
+	}
+	defer before_lease = nil
+	for row in ([]struct {
+		first, second: string, // the scopes before and after the replacement
+		after_read:    bool,
+	} {
+		{WRITE_SCOPE, READ_SCOPE, false},
+		{READ_SCOPE, WRITE_SCOPE, false},
+		{WRITE_SCOPE, READ_SCOPE, true},
+		{READ_SCOPE, WRITE_SCOPE, true},
+	}) {
+		// The writer record holds WRITER and the read-only record READER.
+		first := row.first == WRITE_SCOPE ? WRITER : READER
+		second := row.second == WRITE_SCOPE ? WRITER : READER
+		for preflight in ([]bool{false, true}) {
+			replace_record(t, root, first, row.first)
+			store, st := auth.open(root, false)
+			if !testing.expect_value(t, st, auth.Status.Ok) {return}
+			defer auth.close(&store)
+			client: transport.Client // not ready: a request that reaches it is not sent
+			r := Replacement{t = t, root = root, token = second, scopes = row.second, after_read = row.after_read}
+			env := replacing_env(&store, &client, &r)
+			winner := row.after_read ? row.first : row.second
+			writes := winner == WRITE_SCOPE
+			if preflight {
+				f := require_write(&env, DEFAULT_ACCOUNT)
+				testing.expect_value(t, f.status, writes ? Status.Ok : Status.Write_Not_Allowed)
+				testing.expect(t, r.done)
+				continue
+			}
+			s := Session{env = &env, account = DEFAULT_ACCOUNT}
+			defer session_destroy(&s)
+			resp, f := call(&s, {http = .Post, path = "pages"})
+			transport.response_destroy(&resp)
+			testing.expect(t, r.done)
+			testing.expect_value(t, f.status, writes ? Status.Invalid_Argument : Status.Write_Not_Allowed)
+			testing.expect_value(t, s.tokens_n, writes ? 1 : 0)
+			if writes && s.tokens_n == 1 {testing.expect_value(t, secret.expose(s.tokens[0]), WRITER)}
+		}
+	}
+
+	// With every allocation refused in turn a read-only record stays unsent.
+	finished := false
+	for fail_at in 1 ..= 500 {
+		replace_record(t, root, WRITER, WRITE_SCOPE)
+		store, st := auth.open(root, false)
+		if !testing.expect_value(t, st, auth.Status.Ok) {return}
+		defer auth.close(&store)
+		client: transport.Client
+		r := Replacement{t = t, root = root, token = READER, scopes = READ_SCOPE}
+		env := replacing_env(&store, &client, &r)
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		refusing := Refusing{backing = mem.tracking_allocator(&track), fail_at = fail_at}
+		{
+			context.allocator = {refusing_proc, &refusing}
+			s := Session{env = &env, account = DEFAULT_ACCOUNT}
+			defer session_destroy(&s)
+			resp, _ := call(&s, {http = .Post, path = "pages"})
+			transport.response_destroy(&resp)
+			testing.expectf(t, s.tokens_n == 0, "at %d: a token of a read-only record was held", fail_at)
+		}
+		testing.expectf(t, len(track.allocation_map) == 0, "at %d leaks", fail_at)
+		if !refusing.failed {
+			finished = true
+			break
+		}
+	}
+	testing.expect(t, finished)
+}

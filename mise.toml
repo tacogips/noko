@@ -2411,7 +2411,7 @@ for mode in $check_modes; do
   fixture=$(mktemp -d "$d/$mode/s3-fixture.XXXXXXXX")
   out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/s3" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/s3-tests" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
-  echo "$out" | grep -Eq "Finished 15 tests"
+  echo "$out" | grep -Eq "Finished 16 tests"
   odin build "$suite/driver" -vet -o:"$mode" -out:"$d/$mode/driver"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_s3 -o:"$mode" -out:"$d/$mode/noko"
   python -B "$suite/check.py" run "$d/$mode/driver" "$d/$mode/noko" "$d/$mode/run"
@@ -2545,7 +2545,7 @@ python -B "$deps" odin/connectors/registry --forbid odin/connectors/notion --for
 python -B "$deps" odin/cmd/noko --require odin/connectors/notion
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in notion:27 registry:2 transport:7; do
+  for row in notion:28 registry:2 transport:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2574,7 +2574,7 @@ odin build tests/notion_write/vectors $check_plain -vet -out:"$d/vectors"
 python -B tests/notion_write/cases.py proofs "$d/vectors"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in notion:27 registry:2 transport:7; do
+  for row in notion:28 registry:2 transport:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -5426,6 +5426,10 @@ for mode in $check_modes; do
     # open_store refuses a root below a directory that others can write.
     python -B scripts/private_fixture.py --log "$d/$mode/$name-tests.log" --tests "$count" --chdir -- odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$name-tests"
   done
+  odin build odin/cmd/noko -build-mode:test -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/matrix-cmd-tests"
+  # The lane warning over private pipes: the passing runs and the SIGPIPE control,
+  # one bounded process each.
+  python -B tests/matrix/note.py "$d/$mode/matrix-cmd-tests" "$d/$mode/matrix-note"
   odin build tests/matrix/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   python -B tests/matrix/check.py run "$d/$mode/driver" "$check_noko" "$d/$mode/run"
 done

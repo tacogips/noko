@@ -296,6 +296,32 @@ def search_pages(c):
     # The hits are gone: the offset is stale.
     fewer = notes_world(note("1", "needle"), note("3", "needle"))
     c.apple("notes", "search", "--query", "needle", "--after", cursor, world=fewer).failed("CONFLICT", 2)
+    search_offsets(c, page, ("--after", cursor))
+
+
+def search_offsets(c, page, after):
+    """The cursor at offset two against libraries of other sizes. A note is at most
+    one hit, so with no more notes than that the bodies are never acquired."""
+    def refused(*notes):
+        world = notes_world(*notes, count_bodies=True)
+        result = c.apple("notes", "search", "--query", "needle", *after, world=world)
+        result.failed("CONFLICT", 2)
+        lines = result.log.splitlines()
+        return sorted(line for line in lines if line.startswith(("EVENT bulk ", "EVENT acquired ", "EVENT read ")))
+
+    for count in (1, 2):
+        tail = [note(str(i), "needle" + "z" * 20000) for i in range(count)]
+        equal(refused(*tail), ["EVENT bulk id"], f"traffic with {count} notes at offset two")
+    # One note more than the offset: the bodies decide.
+    three = notes_world(*[note(str(i), "needle") for i in range(1, 4)], count_bodies=True)
+    equal(page(three, 2, after)[:2], (["3"], None), "the third hit of three notes")
+    # Enough notes, too few hits: both bulk calls, then the conflict.
+    equal(refused(note("1", "needle"), note("2", "needle"), note("3", "other")),
+          ["EVENT acquired 3 17", "EVENT bulk body", "EVENT bulk id"], "traffic with too few hits")
+    # A first page is never stale, with notes that do not match or with none.
+    equal(page(notes_world(note("1", "other"), count_bodies=True), 1)[:2], ([], None), "an empty first page")
+    equal(c.apple("notes", "search", "--query", "needle", world=notes_world()).data(),
+          {"items": [], "next_cursor": None}, "a search of no notes")
 
 
 def reordered_notes(c):
