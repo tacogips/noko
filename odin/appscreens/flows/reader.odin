@@ -360,29 +360,30 @@ key_missing :: proc(r: ^Reader) -> (keyed: bool) {
 @(private)
 read_listing :: proc(r: ^Reader, part: Part) -> bool {
 	p := &r.parts[part]
-	listing := Listing.Installed if part == .Installed else Listing.Offered
 	scratch := virtual.arena_allocator(&r.scratch)
-	text, problem := r.store.packages(r.store.user, listing, scratch)
-	if problem != "" {return part_failed(p, problem)}
-	// The identities behind the offered rows, of the same moment.
-	identities: []pkgcli.Offer
+	text, problem: string
+	// The offered rows with their sources, from one reading. lifetime: of
+	// r.allocator, released here; the bundle holds copies.
+	found: []pkgcli.Listed_Offer
+	defer pkgcli.listing_destroy(found, r.allocator)
 	if part == .Offered {
-		failed: string
-		identities, failed = r.store.offers(r.store.user, scratch)
-		if failed != "" {return part_failed(p, failed)}
+		found, problem = r.store.offered(r.store.user, r.allocator)
+	} else {
+		text, problem = r.store.packages(r.store.user, .Installed, scratch)
 	}
+	if problem != "" {return part_failed(p, problem)}
 	b, ok := bundle_new(r)
 	if !ok {return part_failed(p, NO_MEMORY)}
 	a := virtual.arena_allocator(&b.arena)
-	parsed: bool
-	b.listed, b.cut_off, parsed = parse_listing(text, listing, a, scratch)
-	if !parsed {
-		bundle_free(r, b)
-		return part_failed(p, CANNOT_READ_PACKAGES)
+	built: bool
+	if part == .Offered {
+		b.listed, b.cut_off, built = offered_listing(found, a)
+	} else {
+		b.listed, built = parse_listing(text, a, scratch)
 	}
-	if part == .Offered && !join_offers(b.listed, identities, a) {
+	if !built {
 		bundle_free(r, b)
-		return part_failed(p, NO_MEMORY)
+		return part_failed(p, NO_MEMORY if part == .Offered else CANNOT_READ_PACKAGES)
 	}
 	if p.bundle != nil && p.bundle.cut_off == b.cut_off && same_listed(p.bundle.listed, b.listed) {
 		bundle_free(r, b)

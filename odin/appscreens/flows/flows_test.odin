@@ -61,7 +61,10 @@ Fake :: struct {
 	install_version_n:         int,
 	own_sources:               bool, // offers are sources, not derived from the listing
 	sources:                   []pkgcli.Offer, // lifetime: borrowed from the test frame
-	offer_reads:               int,
+	offer_reads:               int, // paired readings
+	paired:                    []pkgcli.Listed_Offer, // the reading as it is; lifetime: borrowed from the test
+	next_paired:               []pkgcli.Listed_Offer, // the roots after that reading
+	refuse_after_reading:      ^Failing, // set: its allocator refuses once the rows are given
 	installed_offer:           pkgcli.Offer, // of the last install, in the temp allocator
 	// Set: every install answers what the production conversion makes of it.
 	native:                    ^pkglocal.Outcome, // lifetime: owned by the test, outlives the reader
@@ -139,36 +142,105 @@ fake_packages :: proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (stri
 	return text if text != "" else EMPTY, ""
 }
 
-// One offer per listed row, of registry r at /registry, unless the test gives
-// its own.
+// A copy of one row that listing_destroy releases. False: no memory, and row
+// holds what was copied.
 @(private = "file")
-fake_offers :: proc(user: rawptr, a: mem.Allocator) -> ([]pkgcli.Offer, string) {
-	f := (^Fake)(user)
-	f.offer_reads += 1
-	if f.own_sources {
-		out, err := make([]pkgcli.Offer, len(f.sources), a)
-		if err != nil {return nil, FAKE_NO_MEMORY}
-		copy(out, f.sources)
-		return out, ""
+fake_row :: proc(row: ^pkgcli.Listed_Offer, from: pkgcli.Listed_Offer, a: mem.Allocator) -> bool {
+	texts := [8]string{from.offer.registry, from.offer.root, from.offer.directory, from.offer.kind, from.offer.name, from.offer.version, from.title, from.description}
+	to := [8]^string{&row.offer.registry, &row.offer.root, &row.offer.directory, &row.offer.kind, &row.offer.name, &row.offer.version, &row.title, &row.description}
+	for text, i in texts {
+		kept, err := strings.clone(text, a)
+		if err != nil {return false}
+		to[i]^ = kept
 	}
-	// An answer that cannot be read is told by the listing.
-	parsed, err := json.parse(transmute([]u8)f.listings[.Offered], .JSON, true, a)
-	if err != nil {return nil, ""}
-	root, is_object := parsed.(json.Object)
-	if !is_object {return nil, ""}
-	list, is_list := root["packages"].(json.Array)
-	if !is_list {return nil, ""}
-	out, made := make([]pkgcli.Offer, len(list), a)
+	lists := [2][]string{from.tags, from.workflow_ids}
+	for list, k in lists {
+		made, err := make([]string, len(list), a)
+		if err != nil {return false}
+		if k == 0 {row.tags = made} else {row.workflow_ids = made}
+		for text, i in list {
+			kept, cerr := strings.clone(text, a)
+			if cerr != nil {return false}
+			made[i] = kept
+		}
+	}
+	row.choice = from.choice
+	return true
+}
+
+// The rows of the offered listing text, in the temporary allocator. Without
+// own_sources each row is installable from registry r at /registry; with them a
+// row takes the one source of its name, version, directory and kind, and is
+// Ambiguous without exactly one.
+@(private = "file")
+fake_listed :: proc(f: ^Fake) -> ([]pkgcli.Listed_Offer, string) {
+	text := f.listings[.Offered]
+	if text == "" {text = EMPTY}
+	// The type check of a whole listing that the click also makes.
+	if _, readable := still_offered(text, "", "", "", {}, context.temp_allocator); !readable {return nil, CANNOT_READ_PACKAGES}
+	parsed, err := json.parse(transmute([]u8)text, .JSON, true, context.temp_allocator)
+	if err != nil {return nil, CANNOT_READ_PACKAGES}
+	list := parsed.(json.Object)["packages"].(json.Array)
+	out, made := make([]pkgcli.Listed_Offer, len(list), context.temp_allocator)
 	if made != nil {return nil, FAKE_NO_MEMORY}
+	strings_of :: proc(value: json.Value) -> []string {
+		items, _ := value.(json.Array)
+		texts := make([]string, len(items), context.temp_allocator)
+		for item, i in items {texts[i] = string(item.(json.String))}
+		return texts
+	}
 	for item, i in list {
-		row, object := item.(json.Object)
-		if !object {continue}
+		row := item.(json.Object)
 		name, _ := row["name"].(json.String)
 		directory, _ := row["directory"].(json.String)
 		kind, _ := row["kind"].(json.String)
 		version, _ := row["version"].(json.String)
-		out[i] = {"r", "/registry", string(directory), string(kind), string(name), string(version)}
+		title, _ := row["title"].(json.String)
+		description, _ := row["description"].(json.String)
+		listed := pkgcli.Listed_Offer{
+			offer = {"r", "/registry", string(directory), string(kind), string(name), string(version)},
+			title = string(title), description = string(description),
+			tags = strings_of(row["tags"]), workflow_ids = strings_of(row["workflowIds"]),
+			choice = .Installable,
+		}
+		if f.own_sources {
+			matches := 0
+			for o in f.sources {
+				if o.name != listed.offer.name || o.version != listed.offer.version || o.directory != listed.offer.directory || o.kind != listed.offer.kind {continue}
+				listed.offer.registry, listed.offer.root = o.registry, o.root
+				matches += 1
+			}
+			if matches != 1 {
+				listed.offer.registry, listed.offer.root, listed.choice = "", "", .Ambiguous
+			}
+		}
+		out[i] = listed
 	}
+	return out, ""
+}
+
+@(private = "file")
+fake_offered :: proc(user: rawptr, a: mem.Allocator) -> ([]pkgcli.Listed_Offer, string) {
+	f := (^Fake)(user)
+	f.calls[.Offered] += 1
+	f.offer_reads += 1
+	if f.problems[.Offered] != "" {return nil, f.problems[.Offered]}
+	source := f.paired
+	if source == nil {
+		problem: string
+		source, problem = fake_listed(f)
+		if problem != "" {return nil, problem}
+	}
+	out, err := make([]pkgcli.Listed_Offer, len(source), a)
+	if err != nil {return nil, FAKE_NO_MEMORY}
+	for from, i in source {
+		if !fake_row(&out[i], from, a) {
+			pkgcli.listing_destroy(out, a)
+			return nil, FAKE_NO_MEMORY
+		}
+	}
+	if f.next_paired != nil {f.paired, f.next_paired = f.next_paired, nil}
+	if f.refuse_after_reading != nil {f.refuse_after_reading.left^ = 0}
 	return out, ""
 }
 
@@ -195,7 +267,7 @@ fake_install :: proc(user: rawptr, offer: pkgcli.Offer, a: mem.Allocator) -> (st
 
 @(private = "file")
 store_of :: proc(f: ^Fake) -> Store {
-	return {user = f, stamp = fake_stamp, workflows = fake_workflows, definition = fake_definition, activation = fake_activation, held = fake_held, packages = fake_packages, offers = fake_offers, install = fake_install}
+	return {user = f, stamp = fake_stamp, workflows = fake_workflows, definition = fake_definition, activation = fake_activation, held = fake_held, packages = fake_packages, offered = fake_offered, install = fake_install}
 }
 
 @(private = "file")
@@ -702,7 +774,108 @@ merge_states :: proc(t: ^testing.T) {
 	testing.expect(t, !data.more_packages)
 	testing.expect_value(t, no_packages_text(data), "No packages. Check your local user registries, then press Cmd-R to refresh.")
 	if !update_guidance_follows_source(t) {return}
-	_ = only_workflow_packages_install(t)
+	if !only_workflow_packages_install(t) {return}
+	if !equal_keys_take_no_source(t) {return}
+	_ = indexless_is_browse_only(t)
+}
+
+// The pane of the one package "app" that rows list: what it says, that it shows
+// no source, and that nothing can be installed from it.
+@(private = "file")
+pane_without_source :: proc(t: ^testing.T, rows: []pkgcli.Listed_Offer, state: Package_State, label, sentence, description: string) -> bool {
+	f := Fake{paired = rows, listings = #partial {.Installed = EMPTY}}
+	defer fake_done(&f)
+	r: Rig
+	if !rig_open(t, &r, &f) {return false}
+	defer rig_close(&r)
+	if !feed(t, &r) || !draw(t, &r) {return false}
+	press(&r, 1304, 32) // Packages
+	if !draw(t, &r) {return false}
+	press(&r, LIST_X, 86)
+	if !draw(t, &r) {return false}
+	data, has := appmodel.model_data(&r.sh.model, ID, Data)
+	if !testing.expect(t, has && len(data.packages) == 1) {return false}
+	row := data.packages[0]
+	testing.expect_value(t, row.state, state)
+	testing.expect_value(t, row.offer, u64(0))
+	testing.expect_value(t, row.registry, "")
+	testing.expect_value(t, row.root, "")
+	testing.expect(t, drawn(&r, label), label)
+	testing.expect(t, drawn(&r, sentence), sentence)
+	testing.expect(t, drawn(&r, description), description)
+	testing.expect_value(t, labels_with(&r, "Registry:"), 0)
+	testing.expect_value(t, install_targets(&r), 0)
+	testing.expect_value(t, r.hub.queued, 0)
+	return testing.expect_value(t, f.installs, 0)
+}
+
+// A row of a registry without an index has the keys of an indexed row of
+// another registry. In either order neither source is shown under the
+// description of the other, and nothing is installed. A lone browse-only row
+// says why it cannot be installed.
+@(private = "file")
+equal_keys_take_no_source :: proc(t: ^testing.T) -> bool {
+	indexed := pkgcli.Listed_Offer{offer = {"r1", "/a", "app", "workflow", "app", "1.0.0"}, description = "indexed", choice = .Installable}
+	browsed := pkgcli.Listed_Offer{offer = {"", "", "app", "workflow", "app", "1.0.0"}, description = "browsed", choice = .Browse_Only}
+	for order in ([2][2]pkgcli.Listed_Offer{{indexed, browsed}, {browsed, indexed}}) {
+		rows := order
+		if !pane_without_source(t, rows[:], .Ambiguous, "Ambiguous", "More than one entry has this name.", rows[0].description) {return false}
+	}
+	alone := [1]pkgcli.Listed_Offer{browsed}
+	return pane_without_source(t, alone[:], .Unindexed, "Browse only", NO_INDEX, "browsed")
+}
+
+// The one package of a settled reading of r.
+@(private = "file")
+only_package :: proc(t: ^testing.T, r: ^Reader, loc := #caller_location) -> (row: Package, ok: bool) {
+	data, settled := settle(t, r, full = true, loc = loc)
+	if !settled || !testing.expect(t, data != nil && len(data.packages) == 1, loc = loc) {return}
+	return data.packages[0], true
+}
+
+// The production reading of a private home: a registry root without an index is
+// listed with its metadata and offers nothing; with an index the same package
+// is offered from that root.
+@(private = "file")
+indexless_is_browse_only :: proc(t: ^testing.T) -> bool {
+	home, made := private_home(t)
+	if !made {return false}
+	for folder in ([]string{".noko", ".noko/workflow-packages", "c", "c/packages"}) {
+		at, err := strings.clone_to_cstring(fmt.tprintf("%s/%s", home, folder), context.temp_allocator)
+		if !testing.expect(t, err == nil && posix.mkdir(at, {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return false}
+	}
+	made_package := pkgcli.run({"init", fmt.tprintf("%s/c/packages/app", home)}, home, "")
+	defer pkgcli.outcome_destroy(&made_package)
+	if !testing.expect_value(t, made_package.code, 0) {return false}
+	config := fmt.tprintf(`{{"registries":[{{"id":"r","url":"https://github.com/o/r","localPath":"%s/c"}}]}}`, home)
+	if !put_file(t, fmt.tprintf("%s/.noko/workflow-packages/registries.json", home), config) {return false}
+
+	n: Native
+	if !testing.expect(t, native_open(&n, home, context.allocator)) {return false}
+	defer native_close(&n)
+	r, opened_reader := reader_open(native_store(&n), context.allocator)
+	if !testing.expect(t, opened_reader) {return false}
+	defer reader_close(r)
+	row, read_ok := only_package(t, r)
+	if !read_ok {return false}
+	testing.expect_value(t, row.name, "app")
+	testing.expect_value(t, row.offered, "0.1.0")
+	testing.expect_value(t, row.directory, "packages/app")
+	testing.expect_value(t, row.kind, "workflow")
+	testing.expect_value(t, row.state, Package_State.Unindexed)
+	testing.expect_value(t, row.offer, u64(0))
+	testing.expect_value(t, row.registry, "")
+	testing.expect_value(t, row.root, "")
+	testing.expect_value(t, act(r, VERB_INSTALL, row.key << 32 | 1), u8(Act_Code.Gone))
+
+	index := `{"packages":[{"name":"app","directory":"packages/app","version":"0.1.0"}]}`
+	if !put_file(t, fmt.tprintf("%s/c/registry-index.json", home), index) {return false}
+	row, read_ok = only_package(t, r)
+	if !read_ok {return false}
+	testing.expect_value(t, row.state, Package_State.Offered)
+	testing.expect(t, row.offer != 0)
+	testing.expect_value(t, row.registry, "r")
+	return testing.expect_value(t, row.root, fmt.tprintf("%s/c", n.real))
 }
 
 // An installed package whose offer is another version: the pane says that an
@@ -1235,16 +1408,15 @@ install_checks_offer :: proc(t: ^testing.T) {
 	for tail in tails {
 		offer, shown := offer_again(t, r, &f)
 		if !shown {return}
-		bad, code, built := install_listing(r, &f, offer, {`{"packages":[`, APP, `,`, tail, `]}`}, context.temp_allocator)
+		_, code, built := install_listing(r, &f, offer, {`{"packages":[`, APP, `,`, tail, `]}`}, context.temp_allocator)
 		if !testing.expect(t, built, "the listing was not built") {return}
 		testing.expect_value(t, code, u8(Act_Code.Failed))
 		after, settled := settle(t, r)
 		if !settled || !testing.expect(t, after != nil) {return}
 		testing.expect_value(t, after.result.text, CANNOT_READ_PACKAGES)
 		testing.expect_value(t, f.installs, 3)
-		// The full parse refuses the same listings.
-		_, _, parsed := parse_listing(bad, .Offered, context.temp_allocator, context.temp_allocator)
-		testing.expect(t, !parsed, tail)
+		// The reading of a whole listing refused it too.
+		testing.expect_value(t, after.notes[.Offered].problem, CANNOT_READ_PACKAGES)
 	}
 	if !changed_texts_refuse(t) {return}
 }
@@ -1345,7 +1517,7 @@ recheck_keeps_nothing :: proc(t: ^testing.T) {
 			same, ok := still_offered(TEXT, "a", "1.0.0", "a", {title = "A", workflows = "z"}, a)
 			testing.expect(t, ok && same)
 		case 2:
-			rows, _, ok := parse_listing(TEXT, .Offered, a, a)
+			rows, ok := parse_listing(TEXT, a, a)
 			testing.expect(t, ok && len(rows) == 2)
 		}
 		return track.total_allocation_count
@@ -1417,12 +1589,12 @@ listing_output_moves_once :: proc(t: ^testing.T) {
 	pkgcli.outcome_destroy(&result, a)
 	testing.expect_value(t, text, OFFER_APP)
 
-	rows, _, parsed := parse_listing(text, .Offered, virtual.arena_allocator(&kept), virtual.arena_allocator(&scratch))
+	rows, parsed := parse_listing(text, virtual.arena_allocator(&kept), virtual.arena_allocator(&scratch))
 	delete(text, a)
 	virtual.arena_free_all(&scratch)
 	if !testing.expect(t, parsed && len(rows) == 1) {return}
 	testing.expect_value(t, rows[0].name, "app")
-	testing.expect_value(t, rows[0].directory, "app")
+	testing.expect_value(t, rows[0].version, "1.0.0")
 	testing.expect_value(t, len(track.allocation_map), 0)
 
 	// A refusal keeps only its reason, and every refused allocation unwinds.
@@ -1671,6 +1843,72 @@ install_names_the_listed_source :: proc(t: ^testing.T) {
 		defer fake_done(&each)
 		if !pane_of_ambiguous(t, &each, true) {return}
 	}
+	_ = paired_reading_never_mixes(t)
+}
+
+// The roots change right after a reading, to a package with the same name,
+// version, directory and kind. What is published is one reading or the other,
+// never the texts of one with the source of the other. The reading is released
+// once, whether its copy is used, equal to the rows before, or refused.
+@(private = "file")
+paired_reading_never_mixes :: proc(t: ^testing.T) -> bool {
+	first := [1]pkgcli.Listed_Offer{{offer = {"r", "/a", "app", "workflow", "app", "1.0.0"}, title = "A", choice = .Installable}}
+	second := [1]pkgcli.Listed_Offer{{offer = {"r", "/b", "app", "workflow", "app", "1.0.0"}, title = "B", choice = .Installable}}
+	f := Fake{paired = first[:], next_paired = second[:]}
+	defer fake_done(&f)
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	left, failed := max(int), false
+	memory := Failing{mem.tracking_allocator(&track), &left, &failed}
+	r, opened_reader := reader_open(store_of(&f), mem.Allocator{failing_proc, &memory})
+	if !testing.expect(t, opened_reader) {return false}
+	defer reader_close(r)
+	data, ok := settle(t, r)
+	if !ok || !testing.expect(t, data != nil && len(data.packages) == 1) {return false}
+	testing.expect_value(t, data.packages[0].title, "A")
+	testing.expect_value(t, data.packages[0].root, "/a")
+	testing.expect_value(t, f.offer_reads, 1)
+	testing.expect_value(t, f.calls[.Offered], 1)
+	old := data.packages[0].offer
+	testing.expect(t, old != 0)
+
+	f.stamps[.Offered] += 1
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil && len(data.packages) == 1) {return false}
+	testing.expect_value(t, data.packages[0].title, "B")
+	testing.expect_value(t, data.packages[0].root, "/b")
+	testing.expect(t, data.packages[0].offer != 0 && data.packages[0].offer != old)
+	testing.expect_value(t, act(r, VERB_INSTALL, old), u8(Act_Code.Changed))
+	testing.expect_value(t, f.installs, 0)
+	if _, settled := settle(t, r); !settled {return false}
+
+	// The same rows again: the copy is dropped.
+	held, readings := len(track.allocation_map), f.offer_reads
+	f.stamps[.Offered] += 1
+	if _, settled := settle(t, r); !settled {return false}
+	testing.expect_value(t, f.offer_reads, readings + 1)
+	testing.expect_value(t, len(track.allocation_map), held)
+
+	// No memory for the copy: the rows stay and the reading is tried again.
+	f.refuse_after_reading = &memory
+	f.stamps[.Offered] += 1
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil && len(data.packages) == 1) {return false}
+	testing.expect(t, failed)
+	testing.expect_value(t, data.notes[.Offered].problem, NO_MEMORY)
+	testing.expect_value(t, data.packages[0].title, "B")
+	testing.expect_value(t, len(track.allocation_map), held)
+	f.refuse_after_reading = nil
+	left = max(int)
+	cleared := false
+	for _ in 0 ..< RETRY_READS {
+		_, next := read(r)
+		if next != nil && next.notes[.Offered].problem == "" {cleared = true}
+	}
+	testing.expect(t, cleared, "the refused reading was not tried again")
+	testing.expect_value(t, len(track.allocation_map), held)
+	return testing.expect_value(t, len(track.bad_free_array), 0)
 }
 
 // Writes one file of a private folder that already has its parents.
@@ -1758,14 +1996,16 @@ native_install_refuses_a_swapped_source :: proc(t: ^testing.T) {
 	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
 	defer virtual.arena_destroy(&arena)
 	a := virtual.arena_allocator(&arena)
-	offers, problem := store.offers(&n, a)
-	if !testing.expect_value(t, problem, "") || !testing.expect_value(t, len(offers), 1) {return}
-	testing.expect_value(t, offers[0].root, fmt.tprintf("%s/a", n.real))
+	rows, problem := store.offered(&n, a)
+	defer pkgcli.listing_destroy(rows, a)
+	if !testing.expect_value(t, problem, "") || !testing.expect_value(t, len(rows), 1) {return}
+	testing.expect_value(t, rows[0].choice, pkgcli.Offer_Choice.Installable)
+	testing.expect_value(t, rows[0].offer.root, fmt.tprintf("%s/a", n.real))
 
 	if !put_file(t, config, registries(home, "b")) {return}
 	before, after := strings.builder_make(a), strings.builder_make(a)
 	tree_text(t, home, &before)
-	_, _, refusal, unknown := store.install(&n, offers[0], a)
+	_, _, refusal, unknown := store.install(&n, rows[0].offer, a)
 	testing.expect(t, strings.contains(refusal, "package offer changed since it was shown"), refusal)
 	testing.expect(t, !unknown)
 	tree_text(t, home, &after)
@@ -2940,9 +3180,9 @@ joined_list_is_bounded :: proc(t: ^testing.T) {
 	// lifetime: growth is a local of this test; both allocators borrow it only
 	// while parse_listing runs, and the rows live in the temporary allocator.
 	growth := Growth{backing = context.temp_allocator}
-	rows, cut_off, parsed := parse_listing(text, .Installed, {arming_proc, &growth}, {growth_proc, &growth})
+	rows, parsed := parse_listing(text, {arming_proc, &growth}, {growth_proc, &growth})
 	testing.expect(t, growth.armed)
-	if !testing.expect(t, parsed && !cut_off && len(rows) == 1) {return}
+	if !testing.expect(t, parsed && len(rows) == 1) {return}
 	testing.expectf(t, rows[0].needs == string(wanted[:]), "kept %d bytes, want 480", len(rows[0].needs))
 }
 

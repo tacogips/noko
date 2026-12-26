@@ -642,13 +642,13 @@ verify_service :: proc(ctx: rawptr, scope: string) -> string {
 	return ""
 }
 
-// The identities behind the offered listing: the same roots, read twice. Without
-// a registry there is none, as the listing is empty then.
+// The rows of `package search` with their sources: the same roots and the same
+// limit, read twice. Without a registry there is none.
 @(private = "file")
-offered_identities :: proc(user: rawptr, a: mem.Allocator) -> ([]pkgcli.Offer, string) {
+offered_rows :: proc(user: rawptr, a: mem.Allocator) -> ([]pkgcli.Listed_Offer, string) {
 	n := (^Native)(user)
 	if n.real == "" {return nil, "HOME is not set."}
-	found, status := pkgcli.find_offers({user_scope = true}, n.real, n.real, a)
+	found, status := pkgcli.find_listing({user_scope = true}, n.real, n.real, a, u64(MAX_ROWS_PER_LISTING))
 	switch status {
 	case .Found: return found, ""
 	case .Missing: return nil, ""
@@ -748,7 +748,7 @@ installed_of :: proc(result: ^pkglocal.Outcome, a: mem.Allocator) -> (out, warni
 }
 
 native_store :: proc(n: ^Native) -> Store {
-	return Store{user = n, stamp = stamp, workflows = workflows, definition = definition, activation = activation, held = owner_waits, packages = packages, offers = offered_identities, install = install_package}
+	return Store{user = n, stamp = stamp, workflows = workflows, definition = definition, activation = activation, held = owner_waits, packages = packages, offered = offered_rows, install = install_package}
 }
 
 // ---- the source --------------------------------------------------------------

@@ -39,6 +39,7 @@ Package_State :: enum u8 {
 	Other_Version, // installed, and another version is offered
 	Ambiguous, // offered more than once, or without one source
 	Unsupported, // not a workflow package
+	Unindexed, // its registry has no index: it is shown and cannot be installed
 }
 
 Package :: struct {
@@ -50,9 +51,9 @@ Package :: struct {
 	name, title, description:                        string,
 	offered, installed:                              string, // versions, "" when none
 	directory, kind, workflows, needs, tags:         string, // lists are joined with ", "
-	registry, root:                                  string, // the source of the offer, "" without typed
-	// The listed row is that of exactly one offer, which an install names.
-	typed:                                           bool,
+	// The source of the only entry of this name, when that row is installable;
+	// else "".
+	registry, root:                                  string,
 	offers:                                          int, // entries of this name in the registries
 	state:                                           Package_State,
 }
@@ -210,8 +211,10 @@ Store :: struct {
 	// next call that opens the catalog closes it first.
 	held:       proc(user: rawptr) -> bool,
 	packages:   proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (json: string, problem: string),
-	// Every identity behind the offered listing, to be called right after it.
-	offers:     proc(user: rawptr, a: mem.Allocator) -> (offers: []pkgcli.Offer, problem: string),
+	// The offered rows, each with its own source and choice, from one confirmed
+	// reading of the roots. They are of a and released once by the caller with
+	// pkgcli.listing_destroy. None, and nothing to release, with a problem.
+	offered:    proc(user: rawptr, a: mem.Allocator) -> (rows: []pkgcli.Listed_Offer, problem: string),
 	// Installs exactly offer, the identity that was shown; offer.version is ""
 	// when it showed none. It is refused when the roots no longer give it.
 	// unknown: the command failed and said nothing, so it may have committed;
