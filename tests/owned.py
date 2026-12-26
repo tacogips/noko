@@ -26,6 +26,8 @@ LINE_LIMIT = 4096
 END_GRACE = 10.0
 # One read of a growing log.
 READ_BYTES = 4096
+# Concurrent one-shot diagnostics allow a full 1 MiB per pipe per child.
+CONCURRENT_PIPE_LIMIT = 1 << 20
 URL_LINE = re.compile(rb"http://127\.0\.0\.1:([1-9][0-9]{0,4})/graphql\n")
 
 # code is None only if the child could not be reaped.
@@ -272,10 +274,12 @@ def settle_all(processes, limit=LIMIT):
     reads every pipe under one deadline, so that none waits for the reading of
     another. A child that has not closed its pipes and ended by then is killed.
     Returns the Ended of each, in order. A pipe must not have been read through
-    its own buffer before, as read_line() does not."""
+    its own buffer before, as read_line() does not. An over-limit pipe is still
+    drained, but neither pipe of that child is published."""
     errors = [[] for _ in processes]
     late = [False] * len(processes)
     taken = [{"stdout": bytearray(), "stderr": bytearray()} for _ in processes]
+    overflow = [set() for _ in processes]
     pending = [index for index, process in enumerate(processes) if collected(process) is None]
     with selectors.DefaultSelector() as ready:
         for index in pending:
@@ -297,7 +301,15 @@ def settle_all(processes, limit=LIMIT):
                     index, name = key.data
                     chunk = guarded(errors[index], "drain", lambda: os.read(key.fd, 65536))
                     if chunk:
-                        taken[index][name] += chunk
+                        if name in overflow[index]:
+                            continue
+                        buffer = taken[index][name]
+                        if len(chunk) <= CONCURRENT_PIPE_LIMIT - len(buffer):
+                            buffer.extend(chunk)
+                        else:
+                            errors[index].append(f"{name} exceeded {CONCURRENT_PIPE_LIMIT} bytes")
+                            overflow[index].add(name)
+                            buffer.clear()
                     else:
                         ready.unregister(key.fd)
 
@@ -325,8 +337,9 @@ def settle_all(processes, limit=LIMIT):
     for index, process in enumerate(processes):
         first = collected(process)
         if first is None:
-            first = Ended(bytes(taken[index]["stdout"]), bytes(taken[index]["stderr"]), process.returncode,
-                          late[index], errors[index])
+            out = b"" if overflow[index] else bytes(taken[index]["stdout"])
+            err = b"" if overflow[index] else bytes(taken[index]["stderr"])
+            first = Ended(out, err, process.returncode, late[index], errors[index])
             if process.returncode is not None:
                 process.collected_as = first
         ended.append(first)

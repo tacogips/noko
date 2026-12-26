@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -22,6 +23,8 @@ import traceback
 ROOT = Path(__file__).resolve().parents[2]
 PROCESS_LIMIT = 1800
 WORKERS = 3
+CLEANUP_GRACE = 5
+WORKER_LIMIT = 5 * PROCESS_LIMIT + 30
 USAGE = ("Usage: noko sandbox run [--backend auto|seatbelt|bubblewrap|container] [--working-dir PATH] "
          "[--read-path PATH]... [--write-path PATH]... [--credential-path PATH]... [--env NAME]... "
          "[--allow-network] [--timeout-ms N] [--container-image IMAGE] [--options TEXT] "
@@ -52,11 +55,70 @@ def alive(pid):
     return True
 
 
-def kill_leftover(pid):
+def remaining(deadline):
+    return max(0, deadline - time.monotonic())
+
+
+def read_pid(stream, seconds=20):
+    deadline = time.monotonic() + seconds
+    line = bytearray()
+    while len(line) < 32 and select.select([stream], [], [], remaining(deadline))[0]:
+        byte = os.read(stream.fileno(), 1)
+        if byte == b"\n":
+            require(line.isdigit() and int(line) > 1, "invalid PID announcement")
+            return int(line)
+        if not byte:
+            break
+        line.extend(byte)
+    raise AssertionError("no complete PID announcement")
+
+
+def session_groups(deadline):
+    session = os.getpid()
+    listing = subprocess.run(["/bin/ps", "-axo", "pid=,pgid="], stdout=subprocess.PIPE,
+                             check=True, timeout=remaining(deadline))
+    groups = set()
+    for row in listing.stdout.splitlines():
+        pid, group = map(int, row.split())
+        if pid <= 1 or group <= 1 or pid == session or group == session:
+            continue
+        try:
+            if os.getsid(pid) == session:
+                groups.add(group)
+        except ProcessLookupError:
+            continue
+    return groups
+
+
+GROUP_SIGNAL = """import os, signal, sys
+session, group, sig = map(int, sys.argv[1:])
+if os.getsid(0) != session or os.getpgrp() != group:
+    raise SystemExit(2)
+if sig == signal.SIGTERM:
+    signal.signal(sig, signal.SIG_IGN)
+os.kill(0, sig)
+"""
+
+
+def signal_group(group, sig, deadline):
+    # The kernel admits the helper only to a group in its own session.
+    # Once admitted the helper pins membership and signals its own group.
+    require(group > 1 and group != os.getpgrp(), "refusing the worker group")
     try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+        helper = subprocess.Popen([sys.executable, "-B", "-c", GROUP_SIGNAL,
+                                   str(os.getpid()), str(group), str(int(sig))],
+                                  process_group=group, close_fds=True, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (ProcessLookupError, PermissionError):
+        return False
+    try:
+        code = helper.wait(timeout=max(0, remaining(deadline) - 0.25))
+    except subprocess.TimeoutExpired:
+        helper.kill()
+        helper.wait(timeout=remaining(deadline))
+        raise
+    equal(code, 0 if sig == signal.SIGTERM else -signal.SIGKILL, "group signal helper")
+    return True
 
 
 class Case:
@@ -83,12 +145,14 @@ class Case:
         return env
 
     def start(self, args, env=None, launcher=(), **streams):
+        return self.spawn([*launcher, str(self.program), *self.prefix, *map(str, args)], env, **streams)
+
+    def spawn(self, command, env=None, **streams):
         streams.setdefault("stdin", subprocess.DEVNULL)
         streams.setdefault("stdout", subprocess.PIPE)
         streams.setdefault("stderr", subprocess.PIPE)
-        command = [*launcher, str(self.program), *self.prefix, *map(str, args)]
         process = subprocess.Popen(command, cwd=self.work, env=self.environment(env),
-                                   start_new_session=True, **streams)
+                                   process_group=0, **streams)
         self.processes.append(process)
         return process
 
@@ -103,11 +167,58 @@ class Case:
     def private_folders(self):
         return [p.name for p in self.app.iterdir() if p.name.startswith("sandbox-run-")]
 
-    def close(self):
+    def polite_stop(self, failed, grace):
         for process in self.processes:
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=PROCESS_LIMIT)
+            if failed and process.poll() is None:
+                process.terminate()
+        for process in self.processes:
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+
+        # First let direct wrappers run their own stop and reap loop.
+        while failed and any(p.poll() is None for p in self.processes) and remaining(grace) > 0.5:
+            time.sleep(0.02)
+        groups = session_groups(grace)
+        unexpected = groups if not failed else set()
+        signalled = set()
+        while groups and remaining(grace) > 0.5:
+            for group in sorted(groups - signalled):
+                if remaining(grace) <= 0.5:
+                    break
+                if signal_group(group, signal.SIGTERM, grace):
+                    signalled.add(group)
+            time.sleep(0.02)
+            groups = session_groups(grace)
+            signalled.intersection_update(groups)
+        return unexpected
+
+    def forced_stop(self, forced):
+        while True:
+            groups = session_groups(forced)
+            direct_live = any(p.poll() is None for p in self.processes)
+            if not groups and not direct_live:
+                # Check again after reaping direct children. A member can
+                # fork or go away between ps and the session lookup.
+                groups = session_groups(forced)
+                if not groups:
+                    return
+            require(remaining(forced) > 0, f"session groups survived cleanup: {groups}")
+            for group in sorted(groups):
+                signal_group(group, signal.SIGKILL, forced)
+            time.sleep(0.02)
+
+    def emergency_reap(self, deadline):
+        for process in self.processes:
+            if process.returncode is None:
+                process.kill()
+        for process in self.processes:
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+            process.wait(timeout=remaining(deadline))
+
+    def repair_folders(self):
         # The verdict is in. A folder that a mutant kept may hold a directory without
         # any mode bits, which the owner of the output directory could not remove.
         for parent, names, _ in os.walk(self.app):
@@ -115,6 +226,35 @@ class Case:
                 path = os.path.join(parent, name)
                 if not os.path.islink(path):
                     os.chmod(path, 0o700)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, _kind, failure, _trace):
+        errors = []
+        try:
+            unexpected = self.polite_stop(failure is not None, time.monotonic() + CLEANUP_GRACE)
+            require(not unexpected, f"session groups outlived a successful case: {unexpected}")
+        except Exception as error:
+            errors.append(error)
+        forced = time.monotonic() + CLEANUP_GRACE
+        try:
+            self.forced_stop(forced - 0.5)
+        except Exception as error:
+            errors.append(error)
+            try:
+                self.emergency_reap(forced)
+            except Exception as emergency:
+                errors.append(emergency)
+        try:
+            self.repair_folders()
+        except Exception as error:
+            errors.append(error)
+        if failure is not None:
+            for error in errors:
+                failure.add_note(f"case cleanup: {error!r}")
+        elif errors:
+            raise ExceptionGroup("case cleanup", errors)
 
 
 def confined(code, what):
@@ -230,22 +370,16 @@ def background_child(c):
     code, out, err = c.shell("/bin/sleep 300 & echo $!; exit 0")
     equal(code, 0, err)
     pid = int(out)
-    try:
-        require(not alive(pid), "the background child is still running")
-    finally:
-        kill_leftover(pid)
+    require(not alive(pid), "the background child is still running")
 
 
 def cancelled(c):
     process = c.start(("--", "/bin/sh", "-c", "echo $$; exec /bin/sleep 30"))
-    pid = int(process.stdout.readline())
-    try:
-        process.send_signal(signal.SIGINT)
-        _, err = process.communicate(timeout=PROCESS_LIMIT)
-        equal((process.returncode, err), (1, b"sandbox error: cancelled\n"), "cancel")
-        require(not alive(pid), "the command is still running")
-    finally:
-        kill_leftover(pid)
+    pid = read_pid(process.stdout)
+    process.send_signal(signal.SIGINT)
+    _, err = process.communicate(timeout=PROCESS_LIMIT)
+    equal((process.returncode, err), (1, b"sandbox error: cancelled\n"), "cancel")
+    require(not alive(pid), "the command is still running")
 
 
 def slow_reader(c):
@@ -291,13 +425,10 @@ IGNORING = ("import os, signal, sys\n"
 def inherited_signals(c):
     process = c.start(("--", "/bin/sh", "-c", "echo $$; /bin/sleep 1; exit 7"),
                       launcher=(sys.executable, "-B", "-c", IGNORING))
-    pid = int(process.stdout.readline())
-    try:
-        process.send_signal(signal.SIGHUP)
-        _, err = process.communicate(timeout=PROCESS_LIMIT)
-        equal((process.returncode, err), (7, b""), "ignored SIGCHLD and SIGHUP")
-    finally:
-        kill_leftover(pid)
+    read_pid(process.stdout)
+    process.send_signal(signal.SIGHUP)
+    _, err = process.communicate(timeout=PROCESS_LIMIT)
+    equal((process.returncode, err), (7, b""), "ignored SIGCHLD and SIGHUP")
 
 
 def empty_input(c):
@@ -337,11 +468,8 @@ def plugin_caller(c):
     program.chmod(0o700)
     data = c.dir / "input"
     data.write_text("from the caller\n")
-    process = subprocess.Popen(
-        [str(c.program), "plugin", str(c.app), str(c.home), str(root), str(project), str(program), str(data)],
-        cwd=c.work, env=c.environment(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, start_new_session=True)
-    c.processes.append(process)
+    process = c.spawn(
+        [str(c.program), "plugin", str(c.app), str(c.home), str(root), str(project), str(program), str(data)])
     out, err = process.communicate(timeout=PROCESS_LIMIT)
     equal(process.returncode, 3, err.decode("utf-8", "replace"))
     equal(out.decode(), f"from the caller\n{root}\n", "output")
@@ -355,7 +483,119 @@ CASES = [writes_need_a_grant, reads_need_a_grant, exec_from_writable, network, e
          plugin_caller]
 
 
-def run_cases(program, prefix, directory):
+HELD = """import os, signal, sys, time
+from pathlib import Path
+def term(*_):
+    Path('term').touch()
+signal.signal(signal.SIGTERM, term)
+print(os.getpid(), flush=True)
+Path('ready').touch()
+deadline = time.monotonic() + 20
+while time.monotonic() < deadline and not Path('release').exists():
+    time.sleep(0.02)
+"""
+
+WRAPPER = """import subprocess, sys, time
+from pathlib import Path
+mode, held = sys.argv[1:]
+args = [sys.executable, '-B', '-c', held]
+if mode == 'leader-exited':
+    leader = '''import subprocess, sys, time
+from pathlib import Path
+subprocess.Popen(sys.argv[1:])
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline and not Path('ready').exists():
+    time.sleep(0.02)
+'''
+    p = subprocess.Popen([sys.executable, '-B', '-c', leader, *args], process_group=0)
+    p.wait(timeout=6)
+else:
+    p = subprocess.Popen(args, process_group=0)
+if mode == 'live':
+    p.wait(timeout=21)
+"""
+
+
+def wait_absent(pid, deadline):
+    while alive(pid) and remaining(deadline) > 0:
+        time.sleep(0.02)
+    require(not alive(pid), f"PID {pid} still present")
+
+
+def cleanup_controls(directory):
+    for mode in ("live", "exited", "leader-exited"):
+        case = Case(sys.executable, (), directory, mode)
+        pid = None
+        began = time.monotonic()
+        timeout = None
+        try:
+            try:
+                with case:
+                    wrapper = case.spawn([sys.executable, "-B", "-c", WRAPPER, mode, HELD])
+                    pid = read_pid(wrapper.stdout, seconds=5)
+                    group = os.getpgid(pid)
+                    require(group != wrapper.pid and os.getsid(pid) == os.getpid(), "wrong fixture group")
+                    if mode == "live":
+                        require(wrapper.poll() is None, "wrapper exited early")
+                    else:
+                        equal(wrapper.wait(timeout=7), 0, "wrapper exit")
+                    if mode == "leader-exited":
+                        require(pid != group and not alive(group), "group leader did not exit")
+                    try:
+                        wrapper.communicate(timeout=0.1)
+                    except subprocess.TimeoutExpired as error:
+                        timeout = error
+                        raise
+                    raise AssertionError("the held pipe did not time out")
+            except subprocess.TimeoutExpired as error:
+                require(error is timeout and not getattr(error, "__notes__", ()), "timeout lost or cleanup failed")
+            require(timeout is not None, "expected a communicate timeout")
+            require((case.work / "term").exists(), "held process did not receive TERM before escalation")
+            require(not alive(pid) and not (case.work / "release").exists(), "forced cleanup left a member")
+            equal(wrapper.returncode, -signal.SIGTERM if mode == "live" else 0, "collected wrapper")
+            require(all(stream.closed for stream in (wrapper.stdout, wrapper.stderr)), "wrapper pipe stayed open")
+            require(time.monotonic() - began < 18, "cleanup was not bounded")
+        finally:
+            (case.work / "release").touch()
+            if pid is not None:
+                wait_absent(pid, time.monotonic() + 5)
+        print(f"cleanup control {mode}: timeout preserved, TERM survived, member gone after KILL", flush=True)
+
+    # A group outside this session must not be joinable, whether its leader
+    # is still alive or has already been collected.
+    sibling = subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(20)"],
+                               stdin=subprocess.DEVNULL, start_new_session=True)
+    try:
+        with subprocess.Popen([sys.executable, "-B", "-c", "pass"], process_group=0) as released:
+            try:
+                equal(released.wait(timeout=5), 0, "released group leader")
+            except subprocess.TimeoutExpired:
+                released.kill()
+                released.wait(timeout=5)
+                raise
+        for candidate in (released.pid, sibling.pid):
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                require(not signal_group(candidate, sig, time.monotonic() + 2),
+                        "helper joined a stale or foreign group")
+        require(sibling.poll() is None, "protected sibling was signalled")
+    finally:
+        sibling.terminate()
+        sibling.wait(timeout=5)
+    print("cleanup control rejected stale and foreign groups", flush=True)
+
+
+def case_worker(name, program, directory, prefix):
+    require(os.getpid() == os.getsid(0) == os.getpgrp(), "case worker must lead a fresh session")
+    directory = Path(directory)
+    if name == "cleanup-controls":
+        cleanup_controls(private(directory / name))
+    else:
+        function = {case.__name__: case for case in CASES}[name]
+        with Case(Path(program), prefix, directory, name) as case:
+            function(case)
+
+
+def run_cases(program, prefix, directory, controls=False):
     """Runs every case; returns the failures by name."""
     program = Path(program).resolve()
     directory = Path(directory).resolve()
@@ -367,22 +607,33 @@ def run_cases(program, prefix, directory):
             f"this check cannot run inside another sandbox: {probe.stderr.decode('utf-8', 'replace')}")
     chosen = [case for case in CASES if not (prefix and case is plugin_caller)]
 
-    def one(function):
+    def one(name):
         start = time.monotonic()
         error = None
-        case = Case(program, prefix, directory, function.__name__)
         try:
-            function(case)
+            worker = subprocess.run([sys.executable, "-B", __file__, "case-worker", name,
+                                     str(program), str(directory), *prefix], start_new_session=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, timeout=WORKER_LIMIT)
+            if worker.returncode:
+                error = worker.stdout
+            elif worker.stdout:
+                print(worker.stdout, end="", flush=True)
         except Exception:  # every failure is reported by name
             error = traceback.format_exc()
-        finally:
-            case.close()
-        print(f"{'ok  ' if error is None else 'FAIL'} {function.__name__} {time.monotonic() - start:.1f}s",
+        print(f"{'ok  ' if error is None else 'FAIL'} {name} {time.monotonic() - start:.1f}s",
               flush=True)
-        return function.__name__, error
+        return name, error
 
+    failed = {}
+    if controls:
+        name, error = one("cleanup-controls")
+        if error is not None:
+            failed[name] = error
     with ThreadPoolExecutor(WORKERS) as pool:
-        return {name: error for name, error in pool.map(one, chosen) if error is not None}
+        failed.update((case, failure) for case, failure in pool.map(one, [func.__name__ for func in chosen])
+                      if failure is not None)
+    return failed
 
 
 WITNESSES = ["exit_run", "background_run", "timeout_polite_run", "timeout_forced_run", "cancel_run",
@@ -431,12 +682,16 @@ def model(replay, directory):
 
 def main():
     mode, *args = sys.argv[1:]
+    if mode == "case-worker":
+        name, program, directory, *prefix = args
+        case_worker(name, program, directory, prefix)
+        return
     if mode == "model":
         model(*args)
         return
     require(mode == "run", "usage: check.py model|run")
     program, directory, *prefix = args
-    failed = run_cases(program, prefix, directory)
+    failed = run_cases(program, prefix, directory, controls=True)
     for name, error in failed.items():
         print(f"--- {name}\n{error}")
     sys.exit(1 if failed else 0)

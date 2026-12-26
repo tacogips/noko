@@ -85,4 +85,77 @@ The runner exited 0, finished true, at `6464b7eb7f679cdbd606b4e54cd6f1f2a7847a1f
 
 Baseline totals include 44 + 87 + 87 verdict controls, 909 rerun checks, 405 configuration checks over 8 fixtures with both one-shot controls exiting 0, and 308 Models conditions. Both sandbox replay mutants diverged, all nine driver mutants failed only their assigned case, including leader_only → background_child, and the final clean run passed.
 
-After implementing the five Python file changes above, repeat the same command on the implementation commit with `--report .raven/completion/process-implementation.json`. Retain the new complete logs, fault and negative-control results and checked commit for independent review. A baseline pass cannot establish the new cleanup guarantees.
+The implementation is checked as a working-tree patch on reviewed HEAD
+`6280ed7594b7649fc224391a1147fc99b5c2e4c3`. The completion gate owns the
+implementation commit and its subsequent checks and review.
+
+The focused command was `mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/completion/process-sandbox.json verify:sandbox-run`.
+The runner finished with exit 0. Shared builds including `verify:packages`
+exited 0 in `.raven/checks.lx9thguh/builds.log`, and `verify:sandbox-run`
+exited 0 in `.raven/checks.lx9thguh/verify-sandbox-run.log`.
+
+**SYS-B51 implementation witness.** Both the driver and CLI runs preserved the
+communicate timeout with a live wrapper, a collected wrapper, and a group
+whose leader had exited. Every wrapper was collected. The held member recorded TERM and
+disappeared during forced cleanup before independent release. The helper
+rejected a released group and a protected group in another session. The 30
+traces replayed, both stop-order replay mutants diverged, and the nine driver
+mutants failed only their assigned case, including `leader_only` in
+`background_child`. The final clean run passed.
+
+The first full attempt used the baseline task list with
+`--report .raven/completion/process-implementation.json` and exited 1. Its
+`verify:verdicts` task exited 1 in `.raven/checks.tr630v3p/verify-verdicts.log`.
+The 46 shared verdict controls passed. Five existing adapter subcases raised
+`AttributeError` because Models setup tried to initialize launch-profile
+files on the drain-only double returned by their loader. The repair prepares
+the private module during its real import and keeps the existing drain and
+cleanup contract that the adapter controls exercise at the protected call site.
+The standalone retry
+`mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/completion/process-verdicts-retry.json verify:verdicts`
+finished with runner and task exit 0. The complete logs are
+`.raven/checks.c42ub1j7/builds.log` and
+`.raven/checks.c42ub1j7/verify-verdicts.log`. The retry passed 46 shared
+controls and both 87-test adapter suites.
+
+**SVC-D163 implementation witness.** The shared controls exercised exact
+capture, excess on either pipe and both pipes, and an overflowing child
+that hit the common deadline while its peer exited zero. They checked
+collected statuses, closed pipes, and the cached result. Configuration
+Admin ran the one-shot controls in both Python modes. Three real loopback
+replies returned 200 from hosts that exited zero. The exact pair of streams
+survived and the two overflowing hosts failed with their corresponding
+stream error. Their displayed and cached output was empty, including the
+bearer prefix at the cut, and the listeners closed. The real rerun race
+passed as part of 909 checks. Configuration Admin passed 405 conditions over
+8 fixtures.
+
+**SVC-D154 implementation witness.** The two v3 faults retained their
+original exception and observed owner exits `[-9]` and `[0, -9]`. Both
+verified the separate held provider group before the fault and the empty
+owner registry, reaped owners, closed pipes, released lock, and absent fakes
+after cleanup. The injected drain error was recorded and model-check cleanup
+ran. Suppressing the stop was rejected while the fake was still held, before
+the independent release. A fixture started after closure exited 143 with
+empty output and no launch record. The Models gate passed 338 conditions
+with zero failures, including the original comparisons and the new controls.
+
+### Final slice verification
+
+```sh
+mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/completion/process-verified.json verify:verdicts verify:graphql-rerun verify:configuration-admin verify:graphql-models verify:sandbox-run
+```
+
+The runner exited 0 and marked the report finished. It checked
+`6280ed7594b7649fc224391a1147fc99b5c2e4c3` with the local implementation
+patch. The SHA-256 of the binary diff for the five Python files was
+`be400644e5f1613dc64b6cc8f93ecfc881611d384bdc947129bd66edb4e68523`.
+
+| Task | Exit | Complete log relative to the checkout |
+|---|---:|---|
+| Shared builds including verify:packages | 0 | `.raven/checks.2qnf249j/builds.log` |
+| verify:verdicts | 0 | `.raven/checks.2qnf249j/verify-verdicts.log` |
+| verify:graphql-rerun | 0 | `.raven/checks.2qnf249j/verify-graphql-rerun.log` |
+| verify:configuration-admin | 0 | `.raven/checks.2qnf249j/verify-configuration-admin.log` |
+| verify:graphql-models | 0 | `.raven/checks.2qnf249j/verify-graphql-models.log` |
+| verify:sandbox-run | 0 | `.raven/checks.2qnf249j/verify-sandbox-run.log` |

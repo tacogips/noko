@@ -360,6 +360,57 @@ def child(keep, code, *args, **kwargs):
 SLEEP = "import time; time.sleep(300)"
 
 
+class ConcurrentDrainTests(unittest.TestCase):
+    WRITER = """import sys, time
+from pathlib import Path
+for stream, byte, size in zip((sys.stdout, sys.stderr), 'oe', sys.argv[1:3]):
+    stream.write(byte * int(size))
+    stream.flush()
+if len(sys.argv) == 4:
+    Path(sys.argv[3]).touch()
+    time.sleep(30)
+"""
+
+    def verify_collected(self, children, ended):
+        for process, result in zip(children, ended):
+            self.assertIsNotNone(process.returncode)
+            self.assertEqual(process.returncode, result.code)
+            self.assertTrue(all(stream.closed for stream in (process.stdout, process.stderr)))
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(process.pid, os.WNOHANG)
+        for first, repeated in zip(ended, owned.settle_all(children)):
+            self.assertIs(first, repeated)
+
+    def test_concurrent_capture_is_exact_or_withheld_for_each_child(self):
+        limit = owned.CONCURRENT_PIPE_LIMIT
+        self.assertEqual(limit, 1048576)
+        for out, err in ((limit + 1, 17), (17, limit + 65536 * 3), (limit + 1, limit + 65536 * 3)):
+            with self.subTest(out=out, err=err), Fallback() as keep:
+                children = [child(keep, self.WRITER, *sizes)
+                            for sizes in ((out, err), (limit, limit), (17, 17))]
+                ended = owned.settle_all(children, limit=10)
+                errors = [f"{name} exceeded {limit} bytes"
+                          for name, size in (("stdout", out), ("stderr", err)) if size > limit]
+                self.assertCountEqual(ended[0].errors, errors)
+                self.assertEqual(ended[0]._replace(errors=[]), owned.Ended(b"", b"", 0, False, []))
+                self.assertEqual(ended[1], owned.Ended(b"o" * limit, b"e" * limit, 0, False, []))
+                self.assertEqual(ended[2], owned.Ended(b"o" * 17, b"e" * 17, 0, False, []))
+                self.verify_collected(children, ended)
+
+    def test_concurrent_overflow_survives_timeout_and_peer_completion(self):
+        limit = owned.CONCURRENT_PIPE_LIMIT
+        with tempfile.TemporaryDirectory() as scratch, Fallback() as keep:
+            marker = Path(scratch) / "written"
+            held = child(keep, self.WRITER, limit + 1, 0, marker)
+            peer = child(keep, self.WRITER, 17, 17)
+            ended = owned.settle_all([peer, held], limit=2)
+            self.assertTrue(marker.exists(), "writer did not finish the excess write")
+            self.assertEqual(ended[0], owned.Ended(b"o" * 17, b"e" * 17, 0, False, []))
+            self.assertEqual(ended[1], owned.Ended(b"", b"", -signal.SIGKILL, True,
+                                                 [f"stdout exceeded {limit} bytes"]))
+            self.verify_collected([peer, held], ended)
+
+
 # Says its name on stderr, then writes the marker that the test waits for.
 SPEAK = ("import pathlib, sys, time; sys.stderr.write(sys.argv[1]); sys.stderr.flush(); "
          "pathlib.Path(sys.argv[2]).write_text('1'); time.sleep(300)")

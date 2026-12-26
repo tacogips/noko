@@ -3,6 +3,7 @@
 beyond the loopback socket of a child. Every verdict is a call, not an assert,
 so `python -O` removes none."""
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -79,6 +80,52 @@ def complete_reply():
     collected(host.proc)
 
 
+def concurrent_output_budget():
+    before, tail = SERVE.split("sys.stderr.write", 1)
+    _, reply = tail.split("connection.sendall", 1)
+    serve = before.replace(HEAD, ECHO_HEAD)
+    reply = "connection.sendall" + reply
+    exact = f"sys.stdout.write('o' * {FLOOD}); sys.stderr.write('e' * {FLOOD})\n"
+    hosts = []
+    try:
+        hosts.append(launch(serve + exact + reply))
+        for stream in ("stdout", "stderr"):
+            # The limit lands in the middle of the bearer. Neither pipe of
+            # this child may be published, even if truncation hides the echo.
+            output = (f"sys.{stream}.write('x' * ({FLOOD} - 32) + secret)\n"
+                      "sys.stdout.write('out'); sys.stderr.write('err')\n")
+            hosts.append(launch(serve + output + reply))
+        for index, (host, trip) in enumerate(zip(hosts, one_shot.race(hosts, "{}"))):
+            require((trip.status, trip.body, trip.code) == (200, '{"data":{}}', 0), "reply or exit lost")
+            cached = one_shot.owned.collected(host.proc)
+            if index == 0:
+                require(trip.failure is None and not host.echoed, trip.failure)
+                require((trip.out, trip.err) == ("o" * FLOOD, "e" * FLOOD), "exact output changed")
+                require((cached.out, cached.err) == (b"o" * FLOOD, b"e" * FLOOD), "exact cache changed")
+            else:
+                stream = ("stdout", "stderr")[index - 1]
+                error = f"{stream} exceeded {FLOOD} bytes"
+                require(trip.failure == f"cleanup failed: {[error]}", "overflow was not rejected")
+                require(not trip.out and not trip.err and not cached.out and not cached.err, "output escaped")
+                require(host.token[:32] not in repr((trip, cached)), "a bearer prefix escaped")
+            require(host.proc.returncode == 0, "child died before it drained")
+            collected(host.proc)
+            with socket.socket() as probe:
+                probe.settimeout(1)
+                try:
+                    probe.connect(("127.0.0.1", host.port))
+                except ConnectionRefusedError:
+                    pass
+                else:
+                    raise AssertionError("the listener stayed open")
+            host.close()
+            host.close()
+            require(one_shot.owned.collected(host.proc) is cached, "repeat close changed the cached result")
+    finally:
+        for host in hosts:
+            host.close()
+
+
 def announcements():
     for script, seconds in ((STALL, 2.0), (BAD_PORT, 20.0)):
         host = launch(script, seconds=seconds)
@@ -137,7 +184,8 @@ def misuses():
 def main():
     os.chdir("/")
     started = time.monotonic()
-    for control in (complete_reply, announcements, broken_exchanges, echoes, second_launch, misuses):
+    for control in (complete_reply, concurrent_output_budget, announcements, broken_exchanges, echoes,
+                    second_launch, misuses):
         control()
         print(f"{control.__name__} ok", flush=True)
     require(time.monotonic() - started < 120, "a control was not bounded")
