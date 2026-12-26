@@ -288,8 +288,9 @@ def memory_error(lines):
 def accepted(check, code, out):
     """True when the unedited copy passed a check that ran to its end. A case
     exits 0 after exactly one summary, its own, with checks and no failure. A
-    named quint run reports that it passed. A replay reports, by its own driver
-    and with clean memory, every trace it was given."""
+    named quint run reports that it passed. A replay prints one completion
+    record, by its own driver, with clean memory and every trace it was given; a
+    second one of any driver or count, or a cut one, spoils it."""
     if code != 0 or "BUILD FAILED" in out or "TRACES FAILED" in out:
         return False
     name = getattr(check, "case_name", None)
@@ -303,9 +304,10 @@ def accepted(check, code, out):
             return False
         files, lines = given
         report = re.compile(r"Replayed (\d+) traces \(%s\) leaks=0 bad_frees=0" % re.escape(driver))
-        replayed = [int(m[1]) for m in map(report.fullmatch, lines) if m]
-        return (replayed == [len(files)] and not any(map(FAILURE_HEADER.fullmatch, lines)) and
-                not memory_error(lines))
+        records = [line for line in report_lines("\n".join(lines)) if line.startswith("Replayed")]
+        replayed = report.fullmatch(records[0]) if len(records) == 1 else None
+        return (replayed is not None and int(replayed[1]) == len(files) and
+                not any(map(FAILURE_HEADER.fullmatch, lines)) and not memory_error(lines))
     run = getattr(check, "run_name", None)
     return run is None or run_result(report_lines(out), run, "passed")
 

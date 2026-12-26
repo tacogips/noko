@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -202,6 +203,10 @@ def replay_transcripts(runner, check, field, scratch):
     def differs(directory):
         return raven_difference(directory, field)
 
+    def dirty(directory):
+        return clean(directory).replace("leaks=0", "leaks=1")
+
+    cut = "Replayed 2 traces (%s" % check.driver
     leak = "memory error: 1 leaked allocations, 0 bad frees\n  leak 8 bytes at driver.odin\n"
     other = "rev" if field != "rev" else "phase"
 
@@ -216,6 +221,12 @@ def replay_transcripts(runner, check, field, scratch):
         ("fewer traces than given", 2, 0, lambda d: clean(d, 1), False, False),
         ("another driver", 2, 0, lambda d: clean(d, driver="other"), False, False),
         ("a green with a leak", 2, 0, lambda d: clean(d) + leak, False, False),
+        ("another driver after the summary", 2, 0, lambda d: clean(d) + clean(d, driver="other"), False, False),
+        ("another driver before the summary", 2, 0, lambda d: clean(d, driver="other") + clean(d), False, False),
+        ("dirty counters after the summary", 2, 0, lambda d: clean(d) + dirty(d), False, False),
+        ("dirty counters before the summary", 2, 0, lambda d: dirty(d) + clean(d), False, False),
+        ("a cut summary after the summary", 2, 0, lambda d: clean(d) + cut, False, False),
+        ("a cut summary before the summary", 2, 0, lambda d: cut + "\n" + clean(d), False, False),
         ("the difference", 2, 1, differs, False, True),
         ("a leak after the difference", 2, 3, lambda d: differs(d) + leak, False, False),
         ("a memory report behind exit 1", 2, 1, lambda d: differs(d) + leak, False, False),
@@ -529,6 +540,41 @@ def completion_reader():
     ]
     for what, count, text, want in rows:
         expect(names.completed(text, count) is want, "completion record, %s: not %r" % (what, want))
+
+
+# The tasks whose counted test runs were last to move to the shared reader.
+COUNTED = ("verify:data-steps", "verify:dynamic-fanout", "verify:otlp-traces", "verify:git-steps",
+           "verify:plugin-steps")
+
+
+def completion_wiring():
+    """Each of these tasks judges its counted run by what its own body runs
+    after the output: the lines are taken from mise.toml and run on stated
+    outputs of a test run that exited 0."""
+    text = (ROOT / "mise.toml").read_text()
+    record = "Finished 2 tests in 1ms. All tests were \x1b[32msuccessful.\x1b[0m"
+    outputs = (("one coloured record", "noise\n%s\n" % record, True),
+               ("a contradictory pair", "%s\nFinished 2 tests in 1ms. 1 test failed.\n" % record, False),
+               ("a quoted count", 'expected "Finished 2 tests"\n', False))
+
+    def passes(lines, out):
+        done = subprocess.run(["sh", "-e", "-c", 'python() { "$CHECK_PYTHON" "$@"; }\n' + lines], cwd=ROOT,
+                              env={**os.environ, "out": out, "count": "2", "CHECK_PYTHON": sys.executable},
+                              capture_output=True, text=True, timeout=1800)
+        return done.returncode == 0
+
+    for task in COUNTED:
+        body = text.split('[tasks."%s"]\n' % task, 1)[-1].split("\n[tasks.", 1)[0]
+        found = re.findall(r'^    echo "\$out"\n((?:    .*\n)+?)  done\n', body, re.M)
+        if len(found) != 1:
+            expect(False, "%s: %d counted runs" % (task, len(found)))
+            continue
+        expect('2>&1) || { echo "$out"; exit 1; }' in body, "%s: the exit of the run is not checked" % task)
+        for what, out, want in outputs:
+            expect(passes(found[0], out) is want, "%s, %s: not %r" % (task, what, want))
+    # The negative control: the substring match these tasks had accepts both bad outputs.
+    grep = 'echo "$out" | grep -Eq "Finished $count tests?"'
+    expect(all(passes(grep, out) for _, out, _ in outputs), "the restored grep refuses an output")
 
 
 # Each suite whose controls share the command runner, and the folder its task
@@ -2798,6 +2844,7 @@ def main():
     command_verdicts(scratch / "verdicts")
     retained_commands(scratch / "commands")
     completion_reader()
+    completion_wiring()
     retained_evidence(scratch / "evidence")
     suite_adapters(scratch / "adapters")
     cleanup()

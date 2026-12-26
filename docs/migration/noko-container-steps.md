@@ -480,8 +480,14 @@ A fresh root whose tree starts containers, also only in a called workflow, arms 
 stop signals before the first engine probe and disarms them once at its end. A stop
 joins the running probe, starts no other and reports `cancelled` with nothing
 published; this holds for the root's probes and for those of its callee checks. A
-refused arm probes nothing. A resume probes to the end and cancels the run durably
-afterwards.
+refused arm probes nothing.
+
+A signal also ends the probes of a root `resume` or `continue` that began live. Once the
+probe's guard is joined, this is no refusal: no further launch check runs, the sweep
+removes the leftovers without observing the signal, and only then does a safety recovery
+commit the cancellation. It grants no repeat and dispatches nothing. A probe whose guard
+is not reaped, or a removal that is not confirmed, answers `container_unavailable` and
+writes nothing. `reconcile` probes to the end.
 
 **Preflight** has two forms. `images` says whether a container may start afterwards.
 
@@ -505,7 +511,9 @@ plan node comes from `key.ticket.step`.
 
 **Resume**: if the flag is given, `container_endpoint`, then the grant comparison. After
 `refuse_access` and before any recovery write: preflight with `images = !safety`,
-then `container_sweep`, then `granted = !safety`. `safety` is true with a pending
+then `container_sweep`, then `granted = !safety`. A signal that ended a probe of the
+preflight makes the run `safety`; after the sweep the clock and the stops are sampled
+again. `safety` is true with a pending
 cancel mark, after the deadline or a lost clock, and also for each run with a
 dispatched step that is not repeatable (`safety_only`,
 `odin/runhost/execute.odin:1599`). The sweep must therefore work with

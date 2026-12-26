@@ -20,6 +20,14 @@ Wire :: struct {
 	reaps:       bool,
 	breaks:      bool, // every write finds the pipe broken
 	payload:     [END_SIZE]u8, // of the end frame, zero is Exited with code 0
+	greet:       []u8, // bytes of the first read instead of the greeting
+	reply:       []u8, // bytes at end_at instead of the end frame
+	reply_step:  int, // bytes of one read of reply, zero is all of it
+	reply_at:    int,
+	both:        bool, // a readable reply and a writable pipe arrive as one event
+	cancels:     bool, // cancel inside the first writable wait after cancel_at bytes
+	cancel_at:   int,
+	cancelled:   bool,
 	hello_read:  bool,
 	end_read:    bool,
 	launches:    int,
@@ -55,11 +63,13 @@ wire_port :: proc(w: ^Wire) -> Port {
 				w.now, ready.stdout_ready = max(w.now, w.hello_at), true
 			case !w.end_read && w.end_at != 0 && w.end_at <= until:
 				w.now, ready.stdout_ready = max(w.now, w.end_at), true
+				ready.stdin_ready = w.both && want_in && w.writable_at <= until
 			case want_in && w.writable_at <= until:
 				w.now, ready.stdin_ready = max(w.now, w.writable_at), true
 			case:
 				w.now = until
 			}
+			if w.cancels && ready.stdin_ready && w.n == w.cancel_at {w.cancelled = true}
 			return
 		},
 		read = proc(ctx: rawptr, child: ^process.Child, buf: []u8) -> (int, process.Io_Status) {
@@ -67,10 +77,19 @@ wire_port :: proc(w: ^Wire) -> Port {
 			head: [FRAME_HEAD]u8
 			if !w.hello_read {
 				w.hello_read = true
+				if w.greet != nil {return copy(buf, w.greet), .Progress}
 				frame_head(&head, 'H', len(HELLO))
 				n := copy(buf, head[:])
 				hello := HELLO
 				return n + copy(buf[n:], transmute([]u8)hello), .Progress
+			}
+			if w.reply != nil {
+				rest := w.reply[w.reply_at:]
+				if w.reply_step != 0 {rest = rest[:min(w.reply_step, len(rest))]}
+				n := copy(buf, rest)
+				w.reply_at += n
+				w.end_read = w.reply_at == len(w.reply)
+				return n, .Progress
 			}
 			w.end_read = true
 			frame_head(&head, 'X', END_SIZE)
@@ -241,4 +260,189 @@ a_probe_payload_is_checked_like_a_request :: proc(t: ^testing.T) {
 	body[0] = 0
 	_, _, zero := decode_probe(body[:PROBE_HEAD + PAYLOAD], context.allocator)
 	testing.expect(t, !trailing && !short && !zero)
+}
+
+@(private = "file")
+wire_cancelled :: proc(ctx: rawptr) -> bool {
+	// lifetime: ctx is the Wire of the calling test.
+	return (^Wire)(ctx).cancelled
+}
+
+// One scripted run of {"/bin/true"}: a probe under w.deadline, or an ordinary
+// command with the given timeout when w.deadline is zero.
+@(private = "file")
+wire_run :: proc(w: ^Wire, timeout_ms, hello_ms: u64, capture: ^Capture) -> (End, Run_Status) {
+	argv := [1]string{"/bin/true"}
+	limits := Limits{timeout_ms = timeout_ms, grace_ms = DEFAULT_GRACE_MS, hello_ms = hello_ms}
+	if w.deadline != 0 {limits.budget = {left = wire_left, ctx = w}}
+	return run_with(wire_port(w), "/bin/noko", {argv = argv[:], cwd = "/"}, limits, wire_cancelled, w, capture, context.allocator)
+}
+
+// Appends one guard frame to dst at `at` and answers the new length.
+@(private = "file")
+put_frame :: proc(dst: []u8, at: int, tag: u8, payload: []u8) -> int {
+	head: [FRAME_HEAD]u8
+	frame_head(&head, tag, len(payload))
+	n := at + copy(dst[at:], head[:])
+	return n + copy(dst[n:], payload)
+}
+
+// A cancellation or a timeout that the wait itself brings stops the very write
+// that the wait allowed: no further request byte and no stop frame.
+@(test)
+a_stop_seen_after_a_wait_writes_nothing_more :: proc(t: ^testing.T) {
+	PLAIN :: FRAME_HEAD + PAYLOAD
+	Row :: struct {
+		what:      string,
+		left:      u64, // zero is an ordinary command
+		cancels:   bool,
+		cancel_at: int,
+		write:     u64, // writable_at
+		chunk:     int,
+		unreaped:  bool,
+		status:    Run_Status,
+		bytes:     int,
+	}
+	rows := [?]Row{
+		{what = "cancel before byte zero", cancels = true, chunk = 256, status = .Cancelled},
+		{what = "cancel after four bytes", cancels = true, cancel_at = 4, chunk = 4, status = .Cancelled, bytes = 4},
+		{what = "cancel before the last chunk", cancels = true, cancel_at = 32, chunk = 4, status = .Cancelled, bytes = 32},
+		{what = "cancel of a probe after four bytes", left = 4000, cancels = true, cancel_at = 4, chunk = 4, status = .Cancelled, bytes = 4},
+		{what = "cancel, not reaped", cancels = true, chunk = 256, unreaped = true, status = .Lost},
+		{what = "writable at the timeout", write = 1100, chunk = 256, status = .Ended},
+		{what = "writable at the timeout, not reaped", write = 1100, chunk = 256, unreaped = true, status = .Lost},
+		{what = "writable just before the timeout", write = 1099, chunk = 256, status = .Ended, bytes = PLAIN + FRAME_HEAD},
+	}
+	for row in rows {
+		w := Wire{now = 1000, hello_at = 1000, writable_at = row.write, chunk = row.chunk, reaps = !row.unreaped,
+			cancels = row.cancels, cancel_at = row.cancel_at}
+		if row.left != 0 {w.deadline = 1000 + row.left}
+		capture: Capture
+		end, status := wire_run(&w, 100, 50, &capture)
+		testing.expectf(t, status == row.status, "%s: %v", row.what, status)
+		if status == .Ended {testing.expectf(t, end.kind == .Timed_Out, "%s: %v", row.what, end.kind)}
+		testing.expectf(t, w.n == row.bytes, "%s: %d request bytes", row.what, w.n)
+		testing.expectf(t, w.releases == 1, "%s: %d releases", row.what, w.releases)
+		// The stop frame follows a whole request and nothing else.
+		if row.bytes < PLAIN {
+			for b in w.sent[:w.n] {testing.expectf(t, b != 'T', "%s: a stop frame", row.what)}
+		}
+	}
+}
+
+// A launched guard that never greets is Not_Launched only once it is reaped.
+@(test)
+a_failed_greeting_needs_a_reaped_guard :: proc(t: ^testing.T) {
+	wrong: [32]u8
+	old := "NOKOGRD0"
+	bad := wrong[:put_frame(wrong[:], 0, 'H', transmute([]u8)old)]
+	Row :: struct {
+		what:           string,
+		left, hello_at: u64,
+		greet:          []u8,
+	}
+	rows := [?]Row{
+		{what = "no greeting", hello_at = 9000},
+		{what = "malformed greeting", hello_at = 1000, greet = bad},
+		{what = "budget spent at the greeting", left = 4000, hello_at = 5000},
+	}
+	for row in rows {
+		for reaps in ([2]bool{true, false}) {
+			w := Wire{now = 1000, hello_at = row.hello_at, greet = row.greet, chunk = 256, reaps = reaps}
+			if row.left != 0 {w.deadline = 1000 + row.left}
+			capture: Capture
+			_, status := wire_run(&w, 10000, 50 if row.left == 0 else DEFAULT_HELLO_MS, &capture)
+			testing.expectf(t, status == (Run_Status.Not_Launched if reaps else .Lost), "%s, reaped %v: %v", row.what, reaps, status)
+			testing.expectf(t, w.n == 0 && w.launches == 1 && w.releases == 1, "%s: %d bytes, %d releases", row.what, w.n, w.releases)
+		}
+	}
+}
+
+// The guard answers only a request written whole: anything earlier breaks the
+// link, stops the writes and leaves the attempt without a result.
+@(test)
+a_response_before_the_whole_request_is_lost :: proc(t: ^testing.T) {
+	zero: [END_SIZE]u8
+	output := "ab"
+	hello := HELLO
+	early_output, early_part, joined, fragmented: [64]u8
+	out_n := put_frame(early_output[:], 0, 'O', transmute([]u8)output)
+	out_n = put_frame(early_output[:], out_n, 'X', zero[:])
+	put_frame(early_part[:], 0, 'X', zero[:])
+	join_n := put_frame(joined[:], 0, 'H', transmute([]u8)hello)
+	join_n = put_frame(joined[:], join_n, 'X', zero[:])
+	frag_n := put_frame(fragmented[:], 0, 'O', transmute([]u8)output)
+	frag_n = put_frame(fragmented[:], frag_n, 'X', zero[:])
+	Row :: struct {
+		what:         string,
+		greet, reply: []u8,
+		step:         int,
+		write, at:    u64, // writable_at and end_at
+		chunk:        int,
+		takes:        u64,
+		both, breaks: bool,
+		status:       Run_Status,
+		bytes:        int, // -1 is the whole request
+		captured:     u64,
+	}
+	rows := [?]Row{
+		{what = "exit before any write", at = 1000, status = .Lost},
+		{what = "exit after four bytes", at = 1025, chunk = 4, takes = 30, status = .Lost, bytes = 4},
+		{what = "exit after a broken pipe", write = 1015, at = 1030, breaks = true, status = .Lost},
+		{what = "output before the request", reply = early_output[:out_n], at = 1000, status = .Lost},
+		{what = "part of a frame before the request", reply = early_part[:3], at = 1000, status = .Lost},
+		{what = "readable and writable at once", at = 1000, both = true, status = .Lost},
+		// No request byte left yet, so a reaped guard proves no launch.
+		{what = "exit in the read of the greeting", greet = joined[:join_n], status = .Not_Launched},
+		{what = "fragmented reply", reply = fragmented[:frag_n], step = 3, at = 1050, status = .Ended, bytes = -1, captured = 2},
+	}
+	for row in rows {
+		for left in ([2]u64{0, 4000}) {
+			w := Wire{now = 1000, hello_at = 1000, greet = row.greet, reply = row.reply, reply_step = row.step,
+				end_at = row.at, writable_at = row.write, chunk = row.chunk if row.chunk != 0 else 256,
+				write_takes = row.takes, both = row.both, breaks = row.breaks, reaps = true}
+			if left != 0 {w.deadline = 1000 + left}
+			capture: Capture
+			end, status := wire_run(&w, 10000, DEFAULT_HELLO_MS, &capture)
+			whole := FRAME_HEAD + PAYLOAD + (PROBE_HEAD if left != 0 else 0)
+			testing.expectf(t, status == row.status, "%s, budget %d: %v", row.what, left, status)
+			if status == .Ended {testing.expectf(t, end.kind == .Exited && end.code == 0, "%s: %v", row.what, end)}
+			testing.expectf(t, w.n == (whole if row.bytes < 0 else row.bytes), "%s, budget %d: %d request bytes", row.what, left, w.n)
+			testing.expectf(t, capture.total == row.captured, "%s: %d bytes captured", row.what, capture.total)
+			testing.expectf(t, w.releases == 1, "%s: %d releases", row.what, w.releases)
+		}
+	}
+}
+
+// The end frame is the last one: a second frame, whole or partial, in the same
+// read leaves the attempt without a result. A lone one needs no end of stream.
+@(test)
+nothing_follows_the_end_frame :: proc(t: ^testing.T) {
+	zero: [END_SIZE]u8
+	one: [END_SIZE]u8
+	encode_end(&one, {kind = .Exited, code = 1})
+	bytes: [64]u8
+	single := put_frame(bytes[:], 0, 'X', zero[:])
+	double := put_frame(bytes[:], single, 'X', one[:])
+	Row :: struct {
+		what:         string,
+		length, step: int,
+		status:       Run_Status,
+	}
+	rows := [?]Row{
+		{what = "two end frames", length = double, status = .Lost},
+		{what = "one header byte after the end", length = single + 1, status = .Lost},
+		{what = "a lone end frame", length = single, status = .Ended},
+		{what = "a split end frame", length = single, step = 3, status = .Ended},
+	}
+	for row in rows {
+		w := Wire{now = 1000, hello_at = 1000, reply = bytes[:row.length], reply_step = row.step, end_at = 1050, chunk = 256, reaps = true}
+		capture: Capture
+		end, status := wire_run(&w, 10000, DEFAULT_HELLO_MS, &capture)
+		testing.expectf(t, status == row.status, "%s: %v", row.what, status)
+		if status == .Ended {testing.expectf(t, end.kind == .Exited && end.code == 0, "%s: %v", row.what, end)}
+		testing.expectf(t, w.n == FRAME_HEAD + PAYLOAD, "%s: %d request bytes", row.what, w.n)
+		testing.expectf(t, w.now == 1050, "%s: decided at %d", row.what, w.now)
+		testing.expectf(t, w.releases == 1, "%s: %d releases", row.what, w.releases)
+	}
 }

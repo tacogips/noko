@@ -143,27 +143,38 @@ same_as_full_scan :: proc(t: ^testing.T, r: ^Tail_Run) -> bool {
 // bytes each, the previous digest and the 1056 digested bytes of a frame. Only
 // the new record and the final record of the inspection are decoded. A volume
 // flush is requested twice by the selection barrier, once for the candidate,
-// once by the publication and twice by the inspection barrier. The times are
+// once by the publication and twice by the inspection barrier.
+//
+// Each of the h = 5r+3 verification hashes is one timed interval from
+// initialization through finalization. A check takes one update when its chain
+// input lies joined in a read block and two otherwise, which is the first frame
+// of each block of RECHECK_BLOCK: the two passes over r frames and the three
+// over r+1. The one candidate frame is encoded once, timed apart. The times are
 // reported and not judged.
 @(test)
 a_live_commit_and_its_inspection_have_an_exact_cost :: proc(t: ^testing.T) {
-	for old in ([?]int{1, FRAME_BLOCK, FRAME_BLOCK + 1, 2 * FRAME_BLOCK, 2 * FRAME_BLOCK + 1}) {
+	for old in ([?]int{1, FRAME_BLOCK, FRAME_BLOCK + 1, RECHECK_BLOCK - 1, RECHECK_BLOCK, RECHECK_BLOCK + 1, 2 * RECHECK_BLOCK + 1}) {
 		r := Tail_Run{root = -1}
 		defer tail_close(&r)
 		if !tail_open(t, &r, old, "vtj") {return}
 		predecessor := r.stamp
 		record := tail_poll(&r)
 		record_decodes, frame_checks, frame_inputs, frame_input_bytes, full_flushes = 0, 0, 0, 0, 0
-		frame_hash_ns, full_flush_ns = 0, 0
+		frame_hash_intervals, frame_encodes = 0, 0
+		frame_hash_ns, frame_encode_ns, full_flush_ns = 0, 0, 0
 		if !testing.expect_value(t, tail_append(&r, record), Reason.None) {return}
 		summary, status := inspect_successor(&r.owner, r.token, predecessor, r.stamp, r.head)
 		testing.expect(t, status.reason == .None && summary.revision == r.stamp.revision)
 		want := 5 * old + 3
 		testing.expectf(t, frame_checks == want, "%d old: %d checks", old, frame_checks)
+		testing.expectf(t, frame_hash_intervals == want, "%d old: %d timed hashes", old, frame_hash_intervals)
+		blocks := 2 * ((old + RECHECK_BLOCK - 1) / RECHECK_BLOCK) + 3 * ((old + 1 + RECHECK_BLOCK - 1) / RECHECK_BLOCK)
+		testing.expectf(t, frame_inputs == want + blocks, "%d old: %d updates", old, frame_inputs)
 		testing.expectf(t, frame_input_bytes == 1088 * want, "%d old: %d hash bytes", old, frame_input_bytes)
+		testing.expectf(t, frame_encodes == 1, "%d old: %d encodes", old, frame_encodes)
 		testing.expectf(t, record_decodes == 2, "%d old: %d decodes", old, record_decodes)
 		testing.expectf(t, full_flushes == 6, "%d old: %d volume flushes", old, full_flushes)
-		log.infof("%d old frames: frame hashing %d ns in %d updates, volume flushes %d ns", old, frame_hash_ns, frame_inputs, full_flush_ns)
+		log.infof("%d old frames: verification hashing %d ns in %d hashes of %d updates, encoding %d ns in %d, volume flushes %d ns", old, frame_hash_ns, frame_hash_intervals, frame_inputs, frame_encode_ns, frame_encodes, full_flush_ns)
 	}
 }
 

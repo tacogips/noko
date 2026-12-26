@@ -166,7 +166,13 @@ when ODIN_TEST {
 	@(private, thread_local)
 	frame_input_bytes: int // bytes those updates hashed
 	@(private, thread_local)
-	frame_hash_ns: i64 // time inside those updates
+	frame_hash_intervals: int // verification hashes timed whole
+	@(private, thread_local)
+	frame_hash_ns: i64 // time from initialization through finalization of those
+	@(private, thread_local)
+	frame_encodes: int // frame digests computed to encode
+	@(private, thread_local)
+	frame_encode_ns: i64 // and their time, the same way
 	@(private, thread_local)
 	full_flushes: int // F_FULLFSYNC requests
 	@(private, thread_local)

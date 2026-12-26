@@ -232,6 +232,14 @@ clock was lost or went back) sends `X` with exactly `03 00 00 00 00 00`: `Timed_
 code 0. `run` admits that payload only after it wrote the complete `P`, and ends as `Timed_Out` once
 the guard is reaped. Anywhere else, and with any other stage or code, it is a bad frame.
 
+`run` holds the guard to this order. Any byte after `H` that is read before the last write of the
+request succeeded breaks the link: a failed write is no such success. A byte after `X` in the same
+read, a whole frame or a part of one, breaks it too; `run` does not wait for the end of the stream.
+A broken link gives no natural result. Immediately before each write of `R` or `P`, `run` looks again
+for a cancellation, the command timeout and the budget; a stop seen there writes nothing more and no
+`T`. A launched guard that is not reaped ends the attempt as `Lost`, also when no request byte was
+sent.
+
 ```odin
 MAX_REQUEST :: 1 << 20
 request_size   :: proc(r: Request) -> (int, bool)

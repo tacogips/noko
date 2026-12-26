@@ -231,6 +231,10 @@ Admission :: struct {
 	boot_lost:               bool,
 	removals, dispatches:    int,
 	break_at_dispatch:       int, // 1-based dispatch from which the store lock is moved away
+	observed:                int, // engine command in which the runner saw the cancellation
+	images:                  int, // image commands asked
+	lose_guard:              bool, // the command stop_at ends with an unreaped guard
+	keeps_leftover:          bool, // every removal and listing fails
 	lock, aside:             cstring,
 	moved, fixture_failed:   bool,
 }
@@ -257,6 +261,7 @@ admission_engine :: proc(guard: string, r: cr.Request, l: cr.Limits, cancelled: 
 	f.commands += 1
 	out.n, out.total = 0, 0
 	if r.argv[3] == "rm" {f.removals += 1}
+	if r.argv[3] == "image" {f.images += 1}
 	if f.commands <= len(f.takes) {
 		f.limits[f.commands - 1] = l.timeout_ms
 		f.clock += f.takes[f.commands - 1]
@@ -267,8 +272,13 @@ admission_engine :: proc(guard: string, r: cr.Request, l: cr.Limits, cancelled: 
 		case .Deadline:   f.now = 1_000_000
 		case .Clock_Lost: f.boot_lost = true
 		}
-		if cancelled != nil && cancelled(ctx) {return {}, .Cancelled}
+		if f.lose_guard {return {}, .Lost}
+		if cancelled != nil && cancelled(ctx) {
+			f.observed = f.commands
+			return {}, .Cancelled
+		}
 	}
+	if f.keeps_leftover && (r.argv[3] == "rm" || r.argv[3] == "container") {return {kind = .Exited, code = 1}, .Ended}
 	// RUNNER --host --config VERB
 	answer := "linux true true true true\n/var/lib/docker\n" if r.argv[3] == "info" else
 		"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef linux 0\n"
@@ -481,8 +491,11 @@ stored_head :: proc(t: ^testing.T, root: string, f: ^Admission) -> (revision: u6
 
 // A stop that arrives while a live resume probes the engine decides the
 // recovery itself: one record settles the run, the leftover is removed and
-// nothing is dispatched again. A resume that was already stopped settles the
-// same way, and one that stays live replaces the attempt and dispatches it.
+// nothing is dispatched again. A signal ends the probe it arrives in and no
+// image is inspected after it. A resume that was already stopped settles the
+// same way, and one that stays live replaces the attempt and dispatches it. A
+// guard that is not reaped, or a leftover that is not confirmed absent, refuses
+// with no recovery record.
 @(test)
 a_stop_during_resume_probes_reaches_the_recovery :: proc(t: ^testing.T) {
 	Row :: struct {
@@ -490,14 +503,18 @@ a_stop_during_resume_probes_reaches_the_recovery :: proc(t: ^testing.T) {
 		at_stop:         Admission_Stop,
 		stop_at:         int, // engine command of the resume, zero for none
 		stopped, live:   bool,
+		lose_guard, keeps_leftover: bool,
+		observed, images: int, // of the resume; observed counts its commands from one
 	}
 	rows := [?]Row{
-		{what = "cancel during info", stop_at = 1},
-		{what = "cancel during the image", stop_at = 2},
-		{what = "deadline during info", at_stop = .Deadline, stop_at = 1},
-		{what = "clock lost during the image", at_stop = .Clock_Lost, stop_at = 2},
+		{what = "cancel during info", stop_at = 1, observed = 1},
+		{what = "cancel during the image", stop_at = 2, observed = 2, images = 1},
+		{what = "deadline during info", at_stop = .Deadline, stop_at = 1, images = 1},
+		{what = "clock lost during the image", at_stop = .Clock_Lost, stop_at = 2, images = 1},
 		{what = "already stopped", stopped = true},
-		{what = "still live", live = true},
+		{what = "still live", live = true, images = 1},
+		{what = "cancel, guard lost in info", stop_at = 1, lose_guard = true},
+		{what = "cancel, leftover kept", stop_at = 1, keeps_leftover = true, observed = 1},
 	}
 	for row in rows {
 		tmpl: [posix.PATH_MAX + 1]u8
@@ -514,7 +531,8 @@ a_stop_during_resume_probes_reaches_the_recovery :: proc(t: ^testing.T) {
 		before, ended := stored_head(t, root, &f)
 		testing.expectf(t, before > 0 && !ended, "%s: revision %d before the resume", row.what, before)
 
-		probes := f.commands
+		probes, images := f.commands, f.images
+		f.observed, f.lose_guard, f.keeps_leftover = 0, row.lose_guard, row.keeps_leftover
 		f.signalled = row.stopped
 		f.at_stop = row.at_stop
 		if row.stop_at > 0 {f.stop_at = probes + row.stop_at}
@@ -528,14 +546,23 @@ a_stop_during_resume_probes_reaches_the_recovery :: proc(t: ^testing.T) {
 		execute(req, resume_platform(&f), context.allocator, &out)
 		if !testing.expectf(t, !f.fixture_failed, "%s: the store lock was not moved", row.what) {return}
 		if row.live && !testing.expectf(t, restore_lock(&f), "%s: not dispatched, %s", row.what, report_code(&out)) {return}
-		testing.expectf(t, f.removals == 1, "%s: %d removals", row.what, f.removals)
+		refused := row.lose_guard || row.keeps_leftover
+		testing.expectf(t, f.removals == (0 if row.lose_guard else 1), "%s: %d removals", row.what, f.removals)
 		testing.expectf(t, f.dispatches == (3 if row.live else 2), "%s: %d dispatches", row.what, f.dispatches)
+		testing.expectf(t, f.images - images == row.images, "%s: %d image commands", row.what, f.images - images)
+		seen := f.observed - probes if f.observed != 0 else 0
+		testing.expectf(t, seen == row.observed, "%s: cancellation seen in command %d", row.what, seen)
+		if refused {
+			testing.expectf(t, report_code(&out) == "container_unavailable" && out.container.reason == "engine_unavailable",
+				"%s: %q %q", row.what, report_code(&out), out.container.reason)
+		}
 
 		f.signalled, f.boot_lost, f.now, f.stop_at = false, false, 0, 0
 		after, terminal := stored_head(t, root, &f)
 		// A live recovery replaces the attempt and dispatches it. A stopped one
-		// is the single record that ends the run.
-		testing.expectf(t, after == before + (2 if row.live else 1) && terminal == !row.live,
+		// is the single record that ends the run. A refused one writes nothing.
+		records: u64 = 0 if refused else (2 if row.live else 1)
+		testing.expectf(t, after == before + records && terminal == (!row.live && !refused),
 			"%s: revision %d to %d, terminal %v", row.what, before, after, terminal)
 	}
 }

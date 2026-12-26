@@ -37,8 +37,8 @@ Link :: struct {
 	ended:    bool, // a complete 'X' frame arrived
 	end:      End,
 	broken:   bool, // end of stream or a bad frame
-	// A probe request was written whole, so the guard may decline to start it.
-	declinable: bool,
+	probe:    bool, // the request is a probe, which the guard may decline
+	written:  bool, // the last write of the request succeeded
 	out:      ^Capture,
 }
 
@@ -48,12 +48,12 @@ take_frame :: proc(l: ^Link, f: Frame) {
 	case 'H':
 		if l.hello || string(f.data) != HELLO {l.broken = true} else {l.hello = true}
 	case 'O':
-		if !l.hello || l.ended {l.broken = true} else {capture_add(l.out, f.data)}
+		if !l.hello {l.broken = true} else {capture_add(l.out, f.data)}
 	case 'X':
 		e: End
 		ok: bool
-		if l.declinable {e, ok = decode_probe_end(f.data)} else {e, ok = decode_end(f.data)}
-		if !l.hello || l.ended || !ok {l.broken = true} else {l.end, l.ended = e, true}
+		if l.probe {e, ok = decode_probe_end(f.data)} else {e, ok = decode_end(f.data)}
+		if !l.hello || !ok {l.broken = true} else {l.end, l.ended = e, true}
 	case:
 		l.broken = true
 	}
@@ -126,6 +126,12 @@ pump :: proc(port: Port, l: ^Link) {
 	}
 	data := buf[:n]
 	for len(data) > 0 && !l.broken {
+		// A guard answers only a request written whole, and nothing follows its
+		// end frame: not one byte, of a whole frame or of a partial one.
+		if l.hello && !l.written || l.ended {
+			l.broken = true
+			break
+		}
 		used, frame, state := frame_push(&l.reader, data)
 		data = data[used:]
 		switch state {
@@ -136,10 +142,25 @@ pump :: proc(port: Port, l: ^Link) {
 	}
 }
 
+// Whether a sent or half-sent request must stop now, and whether that stop is a
+// timeout. A cancellation of the caller outranks a spent budget, not an expired
+// command.
+@(private)
+stop_due :: proc(port: Port, l: Limits, begun: u64, cancelled: Cancel_Check, ctx: rawptr) -> (stop, timed_out: bool) {
+	_, funded := within(l.budget, 1)
+	over := port.now(port.ctx) - begun >= l.timeout_ms
+	cancel := !over && cancelled != nil && cancelled(ctx)
+	return over || cancel || !funded, over || !cancel
+}
+
 // Runs one command under a guard started from the program at `guard`. out keeps
 // the captured output. A result is returned only after a complete end frame, or
-// a stop decided here, and a confirmed reap; otherwise the attempt is Lost.
-// With a budget no request byte leaves after it is spent, the guard is told not
+// a stop decided here, and a confirmed reap; otherwise the attempt is Lost. A
+// guard that was launched and not reaped is Lost, also when nothing was sent.
+// The end frame counts only for a request written whole, as the last byte of its
+// read, on a link that never broke.
+// No request byte leaves after a cancellation, the timeout or the budget that was
+// seen immediately before its write. With a budget the guard is told not
 // to start the program past it, and an answer that arrives late is Timed_Out.
 // These are decisions of this process and the guard, not a bound on scheduling
 // by the system or on the time run takes to return.
@@ -204,7 +225,7 @@ run_with :: proc(
 	verb := cstring(GUARD_VERB)
 	argv := [3]cstring{cstring(raw_data(path[:])), verb, nil}
 	envp := [1]cstring{nil}
-	link := Link{out = out}
+	link := Link{out = out, probe = tag == 'P'}
 	// Setup is charged too: nothing starts on a spent budget.
 	if _, ok := within(l.budget, 1); !ok {return {}, .Not_Launched}
 	if !port.launch(port.ctx, &link.child, {exe = argv[0], argv = raw_data(argv[:]), envp = raw_data(envp[:]), cwd = "/"}) {
@@ -224,8 +245,9 @@ run_with :: proc(
 	}
 	_, in_time := within(l.budget, 1)
 	if !link.hello || link.broken || !in_time {
-		// The request was never sent, so the program certainly did not run.
-		port.release(port.ctx, &link.child)
+		// The request was never sent, so the program certainly did not run. Only a
+		// reaped guard proves that nothing of the attempt is left.
+		if !port.release(port.ctx, &link.child) {return {}, .Lost}
 		return {}, .Not_Launched
 	}
 
@@ -238,12 +260,8 @@ run_with :: proc(
 	stopped_at: u64
 	for !link.ended && !link.broken {
 		if !stopping {
-			_, funded := within(l.budget, 1)
-			over := port.now(port.ctx) - begun >= l.timeout_ms
-			cancel := !over && cancelled != nil && cancelled(ctx)
-			if over || cancel || !funded {
-				// A stop of the caller outranks a spent budget.
-				stopping, timed_out = true, over || !cancel
+			if stop, as_timeout := stop_due(port, l, begun, cancelled, ctx); stop {
+				stopping, timed_out = true, as_timeout
 				stopped_at = port.now(port.ctx)
 				// A partly sent request cannot be followed by a frame; closing
 				// the pipe in release ends the guard instead.
@@ -257,18 +275,24 @@ run_with :: proc(
 		if !ok {continue} // spent: the top of the loop decides
 		ready := port.wait(port.ctx, &link.child, want_in, bound)
 		if ready.stdout_ready {pump(port, &link)}
+		if link.broken {continue} // nothing more is written to a broken link
 		if ready.stdin_ready {
 			sending := sent < len(message)
-			// Asked immediately before each write, a partial frame included.
+			// The wait can outlast a cancellation, the timeout or the budget, so
+			// each request write asks again, the last one included. The request
+			// is then not whole: no stop frame can follow it.
 			if sending {
-				if _, funded := within(l.budget, 1); !funded {continue}
+				if stop, as_timeout := stop_due(port, l, begun, cancelled, ctx); stop {
+					stopping, timed_out = true, as_timeout
+					break
+				}
 			}
 			data := message[sent:] if sending else stop_frame[stop_sent:]
 			n, state := port.write(port.ctx, &link.child, data)
 			if state == .Progress {
 				if sending {
 					sent += n
-					link.declinable = tag == 'P' && sent == len(message)
+					link.written = sent == len(message)
 				} else {
 					stop_sent += n
 				}
@@ -285,7 +309,7 @@ run_with :: proc(
 			}
 		}
 	}
-	natural := link.ended && !stopping
+	natural := link.ended && !link.broken && !stopping
 	reaped := port.release(port.ctx, &link.child)
 	if !reaped {return {}, .Lost}
 	if natural {

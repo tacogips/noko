@@ -189,6 +189,10 @@ verify_frame_wire :: proc (frame: []u8, previous: Digest, magic: string, version
 	   get_le(frame[12:14]) != 0 {return {}, false}
 	prior := previous
 	if chained != nil && (len(chained) != CHAINED_BYTES || string(chained[:size_of(Digest)]) != string(prior[:])) {return {}, false}
+	when ODIN_TEST {
+		frame_hash_intervals += 1
+		start := cost_start()
+	}
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
 	if chained != nil {
@@ -198,6 +202,7 @@ verify_frame_wire :: proc (frame: []u8, previous: Digest, magic: string, version
 		hash_frame_input(&ctx, frame[:1056])
 	}
 	sha2.final(&ctx, digest[:])
+	when ODIN_TEST {cost_add(&frame_hash_ns, start)}
 	for b, i in digest {if b != frame[1056+i] {return {}, false}}
 	return digest, true
 }
@@ -207,10 +212,8 @@ hash_frame_input :: proc (ctx: ^sha2.Context_256, data: []u8) {
 	when ODIN_TEST {
 		frame_inputs += 1
 		frame_input_bytes += len(data)
-		start := cost_start()
 	}
 	sha2.update(ctx, data)
-	when ODIN_TEST {cost_add(&frame_hash_ns, start)}
 }
 
 // This constructs only the envelope. Callers must first establish that the
@@ -234,12 +237,17 @@ encode_frame_wire :: proc (body: []u8, previous: Digest, magic: string, version:
 	put_le(frame[8:10], version)
 	put_le(frame[10:12], 1042)
 	copy(frame[14:1056], body)
+	when ODIN_TEST {
+		frame_encodes += 1
+		start := cost_start()
+	}
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
 	prior := previous
 	sha2.update(&ctx, prior[:])
 	sha2.update(&ctx, frame[:1056])
 	sha2.final(&ctx, digest[:])
+	when ODIN_TEST {cost_add(&frame_encode_ns, start)}
 	copy(frame[1056:], digest[:])
 	return frame, digest, true
 }

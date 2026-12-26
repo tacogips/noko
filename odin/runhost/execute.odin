@@ -83,8 +83,12 @@ Session :: struct {
 	grant:       fr.Grant,
 	armed:       bool,
 	// A fresh root armed its signals before admission, so a stop reaches the
-	// engine probes of the root and of every callee (call_probe_open).
+	// engine probes of the root and of every callee (call_probe_open). A live
+	// root resume or continue sets it for its own probes.
 	stops_probes: bool,
+	// The caller of the probes settles a stop it observed there: a joined
+	// cancellation then sets probe_stopped and reports nothing.
+	recovers_stop, probe_stopped: bool,
 	// What the engine probes of the root's and the callees' admission share.
 	// lifetime: a local of execute, set only while those checks run; nil gives
 	// each probe list an allowance of its own.
@@ -1603,8 +1607,19 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			// Leftovers are removed before any recovery write, so a repeat
 			// follows a confirmed absence. A safety resume checks only what the
 			// removal needs.
-			if !step_preflight(s, out, !safety) {return}
+			// A signal ends the probes of a live root resume or continue. The
+			// cancellation, joined with its guard, is no refusal: the stop goes on
+			// to a safety recovery, which checks nothing more and repeats nothing.
+			s.recovers_stop = req.op != .Reconcile && !safety && s.calls.frame == nil
+			if s.recovers_stop {s.stops_probes = true}
+			ready := step_preflight(s, out, !safety)
+			stopped := s.recovers_stop && s.probe_stopped
+			if s.recovers_stop {s.stops_probes, s.recovers_stop = false, false}
+			if !ready && !stopped {return}
+			// The removal observes no stop and precedes every recovery write.
 			if plan.containers > 0 && !container_sweep(s, out) {return}
+			// The stop seen in a probe is retained for the sample below.
+			if stopped {s.force_cancel = true}
 			// The engine probes and the sweep take time. A resume or continue
 			// that began live samples again, so that a stop which arrived
 			// meanwhile reaches the recovery and nothing is authorized. An

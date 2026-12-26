@@ -6153,7 +6153,7 @@ for mode in $check_modes; do
     names=$(python -B tests/data_steps/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build tests/data_steps/consumer -vet -vet-packages:main,datastep -o:"$mode" -out:"$work/$mode/consumer"
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,datastep -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
@@ -6206,7 +6206,7 @@ for mode in $check_modes; do
     names=$(python -B tests/dynamic_fanout/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,runstate,flowrun -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
 done
@@ -6560,7 +6560,7 @@ for mode in $check_modes; do
     names=$(python -B tests/otlp_traces/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,telemetry,telemetry_export -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
   python -B tests/otlp_traces/check.py process "$work/$mode/driver" "$scratch"
@@ -6799,7 +6799,7 @@ for mode in $check_modes; do
     names=$(python -B tests/git_steps/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build tests/git_steps/consumer -vet -vet-packages:main,gitstep -o:"$mode" -out:"$work/$mode/consumer"
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,gitstep,gitstep_local -o:"$mode" -define:RUNHOST_DRIVER=true -define:GITSTEP_LOCAL_REMOTES=true -out:"$work/$mode/driver"
@@ -6853,7 +6853,7 @@ for mode in $check_modes; do
     names=$(python -B tests/plugin_steps/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build tests/plugin_steps/consumer -vet -vet-packages:main,pluginrun -o:"$mode" -out:"$work/$mode/consumer"
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,pluginrun -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
