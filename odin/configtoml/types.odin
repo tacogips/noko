@@ -30,6 +30,7 @@ Locate_Error :: enum u8 {
 	None,
 	Invalid_Xdg_Config_Home,
 	Missing_Or_Invalid_Home,
+	Out_Of_Memory,
 }
 
 locate_message :: proc(e: Locate_Error) -> string {
@@ -37,6 +38,7 @@ locate_message :: proc(e: Locate_Error) -> string {
 	case .None: return ""
 	case .Invalid_Xdg_Config_Home: return "XDG_CONFIG_HOME is not a valid absolute path"
 	case .Missing_Or_Invalid_Home: return "missing or invalid home directory"
+	case .Out_Of_Memory: return "out of memory"
 	}
 	return ""
 }

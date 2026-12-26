@@ -26,6 +26,8 @@ EINTR :: 4
 @(private)
 ENOENT :: 2
 @(private)
+ENOMEM :: 12
+@(private)
 EEXIST :: 17
 @(private)
 EWOULDBLOCK :: 35
@@ -75,16 +77,18 @@ close_fd :: proc(fd: i32) {
 
 @(private)
 lstat_path :: proc(path: string, allocator: mem.Allocator) -> (m: Meta, err: i32) {
-	c := strings.clone_to_cstring(path, allocator)
+	c, clone_err := strings.clone_to_cstring(path, allocator)
+	if clone_err != nil || c == nil {return {}, ENOMEM}
 	s: posix.stat_t
 	if posix.lstat(c, &s) != .OK {return {}, ct_errno()^}
 	return meta_of(s), 0
 }
 
-// Does anything, of any type, have this name?
-path_exists :: proc(path: string, allocator: mem.Allocator) -> bool {
+// Does anything, of any type, have this name? ok is false when that could not be
+// asked, and then exists says nothing.
+path_exists :: proc(path: string, allocator: mem.Allocator) -> (exists, ok: bool) {
 	_, err := lstat_path(path, allocator)
-	return err == 0
+	return err == 0, err != ENOMEM
 }
 
 @(private)
@@ -116,7 +120,9 @@ trusted_link :: proc(parent: i32, prefix: string, link: Meta) -> bool {
 open_parent :: proc(path: string, create: bool, allocator: mem.Allocator) -> (fd: i32, leaf: cstring, err: Walk_Error) {
 	slash := strings.last_index_byte(path, '/')
 	if slash < 0 || slash == len(path) - 1 {return -1, nil, .Unsafe}
-	leaf = strings.clone_to_cstring(path[slash + 1:], allocator)
+	leaf_c, leaf_err := strings.clone_to_cstring(path[slash + 1:], allocator)
+	if leaf_err != nil || leaf_c == nil {return -1, nil, .Io}
+	leaf = leaf_c
 	cur := i32(posix.open("/", DIR_FLAGS))
 	if cur < 0 {return -1, nil, .Io}
 	keep := false
@@ -128,7 +134,8 @@ open_parent :: proc(path: string, create: bool, allocator: mem.Allocator) -> (fd
 		part := path[start:end]
 		start = end + 1
 		if part == "" || part == "." {continue}
-		name := strings.clone_to_cstring(part, allocator)
+		name, name_err := strings.clone_to_cstring(part, allocator)
+		if name_err != nil || name == nil {return -1, nil, .Io}
 		created := false
 		next := i32(posix.openat(posix.FD(cur), name, DIR_FLAGS))
 		if next < 0 && ct_errno()^ == ENOENT && create {
@@ -186,14 +193,18 @@ check_resolved_paths :: proc(p: Runtime_Paths, allocator: mem.Allocator) -> Admi
 	if path_depth(p.database) < 2 {
 		return {.Invalid_Path, "paths.database must have a non-root parent directory and filename"}
 	}
-	if m, err := lstat_path(p.database, allocator); err == 0 && m.mode & TYPE_MASK == TYPE_DIRECTORY {
+	database, database_err := lstat_path(p.database, allocator)
+	if database_err == ENOMEM {return {.Unreadable, OUT_OF_MEMORY}}
+	if database_err == 0 && database.mode & TYPE_MASK == TYPE_DIRECTORY {
 		return {.Invalid_Path, "paths.database must not point to a directory"}
 	}
 	if path_depth(p.artifact_root) == 0 || path_depth(p.event_root) == 0 || path_depth(p.web_auth_root) == 0 {
 		return {.Invalid_Path, "a root path must not be /"}
 	}
 	for dir in ([]string{p.artifact_root, p.event_root}) {
-		if m, err := lstat_path(dir, allocator); err == 0 && m.mode & TYPE_MASK == TYPE_REGULAR {
+		m, err := lstat_path(dir, allocator)
+		if err == ENOMEM {return {.Unreadable, OUT_OF_MEMORY}}
+		if err == 0 && m.mode & TYPE_MASK == TYPE_REGULAR {
 			return {.Invalid_Path, "paths.artifact_root and paths.event_root must not point to an existing file"}
 		}
 	}
@@ -220,7 +231,9 @@ absent_admission :: proc(home: string, allocator: mem.Allocator) -> Admission {
 	if !is_valid_abs_path(home) {
 		return {state = .Invalid, error = {.Invalid_Path, "missing or invalid home directory"}}
 	}
-	return {state = .Absent_Defaults, config = {paths = default_runtime_paths(home, allocator)}}
+	paths, joined := default_runtime_paths(home, allocator)
+	if !joined {return refused_admission(.Unreadable, OUT_OF_MEMORY)}
+	return {state = .Absent_Defaults, config = {paths = paths}}
 }
 
 // Stage B admission of the located file. Nothing is created.
@@ -461,6 +474,11 @@ set_config_key_hooked :: proc(location: Location, home, key, value: string, hook
 	return result
 }
 
+@(private)
+out_of_memory_result :: proc() -> Set_Result {
+	return {status = .Write_Failed, message = "out of memory while editing the configuration"}
+}
+
 // Apply one edit to an admitted document and validate the outcome. Nothing is
 // written. The status is Updated when rendered may be published.
 @(private)
@@ -472,6 +490,7 @@ render_edit :: proc(admission: Admission, location: Location, home: string, foun
 		}, allocator)}
 	}
 	root := admission.state == .Valid ? admission.root : table_new(.Header, allocator)
+	if root == nil {return "", out_of_memory_result()}
 	clear := value == ""
 	if clear && !key_clearable(found_key.rule) {
 		return "", {status = .Usage, message = strings.concatenate({"'", found_key.name, "' requires a valid absolute path and cannot be cleared with an empty value"}, allocator)}
@@ -482,10 +501,14 @@ render_edit :: proc(admission: Admission, location: Location, home: string, foun
 	}
 	edit: Maybe(string)
 	if !clear {edit = value}
-	if !apply_dotted_key(root, found_key.name, edit, allocator) {
-		return "", {status = .Usage, message = "a parent of the key is not a TOML table"}
+	switch apply_dotted_key(root, found_key.name, edit, allocator) {
+	case .Out_Of_Memory: return "", out_of_memory_result()
+	case .Not_A_Table: return "", {status = .Usage, message = "a parent of the key is not a TOML table"}
+	case .Applied:
 	}
-	rendered = render_toml(root, allocator)
+	complete: bool
+	rendered, complete = render_toml(root, allocator)
+	if !complete {return "", out_of_memory_result()}
 	if len(rendered) > MAX_CONFIG_BYTES {return "", {status = .Usage, message = "configuration would exceed 1 MiB"}}
 	config, _, error := parse_and_validate_toml(rendered, home, allocator)
 	if error.kind != .None {return "", {status = .Usage, message = error.message}}

@@ -138,7 +138,8 @@ set_code :: proc(s: ^State, key, value: string) -> i64 {
 }
 
 write_code :: proc(s: ^State, force: bool) -> i64 {
-	template := ct.default_template(s.home, s.allocator)
+	template, complete := ct.default_template(s.home, s.allocator)
+	if !complete {return 1}
 	return ct.write_config_atomic(s.location, template, force, s.allocator) == .None ? 0 : 1
 }
 
@@ -147,7 +148,7 @@ apply_step :: proc(s: ^State, act: Action) -> bool {
 	switch act.op {
 	case "path":
 		// The path command inspects the name only and always succeeds.
-		_ = ct.path_exists(s.location.path, s.allocator)
+		_, _ = ct.path_exists(s.location.path, s.allocator)
 		s.code = 0
 	case "validate", "show": s.code = admitted_code(s)
 	case "init_no_force": s.code = write_code(s, false)

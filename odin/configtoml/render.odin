@@ -4,10 +4,40 @@ package configtoml
 
 import "core:mem"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 
 @(private)
 HEX := "0123456789abcdef"
+
+// Records any refused allocation, so that a writer of many parts can check once
+// at the end. It is a call-local of the procedure that reads it, and nothing
+// that keeps the allocator may outlive that call.
+Alloc_Latch :: struct {
+	backing: mem.Allocator,
+	failed:  bool,
+}
+
+latch_allocator :: proc(latch: ^Alloc_Latch) -> mem.Allocator {
+	return {latch_proc, latch}
+}
+
+@(private)
+latch_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	latch := cast(^Alloc_Latch)data
+	out, err := latch.backing.procedure(latch.backing.data, mode, size, alignment, old_memory, old_size, location)
+	switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		// An unsupported resize counts too. The runtime then allocates and
+		// copies, but the refused release of the old block still reaches the
+		// append as an error, and the appended value is dropped.
+		if size > 0 && (err != nil || raw_data(out) == nil) {latch.failed = true}
+	case .Free, .Free_All, .Query_Features, .Query_Info:
+		// An arena frees nothing on its own, which loses no value.
+		if err != nil && err != .Mode_Not_Implemented {latch.failed = true}
+	}
+	return out, err
+}
 
 // A JSON string literal. The same escapes are valid in a TOML basic string.
 write_quoted :: proc(b: ^strings.Builder, s: string) {
@@ -31,10 +61,12 @@ write_quoted :: proc(b: ^strings.Builder, s: string) {
 	strings.write_byte(b, '"')
 }
 
+// Empty when the literal cannot be allocated: a whole literal is never empty.
 quoted :: proc(s: string, allocator: mem.Allocator) -> string {
-	b := strings.builder_make(allocator)
+	latch := Alloc_Latch{backing = allocator}
+	b := strings.builder_make(latch_allocator(&latch))
 	write_quoted(&b, s)
-	return strings.to_string(b)
+	return latch.failed ? "" : strings.to_string(b)
 }
 
 @(private)
@@ -134,10 +166,14 @@ write_section :: proc(b: ^strings.Builder, t: ^Table, prefix: string, header: st
 	}
 }
 
-render_toml :: proc(root: ^Table, allocator: mem.Allocator) -> string {
-	b := strings.builder_make(allocator)
-	write_section(&b, root, "", "", allocator)
-	return strings.to_string(b)
+// Canonical TOML. False, with no text, when any part could not be allocated.
+render_toml :: proc(root: ^Table, allocator: mem.Allocator) -> (string, bool) {
+	latch := Alloc_Latch{backing = allocator}
+	a := latch_allocator(&latch)
+	b := strings.builder_make(a)
+	write_section(&b, root, "", "", a)
+	if latch.failed {return "", false}
+	return strings.to_string(b), true
 }
 
 @(private)
@@ -162,7 +198,9 @@ write_json_number :: proc(b: ^strings.Builder, raw: string) {
 write_json :: proc(b: ^strings.Builder, v: Value, pretty: bool, depth: int, allocator: mem.Allocator) {
 	switch x in v {
 	case string: write_quoted(b, x)
-	case Integer: strings.write_string(b, integer_text(x, allocator))
+	case Integer:
+		buf: [32]u8
+		strings.write_string(b, strconv.write_int(buf[:], x.number, 10))
 	case Float: write_json_number(b, x.raw)
 	case bool: strings.write_string(b, x ? "true" : "false")
 	case Datetime: write_quoted(b, x.raw)
@@ -192,10 +230,13 @@ write_json :: proc(b: ^strings.Builder, v: Value, pretty: bool, depth: int, allo
 	}
 }
 
-render_json :: proc(v: Value, pretty: bool, allocator: mem.Allocator) -> string {
-	b := strings.builder_make(allocator)
-	write_json(&b, v, pretty, 0, allocator)
-	return strings.to_string(b)
+render_json :: proc(v: Value, pretty: bool, allocator: mem.Allocator) -> (string, bool) {
+	latch := Alloc_Latch{backing = allocator}
+	a := latch_allocator(&latch)
+	b := strings.builder_make(a)
+	write_json(&b, v, pretty, 0, a)
+	if latch.failed {return "", false}
+	return strings.to_string(b), true
 }
 
 @(private)
@@ -220,8 +261,9 @@ write_json_fields :: proc(b: ^strings.Builder, fields: []Json_Field, pretty: boo
 }
 
 // The admitted runtime configuration in its historical field order.
-effective_json :: proc(c: Runtime_Config, pretty: bool, allocator: mem.Allocator) -> string {
-	b := strings.builder_make(allocator)
+effective_json :: proc(c: Runtime_Config, pretty: bool, allocator: mem.Allocator) -> (string, bool) {
+	latch := Alloc_Latch{backing = allocator}
+	b := strings.builder_make(latch_allocator(&latch))
 	p := c.paths
 	colon := pretty ? ": " : ":"
 	strings.write_byte(&b, '{')
@@ -270,38 +312,44 @@ effective_json :: proc(c: Runtime_Config, pretty: bool, allocator: mem.Allocator
 	strings.write_byte(&b, '}')
 	write_indent(&b, pretty, 0)
 	strings.write_byte(&b, '}')
-	return strings.to_string(b)
+	if latch.failed {return "", false}
+	return strings.to_string(b), true
 }
 
 @(private)
 put_optional :: proc(t: ^Table, key: string, value: Maybe(string)) {
-	if s, ok := value.?; ok {table_put(t, key, s)}
+	// A refused put is recorded by the latch of the caller.
+	if s, ok := value.?; ok {_ = table_put(t, key, s)}
 }
 
 // The same configuration as TOML. Absent options are omitted.
-effective_toml :: proc(c: Runtime_Config, allocator: mem.Allocator) -> string {
-	root := table_new(.Header, allocator)
-	paths := table_new(.Header, allocator)
-	table_put(paths, "database", c.paths.database)
-	table_put(paths, "artifact_root", c.paths.artifact_root)
-	table_put(paths, "event_root", c.paths.event_root)
-	table_put(paths, "web_auth_root", c.paths.web_auth_root)
+effective_toml :: proc(c: Runtime_Config, allocator: mem.Allocator) -> (string, bool) {
+	latch := Alloc_Latch{backing = allocator}
+	a := latch_allocator(&latch)
+	root := table_new(.Header, a)
+	paths := table_new(.Header, a)
+	container := table_new(.Header, a)
+	catalog := table_new(.Header, a)
+	keys := array_new(a)
+	if root == nil || paths == nil || container == nil || catalog == nil || keys == nil {return "", false}
+	_ = table_put(paths, "database", c.paths.database)
+	_ = table_put(paths, "artifact_root", c.paths.artifact_root)
+	_ = table_put(paths, "event_root", c.paths.event_root)
+	_ = table_put(paths, "web_auth_root", c.paths.web_auth_root)
 	put_optional(paths, "plugin_catalog_url", c.paths.plugin_catalog_url)
 	put_optional(paths, "git_executable", c.paths.git_executable)
 	put_optional(paths, "voice_helper_path", c.paths.voice_helper_path)
-	container := table_new(.Header, allocator)
 	put_optional(container, "profile", c.paths.default_container.profile)
 	put_optional(container, "runtime", c.paths.default_container.runtime)
 	put_optional(container, "image", c.paths.default_container.image)
-	table_put(paths, "default_container", container)
-	table_put(root, "paths", paths)
-	catalog := table_new(.Header, allocator)
+	_ = table_put(paths, "default_container", container)
+	_ = table_put(root, "paths", paths)
 	put_optional(catalog, "url", c.plugin_catalog.url)
 	put_optional(catalog, "registry_id", c.plugin_catalog.registry_id)
-	keys := new(Array, allocator)
-	keys.items = make([dynamic]Value, allocator)
 	for key in c.plugin_catalog.keys {append(&keys.items, Value(key))}
-	table_put(catalog, "keys", keys)
-	table_put(root, "plugin_catalog", catalog)
-	return render_toml(root, allocator)
+	_ = table_put(catalog, "keys", keys)
+	_ = table_put(root, "plugin_catalog", catalog)
+	text, rendered := render_toml(root, a)
+	if latch.failed || !rendered {return "", false}
+	return text, true
 }

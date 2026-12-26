@@ -52,6 +52,13 @@ fixture_close :: proc(f: ^Fixture) {
 	virtual.arena_destroy(&f.arena)
 }
 
+// Whether a name is there; a probe that could not be asked is a failed test.
+@(private = "file")
+exists :: proc(path: string, a: mem.Allocator) -> bool {
+	found, asked := path_exists(path, a)
+	return found || !asked
+}
+
 // Write raw bytes at path with mode, replacing whatever the name held.
 @(private = "file")
 put_file :: proc(t: ^testing.T, f: ^Fixture, path: cstring, text: string, mode: u16 = 0o600) {
@@ -132,13 +139,19 @@ n = 2
 `
 	root, ok := parse_toml(text, a)
 	if !testing.expect(t, ok) {return}
-	out := render_toml(root, a)
+	out, rendered := render_toml(root, a)
+	testing.expect(t, rendered)
 	again, ok2 := parse_toml(out, a)
 	if !testing.expectf(t, ok2, "canonical output does not parse: %s", out) {return}
-	testing.expect_value(t, render_toml(again, a), out)
-	testing.expect_value(t, render_json(again, false, a), render_json(root, false, a))
+	second, rendered_again := render_toml(again, a)
+	testing.expect(t, rendered_again)
+	testing.expect_value(t, second, out)
+	first_json, json_ok := render_json(root, false, a)
+	again_json, again_ok := render_json(again, false, a)
+	testing.expect(t, json_ok && again_ok)
+	testing.expect_value(t, again_json, first_json)
 	testing.expect(t, strings.contains(out, "top = 0x1F\n"))
-	testing.expect(t, strings.contains(render_json(root, false, a), `"top":31`))
+	testing.expect(t, strings.contains(first_json, `"top":31`))
 
 	bad := []string{
 		"a = 1\na = 2", "[a]\n[a]", "a.b = 1\n[a]", "a = {b = 1}\n[a.c]", "a = []\n[[a]]", "[paths\nbad",
@@ -152,6 +165,7 @@ n = 2
 	deep := strings.concatenate({"a = ", strings.repeat("[", 4096, a)}, a)
 	_, accepted := parse_toml(deep, a)
 	testing.expect(t, !accepted)
+	refused_growth_fails_the_parse(t)
 }
 
 @(test)
@@ -188,6 +202,7 @@ document_validation_names_the_failure :: proc(t: ^testing.T) {
 	config, _, _ := parse_and_validate_toml("", "/Users/alice", a)
 	testing.expect_value(t, config.paths.database, "/Users/alice/.noko/nokoapp/sessions/runtime-message-log.sqlite")
 	testing.expect_value(t, config.paths.web_auth_root, "/Users/alice/.noko/web-auth")
+	refused_key_storage_gives_no_partial_config(t)
 }
 
 @(test)
@@ -200,10 +215,12 @@ admission_reads_only_private_single_files :: proc(t: ^testing.T) {
 
 	absent := admit_config(f.location, f.home, a)
 	testing.expect_value(t, absent.state, Admission_State.Absent_Defaults)
-	testing.expect(t, !path_exists(f.location.path, a))
-	testing.expect(t, !path_exists(strings.concatenate({f.home, "/.config"}, a), a))
+	testing.expect(t, !exists(f.location.path, a))
+	testing.expect(t, !exists(strings.concatenate({f.home, "/.config"}, a), a))
 
-	testing.expect_value(t, write_config_atomic(f.location, default_template(f.home, a), false, a), Write_Error.None)
+	template, complete := default_template(f.home, a)
+	testing.expect(t, complete)
+	testing.expect_value(t, write_config_atomic(f.location, template, false, a), Write_Error.None)
 	testing.expect_value(t, admit_config(f.location, f.home, a).state, Admission_State.Valid)
 
 	put_file(t, &f, path, "[paths\nbad")
@@ -346,6 +363,8 @@ set_edits_one_key_and_validates_before_writing :: proc(t: ^testing.T) {
 	guard_covers_publication_and_sync(t, init = true)
 	refusals_create_nothing(t)
 	short_read_growth_publishes_nothing(t)
+	refused_allocations_publish_nothing(t)
+	refused_dotted_edit_reports_memory(t)
 }
 
 // Refuses the growth past the first read chunk once armed.
@@ -543,6 +562,329 @@ refusals_create_nothing :: proc(t: ^testing.T) {
 	parent := strings.concatenate({f.home, "/.config"}, a)
 	for bad in ([][2]string{{"paths.database", ""}, {"paths.database", "relative"}, {"plugin.catalog.url", "http://example.com"}, {"paths.unknown", "/x"}}) {
 		testing.expect_value(t, set_config_key(f.location, f.home, bad[0], bad[1], a).status, Set_Status.Usage)
-		testing.expect(t, !path_exists(parent, a))
+		testing.expect(t, !exists(parent, a))
 	}
+}
+
+// Refuses one allocation: the one numbered skip, counting from zero, among those
+// the named procedure asks for. One shot, so what follows runs normally. With
+// unsupported set, the refusal answers a resize the way an allocator without one
+// does, and the runtime's fallback then runs against the same backing.
+@(private = "file")
+Site_Kind :: enum u8 {
+	Any,
+	Growth, // a resize of something already allocated
+	Map, // a map's table, which Darwin's runtime aligns to a cache line
+	Entries, // anything else
+}
+
+@(private = "file")
+Site_Fault :: struct {
+	backing:       mem.Allocator,
+	procedure:     string,
+	kind:          Site_Kind,
+	skip:          int,
+	armed:         bool,
+	unsupported:   bool,
+	seen, hits:    int,
+	renames:       int,
+	// Of an unsupported resize: the old block, the size asked for, and what the
+	// fallback did with them.
+	old:           rawptr, // lifetime: the backing arena, only compared
+	asked:         int,
+	awaiting:      bool,
+	fallbacks:     int,
+	releases:      int,
+}
+
+@(private = "file")
+site_fault_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	fault := cast(^Site_Fault)data
+	grows := mode == .Resize || mode == .Resize_Non_Zeroed
+	asks := grows || mode == .Alloc || mode == .Alloc_Non_Zeroed
+	matches := fault.armed && asks && size > 0 && location.procedure == fault.procedure
+	switch fault.kind {
+	case .Any:
+	case .Growth: matches &&= grows
+	case .Map: matches &&= alignment == 64
+	case .Entries: matches &&= alignment != 64
+	}
+	if matches {
+		fault.seen += 1
+		if fault.seen - 1 == fault.skip {
+			fault.hits += 1
+			if !fault.unsupported {return nil, .Out_Of_Memory}
+			fault.old, fault.asked, fault.awaiting = old_memory, size, true
+			return nil, .Mode_Not_Implemented
+		}
+	}
+	if mode == .Free && fault.old != nil && old_memory == fault.old {fault.releases += 1}
+	out, err := fault.backing.procedure(fault.backing.data, mode, size, alignment, old_memory, old_size, location)
+	if fault.awaiting {
+		// The runtime's next request is the replacement block.
+		fault.awaiting = false
+		if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && size == fault.asked && err == nil {fault.fallbacks += 1}
+	}
+	return out, err
+}
+
+@(private = "file")
+arm_site_fault :: proc(data: rawptr, stage: Write_Stage) {
+	fault := cast(^Site_Fault)data
+	#partial switch stage {
+	case .Admitted:
+		fault.armed = true
+	case .Renamed:
+		fault.renames += 1
+	}
+}
+
+// The preflight runs whole; the locked read, edit and render meet the fault. A
+// refused edit publishes nothing, and the next one succeeds.
+@(private = "file")
+refused_edit :: proc(t: ^testing.T, document, procedure: string, kind: Site_Kind, skip: int, status: Set_Status, unsupported := false) {
+	f: Fixture
+	if !fixture_open(t, &f) {return}
+	defer fixture_close(&f)
+	a := f.allocator
+	if !testing.expect_value(t, write_config_atomic(f.location, document, false, a), Write_Error.None) {return}
+	fault := Site_Fault{backing = a, procedure = procedure, kind = kind, skip = skip, unsupported = unsupported}
+	faulty := mem.Allocator{site_fault_proc, &fault}
+	r := set_config_key_hooked(f.location, f.home, "tools.voice_helper_path", "/usr/bin/say", {&fault, arm_site_fault}, faulty)
+	testing.expectf(t, fault.hits == 1, "%s %v %d: fault did not fire", procedure, kind, skip)
+	if unsupported {
+		testing.expectf(t, fault.fallbacks == 1 && fault.releases == 1, "%s %d: %d fallbacks, %d releases", procedure, skip, fault.fallbacks, fault.releases)
+	}
+	testing.expectf(t, r.status == status, "%s %v %d: %v", procedure, kind, skip, r.status)
+	testing.expectf(t, fault.renames == 0, "%s %v %d: published", procedure, kind, skip)
+	testing.expectf(t, admit_config(f.location, f.home, a).text == document, "%s %v %d: bytes changed", procedure, kind, skip)
+
+	healthy := set_config_key(f.location, f.home, "tools.voice_helper_path", "/usr/bin/say", a)
+	testing.expect_value(t, healthy.status, Set_Status.Updated)
+	// The result borrows the fixture's arena, so it is judged before the close.
+	after := admit_config(f.location, f.home, a)
+	testing.expect_value(t, after.state, Admission_State.Valid)
+	testing.expect(t, after.config.paths.voice_helper_path == "/usr/bin/say")
+	expect_kept(t, after, document, a)
+}
+
+// Every value of the original document is still there after the healthy edit.
+@(private = "file")
+expect_kept :: proc(t: ^testing.T, after: Admission, document: string, a: mem.Allocator) {
+	before, ok := parse_toml(document, a)
+	if !testing.expect(t, ok) {return}
+	now, parsed := parse_toml(after.text, a)
+	if !testing.expect(t, parsed) {return}
+	// The edit only adds or replaces tools.voice_helper_path.
+	if apply_dotted_key(before, "tools.voice_helper_path", "/usr/bin/say", a) != .Applied {
+		testing.fail(t)
+		return
+	}
+	want, want_ok := render_toml(before, a)
+	got, got_ok := render_toml(now, a)
+	testing.expect(t, want_ok && got_ok)
+	testing.expect_value(t, got, want)
+}
+
+@(private = "file")
+LISTS :: "[media.tools]\nnames = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\n[[list]]\nn = 1\n[list.child]\nk = 'v'\n"
+
+// Nine unmanaged root values, one more than the first capacity of an entry list,
+// then a managed table. The last value is long enough to grow the output.
+@(private = "file")
+LONG_VALUE :: "0123456789012345678901234567890123456789012345678901234567890123456789" +
+	"0123456789012345678901234567890123456789012345678901234567890123456789" +
+	"0123456789012345678901234567890123456789012345678901234567890123456789" +
+	"0123456789012345678901234567890123456789012345678901234567890123456789"
+@(private = "file")
+NINE_ROOT_VALUES :: "a1 = 'v1'\na2 = 'v2'\na3 = 'v3'\na4 = 'v4'\na5 = 'v5'\n" +
+	"a6 = 'v6'\na7 = 'v7'\na8 = 'v8'\na9 = '" + LONG_VALUE + "'\n" +
+	"[tools]\ngit_executable = '/usr/bin/git'\n"
+
+// An output part that is refused, by a failed or an unsupported growth, is never
+// published as a shorter document.
+@(private = "file")
+refused_growth_publishes_nothing :: proc(t: ^testing.T) {
+	for unsupported in ([]bool{false, true}) {
+		refused_edit(t, NINE_ROOT_VALUES, "sorted_entries", .Growth, 0, .Write_Failed, unsupported)
+		refused_edit(t, NINE_ROOT_VALUES, "write_quoted", .Growth, 0, .Write_Failed, unsupported)
+	}
+
+	// The healthy edit, judged value by value rather than by the renderer.
+	f: Fixture
+	if !fixture_open(t, &f) {return}
+	defer fixture_close(&f)
+	a := f.allocator
+	if !testing.expect_value(t, write_config_atomic(f.location, NINE_ROOT_VALUES, false, a), Write_Error.None) {return}
+	r := set_config_key(f.location, f.home, "tools.voice_helper_path", "/usr/bin/say", a)
+	testing.expect_value(t, r.status, Set_Status.Updated)
+	root, parsed := parse_toml(admit_config(f.location, f.home, a).text, a)
+	if !testing.expect(t, parsed) {return}
+	for want in ([][2]string{
+		{"a1", "v1"}, {"a2", "v2"}, {"a3", "v3"}, {"a4", "v4"}, {"a5", "v5"},
+		{"a6", "v6"}, {"a7", "v7"}, {"a8", "v8"}, {"a9", LONG_VALUE},
+	}) {
+		value, found := table_get(root, want[0])
+		text, is_string := value.(string)
+		testing.expectf(t, found && is_string && text == want[1], "%s: %v", want[0], value)
+	}
+	tools_value, _ := table_get(root, "tools")
+	tools, is_table := tools_value.(^Table)
+	if !testing.expect(t, is_table) {return}
+	for want in ([][2]string{{"git_executable", "/usr/bin/git"}, {"voice_helper_path", "/usr/bin/say"}}) {
+		value, _ := table_get(tools, want[0])
+		text, _ := value.(string)
+		testing.expectf(t, text == want[1], "%s: %v", want[0], value)
+	}
+}
+
+@(private = "file")
+refused_allocations_publish_nothing :: proc(t: ^testing.T) {
+	refused_growth_publishes_nothing(t)
+
+	long_value := "[media.tools]\nkeep = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'\n[tools]\ngit_executable = '/usr/bin/git'\n"
+	// The first root entry is dropped before a later one can be collected, then
+	// the output buffer cannot grow.
+	refused_edit(t, long_value, "sorted_entries", .Any, 0, .Write_Failed)
+	refused_edit(t, long_value, "write_quoted", .Growth, 0, .Write_Failed)
+
+	// The root table, a child table, a map and an entry list of the locked read.
+	tools := "[tools]\ngit_executable = '/usr/bin/git'\n"
+	refused_edit(t, tools, "table_new", .Any, 0, .Corrupt_Existing)
+	refused_edit(t, tools, "table_new", .Any, 1, .Corrupt_Existing)
+	refused_edit(t, tools, "table_put", .Map, 0, .Corrupt_Existing)
+	refused_edit(t, tools, "table_put", .Entries, 0, .Corrupt_Existing)
+	refused_edit(t, tools, "table_put", .Entries, 1, .Corrupt_Existing)
+
+	refused_edit(t, "[media]\nkeep.deep = 'v'\n", "read_key", .Any, 0, .Corrupt_Existing)
+	refused_edit(t, "media.keep = 'yes'\n", "read_key", .Any, 0, .Corrupt_Existing)
+
+	// A list that cannot grow, and a first [[list]] entry that cannot be stored
+	// before [list.child] looks it up.
+	refused_edit(t, LISTS, "read_value", .Growth, 0, .Corrupt_Existing)
+	refused_edit(t, LISTS, "read_header", .Any, 0, .Corrupt_Existing)
+
+	// A decoded literal, a multibyte escape and a quoted key cannot grow.
+	refused_edit(t, "[media.tools]\nv = 'abcdefghijklmnopqrstuvwxyz'\n", "read_string", .Growth, 0, .Corrupt_Existing)
+	refused_edit(t, "[media.tools]\nv = \"\\u65E5\\u65E5\\u65E5\\u65E5\\u65E5\\u65E5\\u65E5\\u65E5\"\n", "read_escape", .Growth, 0, .Corrupt_Existing)
+	refused_edit(t, "[media.tools]\n\"a quoted key that is long\" = 1\n", "read_string", .Growth, 0, .Corrupt_Existing)
+}
+
+// A new dotted edit that cannot be stored says so, and the tree stays readable.
+@(private = "file")
+refused_dotted_edit_reports_memory :: proc(t: ^testing.T) {
+	Case :: struct {
+		procedure: string,
+		kind:      Site_Kind,
+		skip:      int,
+		parent:    bool, // the new parent table was stored
+	}
+	for c in ([]Case{
+		{"table_new", .Any, 0, false},
+		{"table_put", .Entries, 0, false},
+		{"table_put", .Map, 0, false},
+		{"table_put", .Entries, 1, true},
+		{"table_put", .Map, 1, true},
+	}) {
+		arena: virtual.Arena
+		if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+		defer virtual.arena_destroy(&arena)
+		fault := Site_Fault{backing = virtual.arena_allocator(&arena), procedure = c.procedure, kind = c.kind, skip = c.skip}
+		faulty := mem.Allocator{site_fault_proc, &fault}
+		// The tree keeps the allocator it was made with.
+		root, ok := parse_toml("", faulty)
+		if !testing.expect(t, ok) {return}
+		fault.armed = true
+		testing.expect_value(t, apply_dotted_key(root, "tools.git_executable", "/usr/bin/git", faulty), Apply_Outcome.Out_Of_Memory)
+		testing.expectf(t, fault.hits == 1, "%v: fault did not fire", c)
+		fault.armed = false
+		v, found := table_get(root, "tools")
+		testing.expectf(t, found == c.parent, "%v: parent %v", c, found)
+		if found {
+			child, is_table := v.(^Table)
+			if !testing.expect(t, is_table) {return}
+			_, stored := table_get(child, "git_executable")
+			testing.expectf(t, !stored && table_count(child) == 0, "%v: half stored", c)
+		}
+		testing.expect_value(t, apply_dotted_key(root, "tools.git_executable", "/usr/bin/git", faulty), Apply_Outcome.Applied)
+		text, rendered := render_toml(root, fault.backing)
+		testing.expect(t, rendered)
+		testing.expect_value(t, text, "[tools]\ngit_executable = \"/usr/bin/git\"\n")
+	}
+}
+
+// Every component, list item and table of a document is kept, or the parse fails.
+@(private = "file")
+refused_growth_fails_the_parse :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+
+	Case :: struct {
+		document, procedure: string,
+		kind:                Site_Kind,
+		skip:                int,
+	}
+	for c in ([]Case{
+		{"a = 1", "read_key", .Any, 0},
+		{"[a]\nb = 1", "read_key", .Any, 0},
+		{"media.keep = 'v'", "read_key", .Any, 0},
+		{"x = [1, 2]", "array_new", .Any, 0},
+		{"x = [1, 2]", "read_value", .Any, 0},
+		{"[[list]]\nn = 1\n[list.child]\nk = 'v'", "read_header", .Any, 0},
+		{"[[list]]\nn = 1", "array_new", .Any, 0},
+	}) {
+		fault := Site_Fault{backing = a, procedure = c.procedure, kind = c.kind, skip = c.skip, armed = true}
+		_, ok := parse_toml(c.document, {site_fault_proc, &fault})
+		testing.expectf(t, fault.hits == 1 && !ok, "%q %s: hits %d accepted %v", c.document, c.procedure, fault.hits, ok)
+		_, clean := parse_toml(c.document, a)
+		testing.expectf(t, clean, "%q was not accepted without the fault", c.document)
+	}
+	root, ok := parse_toml("media.keep = 'v'", a)
+	if !testing.expect(t, ok) {return}
+	media, found := table_get(root, "media")
+	if !testing.expect(t, found) {return}
+	child, is_table := media.(^Table)
+	if !testing.expect(t, is_table) {return}
+	keep, kept := table_get(child, "keep")
+	testing.expect(t, kept && keep.(string) == "v")
+	_, at_root := table_get(root, "keep")
+	testing.expect(t, !at_root)
+
+	decoded, decoded_ok := parse_toml("l = 'abcdefghijklmnopqrstuvwxyz'\ne = \"\\u65E5\\u65E5\"\n\"a quoted key\" = 2\n", a)
+	if !testing.expect(t, decoded_ok) {return}
+	literal, _ := table_get(decoded, "l")
+	escaped, _ := table_get(decoded, "e")
+	_, quoted_key := table_get(decoded, "a quoted key")
+	testing.expect(t, literal.(string) == "abcdefghijklmnopqrstuvwxyz")
+	testing.expect(t, escaped.(string) == "日日")
+	testing.expect(t, quoted_key)
+}
+
+// The key list is exact or there is no configuration at all.
+@(private = "file")
+refused_key_storage_gives_no_partial_config :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	root, ok := parse_toml("[plugin.catalog]\nkeys = ['k1', 'k2', 'k3']\n", a)
+	if !testing.expect(t, ok) {return}
+
+	fault := Site_Fault{backing = a, procedure = "validate_document", armed = true}
+	config, error := validate_document(root, "/Users/alice", {site_fault_proc, &fault})
+	testing.expect_value(t, fault.hits, 1)
+	testing.expect(t, error.kind != .None)
+	testing.expect_value(t, len(config.plugin_catalog.keys), 0)
+	testing.expect_value(t, config.paths.database, "")
+
+	config, error = validate_document(root, "/Users/alice", a)
+	testing.expect_value(t, error.kind, Admission_Kind.None)
+	if !testing.expect_value(t, len(config.plugin_catalog.keys), 3) {return}
+	for want, i in ([]string{"k1", "k2", "k3"}) {testing.expect_value(t, config.plugin_catalog.keys[i], want)}
+	mixed, mixed_ok := parse_toml("[plugin.catalog]\nkeys = ['k1', 2]\n", a)
+	if !testing.expect(t, mixed_ok) {return}
+	_, refused := validate_document(mixed, "/Users/alice", a)
+	testing.expect_value(t, refused.kind, Admission_Kind.Toml_Syntax)
 }

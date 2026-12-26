@@ -26,10 +26,24 @@ Copy_Source :: struct {
 	host:       ^Copy_Host, // lifetime: the local of workflow_copy_run, outlives publish
 }
 
+// All of text to one standard stream, or false.
 @(private = "file")
-copy_say :: proc(message: string) {
-	_ = pdfcli.write_all(.Err, message)
-	_ = pdfcli.write_all(.Err, "\n")
+copy_write :: proc(host: Copy_Host, stream: pdfcli.Stream, text: string) -> bool {
+	if host.say != nil {return host.say(host.data, stream, text)}
+	return pdfcli.write_all(stream, text)
+}
+
+@(private = "file")
+copy_say :: proc(host: Copy_Host, message: string) {
+	_ = copy_write(host, .Err, message)
+	_ = copy_write(host, .Err, "\n")
+}
+
+@(private = "file")
+copy_catalog_failure :: proc(host: Copy_Host, err: catalog.Error) -> int {
+	buf: [128]u8
+	_ = copy_write(host, .Err, catalog_error_line(buf[:], err))
+	return catalog_exit_status(err)
 }
 
 @(private = "file")
@@ -102,6 +116,8 @@ Copy_Host :: struct {
 	close:   proc(data: rawptr, owner: ^catalog.Owner) -> catalog.Close_State,
 	release: proc(fd: i32, data: rawptr) -> bool,
 	observe: proc(data: rawptr, point: publisher.Point) -> bool,
+	// Every byte the command prints goes here.
+	say:     proc(data: rawptr, stream: pdfcli.Stream, text: string) -> bool,
 }
 
 // What one copy has acquired. copy_release is its only release, on every path.
@@ -155,46 +171,46 @@ copy_release :: proc(held: ^Copy_Held, host: Copy_Host) -> bool {
 // stays and is reported as such, without a retry. Any other result keeps its own
 // diagnosis and gains one for the cleanup.
 @(private = "file")
-copy_finish_report :: proc(report: ^publisher.Report, destination: string, clean: bool) -> int {
-	code := copy_report(report, destination, clean)
+copy_finish_report :: proc(host: Copy_Host, report: ^publisher.Report, destination: string, clean: bool) -> int {
+	code := copy_report(host, report, destination, clean)
 	if !clean && report.status != .Published {
-		copy_say("catalog cleanup failed")
+		copy_say(host, "catalog cleanup failed")
 	}
 	return code
 }
 
 @(private = "file")
-copy_report :: proc(report: ^publisher.Report, destination: string, clean: bool) -> int {
+copy_report :: proc(host: Copy_Host, report: ^publisher.Report, destination: string, clean: bool) -> int {
 	switch report.status {
 	case .Published:
 		if !clean {
-			copy_say(fmt.tprintf("published %s but catalog cleanup failed", destination))
+			copy_say(host, fmt.tprintf("published %s but catalog cleanup failed", destination))
 			return 1
 		}
-		if pdfcli.write_all(.Out, destination) && pdfcli.write_all(.Out, "\n") {return 0}
-		copy_say(fmt.tprintf("published %s but reporting failed", destination))
+		if copy_write(host, .Out, destination) && copy_write(host, .Out, "\n") {return 0}
+		copy_say(host, fmt.tprintf("published %s but reporting failed", destination))
 	case .Exists:
-		copy_say("destination already exists; use --overwrite")
+		copy_say(host, "destination already exists; use --overwrite")
 	case .Foreign:
-		copy_say("destination is not an owned workflow bundle")
+		copy_say(host, "destination is not an owned workflow bundle")
 	case .Stale:
-		copy_say("workflow source changed during publication")
+		copy_say(host, "workflow source changed during publication")
 	case .Invalid_Destination:
-		copy_say("invalid destination")
+		copy_say(host, "invalid destination")
 	case .Unsafe_Destination:
-		copy_say("invalid destination: the parent must be an owned mode 0700 directory without links, and every directory above it must belong to you or root and not be writable by others")
+		copy_say(host, "invalid destination: the parent must be an owned mode 0700 directory without links, and every directory above it must belong to you or root and not be writable by others")
 	case .Invalid_Bundle:
-		copy_say("workflow source cannot be exported")
+		copy_say(host, "workflow source cannot be exported")
 	case .Busy:
-		copy_say("destination parent is busy")
+		copy_say(host, "destination parent is busy")
 	case .Failed:
-		copy_say("publication failed and the destination is unchanged")
+		copy_say(host, "publication failed and the destination is unchanged")
 	case .Recovery_Required:
-		copy_say(fmt.tprintf("recovery required: inspect %s", publisher.retained(report)))
+		copy_say(host, fmt.tprintf("recovery required: inspect %s", publisher.retained(report)))
 	case .Committed_Unclean:
-		copy_say(fmt.tprintf("published %s but cleanup is incomplete at %s", destination, publisher.retained(report)))
+		copy_say(host, fmt.tprintf("published %s but cleanup is incomplete at %s", destination, publisher.retained(report)))
 	case .Out_Of_Memory:
-		copy_say("out of memory")
+		copy_say(host, "out of memory")
 	}
 	return 1
 }
@@ -213,42 +229,43 @@ copy_destination :: proc(value: string) -> (string, bool) {
 }
 
 workflow_copy_main :: proc(word: string, args: []string) -> int {
+	// Process wide, so it stays out of workflow_copy_run.
+	fr.native_ignore_sigpipe()
 	return workflow_copy_run(word, args, {})
 }
 
 // One whole command. Everything it acquires is released before it reports.
 @(private)
 workflow_copy_run :: proc(word: string, args: []string, host: Copy_Host) -> int {
-	fr.native_ignore_sigpipe()
 	scratch: [512]u8
 	parsed, message := workflow_copy_parse(args, scratch[:])
 	if message != "" {
-		copy_say(message)
+		copy_say(host, message)
 		return 2
 	}
 	name := parsed.name
 	if name == "" || name == "." || name == ".." || strings.index_byte(name, '/') >= 0 {
-		copy_say("invalid workflow name")
+		copy_say(host, "invalid workflow name")
 		return 1
 	}
 	source := name
 	if parsed.has_source {source = parsed.source}
 	if !catalog.valid_id(source) {
-		copy_say(fmt.tprintf("unknown workflow '%s'", source))
+		copy_say(host, fmt.tprintf("unknown workflow '%s'", source))
 		return 1
 	}
 	verb := wc.Verb.Checkout
 	if word == "create" {verb = .Create}
 	result_id := wc.output_id(verb, source, name)
 	if result_id != source && !catalog.valid_id(result_id) {
-		copy_say("invalid workflow name")
+		copy_say(host, "invalid workflow name")
 		return 1
 	}
 	requested := name
 	if parsed.has_destination {requested = parsed.destination}
 	destination, resolved := copy_destination(requested)
 	if !resolved || requested == "" || !wc.valid_destination(destination) {
-		copy_say("invalid destination")
+		copy_say(host, "invalid destination")
 		return 1
 	}
 	bound := false
@@ -261,10 +278,10 @@ workflow_copy_run :: proc(word: string, args: []string, host: Copy_Host) -> int 
 	}
 	switch wc.admit_scope(parsed.scope, bound) {
 	case .Unsupported_User:
-		copy_say("unsupported scope 'user': the catalog has no durable user visibility")
+		copy_say(host, "unsupported scope 'user': the catalog has no durable user visibility")
 		return 1
 	case .Unbound_Project:
-		copy_say("scope 'project' requires a catalog project binding")
+		copy_say(host, "scope 'project' requires a catalog project binding")
 		return 1
 	case .Ok:
 	}
@@ -273,8 +290,8 @@ workflow_copy_run :: proc(word: string, args: []string, host: Copy_Host) -> int 
 	held: Copy_Held
 	outcome := copy_publish(&held, &host, source, result_id, destination, parsed.overwrite)
 	clean := copy_release(&held, host)
-	if outcome.attempted {return copy_finish_report(&outcome.report, destination, clean)}
-	if !clean {copy_say("catalog cleanup failed")}
+	if outcome.attempted {return copy_finish_report(host, &outcome.report, destination, clean)}
+	if !clean {copy_say(host, "catalog cleanup failed")}
 	return outcome.code
 }
 
@@ -297,14 +314,14 @@ copy_publish :: proc(held: ^Copy_Held, host: ^Copy_Host, source, result_id, dest
 		held.root, valid_root = catalog_read_root()
 	}
 	if !valid_root {
-		copy_say("catalog configuration is unavailable")
+		copy_say(host^, "catalog configuration is unavailable")
 		return
 	}
 	held.root_open = true
 	open_err: catalog.Error
 	held.owner, open_err = catalog.open(held.root, .Existing, context.allocator)
 	if open_err != .None {
-		out.code = catalog_exit(open_err)
+		out.code = copy_catalog_failure(host^, open_err)
 		return
 	}
 	held.owner_open = true
@@ -312,17 +329,17 @@ copy_publish :: proc(held: ^Copy_Held, host: ^Copy_Host, source, result_id, dest
 	read_err: catalog.Error
 	held.detail, read_err = catalog.detail_inputs(&held.owner, caller, source, {}, true, {}, context.allocator)
 	if read_err == .Missing {
-		copy_say(fmt.tprintf("unknown workflow '%s'", source))
+		copy_say(host^, fmt.tprintf("unknown workflow '%s'", source))
 		return
 	}
 	if read_err != .None {
-		out.code = catalog_exit(read_err)
+		out.code = copy_catalog_failure(host^, read_err)
 		return
 	}
 	held.detail_open = true
 	detail := &held.detail
 	if detail.kind == .Delete || string(detail.id[:detail.id_len]) != source || detail.authority == ([16]u8{}) || detail.sequence <= 0 || detail.commit <= 0 {
-		copy_say("catalog evidence does not match the source")
+		copy_say(host^, "catalog evidence does not match the source")
 		return
 	}
 	// The selection fences this head while the writer lock is held.
@@ -330,29 +347,29 @@ copy_publish :: proc(held: ^Copy_Held, host: ^Copy_Host, source, result_id, dest
 	select_err: catalog.Error
 	held.selection, select_err = catalog.select_plan(&held.owner, caller, key, detail.revision, detail.instance, context.allocator)
 	if select_err != .None {
-		out.code = catalog_exit(select_err)
+		out.code = copy_catalog_failure(host^, select_err)
 		return
 	}
 	held.selected = true
 
 	bytes, identity := wc.render(detail.bytes, source, result_id, context.allocator)
 	if identity == .Legacy {
-		copy_say("unsupported legacy workflowId definition")
+		copy_say(host^, "unsupported legacy workflowId definition")
 		return
 	}
 	if identity != .None {
-		copy_say("workflow definition identity cannot be proven")
+		copy_say(host^, "workflow definition identity cannot be proven")
 		return
 	}
 	defer delete(bytes)
 	if !wc.rename_is_confined(detail.bytes, bytes, source, result_id) {
-		copy_say("workflow definition identity cannot be proven")
+		copy_say(host^, "workflow definition identity cannot be proven")
 		return
 	}
 	if result_id != source {
 		plan, _, compile_err := catalog.compile_candidate(result_id, bytes, ph.definition_caps(), context.allocator)
 		if compile_err != .None {
-			copy_say("renamed definition is not admissible")
+			copy_say(host^, "renamed definition is not admissible")
 			return
 		}
 		fp.release(&plan)

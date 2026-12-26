@@ -160,8 +160,15 @@ admission_text :: proc(path: string, e: ct.Admission_Error) -> string {
 config_show :: proc(c: Config_Command, loc: ct.Location, a: ct.Admission) -> Config_Outcome {
 	if a.state == .Invalid {return {err = admission_text(loc.path, a.error), code = 1}}
 	if c.effective {
-		if c.alternate_output {return {out = line(ct.effective_json(a.config, true, context.allocator))}}
-		return {out = line(ct.effective_toml(a.config, context.allocator))}
+		text: string
+		complete: bool
+		if c.alternate_output {
+			text, complete = ct.effective_json(a.config, true, context.allocator)
+		} else {
+			text, complete = ct.effective_toml(a.config, context.allocator)
+		}
+		if !complete {return out_of_memory(false)}
+		return {out = line(text)}
 	}
 	if a.state == .Absent_Defaults {
 		if c.alternate_output {
@@ -169,7 +176,11 @@ config_show :: proc(c: Config_Command, loc: ct.Location, a: ct.Admission) -> Con
 		}
 		return {out = line("# ", loc.path, " does not exist; using defaults")}
 	}
-	if c.alternate_output {return {out = line(ct.render_json(a.root, true, context.allocator))}}
+	if c.alternate_output {
+		text, complete := ct.render_json(a.root, true, context.allocator)
+		if !complete {return out_of_memory(false)}
+		return {out = line(text)}
+	}
 	return {out = a.text}
 }
 
@@ -193,7 +204,10 @@ config_validate :: proc(c: Config_Command, loc: ct.Location, a: ct.Admission) ->
 
 @(private = "file")
 config_init :: proc(c: Config_Command, loc: ct.Location, home: string) -> Config_Outcome {
-	e := ct.write_config_atomic(loc, ct.default_template(home, context.allocator), c.force, context.allocator)
+	// An incomplete template reaches no directory.
+	template, complete := ct.default_template(home, context.allocator)
+	if !complete {return out_of_memory(false)}
+	e := ct.write_config_atomic(loc, template, c.force, context.allocator)
 	if e == .None {
 		if c.alternate_output {
 			return {out = line(json_object({{"initialized", jb(true)}, {"path", js(loc.path)}, {"source", js(ct.source_name(loc.source))}, {"forced", jb(c.force)}}))}
@@ -212,7 +226,9 @@ config_set :: proc(c: Config_Command, loc: ct.Location, home: string) -> Config_
 	r := ct.set_config_key(loc, home, c.key, c.value, context.allocator)
 	if r.status == .Updated {
 		if c.alternate_output {
-			return {out = line(json_object({{"updated", jb(true)}, {"key", js(c.key)}, {"path", js(loc.path)}, {"effective", ct.effective_json(r.config, false, context.allocator)}}))}
+			effective, complete := ct.effective_json(r.config, false, context.allocator)
+			if !complete {return out_of_memory(true)}
+			return {out = line(json_object({{"updated", jb(true)}, {"key", js(c.key)}, {"path", js(loc.path)}, {"effective", effective}}))}
 		}
 		return {out = line("updated ", c.key, " in ", loc.path)}
 	}
@@ -224,16 +240,38 @@ config_set :: proc(c: Config_Command, loc: ct.Location, home: string) -> Config_
 	return {err = line(r.message), code = code}
 }
 
+// Static text: it is used when nothing more can be allocated. maybe_written says
+// that the file may already have been replaced.
+@(private = "file")
+out_of_memory :: proc(maybe_written: bool) -> Config_Outcome {
+	if maybe_written {
+		return {err = "noko: error: out of memory; check the file with `noko config validate`\n", code = 1}
+	}
+	return {err = "noko: error: out of memory\n", code = 1}
+}
+
 // Run a parsed command against explicit environment values. Empty means unset.
-// The outcome strings live in allocator.
+// The outcome strings live in allocator. A refused allocation anywhere in the
+// command gives no reply text at all, only the failure.
 config_file_execute :: proc(c: Config_Command, xdg, home: string, allocator: mem.Allocator) -> Config_Outcome {
+	latch := ct.Alloc_Latch{backing = allocator}
+	outcome := config_file_run(c, xdg, home, ct.latch_allocator(&latch))
+	if latch.failed {return out_of_memory(c.sub == .Init || c.sub == .Set)}
+	return outcome
+}
+
+// Nothing that keeps allocator, such as a parsed table, outlives this call.
+@(private = "file")
+config_file_run :: proc(c: Config_Command, xdg, home: string, allocator: mem.Allocator) -> Config_Outcome {
 	context.allocator = allocator
 	if !utf8.valid_string(xdg) {return config_usage(ct.locate_message(.Invalid_Xdg_Config_Home))}
 	if !utf8.valid_string(home) {return config_usage(ct.locate_message(.Missing_Or_Invalid_Home))}
 	loc, le := ct.resolve_config_path(xdg, home, allocator)
+	if le == .Out_Of_Memory {return out_of_memory(false)}
 	if le != .None {return config_usage(ct.locate_message(le))}
 	if c.sub == .Path {
-		exists := ct.path_exists(loc.path, allocator)
+		exists, asked := ct.path_exists(loc.path, allocator)
+		if !asked {return out_of_memory(false)}
 		if c.alternate_output {
 			return {out = line(json_object({{"path", js(loc.path)}, {"source", js(ct.source_name(loc.source))}, {"exists", jb(exists)}}))}
 		}

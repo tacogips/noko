@@ -2,7 +2,6 @@
 #+build darwin
 package main
 
-import "base:runtime"
 import "core:c"
 import "core:fmt"
 import "core:mem"
@@ -14,6 +13,7 @@ import "core:testing"
 import "core:time"
 import catalog "../../catalog"
 import publisher "../../workflowcopy/local"
+import pdfcli "../../pdfcli"
 import workflowcli "../../workflowcli"
 
 @(private = "file")
@@ -831,27 +831,33 @@ unsafe_import_paths_write_nothing :: proc(t: ^testing.T, directory: string) {
 		// The last two sites are the joins made outside the two helpers.
 		for layout in 0 ..< 2 {
 			if (site == "prepare_sources" && layout != 0) || (site == "prepare_case" && layout != 1) {continue}
-			refused := 0
-			for ordinal in 0 ..< 64 {
-				fail := Array_Fail{backing = a, procedure = site, refuse = ordinal}
-				allocator := mem.Allocator{procedure = array_fail_proc, data = &fail}
-				log := Setup_Log{inside = directory}
-				ok: bool
-				if layout == 0 {
-					_, ok = prepare_sources(directory, allocator, logging_disk(&log))
-				} else {
-					_, ok = prepare_case(directory, "one", allocator, logging_disk(&log))
-				}
-				if fail.seen <= ordinal {
-					testing.expectf(t, ok && log.writes == (7 if layout == 0 else 3) && log.escaped == 0, "%s: %d writes, %d outside", site, log.writes, log.escaped)
-					break
-				}
-				refused += 1
-				if !testing.expectf(t, !ok && log.writes == 0, "%s %d: %d writes", site, ordinal, log.writes) {break}
-			}
-			testing.expectf(t, refused > 0, "%s: nothing was refused", site)
+			testing.expectf(t, !sweep_passed(sweep_import(a, directory, site, layout, 1)), "%s %d: a sweep without a clean run passed", site, layout)
+			swept := sweep_import(a, directory, site, layout, 64)
+			testing.expectf(t, sweep_passed(swept), "%s %d: %v", site, layout, swept)
 		}
 	}
+}
+
+@(private = "file")
+sweep_import :: proc(a: mem.Allocator, directory, site: string, layout, budget: int) -> (out: Sweep) {
+	for ordinal in 0 ..< budget {
+		fail := Array_Fail{backing = a, procedure = site, refuse = ordinal}
+		allocator := mem.Allocator{procedure = array_fail_proc, data = &fail}
+		log := Setup_Log{inside = directory}
+		ok: bool
+		if layout == 0 {
+			_, ok = prepare_sources(directory, allocator, logging_disk(&log))
+		} else {
+			_, ok = prepare_case(directory, "one", allocator, logging_disk(&log))
+		}
+		if fail.seen <= ordinal {
+			out.cleared = ok && log.writes == (7 if layout == 0 else 3) && log.escaped == 0
+			return
+		}
+		out.refused += 1
+		if ok || log.writes != 0 {out.broken = true}
+	}
+	return
 }
 
 // Runs one import against its own empty catalog. A refusal returns nothing to
@@ -921,27 +927,28 @@ refused_imports_change_nothing :: proc(t: ^testing.T, directory: string) {
 @(private = "file")
 Copy_Step :: enum u8 {Finish, Close, Release_Store, Release_Config}
 
-// One command run inside a captured child. The child holds its own copy, so the
-// counters are judged there.
+// One command run in this process. Everything it prints goes to the two builders
+// of the run, so no descriptor is redirected and nothing is forked.
 @(private = "file")
 Copy_Run :: struct {
 	root:          Import_Root,
-	args:          []string, // lifetime: the arena of the test, copied by the fork
+	args:          []string, // lifetime: the storage of the test, outlives the command
 	failing:       bit_set[Copy_Step], // releases that report an error after releasing
-	retain:        bool, // the owner close answers Retained and closes nothing
+	retain:        bool, // the owner close is asked to answer Retained
+	refuse_root:   bool, // the folders cannot be acquired
 	unclean:       bool, // the publisher refuses at its Committed point
 	expected:      []Copy_Step,
-	// Written in the child.
+	// Written by the command.
 	verified:      catalog.Verified_Root,
+	kept:          catalog.Owner, // the retained owner, moved out of the command
+	transferred:   bool, // kept and verified are the fixture's to release
 	steps:         [8]Copy_Step,
 	count:         int,
 	hits:          bit_set[Copy_Step],
 	consumed:      bool,
+	out, err:      strings.Builder,
+	truncated:     bool,
 }
-
-// The child exits with this when a counter is wrong or the harness failed.
-@(private = "file")
-HARNESS_FAILED :: 3
 
 @(private = "file")
 copy_step :: proc(run: ^Copy_Run, step: Copy_Step) {
@@ -955,6 +962,7 @@ copy_host :: proc(run: ^Copy_Run) -> Copy_Host {
 		data = run,
 		root = proc(data: rawptr) -> (catalog.Verified_Root, bool) {
 			run := (^Copy_Run)(data)
+			if run.refuse_root {return {}, false}
 			verified, ok := verified_import_root(run.root)
 			run.verified = verified
 			return verified, ok
@@ -966,7 +974,14 @@ copy_host :: proc(run: ^Copy_Run) -> Copy_Host {
 		close = proc(data: rawptr, owner: ^catalog.Owner) -> catalog.Close_State {
 			run := (^Copy_Run)(data)
 			copy_step(run, .Close)
-			if run.retain {return .Retained}
+			if run.retain && owner.db != nil {
+				// The owner lives in the frame of the command: move it here, so
+				// that it can be fenced against and released afterwards.
+				run.kept = owner^
+				owner^ = {writer_fd = -1, candidate_fd = -1}
+				run.transferred = true
+				return .Retained
+			}
 			state, _ := catalog.close_checked(owner)
 			run.consumed = owner.db == nil
 			return state
@@ -983,6 +998,13 @@ copy_host :: proc(run: ^Copy_Run) -> Copy_Host {
 		observe = proc(data: rawptr, point: publisher.Point) -> bool {
 			return !((^Copy_Run)(data).unclean && point == .Committed)
 		},
+		say = proc(data: rawptr, stream: pdfcli.Stream, text: string) -> bool {
+			run := (^Copy_Run)(data)
+			target := &run.out if stream == .Out else &run.err
+			whole := strings.write_string(target, text) == len(text)
+			run.truncated ||= !whole
+			return whole
+		},
 	}
 }
 
@@ -998,6 +1020,8 @@ copy_counters_hold :: proc(run: ^Copy_Run) -> bool {
 		for step in run.expected {closes |= step == .Close}
 		return !closes || run.consumed
 	}
+	// Without a transfer the saved numbers name nothing that may be touched.
+	if !run.transferred {return false}
 	// The retained owner still fences its catalog and both folders are open.
 	st: posix.stat_t
 	if posix.fstat(posix.FD(run.verified.store_fd), &st) != .OK || posix.fstat(posix.FD(run.verified.config_fd), &st) != .OK {
@@ -1005,17 +1029,182 @@ copy_counters_hold :: proc(run: ^Copy_Run) -> bool {
 	}
 	second, ok := verified_import_root(run.root)
 	if !ok {return false}
-	_, err := catalog.open(second, .Existing, context.allocator)
-	return err == .Busy || err == .In_Use
+	probe, err := catalog.open(second, .Existing, context.allocator)
+	if err != .None {
+		// A failed open takes nothing over.
+		catalog_close_root(second)
+		return err == .Busy || err == .In_Use
+	}
+	// The fence did not hold. The owner goes first, and a retained one keeps
+	// its folders until the process ends.
+	state, _ := catalog.close_checked(&probe)
+	if state != .Retained {catalog_close_root(second)}
+	return false
+}
+
+// How the fixture releases what a run transferred to it.
+@(private = "file")
+Transfer_Host :: struct {
+	data:    rawptr, // lifetime: owned by the caller of release_transferred
+	close:   proc(data: rawptr, owner: ^catalog.Owner) -> catalog.Close_State,
+	release: proc(fd: i32, data: rawptr) -> bool,
 }
 
 @(private = "file")
-copy_child :: proc(data: rawptr) {
-	context = runtime.default_context()
-	run := (^Copy_Run)(data)
-	code := workflow_copy_run("checkout", run.args, copy_host(run))
-	if !copy_counters_hold(run) {posix._exit(HARNESS_FAILED)}
-	posix._exit(c.int(code))
+REAL_TRANSFER :: Transfer_Host {
+	close = proc(data: rawptr, owner: ^catalog.Owner) -> catalog.Close_State {
+		state, _ := catalog.close_checked(owner)
+		return state
+	},
+	release = catalog_release_folder,
+}
+
+// The transferred owner, then each distinct folder once. A retained owner keeps
+// everything. Any other close consumes it, so both folders are attempted and
+// nothing is retried. True only when every release succeeded.
+@(private = "file")
+release_transferred :: proc(run: ^Copy_Run, host: Transfer_Host) -> bool {
+	if !run.transferred {return false}
+	state := host.close(host.data, &run.kept)
+	if state == .Retained {return false}
+	folders := run.verified
+	run.transferred = false
+	run.verified = {store_fd = -1, config_fd = -1}
+	released := catalog_close_root_with(folders, host.release, host.data)
+	return state == .Closed && released
+}
+
+// The catalog opens and closes again, releasing owner before folders.
+@(private = "file")
+reopens_cleanly :: proc(root: Import_Root) -> bool {
+	again, ok := verified_import_root(root)
+	if !ok {return false}
+	owner, err := catalog.open(again, .Existing, context.allocator)
+	if err != .None {
+		catalog_close_root(again)
+		return false
+	}
+	state, _ := catalog.close_checked(&owner)
+	if state == .Retained {return false}
+	folders := catalog_close_root_checked(again)
+	return state == .Closed && folders
+}
+
+// Answers for the owner close and the folder releases and touches neither, so
+// its handles can be made up.
+@(private = "file")
+Cleanup_Record :: struct {
+	state:         catalog.Close_State,
+	fail_first:    bool,
+	closes, count: int,
+	folders:       [4]i32,
+}
+
+@(private = "file")
+recorded_transfer :: proc(record: ^Cleanup_Record) -> Transfer_Host {
+	return {
+		data = record,
+		close = proc(data: rawptr, owner: ^catalog.Owner) -> catalog.Close_State {
+			record := (^Cleanup_Record)(data)
+			record.closes += 1
+			return record.state
+		},
+		release = proc(fd: i32, data: rawptr) -> bool {
+			record := (^Cleanup_Record)(data)
+			if record.count < len(record.folders) {record.folders[record.count] = fd}
+			record.count += 1
+			return !(record.fail_first && record.count == 1)
+		},
+	}
+}
+
+// The command with its output kept in the run.
+@(private = "file")
+run_copy_command :: proc(t: ^testing.T, run: ^Copy_Run, a: mem.Allocator) -> (code: int, ran: bool) {
+	out_builder, out_built := strings.builder_make_len_cap(0, 4096, a)
+	err_builder, err_built := strings.builder_make_len_cap(0, 4096, a)
+	if !testing.expect(t, out_built == nil && err_built == nil) {return}
+	run.out, run.err = out_builder, err_builder
+	previous := context.allocator
+	context.allocator = a
+	code = workflow_copy_run("checkout", run.args, copy_host(run))
+	context.allocator = previous
+	return code, true
+}
+
+// A retention that was asked for but never happened releases nothing here.
+@(private = "file")
+missing_transfer_releases_nothing :: proc(t: ^testing.T, root, unopened: Import_Root, destination: string, a: mem.Allocator) {
+	storage := [3]string{"demo", "--destination", destination}
+	Case :: struct {
+		refuse_root: bool,
+		root:        Import_Root,
+		expected:    []Copy_Step,
+	}
+	for c, index in ([]Case{
+		{true, root, {}},
+		{false, unopened, {.Release_Store, .Release_Config}},
+		// A wrong step sequence changes the verdict, not the cleanup decision.
+		{false, unopened, {.Finish}},
+	}) {
+		run := Copy_Run{root = c.root, args = storage[:], retain = true, refuse_root = c.refuse_root, expected = c.expected}
+		code, ran := run_copy_command(t, &run, a)
+		if !ran {return}
+		testing.expectf(t, code != 0, "case %d: exit %d", index, code)
+		testing.expectf(t, !run.transferred && !copy_counters_hold(&run), "case %d: a transfer was assumed", index)
+		record := Cleanup_Record{state = .Closed}
+		testing.expectf(t, !release_transferred(&run, recorded_transfer(&record)), "case %d: verdict", index)
+		testing.expectf(t, record.closes == 0 && record.count == 0, "case %d: %d closes, %d releases", index, record.closes, record.count)
+		// The command released each folder it acquired exactly once.
+		testing.expectf(t, run.count == (0 if c.refuse_root else 2), "case %d: %d command releases", index, run.count)
+		if !c.refuse_root {
+			testing.expectf(t, run.steps[0] == .Release_Store && run.steps[1] == .Release_Config, "case %d: order", index)
+		}
+	}
+}
+
+@(private = "file")
+transferred_owner_is_released_once :: proc(t: ^testing.T) {
+	STORE, CONFIG :: 101, 102
+	Case :: struct {
+		state:       catalog.Close_State,
+		fail_first:  bool,
+		same_folder: bool,
+		clean:       bool,
+		releases:    int,
+	}
+	for c, index in ([]Case{
+		{.Closed, false, false, true, 2},
+		{.Cleanup_Failed, false, false, false, 2},
+		{.Closed, true, false, false, 2},
+		{.Closed, false, true, true, 1},
+	}) {
+		config := i32(STORE if c.same_folder else CONFIG)
+		run := Copy_Run{transferred = true, verified = {store_fd = STORE, config_fd = config}}
+		record := Cleanup_Record{state = .Retained, fail_first = c.fail_first}
+		host := recorded_transfer(&record)
+		testing.expectf(t, !release_transferred(&run, host) && run.transferred, "case %d: retained", index)
+		testing.expectf(t, record.closes == 1 && record.count == 0, "case %d: %d folders released while retained", index, record.count)
+
+		record.state = c.state
+		testing.expectf(t, release_transferred(&run, host) == c.clean, "case %d: verdict", index)
+		testing.expectf(t, record.closes == 2 && record.count == c.releases, "case %d: %d closes, %d releases", index, record.closes, record.count)
+		testing.expectf(t, record.folders[0] == STORE && (c.releases == 1 || record.folders[1] == CONFIG), "case %d: order", index)
+
+		testing.expectf(t, !release_transferred(&run, host) && !run.transferred, "case %d: repeated", index)
+		testing.expectf(t, record.closes == 2 && record.count == c.releases, "case %d: released again", index)
+	}
+}
+
+// The parts in one string of exactly their length. A refused or cut short join
+// gives nothing, so it can never match an empty output by accident.
+@(private = "file")
+exact_join :: proc(parts: []string, a: mem.Allocator) -> (string, bool) {
+	total := 0
+	for part in parts {total += len(part)}
+	out, err := strings.concatenate(parts, a)
+	if err != nil || len(out) != total || total == 0 {return "", false}
+	return out, true
 }
 
 // The stage name prefix of the publisher for leaf: FNV-1a of the name.
@@ -1042,13 +1231,9 @@ workflow_copy_cleanup_failures_are_diagnosed_once :: proc(t: ^testing.T) {
 	if !testing.expect(t, prepared_empty) {return}
 	source, source_ok := child_of(home, "demo.json", a)
 	parent, parent_ok := child_of(home, "out", a)
-	out_path, out_ok := child_of(home, "stdout", a)
-	err_path, err_ok := child_of(home, "stderr", a)
-	if !testing.expect(t, source_ok && parent_ok && out_ok && err_ok) {return}
+	if !testing.expect(t, source_ok && parent_ok) {return}
 	parent_c, parent_copied := c_of(parent, a)
-	out_c, out_copied := c_of(out_path, a)
-	err_c, err_copied := c_of(err_path, a)
-	if !testing.expect(t, parent_copied && out_copied && err_copied) {return}
+	if !testing.expect(t, parent_copied) {return}
 	if !testing.expect(t, setup_write({}, source, IMPORT_SOURCE) && setup_mkdir({}, parent_c)) {return}
 
 	catalog_root := Import_Root{config = layout.config, store = layout.store}
@@ -1089,41 +1274,57 @@ workflow_copy_cleanup_failures_are_diagnosed_once :: proc(t: ^testing.T) {
 		if !testing.expect(t, joined) {return}
 		stale := ""
 		if row.remnant {
-			stale, joined = child_of(parent, stale_stage(row.leaf), a)
+			name := stale_stage(row.leaf)
+			// ".noko-copy-", sixteen hex digits and "-stale".
+			if !testing.expect_value(t, len(name), 33) {return}
+			stale, joined = child_of(parent, name, a)
 			if !testing.expect(t, joined) {return}
 			stale_c, copied := c_of(stale, a)
 			if !testing.expect(t, copied && setup_mkdir({}, stale_c)) {return}
 		}
-		args := make([dynamic]string, a)
-		append(&args, "demo", "--destination", destination)
-		if row.source != "" {append(&args, "--source", row.source)}
+		storage := [5]string{"demo", "--destination", destination, "--source", row.source}
+		args := storage[:5 if row.source != "" else 3]
+		for arg in args {
+			if !testing.expectf(t, arg != "", "row %d: an argument is missing", index) {return}
+		}
 		run := Copy_Run {
 			root = {config = empty.config, store = empty.store} if row.empty else catalog_root,
-			args = args[:],
+			args = args,
 			failing = row.failing,
 			retain = row.retain,
 			unclean = row.unclean,
 			expected = row.expected,
 		}
-		status, ended := captured_child({}, out_c, err_c, copy_child, &run)
-		if !testing.expectf(t, ended && posix.WIFEXITED(status), "row %d did not exit", index) {return}
-		code := int(posix.WEXITSTATUS(status))
-		if !testing.expectf(t, code != HARNESS_FAILED, "row %d: releases", index) {continue}
+		code, ran := run_copy_command(t, &run, a)
+		if !ran {return}
+		held_up := copy_counters_hold(&run)
+		// Every actual transfer is released, whatever else went wrong.
+		if run.transferred {
+			clean := release_transferred(&run, REAL_TRANSFER)
+			testing.expectf(t, clean && reopens_cleanly(run.root), "row %d: the retained owner was not released", index)
+		}
+		testing.expectf(t, held_up, "row %d: releases", index)
+		testing.expectf(t, !run.truncated, "row %d: output was cut short", index)
 		testing.expectf(t, code == row.code if row.code >= 0 else code != 0 && code < 125, "row %d: exit %d", index, code)
-		printed, out_error := os.read_entire_file(out_path, a)
-		said, err_error := os.read_entire_file(err_path, a)
-		if !testing.expect(t, out_error == nil && err_error == nil) {return}
-		line := strings.concatenate({destination, "\n"}, a)
-		testing.expectf(t, string(printed) == (line if row.printed else ""), "row %d: stdout %q", index, string(printed))
+		printed, said := strings.to_string(run.out), strings.to_string(run.err)
+		line, line_ok := exact_join({destination, "\n"}, a)
+		if !testing.expect(t, line_ok) {return}
+		testing.expectf(t, printed == (line if row.printed else ""), "row %d: stdout %q", index, printed)
 		if row.remnant {
-			want := fmt.tprintf("recovery required: inspect %s\n%s", stale, CLEANUP)
-			testing.expectf(t, string(said) == want, "row %d: stderr %q", index, string(said))
+			want, want_ok := exact_join({"recovery required: inspect ", stale, "\n", CLEANUP}, a)
+			testing.expectf(t, want_ok && said == want, "row %d: stderr %q", index, said)
 		} else if row.unclean {
-			prefix := fmt.tprintf("published %s but cleanup is incomplete at %s/.noko-copy-", destination, parent)
-			testing.expectf(t, strings.has_prefix(string(said), prefix) && strings.has_suffix(string(said), "\n" + CLEANUP), "row %d: stderr %q", index, string(said))
-		} else if !row.empty {
-			want, _ := strings.replace_all(row.diagnostic, "{}", destination, a)
-			testing.expectf(t, string(said) == want, "row %d: stderr %q", index, string(said))
+			prefix, prefix_ok := exact_join({"published ", destination, " but cleanup is incomplete at ", parent, "/.noko-copy-"}, a)
+			testing.expectf(t, prefix_ok && strings.has_prefix(said, prefix) && strings.has_suffix(said, "\n" + CLEANUP), "row %d: stderr %q", index, said)
+		} else if row.empty {
+			testing.expectf(t, strings.has_suffix(said, "\n") && len(said) > 1, "row %d: stderr %q", index, said)
+		} else if row.diagnostic == "" {
+			testing.expectf(t, said == "", "row %d: stderr %q", index, said)
+		} else {
+			at := strings.index(row.diagnostic, "{}")
+			want, want_ok := row.diagnostic, true
+			if at >= 0 {want, want_ok = exact_join({row.diagnostic[:at], destination, row.diagnostic[at + 2:]}, a)}
+			testing.expectf(t, want_ok && said == want, "row %d: stderr %q", index, said)
 		}
 		// Committed bytes stay, whatever cleanup reported.
 		if row.printed || row.diagnostic == PUBLISHED_UNCLEAN || row.unclean {
@@ -1133,6 +1334,11 @@ workflow_copy_cleanup_failures_are_diagnosed_once :: proc(t: ^testing.T) {
 			testing.expectf(t, read_error == nil && string(held) == IMPORT_SOURCE, "row %d: bundle", index)
 		}
 	}
+
+	refused_destination, refused_joined := child_of(parent, "refused", a)
+	if !testing.expect(t, refused_joined) {return}
+	missing_transfer_releases_nothing(t, catalog_root, {config = empty.config, store = empty.store}, refused_destination, a)
+	transferred_owner_is_released_once(t)
 }
 
 // Releases for real. The call numbered close_at, or every stream release when
@@ -1177,33 +1383,57 @@ unsafe_walk_paths_write_nothing :: proc(t: ^testing.T, tmp, inside: string) {
 	defer virtual.arena_destroy(&arena)
 	a := virtual.arena_allocator(&arena)
 
-	setup :: proc(tmp: string, a: mem.Allocator, log: ^Setup_Log) -> bool {
-		home := private_fixture_dir(tmp, "noko-walk.XXXXXX", a, logging_disk(log)) or_return
-		_ = prepare_walk(home, a, logging_disk(log)) or_return
-		return true
-	}
 	for site in ([]string{"child_of", "c_of", "private_fixture_dir"}) {
-		refused := 0
-		for ordinal in 0 ..< 64 {
-			fail := Array_Fail{backing = a, procedure = site, refuse = ordinal}
-			log := Setup_Log{inside = inside}
-			ok := setup(tmp, {procedure = array_fail_proc, data = &fail}, &log)
-			if fail.seen <= ordinal {
-				testing.expectf(t, ok && log.temporaries == 1 && log.writes == 3 && log.escaped == 0, "%s: %d writes, %d outside", site, log.writes, log.escaped)
-				break
-			}
-			refused += 1
-			if !testing.expectf(t, !ok && log.writes == 0 && log.escaped == 0, "%s %d: %d writes", site, ordinal, log.writes) {break}
-			// The template is refused before any directory is made.
-			if site == "private_fixture_dir" {testing.expect_value(t, log.temporaries, 0)}
-		}
-		testing.expectf(t, refused > 0, "%s: nothing was refused", site)
+		// One ordinal is not enough to see a clean run, so it must not pass.
+		testing.expectf(t, !sweep_passed(sweep_walk(a, tmp, inside, site, 1)), "%s: a sweep without a clean run passed", site)
+		swept := sweep_walk(a, tmp, inside, site, 64)
+		testing.expectf(t, sweep_passed(swept), "%s: %v", site, swept)
 	}
 	for step in 1 ..= 4 {
 		log := Setup_Log{inside = inside, fail = step}
-		testing.expectf(t, !setup(tmp, a, &log), "step %d was accepted", step)
+		testing.expectf(t, !setup_walk(tmp, a, &log), "step %d was accepted", step)
 		testing.expect_value(t, log.temporaries + log.writes, step)
 	}
+}
+
+@(private = "file")
+setup_walk :: proc(tmp: string, a: mem.Allocator, log: ^Setup_Log) -> bool {
+	home := private_fixture_dir(tmp, "noko-walk.XXXXXX", a, logging_disk(log)) or_return
+	_ = prepare_walk(home, a, logging_disk(log)) or_return
+	return true
+}
+
+// A sweep refuses one allocation of a site after another until a run meets none.
+@(private = "file")
+Sweep :: struct {
+	refused: int,
+	cleared: bool, // a run with nothing refused wrote exactly what it should
+	broken:  bool, // a refused run wrote, or succeeded
+}
+
+@(private = "file")
+sweep_passed :: proc(s: Sweep) -> bool {
+	return s.refused > 0 && s.cleared && !s.broken
+}
+
+@(private = "file")
+sweep_walk :: proc(a: mem.Allocator, tmp, inside, site: string, budget: int) -> (out: Sweep) {
+	for ordinal in 0 ..< budget {
+		fail := Array_Fail{backing = a, procedure = site, refuse = ordinal}
+		log := Setup_Log{inside = inside}
+		ok := setup_walk(tmp, {procedure = array_fail_proc, data = &fail}, &log)
+		if fail.seen <= ordinal {
+			// One template and three writes, all inside.
+			out.cleared = ok && log.temporaries == 1 && log.writes == 3 && log.escaped == 0
+			return
+		}
+		out.refused += 1
+		// The template is refused before any directory is made.
+		if ok || log.writes != 0 || log.escaped != 0 || (site == "private_fixture_dir" && log.temporaries != 0) {
+			out.broken = true
+		}
+	}
+	return
 }
 
 @(test)
