@@ -1272,6 +1272,35 @@ bound_a_hot_journal_is_never_repaired_by_a_reader :: proc(t: ^testing.T) {
 	testing.expect_value(t, b_replay(sc.root, FEED, "e1").err, Error.None)
 }
 
+// A process lost inside its transaction leaves a journal whose header was never
+// synced. Its first bytes are still zero, so SQLite does not roll it back.
+@(test)
+bound_a_writer_retires_an_unsynced_journal_without_a_change_of_its_own :: proc(t: ^testing.T) {
+	sc := b_scene(t, .Issued)
+	journal := "events.db-journal"
+	unsynced: [512]u8
+	before := b_db(sc.root)
+	testing.expect(t, b_put(sc.root, "", journal, unsynced[:]))
+	testing.expect_value(t, b_replay(sc.root, FEED, "e1").err, Error.Unsafe_Store)
+	testing.expect_value(t, b_reconcile(sc.root, sc.tg, sc.revision, .Retry).err, Error.Unsafe_Store)
+	after_read, still_present := b_read(sc.root, "", journal)
+	testing.expect(t, still_present && after_read == string(unsynced[:]))
+	stranger := sc.tg
+	stranger.token = strings.repeat("f", TOKEN_LEN, context.temp_allocator)
+	testing.expect_value(t, b_deliver(sc.root, stranger, sc.revision).err, Error.Wrong_Token)
+	kept, found := b_read(sc.root, "", journal)
+	testing.expect(t, found && kept == string(unsynced[:]))
+	testing.expect_value(t, b_db(sc.root), before)
+	// The deliver is refused and writes nothing, but it is a locked writer.
+	testing.expect_value(t, b_deliver(sc.root, sc.tg, sc.revision).err, Error.Uncertain)
+	_, left := b_read(sc.root, "", journal)
+	testing.expect(t, !left)
+	testing.expect_value(t, b_db(sc.root), before)
+	granted := b_reconcile(sc.root, sc.tg, sc.revision, .Retry)
+	b_want(t, granted, .None, .Pending)
+	testing.expect_value(t, granted.result_revision, sc.revision + 1)
+}
+
 @(test)
 bound_revision_generation_and_row_limits_refuse_before_wrapping :: proc(t: ^testing.T) {
 	// Issue needs room for three increments.

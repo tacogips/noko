@@ -77,7 +77,7 @@ def pending(asked, ticket=0):
 
 
 def sent(run=1, phase="Sent", ticket=0):
-    return {"phase": phase, "run": big(run), "ticket": big(ticket)}
+    return {"phase": phase, "runId": big(run), "ticket": big(ticket)}
 
 
 def screened(ticket, key):
@@ -86,7 +86,7 @@ def screened(ticket, key):
 
 
 def confirmed(kind="confirm", run=0, ticket=0, live=True):
-    return {"kind": kind, "run": big(run), "ticket": big(ticket), "live": live}
+    return {"kind": kind, "runId": big(run), "ticket": big(ticket), "live": live}
 
 
 def armed(run=1, live=(1, 2), sends=0):
@@ -644,7 +644,7 @@ class Verdict(unittest.TestCase):
                 ("a fraction for the detail", "ask", {"seen": {"stamp": big(1), "detail": 0.5}}),
                 ("true for the key 1", "ask", {"ev": {"kind": "need", "key": True}, "a": {"asked": big(1)}}),
                 ("a fraction", "confirm", {"shown": 0.5}),
-                ("a boolean run", "confirm", {"c": {"run": True}}),
+                ("a boolean run", "confirm", {"c": {"runId": True}}),
                 ("a fraction for a bigint", "confirm", {"shown": {"#bigint": "1.5"}}),
                 ("a number in a bigint", "confirm", {"shown": {"#bigint": 0}}),
                 ("a two-character queue", "second request", {"queue": "ab", "answers": []}),

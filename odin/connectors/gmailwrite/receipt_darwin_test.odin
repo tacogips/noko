@@ -309,7 +309,8 @@ check_refused_forwards :: proc(t: ^testing.T) {
 		scan := Flat_Refusal{backing = context.allocator, size = row.refuse}
 		r: Result
 		{
-			if row.refuse > 0 {context.allocator = {flat_refusal, &scan}}
+			// A context set inside an if block ends with that block.
+			context.allocator = row.refuse > 0 ? mem.Allocator{flat_refusal, &scan} : context.allocator
 			r = project_original(&env, &p, transmute([]u8)body, {kept, &keep})
 		}
 		testing.expectf(t, r.st == row.want, "%s: %v", row.name, r.st)

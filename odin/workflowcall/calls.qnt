@@ -9,7 +9,7 @@
 // up: the owner of the root run lives
 // step: 0 dispatched, 1 creating, 2 child open, 3 closed
 // at: the try the last decision named
-// action: the last decision, 0 none, 1 create, 2 reopen, 3 refuse,
+// decided: the last decision, 0 none, 1 create, 2 reopen, 3 refuse,
 //         4 uncertain
 // child: 0 none, 1 running, 2 succeeded, 3 failed, 4 uncertain
 // effect: the one external effect of the child, 0 none, 1 open, 2 done
@@ -17,7 +17,7 @@
 //          4 ambiguous
 module calls {
   type State = {
-    tries: List[int], up: bool, step: int, at: int, action: int, child: int, effect: int,
+    tries: List[int], up: bool, step: int, at: int, decided: int, child: int, effect: int,
     starts: int, repeatable: bool, stopped: bool, outcome: int, acked: bool
   }
   type Input = { op: str, value: int, repeatable: bool }
@@ -30,7 +30,7 @@ module calls {
   action emit(s: State, i: Input): bool = all { cur' = s, inp' = i }
 
   action init_with(repeatable: bool): bool = all {
-    cur' = { tries: [0, 0, 0, 0], up: true, step: 0, at: 0, action: 0, child: 0, effect: 0,
+    cur' = { tries: [0, 0, 0, 0], up: true, step: 0, at: 0, decided: 0, child: 0, effect: 0,
       starts: 0, repeatable: repeatable, stopped: false, outcome: 0, acked: true },
     inp' = { op: "init", value: 0, repeatable: repeatable }
   }
@@ -45,18 +45,18 @@ module calls {
     val candidates = 0.to(3).filter(i => cur.tries.nth(i) != 3 and cur.tries.nth(i) != 1)
     val first = candidates.fold(4, (a, i) => if (i < a) i else a)
     if (first == 4)
-      emit({ ...cur, action: 3, at: 0, step: 3, outcome: 2 }, input("look", 0))
+      emit({ ...cur, decided: 3, at: 0, step: 3, outcome: 2 }, input("look", 0))
     else if (cur.tries.nth(first) == 0 and 0.to(3).exists(j => j > first and cur.tries.nth(j) != 0))
       // Evidence behind an absent try: an earlier reservation was lost.
-      emit({ ...cur, action: 4, at: first, step: 3, outcome: 4 }, input("look", 0))
+      emit({ ...cur, decided: 4, at: first, step: 3, outcome: 4 }, input("look", 0))
     else if (cur.tries.nth(first) == 0)
-      emit({ ...cur, action: 1, at: first, step: 1 }, input("look", 0))
+      emit({ ...cur, decided: 1, at: first, step: 1 }, input("look", 0))
     else if (cur.tries.nth(first) == 4)
-      emit({ ...cur, action: 4, at: first, step: 3, outcome: 4 }, input("look", 0))
+      emit({ ...cur, decided: 4, at: first, step: 3, outcome: 4 }, input("look", 0))
     else {
       // Reopen: an open effect is launched again only if it is repeatable.
       val cut = cur.child == 1 and cur.effect == 1
-      emit({ ...cur, action: 2, at: first, step: 2,
+      emit({ ...cur, decided: 2, at: first, step: 2,
         starts: cur.starts + (if (cut and cur.repeatable) 1 else 0),
         child: if (cut and not(cur.repeatable)) 4 else cur.child,
         effect: if (cut and not(cur.repeatable)) 2 else cur.effect }, input("look", 0))
@@ -114,7 +114,7 @@ module calls {
   // The owner and every worker die. The stored cells and the child stay.
   action crash = all {
     cur.up, cur.step < 3,
-    emit({ ...cur, up: false, step: 0, action: 0, stopped: false, acked: true }, input("crash", 0))
+    emit({ ...cur, up: false, step: 0, decided: 0, stopped: false, acked: true }, input("crash", 0))
   }
   action recover = all {
     not(cur.up),
@@ -137,7 +137,7 @@ module calls {
   val successIsProven = cur.outcome == 1 implies cur.child == 2
   val uncertainStaysOpen = cur.child == 4 implies (cur.outcome != 1 and cur.outcome != 2)
   // A conflicting reservation closes the call over a child nobody drives.
-  val closedIsQuiet = (cur.step == 3 and cur.up) implies (cur.child != 1 or cur.action == 4)
+  val closedIsQuiet = (cur.step == 3 and cur.up) implies (cur.child != 1 or cur.decided == 4)
   val safe = onePublished and nothingAfterConflict and successIsAcked and oneStart and successIsProven and
     uncertainStaysOpen and closedIsQuiet
 
@@ -151,9 +151,9 @@ module calls {
   run debris_run = init_with(false).then(lose).then(lose).then(lose).then(create).then(succeed)
     .then(all { assert(cur.outcome == 1 and cur.at == 3 and cur.starts == 1 and safe), done })
   run refused_run = init_with(false).then(lose).then(lose).then(lose).then(lose).then(look)
-    .then(all { assert(cur.action == 3 and cur.starts == 0 and safe), done })
+    .then(all { assert(cur.decided == 3 and cur.starts == 0 and safe), done })
   run reopen_run = init_with(false).then(create).then(crash).then(recover).then(look)
-    .then(all { assert(cur.action == 2 and cur.at == 0 and cur.child == 1 and safe), done })
+    .then(all { assert(cur.decided == 2 and cur.at == 0 and cur.child == 1 and safe), done })
     .then(succeed)
     .then(all { assert(cur.outcome == 1 and cur.starts == 1 and safe), done })
   run repeat_run = init_with(true).then(create).then(launch).then(crash).then(recover).then(look)
@@ -163,7 +163,7 @@ module calls {
     .then(all { assert(cur.outcome == 4 and cur.starts == 1 and safe), done })
   run damaged_run = init_with(false).then(create).then(launch).then(effect_end).then(child_end(2)).then(crash)
     .then(damage(0)).then(recover).then(look)
-    .then(all { assert(cur.action == 4 and cur.outcome == 4 and cur.starts == 1 and safe), done })
+    .then(all { assert(cur.decided == 4 and cur.outcome == 4 and cur.starts == 1 and safe), done })
   run damaged_debris_run = init_with(false).then(look).then(reserve).then(crash).then(damage(0)).then(recover)
     .then(create).then(succeed)
     .then(all { assert(cur.outcome == 1 and cur.at == 1 and cur.starts == 1 and safe), done })
@@ -171,7 +171,7 @@ module calls {
   // child in the next try. Then the first reservation is lost.
   run gap_run = init_with(false).then(lose).then(create).then(launch).then(effect_end).then(crash)
     .then(forget(0)).then(recover).then(look)
-    .then(all { assert(cur.action == 4 and cur.outcome == 4 and cur.starts == 1 and cur.at == 0 and safe), done })
+    .then(all { assert(cur.decided == 4 and cur.outcome == 4 and cur.starts == 1 and cur.at == 0 and safe), done })
   run unacked_run = init_with(false).then(create).then(launch).then(effect_end).then(child_end(2)).then(unacked)
     .then(settle)
     .then(all { assert(cur.outcome == 4 and cur.starts == 1 and safe), done })

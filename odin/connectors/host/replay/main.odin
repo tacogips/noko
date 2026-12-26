@@ -9,6 +9,7 @@ package main
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:reflect"
 import q "../../../../vendor/raven/quint-odin"
 import host ".."
 
@@ -270,7 +271,7 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 		if !ok {return false}
 		cell, why, confirmed := host.change_step(n.cell, req, publish_of(a.publish))
 		n.cell = cell
-		n.reason = fmt.aprint(why)
+		n.reason = reflect.enum_string(why)
 		n.calls, n.confirmed = 0, confirmed
 		s.eff = "Refused"
 		if confirmed {
@@ -284,7 +285,7 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 			cancel_at = 1 if a.cancel == "before" else 0,
 		}
 		why := host.decide_resolve(n.cell.slot, CEIL, request_of(n.cell.slot, a), n.cell.mode, counting_hooks(&c))
-		n.reason = fmt.aprint(why)
+		n.reason = reflect.enum_string(why)
 		n.calls, n.confirmed = 0, false
 		s.eff = "Resolved" if why == .None else "Refused"
 		if c.dispatched != 0 {return false}
@@ -303,7 +304,7 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 		case "alloc": c.status = .Allocation
 		}
 		out := host.decide_invoke(n.cell.slot, CEIL, request_of(n.cell.slot, a), n.cell.mode, counting_hooks(&c))
-		n.reason = fmt.aprint(out.reason)
+		n.reason = reflect.enum_string(out.reason)
 		n.calls, n.confirmed = u64(out.calls), out.confirmed
 		// The call count the decision reports must equal the handler calls actually made.
 		if u64(out.calls) != c.dispatched {return false}
@@ -319,7 +320,7 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 		}
 		cell, why := host.reopen(n.cell, o)
 		n.cell = cell
-		n.reason = fmt.aprint(why)
+		n.reason = reflect.enum_string(why)
 		n.calls, n.confirmed = 0, false
 		s.eff = "Reopened" if why == .None else "Refused"
 	case:
@@ -330,7 +331,7 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 
 view_of :: proc(s: host.Slot) -> Slot_View {
 	return Slot_View {
-		state = fmt.aprint(s.state, allocator = context.temp_allocator),
+		state = reflect.enum_string(s.state),
 		gen = s.generation,
 		release = u64(s.release),
 		floor = u64(s.floor),

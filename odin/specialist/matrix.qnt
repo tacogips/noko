@@ -48,9 +48,9 @@ module specialist_matrix {
     hasNow == hadThen and (not(hasNow) or equal)
 
   // Runs every event in (from, to] that has no job yet.
-  pure def ranUpTo(runs: int -> int, from: int, to: int): int -> int =
+  pure def ranUpTo(runs: int -> int, from: int, upTo: int): int -> int =
     EVENTS.fold(runs, (acc, e) =>
-      if (e > from and e <= to and acc.get(e) == 0) acc.set(e, 1) else acc)
+      if (e > from and e <= upTo and acc.get(e) == 0) acc.set(e, 1) else acc)
 
   pure def arrived(x: State): State =
     { ...prepared(x, "arrive", "", false), events: x.events + 1 }
@@ -60,9 +60,9 @@ module specialist_matrix {
       fetched: { open: true, old: x.position, new: x.events } }
 
   // The first page stores the position only. Old messages start no job.
-  pure def applied(x: State, from: int, to: int): State =
-    if (from < 0) { ...x, start: to, position: to }
-    else { ...x, runs: ranUpTo(x.runs, from, to), position: to }
+  pure def applied(x: State, from: int, upTo: int): State =
+    if (from < 0) { ...x, start: upTo, position: upTo }
+    else { ...x, runs: ranUpTo(x.runs, from, upTo), position: upTo }
 
   pure def accepted(x: State): State =
     val f = x.fetched
@@ -121,13 +121,13 @@ module specialist_matrix {
     val base = prepared(x, "settle", outcome, posts)
     val send = x.send
     val age = if (send.expired) WINDOW_S else 0
-    val next = nextState(outcome, age, send.latched)
-    { ...base, outcome: next.state, unknown: x.unknown or outcome == "Unknown",
-      send: { ...send, state: next.state, stale: false, crashed: false,
+    val after = nextState(outcome, age, send.latched)
+    { ...base, outcome: after.state, unknown: x.unknown or outcome == "Unknown",
+      send: { ...send, state: after.state, stale: false, crashed: false,
         posted: if (posts) send.posted.union(Set(TXN)) else send.posted,
-        first: next.keep,
-        latched: if (next.keep) send.latched else false,
-        expired: if (next.keep) send.expired else false } }
+        first: after.keep,
+        latched: if (after.keep) send.latched else false,
+        expired: if (after.keep) send.expired else false } }
 
   // A superseded attempt reports late. matrix_settle_admit refuses it, and only
   // its effect at the server remains.

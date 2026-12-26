@@ -41,14 +41,14 @@ theorem schedule_conserves (r c r' : Nat) (h : schedule r c = some r') : r' + c 
 
 theorem schedule_exact (r : Nat) : schedule r r = some 0 := by
   unfold schedule
-  rw [if_pos (Nat.le_refl r), Nat.sub_self]
+  rw [ite_eq_left (Nat.le_refl r), Nat.sub_self]
 
 theorem schedule_over (r : Nat) : schedule r (r + 1) = none := by
   unfold schedule
-  rw [if_neg (by omega)]
+  rw [ite_eq_right (by omega)]
 
 -- `charge` in limits.odin: the probe, form, key and hop counters of one
--- command admit work by subtraction, before it runs.
+-- command accept work by subtraction, before it runs.
 def charge (cap used n : Nat) : Option Nat :=
   if used ≤ cap ∧ n ≤ cap - used then some (used + n) else none
 
@@ -62,13 +62,13 @@ theorem charge_conserves (cap used n used' : Nat) (h : charge cap used n = some 
 
 theorem charge_exact (cap used : Nat) (h : used ≤ cap) : charge cap used (cap - used) = some cap := by
   unfold charge
-  rw [if_pos ⟨h, Nat.le_refl _⟩]
+  rw [ite_eq_left ⟨h, Nat.le_refl _⟩]
   congr 1
   omega
 
-theorem charge_over (cap used : Nat) (h : used ≤ cap) : charge cap used (cap - used + 1) = none := by
+theorem charge_over (cap used : Nat) : charge cap used (cap - used + 1) = none := by
   unfold charge
-  rw [if_neg (by omega)]
+  rw [ite_eq_right (by omega)]
 
 -- One search of `charge_scan` in subset.odin costs its pairs and one.
 def scanCost (pairs : Nat) : Nat := pairs + 1
@@ -76,14 +76,14 @@ def scanCost (pairs : Nat) : Nat := pairs + 1
 theorem scan_admitted_exact (cap pairs : Nat) (h : scanCost pairs ≤ cap) :
     charge cap (cap - scanCost pairs) (scanCost pairs) = some cap := by
   unfold charge
-  rw [if_pos ⟨Nat.sub_le _ _, by omega⟩]
+  rw [ite_eq_left ⟨Nat.sub_le _ _, by omega⟩]
   congr 1
   omega
 
 theorem scan_refused_one_short (cap pairs : Nat) (h : scanCost pairs ≤ cap) :
     charge cap (cap - scanCost pairs + 1) (scanCost pairs) = none := by
   unfold charge
-  rw [if_neg (by unfold scanCost at *; omega)]
+  rw [ite_eq_right (by unfold scanCost at *; omega)]
 
 -- The member spans of `open_object_stream` in source.odin: offsets increase
 -- and stay below the body length, and each span ends at the next offset.

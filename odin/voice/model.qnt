@@ -122,19 +122,19 @@ module model {
     else if (i.op == "push" or i.op == "tail") {
       if (mixed(s, i.arg)) { s:s, st:"Unsupported" }
       else {
-        val next = pushed(s, i.arg, if (i.op == "push") 2 else 1)
-        { s:next, st: if (next.failed) "Failed" else "Ok" }
+        val after = pushed(s, i.arg, if (i.op == "push") 2 else 1)
+        { s:after, st: if (after.failed) "Failed" else "Ok" }
       }
     }
     else if (i.op == "flush") {
-      val next = flushed(s)
-      { s:next, st: if (next.failed) "Failed" else "Ok" }
+      val after = flushed(s)
+      { s:after, st: if (after.failed) "Failed" else "Ok" }
     }
     else if (i.op == "refuse") { s:{ ...s, refuse:true }, st:"Ok" }
     else if (i.op == "stop") {
       // Reasons 0 (clean end) and 1 (cancelled) flush. Failures discard.
-      val next = if (i.arg <= 1) flushed(s) else s
-      { s:clear(next), st: if (next.failed) "Failed" else if (i.arg <= 1) "Flushed" else "Discarded" }
+      val after = if (i.arg <= 1) flushed(s) else s
+      { s:clear(after), st: if (after.failed) "Failed" else if (i.arg <= 1) "Flushed" else "Discarded" }
     }
     else if (i.op == "frame") {
       // The prefix is admitted or refused. An admitted frame is then delivered

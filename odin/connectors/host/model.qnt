@@ -189,6 +189,15 @@ module model {
     atMostOnce and callsOnlyInvoke and noDispatchOnRefusal and confirmedMatches and receiptsAreConfirmations and
     unknownNeverConfirms and unknownFreezes and unknownKeepsPending
 
+  // The choices of `step` that no guard refuses at the current generation. Most
+  // samples of `step` never pass the ten guards of an invocation, so the search
+  // for a confirmed or dispatched one follows this part of it.
+  action admitted: bool = {
+    nondet kind = Set("install", "activate", "invoke").oneOf()
+    nondet now = Set(100, 150, 199).oneOf()
+    act({ ...base, kind: kind, gen: st.cur.gen, now: now, done: now })
+  }
+
   // Deliberately false: Quint must find real counterexamples to these.
   val neverConfirmed = st.receipts == 0
   val neverUnknown = st.mode == "Ready"

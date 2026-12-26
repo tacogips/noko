@@ -42,6 +42,9 @@ theorem few_rows (o view row count : Nat) (h : 0 < row) :
   have hm : min count ((o + view + row - 1) / row) ≤ (o + view + row - 1) / row :=
     Nat.min_le_right _ _
   unfold stop first
+  generalize o / row = a at *
+  generalize view / row = b at *
+  generalize (o + view + row - 1) / row = c at *
   omega
 
 /-- A clamped offset keeps the view inside the content, or the content inside the view. -/

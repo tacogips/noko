@@ -134,13 +134,13 @@ theorem read_conserves (limit used size used' : Nat) (h : used ≤ limit)
 theorem read_exact (limit used : Nat) (h : used ≤ limit) :
     admitRead limit used (limit - used) = some limit := by
   unfold admitRead
-  rw [if_pos (Nat.le_refl _)]
+  rw [ite_eq_left (Nat.le_refl _)]
   congr 1
   omega
 
 theorem read_over (limit used : Nat) : admitRead limit used (limit - used + 1) = none := by
   unfold admitRead
-  rw [if_neg (by omega)]
+  rw [ite_eq_right (by omega)]
 
 theorem search_conserves (limit used len used' : Nat)
     (a : admitSearch limit used len = some used') : used' = used + len + 1 ∧ used' ≤ limit := by
@@ -153,6 +153,6 @@ theorem search_conserves (limit used len used' : Nat)
 theorem search_refused_before_overflow (limit used len : Nat) (h : limit - used ≤ len) :
     admitSearch limit used len = none := by
   unfold admitSearch
-  rw [if_neg (by omega)]
+  rw [ite_eq_right (by omega)]
 
 end ConvertReport

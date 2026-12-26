@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tests"))
+from private_scratch import private_scratch  # noqa: E402
 import verdicts  # noqa: E402
 HERE = Path(__file__).resolve().parent
 RUN = Path(sys.argv[1]).resolve()
@@ -355,9 +356,10 @@ def main():
     if not BINARIES:
         sys.exit("instance_agents: no binary was given, so no case can run")
     RUN.mkdir(parents=True, exist_ok=True)
+    fixtures = private_scratch(RUN)
     jobs = []
     for index, binary in enumerate(BINARIES):
-        work = private_dir(RUN / f"binary-{index}")
+        work = private_dir(fixtures / f"binary-{index}")
         jobs += [(name, work, binary) for name in selected]
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(one, jobs))

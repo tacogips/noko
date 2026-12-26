@@ -141,9 +141,19 @@ def pinned_lean():
     return None
 
 
+def plain(value):
+    """An ITF value with its integers, {"#bigint": "1"}, as Python integers."""
+    if isinstance(value, dict):
+        if set(value) == {"#bigint"}:
+            return int(value["#bigint"])
+        return {key: plain(held) for key, held in value.items()}
+    if isinstance(value, list):
+        return [plain(held) for held in value]
+    return value
+
+
 def load_states(path):
-    data = json.loads(Path(path).read_text())
-    return data["states"]
+    return plain(json.loads(Path(path).read_text())["states"])
 
 
 def reach(path, pred):

@@ -485,7 +485,9 @@ def workers_part(directory, driver, noko):
         record = json.dumps({"host": "127.0.0.1", "port": listener.getsockname()[1]}).encode()
         write_private(state / "serve-web.json", record)
         lines, _ = drive(box, driver, "workers")
-    equal(lines, [workers("Timeout", count=0), answer("write", "Uncertain"), stopped],
+    # The timeout happened during the read, before the driver had a host
+    # observation. The bound write refuses an absent observation as stale.
+    equal(lines, [workers("Timeout", count=0), answer("write", "Stale"), stopped],
           "workers of a silent server")
     print("workers: changed, started and stopped; read only, absent and silent servers", flush=True)
 

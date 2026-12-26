@@ -347,6 +347,37 @@ open_handle_inner :: proc(h: ^Handle, instance: string) -> Error {
 	return .None
 }
 
+// SQLite rolls a synced journal back while a writer opens the store. It does not
+// treat a journal that was never synced as hot and keeps the file, so every reader
+// would go on refusing the store. One schema change that is rolled back makes
+// SQLite delete the file. The database keeps its content. Only a writer whose
+// caller holds the event's authority may call this: a refused caller writes nothing.
+@(private)
+retire_journal :: proc(h: ^Handle) -> Error {
+	left, listed := leaf_exists(h.root_fd, "events.db-journal")
+	if !listed {
+		return .Storage
+	}
+	if !left {
+		return .None
+	}
+	if e := begin(h); e != .None {
+		return e
+	}
+	changed := sql_execute(h.db, "CREATE TABLE retired_journal(x INTEGER)")
+	if sql_execute(h.db, "ROLLBACK") != .None {
+		return .Storage
+	}
+	if changed != .None {
+		return changed
+	}
+	remaining, checked := leaf_exists(h.root_fd, "events.db-journal")
+	if !checked || remaining {
+		return .Storage
+	}
+	return .None
+}
+
 // Creates a private directory leaf and forces its mode against the umask.
 @(private)
 open_private_dir_fix :: proc(parent: i32, name: string) -> (fd: i32, err: Error) {
@@ -967,6 +998,11 @@ deliver :: proc(root: string, req: Authority_Request, allocator := context.alloc
 		return {}, .Corrupt
 	}
 	authorized, why := check_authority(&row, req)
+	if authorized {
+		if e := retire_journal(&h); e != .None {
+			return {}, e
+		}
+	}
 	verdict := policy.deliver_decide(
 		policy.Deliver_Facts{phase = row.phase, published = row.published, authorized = authorized, cancelled = cancel_requested()},
 	)
@@ -1102,6 +1138,11 @@ ack :: proc(root: string, req: Authority_Request, allocator := context.allocator
 		return {}, .Corrupt
 	}
 	authorized, why := check_authority(&row, req)
+	if authorized {
+		if e := retire_journal(&h); e != .None {
+			return {}, e
+		}
+	}
 	cursor, cerr := source_cursor(&h, req.source)
 	if cerr != .None {
 		return {}, cerr

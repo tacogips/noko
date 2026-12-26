@@ -3043,7 +3043,7 @@ chmod 700 "$NR_FIXTURE"
 for mode in $check_modes; do
   flags="-vet -o:$mode -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1"
   odin test odin/noderun $flags -out:"$d/noderun-$mode" > "$d/noderun-$mode.log" 2>&1 || { cat "$d/noderun-$mode.log"; exit 1; }
-  python -B tests/command_steps/names.py finished 8 < "$d/noderun-$mode.log"
+  python -B tests/command_steps/names.py finished 9 < "$d/noderun-$mode.log"
   odin test odin/noderun/host $flags -out:"$d/host-$mode" > "$d/host-$mode.log" 2>&1 || { cat "$d/host-$mode.log"; exit 1; }
   python -B tests/command_steps/names.py finished 3 < "$d/host-$mode.log"
   odin test tests/single_node_execution/native $flags -out:"$d/native-$mode" > "$d/native-$mode.log" 2>&1 || { cat "$d/native-$mode.log"; exit 1; }

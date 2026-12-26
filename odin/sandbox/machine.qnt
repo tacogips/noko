@@ -177,9 +177,9 @@ module machine {
         if (act == "term_group") ending + k
         else if (act == "kill_group") (if (killedEnding > 2 - spared) 2 - spared else killedEnding)
         else ending,
-      strayed' = strayed or ((act == "term_group" or act == "kill_group") and leader == "reaped"),
+      strayed' = (strayed or ((act == "term_group" or act == "kill_group") and leader == "reaped")),
       reaps' = if (act == "reap") reaps + 1 else reaps,
-      recaused' = recaused or (cause != "none" and decision.cause != cause),
+      recaused' = (recaused or (cause != "none" and decision.cause != cause)),
       keepFlags,
       lastAction' = { name: "turn", act: act },
     }

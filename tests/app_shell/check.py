@@ -271,7 +271,7 @@ def sent_before_display(states):
     below nextTicket is answered. Each took a send of its own."""
     before, last = states[-2] if len(states) > 1 else {}, states[-1]
     record, event = last["c"], last["ev"]
-    run = number(record["run"])
+    run = number(record["runId"])
     if not (last["bad"] is True and last["sent"] is True and event["kind"] == "confirm"
             and event["live"] is True and record["phase"] == "Sent" and run in (1, 2)):
         return False
@@ -282,9 +282,9 @@ def sent_before_display(states):
     issued, answered = number(before["nextTicket"]), members(before["answered"])
     prior_sends, prior_confirms = number(before["sends"]), number(before["confirms"])
     return (run in live and live <= {1, 2} and live == members(before["live"])
-            and number(record["ticket"]) == 0 and number(event["run"]) == 0
+            and number(record["ticket"]) == 0 and number(event["runId"]) == 0
             and number(event["ticket"]) == 0 and number(last["shown"]) == 0
-            and armed["phase"] == "Armed" and number(armed["run"]) == run and number(armed["ticket"]) == 0
+            and armed["phase"] == "Armed" and number(armed["runId"]) == run and number(armed["ticket"]) == 0
             and number(before["shown"]) == 0 and before["bad"] is False and before.get("sent") is False
             and members(before["outstanding"]) == set() and members(last["outstanding"]) == set()
             and number(last["nextTicket"]) == issued and members(last["answered"]) == answered

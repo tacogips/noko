@@ -327,12 +327,12 @@ reason_text :: proc(r: Reason) -> string {
 reason_exit :: proc(r: Reason) -> int {
 	switch r {
 	case .None: return 0
-	case .Invalid_Request, .Denied: return 2
+	case .Invalid_Request, .Denied, .Unsupported: return 2
 	case .Stale, .Exists: return 3
 	case .Unknown_Write: return 4
 	case .Cancelled: return 130
 	case .Expired, .Busy, .Corrupt, .Limit, .Allocation, .Handler, .IO, .Wrong_Owner, .Wrong_Store, .Substituted,
-	     .Target_Changed, .Not_Active, .Bad_State, .Downgrade, .Exhausted, .Clock, .Unsafe, .Unsupported, .Missing, .Unverified:
+	     .Target_Changed, .Not_Active, .Bad_State, .Downgrade, .Exhausted, .Clock, .Unsafe, .Missing, .Unverified:
 		return 1
 	}
 	return 1

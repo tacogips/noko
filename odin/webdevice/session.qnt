@@ -13,7 +13,7 @@ module device_session {
   var out: str
   var device: str     // waiting, approved, used, cancelled
   var revoked: bool
-  var enabled: bool
+  var active: bool
   var session: int    // token of the stored row, 0 for none
   var minted: int
   // Ghost history for the invariant.
@@ -21,7 +21,7 @@ module device_session {
   var withdrawn: bool
   var disabled: bool
 
-  def valid(t: int): bool = t > 0 and session == t and device == "used" and not(revoked) and enabled
+  def valid(t: int): bool = t > 0 and session == t and device == "used" and not(revoked) and active
 
   action record(name: str, t: int, result: str, d: str, r: bool, e: bool, s: int, m: int, given: int): bool = all {
     op' = name,
@@ -29,7 +29,7 @@ module device_session {
     out' = result,
     device' = d,
     revoked' = r,
-    enabled' = e,
+    active' = e,
     session' = s,
     minted' = m,
     delivered' = given,
@@ -39,39 +39,39 @@ module device_session {
   }
 
   action init = all {
-    op' = "init", inToken' = 0, out' = "ok", device' = "waiting", revoked' = false, enabled' = true,
+    op' = "init", inToken' = 0, out' = "ok", device' = "waiting", revoked' = false, active' = true,
     session' = 0, minted' = 0, delivered' = 0, withdrawn' = false, disabled' = false,
   }
 
   action approve: bool = {
-    val ok = device == "waiting" and enabled
+    val ok = device == "waiting" and active
     record("approve", 0, if (ok) "ok" else "refused", if (ok) "approved" else device,
-           revoked, enabled, session, minted, delivered)
+           revoked, active, session, minted, delivered)
   }
 
   action withdraw: bool = {
     val ok = device != "cancelled"
     record("withdraw", 0, if (ok) "ok" else "refused", if (device == "waiting") "cancelled" else device,
-           if (device == "approved" or device == "used") true else revoked, enabled, session, minted, delivered)
+           if (device == "approved" or device == "used") true else revoked, active, session, minted, delivered)
   }
 
   action disable: bool = record("disable", 0, "ok", device, revoked, false, session, minted, delivered)
 
   action poll: bool =
-    if (device == "waiting") record("poll", 0, "pending", device, revoked, enabled, session, minted, delivered)
-    else if (device != "approved") record("poll", 0, "expired", device, revoked, enabled, session, minted, delivered)
-    else if (revoked or not(enabled)) record("poll", 0, "unauthorized", "used", true, enabled, session, minted, delivered)
-    else record("poll", 0, "authorized", "used", false, enabled, minted + 1, minted + 1, minted + 1)
+    if (device == "waiting") record("poll", 0, "pending", device, revoked, active, session, minted, delivered)
+    else if (device != "approved") record("poll", 0, "expired", device, revoked, active, session, minted, delivered)
+    else if (revoked or not(active)) record("poll", 0, "unauthorized", "used", true, active, session, minted, delivered)
+    else record("poll", 0, "authorized", "used", false, active, minted + 1, minted + 1, minted + 1)
 
   // The session is stored, then the device commit is lost.
   action pollLost: bool = all {
-    device == "approved" and not(revoked) and enabled and minted < 3,
-    record("pollLost", 0, "unavailable", device, revoked, enabled, minted + 1, minted + 1, delivered),
+    device == "approved" and not(revoked) and active and minted < 3,
+    record("pollLost", 0, "unavailable", device, revoked, active, minted + 1, minted + 1, delivered),
   }
 
   action status(t: int): bool = all {
     t <= minted,
-    record("status", t, if (valid(t)) "signed-in" else "signed-out", device, revoked, enabled,
+    record("status", t, if (valid(t)) "signed-in" else "signed-out", device, revoked, active,
            if (session == t and not(valid(t))) 0 else session, minted, delivered),
   }
 

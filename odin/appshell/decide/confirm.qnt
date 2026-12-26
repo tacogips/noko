@@ -5,8 +5,8 @@
 // odin/appshell/decide/replay feeds the event of every step to confirm_step and
 // compares the whole record and the send decision.
 module confirm {
-  type Confirm = { phase: str, run: int, ticket: int }
-  type Event = { kind: str, run: int, ticket: int, live: bool }
+  type Confirm = { phase: str, runId: int, ticket: int }
+  type Event = { kind: str, runId: int, ticket: int, live: bool }
 
   var c: Confirm            // phase "Idle", "Armed", "Ready" or "Sent"
   var ev: Event             // the event of the last step
@@ -20,7 +20,7 @@ module confirm {
   var nextTicket: int
   var bad: bool             // a send named a run that was not shown or not live
 
-  pure val idle: Confirm = { phase: "Idle", run: 0, ticket: 0 }
+  pure val idle: Confirm = { phase: "Idle", runId: 0, ticket: 0 }
 
   pure def armed(x: Confirm): bool = x.phase == "Armed" or x.phase == "Ready"
 
@@ -28,14 +28,14 @@ module confirm {
   pure def transition(x: Confirm, e: Event): { c: Confirm, send: bool } = {
     val same = { c: x, send: false }
     if (e.kind == "arm") {
-      if (e.live and e.run != 0 and x.phase != "Sent")
-        { c: { phase: "Armed", run: e.run, ticket: 0 }, send: false }
+      if (e.live and e.runId != 0 and x.phase != "Sent")
+        { c: { phase: "Armed", runId: e.runId, ticket: 0 }, send: false }
       else same
     } else if (e.kind == "shown") {
-      if (x.phase == "Armed" and e.run == x.run) { c: { ...x, phase: "Ready" }, send: false } else same
+      if (x.phase == "Armed" and e.runId == x.runId) { c: { ...x, phase: "Ready" }, send: false } else same
     } else if (e.kind == "confirm") {
       if (x.phase == "Ready") {
-        if (e.live) { c: { phase: "Sent", run: x.run, ticket: 0 }, send: true }
+        if (e.live) { c: { phase: "Sent", runId: x.runId, ticket: 0 }, send: true }
         else { c: idle, send: false }
       } else same
     } else if (e.kind == "back") {
@@ -52,7 +52,7 @@ module confirm {
   }
 
   action init = all {
-    c' = idle, ev' = { kind: "init", run: 0, ticket: 0, live: false }, sent' = false,
+    c' = idle, ev' = { kind: "init", runId: 0, ticket: 0, live: false }, sent' = false,
     live' = Set(1, 2), shown' = 0, confirms' = 0, sends' = 0,
     outstanding' = Set(), answered' = Set(), nextTicket' = 1, bad' = false,
   }
@@ -60,14 +60,14 @@ module confirm {
   // One event with the set of live runs after it.
   action emit(e: Event, after: Set[int]): bool = {
     val r = transition(c, e)
-    val rearmed = e.kind == "arm" and e.live and e.run != 0 and c.phase != "Sent"
-    val drawn = e.kind == "shown" and e.run == c.run and armed(c)
+    val rearmed = e.kind == "arm" and e.live and e.runId != 0 and c.phase != "Sent"
+    val drawn = e.kind == "shown" and e.runId == c.runId and armed(c)
     all {
       c' = r.c, ev' = e, sent' = r.send, live' = after,
-      shown' = if (rearmed) 0 else if (drawn) e.run else shown,
+      shown' = if (rearmed) 0 else if (drawn) e.runId else shown,
       confirms' = if (e.kind == "confirm") confirms + 1 else confirms,
       sends' = if (r.send) sends + 1 else sends,
-      bad' = bad or (r.send and (r.c.run != shown or not(live.contains(r.c.run)))),
+      bad' = (bad or (r.send and (r.c.runId != shown or not(live.contains(r.c.runId))))),
       outstanding' = if (e.kind == "posted") outstanding.union(Set(e.ticket))
                      else if (e.kind == "outcome") outstanding.exclude(Set(e.ticket))
                      else outstanding,
@@ -77,33 +77,33 @@ module confirm {
     }
   }
 
-  action arm(r: int): bool = emit({ kind: "arm", run: r, ticket: 0, live: live.contains(r) }, live)
+  action arm(r: int): bool = emit({ kind: "arm", runId: r, ticket: 0, live: live.contains(r) }, live)
   // A frame was drawn that contains the prompt of the current run.
   action draw: bool = all {
     armed(c),
-    emit({ kind: "shown", run: c.run, ticket: 0, live: false }, live),
+    emit({ kind: "shown", runId: c.runId, ticket: 0, live: false }, live),
   }
-  action staleShown(r: int): bool = emit({ kind: "shown", run: r, ticket: 0, live: false }, live)
-  action confirm: bool = emit({ kind: "confirm", run: 0, ticket: 0, live: live.contains(c.run) }, live)
-  action back: bool = emit({ kind: "back", run: 0, ticket: 0, live: false }, live)
+  action staleShown(r: int): bool = emit({ kind: "shown", runId: r, ticket: 0, live: false }, live)
+  action confirm: bool = emit({ kind: "confirm", runId: 0, ticket: 0, live: live.contains(c.runId) }, live)
+  action back: bool = emit({ kind: "back", runId: 0, ticket: 0, live: false }, live)
   action end(r: int): bool = {
     val after = live.exclude(Set(r))
-    emit({ kind: "data", run: 0, ticket: 0, live: after.contains(c.run) }, after)
+    emit({ kind: "data", runId: 0, ticket: 0, live: after.contains(c.runId) }, after)
   }
   action revive: bool = {
     val after = live.union(Set(2))
-    emit({ kind: "data", run: 0, ticket: 0, live: after.contains(c.run) }, after)
+    emit({ kind: "data", runId: 0, ticket: 0, live: after.contains(c.runId) }, after)
   }
   // The app posts right after a send, so both answers need a Sent without ticket.
   action posted: bool = all {
     c.phase == "Sent", c.ticket == 0,
-    emit({ kind: "posted", run: 0, ticket: nextTicket, live: false }, live),
+    emit({ kind: "posted", runId: 0, ticket: nextTicket, live: false }, live),
   }
   action refused: bool = all {
     c.phase == "Sent", c.ticket == 0,
-    emit({ kind: "refused", run: 0, ticket: 0, live: false }, live),
+    emit({ kind: "refused", runId: 0, ticket: 0, live: false }, live),
   }
-  action outcome(t: int): bool = emit({ kind: "outcome", run: 0, ticket: t, live: false }, live)
+  action outcome(t: int): bool = emit({ kind: "outcome", runId: 0, ticket: t, live: false }, live)
 
   action step = {
     nondet r = oneOf(Set(1, 2))
@@ -141,5 +141,5 @@ module confirm {
 
   run rearm_run =
     init.then(arm(1)).then(draw).then(arm(2)).then(confirm).expect(sends == 0)
-      .then(draw).then(confirm).expect(sends == 1 and c.run == 2)
+      .then(draw).then(confirm).expect(sends == 1 and c.runId == 2)
 }

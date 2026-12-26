@@ -779,6 +779,11 @@ deliver_bound :: proc(root: string, req: Bound_Request, allocator := context.all
 		return {}, .Corrupt
 	}
 	authorized, why := check_authority(&row, req.auth)
+	if authorized {
+		if e := retire_journal(&h); e != .None {
+			return {}, e
+		}
+	}
 	repeat := row.phase == .Confirmed || (row.phase == .Issued && row.published)
 	if gerr := gate_error(&row, req.sink, req.revision, authorized, why, repeat); gerr != .None {
 		if !authorized {
@@ -1091,6 +1096,11 @@ ack_bound :: proc(root: string, req: Bound_Request, allocator := context.allocat
 		return {}, .Corrupt
 	}
 	authorized, why := check_authority(&row, req.auth)
+	if authorized {
+		if e := retire_journal(&h); e != .None {
+			return {}, e
+		}
+	}
 	if gerr := gate_error(&row, req.sink, req.revision, authorized, why, row.phase == .Confirmed); gerr != .None {
 		if !authorized {
 			return {}, gerr

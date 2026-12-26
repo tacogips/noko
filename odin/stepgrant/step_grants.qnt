@@ -60,7 +60,7 @@ module step_grants {
     inp' = input("restart")
   }
 
-  action do_run(given: Set[str], alt: Set[str]): bool = all {
+  action begin_plan(given: Set[str], alt: Set[str]): bool = all {
     cur.phase == "new",
     val v = runVerdict(cur.need, given)
     cur' = if (v == "granted")
@@ -138,7 +138,7 @@ module step_grants {
         (if (base.contains(flip)) base.exclude(Set(flip)) else base.union(Set(flip)))
       else base
     any {
-      do_run(given, alt.intersect(given)),
+      begin_plan(given, alt.intersect(given)),
       do_start(a),
       crash,
       do_resume(given, alt, safety),
@@ -180,41 +180,41 @@ module step_grants {
   action pair_runs(i: int): bool = {
     val need = PAIRS[i]
     restart(need)
-      .then(do_run(need, Set()))
+      .then(begin_plan(need, Set()))
       .then(crash)
       .then(do_resume(need, Set(), false))
       .then(all { assert(cur.verdict == "granted" and cur.live == need and safe), done })
       .then(finish)
   }
 
-  run pairs_run = init_with(Set()).then(do_run(Set(), Set())).then(finish)
+  run pairs_run = init_with(Set()).then(begin_plan(Set(), Set())).then(finish)
     .then(PAIRS.length().reps(i => pair_runs(i)))
 
-  run less_run = init_with(Set("agent", "records")).then(do_run(Set("agent", "records"), Set())).then(crash)
+  run less_run = init_with(Set("agent", "records")).then(begin_plan(Set("agent", "records"), Set())).then(crash)
     .then(do_resume(Set("records"), Set(), false))
     .then(all { assert(cur.verdict == "refused" and cur.writes == 1 and cur.phase == "crashed" and safe), done })
-  run more_run = init_with(Set("records")).then(do_run(Set("records"), Set())).then(crash)
+  run more_run = init_with(Set("records")).then(begin_plan(Set("records"), Set())).then(crash)
     .then(do_resume(Set("records", "plugin"), Set(), false))
     .then(all { assert(cur.verdict == "refused" and cur.writes == 1 and cur.phase == "crashed" and safe), done })
-  run different_run = init_with(Set("command", "git")).then(do_run(Set("command", "git"), Set())).then(crash)
+  run different_run = init_with(Set("command", "git")).then(begin_plan(Set("command", "git"), Set())).then(crash)
     .then(do_resume(Set("command", "git"), Set("git"), false))
     .then(all { assert(cur.verdict == "refused" and cur.writes == 1 and cur.live == Set() and safe), done })
-  run push_run = init_with(Set("git", "push")).then(do_run(Set("git"), Set()))
+  run push_run = init_with(Set("git", "push")).then(begin_plan(Set("git"), Set()))
     .then(all { assert(cur.verdict == "push_refused" and cur.writes == 0 and safe), done })
-  run stop_run = init_with(Set("plugin")).then(do_run(Set("plugin"), Set())).then(crash)
+  run stop_run = init_with(Set("plugin")).then(begin_plan(Set("plugin"), Set())).then(crash)
     .then(do_resume(Set(), Set(), true))
     .then(all { assert(cur.verdict == "stop_only" and cur.live == Set() and cur.phase == "settled" and safe), done })
-  run wrong_stop_run = init_with(Set("plugin")).then(do_run(Set("plugin"), Set())).then(crash)
+  run wrong_stop_run = init_with(Set("plugin")).then(begin_plan(Set("plugin"), Set())).then(crash)
     .then(do_resume(Set("plugin"), Set("plugin"), true))
     .then(all { assert(cur.verdict == "refused" and cur.writes == 1 and cur.phase == "crashed" and safe), done })
-  run twice_run = init_with(Set("agent", "container")).then(do_run(Set("agent", "container"), Set()))
+  run twice_run = init_with(Set("agent", "container")).then(begin_plan(Set("agent", "container"), Set()))
     .then(crash).then(do_resume(Set("agent", "container"), Set(), false))
     .then(crash).then(do_reconcile(Set("agent", "container"), Set()))
     .then(all { assert(cur.verdict == "granted" and cur.live == cur.need and cur.writes == 3 and safe), done })
-  run child_run = init_with(Set("agent", "records")).then(do_run(Set("agent", "records"), Set()))
+  run child_run = init_with(Set("agent", "records")).then(begin_plan(Set("agent", "records"), Set()))
     .then(do_call(Set("records"))).then(do_childStart("records"))
     .then(all { assert(cur.verdict == "" and cur.child == Set("records") and safe), done })
-  run greedy_child_run = init_with(Set("records")).then(do_run(Set("records"), Set()))
+  run greedy_child_run = init_with(Set("records")).then(begin_plan(Set("records"), Set()))
     .then(do_call(Set("records", "agent")))
     .then(all { assert(cur.verdict == "refused" and cur.child == Set() and cur.writes == 1 and safe), done })
 }

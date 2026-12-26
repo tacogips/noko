@@ -78,7 +78,8 @@ theorem sections_inj : ∀ l m : List (Nat × List Nat), (∀ s ∈ l, Short s.2
       have split := field_split (hl (k, p) List.mem_cons_self) (hm (j, q) List.mem_cons_self) h.2
       have rest := ih ys (fun a ha => hl a (List.mem_cons_of_mem _ ha))
         (fun a ha => hm a (List.mem_cons_of_mem _ ha)) split.2
-      rw [h.1, split.1, rest]
+      have payload : p = q := split.1
+      rw [h.1, payload, rest]
 
 /-- The kinds with a section, ascending: agent, command, records, plugin,
 container, git. -/

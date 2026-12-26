@@ -28,7 +28,7 @@ module dynamic_wave {
   var status: str
   var inp: Input
 
-  pure def input(op:str, item:int): Input = {op:op, item:item, cancel:false, items:0, conc:0, limit:0}
+  pure def input(op:str, k:int): Input = {op:op, item:k, cancel:false, items:0, conc:0, limit:0}
 
   action emit(s:State, st:str, i:Input): bool = all { cur' = s, status' = st, inp' = i }
   action note(st:str, op:str): bool = emit(cur, st, input(op, 0))
