@@ -734,7 +734,15 @@ a partial placeholder, an agent node, no placeholder.
 
 ### 13.2 `tests/matrix/check.py`
 
-`model <replay> <mutant> <dir>` runs the witnesses and 50 random traces and requires the mutant to fail with `STATE_MISMATCH`.
+`model <replay> <mutant> <dir>` runs the witnesses and 50 random traces. Each witness is read once and compared state by
+state (action, argument, `posts`, outcome, position, send state) with its run in `matrix.qnt`, written out in the script.
+Every replay, named and random, must exit 0 with exactly `replay ok <states of the trace>`. The mutant must exit 1 with
+exactly `STATE_MISMATCH step 7 field outcome` on the rival witness.
+
+Both Matrix scripts refuse optimized Python before any work. `mutations.py` runs both refusal probes inside its job
+record, so `jobs.json` holds their exits even when one is refused. A driver is terminated, waited for, killed and waited for
+again, whether or not a signal was taken; an unconfirmed exit keeps the case's own failure as the cause, and no further
+case starts. A failure report that holds the driver, fixture or environment token is withheld.
 
 `run <driver> <noko> <dir>` uses the TLS server of `tests/connector_base/server.py`, `Pki` and the fixtures of
 `tests/specialist_lifecycle/check.py`. The driver (`tests/matrix/driver/main.odin`) reads a JSON file with the
@@ -762,7 +770,9 @@ job run in one process is therefore not tested end to end. This is stated in the
 ### 13.3 Mutation controls, `tests/matrix/mutations.py`
 
 It works like `tests/specialist_serve/mutations.py`: copy `specialist`, `specialisthost`, `specialistcli`, link
-`vendor`, show the clean tree passes, then apply one change at a time. Each must compile and fail its test.
+`vendor`, show the clean tree passes, then apply one change at a time. Each must compile and fail its test: exit 1 and
+the runner's one summary with exactly that qualified test failed. A crash, trap, signal, timeout or memory-only failure
+is no rejection. The clean runs need the complete success summary with every declared, or every named, test.
 
 | Mutant | Change | Failing test |
 | --- | --- | --- |

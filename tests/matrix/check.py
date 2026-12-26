@@ -26,6 +26,10 @@ import time
 import traceback
 from urllib.parse import parse_qs, urlsplit
 
+OPTIMIZED = "refusing optimized Python: it strips the assertions of this gate and its fixtures"
+if sys.flags.optimize:  # before any setup; process wide, so the imported fixtures are covered
+    sys.exit(OPTIMIZED)
+
 ROOT = Path(__file__).resolve().parents[2]
 LIMIT = 1800  # seconds, for every process and every wait
 WORKERS = 2
@@ -34,6 +38,9 @@ HOST = "matrix.example.test"
 ROOM = "!r:x"
 ROOM_PATH = "%21r%3Ax"
 TOKEN = "canary-matrix-token-7"
+FIXTURE_TOKEN = "canary-fixture"
+ENVIRONMENT_TOKEN = "canary-environment"
+SECRETS = (TOKEN, FIXTURE_TOKEN, ENVIRONMENT_TOKEN)
 ROUTING = '{"body":"","specialistConfig":"{}","variables":{},"workflow":"w"}'
 SYNC = "/_matrix/client/v3/sync"
 SEND = f"/_matrix/client/v3/rooms/{ROOM_PATH}/send/m.room.message/"
@@ -53,31 +60,174 @@ def equal(got, want, what):
     require(got == want, f"{what}: got {got!r}, want {want!r}")
 
 
-def command(argv, expect=0, **extra):
-    result = subprocess.run([str(a) for a in argv], stdin=subprocess.DEVNULL, capture_output=True,
-                            timeout=LIMIT, **extra)
+def command(argv, expect=0, run=subprocess.run, **extra):
+    result = run([str(a) for a in argv], stdin=subprocess.DEVNULL, capture_output=True,
+                 timeout=LIMIT, **extra)
     out = (result.stdout + result.stderr).decode("utf-8", "replace")
     require(result.returncode == expect, f"{argv} exit {result.returncode}:\n{out[-4000:]}")
     return out
 
 
+class Unconfirmed(BaseException):
+    """A driver that may still run. It is not a case failure to carry on from, so
+    no handler of Exception takes it; the gate launches nothing further."""
+
+
 def stop(process):
-    """Closes the pipes and, for a driver still running, terminates it, waits,
-    kills it if needed and reaps it. A reaped driver is left alone."""
+    """The one owner's cleanup. Closes the pipes and, for a driver still running,
+    terminates it, waits, kills it and waits again, each wait bounded and attempted
+    whether or not its signal was taken. An exited driver is never signalled. An
+    unconfirmed exit raises Unconfirmed, chained to the failure being handled;
+    other cleanup errors are printed and never replace that failure. A driver
+    already given up is not tried again."""
+    if getattr(process, "given_up", False):
+        return
     for pipe in (process.stdin, process.stdout):
         if pipe is not None:
             with contextlib.suppress(OSError):
                 pipe.close()
-    if process.poll() is None:
-        process.terminate()
+    problems = []
+    for name, send, limit in (("terminate", process.terminate, GRACE), ("kill", process.kill, LIMIT)):
+        if process.poll() is not None:
+            break
         try:
-            process.wait(GRACE)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(LIMIT)
+            send()
+        except OSError as error:
+            problems.append(f"{name} refused: {type(error).__name__}")
+        try:
+            process.wait(limit)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            problems.append(f"wait after {name}: {type(error).__name__}")
+    if process.poll() is None:
+        process.given_up = True
+        raise Unconfirmed(f"driver exit unconfirmed: {'; '.join(problems)}")
+    if problems:
+        print(f"driver cleanup: {'; '.join(problems)}; reaped with status {process.returncode}", flush=True)
+
+
+# The runs of odin/specialist/matrix.qnt:204-224, written out by hand: the action
+# (op, arg, posts) of each state and what decides it (outcome, position, send state).
+INITIAL = ("init", "", False, "ok", -1, "pending")
+
+
+def step(op, outcome, position, state, arg="", posts=False):
+    return op, arg, posts, outcome, position, state
+
+
+def begun(position=-1, outcome="started", state="delivering"):
+    return step("begin", outcome, position, state)
+
+
+def settled(arg, posts, state):
+    return step("settle", state, -1, state, arg, posts)
+
+
+def quiet(op, state, posts=False):
+    return step(op, "ok", -1, state, posts=posts)
+
+
+EXPIRED = begun(outcome="expired", state="uncertain")
+WITNESSES = {
+    "accept": [step("fetch", "ok", -1, "pending"), step("accept", "accepted", 0, "pending"),
+               step("arrive", "ok", 0, "pending"), step("fetch", "ok", 0, "pending"),
+               step("accept", "accepted", 1, "pending")],
+    "rival": [step("fetch", "ok", -1, "pending"), step("accept", "accepted", 0, "pending"),
+              step("arrive", "ok", 0, "pending"), step("fetch", "ok", 0, "pending"),
+              step("arrive", "ok", 0, "pending"), step("rival_accept", "accepted", 2, "pending"),
+              step("accept", "conflict", 2, "pending")],
+    "crash": [begun(), quiet("crash", "delivering", posts=True), begun(), settled("Sent", True, "delivered")],
+    "unknown_then_sent": [begun(), settled("Unknown", True, "retry"), begun(), settled("Sent", True, "delivered")],
+    "late_settle": [begun(), quiet("stale", "delivering"), begun(),
+                    step("late_settle", "fenced", -1, "delivering", "Sent", True)],
+    "expired": [begun(), settled("Unknown", False, "retry"), quiet("expire", "retry"), EXPIRED],
+    "unknown_retry_expired": [begun(), settled("Unknown", False, "retry"), begun(), settled("Retry", False, "retry"),
+                              quiet("expire", "retry"), EXPIRED],
+    "crash_retry_expired": [begun(), quiet("stale", "delivering"), begun(), settled("Retry", False, "retry"),
+                            quiet("expire", "retry"), EXPIRED],
+    "known_retry": [begun(), settled("Retry", False, "retry"), quiet("expire", "retry"), begun()],
+}
+RIVAL_DIVERGENCE = "STATE_MISMATCH step 7 field outcome\n"
+
+
+def observed(state):
+    position = state["position"]
+    position = int(position["#bigint"]) if isinstance(position, dict) else position
+    return (state["op"], state["arg"], state["posts"], state["outcome"], position, state["send"]["state"])
+
+
+def states_of(trace):
+    return [row["s"] for row in json.loads(trace.read_text())["states"]]
+
+
+def check_witness(name, states):
+    want = [INITIAL, *WITNESSES[name]]
+    got = [observed(s) for s in states]
+    require(len(got) == len(want), f"{name}: {len(got)} states, not {len(want)}")
+    for index, (g, w) in enumerate(zip(got, want)):
+        require(g == w, f"{name}: state {index} is {g}, not {w}")
+
+
+def replayed(binary, trace, count, run=subprocess.run):
+    """Exit 0 and the one complete report for this many states, nothing else."""
+    out = command([binary, trace], run=run)
+    equal(out, f"replay ok {count}\n", f"replay of {Path(trace).name}")
+
+
+def diverged(mutant, trace, run=subprocess.run):
+    """The mutant accepts the rival's stale page: exit 1 at exactly that step."""
+    out = command([mutant, trace], expect=1, run=run)
+    equal(out, RIVAL_DIVERGENCE, "mutant")
+
+
+def model_controls():
+    """The trace, replay report and divergence rules on synthetic traces and
+    recording doubles."""
+    def states(name):
+        rows = [INITIAL, *WITNESSES[name]]
+        return [{"op": op, "arg": arg, "posts": posts, "outcome": outcome, "position": {"#bigint": str(position)},
+                 "send": {"state": state}} for op, arg, posts, outcome, position, state in rows]
+
+    def refuses(what, call):
+        try:
+            call()
+        except AssertionError:
+            return
+        raise AssertionError(f"model control: {what} was accepted")
+
+    for name in WITNESSES:
+        check_witness(name, states(name))
+    refuses("init alone", lambda: check_witness("expired", states("expired")[:1]))
+    refuses("an unknown retry as the known one", lambda: check_witness("known_retry", states("unknown_retry_expired")))
+    refuses("a known retry as the unknown one", lambda: check_witness("unknown_retry_expired", states("known_retry")))
+    for name, index, key, value in (("crash", 2, "posts", False), ("late_settle", 4, "outcome", "delivered"),
+                                    ("rival", 7, "outcome", "accepted"), ("rival", 7, "position", 1),
+                                    ("crash_retry_expired", 6, "outcome", "started"),
+                                    ("known_retry", 4, "outcome", "expired")):
+        damaged = states(name)
+        damaged[index][key] = value
+        refuses(f"{name} with another {key}", lambda: check_witness(name, damaged))
+
+    def said(out, code):
+        return lambda argv, **extra: subprocess.CompletedProcess(argv, code, out.encode(), b"")
+
+    for count in (8, 17):
+        replayed("clean", "t", count, run=said(f"replay ok {count}\n", 0))
+    for label, out, code in (("silence", "", 0), ("one state", "replay ok 1\n", 0),
+                             ("a duplicate report", "replay ok 8\nreplay ok 8\n", 0), ("a cut report", "replay ok", 0),
+                             ("a contradiction", "replay ok 8\n" + RIVAL_DIVERGENCE, 0),
+                             ("a failed exit", "replay ok 8\n", 1)):
+        refuses(label, lambda: replayed("clean", "t", 8, run=said(out, code)))
+    diverged("mutant", "t", run=said(RIVAL_DIVERGENCE, 1))
+    for label, out, code in (("step 0", "STATE_MISMATCH step 0 field outcome\n", 1),
+                             ("another field", "STATE_MISMATCH step 7 field position\n", 1),
+                             ("a decode failure", "DECODE bad JSON\n", 1),
+                             ("mixed output", "replay ok 8\n" + RIVAL_DIVERGENCE, 1),
+                             ("another exit", RIVAL_DIVERGENCE, 2)):
+        refuses(label, lambda: diverged("mutant", "t", run=said(out, code)))
 
 
 def model(clean, mutant, directory):
+    model_controls()
     directory.mkdir(parents=True)
     source = ROOT / "odin/specialist/matrix.qnt"
     quint = ["quint"]
@@ -86,20 +236,18 @@ def model(clean, mutant, directory):
                      "--verbosity=1"], cwd=directory)
     command(quint + ["test", source, *common, "--match=_run$", "--out-itf", f"{directory}/{{test}}.itf.json"],
             cwd=directory)
-    witnesses = ("accept", "rival", "crash", "unknown_then_sent", "late_settle", "expired",
-                 "unknown_retry_expired", "crash_retry_expired", "known_retry")
-    for witness in witnesses:
+    for witness in WITNESSES:
         trace = directory / f"{witness}_run.itf.json"
-        require(trace.stat().st_size > 0, f"no trace for {witness}")
-        command([clean, trace])
+        states = states_of(trace)
+        check_witness(witness, states)
+        replayed(clean, trace, len(states))
     command(quint + ["run", source, *common, "--max-samples=50", "--n-traces=50", "--max-steps=16",
                      "--verbosity=1", "--out-itf", f"{directory}/random-{{seq}}.itf.json"], cwd=directory)
     traces = sorted(directory.glob("random-*.itf.json"))
     require(len(traces) == 50, f"{len(traces)} random traces")
     for trace in traces:
-        command([clean, trace])
-    out = command([mutant, directory / "rival_run.itf.json"], expect=1)
-    require("STATE_MISMATCH" in out, out)
+        replayed(clean, trace, len(states_of(trace)))
+    diverged(mutant, directory / "rival_run.itf.json")
     print("matrix model, replay and mutant passed")
 
 
@@ -199,10 +347,7 @@ class Case:
             process.stdin.close()
         except BaseException:
             if process is not None:
-                try:
-                    stop(process)
-                except (OSError, subprocess.TimeoutExpired) as error:
-                    print(f"driver not confirmed reaped: {type(error).__name__}", flush=True)
+                stop(process)
             raise
         process.stdin = None
         return process, errors
@@ -475,9 +620,9 @@ def cli_refusals(c):
     url = "Matrix homeserver must be an HTTPS URL"
     cases = [
         ({"matrix": good}, "Matrix access token is unavailable from accessTokenEnvironment"),
-        ({"matrix": dict(good, fixtureAccessToken="canary-fixture", accessTokenEnvironment=None)},
+        ({"matrix": dict(good, fixtureAccessToken=FIXTURE_TOKEN, accessTokenEnvironment=None)},
          "Matrix fixtureAccessToken needs a mock scenario"),
-        ({"matrix": dict(good, fixtureAccessToken="canary-fixture")},
+        ({"matrix": dict(good, fixtureAccessToken=FIXTURE_TOKEN)},
          "Matrix fixtureAccessToken needs a mock scenario"),
         ({"matrix": dict(good, homeserver="http://canary.example.test")}, url),
         ({"matrix": dict(good, homeserver="https://127.0.0.1")}, url),
@@ -490,7 +635,7 @@ def cli_refusals(c):
         path.write_text(json.dumps(config))
         equal(f.call(*arguments, code=1), f"specialist: {text}\n".encode(), "refusal")
     path.write_text(json.dumps({"matrix": good}))
-    f.env["NOKO_MATRIX_TOKEN"] = "canary-environment"
+    f.env["NOKO_MATRIX_TOKEN"] = ENVIRONMENT_TOKEN
     for extra in (("--workflow", "flow"), ("--variables", "{}")):
         equal(f.call(*arguments, *extra, code=1),
               b"specialist: serve routing requires --workflow and --specialist-config\n", "routing")
@@ -545,9 +690,12 @@ class Pipe:
 
 class Double:
     """A process that records how it is shut down. It dies of SIGTERM unless
-    deaf, and of SIGKILL always. hangs makes communicate time out."""
+    deaf, and of SIGKILL always. hangs makes communicate time out. refuses names
+    the signals that raise, waits scripts the first waits ("timeout", "error" or
+    a status), and late exits by SIGTERM just after a wait that timed out."""
 
-    def __init__(self, broken=False, deaf=False, hangs=False):
+    def __init__(self, broken=False, deaf=False, hangs=False, refuses=(), waits=(), late=False):
+        self.refuses, self.waits, self.late = refuses, list(waits), late
         self.stdin, self.stdout = Pipe(broken), Pipe()
         self.deaf, self.hangs = deaf, hangs
         self.returncode = self.dying = None
@@ -562,16 +710,28 @@ class Double:
 
     def terminate(self):
         self.log.append("terminate")
+        if "terminate" in self.refuses:
+            raise PermissionError("injected terminate")
         if not self.deaf:
             self.dying = -signal.SIGTERM
 
     def kill(self):
         self.log.append("kill")
+        if "kill" in self.refuses:
+            raise PermissionError("injected kill")
         self.dying = -signal.SIGKILL
 
     def wait(self, timeout=None):
         self.log.append("wait")
-        if self.dying is None:
+        scripted = self.waits.pop(0) if self.waits else None
+        if isinstance(scripted, int):
+            self.returncode = scripted
+            return scripted
+        if scripted == "error":
+            raise OSError("injected wait")
+        if scripted == "timeout" or self.dying is None:
+            if self.late:
+                self.returncode = -signal.SIGTERM
             raise subprocess.TimeoutExpired("double", timeout)
         self.returncode = self.dying
         return self.returncode
@@ -640,6 +800,52 @@ def closes_then_raises(path, mode):
     raise OSError("injected close")
 
 
+def cleanup_failures(run):
+    """Refused signals, a failed wait, a late exit and an exhausted cleanup."""
+    for label, more, want, status in (
+            ("refused terminate", dict(refuses=("terminate",)), ["terminate", "wait", "kill", "wait"], -signal.SIGKILL),
+            ("first wait error", dict(waits=("error",)), ["terminate", "wait", "kill", "wait"], -signal.SIGKILL),
+            ("refused kill, late status", dict(deaf=True, refuses=("kill",), waits=("timeout", -signal.SIGTERM)),
+             ["terminate", "wait", "kill", "wait"], -signal.SIGTERM),
+            ("late exit", dict(deaf=True, late=True), ["terminate", "wait"], -signal.SIGTERM)):
+        double = Double(**more)
+        stop(double)
+        equal((double.log, double.returncode), (want, status), label)
+    double = Double()
+    double.returncode = 0
+    stop(double)
+    equal(double.log, [], "an exited driver is not signalled")
+
+    exhausted = dict(deaf=True, refuses=("kill",))
+    double = Double(**exhausted)
+    try:
+        stop(double)
+    except Unconfirmed as error:
+        require("kill refused" in str(error) and "unconfirmed" in str(error), str(error))
+    else:
+        raise AssertionError("an unconfirmed exit was accepted")
+    stop(double)
+    equal((double.log, double.returncode), (["terminate", "wait", "kill", "wait"], None), "exhausted cleanup")
+
+    double = Double(**exhausted)
+    token_pipe = double.stdin  # start() drops the reference after the write
+
+    def primary(c):
+        c.popen = lambda *args, **extra: double
+        c.server = lambda *args: contextlib.nullcontext(NoServer())
+        c.drive = lambda *args, **extra: None
+        c.until = refused_wait
+        redeliver(c)
+
+    report = attempt(run, "own-unconfirmed", primary)
+    require(report is not None and "AssertionError: injected" in report and "exit unconfirmed" in report,
+            f"the cause or the uncertainty is missing: {report}")
+    require(run.unconfirmed == ["own-unconfirmed"], "an unconfirmed exit was not fatal")
+    run.unconfirmed.clear()
+    equal(double.log, ["terminate", "wait", "kill", "wait"], "one cleanup")
+    equal(token_pipe.written, [TOKEN.encode()], "the token is written once")
+
+
 def refused_sink_ownership(run):
     """A driver whose parent handle cannot close is reaped and never gets the token."""
     for number, (deaf, want) in enumerate(((False, ["terminate", "wait"]),
@@ -659,18 +865,23 @@ def refused_sink_ownership(run):
 
 
 def safe_report(error):
-    """The traceback of a failed case, or only its places when it holds the token."""
+    """The traceback of a failed case, causes included, or only its places when it
+    holds a secret marker."""
     report = "".join(traceback.format_exception(error))
-    if TOKEN not in report:
+    if not any(secret in report for secret in SECRETS):
         return report
     places = " > ".join(f"{frame.name}:{frame.lineno}" for frame in traceback.extract_tb(error.__traceback__))
-    return f"{type(error).__name__} at {places}: the report held the token and is withheld\n"
+    return f"{type(error).__name__} at {places}: the report held a secret marker and is withheld\n"
 
 
 def attempt(run, name, case):
-    """None for a passing case, else its report."""
+    """None for a passing case, else its report. An unconfirmed driver exit is
+    also noted on the run, which then starts no further case."""
     try:
         case(Case(run, name))
+    except Unconfirmed as error:
+        run.unconfirmed.append(name)
+        return safe_report(error)
     except Exception as error:  # every case is reported before the run fails
         return safe_report(error)
     return None
@@ -687,7 +898,8 @@ def finishes(out, stderr, code):
 
 
 def diagnostics_are_clean(run):
-    """No failing case shows the token, whatever carried it."""
+    """No failing case shows a secret marker, whatever carried it, and a clean
+    report keeps its context."""
     good = b'{"accepted":[],"continuations":[],"delivered":[]}'
     leak = TOKEN.encode()
     failing = [lambda c: equal([["Bearer " + TOKEN]], [["Bearer other"]], "bearer"),
@@ -695,16 +907,29 @@ def diagnostics_are_clean(run):
     for code in (0, 1):
         failing += [finishes(b'{"leaked":"' + leak + b'"}', b"", code), finishes(leak, b"", code),
                     finishes(good, leak, code)]
+    def chained(marker):
+        def case(c):
+            try:
+                equal(marker, "", "first")
+            except AssertionError as error:
+                raise AssertionError("second") from error
+        return case
+
+    for marker in (FIXTURE_TOKEN, ENVIRONMENT_TOKEN):
+        failing += [lambda c, marker=marker: equal(f"got {marker}".encode(), b"other", "refusal"), chained(marker)]
     for number, case in enumerate(failing):
         report = attempt(run, f"clean-report-{number}", case)
         require(report is not None, f"report row {number} passed")
-        require(TOKEN not in report, f"report row {number} shows the token")
+        require(not any(secret in report for secret in SECRETS), f"report row {number} shows a secret marker")
+    report = attempt(run, "clean-report-context", lambda c: require(False, "a plain cause"))
+    require(report is not None and "AssertionError: a plain cause" in report, "a safe report lost its context")
     require(attempt(run, "clean-report-delivery", finishes(good, b"", 0)) is None, "a clean delivery failed")
 
 
 class Run:
     def __init__(self, driver, noko):
         self.driver, self.noko = driver, noko
+        self.unconfirmed = []  # cases whose driver may still run
         home = base.FIXTURES / "matrix-pki"
         home.mkdir(mode=0o700)
         self.pki = Pki.generate(home, domain=HOST)
@@ -716,6 +941,10 @@ def cases(driver, noko, directory):
     failed = []
 
     def one(case):
+        if run.unconfirmed:
+            failed.append(case.__name__)
+            print(f"FAIL {case.__name__}: not run after an unconfirmed driver exit", flush=True)
+            return
         report = attempt(run, case.__name__, case)
         if report is None:
             print(f"ok   {case.__name__}", flush=True)
@@ -724,6 +953,7 @@ def cases(driver, noko, directory):
             print(f"FAIL {case.__name__}\n{report}", flush=True)
 
     driver_ownership(run)
+    cleanup_failures(run)
     refused_sink_ownership(run)
     diagnostics_are_clean(run)
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
@@ -732,11 +962,20 @@ def cases(driver, noko, directory):
     print("matrix lanes and CLI passed")
 
 
+def optimized_control():
+    """An optimized interpreter is refused before anything runs."""
+    for flags, extra in ((["-O"], {}), ([], {"PYTHONOPTIMIZE": "1"})):
+        done = subprocess.run([sys.executable, "-B", *flags, str(Path(__file__).resolve())], env=dict(os.environ, **extra),
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT)
+        require(done.returncode != 0 and OPTIMIZED.encode() in done.stderr, f"optimized run {flags} {extra}")
+
+
 def main():
     if len(sys.argv) != 5 or sys.argv[1] not in ("model", "run"):
         sys.exit(__doc__)
     first, second = (Path(a).resolve(strict=True) for a in sys.argv[2:4])
     directory = Path(sys.argv[4]).resolve()
+    optimized_control()
     if sys.argv[1] == "model":
         model(first, second, directory)
     else:

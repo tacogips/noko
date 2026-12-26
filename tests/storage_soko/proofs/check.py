@@ -507,13 +507,15 @@ def settle(start, limit, end, grace, signals):
     return None, problems, stop, True
 
 
-def execute(label, cmd, limit, into=None, spawn=subprocess.Popen, end=end_group, grace=CLEANUP_GRACE, opener=open):
+def execute(label, cmd, limit, into=None, spawn=subprocess.Popen, end=end_group, grace=CLEANUP_GRACE, opener=open,
+            counter=COUNTER, capture=True, reader=open):
     """The one owner of a command in this gate. It runs in the foreground and
     writes straight into its own log, between its command line and its status.
     Without a log nothing is started. An interruption or a failed wait is raised
-    again, after the command was ended and the log finished."""
-    COUNTER[0] += 1
-    log = (into or RUN) / f"{COUNTER[0]:02d}-{label}.log"
+    again, after the command was ended and the log finished. The output is read
+    back only on request and only after a confirmed exit; the log always holds it."""
+    counter[0] += 1
+    log = (into or RUN) / f"{counter[0]:02d}-{label}.log"
     outcome, stop = Outcome(None, b"", log, []), None
     problems = outcome.problems
     with Interrupts() as signals:
@@ -531,12 +533,13 @@ def execute(label, cmd, limit, into=None, spawn=subprocess.Popen, end=end_group,
                 problems += late
                 # A reader of its own: the offset of the sink is also the offset
                 # of a command that may still write.
-                try:
-                    with open(log, "rb") as reader:
-                        reader.seek(begun)
-                        outcome.output = reader.read()
-                except OSError as exc:
-                    problems.append(f"log read: {type(exc).__name__}")
+                if capture and outcome.status is not None:
+                    try:
+                        with reader(log, "rb") as back:
+                            back.seek(begun)
+                            outcome.output = back.read()
+                    except OSError as exc:
+                        problems.append(f"log read: {type(exc).__name__}")
                 sink.write(f"\n[exit {outcome.shown()}] log: {log}\n".encode())
                 sink.flush()
         except OSError as exc:
@@ -549,9 +552,10 @@ def execute(label, cmd, limit, into=None, spawn=subprocess.Popen, end=end_group,
     return outcome
 
 
-def run(label, cmd, expect=(0,), timeout=1800, owner=execute):
+def run(label, cmd, expect=(0,), timeout=1800, owner=execute, read=False):
+    """One stage. Its output is returned only with read."""
     started = time.monotonic()
-    result = owner(label, [str(c) for c in cmd], timeout)
+    result = owner(label, [str(c) for c in cmd], timeout, capture=read)
     ok = result.counts(expect)
     EXIT_CODES[label] = result.status
     print(f"{'ok  ' if ok else 'FAIL'} {label}: exit {result.shown()} in {time.monotonic() - started:.1f}s "
@@ -570,8 +574,8 @@ def owner_controls():
     events = []
 
     class Scripted:
-        def __init__(self, sink, waits):
-            sink.write(said)
+        def __init__(self, sink, waits, payload):
+            sink.write(payload)
             sink.flush()
             self.waits = list(waits)
 
@@ -628,22 +632,28 @@ def owner_controls():
     into = RUN / "owner-controls"
     into.mkdir()
     spawned = []
+    # The scripted rows number their own logs; the gate's sequence does not move.
+    sequence = [0]
+    real = COUNTER[0]
+    COUNTER[0] = seeded = real + 7
 
-    def script(*waits, before=lambda: None):
+    def script(*waits, before=lambda: None, payload=said):
         def spawn(cmd, stdout, **_):
             spawned.append(cmd)
             before()
-            return Scripted(stdout, waits)
+            return Scripted(stdout, waits, payload)
         return spawn
 
-    def owned(name, waits, end=taken, before=lambda: None, **more):
+    def owned(name, waits, end=taken, before=lambda: None, payload=said, **more):
         events.clear()
         more.setdefault("into", into)
-        return execute(name, ["scripted", name], 1, spawn=script(*waits, before=before), end=end, grace=1, **more)
+        more.setdefault("counter", sequence)
+        return execute(name, ["scripted", name], 1, spawn=script(*waits, before=before, payload=payload),
+                       end=end, grace=1, **more)
 
-    def retained(log, status):
+    def retained(log, status, payload=said):
         lines = f"$ scripted {log.stem.split('-', 1)[1]}\n".encode()
-        return log.read_bytes() == lines + said + f"\n[exit {status}] log: {log}\n".encode()
+        return log.read_bytes() == lines + payload + f"\n[exit {status}] log: {log}\n".encode()
 
     def waited(first=1):
         """One wait, the signal, then one wait within the grace."""
@@ -653,7 +663,7 @@ def owner_controls():
     def propagated(name, waits, expected, status, **more):
         """The interruption comes out of the owner, after the log was finished."""
         before, printed = len(spawned), io.StringIO()
-        log = into / f"{COUNTER[0] + 1:02d}-{name}.log"
+        log = into / f"{sequence[0] + 1:02d}-{name}.log"
         raised = None
         with contextlib.redirect_stdout(printed):
             try:
@@ -711,13 +721,48 @@ def owner_controls():
     kept, codes, aborted = len(FAILURES), dict(EXIT_CODES), False
     with contextlib.redirect_stdout(io.StringIO()):
         try:
-            run("live", ["scripted"], owner=lambda *_: Outcome(None, b"", into / "live.log", ["exit unconfirmed"], True))
+            run("live", ["scripted"],
+                owner=lambda *_, **__: Outcome(None, b"", into / "live.log", ["exit unconfirmed"], True))
         except SystemExit:
             aborted = True
     del FAILURES[kept:]
     EXIT_CODES.clear()
     EXIT_CODES.update(codes)
     require(aborted, "owner control: a stage may follow a command that still runs")
+
+    reads = []
+
+    def spy(path, mode):
+        reads.append(path)
+        return open(path, mode)
+
+    def stage(name, waits, payload=said, **more):
+        """run() over the owner with scripted children."""
+        def owner(label, cmd, _, capture):
+            return owned(label, waits, capture=capture, reader=spy, payload=payload)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            return run(name, ["scripted", name], owner=owner, **more)
+
+    # More than several buffers of output, as a verbose build writes.
+    verbose = b"".join(b"%06d verbose build output\n" % line for line in range(2000))
+    ok, out = stage("status-only", (0,), payload=verbose)
+    log = into / f"{sequence[0]:02d}-status-only.log"
+    require(ok and out == "" and reads == [] and retained(log, 0, verbose),
+            "owner control: a status-only stage read its log back, or lost it")
+    refused = owned("unconfirmed-read", (None, None), end=refuse, reader=spy)
+    require(reads == [] and refused.output == b"" and retained(refused.log, "unconfirmed"),
+            "owner control: an unconfirmed exit read its log back, or lost it")
+    ok, out = stage("negative", (1,), expect=(1,), read=True)
+    require(ok and out == said.decode() and reads == [into / f"{sequence[0]:02d}-negative.log"],
+            "owner control: a confirmed diagnostic was not read")
+    EXIT_CODES.clear()
+    EXIT_CODES.update(codes)
+
+    require(COUNTER[0] == seeded, "owner control: scripted rows moved the gate's log sequence")
+    following = execute("sequence", ["scripted", "sequence"], 1, into=into, spawn=script(0), end=taken, grace=1)
+    require(following.log.name == f"{seeded + 1:02d}-sequence.log", "owner control: the next log is not consecutive")
+    COUNTER[0] = real
 
 
 def require(cond, what):
@@ -898,7 +943,7 @@ require({"admit_sound", "stop_blocks", "second_start_blocked", "start_sound", "s
         <= set(theorems), "a required theorem is missing")
 prints = "".join(f"#print axioms Storage.{t}\n" for t in theorems)
 (controls / "Axioms.lean").write_text(base + "end Storage\n" + prints)
-ok, out = run("lean-axioms", [".raven/raven", "lean", "prove", controls / "Axioms.lean"])
+ok, out = run("lean-axioms", [".raven/raven", "lean", "prove", controls / "Axioms.lean"], read=True)
 if ok:
     problems = axiom_problems(out, theorems)
     require(not problems, "; ".join(problems))
@@ -911,7 +956,7 @@ for name in LEAN_CONTROLS:
     source = control_source(base, name)
     (controls / f"{name}.lean").write_text(source)
     label = f"lean-control-{name.lower()}"
-    ok, out = run(label, [".raven/raven", "lean", "prove", controls / f"{name}.lean"], expect=(1,))
+    ok, out = run(label, [".raven/raven", "lean", "prove", controls / f"{name}.lean"], expect=(1,), read=True)
     problems = control_problems(name, source, EXIT_CODES[label], out)
     require(ok and not problems, f"the {name} control did not fail on its obligation: {'; '.join(problems)}")
 
@@ -928,7 +973,7 @@ for mode in check_modes.select(("none", "speed")):
     command = ["odin", "test", "odin/storage", "-vet", f"-o:{mode}", ATTR, "-define:ODIN_TEST_THREADS=1",
                "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-out:{RUN}/unit-{mode}"]
     commands.append(f"{mode}: {' '.join(command)}")
-    ok, out = run(f"unit-{mode}", command)
+    ok, out = run(f"unit-{mode}", command, read=True)
     problems = unit_problems(out, STORAGE_TESTS)
     require(ok and not problems, f"unit-{mode}: {'; '.join(problems)}")
 (RUN / "unit-commands.txt").write_text("\n".join(commands) + "\n")
@@ -953,7 +998,8 @@ run("quint-named-runs", ["quint", "test", SPEC, "--match", "_run$", "--backend",
                          "--out-itf", f"{traces}/{{test}}.itf.json"])
 run("quint-invariant", ["quint", "run", SPEC, "--invariant=safe", "--max-samples=1000", "--max-steps=40",
                         "--seed=12345", "--backend", "rust", "--verbosity=1"])
-ok, text = run("raven-simulate", [".raven/raven", "quint", "simulate", SPEC, "safe", "100", "40", "12345"])
+ok, text = run("raven-simulate", [".raven/raven", "quint", "simulate", SPEC, "safe", "100", "40", "12345"],
+               read=True)
 simulated = None
 if ok:
     try:
@@ -1036,7 +1082,7 @@ def build(label, *defines, package="odin/storage/replay", extra=()):
 exe = build("replay")
 if exe and all(p.is_file() for p in named):
     def replayed(label, files):
-        ok, out = run(label, [exe, *files])
+        ok, out = run(label, [exe, *files], read=True)
         problems = replay_problems(out, len(files))
         require(ok and not problems, f"{label}: {'; '.join(problems) or 'the command failed'}")
 
@@ -1054,7 +1100,7 @@ if exe and all(p.is_file() for p in named):
         return path
 
     def diverges(label, program, trace, expected):
-        ok, out = run(label, [program, trace], expect=(1,))
+        ok, out = run(label, [program, trace], expect=(1,), read=True)
         problems = divergence_problems(expected, program, trace, EXIT_CODES[label], out)
         require(ok and not problems, f"{label} was not rejected as expected: {'; '.join(problems)}")
 
