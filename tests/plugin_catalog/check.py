@@ -715,6 +715,7 @@ SUITES = {
         a_step_refuses_scopes_backends_and_long_arguments the_target_digest_changes_with_every_field
         a_serial_intent_round_trips_and_refuses_damage
         recovery_advances_only_a_confirmed_matching_publication
+        a_lost_allocation_refuses_the_whole_document
     """,
     "pluginexec/local": """
         archive_addresses_follow_the_catalog zip_bounds_are_checked
@@ -740,6 +741,8 @@ SUITES = {
         a_lost_release_name_stops_the_discovery
         resolve_reads_two_stores_and_creates_nothing resolve_refuses_every_drift
         resolve_refuses_what_a_step_cannot_confine resolve_releases_all_when_memory_fails
+        a_cut_install_is_reconciled_from_what_was_published
+        recovery_keeps_what_it_cannot_confirm
     """,
     "nodecatalog": """
         test_builtins_are_the_executable_kinds test_query_is_literal_contiguous_bytes

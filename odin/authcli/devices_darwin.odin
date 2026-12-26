@@ -34,7 +34,8 @@ Device_Match :: enum u8 {
 // Select one device by its ID or by the code on its screen. A 43 character ID
 // is taken as it is and is checked later by the store under its lock. A code
 // matches in either letter case and only selects waiting devices, and approved
-// ones too unless waiting_only.
+// ones too unless waiting_only. rows may be a cut page, so noko auth checks only
+// the shape here and lets the store select by code.
 match_device :: proc(rows: []wdl.Device_Row, selector: string, waiting_only: bool) -> (id: [wd.TOKEN_LEN]u8, match: Device_Match) {
 	switch len(selector) {
 	case wd.TOKEN_LEN:
@@ -138,28 +139,19 @@ list_devices :: proc(store: ^wdl.Store, output: Output) -> int {
 	return 0
 }
 
-// The ID of the selected device. A nonzero code means the refusal was reported.
+// Report why a change did not commit. 0 means that it did.
 @(private)
-resolve_device :: proc(store: ^wdl.Store, selector: string, waiting_only: bool) -> (id: [wd.TOKEN_LEN]u8, code: int) {
-	direct, shape := match_device(nil, selector, waiting_only)
-	#partial switch shape {
-	case .Found:
-		return direct, 0
-	case .Malformed:
-		return {}, fail("a device is its 8 character code or its 43 character ID", 2)
+refusal :: proc(selection: wdl.Code_Selection, err: wd.Error) -> int {
+	// The store's failure comes first: it leaves no selection to read.
+	if err == .Store_Unavailable {return fail(DEVICE_UNAVAILABLE, 1)}
+	if selection == .Several {return fail("more than one device shows this code, use the device ID", 1)}
+	#partial switch err {
+	case .None:
+		return 0
+	case .Expired:
+		return fail(DEVICE_MISSING, 1)
 	}
-	list, err := wdl.devices(store, wdl.CLOCK_NOW)
-	if err != .None {return {}, fail(DEVICE_UNAVAILABLE, 1)}
-	defer wdl.release_devices(&list)
-	found, match := match_device(wdl.listed(&list), selector, waiting_only)
-	switch match {
-	case .Found:
-		return found, 0
-	case .Ambiguous:
-		return {}, fail("more than one device shows this code, use the device ID", 1)
-	case .Malformed, .Missing:
-	}
-	return {}, fail(DEVICE_MISSING, 1)
+	return fail(DEVICE_UNAVAILABLE, 1)
 }
 
 // Print one committed change as "<verb> device <id>[ for <user>]". user has at
@@ -179,34 +171,38 @@ write_change :: proc(verb, id, user: string) -> bool {
 	return write_out(strings.to_string(b))
 }
 
+// A code is selected and changed by the store under one write lock, so that the
+// listing limit hides no second device with the same code. selector has the
+// shape of a code or of an ID: run_device refused every other one.
 @(private)
 approve :: proc(store: ^wdl.Store, selector, user: string) -> int {
-	id, code := resolve_device(store, selector, true)
-	if code != 0 {return code}
-	// Decided again under the lock, so a change since the lookup is refused.
-	#partial switch wdl.approve_device(store, string(id[:]), user, wdl.CLOCK_NOW) {
-	case .None:
-	case .Expired:
-		return fail(DEVICE_MISSING, 1)
-	case:
-		return fail(DEVICE_UNAVAILABLE, 1)
+	id: [wd.TOKEN_LEN]u8
+	selection: wdl.Code_Selection
+	err: wd.Error
+	if len(selector) == wd.CODE_LEN {
+		id, selection, err = wdl.approve_code(store, selector, user, wdl.CLOCK_NOW)
+	} else {
+		copy(id[:], selector)
+		err = wdl.approve_device(store, selector, user, wdl.CLOCK_NOW)
 	}
+	if code := refusal(selection, err); code != 0 {return code}
 	if !write_change("Approved", string(id[:]), user) {return fail("the device was approved but writing the result failed", 1)}
 	return 0
 }
 
 @(private)
 revoke :: proc(store: ^wdl.Store, selector: string) -> int {
-	id, code := resolve_device(store, selector, false)
-	if code != 0 {return code}
-	next, err := wdl.withdraw_device(store, string(id[:]), wdl.CLOCK_NOW)
-	#partial switch err {
-	case .None:
-	case .Expired:
-		return fail(DEVICE_MISSING, 1)
-	case:
-		return fail(DEVICE_UNAVAILABLE, 1)
+	id: [wd.TOKEN_LEN]u8
+	selection: wdl.Code_Selection
+	next: wd.Status
+	err: wd.Error
+	if len(selector) == wd.CODE_LEN {
+		id, next, selection, err = wdl.withdraw_code(store, selector, wdl.CLOCK_NOW)
+	} else {
+		copy(id[:], selector)
+		next, err = wdl.withdraw_device(store, selector, wdl.CLOCK_NOW)
 	}
+	if code := refusal(selection, err); code != 0 {return code}
 	verb := "Refused" if next == .Cancelled else "Revoked"
 	if !write_change(verb, string(id[:]), "") {return fail("the device was revoked but writing the result failed", 1)}
 	return 0

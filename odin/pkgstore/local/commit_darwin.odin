@@ -439,11 +439,11 @@ stage_changes :: proc(w: ^Work, store_fd: i32, paths: Paths, plan: Plan, changes
 	for u, i in plan.upserts {
 		c := &changes[i]
 		if !proceed(w, .Stage_Create, i) {return "staging the package failed"}
-		id, created, copied := copy_into(u.candidate.tree, store_fd, c.stage)
-		c.staged, c.stage_id = created, id
-		if !copied {return "staging the package failed"}
 		path := join(paths.store_root, c.stage)
 		if path == "" {return OUT_OF_MEMORY}
+		id, created, copied := copy_into(w, u.candidate.tree, store_fd, c.stage, path)
+		c.staged, c.stage_id = created, id
+		if !copied {return "staging the package failed"}
 		staged, refused := w.services.validate(w.services.ctx, path)
 		if refused != "" {return refused}
 		if staged.digest != u.candidate.digest {return "package changed while staging"}

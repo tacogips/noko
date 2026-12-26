@@ -1,6 +1,7 @@
 // Bounded TOML subset for plugin manifests and the merged plugin config:
 // tables, table arrays, inline tables, arrays, strings, booleans and integers.
-// Anything else refuses. All values live in the caller's arena.
+// Anything else refuses. All values live in the caller's arena. A lost
+// allocation refuses the whole document: a shorter one could drop a denial.
 package pluginexec
 
 import "base:runtime"
@@ -152,7 +153,7 @@ quoted :: proc(r: ^Reader) -> (out: string, ok: bool) {
 				return
 			}
 		}
-		strings.write_byte(&b, c)
+		if strings.write_byte(&b, c) != 1 {return}
 		r.i += 1
 	}
 	return
@@ -190,7 +191,7 @@ toml_value :: proc(r: ^Reader, depth: int) -> (out: Value, ok: bool) {
 			skip_blank(r)
 			if peek(r) == ']' {break}
 			item := toml_value(r, depth + 1) or_return
-			append(&list.items, item)
+			if _, error := append(&list.items, item); error != nil {return}
 			skip_blank(r)
 			if peek(r) == ',' {
 				r.i += 1
@@ -277,7 +278,7 @@ header :: proc(r: ^Reader, root: ^Table) -> (out: ^Table, ok: bool) {
 			item := new_table(r.allocator)
 			if item == nil {return}
 			item.defined = true
-			append(&list.items, Value(item))
+			if _, error := append(&list.items, Value(item)); error != nil {return}
 			current = item
 		} else if found {
 			switch x in existing {
@@ -314,7 +315,8 @@ header :: proc(r: ^Reader, root: ^Table) -> (out: ^Table, ok: bool) {
 // text is copied into the allocator, so the result does not borrow it.
 parse_toml :: proc(text: string, allocator: runtime.Allocator) -> (root: ^Table, ok: bool) {
 	if len(text) > MAX_TOML_BYTES || !utf8.valid_string(text) {return}
-	owned := strings.clone(text, allocator)
+	owned, error := strings.clone(text, allocator)
+	if error != nil || len(owned) != len(text) {return}
 	r := Reader{owned, 0, allocator}
 	root = new_table(allocator)
 	if root == nil {return}

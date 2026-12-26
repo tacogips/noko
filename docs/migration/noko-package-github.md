@@ -79,7 +79,7 @@ Checked locally with git 2.56 (`git archive --format=zip` on an annotated tag): 
 - **G5** Nothing outside the package folder is written, and no link is ever created. A link or special file in the package, or a link or file in its path, refuses the whole package.
 - **G6** Download, entry count, file size, total size, depth and archive directory all have limits.
 - **G7** The store guard is never held during a download. A store that changed meanwhile is refused by the existing byte comparison in `commit`.
-- **G8** Every refusal leaves store, lockfile, receipts and database as they were, and removes the staging folder.
+- **G8** Every refusal leaves store, lockfile, receipts and database as they were, and removes the staging folder. One refusal keeps it: a published download, because nothing tells whether its name still holds that file. The command names the folder (`an unverified directory was left at PATH`) and requires recovery.
 - **G9** No message contains response text or a redirect target.
 
 ## 5. Packages and API
@@ -182,7 +182,7 @@ message :: proc(r: Result, allocator := context.allocator) -> string
 | certificate or TLS | `the connection to GitHub is not trusted` |
 | more than 1 GiB | `the GitHub repository is too large` |
 | part file, nothing published | `cannot write the GitHub download` |
-| file renamed into place, folder not synced (`published`) | `the GitHub download was saved but its folder was not synced; it may be lost in a crash`. The file stays; nothing retries or removes it by name |
+| file renamed into place, folder not synced (`published`) | `the GitHub download was saved but its folder was not synced; it may be lost in a crash`. The file and its staging folder stay; nothing opens, caches, retries or removes them. The store learns this from `Download.published` of the `github_download` service, not from the message |
 | cancelled / memory / unsupported / anything else | `the GitHub download was cancelled` / `out of memory` / `GitHub packages need macOS` / `the GitHub download failed` |
 | archive not readable, no commit, bad CRC | `invalid GitHub archive` |
 | folder absent, link, special file, unsafe name | `unsafe or missing package directory` |

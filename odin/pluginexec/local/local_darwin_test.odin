@@ -164,6 +164,58 @@ project_catalog_and_unconfigured_download_refuse :: proc(t: ^testing.T) {
 	path, named := within(w.env.cwd, ".noko/config.toml")
 	if !testing.expect(t, named && create_file(path, transmute([]u8)config, 0o600)) {return}
 	expect(t, run_plugin({"download", "demo"}, w.env, context.temp_allocator), EXIT_FAILURE, "user-only")
+	lost_configuration_runs_nothing(t)
+}
+
+// Refuse every allocation the configuration is read with, one at a time, in a
+// denial over both layers and in an enrollment that would fetch.
+@(private = "file")
+lost_configuration_runs_nothing :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w, made := make_world(t)
+	if !made {return}
+	defer remove_world(w)
+	publisher: Publisher
+	if !publisher_make(t, &publisher) || !installed(t, w) {return}
+	directory, placed := within(w.env.cwd, ".noko")
+	path, named := within(w.env.cwd, ".noko/config.toml")
+	if !testing.expect(t, placed && named && private_dir(directory)) {return}
+	layer :: proc(t: ^testing.T, path, text: string) -> bool {
+		_ = posix.unlink(cstr(path))
+		return testing.expect(t, create_file(path, transmute([]u8)text, 0o600))
+	}
+
+	Row :: struct {
+		denied, command: string,
+		fetches:         int, // of the healthy run
+		says:            string,
+	}
+	for row in ([2]Row {
+		{"hello", "hello", 0, px.launch_refusal_text(.Denied)},
+		{"", "absent", 1, "refused by the test"},
+	}) {
+		if !write_config(t, w, &publisher, row.denied) {return}
+		if !layer(t, path, "[plugin.exec]\ndenied_commands = [\"hello\", \"other\"]\n" if row.denied != "" else "[plugin.exec]\ndenied_commands = [\"other\"]\n") {return}
+		for at := 0; ; at += 1 {
+			if at > 10_000 {testing.fail_now(t, "the configuration read does not end")}
+			refusal := Fail_At{backing = context.temp_allocator, at = at}
+			faults := Faults{refuse_fetch = true, config_memory = {fail_at_proc, &refusal}}
+			result := run_plugin({"exec", row.command}, fixture_env(w, &faults), context.temp_allocator)
+			said := strings.contains(result.diagnostic, row.says)
+			testing.expect(t, result.code != EXIT_OK && faults.launches == 0, result.diagnostic)
+			if refusal.hits == 0 {
+				testing.expectf(t, said && faults.fetches == row.fetches, "%s", result.diagnostic)
+				testing.expect(t, at > 8)
+				break
+			}
+			testing.expectf(t, result.code == EXIT_FAILURE && !said && faults.fetches == 0, "%s, allocation %d: %s", row.command, at, result.diagnostic)
+		}
+	}
+
+	if !layer(t, path, "[plugin.exec]\nauto_install = false\n") {return}
+	off := Faults{refuse_fetch = true}
+	result := run_plugin({"exec", "absent"}, fixture_env(w, &off), context.temp_allocator)
+	testing.expectf(t, result.code == EXIT_USAGE && off.fetches == 0, "%s", result.diagnostic)
 }
 
 @(private = "file")
@@ -649,6 +701,25 @@ incomplete_lookup_neither_fetches_nor_launches :: proc(t: ^testing.T) {
 	two, ambiguous := run(w, {"exec", "hello"}, 0)
 	testing.expect(t, two.code == EXIT_FAILURE && ambiguous.fetches == 0 && ambiguous.launches == 0)
 	testing.expect(t, strings.contains(two.diagnostic, px.launch_refusal_text(.Ambiguous)), two.diagnostic)
+	// The path, the C name and the bytes of either installed manifest. A match
+	// that was not read must not leave the other one as the only declaration.
+	for admission in 1 ..= 2 {
+		for site in 0 ..< 3 {
+			refusal := Fail_At{backing = context.temp_allocator, at = site}
+			faults := Faults{refuse_fetch = true, lost_admission = admission, lost_read = {fail_at_proc, &refusal}}
+			result := run_plugin({"exec", "hello"}, fixture_env(w, &faults), context.temp_allocator)
+			testing.expect_value(t, refusal.hits, 1)
+			testing.expectf(t, result.code == EXIT_FAILURE && strings.contains(result.diagnostic, LOOKUP_FAILED), "match %d, site %d: %s", admission, site, result.diagnostic)
+			testing.expect(t, faults.fetches == 0 && faults.launches == 0)
+			testing.expect_value(t, faults.acquired, admission - 1)
+			testing.expect_value(t, faults.released, faults.acquired)
+		}
+	}
+	unlisted := Fail_At{backing = context.temp_allocator, at = 2}
+	listing := Faults{lost_admission = 1, lost_read = {fail_at_proc, &unlisted}}
+	list := run_plugin({"exec", "--list"}, fixture_env(w, &listing), context.temp_allocator)
+	testing.expect_value(t, unlisted.hits, 1)
+	testing.expectf(t, list.code == EXIT_FAILURE && list.out == "" && strings.contains(list.diagnostic, LOOKUP_FAILED), "%s", list.diagnostic)
 	// Two stores, then two matches: each collection fails in turn.
 	for at in 1 ..= 4 {
 		result, faults := run(w, {"exec", "hello"}, at)
@@ -947,7 +1018,7 @@ package_manifest :: proc(p: Package) -> string {
 }
 
 @(private = "file")
-signed_index :: proc(p: ^Publisher, packages: []Package) -> []u8 {
+signed_index :: proc(p: ^Publisher, packages: []Package, origin := "http://127.0.0.1:9") -> []u8 {
 	key_hex: [64]u8
 	key_id := strings.clone(reg.digest_hex(p.public[:], &key_hex))
 	b := strings.builder_make()
@@ -960,7 +1031,7 @@ signed_index :: proc(p: ^Publisher, packages: []Package) -> []u8 {
 		signature: [64]u8
 		ed25519.sign(&p.private, transmute([]u8)message, signature[:])
 		if i > 0 {strings.write_byte(&b, ',')}
-		fmt.sbprintf(&b, `{{"name":"%s","archiveURL":"http://127.0.0.1:9/%s.tar","archiveSHA256":"%s","pluginRelease":`, item.id, item.id, archive_pin)
+		fmt.sbprintf(&b, `{{"name":"%s","archiveURL":"%s/%s.tar","archiveSHA256":"%s","pluginRelease":`, item.id, origin, item.id, archive_pin)
 		fmt.sbprintf(&b, `{{"registryId":"local","pluginId":"%s","version":"1.0.0","target":"any","manifestSHA256":"%s",`, item.id, manifest_pin)
 		fmt.sbprintf(&b, `"archiveSHA256":"%s","catalogSerial":1,"manifest":`, archive_pin)
 		json_string(&b, manifest)
@@ -2040,6 +2111,23 @@ a_lost_release_name_stops_the_discovery :: proc(t: ^testing.T) {
 			}
 			// The arena and its start at the least, then what the reader builds.
 			testing.expect(t, fired > 2)
+		}
+	}
+
+	// An HTTPS archive of a loopback catalog is served by a mirror address that
+	// is built here. Without it either match is unread, not refused.
+	mirrored := signed_index(&publisher, {remote, extra, twin}, "https://downloads.example.test")
+	whole := Faults{catalog_index = mirrored}
+	if !balanced(t, w, {"exec", "hello"}, &whole, EXIT_FAILURE, px.launch_refusal_text(.Ambiguous), 6) {return}
+	for candidate in ([2]int{1, 3}) {
+		refusal := Fail_At{backing = context.temp_allocator, at = 0}
+		short := Faults{catalog_index = mirrored, catalog_archive = release_archive(package_manifest(twin)), lost_offer = candidate, lost_mirror = {fail_at_proc, &refusal}}
+		if !balanced(t, w, {"exec", "hello"}, &short, EXIT_FAILURE, LOOKUP_FAILED, candidate == 1 ? 0 : 4) {return}
+		testing.expect_value(t, refusal.hits, 1)
+		testing.expect(t, short.archive_fetches == 0 && short.launches == 0)
+		for id in ([2]string{".noko/plugins/installed/remote", ".noko/plugins/installed/twin"}) {
+			path, placed := within(w.env.home, id)
+			testing.expect(t, placed && !exists(path), id)
 		}
 	}
 

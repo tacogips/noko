@@ -65,6 +65,8 @@ Still open are `checkout`, `install`, `install --locked`, `update`, `remove`, `c
 
 A process killed during archive validation can leave its private `noko-validate.` staging folder under `TMPDIR`.
 
+The local package store records the name of every private directory before making it. When the first lookup, open or identity read of a new staging folder or copied tree fails, nothing is copied or removed, the command requires recovery and names the path: `an unverified directory was left at PATH`. Check what is there and remove it by hand. The replay of an installed package copies it into a folder inside a private staging folder; when that copy cannot be identified the whole staging folder is kept.
+
 Claiming these verbs changes two older assertions. `tests/local_package_contracts` now uses `frobnicate` as the unclaimed verb and expects `install` to be claimed.
 
 ## Test contract update and exclusions

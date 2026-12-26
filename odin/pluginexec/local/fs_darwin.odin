@@ -132,19 +132,38 @@ Read_Status :: enum u8 {
 	Ok,
 	Missing,
 	Unsafe,
+	Lost, // no memory for the name or the bytes: nothing is known of the file
 }
 
 // A single-link regular file of the caller that no one else can write. Missing
 // is only said of the whole path: an empty, cut or unterminated one, as a lost
-// allocation leaves behind, is Unsafe.
+// allocation of the caller leaves behind, is Unsafe.
 @(private)
 read_file :: proc(path: string, limit: int, allocator := context.allocator) -> (data: []u8, mode: u32, status: Read_Status) {
 	if path == "" || strings.index_byte(path, 0) >= 0 {return nil, 0, .Unsafe}
 	name, name_error := strings.clone_to_cstring(path, allocator)
-	if name_error != nil || name == nil {return nil, 0, .Unsafe}
+	if name_error != nil || name == nil {return nil, 0, .Lost}
 	fd := posix.open(name, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
 	if fd < 0 {return nil, 0, pxl_errno()^ == ENOENT ? .Missing : .Unsafe}
 	defer posix.close(fd)
+	return read_open(fd, limit, nil, allocator)
+}
+
+// read_file for one name of an open directory. id names the file that was read.
+@(private)
+read_file_at :: proc(dir: posix.FD, leaf: string, limit: int, id: ^Object_Id = nil, allocator := context.allocator) -> (data: []u8, mode: u32, status: Read_Status) {
+	if leaf == "" || strings.index_byte(leaf, 0) >= 0 || strings.index_byte(leaf, '/') >= 0 {return nil, 0, .Unsafe}
+	name, name_error := strings.clone_to_cstring(leaf, allocator)
+	if name_error != nil || name == nil {return nil, 0, .Lost}
+	fd := posix.openat(dir, name, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	if fd < 0 {return nil, 0, pxl_errno()^ == ENOENT ? .Missing : .Unsafe}
+	defer posix.close(fd)
+	return read_open(fd, limit, id, allocator)
+}
+
+// The checked bytes of an open file.
+@(private)
+read_open :: proc(fd: posix.FD, limit: int, id: ^Object_Id, allocator: runtime.Allocator) -> (data: []u8, mode: u32, status: Read_Status) {
 	s: posix.stat_t
 	if posix.fstat(fd, &s) != .OK {return nil, 0, .Unsafe}
 	mode = mode_of(s)
@@ -153,7 +172,7 @@ read_file :: proc(path: string, limit: int, allocator := context.allocator) -> (
 	}
 	if s.st_size < 0 || int(s.st_size) > limit {return nil, 0, .Unsafe}
 	buf, buf_error := make([]u8, int(s.st_size) + 1, allocator)
-	if buf_error != nil || len(buf) != int(s.st_size) + 1 {return nil, 0, .Unsafe}
+	if buf_error != nil || len(buf) != int(s.st_size) + 1 {return nil, 0, .Lost}
 	done := 0
 	for done < len(buf) {
 		// Declared first so the conversion does not type `len` as uint.
@@ -168,7 +187,53 @@ read_file :: proc(path: string, limit: int, allocator := context.allocator) -> (
 		done += int(n)
 	}
 	if done != int(s.st_size) {return nil, 0, .Unsafe}
+	if id != nil {id^ = object_id(s)}
 	return buf[:done], mode, .Ok
+}
+
+// One directory below an open one, never through a link. The caller closes fd.
+@(private)
+dir_at :: proc(parent: posix.FD, leaf: string) -> (fd: posix.FD, ok: bool) {
+	if leaf == "" || leaf == "." || leaf == ".." || strings.index_byte(leaf, 0) >= 0 || strings.index_byte(leaf, '/') >= 0 {return -1, false}
+	name, name_error := strings.clone_to_cstring(leaf)
+	if name_error != nil || name == nil {return -1, false}
+	fd = posix.openat(parent, name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	return fd, fd >= 0
+}
+
+// The directory at an absolute canonical path, reached one component at a time
+// so that none is followed through a link. The caller closes fd.
+@(private)
+open_bound_dir :: proc(path: string) -> (fd: posix.FD, ok: bool) {
+	if len(path) < 2 || path[0] != '/' {return -1, false}
+	current := posix.open("/", {.DIRECTORY, .CLOEXEC})
+	if current < 0 {return -1, false}
+	rest := path[1:]
+	for rest != "" {
+		slash := strings.index_byte(rest, '/')
+		part := rest if slash < 0 else rest[:slash]
+		rest = "" if slash < 0 else rest[slash + 1:]
+		next, opened := dir_at(current, part)
+		posix.close(current)
+		if !opened {return -1, false}
+		current = next
+	}
+	return current, true
+}
+
+// Both descriptors name one object.
+@(private)
+same_object :: proc(a, b: posix.FD) -> bool {
+	x, y: posix.stat_t
+	return posix.fstat(a, &x) == .OK && posix.fstat(b, &y) == .OK && object_id(x) == object_id(y)
+}
+
+// path still leads to the directory held as fd.
+@(private)
+still_at :: proc(path: string, fd: posix.FD) -> bool {
+	now := open_bound_dir(path) or_return
+	defer posix.close(now)
+	return same_object(now, fd)
 }
 
 @(private)
@@ -432,6 +497,58 @@ list_directory :: proc(dir: string, walk: ^Walk, allocator: runtime.Allocator) -
 	return listed, true
 }
 
+// list_directory for an open directory. The names are released with drop_names.
+@(private)
+list_at :: proc(dir: posix.FD, allocator := context.allocator) -> (names: [dynamic]string, ok: bool) {
+	// Its own open file, so the read position of dir is not shared.
+	fd := posix.openat(dir, ".", {.DIRECTORY, .CLOEXEC})
+	if fd < 0 {return}
+	stream := posix.fdopendir(fd)
+	if stream == nil {
+		posix.close(fd)
+		return
+	}
+	listed := make([dynamic]string, allocator)
+	complete := read_names(stream, nil, &listed)
+	closed := posix.closedir(stream) == .OK
+	if !complete || !closed {
+		drop_names(listed)
+		return
+	}
+	slice.sort(listed[:])
+	return listed, true
+}
+
+// read_tree below an open directory, every name opened relative to it.
+// lifetime: files, paths and listings live in context.allocator, which the
+// caller resets with the operation.
+@(private)
+collect_at :: proc(dir: posix.FD, prefix: string, depth: int, out: ^[dynamic]Tree_File, total: ^int) -> bool {
+	if depth > MAX_TREE_DEPTH {return false}
+	names := list_at(dir) or_return
+	for leaf in names {
+		relative := leaf
+		if prefix != "" {relative = walk_path(prefix, leaf) or_return}
+		name, name_error := strings.clone_to_cstring(leaf)
+		if name_error != nil || name == nil {return false}
+		s: posix.stat_t
+		if posix.fstatat(dir, name, &s, {.SYMLINK_NOFOLLOW}) != .OK {return false}
+		if mode_of(s) & TYPE_MASK == TYPE_DIR {
+			child := dir_at(dir, leaf) or_return
+			complete := collect_at(child, relative, depth + 1, out, total)
+			posix.close(child)
+			if !complete {return false}
+			continue
+		}
+		data, mode, status := read_file_at(dir, leaf, MAX_TREE_BYTES)
+		if status != .Ok || len(out) >= MAX_TREE_FILES {return false}
+		total^ += len(data)
+		if total^ > MAX_TREE_BYTES || !px.valid_relative_path(relative) {return false}
+		if _, append_error := append(out, Tree_File{relative, mode & 0o100 != 0, data}); append_error != nil {return false}
+	}
+	return true
+}
+
 // list_directory for a caller whose allocator ends the whole operation.
 // lifetime: the names live in the walk's allocator.
 @(private)
@@ -623,6 +740,28 @@ install_facts :: proc(files: []Tree_File, manifest: ^px.Manifest, with_tree: boo
 lock :: proc(path: string) -> (fd: posix.FD, ok: bool) {
 	fd = posix.open(cstr(path), {.CREAT, .RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600))
 	if fd < 0 {return -1, false}
+	return wait_lock(fd)
+}
+
+// lock for an existing regular file of an open directory. Nothing is created.
+@(private)
+lock_at :: proc(dir: posix.FD, leaf: string) -> (fd: posix.FD, ok: bool) {
+	name, name_error := strings.clone_to_cstring(leaf)
+	if name_error != nil || name == nil {return -1, false}
+	fd = posix.openat(dir, name, {.RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	if fd < 0 {return -1, false}
+	s: posix.stat_t
+	if posix.fstat(fd, &s) != .OK || mode_of(s) & TYPE_MASK != TYPE_FILE {
+		posix.close(fd)
+		return -1, false
+	}
+	return wait_lock(fd)
+}
+
+// Lock the open file, waiting about ten seconds at most. A refusal closes it.
+@(private)
+wait_lock :: proc(open: posix.FD) -> (fd: posix.FD, ok: bool) {
+	fd = open
 	LOCK_EXCLUSIVE_NONBLOCKING :: 2 | 4
 	for _ in 0 ..< 2000 {
 		if pxl_flock(i32(fd), LOCK_EXCLUSIVE_NONBLOCKING) == 0 {return fd, true}

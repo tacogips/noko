@@ -1,10 +1,10 @@
 #+build darwin
 // Staged replacement of one private file: the catalog serial watermark, the
-// plugin index and a verified sidecar. Each is written into a private holder
+// plugin index, a verified sidecar or receipt and a serial intent. Each is written into a private holder
 // below the folder of the file it replaces and known by the identity read from
 // its open descriptor. Nothing is moved out of or removed from the holder unless
 // it still is that file, and neither capture replaces what holds its
-// destination. The serial is staged before any tree changes and renamed only
+// destination; an intent never replaces another one. The serial is staged before any tree changes and renamed only
 // after the index names the plugin.
 package pluginexec_local
 
@@ -13,13 +13,13 @@ import "core:sys/posix"
 import "../../renameexcl"
 
 @(private)
-Staged_Kind :: enum u8 {Serial, Index, Sidecar}
+Staged_Kind :: enum u8 {Serial, Index, Sidecar, Intent}
 
 @(private)
-HOLDER_PREFIX := [Staged_Kind]string{.Serial = "/.serial.", .Index = "/.index.", .Sidecar = "/.sidecar."}
+HOLDER_PREFIX := [Staged_Kind]string{.Serial = "/.serial.", .Index = "/.index.", .Sidecar = "/.sidecar.", .Intent = "/.intent."}
 // How a diagnostic names the file.
 @(private)
-STAGED_NOUN := [Staged_Kind]string{.Serial = "catalog serial", .Index = "plugin index", .Sidecar = "verified release"}
+STAGED_NOUN := [Staged_Kind]string{.Serial = "catalog serial", .Index = "plugin index", .Sidecar = "verified release", .Intent = "serial intent"}
 @(private)
 HOLDER_RANDOM :: "XXXXXXXX"
 @(private)
@@ -73,6 +73,8 @@ stage_test :: proc(kind: Staged_Kind, fault: ^Faults) -> (out: Stage_Test) {
 		out = {fault.index_stage, .Index_Holder, .Index_Opened}
 	case .Sidecar:
 		out = {fault.sidecar_stage, .Sidecar_Holder, .Sidecar_Opened}
+	case .Intent:
+		out = {step = fault.intent_stage}
 	}
 	return
 }
@@ -178,7 +180,12 @@ commit_file :: proc(s: ^Session, staged: ^Staged_File, refuse_rename := false, r
 	// What was captured is what goes public, whatever took the first name since.
 	if !is_object(staged.holder, COMMIT_LEAF, staged.id) {return .Lost}
 	if refuse_rename {return .Refused}
-	if posix.renameat(staged.holder, COMMIT_LEAF, staged.home, staged.target) != .OK {return .Refused}
+	if staged.kind == .Intent {
+		// A pending intent is someone's evidence and stays.
+		if !renameexcl.rename(staged.holder, COMMIT_LEAF, staged.home, staged.target) {return .Refused}
+	} else if posix.renameat(staged.holder, COMMIT_LEAF, staged.home, staged.target) != .OK {
+		return .Refused
+	}
 	// The stage is the target now and is never removed.
 	staged.leaf = nil
 	if !is_object(staged.home, staged.target, staged.id) {return .Unconfirmed}

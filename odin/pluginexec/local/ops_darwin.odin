@@ -396,7 +396,14 @@ offer_of :: proc(index: []u8, id: string, catalog: Catalog, fault: ^Faults = nil
 		return offer, "plugin release manifest identity mismatch", false
 	}
 	// A refused address is reported before anything is offered, dry runs too.
-	archive, route := archive_address(catalog.url, release.archive_url)
+	mirrors := context.allocator
+	if fault != nil && fault.offers == fault.lost_offer && fault.lost_mirror.procedure != nil {mirrors = fault.lost_mirror}
+	archive, route, lost_address := archive_address(catalog.url, release.archive_url, mirrors)
+	if lost_address {
+		px.destroy_manifest(&manifest)
+		px.destroy_release(&release)
+		return offer, LOOKUP_FAILED, true
+	}
 	if route == .Refused {
 		px.destroy_manifest(&manifest)
 		px.destroy_release(&release)
@@ -520,18 +527,26 @@ Admitted :: struct {
 	digest_ok: bool,
 }
 
-// Read the registered manifest. ok is false when it cannot be parsed at all.
+// Read the registered manifest. ok is false when it cannot be read or parsed,
+// and lost when that is for lack of memory: the record may declare anything.
 // The caller releases the manifest of an admitted record.
 @(private)
 admit :: proc(store: ^Store, record: ^reg.Record, fault: ^Faults = nil) -> (out: Admitted, ok, lost: bool) {
-	data, _, status := read_file(join(record.root_path, MANIFEST_NAME), MAX_SOURCE_MANIFEST)
-	if status != .Ok {return}
 	// lifetime: outlives the parse.
 	parsing: px.Reader_Memory
+	reads := context.allocator
 	if fault != nil {
 		fault.admissions += 1
-		if fault.admissions == fault.lost_admission {parsing.fail_at = fault.lost_manifest_at}
+		if fault.admissions == fault.lost_admission {
+			parsing.fail_at = fault.lost_manifest_at
+			if fault.lost_read.procedure != nil {reads = fault.lost_read}
+		}
 	}
+	path, joined := walk_path(record.root_path, MANIFEST_NAME, reads)
+	if !joined {return out, false, true}
+	data, _, status := read_file(path, MAX_SOURCE_MANIFEST, reads)
+	if status == .Lost {return out, false, true}
+	if status != .Ok {return}
 	manifest, parsed := px.parse_manifest(string(data), &parsing)
 	if parsing.lost {
 		px.destroy_manifest(&manifest)
@@ -539,7 +554,8 @@ admit :: proc(store: ^Store, record: ^reg.Record, fault: ^Faults = nil) -> (out:
 	}
 	if !parsed {return}
 	held(fault, &manifest)
-	return Admitted{store, record, manifest, hex_of(data) == record.digest}, true, false
+	digest: [DIGEST_BYTES]u8
+	return Admitted{store, record, manifest, reg.digest_hex(data, &digest) == record.digest}, true, false
 }
 
 // The bytes of one executable, only while they match the recorded digest.
@@ -625,7 +641,8 @@ plugin_action :: proc(s: ^Session, r: ^px.Plugin_Request, config: Config, home_r
 	for &store in stores_of(&set) {
 		record := find_record(&store, r.plugin) or_continue
 		if !record.enabled {return fail(s, px.launch_refusal_text(.Disabled))}
-		admitted, parsed, _ := admit(&store, record, s.env.fault)
+		admitted, parsed, lost := admit(&store, record, s.env.fault)
+		if lost {return fail(s, LOOKUP_FAILED)}
 		if !parsed {return fail(s, px.launch_refusal_text(.Manifest_Drift))}
 		if _, declared := px.find_action(&admitted.manifest, r.name); declared {
 			if !collected(s.env.fault) {
@@ -664,7 +681,9 @@ list_commands :: proc(s: ^Session, stores: []Store) -> int {
 	for &store in stores {
 		for &record in store.document.records {
 			if !record.enabled {continue}
-			admitted, parsed, _ := admit(&store, &record, s.env.fault)
+			admitted, parsed, lost := admit(&store, &record, s.env.fault)
+			// A list without its commands would read as complete.
+			if lost {return fail(s, LOOKUP_FAILED)}
 			// The names are copied out, so every listed manifest ends here.
 			defer release_manifest(s.env.fault, &admitted.manifest)
 			refusal := px.Launch_Refusal.Manifest_Drift

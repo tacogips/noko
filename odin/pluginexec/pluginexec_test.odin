@@ -1,6 +1,7 @@
 #+test
 package pluginexec
 
+import "base:runtime"
 import "core:mem"
 import "core:crypto/ed25519"
 import "core:strings"
@@ -345,5 +346,56 @@ recovery_advances_only_a_confirmed_matching_publication :: proc(t: ^testing.T) {
 				testing.expectf(t, got == .Blocked && at == 0, "%v recorded %d gap %d: %v %d", scope, recorded, part, got, at)
 			}
 		}
+	}
+}
+
+// Refuses the allocation numbered at, counted from one.
+@(private = "file")
+Refusing :: struct {
+	backing:  runtime.Allocator,
+	at, seen: int,
+	hit:      bool,
+}
+
+@(private = "file")
+refusing_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	r := (^Refusing)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		r.seen += 1
+		if r.seen == r.at {
+			r.hit = true
+			return nil, .Out_Of_Memory
+		}
+	}
+	return r.backing.procedure(r.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// A document that lost any allocation is refused: a shorter string or list
+// would still read as a policy with fewer denials.
+@(test)
+a_lost_allocation_refuses_the_whole_document :: proc(t: ^testing.T) {
+	TEXT :: "[plugin.exec]\ndenied_commands = [\"hello loud\", 'other']\nauto_install = false\n" +
+		"[plugin.catalog]\nurl = \"http://127.0.0.1:9/i\"\nrow = {x = 1, y = \"two\"}\n[[plugin.rows]]\nname = \"r\"\n"
+	defer free_all(context.temp_allocator)
+	for at := 1; ; at += 1 {
+		if at > 1000 {testing.fail_now(t, "the parse does not end")}
+		r := Refusing{backing = context.temp_allocator, at = at}
+		root, ok := parse_toml(TEXT, {refusing_proc, &r})
+		if r.hit {
+			testing.expectf(t, !ok, "allocation %d", at)
+			continue
+		}
+		plugin, _ := lookup_table(root, "plugin")
+		exec, _ := lookup_table(plugin, "exec")
+		value, _ := lookup(exec, "denied_commands")
+		list, is_list := value.(^List)
+		if !testing.expect(t, ok && is_list && len(list.items) == 2) {return}
+		testing.expect_value(t, list.items[0].(string), "hello loud")
+		testing.expect_value(t, list.items[1].(string), "other")
+		// The copy of the text, five tables, two lists and five quoted strings
+		// at the least.
+		testing.expect(t, at > 13)
+		return
 	}
 }

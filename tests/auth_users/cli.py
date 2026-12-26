@@ -14,9 +14,11 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
+import time
 
 ORIGIN = "http://localhost:8787"
 USAGE = b"Usage: noko auth <invite|users|revoke-user|revoke-key|devices|approve-device|revoke-device>\n"
@@ -462,7 +464,106 @@ def failures_and_concurrency(binary, work):
     check(len(many.state()["invitations"]) == len(names), "a parallel invitation was lost")
 
 
-CASES = (help_and_grammar, origins, listing_and_revocation, stored_records, configuration, failures_and_concurrency)
+# The device store's own schema, word for word: any other definition is refused.
+DEVICE_SCHEMA = (
+    "CREATE TABLE device_meta (id INTEGER PRIMARY KEY CHECK (id = 1), origin TEXT NOT NULL, last_now_sec INTEGER NOT NULL)",
+    "CREATE TABLE devices (device_id TEXT PRIMARY KEY, secret_sha256 BLOB NOT NULL, code TEXT NOT NULL, created_at_sec INTEGER NOT NULL, expires_at_sec INTEGER NOT NULL, status INTEGER NOT NULL, user_name TEXT, revoked INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE device_starts (id INTEGER PRIMARY KEY AUTOINCREMENT, started_at_sec INTEGER NOT NULL)",
+    "CREATE INDEX devices_by_status ON devices(status, expires_at_sec)",
+    "CREATE INDEX devices_used ON devices(created_at_sec DESC, device_id) WHERE status = 2 AND revoked = 0 AND user_name IS NOT NULL",
+)
+PENDING, AUTHORIZED, CONSUMED = 0, 1, 2
+LISTED = 1024
+
+
+def shared_device_codes(binary, work):
+    case = Case(binary, work, "device-codes")
+    case.invite("kim")
+    root = mkdir(case.root / "device-auth")
+    case.env["NOKO_DEVICE_AUTH_ROOT"] = str(root)
+    database = root / "device_auth.sqlite"
+    put(database, b"")
+    now = int(time.time())
+
+    def row(name, code, age, status=PENDING, life=3600, user=None):
+        return (digest(name), hashlib.sha256(name.encode()).digest(), code, now - age, now + life, status, user)
+
+    # Long lived, so that nothing below depends on how fast this case runs. Every
+    # "old" row is behind more newer used rows than one listing holds.
+    rows = [
+        row("old-twin", "TWINCODE", 3000),
+        row("old-solo", "SOLOCODE", 3000),
+        row("old-expired", "GONECODE", 3000, life=-10),
+        row("old-stale-twin", "LIVECODE", 3000, life=-10),
+    ]
+    rows += [row(f"used-{n}", "USEDCODE", 2000 - n, status=CONSUMED, user="kim") for n in range(LISTED)]
+    rows += [row("new-live", "LIVECODE", 200), row("new-twin", "TWINCODE", 100)]
+    with sqlite3.connect(database) as db:
+        for statement in DEVICE_SCHEMA:
+            db.execute(statement)
+        db.execute("INSERT INTO device_meta(id, origin, last_now_sec) VALUES(1, ?, 0)", (ORIGIN,))
+        db.execute("PRAGMA application_id=1313097046")
+        db.execute("PRAGMA user_version=1")
+        db.executemany("INSERT INTO devices(device_id, secret_sha256, code, created_at_sec, expires_at_sec, status, user_name)"
+                       " VALUES(?, ?, ?, ?, ?, ?, ?)", rows)
+    db.close()
+
+    def records():
+        db = sqlite3.connect(database)
+        try:
+            return db.execute("SELECT * FROM devices ORDER BY device_id").fetchall()
+        finally:
+            db.close()
+
+    def refused(message):
+        return b"noko auth: " + message + b"\n"
+
+    missing = refused(b"device not found, expired or already answered")
+    several = refused(b"more than one device shows this code, use the device ID")
+
+    before = records()
+    case.expect(["approve-device", "--", "twincode", "kim"], 1, err=several)
+    case.expect(["revoke-device", "--", "TWINCODE"], 1, err=several)
+    case.expect(["approve-device", "--", "GONECODE", "kim"], 1, err=missing)
+    case.expect(["revoke-device", "--", "gonecode"], 1, err=missing)
+    case.expect(["revoke-device", "--", "USEDCODE"], 1, err=missing, label="a used device needs its ID")
+    check(records() == before, "a refusal changed a device")
+
+    # One match, also behind the listing limit, and beside an expired twin.
+    solo, live = digest("old-solo"), digest("new-live")
+    case.expect(["approve-device", "--", "SoloCode", "kim"], 0, f"Approved device {solo} for kim\n".encode())
+    case.expect(["revoke-device", "--", "solocode"], 0, f"Revoked device {solo}\n".encode())
+    case.expect(["revoke-device", "--", "livecode"], 0, f"Refused device {live}\n".encode())
+
+    # IDs are unaffected by a shared code, including a used one.
+    twin, used = digest("old-twin"), digest("used-0")
+    case.expect(["approve-device", "--", twin, "kim"], 0, f"Approved device {twin} for kim\n".encode())
+    case.expect(["revoke-device", "--", "twincode"], 1, err=several)
+    case.expect(["revoke-device", "--", used], 0, f"Revoked device {used}\n".encode())
+
+    code, out, err = case.run("devices", "--output", "json")
+    check(code == 0 and err == b"", f"devices: exit {code} stderr {err[:400]!r}")
+    listed = json.loads(out)
+    check(listed["truncated"] is True and len(listed["devices"]) == LISTED, "the listing is not cut")
+    check(listed["devices"][0]["id"] == digest("new-twin"), "the listing is not newest first")
+    check(all(device["id"] != twin for device in listed["devices"]), "the older match is listed")
+    code, out, err = case.run("devices")
+    check(code == 0 and err == refused(b"more devices exist than are shown"), f"devices text: exit {code} stderr {err[:400]!r}")
+
+    # A damaged matching row is a store failure, not a missing device.
+    with sqlite3.connect(database) as db:
+        db.execute("INSERT INTO devices(device_id, secret_sha256, code, created_at_sec, expires_at_sec, status)"
+                   " VALUES('short', ?, 'HURTCODE', ?, ?, 0)", (bytes(32), now - 3000, now + 3600))
+    db.close()
+    before = records()
+    unavailable = refused(b"device store unavailable")
+    case.expect(["approve-device", "--", "HURTCODE", "kim"], 1, err=unavailable)
+    case.expect(["revoke-device", "--", "HURTCODE"], 1, err=unavailable)
+    check(records() == before, "a failed store changed a device")
+
+
+CASES = (help_and_grammar, origins, listing_and_revocation, stored_records, configuration, failures_and_concurrency,
+         shared_device_codes)
 
 
 def main(argv):

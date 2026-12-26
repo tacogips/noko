@@ -33,6 +33,7 @@ Install_Point :: enum u8 {
 	Index_Opened, // the index stage exists and nothing is written to it
 	Sidecar_Holder,
 	Sidecar_Opened,
+	Store_Bound, // a reconciliation holds its store and has not read it
 }
 
 // How a test breaks the lookup of the locked root. Zero breaks nothing.
@@ -101,6 +102,15 @@ Faults :: struct {
 	lost_offer, lost_admission:        int,
 	lost_release_at, lost_manifest_at: int,
 	offers, admissions:                int,
+	// When set, the mirror address of the lost_offer-th offer and the path, C
+	// name and bytes of the lost_admission-th installed manifest come from here,
+	// and everything the configuration is read with comes from config_memory.
+	lost_mirror, lost_read:            runtime.Allocator,
+	config_memory:                     runtime.Allocator,
+	intent_stage:                      Create_Fault, // fail that step of staging an intent
+	recover_sync:                      bool, // a reconciliation cannot sync a store
+	clear_sync:                        bool, // the removal of an intent is not synced
+	recover_reads:                     int, // installed folders a reconciliation opened
 }
 
 // out and diagnostic are owned. Release with destroy_result.
