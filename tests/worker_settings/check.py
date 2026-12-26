@@ -118,12 +118,12 @@ def main():
         text = run(f"test-{mode}",
                    ["odin", "test", "tests/worker_settings", "-vet", option, "-define:ODIN_TEST_THREADS=1",
                     "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-define:ODIN_TEST_NAMES={qualified}",
-                    f"-out:{work}/test-{mode}"], timeout=600)
+                    f"-out:{work}/test-{mode}"])
         if not re.search(rf"Finished {len(TESTS)} tests\b", text):
             sys.exit(f"{mode} did not finish {len(TESTS)} tests")
         run(f"consumer-build-{mode}", ["odin", "build", "tests/worker_settings/consumer", "-vet", option,
                                        f"-out:{work}/consumer-{mode}"])
-        run(f"consumer-{mode}", [f"{work}/consumer-{mode}"], timeout=60)
+        run(f"consumer-{mode}", [f"{work}/consumer-{mode}"])
 
     traces.mkdir()
     (traces / "seeded").mkdir()
@@ -191,7 +191,7 @@ def main():
         binaries.append(work / mode / "noko")
     fixtures = work / "http"
     fixtures.mkdir()
-    print(run("http", ["python", "-B", "tests/local_web/workers.py", fixtures, *binaries], timeout=600), end="")
+    print(run("http", ["python", "-B", "tests/local_web/workers.py", fixtures, *binaries]), end="")
     print("worker-settings gate ok; logs", logs)
 
 

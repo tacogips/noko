@@ -328,7 +328,12 @@ def run_binary(binary):
             check(tok not in blob and mc.WORK.name not in blob and str(c.claude) not in blob and "canary" not in blob.lower(),
                   f"{tag}: no token, path or canary in any output")
     finally:
-        mc.cleanup()
+        # Owners started through lp.spawn must not survive a failed case.
+        try:
+            if lp.drain():
+                check(False, "an owner process outlived its case")
+        finally:
+            mc.cleanup()
     print(f"{tag}: {len(FAILURES) - before} failures")
 
 

@@ -36,7 +36,7 @@ AUDIT = re.compile(r"axiom audit ok: .*\([0-9]+ declarations, [1-9][0-9]* theore
                    r"only propext/Classical.choice/Quot.sound\)")
 PROC = re.compile(r"\s*([A-Za-z_]\w*)\s*::\s*proc\(t: \^testing\.T\)")
 QUICK_UNIT = tuple(f"unit_check ok odin/{package} none {count} tests" for package, count in
-                   (("runstate", 14), ("runhost", 49), ("runstore", 11), ("flowplan/local", 10)))
+                   (("runstate", 14), ("runhost", 50), ("runstore", 11), ("flowplan/local", 10)))
 
 
 class Failure(Exception):
@@ -80,7 +80,7 @@ def require_selected(path):
         match = PROC.match(lines[i + 1]) if i + 1 < len(lines) else None
         if not match:
             raise Failure(f"{path.name}:{i + 1}: @(test) without a test procedure")
-        found[f"flowrun.{match.group(1)}"] += 1
+        found[f"flowcore.{match.group(1)}"] += 1
     wrong = [name for name in FOCUSED if found[name] != 1]
     if wrong or len(set(FOCUSED)) != len(FOCUSED):
         raise Failure(f"{path.name}: selected tests missing or duplicated: {wrong}")
@@ -142,7 +142,7 @@ class Executor:
             if sorted(found) != sorted(QUICK_UNIT):
                 raise Failure(f"counted unit results differ: {found}")
         elif step.kind == "focused":
-            require_selected(self.root / "odin/flowrun/window_test.odin")
+            require_selected(self.root / "odin/flowcore/window_test.odin")
             # command has already refused a nonzero exit status.
             found = test_completion.problem(self.command(step, capture=True), len(FOCUSED), 0)
             if found:

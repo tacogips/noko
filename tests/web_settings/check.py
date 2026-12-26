@@ -121,7 +121,7 @@ def main():
                        f"-out:{work}/{package}-{mode}"]
             if directory == STORE:
                 command.append(f"-define:WEBSETTINGS_TEST_ROOT={private('store-root-' + mode)}")
-            text = run(f"test-{package}-{mode}", command, timeout=900)
+            text = run(f"test-{package}-{mode}", command)
             if not re.search(rf"Finished {len(names)} tests\b", text):
                 sys.exit(f"{package} {mode} did not finish {len(names)} tests")
 
@@ -193,7 +193,7 @@ def main():
                              f"-out:{work}/{mode}/noko"])
         binaries.append(work / mode / "noko")
     fixtures = private("http")
-    print(run("http", ["python", "-B", "tests/web_settings/journey.py", fixtures, *binaries], timeout=600), end="")
+    print(run("http", ["python", "-B", "tests/web_settings/journey.py", fixtures, *binaries]), end="")
     print("web-settings gate ok; logs", logs)
 
 

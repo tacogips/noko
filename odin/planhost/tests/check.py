@@ -270,8 +270,9 @@ def differential():
     cli(binp, "run-bare-usage", ["workflow", "run"], 2, b"", b"noko: workflow run: usage\n")
     cli(binp, "validate-help", ["workflow", "validate", "--help"], 0,
         b"usage: noko workflow validate [--check-agent] --file FILE\nValidate one versioned local workflow file at FILE. On success prints one compact line with revision, instance and maxIssues. Admission is the same decision used by inspect, run and serve.\n", b"")
+    # Expected text: odin/flowgraph/tests/workflow_help.golden.
     cli(binp, "workflow-help-preserved", ["workflow", "--help"], 0,
-        (ROOT / "odin/flowrun/tests/workflow_help.golden").read_bytes(), b"")
+        (ROOT / "odin/flowgraph/tests/workflow_help.golden").read_bytes(), b"")
     # The debug binary agrees on the headline surfaces.
     if len(binaries) > 1:
         cli(binaries["debug"], "validate-debug", ["workflow", "validate", "--file", fan], 0, validate_line, b"")

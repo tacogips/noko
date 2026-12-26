@@ -243,7 +243,9 @@ def run(noko, work):
             check(result.returncode == 0 and result.stdout != b"", f"noko {' '.join(form)}", shown(result))
 
     long_help, short_help = call("workflow", "--help"), call("workflow", "-h")
-    check(long_help.returncode == 0 and long_help.stderr == b"", "workflow --help", shown(long_help))
+    golden = (ROOT / "odin/flowgraph/tests/workflow_help.golden").read_bytes()
+    check((long_help.returncode, long_help.stdout, long_help.stderr) == (0, golden, b""),
+          "workflow --help equals odin/flowgraph/tests/workflow_help.golden", shown(long_help))
     check((short_help.returncode, short_help.stdout, short_help.stderr) == (0, long_help.stdout, b""),
           "workflow -h equals --help", shown(short_help))
     missing = [name for name in ACTIONS if f"\n  {name} ".encode() not in long_help.stdout]

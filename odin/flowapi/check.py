@@ -475,7 +475,9 @@ def stage_cli():
         rc, out, err = cli(exe, ["workflow", "inspect", str(RUN / "fx" / "absent.json")], b"")
         expect((rc, out, err) == (1, "", "noko: workflow: io\n"), f"{mode} inspect error: {(rc, out, err)!r}", failures)
         rc, out, err = cli(exe, ["workflow", "--help"], b"")
-        expect(rc == 0 and out.startswith("usage: noko workflow inspect FILE\n"), f"{mode} workflow help", failures)
+        workflow_help = (ROOT / "odin/flowgraph/tests/workflow_help.golden").read_bytes().decode("utf-8")
+        expect((rc, out, err) == (0, workflow_help, ""),
+               f"{mode} workflow help differs from odin/flowgraph/tests/workflow_help.golden", failures)
     good = not failures
     say(f"  {'ok  ' if good else 'FAIL'} offline CLI cases ({len(failures)} failures)")
     return good, failures

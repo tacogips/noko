@@ -830,7 +830,7 @@ Do not edit `odin/flowplan`, `odin/flowrun`, `odin/runhost`, `odin/runstore`, `o
 * The three checks of `noko workflow --help` in packages owned by `noko-command-steps`
   (`odin/flowrun/check.py` `stage_preserve`, `odin/flowrun/tests/check.py` and
   `odin/planhost/tests/check.py`) pinned the old text. `noko-p3-units` changed them: each requires
-  exit 0, empty stderr and exactly the bytes of `odin/flowrun/tests/workflow_help.golden`. A change of
+  exit 0, empty stderr and exactly the bytes of `odin/flowgraph/tests/workflow_help.golden`. A change of
   `odin/flowgraph/help.odin` must update that file.
 * Slices that add a top-level command (notion, events and others) must add one guide file,
   one row, one entry in `WORDS` and raise the count 53. Otherwise test 1 of section 9 and the

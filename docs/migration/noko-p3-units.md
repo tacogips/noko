@@ -156,7 +156,7 @@ convert_prepare :: proc(command: wc.Command, working: string, watch: ^Convert_Wa
 `runhost` and `runstore` each keep their own `fullsync`, as today. A shared package for two constants
 would add a dependency without removing the duplicate calls.
 
-New check code: `tests/runhost_select.py` (section 8) and `odin/flowrun/tests/workflow_help.golden`.
+New check code: `tests/runhost_select.py` (section 8) and `odin/flowgraph/tests/workflow_help.golden`.
 
 ## 6. Ownership and failure paths
 
@@ -341,7 +341,7 @@ Work in this order. Line numbers are those of the base commit.
     `tests/runhost_native.py`, this check and the two Odin files contains `NOKO_TEST_FULL_FLUSH` under `odin`,
     `tests`, `scripts` and `mise.toml`.
 15. `docs/migration/noko-parallel-checks.md`: update the table at 187-197 and T14 at 279.
-16. Create `odin/flowrun/tests/workflow_help.golden` from the output of a freshly built `noko workflow --help`. Check
+16. Create `odin/flowgraph/tests/workflow_help.golden` from the output of a freshly built `noko workflow --help`. Check
     size and SHA-256 against section 9 and read it against `odin/flowgraph/help.odin` before accepting it. If they differ,
     stop and find out why. The three sites of section 2.7 compare exit 0, these exact bytes and empty stderr.
     Correct section 12 of `docs/migration/noko-help.md`.

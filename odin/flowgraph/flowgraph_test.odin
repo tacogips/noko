@@ -524,6 +524,7 @@ test_command_surface :: proc(t: ^testing.T) {
 		testing.expect_value(t, strings.count(strings.to_string(f.out), convert), 1)
 	}
 	testing.expect(t, strings.has_prefix(HELP_TEXT, "usage: noko workflow ACTION"))
+	testing.expect(t, HELP_TEXT == #load("tests/workflow_help.golden", string), "help differs from tests/workflow_help.golden")
 	// Authored here, not derived from the text: every action of the command.
 	actions := [?]string {
 		"list", "show", "register", "import", "export", "update", "delete", "activate", "deactivate",

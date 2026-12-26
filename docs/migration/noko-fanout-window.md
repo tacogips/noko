@@ -48,7 +48,7 @@ wire bytes and legacy digest vectors. Add no command or alternate decoder.
   and exact counts before admission. Use the same execute body, bridge,
   prompt projection, recovery, usage and driver. Keep the companion paired
   with its plan through release. Reject missing or inconsistent metadata.
-* Put the pure decision kernel in `flowrun/window.odin` and the runner
+* Put the pure decision kernel in `flowcore/window.odin` and the runner
   binding in `flowrun/window_run.odin`. Expose checked decisions to an
   importing replay package. Keep mutation helpers private. Bind at source
   settlement, issue_ready, dispatch, reap and settle in the existing loop.

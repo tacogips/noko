@@ -823,8 +823,9 @@ for args in (["workflow", "serve", "--help"],):
     proc = run(args)
     check((proc.returncode, proc.stdout, proc.stderr) == (0, golden, b""), f"{' '.join(args)}: exact golden bytes")
 proc = run(["workflow", "--help"])
-golden = (HERE / "workflow_help.golden").read_bytes()
-check((proc.returncode, proc.stdout, proc.stderr) == (0, golden, b""), "workflow --help: exact golden bytes")
+workflow_help = (ROOT / "odin/flowgraph/tests/workflow_help.golden").read_bytes()
+check((proc.returncode, proc.stdout, proc.stderr) == (0, workflow_help, b""),
+    "workflow --help: exact bytes of odin/flowgraph/tests/workflow_help.golden")
 
 # ---------------------------------------------------------------------------
 print(f"{checked} checks, {len(failures)} failures")

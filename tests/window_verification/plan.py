@@ -23,7 +23,7 @@ SHARED = frozenset({
     "build:debug", "build:speed",
     "test:flowplan/local:none", "test:flowplan/local:speed",
 })
-FOCUSED = tuple("flowrun." + name for name in (
+FOCUSED = tuple("flowcore." + name for name in (
     "window_room_counts_source_workers_and_join",
     "window_refills_before_the_slowest_sibling_settles",
     "window_empty_has_zero_workers_and_one_join",
@@ -107,9 +107,10 @@ def durable(modes=None):
     modes = selected(modes)
     proof = "odin/runstate/proofs/Window.lean"
     steps = [require("odin/runstate/window.odin"), require("odin/runstate/window_test.odin")]
-    for package, needed in (("runstate", "odin/flowrun"), ("runstore", "odin/runstate")):
+    for package, needed in (("runstate", "odin/flowcore"), ("runstore", "odin/runstate")):
         steps.append(script(f"package boundary {package}", DEPS, f"odin/{package}",
-                            "--require", needed, "--forbid", "odin/flowapi",
+                            "--require", needed, "--forbid", "odin/flowrun",
+                            "--forbid", "odin/adapter", "--forbid", "odin/flowapi",
                             "--forbid", "odin/cmd", "--forbid", "vendor/raven"))
     steps.append(script(f"unit tests counted window ({', '.join(modes)})",
                         "tests/durable_window/unit_check.py", "{work}/window-unit"))
@@ -130,9 +131,10 @@ def durable(modes=None):
 
 def fanout(modes=None):
     modes = selected(modes)
-    steps = [require("odin/flowrun/window.odin"), require("odin/flowrun/window_test.odin")]
+    steps = [require("odin/flowcore/window.odin"), require("odin/flowcore/window_test.odin")]
     for mode in modes:
-        steps += [test("flowrun", mode, label="window", focused=True), test("flowrun", mode),
+        steps += [test("flowcore", mode, label="window", focused=True),
+                  test("flowcore", mode), test("flowrun", mode),
                   test("flowplan", mode), local_test(mode),
                   test("planhost", mode), test("planhost/cli", mode)]
     steps += [
@@ -147,7 +149,7 @@ def fanout(modes=None):
 def quick(modes=None):
     unit = script("unit tests counted window (none)", "tests/durable_window/unit_check.py",
                   "{work}/window-unit", "--debug-only", kind="unit")
-    focused = test("flowrun", "none", label="window", focused=True)
+    focused = test("flowcore", "none", label="window", focused=True)
     return [unit, replace(focused, kind="focused")]
 
 

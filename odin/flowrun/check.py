@@ -485,11 +485,11 @@ class Check:
                      timeout=3600)
         # Byte-exact help routing for the neighbours of `workflow run`.
         proc = subprocess.run([str(binary), "workflow", "--help"], capture_output=True, timeout=60)
-        want = (PKG / "tests" / "workflow_help.golden").read_bytes()
+        want = (ROOT / "odin/flowgraph/tests/workflow_help.golden").read_bytes()
         if proc.returncode == 0 and proc.stdout == want and proc.stderr == b"":
-            self.ok("preserve", "noko workflow --help bytes unchanged")
+            self.ok("preserve", "noko workflow --help equals odin/flowgraph/tests/workflow_help.golden")
         else:
-            self.fail("preserve", f"noko workflow --help changed: {proc.returncode} {proc.stdout!r} {proc.stderr!r}")
+            self.fail("preserve", f"noko workflow --help differs from odin/flowgraph/tests/workflow_help.golden: {proc.returncode} {proc.stdout!r} {proc.stderr!r}")
         proc = subprocess.run([str(binary), "workflow", "serve", "--help"], capture_output=True, timeout=60)
         golden = (PKG / "tests" / "serve_help.golden").read_bytes()
         if proc.returncode == 0 and proc.stdout == golden and proc.stderr == b"":

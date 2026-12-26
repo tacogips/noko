@@ -8,6 +8,8 @@ finished run is named in WORK/oracle-run.json for the oracle controls of
 check.py. Child streams go whole into private files and only a bounded part is
 read back.
 """
+import contextlib
+import errno
 import hashlib
 import http.client
 import json
@@ -129,10 +131,16 @@ def bootstrap(reply, profile, port):
 class Spool:
     """One private file that takes a whole child stream."""
 
-    def __init__(self, folder, label):
+    def __init__(self, folder, label, opener=os.fdopen):
         self.label = label
         number, self.path = tempfile.mkstemp(prefix=label + ".", suffix=".log", dir=folder)
-        self.file = os.fdopen(number, "wb")
+        # The descriptor is ours until opener returns a file; the log stays as evidence.
+        try:
+            self.file = opener(number, "wb")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(number)
+            raise
 
     def close(self):
         self.file.close()
@@ -1048,6 +1056,24 @@ def recording_spools(kind=Spool):
     return made, make
 
 
+def spool_controls(base):
+    """A file that cannot be opened leaks no descriptor and the same error arrives."""
+    fault, numbers = OSError("no file"), []
+
+    def refuse(number, mode):
+        numbers.append(number)
+        raise fault
+
+    check(raised(lambda: Spool(base, "control", opener=refuse)) is fault, "control spool: another error")
+    check(len(numbers) == 1, "control spool: the opener was not asked once")
+    try:
+        os.fstat(numbers[0])
+    except OSError as error:
+        check(error.errno == errno.EBADF, f"control spool: {error}")
+    else:
+        check(False, "control spool: the descriptor stayed open")
+
+
 def hold_controls(base):
     world = types.SimpleNamespace(oracle="oracle", env={}, base=base, logs=base, child=lambda name: base / name)
     made, make = recording_spools()
@@ -1716,6 +1742,7 @@ def capture_controls(base):
 
 def self_test(work):
     base = Path(tempfile.mkdtemp(prefix="controls.", dir=work))
+    spool_controls(base)
     hold_controls(base)
     server_controls(base)
     bootstrap_controls(base)

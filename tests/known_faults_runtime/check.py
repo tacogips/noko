@@ -46,7 +46,7 @@ N4 = ["repository_grammar_selects_local_defaults_from_one_slug",
 N5 = ["cuts_before_the_rename_keep_the_old_head", "cuts_after_the_rename_are_unknown_and_never_replayed",
       "unresolved_ambiguity_blocks_the_handle"]
 N6 = "work_control_refused_documents_perform_no_dispatch"
-HOOKINTAKE_TESTS = 22
+HOOKINTAKE_TESTS = 23
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")

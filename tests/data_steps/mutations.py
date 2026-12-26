@@ -52,7 +52,7 @@ CONTROLS = [
      "value, rr := resolve_template(w, path, input)\n\t\tif rr != .None {return nil, rr}\n\t\treturn render(w, value, input)",
      cm.unit("datastep", "templates_insert_once_and_refuse_other_syntax"), "templates_insert_once_and_refuse_other_syntax"),
     ("M3 the clock outranks a cancel", "odin/runhost/sleep_host_darwin.odin",
-     "if fr.job_cancelled(job) {", "if fr.job_cancelled(job) && false {",
+     "\t\tif fr.job_cancelled(job) {", "\t\tif fr.job_cancelled(job) && false {",
      cm.unit("runhost", "a_cancelled_sleep_never_succeeds"), "a_cancelled_sleep_never_succeeds"),
     ("M4 a data step never repeats", "odin/flowcore/kinds.odin",
      "case .Data:    return {input = true, recorded = true, evidence = true, versioned = true, repeat = .Always, limit = MAX_RESULT_BYTES}",
