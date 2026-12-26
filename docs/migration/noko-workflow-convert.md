@@ -452,10 +452,15 @@ The `value` has 78 + 2 + 120 + 9 = 209 bytes. Its notes, in order: `description-
 - **Discovery.** The three source lists are reserved at their maximum before the first registration. Discovery allocates
   through a watch and looks at it right after each shared helper, before the leaf or the list of names is used. A failed
   full path or C name of an entry ends the walk with `not enough memory` before that entry is looked up, opened or
-  registered. A scanned folder has one buffer for `path/name` and its NUL, sized for the longest name and reused for
-  every entry; only a registered path, a definition path and a diagnostic are copied from it, so an ignored entry keeps
-  nothing beyond its name in the sorted list. A failed buffer ends the walk before any entry. A bundle's definition path is joined later, after the folder is open and `workflow.json` was looked up: its
-  failure ends the walk with the bundle unregistered. A directory whose path to it could not be walked ends the call
+  registered. A scanned folder is read through a stream of its own and judged entry by entry, so no list of its names
+  exists and an ignored entry keeps nothing. One buffer holds `path/name` for the entry at hand. Of the sources it keeps
+  copies of the first ones in byte order, as many as the call still takes and one more, in a pool allocated once per
+  call for 257 names; with the first failing entry in byte order they decide the refusal, so a link before the 257th
+  source wins and one after it does not. A `--base` that repeats a `PATH` takes no place and still keeps its folder
+  from being empty. A failed read or stream release refuses the folder. Registered and definition paths are copied from
+  the pool once the whole folder was judged; a failed copy ends the walk. Each entry costs one `fstatat`, and a child
+  folder one `openat`, up to four `fstatat` and one close; a `--base` candidate is also compared with the registered
+  definitions, at most 256. A directory whose path to it could not be walked ends the call
   without building a diagnostic. Other diagnostics fall back to the same text. Only absolute paths are registered or
   read.
 - **Read memory.** The read callback joins the folder and the relative path in `convert`'s memory, reads with

@@ -106,7 +106,15 @@ Copy_Outcome :: struct {
 	failed:  catalog.Error,
 	report:  publisher.Report,
 	// Cleanup that was attempted and did not succeed.
-	unfinished, unclosed: bool,
+	unfinished, unclosed, unreleased: bool,
+}
+
+// How closing the catalog owner ended. Only Retained still needs its folders.
+@(private)
+Copy_Close :: enum u8 {
+	Retained, // the owner is still open and keeps its descriptors
+	Cleanup_Failed, // the owner was consumed, a release failed
+	Closed,
 }
 
 // The steps of one copy, replaceable in package tests. The steps up to
@@ -123,8 +131,9 @@ Copy_Steps :: struct {
 	work:       proc(ctx: rawptr) -> Copy_Outcome,
 	finish:     proc(ctx: rawptr) -> bool,
 	release:    proc(ctx: rawptr),
-	close:      proc(ctx: rawptr) -> catalog.Error,
-	close_root: proc(ctx: rawptr),
+	close:      proc(ctx: rawptr) -> Copy_Close,
+	// False when a folder could not be released.
+	close_root: proc(ctx: rawptr) -> bool,
 	write:      proc(ctx: rawptr, stream: pdfcli.Stream, data: string) -> bool,
 	// Writes a catalog error and returns its exit status.
 	exit:       proc(ctx: rawptr, err: catalog.Error) -> int,
@@ -150,9 +159,10 @@ copy_detailed :: proc(steps: Copy_Steps) -> Copy_Outcome {
 	return outcome
 }
 
-// The owner holds the writer lock of the catalog from open to close. A failed
-// close keeps the descriptors in this process (catalog.close returns before
-// releasing them): it is reported and not retried, and process exit drops them.
+// The owner holds the writer lock of the catalog from open to close. A close
+// that retains it keeps its folders in this process too: it is reported and not
+// retried, and process exit drops them. Otherwise, also after a failed open,
+// the folders are released once.
 @(private = "file")
 copy_held :: proc(steps: Copy_Steps) -> Copy_Outcome {
 	outcome: Copy_Outcome
@@ -160,9 +170,11 @@ copy_held :: proc(steps: Copy_Steps) -> Copy_Outcome {
 		outcome = {end = .Catalog_Error, failed = err}
 	} else {
 		outcome = copy_detailed(steps)
-		outcome.unclosed = steps.close(steps.ctx) != .None
+		closed := steps.close(steps.ctx)
+		outcome.unclosed = closed != .Closed
+		if closed == .Retained {return outcome}
 	}
-	steps.close_root(steps.ctx)
+	outcome.unreleased = !steps.close_root(steps.ctx)
 	return outcome
 }
 
@@ -175,7 +187,8 @@ copy_complete :: proc(steps: Copy_Steps, source, destination: string) -> int {
 	status := copy_report(steps, &outcome, source, destination)
 	if outcome.unfinished {copy_tell(steps, "catalog selection did not close cleanly")}
 	if outcome.unclosed {copy_tell(steps, "catalog did not close cleanly")}
-	if status == 0 && (outcome.unfinished || outcome.unclosed) {status = 1}
+	if outcome.unreleased {copy_tell(steps, "catalog folders did not close cleanly")}
+	if status == 0 && (outcome.unfinished || outcome.unclosed || outcome.unreleased) {status = 1}
 	return status
 }
 
@@ -333,14 +346,31 @@ copy_release :: proc(ctx: rawptr) {
 	catalog.release_detail(&(^Copy_Run)(ctx).detail)
 }
 
+// catalog.close returns an error only while it still holds every descriptor.
 @(private = "file")
-copy_close :: proc(ctx: rawptr) -> catalog.Error {
-	return catalog.close(&(^Copy_Run)(ctx).owner)
+copy_close :: proc(ctx: rawptr) -> Copy_Close {
+	return .Closed if catalog.close(&(^Copy_Run)(ctx).owner) == .None else .Retained
+}
+
+// Releases each distinct folder descriptor of root once, also when the first
+// release fails. false when one did. Nothing is retried.
+@(private)
+copy_release_folders :: proc(root: catalog.Verified_Root, ctx: rawptr, release: proc(ctx: rawptr, fd: i32) -> bool) -> bool {
+	released := release(ctx, root.store_fd)
+	if root.config_fd != root.store_fd && !release(ctx, root.config_fd) {
+		released = false
+	}
+	return released
 }
 
 @(private = "file")
-copy_close_root :: proc(ctx: rawptr) {
-	catalog_close_root((^Copy_Run)(ctx).root^)
+copy_release_folder :: proc(ctx: rawptr, fd: i32) -> bool {
+	return posix.close(posix.FD(fd)) == .OK
+}
+
+@(private = "file")
+copy_close_root :: proc(ctx: rawptr) -> bool {
+	return copy_release_folders((^Copy_Run)(ctx).root^, nil, copy_release_folder)
 }
 
 @(private = "file")
@@ -423,7 +453,7 @@ workflow_copy_main :: proc(word: string, args: []string) -> int {
 		return 1
 	}
 	// lifetime: everything run borrows lives in this frame, and copy_complete
-	// is synchronous. copy_complete closes root.
+	// is synchronous. copy_complete releases root unless the owner is retained.
 	run := Copy_Run{
 		root = &root, caller = {principal = "local", read = true, source = true},
 		source = source, result_id = result_id, destination = destination, overwrite = parsed.overwrite,
