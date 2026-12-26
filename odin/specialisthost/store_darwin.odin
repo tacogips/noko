@@ -353,6 +353,18 @@ request_hash :: proc(principal, payload: string) -> (digest: [32]u8) {
 	return
 }
 
+// Whether stored is the SQL hex() of digest: two uppercase digits for every
+// byte. It allocates nothing, so a lack of memory is never taken for a conflict.
+@(private)
+same_request :: proc(stored: string, digest: [32]u8) -> bool {
+	if len(stored) != 2 * len(digest) {return false}
+	digits := "0123456789ABCDEF"
+	for value, i in digest {
+		if stored[2 * i] != digits[value >> 4] || stored[2 * i + 1] != digits[value & 0xf] {return false}
+	}
+	return true
+}
+
 // The admitted catalog identity of one submitted workflow.
 Binding :: struct {
 	config_root, store_root, authority, workflow: string,
@@ -367,11 +379,7 @@ submit :: proc(store: ^Store, task, principal, payload: string, binding: Binding
 	digest := request_hash(principal, payload)
 	row, ok := query(db, "SELECT hex(request_hash) FROM specialist_tasks WHERE task_id=?1", 1, task)
 	if !ok {return false, finish(db, .Store_Failed)}
-	expected := strings.builder_make(context.temp_allocator)
-	for byte_value in digest {
-		fmt.sbprintf(&expected, "%02X", byte_value)
-	}
-	switch sp.intake_decide(row.found, row.texts[0] == strings.to_string(expected)) {
+	switch sp.intake_decide(row.found, same_request(row.texts[0], digest)) {
 	case .Reuse:
 		return false, finish(db, .Ok)
 	case .Conflict:

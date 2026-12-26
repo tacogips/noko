@@ -407,6 +407,16 @@ json_text :: proc(value: string) -> (string, bool) {
 	return text, ok && s.at == len(s.text)
 }
 
+// The reply to a submission, with its newline. False is a refused growth or a
+// short write: b then holds a shortened text that must not be sent.
+submit_reply :: proc(b: ^strings.Builder, id: string, created: bool) -> bool {
+	put_string(b, `{"created":`) or_return
+	put_string(b, "true" if created else "false") or_return
+	put_string(b, `,"state":"queued","taskId":`) or_return
+	put_quoted(b, id) or_return
+	return put_string(b, "}\n")
+}
+
 // The historical request payload. variables must already be canonical.
 payload :: proc(b: ^strings.Builder, workflow, config, variables: string) {
 	_ = payload_checked(b, workflow, config, variables)

@@ -127,34 +127,17 @@ handover_release :: proc(h: ^Handover, allocator: mem.Allocator) {
 	h^ = {}
 }
 
+// A complete independent copy of the signed histories and the derived table, in
+// allocator. On failure dst is empty and nothing stays allocated.
 handover_clone :: proc(src, dst: ^Handover, allocator: mem.Allocator) -> bool {
-	dst^ = {}
-	dst.bound, dst.nonce, dst.device, dst.inode, dst.next_attempt = src.bound, src.nonce, src.device, src.inode, src.next_attempt
-	dst.last_at = src.last_at
+	local: Handover
 	context.allocator = allocator
-	reserve(&dst.log, len(src.log))
-	for e in src.log {
-		c, ok := entry_make(e.req, e.sig, allocator, e.at)
-		if !ok {
-			handover_release(dst, allocator)
-			return false
-		}
-		append(&dst.log, c)
-	}
-	_, err := append(&dst.tasks, ..src.tasks[:])
-	if err != .None {
-		handover_release(dst, allocator)
+	if !clone_history(src, &local, allocator) {
+		handover_release(&local, allocator)
+		dst^ = {}
 		return false
 	}
-	reserve(&dst.sessions, len(src.sessions))
-	for e in src.sessions {
-		c, ok := session_entry_make(e.intent, e.sig, e.at, allocator)
-		if !ok {
-			handover_release(dst, allocator)
-			return false
-		}
-		append(&dst.sessions, c)
-	}
+	dst^ = local
 	return true
 }
 

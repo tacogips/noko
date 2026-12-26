@@ -48,8 +48,22 @@ job_status_text :: proc(status: host.Status) -> string {
 
 @(private)
 job_reply :: proc(text: string) -> int {
+	when ODIN_TEST {
+		if job_reply_sent != nil {
+			strings.write_string(job_reply_sent, text)
+			return 0
+		}
+	}
 	if !pdfcli.write_all(.Out, text) {return job_error("writing the result failed")}
 	return 0
+}
+
+// Test seam: when set, receives the replies instead of standard output.
+// lifetime: a test owns the builder and clears the seam before the builder ends.
+// The seam belongs to the thread that set it.
+when ODIN_TEST {
+	@(private, thread_local)
+	job_reply_sent: ^strings.Builder
 }
 
 // Whether the job root and a catalog directory are separate trees. The zero value
@@ -72,15 +86,19 @@ Job_Stat :: proc(path: cstring, st: ^posix.stat_t) -> posix.Errno
 @(private)
 Job_Resolve :: proc(path: cstring, resolved: ^[posix.PATH_MAX]u8) -> posix.Errno
 
-// What the path checks and the config read allocate from and ask.
+// What the path checks and the config read allocate from and ask, and what a
+// submission encodes its stored request and its reply into.
 @(private)
 Job_Probe :: struct {
 	scratch: mem.Allocator,
 	stat:    Job_Stat,
 	resolve: Job_Resolve,
+	request: mem.Allocator,
+	reply:   mem.Allocator,
 }
 
-// Test seam: a set member replaces the temporary allocator, stat(2) or realpath(3).
+// Test seam: a set member replaces an allocator, which is otherwise the
+// temporary one, stat(2) or realpath(3).
 // lifetime: a test owns the data of the allocator and clears the seam before it
 // ends. The seam belongs to the thread that set it.
 when ODIN_TEST {
@@ -102,11 +120,14 @@ job_resolve :: proc(path: cstring, resolved: ^[posix.PATH_MAX]u8) -> posix.Errno
 
 @(private)
 job_probe :: proc() -> Job_Probe {
-	probe := Job_Probe{context.temp_allocator, job_stat, job_resolve}
+	temporary := context.temp_allocator
+	probe := Job_Probe{scratch = temporary, stat = job_stat, resolve = job_resolve, request = temporary, reply = temporary}
 	when ODIN_TEST {
 		if job_probe_seam.scratch.procedure != nil {probe.scratch = job_probe_seam.scratch}
 		if job_probe_seam.stat != nil {probe.stat = job_probe_seam.stat}
 		if job_probe_seam.resolve != nil {probe.resolve = job_probe_seam.resolve}
+		if job_probe_seam.request.procedure != nil {probe.request = job_probe_seam.request}
+		if job_probe_seam.reply.procedure != nil {probe.reply = job_probe_seam.reply}
 	}
 	return probe
 }
@@ -400,17 +421,17 @@ job_submit :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 	if admitted == .Out_Of_Memory {return job_error("out of memory")}
 	if admitted != .Admitted {return job_error("workflow selection failed")}
 	// The stored request is complete or nothing is written.
-	body := strings.builder_make(scratch)
+	body := strings.builder_make(job_probe().request)
 	if !cli.payload_checked(&body, command.values[.Workflow], config, strings.to_string(variables)) {return job_error(OUT_OF_MEMORY)}
 	store, status := host.open_store(job_root, .Create, catalog_directory)
 	if status != .Ok {return job_error(job_status_text(status))}
 	defer host.close_store(&store)
 	created, submitted := host.submit(&store, command.id, "cli", strings.to_string(body), binding)
 	if submitted != .Ok {return job_error(job_status_text(submitted))}
-	b := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&b, `{{"created":%v,"state":"queued","taskId":`, created)
-	cli.write_string(&b, command.id)
-	strings.write_string(&b, "}\n")
+	// The job is committed. A shortened reply is never sent; the same id then
+	// reports created false.
+	b := strings.builder_make(job_probe().reply)
+	if !cli.submit_reply(&b, command.id, created) {return job_error(OUT_OF_MEMORY)}
 	return job_reply(strings.to_string(b))
 }
 

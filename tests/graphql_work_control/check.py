@@ -52,6 +52,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT / "tests"))
 import refusal  # noqa: E402
 import owned  # noqa: E402
+import store_snapshot  # noqa: E402
+from store_snapshot import tree  # noqa: E402
 import race_verdict  # noqa: E402
 from race_verdict import parse  # noqa: E402
 
@@ -131,23 +133,6 @@ def check(cond, what):
 def cli(binary, args, stdin=b"", timeout=60):
     p = subprocess.run([str(binary), *map(str, args)], input=stdin, capture_output=True, env=ENV, cwd=RUN, timeout=timeout)
     return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
-
-
-def tree(root):
-    """Names, modes and content digests of everything under root, links not followed."""
-    seen = {}
-    for base, dirs, files in os.walk(root):
-        for name in sorted(dirs + files):
-            path = os.path.join(base, name)
-            st = os.lstat(path)
-            rel = os.path.relpath(path, root)
-            if os.path.islink(path):
-                seen[rel] = ("link", os.readlink(path))
-            elif os.path.isdir(path):
-                seen[rel] = ("dir", st.st_mode & 0o7777)
-            else:
-                seen[rel] = ("file", st.st_mode & 0o7777, hashlib.sha256(Path(path).read_bytes()).hexdigest())
-    return seen
 
 
 def signer(*args):
@@ -682,6 +667,7 @@ def usage_and_help(binary, label):
 
 
 def main():
+    store_snapshot.controls(RUN)
     for binary in BINARIES:
         label = binary.parent.name
         print(f"== {label}: {binary}", flush=True)

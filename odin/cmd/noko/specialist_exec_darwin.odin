@@ -33,7 +33,7 @@ SERVE_LIMIT_MAX :: 200
 DEFAULT_MOCK_NAME :: "mock"
 @(private)
 SERVE_MODE :: "durable_supervised_lanes"
-@(private = "file")
+@(private)
 REQUIRES_WORKFLOW :: "specialist request requires workflow"
 @(private = "file")
 CANCELLED_REASON :: "task cancelled"
@@ -67,6 +67,7 @@ Spec_Context :: struct {
 Spec_Faults :: struct {
 	plans:        mem.Allocator, // compiles the plans of a preflight
 	message:      mem.Allocator, // decodes and fills the message of a job
+	workflow:     mem.Allocator, // decodes the workflow name of a payload
 	before_claim: proc(dispatch_id: string),
 	cancel_read:  host.Cancel_Read, // the reads of the settlement only
 	settle:       proc(store: ^host.Store, limit: i64) -> (i64, host.Status), // after the jobs of a pass
@@ -262,20 +263,26 @@ spec_grant :: proc(ctx: ^Spec_Context) -> (grant: flowrun.Grant, ok: bool) {
 	return grant, true
 }
 
-// An absent or empty payload takes the fallback workflow.
-@(private = "file")
-spec_payload_workflow :: proc(payload, fallback: string) -> (workflow: string, reason: string) {
+// An absent or empty payload takes the fallback workflow. fatal means that a
+// present name could not be decoded for lack of memory, which says nothing about
+// the job. memory, when set, holds the decoded name instead of the temporary
+// allocator.
+@(private)
+spec_payload_workflow :: proc(payload, fallback: string, memory := mem.Allocator{}) -> (workflow: string, reason: string, fatal: bool) {
 	if payload == "null" || payload == "{}" {
-		return fallback, "" if fallback != "" else REQUIRES_WORKFLOW
+		return fallback, "" if fallback != "" else REQUIRES_WORKFLOW, false
 	}
 	if variables, found := cli.json_member(payload, "variables"); found && !strings.has_prefix(variables, "{") {
-		return "", "variables must be an object"
+		return "", "variables must be an object", false
 	}
 	value, found := cli.json_member(payload, "workflow")
-	if !found {return "", REQUIRES_WORKFLOW}
-	text, is_text := cli.json_text(value)
-	if !is_text || text == "" {return "", REQUIRES_WORKFLOW}
-	return text, ""
+	if !found || !strings.has_prefix(value, `"`) {return "", REQUIRES_WORKFLOW, false}
+	context.temp_allocator = memory if memory.procedure != nil else context.temp_allocator
+	// A stored string decodes unless memory ran out.
+	text, decoded := cli.json_text(value)
+	if !decoded {return "", OUT_OF_MEMORY, true}
+	if text == "" {return "", REQUIRES_WORKFLOW, false}
+	return text, "", false
 }
 
 // Everything a launch needs is checked here, before the first write. The
@@ -291,8 +298,10 @@ spec_prepare :: proc(ctx: ^Spec_Context, start: ^host.Dispatch_Start, fallback: 
 			return {}, "variables must be an object", false
 		}
 	} else {
-		workflow, reason = spec_payload_workflow(start.payload, fallback)
-		if reason != "" {return {}, reason, false}
+		memory: mem.Allocator
+		if ctx.specialist_test_hooks != nil {memory = ctx.specialist_test_hooks.workflow}
+		workflow, reason, fatal = spec_payload_workflow(start.payload, fallback, memory)
+		if reason != "" {return {}, reason, fatal}
 		catalog_value := ctx.command.values[.Catalog_Root] if .Catalog_Root in ctx.command.present else "state"
 		scratch := job_probe().scratch
 		store_found, config_found: sc.Path_Result

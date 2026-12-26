@@ -256,6 +256,14 @@ Late :: enum u8 {
 	Just_In_Time, // every read ends just inside the limit
 }
 
+// What goes wrong on the test's side of a captured connection.
+@(private = "file")
+Capture_Fault :: enum u8 {
+	None,
+	Interrupted, // the first read only
+	Error, // the read after the first bytes, in place of the end of stream
+}
+
 @(private = "file")
 Wire :: struct {
 	start:        time.Tick,
@@ -274,6 +282,11 @@ Wire :: struct {
 	after:        time.Duration, // of the late readiness
 	writes:       int, // of the command connection
 	reads, taken: int, // calls and bytes of the command connection
+	extra:        bool, // one more byte follows the complete command
+	capture:      Capture_Fault,
+	captures:     int, // reads of the captures
+	refuse:       int, // the attempt whose setup is refused, 0 for none
+	refused:      bool, // that refusal happened
 }
 
 @(private = "file", thread_local)
@@ -288,6 +301,10 @@ wire_clock :: proc() -> time.Tick {return time.tick_add(wire.start, wire.offset)
 @(private = "file")
 wire_dial :: proc(port: u16) -> (net.TCP_Socket, Probe_Error) {
 	wire.attempts += 1
+	if wire.attempts == wire.refuse {
+		wire.refused = true
+		return {}, .Refused
+	}
 	fds: [2]posix.FD
 	if wire.dials >= len(wire.peers) || posix.socketpair(.UNIX, .STREAM, posix.Protocol(0), &fds) != .OK {
 		return {}, .Refused
@@ -325,7 +342,13 @@ wire_write :: proc(fd: i32, data: []u8) -> int {
 		if (wire.short || wire.stall || wire.late == .Before_Suffix) && wire.writes == 1 {n = 5}
 		if wire.stall {wire.offset += 200 * time.Millisecond}
 	}
-	return int(posix.send(posix.FD(fd), raw_data(data), uint(n), {.NOSIGNAL}))
+	sent := int(posix.send(posix.FD(fd), raw_data(data), uint(n), {.NOSIGNAL}))
+	if wire.extra && wire.dials == wire.command && sent == len(data) {
+		more := "x"
+		// The capture then differs from the request; a failed send leaves them equal.
+		_ = posix.send(posix.FD(fd), raw_data(more), uint(len(more)), {.NOSIGNAL})
+	}
+	return sent
 }
 
 @(private = "file")
@@ -386,43 +409,81 @@ wire_hooks :: proc(on: bool) {
 	test_clock = wire_clock if on else nil
 }
 
-// What the client wrote on a connection that it has closed.
 @(private = "file")
-wire_received :: proc(index: int) -> string {
-	if index >= wire.dials {return ""} // never dialed: there is no peer to read
-	out := strings.builder_make(context.temp_allocator)
-	buf: [512]u8
+wire_capture_read :: proc(fd: posix.FD, buf: []u8) -> int {
+	wire.captures += 1
+	if wire.capture == .Interrupted && wire.captures == 1 {
+		posix.errno(.EINTR)
+		return -1
+	}
+	if wire.capture == .Error && wire.captures > 1 {
+		posix.errno(.EIO)
+		return -1
+	}
+	return int(posix.recv(fd, raw_data(buf), uint(len(buf)), {}))
+}
+
+// What the client wrote on a connection that it has closed, in the temporary
+// allocator. complete is false for a connection never dialed, a failed read or
+// more bytes than any request, and the text is then empty.
+@(private = "file")
+wire_received :: proc(index: int) -> (text: string, complete: bool) {
+	if index < 0 || index >= wire.dials {return "", false}
+	// One byte beyond the longest request shows an overflow.
+	buf, failed := make([]u8, WORKERS_REQUEST_MAX + 1, context.temp_allocator)
+	if failed != nil {return "", false}
+	total := 0
 	for {
-		got := posix.recv(wire.peers[index], raw_data(buf[:]), len(buf), {})
-		if got <= 0 {return strings.to_string(out)}
-		strings.write_bytes(&out, buf[:int(got)])
+		got := wire_capture_read(wire.peers[index], buf[total:])
+		if got < 0 {
+			if posix.errno() == .EINTR {continue}
+			return "", false
+		}
+		if got == 0 {return string(buf[:total]), true}
+		if got >= len(buf) - total {return "", false}
+		total += got
 	}
 }
 
-// The reply bytes of the real renderer, in the temporary allocator.
 @(private = "file")
-rendered :: proc(status: int, body: string) -> string {
-	out := make([]u8, 4096, context.temp_allocator)
-	return render_response(out, gate_reply(status, body), false)
+expect_received :: proc(t: ^testing.T, index: int, want: string, loc := #caller_location) {
+	text, complete := wire_received(index)
+	testing.expectf(t, complete && text == want, "complete %v: %q, want %q", complete, text, want, loc = loc)
+}
+
+// The reply bytes of the real renderer, in the temporary allocator. A short
+// buffer cuts the body off the end, which is not ok.
+@(private = "file")
+rendered :: proc(status: int, body: string) -> (string, bool) {
+	out, failed := make([]u8, 4096, context.temp_allocator)
+	if failed != nil || !strings.has_suffix(body, "}") {return "", false}
+	reply := render_response(out, gate_reply(status, body), false)
+	if !strings.has_suffix(reply, body) {return "", false}
+	return reply, true
 }
 
 // A worker document in phase, framed by length or as one chunk.
 @(private = "file")
-reply_of :: proc(status: int, phase: ww.Phase, chunked := false) -> string {
-	text := make([]u8, WORKERS_SNAPSHOT_MAX, context.temp_allocator)
+reply_of :: proc(status: int, phase: ww.Phase, chunked := false) -> (string, bool) {
+	text, failed := make([]u8, WORKERS_SNAPSHOT_MAX, context.temp_allocator)
+	if failed != nil {return "", false}
 	body := workers_document(text, {enabled = true, count = 3, phase = phase, generation = 1})
+	if !strings.has_suffix(body, "}") {return "", false}
 	if !chunked {return rendered(status, body)}
-	return fmt.tprintf(
+	reply := fmt.tprintf(
 		"HTTP/1.1 %d Accepted\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n%x\r\n%s\r\n0\r\n\r\n",
 		status, len(body), body,
 	)
+	if !strings.contains(reply, body) || !strings.has_suffix(reply, "\r\n0\r\n\r\n") {return "", false}
+	return reply, true
 }
 
 @(private = "file")
-bootstrap_reply :: proc(t: ^testing.T) -> string {
-	buf := make([]u8, lw.BOOTSTRAP_BUF, context.temp_allocator)
+bootstrap_reply :: proc() -> (string, bool) {
+	buf, failed := make([]u8, lw.BOOTSTRAP_BUF, context.temp_allocator)
+	if failed != nil {return "", false}
 	body, ok := document(buf, {.Workflows, .Workers, .Workers_Write})
-	testing.expect(t, ok)
+	if !ok {return "", false}
 	return rendered(200, body)
 }
 
@@ -453,7 +514,7 @@ Shape :: struct {
 both_paths :: proc(t: ^testing.T, s: ^Workers_Session, bootstrap, reply: string, c: Sent, want: Workers_Fault, shape := Shape{}, taken := -1, loc := #caller_location) {
 	expected: [WORKERS_REQUEST_MAX]u8
 	request := workers_request(expected[:], c.target, 4100, "team", TOKEN, c.command.setting)
-	testing.expect(t, strings.has_prefix(request, c.line), loc = loc)
+	if !testing.expect(t, strings.has_prefix(request, c.line), loc = loc) {return}
 	for bound in ([2]bool{false, true}) {
 		seen := workers_observation(s)
 		if bound {
@@ -468,7 +529,7 @@ both_paths :: proc(t: ^testing.T, s: ^Workers_Session, bootstrap, reply: string,
 		testing.expectf(t, fault == want, "%v bound %v: %v, want %v", c.target, bound, fault, want, loc = loc)
 		testing.expect_value(t, wire.attempts, 1 if bound else 2, loc = loc)
 		if taken >= 0 {testing.expect_value(t, wire.taken, taken, loc = loc)}
-		testing.expect_value(t, wire_received(wire.command - 1), request, loc = loc)
+		expect_received(t, wire.command - 1, request, loc = loc)
 	}
 }
 
@@ -482,7 +543,8 @@ pending_documents :: proc(t: ^testing.T) {
 		fake = {}
 	}
 	fake = {port = 4100}
-	bootstrap := bootstrap_reply(t)
+	bootstrap, booted := bootstrap_reply()
+	if !testing.expect(t, booted) {return}
 	s: Workers_Session
 	defer workers_session_clear(&s)
 
@@ -491,9 +553,13 @@ pending_documents :: proc(t: ^testing.T) {
 		for phase in ([4]ww.Phase{.Starting, .Stopping, .Running, .Stopped}) {
 			pending := (c.target == .Start && phase == .Starting) || (c.target == .Stop && phase == .Stopping)
 			want := Workers_Fault.None if pending else Workers_Fault.Invalid_Reply
-			both_paths(t, &s, bootstrap, reply_of(202, phase), c, want)
+			accepted, made := reply_of(202, phase)
+			if !testing.expect(t, made) {return}
+			both_paths(t, &s, bootstrap, accepted, c, want)
 		}
-		both_paths(t, &s, bootstrap, reply_of(200, .Stopped), c, .None)
+		completed, made := reply_of(200, .Stopped)
+		if !testing.expect(t, made) {return}
+		both_paths(t, &s, bootstrap, completed, c, .None)
 	}
 
 	// The framing of a matching pending reply, up to the end of the stream.
@@ -503,8 +569,10 @@ pending_documents :: proc(t: ^testing.T) {
 	}
 	for row in ([2]Framed{{START, .Starting}, {STOP, .Stopping}}) {
 		for chunked in ([2]bool{false, true}) {
-			reply := reply_of(202, row.phase, chunked)
-			surplus := strings.concatenate({reply, "x"}, context.temp_allocator)
+			reply, made := reply_of(202, row.phase, chunked)
+			if !testing.expect(t, made) {return}
+			surplus, join_failed := strings.concatenate({reply, "x"}, context.temp_allocator)
+			if !testing.expect(t, join_failed == nil) {return}
 			c := row.command
 			both_paths(t, &s, bootstrap, reply, c, .None, taken = len(reply))
 			both_paths(t, &s, bootstrap, surplus, c, .Invalid_Reply, taken = len(surplus))
@@ -515,12 +583,15 @@ pending_documents :: proc(t: ^testing.T) {
 		}
 	}
 
-	pending := reply_of(202, .Starting)
+	pending, made := reply_of(202, .Starting)
+	if !testing.expect(t, made && len(pending) > 4) {return}
 	long, replaced := strings.replace(pending, "Content-Length: ", "Content-Length: 4", 1, context.temp_allocator)
-	testing.expect(t, replaced)
+	if !testing.expect(t, replaced && len(long) == len(pending) + 1) {return}
+	partial, partial_made := rendered(202, `{"enabled":true}`)
+	if !testing.expect(t, partial_made) {return}
 	both_paths(t, &s, bootstrap, pending[:len(pending) - 4], START, .Invalid_Reply)
 	both_paths(t, &s, bootstrap, long, START, .Invalid_Reply)
-	both_paths(t, &s, bootstrap, rendered(202, `{"enabled":true}`), START, .Invalid_Reply)
+	both_paths(t, &s, bootstrap, partial, START, .Invalid_Reply)
 
 	// A read is never pending.
 	wire_reset(pending, bootstrap)
@@ -540,11 +611,13 @@ one_budget :: proc(t: ^testing.T) {
 		fake = {}
 	}
 	fake = {port = 4100}
-	bootstrap := bootstrap_reply(t)
-	pending := reply_of(202, .Starting)
-	done := reply_of(200, .Running)
+	bootstrap, booted := bootstrap_reply()
+	pending, pending_made := reply_of(202, .Starting)
+	done, done_made := reply_of(200, .Running)
+	if !testing.expect(t, booted && pending_made && done_made) {return}
 	expected: [WORKERS_REQUEST_MAX]u8
 	request := workers_request(expected[:], .Start, 4100, "team", TOKEN, {})
+	if !testing.expect(t, len(request) > 5) {return}
 	s: Workers_Session
 	defer workers_session_clear(&s)
 
@@ -554,14 +627,14 @@ one_budget :: proc(t: ^testing.T) {
 	testing.expect_value(t, workers_send("unused", &s, {verb = .Start}), Workers_Fault.Timeout)
 	testing.expect_value(t, wire.attempts, 2)
 	testing.expect_value(t, wire.writes, 0)
-	testing.expect_value(t, wire_received(1), "")
+	expect_received(t, 1, "")
 
 	// A short and then interrupted write resumes at its suffix.
 	wire_reset(pending, bootstrap)
 	workers_session_clear(&s)
 	wire.short = true
 	testing.expect_value(t, workers_send("unused", &s, {verb = .Start}), Workers_Fault.None)
-	testing.expect_value(t, wire_received(1), request)
+	expect_received(t, 1, request)
 	testing.expect_value(t, wire.writes, 3)
 
 	// A stalled write gets no fresh budget and nothing is replayed.
@@ -571,7 +644,7 @@ one_budget :: proc(t: ^testing.T) {
 	testing.expect_value(t, workers_send("unused", &s, {verb = .Start}), Workers_Fault.Timeout)
 	testing.expect_value(t, wire.attempts, 2)
 	testing.expect_value(t, wire.writes, 1)
-	testing.expect_value(t, wire_received(1), request[:5])
+	expect_received(t, 1, request[:5])
 
 	Row :: struct {
 		late:          Late,
@@ -606,6 +679,74 @@ one_budget :: proc(t: ^testing.T) {
 		testing.expectf(t, fault == row.want, "%v at %v: %v", row.late, row.after, fault)
 		testing.expectf(t, wire.writes == row.writes && wire.reads == row.reads, "%v: %v writes, %v reads", row.late, wire.writes, wire.reads)
 		testing.expect_value(t, wire.attempts, 2)
-		testing.expect_value(t, wire_received(1), row.received)
+		expect_received(t, 1, row.received)
 	}
+	captures_keep_their_status(t, &s, bootstrap, pending, request)
+}
+
+// A capture with a further byte or a failed read is never a clean request.
+@(private = "file")
+captures_keep_their_status :: proc(t: ^testing.T, s: ^Workers_Session, bootstrap, reply, request: string) {
+	Row :: struct {
+		extra:    bool,
+		capture:  Capture_Fault,
+		complete: bool,
+		suffix:   string, // after the request, when complete
+	}
+	for row in ([4]Row {
+		{false, .None, true, ""},
+		{false, .Interrupted, true, ""},
+		{true, .None, true, "x"},
+		{false, .Error, false, ""},
+	}) {
+		wire_reset(reply, bootstrap)
+		workers_session_clear(s)
+		wire.extra, wire.capture = row.extra, row.capture
+		testing.expect_value(t, workers_send("unused", s, {verb = .Start}), Workers_Fault.None)
+		text, complete := wire_received(1)
+		testing.expect_value(t, complete, row.complete)
+		if row.complete {
+			testing.expect_value(t, len(text), len(request) + len(row.suffix))
+			testing.expect(t, strings.has_prefix(text, request) && strings.has_suffix(text, row.suffix))
+			testing.expect_value(t, text == request, !row.extra)
+		} else {
+			testing.expect_value(t, text, "")
+		}
+	}
+
+	// An empty capture is complete only when its end was read.
+	wire_reset(reply, bootstrap)
+	workers_session_clear(s)
+	wire.expire = true
+	testing.expect_value(t, workers_send("unused", s, {verb = .Start}), Workers_Fault.Timeout)
+	wire.capture, wire.captures = .Error, 1
+	_, ended := wire_received(1)
+	testing.expect(t, !ended)
+
+	// The reset closes both peers that were dialed.
+	peers := wire.peers
+	testing.expect_value(t, wire.dials, 2)
+	wire_reset("")
+	for peer in peers {
+		closed: posix.stat_t
+		testing.expect_value(t, posix.fstat(peer, &closed), posix.result.FAIL)
+	}
+	_, dialed := wire_received(0)
+	testing.expect(t, !dialed)
+
+	// The setup of the command is refused: nothing is written or captured.
+	wire_reset(reply, bootstrap)
+	workers_session_clear(s)
+	wire.refuse = 2
+	testing.expect_value(t, workers_send("unused", s, {verb = .Start}), Workers_Fault.Not_Running)
+	testing.expect(t, wire.refused)
+	testing.expect_value(t, wire.attempts, 2)
+	testing.expect_value(t, wire.writes, 0)
+	if !testing.expect_value(t, wire.dials, 1) {return}
+	text, complete := wire_received(1)
+	testing.expect(t, text == "" && !complete)
+	acquired := wire.peers[0]
+	wire_reset("")
+	closed: posix.stat_t
+	testing.expect_value(t, posix.fstat(acquired, &closed), posix.result.FAIL)
 }

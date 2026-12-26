@@ -766,11 +766,45 @@ record_publication_recovers_abandoned_stages :: proc(t: ^testing.T) {
 	state_holds(t, &odd, record)
 	for name in STAGES {testing.expect(t, state_has(&odd, name))}
 
-	// An unsafe discovery record is never replaced.
-	testing.expect(t, posix.unlinkat(posix.FD(odd.fd), STATE_NAME, {}) == .OK)
-	testing.expect(t, posix.symlinkat("kept", posix.FD(odd.fd), STATE_NAME) == .OK)
-	testing.expect(t, !publish(odd.fd, transmute([]u8)newer))
+	record_publication_refuses_an_unsafe_record(t)
+}
+
+@(private = "file")
+state_links_to :: proc(t: ^testing.T, s: ^State, name: cstring, target: string, loc := #caller_location) {
 	buf: [64]u8
-	_, found := read_private(odd.fd, STATE_NAME, buf[:])
-	testing.expect_value(t, found, File_State.Unsafe)
+	n := posix.readlinkat(posix.FD(s.fd), name, raw_data(buf[:]), len(buf))
+	testing.expectf(t, n >= 0 && string(buf[:max(int(n), 0)]) == target, "link %v", n, loc = loc)
+}
+
+// An unsafe discovery record is never replaced. The last stage is free and the
+// link points to an ordinary private file, so only the check of the record
+// itself can refuse.
+@(private = "file")
+record_publication_refuses_an_unsafe_record :: proc(t: ^testing.T) {
+	s: State
+	if !state_open(t, &s) {return}
+	defer state_close(&s)
+	newer := "newer record"
+	state_file(t, &s, "kept", "kept", 0o600)
+	testing.expect(t, posix.symlinkat("kept", posix.FD(s.fd), STAGES[0]) == .OK)
+	state_file(t, &s, STAGES[1], "open", 0o644)
+	state_file(t, &s, STAGES[2], "open", 0o644)
+	testing.expect(t, posix.symlinkat("kept", posix.FD(s.fd), STATE_NAME) == .OK)
+
+	testing.expect(t, !publish(s.fd, transmute([]u8)newer))
+	state_links_to(t, &s, STATE_NAME, "kept")
+	state_links_to(t, &s, STAGES[0], "kept")
+	buf: [64]u8
+	n, found := read_private(s.fd, "kept", buf[:])
+	testing.expectf(t, found == .Safe && string(buf[:n]) == "kept", "%v %q", found, string(buf[:n]))
+	for name in STAGES[1:3] {testing.expect(t, state_has(&s, name))}
+	testing.expect(t, !state_has(&s, STAGES[3]))
+	testing.expect(t, state_has(&s, LOCK_NAME))
+
+	// The same stages with a safe record publish.
+	testing.expect(t, posix.unlinkat(posix.FD(s.fd), STATE_NAME, {}) == .OK)
+	testing.expect(t, publish(s.fd, transmute([]u8)newer))
+	state_holds(t, &s, newer)
+	state_links_to(t, &s, STAGES[0], "kept")
+	for name in STAGES[1:3] {testing.expect(t, state_has(&s, name))}
 }

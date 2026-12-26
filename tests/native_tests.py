@@ -71,6 +71,100 @@ def exact(names, code, output):
         raise Rejected(f"did not run exactly {names} and pass ({code}, finished {ran}, ended {ended}):\n{output[-6000:]}")
 
 
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _summaries(output):
+    """The runner's summary lines. Text that only quotes one does not start a line."""
+    return [line.rstrip() for line in re.findall(r"^Finished .*$", _ANSI.sub("", output), re.M)]
+
+
+# The runner prints a duration as a run of numbers and units, such as 1.5ms,
+# 12.25µs or 1m30.5s. Nothing else may stand between the count and the verdict.
+_ELAPSED = r"(?:\d+h)?(?:\d+m)?\d+(?:\.\d+)?(?:ns|µs|ms|s)"
+
+
+def clean(names, code, output):
+    """exact, and the one summary also says that every test was successful."""
+    names = selection(names)
+    exact(names, code, output)
+    count = f"{len(names)} test{'s' if len(names) > 1 else ''}"
+    verdict = "The test was" if len(names) == 1 else "All tests were"
+    summaries = _summaries(output)
+    if len(summaries) != 1 or not re.fullmatch(rf"Finished {count} in {_ELAPSED}\. {verdict} successful\.", summaries[0]):
+        raise Rejected(f"no clean report of {names} (summaries {summaries}):\n{output[-6000:]}")
+
+
+def failed_only(name, code, output):
+    """The one report of a run whose only test failed: the runner's failure
+    exit, its failed terminal state and the summary of one failed test."""
+    name = selection([name])[0]
+    ran, ended = results(output)
+    summaries = _summaries(output)
+    if (code != 1 or ran != ["1"] or ended != [(name, "Failed")] or len(summaries) != 1
+            or not re.fullmatch(rf"Finished 1 test in {_ELAPSED}\. The test failed\.", summaries[0])
+            or "No test found for the name" in output):
+        raise Rejected(f"{name} did not fail alone ({code}, finished {ran}, ended {ended}):\n{output[-6000:]}")
+
+
+def _report(states, summary):
+    lines = [f"Test #{at} {name} changed state to {state}." for at, (name, state) in enumerate(states)]
+    return "\n".join([*lines, summary, ""])
+
+
+def _refuses(verdict, subject, cases):
+    for label, (code, output) in cases.items():
+        try:
+            verdict(subject, code, output)
+        except Rejected:
+            continue
+        raise Rejected(f"the verdict on {subject} accepted a {label}")
+
+
+def clean_controls(names):
+    """clean must pass the genuine form of this selection and nothing near it."""
+    names = selection(names)
+    count = len(names)
+    plural = "s" if count > 1 else ""
+    states = [(name, "Successful") for name in names]
+    good = f"Finished {count} test{plural} in 1ms. {'All tests were' if plural else 'The test was'} successful."
+    genuine = _report(states, good)
+    for elapsed in ("1ms", "12.25µs", "1.234567ms", "1.5s", "1m30.5s"):
+        clean(names, 0, genuine.replace("in 1ms.", f"in {elapsed}."))
+    other = [*states[:-1], ("other.test", "Successful")]
+    _refuses(clean, names, {
+        "quoted count": (0, _report(states, f'expected "Finished {count} test{plural}"')),
+        "diagnostic only": (0, f"Finished {count} test{plural}\n"),
+        "duplicate report": (0, genuine + genuine),
+        "truncated report": (0, _report(states, "")),
+        "missing state": (0, _report(states[:-1], good)),
+        "failed test": (0, _report([*states[:-1], (names[-1], "Failed")], good)),
+        "contradicting summary": (0, _report(states, f"Finished {count} test{plural} in 1ms. 1 test failed.")),
+        "contradiction before the verdict": (0, _report(states, good.replace("in 1ms. ", "in 1ms. 1 test failed. "))),
+        "wrong count": (0, _report(states, good.replace(f"Finished {count} ", f"Finished {count + 1} "))),
+        "substituted name": (0, _report(other, good)),
+        "nonzero exit": (1, genuine)})
+
+
+def failed_controls(name):
+    """failed_only must pass the genuine failure of this test and nothing else."""
+    name = selection([name])[0]
+    failed = "Finished 1 test in 1ms. The test failed."
+    genuine = _report([(name, "Failed")], failed)
+    for elapsed in ("1ms", "12.25µs", "1.234567ms"):
+        failed_only(name, 1, genuine.replace("in 1ms.", f"in {elapsed}."))
+    two = "Finished 2 tests in 1ms. 1 test failed."
+    _refuses(failed_only, name, {
+        "missing name diagnostic": (1, f'No test found for the name: "{name}"\n'),
+        "different failed case": (1, _report([("other.test", "Failed")], failed)),
+        "mixed report": (1, _report([(name, "Failed"), ("other.test", "Successful")], two)),
+        "build failure": (1, f"Error: {name} does not compile\n"),
+        "surviving mutant": (0, _report([(name, "Successful")], "Finished 1 test in 1ms. The test was successful.")),
+        "contradiction before the verdict": (1, _report(
+            [(name, "Failed")], "Finished 1 test in 1ms. The test was successful. The test failed.")),
+        "failure with another exit": (139, genuine)})
+
+
 # The real verdict, kept apart so that the control of the control, which replaces
 # exact, does not replace what controls() judges.
 _verdict = exact
