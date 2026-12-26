@@ -53,16 +53,27 @@ open_artifact_root :: proc(root: string) -> (fd: i32, device: u64, state: Entry)
 	return fd, s.dev, .Owned
 }
 
-// Read until `buf` is full or the file ends.
+// Read until `buf` is full or the file ends. More than `TRANSFER_RETRIES`
+// interruptions in a row are a failure.
 @(private)
-read_whole :: proc(fd: i32, buf: []u8) -> (done: int, ok: bool) {
+read_whole :: proc(fd: i32, buf: []u8, kind: Transfer) -> (done: int, ok: bool) {
+	interruptions := 0
 	for done < len(buf) {
-		room: int = len(buf) - done
-		n := int(posix.read(posix.FD(fd), raw_data(buf[done:]), uint(room)))
-		if n < 0 && gcrm_errno()^ == EINTR {continue}
+		room, interrupted := scripted_transfer(kind, len(buf) - done)
+		n := -1
+		if !interrupted {
+			n = int(posix.read(posix.FD(fd), raw_data(buf[done:]), uint(room)))
+			interrupted = n < 0 && gcrm_errno()^ == EINTR
+		}
+		if interrupted {
+			if interruptions >= TRANSFER_RETRIES {return done, false}
+			interruptions += 1
+			continue
+		}
 		if n < 0 || n > room {return done, false}
 		if n == 0 {break}
 		done += n
+		interruptions = 0
 	}
 	return done, true
 }
@@ -104,7 +115,7 @@ owner_reason :: proc(directory: i32, id, store_dir: string, unmarked_owned: bool
 	size := int(opened.size)
 	buf, err := make([]u8, size + 1, allocator)
 	if err != nil {return UNREADABLE_OWNER}
-	done, read := read_whole(fd, buf)
+	done, read := read_whole(fd, buf, .Marker_Read)
 	if !read {return UNREADABLE_OWNER}
 	// One spare byte detects growth.
 	if done != size {return UNREADABLE_OWNER}

@@ -426,6 +426,9 @@ durability_cases :: proc(t: ^testing.T) {
 	uncertain_checkout_cases(t)
 	pinned_download_refusal_cases(t)
 	pinned_storage_cases(t)
+	published_download_cases(t)
+	unidentified_directory_cases(t)
+	unidentified_replay_cases(t)
 	replacement_cycle_cases(t)
 	update_dependency_cases(t)
 }
@@ -605,6 +608,237 @@ pinned_download_refusal_cases :: proc(t: ^testing.T) {
 			testing.expect_value(t, count_of(events, {step, 0}), 0)
 		}
 		testing.expect(t, snapshot(f) == before && rows(f) == database && !pending(f))
+	}
+}
+
+// A download that failed after its file was visible, where another object then
+// took the file's name. starve refuses the next allocation of the command.
+@(private = "file")
+Published_Download :: struct {
+	t:       ^testing.T,
+	w:       ^Work,
+	problem: string,
+	starve:  bool,
+	calls:   int,
+	path:    [posix.PATH_MAX]u8,
+	length:  int,
+}
+
+@(private = "file")
+published_download :: proc(ctx: rawptr, source: reg.Github_Source, revision, path: string) -> Download {
+	s := (^Published_Download)(ctx)
+	s.calls += 1
+	s.length = copy(s.path[:], path)
+	parent, leaf := parent_of(path)
+	put(s.t, parent, leaf, "published")
+	put(s.t, parent, leaf, "rival")
+	if s.starve {s.w.strict.refuse_at = s.w.strict.calls + 1}
+	return {s.problem, true}
+}
+
+// One call, nothing opened, cached or committed, the stage kept past the end of
+// the command and reported, with or without memory for the report.
+@(private = "file")
+published_download_cases :: proc(t: ^testing.T) {
+	for problem in ([]string{GITHUB_FAILED, ""}) {
+		for starve in ([]bool{false, true}) {
+			f := fixture(t)
+			defer fixture_destroy(f)
+			context.allocator = vmem.arena_allocator(&f.arena)
+			context.temp_allocator = context.allocator
+			put(t, f.env.cwd, LOCKFILE_NAME, PINNED_LOCK)
+			before, database := snapshot(f), rows(f)
+			trace: Trace
+			services := SERVICES
+			services.github_download = published_download
+			w := Work{env = f.env, services = services, probe = trace_of(&trace)}
+			download := Published_Download{t = t, w = &w, problem = problem, starve = starve}
+			w.services.ctx = &download
+			code, out, err := execute(&w, {verb = .Ci})
+			events := trace.events[:trace.count]
+			file := string(download.path[:download.length])
+			stage, _ := parent_of(file)
+			testing.expect_value(t, download.calls, 1)
+			testing.expectf(t, code == 1 && out == "", "%q %v: %d %q", problem, starve, code, out)
+			testing.expect(t, w.recovery && !w.committed)
+			expected := LOST_RECOVERY
+			if !starve {
+				expected = fmt.aprintf("package: the GitHub download failed; an unverified directory was left at %s\n", stage)
+			}
+			testing.expect_value(t, err, expected)
+			testing.expect_value(t, len(w.fetched), 0)
+			for step in ([]Step{.Archive_Open, .Archive_Extract, .Prepare, .Journal_Write}) {
+				testing.expect_value(t, count_of(events, {step, 0}), 0)
+			}
+			testing.expect(t, snapshot(f) == before && rows(f) == database && !pending(f))
+			// execute has already destroyed the work.
+			kept, found := read_path(file)
+			testing.expect(t, found == .Found && string(kept) == "rival")
+			b: Path_Buffer
+			testing.expect(t, posix.unlink(cstr(file, &b)) == .OK)
+			testing.expect(t, posix.rmdir(cstr(stage, &b)) == .OK)
+		}
+	}
+}
+
+// Fails the first read of a new directory, after it may have been replaced.
+@(private = "file")
+Unidentified :: struct {
+	t:                  ^testing.T,
+	w:                  ^Work,
+	site:               int, // the .Created index: 0 a staging folder, 1 a copied tree
+	substitute, starve: bool,
+	hits:               int,
+}
+
+@(private = "file")
+unidentified_at :: proc(ctx: rawptr, step: Step, index: int) -> bool {
+	s := (^Unidentified)(ctx)
+	if step != .Created || index != s.site {return true}
+	s.hits += 1
+	if s.substitute {
+		made := string(s.w.residual.path[:s.w.residual.length])
+		from, to: Path_Buffer
+		moved := fmt.aprintf("%s.moved", made)
+		testing.expect(s.t, posix.rename(cstr(made, &from), cstr(moved, &to)) == 0)
+		put(s.t, made, "sentinel", "rival")
+	}
+	if s.starve {s.w.strict.refuse_at = s.w.strict.calls + 1}
+	return false
+}
+
+// The directory at path holds only what is expected: nothing was copied into a
+// directory that was not identified, and a rival in its place is unchanged.
+@(private = "file")
+left_alone :: proc(t: ^testing.T, path: string, substituted: bool) {
+	dir, found := open_dir(path)
+	if !testing.expectf(t, found == .Found, "%s is gone", path) {return}
+	defer close_fd(dir)
+	names, listed := list_dir(dir)
+	testing.expect(t, listed)
+	if !substituted {
+		testing.expect_value(t, len(names), 0)
+		return
+	}
+	testing.expect(t, len(names) == 1 && names[0] == "sentinel")
+	data, read := read_at(dir, "sentinel")
+	testing.expect(t, read == .Found && string(data) == "rival")
+}
+
+// Explicit recovery of what a failed command left.
+@(private = "file")
+recover_left :: proc(t: ^testing.T, path: string, substituted: bool) {
+	b: Path_Buffer
+	if substituted {
+		testing.expect(t, posix.unlink(cstr(join(path, "sentinel"), &b)) == .OK)
+		testing.expect(t, posix.rmdir(cstr(fmt.aprintf("%s.moved", path), &b)) == .OK)
+	}
+	testing.expect(t, posix.rmdir(cstr(path, &b)) == .OK)
+}
+
+// The first read after mkdtemp or mkdirat fails for a staging folder, an install
+// and a checkout.
+@(private = "file")
+unidentified_directory_cases :: proc(t: ^testing.T) {
+	for substitute in ([]bool{false, true}) {
+		f := fixture(t)
+		defer fixture_destroy(f)
+		context.allocator = vmem.arena_allocator(&f.arena)
+		context.temp_allocator = context.allocator
+		w: Work
+		probe := Unidentified{t = t, w = &w, site = 0, substitute = substitute}
+		w.probe = {&probe, unidentified_at}
+		path, made := new_stage(&w)
+		testing.expect(t, !made && path == "" && probe.hits == 1)
+		testing.expect(t, len(w.stages) == 0 && w.residual.left && w.recovery)
+		left := strings.clone(string(w.residual.path[:w.residual.length]))
+		// Nothing further is made while one directory is unaccounted for.
+		_, again := new_stage(&w)
+		testing.expect(t, !again && probe.hits == 1)
+		work_destroy(&w)
+		left_alone(t, left, substitute)
+		recover_left(t, left, substitute)
+	}
+
+	for checkout in ([]bool{false, true}) {
+		for substitute in ([]bool{false, true}) {
+			for starve in ([]bool{false, true}) {
+				f := fixture(t)
+				defer fixture_destroy(f)
+				context.allocator = vmem.arena_allocator(&f.arena)
+				context.temp_allocator = context.allocator
+				before, database := snapshot(f), rows(f)
+				destination := join(f.root, "out")
+				o := Options{verb = .Checkout, target = "seed", destination = destination} if checkout else installation(f)
+				w := Work{env = f.env, services = SERVICES}
+				probe := Unidentified{t = t, w = &w, site = 1, substitute = substitute, starve = starve}
+				w.probe = {&probe, unidentified_at}
+				code, out, err := execute(&w, o)
+				testing.expect_value(t, probe.hits, 1)
+				testing.expectf(t, code == 1 && out == "", "%v %v %v: %d %q", checkout, substitute, starve, code, out)
+				testing.expect(t, w.residual.left && w.recovery && !w.committed)
+				left := strings.clone(string(w.residual.path[:w.residual.length]))
+				parent, _ := parent_of(left)
+				testing.expect_value(t, parent, f.root if checkout else join(f.env.cwd, STORE_DIRECTORY))
+				expected := LOST_RECOVERY
+				if !starve {
+					reason := "copying the package failed" if checkout else "staging the package failed"
+					expected = fmt.aprintf("package: %s; an unverified directory was left at %s\n", reason, left)
+				}
+				testing.expect_value(t, err, expected)
+				testing.expect(t, rows(f) == database && !pending(f) && !exists(destination))
+				left_alone(t, left, substitute)
+				// Recovery by hand leaves the project as it was, and the same command succeeds.
+				recover_left(t, left, substitute)
+				testing.expect_value(t, snapshot(f), before)
+				done := drive(f, o)
+				testing.expectf(t, done.code == 0, "%v: %s", checkout, done.err)
+			}
+		}
+	}
+}
+
+// The replay of an installed package copies it into a child of a private stage.
+// A child that could not be identified keeps that stage and all that is in it.
+@(private = "file")
+unidentified_replay_cases :: proc(t: ^testing.T) {
+	Case :: struct {
+		substitute, starve: bool,
+	}
+	for c in ([]Case{{false, false}, {true, false}, {true, true}}) {
+		f := fixture(t)
+		defer fixture_destroy(f)
+		context.allocator = vmem.arena_allocator(&f.arena)
+		context.temp_allocator = context.allocator
+		seed := new_entry("seed", "1.0.0", f.seed_digest, "", KIND_INSTALLED, join(f.root, "seed"), {})
+		put(t, f.env.cwd, LOCKFILE_NAME, string(lock_bytes([]Entry{seed})))
+		before, database, lock := snapshot(f), rows(f), text_of(lock_path(f))
+		w := Work{env = f.env, services = SERVICES}
+		probe := Unidentified{t = t, w = &w, site = 1, substitute = c.substitute, starve = c.starve}
+		w.probe = {&probe, unidentified_at}
+		code, out, err := execute(&w, {verb = .Ci})
+		testing.expect_value(t, probe.hits, 1)
+		testing.expectf(t, code == 1 && out == "", "%v: %d %q", c, code, out)
+		testing.expect(t, w.residual.left && w.recovery && !w.committed)
+		left := strings.clone(string(w.residual.path[:w.residual.length]))
+		// The copy of the replay, not a staged change of the store.
+		stage, leaf := parent_of(left)
+		testing.expect_value(t, leaf, "tree")
+		if !testing.expect(t, len(w.stages) == 1) {continue}
+		testing.expect(t, w.stages[0].path == stage && w.stages[0].retained)
+		expected := LOST_RECOVERY
+		if !c.starve {expected = fmt.aprintf("package: installed package is unavailable; an unverified directory was left at %s\n", left)}
+		testing.expect_value(t, err, expected)
+		testing.expect(t, snapshot(f) == before && rows(f) == database && !pending(f))
+		testing.expect_value(t, text_of(lock_path(f)), lock)
+		// execute has already destroyed the work.
+		left_alone(t, left, c.substitute)
+		if c.substitute {testing.expect(t, exists(fmt.aprintf("%s.moved", left)))}
+		recover_left(t, left, c.substitute)
+		b: Path_Buffer
+		testing.expect(t, posix.rmdir(cstr(stage, &b)) == .OK)
+		done := drive(f, {verb = .Ci})
+		testing.expectf(t, done.code == 0, "%v: %s", c, done.err)
 	}
 }
 

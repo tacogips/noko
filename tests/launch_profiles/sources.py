@@ -5,6 +5,7 @@ The checkout is never modified. The copy keeps the repository layout so that
 relative imports and `#load` paths resolve. `vendor` is linked because it is
 only read.
 """
+import hashlib
 import os
 import shutil
 import subprocess
@@ -14,9 +15,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
-EARLIER = "claude-sonnet-5-5"
+# A synthetic stand-in for the one earlier model. Only a reader built with
+# READER_EDIT treats it as history; see reader_tree.
+EARLIER = "fixture-legacy-01"
 # Production spells no model name. The harness passes this one with --grant-model.
-CURRENT = "claude-sonnet-5-6"
+CURRENT = "fixture-current-a"
 
 # Checked-in files outside the copied directories that odin/ sources `#load`.
 LOADED_FILES = ("examples/workflows/fanout.json", "tests/task_reconcile/schema.sql",
@@ -25,10 +28,15 @@ LOADED_FILES = ("examples/workflows/fanout.json", "tests/task_reconcile/schema.s
 # resolves those imports even when it builds the product.
 IMPORTED_PACKAGES = ("tests/web_auth_accounts/authenticator", "tests/graphql_loop_views/fixture")
 PROFILE_FILE = "odin/runhost/profile.odin"
+# The production digest of the earlier model, and the scratch substitution that
+# makes a reader treat EARLIER as that model. Writers never take this edit.
+PIN_LINE = 'HISTORICAL_CLAUDE_MODEL_SHA256 :: "c13e66682022f86247ee30b2336ba8d28a498e2b2f683b85dd5290315ceb7949"\n'
+READER_EDIT = (PROFILE_FILE, PIN_LINE,
+               f'HISTORICAL_CLAUDE_MODEL_SHA256 :: "{hashlib.sha256(EARLIER.encode()).hexdigest()}"\n')
 # The one production line that picks the version of a new manifest.
 VERSION_LINE = "\tm.version = PROFILE_MANIFEST_VERSION\n"
 # The one decoder rule that treats an earlier version 1 model as history.
-HISTORY_LINE = "if m.version == 1 && id == .Claude && historical_claude_model(data[n:n + ml]) {"
+HISTORY_LINE = "if m.version == 1 && id == .Claude && historical_claude_model(data[n:n + ml], pin) {"
 # The one production line that frames the model into a launch fingerprint.
 FINGERPRINT_LINE = "frame(&ctx, transmute([]u8)model)\n"
 
@@ -40,7 +48,7 @@ def writer_edits(sealed, fingerprinted):
     framed into the claude launch fingerprint when it differs.
     """
     edits = [(PROFILE_FILE, VERSION_LINE, "\tm.version = 1\n"),
-             (PROFILE_FILE, HISTORY_LINE, "if false && historical_claude_model(data[n:n + ml]) {")]
+             (PROFILE_FILE, HISTORY_LINE, "if false && historical_claude_model(data[n:n + ml], pin) {")]
     if fingerprinted != sealed:
         edits.append((PROFILE_FILE, FINGERPRINT_LINE,
                       f'frame(&ctx, transmute([]u8)(string("{fingerprinted}") if g.id == .Claude else model))\n'))
@@ -70,6 +78,11 @@ def scratch_tree(dest, edits, extra=()):
             raise SystemExit(f"scratch edit target must occur once in {rel}: {old!r}")
         path.write_text(text.replace(old, new), encoding="utf-8")
     return dest
+
+
+def reader_tree(dest, edits=(), extra=()):
+    """A scratch tree whose historical reads know EARLIER, plus any other edits."""
+    return scratch_tree(dest, [READER_EDIT, *edits], extra)
 
 
 def build(package, out, *flags):

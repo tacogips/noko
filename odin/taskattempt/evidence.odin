@@ -68,8 +68,12 @@ evidence_ok :: proc(r: ^Record, e: ^Evidence) -> bool {
 source_valid :: proc(s: ^Source) -> bool {
 	if s.topic.n == 0 || s.handover.n == 0 || s.source_attempt.n == 0 || s.source_session.n == 0 {return false}
 	if s.workflow.n == 0 || s.resume_step.n == 0 {return false}
+	// First: it bounds every length that the checks below slice by.
+	buf: [SOURCE_WIRE_MAX]u8
+	digest, bounded := source_digest_checked(s^, buf[:])
+	if !bounded {return false}
 	if text_of(&s.outcome) != "reconciled" || s.open_claim || s.live_lease || s.superseded != s.fence {return false}
 	if !list_unique(&s.required) || !list_unique(&s.deliverables) || !list_unique(&s.prior) {return false}
 	if s.required.n == 0 || !list_has(&s.required, s.resume_step) {return false}
-	return digest_equal(s.digest, source_digest(s^))
+	return digest_equal(s.digest, digest)
 }

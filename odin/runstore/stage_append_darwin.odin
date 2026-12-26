@@ -90,11 +90,12 @@ Copy_Frames :: struct {
  transfer:          Transfer,
 }
 
-// The frames of revisions 2 to c.last, read FRAMES at a time and written
-// FRAME_BLOCK at a time, so a failed copy leaves the same candidate bytes for
-// either read size. `digest` is the header's; the last frame's comes back with
-// whether a decoded record ended the run. A carried scan (`trusted`) decodes
-// nothing.
+// The frames of revisions 2 to c.last, read and written FRAMES at a time. A
+// block is written only up to what was checked: after a failed read the complete
+// frames before it, after a defect the whole FRAME_BLOCK runs before it, so
+// damage leaves the same candidate bytes for either block size. `digest` is the
+// header's; the last frame's comes back with whether a decoded record ended the
+// run. A carried scan (`trusted`) decodes nothing.
 @(private = "file")
 copy_frames :: proc($FRAMES: int, c: ^Copy_Frames, digest: Digest, trusted: bool, pin: ^Window_Pin, cancel: Cancel_Check, cancel_ctx: rawptr) -> (Digest, bool, Reason) {
  #assert(FRAMES % FRAME_BLOCK == 0)
@@ -105,27 +106,38 @@ copy_frames :: proc($FRAMES: int, c: ^Copy_Frames, digest: Digest, trusted: bool
   if cancel != nil && cancel(cancel_ctx) {return {}, false, .Cancelled}
   frame_read, r := block_frame(&block, c.source, rev, c.last, c.transfer)
   if r != .None {return {}, false, r}
+  at := rev-block.first
+  good := false
   if trusted {
    // `running` is the stored digest of the frame before, verified just now,
    // so both parts of the chain reach the hash in one update.
-   next, good := verify_mode_frame(frame_read, running, c.contract, c.mode, block_chain(&block, rev, running))
-   if !good {return {}, false, .Corrupt}
+   next: Digest
+   next, good = verify_mode_frame(frame_read, running, c.contract, c.mode, block_chain(&block, rev, running))
    running = next
   } else {
-   next, prior_record, good := scan_frame(frame_read, running, c.header, rev, c.contract, c.mode, pin)
-   if !good || terminal_seen {return {}, false, .Corrupt}
-   if prior_record.terminal.cause != .None {terminal_seen = true}
+   next, prior_record, scanned_good := scan_frame(frame_read, running, c.header, rev, c.contract, c.mode, pin)
+   good = scanned_good && !terminal_seen
+   if good && prior_record.terminal.cause != .None {terminal_seen = true}
    running = next
   }
-  // A run of frames is written once every frame of it was checked: up to a
-  // FRAME_BLOCK boundary of the held block, or to the last frame it holds.
-  at := rev-block.first
-  if (at+1) % FRAME_BLOCK == 0 || at == block.whole-1 {
-   from := at - at % FRAME_BLOCK
-   offset := u64(HEADER_BYTES)+(block.first-2+from)*FRAME_BYTES
-   held := block.bytes[size_of(Digest):]
-   if _, written := transfer_all(c.candidate, held[from*FRAME_BYTES:(at+1)*FRAME_BYTES], offset, true, c.transfer); !written {return {}, false, .IO}
+  if !good {
+   // The checked runs of a wide block are still held. They are written before
+   // the refusal, and a write that fails outranks the defect behind it.
+   if !copy_held(c, &block, at - at % FRAME_BLOCK) {return {}, false, .IO}
+   return {}, false, .Corrupt
   }
+  if at == block.whole-1 && !copy_held(c, &block, block.whole) {return {}, false, .IO}
  }
  return running, terminal_seen, .None
+}
+
+// Writes the first `count` frames of the held block at their place in the
+// candidate, in one checked transfer. Nothing is transferred for none.
+@(private = "file")
+copy_held :: proc(c: ^Copy_Frames, block: ^Frame_Block($FRAMES), count: u64) -> bool {
+ if count == 0 {return true}
+ offset := u64(HEADER_BYTES)+(block.first-2)*FRAME_BYTES
+ held := block.bytes[size_of(Digest):]
+ _, written := transfer_all(c.candidate, held[:count*FRAME_BYTES], offset, true, c.transfer)
+ return written
 }

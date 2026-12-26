@@ -4,9 +4,16 @@ package taskattempt
 // digest share one field order.
 
 import "core:crypto/sha2"
+import "core:mem"
 
 SOURCE_MAGIC :: "NKTAS001"
 
+// The longest digested source: the magic, seven texts, eight numbers, the
+// content digest, two flags and three full lists. 4108 bytes.
+SOURCE_WIRE_MAX :: len(SOURCE_MAGIC) + 7 * (1 + MAX_ID) + 8 * 8 + size_of(Digest) + 2 + 3 * (1 + MAX_LIST * (1 + MAX_ID))
+
+// bad latches: after the first refused, failed or partial step nothing more is
+// read or written, and neither side of the walk may be used.
 Wire :: struct {
 	writing: bool,
 	out:     [dynamic]u8,
@@ -16,11 +23,14 @@ Wire :: struct {
 }
 
 wire_bytes :: proc(w: ^Wire, b: []u8) {
+	if w.bad {return}
 	if w.writing {
-		append(&w.out, ..b)
+		// A growth that fails appends only what fits.
+		n, err := append(&w.out, ..b)
+		if err != nil || n != len(b) {w.bad = true}
 		return
 	}
-	if w.bad || len(b) > len(w.input) - w.at {
+	if len(b) > len(w.input) - w.at {
 		w.bad = true
 		return
 	}
@@ -56,7 +66,8 @@ wire_text :: proc(w: ^Wire, t: ^Text) {
 	wire_u8(w, &t.n)
 	if int(t.n) > MAX_ID {
 		w.bad = true
-		t.n = 0
+		// A decoded length is cleared so that no caller slices by it.
+		if !w.writing {t.n = 0}
 		return
 	}
 	wire_bytes(w, t.b[:int(t.n)])
@@ -66,7 +77,7 @@ wire_list :: proc(w: ^Wire, l: ^List) {
 	wire_u8(w, &l.n)
 	if int(l.n) > MAX_LIST {
 		w.bad = true
-		l.n = 0
+		if !w.writing {l.n = 0}
 		return
 	}
 	for i in 0 ..< int(l.n) {wire_text(w, &l.at[i])}
@@ -114,7 +125,7 @@ wire_record :: proc(w: ^Wire, r: ^Record) {
 		w.bad = true
 		phase = 0
 	}
-	r.phase = Phase(phase)
+	if !w.writing {r.phase = Phase(phase)}
 	wire_u64(w, &r.reserved_ms)
 	wire_u64(w, &r.authorized_ms)
 	wire_u64(w, &r.expiry_ms)
@@ -137,13 +148,23 @@ sha256 :: proc(data: []u8) -> (d: Digest) {
 	return
 }
 
-source_digest :: proc(s: Source) -> Digest {
+// The digest of the source written into buf, which SOURCE_WIRE_MAX bytes always
+// hold. false for a length out of bounds or a short buf, with a zero digest that
+// stands for nothing and is never compared. Allocates nothing.
+source_digest_checked :: proc(s: Source, buf: []u8) -> (Digest, bool) {
 	copy_of := s
-	w := Wire{writing = true, out = make([dynamic]u8, 0, 4096, context.temp_allocator)}
-	defer delete(w.out)
+	w := Wire{writing = true, out = mem.buffer_from_slice(buf)}
 	magic: [len(SOURCE_MAGIC)]u8
 	copy(magic[:], SOURCE_MAGIC)
 	wire_bytes(&w, magic[:])
 	wire_source_body(&w, &copy_of)
-	return sha256(w.out[:])
+	if w.bad {return {}, false}
+	return sha256(w.out[:]), true
+}
+
+// Zero for a source whose lengths are out of bounds; source_valid refuses it.
+source_digest :: proc(s: Source) -> Digest {
+	buf: [SOURCE_WIRE_MAX]u8
+	digest, _ := source_digest_checked(s, buf[:])
+	return digest
 }

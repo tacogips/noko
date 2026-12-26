@@ -953,6 +953,16 @@ Copy_Run :: struct {
 	truncated:     bool,
 	said:          bool,
 	steps_at_say:  int, // releases begun before the first byte was printed
+	// History reads of the ownership proof, counted and damaged.
+	reads:         [Copy_Read]int,
+	refuse:        Maybe(Copy_Read), // fails this read with refuse_with
+	refuse_with:   catalog.Error,
+	exhaust:       Maybe(Copy_Read), // this read gets no memory
+}
+
+@(private = "file")
+no_memory :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	return nil, .Out_Of_Memory
 }
 
 @(private = "file")
@@ -1002,6 +1012,13 @@ copy_host :: proc(run: ^Copy_Run) -> Copy_Host {
 		},
 		observe = proc(data: rawptr, point: publisher.Point) -> bool {
 			return !((^Copy_Run)(data).unclean && point == .Committed)
+		},
+		history = proc(data: rawptr, step: Copy_Read, a: mem.Allocator) -> (mem.Allocator, catalog.Error) {
+			run := (^Copy_Run)(data)
+			run.reads[step] += 1
+			if at, set := run.refuse.?; set && at == step {return a, run.refuse_with}
+			if at, set := run.exhaust.?; set && at == step {return mem.Allocator{procedure = no_memory}, .None}
+			return a, .None
 		},
 		say = proc(data: rawptr, stream: pdfcli.Stream, text: string) -> bool {
 			run := (^Copy_Run)(data)
@@ -1207,6 +1224,118 @@ missing_transfer_releases_nothing :: proc(t: ^testing.T, root, unopened: Import_
 }
 
 @(private = "file")
+IMPORT_SECOND_REVISION :: `{"format":"noko-local-v1","id":"demo","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"two"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+
+@(private = "file")
+Found :: enum u8 {Current, Older, Changed, Extra_Entry, Other_Name, Folder, Executable}
+
+// A destination of the given shape, private to this user as a bundle must be.
+@(private = "file")
+place_destination :: proc(destination: string, found: Found, a: mem.Allocator) -> bool {
+	folder := c_of(destination, a) or_return
+	if !setup_mkdir({}, folder) {return false}
+	leaf := "other.json" if found == .Other_Name else "workflow.json"
+	path := child_of(destination, leaf, a) or_return
+	path_c := c_of(path, a) or_return
+	if found == .Folder {return setup_mkdir({}, path_c)}
+	text := IMPORT_SOURCE
+	#partial switch found {
+	case .Current: text = IMPORT_SECOND_REVISION
+	case .Changed: text, _ = strings.replace(IMPORT_SOURCE, `"one"`, `"own"`, 1, a)
+	}
+	mode := posix.mode_t{.IRUSR, .IWUSR}
+	if found == .Executable {mode += {.IXUSR}}
+	if !setup_write({}, path, text) || posix.chmod(path_c, mode) != .OK {return false}
+	if found != .Extra_Entry {return true}
+	extra := child_of(destination, "notes.txt", a) or_return
+	extra_c := c_of(extra, a) or_return
+	return setup_write({}, extra, "mine") && posix.chmod(extra_c, {.IRUSR, .IWUSR}) == .OK
+}
+
+// Which destinations are owned after the source moved to a second revision, and
+// what history is read to find out. A read that fails proves nothing: it is not
+// a foreign verdict and nothing is published.
+@(private = "file")
+copy_history_is_proven :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	home, made := private_fixture_dir(os.get_env_alloc("TMPDIR", a), "noko-copy-history.XXXXXX", a)
+	if !testing.expect(t, made) {return}
+	layout, prepared := prepare_case(home, "history", a)
+	if !testing.expect(t, prepared) {return}
+	source, source_ok := child_of(home, "demo.json", a)
+	parent, parent_ok := child_of(home, "out", a)
+	if !testing.expect(t, source_ok && parent_ok) {return}
+	parent_c, parent_copied := c_of(parent, a)
+	if !testing.expect(t, parent_copied) {return}
+	if !testing.expect(t, setup_write({}, source, IMPORT_SOURCE) && setup_mkdir({}, parent_c)) {return}
+
+	root := Import_Root{config = layout.config, store = layout.store}
+	paths := [1]string{source}
+	_, diagnostic, imported := workflow_import({verb = .Import, paths = paths[:], output = .Json}, a, acquire_import_root, &root)
+	if !testing.expectf(t, imported == 0, "import: %d %q", imported, diagnostic) {return}
+	{
+		access, owner, opened := open_import_root(&root, .Existing)
+		if !testing.expect(t, opened) {return}
+		defer catalog_close_root(access.root)
+		defer testing.expect(t, catalog.close(&owner) == .None)
+		items := [1]catalog.Change_Item{{id = "demo", bytes = transmute([]u8)string(IMPORT_SECOND_REVISION)}}
+		items[0].expected = catalog.Snapshot{authority = owner.root.authority, id = "demo", sequence = 1}
+		receipt, updated := catalog.apply(&owner, catalog.Caller{principal = "local", author = true}, {0 = 9},
+			catalog.Change{intent = .Update, items = items[:], reason = "second"}, a)
+		if !testing.expect_value(t, updated, catalog.Error.None) {return}
+		release_receipt(&receipt)
+	}
+
+	FOREIGN :: "destination is not an owned workflow bundle\n"
+	UNCHANGED :: "publication failed and the destination is unchanged\n"
+	EXHAUSTED :: "out of memory\n"
+	Row :: struct {
+		leaf:       string,
+		found:      Found,
+		refuse:     Maybe(Copy_Read),
+		error:      catalog.Error,
+		exhaust:    Maybe(Copy_Read),
+		diagnostic: string, // empty when the second revision is published
+		consults:   bool,
+	}
+	rows := []Row{
+		{leaf = "current", found = .Current},
+		{leaf = "older", found = .Older, consults = true},
+		{leaf = "changed", found = .Changed, diagnostic = FOREIGN, consults = true},
+		{leaf = "extra", found = .Extra_Entry, diagnostic = FOREIGN},
+		{leaf = "name", found = .Other_Name, diagnostic = FOREIGN},
+		{leaf = "folder", found = .Folder, diagnostic = FOREIGN},
+		{leaf = "mode", found = .Executable, diagnostic = FOREIGN},
+		{leaf = "page", found = .Older, refuse = .Page, error = .Busy, diagnostic = UNCHANGED, consults = true},
+		{leaf = "detail", found = .Older, refuse = .Detail, error = .Corrupt, diagnostic = UNCHANGED, consults = true},
+		{leaf = "page-memory", found = .Older, exhaust = .Page, diagnostic = EXHAUSTED, consults = true},
+		{leaf = "detail-memory", found = .Older, refuse = .Detail, error = .Out_Of_Memory, diagnostic = EXHAUSTED, consults = true},
+		{leaf = "render-memory", found = .Older, exhaust = .Render, diagnostic = EXHAUSTED, consults = true},
+	}
+	for row in rows {
+		destination, joined := child_of(parent, row.leaf, a)
+		if !testing.expect(t, joined && place_destination(destination, row.found, a)) {return}
+		bundle, bundle_ok := child_of(destination, "other.json" if row.found == .Other_Name else "workflow.json", a)
+		if !testing.expect(t, bundle_ok) {return}
+		before, _ := os.read_entire_file(bundle, a)
+		storage := [4]string{"demo", "--destination", destination, "--overwrite"}
+		run := Copy_Run{root = root, args = storage[:], refuse = row.refuse, refuse_with = row.error, exhaust = row.exhaust}
+		code, ran := run_copy_command(t, &run, a)
+		if !ran {return}
+		said := strings.to_string(run.err)
+		testing.expectf(t, said == row.diagnostic && code == (0 if row.diagnostic == "" else 1), "%s: %d %q", row.leaf, code, said)
+		consulted := run.reads[.Page] + run.reads[.Detail] + run.reads[.Render]
+		testing.expectf(t, (consulted > 0) == row.consults, "%s: %d history reads", row.leaf, consulted)
+		after, _ := os.read_entire_file(bundle, a)
+		want := IMPORT_SECOND_REVISION if row.diagnostic == "" else string(before)
+		testing.expectf(t, string(after) == want, "%s: the destination", row.leaf)
+	}
+}
+
+@(private = "file")
 transferred_owner_is_released_once :: proc(t: ^testing.T) {
 	STORE, CONFIG :: 101, 102
 	Case :: struct {
@@ -1389,6 +1518,7 @@ workflow_copy_cleanup_failures_are_diagnosed_once :: proc(t: ^testing.T) {
 	missing_transfer_releases_nothing(t, catalog_root, {config = empty.config, store = empty.store}, refused_destination, a)
 	transferred_owner_is_released_once(t)
 	probe_verdict_needs_a_clean_release(t)
+	copy_history_is_proven(t)
 }
 
 // Releases for real. The call numbered close_at, or every stream release when

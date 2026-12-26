@@ -532,20 +532,30 @@ copy_tree :: proc(from_dir, to_dir: i32, depth: int, budget: ^Copy_Budget) -> bo
 	return posix.fsync(posix.FD(to_dir)) == .OK
 }
 
-// Copy source_path into the new directory parent/name. created reports that this
-// call made the directory id names: only then may the caller remove it.
+// Copy source_path into the new directory parent/name, which spelled names in
+// full. created reports that this call made the directory id names: only then may
+// the caller remove it. A directory that was made and not identified is left,
+// empty, and recorded in w for the report.
 @(private)
-copy_into :: proc(source_path: string, parent: i32, name: string) -> (id: Identity, created, ok: bool) {
+copy_into :: proc(w: ^Work, source_path: string, parent: i32, name, spelled: string) -> (id: Identity, created, ok: bool) {
 	source, found := open_dir(source_path)
 	if found != .Found {return {}, false, false}
 	defer close_fd(source)
 	b: Path_Buffer
+	if !expect_residual(w, spelled) {return {}, false, false}
 	if posix.mkdirat(posix.FD(parent), cstr(name, &b), private_mode(0o755)) != .OK {return {}, false, false}
-	target := open_dir_at(parent, name)
-	if target < 0 {return {}, false, false}
+	target: i32 = -1
+	if proceed(w, .Created, 1) {target = open_dir_at(parent, name)}
+	if target < 0 {
+		keep_residual(w)
+		return {}, false, false
+	}
 	defer close_fd(target)
 	id, created = identity_of(target)
-	if !created {return {}, false, false}
+	if !created {
+		keep_residual(w)
+		return {}, false, false
+	}
 	budget: Copy_Budget
 	return id, true, copy_tree(source, target, 0, &budget)
 }

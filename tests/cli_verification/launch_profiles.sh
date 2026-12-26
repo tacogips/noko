@@ -23,8 +23,8 @@ for mode in $check_modes; do
   (cd "$store_fixture" && odin test "$store_package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/runstore-$mode")
   cp "$1/production-$mode" "$work/noko-$mode"
   cp "$1/driver-$mode" "$work/noko-driver-$mode"
-  python -B tests/launch_profiles/check.py "$work/noko-$mode" "$work/noko-driver-$mode"
-  python -B tests/launch_profiles/history_check.py "$work/noko-$mode" "$work/noko-driver-$mode"
+  LAUNCH_PROFILE_MODE="$mode" python -B tests/launch_profiles/check.py "$work/noko-$mode" "$work/noko-driver-$mode"
+  LAUNCH_PROFILE_MODE="$mode" python -B tests/launch_profiles/history_check.py "$work/noko-$mode" "$work/noko-driver-$mode"
 done
 RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove odin/modelswitch/proofs/Modelswitch.lean
 model=odin/modelswitch/profile.qnt

@@ -143,7 +143,7 @@ read_record :: proc(root_fd: i32, id, store_dir: string, installed: ^gsl.Stat = 
 	// One spare byte detects growth.
 	buf: [RECORD_LIMIT + 1]u8
 	size := int(opened.size)
-	done, read := read_whole(fd, buf[:size + 1])
+	done, read := read_whole(fd, buf[:size + 1], .Record_Read)
 	if !read || done != size {return {}}
 	current, current_code := gsl.stat_at(root_fd, name)
 	if current_code != 0 || !record_file_ok(current, seen) {return {}}
@@ -160,13 +160,22 @@ install_record :: proc(root_fd, directory: i32, path: cstring, text, id: string)
 	fd := i32(posix.openat(posix.FD(directory), STAGE_NAME, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600)))
 	if fd < 0 {return {}, false}
 	ok := posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o600)) == .OK
-	done := 0
+	done, interruptions := 0, 0
 	for ok && done < len(text) {
-		room: int = len(text) - done
-		n := int(posix.write(posix.FD(fd), raw_data(text[done:]), uint(room)))
-		if n < 0 && gcrm_errno()^ == EINTR {continue}
+		room, interrupted := scripted_transfer(.Stage_Write, len(text) - done)
+		n := -1
+		if !interrupted {
+			n = int(posix.write(posix.FD(fd), raw_data(text[done:]), uint(room)))
+			interrupted = n < 0 && gcrm_errno()^ == EINTR
+		}
+		if interrupted {
+			if interruptions >= TRANSFER_RETRIES {break}
+			interruptions += 1
+			continue
+		}
 		if n <= 0 || n > room {break}
 		done += n
+		interruptions = 0
 	}
 	ok = ok && done == len(text) && posix.fsync(posix.FD(fd)) == .OK
 	written, stated := gsl.stat_fd(fd)
@@ -180,10 +189,11 @@ install_record :: proc(root_fd, directory: i32, path: cstring, text, id: string)
 			return written, true
 		}
 	}
-	// Only the stage made here may be removed, so the name is looked at again.
-	// A partly written one has another length: identity decides.
+	// Only the stage made here, whole and unchanged, may be removed. Anything
+	// else, a partly written one included, stays for the next emptying of the
+	// directory, which the marker authorizes.
 	seen, code := gsl.stat_at(directory, STAGE_NAME)
-	if stated && code == 0 && seen.dev == written.dev && seen.ino == written.ino {
+	if stated && code == 0 && stage_file_ok(seen, written, len(text)) {
 		_ = posix.unlinkat(posix.FD(directory), STAGE_NAME, {})
 	}
 	return {}, false

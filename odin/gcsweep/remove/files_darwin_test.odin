@@ -269,6 +269,94 @@ when FAULTS {
 		return f
 	}
 
+	// A queue that holds an id which is not TEXT is refused before any removal:
+	// neither the expired session nor an earlier pending tree may change.
+	a_non_text_pending_id_stops_before_cleanup :: proc(t: ^testing.T, blob: bool) {
+		f := lone()
+		execute(f, CREATE_TOMBSTONES)
+		execute(f, CREATE_MESSAGE_TOMBSTONES)
+		rows := i64(1)
+		owned := [2]string{tree_of(f), fmt.tprintf("%s/p00000", f.artifacts)}
+		trees := owned[:1]
+		if blob {
+			// A full page of well-formed ids sorts before the BLOB.
+			execute(
+				f,
+				"INSERT INTO session_retention_tombstones WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i+1<?1) SELECT printf('p%05d',i),'wf','p','t',?2,'',7,1 FROM n",
+				{i64(PENDING_PAGE), f.artifacts},
+			)
+			execute(f, "INSERT INTO session_retention_tombstones VALUES (X'7A','wf','p','t',?1,'',7,1)", {f.artifacts})
+			rows = PENDING_PAGE + 1
+			make_directory(owned[1])
+			write_file(fmt.tprintf("%s/%s", owned[1], MARKER_NAME), marker("p00000", f.sessions))
+			write_file(fmt.tprintf("%s/result", owned[1]), "queued")
+			trees = owned[:]
+		} else {
+			execute(f, "INSERT INTO session_retention_tombstones VALUES (NULL,'wf','p','t',?1,'',7,1)", {f.artifacts})
+		}
+		PENDING_ROWS :: "SELECT count(*) FROM session_retention_tombstones WHERE cleanup_pending=1 AND artifact_root=?1"
+		PENDING_BYTES :: "SELECT coalesce(sum(payload_bytes),0) FROM session_retention_tombstones WHERE cleanup_pending=1 AND artifact_root=?1"
+		foreign_row: cstring = "SELECT count(*) FROM session_retention_tombstones WHERE cleanup_pending=1 AND typeof(session_id)='blob'" if blob else "SELECT count(*) FROM session_retention_tombstones WHERE cleanup_pending=1 AND typeof(session_id)='null'"
+		testing.expect_value(t, count(f, foreign_row), i64(1))
+		testing.expect_value(t, count(f, PENDING_ROWS, {f.artifacts}), rows)
+		testing.expect_value(t, count(f, PENDING_BYTES, {f.artifacts}), rows * 7)
+
+		rows_before := dump(f)
+		markers, results: [2]string
+		for tree, i in trees {
+			markers[i], _ = contents(fmt.tprintf("%s/%s", tree, MARKER_NAME))
+			results[i], _ = contents(fmt.tprintf("%s/result", tree))
+		}
+		preview := custom(f)
+		preview.mode = .Preview
+		for r in ([2]Store_Request{preview, custom(f)}) {
+			out := apply(r)
+			testing.expectf(t, out.state == .Failed, "blob=%v %v: %v", blob, r.mode, out.state)
+			testing.expect(t, !out.results.examined)
+			testing.expect_value(t, out.results.removed_count, u64(0))
+			testing.expect_value(t, out.results.removed_bytes, u64(0))
+			testing.expect_value(t, dump(f), rows_before)
+			testing.expect_value(t, stored(f, "old"), i64(1))
+			testing.expect_value(t, count(f, PENDING_ROWS, {f.artifacts}), rows)
+			testing.expect_value(t, count(f, PENDING_BYTES, {f.artifacts}), rows * 7)
+			for tree, i in trees {
+				marker_path, result_path := fmt.tprintf("%s/%s", tree, MARKER_NAME), fmt.tprintf("%s/result", tree)
+				if !testing.expectf(t, exists(marker_path) && exists(result_path), "blob=%v: %s changed", blob, tree) {continue}
+				marker_now, _ := contents(marker_path)
+				result_now, _ := contents(result_path)
+				testing.expect_value(t, marker_now, markers[i])
+				testing.expect_value(t, result_now, results[i])
+			}
+		}
+	}
+
+	// Only pending ids of the selected root are validated: a finished row with a
+	// foreign id and another root's queue do not stop a run.
+	other_rows_do_not_stop_a_pending_walk :: proc(t: ^testing.T) {
+		f := lone()
+		execute(f, CREATE_TOMBSTONES)
+		execute(f, CREATE_MESSAGE_TOMBSTONES)
+		elsewhere := fmt.tprintf("%s/elsewhere", f.root)
+		execute(f, "INSERT INTO session_retention_tombstones VALUES (NULL,'wf','p','t',?1,'',0,0)", {f.artifacts})
+		execute(f, "INSERT INTO session_retention_tombstones VALUES (X'7A','wf','p','t',?1,'',0,0)", {f.artifacts})
+		execute(f, "INSERT INTO session_retention_tombstones VALUES ('queued','wf','p','t',?1,'',7,1)", {f.artifacts})
+		execute(f, "INSERT INTO session_retention_tombstones VALUES ('other','wf','p','t',?1,'',7,1)", {elsewhere})
+		out := apply(custom(f))
+		testing.expect_value(t, out.state, gs.Store_State.Done)
+		testing.expect_value(t, out.results.removed_count, u64(1))
+		testing.expect_value(t, out.results.pending, u64(1))
+		testing.expect_value(t, count(f, "SELECT count(*) FROM session_retention_tombstones WHERE session_id='queued' AND cleanup_pending=0"), i64(1))
+
+		// The final listing of a run still reads every root, so the walk itself
+		// is asked about foreign ids of another root.
+		execute(f, "INSERT INTO session_retention_tombstones VALUES (NULL,'wf','p','t',?1,'',7,1)", {elsewhere})
+		execute(f, "INSERT INTO session_retention_tombstones VALUES (X'7B','wf','p','t',?1,'',7,1)", {elsewhere})
+		execute(f, "INSERT INTO session_retention_tombstones VALUES ('again','wf','p','t',?1,'',7,1)", {f.artifacts})
+		spent, walked := preview_walk(t, f, custom(f))
+		testing.expect(t, walked)
+		testing.expect_value(t, spent, 1)
+	}
+
 	@(private = "file")
 	tree_of :: proc(f: Fixture) -> string {return fmt.tprintf("%s/old", f.artifacts)}
 
@@ -499,6 +587,165 @@ when FAULTS {
 		completes_once(t, f, "failed unlink")
 	}
 
+	@(private = "file")
+	stage_seen: [2]u64
+
+	@(private = "file")
+	stage_of :: proc(f: Fixture) -> string {return fmt.tprintf("%s/.noko-cleanup.stage", tree_of(f))}
+
+	// The written stage gains a link, another mode or another length before the
+	// install: it is neither installed nor removed.
+	@(private = "file")
+	a_changed_stage_is_kept :: proc(t: ^testing.T) {
+		fault_hook = inject
+		defer fault_hook = nil
+		changes := [?]proc(f: Fixture) {
+			proc(f: Fixture) {
+				stage_seen = identity(stage_of(f))
+				assert(posix.link(c_path(stage_of(f)), c_path(fmt.tprintf("%s/second", f.root))) == .OK)
+			},
+			proc(f: Fixture) {
+				stage_seen = identity(stage_of(f))
+				assert(posix.chmod(c_path(stage_of(f)), file_mode(0o640)) == .OK)
+			},
+			proc(f: Fixture) {
+				stage_seen = identity(stage_of(f))
+				fd := posix.open(c_path(stage_of(f)), {.WRONLY, .APPEND})
+				assert(fd >= 0)
+				one := "x"
+				assert(posix.write(fd, raw_data(one), 1) == 1)
+				posix.close(fd)
+			},
+		}
+		for change, i in changes {
+			f := lone()
+			stage_seen = {}
+			armed = {point = .Before_Install, fixture = f, act = change}
+			out := apply(custom(f))
+			testing.expectf(t, armed.ran == 1 && armed.act == nil, "change %d did not run", i)
+			testing.expectf(t, exists(stage_of(f)) && identity(stage_of(f)) == stage_seen, "change %d: the stage is gone", i)
+			testing.expectf(t, !exists(record_of(f)), "change %d: installed", i)
+			testing.expect(t, exists(fmt.tprintf("%s/%s", tree_of(f), MARKER_NAME)))
+			testing.expect_value(t, out.results.pending, u64(1))
+			testing.expect_value(t, charge(f), header_bytes())
+			if i == 0 {assert(posix.unlink(c_path(fmt.tprintf("%s/second", f.root))) == .OK)}
+			armed = {}
+			completes_once(t, f, "changed stage")
+		}
+	}
+
+	@(private = "file")
+	cut_rmdir: bool
+	@(private = "file")
+	skip_refusals: int
+
+	@(private = "file")
+	cut_and_refuse :: proc(point: Fault_Point, name: string) -> bool {
+		if point == .Before_Rmdir && cut_rmdir {return false}
+		if point == .Before_Skip && skip_refusals > 0 {
+			skip_refusals -= 1
+			return false
+		}
+		return true
+	}
+
+	// A kept tree whose reason cannot be recorded fails the run, on the fresh
+	// cleanup and on the resumed one. What was committed is still counted.
+	@(private = "file")
+	an_unrecorded_reason_fails_the_run :: proc(t: ^testing.T) {
+		fault_hook = cut_and_refuse
+		defer fault_hook = nil
+		f := lone()
+		for fresh in ([2]bool{true, false}) {
+			cut_rmdir, skip_refusals = true, 1
+			out := apply(custom(f))
+			testing.expectf(t, skip_refusals == 0, "fresh %v: nothing was refused", fresh)
+			testing.expectf(t, out.state == .Failed, "fresh %v: %v", fresh, out.state)
+			testing.expect_value(t, out.results.removed_count, u64(1 if fresh else 0))
+			testing.expect(t, exists(tree_of(f)) && exists(record_of(f)))
+			testing.expect_value(t, charge(f), header_bytes())
+		}
+		g := lone()
+		for h in ([2]Fixture{f, g}) {
+			cut_rmdir, skip_refusals = true, 0
+			out := apply(custom(h))
+			testing.expect_value(t, out.state, gs.Store_State.Done)
+			testing.expect_value(t, skipped_reason(out.skipped, tree_of(h)), "artifactRemovalIncomplete")
+			testing.expect_value(t, out.results.pending, u64(1))
+			testing.expect_value(t, charge(h), header_bytes())
+		}
+		cut_rmdir = false
+		completes_once(t, f, "after an unrecorded reason")
+		completes_once(t, g, "after a cut")
+	}
+
+	// The scripted calls of one kind: zero interrupts, a positive number shortens.
+	@(private = "file")
+	Script :: struct {
+		kind:  Transfer,
+		steps: []int,
+		at:    int,
+	}
+
+	@(private = "file")
+	script: Script
+
+	@(private = "file")
+	follow_script :: proc(kind: Transfer) -> (interrupted: bool, room: int) {
+		if kind != script.kind || script.at >= len(script.steps) {return false, 0}
+		step := script.steps[script.at]
+		script.at += 1
+		return step == 0, step
+	}
+
+	// Seventeen interruptions in a row refuse one transfer. Sixteen, one byte of
+	// progress and sixteen more do not.
+	@(private = "file")
+	interrupted_transfers_are_bounded :: proc(t: ^testing.T) {
+		storm: [17]int
+		bearable: [33]int
+		bearable[16] = 1
+		defer transfer_hook = nil
+		for kind in Transfer {
+			for refused in ([2]bool{true, false}) {
+				f := lone()
+				// A record is read once the marker is gone.
+				if kind == .Record_Read {
+					armed = {point = .Before_Rmdir, fixture = f, stop = true}
+					fault_hook = inject
+					_ = apply(custom(f))
+					fault_hook = nil
+					testing.expect(t, exists(record_of(f)))
+				}
+				script = {kind, storm[:] if refused else bearable[:], 0}
+				transfer_hook = follow_script
+				out := apply(custom(f))
+				transfer_hook = nil
+				testing.expectf(t, script.at == len(script.steps), "%v %v: %d calls", kind, refused, script.at)
+				testing.expectf(t, out.state == .Done, "%v %v: %v", kind, refused, out.state)
+				if !refused {
+					testing.expectf(t, out.results.pending == 0 && !exists(tree_of(f)) && !exists(record_of(f)), "%v: not finished", kind)
+					continue
+				}
+				testing.expect_value(t, out.results.pending, u64(1))
+				testing.expect_value(t, charge(f), header_bytes())
+				switch kind {
+				case .Marker_Read:
+					testing.expect_value(t, skipped_reason(out.skipped, tree_of(f)), "artifactOwnerUnreadable")
+					testing.expect(t, exists(fmt.tprintf("%s/result", tree_of(f))), "emptied without its marker")
+				case .Record_Read:
+					testing.expect_value(t, skipped_reason(out.skipped, tree_of(f)), "artifactRootNotBoundToStore")
+					testing.expect(t, exists(tree_of(f)) && exists(record_of(f)))
+				case .Stage_Write:
+					testing.expect_value(t, skipped_reason(out.skipped, tree_of(f)), "artifactRemovalIncomplete")
+					testing.expect(t, !exists(record_of(f)), "a partial record was installed")
+					testing.expect(t, exists(fmt.tprintf("%s/%s", tree_of(f), MARKER_NAME)))
+				}
+				completes_once(t, f, "after a refused transfer")
+			}
+		}
+	}
+
 	// Another directory takes the name between two steps of one removal.
 	@(private = "file")
 	replaced_directories :: proc(t: ^testing.T) {
@@ -598,5 +845,8 @@ an_interrupted_removal_outside_the_default_layout_is_finished :: proc(t: ^testin
 		occupied_record_names(t)
 		swapped_and_interrupted_records(t)
 		replaced_directories(t)
+		a_changed_stage_is_kept(t)
+		an_unrecorded_reason_fails_the_run(t)
+		interrupted_transfers_are_bounded(t)
 	}
 }

@@ -239,10 +239,10 @@ test_profile_model_set_parse :: proc(t: ^testing.T) {
 	neither := []string{"--store", "/s", "--run-id", "7", "--if-revision", "0", "--step", "a"}
 	_, kind = parse_model_request("set", neither)
 	testing.expect_value(t, kind, Parse_Kind.Usage)
-	unknown := []string{"--store", "/s", "--run-id", "7", "--if-revision", "0", "--step", "a", "--profile", "claude-sonnet-5-5"}
+	unknown := []string{"--store", "/s", "--run-id", "7", "--if-revision", "0", "--step", "a", "--profile", LEGACY}
 	_, kind = parse_model_request("set", unknown)
 	testing.expect_value(t, kind, Parse_Kind.Usage)
-	current := []string{"--store", "/s", "--run-id", "7", "--if-revision", "0", "--step", "a", "--profile", "claude-sonnet-5-6"}
+	current := []string{"--store", "/s", "--run-id", "7", "--if-revision", "0", "--step", "a", "--profile", "fixture-current-a"}
 	_, kind = parse_model_request("set", current)
 	testing.expect_value(t, kind, Parse_Kind.Usage)
 	dup := []string{"--store", "/s", "--run-id", "7", "--if-revision", "0", "--step", "a", "--profile", "agy", "--profile", "codex"}
@@ -274,22 +274,58 @@ literal_manifest :: proc(id, adapter, effort: u8, model: string, fp: [32]u8, out
 	return n
 }
 
+// A synthetic stand-in for the earlier model. The digest was computed outside
+// the package (SHA-256 of the name); production keeps its own pin.
+@(private)
+LEGACY :: "fixture-legacy-01"
+@(private)
+LEGACY_SHA256 :: "22fd8898daa36537815784e8d30f304adbc504a81713ebae8ca73a0c188d74c1"
+
+// The production parser with the synthetic digest, strict and inspecting.
+@(private)
+legacy_decode :: proc(data: []u8) -> (Profile_Manifest, bool) {
+	parsed, ok := profile_manifest_parse(data, false, LEGACY_SHA256)
+	return parsed.manifest, ok
+}
+
+@(private)
+legacy_inspect :: proc(data: []u8) -> (Profile_Inspection, bool) {
+	return profile_manifest_parse(data, true, LEGACY_SHA256)
+}
+
+@(test)
+test_historical_claude_digest_is_pinned :: proc(t: ^testing.T) {
+	testing.expect_value(
+		t,
+		string(HISTORICAL_CLAUDE_MODEL_SHA256),
+		"c13e66682022f86247ee30b2336ba8d28a498e2b2f683b85dd5290315ceb7949",
+	)
+	// The synthetic name is not the pinned model: without the test digest its
+	// version 1 record stays launchable through both public-path decoders.
+	fp: [32]u8 = {0 = 4}
+	buf: [PROFILE_MANIFEST_MAX]u8
+	n := literal_manifest(1, 1, 1, LEGACY, fp, buf[:])
+	_, strict := profile_manifest_decode(buf[:n])
+	view, inspected := profile_manifest_inspect(buf[:n])
+	testing.expect(t, strict && inspected && !view.historical[0], "not the production pin")
+}
+
 @(test)
 test_historical_claude_model_is_inspect_only :: proc(t: ^testing.T) {
 	fp: [32]u8 = {0 = 4, 31 = 9}
 	buf: [PROFILE_MANIFEST_MAX]u8
 
-	n := literal_manifest(1, 1, 1, "claude-sonnet-5-5", fp, buf[:])
-	_, ok := profile_manifest_decode(buf[:n])
+	n := literal_manifest(1, 1, 1, LEGACY, fp, buf[:])
+	_, ok := legacy_decode(buf[:n])
 	testing.expect(t, !ok, "the earlier model never decodes for launch")
-	old, iok := profile_manifest_inspect(buf[:n])
+	old, iok := legacy_inspect(buf[:n])
 	testing.expect(t, iok && old.historical[0], "the earlier model stays readable")
 	testing.expect(t, old.manifest.fps[0] == fp, "sealed bytes are kept")
 
 	n = literal_manifest(1, 1, 1, "fake-claude-1", fp, buf[:])
-	m, dok := profile_manifest_decode(buf[:n])
+	m, dok := legacy_decode(buf[:n])
 	testing.expect(t, dok, "the current model decodes")
-	now, nok := profile_manifest_inspect(buf[:n])
+	now, nok := legacy_inspect(buf[:n])
 	testing.expect(t, nok && !now.historical[0] && now.manifest == m, "current evidence is not historical")
 	encoded: [PROFILE_MANIFEST_MAX]u8
 	en := profile_manifest_encode(m, encoded[:])
@@ -302,23 +338,23 @@ test_historical_claude_model_is_inspect_only :: proc(t: ^testing.T) {
 		model:               string,
 	}
 	kept := [?]Row {
-		{1, 1, 1, "claude-sonnet-5-4"},
-		{1, 1, 1, "claude-sonnet-5-5-medium"},
-		{1, 1, 1, "claude-sonnet-5-"},
-		{2, 2, 1, "claude-sonnet-5-5"},
-		{3, 3, 0, "claude-sonnet-5-5"},
+		{1, 1, 1, "fixture-legacy-02"},
+		{1, 1, 1, "fixture-legacy-01-medium"},
+		{1, 1, 1, "fixture-legacy-0"},
+		{2, 2, 1, LEGACY},
+		{3, 3, 0, LEGACY},
 	}
 	for r in kept {
 		n = literal_manifest(r.id, r.adapter, r.effort, r.model, fp, buf[:])
-		got, strict := profile_manifest_decode(buf[:n])
-		old_view, inspected := profile_manifest_inspect(buf[:n])
+		got, strict := legacy_decode(buf[:n])
+		old_view, inspected := legacy_inspect(buf[:n])
 		testing.expectf(t, strict && inspected && !old_view.historical[0], "kept %v", r)
 		model, mok := profile_manifest_model(&got, 0)
 		testing.expectf(t, mok && model == r.model, "recorded model %v", r)
 	}
 	// Version 2 has no historical slot.
-	n = literal_manifest(1, 1, 1, "claude-sonnet-5-5", fp, buf[:], "NOKOPRF2")
-	v2, v2ok := profile_manifest_decode(buf[:n])
+	n = literal_manifest(1, 1, 1, LEGACY, fp, buf[:], "NOKOPRF2")
+	v2, v2ok := legacy_decode(buf[:n])
 	testing.expect(t, v2ok && v2.version == 2, "version 2 launches the recorded model")
 	v2n := profile_manifest_encode(v2, encoded[:])
 	testing.expect(t, string(encoded[:v2n]) == string(buf[:n]), "exact version 2 encoding")
@@ -326,23 +362,23 @@ test_historical_claude_model_is_inspect_only :: proc(t: ^testing.T) {
 		{1, 1, 1, "bad model"},
 		{1, 1, 1, ""},
 		{2, 2, 1, "a b"},
-		{1, 1, 0, "claude-sonnet-5-5"},
-		{1, 2, 1, "claude-sonnet-5-5"},
+		{1, 1, 0, LEGACY},
+		{1, 2, 1, LEGACY},
 	}
 	for r in bad {
 		n = literal_manifest(r.id, r.adapter, r.effort, r.model, fp, buf[:])
-		_, strict := profile_manifest_decode(buf[:n])
-		_, inspected := profile_manifest_inspect(buf[:n])
+		_, strict := legacy_decode(buf[:n])
+		_, inspected := legacy_inspect(buf[:n])
 		testing.expectf(t, !strict && !inspected, "refused tuple %v", r)
 	}
-	n = literal_manifest(1, 1, 1, "claude-sonnet-5-5", fp, buf[:])
-	_, cut := profile_manifest_inspect(buf[:n - 1])
+	n = literal_manifest(1, 1, 1, LEGACY, fp, buf[:])
+	_, cut := legacy_inspect(buf[:n - 1])
 	testing.expect(t, !cut, "truncated")
 	buf[n] = 0
-	_, long := profile_manifest_inspect(buf[:n + 1])
+	_, long := legacy_inspect(buf[:n + 1])
 	testing.expect(t, !long, "trailing byte")
 	buf[n - 1] ~= 1
-	_, sum := profile_manifest_inspect(buf[:n])
+	_, sum := legacy_inspect(buf[:n])
 	testing.expect(t, !sum, "bad digest")
 }
 
@@ -371,7 +407,7 @@ literal_claude_fingerprint :: proc(model: string) -> (fp: [32]u8) {
 @(test)
 test_fingerprint_binds_the_claude_model :: proc(t: ^testing.T) {
 	current := literal_claude_fingerprint("fake-claude-1")
-	earlier := literal_claude_fingerprint("claude-sonnet-5-5")
+	earlier := literal_claude_fingerprint(LEGACY)
 	got, ok := profile_fingerprint(pgrant(.Claude))
 	testing.expect(t, ok && got == current, "current fingerprint")
 	testing.expect(t, got != earlier, "an earlier fingerprint differs")
@@ -380,10 +416,10 @@ test_fingerprint_binds_the_claude_model :: proc(t: ^testing.T) {
 	buf: [PROFILE_MANIFEST_MAX]u8
 	grants := []Profile_Grant{pgrant(.Claude)}
 	n := literal_manifest(1, 1, 1, "fake-claude-1", earlier, buf[:])
-	stale, sok := profile_manifest_decode(buf[:n])
+	stale, sok := legacy_decode(buf[:n])
 	testing.expect(t, sok && !profile_manifest_authorizes(&stale, .Claude, grants), "stale fingerprint")
 	n = literal_manifest(1, 1, 1, "fake-claude-1", current, buf[:])
-	fresh, fok := profile_manifest_decode(buf[:n])
+	fresh, fok := legacy_decode(buf[:n])
 	testing.expect(t, fok && profile_manifest_authorizes(&fresh, .Claude, grants), "current grant")
 }
 
@@ -407,17 +443,17 @@ literal_pair :: proc(first, second, out: []u8) -> int {
 test_historical_inspection_keeps_canonical_order :: proc(t: ^testing.T) {
 	fp: [32]u8 = {0 = 4}
 	a, b, buf: [PROFILE_MANIFEST_MAX]u8
-	an := literal_manifest(1, 1, 1, "claude-sonnet-5-5", fp, a[:])
+	an := literal_manifest(1, 1, 1, LEGACY, fp, a[:])
 	bn := literal_manifest(2, 2, 1, "fake-codex-1", fp, b[:])
 
 	n := literal_pair(a[:an], b[:bn], buf[:])
-	_, strict := profile_manifest_decode(buf[:n])
-	old, ok := profile_manifest_inspect(buf[:n])
+	_, strict := legacy_decode(buf[:n])
+	old, ok := legacy_inspect(buf[:n])
 	testing.expect(t, !strict && ok && old.historical[0] && !old.historical[1], "ordered pair")
 
 	n = literal_pair(b[:bn], a[:an], buf[:])
-	_, strict = profile_manifest_decode(buf[:n])
-	_, ok = profile_manifest_inspect(buf[:n])
+	_, strict = legacy_decode(buf[:n])
+	_, ok = legacy_inspect(buf[:n])
 	testing.expect(t, !strict && !ok, "reordered entries")
 }
 

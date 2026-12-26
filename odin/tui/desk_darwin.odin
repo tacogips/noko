@@ -65,6 +65,15 @@ DESK_NOTE_BYTES :: 256
 ANSWER_PENDING :: "answer pending"
 @(private)
 ANSWER_SENT :: "answer sent; the run goes on"
+// Put before a child's outcome, where a long line cannot cut them off.
+@(private)
+MORE_FAILED :: "[another failed] "
+@(private)
+PEER_PENDING :: "[answer pending] "
+
+// What the footer note reports about a child of this session, if anything.
+@(private)
+Desk_Outcome :: enum u8 {None, Good, Failed}
 
 @(private)
 Desk_View :: struct {
@@ -106,6 +115,9 @@ Desk_View :: struct {
 	message_n:     int,
 	note:          [DESK_NOTE_BYTES]u8, // what the last act said
 	note_n:        int,
+	outcome:       Desk_Outcome,
+	failed_more:   bool, // a second failure behind the one in note
+	status_line:   [len(MORE_FAILED) + len(PEER_PENDING) + DESK_NOTE_BYTES]u8,
 	stale:         bool, // list again now
 	listed_at:     i64,
 	painted_at:    i64, // Unix second of the last countdown
@@ -125,6 +137,7 @@ desk_note :: proc(v: ^Desk_View) -> string {
 @(private)
 desk_say :: proc(v: ^Desk_View, parts: ..string) {
 	v.note_n = 0
+	v.outcome, v.failed_more = .None, false
 	for part in parts {v.note_n += copy(v.note[v.note_n:], part)}
 	// A cut may end inside a character, and a row must be valid text.
 	for v.note_n > 0 && !utf8.valid_string(string(v.note[:v.note_n])) {v.note_n -= 1}
@@ -522,11 +535,33 @@ desk_answering :: proc(v: ^Desk_View) -> bool {
 	return false
 }
 
-// The footer's message: what the last act said, else that an answer runs.
+// The footer's message: what the last act said, else that an answer runs. A
+// child's outcome also says that another one failed or has not ended. The result
+// borrows v until the next call or note.
 @(private)
 desk_status :: proc(v: ^Desk_View) -> string {
-	if v.note_n > 0 {return desk_note(v)}
-	return ANSWER_PENDING if desk_answering(v) else ""
+	if v.note_n == 0 {return ANSWER_PENDING if desk_answering(v) else ""}
+	if v.outcome == .None {return desk_note(v)}
+	pending := desk_answering(v)
+	if !pending && !v.failed_more {return desk_note(v)}
+	n := 0
+	if v.failed_more {n += copy(v.status_line[n:], MORE_FAILED)}
+	if pending {n += copy(v.status_line[n:], PEER_PENDING)}
+	n += copy(v.status_line[n:], desk_note(v))
+	return string(v.status_line[:n])
+}
+
+// Say how a child ended. A failure or an unknown result stays in the footer
+// until the operator acts: no later child of this poll or the next replaces it.
+@(private)
+desk_outcome :: proc(v: ^Desk_View, outcome: Desk_Outcome, parts: ..string) {
+	if v.note_n > 0 && v.outcome == .Failed {
+		if outcome == .Failed {v.failed_more = true}
+		v.core.notice = .None
+		return
+	}
+	desk_say(v, ..parts)
+	v.outcome = outcome
 }
 
 // How an answer's child ended. Only status zero is success. A signal (above
@@ -536,14 +571,14 @@ desk_status :: proc(v: ^Desk_View) -> string {
 desk_answered :: proc(v: ^Desk_View, child: ^Child, code: int) {
 	switch {
 	case code == 0:
-		desk_say(v, ANSWER_SENT)
+		desk_outcome(v, .Good, ANSWER_SENT)
 	case code < 0 || code > 128:
-		desk_say(v, "answer: the result is unknown; see the list")
+		desk_outcome(v, .Failed, "answer: the result is unknown; see the list")
 	case child.used > 0:
-		desk_say(v, "answer: ", string(child.line[:child.used]))
+		desk_outcome(v, .Failed, "answer: ", string(child.line[:child.used]))
 	case:
 		buf: [64]u8
-		desk_say(v, fmt.bprintf(buf[:], "answer: failed with status %d; see the list", code))
+		desk_outcome(v, .Failed, fmt.bprintf(buf[:], "answer: failed with status %d; see the list", code))
 	}
 }
 
@@ -559,7 +594,7 @@ desk_children :: proc(v: ^Desk_View) -> (redraw: bool) {
 		if act != .Send {
 			desk_answered(v, &child, code)
 		} else if code != 0 && child.used > 0 {
-			desk_say(v, "send: ", string(child.line[:child.used]))
+			desk_outcome(v, .Failed, "send: ", string(child.line[:child.used]))
 		}
 		v.stale = true
 		redraw = true

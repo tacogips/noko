@@ -151,15 +151,16 @@ profile_manifest_encode :: proc(m: Profile_Manifest, out: []u8) -> int {
 @(private)
 HISTORICAL_CLAUDE_MODEL_SHA256 :: "c13e66682022f86247ee30b2336ba8d28a498e2b2f683b85dd5290315ceb7949"
 
+// `pin` is always HISTORICAL_CLAUDE_MODEL_SHA256 in the product. Package tests
+// pass the digest of a synthetic name, so no fixture spells the real one.
 @(private)
-historical_claude_model :: proc(model: []u8) -> bool {
+historical_claude_model :: proc(model: []u8, pin: string) -> bool {
 	digest := sha256(model)
-	hex := string(HISTORICAL_CLAUDE_MODEL_SHA256)
 	digits := "0123456789abcdef"
 	for b, i in digest {
 		hi := digits[b >> 4]
 		lo := digits[b & 15]
-		if hex[2 * i] != hi || hex[2 * i + 1] != lo {
+		if pin[2 * i] != hi || pin[2 * i + 1] != lo {
 			return false
 		}
 	}
@@ -191,7 +192,9 @@ profile_manifest_inspect :: proc(data: []u8) -> (Profile_Inspection, bool) {
 }
 
 @(private)
-profile_manifest_parse :: proc(data: []u8, allow_historical: bool) -> (out: Profile_Inspection, ok: bool) {
+profile_manifest_parse :: proc(
+	data: []u8, allow_historical: bool, pin := HISTORICAL_CLAUDE_MODEL_SHA256,
+) -> (out: Profile_Inspection, ok: bool) {
 	m: Profile_Manifest
 	if len(data) < 8 + 2 + 32 || len(data) > PROFILE_MANIFEST_MAX {
 		return {}, false
@@ -233,7 +236,7 @@ profile_manifest_parse :: proc(data: []u8, allow_historical: bool) -> (out: Prof
 		}
 		m.model_lens[i] = u16(ml)
 		copy(m.models[i][:], data[n:n + ml])
-		if m.version == 1 && id == .Claude && historical_claude_model(data[n:n + ml]) {
+		if m.version == 1 && id == .Claude && historical_claude_model(data[n:n + ml], pin) {
 			if !allow_historical {
 				return {}, false
 			}

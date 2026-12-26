@@ -38,6 +38,10 @@ Console_Receipt :: struct {
 // The confirmed read, injected so tests can count and fail it.
 Console_Read_Proc :: #type proc(ctx: rawptr, root: string, id: u64) -> (Console_Receipt, bool)
 
+// One sample of a terminal run, from a single confirmed read, for one instance
+// row. Injected like the read above.
+Console_Terminal_Proc :: #type proc(ctx: rawptr, root: string, id: u64, revision, instance: [32]u8) -> runhost.Pinned_Terminal
+
 // Fixed owned storage. Keep it at one address until the worker is joined.
 Console_Host :: struct {
 	g:           ^Gen_Serve,
@@ -53,6 +57,7 @@ Console_Host :: struct {
 	controller:  cv.Controller,
 	channel:     ch.Channel,
 	read:        Console_Read_Proc,
+	terminal:    Console_Terminal_Proc, // inventory rows of ended runs
 	read_ctx:    rawptr,
 	inventory:   ^Console_Inventory, // version two only
 	schema:      cgql.Schema,
@@ -65,16 +70,24 @@ Console_Host :: struct {
 console_read_confirmed :: proc(ctx: rawptr, root: string, id: u64) -> (out: Console_Receipt, ok: bool) {
 	receipt, reason := runhost.session_read(root, id)
 	if reason != .None { return {}, false }
+	return console_receipt(receipt), true
+}
+
+console_terminal_confirmed :: proc(ctx: rawptr, root: string, id: u64, revision, instance: [32]u8) -> runhost.Pinned_Terminal {
+	return runhost.pinned_terminal(root, id, revision, instance)
+}
+
+// The same confirmed projection as `noko session status`. The cause is a static
+// name and stays empty for a nonterminal head.
+console_receipt :: proc(receipt: runhost.Receipt_Data) -> (out: Console_Receipt) {
 	digits := "0123456789abcdef"
 	for b, i in receipt.chain {
 		out.chain[i * 2] = digits[b >> 4]
 		out.chain[i * 2 + 1] = digits[b & 15]
 	}
 	out.revision = receipt.revision
-	// The same confirmed projection as `noko session status`. The cause is a
-	// static name and stays empty for a nonterminal head.
 	out.cause = runhost.session_status(receipt).cause
-	return out, true
+	return out
 }
 
 console_grant :: proc(console: ^Console_Host) -> cv.Grant {

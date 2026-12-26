@@ -409,6 +409,18 @@ a search row gives no names of dependencies.
 * **`offers`**: `pkgcli.find_offers({user_scope = true}, real, real, a)`: the
   roots of the search, read twice. `.Missing` is an empty list, `.Unreadable`
   "The package list cannot be read.".
+* **Paired listing** (not yet adopted by the screen): `pkgcli.find_listing`
+  returns the rows of the search, each with the identity of the root it was read
+  from, from one sample that a second reading confirmed. Release once with
+  `listing_destroy`. It selects with the search's own steps, so a limit cuts by
+  name and directory before `--all` orders by identity; an exact name or version
+  is selected before the cut. Only an `Installable` row carries registry and root;
+  `Ambiguous` means another identity shows alike, also past the limit;
+  `Browse_Only` comes from a root without `registry-index.json`, which `discover`
+  skips. `find_offer` and `find_offers` report indexed roots only. Where an
+  indexed and an indexless root hold the same registry, name and directory, the
+  search shows the indexed row. The two older calls pair rows and identities by
+  four texts and cannot tell which root a shown row came from.
 * **`install`**: `pkgstore_local.install_observed` with the listed offer, `{verb =
   .Install, target = offer.name, scope = "user", json = true}` and `Env{cwd = "/dev/null/noko-app", home = real,
   db_path = db}`. **The working folder must not exist**: `root_candidate` looks

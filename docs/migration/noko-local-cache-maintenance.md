@@ -39,7 +39,14 @@ creation and revalidate device, inode, ownership, single links and sidecars
 under lock through SQLite handoff. Refuse path drift and symlinks.
 For absence only, sync a private identity seed, publish without replacement
 and sync the directory. A crash may leave a valid retryable seed.
-Never adopt a preexisting empty file.
+Never adopt a preexisting empty file. The stage is checked against the
+identity it was created with up to the exclusive rename, and only that file is
+ever removed. SQLite opens by path, so each handoff requires the path to reach
+the pinned root and the expected file. Inspection records every identity and
+absence, and they are rechecked before chmod and before the writable open.
+The path is also checked again after inspection, so a root moved by then is
+refused before any mode changes.
+These checks cover changes visible when they run, not an atomic open.
 
 Inspect existing files read-only before writable access, chmod, recovery or
 journal changes. Require SQLite, application ID 1380533064, generation 0–2
