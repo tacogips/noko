@@ -15,13 +15,22 @@ import subprocess
 import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+sys.path.append(str(Path(__file__).resolve().parent))
 import check_modes  # noqa: E402
+from judgments import Verdicts, one_summary  # noqa: E402
+from workflow_process import ScriptedTests, test_build, test_launches, test_run  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 MODEL = "odin/webeditor/model.qnt"
 PROOF = "odin/webeditor/proofs/Bound.lean"
 MODES = check_modes.select({"debug": "-debug", "speed": "-o:speed"})
+MEMORY = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
+REPLAY_DIR = "tests/web_editor/replay"
+# Every test of the replay driver's package, which is `main`.
+REPLAY_TESTS = ("step_reads_keep_no_storage", "a_refused_runner_is_no_divergence",
+                "the_first_difference_names_one_field")
 # package path -> (package name, tests run here)
 TESTS = {
     "odin/webeditor": ("webeditor", [
@@ -181,8 +190,187 @@ def check_transcripts(work):
             sys.exit(f"the gate's transcript control {number} failed")
 
 
+def test_modes():
+    """The modes of the native test builds."""
+    return check_modes.select(("none", "speed"))
+
+
+def host_tests(run, work, modes):
+    """One test build for each package and mode; the named tests are selected
+    at run time and must all finish."""
+    for path, (package, names) in TESTS.items():
+        selected = [f"{package}.{name}" for name in names]
+        for mode in modes:
+            binary = work / f"{package}-{mode}"
+            test_build(run, f"build-test-{package}-{mode}", path, binary, ["-vet", f"-o:{mode}", *MEMORY])
+            text, _ = test_run(run, f"test-{package}-{mode}", binary, selected, len(names))
+            if not one_summary(text, len(names)):
+                sys.exit(f"{package} {mode} did not finish {len(names)} tests")
+
+
+def replay_inventory(folder):
+    """The package in `folder` declares exactly the pinned replay tests, each
+    once, in any order. Each `@` of each of its Odin files begins a line of one
+    of two exact layouts, so no test can be declared out of this count."""
+    declared = []
+    for path in sorted(Path(folder).glob("*.odin")):
+        text = path.read_text()
+        tests = re.findall(r"^@\(test\)\n(\w+) ::", text, re.M)
+        private = re.findall(r'^@\(private = "file"\)$', text, re.M)
+        if text.count("@") != len(tests) + len(private):
+            sys.exit(f"the replay driver has an attribute in an unsupported layout in {path.name}")
+        declared += tests
+    if sorted(declared) != sorted(REPLAY_TESTS):
+        sys.exit(f"the replay driver declares other tests than {sorted(REPLAY_TESTS)}")
+
+
+def replay_unit(run, work, folder=ROOT / REPLAY_DIR):
+    """The replay driver's own tests, by their qualified names."""
+    replay_inventory(folder)
+    names = [f"main.{name}" for name in REPLAY_TESTS]
+    binary = work / "replay-unit"
+    test_build(run, "build-replay-unit", REPLAY_DIR, binary, ["-vet", *check_modes.plain(), *MEMORY])
+    text, _ = test_run(run, "replay-unit", binary, names, len(names))
+    if not one_summary(text, len(names)):
+        sys.exit("the replay driver tests did not finish")
+
+
+def stopped(call):
+    """Whether `call` ended the gate."""
+    try:
+        call()
+    except SystemExit:
+        return True
+    return False
+
+
+def check_counts():
+    """The shared summary of one test run, on literal outputs."""
+    clean = "noise\n\nFinished 10 tests in 1.5ms. All tests were successful.\nmore diagnostics\n"
+    single = "noise\nFinished 1 test in 1ms. The test was successful.\nmore diagnostics\n"
+    failed = "[ERROR] --- [a.odin:1:x()] the mapped assertion\nFinished 1 test in 2m3.25s. The test failed.\n - p.n\n"
+    accepted = [one_summary(clean, 10), one_summary(single, 1), one_summary(failed, 1, failed=True),
+                one_summary("Finished 10 tests in 1ms. All tests were successful.", 10),
+                one_summary("\x1b[32mFinished 2 tests in 900\u00b5s. All tests were \x1b[0msuccessful.\n", 2)]
+    line = "Finished 10 tests in 1ms. All tests were successful.\n"
+    nine = "Finished 9 tests in 1ms. All tests were successful.\n"
+    refused = [one_summary(text, 10) for text in (
+        "", nine, line + nine, nine + line, line + line, "x " + line, line + "x Finished 9 tests\n",
+        "Finished 10 tests in 1ms.", "Finished 10 tests in 1ms.\n",
+        "Finished 10 tests in 1ms", "Finished 10 tests in 1ms. All tests were\n", "Finished 10 tests\n",
+        "Finished 10 tests in 1ms. All tests were successful\n",
+        "Finished 10 tests in 1ms. All tests were successful. x\n",
+        "Finished 10 tests in 1ms. All tests failed.\n", "Finished 10 tests in 1ms. 1 test failed.\n",
+        "Finished 10 tests in 1ms. The test was successful.\n",
+        "Finished 100 tests in 1ms. All tests were successful.\n",
+        "Finished 10 tests in 1ms. 1 test was left undone. All tests were successful.\n")]
+    refused += [one_summary(single.replace("The test was successful.", "The test failed."), 1),
+                one_summary(single.replace("The test was successful.", "All tests were successful."), 1),
+                one_summary(failed, 1),
+                one_summary(single, 1, failed=True),
+                one_summary("Finished 1 test in 1ms.\n", 1, failed=True),
+                one_summary("Finished 1 test in 1ms. The test", 1, failed=True)]
+    if not all(accepted) or any(refused):
+        sys.exit(f"the test count judgment failed: {accepted} {refused}")
+
+
+def check_host_tests():
+    """The test stages on scripted commands: what is launched and what is refused.
+    Nothing is compiled."""
+    def require(condition, what):
+        if not condition:
+            sys.exit(what)
+
+    modes = list(test_modes())
+    work = Path("/t")
+    def scripted(**faults):
+        return Verdicts(ScriptedTests(require, {}, **faults))
+
+    good = scripted()
+    host_tests(good, work, modes)
+    expected = {(path, f"-o:{mode}"): [tuple(f"{package}.{name}" for name in names)]
+                for path, (package, names) in TESTS.items() for mode in modes}
+    launched = test_launches(good.test_commands())
+    sizes = sorted(len(selected[0]) for selected in launched.values())
+    if launched != expected or sizes != [2] * len(modes) + [6] * len(modes):
+        sys.exit(f"editor test launches {launched}")
+    for fault in ("build-test-webhost-none", "selection"):
+        if not stopped(lambda fault=fault: host_tests(scripted(fault=fault), work, modes)):
+            sys.exit(f"a host test run with a {fault} fault was accepted")
+    # A summary that the runner did not print alone is no count.
+    echoed = {"webeditor-none": "Finished 5 tests in 1ms. All tests were successful.\n"}
+    if not stopped(lambda: host_tests(scripted(says=echoed), work, modes)):
+        sys.exit("a test run with two counts was accepted")
+
+    build = next(command for command in good.commands if command[:2] == ["odin", "build"])
+    for label, commands in (("an embedded name", [[*build, "-define:ODIN_TEST_NAMES=webeditor.x"]]),
+                            ("a second identical build", [build, list(build)])):
+        try:
+            test_launches(commands)
+        except ValueError:
+            continue
+        sys.exit(f"launches accepted {label}")
+    dropped = [[part.replace(",webeditor.jobs_are_bounded_owned_and_frozen", "") for part in command]
+               for command in good.test_commands()]
+    if test_launches(dropped) == expected:
+        sys.exit("a dropped test name was not noticed")
+
+
+def check_replay_tests(work):
+    """The pinned replay tests, not their number, make the replay unit stage."""
+    clean = lambda names: "package main\n\n" + "".join(f"@(test)\n{name} :: proc(t: ^testing.T) {{\n}}\n"
+                                                       for name in names)
+    first, second, third = REPLAY_TESTS
+
+    def folder(label, text, other=None):
+        path = work / f"replay-{label}"
+        path.mkdir(mode=0o700)
+        (path / "replay_test.odin").write_text(text)
+        if other is not None:
+            (path / "main.odin").write_text(other)
+        return path
+
+    commands = []
+
+    def run(label, command, expect=0):
+        command = [str(part) for part in command]
+        commands.append(command)
+        if command[0] == "odin":
+            return ""
+        selected = next(part.removeprefix("-tests:").split(",") for part in command if part.startswith("-tests:"))
+        count = sum(name in {f"main.{declared}" for declared in REPLAY_TESTS} for name in selected)
+        verdict = "The test was successful." if count == 1 else "All tests were successful."
+        return f"Finished {count} test{'' if count == 1 else 's'} in 1ms. {verdict}\n"
+
+    helper = '@(private = "file")\nhelper :: proc() {\n}\n'
+    replay_unit(run, work, folder("reordered", clean((third, first, second)) + helper))
+    expected = {(REPLAY_DIR, "".join(check_modes.plain())): [tuple(f"main.{name}" for name in REPLAY_TESTS)]}
+    if test_launches(commands) != expected:
+        sys.exit(f"replay unit launches {test_launches(commands)}")
+    split = "@(\n\ttest)\nunrelated :: proc(t: ^testing.T) {\n}\n"
+    for label, text, other in (("replaced", clean(("unrelated", second, third)), None),
+                               ("duplicate", clean((first, second, second)), None),
+                               ("extra", clean((*REPLAY_TESTS, "unrelated")), None),
+                               ("hidden", clean(REPLAY_TESTS) + "@test\nunrelated :: proc(t: ^testing.T) {\n}\n",
+                                None),
+                               ("split", clean(REPLAY_TESTS) + split, None),
+                               ("split-elsewhere", clean(REPLAY_TESTS), "package main\n\n" + split)):
+        commands.clear()
+        path = folder(label, text, other)
+        if not stopped(lambda path=path: replay_unit(run, work, path)) or commands:
+            sys.exit(f"a replay package with a {label} test was accepted")
+
+    def prefixed(label, command, expect=0):
+        return run(label, [str(part).replace("main.", "replay.") for part in command], expect)
+
+    if not stopped(lambda: replay_unit(prefixed, work, folder("prefix", clean(REPLAY_TESTS)))):
+        sys.exit("a selection with another package prefix was accepted")
+
+
 def check_judgments():
     """Both judgments on literal outputs, before anything is compiled."""
+    check_counts()
+    check_host_tests()
     check_private_refusal()
     trace = Path("/t/evidence_run.itf.json")
     good = mismatch_line(trace, 3, "ctx0.job0.step0", "s0", "n0")
@@ -229,6 +417,7 @@ def main():
     logs = Path(tempfile.mkdtemp(prefix="web-editor-logs.", dir=ROOT / ".raven"))
     print("logs", logs, flush=True)
     check_transcripts(work)
+    check_replay_tests(Path(tempfile.mkdtemp(prefix="replay-controls.", dir=work)))
     counter = [0]
 
     def run(label, command, expect=0, record=None, divergence=None, timeout=1800, judged=None):
@@ -245,7 +434,8 @@ def main():
         elif record is not None:
             good = completed(result.returncode, text, record)
         else:
-            good = result.returncode == expect
+            # The test helpers give the accepted codes as a tuple.
+            good = result.returncode in (expect if isinstance(expect, tuple) else (expect,))
         print(f"{'ok  ' if good else 'FAIL'} {label}: exit {result.returncode} log {log}", flush=True)
         if not good:
             print(text[-6000:])
@@ -289,14 +479,7 @@ def main():
             extra = {name for name in extra if name.startswith("editor_")}
         if missing or extra:
             sys.exit(f"test list of {package} differs from its sources: {missing} {extra}")
-        qualified = ",".join(f"{package}.{name}" for name in names)
-        for mode, option in MODES.items():
-            text = run(f"test-{package}-{mode}",
-                       ["odin", "test", path, "-vet", option, "-define:ODIN_TEST_THREADS=1",
-                        "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-define:ODIN_TEST_NAMES={qualified}",
-                        f"-out:{work}/{package}-{mode}"])
-            if not re.search(rf"Finished {len(names)} tests\b", text):
-                sys.exit(f"{package} {mode} did not finish {len(names)} tests")
+    host_tests(run, work, test_modes())
 
     for mode, option in MODES.items():
         run(f"consumer-build-{mode}", ["odin", "build", "tests/web_editor/consumer", "-vet", option,
@@ -322,11 +505,7 @@ def main():
                                    "--out-itf", trace])
         seeded.append(trace)
 
-    text = run("replay-unit", ["odin", "test", "tests/web_editor/replay", "-vet", *check_modes.plain(),
-                               "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                               f"-out:{work}/replay-unit"])
-    if not re.search(r"Finished 3 tests\b", text):
-        sys.exit("the replay driver tests did not finish")
+    replay_unit(run, work)
 
     replay = work / "replay"
     run("replay-build", ["odin", "build", "tests/web_editor/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])

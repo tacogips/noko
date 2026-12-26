@@ -25,7 +25,7 @@ from owner import announced_port, decode_reply  # noqa: E402
 from wire import parse, read_all  # noqa: E402
 from workflow_process import PROCESS_LIMIT  # noqa: E402
 import editor_controls  # noqa: E402
-from judgments import admitted, bound, is_token, refused, route_label  # noqa: E402
+from judgments import admitted, bound, copied, is_revision, is_token, refused, route_label  # noqa: E402
 import scripted  # noqa: E402
 
 CANARY = "CANARY-editor-91ab"
@@ -52,6 +52,11 @@ ROUTES = (
 )
 # The node that the fixture of `workflow` gives each step.
 NODES = {"choose": "pick", "one": "keep", "two": "other", "tail": "note"}
+# What the editor shows of the graph of `workflow`, written out on its own: the
+# ordered step, node and kind triples and the edges. The kind of `other` varies.
+STEPS = (("choose", "pick", "literal"), ("one", "keep", "pass"), ("two", "other", "pass"),
+         ("tail", "note", "literal"))
+EDGES = (("choose", "one", "equals"), ("choose", "two", "otherwise"), ("one", "tail", "always"))
 # The outcomes of an ended step in odin/webeditor/registry.odin.
 OUTCOMES = ("succeeded", "failed", "cancelled")
 
@@ -102,6 +107,30 @@ def settings_checked(definition):
         if node.get("editable") is True or "choice" in node:
             check(type(node.get("choice")) is int and node["choice"] in (0, 1), "choice is not an integer choice")
             check(choices_are(node.get("choices")), "choices are not the integers 0 and 1")
+    return definition
+
+
+def graph_checked(definition, name, other="pass"):
+    """The definition of the fixture workflow `name`: exactly its ordered steps
+    and edges and one metadata entry for each node, of which `pick` alone is
+    editable. `other` is the kind of the node of that name."""
+    check(definition.get("workflowId") == name and definition.get("entryStepId") == "choose", "identity")
+    steps = [{"stepId": step, "nodeId": node, "kind": other if node == "other" else kind}
+             for step, node, kind in STEPS]
+    check(definition.get("steps") == steps, "ordered steps")
+    edges = [{"fromStepId": source, "toStepId": target, "condition": condition}
+             for source, target, condition in EDGES]
+    check(definition.get("edges") == edges, "edges")
+    nodes = definition.get("nodes")
+    check(isinstance(nodes, list) and len(nodes) == 4
+          and [node.get("nodeId") for node in nodes] == ["pick", "keep", "other", "note"], "ordered nodes")
+    pick, *fixed = nodes
+    check(set(pick) == {"nodeId", "kind", "editable", "choice", "choices", "assetRevision"}
+          and pick["kind"] == "literal" and pick["editable"] is True and is_revision(pick["assetRevision"]),
+          "editable node")
+    check(fixed == [{"nodeId": "keep", "kind": "pass", "editable": False},
+                    {"nodeId": "other", "kind": other, "editable": False},
+                    {"nodeId": "note", "kind": "literal", "editable": False}], "fixed nodes")
     return definition
 
 
@@ -260,21 +289,39 @@ class Server:
         revision = self.definition(source, "source")["revision"]
         value = self.post(f"workflows/sources/{source}/editable-copy", {"expectedRevision": revision}, status)
         if status == 200:
-            check(isinstance(value, dict) and value.get("sourceId") == source
-                  and value.get("baseRevision") == revision, "copy binding")
+            copied(value, source, revision)
         return value
 
-    def settings(self, source, status=200, **change):
+    def copy_node(self, source):
+        """(revision, asset revision, choice) of `pick` in the copy of `source`."""
         definition = self.definition(source, "copy")
-        node = next(n for n in definition["nodes"] if n["nodeId"] == "pick")
-        body = {"sourceId": source, "nodeId": "pick", "expectedRevision": definition["revision"],
-                "expectedAssetRevision": node["assetRevision"], **change}
+        nodes = [n for n in definition["nodes"] if n.get("nodeId") == "pick"]
+        check(definition.get("workflowId") == source and len(nodes) == 1 and is_revision(definition.get("revision"))
+              and is_revision(nodes[0].get("assetRevision")) and type(nodes[0].get("choice")) is int, "copy read")
+        return definition["revision"], nodes[0]["assetRevision"], nodes[0]["choice"]
+
+    def settings(self, source, status=200, **change):
+        """Reads or changes the setting of `pick`. A successful reply names the
+        expected choice and both revisions. A read repeats the copy; a change
+        replaces both revisions, which the next read of the copy returns."""
+        revision, asset, choice = self.copy_node(source)
+        body = {"sourceId": source, "nodeId": "pick", "expectedRevision": revision,
+                "expectedAssetRevision": asset, **change}
         value = self.post("workflow-editor/node-settings", body, status)
         if status != 200:
             return value
         check(isinstance(value, dict) and value.get("sourceId") == source and value.get("nodeId") == "pick",
               "settings binding")
-        return settings_checked(value)
+        settings_checked(value)
+        wanted = 0 if change.get("restore") else change.get("choice", choice)
+        check(choice_is(value.get("choice"), wanted), "settings choice")
+        check(is_revision(value.get("revision")) and is_revision(value.get("assetRevision")), "settings revisions")
+        if not change:
+            check((value["revision"], value["assetRevision"]) == (revision, asset), "settings read")
+            return value
+        check(value["revision"] != revision and value["assetRevision"] != asset, "settings advance")
+        check(self.copy_node(source) == (value["revision"], value["assetRevision"], wanted), "settings read back")
+        return value
 
     def launch(self, source, status=202):
         revision = self.definition(source, "copy")["revision"]
@@ -310,6 +357,13 @@ class Server:
         return [(e["stepId"], e["outcome"]) for e in run["executions"]], run
 
 
+def reopened(server, edited):
+    """The copy that another host reads is the last edit."""
+    value = server.settings(edited["sourceId"])
+    check(value["revision"] == edited["revision"] and value["assetRevision"] == edited["assetRevision"]
+          and choice_is(value["choice"], edited["choice"]), "reopened copy")
+
+
 def distinct_tokens(launches):
     """No launch or session token of jobs admitted together is used twice, in
     either role."""
@@ -318,13 +372,18 @@ def distinct_tokens(launches):
 
 
 def edited_runs(server, one, two):
-    """Two edited jobs admitted together: both succeed and both take the equals
-    arm. Returns the run of each."""
+    """Two edited jobs admitted together: both succeed, both take the equals arm
+    and no execution id is another job's or any admission token. Returns the run
+    of each."""
     distinct_tokens((one, two))
     check(server.finish(two) == "succeeded" and server.finish(one) == "succeeded", "edited runs")
     found = [server.evidence(launch, "succeeded") for launch in (one, two)]
     for path, _ in found:
         check(path == [("choose", "succeeded"), ("one", "succeeded"), ("tail", "succeeded")], "equals path")
+    # `evidence` refused a repeat within one run.
+    ids = [entry["executionId"] for _, run in found for entry in run["executions"]]
+    tokens = [launch[key] for launch in (one, two) for key in ("launchId", "sessionId")]
+    check(len(set(ids)) == len(ids) and not set(ids) & set(tokens), "execution tokens")
     return found[0][1], found[1][1]
 
 
@@ -336,16 +395,14 @@ def journey(work, binary):
     mount = ["--profile", "team", "--editor-root", str(f.projects), "--editor-write"]
     record = f.team / "copies" / "demo.rec"
     with Server(f, *mount) as server:
-        source = server.definition("demo", "source")
-        check(source["workflowId"] == "demo" and source["entryStepId"] == "choose", "identity")
-        check([s["stepId"] for s in source["steps"]] == ["choose", "one", "two", "tail"], "ordered steps")
-        check([e["condition"] for e in source["edges"]] == ["equals", "otherwise", "always"], "edges")
+        source = graph_checked(server.definition("demo", "source"), "demo")
         server.definition("demo", "copy", 404)
         made = server.create("demo")
         check(made["baseRevision"] == source["revision"] and made["revision"] != source["revision"], "copy revisions")
         first_record = record.read_bytes()
         server.create("demo", 409)
         check(record.read_bytes() == first_record, "conflicting copy left bytes")
+        graph_checked(server.definition("demo", "copy"), "demo")
         read = server.settings("demo")
         check(choice_is(read["choice"], 0) and choices_are(read["choices"])
               and read["revision"] == made["revision"], "read")
@@ -371,7 +428,7 @@ def journey(work, binary):
     with Server(f, *mount) as server:
         server.get(f"workflow-editor/launches/{old_launch['launchId']}", 404)
         server.get(f"workflow-editor/runs/{old_launch['sessionId']}", 404)
-        check(server.settings("demo")["revision"] == edited["revision"], "reopened copy")
+        reopened(server, edited)
         one, two = server.launch("demo"), server.launch("demo")
         run, other = edited_runs(server, one, two)
         check(server.evidence(one, "succeeded")[1] == run, "repeated evidence")
@@ -391,6 +448,7 @@ def journey(work, binary):
               "other branch")
 
         server.create("broken")
+        graph_checked(server.definition("broken", "copy"), "broken", "fail")
         launch = server.launch("broken")
         check(server.finish(launch) == "failed", "real failure")
         check(server.evidence(launch, "failed")[0] == [("choose", "succeeded"), ("two", "failed")],
@@ -494,7 +552,7 @@ def refusals(work, binary):
     mount = ["--profile", "team", "--editor-root", str(f.projects), "--editor-write"]
     with Server(f, *mount) as server:
         before = f.snapshot()
-        definition = server.definition("demo", "source")
+        definition = graph_checked(server.definition("demo", "source"), "demo")
         revision = definition["revision"]
         body = {"sourceId": "demo", "view": "source"}
         path = "workflow-editor/definition"

@@ -19,7 +19,9 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 sys.path.append(str(Path(__file__).resolve().parents[2] / "tests"))
+sys.path.append(str(Path(__file__).resolve().parents[2] / "tests" / "web_editor"))
 import check_modes  # noqa: E402
+from judgments import one_summary  # noqa: E402
 from workflow_process import test_build, test_run  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -198,8 +200,40 @@ def check_line_endings(work):
             sys.exit(f"the gate's own line ending control {number} failed")
 
 
+def run_suite(run, work, label, directory, names):
+    """One test build for each mode; `names` are selected at run time and must
+    all finish."""
+    for mode, option in MODES.items():
+        binary = work / f"{label}-test-{mode}"
+        test_build(run, f"test-build-{label}-{mode}", directory, binary, ["-vet", option, *MEMORY])
+        text, _ = test_run(run, f"test-{label}-{mode}", binary, names, len(names))
+        if not one_summary(text, len(names)):
+            sys.exit(f"{label} {mode} did not finish {len(names)} tests")
+
+
+def check_suite_counts():
+    """A suite is done only by one summary of its exact count. Nothing runs."""
+    line = "Finished 2 tests in 1ms. All tests were successful.\n"
+    nine = "Finished 9 tests in 1ms. All tests were successful.\n"
+    for said, good in ((line, True), (line + nine, False), (line * 2, False),
+                       ("Finished 2 tests in 1ms.\n", False), ("Finished 2 tests in 1ms. All tests failed.\n", False),
+                       ("Finished 1 test in 1ms. The test was successful.\n", False), ("", False)):
+        def run(label, command, expect=(0,), said=said):
+            return "" if label.startswith("test-build-") else said
+
+        try:
+            run_suite(run, Path("/t"), "control", "odin/control", ["control.a", "control.b"])
+        except SystemExit:
+            passed = False
+        else:
+            passed = True
+        if passed != good:
+            sys.exit(f"the gate's suite count control failed on {said!r}")
+
+
 def check_judgments():
     """The gate's own judgments on literal values, before anything is compiled."""
+    check_suite_counts()
     trace = "/t/oversizedInput_run.itf.json"
     good = divergence_line(trace, 3, "status", 404, 413)
     bare = divergence_line(trace, 3, "status")
@@ -358,13 +392,7 @@ def main():
         declared = re.findall(r"^@\(test\)\n(\w+) ::", sources, re.M)
         if not same_names(declared, names):
             sys.exit(f"test list of {label} differs from its sources")
-        qualified = [f"{package}.{name}" for name in names]
-        for mode, option in MODES.items():
-            binary = work / f"{label}-test-{mode}"
-            test_build(run, f"test-build-{label}-{mode}", directory, binary, ["-vet", option, *MEMORY])
-            _, finished = test_run(run, f"test-{label}-{mode}", binary, qualified, len(names))
-            if not finished:
-                sys.exit(f"{label} {mode} did not finish {len(names)} tests")
+        run_suite(run, work, label, directory, [f"{package}.{name}" for name in names])
 
     for mode, option in MODES.items():
         run(f"consumer-build-{mode}", ["odin", "build", "tests/local_web/consumer", "-vet", option,

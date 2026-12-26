@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from fixture_fds import fixture_fds, fd_env  # noqa: E402
 sys.path.insert(0, str(ROOT / "tests"))
+sys.path.append(str(ROOT / "tests" / "web_editor"))
+from judgments import Verdicts, one_summary  # noqa: E402
 from private_scratch import private_scratch  # noqa: E402
 from workflow_process import (  # noqa: E402
     ANY, Checkout, ScriptedChild, ScriptedTests, failures_of, memory_fault, source_line, test_build,
@@ -107,8 +109,8 @@ def unit(run=run, root=RUN):
         for package, names, count in SUITES:
             label = f"unit-{Path(package).name}-{mode}"
             test_build(run, f"build-{label}", package, root / label, ["-vet", f"-o:{mode}", *MEMORY])
-            _, finished = test_run(run, label, root / label, names, count)
-            require(finished, f"{label} did not run its exact tests")
+            text, _ = test_run(run, label, root / label, names, count)
+            require(one_summary(text, count), f"{label} did not run its exact tests")
         consumer = root / f"consumer-{mode}"
         run(f"build-consumer-{mode}", ["odin", "build", f"{HERE}/consumer", "-vet", f"-o:{mode}", f"-out:{consumer}"])
         require("consumer ok" in run(f"consumer-{mode}", [consumer]), "consumer did not finish")
@@ -145,8 +147,8 @@ def layout_mutant(run=run, root=RUN):
     layout_copy(control)
     test_build(run, "build-layout-control", control / "odin/catalog", root / "layout-control",
                [*check_modes.plain(), *MEMORY])
-    _, finished = test_run(run, "layout-control", root / "layout-control", (LAYOUT_TEST,), 1)
-    require(finished, "the layout control did not run its test")
+    said, _ = test_run(run, "layout-control", root / "layout-control", (LAYOUT_TEST,), 1)
+    require(one_summary(said, 1), "the layout control did not run its test")
     layout_copy(tree)
     target = tree / "odin/catalog/detail_darwin.odin"
     line = " if e := check_layout(o.db, o.root.authority); e != .None { return {}, e }\n"
@@ -156,8 +158,8 @@ def layout_mutant(run=run, root=RUN):
     # A build failure is fatal here, never a rejection of the mutant.
     test_build(run, "build-layout-mutant", tree / "odin/catalog", root / "layout-mutant-test",
                [*check_modes.plain(), *MEMORY])
-    out, finished = test_run(run, "layout-mutant", root / "layout-mutant-test", (LAYOUT_TEST,), 1, expect=(1,))
-    require(finished and LAYOUT_NAME in out and layout_refused(out),
+    out, _ = test_run(run, "layout-mutant", root / "layout-mutant-test", (LAYOUT_TEST,), 1, expect=(1,))
+    require(one_summary(out, 1, failed=True) and LAYOUT_NAME in out and layout_refused(out),
             "the layout mutant did not fail its damage assertion")
 
 
@@ -379,7 +381,10 @@ def check_launches(root):
               "expected e to be Corrupt, got None\n")
     failing = {"layout-mutant-test": record * 3}
     says = {f"consumer-{mode}": "consumer ok\n" for mode in check_modes.select(("none", "speed"))}
-    good = ScriptedTests(require, counts, failing, says=says)
+    def scripted(*arguments, **options):
+        return Verdicts(ScriptedTests(require, counts, *arguments, **options))
+
+    good = scripted(failing, says=says)
     (root / "good").mkdir()
     unit(good, root / "good")
     layout_mutant(good, root / "good")
@@ -394,10 +399,19 @@ def check_launches(root):
     for number, fault in enumerate(("build-layout-mutant", "selection")):
         (root / f"bad-{number}").mkdir()
         try:
-            layout_mutant(ScriptedTests(require, counts, failing, fault), root / f"bad-{number}")
+            layout_mutant(scripted(failing, fault), root / f"bad-{number}")
         except SystemExit:
             continue
         require(False, f"a layout run with a {fault} fault was accepted")
+    # A second count beside the genuine one is no finished run.
+    echoed = {name: "Finished 9 tests in 1ms. All tests were successful.\n" for name in counts}
+    (root / "twice").mkdir()
+    try:
+        unit(scripted(says={**says, **echoed}), root / "twice")
+    except SystemExit:
+        pass
+    else:
+        require(False, "a unit run with two counts was accepted")
 
     # The summary alone does not prove which assertion failed.
     summary = f"Finished 1 test in 1ms. The test failed.\n - {LAYOUT_TEST}\n"

@@ -25,7 +25,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 sys.path.append(str(ROOT / "tests"))
 sys.path.append(str(ROOT / "tests/launch_profiles"))
+sys.path.append(str(ROOT / "tests/web_editor"))
 import check_modes  # noqa: E402
+from judgments import one_summary  # noqa: E402
 from sources import scratch_tree  # noqa: E402
 from workflow_process import (  # noqa: E402
     Checkout, Recorder, ScriptedChild, failures_of, memory_fault, source_line, test_build, test_launches,
@@ -143,8 +145,8 @@ class Gate:
         return binary
 
     def selected(self, label, binary, names, count, expect=(0,)):
-        text, finished = test_run(self.run, label, binary, names, count, expect)
-        if not finished:
+        text, _ = test_run(self.run, label, binary, names, count, expect)
+        if not one_summary(text, count, failed=expect == (1,)):
             raise Failed(f"{label} did not finish {count} tests")
         return text
 
@@ -220,7 +222,7 @@ def test_mutant(gate, name, tree_of=host_tree):
     # A build failure is fatal here, never a rejection of the mutant.
     binary = gate.build_tests(name, tree / "odin/webhost", check_modes.plain())
     text = gate.selected(f"mutant-{name}", binary, qualified("odin/webhost", [test]), 1, expect=(1,))
-    if test not in text or "failed." not in text:
+    if test not in text:
         raise Failed(f"mutant {name} did not fail in {test}")
     if not diagnosed(name, text):
         raise Failed(f"mutant {name} did not fail its own assertion")
@@ -274,6 +276,23 @@ def changed_init(trace, target):
     return target
 
 
+def changed_serial(trace, target, row, slot, was):
+    """`trace` with one age raised by one, written to `target`: the store's at
+    `row`, or that of the slot `slot` there."""
+    data = json.loads(Path(trace).read_text())
+    holder = data["states"][row] if slot is None else data["states"][row]["slots"][slot]
+    if holder["serial"] != {"#bigint": str(was)}:
+        raise Failed("the witness does not hold the expected age")
+    holder["serial"] = {"#bigint": str(was + 1)}
+    target.write_text(json.dumps(data))
+    return target
+
+
+# (label, row, slot or None for the store, age there, field) of each changed age
+# of the `ready` witness
+CHANGED_SERIALS = (("init-serial", 0, None, 0, "store_serial"), ("slot-serial", 1, 0, 1, "serial"))
+
+
 def violation_report(text):
     """Whether `text` reports exactly one violation and nothing that contradicts
     it. A named invariant must be `safe`; the report may leave the name out."""
@@ -292,10 +311,28 @@ def itf_number(value):
     return int(value["#bigint"])
 
 
+def only_late_change(state, late):
+    """Every clause of `safe` in drafts.qnt over one ITF row of two slots, where
+    the clause `not(lateChange)` alone holds `late` in place of False."""
+    slots, live = state["slots"], 0
+    if len(slots) != 2:
+        return False
+    for slot in slots:
+        name, turn, revision = slot["state"], slot["live"], itf_number(slot["rev"])
+        if not isinstance(turn, bool):
+            return False
+        live += turn
+        if (turn and name not in ("running", "discarded")) or (name in ("ready", "rejected") and revision <= 0) \
+                or (name in ("running", "failed", "discarded") and revision != 0):
+            return False
+    return live <= 1 and state["savedGood"] is True and state["lateChange"] is late
+
+
 def late_answer_violation(data):
     """Whether the last step of the ITF trace `data` is the answer that the
     edited guard lets through: a live discarded slot at revision 0 takes it,
-    gets the next revision and breaks `safe` for the first time."""
+    gets the next revision and breaks `safe` for the first time, by its late
+    change alone."""
     try:
         states = json.loads(data)["states"]
         before, after = states[-2], states[-1]
@@ -304,7 +341,7 @@ def late_answer_violation(data):
             return False
         was, now = before["slots"][index], after["slots"][index]
         good, revision = after["inGood"], itf_number(before["nextRev"])
-        return (all(state["lateChange"] is False for state in states[:-1]) and after["lateChange"] is True
+        return (all(only_late_change(state, False) for state in states[:-1]) and only_late_change(after, True)
                 and after["op"] == "answer" and after["out"] == "taken" and isinstance(good, bool)
                 and was["state"] == "discarded" and was["live"] is True and itf_number(was["rev"]) == 0
                 and now["state"] == ("ready" if good else "rejected") and now["live"] is False
@@ -371,6 +408,10 @@ def model(gate):
         raise Failed("replay counted a trace with an omitted comparison")
     changed = changed_init(witnesses[0], gate.folder("init-out") / witnesses[0].name)
     replay_mutant(gate, "replay-init-out", replay, changed, 0, "out")
+    ready = witnesses[RUNS.index("ready")]
+    for label, row, slot, was, field in CHANGED_SERIALS:
+        copy = changed_serial(ready, gate.folder(label) / ready.name, row, slot, was)
+        replay_mutant(gate, f"replay-{label}", replay, copy, row, field)
     for name, (rel, old, new, witness, row, field) in REPLAY_MUTANTS.items():
         binary = build_replay(gate, name, (rel, old, new))
         replay_mutant(gate, f"mutant-{name}", binary, traces / f"{witness}_run.itf.json", row, field)
@@ -531,6 +572,24 @@ def check_transcripts(gate):
         expect_failed(lambda: run(clean, binaries, status=1), "a complete journey with exit 1")
 
 
+def check_serials(work):
+    """A changed age is one field of one row, and only of the witness that
+    holds it."""
+    number = lambda value: {"#bigint": str(value)}
+    states = [{"serial": number(0), "slots": [{"serial": number(0)}]},
+              {"serial": number(1), "slots": [{"serial": number(1)}]}]
+    trace = work / "serial-witness.json"
+    trace.write_text(json.dumps({"states": states}))
+    for label, row, slot, was, _ in CHANGED_SERIALS:
+        target = changed_serial(trace, work / f"changed-{label}.json", row, slot, was)
+        expected = json.loads(json.dumps(states))
+        holder = expected[row] if slot is None else expected[row]["slots"][slot]
+        holder["serial"] = number(was + 1)
+        check(json.loads(target.read_text()) == {"states": expected}, f"{label} changed another field")
+        expect_failed(lambda: changed_serial(trace, work / "refused.json", row, slot, was + 5),
+                      f"{label} of another age")
+
+
 def check_counts():
     """The replay count is the whole output."""
     check(replay_record(8) == "replayed 8 traces\n", "the replay record")
@@ -539,11 +598,11 @@ def check_counts():
         check(text != replay_record(8), f"{text!r} counted as a full replay")
 
 
-def control_trace(good=True, between=False, late=True, **answer):
+def control_trace(good=True, between=False, late=True, change=None, **answer):
     """A begin, a discard of the live turn and its answer through the edited
     guard, as ITF. `between` adds a second discard before the answer. `answer`
     replaces fields of the last state; `was` and `now` replace fields of the
-    answered slot before and after it."""
+    answered slot before and after it. `change` edits the list of states."""
     def number(value):
         return {"#bigint": str(value)}
 
@@ -552,7 +611,7 @@ def control_trace(good=True, between=False, late=True, **answer):
 
     def state(op, index, first, nextrev=1, out="ok", g=False, changed=False):
         return {"op": op, "inSlot": number(index), "inGood": g, "out": out, "nextRev": number(nextrev),
-                "slots": [first, slot("none", False)], "lateChange": changed}
+                "slots": [first, slot("none", False)], "savedGood": True, "lateChange": changed}
 
     dead = slot("discarded", True)
     was = answer.pop("was", {})
@@ -563,7 +622,10 @@ def control_trace(good=True, between=False, late=True, **answer):
         steps.append(state("discard", 0, dead, out="cancel"))
     steps[-1]["slots"][0] = {**dead, **was}
     last = state("answer", 0, now, nextrev=2, out="taken", g=good, changed=late)
-    return json.dumps({"states": [*steps, {**last, **answer}]}).encode()
+    states = [*steps, {**last, **answer}]
+    if change is not None:
+        change(states, slot)
+    return json.dumps({"states": states}).encode()
 
 
 def check_model_control(gate, work):
@@ -609,6 +671,22 @@ def check_model_control(gate, work):
             "no-slot": control_trace(inSlot={"#bigint": "-1"}),
             "past-the-slots": control_trace(inSlot={"#bigint": "2"}),
             "plain-number": control_trace(inSlot=0),
+            # Another clause of `safe` broken, before the last row or in it.
+            "earlier-bad-save": control_trace(change=lambda states, _: states[1].__setitem__("savedGood", False)),
+            "earlier-second-live": control_trace(change=lambda states, slot: states[1]["slots"].__setitem__(
+                1, slot("running", True))),
+            "earlier-kept-at-zero": control_trace(change=lambda states, slot: states[1]["slots"].__setitem__(
+                1, slot("ready", False))),
+            "earlier-running-revision": control_trace(change=lambda states, slot: states[1]["slots"].__setitem__(
+                1, slot("failed", False, 1))),
+            "earlier-live-kept": control_trace(change=lambda states, slot: states[0]["slots"].__setitem__(
+                1, slot("saved", True))),
+            "last-bad-save": control_trace(savedGood=False),
+            "last-second-live": control_trace(change=lambda states, slot: states[-1]["slots"].__setitem__(
+                1, slot("saved", True))),
+            "last-kept-at-zero": control_trace(change=lambda states, slot: states[-1]["slots"].__setitem__(
+                1, slot("rejected", False))),
+            "one-slot": control_trace(change=lambda states, _: states[1]["slots"].pop()),
             "malformed": b"{", "empty": b'{"states": []}', "missing": None}.items():
         expect_failed(lambda: run(name, data), f"a control trace: {name}")
 
@@ -679,7 +757,8 @@ def scripted_tests(command, fault=None):
     for name in TEST_MUTANTS:
         if command[0].endswith(f"/tests-{name}"):
             return 1, f"{record(name)}Finished {count} test{plural} in 1ms. The test failed.\n - {names[0][0]}\n".encode()
-    return 0, f"Finished {count} test{plural} in 1ms.\n".encode()
+    verdict = "The test was successful." if count == 1 else "All tests were successful."
+    return 0, f"Finished {count} test{plural} in 1ms. {verdict}\n".encode()
 
 
 def check_inventory(work, logs):
@@ -722,10 +801,20 @@ def check_inventory(work, logs):
     check(scripted_tests(["/t/tests-suite-none", *wrong])[1].startswith(b"Finished 0 tests "), "a wrong selector")
 
     def short(command):
-        return (0, b"") if str(command[0]) == "odin" else (0, b"Finished 9 tests in 1ms.\n")
+        said = b"Finished 9 tests in 1ms. All tests were successful.\n"
+        return (0, b"") if str(command[0]) == "odin" else (0, said)
 
     gate = Gate(work, logs, popen=Recorder(short))
     expect_failed(lambda: suite(gate, "none"), "a short suite")
+
+    def twice(command):
+        said = "".join(f"Finished {count} tests in 1ms. All tests were successful.\n" for count in (SUITE_COUNT, 9))
+        return (0, b"") if str(command[0]) == "odin" else (0, said.encode())
+
+    for path in (work / "twice", logs / "twice"):
+        path.mkdir(mode=0o700)
+    gate = Gate(work / "twice", logs / "twice", popen=Recorder(twice))
+    expect_failed(lambda: suite(gate, "none"), "a suite with a second count")
 
 
 def check_launches(work, logs):
@@ -801,6 +890,7 @@ def check_controls(work, logs):
     check_diagnostics()
     check_transcripts(gate)
     check_counts()
+    check_serials(work)
     check_model_control(gate, work)
     check_inventory(work / "inventory", logs / "inventory")
     check_launches(work, logs)

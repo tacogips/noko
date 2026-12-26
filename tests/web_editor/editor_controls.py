@@ -322,18 +322,21 @@ def step_outcomes(cli):
 
 
 def second_path(cli):
-    """Both edited runs are judged, not only the first."""
+    """Both edited runs are judged, not only the first, and their execution ids
+    are their own."""
     check = cli.check
     tokens = (("1" * 32, "2" * 32), ("5" * 32, "6" * 32))
     jobs = [{"launchId": launch, "sessionId": session, "sourceId": "demo", "workflowId": "demo",
              "revision": REVISION, "state": "accepted"} for launch, session in tokens]
     arm = (("choose", "pick"), ("one", "keep"), ("tail", "note"))
+    # Six ids, none of them another one or an admission token.
+    fresh = [["a1" * 16, "a2" * 16, "a3" * 16], ["b1" * 16, "b2" * 16, "b3" * 16]]
 
-    def judged(cut):
+    def judged(cut, ids=fresh):
         answers = [{**job, "state": "succeeded"} for job in (jobs[1], jobs[0])]
-        for job, steps in zip(jobs, (arm, arm[:cut])):
-            entries = [{"executionId": str(at) * 32, "stepId": name, "outcome": "succeeded"}
-                       for at, (name, _) in enumerate(steps, 1)]
+        for job, steps, own in zip(jobs, (arm, arm[:cut]), ids):
+            entries = [{"executionId": own[at], "stepId": name, "outcome": "succeeded"}
+                       for at, (name, _) in enumerate(steps)]
             answers.append({**job, "state": "succeeded", "executions": entries})
             answers += [{"sessionId": job["sessionId"], "executionId": entry["executionId"], "ordinal": at,
                          "stepId": entry["stepId"], "nodeId": node, "outcome": "succeeded"}
@@ -345,6 +348,12 @@ def second_path(cli):
     check(error is None and left == 0, "control: two edited runs")
     error, left = judged(1)
     check(scripted.silent(error, "equals path") and left == 0, "control: a second run cut after choose")
+    for job in (0, 1):
+        for other in (fresh[1 - job][1], *tokens[0], *tokens[1]):
+            ids = [list(own) for own in fresh]
+            ids[job][1] = other
+            error, left = judged(3, ids)
+            check(scripted.silent(error, "execution tokens") and left == 0, "control: a shared execution id")
 
 
 def capacity_tokens(cli):
@@ -375,37 +384,154 @@ def capacity_tokens(cli):
             check(scripted.silent(error, "distinct tokens") and left == 4, "control: a token used twice")
 
 
+def copy_of(choice, revision, asset, source="demo"):
+    """A definition read of a copy whose node `pick` holds `choice`."""
+    return {"workflowId": source, "revision": revision,
+            "nodes": [{"nodeId": "pick", "editable": True, "choice": choice, "choices": [0, 1],
+                       "assetRevision": asset}]}
+
+
+def setting_of(choice, revision, asset):
+    return {"sourceId": "demo", "nodeId": "pick", "choice": choice, "choices": [0, 1], "revision": revision,
+            "assetRevision": asset}
+
+
+# Revisions and asset revisions of the scripted copy after a change.
+NEXT, NEXT_ASSET = "c" * 64, "d" * 64
+# change -> (the choice before it, the reply, the next read of the copy)
+SETTINGS = (
+    ({}, 0, setting_of(0, REVISION, FOREIGN), None),
+    ({"choice": 1}, 0, setting_of(1, NEXT, NEXT_ASSET), copy_of(1, NEXT, NEXT_ASSET)),
+    ({"restore": True}, 1, setting_of(0, NEXT, NEXT_ASSET), copy_of(0, NEXT, NEXT_ASSET)),
+)
+
+
 def reply_identities(cli):
     """A successful copy or settings reply names what was asked, before it is used."""
     check = cli.check
     absent = object()
-    definition = {"workflowId": "demo", "revision": REVISION,
-                  "nodes": [{"nodeId": "pick", "editable": True, "choice": 0, "choices": [0, 1],
-                             "assetRevision": FOREIGN}]}
     copied = {"sourceId": "demo", "baseRevision": REVISION, "revision": FOREIGN}
-    setting = {"sourceId": "demo", "nodeId": "pick", "choice": 1, "choices": [0, 1], "revision": FOREIGN,
-               "assetRevision": FOREIGN}
 
-    def judged(call, reply, status):
-        server, queue = queued(cli, [(200, json.dumps(definition).encode()), (status, json.dumps(reply).encode())])
+    def judged(call, documents):
+        server, queue = queued(cli, [(status, json.dumps(value).encode()) for status, value in documents])
         error = raised(lambda: call(server))
-        check(queue == [], "control: a definition and one request")
-        return error
+        return error, len(queue)
 
-    cases = [(lambda server: server.create("demo"), copied, ("sourceId", "baseRevision"), "copy binding")]
-    for change in ({}, {"choice": 1}, {"restore": True}):
-        cases.append((lambda server, change=change: server.settings("demo", **change), setting,
-                      ("sourceId", "nodeId"), "settings binding"))
-    for call, reply, keys, message in cases:
-        check(judged(call, reply, 200) is None, "control: a bound reply")
-        for key in keys:
+    def refused(call, documents, message, what, left=0):
+        error, unused = judged(call, documents)
+        check(scripted.silent(error, message) and unused == left, f"control: {what}")
+
+    def create(server):
+        server.create("demo")
+
+    definition = copy_of(0, REVISION, FOREIGN)
+    check(judged(create, [(200, definition), (200, copied)]) == (None, 0), "control: a bound copy")
+    for key, message in (("sourceId", "copy binding"), ("baseRevision", "copy binding"),
+                         ("revision", "copy revision")):
+        for value in (absent, "other"):
+            wrong = {name: item for name, item in copied.items() if name != key}
+            if value is not absent:
+                wrong[key] = value
+            refused(create, [(200, definition), (200, wrong)], message, "another copy")
+    check(judged(lambda server: server.create("demo", 409), [(200, definition), (409, {"error": "conflict"})])
+          == (None, 0), "control: a refused copy has no identity")
+
+    for change, before, reply, after in SETTINGS:
+        def call(server, change=change):
+            server.settings("demo", **change)
+
+        def answers(sent, then=after, before=before):
+            found = [(200, copy_of(before, REVISION, FOREIGN)), (200, sent)]
+            return found if then is None else [*found, (200, then)]
+
+        check(judged(call, answers(reply)) == (None, 0), "control: a bound setting")
+        unread = 0 if after is None else 1
+        for key in ("sourceId", "nodeId"):
             for value in (absent, "other"):
                 wrong = {name: item for name, item in reply.items() if name != key}
                 if value is not absent:
                     wrong[key] = value
-                check(scripted.silent(judged(call, wrong, 200), message), "control: another identity")
-    for call in (lambda server: server.create("demo", 409), lambda server: server.settings("demo", 409, choice=1)):
-        check(judged(call, {"error": "conflict"}, 409) is None, "control: a refused request has no identity")
+                refused(call, answers(wrong), "settings binding", "another identity", unread)
+        refused(call, answers({**reply, "choice": 1 - reply["choice"]}), "settings choice", "another choice", unread)
+        for key in ("revision", "assetRevision"):
+            without = {name: item for name, item in reply.items() if name != key}
+            refused(call, answers(without), "settings revisions", f"a reply without {key}", unread)
+        if after is None:
+            for key in ("revision", "assetRevision"):
+                refused(call, answers({**reply, key: NEXT}), "settings read", "a substituted revision")
+            continue
+        for key, kept in (("revision", REVISION), ("assetRevision", FOREIGN)):
+            refused(call, answers({**reply, key: kept}), "settings advance", f"a kept {key}", unread)
+        choice = reply["choice"]
+        for what, then in (("a stale revision", copy_of(choice, REVISION, NEXT_ASSET)),
+                           ("another asset", copy_of(choice, NEXT, FOREIGN)),
+                           ("another choice", copy_of(1 - choice, NEXT, NEXT_ASSET))):
+            refused(call, answers(reply, then), "settings read back", f"a next read with {what}")
+    check(judged(lambda server: server.settings("demo", 409, choice=1),
+                 [(200, definition), (409, {"error": "conflict"})]) == (None, 0),
+          "control: a refused setting has no identity")
+
+    # A read that contradicts its copy, and a reopened copy.
+    edited = setting_of(1, NEXT, NEXT_ASSET)
+
+    def reopen(choice, revision, asset):
+        documents = [(200, copy_of(choice, revision, asset)), (200, setting_of(choice, revision, asset))]
+        return judged(lambda server: cli.reopened(server, edited), documents)
+
+    check(reopen(1, NEXT, NEXT_ASSET) == (None, 0), "control: a reopened copy")
+    for what, state in (("a stale revision", (1, REVISION, NEXT_ASSET)), ("an old asset", (1, NEXT, FOREIGN)),
+                        ("the choice before", (0, NEXT, NEXT_ASSET))):
+        error, _ = reopen(*state)
+        check(scripted.silent(error, "reopened copy"), f"control: a reopened copy with {what}")
+    refused(lambda server: server.settings("demo"),
+            [(200, copy_of(0, REVISION, FOREIGN, "other"))], "copy read", "a copy of another source")
+
+
+def graphs(cli):
+    """The graph of the fixture, part by part."""
+    check = cli.check
+    clean = {
+        "workflowId": "demo", "revision": REVISION, "entryStepId": "choose",
+        "steps": [{"stepId": "choose", "nodeId": "pick", "kind": "literal"},
+                  {"stepId": "one", "nodeId": "keep", "kind": "pass"},
+                  {"stepId": "two", "nodeId": "other", "kind": "pass"},
+                  {"stepId": "tail", "nodeId": "note", "kind": "literal"}],
+        "edges": [{"fromStepId": "choose", "toStepId": "one", "condition": "equals"},
+                  {"fromStepId": "choose", "toStepId": "two", "condition": "otherwise"},
+                  {"fromStepId": "one", "toStepId": "tail", "condition": "always"}],
+        "nodes": [{"nodeId": "pick", "kind": "literal", "editable": True, "choice": 0, "choices": [0, 1],
+                   "assetRevision": FOREIGN},
+                  {"nodeId": "keep", "kind": "pass", "editable": False},
+                  {"nodeId": "other", "kind": "pass", "editable": False},
+                  {"nodeId": "note", "kind": "literal", "editable": False}],
+    }
+    check(raised(lambda: cli.graph_checked(clean, "demo")) is None, "control: the fixture graph")
+    failing = json.loads(json.dumps(clean))
+    failing["steps"][2]["kind"] = failing["nodes"][2]["kind"] = "fail"
+    check(raised(lambda: cli.graph_checked(failing, "demo", "fail")) is None, "control: the failing graph")
+
+    def changed(what, message, edit):
+        definition = json.loads(json.dumps(clean))
+        edit(definition)
+        error = raised(lambda: cli.graph_checked(definition, "demo"))
+        check(scripted.silent(error, message), f"control: {what}")
+
+    def swap(definition):
+        first, second = definition["edges"][0], definition["edges"][1]
+        first["toStepId"], second["toStepId"] = second["toStepId"], first["toStepId"]
+
+    changed("another workflow", "identity", lambda d: d.__setitem__("workflowId", "other"))
+    changed("swapped edge targets", "edges", swap)
+    changed("a missing edge", "edges", lambda d: d["edges"].pop())
+    changed("another node kind", "ordered steps", lambda d: d["steps"][1].__setitem__("kind", "literal"))
+    changed("another node binding", "ordered steps", lambda d: d["steps"][1].__setitem__("nodeId", "other"))
+    changed("a dropped step", "ordered steps", lambda d: d["steps"].pop(1))
+    changed("a dropped node", "ordered nodes", lambda d: d["nodes"].pop(1))
+    changed("swapped nodes", "ordered nodes", lambda d: d["nodes"].reverse())
+    changed("a fixed pick", "editable node", lambda d: d["nodes"][0].__setitem__("editable", False))
+    changed("a pick without an asset", "editable node", lambda d: d["nodes"][0].pop("assetRevision"))
+    changed("another metadata kind", "fixed nodes", lambda d: d["nodes"][1].__setitem__("kind", "fail"))
+    changed("an editable note", "fixed nodes", lambda d: d["nodes"][3].__setitem__("editable", True))
 
 
 def legacy_profile(cli):
@@ -664,3 +790,4 @@ def check_editor(cli):
     reply_identities(cli)
     legacy_profile(cli)
     framing_replies(cli)
+    graphs(cli)

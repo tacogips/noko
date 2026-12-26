@@ -244,7 +244,7 @@ Quint is needed: a late answer, a discard, slot reuse and stale revisions interl
 - Witnesses: `ready_run`, `repair_run` (rejected, edit, save), `stale_run` (edit, then save with the old revision), `late_run` (discard, begin refused, answer, begin accepted), `failed_run` (fail, reuse), `full_run` (two ready drafts, begin refused), `rejectedSave_run`, `savedReuse_run`.
 - Model control: let `answer` accept a discarded slot. The invariant must report a violation.
 
-The replay calls only the public `webeditor` procedures with `capacity = 2, turns = 1`. It maps model revisions to distinct documents and compares state, live flag, revision equality and `out` after every step. Naming the expected revision and the id of an admitted draft must ask the temporary allocator for nothing, or the row diverges at `temporary`; the gate replays the ready and stale traces twice over in one process.
+The replay calls only the public `webeditor` procedures with `capacity = 2, turns = 1`. It maps model revisions to distinct documents and compares `out`, the age of the store and the state, live flag, age and revision equality of both slots after every step. Naming the expected revision and the id of an admitted draft must ask the temporary allocator for nothing, or the row diverges at `temporary`; the gate replays the ready and stale traces twice over in one process.
 
 No new Lean proof is needed. The only arithmetic is the existing `fits`, proven in `odin/webeditor/proofs/Bound.lean`, and the reply bound, a compile-time `#assert`: 2 × 524,288 + 2 × 512 + 2,048 = 1,051,648 bytes, below 2,097,152.
 

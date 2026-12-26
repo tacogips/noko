@@ -3,7 +3,8 @@ package main
 // ITF replay of odin/webeditor/drafts.qnt on the public draft store.
 // Usage: replay [omit-one] TRACE... Each step is performed from `op`, `inSlot`,
 // `inRev` and `inGood` alone. After every step, the model's init included, `out`
-// and the state, live flag and revision of both slots are compared. A trace
+// the store's age, and the state, live flag, age and revision of both slots are
+// compared. A trace
 // counts only when every row was compared; `omit-one` is the gate's control of
 // that count and leaves one comparison of the first trace out. Naming the
 // expected revision of a step and the id of an admitted draft must ask the
@@ -61,6 +62,13 @@ number :: proc(path: string, object: json.Object, key: string) -> int {
 	parsed, parsed_ok := strconv.parse_i64(digits, 10)
 	if !parsed_ok || parsed < -REVISIONS || parsed >= REVISIONS {bad(path, key)}
 	return int(parsed)
+}
+
+// The model's age of the newest draft or of a slot.
+age :: proc(path: string, object: json.Object) -> u64 {
+	value := number(path, object, "serial")
+	if value < 0 {bad(path, "serial")}
+	return u64(value)
 }
 
 status_text :: proc(s: we.Status) -> string {
@@ -194,6 +202,7 @@ replay :: proc(path: string, omitted: int) -> (complete: bool) {
 		}
 		if row == omitted {continue}
 		if result != text(path, state, "out") {mismatch(path, row, "out")}
+		if store.serial != age(path, state) {mismatch(path, row, "store_serial")}
 		list, is_list := member(path, state, "slots").(json.Array)
 		if !is_list || len(list) != SLOTS {bad(path, "slots")}
 		for entry, i in list {
@@ -202,6 +211,8 @@ replay :: proc(path: string, omitted: int) -> (complete: bool) {
 			d := &store.drafts[i]
 			if we.draft_state_text(d.state) != text(path, model, "state") {mismatch(path, row, "state")}
 			if d.live != flag(path, model, "live") {mismatch(path, row, "live")}
+			// Before the revision, which skips an empty slot.
+			if d.serial != age(path, model) {mismatch(path, row, "serial")}
 			rev := number(path, model, "rev")
 			if rev == 0 {
 				if d.revision != {} {mismatch(path, row, "rev")}

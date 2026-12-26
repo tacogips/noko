@@ -5,6 +5,7 @@ is made. Importing this module starts nothing.
 import json
 from pathlib import Path
 import signal
+import tempfile
 from types import SimpleNamespace
 
 import owner
@@ -17,9 +18,25 @@ NOWHERE = SimpleNamespace(binary="noko", env={}, root=".", agent=QUIET)
 REPEATED = "configuration reply repeats a field"
 # Scripted draft ids and the values of one scripted launch.
 DRAFT, OTHER_DRAFT = "0" * 32, "b" * 32
-ADMITTED = b'{"draftId":"%s"}' % DRAFT.encode()
 REVISION, FOREIGN = "a" * 64, "c" * 64
 LAUNCH, SESSION = "1" * 32, "2" * 32
+
+
+def draft_reply(state, document=None, revision=None, source="report", ident=DRAFT, editable=None):
+    """The whole reply about a draft. A ready or saved one is editable unless
+    `editable` says otherwise."""
+    kept = state in ("ready", "rejected", "saved")
+    return {"draftId": ident, "sourceId": source, "state": state, "revision": revision if kept else None,
+            "document": document if kept else None, "issue": "no document" if state == "rejected" else None,
+            "reason": "timed_out" if state == "failed" else None,
+            "editable": state in ("ready", "saved") if editable is None else editable}
+
+
+def encoded(status, value):
+    return status, json.dumps(value).encode()
+
+
+ADMITTED = encoded(202, draft_reply("running", source="source"))[1]
 
 
 class Connection:
@@ -167,11 +184,11 @@ def contradictions(journey):
     for read in (lambda: server.post(path, {}), lambda: server.get(path)):
         check(read() == scripted.CLEAN_VALUE, "control: a clean document")
     own = {**scripted.CLEAN_VALUE, "draftId": DRAFT}
-    check(server_answering(200, json.dumps(own).encode()).settled(DRAFT) == own, "control: a clean draft")
+    check(server_answering(200, json.dumps(own).encode()).settled(DRAFT, "report") == own, "control: a clean draft")
     for body in scripted.REPEATED_FIELDS:
         server = server_answering(200, body)
         for read in (lambda: server.post(path, {}), lambda: server.get(path),
-                     lambda: server.settled(DRAFT)):
+                     lambda: server.settled(DRAFT, "report")):
             check(repeated(raised(read)), "control: a repeated field")
 
     refusal = b'{"error":"invalid_request"}'
@@ -226,41 +243,232 @@ def queued(journey, answers):
 
 
 def draft_bindings(journey):
-    """Start, a running and a settled poll, edit, save and discard of one draft,
-    with one id changed at a time."""
+    """Start, the polls, edit and save of one draft, and apart from them its
+    discard, with one id changed at a time."""
     check = journey.check
-    states = ((202, "running"), (200, "running"), (200, "ready"), (200, "ready"), (200, "saved"),
-              (200, "discarded"))
+    document = "{}"
+    revision = journey.draft_revision("source", document)
 
-    def walked(ids):
-        answers = [(status, json.dumps({"draftId": ident, "state": state}).encode())
-                   for (status, state), ident in zip(states, ids)]
+    def reply(state, status=200, ident=DRAFT):
+        return encoded(status, draft_reply(state, document, revision, "source", ident))
+
+    def walked(states, ids, then):
+        answers = [reply(state, status, ident) for (status, state), ident in zip(states, ids)]
         server, queue = queued(journey, answers)
 
         def walk():
             ident = server.start("source")["draftId"]
-            server.settled(ident)
-            for verb in ("edit", "save", "discard"):
-                server.act(ident, verb, {})
+            ready = journey.success(server.settled(ident, "source"), "source", "ready", True)
+            then(server, ready)
 
         error = raised(walk)
         return error, len(answers) - len(queue)
 
-    error, calls = walked([DRAFT] * len(states))
-    check(error is None and calls == len(states), "control: a stable draft", error)
-    for at in range(len(states)):
-        ids = [DRAFT] * len(states)
-        ids[at] = OTHER_DRAFT
-        error, calls = walked(ids)
-        # A foreign admission is found by the first poll.
-        check(scripted.silent(error, "another draft id") and calls == max(at + 1, 2),
-              f"control: another draft id at step {at}", (error, calls))
+    def saved(server, ready):
+        server.acted(server.acted(ready, "edit", {}, "ready", True), "save", {}, "saved", True)
+
+    def discarded(server, ready):
+        server.acted(ready, "discard", {}, "discarded", False)
+
+    walks = (((202, "running"), (200, "running"), (200, "ready"), (200, "ready"), (200, "saved")), saved), \
+        (((202, "running"), (200, "ready"), (200, "discarded")), discarded)
+    for states, then in walks:
+        error, calls = walked(states, [DRAFT] * len(states), then)
+        check(error is None and calls == len(states), "control: a stable draft", error)
+        for at in range(len(states)):
+            ids = [DRAFT] * len(states)
+            ids[at] = OTHER_DRAFT
+            error, calls = walked(states, ids, then)
+            # A foreign admission is found by the first poll.
+            check(scripted.silent(error, "another draft id") and calls == max(at + 1, 2),
+                  f"control: another draft id at step {at}", (error, calls))
+    states, then = walks[1]
     for bad in ("A" * 32, "b" * 31, "x/" + scripted.SENTINEL, 7, None):
-        error, calls = walked([bad] + [DRAFT] * (len(states) - 1))
+        error, calls = walked(states, [bad] + [DRAFT] * (len(states) - 1), then)
         check(scripted.silent(error, "draft id") and calls == 1, "control: a malformed admission", (error, calls))
-        server, queue = queued(journey, [(202, json.dumps({"draftId": bad}).encode())])
+        server, queue = queued(journey, [encoded(202, {"draftId": bad})])
         error = raised(lambda: journey.stalled(SimpleNamespace(agent=Turns()), server, "source"))
         check(scripted.silent(error, "draft id") and queue == [], "control: a malformed stalled admission", error)
+
+
+def draft_replies(journey):
+    """Every successful admission, poll and action is judged whole, before the
+    next request is sent."""
+    check = journey.check
+    document = journey.literal("asked")
+    revision = journey.draft_revision("asked", document)
+
+    def of(state, **change):
+        return draft_reply(state, document, revision, "asked", **change)
+
+    def agent():
+        return SimpleNamespace(say=lambda *_args: None,
+                               launches=lambda: [{"argv": ["claude", "--model", "other-model"]}])
+
+    def asked(*replies):
+        server, queue = queued(journey, [encoded(status, value) for status, value in replies])
+        error = raised(lambda: journey.requested_model(SimpleNamespace(agent=agent()), server))
+        return error, len(queue)
+
+    clean = ((202, of("running")), (200, of("running")), (200, of("ready")), (200, of("discarded")))
+    error, left = asked(*clean)
+    check(error is None and left == 0, "control: a whole requested-model turn", error)
+    for what, at, value, message in (
+            ("an id alone at admission", 0, {"draftId": DRAFT}, "reply members"),
+            ("an integer flag at admission", 0, of("running", editable=0), "editable flag"),
+            ("a running poll of another source", 1, {**of("running"), "sourceId": "other"}, "asked is running"),
+            ("a running poll with an id alone", 1, {"draftId": DRAFT, "state": "running"}, "reply members"),
+            ("a failed requested-model answer", 2, of("failed"), "asked is ready"),
+            ("an integer flag on a ready draft", 2, of("ready", editable=1), "editable flag"),
+            ("a ready draft that is not editable", 2, of("ready", editable=False), "editable flag"),
+            ("a discard that answers ready", 3, of("ready"), "asked is discarded"),
+            ("a discard with an id alone", 3, {"draftId": DRAFT}, "reply members")):
+        replies = [list(entry) for entry in clean]
+        replies[at][1] = value
+        error, left = asked(*replies)
+        check(scripted.silent(error, message) and left == len(clean) - 1 - at, f"control: {what}", (error, left))
+
+    # A stalled admission is judged as every other one.
+    for what, value, message in (
+            ("an id alone", {"draftId": DRAFT}, "reply members"),
+            ("another source", draft_reply("running", source="other"), "source is running"),
+            ("another state", draft_reply("failed", source="source"), "source is running")):
+        server, queue = queued(journey, [encoded(202, value)])
+        error = raised(lambda: journey.stalled(SimpleNamespace(agent=Turns()), server, "source"))
+        check(scripted.silent(error, message) and queue == [], f"control: a stalled admission with {what}", error)
+
+
+def private_team():
+    """A private project with its two folders, which the controls leave."""
+    team = Path(tempfile.mkdtemp(prefix="draft-control."))
+    for name in ("sources", "copies"):
+        (team / name).mkdir(mode=0o700)
+    return team
+
+
+def scripted_writes(journey, answers, writes):
+    """`queued`, where `writes[n]` runs as the request number n is answered."""
+    server, queue = queued(journey, answers)
+    plain, count = server.raw, []
+
+    def raw(*args, **options):
+        writes.get(len(count), lambda: None)()
+        count.append(1)
+        return plain(*args, **options)
+
+    server.raw = raw
+    return server, queue
+
+
+def stale_saves(journey):
+    """The refusal of a stale revision is exact and changes no source or stage."""
+    check = journey.check
+    document = journey.literal("report", "edited by hand")
+    revision = journey.draft_revision("report", document)
+    ready = draft_reply("ready", journey.literal("report"), journey.draft_revision("report", journey.literal("report")))
+    edited = encoded(200, draft_reply("ready", document, revision))
+    saved = encoded(200, draft_reply("saved", document, revision))
+    conflict = encoded(409, {"error": "conflict"})
+
+    def run(stale, write=lambda team: None, written=document):
+        team = private_team()
+        source = team / "report.json"
+        source.write_bytes(written.encode())
+        server, queue = scripted_writes(journey, [edited, stale, saved], {1: lambda: write(team)})
+        fixture = SimpleNamespace(team=team, source=lambda _name: source)
+        error = raised(lambda: journey.edit_and_save(fixture, server, ready, document))
+        return error, len(queue)
+
+    error, left = run(conflict)
+    check(error is None and left == 0, "control: a clean stale refusal and a byte-exact save", error)
+    error, left = run(encoded(409, {"error": "unavailable"}))
+    check(scripted.silent(error, "not the conflict refusal") and left == 1, "control: an unrelated 409", error)
+
+    def source_created(team):
+        (team / "sources" / "report").mkdir()
+        (team / "sources" / "report" / "workflow.json").write_bytes(b"{}")
+
+    def stage_created(team):
+        (team / "sources" / ".draft-stage").mkdir()
+
+    for what, write in (("a source", source_created), ("a stage", stage_created)):
+        error, left = run(conflict, write)
+        check(scripted.silent(error, "a stale save left files") and left == 1, f"control: a conflict with {what}",
+              error)
+    error, left = run(conflict, written=document + " ")
+    check(scripted.silent(error, "the saved bytes are the edited bytes") and left == 0,
+          "control: other bytes on disk", error)
+
+
+def saved_copies(journey):
+    """The workflow that is launched is the copy just made of the saved draft."""
+    check = journey.check
+    made = {"sourceId": "report", "baseRevision": REVISION, "revision": FOREIGN}
+    definition = {"workflowId": "report", "revision": FOREIGN}
+    launch = {"launchId": LAUNCH, "sessionId": SESSION, "sourceId": "report", "workflowId": "report",
+              "revision": FOREIGN, "state": "accepted"}
+
+    def run(copy=made, read=definition, admitted=launch):
+        server, queue = queued(journey, [encoded(200, copy), encoded(200, read), encoded(202, admitted),
+                                         encoded(200, {**admitted, "state": "succeeded"})])
+        got = []
+        error = raised(lambda: got.append(journey.launch_copy(server, "report", REVISION)))
+        return (got[0] if got else None), error, len(queue)
+
+    got, error, left = run()
+    check(error is None and got == "succeeded" and left == 0, "control: one launch of the copy", error)
+    for what, copy, message in (
+            ("an empty reply", {}, "copy binding"),
+            ("another source", {**made, "sourceId": "other"}, "copy binding"),
+            ("another base", {**made, "baseRevision": FOREIGN}, "copy binding"),
+            ("no revision", {"sourceId": "report", "baseRevision": REVISION}, "copy revision")):
+        _, error, left = run(copy=copy)
+        check(scripted.silent(error, message) and left == 3, f"control: a copy with {what}", error)
+    # The queued launch agrees with the definition, so only the copy can tell.
+    other = "d" * 64
+    _, error, left = run(read={**definition, "revision": other}, admitted={**launch, "revision": other})
+    check(scripted.silent(error, "copy definition") and left == 2, "control: another definition revision", error)
+
+
+# The revisions of the source "agentic" for its agent workflow and for an empty
+# object, computed outside the journey.
+AGENT_REVISION = "5a5b9f573ebf61de2cc3d0ad2ad6638d81c4da0088aee59ea82c75c5c854d30f"
+SUBSTITUTE_REVISION = "daa8ccb728d4a590b64471a72a7a48164c858f519f22afa57552b2b5226ed7bf"
+
+
+def agent_workflows(journey):
+    """The saved agent workflow is the one on disk, and its copy is refused."""
+    check = journey.check
+    original = journey.with_agent_step("agentic")
+
+    def of(state, document=original, revision=AGENT_REVISION):
+        return draft_reply(state, document, revision, "agentic", editable=False)
+
+    refusal = (400, {"error": "unsupported_workflow"})
+
+    def run(ready=of("ready"), saved=of("saved"), copy=refusal, written=original, leftover=False):
+        team = private_team()
+        source = team / "agentic.json"
+        source.write_bytes(written.encode())
+        server, queue = scripted_writes(
+            journey, [encoded(202, of("running")), encoded(200, ready), encoded(200, saved), encoded(*copy)],
+            {3: lambda: (team / "copies" / "agentic.stage").write_bytes(b"partial")} if leftover else {})
+        fixture = SimpleNamespace(agent=Turns(), team=team, source=lambda _name: source)
+        error = raised(lambda: journey.agent_workflow(fixture, server))
+        return error, len(queue)
+
+    error, left = run()
+    check(error is None and left == 0, "control: a saved agent workflow and its refusal", error)
+    substitute = of("ready", "{}", SUBSTITUTE_REVISION)
+    for what, change, message, unsent in (
+            ("another document with its digest", {"ready": substitute}, "agent document", 2),
+            ("another saved document", {"saved": {**substitute, "state": "saved"}}, "another document", 1),
+            ("a corrupted file", {"written": original + " "}, "the saved agent source", 1),
+            ("another refusal", {"copy": (400, {"error": "invalid_request"})},
+             "not the unsupported_workflow refusal", 0),
+            ("a leftover copy", {"leftover": True}, "a refused copy left files", 0)):
+        error, left = run(**change)
+        check(scripted.silent(error, message) and left == unsent, f"control: {what}", error)
 
 
 def launch_bindings(journey):
@@ -334,7 +542,7 @@ def diagnostics(journey):
     for read, message in (
             (lambda: answering(500).get(draft), f"GET {label}: status 500, wanted 200"),
             (lambda: answering(500).post(f"{draft}/save", {}), f"POST {label}/save: status 500, wanted 200"),
-            (lambda: answering(500).settled(scripted.SENTINEL), f"GET {label}: status 500, wanted 200"),
+            (lambda: answering(500).settled(scripted.SENTINEL, "source"), f"GET {label}: status 500, wanted 200"),
             (lambda: answering(500).get(f"workflow-editor/launches/{scripted.SENTINEL}"),
              "GET workflow-editor/launches/{launch}: status 500, wanted 200"),
             (lambda: journey.refused_name(answering(500), "_name"), "refused name _name: status 500, wanted 400"),
@@ -358,7 +566,7 @@ def diagnostics(journey):
 
     members = ("draftId", "sourceId", "state", "revision", "document", "issue", "reason", "editable")
     value = {**dict.fromkeys(members, scripted.SENTINEL), "draftId": "0" * 32}
-    check(scripted.silent(raised(lambda: journey.success(value, "source", "ready")), "source is ready"),
+    check(scripted.silent(raised(lambda: journey.success(value, "source", "ready", True)), "source is ready"),
           "control: another draft state")
 
 
@@ -369,13 +577,6 @@ WIDE_DOCUMENT = '{"note":"Gr\u00fc\u00dfe \u65e5\u672c \U0001f388"}'
 WIDE_REVISION = "fe25d45b3f593fc6d5b65f23d2edec82de213ab48d682bc6f1a71facaf18fce7"
 
 
-def draft_reply(state, document, revision):
-    kept = state in ("ready", "rejected", "saved")
-    return {"draftId": DRAFT, "sourceId": "report", "state": state, "revision": revision if kept else None,
-            "document": document if kept else None, "issue": "no document" if state == "rejected" else None,
-            "reason": "timed_out" if state == "failed" else None, "editable": state == "ready"}
-
-
 def revisions(journey):
     """A kept reply binds its revision to its own document, and an edit and a
     save return the submitted text."""
@@ -383,17 +584,19 @@ def revisions(journey):
     for state, document, revision in (("rejected", "", EMPTY_REVISION), ("ready", WIDE_DOCUMENT, WIDE_REVISION),
                                       ("saved", WIDE_DOCUMENT, WIDE_REVISION)):
         reply = draft_reply(state, document, revision)
-        check(journey.success(reply, "report", state) == reply, "control: a bound revision")
+        editable = state != "rejected"
+        reply["editable"] = editable
+        check(journey.success(reply, "report", state, editable) == reply, "control: a bound revision")
         for what, changed, message in (
                 ("changed text", {"document": document + " "}, "document revision"),
                 ("a non-string", {"document": 7}, "document text"),
                 ("a wrong digest", {"revision": FOREIGN}, "document revision")):
-            error = raised(lambda: journey.success({**reply, **changed}, "report", state))
+            error = raised(lambda: journey.success({**reply, **changed}, "report", state, editable))
             check(scripted.silent(error, message), f"control: {what}", error)
     for state in ("running", "failed", "discarded"):
-        reply = draft_reply(state, None, None)
-        check(journey.success(reply, "report", state) == reply, "control: a reply without a document")
-        error = raised(lambda: journey.success({**reply, "document": ""}, "report", state))
+        reply = draft_reply(state)
+        check(journey.success(reply, "report", state, False) == reply, "control: a reply without a document")
+        error = raised(lambda: journey.success({**reply, "document": ""}, "report", state, False))
         check(scripted.silent(error, "kept members"), "control: a document that is not kept", error)
 
     ready = draft_reply("ready", "", EMPTY_REVISION)
@@ -404,7 +607,7 @@ def revisions(journey):
         server, queue = queued(journey, [(200, json.dumps(first).encode()), (409, b'{"error":"conflict"}'),
                                          (200, json.dumps(last).encode())])
         written = SimpleNamespace(read_bytes=lambda: WIDE_DOCUMENT.encode())
-        fixture = SimpleNamespace(source=lambda _name: written)
+        fixture = SimpleNamespace(team=private_team(), source=lambda _name: written)
         error = raised(lambda: journey.edit_and_save(fixture, server, ready, WIDE_DOCUMENT))
         return error, len(queue)
 
@@ -433,7 +636,7 @@ def repaired_saves(journey):
     check = journey.check
 
     def reply(state, document, revision):
-        return {**draft_reply(state, document, revision), "sourceId": "prose"}
+        return draft_reply(state, document, revision, "prose")
 
     bad = {**reply("rejected", "", PROSE_EMPTY_REVISION),
            "issue": "the answer holds no single workflow document"}
@@ -525,6 +728,10 @@ def check_drafts(journey):
     admissions(journey)
     diagnostics(journey)
     draft_bindings(journey)
+    draft_replies(journey)
+    stale_saves(journey)
+    saved_copies(journey)
+    agent_workflows(journey)
     launch_bindings(journey)
     refusal_bodies(journey)
     cleanup_lines(journey)

@@ -24,6 +24,8 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tests"))
+sys.path.append(str(ROOT / "tests" / "web_editor"))
+from judgments import Verdicts, one_summary  # noqa: E402
 import workflow_fixture  # noqa: E402
 from owned_server import Owned  # noqa: E402
 # fd_env and the constants stay part of this module's surface for the gates that load it.
@@ -116,8 +118,8 @@ def unit(run=run, root=RUN):
         for package, names, count in SUITES:
             label = f"unit-{Path(package).name}-{mode}"
             test_build(run, f"build-{label}", package, root / label, ["-vet", f"-o:{mode}", *MEMORY])
-            _, finished = test_run(run, label, root / label, names, count)
-            require(finished, f"{label} did not run exactly {count} tests")
+            text, _ = test_run(run, label, root / label, names, count)
+            require(one_summary(text, count), f"{label} did not run exactly {count} tests")
 
 
 def check_launches():
@@ -125,15 +127,26 @@ def check_launches():
     failed build or an empty selection never passes. Nothing is compiled."""
     modes = check_modes.select(("none", "speed"))
     counts = {f"unit-definitionedit-{mode}": 4 for mode in modes}
-    good = ScriptedTests(require, counts)
+    def scripted(**options):
+        return Verdicts(ScriptedTests(require, counts, **options))
+
+    good = scripted()
     unit(good, RUN / "controls")
     expected = {(package, f"-o:{mode}"): [names] for mode in modes for package, names, _ in SUITES}
     require(test_launches(good.test_commands()) == expected, f"test launches {good.test_commands()}")
     require([count for _, _, count in SUITES] == [4, 6, 7] and
             all(not names or len(names) == count for _, names, count in SUITES), "the suite counts changed")
+    # A second count beside the genuine one is no finished run.
+    echoed = {name: "Finished 9 tests in 1ms. All tests were successful.\n" for name in counts}
+    try:
+        unit(scripted(says=echoed), RUN / "controls")
+    except SystemExit:
+        pass
+    else:
+        require(False, "a unit run with two counts was accepted")
     for fault in (f"build-unit-flowplan-{modes[0]}", "selection"):
         try:
-            unit(ScriptedTests(require, counts, fault=fault), RUN / "controls")
+            unit(scripted(fault=fault), RUN / "controls")
         except SystemExit:
             continue
         require(False, f"a unit run with a {fault} fault was accepted")

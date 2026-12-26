@@ -15,7 +15,6 @@ import io
 import json
 import os
 from pathlib import Path
-import re
 import signal
 import subprocess
 import sys
@@ -29,7 +28,7 @@ from owned_server import Owned, check_release  # noqa: E402
 from owner import announced_port, decode_reply, read_reply  # noqa: E402
 from workflow_process import PROCESS_LIMIT  # noqa: E402
 import draft_controls  # noqa: E402
-from judgments import admitted, bound, is_token, refused, route_label  # noqa: E402
+from judgments import admitted, bound, copied, is_token, refused, route_label  # noqa: E402
 import scripted  # noqa: E402
 
 # Makes a tree deeper than the server removes, in the turn's working folder,
@@ -51,6 +50,8 @@ ROUTES = (
     (r"workflow-editor/drafts/[^/]+/(edit|save|discard)", r"workflow-editor/drafts/{draft}/\1"),
     (r"workflow-editor/launches/[^/]+", "workflow-editor/launches/{launch}"),
 )
+# The members of every successful draft reply, in order.
+MEMBERS = ["draftId", "sourceId", "state", "revision", "document", "issue", "reason", "editable"]
 # The bound on one socket operation and on one wait for the product.
 LIMIT = 180
 # No reply of the draft routes comes near this.
@@ -102,6 +103,12 @@ def with_agent_step(source):
                        "steps": [{"id": "s", "nodeId": "n"}, {"id": "t", "nodeId": "w"}],
                        "transitions": [{"fromStepId": "s", "target": {"kind": "local", "toStepId": "t"}}]},
                       separators=(",", ":"))
+
+
+def tree(folder):
+    """Every path below `folder`, a file with its bytes."""
+    return {str(path.relative_to(folder)): None if path.is_dir() else path.read_bytes()
+            for path in sorted(folder.rglob("*"))}
 
 
 def strings_of(value):
@@ -297,20 +304,30 @@ class Server:
         value = self.post(DRAFTS, {"sourceId": source, "description": DESCRIPTION, **more}, status)
         if status == 202:
             draft_id(value)
+            success(value, source, "running", False)
         return value
 
     def draft(self, ident):
         return same_draft(self.get(f"{DRAFTS}/{ident}"), ident)
 
-    def settled(self, ident):
+    def settled(self, ident, source):
+        """The first reply about the draft of `source` that is not a running
+        one, which the caller judges. Each running one is judged here."""
         def done():
             value = self.draft(ident)
-            return value if value["state"] != "running" else None
+            if value.get("state") != "running":
+                return value
+            success(value, source, "running", False)
+            return None
         return wait(done, "a settled draft")
 
     def act(self, ident, verb, value, status=200):
         reply = self.post(f"{DRAFTS}/{ident}/{verb}", value, status)
         return same_draft(reply, ident) if status == 200 else reply
+
+    def acted(self, draft, verb, value, state, editable):
+        """A successful action on the draft of the judged reply `draft`."""
+        return success(self.act(draft["draftId"], verb, value), draft["sourceId"], state, editable)
 
     def stop(self):
         self.process.send_signal(signal.SIGINT)
@@ -361,11 +378,12 @@ def submitted(value, text):
     return value
 
 
-def success(value, source, state):
-    check(list(value) == ["draftId", "sourceId", "state", "revision", "document", "issue", "reason", "editable"],
-          "reply members")
-    check(re.fullmatch(r"[0-9a-f]{32}", value["draftId"]), "draft id")
+def success(value, source, state, editable):
+    """The whole successful reply about a draft of `source` in `state`."""
+    check(isinstance(value, dict) and list(value) == MEMBERS, "reply members")
+    check(is_token(value["draftId"]), "draft id")
     check(value["sourceId"] == source and value["state"] == state, f"{source} is {state}")
+    check(value["editable"] is editable, "editable flag")
     kept = state in ("ready", "rejected", "saved")
     check((value["revision"] is not None) == kept and (value["document"] is not None) == kept, "kept members")
     if kept:
@@ -378,30 +396,52 @@ def success(value, source, state):
 
 def save_draft(server, kept):
     """Saves the draft of the validated reply `kept`. The answer is that draft,
-    saved, with the same document and revision."""
+    saved, with the same document, revision and editable flag."""
     value = server.act(kept["draftId"], "save", {"expectedRevision": kept["revision"]})
-    saved = submitted(success(value, kept["sourceId"], "saved"), kept["document"])
+    saved = submitted(success(value, kept["sourceId"], "saved", kept["editable"]), kept["document"])
     check(saved["revision"] == kept["revision"], "saved revision")
     return saved
 
 
 def edit_and_save(f, server, ready, edited):
-    """Edits the ready draft `ready` to `edited`; its old revision no longer saves
-    and the new one writes exactly those bytes."""
+    """Edits the ready draft `ready` to `edited`; its old revision is a conflict
+    that changes no source or stage, and the new one writes exactly those
+    bytes."""
     changed = submitted(success(server.act(ready["draftId"], "edit",
                                            {"expectedRevision": ready["revision"], "document": edited}),
-                                "report", "ready"), edited)
-    server.act(ready["draftId"], "save", {"expectedRevision": ready["revision"]}, 409)
+                                "report", "ready", True), edited)
+    sources = f.team / "sources"
+    before = tree(sources)
+    refused(server.act(ready["draftId"], "save", {"expectedRevision": ready["revision"]}, 409), "conflict")
+    check(tree(sources) == before, "a stale save left files")
     saved = save_draft(server, changed)
     check(f.source("report").read_bytes() == edited.encode(), "the saved bytes are the edited bytes")
     return saved
 
 
+def launch_copy(server, source, base):
+    """Copies the saved `source` of revision `base` and launches that copy."""
+    made = copied(server.post(f"workflows/sources/{source}/editable-copy", {"expectedRevision": base}), source, base)
+    definition = server.post("workflow-editor/definition", {"sourceId": source, "view": "copy"})
+    check(isinstance(definition, dict) and definition.get("workflowId") == source
+          and definition.get("revision") == made["revision"], "copy definition")
+    return launched(server, source, made["revision"])
+
+
+def requested_model(f, server):
+    f.agent.say(literal("asked"))
+    named = server.start("asked", model="other-model")
+    answered = success(server.settled(named["draftId"], "asked"), "asked", "ready", True)
+    argv = f.agent.launches()[-1]["argv"]
+    check(argv[argv.index("--model") + 1] == "other-model", "the request model", argv)
+    server.acted(answered, "discard", {}, "discarded", False)
+
+
 def describe_and_launch(f, server):
     f.agent.say(literal("report"))
-    first = success(server.start("report"), "report", "running")
-    ready = success(server.settled(first["draftId"]), "report", "ready")
-    check(ready["editable"] is True and ready["document"] == literal("report"), "ready document")
+    first = server.start("report")
+    ready = success(server.settled(first["draftId"], "report"), "report", "ready", True)
+    check(ready["document"] == literal("report"), "ready document")
 
     launch = f.agent.launches()[0]
     argv = launch["argv"]
@@ -412,21 +452,29 @@ def describe_and_launch(f, server):
           "the prompt holds the description and the source id", sent)
 
     saved = edit_and_save(f, server, ready, literal("report", "edited by hand"))
-    server.post("workflows/sources/report/editable-copy", {"expectedRevision": saved["revision"]})
-    copy = server.post("workflow-editor/definition", {"sourceId": "report", "view": "copy"})
-    check(launched(server, "report", copy["revision"]) == "succeeded", "the saved workflow runs")
+    check(launch_copy(server, "report", saved["revision"]) == "succeeded", "the saved workflow runs")
 
     # The source now exists, so no agent starts.
     count = len(f.agent.launches())
     check(server.start("report", 409) == {"error": "conflict"}, "existing source")
     check(len(f.agent.launches()) == count, "an existing source launched an agent")
 
-    f.agent.say(literal("asked"))
-    named = server.start("asked", model="other-model")
-    server.settled(named["draftId"])
-    argv = f.agent.launches()[-1]["argv"]
-    check(argv[argv.index("--model") + 1] == "other-model", "the request model", argv)
-    server.act(named["draftId"], "discard", {})
+    requested_model(f, server)
+
+
+def agent_workflow(f, server):
+    """A workflow with an agent step is saved byte for byte, is not editable and
+    is refused a copy, which leaves none. It is never launched."""
+    original = with_agent_step("agentic")
+    f.agent.say(original)
+    ready = success(server.settled(server.start("agentic")["draftId"], "agentic"), "agentic", "ready", False)
+    check(ready["document"] == original, "agent document")
+    saved = save_draft(server, ready)
+    check(f.source("agentic").read_bytes() == original.encode(), "the saved agent source")
+    copies = tree(f.team / "copies")
+    refused(server.post("workflows/sources/agentic/editable-copy", {"expectedRevision": saved["revision"]}, 400),
+            "unsupported_workflow")
+    check(tree(f.team / "copies") == copies, "a refused copy left files")
 
 
 def repair_and_save(f, server, bad):
@@ -437,32 +485,28 @@ def repair_and_save(f, server, bad):
           == {"error": "unsupported_workflow"}, "a rejected draft is not saved")
     repaired = submitted(success(server.act(bad["draftId"], "edit",
                                             {"expectedRevision": bad["revision"], "document": literal("prose")}),
-                                 "prose", "ready"), literal("prose"))
+                                 "prose", "ready", True), literal("prose"))
     save_draft(server, repaired)
     check(f.source("prose").read_bytes() == literal("prose").encode(), "the repaired source")
 
 
 def answers(f, server):
     f.agent.say("Here it is:\n```json\n" + literal("fenced") + "\n```\n")
-    ready = success(server.settled(server.start("fenced")["draftId"]), "fenced", "ready")
+    ready = success(server.settled(server.start("fenced")["draftId"], "fenced"), "fenced", "ready", True)
     check(ready["document"] == literal("fenced"), "fenced document")
-    server.act(ready["draftId"], "discard", {})
+    server.acted(ready, "discard", {}, "discarded", False)
 
     for name in ("r_1", "r-1"):
         f.agent.say(literal(name))
-        kept = success(server.settled(server.start(name)["draftId"]), name, "ready")
+        kept = success(server.settled(server.start(name)["draftId"], name), name, "ready", True)
         save_draft(server, kept)
         check(f.source(name).read_bytes() == literal(name).encode(), "a saved name", name)
 
     f.agent.say("I would rather talk about it.")
-    bad = success(server.settled(server.start("prose")["draftId"]), "prose", "rejected")
+    bad = success(server.settled(server.start("prose")["draftId"], "prose"), "prose", "rejected", False)
     repair_and_save(f, server, bad)
 
-    f.agent.say(with_agent_step("agentic"))
-    agentic = success(server.settled(server.start("agentic")["draftId"]), "agentic", "ready")
-    check(agentic["editable"] is False, "an agent workflow is not editable")
-    saved = save_draft(server, agentic)
-    server.post("workflows/sources/agentic/editable-copy", {"expectedRevision": saved["revision"]}, 400)
+    agent_workflow(f, server)
 
 
 def header_refusals(server, body):
@@ -516,7 +560,8 @@ def stalled(f, server, source):
             check(value == {"error": "unavailable"}, "start of a stalled turn: another refusal")
             return None
         check(status == 202, f"start of a stalled turn: status {status}")
-        return draft_id(value)
+        draft_id(value)
+        return success(value, source, "running", False)["draftId"]
     ident = wait(admission, "a free turn")
 
     def child():
@@ -529,7 +574,7 @@ def stalled(f, server, source):
 def discard_and_shutdown(f, server):
     ident, parent, child = stalled(f, server, "stop-one")
     began = time.monotonic()
-    value = success(server.act(ident, "discard", {}), "stop-one", "discarded")
+    value = success(server.act(ident, "discard", {}), "stop-one", "discarded", False)
     check(prompt_enough(began, DISCARD_SECONDS), "discard waited for the agent")
     wait(lambda: not alive(parent) and not alive(child), "the discarded processes", 15)
     wait(lambda: not f.turn_folders(), "the discarded turn folder")
@@ -742,7 +787,7 @@ def retained(work, binary):
     with Server(f, f.mount()) as server:
         f.agent.say(literal("deep"))
         ident = server.start("deep")["draftId"]
-        value = success(server.settled(ident), "deep", "failed")
+        value = success(server.settled(ident, "deep"), "deep", "failed", False)
         check(value["reason"] == "cleanup_failed", "retained folder reason")
         check(f.turn_folders() == [ident], "the retained folder")
         cleanup_line(server.stop(), ident)
@@ -752,7 +797,7 @@ def deadline(work, binary):
     f = Fixture(work, binary)
     with Server(f, f.mount(extra=("--editor-agent-deadline-ms", AGENT_DEADLINE_MS))) as server:
         f.agent.say("", "stall")
-        value = success(server.settled(server.start("slow")["draftId"]), "slow", "failed")
+        value = success(server.settled(server.start("slow")["draftId"], "slow"), "slow", "failed", False)
         check(value["reason"] == "timed_out", "deadline reason")
         server.stop()
 
