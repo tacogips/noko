@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import copy
 import importlib.util
 import json
 import os
@@ -33,6 +34,8 @@ import subprocess
 import sys
 import threading
 import time
+import types
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -186,9 +189,9 @@ def witness_traces(model, traces):
     traces.mkdir(parents=True, exist_ok=True)
     must(["quint", "test", model, "--backend", "rust", "--match", "_run$", f"--seed={SEED}",
           "--out-itf", str(traces / "{test}.itf.json")])
-    for name in WITNESSES:
-        if not (traces / f"{name}.itf.json").is_file():
-            raise SystemExit(f"quint wrote no witness {name}")
+    problems = trace_problems(traces)
+    if problems:
+        raise SystemExit("quint wrote other witnesses:\n" + "\n".join(problems))
     return traces
 
 
@@ -200,13 +203,270 @@ def test_binary(tree, package, out, *defines):
 
 
 def run_tests(binary, names):
-    code, text = run([binary, "-tests:" + ",".join(names)], cwd=binary.parent, tests=names)
-    ran = re.search(r"Finished (\d+) tests?", text)
-    return code, text, int(ran.group(1)) if ran else 0
+    return run([binary, "-tests:" + ",".join(names)], cwd=binary.parent, tests=names)
+
+
+# ---- what a test run, a simulation and a witness say ----------------------------
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+SUMMARY = re.compile(r"Finished (\d+) tests? in \S+\. (.+)")
+FAILED_ROW = re.compile(r"(\S+)[ \t]*\t(.*)")
+# A crash, a leak, a timeout or a failed setup is no verdict about a rule.
+NOT_A_VERDICT = ("setup:", "Memory failure", "Caught signal", "trapped, which ends", "has been running for")
+# Reasons of a failed test that is no assertion of it.
+NOT_AN_ASSERTION = ("Signal caught", "Test timed out", "returned without the assertion")
+
+
+def verdict_of(out):
+    """(number finished, verdict, failure rows) of the one complete summary of a
+    run, or None: without one, with a further or cut off summary line, or with a
+    row that does not follow it."""
+    lines = [line.rstrip() for line in ANSI.sub("", out).split("\n")]
+    finished = [at for at, line in enumerate(lines) if line.startswith("Finished")]
+    rows = [at for at, line in enumerate(lines) if line.startswith(" - ")]
+    if len(finished) != 1 or any(at < finished[0] for at in rows):
+        return None
+    found = SUMMARY.fullmatch(lines[finished[0]])
+    if not found:
+        return None
+    return int(found[1]), found[2], [lines[at][3:] for at in rows]
+
+
+def tests_passed(code, out, count):
+    """Exit 0 and one complete summary that ran `count` tests, all passing, with
+    no failure row."""
+    want = "The test was successful." if count == 1 else "All tests were successful."
+    return code == 0 and verdict_of(out) == (count, want, [])
+
+
+def test_failed(code, out, test):
+    """Exit 1, one complete summary of the one selected test, which failed, and
+    after it exactly its own row, which says what was asserted."""
+    found = verdict_of(out)
+    if code != 1 or found is None or found[:2] != (1, "The test failed.") or len(found[2]) != 1:
+        return False
+    row = FAILED_ROW.fullmatch(found[2][0])
+    return (row is not None and row[1] == test and row[2].strip() != ""
+            and not any(mark in row[2] for mark in NOT_AN_ASSERTION)
+            and not any(mark in ANSI.sub("", out) for mark in NOT_A_VERDICT))
+
+
+def violated(code, out):
+    """The simulator's own report that the one invariant it was given, safe, does
+    not hold. An unknown name, a syntax error or a signal prints neither line."""
+    lines = [line.strip() for line in ANSI.sub("", out).splitlines()]
+    return (code == 1 and sum(line.startswith("[violation] Found an issue") for line in lines) == 1
+            and lines.count("error: Invariant violated") == 1)
+
+
+def verdict_controls():
+    def summary(count, verdict, rows=()):
+        text = f"\nFinished {count} test{'' if count == 1 else 's'} in 1.2ms. {verdict}\n"
+        return text + "".join(f" - {row}      \texpected 1\n" for row in rows)
+
+    one = summary(1, "The test failed.", ["p.a"])
+    expect(test_failed(1, one, "p.a"), "verdict control: the intended failure was refused")
+    refused = [(0, one), (2, one), (-9, one), (1, ""), (1, one + one), (1, summary(1, "The test failed.", ["p.b"])),
+               (1, summary(1, "The test failed.", ["p.a", "p.b"])), (1, summary(1, "The test failed.")),
+               (1, summary(2, "1 test failed.", ["p.a"])), (1, summary(0, "All tests failed.", ["p.a"])),
+               (1, summary(1, "The test was successful.", ["p.a"])),
+               (1, summary(1, "1 test was left undone. The test failed.", ["p.a"])),
+               *((1, one + mark) for mark in NOT_A_VERDICT)]
+    # The same failure with another reason, none, a row before the summary and a
+    # second summary that was cut off.
+    refused += [(1, one.replace("expected 1", reason))
+                for reason in ("Test timed out after 1s", "Signal caught: aborted", "", "   ")]
+    head, row = one.split(" - ")
+    refused += [(1, " - " + row + head), (1, one + "Finished 1 test"), (1, "Finished 1 test\n" + one)]
+    for code, out in refused:
+        expect(not test_failed(code, out, "p.a"), f"verdict control: a failure was accepted: {code} {out!r}")
+    two = summary(2, "All tests were successful.")
+    expect(tests_passed(0, two, 2) and tests_passed(0, summary(1, "The test was successful."), 1),
+           "verdict control: a clean run was refused")
+    for code, out, count in ((1, two, 2), (-9, two, 2), (0, two, 3), (0, "", 0), (0, two + two, 2),
+                             (0, summary(2, "1 test failed."), 2), (0, two + " - p.a      \texpected 1\n", 2),
+                             (0, " - p.a      \texpected 1\n" + two, 2), (0, two + "Finished 1 test", 2),
+                             (0, "Finished 1 test\n" + two, 2)):
+        expect(not tests_passed(code, out, count), f"verdict control: a run was accepted: {code} {count} {out!r}")
+
+    real = "[violation] Found an issue (45ms).\nerror: Invariant violated\n"
+    expect(violated(1, real), "verdict control: a violation was refused")
+    for code, out in ((0, real), (-9, real), (2, real), (1, "safe"), (1, "error: [QNT404] Name 'safe' not found"),
+                      (1, "error: parsing failed near safe"), (1, "error: Invariant violated"),
+                      (1, "[violation] Found an issue (1ms)."), (1, real + real)):
+        expect(not violated(code, out), f"verdict control: accepted {code} {out!r}")
+
+
+# Each state of each witness as "holder slot phase1 phase2 posts stopped obs",
+# written by hand from the design. obs is kind:id:out:holder, "-" for none.
+TRACES = {
+    "both_run": (
+        "00 idle idle 00 00 -", "00 waiting idle 00 00 -", "10 held idle 00 00 try:1:true:1",
+        "10 held waiting 00 00 -", "10 held waiting 00 00 try:2:false:1", "11 reserved waiting 00 00 -",
+        "00 dialed waiting 00 00 release:1:true:0", "20 dialed held 00 00 try:2:true:2",
+        "22 dialed reserved 00 00 -", "00 dialed dialed 00 00 release:2:true:0", "00 dialed dialed 10 00 -",
+        "00 dialed dialed 11 00 -", "00 done dialed 11 00 -", "00 done done 11 00 -"),
+    "stop_wait_run": (
+        "00 idle idle 00 00 -", "00 waiting idle 00 00 -", "10 held idle 00 00 try:1:true:1",
+        "10 held waiting 00 00 -", "10 held waiting 00 00 try:2:false:1", "10 held waiting 00 01 -",
+        "10 held done 00 01 stopped:2:false:1", "11 reserved done 00 01 -",
+        "00 dialed done 00 01 release:1:true:0", "00 dialed done 10 01 -"),
+    "stop_free_run": (
+        "00 idle idle 00 00 -", "00 waiting idle 00 00 -", "00 waiting idle 00 10 -",
+        "00 done idle 00 10 stopped:1:false:0"),
+    "dial_fail_run": (
+        "00 idle idle 00 00 -", "00 waiting idle 00 00 -", "10 held idle 00 00 try:1:true:1",
+        "10 held waiting 00 00 -", "11 reserved waiting 00 00 -", "11 failed waiting 00 00 -",
+        "11 failed waiting 00 00 try:2:false:1", "10 leaving waiting 00 00 -",
+        "10 leaving waiting 00 00 try:2:false:1", "00 done waiting 00 00 release:1:true:0",
+        "20 done held 00 00 try:2:true:2", "22 done reserved 00 00 -", "00 done dialed 00 00 release:2:true:0"),
+    "retained_run": (
+        "00 idle idle 00 00 -", "00 waiting idle 00 00 -", "10 held idle 00 00 try:1:true:1",
+        "10 held waiting 00 00 -", "11 reserved waiting 00 00 -", "11 failed waiting 00 00 -",
+        "13 leaving waiting 00 00 -", "03 done waiting 00 00 release:1:true:0",
+        "23 done held 00 00 try:2:true:2", "23 done leaving 00 00 -", "03 done done 00 00 release:2:true:0",
+        "00 done done 00 00 -"),
+    "late_release_run": (
+        "00 idle idle 00 00 -", "00 waiting idle 00 00 -", "10 held idle 00 00 try:1:true:1",
+        "11 reserved idle 00 00 -", "00 dialed idle 00 00 release:1:true:0", "00 dialed waiting 00 00 -",
+        "20 dialed held 00 00 try:2:true:2", "20 dialed held 00 00 release:1:false:2",
+        "22 dialed reserved 00 00 -", "00 dialed dialed 00 00 release:2:true:0"),
+    "unreserve_miss_run": (
+        "00 idle idle 00 00 -", "00 waiting idle 00 00 -", "10 held idle 00 00 try:1:true:1",
+        "10 held waiting 00 00 -", "11 reserved waiting 00 00 -", "13 leaving waiting 00 00 -",
+        "13 leaving waiting 00 00 try:2:false:1", "03 done waiting 00 00 release:1:true:0",
+        "23 done held 00 00 try:2:true:2", "23 done leaving 00 00 -", "03 done done 00 00 release:2:true:0",
+        "00 done done 00 00 -"),
+}
+assert tuple(TRACES) == WITNESSES
+
+
+# The values Gate.qnt gives its integers.
+HOLDERS, SLOTS, POSTS, TURNS = range(3), range(4), range(2), range(1, 3)
+
+
+def itf_int(value, domain):
+    """One #bigint wrapper with exactly the digits of a value of domain."""
+    digits = value.get("#bigint") if isinstance(value, dict) and list(value) == ["#bigint"] else None
+    if type(digits) is not str or digits not in {str(n) for n in domain}:
+        raise ValueError(f"not an integer of {domain}: {value!r}")
+    return int(digits)
+
+
+def by_turn(value):
+    rows = {itf_int(key, TURNS): row for key, row in value["#map"]}
+    if len(value["#map"]) != 2 or sorted(rows) != list(TURNS):
+        raise ValueError("not a map of the two turns")
+    return rows[1], rows[2]
+
+
+def state_row(state):
+    obs = state["obs"]
+    if sorted(obs) != ["holder", "id", "kind", "out"]:
+        raise ValueError(f"obs fields {sorted(obs)}")
+    if obs["kind"] == "none":
+        if (obs["id"], obs["out"], obs["holder"]) != ("0", "false", "0"):
+            raise ValueError(f"a none with a value: {obs}")
+        seen = "-"
+    else:
+        seen = ":".join((obs["kind"], obs["id"], obs["out"], obs["holder"]))
+    first, second = by_turn(state["phase"])
+    posts = "".join(str(itf_int(n, POSTS)) for n in by_turn(state["posts"]))
+    stopped = ""
+    for flag in by_turn(state["stopped"]):
+        if type(flag) is not bool:
+            raise ValueError(f"not a flag: {flag!r}")
+        stopped += "1" if flag else "0"
+    holder, slot = itf_int(state["holder"], HOLDERS), itf_int(state["slot"], SLOTS)
+    return f"{holder}{slot} {first} {second} {posts} {stopped} {seen}"
+
+
+def trace_problems(traces):
+    """The witnesses must be exactly the seven, each with its own states."""
+    names = sorted(entry.name for entry in Path(traces).iterdir())
+    wanted = sorted(f"{name}.itf.json" for name in TRACES)
+    if names != wanted:
+        return [f"witness inventory {names}, want {wanted}"]
+    problems = []
+    for name, expected in TRACES.items():
+        try:
+            states = json.loads((Path(traces) / f"{name}.itf.json").read_text())["states"]
+            rows = tuple(state_row(state) for state in states)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            problems.append(f"{name}: unreadable witness: {error}")
+            continue
+        if rows != expected:
+            at = next((i for i, (a, b) in enumerate(zip(rows, expected)) if a != b), min(len(rows), len(expected)))
+            problems.append(f"{name}: {len(rows)} states, want {len(expected)}; first difference at state {at}: "
+                            f"{rows[at:at + 1]} for {expected[at:at + 1]}")
+    return problems
+
+
+def itf_state(row):
+    """The ITF state of one hand written row, for the controls."""
+    cells, phase1, phase2, posts, stopped, seen = row.split()
+    kind, identifier, out, holder = ("none", "0", "false", "0") if seen == "-" else seen.split(":")
+    number = lambda n: {"#bigint": str(n)}
+    turns = lambda a, b: {"#map": [[number(1), a], [number(2), b]]}
+    return {"holder": number(cells[0]), "slot": number(cells[1]), "phase": turns(phase1, phase2),
+            "posts": turns(number(posts[0]), number(posts[1])), "stopped": turns(stopped[0] == "1", stopped[1] == "1"),
+            "obs": {"kind": kind, "id": identifier, "out": out, "holder": holder}}
+
+
+def trace_controls(work):
+    """A substituted, shortened or altered witness, and a missing or extra file,
+    must each be refused."""
+    good = {name: [itf_state(row) for row in rows] for name, rows in TRACES.items()}
+
+    def judged(label, traces):
+        folder = fresh(work / "trace-control" / label)
+        for name, states in traces.items():
+            (folder / f"{name}.itf.json").write_text(json.dumps({"states": states}))
+        return trace_problems(folder)
+
+    expect(judged("good", good) == [], "trace control: the expected witnesses were refused")
+    altered = [dict(state) for state in good["retained_run"]]
+    altered[6] = dict(altered[6], phase=altered[5]["phase"])  # obs kept
+    wrong = {
+        "substituted": {**good, "unreserve_miss_run": good["retained_run"]},
+        "no-reap": {**good, "retained_run": good["retained_run"][:-1]},
+        "phase": {**good, "retained_run": altered},
+        "missing": {name: states for name, states in good.items() if name != "both_run"},
+        "extra": {**good, "other_run": good["both_run"]},
+    }
+    def payload(name, at, change):
+        """A copy of the witnesses with one value of one state changed."""
+        traces = copy.deepcopy(good)
+        change(traces[name][at])
+        return traces
+
+    def turn_key(key):
+        return lambda state: state["phase"]["#map"][0].__setitem__(0, key)
+
+    def slot(value):
+        return lambda state: state.__setitem__("slot", value)
+
+    # State 6 of retained_run holds slot 3, state 11 of both_run one post.
+    wrong.update({
+        "fraction": payload("retained_run", 6, slot({"#bigint": 3.5})),
+        "bare-fraction": payload("retained_run", 6, slot(3.5)),
+        "boolean-post": payload("both_run", 11, lambda state: state["posts"]["#map"][0].__setitem__(
+            1, {"#bigint": True})),
+        "numeric-key": payload("retained_run", 6, turn_key({"#bigint": 1})),
+        "boolean-key": payload("retained_run", 6, turn_key({"#bigint": True})),
+        "padded": payload("retained_run", 6, slot({"#bigint": "03"})),
+        "spaced": payload("retained_run", 6, slot({"#bigint": " 3"})),
+        "signed": payload("retained_run", 6, slot({"#bigint": "+3"})),
+        "out-of-range": payload("retained_run", 6, slot({"#bigint": "4"})),
+    })
+    for label, traces in wrong.items():
+        expect(judged(label, traces) != [], f"trace control: {label} was accepted")
 
 
 def model(work):
     fresh(work)
+    verdict_controls()
+    trace_controls(work)
     spec = SUITE / "Gate.qnt"
     must([RAVEN, "quint", "simulate", spec, "safe", "2000", "12", str(SEED)])
     traces = witness_traces(spec, work / "traces")
@@ -218,10 +478,10 @@ def model(work):
         copy.write_text(text.replace(line, f"pure val {defect} = true"))
         with RECORD.job(defect, "edited"):
             code, out = run([RAVEN, "quint", "simulate", copy, "safe", "2000", "12", str(SEED)])
-        expect(code != 0 and "safe" in out, f"model defect {defect} did not break the invariant (exit {code})")
+        expect(violated(code, out), f"model defect {defect} did not break the invariant (exit {code}):\n{out[-2000:]}")
     binary = test_binary(ROOT, "publicturns", work / "replay", f"-define:GATE_TRACE_DIR={traces}")
-    code, out, ran = run_tests(binary, ["publicturns.gate_witnesses_replay_through_production"])
-    expect(code == 0 and ran == 1, f"witness replay failed (exit {code}, {ran} tests):\n{out[-2000:]}")
+    code, out = run_tests(binary, ["publicturns.gate_witnesses_replay_through_production"])
+    expect(tests_passed(code, out, 1), f"witness replay failed (exit {code}):\n{out[-2000:]}")
 
 
 # ---- mutation controls ----------------------------------------------------------
@@ -273,11 +533,11 @@ def baselines(work, tree, traces, pool, build=test_binary, execute=run_tests, la
     def one(package):
         with RECORD.job(package, label, wanted[package]):
             binary = build(tree, package, work / f"clean-{package}", *defines_of(package, traces))
-            code, out, ran = execute(binary, wanted[package])
-        if code == 0 and ran == len(wanted[package]):
+            code, out = execute(binary, wanted[package])
+        if tests_passed(code, out, len(wanted[package])):
             return package, None
         return package, (f"{package}: the unedited copy must pass {len(wanted[package])} tests "
-                         f"(exit {code}, {ran} ran)\n{out[-2000:]}")
+                         f"(exit {code})\n{out[-2000:]}")
 
     results = list(pool.map(one, wanted))
     return {p for p, wrong in results if wrong is None}, [wrong for _, wrong in results if wrong is not None]
@@ -294,9 +554,13 @@ def baselines_are_shared(work, traces, pool):
 
     selected = {}
 
+    def clean(count):
+        verdict = "The test was successful." if count == 1 else "All tests were successful."
+        return f"Finished {count} test{'' if count == 1 else 's'} in 1ms. {verdict}\n"
+
     def execute(binary, names):
         selected[binary] = list(names)
-        return 0, "", len(names)
+        return 0, clean(len(names))
 
     passed, wrong = baselines(work, None, traces, pool, build, execute, label="double")
     packages = sorted({row[0] for row in MUTANTS.values()})
@@ -307,7 +571,7 @@ def baselines_are_shared(work, traces, pool):
         expect(set(tests) <= set(selected.get(package, [])), f"baselines: {package} did not select {tests}")
     for code, short in ((0, 1), (1, 0)):
         passed, wrong = baselines(work, None, traces, pool, build,
-                                  lambda binary, names, c=code, s=short: (c, "", len(names) - s), label="double")
+                                  lambda binary, names, c=code, s=short: (c, clean(len(names) - s)), label="double")
         expect(not passed and len(wrong) == len(packages), f"baselines: exit {code}, {short} missing was accepted")
 
     def broken(tree, package, out, *defines):
@@ -336,9 +600,8 @@ def kill(work, name, package, file, old, new, tests, traces):
     # Each named test must fail by itself, so that one cannot stand in for another.
     # A timeout raises, and a test whose setup failed proves nothing.
     for test in tests:
-        code, out, ran = run_tests(edited, [test])
-        expect(code != 0 and ran == 1, f"{name}: survived {test} (exit {code}, {ran} tests)\n{out[-2000:]}")
-        expect("setup:" not in out, f"{name}: {test} failed in its setup\n{out[-2000:]}")
+        code, out = run_tests(edited, [test])
+        expect(test_failed(code, out, test), f"{name}: {test} did not fail by itself (exit {code})\n{out[-2000:]}")
 
 
 def no_enter(work):
@@ -364,6 +627,8 @@ def no_enter_case(work):
 def mutants(work):
     fresh(work)
     job_record.self_test(work)
+    verdict_controls()
+    trace_controls(work)
     traces = witness_traces(SUITE / "Gate.qnt", work / "traces")
     with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
         baselines_are_shared(work, traces, pool)
@@ -706,6 +971,24 @@ class KeyShown(Exception):
     pass
 
 
+class Signalled(Exception):
+    """noko ended by a signal or without a status, so it handled nothing."""
+
+
+def leftover_problem(code, table, binary):
+    """What a process listing says about helpers of binary: None only for a usable
+    listing without an orphan. It holds no argument of any process."""
+    if code != 0:
+        return f"the process listing failed: exit {code}"
+    rows = [line.split(None, 1) for line in table.splitlines() if line.strip()]
+    if not rows or not all(len(row) == 2 and row[0].isdigit() for row in rows):
+        return f"the process listing is not usable: {len(rows)} rows"
+    # Other cases run the same binary at once, so only orphans count: a child
+    # whose noko parent is gone has parent 1.
+    orphans = sum(1 for parent, command in rows if parent == "1" and str(binary) in command)
+    return f"{orphans} child processes were left behind" if orphans else None
+
+
 def settle(proc, trouble, report):
     """Kills a live child, waits for it within a bound and closes its streams.
     Returns the confirmed exit status, None and a report without one."""
@@ -764,9 +1047,31 @@ class DoubleChild:
         raise subprocess.TimeoutExpired("noko", timeout)
 
 
-def process_controls(env):
+# A usable listing without a helper of the doubles.
+SYNTHETIC_TABLE = "    1 /sbin/launchd\n"
+
+
+def doubled(env, listings, clock=time.monotonic, meanwhile=lambda: None):
+    """A copy of env for doubles only: its process listing is synthetic and
+    counted in listings."""
+    control = copy.copy(env)
+
+    def listing():
+        meanwhile()
+        listings.append(True)
+        return 0, SYNTHETIC_TABLE
+
+    control.listing, control.clock = listing, clock
+    return control
+
+
+def process_controls(real):
     """Env.process over doubles: what it owns is closed once on every path, its
-    waits are bounded and a key on a stream is refused without being shown."""
+    waits are bounded and a key on a stream is refused without being shown. No
+    real process is listed."""
+    listings = []
+    env = doubled(real, listings)
+
     def drive(child, key=KEY, write=os.write, spawn=None, failing_close=False):
         made, closed, reports = [], [], []
 
@@ -823,6 +1128,9 @@ def process_controls(env):
                                       key=supplied)
                     expect(isinstance(raised, KeyShown) and form.decode() not in str(raised),
                            f"process control: a key split at {cut} was not refused safely")
+    exit_controls(env, listings)
+    listing_controls()
+    no_head_controls(real)
     for code, left, passes in ((2, KEY.encode(), True), (0, KEY.encode(), False), (2, b"x" * len(KEY), False)):
         done = subprocess.CompletedProcess([], code, b"", b"")
         done.left, failures = left, []
@@ -832,11 +1140,111 @@ def process_controls(env):
                f"process control: the unread key report, exit {code}")
 
 
+def listing_controls():
+    """A failed, empty or unreadable listing and a matching orphan are refused;
+    unrelated and still parented children are not."""
+    binary = "/b/noko-loopback"
+    fine = f"    1 /sbin/launchd\n  400 {binary} --noko-trust-helper-v1\n    1 /usr/bin/other\n"
+    expect(leftover_problem(0, fine, binary) is None, "listing control: a clean table was refused")
+    for code, table in ((1, fine), (-9, fine), (1, ""), (0, ""), (0, "\n \n"), (0, "noise\n"), (0, "1\n"),
+                        (0, fine + f"    1 {binary} --noko-trust-helper-v1\n")):
+        problem = leftover_problem(code, table, binary)
+        expect(problem is not None and binary not in problem, f"listing control: {code} {table!r}: {problem}")
+
+
+def no_head_controls(real):
+    """A fake clock and server observations through Env.ai_run: just inside the
+    limit passes, the limit itself, a slower run, another or a second request
+    and another exit do not. The listing that follows is not timed."""
+    now, listings = [0.0], []
+
+    def later():
+        now[0] += 100.0
+
+    env = doubled(real, listings, clock=lambda: now[0], meanwhile=later)
+    target = PROVIDERS["openai"][2]
+    post = {"method": "POST", "target": target}
+
+    class Timed(DoubleChild):
+        def communicate(self, stdin=None, timeout=None):
+            now[0] += self.lasts
+            return super().communicate(stdin, timeout)
+
+    def judged(lasts=4.999, requests=(post,), withheld=(1,), code=124):
+        now[0] = 0.0
+        child = Timed(code=code)
+        child.lasts = lasts
+        server = types.SimpleNamespace(port=1, requests=list(requests))
+        done = env.ai_run("/nonexistent/noko", "openai", server, ["--deadline-ms", "1500"],
+                          spawn=lambda argv, **_: child)
+        expect(now[0] == lasts + 100.0 and done.took == lasts, f"no head control: {done.took} s of {lasts}")
+        failures = []
+        no_head_verdict(done, server.requests, list(withheld), lambda ok, message: ok or failures.append(message))
+        return failures
+
+    expect(judged() == [], "no head control: a reply inside the limit was refused")
+    wrong = {
+        "limit": {"lasts": 5.0}, "slow": {"lasts": 6.0}, "none": {"requests": ()},
+        "two": {"requests": (post, post), "withheld": (1, 2)}, "answered": {"withheld": ()}, "exit": {"code": 1},
+        "get": {"requests": ({"method": "GET", "target": target},)},
+        "no-method": {"requests": ({"target": target},)}, "no-target": {"requests": ({"method": "POST"},)},
+        "other-target": {"requests": ({"method": "POST", "target": "/v1/other"},)},
+    }
+    for label, case in wrong.items():
+        expect(judged(**case) != [], f"no head control: {label} was accepted")
+    expect(len(listings) == 1 + len(wrong), f"no head control: {len(listings)} listings")
+
+
+class Fake:
+    """An Env whose server has already seen `requests` and `connections`, and
+    whose noko is a double that ends with `code`."""
+
+    def __init__(self, env, code, connections, requests, out=b""):
+        self.env, self.code, self.out = env, code, out
+        self.observed = types.SimpleNamespace(port=1, connections=connections, requests=[None] * requests)
+
+    @contextmanager
+    def server(self, *_, **__):
+        yield self.observed
+
+    def child(self, argv, **_):
+        return DoubleChild(code=self.code, out=self.out)
+
+    def ai_run(self, binary, provider, server, extra=(), **kw):
+        return self.env.ai_run(binary, provider, server, extra, spawn=self.child, **kw)
+
+    def workflow(self, binary, server, plan, extra=(), **kw):
+        return self.env.workflow(binary, server, plan, extra, spawn=self.child, **kw)
+
+
+def exit_controls(env, listings):
+    """Otherwise correct outputs with a signalled noko after a 429, after the 64th
+    request and after a revocation are refused; a handled exit is not."""
+    binary = "/nonexistent/noko"
+    rows = (("429", lambda fake: check_status(binary, fake, 429), 1, 1, 1),
+            ("limit", lambda fake: check_attempt_limit(binary, fake), 1, 64, 1),
+            ("revoke", lambda fake: check_workflow_revoke(binary, fake), 1, 1, 1),
+            ("sigint exit", lambda fake: check_status(binary, fake, 429), 1, 1, 130))
+    for name, drive, connections, requests, handled in rows:
+        before, listed = len(FAILURES), len(listings)
+        drive(Fake(env, handled, connections, requests))
+        expect(len(FAILURES) == before, f"exit control {name}: a handled exit was refused")
+        try:
+            drive(Fake(env, -9, connections, requests))
+        except Signalled:
+            pass
+        else:
+            fail(f"exit control {name}: a signalled noko was judged")
+        expect(len(listings) == listed + 2, f"exit control {name}: {len(listings) - listed} synthetic listings")
+
+
 class Env:
     """One private directory: HOME, TMPDIR, the case certificates and the anchor."""
 
     _pkis: dict = {}
     _pki_lock = threading.Lock()
+
+    clock = staticmethod(time.monotonic)
 
     def __init__(self, root):
         self.root = fresh(Path(root).resolve())
@@ -895,6 +1303,7 @@ class Env:
                 keep.append(revoke_fds[0])
             argv = [str(binary)] + [a.replace("{fd}", str(rd)).replace("{revoke}", str(revoke_fds[0]) if revoke_fds else "") for a in args]
             with RECORD.command(argv) as entry:
+                began = self.clock()
                 try:
                     proc = spawn(argv, cwd=self.root, env=self.environment(port), stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=keep)
@@ -903,6 +1312,7 @@ class Env:
                     if on_held:
                         on_held(proc, rd)
                     out, err = proc.communicate(stdin, timeout=CASE_TIMEOUT)
+                    took = self.clock() - began  # launch to exit, before any scan
                 finally:
                     if proc is not None:
                         entry["exit"] = settle(proc, trouble, report)
@@ -917,22 +1327,28 @@ class Env:
         if trouble:  # only reached when nothing else failed
             raise trouble[0]
         done = subprocess.CompletedProcess(argv, proc.returncode, out, err)
-        done.left = left
+        done.left, done.took = left, took
         self.no_key(args, done, key)  # before anything may show a stream
         self.no_leftovers(binary)
+        # A refusal is an exit status. A negative one is no handled refusal, so no
+        # case may judge it.
+        if type(done.returncode) is not int or done.returncode < 0:
+            raise Signalled(f"noko did not exit by itself: {done.returncode}")
         return done
 
     @staticmethod
-    def no_leftovers(binary):
-        # Other cases run the same binary at once, so only orphans count: a child
-        # whose noko parent is gone has parent 1.
+    def listing():
+        """(exit, table) of the processes of this machine. A control replaces it
+        on its own Env, so that a double starts no ps."""
         argv = ["/bin/ps", "-axo", "ppid=,command="]
         with RECORD.command(argv) as entry:
             done = subprocess.run(argv, stdout=subprocess.PIPE, timeout=60)
             entry["exit"] = done.returncode
-        table = done.stdout.decode("utf-8", "replace")
-        orphans = [line for line in table.splitlines() if str(binary) in line and line.split(None, 1)[0] == "1"]
-        expect(not orphans, f"a child process was left behind: {orphans}")
+        return done.returncode, done.stdout.decode("utf-8", "replace")
+
+    def no_leftovers(self, binary):
+        problem = leftover_problem(*self.listing(), binary)
+        expect(problem is None, f"after noko: {problem}")
 
     @staticmethod
     def no_key(args, done, supplied=""):
@@ -1047,16 +1463,25 @@ def check_cut(binary, env):
 
 
 def check_no_head(binary, env):
+    withheld = []
+
     def script(server, conn, request, index):
-        wait_for_close(conn)
+        wait_for_close(conn)  # no response head, until the client gives up
+        withheld.append(index)
 
     with env.server("openai", script) as server:
-        began = time.monotonic()
         done = env.ai_run(binary, "openai", server, ["--deadline-ms", "1500"])
-        took = time.monotonic() - began
-    expect(done.returncode == 124, f"no head: exit {done.returncode} {done.stderr[-600:]!r}")
-    # The bound of the design is 5 s. The machine is loaded, so allow process start.
-    expect(took < 30, f"no head: {took:.1f} s")
+    no_head_verdict(done, server.requests, withheld)
+
+
+def no_head_verdict(done, requests, withheld, report=expect):
+    """One POST whose head never came, and the deadline's own exit in under the
+    5 s of the design, measured from launch to exit."""
+    report(done.returncode == 124, f"no head: exit {done.returncode} {done.stderr[-600:]!r}")
+    sent = [(request.get("method"), request.get("target")) for request in requests]
+    report(sent == [("POST", PROVIDERS["openai"][2])], f"no head: requests {sent}")
+    report(withheld == [1], f"no head: the head was not withheld once: {withheld}")
+    report(done.took < 5.0, f"no head: {done.took:.1f} s")
 
 
 def check_revoke(binary, env):

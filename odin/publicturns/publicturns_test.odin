@@ -666,6 +666,129 @@ Stop_Source :: enum u8 {Cancel, Revoke, Deadline}
 STOPPED_AS := [Stop_Source]Wait{.Cancel = .Cancelled, .Revoke = .Revoked, .Deadline = .Expired}
 
 @(private = "file")
+Gate_Kind :: enum u8 {None, Stopped, Try, Release}
+
+// One state of a witness. holder is the model's gate holder. The holder that a
+// decision saw is the same one, except for no decision, which always says 0.
+@(private = "file")
+Gate_Step :: struct {
+	kind:   Gate_Kind,
+	id:     u64, // 0 for no decision
+	won:    bool,
+	holder: u64,
+}
+
+// An ITF integer 0..2: {"#bigint": "n"}.
+@(private = "file")
+gate_int :: proc(value: json.Value) -> (n: u64, ok: bool) {
+	wrapped := value.(json.Object) or_return
+	if len(wrapped) != 1 {
+		return 0, false
+	}
+	digits := wrapped["#bigint"].(json.String) or_return
+	return gate_digit(string(digits))
+}
+
+@(private = "file")
+gate_digit :: proc(text: string) -> (u64, bool) {
+	switch text {
+	case "0": return 0, true
+	case "1": return 1, true
+	case "2": return 2, true
+	}
+	return 0, false
+}
+
+// Every type and value of a state is checked before anything is replayed from
+// it: nothing is read as turn 2 or as false because it is not turn 1 or true.
+@(private = "file")
+gate_step_decode :: proc(state: json.Value) -> (step: Gate_Step, ok: bool) {
+	fields := state.(json.Object) or_return
+	obs := fields["obs"].(json.Object) or_return
+	if len(obs) != 4 {
+		return {}, false
+	}
+	kind := obs["kind"].(json.String) or_return
+	id := obs["id"].(json.String) or_return
+	out := obs["out"].(json.String) or_return
+	seen := obs["holder"].(json.String) or_return
+	s: Gate_Step
+	switch string(kind) {
+	case "none":    s.kind = .None
+	case "stopped": s.kind = .Stopped
+	case "try":     s.kind = .Try
+	case "release": s.kind = .Release
+	case:           return {}, false
+	}
+	switch string(out) {
+	case "true":  s.won = true
+	case "false": s.won = false
+	case:         return {}, false
+	}
+	s.id = gate_digit(string(id)) or_return
+	said := gate_digit(string(seen)) or_return
+	s.holder = gate_int(fields["holder"]) or_return
+	if s.kind == .None {
+		if s.id != 0 || s.won || said != 0 {
+			return {}, false
+		}
+	} else if s.id == 0 || said != s.holder || (s.kind == .Stopped && s.won) {
+		return {}, false
+	}
+	return s, true
+}
+
+// The production gate holds exactly whom the model says, also with no decision.
+@(private = "file")
+gate_agrees :: proc(g: ^Gate, step: Gate_Step) -> bool {
+	return sync.atomic_load(&g.holder) == step.holder
+}
+
+@(test)
+the_witness_decoder_refuses_what_it_does_not_know :: proc(t: ^testing.T) {
+	Row :: struct {
+		name, text: string,
+		ok:         bool,
+	}
+	rows := []Row {
+		{"a try", `{"holder":{"#bigint":"1"},"obs":{"kind":"try","id":"1","out":"true","holder":"1"}}`, true},
+		{"a none behind a held gate", `{"holder":{"#bigint":"2"},"obs":{"kind":"none","id":"0","out":"false","holder":"0"}}`, true},
+		{"a stop", `{"holder":{"#bigint":"0"},"obs":{"kind":"stopped","id":"2","out":"false","holder":"0"}}`, true},
+		{"id 9", `{"holder":{"#bigint":"1"},"obs":{"kind":"try","id":"9","out":"true","holder":"1"}}`, false},
+		{"invalid Boolean text", `{"holder":{"#bigint":"1"},"obs":{"kind":"try","id":"1","out":"yes","holder":"1"}}`, false},
+		{"a Boolean, not its text", `{"holder":{"#bigint":"1"},"obs":{"kind":"try","id":"1","out":true,"holder":"1"}}`, false},
+		{"no id", `{"holder":{"#bigint":"1"},"obs":{"kind":"try","out":"true","holder":"1"}}`, false},
+		{"no holder of the model", `{"obs":{"kind":"try","id":"1","out":"true","holder":"1"}}`, false},
+		{"no obs", `{"holder":{"#bigint":"1"}}`, false},
+		{"an unknown kind", `{"holder":{"#bigint":"1"},"obs":{"kind":"take","id":"1","out":"true","holder":"1"}}`, false},
+		{"a none with an id", `{"holder":{"#bigint":"1"},"obs":{"kind":"none","id":"1","out":"false","holder":"0"}}`, false},
+		{"a none that says who holds", `{"holder":{"#bigint":"1"},"obs":{"kind":"none","id":"0","out":"false","holder":"1"}}`, false},
+		{"a none that won", `{"holder":{"#bigint":"0"},"obs":{"kind":"none","id":"0","out":"true","holder":"0"}}`, false},
+		{"a decision without a turn", `{"holder":{"#bigint":"0"},"obs":{"kind":"try","id":"0","out":"false","holder":"0"}}`, false},
+		{"a stop that won", `{"holder":{"#bigint":"0"},"obs":{"kind":"stopped","id":"1","out":"true","holder":"0"}}`, false},
+		{"a holder mismatch", `{"holder":{"#bigint":"2"},"obs":{"kind":"try","id":"1","out":"false","holder":"1"}}`, false},
+		{"a model holder of 9", `{"holder":{"#bigint":"9"},"obs":{"kind":"none","id":"0","out":"false","holder":"0"}}`, false},
+		{"a plain model holder", `{"holder":1,"obs":{"kind":"none","id":"0","out":"false","holder":"0"}}`, false},
+	}
+	for row in rows {
+		value, err := json.parse_string(row.text)
+		defer json.destroy_value(value)
+		if !testing.expect(t, err == .None, row.name) {continue}
+		step, ok := gate_step_decode(value)
+		testing.expectf(t, ok == row.ok, "%s: accepted %v", row.name, ok)
+		if !row.ok {
+			testing.expectf(t, step == {}, "%s: a refused state left %v", row.name, step)
+		}
+	}
+	g: Gate
+	testing.expect(t, gate_agrees(&g, {holder = 0}))
+	testing.expect(t, !gate_agrees(&g, {holder = 1}))
+	testing.expect(t, gate_try(&g, 2))
+	testing.expect(t, gate_agrees(&g, {kind = .None, holder = 2}))
+	testing.expect(t, !gate_agrees(&g, {holder = 0}))
+}
+
+@(private = "file")
 replay_witnesses :: proc(t: ^testing.T) {
 	tries, refused, foreign_release, released, stopped_free, stopped_held: int
 	for name in ([?]string{"both_run", "stop_wait_run", "stop_free_run", "dial_fail_run", "retained_run", "late_release_run", "unreserve_miss_run"}) {
@@ -680,22 +803,19 @@ replay_witnesses :: proc(t: ^testing.T) {
 		testing.expect(t, len(states) > 1, path)
 		g: Gate
 		for state, i in states {
-			obs := state.(json.Object)["obs"].(json.Object)
-			kind := string(obs["kind"].(json.String))
-			if kind == "none" {
-				continue
-			}
-			id := u64(1) if string(obs["id"].(json.String)) == "1" else u64(2)
-			want := string(obs["out"].(json.String)) == "true"
+			step, known := gate_step_decode(state)
+			if !testing.expectf(t, known, "%s step %d: an unknown state", name, i) {break}
 			got: bool
-			switch kind {
-			case "stopped":
+			switch step.kind {
+			case .None:
+				got = step.won
+			case .Stopped:
 				// The real wait and the real turn, once per stop source.
 				before := sync.atomic_load(&g.holder)
 				stopped_free += int(before == 0)
 				stopped_held += int(before != 0)
 				for source in Stop_Source {
-					s := side_new(u32(id))
+					s := side_new(u32(step.id))
 					switch source {
 					case .Cancel:   s.cancel = 1
 					case .Revoke:   s.revoke = 1
@@ -708,21 +828,18 @@ replay_witnesses :: proc(t: ^testing.T) {
 					testing.expectf(t, s.opens == 0, "%s step %d %v: a stopped turn opened", name, i, source)
 				}
 				got = false
-			case "try":
-				got = gate_try(&g, id)
+			case .Try:
+				got = gate_try(&g, step.id)
 				tries += 1
-				refused += int(!want)
-			case "release":
-				got = gate_release(&g, id)
-				released += int(want)
-				foreign_release += int(!want)
-			case:
-				testing.expect(t, false, kind)
+				refused += int(!step.won)
+			case .Release:
+				got = gate_release(&g, step.id)
+				released += int(step.won)
+				foreign_release += int(!step.won)
 			}
 			where_ := fmt.tprintf("%s step %d", name, i)
-			testing.expectf(t, got == want, "%s: %s %d gave %v", where_, kind, id, got)
-			holder := string(obs["holder"].(json.String))
-			testing.expectf(t, fmt.tprint(sync.atomic_load(&g.holder)) == holder, "%s: holder %d want %s", where_, g.holder, holder)
+			testing.expectf(t, got == step.won, "%s: %v %d gave %v", where_, step.kind, step.id, got)
+			testing.expectf(t, gate_agrees(&g, step), "%s: holder %d want %d", where_, sync.atomic_load(&g.holder), step.holder)
 		}
 	}
 	// The witnesses must have exercised every outcome.

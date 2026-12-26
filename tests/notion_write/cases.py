@@ -17,6 +17,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 from urllib.parse import parse_qs, urlsplit
 
@@ -26,8 +27,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.append(str(ROOT / "tests"))
 import case_selection  # noqa: E402
 import check as base  # noqa: E402
+import mutation_reasons  # noqa: E402
+from mutation_reasons import intended, refuse  # noqa: E402
 from check import API, ID, NOTICE, OTHER_ID, TOKEN, NEWER, PNG, PROCESS_LIMIT, REAP_LIMIT, VERSION  # noqa: E402
 from check import answer, arguments, equal, feed, owned, require  # noqa: E402
+from check import answered, causes_of, in_order, rejected, request_lines  # noqa: E402
 from fake_notion import Fake  # noqa: E402
 from server import reply  # noqa: E402
 
@@ -55,10 +59,47 @@ def envelope(name, value):
     return {"data": {name: value}, "errors": [], "notice": NOTICE, "ok": True, "untrusted": True}
 
 
-def failed(r, code, exit_code, outcome, retryable):
+def failed(r, code, exit_code, outcome, retryable, hidden=None):
+    """hidden labels a change that the answer does not admit: the case changed
+    something and the answer names another outcome and nothing left incomplete."""
     found = r.error(code, exit_code)
+    refuse(hidden, outcome == "partial" and found.get("outcome") in ("not_sent", "refused", "unknown")
+           and "incomplete" not in found, f"{code}: a change is hidden")
     equal((found.get("outcome"), found.get("retryable")), (outcome, retryable), f"{code}: outcome and retryable")
     return found
+
+
+def repeated(sent, expected):
+    """True when sent is expected followed only by further copies of its last
+    request, a write. A missing or another request is no such observation."""
+    return (len(sent) > len(expected) and sent[:len(expected)] == expected and expected[-1][0] != "GET"
+            and set(sent[len(expected):]) == {expected[-1]})
+
+
+def pruned(got, want):
+    """True when the tree got is want with only blocks left out."""
+    rest = iter(want)
+    return all(any((node["type"], node["body"]) == (other["type"], other["body"])
+                   and pruned(node["children"], other["children"]) for other in rest) for node in got)
+
+
+def lost(got, want):
+    return got != want and pruned(got, want)
+
+
+def sent_to_notion(server, fake, filename, data):
+    """True when a whole upload of the file reached the fake: created, sent with
+    exactly its bytes and marked uploaded."""
+    for identifier, made in fake.uploads.items():
+        if made["filename"] == filename and made["status"] == "uploaded":
+            return any(q["method"] == "POST" and q["path"] == f"/v1/file_uploads/{identifier}/send"
+                       and b"\r\n\r\n" + data + b"\r\n--" in q["body"] for q in server.requests)
+    return False
+
+
+def no_long_list(fake):
+    with intended("list_above_limit"):
+        require(not any("a list above 100" in problem for problem in fake.problems), f"a long list {fake.problems}")
 
 
 def split_text(text):
@@ -159,6 +200,9 @@ def permission(c):
     for name, values in (("createPage", {}), ("publishPage", {"pageId": ID, "children": [paragraph()]}),
                          ("uploadLocalFile", {"path": "a.txt"})):
         r, server = c.serve([answer({})], name, arguments(**values))
+        wrote = (name == "createPage" and request_lines(server) == [("POST", "/v1/pages")] and r.code == 0
+                 and r.json == envelope(name, {}))
+        refuse("write_without_grant", wrote, "an account without the grant wrote")
         e = failed(r, "WRITE_NOT_ALLOWED", 4, "not_sent", False)
         require("noko notion auth login --account default --allow-write" in e["message"], e["message"])
         equal(server.requests, [], f"{name}: no request")
@@ -237,8 +281,9 @@ def outcomes(c):
     ]
     for label, action, code, exit_code, outcome, retryable in rows:
         r, server = c.serve([action], "createPage", arguments(properties={}))
-        e = failed(r, code, exit_code, outcome, retryable)
+        refuse("write_sent_again", repeated(request_lines(server), [("POST", "/v1/pages")]), f"{label}: sent again")
         equal(len(server.requests), 1, f"{label}: sent once")
+        e = failed(r, code, exit_code, outcome, retryable)
         require("retryAfterSeconds" not in e, label)
         equal(e["message"].endswith(UNKNOWN_HINT), outcome == "unknown", f"{label}: {e['message']}")
     server = c.server()
@@ -261,9 +306,10 @@ def limited(c):
     e = failed(r, "RATE_LIMITED", 5, "refused", True)
     equal((e["retryAfterSeconds"], len(server.requests), r.waits), (3600, 1, []), "a long wait")
     r, server = c.serve([slow(1), reply(close=True)], "createPage")
+    refuse("write_sent_again", repeated(request_lines(server), [("POST", "/v1/pages")] * 2), "sent after a closed line")
+    equal((len(server.requests), r.waits), (2, [1000]), "two requests")
     e = failed(r, "NETWORK", 5, "unknown", False)
     require("httpStatus" not in e, "the earlier 429 does not speak for the second attempt")
-    equal((len(server.requests), r.waits), (2, [1000]), "two requests")
 
 
 def paths(c):
@@ -299,7 +345,7 @@ def paths(c):
         return fake(request)
 
     r, sent = ensure(["p", "q"], no_id)
-    e = failed(r, "BAD_RESPONSE", 6, "partial", False)
+    e = failed(r, "BAD_RESPONSE", 6, "partial", False, "partial_hidden")
     equal(e["incomplete"], {"createdPages": [{"id": fake.child_page(root, "p"), "title": "p"}]}, "what is there")
     equal(fake.problems, [], "no limit broken")
 
@@ -387,6 +433,7 @@ def large(c):
 
     def run(name, blocks, count, requests):
         r, _ = c.publish(fake, {"parentId": root, "title": name, "children": blocks})
+        no_long_list(fake)
         page = fake.child_page(root, name)
         equal(r.data, {"publishPage": value(count, page, root, [(page, name)], fake.url(page), requests)}, name)
         equal(fake.tree(page), normalize(blocks), name + " tree")
@@ -418,8 +465,10 @@ def nesting(c):
     blocks = [deep, wide, table, inside, columns]
 
     r, server = c.publish(fake, {"parentId": root, "title": "T", "children": blocks})
+    no_long_list(fake)
     equal(r.code, 0, f"publish: {r.out[:600]!r} {fake.problems}")
     page = fake.child_page(root, "T")
+    refuse("deferred_children_lost", lost(fake.tree(page), normalize(blocks)), "deferred blocks are missing")
     equal(fake.tree(page), normalize(blocks), "tree")
     data = r.data["publishPage"]
     equal((data["blocks"], data["appendRequests"]), (sum(fake.appends), len(fake.appends)), "counts")
@@ -501,7 +550,12 @@ def changed_siblings(c):
     for change, page_size in ((prepend, 100), (untyped, 100), (mistyped, 100), (other_kind, 100), (twice, 100),
                               (short, 100), (further_page, 1), (long_cursor, 1)):
         r, server = listing_of(change, page_size)
-        failed(r, "BAD_RESPONSE", 6, "partial", False)
+        # Without the deferred blocks the first publish simply succeeds.
+        # A publish that dropped the deferred blocks never lists and succeeds.
+        unlisted = change is prepend and r.code == 0 and all(q["method"] != "GET" for q in server.requests)
+        refuse("deferred_children_lost", unlisted, "the changed list was never read")
+        r.error("BAD_RESPONSE", 6)
+        failed(r, "BAD_RESPONSE", 6, "partial", False, "partial_hidden")
         patches = [q["path"] for q in server.requests if q["method"] == "PATCH"]
         equal(len(patches), 1, f"{change.__name__}: only the first append")
         if change is long_cursor:
@@ -571,8 +625,10 @@ def stops(c):
     c.put()
     fake, values = stops_setup()
     r, server = c.publish(fake, values)
+    no_long_list(fake)
     equal(r.code, 0, f"clean run: {r.out[:600]!r} {fake.problems}")
     page = next(i for i, t in fake.created if t == "T")
+    refuse("deferred_children_lost", lost(fake.tree(page), normalize(STOPPED)), "deferred blocks are missing")
     equal(fake.tree(page), normalize(STOPPED), "clean tree")
     clean = [(q["method"], q["path"]) for q in server.requests]
 
@@ -613,7 +669,9 @@ def stops(c):
             sent = [(q["method"], q["path"]) for q in server.requests]
             method = clean[number - 1][0]
             tries = 3 if method == "GET" and mode in ("503", "closed") else 1
-            equal(sent, clean[:number - 1] + [clean[number - 1]] * tries, label + ": nothing after the failure")
+            expected = clean[:number - 1] + [clean[number - 1]] * tries
+            refuse("write_sent_again", repeated(sent, expected), label + ": sent again")
+            equal(sent, expected, label + ": nothing after the failure")
             changed = any(m != "GET" for m, _ in clean[:number - 1])
             read = method == "GET"
             if changed:
@@ -622,7 +680,7 @@ def stops(c):
                 outcome, retryable = "not_sent", mode in ("503", "closed")
             else:
                 outcome, retryable = ("refused" if mode == "400" else "unknown"), False
-            e = failed(r, code, exit_code, outcome, retryable)
+            e = failed(r, code, exit_code, outcome, retryable, "partial_hidden" if outcome == "partial" else None)
             if outcome == "partial":
                 equal(e["incomplete"], expected_incomplete(fake, values["parentId"]), label + ": incomplete")
                 require("retryAfterSeconds" not in e, label)
@@ -678,6 +736,8 @@ def attachments(c):
         r, server, fake, root = run(name, children, script, options)
         equal(r.code, 0, f"{name}: {r.out[:600]!r} {fake.problems}")
         data = r.data["publishPage"]
+        refuse("outside_file_read", name == "outside" and sent_to_notion(server, fake, "outside.bin", b"outside"),
+               "the file outside the folder was uploaded")
         equal(data["failedUploads"], [{"code": k, "error": e, "path": p} for p, k, e in failures], name)
         files = {u["path"]: u["id"] for u in data["uploadedFiles"]}
         files.update({p: e for p, _, e in failures})
@@ -742,8 +802,10 @@ def upload(c):
             ("sent pending", [created("pending"), created("pending")], "BAD_RESPONSE", 6, 2),
             ("send 503", [created("pending"), reply(503, b"busy")], "UNAVAILABLE", 5, 2)):
         r, server = c.serve(actions, "uploadLocalFile", arguments(path="all.bin"))
-        failed(r, code, exit_code, "unknown", False)
+        steps = [("POST", "/v1/file_uploads"), ("POST", f"/v1/file_uploads/{ID}/send")][:count]
+        refuse("write_sent_again", repeated(request_lines(server), steps), f"{label}: sent again")
         equal(len(server.requests), count, label)
+        failed(r, code, exit_code, "unknown", False)
 
 
 def files(c):
@@ -760,7 +822,6 @@ def files(c):
     os.mkfifo(c.dir / "fifo")
     (c.dir / "empty").write_bytes(b"")
     (c.dir / "locked").write_bytes(b"l")
-    (c.dir / "locked").chmod(0)
     (c.dir / "big").write_bytes(bytes(20 * MIB + 1))
     (c.dir / "full").write_bytes(bytes(20 * MIB))
 
@@ -771,13 +832,21 @@ def files(c):
         equal(r.code, 0, f"{path}: {r.out[:400]!r}")
         equal(r.data["uploadLocalFile"]["sizeBytes"], size, path)
 
-    for path in (f"../outside-{c.name}/x", str(outside / "x"), "out-link", "out-dir/x", "sub", "fifo", "empty",
-                 "locked", "big", "absent"):
-        r, server, _ = upload_once(c, {"path": path})
+    for number, path in enumerate((f"../outside-{c.name}/x", str(outside / "x"), "out-link", "out-dir/x", "sub",
+                                   "fifo", "empty", "locked", "big", "absent")):
+        # Unreadable for its own probe only: files_are_clean reads every file
+        # of the case, whichever way the case ends.
+        if path == "locked":
+            (c.dir / path).chmod(0)
+        try:
+            r, server, fake = upload_once(c, {"path": path})
+        finally:
+            if path == "locked":
+                (c.dir / path).chmod(0o600)
+        refuse("outside_file_read", number == 0 and sent_to_notion(server, fake, "x", b"outside"),
+               "the file outside the folder was uploaded")
         failed(r, "FILE_REFUSED", 2, "not_sent", False)
         equal(server.requests, [], path)
-    # files_are_clean reads every file of the case.
-    (c.dir / "locked").chmod(0o600)
     r, server, _ = upload_once(c, {"path": "a.txt"}, options=("--allow-files", "nowhere"))
     failed(r, "INVALID_ARGUMENT", 2, "not_sent", False)
     equal(server.requests, [], "a folder that cannot be opened")
@@ -798,7 +867,7 @@ def echo(c):
     with c.server(script=script) as server:
         r = c.notion("publishPage", arguments(parentId=ID, title="T", children=[paragraph("a")]),
                      servers={API: server})
-    e = failed(r, "REFUSED", 6, "partial", False)
+    e = failed(r, "REFUSED", 6, "partial", False, "partial_hidden")
     equal(e["incomplete"]["url"], "https://www.notion.so/[redacted]", "address")
     require(TOKEN.encode() not in r.out + r.err, "not printed")
 
@@ -827,7 +896,7 @@ def two_tokens(c):
             require(secret.encode() not in r.out and secret.encode() not in r.err, "a token was printed")
         require(sent == [[f"Bearer {TOKEN}"], [f"Bearer {NEWER}"]], "not one request with each token")
         if refused:
-            e = failed(r, "REFUSED", 6, "partial", False)
+            e = failed(r, "REFUSED", 6, "partial", False, "partial_hidden")
             url = e["incomplete"]["url"]
             require(e["providerMessage"] == "[redacted] and [redacted]", "the message is not clean")
         else:
@@ -859,6 +928,106 @@ CASES = [direct, permission, outcomes, limited, paths, unreadable_children, publ
          stops, attachments, upload, files, echo, two_tokens, shipped]
 
 
+THEOREMS = ("chunks_keep_everything", "chunks_within_limits", "cut_keeps_order", "guard_agrees")
+STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+# Each theorem applied to everything it is about, against the statement that is
+# relied on. A missing or weakened one does not type check.
+APPLICATIONS = """
+open NotionPublish in
+example (input : List B) (out : List (List B)) (h : chunks input = some out) : out.flatten = input :=
+  chunks_keep_everything input out h
+
+open NotionPublish in
+example (input : List B) (out : List (List B)) (h : chunks input = some out) :
+    ∀ c ∈ out, c ≠ [] ∧ c.length ≤ 100 ∧ sumNested c ≤ 900 ∧ 2 + sumBytes c + (c.length - 1) ≤ 399488 :=
+  chunks_within_limits input out h
+
+open NotionPublish in
+example {α : Type} (k : Nat) (l : List α) : l.take k ++ l.drop k = l := cut_keeps_order k l
+
+open NotionPublish in
+example (room fixed p : Nat) (rest : List Nat) :
+    guardGo room fixed 0 (p :: rest) =
+      if fixed + joinedLen (p :: rest) ≤ room then some (fixed + joinedLen (p :: rest)) else none :=
+  guard_agrees room fixed p rest
+
+"""
+
+
+def proof_refusal(source, directory, label):
+    """None when the four theorems say what is relied on and rest on Lean's
+    standard axioms only, else "missing", "weakened", "dependency" or "other"."""
+    probe = directory / f"probe-{label}.lean"
+    probe.write_text(source + APPLICATIONS + "".join(f"#print axioms NotionPublish.{name}\n" for name in THEOREMS))
+    done = subprocess.run(["lean", str(probe)], capture_output=True, timeout=PROCESS_LIMIT)
+    out = (done.stdout + done.stderr).decode("utf-8", "replace")
+    if done.returncode != 0:
+        if done.returncode == 1 and re.search(r"(?i)unknown (identifier|constant)", out):
+            return "missing"
+        return "weakened" if done.returncode == 1 and re.search(r"(?i)type mismatch", out) else "other"
+    reports = re.findall(r"'([^'\n]+)' (?:does not depend on any axioms|depends on axioms: \[([^\]]*)\])", out)
+    if [name for name, _ in reports] != [f"NotionPublish.{name}" for name in THEOREMS]:
+        return "other"
+    used = {axiom for _, names in reports for axiom in re.split(r",\s*", names.strip()) if axiom}
+    return None if used <= STANDARD_AXIOMS else "dependency"
+
+
+def proof_controls(source, directory):
+    """Private copies with a declaration left as a comment, weakened to True and
+    resting on one more axiom are each refused for that reason."""
+    comment = "/-- A list sent in two pieces, the first with its parent, keeps its order. -/\n"
+    statement = "theorem cut_keeps_order {α : Type} (k : Nat) (l : List α) : l.take k ++ l.drop k = l :="
+    declaration = comment + statement + "\n  List.take_append_drop k l"
+    equal(source.count(declaration), 1, "the declaration the controls edit")
+    # A dangling doc comment would be a syntax error, so it goes with its theorem.
+    edits = (("missing", "-- " + statement),
+             ("weakened", "theorem cut_keeps_order {α : Type} (k : Nat) (l : List α) : True := trivial"),
+             ("dependency", "axiom planted_dependency {p : Prop} : p → p\n\n" + statement
+              + "\n  planted_dependency (List.take_append_drop k l)"))
+    equal(proof_refusal(source, directory, "original"), None, "the proofs")
+    for want, edited in edits:
+        equal(proof_refusal(source.replace(declaration, edited), directory, want), want, f"control {want}")
+
+
+def expected_table():
+    """The 4 x 3 x 4 x 2 x 2 decisions in order, worked out here: a further block
+    fits when the list has room for it, and one byte of comma after the first."""
+    rows = []
+    for count in (0, 1, 99, 100):
+        for nested in (0, 899, 900):
+            for size in (2, 399486, 399487, 399488):
+                for n in (0, 1):
+                    for b in (0, 1):
+                        fits = count < 100 and nested + n <= 900 and size + (1 if count > 0 else 0) + b <= 399488
+                        rows.append(f"fits {count} {nested} {size} {n} {b} {int(fits)}\n".encode())
+    return rows
+
+
+def table_problems(model, real):
+    expected = b"".join(expected_table())
+    return [name for name, table in (("Lean", model), ("Odin", real)) if table != expected]
+
+
+def table_controls():
+    """Two tables that agree and are both wrong are refused."""
+    rows = expected_table()
+    equal(len(rows), 192, "rows")
+    good = b"".join(rows)
+    equal(table_problems(good, good), [], "the expected table")
+    comma = rows.index(b"fits 1 0 399487 0 0 1\n")
+    wrong = {
+        "duplicate": rows[:1] + rows[:1] + rows[2:],
+        "axis": [row.replace(b" 899 ", b" 898 ") for row in rows],
+        "comma bit": rows[:comma] + [rows[comma][:-2] + b"0\n"] + rows[comma + 1:],
+        "extra": rows + [b"\n"],
+        "truncated": rows[:-1],
+    }
+    for label, table in wrong.items():
+        both = b"".join(table)
+        require(both != good, f"control {label} changed nothing")
+        equal(table_problems(both, both), ["Lean", "Odin"], f"control {label}")
+
+
 def proofs(vectors):
     lean = ROOT / "odin/connectors/notion/proofs/Publish.lean"
     source = lean.read_text()
@@ -866,13 +1035,179 @@ def proofs(vectors):
     code = re.sub(r"/-.*?-/", "", code, flags=re.S)
     for banned in ("sorry", "admit", "axiom", "native_decide", "unsafe", "partial"):
         require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
-    for theorem in ("chunks_keep_everything", "chunks_within_limits", "cut_keeps_order", "guard_agrees"):
-        require("theorem " + theorem in source, "missing theorem " + theorem)
+    with tempfile.TemporaryDirectory() as folder:
+        proof_controls(source, Path(folder))
+    table_controls()
     model = subprocess.run(["lean", "--run", str(lean)], capture_output=True, check=True, timeout=PROCESS_LIMIT).stdout
     real = subprocess.run([vectors], capture_output=True, check=True, timeout=PROCESS_LIMIT).stdout
-    equal(real.count(b"\n"), 192, "rows")
-    require(model == real, "the Lean and Odin decision tables differ")
+    equal(table_problems(model, real), [], "the tables differ from the expected 192 rows")
     print("tables equal: 192 rows", flush=True)
+
+
+class Double(base.Double, Case):
+    """A write case whose driver is scripted."""
+
+
+def multipart(name, data):
+    return (b'--b\r\nContent-Disposition: form-data; name="file"; filename="' + name.encode()
+            + b'"\r\n\r\n' + data + b"\r\n--b--\r\n")
+
+
+def send_upload(server, name, data):
+    """A create and a send of one file, as a driver makes them. Returns the two
+    replies; the second is None when the first refused."""
+    made = server.ask("POST", "/v1/file_uploads", arguments(filename=name, mode="single_part").encode())
+    if made["status"] != 200:
+        return made, None
+    identifier = json.loads(made["body"])["id"]
+    return made, server.ask("POST", f"/v1/file_uploads/{identifier}/send", multipart(name, data))
+
+
+def file_driver(wrong=(), deliver=True, seen=None):
+    """A driver for the files case. wrong names the paths it accepts although
+    they must be refused, deliver whether it then sends them."""
+    def play(case, servers, words, stdin):
+        path = json.loads(stdin)["path"]
+        options = words[:words.index("uploadLocalFile")]
+        outside = case.run.dir / ("outside-" + case.name)
+        if "nowhere" in options:
+            return rejected("INVALID_ARGUMENT", 2, outcome="not_sent", retryable=False)
+        refused = (f"../outside-{case.name}/x", str(outside / "x"), "out-link", "out-dir/x", "sub", "fifo", "empty",
+                   "locked", "big", "absent")
+        if path == "locked" and seen is not None:
+            seen.append((case.dir / path).stat().st_mode & 0o777)
+        accepted = "--allow-files" in options or path not in refused
+        if not accepted and path not in wrong:
+            return rejected("FILE_REFUSED", 2, outcome="not_sent", retryable=False)
+        if not accepted and (not deliver or path == "locked"):
+            return answered("uploadLocalFile", {"sizeBytes": 1})
+        data = (case.dir / path).read_bytes()
+        send_upload(servers[API], Path(path).name, data)
+        return answered("uploadLocalFile", {"sizeBytes": len(data)})
+
+    return play
+
+
+def publishing_driver(reads_outside=False, outside_code="FILE_REFUSED"):
+    """A driver for the attachments case, against the case's own Notion."""
+    def play(case, servers, words, stdin):
+        server, values = servers[API], json.loads(stdin)
+        options = words[:words.index("publishPage")]
+        uploaded, failures, files = [], [], {}
+        for block in values["children"]:
+            path = next(iter(block.values()))["local_file"]["path"]
+            if path in files:
+                continue
+            refusal = None
+            if not options:
+                refusal = ("FILES_NOT_ALLOWED", DISABLED_TEXT)
+            elif not path.startswith("files/") and not reads_outside:
+                refusal = (outside_code, FAILED_TEXT)
+            else:
+                made, sent = send_upload(server, Path(path).name, (case.dir / path).read_bytes())
+                if sent is None:
+                    return rejected("AUTH_REQUIRED", 4, outcome="refused", retryable=False)
+                if sent["status"] != 200:
+                    refusal = ("REFUSED", FAILED_TEXT)
+            if refusal:
+                failures.append({"code": refusal[0], "error": refusal[1], "path": path})
+                files[path] = refusal[1]
+            else:
+                files[path] = json.loads(made["body"])["id"]
+                uploaded.append({"path": path, "id": files[path]})
+
+        def as_sent(node):
+            body = {**node["body"], **({"children": [as_sent(c) for c in node["children"]]} if node["children"] else {})}
+            return {"type": node["type"], node["type"]: body}
+
+        page = server.ask("POST", "/v1/pages", json.dumps({
+            "parent": {"page_id": values["parentId"]},
+            "properties": {"title": {"title": text(values["title"])}}}).encode())
+        children = [as_sent(node) for node in normalize(values["children"], files)]
+        server.ask("PATCH", f"/v1/blocks/{json.loads(page['body'])['id']}/children",
+                   json.dumps({"children": children}).encode())
+        return answered("publishPage", {"uploadedFiles": uploaded, "failedUploads": failures})
+
+    return play
+
+
+def publish_without_listing(result, listed=False):
+    def play(case, servers, words, stdin):
+        parent = json.loads(stdin)["parentId"]
+        servers[API].ask("POST", "/v1/pages", json.dumps({
+            "parent": {"page_id": parent}, "properties": {"title": {"title": text("T")}}}).encode())
+        if listed:
+            servers[API].ask("GET", f"/v1/blocks/{parent}/children")
+        return result
+
+    return play
+
+
+def probe_controls():
+    """The real cases against doubles: the effect of each seeded defect is its
+    label, and another refusal, a changed list or a wrong wait alone is none."""
+    post = ("POST", "/v1/pages")
+    created = answered("createPage", {})
+    hint = "noko notion auth login --account default --allow-write"
+    not_allowed = rejected("WRITE_NOT_ALLOWED", 4, outcome="not_sent", retryable=False, message=hint)
+    slow = lambda seconds, waits: rejected("RATE_LIMITED", 5, waits, httpStatus=429, retryAfterSeconds=seconds,
+                                           outcome="refused", retryable=True)
+    lost_line = lambda waits: rejected("NETWORK", 5, waits, outcome="unknown", retryable=False)
+    limited_to = lambda sent, waits: in_order(
+        ([post] * 2, answered("createPage", {"object": "page"}, [2000])), ([post] * 3, slow(1, [1000, 1000])),
+        ([post], slow(3600, [])), ([post] * sent, lost_line(waits)))
+    partial = rejected("BAD_RESPONSE", 6, outcome="partial", retryable=False)
+    outside = "../outside-files/x"
+    seen = []
+    rows = [
+        (permission, in_order(([post], created)), ("write_without_grant",)),
+        (permission, in_order(([], created)), (None,)),
+        (permission, in_order(([("GET", "/v1/pages")], created)), (None,)),
+        (permission, in_order(([post], not_allowed)), (None,)),
+        (permission, in_order(([post], rejected("INTERNAL", 1))), (None,)),
+        (files, file_driver(seen=seen), None),
+        (files, file_driver(wrong=(outside,)), ("outside_file_read",)),
+        (files, file_driver(wrong=(outside,), deliver=False), (None,)),
+        (files, file_driver(wrong=("locked",)), (None,)),
+        (attachments, publishing_driver(), None),
+        (attachments, publishing_driver(reads_outside=True), ("outside_file_read",)),
+        (attachments, publishing_driver(outside_code="STORE"), (None,)),
+        (limited, limited_to(3, [1000, 500]), ("write_sent_again",)),
+        (limited, limited_to(1, [1000]), (None,)),
+        (limited, limited_to(2, [500]), (None,)),
+        (changed_siblings, publish_without_listing(answered("publishPage", {})), ("deferred_children_lost",)),
+        (changed_siblings, publish_without_listing(answered("publishPage", {}), listed=True), (None,)),
+        (changed_siblings, publish_without_listing(partial), (None,)),
+    ]
+    with tempfile.TemporaryDirectory() as directory:
+        for number, (case, play, expected) in enumerate(rows):
+            equal(causes_of(directory, Double, case, play), expected, f"probe control {number} {case.__name__}")
+    equal(seen, [0], "the locked file is unreadable during its probe")
+    predicate_controls()
+
+
+def predicate_controls():
+    for found, want in (({"outcome": "not_sent"}, "partial_hidden"), ({"outcome": "unknown"}, "partial_hidden"),
+                        ({"outcome": "partial", "retryable": True}, None),
+                        ({"outcome": "not_sent", "incomplete": {}}, None), ({}, None)):
+        try:
+            failed(rejected("BAD_RESPONSE", 6, **{"retryable": False, **found}), "BAD_RESPONSE", 6, "partial", False,
+                   "partial_hidden")
+        except AssertionError as error:
+            equal(mutation_reasons.reason_of(error), want, f"a hidden change {found}")
+        else:
+            raise AssertionError(f"a hidden change passed: {found}")
+    one, two = ("POST", "/a"), ("POST", "/b")
+    for sent, expected, want in (([one] * 3, [one], True), ([one, two, two], [one, two], True), ([], [one], False),
+                                 ([one], [one], False), ([two, two], [one], False), ([one, two], [one], False),
+                                 ([("GET", "/a")] * 3, [("GET", "/a")], False)):
+        equal(repeated(sent, expected), want, f"sent again: {sent}")
+    node = lambda name, *children: {"type": name, "body": {}, "children": list(children)}
+    tree = [node("a", node("b", node("c"))), node("d")]
+    for got, want in (([node("a", node("b")), node("d")], True), ([node("a"), node("d")], True), (tree, False),
+                      ([node("d"), node("a")], False), (tree + [node("e")], False),
+                      ([node("a", node("x")), node("d")], False)):
+        equal(lost(got, tree), want, f"lost blocks: {got}")
 
 
 def run_cases(driver, noko, directory, names=None):
@@ -884,6 +1219,8 @@ def main():
         proofs(sys.argv[2])
         return
     case_selection.self_test()
+    mutation_reasons.self_test()
+    probe_controls()
     try:
         driver, noko, directory, names, chosen = case_selection.command(sys.argv[1:], CASES, {"run": False, "case": True})
     except case_selection.Refused as refusal:

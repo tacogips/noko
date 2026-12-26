@@ -417,7 +417,7 @@ The driver is the shipped package with a `connect` that adds a `Test_Setup`. `S3
 
 ### Mutation controls (`mutants.py`)
 
-Each defect is compiled with `-define:S3_MUTANT=name` and must fail exactly its case. A clean run comes before and after.
+Each defect is compiled with `-define:S3_MUTANT=name` and must fail exactly its case, by the one check that tells it (`tests/mutation_reasons.py`): a close error alone, another assertion, a leak or an extra fault of the service is not a detection. For `prefix_open` the check is exactly one `GET` of the outside key, answered `NoSuchKey`, and exit 1 with `NOT_FOUND`; for `loss_hidden` exactly one `PUT` with the body, the connection closed on it, and exit 1 with `BAD_RESPONSE` or 5 with `TEMPORARY`. A clean run comes before and after.
 
 | Mutant | Defect | Case |
 | --- | --- | --- |

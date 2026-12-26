@@ -528,7 +528,8 @@ usage:
 - `chunks_within_limits`: each part is not empty, has at most 100 blocks and 900 nested, and `2 + sum of bytes + (length - 1) ≤ 399488`.
 - `cut_keeps_order (k) (l : List α) : l.take k ++ l.drop k = l`.
 - `guardFits used comma more room`, the same expression as `part_fits`; `guard_agrees`: applied to the parts in turn after `fixed` bytes, it admits them exactly when `fixed` plus their length joined by commas is within `room`, and then holds that length.
-- `main` prints `fits COUNT NESTED BYTES N B RESULT` for count in 0, 1, 99, 100; nested in 0, 899, 900; bytes in 2, 399486, 399487, 399488; n in 0, 1; b in 0, 1: 192 rows, the last value changing fastest, result 1 or 0. `tests/notion_write/vectors/main.odin` prints the same from `append_fits`.
+- `main` prints `fits COUNT NESTED BYTES N B RESULT` for count in 0, 1, 99, 100; nested in 0, 899, 900; bytes in 2, 399486, 399487, 399488; n in 0, 1; b in 0, 1: 192 rows, the last value changing fastest, result 1 or 0. `tests/notion_write/vectors/main.odin` prints the same from `append_fits`. `cases.py` computes those 192 rows itself, and both printouts must equal them byte for byte, so two tables that agree and are both wrong fail.
+- The gate type-checks each of the four theorems applied to all its arguments and requires exactly their four axiom reports with standard axioms only. Private copies with a declaration left as a comment, weakened to `True` or resting on an added axiom are refused.
 
 Start from `chunkGo` and `chunkGo_sound` in `git show 3c7ee38:formal/NokoSpec/Plugins/Productivity/NotionOps.lean`, which prove the same for the Rust splitter. No `sorry`, `admit`, `axiom`, `native_decide`, `unsafe` or `partial`. The comment states the scope: not the tree walk, not JSON, not the network.
 
@@ -587,7 +588,7 @@ Changes in `tests/notion_read/check.py`: the `access` field in the expected logi
 
 ### Mutation controls, `tests/notion_write/mutants.py`
 
-A clean run before and after. Each defect must fail exactly the cases named here.
+A clean run before and after. Each defect must fail exactly the cases named here, each by the one check that tells that defect (`tests/mutation_reasons.py`). Another assertion, a timeout, a leak, a failed cleanup, a missing or extra case is not a detection. A label needs the defect's observed effect, such as the write sent twice or the outside file fully uploaded; `cases.py` runs the real cases against doubles to hold that.
 
 | `NOTION_MUTANT` | Defect | Fails |
 | --- | --- | --- |

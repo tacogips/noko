@@ -43,6 +43,8 @@ sys.path.append(str(ROOT / "tests"))
 import case_selection  # noqa: E402
 import fixture_records  # noqa: E402
 import job_record  # noqa: E402
+import mutation_reasons  # noqa: E402
+from mutation_reasons import intended  # noqa: E402
 from pki import Pki  # noqa: E402
 from server import Server  # noqa: E402
 
@@ -80,6 +82,15 @@ def require(ok, what):
 
 def equal(got, want, what):
     require(got == want, f"{what}: got {got!r:.400}, want {want!r:.400}")
+
+
+class WrongExit(AssertionError):
+    """A command that ended with another status than the case wants. code is that
+    of its error when it wrote nothing else than one well formed error line."""
+
+    def __init__(self, got, what, code=None):
+        super().__init__(redact(what))
+        self.got, self.code = got, code
 
 
 # The service.
@@ -178,6 +189,7 @@ class S3(Server):
         self.objects = {}
         self.failures = []
         self.override = None
+        self.exchanges = []  # (request, the action it was answered with)
         super().__init__(cert, key, script=self.answer)
 
     def put(self, key, body, encoding=None):
@@ -211,6 +223,8 @@ class S3(Server):
         except Exception:
             self.failures.append(traceback.format_exc())
             return
+        with self.lock:
+            self.exchanges.append((request, action))
         if action.get("silent"):
             self.stop.wait(15)
             return
@@ -435,8 +449,10 @@ class Case:
                                 capture_output=True, timeout=PROCESS_LIMIT)
             entry["exit"] = result.returncode
         self.clean(result.stdout, result.stderr)
-        require(result.returncode == code, f"{args[:1]}: exit {result.returncode}, want {code}: "
-                + (result.stdout + result.stderr)[-800:].decode(errors="replace"))
+        if result.returncode != code:
+            raise WrongExit(result.returncode, f"{args[:1]}: exit {result.returncode}, want {code}: "
+                            + (result.stdout + result.stderr)[-800:].decode(errors="replace"),
+                            classified(result.stdout, result.stderr))
         return result.stdout, result.stderr.decode()
 
     def ok(self, *args, **values):
@@ -484,6 +500,25 @@ def error_of(err):
     lines = err.splitlines()
     require(len(lines) == 1 and lines[0].startswith('{"error"'), "one error line: " + err[-400:])
     return json.loads(lines[0])["error"]
+
+
+def classified(out, err):
+    """The code of a failed command, or None when its streams are not nothing and
+    one error line."""
+    if out:
+        return None
+    try:
+        return error_of(err.decode())["code"]
+    except (AssertionError, ValueError, KeyError, TypeError):
+        return None
+
+
+def exchanged(c, before, request, action):
+    """True when since before the service took exactly this (method, path, body)
+    and answered it with action."""
+    new = c.server.exchanges[before:]
+    return len(new) == 1 and (new[0][0]["method"], new[0][0]["path"], new[0][0]["body"]) == request \
+        and new[0][1] == action
 
 
 # Cases.
@@ -552,9 +587,11 @@ def ranges(c):
     wrong = [raw(200, b"data"),
              raw(206, b"da", ["Content-Range: bytes 0-1/4"]),
              raw(206, b"at", ["Content-Range: bytes 1-2/2"])]
-    for answer in wrong:
+    for number, answer in enumerate(wrong):
         c.server.override = lambda request, answer=answer: answer
-        c.fails(1, "RANGE", "get", "--account", "reports", "--key", "reports/a", "--range", "1-2")
+        # Row 1 is a 206 for other bytes, which only the range comparison refuses.
+        with intended("wrong_range_accepted" if number == 1 else None, WrongExit, lambda e: e.got == 0):
+            c.fails(1, "RANGE", "get", "--account", "reports", "--key", "reports/a", "--range", "1-2")
 
 
 def conditions(c):
@@ -575,7 +612,13 @@ def scope(c):
     c.login("narrow", allow="read")
     before = c.server.connections
     mark = c.dir / "input-was-read"
-    c.fails(4, "ACCESS", "get", "--account", "reports", "--key", "outside/x")
+    # The defect sends the request for a key outside the prefix, which the empty
+    # bucket does not have.
+    sent = len(c.server.exchanges)
+    with intended("outside_prefix_sent", WrongExit,
+                  lambda e: (e.got, e.code) == (1, "NOT_FOUND")
+                  and exchanged(c, sent, ("GET", f"/{BUCKET}/outside/x", b""), error(404, "NoSuchKey"))):
+        c.fails(4, "ACCESS", "get", "--account", "reports", "--key", "outside/x")
     c.fails(4, "ACCESS", "head", "--account", "reports", "--key", "reports/")
     c.fails(4, "ACCESS", "delete", "--account", "narrow", "--key", "reports/x")
     c.fails(4, "ACCESS", "put", "--account", "narrow", "--key", "reports/x", stdin=b"data", read_mark=mark)
@@ -656,11 +699,13 @@ def cursor_binding(c):
     equal(c.ok("list", "--account", "reports", "--limit", "1", "--cursor", cursor)["objects"][0]["key"],
           "reports/p/2", "the same listing")
     before = c.server.connections
-    for args in (["--account", "reports", "--limit", "2"],
-                 ["--account", "reports", "--limit", "1", "--prefix", "reports/p"],
-                 ["--account", "reports", "--limit", "1", "--delimiter", "/"],
-                 ["--account", "wide", "--limit", "1", "--prefix", "reports/"]):
-        c.fails(2, "USAGE", "list", *args, "--cursor", cursor)
+    for number, args in enumerate((["--account", "reports", "--limit", "2"],
+                                   ["--account", "reports", "--limit", "1", "--prefix", "reports/p"],
+                                   ["--account", "reports", "--limit", "1", "--delimiter", "/"],
+                                   ["--account", "wide", "--limit", "1", "--prefix", "reports/"])):
+        # A foreign cursor that is followed answers with a page and exit 0.
+        with intended("foreign_cursor_accepted" if number == 0 else None, WrongExit, lambda e: e.got == 0):
+            c.fails(2, "USAGE", "list", *args, "--cursor", cursor)
     equal(c.server.connections, before, "a foreign cursor reaches no service")
 
 
@@ -710,9 +755,15 @@ def lost_answer(c):
             c.server.override = {"closed": lambda request: {"close": True},
                                  "500": lambda request: error(500, "InternalError"),
                                  "cut": cut, "cancel": silent}[mode]
-            before = len(c.server.requests)
-            c.fails(6, "UNKNOWN_RESULT", verb, "--account", "reports", "--key", "reports/a",
-                    stdin=b"new" if verb == "put" else b"", **values)
+            before, sent = len(c.server.requests), len(c.server.exchanges)
+            # A hidden loss reports the closed connection as a definite failure:
+            # exit 5 as temporary, or 1 as a bad response.
+            with intended("lost_write_reported_definite" if (verb, mode) == ("put", "closed") else None,
+                          WrongExit,
+                          lambda e: (e.got, e.code) in ((1, "BAD_RESPONSE"), (5, "TEMPORARY"))
+                          and exchanged(c, sent, ("PUT", f"/{BUCKET}/reports/a", b"new"), {"close": True})):
+                c.fails(6, "UNKNOWN_RESULT", verb, "--account", "reports", "--key", "reports/a",
+                        stdin=b"new" if verb == "put" else b"", **values)
             equal(len(c.server.requests) - before, 1, f"{verb} {mode}: one request")
 
 
@@ -1100,7 +1151,7 @@ def report_case(run, record, label, case, slots=1, make=Case):
     case did not get that far. The service's faults are read after its close.
     Returns (name, failure or None)."""
     start = time.monotonic()
-    context, fault, due = None, None, True
+    context, fault, due, causes = None, None, True, []
     with record.job(f"{run.dir.name}/{case.__name__}", label, slots=slots) as entry:
         try:
             context = make(run, case.__name__)
@@ -1110,11 +1161,13 @@ def report_case(run, record, label, case, slots=1, make=Case):
         except Exception as error:
             entry["failure"] = job_record.category(error)
             fault = redact(traceback.format_exc())
+            causes.append(mutation_reasons.reason_of(error))
             if context and due:
                 try:
                     context.scan()
                 except Exception:
                     fault += redact(traceback.format_exc())
+                    causes.append(None)
         finally:
             if context:
                 problems = context.close()
@@ -1124,8 +1177,9 @@ def report_case(run, record, label, case, slots=1, make=Case):
                 if problems:
                     entry.setdefault("failure", "error")
                     fault = "\n".join(([fault] if fault else []) + problems)
+                    causes += [None] * len(problems)
     print(f"{'ok  ' if fault is None else 'FAIL'} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
-    return case.__name__, fault
+    return case.__name__, None if fault is None else mutation_reasons.Report(fault, causes)
 
 
 def show(failed):
@@ -1133,9 +1187,9 @@ def show(failed):
         print(f"--- {name}\n{fault}")
 
 
-def mismatch(mutant, case, failed):
-    """The diagnostic of a seeded defect that did not fail exactly its case."""
-    return redact(f"mutant {mutant} failed {sorted(failed)}, expected only {case}: {failed}")
+def mismatch(mutant, expected, failed):
+    """The diagnostic of a seeded defect that did not fail exactly as expected."""
+    return redact(f"mutant {mutant} failed {mutation_reasons.causes(failed)}, expected {expected}: {failed}")
 
 
 def run_cases(driver, noko, directory, names=None, record=None, label="clean"):
@@ -1242,6 +1296,7 @@ class Offline(Case):
     def serve(self, leaf="good"):
         server = S3.__new__(S3)
         server.objects, server.failures, server.requests, server.override = {}, [], [], None
+        server.exchanges, server.connections = [], 0
         server.lock, server.port = threading.Lock(), 1
         server.acceptor, server.threads, server.closes = SimpleNamespace(is_alive=lambda: False), [], 0
 
@@ -1429,6 +1484,117 @@ def scan_and_close_self_test(run, record):
             equal((context.server.closes, context.second.closes), (1, 1), f"{case.__name__}: closes")
 
 
+def reasons_self_test(run, record):
+    """Only a case that failed by its labelled check alone carries the label:
+    a close error, a leak, a late service fault or another check do not."""
+    def labelled(c):
+        with intended("planted", WrongExit, lambda e: e.got == 0):
+            raise WrongExit(0, "the planted reason")
+
+    def other_exit(c):
+        with intended("planted", WrongExit, lambda e: e.got == 0):
+            raise WrongExit(1, "another exit")
+
+    def other_check(c):
+        with intended("planted", WrongExit):
+            require(False, "another check")
+
+    def with_close(c):
+        refused_close(c)
+        labelled(c)
+
+    def closes_badly(c):
+        refused_close(c)
+
+    def leaks(c):
+        unrelated_record(c)
+        labelled(c)
+
+    def late(c):
+        late_fault(c)
+        labelled(c)
+
+    for number, (case, expected) in enumerate(((labelled, ("planted",)), (other_exit, (None,)),
+                                                (other_check, (None,)), (with_close, ("planted", None)),
+                                                (closes_badly, (None,)), (leaks, ("planted", None)),
+                                                (late, ("planted", None)))):
+        def renamed(c, case=case):
+            case(c)
+
+        renamed.__name__ = f"reason_{number}"
+        with redirect_stdout(io.StringIO()):
+            _, report = report_case(run, record, "self", renamed, make=Offline)
+        equal(report.causes, expected, f"reason control {case.__name__}")
+
+    probe_self_test(run, record)
+
+
+def scripted_driver(c, sent, code, name, out=b"", connects=True, err=None):
+    """A driver that signs in as asked and answers any other command with the
+    exit code and error name, after the service took the (request, action)s."""
+    def spawn(argv, **_):
+        args = json.loads(Path(argv[1]).read_text())["args"]
+        if args[0] == "login":
+            account = args[args.index("--account") + 1]
+            line = json.dumps({"status": "ok", "account": account}) + "\n"
+            return SimpleNamespace(returncode=0, stdout=line.encode(), stderr=b"")
+        c.server.connections += int(connects)
+        for (method, path, body), action in sent:
+            request = {"method": method, "path": path, "body": body, "headers": []}
+            c.server.requests.append(request)
+            c.server.exchanges.append((request, action))
+        line = err if err is not None else json.dumps({"error": {"code": name}}, separators=(",", ":")) + "\n"
+        return SimpleNamespace(returncode=code, stdout=out, stderr=line.encode())
+
+    return spawn
+
+
+def probe_self_test(run, record):
+    """The real scope and lost_answer cases: the request of the defect, what the
+    service did with it and the classified answer together are the label."""
+    get = (("GET", f"/{BUCKET}/outside/x", b""), error(404, "NoSuchKey"))
+    put = (("PUT", f"/{BUCKET}/reports/a", b"new"), {"close": True})
+    reached = ("outside_prefix_sent",)
+    hidden = ("lost_write_reported_definite",)
+    none = (None,)
+    rows = [
+        (scope, ([get], 1, "NOT_FOUND"), {}, None, reached),
+        (scope, ([], 1, "INPUT"), {"connects": False}, None, none),
+        (scope, ([], -9, ""), {"err": ""}, None, none),
+        (scope, ([], 1, "NOT_FOUND"), {}, None, none),
+        (scope, ([(("GET", f"/{BUCKET}/outside/y", b""), get[1])], 1, "NOT_FOUND"), {}, None, none),
+        (scope, ([get, get], 1, "NOT_FOUND"), {}, None, none),
+        (scope, ([(get[0], error(403, "AccessDenied"))], 1, "NOT_FOUND"), {}, None, none),
+        (scope, ([get], 1, "BAD_RESPONSE"), {}, None, none),
+        (scope, ([get], 1, "NOT_FOUND"), {"out": b"x"}, None, none),
+        (scope, ([get], 1, ""), {"err": "trace\n"}, None, none),
+        (scope, ([get], 1, "NOT_FOUND"), {}, unrelated_record, (*reached, None)),
+        (scope, ([get], 1, "NOT_FOUND"), {}, late_fault, (*reached, None)),
+        (scope, ([get], 1, "NOT_FOUND"), {}, refused_close, (*reached, None)),
+        (lost_answer, ([put], 1, "BAD_RESPONSE"), {}, None, hidden),
+        (lost_answer, ([put], 5, "TEMPORARY"), {}, None, hidden),
+        (lost_answer, ([put], 5, "BAD_RESPONSE"), {}, None, none),
+        (lost_answer, ([put], 1, "INPUT"), {}, None, none),
+        (lost_answer, ([], 5, "TEMPORARY"), {}, None, none),
+        (lost_answer, ([put, put], 5, "TEMPORARY"), {}, None, none),
+        (lost_answer, ([(put[0], error(500, "InternalError"))], 5, "TEMPORARY"), {}, None, none),
+        (lost_answer, ([(("PUT", f"/{BUCKET}/reports/a", b""), put[1])], 5, "TEMPORARY"), {}, None, none),
+        (lost_answer, ([put], 5, "TEMPORARY"), {"out": b"x"}, None, none),
+        (lost_answer, ([put], 5, "TEMPORARY"), {}, late_fault, (*hidden, None)),
+    ]
+    for number, (probe, answer, options, fault, expected) in enumerate(rows):
+        def renamed(c, probe=probe, answer=answer, options=options, fault=fault):
+            if fault:
+                fault(c)
+            c.spawn = scripted_driver(c, *answer, **options)
+            probe(c)
+
+        renamed.__name__ = f"probe_{number}"
+        with redirect_stdout(io.StringIO()):
+            _, report = report_case(run, record, "self", renamed, make=Offline)
+        equal(report.causes, expected, f"probe control {number} {probe.__name__}")
+
+
 def pipes_self_test():
     """A setup that is refused, makes no progress or never fills ends in a finite
     failure with each end closed once, and the body, which would start the child,
@@ -1519,11 +1685,12 @@ def diagnostics_self_test():
                     f"{case.__name__} did not fail as intended")
         require(all(c.scans for c in made), "the files of a failed case are scanned")
         evidence = json.dumps([record.jobs, record.commands])
-        report = mismatch("seeded", "wrong_exit", failed)
+        report = mismatch("seeded", {"wrong_exit": "planted"}, failed)
         for text in (*failed.values(), said.getvalue(), evidence, report):
             require("canary-" not in text, "a diagnostic repeats a secret")
 
         scan_and_close_self_test(run, record)
+        reasons_self_test(run, record)
 
         # A mark across the edge of two chunks, two streams and two files is found.
         edge = folder / "edge"
@@ -1568,6 +1735,7 @@ def main():
         source_rules()
         return
     case_selection.self_test()
+    mutation_reasons.self_test()
     case_selection.runner_control(parse, "pages", "ranges")
     ownership_self_test()
     pipes_self_test()

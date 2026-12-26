@@ -447,7 +447,7 @@ The driver is built with the shipped configuration and fills `Test_Setup`: TLS g
 
 ### Mutation controls, `tests/notion_read/mutants.py`
 
-A clean run before and after. Each seeded defect must fail exactly its case.
+A clean run before and after. Each seeded defect must fail exactly its case, by the one check that tells it (`tests/mutation_reasons.py`); `echo_kept` is told by the refused echo of the token. A label needs the defect's observed effect (what was sent or returned), so a missing answer, another error or a wrong wait alone is none. `check.py` runs the real cases against doubles to hold that.
 
 | `NOTION_MUTANT` | Defect | Fails |
 | --- | --- | --- |
