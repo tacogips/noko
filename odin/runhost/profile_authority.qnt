@@ -15,7 +15,7 @@ module profile_authority {
   var s: State
   var inp: Inp
 
-  pure val old = "claude-sonnet-5-5"
+  pure val old = "fixture-legacy-01"
   pure val cur = "fixture-current-a"
   pure val other = "fixture-code"
   // 1 current, 2 earlier, 3 earlier bytes with a current fingerprint,
