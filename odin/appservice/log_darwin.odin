@@ -82,9 +82,15 @@ append_event :: proc(s: ^Supervisor, name, event, detail: string, lock_ms: int, 
 	defer sync.mutex_unlock(&s.log_mutex)
 
 	lock: posix.FD = -1
+	flags: posix.O_Flags = {.CREAT, .RDWR, .NOFOLLOW, .NONBLOCK, .CLOEXEC}
 	for _ in 0 ..< EINTR_LIMIT {
-		lock = posix.openat(s.logs, LOCK_NAME, {.CREAT, .RDWR, .NOFOLLOW, .NONBLOCK, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
-		if lock >= 0 || posix.errno() != .EINTR {break}
+		lock = files.open(files.user, s.logs, LOCK_NAME, flags, transmute(posix.mode_t)u16(0o600))
+		if lock >= 0 {break}
+		err := posix.errno()
+		if err == .EINTR {continue}
+		if err != .ENOENT || !(.CREAT in flags) {break}
+		// A concurrent first open on Darwin can leave the lock already present.
+		flags -= {.CREAT}
 	}
 	if lock < 0 {return false}
 	held := true
