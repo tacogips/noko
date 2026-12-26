@@ -16,6 +16,8 @@ Run `mise run verify:safety` after changing Odin code.
 For Odin package boundaries and dependency checks, use the
 [odin-package-design skill](.agents/skills/odin-package-design/SKILL.md).
 
+Use `odin check` alone whenever a build is unnecessary. Use it for type checking and vetting. Build only for required artifacts, execution, linking or compiler output unavailable from check (such as `-export-dependencies` in the pinned toolchain). Keep required runtime tests, proofs, mutation controls and acceptance gates intact. Reuse existing evidence for unchanged inputs during exploration.
+
 Checks compile with `-o:none`. Only `ODIN_CHECK_RELEASE=1` (`mise run test:release`) adds `-o:speed`.
 Take modes from `scripts/check_modes.py` or `scripts/check-modes.sh`. `mise run verify:check-modes` enforces this.
 
