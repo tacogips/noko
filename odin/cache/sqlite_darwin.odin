@@ -19,6 +19,7 @@ foreign sqlite {
 	sqlite3_finalize :: proc "c" (stmt: rawptr) -> i32 ---
 	sqlite3_bind_int64 :: proc "c" (stmt: rawptr, index: i32, value: i64) -> i32 ---
 	sqlite3_bind_text :: proc "c" (stmt: rawptr, index: i32, value: rawptr, n: i32, destructor: rawptr) -> i32 ---
+	sqlite3_table_column_metadata :: proc "c" (db: rawptr, schema, table, column: cstring, data_type, collation: ^cstring, not_null, primary, autoincrement: ^i32) -> i32 ---
 	sqlite3_column_type :: proc "c" (stmt: rawptr, col: i32) -> i32 ---
 	sqlite3_column_text :: proc "c" (stmt: rawptr, col: i32) -> rawptr ---
 	sqlite3_column_bytes :: proc "c" (stmt: rawptr, col: i32) -> i32 ---

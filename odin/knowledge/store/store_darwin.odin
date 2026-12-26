@@ -15,6 +15,7 @@ import "core:c"
 import "core:mem"
 import "core:sync"
 import "core:sys/posix"
+import darwinfs "../../darwinfs"
 
 foreign import kn_libc "system:c"
 
@@ -28,8 +29,6 @@ foreign kn_libc {
 	sys_acl_free :: proc(acl: rawptr) -> i32 ---
 	@(private, link_name = "flock")
 	sys_flock :: proc(fd: i32, op: i32) -> i32 ---
-	@(private, link_name = "renameatx_np")
-	sys_rename_excl :: proc(from_fd: i32, from: cstring, to_fd: i32, to: cstring, flags: u32) -> i32 ---
 }
 
 IMAGE_NAME :: "knowledge.img"
@@ -67,8 +66,6 @@ MAX_STAGE_ATTEMPTS :: 16
 @(private) LOCK_EX :: 2
 @(private) LOCK_NB :: 4
 @(private) LOCK_UN :: 8
-@(private)
-RENAME_EXCL :: u32(4)
 
 // Write steps that a test can act on or fail.
 @(private)
@@ -554,7 +551,7 @@ object_install :: proc(s: ^Store, digest: kn.Content_ID, data: []u8, a: mem.Allo
 	if named, same := names_staged(objfd, stage, staged); !same || !file_ok(named, s.device) {
 		return abandon_stage(objfd, stage, staged, s.device, .Unsafe_Path)
 	}
-	if sys_rename_excl(objfd, stage, objfd, final, RENAME_EXCL) != 0 {
+	if !darwinfs.rename_exclusive(objfd, stage, objfd, final) {
 		if sys_errno()^ == EEXIST {
 			// Another writer installed it first: it must match exactly.
 			abandon_stage(objfd, stage, staged, s.device, .None)
