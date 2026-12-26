@@ -17,7 +17,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -173,6 +172,10 @@ class Serve:
         return self
 
     def __exit__(self, *_):
+        self.abandon()
+
+    def abandon(self):
+        """Ends and collects a host that was not collected. Safe to repeat."""
         if self.ended is None:
             [self.ended] = owned.reap([self.p], grace=0.0)
 
@@ -195,7 +198,11 @@ class Serve:
             finally:
                 conn.close()
 
-        reply, self.ended = owned.drained(self.p, talk, EXIT_SECONDS)
+        try:
+            reply, self.ended = owned.drained(self.p, talk, EXIT_SECONDS)
+        finally:
+            # A talk that raised was collected by the drain already.
+            self.ended = self.ended or owned.collected(self.p)
         return reply
 
     def close(self):
@@ -206,10 +213,14 @@ class Serve:
 
 
 def serve(w, tail, document, variables=None, **kw):
+    """One request to a fresh host, and its reply only if the host then ended
+    by itself, in time, with status 0."""
     bearer = kw.pop("bearer", packets.TOKEN)
     with Serve(w, tail, **kw) as server:
         reply = server.post(document, variables, bearer)
-        server.close()
+        ended = server.close()
+    if not exited(ended, 0):
+        raise owned.RaceFailed("the host did not end cleanly: " + owned.evidence("host", ended))
     return reply
 
 
@@ -382,19 +393,9 @@ def owner_cases(binary, base):
     w.script(true={"prompt": "true", "action": "gate", "key": "G", "text": "true-out"})
     owner = subprocess.Popen([str(binary), *map(str, w.answer_args(2, held.q, "true"))], stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, env=packets.ENV, cwd=w.base)
-    try:
-        deadline = time.monotonic() + 25
-        while not (w.home / "launch-G").exists() and time.monotonic() < deadline and owner.poll() is None:
-            time.sleep(0.02)
-        need((w.home / "launch-G").exists(), "the gated worker starts")
-        check(refused(answer(waiting, False), "conflict"), "a busy owner is a conflict")
-    finally:
-        (w.home / "release-G").touch()
-        try:
-            owner.communicate(timeout=45)
-        except subprocess.TimeoutExpired:
-            owner.kill()
-            owner.communicate()
+    packets.behind_gate(owner, w.home,
+                        lambda: check(refused(answer(waiting, False), "conflict"), "a busy owner is a conflict"))
+    check(exited(owned.collected(owner), 0), f"the gated run completes: {owner.returncode}")
     reply = answer(waiting, False)
     check(reply == (200, dict(SUCCESS, taskId="t-a")), f"the released owner admits the pause: {reply}")
 
@@ -428,7 +429,9 @@ def contend(server, spawn, document, variables):
         host = server.close()
         ended = owned.settle(command, EXIT_SECONDS)
     except BaseException:
-        owned.reap([server.p, *([command] if command is not None else [])], grace=0.0)
+        server.abandon()
+        if command is not None:
+            owned.reap([command], grace=0.0)
         raise
     return status, body, host, ended
 

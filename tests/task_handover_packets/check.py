@@ -32,8 +32,10 @@ REMAINING = []
 # Deadlines of an announcement and of the exit of a child.
 ANNOUNCE_SECONDS = 20.0
 EXIT_SECONDS = 60.0
-# The servers that are held for a later request.
+# The servers that are held for a later request. Collected ones leave it.
 HELD = []
+# How long an owner has to end after its gate was opened.
+GATE_SECONDS = 45.0
 
 # Client documents copied verbatim from the historical remote client.
 TAKEOVER = ("mutation($input:TakeoverTaskInput!){takeoverTask(input:$input){attemptId sessionId fence hostId expiresAt "
@@ -61,6 +63,82 @@ def release():
     """Collects every held server, before anything it uses is released."""
     owned.reap(HELD, grace=0.0)
     HELD.clear()
+
+
+def retire(process):
+    """A collected server leaves the held list. One with unread output stays."""
+    if owned.collected(process) is not None and process in HELD:
+        HELD.remove(process)
+
+
+def clean(ended, wanted=0):
+    """Refuses a host that hung, was not cleaned up or did not end as wanted.
+    RaceFailed, so that a racing sender's failure is seen."""
+    if ended.timed_out:
+        raise owned.RaceFailed(f"the host did not exit in {EXIT_SECONDS} seconds: exit {ended.code} "
+                               f"stderr {ended.err[-2000:]!r} cleanup {ended.errors}")
+    if ended.errors or ended.code != wanted:
+        raise owned.RaceFailed(f"the host did not end cleanly: exit {ended.code}, wanted {wanted}, "
+                               f"stderr {ended.err[-2000:]!r} cleanup {ended.errors}")
+
+
+def open_gate(path):
+    """Opens the gate that a scripted fixture or a driver waits at."""
+    path.touch()
+
+
+def behind_gate(owner, home, probe):
+    """Runs probe() while the scripted worker of the running owner waits at
+    gate G of home, then opens the gate and collects the owner. Nothing of it
+    survives this call."""
+    with owned.gated(owner, lambda: open_gate(home / "release-G"), home=home, limit=GATE_SECONDS):
+        deadline = time.monotonic() + 25
+        while not (home / "launch-G").exists() and time.monotonic() < deadline and owner.poll() is None:
+            time.sleep(0.02)
+        need((home / "launch-G").exists(), "the answered worker starts")
+        probe()
+
+
+def behind_barrier(held, gate, label, probe):
+    """Runs probe() while the running driver waits at its task barrier, then
+    releases it and collects it."""
+    with owned.gated(held, lambda: open_gate(gate / "release"), limit=GATE_SECONDS):
+        deadline = time.monotonic() + 25
+        while not (gate / "reached").exists() and time.monotonic() < deadline and held.poll() is None:
+            time.sleep(0.02)
+        need((gate / "reached").exists(), f"{label}: the barrier fires")
+        probe()
+
+
+# What a refused requestTaskHandover says on every channel.
+REQUEST_CONFLICT = {"taskId": None, "taskState": None, "decisionKind": None, "requestId": None,
+                    "errors": [{"code": "conflict", "message": "handover state conflicts with the request"}]}
+
+
+def request_race(task, reply, command):
+    """The request id of one CLI and one HTTP request for the same attempt, or
+    None unless each succeeded or conflicted, one at least succeeded and all
+    successes name one id. reply is (status, body) and command is (exit status,
+    printed payload), where the exit is 0 for a success and 1 for a conflict."""
+    status, body = reply
+    data = body.get("data")
+    if status != 200 or set(body) != {"data"} or not isinstance(data, dict) or set(data) != {"requestTaskHandover"}:
+        return None
+    exit_code, printed = command
+    ids = []
+    for value, code in ((data["requestTaskHandover"], None), (printed, exit_code)):
+        identity = value.get("requestId") if isinstance(value, dict) else None
+        if value == REQUEST_CONFLICT:
+            wanted = 1
+        elif isinstance(identity, str) and identity and value == {
+                "taskId": task, "taskState": "running", "decisionKind": None, "requestId": identity, "errors": []}:
+            wanted = 0
+            ids.append(identity)
+        else:
+            return None
+        if code is not None and code != wanted:
+            return None
+    return ids[0] if ids and len(set(ids)) == 1 else None
 
 
 def check(cond, what):
@@ -138,7 +216,8 @@ class World:
         for d in (self.store, self.home, self.wd):
             d.mkdir(mode=0o700)
             os.chmod(d, 0o700)
-        fixture = (ROOT / "odin/flowrun/tests/claude_fixture.py").read_text()
+        # The prelude lets a gated owner's fixture be ended and waited for.
+        fixture = owned.FIXTURE_PRELUDE + (ROOT / "odin/flowrun/tests/claude_fixture.py").read_text()
         self.claude = base / "claude"
         self.claude.write_text(f"#!{sys.executable}\n" + fixture)
         self.claude.chmod(0o755)
@@ -273,13 +352,8 @@ class World:
                 unused = False
                 (status, body), ended = owned.drained(p, talk, EXIT_SECONDS)
                 # A complete reply proves nothing about a host that then hung or
-                # failed. RaceFailed, so that a racing sender's failure is seen.
-                if ended.timed_out:
-                    raise owned.RaceFailed(f"the host did not exit in {EXIT_SECONDS} seconds: exit {ended.code} "
-                                           f"stderr {ended.err[-2000:]!r} cleanup {ended.errors}")
-                if ended.errors or ended.code != 0:
-                    raise owned.RaceFailed(f"the host did not end cleanly: exit {ended.code} "
-                                           f"stderr {ended.err[-2000:]!r} cleanup {ended.errors}")
+                # failed.
+                clean(ended)
                 return status, json.loads(body) if body.startswith("{") else {}
 
             post.process = p
@@ -520,22 +594,14 @@ def answered_cases(binary, driver, base):
     w.script(true={"prompt": "true", "action": "gate", "key": "G", "text": "true-out"})
     owner = subprocess.Popen([str(binary), *map(str, w.answer_args(3, q3, "true"))], stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, env=ENV, cwd=w.base)
-    try:
-        deadline = time.monotonic() + 25
-        while not (w.home / "launch-G").exists() and time.monotonic() < deadline and owner.poll() is None:
-            time.sleep(0.02)
-        need((w.home / "launch-G").exists(), "the answered worker starts")
+
+    def while_gated():
         check(flags("gated").get("t-c") == answered, "a live owner's confirmed answer is visible")
         code, value = w.seal("t-a", request)
         check(code == 1 and error_code(value) == "conflict" and value["handoverId"] is None,
               f"a busy run owner refuses a task write: {value}")
-    finally:
-        (w.home / "release-G").touch()
-        try:
-            owner.communicate(timeout=45)
-        except subprocess.TimeoutExpired:
-            owner.kill()
-            owner.communicate()
+
+    behind_gate(owner, w.home, while_gated)
     check(owner.returncode == 0, f"the gated run completes: {owner.returncode}")
     check("t-c" not in flags("completed"), "the completed task leaves the list")
 
@@ -739,17 +805,13 @@ def race_cases(binary, base):
         need(code == 0, f"race bind: {value}")
         with w.server(w.request_tail(task)) as post:
             # Both are joined before this returns, and a sender that raised fails here.
-            reply, (_, cli) = owned.race_threads(
+            reply, cli_reply = owned.race_threads(
                 [lambda: post(w.request_document(task)), lambda: w.handover(task)], unblock=[post.process.kill])
-        need(reply[0] == 200, f"race HTTP reply: {reply}")
-        remote = reply[1]["data"]["requestTaskHandover"]
-        winners = [v["requestId"] for v in (cli, remote) if v["requestId"]]
-        losers = [error_code(v) for v in (cli, remote) if not v["requestId"]]
-        need(winners and len(set(winners)) == 1 and all(c == "conflict" for c in losers),
-             f"race {n}: one request identity: {cli} {remote}")
+        winner = request_race(task, reply, cli_reply)
+        need(winner, f"race {n}: each channel succeeds or conflicts, one identity: {cli_reply} {reply}")
         code, value = w.handover(task)
         stored = sql(w.store, "SELECT request_id FROM attempts WHERE task=?", (task,))
-        check(code == 0 and value["requestId"] == winners[0] and stored == [(winners[0],)],
+        check(code == 0 and value["requestId"] == winner and stored == [(winner,)],
               f"race {n}: the retry resolves to the one stored request: {value} {stored}")
 
 
@@ -818,7 +880,12 @@ class Claim:
         finally:
             os.close(read_end)
         HELD.append(proc)
-        announced = owned.announce(proc, (TOKEN + "\n").encode(), seconds=ANNOUNCE_SECONDS)
+        # The exit that the host must then have: 42 only at a requested cut.
+        proc.wanted_exit = 42 if "RH_CRASH_POINT" in (env or {}) else 0
+        try:
+            announced = owned.announce(proc, (TOKEN + "\n").encode(), seconds=ANNOUNCE_SECONDS)
+        finally:
+            retire(proc)
         need(announced.port is not None, f"{g['operation']} announces: {announced.line!r} {announced.failure}")
         return proc, announced.port
 
@@ -837,26 +904,48 @@ class Claim:
             finally:
                 conn.close()
 
-        body, ended = owned.drained(proc, talk, EXIT_SECONDS)
+        try:
+            body, ended = owned.drained(proc, talk, EXIT_SECONDS)
+        finally:
+            retire(proc)
+        clean(ended, proc.wanted_exit)
         data = (json.loads(body).get("data") or {}) if body.startswith("{") else {}
         return ended.code, data, ended.err.decode("utf-8", "replace")
 
     def take_with_client(self, served):
         """`noko task takeover` against one held server. Returns (client exit,
-        its stdout, its stderr, the token it wrote to FD 3, host exit)."""
+        its stdout, its stderr, the token it wrote to FD 3, host exit). A client
+        that completed is not drained again, whatever fails after it."""
         proc, port = served
         read_end, write_end = os.pipe()
-        with owned.exchanging(proc), os.fdopen(read_end, "rb") as pipe:
-            try:
-                client = fd3(self.w.binary, ["task", "takeover", self.task, "--handover-id", self.handover,
-                                             "--endpoint", f"http://127.0.0.1:{port}/graphql"], write_end,
-                             self.w.base, ENV)
-            finally:
-                os.close(write_end)
-            with owned.exchanging(client):
-                (out, err), host = owned.drained(
-                    proc, lambda: client.communicate((TOKEN + "\n").encode(), timeout=EXIT_SECONDS), EXIT_SECONDS)
+        try:
+            with owned.exchanging(proc), os.fdopen(read_end, "rb") as pipe:
+                try:
+                    client = fd3(self.w.binary, ["task", "takeover", self.task, "--handover-id", self.handover,
+                                                 "--endpoint", f"http://127.0.0.1:{port}/graphql"], write_end,
+                                 self.w.base, ENV)
+                finally:
+                    os.close(write_end)
+                completed = []
+
+                def talk():
+                    got = client.communicate((TOKEN + "\n").encode(), timeout=EXIT_SECONDS)
+                    completed.append(got)
+                    return got
+
+                try:
+                    (out, err), host = owned.drained(proc, talk, EXIT_SECONDS)
+                except BaseException as error:
+                    # A client that was not drained is still owned here.
+                    if not completed:
+                        [left] = owned.reap([client], grace=0.0)
+                        error.add_note(owned.evidence("client", left))
+                    raise
+                clean(host, proc.wanted_exit)
                 token = pipe.read().decode().strip()
+        finally:
+            # After a fallback of the host too, also when the client never started.
+            retire(proc)
         return client.returncode, out, err, token, host.code
 
     def call(self, binding, document, variables, binary=None, env=None):
@@ -1188,11 +1277,8 @@ def owner_cases(binary, driver, base):
         args = ["task", "handover", *w.scope(), "t-a", "--reason", "manual", *w.write("handover", 1)]
         held = subprocess.Popen([str(driver), *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 env=dict(ENV, RH_TASK_BARRIER=str(gate)), cwd=w.base)
-        try:
-            deadline = time.monotonic() + 25
-            while not (gate / "reached").exists() and time.monotonic() < deadline and held.poll() is None:
-                time.sleep(0.02)
-            need((gate / "reached").exists(), f"{label}: the barrier fires")
+
+        def replace_owner():
             lock = w.store / "owner.lock"
             lock.unlink()
             lock.touch(mode=0o600)
@@ -1200,9 +1286,9 @@ def owner_cases(binary, driver, base):
             if label == "changed":
                 code, value = w.handover("t-a")
                 check(code == 1 and error_code(value) == "conflict", f"second owner waits on the store: {value}")
-        finally:
-            (gate / "release").touch()
-            out, _ = held.communicate(timeout=45)
+
+        behind_barrier(held, gate, label, replace_owner)
+        out = owned.collected(held).out
         check(held.returncode == 1 and b'"conflict"' in out, f"{label} owner refuses: {held.returncode} {out!r}")
         check(count(w.store, "attempts", "phase=2") == 0, f"{label} owner published nothing")
         code, value = w.handover("t-a")

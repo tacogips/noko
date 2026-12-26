@@ -64,10 +64,10 @@ class Suite:
         self.store = base / "board"
         self.store.mkdir(mode=0o700)
         os.chmod(self.store, 0o700)
-        # Every host and client that was started. close() collects them.
+        # The hosts and clients that are not collected yet. close() collects them.
         self.children = []
-        # The hosts by announced URL, and what the collected ones left.
-        self.hosts, self.left = {}, {}
+        # The hosts by announced URL, until the URL is handed to its one client.
+        self.hosts = {}
 
     def __enter__(self):
         return self
@@ -79,6 +79,19 @@ class Suite:
         """Ends and collects every child that still runs. Safe to repeat."""
         owned.reap(self.children, grace=0.0)
         self.children.clear()
+        self.hosts.clear()
+
+    def retire(self, proc):
+        """A collected child leaves the registry. One with unread output stays."""
+        if owned.collected(proc) is not None and proc in self.children:
+            self.children.remove(proc)
+
+    def communicate(self, proc, raw):
+        """Feeds and collects one child, which then leaves the registry. One
+        that does not end stays for close()."""
+        got = proc.communicate(raw, timeout=EXIT_SECONDS)
+        self.children.remove(proc)
+        return got
 
     def cli(self, *args):
         done = subprocess.run([str(self.binary), *args], capture_output=True, text=True, env=self.env, timeout=60)
@@ -209,7 +222,10 @@ class Suite:
             os.close(read_end)
         self.children.append(proc)
         bearer = secrets.token_hex(32)
-        announced = owned.announce(proc, bearer.encode() + b"\n", seconds=ANNOUNCE_SECONDS)
+        try:
+            announced = owned.announce(proc, bearer.encode() + b"\n", seconds=ANNOUNCE_SECONDS)
+        finally:
+            self.retire(proc)
         need(announced.port is not None, f"{operation} did not announce: {announced.line!r} {announced.failure}")
         url = announced.line.strip()
         self.hosts[url] = proc
@@ -217,9 +233,15 @@ class Suite:
 
     def collect(self, proc):
         """Drains and collects one host under one deadline, once."""
-        ended = self.left.pop(proc, None) or owned.settle(proc, EXIT_SECONDS)
+        ended = owned.settle(proc, EXIT_SECONDS)
+        self.retire(proc)
         need(not ended.timed_out and not ended.errors, owned.evidence("host did not end", ended))
         return ended
+
+    def hand_off(self, url):
+        """The host of an announced URL. Its one client now has the URL, so it
+        leaves the URL registry; children holds it until it is collected."""
+        return self.hosts.pop(url)
 
     def finish_host(self, proc, code=0):
         ended = self.collect(proc)
@@ -232,9 +254,12 @@ class Suite:
         body = json.dumps({"query": document, "variables": variables}).encode()
         head = (f"POST /graphql HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {bearer}\r\n"
                 f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n")
-        host = self.hosts.pop(url)
-        (reply, failure), self.left[host] = owned.drained(
-            host, lambda: one_shot.exchange(port, head.encode() + body, EXCHANGE_SECONDS), EXIT_SECONDS)
+        host = self.hand_off(url)
+        try:
+            (reply, failure), _ = owned.drained(
+                host, lambda: one_shot.exchange(port, head.encode() + body, EXCHANGE_SECONDS), EXIT_SECONDS)
+        finally:
+            self.retire(host)
         need(failure is None, f"exchange: {failure}")
         head, _, reply = reply.partition(b"\r\n\r\n")
         status = re.match(rb"HTTP/1\.[01] ([0-9]{3}) ", head)
@@ -276,11 +301,12 @@ class Suite:
             finally:
                 os.close(read_end)
             writer.start()
-            out, _ = proc.communicate((secrets.token_hex(32) + "\n").encode(), timeout=EXIT_SECONDS)
+            out, _ = self.communicate(proc, (secrets.token_hex(32) + "\n").encode())
         finally:
             # The end of the only reader lets a blocked writer return.
-            if proc is not None:
+            if proc in self.children:
                 owned.reap([proc], grace=0.0)
+                self.retire(proc)
             if writer.ident is None:
                 os.close(write_end)
             else:
@@ -306,10 +332,14 @@ class Suite:
                 client = with_fd3(self.binary, ["task", "takeover", "2", "--handover-id", "h1", "--endpoint", url],
                                   write_end, self.env)
                 self.children.append(client)
+                self.hand_off(url)
             finally:
                 os.close(write_end)
-            (out, err), self.left[proc] = owned.drained(
-                proc, lambda: client.communicate(bearer.encode() + b"\n", timeout=EXIT_SECONDS), EXIT_SECONDS)
+            try:
+                (out, err), _ = owned.drained(
+                    proc, lambda: self.communicate(client, bearer.encode() + b"\n"), EXIT_SECONDS)
+            finally:
+                self.retire(proc)
             token = pipe.read().decode()
         self.finish_host(proc)
         need(client.returncode == 0, f"takeover exit {client.returncode} {err!r}")
@@ -390,10 +420,15 @@ def request_refusals(t):
     reply = t.call("takeoverTask", stale, TAKE, good)
     need(codes(reply, "takeoverTask") == ["conflict"] and t.image() == before, "stale revision claimed")
 
-    # A client that leaves mid request spends the shot.
-    proc, _, url = t.serve("takeoverTask", take())
+    disconnected(t, take(), before)
+
+
+def disconnected(t, binding, before):
+    """A client that leaves mid request spends the shot."""
+    proc, _, url = t.serve("takeoverTask", binding)
     port = int(url.split(":")[2].split("/")[0])
     with socket.create_connection(("127.0.0.1", port), timeout=EXCHANGE_SECONDS) as s:
+        t.hand_off(url)
         s.sendall(b"POST /graphql HTTP/1.1\r\n")
     need(t.collect(proc).code in (0, 1) and t.image() == before, "disconnect")
 
@@ -463,7 +498,7 @@ def lifecycle(t):
         t.children.append(proc)
     finally:
         os.close(read_end)
-    out, _ = proc.communicate((secrets.token_hex(32) + "\n").encode(), timeout=EXIT_SECONDS)
+    out, _ = t.communicate(proc, (secrets.token_hex(32) + "\n").encode())
     need(proc.returncode == 1 and not out and t.image() == before, "mismatched binding was served")
 
     # A wrong bearer consumes the shot and changes nothing.

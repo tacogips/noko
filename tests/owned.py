@@ -21,6 +21,8 @@ import time
 LIMIT = 60.0
 # The longest line a child announces itself with, its LF included.
 LINE_LIMIT = 4096
+# How long a command that cannot be released has to end after SIGTERM.
+END_GRACE = 10.0
 # One read of a growing log.
 READ_BYTES = 4096
 URL_LINE = re.compile(rb"http://127\.0\.0\.1:([1-9][0-9]{0,4})/graphql\n")
@@ -210,9 +212,20 @@ def guarded(errors, what, action):
         return None
 
 
+def collected(process):
+    """What settle() took from this child, or None if it has not collected it.
+    A child that was only polled may still hold unread output, so it does not
+    count."""
+    return getattr(process, "collected_as", None)
+
+
 def settle(process, limit=LIMIT):
     """Drains, reaps and closes one child. Both pipes are read while it is
-    awaited, and it is killed when limit seconds pass."""
+    awaited, and it is killed when limit seconds pass. A child is collected
+    once: a later call returns the first result."""
+    first = collected(process)
+    if first is not None:
+        return first
     errors = []
     timed_out = False
     if process.stdin is not None:
@@ -238,7 +251,48 @@ def settle(process, limit=LIMIT):
     for stream in streams:
         guarded(errors, "close", stream.close)
     out, err = got or (None, None)
-    return Ended(out or b"", err or b"", process.returncode, timed_out, errors)
+    ended = Ended(out or b"", err or b"", process.returncode, timed_out, errors)
+    # A child that could not be reaped is tried again by the next caller.
+    if process.returncode is not None:
+        process.collected_as = ended
+    return ended
+
+
+@contextlib.contextmanager
+def gated(process, release, home=None, limit=LIMIT):
+    """Owns a running command that waits behind a gate. Leaving the context
+    opens the gate with release() and collects the command within limit
+    seconds, after which it is killed. A gate that could not be opened is not
+    waited for: the command is terminated at once. With home, no scripted
+    fixture of that HOME (FIXTURE_PRELUDE) survives. A failure of the body is
+    kept and carries what went wrong here. Without one, what went wrong raises
+    RaceFailed. collected(process) then has what the command left."""
+    failure = None
+    try:
+        yield
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        errors = []
+        guarded(errors, "release", release)
+        if errors:
+            [ended] = reap([process], grace=END_GRACE)
+        else:
+            ended = settle(process, limit)
+            if ended.timed_out:
+                errors.append(f"the released command did not end in {limit} seconds")
+        errors.extend(ended.errors)
+        if home is not None:
+            # A fixture whose command was ended for it would wait for its gate.
+            if errors or failure is not None:
+                guarded(errors, "stop fixtures", (home / "closed").touch)
+            guarded(errors, "fixtures", lambda: wait_unlocked(home, limit))
+        if errors:
+            what = f"gated command: {errors}, " + evidence("command", ended)
+            if failure is None:
+                raise RaceFailed(what)
+            failure.add_note(what)
 
 
 def reap(processes, grace=10.0):

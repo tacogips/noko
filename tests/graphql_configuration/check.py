@@ -308,6 +308,13 @@ def offline(store):
     return outputs
 
 
+def set_gamma(binary, root, expected):
+    """The one setter of the suite, as the lifecycle, the race and its retry
+    run it."""
+    return cli(binary, "config", "set", "run_store", "gamma", "--profile-dir", root, "--profile", "dev",
+               "--expected-revision", expected)
+
+
 def lifecycle(binary):
     store = Store(binary, image=LEGACY, init=("sibling",))
     other = Store(binary, image=LEGACY)
@@ -337,7 +344,7 @@ def lifecycle(binary):
                 for c, o, e in before_outputs]
     check(offline(store) == expected, "an offline command output changed beyond the revision")
     loc = ["--profile-dir", store.root, "--profile", "dev"]
-    code, out, err = cli(binary, "config", "set", "run_store", "gamma", *loc, "--expected-revision", "3")
+    code, out, err = set_gamma(binary, store.root, "3")
     check(code == 0 and out == "updated run_store; revision 4\n", f"set after change: exit {code}")
     check(store.bytes() == b"format=1\nrevision=4\nrun_store=gamma\nartifact_root=beta\ncolor_scheme=dark\n",
           f"set did not keep the color {store.bytes()!r}")
@@ -477,13 +484,11 @@ def two_hosts(binary):
 
 def host_and_cli(binary, attempt):
     store = Store(binary, init=("dev",))
-    setter = ["config", "set", "run_store", "gamma", "--profile-dir", store.root, "--profile", "dev",
-              "--expected-revision"]
     hosts = []
     try:
         hosts.append(store.serve("update-appearance"))
         served, command = together(hosts, lambda: ask(hosts[0], change("dark", 1)),
-                                   lambda: cli(binary, *setter, "1"))
+                                   lambda: set_gamma(binary, store.root, "1"))
     finally:
         for host in hosts:
             host.close()
@@ -492,7 +497,7 @@ def host_and_cli(binary, attempt):
         return
     if winner == "graphql":
         check(store.bytes() == b"format=1\nrevision=2\ncolor_scheme=dark\n", f"graphql winner {store.bytes()!r}")
-        code, _, _ = cli(binary, *setter, "2")
+        code, _, _ = set_gamma(binary, store.root, "2")
         check(code == 0, f"set retry: exit {code}")
     else:
         check(store.bytes() == b"format=1\nrevision=2\nrun_store=gamma\n", f"set winner {store.bytes()!r}")

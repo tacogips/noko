@@ -151,7 +151,12 @@ class Host:
             return b"", "the host was already collected"
 
         def talk():
-            reply, failure = exchange(self.port, raw, seconds, read)
+            try:
+                reply, failure = exchange(self.port, raw, seconds, read)
+            except BaseException:
+                # The drain must not wait out its deadline for a lost client.
+                self.proc.kill()
+                raise
             if failure is not None and (kill_on_failure or failure.startswith("no connection")):
                 # Ends the drain, which would otherwise wait for the child.
                 self.proc.kill()

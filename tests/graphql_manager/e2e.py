@@ -15,14 +15,10 @@ work from an older revision is checked on the production journal instead, by
 odin/managerjournal/journal_darwin_test.odin, and on the production decision by
 the stale_pending_run replay.
 """
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 from pathlib import Path
-import re
-import select
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -31,6 +27,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(ROOT / "tests"))
+import one_shot  # noqa: E402
+import owned  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -151,50 +150,44 @@ class World:
         return tuple(self.rows(f"SELECT count(*) FROM {t}")[0][0] for t in ("publications", "receipts", "inbox"))
 
 
-class Host:
+class Host(one_shot.Host):
+    """One manager host, owned from its launch."""
+
     def __init__(self, world, binary, allow, rid=7, env=None, revision=None, operand=None):
-        self.token = hashlib.sha256(os.urandom(32)).hexdigest()
         tail = ["workflow", "serve", "--manager", operand or rid, "--store", world.store, "--once", "--allow", allow]
         if allow != "read":
             tail += ["--if-revision", revision or world.runs[rid]["R"]]
         tail.append("--legacy")
-        self.proc = subprocess.Popen([str(binary), *map(str, tail)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, env={**ENV, **(env or {})}, cwd=RUN)
-        self.proc.stdin.write(self.token.encode() + b"\n")
-        self.proc.stdin.close()
-        ready = select.select([self.proc.stdout], [], [], 20)[0]
-        line = self.proc.stdout.readline().decode() if ready else ""
-        found = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", line)
-        self.port = int(found.group(1)) if found else None
+        super().__init__([str(binary), *map(str, tail)], {**ENV, **(env or {})}, RUN)
 
     def exchange(self, body, token=None):
+        """One request. Returns (status, body text) and leaves the exit status of
+        the collected host in exit, None if it did not end in time."""
         status, text = None, ""
-        if check(self.port is not None, "the host did not announce a URL"):
-            data = body.encode()
-            head = ["POST /graphql HTTP/1.1", f"Host: 127.0.0.1:{self.port}", "Content-Type: application/json",
-                    f"Content-Length: {len(data)}", f"Authorization: Bearer {token or self.token}"]
-            chunks = []
-            with socket.create_connection(("127.0.0.1", self.port), timeout=60) as s:
-                try:
-                    s.sendall("\r\n".join(head).encode() + b"\r\n\r\n" + data)
-                    while chunk := s.recv(65536):
-                        chunks.append(chunk)
-                except OSError:
-                    pass
-            header, _, payload = b"".join(chunks).partition(b"\r\n\r\n")
-            found = re.match(rb"HTTP/1\.[01] (\d{3}) ", header)
-            status, text = (int(found.group(1)) if found else None), payload.decode("utf-8", "replace")
-        try:
-            self.exit = self.proc.wait(timeout=70)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.exit = self.proc.wait()
-            check(False, "the one-shot host never exited")
-        logged = self.proc.stdout.read().decode() + self.proc.stderr.read().decode()
-        self.proc.stdout.close()
-        self.proc.stderr.close()
-        check(self.token not in text + logged, "a bearer token leaked")
+        if check(self.port is not None, f"the host did not announce a URL: {self.failure}"):
+            answer = self.send(body, token=token, seconds=60.0)
+            # An echoed bearer is such a failure too.
+            check(answer.failure is None, f"the one-shot host: {answer.failure}")
+            status, text = answer.status, answer.text
+        self.exit = self.finish()[0]
         return status, text
+
+
+def contend(writers, bodies):
+    """Launches every writer before any is sent to, then posts them at once.
+    Each is owned from its launch and all are collected on every path. Returns
+    the reply texts."""
+    hosts = []
+    try:
+        for launch in writers:
+            hosts.append(launch())
+        replies = owned.race_threads([lambda host=host, body=body: host.exchange(body)
+                                      for host, body in zip(hosts, bodies)],
+                                     limit=150, unblock=[host.proc.kill for host in hosts])
+    finally:
+        for host in hosts:
+            host.close()
+    return [text for _, text in replies]
 
 
 def post(world, binary, document, variables=None, allow=None, **host):
@@ -417,11 +410,10 @@ def fault_flow():
     # Two retry writers of one failure leave exactly one child.
     got = mutate(w, DRIVER_DEBUG, SEND, env=REFUSE, managerSessionId="m", message="race")
     check(failure(got) == ("CONTINUATION_FAILED", "comm-7-5"), f"race source {got[1]!r}")
-    hosts = [Host(w, binary, "retry") for binary in (DEBUG, SPEED)]
+    writers = [lambda binary=binary: Host(w, binary, "retry") for binary in (DEBUG, SPEED)]
     bodies = [json.dumps({"query": RETRY, "variables": {"input": w.input(
         communicationId="comm-7-5", idempotencyKey=f"race{i}")}}) for i in range(2)]
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        replies = [text for _, text in pool.map(lambda pair: pair[0].exchange(pair[1]), zip(hosts, bodies))]
+    replies = contend(writers, bodies)
     check(sum('"queued"' in r for r in replies) == 1, f"retry race {replies}")
     check(w.counts() == (6, 6, 5), f"one retry child: {w.counts()}")
 
@@ -479,11 +471,11 @@ def overflow_and_damage_flow():
 def claim_race_flow():
     # Two runs claim one public name at once. Exactly one publication results.
     w = World("claim").park(7).park(8)
-    hosts = [Host(w, binary, "send", rid=rid) for binary, rid in ((DEBUG, 7), (SPEED, 8))]
+    writers = [lambda binary=binary, rid=rid: Host(w, binary, "send", rid=rid)
+               for binary, rid in ((DEBUG, 7), (SPEED, 8))]
     bodies = [json.dumps({"query": SEND, "variables": {"input": w.input(rid, managerSessionId="m", message="mine")}})
               for rid in (7, 8)]
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        replies = [text for _, text in pool.map(lambda pair: pair[0].exchange(pair[1]), zip(hosts, bodies))]
+    replies = contend(writers, bodies)
     won = [rid for rid, text in zip((7, 8), replies) if '"accepted":true' in text]
     if not check(len(won) == 1, f"claim race {replies}"):
         return
@@ -494,9 +486,17 @@ def claim_race_flow():
     check(w.counts() == (1, 1, 1), "the losing run changed the ledger")
 
 
-for flow in (main_flow, identity_flow, command_ledger_flow, fault_flow, overflow_and_damage_flow,
-             claim_race_flow):
-    flow()
-if FAILURES:
-    sys.exit(f"graphql manager acceptance failed: {len(FAILURES)}")
-print("graphql manager acceptance ok")
+def main():
+    try:
+        for flow in (main_flow, identity_flow, command_ledger_flow, fault_flow, overflow_and_damage_flow,
+                     claim_race_flow):
+            flow()
+    finally:
+        one_shot.close_all()
+    if FAILURES:
+        sys.exit(f"graphql manager acceptance failed: {len(FAILURES)}")
+    print("graphql manager acceptance ok")
+
+
+if __name__ == "__main__":
+    main()
