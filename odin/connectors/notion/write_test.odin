@@ -839,10 +839,64 @@ bound_ids_fail_cleanly :: proc(t: ^testing.T) {
 	testing.expect(t, finished && refusals > 1, "the index never grew under a refusal")
 }
 
+// A page that cannot be kept in the index, or is there already, is not listed as
+// made.
+@(private = "file")
+a_page_is_bound_before_it_is_listed :: proc(t: ^testing.T) {
+	BODY :: `{"object":"page","id":"` + ID + `"}`
+	s: Session
+	defer session_destroy(&s)
+	p: Write_Plan
+	{
+		countdown := Countdown{backing = context.allocator}
+		progress: Progress
+		// lifetime: countdown outlives progress, destroyed at the end of this block.
+		progress.bound.allocator = {countdown_proc, &countdown}
+		defer progress_destroy(&progress)
+		_, st := receive_page(&s, &p, transmute([]u8)string(BODY), "T", &progress, false)
+		testing.expect(t, countdown.refused && st == .Memory, "the lack of memory was not reported")
+		testing.expect_value(t, sink_text(&progress.created), "")
+	}
+	progress: Progress
+	defer progress_destroy(&progress)
+	testing.expect_value(t, bind(&progress.bound, "00000000000040008000000000000001"), Status.Ok)
+	_, st := receive_page(&s, &p, transmute([]u8)string(BODY), "T", &progress, false)
+	testing.expect_value(t, st, Status.Bad_Response)
+	testing.expect_value(t, sink_text(&progress.created), "")
+}
+
+// An append answer that no later request needs keeps the ids it gives, no more
+// than were sent, and reports the memory it could not get for them.
+@(private = "file")
+unneeded_ids_are_kept :: proc(t: ^testing.T) {
+	TWO :: `{"results":[{"id":"` + ID + `"},{"id":"00000000-0000-4000-8000-000000000002"}]}`
+	list := [1]Block{{kind = "paragraph"}}
+	{
+		countdown := Countdown{backing = context.allocator}
+		bound: Bound
+		// lifetime: countdown outlives bound, deleted at the end of this block.
+		bound.allocator = {countdown_proc, &countdown}
+		defer delete(bound)
+		st := appended(transmute([]u8)string(TWO), list[:], &bound)
+		testing.expect(t, countdown.refused && st == .Memory, "the lack of memory was not reported")
+	}
+	bound: Bound
+	defer delete(bound)
+	for body in ([?]string{`{"object":"list"}`, `{"results":{}}`, `{"results":[5]}`, `{"results":[{"id":"x"}]}`}) {
+		testing.expect_value(t, appended(transmute([]u8)body, list[:], &bound), Status.Ok)
+		testing.expect_value(t, len(bound), 0)
+	}
+	testing.expect_value(t, appended(transmute([]u8)string(TWO), list[:], &bound), Status.Ok)
+	testing.expect_value(t, len(bound), 1)
+	testing.expect_value(t, bind(&bound, "00000000000040008000000000000001"), Status.Bad_Response)
+}
+
 @(test)
 write_memory_fails :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	bound_ids_fail_cleanly(t)
+	a_page_is_bound_before_it_is_listed(t)
+	unneeded_ids_are_kept(t)
 	long := strings.repeat("x", 4001, context.temp_allocator)
 	input := strings.concatenate({`{"parentId":"`, ID, `","title":"T","path":["a"],"children":[{"paragraph":{"rich_text":[{"text":{"content":"`, long,
 		`"}}],"children":[{"paragraph":{"children":[{"paragraph":{"children":[{"paragraph":{}}]}}]}}]}},{"image":{"local_file":{"path":"a.png"}}}]}`}, context.temp_allocator)

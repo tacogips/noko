@@ -39,6 +39,8 @@ MIB = 1024 * 1024
 UNKNOWN_HINT = " The change may have been made. Look in Notion before you try again."
 FAILED_TEXT = "local file upload failed"
 DISABLED_TEXT = "local file attachments are disabled"
+# The id of a page that a scripted create makes: neither ID nor OTHER_ID.
+CREATED = "00000000-0000-4000-8000-000000000003"
 
 
 class Case(base.Case):
@@ -410,7 +412,7 @@ def unreadable_children(c):
     def ensure(last):
         def script(request):
             if request["method"] == "POST":
-                return answer({"object": "page", "id": ID})
+                return answer({"object": "page", "id": CREATED})
             if "start_cursor" not in request["path"]:
                 return answer({"results": [], "has_more": True, "next_cursor": "c1"})
             return answer({"results": last, "has_more": False})
@@ -424,7 +426,8 @@ def unreadable_children(c):
         failed(r, "BAD_RESPONSE", 6, "not_sent", False)
         equal(sent, ["GET", "GET"], f"no create for {entry!r}")
     r, sent = ensure(skipped)
-    equal(r.data, {"ensurePagePath": {"createdPages": [{"id": ID, "title": "a"}], "id": ID}}, "a proven miss")
+    equal(r.data, {"ensurePagePath": {"createdPages": [{"id": CREATED, "title": "a"}], "id": CREATED}},
+          "a proven miss")
     equal(sent, ["GET", "GET", "POST"], "one create")
     r, sent = ensure([page(child_page={}), named("a")])
     equal(r.data, {"ensurePagePath": {"createdPages": [], "id": OTHER_ID}}, "a match")
@@ -702,6 +705,9 @@ def changed_siblings(c):
 
     swapped_siblings(c)
     reused_ids(c)
+    cyclic_pages(c)
+    reordered_appends(c)
+    earlier_chunk_ids(c)
 
 
 def published(c, blocks, page_size=100, before=None, change=None, appended=None):
@@ -736,6 +742,25 @@ def writes_of(server):
     return [q["path"] for q in server.requests if q["method"] == "PATCH"]
 
 
+def compact_upper(identifier):
+    """Another spelling of the same id."""
+    return identifier.replace("-", "").upper()
+
+
+def resegment(fake, root, data, number):
+    """The same texts, cut into other elements and with what Notion adds."""
+    for block in data["results"]:
+        body = block[block["type"]]
+        parts = []
+        for part in body.get("rich_text", []):
+            content = part["text"]["content"]
+            for piece in (content[:2], "", content[2:]):
+                parts.append({"type": "text", "text": {"content": piece, "link": None},
+                              "annotations": {"bold": False}, "plain_text": piece, "href": None})
+        body["rich_text"] = parts
+        body["color"] = "default"
+
+
 def refused_after(r, server, fake, root, targets, listings, label):
     """A partial BAD_RESPONSE with no repeat: exactly the appends to targets and
     that many listings were sent."""
@@ -744,6 +769,7 @@ def refused_after(r, server, fake, root, targets, listings, label):
     equal(writes_of(server), [f"/v1/blocks/{t}/children" for t in targets], f"{label}: the appends")
     equal(len([q for q in server.requests if q["method"] == "GET"]), listings, f"{label}: the listings")
     equal(fake.problems, [], f"{label}: no limit broken")
+    return e
 
 
 def swapped_siblings(c):
@@ -756,18 +782,6 @@ def swapped_siblings(c):
         if number == 1:
             outer = fake.nodes[fake.child_page(root, "T")]["children"][0]
             fake.nodes[outer]["children"].reverse()
-
-    def resegment(fake, root, data, number):
-        for block in data["results"]:
-            body = block[block["type"]]
-            parts = []
-            for part in body.get("rich_text", []):
-                content = part["text"]["content"]
-                for piece in (content[:2], "", content[2:]):
-                    parts.append({"type": "text", "text": {"content": piece, "link": None},
-                                  "annotations": {"bold": False}, "plain_text": piece, "href": None})
-            body["rich_text"] = parts
-            body["color"] = "default"
 
     for page_size in (100, 1):
         r, server, fake, root = published(c, blocks, page_size, before=swap)
@@ -831,6 +845,171 @@ def reused_ids(c):
     sent = writes_of(server)
     equal((len(sent), sent[1] == sent[2]), (3, True), "two appends to one parent")
     equal(fake.appends, [1, 79, 1], "two appends: cuts")
+
+
+def cyclic_pages(c):
+    """No lookup and no create may lead a write back to the parent or to an
+    earlier page of the path, in any spelling of its id."""
+
+    def fresh():
+        fake = Fake()
+        fake.count = 0xabcde0  # the ids get letters, so that one has other spellings
+        return fake, fake.root()
+
+    def run(operation, values, script):
+        with c.server(script=script) as server:
+            r = c.notion(operation, "-", servers={API: server}, stdin=json.dumps(values).encode())
+        return r, server
+
+    for spelling in (str, compact_upper):
+        # A lookup names the parent, the page it is listed under or one above it.
+        for path, at, named in ((["a"], 1, "root"), (["a", "b"], 2, "a"), (["a", "b"], 2, "root")):
+            fake, root = fresh()
+            a = fake.add_page(root, "a")
+            b = fake.add_page(a, "b")
+            listings = []
+
+            def lookup(request, fake=fake, listings=listings, at=at,
+                       wrong=spelling({"root": root, "a": a}[named])):
+                made = fake(request)
+                listings.append(request["path"])
+                if len(listings) != at:
+                    return made
+                data = json.loads(made["body"])
+                data["results"][0]["id"] = wrong
+                return answer(data)
+
+            r, server = run("ensurePagePath", {"parentId": root, "path": path}, lookup)
+            label = f"a lookup that names {named} again, {spelling.__name__}, {path}"
+            failed(r, "BAD_RESPONSE", 6, "not_sent", False)
+            equal([q["method"] for q in server.requests], ["GET"] * at, label)
+            equal((fake.created, fake.nodes[root]["children"], fake.nodes[a]["children"]), ([], [a], [b]), label)
+
+        # The create of T answers with the parent, with a found path page or with
+        # the page that the same command made just before.
+        for path, named in (([], "root"), (["a"], "a"), (["x"], "x"), (["x"], "root")):
+            fake, root = fresh()
+            a = fake.add_page(root, "a")
+
+            def create(request, fake=fake, root=root, named=named, a=a, spelling=spelling):
+                if request["method"] == "POST" and asked_page(request["body"])[1] == ["T"]:
+                    found = {"root": root, "a": a, "x": fake.child_page(root, "x")}[named]
+                    return answer({"object": "page", "id": spelling(found)})
+                return fake(request)
+
+            r, server = run("publishPage", {"parentId": root, "path": path, "title": "T",
+                                            "children": [paragraph("p")]}, create)
+            label = f"a create that answers {named}, {spelling.__name__}, {path}"
+            e = failed(r, "BAD_RESPONSE", 6, "partial", False)
+            made = fake.created  # the path pages that are confirmed, never T
+            equal([title for _, title in made], ["x"] if path == ["x"] else [], label)
+            equal(e["incomplete"], value(0, None, root, made, requests=0), label)
+            posts = [("POST", "/v1/pages")] * (2 if path == ["x"] else 1)
+            listing = [("GET", f"/v1/blocks/{root}/children?page_size=100")] if path else []
+            equal(request_lines(server), listing + posts, label)
+            equal((fake.tree(root), fake.tree(a)), ([], []), label + ": untouched")
+
+        # The append answer or the listing gives a pending block a path page.
+        for place, gets in (("append", 1), ("listing", 2)):
+            fake, root = fresh()
+            a = fake.add_page(root, "a")
+
+            def block_id(request, fake=fake, root=root, place=place, wrong=spelling(a)):
+                made = fake(request)
+                # The first listing is the lookup of a, below the parent.
+                wanted = (request["method"] == "PATCH" if place == "append"
+                          else request["method"] == "GET" and root not in request["path"])
+                if not wanted:
+                    return made
+                data = json.loads(made["body"])
+                data["results"][0]["id"] = wrong
+                return answer(data)
+
+            r, server = run("publishPage", {"parentId": root, "path": ["a"], "title": "T", "children": SIBLINGS},
+                            block_id)
+            page = fake.child_page(a, "T")
+            label = f"a block that is given a path page in the {place}, {spelling.__name__}"
+            e = refused_after(r, server, fake, root, [page], gets, label)
+            equal(e["incomplete"], value(1, page, root, [(page, "T")], fake.url(page)), label)
+            equal(fake.nodes[a]["children"], [page], label + ": untouched")
+
+
+def reordered_appends(c):
+    """An append answer that shows its blocks must show each at its place."""
+    names = ("Alpha", "Beta")
+    blocks = [bullet(name, *[paragraph(f"{name} tail {n}") for n in range(101)]) for name in names]
+
+    def shown(fake, data):
+        data["results"] = json.loads(json.dumps([fake.block_object(r["id"]) for r in data["results"]]))
+
+    def reverse(fake, root, data, number):
+        if len(fake.appends) == 1:
+            shown(fake, data)
+            data["results"].reverse()
+
+    def reverse_untyped(fake, root, data, number):
+        if len(fake.appends) == 1:
+            reverse(fake, root, data, number)
+            for block in data["results"]:
+                del block["type"]
+
+    def no_object(fake, root, data, number):
+        if len(fake.appends) == 1:
+            data["results"][0]["bulleted_list_item"] = 5
+
+    def no_text(fake, root, data, number):
+        if len(fake.appends) == 1:
+            data["results"][0]["bulleted_list_item"] = {}
+
+    for edit in (reverse, reverse_untyped, no_object, no_text):
+        r, server, fake, root = published(c, blocks, appended=edit)
+        page = fake.child_page(root, "T")
+        label = f"a shown append answer, {edit.__name__}"
+        e = refused_after(r, server, fake, root, [page], 0, label)
+        equal(e["incomplete"], expected_incomplete(fake, root), label)
+        equal([len(fake.nodes[i]["children"]) for i in fake.nodes[page]["children"]], [100, 100], label)
+
+    def equivalent(fake, root, data, number):
+        shown(fake, data)
+        resegment(fake, root, data, number)
+
+    for edit in (equivalent, None):
+        r, server, fake, root = published(c, blocks, appended=edit)
+        label = "shown in other segments" if edit else "ids alone"
+        equal(r.code, 0, f"{label}: {r.out[:600]!r} {fake.problems}")
+        equal(fake.tree(fake.child_page(root, "T")), normalize(blocks), label)
+        equal((fake.appends, len(writes_of(server))), ([2, 1, 1], 3), label)
+
+
+def earlier_chunk_ids(c):
+    """The ids of a chunk that needs none are still no other block's."""
+    # Bytes make the cut, as in large: Alpha and 79 code blocks, then the last
+    # code block and Beta, which keeps 100 children and appends one later.
+    code = {"type": "code", "code": {"language": "x" * 4962}}
+    blocks = [bullet("Alpha")] + [code] * 80 + [bullet("Beta", *[paragraph(f"beta {n}") for n in range(101)])]
+
+    r, server, fake, root = published(c, blocks)
+    equal(r.code, 0, f"clean: {r.out[:600]!r} {fake.problems}")
+    equal(fake.appends, [80, 2, 1], "clean: cuts")
+    equal(fake.tree(fake.child_page(root, "T")), normalize(blocks), "clean: tree")
+
+    for spelling in (str, compact_upper):
+        first = []
+
+        def reused(fake, root, data, number, first=first, spelling=spelling):
+            if len(fake.appends) == 1:
+                first.append(data["results"][0]["id"])
+            elif len(fake.appends) == 2:
+                data["results"][1]["id"] = spelling(first[0])
+
+        r, server, fake, root = published(c, blocks, appended=reused)
+        page = fake.child_page(root, "T")
+        label = f"the id of an earlier chunk, {spelling.__name__}"
+        e = refused_after(r, server, fake, root, [page, page], 0, label)
+        equal(e["incomplete"], expected_incomplete(fake, root), label)
+        equal(fake.appends, [80, 2], label + ": cuts")
+        roots = fake.nodes[page]["children"]
+        equal([len(fake.nodes[roots[at]]["children"]) for at in (0, -1)], [0, 100], label)
 
 
 DEFERRED = {"bulleted_list_item": {"rich_text": [], "children": [
@@ -1096,7 +1275,7 @@ def echo(c):
         return answer({"code": "validation_error", "message": "m"}, 400)
 
     with c.server(script=script) as server:
-        r = c.notion("publishPage", arguments(parentId=ID, title="T", children=[paragraph("a")]),
+        r = c.notion("publishPage", arguments(parentId=OTHER_ID, title="T", children=[paragraph("a")]),
                      servers={API: server})
     proven = request_lines(server) == CREATE_THEN_APPEND
     e = failed(r, "REFUSED", 6, "partial", False, "partial_hidden" if proven else None)
@@ -1119,7 +1298,7 @@ def two_tokens(c):
             return answer({})
 
         with c.server(script=script) as server:
-            r = c.notion("publishPage", arguments(parentId=ID, title="T", children=[paragraph("a")]),
+            r = c.notion("publishPage", arguments(parentId=OTHER_ID, title="T", children=[paragraph("a")]),
                          servers={API: server})
             sent = server.header_values("authorization")
             proven = request_lines(server) == CREATE_THEN_APPEND
@@ -1547,7 +1726,7 @@ def echo_driver(commits=True, fails=True):
             return rejected("REFUSED", 6, outcome="refused", retryable=False,
                             providerMessage="token [redacted] refused")
         if commits:
-            create_page(server.ask, ID, "T")
+            create_page(server.ask, OTHER_ID, "T")
         if fails:
             append_blocks(server.ask, ID, [paragraph("a")])
         return rejected("REFUSED", 6, outcome="refused", retryable=False)
