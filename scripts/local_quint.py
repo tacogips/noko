@@ -9,6 +9,7 @@ requested invariant; infrastructure failures never count as reachability.
 
 Importable by any suite: `from local_quint import verify`. Standard library
 only, no shell, no network beyond the owned loopback endpoint."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,10 @@ CHECKOUT = Path(__file__).resolve().parents[1]
 
 _USED_PORTS = set()
 _LOCK = threading.Lock()
+_GUARDED = threading.Event()  # the handlers are installed
+_HELD = threading.Event()  # the main thread is inside _run
+_STOPPED = []  # the signals that told this process to stop
+POLL = 0.2  # seconds between looks at _STOPPED
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 SAFE_OK = re.compile(r"^\[ok\] No violation found \((\d+)ms\)\.$")
@@ -186,29 +191,126 @@ def _inside(path, parent):
     return path == parent or parent in path.parents
 
 
+@contextmanager
+def stop_on_signal():
+    """End owned checkers when this process is told to stop.
+
+    A checker runs in its own session, so a signal to this process never
+    reaches it. The handler records the signal: every `_run` sees that, ends its
+    group and launches nothing more. It then exits with 128 + signal, at once or,
+    while the main thread itself runs a checker, when that block is left. Use it
+    on the main thread around a pool that calls `verify`; `verify` uses it itself
+    when it runs on the main thread."""
+    if threading.current_thread() is not threading.main_thread() or _GUARDED.is_set():
+        yield
+        return
+    previous = {}
+
+    def stop(number, _):
+        _STOPPED.append(number)
+        if not _HELD.is_set():
+            raise SystemExit(128 + number)
+
+    _GUARDED.set()
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            previous[sig] = signal.signal(sig, stop)
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        _GUARDED.clear()
+    if _STOPPED:
+        raise SystemExit(128 + _STOPPED[0])
+
+
+def _group_exists(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Darwin can report EPERM for a group that has just lost its last
+        # member. Read the process table before treating the group as gone.
+        groups = subprocess.run(["/bin/ps", "-axo", "pgid="], check=True, capture_output=True,
+                                text=True, timeout=5).stdout.split()
+        return str(pgid) in groups
+    return True
+
+
+def _wait_group(proc, seconds):
+    end = time.monotonic() + seconds
+    while True:
+        proc.poll()
+        if not _group_exists(proc.pid):
+            proc.wait()
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(POLL)
+
+
+def _end_group(proc):
+    for sig, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 10)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            proc.wait(timeout=grace)
+            return
+        except PermissionError:
+            if _group_exists(proc.pid):
+                raise
+            proc.wait(timeout=grace)
+            return
+        if _wait_group(proc, grace):
+            return
+    raise RuntimeError(f"checker process group {proc.pid} did not exit")
+
+
 def _run(argv, cwd, log, timeout):
     """Supervise one owned process group to exit; returns (code, timed_out, error)."""
+    if threading.current_thread() is not threading.main_thread():
+        return _supervise(argv, cwd, log, timeout)
+    _HELD.set()
+    try:
+        return _supervise(argv, cwd, log, timeout)
+    finally:
+        _HELD.clear()
+
+
+def _supervise(argv, cwd, log, timeout):
     with log.open("x") as output:
+        if _STOPPED:
+            return None, False, "stopped by a signal before launch"
         try:
+            # macOS Java otherwise follows the user's preferred language.
+            # Keep diagnostics in the language required by classify.
+            env = {**os.environ, "LC_ALL": "en_US.UTF-8", "LANG": "en_US.UTF-8",
+                   "JAVA_TOOL_OPTIONS": "-Duser.language=en -Duser.country=US"}
             proc = subprocess.Popen(argv, stdout=output, stderr=subprocess.STDOUT, cwd=cwd,
-                                    start_new_session=True, shell=False)
+                                    env=env, start_new_session=True, shell=False)
         except OSError as error:
             return None, False, f"{type(error).__name__}: {error}"
+        end = time.monotonic() + timeout
+        code = None
         try:
-            return proc.wait(timeout=timeout), False, None
-        except subprocess.TimeoutExpired:
-            for sig in (signal.SIGTERM, signal.SIGKILL):
+            while not _STOPPED and time.monotonic() < end:
                 try:
-                    os.killpg(proc.pid, sig)
-                except ProcessLookupError:
-                    break
-                try:
-                    proc.wait(timeout=10)
+                    code = proc.wait(timeout=max(0, min(POLL, end - time.monotonic())))
                     break
                 except subprocess.TimeoutExpired:
                     continue
-            proc.wait()
-            return None, True, None
+            # A Quint leader can exit before its solver. Preserve its verdict
+            # only after the entire owned process group has disappeared.
+            needs_cleanup = code is None or _STOPPED or not _wait_group(proc, POLL)
+        except BaseException:
+            _end_group(proc)
+            raise
+        if needs_cleanup:
+            _end_group(proc)
+        if _STOPPED:
+            return None, False, "stopped by a signal"
+        return code, code is None, None
 
 
 def verify(model, invariant, depth, expect, work_root, evidence, step, sink=None, timeout=DEFAULT_TIMEOUT,
@@ -239,7 +341,8 @@ def verify(model, invariant, depth, expect, work_root, evidence, step, sink=None
         cwd = Path(tempfile.mkdtemp(prefix=f"quint-{step}-{attempt}.", dir=work_root))
         log = evidence / f"{step}-attempt{attempt}.log"
         started = time.monotonic()
-        code, timed_out, error = _run(argv_builder(model, invariant, depth, port), cwd, log, timeout)
+        with stop_on_signal():
+            code, timed_out, error = _run(argv_builder(model, invariant, depth, port), cwd, log, timeout)
         ended = time.monotonic()
         text = log.read_text(errors="replace")
         ran = (cwd / "_apalache-out").is_dir() and any((cwd / "_apalache-out").iterdir())

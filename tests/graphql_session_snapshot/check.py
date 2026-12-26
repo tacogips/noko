@@ -21,6 +21,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import secrets
 import sys
 import tempfile
 import time
@@ -176,7 +177,10 @@ class Fixtures:
         parent = workflow("parent", "pass")
         parent["steps"].append({"id": "after", "nodeId": "last"})
         parent["transitions"].append({"fromStepId": "end", "target": {"kind": "local", "toStepId": "after"}})
+        # A child starts at a pass; its second step may be a literal.
         child = workflow("child", "pass")
+        child["entryStepId"] = "end"
+        child["transitions"] = [{"fromStepId": "end", "target": {"kind": "local", "toStepId": "start"}}]
         code, _, err = cli(self.binary, ["workflow", "run-child", "--store", store, "--run-id", 8, "--max-steps", 6,
                                          self.document("parent", parent), self.document("child", child)])
         check(code == 0, f"family run: {code} {err!r}")
@@ -197,9 +201,12 @@ class Fixtures:
             "nodes": [{"id": "seed", "kind": "literal", "text": PROMPT_SENTINEL}, {"id": "ag", "kind": "agent"}],
             "steps": [{"id": "start", "nodeId": "seed"}, {"id": "a", "nodeId": "ag"}],
             "transitions": [{"fromStepId": "start", "target": {"kind": "local", "toStepId": "a"}}]})
+        model_config = dirs["home"] / "model.conf"
+        model_config.write_text(secrets.token_hex(8))
+        model_config.chmod(0o600)
         p = spawn(self.binary, ["workflow", "run", "--store", store, "--run-id", run_id, "--max-steps", 5,
                                 "--deadline-ms", 60000, "--authorize-launch", "--claude", exe, "--workdir", dirs["wd"],
-                                "--home", dirs["home"], "--model", "m-1", "--stall-seconds", 60,
+                                "--home", dirs["home"], "--model", model_config.read_text(), "--stall-seconds", 30,
                                 "--max-replacements", 1, wf])
         mark = dirs["record"] / "mark-1-started"
         end = time.monotonic() + 30

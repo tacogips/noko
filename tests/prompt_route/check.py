@@ -350,13 +350,17 @@ def cli_routes(out, mode, exe):
 def canary_scan(out):
     canaries = (corpus.PARENT_CANARY, corpus.REPLACEMENT_CANARY)
     stores = [out / "work"]
-    for mode in check_modes.select(("none", "speed")):
-        stores += sorted((out / f"cli-{mode}").glob("*/store"))
+    modes = check_modes.select(("none", "speed"))
+    for mode in modes:
+        per_mode = sorted((out / f"cli-{mode}").glob("*/store"))
+        require(len(per_mode) == 2 and all(any(p.is_file() for p in store.rglob("*")) for store in per_mode),
+                f"{mode}: expected two stores with files")
+        stores += per_mode
     files = [p for s in stores for p in s.rglob("*") if p.is_file() and p.name != "source"]
     blobs = [p.read_bytes() for p in files] + list(corpus.oracle.outputs)
     # corpus.log is the wire oracle input. Every other log is scanned.
     blobs += [p.read_bytes() for p in out.rglob("*.log") if p.name != "corpus.log"]
-    require(len(stores) == 5 and files, f"nothing to scan: stores={len(stores)} files={len(files)}")
+    require(len(stores) == 1 + 2 * len(modes) and files, f"nothing to scan: stores={len(stores)} files={len(files)}")
     for canary in canaries:
         seeded = corpus.oracle.escaped(canary).encode()
         require(corpus.oracle.leaks(blobs + [b"x" + seeded], canary), "the seeded leak was missed")

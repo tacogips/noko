@@ -5,7 +5,7 @@ package main
 // exported diagnostic.
 
 import runhost "../../../odin/runhost"
-import sd "../../../odin/sessiondirectory"
+import "../../../odin/sessiondirectory"
 
 main :: proc() {
 	_ = runhost.session_directory_observed
@@ -13,6 +13,6 @@ main :: proc() {
 	_ = runhost.directory_scan
 	_ = runhost.directory_parse
 	_ = runhost.directory_final_check
-	_ = sd.row_before
-	_ = sd.row_matches
+	_ = sessiondirectory.row_before
+	_ = sessiondirectory.row_matches
 }

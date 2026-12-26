@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 
@@ -127,12 +128,24 @@ def main():
     commit, dirty = git("rev-parse", "HEAD"), bool(git("status", "--porcelain"))
     logs = Path(tempfile.mkdtemp(prefix="checks.", dir=os.path.realpath(ROOT / ".raven")))
     results = {}
+    report_lock = threading.Lock()
+    user_dir = Path.home()
+    check_env = os.environ.copy()
+    for variable, xdg, default in (
+        ("MISE_DATA_DIR", "XDG_DATA_HOME", ".local/share"),
+        ("MISE_CACHE_DIR", "XDG_CACHE_HOME", ".cache"),
+        ("MISE_STATE_DIR", "XDG_STATE_HOME", ".local/state"),
+    ):
+        check_env.setdefault(variable, str(Path(os.environ.get(xdg) or user_dir / default) / "mise"))
+    check_env.setdefault("ODIN_BUILD_ROOT", str(user_dir / ".builds/odin"))
 
-    def report(finished):
+    def report(finished, status=None):
         data = {"commit": commit, "dirty": dirty, "all": args.all, "finished": finished, "logs": str(logs),
                 "time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
                 "failed": sorted(n for n, r in results.items() if r["outcome"] != "passed"),
                 "results": dict(sorted(results.items()))}
+        if status is not None:
+            data["runnerExit"] = status
         if args.report:
             args.report.parent.mkdir(parents=True, exist_ok=True)
             part = args.report.with_name(args.report.name + ".part")
@@ -142,18 +155,31 @@ def main():
 
     with pool.Control() as control:
         print(f"shared builds: {' '.join(builds)}", flush=True)
-        with open(logs / "builds.log", "wb") as log:
+        build_log = logs / "builds.log"
+        build_started = time.monotonic()
+        build_exit = 0
+        if builds:
             # One mise call, so that a build shared by several tasks runs once.
             command = ["mise", "run", "--jobs", "1"]
             for index, name in enumerate(builds):
                 command += ([":::"] if index else []) + [name]
-            done = subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
-        if done.returncode:
+            with build_log.open("wb") as log:
+                done = subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            build_exit = pool.exit_status(done.returncode)
+        if build_exit:
             print(f"shared builds failed, see {logs}/builds.log", flush=True)
             for name in checks:
                 results[name] = {"outcome": "not run", "log": str(logs / "builds.log"), "seconds": 0}
-            report(True)
+            results["shared builds"] = {"outcome": "failed", "log": str(build_log), "exit": build_exit,
+                                        "seconds": round(time.monotonic() - build_started)}
+            report(True, 1)
             return 1
+        if "verify:packages" in builds:
+            results["verify:packages"] = {"outcome": "passed", "log": str(build_log), "exit": 0,
+                                          "seconds": round(time.monotonic() - build_started)}
+        if (ROOT / ".raven").is_symlink():
+            check_env.setdefault("RAVEN_BUILD_ROOT", str((ROOT / ".raven").resolve().parent))
+        quint_tools = user_dir / ".quint"
 
         def job(name):
             scratch = tempfile.mkdtemp(prefix="run.", dir=odin_paths_root)
@@ -161,17 +187,29 @@ def main():
 
             def action():
                 started, outcome = time.monotonic(), "failed"
+                status = None
                 slot = take_slot(control)
                 started = time.monotonic()
                 try:
+                    home = Path(scratch) / "home"
+                    home.mkdir(mode=0o700)
+                    # Reuse installed tools without copying application configuration.
+                    for pattern in ("rust-evaluator-v*", "apalache-dist-*"):
+                        for installed in quint_tools.glob(pattern):
+                            shutil.copytree(installed, home / ".quint" / installed.name)
+                    env = dict(check_env, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+                               XDG_DATA_HOME=str(home / ".local/share"), XDG_STATE_HOME=str(home / ".local/state"),
+                               XDG_CACHE_HOME=str(home / ".cache"))
                     with open(log, "wb") as out:
-                        status = pool.call(["mise", "run", "--skip-deps", name], cwd=str(ROOT), stdout=out,
+                        status = pool.call(["mise", "run", "--skip-deps", name], cwd=str(ROOT), env=env, stdout=out,
                                            stderr=subprocess.STDOUT, timeout=args.timeout)
                     outcome = "passed" if status == 0 else "failed"
-                    return pool.exit_status(status)
+                    status = pool.exit_status(status)
+                    return status
                 except subprocess.TimeoutExpired:
                     outcome = "timed out"
-                    return 124
+                    status = 124
+                    return status
                 except pool.Stopped:
                     outcome = "stopped"
                     raise
@@ -179,9 +217,11 @@ def main():
                     slot.close()
                     subprocess.run(["chmod", "-R", "u+rwX", scratch], stderr=subprocess.DEVNULL)
                     shutil.rmtree(scratch, ignore_errors=True)
-                    results[name] = {"outcome": outcome, "log": str(log), "seconds": round(time.monotonic() - started)}
-                    print(f"{len(results)}/{len(checks)} {name} {outcome} {results[name]['seconds']}s", flush=True)
-                    report(False)
+                    elapsed = round(time.monotonic() - started)
+                    with report_lock:
+                        results[name] = {"outcome": outcome, "log": str(log), "exit": status, "seconds": elapsed}
+                        print(f"{name} {outcome} {elapsed}s", flush=True)
+                        report(False)
 
             inside = tuple(n for n in needs(table, name) if n in checks)
             return pool.Job(name, action, inside, temp=scratch)
@@ -191,8 +231,8 @@ def main():
         outcome = pool.run_jobs([job(n) for n in checks], args.jobs, control, keep_going=True)
     for name in checks:
         results.setdefault(name, {"outcome": "not run", "log": "", "seconds": 0})
-    data = report(True)
-    print(f"{len(checks) - len(data['failed'])} of {len(checks)} passed at {commit[:12]}"
+    data = report(True, outcome.status)
+    print(f"{len(results) - len(data['failed'])} of {len(results)} passed at {commit[:12]}"
           f"{' with local changes' if dirty else ''}")
     for name in data["failed"]:
         print(f"  {results[name]['outcome']}: {name}  {results[name]['log']}")

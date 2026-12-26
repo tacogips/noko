@@ -118,7 +118,7 @@ def session_reads(binary, fx):
 
     mode = ["--session-views", rid, "--store", store, "--once", "--allow", "progress"]
     _, body = serve(binary, store, mode, post("{ sessionProgress { code view { status } } }"))
-    check(error_code(body) == "VALIDATION", f"views profile widened: {body}")
+    check(error_code(body) == "UNKNOWN_FIELD", f"views profile widened: {body}")
     mode = ["--session-activity", rid, "--store", store, "--once", "--allow", "progress"]
     status, body = serve(binary, store, mode, post("{ sessionProgress { code view { sessionId status createdAt } } }"))
     check(status == 200 and json.loads(body)["data"]["sessionProgress"] ==

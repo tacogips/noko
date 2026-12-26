@@ -123,6 +123,14 @@ make_run :: proc(runs: string, run_id: u64) -> bool {
 
 // Append one real journal record. With cancel the run becomes terminal.
 advance_run :: proc(runs: string, run_id: u64, cancel: bool) -> bool {
+	// The terminal case first leaves a durable reservation behind. Its next
+	// owner has to commit recovery before it can publish the cancellation.
+	if cancel && !append_fixture_step(runs, run_id, false) {return false}
+	return append_fixture_step(runs, run_id, cancel)
+}
+
+@(private)
+append_fixture_step :: proc(runs: string, run_id: u64, cancel: bool) -> bool {
 	fd := open_directory(runs)
 	if fd < 0 {return false}
 	defer posix.close(posix.FD(fd))
@@ -145,6 +153,20 @@ advance_run :: proc(runs: string, run_id: u64, cancel: bool) -> bool {
 	scratch := b if head == a else a
 	sample := rs.Sample{now_ms = 1, cancel = cancel}
 	command := rs.Command{event = {op = .Reserve}}
+	fenced := rs.prepare(head, plan, header.identity, stamp.revision, sample, command, scratch)
+	if fenced.status != .Prepared {return false}
+	refused, _ := runstore.append(&owner, token, stamp, head, binding, sample, command, fenced.record, nil, nil, scratch)
+	if refused.status.reason != .Invalid {return false}
+	// A new owner of a live run may append only after recovery lifts its fence.
+	recovered, current := runstore.recover(&owner, token, stamp, head, binding, rs.Sample{now_ms = 1}, scratch)
+	if recovered.status.reason != .None {return false}
+	if cancel {
+		if recovered.outcome != .Committed || current.revision != stamp.revision + 1 {return false}
+		head, scratch = scratch, head
+	} else if recovered.outcome != .Idle || current != stamp {
+		return false
+	}
+	stamp = current
 	decision := rs.prepare(head, plan, header.identity, stamp.revision, sample, command, scratch)
 	if decision.status != .Prepared {return false}
 	saved, _ := runstore.append(&owner, token, stamp, head, binding, sample, command, decision.record, nil, nil, scratch)

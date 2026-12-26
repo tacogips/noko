@@ -8,6 +8,7 @@ once. Complete logs and traces stay under .raven. No network or user data.
 """
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
@@ -31,9 +33,10 @@ CONSUMER_TESTS = tuple("consumer." + n for n in (
     "expiry_boundaries", "subject_limits", "desk_confirms_only_the_shown_subject", "desk_sends_once",
     "desk_restores_the_terminal", "timeline_reads", "proposals_listed", "proposals_absent_and_unsafe"))
 WITNESSES = 7
-SEEDS = range(1, 9)
+SEEDS = range(8)
 PTY_CASES = 11
-LIMIT = 3600
+LIMIT = 900  # seconds for one build or tool
+TEST_LIMIT = 120  # seconds for one built test binary, which takes well below one
 PRINT = threading.Lock()
 
 # name, file below odin/, production text, replacement, witness, differing
@@ -76,16 +79,17 @@ def main():
         require(shutil.which(tool), f"missing pinned tool {tool}")
     evidence = Path(tempfile.mkdtemp(prefix="tui-topics.", dir=ROOT / ".raven"))
     work = Path(tempfile.mkdtemp(prefix="tui-topics-bin.", dir=scratch))
-    print("evidence", evidence.relative_to(ROOT), flush=True)
+    print("evidence", evidence.relative_to(ROOT), "initial load", os.getloadavg(), flush=True)
 
-    def execute(name, argv, cwd):
+    def execute(name, argv, cwd, limit=LIMIT):
         log = evidence / (name + ".log")
+        started = time.monotonic()
         with log.open("x") as output:
             code = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
-                                  timeout=LIMIT, cwd=cwd).returncode
+                                  timeout=limit, cwd=cwd).returncode
         text = log.read_text(errors="replace")
         with PRINT:
-            print(name, "exit", code, log.relative_to(ROOT), flush=True)
+            print(name, "exit", code, f"in {time.monotonic() - started:.2f}s", log.relative_to(ROOT), flush=True)
         return code, text
 
     def run(name, argv, expect_fail=False, cwd=ROOT):
@@ -118,6 +122,8 @@ def main():
         tree.mkdir()
         shutil.copytree(ROOT / "odin", tree / "odin", ignore=shutil.ignore_patterns(".raven", "*.bin"), symlinks=True)
         (tree / "vendor").symlink_to(ROOT / "vendor")
+        # Test builds load the fixtures of imported packages.
+        (tree / "examples").symlink_to(ROOT / "examples")
         shutil.copytree(HERE / test_dir, tree / "tests/tui_topics" / test_dir)
         source = tree / "odin" / file
         production = source.read_text()
@@ -142,7 +148,7 @@ def main():
                 "odin", "build", tree / "tests/tui_topics/consumer", "-build-mode:test", check_modes.tool(),
                 "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1", native_tests.STATE_LOG,
                 f"-out:{binary}"], cwd=tree)
-            code, text = execute("mutant-" + name, [binary, f"-tests:consumer.{test}"], ROOT)
+            code, text = execute("mutant-" + name, [binary, f"-tests:consumer.{test}"], ROOT, TEST_LIMIT)
             judged("mutant " + name, native_tests.failed_only, "consumer." + test, code, text)
 
     def model():
@@ -155,12 +161,16 @@ def main():
         require(len(witnesses) == WITNESSES, f"expected {WITNESSES} witness traces, found {len(witnesses)}")
         run("quint-safe", ["quint", "run", MODEL, "--backend", "rust", "--invariant=safe", "--max-samples=1000",
                            "--max-steps=20", "--seed=12345", "--verbosity=1"])
-        for seed in SEEDS:
-            run(f"quint-seed-{seed}", ["quint", "run", MODEL, "--backend", "rust", "--invariant=safe",
-                                       "--max-samples=1", "--max-steps=20", f"--seed={seed}", "--out-itf",
-                                       keep / f"seed-{seed}.itf.json"])
+        # One process writes every seeded trace: {seq} counts from zero.
+        run("quint-seeds", ["quint", "run", MODEL, "--backend", "rust", "--invariant=safe",
+                            f"--max-samples={len(SEEDS)}", f"--n-traces={len(SEEDS)}", "--max-steps=20", "--seed=1",
+                            "--verbosity=1", "--out-itf", keep / "seed-{seq}.itf.json"])
         seeded = sorted(keep.glob("seed-*.itf.json"))
         require(len(seeded) == len(SEEDS), "a seeded trace is missing")
+        runs = [json.loads(p.read_text())["states"] for p in seeded]
+        require(all(len(states) == 21 for states in runs), "a seeded trace is short")
+        states = {json.dumps(states, sort_keys=True) for states in runs}
+        require(len(states) == len(SEEDS), "two seeded traces are equal")
         clean = work / "replay-clean"
         run("replay-build", ["odin", "build", HERE / "replay", "-vet", "-vet-packages:main,tuicontrol",
                              check_modes.tool(), f"-out:{clean}"])

@@ -1,13 +1,13 @@
 # noko-p3-sessions: repair session, handover and prompt checks after the first full run
 
-Base commit `477e42b`. The first full run (`run1`, 2026-12-25/26) left the tasks below red.
-"Seen" means a command was run for this design. "Prototype" means the change was compiled and run in a
-scratch clone of this commit; nothing was applied to the checkout. "Not run" is said where it holds.
+Completion base `0e1bb7ab678973dfb08faaa6069db1379ceba574`. The handover records this design as approved.
+This revision checks it against that base. Neither completion review report exists yet.
+All “Seen”, timings and prototype results below are historical observations from the design at
+`477e42b`. They give no passing evidence for this checkout. No product checks were run for this design refresh.
 
-All prototype changes are in one patch that applies cleanly to `477e42b`:
-`docs/migration/patches/noko-p3-sessions.patch` (35 files, SHA-256
-`fe707222de458f1be1bf06a1e1c790ab4caf57a99a7ba885d7bd55c18637a98a`). Section 9 lists every edit, so the
-patch is a convenience and not a dependency.
+The 35-file [scratch patch](patches/noko-p3-sessions.patch) has SHA-256
+`fe707222de458f1be1bf06a1e1c790ab4caf57a99a7ba885d7bd55c18637a98a`.
+It still fits the source text. Section 9 gives the disposition of its changes. It omits both task edits and most of section 7.
 
 ## 1. Verdicts
 
@@ -17,7 +17,7 @@ patch is a convenience and not a dependency.
 | 1b | the same, hidden: an open question is reported as out of budget | **product** | `a89b738` compares the clock with a relative budget |
 | 1c | the same, hidden: "one committed seed result" | check | `354e3e6` stopped storing literal results, on purpose |
 | 2a | `verify:prompt-stress`, `cancel-damaged` | check (race) | `a89b738` |
-| 2b | `verify:prompt-stress` always exits 1 | open work, closed here | `a89b738` |
+| 2b | `verify:prompt-stress` always exits 1 | incomplete check, open until §7 passes | `a89b738` |
 | 3a | `verify:graphql-session-snapshot`, family run | check | rule of `d14faa7`, enforced by `ef81a12` |
 | 3b | the same, hidden: `--stall-seconds 60` | check | `b334cd8` requires stall < deadline |
 | 4 | `verify:session-activity-delivery` | check | `a89b738`; never right |
@@ -41,8 +41,7 @@ patch is a convenience and not a dependency.
 | S4 | sibling: `verify:tui-list`, mutant build | check | mirror without `examples` |
 | S5 | sibling: `verify:graphql-runtime-catalog`, import | check | `79aa8ae`, same as 10b |
 
-S1 and S2 may also be touched by `noko-p3-commands`. The change is one statement in each file; on a merge
-keep either copy.
+This slice owns S1, S2, provider launch and both TUI mirrors. S3 is historical context only. All Gmail work belongs to proofs.
 
 ## 2. User journey
 
@@ -64,7 +63,15 @@ the budget. After this slice, list, lookup and answer work, and a damaged or sta
   (`odin/flowcore/machine.odin:290`). On a machine up for ten days the comparison is always false.
 * `tests/task_handover_packets/check.py:687` wants a file that holds the literal's text `go`. Since
   `354e3e6` only agent and command results are files; a literal is replayed from the frozen `source`,
-  whose substitution the same test already refuses.
+  whose substitution the same test already refuses. See `odin/runhost/coordinator.odin:298–311`,
+  where only a payload required by `rs.record_payload` is staged.
+* Preserve `tests/task_handover_packets/check.py:301–318,557–606` as the end-to-end regression.
+  Require bind, request, seal and lookup success, the exact three parked IDs and question texts,
+  unchanged flags after a foreign answer, and true and false answers affecting only their matching
+  occurrences on CLI and loopback. Check sealed packet stability, busy refusal during the gated worker,
+  and disappearance only on completion. Count exactly two result paths before comparing bytes
+  (a dictionary alone collapses duplicates). Hide and restore each separately in a finally block.
+  Keep the GraphQL answer task as an independent public-path check.
 
 Prototype: the complete suite prints "implemented cases passed".
 
@@ -77,18 +84,18 @@ yet, so the cancel rightly succeeds. The cancel marker itself is only placed aft
 history was verified. The test must damage an image that the parked head already names, after the owner
 came to rest. Prototype: 6 of 6 runs pass.
 
-The task ends with an unconditional `exit 1` until the eight outstanding observations in
+`mise.toml:3571–3572` ends the task with an unconditional `exit 1` until the eight outstanding observations in
 `docs/migration/noko-prompt-stress.md` have assertions. Section 7 defines them.
 
 ### 3.3 Snapshot, activity, handover (3, 4, 5)
 
-* A family child must start at a pass and may end in a literal. The fixture had it the other way round.
+* `tests/graphql_session_snapshot/check.py:179–182,201–202` violates `odin/runstate/family.odin:90–94` and `odin/runprogress/policy.odin:41`. A family child must start at a pass and may end in a literal. The fixture had it the other way round.
   Behind it, `--stall-seconds 60` with a 60000 ms deadline is a usage error. Prototype: 819 checked,
   0 failures.
-* The GraphQL library answers an unknown field with `UNKNOWN_FIELD` since its first version `12cc117`. The
-  test expected `VALIDATION`. The two typed-key cases stay `VALIDATION`. Prototype: 150 checked, 0 failures.
+* At `tests/session_activity_delivery/check.py:121` the views profile lacks the entire field. The GraphQL library answers an unknown field with `UNKNOWN_FIELD` since its first version `12cc117`. The
+  test expected `VALIDATION`. See `vendor/odin-graphql/graphql/tests/single_test.odin:93–95`. The two typed-key cases stay `VALIDATION`. Prototype: 150 checked, 0 failures.
 * After a process reopens a live run, the store refuses appends until `runstore.recover` lifts the fence.
-  The fixture appended directly. Prototype: consumer ok, 497 checks.
+  The fixture appended directly at `tests/sessionhandover/fixture/fixture_darwin.odin:143–150`. Only successful revalidation or a committed recovery clears the fence (`odin/runstore/recover_darwin.odin:19–41`). Prototype: consumer ok, 497 checks.
 
 ### 3.4 Provider transport and the block-scope fault (6, S1, S2, S3)
 
@@ -105,7 +112,7 @@ finds the one-line form; `odin/nodecatalog/local/load_darwin.odin:44` has it ove
 
 ### 3.5 Run identity (7)
 
-The audit wants every open and stat of the two store packages to go through the counting wrappers. Eight
+`tests/run_identity/check.py:573–584` checks the calls listed in §9.5. The audit wants every open and stat of the two store packages to go through the counting wrappers. Eight
 files call `posix` directly. They are product faults: the zero-open evidence cannot see them. A few calls work on paths
 outside the run store and cannot use the directory wrappers. They were red too; the check now
 names each by file, exact text and exact count, and nothing else is accepted. Prototype: 105767 checks pass.
@@ -121,13 +128,13 @@ names each by file, exact text and exact count, and nothing else is accepted. Pr
 * `tests/noko_simulation.py` shadows `scripts/noko_simulation.py` when `tests` is first on the path, and then
   imports itself. Seen: `graphql_admin_configuration` and `graphql_runtime_catalog` fail,
   `graphql_work_control` imports before it adds `tests` and works.
-* The compiler names a missing symbol by the import alias, so the probe that aliases `sessiondirectory` as `sd`
+* `tests/session_directory/probe_private/main.odin:8,16–17` and `tests/session_directory/check.py:69–80,405–410` need separate repairs. The compiler names a missing symbol by the import alias, so the probe that aliases `sessiondirectory` as `sd`
   never prints the expected text. Behind it, a question fixture uses a `pass` worker, which
   `odin/flowcore/question.odin:127` refuses. Prototype: 559 conditions, 0 failures.
 
 ### 3.7 The two slow tasks (11)
 
-**tui-topics.** `desk_sends_once` never ends: its script leaves a draft open, the fake reader then answers `q`
+**tui-topics.** See `tests/tui_topics/consumer/consumer_test.odin:214,304–305`, `tests/tui_topics/check.py:36,120,158` and `tests/tui_list/check.py:99`. `desk_sends_once` never ends: its script leaves a draft open, the fake reader then answers `q`
 forever, and `q` is text in a draft. The step limit of 3600 s is above the task limit of 1800 s, so it waited
 without a useful bound. The model part started one process per seed. A third fault was
 hidden: the mutant mirror lacks `examples`, so test builds of imported packages cannot `#load` their fixture.
@@ -148,7 +155,7 @@ state 8. Splitting the step or using sets did not help. It had a limit (1800 s p
 fits the task. When the task was killed, the checker survived: `scripts/local_quint.py` starts it in its own
 session, and nothing ended it.
 
-The replacement is a stronger claim that is cheaper to check: **one-step induction** (section 6).
+The proposed verification proves the depth-eight property by **one-step induction** (section 6).
 
 | New step | Measured at load about 50 on 10 cores |
 | --- | --- |
@@ -156,17 +163,17 @@ The replacement is a stronger claim that is cheaper to check: **one-step inducti
 | 8 goals by simulation | 1 to 5 s each |
 | induction step and its control, in parallel | 498 s and 225 s (293 s for the step when it ran alone) |
 
-The induction now runs beside all other stages, so the task takes about as long as the longer of the two.
-Whether the whole task stays below ten minutes was **not measured**; instruction 14 measures it.
+In the proposed check the induction runs beside all other stages, so the task takes about as long as the longer of the two.
+Whether the whole task stays below ten minutes was **not measured**; section 9 specifies the measurement.
 
 ## 4. Invariants
 
 1. The observer of a committed stream accepts revision 1 without a record and changes nothing.
 2. A question is in budget exactly when `start <= now` and `now - start < budget`, on the same boot, with both
    clocks readable.
-3. Every open, stat and directory scan inside the run store goes through the observing wrappers.
+3. Every descriptor-relative open, no-follow stat and directory scan covered by the store audit is observed, including failed attempts.
 4. A test allocator given through a seam is the allocator that the code below the seam uses.
-5. Only a clean, joined refusal parks a prompt turn. Every other end is terminal.
+5. Only a clean, joined provider refusal with a matching Start can park a dispatched turn. A stale delivery changes nothing. Local overflow can park before launch.
 6. After any cut the store holds one whole prefix, old or new, and no second start happens.
 7. No wait in a check is unbounded, and no owned checker process outlives its check.
 
@@ -182,7 +189,7 @@ No public API is added or changed. `odin/runhost`, `odin/runstore`, `odin/nodeca
 
 Python: `scripts/local_quint.py` gains `stop_on_signal()`, a context manager for the main thread.
 
-* The nil record is borrowed for the call and never kept. No allocation is added on the evidence path.
+* A non-nil record is borrowed only for the callback. No allocation is added on the evidence path.
 * The descriptor of a scan is owned by `fdopendir` after success and closed by the caller after failure, as
   before. `note_scan` only counts and must be the line directly before `fdopendir`.
 * `load_config` borrows `env.fault.config_memory`; the caller owns it. Without a fault nothing changes.
@@ -196,7 +203,7 @@ that cannot be read, or another boot, is out of budget. Refused allocations keep
 
 ## 6. Formal work
 
-Lean: nothing new. The Quint and Lean files of other tasks belong to `noko-p3-proofs`.
+Lean: nothing new. Retain the existing Lean proofs, axiom audits, Quint witnesses, replay and mutants.
 
 Quint, only `odin/searchindex/model.qnt`. The actions and `safe` do not change. Added are:
 
@@ -204,16 +211,25 @@ Quint, only `odin/searchindex/model.qnt`. The actions and `safe` do not change. 
   pin and open build are kept; an open build has a target of its own generation, is not pinned and is not
   the head.
 * `inductive = safe and framedState(cur)`.
-* `anywhere`: an arbitrary state, not only a reachable one, that satisfies `framedState`, with kept
-  generations in `1..9`.
+* `anywhere` generates arbitrary fixed-shape world, head, pinned view and shadow fields, constrained by
+  the frame, with an ordered subset of IDs 1 through 9. Set previous equal to current, input to init,
+  status to Ok and visible to empty. This is a projection, not every possible full state.
 
-What it establishes: the start satisfies `inductive`, and one step from any state that satisfies it keeps it. So
-`safe` holds at **every** depth as long as at most nine generations exist. A step numbers at most one
-generation, so all runs of eight steps are covered; the old claim follows.
+Proof obligation for replacing the timed-out search at `tests/searchindex/check.py:190–195`.
+Check actual `init` at depth zero with `inductive` and require a successful solver verdict.
+Check `--init anywhere` at depth one against `inductive`. Both use the existing strict `local_quint.verify` judge.
+The projection is sound because `odin/searchindex/model.qnt:50,96–175,202–225` overwrites previous state,
+input and status, and clears or recomputes visibility without consulting old visibility. The only prior
+fields used in post-state safety are unchanged by projection. Capture and rival append at most one
+fresh increasing ID per step. Removal preserves sorted uniqueness. Thus each reachable predecessor
+through step seven is represented, and induction implies the original depth-eight safety obligation.
+The bound concerns IDs ever assigned, even if cleanup removes them. Make no unbounded claim.
+If these dependencies change, re-establish coverage before using the projection.
 
-Checked: `init` at depth 0 gives no violation (Apalache, 161 s). Because `init` is one fixed state, the seeded runs
-evaluate the same fact in seconds, and the gate uses those. The step gives no violation. **Mutation control:** without
-`s.head.exists implies s.head.gen != s.sh.gen` the step must break, and does.
+The mutation removes only the open-build/head inequality in the scratch model. Require an actual
+one-step counterexample for `inductive`, with valid initial state. Refuse a failed build, timeout,
+missing trace or wrong invariant. The historical prototype used seeded evaluation for the base.
+Retain the separate solver base check (historical timing 161 s) and the simulation checks.
 
 The eight goals stay. Each is shown by a concrete simulated trace of at most eight steps, and that trace is
 now also replayed through the production decisions. Seen: 28 traces (20 seeds, 8 goals) replay with no
@@ -221,10 +237,16 @@ leak or bad free.
 
 ## 7. Prompt stress: the eight observations
 
-Rules for all rows: write the assertion, move the item from "Outstanding observations" to "Requirement to
-assertion" in `docs/migration/noko-prompt-stress.md`, and add its test name or case to the inventory. Native tests go into
-`odin/runhost/prompt_observation_test.odin` (`#+test`, `#+build darwin`). That file exists as a prototype with
-the settlement fixture `turn_open` / `turn_close` and a `World` clock; row 3 passes in 1.6 s.
+The eight requirements come from `docs/migration/noko-prompt-stress.md:269–292`. That file is outside
+this slice. Track the mapping in `tests/prompt_stress/observations.py` and the table below. Keep
+`mise.toml:3571–3572` failing until all eight have executable evidence. Native tests go into
+`odin/runhost/prompt_observation_test.odin` (`#+test`, `#+build darwin`). Adapt the prototype's
+`turn_open`, `turn_close` and `World`. Separate setup, issue, start, join and settlement so each
+intervention occurs at its intended boundary. Read model choices from private configuration, including
+the stress grant at `prompt_stress_test.odin:28`. Never copy the prototype's fixed model.
+Check both allocations of Session and Report, close partially built hosts on every failure,
+publish only fully initialized owners, join before inspecting worker data or freeing the borrowed
+clock, and restore replaced files on failure. Use the existing pool and event barriers.
 
 Every case first runs its unmodified control through the same helper, so a refusal cannot come from a broken fixture.
 
@@ -232,33 +254,42 @@ Every case first runs its unmodified control through the same helper, so a refus
 | --- | --- | --- | --- |
 | 1 | `check.py`: the seven `cut-host-*` cases below, and `cut-reopen` | `cut()` with the driver | exit 42; `run.read` shows exactly the digest named below; repeating the command never starts a second process for one attempt |
 | 1 | `check.py` case `fault-sync` | the driver with `RH_FAULT_POINT` | nonzero exit, not 42; no new start; reopen shows the digest named below |
-| 2 | `prompt_observation_substituted_authority_is_refused` | after `turn_open` replace one of: binding file, manifest file, source file, `s.grant.model`, `s.token` | `prompt_owner_ok` returns false for exactly that part, and restoring the bytes makes both results true again |
+| 2 | `prompt_observation_substituted_authority_is_refused` | before issue replace binding, manifest, source, grant model or host token individually | `prompt_owner_ok` returns false for exactly that part, and restoring the bytes makes both results true again |
 | 2 | `prompt_observation_late_callbacks_are_stale` | call `deliver` with the env changed in one field: `slot_generation + 1`, `owner_token + 1`, `key.attempt + 1`, `dispatch_revision + 1` | `.Stale`; head revision and digest unchanged |
-| 2 | `prompt_observation_both_turns_use_the_remaining_time` | first turn at start + 1000, repaired turn at deadline - 7000 | `job.turn_ms` is `min(deadline - now, 300000)`: 300000, then 7000 |
+| 2 | `prompt_observation_both_turns_use_the_remaining_time` | first turn at start + 1000, repaired turn at deadline - 7000 | `job.turn_ms` is `min(budget - (now - start), 300000)`: 300000, then 7000 |
 | 3 | `prompt_observation_only_a_clean_joined_refusal_parks` | prototype rows, plus `Stale_Generation` (env generation + 1) | only `Clean` parks; the stale row commits nothing and leaves the run unparked |
-| 4 | `prompt_observation_clock_edges` | `World` at deadline - 1, deadline, deadline + 1, one ms before the start, `now_ok = false`, and a stall of exactly 5000 ms | deadline - 1 begins with `turn_ms` 1; every other clock row begins nothing; a stall ends as `Timeout`, never parked |
+| 4 | `prompt_observation_clock_edges` | `World` at deadline - 1, deadline, deadline + 1, one ms before the start, `now_ok = false`, and a stall of exactly 5000 ms | deadline - 1 begins with `turn_ms` 1; every other invalid clock row begins nothing; a stall ends as `Timeout`, never parked |
 | 5 | `prompt_observation_repair_bounds` | parked host; `prompt_host_repair` with one bound changed at a time | table below; a denied row leaves digest, revision and charge unchanged |
-| 6 | `prompt_observation_run_and_repair_allocation_failures` | move `ps_failing` and `ps_sweep` to package-private and add `.Run` and `.Repair` with a nonexistent executable | each ordinal from 0 to the first uninjected one runs once and is printed as `ordinal <verb> <n>`; no leak; reopen always works; charge is 0 or 1, never 2 |
+| 6 | `prompt_observation_run_and_repair_allocation_failures` | extend the existing sweep helpers for `.Run` and `.Resume` with retry fields and a nonexistent executable | each ordinal from 0 to the first uninjected one runs once and is printed as `ordinal <verb> <n>`; no leak; every selected history reopens; charge is 0 or 1, never 2 |
 | 6 | `prompt_observation_cancellation_sweep` | marker before the start, while running, after the join, before settlement | terminal `Cancelled` or the already committed terminal; no new Dispatch after the marker |
-| 7 | `check.py` case `receipt-walk` | parked, repaired and completed store | the reader sees one receipt per journal record, revisions 1 to n without a gap, each linked to the digest before it |
+| 7 | `check.py` case `receipt-walk` | parked, repaired and completed store | the reader sees one receipt per journal record, revisions 2 to n after the header without a gap, each linked to the digest before it |
 | 7 | `check.py` case `sealed-route` | `PATH` and the environment model changed between the run and the repair | argv of start 2 equals argv of start 1 in executable, model, role and effort |
 | 8 | `check.py` case `scan-sinks` | for each sink (store file, stdout, stderr, argv record, native log, build log) one copy with a seeded token in every form of `forms()` | the scanner names that sink; the unseeded copy is clean; a log without its last newline is refused |
 | 8 | `check.py` case `typed-zero-open` | six malformed typed requests on the driver with `RH_ACCESS_LOG` | the access log holds no open of the store; the valid control holds at least one |
 
 **Cut points (row 1).** Use the existing `history_crash_cut` (`RH_CRASH_POINT`) in `odin/runhost` and `probe_cut`
 (`RH_CUT_EXIT`) in `odin/runstore`; both exit 42 and compile away in release builds. `cut()` gets a parameter for the
-variable name. All seven cuts run on the **repair of a parked run**, because the first image that process selects is
-the retry record, so the first hit is the right one. Creation of a run selects an image too and would be hit first in a new run.
+variable name. All seven cuts run on the **repair of a parked run**, because the first journal selection commits
+the retry. That retry only preflights the engine (`prompt_pair.odin:192–211`). The first new engine
+image belongs to successor Dispatch (285–304). Thus the image cut already has one charge,
+revision parked + 1, no second start and a blocked successor, like `retry-before-dispatch`
+at `tests/prompt_stress/check.py:502–535`. Creation of a run selects an image too and would be hit first in a new run.
 
 | Case | Name | Place | Digest afterwards |
 | --- | --- | --- | --- |
-| `cut-host-image` | `prompt_after_image` | `prompt_host_step`, after `progress_write_same` succeeded | old (parked) |
+| `cut-host-image` | `prompt_after_image` | `prompt_host_step`, after `progress_write_same` succeeded | retried, before successor Dispatch |
 | `cut-host-pending` | `prompt_pending_synced` | end of `prompt_sync_pending`, before its last return | old |
 | `cut-host-renamed` | `select_renamed` | `native_select` (`append_darwin.odin:50`), after `renameat` | new (retried) |
 | `cut-host-directory` | `select_directory` | `native_select`, between `fsync(dir)` and `fullsync` | new |
 | `cut-host-volume` | `select_volume` | `native_select`, after `fullsync` | new |
 | `cut-host-result` | `prompt_after_result` | `prompt_host_step`, after `stage_result` | the last record before the completion; 2 starts |
 | `cut-host-lost-ack` | `prompt_after_ack:complete` | new `.Complete` arm of `prompt_cut` | terminal; 2 starts; `resume` reports the history |
+
+Guard all store probes with `when RUNHOST_DRIVER` (`probe_darwin.odin:31`). Use `RH_CRASH_POINT`
+for host cuts and `RH_CUT_EXIT` for store cuts. Record the parked view before repair, validate each
+selected prefix through production replay, compare revision, phase, charge, terminal and start count,
+and require identical digest on a second read and history-only repeat. For old prefixes allow one
+fresh repair. Never compare digests of independently timed runs.
 
 Split the `||` in `native_select` into two statements for the middle cut; order and result stay the same. A `.Complete` cut fires at
 the first completion of the process, which in a repair is the agent's.
@@ -280,6 +311,7 @@ native sync, so the old digest stays and the same command later succeeds; `selec
 | 4 | none | `Step_Limit` |
 | 4 | 4 | `Bad_Renewal` |
 | 4 | 5 | allowed, sealed limit 5 |
+| 4 | 6 | allowed at the ceiling, sealed limit 6 |
 | 4 | 7 | `Bad_Renewal` |
 | 5 | 5 | `Step_Limit` |
 | maximum `u64`, one charge | 6 | `Step_Limit`, no wrap to a small number |
@@ -289,6 +321,59 @@ native sync, so the old digest stays and the same command later succeeds; `selec
 
 Rows that no committed history can reach through the native preflight are called on `admit_repair` directly; the test names
 them so.
+
+**Evidence required in addition to the prototype**
+
+1. For `busy-cancel-damaged` (`check.py:333–354`), save the image named by the verified parked
+   view before spawning repair. Bound `owner_settled` by a monotonic deadline and observe the
+   successor Start in selected history while the fake worker is held. A quiet interval or glob order
+   cannot establish commitment. Restore bytes, require a successful cancel and marker, release and reap.
+   Pending sync failure is before selection (`prompt_store_darwin.odin:119–130`). Post-rename
+   failure must report unknown commit and revoke ownership (185–190).
+2. `prompt_drive_darwin.odin:217–251` checks `h.token` for ownership and the three files plus grant
+   for binding. Use a fresh owner if a refusal revokes it. Exercise coordinator pre-consume
+   (1133), final issue (260–298 in prompt_drive) and joined settlement (402–458) separately.
+   Require no worker on refused consumption, no issue after ownership loss, and rejection on
+   replay of substituted durable evidence. Use session token changes for stale envelopes
+   (`coordinator.odin:347–367`). Observe both real job limits against `prompt_issue.odin:41–45`.
+3. Deliver a stale envelope through the callback path before valid settlement. Keep live slot
+   identity intact. For each other adverse row check terminal evidence and denial of repair.
+   Include contradictory scalars where producible, not just clearing the refusal bit.
+4. Advance the fixture clock after creation, including loss after the authority walk. Exercise
+   an actual held worker at the stall and turn cap. Join and verify the terminal history on reopen.
+5. Use ceiling 6 in the bounds fixture. Add stopped scheduler, zero allowance with valid renewal,
+   one allowance as control, and repeat/heartbeat with unchanged counters. Check original header
+   limit, effective limit and exactly one added charge. Exercise last valid and first refused
+   attempt, sequence, engine revision, journal revision and settlement capacity through the native
+   pair and engine preflight (`prompt_pair.odin:157–180,192–205,311,349`). A Boolean room input
+   alone cannot test its calculation. Check terminal Step_Limit separately from a denied renewal.
+6. Keep status and cancel sweeps (`prompt_stress_test.odin:184–231`). Expose only the
+   shared test helper to the package. Run on a fresh root, then separately resume from a
+   freshly parked fixture with a replacement snapshot and matching grant
+   (`execute.odin:603–610,1251–1256`). Validate the uninjected outcome against the same
+   offline baseline, including proof the dispatch path ran. Record each allocation/resize hit and the final clean run in a per-verb manifest. Require
+   nonempty consecutive coverage, including dispatch and cleanup. Before creation an absent run
+   is valid only if no journal was selected. Every selected prefix must reopen. Use deterministic
+   cancellation barriers and reject a launch or charge after cancellation.
+7. The existing reader prints only a final view. Build a driver-enabled reader and instrument
+   successful `prompt_observe` (`prompt_host_darwin.odin:308–321`) with driver-only scalar evidence
+   for each replayed record. Validate the prior journal and receipt links, record digest and
+   consecutive revisions against `prompt_walk` (`prompt_store_darwin.odin:41–103`). Check exactly
+   n−1 rows and agreement with the sealed head. Reject dropped, duplicated or reordered rows.
+   Change PATH to a recording decoy after snapshot and before issue, keep the explicit sealed
+   grant, verify route fields at issue and through join and zero decoy starts. A different
+   supplied grant must still fail (`prompt_host_darwin.odin:340–344`).
+8. Capture each build, native logger, CLI stream, fake argv and store independently. Scan closed
+   logs including build output and require terminators. Seed one copy per sink and encoding,
+   retaining clean originals. Use a typed driver helper under `tests/prompt_stress/` calling
+   the host entry directly (`execute.odin:270,315` calls validation at 191) with a valid request and six single changes
+   from `prompt_turns_test.odin:158–195` (missing grant, durable window, profile mode, empty
+   progress, wrong operation, zero limit). Bracket each with store probe begin/end, checking
+   start, exact done count and final newline as in `tests/run_identity/check.py:152–162`.
+   Count `Platform.snapshot` calls at `execute.odin:523–527` separately from store opens.
+   Require both positive on valid input and zero on each rejection. For grammar cases bracket
+   parse and conditional execute inside this helper, since `main_darwin.odin:112–127` returns
+   on usage before CLI evidence begins. Missing logs never count as zero.
 
 **The end of the task.** Replace the last two lines of `verify:prompt-stress` by
 
@@ -300,10 +385,11 @@ python -B tests/prompt_stress/observations.py "$work" $check_modes
 `stress-native-<mode>.log` and `stress-cli-<mode>.log`, requires each native name in the log's list of run tests with a
 "successful" summary, and each case as a line `case <name>`. It fails on a missing, duplicate or unknown item, and
 checks itself by dropping one name and one item. Add the native names to `native=` and raise "Finished 3 tests"
-to the exact new count.
+to exactly 11 (three existing plus eight new). Enable `tests/native_tests.py:12` state logging,
+keep the original three names and all existing CLI cases, extend `MANIFEST`, and require one complete
+successful summary per mode. Validate ordinal sequences and scan results before accepting the inventory.
 
-**If any item is not finished, the `exit 1` stays, the item stays under "Outstanding observations", and the
-task is reported as failing.** Never delete the line on its own.
+**Keep the explicit failure until all eight items pass.** Report any unfinished observation as an open failure.
 
 ## 8. Acceptance
 
@@ -329,7 +415,7 @@ task is reported as failing.** Never delete the line on its own.
 | tui-list `swapped-arrows` | `arrows_and_sequences` | rejected by name |
 | signal to the check | no process left in the checker's group | exit 143, group empty, in 3 arrangements |
 
-The first two run in the task itself, through `tests/task_handover_packets/evidence_check.py`.
+The first two must run in the task itself through `tests/task_handover_packets/evidence_check.py`.
 
 ### 8.3 Task body
 
@@ -379,12 +465,14 @@ python -B tests/task_handover_packets/check.py "$work/task-none/noko" "$work/tas
 '''
 ```
 
-Seen: `evidence_check.py` passes and rejects both controls in 39 s. The task as a whole was not run.
+Seen: `evidence_check.py` passes and rejects both controls in 39 s. The task as a whole was not run in that experiment.
 
 ## 9. Implementation instructions
 
-Start with `git apply --check` and `git apply` of the patch, or make the edits by hand. Either way compare the
-result with this list. Do not touch `vendor/`, the gate or submodule pins.
+Implement in this order. Use the patch as a reference only. Keep its wrapper, recovery, fixture
+and mirror changes with the corrections below. Exclude Gmail. Adapt the partial stress test,
+signal supervisor and induction as specified here. Leave vendor, submodule pins, independent
+gates and every other mise task untouched.
 
 1. `odin/runhost/task_evidence_darwin.odin`. In `task_observe`, before the first use of `record`:
 
@@ -407,11 +495,14 @@ result with this list. Do not touch `vendor/`, the gate or submodule pins.
 2. Add `odin/runhost/task_evidence_darwin_test.odin` with the two tests of 8.1, and
    `tests/task_handover_packets/evidence_check.py`: production and the two controls in parallel, each in a private
    directory with its own `.raven`; a mirror copies `odin` and links `vendor` and `examples`; the summary must name
-   exactly the one expected failed test.
+   exactly the one expected failed test. Require each mutation to match once. Reject compile errors,
+   missing summaries, unrelated crashes and timeouts. Keep complete outputs for all three runs.
+   Also test a nil observer with a non-nil record, zero budget and a valid start near max(u64)
+   so the implementation cannot rely on adding the budget to the start.
 3. `tests/task_handover_packets/check.py`. Replace the seed-result block (687-697) by the assertion that
    `host(1).glob("r-*")` is empty. In `answered_cases`, after "the completed task leaves the list", add the
    worker-result cases of 8.1.
-4. Put the body of 8.3 into `mise.toml`.
+4. Insert the evidence checker at `mise.toml:4546` after the six-test assertion as shown in §8.3. Preserve the mode loop and all other checks.
 5. Observing wrappers. Replace `posix.openat` by `sys_openat` and
    `posix.fstatat(d, n, &m, {.SYMLINK_NOFOLLOW})` by `sys_lstatat(d, n, &m)`, and put `note_scan(i32(fd))` directly
    before each `posix.fdopendir(fd)` that lacks it:
@@ -449,11 +540,9 @@ result with this list. Do not touch `vendor/`, the gate or submodule pins.
    context.allocator = env.fault.config_memory if faulty else context.allocator
    // providertransport/launch_darwin_test.odin, twice
    context.allocator = REFUSING if refuse_thread == i + 1 else old
-   // connectors/gmailwrite/receipt_darwin_test.odin
-   context.allocator = {flat_refusal, &scan} if row.refuse > 0 else context.allocator
    ```
 
-   In `launch_darwin_test.odin` also import `core:log` and write `log.info("slot witness replay completed")`.
+   At `launch_darwin_test.odin:2016` replace the nonexistent testing logger. Also import `core:log` and write `log.info("slot witness replay completed")`.
 7. `tests/sessionhandover/fixture/fixture_darwin.odin`, `advance_run`, after `sample`:
 
    ```odin
@@ -464,15 +553,18 @@ result with this list. Do not touch `vendor/`, the gate or submodule pins.
    stamp = current
    ```
 
-   Pass the plain sample here, not the one that cancels.
+   Use the plain recovery sample. Apply cancellation only to the subsequent command. Exercise both branches and retain a negative check for direct append while fenced.
 8. `tests/graphql_session_snapshot/check.py`: the child enters at `end` with the single transition `end` to
    `start`; `--stall-seconds` 30. `tests/session_activity_delivery/check.py:121`: `UNKNOWN_FIELD`; leave the
    typed-key checks.
 9. `tests/prompt_route/check.py`: `modes = check_modes.select(("none", "speed"))` and
-   `len(stores) == 1 + 2 * len(modes)`. `tests/graphql_document/check.py`: remove `--[^\n]*` before the search for
-   unsound words. In `tests/graphql_admin_configuration/check.py` and `tests/graphql_runtime_catalog/check.py` insert `tests`
-   first and `scripts` second, so that `scripts` is found first.
-10. `odin/localweb/check.py`, `TESTS["webcli"]`: add these 17 names, so that the list equals the 25 declared tests:
+   `len(stores) == 1 + 2 * len(modes)`. Require two stores per selected mode, nonempty files and all seeded scans.
+   At `tests/graphql_document/check.py:141` exclude only standalone Lean line comments
+   (lines beginning with `--` after whitespace). The prototype's unanchored substitution could
+   hide code after a quoted double dash. Test a comment, executable forbidden tokens and code
+   after a string containing two dashes. Preserve proof compilation and the full axiom audit. In `tests/graphql_admin_configuration/check.py` and `tests/graphql_runtime_catalog/check.py` insert `tests`
+   first and `scripts` second at lines 20–22, so that `scripts` is found first.
+10. `odin/localweb/check.py:61–64`, `TESTS["webcli"]`: add these 17 names, so that the list equals the 25 declared tests:
     `directory_count_needs_a_complete_scan`, `output_stalls_and_setup_failures_are_bounded`,
     `output_reaches_a_real_pipe_and_restores_its_flags`, `session_allocation_sweep_refuses_faulty_constructors`,
     `session_lock_wait_stops_at_its_limit`, `session_fixture_refusals_close_once_and_keep_no_session`,
@@ -486,7 +578,9 @@ result with this list. Do not touch `vendor/`, the gate or submodule pins.
 11. `tests/session_directory/probe_private/main.odin`: import `sessiondirectory` without an alias. In `check.py`, make the question worker an `agent`
     with question item 0, give `launch_grant()` a fake `claude` that records any start, and assert that none
     happened. The stale case answers with the driver and `RH_CRASH_POINT=after_answer`, expects exit 42, a changed
-    receipt and a `nonterminal` row.
+    receipt and a `nonterminal` row. Assert zero starts again after this cut and reject the
+    restored stale receipt. Use private configuration for the model in both this grant and the
+    snapshot fixture (§9.8). Keep the directory default-store refusal HOME empty.
 12. `tests/tui_topics`. `consumer_test.odin`: end the script of `desk_sends_once` with `"\x07"` (Ctrl-G closes a draft
     without the clock), and let `fake_read` return false after `READS_PAST_SCRIPT :: 4` reads beyond the script.
     `check.py`: link `examples` into the mirror; write all seeds with one `quint run` and require different
@@ -496,40 +590,71 @@ result with this list. Do not touch `vendor/`, the gate or submodule pins.
     signal or any exception, and launch nothing after a signal. `odin/searchindex/model.qnt`: append the
     definitions of section 6. `tests/searchindex/check.py`: `main` opens the signal guard and a one-thread pool;
     `gate(pool)` holds the old body; seeds come from one process with invariant `inductive`; goals come from
-    `quint run`; `prove_model` runs in the pool and is joined before the summary. Then run
-    `tests/retrieval/test_parallel_quint.py`, which also uses this module.
+    `quint run`. Join `prove_model` before writing the summary. Preserve all 18 actions, named
+    witnesses, strict checks of solver evidence, port isolation, shrinking and replay controls.
+    Require each goal's named violation with a fresh 2–9 state ITF, then replay all eight through
+    production along with the 20 complete traces. Require each of the eight TUI traces to have
+    21 states before comparing state arrays. Retain the original seed coverage if coalescing
+    invocations would lose a fixed regression seed.
+
+    At `scripts/local_quint.py:189–215,242` guard the main thread around the pool and standalone
+    verification. Restore prior handlers on exit. A reaped leader alone does not demonstrate
+    group exit. On cancellation or timeout terminate the owned group, escalate after bounded
+    grace even when a descendant outlives the leader, reap and verify group disappearance.
+    In `tests/retrieval/test_parallel_quint.py:237,464–472` include deterministic tests in
+    SupervisedAttempts so `verify:retrieval` runs them via `tests/retrieval/check.py:181`.
+    Signal a foreground supervisor running one checker, a worker pool and a leader with a
+    TERM-resistant child. Require exit 143, no subsequent launch, no survivors and intact
+    timeout/exception classification. Keep real parallel verification too. Invoke the full
+    helper suite from `tests/searchindex/check.py` inside the runner since retrieval selects
+    only the cheap subset.
 14. `tests/prompt_stress/check.py`: `owner_settled` and the committed image of 3.2. Then the eight items of section 7, one
-    after the other, each with its document row. Last the end of the task.
-15. Run, in this order and at most two at once: `mise run` for `verify:graphql-answer-task`, `prompt-stress`,
-    `prompt-route`, `graphql-session-snapshot`, `session-activity-delivery`, `session-handover`, `provider-transport`,
-    `run-identity`, `graphql-document`, `web-bootstrap`, `configuration-admin`, `session-directory`, `tui-topics`,
-    `search-index`, `workflow-http`, `safety`, `packages`, then `task-handover-packets`. Also run the siblings
-    `node-catalog`, `plugin-exec-acquire`, `tui-list` and `graphql-runtime-catalog`. Record exit, seconds and
-    complete log path. For `tui-topics` and `search-index` write the time and the load into this document. If one is
-    above ten minutes, say so and name its longest step; do not remove a case.
-16. Run the shared `odin-safety/check.py --base 477e42b`. Seen on the prototype: 18 files, 0 findings.
+    after the other, each with its inventory row. Wire the task last.
+15. Use the following foreground command on the clean implementation commit. Leave release
+    mode unset. Use repository modes, offline providers, no UI and isolated HOME for each
+    program. Resolve the build root before changing HOME as specified by AGENTS.md. Keep
+    shared slot coordination in the runner. Store evidence under `.raven`.
+
+```sh
+mise exec -- python -B scripts/migration/run_checks.py --jobs 2 \
+  --report .raven/completion/sessions-checks.json \
+  verify:configuration-admin verify:graphql-answer-task verify:graphql-document \
+  verify:graphql-runtime-catalog verify:graphql-session-snapshot verify:prompt-route \
+  verify:prompt-stress verify:provider-transport verify:run-identity \
+  verify:search-index verify:session-activity-delivery verify:session-directory \
+  verify:session-handover verify:task-handover-packets verify:tui-topics \
+  verify:web-bootstrap verify:workflow-http test:runhost \
+  test:runstore verify:retrieval verify:node-catalog \
+  verify:plugin-exec-acquire verify:tui-list verify:safety \
+  verify:packages verify:check-modes
+```
+
+Record HEAD, the runner exit, finished report, duration and complete absolute log path per task.
+`verify:packages` runs in the shared builds and uses `builds.log`
+(`scripts/migration/run_checks.py:28–36,125–139`). Require its successful completion too.
+The report gives outcomes, not numeric failure codes (lines 148–164). A passed job has exit 0.
+For failures retain the actual task status from the log or a focused foreground runner invocation
+and distinguish runner status from child status. Mark missing status or truncated evidence incomplete.
+Record load and elapsed time for TUI topics and search index. Above ten minutes identify the
+longest step. Preserve every case. Only the reviewed and checked commit can be accepted.
 
 ## 10. Files
 
 Production: `odin/runhost/{task_evidence,call_tree,loop_read,manager_borrow,session_directory,session_maintenance,session_report,task_sqlite}_darwin.odin`,
-`odin/runhost/prompt_host_darwin.odin` (cuts only), `odin/runstore/prompt_store_darwin.odin`, `odin/runstore/append_darwin.odin` (cuts and fault only),
+`odin/runhost/prompt_host_darwin.odin` (driver cuts and receipt evidence), `odin/runstore/prompt_store_darwin.odin`, `odin/runstore/append_darwin.odin` (cuts and fault only),
 `odin/nodecatalog/local/load_darwin.odin`, `odin/pluginexec/local/config_darwin.odin`, `odin/searchindex/model.qnt`.
 
 New: `odin/runhost/task_evidence_darwin_test.odin`, `odin/runhost/prompt_observation_test.odin`,
 `tests/task_handover_packets/evidence_check.py`, `tests/prompt_stress/observations.py`.
 
 Changed checks: those named in section 9, `odin/runhost/prompt_stress_test.odin` (the sweep helpers), `scripts/local_quint.py`, `mise.toml`
-and `docs/migration/noko-prompt-stress.md`. No file is deleted.
+(only the two tasks in §§7–8), `tests/retrieval/test_parallel_quint.py` and the driver helpers
+under `tests/prompt_stress/`. No file is deleted.
 
 ## 11. Left open
 
-* Of the eight prompt-stress observations only row 3 has a prototype. The others are specified from the source and may
-  show another product fault. Such a fault is repaired with the test as its regression, or the item stays open.
-* No complete gate task was run for this design: a clone cannot use the Raven home of the checkout. Not run after their change: the full
-  `prompt-route`, `graphql-document`, `web-bootstrap`, `tui-topics`, `search-index` and `tui-list` tasks, `safety`,
-  `packages`, the rerun of `workflow-http`, and `test_parallel_quint.py`.
-* `verify:gmail-write` also fails on deprecated Lean names in `Upload.lean`. That belongs to `noko-p3-proofs`; only the
-  allocator fault is repaired here.
-* `http_models`, `research_mesh`, `git_steps` and `delegate_agents` fail for causes that were not examined here. None of them reports the missing
-  `examples`.
-* The induction covers nine generations, not an unbounded number. The Lean theorems of the policy are not bounded this way.
+This is a design update only. The original prototype partially exercises row 3 and the
+cancel race. All eight observations, both task integrations, the sibling gates and full
+verification on the implementation commit remain open. If a live-path assertion reveals a
+defect outside the assigned files, retain the failing evidence and report the scope gap.
+The search proof is bounded as stated in §6. No prototype result closes a gate.

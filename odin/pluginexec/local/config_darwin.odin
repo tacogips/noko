@@ -102,7 +102,8 @@ project_enrolls_catalog :: proc(env: Env, work: string) -> (declared, ok: bool) 
 // then is config complete: a lost allocation is a problem, never a default.
 @(private)
 load_config :: proc(env: Env, work: string) -> (config: Config, problem: string) {
-	if env.fault != nil && env.fault.config_memory.procedure != nil {context.allocator = env.fault.config_memory}
+	faulty := env.fault != nil && env.fault.config_memory.procedure != nil
+	context.allocator = env.fault.config_memory if faulty else context.allocator
 	roots := policy_store.Roots{config_base(env), work, env.home}
 	text, err := policy_store.show(roots, context.allocator)
 	if err != .None {return config, policy_store.error_text(err)}

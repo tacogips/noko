@@ -120,6 +120,9 @@ prompt_sync_pending :: proc(dir, fd: i32, device: u64, uid: u32, header: rs.Head
 	if !private_named_binding(dir, fd, "pending", .Image, device, uid) {return .Ownership_Lost}
 	before, ok := fd_metadata(fd)
 	if !ok {return .IO}
+	when RUNHOST_DRIVER {
+		if probe_fault("prompt_sync") {return .IO}
+	}
 	if r := (sync != nil ? sync(fd) : native_pre_sync(fd)); r != .None {return r}
 	if !private_named_binding(dir, fd, "pending", .Image, device, uid) {return .Ownership_Lost}
 	after, found := fd_metadata(fd)
@@ -127,6 +130,7 @@ prompt_sync_pending :: proc(dir, fd: i32, device: u64, uid: u32, header: rs.Head
 	walked, reason := prompt_walk(fd, after.size, header, anchor)
 	if reason != .None {return reason}
 	if walked.summary != expected {return .Corrupt}
+	when RUNHOST_DRIVER {probe_cut("prompt_pending_synced")}
 	return .None
 }
 
@@ -178,7 +182,7 @@ prompt_select :: proc(owner: ^Owner, token, id: u64, dir, source: i32, written: 
 	}
 	if source < 0 {
 		existing: posix.stat_t
-		if posix.fstatat(posix.FD(dir), "journal", &existing, {.SYMLINK_NOFOLLOW}) == .OK {return .Sync, .Stale}
+		if sys_lstatat(posix.FD(dir), "journal", &existing) == .OK {return .Sync, .Stale}
 		if io_errno()^ != 2 {return .Sync, .IO}
 	}
 	if cancel != nil && cancel(cancel_ctx) {return .Select, .Cancelled}
@@ -478,7 +482,7 @@ committed_prompt_through :: proc(root: i32, expected: rs.Header, plan: ^fc.Plan,
 	raw: [17]u8
 	copy(raw[:16], name[:])
 	path := cstring(&raw[0])
-	dir := posix.openat(posix.FD(root), path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	dir := sys_openat(posix.FD(root), path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
 	if dir < 0 {
 		status.reason = io_errno()^ == 2 ? .Missing : .IO
 		return

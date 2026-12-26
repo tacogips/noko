@@ -334,14 +334,14 @@ task_store_open :: proc(s: ^Task_Store, root: string, root_fd: i32, device, inod
 			s.pristine = true
 			return true
 		}
-		made := posix.openat(posix.FD(root_fd), TASK_DB_LEAF, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
+		made := sys_openat(posix.FD(root_fd), TASK_DB_LEAF, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
 		if made < 0 {return false}
 		posix.close(made)
 		if posix.fsync(posix.FD(root_fd)) != .OK {return false}
 		db_exists = true
 	}
 	if !db_exists || (!marked && mode != .Init) {return false}
-	s.db_fd = i32(posix.openat(posix.FD(root_fd), TASK_DB_LEAF, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	s.db_fd = i32(sys_openat(posix.FD(root_fd), TASK_DB_LEAF, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if s.db_fd < 0 || !file_binding_ok(root_fd, TASK_DB_LEAF, s.db_fd, device) {return false}
 	_, db_inode, _, size, _, _, meta_ok := fd_meta(s.db_fd)
 	if !meta_ok {return false}

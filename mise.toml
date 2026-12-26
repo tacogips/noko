@@ -3535,7 +3535,7 @@ check_deps
 '''
 
 [tasks."verify:prompt-stress"]
-description = "Phase 6 prompt restart and fault acceptance: late-cancel and allocation tests, real checked noko processes with process cuts, integrity damage and privacy scans in both builds. Fails closed while observations are outstanding"
+description = "Phase 6 prompt restart and fault acceptance: late-cancel and allocation tests, real checked noko processes with process cuts, integrity damage and privacy scans in both builds with a required inventory of observations"
 depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
@@ -3549,27 +3549,36 @@ boundaries() {
 }
 boundaries
 hostpkg="$(pwd -P)/odin/runhost"
-native=runhost.prompt_stress_late_marker_beats_reserve_dispatch_and_retry,runhost.prompt_stress_late_check_without_marker_commits,runhost.prompt_stress_session_allocation_failures
+native=$(python -B tests/prompt_stress/observations.py --native)
 for mode in $check_modes; do
   fixture=$(mktemp -d "$work/stress-fixture.XXXXXXXX")
-  mkdir "$fixture/.raven"
+  mkdir -m 700 "$fixture/.raven" "$fixture/home"
   log="$work/stress-native-$mode.log"
-  (cd "$fixture" && odin test "$hostpkg" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$native" -out:"$work/stress-native-$mode") > "$log" 2>&1 || { cat "$log"; echo "failed, complete log $log"; exit 1; }
+  (cd "$fixture" && HOME="$fixture/home" odin test "$hostpkg" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_LOG_STATE_CHANGES=true -define:ODIN_TEST_NAMES="$native" -out:"$work/stress-native-$mode") > "$log" 2>&1 || { cat "$log"; echo "failed, complete log $log"; exit 1; }
   cat "$log"
-  grep -Eq "Finished 3 tests" "$log"
-  python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,flowrun,runhost -o:"$mode" -out:"$work/noko-stress-$mode"
-  odin build odin/cmd/noko -vet -vet-packages:main,flowrun,runhost -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/noko-stress-driver-$mode"
-  odin build tests/prompt_stress/reader -vet -vet-packages:main -o:"$mode" -out:"$work/stress-reader-$mode"
+  grep -Eq "Finished 11 tests" "$log"
+  build_log="$work/stress-build-$mode.log"
+  (
+    set -e
+    python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,flowrun,runhost -o:"$mode" -out:"$work/noko-stress-$mode"
+    odin build odin/cmd/noko -vet -vet-packages:main,flowrun,runhost -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/noko-stress-driver-$mode"
+    odin build tests/prompt_stress/reader -vet -vet-packages:main -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/stress-reader-$mode"
+    odin build tests/prompt_stress/typed -vet -vet-packages:main -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/stress-typed-$mode"
+    echo "prompt stress builds complete"
+  ) > "$build_log" 2>&1
+  cat "$build_log"
   log="$work/stress-cli-$mode.log"
-  python -B tests/prompt_stress/check.py "$work/noko-stress-$mode" "$work/noko-stress-driver-$mode" "$work/stress-reader-$mode" "$work" > "$log" 2>&1 || { cat "$log"; echo "failed, complete log $log"; exit 1; }
+  python -B tests/prompt_stress/check.py "$work/noko-stress-$mode" "$work/noko-stress-driver-$mode" "$work/stress-reader-$mode" "$work/stress-typed-$mode" "$work" > "$log" 2>&1 || { cat "$log"; echo "failed, complete log $log"; exit 1; }
   cat "$log"
   grep -Eq '^prompt stress: cases=[0-9]+ checked=[0-9]+ failures=0 ' "$log"
-  python -B tests/prompt_stress/check.py --scan-logs "$work/stress-native-$mode.log" "$log"
+  scan="$work/stress-scan-$mode.log"
+  python -B tests/prompt_stress/check.py --scan-logs "$work/stress-native-$mode.log" "$build_log" "$log" > "$scan"
+  cat "$scan"
+  cat "$scan" >> "$log"
   echo "prompt stress $mode passed, complete log $log"
 done
 boundaries
-echo "prompt stress is incomplete: see Outstanding observations in docs/migration/noko-prompt-stress.md" >&2
-exit 1
+python -B tests/prompt_stress/observations.py "$work" $check_modes
 '''
 
 [tasks."verify:workflow-http"]
@@ -4516,7 +4525,7 @@ python -B tests/graphql_answer_task/check.py
 '''
 
 [tasks."verify:task-handover-packets"]
-description = "Verify local task handover packets: boundaries, checked native tests, Lean, Quint replay with mutants, public import probes, authenticated host tests and real debug and speed CLI and loopback processes"
+description = "Verify local task handover packets: boundaries, checked native tests with evidence mutation controls, Lean, Quint replay with mutants, public import probes, authenticated host tests and real debug and speed CLI and loopback processes"
 depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
@@ -4544,6 +4553,7 @@ for mode in $check_modes; do
   out=$(odin test odin/taskhandover -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/taskhandover-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
   echo "$out" | grep -Eq "Finished 6 tests"
+  python -B tests/task_handover_packets/evidence_check.py "$work" "$mode"
   names=main.task_serve_refusals_perform_no_store_call,main.task_serve_parse_accepts_only_the_exact_grants
   out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -out:"$work/task-cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"

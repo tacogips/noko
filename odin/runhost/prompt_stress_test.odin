@@ -11,10 +11,12 @@ import fr "../flowrun"
 import rs "../runstate"
 import st "../runstore"
 import "core:mem"
+import "core:os"
+import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 
-@(private = "file")
+@(private)
 PS_PLAN :: `{"format":"noko-local-v1","id":"repair","entryStepId":"start",
 "nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"ag","kind":"agent"}],
 "steps":[{"id":"start","nodeId":"seed"},{"id":"work","nodeId":"ag"}],
@@ -23,23 +25,47 @@ PS_PLAN :: `{"format":"noko-local-v1","id":"repair","entryStepId":"start",
 @(private = "file")
 PS_LIMIT :: 200
 
-@(private = "file")
-ps_grant :: proc() -> fr.Grant {
-	return {executable = "/synthetic/agent", working_dir = "/synthetic/work", home = "/synthetic/work/home", model = "m"}
+// All paths and the configured model belong to this private fixture. The
+// configured model is borrowed from the test runner's temporary allocator.
+@(private)
+ps_grant :: proc(t: ^testing.T, root: string) -> (grant: fr.Grant, ok: bool) {
+	path := strings.concatenate({root, "/test-model.conf"}, context.temp_allocator)
+	model := root[len(root)-6:]
+	testing.expect(t, os.write_entire_file_from_string(path, model, {.Read_User, .Write_User}) == nil) or_return
+	configured, err := os.read_entire_file(path, context.temp_allocator)
+	testing.expect(t, err == nil && len(configured) != 0) or_return
+	home := strings.concatenate({root, "/home"}, context.temp_allocator)
+	if !os.exists(home) {
+		testing.expect(t, os.make_directory(home, {.Read_User, .Write_User, .Execute_User}) == nil) or_return
+	}
+	return {
+		executable = strings.concatenate({root, "/no-provider"}, context.temp_allocator),
+		working_dir = root, home = home, model = string(configured),
+	}, true
 }
 
 // A new run in a private directory below .raven. root borrows path.
-@(private = "file")
-ps_create :: proc(t: ^testing.T, path: []u8) -> (h: ^Prompt_Host, root: string, ok: bool) {
+@(private)
+ps_root :: proc(t: ^testing.T, path: []u8) -> (root: string, ok: bool) {
 	tmpl := [18]u8{'.', 'r', 'a', 'v', 'e', 'n', '/', 'p', 's', 't', '-', 'X', 'X', 'X', 'X', 'X', 'X', 0}
 	testing.expect(t, posix.mkdtemp(&tmpl[0]) != nil) or_return
 	cwd: [1024]u8
 	testing.expect(t, posix.getcwd(&cwd[0], len(cwd)) != nil) or_return
-	n := copy(path, string(cstring(&cwd[0])))
+	prefix, suffix := string(cstring(&cwd[0])), string(cstring(&tmpl[0]))
+	testing.expect(t, len(prefix) + 1 + len(suffix) <= len(path)) or_return
+	n := copy(path, prefix)
 	path[n] = '/'
 	n += 1
-	n += copy(path[n:], string(cstring(&tmpl[0])))
-	root = string(path[:n])
+	n += copy(path[n:], suffix)
+	return string(path[:n]), true
+}
+
+@(private = "file")
+ps_create :: proc(t: ^testing.T, path: []u8) -> (h: ^Prompt_Host, root: string, ok: bool) {
+	root, ok = ps_root(t, path)
+	if !ok {return nil, "", false}
+	grant, granted := ps_grant(t, root)
+	if !granted {return nil, "", false}
 	cfg := Prompt_Config{
 		stall_s = 5, max_replacements = 1, max_steps = 4, step_ceiling = 4,
 		deadline_ms = 600000, prompt_limit = PS_LIMIT,
@@ -49,7 +75,7 @@ ps_create :: proc(t: ^testing.T, path: []u8) -> (h: ^Prompt_Host, root: string, 
 	boot, booted := boot_of({})
 	testing.expect(t, clocked && booted) or_return
 	source := string(PS_PLAN)
-	host, reason := prompt_host_create(root, transmute([]u8)source, 7, boot, clock, ps_grant(), cfg, context.allocator)
+	host, reason := prompt_host_create(root, transmute([]u8)source, 7, boot, clock, grant, cfg, context.allocator)
 	testing.expect_value(t, reason, st.Reason.None) or_return
 	return host, root, true
 }
@@ -60,7 +86,7 @@ ps_step :: proc(h: ^Prompt_Host, event: rs.Event, facts: st.Prompt_Observed = {}
 	return prompt_host_step(h, {event = event}, h.head.last_ms, false, facts)
 }
 
-@(private = "file")
+@(private)
 ps_committed :: proc(t: ^testing.T, out: Prompt_Result, loc := #caller_location) -> bool {
 	return testing.expect_value(t, out.reason, st.Reason.None, loc = loc) &&
 	       testing.expect_value(t, out.status, rs.Status.Prepared, loc = loc) &&
@@ -68,7 +94,7 @@ ps_committed :: proc(t: ^testing.T, out: Prompt_Result, loc := #caller_location)
 }
 
 // Seed, then park the sole agent attempt on a local overflow. Nothing launches.
-@(private = "file")
+@(private)
 ps_park :: proc(t: ^testing.T, h: ^Prompt_Host) -> bool {
 	seed := ps_step(h, {op = .Reserve})
 	ps_committed(t, seed) or_return
@@ -129,9 +155,11 @@ ps_new_work :: proc(t: ^testing.T, work: Ps_Work, mark: bool) {
 	case .Dispatch:
 		out = ps_step(h, {op = .Dispatch, key = seed})
 	case .Retry:
+		grant, granted := ps_grant(t, root)
+		if !granted {return}
 		request := Prompt_Repair{
 			id = 1, head = before.revision, text = "ok", consent = true, boot = h.policy.boot,
-			now_ms = h.head.last_ms, grant = ps_grant(),
+			now_ms = h.head.last_ms, grant = grant,
 		}
 		class, repaired := prompt_host_repair(h, request)
 		testing.expect(t, class == .Fresh)
@@ -160,7 +188,8 @@ ps_new_work :: proc(t: ^testing.T, work: Ps_Work, mark: bool) {
 	}
 
 	prompt_host_close(h)
-	grant := ps_grant()
+	grant, granted := ps_grant(t, root)
+	if !granted {return}
 	again, reason := prompt_host_open(root, 7, context.allocator, &grant)
 	h = again
 	if !testing.expect_value(t, reason, st.Reason.None) {return}
@@ -181,14 +210,14 @@ prompt_stress_late_check_without_marker_commits :: proc(t: ^testing.T) {
 	for work in Ps_Work {ps_new_work(t, work, false)}
 }
 
-@(private = "file")
+@(private)
 Ps_Failing :: struct {
 	backing: mem.Allocator,
 	left: int,
 	failed: bool,
 }
 
-@(private = "file")
+@(private)
 ps_failing :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc: runtime.Source_Code_Location = #caller_location) -> ([]u8, mem.Allocator_Error) {
 	f := cast(^Ps_Failing)data
 	#partial switch mode {
@@ -223,7 +252,8 @@ ps_sweep :: proc(t: ^testing.T, op: Operation, verb: string) {
 		injected = injected || f.failed
 		testing.expectf(t, viewed || f.failed, "%s failed without an injection at %d", verb, n)
 
-		grant := ps_grant()
+		grant, granted := ps_grant(t, root)
+		if !granted {return}
 		again, reason := prompt_host_open(root, 7, context.allocator, &grant)
 		if !testing.expectf(t, reason == .None, "%s left an unreadable run at %d", verb, n) {return}
 		terminal := prompt_host_view(again).terminal

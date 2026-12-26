@@ -573,15 +573,35 @@ def audit_direct_calls():
     by_path = re.compile(r"posix\.(open|stat|lstat|opendir)\(")
     path_callers = {"profile_host_darwin.odin", "gitfinal_proc_darwin.odin",
                     "session_diff_barrier_darwin.odin"}
+    # Path calls outside the run store, each named with its exact text and count.
+    path_calls = {
+        "catalog_preflight_darwin.odin": {"posix.open(cstring(raw_data(buf[:])), {.DIRECTORY, .CLOEXEC})": 1},
+        "driver_darwin.odin": {"posix.open(cpath, {.WRONLY, .CREAT, .APPEND, .CLOEXEC, .NOFOLLOW}, {.IRUSR, .IWUSR})": 1},
+        "launch_darwin.odin": {"posix.lstat(cstring(raw_data(buf[:])), &s)": 1},
+        "session_history_store_darwin.odin": {"posix.lstat(name, &file)": 1, "posix.lstat(directory, &parent)": 1,
+                                              "posix.lstat(name, &st)": 1,
+                                              "posix.open(name, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})": 1},
+        "session_maintenance_darwin.odin": {"posix.lstat(cstring(&buf[0]), &meta)": 1},
+        "session_recovery_darwin.odin": {
+            "posix.lstat(name, &st)": 1,
+            "posix.open(name, {.CREAT, .RDWR, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))": 1},
+    }
     for package in ("odin/runhost", "odin/runstore"):
         for path in sorted((ROOT / package).glob("*.odin")):
             if path.name.endswith("_test.odin") or path.name == "probe_darwin.odin":
                 continue
-            lines = path.read_text().splitlines()
+            text = path.read_text()
+            named = path_calls.get(path.name, {})
+            for call, count in named.items():
+                check(text.count(call) == count, f"path call {path.name}: {call} is there {text.count(call)} times")
+            lines = text.splitlines()
             for n, line in enumerate(lines):
                 check(not bare.search(line), f"unobserved call {path.name}:{n + 1}")
                 root_open = path.name == "fs_darwin.odin" and 'posix.open("/",' in line
-                check(not by_path.search(line) or path.name in path_callers or root_open,
+                rest = line
+                for call in named:
+                    rest = rest.replace(call, "")
+                check(not by_path.search(rest) or path.name in path_callers or root_open,
                       f"unobserved path call {path.name}:{n + 1}")
                 if "posix.fdopendir(" in line:
                     check("note_scan(" in lines[n - 1], f"unobserved scan {path.name}:{n + 1}")

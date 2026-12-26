@@ -13,6 +13,7 @@ snapshots, corruption, refusal with no output and a comparison with disposable
 search and a brute-force eligible-corpus reference. Plain search stays no-write.
 Logs and metrics stay under .raven. Scratch is private (RAVEN_RUN_DIR)."""
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
@@ -26,7 +27,7 @@ import types
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-from local_quint import verify as verify_quint  # noqa: E402
+from local_quint import build_argv, stop_on_signal, verify as verify_quint  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1]))
@@ -47,8 +48,10 @@ FAILED_TESTS = {"partial_swap": ("publish_requires_every_guard",),
                 "premature_reclaim": ("cleanup_never_touches_head_pinned_or_foreign",),
                 "ignored_tombstone": ("deleted_keys_are_not_live",)}
 # The replay field that must differ per mutant.
+# A tombstone carried into either mode makes verification reject publication.
+# The first difference is the published key set, before a query can run.
 FIELD = {"partial_swap": "head_gen", "early_advance": "head_gen", "skip_grant": "status",
-         "premature_reclaim": "gens", "ignored_tombstone": "visible"}
+         "premature_reclaim": "gens", "ignored_tombstone": "head_keys"}
 GOALS = ("neverPublish", "neverIncomplete", "neverBase", "neverGrant", "neverRevoked", "neverStale",
          "neverRefused", "neverSeen")
 
@@ -60,11 +63,62 @@ def load_cases():
     return module
 
 
+def from_anywhere(model, invariant, depth, port):
+    return [*build_argv(model, invariant, depth, port), "--init", "anywhere"]
+
+
+def prove_model(model, work, evidence, sink, require):
+    """`safe` through depth eight with nine available generation IDs, by one-step induction.
+
+    The solver establishes the initial state separately,
+    and one step from any state that satisfies it keeps it. The control forgets
+    that an open build is not the head, so its step must break."""
+    text = model.read_text()
+    fact = " and (s.head.exists implies s.head.gen != s.sh.gen)"
+    require(text.count(fact) == 1, "the induction control must match one place")
+    weak = work / "weak.qnt"
+    weak.write_text(text.replace(fact, ""))
+    counterexample = (evidence / "induction-control.itf.json").resolve()
+
+    def control_argv(source, invariant, depth, port):
+        return [*from_anywhere(source, invariant, depth, port), "--out-itf", str(counterexample)]
+
+    jobs = [("quint-induction-step", model, "inductive", 1, "safe", from_anywhere),
+            ("quint-induction-base", model, "inductive", 0, "safe", build_argv),
+            ("quint-induction-control", weak.resolve(), "inductive", 1, "reachable", control_argv)]
+
+    def one(job):
+        name, source, invariant, depth, expect, argv = job
+        started = time.monotonic()
+        verify_quint(source, invariant, depth, expect, work, evidence, name, sink=sink, argv_builder=argv)
+        print(f"{name} accepted in {time.monotonic() - started:.1f}s", flush=True)
+
+    # Each checker is one JVM with its own solver.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for future in [pool.submit(one, job) for job in jobs]:
+            future.result()
+    states = json.loads(counterexample.read_text())["states"]
+    require(len(states) == 2, "the induction control did not exhibit a one-step counterexample")
+    first = states[0]
+    cur = first["cur"]
+    require(first["inp"]["op"] == "init" and first["status"] == "Ok" and first["prev"] == cur
+            and cur["head"]["exists"] and cur["sh"]["on"] and cur["head"]["gen"] == cur["sh"]["gen"],
+            "the induction control did not start in the weakened frame")
+    accepted = {r["step"] for r in sink if r["accepted"]}
+    require(accepted == {job[0] for job in jobs}, "not all Quint checks accepted")
+
+
 def git(*args):
     return subprocess.run(["git", *args], capture_output=True, text=True, cwd=ROOT).stdout.strip()
 
 
 def main():
+    # The induction takes most of the time, so it runs beside every other stage.
+    with stop_on_signal(), ThreadPoolExecutor(max_workers=1) as pool:
+        gate(pool)
+
+
+def gate(pool):
     os.chdir(ROOT)
     noko = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else check_modes.noko()
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
@@ -73,20 +127,23 @@ def main():
     (ROOT / ".raven").mkdir(exist_ok=True)
     evidence = Path(tempfile.mkdtemp(prefix="searchindex-check.", dir=ROOT / ".raven"))
     work = Path(os.path.realpath(tempfile.mkdtemp(prefix="searchindex-bin.", dir=scratch_root)))
-    print("evidence", evidence.relative_to(ROOT), flush=True)
+    print("evidence", evidence.relative_to(ROOT), "initial load", os.getloadavg(), flush=True)
     summary = {"revision": git("rev-parse", "HEAD"), "steps": [], "quint_verify": []}
 
     def run(name, argv, env=None, expect_fail=False, cwd=None):
         log = evidence / (name + ".log")
         merged = dict(os.environ, **(env or {}))
+        started = time.monotonic()
         with log.open("x") as output:
             result = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
                                     timeout=3600, env=merged, cwd=cwd or ROOT)
         text = log.read_text(errors="replace")
         ok = (result.returncode != 0) if expect_fail else (result.returncode == 0)
-        summary["steps"].append({"name": name, "exit": result.returncode,
+        elapsed = round(time.monotonic() - started, 2)
+        summary["steps"].append({"name": name, "exit": result.returncode, "seconds": elapsed,
                                  "expected_failure": expect_fail, "log": str(log.relative_to(ROOT))})
-        print(name, "exit", result.returncode, "(expected failure)" if expect_fail else "", flush=True)
+        print(name, "exit", result.returncode, f"in {elapsed:.2f}s",
+              "(expected failure)" if expect_fail else "", flush=True)
         if not ok:
             raise RuntimeError(name + " failed:\n" + text[-3000:])
         return text
@@ -101,6 +158,8 @@ def main():
     transcripts.controls(require)
     judgement_controls(require)
     require((HAKO / ".raven/libhako_sqlite.a").exists(), "pinned SQLite archive missing (build:hako-sqlite)")
+
+    run("parallel-quint-supervisor", [sys.executable, "-B", ROOT / "tests/retrieval/test_parallel_quint.py"])
 
     # --- package boundaries ------------------------------------------------------------
     deps = ROOT / ".agents/skills/odin-package-design/scripts/deps.py"
@@ -181,18 +240,27 @@ def main():
     require("passing" in witnesses and "failing" not in witnesses, "witness runs did not all pass")
     traces = sorted(evidence.glob("*_run*.itf.json")) or sorted(evidence.glob("*.itf.json"))
     require(len(traces) >= 14, "expected a trace per named witness")
-    for seed in range(1, SEEDS + 1):
-        target = evidence / f"seed-{seed}.itf.json"
-        run(f"quint-seed-{seed}", ["quint", "run", model, "--backend", "rust", "--invariant", "safe",
-                                    "--max-steps", str(STEPS), "--max-samples", "1", "--seed", str(seed),
-                                    "--out-itf", str(target)])
+    proof = pool.submit(prove_model, model.resolve(), work, evidence, summary["quint_verify"], require)
+    # One process writes every seeded trace: {seq} counts from zero.
+    run("quint-seeds", ["quint", "run", model, "--backend", "rust", "--invariant", "inductive", "--max-steps", str(STEPS),
+                        "--max-samples", str(SEEDS), "--n-traces", str(SEEDS), "--seed", "1", "--verbosity", "1",
+                        "--out-itf", str(evidence / "seed-{seq}.itf.json")])
+    seeded = [evidence / f"seed-{seq}.itf.json" for seq in range(SEEDS)]
+    runs = [json.loads(p.read_text())["states"] for p in seeded]
+    require(all(len(states) == STEPS + 1 for states in runs), "a seeded trace is short")
+    require(len({json.dumps(states, sort_keys=True) for states in runs}) == SEEDS, "two seeded traces are equal")
+    traces += seeded
+    # Each goal state is reachable: a simulated run of at most eight steps from
+    # the start ends in it. The trace is evidence itself and is replayed too.
+    for goal in GOALS:
+        target = evidence / f"reach-{goal}.itf.json"
+        text = run("quint-reach-" + goal, ["quint", "run", model, "--backend", "rust", "--invariant", goal,
+                                           "--max-steps", "8", "--max-samples", "200000", "--seed", "12345",
+                                           "--verbosity", "1", "--out-itf", str(target)], expect_fail=True)
+        require(re.search(r"^\[violation\] Found an issue", text, re.M) and re.search(rf"❌ {goal}$", text, re.M),
+                f"{goal} was not reached")
+        require(2 <= len(json.loads(target.read_text())["states"]) <= 9, f"{goal} has no trace")
         traces.append(target)
-    for name, invariant, expect in (("quint-depth8", "safe", "safe"),
-                                    *(("quint-reach-" + goal, goal, "reachable") for goal in GOALS)):
-        verify_quint(model.resolve(), invariant, 8, expect, work, evidence, name, sink=summary["quint_verify"])
-        print(name, "accepted", flush=True)
-    accepted = {r["step"] for r in summary["quint_verify"] if r["accepted"]}
-    require(accepted == {"quint-depth8", *("quint-reach-" + goal for goal in GOALS)}, "not all Quint checks accepted")
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
@@ -201,19 +269,25 @@ def main():
         run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
                                          f"-define:SEARCHINDEX_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
-        for trace in traces:
+        candidates = [evidence / "tombstone_run.itf.json"] if mutant == "ignored_tombstone" else traces
+        for trace in candidates:
             log = evidence / f"control-{mutant}-{trace.stem}.log"
             with log.open("x") as output:
                 result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
                                         env=dict(os.environ, RAVEN_RUN_DIR=str(work)), timeout=900)
-            if result.returncode != 0 and FIELD[mutant] in log.read_text(errors="replace"):
+            output = log.read_bytes()
+            if (result.returncode == 1 and b"STATE_MISMATCH" in output
+                    and f"field {FIELD[mutant]}:".encode() in output):
                 failing = trace
                 break
         require(failing is not None, f"control {mutant} never failed the {FIELD[mutant]} comparison")
         minimized = evidence / f"minimized-{mutant}.itf.json"
         run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
             env={"RAVEN_RUNNER_BIN": str(binary), "RAVEN_RUN_DIR": str(work)})
-        run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})
+        mismatch = run("minimized-" + mutant + "-fails", [binary, minimized],
+                       expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})
+        require(exit_of_last() == 1 and "STATE_MISMATCH" in mismatch and f"field {FIELD[mutant]}:" in mismatch,
+                f"minimizing changed the diagnostic for {mutant}")
         run("minimized-" + mutant + "-clean", [clean, minimized], env={"RAVEN_RUN_DIR": str(work)})
         summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "minimized": str(minimized.relative_to(ROOT))}
     run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
@@ -233,6 +307,7 @@ def main():
         stray_write_control(base, binary, fixture, work / ("stray-" + label), evidence, require)
         metrics["binaries"][label] = cases.metrics
         require(not cases.fails, f"{label} CLI failures:\n" + "\n".join(cases.fails))
+    proof.result()
     summary["metrics"] = metrics
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
     print("SEARCHINDEX_METRICS", json.dumps(metrics))
@@ -559,6 +634,9 @@ class IndexCases:
         c = self.c
         c.board, c.know = c.world("diff")
         self.adopt_stores()
+        # Both granted stores must be initialized. Leave the knowledge source
+        # empty of live notes so the reference corpus stays the authored tasks.
+        self.edit(["note\t1\tops\t-\tinitial note", "delete\t1\t1\tops"])
         lines, texts = [], []
         words = ["alpha", "beta", "gammaray", "日本語", "検索", "éclair", "naïve", "zeta"]
         for i in range(1, 13):
@@ -575,7 +653,7 @@ class IndexCases:
         docs = {f"item:{task:020d}": text for task, text in zip(ids, texts)}
         idx = self.idx("diff")
         done = self.index("rebuild", idx)
-        self.check(done.returncode == 0, "differential rebuild")
+        self.check(done.returncode == 0, f"differential rebuild: {done.returncode} {done.stderr!r}")
         hits = total = 0
         for word in ("alpha", "gammaray", "日本", "検索", "token7", "zeta", "naïve",
                      "café", "café", "ka゙", "combiningmark"):

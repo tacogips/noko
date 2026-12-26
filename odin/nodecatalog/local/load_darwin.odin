@@ -41,9 +41,8 @@ load_through :: proc(c: ^nc.Collector, request: nc.Request, roots: Roots, alloca
 	}
 	defer virtual.arena_destroy(&arena)
 	context.allocator = virtual.arena_allocator(&arena)
-	if front.wrap != nil {
-		context.allocator = front.wrap(front.ctx, context.allocator)
-	}
+	// Set at this level: a context set in an inner block ends with that block.
+	context.allocator = front.wrap(front.ctx, context.allocator) if front.wrap != nil else context.allocator
 	context.temp_allocator = context.allocator
 	if !nc.add_builtins(c) {
 		return false

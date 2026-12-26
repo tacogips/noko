@@ -250,7 +250,7 @@ loop_reader_confirm :: proc(r: ^Loop_Reader) -> (reason: Loop_Reason) {
 loop_file :: proc(r: ^Loop_Reader, dir: i32, name: string, pin: ^Loop_Pin, first: bool, max_size: int) -> (data: []u8, reason: Loop_Reason) {
 	nbuf, valid := name_buffer(name)
 	if !valid {return nil, .Unavailable}
-	fd := i32(posix.openat(posix.FD(dir), cname_of(&nbuf), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	fd := i32(sys_openat(posix.FD(dir), cname_of(&nbuf), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {return nil, .Unavailable}
 	keep := false
 	defer if !keep {posix.close(posix.FD(fd))}
@@ -300,11 +300,12 @@ loop_host_name :: proc(id: u64) -> (name: [18]u8) {
 @(private = "file")
 loop_staging_clean :: proc(host, run: i32) -> Loop_Reason {
 	entry: posix.stat_t
-	if posix.fstatat(posix.FD(run), "pending", &entry, {.SYMLINK_NOFOLLOW}) == .OK {return .Stale}
+	if sys_lstatat(posix.FD(run), "pending", &entry) == .OK {return .Stale}
 	if rh_errno()^ != ENOENT {return .Unavailable}
 	// A fresh descriptor, so no shared directory offset is moved.
-	duplicate := posix.openat(posix.FD(host), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	duplicate := sys_openat(posix.FD(host), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
 	if duplicate < 0 {return .Unavailable}
+	note_scan(i32(duplicate))
 	dir := posix.fdopendir(duplicate)
 	if dir == nil {
 		posix.close(duplicate)
