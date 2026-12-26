@@ -1862,7 +1862,11 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 				set_store_error(out, r, .Validate)
 				return false
 			}
-			close_fd(lock_fd)
+			// No marker after a probe that did not close.
+			if !release_fd(s.platform.release_probe, lock_fd) {
+				set_store_error(out, .IO, .Validate)
+				return false
+			}
 		}
 		if !progress_mode_ok(binding_buf[:], header) {
 			set_store_error(out, .Corrupt, .Validate)
@@ -1889,7 +1893,10 @@ cancel_mark_and_wait :: proc(s: ^Session, out: ^Report, host_fd: i32) -> bool {
 		set_store_error(out, jreason, .Read)
 		return false
 	}
-	close_fd(jfd)
+	if !release_fd(s.platform.release_probe, jfd) {
+		set_store_error(out, .IO, .Read)
+		return false
+	}
 	if r := place_cancel_marker(host_fd, s.device); r != .None {
 		set_store_error(out, r, .Stage)
 		return false

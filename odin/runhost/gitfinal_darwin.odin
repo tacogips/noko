@@ -83,6 +83,21 @@ Gf_Args :: struct {
 	repo:     string,
 	req:      gf.Request, // w is filled after the repository is pinned
 	child_seams: Gf_Seams, // tests only; the zero value is the real calls
+	write:       Gf_Write, // tests only; nil is native standard output
+	write_ctx:   rawptr,
+}
+
+// Takes the one JSON line of a result. ctx is the test's and outlives the call.
+@(private)
+Gf_Write :: #type proc(ctx: rawptr, line: string) -> bool
+
+// What a test observes or replaces in one command; the zero value is the real one.
+@(private)
+Gf_Command_Seams :: struct {
+	release: st.Release_Probe,
+	child:   Gf_Seams,
+	write:   Gf_Write,
+	ctx:     rawptr, // of write
 }
 
 @(private)
@@ -211,7 +226,8 @@ gf_report :: proc(a: ^Gf_Args, phase: string, rec: ^gf.Record) -> int {
 		bput(&b, "\"")
 	}
 	bput(&b, "}}\n")
-	if !b.ok || !fr.native_write(.Out, string(storage[:b.n])) {
+	line := string(storage[:b.n])
+	if !b.ok || !(a.write(a.write_ctx, line) if a.write != nil else fr.native_write(.Out, line)) {
 		_ = fr.native_write(.Err, "noko workflow git-finalize: error: write failed\n")
 		return 1
 	}
@@ -495,6 +511,11 @@ gf_git_lineage :: proc(a: ^Gf_Args) -> gf.Reason {
 
 // Entry point for `noko workflow git-finalize ...`. args follow the verb.
 git_finalize_main :: proc(args: []string) -> int {
+	return git_finalize_command(args, {})
+}
+
+@(private)
+git_finalize_command :: proc(args: []string, seams: Gf_Command_Seams) -> int {
 	fr.native_ignore_sigpipe()
 	a, ok := gf_parse(args)
 	if !ok {
@@ -506,20 +527,33 @@ git_finalize_main :: proc(args: []string) -> int {
 	if rreason != .None || receipt.revision != a.revision || receipt.chain != a.digest || receipt.terminal.cause != .Succeeded {
 		return gf_fail(.Missing_Evidence)
 	}
+	a.child_seams, a.write, a.write_ctx = seams.child, seams.write, seams.ctx
 	s := gf_new_session(context.allocator)
 	if s == nil {return gf_fail(.Unknown)}
-	defer cleanup_session(s)
+	s.platform.release_probe = seams.release
+	code := gf_run_session(s, &a, receipt)
+	// A failed release turns only a success into a failure.
+	if !cleanup_session(s) && code == 0 {
+		_ = fr.native_write(.Err, "noko workflow git-finalize: error: cleanup_failed\n")
+		code = 1
+	}
+	return code
+}
+
+// The command under the live session, which the caller releases.
+@(private)
+gf_run_session :: proc(s: ^Session, a: ^Gf_Args, receipt: Receipt_Data) -> int {
 	// Status writes nothing, not even a missing owner lock.
 	if r := gf_open_host(s, a.root, a.id, a.status); r != .None {return gf_fail(.Missing_Evidence)}
 	state := gf_read_state(s.host_fd, s.device)
 	if a.status {
 		if r := gf_status_bound(s, receipt, &state); r != .None {return gf_fail(r)}
-		if !state.present {return gf_report(&a, "absent", nil)}
+		if !state.present {return gf_report(a, "absent", nil)}
 		names := [gf.Phase]string{.Absent = "absent", .Pending = "pending", .Conflict = "conflict", .Done = "done"}
-		return gf_report(&a, names[state.phase], &state.intent)
+		return gf_report(a, names[state.phase], &state.intent)
 	}
 	if !state.valid {return gf_fail(.Unknown)}
-	return gf_finalize(s, &a, receipt, &state)
+	return gf_finalize(s, a, receipt, &state)
 }
 
 // The receipt was read before ownership: the owned store must hold that same

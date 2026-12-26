@@ -378,9 +378,11 @@ family_reopen_run :: proc(f: ^Family_Session) {
 		}
 		f.armed = true
 	}
-	if f.host_fd >= 0 {
-		close_fd(f.host_fd)
-		f.host_fd = -1
+	// Only a busy cancellation holds a host here. The marker stays when this
+	// handoff fails, and nothing is reopened.
+	if !release_slot(f.platform.release_probe, &f.host_fd) {
+		set_store_error(out, .IO, .Read)
+		return
 	}
 	host_fd, hreason := open_named_dir(root_fd, family_hname(f))
 	if hreason != .None {
@@ -526,7 +528,10 @@ family_cancel_busy :: proc(f: ^Family_Session) -> bool {
 		set_store_error(out, jreason, .Read)
 		return false
 	}
-	close_fd(jfd)
+	if !release_fd(f.platform.release_probe, jfd) {
+		set_store_error(out, .IO, .Read)
+		return false
+	}
 	if r := place_cancel_marker(host_fd, f.device); r != .None {
 		set_store_error(out, r, .Stage)
 		return false
