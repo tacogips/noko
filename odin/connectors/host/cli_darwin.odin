@@ -9,7 +9,6 @@ package connector_host
 import "base:intrinsics"
 import "base:runtime"
 import "core:c"
-import "core:sys/posix"
 import "core:time"
 import catalog "../catalog"
 
@@ -48,25 +47,16 @@ Sink :: struct {
 	write_err: proc(ctx: rawptr, data: []u8) -> bool,
 }
 
+// Whether an interrupt or termination request was latched.
 @(private)
-fd_write :: proc(fd: c.int, data: []u8) -> bool {
-	done := 0
-	for done < len(data) {
-		n := cli_write(fd, raw_data(data[done:]), c.size_t(len(data)) - c.size_t(done))
-		if n > 0 {
-			done += int(n)
-			continue
-		}
-		if n < 0 && posix.errno() == .EINTR {continue}
-		return false
-	}
-	return true
+sigint_latched :: proc() -> bool {
+	return intrinsics.atomic_load(&sigint_seen) != 0
 }
 
 real_sink :: proc() -> Sink {
 	return Sink {
-		write_out = proc(ctx: rawptr, data: []u8) -> bool {return fd_write(1, data)},
-		write_err = proc(ctx: rawptr, data: []u8) -> bool {return fd_write(2, data)},
+		write_out = proc(ctx: rawptr, data: []u8) -> bool {return write_bounded(1, data, OUTPUT_TIME, .Result)},
+		write_err = proc(ctx: rawptr, data: []u8) -> bool {return write_bounded(2, data, OUTPUT_TIME, .Diagnostic)},
 	}
 }
 
@@ -77,9 +67,7 @@ real_env :: proc(allocator: runtime.Allocator) -> Env {
 			if ns <= 0 {return 0, false}
 			return u64(ns / 1_000_000_000), true
 		},
-		cancelled = proc(ctx: rawptr) -> bool {
-			return intrinsics.atomic_load(&sigint_seen) != 0
-		},
+		cancelled = proc(ctx: rawptr) -> bool {return sigint_latched()},
 		allocator = allocator,
 	}
 }
@@ -133,6 +121,7 @@ render_list :: proc(sink: Sink) -> int {
 	o := out_make(buf[:])
 	out_put(&o, `{"schema":"noko.connector.list/1","operations":[`)
 	t := catalog.registration_table()
+	cache: Pin_Cache
 	for r, i in t {
 		if i > 0 {out_byte(&o, ',')}
 		out_put(&o, `{"id":"`)
@@ -146,11 +135,10 @@ render_list :: proc(sink: Sink) -> int {
 		out_put(&o, `,"outputCeiling":`)
 		out_u64(&o, r.output_ceiling)
 		out_put(&o, `,"pin":"`)
-		pin, pw := verified_pin(r.id, r.release)
-		if pw == .Unverified {pin, _ = computed_pin(r.id, r.release)}
+		pin, verified := listed_pin(r, PINS_LOCK, &cache)
 		out_hex(&o, pin)
 		out_put(&o, `","pinVerified":`)
-		out_put(&o, "true" if pw == .None else "false")
+		out_put(&o, "true" if verified else "false")
 		out_byte(&o, '}')
 	}
 	out_put(&o, "]}\n")
@@ -201,8 +189,101 @@ render_slot :: proc(o: ^Out, route: int, store: Digest, slot: Slot, now: u64, li
 	}
 }
 
+// What one verb on a store has to say. It owns the bytes, so the store is closed and
+// its lock released before any of it reaches a sink.
+@(private)
+Answer :: struct {
+	class:      string, // set with a refusal or failure
+	why:        Reason,
+	buf:        [2048]u8,
+	n:          int, // bytes of buf, unless the invocation holds the envelope
+	invocation: Invocation, // owned; released by the caller
+}
+
+@(private)
+refusal :: proc(class: string, why: Reason) -> Answer {
+	return Answer{class = class, why = why}
+}
+
+// One verb under the exclusive lock, which ends with this procedure. Nothing is
+// written here.
+@(private)
+perform :: proc(p: ^Parsed, route: int, env: Env) -> Answer {
+	s: Store
+	if why := store_open(&s, p.store, false); why != .None {return refusal("store", why)}
+	defer store_close(&s)
+	a := Args {
+		store_id   = p.store_id,
+		generation = p.generation,
+		pin        = p.pin,
+		release    = p.release,
+		new_pin    = p.new_pin,
+		dir        = p.directory,
+		leaf       = p.file,
+		content    = p.content,
+		expires    = p.expires,
+		max_input  = p.max_input,
+		max_output = p.max_output,
+	}
+	answer: Answer
+	o := out_make(answer.buf[:])
+	switch p.verb {
+	case .None, .List, .Create:
+		return refusal("refused", .Invalid_Request)
+	case .Inspect:
+		ins, why := op_inspect(&s, route, p.store_id, env)
+		if why != .None {return refusal("inspect", why)}
+		out_put(&o, `{"schema":"noko.connector.inspect/1",`)
+		render_slot(&o, route, s.id, ins.slot, ins.now, ins.live, ins.verified, true)
+	case .Install, .Activate, .Revoke, .Upgrade, .Remove:
+		kind := Change.Install
+		#partial switch p.verb {
+		case .Activate: kind = .Activate
+		case .Revoke: kind = .Revoke
+		case .Upgrade: kind = .Upgrade
+		case .Remove: kind = .Remove
+		}
+		slot, why := op_change(&s, kind, route, a, env)
+		if why != .None {return refusal(VERB_NAMES[p.verb], why)}
+		out_put(&o, `{"schema":"noko.connector.change/1","change":"`)
+		out_put(&o, VERB_NAMES[p.verb])
+		out_put(&o, `","confirmed":true,`)
+		render_slot(&o, route, s.id, slot, 0, false, false, false)
+	case .Resolve:
+		res, why := op_resolve(&s, route, a, env)
+		if why != .None {return refusal("resolve", why)}
+		out_put(&o, `{"schema":"noko.connector.resolve/1",`)
+		render_slot(&o, route, s.id, res.slot, 0, false, false, false)
+		out_put(&o, `,"inputBytes":`)
+		out_u64(&o, res.input_size)
+		out_put(&o, `,"inputCap":`)
+		out_u64(&o, res.input_cap)
+		out_put(&o, `,"outputCap":`)
+		out_u64(&o, res.output_cap)
+	case .Invoke:
+		inv, why := op_invoke(&s, route, a, env)
+		if why != .None {
+			invocation_release(&inv)
+			return refusal("invoke", why)
+		}
+		// The envelope moves to the answer.
+		return Answer{invocation = inv}
+	}
+	out_put(&o, "}\n")
+	if !o.ok {return refusal("output", .Limit)}
+	answer.n = o.n
+	return answer
+}
+
 // Run one invocation. argv is the tail after `connector`.
 execute :: proc(argv: []string, sink: Sink, env: Env) -> int {
+	return execute_shared(argv, sink, env, &process_signals)
+}
+
+// execute with the share that holds SIGINT, so a test can fail its setup and restoration.
+// lifetime: share is the caller's and outlives the call.
+@(private)
+execute_shared :: proc(argv: []string, sink: Sink, env: Env, share: ^Signal_Share) -> int {
 	p: Parsed
 	if !parse(argv, &p) {return usage(sink)}
 	if p.help {
@@ -223,12 +304,23 @@ execute :: proc(argv: []string, sink: Sink, env: Env) -> int {
 	}
 	// Signals are latched only after admission, so an early interrupt ends the process
 	// by default action with nothing on stdout.
-	act := Sigaction {
-		handler = transmute(uintptr)on_sigint,
-	}
-	_ = cli_sigaction(SIGINT, &act, nil)
+	// The share is the same one a bounded write takes, so overlapping calls in one
+	// process restore the handler that was there before the first of them.
+	// Without the latch nothing is created or dispatched.
+	latched, ok := signals_acquire(share, {.Int})
+	if !ok {return fail(sink, "signals", .IO)}
+	code := run_admitted(&p, route, sink, env)
+	// A handler that could not be put back is a failure. It never hides an earlier one,
+	// and nothing is repeated.
+	if !signals_release(share, latched) && code == 0 {return fail(sink, "signals", .IO)}
+	return code
+}
 
+// An admitted verb that needs a store, while the caller holds SIGINT.
+@(private)
+run_admitted :: proc(p: ^Parsed, route: int, sink: Sink, env: Env) -> int {
 	if p.verb == .Create {
+		// op_create releases the lock before it returns.
 		id, why := op_create(p.store)
 		if why != .None {return fail(sink, "store", why)}
 		buf: [256]u8
@@ -240,74 +332,28 @@ execute :: proc(argv: []string, sink: Sink, env: Env) -> int {
 		return emit(sink, buf[:o.n])
 	}
 
-	s: Store
-	if why := store_open(&s, p.store, false); why != .None {return fail(sink, "store", why)}
-	defer store_close(&s)
-	a := Args {
-		store_id   = p.store_id,
-		generation = p.generation,
-		pin        = p.pin,
-		release    = p.release,
-		new_pin    = p.new_pin,
-		dir        = p.directory,
-		leaf       = p.file,
-		content    = p.content,
-		expires    = p.expires,
-		max_input  = p.max_input,
-		max_output = p.max_output,
-	}
-	buf: [2048]u8
-	o := out_make(buf[:])
-	switch p.verb {
-	case .None, .List, .Create:
-		return usage(sink)
-	case .Inspect:
-		ins, why := op_inspect(&s, route, p.store_id, env)
-		if why != .None {return fail(sink, "inspect", why)}
-		out_put(&o, `{"schema":"noko.connector.inspect/1",`)
-		render_slot(&o, route, s.id, ins.slot, ins.now, ins.live, ins.verified, true)
-	case .Install, .Activate, .Revoke, .Upgrade, .Remove:
-		kind := Change.Install
-		#partial switch p.verb {
-		case .Activate: kind = .Activate
-		case .Revoke: kind = .Revoke
-		case .Upgrade: kind = .Upgrade
-		case .Remove: kind = .Remove
-		}
-		slot, why := op_change(&s, kind, route, a, env)
-		if why != .None {return fail(sink, VERB_NAMES[p.verb], why)}
-		out_put(&o, `{"schema":"noko.connector.change/1","change":"`)
-		out_put(&o, VERB_NAMES[p.verb])
-		out_put(&o, `","confirmed":true,`)
-		render_slot(&o, route, s.id, slot, 0, false, false, false)
-	case .Resolve:
-		res, why := op_resolve(&s, route, a, env)
-		if why != .None {return fail(sink, "resolve", why)}
-		out_put(&o, `{"schema":"noko.connector.resolve/1",`)
-		render_slot(&o, route, s.id, res.slot, 0, false, false, false)
-		out_put(&o, `,"inputBytes":`)
-		out_u64(&o, res.input_size)
-		out_put(&o, `,"inputCap":`)
-		out_u64(&o, res.input_cap)
-		out_put(&o, `,"outputCap":`)
-		out_u64(&o, res.output_cap)
-	case .Invoke:
-		inv, why := op_invoke(&s, route, a, env)
-		defer invocation_release(&inv, env.allocator)
-		if why != .None {return fail(sink, "invoke", why)}
-		// The complete envelope or a failure. A short write is not a success.
-		return emit(sink, inv.envelope)
-	}
-	out_put(&o, "}\n")
-	if !o.ok {return fail(sink, "output", .Limit)}
-	return emit(sink, buf[:o.n])
+	answer := perform(p, route, env)
+	defer invocation_release(&answer.invocation)
+	if answer.class != "" {return fail(sink, answer.class, answer.why)}
+	// The complete envelope or a failure. A short write is not a success.
+	if answer.invocation.envelope != nil {return emit(sink, answer.invocation.envelope)}
+	return emit(sink, answer.buf[:answer.n])
 }
 
-// `tail` is argv after "connector". SIGPIPE is ignored so a closed stdout is a write error.
+// The sink a test puts in place of the process's, to run the entry point itself.
+when ODIN_TEST {
+	// lifetime: the test's, which clears it before its frame ends. Thread local.
+	@(private, thread_local)
+	entry_sink: ^Sink
+}
+
+// `tail` is argv after "connector". No handler is installed here: each write of the sink
+// ignores SIGPIPE for its own duration, so a closed stdout is a write error and the
+// caller's disposition is unchanged on return.
 process_main :: proc(tail: []string) -> int {
-	ignore := Sigaction {
-		handler = SIG_IGN,
+	sink := real_sink()
+	when ODIN_TEST {
+		if entry_sink != nil {sink = entry_sink^}
 	}
-	_ = cli_sigaction(SIGPIPE, &ignore, nil)
-	return execute(tail, real_sink(), real_env(context.allocator))
+	return execute(tail, sink, real_env(context.allocator))
 }

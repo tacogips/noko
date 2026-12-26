@@ -253,16 +253,20 @@ send :: proc(s: ^Session, txn, thread, text: string) -> Send_Report
 
 page_parse :: proc(body: []u8, room, user: string) -> (Page, bool) // pure
 receipt_parse :: proc(body: []u8) -> (string, bool)                // pure
-encode :: proc(b: ^strings.Builder, value: string) -> bool          // 1 to 512 bytes, no control character
+encode :: proc(b: ^strings.Builder, value: string) -> bool         // all of the value or nothing
 sync_url :: proc(c: ^Config, since: string, wait_ms: int) -> (string, bool)
 send_url :: proc(c: ^Config, txn: string) -> (string, bool)
-send_body :: proc(thread, text: string) -> string
+send_body :: proc(thread, text: string) -> string                  // empty when it cannot be built
 ```
+
+A URL value is 1 to 512 bytes without control characters and is percent encoded. Each URL and body is built in one
+temporary allocation of its full size. A failed allocation sends nothing: `poll` answers `Retry` and `send` answers
+`Retry`, both with the code `Memory`, and the next attempt has the same bytes and transaction id.
 
 The import `sp "../../specialist"` is only for `Send_Outcome`.
 
 **Sync.** `GET {base}/_matrix/client/v3/sync?timeout={wait_ms}&filter={F}` and `&since={position}` if not empty.
-`since` is encoded with the rule of `encode` but with the limit `MAX_POSITION`. `F` is the encoded text below; the
+`since` is encoded like every URL value but with the limit `MAX_POSITION`. `F` is the encoded text below; the
 room is written as a JSON string:
 
 ```json
@@ -274,6 +278,9 @@ Limits: `attempts = 1`, `redirects = 0`, `body = 16 MiB`, `head = 40 s`, `idle =
 
 **Page.** Check UTF-8, then parse into the temporary allocator. The document must be an object with a text `next_batch`
 of 1 to 4096 bytes. A missing room is an empty page. An event is taken only if all of these hold, otherwise it is skipped:
+An absent `rooms`, `join`, room section, `timeline`, `events` or `limited` means nothing there. One that is present with
+another JSON type, `null` included, makes the answer bad: it is retried and the position does not advance. Rooms other
+than the configured one are not examined.
 
 * `type` is `m.room.message`; `event_id` has 1 to 512 bytes, `sender` 1 to 512, both without control characters;
 * `sender` is not `user`; `content.body` is text, not blank, without U+0000;
@@ -727,7 +734,15 @@ a partial placeholder, an agent node, no placeholder.
 
 ### 13.2 `tests/matrix/check.py`
 
-`model <replay> <mutant> <dir>` runs the witnesses and 50 random traces and requires the mutant to fail with `STATE_MISMATCH`.
+`model <replay> <mutant> <dir>` runs the witnesses and 50 random traces. Each witness is read once and compared state by
+state (action, argument, `posts`, outcome, position, send state) with its run in `matrix.qnt`, written out in the script.
+Every replay, named and random, must exit 0 with exactly `replay ok <states of the trace>`. The mutant must exit 1 with
+exactly `STATE_MISMATCH step 7 field outcome` on the rival witness.
+
+Both Matrix scripts refuse optimized Python before any work. `mutations.py` runs both refusal probes inside its job
+record, so `jobs.json` holds their exits even when one is refused. A driver is terminated, waited for, killed and waited for
+again, whether or not a signal was taken; an unconfirmed exit keeps the case's own failure as the cause, and no further
+case starts. A failure report that holds the driver, fixture or environment token is withheld.
 
 `run <driver> <noko> <dir>` uses the TLS server of `tests/connector_base/server.py`, `Pki` and the fixtures of
 `tests/specialist_lifecycle/check.py`. The driver (`tests/matrix/driver/main.odin`) reads a JSON file with the
@@ -755,7 +770,9 @@ job run in one process is therefore not tested end to end. This is stated in the
 ### 13.3 Mutation controls, `tests/matrix/mutations.py`
 
 It works like `tests/specialist_serve/mutations.py`: copy `specialist`, `specialisthost`, `specialistcli`, link
-`vendor`, show the clean tree passes, then apply one change at a time. Each must compile and fail its test.
+`vendor`, show the clean tree passes, then apply one change at a time. Each must compile and fail its test: exit 1 and
+the runner's one summary with exactly that qualified test failed. A crash, trap, signal, timeout or memory-only failure
+is no rejection. The clean runs need the complete success summary with every declared, or every named, test.
 
 | Mutant | Change | Failing test |
 | --- | --- | --- |

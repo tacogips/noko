@@ -2409,7 +2409,7 @@ for mode in $check_modes; do
   fixture=$(mktemp -d "$d/$mode/s3-fixture.XXXXXXXX")
   out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/s3" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/s3-tests" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
-  echo "$out" | grep -Eq "Finished 12 tests"
+  echo "$out" | grep -Eq "Finished 15 tests"
   odin build "$suite/driver" -vet -o:"$mode" -out:"$d/$mode/driver"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_s3 -o:"$mode" -out:"$d/$mode/noko"
   python -B "$suite/check.py" run "$d/$mode/driver" "$d/$mode/noko" "$d/$mode/run"
@@ -2500,7 +2500,7 @@ done
 odin build "$suite/driver" -vet -o:none -out:"$d/driver"
 odin build odin/cmd/noko -vet -vet-packages:main,connector_apple -o:none -out:"$d/noko"
 python -B "$suite/check.py" run "$d/driver" "$d/noko" "$d/run"
-python -B "$suite/mutants.py" "$d/mutants"
+python -B "$suite/mutants.py" "$d/mutants" "$d/driver"
 '''
 
 [tasks."verify:apple-write"]
@@ -2524,7 +2524,7 @@ done
 odin build tests/apple_read/driver -vet -o:none -out:"$d/driver"
 odin build odin/cmd/noko -vet -vet-packages:main,connector_apple -o:none -out:"$d/noko"
 python -B "$suite/check.py" run "$d/driver" "$d/noko" "$d/run"
-python -B "$suite/mutants.py" "$d/mutants"
+python -B "$suite/mutants.py" "$d/mutants" "$d/driver"
 '''
 
 [tasks."verify:notion-read"]
@@ -2542,7 +2542,7 @@ python -B "$deps" odin/connectors/registry --forbid odin/connectors/notion --for
 python -B "$deps" odin/cmd/noko --require odin/connectors/notion
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in notion:23 registry:2 transport:7; do
+  for row in notion:27 registry:2 transport:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2571,13 +2571,18 @@ odin build tests/notion_write/vectors $check_plain -vet -out:"$d/vectors"
 python -B tests/notion_write/cases.py proofs "$d/vectors"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in notion:23 registry:2 transport:7; do
+  for row in notion:27 registry:2 transport:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
     echo "$out" | grep -Eq "Finished $count tests"
   done
+  fixture=$(mktemp -d "$d/$mode/notion-cmd-fixture.XXXXXXXX")
+  odin build odin/cmd/noko -build-mode:test -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/notion-cmd-tests"
+  out=$(cd "$fixture" && TMPDIR="$fixture" "$d/$mode/notion-cmd-tests" -tests:main.notion_wipes_its_token_storage_before_it_reports 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 1 tests?"
   odin build tests/notion_read/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   python -B tests/notion_write/cases.py run "$d/$mode/driver" "$root/$check_noko" "$d/$mode/run"
 done
@@ -3089,10 +3094,8 @@ python -B tests/test_completion/check.py
 # Pure decisions: Lean with controls, native tests, Quint, replay and mutants.
 python -B tests/storage_soko/proofs/check.py
 # Package tests with exact counts, memory tracking and one thread, checked and speed.
+# The clean odin/storage suite runs once per mode, in check.py above.
 for mode in $check_modes; do
-  out=$(odin test odin/storage -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/storage-$mode" 2>&1) || { echo "$out"; exit 1; }
-  echo "$out"
-  echo "$out" | grep -Eq "Finished 23 tests"
   out=$(odin test odin/storagecli -vet -vet-packages:storagecli,storage -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/storagecli-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
   echo "$out" | grep -Eq "Finished 23 tests"

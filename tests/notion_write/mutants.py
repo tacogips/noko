@@ -14,10 +14,10 @@ from cases import base
 MUTANTS = {
     "write_repeated": ["limited", "outcomes", "stops", "upload"],
     "grant_unchecked": ["permission"],
-    "rest_lost": ["nesting", "stops"],
+    "rest_lost": ["changed_siblings", "nesting", "stops"],
     "list_long": ["large", "nesting", "stops"],
     "folder_open": ["attachments", "files"],
-    "partial_hidden": ["echo", "paths", "stops"],
+    "partial_hidden": ["changed_siblings", "echo", "paths", "stops", "two_tokens"],
 }
 # Every case that runs the driver; the shipped noko takes no define.
 CASES = [f.__name__ for f in cases.CASES if f.__name__ != "shipped"]

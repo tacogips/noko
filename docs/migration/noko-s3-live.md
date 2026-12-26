@@ -208,15 +208,21 @@ A failure is one line on standard error: `{"error":{"code":"NOT_FOUND","message"
 
 | Exit | Code: statuses |
 | --- | --- |
-| 1 | `NOT_FOUND`: Not_Found. `NO_BUCKET`: No_Bucket. `PRECONDITION`: Precondition. `NOT_MODIFIED`: Not_Modified. `RANGE`: Bad_Range. `LIMIT`: Too_Large. `REJECTED`: Rejected. `BAD_RESPONSE`: Bad_Response, Encoding. `STORE`: Store_Failed, Unsupported, Memory. `OUTPUT`: Output_Failed |
+| 1 | `NOT_FOUND`: Not_Found. `NO_BUCKET`: No_Bucket. `PRECONDITION`: Precondition. `NOT_MODIFIED`: Not_Modified. `RANGE`: Bad_Range. `LIMIT`: Too_Large. `REJECTED`: Rejected. `BAD_RESPONSE`: Bad_Response, Encoding. `STORE`: Store_Failed, Unsupported, Memory. `OUTPUT`: Output_Failed, Saved_Unreported |
 | 2 | `USAGE`: Usage, Bad_Cursor |
 | 3 | `CONFIG`: Bad_Credential, Unsafe_Input, No_Account, Account_Exists, Wrong_Place, Untrusted, Address_Refused |
 | 4 | `ACCESS`: Not_Allowed, Access_Denied, Key_Refused |
 | 5 | `TEMPORARY`: Unavailable, Store_Busy |
-| 6 | `UNKNOWN_RESULT`: Unknown_Result |
+| 6 | `UNKNOWN_RESULT`: Unknown_Result, Store_Uncertain |
 | 130 | `CANCELLED`: Cancelled |
 
 Messages are fixed sentences chosen by `Status`. They name the next step where there is one: No_Account → `This account is not saved. Run: noko storage s3 login --help`; Not_Allowed → `This account may not do that. Its rights and prefix are set at login: noko storage s3 accounts`; Wrong_Place → `The bucket is not at this endpoint or region. Check both and log in again with --replace.`; Unknown_Result → `The answer was lost. The change may have happened. Check with: noko storage s3 head`.
+
+`login` and `logout` build their success line before they change the store, so no allocation follows a change. The key file text and the parsed key are wiped before that line is written, and the key of a stored account is wiped once the request is signed, before a connection. Store_Uncertain is a change that was made but whose durability the store cannot confirm: look with `accounts`, do not repeat it. Saved_Unreported is a change whose line could not be written.
+
+The command writes standard output and error nonblocking, under one deadline each (10 s for a diagnostic; 30 s plus one second per 128 KiB for a result), and restores the descriptor flags and the signal handlers on every exit. A signal before the input is complete still ends the process.
+
+A listing publishes `nextCursor` only when the request that follows it is within the 8,000 byte target. Otherwise it is `LIMIT` and no page is shown.
 
 ## 6. Data formats
 

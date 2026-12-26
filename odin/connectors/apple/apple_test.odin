@@ -8,6 +8,7 @@ import "core:mem/virtual"
 import "core:slice"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import registry "../registry"
 
 // 2026-01-02T03:04:05Z
@@ -93,6 +94,40 @@ call :: proc(f: ^Fake, args: []string, now := NOW) -> (code: int, line: string) 
 @(private)
 parse :: proc(args: ..string) -> (Request, string) {
 	return parse_arguments(args, NOW, context.temp_allocator)
+}
+
+// A caller's own run, as the test driver has: it lowers the time limit and keeps
+// the one result of System.run.
+@(private = "file")
+Lowered :: struct {
+	inner: Fake,
+	runs:  int,
+}
+
+// The substituted callback runs exactly once, with the lowered limit, and its
+// failure carries no process note that it cannot know. Called from
+// change_memory, so that the package keeps its registrations.
+@(private)
+substituted_run :: proc(t: ^testing.T) {
+	lowered_run :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> Run_Status {
+		l := (^Lowered)(ctx)
+		l.runs += 1
+		lower := limits
+		lower.timeout = time.Millisecond
+		return fake_run(&l.inner, script, lower, out)
+	}
+	// lifetime: l outlives the one run that borrows it.
+	l := Lowered{inner = {status = .Timeout}}
+	system := fake_system(&l.inner)
+	system.run, system.ctx = lowered_run, &l
+	// load and probe would read ctx as a Fake; a delete calls neither.
+	system.load, system.probe = nil, nil
+	out := strings.builder_make(context.temp_allocator)
+	testing.expect_value(t, run(&system, {"notes", "delete", "--id", "n"}, &out), 6)
+	testing.expect_value(t, strings.to_string(out), `{"ok":false,"code":"TIMEOUT","message":"` + MAYBE_AFTER_DIALOG + `","write_outcome":"unknown"}` + "\n")
+	testing.expect_value(t, l.runs, 1)
+	testing.expect_value(t, l.inner.calls, 1)
+	testing.expect_value(t, l.inner.limits.timeout, time.Millisecond)
 }
 
 @(private = "file")
@@ -280,6 +315,31 @@ cursor_keeps_window :: proc(t: ^testing.T) {
 	testing.expect_value(t, second, 0)
 	testing.expect(t, strings.contains(f.script, window))
 	testing.expect(t, strings.contains(f.script, `"offset":1,`))
+
+	// A given start and a default end span exactly 1460 days on the first page. The
+	// next page, a second later and with another size, keeps that window; a default
+	// taken again would make it a second too long. NOW - 1095 days, NOW + 365 days.
+	bound := `"start":1672715045000,"end":1798859045000`
+	typed := []string{"calendar", "events", "--start", "2023-01-03T03:04:05Z"}
+	first_code, first_line := call(&f, typed)
+	testing.expect_value(t, first_code, 0)
+	testing.expect(t, strings.contains(f.script, bound))
+	after := next_cursor(first_line)
+	next_code, _ := call(&f, {"calendar", "events", "--start", "2023-01-03T03:04:05Z", "--first", "7", "--after", after}, NOW + 1)
+	testing.expect_value(t, next_code, 0)
+	testing.expect(t, strings.contains(f.script, bound))
+
+	ran := f.calls
+	for args in ([][]string {
+		{"calendar", "events", "--start", "2023-01-03T03:04:04Z"}, // over 1460 days
+		{"calendar", "events", "--start", "2023-01-03"}, // malformed
+		{"calendar", "events", "--start", "2026-02-01T00:00:00Z", "--end", "2026-01-01T00:00:00Z"}, // reversed
+		{"calendar", "events", "--start", "2023-01-04T00:00:00Z", "--after", after}, // another filter
+	}) {
+		refused_code, _ := call(&f, args)
+		testing.expectf(t, refused_code == 2, "%v: exit %d", args, refused_code)
+	}
+	testing.expect_value(t, f.calls, ran)
 }
 
 @(test)
@@ -420,6 +480,25 @@ pages :: proc(t: ^testing.T) {
 	_, first := call(&more, {"notes", "list", "--folder", "f1", "--after", FIRST_CURSOR})
 	// Offset 100 and two items: the next page starts at 102.
 	testing.expect_value(t, next_cursor(first), "MTowOjA6MTAyOjZlYTMzOWYyNDU5ZjZkOGM5YWNkMjRiYg")
+
+	// An empty page: only the first one, with nothing more, is the end of a list.
+	for row in ([]struct {
+		after, more: bool,
+		code:        int,
+		prefix:      string,
+	} {
+		{false, false, 0, `{"ok":true,`},
+		{false, true, 6, `{"ok":false,"code":"NATIVE_FAILURE",`},
+		{true, false, 2, `{"ok":false,"code":"CONFLICT",`},
+		{true, true, 2, `{"ok":false,"code":"CONFLICT",`},
+	}) {
+		f := ok_fake(row.more ? `{"items":[],"more":true}` : `{"items":[],"more":false}`)
+		args := []string{"notes", "list", "--folder", "f1", "--after", FIRST_CURSOR}
+		empty_code, empty_line := call(&f, row.after ? args : args[:4])
+		testing.expectf(t, empty_code == row.code && strings.has_prefix(empty_line, row.prefix), "after %v more %v: %d %s", row.after, row.more, empty_code, empty_line)
+		testing.expect_value(t, f.calls, 1)
+		if row.code == 0 {testing.expect(t, strings.contains(empty_line, `"data":{"items":[],"next_cursor":null}`))}
+	}
 
 	many := strings.builder_make(context.temp_allocator)
 	strings.write_string(&many, `{"items":[`)

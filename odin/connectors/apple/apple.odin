@@ -72,6 +72,7 @@ Run_Status :: enum u8 {
 	Too_Large,
 	Memory,
 	Unsupported,
+	Setup, // the pipes or their flags could not be prepared; no process was started
 }
 
 Access :: enum u8 {
@@ -141,6 +142,8 @@ Failure :: struct {
 	status:    Status,
 	message:   string,
 	untouched: bool,
+	// The script's process may still run. Reported beside the first failure.
+	unreaped: bool,
 }
 
 @(private)

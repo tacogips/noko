@@ -36,6 +36,7 @@ Wire_Error :: enum u8 {
 	Bad_Kind,
 	Bad_Field,
 	Mismatch,
+	No_Memory, // the decoder could not allocate; the frame was not judged
 }
 
 // Stable result categories. Error replies carry no text, path or payload.
@@ -150,9 +151,12 @@ status_slug :: proc(s: Status) -> string {
 // Writing
 // ---------------------------------------------------------------------------------------
 
+// One encoder runs twice: without a buffer it only counts, then it fills a buffer of
+// exactly that size. So a frame is allocated once and its length is its allocation.
 @(private)
 Writer :: struct {
-	buf: [dynamic]u8,
+	buf: []u8, // nil while counting
+	n:   int,
 	bad: bool,
 }
 
@@ -161,13 +165,18 @@ w_raw :: proc(w: ^Writer, data: []u8) {
 	if w.bad {
 		return
 	}
-	if len(data) > FRAME_HEADER + FRAME_MAX - len(w.buf) {
+	if len(data) > FRAME_HEADER + FRAME_MAX - w.n {
 		w.bad = true
 		return
 	}
-	if _, err := append(&w.buf, ..data); err != nil {
-		w.bad = true
+	if w.buf != nil {
+		if len(data) > len(w.buf) - w.n {
+			w.bad = true
+			return
+		}
+		copy(w.buf[w.n:], data)
 	}
+	w.n += len(data)
 }
 
 @(private)
@@ -218,107 +227,123 @@ w_int :: proc(w: ^Writer, v: int, ceiling: int) {
 }
 
 @(private)
-frame_begin :: proc(kind: Kind, allocator := context.allocator) -> Writer {
-	w := Writer {
-		buf = make([dynamic]u8, 0, 256, allocator),
-	}
-	w_u32(&w, 0)
-	w_u8(&w, WIRE_VERSION)
-	w_u8(&w, u8(kind))
-	return w
+frame_head :: proc(w: ^Writer, kind: Kind, body: u32) {
+	w_u32(w, body)
+	w_u8(w, WIRE_VERSION)
+	w_u8(w, u8(kind))
 }
 
-// Patches the body length. The caller owns the result and frees it with `delete`.
-// A failed frame is released and reported as nil.
+// The whole frame in one allocation of its exact size, which the caller frees with
+// `delete`. A refused field, size or allocation gives nil and publishes nothing.
 @(private)
-frame_end :: proc(w: ^Writer) -> []u8 {
-	if w.bad || len(w.buf) - FRAME_HEADER > FRAME_MAX {
-		delete(w.buf)
+frame_encode :: proc(kind: Kind, value: $T, body: proc(w: ^Writer, value: T), allocator := context.allocator) -> []u8 {
+	counted: Writer
+	frame_head(&counted, kind, 0)
+	body(&counted, value)
+	if counted.bad || counted.n - FRAME_HEADER > FRAME_MAX {
 		return nil
 	}
-	n := u32(len(w.buf) - FRAME_HEADER)
-	w.buf[0] = u8(n >> 24)
-	w.buf[1] = u8(n >> 16)
-	w.buf[2] = u8(n >> 8)
-	w.buf[3] = u8(n)
-	return w.buf[:]
+	buf, err := make([]u8, counted.n, allocator)
+	if err != nil {
+		return nil
+	}
+	w := Writer{buf = buf}
+	frame_head(&w, kind, u32(counted.n - FRAME_HEADER))
+	body(&w, value)
+	if w.bad || w.n != len(buf) {
+		delete(buf, allocator)
+		return nil
+	}
+	return buf
 }
 
-encode_grant :: proc(f: Grant_Frame, allocator := context.allocator) -> []u8 {
-	w := frame_begin(.Grant, allocator)
+@(private)
+grant_body :: proc(w: ^Writer, f: Grant_Frame) {
 	g := f.grant
-	w_str(&w, g.bucket, NAME_FIELD_MAX)
-	w_str(&w, g.prefix, NAME_FIELD_MAX)
-	w_u8(&w, transmute(u8)g.verbs)
+	w_str(w, g.bucket, NAME_FIELD_MAX)
+	w_str(w, g.prefix, NAME_FIELD_MAX)
+	w_u8(w, transmute(u8)g.verbs)
 	if g.max_bytes < 0 {
 		w.bad = true
 	}
-	w_u64(&w, u64(max(g.max_bytes, 0)))
-	w_u64(&w, g.owner)
-	w_u64(&w, g.generation)
-	w_u64(&w, f.dir_dev)
-	w_u64(&w, f.dir_ino)
-	w_u64(&w, f.deadline_ns)
-	return frame_end(&w)
+	w_u64(w, u64(max(g.max_bytes, 0)))
+	w_u64(w, g.owner)
+	w_u64(w, g.generation)
+	w_u64(w, f.dir_dev)
+	w_u64(w, f.dir_ino)
+	w_u64(w, f.deadline_ns)
+}
+
+encode_grant :: proc(f: Grant_Frame, allocator := context.allocator) -> []u8 {
+	return frame_encode(.Grant, f, grant_body, allocator)
+}
+
+@(private)
+request_body :: proc(w: ^Writer, f: Request_Frame) {
+	r := f.req
+	w_u64(w, f.attempt)
+	w_u64(w, r.owner)
+	w_u64(w, r.generation)
+	w_u8(w, u8(r.verb))
+	w_int(w, r.length, MAX_CONTENT)
+	w_int(w, r.limit, MAX_PAGE)
+	w_str(w, r.bucket, NAME_FIELD_MAX)
+	w_str(w, r.name, NAME_FIELD_MAX)
+	w_str(w, f.cursor, CURSOR_MAX)
+	w_int(w, len(f.payload), MAX_CONTENT)
+	w_raw(w, f.payload)
 }
 
 encode_request :: proc(f: Request_Frame, allocator := context.allocator) -> []u8 {
-	w := frame_begin(.Request, allocator)
-	r := f.req
-	w_u64(&w, f.attempt)
-	w_u64(&w, r.owner)
-	w_u64(&w, r.generation)
-	w_u8(&w, u8(r.verb))
-	w_int(&w, r.length, MAX_CONTENT)
-	w_int(&w, r.limit, MAX_PAGE)
-	w_str(&w, r.bucket, NAME_FIELD_MAX)
-	w_str(&w, r.name, NAME_FIELD_MAX)
-	w_str(&w, f.cursor, CURSOR_MAX)
-	w_int(&w, len(f.payload), MAX_CONTENT)
-	w_raw(&w, f.payload)
-	return frame_end(&w)
+	return frame_encode(.Request, f, request_body, allocator)
+}
+
+@(private)
+start_body :: proc(w: ^Writer, f: Start_Frame) {
+	w_u64(w, f.attempt)
+	w_u8(w, f.go ? 1 : 0)
 }
 
 encode_start :: proc(f: Start_Frame, allocator := context.allocator) -> []u8 {
-	w := frame_begin(.Start, allocator)
-	w_u64(&w, f.attempt)
-	w_u8(&w, f.go ? 1 : 0)
-	return frame_end(&w)
+	return frame_encode(.Start, f, start_body, allocator)
 }
 
-encode_reply :: proc(rep: Reply, allocator := context.allocator) -> []u8 {
-	w := frame_begin(.Reply, allocator)
-	w_u64(&w, rep.attempt)
-	w_u64(&w, rep.generation)
-	w_u8(&w, u8(rep.verb))
-	w_str(&w, rep.target, NAME_FIELD_MAX)
-	w_u8(&w, u8(rep.status))
+@(private)
+reply_body :: proc(w: ^Writer, rep: Reply) {
+	w_u64(w, rep.attempt)
+	w_u64(w, rep.generation)
+	w_u8(w, u8(rep.verb))
+	w_str(w, rep.target, NAME_FIELD_MAX)
+	w_u8(w, u8(rep.status))
 	if rep.status != .Ok {
-		w_u8(&w, u8(rep.cause))
-		return frame_end(&w)
+		w_u8(w, u8(rep.cause))
+		return
 	}
 	switch rep.verb {
 	case .Put, .Head:
-		w_u64(&w, rep.size)
-		w_str(&w, rep.etag, ETAG_MAX)
+		w_u64(w, rep.size)
+		w_str(w, rep.etag, ETAG_MAX)
 	case .Get:
-		w_int(&w, len(rep.data), MAX_CONTENT)
-		w_raw(&w, rep.data)
+		w_int(w, len(rep.data), MAX_CONTENT)
+		w_raw(w, rep.data)
 	case .List:
 		if len(rep.entries) > MAX_PAGE {
 			w.bad = true
 		} else {
-			w_u16(&w, u16(len(rep.entries)))
+			w_u16(w, u16(len(rep.entries)))
 			for e in rep.entries {
-				w_str(&w, e.key, NAME_FIELD_MAX)
-				w_u64(&w, e.size)
-				w_str(&w, e.etag, ETAG_MAX)
+				w_str(w, e.key, NAME_FIELD_MAX)
+				w_u64(w, e.size)
+				w_str(w, e.etag, ETAG_MAX)
 			}
 		}
-		w_str(&w, rep.next, CURSOR_MAX)
+		w_str(w, rep.next, CURSOR_MAX)
 	case .Delete:
 	}
-	return frame_end(&w)
+}
+
+encode_reply :: proc(rep: Reply, allocator := context.allocator) -> []u8 {
+	return frame_encode(.Reply, rep, reply_body, allocator)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -611,7 +636,7 @@ decode_reply :: proc(frame: []u8, want: Expect, allocator := context.allocator) 
 		if r.err == .None && count > 0 {
 			entries, aerr := make([]Entry, count, allocator)
 			if aerr != nil {
-				return {}, .Truncated
+				return {}, .No_Memory
 			}
 			for &e in entries {
 				e.key = r_str(&r, NAME_FIELD_MAX)

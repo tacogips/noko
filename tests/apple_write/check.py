@@ -20,8 +20,10 @@ ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("apple_read_check", ROOT / "tests" / "apple_read" / "check.py")
 read = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(read)
+case_selection = read.case_selection
 
 require, equal, iso, NOW = read.require, read.equal, read.iso, read.NOW
+observed = read.observed
 PROCESS_LIMIT = read.PROCESS_LIMIT
 
 MAYBE = "The change may have been made. Look before you repeat it."
@@ -110,7 +112,9 @@ def series(c):
     world = {"calendars": CALENDARS, "events": days + [event("d", 100, detached=True)]}
     message = "The event repeats. Name one with --occurrence and its start from calendar events."
     for command in (("update", "--id", "s", "--title", "x"), ("delete", "--id", "s"), ("delete", "--id", "d")):
-        refused(c.apple("calendar", *command, world=world), "AMBIGUOUS_TARGET", 2, message)
+        r = c.apple("calendar", *command, world=world)
+        observed(not writes(r), "first_occurrence", "a series was changed without an occurrence")
+        refused(r, "AMBIGUOUS_TARGET", 2, message)
     second = ("--id", "s", "--occurrence", iso(NOW + 86_500))
     done(c.apple("calendar", "update", *second, "--title", "x", world=world),
          row("s", "x", NOW + 86_500, NOW + 86_560), saved("s", "x", NOW + 86_500, NOW + 86_560))
@@ -180,8 +184,9 @@ def notes(c):
 
 def attachments(c):
     world = notes_world({**read.note("1", "b"), "attachments": ["picture"]}, read.note("2", "b"))
-    refused(c.apple("notes", "replace", "--id", "1", "--body", "n", world=world), "UNSUPPORTED_OPERATION", 2,
-            "The note has attachments. Replacing its text would delete them.")
+    kept = c.apple("notes", "replace", "--id", "1", "--body", "n", world=world)
+    observed(not writes(kept), "attachments_dropped", "a note with attachments was rewritten")
+    refused(kept, "UNSUPPORTED_OPERATION", 2, "The note has attachments. Replacing its text would delete them.")
     done(c.apple("notes", "replace", "--id", "2", "--body", "n", world=world), {"id": "2", "name": "n-2"},
          ("set_body", {"id": "2", "body": "n"}))
 
@@ -222,6 +227,12 @@ def clock_world(*alarms, **clock):
     return {"trusted": True, "clock": {"running": True, "tab": "alarms", "alarms": list(alarms), **clock}}
 
 
+def presses(result):
+    """The presses of Add or Edit and the typed fields, in order."""
+    return [line[len("EVENT "):] for line in result.log.splitlines()
+            if line.startswith(("EVENT click ", "EVENT field "))]
+
+
 def alarms(c):
     wake, nap = alarm("Wake", "07:00"), alarm("Nap", "13:00", False)
     world = clock_world(wake, nap)
@@ -233,9 +244,14 @@ def alarms(c):
         return ("save_alarm", {"old": old, "label": label, "time": time})
 
     done(run("list"), [wake, nap])
-    done(run("create", "--label", "Tea", "--time", "16:00"), alarm("Tea", "16:00"), save(None, "Tea", "16:00"))
-    done(run("update", "--label", "Wake", "--new-label", "Up", "--time", "06:30"), alarm("Up", "06:30"),
-         save("Wake", "Up", "06:30"))
+    create = ("create", "--label", "Tea", "--time", "16:00")
+    rename = ("update", "--label", "Wake", "--new-label", "Up", "--time", "06:30")
+    created = run(*create)
+    done(created, alarm("Tea", "16:00"), save(None, "Tea", "16:00"))
+    equal(presses(created), ["click add", "field Label", "field Time"], "one new editor")
+    renamed = run(*rename)
+    done(renamed, alarm("Up", "06:30"), save("Wake", "Up", "06:30"))
+    equal(presses(renamed), ["click edit", "field Label", "field Time"], "one edit of the named alarm")
     done(run("toggle", "--label", "Nap", "--enabled", "true"), alarm("Nap", "13:00"),
          ("toggle_alarm", {"label": "Nap", "enabled": True}))
     done(run("toggle", "--label", "Wake", "--enabled", "true"), wake)
@@ -247,6 +263,28 @@ def alarms(c):
     refused(run("create", "--label", "Nap", "--time", "1:00"), "CONFLICT", 2, exists)
     refused(run("update", "--label", "Wake", "--new-label", "Nap", "--time", "1:00"), "CONFLICT", 2, exists)
 
+    # An editor that is already open belongs to someone else.
+    for command in (create, rename):
+        busy = run(*command, world=clock_world(wake, editing=True))
+        refused(busy, "APP_UNAVAILABLE", 5)
+        equal(presses(busy), [], "an open editor was touched")
+
+    # A checkbox says on or off as 1, 0, true or false, and anything else is unknown.
+    for state, on in ((True, True), (False, False), (1, True), (0, False)):
+        done(run("list", world=clock_world({**wake, "checkbox": state})), [alarm("Wake", "07:00", on)])
+    done(run("toggle", "--label", "Wake", "--enabled", "true", world=clock_world({**wake, "checkbox": True})), wake)
+    for state in (None, 2):
+        unreadable = clock_world({**wake, "checkbox": state})
+        read_failure(run("list", world=unreadable), "NATIVE_FAILURE", 6)
+        for value in ("true", "false"):
+            refused(run("toggle", "--label", "Wake", "--enabled", value, world=unreadable), "NATIVE_FAILURE", 6)
+
+    # The answer is the row that was confirmed, not a later reading of the list.
+    for drift in ({"time": "23:59"}, {"label": "Other"}):
+        done(run(*rename, world=clock_world(wake, drift=drift)), alarm("Up", "06:30"), save("Wake", "Up", "06:30"))
+    done(run("toggle", "--label", "Nap", "--enabled", "true", world=clock_world(nap, drift={"enabled": False})),
+         alarm("Nap", "13:00"), ("toggle_alarm", {"label": "Nap", "enabled": True}))
+
     denied = {**world, "trusted": False}
     message = "noko may not use the Clock window yet. Run: noko apple permissions request --domain accessibility"
     equal(read_failure(run("list", world=denied), "PERMISSION_DENIED", 4), message, "list without permission")
@@ -256,13 +294,40 @@ def alarms(c):
     equal(asked.log.count("EVENT ask accessibility"), 1, "asked once")
 
 
+def clock_labels(c):
+    """A label that cannot be read proves neither absence nor uniqueness: nothing
+    is pressed."""
+    wake, blank = alarm("Wake", "07:00"), alarm(None, "08:00")
+    world = clock_world(wake, blank)
+    read_failure(c.apple("alarms", "list", world=world), "NATIVE_FAILURE", 6)
+    for command in (("create", "--label", "Tea", "--time", "1:00"), ("delete", "--label", "Wake"),
+                    ("update", "--label", "Wake", "--new-label", "Up", "--time", "1:00"),
+                    ("toggle", "--label", "Wake", "--enabled", "false")):
+        blind = c.apple("alarms", *command, world=world)
+        refused(blind, "NATIVE_FAILURE", 6)
+        equal(presses(blind), [], f"a press beside an unread label: {command[0]}")
+    # A genuine empty string is a label.
+    done(c.apple("alarms", "list", world=clock_world(alarm("", "07:00"))), [alarm("", "07:00")])
+
+
 def clock_tab(c):
     wake = alarm("Wake", "07:00")
     # The other tab comes first: it is the check the mutant removes.
     for clock in ({"tab": "timers"}, {"window": False}, {"running": False}):
         world = clock_world(wake, **clock)
-        read_failure(c.apple("alarms", "list", world=world), "APP_UNAVAILABLE", 5)
+        listed = c.apple("alarms", "list", world=world)
+        observed(listed.code != 0, "clock_tab_ignored", "alarms were listed from another view of Clock")
+        read_failure(listed, "APP_UNAVAILABLE", 5)
         refused(c.apple("alarms", "create", "--label", "x", "--time", "1:00", world=world), "APP_UNAVAILABLE", 5)
+    # The tab goes away after the script started, while the rows are first read:
+    # an empty reading of another view is neither a list nor an absence.
+    switching = clock_world(wake, switches=True)
+    read_failure(c.apple("alarms", "list", world=switching), "APP_UNAVAILABLE", 5)
+    for command in (("create", "--label", "x", "--time", "1:00"), ("delete", "--label", "Wake"),
+                    ("update", "--label", "Wake", "--new-label", "Up", "--time", "1:00"),
+                    ("toggle", "--label", "Wake", "--enabled", "false")):
+        refused(c.apple("alarms", *command, world=switching), "APP_UNAVAILABLE", 5)
+    done(c.apple("alarms", "list", world=clock_world()), [])
 
 
 def outcome(c):
@@ -273,6 +338,8 @@ def outcome(c):
     def check(result, code, status, state, message=None, ran=True):
         nonlocal started
         got = result.failed(code, status)
+        observed(not (state == "unknown" and result.json.get("write_outcome") == "not_dispatched"),
+                 "unknown_as_clean", "a change that may have been made is reported as not sent")
         equal(result.json.get("write_outcome"), state, f"outcome of {code}")
         if message is not None:
             equal(got, message, f"message of {code}")
@@ -294,13 +361,48 @@ def outcome(c):
     check(c.apple(*delete, mode={"kind": "text", "text": '{"ok":true,"value":true}', "code": 1}),
           "NATIVE_FAILURE", 6, "unknown", MAYBE)
     check(c.apple(*delete, program=c.dir / "absent"), "APP_UNAVAILABLE", 5, "not_dispatched", ran=False)
+    # Save closes and the alarm keeps its old time under the same label.
+    retime = ("alarms", "update", "--label", "Wake", "--new-label", "Wake", "--time", "06:30")
+    wake = alarm("Wake", "07:00")
+    ignored = c.apple(*retime, world=clock_world(wake, keeps_time=True))
+    check(ignored, "NATIVE_FAILURE", 6, "unknown", MAYBE)
+    equal([kind for kind, _ in writes(ignored)], ["save_alarm"], "one Save of an ignored time")
+    retimed = ("save_alarm", {"old": "Wake", "label": "Wake", "time": "06:30"})
+    # The list is read once more after the last of the 50 delays.
+    for delays in (3, 50):
+        slow = c.apple(*retime, world=clock_world(wake, slow=delays))
+        done(slow, alarm("Wake", "06:30"), retimed)
+        started += 1
+    late = c.apple(*retime, world=clock_world(wake, slow=51))
+    check(late, "NATIVE_FAILURE", 6, "unknown", MAYBE)
+    equal(writes(late), [retimed], "one Save of a change that shows too late")
+    # After Add or Edit, only one new editor that shows the named alarm is filled.
+    for command, clock in ((("alarms", "create", "--label", "x", "--time", "1:00"), {"double": True}),
+                           (retime, {"double": True}), (retime, {"opens": "Nap"})):
+        foreign = c.apple(*command, world=clock_world(wake, **clock))
+        check(foreign, "NATIVE_FAILURE", 6, "unknown", MAYBE)
+        require(writes(foreign) == [] and "EVENT field" not in foreign.log, f"an unexpected editor was used {clock}")
+    # Another tab shows no alarms: that does not prove that Delete worked, also
+    # when Alarms is back after the empty list, or goes away while it is read.
+    for hides in (True, "returns", "during"):
+        hidden = c.apple("alarms", "delete", "--label", "Wake", world=clock_world(wake, hides=hides))
+        check(hidden, "APP_UNAVAILABLE", 5, "unknown", MAYBE)
+        equal(writes(hidden), [("delete_alarm", {"label": "Wake"})], f"one Delete {hides}")
+    # The one Delete is ignored and the label of the row can no longer be read.
+    muted = c.apple("alarms", "delete", "--label", "Wake", world=clock_world(wake, mutes=True))
+    check(muted, "NATIVE_FAILURE", 6, "unknown", MAYBE)
+    equal(writes(muted), [("delete_alarm", {"label": "Wake"})], "one Delete of an unread label")
+    blurred = c.apple("alarms", "toggle", "--label", "Wake", "--enabled", "false",
+                      world=clock_world(wake, blurs=None))
+    check(blurred, "NATIVE_FAILURE", 6, "unknown", MAYBE)
+    equal(writes(blurred), [("toggle_alarm", {"label": "Wake", "enabled": False})], "one click")
 
 
 def injection(c):
     # Unescaped, this closes `input` and leaves a valid program that calls Mail.
     body = '"}; Application("Mail"); const rest = {"x":"'
     r = c.apple("notes", "create", "--folder", "F", "--name", "n", "--body", body, world=notes_world())
-    require("EVENT app Mail" not in r.log, "the body ran as a program")
+    observed("EVENT app Mail" not in r.log, "raw_input", "the body ran as a program")
     done(r, {"id": "new", "name": "n"}, ("create_note", {"folder": "F", "name": "n", "body": body}))
 
 
@@ -312,6 +414,17 @@ def body_file(c):
     r = c.apple(*create, str(largest), world=world)
     equal(r.data(), {"id": "new", "name": "n"}, "a file of 1 MiB")
     equal([len(data["body"]) for _, data in writes(r)], [1_048_576], "the whole body arrives")
+    # The same limit counted in bytes of standard input, which then ends.
+    started = len(c.records())
+    r = c.apple(*create, "-", world=world, data=b"a" * 1_048_576)
+    equal(r.data(), {"id": "new", "name": "n"}, "1 MiB of standard input")
+    # require, not equal: a failure message must not format megabytes.
+    require(writes(r) == [("create_note", {"folder": "F", "name": "n", "body": "a" * 1_048_576})],
+            "the body from standard input did not arrive whole and once")
+    equal(len(c.records()), started + 1, "one process for a body from standard input")
+    refused(c.apple(*create, "-", world=world, data=b"a" * 1_048_577), "FILE_TOO_LARGE", 2,
+            "The body is larger than 1 MiB.")
+    equal(len(c.records()), started + 1, "a process ran for a body over the limit")
     before = len(c.records())
     (c.dir / "over").write_bytes(b"a" * 1_048_577)
     (c.dir / "folder").mkdir()
@@ -342,7 +455,7 @@ def shipped(c):
     equal(sorted(os.listdir(c.home)), [], "HOME stays empty")
 
 
-CASES = [events, series, reminders, notes, attachments, mail, notification, alarms, clock_tab, outcome, injection,
+CASES = [events, series, reminders, notes, attachments, mail, notification, alarms, clock_labels, clock_tab, outcome, injection,
          body_file, shipped]
 
 
@@ -351,14 +464,15 @@ def run_cases(driver, noko, directory, names=None):
 
 
 def main():
-    mode, driver, noko, directory, *names = sys.argv[1:]
-    require(mode == "run", "usage: check.py run <driver> <noko> <dir> [<case>...]")
-    failed = run_cases(driver, noko, directory, names or None)
+    case_selection.self_test()
+    try:
+        driver, noko, directory, names, chosen = case_selection.command(sys.argv[1:], CASES, {"run": False})
+    except case_selection.Refused as refusal:
+        sys.exit(f"selection refused: {refusal}")
+    failed = run_cases(driver, noko, directory, names)
     for name, error in failed.items():
         print(f"--- {name}\n{error}")
-    total = len([f for f in CASES if not names or f.__name__ in names])
-    print(f"{total - len(failed)} of {total} cases passed")
-    sys.exit(1 if failed or total == 0 else 0)
+    sys.exit(case_selection.verdict(chosen, failed))
 
 
 if __name__ == "__main__":

@@ -95,21 +95,20 @@ trust_child_init :: proc(ch: ^Trust_Child) {
 
 // Continues supervision of what an earlier failed teardown or abandoned launch
 // left behind: the retained child and a worker that has not finished. True when
-// the slot is free again. Safe to call at any time and never blocks. A lost PID
-// (ECHILD or an ambiguous error) is never counted as reaped. It poisons the
-// slot, so admission stays closed.
+// the slot is free again. Safe to call at any time. It waits only to join a
+// worker that has already finished. A lost PID (ECHILD or an ambiguous error)
+// is never counted as reaped and never touched again. It poisons the slot, so
+// admission stays closed, and a job its owner gave up on is still disposed of.
 trust_slot_reap :: proc(s: ^Trust_Slot) -> bool {
 	sync.mutex_lock(&s.mu)
 	if sync.atomic_load(&s.busy) == 0 {
 		sync.mutex_unlock(&s.mu)
 		return true
 	}
-	if sync.atomic_load(&s.poisoned) != 0 {
-		sync.mutex_unlock(&s.mu)
-		return false
-	}
-	had_retained := s.retained != 0
-	if had_retained {
+	lost := sync.atomic_load(&s.poisoned) != 0
+	had_retained := false
+	if !lost && s.retained != 0 {
+		had_retained = true
 		// The supervisor never expires a retained PID, it waits for the reap.
 		switch drain_decide(s.retained, slot_reap_pid(s, s.retained, true), false) {
 		case .Reaped:
@@ -118,21 +117,20 @@ trust_slot_reap :: proc(s: ^Trust_Slot) -> bool {
 			s.retained = 0
 			sync.atomic_store(&s.poisoned, 1)
 			sync.atomic_store(&s.violation, 1)
-			sync.mutex_unlock(&s.mu)
-			return false
+			lost = true
 		case .Idle, .Retain, .Wait:
 			sync.mutex_unlock(&s.mu)
 			return false
 		}
 	}
 	// Only a job its owner gave up on is released here, claimed in this same
-	// critical section so a newer admission can never be taken.
-	if s.job_retained {
+	// critical section so a newer admission can never be taken. A running worker
+	// and a live owner's job are refused and stay where they are.
+	if lost || s.job_retained {
 		th, fd, step := job_claim_locked(s, true)
 		sync.mutex_unlock(&s.mu)
-		if step == .Refuse { return false } // the worker is still running
-		job_dispose(th, fd)
-		return slot_try_free(s)
+		job_dispose(th, fd) // nothing to do unless the claim was won
+		return !lost && step != .Refuse && slot_try_free(s)
 	}
 	owns_job := sync.atomic_load(&s.job.state) != JOB_IDLE
 	sync.mutex_unlock(&s.mu)

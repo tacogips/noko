@@ -30,7 +30,6 @@ GRANT_LIFETIME_MAX :: 10 * time.Minute
 GRANT_FRAME_MAX :: 4096
 ERR_MAX :: 64
 CHUNK :: 16384
-POLL_STEP_MS :: 100
 
 S_IFMT :: u32(0o170000)
 S_IFIFO :: u32(0o010000)
@@ -143,9 +142,10 @@ read_grant_frame :: proc(fd: posix.FD, d: Deadline) -> (frame: []u8, st: storage
 }
 
 // Reads the put body to its end. One byte beyond the ceiling is read as a probe and
-// refused, so an oversized body fails before any child exists.
+// refused, so an oversized body fails before any child exists. The caller owns the
+// returned array, which is empty on every failure.
 @(private)
-read_body :: proc(fd: posix.FD, caller: posix.FD, ceiling: int, d: Deadline) -> (body: []u8, st: storage.Status) {
+read_body :: proc(fd: posix.FD, caller: Channel, ceiling: int, d: Deadline) -> (body: [dynamic]u8, st: storage.Status) {
 	buf: [dynamic]u8
 	chunk: [CHUNK]u8
 	for {
@@ -158,9 +158,9 @@ read_body :: proc(fd: posix.FD, caller: posix.FD, ceiling: int, d: Deadline) -> 
 			delete(buf)
 			return nil, .Timeout
 		}
-		if !channel_quiet(caller) {
+		if !channel_quiet(caller, d) {
 			delete(buf)
-			return nil, .Cancelled
+			return nil, closed_reason(d)
 		}
 		p := Pollfd {
 			fd     = c.int(fd),
@@ -186,22 +186,22 @@ read_body :: proc(fd: posix.FD, caller: posix.FD, ceiling: int, d: Deadline) -> 
 			}
 		}
 		if eof {
-			return buf[:], .Ok
+			return buf, .Ok
 		}
 	}
 }
 
 // The late gate. A result that arrives after revocation, expiry or cancellation is dropped.
 @(private)
-authority_lost :: proc(d: Deadline, caller: posix.FD) -> storage.Status {
+authority_lost :: proc(d: Deadline, caller: Channel) -> storage.Status {
 	if stop_requested() {
 		return .Cancelled
 	}
 	if left_ms(d) <= 0 {
 		return .Timeout
 	}
-	if !channel_quiet(caller) {
-		return .Cancelled
+	if !channel_quiet(caller, d) {
+		return closed_reason(d)
 	}
 	return .Ok
 }
@@ -209,11 +209,11 @@ authority_lost :: proc(d: Deadline, caller: posix.FD) -> storage.Status {
 // Phase one. Returns .Ok in the status after the output was written.
 @(private)
 operate :: proc(a: Args, s: Streams) -> Failure {
-	caller := posix.FD(a.grant_fd)
-	if !channel_ok(caller) {
+	caller := Channel{fd = posix.FD(a.grant_fd)}
+	if !channel_ok(caller.fd) {
 		return Failure{.Invalid_Input, .Ok}
 	}
-	frame, fst := read_grant_frame(caller, deadline_after(HANDSHAKE))
+	frame, fst := read_grant_frame(caller.fd, deadline_after(HANDSHAKE))
 	if fst != .Ok {
 		return Failure{fst, .Ok}
 	}
@@ -246,14 +246,17 @@ operate :: proc(a: Args, s: Streams) -> Failure {
 	if d := storage.admit(gf.grant, req); d != .Allow {
 		return Failure{storage.status_for(d), .Ok}
 	}
+	// The put body is owned until the exchange ends; body is its used part.
+	owned: [dynamic]u8
+	defer delete(owned)
 	body: []u8
-	defer delete(body)
 	if a.verb == .Put {
 		got, bst := read_body(posix.FD(s.in_fd), caller, storage.content_cap(gf.grant), dl)
 		if bst != .Ok {
 			return Failure{bst, .Ok}
 		}
-		body = got
+		owned = got
+		body = owned[:]
 		req.length = len(body)
 		if d := storage.admit(gf.grant, req); d != .Allow {
 			return Failure{storage.status_for(d), .Ok}
@@ -305,7 +308,7 @@ exchange :: proc(
 	gf: storage.Grant_Frame,
 	rf: storage.Request_Frame,
 	dl: Deadline,
-	caller: posix.FD,
+	caller: Channel,
 	s: Streams,
 ) -> Failure {
 	defer {
@@ -315,6 +318,8 @@ exchange :: proc(
 	verb := rf.req.verb
 	// The start frame may reach a mutating worker from this flag on.
 	started := false
+	// Bytes of it that were accepted. Only the whole frame tells a worker to start.
+	start_written := 0
 	why := storage.Status.Ok
 	reply: [dynamic]u8
 	defer delete(reply)
@@ -341,8 +346,8 @@ exchange :: proc(
 			why = .Timeout
 			break
 		}
-		if !channel_quiet(caller) {
-			why = .Cancelled
+		if !channel_quiet(caller, dl) {
+			why = closed_reason(dl)
 			break
 		}
 		// The single start decision, after the request is delivered and authority was just seen live.
@@ -350,7 +355,9 @@ exchange :: proc(
 			close_fd(&ch.in_fd)
 			in_open = false
 			started = true
-			if n, failed := write_some(ch.chan_fd, start); failed || n != len(start) {
+			n, failed := write_some(ch.chan_fd, start)
+			start_written = n
+			if failed || n != len(start) {
 				why = .Unavailable
 				break
 			}
@@ -358,7 +365,7 @@ exchange :: proc(
 		fds: [4]Pollfd
 		count := 0
 		fds[count] = Pollfd {
-			fd     = c.int(caller),
+			fd     = c.int(caller.fd),
 			events = POLLIN,
 		}
 		count += 1
@@ -448,11 +455,11 @@ exchange :: proc(
 	}
 
 	if len(reply) == 0 {
-		// No reply frame means the worker failed before it read a request, so no effect ran.
-		// A known slug and a plain failure exit say which failure. Anything else is a loss.
+		// A known slug and a plain failure exit say which failure. It is bound to no
+		// request, so after start it cannot say whether a mutation ran.
 		if st, ok := slug_status(slug[:slug_n]); ok && !slug_over && exited_with(wait_status, 1) {
 			if st != .Cleanup_Failed && st != .Unknown_Mutation {
-				return Failure{st, .Ok}
+				return lost(verb, started, st)
 			}
 		}
 		return lost(verb, started, .Unavailable)
@@ -465,7 +472,8 @@ exchange :: proc(
 	}
 	rep, derr := storage.decode_reply(reply[:], expect)
 	if derr != .None {
-		return lost(verb, started, .Protocol)
+		// Only a malformed frame is the worker's fault.
+		return lost(verb, started, derr == .No_Memory ? .Unavailable : .Protocol)
 	}
 	defer storage.reply_destroy(&rep)
 	if rep.status != .Ok {
@@ -474,11 +482,12 @@ exchange :: proc(
 		}
 		return Failure{rep.status, rep.cause}
 	}
-	// A success is a clean exit, a silent stderr and a reply that matches the request.
-	if !exited_with(wait_status, 0) || slug_n != 0 || !reply_ok(gf, rf, rep) {
+	// A success is a sent start, a clean exit, a silent stderr and a reply that matches
+	// the request.
+	if !success_ok(start_written, len(start), exited_with(wait_status, 0), slug_n == 0, reply_ok(gf, rf, rep)) {
 		return lost(verb, started, .Protocol)
 	}
-	return emit(s, verb, rep)
+	return emit(s, verb, rep, dl)
 }
 
 // Joins the child and wraps a failed join around the primary failure.
@@ -490,22 +499,26 @@ settle :: proc(ch: ^Child, f: Failure) -> Failure {
 	return Failure{.Cleanup_Failed, f.status}
 }
 
-// Writes the validated result. Get writes the exact bytes and nothing else.
+// Writes the validated result under what is left of the grant. Get writes the exact
+// bytes and nothing else.
 @(private)
-emit :: proc(s: Streams, verb: storage.Verb, rep: storage.Reply) -> Failure {
+emit :: proc(s: Streams, verb: storage.Verb, rep: storage.Reply, dl: Deadline) -> Failure {
 	// A finished mutation whose result cannot be written is reported as unknown so the
 	// caller reconciles by head or get.
 	if verb == .Get {
-		if !write_all(s.out_fd, rep.data) {
-			return lost(verb, true, .Unavailable)
+		if io := deliver(posix.FD(s.out_fd), rep.data, dl, true); io != .Ok {
+			return lost(verb, true, io_status(io))
 		}
 		return Failure{}
 	}
 	o: Out
 	defer out_destroy(&o)
 	render_reply(&o, verb, rep)
-	if o.bad || !write_all(s.out_fd, o.buf[:]) {
+	if o.bad {
 		return lost(verb, true, .Unavailable)
+	}
+	if io := deliver(posix.FD(s.out_fd), o.buf[:], dl, true); io != .Ok {
+		return lost(verb, true, io_status(io))
 	}
 	return Failure{}
 }

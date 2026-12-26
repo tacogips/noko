@@ -53,7 +53,7 @@ The audit line for N39 is correct: missing, no stored format.
 8. **Errors say more:** a code, the HTTP status, Notion's own code and message, and the wait time. Exit codes separate usage, sign-in, temporary and refused.
 9. **Output keeps Notion's text.** Rust parsed and sorted it. Odin's JSON reader stores integers in 64 bits, so a number property such as 100000000000000000000 would change silently. Here the checked text is only compacted.
 10. **Content is marked** `"untrusted":true` with a notice, as in `noko web`. Page text can hold instructions meant for the agent.
-11. **The stored token is replaced by `[redacted]`** if Notion's answer contains it. Rust did the same with another word.
+11. **The stored token is replaced by `[redacted]`** if Notion's answer contains it. Rust did the same with another word. Every token a command sent is replaced, also one that a sign-in replaced while the command ran: at most 8 different tokens per command, and no further one is sent. A workspace name of control characters only falls back to the bot id, which is filtered, replaced and cut like a name.
 
 ## 3. Invariants
 
@@ -196,7 +196,7 @@ plan_open  :: proc(p: ^Plan, op: Operation, input: string, allocator := context.
 plan_close :: proc(p: ^Plan) // safe twice
 
 // client.odin
-run_operation :: proc(env: ^Env, account: string, p: ^Plan, out: ^Sink) -> Fault // appends the value only
+run_operation :: proc(env: ^Env, account: string, p: ^Plan, out: ^Sink) -> Fault // appends the value only, tokens replaced; nothing on failure
 
 // resolve.odin
 trusted_file_url :: proc(url: string) -> bool
@@ -303,7 +303,7 @@ credential {API_HOST, "Authorization", "Bearer ", lease.access}
 | `Invalid_Request` | `Invalid_Argument` with no name (an address that does not fit) |
 | all others | `Network` |
 
-For an ordinary 429 or 503 response, `retry_after` comes from `transport.header(&resp, "Retry-After")` and `transport.parse_retry_after(value, now)`. Values above 86,400 count as absent, as in Rust. From an error body take `code` (at most 64 bytes of `[a-z0-9_]`, else nothing) and `message` (cut to 512 bytes).
+For an ordinary 429 or 503 response, `retry_after` comes from `transport.header(&resp, "Retry-After")` and `transport.parse_retry_after(value, now)`. Values above 86,400 count as absent, as in Rust. From an error body take `code` (at most 64 bytes of `[a-z0-9_]` that contain no sent token, else nothing) and `message` (cut to 512 bytes).
 
 ### Lease and 401, `call`
 
@@ -323,7 +323,7 @@ A stored Notion token has no refresh key, so `acquire` never calls `refresh`. Th
 
 ### `findChildPage`
 
-`transport.pager_open(&pager, MAX_PAGES, MAX_PAGES * MAX_BODY)`. For each page: request `blocks/PARENT/children?page_size=100` plus the cursor, parse it in an arena of its own, and check `results` (array, at most 100) and `has_more` (boolean). The first item with `type` `child_page`, not `archived`, not `in_trash`, and exactly the title wins; its id must pass `uuid_ok`. If `has_more` is false the answer is `{"found":false,"id":null}`. Otherwise copy `next_cursor` before the arena is destroyed (absent or empty: `Bad_Response`) and call `pager_advance`: `.More` goes on, `.Limit` is `Scan_Limit`, `.Cycle` is `Bad_Response`, `.Memory` is `Memory`. Check the cancel flag between pages. Success is `{"found":true,"id":"..."}`.
+`transport.pager_open(&pager, MAX_PAGES, MAX_PAGES * MAX_BODY)`. For each page: request `blocks/PARENT/children?page_size=100` plus the cursor, parse it in an arena of its own, and check `results` (array, at most 100) and `has_more` (boolean). The first item with `type` `child_page`, not `archived`, not `in_trash`, and exactly the title wins; its id must pass `uuid_ok`. A page without such an item that holds an entry which could be it is `Bad_Response`, so that nothing is created on its strength: an entry that is not an object or has no text `type`, or a `child_page` with a non-boolean `archived` or `in_trash`, or with neither flag set and no text title. If `has_more` is false the answer is `{"found":false,"id":null}`. Otherwise copy `next_cursor` before the arena is destroyed (absent or empty: `Bad_Response`) and call `pager_advance`: `.More` goes on, `.Limit` is `Scan_Limit`, `.Cycle` is `Bad_Response`, `.Memory` is `Memory`. Check the cancel flag between pages. Success is `{"found":true,"id":"..."}`.
 
 ### File download
 
@@ -364,14 +364,14 @@ Read success: `{"data":{"NAME":VALUE},"errors":[],"notice":NOTICE,"ok":true,"unt
 | Exit | Codes |
 | --- | --- |
 | 0 | success |
-| 1 | `STORE`, `MEMORY`, `UNSUPPORTED`, and a failed write to standard output |
+| 1 | `STORE`, `STORE_UNKNOWN`, `MEMORY`, `UNSUPPORTED`, and a failed write to standard output |
 | 2 | `USAGE`, `CAPABILITY_DENIED`, `INVALID_ARGUMENT`, `INVALID_TOKEN` |
 | 4 | `AUTH_REQUIRED` (`Not_Signed_In`, `Token_Refused`) |
 | 5 | `RATE_LIMITED`, `UNAVAILABLE`, `NETWORK`, `TIMEOUT` |
 | 6 | `FORBIDDEN`, `NOT_FOUND`, `REFUSED`, `TOO_LARGE`, `BAD_RESPONSE`, `SCAN_LIMIT`, `NOT_A_FILE`, `EXTERNAL_FILE`, `DOWNLOAD_FAILED` |
 | 130 | `CANCELLED` |
 
-`message` texts name the next step where there is one: `Not_Signed_In` and `Token_Refused` name the login command with the account, `Not_Found` is journey 4, `Forbidden` says the integration lacks the capability (for example reading comments), `External_File` says the file is outside Notion and names `noko web fetch`, `Store_Failed` names the logout command with the account, which removes a damaged record.
+`message` texts name the next step where there is one: `Not_Signed_In` and `Token_Refused` name the login command with the account, `Not_Found` is journey 4, `Forbidden` says the integration lacks the capability (for example reading comments), `Store_Uncertain` (`STORE_UNKNOWN`) says a sign-in or logout may or may not be saved and names `auth accounts`; a sign-in or logout whose output is lost after the change says so on standard error. A continuation cursor that will be followed is 1 to 2,000 bytes, else `BAD_RESPONSE`. `External_File` says the file is outside Notion and names `noko web fetch`, `Store_Failed` names the logout command with the account, which removes a damaged record.
 
 ### Host, `odin/cmd/noko/notion_darwin.odin`
 
@@ -379,7 +379,7 @@ Read success: `{"data":{"NAME":VALUE},"errors":[],"notice":NOTICE,"ok":true,"unt
 
 1. `cli_parse`. On failure print the `USAGE` error, exit 2.
 2. Install SIGINT, SIGTERM, SIGHUP and SIGQUIT handlers with `posix.sigaction` and empty flags. `posix.signal` would restart a blocked read. The handler sets a `transport.Cancel`. Call `flowrun.native_ignore_sigpipe()`.
-3. If `input` is not `None`, read standard input: `posix.poll` with 100 ms, then `posix.read`, checking the cancel flag and EINTR in each round. Limits: 1,027 bytes for a token (1,024 and CR LF), 500,001 for JSON; reaching the limit is a refusal. For a token on a terminal (`posix.isatty`), write `Notion token: ` to standard error, clear `ECHO` with `tcsetattr`, stop at the first newline, and restore the saved settings in a `defer` before anything else is printed. Trim trailing CR, LF and spaces. The token buffer is a fixed array that is zeroed in a `defer`.
+3. If `input` is not `None`, read standard input: `posix.poll` with 100 ms, then `posix.read`, checking the cancel flag and EINTR in each round. Limits: 1,027 bytes for a token (1,024 and CR LF), 500,001 for JSON; reaching the limit is a refusal. For a token on a terminal (`posix.isatty`), write `Notion token: ` to standard error, clear `ECHO` with `tcsetattr`, stop at the first newline, and restore the saved settings before anything else is printed, repeating an interrupted call at most 16 times. Signals are installed before the terminal is touched. When they cannot be, when the prompt cannot be written or when the settings cannot be restored, nothing is read or stored and the command ends with `UNSUPPORTED`. The prompt, the result and the advice are written without blocking: a diagnostic has 10 seconds, a result 30 seconds and one more per 128 KiB, and a signal ends a stalled write. Trim trailing CR, LF and spaces. The token buffer is a fixed array that is zeroed in a `defer`.
 4. `cli_check`. If done, print and return its code. Up to here HOME was not touched.
 5. Open the store as `google_darwin.odin:103-131` does: `approot.open_explained(home, .App, login)`, `approot.locate`, `auth.open(app + "/credentials", login)`. Only login creates folders. `Absent` leaves the store closed.
 6. For `Read` and `Login`: `registry.find("notion")`, `transport.client_open(&client, {hosts = family.hosts})`, and `defer client_close`.

@@ -20,21 +20,89 @@ ATTEMPTS :: 3
 @(private)
 REQUEST_TIME :: 60 * time.Second
 
-// One command run. token is a copy of the leased secret, kept so that the
-// finished output can be searched for it (session_destroy).
+// The most different tokens one command may send. A sign-in between two of its
+// requests adds one; no token beyond these is sent.
+@(private)
+MAX_TOKENS :: 8
+
+// One command run. tokens are copies of every token it sent, kept so that no
+// output keeps one of them, and zeroed by session_destroy.
 @(private)
 Session :: struct {
-	env:     ^Env, // borrowed
-	account: string, // borrowed
-	token:   secret.Secret, // owned
-	partial: Sink, // owned; what a broken composite write left in Notion
+	env:      ^Env, // borrowed
+	account:  string, // borrowed
+	tokens:   [MAX_TOKENS]secret.Secret, // owned
+	tokens_n: int,
+	partial:  Sink, // owned; what a broken composite write left in Notion
 }
 
 @(private)
 session_destroy :: proc(s: ^Session) {
-	secret.destroy(&s.token)
+	for i in 0 ..< s.tokens_n {secret.destroy(&s.tokens[i])}
 	sink_destroy(&s.partial)
 	s^ = {}
+}
+
+// Keeps a copy of a token that is about to be sent. Anything but Ok means that
+// it could not be kept, and then it must not be sent.
+@(private)
+hold_token :: proc(s: ^Session, text: string) -> Status {
+	for i in 0 ..< s.tokens_n {
+		if secret.expose(s.tokens[i]) == text {return .Ok}
+	}
+	if s.tokens_n >= MAX_TOKENS {return .Store_Failed}
+	token, made := secret.make_secret(text)
+	if !made {return .Memory}
+	s.tokens[s.tokens_n] = token
+	s.tokens_n += 1
+	return .Ok
+}
+
+// Views of the held tokens, borrowed from s until session_destroy.
+@(private)
+held_tokens :: proc(s: ^Session, list: ^[MAX_TOKENS]string) -> []string {
+	for i in 0 ..< s.tokens_n {list[i] = secret.expose(s.tokens[i])}
+	return list[:s.tokens_n]
+}
+
+// Appends text to out with every one of tokens replaced. Occurrences that
+// overlap are covered by one mark. At most MAX_TOKENS tokens. False without
+// memory. The cost is one search of text per token and per occurrence.
+@(private)
+redacted :: proc(out: ^Sink, text: string, tokens: []string) -> bool {
+	find :: proc(text, token: string, from: int) -> int {
+		if token == "" || from >= len(text) {return -1}
+		at := strings.index(text[from:], token)
+		return at < 0 ? -1 : from + at
+	}
+	if len(tokens) > MAX_TOKENS {return false}
+	next: [MAX_TOKENS]int
+	for token, i in tokens {next[i] = find(text, token, 0)}
+	done := 0 // text[:done] is written
+	for {
+		first := -1
+		for _, i in tokens {
+			if next[i] >= 0 && (first < 0 || next[i] < next[first]) {first = i}
+		}
+		if first < 0 {break}
+		at := next[first]
+		end := at + len(tokens[first])
+		next[first] = find(text, tokens[first], at + 1)
+		for grown := true; grown; {
+			grown = false
+			for token, i in tokens {
+				if next[i] >= 0 && next[i] < end {
+					end = max(end, next[i] + len(token))
+					next[i] = find(text, token, next[i] + 1)
+					grown = true
+				}
+			}
+		}
+		put(out, text[done:at], REDACTED)
+		done = end
+	}
+	put(out, text[done:])
+	return !out.failed
 }
 
 // Query is a POST that only reads.
@@ -163,10 +231,10 @@ retry_wait :: proc(seconds: i64) -> i64 {
 	return seconds >= 0 && seconds <= MAX_RETRY_AFTER ? seconds : -1
 }
 
-// Notion's code and message from an error answer. The token is replaced before
-// the message is cut, so that no part of it can remain.
+// Notion's code and message from an error answer. The tokens are replaced
+// before the message is cut, so that no part of one can remain.
 @(private)
-provider_error :: proc(f: ^Fault, body: []u8, token: string) {
+provider_error :: proc(f: ^Fault, body: []u8, tokens: []string) {
 	text := string(body)
 	if len(body) == 0 || !utf8.valid_string(text) || !json.is_valid(body, .JSON, true) {return}
 	arena: mem.Dynamic_Arena
@@ -181,15 +249,19 @@ provider_error :: proc(f: ^Fault, body: []u8, token: string) {
 			c := code[i]
 			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {plain = false}
 		}
+		// A provider may put a sent token where a code belongs: then there is no code.
+		for token in tokens {
+			if token != "" && strings.contains(code, token) {plain = false}
+		}
 		if plain {f.code_n = copy(f.code[:], code)}
 	}
 	message_text, ok := object["message"].(json.String)
 	if !ok {return}
-	if token != "" && strings.contains(message_text, token) {
-		// An empty result means that there was no memory: no message then.
-		replaced, _ := strings.replace_all(message_text, token, REDACTED, mem.dynamic_arena_allocator(&arena))
-		message_text = replaced
-	}
+	// Without memory there is no message.
+	clean: Sink
+	clean.b.buf.allocator = mem.dynamic_arena_allocator(&arena)
+	if !redacted(&clean, message_text, tokens) {return}
+	message_text = sink_text(&clean)
 	cut := min(len(message_text), MAX_PROVIDER_MESSAGE)
 	for cut > 0 && cut < len(message_text) && !utf8.rune_start(message_text[cut]) {cut -= 1}
 	f.message_n = copy(f.message[:], message_text[:cut])
@@ -198,7 +270,7 @@ provider_error :: proc(f: ^Fault, body: []u8, token: string) {
 // What an exchange means. code and failure_wait come from the transport failure;
 // status, retry_header and body from the answer.
 @(private)
-classify :: proc(code: transport.Code, status: int, failure_wait: i64, retry_header: string, body: []u8, token: string, now: i64) -> Fault {
+classify :: proc(code: transport.Code, status: int, failure_wait: i64, retry_header: string, body: []u8, tokens: []string, now: i64) -> Fault {
 	f := fault_of(.Ok)
 	f.http_status = status
 	#partial switch code {
@@ -207,7 +279,7 @@ classify :: proc(code: transport.Code, status: int, failure_wait: i64, retry_hea
 		if status == 429 || status == 503 {
 			f.retry_after = retry_wait(transport.parse_retry_after(retry_header, now))
 		}
-		if status >= 400 {provider_error(&f, body, token)}
+		if status >= 400 {provider_error(&f, body, tokens)}
 	case .Rate_Limited:
 		f.status = status == 503 ? .Unavailable : .Rate_Limited
 		f.retry_after = retry_wait(failure_wait)
@@ -232,12 +304,12 @@ classify :: proc(code: transport.Code, status: int, failure_wait: i64, retry_hea
 }
 
 @(private)
-classify_exchange :: proc(env: ^Env, resp: ^transport.Response, failure: transport.Failure, token: string) -> Fault {
+classify_exchange :: proc(env: ^Env, resp: ^transport.Response, failure: transport.Failure, tokens: []string) -> Fault {
 	if failure.code != .None {
-		return classify(failure.code, failure.status, failure.retry_after, "", nil, token, 0)
+		return classify(failure.code, failure.status, failure.retry_after, "", nil, tokens, 0)
 	}
 	after, _ := transport.header(resp, "Retry-After")
-	return classify(.None, resp.status, -1, after, resp.body, token, env.now(env.ctx))
+	return classify(.None, resp.status, -1, after, resp.body, tokens, env.now(env.ctx))
 }
 
 @(private)
@@ -289,6 +361,24 @@ permitted :: proc(env: ^Env, account: string) -> (generation: u64, known: bool, 
 	return summary.generation, true, fault_of(.Ok)
 }
 
+// The check of a write command before it opens a file or sends anything: the
+// account must be known and may write. A record that is not active gets the
+// status that the lease names, so a missing, revoked or damaged account is not
+// reported as read-only, nor a publish without blocks as done. Every request
+// checks again.
+@(private)
+require_write :: proc(env: ^Env, account: string) -> Fault {
+	for _ in 0 ..< 3 {
+		_, known, f := permitted(env, account)
+		if f.status != .Ok || known {return f}
+		lease, st := lease_for(env, account, 0)
+		if st != .Ok {return lease_status(st, 0)}
+		// Somebody signed in between the two looks: look again.
+		auth.lease_destroy(&lease)
+	}
+	return fault_of(.Store_Failed)
+}
+
 // The outcome of a write that never left, or of one that was refused and then
 // could not be repeated.
 @(private)
@@ -334,13 +424,10 @@ call :: proc(s: ^Session, ask: Ask) -> (transport.Response, Fault) {
 			if restarts > 3 {return {}, unsent(fault_of(.Store_Failed), write, rejected)}
 			continue
 		}
-		token, made := secret.make_secret(secret.expose(lease.access))
-		if !made {
+		if held := hold_token(s, secret.expose(lease.access)); held != .Ok {
 			auth.lease_destroy(&lease)
-			return {}, unsent(fault_of(.Memory), write, rejected)
+			return {}, unsent(fault_of(held), write, rejected)
 		}
-		secret.destroy(&s.token)
-		s.token = token
 		resp, failure := send(env, ask, lease.access)
 		generation := lease.generation
 		auth.lease_destroy(&lease)
@@ -349,7 +436,8 @@ call :: proc(s: ^Session, ask: Ask) -> (transport.Response, Fault) {
 			transport.response_destroy(&resp)
 			continue
 		}
-		f := classify_exchange(env, &resp, failure, secret.expose(s.token))
+		list: [MAX_TOKENS]string
+		f := classify_exchange(env, &resp, failure, held_tokens(s, &list))
 		if write {
 			status := failure.code == .None ? resp.status : failure.status
 			f.outcome = outcome_of(failure.code, failure.delivery, status)
@@ -379,7 +467,11 @@ append_answer :: proc(out: ^Sink, body: []u8) -> Fault {
 	text := string(body)
 	// An object starts with a brace, after white space only.
 	if !strings.has_prefix(strings.trim_left(text, " \t\r\n"), "{") {return fault_of(.Bad_Response)}
-	if err := reserve(&out.b.buf, len(out.b.buf) + len(body) + len(body) / 8 + 1024); err != nil {return fault_of(.Memory)}
+	// The text may hold a token: all of it is reserved before the first byte, so
+	// that growth leaves no copy behind.
+	need, fits := compact_capacity(len(out.b.buf), body)
+	if !fits {return fault_of(.Memory)}
+	if err := reserve(&out.b.buf, need); err != nil {return fault_of(.Memory)}
 	if !compact(out, text) {return fault_of(.Bad_Response)}
 	return fault_of(out.failed ? .Memory : .Ok)
 }
@@ -400,9 +492,32 @@ run_with :: proc(s: ^Session, p: ^Plan, out: ^Sink) -> Fault {
 	return fault_of(.Usage)
 }
 
-// Runs one planned read and appends its value only.
+// Writes one value and appends it to out with every held token replaced. out is
+// left as it was unless the result is Ok. The unredacted value is private to
+// this call and wiped.
+@(private)
+publish :: proc(s: ^Session, p: ^Plan, out: ^Sink, produce: proc(s: ^Session, p: ^Plan, value: ^Sink) -> Fault) -> Fault {
+	if out.failed {return fault_of(.Memory)}
+	value: Sink
+	defer sink_wipe(&value)
+	f := produce(s, p, &value)
+	if f.status != .Ok {return f}
+	if value.failed {return fault_of(.Memory)}
+	list: [MAX_TOKENS]string
+	before := len(out.b.buf)
+	if !redacted(out, sink_text(&value), held_tokens(s, &list)) {
+		// A refused growth keeps what fitted.
+		resize(&out.b.buf, before)
+		out.failed = false
+		return fault_of(.Memory)
+	}
+	return f
+}
+
+// Runs one planned read and appends its value only: no envelope, and every token
+// that was sent is replaced. p is borrowed.
 run_operation :: proc(env: ^Env, account: string, p: ^Plan, out: ^Sink) -> Fault {
-	s := Session{env = env, account = account}
-	defer session_destroy(&s)
-	return run_with(&s, p, out)
+	session := Session{env = env, account = account}
+	defer session_destroy(&session)
+	return publish(&session, p, out, run_with)
 }

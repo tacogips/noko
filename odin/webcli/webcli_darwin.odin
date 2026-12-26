@@ -482,20 +482,6 @@ console_roots_ok :: proc(request: Request, writer: ^Writer) -> bool {
 }
 
 @(private)
-write_all :: proc(fd: i32, text: string) -> bool {
-	data := transmute([]u8)text
-	done := 0
-	for done < len(data) {
-		left: int = len(data) - done
-		wrote := posix.write(posix.FD(fd), raw_data(data[done:]), uint(left))
-		if wrote < 0 && posix.errno() == .EINTR {continue}
-		if wrote <= 0 {return false}
-		done += int(wrote)
-	}
-	return true
-}
-
-@(private)
 report :: proc(text: string, code: int) -> int {
 	_ = write_all(2, "noko serve: error: ")
 	_ = write_all(2, text)

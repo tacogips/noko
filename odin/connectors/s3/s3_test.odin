@@ -573,14 +573,14 @@ page_rules :: proc(t: ^testing.T) {
 }
 
 // Fails every allocation from the number fail_at on.
-@(private = "file")
+@(private)
 Failing :: struct {
 	backing:        mem.Allocator,
 	count, fail_at: int,
 	failed:         bool,
 }
 
-@(private = "file")
+@(private)
 failing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
 	f := (^Failing)(data)
 	#partial switch mode {
