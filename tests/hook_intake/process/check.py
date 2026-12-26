@@ -43,6 +43,7 @@ import hashlib
 import hmac
 import json
 import os
+import queue
 import re
 import select
 import shutil
@@ -55,11 +56,13 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 import check_modes  # noqa: E402
 import verdicts  # noqa: E402
+import lifetime_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 HOST = "127.0.0.1"
@@ -77,6 +80,9 @@ failures = []
 checked = 0
 LIVE = []
 SOCKS = []
+REGISTRY_LOCK = threading.Lock()
+PEAKS = [0, 0]
+RACE_CLIENTS = []  # Only the main thread records starts and removes joined workers.
 PRIVATE = None
 WORK = None
 BASE_ENV = {}
@@ -97,27 +103,111 @@ def check(cond, what):
     return bool(cond)
 
 
-def cleanup():
-    for p in LIVE:
+def error_details(error):
+    if isinstance(error, BaseExceptionGroup):
+        return f"{error.message}: " + "; ".join(error_details(member) for member in error.exceptions)
+    return repr(error)
+
+
+@contextmanager
+def retiring(release, *args):
+    """Attempt teardown while preserving the exception already in flight."""
+    try:
+        yield
+    except BaseException as primary:
         try:
-            if p.poll() is None:
-                p.kill()
+            release(*args)
+        except BaseException as secondary:
+            detail = f"cleanup failed: {error_details(secondary)}"
+            primary.add_note(detail)
+            print(detail, file=sys.stderr, flush=True)
+        raise
+    else:
+        release(*args)
+
+
+def release_all(actions):
+    errors = []
+    for action in actions:
+        try:
+            action()
+        except BaseException as error:
+            errors.append(error)
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise BaseExceptionGroup("fixture teardown", errors)
+
+
+def register(registry, resource, index, release):
+    try:
+        with REGISTRY_LOCK:
+            registry.append(resource)
+            PEAKS[index] = max(PEAKS[index], len(registry))
+            if len(registry) > 2:
+                raise Abort(f"fixture registry {index} exceeds its bound of two")
+    except BaseException:
+        with retiring(release, resource):
+            raise
+    return resource
+
+
+def unregister(registry, resource):
+    with REGISTRY_LOCK:
+        for index, owned in enumerate(registry):
+            if owned is resource:
+                del registry[index]
+                break
+
+
+def outstanding():
+    with REGISTRY_LOCK:
+        return tuple(LIVE), tuple(SOCKS)
+
+
+def retire_process(p):
+    def stop():
+        if p.poll() is None:
+            p.kill()
+
+    def reap():
+        if p.returncode is None:
             p.wait(timeout=10)
-        except Exception:
-            pass
-        for f in (p.stdin, p.stdout, p.stderr):
-            try:
-                if f:
-                    f.close()
-            except Exception:
-                pass
-    del LIVE[:]
-    for s in SOCKS:
-        try:
-            s.close()
-        except Exception:
-            pass
-    del SOCKS[:]
+
+    streams = [stream for stream in (p.stdin, p.stdout, p.stderr) if stream is not None]
+    try:
+        release_all([stop, reap, *(stream.close for stream in streams if not stream.closed)])
+    finally:
+        if p.returncode is not None and all(stream.closed for stream in streams):
+            unregister(LIVE, p)
+
+
+def spawn(*args, **kwargs):
+    return register(LIVE, subprocess.Popen(*args, **kwargs), 0, retire_process)
+
+
+def retire_socket(sock):
+    sock.close()
+    unregister(SOCKS, sock)
+
+
+def track_socket(sock):
+    return register(SOCKS, sock, 1, retire_socket)
+
+
+def cleanup():
+    if any(worker.is_alive() for worker in RACE_CLIENTS):
+        raise Abort("cannot sweep fixtures with live race clients")
+    processes, sockets = outstanding()
+    release_all([*(lambda p=p: retire_process(p) for p in processes),
+                 *(lambda s=s: retire_socket(s) for s in sockets)])
+    if any(outstanding()):
+        raise Abort("fixture registry still contains resources after cleanup")
+
+
+def cleanup_private(path):
+    cleanup()
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def private_run_dir():
@@ -129,7 +219,7 @@ def private_run_dir():
                           stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60).stdout.decode().strip()
     path = Path(tempfile.mkdtemp(prefix="run.", dir=root)).resolve()
     os.chmod(path, 0o700)
-    atexit.register(shutil.rmtree, path, True)
+    atexit.register(cleanup_private, path)
     return path
 
 
@@ -281,18 +371,21 @@ def read_all(s, timeout):
 
 
 def open_client(port, timeout=12.0):
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    SOCKS.append(s)
-    s.settimeout(timeout)
-    s.connect((HOST, port))
-    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    s = track_socket(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+    try:
+        s.settimeout(timeout)
+        s.connect((HOST, port))
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except BaseException:
+        with retiring(retire_socket, s):
+            raise
     return s
 
 
 def exchange(port, data, *, chunk=0, delay=0.0, shutdown=False, timeout=12.0):
     """Connect, send, optionally half-close, read the reply until EOF. Always closes."""
     s = open_client(port, timeout)
-    try:
+    with retiring(retire_socket, s):
         try:
             if chunk:
                 for i in range(0, len(data), chunk):
@@ -305,23 +398,19 @@ def exchange(port, data, *, chunk=0, delay=0.0, shutdown=False, timeout=12.0):
         except OSError:
             pass
         return read_all(s, timeout)
-    finally:
-        s.close()
 
 
 # ---------------------------------------------------------------- process wrappers
 
 def cli(binary, *args, stdin=b"", timeout=60):
-    p = subprocess.Popen([binary, *args], env=BASE_ENV, cwd=str(WORK), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE)
-    LIVE.append(p)
-    try:
-        out, err = p.communicate(stdin, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        p.kill()
-        p.wait()
-        raise Abort(f"process {args[:3]} did not exit within {timeout}s")
-    return p.returncode, out, err
+    p = spawn([binary, *args], env=BASE_ENV, cwd=str(WORK), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE)
+    with retiring(retire_process, p):
+        try:
+            out, err = p.communicate(stdin, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            raise Abort(f"process {args[:3]} did not exit within {timeout}s") from error
+        return p.returncode, out, err
 
 
 class Intake:
@@ -354,10 +443,7 @@ class Intake:
                 str(o["outcome_quota"])]
 
     def _close_stdin(self):
-        try:
-            self.p.stdin.close()
-        except OSError:
-            pass
+        self.p.stdin.close()
         self.p.stdin = None
 
     def _read_line(self, limit=20.0):
@@ -381,50 +467,55 @@ class Intake:
         env = dict(BASE_ENV)
         env.update(self.o["env"] or {})
         self.t0 = time.monotonic()
-        self.p = subprocess.Popen(self.argv(), env=env, cwd=str(self.fx.dir), stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        LIVE.append(self.p)
-        reg = self.o["reg"] if self.o["reg"] is not None else self.fx.reg_bytes()
+        self.p = spawn(self.argv(), env=env, cwd=str(self.fx.dir), stdin=subprocess.PIPE,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            self.p.stdin.write(reg)
-            self.p.stdin.flush()
-        except OSError:
-            pass
-        if not hold_stdin:
-            self._close_stdin()
-        if read:
-            self.pending = self._read_line()
-            m = re.match(rb'\{"ok":true,"op":"intake","listening":"127\.0\.0\.1:([0-9]+)"\}\n', self.pending)
-            if listen:
-                if not m:
-                    raise Abort(f"expected a listening line, got {self.pending!r}")
-                self.port = int(m.group(1))
-                if not 1 <= self.port <= 65535 or (self.o["port"] and self.port != self.o["port"]):
-                    raise Abort(f"bad bound port {self.port}")
+            reg = self.o["reg"] if self.o["reg"] is not None else self.fx.reg_bytes()
+            try:
+                self.p.stdin.write(reg)
+                self.p.stdin.flush()
+            except BrokenPipeError:
+                if listen:
+                    raise
+            if not hold_stdin:
+                self._close_stdin()
+            if read:
+                self.pending = self._read_line()
+                m = re.match(rb'\{"ok":true,"op":"intake","listening":"127\.0\.0\.1:([0-9]+)"\}\n', self.pending)
+                if listen:
+                    if not m:
+                        raise Abort(f"expected a listening line, got {self.pending!r}")
+                    self.port = int(m.group(1))
+                    if not 1 <= self.port <= 65535 or (self.o["port"] and self.port != self.o["port"]):
+                        raise Abort(f"bad bound port {self.port}")
+        except BaseException:
+            with retiring(self.close):
+                raise
         return self
 
     def signal(self, sig):
-        os.kill(self.p.pid, sig)
+        self.p.send_signal(sig)
 
     def finish(self, timeout=20.0):
-        if self.p.stdin is not None:
-            self._close_stdin()
-        try:
-            out, err = self.p.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.p.kill()
-            self.p.wait()
-            raise Abort("intake process did not exit within the bound")
-        self.elapsed = time.monotonic() - self.t0
-        self.out = self.pending + out
-        self.err = err
-        self.code = self.p.returncode
+        if self.p is None:
+            return self
+        with retiring(self.close):
+            if self.p.stdin is not None:
+                self._close_stdin()
+            try:
+                out, err = self.p.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired as error:
+                raise Abort("intake process did not exit within the bound") from error
+            self.elapsed = time.monotonic() - self.t0
+            self.out = self.pending + out
+            self.err = err
+            self.code = self.p.returncode
         return self
 
     def close(self):
-        if self.p is not None and self.p.poll() is None:
-            self.p.kill()
-            self.p.wait()
+        if self.p is not None:
+            retire_process(self.p)
+            self.p = None
 
     def report(self):
         lines = self.out.split(b"\n")
@@ -624,8 +715,8 @@ class Fixture:
     def run(self, sp=None, *, raw=None, build_kw=None, intake_kw=None, client_kw=None, custom=None, binary=None):
         """One whole exchange with a fresh one-shot owner. Returns the finished Intake."""
         it = Intake(self, binary, **(intake_kw or {}))
-        it.start()
-        try:
+        with retiring(it.close):
+            it.start()
             if custom is not None:
                 custom(it)
             else:
@@ -633,8 +724,6 @@ class Fixture:
                 it.sent = data
                 it.reply = exchange(it.port, data, **(client_kw or {}))
             return it.finish()
-        finally:
-            it.close()
 
 
 # ---------------------------------------------------------------- assertions
@@ -792,19 +881,15 @@ def registrations_offline(binary, label):
     ] + [(f"missing {k}", drop(k)) for k in base]
     for what, reg in bad_cases:
         it = Intake(fx, binary, reg=reg)
-        try:
+        with retiring(it.close):
             it.start(listen=False)
             it.finish()
-        finally:
-            it.close()
         expect_prebind(it, f"registration {what}", "bad_registration")
     for key, value in (("instance", "other"), ("source", "other"), ("scope", "other")):
         it = Intake(fx, binary, reg=mod(**{key: value}))
-        try:
+        with retiring(it.close):
             it.start(listen=False)
             it.finish()
-        finally:
-            it.close()
         expect_prebind(it, f"registration {key} mismatch", "registration_mismatch")
     check(fx.snapshot() == before, "registration failures never touch the store")
     # Key length ends are valid registrations.
@@ -818,14 +903,12 @@ def registration_stall_cancel(binary, label):
     fx = Fixture(binary, f"regstall-{label}", SVIX).init()
     before = fx.snapshot()
     it = Intake(fx, binary, reg=fx.reg_bytes()[:20])
-    try:
+    with retiring(it.close):
         it.start(listen=False, read=False, hold_stdin=True)
         time.sleep(0.4)
         check(it.p.poll() is None, "a stalled registration keeps the process waiting")
         it.signal(signal.SIGTERM)
         it.finish(timeout=10)
-    finally:
-        it.close()
     expect_prebind(it, "stalled registration then SIGTERM", "cancelled")
     check(it.elapsed < 8, f"cancelled registration read stops promptly ({it.elapsed:.1f}s)")
     check(fx.snapshot() == before, "stalled registration never touches the store")
@@ -834,32 +917,26 @@ def registration_stall_cancel(binary, label):
 @case("bind-and-announce")
 def bind_and_announce(binary, label):
     fx = Fixture(binary, f"bind-{label}", SVIX).init()
-    occupant = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    SOCKS.append(occupant)
-    occupant.bind((HOST, 0))
-    occupant.listen(1)
-    port = occupant.getsockname()[1]
-    it = Intake(fx, binary, port=port)
-    try:
-        it.start(listen=False)
-        it.finish()
-    finally:
-        it.close()
-        occupant.close()
+    occupant = track_socket(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+    with retiring(retire_socket, occupant):
+        occupant.bind((HOST, 0))
+        occupant.listen(1)
+        port = occupant.getsockname()[1]
+        it = Intake(fx, binary, port=port)
+        with retiring(it.close):
+            it.start(listen=False)
+            it.finish()
     expect_prebind(it, "occupied port", "bind")
-    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    SOCKS.append(probe)
-    probe.bind((HOST, 0))
-    free = probe.getsockname()[1]
-    probe.close()
+    probe = track_socket(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+    with retiring(retire_socket, probe):
+        probe.bind((HOST, 0))
+        free = probe.getsockname()[1]
     it = Intake(fx, binary, port=free)
-    try:
+    with retiring(it.close):
         it.start()
         check(it.port == free, f"requested port is bound ({it.port})")
         it.signal(signal.SIGTERM)
         it.finish(timeout=10)
-    finally:
-        it.close()
     expect(it, "bound requested port then SIGTERM", 0, "cancelled")
 
 
@@ -1281,7 +1358,7 @@ def accepted_variants(binary, label):
             it.sent = data
             head_end = data.index(b"\r\n\r\n") + 4
             s = open_client(it.port)
-            try:
+            with retiring(retire_socket, s):
                 s.sendall(data[:10])
                 time.sleep(0.15)
                 s.sendall(data[10:head_end - 2])
@@ -1292,8 +1369,6 @@ def accepted_variants(binary, label):
                 time.sleep(0.15)
                 s.sendall(data[head_end + 5:])
                 it.reply = read_all(s, 12)
-            finally:
-                s.close()
         expect(fx.run(custom=split), f"{profile} fragmented at every boundary", 204, "dropped")
         # Exact limits.
         for limit, size in ((600, 600), (32768, 32768)):
@@ -1373,11 +1448,9 @@ def deadline_and_stalls(binary, label):
         sp = fx.spec(fx.default_body())
         # No peer: the accept wait is inside the deadline and nothing is replied.
         it = Intake(fx, binary, deadline_ms=700)
-        try:
+        with retiring(it.close):
             it.start()
             it.finish(timeout=15)
-        finally:
-            it.close()
         expect(it, f"{profile} no peer", 0, "timeout")
         check(0.5 <= it.elapsed < 8, f"{profile}: accept deadline took {it.elapsed:.2f}s")
 
@@ -1386,12 +1459,10 @@ def deadline_and_stalls(binary, label):
                 data = fx.request(it.port, sp)
                 it.sent = data
                 s = open_client(it.port)
-                try:
+                with retiring(retire_socket, s):
                     if parts:
                         s.sendall(parts(data))
                     it.reply = read_all(s, 12)
-                finally:
-                    s.close()
             return drive
         head_end = lambda d: d.index(b"\r\n\r\n") + 4
         for what, parts in (("silent peer", None), ("half head", lambda d: d[:20]), ("head only", lambda d: d[:head_end(d)]),
@@ -1410,12 +1481,10 @@ def cancellation(binary, label):
         sp = fx.spec(fx.default_body())
         for name, sig in (("SIGTERM", signal.SIGTERM), ("SIGINT", signal.SIGINT)):
             it = Intake(fx, binary)
-            try:
+            with retiring(it.close):
                 it.start()
                 it.signal(sig)
                 it.finish(timeout=10)
-            finally:
-                it.close()
             expect(it, f"{profile} idle {name}", 0, "cancelled")
             check(it.elapsed < 8, f"{profile} idle {name}: bounded shutdown {it.elapsed:.2f}s")
 
@@ -1423,30 +1492,27 @@ def cancellation(binary, label):
             data = fx.request(it.port, sp)
             it.sent = data
             s = open_client(it.port)
-            try:
+            with retiring(retire_socket, s):
                 s.sendall(data[:30])
                 time.sleep(0.3)
                 it.signal(signal.SIGTERM)
                 it.reply = read_all(s, 10)
-            finally:
-                s.close()
         expect(fx.run(custom=midway), f"{profile} cancelled mid-request", 0, "cancelled")
 
         def queued(it):
             data = fx.request(it.port, sp)
             it.sent = data
-            os.kill(it.p.pid, signal.SIGSTOP)
+            it.signal(signal.SIGSTOP)
             _, status = os.waitpid(it.p.pid, os.WUNTRACED)
             if not os.WIFSTOPPED(status):
+                it.p.returncode = os.waitstatus_to_exitcode(status)
                 raise Abort("owner did not stop")
             s = open_client(it.port)
-            try:
+            with retiring(retire_socket, s):
                 s.sendall(data)
-                os.kill(it.p.pid, signal.SIGTERM)
-                os.kill(it.p.pid, signal.SIGCONT)
+                it.signal(signal.SIGTERM)
+                it.signal(signal.SIGCONT)
                 it.reply = read_all(s, 10)
-            finally:
-                s.close()
         res = fx.run(custom=queued)
         expect(res, f"{profile} queued request then cancel", 0, "cancelled")
         check(fx.snapshot() == before, f"{profile}: cancellation before admission never touches the store")
@@ -1495,11 +1561,17 @@ def queued_peer_release(binary, label):
     before = fx.snapshot()
     it = Intake(fx, binary)
     read_end, write_end = os.pipe()
-    clients = []
-    try:
-        p = subprocess.Popen(it.argv(), env=dict(BASE_ENV), cwd=str(fx.dir), stdin=subprocess.PIPE,
-                             stdout=write_end, stderr=subprocess.PIPE)
-        LIVE.append(p)
+
+    def close_writer():
+        nonlocal write_end
+        if write_end is not None:
+            fd, write_end = write_end, None
+            os.close(fd)
+
+    with retiring(os.close, read_end), retiring(close_writer), ExitStack() as owned:
+        p = spawn(it.argv(), env=dict(BASE_ENV), cwd=str(fx.dir), stdin=subprocess.PIPE,
+                  stdout=write_end, stderr=subprocess.PIPE)
+        owned.enter_context(retiring(retire_process, p))
         p.stdin.write(fx.reg_bytes())
         p.stdin.close()
         p.stdin = None
@@ -1509,9 +1581,10 @@ def queued_peer_release(binary, label):
             raise Abort(f"expected a listening line, got {announce!r}")
         port = int(m.group(1))
         fill_pipe(write_end)
-        clients.append(open_client(port))
-        clients.append(open_client(port))
-        first, second = clients
+        first = open_client(port)
+        owned.enter_context(retiring(retire_socket, first))
+        second = open_client(port)
+        owned.enter_context(retiring(retire_socket, second))
         first.sendall(b"GET / HTTP/1.1\r\n\r\n")
         check(read_all(first, 10) == reply_bytes(400), "queued peer: the first client gets the 400 reply")
         second.settimeout(5)
@@ -1523,13 +1596,13 @@ def queued_peer_release(binary, label):
         except socket.timeout:
             check(False, "queued peer: a queued client waits for the reader of the report")
         check(p.poll() is None, "queued peer: the process is still blocked on its report")
-        os.close(write_end)
-        write_end = None
+        close_writer()
         out = read_until(read_end, "report", lambda buf: False)
         try:
             _, err = p.communicate(timeout=20)
-        except subprocess.TimeoutExpired:
-            raise Abort("intake process did not exit within the bound")
+        except subprocess.TimeoutExpired as error:
+            raise Abort("intake process did not exit within the bound") from error
+        retire_process(p)
         check(p.returncode == 1, f"queued peer: exit {p.returncode}, stderr {err!r}")
         lines = out.split(b"\n")
         last = lines[-2] if len(lines) >= 2 else b""
@@ -1539,12 +1612,6 @@ def queued_peer_release(binary, label):
             report = {}
         check(report.get("status") == 400 and report.get("committed") is False, f"queued peer: report {last!r}")
         check(fx.snapshot() == before, "queued peer: the store is untouched")
-    finally:
-        os.close(read_end)
-        if write_end is not None:
-            os.close(write_end)
-        for s in clients:
-            s.close()
 
 
 # ---------------------------------------------------------------- races
@@ -1589,39 +1656,74 @@ def two_owners_race(binary, label):
         check(fy.rows("SELECT count(*) FROM events")[0][0] == 1, f"{profile} distinct race: one R5 row")
 
 
+def join_clients(workers):
+    deadline = time.monotonic() + 30
+
+    def join(worker):
+        try:
+            worker.join(max(0, deadline - time.monotonic()))
+            if worker.is_alive():
+                raise Abort(f"race client {worker.name} did not finish")
+        finally:
+            if not worker.is_alive():
+                RACE_CLIENTS.remove(worker)
+
+    release_all([lambda worker=worker: join(worker) for worker in workers])
+
+
 def race(fx, specs, binary):
     owners = [Intake(fx, binary) for _ in specs]
-    results = [None] * len(specs)
-    errors = []
-    try:
-        for o in owners:
-            o.start()
-        gate = threading.Barrier(len(specs) + 1, timeout=20)
+    errors = [None] * len(specs)
+    completed = queue.Queue()
+    gate = threading.Barrier(len(specs) + 1, timeout=20)
 
-        def client(i):
+    def client(i):
+        synchronized = False
+        try:
+            data = fx.request(owners[i].port, specs[i])
+            owners[i].sent = data
+            gate.wait()
+            synchronized = True
+            owners[i].reply = exchange(owners[i].port, data)
+        except BaseException as error:
+            errors[i] = error
+            if not synchronized:
+                gate.abort()
+        finally:
+            completed.put(errors[i])
+
+    def client_errors():
+        caught = [error for error in errors if error is not None]
+        if caught:
+            raise BaseExceptionGroup("race clients failed", caught)
+
+    def teardown():
+        release_all([gate.abort, *(owner.close for owner in owners),
+                     lambda: join_clients(tuple(RACE_CLIENTS)), client_errors])
+
+    with retiring(teardown):
+        for owner in owners:
+            owner.start()
+        for i in range(len(specs)):
+            worker = threading.Thread(target=client, args=(i,), daemon=True)
             try:
-                data = fx.request(owners[i].port, specs[i])
-                owners[i].sent = data
-                gate.wait()
-                owners[i].reply = exchange(owners[i].port, data)
-            except Exception as e:
-                errors.append(e)
-        threads = [threading.Thread(target=client, args=(i,), daemon=True) for i in range(len(specs))]
-        for th in threads:
-            th.start()
+                worker.start()
+            finally:
+                if worker.ident is not None:
+                    RACE_CLIENTS.append(worker)
         gate.wait()
-        for th in threads:
-            th.join(30)
-            if th.is_alive():
-                raise Abort("race client did not finish")
-        if errors:
-            raise Abort(f"race client failed: {errors[0]!r}")
-        for i, o in enumerate(owners):
-            results[i] = o.finish()
-    finally:
-        for o in owners:
-            o.close()
-    return results
+        deadline = time.monotonic() + 30
+        for _ in owners:
+            try:
+                error = completed.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty as expired:
+                raise Abort("race clients did not finish within the bound") from expired
+            if error is not None:
+                # Teardown stops both children before waiting for the other client.
+                # It reports every client error after the joins.
+                return
+        join_clients(tuple(RACE_CLIENTS))
+        return [owner.finish() for owner in owners]
 
 
 # ---------------------------------------------------------------- injected faults (fault build only)
@@ -1686,6 +1788,31 @@ def fault_injection(binary, label):
 
 # ---------------------------------------------------------------- main
 
+def begin_case():
+    if any(outstanding()) or RACE_CLIENTS:
+        raise Abort("fixture residue on case entry")
+    with REGISTRY_LOCK:
+        PEAKS[:] = [0, 0]
+
+
+def end_case(name, label):
+    processes, sockets = outstanding()
+    with REGISTRY_LOCK:
+        peaks = tuple(PEAKS)
+    print(f"lifetime {name} [{label}]: peaks={peaks}, residue=({len(processes)}, {len(sockets)})", flush=True)
+    if processes or sockets or RACE_CLIENTS:
+        with retiring(cleanup):
+            raise Abort(f"fixture residue after {name} [{label}]")
+
+
+def expect_case_peaks(name):
+    with REGISTRY_LOCK:
+        if name == "two-owners-race" and PEAKS[0] != 2:
+            raise Abort("two-owners-race did not reach two children")
+        if name == "queued-peer-release" and PEAKS[1] != 2:
+            raise Abort("queued-peer-release did not reach two clients")
+
+
 def parse_args(argv):
     ap = argparse.ArgumentParser(prog="check.py", description="Process harness for noko hook intake --once.")
     ap.add_argument("--debug", help="absolute path of the debug noko binary")
@@ -1725,9 +1852,21 @@ def main():
     BASE_ENV = {"PATH": "/usr/bin:/bin", "HOME": str(PRIVATE), "TMPDIR": str(PRIVATE), "TMP": str(PRIVATE),
                 "TEMP": str(PRIVATE)}
     os.environ.update(TMPDIR=str(PRIVATE), TMP=str(PRIVATE), TEMP=str(PRIVATE))
-    atexit.register(cleanup)
     binaries = list(check_modes.given((("debug", args.debug or ""), ("speed", args.speed or ""))))
     ran = 0
+    try:
+        with retiring(cleanup):
+            lifetime_controls.run(sys.modules[__name__], binaries[0][1])
+            ran = dispatch(args, binaries)
+    except Abort as e:
+        failures.append(f"ABORT: {e}")
+        print(f"ABORT: {e}", flush=True)
+    print(f"{ran} case runs, {checked} checks, {len(failures)} failures", flush=True)
+    return 1 if failures or ran == 0 else 0
+
+
+def dispatch(args, binaries):
+    ran = []
     try:
         for name, kind, fn in CASES:
             if args.only and not any(o in name for o in args.only):
@@ -1742,8 +1881,11 @@ def main():
             for label, path in targets:
                 before = len(failures)
                 print(f"case {name} [{label}]", flush=True)
-                fn(path, label)
-                ran += 1
+                begin_case()
+                with retiring(end_case, name, label):
+                    fn(path, label)
+                    expect_case_peaks(name)
+                ran.append((name, kind, label))
                 if len(failures) > before and not args.keep_going:
                     print(f"stopping after the first failed case: {name} [{label}]", flush=True)
                     raise StopIteration
@@ -1752,10 +1894,19 @@ def main():
     except Abort as e:
         failures.append(f"ABORT: {e}")
         print(f"ABORT: {e}", flush=True)
-    finally:
-        cleanup()
-    print(f"{ran} case runs, {checked} checks, {len(failures)} failures", flush=True)
-    return 1 if failures or ran == 0 else 0
+    else:
+        expected = []
+        for name, kind in lifetime_controls.INVENTORY:
+            if args.only and not any(part in name for part in args.only):
+                continue
+            if kind == "fault":
+                if args.fault:
+                    expected.append((name, kind, "fault"))
+            else:
+                expected.extend((name, kind, label) for label, _ in binaries)
+        if ran != expected:
+            raise Abort(f"wrong process case dispatch: {ran!r}, expected {expected!r}")
+    return len(ran)
 
 
 if __name__ == "__main__":
