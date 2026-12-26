@@ -6,6 +6,8 @@ package retrieval
 // independent consumer in tests/retrieval, which links the pinned SQLite.
 
 import "core:testing"
+import "core:unicode/utf8"
+import hako "../../vendor/hako/search"
 import wb "../workboard"
 
 topic_of :: proc(text: string) -> wb.Topic_ID {
@@ -110,6 +112,53 @@ display_text_is_bounded_on_scalar_boundaries :: proc(t: ^testing.T) {
 	short, _ := window_text("検索", 0, 1, DISPLAY_SCALARS, context.allocator)
 	defer delete(short)
 	testing.expect_value(t, short, "検索")
+	exact_display_windows(t)
+}
+
+exact_display_windows :: proc(t: ^testing.T) {
+	// The byte offsets are recorded while authoring the fixture, independently of
+	// the display code. Adjacent positions differ even when both are multibyte.
+	alphabet := [?]string{"a", "é", "検", "🦉", "\u0301", "z", "ø"}
+	bytes: [500 * 4]u8
+	offsets: [501]int
+	for i in 0 ..< 500 {
+		part := alphabet[i % len(alphabet)]
+		offsets[i + 1] = offsets[i] + copy(bytes[offsets[i]:], part)
+	}
+	cases := [?]struct{total, start, length, from, to: int}{
+		{500, 0, 1, 0, 200}, {500, 49, 1, 0, 200}, {500, 50, 1, 0, 200},
+		{500, 123, 1, 73, 273}, {500, 499, 1, 300, 500},
+		{200, 40, 1, 0, 200}, {199, 40, 1, 0, 199},
+		{500, 100, 150, 50, 250}, {500, 100, 151, 51, 251},
+		{500, 100, 200, 100, 300}, {500, 100, 201, 100, 300},
+	}
+	for test in cases {
+		text := string(bytes[:offsets[test.total]])
+		last := test.start + test.length
+		// A touching match can extend the coalesced span by a partial code.
+		tail := 3 if last < test.total else 0
+		spans := [?]hako.Span{
+			{0, 7 * test.start, false},
+			{7 * test.start, 7 * last + tail, true},
+			{7 * last + tail, 7 * (test.total - 1), false},
+			{7 * (test.total - 1), 7 * test.total, true},
+		}
+		count := 4 if last < test.total - 1 else 2
+		hit := hako.Hit{spans = spans[:count]}
+		start, length := match_range(hit, text, .Literal)
+		testing.expectf(t, start == test.start, "exact literal scalar start %d vs %d", start, test.start)
+		testing.expectf(t, length == test.length, "exact literal scalar length %d vs %d", length, test.length)
+		testing.expect(t, scalar_offset(text, start) == offsets[test.start], "exact first match byte")
+		testing.expect(t, scalar_offset(text, start + length) == offsets[last], "exact last match byte")
+		snippet, ok := hit_snippet(hit, text, .Literal, context.allocator)
+		defer delete(snippet)
+		want := text[offsets[test.from]:offsets[test.to]]
+		testing.expect(t, ok && utf8.valid_string(snippet), "valid display bytes")
+		testing.expectf(t, snippet == want, "exact literal window bytes at start %d length %d", test.start, test.length)
+	}
+	unmatched, ok := hit_snippet({}, string(bytes[:offsets[500]]), .Literal, context.allocator)
+	defer delete(unmatched)
+	testing.expect(t, ok && unmatched == string(bytes[:offsets[200]]), "unmatched literal prefix")
 }
 
 @(test)
