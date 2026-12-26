@@ -2,6 +2,7 @@
 #+build darwin
 package main
 
+import "core:strings"
 import "core:testing"
 import catalog "../../catalog"
 import flowapi "../../flowapi"
@@ -67,4 +68,48 @@ catalog_activation_output_test :: proc(t: ^testing.T) {
   testing.expect_value(t, code, row.code)
   testing.expect(t, message != "")
  }
+}
+
+// The standalone activation host admits one plain root. The zero root cannot
+// open, so an admitted request answers with a refusal payload and no effect.
+@(test)
+catalog_activation_single_root_test :: proc(t: ^testing.T) {
+ root: catalog.Verified_Root
+ caller := catalog.Caller{principal = "local", activate = true}
+ server := Catalog_Server{root = &root, caller = &caller, grants = {.Activate}}
+ limits := flowapi.service_limits()
+ field :: `activateWorkflow(input: {target: {workflowId: \"demo\", scope: USER, originId: \"01000000000000000000000000000000/demo\"}, expectedDefinitionRevision: \"01000000000000000000000000000000/demo/3\", expectedActivationState: DEACTIVATED})`
+ Case :: struct { query: string, admitted: bool }
+ cases := [?]Case{
+  {"mutation { " + field + " { accepted } }", true},
+  {"mutation { a: " + field + " { accepted } }", false},
+  {"mutation { activateWorkflow: " + field + " { accepted } }", false},
+  {"mutation { " + field + " { ok: accepted } }", false},
+  {"mutation { " + field + " { ...F } } fragment F on WorkflowMutationPayload { ok: accepted }", false},
+  {"mutation { " + field + " { accepted } " + field + " { accepted } }", false},
+  {"mutation { " + field + " { accepted } " + field + " @skip(if: true) { accepted } }", false},
+ }
+ for c in cases {
+  body := strings.concatenate({`{"query":"`, c.query, `"}`}, context.temp_allocator)
+  response, err := catalog_server_execute_proc(rawptr(&server), rawptr(&caller), transmute([]byte)body, limits, context.allocator)
+  defer gql.destroy_response(&response, context.allocator)
+  testing.expect_value(t, err, gql.Exec_Error.None)
+  testing.expectf(t, response.outcome == (.Data if c.admitted else .Rejected), "%s: %v", c.query, response.outcome)
+  if c.admitted { testing.expect_value(t, string(response.body), `{"data":{"activateWorkflow":{"accepted":false}}}`) }
+  else { testing.expect_value(t, response.code, gql.Error_Code.Forbidden) }
+ }
+}
+
+// Consolidation honors aliases on its one root. The same engine helper serves both.
+@(test)
+consolidate_host_honors_aliases_test :: proc(t: ^testing.T) {
+ root: catalog.Verified_Root
+ caller := catalog.Caller{principal = "local", read = true, author = true, consolidate = true}
+ server := Consolidate_Server{root = &root, caller = &caller}
+ field :: `consolidateWorkflows(input: {sources: [], replacement: {kind: MANAGED_REFERENCE, value: \"b\"}, retireMode: DEACTIVATE})`
+ body := `{"query":"mutation { a: ` + field + ` { ok: accepted } }"}`
+ response, err := consolidate_server_execute_proc(rawptr(&server), rawptr(&caller), transmute([]byte)string(body), flowapi.service_limits(), context.allocator)
+ defer gql.destroy_response(&response, context.allocator)
+ testing.expect_value(t, err, gql.Exec_Error.None)
+ testing.expect_value(t, string(response.body), `{"data":{"a":{"ok":false}}}`)
 }

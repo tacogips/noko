@@ -110,6 +110,9 @@ Standalone_Mutation :: struct {
  fields: [2]string, // the granted roots, empty when not granted
  perform: Standalone_Perform,
  probe, called: bool,
+ // The contract of the host honors aliases and merged selections. The zero
+ // value is the strict policy: one plain root and no alias anywhere.
+ aliases: bool,
  authorized: int,
 }
 
@@ -145,6 +148,13 @@ standalone_entry_types :: proc(shared: ^cg.Public_Storage, types: []gql.Type_Def
  for name, i in names { types[i] = cg.public_type(shared, name) }
 }
 
+// Both passes run under the same policy.
+@(private="file")
+standalone_run :: proc(server: ^gql.Server, m: ^Standalone_Mutation, body: []u8, limits: gql.Limits, allocator: mem.Allocator) -> (gql.Response, gql.Exec_Error) {
+ if m.aliases { return gql.execute_json(server, m.principal, body, limits, allocator) }
+ return gql.execute_single_json(server, m.principal, body, limits, allocator)
+}
+
 // planned is false when the document never reached a granted root, and then
 // response is the probe response. The response belongs to the caller when ok.
 standalone_execute :: proc(m: ^Standalone_Mutation, types: []gql.Type_Def, mutations: []gql.Root, body: []u8, limits: gql.Limits, allocator: mem.Allocator) -> (response: gql.Response, planned, ok: bool) {
@@ -158,12 +168,12 @@ standalone_execute :: proc(m: ^Standalone_Mutation, types: []gql.Type_Def, mutat
  server, mount_error := gql.mount({types = types, queries = queries[:], mutations = mounted[:count]}, standalone_authorize, rawptr(m), limits)
  if mount_error != .None { return {}, false, false }
  m.probe, m.called, m.authorized = true, false, 0
- first, err := gql.execute_json(&server, m.principal, body, limits, allocator)
+ first, err := standalone_run(&server, m, body, limits, allocator)
  if err != .None { return {}, false, false }
  if first.outcome != .Data || !m.called { return first, false, true }
  gql.destroy_response(&first, allocator)
  m.probe, m.called, m.authorized = false, false, 0
- second, second_error := gql.execute_json(&server, m.principal, body, limits, allocator)
+ second, second_error := standalone_run(&server, m, body, limits, allocator)
  if second_error != .None { return {}, true, false }
  return second, true, true
 }

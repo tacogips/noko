@@ -37,12 +37,21 @@ web = load("graphql_web_cli", "tests/graphql_web_host/cli.py")
 
 require, run, RUN = edits.require, edits.run, edits.RUN
 CATALOG_TEST = "odin/catalog/definition_history_darwin_test.odin"
-CATALOG_TESTS = ("definition_history_orders_movement_and_resets", "definition_history_follows_cleanup_and_deletion",
-                 "definition_history_damaged_store_fails_closed",
-                 "definition_history_allocation_failure_returns_nothing",
-                 "definition_history_prefixes_over_the_largest_page",
-                 "definition_publication_records_audited_branch_starts",
-                 "definition_history_audit_upgrade_keeps_rows_and_fails_closed")
+CATALOG_TESTS = (
+    "definition_history_orders_movement_and_resets",
+    "definition_history_follows_cleanup_and_deletion",
+    "definition_history_damaged_store_fails_closed",
+    "definition_history_allocation_failure_returns_nothing",
+    "definition_history_prefixes_over_the_largest_page",
+    "definition_publication_records_audited_branch_starts",
+    "definition_history_audit_upgrade_keeps_rows_and_fails_closed",
+    "definition_history_reader_rollback_failure_returns_empty",
+    "definition_history_reader_busy_close_retains_fences",
+    "definition_publication_replay_rollback_failure_returns_empty",
+    "definition_history_reader_teardown_matrix",
+    "definition_history_reader_failures_end_cleanly",
+    "definition_writes_failing_late_return_nothing",
+)
 COMMAND_TESTS = ("definition_public_catalog_lifecycle", "definition_public_history_projects_every_row",
                  "web_history_public_reads_one_granted_catalog", "web_history_projection_follows_the_principal_policy",
                  "web_history_grant_refuses_unsafe_roots")

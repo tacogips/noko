@@ -159,7 +159,7 @@ consolidate_server_execute_proc :: proc(ctx, principal: rawptr, body: []byte, li
  copy(types[:], strict.types[:])
  for &def in types[:len(strict.types)] { if def.name == extra[0].name { def = extra[0] } }
  copy(types[len(strict.types):], extra[1:])
- m := Standalone_Mutation{ctx = server, principal = principal, fields = {flowapi.CONSOLIDATE_FIELD, ""}, perform = consolidate_widen}
+ m := Standalone_Mutation{ctx = server, principal = principal, fields = {flowapi.CONSOLIDATE_FIELD, ""}, aliases = true, perform = consolidate_widen}
  response, _, ok := standalone_execute(&m, types[:], strict.mutations[:], body, limits, allocator)
  if !ok { return gql.error_response(.Forbidden, allocator = allocator), .None }
  return response, .None

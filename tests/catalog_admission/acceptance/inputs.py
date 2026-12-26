@@ -56,7 +56,13 @@ def identity(fx):
     second = shown(fx, "typed", s2, changed)
     assert second["revision"] == first["revision"] and second["instance"] != first["instance"]
     assert second["instance"] == plans.digests(source, changed)[1]
-    assert shown(fx, "typed", s1, declared) == first, "old rows stay readable"
+    # Only the live head carries its origin and activation state; the rest of an old row never changes.
+    head_only = ("originId", "activationState")
+    assert first["activationState"] == second["activationState"] == "ACTIVE", "the live head is active"
+    assert first["originId"] == second["originId"] and first["originId"].endswith("/typed"), "one origin per workflow"
+    old = shown(fx, "typed", s1, declared)
+    assert not any(k in old for k in head_only), "an old row has no present state"
+    assert old == {k: v for k, v in first.items() if k not in head_only}, "old rows stay readable"
     fx.refused("show", "typed", *flags(declared))
     fx.refused("show", "typed", s1, *flags(changed))
     assert fx.read_only("export", "typed", *flags(changed)) == source
