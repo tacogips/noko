@@ -36,13 +36,25 @@ def state(name, how, number=0):
     return "[INFO ] --- [runner.odin] Test #%d %s changed state to %s.\n" % (number, name, how)
 
 
-def finished(count):
-    return "Finished %d test%s in 1ms.\n" % (count, "" if count == 1 else "s")
+def finished(count, failed=0):
+    """The verdict line of core:testing for `failed` of `count` tests."""
+    if not failed:
+        verdict = "The test was successful." if count == 1 else "All tests were successful."
+    elif failed == count:
+        verdict = "The test failed." if count == 1 else "All tests failed."
+    else:
+        verdict = "%d test%s failed." % (failed, "" if failed == 1 else "s")
+    return "Finished %d test%s in 1ms. %s\n" % (count, "" if count == 1 else "s", verdict)
+
+
+def listed(name):
+    """One row of the failure list of core:testing."""
+    return " - %s  \texpected 1 to be 2\n" % name
 
 
 def transcripts():
     green = state("p.a", "Successful") + finished(1)
-    red = state("p.a", "Failed") + finished(1)
+    red = state("p.a", "Failed") + finished(1, 1) + listed("p.a")
     rows = [
         ("the green run", 0, green, 0),
         ("the named failure", 1, red, 1),
@@ -63,7 +75,7 @@ def transcripts():
         expect(got == want, "%s is %d, not %d" % (what, got, want))
         expect((got == 2) == out.startswith("BUILD FAILED"), what + ": the refusal marker")
     # A second selected test failing is not the named failure.
-    both = state("p.a", "Successful") + state("p.b", "Failed", 1) + finished(2)
+    both = state("p.a", "Successful") + state("p.b", "Failed", 1) + finished(2, 1) + listed("p.b")
     expect(mutation_unit.judge(1, "p.a\n" + both, "p", ["a", "b"], "a")[0] == 2, "an unrelated failure counted")
 
 
@@ -99,6 +111,59 @@ def builds(scratch):
                       ("a run timeout", fake(slow="run"))):
         code, out = mutation_unit.unit("p", "p", ["a"], run=run)(stage(what.replace(" ", "_"), what))
         expect(code == 2 and out.startswith("BUILD FAILED"), "%s is %d" % (what, code))
+
+
+def unit_reports(scratch):
+    """Both callers of the unit adapter judge the raw exit and the whole report:
+    only the exact green run and the exact named failure are credited."""
+    command = load("unit_report_controls", "tests/command_steps/mutations.py")
+    otlp = load("unit_report_otlp_controls", "tests/otlp_traces/mutations.py")
+    green = state("p.a", "Successful") + "\n" + finished(1) + "\n"
+    red = state("p.a", "Failed") + "\n" + finished(1, 1) + listed("p.a") + "\n"
+    rows = [
+        ("the green report", 0, green, 0),
+        ("the named failure", 1, red, 1),
+        ("a count fragment", 0, state("p.a", "Successful") + "Finished 1 test in 1ms.\n", 2),
+        ("a quoted count", 0, state("p.a", "Successful") + 'want "Finished 1 test in 1ms. The test was successful."\n', 2),
+        ("a mixed verdict", 1, red.replace("The test failed.", "The test was successful."), 2),
+        ("two verdicts", 0, green + finished(1), 2),
+        ("a repeated red report", 1, red + red, 2),
+        ("a clipped verdict", 0, green[:green.index("successful")], 2),
+        ("a clipped failure list", 1, red[:red.index(" - ")], 2),
+        ("a foreign failure", 1, red.replace(" - p.a", " - p.b"), 2),
+        ("work left undone", 0, green.replace("1ms.", "1ms. 1 test was left undone."), 2),
+        ("a memory report", 0, "Memory failure in `p.a` with 1 leak and 0 bad frees.\n" + green, 2),
+        ("exit 2 of a failure", 2, red, 2),
+        ("exit 1 of a green report", 1, green, 2),
+    ]
+    # One stray line refuses an otherwise complete green or named red report.
+    for kind, code, report in (("green", 0, green), ("red", 1, red)):
+        for what, line in (("a leak detail", "        +++ leak 8B @ 0x1 [a.odin:1:p()]"),
+                           ("a bad free detail", "        +++ bad free        @ 0x1 [a.odin:1:p()]")):
+            rows.append(("%s before a %s report" % (what, kind), code, line + "\n" + report, 2))
+        for what, line in (("a clipped completion", "Finished 1 test"),
+                           ("a quoted completion", 'want "Finished 1 test in 1ms. The test was successful."'),
+                           ("a row without a tab", " - p.b"),
+                           ("a row without a name", " - ")):
+            rows.append(("%s beside a %s report" % (what, kind), code, report + line + "\n", 2))
+    copy = scratch / "stage"
+    (copy / "odin" / "p").mkdir(parents=True)
+    (copy / "odin" / "p" / "p.odin").write_text("reports")
+    (scratch / "vendor").mkdir()
+    (copy / "vendor").symlink_to(scratch / "vendor")
+    for caller, make in (("command", lambda run: command.unit_in("p", "p", "a", run=run)),
+                         ("otlp", lambda run: otlp.unit("p", "p", "a", run=run))):
+        for what, code, text, want in rows:
+            def fake(argv, code=code, text=text, **keywords):
+                if argv[0] == "odin":
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                return SimpleNamespace(returncode=code, stdout="", stderr=text)
+
+            check = make(fake)
+            got, out = check(copy)
+            expect(got == want and check.unit_verdict, "%s, %s: %d, not %d" % (caller, what, got, want))
+            expect(got != 2 or (out.startswith("BUILD FAILED") and text in out),
+                   "%s, %s: the refusal keeps the whole report" % (caller, what))
 
 
 def staged_import(scratch):
@@ -2840,6 +2905,7 @@ def main():
     scratch = Path(tempfile.mkdtemp()).resolve()
     transcripts()
     builds(scratch / "builds")
+    unit_reports(scratch / "reports")
     staged_import(scratch / "stages")
     command_verdicts(scratch / "verdicts")
     retained_commands(scratch / "commands")

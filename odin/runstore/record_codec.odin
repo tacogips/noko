@@ -177,6 +177,11 @@ when ODIN_TEST {
 	full_flushes: int // F_FULLFSYNC requests
 	@(private, thread_local)
 	full_flush_ns: i64
+	// Bytes image transfers actually moved, short transfers counted as they go.
+	@(private, thread_local)
+	transfer_read_bytes: int
+	@(private, thread_local)
+	transfer_write_bytes: int
 }
 
 // The clock of the cost counters. Only a test build reads it; elsewhere both

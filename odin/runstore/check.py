@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "odin/runhost"))
 sys.path.insert(0, str(PACKAGE))
 sys.path.insert(0, str(TESTS))
 from scratch import active_run, fixture_cwd
+import contention
 import cuts
 import mutations
 import publication_link
@@ -55,40 +56,99 @@ def statfs_controls():
             raise ValueError("the %s fstatfs binding passes" % what)
 
 
-def deferred_successor_clear(source):
-    """Whether a `defer` statement in Odin `source` assigns `successor`. Such an
-    assignment runs after the result was copied and changes nothing."""
+def deferred_clear(source, name):
+    """Whether a `defer` statement in Odin `source` assigns the variable `name`.
+    Such an assignment to a named result runs after the result was copied and
+    changes nothing. Writing through a pointer or to a field is not one."""
     code = re.sub(r'//[^\n]*|"(?:\\.|[^"\\\n])*"|`[^`]*`', "", source)
+    assigns = re.compile(r"(?<![.&^\w])%s\b\s*(?:,[^=:\n]*)?=(?!=)" % re.escape(name))
     for found in re.finditer(r"\bdefer\b", code):
         depth, end = 0, found.end()
         while end < len(code) and (depth or code[end] != "\n"):
             depth += {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}.get(code[end], 0)
             end += 1
-        if re.search(r"\bsuccessor\b\s*(?:,[^=\n]*)?=(?!=)", code[found.end():end]):
+        if assigns.search(code[found.end():end]):
             return True
     return False
 
 
-# The two forms that were removed, and forms that must stay allowed.
+# The forms that were removed, each with the name it assigned, and forms that
+# must stay allowed.
 DEFERRED_CLEARS = (
-    "defer if result.status.reason != .None {\n  // why\n  successor = {}\n  wipe(scratch)\n }\n",
-    "defer if reason != .None && scratch != nil {\n  mem.zero_explicit(scratch, 1)\n  successor = {}\n }\n",
-    "defer if x != (Stamp{}) {successor = {}}\n",
-    "defer successor, reason = {}, .IO\n",
+    ("successor", "defer if result.status.reason != .None {\n  // why\n  successor = {}\n  wipe(scratch)\n }\n"),
+    ("successor", "defer if reason != .None && scratch != nil {\n  mem.zero_explicit(scratch, 1)\n  successor = {}\n }\n"),
+    ("successor", "defer if x != (Stamp{}) {successor = {}}\n"),
+    ("successor", "defer successor, reason = {}, .IO\n"),
+    ("stamp", "defer if result.status.reason != .None && out != nil {\n  mem.zero_explicit(out, 1)\n  stamp = {}\n }\n"),
+    ("out", "defer if reason != .None {\n  out = {}\n  wipe(a)\n }\n"),
+    ("head", "defer if status.reason != .None {\n  head = nil\n  stamp = {}\n }\n"),
+    ("chain", "defer if status.reason != .None {head = nil\n  chain = {}}\n"),
+    ("summary", "defer if status.reason != .None {summary = {}}\n"),
 )
 PERMITTED_SOURCES = (
     "defer if result.status.reason != .None {mem.zero_explicit(scratch, 1)}\n successor = installed\n",
     "defer if successor == (Stamp{}) {wipe()}\n",
     "defer close(fd) // successor = {}\n successor = {}\n",
+    "defer if stamp != (Stamp{}) && head == nil {wipe(out)}\n head, stamp = candidate, installed\n",
+    "defer if !moved {\n  local.head = nil\n  head, ok := f()\n  release(&local)\n }\n",
+    "defer if reason != .None {out^ = {}}\n",
 )
+# The named results of each procedure that once cleared them in a defer.
+CLEARED = {
+    "append_darwin.odin": ("successor",),
+    "recover_darwin.odin": ("successor",),
+    "window_darwin.odin": ("successor",),
+    "reconcile_darwin.odin": ("successor",),
+    "family_darwin.odin": ("successor", "stamp"),
+    "create_darwin.odin": ("stamp",),
+    "prompt_store_darwin.odin": ("successor", "stamp", "out", "head", "chain", "summary"),
+    "review_store_darwin.odin": ("successor", "stamp", "head", "summary"),
+}
 
 
 def successor_controls():
-    if not all(map(deferred_successor_clear, DEFERRED_CLEARS)) or any(map(deferred_successor_clear, PERMITTED_SOURCES)):
-        raise ValueError("the deferred successor control judges its own examples wrongly")
-    for name in ("append_darwin.odin", "recover_darwin.odin"):
-        if deferred_successor_clear((PACKAGE / name).read_text()):
-            raise ValueError(name + " clears successor in a defer")
+    names = {name for name, _ in DEFERRED_CLEARS}
+    if (not all(deferred_clear(source, name) for name, source in DEFERRED_CLEARS) or
+            any(deferred_clear(source, name) for source in PERMITTED_SOURCES for name in names)):
+        raise ValueError("the deferred result control judges its own examples wrongly")
+    for file, cleared in CLEARED.items():
+        source = (PACKAGE / file).read_text()
+        for name in cleared:
+            if deferred_clear(source, name):
+                raise ValueError("%s assigns %s in a defer" % (file, name))
+
+
+# The one result line of `quint run` in Quint 0.35, without terminal colours.
+SAMPLED_OK = re.compile(r"\[ok\] No violation found \(\d+ms at \d+ traces/second\)\.")
+
+
+def sampled_safe(output):
+    """Require exactly one whole positive result line and no other verdict or
+    error, in a complete output. The caller refuses a nonzero exit."""
+    lines = re.sub(r"\x1b\[[0-9;]*m", "", output).split("\n")
+    mentions = [line for line in lines if "No violation found" in line]
+    verdicts = [line for line in lines if re.match(r"\s*(\[[a-z]+\]|error:)", line)]
+    if (lines[-1] != "" or len(mentions) != 1 or verdicts != mentions or
+            not SAMPLED_OK.fullmatch(mentions[0])):
+        raise ValueError(f"publication invariant result: {output[-600:]!r}")
+
+
+def sampled_controls():
+    ok = "[ok] No violation found (25696ms at 39 traces/second).\n"
+    hints = "Trace length statistics: max=61, min=61, average=61.00\nUse --verbosity to produce more (or less) output.\n"
+    sampled_safe(ok + hints)
+    sampled_safe("\x1b[32m[ok]\x1b[39m No violation found \x1b[90m(12ms at 9 traces/second).\x1b[39m\n" + hints)
+    for bad in ("", "No violation found\n", 'error: expected "[ok] No violation found (1ms at 1 traces/second)."\n',
+                "  detail: " + ok, ok[:-1], ok[:ok.index("traces")] + "\n", ok + ok,
+                ok + "[violation] Found an issue (3ms at 2 traces/second).\n", ok + "error: Invariant violated\n",
+                "[error] Runtime error (3ms at 2 traces/second).\n" + ok,
+                "[warning] No violation found, but no trace reached x (1ms at 1 traces/second).\n",
+                "[ok] No violation found (5ms).\n"):
+        try:
+            sampled_safe(bad)
+        except ValueError:
+            continue
+        raise ValueError(f"the sampled invariant control accepted {bad!r}")
 
 
 def main():
@@ -100,6 +160,8 @@ def main():
     replay_records.controls()
     replay_control.controls()
     cuts.controls()
+    sampled_controls()
+    contention.controls()
     publication_link.controls()
     mutations.controls()
     evidence = Path(tempfile.mkdtemp(prefix="runstore-check.", dir=ROOT / ".raven"))
@@ -135,7 +197,7 @@ def main():
     publication_link.witnessed(run("publication", "quint", "test", pub, "--backend", "rust", "--match", "_run$"))
     bounds = run("publication-samples", "quint", "run", pub, "--backend", "rust",
                  "--invariant", "safe", "--max-steps", "60", "--max-samples", "1000", "--seed", "12345")
-    require("No violation found" in bounds, "missing publication invariant result")
+    sampled_safe(bounds)
 
     named = evidence / "named"
     named.mkdir()
@@ -165,13 +227,12 @@ def main():
         native = run("sizes-" + mode, consumer, "vectors").splitlines()
         require(native == sizes, mode + " size differential")
         raced = run("contention-" + mode, sys.executable, "-B", TESTS / "contention.py", consumer, evidence)
-        require(raced.splitlines() == [kind + " busy=1 committed=1 stale=1 reopens=2"
-                                      for kind in ("release", "kill")], "missing contention evidence")
+        contention.judged(raced)
         # The one cuts run of this mode; publication_link.py judges its log.
         run("cuts-" + mode, sys.executable, "-B", TESTS / "cuts.py", consumer, evidence, pausing)
         linked = run("publication-link-" + mode, sys.executable, "-B", TESTS / "publication_link.py", consumer, evidence,
-                     witnesses, evidence / ("cuts-" + mode + ".log"))
-        require("publication linked" in linked.splitlines(), "missing publication linkage")
+                     witnesses, evidence / ("cuts-" + mode + ".log"), evidence / ("contention-" + mode + ".log"))
+        publication_link.transcript(linked)
         runner = build("replay")
         replayed = run("directed-" + mode, runner, *traces.values(), cwd=fixture_cwd())
         require(replay_records.passed(0, replayed, len(traces)), "missing replay")

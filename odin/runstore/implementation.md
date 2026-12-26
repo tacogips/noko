@@ -160,4 +160,7 @@ consumers and fixtures; no exclusion is inherited.
    `[last_ack, last_ack+1]`. The cut at 30 pauses the writer there, so the
    kill cannot lose the race with its end. `check.py` runs `cuts.py` once per
    mode into its own log; `publication_link.py` judges that whole log and the
-   witness log, and repeats neither run.
+   witness log, and repeats neither run. It also judges the two rows of the
+   mode's one `contention.py` log and `check.py` requires its whole ordered
+   transcript. The sampled invariant needs one whole positive result line of
+   the pinned `quint run` report.

@@ -119,10 +119,7 @@ create_family_internal :: proc(owner: ^Owner, token: u64, header: Family_Image_H
 	result.status.phase = .Validate
 	live: ^rs.Workspace
 	if owner != nil {live = owner.workspace}
-	defer if result.status.reason != .None && out != nil && &out.parent != live {
-		mem.zero_explicit(out, size_of(rs.Family_Workspace))
-		stamp = {}
-	}
+	defer if result.status.reason != .None && out != nil && &out.parent != live {mem.zero_explicit(out, size_of(rs.Family_Workspace))}
 	if bound := validate_owner_binding(owner, token); bound != .None {result.status.reason = bound; return}
 	if out != nil && &out.parent == live {result.status.reason = .Invalid; return}
 	invalidate_cursor(owner)
@@ -209,9 +206,8 @@ append_family_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current:
 	result.status.phase = .Validate
 	live: ^rs.Workspace
 	if owner != nil {live = owner.workspace}
-	defer if result.status.reason != .None {
-		successor = {}
-		if scratch != nil && scratch != current && &scratch.parent != live {mem.zero_explicit(scratch, size_of(rs.Family_Workspace))}
+	defer if result.status.reason != .None && scratch != nil && scratch != current && &scratch.parent != live {
+		mem.zero_explicit(scratch, size_of(rs.Family_Workspace))
 	}
 	if command.event.op == .Recover || command.event.reason == .Exhausted {result.status.reason = .Invalid; return}
 	if bound := validate_owner_binding(owner, token); bound != .None {result.status.reason = bound; return}

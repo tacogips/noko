@@ -26,6 +26,10 @@ Prompt_Live :: struct {
 	measured: st.Prompt_Observed,
 	output_ms: u64, // last observed output, never journaled
 	issue: Prompt_Issue,
+	// Test seam between the last journal walk and the issue sample. Nil in
+	// production. lifetime: the test frame that owns after_walk_ctx.
+	after_walk: proc(ctx: rawptr),
+	after_walk_ctx: rawptr,
 }
 
 @(private)
@@ -247,24 +251,31 @@ prompt_owner_ok :: proc(s: ^Session) -> (owner_ok, binding_ok: bool) {
 	return
 }
 
-// The final issue of the consumed right. One sample gives the turn bound, the
-// frozen bytes are checked again and agentpolicy resolves, issues and
-// dispatches before the existing worker starts. False launches nothing.
+// The final issue of the consumed right. The journal is walked and the frozen
+// bytes are checked first. One sample taken after both then gives stop priority
+// and the turn bound, and agentpolicy resolves, issues and dispatches before the
+// existing worker starts. False launches nothing.
 @(private)
 prompt_begin :: proc(s: ^Session, key: rs.Key, eff: fr.Effect, grant: ^fr.Grant, generation: u64) -> (^fr.Job, bool) {
 	p := s.prompt
 	h := p.host
-	sample, lost := current_sample(s)
 	// The committed history must name these very bytes for this attempt.
 	view, parked := rs.prompt_view(s.head)
 	sealed := parked && view.successor == key ? h.chain.retry_assembly : h.chain.assembly
+	owner_ok := st.check_prompt_owner(&h.owner, h.token, h.stamp, h.head, h.policy.anchor) == .None
+	input_ok := p.input_key == key && prompt_frozen_matches(p.measured, eff.input) &&
+	            p.measured.frame_bytes <= h.policy.recovery.final_limit
+	if p.after_walk != nil {
+		p.after_walk(p.after_walk_ctx)
+	}
+	// Both walks above take time. Only a sample taken after them may issue.
+	sample, lost := current_sample(s)
 	turn_ms, allowed := prompt_gate({
 		acknowledged = sealed == p.measured.assembly,
-		owner_ok = st.check_prompt_owner(&h.owner, h.token, h.stamp, h.head, h.policy.anchor) == .None,
+		owner_ok = owner_ok,
 		granted = grant != nil && s.has_grant,
 		clock_ok = !lost,
-		input_ok = p.input_key == key && prompt_frozen_matches(p.measured, eff.input) &&
-		           p.measured.frame_bytes <= h.policy.recovery.final_limit,
+		input_ok = input_ok,
 		cancelled = sample.cancel,
 		stopped = stop_wins(s, sample, lost),
 		start_ms = s.header.start_ms,

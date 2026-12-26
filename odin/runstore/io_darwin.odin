@@ -41,6 +41,12 @@ native_transfer :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: 
   if !write {probe_note("read", fd, nil)}
  }
  if write {n = io_pwrite(fd, raw_data(data), len(data), offset)} else {n = io_pread(fd, raw_data(data), len(data), offset)}
+ // Plain additions: errno of a failed call is still the one read below.
+ when ODIN_TEST {
+  if n > 0 {
+   if write {transfer_write_bytes += n} else {transfer_read_bytes += n}
+  }
+ }
  return n, n < 0 && io_errno()^ == 4
 }
 

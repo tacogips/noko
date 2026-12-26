@@ -1,11 +1,12 @@
 """Link publication.qnt witnesses to production replay evidence.
 
 Usage: python -B odin/runstore/tests/publication_link.py CONSUMER EVIDENCE \
-           WITNESS_LOG CUTS_LOG
+           WITNESS_LOG CUTS_LOG CONTENTION_LOG
 
 WITNESS_LOG is the output of the `quint test` of the witness runs that check.py
-made and CUTS_LOG the whole output, stderr included, of its cuts.py run of the
-same mode. Both are judged here and neither is repeated. Each model witness is paired
+made, CUTS_LOG the whole output, stderr included, of its cuts.py run of the same
+mode and CONTENTION_LOG that of its contention.py run. All three are judged here
+and none is repeated. Each model witness is paired
 with the production fixture that exercises the same boundary through public
 calls (or a killed consumer), and the observable outcomes are asserted equal in
 model terms:
@@ -26,9 +27,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "runhost"))
 from scratch import fixture_directory
+import contention
 import cuts
 
-ROOT = Path(__file__).resolve().parents[3]
+# The whole output of this script when every link holds, in order.
+LINKS = ("link witnesses quint-publication-passing",
+         "link before_rename pubstage-head1-pending1",
+         "link acknowledged race-ack-rev2",
+         "link after_rename paused-selected-head1-ack0",
+         "link stale_owner contention-busy1-committed1",
+         "link allocfail tracking-clean",
+         "publication linked")
 # publication.qnt names each run <witness>_run.
 WITNESSES = ("before_rename", "after_rename", "stale_owner", "acknowledged", "stale_revision", "three_revisions")
 # The race writer alone on the root, and the inspection after it.
@@ -82,6 +91,13 @@ def acknowledged(status, output, errors, inspected):
                          f"err={errors!r} inspect={inspected!r}")
 
 
+def transcript(output):
+    """Require every link of LINKS once and in order, and nothing else. The
+    caller refuses a nonzero exit before it reads the output."""
+    if output != "".join(line + "\n" for line in LINKS):
+        raise ValueError(f"publication link transcript: {output!r}")
+
+
 def controls():
     def refused(judge, *args):
         try:
@@ -89,6 +105,13 @@ def controls():
         except ValueError:
             return
         raise ValueError(f"{judge.__name__} accepted {args!r}")
+
+    linked = "".join(line + "\n" for line in LINKS)
+    transcript(linked)
+    lines = linked.splitlines(keepends=True)
+    for bad in ("", "publication linked\n", linked[:-1], linked + lines[0], "".join(lines[:-1]),
+                "".join(lines[1:]), "".join(reversed(lines)), linked + "a warning\n"):
+        refused(transcript, bad)
 
     def result(name, trials=1):
         return f"    \x1b[32mok\x1b[39m {name}_run passed {trials} test(s)\n"
@@ -144,7 +167,7 @@ def main():
 
     controls()
     witnessed(Path(sys.argv[3]).read_text())
-    print("link witnesses quint-publication-passing")
+    print(LINKS[0])
 
     with fixture_directory(evidence) as work:
         out = run_ok([str(binary), "pubstage", work])
@@ -153,29 +176,27 @@ def main():
         out = run_ok([str(binary), "pubcheck", work])
         if out.strip() != "head 1 pending 1":
             raise ValueError(f"before-rename production mismatch {out!r}")
-        print("link before_rename pubstage-head1-pending1")
+        print(LINKS[1])
         # The abandoned candidate must not block the next acknowledged
         # append, which cleans it up and publishes exactly revision 2.
         proc = subprocess.run([str(binary), "race", work], input=b"!!", capture_output=True, timeout=60)
         # The writer has exited: a fresh process opens the same root.
         acknowledged(proc.returncode, proc.stdout.decode(), proc.stderr.decode(),
                      run_ok([str(binary), "inspect", work]))
-        print("link acknowledged race-ack-rev2")
+        print(LINKS[2])
 
     cut_evidence(Path(sys.argv[4]).read_text())
-    print("link after_rename paused-selected-head1-ack0")
+    print(LINKS[3])
 
-    contention = run_ok([sys.executable, "-B", str(ROOT / "odin/runstore/tests/contention.py"), str(binary), str(evidence)], cwd=ROOT)
-    if "busy=1 committed=1" not in contention:
-        raise ValueError(f"stale-owner production mismatch {contention!r}")
-    print("link stale_owner contention-busy1-committed1")
+    contention.judged(Path(sys.argv[5]).read_text())
+    print(LINKS[4])
 
     allocfail = run_ok([str(binary), "allocfail", str(evidence)])
     if allocfail.strip() != "allocfail first_ok 2 leaks= 0 bad= 0":
         raise ValueError(f"allocfail mismatch {allocfail!r}")
-    print("link allocfail tracking-clean")
+    print(LINKS[5])
 
-    print("publication linked")
+    print(LINKS[6])
 
 
 if __name__ == "__main__":

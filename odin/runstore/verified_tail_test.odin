@@ -145,6 +145,14 @@ same_as_full_scan :: proc(t: ^testing.T, r: ^Tail_Run) -> bool {
 // flush is requested twice by the selection barrier, once for the candidate,
 // once by the publication and twice by the inspection barrier.
 //
+// Journal bytes are counted by direction as the calls move them. Selection reads
+// the header, r frames and the seal, the copy the header and r frames, the
+// synced candidate and both inspection passes the header, r+1 frames and the
+// seal: 1088(5r+3)+1040 bytes read. The candidate is written once, 1088(r+1)+224
+// bytes. The inspection a start takes adds two passes over the r+1 frames, so
+// 1088(7r+5)+1488 bytes read, 7r+5 frame checks and eight volume flushes, with
+// the writes, the two decodes and the one encode unchanged.
+//
 // Each of the h = 5r+3 verification hashes is one timed interval from
 // initialization through finalization. Every check takes one update: its chain
 // input lies joined in a read block, also for the first frame of each block of
@@ -161,6 +169,7 @@ a_live_commit_and_its_inspection_have_an_exact_cost :: proc(t: ^testing.T) {
 		record_decodes, frame_checks, frame_inputs, frame_input_bytes, full_flushes = 0, 0, 0, 0, 0
 		frame_hash_intervals, frame_encodes = 0, 0
 		frame_hash_ns, frame_encode_ns, full_flush_ns = 0, 0, 0
+		transfer_read_bytes, transfer_write_bytes = 0, 0
 		if !testing.expect_value(t, tail_append(&r, record), Reason.None) {return}
 		summary, status := inspect_successor(&r.owner, r.token, predecessor, r.stamp, r.head)
 		testing.expect(t, status.reason == .None && summary.revision == r.stamp.revision)
@@ -173,6 +182,21 @@ a_live_commit_and_its_inspection_have_an_exact_cost :: proc(t: ^testing.T) {
 		testing.expectf(t, record_decodes == 2, "%d old: %d decodes", old, record_decodes)
 		testing.expectf(t, full_flushes == 6, "%d old: %d volume flushes", old, full_flushes)
 		log.infof("%d old frames: verification hashing %d ns in %d hashes of %d updates, encoding %d ns in %d, volume flushes %d ns", old, frame_hash_ns, frame_hash_intervals, frame_inputs, frame_encode_ns, frame_encodes, full_flush_ns)
+		testing.expectf(t, transfer_read_bytes == 1088 * want + 1040, "%d old: %d bytes read", old, transfer_read_bytes)
+		written := 1088 * (old + 1) + 224
+		testing.expectf(t, transfer_write_bytes == written, "%d old: %d bytes written", old, transfer_write_bytes)
+
+		// The inspection a start takes, on the same live cursor.
+		hashed, flushed := frame_hash_ns, full_flush_ns
+		live, live_status := inspect_live(&r.owner, r.token, r.h.identity, r.stamp, r.head)
+		testing.expect(t, live_status.reason == .None && live.revision == r.stamp.revision)
+		started := 7 * old + 5
+		testing.expectf(t, transfer_read_bytes == 1088 * started + 1488, "%d old: %d bytes read before a start", old, transfer_read_bytes)
+		testing.expectf(t, transfer_write_bytes == written, "%d old: a start wrote %d bytes", old, transfer_write_bytes)
+		testing.expectf(t, frame_checks == started, "%d old: %d checks before a start", old, frame_checks)
+		testing.expectf(t, record_decodes == 2 && frame_encodes == 1, "%d old: %d decodes, %d encodes", old, record_decodes, frame_encodes)
+		testing.expectf(t, full_flushes == 8, "%d old: %d volume flushes before a start", old, full_flushes)
+		log.infof("%d old frames: the pre-start inspection added %d ns of hashing and %d ns of volume flushes", old, frame_hash_ns - hashed, full_flush_ns - flushed)
 	}
 }
 
