@@ -291,35 +291,120 @@ class RunnerTests(unittest.TestCase):
             self.assertFalse(json.loads(fake.path.read_text())["finished"])
             self.assertEqual(fake.events, [])
 
-    def test_round_one_dispatch_counts(self):
+    def handover_roots(self):
         handover = (runner.ROOT / "docs/migration/handover-2026-12-26.md").read_text()
         lines = [line for line in handover.splitlines() if line.startswith("Checks:")]
         self.assertEqual(len(lines), 7)
         known = sorted(set(re.findall(r"`((?:test|verify):[^`]+)`", "\n".join(lines))))
         self.assertEqual(len(known), 129)
-        for revision in ("0e1bb7ab", "7fff30c695603d70633813d55ecbfeac1e9ba495"):
-            with self.subTest(revision=revision):
-                raw = subprocess.check_output(["git", "show", f"{revision}:mise.toml"], cwd=runner.ROOT, text=True)
-                table = tomllib.loads(raw)["tasks"]
-                fake = self.fake(table)
-                self.assertEqual(fake.run(*known)[0], 0)
-                self.assertEqual(fake.run("--all")[0], 0)
-                old = Counter(fake.dispatched())
-                old_elapsed = fake.clock
-                fake.events.clear()
-                fake.clock = 0
-                status, report = fake.run("--integration", HEAD, *known)
-                self.assertEqual(status, 0)
-                new = Counter(fake.dispatched())
-                checks = {name for name in new if runner.is_check(name)}
-                builds = new.keys() - checks
-                self.assertEqual((len(checks), len(builds)), (289, 8))
-                self.assertEqual((sum(old[n] for n in checks), sum(old[n] for n in builds)), (419, 16))
-                self.assertEqual(set(old), set(new))
-                self.assertEqual(set(new.values()), {1})
-                self.assertEqual(len(report["known"]["results"]), 131)
-                self.assertEqual((old_elapsed, report["wallSeconds"]), (660.5, 449.5))
-                print(f"{revision}: checks 419 -> 289, builds 16 -> 8, simulated seconds 660.5 -> 449.5")
+        return known
+
+    def compare_dispatches(self, table, known, *, pool=None):
+        legacy = self.fake(table)
+        self.assertEqual(legacy.run(*known, pool=pool)[0], 0, legacy.output.getvalue())
+        legacy_known = legacy.dispatched()
+        self.assertEqual(legacy.run("--all", pool=pool)[0], 0, legacy.output.getvalue())
+        legacy_all = legacy.dispatched()[len(legacy_known):]
+
+        integrated = self.fake(table)
+        status, report = integrated.run("--integration", HEAD, *known, pool=pool)
+        self.assertEqual(status, 0, integrated.output.getvalue())
+        dispatches = integrated.dispatched()
+        self.assertCountEqual(dispatches, set(legacy_known) | set(legacy_all))
+        return legacy_known, legacy_all, dispatches, report, legacy.clock
+
+    def test_round_one_dispatch_counts(self):
+        known = self.handover_roots()
+        # Representative workload sizes from docs/migration/speed-runner.md#reproduction.
+        tasks = {
+            "builds:prepare": (),
+            "noko:raven-bootstrap": ("builds:prepare",),
+            "build:hako-sqlite": ("builds:prepare",),
+            "build:http-tls": ("builds:prepare",),
+            "build:cli": ("builds:prepare",),
+            "noko:raven": ("noko:raven-bootstrap", "build:hako-sqlite", "build:http-tls"),
+            PACKAGES: ("builds:prepare", "build:http-tls"),
+            "build:noko-check": ("builds:prepare", "build:hako-sqlite", "build:http-tls"),
+            "verify:verdicts": ("noko:raven",),
+        }
+        tasks.update((name, (PACKAGES, "build:noko-check")) for name in known)
+        for name in ("verify:delegate-agents", "verify:research-mesh"):
+            self.assertIn(name, known)
+            tasks[name] += ("verify:verdicts",)
+        tasks[known[0]] += ("build:cli",)
+        for index in range(159):
+            tasks[f"verify:extra-{index:03d}"] = (known[0], "build:noko-check")
+
+        legacy_known, legacy_all, integrated, report, legacy_seconds = self.compare_dispatches(graph(**tasks), known)
+
+        def counts(names):
+            checks = sum(runner.is_check(name) for name in names)
+            return checks, len(names) - checks
+
+        self.assertEqual(counts(legacy_known), (130, 8))
+        self.assertEqual(counts(legacy_all), (289, 8))
+        self.assertEqual(counts(legacy_known + legacy_all), (419, 16))
+        self.assertEqual(counts(integrated), (289, 8))
+        self.assertCountEqual(integrated[:len(legacy_known)], legacy_known)
+        self.assertEqual(counts(integrated[len(legacy_known):]), (159, 0))
+        self.assertEqual(len(report["known"]["results"]), 131)
+        self.assertEqual((legacy_seconds, report["wallSeconds"]), (660.5, 449.5))
+        print("Round one: checks 419 -> 289, builds 16 -> 8, simulated seconds 660.5 -> 449.5")
+
+    def test_current_graph_dispatches(self):
+        table = tomllib.loads((runner.ROOT / "mise.toml").read_text())["tasks"]
+        known = [name for name in self.handover_roots() if name in table]
+        self.assertTrue(known)
+        dependencies = {name: [entry.split()[0] for entry in task.get("depends", [])]
+                        for name, task in table.items()}
+
+        def closure(roots):
+            pending = list(roots)
+            visited = set()
+            while pending:
+                name = pending.pop()
+                if name in visited:
+                    continue
+                self.assertIn(name, dependencies, f"unresolved dependency {name}")
+                visited.add(name)
+                pending.extend(dependencies[name])
+            return visited
+
+        def is_check(name):
+            return name.startswith(("test:", "verify:")) and name not in ("verify:packages", "test:release")
+
+        all_roots = [name for name in table if is_check(name) and name not in ("test:itf", "test:quint")]
+        known_tasks = closure(known)
+        all_tasks = closure(all_roots)
+        full_tasks = known_tasks | all_tasks
+        delta_tasks = all_tasks - known_tasks
+
+        run_jobs = Mock(wraps=runner.pool.run_jobs)
+        legacy_known, legacy_all, integrated, report, _ = self.compare_dispatches(table, known, pool=run_jobs)
+        self.assertCountEqual(legacy_known, known_tasks)
+        self.assertCountEqual(legacy_all, all_tasks)
+        self.assertCountEqual(integrated[:len(known_tasks)], known_tasks)
+        self.assertCountEqual(integrated[len(known_tasks):], delta_tasks)
+        for names in (legacy_known, legacy_all, integrated):
+            positions = {name: index for index, name in enumerate(names)}
+            for name in names:
+                for need in dependencies[name]:
+                    self.assertLess(positions[need], positions[name], f"{need} must precede {name}")
+
+        batches = [{name for name in phase if is_check(name)}
+                   for phase in (known_tasks, all_tasks, known_tasks, delta_tasks)]
+        batches = [batch for batch in batches if batch]
+        self.assertEqual(run_jobs.call_count, len(batches))
+        for call, batch in zip(run_jobs.call_args_list, batches):
+            jobs = call.args[0]
+            self.assertCountEqual([job.name for job in jobs], batch)
+            for job in jobs:
+                self.assertCountEqual(job.needs, [need for need in dependencies[job.name] if need in batch],
+                                      job.name)
+
+        for phase_report, tasks in ((report["known"], known_tasks), (report, full_tasks)):
+            self.assertEqual(set(phase_report["results"]),
+                             {name for name in tasks if is_check(name) or name == "verify:packages"})
 
     def test_checkout_lock_contenders_wait_without_slots(self):
         raven = self.root / ".raven"
