@@ -1,3 +1,4 @@
+#+test
 // Host injection checks of the production host with deterministic barriers.
 // These are not unmodified CLI evidence. NR_FIXTURE names an existing private
 // canonical directory.
@@ -17,6 +18,7 @@ Seen :: struct {
 	broken:     bool,
 	action:     enum {None, Remove_Source, Replace_Source, Cancel_Before, Cancel_After, Lose_Receipt, Change_Receipt},
 	created:    int,
+	after:      int,
 	root:       string,
 	id:         u64,
 }
@@ -75,6 +77,7 @@ admitted :: proc(ctx: rawptr) {
 
 after_execute :: proc(ctx: rawptr) {
 	s := (^Seen)(ctx)
+	s.after += 1
 	path := cpath(s.root, "/h-", hex_id(s.id), "/receipt")
 	#partial switch s.action {
 	case .Lose_Receipt:
@@ -107,15 +110,8 @@ use_state :: proc(root: string) {
 invoke :: proc(s: ^Seen, tail: []string, a: mem.Allocator, fixed: u64 = 0) -> int {
 	clear(&s.out)
 	clear(&s.err)
-	// lifetime: both fields borrow s for this call only and end together on every
-	// exit, so no later invocation can reach a context its caller has released.
-	runhost.standalone_after_execute = after_execute
-	runhost.standalone_after_execute_ctx = s
-	defer {
-		runhost.standalone_after_execute = nil
-		runhost.standalone_after_execute_ctx = nil
-	}
-	return host.run(.Rrun, tail, {s, capture}, {ctx = s, fixed_id = fixed, prepared = prepared, admitted = admitted}, a)
+	// lifetime: the hooks are passed by value and borrow s for this call only.
+	return host.run(.Rrun, tail, {s, capture}, {ctx = s, fixed_id = fixed, prepared = prepared, admitted = admitted, after_execute = after_execute}, a)
 }
 
 destroy :: proc(s: ^Seen) {
@@ -200,6 +196,8 @@ barriers_keep_zero_or_one_create_and_recover :: proc(t: ^testing.T) {
 	testing.expect_value(t, invoke(&second, tail, context.allocator), 1)
 	expect_hook_clear(t)
 	testing.expect_value(t, second.created, 0)
+	testing.expect_value(t, first.after, 1)
+	testing.expect_value(t, second.after, 0)
 	testing.expect(t, first.created == created && first.id == id && string(first.out[:]) == output, "the first context changed")
 }
 

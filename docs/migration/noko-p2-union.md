@@ -180,6 +180,7 @@ The S3 count 12 to 15 merges by itself.
 | --- | --- | --- |
 | Changed procedure, new caller | `ees_log_open`, `ees_launch` and `ees_process` gained `guard`; services added callers | Callers pass the guard of their run |
 | Changed procedure, new caller | `spec_prepare` has a third result | The mock pass ignores it by name |
+| Changed declaration, new user | Engine put `runhost.standalone_after_execute` and `_ctx` under `when ODIN_TEST` and added `host.Hooks.after_execute`; System added cleanup and assertions on the globals in `tests/single_node_execution/native/host_test.odin`, which has no `#+test` tag | The native test passes `host.Hooks.after_execute` and is tagged `#+test`. System's assertions stay. The globals stay for Engine's own test |
 | Two helpers for one purpose | config loader, work collector, matrix pass, refusing allocator, log room | One each, named above |
 | Two helpers for one purpose | GitHub `open` and `open_public` | Production moves to `open_public`, section 5.6 |
 | Inventory changed on both sides | web client tests, event tests, plugin tests | Union. `tests/plugin_catalog/check.py:715` names all 11 `pluginexec/local` tests |
@@ -289,6 +290,7 @@ A refused append reaches the existing latch and gives `.Memory`. The result is c
 | `odin/cmd/noko/instance_execution_darwin.odin`, `package_store_darwin.odin` | 5.5, 5.6 |
 | `odin/workflowcopy/report.qnt` | section 8 |
 | `tests/app_instances/mutants.py`, `tests/app_workflows/mutants.py` | new mutants |
+| `tests/single_node_execution/native/host_test.odin` | `#+test`; the barrier goes through `host.Hooks.after_execute` (4.5) |
 | `mise.toml` | rows `appscreens/settings:23` and `appscreens/flows:33`; `instances:26` stays; `python -B tests/app_instances/gate.py source` after `check.py source` in `verify:app-instances` |
 | `docs/migration/noko-app-instances.md` 6.3, 6.5; `noko-app-workflows.md` 5, 6.2 to 6.4; `noko-matrix.md:618` | align the text |
 | notes `open-handoffs.md` | finish the draft |
@@ -399,7 +401,7 @@ In the private clone, after all four merges and before any handoff:
 | Check | Result |
 | --- | --- |
 | `odin check odin/cmd/noko -no-entry-point -vet` | no error; one existing-style warning in `workflow_convert_darwin.odin:439` |
-| the operator's `typecheck.py` against the base | 85 changed packages, 1 failure: `tests/single_node_execution/native/host_test.odin` uses `standalone_after_execute`, declared under `when ODIN_TEST` in `odin/runhost/standalone_darwin.odin:92`. The services tree alone fails the same way |
+| the operator's `typecheck.py` against the base | 85 changed packages, 1 failure: `tests/single_node_execution/native/host_test.odin` uses `standalone_after_execute`, declared under `when ODIN_TEST` in `odin/runhost/standalone_darwin.odin:92`. The services tree alone fails the same way. This is a merge conflict git cannot see (4.5), not a fault of the check script; section 14 step 18 repairs it |
 | shared safety check | 391 files, 0 findings |
 | `tests/app_instances/webhost_client_test.py` | 11 tests passed |
 | declared tests | no name lost |
@@ -425,3 +427,4 @@ NOT RUN: builds, Odin tests, mutations, proofs, models and mise tasks. The hando
 15. Align the documents of section 7 and finish `open-handoffs.md`. Commit.
 16. Run the final checks: `mise run verify:check-modes`, the operator's type check, the shared safety check, `git diff --check a5c191f`. Run `verify:packages` if the phase allows its prerequisites; otherwise report it as not run. Do not run builds or native tests.
 17. Report each handoff as done or open, each check with its exit status and log path, and everything not run. Do not push or move other branches.
+18. Move the barrier of `tests/single_node_execution/native/host_test.odin` to `host.Hooks.after_execute` and tag the file `#+test` (4.5). Keep every assertion and both tests. The operator's type check must then report 0 failures. Commit on top; do not amend the merges.
