@@ -38,6 +38,8 @@ Config_Command :: struct {
 	have_output:      bool,
 	effective, force: bool,
 	key, value:       string,
+	// Replaced only by a test; nil is configtoml.path_exists.
+	probe:            proc(path: string, allocator: mem.Allocator) -> ct.Probe,
 }
 
 Config_Outcome :: struct {
@@ -207,7 +209,12 @@ config_init :: proc(c: Config_Command, loc: ct.Location, home: string) -> Config
 	// An incomplete template reaches no directory.
 	template, complete := ct.default_template(home, context.allocator)
 	if !complete {return out_of_memory(false)}
-	e := ct.write_config_atomic(loc, template, c.force, context.allocator)
+	return config_init_reply(c, loc, ct.write_config_atomic(loc, template, c.force, context.allocator))
+}
+
+// A replaced but unconfirmed file is not "initialized", and its error names say
+// that it was written.
+config_init_reply :: proc(c: Config_Command, loc: ct.Location, e: ct.Write_Error) -> Config_Outcome {
 	if e == .None {
 		if c.alternate_output {
 			return {out = line(json_object({{"initialized", jb(true)}, {"path", js(loc.path)}, {"source", js(ct.source_name(loc.source))}, {"forced", jb(c.force)}}))}
@@ -223,7 +230,10 @@ config_init :: proc(c: Config_Command, loc: ct.Location, home: string) -> Config
 
 @(private = "file")
 config_set :: proc(c: Config_Command, loc: ct.Location, home: string) -> Config_Outcome {
-	r := ct.set_config_key(loc, home, c.key, c.value, context.allocator)
+	return config_set_reply(c, loc, ct.set_config_key(loc, home, c.key, c.value, context.allocator))
+}
+
+config_set_reply :: proc(c: Config_Command, loc: ct.Location, r: ct.Set_Result) -> Config_Outcome {
 	if r.status == .Updated {
 		if c.alternate_output {
 			effective, complete := ct.effective_json(r.config, false, context.allocator)
@@ -234,7 +244,11 @@ config_set :: proc(c: Config_Command, loc: ct.Location, home: string) -> Config_
 	}
 	code := r.status == .Usage ? 2 : 1
 	if c.alternate_output {
-		kind := r.status == .Usage ? "invalid_value" : "config_error"
+		kind := "config_error"
+		#partial switch r.status {
+		case .Usage: kind = "invalid_value"
+		case .Write_Unconfirmed: kind = ct.write_error_name(.Unconfirmed)
+		}
 		return {out = line(json_object({{"updated", jb(false)}, {"key", js(c.key)}, {"error", js(kind)}, {"message", js(r.message)}})), code = code}
 	}
 	return {err = line(r.message), code = code}
@@ -270,12 +284,16 @@ config_file_run :: proc(c: Config_Command, xdg, home: string, allocator: mem.All
 	if le == .Out_Of_Memory {return out_of_memory(false)}
 	if le != .None {return config_usage(ct.locate_message(le))}
 	if c.sub == .Path {
-		exists, asked := ct.path_exists(loc.path, allocator)
-		if !asked {return out_of_memory(false)}
-		if c.alternate_output {
-			return {out = line(json_object({{"path", js(loc.path)}, {"source", js(ct.source_name(loc.source))}, {"exists", jb(exists)}}))}
+		// The plain path makes no claim about the file, so it needs no look.
+		if !c.alternate_output {return {out = line(loc.path)}}
+		probe := c.probe if c.probe != nil else ct.path_exists
+		found := probe(loc.path, allocator)
+		switch found {
+		case .Out_Of_Memory: return out_of_memory(false)
+		case .Unreadable: return {err = "noko: error: the configuration path cannot be inspected\n", code = 1}
+		case .Absent, .Present:
 		}
-		return {out = line(loc.path)}
+		return {out = line(json_object({{"path", js(loc.path)}, {"source", js(ct.source_name(loc.source))}, {"exists", jb(found == .Present)}}))}
 	}
 	if !ct.is_valid_abs_path(home) {return config_usage(ct.locate_message(.Missing_Or_Invalid_Home))}
 	switch c.sub {

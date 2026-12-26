@@ -948,6 +948,8 @@ Copy_Run :: struct {
 	consumed:      bool,
 	out, err:      strings.Builder,
 	truncated:     bool,
+	said:          bool,
+	steps_at_say:  int, // releases begun before the first byte was printed
 }
 
 @(private = "file")
@@ -1000,6 +1002,7 @@ copy_host :: proc(run: ^Copy_Run) -> Copy_Host {
 		},
 		say = proc(data: rawptr, stream: pdfcli.Stream, text: string) -> bool {
 			run := (^Copy_Run)(data)
+			if !run.said {run.said, run.steps_at_say = true, run.count}
 			target := &run.out if stream == .Out else &run.err
 			whole := strings.write_string(target, text) == len(text)
 			run.truncated ||= !whole
@@ -1032,14 +1035,51 @@ copy_counters_hold :: proc(run: ^Copy_Run) -> bool {
 	probe, err := catalog.open(second, .Existing, context.allocator)
 	if err != .None {
 		// A failed open takes nothing over.
-		catalog_close_root(second)
-		return err == .Busy || err == .In_Use
+		return probe_refused(second, err, catalog_release_folder, nil)
 	}
 	// The fence did not hold. The owner goes first, and a retained one keeps
 	// its folders until the process ends.
 	state, _ := catalog.close_checked(&probe)
 	if state != .Retained {catalog_close_root(second)}
 	return false
+}
+
+// The fence held: the probe folders were released, each distinct one once, and
+// the open was refused for the lock. The folders are released whatever err says.
+@(private = "file")
+probe_refused :: proc(folders: catalog.Verified_Root, err: catalog.Error, release: proc(fd: i32, data: rawptr) -> bool, data: rawptr) -> bool {
+	released := catalog_close_root_with(folders, release, data)
+	return released && (err == .Busy || err == .In_Use)
+}
+
+// The verdict of the probe with made up folders and recorded releases.
+@(private = "file")
+probe_verdict_needs_a_clean_release :: proc(t: ^testing.T) {
+	STORE, CONFIG :: 101, 102
+	Case :: struct {
+		err:         catalog.Error,
+		fail_at:     int, // the release that fails, 1 based, 0 for none
+		same_folder: bool,
+		held:        bool,
+		releases:    int,
+	}
+	for c, index in ([]Case{
+		{.Busy, 0, false, true, 2},
+		{.In_Use, 0, false, true, 2},
+		{.Busy, 1, false, false, 2},
+		{.Busy, 2, false, false, 2},
+		{.In_Use, 1, false, false, 2},
+		{.In_Use, 2, false, false, 2},
+		{.Missing, 0, false, false, 2},
+		{.Busy, 0, true, true, 1},
+	}) {
+		record := Cleanup_Record{fail_at = c.fail_at}
+		config := i32(STORE if c.same_folder else CONFIG)
+		held := probe_refused({store_fd = STORE, config_fd = config}, c.err, recorded_transfer(&record).release, &record)
+		testing.expectf(t, held == c.held, "probe %d: verdict %v", index, held)
+		testing.expectf(t, record.count == c.releases && c.fail_at <= record.count, "probe %d: %d releases", index, record.count)
+		testing.expectf(t, record.folders[0] == STORE && (c.releases == 1 || record.folders[1] == CONFIG), "probe %d: order", index)
+	}
 }
 
 // How the fixture releases what a run transferred to it.
@@ -1095,7 +1135,7 @@ reopens_cleanly :: proc(root: Import_Root) -> bool {
 @(private = "file")
 Cleanup_Record :: struct {
 	state:         catalog.Close_State,
-	fail_first:    bool,
+	fail_at:       int, // the folder release that fails, 1 based, 0 for none
 	closes, count: int,
 	folders:       [4]i32,
 }
@@ -1113,7 +1153,7 @@ recorded_transfer :: proc(record: ^Cleanup_Record) -> Transfer_Host {
 			record := (^Cleanup_Record)(data)
 			if record.count < len(record.folders) {record.folders[record.count] = fd}
 			record.count += 1
-			return !(record.fail_first && record.count == 1)
+			return record.count != record.fail_at
 		},
 	}
 }
@@ -1181,7 +1221,7 @@ transferred_owner_is_released_once :: proc(t: ^testing.T) {
 	}) {
 		config := i32(STORE if c.same_folder else CONFIG)
 		run := Copy_Run{transferred = true, verified = {store_fd = STORE, config_fd = config}}
-		record := Cleanup_Record{state = .Retained, fail_first = c.fail_first}
+		record := Cleanup_Record{state = .Retained, fail_at = 1 if c.fail_first else 0}
 		host := recorded_transfer(&record)
 		testing.expectf(t, !release_transferred(&run, host) && run.transferred, "case %d: retained", index)
 		testing.expectf(t, record.closes == 1 && record.count == 0, "case %d: %d folders released while retained", index, record.count)
@@ -1247,6 +1287,7 @@ workflow_copy_cleanup_failures_are_diagnosed_once :: proc(t: ^testing.T) {
 		failing:                 bit_set[Copy_Step],
 		retain, unclean, remnant: bool,
 		empty:                   bool, // a catalog that cannot open
+		no_render:               bool, // the rendered bytes are refused, after selection
 		code:                    int,  // -1 for any refusal
 		printed:                 bool, // stdout holds the destination
 		diagnostic:              string, // {} stands for the destination
@@ -1268,6 +1309,7 @@ workflow_copy_cleanup_failures_are_diagnosed_once :: proc(t: ^testing.T) {
 		{leaf = "unopened", empty = true, code = -1, expected = {.Release_Store, .Release_Config}},
 		{leaf = "recover", remnant = true, failing = {.Release_Config}, code = 1, expected = ALL},
 		{leaf = "unclean", unclean = true, failing = {.Release_Store}, code = 1, expected = ALL},
+		{leaf = "unrendered", no_render = true, code = 1, diagnostic = "workflow definition identity cannot be proven\n", expected = ALL},
 	}
 	for row, index in rows {
 		destination, joined := child_of(parent, row.leaf, a)
@@ -1295,8 +1337,12 @@ workflow_copy_cleanup_failures_are_diagnosed_once :: proc(t: ^testing.T) {
 			unclean = row.unclean,
 			expected = row.expected,
 		}
-		code, ran := run_copy_command(t, &run, a)
+		fail := Array_Fail{backing = a, procedure = "render", refuse = 0 if row.no_render else -1}
+		code, ran := run_copy_command(t, &run, mem.Allocator{procedure = array_fail_proc, data = &fail})
 		if !ran {return}
+		testing.expectf(t, !row.no_render || fail.seen > 0, "row %d: the fault was not reached", index)
+		// Nothing is printed while the catalog is still held.
+		testing.expectf(t, !run.said || run.steps_at_say == len(row.expected), "row %d: printed after %d releases", index, run.steps_at_say)
 		held_up := copy_counters_hold(&run)
 		// Every actual transfer is released, whatever else went wrong.
 		if run.transferred {
@@ -1339,6 +1385,7 @@ workflow_copy_cleanup_failures_are_diagnosed_once :: proc(t: ^testing.T) {
 	if !testing.expect(t, refused_joined) {return}
 	missing_transfer_releases_nothing(t, catalog_root, {config = empty.config, store = empty.store}, refused_destination, a)
 	transferred_owner_is_released_once(t)
+	probe_verdict_needs_a_clean_release(t)
 }
 
 // Releases for real. The call numbered close_at, or every stream release when

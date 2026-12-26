@@ -12,6 +12,7 @@ file's own models.conf renderer.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import pathlib
@@ -20,6 +21,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -32,6 +34,12 @@ ROOT = HERE.parents[1]
 ROUTES = ("claude-code", "codex", "cursor", "cursor-acp", "kiro-acp", "muse-acp", "opencode-acp", "pi-rpc",
           "antigravity", "openai", "anthropic", "gemini", "openrouter", "cursor-api")
 TOKEN = "loopback-fixture-token"
+# Every owned launcher or writer is stopped after this long.
+OWNED_LIMIT = 1800.0
+# Writers of one round that may run at once.
+WRITERS_AT_ONCE = 2
+# Bytes of a failed writer's standard error that are reported.
+DIAGNOSTIC_LIMIT = 4096
 
 
 def check(condition, message):
@@ -437,6 +445,218 @@ def case_codex(binary, timing, work):
     print("case 4: codex listing fakes")
 
 
+def bounded_round(commands, start, limit=WRITERS_AT_ONCE, seconds=OWNED_LIMIT,
+                  clock=time.monotonic, sleep=time.sleep, errors_file=tempfile.TemporaryFile):
+    """Run every command with at most `limit` children alive, all under one deadline.
+
+    `start(args, errors)` returns a child whose standard error goes to the file
+    `errors`, so no pipe can fill while another child is awaited. A failed
+    start, a nonzero exit or the deadline fails the round, after every started
+    child is stopped and collected. A reaped child is never signalled.
+    """
+    deadline = clock() + seconds
+
+    def left():
+        remaining = deadline - clock()
+        check(remaining > 0, "the writer round outlived its deadline")
+        return remaining
+
+    waiting = list(commands)
+    active = []
+    primary = None
+    try:
+        while waiting or active:
+            while waiting and len(active) < limit:
+                left()
+                errors = errors_file()
+                try:
+                    left()
+                    active.append((start(waiting.pop(0), errors), errors))
+                except BaseException:
+                    errors.close()
+                    raise
+            for child in list(active):
+                proc, errors = child
+                if proc.poll() is None:
+                    continue
+                if proc.returncode != 0:
+                    errors.seek(0)
+                    check(False, f"exit {proc.returncode}: {errors.read(DIAGNOSTIC_LIMIT)!r}")
+                active.remove(child)
+                errors.close()
+            if active:
+                sleep(min(0.01, left()))
+        left()
+    except BaseException as error:
+        primary = error
+    failures = collect_round(active, clock() + seconds, clock)
+    for failure in failures:
+        print(f"writer round cleanup: {failure!r}", file=sys.stderr)
+    if primary is not None:
+        raise primary
+    if failures:
+        raise failures[0]
+
+
+def collect_round(active, deadline, clock):
+    """Stop, collect and close every owned child; the errors met on the way."""
+    failures = []
+
+    def attempt(step):
+        try:
+            step()
+        except BaseException as error:
+            failures.append(error)
+            return False
+        return True
+
+    def stop(proc):
+        if proc.poll() is None:
+            proc.kill()
+
+    for proc, _ in active:
+        attempt(lambda: stop(proc))
+    for proc, errors in active:
+        def collect():
+            proc.wait(timeout=max(0.0, deadline - clock()))
+
+        if not attempt(collect):
+            attempt(lambda: stop(proc))
+            attempt(collect)
+        attempt(errors.close)
+    return failures
+
+
+class FakeClock:
+    """Time that moves only when the round sleeps or a child is polled."""
+
+    def __init__(self, jump=0.0):
+        self.now, self.jump = 0.0, jump
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds + self.jump
+
+
+class FakeChild:
+    """A child that exits with `status`, or stays alive when status is None.
+
+    Each name in `refuse` makes that operation fail once.
+    """
+
+    def __init__(self, status, events, refuse=(), on_poll=None):
+        self.status, self.events = status, events
+        self.refuse, self.on_poll = set(refuse), on_poll
+        self.returncode = None
+        self.collected = False
+        self.waits = []
+
+    def _refused(self, name):
+        if name in self.refuse:
+            self.refuse.remove(name)
+            raise OSError(f"refused {name}")
+
+    def poll(self):
+        if self.on_poll:
+            self.on_poll()
+        if self.returncode is None and self.status is not None:
+            self.returncode, self.collected = self.status, True
+        return self.returncode
+
+    def kill(self):
+        self.events.append("signal after reap" if self.collected else "kill")
+        self._refused("kill")
+        self.status = -signal.SIGKILL
+
+    def wait(self, timeout):
+        self.waits.append(timeout)
+        self._refused("wait")
+        if self.status is None:
+            raise subprocess.TimeoutExpired("writer", timeout)
+        self.returncode, self.collected = self.status, True
+        return self.returncode
+
+
+class FakeErrors:
+    """An error file that records its close and can fail it once."""
+
+    def __init__(self, refuse):
+        self.refuse, self.closes = refuse, 0
+
+    def seek(self, offset):
+        pass
+
+    def read(self, size):
+        return b"fake diagnostic"
+
+    def close(self):
+        self.closes += 1
+        if self.refuse and self.closes == 1:
+            raise OSError("refused close")
+
+
+def round_controls():
+    """The round's own failure paths, with fake children and a scripted clock."""
+    hang = (None, None, 0)
+    # name, what each start does (an exit status, None to hang, "refuse"), and:
+    #   seconds  the round's deadline on the fake clock
+    #   jump     added to every sleep
+    #   late     the child (by index) whose poll moves the clock past the deadline
+    #   first    operations the first child refuses once
+    #   close    the first error file refuses to close
+    #   starts   how many starts are expected, None for any
+    rows = (
+        ("partial spawn", (None, "refuse", 0), {"starts": 2}),
+        ("expiry with two writers", hang, {"seconds": 1.0, "starts": 2}),
+        ("expiry during a sleep", (None, 0, 0), {"seconds": 1.0, "jump": 2.0, "starts": 2}),
+        ("expiry while collecting", (0, 0, 0), {"seconds": 1.0, "late": 1, "starts": 2}),
+        ("expiry at completion", (0, 0), {"seconds": 1.0, "late": 1, "starts": 2}),
+        ("nonzero first exit", (1, None, 0), {}),
+        ("kill refused", hang, {"seconds": 1.0, "first": ("kill",), "starts": 2}),
+        ("wait refused", hang, {"seconds": 1.0, "first": ("wait",), "starts": 2}),
+        ("close refused", hang, {"seconds": 1.0, "close": True, "starts": 2}),
+        ("healthy", (0, 0, 0), {"starts": 3}),
+    )
+    for name, script_, options in rows:
+        children, events, alive, files = [], [], [], []
+        seconds = options.get("seconds", OWNED_LIMIT)
+        clock = FakeClock(options.get("jump", 0.0))
+
+        def expire():
+            clock.now = max(clock.now, seconds)
+
+        def errors_file():
+            files.append(FakeErrors(options.get("close", False) and not files))
+            return files[-1]
+
+        def start(status, _errors):
+            alive.append(sum(not child.collected for child in children) + 1)
+            if status == "refuse":
+                raise OSError("refused")
+            refuse = options.get("first", ()) if not children else ()
+            on_poll = expire if options.get("late") == len(children) else None
+            children.append(FakeChild(status, events, refuse, on_poll))
+            return children[-1]
+
+        failure = None
+        try:
+            bounded_round(script_, start, seconds=seconds, clock=clock, sleep=clock.sleep, errors_file=errors_file)
+        except (SystemExit, OSError) as error:
+            failure = str(error)
+        check((failure is None) == (name == "healthy"), f"round control {name}: {failure!r}")
+        check(not name.startswith("expiry") and "first" not in options and "close" not in options
+              or "deadline" in failure, f"round control {name}: the first failure was lost: {failure!r}")
+        check(options.get("starts") in (None, len(alive)), f"round control {name}: {len(alive)} starts")
+        check(max(alive) <= WRITERS_AT_ONCE, f"round control {name}: {max(alive)} children at once")
+        check(all(child.collected for child in children), f"round control {name}: a child was not collected")
+        check(all(0 <= t <= seconds for child in children for t in child.waits), f"round control {name}: unbounded wait")
+        check(all(file.closes == 1 for file in files), f"round control {name}: {[file.closes for file in files]} closes")
+        check("signal after reap" not in events, f"round control {name}: signalled a reaped child")
+        check(name != "healthy" or (len(children) == 3 and not events), f"round control {name}: {events}")
+
+
 def case_user_wins_and_parallel(binary, work):
     home = Home(work)
     server = Server(reply(data_list("fake-list")))
@@ -451,12 +671,11 @@ def case_user_wins_and_parallel(binary, work):
                 ["model", "default", "clear", "--route", "cursor"],
                 ["model", "refresh", "--route", "openai", "--source", "openai-models-api", "--test-loopback", str(server.port)],
             )
-            running = [subprocess.Popen([binary, *args], env=home.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                       for args in commands]
-            for proc in running:
-                _, err = proc.communicate(timeout=60)
-                check(proc.returncode == 0, f"parallel round {round_}: {err!r}")
-                accepted += 1
+            # Each round starts another pair first, so every two writers overlap.
+            turn = round_ % len(commands)
+            bounded_round(commands[turn:] + commands[:turn], lambda args, errors: subprocess.Popen(
+                [binary, *args], env=home.env(), stdout=subprocess.DEVNULL, stderr=errors))
+            accepted += len(commands)
             data = home.file.read_bytes()
             check(f"revision={accepted}\n".encode() in data, f"parallel round {round_}: revision {data!r}")
             check(b"user=fake-user\n" in data and f"user=fake-{round_}\n".encode() in data, f"lost a user value {data!r}")
@@ -669,6 +888,220 @@ def case_none(binary, work):
     print("case 7: no model means no argument or a refusal before any launch")
 
 
+def held_fake(record, body):
+    """`body` as a fake that holds a shared lock on RECORD/alive while it lives.
+
+    The kernel drops the lock on any exit, so the harness learns that the fake
+    is gone without signalling a process by a number read from a file.
+    """
+    return ("import fcntl, os\n"
+            f"_alive = os.open({str(record / 'alive')!r}, os.O_RDWR | os.O_CREAT, 0o600)\n"
+            "fcntl.flock(_alive, fcntl.LOCK_SH)\n" + body)
+
+
+def fake_gone(record):
+    fd = os.open(record / "alive", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+    return True
+
+
+def interrupt_held(first, record, role, confirm=OWNED_LIMIT, release=None):
+    """Kill the owned launcher `first` while its fake is held; True if it was.
+
+    Only a live launcher whose fake left the marker and holds the lock is
+    interrupted. Otherwise the run is abandoned: the answer is False, which the
+    caller treats as a failure. On every path, also after an error in an earlier
+    step, the fake is released, the launcher drained and reaped, its pipes
+    closed and the fake's exit awaited. The first error is raised.
+    """
+    marker = record / f"launch-{role}"
+    release = release or (lambda: (record / f"release-{role}").write_text(""))
+    failures = []
+    held = False
+
+    def attempt(step):
+        try:
+            step()
+        except BaseException as error:
+            failures.append(error)
+            return False
+        return True
+
+    def interrupt():
+        nonlocal held
+        deadline = time.monotonic() + confirm
+        while not marker.exists() and first.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        held = marker.exists() and first.poll() is None and not fake_gone(record)
+        if held:
+            first.send_signal(signal.SIGKILL)
+
+    def stop():
+        if first.poll() is None:
+            first.kill()
+
+    def await_fake():
+        deadline = time.monotonic() + OWNED_LIMIT
+        while not fake_gone(record):
+            check(time.monotonic() < deadline, "the released fake did not exit")
+            time.sleep(0.02)
+
+    attempt(interrupt)
+    attempt(release)
+    if not held:
+        attempt(stop)
+    if not attempt(lambda: first.communicate(timeout=OWNED_LIMIT)):
+        attempt(stop)
+        attempt(lambda: first.wait(timeout=OWNED_LIMIT))
+    attempt(first.stdout.close)
+    attempt(first.stderr.close)
+    attempt(await_fake)
+    if failures:
+        for failure in failures[1:]:
+            print(f"durable cleanup: also failed: {failure!r}", file=sys.stderr)
+        raise failures[0]
+    return held
+
+
+# The launcher of the cleanup controls: it starts the fake in its own session,
+# as a supervised provider would be, and then stays.
+CONTROL_LAUNCHER = """
+import subprocess, sys, time
+subprocess.Popen([sys.executable, "-I", sys.argv[1]], start_new_session=True,
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(1800)
+"""
+
+CONTROL_FAKE = """import time
+with open({launch!r}, "w") as out:
+    out.write({logged!r})
+end = time.monotonic() + {lifetime}
+while not os.path.exists({release!r}) and time.monotonic() < end:
+    time.sleep(0.02)
+if os.path.exists({release!r}):
+    open({seen!r}, "w").close()
+"""
+
+
+class RecordedLauncher:
+    """An owned launcher that records what is done to it."""
+
+    def __init__(self, proc, refuse_collection):
+        self.proc, self.refuse_collection, self.calls = proc, refuse_collection, []
+        self.stdout, self.stderr = proc.stdout, proc.stderr
+
+    def poll(self):
+        return self.proc.poll()
+
+    def send_signal(self, number):
+        self.calls.append("interrupt")
+        self.proc.send_signal(number)
+
+    def kill(self):
+        self.calls.append("stop")
+        self.proc.kill()
+
+    def communicate(self, timeout):
+        self.calls.append("collect")
+        if self.refuse_collection:
+            raise subprocess.TimeoutExpired("launcher", timeout)
+        return self.proc.communicate(timeout=timeout)
+
+    def wait(self, timeout):
+        self.calls.append("wait")
+        return self.proc.wait(timeout=timeout)
+
+
+def durable_cleanup_controls(work):
+    """interrupt_held against stale and partial markers, an early exit and failing steps.
+
+    Every signal the harness sends is recorded. One aimed at anything but the
+    owned launcher, such as the logged ID, is recorded and not delivered.
+    """
+    stale = "1"
+    # name, text of the marker, whether a signal is expected to interrupt
+    rows = (
+        ("stale id", stale, True),
+        ("partial marker", "", True),
+        ("early exit", "", False),
+        ("failed collection", "", True),
+        ("failed release", "", True),
+        ("unconfirmed hold", "", False),
+    )
+    for name, logged, interrupts in rows:
+        record = private_dir(work / name.replace(" ", "-"))
+        fake = record / "fake.py"
+        # An unconfirmed hold is a live, locked fake that never leaves the marker.
+        up = record / ("up" if name == "unconfirmed hold" else "launch-claude")
+        lifetime = 5 if name == "failed release" else 40
+        fake.write_text(held_fake(record, CONTROL_FAKE.format(
+            launch=str(up), logged=logged, lifetime=lifetime,
+            release=str(record / "release-claude"), seen=str(record / "released"))))
+        code = "pass" if name == "early exit" else CONTROL_LAUNCHER
+        proc = subprocess.Popen([sys.executable, "-I", "-c", code, str(fake)],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        first = RecordedLauncher(proc, name == "failed collection")
+        attempts, foreign = [], []
+
+        def release():
+            attempts.append(name)
+            if name == "failed release":
+                raise OSError("refused release")
+            (record / "release-claude").write_text("")
+
+        kill = os.kill
+
+        def recording(pid, number):
+            if pid == proc.pid:
+                kill(pid, number)
+            else:
+                foreign.append((pid, number))
+
+        held, failure, confirm = None, None, OWNED_LIMIT
+        try:
+            if name == "unconfirmed hold":
+                deadline = time.monotonic() + OWNED_LIMIT
+                while not up.exists():
+                    check(proc.poll() is None and time.monotonic() < deadline, f"cleanup control {name}: no fake")
+                    time.sleep(0.02)
+                confirm = 0.0
+            os.kill = recording
+            try:
+                held = interrupt_held(first, record, "claude", confirm=confirm, release=release)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                failure = error
+            finally:
+                os.kill = kill
+            closed = proc.stdout.closed and proc.stderr.closed
+        finally:
+            # Fixture fallback only; the helper must already have done all of it.
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=OWNED_LIMIT)
+            proc.stdout.close()
+            proc.stderr.close()
+        want = {"failed collection": subprocess.TimeoutExpired, "failed release": OSError}.get(name)
+        check(type(failure) is want if want else failure is None, f"cleanup control {name}: {failure!r}")
+        check(want is not None or held == interrupts, f"cleanup control {name}: held={held}")
+        check(("interrupt" in first.calls) == interrupts, f"cleanup control {name}: {first.calls}")
+        check(("stop" in first.calls) == (name == "unconfirmed hold") or name == "failed collection",
+              f"cleanup control {name}: {first.calls}")
+        check("collect" in first.calls and ("wait" in first.calls) == (name == "failed collection"),
+              f"cleanup control {name}: {first.calls}")
+        check(attempts == [name], f"cleanup control {name}: released {len(attempts)} times")
+        check(proc.returncode is not None, f"cleanup control {name}: the launcher was not reaped")
+        check(closed, f"cleanup control {name}: a pipe was left open")
+        check(fake_gone(record), f"cleanup control {name}: the fake survives")
+        check(name in ("early exit", "failed release") or (record / "released").exists(),
+              f"cleanup control {name}: the fake did not leave on its release")
+        check(not foreign, f"cleanup control {name}: signalled {foreign}")
+
+
 def case_durable(binary, work):
     home = Home(work)
     base = home.path
@@ -676,7 +1109,7 @@ def case_durable(binary, work):
     record, store = private_dir(base / "record"), private_dir(base / "store")
     wd, root = private_dir(base / "wd"), private_dir(base / "root")
     fake = (ROOT / "tests/launch_profiles/fake_provider.py").read_text().replace("__RECORD__", str(record))
-    exe = script(base / "claude", f"#!{sys.executable}\n{fake}")
+    exe = script(base / "claude", f"#!{sys.executable}\n" + held_fake(record, fake))
     wf = base / "wf.json"
     wf.write_text(json.dumps(agent_workflow("a", "b")))
     (record / "hold-claude").write_text("")
@@ -691,16 +1124,7 @@ def case_durable(binary, work):
     config(1, old)
     first = subprocess.Popen([binary, "workflow", "run", *ident, *grant, str(wf)], env=home.env(),
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-    try:
-        deadline = time.monotonic() + 30
-        while not (record / "launch-claude").exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        check((record / "launch-claude").exists(), f"durable: no launch {first.poll()}")
-        child = int((record / "launch-claude").read_text())
-    finally:
-        first.send_signal(signal.SIGKILL)
-        first.communicate(timeout=30)
-    os.kill(child, signal.SIGKILL)
+    check(interrupt_held(first, record, "claude"), f"durable: the fake was never held {first.returncode}")
     config(2, new)
     launches = (record / "launches.log").read_text().splitlines()
     check(len(launches) == 1 and json.loads(launches[0])["model"] == old, f"durable: {launches}")
@@ -745,6 +1169,8 @@ def main(argv):
     work = pathlib.Path(argv[0]).resolve()
     work.mkdir(mode=0o700, parents=True, exist_ok=False)
     debug, speed, timing = [str(pathlib.Path(a).resolve()) if a else "" for a in argv[1:]]
+    round_controls()
+    durable_cleanup_controls(private_dir(work / "cleanup"))
     for label, binary in check_modes.given((("debug", debug), ("speed", speed))):
         out = private_dir(work / label)
         print(f"== {label}", flush=True)

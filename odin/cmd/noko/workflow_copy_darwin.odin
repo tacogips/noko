@@ -291,22 +291,44 @@ workflow_copy_run :: proc(word: string, args: []string, host: Copy_Host) -> int 
 	outcome := copy_publish(&held, &host, source, result_id, destination, parsed.overwrite)
 	clean := copy_release(&held, host)
 	if outcome.attempted {return copy_finish_report(host, &outcome.report, destination, clean)}
+	code := copy_refuse(host, outcome.refusal, source)
 	if !clean {copy_say(host, "catalog cleanup failed")}
-	return outcome.code
+	return code
 }
 
-// code is the exit status of a refusal. report counts only when attempted.
+// Why nothing was published. It holds values only, so it is printed after the
+// catalog is released and a blocked stream keeps no lock.
+@(private = "file")
+Copy_Refusal :: struct {
+	err:     catalog.Error, // a catalog failure, else .None
+	text:    string,        // static, used when err is .None
+	unknown: bool,          // the source is not in the catalog
+}
+
+// report counts only when attempted, refusal only when not.
 @(private = "file")
 Copy_Outcome :: struct {
-	code:      int,
 	attempted: bool,
+	refusal:   Copy_Refusal,
 	report:    publisher.Report,
 }
 
-// Acquires into held and publishes. It releases nothing that held records.
+// Prints one refusal and gives its exit status.
+@(private = "file")
+copy_refuse :: proc(host: Copy_Host, refusal: Copy_Refusal, source: string) -> int {
+	if refusal.err != .None {return copy_catalog_failure(host, refusal.err)}
+	if refusal.unknown {
+		copy_say(host, fmt.tprintf("unknown workflow '%s'", source))
+	} else {
+		copy_say(host, refusal.text)
+	}
+	return 1
+}
+
+// Acquires into held and publishes. It prints nothing and releases nothing that
+// held records.
 @(private = "file")
 copy_publish :: proc(held: ^Copy_Held, host: ^Copy_Host, source, result_id, destination: string, overwrite: bool) -> (out: Copy_Outcome) {
-	out.code = 1
 	valid_root: bool
 	if host.root != nil {
 		held.root, valid_root = host.root(host.data)
@@ -314,14 +336,14 @@ copy_publish :: proc(held: ^Copy_Held, host: ^Copy_Host, source, result_id, dest
 		held.root, valid_root = catalog_read_root()
 	}
 	if !valid_root {
-		copy_say(host^, "catalog configuration is unavailable")
+		out.refusal.text = "catalog configuration is unavailable"
 		return
 	}
 	held.root_open = true
 	open_err: catalog.Error
 	held.owner, open_err = catalog.open(held.root, .Existing, context.allocator)
 	if open_err != .None {
-		out.code = copy_catalog_failure(host^, open_err)
+		out.refusal.err = open_err
 		return
 	}
 	held.owner_open = true
@@ -329,17 +351,17 @@ copy_publish :: proc(held: ^Copy_Held, host: ^Copy_Host, source, result_id, dest
 	read_err: catalog.Error
 	held.detail, read_err = catalog.detail_inputs(&held.owner, caller, source, {}, true, {}, context.allocator)
 	if read_err == .Missing {
-		copy_say(host^, fmt.tprintf("unknown workflow '%s'", source))
+		out.refusal.unknown = true
 		return
 	}
 	if read_err != .None {
-		out.code = copy_catalog_failure(host^, read_err)
+		out.refusal.err = read_err
 		return
 	}
 	held.detail_open = true
 	detail := &held.detail
 	if detail.kind == .Delete || string(detail.id[:detail.id_len]) != source || detail.authority == ([16]u8{}) || detail.sequence <= 0 || detail.commit <= 0 {
-		copy_say(host^, "catalog evidence does not match the source")
+		out.refusal.text = "catalog evidence does not match the source"
 		return
 	}
 	// The selection fences this head while the writer lock is held.
@@ -347,29 +369,29 @@ copy_publish :: proc(held: ^Copy_Held, host: ^Copy_Host, source, result_id, dest
 	select_err: catalog.Error
 	held.selection, select_err = catalog.select_plan(&held.owner, caller, key, detail.revision, detail.instance, context.allocator)
 	if select_err != .None {
-		out.code = copy_catalog_failure(host^, select_err)
+		out.refusal.err = select_err
 		return
 	}
 	held.selected = true
 
 	bytes, identity := wc.render(detail.bytes, source, result_id, context.allocator)
 	if identity == .Legacy {
-		copy_say(host^, "unsupported legacy workflowId definition")
+		out.refusal.text = "unsupported legacy workflowId definition"
 		return
 	}
 	if identity != .None {
-		copy_say(host^, "workflow definition identity cannot be proven")
+		out.refusal.text = "workflow definition identity cannot be proven"
 		return
 	}
 	defer delete(bytes)
 	if !wc.rename_is_confined(detail.bytes, bytes, source, result_id) {
-		copy_say(host^, "workflow definition identity cannot be proven")
+		out.refusal.text = "workflow definition identity cannot be proven"
 		return
 	}
 	if result_id != source {
 		plan, _, compile_err := catalog.compile_candidate(result_id, bytes, ph.definition_caps(), context.allocator)
 		if compile_err != .None {
-			copy_say(host^, "renamed definition is not admissible")
+			out.refusal.text = "renamed definition is not admissible"
 			return
 		}
 		fp.release(&plan)

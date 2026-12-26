@@ -125,6 +125,101 @@ test_loose_mode_links_and_foreign_directory_are_refused :: proc(t: ^testing.T) {
 	refused(t, home) // a file that exists under an unsafe HOME is never ignored
 	posix.chmod(chome, {.IRUSR, .IWUSR, .IXUSR})
 	testing.expect_value(t, bytes_of(file_path(home)), "format=noko-models-1\nrevision=1\nroute=codex\nuser=fake-a\n")
+
+	replaced_reads_are_complete_or_busy(t)
+}
+
+// A change made right after a read opened the file, before it inspects it.
+@(private = "file")
+Swap :: enum u8 {
+	Once, // one atomic replacement
+	Always, // a replacement on every attempt
+	Hard_Link, // a second name for the open file
+	Symlink, // the file is moved aside and the name links back to it
+	Unlinked_Symlink, // the file is unlinked and the name links elsewhere
+	Moved_Aside, // the file is moved aside and another takes the name
+	Unsafe, // a replacement another user could read
+}
+
+@(private = "file")
+Swapper :: struct {
+	t:    ^testing.T, // lifetime: the running test
+	home: string, // lifetime: the temporary allocator of the running test
+	swap: Swap,
+	hits: int,
+}
+
+@(private = "file")
+swap_opened :: proc(data: rawptr) {
+	s := cast(^Swapper)data
+	s.hits += 1
+	path := strings.clone_to_cstring(file_path(s.home), context.temp_allocator)
+	other := strings.clone_to_cstring(strings.concatenate({s.home, "/other"}, context.temp_allocator), context.temp_allocator)
+	switch s.swap {
+	case .Once, .Always:
+		if s.swap == .Always || s.hits == 1 {
+			status, _ := put(s.home, "fake-b")
+			testing.expect_value(s.t, status, Status.Ready)
+		}
+	case .Hard_Link:
+		testing.expect(s.t, i32(posix.link(path, other)) == 0)
+	case .Symlink:
+		testing.expect(s.t, i32(posix.rename(path, other)) == 0)
+		testing.expect(s.t, i32(posix.symlink(other, path)) == 0)
+	case .Unlinked_Symlink:
+		copied := bytes_of(file_path(s.home))
+		testing.expect(s.t, os.write_entire_file(string(other), transmute([]u8)copied) == nil)
+		testing.expect(s.t, posix.chmod(other, {.IRUSR, .IWUSR}) == .OK)
+		testing.expect(s.t, i32(posix.unlink(path)) == 0)
+		testing.expect(s.t, i32(posix.symlink(other, path)) == 0)
+	case .Moved_Aside:
+		if s.hits == 1 {
+			// The writer finds no file and publishes a first revision.
+			testing.expect(s.t, i32(posix.rename(path, other)) == 0)
+			status, _ := put(s.home, "fake-b")
+			testing.expect_value(s.t, status, Status.Ready)
+		}
+	case .Unsafe:
+		if s.hits == 1 {
+			// A new inode takes the name, with a group readable mode.
+			status, _ := put(s.home, "fake-b")
+			testing.expect_value(s.t, status, Status.Ready)
+			testing.expect(s.t, posix.chmod(path, {.IRUSR, .IWUSR, .IRGRP}) == .OK)
+		}
+	}
+}
+
+@(private = "file")
+replaced_reads_are_complete_or_busy :: proc(t: ^testing.T) {
+	for swap in Swap {
+		home := fixture(t)
+		defer remove_tree(home)
+		status, _ := put(home, "fake-a")
+		testing.expect_value(t, status, Status.Ready)
+		s := Swapper{t = t, home = home, swap = swap}
+		config, got := load_hooked(home, {&s, swap_opened}, context.temp_allocator)
+		switch swap {
+		case .Once:
+			testing.expect_value(t, s.hits, 2)
+			testing.expect_value(t, got, Status.Ready)
+			testing.expect(t, config.revision == 2 && config.routes[.Codex].user == "fake-b")
+		case .Always:
+			testing.expect_value(t, s.hits, READ_ATTEMPTS)
+			testing.expect_value(t, got, Status.Busy)
+			testing.expect_value(t, config.revision, 0)
+		case .Hard_Link, .Symlink, .Unlinked_Symlink:
+			testing.expect_value(t, s.hits, 1)
+			testing.expect_value(t, got, Status.Unsafe)
+			testing.expect_value(t, config.revision, 0)
+		case .Moved_Aside:
+			testing.expect_value(t, s.hits, 2)
+			testing.expect_value(t, got, Status.Ready)
+			testing.expect(t, config.revision == 1 && config.routes[.Codex].user == "fake-b")
+		case .Unsafe:
+			testing.expect_value(t, s.hits, 2)
+			testing.expect_value(t, got, Status.Unsafe)
+		}
+	}
 }
 
 @(test)

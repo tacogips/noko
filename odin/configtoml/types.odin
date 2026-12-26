@@ -146,6 +146,8 @@ Write_Error :: enum u8 {
 	Already_Exists,
 	Inadmissible_Target,
 	Io,
+	Busy, // another writer held the guard until the deadline; nothing changed
+	Unconfirmed, // the new file is in place, but syncing or releasing it failed
 }
 
 write_error_name :: proc(e: Write_Error) -> string {
@@ -154,6 +156,8 @@ write_error_name :: proc(e: Write_Error) -> string {
 	case .Already_Exists: return "already_exists"
 	case .Inadmissible_Target: return "inadmissible_target"
 	case .Io: return "io_error"
+	case .Busy: return "busy"
+	case .Unconfirmed: return "write_unconfirmed"
 	}
 	return "io_error"
 }
@@ -164,6 +168,8 @@ write_error_message :: proc(e: Write_Error) -> string {
 	case .Already_Exists: return "configuration file already exists (pass --force to overwrite)"
 	case .Inadmissible_Target: return "refusing to overwrite inadmissible configuration path"
 	case .Io: return "failed writing configuration"
+	case .Busy: return "another writer is holding the configuration; nothing was changed"
+	case .Unconfirmed: return "configuration was replaced, but syncing or releasing it failed; check it with `noko config validate`"
 	}
 	return ""
 }
@@ -172,7 +178,8 @@ Set_Status :: enum u8 {
 	Updated,
 	Usage, // unknown key or invalid value
 	Corrupt_Existing,
-	Write_Failed,
+	Write_Failed, // the file keeps its old bytes
+	Write_Unconfirmed, // the new bytes are visible, see Write_Error.Unconfirmed
 }
 
 Set_Result :: struct {

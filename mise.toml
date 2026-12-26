@@ -2041,11 +2041,18 @@ sh tests/local_package_contracts/gate.sh
 
 [tasks."verify:workflow-copy"]
 description = "Verify noko workflow checkout and create: package boundaries, private import probe, Lean, Quint replay with targeted mutants, checked native tests, publisher fault consumer and real debug and speed CLIs over private catalogs"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
+. scripts/check-modes.sh
 python -B odin/workflowcopy/check.py
+# The release order and output order of the command itself.
+for mode in $check_modes; do
+  out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES=main.workflow_copy_cleanup_failures_are_diagnosed_once -out:"$RAVEN_RUN_DIR/copy-cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 1 test"
+done
 '''
 
 [tasks."verify:container-registry"]

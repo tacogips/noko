@@ -68,6 +68,64 @@ config_file_execution_fails_closed_on_the_locator :: proc(t: ^testing.T) {
 	refused_path_storage_fails_the_command(t)
 	refused_show_output_prints_nothing(t)
 	refused_template_creates_nothing(t)
+	unreadable_path_claims_nothing(t)
+	late_write_errors_are_not_refusals(t)
+}
+
+// A probe that cannot inspect the path gives no JSON claim; the plain path still
+// works and needs no probe.
+@(private = "file")
+unreadable_path_claims_nothing :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	denied :: proc(path: string, allocator: mem.Allocator) -> ct.Probe {return ct.probe_of(13)} // EACCES
+	broken :: proc(path: string, allocator: mem.Allocator) -> ct.Probe {return ct.probe_of(5)} // EIO
+	absent :: proc(path: string, allocator: mem.Allocator) -> ct.Probe {return ct.probe_of(20)} // ENOTDIR
+	for probe in ([]proc(path: string, allocator: mem.Allocator) -> ct.Probe{denied, broken}) {
+		r := config_file_execute({sub = .Path, alternate_output = true, probe = probe}, ABSENT_XDG, ABSENT_HOME, a)
+		testing.expect_value(t, r.code, 1)
+		testing.expect_value(t, r.out, "")
+		testing.expect_value(t, r.err, "noko: error: the configuration path cannot be inspected\n")
+		plain := config_file_execute({sub = .Path, probe = probe}, ABSENT_XDG, ABSENT_HOME, a)
+		testing.expect_value(t, plain.code, 0)
+		testing.expect_value(t, plain.out, "/nonexistent-noko-test/noko/config.toml\n")
+	}
+	r := config_file_execute({sub = .Path, alternate_output = true, probe = absent}, ABSENT_XDG, ABSENT_HOME, a)
+	testing.expect_value(t, r.code, 0)
+	testing.expect_value(t, r.out, `{"path":"/nonexistent-noko-test/noko/config.toml","source":"xdg","exists":false}` + "\n")
+}
+
+// A replaced but unconfirmed file is told apart from a refusal before the rename,
+// in both commands and both formats.
+@(private = "file")
+late_write_errors_are_not_refusals :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+	loc := ct.Location{path = "/x/config.toml"}
+
+	init := Config_Command{sub = .Init, alternate_output = true}
+	late := config_init_reply(init, loc, .Unconfirmed)
+	testing.expect_value(t, late.code, 1)
+	testing.expect(t, strings.contains(late.out, `"error":"write_unconfirmed"`))
+	testing.expect(t, strings.contains(late.out, "was replaced"))
+	early := config_init_reply(init, loc, .Io)
+	testing.expect(t, strings.contains(early.out, `"error":"io_error"`) && !strings.contains(early.out, "was replaced"))
+	text := config_init_reply({sub = .Init}, loc, .Unconfirmed)
+	testing.expect(t, text.code == 1 && text.out == "" && strings.contains(text.err, "was replaced"))
+
+	set := Config_Command{sub = .Set, alternate_output = true, key = "tools.git_executable"}
+	unconfirmed := ct.Set_Result{status = .Write_Unconfirmed, message = ct.write_error_message(.Unconfirmed)}
+	late = config_set_reply(set, loc, unconfirmed)
+	testing.expect_value(t, late.code, 1)
+	testing.expect(t, strings.contains(late.out, `"error":"write_unconfirmed"`) && strings.contains(late.out, `"updated":false`))
+	early = config_set_reply(set, loc, {status = .Write_Failed, message = ct.write_error_message(.Io)})
+	testing.expect(t, strings.contains(early.out, `"error":"config_error"`))
+	text = config_set_reply({sub = .Set}, loc, unconfirmed)
+	testing.expect(t, text.code == 1 && text.out == "" && strings.contains(text.err, "was replaced"))
 }
 
 // Refuses the allocation numbered skip, from zero, that the named procedure asks
@@ -143,7 +201,8 @@ refused_path_storage_fails_the_command :: proc(t: ^testing.T) {
 	// Both locator alternatives, the path probe and each of the four defaults.
 	expect_refused(t, {sub = .Path}, ABSENT_XDG, ABSENT_HOME, "join_path", 0)
 	expect_refused(t, {sub = .Path}, "", ABSENT_HOME, "join_path", 0)
-	expect_refused(t, {sub = .Path}, ABSENT_XDG, ABSENT_HOME, "lstat_path", 0)
+	// Only the JSON reply looks at the path.
+	expect_refused(t, {sub = .Path, alternate_output = true}, ABSENT_XDG, ABSENT_HOME, "lstat_path", 0)
 	for ordinal in 1 ..= 4 {
 		expect_refused(t, {sub = .Validate}, ABSENT_XDG, ABSENT_HOME, "join_path", ordinal)
 	}
@@ -277,8 +336,7 @@ refused_template_creates_nothing :: proc(t: ^testing.T) {
 	parent := strings.concatenate({home, "/.config"}, a)
 	for unsupported in ([]bool{false, true}) {
 		expect_refused(t, {sub = .Init}, "", home, "write_quoted", counter.seen - 1, true, unsupported)
-		found, asked := ct.path_exists(parent, a)
-		testing.expectf(t, asked && !found, "unsupported %v: the parent was created", unsupported)
+		testing.expectf(t, ct.path_exists(parent, a) == .Absent, "unsupported %v: the parent was created", unsupported)
 	}
 
 	SENTINEL :: "# keep\n"

@@ -17,6 +17,8 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+# Each fallback command runs in the foreground with this limit.
+LIMIT = 1800
 
 
 def unsafe_ancestor(path):
@@ -28,18 +30,19 @@ def unsafe_ancestor(path):
     return None
 
 
-def private_scratch(preferred):
+def private_scratch(preferred, run=subprocess.run, unsafe=unsafe_ancestor):
     """A new 0700 directory below preferred when that is private, else below the
-    per-user temporary directory. Only the new directory is removed at exit."""
+    per-user temporary directory. Only the new directory is removed at exit.
+    `run` and `unsafe` are replaced only by the controls of this function."""
     base = Path(os.path.realpath(preferred))
-    if unsafe_ancestor(base / "x") is not None:
-        user_tmp = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], check=True, stdout=subprocess.PIPE,
-                                  stdin=subprocess.DEVNULL, timeout=30).stdout.decode().strip()
+    if unsafe(base / "x") is not None:
+        user_tmp = run(["getconf", "DARWIN_USER_TEMP_DIR"], check=True, stdout=subprocess.PIPE,
+                       stdin=subprocess.DEVNULL, timeout=LIMIT).stdout.decode().strip()
         env = dict(os.environ, ODIN_BUILD_ROOT=os.path.join(os.path.realpath(user_tmp), "odin"))
-        found = subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / "odin_paths.py")], check=True, env=env,
-                               cwd=ROOT, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60)
+        found = run([sys.executable, "-B", str(ROOT / "scripts" / "odin_paths.py")], check=True, env=env,
+                    cwd=ROOT, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=LIMIT)
         base = Path(found.stdout.decode().strip())
-    offending = unsafe_ancestor(base / "x")
+    offending = unsafe(base / "x")
     if offending is not None:
         sys.exit(f"no private place for fixtures: {offending} is writable by others or has a foreign owner")
     path = Path(tempfile.mkdtemp(prefix="run.", dir=base)).resolve()

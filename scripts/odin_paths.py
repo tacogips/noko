@@ -10,11 +10,33 @@ def _root():
 
 
 def build_dir(package):
+    """The private directory of package in the build root.
+
+    Links in the configured root are followed. The hashed child is created and
+    opened relative to the held root and may not be a link, so the returned
+    path named that directory when it was checked. It does not pin later work.
+    """
     package = Path(package).resolve()
     name = package.stem if package.is_file() and package.suffix == ".odin" else package.name
     digest = sha256(os.fsencode(package)).hexdigest()[:12]
-    path = _root().resolve() / f"{name}-{digest}"
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root = _root().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    child = f"{name}-{digest}"
+    path = root / child
+    held = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        try:
+            os.mkdir(child, 0o700, dir_fd=held)
+        except FileExistsError:
+            pass
+        opened = os.open(child, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=held)
+        try:
+            if not os.path.samestat(os.fstat(opened), os.lstat(path)):
+                raise OSError(f"{path} changed while it was opened")
+        finally:
+            os.close(opened)
+    finally:
+        os.close(held)
     return path
 
 

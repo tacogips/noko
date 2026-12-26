@@ -92,6 +92,9 @@ LOCK_EX_NB :: 2 | 4
 LOCK_STEP_US :: 20_000
 @(private)
 LOCK_STEPS :: 100 // two seconds
+// Fresh opens of one read while writers replace the file.
+@(private)
+READ_ATTEMPTS :: 4
 
 @(private)
 acl_free_fd :: proc(fd: i32) -> bool {
@@ -103,14 +106,21 @@ acl_free_fd :: proc(fd: i32) -> bool {
 	return false
 }
 
-// A regular single-link private file of this user with no ACL.
+// A regular private file of this user with no ACL, whatever its link count.
 @(private)
-private_file :: proc(fd: i32) -> (st: posix.stat_t, ok: bool) {
+owned_private :: proc(fd: i32) -> (st: posix.stat_t, ok: bool) {
 	if posix.fstat(posix.FD(fd), &st) != .OK {
 		return st, false
 	}
 	mode := u32(transmute(posix._mode_t)st.st_mode)
-	return st, mode == 0o100600 && st.st_nlink == 1 && st.st_uid == posix.geteuid() && acl_free_fd(fd)
+	return st, mode == 0o100600 && st.st_uid == posix.geteuid() && acl_free_fd(fd)
+}
+
+// A regular single-link private file of this user with no ACL.
+@(private)
+private_file :: proc(fd: i32) -> (st: posix.stat_t, ok: bool) {
+	st, ok = owned_private(fd)
+	return st, ok && st.st_nlink == 1
 }
 
 @(private)
@@ -131,27 +141,67 @@ open_area :: proc(home: string, create: bool) -> (i32, Status) {
 	return -1, .IO
 }
 
-// The current config below an opened area. Absent is the empty config.
+// Lets a test act between the open of a read and its inspection.
 @(private)
-read_config :: proc(dir: i32, a: mem.Allocator) -> (mc.Config, Status) {
-	fd := i32(posix.openat(posix.FD(dir), FILE_NAME, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
-	if fd < 0 {
-		if c_errno()^ == ENOENT {
-			return {}, .Absent
+Read_Hook :: struct {
+	data:   rawptr, // lifetime: owned by the caller of the read, which outlives it
+	opened: proc(data: rawptr),
+}
+
+// The current config below an opened area. Absent is the empty config. When the
+// name holds another regular file after the open (a writer renamed over it),
+// the name is opened again, and Busy ends the attempts.
+@(private)
+read_config :: proc(dir: i32, a: mem.Allocator, hook := Read_Hook{}) -> (mc.Config, Status) {
+	for _ in 0 ..< READ_ATTEMPTS {
+		fd := i32(posix.openat(posix.FD(dir), FILE_NAME, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+		if fd < 0 {
+			if c_errno()^ == ENOENT {
+				return {}, .Absent
+			}
+			return {}, .Unsafe
 		}
-		return {}, .Unsafe
+		if hook.opened != nil {
+			hook.opened(hook.data)
+		}
+		config, status, replaced := read_opened(dir, fd, a)
+		posix.close(posix.FD(fd))
+		if !replaced {
+			return config, status
+		}
 	}
-	defer posix.close(posix.FD(fd))
-	st, ok := private_file(fd)
+	return {}, .Busy
+}
+
+// Inspect and parse the opened file. replaced asks for a fresh open.
+@(private)
+read_opened :: proc(dir, fd: i32, a: mem.Allocator) -> (config: mc.Config, status: Status, replaced: bool) {
+	st, ok := owned_private(fd)
 	if !ok {
-		return {}, .Unsafe
+		return {}, .Unsafe, false
+	}
+	if st.st_nlink > 1 {
+		return {}, .Unsafe, false
+	}
+	// A single link need not be this name: the file may have been moved aside.
+	named: posix.stat_t
+	if posix.fstatat(posix.FD(dir), FILE_NAME, &named, {.SYMLINK_NOFOLLOW}) != .OK ||
+	   u32(transmute(posix._mode_t)named.st_mode) & 0o170000 != 0o100000 {
+		return {}, .Unsafe, false
+	}
+	if !same_inode(st, named) {
+		// Another regular file holds the name: admit that one afresh.
+		return {}, .Busy, true
+	}
+	if st.st_nlink != 1 {
+		return {}, .Unsafe, false
 	}
 	if st.st_size < 0 || st.st_size > mc.MAX_FILE_BYTES {
-		return {}, .Corrupt
+		return {}, .Corrupt, false
 	}
 	data, err := make([]u8, int(st.st_size) + 1, a)
 	if err != nil {
-		return {}, .Memory
+		return {}, .Memory, false
 	}
 	got := 0
 	for got < len(data) {
@@ -164,20 +214,20 @@ read_config :: proc(dir: i32, a: mem.Allocator) -> (mc.Config, Status) {
 			if c_errno()^ == EINTR {
 				continue
 			}
-			return {}, .IO
+			return {}, .IO, false
 		}
 		got += int(n)
 	}
 	if got != int(st.st_size) {
-		return {}, .IO
+		return {}, .IO, false
 	}
-	config, why := mc.parse(data[:got], a)
+	parsed, why := mc.parse(data[:got], a)
 	switch why {
-	case .None: return config, .Ready
-	case .Memory: return {}, .Memory
+	case .None: return parsed, .Ready, false
+	case .Memory: return {}, .Memory, false
 	case .Corrupt, .Too_Large, .Bad_Model, .Empty, .Too_Many, .Bad_Default, .Exhausted:
 	}
-	return {}, .Corrupt
+	return {}, .Corrupt, false
 }
 
 // No entry at all at the file's path. An unsafe HOME then holds no config, so
@@ -204,6 +254,11 @@ nothing_there :: proc(home: string) -> bool {
 // Strings live in `a`, which the caller makes an arena. A missing file or
 // directory is Absent with the empty config. Nothing is created.
 load :: proc(home: string, a: mem.Allocator) -> (mc.Config, Status) {
+	return load_hooked(home, {}, a)
+}
+
+@(private)
+load_hooked :: proc(home: string, hook: Read_Hook, a: mem.Allocator) -> (mc.Config, Status) {
 	dir, status := open_area(home, false)
 	if status == .Unsafe && nothing_there(home) {
 		return {}, .Absent
@@ -212,7 +267,7 @@ load :: proc(home: string, a: mem.Allocator) -> (mc.Config, Status) {
 		return {}, status
 	}
 	defer posix.close(posix.FD(dir))
-	return read_config(dir, a)
+	return read_config(dir, a, hook)
 }
 
 @(private)

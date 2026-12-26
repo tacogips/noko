@@ -132,7 +132,7 @@ set_code :: proc(s: ^State, key, value: string) -> i64 {
 	switch ct.set_config_key(s.location, s.home, key, value, s.allocator).status {
 	case .Updated: return 0
 	case .Usage: return 2
-	case .Corrupt_Existing, .Write_Failed: return 1
+	case .Corrupt_Existing, .Write_Failed, .Write_Unconfirmed: return 1
 	}
 	return 1
 }
@@ -148,7 +148,7 @@ apply_step :: proc(s: ^State, act: Action) -> bool {
 	switch act.op {
 	case "path":
 		// The path command inspects the name only and always succeeds.
-		_, _ = ct.path_exists(s.location.path, s.allocator)
+		_ = ct.path_exists(s.location.path, s.allocator)
 		s.code = 0
 	case "validate", "show": s.code = admitted_code(s)
 	case "init_no_force": s.code = write_code(s, false)

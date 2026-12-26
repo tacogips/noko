@@ -7,6 +7,7 @@ import "core:mem"
 import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
+import "core:time"
 import "core:unicode/utf8"
 
 foreign import configtoml_libc "system:c"
@@ -41,6 +42,11 @@ ENOTDIR :: 20
 RENAME_EXCL :: 4
 @(private)
 TEMP_ATTEMPTS :: 8
+// How long a writer waits for the guard, and the longest wait between attempts.
+@(private)
+LOCK_LIMIT :: 10 * time.Second
+@(private)
+LOCK_PAUSE_MAX :: 50 * time.Millisecond
 // Fresh opens of one admission while other writers replace the file.
 @(private)
 ADMIT_ATTEMPTS :: 4
@@ -84,11 +90,28 @@ lstat_path :: proc(path: string, allocator: mem.Allocator) -> (m: Meta, err: i32
 	return meta_of(s), 0
 }
 
-// Does anything, of any type, have this name? ok is false when that could not be
-// asked, and then exists says nothing.
-path_exists :: proc(path: string, allocator: mem.Allocator) -> (exists, ok: bool) {
+// What one look at a name answered. A link is Present, also a dangling one.
+Probe :: enum u8 {
+	Unreadable, // the name could not be inspected, so nothing is claimed
+	Out_Of_Memory,
+	Absent,
+	Present,
+}
+
+// The answer for the errno of an lstat, 0 meaning it succeeded.
+probe_of :: proc(err: i32) -> Probe {
+	switch err {
+	case 0: return .Present
+	case ENOENT, ENOTDIR: return .Absent
+	case ENOMEM: return .Out_Of_Memory
+	}
+	return .Unreadable
+}
+
+// Does anything, of any type, have this name?
+path_exists :: proc(path: string, allocator: mem.Allocator) -> Probe {
 	_, err := lstat_path(path, allocator)
-	return err == 0, err != ENOMEM
+	return probe_of(err)
 }
 
 @(private)
@@ -336,34 +359,86 @@ write_config_atomic :: proc(location: Location, content: string, force: bool, al
 write_config_atomic_hooked :: proc(location: Location, content: string, force: bool, hook: Write_Hook, allocator: mem.Allocator) -> Write_Error {
 	dir, leaf, error := open_guarded_parent(location.path, hook, allocator)
 	if error != .None {return error}
-	defer close_fd(dir) // releases the guard
 	reach(hook, .Locked)
-	return publish_guarded(dir, leaf, content, force, hook, allocator)
+	result := publish_guarded(dir, leaf, content, force, hook, allocator)
+	// Closing releases the guard. A refusal keeps its own error.
+	if !close_handle(hook, dir, .Guard) && result == .None {return .Unconfirmed}
+	return result
 }
 
 // Open, creating as needed, the private parent directory and hold its exclusive
 // guard. Every writer takes it, so admission through parent sync cannot
 // interleave between cooperating writers. Closing dir releases the guard. The
 // guard is on the directory because the file itself is replaced by a rename.
+// The wait for another writer ends after LOCK_LIMIT.
 @(private)
 open_guarded_parent :: proc(path: string, hook: Write_Hook, allocator: mem.Allocator) -> (dir: i32, leaf: cstring, error: Write_Error) {
 	fd, name, werr := open_parent(path, true, allocator)
 	if werr != .None {return -1, nil, .Inadmissible_Target}
 	keep := false
-	defer if !keep {close_fd(fd)}
+	defer if !keep {_ = close_handle(hook, fd, .Guard)}
 	ds: posix.stat_t
 	if posix.fstat(posix.FD(fd), &ds) != .OK {return -1, nil, .Inadmissible_Target}
 	dm := meta_of(ds)
 	if dm.uid != u32(posix.geteuid()) || dm.mode & 0o777 != 0o700 {return -1, nil, .Inadmissible_Target}
-	if ct_flock(fd, LOCK_EXCLUSIVE | LOCK_NONBLOCK) != 0 {
-		if err := ct_errno()^; err != EWOULDBLOCK && err != EINTR {return -1, nil, .Io}
-		reach(hook, .Contended)
-		for ct_flock(fd, LOCK_EXCLUSIVE) != 0 {
-			if ct_errno()^ != EINTR {return -1, nil, .Io}
-		}
-	}
+	if taken := take_guard(fd, hook); taken != .None {return -1, nil, taken}
 	keep = true
 	return fd, name, .None
+}
+
+// Only nonblocking attempts, with a doubling pause between them. One monotonic
+// deadline covers pauses, interrupted calls and the successful call itself: a
+// guard obtained at or after it is Busy, and closing fd releases it.
+@(private)
+take_guard :: proc(fd: i32, hook: Write_Hook) -> Write_Error {
+	start := time.tick_now()
+	pause := time.Millisecond
+	contended := false
+	for {
+		if guard_waited(hook, start) >= LOCK_LIMIT {return .Busy}
+		err := try_lock(hook, fd, LOCK_EXCLUSIVE | LOCK_NONBLOCK)
+		if err == 0 {return .Busy if guard_waited(hook, start) >= LOCK_LIMIT else .None}
+		if err != EWOULDBLOCK && err != EINTR {return .Io}
+		if err == EWOULDBLOCK && !contended {
+			contended = true
+			reach(hook, .Contended)
+		}
+		remaining := LOCK_LIMIT - guard_waited(hook, start)
+		if remaining <= 0 {return .Busy}
+		duration := min(pause, remaining)
+		if hook.pause != nil {
+			hook.pause(hook.data, duration)
+		} else {
+			time.sleep(duration)
+		}
+		pause = min(pause * 2, LOCK_PAUSE_MAX)
+	}
+}
+
+@(private)
+guard_waited :: proc(hook: Write_Hook, start: time.Tick) -> time.Duration {
+	if hook.elapsed != nil {return hook.elapsed(hook.data)}
+	return time.tick_since(start)
+}
+
+// The errno of one flock call, 0 when it succeeded.
+@(private)
+try_lock :: proc(hook: Write_Hook, fd, operation: i32) -> i32 {
+	if hook.lock != nil {return hook.lock(hook.data, fd, operation)}
+	return 0 if ct_flock(fd, operation) == 0 else ct_errno()^
+}
+
+@(private)
+sync_handle :: proc(hook: Write_Hook, fd: i32, handle: Write_Handle) -> bool {
+	if hook.sync != nil {return hook.sync(hook.data, fd, handle)}
+	return posix.fsync(posix.FD(fd)) == .OK
+}
+
+// One close. It is never retried: the descriptor is gone either way.
+@(private)
+close_handle :: proc(hook: Write_Hook, fd: i32, handle: Write_Handle) -> bool {
+	if hook.close != nil {return hook.close(hook.data, fd, handle)}
+	return posix.close(posix.FD(fd)) == .OK
 }
 
 // The caller holds the guard of dir.
@@ -388,16 +463,29 @@ publish_guarded :: proc(dir: i32, leaf: cstring, content: string, force: bool, h
 		pid_buf, seq_buf: [32]u8
 		pid := strconv.write_int(pid_buf[:], i64(posix.getpid()), 10)
 		seq := strconv.write_int(seq_buf[:], i64(attempt), 10)
-		temp = strings.clone_to_cstring(strings.concatenate({".noko-config.", pid, ".", seq}, allocator), allocator)
+		PREFIX :: ".noko-config."
+		name, name_err := strings.concatenate({PREFIX, pid, ".", seq}, allocator)
+		if name_err != nil || len(name) != len(PREFIX) + len(pid) + 1 + len(seq) {return .Io}
+		copied, copy_err := strings.clone_to_cstring(name, allocator)
+		if copy_err != nil || copied == nil {return .Io}
+		temp = copied
+		reach(hook, .Staging)
 		fd = i32(posix.openat(posix.FD(dir), temp, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600)))
 		if fd >= 0 || ct_errno()^ != EEXIST {break}
 	}
 	if fd < 0 {return .Io}
-	defer close_fd(fd)
+	open := true
 	published := false
-	defer if !published {_ = posix.unlinkat(posix.FD(dir), temp, {})}
+	defer {
+		if open {close_fd(fd)}
+		if !published {_ = posix.unlinkat(posix.FD(dir), temp, {})}
+	}
+	reach(hook, .Staged)
 	if posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o600)) != .OK {return .Io}
-	if !write_all_fd(fd, transmute([]u8)content) || posix.fsync(posix.FD(fd)) != .OK {return .Io}
+	if !write_all_fd(fd, transmute([]u8)content) || !sync_handle(hook, fd, .Stage) {return .Io}
+	// A close that reports an error may have lost bytes, so it stops the rename.
+	open = false
+	if !close_handle(hook, fd, .Stage) {return .Io}
 	if !exists {
 		// A file that appeared since the check is never replaced.
 		if ct_renameatx(dir, temp, dir, leaf, RENAME_EXCL) != 0 {
@@ -408,7 +496,8 @@ publish_guarded :: proc(dir: i32, leaf: cstring, content: string, force: bool, h
 	}
 	published = true
 	reach(hook, .Renamed)
-	if posix.fsync(posix.FD(dir)) != .OK {return .Io}
+	// The new bytes are visible from here on.
+	if !sync_handle(hook, dir, .Guard) {return .Unconfirmed}
 	return .None
 }
 
@@ -419,13 +508,28 @@ Write_Stage :: enum u8 {
 	Admitted, // the edit passed preflight, nothing is locked or created
 	Contended, // another writer holds the parent guard
 	Locked, // the guard is held, the target is not yet replaced
+	Staging, // a stage name is about to be opened
+	Staged, // a stage file was opened
 	Renamed, // the target is replaced, the parent is not yet synced
+}
+
+// The two descriptors a write releases.
+@(private)
+Write_Handle :: enum u8 {
+	Stage,
+	Guard, // the parent directory
 }
 
 @(private)
 Write_Hook :: struct {
-	data: rawptr, // lifetime: owned by the caller of the hooked write, which outlives the call
-	call: proc(data: rawptr, stage: Write_Stage),
+	data:    rawptr, // lifetime: owned by the caller of the hooked write, which outlives the call
+	call:    proc(data: rawptr, stage: Write_Stage),
+	// Each replaces one system call in a test. A nil procedure is the real call.
+	lock:    proc(data: rawptr, fd, operation: i32) -> i32, // errno, 0 on success
+	elapsed: proc(data: rawptr) -> time.Duration, // since the first attempt
+	pause:   proc(data: rawptr, duration: time.Duration),
+	sync:    proc(data: rawptr, fd: i32, handle: Write_Handle) -> bool,
+	close:   proc(data: rawptr, fd: i32, handle: Write_Handle) -> bool,
 }
 
 @(private)
@@ -450,7 +554,17 @@ set_config_key_hooked :: proc(location: Location, home, key, value: string, hook
 
 	dir, leaf, error := open_guarded_parent(location.path, hook, allocator)
 	if error != .None {return {status = .Write_Failed, message = write_error_message(error)}}
-	defer close_fd(dir) // releases the guard
+	result := set_guarded(dir, leaf, location, home, found_key, value, hook, allocator)
+	// Closing releases the guard. A refusal keeps its own message.
+	if !close_handle(hook, dir, .Guard) && result.status == .Updated {
+		return {status = .Write_Unconfirmed, message = write_error_message(.Unconfirmed)}
+	}
+	return result
+}
+
+// Read, edit and publish while the caller holds the guard of dir.
+@(private)
+set_guarded :: proc(dir: i32, leaf: cstring, location: Location, home: string, found_key: Set_Key, value: string, hook: Write_Hook, allocator: mem.Allocator) -> Set_Result {
 	// Another writer may have published since the preflight: edit what is there now.
 	current: Admission
 	named: posix.stat_t
@@ -469,7 +583,8 @@ set_config_key_hooked :: proc(location: Location, home, key, value: string, hook
 	if result.status != .Updated {return result}
 	reach(hook, .Locked)
 	if e := publish_guarded(dir, leaf, rendered, true, hook, allocator); e != .None {
-		return {status = .Write_Failed, message = write_error_message(e)}
+		status := Set_Status.Write_Unconfirmed if e == .Unconfirmed else Set_Status.Write_Failed
+		return {status = status, message = write_error_message(e)}
 	}
 	return result
 }

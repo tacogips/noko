@@ -98,7 +98,7 @@ Every subcommand supports both `--output VAL` and `--output=VAL`. Duplicate `--o
 
 | Subcommand | Flags | Default output | Exit codes |
 | --- | --- | --- | --- |
-| `path` | `--output text\|json` | `text` | `0` ok, `2` usage or invalid locator |
+| `path` | `--output text\|json` | `text` | `0` ok, `1` JSON and the path cannot be inspected, `2` usage or invalid locator |
 | `validate` | `--output text\|json` | `text` | `0` absent or valid, `1` invalid, `2` usage or invalid locator |
 | `show` | `--effective`, `--output toml\|json` | `toml` | `0` ok, `1` invalid or unreadable, `2` usage or invalid locator |
 | `init` | `--force`, `--output text\|json` | `text` | `0` written, `1` exists or inadmissible or I/O error, `2` usage or invalid locator |
@@ -106,7 +106,7 @@ Every subcommand supports both `--output VAL` and `--output=VAL`. Duplicate `--o
 
 Exact output shapes match `a5e62e1a:src/commands/config.rs`.
 
-* `path` runs the locator and non-following `lstat` only, so a corrupt or loose file still exits 0. Text prints `<path>\n`. JSON prints `{"path":"...","source":"xdg"|"home","exists":true|false}\n`.
+* `path` runs the locator. Text prints `<path>\n` without inspecting it. JSON also runs a non-following `lstat`, so a corrupt or loose file still exits 0. `exists` is false only for `ENOENT` or `ENOTDIR` and true for any name, a dangling link included. Any other inspection error exits 1 with no stdout. JSON prints `{"path":"...","source":"xdg"|"home","exists":true|false}\n`.
 * `validate` runs Stage B admission. On valid or absent, text prints `valid: <path>\n` or `valid (using defaults; <path> does not exist)\n`, and JSON prints `{"valid":true,"path":"...","source":"...","exists":...,"errors":[]}\n`. On invalid, text writes the error to stderr, and JSON writes `{"valid":false,"path":"...","source":"...","exists":...,"errors":[{"kind":"...","path":"...","message":"..."}]}\n` to stdout and exits 1.
 * `show` requires Stage B admission to succeed, else writes the error to stderr and exits 1. With `--effective`, both `toml` and `json` render the admitted `RuntimeConfig` (`paths` with nested `default_container`, and `plugin_catalog`). Without `--effective` and when absent, `toml` prints `# <path> does not exist; using defaults\n` and `json` prints `{"path":"...","exists":false,"config":{}}\n`. Without `--effective` and when present, `toml` outputs the validated persisted TOML text and `json` renders the parsed TOML document as JSON.
 * `init` renders the default template with `[paths]` anchored to `$HOME` and calls atomic 0600 write.
@@ -114,7 +114,8 @@ Exact output shapes match `a5e62e1a:src/commands/config.rs`.
   * On the pinned parent directory descriptor, `fstatat(..., AT_SYMLINK_NOFOLLOW)` inspects `config.toml`. If present and not a regular single-link file owned by `geteuid()`, `init` refuses with `inadmissible_target` even when `--force` is set, leaving any symlink and its target untouched.
   * If present as an owner-owned single-link regular file and `--force` is false, `init` refuses with `already_exists`.
   * If absent, or present as an owner-owned single-link regular file (including corrupt TOML or loose 0644 mode) with `--force` true, `init` creates a unique `0600` temp file in the same parent directory (`O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY | O_CLOEXEC`), writes all bytes, `fsync`s the temp file, `renameat`s it into `config.toml`, and `fsync`s the parent directory.
-  * Text prints `initialized <path>\n` on success or stderr on failure. JSON prints `{"initialized":true,"path":"...","source":"...","forced":...}\n` on success or `{"initialized":false,"path":"...","error":"already_exists"|"inadmissible_target"|"io_error","message":"..."}\n` on failure.
+  * Text prints `initialized <path>\n` on success or stderr on failure. JSON prints `{"initialized":true,"path":"...","source":"...","forced":...}\n` on success or `{"initialized":false,"path":"...","error":"already_exists"|"inadmissible_target"|"io_error"|"busy"|"write_unconfirmed","message":"..."}\n` on failure. `write_unconfirmed` is the one failure where `config.toml` already holds the new bytes: the directory sync or the guard release failed after the rename. It is not retried.
+  * `init` and `set` take an exclusive guard on the parent directory with nonblocking attempts for at most 10 seconds, then fail with `busy` and change nothing. A failed close of the synced temp file stops before the rename.
 * `set` accepts only the 10 allowlisted dotted keys.
   1. `paths.database`
   2. `paths.artifact_root`
@@ -129,6 +130,7 @@ Exact output shapes match `a5e62e1a:src/commands/config.rs`.
 * `set` rejects unknown keys with exit 2 (`invalid_value` in JSON). It runs Stage B admission on the existing file first. An `Invalid` existing file is refused with exit 1 (`config_error` in JSON) without touching disk. An absent file starts from an empty TOML table, while a valid file loads its parsed table preserving all unrelated sections and keys.
 * Clearing with an empty value `""` is rejected with exit 2 for the four required `paths.*` keys and removes the key for the six optional keys (`plugin.catalog.url`, `tools.*`, `sandbox.default_container.*`).
 * After mutating the in-memory table, `set` renders the TOML and runs full `parse_and_validate_toml` before writing anything. Any validation error exits 2 (`invalid_value` in JSON) and leaves disk untouched. Valid output is written via atomic 0600 write.
+* A write failure before the rename is `config_error` in JSON. A replaced file that could not be confirmed is `write_unconfirmed`, as for `init`.
 * On success, text prints `updated <key> in <path>\n` and JSON prints `{"updated":true,"key":"...","path":"...","effective":{...}}\n`.
 
 ## Formal proofs and Quint replay

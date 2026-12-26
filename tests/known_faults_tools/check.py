@@ -5,6 +5,7 @@ without repeating those gates. Every case runs, one line each, and any failure
 exits 1. Run inside `raven builds run`: the gmail runners are built here.
 """
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 import importlib.util
 import json
 import os
@@ -18,6 +19,8 @@ sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
 
 TIMEOUT = 1800
+# Parts that may run at once.
+WORKERS = 2
 PROOF = ROOT / "odin/storage/proofs/Storage.lean"
 MODEL = ROOT / "odin/connectors/gmail/model.qnt"
 
@@ -164,13 +167,8 @@ def gmail_runners(noko, scratch):
     print("ok: A14 the shrinker stops at the first denied action", flush=True)
 
 
-def main():
-    if len(sys.argv) != 3:
-        sys.exit(__doc__)
-    noko = Path(sys.argv[1]).resolve(strict=True)
-    scratch = Path(os.path.realpath(sys.argv[2]))
-    os.chdir(ROOT)
-
+def run_parts(parts, noko, scratch, executor=ThreadPoolExecutor):
+    """Every part once, at most WORKERS at a time; the failures in part order."""
     def part(run):
         try:
             run(noko, scratch)
@@ -178,10 +176,138 @@ def main():
         except (Exception, SystemExit) as error:
             return f"{run.__name__}: {error!r}" if not str(error) else f"{run.__name__}: {error}"
 
+    with executor(WORKERS) as pool:
+        return [p for p in pool.map(part, parts) if p]
+
+
+class RecordingExecutor:
+    """A real pool that records the slots asked for and refuses a third."""
+
+    def __init__(self, asked):
+        self.asked = asked
+
+    def __call__(self, workers):
+        self.asked.append(workers)
+        require(workers <= 2, f"{workers} slots asked for")
+        return ThreadPoolExecutor(workers)
+
+
+def scheduling_controls():
+    """Both real scheduling paths, with fake jobs."""
+    ran, asked = [], []
+
+    def job(number):
+        def run(noko, scratch):
+            ran.append(number)
+            if number == 1:
+                raise RuntimeError("planted")
+        run.__name__ = f"job{number}"
+        return run
+
+    problems = run_parts([job(n) for n in range(8)], None, None, RecordingExecutor(asked))
+    require(sorted(ran) == list(range(8)), f"parts lost or repeated a job: {sorted(ran)}")
+    require(problems == ["job1: planted"], f"parts reported {problems}")
+
+    mutations = load("mutations", ROOT / "tests/known_faults_tools/mutations.py")
+    edited = []
+
+    def control(item):
+        edited.append(item)
+        return "planted" if item[0] == 1 else None
+
+    problems = mutations.run_controls(control, "abcd", RecordingExecutor(asked))
+    require(sorted(edited) == [(1, "a"), (2, "b"), (3, "c"), (4, "d")], f"controls lost or repeated a job: {edited}")
+    require(problems == ["planted"], f"controls reported {problems}")
+    require(asked == [2, 2], f"slots asked for: {asked}")
+    print("ok: both pools hold two slots and run every job", flush=True)
+
+
+def fallback_controls(scratch):
+    """private_scratch with a fake command runner and a fake ancestor test."""
+    module = load("private_scratch", ROOT / "tests/private_scratch.py")
+    work = Path(os.path.realpath(private(scratch, "fallback")))
+    preferred, found, user_tmp = work / "preferred", work / "found", work / "user-tmp"
+    for directory in (preferred, found, user_tmp):
+        directory.mkdir(mode=0o700)
+    calls = []
+
+    def run(argv, **options):
+        calls.append((argv, options))
+        out = user_tmp if argv[0] == "getconf" else found
+        return subprocess.CompletedProcess(argv, 0, stdout=(str(out) + "\n").encode())
+
+    made = module.private_scratch(preferred, run=run, unsafe=lambda path: None)
+    require(not calls and made.parent == preferred, f"a safe base launched {len(calls)} commands, made {made}")
+
+    made = module.private_scratch(preferred, run=run,
+                                  unsafe=lambda path: path.parent if path.parent == preferred else None)
+    require(len(calls) == 2 and made.parent == found, f"fallback: {len(calls)} commands, made {made}")
+    require(all(options["timeout"] >= 1800 and options["check"] for _, options in calls),
+            f"fallback limits {[options['timeout'] for _, options in calls]}")
+    require(calls[1][1]["env"]["ODIN_BUILD_ROOT"] == str(user_tmp / "odin"),
+            f"fallback root {calls[1][1]['env'].get('ODIN_BUILD_ROOT')}")
+
+    before = sorted(found.iterdir())
+    try:
+        module.private_scratch(preferred, run=run, unsafe=lambda path: path.parent)
+    except SystemExit:
+        pass
+    else:
+        require(False, "an unsafe fallback was accepted")
+    require(sorted(found.iterdir()) == before, "an unsafe fallback created a directory")
+    print("ok: the scratch fallback keeps its limits and checks", flush=True)
+
+
+def linked_child_controls(scratch):
+    """odin_paths.py follows a linked root and refuses a linked checkout child."""
+    work = Path(os.path.realpath(private(scratch, "paths")))
+    checkout = os.path.realpath(ROOT)
+    name = f"{Path(checkout).name}-{sha256(os.fsencode(checkout)).hexdigest()[:12]}"
+
+    def paths(root, *args):
+        return subprocess.run([sys.executable, "-B", str(ROOT / "scripts/odin_paths.py"), *args], capture_output=True,
+                              text=True, timeout=TIMEOUT, env={**os.environ, "ODIN_BUILD_ROOT": str(root)})
+
+    real, link = work / "real", work / "link"
+    real.mkdir(mode=0o700)
+    link.symlink_to(real)
+    for turn in ("first creation", "existing child"):
+        for args, want in (([], real / name), (["--logical"], link / name)):
+            done = paths(link, *args)
+            require(done.returncode == 0 and done.stdout == f"{want}\n",
+                    f"{turn} {args}: {done.returncode} {done.stdout!r} {done.stderr!r}")
+        require((real / name).is_dir() and not (real / name).is_symlink(), f"{turn}: no real child")
+        require((real / name).stat().st_mode & 0o777 == 0o700, f"{turn}: child mode")
+
+    redirected, target = work / "redirected", work / "target"
+    redirected.mkdir(mode=0o700)
+    target.mkdir(mode=0o700)
+    (target / "sentinel").write_text("kept")
+    (redirected / name).symlink_to(target)
+    for args in ([], ["--logical"]):
+        done = paths(redirected, *args)
+        require(done.returncode == 1 and done.stdout == "",
+                f"linked child {args}: {done.returncode} {done.stdout!r} {done.stderr!r}")
+    require([p.name for p in target.iterdir()] == ["sentinel"] and (target / "sentinel").read_text() == "kept",
+            "linked child: the target changed")
+    require((redirected / name).is_symlink(), "linked child: the link was replaced")
+    print("ok: a linked checkout child is refused", flush=True)
+
+
+def main():
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    noko = Path(sys.argv[1]).resolve(strict=True)
+    scratch = Path(os.path.realpath(sys.argv[2]))
+    os.chdir(ROOT)
+    # These run alone, before the pool starts.
+    scheduling_controls()
+    fallback_controls(scratch)
+    linked_child_controls(scratch)
+
     parts = (guards, holes, registry_family, policy_family, cache_budget, copy_ancestor, publisher_ancestor,
              gmail_runners)
-    with ThreadPoolExecutor(3) as pool:
-        problems = [p for p in pool.map(part, parts) if p]
+    problems = run_parts(parts, noko, scratch)
     for problem in problems:
         print("FAIL " + problem)
     print(f"known tool faults: {len(parts)} parts, {len(problems)} failed")
