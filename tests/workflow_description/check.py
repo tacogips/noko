@@ -396,6 +396,17 @@ def check_launches(root):
     for tree in ("layout-control-tree", "layout-mutant-tree"):
         expected[(str(root / "good" / tree / "odin/catalog"), host)] = [(LAYOUT_TEST,)]
     require(test_launches(good.test_commands()) == expected, f"test launches {good.test_commands()}")
+    # Only a test binary gets a verdict: the consumer's output is the script's own,
+    # with the zero count that the script gives a program.
+    consumer = [root / "consumer-probe"]
+    plain = ScriptedTests(require, counts, says={"consumer-probe": "consumer ok\n"})
+    wrapped = scripted(says={"consumer-probe": "consumer ok\n"})
+    text = plain("consumer-probe", consumer)
+    require(wrapped("consumer-probe", consumer) == text == "consumer ok\nFinished 0 tests in 1ms.",
+            "a consumer was given a test verdict")
+    selected = [root / "layout-mutant-test", f"-tests:{LAYOUT_TEST}"]
+    for command in ([root / next(iter(counts))], selected):
+        require("successful." in scripted()(Path(command[0]).name, command), "a test binary was left without its verdict")
     for number, fault in enumerate(("build-layout-mutant", "selection")):
         (root / f"bad-{number}").mkdir()
         try:

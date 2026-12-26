@@ -24,6 +24,23 @@ _spec.loader.exec_module(edits)
 ROOT, RUN, require, run = edits.ROOT, edits.RUN, edits.require, edits.run
 request_id, document = edits.request_id, edits.document
 PRIVATE = ("plan_retention", "publish_retention", "apply_recorded_retention", "fence_retention", "check_fence")
+sys.path.append(str(ROOT / "tests"))
+from workflow_process import ScriptedTests, test_build, test_launches, test_run  # noqa: E402
+sys.path.append(str(ROOT / "tests" / "web_editor"))
+from judgments import Verdicts, one_summary, unit_controls  # noqa: E402
+
+# package, the tests selected at run time (none selects all), the exact count
+SUITES = (("odin/definitionretention", (), 4),
+          ("odin/catalog", tuple("catalog." + n for n in (
+              "retention_prune_keeps_base_cursor_and_recent_entries",
+              "retention_purge_removes_redo_and_refuses_without_effects",
+              "retention_batch_selects_active_workflows_atomically",
+              "retention_allocation_failure_writes_nothing",
+              "retention_after_ordinary_restore_sees_only_the_fresh_branch",
+              "retention_batch_skips_consolidated_sources",
+              "retention_keep_bounds_hold_past_nine_versions",
+              "retention_respects_selections_and_current_grants",
+              "retention_damaged_history_fails_closed")), 9))
 
 
 def boundaries():
@@ -39,26 +56,30 @@ def boundaries():
         require(f"'{name}' is not exported by 'catalog'" in out, f"private name {name} was not refused")
 
 
-def unit():
-    suites = (("odin/definitionretention", "", 4),
-              ("odin/catalog", ",".join("catalog." + n for n in (
-                  "retention_prune_keeps_base_cursor_and_recent_entries",
-                  "retention_purge_removes_redo_and_refuses_without_effects",
-                  "retention_batch_selects_active_workflows_atomically",
-                  "retention_allocation_failure_writes_nothing",
-                  "retention_after_ordinary_restore_sees_only_the_fresh_branch",
-                  "retention_batch_skips_consolidated_sources",
-                  "retention_keep_bounds_hold_past_nine_versions",
-                  "retention_respects_selections_and_current_grants",
-                  "retention_damaged_history_fails_closed")), 9))
+def unit(run=run, root=RUN):
     for mode in check_modes.select(("none", "speed")):
-        for package, names, count in suites:
+        for package, names, count in SUITES:
             label = f"retention-unit-{Path(package).name}-{mode}"
-            cmd = ["odin", "test", package, "-vet", f"-o:{mode}", *edits.MEMORY, f"-out:{RUN}/{label}"]
-            if names:
-                cmd.append(f"-define:ODIN_TEST_NAMES={names}")
-            out = run(label, cmd)
-            require(f"Finished {count} tests" in out, f"{label} did not run exactly {count} tests")
+            test_build(run, f"build-{label}", package, root / label, ["-vet", f"-o:{mode}", *edits.MEMORY])
+            text, _ = test_run(run, label, root / label, names, count)
+            require(one_summary(text, count), f"{label} did not run exactly {count} tests")
+
+
+def check_units():
+    """The unit stage launches the listed tests and refuses what it must, before
+    anything is compiled."""
+    modes = check_modes.select(("none", "speed"))
+    labels = [f"retention-unit-{Path(package).name}-{mode}" for mode in modes for package, _, _ in SUITES]
+    counts = {f"retention-unit-definitionretention-{mode}": 4 for mode in modes}
+
+    def scripted(**faults):
+        return Verdicts(ScriptedTests(require, counts, **faults))
+
+    expected = {(package, f"-o:{mode}"): [names] for mode in modes for package, names, _ in SUITES}
+    require([count for _, _, count in SUITES] == [4, 9] and
+            all(not names or len(names) == count for _, names, count in SUITES), "the suite counts changed")
+    unit_controls(require, lambda run: unit(run, RUN / "controls-retention"), scripted, expected, test_launches,
+                  labels)
 
 
 def model():
@@ -259,6 +280,7 @@ def processes():
 
 def main():
     os.chdir(ROOT)
+    check_units()
     boundaries()
     edits.lean("odin/definitionretention/proofs/Retention.lean", "DefinitionRetention", 8)
     unit()

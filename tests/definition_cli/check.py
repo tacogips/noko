@@ -24,6 +24,25 @@ _spec.loader.exec_module(edits)
 ROOT, RUN, require, run = edits.ROOT, edits.RUN, edits.require, edits.run
 request_id, document = edits.request_id, edits.document
 REPLAY = "tests/definition_cli/replay"
+sys.path.append(str(ROOT / "tests"))
+from workflow_process import ScriptedTests, test_build, test_launches, test_run  # noqa: E402
+sys.path.append(str(ROOT / "tests" / "web_editor"))
+from judgments import Verdicts, one_summary, unit_controls  # noqa: E402
+
+# package, the tests selected at run time (none selects all), the exact count, extra vet flags
+SUITES = (("odin/definitioncli", (), 5, ()),
+          ("odin/catalog", tuple("catalog." + n for n in (
+              "definition_cli_history_spans_edits_navigation_and_ordinary_publications",
+              "definition_cli_retention_records_one_or_two_revisions",
+              "definition_cli_previews_and_refusals_write_nothing",
+              "definition_cli_allocation_failure_writes_nothing",
+              "definition_cli_history_reports_exhausted_memory",
+              "definition_cli_ownership_activation_and_deletion_are_enforced",
+              "definition_cli_live_selection_fences_the_trimming_publish")), 7, ()),
+          ("odin/cmd/noko", tuple("main." + n for n in (
+              "definition_cli_dispatch_claims_only_its_words",
+              "definition_cli_paths_collapse_and_refuse_parents",
+              "lifecycle_dispatch_takes_exact_words_only")), 3, ("-vet-packages:main",)))
 
 
 def boundaries():
@@ -36,30 +55,30 @@ def boundaries():
                             "odin/catalog", "--forbid", "odin/cmd"])
 
 
-def unit():
-    suites = (("odin/definitioncli", "", 5),
-              ("odin/catalog", ",".join("catalog." + n for n in (
-                  "definition_cli_history_spans_edits_navigation_and_ordinary_publications",
-                  "definition_cli_retention_records_one_or_two_revisions",
-                  "definition_cli_previews_and_refusals_write_nothing",
-                  "definition_cli_allocation_failure_writes_nothing",
-                  "definition_cli_history_reports_exhausted_memory",
-                  "definition_cli_ownership_activation_and_deletion_are_enforced",
-                  "definition_cli_live_selection_fences_the_trimming_publish")), 7),
-              ("odin/cmd/noko", ",".join("main." + n for n in (
-                  "definition_cli_dispatch_claims_only_its_words",
-                  "definition_cli_paths_collapse_and_refuse_parents",
-                  "lifecycle_dispatch_takes_exact_words_only")), 3))
+def unit(run=run, root=RUN):
     for mode in check_modes.select(("none", "speed")):
-        for package, names, count in suites:
+        for package, names, count, extra in SUITES:
             label = f"cli-unit-{Path(package).name}-{mode}"
-            cmd = ["odin", "test", package, "-vet", f"-o:{mode}", *edits.MEMORY, f"-out:{RUN}/{label}"]
-            if package == "odin/cmd/noko":
-                cmd.append("-vet-packages:main")
-            if names:
-                cmd.append(f"-define:ODIN_TEST_NAMES={names}")
-            out = run(label, cmd)
-            require(f"Finished {count} tests" in out, f"{label} did not run exactly {count} tests")
+            test_build(run, f"build-{label}", package, root / label,
+                       ["-vet", f"-o:{mode}", *edits.MEMORY, *extra])
+            text, _ = test_run(run, label, root / label, names, count)
+            require(one_summary(text, count), f"{label} did not run exactly {count} tests")
+
+
+def check_units():
+    """The unit stage launches the listed tests and refuses what it must, before
+    anything is compiled."""
+    modes = check_modes.select(("none", "speed"))
+    labels = [f"cli-unit-{Path(package).name}-{mode}" for mode in modes for package, _, _, _ in SUITES]
+    counts = {f"cli-unit-definitioncli-{mode}": 5 for mode in modes}
+
+    def scripted(**faults):
+        return Verdicts(ScriptedTests(require, counts, **faults))
+
+    expected = {(package, f"-o:{mode}"): [names] for mode in modes for package, names, _, _ in SUITES}
+    require([count for _, _, count, _ in SUITES] == [5, 7, 3] and
+            all(not names or len(names) == count for _, names, count, _ in SUITES), "the suite counts changed")
+    unit_controls(require, lambda run: unit(run, RUN / "controls-cli"), scripted, expected, test_launches, labels)
 
 
 def model():
@@ -428,6 +447,7 @@ def main():
     edits.check_writers()
     edits.check_probe_isolation()
     check_race_judgment()
+    check_units()
     boundaries()
     edits.lean("odin/definitioncli/proofs/DefinitionCli.lean", "DefinitionCli", 5)
     unit()

@@ -3,6 +3,7 @@ memory, mutation controls, connector pins and `noko document` over private synth
 Run through `.raven/raven builds run` so RAVEN_RUN_DIR is private scratch. Logs stay under
 .raven. No network, account or user data."""
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parent))
 import seeded  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1] / "web_editor"))
+from judgments import one_summary  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/anydoc"
@@ -62,6 +65,36 @@ def require(ok, detail):
         raise ValueError(detail)
 
 
+def pure_count():
+    return sum(len(re.findall(r"^@\(test\)", p.read_text(), re.M)) for p in PKG.glob("*_test.odin"))
+
+
+def unit(run, work, label, package, mode, count):
+    """One package and mode. `run` judges the exit status; the output holds one
+    whole success of exactly `count` tests."""
+    text = run(f"{label}-{mode}", ["odin", "test", package, "-vet", f"-o:{mode}",
+                                   "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
+                                   f"-out:{work}/{label}-{mode}"])
+    require(one_summary(text, count), f"{label}: expected {count} tests to finish and pass")
+
+
+def check_unit():
+    """Before any build: only one whole success counts, for either package."""
+    for label, package, count in (("office", OFFICE, OFFICE_TESTS), ("pure", PKG, pure_count())):
+        line = f"Finished {count} tests in 1ms. All tests were successful.\n"
+        unit(lambda name, argv: line, Path("/t"), label, package, "none", count)
+        for what, text in (
+                ("a lone duration", f"Finished {count} tests in 1ms."),
+                ("a cut second count", line + "Finished 9 tests"),
+                ("a duplicate report", line + line),
+                ("another count", line.replace(f" {count} ", f" {count + 1} "))):
+            try:
+                unit(lambda name, argv, text=text: text, Path("/t"), label, package, "none", count)
+            except ValueError:
+                continue
+            require(False, f"{label}: {what} was accepted")
+
+
 def rows():
     found = []
     for raw in (TESTS / "office_cases.txt").read_text().splitlines():
@@ -77,6 +110,7 @@ def main():
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
+    check_unit()
     (ROOT / ".raven").mkdir(exist_ok=True)
     evidence = Path(tempfile.mkdtemp(prefix="office-check.", dir=ROOT / ".raven"))
     work = Path(tempfile.mkdtemp(prefix="office-bin.", dir=scratch_root))
@@ -132,21 +166,12 @@ def main():
         require("error" in text.lower(), "the false statement was not rejected by the prover")
 
     # ---- package tests, then one build per seeded defect (seeded.py) ---------------------
-    pure_tests = sum(len(re.findall(r"^@\(test\)", p.read_text(), re.M)) for p in PKG.glob("*_test.odin"))
-
-    def unit(label, package, mode, count):
-        def job():
-            text = run(f"{label}-{mode}", ["odin", "test", package, "-vet", f"-o:{mode}",
-                                           "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
-                                           f"-out:{work}/{label}-{mode}"])
-            ran = re.findall(r"Finished (\d+) tests? in", text)
-            require(ran == [str(count)], f"{label}: expected {count} finished tests, got {ran}")
-        return job
+    pure_tests = pure_count()
 
     jobs = [lean]
     for mode in check_modes.select(("none", "speed")):
-        jobs.append(unit("office", OFFICE, mode, OFFICE_TESTS))
-        jobs.append(unit("pure", PKG, mode, pure_tests))
+        jobs.append(partial(unit, run, work, "office", OFFICE, mode, OFFICE_TESTS))
+        jobs.append(partial(unit, run, work, "pure", PKG, mode, pure_tests))
     parallel(jobs)
     # The mutants run after the clean jobs, under the same bound of two.
     require(len(CONTROLS) == 7, "seven Office mutants")

@@ -22,6 +22,8 @@ from noko_simulation import run_dir, simulation_dir  # noqa: E402
 import check_modes  # noqa: E402
 sys.path.append(str(ROOT / "tests"))
 from workflow_process import PROCESS_LIMIT, ScriptedChild, judge, run_logged  # noqa: E402
+sys.path.append(str(ROOT / "tests" / "web_editor"))
+from judgments import one_summary  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -178,9 +180,33 @@ def check_failed_inspection():
     require(failures == [f"evidence-inspect: {status}, log {path}"], f"evidence inspect: failures {failures}")
 
 
-def require(cond, what):
+def unit(run=run, failures=FAILURES):
+    """Seven native tests in each mode: a successful command and one whole verdict."""
+    for mode in check_modes.select(("none", "speed")):
+        ok, out = run(f"unit-{mode}", ["odin", "test", "odin/workflowcopy", "-vet", f"-o:{mode}", *TEST_FLAGS,
+                                       f"-out:{RUN}/unit-{mode}"])
+        require(ok and one_summary(out, 7), f"unit-{mode} did not pass exactly 7 tests", failures)
+
+
+def check_unit():
+    """Before any build: what counts as the seven tests of each mode, on a
+    scripted command and its own failure list."""
+    line = "Finished 7 tests in 1ms. All tests were successful.\n"
+    modes = len(check_modes.select(("none", "speed")))
+    for what, ok, text, refused in (
+            ("a clean run", True, line, 0),
+            ("two completions", True, line + line, modes),
+            ("a second count", True, "Finished 9 tests in 1ms. All tests were successful.\n" + line, modes),
+            ("an unfinished line", True, "Finished 7 tests in 1ms.", modes),
+            ("a failed command with a clean line", False, line, modes)):
+        found = []
+        unit(lambda label, cmd, ok=ok, text=text: (ok, text), found)
+        require(len(found) == refused, f"unit control: {what} gave {found}")
+
+
+def require(cond, what, failures=FAILURES):
     if not cond:
-        FAILURES.append(what)
+        failures.append(what)
         print(f"FAIL {what}", flush=True)
     return cond
 
@@ -195,6 +221,7 @@ def deps(label, entry, require_dirs=(), forbid_dirs=()):
 
 
 # 0. The gate's own judgments.
+check_unit()
 check_evidence()
 check_witnesses()
 # Both Python entry points refuse to run without assertions, before any setup.
@@ -241,10 +268,7 @@ for banned in ("sorry ", "admit", "native_decide", "\naxiom "):
 
 # 4. Native tests with an exact count in both modes, and the vetted publisher.
 run("vet-local", ["odin", "check", "odin/workflowcopy/local", "-vet", "-no-entry-point"])
-for mode in check_modes.select(("none", "speed")):
-    ok, out = run(f"unit-{mode}", ["odin", "test", "odin/workflowcopy", "-vet", f"-o:{mode}", *TEST_FLAGS,
-                                   f"-out:{RUN}/unit-{mode}"])
-    require("Finished 7 tests" in out, f"unit-{mode} did not finish exactly 7 tests")
+unit()
 
 # 5. Model, witnesses, invariant, production replay and mutants.
 spec = "odin/workflowcopy/workflowcopy.qnt"

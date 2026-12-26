@@ -18,7 +18,7 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 sys.path.append(str(Path(__file__).resolve().parent))
 import check_modes  # noqa: E402
-from judgments import Verdicts, one_summary  # noqa: E402
+from judgments import Verdicts, declared_tests, one_summary  # noqa: E402
 from workflow_process import ScriptedTests, test_build, test_launches, test_run  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -210,16 +210,10 @@ def host_tests(run, work, modes):
 
 def replay_inventory(folder):
     """The package in `folder` declares exactly the pinned replay tests, each
-    once, in any order. Each `@` of each of its Odin files begins a line of one
-    of two exact layouts, so no test can be declared out of this count."""
-    declared = []
-    for path in sorted(Path(folder).glob("*.odin")):
-        text = path.read_text()
-        tests = re.findall(r"^@\(test\)\n(\w+) ::", text, re.M)
-        private = re.findall(r'^@\(private = "file"\)$', text, re.M)
-        if text.count("@") != len(tests) + len(private):
-            sys.exit(f"the replay driver has an attribute in an unsupported layout in {path.name}")
-        declared += tests
+    once, in any order."""
+    declared = declared_tests(sorted(Path(folder).glob("*.odin")))
+    if declared is None:
+        sys.exit("the replay driver has an attribute in an unsupported layout")
     if sorted(declared) != sorted(REPLAY_TESTS):
         sys.exit(f"the replay driver declares other tests than {sorted(REPLAY_TESTS)}")
 

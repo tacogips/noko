@@ -13,6 +13,10 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from workflow_process import ScriptedTests, test_build, test_launches, test_run  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1] / "web_editor"))
+from judgments import Verdicts, one_summary, unit_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 if not os.environ.get("RAVEN_RUN_DIR") or not os.environ.get("TMPDIR"):
@@ -56,6 +60,51 @@ def run(label, cmd, expect=(0,)):
         require(False, label)
     return out
 
+
+# -- unit stage and its controls ----------------------------------------------
+
+def unit_stage(run=run, root=RUN):
+    """Checked native tests with exact counts and the real executable of each mode."""
+    binaries = []
+    for mode in check_modes.select(("none", "speed")):
+        for label, source, names, count in (
+                (f"unit-{mode}", PACKAGE, (), 6),
+                (f"host-{mode}", "odin/cmd/noko", tuple(HOST_TESTS), len(HOST_TESTS))):
+            vet = [] if source == PACKAGE else ["-vet-packages:main,workflowregister"]
+            test_build(run, f"build-{label}", source, root / label, ["-vet", *vet, f"-o:{mode}", *FLAGS])
+            text, _ = test_run(run, label, root / label, names, count)
+            require(one_summary(text, count), f"{label} did not finish exactly {count} tests")
+        noko = root / f"noko-{mode}"
+        run(f"noko-build-{mode}", ["odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,workflowregister",
+                                   f"-o:{mode}", f"-out:{noko}"])
+        binaries.append(noko)
+    return binaries
+
+
+def check_units():
+    """The unit stage launches the listed tests and refuses what it must, and a
+    clean one reaches the product build of each mode. Nothing is compiled."""
+    modes = check_modes.select(("none", "speed"))
+    labels = [f"{kind}-{mode}" for mode in modes for kind in ("unit", "host")]
+    counts = {f"unit-{mode}": 6 for mode in modes}
+    root = RUN / "controls"
+
+    def scripted(**faults):
+        return Verdicts(ScriptedTests(require, counts, **faults))
+
+    expected = {}
+    for mode in modes:
+        expected[(PACKAGE, f"-o:{mode}")] = [()]
+        expected[("odin/cmd/noko", f"-o:{mode}")] = [tuple(HOST_TESTS)]
+    require(len(HOST_TESTS) == 4, "the host tests changed in number")
+    unit_controls(require, lambda run: unit_stage(run, root), scripted, expected, test_launches, labels)
+    good = scripted()
+    require(unit_stage(good, root) == [root / f"noko-{mode}" for mode in modes]
+            and [c[2] for c in good.commands if c[:2] == ["odin", "build"] and "-build-mode:test" not in c]
+            == ["odin/cmd/noko"] * len(modes), "a clean unit stage did not build each executable")
+
+
+check_units()
 
 # Package boundaries.
 run("deps-policy", ["python", "-B", DEPS, PACKAGE, "--forbid", "odin/catalog", "--forbid", "odin/runhost",
@@ -107,17 +156,6 @@ for mutant, witness in MUTANTS:
     require("step 2 action" in out and "STATE_MISMATCH" in out, f"mutant {mutant} did not diverge at step 2")
 
 # Checked native tests with exact counts, then the real executables.
-binaries = []
-for mode in check_modes.select(("none", "speed")):
-    out = run(f"unit-{mode}", ["odin", "test", PACKAGE, "-vet", f"-o:{mode}", *FLAGS, f"-out:{RUN}/unit-{mode}"])
-    require("Finished 6 tests" in out, f"unit-{mode} did not finish exactly 6 tests")
-    out = run(f"host-{mode}", ["odin", "test", "odin/cmd/noko", "-vet", "-vet-packages:main,workflowregister",
-                               f"-o:{mode}", *FLAGS, f"-define:ODIN_TEST_NAMES={','.join(HOST_TESTS)}",
-                               f"-out:{RUN}/host-{mode}"])
-    require(f"Finished {len(HOST_TESTS)} tests" in out, f"host-{mode} did not finish every selected test")
-    noko = RUN / f"noko-{mode}"
-    run(f"noko-build-{mode}", ["odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,workflowregister",
-                               f"-o:{mode}", f"-out:{noko}"])
-    binaries.append(noko)
+binaries = unit_stage()
 run("cli", ["python", "-B", "tests/workflow_register/check.py", *binaries])
 print(f"workflow register gate ok, logs in {RUN}")

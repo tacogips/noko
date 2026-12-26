@@ -26,6 +26,8 @@ import check_modes  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 from workflow_fixture import DEPS, MEMORY, ROOT, Fixture, check_calls  # noqa: E402
 from workflow_process import ANY, Checkout, failures_of, memory_fault, source_line  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1] / "web_editor"))
+from judgments import one_summary  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR") or not os.environ.get("TMPDIR"):
     sys.exit("run through mise run verify:workflow-convert")
@@ -156,20 +158,23 @@ def missing_imports(tree):
     return missing
 
 
-def unit():
-    count = sum(len(re.findall(r"^@\(test\)$", path.read_text(), re.M))
-                for path in (ROOT / PACKAGE).glob("*_test.odin"))
+def unit_count():
+    return sum(len(re.findall(r"^@\(test\)$", path.read_text(), re.M))
+               for path in (ROOT / PACKAGE).glob("*_test.odin"))
+
+
+def unit(launch=run, root=RUN):
+    count = unit_count()
     require(count >= 24, f"only {count} unit tests")
-    clean = RUN / "clean"
+    clean = root / "clean"
     stage(clean)
     require(not missing_imports(clean), f"the private copy misses {missing_imports(clean)}")
     for mode in check_modes.select(("none", "speed")):
-        binary = RUN / f"unit-{mode}"
-        run(f"build-unit-{mode}", ["odin", "build", clean / PACKAGE, "-build-mode:test", "-vet", f"-o:{mode}",
-                                   *MEMORY, f"-out:{binary}"])
-        out = run(f"unit-{mode}", [binary])
-        require(re.search(rf"Finished {count} tests in ", out) and "successful." in out,
-                f"unit-{mode} did not pass exactly {count} tests")
+        binary = root / f"unit-{mode}"
+        launch(f"build-unit-{mode}", ["odin", "build", clean / PACKAGE, "-build-mode:test", "-vet", f"-o:{mode}",
+                                      *MEMORY, f"-out:{binary}"])
+        out = launch(f"unit-{mode}", [binary])
+        require(one_summary(out, count), f"unit-{mode} did not pass exactly {count} tests")
 
 
 MUTANTS = (
@@ -235,8 +240,7 @@ def mutant(case, launch, root):
                              f"-out:{binary}"])
     qualified = f"workflowconvert.{test}"
     out = launch(f"mutant-{name}", [binary, f"-tests:{qualified}"], expect=(1,))
-    require(re.search(r"Finished 1 test in ", out) and qualified in out and "failed." in out,
-            f"mutant {name} did not fail {test}")
+    require(one_summary(out, 1, failed=True) and qualified in out, f"mutant {name} did not fail {test}")
     require(assertion_broke(name, test, out) and not memory_fault(out),
             f"mutant {name} failed {test} somewhere else")
 
@@ -283,6 +287,9 @@ class Recorder:
             return (1, "Error: cannot import") if self.fault == "compile" else (0, "")
         if self.fault == "timeout":
             raise subprocess.TimeoutExpired(cmd, LIMIT)
+        echo = "Finished 9 tests in 1ms. All tests were successful.\n" if self.fault == "echo" else ""
+        if len(cmd) == 1:
+            return 0, f"{echo}Finished {unit_count()} tests in 1ms. All tests were successful.\n"
         name = cmd[1].removeprefix("-tests:")
         case = next(case for case in MUTANTS if name == f"workflowconvert.{case[4]}")
         file, expected = ASSERTIONS[case[0]]
@@ -302,7 +309,8 @@ class Recorder:
         if self.fault == "memory":
             record += f"[ERROR] --- [runner.odin:1:x()] Memory failure in `{name}` with 1 leak and 0 bad frees.\n"
         count = 2 if self.fault == "count" else 1
-        return 1, f"{record}Finished {count} test{'s' if count > 1 else ''} in 1ms. The test failed.\n - {name}\n"
+        summary = f"Finished {count} test{'s' if count > 1 else ''} in 1ms. The test failed.\n"
+        return 1, f"{record}{echo}{summary} - {name}\n"
 
 
 def check_import():
@@ -344,7 +352,15 @@ def check_controls():
             f"not one selected test for each mutant: {runs}")
     require(good.started == good.ended == 10, "a worker was not joined")
     check_other_records()
-    for fault in ("count", "name", "compile", "timeout", "summary", "assertion", "memory", "values"):
+    # A clean run exits 0 and holds one count; a second count is refused.
+    unit(Recorder(), RUN / "controls" / "unit")
+    try:
+        unit(Recorder("echo"), RUN / "controls" / "unit-echo")
+    except SystemExit as error:
+        require("did not pass exactly" in str(error), f"a clean run was refused for another reason: {error}")
+    else:
+        require(False, "a clean run with two counts was accepted")
+    for fault in ("count", "name", "compile", "timeout", "summary", "assertion", "memory", "values", "echo"):
         bad = Recorder(fault)
         try:
             mutants(bad, RUN / "controls" / fault)
