@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -296,6 +297,79 @@ class Adapter(unittest.TestCase):
         Path(f"{self.binary}.mode").write_text(mode)
         return 5.0 if mode == "partial" else 60.0
 
+    @contextlib.contextmanager
+    def expire_partial(self, mode):
+        """Advance the announcement clock once the held prefix is read."""
+        if mode != "partial":
+            yield
+            return
+
+        reader, reader_os, reader_time = owned.read_line, owned.os, owned.time
+        thread = threading.get_ident()
+        prefix = b"http://127"
+        calls = expiries = 0
+        verified = False
+
+        class Proxy:
+            def __init__(self, module, **overrides):
+                self.module = module
+                self.__dict__.update(overrides)
+
+            def __getattr__(self, name):
+                return getattr(self.module, name)
+
+        def read_line(stream, seconds=20.0, limit=owned.LINE_LIMIT):
+            nonlocal calls, expiries, verified
+            if threading.get_ident() != thread:
+                return reader(stream, seconds, limit)
+            calls += 1
+            self.assertEqual(calls, 1)
+            self.assertEqual(seconds, 5.0)
+            descriptor = stream.fileno()
+            seen = bytearray()
+            started = None
+
+            def read(fd, size):
+                data = reader_os.read(fd, size)
+                if fd == descriptor and threading.get_ident() == thread:
+                    self.assertTrue(data, "partial announcement ended before its deadline")
+                    seen.extend(data)
+                    self.assertTrue(prefix.startswith(seen), seen)
+                    if seen == prefix:
+                        self.assertEqual(select.select([descriptor], [], [], 0), ([], [], []))
+                return data
+
+            def monotonic():
+                nonlocal started, expiries
+                now = reader_time.monotonic()
+                if threading.get_ident() != thread:
+                    return now
+                if started is None:
+                    started = now
+                if seen == prefix:
+                    expiries += 1
+                    return max(now, started + seconds)
+                return now
+
+            try:
+                with mock.patch.object(owned, "os", Proxy(reader_os, read=read)), \
+                        mock.patch.object(owned, "time", Proxy(reader_time, monotonic=monotonic)):
+                    reader(stream, seconds, limit)
+            except owned.NotReady as error:
+                self.assertEqual(error.read, prefix)
+                self.assertFalse(error.ended)
+                self.assertEqual(str(error), f"no line in {seconds} seconds, read {prefix!r}")
+                self.assertEqual(expiries, 1)
+                verified = True
+                raise
+            self.fail("partial announcement unexpectedly returned a line")
+
+        with mock.patch.object(owned, "read_line", read_line):
+            yield
+        self.assertEqual(calls, 1)
+        self.assertEqual(expiries, 1)
+        self.assertTrue(verified)
+
     def hosts(self):
         return one_shot.HOSTS[self.launched:]
 
@@ -346,7 +420,8 @@ class Callers(Adapter):
 
     def drive(self, module, launch):
         for mode in (*BROKEN, "ok"):
-            with self.subTest(mode=mode), mock.patch.object(one_shot, "ANNOUNCE_SECONDS", self.mode(mode)):
+            with self.subTest(mode=mode), self.expire_partial(mode), \
+                    mock.patch.object(one_shot, "ANNOUNCE_SECONDS", self.mode(mode)):
                 self.launched = len(one_shot.HOSTS)
                 module.FAILURES.clear()
                 host = launch()
@@ -416,7 +491,8 @@ class Owner(Adapter):
         self.mode("ok")
         self.assertEqual(self.env.ask([], "{ x }"), {"data": {}})
         for mode in BROKEN:
-            with self.subTest(mode=mode), mock.patch.object(one_shot, "ANNOUNCE_SECONDS", self.mode(mode)):
+            with self.subTest(mode=mode), self.expire_partial(mode), \
+                    mock.patch.object(one_shot, "ANNOUNCE_SECONDS", self.mode(mode)):
                 with self.assertRaisesRegex(owned.RaceFailed, "server did not start.*" + CAUSES[mode]):
                     self.env.serve([])
         self.assert_collected(1 + len(BROKEN))
@@ -821,7 +897,8 @@ class Entries(Adapter):
     def broken(self, module, name, failure, launch):
         """launch() must fail for the cause of each broken announcement."""
         for mode in BROKEN:
-            with self.subTest(mode=mode), mock.patch.object(module, name, self.mode(mode)), self.spawned(1), \
+            with self.subTest(mode=mode), self.expire_partial(mode), \
+                    mock.patch.object(module, name, self.mode(mode)), self.spawned(1), \
                     contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(failure, CAUSES[mode]):
                 launch()
 
@@ -1046,7 +1123,8 @@ class Entries(Adapter):
         world = module.World(self.binary, f"entry-{self.folder.name}")
         for mode in (*BROKEN, "refused"):
             cause = CAUSES.get(mode, "no connection")
-            with self.subTest(mode=mode), mock.patch.object(one_shot, "ANNOUNCE_SECONDS", self.mode(mode)):
+            with self.subTest(mode=mode), self.expire_partial(mode), \
+                    mock.patch.object(one_shot, "ANNOUNCE_SECONDS", self.mode(mode)):
                 self.launched = len(one_shot.HOSTS)
                 with self.assertRaisesRegex(SystemExit, cause):
                     world.post("read", "{ x }")
@@ -1668,7 +1746,8 @@ class Services(Adapter):
         """Each broken announcement is recorded with its own cause, and the host
         is collected."""
         for mode in BROKEN:
-            with self.subTest(mode=mode), mock.patch.object(one_shot, "ANNOUNCE_SECONDS", self.mode(mode)):
+            with self.subTest(mode=mode), self.expire_partial(mode), \
+                    mock.patch.object(one_shot, "ANNOUNCE_SECONDS", self.mode(mode)):
                 self.launched = len(one_shot.HOSTS)
                 failures.clear()
                 with contextlib.redirect_stdout(io.StringIO()):
@@ -2128,7 +2207,7 @@ class Transports(Adapter):
             patches = [mock.patch.object(one_shot, "ANNOUNCE_SECONDS", seconds)]
             if hasattr(module, "ANNOUNCE_SECONDS"):
                 patches.append(mock.patch.object(module, "ANNOUNCE_SECONDS", seconds))
-            with self.subTest(mode=mode), contextlib.ExitStack() as stack, \
+            with self.subTest(mode=mode), self.expire_partial(mode), contextlib.ExitStack() as stack, \
                     contextlib.redirect_stdout(io.StringIO()):
                 for patch in patches:
                     stack.enter_context(patch)
@@ -2180,7 +2259,8 @@ class Transports(Adapter):
     def test_the_events_and_models_callers(self):
         for name, failures, ask in self.callers():
             for mode in (*BROKEN, "refused", "clean401", "ok"):
-                with self.subTest(caller=name, mode=mode), contextlib.redirect_stdout(io.StringIO()), \
+                with self.subTest(caller=name, mode=mode), self.expire_partial(mode), \
+                        contextlib.redirect_stdout(io.StringIO()), \
                         mock.patch.object(one_shot, "ANNOUNCE_SECONDS", self.mode(mode)):
                     self.launched = len(one_shot.HOSTS)
                     failures.clear()
@@ -2251,6 +2331,7 @@ class Transports(Adapter):
 
             self.launched = len(one_shot.HOSTS)
             with self.subTest(caller=caller, mode=mode, released=released, drain_count=drain_count), \
+                    self.expire_partial(mode), \
                     mock.patch.object(one_shot, "ANNOUNCE_SECONDS", self.mode(mode)), \
                     mock.patch.object(one_shot.Host, "round_trip", watched), \
                     contextlib.redirect_stdout(io.StringIO()):
@@ -2300,7 +2381,8 @@ class Transports(Adapter):
         for mode, change, cause in (("ok", {}, None), *((name, {}, CAUSES[name]) for name in BROKEN),
                                     ("refused", {}, "no connection"), ("bogus", {}, "status None"),
                                     ("ok", {"code": 3}, "exit 3")):
-            with self.subTest(mode=mode, change=change), contextlib.redirect_stdout(io.StringIO()), \
+            with self.subTest(mode=mode, change=change), self.expire_partial(mode), \
+                    contextlib.redirect_stdout(io.StringIO()), \
                     mock.patch.object(one_shot, "ANNOUNCE_SECONDS", self.mode(mode)), \
                     mock.patch.object(owned, "settle", side_effect=lambda *a: settle(*a)._replace(**change)):
                 self.launched = len(one_shot.HOSTS)
@@ -2530,7 +2612,7 @@ class Transports(Adapter):
         for profile, tail, document in profiles:
             self.assertEqual([name for name, *_ in profiles if name in tail], [profile])
             self.launched = len(one_shot.HOSTS)
-            with self.subTest(profile=profile, mode="partial"), \
+            with self.subTest(profile=profile, mode="partial"), self.expire_partial("partial"), \
                     mock.patch.object(module, "ANNOUNCE_SECONDS", self.mode("partial")), \
                     module.Host(self.binary, tail) as host:
                 self.assertEqual(host.proc.args[1:], [str(word) for word in tail])

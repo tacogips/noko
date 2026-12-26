@@ -1,6 +1,6 @@
 # Reduce repeated announcement waits in verify:verdicts
 
-Base `7fff30c695603d70633813d55ecbfeac1e9ba495`. Design only. Change
+Design base `7fff30c695603d70633813d55ecbfeac1e9ba495`. Change
 `tests/adapters_test.py` and this document. Leave `tests/verdicts_test.py`,
 shared libraries, products, fixtures, gates and runner unchanged.
 
@@ -140,3 +140,44 @@ is removed. No new parallel work.
   both adapter modes intact. Record elapsed times and absolute log
   path. The focused probe is not acceptance evidence. No exploratory
   full run, Odin build or integration sweep is needed for this design.
+
+## Implementation evidence
+
+The focused probes used Python 3.13.18 and the checkout at
+`cd343542c02c2b50c587bd7a08bb8d72ae394120` as the source marker. The baseline
+ran the committed adapter. The second probe ran the working adapter with
+SHA-256 `0ccf361bd418e7b680bd6365148b86f6114beb9e5518a2fa1ad84a9848d34ed0`.
+Each repeat passed both tests. Times below are real wall seconds per method.
+
+| Mode and repeat | Held fixture before | Held fixture after | Work detail before | Work detail after |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary 1 | 20.426 | 0.566 | 10.237 | 0.243 |
+| Optimized 1 | 20.594 | 0.459 | 10.182 | 0.327 |
+| Ordinary 2 | 20.498 | 0.615 | 10.267 | 0.291 |
+| Optimized 2 | 20.542 | 0.545 | 10.204 | 0.314 |
+
+Each baseline repeat observed four final blocking selects in the held-fixture
+test and two in the work-detail test, with the child alive. Each updated
+repeat observed four and two clock transitions respectively, with no blocking
+select after a held prefix. The runner and task both exited 0 for each phase.
+Task duration across the four repeats was 124 s before and 5 s after.
+
+The test IDs, subtest parameters, launch and collection counts, and
+announcement diagnostics and child exit statuses matched. After each method,
+`waitpid(-1, WNOHANG)` raised `ChildProcessError`, all recorded child PIDs
+were gone, and the thread and descriptor sets matched their starting values.
+Discovery remained at 46 verdict and 87 adapter tests in both Python modes.
+Removing the new helper, its import and the ten context entries yields the
+original adapter AST, including the lock, teardown and negative controls.
+
+Complete logs with exit evidence are under
+`/Volumes/NVME 4TB/builds/raven/r1-speed-verdicts-5d4834d91c321ca8/completion/speed-verdicts/`.
+
+| Evidence | Log | Exit |
+| --- | --- | --- |
+| Baseline | `checks.4z5botz9/verify-profile.log` | Task 0, runner 0 |
+| Updated | `checks.h_1vf_rv/verify-profile.log` | Task 0, runner 0 |
+| Coverage comparison | `comparison.log` | 0 |
+
+The complete `verify:verdicts` run remains with the workflow gate on the
+sealed implementation commit.
