@@ -58,6 +58,7 @@ report :: proc(o: Options, command, verb_text: string, entries: []Entry) -> stri
 @(private)
 sync_after :: proc(w: ^Work, paths: Paths) -> string {
 	if _, problem := sync_scope(w, paths); problem != "" {
+		w.unsynced = true
 		warning := fmt.aprintf("package: store committed; database not synced: %s\n", problem)
 		return warning if warning != "" else "package: store committed; database not synced\n"
 	}
@@ -380,6 +381,41 @@ ci :: proc(w: ^Work, o: Options, paths: Paths, with_dependencies: bool) -> Resul
 	return {out = text, warning = sync_after(w, paths)}
 }
 
+// The refusal when name, with these dependencies, would close a cycle through the
+// installed packages. A dependency the lockfile lacks ends its branch here: the
+// direct ones are refused by the caller and deeper ones are left as installed.
+// Finding those holes takes one indexed lookup per dependency mention, counted
+// in lookups for tests. A replacement without dependencies closes nothing.
+@(private)
+replacement_cycle :: proc(w: ^Work, lock: Lockfile, name: string, dependencies: []string, lookups: ^int = nil) -> string {
+	if len(dependencies) == 0 {return ""}
+	nodes := make([dynamic]store.Node)
+	known := make(map[string]bool)
+	if reserve(&known, len(lock.entries)) != nil {return OUT_OF_MEMORY}
+	for entry in lock.entries {
+		node := store.Node{entry.name, entry.dependencies}
+		if entry.name == name {node.dependencies = dependencies}
+		if n, err := append(&nodes, node); err != nil || n != 1 {return OUT_OF_MEMORY}
+		known[entry.name] = true
+		if entry.name not_in known {return OUT_OF_MEMORY}
+	}
+	for at := 0; at < len(nodes); at += 1 {
+		for dependency in nodes[at].dependencies {
+			if lookups != nil {lookups^ += 1}
+			if dependency in known {continue}
+			if n, err := append(&nodes, store.Node{name = dependency}); err != nil || n != 1 {return OUT_OF_MEMORY}
+			known[dependency] = true
+			if dependency not_in known {return OUT_OF_MEMORY}
+		}
+	}
+	_, reason := store.dependency_order(nodes[:], name)
+	if !complete(w) {return OUT_OF_MEMORY}
+	if reason == .Dependency_Cycle {return "package dependency cycle"}
+	// Without a hole left, any other refusal is a lost allocation.
+	if reason != .None {return OUT_OF_MEMORY}
+	return ""
+}
+
 @(private)
 update :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
 	if o.target == "" {return refuse("expected one package name")}
@@ -427,6 +463,10 @@ update :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
 	for name in c.dependencies {
 		e, locked := find_entry(lock, name)
 		if !locked || !installed_intact(w, paths, e) {present = false}
+	}
+	// Refused before a preview as well as before a commit.
+	if present {
+		if refused := replacement_cycle(w, lock, c.name, c.dependencies); refused != "" {return refuse(refused)}
 	}
 	outcome, _ := store.decide({verb = .Update, lock_valid = true, installed = true, dependencies_present = present, dry_run = o.dry_run})
 	e := new_entry(c.name, c.version, c.digest, c.registry, c.source_kind, c.reference, c.dependencies, c.revision, c.branch)
@@ -622,17 +662,23 @@ checkout :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
 		switch move_owned(parent, leaf, backup, m.id, .Set_Aside, w, .Inspect_Checkout, .Reverse_Checkout) {
 		case .Moved:
 		case .None: return refuse("replacing the destination failed")
-		case .Stranded, .Unresolved: return refuse(recovery_text(parent, backup, m.id, kept, unsure))
+		case .Stranded, .Unresolved:
+			w.recovery = true
+			return refuse(recovery_text(parent, backup, m.id, kept, unsure))
 		}
 	}
 	// Only the validated stage directory is accepted as the destination.
 	published := move_owned(parent, stage, leaf, stage_id, .Transfer)
 	if published != .Moved {
+		// An unverified transfer may have left anything at the destination.
+		if published != .None {w.recovery = true}
 		if existing == .Found {
 			// Whatever a failed transfer left at the destination is not replaced.
 			switch move_owned(parent, backup, leaf, m.id, .Restore, w, .Inspect_Checkout, .Reverse_Checkout, RESTORE_LEG) {
 			case .Moved:
-			case .None, .Stranded, .Unresolved: return refuse(recovery_text(parent, backup, m.id, kept, unsure))
+			case .None, .Stranded, .Unresolved:
+				w.recovery = true
+				return refuse(recovery_text(parent, backup, m.id, kept, unsure))
 			}
 		}
 		return refuse("publishing the checkout failed" if published == .None else "publishing the checkout failed; recovery required: the destination is unverified")
@@ -782,6 +828,9 @@ execute :: proc(w: ^Work, o: Options) -> (code: int, out, err: string) {
 	// A result assembled from a lost allocation is not reported as success. A
 	// change that already happened keeps its own report.
 	// A run has already written its own report.
+	// A diagnosis made around a lost allocation may be cut, so the recovery it
+	// has to report is spelled out.
+	if w.recovery && !complete(w) {return max(code, 1), out, LOST_RECOVERY}
 	ran := o.verb == .Run || o.verb == .Temp_Run
 	if code == 0 && !ran && !complete(w) && !w.committed {return 1, "", "package: " + OUT_OF_MEMORY + "\n"}
 	return
@@ -803,33 +852,52 @@ install_observed :: proc(o: Options, observed: Observed_Offer, env: Env, service
 	return run_command(o, &observed, env, services, allocator)
 }
 
-@(private = "file")
-run_command :: proc(o: Options, observed: ^Observed_Offer, env: Env, services: Services, allocator: runtime.Allocator) -> Outcome {
+// probe is for tests; production passes none.
+@(private)
+run_command :: proc(o: Options, observed: ^Observed_Offer, env: Env, services: Services, allocator: runtime.Allocator, probe := Probe{}) -> Outcome {
 	arena: vmem.Arena
-	if vmem.arena_init_growing(&arena) != nil {return Outcome{code = 1}}
+	if vmem.arena_init_growing(&arena) != nil {return Outcome{code = 1, err = LOST_REPLY, lost = true}}
 	defer vmem.arena_destroy(&arena)
 	context.allocator = vmem.arena_allocator(&arena)
 	context.temp_allocator = context.allocator
 	// lifetime: observed belongs to the caller, which outlives w.
-	w := Work{env = env, services = services, observed = observed}
+	w := Work{env = env, services = services, observed = observed, probe = probe}
 	code, out, err := execute(&w, o)
-	return owned(code, out, err, allocator)
+	return owned(code, out, err, allocator, w.committed, w.unsynced, w.recovery)
 }
 
+// Copies the streams to the caller. A change that already happened keeps its code
+// when a copy is refused; without one the command failed. A pending recovery
+// outranks every other fallback and fails the command.
 @(private)
-owned :: proc(code: int, out, err: string, allocator: runtime.Allocator) -> Outcome {
+owned :: proc(code: int, out, err: string, allocator: runtime.Allocator, committed := false, unsynced := false, recovery := false) -> Outcome {
+	result := Outcome{code = code, committed = committed, unsynced = unsynced, recovery = recovery}
 	o, failed := strings.clone(out, allocator)
-	if failed != nil {return Outcome{code = 1}}
+	if failed == nil {result.out = o}
 	d, again := strings.clone(err, allocator)
-	if again != nil {
-		delete(o, allocator)
-		return Outcome{code = 1}
+	// An empty diagnosis of a pending recovery was lost while it was made.
+	if failed == nil && again == nil && !(recovery && d == "") {
+		result.err = d
+		return result
 	}
-	return Outcome{code, o, d}
+	if again == nil {delete(d, allocator)}
+	result.lost = true
+	switch {
+	case recovery:
+		result.code = 1
+		result.err = LOST_RECOVERY
+	case !committed:
+		result.code = max(code, 1)
+		result.err = LOST_REPLY
+	case code != 0: result.err = LOST_PARTIAL
+	case unsynced: result.err = LOST_UNSYNCED
+	case: result.err = LOST_COMMITTED
+	}
+	return result
 }
 
 outcome_destroy :: proc(o: ^Outcome, allocator := context.allocator) {
 	delete(o.out, allocator)
-	delete(o.err, allocator)
+	if !o.lost {delete(o.err, allocator)}
 	o^ = {}
 }

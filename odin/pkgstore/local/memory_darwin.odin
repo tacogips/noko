@@ -6,6 +6,14 @@ import "core:mem"
 
 OUT_OF_MEMORY :: "package store is out of memory"
 
+// The fallback diagnoses of a reply that could not be copied to the caller.
+LOST_COMMITTED :: "package: changes committed; part of the reply was lost\n"
+LOST_UNSYNCED :: "package: store committed; database not synced; part of the reply was lost\n"
+LOST_PARTIAL :: "package: changes were made before the command failed; check the store; the diagnosis was lost\n"
+LOST_REPLY :: "package: out of memory; the reply was lost\n"
+// Takes priority over every other fallback. It claims no commit.
+LOST_RECOVERY :: "package: recovery required; the diagnosis was lost; check the store\n"
+
 // Latches any failed allocation. Dynamic arrays, maps, builders and the JSON
 // reader drop data when an allocation fails, so nothing collected is used for
 // an effect, a permission or a deletion while failed is set.
@@ -78,6 +86,10 @@ Step :: enum u8 {
 	Tree_Published,
 	// Before a saved receipt returns; .Restore is the tree.
 	Restore_Receipt,
+	// Before the downloaded snapshot file is opened, and before its entries are
+	// written out.
+	Archive_Open,
+	Archive_Extract,
 }
 
 @(private)

@@ -9,9 +9,12 @@ import "core:sys/posix"
 import "core:slice"
 import "core:strings"
 import "core:testing"
+import pdfcli "../../pdfcli"
 import pkgcli "../../pkgcli"
 import pkglocal "../../pkgstore/local"
 import pkgview "../../pkgview"
+import connector_github "../../connectors/github"
+import reg "../../pkgregistry"
 
 @(private = "file")
 package_store_refuse_alloc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
@@ -132,6 +135,162 @@ package_store_service_cases :: proc(t: ^testing.T) {
 	}
 	package_store_snapshot_cases(t)
 	package_store_framed_cases(t)
+	package_store_download_cases(t)
+	package_store_output_cases(t)
+}
+
+@(private = "file", thread_local)
+download_reply: connector_github.Result
+
+@(private = "file")
+package_store_fake_download :: proc(source: reg.Github_Source, revision, path: string) -> connector_github.Result {
+	return download_reply
+}
+
+// The callback of the command with no memory for any message.
+@(private = "file")
+package_store_starved_github :: proc(ctx: rawptr, source: reg.Github_Source, revision, path: string) -> string {
+	context.allocator = mem.Allocator{procedure = package_store_refuse_alloc}
+	return package_github_service(ctx, source, revision, path)
+}
+
+// A download that failed is never read as success, with or without a message.
+@(private = "file")
+package_store_download_cases :: proc(t: ^testing.T) {
+	arena: vmem.Arena
+	if !testing.expect(t, vmem.arena_init_growing(&arena) == nil) {return}
+	defer vmem.arena_destroy(&arena)
+	context.allocator = vmem.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
+	host := Package_Store_Host{download = package_store_fake_download}
+	source, parsed := reg.parse_github("https://github.com/o/r")
+	if !testing.expect(t, parsed) {return}
+
+	// A cloned message, a formatted one with a number and the success control.
+	failures := []connector_github.Result{{status = .Not_Found}, {status = .Http, http_status = 500}, {status = .Limited, wait = 3600}, {status = .Unsupported}}
+	for reply in failures {
+		download_reply = reply
+		text := package_github_service(&host, source, "", "p")
+		testing.expectf(t, text != "" && text != pkglocal.GITHUB_FAILED, "%v: %q", reply, text)
+		testing.expect(t, package_store_starved_github(&host, source, "", "p") != "")
+	}
+	download_reply = {status = .Ok}
+	testing.expect_value(t, package_github_service(&host, source, "", "p"), "")
+	testing.expect_value(t, package_store_starved_github(&host, source, "", "p"), "")
+
+	// The store stops at a refused pinned download, whether or not its message
+	// could be made. A lock entry with a commit is replayed, so the download is
+	// asked for that commit and its path would be cached if it claimed success.
+	temporary := string(posix.getenv("TMPDIR"))
+	folder, resolved := package_real_path(temporary if temporary != "" else "/tmp")
+	if !testing.expect(t, resolved) {return}
+	template, joined := strings.concatenate({folder, "/noko-download.XXXXXX"})
+	if !testing.expect(t, joined == nil) {return}
+	pattern, converted := strings.clone_to_cstring(template)
+	if !testing.expect(t, converted == nil) {return}
+	if !testing.expect(t, posix.mkdtemp(([^]u8)(pattern)) != nil) {return}
+	folder = string(pattern)
+	defer os.remove_all(folder)
+	lock_path, lock_joined := strings.concatenate({folder, "/noko-lock.json"})
+	store_path, store_joined := strings.concatenate({folder, "/.noko/packages"})
+	database_path, database_joined := strings.concatenate({folder, "/noko.db"})
+	if !testing.expect(t, lock_joined == nil && store_joined == nil && database_joined == nil) {return}
+	if !testing.expect(t, os.write_entire_file(lock_path, PINNED_LOCK) == nil) {return}
+
+	services := pkglocal.Services{ctx = &host, validate = package_validate_service, verify_scope = package_verify_service, github = package_store_counted_github}
+	// A cloned message and a formatted one, each with memory and without.
+	messages := []connector_github.Result{{status = .Not_Found}, {status = .Http, http_status = 500}}
+	for reply in messages {
+		for starved in ([]bool{false, true}) {
+			download_reply = reply
+			download_trace = {starve = starved}
+			done := pkglocal.run({verb = .Ci, scope = "project"}, {folder, "", database_path}, services)
+			testing.expect_value(t, download_trace.calls, 1)
+			testing.expect(t, download_trace.pinned)
+			testing.expectf(t, (download_trace.refusals > 0) == starved, "%v: %d refusals", reply, download_trace.refusals)
+			testing.expectf(t, done.code == 1 && !done.committed && !done.recovery && done.out == "", "%v: %d %q", reply, done.code, done.out)
+			expected := "package: the GitHub download failed\n"
+			if !starved {
+				expected = "package: GitHub repository, branch or commit not found, or it is private\n" if reply.status == .Not_Found else "package: GitHub answered with HTTP 500\n"
+			}
+			testing.expect_value(t, done.err, expected)
+			pkglocal.outcome_destroy(&done)
+			unchanged, read := os.read_entire_file(lock_path, context.temp_allocator)
+			testing.expect(t, read == nil && string(unchanged) == PINNED_LOCK)
+			testing.expect(t, !os.exists(store_path) && !os.exists(database_path))
+		}
+	}
+}
+
+@(private = "file")
+PINNED_REVISION :: "0123456789012345678901234567890123456789"
+
+@(private = "file")
+PINNED_LOCK :: `{"generatedBy":"noko","lockfileVersion":1,"packages":{"tool":{"dependencies":[],"integrity":{"algorithm":"sha256","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111","format":"noko-pkg-sha256-v1"},"kind":"workflow","name":"tool","plugins":[],"source":{"gitRevision":"` + PINNED_REVISION + `","kind":"GitHub","reference":"https://github.com/o/r.git"},"version":"1.0.0"}}}`
+
+@(private = "file")
+Download_Trace :: struct {
+	starve:          bool, // the callback has no memory for its message
+	pinned:          bool,
+	calls, refusals: int,
+}
+
+@(private = "file", thread_local)
+download_trace: Download_Trace
+
+@(private = "file")
+package_store_count_refusal :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	(^int)(data)^ += 1
+	return nil, .Out_Of_Memory
+}
+
+// The callback of the command, recording what it was asked and refused.
+@(private = "file")
+package_store_counted_github :: proc(ctx: rawptr, source: reg.Github_Source, revision, path: string) -> string {
+	download_trace.calls += 1
+	download_trace.pinned = revision == PINNED_REVISION
+	if download_trace.starve {
+		// The allocator lasts to the end of this block, so the call is inside it.
+		context.allocator = mem.Allocator{procedure = package_store_count_refusal, data = &download_trace.refusals}
+		return package_github_service(ctx, source, revision, path)
+	}
+	return package_github_service(ctx, source, revision, path)
+}
+
+// The output routine of the command through a recording writer.
+@(private = "file")
+package_store_output_cases :: proc(t: ^testing.T) {
+	Written :: struct {
+		out, err: strings.Builder,
+		refuse:   bool, // stdout cannot be written
+	}
+	record :: proc(data: rawptr, stream: pdfcli.Stream, text: string) -> bool {
+		w := (^Written)(data)
+		if stream == .Out {
+			strings.write_string(&w.out, text)
+			return !w.refuse
+		}
+		strings.write_string(&w.err, text)
+		return true
+	}
+	rows := []pkglocal.Outcome {
+		{code = 0, out = "installed a\n", committed = true},
+		{code = 0, out = "installed a\n", err = "package: store committed; database not synced\n", committed = true, unsynced = true},
+		{code = 1, err = pkglocal.LOST_RECOVERY, lost = true, recovery = true},
+		// The report or the warning was lost after a commit.
+		{code = 0, err = pkglocal.LOST_COMMITTED, committed = true, lost = true},
+		{code = 0, err = pkglocal.LOST_UNSYNCED, committed = true, unsynced = true, lost = true},
+		{code = 0, out = "installed a\n", err = pkglocal.LOST_UNSYNCED, committed = true, unsynced = true, lost = true},
+	}
+	for row in rows {
+		for refuse in ([]bool{false, true}) {
+			written := Written{out = strings.builder_make(context.temp_allocator), err = strings.builder_make(context.temp_allocator), refuse = refuse}
+			code := package_store_emit(row, {data = &written, write = record})
+			testing.expect_value(t, code, 1 if refuse else row.code)
+			testing.expect_value(t, strings.to_string(written.out), row.out)
+			testing.expect_value(t, strings.to_string(written.err), "package: writing the result failed\n" if refuse else row.err)
+		}
+	}
 }
 
 @(private = "file")
@@ -233,6 +392,82 @@ package_store_snapshot_cases :: proc(t: ^testing.T) {
 	}
 }
 
+@(private = "file", thread_local)
+settings_reads: int
+
+@(private = "file")
+unreadable_settings :: proc(m: ^Models_Config, home: string) {
+	settings_reads += 1
+	m.status = .IO
+}
+
+@(private = "file")
+cursor_settings :: proc(m: ^Models_Config, home: string) {
+	settings_reads += 1
+	m.config.routes[.Cursor].user = "fake-cursor"
+	m.status = .Ready
+}
+
+@(private = "file")
+package_help_reads_no_settings :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	Row :: struct {
+		line:  string,
+		reads: int,
+	}
+	rows := make([dynamic]Row)
+	for prefix in ([]string{"package", "workflow package"}) {
+		for verb in ([]string{"run", "temp-run"}) {
+			head := strings.concatenate({"noko ", prefix, " ", verb, " name --authorize-launch --claude /fixture"})
+			for help in ([]string{"--help", "-h"}) {
+				append(&rows, Row{strings.concatenate({head, " ", help}), 0})
+			}
+			// Not a well formed help request: the command reads its settings.
+			for rest in ([]string{" --bogus --help", " --help --input", " -- --help", ""}) {
+				append(&rows, Row{strings.concatenate({head, rest}), 1})
+			}
+		}
+	}
+	for row in rows {
+		args := strings.fields(row.line)
+		settings_reads = 0
+		out, exit := model_args_apply(args, unreadable_settings)
+		testing.expectf(t, settings_reads == row.reads && exit == row.reads && slice.equal(out, args), "%s: %d reads, exit %d", row.line, settings_reads, exit)
+	}
+}
+
+// A lost allocation fails the command with its own status and no route advice.
+@(private = "file")
+model_defaults_keep_memory_apart :: proc(t: ^testing.T) {
+	arena: vmem.Arena
+	if !testing.expect(t, vmem.arena_init_growing(&arena) == nil) {return}
+	defer vmem.arena_destroy(&arena)
+	context.allocator = vmem.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
+	args := strings.fields("noko ai run --authorize-launch --cursor /c")
+
+	// The config is the first allocation and the argv the second.
+	for refuse_at in 1 ..= 2 {
+		state := Nth_Allocator{backing = context.allocator, refuse_at = refuse_at}
+		settings_reads = 0
+		out, exit := model_args_apply(args, cursor_settings, mem.Allocator{package_store_refuse_nth, &state})
+		testing.expect(t, state.calls == refuse_at)
+		testing.expectf(t, exit == 1 && slice.equal(out, args) && settings_reads == refuse_at - 1, "allocation %d: exit %d", refuse_at, exit)
+	}
+	settings_reads = 0
+	out, exit := model_args_apply(args, cursor_settings)
+	testing.expect(t, exit == 0 && settings_reads == 1)
+	testing.expect(t, slice.equal(out, []string{"noko", "ai", "run", "--authorize-launch", "--cursor", "/c", "--model", "fake-cursor", "--grant-model", "fake-cursor"}))
+	// A required route that is not configured, and a command that names its model.
+	missing := strings.fields("noko workflow run --authorize-launch --codex /c f")
+	_, missing_exit := model_args_apply(missing, cursor_settings)
+	testing.expect_value(t, missing_exit, 2)
+	settings_reads = 0
+	named := strings.fields("noko ai run --authorize-launch --codex /c --model mine")
+	kept, kept_exit := model_args_apply(named, unreadable_settings)
+	testing.expect(t, kept_exit == 0 && settings_reads == 0 && slice.equal(kept, named))
+}
+
 @(test)
 package_store_parsing_keeps_selectors_and_grants :: proc(t: ^testing.T) {
 	testing.expect(t, pkglocal.service_reason("") != "")
@@ -249,6 +484,8 @@ package_store_parsing_keeps_selectors_and_grants :: proc(t: ^testing.T) {
 		testing.expect(t, result != "")
 	}
 	package_store_service_cases(t)
+	package_help_reads_no_settings(t)
+	model_defaults_keep_memory_apart(t)
 	install, usage := package_store_parse({"install", "--source", "dir", "--locked", "--registry-local-path", "r"}, context.temp_allocator)
 	testing.expect_value(t, usage, "")
 	testing.expect(t, install.options.target == "dir" && install.options.source == "" && install.options.locked)

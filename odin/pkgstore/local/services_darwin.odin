@@ -7,6 +7,10 @@ import "core:encoding/json"
 import "core:strings"
 
 SERVICE_FAILED :: "package service failed"
+
+// The refusal of a download whose own message could not be made. "" is success,
+// so a host must never pass a failed message through.
+GITHUB_FAILED :: "the GitHub download failed"
 UNREADABLE_VALIDATION :: "unreadable package validation"
 
 // A refusal of the package service without its command prefix. It is never

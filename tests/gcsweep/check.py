@@ -18,6 +18,12 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import noko_children  # noqa: E402
+
+# What the parent gate left this run for all of its children.
+BUDGET = noko_children.Budget(float(os.environ.get(noko_children.BUDGET_VARIABLE, noko_children.CLI_BUDGET)))
+
 DAY = 86_400
 CANARY = "SYNTHETIC-GC-CANARY"
 TOP_KEYS = ["dryRun", "dry_run", "logs", "messages", "removed", "results", "skipped", "targets",
@@ -81,8 +87,7 @@ class Fixture:
     def run(self, *args, env=None, cwd=None, unchanged=True, message="tree changed"):
         argv, environment = self.command(args, env)
         before = snapshot(self.work)
-        p = subprocess.run(argv, env=environment, cwd=cwd or self.project,
-                           capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+        p = noko_children.bounded(argv, BUDGET, env=environment, cwd=cwd or self.project)
         if unchanged:
             assert snapshot(self.work) == before, f"{message}: {args}"
         assert CANARY.encode() not in p.stdout + p.stderr, f"environment leaked by {args}"
@@ -163,10 +168,10 @@ def usage_and_help(f):
 
 
 def neighbors(f):
-    help_text = subprocess.run([str(f.binary), "--help"], env={"HOME": str(f.home)}, capture_output=True)
+    help_text = noko_children.bounded([str(f.binary), "--help"], BUDGET, env={"HOME": str(f.home)})
     assert help_text.returncode == 0 and b"noko gc" not in help_text.stdout, help_text
-    doctor = subprocess.run([str(f.binary), "doctor", "storage", "--help"], env={"HOME": str(f.home)},
-                            capture_output=True)
+    doctor = noko_children.bounded([str(f.binary), "doctor", "storage", "--help"], BUDGET,
+                                   env={"HOME": str(f.home)})
     assert doctor.returncode == 0 and b"doctor storage" in doctor.stdout, doctor
 
 
@@ -524,7 +529,7 @@ def check_flags(work, binary):
         store.expect(deleted=deletes)
         assert any(log.exists() for log in logs) != deletes and artifact.exists() != deletes, flags
 
-    guide = subprocess.run([str(binary), "help", "gc"], env={"HOME": str(work)}, capture_output=True, timeout=120)
+    guide = noko_children.bounded([str(binary), "help", "gc"], BUDGET, env={"HOME": str(work)})
     text = " ".join(guide.stdout.decode().split())
     assert guide.returncode == 0 and "nothing in any mode" not in text, guide
     for warning in ("cannot be recovered", "`--dry-run` always keeps the run a preview", "Without `--yes` nothing is deleted"):
@@ -554,6 +559,23 @@ def check_refusals(work, binary):
     store.expect(deleted=False)
 
 
+def check_kept_messages(work, binary):
+    """Messages kept forever stay, in the database and in the counts of the very
+    apply that deletes their results."""
+    f = Fixture(work / "kept-messages", binary)
+    store = Store(f.home / DATABASE)
+    value = f.apply("--scope", "user", env={"NOKO_RETENTION": '{"messages":{"keepForever":true}}'})
+    assert value["results"]["deletedFamilies"] == 1 and value["messages"]["deletedFamilies"] == 0, value
+    user = value["targets"][0]
+    assert user["results"]["removedCount"] == 1, user["results"]
+    assert user["messages"]["removedCount"] == 0 and user["messages"]["removedBytes"] == 0, user["messages"]
+    for table, column in (("workflow_runtime_snapshots", "session_id"),
+                          ("workflow_runtime_executions", "session_id"),
+                          ("workflow_runtime_payloads", "sha256")):
+        assert store.ids(table, column) == ["new", "run"], (table, store.ids(table, column))
+    assert store.ids("workflow_messages", "workflow_execution_id") == ["new", "old-c"]
+
+
 def check_binding(work, binary):
     # C6: the configured database and artifact root are used, the default store is not.
     f = Fixture(work / "binding", binary)
@@ -574,21 +596,45 @@ def check_binding(work, binary):
     assert default.database.read_bytes() == untouched and artifact.exists()
 
 
+def judge_race(results):
+    allowed = {"noko: error: gc: sessionStoreBusy", "noko: error: gc: logsUnavailable"}
+    deleted = 0
+    for code, out, err in results:
+        lines = set(err.decode().splitlines())
+        assert lines <= allowed and code == (1 if lines else 0), (code, err, out)
+        deleted += json.loads(out)["results"]["deletedFamilies"]
+    assert deleted == 1, deleted
+
+
+def check_children():
+    """The race accepts exactly one deletion, from stand-ins for noko."""
+    noko_children.require_gate_controls()
+
+    def child(source):
+        return lambda: subprocess.Popen([sys.executable, "-I", "-c", source], stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    good = 'import json; print(json.dumps({"results": {"deletedFamilies": 1}}))'
+    for first, failure in (("print('not json')", ValueError), ("raise SystemExit(3)", AssertionError)):
+        results = noko_children.run_together([child(first), child(good)], BUDGET)
+        try:
+            judge_race(results)
+        except failure:
+            continue
+        raise AssertionError(f"the race accepted {first!r}")
+
+
 def check_concurrent(work, binary):
     # C7: two deleting runs remove each family and log once.
     f = Fixture(work / "concurrent", binary)
     store, logs, artifact = populate(f)
     argv, environment = f.command(["--yes"])
-    processes = [subprocess.Popen(argv, env=environment, cwd=f.project, stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
-    deleted = 0
-    for process in processes:
-        out, err = process.communicate(timeout=120)
-        allowed = {"noko: error: gc: sessionStoreBusy", "noko: error: gc: logsUnavailable"}
-        lines = set(err.decode().splitlines())
-        assert lines <= allowed and process.returncode == (1 if lines else 0), (process.returncode, err, out)
-        deleted += json.loads(out)["results"]["deletedFamilies"]
-    assert deleted == 1, deleted
+
+    def spawn():
+        return subprocess.Popen(argv, env=environment, cwd=f.project, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    judge_race(noko_children.run_together([spawn, spawn], BUDGET))
     store.expect(deleted=True)
     assert not any(log.exists() for log in logs) and not artifact.parent.exists()
 
@@ -596,12 +642,13 @@ def check_concurrent(work, binary):
 def main(argv):
     work = Path(argv[0]).resolve()
     directory(work)
+    check_children()
     for index, binary in enumerate(argv[1:]):
         base = work / str(index)
         directory(base)
         # The deletion scenario is first: its report is control C1.
         for scenario in (check_delete, check, check_logs, check_generated, check_roots, check_flags,
-                         check_refusals, check_binding, check_concurrent):
+                         check_refusals, check_kept_messages, check_binding, check_concurrent):
             scenario(base, Path(binary).resolve())
     print(f"gcsweep cli ok: {len(argv) - 1} executables")
 

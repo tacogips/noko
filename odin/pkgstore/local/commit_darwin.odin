@@ -506,15 +506,20 @@ commit :: proc(w: ^Work, paths: Paths, plan: Plan) -> string {
 	marked, _ := write_atomic_publication(guard.store, JOURNAL_NAME, journal, 0o600, true, w, JOURNAL_TRANSFER)
 	switch marked {
 	case .Unpublished: return "writing the transaction journal failed"
-	case .Visible: return "transaction journal publication is uncertain; recovery required"
+	case .Visible:
+		w.recovery = true
+		return "transaction journal publication is uncertain; recovery required"
 	case .Durable:
 	}
+	// The journal stands until a verified cleanup removes it.
+	w.recovery = true
 
 	failure, finish := apply_changes(w, guard.store, admissions, lock_fd, plan, changes, next_lock)
 	switch finish {
 	case .Undo:
 		if !roll_back(w, guard.store, admissions, changes) {return "package store rollback is uncertain; recovery required"}
 		if uncertain := clear_journal(w, guard.store, admissions); uncertain != "" {return uncertain}
+		w.recovery = false
 		return failure
 	case .Keep_Pending:
 		return failure
@@ -530,5 +535,7 @@ commit :: proc(w: ^Work, paths: Paths, plan: Plan) -> string {
 	if posix.fsync(posix.FD(guard.store)) != .OK || posix.fsync(posix.FD(admissions.fd)) != .OK {
 		return "cleaning transaction backup failed; recovery required"
 	}
-	return clear_journal(w, guard.store, admissions)
+	if uncertain := clear_journal(w, guard.store, admissions); uncertain != "" {return uncertain}
+	w.recovery = false
+	return ""
 }

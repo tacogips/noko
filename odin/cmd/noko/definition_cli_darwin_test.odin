@@ -9,6 +9,8 @@ import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 import catalog "../../catalog"
+import dc "../../definitioncli"
+import pdfcli "../../pdfcli"
 
 @(test)
 definition_cli_dispatch_claims_only_its_words :: proc(t: ^testing.T) {
@@ -40,6 +42,8 @@ definition_cli_paths_collapse_and_refuse_parents :: proc(t: ^testing.T) {
  }
  refused_bundle_publications_keep_foreign_files(t)
  export_refuses_every_lost_allocation(t)
+ export_replies_are_whole_or_refused(t)
+ export_command_refuses_a_lost_reply(t)
  export_prepares_the_printed_destination(t)
 }
 
@@ -358,27 +362,180 @@ export_refuses_every_lost_allocation :: proc(t: ^testing.T) {
  _, rebased := definition_cli_path("", "relative", context.temp_allocator)
  testing.expect(t, !rebased)
 
- faulted := 0
- for fail_at in 0 ..< 4096 {
-  arena: virtual.Arena
-  if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
-  defer virtual.arena_destroy(&arena)
-  fail := Typed_Fail{backing = virtual.arena_allocator(&arena), fail_at = fail_at}
-  a := mem.Allocator{procedure = typed_fail_proc, data = &fail}
-  printed, diagnostic := export_definition(root, work, "./out", "new", true, false, a)
-  testing.expectf(t, (printed == "") == (diagnostic != ""), "allocation %d: %q and %q", fail_at, printed, diagnostic)
-  testing.expectf(t, descriptors_on(work_id) == 0, "allocation %d: a descriptor was left open", fail_at)
-  testing.expectf(t, entry_count(work) == 1, "allocation %d: residue", fail_at)
-  if fail.seen <= fail_at {
-   testing.expect_value(t, diagnostic, "")
-   testing.expect_value(t, text_of_file(document), "new")
-   testing.expect(t, faulted > 0)
-   return
+ // Live and preview: the reply is built before either of them does anything.
+ for dry_run in ([]bool{true, false}) {
+  command := dc.Command{action = .Export, output = .Json, given = {.Dry_Run} if dry_run else {}}
+  faulted := 0
+  swept := false
+  for fail_at in 0 ..< 4096 {
+   arena: virtual.Arena
+   if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+   defer virtual.arena_destroy(&arena)
+   fail := Typed_Fail{backing = virtual.arena_allocator(&arena), fail_at = fail_at}
+   a := mem.Allocator{procedure = typed_fail_proc, data = &fail}
+   reply, diagnostic := export_definition(root, work, "./out", "new", true, command, a)
+   testing.expectf(t, (reply == "") == (diagnostic != ""), "allocation %d: %q and %q", fail_at, reply, diagnostic)
+   testing.expectf(t, descriptors_on(work_id) == 0, "allocation %d: a descriptor was left open", fail_at)
+   testing.expectf(t, entry_count(work) == 1, "allocation %d: residue", fail_at)
+   if fail.seen <= fail_at {
+    testing.expect_value(t, diagnostic, "")
+    testing.expect_value(t, text_of_file(document), "old" if dry_run else "new")
+    testing.expect(t, faulted > 0)
+    swept = true
+    break
+   }
+   faulted += 1
+   if !testing.expectf(t, diagnostic != "" && is_file(document, old_document, "old"), "allocation %d: %q", fail_at, diagnostic) {return}
   }
-  faulted += 1
-  if !testing.expectf(t, diagnostic != "" && is_file(document, old_document, "old"), "allocation %d: %q", fail_at, diagnostic) {return}
+  testing.expect(t, swept, "the sweep did not reach a clean run")
  }
- testing.expect(t, false, "the sweep did not reach a clean run")
+}
+
+// Every allocation of the reply itself, from the insertion into "files" to the
+// last growth of the rendered text, refuses the whole reply; a healthy one names
+// exactly workflow.json in all three formats.
+@(private = "file")
+export_replies_are_whole_or_refused :: proc(t: ^testing.T) {
+ Row :: struct {
+  command: dc.Command,
+  text:    string,
+ }
+ rows := []Row{
+  {{action = .Export, output = .Json}, `{"destination":"/w/out","files":["workflow.json"]}` + "\n"},
+  {{action = .Export, output = .Json, given = {.Dry_Run}}, `{"destination":"/w/out","dryRun":true,"files":["workflow.json"]}` + "\n"},
+  {{action = .Export, output = .Text}, "{\n  \"destination\": \"/w/out\",\n  \"files\": [\n    \"workflow.json\"\n  ]\n}\n"},
+  {{action = .Export, output = .Table}, "FIELD\tVALUE\ndestination\t\"/w/out\"\nfiles\t[\"workflow.json\"]\n"},
+  {{action = .Export, output = .Text, given = {.Dry_Run}}, "{\n  \"destination\": \"/w/out\",\n  \"dryRun\": true,\n  \"files\": [\n    \"workflow.json\"\n  ]\n}\n"},
+  {{action = .Export, output = .Table, given = {.Dry_Run}}, "FIELD\tVALUE\ndestination\t\"/w/out\"\ndryRun\ttrue\nfiles\t[\"workflow.json\"]\n"},
+ }
+ for row in rows {
+  refused := 0
+  clean := false
+  for fail_at in 0 ..< 256 {
+   arena: virtual.Arena
+   if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+   defer virtual.arena_destroy(&arena)
+   fail := Typed_Fail{backing = virtual.arena_allocator(&arena), fail_at = fail_at}
+   text, prepared := export_text(row.command, "/w/out", mem.Allocator{procedure = typed_fail_proc, data = &fail})
+   if fail.seen <= fail_at {
+    testing.expectf(t, prepared && text == row.text, "%v: %q", row.command.output, text)
+    clean = true
+    break
+   }
+   refused += 1
+   testing.expectf(t, !prepared && text == "", "%v allocation %d: %q", row.command.output, fail_at, text)
+  }
+  testing.expectf(t, refused > 0 && clean, "%v %v: %d refusals", row.command.output, row.command.given, refused)
+ }
+}
+
+@(private = "file")
+Written :: struct {
+ out, err:   strings.Builder,
+ out_writes: int,
+}
+
+@(private = "file")
+record_write :: proc(data: rawptr, stream: pdfcli.Stream, text: string) -> bool {
+ w := (^Written)(data)
+ if stream == .Out {
+  w.out_writes += 1
+  strings.write_string(&w.out, text)
+ } else {
+  strings.write_string(&w.err, text)
+ }
+ return true
+}
+
+// Every allocation up to the finished reply fails in turn, in every format, live
+// and preview, through the command's own output branch. A lost one exits 1 with
+// no stdout, before anything is staged; the healthy run writes the reply once.
+@(private = "file")
+export_command_refuses_a_lost_reply :: proc(t: ^testing.T) {
+ made, directory := private_tree(t)
+ defer if made != "" {os.remove_all(made)}
+ if directory == "" {return}
+ work, work_made := under(directory, "command")
+ destination, destination_made := under(work, "out")
+ document, document_made := under(destination, "workflow.json")
+ if !testing.expect(t, work_made && destination_made && document_made && os.make_directory(work, OWNER_ONLY) == nil) {return}
+ spelled, spell_error := strings.concatenate({work, "/./out"}, context.temp_allocator)
+ if !testing.expect(t, spell_error == nil) {return}
+ root: catalog.Verified_Root
+ if !testing.expect_value(t, publish_export(root, destination, "old", false, false, context.temp_allocator), "") {return}
+ old_document, seen := observed(document)
+ work_id, work_seen := observed(work)
+ if !testing.expect(t, seen && work_seen) {return}
+
+ for output in ([]dc.Output{.Json, .Text, .Table}) {
+  for dry_run in ([]bool{true, false}) {
+   command := dc.Command{action = .Export, output = output, given = {.Dry_Run} if dry_run else {}}
+
+   // How many allocations build the destination and the reply.
+   counting_arena: virtual.Arena
+   if !testing.expect(t, virtual.arena_init_growing(&counting_arena) == nil) {return}
+   defer virtual.arena_destroy(&counting_arena)
+   counting := Typed_Fail{backing = virtual.arena_allocator(&counting_arena), fail_at = -1}
+   counted := mem.Allocator{procedure = typed_fail_proc, data = &counting}
+   counted_spelled, _, valid := definition_cli_paths(work, "./out", counted)
+   if !testing.expect(t, valid) {return}
+   text, prepared := export_text(command, counted_spelled, counted)
+   if !testing.expect(t, prepared && text == command_reply(output, spelled, dry_run) && counting.seen > 0) {return}
+
+   for fail_at in 0 ..< counting.seen {
+    arena: virtual.Arena
+    if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+    defer virtual.arena_destroy(&arena)
+    fail := Typed_Fail{backing = virtual.arena_allocator(&arena), fail_at = fail_at}
+    written := Written{out = strings.builder_make(context.temp_allocator), err = strings.builder_make(context.temp_allocator)}
+    staged := 0
+    code := export_command(
+     root, work, "./out", "new", true, command, mem.Allocator{procedure = typed_fail_proc, data = &fail},
+     File_Write{data = &staged, staged = count_staged}, {data = &written, write = record_write},
+    )
+    testing.expectf(t, fail.seen > fail_at, "%v dry_run=%v allocation %d was never made", output, dry_run, fail_at)
+    testing.expectf(t, code == 1 && written.out_writes == 0 && strings.to_string(written.err) != "", "%v dry_run=%v allocation %d: %d %q", output, dry_run, fail_at, code, strings.to_string(written.out))
+    testing.expectf(t, staged == 0 && entry_count(work) == 1, "%v dry_run=%v allocation %d: staged %d", output, dry_run, fail_at, staged)
+    testing.expect(t, is_file(document, old_document, "old"))
+    testing.expect_value(t, descriptors_on(work_id), 0)
+   }
+
+   // Preview runs first, so the bundle is still the old one there.
+   written := Written{out = strings.builder_make(context.temp_allocator), err = strings.builder_make(context.temp_allocator)}
+   staged := 0
+   code := export_command(
+    root, work, "./out", "old", true, command, context.temp_allocator,
+    File_Write{data = &staged, staged = count_staged}, {data = &written, write = record_write},
+   )
+   testing.expect_value(t, code, 0)
+   testing.expect_value(t, written.out_writes, 1)
+   testing.expect_value(t, strings.to_string(written.out), command_reply(output, spelled, dry_run))
+   testing.expect_value(t, strings.to_string(written.err), "")
+   testing.expect_value(t, staged, 0 if dry_run else 1)
+   testing.expect_value(t, text_of_file(document), "old")
+   testing.expect_value(t, descriptors_on(work_id), 0)
+   seen_again: bool
+   old_document, seen_again = observed(document)
+   if !testing.expect(t, seen_again) {return}
+  }
+ }
+}
+
+// The expected stdout of one export, spelled out here rather than rendered.
+@(private = "file")
+command_reply :: proc(output: dc.Output, destination: string, dry_run: bool) -> string {
+ marker: string
+ switch output {
+ case .Json:
+  return json_reply(destination, dry_run)
+ case .Text:
+  marker = "  \"dryRun\": true,\n" if dry_run else ""
+  return strings.concatenate({"{\n  \"destination\": \"", destination, "\",\n", marker, "  \"files\": [\n    \"workflow.json\"\n  ]\n}\n"}, context.temp_allocator)
+ case .Table:
+  marker = "dryRun\ttrue\n" if dry_run else ""
+  return strings.concatenate({"FIELD\tVALUE\ndestination\t\"", destination, "\"\n", marker, "files\t[\"workflow.json\"]\n"}, context.temp_allocator)
+ }
+ return ""
 }
 
 @(private = "file")
@@ -405,6 +562,8 @@ export_prepares_the_printed_destination :: proc(t: ^testing.T) {
  staged := 0
  host := File_Write{data = &staged, staged = count_staged}
 
+ live_command := dc.Command{action = .Export, output = .Json}
+ preview_command := dc.Command{action = .Export, output = .Json, given = {.Dry_Run}}
  // Nothing exists yet, then a bundle does.
  old_directory, old_document: Object_ID
  for exists in ([]bool{false, true}) {
@@ -415,7 +574,7 @@ export_prepares_the_printed_destination :: proc(t: ^testing.T) {
    // The join of a relative target is the first allocation.
    fail := Typed_Fail{backing = virtual.arena_allocator(&arena), fail_at = 0}
    before := staged
-   printed, diagnostic := export_definition(root, work, "./out", "lost", true, dry_run, mem.Allocator{procedure = typed_fail_proc, data = &fail}, host)
+   printed, diagnostic := export_definition(root, work, "./out", "lost", true, preview_command if dry_run else live_command, mem.Allocator{procedure = typed_fail_proc, data = &fail}, host)
    testing.expect(t, fail.seen > 0)
    testing.expectf(t, printed == "" && diagnostic == "invalid export destination", "exists=%v dry_run=%v: %q %q", exists, dry_run, printed, diagnostic)
    testing.expect_value(t, staged, before)
@@ -429,28 +588,30 @@ export_prepares_the_printed_destination :: proc(t: ^testing.T) {
   }
   if exists {break}
 
-  printed, diagnostic := export_definition(root, work, "./out", "one", false, false, context.temp_allocator, host)
+  printed, diagnostic := export_definition(root, work, "./out", "one", false, live_command, context.temp_allocator, host)
   testing.expect_value(t, diagnostic, "")
-  testing.expect_value(t, printed, spelled)
+  testing.expect_value(t, printed, json_reply(spelled, false))
   testing.expect_value(t, staged, 1)
   testing.expect_value(t, text_of_file(document), "one")
   seen_directory, seen_document: bool
   old_directory, seen_directory = observed(destination)
   old_document, seen_document = observed(document)
   if !testing.expect(t, seen_directory && seen_document) {return}
-  live := definition_cli_render({action = .Export, output = .Json}, export_reply(printed, context.temp_allocator), context.temp_allocator)
-  testing.expect(t, strings.contains(live, "/./out") && !strings.contains(live, "dryRun"))
  }
 
- preview, preview_diagnostic := export_definition(root, work, "./out", "two", true, true, context.temp_allocator, host)
+ preview, preview_diagnostic := export_definition(root, work, "./out", "two", true, preview_command, context.temp_allocator, host)
  testing.expect_value(t, preview_diagnostic, "")
- testing.expect_value(t, preview, spelled)
+ testing.expect_value(t, preview, json_reply(spelled, true))
  testing.expect_value(t, staged, 1)
  testing.expect(t, is_file(document, old_document, "one"))
- marked := definition_cli_render({action = .Export, output = .Json, given = {.Dry_Run}}, export_reply(preview, context.temp_allocator), context.temp_allocator)
- testing.expect(t, strings.contains(marked, "/./out") && strings.contains(marked, "dryRun"))
 
- absolute, absolute_diagnostic := export_definition(root, work, verbatim, "two", true, true, context.temp_allocator, host)
+ absolute, absolute_diagnostic := export_definition(root, work, verbatim, "two", true, preview_command, context.temp_allocator, host)
  testing.expect_value(t, absolute_diagnostic, "")
- testing.expect_value(t, absolute, verbatim)
+ testing.expect_value(t, absolute, json_reply(verbatim, true))
+}
+
+@(private = "file")
+json_reply :: proc(destination: string, dry_run: bool) -> string {
+ marker := `"dryRun":true,` if dry_run else ""
+ return strings.concatenate({`{"destination":"`, destination, `",`, marker, `"files":["workflow.json"]}`, "\n"}, context.temp_allocator)
 }

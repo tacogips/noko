@@ -6,18 +6,23 @@ package pkgstore_local
 // and restoration. Every expected path, message and order is written by hand.
 // transaction_fault_cases reaches these through durability_cases.
 
+import "base:runtime"
+import "core:fmt"
+import "core:mem"
+import vmem "core:mem/virtual"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
+import reg "../../pkgregistry"
 
-@(private = "file")
+@(private)
 Event :: struct {
 	step:  Step,
 	index: int,
 }
 
 // Records every probed step in order and applies the faults of Fault.
-@(private = "file")
+@(private)
 Trace :: struct {
 	fault:  Fault,
 	events: [256]Event,
@@ -34,7 +39,7 @@ trace_at :: proc(ctx: rawptr, step: Step, index: int) -> bool {
 	return fault_at(&s.fault, step, index)
 }
 
-@(private = "file")
+@(private)
 trace_of :: proc(s: ^Trace) -> Probe {
 	return {s, trace_at}
 }
@@ -417,4 +422,431 @@ durability_cases :: proc(t: ^testing.T) {
 	visible_sync_case(t)
 	failed_restore_cases(t)
 	foreign_backup_cases(t)
+	recovery_reply_cases(t)
+	uncertain_checkout_cases(t)
+	pinned_download_refusal_cases(t)
+	pinned_storage_cases(t)
+	replacement_cycle_cases(t)
+	update_dependency_cases(t)
+}
+
+@(private)
+count_of :: proc(events: []Event, e: Event) -> (n: int) {
+	for have in events {
+		if have == e {n += 1}
+	}
+	return
+}
+
+// One update that ends badly, run through the real reply copies.
+@(private = "file")
+Recovery_Case :: struct {
+	name:      string,
+	fault:     Fault,
+	diagnosis: string,
+	// What the caller learns when the diagnosis cannot be copied.
+	lost:      string,
+	committed, recovery: bool,
+	// Events of the lockfile: the transfer and the sync after its rename.
+	transfers, syncs: int,
+}
+
+// A lost diagnosis never hides that the store needs recovery, and a clean
+// rollback never claims it does.
+@(private = "file")
+recovery_reply_cases :: proc(t: ^testing.T) {
+	cases := []Recovery_Case {
+		{
+			name = "refused lock transfer", fault = refuse_steps(.File_Transfer, LOCK_TRANSFER),
+			diagnosis = "package: writing the lockfile failed\n", lost = LOST_REPLY, transfers = 1,
+		},
+		{
+			name = "unconfirmed lock", fault = refuse_steps(.Lock_Sync, LOCK_TRANSFER),
+			diagnosis = "package: lockfile publication is uncertain; recovery required\n", lost = LOST_RECOVERY,
+			recovery = true, transfers = 1, syncs = 1,
+		},
+		{
+			name = "failed restoration", fault = Fault{refuse = {.File_Transfer, .Restore}, index = {LOCK_TRANSFER, 0}, refusals = 2},
+			diagnosis = "package: package store rollback is uncertain; recovery required\n", lost = LOST_RECOVERY,
+			recovery = true, transfers = 1,
+		},
+		{
+			name = "failed cleanup", fault = refuse_steps(.Remove_Backup, 0),
+			diagnosis = "package: cleaning transaction backup failed; recovery required\n", lost = LOST_RECOVERY,
+			committed = true, recovery = true, transfers = 1, syncs = 1,
+		},
+	}
+	for c in cases {
+		// 0 keeps the diagnosis, 1 refuses its copy. A refusal has no report.
+		for refuse_at in ([]int{0, 1}) {
+			f, old, next := upgradable(t)
+			defer fixture_destroy(f)
+			context.allocator = vmem.arena_allocator(&f.arena)
+			context.temp_allocator = context.allocator
+			tracking: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&tracking, runtime.heap_allocator(), runtime.heap_allocator())
+			tracking.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+			defer mem.tracking_allocator_destroy(&tracking)
+			// lifetime: state, tracking and trace outlive the command and its release.
+			state := Reply_Refusal{backing = mem.tracking_allocator(&tracking), refuse_at = refuse_at}
+			allocator := mem.Allocator{reply_refuse, &state}
+			trace := Trace{fault = c.fault}
+			done := run_command(UPGRADE, nil, f.env, SERVICES, allocator, trace_of(&trace))
+			events := trace.events[:trace.count]
+			for i in 0 ..< c.fault.refusals {
+				testing.expectf(t, trace.fault.hits[i] == 1, "%s: fault %d hit %d times", c.name, i, trace.fault.hits[i])
+			}
+			testing.expectf(t, refuse_at == 0 || state.calls >= refuse_at, "%s: copy refusal not reached", c.name)
+			testing.expectf(t, done.code == 1 && done.out == "", "%s: %d %q", c.name, done.code, done.out)
+			testing.expect_value(t, done.err, c.diagnosis if refuse_at == 0 else c.lost)
+			testing.expect_value(t, done.lost, refuse_at != 0)
+			testing.expectf(t, done.committed == c.committed && done.recovery == c.recovery, "%s: committed %v recovery %v", c.name, done.committed, done.recovery)
+			testing.expect_value(t, count_of(events, {.File_Transfer, LOCK_TRANSFER}), c.transfers)
+			testing.expect_value(t, count_of(events, {.Lock_Sync, LOCK_TRANSFER}), c.syncs)
+			outcome_destroy(&done, allocator)
+			testing.expect_value(t, len(tracking.allocation_map), 0)
+			testing.expect_value(t, len(tracking.bad_free_array), 0)
+
+			lock, problem := read_lockfile(f.env.cwd)
+			entry, found := find_entry(lock, "lib")
+			published := c.syncs == 1
+			testing.expectf(t, problem == "" && found && entry.digest == (next if published else old.digest), "%s: lockfile", c.name)
+			testing.expectf(t, pending(f) == c.recovery, "%s: journal", c.name)
+			// The database is reconciled only after a complete commit.
+			testing.expectf(t, rows(f) == old.database, "%s: database", c.name)
+			switch c.name {
+			case "refused lock transfer":
+				testing.expect(t, identity_at(store_file(f, "lib")) == old.tree)
+				testing.expect(t, !exists(store_file(f, ".old-lib")))
+			case "unconfirmed lock", "failed cleanup":
+				testing.expect_value(t, text_of(store_file(f, ".old-lib/" + MANIFEST_NAME)), old.manifest)
+				testing.expect_value(t, text_of(store_file(f, ".pkg-admissions/.old-lib.json")), old.receipt)
+			case "failed restoration":
+				testing.expect(t, identity_at(store_file(f, ".old-lib")) == old.tree)
+			}
+		}
+	}
+
+	// A diagnosis that could not even be made still says recovery.
+	made := owned(1, "", "", context.allocator, recovery = true)
+	testing.expect(t, made.code == 1 && made.lost && made.recovery)
+	testing.expect_value(t, made.err, LOST_RECOVERY)
+	outcome_destroy(&made)
+}
+
+// A checkout whose previous destination cannot be confirmed back needs
+// recovery; one that is confirmed back does not.
+@(private = "file")
+uncertain_checkout_cases :: proc(t: ^testing.T) {
+	for stranded in ([]bool{false, true}) {
+		f := installed(t)
+		defer fixture_destroy(f)
+		context.allocator = vmem.arena_allocator(&f.arena)
+		context.temp_allocator = context.allocator
+		testing.expect(t, make_directory(f.env.cwd, "copy"))
+		trace := Trace{fault = refuse_steps(.Inspect_Checkout, 0)}
+		if stranded {trace.fault.refuse[1], trace.fault.refusals = .Reverse_Checkout, 2}
+		done := run_command({verb = .Checkout, target = "lib", destination = "copy", overwrite = true}, nil, f.env, SERVICES, context.allocator, trace_of(&trace))
+		testing.expect_value(t, trace.fault.hits[0], 1)
+		testing.expectf(t, done.code == 1 && !done.committed && done.recovery == stranded, "stranded %v: %d %q", stranded, done.code, done.err)
+		testing.expect_value(t, strings.contains(done.err, "recovery required"), stranded)
+		outcome_destroy(&done)
+	}
+}
+
+@(private = "file")
+PINNED_REVISION :: "0123456789012345678901234567890123456789"
+
+@(private = "file")
+PINNED_LOCK :: `{"generatedBy":"noko","lockfileVersion":1,"packages":{"tool":{"dependencies":[],"integrity":{"algorithm":"sha256","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111","format":"noko-pkg-sha256-v1"},"kind":"workflow","name":"tool","plugins":[],"source":{"gitRevision":"` + PINNED_REVISION + `","kind":"GitHub","reference":"https://github.com/o/r.git"},"version":"1.0.0"}}}`
+
+@(private = "file")
+Pinned_Download :: struct {
+	reply:  string, // what the service returns
+	calls:  int,
+	pinned: bool, // the locked commit was asked for
+}
+
+@(private = "file")
+pinned_download :: proc(ctx: rawptr, source: reg.Github_Source, revision, path: string) -> string {
+	s := (^Pinned_Download)(ctx)
+	s.calls += 1
+	s.pinned = revision == PINNED_REVISION
+	return s.reply
+}
+
+// A refused pinned download caches no snapshot path and reaches no archive open,
+// extraction or commit step. The control claims success without writing a file:
+// it is cached and the open is attempted, so the observations can see both.
+@(private = "file")
+pinned_download_refusal_cases :: proc(t: ^testing.T) {
+	for reply in ([]string{GITHUB_FAILED, ""}) {
+		f := fixture(t)
+		defer fixture_destroy(f)
+		context.allocator = vmem.arena_allocator(&f.arena)
+		context.temp_allocator = context.allocator
+		put(t, f.env.cwd, LOCKFILE_NAME, PINNED_LOCK)
+		before, database := snapshot(f), rows(f)
+		download := Pinned_Download{reply = reply}
+		trace: Trace
+		services := SERVICES
+		services.ctx, services.github = &download, pinned_download
+		w := Work{env = f.env, services = services, probe = trace_of(&trace)}
+		code, out, err := execute(&w, {verb = .Ci})
+		events := trace.events[:trace.count]
+		testing.expect_value(t, download.calls, 1)
+		testing.expect(t, download.pinned)
+		testing.expectf(t, code == 1 && out == "", "%q: %d %q", reply, code, out)
+		refused := reply != ""
+		testing.expect_value(t, err, "package: the GitHub download failed\n" if refused else "package: invalid GitHub archive\n")
+		testing.expect_value(t, len(w.fetched), 0 if refused else 1)
+		testing.expect_value(t, count_of(events, {.Archive_Open, 0}), 0 if refused else 1)
+		for step in ([]Step{.Archive_Extract, .Prepare, .Journal_Write}) {
+			testing.expect_value(t, count_of(events, {step, 0}), 0)
+		}
+		testing.expect(t, snapshot(f) == before && rows(f) == database && !pending(f))
+	}
+}
+
+// The sizes a command asked for, in order, behind the strict allocator.
+@(private = "file")
+Sizes :: struct {
+	backing: mem.Allocator,
+	sizes:   [32]int,
+	count:   int,
+}
+
+@(private = "file")
+record_size :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	s := (^Sizes)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if size > 0 && s.count < len(s.sizes) {
+			s.sizes[s.count] = size
+			s.count += 1
+		}
+	}
+	return s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+// A pinned download on a miss asks for five blocks: the room of the stage list,
+// the staging pattern and its buffer, the source.zip path and the cache slots.
+// Losing any of them calls no service and caches nothing.
+@(private = "file")
+pinned_storage_cases :: proc(t: ^testing.T) {
+	source, parsed := reg.parse_github("https://github.com/o/r")
+	if !testing.expect(t, parsed) {return}
+	// 0 refuses nothing; 4 is the path, 5 the cache reservation.
+	for refuse_at in 0 ..= 5 {
+		f := fixture(t)
+		defer fixture_destroy(f)
+		context.allocator = vmem.arena_allocator(&f.arena)
+		context.temp_allocator = context.allocator
+		download: Pinned_Download
+		services := SERVICES
+		services.ctx, services.github = &download, pinned_download
+		sizes := Sizes{backing = context.allocator}
+		w := Work{env = f.env, services = services}
+		w.strict = {backing = {record_size, &sizes}, refuse_at = refuse_at}
+		path, err: string
+		{
+			context.allocator = strict_allocator(&w.strict)
+			context.temp_allocator = context.allocator
+			path, err = github_archive(&w, source, PINNED_REVISION)
+		}
+		if refuse_at == 0 {
+			testing.expect_value(t, err, "")
+			testing.expect_value(t, w.strict.calls, 5)
+			testing.expect_value(t, sizes.sizes[3], len(path))
+			testing.expect_value(t, sizes.sizes[4], 4 * size_of(Fetched))
+			again, again_err: string
+			{
+				context.allocator = strict_allocator(&w.strict)
+				context.temp_allocator = context.allocator
+				again, again_err = github_archive(&w, source, PINNED_REVISION)
+			}
+			testing.expect(t, path != "" && again == path && again_err == "")
+			testing.expect_value(t, download.calls, 1)
+			testing.expect_value(t, len(w.fetched), 1)
+		} else {
+			testing.expectf(t, w.strict.failed && w.strict.calls == refuse_at, "%d: not reached", refuse_at)
+			testing.expectf(t, path == "" && err != "", "%d: %q %q", refuse_at, path, err)
+			testing.expectf(t, download.calls == 0 && len(w.fetched) == 0, "%d: %d calls", refuse_at, download.calls)
+		}
+		stage := w.stages[0].path if len(w.stages) > 0 else ""
+		work_destroy(&w)
+		testing.expect(t, stage == "" || !exists(stage))
+	}
+
+	// A refusal of the service after the reservation adds no entry.
+	{
+		f := fixture(t)
+		defer fixture_destroy(f)
+		context.allocator = vmem.arena_allocator(&f.arena)
+		context.temp_allocator = context.allocator
+		download := Pinned_Download{reply = GITHUB_FAILED}
+		services := SERVICES
+		services.ctx, services.github = &download, pinned_download
+		w := Work{env = f.env, services = services}
+		defer work_destroy(&w)
+		path, err := github_archive(&w, source, PINNED_REVISION)
+		testing.expect(t, path == "" && err == GITHUB_FAILED && download.calls == 1 && len(w.fetched) == 0)
+	}
+
+	// The whole command: wherever one allocation is lost, a snapshot is opened
+	// only when it was asked for and cached, and nothing changes. No run writes,
+	// so one set of roots serves them all. The fixture arena keeps the baseline;
+	// each ordinal's command, snapshot and rows live in scratch and go with it.
+	f := fixture(t)
+	defer fixture_destroy(f)
+	context.allocator = vmem.arena_allocator(&f.arena)
+	context.temp_allocator = context.allocator
+	put(t, f.env.cwd, LOCKFILE_NAME, PINNED_LOCK)
+	before, database := snapshot(f), rows(f)
+	baseline := f.arena.total_used
+
+	// lifetime: scratch is owned here; nothing an ordinal allocates in it is read
+	// after the reset that starts the next one.
+	scratch: vmem.Arena
+	if !testing.expect(t, vmem.arena_init_growing(&scratch) == nil) {return}
+	defer vmem.arena_destroy(&scratch)
+	hits, peak, last := 0, uint(0), 0
+	reached := false
+	for refuse_at in 1 ..= 2000 {
+		peak = max(peak, scratch.total_used)
+		vmem.arena_free_all(&scratch)
+		testing.expect_value(t, scratch.total_used, 0)
+		context.allocator = vmem.arena_allocator(&scratch)
+		context.temp_allocator = context.allocator
+		last = refuse_at
+
+		download: Pinned_Download
+		trace: Trace
+		services := SERVICES
+		services.ctx, services.github = &download, pinned_download
+		w := Work{env = f.env, services = services, probe = trace_of(&trace)}
+		w.strict.refuse_at = refuse_at
+		code, out, err := execute(&w, {verb = .Ci})
+		events := trace.events[:trace.count]
+		testing.expectf(t, code == 1 && out == "", "%d: %d %q", refuse_at, code, out)
+		if count_of(events, {.Archive_Open, 0}) != 0 {
+			testing.expectf(t, download.calls == 1 && len(w.fetched) == 1, "%d: opened without a cached path", refuse_at)
+		}
+		for step in ([]Step{.Archive_Extract, .Prepare, .Journal_Write}) {
+			testing.expect_value(t, count_of(events, {step, 0}), 0)
+		}
+		testing.expect(t, snapshot(f) == before && rows(f) == database && !pending(f))
+		if w.strict.calls < refuse_at {
+			// Past the last allocation: the plain refusal of an archive that the
+			// fake service never wrote.
+			testing.expect(t, !w.strict.failed && download.pinned)
+			testing.expect_value(t, download.calls, 1)
+			testing.expect_value(t, len(w.fetched), 1)
+			testing.expect_value(t, count_of(events, {.Archive_Open, 0}), 1)
+			testing.expect_value(t, err, "package: invalid GitHub archive\n")
+			reached = true
+			break
+		}
+		if w.strict.failed {hits += 1}
+	}
+	peak = max(peak, scratch.total_used)
+	testing.expect(t, reached)
+	testing.expect_value(t, hits, last - 1)
+	testing.expectf(t, peak > 0 && peak <= SCRATCH_BOUND, "one iteration kept %d bytes", peak)
+	testing.expect_value(t, f.arena.total_used, baseline)
+}
+
+// The work of the cycle rule is one lookup per dependency mention, none for a
+// leaf, and every lost allocation refuses.
+@(private = "file")
+replacement_cycle_cases :: proc(t: ^testing.T) {
+	arena: vmem.Arena
+	if !testing.expect(t, vmem.arena_init_growing(&arena) == nil) {return}
+	defer vmem.arena_destroy(&arena)
+	context.allocator = vmem.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
+
+	// "a" and "b", and a chain of 1000 packages neither of them reaches.
+	CHAIN :: 1000
+	entries := make([]Entry, CHAIN + 2)
+	links := make([][1]string, CHAIN)
+	entries[0], entries[1] = {name = "a"}, {name = "b"}
+	for i in 0 ..< CHAIN {
+		entries[i + 2] = {name = fmt.aprintf("z%d", i)}
+		if i > 0 {
+			links[i - 1] = {entries[i + 2].name}
+			entries[i + 1].dependencies = links[i - 1][:]
+		}
+	}
+	lock := Lockfile{present = true, entries = entries}
+	w: Work
+	lookups := 0
+	testing.expect_value(t, replacement_cycle(&w, lock, "a", {}, &lookups), "")
+	testing.expect_value(t, lookups, 0)
+	// One mention by the replacement and one by each link of the chain.
+	testing.expect_value(t, replacement_cycle(&w, lock, "a", {"b"}, &lookups), "")
+	testing.expect_value(t, lookups, 1 + CHAIN - 1)
+
+	// A cycle through an installed package, and holes below a direct dependency.
+	back := [1]string{"a"}
+	entries[1].dependencies = back[:]
+	testing.expect_value(t, replacement_cycle(&w, lock, "a", {"b"}), "package dependency cycle")
+	hole := [1]string{"gone"}
+	entries[1].dependencies = hole[:]
+	testing.expect_value(t, replacement_cycle(&w, lock, "a", {"b"}), "")
+
+	small := Lockfile{present = true, entries = entries[:2]}
+	refused := 0
+	for k in 1 ..< 256 {
+		scratch: vmem.Arena
+		if !testing.expect(t, vmem.arena_init_growing(&scratch) == nil) {return}
+		defer vmem.arena_destroy(&scratch)
+		starved: Work
+		starved.strict = {backing = vmem.arena_allocator(&scratch), refuse_at = k}
+		context.allocator = strict_allocator(&starved.strict)
+		context.temp_allocator = context.allocator
+		problem := replacement_cycle(&starved, small, "a", {"b"})
+		if starved.strict.calls < k {
+			testing.expect_value(t, problem, "")
+			break
+		}
+		refused += 1
+		testing.expectf(t, problem == OUT_OF_MEMORY, "allocation %d: %q", k, problem)
+	}
+	testing.expect(t, refused > 0)
+}
+
+// Preview and live refuse a replacement that closes a cycle or lacks a direct
+// dependency; an acyclic one installs.
+@(private = "file")
+update_dependency_cases :: proc(t: ^testing.T) {
+	Row :: struct {
+		dependencies, err: string,
+		damage:            bool, // the installed tree of seed changed
+	}
+	rows := []Row {
+		{dependencies = `"app"`, err = "package: package dependency cycle\n"},
+		{dependencies = `"gone"`, err = "package: missing dependency\n"},
+		{dependencies = `"seed"`, err = "package: missing dependency\n", damage = true},
+		{dependencies = `"seed"`},
+	}
+	for row in rows {
+		for dry_run in ([]bool{true, false}) {
+			f := installed(t)
+			defer fixture_destroy(f)
+			context.allocator = vmem.arena_allocator(&f.arena)
+			context.temp_allocator = context.allocator
+			next := package_at(t, join(f.root, "registry"), "lib", "lib", "2.0.0", row.dependencies)
+			if row.damage {put(t, f.env.cwd, STORE_DIRECTORY + "/seed/" + MANIFEST_NAME, `{"name":"seed","version":"9.0.0"}`)}
+			before := snapshot(f)
+			d := drive(f, {verb = .Update, target = "lib", dry_run = dry_run})
+			testing.expectf(t, d.err == row.err && (d.code == 0) == (row.err == ""), "%v dry_run %v: %d %q", row, dry_run, d.code, d.err)
+			lock, problem := read_lockfile(f.env.cwd)
+			entry, found := find_entry(lock, "lib")
+			testing.expect(t, problem == "" && found)
+			published := row.err == "" && !dry_run
+			testing.expect_value(t, entry.digest, next if published else f.lib_digest)
+			if !published {testing.expect(t, snapshot(f) == before)}
+		}
+	}
 }

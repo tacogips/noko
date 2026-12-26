@@ -987,7 +987,7 @@ counted_validate :: proc(ctx: rawptr, path: string) -> (Validated, string) {
 	return fake_validate(ctx, path)
 }
 
-@(private = "file")
+@(private)
 generation :: proc(f: ^Fixture) -> i64 {
 	db, opened := open_database(f.env.db_path)
 	if !opened {return -1}

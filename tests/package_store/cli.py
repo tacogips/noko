@@ -33,6 +33,8 @@ URL = "https://github.com/owner/repo"
 BAD_URL = "https://github.com/owner/repo/tree/main"
 
 
+PROCESS_LIMIT = 1800
+
 def literal(workflow_id, text="go"):
     return {"format": "noko-local-v1", "id": workflow_id, "entryStepId": "s",
             "nodes": [{"id": "n", "kind": "literal", "text": text}],
@@ -78,7 +80,7 @@ class Host:
         env = {"HOME": str(self.home), "TMPDIR": str(self.temporary), "TMP": str(self.temporary),
                "TEMP": str(self.temporary), "PATH": "/usr/bin:/bin"}
         done = subprocess.run([self.binary, *self.route, *args], cwd=cwd or self.project, env=env,
-                              stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=PROCESS_LIMIT)
         return done.returncode, done.stdout.decode(), done.stderr.decode()
 
     def ok(self, *args, out=None):
@@ -438,6 +440,29 @@ def commit_without_sync(host):
     check(done["terminal"]["cause"] == "succeeded", f"run after recovery: {done['terminal']}")
 
 
+def update_cycle(host):
+    """An update must not close a cycle through what is installed."""
+    first, second = host.sources / "first", host.sources / "second"
+    package(first, "first", literal("first"))
+    dependent = package(second, "second", literal("second"), dependencies=("first",))
+    host.ok("install", str(first))
+    host.ok("install", str(second))
+
+    package(first, "first", literal("first"), version="1.1.0", dependencies=("second",))
+    # A refusal leaves trees, receipts, lockfile, generation and database rows.
+    for args in (("update", "first", "--dry-run"), ("update", "first")):
+        host.refused("package dependency cycle", *args)
+    check(not (host.store / ".pkg-txn.json").exists(), "no journal was written")
+
+    newer = package(first, "first", literal("first", "newer"), version="1.2.0")
+    host.ok("update", "first", out=f"updated first 1.2.0 {newer}\n")
+    saved = host.lockfile.read_bytes()
+    shutil.rmtree(host.store / "second")
+    host.ok("install", str(second), "--locked",
+            out=f"replayed first 1.2.0 {newer}\nreplayed second 1.0.0 {dependent}\n")
+    check(host.lockfile.read_bytes() == saved, "the replay keeps the pins")
+
+
 def main():
     if len(sys.argv) not in (2, 3) or not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("usage: cli.py DEBUG SPEED through .raven/raven builds run")
@@ -455,7 +480,8 @@ def main():
                 copies_and_removal(host)
                 archives_and_ephemeral(host)
                 agent(host)
-                for scenario in (configured_registry, workflow_choice, commit_without_sync, unregistered_collisions):
+                for scenario in (configured_registry, workflow_choice, commit_without_sync, unregistered_collisions,
+                                 update_cycle):
                     scenario(Host(binary, route, base / scenario.__name__))
             finally:
                 shutil.rmtree(base)

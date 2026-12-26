@@ -134,34 +134,89 @@ definition_cli_render :: proc(command: dc.Command, value: dc.Value, a: mem.Alloc
 	return strings.to_string(out)
 }
 
-// Publishes one export and returns the destination to print, which keeps the
-// caller's spelling. Both forms of the path exist before anything is staged, so
-// no failure after a publication is left to report it. lifetime: printed borrows
-// from target or lives in `a`.
+// The whole text of one export reply, or false when any allocation for it was
+// lost: a dropped field or a cut text is never printed. lifetime: `a` owns it.
+export_text :: proc(command: dc.Command, printed: string, a: mem.Allocator) -> (string, bool) {
+	latch: Typed_Latch
+	checked := typed_latch(&latch, a)
+	reply, whole := export_reply(printed, .Dry_Run in command.given, checked)
+	if !whole {
+		return "", false
+	}
+	text := definition_cli_render(command, reply, checked)
+	if latch.failed || text == "" {
+		return "", false
+	}
+	return text, true
+}
+
+// Publishes one export and returns the reply to print, whose destination keeps
+// the caller's spelling. The destination and the reply exist before anything is
+// staged, so no failure after a publication is left to report them.
+// lifetime: reply lives in `a`.
 export_definition :: proc(
 	root: catalog.Verified_Root,
 	cwd, target, source: string,
-	overwrite, dry_run: bool,
+	overwrite: bool,
+	command: dc.Command,
 	a: mem.Allocator,
 	files := File_Write{},
-) -> (printed: string, diagnostic: string) {
+) -> (reply: string, diagnostic: string) {
 	spelled, destination, valid := definition_cli_paths(cwd, target, a)
 	if !valid {
 		return "", "invalid export destination"
 	}
-	if failed := publish_export(root, destination, source, overwrite, dry_run, a, files); failed != "" {
+	text, prepared := export_text(command, spelled, a)
+	if !prepared {
+		return "", "cannot build the export reply; nothing was written"
+	}
+	if failed := publish_export(root, destination, source, overwrite, .Dry_Run in command.given, a, files); failed != "" {
 		return "", failed
 	}
-	return spelled, ""
+	return text, ""
 }
 
-export_reply :: proc(printed: string, a: mem.Allocator) -> dc.Value {
+// The export branch of the command: one stdout write after a successful
+// publication or preview, or the diagnostic on stderr and nothing on stdout.
+export_command :: proc(
+	root: catalog.Verified_Root,
+	cwd, target, source: string,
+	overwrite: bool,
+	command: dc.Command,
+	a: mem.Allocator,
+	files := File_Write{},
+	output := Command_Output{},
+) -> int {
+	reply, diagnostic := export_definition(root, cwd, target, source, overwrite, command, a, files)
+	if diagnostic != "" {
+		_ = command_write(output, .Err, diagnostic)
+		_ = command_write(output, .Err, "\n")
+		return 1
+	}
+	return 0 if command_write(output, .Out, reply) else 1
+}
+
+// The object of one export reply. Its storage, with room for the preview marker,
+// is reserved before anything is inserted: dc.set inserts the key and the value
+// separately, and a refused growth of one would leave them unpaired.
+// lifetime: the reply lives in `a`.
+@(private = "file")
+export_reply :: proc(printed: string, preview: bool, a: mem.Allocator) -> (dc.Value, bool) {
 	files := dc.array_value(a)
-	append(&files.items, dc.string_value(dc.SOURCE_FILE))
 	out := dc.object_value(a)
+	fields := 3 if preview else 2
+	if reserve(&files.items, 1) != nil || reserve(&out.keys, fields) != nil || reserve(&out.items, fields) != nil {
+		return {}, false
+	}
+	if n, err := append(&files.items, dc.string_value(dc.SOURCE_FILE)); n != 1 || err != nil {
+		return {}, false
+	}
 	dc.set(&out, "destination", dc.string_value(printed))
 	dc.set(&out, "files", files)
-	return out
+	if len(out.keys) != 2 || len(out.items) != 2 {
+		return {}, false
+	}
+	return out, true
 }
 
 @(private = "file")
@@ -218,7 +273,7 @@ definition_cli_path :: proc(cwd, path: string, a: mem.Allocator) -> (string, boo
 // Both absolute forms of path: `spelled` keeps the caller's spelling below the
 // working directory, `clean` is definition_cli_path. lifetime: each borrows
 // from path or lives in `a`.
-@(private = "file")
+@(private)
 definition_cli_paths :: proc(cwd, path: string, a: mem.Allocator) -> (spelled, clean: string, ok: bool) {
 	if len(path) == 0 {
 		return
@@ -785,11 +840,7 @@ run_definition :: proc(s: ^Session, command: dc.Command, history: ^catalog.Defin
 		if !have_cwd {
 			return fail("invalid export destination")
 		}
-		printed, diagnostic := export_definition(s.root, cwd, target, source, .Overwrite in command.given, dry_run, s.a)
-		if diagnostic != "" {
-			return fail(diagnostic)
-		}
-		return definition_cli_print(command, export_reply(printed, s.a), s.a)
+		return export_command(s.root, cwd, target, source, .Overwrite in command.given, command, s.a)
 	}
 
 	// Publications. An explicit request is replayed before anything is rebuilt.

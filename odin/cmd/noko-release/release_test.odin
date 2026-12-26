@@ -77,6 +77,7 @@ Disk :: struct {
 	remove:         proc(data: rawptr, path: string) -> bool,
 	load:           proc(data: rawptr, path: string) -> ([]u8, bool),
 	identify:       proc(data: rawptr, path: string) -> ([2]u128, bool), // device and inode
+	list:           proc(data: rawptr, path: string) -> (int, bool), // how many entries
 }
 
 @(private = "file")
@@ -116,6 +117,21 @@ disk_identify :: proc(disk: Disk, path: string, a: mem.Allocator) -> ([2]u128, b
 	info, err := os.lstat(path, a)
 	if err != nil {return {}, false}
 	return {u128(info.device), u128(info.inode)}, true
+}
+
+@(private = "file")
+disk_list :: proc(disk: Disk, path: string, a: mem.Allocator) -> (int, bool) {
+	if disk.list != nil {return disk.list(disk.data, path)}
+	entries, err := os.read_all_directory_by_path(path, a)
+	return len(entries), err == nil
+}
+
+// A file of another writer at path, which is free, through disk.
+@(private = "file")
+disk_rival :: proc(disk: Disk, path, text: string, a: mem.Allocator) -> ([2]u128, bool) {
+	if path == "" || !disk_create(disk, path, transmute([]u8)text) {return {}, false}
+	id, found := disk_identify(disk, path, a)
+	return id, found && id != {}
 }
 
 // parent/name, refused when either part is empty or the join fails, so that no
@@ -175,6 +191,7 @@ Recorded :: struct {
 	steps:   int,
 	refuse:  int, // 1-based step, 0 none
 	outside: int, // changes of a path not below prefix
+	content: []u8, // what a read returns
 }
 
 @(private = "file")
@@ -206,8 +223,9 @@ recording_disk :: proc(r: ^Recorded) -> Disk {
 		// tree. Every other read is checked like a change.
 		load = proc(data: rawptr, path: string) -> ([]u8, bool) {
 			if is_fixture_source(path) {return nil, record(data)}
-			return nil, record(data, path)
+			return (^Recorded)(data).content, record(data, path)
 		},
+		list = proc(data: rawptr, path: string) -> (int, bool) {return 1, record(data, path)},
 		identify = proc(data: rawptr, path: string) -> ([2]u128, bool) {return {1, 1}, record(data, path)},
 	}
 }
@@ -319,6 +337,7 @@ publish_never_replaces :: proc(t: ^testing.T) {
 	publish_requires_an_exact_match(t, a)
 	publish_removes_only_its_own_temporary(t, a)
 	redirect_fixture_stops_on_a_lost_path(t, a)
+	contents_fixture_stops_on_a_lost_path(t, a)
 	for replace in ([]bool{false, true}) {
 		publish_stays_in_held_directories(t, replace, a)
 	}
@@ -497,9 +516,7 @@ prepare_holder :: proc(f: ^Redirect, path: string) -> bool {
 // A file of another writer at path, which is free.
 @(private = "file")
 fixture_rival :: proc(f: ^Redirect, path, text: string) -> ([2]u128, bool) {
-	if path == "" || !disk_create(f.disk, path, transmute([]u8)text) {return {}, false}
-	id, found := disk_identify(f.disk, path, f.a)
-	return id, found && id != {}
+	return disk_rival(f.disk, path, text, f.a)
 }
 
 // Moves the directory at holder aside and puts another one at its name, with a
@@ -707,12 +724,98 @@ holds_object :: proc(dir: string, identity: [2]u64, a: mem.Allocator) -> bool {
 	return false
 }
 
+// Why the unrelated file was not set up.
+@(private = "file")
+Contents_Loss :: enum u8 {
+	None,
+	Path, // a copy or a join of the private directory's path was lost
+	Placement, // the disk refused the file
+}
+
 // The unrelated file of another writer in the private directory.
 @(private = "file")
 Contents :: struct {
 	a:            mem.Allocator,
+	disk:         Disk,
+	loss:         Contents_Loss,
 	holder, keep: string, // lifetime: in `a`
 	identity:     [2]u128,
+}
+
+// Keeps the private directory's path and places the file in it. Nothing is
+// attempted on the disk once a path was lost.
+@(private = "file")
+place_contents :: proc(f: ^Contents, path: string) {
+	holder, err := strings.clone(path, f.a)
+	if err != nil || len(holder) != len(path) {
+		f.loss = .Path
+		return
+	}
+	// Joined from the caller's spelling, so each of the two checks stands alone.
+	keep, joined := child_path(path, "keep", f.a)
+	if !joined {
+		f.loss = .Path
+		return
+	}
+	f.holder, f.keep = holder, keep
+	identity, placed := disk_rival(f.disk, keep, SENTINEL, f.a)
+	if !placed {
+		f.loss = .Placement
+		return
+	}
+	f.identity = identity
+}
+
+// Whether the private directory holds exactly that file, unchanged.
+@(private = "file")
+contents_survived :: proc(f: ^Contents) -> bool {
+	if f.loss != .None || f.holder == "" {return false}
+	entries, listed := disk_list(f.disk, f.holder, f.a)
+	if !listed || entries != 1 {return false}
+	data, read := disk_load(f.disk, f.keep, f.a)
+	if !read || string(data) != SENTINEL {return false}
+	identity, found := disk_identify(f.disk, f.keep, f.a)
+	return found && identity == f.identity
+}
+
+// Each step and each allocation of the fixture above, refused alone. The disk is
+// a fake.
+@(private = "file")
+contents_fixture_stops_on_a_lost_path :: proc(t: ^testing.T, a: mem.Allocator) {
+	prefix := "/noko-release-fake/"
+	holder := "/noko-release-fake/out/.f.1.tmp"
+	sentinel: string = SENTINEL
+	healthy := Recorded{prefix = prefix, content = transmute([]u8)sentinel}
+	f := Contents{a = a, disk = recording_disk(&healthy)}
+	place_contents(&f, holder)
+	testing.expect(t, f.loss == .None && contents_survived(&f))
+	// Create, identify, list, read and identify, all below the private tree.
+	testing.expect(t, healthy.steps == 5 && healthy.outside == 0)
+
+	for step in 1 ..= healthy.steps {
+		refused := Recorded{prefix = prefix, refuse = step, content = healthy.content}
+		g := Contents{a = a, disk = recording_disk(&refused)}
+		place_contents(&g, holder)
+		testing.expectf(t, !contents_survived(&g), "step %d ignored", step)
+		testing.expectf(t, refused.steps == step && refused.outside == 0, "step %d, %d attempted", step, refused.steps)
+	}
+
+	reached := 0
+	for ordinal in 1 ..< 100 {
+		starving := Recorded{prefix = prefix, content = healthy.content}
+		nth := Nth{backing = a, refuse = ordinal}
+		g := Contents{a = mem.Allocator{nth_proc, &nth}, disk = recording_disk(&starving)}
+		place_contents(&g, holder)
+		if nth.seen < ordinal {
+			testing.expect(t, g.loss == .None && contents_survived(&g))
+			break
+		}
+		reached += 1
+		testing.expectf(t, g.loss == .Path, "allocation %d: %v", ordinal, g.loss)
+		testing.expectf(t, starving.steps == 0 && g.identity == {} && !contents_survived(&g), "allocation %d: acted", ordinal)
+	}
+	// The copy of the directory's path and the join of the file's.
+	testing.expect_value(t, reached, 2)
 }
 
 // Only the verified empty private directory is removed. A directory put at its
@@ -751,20 +854,12 @@ publish_removes_only_its_own_directory :: proc(t: ^testing.T, a: mem.Allocator) 
 	contents := Contents{a = a}
 	_, kept := publish(dir, "f", data, false, a, {
 		data = &contents,
-		staged = proc(data: rawptr, path: string) {
-			f := (^Contents)(data)
-			holder, err := strings.clone(path, f.a)
-			keep, joined := child_path(path, "keep", f.a)
-			if err != nil || len(holder) != len(path) || !joined {return}
-			f.holder, f.keep = holder, keep
-			f.identity = place_rival(keep, SENTINEL)
-		},
+		staged = proc(data: rawptr, path: string) {place_contents((^Contents)(data), path)},
 	})
 	testing.expect_value(t, kept, Fault.None)
-	if !testing.expect(t, contents.identity != {}, "nothing was placed") {return}
+	if !testing.expect(t, contents.loss == .None && contents.identity != {}, "nothing was placed") {return}
 	testing.expect_value(t, count_entries(t, dir, a), 2)
-	testing.expect_value(t, count_entries(t, contents.holder, a), 1)
-	testing.expect(t, kept_as(contents.keep, contents.identity, SENTINEL))
+	testing.expect(t, contents_survived(&contents))
 
 	// Others may change names in an open directory without the sticky bit.
 	Row :: struct {

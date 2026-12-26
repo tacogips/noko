@@ -13,6 +13,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import connector_github "../../../odin/connectors/github"
+import registry "../../../odin/connectors/registry"
 import transport "../../../odin/connectors/transport"
 import pkgcli "../../../odin/pkgcli"
 import store "../../../odin/pkgstore"
@@ -64,7 +65,10 @@ github_service :: proc(ctx: rawptr, source: reg.Github_Source, revision, path: s
 	host := (^Host)(ctx)
 	result := connector_github.fetch(&host.client, source, revision, path)
 	if result.status == .Ok {return ""}
-	return connector_github.message(result)
+	// "" would report success, so a refusal whose message cannot be made still has
+	// a text.
+	text := connector_github.message(result)
+	return text if text != "" else pkglocal.GITHUB_FAILED
 }
 
 verb_of :: proc(word: string) -> store.Verb {
@@ -110,7 +114,7 @@ main :: proc() {
 	}
 	grants: [dynamic]transport.Test_Grant
 	for g in config.grants {
-		append(&grants, transport.Test_Grant{host = g.host, address = {127, 0, 0, 1}, port = u16(g.port)})
+		if n, failed := append(&grants, transport.Test_Grant{host = g.host, address = {127, 0, 0, 1}, port = u16(g.port)}); failed != nil || n != 1 {die("grants")}
 	}
 	setup := transport.Test_Setup {
 		grants  = grants[:],
@@ -121,7 +125,11 @@ main :: proc() {
 		},
 	}
 	host := Host{cwd = config.cwd, home = config.home}
-	if !connector_github.open(&host.client, &setup) {die("client")}
+	// The command names no test setup, so the client is opened here with the
+	// hosts of the GitHub family. lifetime: setup, grants, roots and the hosts
+	// outlive the client, which is closed below.
+	family, found := registry.find("github")
+	if !found || transport.client_open(&host.client, {hosts = family.hosts, test = &setup}) != .None {die("client")}
 
 	services := pkglocal.Services {
 		ctx          = &host,

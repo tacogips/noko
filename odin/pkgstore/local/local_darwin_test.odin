@@ -5,11 +5,13 @@ package pkgstore_local
 // Encodings and path rules that pkgcli and the acceptance script rely on. The
 // expected texts are written here by hand.
 
+import "base:runtime"
 import vmem "core:mem/virtual"
 import "core:mem"
 import "core:strings"
 import "core:testing"
 import "core:sys/posix"
+import view "../../pkgview"
 
 @(private = "file")
 selection_refuse_allocator :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
@@ -181,6 +183,123 @@ checkout_destinations_never_reach_the_store :: proc(t: ^testing.T) {
 	testing.expect(t, within("/a", "/a/b") && !within("/a", "/ab"))
 	checkout_fault_cases(t)
 	observed_offer_cases(t)
+	lost_reply_cases(t)
+	lost_success_cases(t)
+}
+
+@(private = "file")
+LIB_MANIFEST :: `{"name":"lib","version":"3.1.4","workflowDirectory":".","dependencies":[]}`
+
+@(private = "file")
+APP_MANIFEST :: `{"name":"app","version":"1.0.0","workflowDirectory":".","dependencies":["lib"]}`
+
+@(private = "file")
+stored_text :: proc(f: ^Fixture, name: string) -> string {
+	data, found := read_path(store_file(f, name))
+	return string(data) if found == .Found else "missing"
+}
+
+// Name, version, workflow and definition digest of every synced row.
+@(private = "file")
+synced_rows :: proc(f: ^Fixture) -> string {
+	db, opened := open_database(f.env.db_path)
+	if !opened {return "closed"}
+	defer close_database(db)
+	found, ok := query(db, "SELECT package_name, package_version, workflow_id, content_digest FROM package_workflows ORDER BY 1, 3")
+	if !ok {return "unreadable"}
+	b := strings.builder_make()
+	for row in found {
+		for column in 0 ..< 4 {
+			value, _ := text_cell(row, column)
+			strings.write_string(&b, value)
+			strings.write_byte(&b, '|')
+		}
+		strings.write_byte(&b, '\n')
+	}
+	return strings.to_string(b)
+}
+
+// One install publishes once, whatever part of its success reply is lost.
+@(private = "file")
+lost_success_cases :: proc(t: ^testing.T) {
+	cases := []Lost_Case {
+		{refuse_at = 0},
+		{refuse_at = 0, unsynced = true, err = "package: store committed; database not synced: cannot open the package database\n"},
+		{refuse_at = 1, err = LOST_COMMITTED},
+		{refuse_at = 1, unsynced = true, err = LOST_UNSYNCED},
+		{refuse_at = 2, unsynced = true, err = LOST_UNSYNCED},
+	}
+	for guarded in ([]bool{false, true}) {
+		for c in cases {
+			f, seen := offer_fixture(t)
+			defer fixture_destroy(f)
+			context.allocator = vmem.arena_allocator(&f.arena)
+			context.temp_allocator = context.allocator
+			lib := strings.concatenate({"sha256:", hex_sha256(transmute([]u8)string(LIB_MANIFEST))})
+			app := strings.concatenate({"sha256:", hex_sha256(transmute([]u8)string(APP_MANIFEST))})
+			// Dependencies are published first.
+			report := strings.concatenate({"installed lib 3.1.4 ", lib, "\ninstalled app 1.0.0 ", app, "\n"})
+			seed := synced_rows(f)
+			database, seeded := rows(f), generation(f)
+			testing.expect(t, seeded >= 1 && strings.has_prefix(seed, "seed|1.0.0|seed|"))
+			env := f.env
+			// A folder cannot be opened as the database, so only the sync fails.
+			if c.unsynced {env.db_path = f.root}
+
+			tracking: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&tracking, runtime.heap_allocator(), runtime.heap_allocator())
+			tracking.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+			defer mem.tracking_allocator_destroy(&tracking)
+			// lifetime: state, tracking, trace and seen outlive the command and its release.
+			state := Reply_Refusal{backing = mem.tracking_allocator(&tracking), refuse_at = c.refuse_at}
+			allocator := mem.Allocator{reply_refuse, &state}
+			trace: Trace
+			options := Options{verb = .Install, target = "app"}
+			observed: ^Observed_Offer
+			if guarded {
+				observed = &seen
+			} else {
+				options.local_path = join(f.root, "registry")
+			}
+			done := run_command(options, observed, env, SERVICES, allocator, trace_of(&trace))
+			events := trace.events[:trace.count]
+			testing.expectf(t, c.refuse_at == 0 || state.calls >= c.refuse_at, "%v: refusal not reached", c)
+			testing.expectf(t, done.code == 0 && done.committed && done.unsynced == c.unsynced && !done.recovery, "%v: %d %q", c, done.code, done.err)
+			testing.expect_value(t, done.lost, c.refuse_at != 0)
+			testing.expect_value(t, done.out, "" if c.refuse_at == 1 else report)
+			testing.expect_value(t, done.err, c.err)
+			testing.expect_value(t, count_of(events, {.File_Transfer, LOCK_TRANSFER}), 1)
+			testing.expect_value(t, count_of(events, {.Lock_Sync, LOCK_TRANSFER}), 1)
+			outcome_destroy(&done, allocator)
+			testing.expect_value(t, len(tracking.allocation_map), 0)
+			testing.expect_value(t, len(tracking.bad_free_array), 0)
+
+			lock, problem := read_lockfile(f.env.cwd)
+			testing.expect_value(t, problem, "")
+			testing.expect_value(t, len(lock.entries), 3)
+			for want in ([][2]string{{"app", app}, {"lib", lib}}) {
+				entry, found := find_entry(lock, want[0])
+				testing.expectf(t, found && entry.digest == want[1], "%s: lock entry", want[0])
+				receipt := stored_text(f, strings.concatenate({".pkg-admissions/", view.installed_key(want[0]), ".json"}))
+				testing.expectf(t, strings.contains(receipt, want[1]), "%s: receipt", want[0])
+			}
+			testing.expect_value(t, stored_text(f, strings.concatenate({view.installed_key("app"), "/", MANIFEST_NAME})), APP_MANIFEST)
+			testing.expect_value(t, stored_text(f, strings.concatenate({view.installed_key("lib"), "/", MANIFEST_NAME})), LIB_MANIFEST)
+			testing.expect(t, !pending(f))
+
+			if c.unsynced {
+				testing.expect(t, rows(f) == database && generation(f) == seeded)
+			} else {
+				testing.expect_value(t, generation(f), seeded + 1)
+				expected := strings.concatenate({
+					"app|1.0.0|app|", hex_sha256(transmute([]u8)string(`{"id":"app"}`)), "|\n",
+					"lib|3.1.4|lib|", hex_sha256(transmute([]u8)string(`{"id":"lib"}`)), "|\n",
+					seed,
+				})
+				testing.expect_value(t, synced_rows(f), expected)
+			}
+		}
+	}
 }
 
 @(test)
@@ -231,6 +350,104 @@ offer_fixture :: proc(t: ^testing.T) -> (f: ^Fixture, seen: Observed_Offer) {
 	config := strings.concatenate({`{"registries":[{"id":"r","url":"https://github.com/o/r","localPath":"`, registry, `"}]}`})
 	put(t, f.env.cwd, ".noko/workflow-packages/registries.json", config)
 	return f, {registry = "r", root = registry, directory = "app", kind = "workflow", name = "app", version = "1.0.0"}
+}
+
+// The caller's allocator of one command, refusing one of the reply copies.
+@(private)
+Reply_Refusal :: struct {
+	backing:          mem.Allocator,
+	calls, refuse_at: int,
+}
+
+@(private)
+reply_refuse :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	s := (^Reply_Refusal)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		s.calls += 1
+		if s.calls == s.refuse_at {return nil, .Out_Of_Memory}
+	}
+	return s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+// A reply that cannot be copied after a commit still says what became of the
+// change, and releasing it frees only what was copied.
+@(private = "file")
+Lost_Case :: struct {
+	refuse_at: int, // 1 the report copy, 2 the warning copy, 0 neither
+	unsynced:  bool,
+	guarded:   bool,
+	err:       string,
+}
+
+@(private = "file")
+lost_reply_cases :: proc(t: ^testing.T) {
+	cases := []Lost_Case {
+		{refuse_at = 0},
+		{refuse_at = 1, err = LOST_COMMITTED},
+		{refuse_at = 1, unsynced = true, err = LOST_UNSYNCED},
+		{refuse_at = 2, unsynced = true, err = LOST_UNSYNCED},
+		{refuse_at = 1, guarded = true, err = LOST_COMMITTED},
+	}
+	for c in cases {
+		f, seen := offer_fixture(t)
+		defer fixture_destroy(f)
+		context.allocator = vmem.arena_allocator(&f.arena)
+		context.temp_allocator = context.allocator
+		database := rows(f)
+		env := f.env
+		// A folder cannot be opened as the database, so only the sync fails.
+		if c.unsynced {env.db_path = f.root}
+
+		tracking: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&tracking, runtime.heap_allocator(), runtime.heap_allocator())
+		tracking.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+		defer mem.tracking_allocator_destroy(&tracking)
+		// lifetime: state and tracking outlive the command and its release.
+		state := Reply_Refusal{backing = mem.tracking_allocator(&tracking), refuse_at = c.refuse_at}
+		allocator := mem.Allocator{reply_refuse, &state}
+		done: Outcome
+		if c.guarded {
+			done = install_observed({verb = .Install, target = "app"}, seen, env, SERVICES, allocator)
+		} else {
+			done = run({verb = .Install, target = "app", local_path = join(f.root, "registry")}, env, SERVICES, allocator)
+		}
+		testing.expectf(t, c.refuse_at == 0 || state.calls >= c.refuse_at, "%v: refusal not reached", c)
+		testing.expectf(t, done.code == 0 && done.committed && done.unsynced == c.unsynced && !done.recovery, "%v: %d %q", c, done.code, done.err)
+		testing.expect_value(t, done.lost, c.refuse_at != 0)
+		if c.refuse_at == 0 {
+			testing.expect_value(t, done.err, "")
+		} else {
+			testing.expect_value(t, done.err, c.err)
+		}
+		// Only the refused report copy leaves the report out.
+		testing.expectf(t, (done.out == "") == (c.refuse_at == 1), "%v: %q", c, done.out)
+		outcome_destroy(&done, allocator)
+		testing.expect_value(t, len(tracking.allocation_map), 0)
+		testing.expect_value(t, len(tracking.bad_free_array), 0)
+
+		// One commit: the lockfile names each package once, with its tree.
+		lock, problem := read_lockfile(f.env.cwd)
+		testing.expect_value(t, problem, "")
+		testing.expect_value(t, len(lock.entries), 3)
+		testing.expect(t, exists(store_file(f, view.installed_key("app"))) && !pending(f))
+		testing.expect(t, (rows(f) == database) == c.unsynced)
+	}
+
+	// Nothing was committed: the lost diagnosis is a failure.
+	f := fixture(t)
+	defer fixture_destroy(f)
+	context.allocator = vmem.arena_allocator(&f.arena)
+	context.temp_allocator = context.allocator
+	before, database := snapshot(f), rows(f)
+	state := Reply_Refusal{backing = context.allocator, refuse_at = 1}
+	allocator := mem.Allocator{reply_refuse, &state}
+	refused := run({verb = .Remove, target = "missing"}, f.env, SERVICES, allocator)
+	testing.expect(t, state.calls >= 1)
+	testing.expect(t, refused.code == 1 && !refused.committed && refused.lost)
+	testing.expect_value(t, refused.err, LOST_REPLY)
+	outcome_destroy(&refused, allocator)
+	testing.expect(t, snapshot(f) == before && rows(f) == database)
 }
 
 // Every difference from what was seen refuses before the lockfile, the receipts, the

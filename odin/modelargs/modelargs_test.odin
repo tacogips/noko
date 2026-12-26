@@ -1,6 +1,7 @@
 #+test
 package modelargs
 
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import mc "../modelconfig"
@@ -22,8 +23,8 @@ expect :: proc(t: ^testing.T, line, want: string, loc := #caller_location) {
 	args := strings.fields(strings.concatenate({"noko ", line}, context.temp_allocator), context.temp_allocator)
 	c := configured()
 	p := plan(args)
-	out, _, ok := fill(args, &p, &c, context.temp_allocator)
-	testing.expect(t, ok, loc = loc)
+	out, _, failure := fill(args, &p, &c, context.temp_allocator)
+	testing.expect_value(t, failure, Fill_Failure.None, loc = loc)
 	got := strings.join(out[1:], " ", context.temp_allocator)
 	testing.expect_value(t, got, want, loc = loc)
 }
@@ -115,8 +116,8 @@ required_and_optional_without_a_model :: proc(t: ^testing.T) {
 		args := strings.fields(c.line, context.temp_allocator)
 		p := plan(args)
 		testing.expect_value(t, p.count, 1)
-		out, missing, ok := fill(args, &p, &empty, context.temp_allocator)
-		testing.expect_value(t, ok, !c.required)
+		out, missing, failure := fill(args, &p, &empty, context.temp_allocator)
+		testing.expect_value(t, failure, Fill_Failure.Missing if c.required else Fill_Failure.None)
 		if c.required {
 			testing.expect_value(t, missing, c.route)
 		} else {
@@ -126,6 +127,22 @@ required_and_optional_without_a_model :: proc(t: ^testing.T) {
 	args := strings.fields("noko workflow run --authorize-launch --claude /c --store /s --run-id 1 f", context.temp_allocator)
 	p := plan(args)
 	testing.expect(t, p.count == 1 && p.needs[0].note)
+
+	// A lost argv is not reported as a missing route, with a grant pair.
+	c := configured()
+	pair := strings.fields("noko ai run --authorize-launch --cursor /c", context.temp_allocator)
+	cursor := plan(pair)
+	refusals := 0
+	starved := mem.Allocator{refuse_every, &refusals}
+	out, _, failure := fill(pair, &cursor, &c, starved)
+	testing.expect(t, refusals > 0 && out == nil)
+	testing.expect_value(t, failure, Fill_Failure.Memory)
+}
+
+@(private = "file")
+refuse_every :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	(^int)(data)^ += 1
+	return nil, .Out_Of_Memory
 }
 
 @(test)
@@ -146,8 +163,8 @@ three_profiles_with_mixed_presence :: proc(t: ^testing.T) {
 	c.routes[.Claude_Code].fetched = "fake-only"
 	args := strings.fields("noko workflow run --authorize-launch --profile claude /c /r --profile pi-rpc /d /s f", context.temp_allocator)
 	p := plan(args)
-	_, missing, ok := fill(args, &p, &c, context.temp_allocator)
-	testing.expect(t, !ok && missing == .Pi_Rpc)
+	_, missing, failure := fill(args, &p, &c, context.temp_allocator)
+	testing.expect(t, failure == .Missing && missing == .Pi_Rpc)
 }
 
 @(test)

@@ -55,6 +55,10 @@ Work :: struct {
 	strict:    Strict,
 	probe:     Probe,
 	committed: bool, // the store, a destination or the database changed
+	unsynced:  bool, // a store change whose database reconcile failed
+	// An interrupted or unconfirmed change may need recovery. Set by the effect
+	// that leaves it in doubt and cleared only by verified cleanup.
+	recovery:  bool,
 	receipt_limit: int, // tests lower the receipt size bound; 0 is DOCUMENT_LIMIT
 	// lifetime: owned by the caller of the command. nil unless the install is guarded.
 	observed:  ^Observed_Offer,
@@ -412,9 +416,12 @@ discover :: proc(w: ^Work, roots: []Registry_Root, name: string, selected: ^Inde
 }
 
 // The snapshot file of source at revision, "" for the newest commit of its
-// branch. A pinned commit is downloaded once per command.
+// branch. A pinned commit is downloaded once per command. Every path and cache
+// slot exists before the service is called: a lost one makes no effect and
+// returns no path.
 @(private)
 github_archive :: proc(w: ^Work, source: reg.Github_Source, revision: string) -> (path, err: string) {
+	if !complete(w) {return "", OUT_OF_MEMORY}
 	if revision != "" {
 		for f in w.fetched {
 			if f.owner == source.owner && f.repository == source.repository && f.revision == revision {return f.path, ""}
@@ -423,9 +430,17 @@ github_archive :: proc(w: ^Work, source: reg.Github_Source, revision: string) ->
 	stage, made := new_stage(w)
 	if !made {return "", "cannot create package staging"}
 	target := join(stage, "source.zip")
+	if target == "" || !complete(w) {return "", OUT_OF_MEMORY}
+	if revision != "" && len(w.fetched) == cap(w.fetched) {
+		if reserve(&w.fetched, max(4, 2 * cap(w.fetched))) != nil {return "", OUT_OF_MEMORY}
+	}
 	if problem := w.services.github(w.services.ctx, source, revision, target); problem != "" {return "", problem}
-	// lifetime: the strings live in the arena of run, like w itself.
-	if revision != "" {append(&w.fetched, Fetched{source.owner, source.repository, revision, target})}
+	if !complete(w) {return "", OUT_OF_MEMORY}
+	if revision != "" {
+		// lifetime: the strings live in the arena of run, like w itself.
+		added, failed := append(&w.fetched, Fetched{source.owner, source.repository, revision, target})
+		if added != 1 || failed != nil {return "", OUT_OF_MEMORY}
+	}
 	return target, ""
 }
 
@@ -439,6 +454,7 @@ admit_github :: proc(w: ^Work, source: reg.Github_Source, revision: string) -> (
 	path, problem := github_archive(w, source, revision)
 	if problem != "" {return c, problem}
 	b: Path_Buffer
+	if !proceed(w, .Archive_Open) {return c, bad}
 	fd := i32(posix.open(cstr(path, &b), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {return c, bad}
 	defer close_fd(fd)
@@ -459,6 +475,7 @@ admit_github :: proc(w: ^Work, source: reg.Github_Source, revision: string) -> (
 	tree := join(stage, "tree")
 	if !make_directory(stage, "tree") {return c, "cannot create package staging"}
 	total: u64
+	if !proceed(w, .Archive_Extract) {return c, bad}
 	for e in archive.entries {
 		if !view.safe_inventory_path(e.name) || strings.count(e.name, "/") >= DEPTH_LIMIT {return c, unsafe_directory}
 		if e.size > FILE_LIMIT || TOTAL_LIMIT - total < e.size {return c, "package is too large"}

@@ -158,6 +158,8 @@ Package_Store_Host :: struct {
 	// copied, so the client keeps its address.
 	client:    transport.Client,
 	connected: bool,
+	// Tests replace the download; nil uses the client.
+	download:  proc(source: reg.Github_Source, revision, path: string) -> connector_github.Result,
 	// Tests replace the package service call; nil runs pkgcli.
 	command:   proc(args: []string, cwd, home: string, allocator: runtime.Allocator) -> pkgcli.Outcome,
 	// Tests replace the snapshot; nil runs pkgcli.
@@ -236,15 +238,27 @@ package_verify_service :: proc(ctx: rawptr, scope: string) -> string {
 // guard thread and the client outlives that arena.
 package_github_service :: proc(ctx: rawptr, source: reg.Github_Source, revision, path: string) -> string {
 	host := (^Package_Store_Host)(ctx)
-	if !host.connected {
-		if !connector_github.open(&host.client, nil, runtime.heap_allocator()) {
-			return connector_github.message({status = .Unsupported})
+	result: connector_github.Result
+	if host.download != nil {
+		result = host.download(source, revision, path)
+	} else {
+		if !host.connected {
+			if !connector_github.open(&host.client, nil, runtime.heap_allocator()) {
+				return package_github_refusal({status = .Unsupported})
+			}
+			host.connected = true
 		}
-		host.connected = true
+		result = connector_github.fetch(&host.client, source, revision, path)
 	}
-	result := connector_github.fetch(&host.client, source, revision, path)
 	if result.status == .Ok {return ""}
-	return connector_github.message(result)
+	return package_github_refusal(result)
+}
+
+// "" would report success, so a refusal whose message cannot be made still has
+// a text.
+package_github_refusal :: proc(result: connector_github.Result) -> string {
+	text := connector_github.message(result)
+	return text if text != "" else pkglocal.GITHUB_FAILED
 }
 
 package_real_path :: proc(path: string) -> (string, bool) {
@@ -296,10 +310,15 @@ package_store_main :: proc(args: []string) -> int {
 	}
 	result := pkglocal.run(command.options, environment, services)
 	defer pkglocal.outcome_destroy(&result)
-	if !pdfcli.write_all(.Out, result.out) {
-		_ = pdfcli.write_all(.Err, "package: writing the result failed\n")
+	return package_store_emit(result)
+}
+
+// Writes one reply: the report, then the diagnosis. result is borrowed.
+package_store_emit :: proc(result: pkglocal.Outcome, output := Command_Output{}) -> int {
+	if !command_write(output, .Out, result.out) {
+		_ = command_write(output, .Err, "package: writing the result failed\n")
 		return 1
 	}
-	_ = pdfcli.write_all(.Err, result.err)
+	_ = command_write(output, .Err, result.err)
 	return result.code
 }

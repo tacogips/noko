@@ -85,10 +85,18 @@ Services :: struct {
 	github:       proc(ctx: rawptr, source: reg.Github_Source, revision, path: string) -> string,
 }
 
-// Both streams are owned by the allocator given to run.
+// Both streams are owned by the allocator given to run. When a stream could not
+// be copied into it, or a recovery diagnosis could not be made, lost is set, err
+// is a static diagnosis that says what became of the change, and out is whatever
+// was still copied. Only outcome_destroy may release an Outcome.
 Outcome :: struct {
-	code:     int,
-	out, err: string,
+	code:      int,
+	out, err:  string,
+	committed: bool, // the store or the database changed
+	unsynced:  bool, // committed, but the database was not reconciled
+	lost:      bool, // err is static text and is not released
+	// The change may be partial or unconfirmed; a lost diagnosis says so first.
+	recovery:  bool,
 }
 
 SCOPE_PROJECT :: "project"
