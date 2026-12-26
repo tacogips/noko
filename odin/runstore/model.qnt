@@ -2,23 +2,28 @@
 // publication.qnt explores the internal sync, rename and acknowledgement cuts.
 module model {
   type View = { owner:int, head:int, phase:str, attempt:int, receipt:str,
-    receiptRev:int, launches:int, uncertain:int, acknowledged:int, lost:bool, proposed:int }
+    receiptRev:int, launches:int, uncertain:int, acknowledged:int, lost:bool, proposed:int,
+    // A release after a selection failed on this owner. It stays until close
+    // reports it; a fresh acquisition starts clean.
+    dirty:bool }
   type Input = { op:str, actor:int, expected:int }
   var prev: View
   var cur: View
   var inp: Input
   var outcome: str
   pure val empty = { owner:0, head:0, phase:"Missing", attempt:0, receipt:"Absent",
-    receiptRev:0, launches:0, uncertain:0, acknowledged:0, lost:false, proposed:0 }
+    receiptRev:0, launches:0, uncertain:0, acknowledged:0, lost:false, proposed:0, dirty:false }
   action init = all {
     prev'=empty, cur'=empty, inp'={op:"init",actor:0,expected:0}, outcome'="Init"
   }
   pure def advance(v: View, op: str, actor: int): View = {
     val rev = v.head + 1
-    if (op == "acquire") { ...v, owner:actor }
-    else if (op == "close") { ...v, owner:0 }
+    if (op == "acquire") { ...v, owner:actor, dirty:false }
+    else if (op == "close") { ...v, owner:0, dirty:false }
     else if (op == "create") { ...v, head:1, phase:"Ready", acknowledged:1, proposed:0 }
     else if (op == "reserve") { ...v, head:rev, phase:"Reserved", attempt:1, acknowledged:rev, proposed:0 }
+    // The reservation is selected and acknowledged; only its cleanup failed.
+    else if (op == "lateFail") { ...v, head:rev, phase:"Reserved", attempt:1, acknowledged:rev, proposed:0, dirty:true }
     else if (op == "loseAck") { ...v, head:rev, phase:"Reserved", attempt:1, owner:0, lost:true, proposed:rev }
     else if (op == "loseAckMiss") { ...v, owner:0, lost:true, proposed:rev }
     else if (op == "resolve") { ...v, owner:0, acknowledged:v.head, lost:false, proposed:0 }
@@ -41,6 +46,7 @@ module model {
         else if (op == "damage") "Corrupt" else if (op == "beforeSelect") "Not_Selected"
         else if (op == "resolve") (if (cur.proposed > cur.head) "Not_Selected" else "Selected")
         else if (op == "loseAck" or op == "loseAckMiss") "Lost"
+        else if (op == "close" and cur.dirty) "CleanupIO"
         else "Ok"
     }
   }
@@ -60,6 +66,7 @@ module model {
       if (k < 4) go("beforeSelect",cur.owner,cur.head)
       else if (k == 4) go("loseAckMiss",cur.owner,cur.head)
       else if (k < 6) go("loseAck",cur.owner,cur.head)
+      else if (k == 6) go("lateFail",cur.owner,cur.head)
       else go("reserve",cur.owner,cur.head)
     } else if (cur.phase == "Reserved") {
       if (k < 6 and cur.attempt < 4) go("close",cur.owner,cur.head)
@@ -77,6 +84,10 @@ module model {
     cur.owner >= 0, cur.owner <= 2,
     cur.head >= prev.head, cur.head <= prev.head+1,
     cur.acknowledged <= cur.head,
+    cur.owner != 0 or not(cur.dirty),
+    not(prev.dirty) or inp.op == "close" or cur.dirty,
+    inp.op != "lateFail" or (cur.dirty and cur.acknowledged == cur.head and cur.head == prev.head+1),
+    (outcome == "CleanupIO") == (inp.op == "close" and prev.dirty),
     cur.lost == (cur.proposed > cur.acknowledged),
     cur.proposed == 0 or cur.proposed == cur.head or cur.proposed == cur.head+1,
     not(cur.lost) or (cur.owner == 0 and (cur.phase == "Reserved" or cur.phase == "Ready") and (cur.proposed == cur.head or cur.proposed == cur.head+1)),
@@ -184,6 +195,41 @@ module model {
     .then(go("inspect",1,4))
     .expect(safe)
     .expect(safe and cur.head == 4 and cur.phase == "Succeeded")
+  run cleanup_run = init
+    .then(go("acquire",1,0))
+    .expect(safe)
+    .then(go("create",1,0))
+    .expect(safe)
+    .then(go("lateFail",1,1))
+    .expect(safe)
+    .then(go("dispatch",1,2))
+    .expect(safe)
+    .then(go("close",1,3))
+    .expect(safe and outcome == "CleanupIO")
+    .then(go("takeover",2,3))
+    .expect(safe and not(cur.dirty))
+    .then(go("close",2,4))
+    .expect(safe and outcome == "Ok")
+    .expect(safe and cur.head == 4 and cur.phase == "Ambiguous")
+  // A cancelled append leaves its staging file, so the failing append has one
+  // more release before the directory.
+  run pending_cleanup_run = init
+    .then(go("acquire",1,0))
+    .expect(safe)
+    .then(go("create",1,0))
+    .expect(safe)
+    .then(go("beforeSelect",1,1))
+    .expect(safe and outcome == "Not_Selected" and cur.head == 1 and cur.phase == "Ready")
+    .then(go("lateFail",1,1))
+    .expect(safe and cur.head == 2 and cur.phase == "Reserved" and cur.acknowledged == 2 and cur.dirty)
+    .then(go("dispatch",1,2))
+    .expect(safe and cur.head == 3 and cur.dirty)
+    .then(go("close",1,3))
+    .expect(safe and outcome == "CleanupIO")
+    .then(go("takeover",2,3))
+    .expect(safe and not(cur.dirty) and cur.head == 4 and cur.phase == "Ambiguous" and cur.uncertain == 1)
+    .then(go("close",2,4))
+    .expect(safe and outcome == "Ok")
   run terminal_run = init
     .then(go("acquire",1,0))
     .expect(safe)

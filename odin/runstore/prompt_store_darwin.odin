@@ -160,7 +160,7 @@ prompt_select :: proc(owner: ^Owner, token, id: u64, dir, source: i32, written: 
 		if pin_reason == .Ownership_Lost {prompt_revoke(owner)}
 		return .Sync, pin_reason
 	}
-	defer posix.close(posix.FD(pinned))
+	defer owner_release_fd(owner, pinned)
 	current, found := fd_metadata(pinned)
 	name, _ := run_name(id)
 	raw: [17]u8
@@ -215,12 +215,12 @@ create_prompt_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, bin
 	if !rs.create(out, binding.plan, header) {result.status.reason = .Invalid; return}
 	dir, reserved := reserve_directory(owner, token, header.identity.run_id)
 	if reserved.reason != .None {result.status = reserved; return}
-	defer posix.close(posix.FD(dir))
+	defer owner_release_fd(owner, dir)
 	result.status.phase = .Stage
 	fd, created := create_pending(dir, owner.root_device, owner.root_uid)
 	if created != .None {result.status.reason = created; return}
 	writer_open := true
-	defer if writer_open {posix.close(posix.FD(fd))}
+	defer if writer_open {_ = owner_close_fd(owner, fd)}
 	summary := Summary{identity = header.identity, revision = 1}
 	copy(summary.digest[:], encoded[112:144])
 	seal, sealed := encode_seal(1, summary.digest)
@@ -290,10 +290,10 @@ append_prompt_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current:
 	// A binding lost anywhere below revokes the live owner. The directory helper
 	// revokes its own confirmed losses.
 	defer if result.status.reason == .Ownership_Lost {prompt_revoke(owner)}
-	defer posix.close(posix.FD(dir))
+	defer owner_release_fd(owner, dir)
 	source, image_reason := open_selected_image(dir, owner.root_device, owner.root_uid)
 	if image_reason != .None {result.status.reason = image_reason; return}
-	defer posix.close(posix.FD(source))
+	defer owner_release_fd(owner, source)
 	meta, ok := fd_metadata(source)
 	if !ok {result.status.reason = .IO; return}
 	walked, walk_reason := prompt_walk(source, meta.size, current.header, anchor)
@@ -326,7 +326,7 @@ append_prompt_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current:
 	fd, created := create_pending(dir, owner.root_device, owner.root_uid)
 	if created != .None {result.status.reason = created; return}
 	writer_open := true
-	defer if writer_open {posix.close(posix.FD(fd))}
+	defer if writer_open {_ = owner_close_fd(owner, fd)}
 	// Copy the verified header and prefix, then the new frame and seal.
 	prefix := u64(HEADER_BYTES) + (walked.summary.revision - 1) * PROMPT_FRAME_BYTES
 	chunk: [PROMPT_FRAME_BYTES]u8

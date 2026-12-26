@@ -239,6 +239,14 @@ monitor_usage_failure :: proc(code: string) -> Monitor_Usage_Status {
 // Read-only value through the monitored open and verification path. It writes
 // nothing and launches nothing. A legacy run is Unsupported, never empty.
 monitor_usage :: proc(root: string, run_id: u64, a: mem.Allocator) -> (totals: Monitor_Usage, status: Monitor_Usage_Status) {
+	return monitor_usage_released(root, run_id, a, {})
+}
+
+// monitor_usage with the releases of its session observed by probe.
+@(private)
+monitor_usage_released :: proc(
+	root: string, run_id: u64, a: mem.Allocator, probe: st.Release_Probe,
+) -> (totals: Monitor_Usage, status: Monitor_Usage_Status) {
 	req := Request{op = .Status, verb = "status", root = root, run_id = run_id}
 	if !validate_request(req) {
 		return {}, .Unavailable
@@ -254,13 +262,23 @@ monitor_usage :: proc(root: string, run_id: u64, a: mem.Allocator) -> (totals: M
 	}
 	defer free(out, a)
 	s.a = a
+	s.platform.release_probe = probe
 	s.req = req
 	s.out = out
 	s.root_fd = -1
 	s.host_fd = -1
 	s.lock_fd = -1
 	s.result_ctx.host_fd = -1
-	defer cleanup_session(s)
+	// The totals are copied while the session is live. A read that could not be
+	// released reports none of them.
+	totals, status = monitor_usage_totals(s, out)
+	if !cleanup_session(s) && status == .Ok {return {}, .Unavailable}
+	return
+}
+
+@(private)
+monitor_usage_totals :: proc(s: ^Session, out: ^Report) -> (totals: Monitor_Usage, status: Monitor_Usage_Status) {
+	a := s.a
 	aerr, berr, ierr: mem.Allocator_Error
 	s.ws_a, aerr = new(rs.Workspace, a)
 	s.ws_b, berr = new(rs.Workspace, a)

@@ -7,6 +7,7 @@ package runhost
 
 import "base:intrinsics"
 import "core:mem"
+import "core:sync"
 import "core:strings"
 import fpl "../flowplan"
 import fr "../flowrun"
@@ -375,6 +376,7 @@ call_child :: proc(slot: ^Call_Slot, job: ^fr.Job, name: wc.Call_Name, run_id: u
 	for _ in 0 ..< CALL_BUSY_TRIES {
 		frame.end, frame.has_end, frame.text_n = {}, false, 0
 		_ = execute_with_host(req, child_platform(frame), nil, tree.a, report, nil, false, nil, nil, frame)
+		if report.cleanup_failed {sync.atomic_store(&tree.cleanup_failed, true)}
 		busy := report.kind == .Error && strings.has_prefix(report_code(report), "busy")
 		// The admission probes of a reopen saw the stop and wrote nothing. The
 		// next try sees it first, prepares only the removal and records the end.

@@ -58,6 +58,11 @@ MAINT_OUTPUT_BYTES :: 1 << 19
 
 @(private)
 MAINT_ERROR :: "noko session: error: "
+
+// A session or owner release that did not succeed. Nothing is done after it.
+@(private)
+MAINT_RELEASE_FAILURE :: "release failed"
+
 @(private)
 MAINT_SCOPE_MESSAGE :: MAINT_ERROR + "session prune does not accept --scope. Remove --scope to process only the configured database store.\n"
 
@@ -478,6 +483,7 @@ Maint_Load :: enum u8 {
 	Locked,
 	Unsupported,
 	Failed,
+	Unreleased, // a locked or unsupported run whose release did not succeed
 }
 
 @(private)
@@ -522,7 +528,9 @@ maint_load :: proc(m: ^Maint, id: u64) -> (s: ^Session, discovered: u64, state: 
 	session.clock_ctx = {platform = m.platform}
 	state = maint_open(m, session, host_name, id)
 	if state != .Ready {
-		cleanup_session(session)
+		// A failed load keeps its own error. Any other result is refused when
+		// its release does not succeed.
+		if !cleanup_session(session) && state != .Failed {state = .Unreleased}
 		return nil, 0, state
 	}
 	return session, receipt.revision, .Ready
@@ -644,9 +652,20 @@ maint_reconcile_one :: proc(m: ^Maint, id: u64) -> (row: Reconcile_Row, failure:
 		return
 	case .Failed:
 		return row, "confirmed run unavailable"
+	case .Unreleased:
+		return row, MAINT_RELEASE_FAILURE
 	case .Ready:
 	}
-	defer cleanup_session(s)
+	row, failure = maint_reconcile_loaded(m, s, id, discovered)
+	// An earlier failure stands. A confirmed row stays applied.
+	if !cleanup_session(s) && failure == "" {failure = MAINT_RELEASE_FAILURE}
+	return
+}
+
+// The decision and, when it says so, the one recovery commit under s.
+@(private)
+maint_reconcile_loaded :: proc(m: ^Maint, s: ^Session, id, discovered: u64) -> (row: Reconcile_Row, failure: string) {
+	row = {id = id, reason = "protected"}
 	no_task, known := maint_task_free(m, id)
 	if !known {return row, "task evidence unavailable"}
 	// The one sample that authorizes the decision is the one recovery commits.
@@ -704,10 +723,11 @@ maint_reconcile :: proc(m: ^Maint, set: ^Directory_Set, b: ^Builder) -> (code: i
 		if !selected {continue}
 		row, failed := maint_reconcile_one(m, id)
 		if failed != "" {
-			// Earlier committed rows stay reported.
+			// Earlier committed rows stay reported, and so does this one when
+			// its commit was confirmed.
 			failure = failed
 			code = 1
-			break
+			if !row.applied {break}
 		}
 		if row.reason == "locked" || row.reason == "changed" {code = 1}
 		if written > 0 && !m.args.text {bput(b, ",")}
@@ -720,6 +740,7 @@ maint_reconcile :: proc(m: ^Maint, set: ^Directory_Set, b: ^Builder) -> (code: i
 		bput(b, "\"}")
 		if m.args.text {bput(b, "\n")}
 		written += 1
+		if failed != "" {break}
 	}
 	if !m.args.text {bput(b, "]}\n")}
 	return
@@ -994,9 +1015,18 @@ maint_prune_facts :: proc(m: ^Maint, id: u64) -> (facts: sm.Prune_Facts, failure
 	case .Locked: return facts, "store is locked"
 	case .Unsupported: return {fence = {owner_held = true}}, ""
 	case .Failed: return facts, "confirmed run unavailable"
+	case .Unreleased: return facts, MAINT_RELEASE_FAILURE
 	case .Ready:
 	}
-	defer cleanup_session(s)
+	facts, failure = maint_loaded_facts(m, s, id, discovered)
+	// Facts read by a session that did not release authorize nothing.
+	if !cleanup_session(s) && failure == "" {failure = MAINT_RELEASE_FAILURE}
+	if failure != "" {facts = {}}
+	return
+}
+
+@(private)
+maint_loaded_facts :: proc(m: ^Maint, s: ^Session, id, discovered: u64) -> (facts: sm.Prune_Facts, failure: string) {
 	no_task, known := maint_task_free(m, id)
 	if !known {return facts, "task evidence unavailable"}
 	sample, lost := current_sample(s)
@@ -1139,9 +1169,25 @@ maint_leaf :: proc(buf: ^[20]u8, id: u64) -> string {
 @(private)
 maint_sweep :: proc(m: ^Maint, set: ^Directory_Set, arts_fd: i32, t: ^Prune_Totals) -> (failure: string) {
 	owner: st.Owner
-	token, status := st.acquire_existing(&owner, m.store_fd, m.device, m.inode)
+	token, status := maint_acquire(m, &owner)
 	if status.reason != .None {return "store is locked" if status.reason == .Busy else "store ownership unavailable"}
-	defer _ = st.close(&owner, token)
+	failure = maint_sweep_owned(m, set, arts_fd, t)
+	if st.close(&owner, token).reason != .None && failure == "" {failure = MAINT_RELEASE_FAILURE}
+	return
+}
+
+// The owner of the sweep and of a kept record. Only a test build has a probe.
+@(private)
+maint_acquire :: proc(m: ^Maint, owner: ^st.Owner) -> (u64, st.Status) {
+	token, status := st.acquire_existing(owner, m.store_fd, m.device, m.inode)
+	when st.RELEASE_FAULTS {
+		if status.reason == .None {owner.release_probe = m.platform.release_probe}
+	}
+	return token, status
+}
+
+@(private)
+maint_sweep_owned :: proc(m: ^Maint, set: ^Directory_Set, arts_fd: i32, t: ^Prune_Totals) -> (failure: string) {
 	for i in 0 ..< set.count {
 		id := set.ids[i]
 		digits: [20]u8
@@ -1220,11 +1266,16 @@ maint_prune_run :: proc(m: ^Maint, set: ^Directory_Set, arts_fd: i32, t: ^Prune_
 			maint_arts_path(m, &skip, c.id)
 			if m.args.apply {
 				owner: st.Owner
-				token, status := st.acquire_existing(&owner, m.store_fd, m.device, m.inode)
+				token, status := maint_acquire(m, &owner)
 				if status.reason != .None {return "ownership lost before cleanup metadata"}
 				stored := maint_keep_store(m, &skip)
-				_ = st.close(&owner, token)
+				released := st.close(&owner, token).reason == .None
 				if !stored {return "cleanup metadata not stored"}
+				if !released {
+					// The record is stored, so its row stays in the report.
+					maint_add_skip(t, skip)
+					return MAINT_RELEASE_FAILURE
+				}
 			}
 			maint_add_skip(t, skip)
 		case .Absent:
@@ -1235,16 +1286,19 @@ maint_prune_run :: proc(m: ^Maint, set: ^Directory_Set, arts_fd: i32, t: ^Prune_
 			s, _, state := maint_load(m, c.id)
 			if state != .Ready {return "ownership lost before cleanup"}
 			// Ownership covers the removal and the metadata that records it.
-			defer cleanup_session(s)
 			removed := maint_unchanged(m) && u64(s.stamp.revision) == c.revision &&
 				sm.ownership(maint_marker(m, arts_fd, leaf), m.exclusive) == .None &&
 				maint_remove(m, arts_fd, c.id, leaf)
-			if !removed {
+			cleared := true
+			if removed {
+				t.removed += 1
+				cleared = maint_forget_removed(m, t, c.id)
+			} else {
 				t.failed += 1
-				continue
 			}
-			t.removed += 1
-			if !maint_forget_removed(m, t, c.id) {return "cleanup metadata not cleared"}
+			released := cleanup_session(s)
+			if !cleared {return "cleanup metadata not cleared"}
+			if !released {return MAINT_RELEASE_FAILURE}
 		}
 	}
 	return ""

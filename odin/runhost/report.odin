@@ -367,6 +367,13 @@ render_structural_json :: proc(b: ^Builder, s: st.Summary) {
 
 @(private)
 exit_for_report :: proc(out: ^Report) -> int {
+	code := exit_for_outcome(out)
+	// A failed release never replaces the exit of a failure, stop or timeout.
+	return 1 if code == 0 && out.cleanup_failed else code
+}
+
+@(private = "file")
+exit_for_outcome :: proc(out: ^Report) -> int {
 	switch out.kind {
 	case .Error:
 		if report_code(out) == "usage" {
@@ -474,11 +481,24 @@ write_error_line :: proc(out: ^Report, platform: Platform) -> bool {
 	return platform.write(platform.ctx, .Err, string(b.buf[:b.n]))
 }
 
+// `noko: workflow VERB: cleanup_failed`, the separate report of a release that
+// did not succeed beside a result that stands.
+@(private)
+write_cleanup_line :: proc(out: ^Report, platform: Platform) {
+	line := out^
+	line.kind = .Error
+	line.has_unknown, line.access.set, line.command.set, line.container.set, line.call.set = false, false, false, false, false
+	report_error(&line, "cleanup_failed")
+	_ = write_error_line(&line, platform)
+}
+
 // Render a report and return the process exit code. Reporting never reruns
 // work and never mutates the journal.
 @(private)
 render_report :: proc(out: ^Report, platform: Platform, a: mem.Allocator) -> int {
 	code := exit_for_report(out)
+	// Stderr only, after the output: the view bytes are the same either way.
+	defer if out.cleanup_failed && out.kind != .Error {write_cleanup_line(out, platform)}
 	switch out.kind {
 	case .Error:
 		_ = write_error_line(out, platform)

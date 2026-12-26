@@ -1118,10 +1118,11 @@ review_fill :: proc(h: ^Review_Host, result: ^Review_Result) {
 	result.accepted = result.has_terminal && result.terminal.cause == .Succeeded && head.gate.accepted
 }
 
+// False when the session of the review did not release everything.
 @(private)
-review_release :: proc(h: ^Review_Host) {
+review_release :: proc(h: ^Review_Host) -> (released: bool) {
 	a := h.a
-	if h.s != nil {cleanup_session(h.s)}
+	released = h.s == nil || cleanup_session(h.s)
 	for ws in ([2]^rs.Review_Workspace{0 = h.rv_a, 1 = h.rv_b}) {
 		if ws != nil {
 			mem.zero_explicit(ws, size_of(rs.Review_Workspace))
@@ -1136,6 +1137,7 @@ review_release :: proc(h: ^Review_Host) {
 	}
 	mem.zero_explicit(h, size_of(Review_Host))
 	free(h, a)
+	return
 }
 
 // Run or resume one durable review. Exit 2 is usage, 1 is any operational
@@ -1171,31 +1173,43 @@ review_execute :: proc(req: Review_Request, hooks: Review_Hooks, driver: Review_
 	s.clock_ctx = {platform = platform}
 	s.result_ctx.host_fd = -1
 	h.s = s
-	defer review_release(h)
+	review_session(h, out, result)
+	// The result is copied out, so it stands whatever the release reports.
+	if !review_release(h) {out.cleanup_failed = true}
+	if out.kind == .Error {
+		return 2 if report_code(out) == "usage" else 1
+	}
+	return 0 if result.accepted && !out.cleanup_failed else 1
+}
+
+@(private = "file")
+review_session :: proc(h: ^Review_Host, out: ^Report, result: ^Review_Result) {
+	a, req := h.a, h.req
+	err: mem.Allocator_Error
 	h.rv_a, err = new(rs.Review_Workspace, a)
 	if err != nil {
 		report_error(out, "out_of_memory")
-		return 1
+		return
 	}
 	h.rv_b, err = new(rs.Review_Workspace, a)
 	if err != nil {
 		report_error(out, "out_of_memory")
-		return 1
+		return
 	}
 	h.prompt, err = make([]u8, fr.MAX_JOINED_BYTES, a)
 	if err != nil {
 		report_error(out, "out_of_memory")
-		return 1
+		return
 	}
 	h.set, err = make([]u8, rp.MAX_TARGETED_SET_BYTES, a)
 	if err != nil {
 		report_error(out, "out_of_memory")
-		return 1
+		return
 	}
 	h.cmp, err = make([]u8, rp.MAX_TARGETED_SET_BYTES, a)
 	if err != nil {
 		report_error(out, "out_of_memory")
-		return 1
+		return
 	}
 	if req.resume {
 		review_resume_run(h)
@@ -1206,8 +1220,4 @@ review_execute :: proc(req: Review_Request, hooks: Review_Hooks, driver: Review_
 	// A stop reached by a Pause request is never reported as paused.
 	if req.action == .Pause && h.outcome == .None && review_terminal(h) {h.outcome = .Stopped}
 	result.outcome = h.outcome
-	if out.kind == .Error {
-		return 2 if report_code(out) == "usage" else 1
-	}
-	return 0 if result.accepted else 1
 }

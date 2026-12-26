@@ -3,11 +3,6 @@ package runstore
 import rs "../runstate"
 import "core:sys/posix"
 
-// Closes one descriptor of a read and says whether that succeeded. A test
-// replaces it to fail a close.
-@(private)
-Release :: proc "contextless" (fd: i32, ctx: rawptr) -> bool
-
 @(private)
 native_release :: proc "contextless" (fd: i32, ctx: rawptr) -> bool {return posix.close(posix.FD(fd)) == .OK}
 

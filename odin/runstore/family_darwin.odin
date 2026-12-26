@@ -131,12 +131,12 @@ create_family_internal :: proc(owner: ^Owner, token: u64, header: Family_Image_H
 	run_id := header.family.root.identity.run_id
 	dir, reserved := reserve_directory(owner, token, run_id)
 	if reserved.reason != .None {result.status = reserved; return}
-	defer posix.close(posix.FD(dir))
+	defer owner_release_fd(owner, dir)
 	result.status.phase = .Stage
 	fd, created := create_pending(dir, owner.root_device, owner.root_uid)
 	if created != .None {result.status.reason = created; return}
 	open := true
-	defer if open {posix.close(posix.FD(fd))}
+	defer if open {_ = owner_close_fd(owner, fd)}
 	summary, staged := family_stage_initial(fd, header)
 	if staged != .None {result.status.reason = staged; return}
 	result.revision, result.digest = summary.revision, summary.digest
@@ -147,15 +147,15 @@ create_family_internal :: proc(owner: ^Owner, token: u64, header: Family_Image_H
 	}
 	meta, meta_ok := fd_metadata(fd)
 	if !meta_ok {result.status.reason = .IO; return}
-	closed := posix.close(posix.FD(fd))
+	written := owner_close_fd(owner, fd)
 	open = false
-	if closed != .OK {result.status.reason = .IO; return}
+	if !written {result.status.reason = .IO; return}
 	pinned, pin_reason := reopen_pending(dir)
 	if pin_reason != .None {
 		if pin_reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
 		result.status.reason = pin_reason; return
 	}
-	defer posix.close(posix.FD(pinned))
+	defer owner_release_fd(owner, pinned)
 	current, found := fd_metadata(i32(pinned))
 	name, _ := run_name(run_id)
 	raw: [17]u8
@@ -223,10 +223,10 @@ append_family_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current:
 	dir, opened := open_run_directory(owner, token, run_id)
 	if opened.reason != .None {result.status = opened; return}
 	defer if result.status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
-	defer posix.close(posix.FD(dir))
+	defer owner_release_fd(owner, dir)
 	source, source_reason := open_selected_image(dir, owner.root_device, owner.root_uid, .Family_Image)
 	if source_reason != .None {result.status.reason = source_reason; return}
-	defer posix.close(posix.FD(source))
+	defer owner_release_fd(owner, source)
 	header, selected, valid := validate_family_selected(dir, source, owner.root_device, owner.root_uid, cancel, cancel_ctx)
 	if valid != .None {result.status.reason = valid; return}
 	if header.family != current.header || !family_pins_match_owner(owner, header.pins) {result.status.reason = .Identity_Mismatch; return}
@@ -242,7 +242,7 @@ append_family_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current:
 	fd, created := create_pending(dir, owner.root_device, owner.root_uid)
 	if created != .None {result.status.reason = created; return}
 	writer_open := true
-	defer if writer_open {posix.close(posix.FD(fd))}
+	defer if writer_open {_ = owner_close_fd(owner, fd)}
 	summary, staged := family_stage_append(source, fd, meta.size, selected.summary, record, cancel, cancel_ctx)
 	if staged != .None {result.status.reason = staged; return}
 	result.revision, result.digest = summary.revision, summary.digest
@@ -253,15 +253,15 @@ append_family_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current:
 	}
 	candidate, found := fd_metadata(fd)
 	if !found {result.status.reason = .IO; return}
-	closed := posix.close(posix.FD(fd))
+	written := owner_close_fd(owner, fd)
 	writer_open = false
-	if closed != .OK {result.status.reason = .IO; return}
+	if !written {result.status.reason = .IO; return}
 	pinned, pin_reason := reopen_pending(dir)
 	if pin_reason != .None {
 		if pin_reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
 		result.status.reason = pin_reason; return
 	}
-	defer posix.close(posix.FD(pinned))
+	defer owner_release_fd(owner, pinned)
 	pinned_meta, pinned_ok := fd_metadata(i32(pinned))
 	name, _ := run_name(run_id)
 	raw: [17]u8

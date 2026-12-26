@@ -89,10 +89,10 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  dir, opened := open_run_directory(owner, token, stamp.identity.run_id)
  if opened.reason != .None {result.status = opened; return}
  defer if result.status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
- defer posix.close(posix.FD(dir))
+ defer owner_release_fd(owner, dir)
  source, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
  if reason != .None {result.status.reason = reason; return}
- defer posix.close(posix.FD(source))
+ defer owner_release_fd(owner, source)
  // Only an ordinary window append on the very cursor that verified it.
  known: Maybe(Verified_Tail)
  if tail := owner.verified; window != nil && !recovery && tail.live && tail.stamp == stamp && tail.head == current &&
@@ -119,7 +119,7 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  fd, created := create_pending(dir, owner.root_device, owner.root_uid)
  if created != .None {result.status.reason = created; return}
  writer_open := true
- defer if writer_open {posix.close(posix.FD(fd))}
+ defer if writer_open {_ = owner_close_fd(owner, fd)}
  summary, staged := stage_append(source, fd, meta.size, selected, record, native_transfer, cancel, cancel_ctx, Scanned{header, pin})
  if staged != .None {result.status.reason = staged; return}
  result.revision, result.digest = summary.revision, summary.digest
@@ -135,15 +135,15 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  }
  candidate, found := fd_metadata(fd)
  if !found {result.status.reason = .IO; return}
- closed := posix.close(posix.FD(fd))
+ written := owner_close_fd(owner, fd)
  writer_open = false
- if closed != .OK {result.status.reason = .IO; return}
+ if !written {result.status.reason = .IO; return}
  pinned, pin_reason := reopen_pending(dir)
  if pin_reason != .None {
   if pin_reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
   result.status.reason = pin_reason; return
  }
- defer posix.close(posix.FD(pinned))
+ defer owner_release_fd(owner, pinned)
  pinned_meta, pinned_ok := fd_metadata(i32(pinned))
  name, _ := run_name(stamp.identity.run_id)
  raw: [17]u8

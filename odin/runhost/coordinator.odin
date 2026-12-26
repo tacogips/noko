@@ -642,9 +642,8 @@ handle_unknown :: proc(s: ^Session, prev: st.Stamp, result: st.Commit_Result) {
 		}
 	}
 	if s.owner_live {
-		_ = st.close(&s.owner, s.token)
+		_ = session_close_owner(s)
 		s.owner = {}
-		s.owner_live = false
 		s.token = 0
 	}
 	// Reacquire exactly once and resolve from metadata; never launch.
@@ -655,6 +654,7 @@ handle_unknown :: proc(s: ^Session, prev: st.Stamp, result: st.Commit_Result) {
 	}
 	s.token = tok
 	s.owner_live = true
+	session_arm_owner(s)
 	if prev.revision == 0 {
 		resolution, _ := st.resolve_initial(&s.owner, tok, s.identity, result.digest)
 		out.unknown_resolution = resolution

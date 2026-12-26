@@ -31,6 +31,8 @@ Fam_Ctx :: struct {
 	cap:          Cap2,
 	parent_doc:   string,
 	child_doc:    string,
+	// Checked releases; release fail_at (one based) reports failure.
+	count: st.Release_Count,
 }
 
 @(private="file")
@@ -54,6 +56,7 @@ fam_platform :: proc(c: ^Fam_Ctx) -> Platform {
 	return {
 		ctx = c, write = fam_write, snapshot = fam_snapshot, arm = fake_arm, disarm = fake_disarm,
 		signalled = fake_signalled, wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot,
+		release_probe = {count = &c.count},
 	}
 }
 
@@ -631,5 +634,34 @@ session_views_report_the_damaged_family_file :: proc(t: ^testing.T) {
 				testing.expectf(t, code == want[damage] && view == Session_View{}, "%s %v: %v", file, damage, code)
 			}
 		}
+	}
+}
+
+// A family command that printed its row but did not release everything exits
+// nonzero, with the same single row and nothing written again.
+@(test)
+family_command_reports_a_failed_release_beside_its_row :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fam_store(t, &tmpl)
+	c := new(Fam_Ctx)
+	defer free(c)
+	c.parent_doc, c.child_doc = PARENT_DOC, CHILD_OK_DOC
+	testing.expect_value(t, fam_run(c, {"run-child", "--store", root, "--run-id", "7", "--max-steps", "6", "parent", "child"}), 0)
+	c.count.calls = 0
+	testing.expect_value(t, fam_run(c, {"resume-child", "--store", root, "--run-id", "7"}), 0)
+	clean := strings.clone(fam_stdout(c), context.temp_allocator)
+	// Lock and owner root, then the host and root of the session.
+	if !testing.expect_value(t, c.count.calls, 4) {return}
+	row, reason := family_read(root, 7)
+	testing.expect_value(t, reason, st.Reason.None)
+	for k in 1 ..= 4 {
+		c.count = {fail_at = k}
+		testing.expectf(t, fam_run(c, {"resume-child", "--store", root, "--run-id", "7"}) == 1, "release %d exits zero", k)
+		testing.expect_value(t, fam_stdout(c), clean)
+		testing.expect_value(t, c.count.calls, 4)
+		testing.expect(t, strings.contains(string(c.cap.err_buf[:c.cap.err_n]), "cleanup_failed"))
+		c.count.fail_at = 0
+		after, after_reason := family_read(root, 7)
+		testing.expect(t, after_reason == .None && after == row)
 	}
 }

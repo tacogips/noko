@@ -198,7 +198,7 @@ review_publish :: proc(owner: ^Owner, token: u64, dir, source: i32, run_id: u64,
 	fd, created := create_pending(dir, owner.root_device, owner.root_uid)
 	if created != .None {status.reason = created; return}
 	writer_open := true
-	defer if writer_open {posix.close(posix.FD(fd))}
+	defer if writer_open {_ = owner_close_fd(owner, fd)}
 	if _, written := transfer_all(fd, candidate, 0, true, native_transfer); !written {status.reason = .IO; return}
 	status.phase = .Sync
 	if reason := prepare_review_pending(dir, fd, owner.root_device, owner.root_uid, candidate, cancel, cancel_ctx, sync_fn); reason != .None {
@@ -207,15 +207,15 @@ review_publish :: proc(owner: ^Owner, token: u64, dir, source: i32, run_id: u64,
 	}
 	staged, staged_ok := fd_metadata(fd)
 	if !staged_ok {status.reason = .IO; return}
-	closed := posix.close(posix.FD(fd))
+	written := owner_close_fd(owner, fd)
 	writer_open = false
-	if closed != .OK {status.reason = .IO; return}
+	if !written {status.reason = .IO; return}
 	pinned, pin_reason := reopen_pending(dir)
 	if pin_reason != .None {
 		if pin_reason == .Ownership_Lost {revoke(owner)}
 		status.reason = pin_reason; return
 	}
-	defer posix.close(posix.FD(pinned))
+	defer owner_release_fd(owner, pinned)
 	current, found := fd_metadata(i32(pinned))
 	name, name_ok := run_name(run_id)
 	if !name_ok {status.reason = .Invalid; return}
@@ -279,7 +279,7 @@ review_create_internal :: proc(owner: ^Owner, token: u64, header: rs.Review_Head
 	run_id := header.base.identity.run_id
 	dir, reserved := reserve_directory(owner, token, run_id)
 	if reserved.reason != .None {result.status = reserved; return}
-	defer posix.close(posix.FD(dir))
+	defer owner_release_fd(owner, dir)
 	result.revision, result.digest = 1, digest
 	result.status = review_publish(owner, token, dir, -1, run_id, image, cancel, cancel_ctx, select_fn, sync_fn)
 	if result.status.reason != .None {return}
@@ -436,7 +436,10 @@ review_append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current:
 	run_id := stamp.identity.run_id
 	pin, pinned := review_pin_open(owner, token, run_id, cancel, cancel_ctx)
 	if pinned.reason != .None {result.status = pinned; return}
-	defer review_pin_close(&pin)
+	defer {
+		// The outcome is settled here, so a failed release stays on the owner.
+		if !review_pin_release(&pin, release_for_owner, owner) {owner.cleanup_failed = true}
+	}
 	if pin.header != current.header {result.status.reason = .Identity_Mismatch; return}
 	if reason := compare_head(stamp, review_summary_head(pin.summary)); reason != .None {result.status.reason = reason; return}
 	if pin.summary.terminal.cause != .None {result.status.reason = .Frozen; return}

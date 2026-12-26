@@ -325,6 +325,14 @@ through writes. Checked OOM before create has no effect. On live head use
 Stop/Out_Of_Memory when safely possible. Never free a live borrow to meet
 a timeout. OS cleanup failure cannot certify child death.
 
+A release that does not succeed is never retried and undoes nothing. A busy
+cancellation places no marker after a probe that did not close, and a family
+handoff that did not close keeps the marker and reopens nothing. `noko session
+reconcile` and `prune` stop with `release failed`: facts read by such a session
+authorize nothing, and confirmed rows, removals and kept rows stay reported.
+`git-finalize` turns only success into failure and adds `cleanup_failed` on
+standard error. The typed usage read returns no totals and `Unavailable`.
+
 ## Review and executable obligations
 
 Neon proof target proofs/Runhost.lean. Specify the relation between

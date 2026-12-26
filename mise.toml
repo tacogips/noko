@@ -711,7 +711,8 @@ for mode in $check_modes; do
 done
 model=odin/runstore/model.qnt
 .raven/raven quint check "$model"
-RAVEN_RUNNER=odin/runstore/replay .raven/raven quint test "$model" safe 1000 60 12345
+replay=$(python -B odin/runstore/replay_stage.py "$work/replay-tree")
+RAVEN_RUNNER="$replay" .raven/raven quint test "$model" safe 1000 60 12345
 python -B odin/runstore/check.py
 sh scripts/verify-design.sh runstore check
 '''

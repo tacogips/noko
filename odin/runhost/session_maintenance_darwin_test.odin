@@ -31,6 +31,8 @@ Mt_Ctx :: struct {
 	probe:     string, // store whose owner must be held at each mutation point
 	owned:     int,
 	unowned:   int,
+	// Checked releases; release fail_at (one based) reports failure.
+	count:     st.Release_Count,
 }
 
 @(private = "file")
@@ -79,7 +81,7 @@ mt_platform :: proc(c: ^Mt_Ctx) -> Platform {
 	return {
 		ctx = c, write = bar_write, snapshot = bar_snapshot, arm = fake_arm, disarm = fake_disarm,
 		signalled = fake_signalled, wait_ms = fake_wait, now_ms = mt_now, boot_uuid = mt_boot,
-		barrier = mt_barrier,
+		barrier = mt_barrier, release_probe = {count = &c.count},
 	}
 }
 
@@ -529,4 +531,133 @@ session_maintenance_prune_rolls_back_and_resumes_without_following_links ::proc(
 	testing.expect(t, !mt_exists(mt_path("%s/.noko-cleanup-0000000000000001", p.store)))
 	_, reason := session_read(p.store, 1)
 	testing.expect_value(t, reason, st.Reason.None)
+}
+
+@(private = "file")
+MT_RELEASE_ERROR :: "noko session: error: release failed\n"
+
+// One maintenance call whose release fail_at reports failure; zero fails none.
+// Returns the exit and the releases it made.
+@(private = "file")
+mt_faulted :: proc(c: ^Mt_Ctx, p: ^Mt_Profile, fail_at: int, verb: string, extra: ..string) -> (code, releases: int) {
+	c.count = {fail_at = fail_at}
+	code = mt_run(c, p, verb, ..extra)
+	return code, c.count.calls
+}
+
+@(private = "file")
+mt_err :: proc(c: ^Mt_Ctx) -> string {return string(c.cap.err_buf[:c.cap.err_n])}
+
+// The last release of a session is its store root, so the count of a clean
+// call names it in an equal call.
+@(test)
+maintenance_release_failure_stops_reconcile_and_keeps_a_confirmed_row :: proc(t: ^testing.T) {
+	p := new(Mt_Profile)
+	defer free(p)
+	mt_profile(t, p, "/rh-mt-relrec-XXXXXX")
+	mt_create(t, p, "7", nonterminal = true)
+	q := new(Mt_Profile)
+	defer free(q)
+	mt_profile(t, q, "/rh-mt-relapp-XXXXXX")
+	mt_create(t, q, "7", nonterminal = true)
+	c := new(Mt_Ctx)
+	defer free(c)
+	c.now, c.boot = LATE, 1
+	preview := []string{"--abandoned-after-hours", "0"}
+	apply := []string{"--abandoned-after-hours", "0", "--apply"}
+
+	code, releases := mt_faulted(c, p, 0, "reconcile", ..preview)
+	testing.expect_value(t, code, 0)
+	testing.expect_value(t, mt_out(c), mt_row(false, "candidate"))
+	code, _ = mt_faulted(c, p, releases, "reconcile", ..preview)
+	testing.expect_value(t, code, 1)
+	testing.expect_value(t, mt_out(c), "{\"sessions\":[]}\n")
+	testing.expect_value(t, mt_err(c), MT_RELEASE_ERROR)
+	mt_revision(t, p, 7, 1)
+
+	// A locked run that does not release is a failure, not a locked row.
+	fd, device, inode, _ := walk_root(p.store)
+	owner: st.Owner
+	token, status := st.acquire_existing(&owner, fd, device, inode)
+	testing.expect_value(t, status.reason, st.Reason.None)
+	code, releases = mt_faulted(c, p, 1, "reconcile", ..apply)
+	testing.expect(t, code == 1 && releases == 1)
+	testing.expect_value(t, mt_out(c), "{\"sessions\":[]}\n")
+	testing.expect_value(t, mt_err(c), MT_RELEASE_ERROR)
+	_ = st.close(&owner, token)
+	close_fd(fd)
+	mt_revision(t, p, 7, 1)
+
+	// The clean apply on one store counts the releases for the other.
+	code, releases = mt_faulted(c, p, 0, "reconcile", ..apply)
+	testing.expect_value(t, code, 0)
+	testing.expect_value(t, mt_out(c), mt_row(true, "reconciled"))
+	code, _ = mt_faulted(c, q, releases, "reconcile", ..apply)
+	testing.expect_value(t, code, 1)
+	testing.expect_value(t, mt_out(c), mt_row(true, "reconciled"))
+	testing.expect_value(t, mt_err(c), MT_RELEASE_ERROR)
+	mt_revision(t, q, 7, 2)
+	code, _ = mt_faulted(c, q, 0, "reconcile", ..apply)
+	testing.expect_value(t, code, 0)
+	testing.expect_value(t, mt_out(c), mt_row(false, "protected"))
+	mt_revision(t, q, 7, 2)
+}
+
+// A preview loads the run twice around the sweep, whose owner close releases
+// two descriptors. An apply that removes loads it once more.
+@(test)
+maintenance_release_failure_stops_prune_before_the_next_action :: proc(t: ^testing.T) {
+	p := new(Mt_Profile)
+	defer free(p)
+	mt_profile(t, p, "/rh-mt-relprune-XXXXXX")
+	mt_create(t, p, "1")
+	mt_artifact(t, p, "1", p.store)
+	c := new(Mt_Ctx)
+	defer free(c)
+	c.now, c.boot = LATE, 1
+	payload := mt_path("%s/1/nested/payload", p.arts)
+	preview := []string{"--dry-run", "--retention-hours", "0"}
+	apply := []string{"--retention-hours", "0"}
+
+	code, both := mt_faulted(c, p, 0, "prune", ..preview)
+	testing.expect_value(t, code, 0)
+	testing.expect_value(t, mt_out(c), mt_report(p, true, 1, 0, 0))
+	if !testing.expect(t, both > 2 && both % 2 == 0) {return}
+	load := (both - 2) / 2
+	// The first eligibility read, the sweep and the second read.
+	for k in ([3]int{load, load + 2, both}) {
+		code, _ = mt_faulted(c, p, k, "prune", ..apply)
+		testing.expectf(t, code == 1, "release %d exits zero", k)
+		testing.expect_value(t, mt_out(c), mt_report(p, false, 0, 0, 0))
+		testing.expect_value(t, mt_err(c), MT_RELEASE_ERROR)
+		testing.expect(t, mt_exists(payload))
+	}
+
+	// The removal session: the artifact is gone once and stays reported.
+	code, _ = mt_faulted(c, p, both + load, "prune", ..apply)
+	testing.expect_value(t, code, 1)
+	testing.expect_value(t, mt_out(c), mt_report(p, false, 1, 1, 0))
+	testing.expect_value(t, mt_err(c), MT_RELEASE_ERROR)
+	testing.expect(t, !mt_exists(payload))
+	code, _ = mt_faulted(c, p, 0, "prune", ..apply)
+	testing.expect_value(t, code, 0)
+	testing.expect_value(t, mt_out(c), mt_report(p, false, 0, 0, 0))
+
+	// A kept location: the record and its row survive the failed owner close.
+	q := new(Mt_Profile)
+	defer free(q)
+	mt_profile(t, q, "/rh-mt-relkeep-XXXXXX")
+	mt_create(t, q, "1")
+	mt_artifact(t, q, "1", "/another/store")
+	kept := "artifactOwnedByAnotherStore"
+	code, both = mt_faulted(c, q, 0, "prune", ..preview)
+	testing.expect_value(t, code, 0)
+	code, _ = mt_faulted(c, q, both + 2, "prune", ..apply)
+	testing.expect_value(t, code, 1)
+	testing.expect_value(t, mt_out(c), mt_report(q, false, 0, 0, 1, kept))
+	testing.expect_value(t, mt_err(c), MT_RELEASE_ERROR)
+	testing.expect(t, mt_exists(mt_path("%s/.noko-kept-0000000000000001", q.store)))
+	code, _ = mt_faulted(c, q, 0, "prune", ..apply)
+	testing.expect_value(t, code, 0)
+	testing.expect_value(t, mt_out(c), mt_report(q, false, 0, 0, 1, kept))
 }

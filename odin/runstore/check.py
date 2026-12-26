@@ -20,6 +20,7 @@ import mutations
 import publication_link
 import replay_control
 import replay_records
+import replay_stage
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 DIRECTED = {
@@ -28,7 +29,9 @@ DIRECTED = {
     "replace": "acquire create reserve close takeover dispatch close takeover inspect",
     "terminal": "acquire create reserve dispatch complete close takeover damage inspect",
     "missed": "acquire create loseAckMiss resolve takeover reserve dispatch completeOk inspect",
-    "succeeded": "acquire create reserve dispatch completeOk inspect"
+    "succeeded": "acquire create reserve dispatch completeOk inspect",
+    "cleanup": "acquire create lateFail dispatch close takeover close",
+    "pending_cleanup": "acquire create beforeSelect lateFail dispatch close takeover close"
 }
 
 
@@ -215,10 +218,12 @@ def main():
     run("compile", lean, "-R", proofs, "-o", evidence / "Runstore.olean", proofs / "Runstore.lean")
     sizes = run("sizes", lean, "--run", TESTS / "Sizes.lean", LEAN_PATH=str(evidence)).splitlines()
     require(len(sizes) == 4102 and len(set(sizes)) == len(sizes), "size oracle incomplete")
+    # lateFail needs a failed release, which only an instrumented copy injects.
+    staged = replay_stage.stage(evidence / "replay-armed")
     for mode in check_modes.select(("none", "speed")):
-        def build(name, suffix="", *defines):
+        def build(name, suffix="", *defines, package=None):
             output = binaries / (name + suffix + "-" + mode)
-            run("build-" + output.name, "odin", "build", PACKAGE / name,
+            run("build-" + output.name, "odin", "build", package or PACKAGE / name,
                 "-vet", "-o:" + mode, "-out:" + str(output), *defines)
             return output
 
@@ -233,13 +238,25 @@ def main():
         linked = run("publication-link-" + mode, sys.executable, "-B", TESTS / "publication_link.py", consumer, evidence,
                      witnesses, evidence / ("cuts-" + mode + ".log"), evidence / ("contention-" + mode + ".log"))
         publication_link.transcript(linked)
-        runner = build("replay")
+        runner = build("replay", package=staged)
         replayed = run("directed-" + mode, runner, *traces.values(), cwd=fixture_cwd())
         require(replay_records.passed(0, replayed, len(traces)), "missing replay")
         controls = run("controls-" + mode, sys.executable, "-B", PACKAGE / "replay_control.py",
                        runner, traces["finish"], evidence / ("controls-" + mode))
         require(controls.splitlines() == ["control %s ok" % name for name in replay_control.NAMES],
                 "missing control")
+
+    # With the injected failure suppressed, both cleanup traces must be refused.
+    unarmed = binaries / "replay-unarmed"
+    run("build-replay-unarmed", "odin", "build", replay_stage.stage(evidence / "replay-unarmed", armed=False),
+        "-vet", *check_modes.plain(), "-out:" + str(unarmed))
+    for key, step in (("cleanup", 3), ("pending_cleanup", 4)):
+        command = [str(unarmed), str(traces[key])]
+        refused = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True, timeout=900, cwd=fixture_cwd())
+        (evidence / ("unarmed-" + key + ".log")).write_text(refused.stdout)
+        require(replay_records.failed(refused.returncode, refused.stdout, *command, step, "lateFail", "ACTION_REJECTED"),
+                "the %s trace passes without its failed release" % key)
 
     mutated = run("mutation", sys.executable, "-B", TESTS / "mutations.py",
                   evidence / "mutations", traces["replace"])

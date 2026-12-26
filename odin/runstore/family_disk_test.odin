@@ -699,3 +699,34 @@ family_resolution_holds_its_verdict_until_both_close :: proc(t: ^testing.T) {
 	_, missing := resolve_family_initial_through(&fx.owner, fx.token, identity, first.digest, nil, nil, release_fixture, &release)
 	testing.expect(t, missing.reason == .Incomplete && release.calls == 1 && release.kinds[0])
 }
+
+// A family create releases the writer, the pin and the directory; an append also
+// the source image. A failure after the selection keeps the same family, with no
+// second child, and reaches owner close.
+@(test)
+family_late_close_failures_keep_the_family_and_reach_owner_close :: proc(t: ^testing.T) {
+	for k in 2 ..= 4 {
+		fx := fam_open(t, CHILD_SINK, 6)
+		if fx == nil {return}
+		defer fam_cleanup(fx)
+		fault: Release_Count
+		late_arm(&fx.owner, &fault, k if k <= 3 else 0)
+		if !fam_create(t, fx) {return}
+		testing.expect_value(t, fault.calls, 3)
+		testing.expect_value(t, fx.owner.cleanup_failed, k <= 3)
+		fx.owner.cleanup_failed = false
+
+		late_arm(&fx.owner, &fault, k)
+		reason, status := fam_step(fx, 4, {op = .Parent, event = {op = .Reserve}})
+		if !testing.expect(t, reason == .None && status == .Prepared) {return}
+		testing.expect(t, fault.calls == 4 && fx.owner.cleanup_failed)
+		_, head, read := family_committed(i32(fx.root), 7)
+		testing.expect(t, read.reason == .None && head.summary.revision == 2 && head.summary.digest == fx.stamp.digest)
+
+		fx.owner.release_probe = {}
+		testing.expect_value(t, close(&fx.owner, fx.token).reason, Reason.IO)
+		fx.token = 0
+		if !fam_reopen(t, fx) {return}
+		testing.expect(t, fx.head.revision == 2 && fx.stamp.digest == head.summary.digest && fx.head.child.revision == 0 && !fx.owner.cleanup_failed)
+	}
+}

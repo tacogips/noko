@@ -788,3 +788,37 @@ review_reads_with_a_stale_generation_keep_the_owner :: proc(t: ^testing.T) {
 		if !rvs_reopen(t, d) {return}
 	}
 }
+
+// A review create releases the writer, the pinned candidate and the directory; an
+// append the writer, the pin, the previous image and the directory.
+@(test)
+review_publication_release_failures_keep_the_decision_and_reach_owner_close :: proc(t: ^testing.T) {
+	for k in 2 ..= 3 {
+		d, ok := rvs_new(t)
+		if !ok {return}
+		defer rvs_free(d)
+		fault: Release_Count
+		late_arm(&d.owner, &fault, k)
+		if !rvs_ok(t, rvs_create(d)) {return}
+		testing.expect(t, fault.calls == 3 && d.owner.cleanup_failed)
+		d.owner.release_probe = {}
+		testing.expect_value(t, close(&d.owner, d.token).reason, Reason.IO)
+		if !rvs_reopen(t, d) {return}
+		testing.expect_value(t, d.head.revision, 1)
+	}
+	for k in 2 ..= 4 {
+		d, ok := rvs_new(t)
+		if !ok {return}
+		defer rvs_free(d)
+		if !rvs_ok(t, rvs_create(d)) {return}
+		fault: Release_Count
+		late_arm(&d.owner, &fault, k)
+		if !rvs_ok(t, rvs_op(d, .Reserve)) {return}
+		testing.expect(t, fault.calls == 4 && d.owner.cleanup_failed)
+		revision, digest := d.stamp.revision, d.stamp.digest
+		d.owner.release_probe = {}
+		testing.expect_value(t, close(&d.owner, d.token).reason, Reason.IO)
+		if !rvs_reopen(t, d) {return}
+		testing.expect(t, d.stamp.revision == revision && d.stamp.digest == digest && d.head.active_n == 1)
+	}
+}

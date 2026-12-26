@@ -6,7 +6,6 @@ output is kept in <test>-<phase>.build.log and run output in <test>-<phase>.log.
 A clean binary serves every phase whose sources are byte for byte unchanged."""
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +16,7 @@ sys.path.insert(0, str(ROOT / "odin/runhost"))
 sys.path.insert(0, str(PACKAGE))
 from scratch import active_run, fixture_cwd
 from replay_records import ANSI, failed, passed
+import replay_stage
 sys.path.append(str(ROOT / "tests/command_steps"))
 from names import completed
 sys.path.append(str(ROOT / "scripts"))
@@ -112,20 +112,7 @@ def sources(package):
 
 
 def verify(folder, trace):
-    folder.mkdir()
-    odin = folder / "odin"
-    odin.mkdir()
-    (folder / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
-    # runstore -> runstate -> flowrun -> flowgraph -> flowplan. Odin
-    # resolves #load relative to the staged path, including linked packages.
-    fixture = Path("examples/workflows/fanout.json")
-    (folder / fixture).parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(ROOT / fixture, folder / fixture)
-    for child in (ROOT / "odin").iterdir():
-        if child.is_dir() and child != PACKAGE:
-            (odin / child.name).symlink_to(child, target_is_directory=True)
-    pkg = odin / "runstore"
-    shutil.copytree(PACKAGE, pkg)
+    pkg = replay_stage.copy_tree(folder)
     pristine_sources = sources(pkg)
     scratch = active_run()
     binaries = Path(tempfile.mkdtemp(prefix="mutations-", dir=scratch)) if scratch else folder
