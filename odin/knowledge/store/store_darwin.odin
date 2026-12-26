@@ -13,6 +13,7 @@ package knowledgestore
 import kn ".."
 import "core:c"
 import "core:mem"
+import "core:sync"
 import "core:sys/posix"
 
 foreign import kn_libc "system:c"
@@ -69,9 +70,10 @@ MAX_STAGE_ATTEMPTS :: 16
 @(private)
 RENAME_EXCL :: u32(4)
 
-// Object install steps that a test can act on or fail.
+// Write steps that a test can act on or fail.
 @(private)
 Object_Step :: enum u8 {
+	Image_Staged, // the image stage is synced, its check and the rename come next
 	Before_Install, // the stage is synced, its check and the exclusive rename come next
 	Installed, // renamed to the digest, the installed file is not yet checked
 	Sync_Objects, // the objects directory is about to be synced
@@ -338,6 +340,11 @@ num_name :: proc(buf: ^[128]u8, prefix: string, x, y: u64) -> cstring {
 	return cstring(&buf[0])
 }
 
+// Image stage names are never restarted by a new handle: a stage that a dead
+// process left behind does not occupy a name of this one.
+@(private)
+image_ticket: u32
+
 // Publish a fully encoded image. Failure before the rename leaves the old
 // image; failure after it is Indeterminate and requires a reload.
 @(private)
@@ -346,26 +353,31 @@ publish :: proc(s: ^Store, image: []u8, version: u64) -> kn.Reason {
 	fd: i32 = -1
 	name: cstring
 	for _ in 0 ..< MAX_STAGE_ATTEMPTS {
-		s.stage_seq += 1
-		name = num_name(&name_buf, STAGE_PREFIX, version, s.stage_seq)
+		ticket := u64(posix.getpid()) << 32 | u64(sync.atomic_add(&image_ticket, 1) + 1)
+		name = num_name(&name_buf, STAGE_PREFIX, version, ticket)
 		fd = i32(posix.openat(posix.FD(s.dir), name, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))
 		if fd >= 0 {break}
 		if sys_errno()^ != EEXIST {return .IO}
 	}
 	if fd < 0 {return .Busy}
 	defer posix.close(posix.FD(fd))
+	// Without the identity of the stage its name is never touched again. Every
+	// later failure before the rename removes the stage it can prove is its own.
 	staged, mok := fd_meta(fd)
-	if !mok || !file_ok(staged, s.device) || !acl_private(fd) {return .Unsafe_Path}
-	if cut_here(s) {return .IO}
-	if !write_all(fd, image) {return .IO}
-	if cut_here(s) {return .IO}
-	if posix.fsync(posix.FD(fd)) != .OK {return .IO}
-	if r := fullsync(fd); r != .None {return r}
-	if cut_here(s) {return .IO}
-	named, nfound, nok := named_meta(s.dir, name)
-	if !nok || !nfound || named.inode != staged.inode || named.device != staged.device || !file_ok(named, s.device) {return .Unsafe_Path}
-	if cut_here(s) {return .IO}
-	if posix.renameat(posix.FD(s.dir), name, posix.FD(s.dir), IMAGE_NAME) != .OK {return .IO}
+	if !mok {return .Unsafe_Path}
+	if !file_ok(staged, s.device) || !acl_private(fd) {return abandon_stage(s.dir, name, staged, s.device, .Unsafe_Path)}
+	if cut_here(s) {return abandon_stage(s.dir, name, staged, s.device, .IO)}
+	if !write_all(fd, image) {return abandon_stage(s.dir, name, staged, s.device, .IO)}
+	if cut_here(s) {return abandon_stage(s.dir, name, staged, s.device, .IO)}
+	if posix.fsync(posix.FD(fd)) != .OK {return abandon_stage(s.dir, name, staged, s.device, .IO)}
+	if r := fullsync(fd); r != .None {return abandon_stage(s.dir, name, staged, s.device, r)}
+	if cut_here(s) {return abandon_stage(s.dir, name, staged, s.device, .IO)}
+	if !probed(s, .Image_Staged, s.dir) {return abandon_stage(s.dir, name, staged, s.device, .IO)}
+	if named, same := names_staged(s.dir, name, staged); !same || !file_ok(named, s.device) {
+		return abandon_stage(s.dir, name, staged, s.device, .Unsafe_Path)
+	}
+	if cut_here(s) {return abandon_stage(s.dir, name, staged, s.device, .IO)}
+	if posix.renameat(posix.FD(s.dir), name, posix.FD(s.dir), IMAGE_NAME) != .OK {return abandon_stage(s.dir, name, staged, s.device, .IO)}
 	s.needs_reload = true
 	if cut_here(s) {return .Indeterminate}
 	if posix.fsync(posix.FD(s.dir)) != .OK {return .Indeterminate}

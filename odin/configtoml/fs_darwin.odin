@@ -287,12 +287,23 @@ same_file :: proc(a, b: posix.stat_t) -> bool {
 	return a.st_dev == b.st_dev && a.st_ino == b.st_ino
 }
 
-// Does the name in dir, without following a link, still hold this file? A
-// check covers substitutions visible when it runs.
+// The entry under name, without following a link, when it is still the staged
+// file.
 @(private)
-names_file :: proc(dir: i32, name: cstring, file: posix.stat_t) -> bool {
+staged_entry :: proc(dir: i32, name: cstring, staged: posix.stat_t) -> (m: Meta, same: bool) {
 	named: posix.stat_t
-	return posix.fstatat(posix.FD(dir), name, &named, {.SYMLINK_NOFOLLOW}) == .OK && same_file(file, named)
+	if posix.fstatat(posix.FD(dir), name, &named, {.SYMLINK_NOFOLLOW}) != .OK || !same_file(staged, named) {
+		return {}, false
+	}
+	return meta_of(named), true
+}
+
+// The staged file may take the target's name only while it is still what was
+// written: private, singly linked and exactly size bytes long.
+@(private)
+stage_intact :: proc(dir: i32, name: cstring, staged: posix.stat_t, size: int) -> bool {
+	m, same := staged_entry(dir, name, staged)
+	return same && m.mode == TYPE_REGULAR | 0o600 && m.uid == u32(posix.geteuid()) && m.links == 1 && m.size == i64(size)
 }
 
 // Admit the file named leaf below an already opened parent directory. A writer
@@ -495,8 +506,11 @@ publish_guarded :: proc(dir: i32, leaf: cstring, content: string, force: bool, h
 	published := false
 	defer {
 		if open {close_fd(fd)}
-		// An occupant that is not this stage is left alone.
-		if !published && identified && names_file(dir, temp, staged) {_ = posix.unlinkat(posix.FD(dir), temp, {})}
+		// An occupant that is not this stage is left alone, and so is a stage
+		// that has been given a second name.
+		if !published && identified {
+			if m, same := staged_entry(dir, temp, staged); same && m.links == 1 {_ = posix.unlinkat(posix.FD(dir), temp, {})}
+		}
 	}
 	if !identified {return .Io}
 	reach(hook, .Staged)
@@ -505,7 +519,8 @@ publish_guarded :: proc(dir: i32, leaf: cstring, content: string, force: bool, h
 	// A close that reports an error may have lost bytes, so it stops the rename.
 	open = false
 	if !close_handle(hook, fd, .Stage) {return .Io}
-	if !names_file(dir, temp, staged) {return .Io}
+	// A check covers changes visible when it runs.
+	if !stage_intact(dir, temp, staged, len(content)) {return .Io}
 	if !exists {
 		// A file that appeared since the check is never replaced.
 		if ct_renameatx(dir, temp, dir, leaf, RENAME_EXCL) != 0 {

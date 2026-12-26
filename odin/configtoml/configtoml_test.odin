@@ -483,6 +483,7 @@ set_edits_one_key_and_validates_before_writing :: proc(t: ^testing.T) {
 	guard_wait_and_late_errors(t)
 	refused_stage_names_open_nothing(t)
 	substituted_stages_are_never_published(t)
+	altered_stages_are_never_published(t)
 }
 
 @(private = "file")
@@ -804,6 +805,88 @@ substituted_stages_are_never_published :: proc(t: ^testing.T) {
 			held: [256]u8
 			n := posix.read(fd, raw_data(held[:]), len(held))
 			testing.expect(t, n == len(s.rival) && string(held[:n]) == s.rival)
+		}
+	}
+}
+
+// What another process does to the staged file itself, after its close.
+@(private = "file")
+Alteration :: enum u8 {None, Second_Link, Loose_Mode, Shortened}
+
+@(private = "file")
+Alter :: struct {
+	t:             ^testing.T, // lifetime: the running test
+	f:             ^Fixture, // lifetime: the fixture of the running test
+	alteration:    Alteration,
+	staged:        posix.stat_t,
+	size:          int, // of the closed stage, before anything was done to it
+	hits, renames: int,
+}
+
+@(private = "file")
+alter_stage :: proc(a: ^Alter) {
+	a.hits += 1
+	name := cstr(a.f, stage_path(a.f, 0))
+	if !testing.expect(a.t, posix.lstat(name, &a.staged) == .OK) {return}
+	a.size = int(a.staged.st_size)
+	switch a.alteration {
+	case .None:
+	case .Second_Link:
+		testing.expect(a.t, posix.link(name, cstr(a.f, a.f.home, "/.config/noko/alias")) == .OK)
+	case .Loose_Mode:
+		testing.expect(a.t, posix.chmod(name, {.IRUSR, .IWUSR, .IRGRP}) == .OK)
+	case .Shortened:
+		fd := posix.open(name, {.RDWR, .NOFOLLOW, .CLOEXEC})
+		if !testing.expect(a.t, fd >= 0) {return}
+		testing.expect(a.t, posix.ftruncate(fd, posix.off_t(a.size - 1)) == .OK)
+		testing.expect(a.t, posix.close(fd) == .OK)
+	}
+}
+
+// The same inode, changed between its close and the rename, is refused. A stage
+// with a second name keeps both names; the others are removed.
+@(private = "file")
+altered_stages_are_never_published :: proc(t: ^testing.T) {
+	ORIGINAL :: "[media.tools]\nkeep = 'yes'\n"
+	for alteration in Alteration {
+		for init in ([]bool{false, true}) {
+			f: Fixture
+			if !fixture_open(t, &f) {return}
+			defer fixture_close(&f)
+			a := f.allocator
+			if !testing.expect_value(t, write_config_atomic(f.location, ORIGINAL, false, a), Write_Error.None) {return}
+			state := Alter{t = t, f = &f, alteration = alteration}
+			hook := Write_Hook {
+				data = &state,
+				call = proc(data: rawptr, stage: Write_Stage) {
+					if stage == .Renamed {(cast(^Alter)data).renames += 1}
+				},
+				close = proc(data: rawptr, fd: i32, handle: Write_Handle) -> bool {
+					closed := posix.close(posix.FD(fd)) == .OK
+					if handle == .Stage {alter_stage(cast(^Alter)data)}
+					return closed
+				},
+			}
+			name := cstr(&f, stage_path(&f, 0))
+			defer _ = posix.unlink(name)
+			if init {
+				got := write_config_atomic_hooked(f.location, NEW_DOCUMENT, true, hook, a)
+				testing.expectf(t, got == (.None if alteration == .None else .Io), "%v init: %v", alteration, got)
+			} else {
+				got := set_config_key_hooked(f.location, f.home, "tools.git_executable", "/usr/bin/git", hook, a)
+				testing.expectf(t, got.status == (.Updated if alteration == .None else .Write_Failed), "%v set: %v", alteration, got.status)
+			}
+			testing.expectf(t, state.hits == 1 && state.renames == int(alteration == .None), "%v %v: %d hits, %d renames", alteration, init, state.hits, state.renames)
+			text := admit_config(f.location, f.home, a).text
+			testing.expectf(t, (text == ORIGINAL) == (alteration != .None), "%v %v: %q", alteration, init, text)
+			left: posix.stat_t
+			present := posix.lstat(name, &left) == .OK
+			testing.expectf(t, present == (alteration == .Second_Link), "%v %v: stage present %v", alteration, init, present)
+			if alteration != .Second_Link {continue}
+			alias: posix.stat_t
+			testing.expect(t, posix.lstat(cstr(&f, f.home, "/.config/noko/alias"), &alias) == .OK)
+			testing.expect(t, left.st_ino == state.staged.st_ino && alias.st_ino == left.st_ino && alias.st_nlink == 2)
+			testing.expect_value(t, int(alias.st_size), state.size)
 		}
 	}
 }

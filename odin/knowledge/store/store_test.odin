@@ -12,7 +12,8 @@ import kn ".."
 truncated_owned_rows_return_empty :: proc(t: ^testing.T) {
 	s := kn.state_init(context.allocator)
 	defer kn.state_release(&s)
-	append(&s.notebooks, kn.Notebook{})
+	added, aerr := append(&s.notebooks, kn.Notebook{})
+	if !testing.expect(t, added == 1 && aerr == nil, "notebook not added") {return}
 	// A complete topic followed by a missing revision or note fields.
 	bytes := []u8{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 'x'}
 	rn := Reader{data = bytes}
@@ -142,6 +143,7 @@ rival_kept :: proc(r: ^Reuse, w: ^Watch) -> bool {
 watch_step :: proc(data: rawptr, step: Object_Step, objfd: i32) -> bool {
 	w := cast(^Watch)data
 	switch step {
+	case .Image_Staged:
 	case .Before_Install:
 		if w.plant != "" {w.planted = plant_rival(w, objfd)}
 	case .Installed:
@@ -166,41 +168,108 @@ watch_step :: proc(data: rawptr, step: Object_Step, objfd: i32) -> bool {
 // A private directory holding one note.
 @(private = "file")
 Reuse :: struct {
-	path: cstring,
-	dir:  i32,
+	path: cstring, // lifetime: the allocator given to reuse_setup
+	dir:  i32, // owned: reuse_close releases it, -1 when there is none
+}
+
+// The setup step that failed.
+@(private = "file")
+Setup_Step :: enum u8 {Done, Path, Directory, Store, Seed}
+
+// Build the directory and its note. A failed step releases everything taken so
+// far. `seed` is the grant of the first write and `mode` the directory's mode.
+@(private = "file")
+reuse_setup :: proc(r: ^Reuse, seed: kn.Grant, mode: u16 = 0o700, allocator := context.temp_allocator) -> (step: Setup_Step) {
+	r^ = {dir = -1}
+	done := false
+	defer if !done {reuse_close(r)}
+	cwd: [posix.PATH_MAX + 1]u8
+	if posix.realpath(".", raw_data(cwd[:])) == nil {return .Path}
+	template, cerr := strings.concatenate({string(cstring(&cwd[0])), "/knowledge-reuse-XXXXXX"}, allocator)
+	if cerr != nil {return .Path}
+	buf, berr := make([]u8, len(template) + 1, allocator)
+	if berr != nil {return .Path}
+	copy(buf, template)
+	if posix.mkdtemp(raw_data(buf)) == nil {return .Directory}
+	r.path = cstring(raw_data(buf))
+	r.dir = i32(posix.open(r.path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
+	if r.dir < 0 || posix.fchmod(posix.FD(r.dir), transmute(posix.mode_t)mode) != .OK {return .Directory}
+	s, why := open(r.dir)
+	if why != .None {return .Store}
+	defer close(s)
+	made := apply(s, 0, seed, kn.Create{id = 1, library = "lib", notebook = "book", category = .Knowledge, markdown = "# note"})
+	if made.reason != .None {return .Seed}
+	done = true
+	return .Done
 }
 
 @(private = "file")
 reuse_open :: proc(t: ^testing.T, r: ^Reuse) -> bool {
-	cwd: [posix.PATH_MAX + 1]u8
-	if !testing.expect(t, posix.realpath(".", raw_data(cwd[:])) != nil) {return false}
-	template := strings.concatenate({string(cstring(&cwd[0])), "/knowledge-reuse-XXXXXX"}, context.temp_allocator)
-	buf := make([]u8, len(template) + 1, context.temp_allocator)
-	copy(buf, template)
-	if !testing.expect(t, posix.mkdtemp(raw_data(buf)) != nil) {return false}
-	r.path = cstring(raw_data(buf))
-	r.dir = i32(posix.open(r.path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
-	if !testing.expect(t, r.dir >= 0) {return false}
-	s, why := open(r.dir)
-	if !testing.expect_value(t, why, kn.Reason.None) {return false}
-	defer close(s)
-	made := apply(s, 0, reuse_grant(), kn.Create{id = 1, library = "lib", notebook = "book", category = .Knowledge, markdown = "# note"})
-	return testing.expect_value(t, made.reason, kn.Reason.None)
+	step := reuse_setup(r, reuse_grant())
+	return testing.expectf(t, step == .Done, "setup failed at %v", step)
 }
 
 @(private = "file")
 reuse_close :: proc(r: ^Reuse) {
-	digest := kn.content_id_of(transmute([]u8)string(BLOB))
-	buf: [65]u8
-	objfd := posix.openat(posix.FD(r.dir), OBJECTS_NAME, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	if objfd >= 0 {
-		posix.unlinkat(objfd, object_name(&buf, digest), {})
-		posix.close(objfd)
+	if r.dir >= 0 {
+		digest := kn.content_id_of(transmute([]u8)string(BLOB))
+		buf: [65]u8
+		objfd := posix.openat(posix.FD(r.dir), OBJECTS_NAME, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+		if objfd >= 0 {
+			posix.unlinkat(objfd, object_name(&buf, digest), {})
+			posix.close(objfd)
+		}
+		posix.unlinkat(posix.FD(r.dir), OBJECTS_NAME, {.REMOVEDIR})
+		posix.unlinkat(posix.FD(r.dir), IMAGE_NAME, {})
+		posix.close(posix.FD(r.dir))
+		r.dir = -1
 	}
-	posix.unlinkat(posix.FD(r.dir), OBJECTS_NAME, {.REMOVEDIR})
-	posix.unlinkat(posix.FD(r.dir), IMAGE_NAME, {})
-	posix.close(posix.FD(r.dir))
-	posix.rmdir(r.path)
+	if r.path != nil {posix.rmdir(r.path)}
+}
+
+// The number the next open would take; it moves when a descriptor is leaked.
+@(private = "file")
+next_descriptor :: proc(t: ^testing.T) -> i32 {
+	fd := posix.open("/dev/null", {.CLOEXEC})
+	testing.expect(t, fd >= 0 && posix.close(fd) == .OK)
+	return i32(fd)
+}
+
+// Each setup step refused alone leaves no descriptor and is never a success.
+@(private = "file")
+refused_setups_release_everything :: proc(t: ^testing.T) {
+	Case :: struct {
+		allocations: int, // served before the allocator refuses
+		mode:        u16,
+		seeded:      bool,
+		step:        Setup_Step,
+	}
+	for c in ([]Case{
+		{0, 0o700, true, .Path},
+		{1, 0o700, true, .Path},
+		{2, 0o755, true, .Store},
+		{2, 0o700, false, .Seed},
+		{2, 0o700, true, .Done},
+	}) {
+		before := next_descriptor(t)
+		budget := Row_Budget{context.temp_allocator, c.allocations}
+		r: Reuse
+		step := reuse_setup(&r, reuse_grant() if c.seeded else kn.Grant{}, c.mode, mem.Allocator{row_budget_proc, &budget})
+		testing.expectf(t, step == c.step, "%v: %v", c, step)
+		if step != .Done {
+			testing.expectf(t, r.dir == -1 && next_descriptor(t) == before, "%v: a descriptor was kept", c)
+			continue
+		}
+		// The caller's descriptor survives a real close of the store.
+		s, why := open(r.dir)
+		if testing.expect_value(t, why, kn.Reason.None) {
+			close(s)
+			m, ok := fd_meta(r.dir)
+			testing.expect(t, ok && dir_ok(m), "the caller's descriptor")
+		}
+		reuse_close(&r)
+		testing.expect_value(t, next_descriptor(t), before)
+	}
 }
 
 // Faults of one listing of the objects directory.
@@ -390,6 +459,8 @@ reused_objects_are_confirmed_before_binding :: proc(t: ^testing.T) {
 		expect_refused_until_synced(t, &r, &w)
 		testing.expectf(t, !w.planted && !rival_kept(&r, &w), "%v passed the setup", fault)
 	}
+	refused_setups_release_everything(t)
+	substituted_image_stages_are_left_alone(t)
 	substituted_objects_are_never_bound(t)
 	linked_stages_are_left_alone(t)
 	object_observations_fail_closed(t)
@@ -504,6 +575,71 @@ substituted_objects_are_never_bound :: proc(t: ^testing.T) {
 		posix.unlinkat(objfd, name, {})
 		posix.unlinkat(objfd, "moved", {})
 		posix.close(objfd)
+	}
+}
+
+// Moves the image stage aside and puts another file under its name.
+@(private = "file")
+Image_Swap :: struct {
+	t:      ^testing.T, // lifetime: the running test
+	refuse: bool, // the step fails, so the cleanup meets the substitute
+	hits:   int,
+	name:   [128]u8, // the stage name, NUL terminated
+	inode:  u64,
+}
+
+@(private = "file")
+image_swap_step :: proc(data: rawptr, step: Object_Step, dir: i32) -> bool {
+	w := cast(^Image_Swap)data
+	if step != .Image_Staged {return true}
+	w.hits += 1
+	// The publisher does not report its stage name, so the directory is listed.
+	fd := posix.openat(posix.FD(dir), ".", {.DIRECTORY, .CLOEXEC})
+	if !testing.expect(w.t, fd >= 0) {return false}
+	listing := posix.fdopendir(fd)
+	if !testing.expect(w.t, listing != nil) {
+		posix.close(fd)
+		return false
+	}
+	for {
+		e := posix.readdir(listing)
+		if e == nil {break}
+		name := string(cstring(&e.d_name[0]))
+		if strings.has_prefix(name, STAGE_PREFIX) {copy(w.name[:len(w.name) - 1], name)}
+	}
+	posix.closedir(listing)
+	name := cstring(&w.name[0])
+	testing.expect(w.t, posix.renameat(posix.FD(dir), name, posix.FD(dir), "moved") == .OK)
+	testing.expect(w.t, put_object(dir, name, OTHER_BYTES))
+	m, found, ok := named_meta(dir, name)
+	testing.expect(w.t, ok && found)
+	w.inode = m.inode
+	return !w.refuse
+}
+
+@(private = "file")
+substituted_image_stages_are_left_alone :: proc(t: ^testing.T) {
+	for refuse in ([]bool{false, true}) {
+		r: Reuse
+		if !reuse_open(t, &r) {return}
+		defer reuse_close(&r)
+		w := Image_Swap{t = t, refuse = refuse}
+		s, why := open(r.dir)
+		if !testing.expect_value(t, why, kn.Reason.None) {return}
+		s.probe = {&w, image_swap_step}
+		result := apply(s, 1, reuse_grant(), kn.Create{id = 2, library = "lib", notebook = "book", category = .Knowledge, markdown = "# two"})
+		testing.expect_value(t, result, kn.Result{reason = .IO if refuse else .Unsafe_Path})
+		testing.expect(t, w.hits == 1 && !s.needs_reload)
+		state, lwhy := snapshot(s)
+		testing.expect_value(t, lwhy, kn.Reason.None)
+		testing.expect_value(t, state.version, 1)
+		kn.state_release(&state)
+		close(s)
+		name := cstring(&w.name[0])
+		m, found, ok := named_meta(r.dir, name)
+		testing.expectf(t, ok && found && m.inode == w.inode && m.size == u64(len(OTHER_BYTES)), "refuse %v: the substitute was disturbed", refuse)
+		posix.unlinkat(posix.FD(r.dir), name, {})
+		posix.unlinkat(posix.FD(r.dir), "moved", {})
 	}
 }
 
@@ -669,22 +805,42 @@ failed_row_allocations_return_empty :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, tomb_failures, 3)
 
-	failures := 0
-	for allowed in 0 ..< 256 {
-		budget := Row_Budget{context.allocator, allowed}
+	// A sweep that never gets through proves nothing about late failures.
+	failures, decoded := decode_sweep(t, image, rising = true)
+	testing.expectf(t, sweep_is_complete(failures, decoded), "%d allocation failures, decoded %v", failures, decoded)
+	starved_failures, starved_decoded := decode_sweep(t, image, rising = false)
+	testing.expect(t, starved_failures == DECODE_CAP && !starved_decoded && !sweep_is_complete(starved_failures, starved_decoded))
+}
+
+@(private = "file")
+DECODE_CAP :: 256
+
+// Both rows allocate, so the late failures are inside them, and the sweep ends
+// with the whole image read back.
+@(private = "file")
+sweep_is_complete :: proc(failures: int, decoded: bool) -> bool {
+	return decoded && failures > 13
+}
+
+// Decode with a budget that rises by one, or stays empty, until it succeeds.
+@(private = "file")
+decode_sweep :: proc(t: ^testing.T, image: []u8, rising: bool) -> (failures: int, decoded: bool) {
+	for allowed in 0 ..< DECODE_CAP {
+		budget := Row_Budget{context.allocator, allowed if rising else 0}
 		state, why := decode(image, mem.Allocator{row_budget_proc, &budget})
 		if why == .None {
+			testing.expect(t, len(state.notes) == 1 && len(state.tombs) == 1, "the note and the tombstone")
 			again, again_why := encode(&state, context.allocator)
-			testing.expect(t, again_why == .None && string(again) == string(image), "round trip")
+			decoded = again_why == .None && string(again) == string(image)
+			testing.expect(t, decoded, "round trip")
 			delete(again)
 			kn.state_release(&state)
-			break
+			return
 		}
 		failures += 1
 		testing.expect_value(t, why, kn.Reason.Out_Of_Memory)
 		testing.expect(t, state.version == 0 && len(state.notes) == 0 && len(state.tombs) == 0 && len(state.libraries) == 0, "a failed state must be zero")
 		kn.state_release(&state)
 	}
-	// Both rows allocate, so the late failures are inside them.
-	testing.expectf(t, failures > 13, "only %d allocation failures", failures)
+	return
 }

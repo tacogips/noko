@@ -45,7 +45,7 @@ MUTANTS = (
 
 
 def run(args: list[str], cwd: pathlib.Path) -> subprocess.CompletedProcess:
-    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=600, check=False)
+    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=1800, check=False)
 
 
 def main(argv: list[str]) -> int:

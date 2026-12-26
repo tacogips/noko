@@ -5,8 +5,10 @@ package modelconfig_store
 import "core:mem"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 import mc ".."
 
 @(private)
@@ -173,6 +175,7 @@ test_loose_mode_links_and_foreign_directory_are_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, expect_bytes(t, file_path(home)), "format=noko-models-1\nrevision=1\nroute=codex\nuser=fake-a\n")
 
 	replaced_reads_are_complete_or_busy(t)
+	only_a_proven_absent_acl_is_admitted(t)
 }
 
 // A change made right after a read opened the file, before it inspects it.
@@ -244,7 +247,7 @@ replaced_reads_are_complete_or_busy :: proc(t: ^testing.T) {
 		status, _ := put(home, "fake-a")
 		testing.expect_value(t, status, Status.Ready)
 		s := Swapper{t = t, home = home, swap = swap}
-		config, got := load_hooked(home, {&s, swap_opened}, context.temp_allocator)
+		config, got := load_hooked(home, {data = &s, opened = swap_opened}, context.temp_allocator)
 		switch swap {
 		case .Once:
 			testing.expect_value(t, s.hits, 2)
@@ -274,6 +277,10 @@ test_each_fault_before_the_rename_keeps_the_old_bytes :: proc(t: ^testing.T) {
 	observations_fail_closed(t)
 	substituted_stages_are_left_alone(t)
 	writes_without_progress_fail(t)
+	failed_closes_are_never_ready(t)
+	altered_stages_are_never_published(t)
+	an_acl_gained_after_the_writer_closed_is_refused(t)
+	writers_of_other_homes_take_their_own_names(t)
 	when FAULTS {
 		home, made := fixture(t)
 		if !made {return}
@@ -489,6 +496,423 @@ writes_without_progress_fail :: proc(t: ^testing.T) {
 	testing.expect_value(t, got, Status.Ready)
 	testing.expect_value(t, short.calls, 3)
 	testing.expect_value(t, expect_bytes(t, file_path(home)), "format=noko-models-1\nrevision=2\nroute=codex\nuser=fake-b\n")
+}
+
+@(private = "file")
+FIRST_BYTES :: "format=noko-models-1\nrevision=1\nroute=codex\nuser=fake-a\n"
+@(private = "file")
+SECOND_BYTES :: "format=noko-models-1\nrevision=2\nroute=codex\nuser=fake-b\n"
+
+// Really closes every descriptor, then reports failure for one kind.
+@(private = "file")
+Closes :: struct {
+	fail:    Maybe(Handle),
+	refuse:  bool, // the change refuses
+	changes: int,
+	counts:  [Handle]int,
+}
+
+@(private = "file")
+scripted_close :: proc(data: rawptr, fd: i32, handle: Handle) -> bool {
+	c := cast(^Closes)data
+	c.counts[handle] += 1
+	closed := posix.close(posix.FD(fd)) == .OK
+	if fail, scripted := c.fail.?; scripted && fail == handle {return false}
+	return closed
+}
+
+@(private = "file")
+counted_change :: proc(ctx: rawptr, current: ^mc.Config) -> (mc.Config, mc.Reason) {
+	c := cast(^Closes)ctx
+	c.changes += 1
+	next, why := mc.apply_user(current, .Codex, "fake-b")
+	if c.refuse {return next, .Exhausted}
+	return next, why
+}
+
+@(private = "file")
+failed_closes_are_never_ready :: proc(t: ^testing.T) {
+	Case :: struct {
+		fail:     Maybe(Handle),
+		refuse:   bool,
+		status:   Status,
+		revision: int,
+		counts:   [Handle]int,
+	}
+	for c in ([]Case{
+		{nil, false, .Ready, 2, {.Area = 1, .Input = 1, .Lock = 1, .Stage = 1, .Inspect = 1, .Directory = 1}},
+		{Handle.Input, false, .IO, 1, {.Area = 0, .Input = 1, .Lock = 1, .Stage = 0, .Inspect = 0, .Directory = 1}},
+		{Handle.Stage, false, .IO, 1, {.Area = 0, .Input = 1, .Lock = 1, .Stage = 1, .Inspect = 0, .Directory = 1}},
+		{Handle.Area, false, .IO, 1, {.Area = 1, .Input = 1, .Lock = 1, .Stage = 1, .Inspect = 0, .Directory = 1}},
+		{Handle.Inspect, false, .IO, 1, {.Area = 1, .Input = 1, .Lock = 1, .Stage = 1, .Inspect = 1, .Directory = 1}},
+		{Handle.Lock, false, .Uncertain, 2, {.Area = 1, .Input = 1, .Lock = 1, .Stage = 1, .Inspect = 1, .Directory = 1}},
+		{Handle.Directory, false, .Uncertain, 2, {.Area = 1, .Input = 1, .Lock = 1, .Stage = 1, .Inspect = 1, .Directory = 1}},
+		// A refusal keeps its status.
+		{Handle.Lock, true, .Refused, 1, {.Area = 0, .Input = 1, .Lock = 1, .Stage = 0, .Inspect = 0, .Directory = 1}},
+		{Handle.Directory, true, .Refused, 1, {.Area = 0, .Input = 1, .Lock = 1, .Stage = 0, .Inspect = 0, .Directory = 1}},
+	}) {
+		home, made := fixture(t)
+		if !made {return}
+		defer remove_tree(home)
+		status, _ := put(home, "fake-a")
+		testing.expect_value(t, status, Status.Ready)
+		script := Closes{fail = c.fail, refuse = c.refuse}
+		hook := Update_Hook{host = {data = &script, close = scripted_close}}
+		_, got, _ := update_hooked(home, counted_change, &script, hook, context.temp_allocator)
+		testing.expectf(t, got == c.status, "%v: %v", c.fail, got)
+		testing.expectf(t, script.counts == c.counts, "%v: closes %v", c.fail, script.counts)
+		input_failed := c.fail == Handle.Input
+		testing.expectf(t, script.changes == (0 if input_failed else 1), "%v: %d changes", c.fail, script.changes)
+		testing.expectf(t, expect_bytes(t, file_path(home)) == (SECOND_BYTES if c.revision == 2 else FIRST_BYTES), "%v: bytes", c.fail)
+		left, looked := stray(home)
+		testing.expectf(t, looked && !left, "%v: a stage was left", c.fail)
+		// The lock was released and no later writer is lost.
+		status, _ = put(home, "fake-c")
+		testing.expect_value(t, status, Status.Ready)
+		after, loaded := load(home, context.temp_allocator)
+		testing.expect(t, loaded == .Ready && int(after.revision) == c.revision + 1 && after.routes[.Codex].user == "fake-c")
+	}
+	failed_read_closes_are_never_ready(t)
+}
+
+// A read releases its input and its area once. Losing either turns a Ready
+// read into IO with nothing handed out, and leaves any other outcome as it is.
+@(private = "file")
+failed_read_closes_are_never_ready :: proc(t: ^testing.T) {
+	Case :: struct {
+		fail:   Maybe(Handle),
+		loose:  bool, // the file is readable by the group
+		empty:  bool, // the area holds no file
+		status: Status,
+		inputs: int,
+	}
+	for c in ([]Case{
+		{nil, false, false, .Ready, 1},
+		{Handle.Input, false, false, .IO, 1},
+		{Handle.Directory, false, false, .IO, 1},
+		{Handle.Directory, true, false, .Unsafe, 1},
+		{nil, false, true, .Absent, 0},
+		{Handle.Directory, false, true, .Absent, 0},
+	}) {
+		home, made := fixture(t)
+		if !made {return}
+		defer remove_tree(home)
+		status, _ := put(home, "fake-a")
+		testing.expect_value(t, status, Status.Ready)
+		path := strings.clone_to_cstring(file_path(home), context.temp_allocator)
+		if c.loose {testing.expect(t, posix.chmod(path, {.IRUSR, .IWUSR, .IRGRP}) == .OK)}
+		if c.empty {testing.expect(t, i32(posix.unlink(path)) == 0)}
+		script := Closes{fail = c.fail}
+		config, got := load_hooked(home, {host = {data = &script, close = scripted_close}}, context.temp_allocator)
+		testing.expectf(t, got == c.status, "%v %v: %v", c.fail, c.status, got)
+		testing.expectf(t, script.counts == {.Area = 0, .Input = c.inputs, .Lock = 0, .Stage = 0, .Inspect = 0, .Directory = 1}, "%v: closes %v", c.fail, script.counts)
+		testing.expectf(t, int(config.revision) == (1 if got == .Ready else 0), "%v: revision %v", c.fail, config.revision)
+		testing.expectf(t, config.routes[.Codex].user == ("fake-a" if got == .Ready else ""), "%v: output", c.fail)
+		if c.empty {
+			testing.expect(t, !os.exists(file_path(home)), "a read created the file")
+			continue
+		}
+		testing.expectf(t, expect_bytes(t, file_path(home)) == FIRST_BYTES, "%v: bytes", c.fail)
+		if c.loose {testing.expect(t, posix.chmod(path, {.IRUSR, .IWUSR}) == .OK)}
+		loaded, again := load(home, context.temp_allocator)
+		testing.expect(t, again == .Ready && loaded.revision == 1)
+	}
+}
+
+// What another process does to the stage after its close.
+@(private = "file")
+Alteration :: enum u8 {Rival, Second_Link, Loose_Mode, Shortened}
+
+@(private = "file")
+Alter :: struct {
+	t:          ^testing.T, // lifetime: the running test
+	home:       string, // lifetime: the temporary allocator of the running test
+	alteration: Alteration,
+	hits:       int,
+	name:       [64]u8, // the stage name, copied out of the publisher
+	rival:      string, // lifetime: the temporary allocator of the running test
+}
+
+@(private = "file")
+area_path :: proc(home, name: string) -> cstring {
+	return strings.clone_to_cstring(strings.concatenate({home, "/.noko/nokoapp/", name}, context.temp_allocator), context.temp_allocator)
+}
+
+@(private = "file")
+alter_close :: proc(data: rawptr, fd: i32, handle: Handle) -> bool {
+	a := cast(^Alter)data
+	written: posix.stat_t
+	sized := posix.fstat(posix.FD(fd), &written) == .OK
+	closed := posix.close(posix.FD(fd)) == .OK
+	if handle != .Stage || !testing.expect(a.t, sized) {return closed}
+	a.hits += 1
+	stage := area_path(a.home, string(cstring(&a.name[0])))
+	switch a.alteration {
+	case .Rival:
+		bytes, err := make([]u8, int(written.st_size), context.temp_allocator)
+		if !testing.expect(a.t, err == nil) {return closed}
+		for &b in bytes {b = 'r'}
+		a.rival = string(bytes)
+		testing.expect(a.t, i32(posix.rename(stage, area_path(a.home, "moved-stage"))) == 0)
+		testing.expect(a.t, os.write_entire_file(string(stage), bytes) == nil)
+		testing.expect(a.t, posix.chmod(stage, {.IRUSR, .IWUSR}) == .OK)
+	case .Second_Link:
+		testing.expect(a.t, i32(posix.link(stage, area_path(a.home, "linked-stage"))) == 0)
+	case .Loose_Mode:
+		testing.expect(a.t, posix.chmod(stage, {.IRUSR, .IWUSR, .IRGRP}) == .OK)
+	case .Shortened:
+		short := posix.open(stage, {.RDWR, .NOFOLLOW, .CLOEXEC})
+		if !testing.expect(a.t, short >= 0) {return closed}
+		testing.expect(a.t, posix.ftruncate(short, posix.off_t(written.st_size - 1)) == .OK)
+		testing.expect(a.t, posix.close(short) == .OK)
+	}
+	return closed
+}
+
+@(private = "file")
+altered_stages_are_never_published :: proc(t: ^testing.T) {
+	for alteration in Alteration {
+		home, made := fixture(t)
+		if !made {return}
+		defer remove_tree(home)
+		status, _ := put(home, "fake-a")
+		testing.expect_value(t, status, Status.Ready)
+		a := Alter{t = t, home = home, alteration = alteration}
+		hook := Update_Hook {
+			data = &a,
+			call = proc(data: rawptr, step: Update_Step, name: cstring) {
+				a := cast(^Alter)data
+				if step == .Synced {copy(a.name[:len(a.name) - 1], string(name))}
+			},
+			host = {data = &a, close = alter_close},
+		}
+		model := "fake-b"
+		_, got, _ := update_hooked(home, set_user, &model, hook, context.temp_allocator)
+		testing.expectf(t, got == .Unsafe, "%v: %v", alteration, got)
+		testing.expect_value(t, a.hits, 1)
+		testing.expect_value(t, expect_bytes(t, file_path(home)), FIRST_BYTES)
+		stage := string(area_path(home, string(cstring(&a.name[0]))))
+		switch alteration {
+		case .Rival:
+			testing.expect_value(t, expect_bytes(t, stage), a.rival)
+		case .Second_Link:
+			named, linked: posix.stat_t
+			testing.expect(t, posix.lstat(area_path(home, string(cstring(&a.name[0]))), &named) == .OK)
+			testing.expect(t, posix.lstat(area_path(home, "linked-stage"), &linked) == .OK)
+			testing.expect(t, same_inode(named, linked) && linked.st_nlink == 2)
+		case .Loose_Mode, .Shortened:
+			testing.expectf(t, !os.exists(stage), "%v: the stage was left", alteration)
+		}
+	}
+}
+
+@(private = "file")
+Acl_Answer :: enum u8 {Absent, Present, Io_Error, No_Memory}
+
+@(private = "file")
+Acl_Script :: struct {
+	target:  Handle,
+	answer:  Acl_Answer,
+	from:    int, // the first lookup of target that gets answer
+	lookups: [Handle]int,
+	frees:   int,
+}
+
+@(private = "file")
+scripted_acl :: proc(data: rawptr, _: i32, handle: Handle) -> (rawptr, i32) {
+	s := cast(^Acl_Script)data
+	s.lookups[handle] += 1
+	if handle != s.target || s.lookups[handle] < s.from {return nil, ENOENT}
+	switch s.answer {
+	case .Absent:
+	case .Present: return data, 0
+	case .Io_Error: return nil, 5
+	case .No_Memory: return nil, 12
+	}
+	return nil, ENOENT
+}
+
+@(private = "file")
+acl_host :: proc(s: ^Acl_Script) -> Host {
+	return {data = s, acl = scripted_acl, acl_free = proc(data: rawptr, acl: rawptr) {
+		if acl == data {(cast(^Acl_Script)data).frees += 1}
+	}}
+}
+
+@(private = "file")
+only_a_proven_absent_acl_is_admitted :: proc(t: ^testing.T) {
+	Target :: struct {
+		handle: Handle,
+		from:   int,
+		loaded: bool, // a load meets this lookup too
+	}
+	for target in ([]Target{{.Area, 1, true}, {.Input, 1, true}, {.Lock, 1, false}, {.Stage, 1, false}, {.Area, 2, false}, {.Inspect, 1, false}}) {
+		for answer in Acl_Answer {
+			home, made := fixture(t)
+			if !made {return}
+			defer remove_tree(home)
+			status, _ := put(home, "fake-a")
+			testing.expect_value(t, status, Status.Ready)
+			absent := answer == .Absent
+			frees := 1 if answer == .Present else 0
+
+			if target.loaded {
+				reading := Acl_Script{target = target.handle, answer = answer, from = target.from}
+				_, got := load_hooked(home, {host = acl_host(&reading)}, context.temp_allocator)
+				testing.expectf(t, got == (.Ready if absent else .Unsafe), "load %v %v: %v", target, answer, got)
+				testing.expectf(t, reading.lookups[target.handle] == 1 && reading.frees == frees, "load %v %v: %v, %d frees", target, answer, reading.lookups, reading.frees)
+			}
+
+			writing := Acl_Script{target = target.handle, answer = answer, from = target.from}
+			model := "fake-b"
+			_, got, _ := update_hooked(home, set_user, &model, {host = acl_host(&writing)}, context.temp_allocator)
+			testing.expectf(t, got == (.Ready if absent else .Unsafe), "%v %v: %v", target, answer, got)
+			testing.expectf(t, writing.frees == frees, "%v %v: %d frees", target, answer, writing.frees)
+			if absent {
+				testing.expectf(t, writing.lookups == {.Area = 2, .Input = 1, .Lock = 3, .Stage = 1, .Inspect = 1, .Directory = 0}, "lookups %v", writing.lookups)
+			} else {
+				testing.expectf(t, writing.lookups[target.handle] == target.from, "%v %v: %v", target, answer, writing.lookups)
+			}
+			testing.expect_value(t, expect_bytes(t, file_path(home)), SECOND_BYTES if absent else FIRST_BYTES)
+			left, looked := stray(home)
+			testing.expectf(t, looked && !left, "%v %v: a stage was left", target, answer)
+		}
+	}
+}
+
+// An ACL, or a failing lookup, that the stage gets only once the area is being
+// looked up again, after the writer is closed.
+@(private = "file")
+Late_Acl :: struct {
+	answer:          Acl_Answer,
+	areas:           int,
+	writer_closes:   int,
+	closed_at_change: bool,
+	inspections:     int, // lookups of the stage after the change
+	inspect_closes:  int,
+	frees:           int,
+}
+
+@(private = "file")
+late_acl :: proc(data: rawptr, _: i32, handle: Handle) -> (rawptr, i32) {
+	s := cast(^Late_Acl)data
+	#partial switch handle {
+	case .Area:
+		s.areas += 1
+		if s.areas == 2 {s.closed_at_change = s.writer_closes == 1}
+	case .Stage, .Inspect:
+		if s.areas < 2 {break}
+		s.inspections += 1
+		switch s.answer {
+		case .Absent:
+		case .Present: return data, 0
+		case .Io_Error: return nil, 5
+		case .No_Memory: return nil, 12
+		}
+	}
+	return nil, ENOENT
+}
+
+@(private = "file")
+an_acl_gained_after_the_writer_closed_is_refused :: proc(t: ^testing.T) {
+	for answer in Acl_Answer {
+		home, made := fixture(t)
+		if !made {return}
+		defer remove_tree(home)
+		status, _ := put(home, "fake-a")
+		testing.expect_value(t, status, Status.Ready)
+		s := Late_Acl{answer = answer}
+		host := Host {
+			data = &s,
+			acl = late_acl,
+			acl_free = proc(data: rawptr, acl: rawptr) {
+				if acl == data {(cast(^Late_Acl)data).frees += 1}
+			},
+			close = proc(data: rawptr, fd: i32, handle: Handle) -> bool {
+				s := cast(^Late_Acl)data
+				if handle == .Stage {s.writer_closes += 1}
+				if handle == .Inspect {s.inspect_closes += 1}
+				return posix.close(posix.FD(fd)) == .OK
+			},
+		}
+		model := "fake-b"
+		_, got, _ := update_hooked(home, set_user, &model, {host = host}, context.temp_allocator)
+		absent := answer == .Absent
+		testing.expectf(t, got == (.Ready if absent else .Unsafe), "%v: %v", answer, got)
+		testing.expectf(t, s.closed_at_change && s.writer_closes == 1, "%v: the writer was open", answer)
+		testing.expectf(t, s.inspections == 1 && s.inspect_closes == 1, "%v: %d looks, %d closes", answer, s.inspections, s.inspect_closes)
+		testing.expectf(t, s.frees == (1 if answer == .Present else 0), "%v: %d frees", answer, s.frees)
+		testing.expect_value(t, expect_bytes(t, file_path(home)), SECOND_BYTES if absent else FIRST_BYTES)
+		left, looked := stray(home)
+		testing.expectf(t, looked && !left, "%v: a stage was left", answer)
+	}
+}
+
+@(private = "file")
+WRITES_EACH :: 8
+
+// One writer of its own home. The test reads the outcome only after the join.
+@(private = "file")
+Home_Writer :: struct {
+	home:  string, // lifetime: the temporary allocator of the test, which joins first
+	start: ^sync.Sema, // lifetime: the frame of the test, which joins first
+	ready: int, // updates that reported Ready
+}
+
+@(private = "file")
+home_writer :: proc(w: ^Home_Writer) {
+	sync.sema_wait(w.start)
+	for _ in 0 ..< WRITES_EACH {
+		status, why := put(w.home, "fake-b")
+		if status == .Ready && why == .None {w.ready += 1}
+	}
+}
+
+// The stage counter is shared by all homes, whose locks do not exclude each
+// other. A thread sanitizer run is what shows a race on it.
+@(private = "file")
+writers_of_other_homes_take_their_own_names :: proc(t: ^testing.T) {
+	first, made := fixture(t)
+	if !made {return}
+	defer remove_tree(first)
+	second, made_second := fixture(t)
+	if !made_second {return}
+	defer remove_tree(second)
+
+	start: sync.Sema
+	writers := [2]Home_Writer{{home = first, start = &start}, {home = second, start = &start}}
+	threads: [2]^thread.Thread
+	started := 0
+	for &w, i in writers {
+		// lifetime: writers and start outlive both threads, joined below
+		threads[i] = thread.create_and_start_with_poly_data(&w, home_writer)
+		if threads[i] == nil {break}
+		started += 1
+	}
+	sync.sema_post(&start, started)
+	for th in threads {
+		if th == nil {continue}
+		thread.join(th)
+		thread.destroy(th)
+	}
+	if !testing.expect_value(t, started, 2) {return}
+	for w in writers {
+		testing.expect_value(t, w.ready, WRITES_EACH)
+		config, status := load(w.home, context.temp_allocator)
+		testing.expect(t, status == .Ready && config.revision == WRITES_EACH && config.routes[.Codex].user == "fake-b")
+		left, looked := stray(w.home)
+		testing.expect(t, looked && !left, "a stage was left")
+	}
+
+	// A name that is taken costs one attempt and is left alone.
+	buf: [64]u8
+	taken := area_path(first, string(stage_name(&buf, sync.atomic_load(&stage_sequence) + 1)))
+	if !testing.expect(t, os.write_entire_file(string(taken), transmute([]u8)string("taken")) == nil) {return}
+	before := sync.atomic_load(&stage_sequence)
+	status, _ := put(first, "fake-c")
+	testing.expect_value(t, status, Status.Ready)
+	testing.expect_value(t, sync.atomic_load(&stage_sequence), before + 2)
+	testing.expect_value(t, expect_bytes(t, string(taken)), "taken")
 }
 
 @(test)

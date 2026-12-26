@@ -5886,9 +5886,13 @@ for mode in $check_modes; do
   done
 done
 .raven/raven lean prove odin/modelconfig/proofs/ModelConfig.lean
+# Two homes publish at once; only the thread sanitizer sees a race on the stage counter.
+tsan=$(mktemp -d "$d/store-tsan-fixture.XXXXXXXX")
+(cd "$tsan" && odin test "$root/odin/modelconfig/store" -vet $check_plain -debug -sanitize:thread -define:MODELCONFIG_FAULTS=true -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/store-tsan")
 .raven/raven quint check odin/modelconfig/model.qnt
 odin build odin/modelconfig/replay $check_plain -vet -out:"$d/replay"
 python -B tests/model_discovery/replay_check.py "$d/replay" odin/modelconfig/model.qnt "$d/replay-run"
+python -B tests/model_discovery/limit_check.py
 python -B tests/model_discovery/mutants.py "$d/mutants"
 odin build tests/model_discovery/tls_client $check_plain -vet -out:"$d/tls-client"
 python -B tests/model_discovery/tls_check.py "$d/tls-client" "$d/tls"

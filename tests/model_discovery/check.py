@@ -13,6 +13,7 @@ file's own models.conf renderer.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import io
 import json
@@ -29,6 +30,7 @@ import time
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+from peer import lost_peer  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -42,6 +44,19 @@ OWNED_LIMIT = 1800.0
 WRITERS_AT_ONCE = 2
 # Bytes of a failed writer's standard error that are reported.
 DIAGNOSTIC_LIMIT = 4096
+# The loopback server: bytes of one request head and of one whole request,
+# requests served at once, the total time to read one, and the time all workers
+# together get to end.
+HEAD_LIMIT = 65536
+REQUEST_LIMIT = 1 << 20
+WORKERS_AT_ONCE = 16
+REQUEST_SECONDS = 10.0
+STOP_SECONDS = 60.0
+# What one server keeps: connections it records (the seed and twenty refreshes
+# of one server stay below it), request bytes of all of them, and errors.
+CONNECTIONS_LIMIT = 64
+CAPTURE_LIMIT = 4 << 20
+FAILURES_LIMIT = 8
 
 
 def check(condition, message):
@@ -98,17 +113,102 @@ class Home:
         return info.st_ino, info.st_mtime_ns, self.file.read_bytes()
 
 
-def run(binary, home, *args, extra=None, stdin=b"", pass_fds=(), timeout=60, cwd=None):
+def run(binary, home, *args, extra=None, stdin=b"", pass_fds=(), timeout=OWNED_LIMIT, cwd=None):
     return subprocess.run([binary, *args], env=home.env(extra), input=stdin, capture_output=True,
                           timeout=timeout, pass_fds=pass_fds, cwd=cwd or str(home.path))
 
 
-class Server:
-    """A raw loopback HTTP server: `answer(conn, request)` writes whatever it likes."""
+def framing(head: bytes):
+    """(request line, headers, body length) of a complete head, or a refusal text.
 
-    def __init__(self, answer):
+    The length is unambiguous: at most one Content-Length of digits and no
+    Transfer-Encoding.
+    """
+    lines = head.decode("latin-1").split("\r\n")
+    headers = {}
+    lengths = []
+    for line in lines[1:]:
+        name, colon, value = line.partition(":")
+        if not colon or not name or name != name.strip():
+            return "malformed header"
+        name, value = name.lower(), value.strip()
+        if name == "transfer-encoding":
+            return "transfer encoding"
+        if name == "content-length":
+            lengths.append(value)
+        headers[name] = value
+    if len(lengths) > 1 or any(not (v.isascii() and v.isdigit()) or len(v) > 7 for v in lengths):
+        return "invalid length"
+    return lines[0], headers, int(lengths[0]) if lengths else 0
+
+
+def read_request(conn, capture, seconds, clock=time.monotonic):
+    """The one complete request of `conn`, or the text of why there is none.
+
+    Every received byte goes to `capture` as it arrives, also of a request that
+    is refused. `capture` returns False to refuse the connection.
+    """
+    deadline = clock() + seconds
+    data = b""
+    parsed = None
+    while True:
+        if parsed is None:
+            head, end, body = data.partition(b"\r\n\r\n")
+            # Without the terminator, its first bytes may already be here.
+            partial = 0 if end else next(n for n in (3, 2, 1, 0) if data.endswith(b"\r\n\r\n"[:n]))
+            if len(head) - partial > HEAD_LIMIT:
+                return "oversize"
+            if end:
+                parsed = framing(head)
+                if isinstance(parsed, str):
+                    return parsed
+                if len(head) + 4 + parsed[2] > REQUEST_LIMIT:
+                    return "oversize"
+        if parsed is not None:
+            line, headers, length = parsed
+            body = data.partition(b"\r\n\r\n")[2]
+            if len(body) > length:
+                return "bytes after the body"
+            if len(body) == length:
+                return {"line": line, "headers": headers, "body": body}
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return "deadline"
+        try:
+            conn.settimeout(remaining)
+            piece = conn.recv(65536)
+        except OSError as error:
+            if not lost_peer(error):
+                raise
+            return "deadline" if isinstance(error, TimeoutError) else "client lost"
+        if not piece:
+            return "end of stream"
+        if capture(piece) is False:
+            return "capture limit"
+        data += piece
+
+
+class Server:
+    """A raw loopback HTTP server: `answer(conn, request)` writes whatever it likes.
+
+    Only a complete request is answered. `streams` holds every byte received,
+    one ordered capture for each connection, and `refused` why a connection got
+    no answer. A lost client is expected; any other error of a worker, and a
+    connection or byte past the server's limits, fails `close`.
+    """
+
+    def __init__(self, answer, seconds=REQUEST_SECONDS, records=CONNECTIONS_LIMIT, room=CAPTURE_LIMIT):
         self.answer = answer
+        self.seconds = seconds
+        self.records = records
+        self.room = room
         self.requests = []
+        self.refused = []
+        self.failures = []
+        self.streams = []
+        self.kept = 0
+        self.lock = threading.Lock()
+        self.slots = threading.BoundedSemaphore(WORKERS_AT_ONCE)
         self.connections = 0
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
@@ -120,51 +220,287 @@ class Server:
         self.thread = threading.Thread(target=self.serve)
         self.thread.start()
 
-    def serve(self):
-        while not self.stopping.is_set():
-            try:
-                conn, _ = self.listener.accept()
-            except TimeoutError:
-                continue
-            self.connections += 1
-            worker = threading.Thread(target=self.handle, args=(conn,))
-            worker.start()
-            self.threads.append(worker)
+    def fail(self, error):
+        """Latch an error for `close`; only the first few are kept, as text."""
+        with self.lock:
+            if len(self.failures) < FAILURES_LIMIT:
+                self.failures.append(repr(error)[:DIAGNOSTIC_LIMIT])
 
-    def handle(self, conn):
-        with conn:
-            conn.settimeout(10)
-            data = b""
-            try:
-                while b"\r\n\r\n" not in data:
-                    piece = conn.recv(65536)
-                    if not piece:
-                        return
-                    data += piece
-                head, _, body = data.partition(b"\r\n\r\n")
-                lines = head.decode("latin-1").split("\r\n")
-                headers = {}
-                for line in lines[1:]:
-                    name, _, value = line.partition(":")
-                    headers[name.lower()] = value.strip()
-                length = int(headers.get("content-length", "0"))
-                while len(body) < length:
-                    piece = conn.recv(65536)
-                    if not piece:
-                        break
-                    body += piece
-                request = {"line": lines[0], "headers": headers, "body": body, "raw": data}
+    def admit(self, conn):
+        """The capture of a new connection, or None with `conn` closed."""
+        with self.lock:
+            self.connections += 1
+            stream = bytearray() if len(self.streams) < self.records else None
+            if stream is not None:
+                self.streams.append(stream)
+        if stream is None:
+            self.fail(RuntimeError("connection limit"))
+            conn.close()
+        return stream
+
+    def serve(self):
+        try:
+            while not self.stopping.is_set():
+                try:
+                    conn, _ = self.listener.accept()
+                except TimeoutError:
+                    continue
+                stream = self.admit(conn)
+                if stream is None:
+                    continue
+                if not self.slots.acquire(blocking=False):
+                    self.fail(RuntimeError("too many connections at once"))
+                    conn.close()
+                    continue
+                worker = threading.Thread(target=self.work, args=(conn, stream))
+                try:
+                    worker.start()
+                except BaseException:
+                    self.slots.release()
+                    conn.close()
+                    raise
+                self.threads.append(worker)
+        except BaseException as error:
+            self.fail(error)
+
+    def work(self, conn, stream):
+        try:
+            self.handle(conn, stream)
+        finally:
+            self.slots.release()
+
+    def capture(self, stream, piece):
+        """Keep `piece` if the server still has room for it."""
+        with self.lock:
+            fits = len(piece) <= self.room - self.kept
+            if fits:
+                self.kept += len(piece)
+                stream += piece
+        if not fits:
+            self.fail(RuntimeError("capture limit"))
+        return fits
+
+    def handle(self, conn, stream=None):
+        if stream is None:
+            stream = self.admit(conn)
+            if stream is None:
+                return
+        try:
+            with conn:
+                request = read_request(conn, lambda piece: self.capture(stream, piece), self.seconds)
+                if isinstance(request, str):
+                    self.refused.append(request)
+                    return
                 self.requests.append(request)
-                self.answer(conn, request)
-            except OSError:
-                pass
+                try:
+                    conn.settimeout(self.seconds)
+                    self.answer(conn, request)
+                except OSError as error:
+                    # The client went away, or did not read in time.
+                    if not lost_peer(error):
+                        raise
+        except BaseException as error:
+            self.fail(error)
 
     def close(self):
+        """Stop and join every thread; a survivor or a latched error fails."""
         self.stopping.set()
-        self.thread.join(10)
+        deadline = time.monotonic() + STOP_SECONDS
+        self.thread.join(STOP_SECONDS)
         for worker in self.threads:
-            worker.join(10)
+            worker.join(max(0.0, deadline - time.monotonic()))
         self.listener.close()
+        alive = sum(t.is_alive() for t in (self.thread, *self.threads))
+        check(alive == 0, f"loopback server: {alive} threads did not stop")
+        check(not self.failures, f"loopback server: {self.failures!r}")
+
+
+class ScriptedConn:
+    """A connection that serves `pieces` and then ends; each read costs `cost`.
+
+    A callable piece runs when it is reached, which orders two connections.
+    """
+
+    def __init__(self, pieces, clock=None, cost=0.0, error=None, send_error=None):
+        self.pieces, self.clock, self.cost, self.error = list(pieces), clock, cost, error
+        self.send_error = send_error
+        self.sent = b""
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        self.closed = True
+
+    def settimeout(self, seconds):
+        check(seconds > 0, "a read without a deadline")
+
+    def recv(self, size):
+        if self.clock is not None:
+            self.clock.now += self.cost
+        while self.pieces and callable(self.pieces[0]):
+            self.pieces.pop(0)()
+        if not self.pieces:
+            if self.error is not None:
+                raise self.error
+            return b""
+        return self.pieces.pop(0)
+
+    def sendall(self, data):
+        if self.send_error is not None:
+            raise self.send_error
+        self.sent += data
+
+
+def privacy_leaks(server, done, words):
+    """The words that left the process, on one connection or one standard stream."""
+    streams = [*server.streams, done.stdout, done.stderr]
+    return [word for word in words if any(word in stream for stream in streams)]
+
+
+def closing(server):
+    """The text of the failure that closing `server` raises, or None."""
+    try:
+        server.close()
+    except SystemExit as error:
+        return str(error)
+    return None
+
+
+def while_served(server, talk):
+    """`talk(port)` against `server`, which is closed on every path."""
+    try:
+        return talk(server.port)
+    finally:
+        server.close()
+
+
+def server_controls():
+    """The loopback server's refusals, its capture, its limits and its shutdown."""
+    head = b"POST /x HTTP/1.1\r\nContent-Length: "
+    split = [b"POST /x HTTP/1.1\r\nContent-", b"Length: 10\r\n\r", b"\nabc-", b"canary"]
+    start = b"GET /x HTTP/1.1\r\nX: "
+    widest = start + b"a" * (HEAD_LIMIT - len(start))
+    rows = (
+        ("end of stream", [b"GET /x HTTP/1.1\r\nHost: a\r\n"], "end of stream"),
+        ("short body", [head + b"5\r\n\r\nab"], "end of stream"),
+        ("invalid length", [head + b"-1\r\n\r\n"], "invalid length"),
+        ("two lengths", [head + b"0\r\nContent-Length: 0\r\n\r\n"], "invalid length"),
+        ("chunked", [b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"], "transfer encoding"),
+        ("oversize body", [head + str(REQUEST_LIMIT).encode() + b"\r\n\r\n"], "oversize"),
+        ("oversize head", [b"GET /x HTTP/1.1\r\nX: " + b"a" * HEAD_LIMIT], "oversize"),
+        ("head over by one, then ended", [widest, b"a\r\n\r\n"], "oversize"),
+        ("widest head", [widest, b"\r\n", b"\r\n"], None),
+        ("extra bytes", [head + b"1\r\n\r\nab"], "bytes after the body"),
+        ("split", split, None),
+    )
+    for name, pieces, refusal in rows:
+        server = Server(lambda conn, request: conn.sendall(b"answer"))
+        conn = ScriptedConn(pieces)
+        try:
+            server.handle(conn)
+        finally:
+            server.close()
+        check(conn.closed, f"server control {name}: left open")
+        check(server.streams == [b"".join(pieces)], f"server control {name}: captured {len(server.streams)} streams")
+        check(server.refused == ([refusal] if refusal else []), f"server control {name}: {server.refused}")
+        check(conn.sent == (b"" if refusal else b"answer"), f"server control {name}: sent {conn.sent!r}")
+        check(len(server.requests) == (0 if refusal else 1), f"server control {name}: {len(server.requests)} requests")
+        if name == "split":
+            done = subprocess.CompletedProcess([], 0, b"", b"")
+            check(server.requests[0]["body"] == b"abc-canary", f"server control {name}: {server.requests[0]['body']!r}")
+            check(privacy_leaks(server, done, (b"canary", b"absent")) == [b"canary"], "server control: the canary was not seen")
+
+    # A word is found within one connection, also when another one's bytes
+    # arrive between its halves, and never across two.
+    silent = subprocess.CompletedProcess([], 0, b"", b"")
+    for name, first, second, want in (("within one", [b"can", None, b"ary"], [b"zzz"], [b"canary"]),
+                                      ("across two", [b"can", None], [b"ary"], [])):
+        server = Server(reply(b"{}"))
+        other = ScriptedConn(second)
+        conn = ScriptedConn([(lambda: server.handle(other)) if piece is None else piece for piece in first])
+        try:
+            server.handle(conn)
+        finally:
+            server.close()
+        check(server.refused == ["end of stream"] * 2, f"server control {name}: {server.refused}")
+        leaked = privacy_leaks(server, silent, (b"canary",))
+        check(leaked == want, f"server control {name}: {leaked!r}")
+
+    # Both limits close the connection and fail the shutdown.
+    server = Server(reply(b"{}"), records=2)
+    conns = [ScriptedConn([]) for _ in range(FAILURES_LIMIT * 3)]
+    for conn in conns:
+        server.handle(conn)
+    failure = closing(server)
+    check(failure is not None and "connection limit" in failure, f"server control records: {failure!r}")
+    check(len(server.streams) == 2 and len(server.refused) == 2 and len(server.failures) == FAILURES_LIMIT
+          and server.connections == len(conns) and all(conn.closed for conn in conns),
+          f"server control records: {len(server.streams)} streams, {len(server.failures)} failures")
+    server = Server(reply(b"{}"), room=8)
+    conns = [ScriptedConn([b"abcd", b"efgh", b"i"]), ScriptedConn([b"j"])]
+    for conn in conns:
+        server.handle(conn)
+    failure = closing(server)
+    check(failure is not None and "capture limit" in failure, f"server control room: {failure!r}")
+    check(server.streams == [b"abcdefgh", b""] and server.refused == ["capture limit"] * 2
+          and all(conn.closed for conn in conns), f"server control room: {server.streams} {server.refused}")
+
+    # A trickle ends at the total deadline, however short each wait is.
+    clock = FakeClock()
+    conn = ScriptedConn([b"G"] * 100, clock, cost=1.0)
+    captured = bytearray()
+    outcome = read_request(conn, captured.extend, 10.0, clock)
+    check(outcome == "deadline" and len(captured) == 10, f"server control trickle: {outcome} {len(captured)}")
+
+    # An unexpected error of a read or an answer fails the close; a lost client
+    # does not.
+    request = [b"GET /x HTTP/1.1\r\n\r\n"]
+    for name, conn, fails in (
+        ("receive EIO", ScriptedConn([], error=OSError(errno.EIO, "receive")), True),
+        ("answer EIO", ScriptedConn(request, send_error=OSError(errno.EIO, "answer")), True),
+        ("broken", ScriptedConn([], error=ValueError("broken")), True),
+        ("receive reset", ScriptedConn([], error=ConnectionResetError()), False),
+        ("answer broken pipe", ScriptedConn(request, send_error=BrokenPipeError()), False),
+    ):
+        server = Server(reply(b"{}"))
+        server.handle(conn)
+        failure = closing(server)
+        check((failure is not None) == fails and conn.closed, f"server control {name}: {failure!r}")
+        check(not fails or ("broken" if name == "broken" else name.split()[0]) in failure,
+              f"server control {name}: the wrong failure {failure!r}")
+
+    # A real connection: the worker is joined and nothing is left listening, also
+    # when the client fails.
+    def ask(port):
+        with socket.create_connection(("127.0.0.1", port), timeout=OWNED_LIMIT) as client:
+            client.sendall(request[0])
+            answered = b""
+            while piece := client.recv(4096):
+                answered += piece
+        return answered
+
+    def break_off(port):
+        with socket.create_connection(("127.0.0.1", port), timeout=OWNED_LIMIT) as client:
+            client.sendall(b"GET")
+            raise RuntimeError("client failed")
+
+    for name, talk in (("live", ask), ("client failure", break_off)):
+        server = Server(reply(b"{}"))
+        answered, failure = b"", None
+        try:
+            answered = while_served(server, talk)
+        except RuntimeError as error:
+            failure = str(error)
+        check(failure == (None if talk is ask else "client failed"), f"server control {name}: {failure!r}")
+        check(talk is not ask or answered.startswith(b"HTTP/1.1 200 OK") and server.connections == 1,
+              f"server control {name}: {answered!r}")
+        check(server.listener.fileno() == -1 and not any(t.is_alive() for t in (server.thread, *server.threads)),
+              f"server control {name}: a listener or worker survives")
 
 
 def reply(body, status="200 OK", kind="application/json", extra="", length=None):
@@ -318,10 +654,8 @@ def case_privacy(binary, work):
             finally:
                 server.close()
             check(done.returncode == 0, f"privacy {source}: {done.stderr!r}")
-            sent = b"".join(r["raw"] for r in server.requests)
-            seen = sent + done.stdout + done.stderr
-            for word in (b"canary", str(home.path).encode()):
-                check(word not in seen, f"privacy {source}: {word!r} left the process")
+            leaked = privacy_leaks(server, done, (b"canary", str(home.path).encode()))
+            check(not leaked, f"privacy {source}: {leaked!r} left the process")
         check(trap.connections == 0, "a proxy variable was used")
 
         # A key never reaches a keyless source: refused before any connection.
@@ -1214,6 +1548,7 @@ def main(argv):
     work.mkdir(mode=0o700, parents=True, exist_ok=False)
     debug, speed, timing = [str(pathlib.Path(a).resolve()) if a else "" for a in argv[1:]]
     round_controls()
+    server_controls()
     durable_cleanup_controls(private_dir(work / "cleanup"))
     for label, binary in check_modes.given((("debug", debug), ("speed", speed))):
         out = private_dir(work / label)
