@@ -51,6 +51,12 @@ class Place(NamedTuple):
     sample: str
 
 
+def test_count(package):
+    """The tests that the test files of `package` declare."""
+    return sum(len(re.findall(r"^@\(test\)", path.read_text(), re.M))
+               for path in Path(package).glob("*_test.odin"))
+
+
 def resolve(package, prefix, expect):
     """Finds the expectation in the current test sources; a moved or edited one is an error."""
     for source in sorted(Path(package).glob("*_test.odin")):

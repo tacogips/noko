@@ -90,10 +90,6 @@ def require(ok, detail):
         raise ValueError(detail)
 
 
-def pure_count():
-    return sum(len(re.findall(r"^@\(test\)", p.read_text(), re.M)) for p in PKG.glob("*_test.odin"))
-
-
 def unit(run, work, label, package, mode, count):
     """One package and mode. `run` judges the exit status; the output holds one
     whole success of exactly `count` tests."""
@@ -105,7 +101,7 @@ def unit(run, work, label, package, mode, count):
 
 def check_unit():
     """Before any build: only one whole success counts, for either package."""
-    for label, package, count in (("office", OFFICE, OFFICE_TESTS), ("pure", PKG, pure_count())):
+    for label, package, count in (("office", OFFICE, OFFICE_TESTS), ("pure", PKG, seeded.test_count(PKG))):
         line = f"Finished {count} tests in 1ms. All tests were successful.\n"
         unit(lambda name, argv: line, Path("/t"), label, package, "none", count)
         for what, text in (
@@ -191,7 +187,7 @@ def main():
         require("error" in text.lower(), "the false statement was not rejected by the prover")
 
     # ---- package tests, then one build per seeded defect (seeded.py) ---------------------
-    pure_tests = pure_count()
+    pure_tests = seeded.test_count(PKG)
 
     jobs = [lean]
     for mode in check_modes.select(("none", "speed")):

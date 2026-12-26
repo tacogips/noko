@@ -13,6 +13,11 @@ DURATION = r"(?:[0-9]+(?:\.[0-9]+)?(?:ns|\u00b5s|ms|s|m|h))+"
 # Any mention of a count, also inside another line or cut short.
 COUNTED = re.compile(r"Finished [0-9]+ test")
 
+# Raven's replay output (vendor/raven/quint-odin/driver.odin): the one record of
+# a successful run, and the first line of a failure report.
+REPLAYED = re.compile(r"Replayed [0-9]+")
+DIVERGED = re.compile(r"(?m)^(.*) step ([0-9]+) action (\S+) kind ([A-Z_]+)$")
+
 # The members that a launch keeps for its whole life.
 BINDING = ("launchId", "sessionId", "sourceId", "workflowId", "revision")
 
@@ -46,6 +51,59 @@ def failed_row(text, name):
     plain = ANSI.sub("", text)
     listed = rf"(?m)^Finished 1 test in {DURATION}\. The test failed\.\n - {re.escape(name)}(?!\S)"
     return re.findall(r"(?m)^ - (\S+)", plain) == [name] and re.search(listed, plain) is not None
+
+
+def replayed(text, driver, count):
+    """Whether `text` holds the one success record of a Raven replay of `count`
+    traces by `driver`, without a leak or bad free, and no failure report or
+    second record beside it. The exit status is judged apart."""
+    plain = ANSI.sub("", text)
+    record = f"Replayed {count} traces ({driver}) leaks=0 bad_frees=0"
+    return (len(REPLAYED.findall(plain)) == 1 and plain.split("\n").count(record) == 1
+            and DIVERGED.search(plain) is None and "memory error" not in plain)
+
+
+def diverged(text, runner, path, step, action, kind, fields=()):
+    """Whether `text` holds exactly one Raven failure report and it is the
+    intended one: the whole path of the replayed trace, the row, the action and
+    the kind, and in that report's own block every (name, expected, actual) of
+    `fields`. The block is the optional source and action lines, the detail, the
+    field lines and the replay line of `runner` and `path`. A success record, a
+    memory report or a second header refuses it. The exit status is judged
+    apart."""
+    plain = ANSI.sub("", text)
+    if REPLAYED.search(plain) or "memory error" in plain:
+        return False
+    heads = list(DIVERGED.finditer(plain))
+    if len(heads) != 1 or heads[0].groups() != (str(path), str(step), action, kind):
+        return False
+    lines = plain[heads[0].end():].split("\n")[1:]
+    at = 0
+    for optional in ("  trace: ", "  action: "):
+        if at < len(lines) and lines[at].startswith(optional):
+            at += 1
+    if at >= len(lines) or not lines[at].startswith("  detail: "):
+        return False
+    at += 1
+    diffs = []
+    while at < len(lines) and lines[at].startswith("  field "):
+        diffs.append(lines[at])
+        at += 1
+    if at >= len(lines) or lines[at] != f"  replay: {runner} {path}":
+        return False
+    return all(f"  field {name}: expected {expected} actual {actual}" in diffs
+               for name, expected, actual in fields)
+
+
+def scripted_report(runner, path, step, action, kind, fields=()):
+    """A failure report as the driver prints it, for the controls of a gate."""
+    return "".join(f"{line}\n" for line in (
+        f"{path} step {step} action {action} kind {kind}",
+        f"  trace: source=model.qnt state_index={step}",
+        f"  action: Action{{kind = \"{action}\"}}",
+        "  detail: implementation state differs from the model",
+        *(f"  field {name}: expected {expected} actual {actual}" for name, expected, actual in fields),
+        f"  replay: {runner} {path}"))
 
 
 def launch_controls(require, launches, build):
