@@ -155,3 +155,34 @@ Runner report `.raven/completion/parity-authority-check.json` records clean star
 | Placement replay breakdown | 55 passed, 0 failed | `/Volumes/NVME 4TB/builds/noko-slices/r1-parity-authority/.raven/noko-placement-replay/check.ywrqxuq3/summary.log` |
 
 The task ran 14 placement, 6 placementstore and 19 workerhost tests plus 59 debug CLI checks, including the local admission, inspection, cancellation and recovery cases above. The linker warned about the duplicate Hako SQLite archive. No optimized run. `odin/placement/proofs/Placement.lean` one_publication:193, terminal_row_is_final:203 and receipt_unique:228 concern the abstract placement relation. The compiled proof, Quint safe run, 13 directed witnesses, seeded simulation and replay passed. All six controls diverged as required (stale generation, double charge, publish after cancel, timeout as stop, receipt replacement, charge refund). No failed gate to repair. None of this establishes remote transport, service credentials, passkey enrollment, or migration acceptance.
+
+## Implementation audit evidence
+
+The reviewed report is `a9bd6916d863ad77c6242c1019e84fba26003df2`. The base runner report is archived at `.raven/completion/parity-authority-base-check.json`. A `git diff --exit-code` against the base confirmed identical inputs for `replacements.tsv`, `capabilities.tsv`, `cli-differences.tsv` and `assignments.tsv`. Running the embedded partition then exited 0 with all 172 records, zero remainder and the exact triage joins. The mixed-route counts were 11 remote, one worker, zero secrets and 13 service.
+
+The historical alias rows cover `cli:rrun` (R29) and `cli:gql` (R15). The pinned `testdata/audit/traceability/cli.toml` notes at lines 273–280 and 133–141 describe those records. For R29 the later [standalone node design](noko-single-node-execution.md#L9) specifies the existing local `node run` alias seen at C/main.odin:312–315,346–349. For R15 the dispatch and assertions in the service group above govern the reachable GraphQL leaves. The two alias rows support no separate placement or service authority claim.
+
+**Open probe `placement_inspect_storage_reasons`.** For the local consumer in D47, T/worker_placement/check.py `stage_inspect`:199–209 requires `missing` for an empty root and allows either `corrupt` or `unsupported-version` for a database with an overwritten header. `odin/placementstore/store_darwin.odin` `load`:147–176 checks row decoding and the schema version separately. `odin/workerhost/cli_darwin.odin` `inspect_command`:389–415 maps those failures to distinct reasons. Use three separate private roots with an absent database, a damaged header and a readable database with a syntactically valid unknown batch version. Require exit 2 with `missing`, `corrupt` and `unsupported-version` respectively and check each tree before and after inspection. The existing gate leaves these exact distinctions only partially witnessed. This probe and the retained-contract probes above remain open. AUTH-01 through AUTH-05 and K-policy remain open for their respective product and owner decisions.
+
+### First focused run
+
+The foreground runner finished at clean `a9bd6916d863ad77c6242c1019e84fba26003df2` with exit 1. The final runner JSON is archived at `.raven/completion/parity-authority-first-check.json`.
+
+| Stage | Exit | Complete log |
+|---|---:|---|
+| Shared builds including `verify:packages` | 0 | `/Volumes/NVME 4TB/builds/raven/r1-parity-authority-ae6263a289cad66c/checks.98n61qxk/builds.log` |
+| `verify:worker-placement` | 1 | `/Volumes/NVME 4TB/builds/raven/r1-parity-authority-ae6263a289cad66c/checks.98n61qxk/verify-worker-placement.log` |
+
+All 39 native tests passed. The debug CLI reported 1 failure in 51 checks, `no durable launch was observed before the kill`. The Lean proof and Quint replay stages were unreached. T/worker_placement/check.py `stage_recovery`:231–260 polls a fast batch only while its controller is running and discards the subprocess output. Missing the observation window is possible, and the log leaves the controller outcome and exact cause unknown. The test requires a committed cut to witness recovery.
+
+### Focused retry
+
+The same foreground command finished with exit 0 at `a9bd6916d863ad77c6242c1019e84fba26003df2`, with local edits limited to this report. The final runner JSON is `.raven/completion/parity-authority-check.json`.
+
+| Stage | Exit | Complete log |
+|---|---:|---|
+| Shared builds including `verify:packages` | 0 | `/Volumes/NVME 4TB/builds/raven/r1-parity-authority-ae6263a289cad66c/checks.77bwoxfj/builds.log` |
+| `verify:worker-placement` | 0 | `/Volumes/NVME 4TB/builds/raven/r1-parity-authority-ae6263a289cad66c/checks.77bwoxfj/verify-worker-placement.log` |
+| Placement proof, model, replay and controls | 55 passed, 0 failed | `/Volumes/NVME 4TB/builds/noko-slices/r1-parity-authority/.raven/noko-placement-replay/check.0pk1abx_/summary.log` |
+
+The retry passed all 39 native tests and 59 debug CLI checks, including the observed launch, kill and recovery sequence. `Placement.lean` compiled. The Quint safety run, directed witnesses and production replay passed, including detection of all six mutants and successful replay after restoring the implementation. The linker again warned about the duplicate Hako SQLite archive. Independent implementation review remains pending.
