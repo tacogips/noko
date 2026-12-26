@@ -43,6 +43,8 @@ sys.path.append(str(ROOT / "tests"))
 import case_selection  # noqa: E402
 import fixture_records  # noqa: E402
 import job_record  # noqa: E402
+import mutation_reasons  # noqa: E402
+from mutation_reasons import intended  # noqa: E402
 from pki import Pki  # noqa: E402
 from server import Server  # noqa: E402
 
@@ -80,6 +82,16 @@ def require(ok, what):
 
 def equal(got, want, what):
     require(got == want, f"{what}: got {got!r:.400}, want {want!r:.400}")
+
+
+class WrongExit(AssertionError):
+    """A command that ended with another status than the case wants. code is that
+    of its error when it wrote nothing else than one well formed error line.
+    streams is (stdout, stderr) of an unwanted exit 0 and never in the text."""
+
+    def __init__(self, got, what, code=None, streams=None):
+        super().__init__(redact(what))
+        self.got, self.code, self.streams = got, code, streams
 
 
 # The service.
@@ -171,6 +183,16 @@ def signature_fault(request):
     return None if hmac.compare_digest(want, signature) else "the signature"
 
 
+def action_tag(action):
+    """What the service did, in a few bytes: a digest names one exact reply
+    without keeping it."""
+    if action.get("silent"):
+        return "silent"
+    if action.get("close"):
+        return "close"
+    return ("cut " if action.get("cut") else "sent ") + hashlib.sha256(action["raw"]).hexdigest()
+
+
 class S3(Server):
     """One bucket in a dictionary. override(request) may answer instead."""
 
@@ -178,6 +200,7 @@ class S3(Server):
         self.objects = {}
         self.failures = []
         self.override = None
+        self.exchanges = []  # (request, action_tag of its answer)
         super().__init__(cert, key, script=self.answer)
 
     def put(self, key, body, encoding=None):
@@ -211,6 +234,9 @@ class S3(Server):
         except Exception:
             self.failures.append(traceback.format_exc())
             return
+        tag = action_tag(action)
+        with self.lock:
+            self.exchanges.append((request, tag))
         if action.get("silent"):
             self.stop.wait(15)
             return
@@ -435,8 +461,11 @@ class Case:
                                 capture_output=True, timeout=PROCESS_LIMIT)
             entry["exit"] = result.returncode
         self.clean(result.stdout, result.stderr)
-        require(result.returncode == code, f"{args[:1]}: exit {result.returncode}, want {code}: "
-                + (result.stdout + result.stderr)[-800:].decode(errors="replace"))
+        if result.returncode != code:
+            raise WrongExit(result.returncode, f"{args[:1]}: exit {result.returncode}, want {code}: "
+                            + (result.stdout + result.stderr)[-800:].decode(errors="replace"),
+                            classified(result.stdout, result.stderr),
+                            (result.stdout, result.stderr) if result.returncode == 0 else None)
         return result.stdout, result.stderr.decode()
 
     def ok(self, *args, **values):
@@ -486,7 +515,33 @@ def error_of(err):
     return json.loads(lines[0])["error"]
 
 
+def classified(out, err):
+    """The code of a failed command, or None when its streams are not nothing and
+    one error line."""
+    if out:
+        return None
+    try:
+        return error_of(err.decode())["code"]
+    except (AssertionError, ValueError, KeyError, TypeError):
+        return None
+
+
+def exchanged(c, before, request, action):
+    """True when since before the service took exactly this (method, path, body)
+    and answered it with action."""
+    new = c.server.exchanges[before:]
+    return len(new) == 1 and (new[0][0]["method"], new[0][0]["path"], new[0][0]["body"]) == request \
+        and new[0][1] == action_tag(action)
+
+
 # Cases.
+
+def outputs_held(c):
+    """The attributes of the case that hold an output as large as an object."""
+    return [name for name, value in vars(c).items()
+            if any(isinstance(item, (bytes, str)) and len(item) >= MAX_OBJECT
+                   for item in (value if isinstance(value, (tuple, list)) else (value,)))]
+
 
 def round_trip(c):
     c.login()
@@ -499,6 +554,9 @@ def round_trip(c):
         equal(c.server.objects[key]["body"] == body, True, "the stored bytes of " + key)
         equal(c.ok("head", "--account", "reports", "--key", key), line, "head")
         equal(c.get(key) == body, True, "the bytes of " + key)
+        equal(outputs_held(c), [], "the output of the get is retained")
+    # The largest object was read back and the history holds none of its reply.
+    require(all(isinstance(tag, str) and len(tag) < 80 for _, tag in c.server.exchanges), "a reply is retained")
     equal(c.ok("check", "--account", "reports"), {"status": "ok", "account": "reports", "bucket": BUCKET}, "check")
     equal(c.ok("delete", "--account", "reports", "--key", "reports/all"), {"status": "ok", "key": "reports/all"},
           "delete")
@@ -544,17 +602,37 @@ def pages(c):
     equal(page["objects"][0], {"key": "reports/p1", "size": 1, "etag": etag_of(b"x")}, "a row")
 
 
+# Answers to a get of bytes 1-2 of b"data" that are each refused. Only the
+# second is a well formed 206, for other bytes.
+WRONG_RANGES = (raw(200, b"data"),
+                raw(206, b"da", ["Content-Range: bytes 0-1/4"]),
+                raw(206, b"at", ["Content-Range: bytes 1-2/2"]))
+
+
+def other_range_accepted(c, before, streams):
+    """True when since before the command asked once for bytes 1-2 of reports/a,
+    got the 206 for bytes 0-1 and wrote its two bytes as a success."""
+    new = c.server.exchanges[before:]
+    if len(new) != 1 or streams != (b"da", b""):
+        return False
+    request, tag = new[0]
+    return ((request["method"], request["path"]) == ("GET", f"/{BUCKET}/reports/a")
+            and [value for name, value in request["headers"] if name.lower() == "range"] == ["bytes=1-2"]
+            and tag == action_tag(WRONG_RANGES[1]))
+
+
 def ranges(c):
     c.login()
     c.server.put("reports/a", b"data")
     equal(c.get("reports/a", "--range", "1-2"), b"at", "a range")
     equal(c.get("reports/a", "--range", "2-99"), b"ta", "a range past the end")
-    wrong = [raw(200, b"data"),
-             raw(206, b"da", ["Content-Range: bytes 0-1/4"]),
-             raw(206, b"at", ["Content-Range: bytes 1-2/2"])]
-    for answer in wrong:
+    for number, answer in enumerate(WRONG_RANGES):
         c.server.override = lambda request, answer=answer: answer
-        c.fails(1, "RANGE", "get", "--account", "reports", "--key", "reports/a", "--range", "1-2")
+        before = len(c.server.exchanges)
+        # Row 1 is a 206 for other bytes, which only the range comparison refuses.
+        with intended("wrong_range_accepted" if number == 1 else None, WrongExit,
+                      lambda e: e.got == 0 and other_range_accepted(c, before, e.streams)):
+            c.fails(1, "RANGE", "get", "--account", "reports", "--key", "reports/a", "--range", "1-2")
 
 
 def conditions(c):
@@ -575,7 +653,13 @@ def scope(c):
     c.login("narrow", allow="read")
     before = c.server.connections
     mark = c.dir / "input-was-read"
-    c.fails(4, "ACCESS", "get", "--account", "reports", "--key", "outside/x")
+    # The defect sends the request for a key outside the prefix, which the empty
+    # bucket does not have.
+    sent = len(c.server.exchanges)
+    with intended("outside_prefix_sent", WrongExit,
+                  lambda e: (e.got, e.code) == (1, "NOT_FOUND")
+                  and exchanged(c, sent, ("GET", f"/{BUCKET}/outside/x", b""), error(404, "NoSuchKey"))):
+        c.fails(4, "ACCESS", "get", "--account", "reports", "--key", "outside/x")
     c.fails(4, "ACCESS", "head", "--account", "reports", "--key", "reports/")
     c.fails(4, "ACCESS", "delete", "--account", "narrow", "--key", "reports/x")
     c.fails(4, "ACCESS", "put", "--account", "narrow", "--key", "reports/x", stdin=b"data", read_mark=mark)
@@ -647,6 +731,32 @@ def destination_drift(c):
               change.__name__ + ": no request and no change")
 
 
+def unbound_cursor_followed(c, before, streams):
+    """True when since before one listing continued the first one's token under
+    the limit 2, and its page was written as a success."""
+    new = c.server.exchanges[before:]
+    if len(new) != 1:
+        return False
+    request, tag = new[0]
+    path, _, query = request["path"].partition("?")
+    want = {"list-type": "2", "prefix": "reports/", "max-keys": "2", "continuation-token": "page +/= 1"}
+    if (request["method"], path) != ("GET", f"/{BUCKET}") \
+            or sorted(parse_qsl(query, keep_blank_values=True)) != sorted(want.items()) \
+            or tag != action_tag(c.server.listing(want)):
+        return False
+    if streams is None:
+        return False
+    out, err = streams
+    if err or not out.endswith(b"\n") or out.count(b"\n") != 1:
+        return False
+    try:
+        line = json.loads(out)
+        return ([row["key"] for row in line["objects"]], line["commonPrefixes"], line["nextCursor"]) \
+            == (["reports/p/2"], [], None)
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 def cursor_binding(c):
     c.login()
     c.login("wide", prefix="")
@@ -656,11 +766,15 @@ def cursor_binding(c):
     equal(c.ok("list", "--account", "reports", "--limit", "1", "--cursor", cursor)["objects"][0]["key"],
           "reports/p/2", "the same listing")
     before = c.server.connections
-    for args in (["--account", "reports", "--limit", "2"],
-                 ["--account", "reports", "--limit", "1", "--prefix", "reports/p"],
-                 ["--account", "reports", "--limit", "1", "--delimiter", "/"],
-                 ["--account", "wide", "--limit", "1", "--prefix", "reports/"]):
-        c.fails(2, "USAGE", "list", *args, "--cursor", cursor)
+    for number, args in enumerate((["--account", "reports", "--limit", "2"],
+                                   ["--account", "reports", "--limit", "1", "--prefix", "reports/p"],
+                                   ["--account", "reports", "--limit", "1", "--delimiter", "/"],
+                                   ["--account", "wide", "--limit", "1", "--prefix", "reports/"])):
+        # A foreign cursor that is followed answers with a page and exit 0.
+        sent = len(c.server.exchanges)
+        with intended("foreign_cursor_accepted" if number == 0 else None, WrongExit,
+                      lambda e: e.got == 0 and unbound_cursor_followed(c, sent, e.streams)):
+            c.fails(2, "USAGE", "list", *args, "--cursor", cursor)
     equal(c.server.connections, before, "a foreign cursor reaches no service")
 
 
@@ -710,9 +824,15 @@ def lost_answer(c):
             c.server.override = {"closed": lambda request: {"close": True},
                                  "500": lambda request: error(500, "InternalError"),
                                  "cut": cut, "cancel": silent}[mode]
-            before = len(c.server.requests)
-            c.fails(6, "UNKNOWN_RESULT", verb, "--account", "reports", "--key", "reports/a",
-                    stdin=b"new" if verb == "put" else b"", **values)
+            before, sent = len(c.server.requests), len(c.server.exchanges)
+            # A hidden loss reports the closed connection as a definite failure:
+            # exit 5 as temporary, or 1 as a bad response.
+            with intended("lost_write_reported_definite" if (verb, mode) == ("put", "closed") else None,
+                          WrongExit,
+                          lambda e: (e.got, e.code) in ((1, "BAD_RESPONSE"), (5, "TEMPORARY"))
+                          and exchanged(c, sent, ("PUT", f"/{BUCKET}/reports/a", b"new"), {"close": True})):
+                c.fails(6, "UNKNOWN_RESULT", verb, "--account", "reports", "--key", "reports/a",
+                        stdin=b"new" if verb == "put" else b"", **values)
             equal(len(c.server.requests) - before, 1, f"{verb} {mode}: one request")
 
 
@@ -1100,7 +1220,7 @@ def report_case(run, record, label, case, slots=1, make=Case):
     case did not get that far. The service's faults are read after its close.
     Returns (name, failure or None)."""
     start = time.monotonic()
-    context, fault, due = None, None, True
+    context, fault, due, causes = None, None, True, []
     with record.job(f"{run.dir.name}/{case.__name__}", label, slots=slots) as entry:
         try:
             context = make(run, case.__name__)
@@ -1110,11 +1230,13 @@ def report_case(run, record, label, case, slots=1, make=Case):
         except Exception as error:
             entry["failure"] = job_record.category(error)
             fault = redact(traceback.format_exc())
+            causes.append(mutation_reasons.reason_of(error))
             if context and due:
                 try:
                     context.scan()
                 except Exception:
                     fault += redact(traceback.format_exc())
+                    causes.append(None)
         finally:
             if context:
                 problems = context.close()
@@ -1124,8 +1246,9 @@ def report_case(run, record, label, case, slots=1, make=Case):
                 if problems:
                     entry.setdefault("failure", "error")
                     fault = "\n".join(([fault] if fault else []) + problems)
+                    causes += [None] * len(problems)
     print(f"{'ok  ' if fault is None else 'FAIL'} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
-    return case.__name__, fault
+    return case.__name__, None if fault is None else mutation_reasons.Report(fault, causes)
 
 
 def show(failed):
@@ -1133,9 +1256,9 @@ def show(failed):
         print(f"--- {name}\n{fault}")
 
 
-def mismatch(mutant, case, failed):
-    """The diagnostic of a seeded defect that did not fail exactly its case."""
-    return redact(f"mutant {mutant} failed {sorted(failed)}, expected only {case}: {failed}")
+def mismatch(mutant, expected, failed):
+    """The diagnostic of a seeded defect that did not fail exactly as expected."""
+    return redact(f"mutant {mutant} failed {mutation_reasons.causes(failed)}, expected {expected}: {failed}")
 
 
 def run_cases(driver, noko, directory, names=None, record=None, label="clean"):
@@ -1242,6 +1365,7 @@ class Offline(Case):
     def serve(self, leaf="good"):
         server = S3.__new__(S3)
         server.objects, server.failures, server.requests, server.override = {}, [], [], None
+        server.exchanges, server.connections = [], 0
         server.lock, server.port = threading.Lock(), 1
         server.acceptor, server.threads, server.closes = SimpleNamespace(is_alive=lambda: False), [], 0
 
@@ -1429,6 +1553,213 @@ def scan_and_close_self_test(run, record):
             equal((context.server.closes, context.second.closes), (1, 1), f"{case.__name__}: closes")
 
 
+def reasons_self_test(run, record):
+    """Only a case that failed by its labelled check alone carries the label:
+    a close error, a leak, a late service fault or another check do not."""
+    def labelled(c):
+        with intended("planted", WrongExit, lambda e: e.got == 0):
+            raise WrongExit(0, "the planted reason")
+
+    def other_exit(c):
+        with intended("planted", WrongExit, lambda e: e.got == 0):
+            raise WrongExit(1, "another exit")
+
+    def other_check(c):
+        with intended("planted", WrongExit):
+            require(False, "another check")
+
+    def with_close(c):
+        refused_close(c)
+        labelled(c)
+
+    def closes_badly(c):
+        refused_close(c)
+
+    def leaks(c):
+        unrelated_record(c)
+        labelled(c)
+
+    def late(c):
+        late_fault(c)
+        labelled(c)
+
+    for number, (case, expected) in enumerate(((labelled, ("planted",)), (other_exit, (None,)),
+                                                (other_check, (None,)), (with_close, ("planted", None)),
+                                                (closes_badly, (None,)), (leaks, ("planted", None)),
+                                                (late, ("planted", None)))):
+        def renamed(c, case=case):
+            case(c)
+
+        renamed.__name__ = f"reason_{number}"
+        with redirect_stdout(io.StringIO()):
+            _, report = report_case(run, record, "self", renamed, make=Offline)
+        equal(report.causes, expected, f"reason control {case.__name__}")
+
+    probe_self_test(run, record)
+    evidence_self_test(run, record)
+
+
+def step(sent=(), code=0, name="", out=b"", connects=True, err=None):
+    """One answer of a scripted driver: the service takes the (request, action)s,
+    a request being (method, path, body[, headers]), and the command ends with
+    the code, stdout and either err or the error line of name."""
+    if err is None:
+        err = json.dumps({"error": {"code": name}}, separators=(",", ":")) + "\n" if name else ""
+    return sent, code, out, err, connects
+
+
+def staged_driver(c, *steps):
+    """A driver that signs in as asked and answers each other command with its
+    step, the last one again for every further command."""
+    rest = list(steps)
+
+    def spawn(argv, **_):
+        args = json.loads(Path(argv[1]).read_text())["args"]
+        if args[0] == "login":
+            account = args[args.index("--account") + 1]
+            line = json.dumps({"status": "ok", "account": account}) + "\n"
+            return SimpleNamespace(returncode=0, stdout=line.encode(), stderr=b"")
+        sent, code, out, err, connects = rest.pop(0) if len(rest) > 1 else rest[0]
+        c.server.connections += int(connects)
+        for (method, path, body, *headers), action in sent:
+            request = {"method": method, "path": path, "body": body, "headers": headers[0] if headers else []}
+            c.server.requests.append(request)
+            c.server.exchanges.append((request, action_tag(action)))
+        return SimpleNamespace(returncode=code, stdout=out, stderr=err.encode())
+
+    return spawn
+
+
+def service_self_test(run):
+    """The real exchange of a large reply: its bytes leave on the wire and only
+    the request and a short tag stay."""
+    case = Offline(run, "service")
+    server = case.server
+    action = raw(200, bytes(MAX_OBJECT))
+    server.script = lambda request: action
+    wire = []
+    conn = SimpleNamespace(sendall=lambda data: wire.append((len(data), data is action["raw"])), unwrap=lambda: None)
+    request = {"method": "GET", "path": "/x", "body": b"", "headers": []}
+    server._answer(conn, request)
+    equal(wire, [(len(action["raw"]), True)], "the reply on the wire")
+    equal(server.exchanges, [(request, action_tag(action))], "the history")
+    require(server.exchanges[0][0] is request and len(server.exchanges[0][1]) < 80, "the reply is retained")
+    equal(len({action_tag(a) for a in (action, {"close": True}, {"silent": True}, {**action, "cut": True},
+                                       error(404, "NoSuchKey"), error(404, "NoSuchBucket"))}), 6, "tags differ")
+
+
+def evidence_self_test(run, record):
+    """The real ranges and cursor_binding cases: only the one request, its own
+    reply and the output of the defect together are the label."""
+    path = f"/{BUCKET}/reports/a"
+
+    def get(value="bytes=1-2", answer=WRONG_RANGES[1]):
+        return ("GET", path, b"", [("Range", value)]), answer
+
+    def wrong_bytes(sent=(get(),), **values):
+        return step(sent, **{"out": b"da", **values})
+
+    valid = (step(out=b"at"), step(out=b"ta"), step(code=1, name="RANGE"))
+
+    def page(*keys, cursor=None):
+        rows = [{"key": key, "size": 0, "etag": etag_of(b"")} for key in keys]
+        line = {"objects": rows, "commonPrefixes": [], "nextCursor": cursor}
+        return (json.dumps(line, separators=(",", ":")) + "\n").encode()
+
+    base = {"list-type": "2", "prefix": "reports/", "max-keys": "2", "continuation-token": "page +/= 1"}
+    second = [row_xml("reports/p/2", 0, etag_of(b""))]
+
+    def listed(fields=None, extra="", answer=None):
+        fields = base if fields is None else fields
+        query = "&".join(f"{name}={quote(value, safe='-._~')}" for name, value in fields.items()) + extra
+        # What the service of the case itself would answer to the genuine query.
+        answer = answer or raw(200, listing_xml("".join(second), (), 2, False, None))
+        return ("GET", f"/{BUCKET}?{query}", b""), answer
+
+    replay = (step(out=page("reports/p/1", cursor="c")), step(out=page("reports/p/2")))
+
+    def followed(sent=None, **values):
+        return step((listed(),) if sent is None else sent, **{"out": page("reports/p/2"), **values})
+
+    ranged, unbound, none = ("wrong_range_accepted",), ("foreign_cursor_accepted",), (None,)
+    restarted = {name: value for name, value in base.items() if name != "continuation-token"}
+    rows = [
+        (ranges, (*valid[:2], step(code=1, name="RANGE"), wrong_bytes()), None, ranged),
+        (ranges, (*valid, wrong_bytes(())), None, none),
+        (ranges, (*valid, wrong_bytes((get(), get()))), None, none),
+        (ranges, (*valid, wrong_bytes((get("bytes=0-1"),))), None, none),
+        (ranges, (*valid, wrong_bytes((get(answer=WRONG_RANGES[0]),))), None, none),
+        (ranges, (*valid, wrong_bytes(out=b"")), None, none),
+        (ranges, (*valid, wrong_bytes(err="trace\n")), None, none),
+        (ranges, (*valid, wrong_bytes()), late_fault, (*ranged, None)),
+        (cursor_binding, (*replay, followed()), None, unbound),
+        (cursor_binding, (*replay, followed(())), None, none),
+        (cursor_binding, (*replay, followed((listed(restarted),))), None, none),
+        (cursor_binding, (*replay, followed((listed(extra="&max-keys=2"),))), None, none),
+        (cursor_binding, (*replay, followed(out=page("reports/p/1"))), None, none),
+        (cursor_binding, (*replay, followed(out=b"{\n")), None, none),
+        (cursor_binding, (*replay, followed((listed(answer=error(500, "InternalError")),))), None, none),
+        (cursor_binding, (*replay, followed()), late_fault, (*unbound, None)),
+    ]
+    for number, (probe, steps, fault, expected) in enumerate(rows):
+        def renamed(c, probe=probe, steps=steps, fault=fault):
+            if fault:
+                fault(c)
+            c.spawn = staged_driver(c, *steps)
+            probe(c)
+
+        renamed.__name__ = f"evidence_{number}"
+        with redirect_stdout(io.StringIO()):
+            _, report = report_case(run, record, "self", renamed, make=Offline)
+        equal(report.causes, expected, f"evidence control {number} {probe.__name__}")
+
+
+def probe_self_test(run, record):
+    """The real scope and lost_answer cases: the request of the defect, what the
+    service did with it and the classified answer together are the label."""
+    get = (("GET", f"/{BUCKET}/outside/x", b""), error(404, "NoSuchKey"))
+    put = (("PUT", f"/{BUCKET}/reports/a", b"new"), {"close": True})
+    reached = ("outside_prefix_sent",)
+    hidden = ("lost_write_reported_definite",)
+    none = (None,)
+    rows = [
+        (scope, ([get], 1, "NOT_FOUND"), {}, None, reached),
+        (scope, ([], 1, "INPUT"), {"connects": False}, None, none),
+        (scope, ([], -9, ""), {"err": ""}, None, none),
+        (scope, ([], 1, "NOT_FOUND"), {}, None, none),
+        (scope, ([(("GET", f"/{BUCKET}/outside/y", b""), get[1])], 1, "NOT_FOUND"), {}, None, none),
+        (scope, ([get, get], 1, "NOT_FOUND"), {}, None, none),
+        (scope, ([(get[0], error(403, "AccessDenied"))], 1, "NOT_FOUND"), {}, None, none),
+        (scope, ([get], 1, "BAD_RESPONSE"), {}, None, none),
+        (scope, ([get], 1, "NOT_FOUND"), {"out": b"x"}, None, none),
+        (scope, ([get], 1, ""), {"err": "trace\n"}, None, none),
+        (scope, ([get], 1, "NOT_FOUND"), {}, unrelated_record, (*reached, None)),
+        (scope, ([get], 1, "NOT_FOUND"), {}, late_fault, (*reached, None)),
+        (scope, ([get], 1, "NOT_FOUND"), {}, refused_close, (*reached, None)),
+        (lost_answer, ([put], 1, "BAD_RESPONSE"), {}, None, hidden),
+        (lost_answer, ([put], 5, "TEMPORARY"), {}, None, hidden),
+        (lost_answer, ([put], 5, "BAD_RESPONSE"), {}, None, none),
+        (lost_answer, ([put], 1, "INPUT"), {}, None, none),
+        (lost_answer, ([], 5, "TEMPORARY"), {}, None, none),
+        (lost_answer, ([put, put], 5, "TEMPORARY"), {}, None, none),
+        (lost_answer, ([(put[0], error(500, "InternalError"))], 5, "TEMPORARY"), {}, None, none),
+        (lost_answer, ([(("PUT", f"/{BUCKET}/reports/a", b""), put[1])], 5, "TEMPORARY"), {}, None, none),
+        (lost_answer, ([put], 5, "TEMPORARY"), {"out": b"x"}, None, none),
+        (lost_answer, ([put], 5, "TEMPORARY"), {}, late_fault, (*hidden, None)),
+    ]
+    for number, (probe, answer, options, fault, expected) in enumerate(rows):
+        def renamed(c, probe=probe, answer=answer, options=options, fault=fault):
+            if fault:
+                fault(c)
+            c.spawn = staged_driver(c, step(*answer, **options))
+            probe(c)
+
+        renamed.__name__ = f"probe_{number}"
+        with redirect_stdout(io.StringIO()):
+            _, report = report_case(run, record, "self", renamed, make=Offline)
+        equal(report.causes, expected, f"probe control {number} {probe.__name__}")
+
+
 def pipes_self_test():
     """A setup that is refused, makes no progress or never fills ends in a finite
     failure with each end closed once, and the body, which would start the child,
@@ -1519,11 +1850,13 @@ def diagnostics_self_test():
                     f"{case.__name__} did not fail as intended")
         require(all(c.scans for c in made), "the files of a failed case are scanned")
         evidence = json.dumps([record.jobs, record.commands])
-        report = mismatch("seeded", "wrong_exit", failed)
+        report = mismatch("seeded", {"wrong_exit": "planted"}, failed)
         for text in (*failed.values(), said.getvalue(), evidence, report):
             require("canary-" not in text, "a diagnostic repeats a secret")
 
+        service_self_test(run)
         scan_and_close_self_test(run, record)
+        reasons_self_test(run, record)
 
         # A mark across the edge of two chunks, two streams and two files is found.
         edge = folder / "edge"
@@ -1568,6 +1901,7 @@ def main():
         source_rules()
         return
     case_selection.self_test()
+    mutation_reasons.self_test()
     case_selection.runner_control(parse, "pages", "ranges")
     ownership_self_test()
     pipes_self_test()

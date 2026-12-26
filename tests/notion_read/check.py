@@ -24,6 +24,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import traceback
@@ -37,6 +38,8 @@ from server import Server, reply  # noqa: E402
 sys.path.append(str(ROOT / "tests"))
 import case_selection  # noqa: E402
 import fixture_records  # noqa: E402
+import mutation_reasons  # noqa: E402
+from mutation_reasons import intended, refuse  # noqa: E402
 
 API = "api.notion.com"
 FILES = "prod-files-secure.s3.us-west-2.amazonaws.com"
@@ -132,6 +135,8 @@ def owned(spawn, descriptors=(), limit=REAP_LIMIT, close=os.close):
                 found = errors[0]
         for target in (failure, found):
             if target is not None:
+                if errors or (process is not None and state is None):
+                    target.cleanup_failed = True
                 for note in notes:
                     target.add_note(note)
         if found is not None:
@@ -179,6 +184,7 @@ def pipes(close=os.close, pipe=os.pipe):
         if errors and failure is None:
             raise errors[0]
         for error in errors:
+            failure.cleanup_failed = True
             failure.add_note(f"pipe cleanup: {type(error).__name__}")
 
 
@@ -441,6 +447,20 @@ class Result:
         return found
 
 
+def refused_with(r, code, exit_code, **fields):
+    """True when r is one well formed failure with that code, exit and fields.
+    It is an observation and raises nothing."""
+    try:
+        found = r.error(code, exit_code)
+    except (AssertionError, KeyError, TypeError):
+        return False
+    return all(found.get(name) == value for name, value in fields.items())
+
+
+def request_lines(server):
+    return [(q["method"], q["path"]) for q in server.requests]
+
+
 class Case:
     def __init__(self, run, name):
         self.run, self.name = run, name
@@ -449,6 +469,7 @@ class Case:
         self.store = self.dir / "credentials"
         self.calls = 0
         self.seen = []  # every output of every process of this case
+        self.status = None  # how the last process ended
         # What no stream and no report of this case may hold.
         self.canaries = {TOKEN.encode(), NEWER.encode(), SHORT.encode()}
         self.spawn = subprocess.run  # replaced only by diagnostics_are_clean
@@ -480,6 +501,7 @@ class Case:
         done = self.spawn(argv, cwd=self.dir, env=self.environment(home or self.dir), input=stdin,
                           capture_output=True, timeout=PROCESS_LIMIT)
         self.seen += [done.stdout, done.stderr]
+        self.status = done.returncode
         self.clean(done.stdout, done.stderr)
         return done
 
@@ -649,6 +671,9 @@ def unauthorized(c):
     denied = answer({"object": "error", "code": "unauthorized", "message": "no"}, 401)
     r, server = c.serve([denied], "page", arguments(id=ID))
     e = r.error("AUTH_REQUIRED", 4)
+    sent = server.header_values("authorization")
+    refuse("refused_token_resent", len(sent) > 1 and all(one == [f"Bearer {TOKEN}"] for one in sent),
+           "the refused token was sent again")
     equal((e["httpStatus"], len(server.requests)), (401, 1), "the same token is not sent again")
     require("noko notion auth login --account default" in e["message"], e["message"])
 
@@ -673,6 +698,9 @@ def rate_limits(c):
     # searchPages is a POST that only reads; blockChildren is a GET.
     for name, values in (("searchPages", "{}"), ("blockChildren", arguments(id=ID))):
         r, server = c.serve([limited(2), good], name, values)
+        once = (name == "searchPages" and request_lines(server) == [("POST", "/v1/search")] and r.waits == []
+                and refused_with(r, "RATE_LIMITED", 5, httpStatus=429, retryAfterSeconds=2))
+        refuse("read_not_repeated", once, "a read that only reads was not repeated")
         equal((r.data, len(server.requests), r.waits), ({name: {"results": []}}, 2, [2000]), name + " waits")
         r, server = c.serve([limited(1)], name, values)
         e = r.error("RATE_LIMITED", 5)
@@ -702,7 +730,9 @@ def find_child(c):
     r, server = c.serve([answer(first), answer(second)], "findChildPage", look)
     equal(r.data, {"findChildPage": {"found": True, "id": OTHER_ID}}, "found")
     base = f"/v1/blocks/{ID}/children?page_size=100"
-    equal([q["path"] for q in server.requests], [base, base + "&start_cursor=c%201"], "cursor")
+    paths = [q["path"] for q in server.requests]
+    refuse("cursor_not_followed", paths == [base, base], "the first page was asked twice")
+    equal(paths, [base, base + "&start_cursor=c%201"], "cursor")
     r, server = c.serve([answer({"results": [], "has_more": False})], "findChildPage", look)
     equal(r.data, {"findChildPage": {"found": False, "id": None}}, "not found")
     again = {"results": [], "has_more": True, "next_cursor": "same"}
@@ -794,15 +824,44 @@ def download_refused(c):
             ("downloadBlockFile", block("file", f"https://{FILES}/a?x=%XX"), good, "DOWNLOAD_FAILED", 0)]
     for number, (name, described, script, code, asked) in enumerate(rows):
         r, files = download_once(c, name, described, script)
+        # Row 0 names another block, which only the block check refuses.
+        downloaded = (number == 0 and r.code == 0 and len(files.requests) == 1
+                      and r.json["data"] == {name: {"blockId": ID, "byteCount": len(b"file bytes"),
+                                                    "sha256": hashlib.sha256(b"file bytes").hexdigest(),
+                                                    "dataBase64": base64.b64encode(b"file bytes").decode()}})
+        refuse("other_block_downloaded", downloaded, "the file of another block was downloaded")
         r.error(code, 6)
         equal(len(files.requests), asked, f"row {number} file requests")
+
+
+def echo_of_page():
+    """What the answer of redaction is when nothing in it is replaced."""
+    page = {"plain": f"a {TOKEN} b", "escaped": TOKEN, TOKEN: 1}
+    return {"data": {"page": page}, "errors": [], "notice": NOTICE, "ok": True, "untrusted": True}
+
+
+def only_page_echoed(c, server):
+    """True when the command just run read the page once, ended well and put the
+    token where the page holds it and nowhere else. It formats no stream."""
+    out, err = c.seen[-2:]
+    others = c.canaries - {TOKEN.encode()}
+    if c.status != 0 or request_lines(server) != [("GET", f"/v1/pages/{ID}")]:
+        return False
+    if any(secret in err for secret in c.canaries) or any(secret in out for secret in others):
+        return False
+    try:
+        return json.loads(out) == echo_of_page()
+    except ValueError:
+        return False
 
 
 def redaction(c):
     c.put()
     escaped = "".join("\\u%04x" % ord(ch) for ch in TOKEN)
     body = '{"plain":"a %s b","escaped":"%s","%s":1}' % (TOKEN, escaped, TOKEN)
-    r, _ = c.serve([answer(body.encode())], "page", arguments(id=ID))
+    with c.server(script=[answer(body.encode())]) as server:
+        with intended("token_printed", Leaked, lambda _: only_page_echoed(c, server)):
+            r = c.notion("page", arguments(id=ID), servers={API: server})
     equal(r.data, {"page": {"plain": "a [redacted] b", "escaped": "[redacted]", "[redacted]": 1}}, "replaced")
     r, _ = c.serve([answer({"code": "validation_error", "message": f"token {TOKEN} refused"}, 400)],
                    "page", arguments(id=ID))
@@ -1192,13 +1251,14 @@ def report_case(run, case_class, case):
     """One case, then its streams and its files, each checked whatever the case or
     the other check did; the files once. Returns (name, failures or None), the
     case's own first, with no canary."""
-    c, failures, leaked = None, [], False
+    c, failures, causes, leaked = None, [], [], False
     try:
         c = case_class(run, case.__name__)
         case(c)
     except Exception as error:
         leaked = isinstance(error, Leaked)
         failures.append(traceback.format_exc())
+        causes.append(mutation_reasons.reason_of(error))
     if c is not None:
         # A stream that already failed the case is not reported twice.
         for verify in ([] if leaked else [streams_are_clean]) + [files_are_clean]:
@@ -1206,10 +1266,11 @@ def report_case(run, case_class, case):
                 verify(c)
             except Exception:
                 failures.append(traceback.format_exc())
+                causes.append(None)
     error = "".join(failures) or None
     if c is not None and error is not None:
         error = c.report(error)
-    return case.__name__, error
+    return case.__name__, None if error is None else mutation_reasons.Report(error, causes)
 
 
 def files_are_scanned(run, case_class):
@@ -1274,6 +1335,188 @@ def files_are_scanned(run, case_class):
     require(SHORT not in error and planted[0].decode() not in error, "the report repeats a marker")
 
 
+def reasons_are_exact(run, case_class):
+    """A report carries the label of its case, and nothing else, only when the
+    case is all that failed."""
+    def labelled(c):
+        with intended("planted"):
+            require(False, "the planted reason")
+
+    def also_leaks(c):
+        c.seen.append(SHORT.encode())
+        labelled(c)
+
+    def unlabelled(c):
+        require(False, "another reason")
+
+    def times_out(c):
+        with intended("planted"):
+            raise subprocess.TimeoutExpired("child", 1)
+
+    for number, (case, expected) in enumerate(((labelled, ("planted",)), (also_leaks, ("planted", None)),
+                                                (unlabelled, (None,)), (times_out, (None,)))):
+        def renamed(c, case=case):
+            case(c)
+
+        renamed.__name__ = f"reason_{number}"
+        _, report = report_case(run, case_class, renamed)
+        equal(report.causes, expected, f"reason control {case.__name__}")
+
+
+class Scripted:
+    """A server double: holds what the control says was sent, and lets the
+    script of the case (a Fake or a list) see each request."""
+
+    def __init__(self, script):
+        self.script, self.requests, self.port = script, [], 0
+
+    def ask(self, method, path, body=b"", headers=()):
+        request = {"method": method, "path": path, "body": body, "headers": list(headers), "time": 0.0}
+        self.requests.append(request)
+        if callable(self.script):
+            return self.script(request)
+        return self.script[min(len(self.requests), len(self.script)) - 1]
+
+    def header_values(self, name):
+        return [[v for k, v in r["headers"] if k.lower() == name.lower()] for r in self.requests]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+
+class Double(Case):
+    """A case whose driver is scripted: play(case, servers, words, stdin) sends
+    to the server doubles and returns the Result. Its streams are scanned as a
+    child's are, and nothing is started."""
+
+    play = None
+
+    def put(self, account="default", token=TOKEN, write=True):
+        self.canaries.add(token.encode())
+        path = self.record(account)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(token.encode())
+
+    def server(self, host=API, script=None):
+        return Scripted(script)
+
+    def notion(self, *words, servers=None, stdin=b""):
+        r = self.play(self, servers or {}, words, stdin)
+        self.seen += [r.out, r.err]
+        self.status = r.code
+        self.clean(r.out, r.err)
+        return r
+
+
+def answered(name, value, waits=()):
+    body = {"data": {name: value}, "errors": [], "notice": NOTICE, "ok": True, "untrusted": True}
+    return Result(0, json.dumps(body).encode(), "".join(f"wait {n}\n" for n in waits).encode())
+
+
+def rejected(code, exit_code, waits=(), **fields):
+    body = {"data": None, "errors": [{"code": code, "message": "m", **fields}], "ok": False}
+    return Result(exit_code, json.dumps(body).encode(), "".join(f"wait {n}\n" for n in waits).encode())
+
+
+def in_order(*steps):
+    """A play of one step for each call: (requests to the API server, Result). A
+    further call has no answer."""
+    rest = iter(steps)
+
+    def play(case, servers, words, stdin):
+        sent, result = next(rest)
+        for request in sent:
+            servers[API].ask(*request)
+        return result
+
+    return play
+
+
+def causes_of(directory, case_class, case, play):
+    """The causes report_case records for the real case against play."""
+    run = type("Doubled", (), {"dir": Path(tempfile.mkdtemp(dir=directory))})()
+    double = type("Playing", (case_class,), {"play": staticmethod(play)})
+    _, report = report_case(run, double, case)
+    return None if report is None else report.causes
+
+
+def probe_controls():
+    """The real cases against doubles: the effect of each seeded defect is its
+    label, and a missing answer, another failure or a wrong wait alone is none."""
+    bearer = lambda token: [("Authorization", f"Bearer {token}")]
+    search_once = ("POST", "/v1/search")
+    limited = lambda **changed: rejected(**{"code": "RATE_LIMITED", "exit_code": 5, "httpStatus": 429,
+                                            "retryAfterSeconds": 2, **changed})
+    denied = lambda status=401: rejected("AUTH_REQUIRED", 4, httpStatus=status)
+    base = f"/v1/blocks/{ID}/children?page_size=100"
+    found = answered("findChildPage", {"found": True, "id": OTHER_ID})
+    again = lambda *paths: in_order(([("GET", path) for path in paths], found))
+    other = answered("downloadBlockFile", {"blockId": ID, "byteCount": 10,
+                                           "sha256": hashlib.sha256(b"file bytes").hexdigest(),
+                                           "dataBase64": base64.b64encode(b"file bytes").decode()})
+
+    def download(result, fetched):
+        def play(case, servers, words, stdin):
+            servers[API].ask("GET", f"/v1/blocks/{ID}")
+            if fetched:
+                servers[FILES].ask("GET", "/a/b.bin?X-Amz-Signature=abc%2F1")
+            return result
+
+        return play
+
+    read_page = ("GET", f"/v1/pages/{ID}")
+
+    def echoed(sent=(read_page,), page=None, err=b"", code=0):
+        body = echo_of_page()
+        if page is not None:
+            body["data"]["page"] = page
+        return in_order((list(sent), Result(code, json.dumps(body).encode(), err)))
+
+    def leaving_a_file(play):
+        def also(case, servers, words, stdin):
+            (case.dir / "left.bin").write_bytes(TOKEN.encode())
+            return play(case, servers, words, stdin)
+
+        return also
+
+    empty = lambda: Result(0, b"", b"")
+    mangled = lambda: Result(5, b"{}", b"")
+    rows = [
+        (rate_limits, in_order(([search_once], limited())), ("read_not_repeated",)),
+        (rate_limits, in_order(([search_once], limited(retryAfterSeconds=1))), (None,)),
+        (rate_limits, in_order(([search_once], limited(code="NETWORK"))), (None,)),
+        (rate_limits, in_order(([("GET", "/v1/other")], limited())), (None,)),
+        (rate_limits, in_order(([search_once] * 2, answered("searchPages", {"results": []}, [1000]))), (None,)),
+        (rate_limits, in_order(([], empty())), (None,)),
+        (rate_limits, in_order(([search_once], mangled())), (None,)),
+        (unauthorized, in_order(([("GET", "/p", b"", bearer(TOKEN))] * 2, denied())), ("refused_token_resent",)),
+        (unauthorized, in_order(([("GET", "/p", b"", bearer(TOKEN))], denied(403))), (None,)),
+        (unauthorized, in_order(([("GET", "/p", b"", bearer(TOKEN)), ("GET", "/p", b"", bearer(NEWER))], denied())),
+         (None,)),
+        (find_child, again(base, base), ("cursor_not_followed",)),
+        (find_child, again(base), (None,)),
+        (find_child, again(base, base + "&start_cursor=zz"), (None,)),
+        (download_refused, download(other, True), ("other_block_downloaded",)),
+        (download_refused, download(other, False), (None,)),
+        (download_refused, download(rejected("DOWNLOAD_FAILED", 6), True), (None,)),
+        (redaction, echoed(), ("token_printed",)),
+        (redaction, echoed(sent=[]), (None,)),
+        (redaction, echoed(sent=[read_page] * 2), (None,)),
+        (redaction, echoed(sent=[("GET", f"/v1/pages/{OTHER_ID}")]), (None,)),
+        (redaction, echoed(page={"plain": f"a {NEWER} b", "escaped": TOKEN, TOKEN: 1}), (None,)),
+        (redaction, echoed(err=TOKEN.encode()), (None,)),
+        (redaction, echoed(code=-9), (None,)),
+        (redaction, leaving_a_file(echoed()), ("token_printed", None)),
+        (redaction, in_order(([], rejected("INTERNAL", 1))), (None,)),
+    ]
+    with tempfile.TemporaryDirectory() as directory:
+        for number, (case, play, expected) in enumerate(rows):
+            equal(causes_of(directory, Double, case, play), expected, f"probe control {number} {case.__name__}")
+
+
 def diagnostics_are_clean(run, case_class):
     """A process that fails, or succeeds badly, with a canary on either stream
     is refused with a fixed text, and no report holds a canary or a stream."""
@@ -1314,6 +1557,7 @@ def run_cases(driver, noko, directory, names=None, cases=None, case_class=Case):
 
     diagnostics_are_clean(run, case_class)
     files_are_scanned(run, case_class)
+    reasons_are_exact(run, case_class)
 
     def one(case):
         start = time.monotonic()
@@ -1333,8 +1577,10 @@ def parse(argv):
 
 def main():
     case_selection.self_test()
+    mutation_reasons.self_test()
     case_selection.runner_control(parse, "search", "reads")
     ownership_self_test()
+    probe_controls()
     try:
         driver, noko, directory, names, chosen = parse(sys.argv[1:])
     except case_selection.Refused as refusal:

@@ -321,10 +321,17 @@ interleave, so a model is warranted.
   until 1 left).
 - Switches, all `false`: `NO_GATE`, `RELEASE_UNCHECKED`, `KEEP_ON_LEAVE` and
   `EARLY_LEAVE` (`dialFail` frees the gate). Each must break `safe` when set to
-  `true` in a copy.
+  `true` in a copy: exit 1 with the simulator's `[violation] Found an issue` and
+  `error: Invariant violated`. An error that only names `safe`, an unknown
+  invariant, a syntax error or a signal is not a counterexample.
+- The witness files are exactly the seven runs, and each one's states (holder,
+  slot, both phases, posts, stop flags and `obs`) equal the sequence written in
+  `check.py` before any replay. So a substituted, shortened or altered run fails.
 
-`obs.kind` is `none`, `try` or `release`. `obs.out` is what `gate_try` or
-`gate_release` must return. The package test
+`obs.kind` is `none`, `stopped`, `try` or `release`. `obs.out` is what `gate_try`
+or `gate_release` must return. The replay refuses any other kind, id or text, and
+compares the production holder with the model's `holder` in every state, also
+where `obs` is `none` and its own `holder` text is `0`. The package test
 `gate_witnesses_replay_through_production` reads the ITF files from
 `-define:GATE_TRACE_DIR=...` and calls the production procedures. Follow
 `slot_witnesses_replay_through_production` in
@@ -434,16 +441,16 @@ stops, so an unpatched binary can never reach the network. Keys are synthetic.
 | each of five providers | exit 0, `ANSWER\n`, one connection, one POST, exact target, `Host` equals the authority, exact authentication header, prompt in the body, `dials=1` |
 | usage, all but Cursor | `input=3 output=2`; Cursor `?` |
 | certificate for another name, expired, unknown CA | not 0, zero requests, `writes=0`, `possible_write=false` |
-| 302, 429 | not 0 or 124, one connection, the `Location` target is never contacted |
-| TLS cut inside the body | not 0, empty standard output, `unknown_outcome=true` |
-| no response head, deadline 1500 ms | exit 124 in under 5 s |
-| revocation inside the body | exit 3, one connection |
+| 302, 429 | not 0 or 124, one connection, one POST to the target, the `Location` target is never contacted |
+| TLS cut inside the body | one POST, the partial reply sent and then cut; not 0, empty standard output, `unknown_outcome=true` |
+| no response head, deadline 1500 ms | one POST, its head never sent, exit 124 in under 5 s from launch to exit |
+| revocation inside the body | one POST, the partial reply sent and then one byte of revocation; exit 3, one connection |
 | two chained agent steps | two POSTs; the second body contains the first answer; standard output is the second answer |
 | fan-out of two | the server delays the first TLS handshake by 500 ms; both POSTs arrive, exit 0 |
 | 65 chained steps that share one agent node | not 0, exactly 64 POSTs, empty standard output |
-| workflow, SIGINT inside the body | exit 130, empty standard output |
-| workflow, revocation inside the body | not 0, empty standard output, one connection |
-| every case | the key and its Base64 form are in neither output; no child process is left |
+| workflow, SIGINT inside the body | one POST, the partial reply sent and then SIGINT to the live child; exit 130, empty standard output |
+| workflow, revocation inside the body | one POST, the partial reply sent and then one byte of revocation; not 0, empty standard output, one connection |
+| every case | the key and its Base64 form are in neither output; `noko` exits by itself, never by a signal; a process listing that succeeded shows no orphaned child |
 
 The targets are `/v1/responses`, `/v1/messages`,
 `/v1beta/models/MODEL:streamGenerateContent?alt=sse`,
@@ -469,7 +476,11 @@ the named evidence to fail while the unedited copy passes.
 | `any-run` | `broker_attest` skips the run id | the broker test |
 | `no-enter` | `main.odin` without the `enter` call | the e2e success case, which then exits 3 |
 
-A mutant that does not compile is a failure of the control, not a kill.
+A mutant that does not compile is a failure of the control, not a kill. Each
+named test fails alone with exit 1, one complete summary and exactly its own
+failure row; a signal, leak, timeout, failed setup or a selected test that the
+runner did not find is not a detection. The
+unedited copy exits 0 with one summary of exactly the selected count.
 
 ## Mise task
 

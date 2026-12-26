@@ -10,12 +10,14 @@ import sys
 
 import check
 import job_record
+import mutation_reasons
 
+# Each seeded defect with the case it fails and the label of that case's check.
 MUTANTS = {
-    "prefix_open": "scope",
-    "loss_hidden": "lost_answer",
-    "cursor_unbound": "cursor_binding",
-    "range_unchecked": "ranges",
+    "prefix_open": {"scope": "outside_prefix_sent"},
+    "loss_hidden": {"lost_answer": "lost_write_reported_definite"},
+    "cursor_unbound": {"cursor_binding": "foreign_cursor_accepted"},
+    "range_unchecked": {"ranges": "wrong_range_accepted"},
 }
 # Every case that runs the driver alone; the shipped noko takes no define.
 CASES = [f.__name__ for f in check.CASES if f.__name__ != "shipped"]
@@ -34,6 +36,7 @@ def build(record, directory, name):
 
 
 def main():
+    mutation_reasons.self_test()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     with job_record.recording("s3-mutants", directory / "jobs.json") as record:
@@ -52,10 +55,10 @@ def controls(record, directory):
 
     failed = run("", "clean-before")
     check.require(not failed, f"clean run failed: {failed}")
-    for name, case in MUTANTS.items():
+    for name, expected in MUTANTS.items():
         failed = run(name, name)
-        check.require(sorted(failed) == [case], check.mismatch(name, case, failed))
-        print(f"mutant {name} failed {case} only", flush=True)
+        check.require(mutation_reasons.detected(expected, failed), check.mismatch(name, expected, failed))
+        print(f"mutant {name} failed {expected} only", flush=True)
     failed = run("", "clean-after")
     check.require(not failed, f"clean run failed: {failed}")
 
