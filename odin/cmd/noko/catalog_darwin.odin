@@ -289,8 +289,25 @@ catalog_read_root :: proc() -> (catalog.Verified_Root, bool) {
  return catalog.Verified_Root{store_fd=d, config_fd=c, device=u64(ds.st_dev), inode=u64(ds.st_ino), config_device=u64(cs.st_dev), config_inode=u64(cs.st_ino)}, true
 }
 catalog_close_root :: proc(root: catalog.Verified_Root) {
- _ = posix.close(posix.FD(root.store_fd))
- _ = posix.close(posix.FD(root.config_fd))
+ _ = catalog_close_root_checked(root)
+}
+
+// False when a folder release reported an error. The folders are released either
+// way, so there is nothing to retry.
+catalog_close_root_checked :: proc(root: catalog.Verified_Root) -> bool {
+ return catalog_close_root_with(root, catalog_release_folder, nil)
+}
+
+catalog_release_folder :: proc(fd: i32, data: rawptr) -> bool {
+ return posix.close(posix.FD(fd)) == .OK
+}
+
+// release is the seam of the tests. It runs once per distinct descriptor.
+catalog_close_root_with :: proc(root: catalog.Verified_Root, release: proc(fd: i32, data: rawptr) -> bool, data: rawptr) -> bool {
+ store := release(root.store_fd, data)
+ config := true
+ if root.config_fd != root.store_fd { config = release(root.config_fd, data) }
+ return store && config
 }
 
 catalog_source :: proc(args: []string) -> int {

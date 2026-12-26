@@ -63,13 +63,41 @@ open :: proc(root: Verified_Root, mode: Open_Mode, a: mem.Allocator) -> (Owner, 
  return Owner{db = db, writer_fd = writer, candidate_fd = candidate.fd, config_lock_fd = config_lock, root = bound_root, identity = id, activation = layout.marker}, .None
 }
 
+// What a checked close left behind. The zero value keeps the owner.
+Close_State :: enum u8 {
+ Retained, // SQLite is still open and every descriptor is still held
+ Cleanup_Failed, // the owner is consumed, a descriptor release reported an error
+ Closed,
+}
+
+// Closes SQLite, then releases the candidate and both lock descriptors. The
+// owner is consumed unless the state is Retained, which a caller may retry.
+close_checked :: proc(o: ^Owner) -> (state: Close_State, err: Error) {
+ return close_with(o, release_descriptor, nil)
+}
+
+// Fails only while the owner is retained. A descriptor error after SQLite has
+// closed leaves nothing to retry, so callers that need it use close_checked.
 close :: proc(o: ^Owner) -> Error {
- if o == nil || o.db == nil { return .Invalid_Input }
- err := sql_close(o.db)
- if err != .None { return err }
- _ = posix.close(posix.FD(o.candidate_fd))
- _ = posix.close(posix.FD(o.writer_fd))
- _ = posix.close(posix.FD(o.config_lock_fd))
+ state, err := close_checked(o)
+ return err if state == .Retained else .None
+}
+
+@(private)
+release_descriptor :: proc(fd: i32, data: rawptr) -> bool {
+ return posix.close(posix.FD(fd)) == .OK
+}
+
+// release is the seam of the tests. It is called once per descriptor.
+@(private)
+close_with :: proc(o: ^Owner, release: proc(fd: i32, data: rawptr) -> bool, data: rawptr) -> (state: Close_State, err: Error) {
+ if o == nil || o.db == nil { return .Retained, .Invalid_Input }
+ if e := sql_close(o.db); e != .None { return .Retained, e }
+ // SQLite is gone: every fence is released, whatever the earlier ones report.
+ candidate := release(o.candidate_fd, data)
+ writer := release(o.writer_fd, data)
+ config_lock := release(o.config_lock_fd, data)
  o^ = Owner{writer_fd = -1, candidate_fd = -1}
- return .None
+ if !candidate || !writer || !config_lock { return .Cleanup_Failed, .Write_Failed }
+ return .Closed, .None
 }

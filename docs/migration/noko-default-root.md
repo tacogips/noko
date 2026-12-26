@@ -539,3 +539,7 @@ slice had not touched:
 One detail differs from section 5: a directory made by the walk is given mode
 0700 with `fchmodat` (not following links) before it is reopened, because a
 narrow umask can otherwise make it impossible to open.
+
+The walk reports `IO` with the cause `Release` when HOME, a parent or the
+admitted folder does not close cleanly. A child already open is closed too. An
+earlier refusal is reported in place of the close error.

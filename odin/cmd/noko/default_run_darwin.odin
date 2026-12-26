@@ -57,6 +57,7 @@ default_runs_failure :: proc(prefix: string, failure: runhome.Failure) -> int {
 named_unknown :: proc(owner: ^catalog.Owner, caller: catalog.Caller, name: string) -> int {
 	heads, err := catalog.registry_heads(owner, caller, context.allocator)
 	if err != .None {return catalog_exit(err)}
+	defer catalog.release_registry_heads(heads, context.allocator)
 	b := strings.builder_make(context.allocator)
 	defer strings.builder_destroy(&b)
 	strings.write_string(&b, "there is no workflow \"")

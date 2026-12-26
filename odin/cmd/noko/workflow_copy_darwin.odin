@@ -23,6 +23,7 @@ Copy_Source :: struct {
 	id, result: string,
 	authority:  [16]u8,
 	allocator:  mem.Allocator,
+	host:       ^Copy_Host, // lifetime: the local of workflow_copy_run, outlives publish
 }
 
 @(private = "file")
@@ -34,6 +35,12 @@ copy_say :: proc(message: string) {
 @(private = "file")
 copy_evidence :: proc(d: ^catalog.Detail, id: string) -> wc.Evidence {
 	return {authority = d.authority, id = id, sequence = d.sequence, commit = d.commit, revision = d.revision, instance = d.instance}
+}
+
+@(private = "file")
+copy_observe :: proc(data: rawptr, point: publisher.Point) -> bool {
+	s := (^Copy_Source)(data)
+	return s.host.observe(s.host.data, point)
 }
 
 // The current head. A failed read gives zero evidence, which matches nothing.
@@ -85,10 +92,85 @@ copy_owned :: proc(data: rawptr, tree: []wc.Entry) -> bool {
 	}
 }
 
+// The operations of one copy that a test may replace. A nil procedure is the real
+// one. A replaced release may report an error after it has released.
+@(private)
+Copy_Host :: struct {
+	data:    rawptr, // lifetime: owned by the caller of workflow_copy_run, outlives it
+	root:    proc(data: rawptr) -> (catalog.Verified_Root, bool),
+	finish:  proc(data: rawptr, selection: ^catalog.Selection) -> catalog.Error,
+	close:   proc(data: rawptr, owner: ^catalog.Owner) -> catalog.Close_State,
+	release: proc(fd: i32, data: rawptr) -> bool,
+	observe: proc(data: rawptr, point: publisher.Point) -> bool,
+}
+
+// What one copy has acquired. copy_release is its only release, on every path.
 @(private = "file")
-copy_report :: proc(report: ^publisher.Report, destination: string) -> int {
+Copy_Held :: struct {
+	root:      catalog.Verified_Root,
+	owner:     catalog.Owner,
+	detail:    catalog.Detail,
+	selection: catalog.Selection,
+	root_open, owner_open, detail_open, selected: bool,
+}
+
+// The selection, the detail, the owner, then the folders, each once. False when
+// a release failed. A retained owner keeps its database and both folders fenced
+// until the process ends.
+@(private = "file")
+copy_release :: proc(held: ^Copy_Held, host: Copy_Host) -> bool {
+	clean := true
+	if held.selected {
+		held.selected = false
+		err := host.finish(host.data, &held.selection) if host.finish != nil else catalog.finish(&held.selection)
+		clean = err == .None
+	}
+	if held.detail_open {
+		held.detail_open = false
+		catalog.release_detail(&held.detail)
+	}
+	if held.owner_open {
+		held.owner_open = false
+		state: catalog.Close_State
+		if host.close != nil {
+			state = host.close(host.data, &held.owner)
+		} else {
+			state, _ = catalog.close_checked(&held.owner)
+		}
+		if state == .Retained {
+			held.root_open = false
+			return false
+		}
+		if state != .Closed {clean = false}
+	}
+	if held.root_open {
+		held.root_open = false
+		release := host.release if host.release != nil else catalog_release_folder
+		if !catalog_close_root_with(held.root, release, host.data) {clean = false}
+	}
+	return clean
+}
+
+// clean is false when releasing the catalog failed. A published destination
+// stays and is reported as such, without a retry. Any other result keeps its own
+// diagnosis and gains one for the cleanup.
+@(private = "file")
+copy_finish_report :: proc(report: ^publisher.Report, destination: string, clean: bool) -> int {
+	code := copy_report(report, destination, clean)
+	if !clean && report.status != .Published {
+		copy_say("catalog cleanup failed")
+	}
+	return code
+}
+
+@(private = "file")
+copy_report :: proc(report: ^publisher.Report, destination: string, clean: bool) -> int {
 	switch report.status {
 	case .Published:
+		if !clean {
+			copy_say(fmt.tprintf("published %s but catalog cleanup failed", destination))
+			return 1
+		}
 		if pdfcli.write_all(.Out, destination) && pdfcli.write_all(.Out, "\n") {return 0}
 		copy_say(fmt.tprintf("published %s but reporting failed", destination))
 	case .Exists:
@@ -131,6 +213,12 @@ copy_destination :: proc(value: string) -> (string, bool) {
 }
 
 workflow_copy_main :: proc(word: string, args: []string) -> int {
+	return workflow_copy_run(word, args, {})
+}
+
+// One whole command. Everything it acquires is released before it reports.
+@(private)
+workflow_copy_run :: proc(word: string, args: []string, host: Copy_Host) -> int {
 	fr.native_ignore_sigpipe()
 	scratch: [512]u8
 	parsed, message := workflow_copy_parse(args, scratch[:])
@@ -181,67 +269,108 @@ workflow_copy_main :: proc(word: string, args: []string) -> int {
 	case .Ok:
 	}
 
-	root, valid_root := catalog_read_root()
+	host := host
+	held: Copy_Held
+	outcome := copy_publish(&held, &host, source, result_id, destination, parsed.overwrite)
+	clean := copy_release(&held, host)
+	if outcome.attempted {return copy_finish_report(&outcome.report, destination, clean)}
+	if !clean {copy_say("catalog cleanup failed")}
+	return outcome.code
+}
+
+// code is the exit status of a refusal. report counts only when attempted.
+@(private = "file")
+Copy_Outcome :: struct {
+	code:      int,
+	attempted: bool,
+	report:    publisher.Report,
+}
+
+// Acquires into held and publishes. It releases nothing that held records.
+@(private = "file")
+copy_publish :: proc(held: ^Copy_Held, host: ^Copy_Host, source, result_id, destination: string, overwrite: bool) -> (out: Copy_Outcome) {
+	out.code = 1
+	valid_root: bool
+	if host.root != nil {
+		held.root, valid_root = host.root(host.data)
+	} else {
+		held.root, valid_root = catalog_read_root()
+	}
 	if !valid_root {
 		copy_say("catalog configuration is unavailable")
-		return 1
+		return
 	}
-	defer catalog_close_root(root)
-	owner, open_err := catalog.open(root, .Existing, context.allocator)
-	if open_err != .None {return catalog_exit(open_err)}
-	defer _ = catalog.close(&owner)
+	held.root_open = true
+	open_err: catalog.Error
+	held.owner, open_err = catalog.open(held.root, .Existing, context.allocator)
+	if open_err != .None {
+		out.code = catalog_exit(open_err)
+		return
+	}
+	held.owner_open = true
 	caller := catalog.Caller{principal = "local", read = true, source = true}
-	detail, read_err := catalog.detail_inputs(&owner, caller, source, {}, true, {}, context.allocator)
+	read_err: catalog.Error
+	held.detail, read_err = catalog.detail_inputs(&held.owner, caller, source, {}, true, {}, context.allocator)
 	if read_err == .Missing {
 		copy_say(fmt.tprintf("unknown workflow '%s'", source))
-		return 1
+		return
 	}
-	if read_err != .None {return catalog_exit(read_err)}
-	defer catalog.release_detail(&detail)
+	if read_err != .None {
+		out.code = catalog_exit(read_err)
+		return
+	}
+	held.detail_open = true
+	detail := &held.detail
 	if detail.kind == .Delete || string(detail.id[:detail.id_len]) != source || detail.authority == ([16]u8{}) || detail.sequence <= 0 || detail.commit <= 0 {
 		copy_say("catalog evidence does not match the source")
-		return 1
+		return
 	}
 	// The selection fences this head while the writer lock is held.
 	key := catalog.Snapshot{authority = detail.authority, id = source, sequence = detail.sequence}
-	selection, select_err := catalog.select_plan(&owner, caller, key, detail.revision, detail.instance, context.allocator)
-	if select_err != .None {return catalog_exit(select_err)}
-	defer _ = catalog.finish(&selection)
+	select_err: catalog.Error
+	held.selection, select_err = catalog.select_plan(&held.owner, caller, key, detail.revision, detail.instance, context.allocator)
+	if select_err != .None {
+		out.code = catalog_exit(select_err)
+		return
+	}
+	held.selected = true
 
 	bytes, identity := wc.render(detail.bytes, source, result_id, context.allocator)
 	if identity == .Legacy {
 		copy_say("unsupported legacy workflowId definition")
-		return 1
+		return
 	}
 	if identity != .None {
 		copy_say("workflow definition identity cannot be proven")
-		return 1
+		return
 	}
 	defer delete(bytes)
 	if !wc.rename_is_confined(detail.bytes, bytes, source, result_id) {
 		copy_say("workflow definition identity cannot be proven")
-		return 1
+		return
 	}
 	if result_id != source {
 		plan, _, compile_err := catalog.compile_candidate(result_id, bytes, ph.definition_caps(), context.allocator)
 		if compile_err != .None {
 			copy_say("renamed definition is not admissible")
-			return 1
+			return
 		}
 		fp.release(&plan)
 	}
 
-	source_state := Copy_Source{owner = &owner, caller = caller, id = source, result = result_id, authority = detail.authority, allocator = context.allocator}
+	source_state := Copy_Source{owner = &held.owner, caller = caller, id = source, result = result_id, authority = detail.authority, allocator = context.allocator, host = host}
 	tree := [1]wc.Entry{{path = wc.BUNDLE_FILE, kind = .File, bytes = bytes}}
-	forbidden := [2]publisher.Identity{{root.device, root.inode}, {root.config_device, root.config_inode}}
+	forbidden := [2]publisher.Identity{{held.root.device, held.root.inode}, {held.root.config_device, held.root.config_inode}}
 	request := publisher.Request {
 		destination = destination,
 		tree = tree[:],
-		selected = copy_evidence(&detail, source),
-		overwrite = parsed.overwrite,
+		selected = copy_evidence(detail, source),
+		overwrite = overwrite,
 		forbidden = forbidden[:],
 		host = {data = &source_state, head = copy_head, owned = copy_owned},
 	}
-	report := publisher.publish(&request, context.allocator)
-	return copy_report(&report, destination)
+	if host.observe != nil {request.host.observe = copy_observe}
+	out.report = publisher.publish(&request, context.allocator)
+	out.attempted = true
+	return
 }

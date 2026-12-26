@@ -72,13 +72,38 @@ cannot_inspect :: proc(path: string, a: mem.Allocator) -> string {
 	return diagnose(a, "cannot inspect '", path, "'")
 }
 
+// The seam of the cleanup tests. A nil procedure is the real release. A
+// replacement releases too and may then report an error.
+@(private)
+Walk_Release :: struct {
+	data:     rawptr, // lifetime: owned by the test that set it
+	close:    proc(data: rawptr, fd: i32) -> bool,
+	closedir: proc(data: rawptr, handle: posix.DIR) -> bool,
+}
+
+@(private, thread_local)
+walk_release: Walk_Release
+
+@(private = "file")
+release_walk_fd :: proc(fd: i32) -> bool {
+	if walk_release.close != nil {return walk_release.close(walk_release.data, fd)}
+	return posix.close(posix.FD(fd)) == .OK
+}
+
+@(private = "file")
+release_stream :: proc(handle: posix.DIR) -> bool {
+	if walk_release.closedir != nil {return walk_release.closedir(walk_release.data, handle)}
+	return posix.closedir(handle) == .OK
+}
+
 // The directory that holds the leaf of an absolute path, opened from the root
-// one component at a time without following links.
+// one component at a time without following links. A parent that does not
+// release cleanly fails the walk, and nothing is left open.
 @(private)
 open_leaf_parent :: proc(path: string, a: mem.Allocator) -> (fd: i32, leaf: cstring, ok: bool) {
 	slash := strings.last_index_byte(path, '/')
-	fd = i32(posix.open("/", {.DIRECTORY, .CLOEXEC}, {}))
-	if fd < 0 {
+	current := i32(posix.open("/", {.DIRECTORY, .CLOEXEC}, {}))
+	if current < 0 {
 		return -1, nil, false
 	}
 	rest := path[:slash]
@@ -89,23 +114,28 @@ open_leaf_parent :: proc(path: string, a: mem.Allocator) -> (fd: i32, leaf: cstr
 		name, name_error := strings.clone_to_cstring(part, a)
 		next := i32(-1)
 		if name_error == nil {
-			next = i32(posix.openat(posix.FD(fd), name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
+			next = i32(posix.openat(posix.FD(current), name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
 		}
-		_ = posix.close(posix.FD(fd))
-		fd = next
-		if fd < 0 {
+		released := release_walk_fd(current)
+		if !released && next >= 0 {
+			_ = release_walk_fd(next)
+			return -1, nil, false
+		}
+		current = next
+		if current < 0 {
 			return -1, nil, false
 		}
 	}
 	last, last_error := strings.clone_to_cstring(path[slash + 1:], a)
 	if last_error != nil {
-		_ = posix.close(posix.FD(fd))
+		_ = release_walk_fd(current)
 		return -1, nil, false
 	}
-	return fd, last, true
+	return current, last, true
 }
 
-// Entry names of an open directory in byte order. fd stays open.
+// Entry names of an open directory in byte order. fd stays open. Names are
+// returned only when the listing and the release of its stream succeeded.
 @(private)
 entry_names :: proc(fd: i32, a: mem.Allocator) -> (names: []string, ok: bool) {
 	copy_fd := posix.openat(posix.FD(fd), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {})
@@ -117,28 +147,51 @@ entry_names :: proc(fd: i32, a: mem.Allocator) -> (names: []string, ok: bool) {
 		_ = posix.close(copy_fd)
 		return nil, false
 	}
-	defer posix.closedir(handle)
 	found := make([dynamic]string, a)
+	listed := read_names(handle, &found, a)
+	released := release_stream(handle)
+	exact: []string
+	ok = listed && released
+	if ok {
+		copied, copy_error := make([]string, len(found), a)
+		ok = copy_error == nil
+		if ok {
+			copy(copied, found[:])
+			slice.sort(copied)
+			exact = copied
+		}
+	}
+	if !ok {
+		for name in found {
+			delete(name, a)
+		}
+	}
+	delete(found)
+	return exact, ok
+}
+
+// Every name appended to found is owned by it, also on failure.
+@(private = "file")
+read_names :: proc(handle: posix.DIR, found: ^[dynamic]string, a: mem.Allocator) -> bool {
 	for {
 		posix.set_errno(.NONE)
 		entry := posix.readdir(handle)
 		if entry == nil {
-			if posix.errno() != .NONE {
-				return nil, false
-			}
-			break
+			return posix.errno() == .NONE
 		}
 		name := string(cstring(rawptr(&entry.d_name[0])))
 		if name == "." || name == ".." {
 			continue
 		}
 		kept, clone_error := strings.clone(name, a)
-		if _, err := append(&found, kept); clone_error != nil || err != nil {
-			return nil, false
+		if clone_error != nil {
+			return false
+		}
+		if _, err := append(found, kept); err != nil {
+			delete(kept, a)
+			return false
 		}
 	}
-	slice.sort(found[:])
-	return found[:], true
 }
 
 @(private = "file")

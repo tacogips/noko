@@ -2,6 +2,7 @@
 #+build darwin
 package main
 
+import "base:runtime"
 import "core:c"
 import "core:fmt"
 import "core:mem"
@@ -12,6 +13,7 @@ import "core:sys/posix"
 import "core:testing"
 import "core:time"
 import catalog "../../catalog"
+import publisher "../../workflowcopy/local"
 import workflowcli "../../workflowcli"
 
 @(private = "file")
@@ -594,8 +596,9 @@ Import_Root :: struct {
 	acquired:      int,
 }
 
+// The two folders of a private catalog, open. The caller releases them.
 @(private = "file")
-open_import_root :: proc(root: ^Import_Root, mode: catalog.Open_Mode) -> (access: Catalog_Access, owner: catalog.Owner, ok: bool) {
+verified_import_root :: proc(root: Import_Root) -> (verified: catalog.Verified_Root, ok: bool) {
 	config := i32(posix.open(root.config, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
 	if config < 0 {return}
 	store := i32(posix.open(root.store, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
@@ -604,13 +607,19 @@ open_import_root :: proc(root: ^Import_Root, mode: catalog.Open_Mode) -> (access
 		return
 	}
 	cs, ds: posix.stat_t
-	verified := catalog.Verified_Root{store_fd = store, config_fd = config}
+	verified = catalog.Verified_Root{store_fd = store, config_fd = config}
 	if posix.fstat(posix.FD(config), &cs) != .OK || posix.fstat(posix.FD(store), &ds) != .OK {
 		catalog_close_root(verified)
-		return
+		return {}, false
 	}
 	verified.device, verified.inode = u64(ds.st_dev), u64(ds.st_ino)
 	verified.config_device, verified.config_inode = u64(cs.st_dev), u64(cs.st_ino)
+	return verified, true
+}
+
+@(private = "file")
+open_import_root :: proc(root: ^Import_Root, mode: catalog.Open_Mode) -> (access: Catalog_Access, owner: catalog.Owner, ok: bool) {
+	verified := verified_import_root(root^) or_return
 	err: catalog.Error
 	owner, err = catalog.open(verified, mode, context.allocator)
 	if err != .None {
@@ -645,6 +654,8 @@ Setup_Disk :: struct {
 	mkdir: proc(data: rawptr, path: cstring) -> bool,
 	write: proc(data: rawptr, path, text: string) -> bool,
 	link:  proc(data: rawptr, target, name: cstring) -> bool,
+	// Makes the private directory named by a writable, NUL ended template.
+	temporary: proc(data: rawptr, template: [^]u8) -> bool,
 }
 
 @(private = "file")
@@ -663,6 +674,46 @@ setup_write :: proc(disk: Setup_Disk, path, text: string) -> bool {
 setup_link :: proc(disk: Setup_Disk, target, name: cstring) -> bool {
 	if disk.link != nil {return disk.link(disk.data, target, name)}
 	return posix.symlink(target, name) == .OK
+}
+
+@(private = "file")
+setup_temporary :: proc(disk: Setup_Disk, template: [^]u8) -> bool {
+	if disk.temporary != nil {return disk.temporary(disk.data, template)}
+	return posix.mkdtemp(template) != nil
+}
+
+// A fresh private directory below the temporary directory tmp. Every step is
+// checked and the first failure stops. The result lives as long as a.
+@(private = "file")
+private_fixture_dir :: proc(tmp, name: string, a: mem.Allocator, disk := Setup_Disk{}) -> (directory: string, ok: bool) {
+	if tmp == "" || tmp[0] != '/' {return}
+	given := c_of(tmp, a) or_return
+	resolved: [posix.PATH_MAX + 1]u8
+	if posix.realpath(given, raw_data(resolved[:])) == nil {return}
+	joined := child_of(string(cstring(&resolved[0])), name, a) or_return
+	template, err := make([]u8, len(joined) + 1, a)
+	if err != nil || len(template) != len(joined) + 1 {return}
+	copy(template, joined)
+	if !setup_temporary(disk, raw_data(template)) {return}
+	return string(template[:len(joined)]), true
+}
+
+// The directory and the two definitions of the release walk test.
+@(private = "file")
+Walk_Layout :: struct {
+	nested, leaf: string,
+	nested_c:     cstring,
+}
+
+// Every path is built and checked before the first write.
+@(private = "file")
+prepare_walk :: proc(home: string, a: mem.Allocator, disk := Setup_Disk{}) -> (w: Walk_Layout, ok: bool) {
+	w.nested = child_of(home, "nested", a) or_return
+	w.nested_c = c_of(w.nested, a) or_return
+	second := child_of(w.nested, "b.json", a) or_return
+	w.leaf = child_of(w.nested, "a.json", a) or_return
+	ok = setup_mkdir(disk, w.nested_c) && setup_write(disk, second, IMPORT_SECOND) && setup_write(disk, w.leaf, IMPORT_SOURCE)
+	return
 }
 
 // The arguments the import rows name, and the refusal the symlink row expects.
@@ -720,8 +771,10 @@ prepare_case :: proc(directory, name: string, a: mem.Allocator, disk := Setup_Di
 // performing none.
 @(private = "file")
 Setup_Log :: struct {
-	inside:           string,
-	writes, escaped:  int,
+	inside:                string,
+	writes, escaped:       int,
+	temporaries:           int,
+	fail:                  int, // the step that fails, 1 based, 0 for none
 }
 
 @(private = "file")
@@ -731,7 +784,18 @@ log_write :: proc(log: ^Setup_Log, path: string) -> bool {
 	   strings.contains(path, "/..") {
 		log.escaped += 1
 	}
-	return true
+	return log.writes + log.temporaries != log.fail
+}
+
+@(private = "file")
+log_temporary :: proc(data: rawptr, template: [^]u8) -> bool {
+	log := (^Setup_Log)(data)
+	path := string(cstring(rawptr(template)))
+	log.temporaries += 1
+	if !strings.has_prefix(path, log.inside) || len(path) <= len(log.inside) || path[len(log.inside)] != '/' {
+		log.escaped += 1
+	}
+	return log.writes + log.temporaries != log.fail
 }
 
 @(private = "file")
@@ -741,6 +805,7 @@ logging_disk :: proc(log: ^Setup_Log) -> Setup_Disk {
 		mkdir = proc(data: rawptr, path: cstring) -> bool {return log_write((^Setup_Log)(data), string(path))},
 		write = proc(data: rawptr, path, text: string) -> bool {return log_write((^Setup_Log)(data), path)},
 		link = proc(data: rawptr, target, name: cstring) -> bool {return log_write((^Setup_Log)(data), string(name))},
+		temporary = log_temporary,
 	}
 }
 
@@ -851,4 +916,356 @@ refused_imports_change_nothing :: proc(t: ^testing.T, directory: string) {
 		run_import_case(t, directory, {name, mixed, "scan_directory", refuse, "not enough memory to import", nil})
 	}
 	run_import_case(t, directory, {"two", both, "", -1, "", {"demo", "demo2"}})
+}
+
+@(private = "file")
+Copy_Step :: enum u8 {Finish, Close, Release_Store, Release_Config}
+
+// One command run inside a captured child. The child holds its own copy, so the
+// counters are judged there.
+@(private = "file")
+Copy_Run :: struct {
+	root:          Import_Root,
+	args:          []string, // lifetime: the arena of the test, copied by the fork
+	failing:       bit_set[Copy_Step], // releases that report an error after releasing
+	retain:        bool, // the owner close answers Retained and closes nothing
+	unclean:       bool, // the publisher refuses at its Committed point
+	expected:      []Copy_Step,
+	// Written in the child.
+	verified:      catalog.Verified_Root,
+	steps:         [8]Copy_Step,
+	count:         int,
+	hits:          bit_set[Copy_Step],
+	consumed:      bool,
+}
+
+// The child exits with this when a counter is wrong or the harness failed.
+@(private = "file")
+HARNESS_FAILED :: 3
+
+@(private = "file")
+copy_step :: proc(run: ^Copy_Run, step: Copy_Step) {
+	if run.count < len(run.steps) {run.steps[run.count] = step}
+	run.count += 1
+}
+
+@(private = "file")
+copy_host :: proc(run: ^Copy_Run) -> Copy_Host {
+	return {
+		data = run,
+		root = proc(data: rawptr) -> (catalog.Verified_Root, bool) {
+			run := (^Copy_Run)(data)
+			verified, ok := verified_import_root(run.root)
+			run.verified = verified
+			return verified, ok
+		},
+		finish = proc(data: rawptr, selection: ^catalog.Selection) -> catalog.Error {
+			copy_step((^Copy_Run)(data), .Finish)
+			return catalog.finish(selection)
+		},
+		close = proc(data: rawptr, owner: ^catalog.Owner) -> catalog.Close_State {
+			run := (^Copy_Run)(data)
+			copy_step(run, .Close)
+			if run.retain {return .Retained}
+			state, _ := catalog.close_checked(owner)
+			run.consumed = owner.db == nil
+			return state
+		},
+		release = proc(fd: i32, data: rawptr) -> bool {
+			run := (^Copy_Run)(data)
+			step := Copy_Step.Release_Store if fd == run.verified.store_fd else Copy_Step.Release_Config
+			copy_step(run, step)
+			released := posix.close(posix.FD(fd)) == .OK
+			if step not_in run.failing {return released}
+			if released {run.hits += {step}}
+			return false
+		},
+		observe = proc(data: rawptr, point: publisher.Point) -> bool {
+			return !((^Copy_Run)(data).unclean && point == .Committed)
+		},
+	}
+}
+
+@(private = "file")
+copy_counters_hold :: proc(run: ^Copy_Run) -> bool {
+	if run.count != len(run.expected) || run.count > len(run.steps) {return false}
+	for step, i in run.expected {
+		if run.steps[i] != step {return false}
+	}
+	if run.hits != run.failing {return false}
+	if !run.retain {
+		closes := false
+		for step in run.expected {closes |= step == .Close}
+		return !closes || run.consumed
+	}
+	// The retained owner still fences its catalog and both folders are open.
+	st: posix.stat_t
+	if posix.fstat(posix.FD(run.verified.store_fd), &st) != .OK || posix.fstat(posix.FD(run.verified.config_fd), &st) != .OK {
+		return false
+	}
+	second, ok := verified_import_root(run.root)
+	if !ok {return false}
+	_, err := catalog.open(second, .Existing, context.allocator)
+	return err == .Busy || err == .In_Use
+}
+
+@(private = "file")
+copy_child :: proc(data: rawptr) {
+	context = runtime.default_context()
+	run := (^Copy_Run)(data)
+	code := workflow_copy_run("checkout", run.args, copy_host(run))
+	if !copy_counters_hold(run) {posix._exit(HARNESS_FAILED)}
+	posix._exit(c.int(code))
+}
+
+// The stage name prefix of the publisher for leaf: FNV-1a of the name.
+@(private = "file")
+stale_stage :: proc(leaf: string) -> string {
+	hash: u64 = 0xcbf29ce484222325
+	for i in 0 ..< len(leaf) {
+		hash = (hash ~ u64(leaf[i])) * 0x100000001b3
+	}
+	return fmt.tprintf(".noko-copy-%016x-stale", hash)
+}
+
+@(test)
+workflow_copy_cleanup_failures_are_diagnosed_once :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	home, made := private_fixture_dir(os.get_env_alloc("TMPDIR", a), "noko-copy-release.XXXXXX", a)
+	if !testing.expect(t, made) {return}
+	layout, prepared := prepare_case(home, "release", a)
+	if !testing.expect(t, prepared) {return}
+	empty, prepared_empty := prepare_case(home, "empty", a)
+	if !testing.expect(t, prepared_empty) {return}
+	source, source_ok := child_of(home, "demo.json", a)
+	parent, parent_ok := child_of(home, "out", a)
+	out_path, out_ok := child_of(home, "stdout", a)
+	err_path, err_ok := child_of(home, "stderr", a)
+	if !testing.expect(t, source_ok && parent_ok && out_ok && err_ok) {return}
+	parent_c, parent_copied := c_of(parent, a)
+	out_c, out_copied := c_of(out_path, a)
+	err_c, err_copied := c_of(err_path, a)
+	if !testing.expect(t, parent_copied && out_copied && err_copied) {return}
+	if !testing.expect(t, setup_write({}, source, IMPORT_SOURCE) && setup_mkdir({}, parent_c)) {return}
+
+	catalog_root := Import_Root{config = layout.config, store = layout.store}
+	paths := [1]string{source}
+	_, diagnostic, imported := workflow_import({verb = .Import, paths = paths[:], output = .Json}, a, acquire_import_root, &catalog_root)
+	if !testing.expectf(t, imported == 0, "import: %d %q", imported, diagnostic) {return}
+
+	ALL := []Copy_Step{.Finish, .Close, .Release_Store, .Release_Config}
+	Row :: struct {
+		leaf, source:            string,
+		failing:                 bit_set[Copy_Step],
+		retain, unclean, remnant: bool,
+		empty:                   bool, // a catalog that cannot open
+		code:                    int,  // -1 for any refusal
+		printed:                 bool, // stdout holds the destination
+		diagnostic:              string, // {} stands for the destination
+		expected:                []Copy_Step,
+	}
+	PUBLISHED_UNCLEAN :: "published {} but catalog cleanup failed\n"
+	EXISTS :: "destination already exists; use --overwrite\n"
+	CLEANUP :: "catalog cleanup failed\n"
+	rows := []Row{
+		{leaf = "clean", printed = true, expected = ALL},
+		{leaf = "store", failing = {.Release_Store}, code = 1, diagnostic = PUBLISHED_UNCLEAN, expected = ALL},
+		{leaf = "config", failing = {.Release_Config}, code = 1, diagnostic = PUBLISHED_UNCLEAN, expected = ALL},
+		{leaf = "both", failing = {.Release_Store, .Release_Config}, code = 1, diagnostic = PUBLISHED_UNCLEAN, expected = ALL},
+		{leaf = "retained", retain = true, code = 1, diagnostic = PUBLISHED_UNCLEAN, expected = {.Finish, .Close}},
+		{leaf = "clean", code = 1, diagnostic = EXISTS, expected = ALL},
+		{leaf = "clean", failing = {.Release_Config}, code = 1, diagnostic = EXISTS + CLEANUP, expected = ALL},
+		{leaf = "absent", source = "missing", code = 1, diagnostic = "unknown workflow 'missing'\n", expected = {.Close, .Release_Store, .Release_Config}},
+		{leaf = "absent", source = "missing", failing = {.Release_Store}, code = 1, diagnostic = "unknown workflow 'missing'\n" + CLEANUP, expected = {.Close, .Release_Store, .Release_Config}},
+		{leaf = "unopened", empty = true, code = -1, expected = {.Release_Store, .Release_Config}},
+		{leaf = "recover", remnant = true, failing = {.Release_Config}, code = 1, expected = ALL},
+		{leaf = "unclean", unclean = true, failing = {.Release_Store}, code = 1, expected = ALL},
+	}
+	for row, index in rows {
+		destination, joined := child_of(parent, row.leaf, a)
+		if !testing.expect(t, joined) {return}
+		stale := ""
+		if row.remnant {
+			stale, joined = child_of(parent, stale_stage(row.leaf), a)
+			if !testing.expect(t, joined) {return}
+			stale_c, copied := c_of(stale, a)
+			if !testing.expect(t, copied && setup_mkdir({}, stale_c)) {return}
+		}
+		args := make([dynamic]string, a)
+		append(&args, "demo", "--destination", destination)
+		if row.source != "" {append(&args, "--source", row.source)}
+		run := Copy_Run {
+			root = {config = empty.config, store = empty.store} if row.empty else catalog_root,
+			args = args[:],
+			failing = row.failing,
+			retain = row.retain,
+			unclean = row.unclean,
+			expected = row.expected,
+		}
+		status, ended := captured_child({}, out_c, err_c, copy_child, &run)
+		if !testing.expectf(t, ended && posix.WIFEXITED(status), "row %d did not exit", index) {return}
+		code := int(posix.WEXITSTATUS(status))
+		if !testing.expectf(t, code != HARNESS_FAILED, "row %d: releases", index) {continue}
+		testing.expectf(t, code == row.code if row.code >= 0 else code != 0 && code < 125, "row %d: exit %d", index, code)
+		printed, out_error := os.read_entire_file(out_path, a)
+		said, err_error := os.read_entire_file(err_path, a)
+		if !testing.expect(t, out_error == nil && err_error == nil) {return}
+		line := strings.concatenate({destination, "\n"}, a)
+		testing.expectf(t, string(printed) == (line if row.printed else ""), "row %d: stdout %q", index, string(printed))
+		if row.remnant {
+			want := fmt.tprintf("recovery required: inspect %s\n%s", stale, CLEANUP)
+			testing.expectf(t, string(said) == want, "row %d: stderr %q", index, string(said))
+		} else if row.unclean {
+			prefix := fmt.tprintf("published %s but cleanup is incomplete at %s/.noko-copy-", destination, parent)
+			testing.expectf(t, strings.has_prefix(string(said), prefix) && strings.has_suffix(string(said), "\n" + CLEANUP), "row %d: stderr %q", index, string(said))
+		} else if !row.empty {
+			want, _ := strings.replace_all(row.diagnostic, "{}", destination, a)
+			testing.expectf(t, string(said) == want, "row %d: stderr %q", index, string(said))
+		}
+		// Committed bytes stay, whatever cleanup reported.
+		if row.printed || row.diagnostic == PUBLISHED_UNCLEAN || row.unclean {
+			bundle, bundle_ok := child_of(destination, "workflow.json", a)
+			if !testing.expect(t, bundle_ok) {return}
+			held, read_error := os.read_entire_file(bundle, a)
+			testing.expectf(t, read_error == nil && string(held) == IMPORT_SOURCE, "row %d: bundle", index)
+		}
+	}
+}
+
+// Releases for real. The call numbered close_at, or every stream release when
+// streams is set, then reports an error.
+@(private = "file")
+Walk_Fault :: struct {
+	close_at: int, // 1 based, 0 refuses none
+	streams:  bool,
+	closes:   int,
+	listings: int,
+	closed:   [64]i32,
+}
+
+@(private = "file")
+fault_walk_close :: proc(data: rawptr, fd: i32) -> bool {
+	f := (^Walk_Fault)(data)
+	if f.closes < len(f.closed) {f.closed[f.closes] = fd}
+	f.closes += 1
+	released := posix.close(posix.FD(fd)) == .OK
+	return released && f.closes != f.close_at
+}
+
+@(private = "file")
+fault_walk_closedir :: proc(data: rawptr, handle: posix.DIR) -> bool {
+	f := (^Walk_Fault)(data)
+	f.listings += 1
+	released := posix.closedir(handle) == .OK
+	return released && !f.streams
+}
+
+@(private = "file")
+refuse_walk :: proc(fault: ^Walk_Fault) {
+	walk_release = {fault, fault_walk_close, fault_walk_closedir}
+}
+
+// Each join and C copy of the walk fixture is refused alone, then each step on
+// disk fails. Nothing is written and nothing later runs.
+@(private = "file")
+unsafe_walk_paths_write_nothing :: proc(t: ^testing.T, tmp, inside: string) {
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+
+	setup :: proc(tmp: string, a: mem.Allocator, log: ^Setup_Log) -> bool {
+		home := private_fixture_dir(tmp, "noko-walk.XXXXXX", a, logging_disk(log)) or_return
+		_ = prepare_walk(home, a, logging_disk(log)) or_return
+		return true
+	}
+	for site in ([]string{"child_of", "c_of", "private_fixture_dir"}) {
+		refused := 0
+		for ordinal in 0 ..< 64 {
+			fail := Array_Fail{backing = a, procedure = site, refuse = ordinal}
+			log := Setup_Log{inside = inside}
+			ok := setup(tmp, {procedure = array_fail_proc, data = &fail}, &log)
+			if fail.seen <= ordinal {
+				testing.expectf(t, ok && log.temporaries == 1 && log.writes == 3 && log.escaped == 0, "%s: %d writes, %d outside", site, log.writes, log.escaped)
+				break
+			}
+			refused += 1
+			if !testing.expectf(t, !ok && log.writes == 0 && log.escaped == 0, "%s %d: %d writes", site, ordinal, log.writes) {break}
+			// The template is refused before any directory is made.
+			if site == "private_fixture_dir" {testing.expect_value(t, log.temporaries, 0)}
+		}
+		testing.expectf(t, refused > 0, "%s: nothing was refused", site)
+	}
+	for step in 1 ..= 4 {
+		log := Setup_Log{inside = inside, fail = step}
+		testing.expectf(t, !setup(tmp, a, &log), "step %d was accepted", step)
+		testing.expect_value(t, log.temporaries + log.writes, step)
+	}
+}
+
+@(test)
+walk_and_listing_release_errors_refuse_the_import :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	tmp := os.get_env_alloc("TMPDIR", a)
+	home, made := private_fixture_dir(tmp, "noko-walk.XXXXXX", a)
+	if !testing.expect(t, made) {return}
+	unsafe_walk_paths_write_nothing(t, tmp, home[:strings.last_index_byte(home, '/')])
+	walk, prepared := prepare_walk(home, a)
+	if !testing.expect(t, prepared) {return}
+	nested, leaf := walk.nested, walk.leaf
+	defer walk_release = {}
+
+	// How many releases a clean walk makes, one per parent.
+	clean: Walk_Fault
+	refuse_walk(&clean)
+	fd, _, ok := open_leaf_parent(leaf, a)
+	if !testing.expect(t, ok) {return}
+	testing.expect(t, posix.close(posix.FD(fd)) == .OK)
+	// Each fault below records one release more, so there must be room for it.
+	if !testing.expect(t, clean.closes > 0 && clean.closes < len(clean.closed)) {return}
+
+	for at in 1 ..= clean.closes {
+		fault := Walk_Fault{close_at = at}
+		refuse_walk(&fault)
+		refused, name, walked := open_leaf_parent(leaf, a)
+		testing.expect(t, !walked && refused == -1 && name == nil)
+		// The parent that failed and the child already opened, each once.
+		testing.expect_value(t, fault.closes, at + 1)
+		for released in fault.closed[:min(fault.closes, len(fault.closed))] {
+			st: posix.stat_t
+			testing.expect(t, posix.fstat(posix.FD(released), &st) != .OK)
+		}
+	}
+
+	walk_release = {}
+	directory := i32(posix.open(walk.nested_c, {.DIRECTORY, .CLOEXEC}))
+	if !testing.expect(t, directory >= 0) {return}
+	defer posix.close(posix.FD(directory))
+	names, listed := entry_names(directory, a)
+	testing.expect(t, listed && len(names) == 2 && names[0] == "a.json" && names[1] == "b.json")
+	broken := Walk_Fault{streams = true}
+	refuse_walk(&broken)
+	names, listed = entry_names(directory, a)
+	testing.expect(t, !listed && names == nil)
+	testing.expect_value(t, broken.listings, 1)
+	st: posix.stat_t
+	testing.expect(t, posix.fstat(posix.FD(directory), &st) == .OK)
+
+	// Neither failure reaches the catalog.
+	root: Import_Root
+	for fault in ([]Walk_Fault{{close_at = 1}, {streams = true}}) {
+		injected := fault
+		refuse_walk(&injected)
+		reply, diagnostic, code := workflow_import({paths = []string{nested}}, a, acquire_import_root, &root)
+		testing.expect_value(t, code, 1)
+		testing.expect_value(t, reply, "")
+		testing.expect(t, diagnostic != "")
+		testing.expect_value(t, root.acquired, 0)
+	}
 }

@@ -39,6 +39,9 @@ ENOTDIR :: 20
 RENAME_EXCL :: 4
 @(private)
 TEMP_ATTEMPTS :: 8
+// Fresh opens of one admission while other writers replace the file.
+@(private)
+ADMIT_ATTEMPTS :: 4
 
 // Root owned system links that Darwin places in front of temporary trees.
 @(private)
@@ -167,7 +170,12 @@ read_bounded :: proc(fd: i32, limit: int, allocator: mem.Allocator) -> (data: []
 			return nil, false
 		}
 		if n == 0 {break}
-		append(&out, ..chunk[:n])
+		// A short append would leave a prefix that can parse as a whole file.
+		added, append_err := append(&out, ..chunk[:n])
+		if append_err != nil || added != n {
+			delete(out)
+			return nil, false
+		}
 	}
 	return out[:], true
 }
@@ -217,6 +225,11 @@ absent_admission :: proc(home: string, allocator: mem.Allocator) -> Admission {
 
 // Stage B admission of the located file. Nothing is created.
 admit_config :: proc(location: Location, home: string, allocator: mem.Allocator) -> Admission {
+	return admit_config_hooked(location, home, {}, allocator)
+}
+
+@(private)
+admit_config_hooked :: proc(location: Location, home: string, hook: Write_Hook, allocator: mem.Allocator) -> Admission {
 	refuse := refused_admission
 	named, lerr := lstat_path(location.path, allocator)
 	if lerr == ENOENT || lerr == ENOTDIR {return absent_admission(home, allocator)}
@@ -230,33 +243,58 @@ admit_config :: proc(location: Location, home: string, allocator: mem.Allocator)
 	if werr == .Symlink {return refuse(.Symlink_Or_Hardlink, "a parent directory is a symbolic link")}
 	if werr != .None {return refuse(.Unreadable, "parent directory cannot be opened")}
 	defer close_fd(dir)
-	return admit_leaf(dir, leaf, home, allocator)
+	return admit_leaf(dir, leaf, home, hook, allocator)
 }
 
-// Admit the file named leaf below an already opened parent directory.
+// Admit the file named leaf below an already opened parent directory. A writer
+// that renames a new file over the name between the open and the inspection
+// leaves the opened one without any name: that is not a hard link, so the name
+// is opened again, a bounded number of times.
 @(private)
-admit_leaf :: proc(dir: i32, leaf: cstring, home: string, allocator: mem.Allocator) -> Admission {
-	fd := i32(posix.openat(posix.FD(dir), leaf, {.NOFOLLOW, .NONBLOCK, .CLOEXEC}))
-	if fd < 0 {return refused_admission(.Unreadable, "configuration file cannot be opened")}
+admit_leaf :: proc(dir: i32, leaf: cstring, home: string, hook: Write_Hook, allocator: mem.Allocator) -> Admission {
+	for _ in 0 ..< ADMIT_ATTEMPTS {
+		fd := i32(posix.openat(posix.FD(dir), leaf, {.NOFOLLOW, .NONBLOCK, .CLOEXEC}))
+		if fd < 0 {return refused_admission(.Unreadable, "configuration file cannot be opened")}
+		reach(hook, .Opened)
+		admission, replaced := admit_opened(dir, leaf, fd, home, allocator)
+		close_fd(fd)
+		if !replaced {return admission}
+	}
+	return refused_admission(.Unreadable, "configuration file is being replaced by another writer; try again")
+}
+
+// Inspect and read the opened file. replaced asks for a fresh open.
+@(private)
+admit_opened :: proc(dir: i32, leaf: cstring, fd: i32, home: string, allocator: mem.Allocator) -> (admission: Admission, replaced: bool) {
 	refuse := refused_admission
-	defer close_fd(fd)
 	s: posix.stat_t
-	if posix.fstat(posix.FD(fd), &s) != .OK {return refuse(.Unreadable, "configuration file cannot be inspected")}
+	if posix.fstat(posix.FD(fd), &s) != .OK {return refuse(.Unreadable, "configuration file cannot be inspected"), false}
 	m := meta_of(s)
+	if m.mode & TYPE_MASK == TYPE_REGULAR && m.links == 0 {
+		// Retried only when the name now holds another file.
+		named: posix.stat_t
+		if posix.fstatat(posix.FD(dir), leaf, &named, {.SYMLINK_NOFOLLOW}) != .OK {
+			return refuse(.Unreadable, "configuration file was removed while it was read"), false
+		}
+		if meta_of(named).mode & TYPE_MASK == TYPE_LINK {
+			return refuse(.Symlink_Or_Hardlink, "configuration path must not be a symbolic link"), false
+		}
+		return {}, true
+	}
 	if m.mode & TYPE_MASK != TYPE_REGULAR || m.links != 1 {
-		return refuse(.Symlink_Or_Hardlink, "configuration must be a single-link regular file")
+		return refuse(.Symlink_Or_Hardlink, "configuration must be a single-link regular file"), false
 	}
 	if m.uid != u32(posix.geteuid()) || m.mode & 0o7777 != 0o600 {
-		return refuse(.Insecure_Permissions, "configuration must be owned by the current user with mode 0600")
+		return refuse(.Insecure_Permissions, "configuration must be owned by the current user with mode 0600"), false
 	}
-	if m.size > MAX_CONFIG_BYTES {return refuse(.Unreadable, "configuration file is larger than 1 MiB")}
+	if m.size > MAX_CONFIG_BYTES {return refuse(.Unreadable, "configuration file is larger than 1 MiB"), false}
 	data, rok := read_bounded(fd, MAX_CONFIG_BYTES, allocator)
-	if !rok || len(data) > MAX_CONFIG_BYTES {return refuse(.Unreadable, "configuration file cannot be read within 1 MiB")}
+	if !rok || len(data) > MAX_CONFIG_BYTES {return refuse(.Unreadable, "configuration file cannot be read within 1 MiB"), false}
 	text := string(data)
-	if !utf8.valid_string(text) {return refuse(.Invalid_Utf8, "configuration file is not valid UTF-8")}
+	if !utf8.valid_string(text) {return refuse(.Invalid_Utf8, "configuration file is not valid UTF-8"), false}
 	config, root, error := parse_and_validate_toml(text, home, allocator)
-	if error.kind != .None {return refuse(error.kind, error.message)}
-	return {state = .Valid, config = config, text = text, root = root, present = true}
+	if error.kind != .None {return refuse(error.kind, error.message), false}
+	return {state = .Valid, config = config, text = text, root = root, present = true}, false
 }
 
 @(private)
@@ -361,9 +399,10 @@ publish_guarded :: proc(dir: i32, leaf: cstring, content: string, force: bool, h
 	return .None
 }
 
-// Points where a test can hold one writer while another acts.
+// Points where a test can hold one reader or writer while another acts.
 @(private)
 Write_Stage :: enum u8 {
+	Opened, // a reader holds the file open, nothing about it is inspected yet
 	Admitted, // the edit passed preflight, nothing is locked or created
 	Contended, // another writer holds the parent guard
 	Locked, // the guard is held, the target is not yet replaced
@@ -406,7 +445,7 @@ set_config_key_hooked :: proc(location: Location, home, key, value: string, hook
 		if meta_of(named).mode & TYPE_MASK == TYPE_LINK {
 			current = refused_admission(.Symlink_Or_Hardlink, "configuration path must not be a symbolic link")
 		} else {
-			current = admit_leaf(dir, leaf, home, allocator)
+			current = admit_leaf(dir, leaf, home, hook, allocator)
 		}
 	} else if ct_errno()^ == ENOENT {
 		current = absent_admission(home, allocator)

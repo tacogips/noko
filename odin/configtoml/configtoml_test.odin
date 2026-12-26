@@ -217,6 +217,81 @@ admission_reads_only_private_single_files :: proc(t: ^testing.T) {
 	testing.expect(t, posix.link(path, cstr(&f, f.home, "/.config/noko/alias")) == .OK)
 	testing.expect_value(t, admit_config(f.location, f.home, a).error.kind, Admission_Kind.Symlink_Or_Hardlink)
 	testing.expect_value(t, write_config_atomic(f.location, "", true, a), Write_Error.Inadmissible_Target)
+
+	replaced_reads_are_complete_or_contended(t)
+}
+
+// A change made right after a reader opened the file, before it inspects it.
+@(private = "file")
+Swap :: enum u8 {
+	Once, // one atomic replacement
+	Always, // a replacement on every attempt
+	Hard_Link, // a second name for the open file
+	Symlink, // the name becomes a symbolic link
+	Unsafe, // a replacement another user could read
+}
+
+@(private = "file")
+Swapper :: struct {
+	t:    ^testing.T, // lifetime: the running test
+	f:    ^Fixture, // lifetime: the fixture of the running test
+	swap: Swap,
+	hits: int,
+}
+
+@(private = "file")
+NEW_DOCUMENT :: "[tools]\ngit_executable = '/usr/bin/true'\n"
+
+@(private = "file")
+swap_hook :: proc(data: rawptr, stage: Write_Stage) {
+	if stage != .Opened {return}
+	s := cast(^Swapper)data
+	s.hits += 1
+	a := s.f.allocator
+	path := cstr(s.f, s.f.location.path)
+	switch s.swap {
+	case .Once:
+		if s.hits == 1 {testing.expect_value(s.t, write_config_atomic(s.f.location, NEW_DOCUMENT, true, a), Write_Error.None)}
+	case .Always:
+		testing.expect_value(s.t, write_config_atomic(s.f.location, NEW_DOCUMENT, true, a), Write_Error.None)
+	case .Hard_Link:
+		testing.expect(s.t, posix.link(path, cstr(s.f, s.f.home, "/.config/noko/alias")) == .OK)
+	case .Symlink:
+		put_file(s.t, s.f, cstr(s.f, s.f.home, "/target"), NEW_DOCUMENT)
+		testing.expect(s.t, posix.unlink(path) == .OK)
+		testing.expect(s.t, posix.symlink(cstr(s.f, s.f.home, "/target"), path) == .OK)
+	case .Unsafe:
+		if s.hits == 1 {put_file(s.t, s.f, path, NEW_DOCUMENT, 0o644)}
+	}
+}
+
+@(private = "file")
+replaced_reads_are_complete_or_contended :: proc(t: ^testing.T) {
+	for swap in Swap {
+		f: Fixture
+		if !fixture_open(t, &f) {return}
+		defer fixture_close(&f)
+		a := f.allocator
+		testing.expect_value(t, write_config_atomic(f.location, "[media.tools]\nold = 'yes'\n", false, a), Write_Error.None)
+		s := Swapper{t = t, f = &f, swap = swap}
+		got := admit_config_hooked(f.location, f.home, {&s, swap_hook}, a)
+		switch swap {
+		case .Once:
+			testing.expect_value(t, s.hits, 2)
+			testing.expect_value(t, got.state, Admission_State.Valid)
+			testing.expect_value(t, got.text, NEW_DOCUMENT)
+		case .Always:
+			testing.expect_value(t, s.hits, ADMIT_ATTEMPTS)
+			testing.expect_value(t, got.error.kind, Admission_Kind.Unreadable)
+			testing.expect(t, strings.contains(got.error.message, "replaced by another writer"))
+		case .Hard_Link, .Symlink:
+			testing.expect_value(t, s.hits, 1)
+			testing.expect_value(t, got.error.kind, Admission_Kind.Symlink_Or_Hardlink)
+		case .Unsafe:
+			testing.expect_value(t, s.hits, 2)
+			testing.expect_value(t, got.error.kind, Admission_Kind.Insecure_Permissions)
+		}
+	}
 }
 
 @(test)
@@ -270,6 +345,67 @@ set_edits_one_key_and_validates_before_writing :: proc(t: ^testing.T) {
 	guard_covers_publication_and_sync(t, init = false)
 	guard_covers_publication_and_sync(t, init = true)
 	refusals_create_nothing(t)
+	short_read_growth_publishes_nothing(t)
+}
+
+// Refuses the growth past the first read chunk once armed.
+@(private = "file")
+Growth_Fault :: struct {
+	backing:  mem.Allocator,
+	armed:    bool,
+	hits:     int,
+	renames:  int,
+}
+
+@(private = "file")
+growth_fault_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	fault := cast(^Growth_Fault)data
+	if fault.armed && (mode == .Resize || mode == .Resize_Non_Zeroed) && old_size == 16 * 1024 && size > old_size {
+		fault.hits += 1
+		return nil, .Out_Of_Memory
+	}
+	return fault.backing.procedure(fault.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+// The preflight succeeds; only the read under the guard meets the fault.
+@(private = "file")
+arm_growth_fault :: proc(data: rawptr, stage: Write_Stage) {
+	fault := cast(^Growth_Fault)data
+	#partial switch stage {
+	case .Admitted:
+		fault.armed = true
+	case .Renamed:
+		fault.renames += 1
+	}
+}
+
+@(private = "file")
+short_read_growth_publishes_nothing :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {return}
+	defer fixture_close(&f)
+	a := f.allocator
+	// Exactly one read chunk of valid TOML, then a later key that a cut would lose.
+	head := "[media.tools]\n"
+	comment := strings.concatenate({"#", strings.repeat("p", 16 * 1024 - len(head) - 2, a), "\n"}, a)
+	prefix := strings.concatenate({head, comment}, a)
+	testing.expect_value(t, len(prefix), 16 * 1024)
+	original := strings.concatenate({prefix, "[tools]\ngit_executable = '/usr/bin/git'\n"}, a)
+	testing.expect_value(t, write_config_atomic(f.location, original, false, a), Write_Error.None)
+
+	fault := Growth_Fault{backing = a}
+	faulty := mem.Allocator{growth_fault_proc, &fault}
+	r := set_config_key_hooked(f.location, f.home, "tools.voice_helper_path", "/usr/bin/say", {&fault, arm_growth_fault}, faulty)
+	testing.expect_value(t, fault.hits, 1)
+	testing.expect_value(t, r.status, Set_Status.Corrupt_Existing)
+	testing.expect_value(t, fault.renames, 0)
+	testing.expect_value(t, admit_config(f.location, f.home, a).text, original)
+
+	healthy := set_config_key(f.location, f.home, "tools.voice_helper_path", "/usr/bin/say", a)
+	testing.expect_value(t, healthy.status, Set_Status.Updated)
+	after := admit_config(f.location, f.home, a)
+	testing.expect(t, strings.contains(after.text, "git_executable = \"/usr/bin/git\""))
+	testing.expect(t, strings.contains(after.text, "voice_helper_path = \"/usr/bin/say\""))
 }
 
 // A second writer with its own opens and allocator, run while the first is held.
