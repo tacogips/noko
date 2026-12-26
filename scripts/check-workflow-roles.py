@@ -235,7 +235,7 @@ def check(pkg, workflows=Path(".riela/workflows")):
     print(f"{pkg} workflow roles and audit order verified")
 
 
-SOL_ARGS = ["-c", 'service_tier="ultrafast"']
+COMPLETION_CODEX_ARGS = ["--disable", "fast_mode", "--disable", "ultrafast_mode"]
 COMPLETION = {
     "noko-completion-plan": {"plan": "gpt-6.3-astra"},
     "noko-completion-slice": {"design": "gpt-6.3-astra", "design-review": "claude-opus-5-6",
@@ -267,7 +267,7 @@ def check_completion(label, workflows):
         key = "codexAdditionalArgs" if codex else "claudeAdditionalArgs"
         require(node["executionBackend"] == ("codex-agent" if codex else "claude-code-agent"), f"{label} {name} backend")
         variables = node.get("variables", {})
-        expected = SOL_ARGS if node["model"] == "gpt-6.2-sol" else []
+        expected = COMPLETION_CODEX_ARGS if codex else []
         require(node["effort"] == "medium" and variables.get(key) == expected,
                 f"{label} {name} effort or arguments")
         require(not (FOREIGN_KEYS | ARG_KEYS) & set(node), f"{label} {name} misplaced arguments")
