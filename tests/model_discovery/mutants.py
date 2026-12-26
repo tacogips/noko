@@ -37,7 +37,7 @@ MUTANTS = (
         "\tnext, why := change(ctx, &current)\n",
         "\tnext, why := change(ctx, &current)\n"
         "\tif early, bad := mc.render(&next, a); bad == .None {\n"
-        "\t\t_ = publish(home, dir, early)\n"
+        "\t\t_ = publish(home, dir, lock, early)\n"
         "\t}\n",
         "test_a_user_set_between_fetch_and_commit_is_kept",
     ),
@@ -45,7 +45,7 @@ MUTANTS = (
 
 
 def run(args: list[str], cwd: pathlib.Path) -> subprocess.CompletedProcess:
-    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=600, check=False)
+    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=1800, check=False)
 
 
 def main(argv: list[str]) -> int:

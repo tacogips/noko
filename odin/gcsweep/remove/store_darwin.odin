@@ -65,6 +65,8 @@ Pass :: struct {
 	results_listed:      [dynamic]gs.Protected_Family,
 	messages_listed:     [dynamic]gs.Protected_Family,
 	skipped:             [dynamic]gs.Skipped_Artifact,
+	// Preview only: the sessions an apply would retire before its message pass.
+	retired:             [dynamic]gs.Session,
 	stopped:             bool, // a fault hook ended the run
 }
 
@@ -161,6 +163,40 @@ resume_pending :: proc(p: ^Pass) -> (attempted: int, ok: bool) {
 		case .Incomplete: attempted += 1
 		case .Kept:
 		}
+	}
+	return attempted, true
+}
+
+// Whether clean_artifact would spend an attempt on id. Nothing is removed.
+@(private)
+artifact_would_go :: proc(p: ^Pass, id: string, allocator: mem.Allocator) -> bool {
+	root, device, state := open_artifact_root(p.r.artifact_root)
+	if state == .Absent {return true}
+	if state != .Owned {return false}
+	defer gsl.close_fd(root)
+	directory, kind, _ := classify(root, device, id, p.store_dir, p.r.default_layout, allocator)
+	switch kind {
+	case .Absent: return true
+	case .Kept, .Refused: return false
+	case .Owned:
+	}
+	gsl.close_fd(directory)
+	return true
+}
+
+// The attempts resume_pending would take from the results budget, for a preview.
+// It takes no lock and changes nothing.
+@(private)
+pending_attempts :: proc(p: ^Pass) -> (attempted: int, ok: bool) {
+	if .Tombstones not_in p.schema.tables {return 0, true}
+	ids := pending_of_root(p) or_return
+	for id in ids {
+		if attempted >= gs.FAMILY_WORK_LIMIT {break}
+		if !sc.session_id_ok(id) {continue}
+		stored := one_integer(&p.w.db, "SELECT count(*) FROM workflow_runtime_snapshots WHERE session_id=?1", {id}) or_return
+		if stored != 0 {continue}
+		if artifact_would_go(p, id, virtual.arena_allocator(p.family)) {attempted += 1}
+		virtual.arena_free_all(p.family)
 	}
 	return attempted, true
 }
@@ -377,6 +413,10 @@ read_facts :: proc(p: ^Pass, kind: gs.Byte_Kind) -> (sessions: [dynamic]gs.Sessi
 @(private)
 category :: proc(p: ^Pass, kind: gs.Byte_Kind, budget: int) -> gs.Store_State {
 	sessions, links, state := read_facts(p, kind)
+	// A preview plans the messages the results of an apply would leave behind.
+	if state == .Ok && kind == .Messages && p.r.mode != .Apply {
+		state = project_retired(&p.w.db, p.schema, p.retired[:], &sessions, &links, p.scratch)
+	}
 	if state != .Ok {return .Unsupported if state == .Invalid else .Failed}
 	rules := gs.Family_Rules {
 		limits = p.r.results if kind == .Results else p.r.messages,
@@ -399,10 +439,17 @@ category :: proc(p: ^Pass, kind: gs.Byte_Kind, budget: int) -> gs.Store_State {
 	if p.r.mode != .Apply {
 		// A preview lists what a live run would keep of the selected families.
 		if kind == .Results {
+			retiring := 0
 			for f in planned.families {
 				if !f.selected {continue}
+				// An apply retires at most budget families, in this order.
+				retires := retiring < budget
+				retiring += 1
 				for position in planned.order[f.first:f.first + f.count] {
 					if !preview_artifact(p, sessions[position].id, p.r.artifact_root) {return .Failed}
+					if retires && p.r.independent {
+						if _, err := append(&p.retired, sessions[position]); err != nil {return .Failed}
+					}
 				}
 			}
 		}
@@ -673,6 +720,10 @@ store_pass :: proc(p: ^Pass) -> gs.Store_State {
 		resumed, ok := resume_pending(p)
 		if !ok {return .Failed}
 		attempted = resumed
+	} else if results {
+		spent, ok := pending_attempts(p)
+		if !ok {return .Failed}
+		attempted = spent
 	}
 	if results {
 		state := category(p, .Results, max(gs.FAMILY_WORK_LIMIT - attempted, 0))
@@ -711,6 +762,7 @@ run_store :: proc(r: Store_Request, allocator: mem.Allocator) -> (out: gs.Store_
 	p.results_listed.allocator = p.scratch
 	p.messages_listed.allocator = p.scratch
 	p.skipped.allocator = p.scratch
+	p.retired.allocator = p.scratch
 	state := store_pass(&p)
 	// What was committed before a failure is reported.
 	families, families_ok := publish_families(&p, p.results_listed[:])

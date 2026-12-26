@@ -28,8 +28,11 @@ VERSION_RESTORE_REASON :: "CLI restore"
 EXPORT_STAGE_PREFIX :: ".noko-export-"
 @(private = "file")
 RENAME_SWAP_FLAG :: 0x2
-@(private = "file")
+@(private)
 RENAME_EXCL_FLAG :: 0x4
+// The bundle's name inside the private staging directory.
+@(private = "file")
+BUNDLE_STAGE :: "bundle"
 
 foreign import definition_cli_system "system:System"
 
@@ -86,6 +89,11 @@ storage_fail :: proc(err: catalog.Error, name: string) -> int {
 
 @(private = "file")
 definition_cli_print :: proc(command: dc.Command, value: dc.Value, a: mem.Allocator) -> int {
+	return 0 if pdfcli.write_all(.Out, definition_cli_render(command, value, a)) else 1
+}
+
+// The text one reply prints. lifetime: the result lives in `a`.
+definition_cli_render :: proc(command: dc.Command, value: dc.Value, a: mem.Allocator) -> string {
 	value := value
 	if .Dry_Run in command.given && value.kind == .Object {
 		dc.set(&value, "dryRun", dc.bool_value(true))
@@ -123,7 +131,92 @@ definition_cli_print :: proc(command: dc.Command, value: dc.Value, a: mem.Alloca
 			strings.write_byte(&out, '\n')
 		}
 	}
-	return 0 if pdfcli.write_all(.Out, strings.to_string(out)) else 1
+	return strings.to_string(out)
+}
+
+// The whole text of one export reply, or false when any allocation for it was
+// lost: a dropped field or a cut text is never printed. lifetime: `a` owns it.
+export_text :: proc(command: dc.Command, printed: string, a: mem.Allocator) -> (string, bool) {
+	latch: Typed_Latch
+	checked := typed_latch(&latch, a)
+	reply, whole := export_reply(printed, .Dry_Run in command.given, checked)
+	if !whole {
+		return "", false
+	}
+	text := definition_cli_render(command, reply, checked)
+	if latch.failed || text == "" {
+		return "", false
+	}
+	return text, true
+}
+
+// Publishes one export and returns the reply to print, whose destination keeps
+// the caller's spelling. The destination and the reply exist before anything is
+// staged, so no failure after a publication is left to report them.
+// lifetime: reply lives in `a`.
+export_definition :: proc(
+	root: catalog.Verified_Root,
+	cwd, target, source: string,
+	overwrite: bool,
+	command: dc.Command,
+	a: mem.Allocator,
+	files := File_Write{},
+) -> (reply: string, diagnostic: string) {
+	spelled, destination, valid := definition_cli_paths(cwd, target, a)
+	if !valid {
+		return "", "invalid export destination"
+	}
+	text, prepared := export_text(command, spelled, a)
+	if !prepared {
+		return "", "cannot build the export reply; nothing was written"
+	}
+	if failed := publish_export(root, destination, source, overwrite, .Dry_Run in command.given, a, files); failed != "" {
+		return "", failed
+	}
+	return text, ""
+}
+
+// The export branch of the command: one stdout write after a successful
+// publication or preview, or the diagnostic on stderr and nothing on stdout.
+export_command :: proc(
+	root: catalog.Verified_Root,
+	cwd, target, source: string,
+	overwrite: bool,
+	command: dc.Command,
+	a: mem.Allocator,
+	files := File_Write{},
+	output := Command_Output{},
+) -> int {
+	reply, diagnostic := export_definition(root, cwd, target, source, overwrite, command, a, files)
+	if diagnostic != "" {
+		_ = command_write(output, .Err, diagnostic)
+		_ = command_write(output, .Err, "\n")
+		return 1
+	}
+	return 0 if command_write(output, .Out, reply) else 1
+}
+
+// The object of one export reply. Its storage, with room for the preview marker,
+// is reserved before anything is inserted: dc.set inserts the key and the value
+// separately, and a refused growth of one would leave them unpaired.
+// lifetime: the reply lives in `a`.
+@(private = "file")
+export_reply :: proc(printed: string, preview: bool, a: mem.Allocator) -> (dc.Value, bool) {
+	files := dc.array_value(a)
+	out := dc.object_value(a)
+	fields := 3 if preview else 2
+	if reserve(&files.items, 1) != nil || reserve(&out.keys, fields) != nil || reserve(&out.items, fields) != nil {
+		return {}, false
+	}
+	if n, err := append(&files.items, dc.string_value(dc.SOURCE_FILE)); n != 1 || err != nil {
+		return {}, false
+	}
+	dc.set(&out, "destination", dc.string_value(printed))
+	dc.set(&out, "files", files)
+	if len(out.keys) != 2 || len(out.items) != 2 {
+		return {}, false
+	}
+	return out, true
 }
 
 @(private = "file")
@@ -173,27 +266,50 @@ integer :: proc(text: string, signed: bool) -> (i64, string) {
 // Absolute form against the working directory. Empty and dot parts collapse
 // and a parent reference is refused.
 definition_cli_path :: proc(cwd, path: string, a: mem.Allocator) -> (string, bool) {
+	_, clean, ok := definition_cli_paths(cwd, path, a)
+	return clean, ok
+}
+
+// Both absolute forms of path: `spelled` keeps the caller's spelling below the
+// working directory, `clean` is definition_cli_path. lifetime: each borrows
+// from path or lives in `a`.
+@(private)
+definition_cli_paths :: proc(cwd, path: string, a: mem.Allocator) -> (spelled, clean: string, ok: bool) {
 	if len(path) == 0 {
-		return "", false
+		return
 	}
 	full := path
 	if path[0] != '/' {
-		full = strings.concatenate({cwd, "/", path}, a)
+		// Without a working directory a relative path would start at the root.
+		if len(cwd) == 0 || cwd[0] != '/' {
+			return
+		}
+		joined, err := strings.concatenate({cwd, "/", path}, a)
+		if err != nil || len(joined) != len(cwd) + 1 + len(path) {
+			return
+		}
+		full = joined
 	}
-	b := strings.builder_make(a)
+	// A builder without its first buffer would grow from another allocator.
+	b, build_error := strings.builder_make(a)
+	if build_error != nil {
+		return
+	}
 	rest := full
 	for part in strings.split_iterator(&rest, "/") {
 		if part == "" || part == "." {
 			continue
 		}
 		if part == ".." || len(part) > 255 || strings.index_byte(part, 0) >= 0 {
-			return "", false
+			return
 		}
-		strings.write_byte(&b, '/')
-		strings.write_string(&b, part)
+		// A write that got no memory would name a different, shorter path.
+		if strings.write_byte(&b, '/') != 1 || strings.write_string(&b, part) != len(part) {
+			return
+		}
 	}
 	out := strings.to_string(b)
-	return out, len(out) > 1 && len(out) <= CATALOG_PATH_MAX
+	return full, out, len(out) > 1 && len(out) <= CATALOG_PATH_MAX
 }
 
 @(private = "file")
@@ -202,7 +318,8 @@ working_directory :: proc(a: mem.Allocator) -> (string, bool) {
 	if posix.getcwd(raw_data(buf[:]), len(buf)) == nil {
 		return "", false
 	}
-	return strings.clone_from_cstring(cstring(raw_data(buf[:])), a), true
+	cwd, err := strings.clone_from_cstring(cstring(raw_data(buf[:])), a)
+	return cwd, err == nil && len(cwd) > 0
 }
 
 // A bounded regular local file without any link on its way.
@@ -225,6 +342,16 @@ is_catalog_directory :: proc(root: catalog.Verified_Root, st: posix.stat_t) -> b
 	return (device == root.device && inode == root.inode) || (device == root.config_device && inode == root.config_inode)
 }
 
+// A whole NUL terminated copy of one name, or nothing.
+@(private = "file")
+copied_name :: proc(text: string, a: mem.Allocator) -> (cstring, bool) {
+	out, err := strings.clone_to_cstring(text, a)
+	if err != nil || out == nil || len(out) != len(text) {
+		return nil, false
+	}
+	return out, true
+}
+
 // Open one existing directory below the root without following links. A
 // catalog directory anywhere on the way is refused.
 @(private = "file")
@@ -238,7 +365,12 @@ open_parent :: proc(root: catalog.Verified_Root, path: string, a: mem.Allocator)
 		if part == "" {
 			continue
 		}
-		next := i32(posix.openat(posix.FD(fd), strings.clone_to_cstring(part, a), {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
+		c_part, copied := copied_name(part, a)
+		if !copied {
+			_ = posix.close(posix.FD(fd))
+			return -1, false
+		}
+		next := i32(posix.openat(posix.FD(fd), c_part, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
 		_ = posix.close(posix.FD(fd))
 		fd = next
 		st: posix.stat_t
@@ -281,32 +413,48 @@ replaceable :: proc(dir: i32) -> bool {
 	}
 }
 
-@(private)
-write_new_file :: proc(dir: i32, name: cstring, bytes: []u8) -> bool {
-	fd := posix.openat(posix.FD(dir), name, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
-	if fd < 0 {
-		return false
+// Removes the previous bundle that an exchange moved into the private directory:
+// only the directory that was checked, and in it only the document that was
+// checked. Anything else stays.
+@(private = "file")
+dispose_previous :: proc(holder: i32, previous, document: New_File, name: cstring, files: File_Write) {
+	old := i32(posix.openat(posix.FD(holder), BUNDLE_STAGE, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
+	if old < 0 {
+		return
 	}
-	rest := bytes
-	for len(rest) > 0 {
-		n := posix.write(fd, raw_data(rest), uint(len(rest)))
-		if n <= 0 {
-			break
-		}
-		rest = rest[n:]
+	defer _ = posix.close(posix.FD(old))
+	st: posix.stat_t
+	if posix.fstat(posix.FD(old), &st) != .OK || u64(st.st_dev) != previous.device || u64(st.st_ino) != previous.inode {
+		return
 	}
-	synced := posix.fsync(fd) == .OK
-	closed := posix.close(fd) == .OK
-	return len(rest) == 0 && synced && closed
+	_ = remove_new_file(old, name, document, files)
+	// Removing a directory fails while it holds anything.
+	if still_at(holder, BUNDLE_STAGE, previous) {
+		_ = posix.unlinkat(posix.FD(holder), BUNDLE_STAGE, {.REMOVEDIR})
+	}
 }
 
-// Stage a complete sibling directory and publish it in one rename. With
-// overwrite the two directories are exchanged, so the destination never
-// disappears. The diagnostic is empty on success.
-@(private = "file")
-publish_export :: proc(root: catalog.Verified_Root, destination, source: string, overwrite, dry_run: bool, a: mem.Allocator) -> string {
+// Stage a complete bundle in a private sibling directory and publish it in one
+// rename. With overwrite the two directories are exchanged, so the destination
+// never disappears. The diagnostic is empty on success.
+@(private)
+publish_export :: proc(
+	root: catalog.Verified_Root,
+	destination, source: string,
+	overwrite, dry_run: bool,
+	a: mem.Allocator,
+	files := File_Write{},
+) -> string {
 	slash := strings.last_index_byte(destination, '/')
-	leaf := strings.clone_to_cstring(destination[slash + 1:], a)
+	// A lost or malformed destination has no parent and name to slice.
+	if slash < 0 || destination[0] != '/' || slash == len(destination) - 1 {
+		return "invalid export destination"
+	}
+	leaf, copied := copied_name(destination[slash + 1:], a)
+	if !copied {
+		return "export filesystem error: out of memory"
+	}
+	name: cstring = dc.SOURCE_FILE
 	parent, opened := open_parent(root, destination[:slash], a)
 	if !opened {
 		return "invalid export destination"
@@ -314,6 +462,8 @@ publish_export :: proc(root: catalog.Verified_Root, destination, source: string,
 	defer _ = posix.close(posix.FD(parent))
 	st: posix.stat_t
 	exists := posix.fstatat(posix.FD(parent), leaf, &st, {.SYMLINK_NOFOLLOW}) == .OK
+	// The bundle that may be exchanged away, as it was checked.
+	previous, document: New_File
 	if exists {
 		if !overwrite {
 			return "export filesystem error: destination already exists"
@@ -327,41 +477,52 @@ publish_export :: proc(root: catalog.Verified_Root, destination, source: string,
 		if posix.fstat(posix.FD(existing), &current) != .OK || is_catalog_directory(root, current) || !replaceable(existing) {
 			return "unsafe export overwrite target"
 		}
+		previous = {owned = true, device = u64(current.st_dev), inode = u64(current.st_ino)}
+		held: posix.stat_t
+		if posix.fstatat(posix.FD(existing), name, &held, {.SYMLINK_NOFOLLOW}) == .OK {
+			document = {owned = true, device = u64(held.st_dev), inode = u64(held.st_ino)}
+		}
 	}
 	if dry_run {
 		return ""
 	}
-	nonce: [8]u8
-	crypto.rand_bytes(nonce[:])
-	hex := "0123456789abcdef"
-	suffix: [16]u8
-	for value, i in nonce {
-		suffix[2 * i], suffix[2 * i + 1] = hex[value >> 4], hex[value & 15]
-	}
-	stage := strings.clone_to_cstring(strings.concatenate({EXPORT_STAGE_PREFIX, string(suffix[:])}, a), a)
-	if posix.mkdirat(posix.FD(parent), stage, {.IRUSR, .IWUSR, .IXUSR}) != .OK {
+	holder, holding := private_dir_open(parent, EXPORT_STAGE_PREFIX, files)
+	if !holding {
 		return "export filesystem error: cannot create staging directory"
 	}
-	name := strings.clone_to_cstring(dc.SOURCE_FILE, a)
-	staged := i32(posix.openat(posix.FD(parent), stage, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
 	published := false
-	if staged >= 0 {
-		if write_new_file(staged, name, transmute([]u8)source) && posix.fsync(posix.FD(staged)) == .OK {
-			flag: u32 = RENAME_SWAP_FLAG if exists else RENAME_EXCL_FLAG
-			published = dc_renameatx(parent, stage, parent, leaf, flag) == 0
+	if posix.mkdirat(posix.FD(holder.fd), BUNDLE_STAGE, {.IRUSR, .IWUSR, .IXUSR}) == .OK {
+		staged := i32(posix.openat(posix.FD(holder.fd), BUNDLE_STAGE, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
+		made: posix.stat_t
+		if staged >= 0 && posix.fstat(posix.FD(staged), &made) == .OK {
+			bundle := New_File{owned = true, device = u64(made.st_dev), inode = u64(made.st_ino)}
+			file, complete := create_new_file(staged, name, transmute([]u8)source, files)
+			if complete && posix.fsync(posix.FD(staged)) == .OK {
+				if files.publish != nil {
+					files.publish(files.data, holder.fd, BUNDLE_STAGE)
+				}
+				if still_at(holder.fd, BUNDLE_STAGE, bundle) && still_at(staged, name, file) {
+					flag: u32 = RENAME_SWAP_FLAG if exists else RENAME_EXCL_FLAG
+					published = dc_renameatx(holder.fd, BUNDLE_STAGE, parent, leaf, flag) == 0
+				}
+			}
+			if !published {
+				_ = remove_new_file(staged, name, file, files)
+				if still_at(holder.fd, BUNDLE_STAGE, bundle) {
+					_ = posix.unlinkat(posix.FD(holder.fd), BUNDLE_STAGE, {.REMOVEDIR})
+				}
+			}
 		}
-		_ = posix.close(posix.FD(staged))
+		if staged >= 0 {
+			_ = posix.close(posix.FD(staged))
+		}
 	}
-	// After an exchange the stage name holds the replaced directory.
-	if !published || exists {
-		old := i32(posix.openat(posix.FD(parent), stage, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
-		if old >= 0 {
-			_ = posix.unlinkat(posix.FD(old), name, {})
-			_ = posix.close(posix.FD(old))
-		}
-		if posix.unlinkat(posix.FD(parent), stage, {.REMOVEDIR}) != .OK && published {
-			_ = fail("previous bundle retained at ", destination[:slash], "/", string(stage))
-		}
+	if published && exists {
+		dispose_previous(holder.fd, previous, document, name, files)
+	}
+	if !private_dir_close(&holder, files) {
+		what := "previous bundle" if published else "export staging"
+		report_left(what, destination[:slash], &holder)
 	}
 	if !published {
 		return "export filesystem error: publication failed"
@@ -676,24 +837,10 @@ run_definition :: proc(s: ^Session, command: dc.Command, history: ^catalog.Defin
 			return storage_fail(err, id)
 		}
 		cwd, have_cwd := working_directory(s.a)
-		destination, valid := definition_cli_path(cwd, target, s.a)
-		if !have_cwd || !valid {
+		if !have_cwd {
 			return fail("invalid export destination")
 		}
-		if diagnostic := publish_export(s.root, destination, source, .Overwrite in command.given, dry_run, s.a); diagnostic != "" {
-			return fail(diagnostic)
-		}
-		files := dc.array_value(s.a)
-		append(&files.items, dc.string_value(dc.SOURCE_FILE))
-		out := dc.object_value(s.a)
-		// The printed destination keeps the caller spelling below the working directory.
-		printed := target
-		if target[0] != '/' {
-			printed = strings.concatenate({cwd, "/", target}, s.a)
-		}
-		dc.set(&out, "destination", dc.string_value(printed))
-		dc.set(&out, "files", files)
-		return definition_cli_print(command,out, s.a)
+		return export_command(s.root, cwd, target, source, .Overwrite in command.given, command, s.a)
 	}
 
 	// Publications. An explicit request is replayed before anything is rebuilt.

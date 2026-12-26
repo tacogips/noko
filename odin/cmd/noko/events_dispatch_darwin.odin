@@ -27,6 +27,8 @@ Ees_Dispatch :: struct {
 	detail:  string,
 	access:  evs.Agent_Access, // the requested level when launch is true, else None
 	request: evs.Agent_Request, // store and run_id are still empty
+	held:    Ees_Done, // not Ok: nothing ran and there is no receipt
+	ran:     bool, // a workflow ran in this process
 }
 
 @(private = "file")
@@ -254,17 +256,63 @@ ees_refused :: proc(reason: string) -> Ees_Dispatch {
 	return {outcome = .Failed, detail = reason, access = .None}
 }
 
+// Names the session of a run in this process, which lives nowhere else.
+@(private = "file")
+ees_local_session :: proc(receipt_id: string, allocator: mem.Allocator) -> string {
+	if len(receipt_id) != evs.RECEIPT_ID_BYTES {
+		return ""
+	}
+	return ees_join({"local-", receipt_id[len(evs.RECEIPT_PREFIX):]}, allocator)
+}
+
+// Asks the log for the record of a successful run, which is the longest one an
+// in process workflow can leave.
+@(private = "file")
+ees_local_room :: proc(log: ^Ees_Log, guard: ^Ees_Guard, receipt: evs.Receipt, session: string) -> Ees_Done {
+	if session == "" || guard.failures != 0 {
+		return .Memory
+	}
+	planned := receipt
+	planned.outcome, planned.detail, planned.agent_access = .Dispatched, session, .None
+	return ees_log_room(log, guard, planned)
+}
+
+// The scripted rule of the tests, behind the same checks as a real one.
+@(private = "file")
+ees_dispatch_scripted :: proc(
+	f: ^Ees_Faults,
+	log: ^Ees_Log,
+	receipt: evs.Receipt,
+	guard: ^Ees_Guard,
+) -> Ees_Dispatch {
+	if f.launch {
+		if room := ees_launch_room(log, guard, receipt, .Read_Only); room != .Ok {
+			return {held = room}
+		}
+		return {launch = true, access = .Read_Only}
+	}
+	session := ees_local_session(receipt.receipt_id, ees_guard_allocator(guard))
+	if room := ees_local_room(log, guard, receipt, session); room != .Ok {
+		return {held = room}
+	}
+	f.executed += 1
+	return {outcome = .Dispatched, detail = session, access = .None, ran = true}
+}
+
 // Renders the template, reads the live head and either runs a workflow without
 // agents here or prepares the request of its child. The detail of a failure is
-// static. The request borrows allocator, which lives until the spawn returned.
+// static. The request borrows the arena of guard, which lives until the spawn
+// returned. The log is asked for room before anything runs or starts.
 ees_dispatch :: proc(
 	run: ^Ees_Run,
 	rule: Ees_Rule,
 	events: ^evs.Doc,
 	envelope: evs.Envelope,
-	receipt_id: string,
-	allocator: mem.Allocator,
+	log: ^Ees_Log,
+	receipt: evs.Receipt,
+	guard: ^Ees_Guard,
 ) -> Ees_Dispatch {
+	allocator := ees_guard_allocator(guard)
 	pairs: [dynamic]evs.Pair
 	inputs: ph.Inputs
 	if rule.routine {
@@ -294,6 +342,12 @@ ees_dispatch :: proc(
 			}
 		}
 		inputs = ph.input_view(set)
+	}
+	if guard.failures != 0 {
+		return {held = .Memory}
+	}
+	if run.fault != nil && run.fault.dispatch {
+		return ees_dispatch_scripted(run.fault, log, receipt, guard)
 	}
 
 	access, found := catalog_cli_root(.Read, "noko: events: ")
@@ -362,6 +416,12 @@ ees_dispatch :: proc(
 	#partial switch verdict {
 	case .In_Process:
 	case .Launch:
+		if room := ees_launch_room(log, guard, receipt, level); room != .Ok {
+			return {held = room}
+		}
+		if guard.failures != 0 {
+			return {held = .Memory}
+		}
 		grant := run.agents.grant
 		return {
 			launch = true,
@@ -386,18 +446,26 @@ ees_dispatch :: proc(
 	// This plan has no agent step, so the driver needs no worker callbacks.
 	driver := local.Driver{wait = fr.darwin_wait, now_ms = fr.darwin_now_ms, cancelled = ees_cancelled}
 	observations: local.Observations
+	// The name and the room for the receipt exist before the workflow runs.
+	session := ees_local_session(receipt.receipt_id, allocator)
+	if room := ees_local_room(log, guard, receipt, session); room != .Ok {
+		return {held = room}
+	}
 	result, diagnostic := local.execute(&workflow.plan, runtime_profile, config, driver, &observations, context.allocator)
 	defer fr.run_result_release(&result)
 	if diagnostic.code != .None {
 		return ees_refused("workflow admission failed")
 	}
 	if result.code != .None {
-		return ees_refused("workflow cancelled" if result.code == .Cancelled else "workflow execution failed")
+		failed := ees_refused("workflow cancelled" if result.code == .Cancelled else "workflow execution failed")
+		failed.ran = true
+		return failed
 	}
 	// The run lives only in this process. The identifier names it in the receipt.
 	return {
 		outcome = .Dispatched,
-		detail = ees_join({"local-", receipt_id[len(evs.RECEIPT_PREFIX):]}, allocator),
+		detail = session,
 		access = .None,
+		ran = true,
 	}
 }

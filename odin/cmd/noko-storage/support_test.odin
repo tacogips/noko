@@ -4,7 +4,8 @@ package main
 
 // Shared helpers for the worker unit tests. The worker reads its grant channel from the fixed
 // descriptor 4, so every test that touches a descriptor takes one lock. Tests use private
-// pipes only. They start no process and touch no file, environment or endpoint.
+// pipes and, for the effect tests, one private temporary directory. They start no process
+// and touch no other file, no environment and no endpoint.
 
 import "core:c"
 import "core:sync"

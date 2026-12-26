@@ -2,11 +2,14 @@
 // admission, selection and filtering. A URL is inert metadata.
 package pkgregistry
 
-import "core:fmt"
 import "core:strings"
 import view "../pkgview"
 
 DEFAULT_BRANCH :: "main"
+@(private = "file")
+OUT_OF_MEMORY :: "out of memory"
+@(private = "file")
+NOT_FOUND :: "package registry not found"
 
 // Optional members are absent when their `has_` flag is false.
 Row :: struct {
@@ -73,7 +76,9 @@ filter :: proc(rows: []Row, id: string, has_id: bool, url: string, has_url: bool
 }
 
 // Choose by exact ID, then by GitHub repository. An unknown repository URL
-// selects one unregistered row. Generated strings use the given allocator.
+// selects one unregistered row. Generated strings use the given allocator. A
+// refused allocation selects nothing and leaves a literal message, because ""
+// means success.
 select_rows :: proc(all: []Row, wanted: string, allocator := context.allocator) -> (selected: []Row, err: string) {
 	if wanted == "" {return all, ""}
 	for r, i in all {
@@ -85,9 +90,17 @@ select_rows :: proc(all: []Row, wanted: string, allocator := context.allocator) 
 			o, p, _ := github_parts(r.url)
 			if view.equal_lower(o, owner) && view.equal_lower(p, repo) {return all[i:i + 1], ""}
 		}
-		one := make([]Row, 1, allocator)
-		one[0] = Row{id = fmt.aprintf("github-%s-%s", owner, repo, allocator = allocator), url = wanted, branch = DEFAULT_BRANCH}
+		one, one_error := make([]Row, 1, allocator)
+		if one_error != nil || len(one) != 1 {return nil, OUT_OF_MEMORY}
+		id, id_error := strings.concatenate({"github-", owner, "-", repo}, allocator)
+		if id_error != nil {
+			delete(one, allocator)
+			return nil, OUT_OF_MEMORY
+		}
+		one[0] = Row{id = id, url = wanted, branch = DEFAULT_BRANCH}
 		return one, ""
 	}
-	return nil, fmt.aprintf("package registry not found: %s", wanted, allocator = allocator)
+	message, message_error := strings.concatenate({"package registry not found: ", wanted}, allocator)
+	if message_error != nil {return nil, NOT_FOUND}
+	return nil, message
 }

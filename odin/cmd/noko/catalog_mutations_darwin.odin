@@ -171,11 +171,20 @@ registry_published :: proc(server: ^Catalog_Server, request: catalog.Registry_Re
  if ie != nil { return {}, .Registry_Io_Failure }
  text, te := make([]u8, 256, arena)
  if te != nil { return {}, .Registry_Io_Failure }
- // Activation is preserved by an update, so read it before the write.
+ // Activation is preserved by an update, so read it before the write. The owner
+ // holds the writer lock, so nothing changes it in between.
  active := publication.active
  if publication.operation == .Update {
   detail, err := catalog.registry_detail(&owner, catalog.Caller{principal = server.caller.principal, read = true}, id, false, arena)
-  if err == .None { active = detail.head.active }
+  #partial switch err {
+  case .None:
+   active = detail.head.active
+  case .Missing:
+   // The publication decides how a missing workflow is refused.
+  case:
+   // An unknown activation must not be reported, so nothing is written.
+   if !server.uncertain { return {}, .Registry_Io_Failure if err == .Unknown else registry_code(err) }
+  }
  }
  sequence, publish_code := registry_commit(server, &owner, publication, arena)
  if publish_code != .None { return {}, publish_code }

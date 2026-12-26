@@ -163,7 +163,11 @@ pin_root :: proc(root: string) -> (dir: posix.FD, full: string, err: Error) {
 	if mode_bits(held) != 0o040700 || u32(held.st_uid) != u32(posix.geteuid()) {
 		return dir, "", .Foreign_Database
 	}
+	// realpath would allocate its own result for a nil buffer.
 	buffer := make([]u8, 4096)
+	if len(buffer) != 4096 {
+		return dir, "", .Io
+	}
 	resolved := posix.realpath(name, raw_data(buffer))
 	if resolved == nil {
 		return dir, "", .Io
@@ -546,6 +550,11 @@ open_conn :: proc(store: Store, id: string, existing_only: bool, expected: Maybe
 		}
 	}
 	conn.db = open_db(strings.concatenate({full, "/", leaf}), OPEN_READWRITE | OPEN_NOFOLLOW) or_return
+	when CACHE_FAULTS {
+		if store.probe != nil && !register_nfc(conn.db, store.probe) {
+			return conn, .Io
+		}
+	}
 	current := inspect_name(dir, leaf) or_return
 	if current.identity != main.identity {
 		return conn, .Foreign_Database
@@ -565,9 +574,14 @@ open_conn :: proc(store: Store, id: string, existing_only: bool, expected: Maybe
 	return conn, .None
 }
 
-// The single publication point. A refused operation rolls back on close.
+// The single publication point. A refused operation rolls back on close, and so
+// does one whose arena saw a failed allocation: what it built is incomplete.
 @(private)
-publish :: proc(store: Store, conn: ^Conn, err: Error) -> Error {
+publish :: proc(store: Store, conn: ^Conn, arena: ^Arena, err: Error) -> Error {
+	err := err
+	if arena.latch.failed {
+		err = .Io
+	}
 	if !policy.commit_allowed(err != .None) {
 		return err
 	}

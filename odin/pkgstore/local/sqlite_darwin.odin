@@ -45,15 +45,12 @@ Cell :: union {
 	[]u8,
 }
 
-// Run one fixed statement. Each row is returned as text or integer cells.
 @(private)
-query :: proc(db: rawptr, sql: string, binds: []Cell = nil) -> (rows: [][]Cell, ok: bool) {
-	statement: rawptr
-	if sqlite3_prepare_v2(db, strings.clone_to_cstring(sql), -1, &statement, nil) != SQL_OK {return nil, false}
-	defer _ = sqlite3_finalize(statement)
+bind_cells :: proc(statement: rawptr, binds: []Cell) -> bool {
 	// SQLITE_TRANSIENT copies the bytes before the bind returns.
 	transient := rawptr(uintptr(max(uint)))
 	empty: u8
+	if len(binds) >= int(max(i32)) {return false}
 	for bind, i in binds {
 		index := i32(i + 1)
 		code: i32
@@ -61,41 +58,71 @@ query :: proc(db: rawptr, sql: string, binds: []Cell = nil) -> (rows: [][]Cell, 
 		case i64:
 			code = sqlite3_bind_int64(statement, index, value)
 		case string:
+			if len(value) > int(max(i32)) {return false}
 			// A non-nil pointer distinguishes empty text from NULL.
 			data: rawptr = raw_data(value)
 			if len(value) == 0 {data = &empty}
 			code = sqlite3_bind_text(statement, index, data, i32(len(value)), transient)
 		case []u8:
+			if len(value) > int(max(i32)) {return false}
 			data: rawptr = raw_data(value)
 			if len(value) == 0 {data = &empty}
 			code = sqlite3_bind_blob(statement, index, data, i32(len(value)), transient)
 		}
-		if code != SQL_OK {return nil, false}
+		if code != SQL_OK {return false}
 	}
-	out := make([dynamic][]Cell)
+	return true
+}
+
+// Every row or nothing: a lost row or cell must never look like absence.
+@(private)
+collect_rows :: proc(statement: rawptr) -> (rows: [][]Cell, ok: bool) {
+	out, out_err := make([dynamic][]Cell)
+	if out_err != nil {return nil, false}
 	for {
 		code := sqlite3_step(statement)
 		if code == SQL_DONE {break}
 		if code != SQL_ROW || len(out) >= ENTRY_LIMIT {return nil, false}
-		row := make([dynamic]Cell)
-		for column in 0 ..< sqlite3_column_count(statement) {
+		columns := sqlite3_column_count(statement)
+		if columns < 0 {return nil, false}
+		row, row_err := make([]Cell, int(columns))
+		if row_err != nil {return nil, false}
+		for column in 0 ..< columns {
 			kind := sqlite3_column_type(statement, column)
 			// The schema has no nullable or floating point column.
 			if kind == 2 || kind == 5 {return nil, false}
 			if kind == 1 {
-				append(&row, Cell(sqlite3_column_int64(statement, column)))
+				row[column] = sqlite3_column_int64(statement, column)
 				continue
 			}
 			data := sqlite3_column_blob(statement, column) if kind == 4 else sqlite3_column_text(statement, column)
 			size := int(sqlite3_column_bytes(statement, column))
-			if size < 0 || size > DOCUMENT_LIMIT {return nil, false}
+			if size < 0 || size > DOCUMENT_LIMIT || (data == nil && (size > 0 || kind == 3)) {return nil, false}
 			value := ""
-			if size > 0 {value = strings.clone(string(([^]u8)(data)[:size]))}
-			append(&row, Cell(value))
+			if size > 0 {
+				copied, failed := strings.clone(string(([^]u8)(data)[:size]))
+				if failed != nil {return nil, false}
+				value = copied
+			}
+			row[column] = value
 		}
-		append(&out, row[:])
+		if count, failed := append(&out, row); failed != nil || count != 1 {return nil, false}
 	}
 	return out[:], true
+}
+
+// Run one fixed statement. Each row is returned as text or integer cells.
+@(private)
+query :: proc(db: rawptr, sql: string, binds: []Cell = nil) -> (rows: [][]Cell, ok: bool) {
+	text, text_err := strings.clone_to_cstring(sql)
+	if text_err != nil {return nil, false}
+	statement: rawptr
+	if sqlite3_prepare_v2(db, text, -1, &statement, nil) != SQL_OK {return nil, false}
+	collected: [][]Cell
+	good := bind_cells(statement, binds)
+	if good {collected, good = collect_rows(statement)}
+	if sqlite3_finalize(statement) != SQL_OK || !good {return nil, false}
+	return collected, true
 }
 
 @(private)
@@ -118,45 +145,72 @@ int_cell :: proc(row: []Cell, at: int) -> (i64, bool) {
 	return value, ok
 }
 
+// Tests refuse one configuration statement and count the closes.
 @(private)
-close_database :: proc(db: rawptr) {
-	if db != nil {_ = sqlite3_close(db)}
+Open_Observer :: struct {
+	refuse:          string,
+	refused, closed: int,
+}
+
+@(private)
+close_database :: proc(db: rawptr, observer: ^Open_Observer = nil) {
+	if db != nil && sqlite3_close(db) == SQL_OK && observer != nil {observer.closed += 1}
 }
 
 @(private)
 MEMORY_DATABASE :: ":memory:"
 
+@(private)
+SETTINGS := [5]string{"PRAGMA foreign_keys=ON", "PRAGMA trusted_schema=OFF", "PRAGMA synchronous=FULL", "PRAGMA fullfsync=ON", "PRAGMA busy_timeout=0"}
+
 // Open a private database. A file is created owner only and never through a link.
 @(private)
-open_database :: proc(path: string) -> (db: rawptr, ok: bool) {
+open_database :: proc(path: string) -> (rawptr, bool) {
+	return open_database_observed(path, nil)
+}
+
+// The local handle is owned here until all configuration has succeeded.
+@(private)
+open_database_observed :: proc(path: string, observer: ^Open_Observer) -> (rawptr, bool) {
+	b: Path_Buffer
+	name := cstr(path, &b)
+	// SQLite reads a missing name as a temporary database.
+	if name == nil || path == "" {return nil, false}
 	if path != MEMORY_DATABASE {
 		parent, leaf := parent_of(path)
 		dir, found := open_dir(parent, true)
 		if found != .Found {return nil, false}
 		defer close_fd(dir)
-		fd := i32(posix.openat(posix.FD(dir), cstr(leaf), {.CREAT, .RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, private_mode(0o600)))
+		leaf_buffer: Path_Buffer
+		fd := i32(posix.openat(posix.FD(dir), cstr(leaf, &leaf_buffer), {.CREAT, .RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, private_mode(0o600)))
 		if fd < 0 {return nil, false}
 		close_fd(fd)
 	}
-	if sqlite3_open(cstr(path), &db) != SQL_OK {
-		close_database(db)
+	db: rawptr
+	if sqlite3_open(name, &db) != SQL_OK {
+		close_database(db, observer)
 		return nil, false
-	}
-	configured := false
-	defer if !configured {
-		close_database(db)
-		db = nil
 	}
 	if sqlite3_compileoption_used("OMIT_LOAD_EXTENSION") != 1 {
 		extension: i32
-		if sqlite3_db_config(db, SQL_LOAD_EXTENSION, i32(0), &extension) != SQL_OK || extension != 0 {return}
+		if sqlite3_db_config(db, SQL_LOAD_EXTENSION, i32(0), &extension) != SQL_OK || extension != 0 {
+			close_database(db, observer)
+			return nil, false
+		}
 	}
 	defensive: i32
-	if sqlite3_db_config(db, SQL_DEFENSIVE, i32(1), &defensive) != SQL_OK || defensive != 1 {return}
-	for setting in ([]string{"PRAGMA foreign_keys=ON", "PRAGMA trusted_schema=OFF", "PRAGMA synchronous=FULL", "PRAGMA fullfsync=ON", "PRAGMA busy_timeout=0"}) {
-		if !execute_sql(db, setting) {return}
+	if sqlite3_db_config(db, SQL_DEFENSIVE, i32(1), &defensive) != SQL_OK || defensive != 1 {
+		close_database(db, observer)
+		return nil, false
 	}
-	configured = true
+	for setting in SETTINGS {
+		refused := observer != nil && observer.refuse == setting
+		if refused {observer.refused += 1}
+		if refused || !execute_sql(db, setting) {
+			close_database(db, observer)
+			return nil, false
+		}
+	}
 	return db, true
 }
 

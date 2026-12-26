@@ -46,14 +46,56 @@ Fault :: enum u8 {
 	None,
 	Before_Publish,
 	Before_Commit,
+	// Refuse the first or second scratch array of put, delete_entries and protect.
+	Refuse_First_Array,
+	Refuse_Second_Array,
 }
 
 CACHE_FAULTS :: #config(CACHE_FAULTS, false)
+
+// Counts the allocations and SQL text conversions of one operation and refuses
+// the chosen one, counted from 1; 0 refuses none. refuse_in additionally refuses
+// the refuse_nth-th allocation made by that procedure and records its sizes, so
+// the growth of one list can be chosen. Only CACHE_FAULTS builds honor it. The
+// caller owns it and keeps it until the operation returns.
+Probe :: struct {
+	refuse_allocation: int,
+	refuse_conversion: int,
+	allocations:       int,
+	conversions:       int,
+	refuse_in:         string, // borrowed, "" for none
+	refuse_nth:        int,
+	matched:           int, // allocations made by refuse_in
+	refused_size:      int,
+	refused_old_size:  int,
+	inner:             mem.Allocator, // set by the operation
+}
+
+@(private)
+probe_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	p := (^Probe)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		p.allocations += 1
+		if p.allocations == p.refuse_allocation {
+			return nil, .Out_Of_Memory
+		}
+		if p.refuse_in != "" && loc.procedure == p.refuse_in {
+			p.matched += 1
+			if p.matched == p.refuse_nth {
+				p.refused_size, p.refused_old_size = size, old_size
+				return nil, .Out_Of_Memory
+			}
+		}
+	}
+	return p.inner.procedure(p.inner.data, mode, size, alignment, old_memory, old_size, loc)
+}
 
 // Root is borrowed and chosen by the trusted host.
 Store :: struct {
 	root:  string,
 	fault: Fault,
+	probe: ^Probe,
 }
 
 // payload is one JSON document.
@@ -106,6 +148,9 @@ Stats :: struct {
 Arena :: struct {
 	inner:  mem.Dynamic_Arena,
 	parent: mem.Allocator,
+	// Remembers a failed allocation of the operation that fills this arena.
+	// Nothing is published or returned once it failed.
+	latch:  policy.Latch,
 }
 
 Result :: struct {

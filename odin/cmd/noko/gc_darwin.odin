@@ -339,11 +339,12 @@ gc_run :: proc(opts: Gc_Options, allocator: mem.Allocator) -> int {
 	if bound {store.database_path = paths.database}
 	if count > 0 && !inputs[0].unsafe_root && bound && gs.pruning_requested(inputs[:count]) {
 		policy := inputs[0].policy
-		defaults := ct.default_runtime_paths(home, allocator)
+		// Without the defaults the layout is not known to be the default one.
+		defaults, known := ct.default_runtime_paths(home, allocator)
 		request := gsr.Store_Request {
 			database       = paths.database,
 			artifact_root  = paths.artifact_root,
-			default_layout = paths.database == defaults.database && paths.artifact_root == defaults.artifact_root,
+			default_layout = known && paths.database == defaults.database && paths.artifact_root == defaults.artifact_root,
 			mode           = mode,
 			results        = policy.limits[.Results],
 			messages       = policy.limits[.Messages],

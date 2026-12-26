@@ -6,7 +6,6 @@ package main
 // finds import sources, places export files and words the refusals. See
 // docs/migration/noko-operator-gaps.md.
 
-import "core:crypto"
 import "core:fmt"
 import "core:mem"
 import "core:slice"
@@ -32,7 +31,11 @@ TOO_LARGE :: "workflow import accepts at most 4 MiB in one batch"
 @(private = "file")
 UNKNOWN_COMMIT :: "commit outcome unknown; run noko workflow list before retrying"
 @(private = "file")
+NOT_PRINTED :: "the import was committed but its reply could not be built; run noko workflow list"
+@(private = "file")
 NOT_JSON :: "only JSON workflow definitions are supported"
+@(private = "file")
+NO_MEMORY :: "not enough memory to import"
 
 // One definition file to load. name is the path that diagnostics report.
 @(private = "file")
@@ -46,31 +49,61 @@ current_directory :: proc(a: mem.Allocator) -> (string, bool) {
 	if posix.getcwd(raw_data(buffer[:]), len(buffer)) == nil {
 		return "", false
 	}
-	return strings.clone_from_cstring(cstring(raw_data(buffer[:])), a), true
+	// A refused copy would leave "", which turns a relative path into one at the root.
+	directory, err := strings.clone_from_cstring(cstring(raw_data(buffer[:])), a)
+	return directory, err == nil
 }
 
+// A diagnostic is never empty, because an empty one means success. A refused
+// join answers NO_MEMORY instead.
 @(private = "file")
-join :: proc(a: mem.Allocator, parts: ..string) -> string {
-	return strings.concatenate(parts, a)
+diagnose :: proc(a: mem.Allocator, parts: ..string) -> string {
+	text, err := strings.concatenate(parts, a)
+	return text if err == nil && text != "" else NO_MEMORY
 }
 
 @(private = "file")
 load_failure :: proc(source, reason: string, a: mem.Allocator) -> string {
-	return join(a, "failed importing '", source, "': ", reason)
+	return diagnose(a, "failed importing '", source, "': ", reason)
 }
 
 @(private = "file")
 cannot_inspect :: proc(path: string, a: mem.Allocator) -> string {
-	return join(a, "cannot inspect '", path, "'")
+	return diagnose(a, "cannot inspect '", path, "'")
+}
+
+// The seam of the cleanup tests. A nil procedure is the real release. A
+// replacement releases too and may then report an error.
+@(private)
+Walk_Release :: struct {
+	data:     rawptr, // lifetime: owned by the test that set it
+	close:    proc(data: rawptr, fd: i32) -> bool,
+	closedir: proc(data: rawptr, handle: posix.DIR) -> bool,
+}
+
+@(private, thread_local)
+walk_release: Walk_Release
+
+@(private = "file")
+release_walk_fd :: proc(fd: i32) -> bool {
+	if walk_release.close != nil {return walk_release.close(walk_release.data, fd)}
+	return posix.close(posix.FD(fd)) == .OK
+}
+
+@(private = "file")
+release_stream :: proc(handle: posix.DIR) -> bool {
+	if walk_release.closedir != nil {return walk_release.closedir(walk_release.data, handle)}
+	return posix.closedir(handle) == .OK
 }
 
 // The directory that holds the leaf of an absolute path, opened from the root
-// one component at a time without following links.
+// one component at a time without following links. A parent that does not
+// release cleanly fails the walk, and nothing is left open.
 @(private)
 open_leaf_parent :: proc(path: string, a: mem.Allocator) -> (fd: i32, leaf: cstring, ok: bool) {
 	slash := strings.last_index_byte(path, '/')
-	fd = i32(posix.open("/", {.DIRECTORY, .CLOEXEC}, {}))
-	if fd < 0 {
+	current := i32(posix.open("/", {.DIRECTORY, .CLOEXEC}, {}))
+	if current < 0 {
 		return -1, nil, false
 	}
 	rest := path[:slash]
@@ -78,17 +111,31 @@ open_leaf_parent :: proc(path: string, a: mem.Allocator) -> (fd: i32, leaf: cstr
 		if part == "" {
 			continue
 		}
-		next := i32(posix.openat(posix.FD(fd), strings.clone_to_cstring(part, a), {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
-		_ = posix.close(posix.FD(fd))
-		fd = next
-		if fd < 0 {
+		name, name_error := strings.clone_to_cstring(part, a)
+		next := i32(-1)
+		if name_error == nil {
+			next = i32(posix.openat(posix.FD(current), name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
+		}
+		released := release_walk_fd(current)
+		if !released && next >= 0 {
+			_ = release_walk_fd(next)
+			return -1, nil, false
+		}
+		current = next
+		if current < 0 {
 			return -1, nil, false
 		}
 	}
-	return fd, strings.clone_to_cstring(path[slash + 1:], a), true
+	last, last_error := strings.clone_to_cstring(path[slash + 1:], a)
+	if last_error != nil {
+		_ = release_walk_fd(current)
+		return -1, nil, false
+	}
+	return current, last, true
 }
 
-// Entry names of an open directory in byte order. fd stays open.
+// Entry names of an open directory in byte order. fd stays open. Names are
+// returned only when the listing and the release of its stream succeeded.
 @(private)
 entry_names :: proc(fd: i32, a: mem.Allocator) -> (names: []string, ok: bool) {
 	copy_fd := posix.openat(posix.FD(fd), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {})
@@ -100,25 +147,51 @@ entry_names :: proc(fd: i32, a: mem.Allocator) -> (names: []string, ok: bool) {
 		_ = posix.close(copy_fd)
 		return nil, false
 	}
-	defer posix.closedir(handle)
 	found := make([dynamic]string, a)
+	listed := read_names(handle, &found, a)
+	released := release_stream(handle)
+	exact: []string
+	ok = listed && released
+	if ok {
+		copied, copy_error := make([]string, len(found), a)
+		ok = copy_error == nil
+		if ok {
+			copy(copied, found[:])
+			slice.sort(copied)
+			exact = copied
+		}
+	}
+	if !ok {
+		for name in found {
+			delete(name, a)
+		}
+	}
+	delete(found)
+	return exact, ok
+}
+
+// Every name appended to found is owned by it, also on failure.
+@(private = "file")
+read_names :: proc(handle: posix.DIR, found: ^[dynamic]string, a: mem.Allocator) -> bool {
 	for {
 		posix.set_errno(.NONE)
 		entry := posix.readdir(handle)
 		if entry == nil {
-			if posix.errno() != .NONE {
-				return nil, false
-			}
-			break
+			return posix.errno() == .NONE
 		}
 		name := string(cstring(rawptr(&entry.d_name[0])))
 		if name == "." || name == ".." {
 			continue
 		}
-		append(&found, strings.clone(name, a))
+		kept, clone_error := strings.clone(name, a)
+		if clone_error != nil {
+			return false
+		}
+		if _, err := append(found, kept); err != nil {
+			delete(kept, a)
+			return false
+		}
 	}
-	slice.sort(found[:])
-	return found[:], true
 }
 
 @(private = "file")
@@ -126,7 +199,9 @@ add_source :: proc(sources: ^[dynamic]Source, name, file: string) -> (diagnostic
 	if len(sources) >= catalog.default_limits().max_items {
 		return TOO_MANY
 	}
-	append(sources, Source{name, file})
+	if _, err := append(sources, Source{name, file}); err != nil {
+		return "cannot collect the import sources"
+	}
 	return ""
 }
 
@@ -135,17 +210,21 @@ add_source :: proc(sources: ^[dynamic]Source, name, file: string) -> (diagnostic
 @(private = "file")
 check_bundle :: proc(fd: i32, path: string, names: []string, a: mem.Allocator) -> (diagnostic: string) {
 	for name in names {
+		c_name, c_error := strings.clone_to_cstring(name, a)
+		if c_error != nil {
+			return NO_MEMORY
+		}
 		st: posix.stat_t
-		if posix.fstatat(posix.FD(fd), strings.clone_to_cstring(name, a), &st, {.SYMLINK_NOFOLLOW}) != .OK {
-			return cannot_inspect(join(a, path, "/", name), a)
+		if posix.fstatat(posix.FD(fd), c_name, &st, {.SYMLINK_NOFOLLOW}) != .OK {
+			return cannot_inspect(diagnose(a, path, "/", name), a)
 		}
 		if posix.S_ISLNK(st.st_mode) {
-			return join(a, "import directory contains symlink: ", path, "/", name)
+			return diagnose(a, "import directory contains symlink: ", path, "/", name)
 		}
 	}
 	for name in names {
 		if name != BUNDLE_FILE {
-			return load_failure(path, join(a, "the catalog cannot store '", name, "'"), a)
+			return load_failure(path, diagnose(a, "the catalog cannot store '", name, "'"), a)
 		}
 	}
 	return ""
@@ -166,15 +245,18 @@ entry_mode :: proc(fd: i32, name: cstring) -> (mode: posix.mode_t, ok: bool) {
 scan_directory :: proc(fd: i32, path: string, names: []string, sources: ^[dynamic]Source, a: mem.Allocator) -> (diagnostic: string) {
 	found := 0
 	for name in names {
-		full := join(a, path, "/", name)
-		c_name := strings.clone_to_cstring(name, a)
+		full, full_error := strings.concatenate({path, "/", name}, a)
+		c_name, c_error := strings.clone_to_cstring(name, a)
+		if full_error != nil || c_error != nil {
+			return NO_MEMORY
+		}
 		mode, ok := entry_mode(fd, c_name)
 		if !ok {
 			return cannot_inspect(full, a)
 		}
 		switch {
 		case posix.S_ISLNK(mode):
-			return join(a, "import directory contains symlink: ", full)
+			return diagnose(a, "import directory contains symlink: ", full)
 		case posix.S_ISREG(mode):
 			kind := workflowcli.import_name(name)
 			if kind == .Ignored {
@@ -197,7 +279,7 @@ scan_directory :: proc(fd: i32, path: string, names: []string, sources: ^[dynami
 				return cannot_inspect(full, a)
 			}
 			if posix.S_ISLNK(inner) {
-				return join(a, "import directory contains symlink: ", full, "/", BUNDLE_FILE)
+				return diagnose(a, "import directory contains symlink: ", full, "/", BUNDLE_FILE)
 			}
 			if !posix.S_ISREG(inner) {
 				continue
@@ -209,7 +291,11 @@ scan_directory :: proc(fd: i32, path: string, names: []string, sources: ^[dynami
 			if refused := check_bundle(child, full, child_names, a); refused != "" {
 				return refused
 			}
-			if refused := add_source(sources, full, join(a, full, "/", BUNDLE_FILE)); refused != "" {
+			definition, definition_error := strings.concatenate({full, "/", BUNDLE_FILE}, a)
+			if definition_error != nil {
+				return NO_MEMORY
+			}
+			if refused := add_source(sources, full, definition); refused != "" {
 				return refused
 			}
 		case:
@@ -218,7 +304,7 @@ scan_directory :: proc(fd: i32, path: string, names: []string, sources: ^[dynami
 		found += 1
 	}
 	if found == 0 {
-		return join(a, "no workflow files or bundles found in '", path, "'")
+		return diagnose(a, "no workflow files or bundles found in '", path, "'")
 	}
 	return ""
 }
@@ -240,7 +326,7 @@ discover :: proc(cwd, argument: string, sources: ^[dynamic]Source, a: mem.Alloca
 		return cannot_inspect(path, a)
 	}
 	if posix.S_ISLNK(st.st_mode) {
-		return join(a, "import path must not be a symlink: ", path)
+		return diagnose(a, "import path must not be a symlink: ", path)
 	}
 	if posix.S_ISREG(st.st_mode) {
 		if workflowcli.import_name(string(leaf)) == .Unsupported {
@@ -249,7 +335,7 @@ discover :: proc(cwd, argument: string, sources: ^[dynamic]Source, a: mem.Alloca
 		return add_source(sources, path, path)
 	}
 	if !posix.S_ISDIR(st.st_mode) {
-		return join(a, "import path is neither a file nor a directory: ", path)
+		return diagnose(a, "import path is neither a file nor a directory: ", path)
 	}
 	fd := i32(posix.openat(posix.FD(parent), leaf, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
 	if fd < 0 {
@@ -265,7 +351,11 @@ discover :: proc(cwd, argument: string, sources: ^[dynamic]Source, a: mem.Alloca
 		if refused := check_bundle(fd, path, names, a); refused != "" {
 			return refused
 		}
-		return add_source(sources, path, join(a, path, "/", BUNDLE_FILE))
+		definition, definition_error := strings.concatenate({path, "/", BUNDLE_FILE}, a)
+		if definition_error != nil {
+			return NO_MEMORY
+		}
+		return add_source(sources, path, definition)
 	}
 	return scan_directory(fd, path, names, sources, a)
 }
@@ -283,10 +373,14 @@ load_entry :: proc(source: Source, a: mem.Allocator) -> (entry: catalog.Import_E
 	}
 	plan, found, compile_error := catalog.compile_candidate(id, bytes, ph.definition_caps(), context.allocator)
 	if compile_error != .None {
+		text: string
 		if found.code != .None {
-			return {}, fmt.aprintf("workflow validation failed: %v", found.code, allocator = a)
+			text = fmt.aprintf("workflow validation failed: %v", found.code, allocator = a)
+		} else {
+			text = fmt.aprintf("workflow validation failed: %v", compile_error, allocator = a)
 		}
-		return {}, fmt.aprintf("workflow validation failed: %v", compile_error, allocator = a)
+		// An empty reason would admit the zero entry.
+		return {}, text if text != "" else NO_MEMORY
 	}
 	fp.release(&plan)
 	return {id = id, bytes = bytes}, ""
@@ -296,68 +390,112 @@ load_entry :: proc(source: Source, a: mem.Allocator) -> (entry: catalog.Import_E
 refusal_message :: proc(outcome: workflowcli.Import_Outcome, id: string, a: mem.Allocator) -> string {
 	switch outcome {
 	case .Repeated, .Exists:
-		return join(a, "workflow '", id, "' already exists")
+		return diagnose(a, "workflow '", id, "' already exists")
 	case .Ownership:
-		return workflow_cli_refusal_message(.Ownership, id, "", a)
+		text := workflow_cli_refusal_message(.Ownership, id, "", a)
+		return text if text != "" else NO_MEMORY
 	case .Deleted:
-		return join(a, "workflow '", id, "' was deleted and cannot be imported")
+		return diagnose(a, "workflow '", id, "' was deleted and cannot be imported")
 	case .Create, .Overwrite:
 	}
 	return "invalid workflow command"
 }
 
+// Opens the catalog one import writes to. A nonzero code has been explained.
+@(private)
+Import_Acquire :: #type proc(data: rawptr) -> (access: Catalog_Access, owner: catalog.Owner, code: int)
+
+@(private = "file")
+process_catalog :: proc(data: rawptr) -> (access: Catalog_Access, owner: catalog.Owner, code: int) {
+	return catalog_cli_acquire(.Write, "catalog root unavailable\n")
+}
+
 workflow_import_run :: proc(request: workflowcli.Request, a: mem.Allocator) -> int {
+	reply, diagnostic, code := workflow_import(request, a, process_catalog, nil)
+	if diagnostic != "" {
+		return workflow_cli_say(diagnostic)
+	}
+	if code != 0 {
+		return code
+	}
+	return 0 if pdfcli.write_all(.Out, reply) else 1
+}
+
+// One import up to its reply. A refusal has a nonzero code, a diagnostic unless
+// the catalog already printed one, and no reply.
+@(private)
+workflow_import :: proc(
+	request: workflowcli.Request,
+	a: mem.Allocator,
+	acquire: Import_Acquire,
+	data: rawptr,
+) -> (reply, diagnostic: string, code: int) {
 	cwd, have_cwd := current_directory(a)
 	if !have_cwd {
-		return workflow_cli_say("cannot read the working directory")
+		return "", "cannot read the working directory", 1
 	}
 	sources := make([dynamic]Source, a)
 	for argument in request.paths {
-		if diagnostic := discover(cwd, argument, &sources, a); diagnostic != "" {
-			return workflow_cli_say(diagnostic)
+		if refused := discover(cwd, argument, &sources, a); refused != "" {
+			return "", refused, 1
 		}
 	}
 	// Every source is read and compiled before any storage is opened.
-	entries := make([]catalog.Import_Entry, len(sources), a)
+	// Both arrays exist before any source is loaded or the catalog is opened.
+	entries, entries_refused := make([]catalog.Import_Entry, len(sources), a)
+	records, records_refused := make([]catalog.Import_Record, len(sources), a)
+	if entries_refused != nil || records_refused != nil {
+		return "", "cannot hold the import sources", 1
+	}
 	total := 0
 	for source, i in sources {
 		entry, reason := load_entry(source, a)
 		if reason != "" {
-			return workflow_cli_say(load_failure(source.name, reason, a))
+			return "", load_failure(source.name, reason, a), 1
 		}
 		total += len(entry.bytes)
 		if total > catalog.default_limits().max_total_bytes {
-			return workflow_cli_say(TOO_LARGE)
+			return "", TOO_LARGE, 1
 		}
 		entries[i] = entry
 	}
 
-	access, owner, code := catalog_cli_acquire(.Write, "catalog root unavailable\n")
-	if code != 0 {
-		return code
+	access, owner, acquired := acquire(data)
+	if acquired != 0 {
+		return "", "", acquired
 	}
 	defer catalog_close_root(access.root)
 	defer _ = catalog.close(&owner)
-	records := make([]catalog.Import_Record, len(entries), a)
 	refusal, err := catalog.import_batch(&owner, workflow_cli_caller(request), entries, request.overwrite, records, a)
 	if err == .Unknown {
-		return workflow_cli_say(UNKNOWN_COMMIT)
+		return "", UNKNOWN_COMMIT, 1
 	}
 	if err != .None {
-		return catalog_exit(err)
+		return "", "", catalog_exit(err)
 	}
 	if refusal.refused {
-		return workflow_cli_say(refusal_message(refusal.outcome, entries[refusal.at].id, a))
+		return "", refusal_message(refusal.outcome, entries[refusal.at].id, a), 1
 	}
 	// Nothing is printed for a store that did not close cleanly.
 	if owner.quarantined || catalog.close(&owner) != .None {
-		return workflow_cli_say("catalog did not close cleanly")
+		return "", "catalog did not close cleanly", 1
 	}
-	items := make([]workflowcli.Imported, len(entries), a)
+	items, items_error := make([]workflowcli.Imported, len(entries), a)
+	if items_error != nil {
+		return "", NOT_PRINTED, 1
+	}
 	for record, i in records {
-		items[i] = {id = entries[i].id, digest = workflow_cli_digest_text(record.revision, a), revision = record.sequence}
+		digest := workflow_cli_digest_text(record.revision, a)
+		if digest == "" {
+			return "", NOT_PRINTED, 1
+		}
+		items[i] = {id = entries[i].id, digest = digest, revision = record.sequence}
 	}
-	return 0 if pdfcli.write_all(.Out, workflowcli.format_imported(items, request.output, a)) else 1
+	text, built := workflowcli.format_imported(items, request.output, a)
+	if !built || text == "" {
+		return "", NOT_PRINTED, 1
+	}
+	return text, "", 0
 }
 
 // Open the directory at an absolute path for writing an export. Missing
@@ -399,7 +537,13 @@ open_destination :: proc(root: catalog.Verified_Root, path: string, a: mem.Alloc
 // Publish text at a file or as DIR/workflow.json in one rename, so the target
 // holds its old state or the whole new content. Empty on success.
 @(private = "file")
-place_export :: proc(root: catalog.Verified_Root, destination, text: string, bundle: bool, a: mem.Allocator) -> (diagnostic: string) {
+place_export :: proc(
+	root: catalog.Verified_Root,
+	destination, text: string,
+	bundle: bool,
+	a: mem.Allocator,
+	files: File_Write,
+) -> (diagnostic: string) {
 	directory, leaf_name := destination, BUNDLE_FILE
 	if !bundle {
 		slash := strings.last_index_byte(destination, '/')
@@ -428,22 +572,33 @@ place_export :: proc(root: catalog.Verified_Root, destination, text: string, bun
 	if exists && !posix.S_ISREG(current.st_mode) {
 		return "unsafe export target"
 	}
-	nonce: [8]u8
-	crypto.rand_bytes(nonce[:])
-	stage := fmt.caprintf("%s%02x%02x%02x%02x%02x%02x%02x%02x", STAGE_PREFIX, nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7], allocator = a)
+	// The replaced file keeps its permissions, set on the held staged file.
+	permissions: Maybe(posix.mode_t)
+	if exists {
+		permissions = current.st_mode & {.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IWGRP, .IXGRP, .IROTH, .IWOTH, .IXOTH}
+	}
+	holder, holding := private_dir_open(parent, STAGE_PREFIX, files)
+	if !holding {
+		return "export publication failed"
+	}
 	published := false
-	if write_new_file(parent, stage, transmute([]u8)text) {
-		kept := true
-		if exists {
-			permissions := current.st_mode & {.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IWGRP, .IXGRP, .IROTH, .IWOTH, .IXOTH}
-			kept = posix.fchmodat(posix.FD(parent), stage, permissions, {}) == .OK
+	staged, complete := create_new_file(holder.fd, PRIVATE_STAGE, transmute([]u8)text, files, permissions)
+	if complete {
+		if files.publish != nil {
+			files.publish(files.data, holder.fd, PRIVATE_STAGE)
 		}
-		if kept {
-			published = dc_renameatx(parent, stage, parent, leaf, 0 if exists else RENAME_EXCL) == 0
+		if still_at(holder.fd, PRIVATE_STAGE, staged) {
+			published = dc_renameatx(holder.fd, PRIVATE_STAGE, parent, leaf, 0 if exists else RENAME_EXCL) == 0
 		}
 	}
+	// A published stage is consumed: its name is not looked at again.
 	if !published {
-		_ = posix.unlinkat(posix.FD(parent), stage, {})
+		_ = remove_new_file(holder.fd, PRIVATE_STAGE, staged, files)
+	}
+	if !private_dir_close(&holder, files) {
+		report_left("export staging", directory, &holder)
+	}
+	if !published {
 		return "export publication failed"
 	}
 	if posix.fsync(posix.FD(parent)) != .OK {
@@ -481,33 +636,57 @@ workflow_export_run :: proc(request: workflowcli.Request, a: mem.Allocator) -> i
 		return workflow_cli_say("catalog did not close cleanly")
 	}
 
-	source := string(found.bytes)
-	output: string
+	cwd := ""
+	if request.has_file || request.has_dir {
+		have_cwd: bool
+		if cwd, have_cwd = current_directory(a); !have_cwd {
+			return workflow_cli_say("invalid export destination")
+		}
+	}
+	output, diagnostic := workflow_export_reply(root, cwd, string(found.bytes), request, a)
+	if diagnostic != "" {
+		return workflow_cli_say(diagnostic)
+	}
+	return 0 if pdfcli.write_all(.Out, output) else 1
+}
+
+// Everything an export does after its catalog read. The whole reply is built
+// before anything is placed, so a refusal leaves no stage and no changed
+// destination, and it returns nothing to print.
+@(private)
+workflow_export_reply :: proc(
+	root: catalog.Verified_Root,
+	cwd, source: string,
+	request: workflowcli.Request,
+	a: mem.Allocator,
+	files := File_Write{},
+) -> (output, diagnostic: string) {
 	if !request.has_file && !request.has_dir {
 		result, ok := workflowcli.format_exported(request.id, source, request.output, request.compact, a, a)
 		if !ok {
-			return workflow_cli_say("unsupported definition source")
+			return "", "unsupported definition source"
 		}
-		output = result
-	} else {
-		text, ok := workflowcli.render_definition(source, request.compact, a, a)
-		if !ok {
-			return workflow_cli_say("unsupported definition source")
-		}
-		argument := request.dir if request.has_dir else request.file
-		cwd, have_cwd := current_directory(a)
-		destination, valid := definition_cli_path(cwd, argument, a)
-		if !have_cwd || !valid {
-			return workflow_cli_say("invalid export destination")
-		}
-		if diagnostic := place_export(root, destination, text, request.has_dir, a); diagnostic != "" {
-			return workflow_cli_say(diagnostic)
-		}
-		printed := argument
-		if argument[0] != '/' {
-			printed = join(a, cwd, "/", argument)
-		}
-		output = workflowcli.format_exported_path(request.id, printed, request.has_dir, request.output, a)
+		return result, ""
 	}
-	return 0 if pdfcli.write_all(.Out, output) else 1
+	text, ok := workflowcli.render_definition(source, request.compact, a, a)
+	if !ok {
+		return "", "unsupported definition source"
+	}
+	argument := request.dir if request.has_dir else request.file
+	destination, valid := definition_cli_path(cwd, argument, a)
+	if !valid {
+		return "", "invalid export destination"
+	}
+	printed := argument
+	if argument[0] != '/' {
+		printed = strings.concatenate({cwd, "/", argument}, a)
+	}
+	reply, built := workflowcli.format_exported_path(request.id, printed, request.has_dir, request.output, a)
+	if printed == "" || !built {
+		return "", "cannot build the export reply; nothing was written"
+	}
+	if refused := place_export(root, destination, text, request.has_dir, a, files); refused != "" {
+		return "", refused
+	}
+	return reply, ""
 }

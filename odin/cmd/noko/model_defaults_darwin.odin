@@ -138,28 +138,61 @@ research_model :: proc() -> (model: string, exit: int) {
 	return configured_model(.Claude_Code, context.allocator)
 }
 
+// How a command reads the models file. Tests replace it.
+Models_Loader :: proc(m: ^Models_Config, home: string)
+
+// Package usage is shown without any settings. The package parser decides what
+// is a well formed request for it.
+@(private = "file")
+package_help_only :: proc(args: []string) -> bool {
+	first := 0
+	if len(args) > 2 && args[1] == "package" {
+		first = 2
+	} else if len(args) > 3 && args[1] == "workflow" && args[2] == "package" {
+		first = 3
+	}
+	if first == 0 || (args[first] != "run" && args[first] != "temp-run") {return false}
+	command, usage := package_store_parse(args[first:], context.temp_allocator)
+	return usage == "" && command.help
+}
+
+@(private = "file")
+models_failure :: proc(reason: string) {
+	_ = pdfcli.write_all(.Err, "noko: error: model: ")
+	_ = pdfcli.write_all(.Err, reason)
+	_ = pdfcli.write_all(.Err, "\n")
+}
+
 // Add configured models to a launch command. exit is zero to continue with out.
 // The config is read only when the command leaves a model unnamed. The values
 // live as long as the process.
-model_args_apply :: proc(args: []string) -> (out: []string, exit: int) {
+model_args_apply :: proc(args: []string, load: Models_Loader = models_config_load, allocator := context.allocator) -> (out: []string, exit: int) {
 	if route, bad := modelargs.refused(args); bad {
 		model_refused(route)
 		return args, 2
 	}
 	p := modelargs.plan(args)
-	if p.count == 0 {return args, 0}
-	m := new(Models_Config)
-	models_config_load(m, process_home())
-	if reason := models_status_reason(m.status); reason != "" {
-		_ = pdfcli.write_all(.Err, "noko: error: model: ")
-		_ = pdfcli.write_all(.Err, reason)
-		_ = pdfcli.write_all(.Err, "\n")
+	if p.count == 0 || package_help_only(args) {return args, 0}
+	// lifetime: out borrows the model names from m, which is never released.
+	m, failed := new(Models_Config, allocator)
+	if failed != nil {
+		models_failure("out_of_memory")
 		return args, 1
 	}
-	filled, missing, ok := modelargs.fill(args, &p, &m.config, context.allocator)
-	if !ok {
+	load(m, process_home())
+	if reason := models_status_reason(m.status); reason != "" {
+		models_failure(reason)
+		return args, 1
+	}
+	filled, missing, failure := modelargs.fill(args, &p, &m.config, allocator)
+	switch failure {
+	case .None:
+	case .Missing:
 		needs_model(missing)
 		return args, 2
+	case .Memory:
+		models_failure("out_of_memory")
+		return args, 1
 	}
 	for need in p.needs[:p.count] {
 		if !need.note {continue}

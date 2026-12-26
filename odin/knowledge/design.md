@@ -70,7 +70,9 @@ Gate: `mise run --jobs 1 verify:packages`, then `mise run --jobs 1 verify:knowle
 - **Publication.** Writers hold an exclusive directory lock, reload the current image, run the
   pure domain, prepare the complete candidate image and publish through an exclusive stage, file
   and directory syncs and an atomic rename. A failure before the rename leaves the old image (possibly with an
-  unreferenced object). A failure after it returns `Indeterminate` with no receipt; that handle
+  unreferenced object) and removes the image stage while its name still holds it as a private
+  single link. Stage names carry the process id and a process-wide ticket, so a stage left by a
+  dead process does not block later writers, and no unknown name is removed. A failure after it returns `Indeterminate` with no receipt; that handle
   refuses writes until reopened or re-snapshotted, and a reopened handle sees the durable
   result.
 - **Ownership.** `open` takes a live private (0700, owner, no ACL) directory descriptor,

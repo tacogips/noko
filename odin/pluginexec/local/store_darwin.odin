@@ -154,7 +154,7 @@ record_json :: proc(r: New_Record) -> string {
 // Add one record, keeping every peer spelled as stored and IDs ascending.
 // The caller holds the index lock.
 @(private)
-publish_record :: proc(s: ^Store, id, spelled: string) -> bool {
+publish_record :: proc(s: ^Store, id, spelled: string, fault: ^Faults = nil) -> Publication {
 	b := strings.builder_make()
 	strings.write_string(&b, RECORDS_PREFIX)
 	added := false
@@ -169,7 +169,7 @@ publish_record :: proc(s: ^Store, id, spelled: string) -> bool {
 		}
 		one := reg.Document{src = s.document.src, records = s.document.records[i:i + 1], allocator = context.allocator}
 		encoded, status := reg.encode(&one, context.allocator)
-		if status != .Ok {return false}
+		if status != .Ok {return .Unpublished}
 		text := string(encoded[:])
 		if written > 0 {strings.write_byte(&b, ',')}
 		strings.write_string(&b, text[len(RECORDS_PREFIX):len(text) - len(RECORDS_SUFFIX)])
@@ -182,8 +182,8 @@ publish_record :: proc(s: ^Store, id, spelled: string) -> bool {
 	strings.write_string(&b, RECORDS_SUFFIX)
 	text := strings.to_string(b)
 	_, status := reg.decode(text, s.root, context.allocator)
-	if status != .Ok {return false}
-	return replace_file(s.root, INDEX_NAME, transmute([]u8)text)
+	if status != .Ok {return .Unpublished}
+	return replace_file(s.root, INDEX_NAME, transmute([]u8)text, fault)
 }
 
 // The recorded digest of each pinned executable of one plugin.
@@ -239,11 +239,12 @@ write_serials :: proc(home_root: string, serials: Serials) -> bool {
 		strings.write_string(&b, strconv.write_uint(digits[:], serials[key], 10))
 	}
 	strings.write_byte(&b, '}')
-	return replace_file(home_root, SERIALS_NAME, transmute([]u8)strings.to_string(b))
+	return replace_file(home_root, SERIALS_NAME, transmute([]u8)strings.to_string(b)) == .Durable
 }
 
+// made names the sidecar once it is in place, also when its sync failed.
 @(private)
-write_verified :: proc(store_path: string, release: ^px.Release, tree, spelled: string) -> bool {
+write_verified :: proc(store_path: string, release: ^px.Release, tree, spelled: string, made: ^Object_Id) -> bool {
 	b := strings.builder_make()
 	strings.write_string(&b, `{"record":`)
 	strings.write_string(&b, spelled)
@@ -267,7 +268,7 @@ write_verified :: proc(store_path: string, release: ^px.Release, tree, spelled: 
 	_, status := reg.decode_verified(text, store_path, context.allocator)
 	if status != .Ok {return false}
 	name := strings.concatenate({release.plugin_id, ".json"})
-	return replace_file(join(store_path, "verified-releases"), name, transmute([]u8)text)
+	return replace_file(join(store_path, "verified-releases"), name, transmute([]u8)text, made = made) == .Durable
 }
 
 @(private)

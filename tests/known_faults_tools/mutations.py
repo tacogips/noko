@@ -16,6 +16,8 @@ sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
 
 TIMEOUT = 1800
+# Controls that may run at once.
+WORKERS = 2
 
 
 def sh(argv, cwd, env=None):
@@ -106,6 +108,12 @@ CONTROLS = [
 ]
 
 
+def run_controls(control, controls, executor=ThreadPoolExecutor):
+    """Every numbered control once, at most WORKERS at a time; the failures in order."""
+    with executor(WORKERS) as pool:
+        return [p for p in pool.map(control, enumerate(controls, 1)) if p]
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -131,8 +139,7 @@ def main():
         shutil.rmtree(copy, ignore_errors=True)
         return None
 
-    with ThreadPoolExecutor(3) as pool:
-        problems = [p for p in pool.map(control, enumerate(CONTROLS, 1)) if p]
+    problems = run_controls(control, CONTROLS)
     for problem in problems:
         print("FAIL " + problem)
     print("known_faults_tools mutations: %d controls, %d failures" % (len(CONTROLS), len(problems)))

@@ -97,6 +97,14 @@ resolve_reads_two_stores_and_creates_nothing :: proc(t: ^testing.T) {
 	// The same id in the other store is one too many.
 	install_plugin(t, w, "demo", manifest_of("demo"), "user")
 	testing.expect_value(t, answer(w, want), px.Step_Refusal.Ambiguous)
+	// A store that cannot be collected is not an absent store.
+	for at in ([?]int{1, 2}) {
+		faults := Faults{collect_at = at}
+		lost := w
+		lost.env.fault = &faults
+		testing.expect_value(t, answer(lost, want), px.Step_Refusal.Memory)
+		testing.expect_value(t, faults.collected, at)
+	}
 }
 
 @(test)
@@ -132,7 +140,7 @@ resolve_refuses_every_drift :: proc(t: ^testing.T) {
 	text, _, status := read_file(index, 1 << 20)
 	testing.expect_value(t, status, Read_Status.Ok)
 	disabled, _ := strings.replace(string(text), `"enabled":true`, `"enabled":false`, 1)
-	testing.expect(t, disabled != string(text) && replace_file(join(w.env.home, ".noko/plugins"), INDEX_NAME, transmute([]u8)disabled))
+	testing.expect(t, disabled != string(text) && replace_file(join(w.env.home, ".noko/plugins"), INDEX_NAME, transmute([]u8)disabled) == .Durable)
 	testing.expect_value(t, answer(w, want), px.Step_Refusal.Disabled)
 }
 

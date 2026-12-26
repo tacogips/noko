@@ -50,4 +50,41 @@ rows_are_admitted_selected_and_filtered :: proc(t: ^testing.T) {
 	testing.expect_value(t, chosen[0].id, "one")
 	_, missing := select_rows(rows, "absent")
 	testing.expect_value(t, missing, "package registry not found: absent")
+
+	// An unconfigured repository builds its row and then its ID. Either refused
+	// selects nothing, and "" never stands for a refusal.
+	url := "https://github.com/nobody/else"
+	for ordinal in 1 ..= 2 {
+		state := Nth_Refusal{backing = context.allocator, refuse_at = ordinal}
+		selected, problem := select_rows(rows, url, mem.Allocator{refuse_nth, &state})
+		testing.expectf(t, state.calls >= ordinal, "%d: not reached", ordinal)
+		testing.expectf(t, len(selected) == 0 && problem == "out of memory", "%d: %v %q", ordinal, selected, problem)
+	}
+	state := Nth_Refusal{backing = context.allocator, refuse_at = 1}
+	_, unformatted := select_rows(rows, "absent", mem.Allocator{refuse_nth, &state})
+	testing.expect_value(t, unformatted, "package registry not found")
+
+	generated, problem := select_rows(rows, url)
+	testing.expect_value(t, problem, "")
+	if !testing.expect_value(t, len(generated), 1) {return}
+	testing.expect_value(t, generated[0], Row{id = "github-nobody-else", url = url, branch = "main"})
+	configured, _ := select_rows(rows, "two")
+	testing.expect(t, len(configured) == 1 && raw_data(configured) == raw_data(rows[1:]), "a configured row is borrowed")
+}
+
+@(private = "file")
+Nth_Refusal :: struct {
+	backing:          mem.Allocator,
+	calls, refuse_at: int,
+}
+
+@(private = "file")
+refuse_nth :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	s := (^Nth_Refusal)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		s.calls += 1
+		if s.calls == s.refuse_at {return nil, .Out_Of_Memory}
+	}
+	return s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
 }

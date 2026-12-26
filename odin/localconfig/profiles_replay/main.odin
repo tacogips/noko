@@ -12,16 +12,17 @@ import q "../../../vendor/raven/quint-odin"
 import lc ".."
 
 STATE_VARS := [?]string{"s", "inp"}
-S_FIELDS := [?]string{"rev", "active", "members", "status"}
-INP_FIELDS := [?]string{"op", "ex", "ea", "name", "rev", "count"}
+S_FIELDS := [?]string{"rev", "active", "members", "dgen", "status"}
+INP_FIELDS := [?]string{"op", "ex", "ea", "name", "gen", "rev", "count"}
 
 Action :: struct {
 	op:                        string,
-	ex, ea, name, rev, count: i64,
+	ex, ea, name, gen, rev, count: i64,
 }
 
 Expected :: struct {
 	rev, active: i64,
+	dgen:        i64, // generation of "default", 0 while absent
 	members:     [lc.CATALOG_MAX_PROFILES]i64,
 	count:       int,
 	status:      string,
@@ -51,10 +52,11 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (act: Action, err: q.D
 	act.ex = ranged(q.field_value(inp, "ex"), 0, lc.CATALOG_MAX_REVISION, "ex outside the model alphabet") or_return
 	act.ea = ranged(q.field_value(inp, "ea"), 0, 999, "ea outside the model alphabet") or_return
 	act.name = ranged(q.field_value(inp, "name"), 0, 999, "name outside the model alphabet") or_return
+	act.gen = ranged(q.field_value(inp, "gen"), 0, 999, "gen outside the model alphabet") or_return
 	act.rev = ranged(q.field_value(inp, "rev"), 0, lc.CATALOG_MAX_REVISION, "rev outside the model alphabet") or_return
 	act.count = ranged(q.field_value(inp, "count"), 0, lc.CATALOG_MAX_PROFILES, "count outside the model alphabet") or_return
 	switch act.op {
-	case "start", "create", "switch", "remove":
+	case "start", "create", "switch", "remove", "write":
 	case "seed":
 		if act.count < 1 {return act, fault("seed needs members")}
 	case:
@@ -75,6 +77,7 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q
 		e.members[i] = ranged(member, 1, 999, "member outside the model alphabet") or_return
 	}
 	e.count = len(members)
+	e.dgen = ranged(q.field_value(st, "dgen"), 0, 999, "dgen outside the model alphabet") or_return
 	e.status = q.expect_string(q.field_value(st, "status")) or_return
 	return
 }
@@ -124,6 +127,15 @@ apply_step :: proc(s: ^State, act: Action) -> bool {
 		s.catalog.active = s.catalog.members[0].name
 		s.status = "ok"
 		return lc.valid_catalog(&s.catalog)
+	case "write":
+		active_buf: [8]u8
+		seen := lc.Observed_Selection {
+			catalog_revision = act.ex,
+			active           = name_of(act.ea, active_buf[:]),
+			generation       = u64(act.gen),
+		}
+		s.status = "ok" if lc.selection_current(&s.catalog, seen) else "stale"
+		return true
 	case "create": op = .Create
 	case "switch": op = .Switch
 	case "remove": op = .Remove
@@ -156,6 +168,11 @@ compare :: proc(s: ^State, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
 	ok = q.check_field(diffs, "rev", e.rev, s.catalog.revision) && ok
 	ok = q.check_field(diffs, "active", e.active, id_of(&s.catalog.active)) && ok
 	ok = q.check_field(diffs, "count", i64(e.count), i64(s.catalog.count)) && ok
+	default_generation: u64
+	for i in 0 ..< s.catalog.count {
+		if id_of(&s.catalog.members[i].name) == 1 {default_generation = s.catalog.members[i].generation}
+	}
+	ok = q.check_field(diffs, "dgen", e.dgen, i64(default_generation)) && ok
 	for i in 0 ..< min(e.count, s.catalog.count) {
 		have := id_of(&s.catalog.members[i].name)
 		if have != e.members[i] {

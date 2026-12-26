@@ -101,6 +101,28 @@ decide :: proc "contextless" (f: Facts) -> (Outcome, Reason) {
 	return .Admitted, .None
 }
 
+// How far the lockfile rename, the commit point, got.
+Publication :: enum u8 {
+	Unpublished,
+	Visible, // renamed, but the directory sync failed
+	Durable,
+}
+
+Finish :: enum u8 {
+	Undo, // restore the previous trees and receipts
+	Keep_Pending, // keep the journal and backups; never undo a visible lockfile
+	Complete,
+}
+
+publication_finish :: proc "contextless" (p: Publication) -> Finish {
+	switch p {
+	case .Unpublished: return .Undo
+	case .Visible: return .Keep_Pending
+	case .Durable: return .Complete
+	}
+	return .Keep_Pending
+}
+
 // The identity one locked package is replayed against.
 Pin :: struct {
 	name, version, digest: string,

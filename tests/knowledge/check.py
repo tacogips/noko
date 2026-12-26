@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 
@@ -20,6 +21,8 @@ PKG = ROOT / "odin/knowledge"
 TESTS = ROOT / "tests/knowledge"
 SEEDS = 20
 STEPS = 30
+# Every ordinary process gets this long.
+PROCESS_LIMIT = 1800
 CONTROLS = {
     # mutant: (unit test that must fail or None, consumer must fail, replay field that must differ)
     "stale_bypass": ("stale_version_wins_and_changes_nothing", True, "status"),
@@ -28,11 +31,77 @@ CONTROLS = {
 }
 
 
+def logged(log, argv, env=None, cwd=None):
+    """Run argv with both streams kept in the new file `log`: (exit status, its text)."""
+    with log.open("x") as output:
+        result = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
+                                timeout=PROCESS_LIMIT, env=dict(os.environ, **(env or {})), cwd=cwd or ROOT)
+    return result.returncode, log.read_text(errors="replace")
+
+
+def witness(binary, traces, field, evidence, mutant, env):
+    """The first trace whose replay fails and names `field`, or None. Every replay keeps its log."""
+    for trace in traces:
+        code, text = logged(evidence / f"control-{mutant}-{trace.stem}.log", [binary, trace], env)
+        if code != 0 and field in text:
+            return trace
+    return None
+
+
+def controls():
+    """The limit and outcomes of the process helpers, over a fake subprocess.run."""
+    def check(ok, detail):
+        if not ok:
+            raise ValueError("process control " + detail)
+
+    def fake(answers, limits):
+        def run(argv, **kwargs):
+            limits.append(kwargs.get("timeout"))
+            answer = answers.pop(0)
+            if answer is None:
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            code, output = answer
+            if "stdout" in kwargs:
+                kwargs["stdout"].write(output)
+            return subprocess.CompletedProcess(argv, code, output, "")
+        return mock.patch.object(subprocess, "run", run)
+
+    def raised(call):
+        try:
+            call()
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            return type(error)
+        return None
+
+    traces = [Path(f"t{i}.itf.json") for i in range(3)]
+    with tempfile.TemporaryDirectory() as root:
+        work = Path(root)
+        limits = []
+        with fake([(0, "out")], limits):
+            check(logged(work / "a.log", ["a"]) == (0, "out"), "log")
+        with fake([(0, "field status"), (1, "unrelated"), (1, "field status differs")], limits):
+            check(witness("m", traces, "field status", work, "found", {}) == traces[2], "expected field failure")
+        check(all((work / f"control-found-{t.stem}.log").is_file() for t in traces), "a trace log is missing")
+        with fake([(0, "field status"), (1, "unrelated"), (1, "")], limits):
+            check(witness("m", traces, "field status", work, "none", {}) is None, "an unrelated failure was accepted")
+        with fake([(0, "abc\n")], limits):
+            check(git("rev-parse", "HEAD") == "abc", "revision")
+        with fake([(128, "")], limits):
+            check(raised(lambda: git("rev-parse", "HEAD")) is RuntimeError, "a failed revision lookup was accepted")
+        for name, call in (("wrapper", lambda: logged(work / "b.log", ["b"])),
+                           ("replay", lambda: witness("m", traces, "field", work, "late", {})),
+                           ("revision", lambda: git("rev-parse", "HEAD"))):
+            with fake([None], limits):
+                check(raised(call) is subprocess.TimeoutExpired, name + ": a timeout was swallowed")
+        check(len(limits) == 12 and all(limit is not None and limit >= 1800 for limit in limits), f"limits {limits}")
+
+
 def main():
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
+    controls()
     (ROOT / ".raven").mkdir(exist_ok=True)
     evidence = Path(tempfile.mkdtemp(prefix="knowledge-check.", dir=ROOT / ".raven"))
     work = Path(tempfile.mkdtemp(prefix="knowledge-bin.", dir=scratch_root))
@@ -41,15 +110,11 @@ def main():
 
     def run(name, argv, env=None, expect_fail=False, cwd=None):
         log = evidence / (name + ".log")
-        merged = dict(os.environ, **(env or {}))
-        with log.open("x") as output:
-            result = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
-                                    timeout=1800, env=merged, cwd=cwd or ROOT)
-        text = log.read_text(errors="replace")
-        ok = (result.returncode != 0) if expect_fail else (result.returncode == 0)
-        summary["steps"].append({"name": name, "exit": result.returncode,
+        code, text = logged(log, argv, env, cwd)
+        ok = (code != 0) if expect_fail else (code == 0)
+        summary["steps"].append({"name": name, "exit": code,
                                  "expected_failure": expect_fail, "log": str(log.relative_to(ROOT))})
-        print(name, "exit", result.returncode, "(expected failure)" if expect_fail else "", flush=True)
+        print(name, "exit", code, "(expected failure)" if expect_fail else "", flush=True)
         if not ok:
             raise RuntimeError(name + " failed:\n" + text[-2000:])
         return text
@@ -159,15 +224,7 @@ def main():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
                                          f"-define:KNOWLEDGE_MUTANT={mutant}", f"-out:{binary}"])
-        failing = None
-        for trace in traces:
-            log = evidence / f"control-{mutant}-{trace.stem}.log"
-            with log.open("x") as output:
-                result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
-                                        env=dict(os.environ, RAVEN_RUN_DIR=str(work)), timeout=900)
-            if result.returncode != 0 and field in log.read_text(errors="replace"):
-                failing = trace
-                break
+        failing = witness(binary, traces, field, evidence, mutant, {"RAVEN_RUN_DIR": str(work)})
         require(failing is not None, f"control {mutant} never failed the {field} comparison")
         minimized = evidence / f"minimized-{mutant}.itf.json"
         run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
@@ -185,7 +242,10 @@ def main():
 
 
 def git(*args):
-    return subprocess.run(["git", *args], capture_output=True, text=True, cwd=ROOT).stdout.strip()
+    result = subprocess.run(["git", *args], capture_output=True, text=True, cwd=ROOT, timeout=PROCESS_LIMIT)
+    if result.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed with {result.returncode}: {result.stderr[-2000:]}")
+    return result.stdout.strip()
 
 
 if __name__ == "__main__":

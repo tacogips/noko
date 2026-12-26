@@ -3,6 +3,7 @@ package catalog
 
 import "core:mem"
 import "core:sys/posix"
+import "core:strings"
 import "core:testing"
 
 @(private = "file")
@@ -114,6 +115,67 @@ definition_preview_and_refusals_write_nothing :: proc(t: ^testing.T) {
  expect_refusal(t, &owner, EDITOR, update_request(1, 1, 2, "b"), .Cancelled)
  owner.cancel = nil
  testing.expect(t, sql_scalar(owner.db, "SELECT count(*) FROM receipts", 1) == .None)
+}
+
+@(private = "file")
+refuse_preview_rollback :: proc "c" (arg: rawptr, action: i32, first, second, database, trigger: cstring) -> i32 {
+ if action == 22 && first != nil && string(first) == "ROLLBACK" {
+  (^int)(arg)^ += 1
+  return 1
+ }
+ return 0
+}
+
+@(test)
+definition_preview_rollback_failure_returns_empty :: proc(t: ^testing.T) {
+ owner, fd, ok := definition_fixture(t)
+ defer if fd >= 0 { _ = test_close(fd) }
+ if !ok { return }
+ defer _ = close(&owner)
+ req := update_request(1, 1, 0, "b")
+ candidate, success := preview_definition(&owner, EDITOR, req, context.allocator)
+ testing.expect_value(t, success, Error.None)
+ testing.expect(t, candidate.version == 2 && candidate.revision == 2 && strings.contains(string(candidate.document), `"text":"b"`))
+ release_definition_result(&candidate)
+ hits := 0
+ testing.expect_value(t, sqlite3_set_authorizer(owner.db, refuse_preview_rollback, &hits), i32(0))
+ result, why := preview_definition(&owner, EDITOR, req, context.allocator)
+ testing.expect_value(t, hits, 1)
+ testing.expect_value(t, why, Error.Unknown)
+ testing.expect(t, owner.quarantined && result.document == nil && result.version == 0 && result.revision == 0 && !result.replayed && result.allocator == mem.Allocator{})
+ release_definition_result(&result)
+ _ = sqlite3_set_authorizer(owner.db, nil, nil)
+ root := owner.root
+ testing.expect_value(t, close(&owner), Error.None)
+ reopened, reopen_error := open(root, .Existing, context.allocator)
+ testing.expect_value(t, reopen_error, Error.None)
+ if reopen_error == .None {
+  current, current_error := current_definition(&reopened, EDITOR, "demo", context.allocator)
+  testing.expect_value(t, current_error, Error.None)
+  testing.expect(t, current.version == 1 && current.revision == 1 && string(current.document) == SOURCE)
+  release_definition_result(&current)
+  testing.expect(t, sql_scalar(reopened.db, "SELECT count(*) FROM history", 1) == .None)
+  testing.expect(t, sql_scalar(reopened.db, "SELECT count(*) FROM receipts", 1) == .None)
+  testing.expect_value(t, close(&reopened), Error.None)
+ }
+}
+
+@(test)
+definition_edit_replay_rollback_failure_returns_empty :: proc(t: ^testing.T) {
+ owner, fd, ok := definition_fixture(t)
+ defer if fd >= 0 { _ = test_close(fd) }
+ if !ok { return }
+ defer _ = close(&owner)
+ req := update_request(1, 1, 3, "b")
+ expect_edit(t, &owner, req, 2, 2)
+ hits := 0
+ testing.expect_value(t, sqlite3_set_authorizer(owner.db, refuse_preview_rollback, &hits), i32(0))
+ result, why := edit_definition(&owner, EDITOR, req, context.allocator)
+ testing.expect_value(t, hits, 1)
+ testing.expect_value(t, why, Error.Unknown)
+ testing.expect(t, owner.quarantined && result.document == nil && result.version == 0 && result.revision == 0 && result.allocator == mem.Allocator{} && !result.replayed)
+ release_definition_result(&result)
+ _ = sqlite3_set_authorizer(owner.db, nil, nil)
 }
 
 @(test)

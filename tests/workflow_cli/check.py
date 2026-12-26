@@ -41,7 +41,7 @@ def boundaries():
 
 
 def unit():
-    suites = (("odin/workflowcli", "", 6, []),
+    suites = (("odin/workflowcli", "", 7, []),
               ("odin/catalog", ",".join("catalog." + n for n in (
                   "registry_publication_is_fenced_atomic_and_durable",
                   "registry_decision_orders_refusals",
@@ -54,7 +54,8 @@ def unit():
                   "workflow_cli_input_is_bounded",
                   "workflow_cli_maps_errors_to_distinct_refusals",
                   "definition_cli_dispatch_claims_only_its_words",
-                  "definition_cli_paths_collapse_and_refuse_parents")), 6, ["-vet-packages:main,workflowcli"]))
+                  "definition_cli_paths_collapse_and_refuse_parents",
+                  "workflow_export_refuses_before_placement")), 7, ["-vet-packages:main,workflowcli"]))
     for mode in check_modes.select(("none", "speed")):
         for package, names, count, extra in suites:
             label = f"unit-{Path(package).name}-{mode}"

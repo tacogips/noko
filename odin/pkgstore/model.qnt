@@ -11,7 +11,9 @@ module model {
   }
   type Input = {
     op: str, overwrite: bool, dryRun: bool, deps: bool,
-    dependents: bool, pin: bool, rows: bool
+    dependents: bool, pin: bool, rows: bool,
+    // Where the lockfile publication fails: "none", "rename" or "sync".
+    fault: str
   }
   type Result = { outcome: str, reason: str, priorGeneration: int, priorDigest: int, priorSynced: int, priorWrites: int }
 
@@ -25,8 +27,12 @@ module model {
   var res: Result
 
   pure def mk(op: str, overwrite: bool, dryRun: bool, deps: bool, dependents: bool, pin: bool, rows: bool): Input =
-    { op: op, overwrite: overwrite, dryRun: dryRun, deps: deps, dependents: dependents, pin: pin, rows: rows }
+    { op: op, overwrite: overwrite, dryRun: dryRun, deps: deps, dependents: dependents, pin: pin, rows: rows, fault: "none" }
   pure def plain(op: str): Input = mk(op, false, false, true, false, true, true)
+
+  pure def faulted(op: str, fault: str): Input = { ...plain(op), fault: fault }
+
+  pure def writesLock(op: str): bool = op == "install" or op == "update" or op == "remove"
 
   pure def isEnvironment(op: str): bool = op == "corrupt" or op == "interrupt" or op == "repair"
 
@@ -79,10 +85,22 @@ module model {
     else if (op == "interrupt") { ...s, pending: true }
     else { ...s, lockValid: true, pending: false }
 
+  // The lockfile rename is the commit point. A failed rename restores the store.
+  // A rename whose directory sync fails is never undone and stays pending.
+  pure def published(a: Input, d: { outcome: str, reason: str }): { outcome: str, reason: str } =
+    if (d.outcome != "Committed" or not(writesLock(a.op))) d
+    else if (a.fault == "rename") verdict("Refused", "Unpublished")
+    else if (a.fault == "sync") verdict("Uncertain", "Recovery_Pending")
+    else d
+
+  pure def after(s: Store, op: str, outcome: str): Store =
+    if (outcome == "Uncertain") { ...effect(s, op, "Committed"), pending: true }
+    else effect(s, op, outcome)
+
   action act(a: Input): bool = {
-    val d = if (isEnvironment(a.op)) verdict("None", "None") else judge(cur, a)
+    val d = if (isEnvironment(a.op)) verdict("None", "None") else published(a, judge(cur, a))
     all {
-      cur' = if (isEnvironment(a.op)) environment(cur, a.op) else effect(cur, a.op, d.outcome),
+      cur' = if (isEnvironment(a.op)) environment(cur, a.op) else after(cur, a.op, d.outcome),
       inp' = a,
       res' = {
         outcome: d.outcome, reason: d.reason, priorGeneration: cur.generation,
@@ -105,7 +123,8 @@ module model {
     nondet dependents = oneOf(Set(true, false))
     nondet pin = oneOf(Set(true, false))
     nondet rows = oneOf(Set(true, false))
-    act(mk(op, overwrite, dryRun, deps, dependents, pin, rows))
+    nondet fault = oneOf(Set("none", "rename", "sync"))
+    act({ ...mk(op, overwrite, dryRun, deps, dependents, pin, rows), fault: fault })
   }
 
   val inv = and {
@@ -118,6 +137,7 @@ module model {
     (inp.op == "ci" or inp.op == "sync" or inp.op == "checkout") and not(inp.pin) implies res.outcome == "Refused",
     inp.op == "run" and res.outcome == "Admitted" implies cur.synced == cur.lockDigest,
     inp.op == "sync" and res.outcome == "Committed" implies cur.synced == cur.lockDigest,
+    res.outcome == "Uncertain" implies and { cur.pending, cur.synced == res.priorSynced },
   }
 
   run installTest = init
@@ -142,6 +162,12 @@ module model {
     .expect(res.reason == "Invalid_Lock" and cur.synced == 0)
     .then(act(plain("repair"))).then(act(plain("interrupt"))).then(act(plain("remove")))
     .expect(res.reason == "Pending_Transaction" and cur.installed)
+    .then(act(plain("repair"))).then(act(faulted("remove", "rename")))
+    .expect(res.reason == "Unpublished" and cur.installed and cur.lockDigest == 2 and not(cur.pending))
+    .then(act(faulted("remove", "sync")))
+    .expect(res.outcome == "Uncertain" and cur.pending and not(cur.installed) and cur.lockDigest == 3)
+    .then(act(plain("sync")))
+    .expect(res.reason == "Pending_Transaction" and cur.synced == 0)
   run updateTest = init
     .then(act(plain("install"))).then(act(mk("update", false, true, true, false, true, true)))
     .expect(res.outcome == "Planned" and cur.lockDigest == 2)

@@ -40,6 +40,31 @@ remove_tree :: proc(home: string) {
 	}
 }
 
+// Closes for real and reports an error for the close numbered fail_at.
+@(private = "file")
+Close_Fault :: struct {
+	fail_at, closes, broken: int, // broken counts closes of a closed descriptor
+}
+
+@(private = "file")
+fault_release :: proc(data: rawptr, fd: posix.FD) -> bool {
+	f := (^Close_Fault)(data)
+	f.closes += 1
+	real := posix.close(fd) == .OK
+	if !real {f.broken += 1}
+	return real && f.closes != f.fail_at
+}
+
+@(private = "file")
+refused_close :: proc(t: ^testing.T, home: string, area: Area, create: bool, fail_at, closes: int) {
+	fault := Close_Fault{fail_at = fail_at}
+	release_seam = {&fault, fault_release}
+	defer release_seam = {}
+	testing.expect_value(t, admit(home, area, create), Status.IO)
+	testing.expect_value(t, fault.closes, closes)
+	testing.expect_value(t, fault.broken, 0)
+}
+
 @(test)
 walk_reads_create_nothing :: proc(t: ^testing.T) {
 	home := fixture(t, "read")
@@ -47,6 +72,17 @@ walk_reads_create_nothing :: proc(t: ^testing.T) {
 	defer remove_tree(home)
 	for area in Area {
 		testing.expect_value(t, admit(home, area, false), Status.Absent)
+	}
+	// The one parent of an absent area is HOME.
+	refused_close(t, home, .App, false, 1, 1)
+	{
+		fault := Close_Fault{fail_at = 1}
+		release_seam = {&fault, fault_release}
+		defer release_seam = {}
+		fd, status, why := open_explained(home, .App, false)
+		testing.expect_value(t, status, Status.IO)
+		testing.expect_value(t, fd, i32(-1))
+		testing.expect_value(t, why, Refusal{"HOME", .Release})
 	}
 	_, present := mode_of(strings.concatenate({home, "/.noko"}, context.temp_allocator))
 	testing.expect(t, !present)
@@ -76,6 +112,15 @@ walk_creates_private_directories_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, status, Status.Ready)
 	testing.expect(t, fd >= 0)
 	posix.close(posix.FD(fd))
+
+	// Three parents and the folder itself. A failed parent also releases the
+	// child that was already open.
+	for fail_at in 1 ..= 3 {
+		refused_close(t, home, .Profiles, false, fail_at, fail_at + 1)
+	}
+	refused_close(t, home, .Profiles, false, 4, 4)
+	refused_close(t, home, .Profiles, true, 2, 3)
+	testing.expect_value(t, admit(home, .Profiles, false), Status.Ready)
 
 	app := strings.concatenate({home, "/.noko/nokoapp"}, context.temp_allocator)
 	capp := strings.clone_to_cstring(app, context.temp_allocator)

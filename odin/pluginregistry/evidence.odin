@@ -93,12 +93,19 @@ decode_verified :: proc(src, store: string, allocator: runtime.Allocator) -> (v:
 	p: Parser
 	ok := parse_json(&p, src, allocator)
 	// The decoded text moves to the value, so only the nodes are freed here.
-	v.text = p.text
+	built := Verified{text = p.text}
 	defer delete(p.nodes)
-	defer if status != .Ok {destroy_verified(&v)}
-	if p.oom {return v, .Memory}
-	if !ok || !read_verified(&p, store, &v) {return v, .Invalid_Document}
-	return v, .Ok
+	switch {
+	case p.oom:
+		status = .Memory
+	case !ok || !read_verified(&p, store, &built):
+		status = .Invalid_Document
+	}
+	if status != .Ok {
+		destroy_verified(&built)
+		return {}, status
+	}
+	return built, .Ok
 }
 
 // Every member of both records, compared by presence and compact spelling.

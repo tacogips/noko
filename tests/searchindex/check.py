@@ -211,6 +211,7 @@ def main():
     for label, binary in check_modes.select((("debug", debug), ("speed", noko))):
         cases = IndexCases(base, binary, fixture, work / ("cases-" + label), evidence)
         cases.run_all()
+        stray_write_control(base, binary, fixture, work / ("stray-" + label), evidence, require)
         metrics["binaries"][label] = cases.metrics
         require(not cases.fails, f"{label} CLI failures:\n" + "\n".join(cases.fails))
     summary["metrics"] = metrics
@@ -221,6 +222,30 @@ def main():
 
 def build_cases(base):
     return base.Cases
+
+
+def stray_write_control(base, binary, fixture, path, evidence, require):
+    """A write beside the stores during one sync is reported for that action alone,
+    although later fixture edits move the expected state past it."""
+    cases = IndexCases(base, binary, fixture, path, evidence)
+    real = cases.c.noko_run
+    written = []
+
+    def tampering(args, **kw):
+        done = real(args, **kw)
+        if args[:2] == ["search-index", "sync"] and not written:
+            written.append(cases.c.board.parent / "stray")
+            written[0].write_bytes(b"not a fixture edit")
+        return done
+
+    cases.c.noko_run = tampering
+    cases.c.standard()
+    cases.adopt_stores()
+    idx = cases.idx("main")
+    cases.rebuild_query_equal(idx)
+    cases.sync_cycle(idx)
+    require(written and cases.fails == ["search-index sync changed the stores"],
+            f"stray write control: {cases.fails}")
 
 
 class IndexCases:
@@ -245,11 +270,37 @@ class IndexCases:
     def stores(self):
         return [*self.c.board_args(), *self.c.know_args()]
 
+    def adopt_stores(self):
+        """The stores as the fixture left them. Only a fixture edit moves this."""
+        self.expected = self.base.tree(self.c.board.parent)
+
+    def unchanged(self, what):
+        current = self.base.tree(self.c.board.parent)
+        self.check(current == self.expected, what)
+        # One change is reported once, against the action that made it.
+        self.expected = current
+
+    def noko(self, args):
+        """One search-index invocation, with the active stores checked around it."""
+        what = " ".join(args[:2])
+        self.unchanged(f"the stores changed before {what}")
+        done = self.c.noko_run(args)
+        self.unchanged(f"{what} changed the stores")
+        return done
+
+    def edit(self, lines):
+        """A fixture edit. A failed one leaves the expected state as it was."""
+        self.unchanged("the stores changed before a fixture edit")
+        failed = len(self.fails)
+        self.c.apply(self.c.board, self.c.know, lines)
+        if len(self.fails) == failed:
+            self.adopt_stores()
+
     def index(self, action, idx, *extra, stores=True):
         args = ["search-index", action, "--index", str(idx)]
         if stores:
             args += self.stores()
-        return self.c.noko_run([*args, *extra])
+        return self.noko([*args, *extra])
 
     def query(self, idx, *words, output="json"):
         start = time.monotonic()
@@ -267,13 +318,10 @@ class IndexCases:
         done = self.c.search(*self.stores(), "--output", "json", *words)
         return self.keys_of(done)
 
-    def tree_sans(self, idx):
-        return self.base.tree(self.c.base / "std")
-
     def run_all(self):
         c = self.c
         c.standard()
-        stores_before = self.base.tree(c.base / "std")
+        self.adopt_stores()
         idx = self.idx("main")
         self.help_and_grammar()
         self.status_before_build(idx)
@@ -281,17 +329,18 @@ class IndexCases:
         self.sync_cycle(idx)
         self.refusals(idx)
         self.corruption(idx)
+        original = self.expected
         self.differential()
-        self.check(self.base.tree(c.base / "std") == stores_before, "index actions changed the stores")
+        self.check(self.base.tree(c.base / "std") == original, "index actions changed the original stores")
         self.check(os.listdir(c.cwd) == [] and os.listdir(c.home) == [], "search-index wrote into cwd or HOME")
         c.finish_metrics() if hasattr(c, "finish_metrics") else None
 
     def help_and_grammar(self):
-        done = self.c.noko_run(["search-index", "--help"])
+        done = self.noko(["search-index", "--help"])
         self.check(done.returncode == 0 and b"search-index" in done.stdout, "search-index help")
-        done = self.c.noko_run(["search-index"])
+        done = self.noko(["search-index"])
         self.check(done.returncode == 2 and done.stdout == b"", "missing action is a usage error")
-        done = self.c.noko_run(["search-index", "rebuild"])
+        done = self.noko(["search-index", "rebuild"])
         self.check(done.returncode == 2 and done.stdout == b"", "missing --index is a usage error")
         done = self.c.noko_run(["search", "--index", str(self.idx("g")), "quartzneedle"])
         self.check(done.returncode == 2 and done.stdout == b"", "plain search must reject --index")
@@ -333,14 +382,14 @@ class IndexCases:
         done = self.index("sync", idx, "--output", "json")
         self.check(done.returncode == 0 and json.loads(done.stdout).get("unchanged") is True,
                    f"sync of a fresh index is an idempotent no-op: {done.stdout[:200]!r}")
-        c.apply(c.board, c.know, ["task\ttopic:ops\tpurpleharbor task"])
+        self.edit(["task\ttopic:ops\tpurpleharbor task"])
         stale = self.query(idx, "purpleharbor")
         self.check(stale.returncode == 1 and stale.stdout == b"", "query against stale index refuses with no output")
         done = self.index("sync", idx, "--output", "json")
         self.check(done.returncode == 0 and json.loads(done.stdout).get("generation") == 2, "sync publishes generation 2")
         got = self.keys_of(self.query(idx, "purpleharbor"))
         self.check(got == self.disposable("purpleharbor") and got, "synced query sees the new task")
-        c.apply(c.board, c.know, ["delete\t1\t1\tops"])
+        self.edit(["delete\t1\t1\tops"])
         self.check(self.query(idx, "日本語").returncode == 1, "deleted note leaves the index stale")
         done = self.index("sync", idx, "--output", "json")
         self.check(done.returncode == 0, "sync after delete")
@@ -355,15 +404,15 @@ class IndexCases:
         # A narrower caller scope never sees rows of a wider build.
         narrow = ["search-index", "query", "--index", str(idx), "--board", str(c.board), "--board-topic", "ops",
                   "--output", "json", "purpleharbor"]
-        done = c.noko_run(narrow)
+        done = self.noko(narrow)
         self.check(done.returncode in (0, 1), "narrow query exits cleanly")
         if done.returncode == 0:
             self.check(self.keys_of(done) == self.disposable_board("purpleharbor"), "narrow query leaks no knowledge rows")
         other = self.idx("other-binding")
-        done = c.noko_run(["search-index", "sync", "--index", str(other), *self.stores()])
+        done = self.noko(["search-index", "sync", "--index", str(other), *self.stores()])
         self.check(done.returncode == 1 and done.stdout == b"", "sync without a base refuses")
         # The index directory may never be a store directory.
-        done = c.noko_run(["search-index", "rebuild", "--index", str(c.board), *self.stores()])
+        done = self.noko(["search-index", "rebuild", "--index", str(c.board), *self.stores()])
         self.check(done.returncode != 0 and done.stdout == b"", "index inside a store is refused")
         loose = self.idx("loose")
         os.chmod(loose, 0o755)
@@ -403,6 +452,7 @@ class IndexCases:
         """Independent corpus: brute-force substring reference against the persistent index."""
         c = self.c
         c.board, c.know = c.world("diff")
+        self.adopt_stores()
         lines, docs = [], {}
         words = ["alpha", "beta", "gammaray", "日本語", "検索", "éclair", "naïve", "zeta"]
         for i in range(1, 13):
@@ -413,7 +463,7 @@ class IndexCases:
         for extra in ("café combiningmark", "café precomposedmark", "ka゙na combiningkana"):
             lines.append("task\ttopic:ops\t" + extra)
             docs[("task", len(docs) + 1)] = extra
-        c.apply(c.board, c.know, lines)
+        self.edit(lines)
         idx = self.idx("diff")
         done = self.index("rebuild", idx)
         self.check(done.returncode == 0, "differential rebuild")

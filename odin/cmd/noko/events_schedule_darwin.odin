@@ -458,13 +458,16 @@ ees_offer_event :: proc(
 	server: ^Ees_Server,
 	row: ^Ees_Schedule,
 	second: i64,
-	allocator: mem.Allocator,
+	parent: mem.Allocator,
 ) -> (
 	done: Ees_Done,
 	fresh: bool,
 	source_id, event_id: string,
 	ok: bool,
 ) {
+	// lifetime: the returned ids borrow parent; guard is used only in this call.
+	guard: Ees_Guard
+	allocator := ees_guard_init(&guard, parent)
 	config := server.run.config
 	rules := config.rules[:]
 	payload := make([dynamic]u8, allocator)
@@ -510,7 +513,7 @@ ees_offer_event :: proc(
 	}
 	// Runs started while this is set belong to the schedule.
 	server.run.agents.tag = row.tag
-	items, _, result := ees_process(&server.run, rules, &events, envelope, string(rendered[:]), allocator)
+	items, _, result := ees_process(&server.run, rules, &events, envelope, string(rendered[:]), &guard)
 	server.run.agents.tag = 0
 	for item in items {
 		fresh ||= !item.duplicate
@@ -518,7 +521,6 @@ ees_offer_event :: proc(
 	return result, fresh, source_id, event_id, true
 }
 
-@(private = "file")
 ees_hand_over :: proc(server: ^Ees_Server, at: int, second: i64, allocator: mem.Allocator) {
 	// rows do not move until the next refresh.
 	row := &server.schedules.rows[at]
@@ -540,9 +542,13 @@ ees_hand_over :: proc(server: ^Ees_Server, at: int, second: i64, allocator: mem.
 		sf.settle(&row.state, &row.spec, now, true)
 	case .Stopped:
 	// No receipt was written and the loop ends.
-	case .Log_Failed:
+	case .Log_Failed, .Memory, .Full, .Torn, .Torn_After_Run, .Cut_Unconfirmed, .Cut_Unconfirmed_After_Run,
+	     .Uncertain, .Unrecorded, .Uncorrected, .Too_Large:
+		// Settled once: no requeue, no fired count and no limit step. A manual
+		// redelivery is a different matter, which the reason states.
 		sf.settle(&row.state, &row.spec, now, false)
-		ees_schedule_say("receipt log unavailable; not repeated: ", source_id, " ", event_id)
+		reason, _ := ees_done_reason(done)
+		ees_schedule_say(reason, "; the scheduler does not offer it again: ", source_id, " ", event_id)
 	}
 }
 

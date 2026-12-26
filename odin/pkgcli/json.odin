@@ -85,19 +85,25 @@ parse_string :: proc(p: ^Parser) -> (string, bool) {
 		if c == '"' {return strings.to_string(b), true}
 		if c < 0x20 {return "", false}
 		if c != '\\' {
-			strings.write_byte(&b, c)
+			if strings.write_byte(&b, c) != 1 {return "", false}
 			continue
 		}
 		if p.pos >= len(p.data) {return "", false}
 		e := p.data[p.pos]
 		p.pos += 1
 		switch e {
-		case '"', '\\', '/': strings.write_byte(&b, e)
-		case 'b': strings.write_byte(&b, '\b')
-		case 'f': strings.write_byte(&b, '\f')
-		case 'n': strings.write_byte(&b, '\n')
-		case 'r': strings.write_byte(&b, '\r')
-		case 't': strings.write_byte(&b, '\t')
+		case '"', '\\', '/':
+			if strings.write_byte(&b, e) != 1 {return "", false}
+		case 'b':
+			if strings.write_byte(&b, '\b') != 1 {return "", false}
+		case 'f':
+			if strings.write_byte(&b, '\f') != 1 {return "", false}
+		case 'n':
+			if strings.write_byte(&b, '\n') != 1 {return "", false}
+		case 'r':
+			if strings.write_byte(&b, '\r') != 1 {return "", false}
+		case 't':
+			if strings.write_byte(&b, '\t') != 1 {return "", false}
 		case 'u':
 			r, ok := hex4(p)
 			if !ok {return "", false}
@@ -110,7 +116,7 @@ parse_string :: proc(p: ^Parser) -> (string, bool) {
 			} else if r >= 0xDC00 && r <= 0xDFFF {
 				return "", false
 			}
-			strings.write_rune(&b, r)
+			if _, failed := strings.write_rune(&b, r); failed != nil {return "", false}
 		case: return "", false
 		}
 	}
@@ -162,7 +168,7 @@ parse_value :: proc(p: ^Parser, depth: int) -> (v: Value, ok: bool) {
 		if !eat(p, ']') {
 			for {
 				item := parse_value(p, depth + 1) or_return
-				append(&items, item)
+				if _, failed := append(&items, item); failed != nil {return}
 				if eat(p, ']') {break}
 				if !eat(p, ',') {return}
 			}
@@ -179,10 +185,12 @@ parse_value :: proc(p: ^Parser, depth: int) -> (v: Value, ok: bool) {
 				key := parse_string(p) or_return
 				if key in seen {return}
 				seen[key] = true
+				if key not_in seen {return} // a lost insert would admit a duplicate
 				if !eat(p, ':') {return}
 				item := parse_value(p, depth + 1) or_return
-				append(&keys, key)
-				append(&items, item)
+				// keys[i] and items[i] stay paired on every return.
+				if _, failed := append(&keys, key); failed != nil {return}
+				if _, failed := append(&items, item); failed != nil {return}
 				if eat(p, '}') {break}
 				if !eat(p, ',') {return}
 			}
@@ -231,11 +239,13 @@ text_of :: proc(v: Value, key: string) -> string {
 	return x.s if ok && x.kind == .String else ""
 }
 
+// An object of equally many keys and items, or false without them.
 @(private)
-object :: proc(keys: []string, items: []Value) -> Value {
-	k := slice.clone(keys)
-	i := slice.clone(items)
-	return Value{kind = .Object, keys = k, items = i}
+object :: proc(keys: []string, items: []Value) -> (Value, bool) #optional_ok {
+	k, k_failed := slice.clone(keys)
+	i, i_failed := slice.clone(items)
+	if k_failed != nil || i_failed != nil || len(k) != len(keys) || len(i) != len(items) {return {}, false}
+	return Value{kind = .Object, keys = k, items = i}, true
 }
 
 @(private)
@@ -295,7 +305,8 @@ write_value :: proc(b: ^strings.Builder, v: Value, pretty: bool, indent: int, ty
 		if pretty && len(v.items) > 0 {newline(b, indent)}
 		strings.write_byte(b, ']')
 	case .Object:
-		order := make([]int, len(v.keys))
+		order, failed := make([]int, len(v.keys))
+		if failed != nil {return} // a latched caller refuses the short text
 		for i in 0 ..< len(order) {
 			order[i] = i
 			if typed && v.ordered {continue}

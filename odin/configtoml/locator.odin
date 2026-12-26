@@ -18,29 +18,37 @@ is_valid_abs_path :: proc(p: string) -> bool {
 	return true
 }
 
-join_path :: proc(base, suffix: string, allocator: mem.Allocator) -> string {
+// False when the joined path cannot be allocated.
+join_path :: proc(base, suffix: string, allocator: mem.Allocator) -> (string, bool) {
 	sep := strings.has_suffix(base, "/") ? "" : "/"
-	return strings.concatenate({base, sep, suffix}, allocator)
+	out, err := strings.concatenate({base, sep, suffix}, allocator)
+	if err != nil || len(out) != len(base) + len(sep) + len(suffix) {return "", false}
+	return out, true
 }
 
 // An empty string means the variable is unset.
 resolve_config_path :: proc(xdg_config_home, home: string, allocator: mem.Allocator) -> (Location, Locate_Error) {
+	base, suffix, source := home, CONFIG_SUFFIX_HOME, Path_Source.Home
 	if xdg_config_home != "" {
 		if !is_valid_abs_path(xdg_config_home) {return {}, .Invalid_Xdg_Config_Home}
-		return {join_path(xdg_config_home, CONFIG_SUFFIX_XDG, allocator), .Xdg}, .None
+		base, suffix, source = xdg_config_home, CONFIG_SUFFIX_XDG, .Xdg
+	} else if !is_valid_abs_path(home) {
+		return {}, .Missing_Or_Invalid_Home
 	}
-	if !is_valid_abs_path(home) {return {}, .Missing_Or_Invalid_Home}
-	return {join_path(home, CONFIG_SUFFIX_HOME, allocator), .Home}, .None
+	path, joined := join_path(base, suffix, allocator)
+	if !joined {return {}, .Out_Of_Memory}
+	return {path, source}, .None
 }
 
-// Defaults anchored to a validated home.
-default_runtime_paths :: proc(home: string, allocator: mem.Allocator) -> Runtime_Paths {
-	return Runtime_Paths{
-		database = join_path(home, DATABASE_SUFFIX, allocator),
-		artifact_root = join_path(home, ARTIFACT_SUFFIX, allocator),
-		event_root = join_path(home, EVENT_SUFFIX, allocator),
-		web_auth_root = join_path(home, WEB_AUTH_SUFFIX, allocator),
-	}
+// Defaults anchored to a validated home. False, with nothing, when any of the
+// four cannot be allocated.
+default_runtime_paths :: proc(home: string, allocator: mem.Allocator) -> (Runtime_Paths, bool) {
+	database, ok1 := join_path(home, DATABASE_SUFFIX, allocator)
+	artifact_root, ok2 := join_path(home, ARTIFACT_SUFFIX, allocator)
+	event_root, ok3 := join_path(home, EVENT_SUFFIX, allocator)
+	web_auth_root, ok4 := join_path(home, WEB_AUTH_SUFFIX, allocator)
+	if !(ok1 && ok2 && ok3 && ok4) {return {}, false}
+	return {database = database, artifact_root = artifact_root, event_root = event_root, web_auth_root = web_auth_root}, true
 }
 
 is_digit :: proc(c: u8) -> bool {return c >= '0' && c <= '9'}

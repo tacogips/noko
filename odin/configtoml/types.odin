@@ -30,6 +30,7 @@ Locate_Error :: enum u8 {
 	None,
 	Invalid_Xdg_Config_Home,
 	Missing_Or_Invalid_Home,
+	Out_Of_Memory,
 }
 
 locate_message :: proc(e: Locate_Error) -> string {
@@ -37,6 +38,7 @@ locate_message :: proc(e: Locate_Error) -> string {
 	case .None: return ""
 	case .Invalid_Xdg_Config_Home: return "XDG_CONFIG_HOME is not a valid absolute path"
 	case .Missing_Or_Invalid_Home: return "missing or invalid home directory"
+	case .Out_Of_Memory: return "out of memory"
 	}
 	return ""
 }
@@ -144,6 +146,8 @@ Write_Error :: enum u8 {
 	Already_Exists,
 	Inadmissible_Target,
 	Io,
+	Busy, // another writer held the guard until the deadline; nothing changed
+	Unconfirmed, // the new file is in place, but syncing or releasing it failed
 }
 
 write_error_name :: proc(e: Write_Error) -> string {
@@ -152,6 +156,8 @@ write_error_name :: proc(e: Write_Error) -> string {
 	case .Already_Exists: return "already_exists"
 	case .Inadmissible_Target: return "inadmissible_target"
 	case .Io: return "io_error"
+	case .Busy: return "busy"
+	case .Unconfirmed: return "write_unconfirmed"
 	}
 	return "io_error"
 }
@@ -162,6 +168,8 @@ write_error_message :: proc(e: Write_Error) -> string {
 	case .Already_Exists: return "configuration file already exists (pass --force to overwrite)"
 	case .Inadmissible_Target: return "refusing to overwrite inadmissible configuration path"
 	case .Io: return "failed writing configuration"
+	case .Busy: return "another writer is holding the configuration; nothing was changed"
+	case .Unconfirmed: return "configuration was replaced, but syncing or releasing it failed; check it with `noko config validate`"
 	}
 	return ""
 }
@@ -170,7 +178,8 @@ Set_Status :: enum u8 {
 	Updated,
 	Usage, // unknown key or invalid value
 	Corrupt_Existing,
-	Write_Failed,
+	Write_Failed, // the file keeps its old bytes
+	Write_Unconfirmed, // the new bytes are visible, see Write_Error.Unconfirmed
 }
 
 Set_Result :: struct {

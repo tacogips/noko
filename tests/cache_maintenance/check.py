@@ -39,7 +39,7 @@ CONTROLS = {
     "accept_stale": ("revision_checks", "status"),
     "partial_commit": ("revision_checks", "cur"),
 }
-UNIT_TESTS = {"policy": (PURE, 7), "cli": (CLI, 4)}
+UNIT_TESTS = {"policy": (PURE, 7), "cli": (CLI, 8)}
 FORBIDDEN_SHARED = ["odin/memory", "odin/memorycli", "odin/knowledge", "odin/knowledgecli", "odin/topics",
                     "odin/adapter", "odin/cmd", "odin/aicli", "odin/flowapi", "odin/runhost", "odin/runstore",
                     "odin/runstate", "odin/planhost", "odin/operator", "vendor/miko"]
@@ -199,6 +199,9 @@ def main():
     harness = work / "harness"
     run("harness-build", ["odin", "build", TESTS / "consumer", *check_modes.plain(), "-vet", "-vet-packages:main",
                           "-define:CACHE_FAULTS=true", f"-out:{harness}"])
+    # The scratch array refusals need the fault hooks, so they run on the harness.
+    out = run("harness-refusals", [harness, "fault-refusals", private("refusals-fixture")])
+    require("cache refusals ok" in out, "the scratch refusals did not finish")
     packages = "main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,knowledgecli,memorycli,cachecli,cache,cachepolicy"
     for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / f"noko-{mode}"

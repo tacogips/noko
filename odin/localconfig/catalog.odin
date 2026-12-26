@@ -113,6 +113,27 @@ valid_catalog :: proc(c: ^Catalog) -> bool {
 	return active_found
 }
 
+// What a client saw when it offered a write: the catalog revision, the active profile
+// and its store generation, and the revision of that store's settings.
+Observed_Selection :: struct {
+	catalog_revision:  i64,
+	active:            string, // borrowed
+	generation:        u64,
+	settings_revision: u64,
+}
+
+// cur must be a valid catalog. True while the selection the client saw is current.
+// The settings revision is decided by the settings writer.
+selection_current :: proc(cur: ^Catalog, seen: Observed_Selection) -> bool {
+	index, found := catalog_find(cur, name_string(&cur.active))
+	if !found {return false}
+	stale_generation := seen.generation != cur.members[index].generation
+	when CATALOG_MUTANT == "drop_generation_fence" {
+		stale_generation = false
+	}
+	return seen.catalog_revision == cur.revision && seen.active == name_string(&cur.active) && !stale_generation
+}
+
 // The one decision. cur must be a valid catalog. generation names the new
 // store of a create and is ignored otherwise. next is written only on None.
 // Input ranges are decided first, then exhaustion, then both fences together,

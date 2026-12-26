@@ -4,7 +4,6 @@
 package configtoml
 
 import "core:mem"
-import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 
@@ -57,8 +56,11 @@ Array :: struct {
 	table_array: bool,
 }
 
+// nil when the table cannot be allocated.
 table_new :: proc(origin: Table_Origin, allocator: mem.Allocator) -> ^Table {
-	t := new(Table, allocator)
+	t, err := new(Table, allocator)
+	if err != nil || t == nil {return nil}
+	// Neither allocates before the first entry, which table_put checks.
 	t.entries = make([dynamic]Entry, allocator)
 	t.lookup = make(map[string]int, allocator = allocator)
 	t.origin = origin
@@ -71,13 +73,22 @@ table_get :: proc(t: ^Table, key: string) -> (Value, bool) {
 	return t.entries[i].value, true
 }
 
-table_put :: proc(t: ^Table, key: string, value: Value) {
+// False when the entry cannot be stored. The index never names an entry that
+// does not exist, and a refused put leaves the table unchanged.
+table_put :: proc(t: ^Table, key: string, value: Value) -> bool {
 	if i, ok := t.lookup[key]; ok {
 		t.entries[i].value = value
-		return
+		return true
 	}
-	t.lookup[key] = len(t.entries)
-	append(&t.entries, Entry{key = key, value = value})
+	added, err := append(&t.entries, Entry{key = key, value = value})
+	if err != nil || added != 1 {return false}
+	t.lookup[key] = len(t.entries) - 1
+	// A refused map growth is silent, so it is looked up again.
+	if _, stored := t.lookup[key]; !stored {
+		pop(&t.entries)
+		return false
+	}
+	return true
 }
 
 table_remove :: proc(t: ^Table, key: string) {
@@ -170,18 +181,25 @@ is_bare_key_byte :: proc(c: u8) -> bool {
 	return is_alnum(c) || c == '_' || c == '-'
 }
 
+// One decoded byte. False when it cannot be kept.
+@(private)
+emit :: proc(b: ^strings.Builder, c: u8, loc := #caller_location) -> bool {
+	n, err := strings.write_byte(b, c, loc)
+	return err == nil && n == 1
+}
+
 @(private)
 read_escape :: proc(p: ^Parser, b: ^strings.Builder) -> bool {
 	c := peek(p)
 	p.pos += 1
 	switch c {
-	case 'b': strings.write_byte(b, 0x08)
-	case 't': strings.write_byte(b, '\t')
-	case 'n': strings.write_byte(b, '\n')
-	case 'f': strings.write_byte(b, 0x0c)
-	case 'r': strings.write_byte(b, '\r')
-	case '"': strings.write_byte(b, '"')
-	case '\\': strings.write_byte(b, '\\')
+	case 'b': return emit(b, 0x08)
+	case 't': return emit(b, '\t')
+	case 'n': return emit(b, '\n')
+	case 'f': return emit(b, 0x0c)
+	case 'r': return emit(b, '\r')
+	case '"': return emit(b, '"')
+	case '\\': return emit(b, '\\')
 	case 'u', 'U':
 		width := c == 'u' ? 4 : 8
 		if p.pos + width > len(p.src) {return false}
@@ -194,11 +212,10 @@ read_escape :: proc(p: ^Parser, b: ^strings.Builder) -> bool {
 		p.pos += width
 		if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) {return false}
 		encoded, n := utf8.encode_rune(rune(code))
-		strings.write_bytes(b, encoded[:n])
-	case:
-		return false
+		written, err := strings.write_bytes(b, encoded[:n])
+		return err == nil && written == n
 	}
-	return true
+	return false
 }
 
 // Basic (quote == '"') or literal (quote == '\'') string at p.pos.
@@ -222,23 +239,23 @@ read_string :: proc(p: ^Parser, allow_multiline: bool) -> (out: string, ok: bool
 			if run >= 3 {
 				// Up to two quotes may sit against the closing delimiter.
 				if run > 5 {return "", false}
-				for _ in 0 ..< run - 3 {strings.write_byte(&b, quote)}
+				for _ in 0 ..< run - 3 {emit(&b, quote) or_return}
 				p.pos += run
 				return strings.to_string(b), true
 			}
-			for _ in 0 ..< run {strings.write_byte(&b, quote)}
+			for _ in 0 ..< run {emit(&b, quote) or_return}
 			p.pos += run
 			continue
 		}
 		if newline(p) {
 			if !multi {return "", false}
-			strings.write_byte(&b, '\n')
+			emit(&b, '\n') or_return
 			continue
 		}
 		if (c < 0x20 && c != '\t') || c == 0x7f {return "", false}
 		p.pos += 1
 		if c != '\\' || quote == '\'' {
-			strings.write_byte(&b, c)
+			emit(&b, c) or_return
 			continue
 		}
 		if multi {
@@ -273,7 +290,8 @@ read_key :: proc(p: ^Parser) -> (parts: [dynamic]string, ok: bool) {
 	for {
 		skip_blank(p)
 		part := read_key_part(p) or_return
-		append(&parts, part)
+		added, err := append(&parts, part)
+		if err != nil || added != 1 {return parts, false}
 		if len(parts) > MAX_DEPTH {return parts, false}
 		skip_blank(p)
 		if !eat(p, '.') {return parts, true}
@@ -363,20 +381,21 @@ digit_run :: proc(s: string, at, base: int) -> (end: int, ok: bool) {
 }
 
 @(private)
-parse_number :: proc(token: string, allocator: mem.Allocator) -> (v: Value, ok: bool) {
+parse_number :: proc(token: string) -> (v: Value, ok: bool) {
 	s := token
 	signed := len(s) > 0 && (s[0] == '+' || s[0] == '-')
 	body := signed ? s[1:] : s
 	if body == "inf" || body == "nan" {return Float{token}, true}
 	if len(body) == 0 {return nil, false}
-	clean, _ := strings.remove_all(token, "_", allocator)
 	if len(body) > 2 && body[0] == '0' && (body[1] == 'x' || body[1] == 'o' || body[1] == 'b') {
 		if signed {return nil, false}
 		base := body[1] == 'x' ? 16 : body[1] == 'o' ? 8 : 2
 		end, digits_ok := digit_run(body, 2, base)
 		if !digits_ok || end != len(body) {return nil, false}
 		value: u64
-		for c in transmute([]u8)clean[2:] {
+		// The prefix is two bytes: the token is unsigned here.
+		for c in transmute([]u8)token[2:] {
+			if c == '_' {continue}
 			digit := u64(is_digit(c) ? c - '0' : (c | 0x20) - 'a' + 10)
 			if value > (u64(max(i64)) - digit) / u64(base) {return nil, false}
 			value = value * u64(base) + digit
@@ -401,7 +420,7 @@ parse_number :: proc(token: string, allocator: mem.Allocator) -> (v: Value, ok: 
 	if is_float {return Float{token}, true}
 	// Accumulate negatively so the smallest integer is representable.
 	total: i64
-	for c in transmute([]u8)clean {
+	for c in transmute([]u8)token {
 		if !is_digit(c) {continue}
 		digit := i64(c - '0')
 		if total < (min(i64) + digit) / 10 {return nil, false}
@@ -436,7 +455,7 @@ read_scalar :: proc(p: ^Parser) -> (Value, bool) {
 		if !valid_datetime(token) {return nil, false}
 		return Datetime{token}, true
 	}
-	return parse_number(token, p.allocator)
+	return parse_number(token)
 }
 
 @(private)
@@ -450,13 +469,14 @@ read_value :: proc(p: ^Parser) -> (v: Value, ok: bool) {
 		return s, true
 	case '[':
 		p.pos += 1
-		a := new(Array, p.allocator)
-		a.items = make([dynamic]Value, p.allocator)
+		a := array_new(p.allocator)
+		if a == nil {return nil, false}
 		for {
 			skip_filler(p) or_return
 			if eat(p, ']') {return a, true}
 			item := read_value(p) or_return
-			append(&a.items, item)
+			added, err := append(&a.items, item)
+			if err != nil || added != 1 {return nil, false}
 			skip_filler(p) or_return
 			if eat(p, ']') {return a, true}
 			if !eat(p, ',') {return nil, false}
@@ -464,6 +484,7 @@ read_value :: proc(p: ^Parser) -> (v: Value, ok: bool) {
 	case '{':
 		p.pos += 1
 		t := table_new(.Dotted, p.allocator)
+		if t == nil {return nil, false}
 		skip_blank(p)
 		if !eat(p, '}') {
 			for {
@@ -477,6 +498,23 @@ read_value :: proc(p: ^Parser) -> (v: Value, ok: bool) {
 		return t, true
 	}
 	return read_scalar(p)
+}
+
+// nil when the array cannot be allocated.
+@(private)
+array_new :: proc(allocator: mem.Allocator) -> ^Array {
+	a, err := new(Array, allocator)
+	if err != nil || a == nil {return nil}
+	a.items = make([dynamic]Value, allocator)
+	return a
+}
+
+// A new table stored at key in parent, or nil.
+@(private)
+child_table :: proc(parent: ^Table, key: string, origin: Table_Origin, allocator: mem.Allocator) -> ^Table {
+	child := table_new(origin, allocator)
+	if child == nil || !table_put(parent, key, child) {return nil}
+	return child
 }
 
 @(private)
@@ -497,9 +535,8 @@ read_assignment :: proc(p: ^Parser, current: ^Table) -> bool {
 	for part in parts[:len(parts) - 1] {
 		existing, found := table_get(target, part)
 		if !found {
-			child := table_new(.Dotted, p.allocator)
-			table_put(target, part, child)
-			target = child
+			target = child_table(target, part, .Dotted, p.allocator)
+			if target == nil {return false}
 			continue
 		}
 		child, is_table := existing.(^Table)
@@ -510,8 +547,7 @@ read_assignment :: proc(p: ^Parser, current: ^Table) -> bool {
 	key := parts[len(parts) - 1]
 	if _, found := table_get(target, key); found {return false}
 	value := read_value(p) or_return
-	table_put(target, key, value)
-	return true
+	return table_put(target, key, value)
 }
 
 // Resolve a [header] or [[header]] to the table that receives its keys.
@@ -525,9 +561,8 @@ read_header :: proc(p: ^Parser, root: ^Table) -> (out: ^Table, ok: bool) {
 	for part in parts[:len(parts) - 1] {
 		existing, found := table_get(target, part)
 		if !found {
-			child := table_new(.Implicit, p.allocator)
-			table_put(target, part, child)
-			target = child
+			target = child_table(target, part, .Implicit, p.allocator)
+			if target == nil {return nil, false}
 			continue
 		}
 		#partial switch child in existing {
@@ -535,7 +570,7 @@ read_header :: proc(p: ^Parser, root: ^Table) -> (out: ^Table, ok: bool) {
 			if child.origin == .Inline {return nil, false}
 			target = child
 		case ^Array:
-			if !child.table_array {return nil, false}
+			if !child.table_array || len(child.items) == 0 {return nil, false}
 			target = child.items[len(child.items) - 1].(^Table)
 		case:
 			return nil, false
@@ -546,23 +581,25 @@ read_header :: proc(p: ^Parser, root: ^Table) -> (out: ^Table, ok: bool) {
 	if appending {
 		a: ^Array
 		if !found {
-			a = new(Array, p.allocator)
-			a.items = make([dynamic]Value, p.allocator)
+			a = array_new(p.allocator)
+			if a == nil {return nil, false}
 			a.table_array = true
-			table_put(target, key, a)
 		} else {
 			previous, is_array := existing.(^Array)
 			if !is_array || !previous.table_array {return nil, false}
 			a = previous
 		}
 		child := table_new(.Header, p.allocator)
-		append(&a.items, Value(child))
+		if child == nil {return nil, false}
+		added, err := append(&a.items, Value(child))
+		if err != nil || added != 1 {return nil, false}
+		// The array is stored only once it holds a table.
+		if !found && !table_put(target, key, a) {return nil, false}
 		return child, true
 	}
 	if !found {
-		child := table_new(.Header, p.allocator)
-		table_put(target, key, child)
-		return child, true
+		child := child_table(target, key, .Header, p.allocator)
+		return child, child != nil
 	}
 	child, is_table := existing.(^Table)
 	if !is_table || child.origin != .Implicit {return nil, false}
@@ -570,11 +607,13 @@ read_header :: proc(p: ^Parser, root: ^Table) -> (out: ^Table, ok: bool) {
 	return child, true
 }
 
-// src must already be valid UTF-8. Duplicate keys and redefinitions fail.
+// src must already be valid UTF-8. Duplicate keys and redefinitions fail, and
+// so does any allocation: an accepted document is complete.
 parse_toml :: proc(src: string, allocator: mem.Allocator) -> (root: ^Table, ok: bool) {
 	p := Parser{src = src, allocator = allocator}
 	if strings.has_prefix(src, "\ufeff") {p.pos = 3}
 	root = table_new(.Header, allocator)
+	if root == nil {return nil, false}
 	current := root
 	for {
 		skip_filler(&p) or_return
@@ -586,10 +625,4 @@ parse_toml :: proc(src: string, allocator: mem.Allocator) -> (root: ^Table, ok: 
 		}
 		end_line(&p) or_return
 	}
-}
-
-@(private)
-integer_text :: proc(v: Integer, allocator: mem.Allocator) -> string {
-	buf: [32]u8
-	return strings.clone(strconv.write_int(buf[:], v.number, 10), allocator)
 }

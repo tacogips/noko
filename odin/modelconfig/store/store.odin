@@ -8,6 +8,7 @@ package modelconfig_store
 // See docs/migration/noko-model-discovery.md sections 4 and 8.
 
 import "core:mem"
+import "core:sync"
 import "core:sys/posix"
 import mc ".."
 import "../../approot"
@@ -80,6 +81,33 @@ fault_hit :: proc(f: Fault) -> bool {
 	return false
 }
 
+// Which descriptor a close or an ACL lookup is about.
+@(private)
+Handle :: enum u8 {
+	Area, // the directory as opened for admission, and as reopened before a rename
+	Input, // the config file being read
+	Lock,
+	Stage, // the stage as created and written
+	Inspect, // the written stage, opened again before the rename
+	Directory, // the area an update or a read holds, released last
+}
+
+// Replaces one system call in a test. A nil procedure is the real call.
+@(private)
+Host :: struct {
+	data:     rawptr, // lifetime: owned by the caller of the operation, which outlives it
+	close:    proc(data: rawptr, fd: i32, handle: Handle) -> bool,
+	acl:      proc(data: rawptr, fd: i32, handle: Handle) -> (acl: rawptr, err: i32),
+	acl_free: proc(data: rawptr, acl: rawptr),
+}
+
+// One close. It is never retried: the descriptor is gone either way.
+@(private)
+close_fd :: proc(host: Host, fd: i32, handle: Handle) -> bool {
+	if host.close != nil {return host.close(host.data, fd, handle)}
+	return posix.close(posix.FD(fd)) == .OK
+}
+
 @(private)
 ENOENT :: 2
 @(private)
@@ -92,34 +120,59 @@ LOCK_EX_NB :: 2 | 4
 LOCK_STEP_US :: 20_000
 @(private)
 LOCK_STEPS :: 100 // two seconds
-
+// Fresh opens of one read while writers replace the file.
 @(private)
-acl_free_fd :: proc(fd: i32) -> bool {
-	acl := c_acl_get_fd(fd, 0x100) // ACL_TYPE_EXTENDED
-	if acl == nil {
-		return true
+READ_ATTEMPTS :: 4
+
+// No extended ACL. ENOENT is the only proof of absence: any other failed lookup
+// is refused. A returned ACL is freed once.
+@(private)
+no_acl :: proc(host: Host, fd: i32, handle: Handle) -> bool {
+	acl: rawptr
+	err: i32
+	if host.acl != nil {
+		acl, err = host.acl(host.data, fd, handle)
+	} else {
+		acl = c_acl_get_fd(fd, 0x100) // ACL_TYPE_EXTENDED
+		if acl == nil {
+			err = c_errno()^
+		}
 	}
-	_ = c_acl_free(acl)
+	if acl == nil {
+		return err == ENOENT
+	}
+	if host.acl_free != nil {
+		host.acl_free(host.data, acl)
+	} else {
+		_ = c_acl_free(acl)
+	}
 	return false
 }
 
-// A regular single-link private file of this user with no ACL.
+// A regular private file of this user with no ACL, whatever its link count.
 @(private)
-private_file :: proc(fd: i32) -> (st: posix.stat_t, ok: bool) {
+owned_private :: proc(fd: i32, host: Host, handle: Handle) -> (st: posix.stat_t, ok: bool) {
 	if posix.fstat(posix.FD(fd), &st) != .OK {
 		return st, false
 	}
 	mode := u32(transmute(posix._mode_t)st.st_mode)
-	return st, mode == 0o100600 && st.st_nlink == 1 && st.st_uid == posix.geteuid() && acl_free_fd(fd)
+	return st, mode == 0o100600 && st.st_uid == posix.geteuid() && no_acl(host, fd, handle)
+}
+
+// A regular single-link private file of this user with no ACL.
+@(private)
+private_file :: proc(fd: i32, host: Host, handle: Handle) -> (st: posix.stat_t, ok: bool) {
+	st, ok = owned_private(fd, host, handle)
+	return st, ok && st.st_nlink == 1
 }
 
 @(private)
-open_area :: proc(home: string, create: bool) -> (i32, Status) {
+open_area :: proc(home: string, create: bool, host: Host) -> (i32, Status) {
 	fd, status := approot.open(home, .App, create)
 	switch status {
 	case .Ready:
-		if !acl_free_fd(fd) {
-			posix.close(posix.FD(fd))
+		if !no_acl(host, fd, .Area) {
+			_ = close_fd(host, fd, .Area) // the refusal stands
 			return -1, .Unsafe
 		}
 		return fd, .Ready
@@ -131,27 +184,71 @@ open_area :: proc(home: string, create: bool) -> (i32, Status) {
 	return -1, .IO
 }
 
-// The current config below an opened area. Absent is the empty config.
+// Lets a test act between the open of a read and its inspection.
 @(private)
-read_config :: proc(dir: i32, a: mem.Allocator) -> (mc.Config, Status) {
-	fd := i32(posix.openat(posix.FD(dir), FILE_NAME, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
-	if fd < 0 {
-		if c_errno()^ == ENOENT {
-			return {}, .Absent
+Read_Hook :: struct {
+	data:   rawptr, // lifetime: owned by the caller of the read, which outlives it
+	opened: proc(data: rawptr),
+	host:   Host,
+}
+
+// The current config below an opened area. Absent is the empty config. When the
+// name holds another regular file after the open (a writer renamed over it),
+// the name is opened again, and Busy ends the attempts.
+@(private)
+read_config :: proc(dir: i32, a: mem.Allocator, hook := Read_Hook{}) -> (mc.Config, Status) {
+	for _ in 0 ..< READ_ATTEMPTS {
+		fd := i32(posix.openat(posix.FD(dir), FILE_NAME, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+		if fd < 0 {
+			if c_errno()^ == ENOENT {
+				return {}, .Absent
+			}
+			return {}, .Unsafe
 		}
-		return {}, .Unsafe
+		if hook.opened != nil {
+			hook.opened(hook.data)
+		}
+		config, status, replaced := read_opened(dir, fd, a, hook.host)
+		// A failed close stops a read that would otherwise be used or repeated.
+		if !close_fd(hook.host, fd, .Input) && (replaced || status == .Ready) {
+			return {}, .IO
+		}
+		if !replaced {
+			return config, status
+		}
 	}
-	defer posix.close(posix.FD(fd))
-	st, ok := private_file(fd)
+	return {}, .Busy
+}
+
+// Inspect and parse the opened file. replaced asks for a fresh open.
+@(private)
+read_opened :: proc(dir, fd: i32, a: mem.Allocator, host: Host) -> (config: mc.Config, status: Status, replaced: bool) {
+	st, ok := owned_private(fd, host, .Input)
 	if !ok {
-		return {}, .Unsafe
+		return {}, .Unsafe, false
+	}
+	if st.st_nlink > 1 {
+		return {}, .Unsafe, false
+	}
+	// A single link need not be this name: the file may have been moved aside.
+	named: posix.stat_t
+	if posix.fstatat(posix.FD(dir), FILE_NAME, &named, {.SYMLINK_NOFOLLOW}) != .OK ||
+	   u32(transmute(posix._mode_t)named.st_mode) & 0o170000 != 0o100000 {
+		return {}, .Unsafe, false
+	}
+	if !same_inode(st, named) {
+		// Another regular file holds the name: admit that one afresh.
+		return {}, .Busy, true
+	}
+	if st.st_nlink != 1 {
+		return {}, .Unsafe, false
 	}
 	if st.st_size < 0 || st.st_size > mc.MAX_FILE_BYTES {
-		return {}, .Corrupt
+		return {}, .Corrupt, false
 	}
 	data, err := make([]u8, int(st.st_size) + 1, a)
 	if err != nil {
-		return {}, .Memory
+		return {}, .Memory, false
 	}
 	got := 0
 	for got < len(data) {
@@ -164,20 +261,20 @@ read_config :: proc(dir: i32, a: mem.Allocator) -> (mc.Config, Status) {
 			if c_errno()^ == EINTR {
 				continue
 			}
-			return {}, .IO
+			return {}, .IO, false
 		}
 		got += int(n)
 	}
 	if got != int(st.st_size) {
-		return {}, .IO
+		return {}, .IO, false
 	}
-	config, why := mc.parse(data[:got], a)
+	parsed, why := mc.parse(data[:got], a)
 	switch why {
-	case .None: return config, .Ready
-	case .Memory: return {}, .Memory
+	case .None: return parsed, .Ready, false
+	case .Memory: return {}, .Memory, false
 	case .Corrupt, .Too_Large, .Bad_Model, .Empty, .Too_Many, .Bad_Default, .Exhausted:
 	}
-	return {}, .Corrupt
+	return {}, .Corrupt, false
 }
 
 // No entry at all at the file's path. An unsafe HOME then holds no config, so
@@ -204,55 +301,152 @@ nothing_there :: proc(home: string) -> bool {
 // Strings live in `a`, which the caller makes an arena. A missing file or
 // directory is Absent with the empty config. Nothing is created.
 load :: proc(home: string, a: mem.Allocator) -> (mc.Config, Status) {
-	dir, status := open_area(home, false)
+	return load_hooked(home, {}, a)
+}
+
+@(private)
+load_hooked :: proc(home: string, hook: Read_Hook, a: mem.Allocator) -> (mc.Config, Status) {
+	dir, status := open_area(home, false, hook.host)
 	if status == .Unsafe && nothing_there(home) {
 		return {}, .Absent
 	}
 	if status != .Ready {
 		return {}, status
 	}
-	defer posix.close(posix.FD(dir))
-	return read_config(dir, a)
+	config, result := read_config(dir, a, hook)
+	// A read that cannot give its area back is not handed out. Any other
+	// outcome keeps its own status.
+	if !close_fd(hook.host, dir, .Directory) && result == .Ready {
+		return {}, .IO
+	}
+	return config, result
+}
+
+// Points where a test can act inside one update.
+@(private)
+Update_Step :: enum u8 {
+	Lock_Opened, // the lock file is open and not yet locked
+	Staged, // the stage is created and checked, nothing is written
+	Synced, // the stage is written and synced, the last inspection comes next
 }
 
 @(private)
-take_lock :: proc(dir: i32) -> (i32, Status) {
-	fd := i32(posix.openat(posix.FD(dir), LOCK_NAME, {.CREAT, .RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))
-	if fd < 0 {
+Update_Hook :: struct {
+	data:  rawptr, // lifetime: owned by the caller of the update, which outlives the call
+	// name is the lock or stage name, valid only during the call.
+	call:  proc(data: rawptr, step: Update_Step, name: cstring),
+	// Replaces one stage write in a test. A nil procedure is the real call.
+	write: proc(data: rawptr, fd: i32, bytes: []u8) -> (n: int, err: i32),
+	host:  Host,
+}
+
+@(private)
+reach :: proc(hook: Update_Hook, step: Update_Step, name: cstring) {
+	if hook.call != nil {
+		hook.call(hook.data, step, name)
+	}
+}
+
+// Does the name, without following a link, still hold the file of fd? This
+// covers substitutions visible now. It cannot make a later rename or unlink
+// conditional on the inode.
+@(private)
+names_held :: proc(dir: i32, name: cstring, fd: i32) -> bool {
+	held, named: posix.stat_t
+	return(
+		posix.fstat(posix.FD(fd), &held) == .OK &&
+		posix.fstatat(posix.FD(dir), name, &named, {.SYMLINK_NOFOLLOW}) == .OK &&
+		same_inode(held, named) \
+	)
+}
+
+// The locked descriptor is still the private file that other writers will open.
+@(private)
+lock_held :: proc(dir, fd: i32, host: Host) -> bool {
+	_, ok := private_file(fd, host, .Lock)
+	return ok && names_held(dir, LOCK_NAME, fd)
+}
+
+// Only a lock file that this call creates gets its mode set. An existing one is
+// admitted as it is, so a link to another file is refused unchanged.
+@(private)
+open_lock :: proc(dir: i32, host: Host) -> (i32, Status) {
+	flags := posix.O_Flags{.RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK}
+	mode := transmute(posix.mode_t)u16(0o600)
+	fd := i32(posix.openat(posix.FD(dir), LOCK_NAME, flags + {.CREAT, .EXCL}, mode))
+	if fd >= 0 {
+		// The umask may have cleared bits of the new file.
+		if posix.fchmod(posix.FD(fd), mode) != .OK {
+			_ = close_fd(host, fd, .Lock) // the refusal stands
+			return -1, .IO
+		}
+	} else {
+		if posix.errno() != .EEXIST {
+			return -1, .Unsafe
+		}
+		fd = i32(posix.openat(posix.FD(dir), LOCK_NAME, flags))
+		if fd < 0 {
+			return -1, .Unsafe
+		}
+	}
+	if _, ok := private_file(fd, host, .Lock); !ok {
+		_ = close_fd(host, fd, .Lock)
 		return -1, .Unsafe
 	}
-	_ = posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o600))
-	if _, ok := private_file(fd); !ok {
-		posix.close(posix.FD(fd))
-		return -1, .Unsafe
+	return fd, .Ready
+}
+
+@(private)
+take_lock :: proc(dir: i32, hook := Update_Hook{}) -> (i32, Status) {
+	fd, opened := open_lock(dir, hook.host)
+	if opened != .Ready {
+		return -1, opened
 	}
+	reach(hook, .Lock_Opened, LOCK_NAME)
 	for _ in 0 ..< LOCK_STEPS {
 		if c_flock(fd, LOCK_EX_NB) == 0 {
+			// A lock on a file that lost its name excludes nobody.
+			if !lock_held(dir, fd, hook.host) {
+				_ = close_fd(hook.host, fd, .Lock)
+				return -1, .Unsafe
+			}
 			return fd, .Ready
 		}
 		_ = c_usleep(LOCK_STEP_US)
 	}
-	posix.close(posix.FD(fd))
+	_ = close_fd(hook.host, fd, .Lock)
 	return -1, .Busy
 }
 
+// Short positive transfers continue and an interrupted write is repeated. A
+// write that makes no progress fails: the lock is held here.
 @(private)
-write_all :: proc(fd: i32, data: []u8) -> bool {
+write_all :: proc(fd: i32, data: []u8, hook := Update_Hook{}) -> bool {
 	done := 0
 	for done < len(data) {
-		left := len(data) - done
-		n := posix.write(posix.FD(fd), raw_data(data[done:]), uint(left))
-		if n < 0 {
-			if c_errno()^ == EINTR {
-				continue
+		rest := data[done:]
+		n: int
+		err: i32
+		if hook.write != nil {
+			n, err = hook.write(hook.data, fd, rest)
+		} else {
+			n = int(posix.write(posix.FD(fd), raw_data(rest), uint(len(rest))))
+			if n < 0 {
+				err = c_errno()^
 			}
+		}
+		if n < 0 && err == EINTR {
+			continue
+		}
+		if n <= 0 || n > len(rest) {
 			return false
 		}
-		done += int(n)
+		done += n
 	}
 	return true
 }
 
+// Shared by every home of the process: each attempt takes its own number.
 @(private)
 stage_sequence: u32
 
@@ -287,14 +481,39 @@ same_inode :: proc(a, b: posix.stat_t) -> bool {
 	return a.st_dev == b.st_dev && a.st_ino == b.st_ino
 }
 
+// The name still holds the stage, under this one name only.
 @(private)
-publish :: proc(home: string, dir: i32, data: []u8) -> Status {
+holds_stage :: proc(dir: i32, name: cstring, staged: posix.stat_t) -> (named: posix.stat_t, ok: bool) {
+	ok = posix.fstatat(posix.FD(dir), name, &named, {.SYMLINK_NOFOLLOW}) == .OK && same_inode(staged, named) && named.st_nlink == 1
+	return
+}
+
+// The last look at the written stage, through a new descriptor because an ACL
+// can be read from nothing else. staged and size are what was written.
+@(private)
+inspect_stage :: proc(dir: i32, name: cstring, staged: posix.stat_t, size: int, host: Host) -> Status {
+	fd := i32(posix.openat(posix.FD(dir), name, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	if fd < 0 {
+		return .Unsafe
+	}
+	status := Status.Ready
+	if st, ok := private_file(fd, host, .Inspect); !ok || !same_inode(staged, st) || st.st_size != posix.off_t(size) {
+		status = .Unsafe
+	}
+	// A refusal keeps its own status.
+	if !close_fd(host, fd, .Inspect) && status == .Ready {
+		status = .IO
+	}
+	return status
+}
+
+@(private)
+publish :: proc(home: string, dir, lock: i32, data: []u8, hook := Update_Hook{}) -> Status {
 	name_buf: [64]u8
 	name: cstring
 	fd: i32 = -1
 	for _ in 0 ..< 8 {
-		stage_sequence += 1
-		name = stage_name(&name_buf, stage_sequence)
+		name = stage_name(&name_buf, sync.atomic_add(&stage_sequence, 1) + 1)
 		if fault_hit(.Create) {
 			return .IO
 		}
@@ -309,47 +528,75 @@ publish :: proc(home: string, dir: i32, data: []u8) -> Status {
 	if fd < 0 {
 		return .IO
 	}
-	defer posix.close(posix.FD(fd))
-	staged := true
-	defer if staged {
-		_ = posix.unlinkat(posix.FD(dir), name, {})
+	// Which file the name must still hold before it is renamed or removed.
+	staged: posix.stat_t
+	identified := posix.fstat(posix.FD(fd), &staged) == .OK
+	open := true
+	published := false
+	defer {
+		if open {_ = close_fd(hook.host, fd, .Stage)} // a refusal keeps its status
+		// Another file under the stage name, or a stage given a second name, is
+		// left alone, and a moved stage is not looked for.
+		if !published && identified {
+			if _, ok := holds_stage(dir, name, staged); ok {
+				_ = posix.unlinkat(posix.FD(dir), name, {})
+			}
+		}
 	}
-	if posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o600)) != .OK {
+	if !identified || posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o600)) != .OK {
 		return .IO
 	}
-	if _, ok := private_file(fd); !ok {
+	if _, ok := private_file(fd, hook.host, .Stage); !ok {
 		return .Unsafe
 	}
+	reach(hook, .Staged, name)
 	if fault_hit(.Write) {
 		_ = write_all(fd, data[:len(data) / 2])
 		return .IO
 	}
-	if !write_all(fd, data) {
+	if !write_all(fd, data, hook) {
 		return .IO
 	}
 	// F_FULLFSYNC
 	if fault_hit(.File_Sync) || posix.fsync(posix.FD(fd)) != .OK || posix.fcntl(posix.FD(fd), transmute(posix.FCNTL_Cmd)i32(51)) != 0 {
 		return .IO
 	}
+	reach(hook, .Synced, name)
+	// A close that reports an error may have lost bytes, so it stops the rename.
+	open = false
+	if !close_fd(hook.host, fd, .Stage) {
+		return .IO
+	}
 	// Recheck: the area is still the pinned one and the stage still ours.
-	again, status := open_area(home, false)
+	again, status := open_area(home, false, hook.host)
 	if status != .Ready {
 		return .Unsafe
 	}
-	defer posix.close(posix.FD(again))
 	pinned, now: posix.stat_t
-	if posix.fstat(posix.FD(dir), &pinned) != .OK || posix.fstat(posix.FD(again), &now) != .OK || !same_inode(pinned, now) {
+	same_area := posix.fstat(posix.FD(dir), &pinned) == .OK && posix.fstat(posix.FD(again), &now) == .OK && same_inode(pinned, now)
+	if !close_fd(hook.host, again, .Area) {
+		return .IO
+	}
+	if !same_area {
 		return .Unsafe
 	}
-	mine, ok := private_file(fd)
-	named: posix.stat_t
-	if !ok || posix.fstatat(posix.FD(dir), name, &named, {.SYMLINK_NOFOLLOW}) != .OK || !same_inode(mine, named) || named.st_size != posix.off_t(len(data)) {
+	// Privacy is judged after the writer is closed and the area proven, so that
+	// nothing done before this look can reach the rename unseen.
+	if inspected := inspect_stage(dir, name, staged, len(data), hook.host); inspected != .Ready {
+		return inspected
+	}
+	named, held := holds_stage(dir, name, staged)
+	if !held || u32(transmute(posix._mode_t)named.st_mode) != 0o100600 || named.st_uid != posix.geteuid() || named.st_size != posix.off_t(len(data)) {
+		return .Unsafe
+	}
+	// Another writer may hold a lock on a new file under the lock's name.
+	if !lock_held(dir, lock, hook.host) {
 		return .Unsafe
 	}
 	if fault_hit(.Rename) || posix.renameat(posix.FD(dir), name, posix.FD(dir), FILE_NAME) != .OK {
 		return .IO
 	}
-	staged = false
+	published = true
 	if fault_hit(.Dir_Sync) || posix.fsync(posix.FD(dir)) != .OK {
 		return .Uncertain
 	}
@@ -358,18 +605,44 @@ publish :: proc(home: string, dir: i32, data: []u8) -> Status {
 
 // Apply one change under the lock. Refused carries the reason of the change and
 // leaves the bytes as they were. Any other failure before the rename does too.
+// A release that fails after publication is Uncertain.
 update :: proc(home: string, change: Change, ctx: rawptr, a: mem.Allocator) -> (mc.Config, Status, mc.Reason) {
-	dir, status := open_area(home, true)
+	return update_hooked(home, change, ctx, {}, a)
+}
+
+@(private)
+update_hooked :: proc(home: string, change: Change, ctx: rawptr, hook: Update_Hook, a: mem.Allocator) -> (mc.Config, Status, mc.Reason) {
+	dir, status := open_area(home, true, hook.host)
 	if status != .Ready {
 		return {}, status, .None
 	}
-	defer posix.close(posix.FD(dir))
-	lock, locked := take_lock(dir)
+	config, result, why := update_locked(home, dir, change, ctx, hook, a)
+	// A refusal keeps its own status.
+	if !close_fd(hook.host, dir, .Directory) && result == .Ready {
+		result = .Uncertain
+	}
+	return config, result, why
+}
+
+// Take the lock of an opened area, hold it through the directory sync and
+// release it once.
+@(private)
+update_locked :: proc(home: string, dir: i32, change: Change, ctx: rawptr, hook: Update_Hook, a: mem.Allocator) -> (mc.Config, Status, mc.Reason) {
+	lock, locked := take_lock(dir, hook)
 	if locked != .Ready {
 		return {}, locked, .None
 	}
-	defer posix.close(posix.FD(lock))
-	current, read := read_config(dir, a)
+	config, status, why := apply_locked(home, dir, lock, change, ctx, hook, a)
+	if !close_fd(hook.host, lock, .Lock) && status == .Ready {
+		status = .Uncertain
+	}
+	return config, status, why
+}
+
+// Read, apply, render and publish while the caller holds the lock.
+@(private)
+apply_locked :: proc(home: string, dir, lock: i32, change: Change, ctx: rawptr, hook: Update_Hook, a: mem.Allocator) -> (mc.Config, Status, mc.Reason) {
+	current, read := read_config(dir, a, {host = hook.host})
 	if read != .Ready && read != .Absent {
 		return {}, read, .None
 	}
@@ -385,7 +658,7 @@ update :: proc(home: string, change: Change, ctx: rawptr, a: mem.Allocator) -> (
 	if _, back := mc.parse(data, a); back != .None {
 		return current, .Refused, back
 	}
-	if published := publish(home, dir, data); published != .Ready {
+	if published := publish(home, dir, lock, data, hook); published != .Ready {
 		return next, published, .None
 	}
 	return next, .Ready, .None
