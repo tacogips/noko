@@ -249,14 +249,24 @@ def bootstrap(server, profile, capabilities=("workflows",), configured=None, ena
     token = json.loads(response[2])["csrfToken"]
     check(re.fullmatch(r"[0-9a-f]{64}", token), "csrf shape")
     configured = server.port if configured is None else configured
-    restart = not enabled or configured != server.port
-    body = ('{"apiVersion":"v1","capabilities":%s,"csrfToken":"%s","hostKind":"server","profile":"%s",'
+    expect(response, 200, bootstrap_document(server.port, token, profile, capabilities, configured, enabled, revision))
+    return token
+
+
+def bootstrap_document(bound, token, profile, capabilities, configured, enabled, revision):
+    restart = not enabled or configured != bound
+    return ('{"apiVersion":"v1","capabilities":%s,"csrfToken":"%s","hostKind":"server","profile":"%s",'
             '"revision":%d,"server":{"boundPort":%d,"configuredPort":%d,"isEnabled":%s,"restartRequired":%s,'
             '"revision":%d,"state":"running"}}' % (
-                json.dumps(list(capabilities), separators=(",", ":")), token, profile, revision, server.port,
+                json.dumps(list(capabilities), separators=(",", ":")), token, profile, revision, bound,
                 configured, json.dumps(enabled), json.dumps(restart), revision)).encode()
-    expect(response, 200, body)
-    return token
+
+
+def queued_snapshot(replies, body):
+    """All three queued reads answer with the current document, not only alike."""
+    check(len(replies) == 3, f"{len(replies)} queued replies")
+    for reply in replies:
+        expect(reply, 200, body)
 
 
 def probes(f, overview=OVERVIEW_EMPTY):
@@ -595,9 +605,15 @@ def answered(result):
     return result.returncode == 0 and result.stdout == b"ok\n" and not result.stderr
 
 
+def failed_probe(result, message):
+    """The whole verdict of a probe that failed with `message`."""
+    return (result.returncode == 1 and not result.stdout
+            and result.stderr == b"noko serve: error: " + message + b"\n")
+
+
 def timed_out(result):
     """The whole verdict of a probe that gave up."""
-    return result.returncode == 1 and not result.stdout and result.stderr.endswith(b"timed out\n")
+    return failed_probe(result, b"probe response timed out")
 
 
 def client(work, binary):
@@ -628,18 +644,18 @@ def client(work, binary):
                   b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok"):
         check(answered(probe(reply)), "alternate framing")
     refused = [
-        (b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n", b"HTTP 302\n"),
-        (b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\n\r\n" + CANARY[:11].encode(), b"HTTP 503\n"),
-        (b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc", b"invalid probe response\n"),
-        (b"HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n", b"invalid probe response\n"),
-        (b"HTTP/1.1 200 OK\r\n\r\n" + b"a" * 1048577, b"invalid probe response\n"),
-        (b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n\xff", b"invalid probe response\n"),
-        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n", b"invalid probe response\n"),
-        (b"nonsense\r\n\r\n", b"invalid probe response\n"),
+        (b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n", b"HTTP 302"),
+        (b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\n\r\n" + CANARY[:11].encode(), b"HTTP 503"),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc", b"invalid probe response"),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n", b"invalid probe response"),
+        (b"HTTP/1.1 200 OK\r\n\r\n" + b"a" * 1048577, b"invalid probe response"),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n\xff", b"invalid probe response"),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n", b"invalid probe response"),
+        (b"nonsense\r\n\r\n", b"invalid probe response"),
     ]
-    for reply, ending in refused:
+    for reply, message in refused:
         result = probe(reply)
-        check(result.returncode == 1 and not result.stdout and result.stderr.endswith(ending), f"refusal {ending}")
+        check(failed_probe(result, message), f"refusal {message}")
         check(CANARY[:11].encode() not in result.stderr, "error body printed")
     started = time.monotonic()
     result = probe(good, delay=8.0)
@@ -822,7 +838,8 @@ def live_refusals(work, binary):
 
         request = f"GET /api/v1/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:{server.port}\r\n\r\n".encode()
         replies = queued(server.port, request, 3)
-        check(all(reply[0] == 200 and reply[2] == replies[0][2] for reply in replies), "queued reads")
+        queued_snapshot(replies, bootstrap_document(server.port, token, "default", ("workflows",), port, True,
+                                                    owner.revision))
 
         lock = os.open(owner.root, os.O_RDONLY)
         try:
@@ -875,11 +892,26 @@ def live_refusals(work, binary):
     check(not f.record.exists(), "record left behind")
 
 
+# The editor mount over a project whose sources folder is empty, so `demo` is
+# absent: (status, body) of each request.
+EDITOR_REPLIES = {
+    "unmounted": (404, API_404),
+    "read": (404, gate("not_found")),
+    "denied": (403, gate("write_denied")),
+    "launch": (404, gate("not_found")),
+}
+
+
+def routed(name, response):
+    expect(response, *EDITOR_REPLIES[name])
+
+
 def mounts(work, binary):
     f = Fixture(work, binary, "mounts")
     projects = f.root / "projects"
     f.private_dir(projects)
     f.private_dir(projects / "default")
+    f.private_dir(projects / "default" / "sources")
     mount = ["--port", "0", "--profile", "default", "--editor-root", str(projects)]
     body = json.dumps({"sourceId": "demo", "expectedRevision": "0" * 64}).encode()
     launch = "/api/v1/workflow-editor/launches"
@@ -890,19 +922,18 @@ def mounts(work, binary):
 
     with Server(f, "--port", "0") as server:
         token = bootstrap(server, "default")
-        expect(server.get(launch, headers(server, token), method="POST", body=body), 404, API_404)
+        routed("unmounted", server.get(launch, headers(server, token), method="POST", body=body))
         server.stop()
     with Server(f, *mount) as server:
         token = bootstrap(server, "default", ("workflows", "workflow-editor"))
-        check(server.get(launch, headers(server, token), method="POST", body=body)[0] == 403, "read-only write")
+        routed("denied", server.get(launch, headers(server, token), method="POST", body=body))
         view = json.dumps({"sourceId": "demo", "view": "source"}).encode()
-        got = server.get("/api/v1/workflow-editor/definition", headers(server, token), method="POST", body=view)
-        check(got[0] != 403 and got[2] != API_404, f"the mount did not admit a read {got[0]}")
+        routed("read", server.get("/api/v1/workflow-editor/definition", headers(server, token), method="POST",
+                                  body=view))
         server.stop()
     with Server(f, *mount, "--editor-write") as server:
         token = bootstrap(server, "default", ("workflows", "workflow-editor", "workflow-editor-write"))
-        got = server.get(launch, headers(server, token), method="POST", body=body)
-        check(got[0] != 403 and got[2] != API_404, f"writable mount refused {got[0]}")
+        routed("launch", server.get(launch, headers(server, token), method="POST", body=body))
         server.stop()
 
 

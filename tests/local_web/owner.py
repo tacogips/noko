@@ -2,7 +2,8 @@
 
 Every commit is one authenticated `noko workflow serve --configuration` request
 on private loopback. Each child is owned, bounded and reaped, and a reply counts
-only from a server that also ended cleanly. Importing by file path works.
+only from a server that also ended cleanly. Its body is bounded, has exactly the
+declared length and names every field once. Importing by file path works.
 """
 import http.client
 import json
@@ -27,6 +28,8 @@ SWITCH = ("switchProfileConfiguration", "ProfileConfigurationInput")
 CONFLICT = "CONFIGURATION_CONFLICT"
 CONFLICT_MESSAGE = "configuration revision or profile changed"
 ANNOUNCEMENT_BYTES = 64
+# No configuration reply of these mutations comes near this.
+REPLY_BYTES = 64 * 1024
 
 
 def announced_port(fd, suffix=b"", seconds=PROCESS_LIMIT, ready=select.select, read=os.read, clock=time.monotonic):
@@ -49,6 +52,37 @@ def announced_port(fd, suffix=b"", seconds=PROCESS_LIMIT, ready=select.select, r
     if not match or int(match.group(1)) > 65535:
         raise AssertionError("readiness line shape")
     return int(match.group(1))
+
+
+def read_reply(response, limit=REPLY_BYTES):
+    """The whole body: a declared length of at most `limit` bytes, and exactly
+    that many. No read asks for more than one byte past the limit."""
+    declared = response.getheader("Content-Length")
+    if declared is None or not re.fullmatch(r"[0-9]{1,9}", declared) or int(declared) > limit:
+        raise AssertionError("configuration reply declares no length within the limit")
+    data = bytearray()
+    while len(data) <= limit:
+        chunk = response.read(limit + 1 - len(data))
+        if not chunk:
+            break
+        data += chunk
+    if len(data) != int(declared):
+        raise AssertionError("configuration reply differs from its declared length")
+    return bytes(data)
+
+
+def decode_reply(data):
+    """One JSON document in which no object, at any depth, repeats a field."""
+    def unique(pairs):
+        made = dict(pairs)
+        if len(made) != len(pairs):
+            raise AssertionError("configuration reply repeats a field")
+        return made
+
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise AssertionError("configuration reply is not one JSON document") from None
 
 
 def accept_process(status, code, rest, errors):
@@ -115,7 +149,10 @@ class Owner:
                 connection.request("POST", "/graphql", json.dumps({"query": query, "variables": {"in": values}}),
                                    {"Authorization": f"Bearer {BEARER}", "Content-Type": "application/json"})
                 response = connection.getresponse()
-                status, reply = response.status, json.loads(response.read())
+                try:
+                    status, reply = response.status, decode_reply(read_reply(response))
+                finally:
+                    response.close()
             finally:
                 connection.close()
             rest, errors = process.communicate(timeout=PROCESS_LIMIT)

@@ -106,19 +106,33 @@ error_code :: proc(body: string, out: []u8, scratch: mem.Allocator) -> (code: st
 	return string(out[:n]), true
 }
 
+// Each buffer holds its prefix and any signed int.
+Authority :: struct {
+	host:     [32]u8,
+	origin:   [40]u8,
+	supplied: [lw.TOKEN_BYTES]u8,
+}
+
+host_header :: proc(a: ^Authority, port: int) -> lw.Header {
+	return {"Host", fmt.bprintf(a.host[:], "127.0.0.1:%d", port)}
+}
+
+// The headers of one request; a negative `presented` is a client that is not a
+// browser. The returned strings view `a`, which outlives the admission.
+request_headers :: proc(a: ^Authority, port, presented: int) -> (headers: [4]lw.Header, count: int) {
+	headers[0] = host_header(a, port)
+	if presented < 0 {return headers, 1}
+	headers[1] = {"Origin", fmt.bprintf(a.origin[:], "http://127.0.0.1:%d", port)}
+	headers[2] = {"X-Noko-CSRF", token(presented, &a.supplied)}
+	headers[3] = {"Content-Type", "application/json"}
+	return headers, 4
+}
+
 request :: proc(run: ^Runner, inp: json.Object) {
-	live, supplied: [lw.TOKEN_BYTES]u8
-	host_port := integer(inp, "hostPort")
-	presented := integer(inp, "token")
-	headers: [4]lw.Header
-	headers[0] = {"Host", fmt.tprintf("127.0.0.1:%d", host_port)}
-	count := 1
-	if presented >= 0 {
-		headers[1] = {"Origin", fmt.tprintf("http://127.0.0.1:%d", host_port)}
-		headers[2] = {"X-Noko-CSRF", token(presented, &supplied)}
-		headers[3] = {"Content-Type", "application/json"}
-		count = 4
-	}
+	live: [lw.TOKEN_BYTES]u8
+	// lifetime: the header strings view `authority` until `admit` has returned.
+	authority: Authority
+	headers, count := request_headers(&authority, integer(inp, "hostPort"), integer(inp, "token"))
 	scratch: [256]u8
 	admitted, reject := lw.admit(
 		lw.Gate{port = u16(run.port), csrf = token(run.generation, &live), peer_loopback = true},
@@ -169,7 +183,9 @@ step :: proc(run: ^Runner, inp: json.Object) {
 		request(run, inp)
 	case "stream":
 		scratch: [256]u8
-		host := [1]lw.Header{{"Host", fmt.tprintf("127.0.0.1:%d", run.port)}}
+		// lifetime: the header string views `authority` until `admit` has returned.
+		authority: Authority
+		host := [1]lw.Header{host_header(&authority, run.port)}
 		admitted, reject := lw.admit(lw.Gate{port = u16(run.port), peer_loopback = true}, "POST", text(inp, "path"), host[:], 0, scratch[:])
 		if reject != .None {fail("DECODE stream path")}
 		if !lw.append_fits(u64(integer(inp, "accumulated")), u64(integer(inp, "announced")), admitted.cap) {

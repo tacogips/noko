@@ -58,6 +58,8 @@ Convert_Io :: struct {
 	custody:  proc(ctx: rawptr, fd: i32) -> bool,
 	make_dir: proc(ctx: rawptr, dir: i32, name: cstring) -> Convert_Made,
 	close:    proc(ctx: rawptr, fd: i32) -> bool,
+	// Closes a handle of discovery or the root the sources were read from.
+	release:  proc(ctx: rawptr, fd: i32) -> bool,
 	nonce:    proc(ctx: rawptr, dst: []u8),
 	// Exclusive create for writing, private, links refused.
 	create:   proc(ctx: rawptr, dir: i32, name: cstring) -> (i32, posix.Errno),
@@ -168,6 +170,7 @@ host_out :: proc(ctx: rawptr, data: string) -> bool {
 convert_host_io :: proc() -> Convert_Io {
 	return Convert_Io{
 		open_dir = host_open_dir, identify = host_identify, entry = host_entry, custody = host_custody, make_dir = host_make_dir, close = host_close,
+		release = host_close,
 		nonce = host_nonce, create = host_create, write = host_write, sync = host_sync,
 		rename = host_rename, unlink = host_unlink, out = host_out,
 	}
@@ -238,8 +241,15 @@ destination_open :: proc(io: Convert_Io, path: string, trees: []Identity, a: mem
 			break
 		}
 		next, _ := io.open_dir(io.ctx, fd, name)
-		_ = io.close(io.ctx, fd)
+		released := io.close(io.ctx, fd)
 		fd = next
+		if !released {
+			// The walk ends here; a successor that was opened is closed once.
+			if fd >= 0 {
+				_ = io.close(io.ctx, fd)
+			}
+			return d, .Failed
+		}
 		if fd < 0 {
 			return d, .Failed
 		}
@@ -296,15 +306,20 @@ destination_create :: proc(io: Convert_Io, d: ^Destination, trees: []Identity) -
 	return .Ok if io.custody(io.ctx, dir) else .Untrusted
 }
 
+// Closes the directory and then its parent, each once. released is false when
+// either close failed; both are attempted either way.
 @(private)
-destination_close :: proc(io: Convert_Io, d: ^Destination) {
+destination_close :: proc(io: Convert_Io, d: ^Destination) -> (released: bool) {
+	released = true
 	if d.dir >= 0 {
-		_ = io.close(io.ctx, d.dir)
+		released = io.close(io.ctx, d.dir)
 	}
 	if d.parent >= 0 {
-		_ = io.close(io.ctx, d.parent)
+		parent_released := io.close(io.ctx, d.parent)
+		released = released && parent_released
 	}
 	d.parent, d.dir = -1, -1
+	return
 }
 
 // Whether the name still holds the file this call created. A name that cannot
@@ -437,8 +452,10 @@ CONVERT_OUTSIDE :: "workflow convert: --dir must be outside every source folder"
 @(private)
 CONVERT_SHARED :: "workflow convert: --dir must be owned by you, not writable by group or others, and have no ACL"
 
-// Publishes the converted results into dest, when output is not "", and writes
-// the report. diagnostic is "" or what the caller says on stderr. It borrows a.
+// Publishes the converted results into dest, when output is not "", writes the
+// report and closes dest: a close that fails after the effects fails the call and
+// keeps every committed file. diagnostic is "" or what the caller says on
+// stderr. It borrows a.
 @(private)
 convert_finish :: proc(
 	io: Convert_Io, sources: []wc.Source, results: []wc.Result, dest: ^Destination,
@@ -446,15 +463,16 @@ convert_finish :: proc(
 ) -> (status: int, diagnostic: string) {
 	written := output != ""
 	planned: Planned
-	cannot_create, cannot_confirm, cannot_keep: string
+	cannot_create, cannot_confirm, cannot_keep, cannot_close: string
 	if written {
 		ok: bool
 		planned, ok = plan_results(results, output, a)
-		create_error, confirm_error, keep_error: mem.Allocator_Error
+		create_error, confirm_error, keep_error, close_error: mem.Allocator_Error
 		cannot_create, create_error = strings.concatenate({"cannot create directory '", output, "'"}, a)
 		cannot_confirm, confirm_error = strings.concatenate({"cannot confirm the files in ", output}, a)
 		cannot_keep, keep_error = strings.concatenate({"cannot confirm the new directory ", output}, a)
-		if !ok || create_error != nil || confirm_error != nil || keep_error != nil {
+		cannot_close, close_error = strings.concatenate({"cannot close the destination ", output}, a)
+		if !ok || create_error != nil || confirm_error != nil || keep_error != nil || close_error != nil {
 			return 1, "not enough memory"
 		}
 	}
@@ -508,8 +526,12 @@ convert_finish :: proc(
 	if !formatted || !recorded || !io.out(io.ctx, report) {
 		status = 1
 	}
+	released := destination_close(io, dest)
 	if !synced {
 		return 1, cannot_confirm
+	}
+	if !released {
+		return 1, cannot_close
 	}
 	return status, ""
 }

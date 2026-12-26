@@ -64,6 +64,8 @@ TESTS = {
 # The bootstrap replay's own storage and label comparison.
 REPLAY_TESTS = ["replayed_reads_own_no_storage", "a_refused_allocation_observes_no_document",
                 "label_lists_differ_by_boundary_order_and_count"]
+# The web replay's authority headers ask for no temporary memory.
+WEB_REPLAY_TESTS = ["authority_formatting_uses_no_temporary_memory", "authority_buffers_hold_any_port"]
 MEMORY = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
 WEB_VECTORS, BOOTSTRAP_VECTORS = 11, 12
 BOOTSTRAP_RUNS = ["launchRead", "changeRead", "disableRestore", "refusal", "rebind", "mounts"]
@@ -269,6 +271,7 @@ def main():
 
     suites = [(package, f"odin/{package}", package, names) for package, names in TESTS.items()]
     suites.append(("bootstrap-replay", BOOTSTRAP_REPLAY, "main", REPLAY_TESTS))
+    suites.append(("web-replay", "odin/localweb/replay", "main", WEB_REPLAY_TESTS))
     for label, directory, package, names in suites:
         sources = "".join(p.read_text() for p in (ROOT / directory).glob("*_test.odin"))
         declared = re.findall(r"^@\(test\)\n(\w+) ::", sources, re.M)

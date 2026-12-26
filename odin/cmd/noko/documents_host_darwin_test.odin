@@ -51,6 +51,15 @@ Probe :: struct {
 	// lifetime: the sweep of the test frame that owns the probe.
 	sweep:                              ^Sweep,
 	walk_at:                            int, // the sweep count at the first open_dir
+	// The close with this 1-based number fails after closing for real.
+	fail_close_at:                      int,
+	// The release of discovery's handles with this 1-based number does the same.
+	releases, fail_release:             int,
+	// The last close of the directory or of its parent fails after closing.
+	fail_dir_release:                   bool,
+	fail_parent_release:                bool,
+	// The last two descriptors closed during publication, oldest first.
+	last_closed:                        [2]i32,
 }
 
 @(private = "file")
@@ -105,7 +114,16 @@ probe_make_dir :: proc(ctx: rawptr, dir: i32, name: cstring) -> Convert_Made {
 probe_close :: proc(ctx: rawptr, fd: i32) -> bool {
 	p := (^Probe)(ctx)
 	p.closed += 1
-	return p.real.close(nil, fd)
+	ok := p.real.close(nil, fd)
+	return ok && p.closed != p.fail_close_at
+}
+
+@(private = "file")
+probe_release :: proc(ctx: rawptr, fd: i32) -> bool {
+	p := (^Probe)(ctx)
+	p.releases += 1
+	ok := p.real.release(nil, fd)
+	return ok && p.releases != p.fail_release
 }
 
 @(private = "file")
@@ -202,7 +220,12 @@ probe_file_close :: proc(ctx: rawptr, fd: i32) -> bool {
 	p := (^Probe)(ctx)
 	ok := p.real.close(nil, fd)
 	p.closed += 1
-	return ok && !(p.fail_close && p.creates > 0 && fd != p.dir_fd)
+	p.last_closed = {p.last_closed[1], fd}
+	if (fd == p.dir_fd && p.fail_dir_release) || (fd == p.parent_fd && p.fail_parent_release) {
+		return false
+	}
+	// A stage file: neither the directory nor its parent.
+	return ok && !(p.fail_close && p.creates > 0 && fd != p.dir_fd && fd != p.parent_fd)
 }
 
 @(private = "file")
@@ -241,7 +264,7 @@ probe_io :: proc(p: ^Probe) -> Convert_Io {
 	p.dir_fd, p.parent_fd = -2, -2
 	return Convert_Io{
 		ctx = p, open_dir = probe_open_dir, identify = probe_identify, entry = probe_entry, custody = probe_custody, make_dir = probe_make_dir,
-		close = probe_close, nonce = probe_nonce, create = probe_create, write = probe_write,
+		close = probe_close, release = probe_release, nonce = probe_nonce, create = probe_create, write = probe_write,
 		sync = probe_sync, rename = probe_rename, unlink = probe_unlink, out = probe_out,
 	}
 }
@@ -311,6 +334,24 @@ documents_destination_failures_never_create :: proc(t: ^testing.T) {
 		testing.expect_value(t, p.closed, p.opened)
 		testing.expect_value(t, p.made, 0)
 	}
+	// A failed close of each prefix ends the walk, with and without a successor:
+	// "/" and its identity are calls 1 and 2, so the successor of close k is
+	// opened by call 2k+1 and nothing is identified after it.
+	prefixes := strings.count(out[:strings.last_index_byte(out, '/')], "/")
+	for k in 1 ..= prefixes {
+		for successor_fails in ([2]bool{false, true}) {
+			p := Probe{fail_close_at = k, fail_walk = 2 * k + 1 if successor_fails else 0}
+			failing := probe_io(&p)
+			got, result := destination_open(failing, out, trees, context.temp_allocator)
+			testing.expect_value(t, result, Destination_Status.Failed)
+			testing.expect_value(t, got.parent, i32(-1))
+			testing.expect_value(t, got.dir, i32(-1))
+			testing.expect_value(t, p.walk_calls, 2 * k + 1)
+			testing.expect_value(t, p.closed, p.opened)
+			testing.expect_value(t, p.opened, k if successor_fails else k + 1)
+			testing.expect_value(t, p.made, 0)
+		}
+	}
 	testing.expect(t, !exists(out))
 }
 
@@ -350,15 +391,23 @@ Run :: struct {
 @(private = "file")
 SOURCES := [2]wc.Source{{name = "/s/a.json"}, {name = "/s/b.json"}}
 
+// Rows with one note each: the table in `table`, the lists in `a`. ok is false
+// when any of it could not be had, and then nothing of it may be used.
 @(private = "file")
-documents_results :: proc(a: mem.Allocator, count: int) -> []wc.Result {
-	results := make([]wc.Result, count, context.temp_allocator)
-	for &result, i in results {
-		result = {source = i, id = "a" if i == 0 else "b", notes = make([dynamic]wc.Finding, a), refusals = make([dynamic]wc.Finding, a)}
+documents_results :: proc(a: mem.Allocator, count: int, table := context.temp_allocator) -> (results: []wc.Result, ok: bool) {
+	rows, rows_error := make([]wc.Result, count, table)
+	if rows_error != nil {return nil, false}
+	for &result, i in rows {
+		notes, notes_error := make([dynamic]wc.Finding, a)
+		refusals, refusals_error := make([dynamic]wc.Finding, a)
+		if notes_error != nil || refusals_error != nil {return nil, false}
+		result = {source = i, id = "a" if i == 0 else "b", notes = notes, refusals = refusals}
 		result.bytes = transmute([]u8)string("document-bytes" if i == 0 else "second-bytes")
-		append(&result.notes, wc.Finding{.Result_Limit, "workflow", "", ""})
+		if _, err := append(&result.notes, wc.Finding{.Result_Limit, "workflow", "", ""}); err != nil {
+			return nil, false
+		}
 	}
-	return results
+	return rows, true
 }
 
 // Publishes `count` results into base/a/out through the probe.
@@ -367,6 +416,9 @@ documents_publish :: proc(t: ^testing.T, p: ^Probe, base: string, count: int, js
 	io := probe_io(p)
 	out := in_dir(base, "/a/out")
 	trees := []Identity{identity_of(t, in_dir(base, "/src"))}
+	// The fixture is complete before any effect can happen.
+	results, built := documents_results(context.temp_allocator, count)
+	if !testing.expect(t, built, "the result fixture") {return {status = -1}}
 	dest, opened := destination_open(io, out, trees, context.temp_allocator)
 	defer destination_close(io, &dest)
 	testing.expect_value(t, opened, Destination_Status.Ok)
@@ -374,7 +426,7 @@ documents_publish :: proc(t: ^testing.T, p: ^Probe, base: string, count: int, js
 	p.parent_fd = dest.parent
 	if dest.dir >= 0 {p.dir_fd = dest.dir}
 	io.close = probe_file_close
-	run := Run{results = documents_results(context.temp_allocator, count)}
+	run := Run{results = results}
 	run.status, run.diagnostic = convert_finish(io, SOURCES[:], run.results, &dest, out, trees, json, context.temp_allocator)
 	return run
 }
@@ -592,29 +644,101 @@ documents_failed_output_keeps_committed_files :: proc(t: ^testing.T) {
 	testing.expect_value(t, read_text(in_dir(base, "/a/out/b.json")), "second-bytes")
 }
 
+// The directory or its parent fails to close after every effect: the call fails,
+// each is closed once and in reverse order, and nothing is rolled back.
+@(test)
+documents_late_release_failures_fail_the_command :: proc(t: ^testing.T) {
+	Fault :: struct {
+		dir, parent: bool,
+	}
+	for fault in ([4]Fault{{}, {dir = true}, {parent = true}, {true, true}}) {
+		for mixed in ([2]bool{false, true}) {
+			base := documents_fixture(t)
+			out := in_dir(base, "/a/out")
+			late := fault.dir || fault.parent
+			p := Probe{fail_dir_release = fault.dir, fail_parent_release = fault.parent, fail_rename_at = 2 if mixed else 0}
+			run := documents_publish(t, &p, base, 2)
+			testing.expect_value(t, run.status, 1 if late || mixed else 0)
+			testing.expect_value(t, run.diagnostic,
+				strings.concatenate({"cannot close the destination ", out}, context.temp_allocator) if late else "")
+			testing.expect_value(t, p.last_closed, [2]i32{p.dir_fd, p.parent_fd})
+			testing.expect_value(t, p.closed, p.opened)
+			testing.expect_value(t, p.dir_syncs, 1)
+			testing.expect_value(t, p.unlinks, 1 if mixed else 0)
+			testing.expect_value(t, read_text(in_dir(out, "/a.json")), "document-bytes")
+			testing.expect_value(t, exists(in_dir(out, "/b.json")), !mixed)
+			second := strings.concatenate({"converted b -> ", out, "/b.json\n  note result-limit: workflow\n"}, context.temp_allocator)
+			if mixed {
+				second = "refused b (/s/b.json)\n  refused write-failed: document: b.json\n"
+			}
+			testing.expect_value(t, strings.to_string(p.out), strings.concatenate({
+				"converted a -> ", out, "/a.json\n  note result-limit: workflow\n", second,
+			}, context.temp_allocator))
+		}
+	}
+}
+
+// Two rows, the second refused with a detail that cannot fit a report. Every
+// request is made through `a` and checked.
+@(private = "file")
+oversized_results :: proc(a: mem.Allocator) -> (results: []wc.Result, ready: bool) {
+	rows, built := documents_results(a, 2, a)
+	if !built {return nil, false}
+	huge, huge_error := make([]u8, wc.MAX_REPORT_BYTES, a)
+	if huge_error != nil {return nil, false}
+	for &c in huge {c = 'x'}
+	if _, err := append(&rows[1].refusals, wc.Finding{.Memory, "workflow", "memories", string(huge)}); err != nil {
+		return nil, false
+	}
+	return rows, true
+}
+
+// Nothing is walked unless the whole fixture exists.
+@(private = "file")
+oversized_publication :: proc(t: ^testing.T, p: ^Probe, base: string, a: mem.Allocator) -> (ran: bool) {
+	results, ready := oversized_results(a)
+	if !ready {return false}
+	out := in_dir(base, "/a/out")
+	trees := []Identity{identity_of(t, in_dir(base, "/src"))}
+	io := probe_io(p)
+	dest, opened := destination_open(io, out, trees, context.temp_allocator)
+	defer destination_close(io, &dest)
+	testing.expect_value(t, opened, Destination_Status.Ok)
+	status, diagnostic := convert_finish(io, SOURCES[:], results, &dest, out, trees, true, context.temp_allocator)
+	testing.expect_value(t, status, 1)
+	testing.expect_value(t, diagnostic, "workflow convert: the report would exceed 16 MiB")
+	return true
+}
+
 // A report past its cap stops the command before the destination is made.
 @(test)
 documents_oversized_report_writes_nothing :: proc(t: ^testing.T) {
 	base := documents_fixture(t)
-	out := in_dir(base, "/a/out")
-	trees := []Identity{identity_of(t, in_dir(base, "/src"))}
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	unused: Probe
+	count := Sweep{backing = a, probe = &unused}
+	_, complete := oversized_results({sweep_proc, &count})
+	if !testing.expect(t, complete && count.count >= 3) {
+		return
+	}
+	// Control: each setup request refused in turn ends before any traversal.
+	for k in 1 ..= count.count {
+		p: Probe
+		sweep := Sweep{backing = a, probe = &unused, fail = k}
+		ran := oversized_publication(t, &p, base, {sweep_proc, &sweep})
+		testing.expectf(t, !ran && sweep.count >= k, "setup request %d", k)
+		testing.expectf(t, p.walk_calls == 0 && p.made == 0 && p.creates == 0, "setup request %d went on", k)
+	}
+
 	p: Probe
-	io := probe_io(&p)
-	dest, opened := destination_open(io, out, trees, context.temp_allocator)
-	defer destination_close(io, &dest)
-	testing.expect_value(t, opened, Destination_Status.Ok)
-	huge := make([]u8, wc.MAX_REPORT_BYTES)
-	defer delete(huge)
-	for &c in huge {c = 'x'}
-	results := documents_results(context.temp_allocator, 2)
-	append(&results[1].refusals, wc.Finding{.Memory, "workflow", "memories", string(huge)})
-	status, diagnostic := convert_finish(io, SOURCES[:], results, &dest, out, trees, true, context.temp_allocator)
-	testing.expect_value(t, status, 1)
-	testing.expect_value(t, diagnostic, "workflow convert: the report would exceed 16 MiB")
+	testing.expect(t, oversized_publication(t, &p, base, a))
 	testing.expect_value(t, p.made, 0)
 	testing.expect_value(t, p.creates, 0)
+	testing.expect_value(t, p.closed, p.opened)
 	testing.expect_value(t, strings.to_string(p.out), "")
-	testing.expect(t, !exists(out))
+	testing.expect(t, !exists(in_dir(base, "/a/out")))
 }
 
 // Fails the allocation with this 1-based number and notes any made after the
@@ -645,42 +769,116 @@ sweep_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
 	return out, err
 }
 
+// One run of the publication with its request `fault` refused; 0 refuses none.
+@(private = "file")
+Attempt :: struct {
+	fault:     int,
+	reached:   bool, // the refused request was made
+	refused:   bool, // status 1, "not enough memory"
+	completed: bool, // status 0 with exactly the committed files and report
+	effects:   bool,
+}
+
+// Every request from the first to the last was refused without an effect, and
+// the first one that does not exist ended in a complete publication.
+@(private = "file")
+sweep_complete :: proc(baseline: int, attempts: []Attempt) -> bool {
+	// Two results need names, paths, C strings and refusal slots at least.
+	if baseline < 8 || len(attempts) != baseline + 1 {
+		return false
+	}
+	for attempt, i in attempts {
+		if attempt.fault != i + 1 {
+			return false
+		}
+		if i < baseline {
+			if !attempt.reached || !attempt.refused || attempt.completed || attempt.effects {
+				return false
+			}
+		} else if attempt.reached || attempt.refused || !attempt.completed {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+expected_report :: proc(out: string, json: bool) -> string {
+	if json {
+		NOTE :: `","notes":[{"code":"result-limit","detail":"","field":"","where":"workflow"}],"source":"/s/`
+		return strings.concatenate({
+			`{"converted":[{"file":"`, out, `/a.json","id":"a`, NOTE, `a.json"},`,
+			`{"file":"`, out, `/b.json","id":"b`, NOTE, `b.json"}],"refused":[]}`, "\n",
+		}, context.temp_allocator)
+	}
+	return strings.concatenate({
+		"converted a -> ", out, "/a.json\n  note result-limit: workflow\n",
+		"converted b -> ", out, "/b.json\n  note result-limit: workflow\n",
+	}, context.temp_allocator)
+}
+
+@(private = "file")
+publication_attempt :: proc(t: ^testing.T, json: bool, fault: int) -> (attempt: Attempt, requests: int) {
+	base := documents_fixture(t)
+	out := in_dir(base, "/a/out")
+	trees := []Identity{identity_of(t, in_dir(base, "/src"))}
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	p: Probe
+	io := probe_io(&p)
+	sweep := Sweep{backing = virtual.arena_allocator(&arena), probe = &p}
+	a := mem.Allocator{sweep_proc, &sweep}
+	// The results exist before the sweep starts to count and to fail.
+	results, built := documents_results(a, 2)
+	if !built {testing.fail_now(t, "the result fixture")}
+	before := sweep.count
+	sweep.fail = before + fault if fault > 0 else 0
+	dest, opened := destination_open(io, out, trees, context.temp_allocator)
+	defer destination_close(io, &dest)
+	testing.expect_value(t, opened, Destination_Status.Ok)
+	status, diagnostic := convert_finish(io, SOURCES[:], results, &dest, out, trees, json, a)
+	testing.expect_value(t, sweep.late, 0)
+	requests = sweep.count - before
+	attempt = {
+		fault   = fault,
+		reached = fault > 0 && requests >= fault,
+		refused = status == 1 && diagnostic == "not enough memory",
+		effects = p.made > 0 || p.creates > 0 || strings.builder_len(p.out) > 0 || exists(out),
+	}
+	attempt.completed = status == 0 && diagnostic == "" &&
+		read_text(in_dir(out, "/a.json")) == "document-bytes" && read_text(in_dir(out, "/b.json")) == "second-bytes" &&
+		strings.to_string(p.out) == expected_report(out, json)
+	return
+}
+
 @(test)
 documents_allocation_failures_write_nothing :: proc(t: ^testing.T) {
+	// Controls of the verdict: a truncated sequence, a skipped index, a swallowed
+	// refusal and a missing final completion earn nothing.
+	good: [9]Attempt
+	for &attempt, i in good[:8] {
+		attempt = {fault = i + 1, reached = true, refused = true}
+	}
+	good[8] = {fault = 9, completed = true, effects = true}
+	testing.expect(t, sweep_complete(8, good[:]))
+	testing.expect(t, !sweep_complete(8, good[:8]))
+	skipped, swallowed, unfinished := good, good, good
+	skipped[3].fault = 5
+	swallowed[3] = {fault = 4, reached = true, completed = true, effects = true}
+	unfinished[8].completed = false
+	testing.expect(t, !sweep_complete(8, skipped[:]))
+	testing.expect(t, !sweep_complete(8, swallowed[:]))
+	testing.expect(t, !sweep_complete(8, unfinished[:]))
+
 	for json in ([2]bool{false, true}) {
-		swept := 0
-		for k in 1 ..< 64 {
-			base := documents_fixture(t)
-			out := in_dir(base, "/a/out")
-			trees := []Identity{identity_of(t, in_dir(base, "/src"))}
-			arena: virtual.Arena
-			defer virtual.arena_destroy(&arena)
-			p: Probe
-			io := probe_io(&p)
-			dest, _ := destination_open(io, out, trees, context.temp_allocator)
-			defer destination_close(io, &dest)
-			sweep := Sweep{backing = virtual.arena_allocator(&arena), probe = &p, fail = k}
-			a := mem.Allocator{sweep_proc, &sweep}
-			// The results exist before the sweep starts to fail.
-			sweep.fail = 0
-			results := documents_results(a, 2)
-			sweep.fail = sweep.count + k
-			status, diagnostic := convert_finish(io, SOURCES[:], results, &dest, out, trees, json, a)
-			testing.expect_value(t, sweep.late, 0)
-			if sweep.count < sweep.fail {
-				testing.expect_value(t, status, 0)
-				testing.expect(t, exists(in_dir(out, "/b.json")))
-				break
-			}
-			swept += 1
-			testing.expect_value(t, status, 1)
-			testing.expect_value(t, diagnostic, "not enough memory")
-			testing.expect_value(t, p.made, 0)
-			testing.expect_value(t, p.creates, 0)
-			testing.expect(t, !exists(out))
+		clean, baseline := publication_attempt(t, json, 0)
+		testing.expectf(t, clean.completed, "the clean publication, json %v", json)
+		attempts := make([dynamic]Attempt, context.temp_allocator)
+		for k in 1 ..= baseline + 1 {
+			attempt, _ := publication_attempt(t, json, k)
+			append(&attempts, attempt)
 		}
-		// Two results need names, paths, C strings and refusal slots at least.
-		testing.expect(t, swept >= 8)
+		testing.expectf(t, sweep_complete(baseline, attempts[:]), "json %v, baseline %d: %v", json, baseline, attempts[:])
 	}
 }
 
@@ -784,12 +982,6 @@ documents_path_allocation_failures_stop_before_any_effect :: proc(t: ^testing.T)
 	testing.expect(t, last > count.count)
 
 	discovery.dir = "a/b/c/nvr"
-	// The lowest free descriptor shows whether one was left open.
-	free_descriptor :: proc() -> i32 {
-		fd := i32(posix.open("/", {.DIRECTORY, .CLOEXEC}, {}))
-		_ = posix.close(posix.FD(fd))
-		return fd
-	}
 	lowest := free_descriptor()
 	for k in 1 ..= last {
 		failing: Probe
@@ -807,6 +999,7 @@ documents_path_allocation_failures_stop_before_any_effect :: proc(t: ^testing.T)
 		testing.expect_value(t, read_text(in_dir(found, name)), texts[i])
 	}
 
+	input_close_failures_stop_before_publication(t)
 	discovery_failures_stop_at_the_entry(t)
 	discovery_keeps_only_registered_paths(t)
 
@@ -816,6 +1009,85 @@ documents_path_allocation_failures_stop_before_any_effect :: proc(t: ^testing.T)
 	refused, _ := convert_run_with(invalid, base, virtual.arena_allocator(&arena), {ctx = &never, run = handoff_run})
 	testing.expect_value(t, refused, 2)
 	testing.expect_value(t, never.count, 0)
+}
+
+// The lowest free descriptor shows whether one was left open.
+@(private = "file")
+free_descriptor :: proc() -> i32 {
+	fd := i32(posix.open("/", {.DIRECTORY, .CLOEXEC}, {}))
+	_ = posix.close(posix.FD(fd))
+	return fd
+}
+
+// Every handle of the inputs is closed for real and then reported as failed:
+// nothing is published, and a refusal that came first is kept.
+@(private = "file")
+input_close_failures_stop_before_publication :: proc(t: ^testing.T) {
+	base := documents_fixture(t)
+	for name in ([]string{"/src/direct", "/src/scan", "/src/scan/nested", "/src/linked"}) {
+		testing.expect(t, posix.mkdir(strings.clone_to_cstring(in_dir(base, name), context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR}) == .OK)
+	}
+	files := [3]string{"/src/direct/workflow.json", "/src/scan/nested/workflow.json", "/src/scan/file.json"}
+	for name, i in files {
+		ids := [3]string{"wa", "wb", "wc"}
+		text := strings.concatenate({`{"id":"`, ids[i], `","nodes":[{"id":"only","kind":"agent","prompt":"Go."}]}`}, context.temp_allocator)
+		testing.expect(t, os.write_entire_file(in_dir(base, name), transmute([]u8)text) == nil)
+	}
+	target := strings.clone_to_cstring(in_dir(base, "/src/scan/file.json"), context.temp_allocator)
+	link := strings.clone_to_cstring(in_dir(base, "/src/linked/entry.json"), context.temp_allocator)
+	testing.expect(t, posix.symlink(target, link) == .OK)
+
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	command := wc.Command{paths = {"src/direct", "src/scan"}, dir = "a/b/c/ctl"}
+	lowest := free_descriptor()
+
+	// Two arguments hold a parent and a directory each, the scan one child, and
+	// the reads the root.
+	clean: Probe
+	clean_io := probe_io(&clean)
+	status, diagnostic := convert_run(clean_io, command, base, a)
+	testing.expect_value(t, status, 0)
+	testing.expect_value(t, diagnostic, "")
+	testing.expect_value(t, clean.releases, 6)
+	testing.expect_value(t, free_descriptor(), lowest)
+	testing.expect(t, exists(in_dir(base, "/a/b/c/ctl/wc.json")))
+
+	command.dir = "a/b/c/nvr"
+	Refused :: struct {
+		named:    string,
+		releases: int,
+	}
+	expected := [6]Refused{
+		{"/src/direct", 2}, {"/src/direct", 2}, {"/src/scan/nested", 5}, {"/src/scan", 5}, {"/src/scan", 5}, {"", 6},
+	}
+	for want, i in expected {
+		p := Probe{fail_release = i + 1}
+		failing := probe_io(&p)
+		got, said := convert_run(failing, command, base, a)
+		testing.expectf(t, got == 1, "release %d: status %d", i + 1, got)
+		testing.expect_value(t, said, "cannot close the file system root" if want.named == "" else
+			strings.concatenate({"cannot close '", base, want.named, "'"}, context.temp_allocator))
+		testing.expect_value(t, p.releases, want.releases)
+		testing.expect_value(t, p.made, 0)
+		testing.expect_value(t, p.creates, 0)
+		testing.expect_value(t, strings.to_string(p.out), "")
+		testing.expect_value(t, free_descriptor(), lowest)
+	}
+
+	linked := wc.Command{paths = {"src/linked"}, dir = "a/b/c/nvr"}
+	for k in 1 ..= 2 {
+		p := Probe{fail_release = k}
+		failing := probe_io(&p)
+		got, said := convert_run(failing, linked, base, a)
+		testing.expect_value(t, got, 1)
+		testing.expect_value(t, said,
+			strings.concatenate({"convert directory contains symlink: ", base, "/src/linked/entry.json"}, context.temp_allocator))
+		testing.expect_value(t, p.releases, 2)
+		testing.expect_value(t, free_descriptor(), lowest)
+	}
+	testing.expect(t, !exists(in_dir(base, "/a/b/c/nvr")))
 }
 
 // The steps of one discovery, each with the count of requests made before it.
@@ -857,14 +1129,24 @@ Discovered :: struct {
 	marked:     []u8,
 }
 
+// The record and the lists of one discovery. ready is false when they could not
+// be had; nothing may then be walked.
+@(private = "file")
+discovery_setup :: proc(a: mem.Allocator) -> (d: ^Discovered, ready: bool) {
+	record, err := new(Discovered, a)
+	if err != nil {return nil, false}
+	made: bool
+	record.host, made = convert_host_make(a)
+	if !made {return nil, false}
+	return record, true
+}
+
 // Runs discovery alone, failing its request `fail` (0 = none). The lists exist
 // before counting starts. Everything belongs to a.
 @(private = "file")
 discover_with :: proc(t: ^testing.T, arguments: []Convert_Argument, fail: int, a: mem.Allocator, mark := 0) -> ^Discovered {
-	d := new(Discovered, a)
-	made: bool
-	d.host, made = convert_host_make(a)
-	testing.expect(t, made)
+	d, ready := discovery_setup(a)
+	if !ready {testing.fail_now(t, "the discovery fixture")}
 	unused: Probe
 	sweep := Sweep{backing = a, probe = &unused, fail = fail, mark = mark}
 	d.record = {sweep = &sweep, events = make([dynamic]Discovery_Event, context.temp_allocator)}
@@ -934,6 +1216,17 @@ discovery_failures_stop_at_the_entry :: proc(t: ^testing.T) {
 	arena: virtual.Arena
 	defer virtual.arena_destroy(&arena)
 	a := virtual.arena_allocator(&arena)
+
+	// Control: each refused setup request yields no fixture to walk with.
+	counted: Probe
+	setup := Sweep{backing = a, probe = &counted}
+	_, complete := discovery_setup({sweep_proc, &setup})
+	testing.expect(t, complete && setup.count >= 4)
+	for k in 1 ..= setup.count {
+		refusing := Sweep{backing = a, probe = &counted, fail = k}
+		d, ready := discovery_setup({sweep_proc, &refusing})
+		testing.expectf(t, !ready && d == nil && refusing.count >= k, "setup request %d", k)
+	}
 
 	arguments := []Convert_Argument{argument(base, "/src/direct"), argument(base, "/src/scan")}
 	clean := discover_with(t, arguments, 0, a)

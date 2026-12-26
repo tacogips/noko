@@ -13,7 +13,7 @@ import socket
 import subprocess
 import time
 
-from owner import ANNOUNCEMENT_BYTES, BEARER, CONFLICT, CONFLICT_MESSAGE, HTTP, announced_port
+from owner import ANNOUNCEMENT_BYTES, BEARER, CONFLICT, CONFLICT_MESSAGE, HTTP, REPLY_BYTES, announced_port
 
 
 def raised(call):
@@ -226,6 +226,29 @@ def web_servers(cli):
 
 # -- the configuration server ---------------------------------------------------
 
+class Response:
+    """A scripted HTTP response. It hands out at most `step` bytes a read and
+    records what each read asked for. `declared` False is no Content-Length."""
+
+    def __init__(self, status, body, declared=None, step=None):
+        self.status, self.body, self.step = status, bytearray(body), step
+        self.declared = str(len(body)) if declared is None else declared
+        self.asked, self.taken, self.closes = [], 0, 0
+
+    def getheader(self, name):
+        return None if self.declared is False or name != "Content-Length" else self.declared
+
+    def read(self, size):
+        self.asked.append(size)
+        take = min(size, self.step or size)
+        chunk, self.body = bytes(self.body[:take]), self.body[take:]
+        self.taken += len(chunk)
+        return chunk
+
+    def close(self):
+        self.closes += 1
+
+
 def configuration(cli, work):
     check = cli.check
     field = HTTP[0]
@@ -233,13 +256,8 @@ def configuration(cli, work):
     refusal = {"message": CONFLICT_MESSAGE, "extensions": {"code": CONFLICT}}
     conflict = {"data": None, "errors": [refusal]}
 
-    def owner(child, status, reply, sent):
-        class Response:
-            def __init__(self):
-                self.status = status
-
-            def read(self):
-                return json.dumps(reply).encode()
+    def owner(child, status, reply, sent, response=None, closed=None):
+        answer = response or Response(status, json.dumps(reply).encode())
 
         class Connection:
             def __init__(self, *_args, **_options):
@@ -249,10 +267,11 @@ def configuration(cli, work):
                 sent.append(1)
 
             def getresponse(self):
-                return Response()
+                return answer
 
             def close(self):
-                pass
+                if closed is not None:
+                    closed.append(1)
 
         made = object.__new__(cli.Owner)
         made.binary, made.env, made.root, made.revision, made.active = "noko", {}, Path(work), 1, "default"
@@ -334,6 +353,60 @@ def configuration(cli, work):
     for what, reply in commit_bodies.items():
         wrong_body(what, reply, False)
     wrong_body("a boolean revision", revised(True), False, revision=0)
+
+    # The body itself: short reads, the exact limit, one byte past it, a length
+    # that is absent, wrong or too large, and repeated fields at several depths.
+    saved_bytes, conflict_bytes = json.dumps(saved).encode(), json.dumps(conflict).encode()
+
+    def raw(what, body, stale, accepted, **options):
+        child, sent, closed = Child(graphql), [], []
+        response = Response(200, body, **options)
+        made = owner(child, 200, None, sent, response=response, closed=closed)
+        act = made.stale_http if stale else made.http
+        error = raised(lambda: act(isEnabled=True))
+        if accepted:
+            check(error is None and made.revision == (1 if stale else 2), f"control: {what} was refused")
+        else:
+            check(isinstance(error, AssertionError) and BEARER not in str(error), f"control: {what} was accepted")
+            check(made.revision == 1, f"control: {what} advanced")
+        check(len(sent) == 1 and len(closed) == 1 and response.closes == 1, f"control: {what} retried or left open")
+        check(response.taken <= REPLY_BYTES + 1 and all(0 < size <= REPLY_BYTES + 1 for size in response.asked),
+              f"control: {what} read without a bound")
+        ended(check, child, what)
+
+    for stale, body in ((False, saved_bytes), (True, conflict_bytes)):
+        full = body + b" " * (REPLY_BYTES - len(body))
+        raw("short reads", body, stale, True, step=1)
+        raw("the exact limit", full, stale, True)
+        raw("one byte past the limit", full + b" ", stale, False)
+        raw("an endless body", full + b" " * 1024, stale, False, declared=str(REPLY_BYTES))
+        raw("an early end", body, stale, False, declared=str(len(body) + 1))
+        raw("more than declared", body + b" ", stale, False, declared=str(len(body)))
+        raw("no declared length", body, stale, False, declared=False)
+        raw("a signed length", body, stale, False, declared=f"+{len(body)}")
+        raw("an empty body", b"", stale, False)
+    name = field.encode()
+    raw("a repeated revision", b'{"data":{"%s":{"revision":9,"revision":2}}}' % name, False, False)
+    raw("a repeated field of data", b'{"data":{"%s":null,"%s":{"revision":2}}}' % (name, name), False, False)
+    raw("repeated data", b'{"data":null,"data":{"%s":{"revision":2}}}' % name, False, False)
+    error = conflict_bytes[conflict_bytes.index(b"[") + 1:conflict_bytes.rindex(b"]")]
+    raw("repeated errors", b'{"data":null,"errors":[],"errors":[%s]}' % error, True, False)
+    raw("a repeated code", conflict_bytes.replace(b'"code":', b'"code": "OTHER", "code":'), True, False)
+    raw("a repeated message", conflict_bytes.replace(b'"message":', b'"message": "other", "message":'), True, False)
+
+    broken = OSError("headers")
+    child, sent, closed = Child(graphql), [], []
+
+    class Unanswered(Response):
+        def getheader(self, _name):
+            raise broken
+
+    response = Unanswered(200, saved_bytes)
+    made = owner(child, 200, None, sent, response=response, closed=closed)
+    check(raised(lambda: made.http(isEnabled=True)) is broken, "control: a failed header read was silent")
+    check(response.closes == 1 and len(closed) == 1 and len(sent) == 1 and made.revision == 1,
+          "control: a failed header read left something open")
+    ended(check, child, "a failed header read")
 
     child, sent = Child(graphql, write_error=BrokenPipeError("token")), []
     made = owner(child, 200, saved, sent)
@@ -511,10 +584,71 @@ def verdicts(cli):
     check(cli.answered(result()), "control: a clean answer")
     for wrong in (result(code=1), result(code=-9), result(stderr=b"x"), result(stdout=b"ok\nok\n")):
         check(not cli.answered(wrong), f"control: accepted {wrong}")
-    late = b"noko serve: error: timed out\n"
+    late = b"noko serve: error: probe response timed out\n"
     check(cli.timed_out(result(1, b"", late)), "control: a clean timeout")
-    for wrong in (result(1, b"ok\n", late), result(0, b"", late), result(-9, b"", late), result(1, b"", b"")):
+    for wrong in (result(1, b"ok\n", late), result(0, b"", late), result(-9, b"", late), result(1, b"", b""),
+                  result(1, b"", b"timed out\n"), result(1, b"", b"noko serve: error: timed out\n"),
+                  result(1, b"", late[:-1]), result(1, b"", b"x" + late), result(1, b"", late + late),
+                  result(1, b"", late + b"x\n")):
         check(not cli.timed_out(wrong), f"control: accepted {wrong}")
+    for message in (b"HTTP 302", b"invalid probe response"):
+        clean = b"noko serve: error: " + message + b"\n"
+        check(cli.failed_probe(result(1, b"", clean), message), f"control: a clean {message}")
+        for wrong in (result(1, b"", message + b"\n"), result(1, b"", b"x" + clean), result(1, b"", clean + clean),
+                      result(1, b"", late), result(1, b"ok\n", clean), result(0, b"", clean)):
+            check(not cli.failed_probe(wrong, message), f"control: accepted {wrong}")
+
+
+# -- reply verdicts --------------------------------------------------------------
+
+def reply_headers(body, *extra):
+    return ["Content-Type: application/json", f"Content-Length: {len(body)}", "Connection: close",
+            "X-Content-Type-Options: nosniff", "X-Frame-Options: DENY", "Referrer-Policy: no-referrer", *extra]
+
+
+def queued_snapshots(cli):
+    check = cli.check
+
+    def document(token, revision):
+        return cli.bootstrap_document(4100, token, "default", ("workflows",), 9000, True, revision)
+
+    current, stale = document("a" * 64, 7), document("a" * 64, 6)
+
+    def reply(body, extra=("Cache-Control: no-store",)):
+        return 200, reply_headers(body, *extra), body
+
+    good = reply(current)
+    cli.queued_snapshot([good] * 3, current)
+    wrong = {
+        "no replies": [],
+        "two replies": [good] * 2,
+        "four replies": [good] * 4,
+        "three stale copies": [reply(stale)] * 3,
+        "three empty bodies": [reply(b"")] * 3,
+        "a changed token": [good, good, reply(document("b" * 64, 7))],
+        "a missing no-store header": [good, reply(current, ()), good],
+    }
+    for what, replies in wrong.items():
+        check(isinstance(raised(lambda: cli.queued_snapshot(replies, current)), AssertionError),
+              f"control: {what} passed")
+
+
+def editor_replies(cli):
+    check = cli.check
+    missing, denied = b'{"error":"not_found"}', b'{"error":"write_denied"}'
+    intended = {"unmounted": (404, cli.API_404), "read": (404, missing), "denied": (403, denied),
+                "launch": (404, missing)}
+    check(set(intended) == set(cli.EDITOR_REPLIES), "control: the editor cases")
+    for name, (status, body) in intended.items():
+        def reply(status, body, extra=("Cache-Control: no-store",)):
+            return status, reply_headers(body, *extra), body
+
+        cli.routed(name, reply(status, body))
+        wrong = [reply(500, body), reply(200, body), reply(status, b'{"error":"invalid_csrf"}'), reply(status, body, ()),
+                 reply(status, denied if body == missing else missing),
+                 reply(status, cli.API_404 if body != cli.API_404 else missing)]
+        for bad in wrong:
+            check(isinstance(raised(lambda: cli.routed(name, bad)), AssertionError), f"control: {name} took {bad}")
 
 
 def check_harness(cli, work):
@@ -524,3 +658,5 @@ def check_harness(cli, work):
     bounded_reads(cli)
     responders(cli)
     verdicts(cli)
+    queued_snapshots(cli)
+    editor_replies(cli)

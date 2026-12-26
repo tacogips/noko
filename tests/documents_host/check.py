@@ -23,7 +23,7 @@ import check_modes  # noqa: E402
 SOURCE = ROOT / "odin/cmd/noko/documents_host_darwin_test.odin"
 TIMEOUT = 1800
 SELECTIONS = {
-    "workflow-convert": (11, (
+    "workflow-convert": (12, (
         "documents_destination_failures_never_create",
         "documents_destination_inside_a_source",
         "documents_publication_writes_exact_private_files",
@@ -32,6 +32,7 @@ SELECTIONS = {
         "documents_existing_file_is_not_replaced",
         "documents_mixed_outcome_is_synced_once_and_reported_exactly",
         "documents_failed_output_keeps_committed_files",
+        "documents_late_release_failures_fail_the_command",
         "documents_oversized_report_writes_nothing",
         "documents_allocation_failures_write_nothing",
         "documents_path_allocation_failures_stop_before_any_effect",

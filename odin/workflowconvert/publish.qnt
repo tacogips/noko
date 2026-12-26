@@ -22,6 +22,8 @@ module publish {
   // this call made the directory, and its parent was synced since
   var fresh: bool
   var confirmed: bool
+  // the directory or its parent failed to close after the effects
+  var lateFault: bool
 
   action init = all {
     phase' = "walk",
@@ -35,6 +37,7 @@ module publish {
     syncs' = 0,
     fresh' = false,
     confirmed' = false,
+    lateFault' = false,
   }
 
   action walkAs(outcome: str): bool = all {
@@ -44,6 +47,7 @@ module publish {
     foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
     pending' = pending, committed' = committed, syncs' = syncs,
     fresh' = fresh, confirmed' = confirmed,
+    lateFault' = lateFault,
   }
 
   // false: an allocation failed or the report is over its bound.
@@ -54,6 +58,7 @@ module publish {
     foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
     pending' = pending, committed' = committed, syncs' = syncs,
     fresh' = fresh, confirmed' = confirmed,
+    lateFault' = lateFault,
   }
 
   // "created": this call made the directory. "existing": it was there or
@@ -68,6 +73,7 @@ module publish {
     owned' = owned, name' = name,
     foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
     pending' = pending, committed' = committed, syncs' = syncs,
+    lateFault' = lateFault,
   }
 
   // The parent of a new directory is synced before the first stage.
@@ -79,6 +85,7 @@ module publish {
     fresh' = fresh, owned' = owned, name' = name,
     foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
     pending' = pending, committed' = committed, syncs' = syncs,
+    lateFault' = lateFault,
   }
 
   // The control: publication without the barrier. It is not part of step.
@@ -89,6 +96,7 @@ module publish {
     made' = made, fresh' = fresh, owned' = owned, name' = name,
     foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
     pending' = pending, committed' = committed, syncs' = syncs,
+    lateFault' = lateFault,
   }
 
   // A collision acquires nothing: the entry under that name is left alone and
@@ -102,6 +110,7 @@ module publish {
     foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
     committed' = committed, syncs' = syncs,
     fresh' = fresh, confirmed' = confirmed,
+    lateFault' = lateFault,
   }
 
   // Another writer replaces the acquired stage.
@@ -112,6 +121,7 @@ module publish {
     foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
     pending' = pending, committed' = committed, syncs' = syncs,
     fresh' = fresh, confirmed' = confirmed,
+    lateFault' = lateFault,
   }
 
   // renamed false stands for any failure, which ends with a removal. checked
@@ -128,6 +138,7 @@ module publish {
       name' = if (acts) "free" else name,
       phase' = phase, made' = made, syncs' = syncs,
       fresh' = fresh, confirmed' = confirmed,
+      lateFault' = lateFault,
     }
   }
 
@@ -141,11 +152,38 @@ module publish {
     foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
     pending' = pending, committed' = committed,
     fresh' = fresh, confirmed' = confirmed,
+    lateFault' = lateFault,
   }
 
   action report = all {
     phase == "report",
+    phase' = "release",
+    made' = made, owned' = owned, name' = name,
+    foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
+    pending' = pending, committed' = committed, syncs' = syncs,
+    fresh' = fresh, confirmed' = confirmed,
+    lateFault' = lateFault,
+  }
+
+  // The directory and then its parent are closed. A failure here is late: the
+  // committed files stay and the command fails. "refused" is only ever a stop
+  // before publication.
+  action releaseAs(ok: bool): bool = all {
+    phase == "release",
+    phase' = if (ok) "done" else "late",
+    lateFault' = not(ok),
+    made' = made, owned' = owned, name' = name,
+    foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
+    pending' = pending, committed' = committed, syncs' = syncs,
+    fresh' = fresh, confirmed' = confirmed,
+  }
+
+  // The control: a failed close that is reported as success. It is not part of
+  // step.
+  action releaseBlind = all {
+    phase == "release",
     phase' = "done",
+    lateFault' = true,
     made' = made, owned' = owned, name' = name,
     foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
     pending' = pending, committed' = committed, syncs' = syncs,
@@ -168,6 +206,8 @@ module publish {
     finishStageAs(renamed),
     sync,
     report,
+    nondet released = Bool.oneOf()
+    releaseAs(released),
   }
 
   val safe = and {
@@ -176,7 +216,9 @@ module publish {
     phase == "refused" implies and { not(made), committed == 0 },
     owned implies phase == "publish",
     committed > 0 implies made,
-    phase == "done" and committed > 0 implies syncs == 1,
+    (phase == "done" or phase == "late") and committed > 0 implies syncs == 1,
+    phase == "done" implies not(lateFault),
+    phase == "late" implies lateFault,
     syncs <= 1,
     fresh and (owned or committed > 0) implies confirmed,
   }
@@ -193,7 +235,26 @@ module publish {
     .then(finishStageAs(false))
     .then(sync)
     .then(report)
+    .then(releaseAs(true))
     .expect(safe and committed == 1 and syncs == 1 and phase == "done")
+
+  action published = publishing
+    .then(finishStageAs(true))
+    .then(stageAs(false))
+    .then(finishStageAs(true))
+    .then(sync)
+    .then(report)
+
+  run late_failure_run = init
+    .then(published)
+    .then(releaseAs(false))
+    .expect(safe and phase == "late" and committed == 2 and syncs == 1)
+
+  // The control: success after a failed close breaks safety.
+  run blind_release_run = init
+    .then(published)
+    .then(releaseBlind)
+    .expect(phase == "done" and lateFault and not(safe))
 
   run replaced_run = init
     .then(publishing)

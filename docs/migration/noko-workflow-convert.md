@@ -110,7 +110,8 @@ and the order of effects; neither runs the Odin code, and neither has been run y
   including the commas between JSON entries, and is reached by one of them; the admission of a report size; and the read
   and search allowances of `load.odin` and `derive.odin`. It says nothing about allocators, the host or the file system.
 - `odin/workflowconvert/publish.qnt`: the order of effects of `--dir` (walk, preparation, mkdir, parent sync for a new
-  directory, stage, rename or removal, one directory sync, report). It assumes that no process of the same user replaces
+  directory, stage, rename or removal, one directory sync, report, close of the destination). A failed close is a late
+  failure, distinct from a refusal before publication, and its blind variant must violate `safe`. It assumes that no process of the same user replaces
   the stage between the identity comparison and the rename or removal, that a successful `fsync` persists what it names,
   and two results. Its blind variants and the skipped parent sync must violate `safe`.
 
@@ -464,7 +465,7 @@ The `value` has 78 + 2 + 120 + 9 = 209 bytes. Its notes, in order: `description-
 - **Handles.** For each argument, discovery holds the parent that `open_leaf_parent` returned and, for a folder, the
   scanned directory, both until the argument is done. Each child directory is closed before the next one is opened.
   One descriptor for `/` is held during conversion. The destination's parent, and the directory when it exists, stay
-  held from the walk until the report is written.
+  held from the walk until the report is written. The root is closed after conversion, before the first effect.
 - **Threads.** None, and the host is synchronous: `Files.data` points to a host struct in the frame of the call, which
   outlives `convert`.
 - **Publication barriers.** A directory the command made is confirmed by one `fsync` of its parent before the first
@@ -480,7 +481,10 @@ One call runs in this order:
 5. Preallocation: output names, diagnostics, and the report buffer for the longest possible report.
 6. With `--dir`, a missing directory is made (and its parent synced), the held directory is checked again, and the
    results are published.
-7. The report is written.
+7. The report is written, then the directory and its parent are closed, in that order.
+
+A close of a discovery handle, of the root or of a directory on the destination walk that fails stops the call there,
+after every other handle it holds was closed once; an earlier refusal stays the message.
 
 | Failure | Result |
 | --- | --- |
@@ -495,6 +499,8 @@ One call runs in this order:
 | the stage name no longer holds the created file, or cannot be read | `write-failed`; that entry is neither renamed nor removed |
 | disk full or write error | the staged file is removed, `write-failed`, the others go on |
 | killed during a write | at most one `.noko-convert-*` file remains. `workflow import` ignores it, since it has no `.json` ending |
+| a source folder, a scanned folder or `/` cannot be closed | stderr `cannot close '...'` or `cannot close the file system root`, exit 1, nothing made or written |
+| `DIR` or its parent cannot be closed after publication | stderr `cannot close the destination DIR`, exit 1. Written files and the report stay |
 | `fsync` of `DIR` fails | stderr `cannot confirm the files in DIR`, exit 1. The report still lists the files |
 | stdout closed | exit 1. Written files stay |
 | out of memory | stderr `not enough memory`, exit 1, nothing written |

@@ -84,27 +84,82 @@ replayed_reads_own_no_storage :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(track.bad_free_array), 0)
 }
 
+// One read with the scratch request `fail_at` refused; 0 refuses none.
+@(private = "file")
+Read_Attempt :: struct {
+	fail_at:  int,
+	reached:  bool, // the refused request was made
+	observed: bool,
+	blank:    bool, // nothing of a document is shown
+	clean:    bool, // status 200 with exactly the granted labels
+}
+
+// Every request the clean read makes, refused in turn, observes nothing; the
+// next index is never requested and reads the document.
+@(private = "file")
+swept :: proc(requests: int, attempts: []Read_Attempt) -> bool {
+	if requests < 1 || len(attempts) != requests + 1 {
+		return false
+	}
+	for attempt, i in attempts {
+		if attempt.fail_at != i + 1 {
+			return false
+		}
+		if i < requests {
+			if !attempt.reached || attempt.observed || !attempt.blank {
+				return false
+			}
+		} else if attempt.reached || !attempt.observed || !attempt.clean {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+read_attempt :: proc(t: ^testing.T, track: ^mem.Tracking_Allocator, fail_at: int) -> (attempt: Read_Attempt, requests: int) {
+	f := Refusing{inner = mem.tracking_allocator(track), fail_at = fail_at}
+	run := Runner{revision = 2, scratch = mem.Allocator{refusing_proc, &f}}
+	testing.expect(t, apply(t, &run, FIRST))
+	observed := apply(t, &run, READ)
+	want := Labels{count = 1}
+	want.ends[0] = u8(copy(want.bytes[:], "workflows"))
+	testing.expectf(t, len(track.allocation_map) == 0, "request %d: %d blocks", fail_at, len(track.allocation_map))
+	return {
+		fail_at = fail_at,
+		reached = fail_at > 0 && f.requests >= fail_at,
+		observed = observed,
+		blank = run.shown == Shown{},
+		clean = run.shown.status == 200 && run.shown.capabilities == want,
+	}, f.requests
+}
+
 @(test)
 a_refused_allocation_observes_no_document :: proc(t: ^testing.T) {
+	// Controls of the verdict: an observation despite a reached fault, and a
+	// sequence without its final clean read.
+	good := [3]Read_Attempt {
+		{fail_at = 1, reached = true, blank = true},
+		{fail_at = 2, reached = true, blank = true},
+		{fail_at = 3, observed = true, clean = true},
+	}
+	testing.expect(t, swept(2, good[:]))
+	credited := good
+	credited[1] = {fail_at = 2, reached = true, observed = true, clean = true}
+	testing.expect(t, !swept(2, credited[:]))
+	testing.expect(t, !swept(2, good[:2]))
+
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)
-	refusals := 0
-	observed := false
-	for fail_at := 1; fail_at <= 256 && !observed; fail_at += 1 {
-		f := Refusing{inner = mem.tracking_allocator(&track), fail_at = fail_at}
-		run := Runner{revision = 2, scratch = mem.Allocator{refusing_proc, &f}}
-		testing.expect(t, apply(t, &run, FIRST))
-		observed = apply(t, &run, READ)
-		if observed {
-			expect_labels(t, run.shown.capabilities, {"workflows"})
-		} else {
-			refusals += 1
-			testing.expect_value(t, run.shown, Shown{})
-		}
-		testing.expectf(t, len(track.allocation_map) == 0, "refusal %d: %d blocks", fail_at, len(track.allocation_map))
+	baseline, requests := read_attempt(t, &track, 0)
+	testing.expect(t, baseline.observed && baseline.clean && requests > 0)
+	attempts := make([dynamic]Read_Attempt, context.temp_allocator)
+	for fail_at in 1 ..= requests + 1 {
+		attempt, _ := read_attempt(t, &track, fail_at)
+		append(&attempts, attempt)
 	}
-	testing.expect(t, observed && refusals > 0)
+	testing.expectf(t, swept(requests, attempts[:]), "%d requests: %v", requests, attempts[:])
 	testing.expect_value(t, len(track.bad_free_array), 0)
 }
 

@@ -552,21 +552,35 @@ sized_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
 	return nil, .Mode_Not_Implemented
 }
 
+// Takes six bytes from `s`, asks it to release only five and then releases all
+// six. A refused setup is returned before either release: slicing the missing
+// block would trap.
+@(private = "file")
+release_shorter_view :: proc(t: ^testing.T, s: ^Sized, live: ^mem.Tracking_Allocator) -> (setup: mem.Allocator_Error) {
+	a := mem.Allocator{sized_proc, s}
+	block, err := make([]u8, 6, a)
+	if err != nil {return err}
+	refused := delete(block[:5], a)
+	testing.expect(t, refused == .Invalid_Argument && s.refusals == 1 && s.releases == 0)
+	testing.expect_value(t, len(live.allocation_map), 1)
+	released := delete(block, a)
+	testing.expect(t, released == .None && s.released == 6)
+	return .None
+}
+
 @(test)
 a_shorter_view_does_not_release_a_block :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)
-	s := Sized{inner = mem.tracking_allocator(&track)}
-	a := mem.Allocator{sized_proc, &s}
-	block, err := make([]u8, 6, a)
-	testing.expect(t, err == nil)
 
-	refused := delete(block[:5], a)
-	testing.expect(t, refused == .Invalid_Argument && s.refusals == 1 && s.releases == 0)
-	testing.expect_value(t, len(track.allocation_map), 1)
-	released := delete(block, a)
-	testing.expect(t, released == .None && s.released == 6)
+	// Control: a refusing allocator ends in a setup error and asks for no release.
+	unavailable := Sized{inner = mem.Allocator{refuse_allocation, nil}}
+	testing.expect_value(t, release_shorter_view(t, &unavailable, &track), mem.Allocator_Error.Out_Of_Memory)
+	testing.expect(t, unavailable.refusals == 0 && unavailable.releases == 0 && unavailable.block == nil)
+
+	s := Sized{inner = mem.tracking_allocator(&track)}
+	testing.expect_value(t, release_shorter_view(t, &s, &track), mem.Allocator_Error.None)
 	testing.expect_value(t, len(track.allocation_map), 0)
 }
 

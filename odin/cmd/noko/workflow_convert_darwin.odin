@@ -49,6 +49,9 @@ Convert_Host :: struct {
 	trees:       [dynamic]Identity,
 	top:         i32,
 	observer:    Discovery_Observer,
+	// Only its release is used, for the handles discovery and the reads own.
+	// lifetime: io.ctx is borrowed for the call that sets it.
+	io:          Convert_Io,
 }
 
 // Empty lists with room for every source, all in a. ok is false when that
@@ -61,7 +64,8 @@ convert_host_make :: proc(a: mem.Allocator) -> (host: Convert_Host, ok: bool) {
 	if sources_error != nil || definitions_error != nil || folders_error != nil {
 		return {}, false
 	}
-	return {sources = sources, definitions = definitions, folders = folders, trees = make([dynamic]Identity, a), top = -1}, true
+	return {sources = sources, definitions = definitions, folders = folders, trees = make([dynamic]Identity, a), top = -1,
+		io = convert_host_io()}, true
 }
 
 @(private = "file")
@@ -157,8 +161,22 @@ add_bundle :: proc(h: ^Convert_Host, fd: i32, path: string, only_base: bool, a: 
 	return false, ""
 }
 
+// Closes a handle discovery acquired. false when the close failed.
+@(private = "file")
+release :: proc(h: ^Convert_Host, fd: i32) -> bool {
+	released := h.io.release(h.io.ctx, fd)
+	observe(h, .Released, "")
+	return released
+}
+
+@(private = "file")
+cannot_close :: proc(path: string, a: mem.Allocator) -> string {
+	return said(a, "cannot close '", path, "'")
+}
+
 // The sources of one argument, in byte order. Nothing is written. watch is the
-// allocator of the whole walk: nothing a failed request left empty is used.
+// allocator of the whole walk: nothing a failed request left empty is used. A
+// close that fails refuses the argument, unless it was refused already.
 @(private = "file")
 discover_argument :: proc(h: ^Convert_Host, path: string, only_base: bool, watch: ^Convert_Watch) -> (diagnostic: string) {
 	a := mem.Allocator{convert_watch_proc, watch}
@@ -171,10 +189,18 @@ discover_argument :: proc(h: ^Convert_Host, path: string, only_base: bool, watch
 		return cannot(path, a)
 	}
 	observe(h, .Acquired, "")
-	defer {
-		_ = posix.close(posix.FD(parent))
-		observe(h, .Released, "")
+	diagnostic = discover_leaf(h, parent, leaf, path, only_base, watch)
+	if !release(h, parent) && diagnostic == "" {
+		diagnostic = cannot_close(path, a)
 	}
+	return
+}
+
+@(private = "file")
+discover_leaf :: proc(
+	h: ^Convert_Host, parent: i32, leaf: cstring, path: string, only_base: bool, watch: ^Convert_Watch,
+) -> (diagnostic: string) {
+	a := mem.Allocator{convert_watch_proc, watch}
 	// The parent can be open with a leaf that could not be copied.
 	if watch.failed {
 		return NO_MEMORY
@@ -200,10 +226,19 @@ discover_argument :: proc(h: ^Convert_Host, path: string, only_base: bool, watch
 		return cannot(path, a)
 	}
 	observe(h, .Acquired, "")
-	defer {
-		_ = posix.close(posix.FD(fd))
-		observe(h, .Released, "")
+	diagnostic = discover_directory(h, fd, path, only_base, watch)
+	if !release(h, fd) && diagnostic == "" {
+		diagnostic = cannot_close(path, a)
 	}
+	return
+}
+
+// The sources below the directory open at fd, which the caller closes.
+@(private = "file")
+discover_directory :: proc(
+	h: ^Convert_Host, fd: i32, path: string, only_base: bool, watch: ^Convert_Watch,
+) -> (diagnostic: string) {
+	a := mem.Allocator{convert_watch_proc, watch}
 	held: posix.stat_t
 	if posix.fstat(posix.FD(fd), &held) != .OK {
 		return cannot(path, a)
@@ -271,10 +306,12 @@ discover_argument :: proc(h: ^Convert_Host, path: string, only_base: bool, watch
 			}
 			observe(h, .Acquired, "")
 			inner, inner_refused := add_bundle(h, child, full, only_base, a)
-			_ = posix.close(posix.FD(child))
-			observe(h, .Released, "")
+			released := release(h, child)
 			if inner_refused != "" {
 				return inner_refused
+			}
+			if !released {
+				return cannot_close(full, a)
 			}
 			if !inner {
 				continue
@@ -468,12 +505,14 @@ convert_prepared :: proc(ctx: rawptr, prepared: Convert_Prepared) -> (status: in
 	if !made {
 		return 1, NO_MEMORY
 	}
+	h.io = work.io
 	if status, diagnostic = convert_discover(&h, prepared.arguments, a); status != 0 {
 		return
 	}
 	// Discovery only reads, so this is still before any effect. The verified
 	// parent, or directory, stays open until the files are written.
 	dest := Destination{parent = -1, dir = -1}
+	// convert_finish closes it on completion; this covers every earlier return.
 	defer destination_close(work.io, &dest)
 	if output != "" {
 		opened: Destination_Status
@@ -492,11 +531,16 @@ convert_prepared :: proc(ctx: rawptr, prepared: Convert_Prepared) -> (status: in
 	if h.top < 0 {
 		return 1, "cannot open the file system root"
 	}
-	defer _ = posix.close(posix.FD(h.top))
 	// lifetime: h lives in this frame and outlives convert, which borrows it.
 	results, converted := wc.convert(h.sources[:], {data = &h, read = read_source}, a, context.allocator)
+	// Every source has been read: the root is closed before the first effect.
+	released := h.io.release(h.io.ctx, h.top)
+	h.top = -1
 	if !converted {
 		return 1, NO_MEMORY
+	}
+	if !released {
+		return 1, "cannot close the file system root"
 	}
 
 	return convert_finish(work.io, h.sources[:], results, &dest, output, h.trees[:], work.json, a)
