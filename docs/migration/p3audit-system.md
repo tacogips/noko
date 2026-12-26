@@ -289,8 +289,73 @@ The complete logs are `.raven/checks.jb0ebn06/builds.log` and
 `.raven/checks.jb0ebn06/verify-safety.log` (46 tests successful).
 Report `.raven/completion/system-safety.json` records dirty=true.
 
-All four fixes remain open for implementation. In particular the isolated
-probes do not establish the actual adapter timeout, EINTR and cleanup call
+All four fixes were open at the end of the baseline. The isolated
+probes did not establish the actual adapter timeout, EINTR and cleanup call
 counts, every archive block refusal and wrapper behavior, or both recovery
 scopes with the combined special-character leaf. Require those controls and
 a finished three-task report on the implementation revision before acceptance.
+
+## Implementation evidence
+
+The design was approved at HEAD `98cdd506da08017d5b97ca190696def20fe9a404`
+by `.raven/completion/design-review.json`. The implementation working tree
+adds controls to the existing native tests. No earlier implementation review
+or checks report was present when implementation started.
+
+| ID | Verdict and exercised controls |
+| --- | --- |
+| SYS-R160 | Repaired in the Darwin adapter test. Refused spawn makes zero wait and signal attempts. The status thief waits for one exact child, retries an interruption, then leaves the adapter to report unknown and close its pipe. The running sleep child hits a zero budget, receives one targeted kill, and is reaped before a fresh exact wait confirms ECHILD. |
+| SYS-R174 | Repaired in the same test. Bounded nonconsuming probes preserve both completion permutations and the double failure for one adapter poll. The peer remains pending across observation and is reaped in cleanup. An already-reaped child disowns its stale slot before cleanup, which closes the pipe with zero signal attempts. Scripted clock controls exhaust the original deadline across repeated interruptions for both wait paths. |
+| SYS-R155 | Repaired in the release archive fixture. The builder refuses every tracked growth fault and all seven block faults, including successful short counts, without later writes or publishing bytes. The controls cover zero and one spare byte, 511/512/513-byte manifests, zero fill and the 3072-byte golden archive digest. The signed fixture still exercises both accepted and refused releases. |
+| SYS-R182 | Repaired in the linked recovery fixture. Canonical encoding round-trips the combined leaf and a space-only leaf. Seven negative spellings fail decode against their intended roots. User and project recovery retain linked and disabled intents with zero reads and zero serial, then recover the original installed record with one read and serial 5. |
+
+The focused commands ran with a private HOME and scratch directory, modes
+from `scripts/check_modes.py`, and package-scoped nil, initialization and
+atomic vetting. Both completed with exit 0 and fatal memory checks enabled.
+
+| Package and selected cases | Complete log |
+| --- | --- |
+| `odin/tui` with `an_answer_is_sent_only_when_its_child_ends_well` | `.raven/system-focused-tui-8.log` |
+| `odin/pluginexec/local` with `every_listed_and_offered_manifest_is_released,recovery_keeps_what_it_cannot_confirm` | `.raven/system-focused-local-8.log` |
+
+The initial unscoped vet probe reported existing atomic-access errors in
+dependency packages. The package-scoped probes use the same strict vet
+flags with `-vet-packages:tui` and `-vet-packages:pluginexec_local` for the
+changed packages. The initial logs are `.raven/system-focused-tui-2.log` and
+`.raven/system-focused-local-2.log`, both exit 1. The native gates retain
+their existing options.
+
+Run from HEAD `98cdd506da08017d5b97ca190696def20fe9a404` with local
+implementation changes and `ODIN_CHECK_RELEASE` unset.
+
+```sh
+mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/completion/system-terminal.json verify:terminal-control
+mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/completion/system-plugin.json verify:plugin-exec-acquire
+mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/completion/system-implementation.json verify:terminal-control verify:plugin-exec-acquire verify:safety
+```
+
+The two individual runners finished with exit 0. Their shared package
+checks also finished with exit 0.
+
+| Individual check | Exit | Complete log | Shared build log |
+| --- | --- | --- | --- |
+| `verify:terminal-control` | 0 | `.raven/checks.mroee19c/verify-terminal-control.log` | `.raven/checks.mroee19c/builds.log` |
+| `verify:plugin-exec-acquire` | 0 | `.raven/checks.29k1rcbf/verify-plugin-exec-acquire.log` | `.raven/checks.29k1rcbf/builds.log` |
+
+The full slice runner finished with exit 0. The complete report is
+`.raven/completion/system-implementation.json`. The three Odin diffs had
+the same SHA-256 before and after verification.
+`6a343ab21b610ab6cd68940e8cc95f3e899bfd01c46ef749551e8d2e957cb74d`
+
+| Full slice check | Exit | Complete log |
+| --- | --- | --- |
+| `verify:terminal-control` | 0 | `.raven/checks.im1q75q8/verify-terminal-control.log` |
+| `verify:plugin-exec-acquire` | 0 | `.raven/checks.im1q75q8/verify-plugin-exec-acquire.log` |
+| `verify:safety` | 0 | `.raven/checks.im1q75q8/verify-safety.log` |
+| `verify:packages` | 0 | `.raven/checks.im1q75q8/builds.log` |
+
+Terminal control counted 8 consumer and 17 adapter tests, 19 witnesses,
+16 seeded traces, five rejected mutants and 16 headless PTY cases. Plugin
+acquisition passed 16 core, 51 local and four command tests, with the
+offline CLI cases. Independent implementation review and verification of
+the gate commit are pending in the completion workflow.

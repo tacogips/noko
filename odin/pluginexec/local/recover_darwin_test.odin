@@ -367,6 +367,77 @@ store_binding_cases :: proc(t: ^testing.T) -> bool {
 	return reconciled(t, &c, {advanced = 1})
 }
 
+// The source bytes are borrowed until the caller finishes with the document.
+@(private = "file")
+installed_record_document :: proc(t: ^testing.T, original, store, root: string) -> (reg.Document, bool) {
+	doc, status := reg.decode(original, store, context.allocator)
+	if testing.expect_value(t, status, reg.Status.Ok) &&
+	   testing.expect_value(t, len(doc.records), 1) {
+		r := &doc.records[0]
+		if testing.expect(t, r.id == "demo" && r.enabled && r.source == .Installed && r.root_path == root) {
+			return doc, true
+		}
+	}
+	reg.destroy_document(&doc)
+	return {}, false
+}
+
+@(private = "file")
+linked_record :: proc(doc: ^reg.Document, root, uri: string) {
+	r := &doc.records[0]
+	r.root_path, r.source, r.source_uri = root, .Linked, uri
+	r.replaced += {.Root_Path, .Source_Kind, .Source_URI}
+}
+
+@(private = "file")
+linked_readback :: proc(t: ^testing.T, doc: ^reg.Document, store, root, uri: string) -> bool {
+	data, status := reg.encode(doc, context.allocator)
+	if !testing.expect_value(t, status, reg.Status.Ok) {return false}
+	defer delete(data)
+	read, decoded := reg.decode(string(data[:]), store, context.allocator)
+	defer reg.destroy_document(&read)
+	if !testing.expect_value(t, decoded, reg.Status.Ok) || !testing.expect_value(t, len(read.records), 1) {return false}
+	r := &read.records[0]
+	return testing.expect(t, r.enabled && r.source == .Linked && r.root_path == root && r.source_uri == uri)
+}
+
+@(private = "file")
+linked_url_controls :: proc(t: ^testing.T, doc: ^reg.Document, store, root: string) -> bool {
+	space := join(root, "space only")
+	uri, status := reg.file_uri(space, context.temp_allocator)
+	SPACE_SUFFIX :: "/space%20only"
+	if !testing.expect(t, status == .Ok && strings.has_suffix(uri, SPACE_SUFFIX)) {return false}
+	linked_record(doc, space, uri)
+	if !linked_readback(t, doc, store, space, uri) {return false}
+
+	prefix := uri[:len(uri) - len(SPACE_SUFFIX)]
+	for bad in ([7][2]string{
+		{"a#", "/a#"},
+		{"a?", "/a?"},
+		{"a%", "/a%"},
+		{"a?", "/a%3f"},
+		{"a/b", "/a%2Fb"},
+		{"a", "/%61"},
+		{"a", "/b"},
+	}) {
+		path := join(root, bad[0])
+		spelling, alloc_err := strings.concatenate({prefix, bad[1]}, context.temp_allocator)
+		if !testing.expect(t, alloc_err == nil) {return false}
+		canonical_uri, canonical_status := reg.file_uri(path, context.temp_allocator)
+		if !testing.expect_value(t, canonical_status, reg.Status.Ok) {return false}
+		linked_record(doc, path, canonical_uri)
+		if !linked_readback(t, doc, store, path, canonical_uri) {return false}
+		doc.records[0].source_uri = spelling
+		data, encoded := reg.encode(doc, context.allocator)
+		if !testing.expect_value(t, encoded, reg.Status.Ok) {return false}
+		defer delete(data)
+		read, decoded := reg.decode(string(data[:]), store, context.allocator)
+		defer reg.destroy_document(&read)
+		if !testing.expect_value(t, decoded, reg.Status.Invalid_Document) {return false}
+	}
+	return true
+}
+
 // Nothing is opened through a record that is not an enabled installed one.
 @(private = "file")
 foreign_record_cases :: proc(t: ^testing.T) -> bool {
@@ -376,20 +447,45 @@ foreign_record_cases :: proc(t: ^testing.T) -> bool {
 		if !cut_open(t, &c) || !cut_publish(t, &c, scope) {return false}
 		store := c.home if scope == .User else c.work
 		index := join(store, INDEX_NAME)
-		spelled := spelled_record(t, store) or_return
-		outside := join(c.root, "outside")
+		original, _, status := read_file(index, 1 << 20, context.temp_allocator)
+		if !testing.expect_value(t, status, Read_Status.Ok) {return false}
+		original_text := string(original)
+		if !testing.expect(t, strings.has_prefix(original_text, RECORDS_PREFIX) && strings.has_suffix(original_text, RECORDS_SUFFIX)) {return false}
+		installed := cut_intent(&c, scope).root_path
+		linked_doc := installed_record_document(t, original_text, store, installed) or_return
+		defer reg.destroy_document(&linked_doc)
+		if !linked_url_controls(t, &linked_doc, store, c.root) {return false}
+
+		outside := join(c.root, `out side%#?雪"\back`)
 		if !testing.expect(t, write_tree(outside, c.files[:])) {return false}
-		uri, _ := strings.replace_all(outside, " ", "%20")
-		linked, _ := strings.replace(spelled, cut_intent(&c, scope).root_path, outside, 1)
-		linked, _ = strings.replace(linked, `"source_kind":"Installed"`, `"source_kind":"Linked"`, 1)
-		linked, _ = strings.replace(linked, c.release.archive_url, strings.concatenate({"file://", uri}), 1)
-		disabled, _ := strings.replace(spelled, `{"enabled":true,`, `{"enabled":false,`, 1)
+		uri, uri_status := reg.file_uri(outside, context.temp_allocator)
+		if !testing.expect(t, uri_status == .Ok && strings.has_suffix(uri, "/out%20side%25%23%3F%E9%9B%AA%22%5Cback")) {return false}
+		linked_record(&linked_doc, outside, uri)
+		linked, encoded := reg.encode(&linked_doc, context.allocator)
+		if !testing.expect_value(t, encoded, reg.Status.Ok) {return false}
+		defer delete(linked)
+		read_linked, linked_status := reg.decode(string(linked[:]), store, context.allocator)
+		defer reg.destroy_document(&read_linked)
+		if !testing.expect_value(t, linked_status, reg.Status.Ok) || !testing.expect_value(t, len(read_linked.records), 1) {return false}
+		r := &read_linked.records[0]
+		if !testing.expect(t, r.enabled && r.source == .Linked && r.root_path == outside && r.source_uri == uri) {return false}
+
+		disabled_doc := installed_record_document(t, original_text, store, installed) or_return
+		defer reg.destroy_document(&disabled_doc)
+		disabled_doc.records[0].enabled = false
+		disabled_doc.records[0].replaced += {.Enabled}
+		disabled, disabled_encoded := reg.encode(&disabled_doc, context.allocator)
+		if !testing.expect_value(t, disabled_encoded, reg.Status.Ok) {return false}
+		defer delete(disabled)
+		read_disabled, disabled_status := reg.decode(string(disabled[:]), store, context.allocator)
+		defer reg.destroy_document(&read_disabled)
+		if !testing.expect_value(t, disabled_status, reg.Status.Ok) || !testing.expect_value(t, len(read_disabled.records), 1) {return false}
+		d := &read_disabled.records[0]
+		if !testing.expect(t, d.id == "demo" && !d.enabled && d.source == .Installed && d.root_path == installed) {return false}
+
 		faults: Faults
-		for record, i in ([3]string{linked, disabled, spelled}) {
-			text := strings.concatenate({RECORDS_PREFIX, record, RECORDS_SUFFIX})
-			_, decoded := reg.decode(text, store, context.allocator)
-			if !testing.expect_value(t, decoded, reg.Status.Ok) {return false}
-			if !testing.expect(t, posix.unlink(cstr(index)) == .OK && create_file(index, transmute([]u8)text, 0o600)) {return false}
+		for text, i in ([3][]u8{linked[:], disabled[:], original}) {
+			if !testing.expect(t, posix.unlink(cstr(index)) == .OK && create_file(index, text, 0o600)) {return false}
 			healthy := i == 2
 			want := Serial_Recovery{advanced = 1} if healthy else Serial_Recovery{kept = 1}
 			if !reconciled(t, &c, want, &faults) {return false}

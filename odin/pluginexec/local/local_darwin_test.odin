@@ -981,30 +981,150 @@ publisher_make :: proc(t: ^testing.T, p: ^Publisher) -> bool {
 	return true
 }
 
-// A ustar archive of the manifest and run.sh.
-@(private)
-release_archive :: proc(manifest: string, script := "#!/bin/sh\nexit 7\n") -> []u8 {
-	out := make([dynamic]u8)
-	member :: proc(out: ^[dynamic]u8, name, mode, content: string) {
-		head: [512]u8
-		copy(head[0:], name)
-		copy(head[100:], mode)
-		copy(head[124:], fmt.tprintf("%011o", len(content)))
-		for i in 148 ..< 156 {head[i] = ' '}
-		head[156] = '0'
-		copy(head[257:], "ustar")
-		sum := 0
-		for c in head {sum += int(c)}
-		copy(head[148:], fmt.tprintf("%06o", sum))
-		head[154] = 0
-		append(out, ..head[:])
-		append(out, content)
-		for len(out) % 512 != 0 {append(out, 0)}
+@(private = "file")
+Archive_Write :: proc(out: ^[dynamic]u8, block: []u8, data: rawptr) -> (int, mem.Allocator_Error)
+
+@(private = "file")
+archive_append :: proc(out: ^[dynamic]u8, block: []u8, _: rawptr) -> (int, mem.Allocator_Error) {
+	return append(out, ..block)
+}
+
+@(private = "file")
+archive_write :: proc(out: ^[dynamic]u8, block: []u8, write: Archive_Write, data: rawptr) -> bool {
+	count, err := write(out, block, data)
+	return err == nil && count == len(block)
+}
+
+@(private = "file")
+archive_octal :: proc(digits: []u8, value: u64) -> bool {
+	left := value
+	for i := len(digits) - 1; i >= 0; i -= 1 {
+		digits[i] = '0' + u8(left & 7)
+		left >>= 3
 	}
-	member(&out, "noko-plugin.toml", "0000600", manifest)
-	member(&out, "run.sh", "0000700", script)
-	for _ in 0 ..< 1024 {append(&out, 0)}
+	return left == 0
+}
+
+@(private = "file")
+archive_member :: proc(out: ^[dynamic]u8, name, mode, content: string, write: Archive_Write, data: rawptr) -> bool {
+	head, zeros: [512]u8
+	copy(head[0:100], name)
+	copy(head[100:108], mode)
+	if !archive_octal(head[124:135], u64(len(content))) {return false}
+	for i in 148 ..< 156 {head[i] = ' '}
+	head[156] = '0'
+	copy(head[257:], "ustar")
+	sum: u64
+	for c in head {sum += u64(c)}
+	if !archive_octal(head[148:154], sum) {return false}
+	head[154] = 0
+	padding := (512 - len(content) % 512) % 512
+	return archive_write(out, head[:], write, data) &&
+		archive_write(out, transmute([]u8)content, write, data) &&
+		(padding == 0 || archive_write(out, zeros[:padding], write, data))
+}
+
+// The caller owns the entire array on success.
+@(private = "file")
+build_release_archive :: proc(manifest, script: string, allocator: mem.Allocator, write: Archive_Write = archive_append, data: rawptr = nil) -> ([dynamic]u8, bool) {
+	// Leave room for two headers, two padded tails and the trailer.
+	if len(manifest) > max(int) - 3072 || len(script) > max(int) - 3072 - len(manifest) {return nil, false}
+	out := make([dynamic]u8, allocator)
+	complete := false
+	defer if !complete {delete(out)}
+	trailer: [1024]u8
+	if !archive_member(&out, "noko-plugin.toml", "0000600", manifest, write, data) ||
+	   !archive_member(&out, "run.sh", "0000700", script, write, data) ||
+	   !archive_write(&out, trailer[:], write, data) {return nil, false}
+	complete = true
+	return out, true
+}
+
+@(private = "file")
+ARCHIVE_SCRIPT :: "#!/bin/sh\nexit 7\n"
+
+// Required fixture. The view borrows the temporary arena until it resets.
+@(private)
+release_archive :: proc(manifest: string, script := ARCHIVE_SCRIPT) -> []u8 {
+	out, ok := build_release_archive(manifest, script, context.temp_allocator)
+	if !ok {panic("could not build release archive fixture")}
 	return out[:]
+}
+
+@(private = "file")
+Archive_Write_Fault :: struct {
+	at, calls: int,
+	short: bool,
+}
+
+@(private = "file")
+archive_refuse_write :: proc(out: ^[dynamic]u8, block: []u8, data: rawptr) -> (int, mem.Allocator_Error) {
+	fault := (^Archive_Write_Fault)(data)
+	fault.calls += 1
+	if fault.calls == fault.at {
+		if fault.short {return archive_append(out, block[:len(block) - 1], nil)}
+		return 0, .Out_Of_Memory
+	}
+	return archive_append(out, block, nil)
+}
+
+@(private = "file")
+release_archive_controls :: proc(t: ^testing.T) {
+	allocator := context.allocator
+	contents: [513]u8
+	for &b in contents {b = 'x'}
+	for manifest in ([5]string{"abc", string(contents[:511]), string(contents[:512]), string(contents[:513]), ""}) {
+		counter := Fail_At{backing = allocator, at = -1}
+		a := mem.Allocator{fail_at_proc, &counter}
+		out, ok := build_release_archive(manifest, ARCHIVE_SCRIPT, a)
+		defer delete(out)
+		if !testing.expect(t, ok) {return}
+		end := 512 + len(manifest)
+		next := (end + 511) / 512 * 512
+		if !testing.expect_value(t, len(out), next + 2048) {return}
+		testing.expect_value(t, string(out[512:end]), manifest)
+		testing.expect_value(t, string(out[next + 512:next + 512 + len(ARCHIVE_SCRIPT)]), ARCHIVE_SCRIPT)
+		for padding in ([3][]u8{out[end:next], out[next + 512 + len(ARCHIVE_SCRIPT):next + 1024], out[len(out)-1024:]}) {
+			for b in padding {
+				if !testing.expect_value(t, b, u8(0)) {return}
+			}
+		}
+		if manifest == "abc" {
+			testing.expect_value(t, len(out), 3072)
+			digest: [64]u8
+			testing.expect_value(t, reg.digest_hex(out[:], &digest), "f27b6aadf505334f023c4bbb5493d8e00ef8e0ebeee0d102e49e9894b17f3d08")
+		}
+		for at in 0 ..< counter.seen {
+			fault := Fail_At{backing = allocator, at = at}
+			partial, built := build_release_archive(manifest, ARCHIVE_SCRIPT, {fail_at_proc, &fault})
+			defer delete(partial)
+			if !testing.expect(t, !built && partial == nil && fault.hits == 1 && fault.later == 0) {return}
+		}
+	}
+
+	// One-byte capacity admits a partial write on growth refusal. Zero capacity admits none.
+	for spare in ([2]int{1, 0}) {
+		fault := Fail_At{backing = allocator, at = -1}
+		out, err := make([dynamic]u8, 2, 2 + spare, mem.Allocator{fail_at_proc, &fault})
+		if !testing.expect(t, err == nil) {return}
+		defer delete(out)
+		fault.at = fault.seen
+		block := [2]u8{1, 2}
+		testing.expect(t, !archive_write(&out, block[:], archive_append, nil))
+		testing.expect_value(t, len(out), 2 + spare)
+		testing.expect(t, fault.hits == 1 && fault.later == 0)
+	}
+
+	// Both members have a nonempty padding block. Refuse each of the seven
+	// writes in turn, including a short count without an allocator error.
+	for short in ([2]bool{false, true}) {
+		for block in 1 ..= 7 {
+			fault := Archive_Write_Fault{at = block, short = short}
+			partial, built := build_release_archive("abc", ARCHIVE_SCRIPT, allocator, archive_refuse_write, &fault)
+			defer delete(partial)
+			if !testing.expect(t, !built && partial == nil && fault.calls == block) {return}
+		}
+	}
 }
 
 @(private)
@@ -1111,6 +1231,7 @@ change_command :: proc(data: rawptr, point: Install_Point) {
 // offer is two arenas, an admitted manifest one.
 @(test)
 every_listed_and_offered_manifest_is_released :: proc(t: ^testing.T) {
+	release_archive_controls(t)
 	context.allocator = context.temp_allocator
 	publisher: Publisher
 	if !publisher_make(t, &publisher) {return}
