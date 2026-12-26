@@ -315,9 +315,23 @@ cname_of :: proc(buf: ^[128]u8) -> cstring {
 	return cstring(&buf[0])
 }
 
+// Unit tests may trade the device cache flush for a plain fsync, because no test
+// can observe a power loss. Every other build always flushes the device.
+when ODIN_TEST {
+	@(private) FULL_FLUSH :: #config(NOKO_TEST_FULL_FLUSH, true)
+} else {
+	@(private) FULL_FLUSH :: true
+}
+
 @(private)
 fullsync :: proc(fd: i32) -> st.Reason {
-	if posix.fcntl(posix.FD(fd), transmute(posix.FCNTL_Cmd)i32(Fullsync_Cmd)) == 0 {
+	result: i32
+	when FULL_FLUSH {
+		result = posix.fcntl(posix.FD(fd), transmute(posix.FCNTL_Cmd)i32(Fullsync_Cmd))
+	} else {
+		result = i32(posix.fsync(posix.FD(fd)))
+	}
+	if result == 0 {
 		return .None
 	}
 	switch rh_errno()^ {

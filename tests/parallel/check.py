@@ -49,7 +49,9 @@ import matrix  # noqa: E402
 import plan as planner  # noqa: E402
 import pool  # noqa: E402
 import run as window  # noqa: E402
+import native_tests  # noqa: E402
 import runhost_native  # noqa: E402
+import runhost_select  # noqa: E402
 
 PYTHON = sys.executable
 RAVEN = ROOT / ".raven/raven"
@@ -741,12 +743,22 @@ class Wiring(unittest.TestCase):
         for release, modes, tool in (("", ("none",), "-o:none"), ("1", ("none", "speed"), "-o:speed")):
             with self.subTest(release=release), mock.patch.dict(os.environ, {"ODIN_CHECK_RELEASE": release}):
                 self.assertEqual(tuple(runhost_native.modes()), modes)
+                # Only the default run's -o:none build does without the device flush.
+                common = ["-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
+                          "-define:ODIN_TEST_LOG_STATE_CHANGES=true"]
+                unoptimized = ["odin", "build", "/c/odin/runhost", "-build-mode:test", "-vet", "-o:none", *common]
+                if release:
+                    expected = [[*unoptimized, "-out:/w/none"]]
+                    expected.append(["odin", "build", "/c/odin/runhost", "-build-mode:test", "-vet", "-o:speed",
+                                     *common, "-out:/w/speed"])
+                else:
+                    expected = [[*unoptimized, "-define:NOKO_TEST_FULL_FLUSH=false", "-out:/w/none"]]
                 self.assertEqual(
-                    [runhost_native.command("/c/odin/runhost", "/w", mode) for mode in runhost_native.modes()],
-                    [["odin", "test", "/c/odin/runhost", "-vet", f"-o:{mode}",
-                      "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
-                      f"-out:/w/{mode}"] for mode in modes],
+                    [runhost_native.build("/c/odin/runhost", "/w", mode) for mode in runhost_native.modes()],
+                    expected,
                 )
+                self.assertEqual([runhost_native.run("/w", mode) for mode in runhost_native.modes()],
+                                 [[f"/w/{mode}"] for mode in modes])
                 builds = [("noko-build-none", wrapped("-o:none", "-debug", "-out:/w/noko-none"))]
                 if release:
                     builds.append(("noko-build-speed", wrapped("-o:speed", "-out:/w/noko-speed")))
@@ -767,6 +779,89 @@ SHARED_PATTERNS = (
     r"""(?:open|write_text|write_bytes|mkdir|makedirs)\(\s*f?["']/tmp/""",
     r"""["']\.raven["']\)?\s*/\s*["'][\w-]+\.[a-z]+["']""",
 )
+
+
+def test_report(names, states=None, code=0):
+    """The output of a run whose tests ended with these states."""
+    states = ["Successful"] * len(names) if states is None else states
+    lines = [f"Test #{at} {name} changed state to {state}." for at, (name, state) in enumerate(zip(names, states))]
+    return "\n".join([*lines, f"Finished {len(names)} tests in 1ms.", ""])
+
+
+class RunhostTests(unittest.TestCase):
+    """The owner of the runhost suite and the selections, with no compiler."""
+
+    SOURCES = sorted((ROOT / "odin/runhost").glob("*.odin"))
+
+    def test_owner_refuses_a_wrong_set_of_names(self):
+        names = sorted(runhost_native.expected_names(ROOT / "odin/runhost"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(runhost_native.verdict(0, test_report(names), names), 0)
+            for label, ran in {"a removed name": names[1:], "a repeated name": [*names, names[0]],
+                               "an unknown name": [*names, "runhost.no_such_test"],
+                               "a substituted name": [*names[1:], "runhost.no_such_test"]}.items():
+                with self.subTest(label):
+                    self.assertEqual(runhost_native.verdict(0, test_report(ran), names), 1)
+            failed = ["Failed", *["Successful"] * (len(names) - 1)]
+            self.assertEqual(runhost_native.verdict(0, test_report(names, failed), names), 1)
+            self.assertEqual(runhost_native.verdict(1, test_report(names), names), 1)
+
+    def test_owner_names_are_the_sources_less_the_driver_tests(self):
+        every = runhost_native.source_names(self.SOURCES)
+        names = runhost_native.expected_names(ROOT / "odin/runhost")
+        self.assertEqual(set(every) - names, runhost_native.DRIVER_ONLY)
+        self.assertEqual(len(runhost_native.DRIVER_ONLY), 3)
+        for gone in runhost_native.DRIVER_ONLY:
+            with self.subTest(gone):
+                # Without one exception the sources hold a name that the ordinary build never runs.
+                with mock.patch.object(runhost_native, "DRIVER_ONLY", runhost_native.DRIVER_ONLY - {gone}):
+                    wrong = runhost_native.expected_names(ROOT / "odin/runhost")
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(runhost_native.verdict(0, test_report(sorted(names)), wrong), 1)
+        with mock.patch.object(runhost_native, "DRIVER_ONLY", runhost_native.DRIVER_ONLY | {"runhost.gone"}):
+            with self.assertRaises(native_tests.Rejected):
+                runhost_native.expected_names(ROOT / "odin/runhost")
+
+    def test_source_scan_refuses_what_it_cannot_name(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "a_test.odin"
+            path.write_text("@(test)\n// why\none :: proc(t: ^testing.T) {}\n\t@(test)\n\ttwo :: proc(t: ^testing.T) {}\n")
+            self.assertEqual(runhost_native.source_names([path]), ["runhost.one", "runhost.two"])
+            for text in ("@(test)\nx := 1\n", "@(test)\none :: proc() {}\n@(test)\none :: proc() {}\n"):
+                path.write_text(text)
+                with self.subTest(text), self.assertRaises(native_tests.Rejected):
+                    runhost_native.source_names([path])
+
+    def test_selection_refuses_before_a_build(self):
+        self.assertEqual(
+            {group: len(runhost_select.names_of(files)) for group, files in runhost_select.GROUPS.items()},
+            {"launch-profiles": 36, "model-switch": 10, "durable-plan": 25, "durable-routes": 22, "answer-cross": 20},
+        )
+        for label, files in {"a wrong count": {"model_test": 8}, "a missing file": {"no_such_test": 1}}.items():
+            with self.subTest(label), self.assertRaises(native_tests.Rejected):
+                runhost_select.names_of(files)
+        with mock.patch.object(runhost_select.subprocess, "run") as compiler, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(runhost_select.main(["no-such-group", "none", "/w/out"]), 2)
+            self.assertEqual(runhost_select.main(["model-switch", "size", "/w/out"]), 2)
+            with mock.patch.dict(runhost_select.GROUPS, {"model-switch": {"model_test": 8}}), \
+                    mock.patch.dict(os.environ, {"RAVEN_RUN_DIR": tempfile.gettempdir()}), \
+                    contextlib.chdir(ROOT):
+                self.assertEqual(runhost_select.main(["model-switch", "none", "/w/out"]), 1)
+            compiler.assert_not_called()
+
+    def test_only_the_owner_turns_the_flush_off(self):
+        define = "NOKO_TEST_" + "FULL_FLUSH"
+        found = set()
+        paths = [ROOT / "mise.toml"]
+        for folder in ("odin", "tests", "scripts"):
+            paths += [path for path in (ROOT / folder).rglob("*")
+                      if path.suffix in (".odin", ".py", ".sh", ".toml") and path.is_file()]
+        for path in paths:
+            if define in path.read_text(errors="replace"):
+                found.add(path.relative_to(ROOT).as_posix())
+        self.assertEqual(found, {"tests/runhost_native.py", "tests/parallel/check.py",
+                                 "odin/runstore/barrier_darwin.odin", "odin/runhost/fs_darwin.odin"})
 
 
 def used_files():

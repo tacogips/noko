@@ -1652,12 +1652,9 @@ python -B "$deps" odin/runhost --forbid odin/controlsession --forbid vendor/odin
 python -B "$deps" odin/runstate --forbid odin/runstore --forbid odin/runhost --forbid odin/cmd
 python -B "$deps" tests/answer_cross/replay --require odin/runstate --require vendor/raven/quint-odin --forbid odin/runstore --forbid odin/runhost --forbid odin/cmd
 python -B tests/answer_cross/check_model.py
-package="$(pwd -P)/odin/runhost"
 for mode in $check_modes; do
   odin test odin/runstate -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/runstate-cross-$mode"
-  fixture=$(mktemp -d "$work/runhost-cross-fixture.XXXXXXXX")
-  mkdir "$fixture/.raven"
-  (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/runhost-cross-$mode")
+  python -B tests/runhost_select.py answer-cross "$mode" "$work/runhost-cross-$mode"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,controlsession -o:"$mode" -out:"$work/noko-cross-$mode"
   odin build odin/cmd/noko -vet -vet-packages:main,controlsession -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/noko-cross-driver-$mode"
   python -B tests/answer_cross/check.py "$work/noko-cross-$mode" "$work/noko-cross-driver-$mode"

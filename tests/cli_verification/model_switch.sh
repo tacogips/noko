@@ -3,12 +3,9 @@ set -eu
 work="$RAVEN_RUN_DIR"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/modelswitch --forbid odin/flowrun --forbid odin/runstate --forbid odin/runstore --forbid odin/runhost --forbid odin/cmd
-package="$(pwd -P)/odin/runhost"
 for mode in $check_modes; do
   odin test odin/modelswitch -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/modelswitch-$mode"
-  fixture=$(mktemp -d "$work/model-fixture.XXXXXXXX")
-  mkdir "$fixture/.raven"
-  (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/runhost-$mode")
+  python -B tests/runhost_select.py model-switch "$mode" "$work/runhost-$mode"
   cp "$1/production-$mode" "$work/noko-$mode"
   cp "$1/driver-$mode" "$work/noko-driver-$mode"
   python -B odin/runhost/tests/model_check.py "$work/noko-$mode" "$work/noko-driver-$mode"

@@ -7,6 +7,11 @@ import "core:sys/posix"
 import "core:testing"
 import "core:time"
 
+// XNU marks a descriptor that carried bytes in the flags GETFL answers, and
+// SETFL cannot clear the mark. Every other bit is compared.
+@(private = "file")
+FD_WAS_WRITTEN :: c.int(0x10000)
+
 // One write result. A positive n takes that many bytes of what was offered.
 @(private)
 Step :: struct {
@@ -191,7 +196,7 @@ output_reaches_a_real_pipe_and_restores_its_flags :: proc(t: ^testing.T) {
 	before := posix.fcntl(ends[1], .GETFL)
 	text := "synthetic line\n"
 	testing.expect(t, write_all(i32(ends[1]), text))
-	testing.expect_value(t, posix.fcntl(ends[1], .GETFL), before)
+	testing.expect_value(t, posix.fcntl(ends[1], .GETFL) &~ FD_WAS_WRITTEN, before &~ FD_WAS_WRITTEN)
 	read: [64]u8
 	got := drain_pipe(t, &ends, read[:])
 	if testing.expect_value(t, got, len(text)) {testing.expect_value(t, string(read[:got]), text)}

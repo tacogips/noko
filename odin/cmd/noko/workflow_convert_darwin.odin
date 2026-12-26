@@ -667,13 +667,12 @@ Convert_Prepared :: struct {
 
 // Every path of the call in absolute form, before anything is looked at. ok is
 // false when an allocation failed; then nothing may be used. All of it belongs
-// to a, which must free as one arena.
+// to watch.backing, which must free as one arena.
 @(private)
-convert_prepare :: proc(command: wc.Command, working: string, a: mem.Allocator) -> (prepared: Convert_Prepared, ok: bool) {
-	watch := Convert_Watch{backing = a}
-	// lifetime: watch outlives every allocation through watched, and nothing
-	// returned keeps the allocator: the results are plain strings and a slice.
-	watched := mem.Allocator{convert_watch_proc, &watch}
+convert_prepare :: proc(command: wc.Command, working: string, watch: ^Convert_Watch) -> (prepared: Convert_Prepared, ok: bool) {
+	// lifetime: watch is the caller's and outlives this call. Nothing returned keeps the
+	// allocator: the results are plain strings and a slice.
+	watched := mem.Allocator{convert_watch_proc, watch}
 	cwd, cwd_error := strings.clone(working, watched)
 	if cwd_error != nil {
 		return {}, false
@@ -717,7 +716,8 @@ Convert_Next :: struct {
 // invalid --dir never reaches it.
 @(private)
 convert_run_with :: proc(command: wc.Command, working: string, a: mem.Allocator, next: Convert_Next) -> (status: int, diagnostic: string) {
-	prepared, ok := convert_prepare(command, working, a)
+	watch := Convert_Watch{backing = a}
+	prepared, ok := convert_prepare(command, working, &watch)
 	if !ok {
 		return 1, NO_MEMORY
 	}

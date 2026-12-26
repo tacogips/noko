@@ -104,7 +104,7 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 			case .Role: v.result = "denyRole"
 			case .Dependency: v.result = "denyDependency"
 			case .Agent: v.result = "denyAgent"
-			case .None: return false
+			case .None, .Command, .Kind, .Dynamic_Items: return false
 			}
 		case: return false
 		}

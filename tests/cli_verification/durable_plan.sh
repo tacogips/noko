@@ -4,7 +4,6 @@ work="$RAVEN_RUN_DIR"
 # Pinned to the source before durable plans so a later HEAD never replaces the legacy writer.
 pre_change=e2d16fb06f3cf04b08085436fd4f5672f406fa23
 deps=.agents/skills/odin-package-design/scripts/deps.py
-package="$(pwd -P)/odin/runhost"
 python -B "$deps" odin/runhost --require odin/flowplan --require odin/planhost --require odin/flowplan/local --forbid odin/flowapi --forbid odin/cmd
 python -B "$deps" odin/planhost --forbid odin/runhost --forbid odin/flowplan/local
 python -B "$deps" odin/flowplan/local --forbid odin/runhost --forbid odin/runstate --forbid odin/runstore
@@ -27,9 +26,7 @@ python -I -B tests/durable_plan/check_axioms.py "$lean" "$(mktemp -d "$work/dura
 python -I -B tests/durable_plan/check_replay.py "$quint" "$(mktemp -d "$work/durable-replay.XXXXXXXX")"
 for mode in $check_modes; do
   odin test odin/flowplan/local -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/local-$mode"
-  fixture=$(mktemp -d "$work/durable-plan-fixture.XXXXXXXX")
-  mkdir "$fixture/.raven"
-  (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/durable-$mode")
+  python -B tests/runhost_select.py durable-plan "$mode" "$work/durable-$mode"
   cp "$1/production-$mode" "$work/noko-$mode"
   cp "$1/driver-$mode" "$work/noko-driver-$mode"
   legacy_src=$(mktemp -d "$work/legacy-src.XXXXXXXX")

@@ -123,7 +123,7 @@ git_graph_rules :: proc(t: ^testing.T) {
 	testing.expect_value(t, code_of(chain(COMMIT, PUSH, PUSH)), Code.Role_Conflict)
 	entry := `{"format":"noko-plan-2","id":"t","entryStepId":"p","nodes":[{"id":"p",` + PUSH +
 		`}],"steps":[{"id":"p","nodeId":"p"}],"transitions":[]}`
-	testing.expect_value(t, code_of(entry), Code.Role_Conflict)
+	testing.expect_value(t, code_of(entry), Code.Invalid_Entry)
 	// G1: never a fan-out worker. G3: a commit may join, a push may not.
 	fan :: proc(worker, join: string) -> string {
 		PLAN :: `{"format":"noko-plan-2","id":"t","entryStepId":"s","nodes":[{"id":"s","kind":"literal","text":"hi"},{"id":"w",WORKER},{"id":"j",JOIN}],"steps":[{"id":"s","nodeId":"s"},{"id":"w","nodeId":"w"},{"id":"j","nodeId":"j"}],"transitions":[{"fromStepId":"s","target":{"kind":"fanout","targetStepId":"w","joinStepId":"j","fanoutDecl":{"items":["[1]"],"concurrency":1}}}]}`

@@ -10,12 +10,9 @@ python -B "$deps" odin/planhost --forbid odin/adapter --forbid vendor/miko
 python -B "$deps" odin/adapter --require vendor/miko/agent --forbid odin/cliargs --forbid odin/cmd --forbid odin/runhost --forbid odin/modelswitch
 # The authority replay is a public consumer of runhost and modelswitch.
 python -B "$deps" tests/launch_profiles/replay --require odin/runhost --require odin/modelswitch --forbid odin/cmd --forbid odin/aicli
-package="$(pwd -P)/odin/runhost"
 for mode in $check_modes; do
   odin test odin/modelswitch -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/ms-$mode"
-  fixture=$(mktemp -d "$work/profile-fixture.XXXXXXXX")
-  mkdir "$fixture/.raven"
-  (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/runhost-$mode")
+  python -B tests/runhost_select.py launch-profiles "$mode" "$work/runhost-$mode"
   # The historical read depends on the existing-only owner lock.
   store_fixture=$(mktemp -d "$work/lock-fixture.XXXXXXXX")
   mkdir "$store_fixture/.raven"

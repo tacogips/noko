@@ -18,6 +18,10 @@ import "core:time"
 g_serial: sync.Mutex
 
 @(private = "file") APPEND :: c.int(0x0008) // an unrelated status flag that must survive
+// XNU marks a descriptor that carried bytes in the flags GETFL answers, and
+// SETFL cannot clear the mark. Every other bit is compared.
+@(private = "file")
+FD_WAS_WRITTEN :: c.int(0x10000)
 
 @(private = "file")
 Fake :: struct {
@@ -289,7 +293,7 @@ overlapping_writers_on_one_description_take_turns :: proc(t: ^testing.T) {
 	testing.expect_value(t, shared.contended, 1)
 	testing.expect(t, first.ok && second.ok)
 	testing.expect(t, !first.timed_out)
-	testing.expect_value(t, second.original, original)
+	testing.expect_value(t, second.original &~ FD_WAS_WRITTEN, original &~ FD_WAS_WRITTEN)
 	testing.expect(t, first.at_write >= 0 && first.at_write & O_NONBLOCK != 0)
 	testing.expect(t, second.at_write >= 0 && second.at_write & O_NONBLOCK != 0)
 	order := [?]i32{
@@ -304,7 +308,7 @@ overlapping_writers_on_one_description_take_turns :: proc(t: ^testing.T) {
 	for fd in ([2]posix.FD{fds[1], alias}) {
 		after, read := fd_get_flags(nil, c.int(fd))
 		testing.expect(t, read)
-		testing.expect_value(t, after, original)
+		testing.expect_value(t, after &~ FD_WAS_WRITTEN, original &~ FD_WAS_WRITTEN)
 	}
 	// Both writes are in the pipe's buffer; a nonblocking read cannot wait.
 	if !testing.expect(t, fd_set_flags(nil, c.int(fds[0]), O_NONBLOCK)) {

@@ -56,7 +56,10 @@ mr_monitored :: proc(t: ^testing.T) -> (root: string, ok: bool) {
 	testing.expect(t, kind == .Ok && req.progress.enabled) or_return
 	cap := new(Cap2, context.temp_allocator)
 	out := new(Report, context.temp_allocator)
-	testing.expect_value(t, execute(req, pd_platform(cap, pd_agent_snapshot), context.allocator, out), 0) or_return
+	// Start is committed only at a millisecond after Dispatch, so the clock must move.
+	platform := pd_platform(cap, pd_agent_snapshot)
+	platform.now_ms, platform.wait_ms = native_now, native_wait
+	testing.expect_value(t, execute(req, platform, context.allocator, out), 0) or_return
 	return store, true
 }
 

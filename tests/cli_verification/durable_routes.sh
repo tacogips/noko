@@ -7,14 +7,11 @@ python -B "$deps" odin/runhost --require odin/modelswitch --require odin/adapter
 python -B "$deps" tests/durable_routes/consumer --require odin/runhost --require odin/modelswitch --forbid odin/cmd --forbid odin/aicli
 python -B "$deps" tests/durable_routes/replay --require odin/runhost --require odin/modelswitch --forbid odin/cmd --forbid odin/aicli
 work="$RAVEN_RUN_DIR"
-package="$(pwd -P)/odin/runhost"
 mkdir "$work/none" ${check_release:+"$work/speed"}
 for mode in $check_modes; do
   odin build tests/durable_routes/consumer -vet -vet-packages:main -o:"$mode" -out:"$work/$mode/consumer"
   odin test odin/modelswitch -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode/modelswitch"
-  fixture=$(mktemp -d "$work/durable-fixture.XXXXXXXX")
-  mkdir "$fixture/.raven"
-  (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode/runhost")
+  python -B tests/runhost_select.py durable-routes "$mode" "$work/$mode/runhost"
   cp "$1/production-$mode" "$work/$mode/noko"
 done
 RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove tests/durable_routes/Grants.lean

@@ -34,6 +34,7 @@ a_failed_command_closes_its_sibling_in_the_same_record :: proc(t: ^testing.T) {
 		// The join shares the node; it never runs here.
 		r.plan.nodes[worker].kind = .Command
 		r.plan.commands = 2
+		r.plan.versioned = 2
 		r.header.commands, r.header.stall_ms = true, 0
 		testing.expect(t, rs.create(r.ws, r.plan, r.header))
 		step :: proc(t: ^testing.T, r: ^Run, cmd: rs.Command) {

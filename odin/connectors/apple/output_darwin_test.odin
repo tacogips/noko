@@ -94,10 +94,15 @@ drained :: proc(s: Sink, into: []u8) -> string {
 	return string(into[:max(int(n), 0)])
 }
 
+// XNU marks a descriptor that carried bytes in the flags GETFL answers, and
+// SETFL cannot clear the mark. Every other bit is compared.
+@(private = "file")
+FD_WAS_WRITTEN :: c.int(0x10000)
+
 // The flags of a borrowed write end: status flags and the signal of a closed pipe.
 @(private = "file")
 borrowed :: proc(fd: posix.FD) -> [2]c.int {
-	return {posix.fcntl(fd, .GETFL), posix.fcntl(fd, F_GETNOSIGPIPE)}
+	return {posix.fcntl(fd, .GETFL) &~ FD_WAS_WRITTEN, posix.fcntl(fd, F_GETNOSIGPIPE)}
 }
 
 // The calls of one write or fill, by what they are for.

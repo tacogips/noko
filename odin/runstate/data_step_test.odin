@@ -7,7 +7,7 @@ import "core:testing"
 // A plan with a data step and no command writes version 4 records.
 @(test)
 a_data_plan_needs_the_version_four_header :: proc(t: ^testing.T) {
-	plan, code := fc.plan_compile(transmute([]u8)string(`{"format":"noko-local-v1","id":"t","entryStepId":"s","nodes":[{"id":"n","kind":"pass"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(`{"format":"noko-local-v1","id":"t","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"hi"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`), context.allocator)
 	if !testing.expect_value(t, code, fc.Code.None) {return}
 	defer fc.plan_release(&plan)
 	s := new(Workspace)

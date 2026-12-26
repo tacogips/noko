@@ -12,6 +12,9 @@ or credential. Scratch lives under .raven; ODIN_BUILD_ROOT is pointed at a
 private subdirectory of the check work dir so the flowrun CLI suite's
 scratch stays inside it. Approved inputs (design.md, design-review.md,
 proofs/Runhost.lean) are only hashed/audited, never written.
+
+tests/runhost_native.py owns the whole native suite and runs first in
+test:runhost. This check only repeats the allocation failure test.
 """
 import copy
 import hashlib
@@ -32,7 +35,9 @@ sys.path.insert(0, str(PKG))
 from scratch import active_run, fixture_cwd
 sys.path.append(str(ROOT / "scripts"))
 sys.path.append(str(ROOT / "tests/parallel"))
+sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import native_tests  # noqa: E402
 import pool  # noqa: E402
 
 results = []
@@ -51,8 +56,8 @@ state = {}
 def stage(name, argv, log_name=None, env=None):
     log = WORK / f"{log_name or name}.log"
     pool.say(f"== {name}: {' '.join(str(a) for a in argv)}")
-    cwd = fixture_cwd() if name in check_modes.select({"alloc-failure", "runstore-native", "native-debug", "native-speed",
-                                                      "repair-native-build"}) or name.startswith("repair-native-run") else None
+    cwd = fixture_cwd() if name in {"alloc-failure", "runstore-native",
+                                    "repair-native-build"} or name.startswith("repair-native-run") else None
     with log.open("w") as fh:
         code = pool.call([str(a) for a in argv], stdout=fh,
                          stderr=subprocess.STDOUT, env={**ENV, **(env or {})}, cwd=cwd or ROOT)
@@ -357,14 +362,22 @@ def stage_differential():
 
 
 def stage_alloc_failure():
-    ok = stage("alloc-failure", ["odin", "test", PKG, "-vet", "-o:none",
-                                 "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                                 "-define:ODIN_TEST_THREADS=1",
-                                 f"-out:{DISPOSABLE}/native-alloc"])
-    m = re.search(r"Finished (\d+) tests", (WORK / "alloc-failure.log").read_text())
-    good = ok and m is not None and int(m.group(1)) >= 9
-    return note("alloc-failure-count", good,
-                f"native tests incl. allocation_failure_is_clean: {m.group(1) if m else '?'}")
+    name = "runhost.allocation_failure_is_clean"
+    binary = f"{DISPOSABLE}/native-alloc"
+    ok = stage("alloc-failure-build", ["odin", "build", PKG, "-build-mode:test", "-vet", "-o:none",
+                                       "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                                       "-define:ODIN_TEST_THREADS=1", native_tests.STATE_LOG,
+                                       f"-out:{binary}"])
+    ok = ok and stage("alloc-failure", [binary, f"-tests:{name}"])
+    why = f"{name} ran alone and passed"
+    if ok:
+        try:
+            native_tests.exact([name], 0, (WORK / "alloc-failure.log").read_text())
+        except native_tests.Rejected as error:
+            ok, why = False, str(error).splitlines()[0]
+    else:
+        why = f"{name} did not build or run"
+    return note("alloc-failure-count", ok, why)
 
 
 def stage_external_visibility():
@@ -781,7 +794,6 @@ def build_and_test_stages():
     plan = [
         ("alloc", stage_alloc_failure, (), False),
         ("stores", stores, (), False),
-        ("native-debug", lambda: odin_test("native-debug", PKG, "none"), (), False),
         ("debug", debug, (), False),
     ]
     if check_modes.release():
@@ -800,7 +812,6 @@ def build_and_test_stages():
                                     str(DISPOSABLE / "noko-speed"), str(DISPOSABLE / "driver-speed")])
 
         # With one worker the groups run in this order.
-        plan[3:3] = [("native-speed", lambda: odin_test("native-speed", PKG, "speed"), (), False)]
         plan += [
             ("speed-build", speed_build, (), True),
             ("speed-driver", speed_driver, (), False),

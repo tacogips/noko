@@ -485,7 +485,7 @@ class Check:
                      timeout=3600)
         # Byte-exact help routing for the neighbours of `workflow run`.
         proc = subprocess.run([str(binary), "workflow", "--help"], capture_output=True, timeout=60)
-        want = b"usage: noko workflow inspect FILE\nInspect local JSON topology only. Does not validate executability.\n"
+        want = (PKG / "tests" / "workflow_help.golden").read_bytes()
         if proc.returncode == 0 and proc.stdout == want and proc.stderr == b"":
             self.ok("preserve", "noko workflow --help bytes unchanged")
         else:

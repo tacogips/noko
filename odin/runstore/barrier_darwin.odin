@@ -26,13 +26,26 @@ fullsync_reason :: proc "contextless" (errno_value: i32) -> Reason {
  }
 }
 
+// Unit tests may trade the device cache flush for a plain fsync, because no test
+// can observe a power loss. Every other build always flushes the device.
+when ODIN_TEST {
+	@(private) FULL_FLUSH :: #config(NOKO_TEST_FULL_FLUSH, true)
+} else {
+	@(private) FULL_FLUSH :: true
+}
+
 @(private)
 fullsync :: proc "contextless" (fd: i32) -> Reason {
  when ODIN_TEST {
   full_flushes += 1
   start := cost_start()
  }
- result := posix.fcntl(posix.FD(fd), transmute(posix.FCNTL_Cmd)i32(51))
+ result: i32
+ when FULL_FLUSH {
+  result = posix.fcntl(posix.FD(fd), transmute(posix.FCNTL_Cmd)i32(51))
+ } else {
+  result = i32(posix.fsync(posix.FD(fd)))
+ }
  // Read errno before anything else can write it.
  failure: i32
  if result != 0 {failure = io_errno()^}

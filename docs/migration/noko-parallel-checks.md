@@ -190,8 +190,6 @@ execute(tasks, root, run_dir, builder=None, report=None, output=None,
 | --- | --- | --- |
 | alloc | alloc-failure and its count note | |
 | stores | runstore-native, flowrun-native | |
-| native-debug | native-debug | |
-| native-speed | native-speed | |
 | debug | build-debug, driver-debug-build, cli-debug, flowrun-cli-debug | |
 | speed-build | build-speed (`first`) | |
 | speed-driver | driver-speed-build | |
@@ -199,7 +197,7 @@ execute(tasks, root, run_dir, builder=None, report=None, output=None,
 
 The conditions `if ok_debug and ok_driver_debug` and `if ok_speed and ok_driver_speed` stay. `stage` and `note` append to a list of the current thread, and `main` joins the lists in plan order, so the summary keeps its order. The earlier stages pass data to each other in `state` and stay serial.
 
-**`test:runhost` in `mise.toml`.** The `for` loop moves to `tests/runhost_native.py`: two jobs, one per mode, the same `odin test` arguments, each in a fresh fixture directory with an empty `.raven`. The other lines stay. `mise.toml` calls it in place of the loop.
+**`test:runhost` in `mise.toml`.** The `for` loop moves to `tests/runhost_native.py`: two jobs, one per mode, each in a fresh fixture directory with an empty `.raven`. Each job builds one test binary and runs it, and the finished names must be the `@(test)` procedures of the sources less the three driver-only ones (`noko-p3-units`, which also owns the whole suite there: other tasks run only their groups through `tests/runhost_select.py`). The other lines stay. `mise.toml` calls it in place of the loop.
 
 **`tests/documentcli/check.py`.** The four `noko` builds (`none`, `speed`, `grant_bypass`, `failure_exit_zero`) run in one pool just before the section "the shipped command". Same argument vectors, log names and 1,800 s limit. The controls are selected by defines and no source is edited, so building them earlier changes nothing. Their use stays where it is, in the same order. Steps are added to `summary["steps"]` in plan order.
 
@@ -276,7 +274,7 @@ The seven `.sh` files, `plan.py`, both existing `check.py` files of the matrix a
 | T12 `foreign_processes_are_untouched` | A process of another temp directory with a similar name (`t1` against `t10`) survives. `members` never returns the runner, its group or its ancestors. |
 | T13 `suite_jobs_need_their_producers` | No step runs. The prerequisites of every job of `plan("windows")` equal those derived in the test from the build outputs and shared records, with ordinary, driver and reuse edges present. It sees a lost edge that two builds ending together would hide. |
 | T13 `windows_plan_in_parallel` | With a recording runner and 2 workers, `plan("windows")` runs the same multiset of commands as with 1 worker. Every binary suite starts after the end of its two builds, every reuse after its producer. A failing build starts no suite that needs it. |
-| T14 `wiring` | `mise.toml`: the new task has the exact text below and is once in `[tasks.test]`. `tests/runhost_native.py` yields exactly the two `odin test` commands written out in the test. The four document builds are the four argument vectors written out in the test. |
+| T14 `wiring` | `mise.toml`: the new task has the exact text below and is once in `[tasks.test]`. `tests/runhost_native.py` yields exactly the build and run vectors written out in the test, for both release values; only the default run's `-o:none` build has `NOKO_TEST_FULL_FLUSH=false`. Controls show that the owner refuses a removed, repeated, unknown or substituted name and that a selection refuses a wrong count, a missing file or an unknown group before any build. The four document builds are the four argument vectors written out in the test. |
 | T15 `no_shared_resource_appears` | Scan the seven scripts and the Python files they name, followed through their local imports, for `.bind(`, `.listen(`, `gettempdir`, a write below `"/tmp` and a fixed file directly under `.raven`. The allowed list holds the shared parents of section 4. |
 
 Mutation controls. The check copies `pool.py`, `matrix.py` and `run.py` to a scratch directory, runs the named test on the pristine copy (must pass), on the mutant (must fail with that test named) and on the restored copy. Each edit must match exactly once.
