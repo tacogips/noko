@@ -6,6 +6,7 @@ approval seam. Every HOME, store and record is synthetic and lives below WORK.
 Only loopback is used. Each child is owned, bounded and reaped. Secrets are
 compared, never printed.
 """
+from contextlib import closing
 import http.client
 import json
 import os
@@ -120,8 +121,9 @@ class Server:
         self.process.communicate(timeout=30)
 
 
-def expect(answer, status, code):
-    check(answer == (status, envelope(code)), f"wanted {status} {code}, got {answer[0]}")
+def expect(answer, status, code, phase=""):
+    prefix = f"{phase}: " if phase else ""
+    check(answer == (status, envelope(code)), f"{prefix}wanted {status} {code}, got {answer[0]}")
 
 
 def started(server):
@@ -138,6 +140,32 @@ def started(server):
 
 def bound(value):
     return {"deviceID": value["deviceID"], "deviceSecret": value["deviceSecret"]}
+
+
+def browser_headers(server):
+    status, _, _, body = server.request("GET", "/api/v1/bootstrap")
+    check(status == 200, "bootstrap")
+    csrf = json.loads(body)["csrfToken"]
+    return dict(JSON_TYPE, **{"Origin": server.origin, "X-Noko-CSRF": csrf})
+
+
+def pending(answer):
+    return answer == (200, b'{"status":"pending"}')
+
+
+def pending_device(server, browser, pair, code, phase):
+    expected = ('{"code":"%s","origin":"%s"}' % (code, server.origin)).encode()
+    check(server.device("info", {"deviceID": pair["deviceID"]}, browser) == (200, expected),
+          f"{phase}: pending info")
+    check(pending(server.device("poll", pair)), f"{phase}: pending poll")
+
+
+def approval_outcome(result, code, output):
+    return (result.returncode, result.stdout, result.stderr) == (code, output, b"")
+
+
+def late_refusal(result, device_id):
+    return result.args[2] == device_id and approval_outcome(result, 1, b"Expired\n")
 
 
 def unmounted(work, binary):
@@ -162,16 +190,58 @@ def exchange(work, approve, binary):
     fixture = Fixture(work, binary, "exchange")
     server = Server(fixture, fixture.store)
 
+    def invoke_approval(device_id, user, *extra):
+        try:
+            return subprocess.run([str(approve), str(fixture.store), device_id, user, *extra], env=fixture.env,
+                                  cwd=fixture.root, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("approval seam timed out") from None
+
     def grant(value, user, *extra):
-        result = subprocess.run([str(approve), str(fixture.store), value["deviceID"], user, *extra], env=fixture.env,
-                                cwd=fixture.root, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
-        check(result.returncode == 0, "approval seam")
+        check(invoke_approval(value["deviceID"], user, *extra).returncode == 0, "approval seam")
+
+    def read_device(device_id, phase):
+        uri = (fixture.store / DATABASE).as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as database:
+            rows = database.execute(
+                "SELECT status, user_name, revoked, expires_at_sec, "
+                "(SELECT last_now_sec FROM device_meta WHERE id = 1) "
+                "FROM devices WHERE device_id = ?", (device_id,)
+            ).fetchall()
+        check(len(rows) == 1, f"{phase}: expected one device row")
+        status, user, revoked, expires_at, last_now = rows[0]
+        return (status, user, revoked), expires_at, last_now
+
+    def cancelled_row(phase):
+        state, expires_at, last_now = read_device(cancelled_id, phase)
+        check(state == (3, None, 0), f"{phase}: durable cancelled state")
+        check(expires_at == cancelled_deadline, f"{phase}: cancelled deadline changed")
+        return last_now
+
+    def expired_device(phase):
+        expect(server.device("poll", cancelled_pair), 410, "expired", f"{phase} poll")
+        expect(server.device("info", {"deviceID": cancelled_id}, browser), 410, "expired", f"{phase} info")
+
+    def pending_control(phase):
+        pending_device(server, browser, control_pair, control["code"], phase)
+        state, _, _ = read_device(control_id, phase)
+        check(state == (0, None, 0), f"{phase}: durable pending control state")
+
+    def try_late_approval(phase):
+        expired_device(f"{phase} before approval")
+        cancelled_row(f"{phase} before approval")
+        pending_control(f"{phase} before approval")
+        result = invoke_approval(cancelled_id, control_user)
+        check(late_refusal(result, cancelled_id), f"{phase}: late approval did not refuse the cancelled ID")
+        expired_device(f"{phase} after approval")
+        pending_control(f"{phase} after approval")
+        last_now = cancelled_row(f"{phase} after approval")
+        check(isinstance(last_now, int) and cancelled_deadline > last_now,
+              f"{phase}: cancelled device reached its deadline")
+        return result
 
     try:
-        status, _, _, body = server.request("GET", "/api/v1/bootstrap")
-        check(status == 200, "bootstrap")
-        csrf = json.loads(body)["csrfToken"]
-        browser = dict(JSON_TYPE, **{"Origin": server.origin, "X-Noko-CSRF": csrf})
+        browser = browser_headers(server)
 
         first = started(server)
         identity = {"deviceID": first["deviceID"]}
@@ -180,6 +250,8 @@ def exchange(work, approve, binary):
         check(server.device("poll", bound(first)) == (200, b'{"status":"pending"}'), "pending poll")
 
         second = started(server)
+        cancelled_id = second["deviceID"]
+        cancelled_pair = bound(second)
         wrong = {"deviceID": first["deviceID"], "deviceSecret": second["deviceSecret"]}
         for route in ("poll", "cancel"):
             expect(server.device(route, wrong), 410, "expired")
@@ -223,10 +295,19 @@ def exchange(work, approve, binary):
         expect(server.device("poll", bound(first)), 410, "expired")
         expect(server.device("cancel", bound(first)), 410, "expired")
 
-        expect(server.device("cancel", dict(bound(second), deviceSecret=first["deviceSecret"])), 410, "expired")
-        check(server.device("cancel", bound(second)) == (200, b'{"status":"cancelled"}'), "cancel")
-        expect(server.device("poll", bound(second)), 410, "expired")
-        expect(server.device("info", {"deviceID": second["deviceID"]}, browser), 410, "expired")
+        expect(server.device("cancel", dict(cancelled_pair, deviceSecret=first["deviceSecret"])), 410, "expired")
+        pending_device(server, browser, cancelled_pair, second["code"], "before cancellation")
+        _, cancelled_deadline, _ = read_device(cancelled_id, "before cancellation")
+        check(server.device("cancel", cancelled_pair) == (200, b'{"status":"cancelled"}'), "cancel")
+        cancelled_row("after cancellation")
+        expired_device("after cancellation")
+
+        control = started(server)
+        control_id = control["deviceID"]
+        control_pair = bound(control)
+        control_user = "kim"
+        check(control_id != cancelled_id and control_pair["deviceSecret"] != cancelled_pair["deviceSecret"],
+              "the control must have its own ID and secret")
 
         stored = (fixture.store / DATABASE).read_bytes()
         check(first["deviceID"].encode() in stored, "device record is durable")
@@ -245,17 +326,56 @@ def exchange(work, approve, binary):
         # approval is then refused once as unauthorized.
         third = started(server)
         port = server.port
+        origin = server.origin
+        try_late_approval("before restart")
         server.stop()
         server = Server(fixture, fixture.store, port)
         check(server.port == port, "restart port")
+        check(server.origin == origin, "restart origin")
+        browser = browser_headers(server)
         check(server.device("poll", bound(third)) == (200, b'{"status":"pending"}'), "pending after restart")
         expect(server.device("poll", bound(first)), 410, "expired")
+        refused = try_late_approval("after restart")
+
+        accepted = invoke_approval(control_id, control_user)
+        check(accepted.args[2] == control_id and approval_outcome(accepted, 0, b"None\n"), "control approval")
+        state, _, _ = read_device(control_id, "after control approval")
+        check(state == (1, control_user, 0), "durable authorized control state")
+        answer = server.device("poll", control_pair)
+        check(answer[0] == 200, "authorized control poll")
+        collected = json.loads(answer[1])
+        check(list(collected) == ["status", "token", "user"], "authorized control members")
+        check(collected["status"] == "authorized" and collected["user"] == control_user, "authorized control user")
+        token = collected["token"]
+        existing_secrets = (cancelled_pair["deviceSecret"], control_pair["deviceSecret"],
+                            first["deviceSecret"], granted["token"])
+        check(TOKEN.fullmatch(token) and token not in existing_secrets, "control session token")
+        state, _, _ = read_device(control_id, "after control collection")
+        check(state == (2, control_user, 0), "durable consumed control state")
+        expect(server.device("poll", control_pair), 410, "expired", "control replay")
+
+        expired_device("after control collection")
+        cancelled_row("final cancelled device")
+        state, _, _ = read_device(control_id, "final control device")
+        check(state == (2, control_user, 0), "final consumed control state")
+
+        late_success = subprocess.CompletedProcess(refused.args.copy(), accepted.returncode,
+                                                   accepted.stdout, accepted.stderr)
+        check(not late_refusal(late_success, cancelled_id), "refusal check accepted late success")
+        mixed_args = refused.args.copy()
+        mixed_args[2] = control_id
+        mixed_id = subprocess.CompletedProcess(mixed_args, refused.returncode, refused.stdout, refused.stderr)
+        check(not late_refusal(mixed_id, cancelled_id), "refusal check accepted the control ID")
+        check(not pending(answer), "pending check accepted the authorized control reply")
+
         grant(third, "lee", "revoke")
         expect(server.device("poll", bound(third)), 401, "unauthorized")
         expect(server.device("poll", bound(third)), 410, "expired")
         server.stop()
     finally:
         server.kill()
+    print("cancelled device approval refused before and after restart. "
+          "Late success, mixed ID and authorized-as-pending controls rejected.", flush=True)
 
 
 def refused_busy(answer):
