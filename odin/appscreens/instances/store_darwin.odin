@@ -237,7 +237,7 @@ visit_stop :: proc(ctx: rawptr, p: ^instances.Key_View) -> instances.Change {
 		return {}
 	}
 	change := instances.Change{effect = decision.effect, record = decision.record}
-	switch runhost.pinned_cancel(root, call.run.session, call.allocator) {
+	switch runhost.pinned_cancel_checked(root, call.run.session, c.target.selected.revision, c.target.selected.instance, call.allocator) {
 	case .Requested:
 		call.code = .Done
 		return change

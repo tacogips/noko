@@ -243,7 +243,7 @@ package_github_service :: proc(ctx: rawptr, source: reg.Github_Source, revision,
 		result = host.download(source, revision, path)
 	} else {
 		if !host.connected {
-			if !connector_github.open(&host.client, nil, runtime.heap_allocator()) {
+			if !connector_github.open_public(&host.client, runtime.heap_allocator()) {
 				return package_github_refusal({status = .Unsupported})
 			}
 			host.connected = true

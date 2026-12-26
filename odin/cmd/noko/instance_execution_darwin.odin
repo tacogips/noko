@@ -322,7 +322,7 @@ visit_cancel :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 	if !ok { return {} }
 	change := ins.Change{effect = decision.effect, record = decision.record, set_reason = decision.first}
 	change.reason, _ = ins.text_make(call.req.reason)
-	switch rh.pinned_cancel(root, call.req.session, context.allocator) {
+	switch rh.pinned_cancel_checked(root, call.req.session, c.target.selected.revision, c.target.selected.instance, context.allocator) {
 	case .Requested:
 		call.requested, call.status = true, decision.record.phase
 		return change

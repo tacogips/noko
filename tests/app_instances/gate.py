@@ -1,7 +1,8 @@
 """Gate for the Instances and Settings screens of the Noko app
 (docs/migration/noko-app-instances.md, section 10).
 
-usage: gate.py model <ask-replay> <dir>
+usage: gate.py source
+       gate.py model <ask-replay> <dir>
        gate.py run <driver> <noko-app> <noko> <dir>
 
 Expected values are written by hand from the design. Every HOME is new and lies
@@ -41,6 +42,34 @@ READY_BYTES = 256
 # this many seconds, however the server splits them.
 REPLY_BYTES = 1 << 20
 REPLY_LIMIT = 60
+
+
+# The screen and the command that cancel a run of a plan they selected. The
+# Instances fixture has no engine journal, so no run of it reaches the cancel.
+CANCEL_CALLERS = ("odin/appscreens/instances/store_darwin.odin", "odin/cmd/noko/instance_execution_darwin.odin")
+CANCEL_PINS = "c.target.selected.revision, c.target.selected.instance"
+
+
+def cancels_checked(text):
+    """Whether text cancels once, through the checked call with both pins, and
+    never through the unchecked one."""
+    code = re.sub(r"//[^\n]*", "", text)
+    calls = re.findall(r"\bpinned_cancel_checked\(([^\n]*)", code)
+    return (len(calls) == 1 and CANCEL_PINS in calls[0]
+            and re.search(r"\bpinned_cancel\(", code) is None)
+
+
+def source():
+    for name in CANCEL_CALLERS:
+        text = (check.ROOT / name).read_text()
+        require(cancels_checked(text), name + ": a cancel does not name the selected plan")
+        # The rule refuses one pin less and the old call.
+        one_pin = text.replace(CANCEL_PINS, "c.target.selected.revision")
+        old_call = re.sub(r"pinned_cancel_checked\(([^\n]*?), " + re.escape(CANCEL_PINS),
+                          r"pinned_cancel(\1", text)
+        for mutant in (one_pin, old_call):
+            require(mutant != text and not cancels_checked(mutant), name + ": the cancel rule accepts a defect")
+    print(f"source: {len(CANCEL_CALLERS)} cancel callers", flush=True)
 
 
 def quiet_before(before, last):
@@ -532,4 +561,4 @@ def run(driver, noko_app, noko, directory):
 
 if __name__ == "__main__":
     command, *arguments = sys.argv[1:]
-    {"model": model, "run": run}[command](*arguments)
+    {"source": source, "model": model, "run": run}[command](*arguments)
