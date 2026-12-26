@@ -40,6 +40,14 @@ WORKERS = 2
 # The limit that WORKERS must keep, stated apart from the setting it bounds.
 WORKER_CEILING = 2
 SUITE_COUNT = 10
+# The package of the suite and its tests, which run by these names.
+SUITE_PACKAGE = "workflow_draft_suite"
+# The one Odin source of the suite's package.
+SUITE_SOURCE = "suite_test.odin"
+SUITE_TESTS = ("routes_are_exact", "requests_are_strict", "limits_are_exact", "one_document_is_extracted",
+               "replies_are_exact", "a_full_reply_fits", "the_states_follow_the_table",
+               "slots_are_bounded_and_reused_oldest_first", "failed_allocation_keeps_the_draft",
+               "the_example_is_a_workflow")
 MEMORY = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
 RUNS = ["ready", "repair", "stale", "late", "failed", "full", "rejectedSave", "savedReuse"]
 MODEL_CONTROL = ('val accepted = s.state == "running"', 'val accepted = s.state != "none"')
@@ -71,6 +79,11 @@ REPLAY_MUTANTS = {
                    "!fits(live, 1, u64(s.turns) + 1)", "late", 3, "slot"),
     "rejected_saved": ("odin/webeditor/drafts.odin", "if d.state != .Ready {return .Unsupported}",
                        "if d.state == .None {return .Unsupported}", "rejectedSave", 3, "out"),
+    # The driver itself: an expected revision or an id built in temporary storage.
+    "cloned_revision": (f"{TESTS}/replay/main.odin", "expected = string(seen[wanted][:])",
+                        'expected = fmt.tprintf("%s", string(seen[wanted][:]))', "stale", 3, "temporary"),
+    "formatted_id": (f"{TESTS}/replay/main.odin", "id = draft_id(drafts)",
+                     'copy(id[:], fmt.tprintf("%032d", drafts))', "ready", 1, "temporary"),
 }
 # A refusal that names a slot. One binary must fail both witnesses on it.
 REFUSED_SLOT = ("odin/webeditor/drafts.odin", "return -1, .Unavailable}", "return 0, .Unavailable}")
@@ -151,12 +164,31 @@ def boundaries(gate):
         gate.run("deps-" + entry.replace("/", "-"), command)
 
 
-def suite(gate, mode):
-    declared = re.findall(r"^@\(test\)\n(\w+) ::", (ROOT / SUITE / "suite_test.odin").read_text(), re.M)
-    if len(declared) != SUITE_COUNT:
-        raise Failed(f"the suite declares {len(declared)} tests, expected {SUITE_COUNT}")
-    binary = gate.build_tests(f"suite-{mode}", SUITE, [f"-o:{mode}"])
-    gate.selected(f"suite-{mode}", binary, (), SUITE_COUNT)
+def suite_inventory(folder):
+    """The package in `folder` declares exactly the pinned tests, in any order.
+    Its only Odin source is SUITE_SOURCE, and each `@` there begins a line of one
+    of two exact layouts, so no test can be declared out of this count."""
+    sources = sorted(path.name for path in Path(folder).iterdir() if path.name.endswith(".odin"))
+    if sources != [SUITE_SOURCE]:
+        raise Failed(f"the suite's sources are {sources}, expected {SUITE_SOURCE} alone")
+    text = (Path(folder) / SUITE_SOURCE).read_text()
+    declared = re.findall(r"^@\(test\)\n(\w+) ::", text, re.M)
+    private = re.findall(r'^@\(private = "file"\)$', text, re.M)
+    if text.count("@") != len(declared) + len(private):
+        raise Failed("the suite has an attribute in an unsupported layout")
+    if sorted(declared) != sorted(SUITE_TESTS):
+        differing = sorted(set(declared) ^ set(SUITE_TESTS))
+        raise Failed(f"the suite declares {len(declared)} tests, expected {SUITE_COUNT}; differing: {differing}")
+
+
+def suite_selection():
+    return [f"{SUITE_PACKAGE}.{name}" for name in SUITE_TESTS]
+
+
+def suite(gate, mode, source=SUITE):
+    suite_inventory(ROOT / source)
+    binary = gate.build_tests(f"suite-{mode}", source, [f"-o:{mode}"])
+    gate.selected(f"suite-{mode}", binary, suite_selection(), SUITE_COUNT)
 
 
 def listed(gate, path, mode):
@@ -330,6 +362,10 @@ def model(gate):
     gate.run("replay-build", ["odin", "build", f"{TESTS}/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     if gate.run("replay", [replay, *witnesses]) != replay_record(len(RUNS)):
         raise Failed("replay did not cover every witness")
+    # Repeated ready and stale traces: the same ids again, and no temporary request.
+    repeated = [traces / f"{name}_run.itf.json" for name in ("ready", "stale", "ready", "stale")]
+    if gate.run("replay-repeated", [replay, *repeated]) != replay_record(len(repeated)):
+        raise Failed("replay did not cover every repeated witness")
     # The same binary and inputs with one comparison left out count one trace less.
     if gate.run("replay-omitted", [replay, "omit-one", *witnesses]) != replay_record(len(RUNS) - 1):
         raise Failed("replay counted a trace with an omitted comparison")
@@ -634,11 +670,62 @@ def scripted_tests(command, fault=None):
     count = len(names[0]) if names else SUITE_COUNT
     if fault == "selection" and names:
         count = 0
+    # A selection with another package finds nothing in the suite.
+    if names and Path(command[0]).name.startswith("tests-suite-"):
+        count = sum(name in suite_selection() for name in names[0])
+        if fault == "selection":
+            count = 0
     plural = "" if count == 1 else "s"
     for name in TEST_MUTANTS:
         if command[0].endswith(f"/tests-{name}"):
             return 1, f"{record(name)}Finished {count} test{plural} in 1ms. The test failed.\n - {names[0][0]}\n".encode()
     return 0, f"Finished {count} test{plural} in 1ms.\n".encode()
+
+
+def check_inventory(work, logs):
+    """The pinned names, not their number, make the suite, and all of them run."""
+    check(len(set(SUITE_TESTS)) == SUITE_COUNT, "the pinned suite names")
+    declared = lambda names: "".join(f"@(test)\n{name} :: proc(t: ^testing.T) {{\n}}\n" for name in names)
+    header = "#+test\npackage workflow_draft_suite\n\n"
+    extra = "another :: proc(t: ^testing.T) {\n}\n"
+
+    def folder(label, text):
+        path = work / f"suite-{label}"
+        path.mkdir(mode=0o700)
+        (path / SUITE_SOURCE).write_text(header + text)
+        return path
+
+    def refused(path, what):
+        """The run that `suite` makes of `path` fails before any command."""
+        recorder = Recorder(scripted_tests)
+        gate = Gate(work, logs, popen=recorder)
+        expect_failed(lambda: suite(gate, "none", path), what)
+        check(recorder.commands == [], f"{what}: a command ran")
+
+    suite_inventory(folder("declared", declared(SUITE_TESTS)))
+    second = folder("second-source", declared(reversed(SUITE_TESTS)))
+    suite_inventory(second)
+    (second / "extra_test.odin").write_text(f"{header}@(test)\n{extra}")
+    refused(second, "a suite with a test in a second source")
+    for label, names in (
+            ("replaced", [n if n != "failed_allocation_keeps_the_draft" else "another" for n in SUITE_TESTS]),
+            ("duplicate", [*SUITE_TESTS[:-1], SUITE_TESTS[0]]),
+            ("repeated", [*SUITE_TESTS, SUITE_TESTS[0]]),
+            ("omission", SUITE_TESTS[1:]),
+            ("extra", [*SUITE_TESTS, "another"])):
+        refused(folder(label, declared(names)), f"a suite with the {label} case")
+    for label, attribute in (("indented", "\t@(test)\n"), ("bare", "@test\n"), ("valued", "@(test=true)\n"),
+                             ("listed", '@(private, test)\n'), ("spaced", "@ (test)\n"),
+                             ("same-line", "@(test) ")):
+        refused(folder(label, declared(SUITE_TESTS) + attribute + extra), f"a suite with a {label} test attribute")
+    wrong = [f"-tests:{','.join(f'suite.{name}' for name in SUITE_TESTS)}"]
+    check(scripted_tests(["/t/tests-suite-none", *wrong])[1].startswith(b"Finished 0 tests "), "a wrong selector")
+
+    def short(command):
+        return (0, b"") if str(command[0]) == "odin" else (0, b"Finished 9 tests in 1ms.\n")
+
+    gate = Gate(work, logs, popen=Recorder(short))
+    expect_failed(lambda: suite(gate, "none"), "a short suite")
 
 
 def check_launches(work, logs):
@@ -654,7 +741,7 @@ def check_launches(work, logs):
     check(joined_within(recorder, WORKERS), f"peak {recorder.peak}, {recorder.active} open, {recorder.joined} of {len(recorder.commands)} joined")
     expected = {}
     for mode in modes:
-        expected[(SUITE, f"-o:{mode}")] = [()]
+        expected[(SUITE, f"-o:{mode}")] = [tuple(suite_selection())]
         for path, names in LISTED.items():
             expected[(path, f"-o:{mode}")] = [tuple(qualified(path, names))]
     host = tuple(qualified("odin/webhost", LISTED["odin/webhost"]))
@@ -705,7 +792,7 @@ def check_stage(work):
 
 def check_controls(work, logs):
     check_ceiling()
-    for name in ("planned", "build", "selection"):
+    for name in ("planned", "build", "selection", "inventory"):
         (work / name).mkdir(mode=0o700)
         (logs / name).mkdir(mode=0o700)
     gate = Gate(work, logs)
@@ -715,6 +802,7 @@ def check_controls(work, logs):
     check_transcripts(gate)
     check_counts()
     check_model_control(gate, work)
+    check_inventory(work / "inventory", logs / "inventory")
     check_launches(work, logs)
     check_stage(work)
 

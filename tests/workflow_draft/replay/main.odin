@@ -5,16 +5,18 @@ package main
 // `inRev` and `inGood` alone. After every step, the model's init included, `out`
 // and the state, live flag and revision of both slots are compared. A trace
 // counts only when every row was compared; `omit-one` is the gate's control of
-// that count and leaves one comparison of the first trace out. A model revision maps to the production
+// that count and leaves one comparison of the first trace out. Naming the
+// expected revision of a step and the id of an admitted draft must ask the
+// temporary allocator for nothing, or the row diverges at "temporary". A model revision maps to the production
 // revision seen when it first appeared, and two model revisions never share
 // one. The first divergence prints "MISMATCH <trace> row <n> field <name>" and
 // exits 1. Bad input exits 2.
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strconv"
-import "core:strings"
 
 import we "../../../odin/webeditor"
 
@@ -71,6 +73,31 @@ status_text :: proc(s: we.Status) -> string {
 	return "other"
 }
 
+// Counts the requests made of `inner`.
+Counter :: struct {
+	inner: mem.Allocator,
+	requests: int,
+}
+
+counting_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int,
+	loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	counter := (^Counter)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed: counter.requests += 1
+	}
+	return counter.inner.procedure(counter.inner.data, mode, size, alignment, old, old_size, loc)
+}
+
+// The id of the `number`th draft of a trace: 32 decimal digits.
+draft_id :: proc(number: int) -> (id: we.Token) {
+	rest := number
+	#reverse for &digit in id {
+		digit = u8('0' + rest % 10)
+		rest /= 10
+	}
+	return id
+}
+
 // A judged result with a document that no other step uses.
 judged :: proc(path: string, good: bool, counter: ^int) -> we.Checked {
 	counter^ += 1
@@ -98,6 +125,10 @@ replay :: proc(path: string, omitted: int) -> (complete: bool) {
 	seen: [REVISIONS]we.Revision
 	known: [REVISIONS]bool
 	documents, drafts, compared := 0, 0, 0
+	counter := Counter{inner = context.temp_allocator}
+	// lifetime: `counter` lives in this frame, and `counting` is only installed in
+	// the two scopes below, which end before it does.
+	counting := mem.Allocator{counting_proc, &counter}
 
 	for value, row in states {
 		state, ok := value.(json.Object)
@@ -110,7 +141,13 @@ replay :: proc(path: string, omitted: int) -> (complete: bool) {
 			slot := number(path, state, "inSlot")
 			expected := "stale"
 			wanted := number(path, state, "inRev")
-			if wanted > 0 && known[wanted] {expected = strings.clone(string(seen[wanted][:]), context.temp_allocator)}
+			{
+				context.temp_allocator = counting
+				// Borrowed: a known slot of `seen` is never written again, and the store
+				// only compares it within the call.
+				if wanted > 0 && known[wanted] {expected = string(seen[wanted][:])}
+			}
+			if counter.requests != 0 {mismatch(path, row, "temporary")}
 			switch op {
 			case "begin":
 				got, room := we.draft_room(&store)
@@ -121,8 +158,11 @@ replay :: proc(path: string, omitted: int) -> (complete: bool) {
 					if got < 0 || got >= SLOTS {mismatch(path, row, "slot")}
 					drafts += 1
 					id: we.Token
-					name := fmt.tprintf("%032d", drafts)
-					copy(id[:], name)
+					{
+						context.temp_allocator = counting
+						id = draft_id(drafts)
+					}
+					if counter.requests != 0 {mismatch(path, row, "temporary")}
 					we.draft_begin(&store, got, id, "report")
 				}
 			case "answer", "fail":

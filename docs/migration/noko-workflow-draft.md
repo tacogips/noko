@@ -244,7 +244,7 @@ Quint is needed: a late answer, a discard, slot reuse and stale revisions interl
 - Witnesses: `ready_run`, `repair_run` (rejected, edit, save), `stale_run` (edit, then save with the old revision), `late_run` (discard, begin refused, answer, begin accepted), `failed_run` (fail, reuse), `full_run` (two ready drafts, begin refused), `rejectedSave_run`, `savedReuse_run`.
 - Model control: let `answer` accept a discarded slot. The invariant must report a violation.
 
-The replay calls only the public `webeditor` procedures with `capacity = 2, turns = 1`. It maps model revisions to distinct documents and compares state, live flag, revision equality and `out` after every step.
+The replay calls only the public `webeditor` procedures with `capacity = 2, turns = 1`. It maps model revisions to distinct documents and compares state, live flag, revision equality and `out` after every step. Naming the expected revision and the id of an admitted draft must ask the temporary allocator for nothing, or the row diverges at `temporary`; the gate replays the ready and stale traces twice over in one process.
 
 No new Lean proof is needed. The only arithmetic is the existing `fits`, proven in `odin/webeditor/proofs/Bound.lean`, and the reply bound, a compile-time `#assert`: 2 × 524,288 + 2 × 512 + 2,048 = 1,051,648 bytes, below 2,097,152.
 
@@ -253,6 +253,8 @@ No new Lean proof is needed. The only arithmetic is the existing `fits`, proven 
 Expected values come from this document and from hand-written literals, never from the code under test.
 
 ### Pure suite, `tests/workflow_draft/suite` (public API only)
+
+The gate pins these ten names, refuses any other inventory and selects all of them as `workflow_draft_suite.<name>`. The package is the one source `suite_test.odin`, and its attributes are written `@(test)` or `@(private = "file")` at the start of a line.
 
 | Test | Expectation |
 | --- | --- |
@@ -295,7 +297,7 @@ Real `noko serve`, a synthetic HOME, loopback, and the fixture agent of `tests/d
 7. SIGINT during a stalled turn: exit 0, no process and no turn folder left.
 8. The deadline option at 1000 ms gives `failed` with `timed_out`.
 9. Wrong profile, origin and CSRF token are refused as in the other editor routes.
-10. Bad options exit 2 and create no server state.
+10. Bad options exit 2, write their own one usage line and create no server state.
 
 ### Mutation controls
 
@@ -307,6 +309,8 @@ Each changes one production text that occurs once. A build failure is fatal and 
 | `stale_revision` | same | `if string(d.revision[:]) != expected {return .Conflict}` | `if len(expected) == 0 {return .Conflict}` | replay of `stale_run` |
 | `extra_turn` | same | `!fits(live, 1, u64(s.turns))` | `!fits(live, 1, u64(s.turns) + 1)` | replay of `late_run` |
 | `rejected_saved` | same | `if d.state != .Ready {return .Unsupported}` | `if d.state == .None {return .Unsupported}` | replay of `rejectedSave_run` |
+| `cloned_revision` | `tests/workflow_draft/replay/main.odin` | `expected = string(seen[wanted][:])` | `expected = fmt.tprintf("%s", string(seen[wanted][:]))` | replay of `stale_run`, row 3, `temporary` |
+| `formatted_id` | same | `id = draft_id(drafts)` | `copy(id[:], fmt.tprintf("%032d", drafts))` | replay of `ready_run`, row 1, `temporary` |
 | `source_replaced` | `odin/webhost/drafts_darwin.odin` | `&name, source, ""), DRAFT_RENAME_EXCL) == 0` | `&name, source, ""), 0) == 0` | the listed `webhost` test |
 | `launch_before_check` | same | `state != .Missing {return state}` | `state == .Corrupt {return state}` | the listed `webhost` test |
 
@@ -357,7 +361,7 @@ This phase allows `odin check` and the slice's `typecheck.py` only. Write all te
 7. Write `drafts_test.odin`, extend the two listed tests, and write the suite.
 8. Write `drafts.qnt` and `tests/workflow_draft/replay/main.odin`.
 9. Write `tests/workflow_draft/journey.py`. Copy the small `Fixture`, `Server` and `Agent` helpers it needs; the originals carry assumptions of their own gates.
-10. Write `tests/workflow_draft/check.py` after `tests/device_approve/check.py`: boundaries of section 5, counted suite with fatal bad memory, the listed `webhost` and `webcli` tests selected with `-tests:` from one build per package and mode, at most two workers, Quint check, witnesses, invariant and control, replay, the four replay mutants and the refused-slot control on private copies of the replay sources, the two host mutants through `scratch_tree`, then the journey. Take modes from `check_modes`. A replay mutant must exit 1 with the named row and field as its first `MISMATCH` line. A test mutant must report the named test as failed.
+10. Write `tests/workflow_draft/check.py` after `tests/device_approve/check.py`: boundaries of section 5, counted suite with fatal bad memory, the listed `webhost` and `webcli` tests selected with `-tests:` from one build per package and mode, at most two workers, Quint check, witnesses, invariant and control, replay, the six replay mutants and the refused-slot control on private copies of the replay sources, the two host mutants through `scratch_tree`, then the journey. Take modes from `check_modes`. A replay mutant must exit 1 with the named row and field as its first `MISMATCH` line. A test mutant must report the named test as failed.
 11. Edit `mise.toml` as shown, nothing else in it.
 12. In `docs/migration/noko-web-editor.md`, add one line that links here for the draft routes.
 13. Run `odin check` on each changed package, `typecheck.py` and the safety checker with `--base 49c1912e9c671ef0d25b728a0cfb3e3082dd3fc9`.

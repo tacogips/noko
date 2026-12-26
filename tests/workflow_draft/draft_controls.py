@@ -3,6 +3,7 @@ host. Children, connections and agents are scripted; no process or connection
 is made. Importing this module starts nothing.
 """
 import json
+from pathlib import Path
 import signal
 from types import SimpleNamespace
 
@@ -209,6 +210,11 @@ def admissions(journey):
           "control: a contradictory refusal of an admission")
     got, error, calls, _ = turn((503, b'{"error":"unavailable"}'), accepted)
     check(error is None and got == (DRAFT, 1, 2) and calls == 2, "control: a turn admitted at the second attempt")
+    for body in (b'{"error":"agent_unavailable"}', b'{"error":"publication_uncertain"}',
+                 b'{"error":"unavailable","x":1}'):
+        _, error, calls, queue = turn((503, body), accepted)
+        check(scripted.silent(error, "start of a stalled turn: another refusal") and calls == 1
+              and queue == [accepted], "control: another 503 is not tried again", error)
 
 
 def queued(journey, answers):
@@ -356,6 +362,141 @@ def diagnostics(journey):
           "control: another draft state")
 
 
+# SHA-256 of "source", "team", "report" and each document, computed outside the
+# journey. The first is EMPTY_REV of suite/suite_test.odin.
+EMPTY_REVISION = "527432ce2a272e5261347d9414b242f396164b4a97c031c019e379c9a19979b4"
+WIDE_DOCUMENT = '{"note":"Gr\u00fc\u00dfe \u65e5\u672c \U0001f388"}'
+WIDE_REVISION = "fe25d45b3f593fc6d5b65f23d2edec82de213ab48d682bc6f1a71facaf18fce7"
+
+
+def draft_reply(state, document, revision):
+    kept = state in ("ready", "rejected", "saved")
+    return {"draftId": DRAFT, "sourceId": "report", "state": state, "revision": revision if kept else None,
+            "document": document if kept else None, "issue": "no document" if state == "rejected" else None,
+            "reason": "timed_out" if state == "failed" else None, "editable": state == "ready"}
+
+
+def revisions(journey):
+    """A kept reply binds its revision to its own document, and an edit and a
+    save return the submitted text."""
+    check = journey.check
+    for state, document, revision in (("rejected", "", EMPTY_REVISION), ("ready", WIDE_DOCUMENT, WIDE_REVISION),
+                                      ("saved", WIDE_DOCUMENT, WIDE_REVISION)):
+        reply = draft_reply(state, document, revision)
+        check(journey.success(reply, "report", state) == reply, "control: a bound revision")
+        for what, changed, message in (
+                ("changed text", {"document": document + " "}, "document revision"),
+                ("a non-string", {"document": 7}, "document text"),
+                ("a wrong digest", {"revision": FOREIGN}, "document revision")):
+            error = raised(lambda: journey.success({**reply, **changed}, "report", state))
+            check(scripted.silent(error, message), f"control: {what}", error)
+    for state in ("running", "failed", "discarded"):
+        reply = draft_reply(state, None, None)
+        check(journey.success(reply, "report", state) == reply, "control: a reply without a document")
+        error = raised(lambda: journey.success({**reply, "document": ""}, "report", state))
+        check(scripted.silent(error, "kept members"), "control: a document that is not kept", error)
+
+    ready = draft_reply("ready", "", EMPTY_REVISION)
+    changed = draft_reply("ready", WIDE_DOCUMENT, WIDE_REVISION)
+    saved = draft_reply("saved", WIDE_DOCUMENT, WIDE_REVISION)
+
+    def edited(first, last):
+        server, queue = queued(journey, [(200, json.dumps(first).encode()), (409, b'{"error":"conflict"}'),
+                                         (200, json.dumps(last).encode())])
+        written = SimpleNamespace(read_bytes=lambda: WIDE_DOCUMENT.encode())
+        fixture = SimpleNamespace(source=lambda _name: written)
+        error = raised(lambda: journey.edit_and_save(fixture, server, ready, WIDE_DOCUMENT))
+        return error, len(queue)
+
+    error, left = edited(changed, saved)
+    check(error is None and left == 0, "control: an edit and its save", error)
+    other = {"document": "", "revision": EMPTY_REVISION}
+    for what, first, last, unsent in (("edit", {**changed, **other}, saved, 2),
+                                      ("save", changed, {**saved, **other}, 0)):
+        error, left = edited(first, last)
+        check(scripted.silent(error, "another document") and left == unsent,
+              f"control: another document after the {what}", error)
+
+
+# The revisions of the source "prose" for no document and for its literal
+# workflow, computed outside the journey.
+PROSE_EMPTY_REVISION = "5cdc3185de537990ef2de3fe8dca6528b50ef0fadcd940937bb2e8e4456318c8"
+PROSE_REVISION = "dda80bdc6980fb627fdfff6d6549a9ccc7df8eb68cd7c12db7c5281123637bd2"
+PROSE = ('{"format":"noko-local-v1","id":"prose","entryStepId":"s",'
+         '"nodes":[{"id":"n","kind":"literal","text":"hi"}],'
+         '"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}')
+
+
+def repaired_saves(journey):
+    """The save of a repaired draft is judged as every other save is, with the
+    file on disk unchanged whatever the reply says."""
+    check = journey.check
+
+    def reply(state, document, revision):
+        return {**draft_reply(state, document, revision), "sourceId": "prose"}
+
+    bad = {**reply("rejected", "", PROSE_EMPTY_REVISION),
+           "issue": "the answer holds no single workflow document"}
+    saved = reply("saved", PROSE, PROSE_REVISION)
+    written = SimpleNamespace(read_bytes=lambda: PROSE.encode())
+    fixture = SimpleNamespace(source=lambda _name: written)
+
+    def repaired(last):
+        # The last answer is never asked for.
+        server, queue = queued(journey, [(400, b'{"error":"unsupported_workflow"}'),
+                                         (200, json.dumps(reply("ready", PROSE, PROSE_REVISION)).encode()),
+                                         (200, json.dumps(last).encode()), (200, b"{}")])
+        error = raised(lambda: journey.repair_and_save(fixture, server, bad))
+        return error, len(queue)
+
+    error, left = repaired(saved)
+    check(error is None and left == 1, "control: a repaired draft and its save", error)
+    for what, changed, message in (
+            ("changed text", {"document": PROSE + " "}, "document revision"),
+            ("another document with its digest", {"document": "", "revision": PROSE_EMPTY_REVISION},
+             "another document")):
+        error, left = repaired({**saved, **changed})
+        check(scripted.silent(error, message) and left == 1, f"control: a save with {what}", error)
+
+
+def usage_lines(journey):
+    """Each usage case takes its own line and nothing else."""
+    check = journey.check
+    f = journey.Fixture.__new__(journey.Fixture)
+    f.binary, f.env, f.root = "noko", {}, "."
+    f.home, f.projects = Path("/nonexistent/noko-control/home"), Path("/nonexistent/noko-control/projects")
+    f.agent = SimpleNamespace(exe="/nonexistent/noko-control/claude")
+    lines = [line for _, line in journey.usage_cases(f)]
+    check(len(lines) == 9 and len(set(lines)) == 9, "control: nine distinct usage lines")
+
+    def judged(at=None, code=2, stdout=b"", stderr=None):
+        calls = []
+
+        def run(_command, **_options):
+            here = len(calls)
+            calls.append(here)
+            if here == at:
+                return SimpleNamespace(returncode=code, stdout=stdout,
+                                       stderr=lines[here] if stderr is None else stderr)
+            return SimpleNamespace(returncode=2, stdout=b"", stderr=lines[here])
+
+        return raised(lambda: journey.usage_errors(f, run)), len(calls)
+
+    error, calls = judged()
+    check(error is None and calls == 9, "control: the nine usage lines", error)
+    for at, line in enumerate(lines):
+        for what, said in (("the next case's line", lines[(at + 1) % 9]), ("nothing", b""),
+                           ("generic text", b"noko serve: error: bad option\n"), ("a truncated line", line[:-1]),
+                           ("a duplicate", line * 2), ("an extra line", line + b"warning\n")):
+            error, calls = judged(at, stderr=said)
+            check(scripted.silent(error, f"usage case {at}: another line") and calls == at + 1,
+                  f"control: {what} in usage case {at}", error)
+    for change in ({"code": 1}, {"code": 0}, {"stdout": b"x"}):
+        error, calls = judged(0, **change)
+        check(scripted.silent(error, "usage case 0: exit or output") and calls == 1,
+              "control: another usage exit or output", error)
+
+
 def budgets(journey):
     check = journey.check
     seen = []
@@ -387,4 +528,7 @@ def check_drafts(journey):
     launch_bindings(journey)
     refusal_bodies(journey)
     cleanup_lines(journey)
+    revisions(journey)
+    repaired_saves(journey)
+    usage_lines(journey)
     budgets(journey)

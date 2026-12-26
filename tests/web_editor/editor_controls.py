@@ -241,7 +241,7 @@ def launched(cli, replies):
     def run():
         launch = server.launch("demo")
         cli.check(server.finish(launch) == "succeeded", "control: the scripted end")
-        got.append(server.evidence(launch)[0])
+        got.append(server.evidence(launch, "succeeded")[0])
 
     error = raised(run)
     return error, got[0] if got else None
@@ -291,6 +291,193 @@ def bindings(cli):
     refused("an execution id with a path", "execution id",
             lambda found: found["run"]["executions"][0].__setitem__("executionId", "x/" + scripted.SENTINEL))
     refused("a wrong node", "execution node", change("step2", "nodeId", "keep"))
+
+    for what, state in (("a running run", "running"), ("a contradictory run", "failed"), ("an empty state", None)):
+        refused(what, "final run state", change("run", "state", state))
+    refused("a run without a state", "final run state", lambda found: found["run"].pop("state"))
+
+
+def step_outcomes(cli):
+    """The run and the step read name the same ended outcome, and both name it."""
+    check = cli.check
+    absent = object()
+
+    def judged(listed, stepped):
+        replies = host_replies()
+        for document, value in ((replies["run"][1]["executions"][0], listed), (replies["step1"][1], stepped)):
+            if value is absent:
+                del document["outcome"]
+            else:
+                document["outcome"] = value
+        return launched(cli, replies)
+
+    for outcome in ("succeeded", "failed", "cancelled"):
+        error, path = judged(outcome, outcome)
+        check(error is None and path == [("choose", outcome), ("two", "succeeded")], "control: an ended step")
+    for listed, stepped in ((absent, absent), (absent, "succeeded"), ("succeeded", absent), (None, None),
+                            (None, absent), (absent, None), ("pending", "pending"), ("canceled", "canceled"),
+                            ("succeeded", "failed")):
+        error, _ = judged(listed, stepped)
+        check(scripted.silent(error, "execution facts"), "control: a step without one ended outcome")
+
+
+def second_path(cli):
+    """Both edited runs are judged, not only the first."""
+    check = cli.check
+    tokens = (("1" * 32, "2" * 32), ("5" * 32, "6" * 32))
+    jobs = [{"launchId": launch, "sessionId": session, "sourceId": "demo", "workflowId": "demo",
+             "revision": REVISION, "state": "accepted"} for launch, session in tokens]
+    arm = (("choose", "pick"), ("one", "keep"), ("tail", "note"))
+
+    def judged(cut):
+        answers = [{**job, "state": "succeeded"} for job in (jobs[1], jobs[0])]
+        for job, steps in zip(jobs, (arm, arm[:cut])):
+            entries = [{"executionId": str(at) * 32, "stepId": name, "outcome": "succeeded"}
+                       for at, (name, _) in enumerate(steps, 1)]
+            answers.append({**job, "state": "succeeded", "executions": entries})
+            answers += [{"sessionId": job["sessionId"], "executionId": entry["executionId"], "ordinal": at,
+                         "stepId": entry["stepId"], "nodeId": node, "outcome": "succeeded"}
+                        for at, (entry, (_, node)) in enumerate(zip(entries, steps), 1)]
+        server, queue = queued(cli, [(200, json.dumps(value).encode()) for value in answers])
+        return raised(lambda: cli.edited_runs(server, *jobs)), len(queue)
+
+    error, left = judged(3)
+    check(error is None and left == 0, "control: two edited runs")
+    error, left = judged(1)
+    check(scripted.silent(error, "equals path") and left == 0, "control: a second run cut after choose")
+
+
+def capacity_tokens(cli):
+    """A token of one admitted job that returns in another is refused before the
+    next request."""
+    check = cli.check
+    definition = {"workflowId": "demo", "revision": REVISION, "nodes": []}
+    group = [{"launchId": "%032x" % (2 * at + 1), "sessionId": "%032x" % (2 * at + 2), "sourceId": "demo",
+              "workflowId": "demo", "revision": REVISION, "state": "accepted"} for at in range(64)]
+
+    def judged(jobs):
+        answers = []
+        for job in jobs:
+            answers += [(200, definition), (202, job)]
+        answers += [(200, definition), (503, {"error": "unavailable"})]
+        answers += [(200, {**job, "state": "succeeded"}) for job in (jobs[0], jobs[-1])]
+        server, queue = queued(cli, [(status, json.dumps(value).encode()) for status, value in answers])
+        return raised(lambda: cli.at_capacity(server, lambda: {"demo": b"unchanged"})), len(queue)
+
+    error, left = judged(group)
+    check(error is None and left == 0, "control: 64 distinct jobs")
+    for key in ("launchId", "sessionId"):
+        for other in ("launchId", "sessionId"):
+            jobs = list(group)
+            jobs[31] = {**jobs[31], key: group[7][other]}
+            error, left = judged(jobs)
+            # The 65th request and both polls are never sent.
+            check(scripted.silent(error, "distinct tokens") and left == 4, "control: a token used twice")
+
+
+def reply_identities(cli):
+    """A successful copy or settings reply names what was asked, before it is used."""
+    check = cli.check
+    absent = object()
+    definition = {"workflowId": "demo", "revision": REVISION,
+                  "nodes": [{"nodeId": "pick", "editable": True, "choice": 0, "choices": [0, 1],
+                             "assetRevision": FOREIGN}]}
+    copied = {"sourceId": "demo", "baseRevision": REVISION, "revision": FOREIGN}
+    setting = {"sourceId": "demo", "nodeId": "pick", "choice": 1, "choices": [0, 1], "revision": FOREIGN,
+               "assetRevision": FOREIGN}
+
+    def judged(call, reply, status):
+        server, queue = queued(cli, [(200, json.dumps(definition).encode()), (status, json.dumps(reply).encode())])
+        error = raised(lambda: call(server))
+        check(queue == [], "control: a definition and one request")
+        return error
+
+    cases = [(lambda server: server.create("demo"), copied, ("sourceId", "baseRevision"), "copy binding")]
+    for change in ({}, {"choice": 1}, {"restore": True}):
+        cases.append((lambda server, change=change: server.settings("demo", **change), setting,
+                      ("sourceId", "nodeId"), "settings binding"))
+    for call, reply, keys, message in cases:
+        check(judged(call, reply, 200) is None, "control: a bound reply")
+        for key in keys:
+            for value in (absent, "other"):
+                wrong = {name: item for name, item in reply.items() if name != key}
+                if value is not absent:
+                    wrong[key] = value
+                check(scripted.silent(judged(call, wrong, 200), message), "control: another identity")
+    for call in (lambda server: server.create("demo", 409), lambda server: server.settings("demo", 409, choice=1)):
+        check(judged(call, {"error": "conflict"}, 409) is None, "control: a refused request has no identity")
+
+
+def legacy_profile(cli):
+    """The legacy profile header reads the whole saved definition."""
+    check = cli.check
+    saved = {"workflowId": "demo", "revision": REVISION,
+             "nodes": [{"nodeId": "pick", "editable": True, "choice": 0, "choices": [0, 1]}]}
+    text = json.dumps(saved).encode()
+
+    def judged(body):
+        answers = [(status, b"{}" if code is None else json.dumps({"error": code}).encode())
+                   for status, code in HEADER_SEQUENCE]
+        answers[7] = (200, body)
+        server, queue = queued(cli, answers)
+        return raised(lambda: cli.header_refusals(server, "workflow-editor/definition", {}, saved)), len(queue)
+
+    error, left = judged(text)
+    check(error is None and left == 0, "control: the legacy profile reply")
+    for what, body, message in (
+            ("an empty object", b"{}", "header profile: another reply"),
+            ("another revision", json.dumps({**saved, "revision": FOREIGN}).encode(),
+             "header profile: another reply"),
+            ("a repeated field", text[:-1] + b',"revision":"%s"}' % REVISION.encode(),
+             "configuration reply repeats a field"),
+            ("an equal Boolean choice", text.replace(b'"choice": 0', b'"choice": false'),
+             "choice is not an integer choice")):
+        error, left = judged(body)
+        check(scripted.silent(error, message) and left == 1, f"control: a legacy reply with {what}")
+
+
+def framing_replies(cli):
+    """Every framing probe needs its exact refusal."""
+    check = cli.check
+    saved = {"workflowId": "demo", "revision": REVISION}
+    bad, large = (400, "invalid_request_body"), (413, "body_too_large")
+    # The GET body, the served chunked body and then each refused one.
+    wanted = (bad, (200, None), bad, bad, large, bad, bad, large)
+
+    def judged(at=None, body=None):
+        answers = [(status, json.dumps(saved if code is None else {"error": code}).encode())
+                   for status, code in wanted]
+        if at is not None:
+            answers[at] = (answers[at][0], body)
+        server, queue = queued(cli, answers)
+        half, split = [], []
+
+        def exchange(_data, finish=False):
+            half.append(finish)
+            status, reply = queue.pop(0)
+            return status, [], reply
+
+        server.exchange = exchange
+        server.split_definition = lambda _head, data, definition: split.append((data, definition))
+        error = raised(lambda: cli.framing_refusals(server, "workflow-editor/definition", b"0123456789", saved))
+        return error, len(queue), half, split
+
+    error, left, half, split = judged()
+    check(error is None and left == 0 and half == [False, False, False, False, False, True, False]
+          and split == [(b"0123456789", saved)], "control: the framing refusals")
+    for at, (status, code) in enumerate(wanted):
+        if code is None:
+            continue
+        other = b'{"error":"invalid_request"}' if status == 400 else b"{}"
+        message = f"not the {code} refusal"
+        repeated = "configuration reply repeats a field"
+        for what, body, said in (
+                ("another refusal", other, message),
+                ("an added field", json.dumps({"error": code, "x": 1}).encode(), message),
+                ("a repeated key", b'{"error":"%s","error":"%s"}' % (code.encode(), code.encode()), repeated)):
+            error, left, _, split = judged(at, body)
+            check(scripted.silent(error, said) and left == len(wanted) - 1 - at and split == [],
+                  f"control: framing with {what}")
 
 
 def leaks(cli):
@@ -358,14 +545,19 @@ def write_denials(cli):
                       f"control: a denial with {what}")
 
 
+# The replies of the header refusals in order; the one success reads a definition.
+HEADER_SEQUENCE = ((403, "invalid_origin"), (403, "invalid_csrf"), (415, "json_content_type_required"),
+                   (409, "conflict"), (409, "conflict"), (403, "invalid_profile"), (403, "invalid_csrf"),
+                   (200, None), (403, "invalid_host"))
+
+
 def header_replies(cli):
     check = cli.check
-    wanted = ((403, "invalid_origin"), (403, "invalid_csrf"), (415, "json_content_type_required"),
-              (409, "conflict"), (409, "conflict"), (403, "invalid_profile"), (403, "invalid_csrf"),
-              (200, None), (403, "invalid_host"))
-    real = [(status, b"{}" if code is None else json.dumps({"error": code}).encode()) for status, code in wanted]
+    wanted = HEADER_SEQUENCE
+    saved = {"workflowId": "demo"}
+    real = [(status, json.dumps(saved if code is None else {"error": code}).encode()) for status, code in wanted]
     server, queue = queued(cli, real)
-    cli.header_refusals(server, "workflow-editor/definition", {})
+    cli.header_refusals(server, "workflow-editor/definition", {}, saved)
     check(queue == [], "control: the header refusals")
     for at, (status, code) in enumerate(wanted):
         if code is None:
@@ -375,7 +567,7 @@ def header_replies(cli):
             answers = list(real)
             answers[at] = (status, body)
             server, queue = queued(cli, answers)
-            error = raised(lambda: cli.header_refusals(server, "workflow-editor/definition", {}))
+            error = raised(lambda: cli.header_refusals(server, "workflow-editor/definition", {}, saved))
             check(scripted.silent(error, message) and len(queue) == len(wanted) - 1 - at,
                   f"control: a {code} refusal with {what}")
 
@@ -466,3 +658,9 @@ def check_editor(cli):
     startups(cli)
     integer_choices(cli)
     usage_budget(cli)
+    step_outcomes(cli)
+    second_path(cli)
+    capacity_tokens(cli)
+    reply_identities(cli)
+    legacy_profile(cli)
+    framing_replies(cli)

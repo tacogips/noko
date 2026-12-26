@@ -75,15 +75,19 @@ def read_reply(response, limit=REPLY_BYTES):
 
 
 def decode_reply(data):
-    """One JSON document in which no object, at any depth, repeats a field."""
+    """One JSON document in which no object, at any depth, repeats a field and no
+    value is one of the constants that JSON does not have."""
     def unique(pairs):
         made = dict(pairs)
         if len(made) != len(pairs):
             raise AssertionError("configuration reply repeats a field")
         return made
 
+    def constant(_name):
+        raise ValueError("not a JSON constant")
+
     try:
-        return json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+        return json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_constant=constant)
     except (ValueError, RecursionError):
         raise AssertionError("configuration reply is not one JSON document") from None
 

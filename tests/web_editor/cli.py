@@ -52,6 +52,8 @@ ROUTES = (
 )
 # The node that the fixture of `workflow` gives each step.
 NODES = {"choose": "pick", "one": "keep", "two": "other", "tail": "note"}
+# The outcomes of an ended step in odin/webeditor/registry.odin.
+OUTCOMES = ("succeeded", "failed", "cancelled")
 
 
 def holds(value, needle):
@@ -256,7 +258,11 @@ class Server:
 
     def create(self, source, status=200):
         revision = self.definition(source, "source")["revision"]
-        return self.post(f"workflows/sources/{source}/editable-copy", {"expectedRevision": revision}, status)
+        value = self.post(f"workflows/sources/{source}/editable-copy", {"expectedRevision": revision}, status)
+        if status == 200:
+            check(isinstance(value, dict) and value.get("sourceId") == source
+                  and value.get("baseRevision") == revision, "copy binding")
+        return value
 
     def settings(self, source, status=200, **change):
         definition = self.definition(source, "copy")
@@ -264,7 +270,11 @@ class Server:
         body = {"sourceId": source, "nodeId": "pick", "expectedRevision": definition["revision"],
                 "expectedAssetRevision": node["assetRevision"], **change}
         value = self.post("workflow-editor/node-settings", body, status)
-        return settings_checked(value) if status == 200 else value
+        if status != 200:
+            return value
+        check(isinstance(value, dict) and value.get("sourceId") == source and value.get("nodeId") == "pick",
+              "settings binding")
+        return settings_checked(value)
 
     def launch(self, source, status=202):
         revision = self.definition(source, "copy")["revision"]
@@ -280,9 +290,11 @@ class Server:
             time.sleep(0.05)
         raise AssertionError("launch never finished")
 
-    def evidence(self, launch):
+    def evidence(self, launch, ended):
+        """The step outcomes and the run of `launch`, whose poll reported `ended`."""
         run = self.get(f"workflow-editor/runs/{launch['sessionId']}")
         bound(run, launch, "run binding")
+        check(run.get("state") == ended, "final run state")
         seen = set()
         for ordinal, entry in enumerate(run["executions"], 1):
             ident = entry.get("executionId")
@@ -292,9 +304,28 @@ class Server:
             check(step.get("executionId") == ident and step.get("sessionId") == launch["sessionId"]
                   and type(step.get("ordinal")) is int and step["ordinal"] == ordinal, "execution join")
             check(entry.get("stepId") in NODES and step.get("nodeId") == NODES[entry["stepId"]], "execution node")
-            check(step.get("stepId") == entry["stepId"] and step.get("outcome") == entry.get("outcome"),
+            outcome = entry.get("outcome")
+            check(step.get("stepId") == entry["stepId"] and outcome in OUTCOMES and step.get("outcome") == outcome,
                   "execution facts")
         return [(e["stepId"], e["outcome"]) for e in run["executions"]], run
+
+
+def distinct_tokens(launches):
+    """No launch or session token of jobs admitted together is used twice, in
+    either role."""
+    tokens = [launch[key] for launch in launches for key in ("launchId", "sessionId")]
+    check(len(set(tokens)) == len(tokens), "distinct tokens")
+
+
+def edited_runs(server, one, two):
+    """Two edited jobs admitted together: both succeed and both take the equals
+    arm. Returns the run of each."""
+    distinct_tokens((one, two))
+    check(server.finish(two) == "succeeded" and server.finish(one) == "succeeded", "edited runs")
+    found = [server.evidence(launch, "succeeded") for launch in (one, two)]
+    for path, _ in found:
+        check(path == [("choose", "succeeded"), ("one", "succeeded"), ("tail", "succeeded")], "equals path")
+    return found[0][1], found[1][1]
 
 
 def journey(work, binary):
@@ -323,7 +354,7 @@ def journey(work, binary):
         launch = server.launch("demo")
         check(launch["state"] == "accepted", "accepted")
         check(server.finish(launch) == "succeeded", "original run")
-        path, before = server.evidence(launch)
+        path, before = server.evidence(launch, "succeeded")
         check(path == [("choose", "succeeded"), ("two", "succeeded")], "otherwise path")
 
         stale = {"sourceId": "demo", "nodeId": "pick", "expectedRevision": read["revision"],
@@ -333,7 +364,7 @@ def journey(work, binary):
         server.post("workflow-editor/node-settings", stale, 409)
         server.post("workflow-editor/launches", {"sourceId": "demo", "expectedRevision": read["revision"]}, 409)
         server.settings("demo", 400, choice=1)
-        check(server.evidence(launch)[1] == before, "old evidence changed with an edit")
+        check(server.evidence(launch, "succeeded")[1] == before, "old evidence changed with an edit")
         server.stop()
 
     old_launch = launch
@@ -342,12 +373,9 @@ def journey(work, binary):
         server.get(f"workflow-editor/runs/{old_launch['sessionId']}", 404)
         check(server.settings("demo")["revision"] == edited["revision"], "reopened copy")
         one, two = server.launch("demo"), server.launch("demo")
-        check(one["sessionId"] != two["sessionId"], "distinct jobs")
-        check(server.finish(two) == "succeeded" and server.finish(one) == "succeeded", "edited runs")
-        path, run = server.evidence(one)
-        check(path == [("choose", "succeeded"), ("one", "succeeded"), ("tail", "succeeded")], "equals path")
-        check(server.evidence(one)[1] == run, "repeated evidence")
-        foreign = server.evidence(two)[1]["executions"][0]["executionId"]
+        run, other = edited_runs(server, one, two)
+        check(server.evidence(one, "succeeded")[1] == run, "repeated evidence")
+        foreign = other["executions"][0]["executionId"]
         server.get(f"workflow-editor/runs/{one['sessionId']}/steps/{foreign}", 404)
         server.get(f"workflow-editor/runs/{one['sessionId']}/steps/missing", 404)
         server.get("workflow-editor/runs/missing", 404)
@@ -359,12 +387,14 @@ def journey(work, binary):
         check(record.read_bytes().count(originals[0]) == 2, "restore is byte exact")
         launch = server.launch("demo")
         check(server.finish(launch) == "succeeded", "restored run")
-        check(server.evidence(launch)[0] == [("choose", "succeeded"), ("two", "succeeded")], "other branch")
+        check(server.evidence(launch, "succeeded")[0] == [("choose", "succeeded"), ("two", "succeeded")],
+              "other branch")
 
         server.create("broken")
         launch = server.launch("broken")
         check(server.finish(launch) == "failed", "real failure")
-        check(server.evidence(launch)[0] == [("choose", "succeeded"), ("two", "failed")], "failure evidence")
+        check(server.evidence(launch, "failed")[0] == [("choose", "succeeded"), ("two", "failed")],
+              "failure evidence")
         server.stop()
     check((demo.read_bytes(), broken.read_bytes()) == originals, "sources changed")
     check(sorted(p.name for p in (f.team / "copies").iterdir()) == ["broken.rec", "demo.rec"], "residue")
@@ -396,9 +426,10 @@ def denied_writes(server, revision):
             "write_denied")
 
 
-def header_refusals(server, path, body):
+def header_refusals(server, path, body, definition):
     """A mutation whose headers are missing, repeated or wrong gets the refusal
-    of exactly that header. A legacy profile header is still accepted."""
+    of exactly that header. A legacy profile header is still accepted and reads
+    the saved `definition`."""
     headers = server.headers()
     for index, status, code in ((0, 403, "invalid_origin"), (1, 403, "invalid_csrf"),
                                 (2, 415, "json_content_type_required"), (3, 409, "conflict")):
@@ -407,11 +438,41 @@ def header_refusals(server, path, body):
     refused(server.post(path, body, 403, headers[:3] + ["X-Noko-Profile: team", "X-Noko-Profile: team"]),
             "invalid_profile")
     refused(server.post(path, body, 403, [headers[0], "X-Noko-CSRF: " + "0" * 64, *headers[2:]]), "invalid_csrf")
-    server.post(path, body, 200, headers[:3] + ["X-Riela-Profile: team"])
+    legacy = settings_checked(server.post(path, body, 200, headers[:3] + ["X-Riela-Profile: team"]))
+    check(definition["workflowId"] == "demo" and legacy == definition, "header profile: another reply")
     data = json.dumps(body).encode()
     status, _, reply = server.raw("POST", BASE + path, headers, data, host="example.test")
     check(status == 403, "bad host")
     refused(decoded(reply), "invalid_host")
+
+
+def framed(answer, status, code):
+    """A reply with `status` and exactly the refusal `code`."""
+    got, _, body = answer
+    check(got == status, f"framing: status {got}, wanted {status}")
+    refused(decoded(body), code)
+
+
+def framing_refusals(server, path, data, definition):
+    """A body that breaks its framing or a cap gets exactly that refusal. A
+    chunked or split body of `data` reads the saved `definition`."""
+    framed(server.raw("GET", BASE + "workflow-editor/runs/x", ["X-Noko-Profile: team"], b"x"),
+           400, "invalid_request_body")
+    head = "\r\n".join([f"POST {BASE}{path} HTTP/1.1", f"Host: 127.0.0.1:{server.port}", *server.headers()])
+    chunked = (head + "\r\nTransfer-Encoding: chunked\r\n\r\n").encode()
+    pieces = b"".join(b"%x\r\n%s\r\n" % (len(data[i:i + 7]), data[i:i + 7]) for i in range(0, len(data), 7))
+    status, _, reply = server.exchange(chunked + pieces + b"0\r\n\r\n")
+    check(status == 200, "chunked body")
+    check(settings_checked(decoded(reply)) == definition, "chunked body: another reply")
+    framed(server.exchange(chunked + pieces + b"0\r\n\r\nx"), 400, "invalid_request_body")
+    framed(server.exchange(chunked + b"zz\r\n"), 400, "invalid_request_body")
+    framed(server.exchange(chunked + b"200001\r\n"), 413, "body_too_large")
+    fixed = (head + f"\r\nContent-Length: {len(data)}\r\n\r\n").encode()
+    framed(server.exchange(fixed + data + b"x"), 400, "invalid_request_body")
+    framed(server.exchange(fixed + data[:5], finish=True), 400, "invalid_request_body")
+    over = (head + f"\r\nContent-Length: {EDITOR_BODY + 1}\r\n\r\n").encode()
+    framed(server.exchange(over), 413, "body_too_large")
+    server.split_definition(fixed, data, definition)
 
 
 def refusals(work, binary):
@@ -449,29 +510,13 @@ def refusals(work, binary):
                     b'{"sourceId":null,"view":"source"}', b'{"sourceId":"../x","view":"source"}',
                     json.dumps(body).encode() + b"{}", b'{"sourceId":"demo","view":"other"}'):
             server.post(path, bad, 400)
-        header_refusals(server, path, body)
+        header_refusals(server, path, body, definition)
         headers, data = server.headers(), json.dumps(body).encode()
         for near in (path + "?x=1", path + "/x", "workflow-editor/%64efinition"):
             check(server.raw("POST", BASE + near, headers, data)[0] == 404, near)
-        check(server.raw("GET", BASE + "workflow-editor/runs/x", ["X-Noko-Profile: team"], b"x")[0] == 400, "GET body")
         server.get("workflow-editor/runs/x", 404)
         check(server.raw("GET", BASE + "workflow-editor/runs/x", [])[0] == 409, "profile on GET")
-
-        head = "\r\n".join([f"POST {BASE}{path} HTTP/1.1", f"Host: 127.0.0.1:{server.port}", *headers])
-        chunked = (head + "\r\nTransfer-Encoding: chunked\r\n\r\n").encode()
-        pieces = b"".join(b"%x\r\n%s\r\n" % (len(data[i:i + 7]), data[i:i + 7]) for i in range(0, len(data), 7))
-        status, _, reply = server.exchange(chunked + pieces + b"0\r\n\r\n")
-        check(status == 200, "chunked body")
-        check(settings_checked(decoded(reply)) == definition, "chunked body: another reply")
-        check(server.exchange(chunked + pieces + b"0\r\n\r\nx")[0] == 400, "chunked surplus")
-        check(server.exchange(chunked + b"zz\r\n")[0] == 400, "malformed chunk")
-        check(server.exchange(chunked + b"200001\r\n")[0] == 413, "chunk over cap")
-        fixed = (head + f"\r\nContent-Length: {len(data)}\r\n\r\n").encode()
-        check(server.exchange(fixed + data + b"x")[0] == 400, "surplus")
-        check(server.exchange(fixed + data[:5], finish=True)[0] == 400, "truncated")
-        over = (head + f"\r\nContent-Length: {2 * 1024 * 1024 + 1}\r\n\r\n").encode()
-        check(server.exchange(over)[0] == 413, "length over cap")
-        server.split_definition(fixed, data, definition)
+        framing_refusals(server, path, data, definition)
         # A write route requires its mutation checks even without any browser header.
         copy_path = "workflows/sources/demo/editable-copy"
         for bare in ([], ["Content-Type: application/json"]):
@@ -553,14 +598,20 @@ def capacity(work, binary):
     f.source("demo", workflow("demo"))
     with Server(f, "--profile", "team", "--editor-root", str(f.projects), "--editor-write") as server:
         server.create("demo")
-        launches = [server.launch("demo") for _ in range(64)]
-        check(len({entry["sessionId"] for entry in launches}) == 64, "distinct sessions")
-        before = f.snapshot()
-        check(server.launch("demo", 503)["error"] == "unavailable", "capacity")
-        for entry in (launches[0], launches[-1]):
-            check(server.finish(entry) == "succeeded", "job kept at capacity")
-        check(f.snapshot() == before, "refused launch left residue")
+        at_capacity(server, f.snapshot)
         server.stop()
+
+
+def at_capacity(server, snapshot):
+    """64 jobs are admitted with distinct tokens, the next one is refused and
+    leaves the files as they are, and the first and last job are kept."""
+    launches = [server.launch("demo") for _ in range(64)]
+    distinct_tokens(launches)
+    before = snapshot()
+    check(server.launch("demo", 503)["error"] == "unavailable", "capacity")
+    for entry in (launches[0], launches[-1]):
+        check(server.finish(entry) == "succeeded", "job kept at capacity")
+    check(snapshot() == before, "refused launch left residue")
 
 
 def main():

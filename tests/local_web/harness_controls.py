@@ -16,6 +16,7 @@ import subprocess
 import time
 
 from owner import ANNOUNCEMENT_BYTES, BEARER, CONFLICT, CONFLICT_MESSAGE, HTTP, REPLY_BYTES, announced_port
+from owner import decode_reply
 
 
 def raised(call):
@@ -659,6 +660,22 @@ def editor_replies(cli):
             check(isinstance(raised(lambda: cli.routed(name, bad)), AssertionError), f"control: {name} took {bad}")
 
 
+def strict_documents(cli):
+    """The shared decoder takes no constant that JSON does not have, at any
+    depth, and says so without quoting the input."""
+    check = cli.check
+    refusal = "configuration reply is not one JSON document"
+    editor = b'{"workflowId":"demo","revision":"r","steps":[],"edges":[],"nodes":[],"extra":%s}'
+    for constant in (b"NaN", b"Infinity", b"-Infinity"):
+        for document in (constant, b'{"a":[%s]}' % constant, b'[[{"b":{"c":%s}}]]' % constant, editor % constant):
+            error = raised(lambda document=document: decode_reply(document))
+            check(isinstance(error, AssertionError) and str(error) == refusal,
+                  "control: a constant that is not JSON")
+    # The same names inside strings, and finite numbers, are ordinary JSON.
+    check(decode_reply(editor % b'["NaN","Infinity","-Infinity",-1.5,2e3,0]')["extra"]
+          == ["NaN", "Infinity", "-Infinity", -1.5, 2000.0, 0], "control: quoted constants and finite numbers")
+
+
 def command_verdicts(cli):
     """Help, usage, a probe without state and each refusal to start."""
     check = cli.check
@@ -832,6 +849,7 @@ def check_harness(cli, work):
     verdicts(cli)
     queued_snapshots(cli)
     editor_replies(cli)
+    strict_documents(cli)
     command_verdicts(cli)
     status_lines(cli)
     probe_requests(cli)

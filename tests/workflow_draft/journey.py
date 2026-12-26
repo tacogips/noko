@@ -9,6 +9,7 @@ credential or network. Only loopback is used. Each child is owned, bounded and
 reaped. Standard library only.
 """
 import contextlib
+import hashlib
 import http.client
 import io
 import json
@@ -343,6 +344,23 @@ def launched(server, source, revision):
     return wait(finished, "the launch")["state"]
 
 
+def draft_revision(source, document):
+    """SHA-256 over "source", the mounted profile, the source id and the
+    document, each after its length as 8 little-endian bytes."""
+    digest = hashlib.sha256()
+    for part in ("source", "team", source, document):
+        data = part.encode("utf-8", "surrogatepass")
+        digest.update(len(data).to_bytes(8, "little"))
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def submitted(value, text):
+    """The reply holds exactly the text that was submitted."""
+    check(value["document"] == text, "another document")
+    return value
+
+
 def success(value, source, state):
     check(list(value) == ["draftId", "sourceId", "state", "revision", "document", "issue", "reason", "editable"],
           "reply members")
@@ -351,10 +369,32 @@ def success(value, source, state):
     kept = state in ("ready", "rejected", "saved")
     check((value["revision"] is not None) == kept and (value["document"] is not None) == kept, "kept members")
     if kept:
-        check(re.fullmatch(r"[0-9a-f]{64}", value["revision"]), "revision")
+        check(isinstance(value["document"], str), "document text")
+        check(value["revision"] == draft_revision(source, value["document"]), "document revision")
     check((value["issue"] is not None) == (state == "rejected"), "issue member")
     check((value["reason"] is not None) == (state == "failed"), "reason member")
     return value
+
+
+def save_draft(server, kept):
+    """Saves the draft of the validated reply `kept`. The answer is that draft,
+    saved, with the same document and revision."""
+    value = server.act(kept["draftId"], "save", {"expectedRevision": kept["revision"]})
+    saved = submitted(success(value, kept["sourceId"], "saved"), kept["document"])
+    check(saved["revision"] == kept["revision"], "saved revision")
+    return saved
+
+
+def edit_and_save(f, server, ready, edited):
+    """Edits the ready draft `ready` to `edited`; its old revision no longer saves
+    and the new one writes exactly those bytes."""
+    changed = submitted(success(server.act(ready["draftId"], "edit",
+                                           {"expectedRevision": ready["revision"], "document": edited}),
+                                "report", "ready"), edited)
+    server.act(ready["draftId"], "save", {"expectedRevision": ready["revision"]}, 409)
+    saved = save_draft(server, changed)
+    check(f.source("report").read_bytes() == edited.encode(), "the saved bytes are the edited bytes")
+    return saved
 
 
 def describe_and_launch(f, server):
@@ -371,13 +411,7 @@ def describe_and_launch(f, server):
     check(any(DESCRIPTION in text and 'The "id" of this workflow is "report".' in text for text in sent),
           "the prompt holds the description and the source id", sent)
 
-    edited = literal("report", "edited by hand")
-    changed = success(server.act(ready["draftId"], "edit", {"expectedRevision": ready["revision"], "document": edited}),
-                      "report", "ready")
-    server.act(ready["draftId"], "save", {"expectedRevision": ready["revision"]}, 409)
-    saved = success(server.act(ready["draftId"], "save", {"expectedRevision": changed["revision"]}), "report", "saved")
-    check(f.source("report").read_bytes() == edited.encode(), "the saved bytes are the edited bytes")
-    check(saved["revision"] == changed["revision"], "saved revision")
+    saved = edit_and_save(f, server, ready, literal("report", "edited by hand"))
     server.post("workflows/sources/report/editable-copy", {"expectedRevision": saved["revision"]})
     copy = server.post("workflow-editor/definition", {"sourceId": "report", "view": "copy"})
     check(launched(server, "report", copy["revision"]) == "succeeded", "the saved workflow runs")
@@ -395,6 +429,19 @@ def describe_and_launch(f, server):
     server.act(named["draftId"], "discard", {})
 
 
+def repair_and_save(f, server, bad):
+    """The rejected draft `bad` of the source `prose` is not saved until an edit
+    repairs it."""
+    check(bad["document"] == "" and bad["issue"] == "the answer holds no single workflow document", "prose")
+    check(server.act(bad["draftId"], "save", {"expectedRevision": bad["revision"]}, 400)
+          == {"error": "unsupported_workflow"}, "a rejected draft is not saved")
+    repaired = submitted(success(server.act(bad["draftId"], "edit",
+                                            {"expectedRevision": bad["revision"], "document": literal("prose")}),
+                                 "prose", "ready"), literal("prose"))
+    save_draft(server, repaired)
+    check(f.source("prose").read_bytes() == literal("prose").encode(), "the repaired source")
+
+
 def answers(f, server):
     f.agent.say("Here it is:\n```json\n" + literal("fenced") + "\n```\n")
     ready = success(server.settled(server.start("fenced")["draftId"]), "fenced", "ready")
@@ -404,23 +451,17 @@ def answers(f, server):
     for name in ("r_1", "r-1"):
         f.agent.say(literal(name))
         kept = success(server.settled(server.start(name)["draftId"]), name, "ready")
-        server.act(kept["draftId"], "save", {"expectedRevision": kept["revision"]})
+        save_draft(server, kept)
         check(f.source(name).read_bytes() == literal(name).encode(), "a saved name", name)
 
     f.agent.say("I would rather talk about it.")
     bad = success(server.settled(server.start("prose")["draftId"]), "prose", "rejected")
-    check(bad["document"] == "" and bad["issue"] == "the answer holds no single workflow document", "prose")
-    check(server.act(bad["draftId"], "save", {"expectedRevision": bad["revision"]}, 400)
-          == {"error": "unsupported_workflow"}, "a rejected draft is not saved")
-    repaired = success(server.act(bad["draftId"], "edit",
-                                  {"expectedRevision": bad["revision"], "document": literal("prose")}), "prose", "ready")
-    server.act(bad["draftId"], "save", {"expectedRevision": repaired["revision"]})
-    check(f.source("prose").read_bytes() == literal("prose").encode(), "the repaired source")
+    repair_and_save(f, server, bad)
 
     f.agent.say(with_agent_step("agentic"))
     agentic = success(server.settled(server.start("agentic")["draftId"]), "agentic", "ready")
     check(agentic["editable"] is False, "an agent workflow is not editable")
-    saved = server.act(agentic["draftId"], "save", {"expectedRevision": agentic["revision"]})
+    saved = save_draft(server, agentic)
     server.post("workflows/sources/agentic/editable-copy", {"expectedRevision": saved["revision"]}, 400)
 
 
@@ -469,9 +510,13 @@ def stalled(f, server, source):
         # A discarded turn holds its slot until the listener has joined it.
         body = json.dumps({"sourceId": source, "description": DESCRIPTION}).encode()
         status, reply = server.raw("POST", BASE + DRAFTS, server.headers(), body)
-        check(status in (202, 503), f"start of a stalled turn: status {status}")
         value = decode_reply(reply)
-        return draft_id(value) if status == 202 else None
+        if status == 503:
+            # Only a full host is tried again.
+            check(value == {"error": "unavailable"}, "start of a stalled turn: another refusal")
+            return None
+        check(status == 202, f"start of a stalled turn: status {status}")
+        return draft_id(value)
     ident = wait(admission, "a free turn")
 
     def child():
@@ -729,28 +774,46 @@ def refused_start(f, args, run=subprocess.run):
                capture_output=True, timeout=PROCESS_LIMIT)
 
 
-def bad_options(work, binary):
-    f = Fixture(work, binary)
+def usage_cases(f):
+    """(arguments, the one line of standard error) of each refused `serve`."""
     exe = str(f.agent.exe)
     mount = f.mount(agent=False)
     agent = ["--editor-agent", "claude-code", "--editor-agent-executable", exe]
-    cases = [
-        f.mount(write=False),
-        [*mount, "--editor-agent", "claude-code"],
-        [*mount, "--editor-agent-executable", exe],
-        [*mount, "--editor-agent", "nobody", "--editor-agent-executable", exe],
-        [*mount, *agent, "--editor-agent", "codex"],
-        [*mount, *agent, "--editor-agent-model", "m", "--editor-agent-access", "everything"],
-        [*mount, *agent, "--editor-agent-model", "m", "--editor-agent-deadline-ms", "999"],
-        [*mount, "--editor-agent", "codex", "--editor-agent-executable", exe, "--editor-agent-model", "m",
-         "--editor-agent-home", str(f.home)],
+
+    def said(text):
+        return f"noko serve: error: {text}\n".encode()
+
+    return [
+        (f.mount(write=False), said("--editor-agent needs --editor-write")),
+        ([*mount, "--editor-agent", "claude-code"], said("--editor-agent needs --editor-agent-executable")),
+        ([*mount, "--editor-agent-executable", exe], said("the editor agent options need --editor-agent")),
+        ([*mount, "--editor-agent", "nobody", "--editor-agent-executable", exe], said("unknown --editor-agent")),
+        ([*mount, *agent, "--editor-agent", "codex"], said("duplicate editor agent option")),
+        ([*mount, *agent, "--editor-agent-model", "m", "--editor-agent-access", "everything"],
+         said("--editor-agent-access is read-only, workspace-write or danger-full-access")),
+        ([*mount, *agent, "--editor-agent-model", "m", "--editor-agent-deadline-ms", "999"],
+         said("--editor-agent-deadline-ms is 1000 to 86399000")),
+        ([*mount, "--editor-agent", "codex", "--editor-agent-executable", exe, "--editor-agent-model", "m",
+          "--editor-agent-home", str(f.home)], said("--editor-agent-home is only used by claude-code")),
         # No option model and no stored one.
-        [*mount, *agent],
+        ([*mount, *agent],
+         b"noko: error: model: claude-code needs a model: pass one, or run noko model refresh --route claude-code"
+         b" or noko model default set --route claude-code MODEL\n"),
     ]
-    for args in cases:
-        done = refused_start(f, args)
-        check(done.returncode == 2 and done.stdout == b"" and done.stderr, "a usage error", (args[4:], done))
-        check(not (f.home / ".noko").exists(), "a usage error created server state", args[4:])
+
+
+def usage_errors(f, run=subprocess.run):
+    """Each case exits 2 with its own line alone and leaves no server state."""
+    for at, (args, line) in enumerate(usage_cases(f)):
+        done = refused_start(f, args, run)
+        check(done.returncode == 2 and done.stdout == b"", f"usage case {at}: exit or output")
+        check(done.stderr == line, f"usage case {at}: another line")
+        check(not (f.home / ".noko").exists(), f"usage case {at}: server state")
+
+
+def bad_options(work, binary):
+    f = Fixture(work, binary)
+    usage_errors(f)
     check(not f.agent.launches(), "a usage error launched an agent")
 
 
