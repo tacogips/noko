@@ -138,6 +138,11 @@ LIMIT :: 10 * time.Second
 @(private = "file")
 STUCK_REPORT :: "noko-app fixture: a service thread did not stop, exiting before its owners end"
 
+// Printed by terminal_timeout_exits once its worker has entered, so that
+// verify:app-shell cannot take a timeout of another kind for the held one.
+@(private = "file")
+WORKER_HELD :: "noko-app fixture: the worker is held"
+
 @(private = "file")
 Held_Service :: struct {
 	arrive, entered, release: sync.Sema,
@@ -239,7 +244,8 @@ settle :: proc(t: ^testing.T, f: ^Fixture) {
 		if grace == 0 {grace = int(LIMIT / time.Millisecond)}
 		joined, released := appservice.shutdown_reported(f.s, grace)
 		if !joined {
-			fmt.eprintln(STUCK_REPORT)
+			// Each marker starts a line of its own, whatever the runner wrote.
+			fmt.eprint("\n" + STUCK_REPORT + "\n")
 			posix._exit(1)
 		}
 		f.s = nil
@@ -370,8 +376,8 @@ timeout_keeps_the_live_owner :: proc(t: ^testing.T) {
 }
 
 // The negative control of settle. It does nothing in a normal run: verify:
-// app-shell runs it alone with NOKO_APP_STUCK set and requires exit 1, the
-// report and no line from the deferred cleanup.
+// app-shell runs it alone with NOKO_APP_STUCK set and requires the held marker,
+// then the report, exit 1 and no line from the deferred cleanup.
 @(test)
 terminal_timeout_exits :: proc(t: ^testing.T) {
 	if posix.getenv("NOKO_APP_STUCK") == nil {return}
@@ -386,5 +392,6 @@ terminal_timeout_exits :: proc(t: ^testing.T) {
 	defer settle(t, &f) // lifetime: exits the process while held and signal are still borrowed
 	if !prepare(t, &f, folder) {return}
 	if !start(t, &f, &held, &signal) {return}
-	testing.expect(t, entered(&f, LIMIT), "the worker did not start")
+	if !testing.expect(t, entered(&f, LIMIT), "the worker did not start") {return}
+	fmt.eprint("\n" + WORKER_HELD + "\n")
 }

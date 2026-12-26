@@ -250,14 +250,6 @@ draw_panel :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, data
 }
 
 @(private)
-button :: proc(f: ^appshell.Frame, r: ui.Rect, t: appshell.Target, text: string, fill, ink: ui.Color) -> bool {
-	before := f.label_count
-	added := appshell.frame_target(f, r, t, fill)
-	appshell.frame_label(f, text, .Strong, r.left + 16, r.top + 21, r.width - 24, ink)
-	return added && f.label_count > before
-}
-
-@(private)
 draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	theme := v.theme
 	bar := appshell.bar_area(v.area)
@@ -299,11 +291,11 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	if newest_active(&data.detail) {
 		session := data.detail.runs[0].session
 		if session <= appshell.MAX_TARGET_KEY {
-			button(f, right, {KIND_STOP, session}, "Stop run", theme.pill, theme.ink_inverse)
+			_ = appshell.frame_button(f, right, {KIND_STOP, session}, "Stop run", 16, theme.pill, theme.ink_inverse)
 		}
 		return
 	}
-	button(f, right, {KIND_REMOVE, screenfence.key_make(data.stamp, index)}, "Remove", theme.pill, theme.ink_inverse)
+	_ = appshell.frame_button(f, right, {KIND_REMOVE, screenfence.key_make(data.stamp, index)}, "Remove", 16, theme.pill, theme.ink_inverse)
 }
 
 @(private)

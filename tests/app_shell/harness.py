@@ -341,6 +341,51 @@ def mutant(directory, define, value, package, expected):
     print(f"mutant {value} failed {', '.join(expected)} only", flush=True)
 
 
+# Forced exits. Two fixtures hold a worker past shutdown: their environment
+# switch, the line each prints once the worker is held and the report of the
+# exit that follows. The Odin tests state the same lines.
+STUCK = {
+    "appservice": ("NOKO_APPSERVICE_STUCK", "appservice fixture: the worker is held",
+                   "appservice fixture: a service thread did not stop, exiting before its owners end"),
+    "cmd/noko-app": ("NOKO_APP_STUCK", "noko-app fixture: the worker is held",
+                     "noko-app fixture: a service thread did not stop, exiting before its owners end"),
+}
+CLEANUP_RAN = "cleanup ran after a failed join"
+
+
+def require_forced_exit(package, stdout, stderr, returncode):
+    """A held worker, then the forced exit, before anything unwound: the held
+    line once, then the report once, exit 1 and no line of a deferred cleanup.
+    A report without a held worker shows nothing."""
+    _, held, report = STUCK[package]
+    lines = ANSI.sub("", stderr).split("\n")
+
+    def check(ok, what):
+        require(ok, f"{package}: {what}: exit {returncode}:\nstdout:\n{stdout[-4000:]}\nstderr:\n{stderr[-4000:]}")
+
+    check(returncode == 1, "the exit status")
+    check(lines.count(held) == 1, "the held line, exactly once")
+    check(lines.count(report) == 1, "the report, exactly once")
+    check(lines.index(held) < lines.index(report), "the report came before the worker was held")
+    others = [line for name, spoken in STUCK.items() if name != package for line in spoken[1:]]
+    check(not any(line in lines for line in others), "a line of the other fixture")
+    check(CLEANUP_RAN not in stdout and CLEANUP_RAN not in stderr, "a deferred cleanup ran")
+
+
+def forced_exit(package, directory, binary, run=subprocess.run):
+    """The kept test binary of `package` run again with its switch set, in the
+    empty folder `directory`."""
+    switch = STUCK[package][0]
+    r = run([str(Path(binary).resolve()), "-tests:terminal_timeout_exits"], cwd=directory,
+            env={**os.environ, "TMPDIR": str(directory), switch: "1"}, capture_output=True, timeout=PROCESS_LIMIT)
+    stdout, stderr = (stream.decode("utf-8", "replace") for stream in (r.stdout, r.stderr))
+    sys.stdout.write(stdout)
+    sys.stderr.write(stderr)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    require_forced_exit(package, stdout, stderr, r.returncode)
+
+
 # Files and pixels.
 
 def snapshot(root, skip=()):
@@ -476,6 +521,12 @@ def require_contained(driver, mode, directory, run=subprocess.run):
 
 if __name__ == "__main__":
     # usage: harness.py first-run <package> <count> <folder> <command>...
-    mode, package, count, directory, *command = sys.argv[1:]
-    require(mode == "first-run" and command, f"usage: {sys.argv[0]} first-run <package> <count> <folder> <command>...")
-    first_run(package, int(count), directory, command)
+    #        harness.py stuck <package> <folder> <binary>
+    mode, package, *rest = sys.argv[1:]
+    if mode == "stuck" and len(rest) == 2:
+        forced_exit(package, *rest)
+    else:
+        require(mode == "first-run" and len(rest) > 2,
+                f"usage: {sys.argv[0]} first-run <package> <count> <folder> <command>... | stuck <package> <folder> <binary>")
+        count, directory, *command = rest
+        first_run(package, int(count), directory, command)

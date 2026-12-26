@@ -472,6 +472,36 @@ stale_step_hits :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.run, u64(2))
 	testing.expect_value(t, step_targets(&r), 2)
 
+	// Events is chosen and the step rows are still in the scene: a click on one
+	// selects and asks nothing.
+	press(&r, 562, 82) // Events
+	press(&r, 600, 114)
+	testing.expect_value(t, s.tab, Tab.Events)
+	testing.expect_value(t, s.attempt, u64(0))
+	testing.expect_value(t, r.hub.queued, 0)
+	draw(t, &r)
+	press(&r, 466, 82) // Steps
+	draw(t, &r)
+	testing.expect_value(t, s.tab, Tab.Steps)
+	press(&r, 600, 114)
+	testing.expect_value(t, s.attempt, u64(1))
+	chosen, _ := show_key(2, 1)
+	testing.expect_value(t, finish(t, &r), chosen)
+	testing.expect_value(t, r.hub.queued, 0)
+	// Run 1 and back by the run list, for what follows: another run clears the
+	// step, and the list has the keys again.
+	press(&r, 300, 130) // run 1
+	finish(t, &r)
+	draw(t, &r)
+	press(&r, 300, 86) // run 2
+	finish(t, &r)
+	feed(t, &r)
+	draw(t, &r)
+	testing.expect_value(t, s.run, u64(2))
+	testing.expect_value(t, s.attempt, u64(0))
+	testing.expect_value(t, s.focus, Focus.Runs)
+	testing.expect_value(t, step_targets(&r), 2)
+
 	// Pressed on run 2, released on run 1 before anything is drawn.
 	appshell.shell_pointer(r.sh, {kind = .Down, x = 600, y = 114})
 	arrow(&r, window.KEY_DOWN)

@@ -183,14 +183,6 @@ draw_row :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, area: 
 }
 
 @(private)
-button :: proc(f: ^appshell.Frame, r: ui.Rect, t: appshell.Target, text: string, fill, ink: ui.Color) -> bool {
-	before := f.label_count
-	added := appshell.frame_target(f, r, t, fill)
-	appshell.frame_label(f, text, .Strong, r.left + 16, r.top + 21, r.width - 24, ink)
-	return added && f.label_count > before
-}
-
-@(private)
 draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	theme := v.theme
 	bar := appshell.bar_area(v.area)
@@ -229,7 +221,7 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	}
 	appshell.frame_label(f, line, .Body, x, baseline, right.left - x - 16, theme.ink)
 	if found && live(data.rows[index].state) && s.confirm.phase != .Sent && s.selected <= appshell.MAX_TARGET_KEY {
-		button(f, right, {KIND_CANCEL, s.selected}, "Cancel run", theme.pill, theme.ink_inverse)
+		_ = appshell.frame_button(f, right, {KIND_CANCEL, s.selected}, "Cancel run", 16, theme.pill, theme.ink_inverse)
 	}
 }
 

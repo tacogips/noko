@@ -252,7 +252,9 @@ def sent_before_display(states):
     """confirm.qnt: a confirmation sent the cancel of a live run whose prompt was
     not drawn. Arming clears `shown` and only the draw of the armed run sets it
     and makes Ready, so an undrawn send has shown 0 and a new Sent record. The
-    step before it left that run Armed, and the send is counted once."""
+    step before it left that run Armed. confirm.qnt emit keeps the live runs of a
+    confirmation and counts it and its send once, never more sends than
+    confirmations."""
     before, last = states[-2] if len(states) > 1 else {}, states[-1]
     record, event = last["c"], last["ev"]
     run = number(record["run"])
@@ -263,11 +265,14 @@ def sent_before_display(states):
         return False
     armed = before["c"]
     live = members(last["live"])
-    return (run in live and live <= {1, 2} and number(record["ticket"]) == 0 and number(event["run"]) == 0
+    prior_sends, prior_confirms = number(before["sends"]), number(before["confirms"])
+    return (run in live and live <= {1, 2} and live == members(before["live"])
+            and number(record["ticket"]) == 0 and number(event["run"]) == 0
             and number(event["ticket"]) == 0 and number(last["shown"]) == 0
             and armed["phase"] == "Armed" and number(armed["run"]) == run and number(armed["ticket"]) == 0
-            and number(before["shown"]) == 0 and before["bad"] is False and run in members(before["live"])
-            and number(last["sends"]) == number(before["sends"]) + 1)
+            and number(before["shown"]) == 0 and before["bad"] is False
+            and 0 <= prior_sends <= prior_confirms and number(last["sends"]) == prior_sends + 1
+            and number(last["confirms"]) == prior_confirms + 1)
 
 
 def model(confirm_replay, feed_replay, directory):

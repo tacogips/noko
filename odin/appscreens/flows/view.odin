@@ -332,12 +332,14 @@ installing :: proc(s: ^Screen_State) -> bool {
 	return s.install.key != 0
 }
 
-// The install ended once its outcome came and a newer result was published.
+// The install ended once its outcome came and a newer result was published with
+// both listings tried since. Until then no other install is admitted, so that
+// none takes the place of the listings still to be read.
 @(private)
 settle_install :: proc(s: ^Screen_State, v: ^appshell.View) {
 	if !installing(s) || !s.install.answered {return}
 	data, ok := data_of(v)
-	if ok && data.result.serial > s.install.serial {s.install = {}}
+	if ok && data.result.serial > s.install.serial && data.result.relisted {s.install = {}}
 }
 
 @(private)
@@ -480,8 +482,10 @@ draw_package :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, da
 	y += 8
 	sentence := ""
 	switch {
-	case installing(s) && s.install.key == p.key:
+	case installing(s) && s.install.key == p.key && data.result.serial <= s.install.serial:
 		sentence = fmt.bprintf(text[:], "Installing %s…", p.name)
+	case p.state == .Offered && installing(s) && s.install.key == p.key:
+		// The result is up and says it all: only the listings are still read.
 	case p.state == .Offered && installing(s):
 		// One install at a time: a button here could not do anything.
 		sentence = "Wait for the current install to finish."
@@ -575,9 +579,13 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool 
 	t := e.target
 	switch t.kind {
 	case KIND_WORKFLOW:
+		// A row stays in the scene until the next build: after a change of tab it
+		// is not on screen any more. Its own tab keeps clicks between builds.
+		if s.tab != .Workflows {return false}
 		data, ok := data_of(v)
 		return ok && select_workflow(s, v, t.key, clicked_index(s, v, data, .Workflows, t.key))
 	case KIND_PACKAGE:
+		if s.tab != .Packages {return false}
 		data, ok := data_of(v)
 		if !ok {return false}
 		changed := s.selected[.Packages] != t.key

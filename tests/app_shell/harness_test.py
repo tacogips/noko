@@ -500,6 +500,64 @@ class FirstRun(unittest.TestCase):
             self.first(err=clean, count=17)
 
 
+class ForcedExit(unittest.TestCase):
+    """harness.forced_exit over a stub: the worker was held, then the process
+    ended before anything unwound."""
+
+    def forced(self, package, err, code=1, out=""):
+        switch = harness.STUCK[package][0]
+        seen = []
+
+        def run(command, cwd=None, env=None, **options):
+            seen.append((command[1:], cwd, env["TMPDIR"], env[switch]))
+            binary(self, options)
+            return subprocess.CompletedProcess(command, code, out.encode(), err.encode())
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            try:
+                harness.forced_exit(package, "/fixture", "/suite-tests", run)
+            finally:
+                self.assertEqual(seen, [(["-tests:terminal_timeout_exits"], "/fixture", "/fixture", "1")])
+
+    def test_both_fixtures(self):
+        for package, other in (("appservice", "cmd/noko-app"), ("cmd/noko-app", "appservice")):
+            _, held, report = harness.STUCK[package]
+            _, other_held, other_report = harness.STUCK[other]
+            good = f"[INFO ] --- note\n\n{held}\n\n{report}\n"
+            with self.subTest(package):
+                self.forced(package, good)
+                self.forced(package, f"\x1b[2K\n{held}\n\n{report}\n")
+            # The withheld notification: the worker stays blocked, the wait ends
+            # and shutdown still reports and exits 1.
+            for what, err, code in (
+                    ("no held line", f"the thread did not reach its end\n{report}\n", 1),
+                    ("no report", f"{held}\n", 1),
+                    ("the report first", f"{report}\n{held}\n", 1),
+                    ("held twice", f"{held}\n{good}", 1),
+                    ("reported twice", f"{good}{report}\n", 1),
+                    ("the other's held line", f"{other_held}\n{report}\n", 1),
+                    ("the other's report", f"{held}\n{other_report}\n", 1),
+                    ("a line of the other too", f"{good}{other_held}\n", 1),
+                    ("a held line inside another", f"note {held}\n{report}\n", 1),
+                    ("a cleanup", good + harness.CLEANUP_RAN + "\n", 1),
+                    ("success", good, 0),
+                    ("a signal", good, -6)):
+                with self.subTest(package=package, what=what), self.assertRaises(AssertionError):
+                    self.forced(package, err, code)
+            with self.subTest(package=package, what="a cleanup on stdout"), self.assertRaises(AssertionError):
+                self.forced(package, good, out=harness.CLEANUP_RAN + "\n")
+
+    def test_the_fixtures_say_these_lines(self):
+        sources = {"appservice": "appservice/appservice_test.odin", "cmd/noko-app": "cmd/noko-app/cleanup_darwin_test.odin"}
+        self.assertEqual(sorted(sources), sorted(harness.STUCK))
+        for package, path in sources.items():
+            switch, held, report = harness.STUCK[package]
+            text = (ROOT / "odin" / path).read_text()
+            for spelled in (switch, f'"{held}"', f'"{report}"', f'"{harness.CLEANUP_RAN}"'):
+                with self.subTest(package=package, spelled=spelled):
+                    self.assertIn(spelled, text)
+
+
 class Recipes(unittest.TestCase):
     """The mise tasks compile each package once, keep the binary and hand the
     matching mode's folder to the controls."""
@@ -539,8 +597,9 @@ class Recipes(unittest.TestCase):
                                  [(package, COUNTS[package]) for package in packages])
         self.assertEqual(sorted(sum(inventories.values(), [])), sorted(COUNTS))
         # The run that must exit 1 stays its own, outside the reader.
-        self.assertIn("NOKO_APPSERVICE_STUCK=1", tasks["verify:app-shell"]["run"])
-        self.assertIn("NOKO_APP_STUCK=1", tasks["verify:app-shell"]["run"])
+        shell = tasks["verify:app-shell"]["run"]
+        self.assertIn('[ "$package" = appservice ] || [ "$package" = cmd/noko-app ]; then\n', shell)
+        self.assertIn('python -B tests/app_shell/harness.py stuck "$package" "$fixture" "$d/$mode/$label-tests"\n', shell)
 
     def test_counts(self):
         text = (ROOT / "mise.toml").read_text()

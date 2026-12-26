@@ -1659,6 +1659,24 @@ one_show_at_a_time :: proc(t: ^testing.T) {
 	if !feed(t, &r) {return}
 	testing.expect_value(t, r.hub.queued, 0)
 	shown(t, &r, b)
+
+	// Packages is chosen and the Workflows rows are still in the scene: a click on
+	// another of them selects and asks nothing. It does after Workflows returns.
+	if !draw(t, &r) {return}
+	hidden, hidden_at := state_of(&r).selected[.Workflows], state_of(&r).at[.Workflows]
+	press(&r, 1304, 32) // Packages
+	press(&r, LIST_X, 86) // a, of the Workflows frame
+	testing.expect_value(t, state_of(&r).selected[.Workflows], hidden)
+	testing.expect_value(t, state_of(&r).at[.Workflows], hidden_at)
+	testing.expect_value(t, r.hub.queued, 0)
+	if !draw(t, &r) {return}
+	press(&r, 1176, 32) // Workflows
+	if !draw(t, &r) {return}
+	press(&r, LIST_X, 86)
+	testing.expect(t, state_of(&r).selected[.Workflows] != hidden)
+	testing.expect_value(t, r.hub.queued, 1)
+	if !work(t, &r) {return}
+	if !feed(t, &r) {return}
 }
 
 @(private = "file")
@@ -1742,6 +1760,22 @@ retry_hides_refusal :: proc(t: ^testing.T) -> bool {
 	defer rig_close(&r)
 	if !feed(t, &r) || !draw(t, &r) {return false}
 	press(&r, 1304, 32) // Packages
+	if !draw(t, &r) {return false}
+	press(&r, LIST_X, 86) // app
+	if !draw(t, &r) {return false}
+	// Workflows is chosen and the package rows are still in the scene: a click on
+	// another of them selects nothing. It does after Packages returns.
+	app, app_at := state_of(&r).selected[.Packages], state_of(&r).at[.Packages]
+	press(&r, 1176, 32) // Workflows
+	press(&r, LIST_X, 130) // zed, of the Packages frame
+	testing.expect_value(t, state_of(&r).selected[.Packages], app)
+	testing.expect_value(t, state_of(&r).at[.Packages], app_at)
+	testing.expect_value(t, r.hub.queued, 0)
+	if !draw(t, &r) {return false}
+	press(&r, 1304, 32) // Packages
+	if !draw(t, &r) {return false}
+	press(&r, LIST_X, 130)
+	testing.expect(t, state_of(&r).selected[.Packages] != app)
 	if !draw(t, &r) {return false}
 	press(&r, LIST_X, 86) // app
 	if !draw(t, &r) {return false}
@@ -1897,6 +1931,7 @@ warning_has_its_line :: proc(t: ^testing.T) -> bool {
 @(test)
 install_by_click :: proc(t: ^testing.T) {
 	if !retry_hides_refusal(t) || !warning_has_its_line(t) {return}
+	if !listings_close_install(t, true) || !listings_close_install(t, false) {return}
 	f := Fake{listings = #partial {.Offered = OFFER_APP}, report = REPORT_ONE, installs_change_installed = true}
 	defer fake_done(&f)
 	r: Rig
@@ -1971,6 +2006,58 @@ install_by_click :: proc(t: ^testing.T) {
 	testing.expect(t, drawn(&r, "Run it with: noko package run app --scope user"))
 	testing.expect(t, !drawn(&r, "Installing app…"))
 	testing.expect_value(t, f.installs, 1)
+}
+
+// The install stays the only one until both listings were tried since it, however
+// its outcome and the publication of the first listing arrive.
+@(private = "file")
+listings_close_install :: proc(t: ^testing.T, outcome_first: bool) -> bool {
+	BOTH :: `{"packages":[{"name":"app","directory":"app","kind":"workflow","version":"1.0.0"},{"name":"zed","directory":"zed","kind":"workflow","version":"1.0.0"}]}`
+	f := Fake{listings = #partial {.Offered = BOTH}, report = REPORT_ONE, installs_change_installed = true}
+	defer fake_done(&f)
+	r: Rig
+	if !rig_open(t, &r, &f) {return false}
+	defer rig_close(&r)
+	if !feed(t, &r) || !draw(t, &r) {return false}
+	press(&r, 1304, 32) // Packages
+	if !draw(t, &r) {return false}
+	press(&r, LIST_X, 86) // app
+	if !draw(t, &r) {return false}
+	press(&r, 600, 144)
+	testing.expect_value(t, r.hub.queued, 1)
+	action, begun := appmodel.hub_begin_action(r.hub)
+	if !testing.expect(t, begun, "no action is queued") {return false}
+	code := reader_act(r.reader, action)
+	if outcome_first {
+		appmodel.hub_finish_action(r.hub, action, code)
+		turn(&r)
+	}
+	// The changed Installed rows alone: Offered was not read yet.
+	offered := f.calls[.Offered]
+	status, acquired := try_complete(&r)
+	if !testing.expect(t, acquired && status == .More, "the first listing was not published alone") {return false}
+	turn(&r)
+	if !outcome_first {
+		appmodel.hub_finish_action(r.hub, action, code)
+		turn(&r)
+	}
+	testing.expect_value(t, f.calls[.Offered], offered)
+	if !draw(t, &r) {return false}
+	testing.expect_value(t, times_drawn(&r, "Installed app 1.0.0."), 1)
+	testing.expect(t, !drawn(&r, "Installing app\u2026"))
+	press(&r, LIST_X, 130) // zed
+	if !draw(t, &r) {return false}
+	testing.expect(t, drawn(&r, "Wait for the current install to finish."))
+	testing.expect_value(t, install_targets(&r), 0)
+	press(&r, 600, 144)
+	testing.expect_value(t, r.hub.queued, 0)
+	// Both listings were tried: one more install is admitted.
+	if !feed(t, &r) || !draw(t, &r) {return false}
+	testing.expect_value(t, f.calls[.Offered], offered + 1)
+	testing.expect_value(t, install_targets(&r), 1)
+	press(&r, 600, 144)
+	testing.expect_value(t, r.hub.queued, 1)
+	return work(t, &r)
 }
 
 // Publishes a workflow "demo" with this graph, as the worker would. graph_row is
@@ -3326,6 +3413,119 @@ refusal_is_remembered :: proc(t: ^testing.T, home: string) -> bool {
 	return testing.expect_value(t, n.opens, opens + 2)
 }
 
+// A rollback that failed: the catalog reports success, has already released the
+// result and has quarantined the owner. The inert results here trap a use: an
+// entry longer than its storage, and an allocator that counts releases.
+@(private = "file")
+dangling_entries: [1]catalog.Page_Entry = {{id_len = 1 << 30, sequence = 7}}
+@(private = "file")
+dangling_source: [4]u8
+@(private = "file")
+dangling_releases: int
+
+@(private = "file")
+dangling_allocator :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	dangling_releases += 1
+	return nil, nil
+}
+
+@(private = "file")
+quarantined_page :: proc(o: ^catalog.Owner, q: catalog.Query, a: mem.Allocator) -> (catalog.Reply, catalog.Error) {
+	o.quarantined = true
+	return {entries = dangling_entries[:], count = 1, allocator = {procedure = dangling_allocator}}, .None
+}
+
+@(private = "file")
+quarantined_detail :: proc(o: ^catalog.Owner, id: string, a: mem.Allocator) -> (catalog.Detail, catalog.Error) {
+	o.quarantined = true
+	return {bytes = dangling_source[:], sequence = 7, active = true, allocator = {procedure = dangling_allocator}}, .None
+}
+
+@(private = "file")
+quarantined_head :: proc(o: ^catalog.Owner, id: string, a: mem.Allocator) -> (catalog.Registry_Detail, catalog.Error) {
+	o.quarantined = true
+	return {head = {sequence = 7, active = true}}, .None
+}
+
+@(private = "file")
+quarantined_absent_head :: proc(o: ^catalog.Owner, id: string, a: mem.Allocator) -> (catalog.Registry_Detail, catalog.Error) {
+	o.quarantined = true
+	return {}, .Missing
+}
+
+// A primary error keeps its own words.
+@(private = "file")
+quarantined_missing_detail :: proc(o: ^catalog.Owner, id: string, a: mem.Allocator) -> (catalog.Detail, catalog.Error) {
+	o.quarantined = true
+	return {}, .Missing
+}
+
+// One read on each path, with a close that works and one that is busy. Each run
+// closes the owner once and each folder once.
+@(private = "file")
+quarantined_reads_refused :: proc(t: ^testing.T, home: string) -> bool {
+	defer refusal = .None
+	n: Native
+	if !watched_open(t, &n, home) {return false}
+	defer native_close(&n)
+	n.reads = {page = quarantined_page, detail = quarantined_detail, head = quarantined_head}
+	store := native_store(&n)
+	scratch: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&scratch) == nil) {return false}
+	defer virtual.arena_destroy(&scratch)
+	a := virtual.arena_allocator(&scratch)
+	dangling_releases, release_n, fail_release = 0, 0, -1
+	CANNOT :: "The workflow catalog cannot be read."
+	STEPS :: "The steps of this workflow cannot be read."
+
+	for busy in ([2]bool{false, true}) {
+		for path in 0 ..< 5 {
+			refusal = .Busy if busy else .None
+			closes, released, opens := close_calls, release_n, n.opens
+			want := CANNOT
+			problem: string
+			switch path {
+			case 0:
+				found: []Found
+				found, problem = store.workflows(store.user, a)
+				testing.expect_value(t, len(found), 0)
+			case 1:
+				def: Definition
+				def, problem = store.definition(store.user, "daily", a)
+				want = STEPS
+				testing.expect(t, len(def.bytes) == 0 && def.sequence == 0 && !def.active)
+			case 2, 3:
+				n.reads.head = quarantined_head if path == 2 else quarantined_absent_head
+				now: Activation
+				now, problem = store.activation(store.user, "daily", a)
+				testing.expect_value(t, now, Activation{})
+			case 4:
+				n.reads.detail = quarantined_missing_detail
+				def: Definition
+				def, problem = store.definition(store.user, "daily", a)
+				want = "This workflow is no longer registered."
+				testing.expect_value(t, len(def.bytes), 0)
+				n.reads.detail = quarantined_detail
+			}
+			said := strings.concatenate({want, " ", CLOSE_REFUSED}, context.temp_allocator) or_else ""
+			testing.expect_value(t, problem, said if busy else want)
+			testing.expect_value(t, dangling_releases, 0)
+			testing.expect_value(t, close_calls, closes + 1)
+			testing.expect_value(t, n.opens, opens + 1)
+			if busy {
+				testing.expect_value(t, release_n, released)
+				if !testing.expect_value(t, n.held, Held.Refused) {return false}
+				refusal = .None
+				testing.expect_value(t, release_kept(&n), "")
+			}
+			testing.expect_value(t, n.held, Held.None)
+			testing.expect_value(t, release_n, released + 2)
+			free_all(a)
+		}
+	}
+	return testing.expect_value(t, release_errors, 0)
+}
+
 @(test)
 catalog_close_is_held :: proc(t: ^testing.T) {
 	home, made := catalog_home(t)
@@ -3337,6 +3537,7 @@ catalog_close_is_held :: proc(t: ^testing.T) {
 	if !detail_close_refused(t, home) || !activation_close_refused(t, home) || !shutdown_closes_held(t, home) {return}
 	if !folder_close_reported(t, home) || !partial_open_reported(t) {return}
 	if !diagnosis_keeps_both(t, home) || !refusal_is_remembered(t, home) {return}
+	if !quarantined_reads_refused(t, home) {return}
 
 	n: Native
 	if !watched_open(t, &n, home) {return}

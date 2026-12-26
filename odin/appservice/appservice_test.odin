@@ -167,6 +167,11 @@ gate_wait :: proc(data: rawptr) {
 @(private = "file")
 STUCK_REPORT :: "appservice fixture: a service thread did not stop, exiting before its owners end"
 
+// Printed by terminal_timeout_exits once its thread has reached the gate, so
+// that verify:app-shell cannot take a timeout of another kind for the held one.
+@(private = "file")
+WORKER_HELD :: "appservice fixture: the worker is held"
+
 // One supervisor of a test with what its threads borrow. Every test defers
 // settle in the scope that owns the probes and the gate, after erase.
 @(private = "file")
@@ -232,7 +237,8 @@ settle :: proc(r: ^Rig) {
 	grace := r.grace_ms
 	if grace == 0 {grace = int(LIMIT / time.Millisecond)}
 	if !shutdown(r.s, grace) {
-		fmt.eprintln(STUCK_REPORT)
+		// Each marker starts a line of its own, whatever the runner wrote.
+		fmt.eprint("\n" + STUCK_REPORT + "\n")
 		posix._exit(1)
 	}
 	r.s = nil
@@ -584,8 +590,8 @@ held_thread_is_joined_before_cleanup :: proc(t: ^testing.T) {
 }
 
 // The negative control of settle. It does nothing in a normal run: verify:
-// app-shell runs it alone with NOKO_APPSERVICE_STUCK set and requires exit 1,
-// the report and no line from the deferred cleanup.
+// app-shell runs it alone with NOKO_APPSERVICE_STUCK set and requires the held
+// marker, then the report, exit 1 and no line from the deferred cleanup.
 @(test)
 terminal_timeout_exits :: proc(t: ^testing.T) {
 	if os.get_env("NOKO_APPSERVICE_STUCK", context.temp_allocator) == "" {return}
@@ -598,7 +604,8 @@ terminal_timeout_exits :: proc(t: ^testing.T) {
 	r.gate = &gate
 	r.s.gate, r.s.gate_data = gate_wait, &gate
 	if !start_in(t, &r, service(&p, "one", .Never)) {return}
-	testing.expect(t, sync.sema_wait_with_timeout(&gate.reached, LIMIT), "the thread did not reach its end")
+	if !testing.expect(t, sync.sema_wait_with_timeout(&gate.reached, LIMIT), "the thread did not reach its end") {return}
+	fmt.eprint("\n" + WORKER_HELD + "\n")
 }
 
 // A folder that is already there belongs to someone else: the fixture refuses

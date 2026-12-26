@@ -6368,24 +6368,10 @@ for mode in $check_modes; do
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
     # The mutation controls, and appservice below, run the kept binary again.
     python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
-    if [ "$package" = appservice ]; then
+    if [ "$package" = appservice ] || [ "$package" = cmd/noko-app ]; then
       # A join that fails ends the process before any owner is unwound or erased.
       fixture=$(mktemp -d "$d/$mode/stuck.XXXXXXXX")
-      status=0
-      out=$(cd "$fixture" && TMPDIR="$fixture" NOKO_APPSERVICE_STUCK=1 "$d/$mode/$label-tests" -tests:terminal_timeout_exits 2>&1) || status=$?
-      echo "$out"
-      [ "$status" -eq 1 ]
-      echo "$out" | grep -q "a service thread did not stop"
-      if echo "$out" | grep -q "cleanup ran after a failed join"; then exit 1; fi
-    fi
-    if [ "$package" = cmd/noko-app ]; then
-      fixture=$(mktemp -d "$d/$mode/stuck.XXXXXXXX")
-      status=0
-      out=$(cd "$fixture" && TMPDIR="$fixture" NOKO_APP_STUCK=1 "$d/$mode/$label-tests" -tests:terminal_timeout_exits 2>&1) || status=$?
-      echo "$out"
-      [ "$status" -eq 1 ]
-      echo "$out" | grep -q "noko-app fixture: a service thread did not stop"
-      if echo "$out" | grep -q "cleanup ran after a failed join"; then exit 1; fi
+      python -B tests/app_shell/harness.py stuck "$package" "$fixture" "$d/$mode/$label-tests"
     fi
   done
   odin build tests/app_shell/driver -vet -o:"$mode" -out:"$d/$mode/driver"

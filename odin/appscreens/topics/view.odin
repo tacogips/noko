@@ -114,15 +114,6 @@ agent_by_key :: proc(data: ^Data, key: u64) -> (int, bool) {
 	return 0, false
 }
 
-// The latest data shows the agent as one that can be cancelled.
-@(private)
-is_live :: proc(v: ^appshell.View, key: u64) -> bool {
-	data, ok := data_of(v)
-	if !ok {return false}
-	i, found := agent_by_key(data, key)
-	return found && can_cancel(&data.agents[i])
-}
-
 @(private)
 selected_row :: proc(s: ^Screen_State, data: ^Data) -> (^Topic_Row, bool) {
 	if s.topic_index < 0 || s.topic_index >= len(data.topics) {return nil, false}
@@ -225,12 +216,35 @@ CANCEL_FIXED :: "Cancel the  task of  (agent )?"
 @(private)
 REFUSED_POST :: "Too many requests are waiting. Try again."
 
+// The agent on the picked line of the selected topic, when it can be cancelled.
+// It is found by the index of that line, never by a scan of all agents.
+@(private)
+cancel_target :: proc(s: ^Screen_State, data: ^Data, key: u64) -> (^Agent_Row, bool) {
+	if s.picked.kind != .Agent || s.picked.key != key {return nil, false}
+	row, selected := selected_row(s, data)
+	if !selected || row.key != s.topic || s.picked_line < 0 || s.picked_line >= len(row.lines) {return nil, false}
+	line := row.lines[s.picked_line]
+	if line.kind != .Agent {return nil, false}
+	agent := &data.agents[line.value]
+	if agent.key != key || int(agent.topic) != s.topic_index || !can_cancel(agent) {return nil, false}
+	return agent, true
+}
+
+// The latest data still shows, in the selected topic, the task the question names.
+@(private)
+still_asked :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
+	data, ok := data_of(v)
+	if !ok {return false}
+	agent, found := cancel_target(s, data, s.confirm.run)
+	return found && agent.id == string(s.agent_id[:s.agent_id_n])
+}
+
 @(private)
 confirm_yes :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
 	// Only the prompt that is on screen now may be answered.
 	if s.prompt_drawn != s.confirm.run || !appshell.view_presented(v) {return false}
 	run := s.confirm.run
-	changed, send := step(s, {kind = .Confirm, live = is_live(v, run)})
+	changed, send := step(s, {kind = .Confirm, live = still_asked(s, v)})
 	if send {
 		ticket, ok := appshell.view_post(v, VERB_CANCEL, run)
 		if ok {
@@ -246,16 +260,10 @@ confirm_yes :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
 @(private)
 arm :: proc(s: ^Screen_State, v: ^appshell.View, key: u64) -> bool {
 	data, ok := data_of(v)
-	if !ok || s.picked.kind != .Agent || s.picked.key != key {return false}
-	// The picked line of the selected topic, not any agent with this key.
-	row, selected := selected_row(s, data)
-	if !selected || row.key != s.topic || s.picked_line < 0 || s.picked_line >= len(row.lines) {return false}
-	line := row.lines[s.picked_line]
-	if line.kind != .Agent {return false}
-	agent := &data.agents[line.value]
-	if agent.key != key || int(agent.topic) != s.topic_index || !can_cancel(agent) {return false}
-	title := "-"
-	if agent.topic >= 0 {title = data.topics[agent.topic].title}
+	if !ok {return false}
+	agent, eligible := cancel_target(s, data, key)
+	if !eligible {return false}
+	title := data.topics[agent.topic].title
 	// Nothing is asked about a task that cannot be named whole.
 	name := delegate.agent_name(agent.agent)
 	if len(agent.id) > len(s.agent_id) || len(CANCEL_FIXED) + len(name) + len(title) + len(agent.id) > len(s.prompt) {
@@ -461,7 +469,7 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 		return key_down(s, v, e)
 	case .Data:
 		if data, ok := data_of(v); ok {resolve(s, data)}
-		if armed(s) && !is_live(v, s.confirm.run) {step(s, {kind = .Data})}
+		if armed(s) && !still_asked(s, v) {step(s, {kind = .Data})}
 		return true
 	case .Outcome:
 		if s.edit_ticket != 0 && e.outcome.ticket == s.edit_ticket {

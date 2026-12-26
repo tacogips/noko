@@ -30,12 +30,52 @@ NARROW_YES_X :: 346.0
 @(private)
 ADVICE :: "Enlarge the window to confirm."
 
+// The most targets a bar may hold here.
+MOST_BAR_TARGETS :: 8
+
+@(private)
+bar_top :: proc(sh: ^appshell.Shell) -> f32 {
+	return appshell.bar_area({0, 0, 0, f32(sh.height)}).top
+}
+
+// The kinds of the screen's targets that reach the bar of the frame on screen,
+// one for each target, the sidebar's left out. False when they do not fit out.
+bar_targets :: proc(sh: ^appshell.Shell, out: []u8) -> (n: int, fits: bool) {
+	top := bar_top(sh)
+	for command in ui.window_commands(&sh.scene) {
+		if command.kind != .Target || command.clip.empty || command.clip.b.x0 <= 0 {continue}
+		if min(command.rect.top + command.rect.height, command.clip.b.y1) <= top {continue}
+		if n == len(out) {return n, false}
+		out[n] = u8(u64(command.id) >> 56)
+		n += 1
+	}
+	return n, true
+}
+
+// True when seen and wanted name the same kinds the same number of times: each
+// wanted kind takes one target of its own.
+one_each :: proc(seen, wanted: []u8) -> bool {
+	if len(seen) != len(wanted) || len(seen) > MOST_BAR_TARGETS {return false}
+	taken: [MOST_BAR_TARGETS]bool
+	for kind in wanted {
+		found := false
+		for other, i in seen {
+			if other == kind && !taken[i] {
+				taken[i], found = true, true
+				break
+			}
+		}
+		if !found {return false}
+	}
+	return true
+}
+
 // True when the screen's labels that reach the bar are exactly texts, once each,
-// and every target of the screen that reaches it answers the prompt (its kind is
-// in answers). The sidebar is the shell's own and is left out. texts holds at
-// most 8 different strings.
+// and the screen's targets that reach it are one for each kind of answers. The
+// sidebar is the shell's own and is left out. texts holds at most 8 different
+// strings.
 alone :: proc(sh: ^appshell.Shell, texts: []string, answers: []u8) -> bool {
-	top := appshell.bar_area({0, 0, 0, f32(sh.height)}).top
+	top := bar_top(sh)
 	seen: [8]bool
 	if len(texts) > len(seen) {return false}
 	for label in sh.frame.labels[:sh.frame.label_count] {
@@ -52,20 +92,12 @@ alone :: proc(sh: ^appshell.Shell, texts: []string, answers: []u8) -> bool {
 	for present in seen[:len(texts)] {
 		if !present {return false}
 	}
-	for command in ui.window_commands(&sh.scene) {
-		if command.kind != .Target || command.clip.empty || command.clip.b.x0 <= 0 {continue}
-		if min(command.rect.top + command.rect.height, command.clip.b.y1) <= top {continue}
-		kind := u8(u64(command.id) >> 56)
-		found := false
-		for answer in answers {
-			if kind == answer {found = true}
-		}
-		if !found {return false}
-	}
-	return true
+	kinds: [MOST_BAR_TARGETS]u8
+	n, fits := bar_targets(sh, kinds[:])
+	return fits && one_each(kinds[:n], answers)
 }
 
-@(private)
+// A frame of this size. False when it could not be captured.
 draw :: proc(sh: ^appshell.Shell, height: f64, width: f64 = 1380) -> bool {
 	pixels, err := appshell.shell_capture(sh, width, height, 1)
 	paint.release(&pixels)

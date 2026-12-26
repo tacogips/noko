@@ -566,7 +566,9 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 		changed = select_run(s, t.key) || s.focus != .Runs
 		s.focus = .Runs
 	case KIND_STEP:
-		// Only a step of the run that is both chosen and held.
+		// Only a step of the run that is both chosen and held, and only while the
+		// steps are shown: a step row stays in the scene until the next build.
+		if s.tab != .Steps {return false}
 		run, attempt := show_parts(t.key)
 		data, ok := timeline_of(v)
 		if !ok || run != s.run || data.run != run || attempt_at(s, v, data, attempt) < 0 {return false}

@@ -447,6 +447,44 @@ cancel_flow :: proc(t: ^testing.T) {
 	action, action_ok := answered(t, &r, .Done)
 	if !action_ok {return}
 	testing.expect_value(t, action.key, key_of("agent-1"))
+
+	// A reorder within the topic keeps the question; lines are header, agent-2,
+	// agent-1.
+	draw(t, &r)
+	press(&r, LINE_X, line_y(1))
+	draw(t, &r)
+	press(&r, RIGHT_X, BAR_Y)
+	draw(t, &r)
+	f.agents[0], f.agents[1] = f.agents[1], f.agents[0]
+	if !fed(t, &r, full = true) {return}
+	draw(t, &r)
+	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Ready)
+	testing.expect(t, drawn(&r, ASK_ONE))
+	// The same working ID now belongs to zeta: the question of side goes, and
+	// neither Return nor a click where Yes was asks for anything.
+	f.agents[1].topic = "topic:zeta"
+	if !fed(t, &r, full = true) {return}
+	draw(t, &r)
+	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
+	testing.expect(t, !drawn(&r, ASK_ONE))
+	key(&r, window.KEY_RETURN)
+	press(&r, LEFT_X, BAR_Y)
+	testing.expect_value(t, r.hub.queued, 0)
+	// A fresh selection on zeta cancels once.
+	draw(t, &r)
+	press(&r, 300, 64 + 44 + 22)
+	draw(t, &r)
+	press(&r, LINE_X, line_y(1))
+	draw(t, &r)
+	press(&r, RIGHT_X, BAR_Y)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Cancel the codex task of zeta (agent agent-1)?"))
+	press(&r, LEFT_X, BAR_Y)
+	testing.expect_value(t, r.hub.queued, 1)
+	moved, moved_ok := answered(t, &r, .Done)
+	if !moved_ok {return}
+	testing.expect_value(t, moved.key, key_of("agent-1"))
+	testing.expect_value(t, r.hub.queued, 0)
 }
 
 @(test)

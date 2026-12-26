@@ -86,9 +86,32 @@ def nothing_delivered(last):
     return last["known"] is True and shell.number(last["sent"]) == 0
 
 
+def appended(before, last):
+    """follow.qnt post as a step: `last` is `before` with one request appended,
+    for what was wanted under the next ticket, which is consumed. The answers,
+    the target, the opening of the source and the inputs of isDue are kept. The
+    key asked before may be another. Integers are compared as read."""
+    if not before:
+        return False
+    (queued, answered), (now, delivered) = requests(before), requests(last)
+    if None in queued + answered + now + delivered:
+        return False
+    flags = ("ready", "opened", "held", "known")
+    if any(type(state[name]) is not bool for state in (before, last) for name in flags):
+        return False
+    issued = shell.number(before["nextTicket"])
+    return (list(zip(now, queued_keys(last)))
+            == list(zip(queued, queued_keys(before))) + [(issued, shell.number(before["wanted"]))]
+            and delivered == answered
+            and [entry["ok"] for entry in last["answers"]] == [entry["ok"] for entry in before["answers"]]
+            and all(before[name] is last[name] for name in flags)
+            and all(shell.number(before[name]) == shell.number(last[name]) for name in ("target", "wanted", "sent"))
+            and shell.number(last["nextTicket"]) == issued + 1)
+
+
 def second_request(states):
     """follow.qnt: a post while a request is open, queued or already answered."""
-    last = states[-1]
+    before, last = states[-2] if len(states) > 1 else {}, states[-1]
     queued, answered = requests(last)
     if (last["lastAction"] != "post" or not queued or len(queued + answered) != 2
             or None in queued + answered):
@@ -98,17 +121,20 @@ def second_request(states):
     older = (answered or queued)[0]
     # While ticket 1 is open nothing was delivered: known is true and sent is 0,
     # so no post had key 0.
-    return (queued[-1] == older + 1 and (older > 1 or (nothing_delivered(last) and 0 not in queued_keys(last)))
+    return (appended(before, last) and shell.number(before["ticket"]) == older
+            and queued[-1] == older + 1 and (older > 1 or (nothing_delivered(last) and 0 not in queued_keys(last)))
             # The source was open: the other broken rule is the one that posts before.
             and last["ready"] is True and last["opened"] is True and posted(last, queued[-1]))
 
 
 def posted_before_open(states):
     """follow.qnt: a post that queued a request before the source was open. It is
-    the first violation, so it is ticket 1, and key 0 is not due before it."""
-    last = states[-1]
+    the first violation, so it is ticket 1, and key 0 is not due before it. No
+    ticket was open."""
+    before, last = states[-2] if len(states) > 1 else {}, states[-1]
     queued, answered = requests(last)
-    return (last["lastAction"] == "post" and last["ready"] is False and last["opened"] is False
+    return (appended(before, last) and shell.number(before["ticket"]) == 0
+            and last["lastAction"] == "post" and last["ready"] is False and last["opened"] is False
             and queued == [1] and answered == [] and nothing_delivered(last)
             and queued_keys(last) != [0] and posted(last, 1))
 

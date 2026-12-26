@@ -74,6 +74,33 @@ Refusal :: struct {
 	text_n: int,
 }
 
+// The three reads of an open catalog. A failed rollback quarantines the owner
+// after the result was already taken, so a success of any of them counts only
+// while the owner is not quarantined.
+@(private)
+Catalog_Reads :: struct {
+	page:   proc(o: ^catalog.Owner, q: catalog.Query, a: mem.Allocator) -> (catalog.Reply, catalog.Error),
+	detail: proc(o: ^catalog.Owner, id: string, a: mem.Allocator) -> (catalog.Detail, catalog.Error),
+	head:   proc(o: ^catalog.Owner, id: string, a: mem.Allocator) -> (catalog.Registry_Detail, catalog.Error),
+}
+
+@(private = "file")
+read_page :: proc(o: ^catalog.Owner, q: catalog.Query, a: mem.Allocator) -> (catalog.Reply, catalog.Error) {
+	return catalog.read(o, CALLER, q, a)
+}
+
+@(private = "file")
+read_detail :: proc(o: ^catalog.Owner, id: string, a: mem.Allocator) -> (catalog.Detail, catalog.Error) {
+	caller := CALLER
+	caller.source = true
+	return catalog.detail_inputs(o, caller, id, {}, true, {}, a)
+}
+
+@(private = "file")
+read_head :: proc(o: ^catalog.Owner, id: string, a: mem.Allocator) -> (catalog.Registry_Detail, catalog.Error) {
+	return catalog.registry_detail(o, CALLER, id, false, a)
+}
+
 // home is borrowed from Env, which outlives the hub; real and db are owned.
 Native :: struct {
 	home:        string, // lifetime: borrowed from Env
@@ -85,6 +112,7 @@ Native :: struct {
 	kept:        Catalog,
 	held:        Held,
 	refused:     Refusal, // set only while held is Refused
+	reads:       Catalog_Reads,
 	close_owner: proc(o: ^catalog.Owner) -> catalog.Error, // catalog.close
 	close_folder: proc(fd: i32) -> bool, // once for each folder of a catalog
 	probe:       proc(dir: i32, name: cstring) -> posix.Errno, // probe_entry
@@ -94,6 +122,7 @@ Native :: struct {
 @(private)
 native_open :: proc(n: ^Native, home: string, a: mem.Allocator) -> bool {
 	n^ = {home = home, allocator = a, close_owner = catalog.close, close_folder = close_descriptor, probe = probe_entry}
+	n.reads = {page = read_page, detail = read_detail, head = read_head}
 	if !strings.has_prefix(home, "/") {return true}
 	buf: [posix.PATH_MAX]u8
 	typed: [posix.PATH_MAX]u8
@@ -369,13 +398,14 @@ release_kept :: proc(n: ^Native) -> (problem: string) {
 }
 
 @(private = "file")
-list_pages :: proc(c: ^Catalog, a: mem.Allocator) -> ([]Found, string) {
+list_pages :: proc(n: ^Native, c: ^Catalog, a: mem.Allocator) -> ([]Found, string) {
 	found, err := make([dynamic]Found, 0, 64, a)
 	if err != nil {return nil, NO_MEMORY}
 	query := catalog.Query{kind = .List, limit = PAGE}
 	for _ in 0 ..< PAGES {
-		reply, e := catalog.read(&c.owner, CALLER, query, a)
-		if e != .None {return nil, open_text(e)}
+		reply, e := n.reads.page(&c.owner, query, a)
+		// A quarantined reply was released by the catalog: it is not touched.
+		if e != .None || c.owner.quarantined {return nil, open_text(e)}
 		for i in 0 ..< reply.count {
 			entry := &reply.entries[i]
 			id, cerr := strings.clone(string(entry.id[:entry.id_len]), a)
@@ -404,7 +434,7 @@ workflows :: proc(user: rawptr, a: mem.Allocator) -> ([]Found, string) {
 	c: Catalog
 	exists, problem := catalog_open(n, &c, .List, "", a)
 	if problem != "" || !exists {return nil, problem}
-	found, failed := list_pages(&c, a)
+	found, failed := list_pages(n, &c, a)
 	// A catalog that stays open is reported even after a failed read.
 	if said := close_after(n, &c, .List, "", failed, a); said != "" {return nil, said}
 	return found, ""
@@ -418,9 +448,8 @@ definition :: proc(user: rawptr, id: string, a: mem.Allocator) -> (Definition, s
 	exists, problem := catalog_open(n, &c, .Definition, id, a)
 	if problem != "" {return {}, problem}
 	if !exists {return {}, "This workflow is no longer registered."}
-	caller := CALLER
-	caller.source = true
-	detail, e := catalog.detail_inputs(&c.owner, caller, id, {}, true, {}, a)
+	detail, e := n.reads.detail(&c.owner, id, a)
+	quarantined := c.owner.quarantined // before the close, which clears the owner
 	failure := ""
 	#partial switch e {
 	case .None:
@@ -430,6 +459,8 @@ definition :: proc(user: rawptr, id: string, a: mem.Allocator) -> (Definition, s
 		failure = text if text != "" else NO_MEMORY
 	case: failure = "The steps of this workflow cannot be read."
 	}
+	// The source of a quarantined detail was released with the rollback.
+	if quarantined && failure == "" {failure = "The steps of this workflow cannot be read."}
 	if said := close_after(n, &c, .Definition, id, failure, a); said != "" {return {}, said}
 	return Definition{bytes = detail.bytes, sequence = detail.sequence, active = detail.active}, ""
 }
@@ -444,8 +475,9 @@ activation :: proc(user: rawptr, id: string, a: mem.Allocator) -> (now: Activati
 	exists, opened := catalog_open(n, &c, .Activation, id, a)
 	if opened != "" {return {}, opened}
 	if !exists {return {}, ""}
-	found, e := catalog.registry_detail(&c.owner, CALLER, id, false, a)
-	failure := "" if e == .None || e == .Missing else "The workflow catalog cannot be read."
+	found, e := n.reads.head(&c.owner, id, a)
+	ok := (e == .None || e == .Missing) && !c.owner.quarantined
+	failure := "" if ok else "The workflow catalog cannot be read."
 	if said := close_after(n, &c, .Activation, id, failure, a); said != "" {return {}, said}
 	if e != .None {return {}, ""}
 	return {active = found.head.active, known = true, sequence = found.head.sequence}, ""

@@ -1129,6 +1129,18 @@ remove_flow :: proc(t: ^testing.T) {
 	testing.expect(t, drawn(&r, "nightly runs daily"))
 	testing.expect(t, drawn(&r, "No runs yet."))
 	testing.expect(t, drawn(&r, "Remove"))
+	// A strip 16 points high has no whole button and so none at all.
+	if !testing.expect(t, barcheck.draw(r.sh, 16)) {return}
+	{
+		kinds: [barcheck.MOST_BAR_TARGETS]u8
+		n, fits := barcheck.bar_targets(r.sh, kinds[:])
+		testing.expect(t, fits)
+		for kind in kinds[:n] {testing.expect(t, kind != KIND_REMOVE, "a trigger on the strip")}
+	}
+	press(&r, RIGHT_X, 14)
+	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
+	testing.expect_value(t, r.hub.queued, 0)
+	draw(t, &r)
 	press(&r, RIGHT_X, BAR_Y)
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "Remove instance nightly?"))
@@ -1170,6 +1182,18 @@ stop_needs_whole_prompt :: proc(t: ^testing.T) {
 	defer rig_close(&r)
 	if !testing.expect_value(t, select_first(t, &r), Setup.Ok) {return}
 	testing.expect(t, drawn(&r, "Stop run"))
+	// A strip 16 points high has no whole button and so none at all.
+	if !testing.expect(t, barcheck.draw(r.sh, 16)) {return}
+	{
+		kinds: [barcheck.MOST_BAR_TARGETS]u8
+		n, fits := barcheck.bar_targets(r.sh, kinds[:])
+		testing.expect(t, fits)
+		for kind in kinds[:n] {testing.expect(t, kind != KIND_STOP, "a trigger on the strip")}
+	}
+	press(&r, RIGHT_X, 14)
+	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
+	testing.expect_value(t, r.hub.queued, 0)
+	draw(t, &r)
 	press(&r, RIGHT_X, BAR_Y)
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "Stop run 3 of nightly?"))
