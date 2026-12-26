@@ -175,8 +175,12 @@ return {id: str(note.id()), name: str(note.name()), body: body};
 // page refused. Skipped hits and the one behind the page are not judged.
 // Every snippet holds the query, so a reply holds it at least once per picked
 // hit. When that alone is over `output`, the parent's limit on the reply, no note
-// is read by identifier. A page that passes may still be over that limit. No size
-// bounds either delivery (CONNECT-A1-016 part B).
+// is read by identifier. Then `size` is the shortest success the picked ids can
+// still produce, as SCRIPT_TAIL writes it: empty names, and the query as each
+// snippet. A hit adds what its snippet has beyond the query before its name is
+// read, then its name before the next body, and `size` over `output` refuses the
+// page at once. What is added is counted unit by unit, without an encoded copy.
+// No size bounds either delivery (CONNECT-A1-016 part B).
 @(private)
 NOTES_SEARCH :: NOTE_OF + `
 const notes = Application('Notes').notes;
@@ -211,7 +215,24 @@ for (let i = 0; i < ids.length; i++) {
   picked.push(ids[i]);
 }
 if (input.offset > 0 && picked.length === 0) refuse('changed');
-if (picked.length * (ascii(JSON.stringify(input.query)).length - 2) > input.output) refuse('too_large');
+const quoted = ascii(JSON.stringify(input.query)).length;
+if (picked.length * (quoted - 2) > input.output) refuse('too_large');
+let size = 0;
+const grow = count => { size += count; if (size > input.output) refuse('too_large'); };
+// What JSON.stringify and then ascii() write for each UTF-16 unit inside quotes;
+// each half of a pair and a lone surrogate are six.
+const written = text => {
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    grow(unit === 34 || unit === 92 || unit === 8 || unit === 9 || unit === 10 || unit === 12 || unit === 13 ? 2
+      : unit < 32 || unit >= 0x7f ? 6 : 1);
+  }
+};
+grow(ascii(JSON.stringify({ok: true, value: {more: more, items: []}})).length + Math.max(0, picked.length - 1));
+for (const id of picked) {
+  grow('{"id":"","name":"","snippet":}'.length + quoted);
+  written(str(id));
+}
 const snippet = (body, at) => {
   let from = Math.max(0, at - 40), to = Math.min(body.length, at + input.query.length + 40);
   if (paired(body, from)) from++;
@@ -222,7 +243,12 @@ return {more: more, items: picked.map(id => own(() => {
   const note = notes.byId(id), body = note.body(), at = found(body);
   if (at < 0) refuse('changed');
   bounded(body);
-  return {id: str(id), name: str(note.name()), snippet: snippet(body, at)};
+  const part = snippet(body, at);
+  size -= quoted - 2;
+  written(part);
+  const name = str(note.name());
+  written(name);
+  return {id: str(id), name: name, snippet: part};
 }))};
 `
 

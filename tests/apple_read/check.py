@@ -429,6 +429,87 @@ def search_reply_limit(c):
         require(all(h["snippet"] == query for h in data["items"]), "a snippet that is not the query")
         equal(data["next_cursor"] is not None, more, f"a cursor after {count} notes")
         traffic(result, count, ids)
+    search_reply_growth(c, query)
+
+
+def reply_size(rows):
+    """The bytes of a last page on standard output: compact ASCII JSON, in which
+    U+007F is escaped, and the line end of the fake."""
+    items = [{"id": i, "name": name, "snippet": snippet} for i, name, snippet in rows]
+    return len(json.dumps({"ok": True, "value": {"more": False, "items": items}}, separators=(",", ":"))) + 1
+
+
+def search_reply_growth(c, query):
+    """85 hits pass the query check. The ids, then each snippet and name, decide
+    how far the page is read before it is known to be over the reply limit."""
+    ids = [str(i) for i in range(1, 86)]
+    padded = [i.zfill(64) for i in ids]
+    wide = "\u30c6" * 40 + query + "\u30c6" * 40
+    long_name = "\x7f" * 900
+    plain = [(i, "n-" + i, query) for i in ids]
+    widened = [(i, "n-" + i, wide) for i in ids[:10]] + [(i, "", query) for i in ids[10:]]
+    # Sizes less the line end, against the limit: what each step of a case knows.
+    require(reply_size([(i, "", query) for i in padded]) - 1 > REPLY_LIMIT, "the padded ids alone")
+    require(reply_size([(i, "", query) for i in ids]) - 1 <= REPLY_LIMIT, "the ordinary ids")
+    require(reply_size([("1", long_name, query)] + [(i, "", query) for i in ids[1:]]) - 1 > REPLY_LIMIT,
+            "the long first name")
+    require(reply_size(widened) - 1 <= REPLY_LIMIT, "ten wide snippets")
+    require(reply_size(widened[:10] + [("11", "", wide)] + widened[11:]) - 1 > REPLY_LIMIT, "the eleventh")
+
+    def run(entries):
+        result = c.apple("notes", "search", "--query", query, "--first", "100",
+                         world=notes_world(*entries, count_bodies=True))
+        noted = sorted(line for line in result.log.splitlines()
+                       if line.startswith(("EVENT bulk ", "EVENT acquired ", "EVENT read ")))
+        return result, noted
+
+    def expected(entries, reads):
+        size = sum(len(e["body"].encode()) for e in entries)
+        return sorted(["EVENT bulk id", "EVENT bulk body", f"EVENT acquired {len(entries)} {size}"]
+                      + [f"EVENT read {read}" for read in reads])
+
+    def pairs(hits):
+        return [f"{what} {hit}" for hit in hits for what in ("body", "name")]
+
+    def refused(entries, reads, what):
+        result, noted = run(entries)
+        result.failed("FILE_TOO_LARGE", 2)
+        require(not result.json.get("data"), f"a page of a refused search: {what}")
+        equal(noted, expected(entries, reads), f"traffic refused by {what}")
+
+    def notes_of(numbers):
+        return [note(i, query) for i in numbers]
+
+    for grown in ({}, {"later": query * 2}):
+        entries = notes_of(padded)
+        entries[0].update(grown)
+        refused(entries, [], "the ids")
+    entries = notes_of(ids)
+    entries[0]["name"] = long_name
+    refused(entries, pairs(["1"]), "the first name")
+    entries = notes_of(ids)
+    for entry in entries[:11]:
+        entry["later"] = wide
+    refused(entries, pairs(ids[:10]) + ["body 11"], "the eleventh snippet")
+
+    # Wide in the bulk answer and short when read: the page fits.
+    entries = notes_of(ids)
+    for entry in entries[:11]:
+        entry.update(body=wide, later=query)
+    result, noted = run(entries)
+    equal([(h["id"], h["name"], h["snippet"]) for h in result.data()["items"]], plain, "the shrunk page")
+    equal(noted, expected(entries, pairs(ids)), "traffic of the shrunk page")
+
+    # Exactly the limit is returned whole.
+    exact = [("1", "A" * 4853, query)] + plain[1:]
+    equal(reply_size(exact), REPLY_LIMIT, "size of the exact page")
+    entries = notes_of(ids)
+    entries[0]["name"] = exact[0][1]
+    result, noted = run(entries)
+    data = result.data()
+    equal([(h["id"], h["name"], h["snippet"]) for h in data["items"]], exact, "the exact page")
+    equal(data["next_cursor"], None, "a cursor after the exact page")
+    equal(noted, expected(entries, pairs(ids)), "traffic of the exact page")
 
 
 def reordered_notes(c):
