@@ -3,17 +3,21 @@ package main
 // ITF replay for odin/localweb/web.qnt. Every row decodes its inputs from
 // `inp`, runs the public production decisions and compares every field of `s`.
 // `vectors` mode runs the Lean #guard rows against the production comparisons.
+// A success code is an abstract name of the route; an error code is the one
+// production put in the reply body.
 // A mismatch names the first differing field as `expected -> actual`. Success
 // prints the number of traces or vectors that were compared completely.
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strconv"
 import "core:strings"
 import lw ".."
 
 SUCCESSOR :: 99
+CODE_BYTES :: 64
 
 Record :: struct {
 	buf: [lw.RECORD_BUF]u8,
@@ -27,6 +31,8 @@ Runner :: struct {
 	inventory:                   lw.Inventory,
 	status:                      int,
 	code:                        string,
+	// lifetime: `code` may view these bytes, which live as long as the Runner.
+	code_buf:                    [CODE_BYTES]u8,
 }
 
 fail :: proc(text: string, detail: string = "") -> ! {
@@ -81,6 +87,25 @@ make_record :: proc(r: ^Record, pid, port, generation: int) {
 	r.n = len(lw.render_record(r.buf[:], pid, u16(port), token(generation, &live)))
 }
 
+// The error code of a refused reply, flat {"error":CODE} or nested
+// {"error":{"code":CODE}}, copied into `out`. False when the body has neither,
+// does not fit or could not be decoded.
+error_code :: proc(body: string, out: []u8, scratch: mem.Allocator) -> (code: string, ok: bool) {
+	value, err := json.parse_string(body, json.DEFAULT_SPECIFICATION, true, scratch)
+	if err != .None {return}
+	defer json.destroy_value(value, scratch)
+	root := value.(json.Object) or_return
+	found: json.String
+	#partial switch v in root["error"] {
+	case json.String: found = v
+	case json.Object: found = v["code"].(json.String) or_return
+	case: return
+	}
+	if len(found) > len(out) {return}
+	n := copy(out, found)
+	return string(out[:n]), true
+}
+
 request :: proc(run: ^Runner, inp: json.Object) {
 	live, supplied: [lw.TOKEN_BYTES]u8
 	host_port := integer(inp, "hostPort")
@@ -107,13 +132,17 @@ request :: proc(run: ^Runner, inp: json.Object) {
 		run.status, run.code = lw.reject_status(reject)
 		return
 	}
-	run.status = lw.reply_for(admitted.action, run.inventory).status
-	switch admitted.action {
+	reply := lw.reply_for(admitted.action, run.inventory)
+	run.status = reply.status
+	if reply.status != 200 {
+		// An unreadable body leaves the code empty, which no expected row has.
+		run.code, _ = error_code(reply.body, run.code_buf[:], context.allocator)
+		return
+	}
+	#partial switch admitted.action {
 	case .Health: run.code = "health"
-	case .Overview: run.code = "empty" if run.status == 200 else "unavailable"
+	case .Overview: run.code = "empty"
 	case .Bootstrap: run.code = "bootstrap"
-	case .Auth_Unavailable: run.code = "service_unavailable"
-	case .Unknown_Api, .Unknown_Auth, .Not_Found: run.code = "not_found"
 	}
 }
 

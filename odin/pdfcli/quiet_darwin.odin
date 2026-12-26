@@ -126,6 +126,17 @@ quiet_end :: proc(q: Quiet) -> (clean: bool) {
 	return restored && closed
 }
 
+// Releases `doc` exactly once, silenced when stderr can be guarded. False when
+// the guard could not be set up or stderr could not be restored. A closed
+// stderr needs no guard and stays closed.
+@(private)
+close_guarded :: proc(calls: Quiet_Calls, native: Native_Calls, doc: ^Doc) -> bool {
+	q, quiet := quiet_begin(calls)
+	native.close(native.user, doc)
+	clean := quiet_end(q) // an inactive guard has nothing to undo
+	return quiet && clean
+}
+
 @(private)
 load_guarded :: proc(calls: Quiet_Calls, native: Native_Calls, bytes: []u8, want_text: bool) -> (Doc, Doc_Facts) {
 	q, ok := quiet_begin(calls)

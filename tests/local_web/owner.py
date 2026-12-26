@@ -1,15 +1,23 @@
 """Synthetic configuration roots driven through the real shared owner.
 
 Every commit is one authenticated `noko workflow serve --configuration` request
-on private loopback. Each child is owned, bounded and reaped.
+on private loopback. Each child is owned, bounded and reaped, and a reply counts
+only from a server that also ended cleanly. Importing by file path works.
 """
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import select
 import subprocess
+import sys
 import tempfile
+import time
+
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from owned_server import Owned  # noqa: E402
+from workflow_process import PROCESS_LIMIT  # noqa: E402
 
 BEARER = "0123456789abcdef" * 4
 APPEARANCE = ("updateAppearanceConfiguration", "UpdateAppearanceConfigurationInput")
@@ -17,57 +25,111 @@ HTTP = ("updateHTTPServerConfiguration", "UpdateHTTPServerConfigurationInput")
 CREATE = ("createProfileConfiguration", "ProfileConfigurationInput")
 SWITCH = ("switchProfileConfiguration", "ProfileConfigurationInput")
 CONFLICT = "CONFIGURATION_CONFLICT"
+CONFLICT_MESSAGE = "configuration revision or profile changed"
+ANNOUNCEMENT_BYTES = 64
+
+
+def announced_port(fd, suffix=b"", seconds=PROCESS_LIMIT, ready=select.select, read=os.read, clock=time.monotonic):
+    """The port of the one line `http://127.0.0.1:PORT`, `suffix` and a newline
+    that a server writes to `fd`. At most ANNOUNCEMENT_BYTES are read before one
+    deadline. A stalled or early ended line, bytes read after it, another shape
+    or a port outside 1..65535 are refused."""
+    deadline, line = clock() + seconds, bytearray()
+    while b"\n" not in line:
+        left = deadline - clock()
+        if left <= 0 or not ready([fd], [], [], left)[0]:
+            raise AssertionError("no readiness line")
+        chunk = read(fd, ANNOUNCEMENT_BYTES + 1 - len(line))
+        if not chunk:
+            raise AssertionError("the readiness line ended early")
+        line += chunk
+        if len(line) > ANNOUNCEMENT_BYTES:
+            raise AssertionError("the readiness line is too long")
+    match = re.fullmatch(rb"http://127\.0\.0\.1:([1-9][0-9]{0,4})" + re.escape(suffix) + rb"\n", bytes(line))
+    if not match or int(match.group(1)) > 65535:
+        raise AssertionError("readiness line shape")
+    return int(match.group(1))
+
+
+def accept_process(status, code, rest, errors):
+    """A configuration reply counts only from a server that answered 200, wrote
+    nothing more and exited zero. No output byte is quoted."""
+    if status != 200 or code != 0 or rest or errors:
+        raise AssertionError(f"configuration server outcome: status {status}, exit {code}, {len(rest)} more "
+                             f"stdout bytes, {len(errors)} stderr bytes")
+
+
+def committed(field, revision, reply):
+    """Exactly `field` at the integer `revision`, without errors. A boolean or a
+    float that compares equal is refused."""
+    return (reply == {"data": {field: {"revision": revision}}}
+            and type(reply["data"][field]["revision"]) is int)
+
+
+def conflicted(field, reply):
+    """The server's one conflict refusal of the unaliased mutation `field`: null
+    data and one error, whose path, if present, names that field."""
+    if not (isinstance(reply, dict) and set(reply) == {"data", "errors"} and reply["data"] is None):
+        return False
+    errors = reply["errors"]
+    if not (isinstance(errors, list) and len(errors) == 1 and isinstance(errors[0], dict)):
+        return False
+    error, extensions = errors[0], errors[0].get("extensions")
+    return (set(error) <= {"message", "path", "extensions"} and error.get("message") == CONFLICT_MESSAGE
+            and isinstance(extensions, dict) and extensions.get("code") == CONFLICT
+            and error.get("path", [field]) == [field])
 
 
 class Owner:
     """One initialized private ROOT. The first commit adopts it."""
+
+    popen = staticmethod(subprocess.Popen)
+    connection = http.client.HTTPConnection
 
     def __init__(self, binary, parent, env):
         self.binary, self.env = str(binary), env
         self.root = Path(tempfile.mkdtemp(prefix="config.", dir=parent)).resolve(strict=True)
         done = subprocess.run([self.binary, "config", "init", "--profile-dir", str(self.root), "--profile",
                                "default", "--output", "json"], env=env, stdin=subprocess.DEVNULL,
-                              capture_output=True, timeout=60)
+                              capture_output=True, timeout=PROCESS_LIMIT)
         if done.returncode != 0:
             raise AssertionError(f"config init exit {done.returncode}")
         self.revision = 1
         self.active = "default"
 
     def request(self, operation, values):
+        """One mutation, sent once."""
         field, kind = operation
-        process = subprocess.Popen([self.binary, "workflow", "serve", "--configuration", "--profiles",
-                                    "--profile-dir", str(self.root), "--allow", field, "--once"],
-                                   env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE)
+        process = self.popen([self.binary, "workflow", "serve", "--configuration", "--profiles",
+                              "--profile-dir", str(self.root), "--allow", field, "--once"],
+                             env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        owned = Owned(process, "configuration server")
         try:
             process.stdin.write((BEARER + "\n").encode())
             process.stdin.close()
             process.stdin = None
-            if not select.select([process.stdout], [], [], 30)[0]:
-                raise AssertionError("the configuration server did not start")
-            ready = re.fullmatch(rb"http://127\.0\.0\.1:([0-9]+)/graphql\n", process.stdout.readline())
-            if not ready:
-                raise AssertionError("configuration readiness line")
+            port = announced_port(process.stdout.fileno(), b"/graphql")
             query = f"mutation M($in: {kind}!) {{ {field}(input: $in) {{ revision }} }}"
-            connection = http.client.HTTPConnection("127.0.0.1", int(ready.group(1)), timeout=30)
+            connection = self.connection("127.0.0.1", port, timeout=PROCESS_LIMIT)
             try:
                 connection.request("POST", "/graphql", json.dumps({"query": query, "variables": {"in": values}}),
                                    {"Authorization": f"Bearer {BEARER}", "Content-Type": "application/json"})
-                reply = json.loads(connection.getresponse().read())
+                response = connection.getresponse()
+                status, reply = response.status, json.loads(response.read())
             finally:
                 connection.close()
-            process.communicate(timeout=60)
-            return reply
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.communicate()
+            rest, errors = process.communicate(timeout=PROCESS_LIMIT)
+            accept_process(status, process.returncode, rest, errors)
+        except BaseException as error:
+            owned.release(error)
+            raise
+        owned.release()
+        return reply
 
     def commit(self, operation, values):
         reply = self.request(operation, values)
-        wanted = {"data": {operation[0]: {"revision": self.revision + 1}}}
-        if reply != wanted:
-            raise AssertionError(f"commit {operation[0]}: {reply}")
+        if not committed(operation[0], self.revision + 1, reply):
+            raise AssertionError("commit reply is not the next revision")
         self.revision += 1
 
     def adopt(self):
@@ -80,9 +142,8 @@ class Owner:
 
     def stale_http(self, **values):
         reply = self.request(HTTP, {"expectedRevision": self.revision - 1, **values})
-        codes = [error.get("extensions", {}).get("code") for error in reply.get("errors", [])]
-        if codes != [CONFLICT]:
-            raise AssertionError(f"stale update was not refused: {reply}")
+        if not conflicted(HTTP[0], reply):
+            raise AssertionError("stale update was not refused")
 
     def create_profile(self, name):
         self.commit(CREATE, {"expectedRevision": self.revision, "expectedProfile": self.active, "name": name})

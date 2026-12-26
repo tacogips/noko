@@ -21,7 +21,10 @@ import tempfile
 import threading
 import time
 
-from owner import Owner
+import harness_controls
+from owner import Owner, announced_port
+from owned_server import Owned  # found through the path `owner` adds
+from workflow_process import PROCESS_LIMIT
 
 CANARY = "CANARY-web-7d1e"
 # configadmin.DEFAULT_PORT, the number reported for an unset port.
@@ -64,7 +67,7 @@ class Fixture:
         self.record = self.state / "serve-web.json"
         self.app = self.state / "nokoapp"
 
-    def run(self, *args, timeout=30):
+    def run(self, *args, timeout=PROCESS_LIMIT):
         return subprocess.run([self.binary, *args], env=self.env, cwd=self.root, stdin=subprocess.DEVNULL,
                               capture_output=True, timeout=timeout)
 
@@ -78,38 +81,31 @@ class Fixture:
 
 
 class Server:
+    popen = staticmethod(subprocess.Popen)
+
     def __init__(self, fixture, *args):
         self.fixture = fixture
-        self.process = subprocess.Popen([fixture.binary, "serve", *args], env=fixture.env, cwd=fixture.root,
-                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.process = self.popen([fixture.binary, "serve", *args], env=fixture.env, cwd=fixture.root,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.owned = Owned(self.process, "web host")
         try:
-            ready, _, _ = select.select([self.process.stdout], [], [], 30)
-            check(ready, "no readiness line")
-            line = os.read(self.process.stdout.fileno(), 256)
-            match = re.fullmatch(rb"http://127\.0\.0\.1:([1-9][0-9]*)\n", line)
-            check(match, "readiness line shape")
-            self.port = int(match.group(1))
-        except BaseException:
-            self.kill()
+            self.port = announced_port(self.process.stdout.fileno())
+        except BaseException as error:
+            self.owned.release(error)
             raise
 
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
-        self.kill()
+    def __exit__(self, _kind, error, _trace):
+        self.owned.release(error)
 
     def kill(self):
-        if self.process.poll() is None:
-            self.process.kill()
-        self.process.wait(timeout=10)
-        for stream in (self.process.stdout, self.process.stderr):
-            if not stream.closed:
-                stream.close()
+        self.owned.release()
 
     def stop(self, signum=signal.SIGINT):
         self.process.send_signal(signum)
-        out, err = self.process.communicate(timeout=10)
+        out, err = self.process.communicate(timeout=PROCESS_LIMIT)
         check(self.process.returncode == 0, f"host exit {self.process.returncode}")
         check(out == b"", "stdout carries only the readiness line")
         check(err == b"", "host wrote diagnostics")
@@ -124,13 +120,46 @@ class Server:
         return exchange(self.port, ("\r\n".join(lines) + "\r\n\r\n").encode() + body)
 
 
-def read_all(sock):
-    data = b""
+# No host reply of these harnesses comes near either bound.
+REPLY_BYTES = 16 * 1024 * 1024
+REPLY_SECONDS = 120.0
+
+
+def read_all(sock, limit=REPLY_BYTES, seconds=REPLY_SECONDS, clock=time.monotonic):
+    """Everything the peer sends before it closes: at most `limit` bytes before
+    one deadline. The socket's own timeout still bounds each read."""
+    data, deadline, per_read = bytearray(), clock() + seconds, sock.gettimeout()
     while True:
-        chunk = sock.recv(65536)
+        left = deadline - clock()
+        check(left > 0, "reply deadline")
+        sock.settimeout(left if per_read is None else min(per_read, left))
+        chunk = sock.recv(min(65536, limit + 1 - len(data)))
         if not chunk:
-            return data
+            return bytes(data)
         data += chunk
+        check(len(data) <= limit, "reply too long")
+
+
+def queued(port, request, count, connect=socket.create_connection):
+    """Sends `count` requests before any reply is read. Each socket is owned as
+    soon as it exists and closed once. An earlier failure stays the error;
+    otherwise the first failed close is raised after all were attempted."""
+    clients, failures = [], []
+    try:
+        for _ in range(count):
+            clients.append(connect(("127.0.0.1", port), timeout=30))
+        for sock in clients:
+            sock.sendall(request)
+        replies = [parse(read_all(sock)) for sock in clients]
+    finally:
+        for sock in clients:
+            try:
+                sock.close()
+            except BaseException as error:
+                failures.append(error)
+    if failures:
+        raise failures[0]
+    return replies
 
 
 def parse(data):
@@ -410,7 +439,7 @@ def lifecycle(work, binary):
             time.sleep(0.5)
             server.process.send_signal(signal.SIGTERM)
             expect(parse(read_all(partial)), 503, gate("Server stopping"))
-        out, err = server.process.communicate(timeout=10)
+        out, err = server.process.communicate(timeout=PROCESS_LIMIT)
         check(server.process.returncode == 0, "exit with outstanding request")
         check(out == b"" and err == b"", "output with outstanding request")
     check(not f.record.exists(), "record left with outstanding request")
@@ -462,7 +491,7 @@ def unsafe_startup(work, binary):
     os.close(reader)
     try:
         result = subprocess.run([f.binary, "serve", "--port", "0"], env=f.env, cwd=f.root, stdin=subprocess.DEVNULL,
-                                stdout=writer, stderr=subprocess.PIPE, timeout=30)
+                                stdout=writer, stderr=subprocess.PIPE, timeout=PROCESS_LIMIT)
     finally:
         os.close(writer)
     check(result.returncode == 1, "failed announcement exit")
@@ -470,19 +499,33 @@ def unsafe_startup(work, binary):
     check(not f.record.exists(), "record left after failed announcement")
 
 
-class Responder:
-    """One owned loopback reply. It records the request line."""
+# The bounds on one request head and on the heads a responder keeps.
+REQUEST_BYTES = 64 * 1024
+REQUEST_SECONDS = 10.0
+REQUESTS_KEPT = 4
 
-    def __init__(self, reply, delay=0.0):
-        self.reply, self.delay, self.requests = reply, delay, []
-        self.listener = socket.socket()
-        self.listener.bind(("127.0.0.1", 0))
-        self.listener.listen(4)
-        self.listener.settimeout(0.1)
-        self.port = self.listener.getsockname()[1]
+
+class Responder:
+    """One owned loopback listener. It answers a request head with `reply` and
+    keeps at most REQUESTS_KEPT of them. A head above REQUEST_BYTES or not
+    finished within `seconds` is dropped. `close` wakes a blocked read."""
+
+    def __init__(self, reply, delay=0.0, seconds=REQUEST_SECONDS):
+        self.reply, self.delay, self.seconds, self.requests = reply, delay, seconds, []
         self.done = threading.Event()
-        self.thread = threading.Thread(target=self.serve)
-        self.thread.start()
+        self.lock = threading.Lock()
+        self.client = None  # the accepted socket, under `lock`
+        self.listener = socket.socket()
+        try:
+            self.listener.bind(("127.0.0.1", 0))
+            self.listener.listen(4)
+            self.listener.settimeout(0.1)
+            self.port = self.listener.getsockname()[1]
+            self.thread = threading.Thread(target=self.serve)
+            self.thread.start()
+        except BaseException:
+            self.listener.close()
+            raise
 
     def serve(self):
         while not self.done.is_set():
@@ -490,26 +533,71 @@ class Responder:
                 client, _ = self.listener.accept()
             except TimeoutError:
                 continue
+            except OSError:
+                return
             with client:
-                client.settimeout(10)
+                with self.lock:
+                    if self.done.is_set():
+                        return
+                    self.client = client
                 try:
-                    data = b""
-                    while b"\r\n\r\n" not in data:
-                        chunk = client.recv(4096)
-                        if not chunk:
-                            break
-                        data += chunk
-                    self.requests.append(data)
-                    if not self.done.wait(self.delay):
-                        client.sendall(self.reply)
+                    self.answer(client)
                 except OSError:
                     pass
+                finally:
+                    with self.lock:
+                        self.client = None
+
+    def head(self, client):
+        """The request up to its blank line or the peer's end. None when dropped."""
+        data, deadline = bytearray(), time.monotonic() + self.seconds
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            client.settimeout(left)
+            chunk = client.recv(min(4096, REQUEST_BYTES + 1 - len(data)))
+            if self.done.is_set():
+                return None
+            start = max(0, len(data) - 3)  # a blank line may straddle two reads
+            data += chunk
+            if len(data) > REQUEST_BYTES:
+                return None
+            if not chunk or data.find(b"\r\n\r\n", start) >= 0:
+                return bytes(data)
+
+    def answer(self, client):
+        data = self.head(client)
+        if data is None or len(self.requests) >= REQUESTS_KEPT:
+            return
+        self.requests.append(data)
+        if not self.done.wait(self.delay):
+            client.settimeout(self.seconds)
+            client.sendall(self.reply)
 
     def close(self):
         self.done.set()
-        self.thread.join(timeout=15)
-        check(not self.thread.is_alive(), "responder did not stop")
-        self.listener.close()
+        with self.lock:
+            if self.client is not None:
+                try:
+                    self.client.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # the peer has already gone
+        try:
+            self.thread.join(timeout=30)
+            check(not self.thread.is_alive(), "responder did not stop")
+        finally:
+            self.listener.close()
+
+
+def answered(result):
+    """The whole verdict of a probe that succeeded."""
+    return result.returncode == 0 and result.stdout == b"ok\n" and not result.stderr
+
+
+def timed_out(result):
+    """The whole verdict of a probe that gave up."""
+    return result.returncode == 1 and not result.stdout and result.stderr.endswith(b"timed out\n")
 
 
 def client(work, binary):
@@ -535,11 +623,10 @@ def client(work, binary):
 
     good = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
     for name in ("status", "health", "overview"):
-        result = probe(good, name)
-        check(result.returncode == 0 and result.stdout == b"ok\n" and not result.stderr, "host-port-only record")
+        check(answered(probe(good, name)), "host-port-only record")
     for reply in (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
                   b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok"):
-        check(probe(reply).stdout == b"ok\n", "alternate framing")
+        check(answered(probe(reply)), "alternate framing")
     refused = [
         (b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n", b"HTTP 302\n"),
         (b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\n\r\n" + CANARY[:11].encode(), b"HTTP 503\n"),
@@ -556,7 +643,7 @@ def client(work, binary):
         check(CANARY[:11].encode() not in result.stderr, "error body printed")
     started = time.monotonic()
     result = probe(good, delay=8.0)
-    check(result.returncode == 1 and result.stderr.endswith(b"timed out\n"), "slow reply")
+    check(timed_out(result), "slow reply")
     check(time.monotonic() - started < 9, "probe deadline")
 
     responder = Responder(good)
@@ -588,10 +675,10 @@ def client(work, binary):
         check(not responder.requests, "invalid state was dialed")
         publish(free_port())
         result = f.run("serve", "status")
-        check(result.returncode == 1 and result.stderr == b"noko serve: error: connection to the server failed\n",
-              "stale closed port")
+        check(result.returncode == 1 and not result.stdout and
+              result.stderr == b"noko serve: error: connection to the server failed\n", "stale closed port")
         f.private_file(f.record, valid)
-        check(f.run("serve", "status").stdout == b"ok\n", "restored record")
+        check(answered(f.run("serve", "status")), "restored record")
     finally:
         responder.close()
 
@@ -734,12 +821,7 @@ def live_refusals(work, binary):
         check(healthy() == token, "recovery keeps the listener")
 
         request = f"GET /api/v1/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:{server.port}\r\n\r\n".encode()
-        clients = [socket.create_connection(("127.0.0.1", server.port), timeout=30) for _ in range(3)]
-        for sock in clients:
-            sock.sendall(request)
-        replies = [parse(read_all(sock)) for sock in clients]
-        for sock in clients:
-            sock.close()
+        replies = queued(server.port, request, 3)
         check(all(reply[0] == 200 and reply[2] == replies[0][2] for reply in replies), "queued reads")
 
         lock = os.open(owner.root, os.O_RDONLY)
@@ -786,7 +868,7 @@ def live_refusals(work, binary):
                 time.sleep(0.3)
                 server.process.send_signal(signal.SIGTERM)
                 expect(parse(read_all(waiting)), 503, gate("Server stopping"))
-            out, err = server.process.communicate(timeout=10)
+            out, err = server.process.communicate(timeout=PROCESS_LIMIT)
             check(server.process.returncode == 0 and out == b"" and err == b"", "exit with a pending read")
         finally:
             os.close(lock)
@@ -828,6 +910,8 @@ def main(argv):
     if len(argv) < 3:
         sys.exit("usage: cli.py WORK NOKO...")
     work = Path(argv[1]).resolve(strict=True)
+    harness_controls.check_harness(sys.modules[__name__], work)
+    print("ok harness controls", flush=True)
     for binary in argv[2:]:
         binary = Path(binary).resolve(strict=True)
         for case in (arguments, lifecycle, unsafe_startup, client, granted, unset, refused_grants, live_refusals,

@@ -130,14 +130,17 @@ host_outline :: proc(ctx: rawptr, doc: Doc, a: mem.Allocator) -> Outline_Result 
 	return outline_guarded(real_quiet_calls(), real_native_calls(), doc, a)
 }
 
+// The command's last native call. The document is always released; false means
+// stderr could not be guarded or restored around it.
 @(private)
-host_close ::proc(ctx: rawptr, doc: ^Doc) {
-	// Release must always run; closing a document logs nothing, so an
-	// unsilenced close is accepted when the guard cannot be set up, and there
-	// is no result left to refuse when it cannot be restored.
-	q, _ := quiet_begin(real_quiet_calls())
-	native_close(doc)
-	_ = quiet_end(q)
+host_release :: proc(ctx: rawptr, doc: ^Doc) -> bool {
+	return close_guarded(real_quiet_calls(), real_native_calls(), doc)
+}
+
+// For a caller with no result left to refuse.
+@(private)
+host_close :: proc(ctx: rawptr, doc: ^Doc) {
+	_ = host_release(ctx, doc)
 }
 
 @(private)
@@ -163,7 +166,8 @@ real_host :: proc() -> Host {
 		geometry = host_geometry,
 		text     = host_text,
 		outline  = host_outline,
-		close   = host_close,
+		close    = host_close,
+		release  = host_release,
 		write    = host_write,
 	}
 }

@@ -111,8 +111,7 @@ refusing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: i
 // base is DOC and changed is DOC with the second choice.
 @(private = "file")
 derivations_tell_refused_storage_from_other_bytes :: proc(t: ^testing.T, base, changed: []u8) {
-	graph := new(Graph)
-	defer free(graph)
+	graph: Graph
 	graph.count = 1
 	graph.steps[0] = {id = "a", node = "n", kind = .Literal, succ = .Branch, text = "left", equals = "right"}
 
@@ -124,15 +123,15 @@ derivations_tell_refused_storage_from_other_bytes :: proc(t: ^testing.T, base, c
 	for valid in ([]Valid{{base, 2}, {changed, 3}}) {
 		for fail_at in 1 ..= valid.allocations + 1 {
 			f := Refusing{fail_at = fail_at}
-			got := derivation(graph, base, valid.current, mem.Allocator{refusing_proc, &f})
+			got := derivation(&graph, base, valid.current, mem.Allocator{refusing_proc, &f})
 			want := Derivation.Unavailable if fail_at <= valid.allocations else .Match
 			testing.expectf(t, got == want && f.live == 0, "refusal %d: %v, %d live", fail_at, got, f.live)
 			testing.expect_value(t, f.attempts, min(fail_at, valid.allocations))
 		}
-		testing.expect(t, derived_from(graph, base, valid.current, context.allocator))
+		testing.expect(t, derived_from(&graph, base, valid.current, context.allocator))
 	}
 	f := Refusing{fail_at = 1}
-	testing.expect(t, !derived_from(graph, base, base, mem.Allocator{refusing_proc, &f}) && f.live == 0)
+	testing.expect(t, !derived_from(&graph, base, base, mem.Allocator{refusing_proc, &f}) && f.live == 0)
 
 	// A space outside the token, and a document without the node.
 	spaced, spaced_made := strings.replace(string(changed), `"entryStepId":"a",`, `"entryStepId":"a", `, 1)
@@ -141,8 +140,8 @@ derivations_tell_refused_storage_from_other_bytes :: proc(t: ^testing.T, base, c
 	defer delete(absent)
 	testing.expect(t, spaced_made && absent_made)
 	for other in ([]string{spaced, absent}) {
-		testing.expect_value(t, derivation(graph, base, transmute([]u8)other, context.allocator), Derivation.Mismatch)
-		testing.expect(t, !derived_from(graph, base, transmute([]u8)other, context.allocator))
+		testing.expect_value(t, derivation(&graph, base, transmute([]u8)other, context.allocator), Derivation.Mismatch)
+		testing.expect(t, !derived_from(&graph, base, transmute([]u8)other, context.allocator))
 	}
 }
 

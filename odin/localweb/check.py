@@ -61,6 +61,9 @@ TESTS = {
                "configuration_grant_needs_one_absolute_root",
                "webcli_catalog_registry_flags_need_the_catalog_and_pair_the_project"],
 }
+# The bootstrap replay's own storage and label comparison.
+REPLAY_TESTS = ["replayed_reads_own_no_storage", "a_refused_allocation_observes_no_document",
+                "label_lists_differ_by_boundary_order_and_count"]
 MEMORY = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
 WEB_VECTORS, BOOTSTRAP_VECTORS = 11, 12
 BOOTSTRAP_RUNS = ["launchRead", "changeRead", "disableRestore", "refusal", "rebind", "mounts"]
@@ -73,6 +76,14 @@ BOOTSTRAP_MUTANTS = {
     "advertised_disabled_write": ("if mounts.editor_writable {set += {.Workflow_Editor_Write}}",
                                   "if mounts.editor {set += {.Workflow_Editor_Write}}", "mounts", 2,
                                   "capabilities"),
+}
+# The mounts witness reads three labels at row 2 and six at row 5. Each change
+# to a private copy of row 2 must be refused there.
+THREE_LABELS = ["workflows", "workflow-editor", "workers"]
+LABEL_CONTROLS = {
+    "merged": ["workflows,workflow-editor", "workers"],
+    "swapped": ["workflow-editor", "workflows", "workers"],
+    "omitted": ["workflows", "workers"],
 }
 RUNS = ["bindFailure", "publicationRollback", "repeatedReads", "inventoryChange", "badAuthority",
         "oversizedInput", "expiry", "staleCsrf", "refusedProbe", "successorPreservation"]
@@ -88,6 +99,10 @@ MUTANTS = {
     "fabricated_zero": ("projection.odin", 'return {503, `{"error":"unavailable","serviceName":"noko"}`, true}',
                         'return {200, `{"error":"unavailable","serviceName":"noko"}`, true}', "inventoryChange",
                         5, "status", 503, 200),
+    "renamed_overview_error": ("projection.odin",
+                               'return {503, `{"error":"unavailable","serviceName":"noko"}`, true}',
+                               'return {503, `{"error":"busy","serviceName":"noko"}`, true}', "inventoryChange",
+                               5, "code", "unavailable", "busy"),
     "unconditional_unlink": ("discovery.odin",
                              "if !present || !safe || string(current) != string(published) {return .Preserve}",
                              "if !present || !safe || len(published) < 0 {return .Preserve}",
@@ -108,6 +123,23 @@ def diverged(code, text, line):
 def completed(code, text, record):
     """A clean replay prints its whole success record once and nothing else."""
     return code == 0 and text == record + "\n"
+
+
+PRIVATE_PROBE = "tests/local_web/probe_private/main.odin"
+# line of the probe -> the private declaration it names
+PRIVATE_NAMES = {8: "read_port", 9: "publish", 10: "unpublish", 11: "mint_token", 12: "parse_head"}
+# The compiler prints each error as PATH(LINE:COLUMN) Error: TEXT with an
+# absolute path. Source excerpts below it are indented.
+DIAGNOSTIC = re.compile(r"(?m)^(\S[^\n]*\.odin)\((\d+):\d+\) ([^\n]*)$")
+
+
+def private_refusal(code, text, path):
+    """Exit 1 and exactly the five private-name errors of the probe: no other
+    file, line, name or error, and none twice."""
+    found = sorted((match[1], int(match[2]), match[3].rstrip()) for match in DIAGNOSTIC.finditer(text))
+    wanted = sorted((path, line, f"Error: '{name}' is not exported by 'webhost'")
+                    for line, name in PRIVATE_NAMES.items())
+    return code == 1 and found == wanted and text.count("Error:") == len(wanted)
 
 
 def same_names(found, listed):
@@ -141,6 +173,22 @@ def check_judgments():
     refused += [same_names(found, names) for found in (["a.x", "a.z"], ["a.x"], ["a.x", "a.y", "a.z"],
                                                        ["a.x", "a.x"], ["a.x", "a.y", "a.y"])]
     refused.append(same_names(["a.x", "a.x"], ["a.x", "a.x"]))
+    probe = "/r/tests/local_web/probe_private/main.odin"
+    errors = [f"{probe}({line}:6) Error: '{name}' is not exported by 'webhost'\n\t_ = webhost.{name}\n\t    ^~~^\n"
+              for line, name in PRIVATE_NAMES.items()]
+    valid = "".join(errors)
+    accepted += [private_refusal(1, valid, probe), private_refusal(1, "".join(reversed(errors)), probe)]
+    swapped = valid.replace("(8:6)", "(0:6)").replace("(9:6)", "(8:6)").replace("(0:6)", "(9:6)")
+    refused += [private_refusal(code, text, probe) for code, text in (
+        (0, valid), (-11, valid), (-9, valid), (2, valid),
+        (1, valid.replace(probe, "/r/other/main.odin")),
+        (1, swapped),
+        (1, "".join(f"echo: {error}" for error in errors)),
+        (1, " ".join(f"'{name}' is not exported by 'webhost'" for name in PRIVATE_NAMES.values())),
+        (1, "".join(errors[1:])),
+        (1, valid + errors[0]),
+        (1, valid + f"{probe}(1:1) Error: Undeclared name: x\n"),
+        (1, valid + "Error: out of memory\n"))]
     if not all(accepted) or any(refused):
         sys.exit(f"the gate's own judgments failed: {accepted} {refused}")
 
@@ -166,19 +214,21 @@ def main():
     print("logs", logs, flush=True)
     counter = [0]
 
-    def run(label, command, fails=False, timeout=1800, expect=(0,), record=None, divergence=None):
+    def run(label, command, timeout=1800, expect=(0,), record=None, divergence=None, judged=None):
         counter[0] += 1
         log = logs / f"{counter[0]:02d}-{label}.log"
         with log.open("x") as output:
             result = subprocess.run([str(c) for c in command], stdout=output, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, timeout=timeout, cwd=ROOT)
         text = log.read_text(errors="replace")
-        if divergence is not None:
+        if judged is not None:
+            good = judged(result.returncode, text)
+        elif divergence is not None:
             good = diverged(result.returncode, text, divergence)
         elif record is not None:
             good = completed(result.returncode, text, record)
         else:
-            good = (result.returncode != 0) if fails else (result.returncode in expect)
+            good = result.returncode in expect
         print(f"{'ok  ' if good else 'FAIL'} {label}: exit {result.returncode} log {log}", flush=True)
         if not good:
             print(text[-6000:])
@@ -206,11 +256,9 @@ def main():
     deps("consumer", "tests/local_web/consumer", require=["odin/localweb"], forbid=["odin/webhost", "vendor"])
     deps("replay", "odin/localweb/replay", require=["odin/localweb"], forbid=["odin/webhost", "vendor"])
 
-    refused = run("private-probe", ["odin", "build", "tests/local_web/probe_private", *check_modes.plain(), "-vet", "-max-error-count:20",
-                                    f"-out:{work}/probe-private"], fails=True)
-    for name in ("read_port", "publish", "unpublish", "mint_token", "parse_head"):
-        if f"'{name}' is not exported by 'webhost'" not in refused:
-            sys.exit(f"private probe failed for another reason: {name}")
+    run("private-probe", ["odin", "build", str(Path(PRIVATE_PROBE).parent), *check_modes.plain(), "-vet",
+                          "-max-error-count:20", f"-out:{work}/probe-private"],
+        judged=lambda code, text: private_refusal(code, text, str(ROOT / PRIVATE_PROBE)))
 
     for label, path in (("lean", PROOF), ("lean-bootstrap", BOOTSTRAP_PROOF)):
         run(label, [".raven/raven", "lean", "prove", path])
@@ -219,18 +267,20 @@ def main():
             if re.search(rf"\b{hole}\b", proof):
                 sys.exit(f"proof {path} mentions {hole}")
 
-    for package, names in TESTS.items():
-        sources = "".join(p.read_text() for p in (ROOT / "odin" / package).glob("*_test.odin"))
+    suites = [(package, f"odin/{package}", package, names) for package, names in TESTS.items()]
+    suites.append(("bootstrap-replay", BOOTSTRAP_REPLAY, "main", REPLAY_TESTS))
+    for label, directory, package, names in suites:
+        sources = "".join(p.read_text() for p in (ROOT / directory).glob("*_test.odin"))
         declared = re.findall(r"^@\(test\)\n(\w+) ::", sources, re.M)
         if not same_names(declared, names):
-            sys.exit(f"test list of {package} differs from its sources")
+            sys.exit(f"test list of {label} differs from its sources")
         qualified = [f"{package}.{name}" for name in names]
         for mode, option in MODES.items():
-            binary = work / f"{package}-{mode}"
-            test_build(run, f"test-build-{package}-{mode}", f"odin/{package}", binary, ["-vet", option, *MEMORY])
-            _, finished = test_run(run, f"test-{package}-{mode}", binary, qualified, len(names))
+            binary = work / f"{label}-test-{mode}"
+            test_build(run, f"test-build-{label}-{mode}", directory, binary, ["-vet", option, *MEMORY])
+            _, finished = test_run(run, f"test-{label}-{mode}", binary, qualified, len(names))
             if not finished:
-                sys.exit(f"{package} {mode} did not finish {len(names)} tests")
+                sys.exit(f"{label} {mode} did not finish {len(names)} tests")
 
     for mode, option in MODES.items():
         run(f"consumer-build-{mode}", ["odin", "build", "tests/local_web/consumer", "-vet", option,
@@ -297,6 +347,16 @@ def main():
         sys.exit("Lean bootstrap vectors are missing")
     run("bootstrap-vectors", [bootstrap_replay, "vectors", *rows], record=f"vectors {BOOTSTRAP_VECTORS}")
     omitted(run, "bootstrap", bootstrap_replay, documents, rows)
+    mounts = json.loads((live / "mounts_run.itf.json").read_text())
+    shown = [state["s"]["shown"]["capabilities"] for state in mounts["states"]]
+    if shown[2] != THREE_LABELS or len(shown[5]) != 6:
+        sys.exit(f"the mounts witness no longer reads three and six labels: {shown}")
+    for name, labels in LABEL_CONTROLS.items():
+        mounts["states"][2]["s"]["shown"]["capabilities"] = labels
+        changed = work / f"labels-{name}.itf.json"
+        changed.write_text(json.dumps(mounts))
+        run(f"labels-{name}", [bootstrap_replay, changed],
+            divergence=divergence_line(changed, 2, "capabilities"))
 
     for name, (old, new, witness, row, field) in BOOTSTRAP_MUTANTS.items():
         tree = work / f"mutant-{name}"

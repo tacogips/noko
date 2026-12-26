@@ -10,6 +10,7 @@ import "core:c"
 import "core:mem"
 import "core:strings"
 import "core:testing"
+import pdf "../../vendor/odin-pdf"
 
 @(private = "file") EIO :: c.int(5)
 
@@ -127,8 +128,14 @@ native_calls :: proc(f: ^Guard_Fake) -> Native_Calls {
 	}
 	outline :: proc(user: rawptr, doc: Doc, a: mem.Allocator) -> Outline_Result {
 		native_seen((^Guard_Fake)(user))
-		rows := make([]type_of(Outline_Result{}.items[0]), 1, a)
-		rows[0].title = strings.clone("row", a)
+		rows, rows_error := make([]type_of(Outline_Result{}.items[0]), 1, a)
+		if rows_error != nil {return Outline_Result{status = .No_Memory}}
+		title, title_error := strings.clone("row", a)
+		if title_error != nil {
+			delete(rows, a)
+			return Outline_Result{status = .No_Memory}
+		}
+		rows[0].title = title
 		return Outline_Result{status = .Ok, items = rows, allocator = a}
 	}
 	agrees :: proc(user: rawptr, bytes: []u8, pages: int) -> bool {
@@ -280,6 +287,153 @@ write_agreement_keeps_plain_and_encrypted_answers :: proc(t: ^testing.T) {
 	}
 }
 
+// Fails the fail_at-th allocation, counted from one, and passes the rest.
+@(private = "file")
+Nth_Refused :: struct {
+	inner:             mem.Allocator,
+	fail_at, requests: int,
+}
+
+@(private = "file")
+nth_refused_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int,
+	location := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	f := (^Nth_Refused)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		f.requests += 1
+		if f.requests == f.fail_at {return nil, .Out_Of_Memory}
+	}
+	return f.inner.procedure(f.inner.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+// The fake's rows and title are its two allocations.
+@(test)
+a_refused_outline_fixture_publishes_no_partial_title :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	for fail_at in 1 ..= 3 {
+		f: Guard_Fake
+		refusing := Nth_Refused{inner = mem.tracking_allocator(&track), fail_at = fail_at}
+		result := native_calls(&f).outline(&f, {}, mem.Allocator{nth_refused_proc, &refusing})
+		if fail_at <= 2 {
+			testing.expect(t, result.status == .No_Memory && result.items == nil)
+		} else {
+			testing.expect(t, result.status == .Ok && len(result.items) == 1 && result.items[0].title == "row")
+			pdf.release_outline(&result)
+		}
+		testing.expectf(t, len(track.allocation_map) == 0, "refusal %d: %d blocks", fail_at, len(track.allocation_map))
+	}
+	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+// --- the command's last release -----------------------------------------------------
+
+// A host whose document calls are plain fakes and whose checked release runs the
+// guard on the scripted tables, so an injected fault meets only the release.
+@(private = "file")
+Released :: struct {
+	guard:   Guard_Fake,
+	angle:   i32,
+	written: int,
+	error:   [512]u8,
+	error_n: int,
+}
+
+@(private = "file")
+released_host :: proc(f: ^Released, checked: bool) -> Host {
+	snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> Snapshot {
+		header := "%PDF-1.7\n"
+		bytes, err := make([]u8, len(header), a)
+		if err != nil {return Snapshot{status = .No_Memory}}
+		copy(bytes, header)
+		return Snapshot{status = .Ok, bytes = bytes}
+	}
+	load :: proc(ctx: rawptr, bytes: []u8, want_text: bool) -> (Doc, Doc_Facts) {
+		return Doc{data = rawptr(uintptr(1)), cg = rawptr(uintptr(1))}, Doc_Facts{status = .Ok, page_count = 3, major = 1, minor = 7}
+	}
+	geometry :: proc(ctx: rawptr, doc: Doc, page: u32) -> (crop, media: Rect, angle: i32, ok: bool) {
+		box := Rect{0, 0, 612, 792}
+		return box, box, (^Released)(ctx).angle, true
+	}
+	close :: proc(ctx: rawptr, doc: ^Doc) {
+		(^Released)(ctx).guard.releases += 1
+		doc^ = {}
+	}
+	release :: proc(ctx: rawptr, doc: ^Doc) -> bool {
+		f := (^Released)(ctx)
+		return close_guarded(guard_calls(&f.guard), native_calls(&f.guard), doc)
+	}
+	write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
+		f := (^Released)(ctx)
+		if stream == .Out {
+			f.written += len(data)
+		} else {
+			f.error_n += copy(f.error[f.error_n:], data)
+		}
+		return true
+	}
+	host := Host{ctx = f, snapshot = snapshot, load = load, geometry = geometry, close = close, write = write}
+	if checked {host.release = release}
+	return host
+}
+
+@(test)
+a_failed_last_release_refuses_only_a_successful_result :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	a := mem.tracking_allocator(&track)
+
+	Command :: struct {
+		tail:  []string,
+		angle: i32,
+		code:  int, // of a clean release
+	}
+	clean_tail := []string{"pages", "in.pdf"}
+	out_of_range := []string{"pages", "--pages", "9", "in.pdf"}
+	native_failed: [512]u8
+	refusal := render_error(native_failed[:], .Native_Failed)
+
+	for closed_stderr in ([]bool{false, true}) {
+		// A success, a page selection refused before rendering and a failed rendering.
+		for command in ([]Command{{clean_tail, 0, 0}, {out_of_range, 0, 2}, {clean_tail, 45, exit_code(.Geometry_Invalid)}}) {
+			clean: Released
+			for step in Step {
+				f := Released{guard = {fail = step, code = EIO, times = max(int)}, angle = command.angle}
+				f.guard.slots[0], f.guard.slots[1] = .Terminal, .Terminal
+				if !closed_stderr {f.guard.slots[2] = .Terminal}
+				code := execute(command.tail, released_host(&f, true), a)
+				testing.expectf(t, f.guard.releases == 1, "%v closed %v: %d releases", step, closed_stderr, f.guard.releases)
+				if step == .None {
+					clean = f
+					testing.expect_value(t, code, command.code)
+					testing.expect_value(t, f.written > 0, command.code == 0)
+					continue
+				}
+				// A closed stderr needs only the probe.
+				faulted := !closed_stderr || step == .Stat
+				if faulted && command.code == 0 {
+					testing.expectf(t, code == 1 && f.written == 0, "%v closed %v: exit %d, %d bytes", step, closed_stderr, code, f.written)
+					testing.expect_value(t, string(f.error[:f.error_n]), refusal)
+				} else {
+					testing.expectf(t, code == command.code && f.written == clean.written, "%v closed %v: exit %d", step, closed_stderr, code)
+					testing.expect_value(t, string(f.error[:f.error_n]), string(clean.error[:clean.error_n]))
+				}
+			}
+		}
+	}
+
+	// A host with only the void close is still released once.
+	legacy: Released
+	code := execute(clean_tail, released_host(&legacy, false), a)
+	testing.expect(t, code == 0 && legacy.written > 0 && legacy.guard.releases == 1)
+	testing.expect(t, real_host().release != nil)
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
 // --- interrupted file operations and the snapshot -----------------------------------
 
 @(private = "file")
@@ -363,6 +517,59 @@ refuse_allocation :: proc(
 	return nil, .Out_Of_Memory
 }
 
+// One live block. A release that does not name its pointer and exact size is
+// refused: a tracking allocator alone accepts a shorter view of the block.
+@(private = "file")
+Sized :: struct {
+	inner:              mem.Allocator,
+	block:              rawptr,
+	size:               int,
+	released:           int, // the size of the last accepted release
+	releases, refusals: int,
+}
+
+@(private = "file")
+sized_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int,
+	location := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	s := (^Sized)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		out, err := s.inner.procedure(s.inner.data, mode, size, alignment, old_memory, old_size, location)
+		if err == nil {s.block, s.size = raw_data(out), size}
+		return out, err
+	case .Free:
+		if old_memory != s.block || old_size != s.size {
+			s.refusals += 1
+			return nil, .Invalid_Argument
+		}
+		out, err := s.inner.procedure(s.inner.data, mode, size, alignment, old_memory, old_size, location)
+		if err == nil {
+			s.releases += 1
+			s.released, s.block, s.size = old_size, nil, 0
+		}
+		return out, err
+	}
+	return nil, .Mode_Not_Implemented
+}
+
+@(test)
+a_shorter_view_does_not_release_a_block :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	s := Sized{inner = mem.tracking_allocator(&track)}
+	a := mem.Allocator{sized_proc, &s}
+	block, err := make([]u8, 6, a)
+	testing.expect(t, err == nil)
+
+	refused := delete(block[:5], a)
+	testing.expect(t, refused == .Invalid_Argument && s.refusals == 1 && s.releases == 0)
+	testing.expect_value(t, len(track.allocation_map), 1)
+	released := delete(block, a)
+	testing.expect(t, released == .None && s.released == 6)
+	testing.expect_value(t, len(track.allocation_map), 0)
+}
+
 @(test)
 snapshots_bound_interruptions_and_close_before_returning :: proc(t: ^testing.T) {
 	Case :: struct {
@@ -371,6 +578,7 @@ snapshots_bound_interruptions_and_close_before_returning :: proc(t: ^testing.T) 
 		status:  Snapshot_Status,
 		closes:  int,
 		refused: bool, // no allocation succeeds
+		freed:   int, // the size of the one buffer that was released, 0 for none
 	}
 	with :: proc(change: proc(f: ^File_Fake)) -> File_Fake {
 		f := five()
@@ -378,20 +586,20 @@ snapshots_bound_interruptions_and_close_before_returning :: proc(t: ^testing.T) 
 		return f
 	}
 	cases := [?]Case {
-		{"clean", five(), .Ok, 1, false},
-		{"open recovers", with(proc(f: ^File_Fake) {f.open_interrupts = HOST_TRIES - 1}), .Ok, 1, false},
-		{"open exhausted", with(proc(f: ^File_Fake) {f.open_interrupts = HOST_TRIES}), .Open_Failed, 0, false},
-		{"symlink", with(proc(f: ^File_Fake) {f.open_error = ELOOP}), .Not_Regular, 0, false},
-		{"stat recovers", with(proc(f: ^File_Fake) {f.stat_interrupts = HOST_TRIES - 1}), .Ok, 1, false},
-		{"stat exhausted", with(proc(f: ^File_Fake) {f.stat_interrupts = HOST_TRIES}), .Open_Failed, 1, false},
+		{"clean", five(), .Ok, 1, false, 6},
+		{"open recovers", with(proc(f: ^File_Fake) {f.open_interrupts = HOST_TRIES - 1}), .Ok, 1, false, 6},
+		{"open exhausted", with(proc(f: ^File_Fake) {f.open_interrupts = HOST_TRIES}), .Open_Failed, 0, false, 0},
+		{"symlink", with(proc(f: ^File_Fake) {f.open_error = ELOOP}), .Not_Regular, 0, false, 0},
+		{"stat recovers", with(proc(f: ^File_Fake) {f.stat_interrupts = HOST_TRIES - 1}), .Ok, 1, false, 6},
+		{"stat exhausted", with(proc(f: ^File_Fake) {f.stat_interrupts = HOST_TRIES}), .Open_Failed, 1, false, 0},
 		// Three reads with bytes and one at the end, each after the most
 		// interruptions: progress starts the count again.
-		{"read recovers", with(proc(f: ^File_Fake) {f.read_interrupts = HOST_TRIES - 1}), .Ok, 1, false},
-		{"read exhausted", with(proc(f: ^File_Fake) {f.stall_after = 2}), .Read_Failed, 1, false},
-		{"close refused", with(proc(f: ^File_Fake) {f.close_error = EIO}), .Read_Failed, 1, false},
-		{"close interrupted", with(proc(f: ^File_Fake) {f.close_error = EINTR}), .Read_Failed, 1, false},
-		{"changed, close refused", with(proc(f: ^File_Fake) {f.size = 6; f.close_error = EIO}), .Changed, 1, false},
-		{"no memory", five(), .No_Memory, 1, true},
+		{"read recovers", with(proc(f: ^File_Fake) {f.read_interrupts = HOST_TRIES - 1}), .Ok, 1, false, 6},
+		{"read exhausted", with(proc(f: ^File_Fake) {f.stall_after = 2}), .Read_Failed, 1, false, 6},
+		{"close refused", with(proc(f: ^File_Fake) {f.close_error = EIO}), .Read_Failed, 1, false, 6},
+		{"close interrupted", with(proc(f: ^File_Fake) {f.close_error = EINTR}), .Read_Failed, 1, false, 6},
+		{"changed, close refused", with(proc(f: ^File_Fake) {f.size = 6; f.close_error = EIO}), .Changed, 1, false, 7},
+		{"no memory", five(), .No_Memory, 1, true, 0},
 	}
 
 	track: mem.Tracking_Allocator
@@ -400,7 +608,8 @@ snapshots_bound_interruptions_and_close_before_returning :: proc(t: ^testing.T) 
 
 	for k in cases {
 		f := k.fake
-		a := mem.Allocator{refuse_allocation, nil} if k.refused else mem.tracking_allocator(&track)
+		sized := Sized{inner = mem.tracking_allocator(&track)}
+		a := mem.Allocator{refuse_allocation, nil} if k.refused else mem.Allocator{sized_proc, &sized}
 		snap := snapshot_with(file_calls(&f), "in.pdf", a)
 		testing.expectf(t, snap.status == k.status, "%s: %v", k.name, snap.status)
 		testing.expectf(t, f.closes == k.closes, "%s: %d closes", k.name, f.closes)
@@ -411,6 +620,8 @@ snapshots_bound_interruptions_and_close_before_returning :: proc(t: ^testing.T) 
 			testing.expectf(t, snap.bytes == nil && snap.backing == nil, "%s: bytes published", k.name)
 		}
 		testing.expectf(t, len(track.allocation_map) == 0, "%s: a buffer is left", k.name)
+		testing.expectf(t, sized.releases == (1 if k.freed > 0 else 0) && sized.released == k.freed && sized.refusals == 0,
+			"%s: %d releases of %d bytes, %d refused", k.name, sized.releases, sized.released, sized.refusals)
 		switch k.name {
 		case "open exhausted": testing.expect_value(t, f.opens, HOST_TRIES)
 		case "stat exhausted": testing.expect_value(t, f.stats, HOST_TRIES)
