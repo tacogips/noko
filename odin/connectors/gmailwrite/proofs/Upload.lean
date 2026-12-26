@@ -1,10 +1,13 @@
 -- The decisions of one resumable upload, odin/connectors/gmailwrite/upload.odin
 -- (docs/migration/noko-gmail-write.md, sections 6.5 and 10).
 --
--- Scope: `upload_next` only. The theorems say that a doubt about delivery is
--- never forgotten, that "refused" is only reported when nothing can have been
--- sent, that the offset only grows and stays inside the message, and that the
--- number of requests is bounded. `main` prints the table that
+-- Scope: `upload_next` and `budget_admit`. The theorems say that a doubt about
+-- delivery is never forgotten, that "refused" is only reported when nothing can
+-- have been sent, that the offset only grows and stays inside the message, that
+-- the steps and the answers without progress are bounded, and that an admitted
+-- dispatch stays within 16 requests and three copies of the message. That every
+-- dispatch asks for admission is in the code, not proved here. `main` prints the
+-- table that
 -- tests/gmail_write/vectors prints from the Odin code; the gate compares the
 -- two byte for byte. Nothing here speaks for sockets, TLS, HTTP or Gmail.
 
@@ -16,6 +19,7 @@ structure State where
   requests : Nat
   asking : Bool
   unsure : Bool
+  stalls : Nat := 0
 
 inductive Event where
   | done
@@ -29,6 +33,12 @@ inductive Step where
   deriving DecidableEq
 
 def maxRequests : Nat := 16
+def maxStalls : Nat := 3
+def maxCopies : Nat := 3
+/-- The longest message whose copies fit a signed 64-bit integer. -/
+def maxTotal : Nat := 3074457345618258602
+
+def stallsAfter (s : State) (held : Nat) : Nat := if held = s.offset then s.stalls + 1 else 0
 
 def stop (s : State) : Step := if s.unsure then .unknown else .refused
 
@@ -37,9 +47,9 @@ def next (s : State) : Event → State × Step
   | .refused => (s, stop s)
   | .incomplete held =>
     if held < s.offset ∨ s.total ≤ held then (s, .unknown)
-    else if s.requests < maxRequests then
-      ({ s with offset := held, asking := false, requests := s.requests + 1 }, .send)
-    else ({ s with offset := held, asking := false }, stop s)
+    else if s.requests < maxRequests ∧ stallsAfter s held < maxStalls then
+      ({ s with offset := held, asking := false, stalls := stallsAfter s held, requests := s.requests + 1 }, .send)
+    else ({ s with offset := held, asking := false, stalls := stallsAfter s held }, stop s)
   | .lost =>
     if s.requests < maxRequests then
       ({ s with asking := true, unsure := true, requests := s.requests + 1 }, .ask)
@@ -83,6 +93,33 @@ theorem requests_bounded (s : State) (e : Event)
     (next s e).1.requests = s.requests + 1 ∧ (next s e).1.requests ≤ 16 := by
   cases e <;> simp only [next, stop] at h ⊢ <;> (repeat' split at h) <;> (repeat' split) <;>
     (try simp_all [maxRequests]) <;> (try omega)
+
+theorem stalls_bounded (s : State) (e : Event) (h : s.stalls < maxStalls)
+    (hc : (next s e).2 = .send ∨ (next s e).2 = .ask) : (next s e).1.stalls < maxStalls := by
+  cases e <;> simp only [next, stop] at hc ⊢ <;> (repeat' split at hc) <;> (repeat' split) <;>
+    (try simp_all) <;> (try omega)
+
+structure Budget where
+  requests : Nat
+  bytes : Nat
+  total : Nat
+
+def admitDispatch (b : Budget) (piece : Nat) : Option Budget :=
+  if b.requests < maxRequests ∧ b.total ≤ maxTotal ∧ b.bytes + piece ≤ maxCopies * b.total then
+    some { b with requests := b.requests + 1, bytes := b.bytes + piece }
+  else none
+
+theorem admit_bounded (b c : Budget) (piece : Nat) (h : admitDispatch b piece = some c) :
+    c.requests = b.requests + 1 ∧ c.requests ≤ 16 ∧ c.bytes = b.bytes + piece ∧
+      c.bytes ≤ 3 * c.total ∧ c.total = b.total := by
+  unfold admitDispatch at h
+  split at h
+  · rename_i hc
+    cases h
+    simp only [maxRequests, maxCopies] at hc
+    obtain ⟨hr, _, hb⟩ := hc
+    exact ⟨rfl, Nat.succ_le_of_lt hr, rfl, hb, rfl⟩
+  · cases h
 
 /-- The last step of a whole upload: the events are taken while it goes on. -/
 def run (s : State) : List Event → Step
@@ -143,7 +180,7 @@ def events : List (String × Nat × Event) :=
    ("incomplete", 2, .incomplete 2), ("incomplete", 3, .incomplete 3), ("incomplete", 4, .incomplete 4),
    ("refused", 0, .refused), ("lost", 0, .lost), ("unsent", 0, .unsent)]
 
-def rows : List String :=
+def stepRows : List String :=
   [0, 1, 2].flatMap fun offset =>
   [false, true].flatMap fun asking =>
   [false, true].flatMap fun unsure =>
@@ -152,6 +189,26 @@ def rows : List String :=
     let s : State := { total := 3, offset, requests, asking, unsure }
     let (t, step) := next s e
     s!"{offset} {bit asking} {bit unsure} {requests} {name} {held} -> {t.offset} {bit t.asking} {bit t.unsure} {t.requests} {stepName step}"
+
+def stallRows : List String :=
+  [1, 2].flatMap fun stalls =>
+  [0, 1].flatMap fun offset =>
+  [false, true].flatMap fun unsure =>
+  [offset, offset + 1].map fun held =>
+    let s : State := { total := 3, offset, requests := 1, asking := false, unsure, stalls }
+    let (t, step) := next s (.incomplete held)
+    s!"stall {offset} {bit unsure} {stalls} {held} -> {t.offset} {t.stalls} {t.requests} {stepName step}"
+
+def admitRows : List String :=
+  [(0, 0, 3, 0), (15, 0, 3, 3), (16, 0, 3, 0), (0, 6, 3, 3), (0, 7, 3, 3), (0, 9, 3, 0), (0, 9, 3, 1), (1, 0, 0, 0),
+   (0, 0, maxTotal, 1), (0, 0, maxTotal + 1, 0), (0, 3 * maxTotal, maxTotal, 1), (0, 3 * maxTotal, maxTotal, 0)].map
+    fun (requests, bytes, total, piece) =>
+      let head := s!"budget {requests} {bytes} {total} {piece} -> "
+      match admitDispatch { requests, bytes, total } piece with
+      | some b => head ++ s!"{b.requests} {b.bytes}"
+      | none => head ++ "no"
+
+def rows : List String := stepRows ++ stallRows ++ admitRows
 
 end GmailUpload
 

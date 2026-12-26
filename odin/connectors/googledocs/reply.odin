@@ -4,6 +4,7 @@ package connector_googledocs
 
 import "base:runtime"
 import "core:encoding/json"
+import "core:mem"
 import "core:strconv"
 import "core:strings"
 import google "../google"
@@ -12,31 +13,58 @@ import transport "../transport"
 @(private)
 Reply :: struct {
 	valid, object, leak, bad_next: bool,
+	hidden:                        bool, // the document holds one of the hidden strings
 	nodes:                         int,
 	next:                          string, // owned by the caller of scan; "" means the last page
 }
 
-// One pass over a JSON document: validity and depth, the top level kind, the
-// value count, the top level nextPageToken and any copy of token. is_valid
-// limits the depth to 128; the token loop does not recurse.
+// Every decoded string may be a copy of a secret, so it is wiped before its
+// memory is given back.
 @(private)
-scan :: proc(data: []u8, token: string, allocator := context.allocator) -> (r: Reply, err: runtime.Allocator_Error) {
+release_decoded :: proc(text: string, allocator := context.allocator) {
+	mem.zero_explicit(raw_data(text), len(text))
+	delete(text, allocator)
+}
+
+// Documents walked token by token on this thread; only tests count.
+@(private, thread_local)
+walks: int
+
+// One pass over a JSON document: validity and depth, the top level kind, the
+// value count, the top level nextPageToken, any copy of token or of a hidden
+// string, in a value or in a key, as written or with escapes, and with walk the
+// shape of a document that is to be sent. is_valid limits the depth to 128; the
+// token loop does not recurse. An escaped string is decoded at most once,
+// whatever reads it. Without paged the cursor is neither matched nor copied and
+// next and bad_next stay empty. A next that the caller does not keep goes to
+// release_decoded.
+@(private)
+scan :: proc(data: []u8, token: string, allocator := context.allocator, hidden: []string = nil, paged := true, walk: ^Walk = nil) -> (r: Reply, err: runtime.Allocator_Error) {
 	// The tokenizer ends at a NUL byte, so bytes after one would pass unseen.
 	if strings.index_byte(string(data), 0) >= 0 || !json.is_valid(data, .JSON) {return {}, nil}
+	when ODIN_TEST {walks += 1}
 	found: Reply
 	found.valid = true
 	found.leak = token != "" && strings.contains(string(data), token)
+	// The shortest string to look for; an escaped copy is never shorter.
+	shortest := len(token) if token != "" else max(int)
+	for secret in hidden {
+		shortest = min(shortest, len(secret))
+		if strings.contains(string(data), secret) {found.hidden = true}
+	}
 	published := false
-	defer if !published {delete(found.next, allocator)}
+	defer if !published {release_decoded(found.next, allocator)}
 	t := json.make_tokenizer(string(data), .JSON)
-	depth, seen_next := 0, false
-	before, last: json.Token
+	// cursor_key: the key that was read last at the top names the cursor.
+	depth, seen_next, cursor_key := 0, false, false
+	last: json.Token
 	for {
 		k, terr := json.get_token(&t)
 		// The end of the text is reported as an error as well.
 		if k.kind == .EOF {break}
 		if terr != .None {return {}, nil}
 		if last.kind == .Invalid {found.object = k.kind == .Open_Brace}
+		if walk != nil {walk_step(walk, k)}
 		value := false
 		#partial switch k.kind {
 		case .Colon:
@@ -48,32 +76,41 @@ scan :: proc(data: []u8, token: string, allocator := context.allocator) -> (r: R
 			found.nodes += 1
 			value = last.kind == .Colon
 		}
-		if value && depth == 1 && before.text == `"nextPageToken"` {
+		key := paged && depth == 1 && k.kind == .String && !value
+		copied := false
+		if paged && value && depth == 1 && cursor_key {
 			if seen_next {found.bad_next = true}
 			seen_next = true
 			if k.kind == .String && len(k.text) > 2 {
-				if found.next == "" {
-					text, uerr := json.unquote_string(k, .JSON, allocator)
-					if uerr != .None {return {}, .Out_Of_Memory}
-					found.next = text
-				}
+				copied = found.next == ""
 			} else if k.kind != .Null {
 				found.bad_next = true
 			}
 		}
-		if k.kind == .Open_Brace || k.kind == .Open_Bracket {depth += 1}
-		check_escaped := token != "" && !found.leak
+		escaped := k.kind == .String && strings.index_byte(k.text, '\\') >= 0
+		check := escaped && len(k.text) - 2 >= shortest && ((token != "" && !found.leak) || (len(hidden) > 0 && !found.hidden))
 		when MUTANT == "raw_token_only" {
-			check_escaped = false
+			check = false
 		}
-		// An escaped copy is never shorter than the token.
-		if check_escaped && k.kind == .String && len(k.text) >= len(token) + 2 && strings.index_byte(k.text, '\\') >= 0 {
+		if key {cursor_key = k.text == `"nextPageToken"`}
+		if copied || check || (key && escaped) {
 			plain, uerr := json.unquote_string(k, .JSON, allocator)
 			if uerr != .None {return {}, .Out_Of_Memory}
-			found.leak = strings.contains(plain, token)
-			delete(plain, allocator)
+			if check {
+				if token != "" && strings.contains(plain, token) {found.leak = true}
+				for secret in hidden {
+					if strings.contains(plain, secret) {found.hidden = true}
+				}
+			}
+			if key {cursor_key = plain == "nextPageToken"}
+			if copied {
+				found.next = plain
+			} else {
+				release_decoded(plain, allocator)
+			}
 		}
-		before, last = last, k
+		if k.kind == .Open_Brace || k.kind == .Open_Bracket {depth += 1}
+		last = k
 	}
 	published = true
 	return found, nil
@@ -210,7 +247,11 @@ UNKNOWN_TEXT :: "Google may have made the change. Check the result before you ru
 @(private)
 UNUSABLE_TEXT :: "Google accepted the change, but its answer cannot be used. Check the result before you run the command again."
 @(private)
+ADDRESS_TEXT :: "Google made the change. Its answer holds the private upload address, so it was not printed."
+@(private)
 LEAKED_TEXT :: "Google made the change. Its answer holds the access token, so it was not printed."
+@(private)
+UNSYNCED_TEXT :: "The output file was written whole, but its folder could not be synced, so it may not survive a crash."
 @(private)
 REPLACE_TEXT :: "noko cannot check a file before it replaces the content, so this command is not available."
 @(private)
@@ -312,7 +353,7 @@ write_failure :: proc(err: ^strings.Builder, o: Outcome, r: ^Request) -> int {
 		w(&text, "Google was not reached: ")
 		w(&text, transport.code_text(o.code))
 	case .Output_Failed:
-		w(&text, "The output file could not be written.")
+		w(&text, o.detail != "" ? o.detail : "The output file could not be written.")
 	case .Cancelled:
 		w(&text, "Cancelled.")
 	case .Memory:

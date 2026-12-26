@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlsplit
 
 TOKEN = "synthetic-bearer-token"
+LIMIT = 1800  # seconds for one process; deadlines under test are the product's own
 PREFIX = "/gmail/v1/users/me/"
 FIELDS = "id,threadId,snippet"
 LIST_FIELDS = "messages(id,threadId),nextPageToken"
@@ -29,9 +30,11 @@ LABELS_MASK = "labels(id,name,type,messageListVisibility,labelListVisibility,col
 THREAD_MASK = "id,historyId,snippet,messages(id,threadId,snippet)"
 THREADS_MASK = "threads(id,snippet,historyId),nextPageToken,resultSizeEstimate"
 # The detail mask of a collection. It names the part fields down to the nesting
-# limit of six and never selects inline data, headers or addresses.
+# limit of six, asks one level further only for child presence, and never selects
+# inline data, headers or addresses.
 PART_FIELDS = "partId,filename,mimeType,body(attachmentId,size)"
-DETAIL_MASK = "id,threadId,snippet,payload(" + PART_FIELDS + (",parts(" + PART_FIELDS) * 6 + ")" * 7
+DETAIL_MASK = ("id,threadId,snippet,payload(" + PART_FIELDS + (",parts(" + PART_FIELDS) * 6
+               + ",parts(partId)" + ")" * 7)
 DETAIL_QUERY = (("format", "full"), ("fields", DETAIL_MASK))
 ATT_QUERY = (("fields", "size,data"),)
 MAX_ATTACHMENT = 15_000_000
@@ -311,7 +314,36 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, json.dumps(body).encode())
 
 
+def process(argv, env, cwd, launch=subprocess.run):
+    return launch(argv, capture_output=True, text=True, timeout=LIMIT, env=env, cwd=cwd)
+
+
+def ship_process(noko, args, env, cwd, launch=subprocess.run):
+    return process([noko, "gmail", *args], env, cwd, launch)
+
+
+def fx_process(driver, port, root, args, opts, env, cwd, launch=subprocess.run):
+    return process([driver, "--port", str(port), "--store", str(root), *opts, "--", *args], env, cwd, launch)
+
+
+def limits_self_test():
+    """Stubs both launches: their arguments and limits, and one launch per call."""
+    seen = []
+
+    def stub(argv, **options):
+        seen.append((argv, options))
+
+    ship_process("noko", ["profile"], {"K": "v"}, "dir", launch=stub)
+    fx_process("driver", 7, "root", ["labels"], ["--opt"], {"K": "v"}, "dir", launch=stub)
+    options = {"capture_output": True, "text": True, "timeout": 1800, "env": {"K": "v"}, "cwd": "dir"}
+    want = [(["noko", "gmail", "profile"], options),
+            (["driver", "--port", "7", "--store", "root", "--opt", "--", "labels"], options)]
+    if seen != want:
+        raise RuntimeError(f"process launches: {seen}")
+
+
 def main():
+    limits_self_test()
     noko, driver, scratch, mode = sys.argv[1], sys.argv[2], Path(sys.argv[3]), sys.argv[4]
     server = Provider()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -331,13 +363,12 @@ def main():
     def ship(*args, forged=None):
         server.log.clear()
         child = dict(env(), **(forged or {}))
-        done = subprocess.run([noko, "gmail", *args], capture_output=True, text=True, timeout=60, env=child, cwd=scratch)
+        done = ship_process(noko, args, child, scratch)
         return done.returncode, done.stdout, done.stderr
 
     def fx(root, *args, opts=()):
         server.log.clear()
-        done = subprocess.run([driver, "--port", str(server.port), "--store", str(root), *opts, "--", *args],
-                              capture_output=True, text=True, timeout=120, env=env(), cwd=scratch)
+        done = fx_process(driver, server.port, root, args, opts, env(), scratch)
         return done.returncode, done.stdout, done.stderr
 
     def expect(cond, detail):

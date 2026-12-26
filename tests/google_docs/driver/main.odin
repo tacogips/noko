@@ -6,14 +6,15 @@
 //   driver run <config.json>   cli_parse and run with the arguments of the file
 package main
 
+import "base:runtime"
 import "core:crypto/cert_store"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strings"
-import "core:thread"
 import "core:time"
 import auth "../../../odin/connectors/auth"
+import canceller "../../connector_base/canceller"
 import google "../../../odin/connectors/google"
 import googledocs "../../../odin/connectors/googledocs"
 import registry "../../../odin/connectors/registry"
@@ -35,6 +36,7 @@ Config :: struct {
 	scopes:      string,
 	state:       string,
 	expires_at:  i64,
+	fail_step:   string, // a step of saving a download that fails: close, publish or sync_dir; "reserve" refuses the output its memory
 }
 
 Secrets :: struct {
@@ -44,6 +46,7 @@ Secrets :: struct {
 config: Config
 secrets: Secrets
 cancel: transport.Cancel
+watcher: canceller.Watcher
 store: auth.Store
 token_client, api_client: transport.Client
 roots: cert_store.Store
@@ -78,14 +81,11 @@ open_clients :: proc() {
 	}
 }
 
+// The caller ends the watcher with canceller.stop once the command is over.
 start_cancel :: proc() {
 	if config.cancel_file == "" {return}
-	// Reads globals only and frees its own handle, so nobody joins it.
-	th := thread.create_and_start(proc() {
-		for !os.exists(config.cancel_file) {time.sleep(10 * time.Millisecond)}
-		transport.cancel(&cancel)
-	}, self_cleanup = true)
-	if th == nil {die("no thread for the cancellation")}
+	job := canceller.Job{marker = config.cancel_file, wait = canceller.MARKER_WAIT, cancel = &cancel}
+	if !canceller.start(&watcher, job) {die("no thread for the cancellation")}
 }
 
 write_all :: proc(file: ^os.File, text: string) {
@@ -96,6 +96,19 @@ write_all :: proc(file: ^os.File, text: string) {
 		rest = rest[n:]
 	}
 }
+
+// Refuses every request for memory.
+no_memory :: proc(_: rawptr, mode: runtime.Allocator_Mode, _, _: int, _: rawptr, _: int, _ := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		return nil, .Out_Of_Memory
+	}
+	return nil, nil
+}
+
+fail_close :: proc(_: rawptr, step: transport.Save_Step) -> bool {return step != .Close}
+fail_publish :: proc(_: rawptr, step: transport.Save_Step) -> bool {return step != .Publish}
+fail_sync :: proc(_: rawptr, step: transport.Save_Step) -> bool {return step != .Sync_Dir}
 
 run_command :: proc() -> int {
 	out, err: strings.Builder
@@ -111,8 +124,17 @@ run_command :: proc() -> int {
 			now = proc(_: rawptr) -> i64 {return time.time_to_unix(time.now())},
 		}
 		env := googledocs.Env{google = &signin_env, client = &api_client, cancel = &cancel}
+		switch config.fail_step {
+		case "":
+		case "reserve":  out.buf.allocator = {procedure = no_memory}
+		case "close":    env.save_probe = {at = fail_close}
+		case "publish":  env.save_probe = {at = fail_publish}
+		case "sync_dir": env.save_probe = {at = fail_sync}
+		case:            die("unknown step")
+		}
 		start_cancel()
 		code = googledocs.run(&env, &request, &out, &err)
+		canceller.stop(&watcher)
 	}
 	write_all(os.stdout, strings.to_string(out))
 	write_all(os.stderr, strings.to_string(err))

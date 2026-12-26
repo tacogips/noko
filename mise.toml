@@ -2157,7 +2157,7 @@ python -B "$deps" odin/connectors/transport --require odin/connectors/secret --r
 python -B "$deps" odin/connectors/auth --require odin/connectors/secret --forbid odin/connectors/transport --forbid odin/connectors/registry --forbid vendor --forbid odin/cmd
 python -B "$deps" odin/connectors/gmail --require odin/connectors/transport --require odin/connectors/registry --forbid odin/connectors/auth --forbid odin/cmd
 for mode in $check_modes; do
-  for row in secret:3 registry:2 transport:6 auth:6; do
+  for row in secret:3 registry:2 transport:7 auth:6; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$package-$mode" 2>&1) || { echo "$out"; exit 1; }
@@ -2165,6 +2165,11 @@ for mode in $check_modes; do
     echo "$out" | grep -Eq "Finished $count tests"
   done
 done
+# The cancellation watcher that the connector drivers share.
+fixture=$(mktemp -d "$d/canceller-fixture.XXXXXXXX")
+out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/tests/connector_base/canceller" -vet $check_plain -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/canceller-tests" 2>&1) || { echo "$out"; exit 1; }
+echo "$out"
+echo "$out" | grep -Eq "Finished 1 tests?"
 .raven/raven lean prove odin/connectors/transport/proofs/Hop.lean
 .raven/raven quint check odin/connectors/auth/refresh.qnt
 odin build tests/connector_base/vectors $check_plain -vet -out:"$d/vectors"
@@ -2201,7 +2206,7 @@ odin build odin/connectors/google/replay -vet -o:none -out:"$d/replay"
 python -B tests/google_auth/check.py model "$d/replay" "$d/model"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in google:10 registry:2 auth:6; do
+  for row in google:11 registry:2 auth:6; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2231,7 +2236,7 @@ python -B "$deps" odin/connectors/registry --forbid odin/connectors/googledocs -
 python -B "$deps" odin/cmd/noko --require odin/connectors/googledocs
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in googledocs:17 registry:2; do
+  for row in googledocs:26 registry:2; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2264,7 +2269,7 @@ odin build "$suite/vectors" -vet -o:none -out:"$d/vectors"
 python -B "$suite/write_check.py" proofs "$d/vectors" "$d/proofs"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in googledocs:17 registry:2; do
+  for row in googledocs:26 registry:2; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2515,7 +2520,7 @@ python -B "$deps" odin/connectors/registry --forbid odin/connectors/notion --for
 python -B "$deps" odin/cmd/noko --require odin/connectors/notion
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in notion:23 registry:2 transport:6; do
+  for row in notion:23 registry:2 transport:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2544,7 +2549,7 @@ odin build tests/notion_write/vectors $check_plain -vet -out:"$d/vectors"
 python -B tests/notion_write/cases.py proofs "$d/vectors"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in notion:23 registry:2 transport:6; do
+  for row in notion:23 registry:2 transport:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2576,7 +2581,7 @@ odin build odin/connectors/calendar/replay -vet -o:none -out:"$d/replay"
 python -B "$suite/check.py" model "$d/replay" "$d/model"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in calendar:9 registry:2; do
+  for row in calendar:10 registry:2; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2605,7 +2610,7 @@ python -B "$deps" odin/connectors/gmail --forbid odin/connectors/auth --forbid o
 python -B "$deps" odin/cmd/noko --require odin/connectors/gmailcli
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in gmail:56 gmailcli:7; do
+  for row in gmail:62 gmailcli:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2636,7 +2641,7 @@ python -B "$deps" odin/cmd/noko --require odin/connectors/gmailwrite
 lean=odin/connectors/gmailwrite/proofs/Upload.lean
 .raven/raven lean prove "$lean"
 if grep -Enw 'sorry|admit|axiom|native_decide|partial|unsafe' "$lean"; then exit 1; fi
-for theorem in unsure_latched lost_is_unsure refused_is_certain offset_grows offset_inside requests_bounded run_refused_certain; do
+for theorem in unsure_latched lost_is_unsure refused_is_certain offset_grows offset_inside requests_bounded stalls_bounded admit_bounded run_refused_certain; do
   grep -q "^theorem $theorem" "$lean"
 done
 lean --run "$lean" >"$d/lean.txt"
@@ -2644,9 +2649,9 @@ for mode in $check_modes; do
   mkdir "$d/$mode"
   odin build tests/gmail_write/vectors -vet -o:"$mode" -out:"$d/$mode/vectors"
   "$d/$mode/vectors" >"$d/$mode/odin.txt"
-  test "$(wc -l <"$d/$mode/odin.txt")" -eq 324
+  test "$(wc -l <"$d/$mode/odin.txt")" -eq 352
   cmp "$d/lean.txt" "$d/$mode/odin.txt"
-  for row in gmailwrite:24 gmailcli:7; do
+  for row in gmailwrite:31 gmailcli:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }

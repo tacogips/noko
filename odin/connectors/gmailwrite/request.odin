@@ -3,6 +3,7 @@
 // pure.
 package connector_gmailwrite
 
+import "core:mem"
 import "core:unicode/utf8"
 import gmail "../gmail"
 
@@ -95,6 +96,17 @@ sends :: proc(op: Operation) -> bool {
 	case .Send_Message, .Send_Reply, .Send_Forward, .Send_Draft:
 		return true
 	case .None, .Drafts_List, .Draft_Get, .Draft_Create, .Draft_Update, .Draft_Delete, .Draft_Reply, .Draft_Forward:
+		return false
+	}
+	return false
+}
+
+// Whether an accepted request of op changed something at Gmail.
+mutates :: proc(op: Operation) -> bool {
+	switch op {
+	case .Draft_Create, .Draft_Update, .Draft_Delete, .Draft_Reply, .Draft_Forward, .Send_Message, .Send_Reply, .Send_Forward, .Send_Draft:
+		return true
+	case .None, .Drafts_List, .Draft_Get:
 		return false
 	}
 	return false
@@ -223,4 +235,10 @@ parse :: proc(args: []string, default_account: string) -> (Request, gmail.Status
 	}
 	if seen & row.required != row.required {return {}, .Invalid}
 	return req, .Ok
+}
+
+// The target of drafts list, with the field mask of what it prints.
+@(private)
+drafts_target :: proc(req: Request, allocator: mem.Allocator) -> (target: string, st: gmail.Status) {
+	return gmail.list_page_target("drafts", req.first, req.after, req.q, req.has_q, "drafts(id,message(id,threadId)),nextPageToken,resultSizeEstimate", allocator)
 }

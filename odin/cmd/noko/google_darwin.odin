@@ -12,6 +12,7 @@ import "core:sys/posix"
 import "core:time"
 import approot "../../approot"
 import auth "../../connectors/auth"
+import gmail "../../connectors/gmail"
 import google "../../connectors/google"
 import registry "../../connectors/registry"
 import transport "../../connectors/transport"
@@ -26,9 +27,22 @@ google_stop :: proc "c" (sig: posix.Signal) {
 	transport.cancel(&google_cancel)
 }
 
+// Set when a line could not be written, so that no run ends as a success that
+// nobody saw.
 @(private = "file")
-google_line :: proc(fd: ^os.File, text: string) {
-	os.write_string(fd, text)
+google_unwritten: bool
+
+@(private = "file")
+google_line :: proc(fd: posix.FD, text: string) {
+	if !gmail.deliver(gmail.fd_sink(fd), text) {google_unwritten = true}
+}
+
+// code, or a nonzero one when output was lost.
+@(private = "file")
+google_exit :: proc(code: int) -> int {
+	if !google_unwritten || code != 0 {return code}
+	failed, _ := google.exit_of(.Store_Failed)
+	return failed
 }
 
 @(private = "file")
@@ -36,7 +50,7 @@ google_fail :: proc(st: google.Status, text: string) -> int {
 	code, name := google.exit_of(st)
 	b := strings.builder_make(context.temp_allocator)
 	google.write_error(&b, name, text)
-	google_line(os.stderr, strings.to_string(b))
+	google_line(posix.STDERR_FILENO, strings.to_string(b))
 	return code
 }
 
@@ -87,19 +101,20 @@ google_client_file :: proc(path: string, config: ^google.Client_Config) -> (st: 
 }
 
 google_main :: proc(args: []string) -> int {
+	// So that a closed pipe is a failed write, which every path below reports.
+	flowrun.native_ignore_sigpipe()
 	// Usage and help come first and touch nothing.
 	request, parsed := google.cli_parse(args)
 	if !parsed {
 		b := strings.builder_make(context.temp_allocator)
 		google.write_error(&b, "USAGE", "Bad arguments. Run: noko google --help")
-		google_line(os.stderr, strings.to_string(b))
+		google_line(posix.STDERR_FILENO, strings.to_string(b))
 		return 2
 	}
 	if request.verb == .Help {
-		google_line(os.stdout, google.USAGE)
-		return 0
+		google_line(posix.STDOUT_FILENO, google.USAGE)
+		return google_exit(0)
 	}
-	flowrun.native_ignore_sigpipe()
 
 	login := request.verb == .Login
 	home := os.get_env("HOME", context.temp_allocator)
@@ -156,8 +171,8 @@ google_main :: proc(args: []string) -> int {
 		now = proc(_: rawptr) -> i64 {return time.time_to_unix(time.now())},
 		open = proc(_: rawptr, url: string) -> bool {return google.launch("/usr/bin/osascript", url)},
 		say = proc(_: rawptr, line: string) {
-			google_line(os.stderr, line)
-			google_line(os.stderr, "\n")
+			google_line(posix.STDERR_FILENO, line)
+			google_line(posix.STDERR_FILENO, "\n")
 		},
 	}
 	out := strings.builder_make()
@@ -165,7 +180,10 @@ google_main :: proc(args: []string) -> int {
 	defer strings.builder_destroy(&out)
 	defer strings.builder_destroy(&err)
 	code := google.cli_run(&env, &request, &config, &out, &err)
-	google_line(os.stdout, strings.to_string(out))
-	google_line(os.stderr, strings.to_string(err))
-	return code
+	google_line(posix.STDOUT_FILENO, strings.to_string(out))
+	if google_unwritten {
+		google_line(posix.STDERR_FILENO, "noko google: The result could not be written. Check with: noko google auth accounts\n")
+	}
+	google_line(posix.STDERR_FILENO, strings.to_string(err))
+	return google_exit(code)
 }
