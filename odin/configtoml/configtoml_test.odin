@@ -239,6 +239,7 @@ admission_reads_only_private_single_files :: proc(t: ^testing.T) {
 	replaced_reads_are_complete_or_contended(t)
 	a_set_edits_the_file_that_holds_the_name(t)
 	probes_claim_only_what_was_seen(t)
+	interrupted_transfers_are_bounded(t)
 }
 
 // The guarded read of a set meets a file moved aside by a writer that takes no
@@ -1411,4 +1412,102 @@ refused_key_storage_gives_no_partial_config :: proc(t: ^testing.T) {
 	if !testing.expect(t, mixed_ok) {return}
 	_, refused := validate_document(mixed, "/Users/alice", a)
 	testing.expect_value(t, refused.kind, Admission_Kind.Toml_Syntax)
+}
+
+// Scripted reads and writes: `storm` interrupts seventeen calls in a row, else
+// sixteen, three bytes and sixteen more. Later calls are healthy, so a loop
+// without a bound ends and succeeds.
+@(private = "file")
+Transfers :: struct {
+	storm:         bool,
+	reads, writes: int,
+}
+
+@(private = "file")
+planned_transfer :: proc(storm: bool, calls, n: int) -> (take: int, err: i32) {
+	if storm {
+		if calls <= 17 {return -1, EINTR_ERRNO}
+		return n, 0
+	}
+	if calls <= 16 || (calls >= 18 && calls <= 33) {return -1, EINTR_ERRNO}
+	if calls == 17 {return min(n, 3), 0}
+	return n, 0
+}
+
+@(private = "file")
+transfer_read :: proc(data: rawptr, fd: i32, bytes: []u8) -> (int, i32) {
+	s := cast(^Transfers)data
+	s.reads += 1
+	n, err := planned_transfer(s.storm, s.reads, len(bytes))
+	if n < 0 {return n, err}
+	return int(posix.read(posix.FD(fd), raw_data(bytes), uint(n))), 0
+}
+
+@(private = "file")
+transfer_write :: proc(data: rawptr, fd: i32, bytes: []u8) -> (int, i32) {
+	s := cast(^Transfers)data
+	s.writes += 1
+	n, err := planned_transfer(s.storm, s.writes, len(bytes))
+	if n < 0 {return n, err}
+	return int(posix.write(posix.FD(fd), raw_data(bytes), uint(n))), 0
+}
+
+// The file holds `want`, with no stage beside it and a free guard.
+@(private = "file")
+expect_published :: proc(t: ^testing.T, f: ^Fixture, want: string) {
+	got := admit_config(f.location, f.home, f.allocator)
+	testing.expect_value(t, got.state, Admission_State.Valid)
+	testing.expect_value(t, got.text, want)
+	testing.expect(t, !exists(stage_path(f, 0), f.allocator), "a stage was left")
+	testing.expect(t, !guard_taken(f), "the guard is still held")
+}
+
+// Seventeen interruptions in a row refuse admission, a guarded set and a forced
+// init, leaving the bytes.
+@(private = "file")
+interrupted_transfers_are_bounded :: proc(t: ^testing.T) {
+	ORIGINAL :: "[media.tools]\nkeep = 'yes'\n"
+	REPLACEMENT :: "[tools]\ngit_executable = '/usr/bin/true'\n"
+	f: Fixture
+	if !fixture_open(t, &f) {return}
+	defer fixture_close(&f)
+	a := f.allocator
+	testing.expect_value(t, write_config_atomic(f.location, ORIGINAL, false, a), Write_Error.None)
+
+	s := Transfers{storm = true}
+	// lifetime: the hooks borrow `s` for the calls below.
+	reading := Write_Hook{data = &s, read = transfer_read}
+	writing := Write_Hook{data = &s, write = transfer_write}
+	refused := admit_config_hooked(f.location, f.home, reading, a)
+	testing.expect_value(t, refused.error.kind, Admission_Kind.Unreadable)
+	testing.expect_value(t, refused.text, "")
+	testing.expect_value(t, s.reads, 17)
+
+	// The preflight reads for real; the read under the guard is refused.
+	s = {storm = true}
+	set := set_config_key_hooked(f.location, f.home, "tools.git_executable", "/usr/bin/git", reading, a)
+	testing.expect_value(t, set.status, Set_Status.Corrupt_Existing)
+	testing.expect_value(t, s.reads, 17)
+	expect_published(t, &f, ORIGINAL)
+
+	s = {storm = true}
+	set = set_config_key_hooked(f.location, f.home, "tools.git_executable", "/usr/bin/git", writing, a)
+	testing.expect_value(t, set.status, Set_Status.Write_Failed)
+	testing.expect_value(t, s.writes, 17)
+	expect_published(t, &f, ORIGINAL)
+
+	s = {storm = true}
+	testing.expect_value(t, write_config_atomic_hooked(f.location, REPLACEMENT, true, writing, a), Write_Error.Io)
+	testing.expect_value(t, s.writes, 17)
+	expect_published(t, &f, ORIGINAL)
+
+	s = {}
+	survived := admit_config_hooked(f.location, f.home, reading, a)
+	testing.expect_value(t, survived.state, Admission_State.Valid)
+	testing.expect_value(t, survived.text, ORIGINAL)
+	// Sixteen interruptions, three bytes, sixteen more, then the rest.
+	s = {}
+	testing.expect_value(t, write_config_atomic_hooked(f.location, REPLACEMENT, true, writing, a), Write_Error.None)
+	testing.expect_value(t, s.writes, 34)
+	expect_published(t, &f, REPLACEMENT)
 }

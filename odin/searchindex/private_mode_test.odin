@@ -174,6 +174,12 @@ released_generation_is_retired_however_far_the_head_moved :: proc(t: ^testing.T)
 	testing.expect_value(t, engine.reader_verify(held), engine.Failure.None)
 	older_sweep_resumes_across_writers(t)
 	sweep_names_are_never_taken_from_others(t)
+	head_stage_names_are_never_taken_from_others(t)
+	older_probes_never_exceed_the_ceiling(t)
+	stage_failures_keep_their_verdicts(t)
+	rival_heads_are_never_replaced(t)
+	moved_generations_are_neither_published_nor_removed(t)
+	failed_closes_stop_the_publication(t)
 }
 
 @(private = "file")
@@ -396,4 +402,503 @@ older_sweep_resumes_across_writers :: proc(t: ^testing.T) {
 	testing.expect(t, !exists(root, "gen-1"), "the next pass did not return to it")
 	testing.expect(t, identity(occupied) == occupant && content(occupied) == "keep me", "a foreign stage name was taken")
 	testing.expect_value(t, engine.reader_verify(readers[1]), engine.Failure.None)
+}
+
+@(private = "file")
+Head_Attack :: enum {
+	None,
+	Refuse_Rename, // a directory takes the head name, so the rename fails
+	Replace_Stage, // another file with the same bytes replaces the staged head
+	Crash,
+}
+
+@(private = "file")
+Head_Intrusion :: struct {
+	root, stage: string, // `stage` is the name this attempt must have staged at
+	attack:      Head_Attack,
+	ran:         int,
+	found:       bool, // the stage was there when the hook ran
+	planted:     [2]u64, // the identity of the substitute
+}
+
+@(private = "file")
+rename_path :: proc(from, to: string) -> bool {
+	return posix.rename(strings.clone_to_cstring(from, context.temp_allocator), strings.clone_to_cstring(to, context.temp_allocator)) == 0
+}
+
+@(private = "file")
+attack_head :: proc(data: rawptr, p: engine.Phase) -> bool {
+	if p != .Before_Rename {return false}
+	x := (^Head_Intrusion)(data)
+	x.ran += 1
+	stage := fmt.tprintf("%s/%s", x.root, x.stage)
+	x.found = identity(stage) != ([2]u64{})
+	if !x.found {return false}
+	head := fmt.tprintf("%s/%s", x.root, engine.HEAD_NAME)
+	saved := fmt.tprintf("%s/head.saved", x.root)
+	switch x.attack {
+	case .None:
+	case .Refuse_Rename:
+		if rename_path(head, saved) && make_dir(head, OWNER_DIR) {x.planted = identity(head)}
+	case .Replace_Stage:
+		bytes := content(stage)
+		if rename_path(stage, fmt.tprintf("%s/other", x.root)) && write_owned(stage, bytes) {x.planted = identity(stage)}
+	case .Crash:
+		return true
+	}
+	return false
+}
+
+// A foreign file at head.tmp survives every publication, the staged head is
+// published or removed only while it is the written file, and a crashed attempt
+// does not stop the next one.
+@(private = "file")
+head_stage_names_are_never_taken_from_others :: proc(t: ^testing.T) {
+	root, err := os.make_directory_temp("", "searchindex-head-", context.temp_allocator)
+	if !testing.expect(t, err == nil) {return}
+	defer os.remove_all(root)
+	croot := strings.clone_to_cstring(root, context.temp_allocator)
+	if !testing.expect(t, posix.chmod(croot, transmute(posix.mode_t)u16(OWNER_DIR)) == .OK) {return}
+	fd := i32(posix.open(croot, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
+	if !testing.expect(t, fd >= 0) {return}
+	defer posix.close(posix.FD(fd))
+	dir := engine.Dir{fd = fd, path = root}
+	docs := [?]engine.Doc{{key = "note:001", title = "Alpha", body = "body"}}
+	target := engine.Target {
+		vector        = policy.Vector{present = {true, false}, version = {1, 0}, principal = 1, epoch = 1},
+		identity      = "head-test",
+		field_scalars = 64,
+		docs          = docs[:],
+		encode        = engine.encode_literal_limit,
+	}
+	first, ff := engine.rebuild(dir, &target)
+	if !testing.expect_value(t, ff, engine.Failure.None) || !testing.expect_value(t, first.generation, u64(1)) {return}
+	occupied := fmt.tprintf("%s/head.tmp", root)
+	if !testing.expect(t, write_owned(occupied, "keep me")) {return}
+	occupant := identity(occupied)
+	head := fmt.tprintf("%s/%s", root, engine.HEAD_NAME)
+
+	// Every attempt below stages at head.tmp.<generation>.<n>.
+	publish :: proc(t: ^testing.T, dir: engine.Dir, target: ^engine.Target, x: ^Head_Intrusion) -> (engine.Report, engine.Failure) {
+		// lifetime: the hooks and `x` are used only during the call below.
+		hooks := engine.Hooks{data = x, fail = attack_head}
+		rep, f := engine.rebuild(dir, target, &hooks)
+		testing.expectf(t, x.ran == 1 && x.found, "%v: the hook ran %d times, stage %s found %v", x.attack, x.ran, x.stage, x.found)
+		return rep, f
+	}
+	complete :: proc(t: ^testing.T, dir: engine.Dir, generation: u64) {
+		r, f := engine.open_reader(dir)
+		if !testing.expect_value(t, f, engine.Failure.None) {return}
+		defer engine.reader_close(r)
+		testing.expect_value(t, engine.reader_info(r).generation, generation)
+		testing.expect_value(t, engine.reader_verify(r), engine.Failure.None)
+		for mode in engine.Mode {
+			ix, xf := engine.reader_index(r, mode)
+			testing.expect(t, xf == .None && ix != nil)
+		}
+	}
+	untouched :: proc(t: ^testing.T, path: string, id: [2]u64) {
+		testing.expect(t, identity(path) == id && content(path) == "keep me", "the foreign head.tmp changed")
+	}
+
+	healthy := Head_Intrusion{root = root, stage = "head.tmp.2.1"}
+	second, sf := publish(t, dir, &target, &healthy)
+	if !testing.expect_value(t, sf, engine.Failure.None) || !testing.expect_value(t, second.generation, u64(2)) {return}
+	untouched(t, occupied, occupant)
+	testing.expect(t, !exists(root, "head.tmp.2.1"), "the stage stayed")
+	complete(t, dir, 2)
+	before := strings.clone(content(head), context.temp_allocator)
+
+	refused := Head_Intrusion{root = root, stage = "head.tmp.3.1", attack = .Refuse_Rename}
+	_, rf := publish(t, dir, &target, &refused)
+	testing.expect_value(t, rf, engine.Failure.Engine)
+	testing.expect(t, refused.planted != [2]u64{} && identity(head) == refused.planted, "the head was not blocked")
+	untouched(t, occupied, occupant)
+	testing.expect(t, !exists(root, "head.tmp.3.1"), "the failed rename left its stage")
+	testing.expect(t, posix.rmdir(strings.clone_to_cstring(head, context.temp_allocator)) == .OK)
+	if !testing.expect(t, rename_path(fmt.tprintf("%s/head.saved", root), head)) {return}
+	complete(t, dir, 2)
+
+	swapped := Head_Intrusion{root = root, stage = "head.tmp.3.1", attack = .Replace_Stage}
+	_, wf := publish(t, dir, &target, &swapped)
+	testing.expect_value(t, wf, engine.Failure.Inaccessible)
+	substitute := fmt.tprintf("%s/head.tmp.3.1", root)
+	testing.expect(t, swapped.planted != [2]u64{} && identity(substitute) == swapped.planted, "the substitute was taken")
+	testing.expect_value(t, content(head), before)
+	untouched(t, occupied, occupant)
+	complete(t, dir, 2)
+
+	// The substitute holds the first salted name, so the crash leaves the second.
+	crash := Head_Intrusion{root = root, stage = "head.tmp.3.2", attack = .Crash}
+	_, cf := publish(t, dir, &target, &crash)
+	testing.expect_value(t, cf, engine.Failure.Interrupted)
+	testing.expect(t, exists(root, "head.tmp.3.2"), "a crash leaves its stage")
+	testing.expect_value(t, content(head), before)
+	complete(t, dir, 2)
+
+	retry := Head_Intrusion{root = root, stage = "head.tmp.4.1"}
+	last, lf := publish(t, dir, &target, &retry)
+	if !testing.expect_value(t, lf, engine.Failure.None) || !testing.expect_value(t, last.generation, u64(4)) {return}
+	untouched(t, occupied, occupant)
+	testing.expect(t, identity(substitute) == swapped.planted && exists(root, "head.tmp.3.2"), "a left-over stage was taken")
+	complete(t, dir, 4)
+}
+
+// A budget from a hook lowers the older sweep and never raises it.
+@(private = "file")
+older_probes_never_exceed_the_ceiling :: proc(t: ^testing.T) {
+	root, err := os.make_directory_temp("", "searchindex-ceiling-", context.temp_allocator)
+	if !testing.expect(t, err == nil) {return}
+	defer os.remove_all(root)
+	croot := strings.clone_to_cstring(root, context.temp_allocator)
+	if !testing.expect(t, posix.chmod(croot, transmute(posix.mode_t)u16(OWNER_DIR)) == .OK) {return}
+	fd := i32(posix.open(croot, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
+	if !testing.expect(t, fd >= 0) {return}
+	defer posix.close(posix.FD(fd))
+	dir := engine.Dir{fd = fd, path = root}
+	docs := [?]engine.Doc{{key = "note:001", title = "Alpha", body = "body"}}
+	target := engine.Target {
+		vector        = policy.Vector{present = {true, false}, version = {1, 0}, principal = 1, epoch = 1},
+		identity      = "ceiling-test",
+		field_scalars = 64,
+		docs          = docs[:],
+		encode        = engine.encode_literal_limit,
+	}
+	first, ff := engine.rebuild(dir, &target)
+	if !testing.expect_value(t, ff, engine.Failure.None) || !testing.expect_value(t, first.generation, u64(1)) {return}
+	for id in 2 ..= 1 + engine.MAX_GENERATION_PROBES {
+		if !testing.expect(t, make_dir(fmt.tprintf("%s/gen-%d", root, id), OWNER_DIR)) {return}
+	}
+	far, rf := engine.rebuild(dir, &target)
+	if !testing.expect_value(t, rf, engine.Failure.None) || !testing.expect_value(t, far.generation, u64(4098)) {return}
+
+	budgets := [?]int{-1, 0, 2, 4096, 4097}
+	wanted := [?]int{4096, 4096, 2, 4096, 4096}
+	for budget, i in budgets {
+		// A new pass over the 4097 ids [1, 4098).
+		if !testing.expect(t, write_owned(fmt.tprintf("%s/sweep", root), "sweep 1\n1 4098\n")) {return}
+		probes: Probes
+		// lifetime: the hooks and `probes` are used only during the call below.
+		hooks := engine.Hooks{data = &probes, swept = record_probe, sweep_budget = budget}
+		built, f := engine.rebuild(dir, &target, &hooks)
+		if !testing.expect_value(t, f, engine.Failure.None) || !testing.expect_value(t, built.generation, u64(4099 + i)) {return}
+		testing.expectf(t, probes.count == wanted[i], "budget %d made %d probes", budget, probes.count)
+		testing.expect_value(t, probes.ids[0], u64(1))
+	}
+}
+
+// One private root holding a published first generation.
+@(private = "file")
+Published :: struct {
+	root:   string,
+	fd:     i32, // owned: published_close releases it
+	dir:    engine.Dir,
+	docs:   [1]engine.Doc,
+	target: engine.Target, // lifetime: borrows `docs` of this struct
+}
+
+// `x` must not move afterwards. `first` publishes generation 1.
+@(private = "file")
+published_open :: proc(t: ^testing.T, x: ^Published, first := true) -> bool {
+	x.fd = -1
+	root, err := os.make_directory_temp("", "searchindex-fault-", context.temp_allocator)
+	if !testing.expect(t, err == nil) {return false}
+	x.root = root
+	croot := strings.clone_to_cstring(root, context.temp_allocator)
+	if !testing.expect(t, posix.chmod(croot, transmute(posix.mode_t)u16(OWNER_DIR)) == .OK) {return false}
+	x.fd = i32(posix.open(croot, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
+	if !testing.expect(t, x.fd >= 0) {return false}
+	x.dir = engine.Dir{fd = x.fd, path = root}
+	x.docs = {{key = "note:001", title = "Alpha", body = "body"}}
+	x.target = engine.Target {
+		vector        = policy.Vector{present = {true, false}, version = {1, 0}, principal = 1, epoch = 1},
+		identity      = "fault-test",
+		field_scalars = 64,
+		docs          = x.docs[:],
+		encode        = engine.encode_literal_limit,
+	}
+	if !first {return true}
+	built, f := engine.rebuild(x.dir, &x.target)
+	return testing.expect_value(t, f, engine.Failure.None) && testing.expect_value(t, built.generation, u64(1))
+}
+
+@(private = "file")
+published_close :: proc(x: ^Published) {
+	if x.fd >= 0 {posix.close(posix.FD(x.fd))}
+	if x.root != "" {os.remove_all(x.root)}
+}
+
+// The head is readable and both modes of its generation open.
+@(private = "file")
+expect_complete :: proc(t: ^testing.T, dir: engine.Dir, generation: u64, loc := #caller_location) {
+	r, f := engine.open_reader(dir)
+	if !testing.expect_value(t, f, engine.Failure.None, loc = loc) {return}
+	defer engine.reader_close(r)
+	testing.expect_value(t, engine.reader_info(r).generation, generation, loc = loc)
+	testing.expect_value(t, engine.reader_verify(r), engine.Failure.None, loc = loc)
+	for mode in engine.Mode {
+		ix, xf := engine.reader_index(r, mode)
+		testing.expect(t, xf == .None && ix != nil, loc = loc)
+	}
+}
+
+// Reports the chosen operation as failed.
+@(private = "file")
+Op_Fault :: struct {
+	root: string,
+	site: engine.Fault_Site,
+	name: string,
+	hits: int,
+}
+
+@(private = "file")
+fail_operation :: proc(data: rawptr, site: engine.Fault_Site, name: string) -> bool {
+	x := (^Op_Fault)(data)
+	if site != x.site || name != x.name {return false}
+	x.hits += 1
+	return true
+}
+
+// Called under the publication lock, just before the head is staged.
+@(private = "file")
+refuse_new_names :: proc(data: rawptr) -> bool {
+	x := (^Op_Fault)(data)
+	x.hits += 1
+	posix.chmod(strings.clone_to_cstring(x.root, context.temp_allocator), transmute(posix.mode_t)u16(0o500))
+	return true
+}
+
+// A refused open and a failed flush keep their own verdicts, and a cursor that
+// cannot be staged does not fail a publication.
+@(private = "file")
+stage_failures_keep_their_verdicts :: proc(t: ^testing.T) {
+	x: Published
+	defer published_close(&x)
+	if !published_open(t, &x) {return}
+	head := fmt.tprintf("%s/%s", x.root, engine.HEAD_NAME)
+	before := strings.clone(content(head), context.temp_allocator)
+
+	refused := Op_Fault{root = x.root}
+	// lifetime: the hooks and `refused` are used only during the call below.
+	hooks := engine.Hooks{data = &refused, recheck = refuse_new_names}
+	_, f := engine.rebuild(x.dir, &x.target, &hooks)
+	testing.expect(t, posix.chmod(strings.clone_to_cstring(x.root, context.temp_allocator), transmute(posix.mode_t)u16(OWNER_DIR)) == .OK)
+	testing.expect_value(t, refused.hits, 1)
+	testing.expect_value(t, f, engine.Failure.Inaccessible)
+	testing.expect_value(t, content(head), before)
+	expect_complete(t, x.dir, 1)
+
+	unflushed := Op_Fault{site = .Stage_Write, name = engine.HEAD_TMP}
+	// lifetime: the hooks and `unflushed` are used only during the call below.
+	hooks = engine.Hooks{data = &unflushed, faults = fail_operation}
+	_, f = engine.rebuild(x.dir, &x.target, &hooks)
+	testing.expect_value(t, unflushed.hits, 1)
+	testing.expect_value(t, f, engine.Failure.Engine)
+	testing.expect(t, !exists(x.root, engine.HEAD_TMP), "the failed stage stayed")
+	testing.expect_value(t, content(head), before)
+	expect_complete(t, x.dir, 1)
+
+	// The root refused the removal of generation 2, so the retry takes 3.
+	sweep := fmt.tprintf("%s/sweep", x.root)
+	position := strings.clone(content(sweep), context.temp_allocator)
+	cursor := Op_Fault{site = .Stage_Write, name = engine.SWEEP_TMP}
+	// lifetime: the hooks and `cursor` are used only during the call below.
+	hooks = engine.Hooks{data = &cursor, faults = fail_operation}
+	built, rf := engine.rebuild(x.dir, &x.target, &hooks)
+	testing.expect_value(t, rf, engine.Failure.None)
+	testing.expect_value(t, built.generation, u64(3))
+	testing.expect_value(t, cursor.hits, 1)
+	testing.expect_value(t, content(sweep), position)
+	testing.expect(t, !exists(x.root, engine.SWEEP_TMP), "the failed cursor stage stayed")
+	expect_complete(t, x.dir, 3)
+}
+
+@(private = "file")
+Rival :: struct {
+	root, bytes: string, // `bytes` empty means the bytes of the head itself
+	at:          engine.Phase, // when the head is taken
+	saved:       bool, // the head was moved aside
+	ran:         int,
+	planted:     [2]u64,
+}
+
+@(private = "file")
+plant_head :: proc(data: rawptr, p: engine.Phase) -> bool {
+	x := (^Rival)(data)
+	if p != x.at {return false}
+	x.ran += 1
+	head := fmt.tprintf("%s/%s", x.root, engine.HEAD_NAME)
+	bytes := x.bytes
+	if identity(head) != ([2]u64{}) {
+		if bytes == "" {bytes = content(head)}
+		x.saved = rename_path(head, fmt.tprintf("%s/head.saved", x.root))
+		if !x.saved {return false}
+	}
+	if write_owned(head, bytes) {x.planted = identity(head)}
+	return false
+}
+
+// A regular file that takes the head name after the base was read is kept: on a
+// first publication, and in place of a head with other or identical bytes,
+// during the build and just before the rename.
+@(private = "file")
+rival_heads_are_never_replaced :: proc(t: ^testing.T) {
+	Case :: struct {
+		first: bool, // a head exists before the attempt
+		bytes: string,
+		at:    engine.Phase,
+	}
+	cases := []Case {
+		{false, "rival", .Before_Rename},
+		{true, "rival", .Before_Rename},
+		{true, "", .Before_Rename},
+		{true, "", .After_Word},
+	}
+	for c in cases {
+		x: Published
+		defer published_close(&x)
+		if !published_open(t, &x, c.first) {return}
+		head := fmt.tprintf("%s/%s", x.root, engine.HEAD_NAME)
+		before := strings.clone(content(head), context.temp_allocator)
+		original := identity(head)
+		testing.expectf(t, (len(before) > 0 && original != [2]u64{}) == c.first, "%v: unexpected head before the attempt", c)
+		rival := Rival{root = x.root, bytes = c.bytes, at = c.at}
+		// lifetime: the hooks and `rival` are used only during the call below.
+		hooks := engine.Hooks{data = &rival, fail = plant_head}
+		_, f := engine.rebuild(x.dir, &x.target, &hooks)
+		testing.expectf(t, rival.ran == 1 && rival.saved == c.first, "%v: the rival was not planted", c)
+		testing.expectf(t, f == .Stale, "%v: %v", c, f)
+		testing.expectf(t, rival.planted != [2]u64{} && identity(head) == rival.planted, "%v: the rival was replaced", c)
+		testing.expectf(t, !c.first || rival.planted != original, "%v: the rival is the original file", c)
+		testing.expectf(t, content(head) == (c.bytes if c.bytes != "" else before), "%v: the rival bytes changed", c)
+		testing.expectf(t, !exists(x.root, engine.HEAD_TMP), "%v: the stage stayed", c)
+		next: u64 = 2 if c.first else 1
+		testing.expectf(t, !exists(x.root, fmt.tprintf("gen-%d", next)), "%v: the refused generation stayed", c)
+		testing.expect(t, posix.unlink(strings.clone_to_cstring(head, context.temp_allocator)) == .OK)
+		if c.first {
+			if !testing.expect(t, rename_path(fmt.tprintf("%s/head.saved", x.root), head)) {return}
+			expect_complete(t, x.dir, 1)
+		}
+		built, rf := engine.rebuild(x.dir, &x.target)
+		testing.expect_value(t, rf, engine.Failure.None)
+		testing.expect_value(t, built.generation, next)
+		expect_complete(t, x.dir, next)
+	}
+}
+
+// Moves a generation directory aside and leaves an empty private one there.
+@(private = "file")
+Move :: struct {
+	root:       string,
+	generation: u64,
+	ran:        int,
+	planted:    [2]u64,
+}
+
+@(private = "file")
+move_generation :: proc(x: ^Move) {
+	x.ran += 1
+	name := fmt.tprintf("%s/gen-%d", x.root, x.generation)
+	if rename_path(name, fmt.tprintf("%s/moved-%d", x.root, x.generation)) && make_dir(name, OWNER_DIR) {
+		x.planted = identity(name)
+	}
+}
+
+@(private = "file")
+move_before_rename :: proc(data: rawptr, p: engine.Phase) -> bool {
+	if p == .Before_Rename {move_generation((^Move)(data))}
+	return false
+}
+
+@(private = "file")
+move_at_recheck :: proc(data: rawptr) -> bool {
+	move_generation((^Move)(data))
+	return true
+}
+
+@(private = "file")
+refuse_head_stage :: proc(data: rawptr, site: engine.Fault_Site, name: string) -> bool {
+	return site == .Stage_Write && name == engine.HEAD_TMP
+}
+
+@(private = "file")
+expect_both_kept :: proc(t: ^testing.T, x: ^Published, move: ^Move, head: string, loc := #caller_location) {
+	testing.expect_value(t, move.ran, 1, loc = loc)
+	substitute := fmt.tprintf("%s/gen-%d", x.root, move.generation)
+	testing.expect(t, move.planted != [2]u64{} && identity(substitute) == move.planted, "the substitute was taken", loc = loc)
+	for name in ([]string{engine.MANIFEST_NAME, "literal.db", "word.db"}) {
+		testing.expect(t, exists(x.root, fmt.tprintf("moved-%d/%s", move.generation, name)), "the moved files were removed", loc = loc)
+	}
+	testing.expect_value(t, content(fmt.tprintf("%s/%s", x.root, engine.HEAD_NAME)), head, loc = loc)
+	testing.expect(t, !exists(x.root, engine.HEAD_TMP), "the stage stayed", loc = loc)
+	expect_complete(t, x.dir, 1, loc)
+}
+
+@(private = "file")
+moved_generations_are_neither_published_nor_removed :: proc(t: ^testing.T) {
+	x: Published
+	defer published_close(&x)
+	if !published_open(t, &x) {return}
+	before := strings.clone(content(fmt.tprintf("%s/%s", x.root, engine.HEAD_NAME)), context.temp_allocator)
+
+	published := Move{root = x.root, generation = 2}
+	// lifetime: the hooks and `published` are used only during the call below.
+	hooks := engine.Hooks{data = &published, fail = move_before_rename}
+	_, f := engine.rebuild(x.dir, &x.target, &hooks)
+	testing.expect_value(t, f, engine.Failure.Inaccessible)
+	expect_both_kept(t, &x, &published, before)
+
+	// The substitute holds gen-2, so this attempt fills gen-3. A later failure
+	// must not clean up through either directory.
+	cleaned := Move{root = x.root, generation = 3}
+	// lifetime: the hooks and `cleaned` are used only during the call below.
+	hooks = engine.Hooks{data = &cleaned, recheck = move_at_recheck, faults = refuse_head_stage}
+	_, f = engine.rebuild(x.dir, &x.target, &hooks)
+	testing.expect_value(t, f, engine.Failure.Engine)
+	expect_both_kept(t, &x, &cleaned, before)
+
+	built, rf := engine.rebuild(x.dir, &x.target)
+	testing.expect_value(t, rf, engine.Failure.None)
+	testing.expect_value(t, built.generation, u64(4))
+	expect_complete(t, x.dir, 4)
+}
+
+// A failed close of the manifest or of either copied file stops the publication.
+@(private = "file")
+failed_closes_stop_the_publication :: proc(t: ^testing.T) {
+	x: Published
+	defer published_close(&x)
+	if !published_open(t, &x) {return}
+	head := fmt.tprintf("%s/%s", x.root, engine.HEAD_NAME)
+	before := strings.clone(content(head), context.temp_allocator)
+	old, of := engine.open_reader(x.dir)
+	if !testing.expect_value(t, of, engine.Failure.None) {return}
+	defer engine.reader_close(old)
+
+	manifest := Op_Fault{site = .Manifest_Close, name = engine.MANIFEST_NAME}
+	// lifetime: the hooks and `manifest` are used only during the call below.
+	hooks := engine.Hooks{data = &manifest, faults = fail_operation}
+	_, f := engine.rebuild(x.dir, &x.target, &hooks)
+	testing.expect_value(t, manifest.hits, 1)
+	testing.expect_value(t, f, engine.Failure.Engine)
+	testing.expect_value(t, content(head), before)
+
+	x.docs[0].body = "changed"
+	x.target.vector.version[0] += 1
+	for site in ([]engine.Fault_Site{.Copy_Source_Close, .Copy_Target_Close}) {
+		for name in ([]string{"literal.db", "word.db"}) {
+			copied := Op_Fault{site = site, name = name}
+			// lifetime: the hooks and `copied` are used only during the call below.
+			hooks = engine.Hooks{data = &copied, faults = fail_operation}
+			_, sf := engine.sync(x.dir, &x.target, &hooks)
+			testing.expectf(t, copied.hits == 1 && sf == .Engine, "%v %s: %d hits, %v", site, name, copied.hits, sf)
+			testing.expect_value(t, content(head), before)
+			testing.expect_value(t, engine.reader_verify(old), engine.Failure.None)
+		}
+	}
+	built, sf := engine.sync(x.dir, &x.target)
+	testing.expect_value(t, sf, engine.Failure.None)
+	testing.expect_value(t, built.generation, u64(2))
+	expect_complete(t, x.dir, 2)
+	testing.expect_value(t, engine.reader_verify(old), engine.Failure.None)
 }

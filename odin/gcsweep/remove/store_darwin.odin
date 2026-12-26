@@ -67,7 +67,9 @@ Pass :: struct {
 	skipped:             [dynamic]gs.Skipped_Artifact,
 	// Preview only: the sessions an apply would retire before its message pass.
 	retired:             [dynamic]gs.Session,
-	stopped:             bool, // a fault hook ended the run
+	// The run ends after what was committed: a fault hook, or a kept directory
+	// whose reason could not be recorded.
+	stopped:             bool,
 }
 
 @(private)
@@ -75,10 +77,12 @@ Cleanup :: enum u8 {
 	Incomplete,
 	Clean,
 	Kept, // stays on purpose and does not count against the work limit
+	Unreported, // stays, and its reason could not be recorded
 }
 
 @(private)
 record_skipped :: proc(p: ^Pass, id, root, reason: string) -> bool {
+	if !proceed(.Before_Skip, id) {return false}
 	session, session_err := strings.clone(id, p.scratch)
 	path, path_err := strings.concatenate({root, "/", id}, p.scratch)
 	if session_err != nil || path_err != nil {return false}
@@ -92,8 +96,7 @@ clean_artifact :: proc(p: ^Pass, id: string, allocator: mem.Allocator) -> Cleanu
 	root, device, state := open_artifact_root(p.r.artifact_root)
 	if state == .Absent {return .Clean}
 	if state != .Owned {
-		_ = record_skipped(p, id, p.r.artifact_root, UNREADABLE_OWNER)
-		return .Kept
+		return .Kept if record_skipped(p, id, p.r.artifact_root, UNREADABLE_OWNER) else .Unreported
 	}
 	defer gsl.close_fd(root)
 	directory, kind, reason := classify(root, device, id, p.store_dir, p.r.default_layout, allocator)
@@ -101,18 +104,15 @@ clean_artifact :: proc(p: ^Pass, id: string, allocator: mem.Allocator) -> Cleanu
 	case .Absent: return .Clean
 	case .Leftover:
 		if forget_record(root, id, p.store_dir) {return .Clean}
-		_ = record_skipped(p, id, p.r.artifact_root, INCOMPLETE)
-		return .Incomplete
+		return .Incomplete if record_skipped(p, id, p.r.artifact_root, INCOMPLETE) else .Unreported
 	case .Kept, .Refused:
-		_ = record_skipped(p, id, p.r.artifact_root, reason)
-		return .Kept
+		return .Kept if record_skipped(p, id, p.r.artifact_root, reason) else .Unreported
 	case .Owned, .Recorded:
 	}
 	defer gsl.close_fd(directory)
 	removed := remove_recorded(root, directory, id, p.store_dir) if kind == .Recorded else remove_artifact(root, directory, device, id, p.store_dir, p.r.default_layout, allocator)
 	if !removed {
-		_ = record_skipped(p, id, p.r.artifact_root, INCOMPLETE)
-		return .Incomplete
+		return .Incomplete if record_skipped(p, id, p.r.artifact_root, INCOMPLETE) else .Unreported
 	}
 	return .Clean
 }
@@ -122,23 +122,80 @@ finish_tombstone :: proc(p: ^Pass, id: string) -> bool {
 	return run(&p.w.db, "UPDATE session_retention_tombstones SET cleanup_pending=0, payload_bytes=0 WHERE session_id=?1 AND cleanup_pending=1 AND artifact_root=?2", {id, p.r.artifact_root})
 }
 
-// The ids of the pending cleanups of this artifact root, in id order.
+// A walk over the pending cleanups of this artifact root in id order. It holds
+// one page at a time, and no statement stays open between pages, so the rows may
+// change while it walks. The next page starts after the last id of this one.
+// Every pending id of the root is TEXT before the walk hands out the first one.
 @(private)
-pending_of_root :: proc(p: ^Pass) -> (ids: [dynamic]string, ok: bool) {
-	ids.allocator = p.scratch
+Pending_Walk :: struct {
+	page:  virtual.Arena, // owns `ids`
+	ids:   []string,
+	at:    int,
+	after: [dynamic]u8, // the last id of the page before, owned by the run
+	last:  bool,
+}
+
+@(private)
+pending_begin :: proc(p: ^Pass, walk: ^Pending_Walk) -> bool {
+	// The key may hold NULL or a BLOB. A range over ids skips the first and meets
+	// the second only after earlier cleanups, so both are refused before any.
+	foreign_ids := one_integer(&p.w.db, "SELECT EXISTS(SELECT 1 FROM session_retention_tombstones WHERE cleanup_pending=1 AND artifact_root=?1 AND typeof(session_id)<>'text')", {p.r.artifact_root}) or_return
+	if foreign_ids != 0 {return false}
+	walk.after.allocator = p.scratch
+	return virtual.arena_init_growing(&walk.page) == nil
+}
+
+@(private)
+pending_end :: proc(walk: ^Pending_Walk) {
+	virtual.arena_destroy(&walk.page)
+}
+
+@(private)
+pending_page :: proc(p: ^Pass, walk: ^Pending_Walk) -> bool {
+	clear(&walk.after)
+	if len(walk.ids) > 0 {
+		last := walk.ids[len(walk.ids) - 1]
+		if n, err := append(&walk.after, last); err != nil || n != len(last) {return false}
+	}
+	walk.ids, walk.at = nil, 0
+	virtual.arena_free_all(&walk.page)
+	alloc := virtual.arena_allocator(&walk.page)
+	ids, ids_err := make([]string, PENDING_PAGE, alloc)
+	if ids_err != nil {return false}
 	db := &p.w.db
-	stmt := prepare(db, "SELECT session_id FROM session_retention_tombstones WHERE cleanup_pending=1 AND artifact_root=?1 ORDER BY session_id", {p.r.artifact_root}) or_return
+	stmt := prepare(db, "SELECT session_id FROM session_retention_tombstones WHERE cleanup_pending=1 AND artifact_root=?1 AND session_id>?2 ORDER BY session_id LIMIT ?3", {p.r.artifact_root, string(walk.after[:]), i64(PENDING_PAGE)}) or_return
 	defer sqlite3_finalize(stmt)
-	for {
+	held := 0
+	for held < len(ids) {
 		rc := sqlite3_step(stmt)
-		if rc == STEP_DONE {return ids, true}
+		if rc == STEP_DONE {break}
 		if rc != STEP_ROW {
 			note(db)
-			return ids, false
+			return false
 		}
-		id := column_clone(stmt, 0, p.scratch) or_return
-		if _, err := append(&ids, id); err != nil {return ids, false}
+		ids[held] = column_clone(stmt, 0, alloc) or_return
+		held += 1
 	}
+	walk.ids = ids[:held]
+	walk.last = held < PENDING_PAGE
+	when FAULTS {
+		pending_page_peak = max(pending_page_peak, held)
+	}
+	return true
+}
+
+// The next pending id, valid until the following call. `more` is false at the
+// end of the queue.
+@(private)
+pending_next :: proc(p: ^Pass, walk: ^Pending_Walk) -> (id: string, more: bool, ok: bool) {
+	if walk.at == len(walk.ids) {
+		if walk.last {return "", false, true}
+		pending_page(p, walk) or_return
+		if len(walk.ids) == 0 {return "", false, true}
+	}
+	id = walk.ids[walk.at]
+	walk.at += 1
+	return id, true, true
 }
 
 // Finish cleanups an earlier run left pending. `attempted` reduces the budget of
@@ -146,10 +203,13 @@ pending_of_root :: proc(p: ^Pass) -> (ids: [dynamic]string, ok: bool) {
 @(private)
 resume_pending :: proc(p: ^Pass) -> (attempted: int, ok: bool) {
 	if .Tombstones not_in p.schema.tables {return 0, true}
-	ids := pending_of_root(p) or_return
+	walk: Pending_Walk
+	pending_begin(p, &walk) or_return
+	defer pending_end(&walk)
 	alloc := virtual.arena_allocator(p.family)
-	for id in ids {
-		if attempted >= gs.FAMILY_WORK_LIMIT {break}
+	for attempted < gs.FAMILY_WORK_LIMIT {
+		id, more := pending_next(p, &walk) or_return
+		if !more {break}
 		if !sc.session_id_ok(id) {continue}
 		defer virtual.arena_free_all(p.family)
 		locks, state := lock_family(p.w.directory, {id}, alloc)
@@ -167,6 +227,7 @@ resume_pending :: proc(p: ^Pass) -> (attempted: int, ok: bool) {
 			attempted += 1
 		case .Incomplete: attempted += 1
 		case .Kept:
+		case .Unreported: return attempted, false
 		}
 	}
 	return attempted, true
@@ -194,9 +255,12 @@ artifact_would_go :: proc(p: ^Pass, id: string, allocator: mem.Allocator) -> boo
 @(private)
 pending_attempts :: proc(p: ^Pass) -> (attempted: int, ok: bool) {
 	if .Tombstones not_in p.schema.tables {return 0, true}
-	ids := pending_of_root(p) or_return
-	for id in ids {
-		if attempted >= gs.FAMILY_WORK_LIMIT {break}
+	walk: Pending_Walk
+	pending_begin(p, &walk) or_return
+	defer pending_end(&walk)
+	for attempted < gs.FAMILY_WORK_LIMIT {
+		id, more := pending_next(p, &walk) or_return
+		if !more {break}
 		if !sc.session_id_ok(id) {continue}
 		stored := one_integer(&p.w.db, "SELECT count(*) FROM workflow_runtime_snapshots WHERE session_id=?1", {id}) or_return
 		if stored != 0 {continue}
@@ -392,8 +456,13 @@ delete_family :: proc(p: ^Pass, planned: []gs.Session, rules: gs.Family_Rules, r
 	if rules.kind == .Results {
 		for id in ids {
 			// A directory that cannot go now stays pending.
-			if clean_artifact(p, id, alloc) == .Clean {
+			switch clean_artifact(p, id, alloc) {
+			case .Clean:
 				if !finish_tombstone(p, id) {return removed, .Committed}
+			case .Incomplete, .Kept:
+			case .Unreported:
+				p.stopped = true
+				return removed, .Committed
 			}
 		}
 	}
@@ -583,25 +652,35 @@ publish_skipped :: proc(p: ^Pass) -> ([]gs.Skipped_Artifact, bool) {
 	return out, true
 }
 
-// A file URI that forbids every write and sidecar creation.
+// A file URI that forbids every write and sidecar creation, owned by
+// `allocator`. It is sized first and filled once, so it is whole or empty.
 @(private)
 immutable_uri :: proc(database: string, allocator: mem.Allocator) -> (string, bool) {
 	hex := "0123456789ABCDEF"
-	b, err := strings.builder_make(allocator)
+	PREFIX :: "file:"
+	SUFFIX :: "?immutable=1"
+	escaped :: proc(c: u8) -> bool {return c == '%' || c == '?' || c == '#'}
+	size := len(PREFIX) + len(SUFFIX)
+	for i in 0 ..< len(database) {
+		width := 3 if escaped(database[i]) else 1
+		if size > max(int) - width {return "", false}
+		size += width
+	}
+	out, err := make([]u8, size, allocator)
 	if err != nil {return "", false}
-	strings.write_string(&b, "file:")
+	at := copy(out, PREFIX)
 	for i in 0 ..< len(database) {
 		c := database[i]
-		if c == '%' || c == '?' || c == '#' {
-			strings.write_byte(&b, '%')
-			strings.write_byte(&b, hex[c >> 4])
-			strings.write_byte(&b, hex[c & 15])
+		if escaped(c) {
+			out[at], out[at + 1], out[at + 2] = '%', hex[c >> 4], hex[c & 15]
+			at += 3
 		} else {
-			strings.write_byte(&b, c)
+			out[at] = c
+			at += 1
 		}
 	}
-	strings.write_string(&b, "?immutable=1")
-	return strings.to_string(b), true
+	copy(out[at:], SUFFIX)
+	return string(out), true
 }
 
 @(private)

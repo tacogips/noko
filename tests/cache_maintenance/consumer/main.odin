@@ -653,6 +653,230 @@ allocation_refusals :: proc(root: string) {
 	check(release_err == .None && released.stats.protected_byte_count == 0 && len(released.results) == 2, "empty references release")
 }
 
+// What happens to the files at one point of an admission.
+Tamper :: enum {
+	Swap_Seed, // another file takes the synced stage name
+	Take_Destination, // another file appears under the database name
+	Reuse_Stage_Name, // a file appears under the stage name after the install
+	Substitute_Database, // another 0644 file replaces the inspected database
+	Link_Database,
+	Add_Wal,
+	Add_Shm,
+	Add_Journal,
+	Widen_Journal,
+	Remove_Journal,
+	Move_Root, // another private root with its own cache takes the path
+}
+
+RIVAL :: "rival bytes"
+
+Admission :: struct {
+	root:   string,
+	spare:  string, // the other root of Move_Root
+	at:     cache.Admission_Step,
+	tamper: Tamper,
+	ran:    int,
+	done:   bool,
+	name:   string, // lifetime: temporary memory of the case
+}
+
+join :: proc(a, b: string) -> string {
+	return strings.concatenate({a, "/", b}, context.temp_allocator)
+}
+
+cpath :: proc(path: string) -> cstring {
+	return strings.clone_to_cstring(path, context.temp_allocator)
+}
+
+// Device, inode, mode and links, all zero for a missing name.
+described :: proc(path: string) -> [4]u64 {
+	st: posix.stat_t
+	if posix.lstat(cpath(path), &st) != .OK {
+		return {}
+	}
+	return {u64(u32(st.st_dev)), u64(st.st_ino), u64(u32(transmute(posix._mode_t)st.st_mode)), u64(st.st_nlink)}
+}
+
+bytes_of :: proc(path: string) -> string {
+	data, err := os.read_entire_file(path, context.temp_allocator)
+	return "" if err != nil else string(data)
+}
+
+plant :: proc(path, data: string, mode: u16) -> bool {
+	if os.write_entire_file(path, data) != nil {
+		return false
+	}
+	return posix.chmod(cpath(path), transmute(posix.mode_t)mode) == .OK
+}
+
+moved :: proc(from, to: string) -> bool {
+	return posix.rename(cpath(from), cpath(to)) == 0
+}
+
+tamper_step :: proc(data: rawptr, at: cache.Admission_Step, name: string) {
+	x := (^Admission)(data)
+	if at != x.at {
+		return
+	}
+	x.ran += 1
+	x.name = strings.clone(name, context.temp_allocator)
+	path := join(x.root, name)
+	switch x.tamper {
+	case .Swap_Seed:
+		x.done = moved(path, join(x.root, "moved")) && plant(path, RIVAL, 0o600)
+	case .Take_Destination:
+		x.done = plant(join(x.root, "c.cache.sqlite"), RIVAL, 0o600)
+	case .Reuse_Stage_Name:
+		x.done = plant(path, RIVAL, 0o600)
+	case .Substitute_Database:
+		x.done = moved(path, join(x.root, "moved")) && plant(path, bytes_of(join(x.root, "moved")), 0o644)
+	case .Link_Database:
+		x.done = posix.link(cpath(path), cpath(join(x.root, "extra"))) == .OK
+	case .Add_Wal:
+		x.done = plant(strings.concatenate({path, "-wal"}, context.temp_allocator), "", 0o600)
+	case .Add_Shm:
+		x.done = plant(strings.concatenate({path, "-shm"}, context.temp_allocator), "", 0o600)
+	case .Add_Journal:
+		x.done = plant(strings.concatenate({path, "-journal"}, context.temp_allocator), "", 0o600)
+	case .Widen_Journal:
+		x.done = posix.chmod(cpath(strings.concatenate({path, "-journal"}, context.temp_allocator)), transmute(posix.mode_t)u16(0o644)) == .OK
+	case .Remove_Journal:
+		x.done = posix.unlink(cpath(strings.concatenate({path, "-journal"}, context.temp_allocator))) == .OK
+	case .Move_Root:
+		x.done = moved(x.root, strings.concatenate({x.root, ".moved"}, context.temp_allocator)) && moved(x.spare, x.root)
+	}
+}
+
+// One put with the hook armed. A refused one has nothing to release.
+tampered_put :: proc(store: cache.Store, x: ^Admission) -> cache.Error {
+	hooked := store
+	hooked.on_step, hooked.step_data = tamper_step, x
+	result, err := cache.put(hooked, "c", "s", {entry("z")}, NOW)
+	cache.destroy_result(&result)
+	return err
+}
+
+seed_refusals :: proc(root: string) {
+	for tamper in ([]Tamper{.Swap_Seed, .Take_Destination, .Reuse_Stage_Name}) {
+		store := subdir(root, fmt.tprintf("seed-%v", tamper))
+		leaf := join(store.root, "c.cache.sqlite")
+		x := Admission{root = store.root, tamper = tamper, at = .Seed_Installed if tamper == .Reuse_Stage_Name else .Seed_Synced}
+		err := tampered_put(store, &x)
+		check(x.ran == 1 && x.done, fmt.tprintf("%v did not run", tamper))
+		stage := join(store.root, x.name)
+		#partial switch tamper {
+		case .Swap_Seed:
+			check(err == .Foreign_Database, "swapped seed accepted")
+			check(described(leaf) == {}, "an unrelated file was installed")
+			check(bytes_of(stage) == RIVAL, "the rival stage was removed")
+		case .Take_Destination:
+			check(err == .Foreign_Database, "rival destination accepted")
+			check(bytes_of(leaf) == RIVAL, "the rival destination changed")
+			check(described(stage) == {}, "the unused stage stayed")
+			check(posix.unlink(cpath(leaf)) == .OK, "remove the rival")
+		case .Reuse_Stage_Name:
+			check(err == .None, "seed with a reused stage name")
+			check(bytes_of(stage) == RIVAL, "the later occupant of the stage name was removed")
+		}
+		_, retry := store_rows(store, "c", "s", {entry("a")})
+		check(retry == .None && statuses(store, "c", "s", {"a"}) == "hit", fmt.tprintf("%v retry", tamper))
+	}
+}
+
+// Nothing may change, not even a mode, between inspection and the writable open.
+drift_refusals :: proc(root: string) {
+	for tamper in ([]Tamper{.Substitute_Database, .Link_Database, .Add_Wal, .Add_Shm, .Add_Journal, .Widen_Journal, .Remove_Journal}) {
+		store := subdir(root, fmt.tprintf("drift-%v", tamper))
+		leaf := join(store.root, "c.cache.sqlite")
+		journal := strings.concatenate({leaf, "-journal"}, context.temp_allocator)
+		revision, seeded := store_rows(store, "c", "s", {entry("a")})
+		check(seeded == .None, "seed row")
+		check(posix.chmod(cpath(leaf), transmute(posix.mode_t)u16(0o644)) == .OK, "widen the database")
+		if tamper == .Widen_Journal || tamper == .Remove_Journal {
+			check(plant(journal, "", 0o600), "empty journal")
+		}
+		kept := bytes_of(leaf)
+		x := Admission{root = store.root, tamper = tamper, at = .Inspected}
+		err := tampered_put(store, &x)
+		check(x.ran == 1 && x.done, fmt.tprintf("%v did not run", tamper))
+		check(err == .Foreign_Database, fmt.tprintf("%v: %v", tamper, err))
+		check(bytes_of(leaf) == kept && described(leaf)[2] == 0o100644, fmt.tprintf("%v: the database changed", tamper))
+		#partial switch tamper {
+		case .Substitute_Database:
+			check(bytes_of(join(store.root, "moved")) == kept, "the original changed")
+		case .Link_Database:
+			check(described(join(store.root, "extra"))[2] == 0o100644, "the linked file changed")
+			check(posix.unlink(cpath(join(store.root, "extra"))) == .OK, "remove the link")
+		case .Add_Wal, .Add_Shm, .Add_Journal:
+			suffix := "-wal" if tamper == .Add_Wal else "-shm" if tamper == .Add_Shm else "-journal"
+			side := strings.concatenate({leaf, suffix}, context.temp_allocator)
+			check(described(side)[2] == 0o100600 && bytes_of(side) == "", "the planted side file changed")
+			check(posix.unlink(cpath(side)) == .OK, "remove the side file")
+		case .Widen_Journal:
+			check(described(journal)[2] == 0o100644, "the journal mode was restored")
+			check(posix.chmod(cpath(journal), transmute(posix.mode_t)u16(0o600)) == .OK, "narrow the journal")
+		}
+		// A healthy admission tightens the mode and keeps the row.
+		unchanged(store, revision, "the row after a refused admission")
+		check(described(leaf)[2] == 0o100600, "healthy tightening")
+	}
+}
+
+// Presence, device, inode, mode, links and bytes of one name.
+File_State :: struct {
+	shape: [4]u64, // all zero for a missing name
+	data:  string, // lifetime: temporary memory of the case
+}
+
+// The database and its side files. Only a missing name counts as absent.
+cache_files :: proc(root: string) -> (files: [4]File_State) {
+	for suffix, i in ([]string{"", "-wal", "-shm", "-journal"}) {
+		path := join(root, strings.concatenate({"c.cache.sqlite", suffix}, context.temp_allocator))
+		st: posix.stat_t
+		if posix.lstat(cpath(path), &st) != .OK {
+			check(posix.errno() == .ENOENT, fmt.tprintf("lookup %s", path))
+			continue
+		}
+		data, err := os.read_entire_file(path, context.temp_allocator)
+		check(err == nil, fmt.tprintf("read %s", path))
+		files[i] = {described(path), string(data)}
+	}
+	return
+}
+
+// The root moves after inspection, before the mode is narrowed, or before the
+// writable open. Neither cache may change in any way.
+moved_root_refusal :: proc(root: string) {
+	for at in ([]cache.Admission_Step{.Inspected, .Writable_Open}) {
+		store := subdir(root, fmt.tprintf("pinned-root-%v", at))
+		spare := subdir(root, fmt.tprintf("pinned-spare-%v", at))
+		_, seeded := store_rows(store, "c", "s", {entry("a")})
+		_, other := store_rows(spare, "c", "s", {entry("b")})
+		check(seeded == .None && other == .None, "two caches")
+		leaf := join(store.root, "c.cache.sqlite")
+		// Only a database that is still to be narrowed shows an early chmod.
+		if at == .Inspected {
+			check(posix.chmod(cpath(leaf), transmute(posix.mode_t)u16(0o644)) == .OK, "widen the database")
+		}
+		own, theirs := cache_files(store.root), cache_files(spare.root)
+		check(own[0].shape[2] == (0o100644 if at == .Inspected else 0o100600), "the mode before the move")
+
+		x := Admission{root = store.root, spare = spare.root, tamper = .Move_Root, at = at}
+		err := tampered_put(store, &x)
+		check(x.ran == 1 && x.done, fmt.tprintf("%v: the root was not moved", at))
+		check(err == .Foreign_Database, fmt.tprintf("%v: %v", at, err))
+		away := strings.concatenate({store.root, ".moved"}, context.temp_allocator)
+		check(cache_files(store.root) == theirs, fmt.tprintf("%v: the substitute cache changed", at))
+		check(cache_files(away) == own, fmt.tprintf("%v: the moved cache changed", at))
+
+		check(moved(store.root, spare.root) && moved(away, store.root), "restore the roots")
+		_, retry := store_rows(store, "c", "s", {entry("z")})
+		check(retry == .None && statuses(store, "c", "s", {"a", "z"}) == "hit hit", "retry after restoration")
+		check(described(leaf)[2] == 0o100600, "healthy tightening")
+		check(statuses(spare, "c", "s", {"b", "z"}) == "hit miss", "the other cache was written")
+	}
+}
+
 // The CLI checks read these stores under the real clock, so fault rows use it.
 current :: proc(key: string) -> (row: cache.Put, now: i64) {
 	now = time.to_unix_nanoseconds(time.now()) / 1_000_000
@@ -701,6 +925,9 @@ main :: proc() {
 	context.allocator = mem.tracking_allocator(&track)
 	if refusals {
 		array_refusals(root)
+		seed_refusals(root)
+		drift_refusals(root)
+		moved_root_refusal(root)
 		allocation_refusals(root)
 		bounded_eviction(root)
 		lost_victims(root)
