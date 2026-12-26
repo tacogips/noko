@@ -663,20 +663,38 @@ apply_original_raw :: proc(env: ^gmail.Env, p: ^Prepared, a: mem.Allocator) -> R
 	return original.result
 }
 
-// Puts the forward of the answer body into p.mail. Only what the mail keeps is
-// made in a; body is borrowed for the call.
+// Puts the forward of the answer body into p.mail, only when all of it passed.
+// Only what the mail keeps is made in a; body is borrowed for the call. What a
+// refused forward made is zeroed before it is released.
 @(private)
 project_original :: proc(env: ^gmail.Env, p: ^Prepared, body: []u8, a: mem.Allocator) -> Result {
 	raw, r := original_raw(env, p.req.message, body, a)
 	if r.st != .Ok {return r}
+	work := Scrub{backing = env.scratch.procedure != nil ? env.scratch : context.allocator}
+	defer scrub_destroy(&work)
+	staged := p.mail
+	r = stage_original(env, &staged, raw, p.req.as_attachment, a, scrub_allocator(&work))
+	if r.st != .Ok {
+		mem.zero_explicit(raw_data(raw), len(raw))
+		// A part that differs was made for this forward, in a.
+		if raw_data(staged.subject) != raw_data(p.mail.subject) {mem.zero_explicit(raw_data(staged.subject), len(staged.subject))}
+		if raw_data(staged.text) != raw_data(p.mail.text) {mem.zero_explicit(raw_data(staged.text), len(staged.text))}
+		return r
+	}
+	p.mail = staged
+	return r
+}
+
+@(private)
+stage_original :: proc(env: ^gmail.Env, staged: ^Mail, raw: []u8, as_attachment: bool, a, work: mem.Allocator) -> Result {
 	// The raw mail goes out again, so the token must not be inside it.
 	if est := gmail.refuse_echo(env, raw); est != .Ok {return {st = est}}
-	trouble := forward_apply(&p.mail, raw, p.req.as_attachment, a)
+	trouble := forward_apply(staged, raw, as_attachment, a, work)
 	if trouble.problem != .None {return result_of(trouble)}
 	// A quote is decoded once more, out of its transfer encoding and encoded
 	// words, so the token can appear only here. Nothing was sent since the read.
-	if !p.req.as_attachment {
-		if est := gmail.refuse_echo(env, transmute([]u8)p.mail.text); est != .Ok {return {st = est}}
+	if !as_attachment {
+		if est := gmail.refuse_echo(env, transmute([]u8)staged.text); est != .Ok {return {st = est}}
 	}
 	return {st = .Ok}
 }
@@ -697,8 +715,9 @@ original_raw :: proc(env: ^gmail.Env, message: string, body: []u8, a: mem.Alloca
 	if !original_id_matches(o, message) {return nil, {st = .Bad_Response}}
 	encoded, has_raw := gmail.string_field(o, "raw")
 	if !has_raw {return nil, result_of({.Original_Raw, ""})}
-	decoded, fine := decode_base64(encoded, false, a)
-	if !fine {return nil, result_of({.Original_Raw, ""})}
+	memory := false
+	decoded, fine := decode_base64(encoded, false, a, &memory)
+	if !fine {return nil, result_of(memory ? out_of_memory() : Trouble{.Original_Raw, ""})}
 	return decoded, {st = .Ok}
 }
 

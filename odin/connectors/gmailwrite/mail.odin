@@ -222,28 +222,45 @@ valid_content_type :: proc(s: string) -> bool {
 
 // Both base64 alphabets, padding optional. With spaces, ASCII white space is
 // skipped, as in a MIME body.
-decode_base64 :: proc(s: string, spaces: bool, a: mem.Allocator) -> (data: []u8, ok: bool) {
+// memory, when set, tells a refused allocation apart from text that is not
+// base64.
+decode_base64 :: proc(s: string, spaces: bool, a: mem.Allocator, memory: ^bool = nil) -> (data: []u8, ok: bool) {
+	size := base64_size(s, spaces) or_return
+	out, err := make([]u8, size, a)
+	if err != nil {
+		if memory != nil {memory^ = true}
+		return nil, false
+	}
+	return out, base64_fill(s, out)
+}
+
+// The decoded length of s, and false when it is not base64.
+@(private)
+base64_size :: proc(s: string, spaces: bool) -> (size: int, ok: bool) {
 	digits, padding := 0, 0
 	for c in transmute([]u8)s {
 		switch c {
 		case 'A' ..= 'Z', 'a' ..= 'z', '0' ..= '9', '+', '/', '-', '_':
-			if padding > 0 {return nil, false}
+			if padding > 0 {return 0, false}
 			digits += 1
 		case '=':
 			padding += 1
-			if padding > 2 {return nil, false}
+			if padding > 2 {return 0, false}
 		case ' ', '\t', '\r', '\n':
-			if !spaces {return nil, false}
+			if !spaces {return 0, false}
 		case:
-			return nil, false
+			return 0, false
 		}
 	}
 	rest := digits % 4
-	if rest == 1 {return nil, false}
-	if padding > 0 && (digits + padding) % 4 != 0 {return nil, false}
-	size := digits / 4 * 3 + (rest == 0 ? 0 : rest - 1)
-	out, err := make([]u8, size, a)
-	if err != nil {return nil, false}
+	if rest == 1 {return 0, false}
+	if padding > 0 && (digits + padding) % 4 != 0 {return 0, false}
+	return digits / 4 * 3 + (rest == 0 ? 0 : rest - 1), true
+}
+
+// Decodes s, which base64_size accepted, into out of that length.
+@(private)
+base64_fill :: proc(s: string, out: []u8) -> bool {
 	bits: u32 = 0
 	held, at := 0, 0
 	for c in transmute([]u8)s {
@@ -260,11 +277,11 @@ decode_base64 :: proc(s: string, spaces: bool, a: mem.Allocator) -> (data: []u8,
 		held += 6
 		if held >= 8 {
 			held -= 8
-			if at < size {out[at] = u8(bits >> u32(held))}
+			if at < len(out) {out[at] = u8(bits >> u32(held))}
 			at += 1
 		}
 	}
-	return out, at == size
+	return at == len(out)
 }
 
 @(private)

@@ -743,9 +743,51 @@ page_envelope_keeps_every_byte :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(out.buf), 0)
 }
 
+@(private = "file", thread_local)
+downloads: int
+
+// Arms the refusal that follows the reservation, then answers as a saved file of
+// the largest size.
+@(private = "file", thread_local)
+receipt_growth: ^Once
+
+@(private = "file")
+serve_download :: proc(s: ^Session, call: Call) -> (Sent, Outcome) {
+	downloads += 1
+	if receipt_growth != nil {receipt_growth.armed = true}
+	return Sent{status = 200, bytes = max(u64)}, {status = .Ok}
+}
+
+// Without room for the line nothing is fetched, so no target changes. With
+// exactly that room the line needs no more.
+@(private = "file")
+check_receipt_room :: proc(t: ^testing.T) {
+	r, parsed := cli_parse(words("files download --file-id f1 --output o"))
+	testing.expect_value(t, parsed, Parsed.Ok)
+	s := Session{r = &r}
+	downloads, receipt_growth = 0, nil
+	refused: strings.Builder
+	refused.buf.allocator = runtime.Allocator{procedure = no_memory}
+	testing.expect_value(t, read_media(&s, "", &refused, serve_download).status, Status.Memory)
+	testing.expect_value(t, downloads, 0)
+	testing.expect_value(t, len(refused.buf), 0)
+
+	f := Once{backing = context.allocator}
+	out: strings.Builder
+	out.buf.allocator = runtime.Allocator{once_proc, &f}
+	defer strings.builder_destroy(&out)
+	receipt_growth = &f
+	defer receipt_growth = nil
+	testing.expect_value(t, read_media(&s, "", &out, serve_download).status, Status.Ok)
+	testing.expect_value(t, strings.to_string(out), `{"bytes":18446744073709551615}` + "\n")
+	testing.expect_value(t, downloads, 1)
+	testing.expect_value(t, f.hits, 0)
+}
+
 // A file that has its name but no synced folder is not reported as unwritten.
 @(test)
 unsynced_download_is_named :: proc(t: ^testing.T) {
+	check_receipt_room(t)
 	sent := Sent{status = 200, failure = {code = .File, delivery = .Answered, status = 200, published = true}}
 	o := outcome_of(.Read, &sent)
 	testing.expect_value(t, o.status, Status.Output_Failed)

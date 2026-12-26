@@ -350,6 +350,8 @@ replace_rule :: proc(t: ^testing.T) {
 	testing.expect(t, !may_replace({.Absent, 0, {}, ""}, {.Active, 1, {}, "a"}))
 	testing.expect(t, !may_replace({.Active, 1, {}, "a"}, {.Absent, 0, {}, ""}))
 	a_replacement_is_left_alone(t)
+	status_describes_the_supplier(t)
+	result_lines_are_whole(t)
 }
 
 @(private = "file")
@@ -569,6 +571,171 @@ a_replacement_is_left_alone :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, revoke_seen(&env, "work", record(t, &env), .Ok), Status.Ok)
 	testing.expect_value(t, told, Told{lines = 1, posts = 1})
+}
+
+@(private = "file")
+Change :: enum {
+	None, Replace, Revoke,
+}
+
+// The clock of the fixtures below. It changes the record once, when auth asks
+// the time: after it read the record and before anything is printed.
+@(private = "file")
+Lines :: struct {
+	store:  ^auth.Store,
+	change: Change,
+	changed: auth.Status,
+	posts:  int,
+}
+
+@(private = "file")
+lines_env :: proc(l: ^Lines) -> Env {
+	return {
+		store = l.store,
+		ctx = l,
+		now = proc(ctx: rawptr) -> i64 {
+			l := (^Lines)(ctx)
+			change := l.change
+			l.change = .None
+			switch change {
+			case .None:
+			case .Replace:
+				l.changed = put_record(l.store, P + "documents", 9000)
+			case .Revoke:
+				l.changed = auth.revoke(l.store, SERVICE, "work", nil, nil)
+			}
+			return 1000
+		},
+		say = proc(ctx: rawptr, line: string) {},
+		post = proc(env: ^Env, url: string, form: []u8) -> Post_Result {
+			(^Lines)(env.ctx).posts += 1
+			answer := `{"access_token":"canary-a2","expires_in":3600,"token_type":"Bearer"}`
+			body := make([]u8, len(answer), context.temp_allocator)
+			copy(body, answer)
+			return {status = 200, body = body}
+		},
+	}
+}
+
+@(private = "file")
+put_record :: proc(store: ^auth.Store, scopes: string, expires_at: i64) -> auth.Status {
+	access, aok := secret.make_secret("canary-access", context.temp_allocator)
+	key, kok := secret.make_secret("canary-refresh", context.temp_allocator)
+	if !aok || !kok {return .Memory}
+	_, st := auth.put(store, SERVICE, "work", {scopes = scopes, access = access, refresh_key = key, expires_at = expires_at})
+	return st
+}
+
+// Status prints the record that supplied its token, also when another sign-in or
+// a revoke takes the account before the line is written.
+@(private = "file")
+status_describes_the_supplier :: proc(t: ^testing.T) {
+	fixture: Fixture
+	ready := fixture_begin(&fixture, REAL_OPS)
+	defer fixture_end(&fixture, REAL_OPS)
+	if !testing.expect(t, ready) {return}
+	for change in ([]Change{.Replace, .Revoke}) {
+		if !testing.expect_value(t, put_record(&fixture.store, P + "gmail.readonly", 5000), auth.Status.Ok) {return}
+		l := Lines{store = &fixture.store, change = change}
+		env := lines_env(&l)
+		r := Request{verb = .Status, account = "work"}
+		out, err := strings.builder_make(), strings.builder_make()
+		defer strings.builder_destroy(&out)
+		defer strings.builder_destroy(&err)
+		testing.expect_value(t, cli_run(&env, &r, nil, &out, &err), 0)
+		testing.expect_value(t, l.change, Change.None)
+		testing.expect_value(t, l.changed, auth.Status.Ok)
+		testing.expect_value(t, strings.to_string(out), `{"status":"ok","account":"work","services":["gmail:reader"],"missing":[],"expiresAt":5000}` + "\n")
+		testing.expect_value(t, strings.to_string(err), "")
+		testing.expect_value(t, l.posts, 0)
+	}
+}
+
+// Every growth of the output is refused once. A line is whole or absent, its
+// absence is no success, and the command has had its effect exactly once.
+@(private = "file")
+result_lines_are_whole :: proc(t: ^testing.T) {
+	fixture: Fixture
+	ready := fixture_begin(&fixture, REAL_OPS)
+	defer fixture_end(&fixture, REAL_OPS)
+	if !testing.expect(t, ready) {return}
+	store := &fixture.store
+	damaged := strings.concatenate({fixture.root, "/store/google/gamma.cred"}, context.temp_allocator)
+
+	ALL_MAIL :: `["gmail:draft","gmail:reader","gmail:sender","gmail:threads"]`
+	rows := [?]struct {
+		verb: Verb,
+		want: string,
+	} {
+		{.Accounts, `{"accounts":[{"account":"gamma","state":"unreadable","services":[],"expiresAt":0},{"account":"work","state":"ready","services":` + ALL_MAIL + `,"expiresAt":5000}]}`},
+		{.Status, `{"status":"ok","account":"work","services":` + ALL_MAIL + `,"missing":[],"expiresAt":5000}`},
+		{.Refresh, `{"status":"ok","account":"work","services":` + ALL_MAIL + `,"missing":[],"expiresAt":4600}`},
+		{.Logout, `{"status":"ok","account":"work"}`},
+		{.Revoke, `{"status":"ok","account":"work"}`},
+	}
+	for row in rows {
+		for n := 1; ; n += 1 {
+			if !testing.expect_value(t, put_record(store, P + "gmail.modify", 5000), auth.Status.Ok) {return}
+			if row.verb == .Accounts {
+				wrote := os.write_entire_file(damaged, "nonsense\n", os.Permissions{.Read_User, .Write_User})
+				if !testing.expect(t, wrote == nil) {return}
+			}
+			before, bst := auth.inspect(store, SERVICE, "work", context.temp_allocator)
+			if !testing.expect_value(t, bst, auth.Status.Ok) {return}
+			l := Lines{store = store}
+			env := lines_env(&l)
+			r := Request{verb = row.verb, account = "work"}
+			f := Failing{backing = context.allocator}
+			out := strings.builder_make(failing_allocator(&f))
+			defer strings.builder_destroy(&out)
+			err := strings.builder_make()
+			defer strings.builder_destroy(&err)
+			strings.write_string(&out, "sentinel:")
+			f.calls, f.fail_at = 0, n
+			code := cli_run(&env, &r, nil, &out, &err)
+
+			after, ast := auth.inspect(store, SERVICE, "work", context.temp_allocator)
+			switch row.verb {
+			case .Refresh:
+				testing.expect_value(t, l.posts, 1)
+				testing.expect_value(t, after.generation, before.generation + 1)
+			case .Logout:
+				testing.expect_value(t, ast, auth.Status.Absent)
+			case .Revoke:
+				testing.expect_value(t, l.posts, 1)
+				testing.expect_value(t, after.state, auth.State.Revoked)
+			case .Accounts, .Status, .Help, .Login:
+				testing.expect_value(t, l.posts, 0)
+				testing.expect_value(t, after.generation, before.generation)
+			}
+			if f.calls < n {
+				testing.expect_value(t, code, 0)
+				testing.expect_value(t, strings.to_string(out), strings.concatenate({"sentinel:", row.want, "\n"}, context.temp_allocator))
+				testing.expect(t, n > 1)
+				break
+			}
+			testing.expectf(t, code == 1, "%v %d: exit %d", row.verb, n, code)
+			testing.expectf(t, strings.to_string(out) == "sentinel:", "%v %d: %q", row.verb, n, strings.to_string(out))
+			testing.expectf(t, strings.contains(strings.to_string(err), "could not be written"), "%v %d", row.verb, n)
+		}
+	}
+
+	PARTIAL :: `{"status":"partial","account":"work","services":["gmail:reader"],"missing":["docs:reader"],"expiresAt":500}`
+	missing := []Need{{.Docs, .Reader}}
+	for n := 1; ; n += 1 {
+		f := Failing{backing = context.allocator}
+		out := strings.builder_make(failing_allocator(&f))
+		defer strings.builder_destroy(&out)
+		strings.write_string(&out, "sentinel:")
+		f.calls, f.fail_at = 0, n
+		ok := write_account(&out, "partial", "work", P + "gmail.readonly", missing, 500)
+		if f.calls < n {
+			testing.expect(t, ok)
+			testing.expect_value(t, strings.to_string(out), "sentinel:" + PARTIAL + "\n")
+			break
+		}
+		testing.expect(t, !ok && strings.to_string(out) == "sentinel:")
+	}
 }
 
 // A sign-in that has its tokens and has not stored them: new tokens for

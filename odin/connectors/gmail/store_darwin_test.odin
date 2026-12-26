@@ -2,7 +2,10 @@
 #+build darwin
 package gmail
 
+import "base:runtime"
 import "core:fmt"
+import "core:mem"
+import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -54,6 +57,56 @@ publish ::proc(s: ^Store, key: string, c: ^Collection, ids: []string, next: stri
 @(private)
 may_continue :: proc(st: Status, uncertain: bool, want: Status) -> bool {
 	return !uncertain && st == want
+}
+
+// Records one thing that differs from what a scenario needs.
+@(private = "file")
+Report :: #type proc(data: rawptr, what: string, loc: runtime.Source_Code_Location)
+
+// What a commit answered against what a scenario needs. Every difference is
+// reported, and false says that nothing may follow on the handle.
+@(private = "file")
+settled :: proc(st: Status, uncertain: bool, want: Status, data: rawptr, report: Report, loc := #caller_location) -> bool {
+	if st != want {report(data, "the commit answered another status", loc)}
+	if uncertain {report(data, "the outcome of the commit is unknown", loc)}
+	return may_continue(st, uncertain, want)
+}
+
+// settled for a test.
+@(private = "file")
+committed :: proc(t: ^testing.T, st: Status, uncertain: bool, want: Status, loc := #caller_location) -> bool {
+	fail :: proc(data: rawptr, what: string, loc: runtime.Source_Code_Location) {
+		testing.expect((^testing.T)(data), false, what, loc = loc)
+	}
+	return settled(st, uncertain, want, t, fail, loc)
+}
+
+// The guard itself, with a recorder of its own: an unknown or unexpected outcome
+// is recorded and stops the scenario, and the matching certain one goes on.
+@(private = "file")
+check_commit_guard :: proc(t: ^testing.T) {
+	count :: proc(data: rawptr, what: string, loc: runtime.Source_Code_Location) {(^int)(data)^ += 1}
+	rows := [?]struct {
+		st:        Status,
+		uncertain: bool,
+		want:      Status,
+		reports:   int,
+		goes_on:   bool,
+	} {
+		{.Ok, false, .Ok, 0, true},
+		{.Ok, true, .Ok, 1, false},
+		{.Stale, false, .Stale, 0, true},
+		{.Stale, true, .Stale, 1, false},
+		{.Storage, false, .Storage, 0, true},
+		{.Storage, true, .Storage, 1, false},
+		{.Storage, false, .Ok, 1, false},
+		{.Ok, true, .Stale, 2, false},
+	}
+	for row in rows {
+		reports := 0
+		goes_on := settled(row.st, row.uncertain, row.want, &reports, count)
+		testing.expectf(t, goes_on == row.goes_on && reports == row.reports, "%v %v for %v: %v after %d reports", row.st, row.uncertain, row.want, goes_on, reports)
+	}
 }
 
 // publish with the expected status. A scenario stops on false.
@@ -361,15 +414,69 @@ check_uncertain_commit :: proc(t: ^testing.T) {
 
 // A page of count messages and ten attachments each, both in reverse order.
 @(private = "file")
-reversed_page :: proc(count: int) -> Page {
-	rows := make([]Item, count, context.temp_allocator)
-	atts := make([]Attachment, 10 * count, context.temp_allocator)
+reversed_page :: proc(count: int) -> (Page, bool) {
+	rows, rerr := make([]Item, count, context.temp_allocator)
+	atts, aerr := make([]Attachment, 10 * count, context.temp_allocator)
+	if rerr != nil || aerr != nil {return {}, false}
 	for i in 0 ..< count {rows[i] = item_of(fmt.tprintf("m%04d", count - 1 - i), "t1")}
 	for i in 0 ..< len(atts) {
 		n := len(atts) - 1 - i
 		atts[i] = att_of(fmt.tprintf("m%04d", n / 10), fmt.tprintf("k%d", n % 10), "1")
 	}
-	return Page{items = rows, next = "p2", attachments = atts}
+	return Page{items = rows, next = "p2", attachments = atts}, true
+}
+
+// The parsed request and the whole key of a scenario, then an open store with
+// its head. Each failure is reported once and nothing after it is tried: an
+// empty key, left by a refused allocation, would name another collection.
+@(private = "file")
+insert_setup :: proc(path: string, args: []string, keys: mem.Allocator, data: rawptr, report: Report, loc := #caller_location) -> (s: Store, key: string, ok: bool) {
+	req, parsed := parse(args)
+	if parsed != .Ok {
+		report(data, "the arguments do not parse", loc)
+		return
+	}
+	key = collection_key("p1", req, keys)
+	if key == "" {
+		report(data, "there is no memory for the key", loc)
+		return
+	}
+	opened, st := store_open(path, true)
+	if st != .Ok || store_create(&opened, key) != .Ok {
+		store_close(&opened)
+		report(data, "the store is not ready", loc)
+		return
+	}
+	return opened, key, true
+}
+
+// The setup guard with a refused key and with refused arguments: one report
+// each, and no store is opened, so that no head is made.
+@(private = "file")
+check_insert_setup :: proc(t: ^testing.T) {
+	count :: proc(data: rawptr, what: string, loc: runtime.Source_Code_Location) {(^int)(data)^ += 1}
+	root := make_root(t)
+	defer drop_root(root)
+	path := fmt.tprintf("%s/gmail.db", root)
+
+	reports := 0
+	refusal := Flaky{backing = context.temp_allocator, fail_at = 1}
+	s, key, ok := insert_setup(path, {"collect", "--account", "acct1", "--q", "x"}, flaky_allocator(&refusal), &reports, count)
+	defer store_close(&s)
+	testing.expect(t, !ok && key == "")
+	testing.expect_value(t, refusal.calls, 1)
+	testing.expect(t, refusal.refused > 0)
+	testing.expect_value(t, reports, 1)
+	testing.expect(t, !os.exists(path), "a store was opened")
+
+	reports = 0
+	unused := Flaky{backing = context.temp_allocator}
+	bad, none, parsed := insert_setup(path, {"collect", "--account"}, flaky_allocator(&unused), &reports, count)
+	defer store_close(&bad)
+	testing.expect(t, !parsed && none == "")
+	testing.expect_value(t, unused.calls, 0)
+	testing.expect_value(t, reports, 1)
+	testing.expect(t, !os.exists(path), "a store was opened")
 }
 
 // The commit prepares each statement once and reads each attachment once,
@@ -380,34 +487,33 @@ check_insert_work :: proc(t: ^testing.T) {
 		root := make_root(t)
 		defer drop_root(root)
 		path := fmt.tprintf("%s/gmail.db", root)
-		req, _ := parse({"collect", "--account", "acct1", "--q", "x"})
-		key := collection_key("p1", req, context.temp_allocator)
-		s, st := store_open(path, true)
-		testing.expect_value(t, st, Status.Ok)
+		fail :: proc(data: rawptr, what: string, loc: runtime.Source_Code_Location) {
+			testing.expect((^testing.T)(data), false, what, loc = loc)
+		}
+		s, key, ready := insert_setup(path, {"collect", "--account", "acct1", "--q", "x"}, context.temp_allocator, t, fail)
 		defer store_close(&s)
-		testing.expect_value(t, store_create(&s, key), Status.Ok)
+		if !ready {return}
 		c := collection_make(context.allocator)
 		defer collection_destroy(&c)
-		pg := reversed_page(count)
+		pg, made := reversed_page(count)
+		if !testing.expect(t, made) {return}
 		if !testing.expect_value(t, page_commit(&c, pg, .Granted, false), Status.Ok) {return}
 
 		// The part of the last message fails after every other one was written.
-		testing.expect(t, exec(&s, "CREATE TRIGGER late BEFORE INSERT ON attachments WHEN NEW.message='m0049' AND NEW.att='k9' BEGIN SELECT RAISE(ABORT,'injected'); END"))
+		if !testing.expect(t, exec(&s, "CREATE TRIGGER late BEFORE INSERT ON attachments WHEN NEW.message='m0049' AND NEW.att='k9' BEGIN SELECT RAISE(ABORT,'injected'); END")) {return}
 		if count == 50 {
 			failed, unsure := store_commit_page(&s, key, 0, pg, &c)
-			testing.expect_value(t, failed, Status.Storage)
-			testing.expect(t, !unsure)
-			if !may_continue(failed, unsure, .Storage) {return}
+			if !committed(t, failed, unsure, .Storage) {return}
 			none, found, lst := store_load(&s, key, context.allocator)
-			testing.expect(t, found && lst == .Ok && none.gen == 0 && len(none.rows) == 0 && len(none.attachments) == 0)
-			collection_destroy(&none)
+			defer collection_destroy(&none)
+			if !testing.expect(t, found && lst == .Ok) {return}
+			testing.expect(t, none.gen == 0 && len(none.rows) == 0 && len(none.attachments) == 0)
 		}
-		testing.expect(t, exec(&s, "DROP TRIGGER late"))
+		if !testing.expect(t, exec(&s, "DROP TRIGGER late")) {return}
 
 		statements_prepared, attachments_visited = 0, 0
 		wrote, uncertain := store_commit_page(&s, key, 0, pg, &c)
-		testing.expect_value(t, wrote, Status.Ok)
-		if !may_continue(wrote, uncertain, .Ok) {return}
+		if !committed(t, wrote, uncertain, .Ok) {return}
 		// The head, the rows and the attachments; a first page has no cursor.
 		testing.expect_value(t, statements_prepared, 3)
 		testing.expect_value(t, attachments_visited, 10 * count)
@@ -423,21 +529,19 @@ check_insert_work :: proc(t: ^testing.T) {
 		if !testing.expect_value(t, page_commit(&c, second, .Granted, false), Status.Ok) {return}
 		statements_prepared, attachments_visited = 0, 0
 		wrote, uncertain = store_commit_page(&s, key, 1, second, &c)
-		testing.expect_value(t, wrote, Status.Ok)
-		if !may_continue(wrote, uncertain, .Ok) {return}
+		if !committed(t, wrote, uncertain, .Ok) {return}
 		testing.expect_value(t, statements_prepared, 4)
 		testing.expect_value(t, attachments_visited, 2)
 
 		// A writer behind the head prepares only the head.
 		statements_prepared = 0
 		late, unsure := store_commit_page(&s, key, 0, pg, &c)
-		testing.expect_value(t, late, Status.Stale)
-		testing.expect(t, !unsure)
+		if !committed(t, late, unsure, .Stale) {return}
 		testing.expect_value(t, statements_prepared, 1)
 
 		d, found, lst := store_load(&s, key, context.allocator)
-		testing.expect(t, found && lst == .Ok)
 		defer collection_destroy(&d)
+		if !testing.expect(t, found && lst == .Ok) {return}
 		testing.expect(t, same_collection(&c, &d))
 		testing.expect_value(t, len(d.rows), count + 1)
 		testing.expect_value(t, len(d.attachments), 10 * count + 1)
@@ -446,6 +550,8 @@ check_insert_work :: proc(t: ^testing.T) {
 
 @(test)
 store_commits_reload_and_dedup_across_restart :: proc(t: ^testing.T) {
+	check_commit_guard(t)
+	check_insert_setup(t)
 	check_insert_work(t)
 	check_uncertain_commit(t)
 	check_refused_copies(t)
@@ -517,54 +623,92 @@ store_refuses_stale_generation_without_writing :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.gen, u64(1))
 }
 
+// The families asked for, in order. Each side has names of its own here, so
+// that the endpoint tells which row supplied it.
+@(private = "file")
+Asked :: struct {
+	ids:   [8]string, // literals of production code
+	count: int,
+}
+
 @(private = "file", thread_local)
-family_lookups: int
+asked: Asked
 
 @(private = "file")
-tokenless: registry.Family = {id = "gmail", hosts = {"gmail.googleapis.com"}}
+read_family: registry.Family = {id = "gmail", hosts = {"read.invalid"}, credential_hosts = {"token.read.invalid"}}
+@(private = "file")
+write_family: registry.Family = {id = "gmail-write", hosts = {"write.invalid"}, credential_hosts = {"token.write.invalid"}}
+@(private = "file")
+tokenless: registry.Family = {id = "gmail", hosts = {"read.invalid"}}
+
+@(private = "file")
+note :: proc(id: string) {
+	if asked.count < len(asked.ids) {asked.ids[asked.count] = id}
+	asked.count += 1
+}
+
+// Whether exactly these families were asked for, in this order.
+@(private = "file")
+asked_for :: proc(a: Asked, want: ..string) -> bool {
+	if a.count != len(want) || a.count > len(a.ids) {return false}
+	for id, i in want {
+		if a.ids[i] != id {return false}
+	}
+	return true
+}
 
 // A family is looked up once per command and side, however many requests follow.
 // A missing family, or one that names no host for the token, sends nothing and
 // is not remembered. The client was never opened, so nothing is dialed.
 @(private = "file")
 check_family_lookups :: proc(t: ^testing.T) {
-	counting :: proc(id: string) -> (^registry.Family, bool) {
-		family_lookups += 1
-		return registry.find(id)
+	// The check refuses the other side at the same count.
+	wrong := Asked{ids = {0 = "gmail", 1 = "gmail"}, count = 2}
+	testing.expect(t, !asked_for(wrong, "gmail", "gmail-write"))
+	testing.expect(t, asked_for(wrong, "gmail", "gmail"))
+
+	split :: proc(id: string) -> (^registry.Family, bool) {
+		note(id)
+		switch id {
+		case "gmail":       return &read_family, true
+		case "gmail-write": return &write_family, true
+		}
+		return nil, false
 	}
 	client: transport.Client
-	env := Env{client = &client, find_family = counting}
-	family_lookups = 0
+	env := Env{client = &client, find_family = split}
+	asked = {}
 	for _ in 0 ..< 5 {
 		_, st := fetch(&env, API_PREFIX + "profile", 64, context.temp_allocator)
 		testing.expect_value(t, st, Status.Transport)
 	}
 	testing.expect_value(t, env.requests, 5)
-	testing.expect_value(t, family_lookups, 1)
+	testing.expect(t, asked_for(asked, "gmail"))
+	testing.expect_value(t, env.endpoints[.Read], Endpoint{"read.invalid", "token.read.invalid"})
 	for _ in 0 ..< 3 {
 		write, found := endpoint(&env, .Write)
-		testing.expect(t, found && write.authority == "gmail.googleapis.com")
+		testing.expect(t, found && write == Endpoint{"write.invalid", "token.write.invalid"})
 	}
-	testing.expect_value(t, family_lookups, 2)
+	testing.expect(t, asked_for(asked, "gmail", "gmail-write"))
 
 	for find in ([]proc(id: string) -> (^registry.Family, bool) {
 		proc(id: string) -> (^registry.Family, bool) {
-			family_lookups += 1
+			note(id)
 			return nil, false
 		},
 		proc(id: string) -> (^registry.Family, bool) {
-			family_lookups += 1
+			note(id)
 			return &tokenless, true
 		},
 	}) {
 		refused := Env{client = &client, find_family = find}
-		family_lookups = 0
+		asked = {}
 		for _ in 0 ..< 2 {
 			_, st := fetch(&refused, API_PREFIX + "profile", 64, context.temp_allocator)
 			testing.expect_value(t, st, Status.Unimplemented)
 		}
 		testing.expect_value(t, refused.requests, 0)
-		testing.expect_value(t, family_lookups, 2)
+		testing.expect(t, asked_for(asked, "gmail", "gmail"))
 	}
 }
 

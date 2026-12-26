@@ -133,6 +133,12 @@ Acquire :: struct {
 	// or refreshed, also after the lock: .Conflict when it says no.
 	allows:           proc(ctx: rawptr, scopes: string) -> bool,
 	allows_ctx:       rawptr,
+	// Forces one refresh for the sign-in of the record that this acquisition
+	// reads first: rejected becomes its generation, and its known login becomes
+	// bound unless the caller set one. A record without a login is held open
+	// until the locked read, which must find that same file: .Conflict
+	// otherwise, before anything is used, sent or written.
+	force:            bool,
 }
 
 Lease :: struct {

@@ -815,19 +815,25 @@ def install(path, text):
     os.replace(temporary, path)
 
 
-def revoke_while_replaced(c, account, replacement, **values):
-    """Runs revoke, puts replacement in place while revoke waits for the lock,
-    and returns what it printed to standard error."""
+def while_replaced(c, account, replacement, args, **values):
+    """Runs a command, puts replacement in place while it waits for the lock,
+    and returns what it printed to standard error. It is refused and prints no
+    result."""
     path = c.record_path(account)
     lock = path.with_suffix(".lock")
     with open(lock, "rb+") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
-        process = c.start("cli", args=["auth", "revoke", "--account", account, "--confirm-account", account],
-                          account=account, **values)
+        process = c.start("cli", args=["auth", *args], account=account, **values)
         wait_for_open(c, process, lock)
         install(path, replacement)
-    _, err = c.finish(process, 4)
+    out, err = c.finish(process, 4)
+    require(out == "", "a result beside a refusal")
     return err
+
+
+def revoke_while_replaced(c, account, replacement, **values):
+    return while_replaced(c, account, replacement, ["revoke", "--account", account, "--confirm-account", account],
+                          **values)
 
 
 def revoke_leaves(c, account, replacement, label):
@@ -886,6 +892,55 @@ def replaced_before_revoke(c):
         same(message, f'Another sign-in of "{account}" replaced the one this command started with, '
              "so it was left alone. Run the command again.", account + ": message")
         same(c.google.requests, [], account + ": no request")
+
+
+def refresh_refused(c, start, replacement, label):
+    """A forced refresh reads start, and replacement takes the account before the
+    lock. Whatever Google would answer, it is not asked, and the replacement is
+    neither rewritten nor reported as refreshed."""
+    answers = {"success": lambda request: reply(body=json.dumps({"access_token": "canary-access-2",
+                                                                "expires_in": 3600}).encode()),
+               "invalid_grant": lambda request: reply(400, body=json.dumps({"error": "invalid_grant"}).encode())}
+    for name, answer in answers.items():
+        install(c.record_path("work"), start)
+        c.token = answer
+        sent = len(c.google.requests)
+        err = while_replaced(c, "work", replacement, ["refresh", "--account", "work"])
+        same(error_of(err)["code"], "AUTH_REQUIRED", f"{label}/{name}: class")
+        same(error_of(err)["message"], 'Another sign-in of "work" replaced the one this command started with, '
+             "so it was left alone. Run the command again.", f"{label}/{name}: message")
+        equal(len(c.google.requests), sent, f"{label}/{name}: no request")
+        left_alone(c, "work", replacement, f"{label}/{name}: record")
+
+
+def replaced_before_refresh(c):
+    """A forced refresh is for the record it read first. Another one that takes
+    the account before the lock, at the same generation, is neither sent to
+    Google nor rewritten, also when neither has a login."""
+    c.put([GMAIL_SCOPE], account="work")
+    equal(c.summary("work")[:2], ("active", 1), "prepared")
+    original = c.record_path("work").read_text()
+    replacement = complete_sign_in(c, "work", 1)
+    require(c.record("work")["login"] not in replacement, "another login")
+    refresh_refused(c, original, replacement, "identified")
+
+    legacy = {tokens: first_format(original, tokens) for tokens in ("a", "b")}
+    require(legacy["a"] != legacy["b"], "two records")
+    refresh_refused(c, legacy["a"], legacy["b"], "legacy by legacy")
+    refresh_refused(c, legacy["a"], replacement, "legacy by identified")
+
+    # Unchanged, the first format is refreshed once into the second, still
+    # without a login, and that form is bound to its file in the same way.
+    install(c.record_path("work"), legacy["a"])
+    c.token = lambda request: reply(body=json.dumps({"access_token": "canary-access-2", "expires_in": 3600}).encode())
+    sent = len(c.google.requests)
+    c.cli("refresh", "--account", "work", account="work")
+    equal(len(c.google.requests), sent + 1, "one refresh")
+    refreshed = c.record_path("work").read_text()
+    require(refreshed.startswith("noko-credential 2\n") and "\nlogin " + "0" * 32 + "\n" in refreshed,
+            "refreshed: the second format without a login")
+    equal(c.summary("work")[:2], ("active", 2), "refreshed")
+    refresh_refused(c, refreshed, complete_sign_in(c, "work", 2), "rewritten legacy by identified")
 
 
 def first_format(text, tokens):
@@ -1093,7 +1148,8 @@ def noko_cli(c):
 CASES = [sign_in, add_service, wrong_state, second_answer, loopback_only, timeout_and_cancel, slow_connections,
          denied, partial_grant, sign_in_again, nothing_granted, crash_before_store, two_sign_ins,
          reverse_order_sign_ins, refresh_during_sign_in, one_refresh, refresh_outcomes, missing_scope, several_accounts, revoke_confirmed,
-         revoke_unreachable, replaced_before_revoke, unidentified_records, launcher, gmail_consumer, noko_cli]
+         revoke_unreachable, replaced_before_revoke, replaced_before_refresh,
+         unidentified_records, launcher, gmail_consumer, noko_cli]
 
 
 def run_cases(driver, noko, directory, names=None):

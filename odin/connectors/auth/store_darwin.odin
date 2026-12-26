@@ -57,13 +57,34 @@ same_dir :: proc(s: ^Store, service: string, fd: i32) -> bool {
 	       held.st_dev == named.st_dev && held.st_ino == named.st_ino
 }
 
+// An open record file. While it is open no other file can take its identity,
+// and the store only replaces a record by another file. The zero value holds
+// nothing.
 @(private)
-load :: proc(dir: i32, service, account: string, allocator: mem.Allocator) -> (r: Record, st: Status) {
+Pinned :: struct {
+	held: bool,
+	fd:   i32,
+	dev:  posix.dev_t,
+	ino:  posix.ino_t,
+}
+
+// Safe on an empty value and twice.
+@(private)
+unpin :: proc(p: ^Pinned) {
+	if p.held {posix.close(posix.FD(p.fd))}
+	p^ = {}
+}
+
+// pin, when set, must be empty; a record read with .Ok leaves its file there,
+// open, for the caller to unpin.
+@(private)
+load :: proc(dir: i32, service, account: string, allocator: mem.Allocator, pin: ^Pinned = nil) -> (r: Record, st: Status) {
 	name: Name
 	if !name_of(&name, account, ".cred") {return {}, .Invalid}
 	fd := i32(posix.openat(posix.FD(dir), cstr(&name), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {return {}, open_status()}
-	defer posix.close(posix.FD(fd))
+	kept := false
+	defer if !kept {posix.close(posix.FD(fd))}
 	info, ok := private_file(fd)
 	if !ok {return {}, .Unsafe}
 	if info.st_size > MAX_RECORD {return {}, .Too_Large}
@@ -83,7 +104,12 @@ load :: proc(dir: i32, service, account: string, allocator: mem.Allocator) -> (r
 		n += int(got)
 	}
 	if n > MAX_RECORD {return {}, .Too_Large}
-	return decode(buf[:n], service, account, allocator)
+	r, st = decode(buf[:n], service, account, allocator)
+	if pin != nil && st == .Ok {
+		pin^ = {held = true, fd = fd, dev = info.st_dev, ino = info.st_ino}
+		kept = true
+	}
+	return
 }
 
 // Removes `.<account>.*.tmp` left by a writer that died. Caller holds the lock.
@@ -423,6 +449,9 @@ Attempt :: struct {
 	held:   Held,
 	locked: bool,
 	before: Record, // what begin read
+	// The file of before, held only for a forced refresh of a record without a
+	// login. Owned by the attempt and released by attempt_abandon.
+	seen:   Pinned,
 	// Where the description of the record that supplies the lease goes, or nil.
 	// lifetime: owned by the caller of attempt_begin; outlives the attempt.
 	summary:   ^Summary,
@@ -489,11 +518,21 @@ attempt_begin :: proc(t: ^Attempt, s: ^Store, a: Acquire, summary: ^Summary = ni
 	}
 	t.held.dir, st = service_dir(s, a.service, false)
 	if st != .Ok {return .Absent, {}, st}
-	t.before, st = load(t.held.dir, a.service, a.account, context.allocator)
+	t.before, st = load(t.held.dir, a.service, a.account, context.allocator, a.force ? &t.seen : nil)
 	if st != .Ok {return .Absent, {}, st}
-	next = decide(view_of(&t.before), a.now(a.ctx), a.rejected, false)
+	if a.force {
+		// From one read, so that nothing can come between what is refused and
+		// what is bound.
+		t.a.rejected = t.before.generation
+		if t.before.login != {} {
+			// The login names the sign-in; the file is not needed.
+			unpin(&t.seen)
+			if _, has := a.bound.?; !has {t.a.bound = t.before.login}
+		}
+	}
+	next = decide(view_of(&t.before), t.a.now(t.a.ctx), t.a.rejected, false)
 	if next == .Use || next == .Lock {
-		if st = admit(a, &t.before); st != .Ok {return next, {}, st}
+		if st = admit(t.a, &t.before); st != .Ok {return next, {}, st}
 	}
 	switch next {
 	case .Use:
@@ -524,8 +563,12 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 	when MUTANT == "no_reread" {
 		current, t.before = t.before, current
 	} else {
-		current, st = load(t.held.dir, a.service, a.account, context.allocator)
+		now_file: Pinned
+		defer unpin(&now_file)
+		current, st = load(t.held.dir, a.service, a.account, context.allocator, t.seen.held ? &now_file : nil)
 		if st != .Ok {return {}, st}
+		// Without a login only the file itself says that nothing took its place.
+		if t.seen.held && (now_file.dev != t.seen.dev || now_file.ino != t.seen.ino) {return {}, .Conflict}
 	}
 	next := decide(view_of(&current), a.now(a.ctx), a.rejected, true)
 	if next == .Use || next == .Refresh {
@@ -586,6 +629,7 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 // Releases everything the attempt holds. Safe at any step and twice.
 attempt_abandon :: proc(t: ^Attempt) {
 	record_destroy(&t.before)
+	unpin(&t.seen)
 	release(&t.held)
 	t.locked = false
 }

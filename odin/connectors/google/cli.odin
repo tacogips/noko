@@ -163,26 +163,32 @@ exit_of :: proc(st: Status) -> (int, string) {
 	return 1, "STORE"
 }
 
-write_json_string :: proc(b: ^strings.Builder, text: string) {
+write_json_string :: proc(b: ^strings.Builder, text: string) -> bool {
 	digits := "0123456789abcdef"
-	strings.write_byte(b, '"')
+	append_text(b, `"`) or_return
+	start := 0
 	for i in 0 ..< len(text) {
 		c := text[i]
-		switch {
-		case c == '"' || c == '\\':
-			strings.write_byte(b, '\\')
-			strings.write_byte(b, c)
-		case c == '\n':
-			strings.write_string(b, `\n`)
-		case c < 0x20:
-			strings.write_string(b, `\u00`)
-			strings.write_byte(b, digits[c >> 4])
-			strings.write_byte(b, digits[c & 15])
-		case:
-			strings.write_byte(b, c)
+		if c >= 0x20 && c != '"' && c != '\\' {continue}
+		append_text(b, text[start:i]) or_return
+		start = i + 1
+		escaped := [6]u8{'\\', 'u', '0', '0', digits[c >> 4], digits[c & 15]}
+		switch c {
+		case '"':  append_text(b, `\"`) or_return
+		case '\\': append_text(b, `\\`) or_return
+		case '\n': append_text(b, `\n`) or_return
+		case:      append_text(b, string(escaped[:])) or_return
 		}
 	}
-	strings.write_byte(b, '"')
+	append_text(b, text[start:]) or_return
+	return append_text(b, `"`)
+}
+
+// Appends the whole of text, or says that it did not: a builder that cannot grow
+// keeps the part that still fits.
+@(private)
+append_text :: proc(b: ^strings.Builder, text: string) -> bool {
+	return strings.write_string(b, text) == len(text)
 }
 
 // The one error line.
@@ -208,19 +214,19 @@ report :: proc(err: ^strings.Builder, st: Status, account: string, needs: []Need
 }
 
 @(private)
-write_needs_list :: proc(out: ^strings.Builder, needs: []Need) {
-	strings.write_byte(out, '[')
+write_needs_list :: proc(out: ^strings.Builder, needs: []Need) -> bool {
+	append_text(out, "[") or_return
 	for n, i in needs {
 		buf: [32]u8
-		if i > 0 {strings.write_byte(out, ',')}
-		write_json_string(out, need_text(n, buf[:]))
+		if i > 0 {append_text(out, ",") or_return}
+		write_json_string(out, need_text(n, buf[:])) or_return
 	}
-	strings.write_byte(out, ']')
+	return append_text(out, "]")
 }
 
 // Every pair that the scopes allow, in order.
 @(private)
-write_services :: proc(out: ^strings.Builder, scopes: string) {
+write_services :: proc(out: ^strings.Builder, scopes: string) -> bool {
 	held: [len(ALL_NEEDS)]Need
 	n := 0
 	for need in ALL_NEEDS {
@@ -229,28 +235,58 @@ write_services :: proc(out: ^strings.Builder, scopes: string) {
 			n += 1
 		}
 	}
-	write_needs_list(out, held[:n])
+	return write_needs_list(out, held[:n])
 }
 
 @(private)
-write_number :: proc(out: ^strings.Builder, v: i64) {
+write_number :: proc(out: ^strings.Builder, v: i64) -> bool {
 	buf: [24]u8
-	strings.write_string(out, strconv.write_int(buf[:], v, 10))
+	return append_text(out, strconv.write_int(buf[:], v, 10))
+}
+
+// One whole line, or out as it was.
+@(private)
+write_account :: proc(out: ^strings.Builder, status, account, scopes: string, missing: []Need, expires_at: i64) -> (ok: bool) {
+	start := len(out.buf)
+	ok = account_line(out, status, account, scopes, missing, expires_at)
+	if !ok {resize(&out.buf, start)}
+	return
 }
 
 @(private)
-write_account :: proc(out: ^strings.Builder, status, account, scopes: string, missing: []Need, expires_at: i64) {
-	strings.write_string(out, `{"status":`)
-	write_json_string(out, status)
-	strings.write_string(out, `,"account":`)
-	write_json_string(out, account)
-	strings.write_string(out, `,"services":`)
-	write_services(out, scopes)
-	strings.write_string(out, `,"missing":`)
-	write_needs_list(out, missing)
-	strings.write_string(out, `,"expiresAt":`)
-	write_number(out, expires_at)
-	strings.write_string(out, "}\n")
+account_line :: proc(out: ^strings.Builder, status, account, scopes: string, missing: []Need, expires_at: i64) -> bool {
+	append_text(out, `{"status":`) or_return
+	write_json_string(out, status) or_return
+	append_text(out, `,"account":`) or_return
+	write_json_string(out, account) or_return
+	append_text(out, `,"services":`) or_return
+	write_services(out, scopes) or_return
+	append_text(out, `,"missing":`) or_return
+	write_needs_list(out, missing) or_return
+	append_text(out, `,"expiresAt":`) or_return
+	write_number(out, expires_at) or_return
+	return append_text(out, "}\n")
+}
+
+// The line of logout and revoke: whole, or out as it was.
+@(private)
+write_done :: proc(out: ^strings.Builder, account: string) -> (ok: bool) {
+	start := len(out.buf)
+	ok = append_text(out, `{"status":"ok","account":`) && write_json_string(out, account) && append_text(out, "}\n")
+	if !ok {resize(&out.buf, start)}
+	return
+}
+
+// What a command did stays done when its line cannot be built, so the advice is
+// to look, not to run it again.
+@(private)
+LOST_TEXT :: "The result could not be written. What the command did was not undone or repeated. Check with: noko google auth accounts"
+
+@(private)
+lost :: proc(err: ^strings.Builder) -> int {
+	code, name := exit_of(.Store_Failed)
+	write_error(err, name, LOST_TEXT)
+	return code
 }
 
 // One unreadable record does not hide the others.
@@ -263,11 +299,21 @@ write_accounts :: proc(env: ^Env, out, err: ^strings.Builder) -> int {
 		if st != .Ok {return report(err, .Store_Failed, "", nil)}
 	}
 	defer auth.accounts_destroy(names)
-	strings.write_string(out, `{"accounts":[`)
+	start := len(out.buf)
+	if !accounts_line(env, out, names) {
+		resize(&out.buf, start)
+		return lost(err)
+	}
+	return 0
+}
+
+@(private)
+accounts_line :: proc(env: ^Env, out: ^strings.Builder, names: []string) -> bool {
+	append_text(out, `{"accounts":[`) or_return
 	for name, i in names {
 		sum, st := auth.inspect(env.store, SERVICE, name)
 		defer auth.summary_destroy(&sum)
-		if i > 0 {strings.write_byte(out, ',')}
+		if i > 0 {append_text(out, ",") or_return}
 		state := "unreadable"
 		if st == .Ok {
 			switch sum.state {
@@ -277,18 +323,17 @@ write_accounts :: proc(env: ^Env, out, err: ^strings.Builder) -> int {
 			case .Absent:
 			}
 		}
-		strings.write_string(out, `{"account":`)
-		write_json_string(out, name)
-		strings.write_string(out, `,"state":`)
-		write_json_string(out, state)
-		strings.write_string(out, `,"services":`)
-		write_services(out, state == "ready" || state == "expired" || state == "sign_in_again" ? sum.scopes : "")
-		strings.write_string(out, `,"expiresAt":`)
-		write_number(out, st == .Ok ? sum.expires_at : 0)
-		strings.write_byte(out, '}')
+		append_text(out, `{"account":`) or_return
+		write_json_string(out, name) or_return
+		append_text(out, `,"state":`) or_return
+		write_json_string(out, state) or_return
+		append_text(out, `,"services":`) or_return
+		write_services(out, state == "ready" || state == "expired" || state == "sign_in_again" ? sum.scopes : "") or_return
+		append_text(out, `,"expiresAt":`) or_return
+		write_number(out, st == .Ok ? sum.expires_at : 0) or_return
+		append_text(out, "}") or_return
 	}
-	strings.write_string(out, "]}\n")
-	return 0
+	return append_text(out, "]}\n")
 }
 
 // config is needed for Login only.
@@ -296,8 +341,10 @@ cli_run :: proc(env: ^Env, r: ^Request, config: ^Client_Config, out, err: ^strin
 	needs := r.needs[:r.need_count]
 	switch r.verb {
 	case .Help:
-		strings.write_string(out, USAGE)
-		return 0
+		start := len(out.buf)
+		if append_text(out, USAGE) {return 0}
+		resize(&out.buf, start)
+		return lost(err)
 	case .Accounts:
 		return write_accounts(env, out, err)
 	case .Login:
@@ -305,36 +352,32 @@ cli_run :: proc(env: ^Env, r: ^Request, config: ^Client_Config, out, err: ^strin
 		defer result_destroy(&result)
 		st := sign_in(env, {account = r.account, needs = needs, config = config, no_browser = r.no_browser, timeout = time.Duration(r.timeout) * time.Second}, &result)
 		if st != .Ok && st != .Partial {return report(err, st, r.account, needs, env.unidentified)}
-		write_account(out, st == .Ok ? "ok" : "partial", r.account, result.granted, result.missing, result.expires_at)
+		written := write_account(out, st == .Ok ? "ok" : "partial", r.account, result.granted, result.missing, result.expires_at)
 		if st == .Partial {
 			text := strings.builder_make(context.temp_allocator)
 			message(&text, st, r.account, result.missing)
 			if env.say != nil {env.say(env.ctx, strings.to_string(text))}
 		}
+		if !written {return lost(err)}
 		code, _ := exit_of(st)
 		return code
 	case .Status, .Refresh:
-		st := r.verb == .Refresh ? refresh(env, r.account) : obtain(env, r.account, false)
-		if st != .Ok {return report(err, st, r.account, nil)}
-		sum, ist := auth.inspect(env.store, SERVICE, r.account)
+		// The record that supplied the token, not whatever the account holds now.
+		sum, st := obtain(env, r.account, r.verb == .Refresh)
 		defer auth.summary_destroy(&sum)
-		if ist != .Ok {return report(err, .Store_Failed, r.account, nil)}
-		write_account(out, "ok", r.account, sum.scopes, nil, sum.expires_at)
+		if st != .Ok {return report(err, st, r.account, nil)}
+		if !write_account(out, "ok", r.account, sum.scopes, nil, sum.expires_at) {return lost(err)}
 		return 0
 	case .Logout:
 		st := logout(env, r.account)
 		if st != .Ok {return report(err, st, r.account, nil)}
 		if env.say != nil {env.say(env.ctx, "The local sign-in was removed. Google still lists noko: see https://myaccount.google.com/permissions")}
-		strings.write_string(out, `{"status":"ok","account":`)
-		write_json_string(out, r.account)
-		strings.write_string(out, "}\n")
+		if !write_done(out, r.account) {return lost(err)}
 		return 0
 	case .Revoke:
 		st := revoke(env, r.account)
 		if st != .Ok {return report(err, st, r.account, nil, env.unidentified)}
-		strings.write_string(out, `{"status":"ok","account":`)
-		write_json_string(out, r.account)
-		strings.write_string(out, "}\n")
+		if !write_done(out, r.account) {return lost(err)}
 		return 0
 	}
 	return 2

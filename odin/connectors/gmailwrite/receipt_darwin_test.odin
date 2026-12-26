@@ -105,20 +105,32 @@ check_unbuilt_requests :: proc(t: ^testing.T) {
 	}
 }
 
+// The families asked for: how many, and whether any was not the writing one.
 @(private = "file", thread_local)
-family_lookups: int
+family_lookups, other_families: int
 
 // An upload whose pieces cannot leave is tried again and again with one lookup
 // of its family, and a missing family ends it at the first piece. The client was
 // never opened, so nothing is dialed.
 @(private = "file")
 check_upload_lookups :: proc(t: ^testing.T) {
+	note :: proc(id: string) {
+		family_lookups += 1
+		if id != "gmail-write" {other_families += 1}
+	}
+	// What the check refuses: the reading family at the same count.
+	family_lookups, other_families = 0, 0
+	note("gmail")
+	testing.expect(t, family_lookups == 1 && other_families == 1)
+
 	counting :: proc(id: string) -> (^registry.Family, bool) {
 		family_lookups += 1
+		if id != "gmail-write" {other_families += 1}
 		return registry.find(id)
 	}
 	missing :: proc(id: string) -> (^registry.Family, bool) {
 		family_lookups += 1
+		if id != "gmail-write" {other_families += 1}
 		return nil, false
 	}
 	renewals :: proc(env: ^gmail.Env, rejected: bool) -> gmail.Status {
@@ -130,12 +142,13 @@ check_upload_lookups :: proc(t: ^testing.T) {
 		asked := 0
 		client: transport.Client
 		env := gmail.Env{client = &client, renew = renewals, user = &asked, find_family = find}
-		family_lookups = 0
+		family_lookups, other_families = 0, 0
 		opened: transport.Response
 		budget := Upload_Budget{total = len(mime)}
 		_, st, unknown := upload_session(&env, {}, &opened, LOCATION_PREFIX + "upload/session", mime[:], false, &budget, mutate, context.allocator)
 		testing.expect(t, !unknown)
 		testing.expect_value(t, family_lookups, 1)
+		testing.expect_value(t, other_families, 0)
 		if i == 0 {
 			testing.expect_value(t, st, gmail.Status.Transport)
 			testing.expectf(t, asked >= 2, "%d attempts", asked)
@@ -222,6 +235,121 @@ check_forward_projection :: proc(t: ^testing.T) {
 	}
 }
 
+// The memory a mail keeps, remembered block by block and never reused.
+@(private = "file")
+Kept :: struct {
+	backing: mem.Allocator,
+	blocks:  [dynamic][]u8,
+}
+
+@(private = "file")
+kept :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	k := (^Kept)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		block, err := k.backing.procedure(k.backing.data, mode, size, alignment, old_memory, old_size, loc)
+		if err != nil {return nil, err}
+		if _, aerr := append(&k.blocks, block); aerr != nil {return nil, .Out_Of_Memory}
+		return block, nil
+	case .Free:
+		return nil, nil
+	}
+	return nil, .Mode_Not_Implemented
+}
+
+// Scratch memory that looks at each block of a known size as it comes back.
+@(private = "file")
+Watched :: struct {
+	backing:          mem.Allocator,
+	needle:           string,
+	returned, leaked: int,
+}
+
+@(private = "file")
+watched :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	w := (^Watched)(data)
+	if mode == .Free && old_memory != nil && old_size > 0 {
+		w.returned += 1
+		if strings.contains(string(([^]u8)(old_memory)[:old_size]), w.needle) {w.leaked += 1}
+	}
+	return w.backing.procedure(w.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// A refused forward leaves the mail as it was and nothing readable of what it
+// made: the token is quoted out of a body, a header word or the raw mail itself,
+// or the scan of the quote has no memory. A near miss is quoted exactly.
+@(private = "file")
+check_refused_forwards :: proc(t: ^testing.T) {
+	HEAD :: "From: author@example.test\r\nDate: today\r\n"
+	ENCODED :: "Content-Transfer-Encoding: base64\r\n\r\n"
+	// The quote of the body `a\b`, whose backslash makes the scan copy it.
+	SCANNED :: "Text\n\n---------- Forwarded message ----------\nFrom: author@example.test\nDate: today\nSubject: Topic\n\n> a\\b\n"
+	NEAR :: "Text\n\n---------- Forwarded message ----------\nFrom: author@example.test\nDate: today\nSubject: Topic\n\n> canary_access-0\n"
+	rows := [?]struct {
+		name, mail, needle: string,
+		refuse:             int,
+		want:               gmail.Status,
+	} {
+		{"body", HEAD + "Subject: Topic\r\n" + ENCODED + "Y2FuYXJ5LWFjY2Vzcy0w", "canary-access-0", 0, .Bad_Response},
+		{"header", HEAD + "Subject: =?utf-8?B?Y2FuYXJ5LWFjY2Vzcy0w?=\r\n\r\nBody", "canary-access-0", 0, .Bad_Response},
+		{"raw", HEAD + "Subject: Topic\r\n\r\ncanary-access-0", "canary-access-0", 0, .Bad_Response},
+		{"scan", HEAD + "Subject: Topic\r\n" + ENCODED + "YVxi", `a\b`, len(SCANNED), .Storage},
+		{"near", HEAD + "Subject: Topic\r\n" + ENCODED + "Y2FuYXJ5X2FjY2Vzcy0w", "canary-access-0", 0, .Ok},
+	}
+	for row in rows {
+		encoded, err := base64.encode(transmute([]u8)row.mail, base64.ENC_URL_TABLE, context.temp_allocator, {.No_Padding})
+		if !testing.expect_value(t, err, nil) {return}
+		body := strings.concatenate({`{"id":"m1","raw":"`, encoded, `"}`}, context.temp_allocator)
+		keep := Kept{backing = context.temp_allocator, blocks = make([dynamic][]u8, context.temp_allocator)}
+		scratch := Watched{backing = context.allocator, needle = row.needle}
+		env := gmail.Env{token = "canary-access-0", scratch = {watched, &scratch}}
+		p := Prepared{req = {op = .Draft_Forward, message = "m1"}}
+		p.mail = Mail{text = "Text"}
+		// Only the echo scan asks the context for memory here.
+		scan := Flat_Refusal{backing = context.allocator, size = row.refuse}
+		r: Result
+		{
+			if row.refuse > 0 {context.allocator = {flat_refusal, &scan}}
+			r = project_original(&env, &p, transmute([]u8)body, {kept, &keep})
+		}
+		testing.expectf(t, r.st == row.want, "%s: %v", row.name, r.st)
+		testing.expectf(t, scan.refused == (row.refuse > 0 ? 1 : 0), "%s: %d refusals", row.name, scan.refused)
+		testing.expectf(t, scratch.leaked == 0, "%s: %d blocks left readable", row.name, scratch.leaked)
+		testing.expectf(t, len(keep.blocks) > 0, "%s: nothing was made", row.name)
+		if row.want == .Ok {
+			testing.expect_value(t, p.mail.text, NEAR)
+			testing.expect_value(t, p.mail.subject, "Fwd: Topic")
+			testing.expect(t, scratch.returned > 0)
+			continue
+		}
+		testing.expectf(t, p.mail.text == "Text" && p.mail.subject == "" && p.mail.attachments == nil, "%s: the mail changed", row.name)
+		for block in keep.blocks {
+			for b in block {
+				if b == 0 {continue}
+				testing.expectf(t, false, "%s: a kept block of %d bytes was not zeroed", row.name, len(block))
+				break
+			}
+		}
+	}
+}
+
+// Refuses every request of size bytes.
+@(private = "file")
+Flat_Refusal :: struct {
+	backing:       mem.Allocator,
+	size, refused: int,
+}
+
+@(private = "file")
+flat_refusal :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	f := (^Flat_Refusal)(data)
+	if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && size == f.size {
+		f.refused += 1
+		return nil, .Out_Of_Memory
+	}
+	return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
 // The preflight of the answer records every key, and that storage goes with the
 // parse: original_raw asks the caller's temporary allocator for nothing.
 @(private = "file")
@@ -270,6 +398,7 @@ check_receipts :: proc(t: ^testing.T) {
 	check_unbuilt_requests(t)
 	check_upload_lookups(t)
 	check_forward_projection(t)
+	check_refused_forwards(t)
 	Row :: struct {
 		op:         Operation,
 		body, want: string,

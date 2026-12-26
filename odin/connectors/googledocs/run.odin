@@ -435,11 +435,22 @@ read_pages :: proc(s: ^Session, url: string, buffer: []u8, out: ^strings.Builder
 	return {status = .Ok}
 }
 
-// A file: into --output, or onto standard output when it is text.
+// The longest {"bytes":N} line: a u64 has at most 20 digits.
 @(private)
-read_media :: proc(s: ^Session, url: string, out: ^strings.Builder) -> Outcome {
+RECEIPT_ROOM :: len(`{"bytes":`) + 20 + len("}\n")
+
+// A file: into --output, or onto standard output when it is text. The room for
+// the line of a saved file is made first: once the file has replaced the target,
+// nothing is left that could fail for lack of memory. get is fetch or a fixture.
+@(private)
+read_media :: proc(s: ^Session, url: string, out: ^strings.Builder, get: Page_Fetch = fetch) -> Outcome {
 	path := s.r.values[.Output]
-	sent, o := fetch(s, {kind = .Read, url = url, host = COMMANDS[s.r.op].host, path = path})
+	if path != "" {
+		if len(out.buf) > max(int) - RECEIPT_ROOM || reserve(&out.buf, len(out.buf) + RECEIPT_ROOM) != nil {
+			return {status = .Memory}
+		}
+	}
+	sent, o := get(s, {kind = .Read, url = url, host = COMMANDS[s.r.op].host, path = path})
 	if o.status != .Ok {return o}
 	defer transport.response_destroy(&sent.response)
 	if path != "" {

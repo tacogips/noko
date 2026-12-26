@@ -1001,8 +1001,13 @@ def echoed_forward(c):
                                               SENT if request["path"].endswith("/send") else DRAFT)
 
     kinds = (("draft", [], BASE + "drafts", DRAFT), ("send", ["--allow-send"], BASE + "messages/send", SENT))
-    for data in original("canary-access-0"):
+    encoded = original("canary-access-0")
+    for data in encoded:
         require(b"canary-access-0" not in data, "the token shows only after decoding")
+    # The mail itself holds it as well: refused before anything is made of it.
+    raw_echo = (b"From: author@example.test\r\nDate: Thu, 1 Jan 1970 00:00:00 +0000\r\nSubject: Topic\r\n\r\n"
+                b"canary-access-0")
+    for data in (*encoded, raw_echo):
         answer_with(data)
         for kind, flags, _, _ in kinds:
             before = len(c.gmail.requests)

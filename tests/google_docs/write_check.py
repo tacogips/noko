@@ -580,6 +580,9 @@ def shipped(c):
     for words, args in commands:
         out, err = noko(*args, "--dry-run")
         same((out, err), (f'{{"command":"{words}","dryRun":true}}\n'.encode(), b""), words)
+    check.unread_output(c, home, ["--help"])
+    check.unread_output(c, home, ["files", "trash", "--file-id", "f1", "--confirm-file-id", "f1", "--dry-run"])
+    same((c.connections(), list(home.iterdir())), (0, []), "no store and no connection")
     error = error_of(noko("files", "trash", "--file-id", "f1", "--confirm-file-id", "f2", code=2)[1])
     same(error["code"], "INVALID_ARGUMENT", "a mismatch")
     same(error_of(noko("files", "replace-content", code=5)[1])["code"], "COMMAND_UNAVAILABLE", "replace-content")

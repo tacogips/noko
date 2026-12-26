@@ -490,6 +490,27 @@ def replace(c):
         same(c.parts(), [], name + ": part files")
 
 
+def unreserved(c):
+    """Without memory for the line of the saved file nothing is fetched: the
+    target stays absent or as it was and nothing is printed."""
+    c.put()
+    c.answer(reply(body=b"new"))
+    for existing in (False, True):
+        target = c.dir / f"reserve-{existing}"
+        if existing:
+            target.write_bytes(b"old")
+        args = [*DOWNLOAD, "--output", str(target), *(["--overwrite"] if existing else [])]
+        sent = len(c.requests())
+        code, out, err = c.observe(*args, fail_step="reserve")
+        c.refusal(args, (code, out, err), 1, "MEMORY")
+        if existing:
+            same(target.read_bytes(), b"old", "the old bytes")
+        else:
+            require(not target.exists(), "a target appeared")
+        same(len(c.requests()) - sent, 0, "no request")
+        same(c.parts(), [], "part files")
+
+
 def unsaved(c):
     """A download whose file cannot be sealed, named or made durable says which of
     these left the whole file at the target, sends once and leaves no part."""
@@ -676,6 +697,35 @@ def cancel(c):
     same(c.parts(), [], "part files")
 
 
+def unread_output(c, home, args):
+    """The shipped noko writes to a reader that is gone and then to a full pipe
+    that does not block: a failed write, never a signal."""
+    for label in ("closed", "full"):
+        read, write = os.pipe()
+        try:
+            if label == "closed":
+                os.close(read)
+                read = None
+            else:
+                os.set_blocking(write, False)
+                for size in (65536, 1):
+                    try:
+                        while True:
+                            os.write(write, b"x" * size)
+                    except BlockingIOError:
+                        pass
+            result = subprocess.run([str(c.run.noko), "gdocs", *args], cwd=c.dir, env=c.environment(home),
+                                    stdin=subprocess.DEVNULL, stdout=write, stderr=subprocess.PIPE,
+                                    timeout=PROCESS_LIMIT)
+        finally:
+            os.close(write)
+            if read is not None:
+                os.close(read)
+        c.output += result.stderr
+        private_exited(result.returncode, 5, result.stderr)
+        same(error_of(result.stderr)["code"], "OUTPUT_FAILED", label + ": code")
+
+
 def shipped(c):
     home = c.dir / "home"
     home.mkdir(mode=0o700)
@@ -698,6 +748,9 @@ def shipped(c):
         args = words.split() + [str(source) if x == "INPUT" else x for x in options]
         out, err = noko(*args, "--dry-run")
         same((out, err), (f'{{"command":"{words}","dryRun":true}}\n'.encode(), b""), words)
+    unread_output(c, home, ["--help"])
+    unread_output(c, home, ["about", "get", "--dry-run"])
+    same((c.connections(), list(home.iterdir())), (0, []), "no store and no connection")
     out, err = noko("about", "get", code=4)
     error = error_of(err)
     same((out, error["code"]), (b"", "AUTH_REQUIRED"), "no sign-in")
@@ -705,7 +758,7 @@ def shipped(c):
     same(list(home.iterdir()), [], "HOME stayed empty")
 
 
-CASES = [routes, document, pages, big_pages, body, save, replace, unsaved, show, sizes, renewed, switched_on_page_two, due, statuses,
+CASES = [routes, document, pages, big_pages, body, save, replace, unreserved, unsaved, show, sizes, renewed, switched_on_page_two, due, statuses,
          echo, sign_in, cancel, shipped]
 
 

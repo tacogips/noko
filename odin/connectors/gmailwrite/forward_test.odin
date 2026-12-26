@@ -1,6 +1,7 @@
 #+test
 package connector_gmailwrite
 
+import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
@@ -94,6 +95,71 @@ quoted_forward :: proc(t: ^testing.T) {
 	testing.expect_value(t, refused.problem, Problem.Original_Raw)
 }
 
+@(private = "file")
+Refused_Once :: struct {
+	at, seen: int,
+	hit:      bool,
+}
+
+@(private = "file")
+refused_once :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	r := (^Refused_Once)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if size > 0 {
+			r.seen += 1
+			if r.seen == r.at {
+				r.hit = true
+				return nil, .Out_Of_Memory
+			}
+		}
+	}
+	backing := context.temp_allocator
+	return backing.procedure(backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// Each allocation of a quoting forward refused alone. The first part that may be
+// quoted is encoded and a second one reads otherwise: the second is never taken
+// for a first that could not be decoded, and a word never stays undecoded.
+@(private = "file")
+check_refused_forward :: proc(t: ^testing.T) {
+	HEAD :: "From: =?UTF-8?B?5bGx?= =?utf-8?Q?_x?=\r\nDate: today\r\nSubject: Topic\r\n" +
+		"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n"
+	TAIL :: "\r\n--b\r\nContent-Type: text/plain\r\n\r\nSecond\r\n--b--\r\n"
+	QUOTE :: "Text\n\n---------- Forwarded message ----------\nFrom: 山 x\nDate: today\nSubject: Topic\n\n> First\n"
+	BROKEN :: "Text\n\n---------- Forwarded message ----------\nFrom: =?UTF-8?B?A?=\nDate: today\nSubject: Topic\n\n> Second\n"
+	rows := [?]struct {
+		raw, want: string,
+	} {
+		{HEAD + "Content-Transfer-Encoding: base64\r\n\r\nRmlyc3Q=" + TAIL, QUOTE},
+		{HEAD + "Content-Transfer-Encoding: quoted-printable\r\n\r\nFir=73t" + TAIL, QUOTE},
+		// A malformed word stays and a part that is not base64 is passed over.
+		{"From: =?UTF-8?B?A?=\r\nDate: today\r\nSubject: Topic\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n" +
+		 "--b\r\nContent-Transfer-Encoding: base64\r\n\r\n!!!!" + TAIL, BROKEN},
+	}
+	for row in rows {
+		done := false
+		for at in 1 ..< 128 {
+			refusal := Refused_Once{at = at}
+			a := mem.Allocator{refused_once, &refusal}
+			m := sample()
+			got := forward_apply(&m, transmute([]u8)row.raw, false, a, a)
+			if refusal.hit {
+				testing.expectf(t, got.problem == .Memory, "allocation %d: %v", at, got.problem)
+				testing.expectf(t, m.text == "Text" && m.subject == "Hello" && m.attachments == nil, "allocation %d changed the mail: %q", at, m.text)
+				continue
+			}
+			testing.expect_value(t, got.problem, Problem.None)
+			testing.expect_value(t, m.text, row.want)
+			testing.expect_value(t, m.subject, "Fwd: Topic")
+			testing.expect(t, at > 6, "too few allocations were refused")
+			done = true
+			break
+		}
+		testing.expect(t, done, "the refusals never ended")
+	}
+}
+
 @(test)
 text_part_is_found :: proc(t: ^testing.T) {
 	arena: virtual.Arena
@@ -134,7 +200,9 @@ text_part_is_found :: proc(t: ^testing.T) {
 	}
 	for c in cases {
 		parts := 0
-		text, found := find_text(c.message, 0, &parts, a)
+		memory := false
+		text, found := find_text(c.message, 0, &parts, a, &memory)
+		testing.expect(t, !memory)
 		testing.expectf(t, found == c.found && text == c.want, "%q: %v %q", c.message, found, text)
 	}
 }
@@ -180,5 +248,40 @@ encoded_words_in_quotes :: proc(t: ^testing.T) {
 	for c in cases {
 		got, ok := decode_words(c[0], a)
 		testing.expectf(t, ok && got == c[1], "%q: %q", c[0], got)
+	}
+	check_header_decodes(t)
+	check_refused_forward(t)
+}
+
+// Every word of a mixed run is decoded once, and the number of allocations does
+// not grow with the number of words.
+@(private = "file")
+check_header_decodes :: proc(t: ^testing.T) {
+	Row :: struct {
+		source, want: string,
+		words:        int,
+	}
+	UNIT :: "=?UTF-8?B?5bGx?= \t=?utf-8?Q?_x?=  =?us-ascii?q?a=3Db?="
+	rows := [?]Row {
+		{UNIT, "山 xa=b", 3},
+		// Malformed and foreign neighbours keep their white space.
+		{"=?UTF-8?B?5bGx?= =?UTF-8?B?A?= =?utf-8?Q?y?=\t=?ISO-2022-JP?B?GyRC?=  ", "山 =?UTF-8?B?A?= y\t=?ISO-2022-JP?B?GyRC?=  ", 2},
+		{"=?utf-8?Q?y?=  z =?utf-8?Q?=4?= =?utf-8?Q?w?= ", "y  z =?utf-8?Q?=4?= w ", 2},
+		{strings.repeat(UNIT + " ", 64, context.temp_allocator), strings.concatenate({strings.repeat("山 xa=b", 64, context.temp_allocator), " "}, context.temp_allocator), 192},
+	}
+	for row in rows {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		a := mem.tracking_allocator(&track)
+		decodes := 0
+		got, ok := decode_words(row.source, a, &decodes)
+		testing.expectf(t, ok && got == row.want, "%q: %q", row.source, got)
+		testing.expect_value(t, decodes, row.words)
+		testing.expect_value(t, track.total_allocation_count, 1)
+		// got starts the one block.
+		mem.free(raw_data(got), a)
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
 	}
 }

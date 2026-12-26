@@ -103,10 +103,13 @@ hex_value :: proc(c: u8) -> (u8, bool) {
 }
 
 @(private)
-decode_quoted_printable :: proc(s: string, a: mem.Allocator) -> (data: []u8, ok: bool) {
+decode_quoted_printable :: proc(s: string, a: mem.Allocator, memory: ^bool = nil) -> (data: []u8, ok: bool) {
 	// The output is never longer than the input.
 	out, err := make([]u8, len(s), a)
-	if err != nil {return nil, false}
+	if err != nil {
+		if memory != nil {memory^ = true}
+		return nil, false
+	}
 	n := 0
 	i := 0
 	for i < len(s) {
@@ -140,11 +143,16 @@ decode_quoted_printable :: proc(s: string, a: mem.Allocator) -> (data: []u8, ok:
 }
 
 // The decoded text of a part that is not multipart, when it may be quoted.
+// memory is set when the answer is unknown for lack of it, which is not the
+// same as a part that may not be quoted.
 @(private)
-leaf_text :: proc(head, kind, content_type, body: string, a: mem.Allocator) -> (string, bool) {
+leaf_text :: proc(head, kind, content_type, body: string, a: mem.Allocator, memory: ^bool) -> (string, bool) {
 	if kind != "" && !strings.equal_fold(kind, "text/plain") {return "", false}
 	encoding, eok := header_value(head, "Content-Transfer-Encoding", a)
-	if !eok {return "", false}
+	if !eok {
+		memory^ = true
+		return "", false
+	}
 	if charset, has := param(content_type, "charset"); has {
 		if !strings.equal_fold(charset, "utf-8") && !strings.equal_fold(charset, "us-ascii") {return "", false}
 	}
@@ -152,11 +160,11 @@ leaf_text :: proc(head, kind, content_type, body: string, a: mem.Allocator) -> (
 	switch {
 	case encoding == "" || strings.equal_fold(encoding, "7bit") || strings.equal_fold(encoding, "8bit") || strings.equal_fold(encoding, "binary"):
 	case strings.equal_fold(encoding, "base64"):
-		bytes, ok := decode_base64(body, true, a)
+		bytes, ok := decode_base64(body, true, a, memory)
 		if !ok {return "", false}
 		text = string(bytes)
 	case strings.equal_fold(encoding, "quoted-printable"):
-		bytes, ok := decode_quoted_printable(body, a)
+		bytes, ok := decode_quoted_printable(body, a, memory)
 		if !ok {return "", false}
 		text = string(bytes)
 	case:
@@ -182,23 +190,31 @@ delimiter_of :: proc(line, boundary: string) -> int {
 	return kind
 }
 
-// Depth first, the first part that may be quoted.
+// Depth first, the first part that may be quoted. Once memory is set nothing
+// later is looked at: a part that could not be read must not be passed over for
+// the next one.
 @(private)
-find_text :: proc(part: string, depth: int, parts: ^int, a: mem.Allocator) -> (string, bool) {
+find_text :: proc(part: string, depth: int, parts: ^int, a: mem.Allocator, memory: ^bool) -> (string, bool) {
 	parts^ += 1
 	if depth > MAX_PART_DEPTH || parts^ > MAX_PARTS {return "", false}
 	head, body, ok := split_head(part)
 	if !ok {return "", false}
 	disposition, dok := header_value(head, "Content-Disposition", a)
-	if !dok {return "", false}
+	if !dok {
+		memory^ = true
+		return "", false
+	}
 	if len(disposition) >= 10 && strings.equal_fold(disposition[:10], "attachment") {return "", false}
 	content_type, tok := header_value(head, "Content-Type", a)
-	if !tok {return "", false}
+	if !tok {
+		memory^ = true
+		return "", false
+	}
 	kind := content_type
 	if at := strings.index_byte(kind, ';'); at >= 0 {kind = kind[:at]}
 	kind = strings.trim(kind, " \t")
 	if len(kind) < 10 || !strings.equal_fold(kind[:10], "multipart/") {
-		return leaf_text(head, kind, content_type, body, a)
+		return leaf_text(head, kind, content_type, body, a, memory)
 	}
 	boundary, has := param(content_type, "boundary")
 	if !has || len(boundary) < 1 || len(boundary) > MAX_BOUNDARY {return "", false}
@@ -215,7 +231,8 @@ find_text :: proc(part: string, depth: int, parts: ^int, a: mem.Allocator) -> (s
 				stop := at
 				if stop > open && body[stop - 1] == '\n' {stop -= 1}
 				if stop > open && body[stop - 1] == '\r' {stop -= 1}
-				if text, found := find_text(body[open:stop], depth + 1, parts, a); found {return text, true}
+				if text, found := find_text(body[open:stop], depth + 1, parts, a, memory); found {return text, true}
+				if memory^ {return "", false}
 			}
 			if mark == 2 {return "", false}
 			open = next
@@ -223,7 +240,7 @@ find_text :: proc(part: string, depth: int, parts: ^int, a: mem.Allocator) -> (s
 		at = next
 	}
 	// No closing delimiter: what is left is the last part.
-	if open >= 0 && open < len(body) {return find_text(body[open:], depth + 1, parts, a)}
+	if open >= 0 && open < len(body) {return find_text(body[open:], depth + 1, parts, a, memory)}
 	return "", false
 }
 
@@ -232,9 +249,11 @@ find_text :: proc(part: string, depth: int, parts: ^int, a: mem.Allocator) -> (s
 @(private)
 MAX_WORD :: 512
 
-// One "=?charset?X?text?=" at the start of s, for UTF-8 and US-ASCII.
+// One "=?charset?X?text?=" at the start of s, for UTF-8 and US-ASCII. The
+// decoded bytes are in scratch until the next call; a word is longer than what
+// it holds, so they fit. decodes, when set, counts the words that were decoded.
 @(private)
-encoded_word :: proc(value: string, a: mem.Allocator) -> (decoded: string, length: int, ok: bool) {
+encoded_word :: proc(value: string, scratch: ^[MAX_WORD]u8, decodes: ^int = nil) -> (decoded: string, length: int, ok: bool) {
 	s := value[:min(len(value), MAX_WORD)]
 	if !strings.has_prefix(s, "=?") {return "", 0, false}
 	first := strings.index_byte(s[2:], '?')
@@ -253,66 +272,67 @@ encoded_word :: proc(value: string, a: mem.Allocator) -> (decoded: string, lengt
 	if strings.index_byte(text, ' ') >= 0 {return "", 0, false}
 	switch encoding {
 	case 'B', 'b':
-		bytes, good := decode_base64(text, false, a)
-		if !good {return "", 0, false}
-		decoded = string(bytes)
+		size, good := base64_size(text, false)
+		if !good || !base64_fill(text, scratch[:size]) {return "", 0, false}
+		decoded = string(scratch[:size])
 	case 'Q', 'q':
-		out, err := make([]u8, len(text), a)
-		if err != nil {return "", 0, false}
 		n := 0
 		for i := 0; i < len(text); i += 1 {
 			switch text[i] {
 			case '_':
-				out[n] = ' '
+				scratch[n] = ' '
 			case '=':
 				if i + 2 >= len(text) {return "", 0, false}
 				high, hok := hex_value(text[i + 1])
 				low, lok := hex_value(text[i + 2])
 				if !hok || !lok {return "", 0, false}
-				out[n] = high << 4 | low
+				scratch[n] = high << 4 | low
 				i += 2
 			case:
-				out[n] = text[i]
+				scratch[n] = text[i]
 			}
 			n += 1
 		}
-		decoded = string(out[:n])
+		decoded = string(scratch[:n])
 	case:
 		return "", 0, false
 	}
 	if !utf8.valid_string(decoded) || (ascii && !is_ascii(decoded)) {return "", 0, false}
+	if decodes != nil {decodes^ += 1}
 	return decoded, length, true
 }
 
 // Decodes the encoded words of a header value. White space between two decoded
-// words is dropped. A word that cannot be decoded stays as it is.
+// words is dropped. A word that cannot be decoded stays as it is. Each word is
+// decoded once and the result is the only allocation from a.
 @(private)
-decode_words :: proc(s: string, a: mem.Allocator) -> (string, bool) {
+decode_words :: proc(s: string, a: mem.Allocator, decodes: ^int = nil) -> (string, bool) {
 	// A decoded word is never longer than the word.
 	out, err := make([]u8, len(s), a)
 	if err != nil {return "", false}
+	scratch: [MAX_WORD]u8
+	defer mem.zero_explicit(&scratch, len(scratch))
 	n := 0
 	i := 0
 	after_word := false
 	for i < len(s) {
-		if decoded, length, ok := encoded_word(s[i:], a); ok {
+		// After a word, white space is kept only when no word follows it.
+		j := i
+		if after_word {
+			for j < len(s) && (s[j] == ' ' || s[j] == '\t') {j += 1}
+		}
+		decoded, length, ok := encoded_word(s[j:], &scratch, decodes)
+		if ok {
 			n += copy(out[n:], decoded)
-			i += length
+			i = j + length
 			after_word = true
 			continue
 		}
-		if after_word && (s[i] == ' ' || s[i] == '\t') {
-			j := i
-			for j < len(s) && (s[j] == ' ' || s[j] == '\t') {j += 1}
-			if _, _, ok := encoded_word(s[j:], a); ok {
-				i = j
-				continue
-			}
-		}
+		// The white space and the byte that starts no word.
+		stop := min(j + 1, len(s))
+		n += copy(out[n:], s[i:stop])
+		i = stop
 		after_word = false
-		out[n] = s[i]
-		n += 1
-		i += 1
 	}
 	return string(out[:n]), true
 }
@@ -351,35 +371,85 @@ put_quoted :: proc(w: ^Writer, text, from, date, subject, original: string) {
 	}
 }
 
-// Sets the subject of a forward and adds the original to the mail.
-forward_apply :: proc(m: ^Mail, raw: []u8, as_attachment: bool, a: mem.Allocator) -> Trouble {
+// Memory for what forward_apply only passes through: header values, decoded
+// parts and words. Nothing is freed until scrub_destroy, which zeroes every
+// block before it goes back. It does not resize, which forward_apply never asks.
+@(private)
+Scrub :: struct {
+	backing: mem.Allocator,
+	blocks:  [dynamic][]u8, // owned, each from backing
+}
+
+// lifetime: of s, which the caller keeps until scrub_destroy.
+@(private)
+scrub_allocator :: proc(s: ^Scrub) -> mem.Allocator {
+	s.blocks.allocator = s.backing
+	procedure :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+		s := (^Scrub)(data)
+		#partial switch mode {
+		case .Alloc, .Alloc_Non_Zeroed:
+			if size == 0 {return nil, nil}
+			block, made := mem.alloc_bytes(size, alignment, s.backing, loc)
+			if made != nil {return nil, made}
+			if _, err := append(&s.blocks, block); err != nil {
+				delete(block, s.backing)
+				return nil, .Out_Of_Memory
+			}
+			return block, nil
+		case .Free:
+			return nil, nil
+		}
+		return nil, .Mode_Not_Implemented
+	}
+	return {procedure = procedure, data = s}
+}
+
+@(private)
+scrub_destroy :: proc(s: ^Scrub) {
+	for block in s.blocks {
+		mem.zero_explicit(raw_data(block), len(block))
+		delete(block, s.backing)
+	}
+	delete(s.blocks)
+	s^ = {}
+}
+
+// Sets the subject of a forward and adds the original to the mail. a holds what
+// the mail keeps, work what is only needed on the way (a when it is not given).
+// The mail changes only on success.
+forward_apply :: proc(m: ^Mail, raw: []u8, as_attachment: bool, a: mem.Allocator, work := mem.Allocator{}) -> Trouble {
+	passing := work if work.procedure != nil else a
 	head, _, split := split_head(string(raw))
 	if !split {return {.Original_Raw, ""}}
 	values: [3]string
 	for name, i in ([3]string{"From", "Date", "Subject"}) {
-		value, ok := header_value(head, name, a)
+		value, ok := header_value(head, name, passing)
 		if !ok {return out_of_memory()}
 		values[i] = value
 	}
 	// The subject keeps its encoded words; a reader of the new mail decodes them.
-	full, sok := prefixed_subject("Fwd: ", values[2], a)
+	full, sok := prefixed_subject("Fwd: ", values[2], passing)
 	if !sok {return out_of_memory()}
 	if as_attachment {
 		parts, err := make([]Attachment, len(m.attachments) + 1, a)
 		if err != nil {return out_of_memory()}
+		subject, serr := strings.clone(full, a)
+		if serr != nil {return out_of_memory()}
 		copy(parts, m.attachments)
 		parts[len(m.attachments)] = {"forwarded.eml", "message/rfc822", raw}
 		m.attachments = parts
-		m.subject = full
+		m.subject = subject
 		return {}
 	}
 	parts := 0
-	original, found := find_text(string(raw), 0, &parts, a)
+	memory := false
+	original, found := find_text(string(raw), 0, &parts, passing, &memory)
+	if memory {return out_of_memory()}
 	if !found {return {.Original_Text, ""}}
 	for &value in values {
-		decoded, dok := decode_words(value, a)
+		decoded, dok := decode_words(value, passing)
 		if !dok {return out_of_memory()}
-		clean, cok := utf8_of(decoded, a)
+		clean, cok := utf8_of(decoded, passing)
 		if !cok {return out_of_memory()}
 		value = clean
 	}
@@ -390,7 +460,12 @@ forward_apply :: proc(m: ^Mail, raw: []u8, as_attachment: bool, a: mem.Allocator
 	if err != nil {return out_of_memory()}
 	w := Writer{buf = buf}
 	put_quoted(&w, m.text, values[0], values[1], values[2], original)
+	subject, serr := strings.clone(full, a)
+	if serr != nil {
+		mem.zero_explicit(raw_data(buf), len(buf))
+		return out_of_memory()
+	}
 	m.text = string(buf)
-	m.subject = full
+	m.subject = subject
 	return {}
 }

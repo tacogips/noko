@@ -6,6 +6,7 @@
 //   driver run <config.json>   cli_parse and run with the arguments of the file
 package main
 
+import "base:runtime"
 import "core:crypto/cert_store"
 import "core:encoding/json"
 import "core:fmt"
@@ -35,7 +36,7 @@ Config :: struct {
 	scopes:      string,
 	state:       string,
 	expires_at:  i64,
-	fail_step:   string, // a step of saving a download that fails: close, publish or sync_dir
+	fail_step:   string, // a step of saving a download that fails: close, publish or sync_dir; "reserve" refuses the output its memory
 }
 
 Secrets :: struct {
@@ -96,6 +97,15 @@ write_all :: proc(file: ^os.File, text: string) {
 	}
 }
 
+// Refuses every request for memory.
+no_memory :: proc(_: rawptr, mode: runtime.Allocator_Mode, _, _: int, _: rawptr, _: int, _ := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		return nil, .Out_Of_Memory
+	}
+	return nil, nil
+}
+
 fail_close :: proc(_: rawptr, step: transport.Save_Step) -> bool {return step != .Close}
 fail_publish :: proc(_: rawptr, step: transport.Save_Step) -> bool {return step != .Publish}
 fail_sync :: proc(_: rawptr, step: transport.Save_Step) -> bool {return step != .Sync_Dir}
@@ -116,6 +126,7 @@ run_command :: proc() -> int {
 		env := googledocs.Env{google = &signin_env, client = &api_client, cancel = &cancel}
 		switch config.fail_step {
 		case "":
+		case "reserve":  out.buf.allocator = {procedure = no_memory}
 		case "close":    env.save_probe = {at = fail_close}
 		case "publish":  env.save_probe = {at = fail_publish}
 		case "sync_dir": env.save_probe = {at = fail_sync}

@@ -380,6 +380,7 @@ store_lifecycle :: proc(t: ^testing.T) {
 	records_without_a_login_match_nothing(t, s, path)
 	a.account = "pair"
 	acquired_pairs_are_whole(t, s, a, &r)
+	forced_refresh_is_for_the_record_first_read(t, s, path)
 }
 
 // These run inside store_lifecycle, so that the test count of the gate stays.
