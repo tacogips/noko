@@ -10,6 +10,7 @@ quiescent image, after an independent normalization of the CLI shape.
 Providers are the offline scripted fakes of the model and launch-profile gates.
 Foreground processes only. Standard library only.
 """
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
@@ -18,10 +19,12 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tests"))
 import one_shot  # noqa: E402
+import owned  # noqa: E402
 
 FAILURES = []
 CHECKED = [0]
@@ -36,7 +39,7 @@ def check(cond, what):
     return bool(cond)
 
 
-def load(path, name, binary):
+def load(path, name, binary, prepare):
     """Execute a sibling gate as a module with its own scratch and binary."""
     saved = sys.argv
     sys.argv = [str(path), binary]
@@ -44,6 +47,7 @@ def load(path, name, binary):
         spec = importlib.util.spec_from_file_location(name, path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        prepare(mod)
         return mod
     finally:
         sys.argv = saved
@@ -201,11 +205,20 @@ def v2_case(g, mc):
     return c
 
 
-def v3_cases(g, lp):
+def v3_cases(g, lp, spawn=None):
+    if spawn is None:
+        def spawn(_case, _role, args):
+            return lp.spawn(args)
+
+    def finish(p):
+        result = p.communicate(timeout=60)
+        lp.procs.remove(p)
+        return result
+
     # Non-first default with all three adapters.
     c = lp.Case()
     c.hold("codex")
-    p = lp.spawn(["workflow", "run", *c.base(7), *c.grant(default="codex"), str(c.wf)])
+    p = spawn(c, "codex", ["workflow", "run", *c.base(7), *c.grant(default="codex"), str(c.wf)])
     check(lp.wait_for(c.rec / "launch-codex"), "v3: default codex launches")
     view = compare(g, c.store, 7, "v3 initial")
     if view:
@@ -221,14 +234,15 @@ def v3_cases(g, lp):
     # Whatever the CLI decided, the service must show the same committed state.
     compare(g, c.store, 7, "v3 after repeat")
     c.release("codex")
-    out, e = p.communicate(timeout=60)
+    out, e = finish(p)
     check(p.returncode == 0, f"v3: run completes {e!r}")
     check([x["role"] for x in c.launches()] == ["codex", "agy"], "v3: launch records")
     compare(g, c.store, 7, "v3 terminal")
     # Subset catalog.
     c2 = lp.Case()
-    p = lp.spawn(["workflow", "run", *c2.base(3), *c2.grant(default="agy", roles=("codex", "agy")), str(c2.wf)])
-    out, e = p.communicate(timeout=60)
+    p = spawn(c2, "agy",
+              ["workflow", "run", *c2.base(3), *c2.grant(default="agy", roles=("codex", "agy")), str(c2.wf)])
+    out, e = finish(p)
     check(p.returncode == 0, f"v3 subset: run completes {e!r}")
     view = compare(g, c2.store, 3, "v3 subset")
     if view:
@@ -312,13 +326,93 @@ def surface_cases(g, store, rid, mc_case):
     check(refused(parsed), "unknown run fails closed")
 
 
+def private_home(module):
+    module.ENV["HOME"] = str(module.WORK)
+
+
+def stop_fixtures(lp):
+    (lp.WORK / "closed").touch()
+
+
+class ProfileCleanupFailed(Exception):
+    def __init__(self, errors):
+        self.errors = errors
+        super().__init__("; ".join(errors))
+
+
+def drain_profiles(lp, drain_owners, publish_stop):
+    errors = []
+    registered = lp.procs[:]
+    owned.guarded(errors, "publish fixture stop", lambda: publish_stop(lp))
+    # returncode is set only after collection. Never poll an unreaped
+    # owner here, since drain needs the session leader's PID reserved.
+    lp.procs[:] = [p for p in registered if p.returncode is None]
+    outlived = owned.guarded(errors, "owner drain", drain_owners)
+    for p in registered:
+        if p.returncode is None:
+            errors.append("owner drain left an uncollected child")
+            owned.guarded(errors, "kill uncollected owner", p.kill)
+            owned.guarded(errors, "reap uncollected owner", lambda: p.wait(timeout=5))
+        for stream in (p.stdin, p.stdout, p.stderr):
+            if stream is not None and not stream.closed:
+                owned.guarded(errors, "close owner pipe", stream.close)
+    lp.procs[:] = [p for p in registered if p.returncode is None]
+    owned.guarded(errors, "fixtures", lambda: owned.wait_unlocked(lp.WORK, 5))
+    if errors:
+        if outlived:
+            check(False, "an owner process outlived its case")
+        raise ProfileCleanupFailed(errors)
+    return outlived
+
+
+def prepare_profiles(lp, publish_stop=stop_fixtures, drain_owners=None):
+    private_home(lp)
+    lookup = 'os.environ.get("HOME", "/")'
+    if owned.FIXTURE_PRELUDE.count(lookup) != 1:
+        raise RuntimeError("fixture prelude HOME binding changed")
+    lp.FAKE = owned.FIXTURE_PRELUDE.replace(lookup, repr(str(lp.WORK))) + lp.FAKE
+    drain = lp.drain if drain_owners is None else drain_owners
+    lp.drain = lambda: drain_profiles(lp, drain, publish_stop)
+
+
+def modules(binary, tag, configure_profiles=prepare_profiles):
+    mc = load(ROOT / "odin" / "runhost" / "tests" / "model_check.py", f"model_check_{tag}", binary, private_home)
+    lp = load(ROOT / "tests" / "launch_profiles" / "check.py", f"launch_profiles_{tag}", binary, configure_profiles)
+    return mc, lp
+
+
+@contextmanager
+def model_processes(mc, lp):
+    primary = None
+    try:
+        yield
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        errors = []
+        try:
+            if lp.drain():
+                check(False, "an owner process outlived its case")
+        except ProfileCleanupFailed as error:
+            errors.extend(error.errors)
+        except Exception as error:
+            errors.append(f"owner drain: {error!r}")
+        finally:
+            owned.guarded(errors, "model check cleanup", mc.cleanup)
+        if primary is not None:
+            for error in errors:
+                primary.add_note(error)
+        elif errors:
+            raise owned.RaceFailed("cleanup failed: " + "; ".join(errors))
+
+
 def run_binary(binary):
     tag = Path(binary).parent.name
-    mc = load(ROOT / "odin" / "runhost" / "tests" / "model_check.py", f"model_check_{tag}", binary)
-    lp = load(ROOT / "tests" / "launch_profiles" / "check.py", f"launch_profiles_{tag}", binary)
+    mc, lp = modules(binary, tag)
     g = Gate(binary, mc.ENV, mc.WORK)
     before = len(FAILURES)
-    try:
+    with model_processes(mc, lp):
         c = v2_case(g, mc)
         before_tree = snapshot(c.store)
         surface_cases(g, c.store, 7, c)
@@ -327,14 +421,144 @@ def run_binary(binary):
         for tok, blob in LEAKS:
             check(tok not in blob and mc.WORK.name not in blob and str(c.claude) not in blob and "canary" not in blob.lower(),
                   f"{tag}: no token, path or canary in any output")
-    finally:
-        # Owners started through lp.spawn must not survive a failed case.
-        try:
-            if lp.drain():
-                check(False, "an owner process outlived its case")
-        finally:
-            mc.cleanup()
     print(f"{tag}: {len(FAILURES) - before} failures")
+
+
+def require(condition, what):
+    if not condition:
+        raise AssertionError(what)
+
+
+def present(pid):
+    require(pid > 1, "invalid provider PID")
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def absent(pids, seconds=5):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        live = [pid for pid in pids if present(pid)]
+        if not live:
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"offline fixtures still present: {live}")
+
+
+def cleanup_fault(binary, selected, *, omit_stop=False, fail_drain=False):
+    sentinel = RuntimeError("synthetic fault after v3 spawn")
+    events, owners, cases = [], [], []
+    held_pid = None
+
+    def configure(lp):
+        drain = lp.drain
+
+        def traced_drain():
+            events.append("drain")
+            require(lp.procs == owners[-1:], "drain received a retired owner")
+            if fail_drain:
+                raise OSError("synthetic drain error")
+            return drain()
+
+        publish_stop = (lambda _lp: None) if omit_stop else stop_fixtures
+        prepare_profiles(lp, publish_stop, traced_drain)
+
+    mc, lp = modules(binary, f"fault_{selected}", configure)
+    g = Gate(binary, mc.ENV, mc.WORK)
+    cleanup = mc.cleanup
+
+    def spawn(case, role, args):
+        nonlocal held_pid
+        cases.append(case)
+        if role == selected:
+            case.hold(role)
+        p = lp.spawn(args)
+        owners.append(p)
+        if role == selected:
+            require(lp.procs == [p], "new owner unregistered or an earlier owner was not retired")
+            marker = owned.wait_marker(case.rec / f"launch-{role}", p, limit=10)
+            launches = case.launches()
+            require(len(launches) == 1 and launches[0]["role"] == role and
+                    marker == str(launches[0]["pid"]), "incomplete v3 launch witness")
+            held_pid = int(marker)
+            require(present(held_pid) and os.getpgid(held_pid) != p.pid, "separate provider group was not held")
+            try:
+                owned.wait_unlocked(lp.WORK, 0)
+            except owned.RaceFailed:
+                pass
+            else:
+                raise AssertionError("live provider did not hold its shared lock")
+            raise sentinel
+        return p
+
+    def traced_cleanup():
+        events.append("mc.cleanup")
+        cleanup()
+
+    mc.cleanup = traced_cleanup
+    try:
+        try:
+            with model_processes(mc, lp):
+                v3_cases(g, lp, spawn)
+        except RuntimeError as error:
+            require(error is sentinel, "cleanup replaced the primary exception")
+        else:
+            raise AssertionError("fault did not propagate")
+        require(events == ["drain", "mc.cleanup"] and not lp.procs, f"incomplete owner cleanup: {events}")
+        require([p.returncode for p in owners] == ([0, -9] if selected == "agy" else [-9]), "wrong owner exits")
+        for p in owners:
+            require(p.stdout.closed and p.stderr.closed, "owner pipes stayed open")
+            try:
+                os.waitpid(p.pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
+            else:
+                raise AssertionError("owner was not reaped")
+        notes = getattr(sentinel, "__notes__", [])
+        require(held_pid is not None, "missing held provider")
+        if omit_stop:
+            require(len(notes) == 1 and notes[0].startswith("fixtures:") and present(held_pid),
+                    "missing stop was accepted or the held fake ended before the verdict")
+        else:
+            if fail_drain:
+                require(notes == ["owner drain: OSError('synthetic drain error')",
+                                  "owner drain left an uncollected child"], f"drain error lost: {notes}")
+            else:
+                require(not notes, f"fault cleanup failed: {notes}")
+            owned.wait_unlocked(lp.WORK, 0)
+            absent([launch["pid"] for case in cases for launch in case.launches()])
+        print(f"v3 fault {selected}: owner statuses {[p.returncode for p in owners]}, {events}, "
+              f"{'missing stop rejected before release' if omit_stop else 'providers gone'}"
+              f"{', drain error preserved' if fail_drain else ''}", flush=True)
+    finally:
+        for case in cases:
+            for role in case.exe:
+                case.release(role)
+        try:
+            for p in owners:
+                if p.returncode is None:
+                    p.kill()
+                    p.wait(timeout=5)
+                for stream in (p.stdout, p.stderr):
+                    stream.close()
+        finally:
+            owned.wait_unlocked(lp.WORK, 5)
+            absent([launch["pid"] for case in cases for launch in case.launches()])
+
+
+def late_fixture(binary):
+    mc, lp = modules(binary, "late_fixture")
+    with model_processes(mc, lp):
+        case = lp.Case()
+    late = subprocess.run([str(case.exe["codex"])], env=lp.ENV, cwd=case.wd, stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=5)
+    require((late.returncode, late.stdout, late.stderr) == (143, b"", b"") and not case.launches(),
+            "late fixture entered the protocol after closure")
+    owned.wait_unlocked(lp.WORK, 0)
+    print("late v3 fixture exited 143 without protocol output or a launch record", flush=True)
 
 
 def main():
@@ -346,6 +570,11 @@ def main():
             sys.exit(f"missing binary {b}")
     for b in binaries:
         run_binary(b)
+        cleanup_fault(b, "codex")
+        cleanup_fault(b, "agy")
+        cleanup_fault(b, "codex", fail_drain=True)
+        cleanup_fault(b, "codex", omit_stop=True)
+        late_fixture(b)
     print(f"checked {CHECKED[0]} conditions, {len(FAILURES)} failures")
     sys.exit(1 if FAILURES else 0)
 
