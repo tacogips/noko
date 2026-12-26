@@ -78,7 +78,7 @@ Ultrafast for every Codex step, including resumed work.
 | Completion role | Agent | Model name |
 | --- | --- | --- |
 | plan and gap judgement, design | codex-agent | gpt-6.3-astra |
-| design-review, implementation-review | claude-code-agent | claude-opus-5-6 |
+| design-review, implementation-review | antigravity-agent | gemini-4-neon |
 | implement | codex-agent | gpt-6.2-sol |
 
 Run `mise exec -- python -B scripts/migration/completion.py` from a clean checkout.

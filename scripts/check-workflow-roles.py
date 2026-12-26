@@ -238,8 +238,8 @@ def check(pkg, workflows=Path(".riela/workflows")):
 COMPLETION_CODEX_ARGS = ["--disable", "fast_mode", "--disable", "ultrafast_mode"]
 COMPLETION = {
     "noko-completion-plan": {"plan": "gpt-6.3-astra"},
-    "noko-completion-slice": {"design": "gpt-6.3-astra", "design-review": "claude-opus-5-6",
-                              "implement": "gpt-6.2-sol", "implementation-review": "claude-opus-5-6"},
+    "noko-completion-slice": {"design": "gpt-6.3-astra", "design-review": NEON[1],
+                              "implement": "gpt-6.2-sol", "implementation-review": NEON[1]},
 }
 COMPLETION_ROUTES = {
     "noko-completion-plan": {"plan": [("plan-check", None)], "plan-check": [("plan", "!(passed)")]},
@@ -264,8 +264,8 @@ def check_completion(label, workflows):
     require({n: node["model"] for n, node in agents.items()} == COMPLETION[label], f"{label} invalid models")
     for name, node in agents.items():
         codex = node["model"].startswith("gpt-")
-        key = "codexAdditionalArgs" if codex else "claudeAdditionalArgs"
-        require(node["executionBackend"] == ("codex-agent" if codex else "claude-code-agent"), f"{label} {name} backend")
+        key = "codexAdditionalArgs" if codex else NEON[2]
+        require(node["executionBackend"] == ("codex-agent" if codex else NEON[0]), f"{label} {name} backend")
         variables = node.get("variables", {})
         expected = COMPLETION_CODEX_ARGS if codex else []
         require(node["effort"] == "medium" and variables.get(key) == expected,
