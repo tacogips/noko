@@ -1,17 +1,19 @@
-"""Controls of cleanup.py with fake processes and a fake clock. Nothing is
-started and nothing is signalled.
+"""Controls of cleanup.py with fake processes and a real offline fixture.
 
 usage: cleanup_test.py
 """
 import errno
+import fcntl
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 import cleanup
+from owned import RaceFailed, read_line, wait_unlocked
 
 # A number that some record holds and that is no process of this check.
 PID = 4_000_000
@@ -49,7 +51,7 @@ class Clock:
 
 class Cleanup(unittest.TestCase):
     def setUp(self):
-        self.exe = Path(tempfile.mkdtemp()) / "claude"
+        self.exe = Path(self.enterContext(tempfile.TemporaryDirectory())) / "claude"
         self.release = Path(f"{self.exe}.release")
         self.clock = Clock()
         # Every signal that would be sent, to any process or group.
@@ -81,6 +83,7 @@ class Cleanup(unittest.TestCase):
         held = Held(ended=True)
         self.assertEqual(self.settle(held, True, lambda pid: False), [])
         self.assertFalse(self.release.exists())
+        self.assertTrue((self.exe.parent / "closed").is_file())
         self.assertEqual(held.killed, 0)
 
     def test_a_cancel_that_leaves_the_fixture_is_told(self):
@@ -159,8 +162,19 @@ class Cleanup(unittest.TestCase):
                     return stays
 
                 full = OSError(errno.ENOSPC, "No space left on device")
-                with mock.patch.object(Path, "touch", side_effect=full):
+                touch = Path.touch
+
+                def refuse_release(path, **kwargs):
+                    if path == self.release:
+                        raise full
+                    return touch(path, **kwargs)
+
+                with mock.patch.object(Path, "touch", refuse_release), \
+                     mock.patch.object(cleanup, "wait_unlocked", wraps=wait_unlocked) as drain:
                     raised = self.held(held, seeded, probe=probe)
+                drain.assert_called_once_with(self.exe.parent, cleanup.GONE_LIMIT)
+                self.assertTrue((self.exe.parent / "closed").is_file())
+                self.assertFalse(self.release.exists())
                 self.assertIsInstance(raised, AssertionError)
                 self.assertIs(raised.__cause__, seeded)
                 self.assertIn("seeded", str(raised))
@@ -322,6 +336,147 @@ class Cleanup(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "seeded"):
             with cleanup.held_agent(self.exe, Held(), probe=lambda pid: False):
                 raise ValueError("seeded")
+
+
+class FixtureLifetime(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.bin = self.home / "bin"
+        self.bin.mkdir(mode=0o700)
+        self.exe = self.bin / "claude"
+        self.closed = self.bin / "closed"
+        self.release = self.bin / "claude.release"
+        self.obs = self.bin / "claude.obs"
+
+    def start(self, *args):
+        child = subprocess.Popen([sys.executable, "-I", "-B", *args], cwd=self.home,
+                                 env={"HOME": str(self.home)}, stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def collect():
+            try:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(10)
+            finally:
+                child.stdin.close()
+                child.stdout.close()
+                child.stderr.close()
+
+        self.addCleanup(collect)
+        return child
+
+    def shared_lock(self):
+        lock = self.enterContext((self.bin / "fixture.lock").open("a"))
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return lock
+
+    def test_pre_log_fixture_exits_and_late_start_is_fenced(self):
+        source = (Path(__file__).resolve().parents[1] / "delegate_agents" / "fake.py").read_text()
+        first_note = "    note(argv=ARGS, pid=os.getpid(), pgid=os.getpgrp(), cwd=os.getcwd())"
+        self.assertEqual(source.count(first_note), 1)
+        self.exe.write_text(source.replace(first_note,
+                            '    print("pre-log", flush=True)\n    sys.stdin.readline()\n' + first_note))
+        self.exe.with_suffix(".cfg").write_text('{"scenario": "gate", "models": []}')
+        fixture = self.start(str(self.exe))
+        self.assertEqual(read_line(fixture.stdout, 10), b"pre-log\n")
+        self.assertFalse(self.obs.exists())
+        holder = self.shared_lock()
+        sender = self.start("-c", "raise SystemExit(1)")
+        original = ValueError("sender failed before fixture readiness")
+        drains = []
+
+        def drain(directory, limit):
+            self.assertEqual((directory, limit), (self.bin, cleanup.GONE_LIMIT))
+            self.assertTrue(self.release.is_file())
+            self.assertTrue(self.closed.is_file())
+            self.assertEqual(sender.returncode, 1)
+            self.assertEqual(fixture.wait(10), 143)
+            with self.assertRaises(RaceFailed):
+                wait_unlocked(directory, 0)
+            holder.close()
+            wait_unlocked(directory, limit)
+            drains.append(directory)
+
+        with mock.patch.object(cleanup, "wait_unlocked", drain, create=True):
+            with self.assertRaises(ValueError) as raised:
+                with cleanup.held_agent(self.exe, sender):
+                    raise original
+        self.assertIs(raised.exception, original)
+        self.assertEqual(drains, [self.bin])
+        wait_unlocked(self.bin, 0)
+        self.assertFalse(self.obs.exists())
+        late = self.start(str(self.exe))
+        self.assertEqual(late.wait(10), 143)
+        self.assertEqual(late.stdout.read(), b"")
+        self.assertFalse(self.obs.exists())
+        wait_unlocked(self.bin, 0)
+
+    def test_busy_lock_is_reported_with_original_failure(self):
+        self.shared_lock()
+        held = Held()
+        original = ValueError("body failed")
+        with mock.patch.object(cleanup, "GONE_LIMIT", 0), \
+             self.assertRaisesRegex(AssertionError, "body failed.*fixture lock drain failed.*did not end") as raised:
+            with cleanup.held_agent(self.exe, held):
+                raise original
+        self.assertIs(raised.exception.__cause__, original)
+        self.assertTrue(held.reaped)
+        self.assertTrue(self.release.is_file())
+        self.assertTrue(self.closed.is_file())
+
+    def test_success_needs_unassisted_lock_drain_even_with_gone_pid(self):
+        holder = self.shared_lock()
+        self.obs.write_text(f'{{"argv": [], "pid": {PID}}}\n')
+        probes = mock.Mock(return_value=False)
+
+        def drain(directory, limit):
+            if limit == cleanup.GRACE:
+                self.assertFalse(self.release.exists())
+                self.assertFalse(self.closed.exists())
+                wait_unlocked(directory, limit)
+            else:
+                self.assertEqual(limit, cleanup.GONE_LIMIT)
+                self.assertTrue(self.release.is_file())
+                self.assertTrue(self.closed.is_file())
+                holder.close()
+                wait_unlocked(directory, 0)
+
+        with mock.patch.object(cleanup, "GRACE", 0), mock.patch.object(cleanup, "wait_unlocked", drain):
+            [problem] = cleanup.settle(self.exe, Held(ended=True), True, probe=probes)
+        self.assertIn("cancel did not drain the fixture lock", problem)
+        probes.assert_called_once_with(PID)
+
+    def test_closed_marker_failure_still_reaps_and_observes(self):
+        self.obs.write_text(f'{{"argv": [], "pid": {PID}}}\n')
+        touch = Path.touch
+
+        def refuse_closed(path, **kwargs):
+            if path == self.closed:
+                raise PermissionError("marker refused")
+            return touch(path, **kwargs)
+
+        held, probe = Held(), mock.Mock(return_value=False)
+        with mock.patch.object(Path, "touch", refuse_closed), \
+             mock.patch.object(cleanup, "wait_unlocked", wraps=wait_unlocked) as drain:
+            [problem] = cleanup.settle(self.exe, held, False, probe=probe)
+        self.assertIn("fixture directory cannot be closed: marker refused", problem)
+        self.assertTrue(held.reaped)
+        self.assertTrue(self.release.is_file())
+        self.assertFalse(self.closed.exists())
+        drain.assert_called_once_with(self.bin, cleanup.GONE_LIMIT)
+        probe.assert_called_once_with(PID)
+
+    def test_lock_open_failure_still_reaps_and_observes(self):
+        (self.bin / "fixture.lock").mkdir()
+        self.obs.write_text(f'{{"argv": [], "pid": {PID}}}\n')
+        held, probe = Held(), mock.Mock(return_value=False)
+        [problem] = cleanup.settle(self.exe, held, False, probe=probe)
+        self.assertIn("fixture lock drain failed", problem)
+        self.assertTrue(held.reaped)
+        self.assertTrue(self.release.is_file())
+        self.assertTrue(self.closed.is_file())
+        probe.assert_called_once_with(PID)
 
 
 if __name__ == "__main__":
