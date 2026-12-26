@@ -55,7 +55,9 @@ walk :: proc(path: string, create: bool) -> Status {
 	rest := path[1:]
 	for part in strings.split_iterator(&rest, "/") {
 		if part == "" || part == "." || part == ".." || strings.index_byte(part, 0) >= 0 {return .Unsafe_Path}
-		name := strings.clone_to_cstring(part, context.temp_allocator)
+		// A nil name must not reach openat or mkdirat.
+		name, unnamed := strings.clone_to_cstring(part, context.temp_allocator)
+		if unnamed != nil {return .Store_Failed}
 		next := posix.openat(fd, name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {})
 		if next < 0 {
 			if posix.errno() != .ENOENT {return .Unsafe_Path}
@@ -298,7 +300,12 @@ open_store :: proc(root: string, access: Access, open_directory: proc(path: stri
 	if directory < 0 {return {}, .Unsafe_Path}
 	defer _ = posix.close(posix.FD(directory))
 	if status := check_leaf(directory, create); status != .Ok {return {}, status}
-	path := strings.clone_to_cstring(strings.concatenate({root, "/", DATABASE_NAME}, context.temp_allocator), context.temp_allocator)
+	// SQLite would open a private temporary database for a nil or empty name, so
+	// both allocations are checked before it is called.
+	full, unjoined := strings.concatenate({root, "/", DATABASE_NAME}, context.temp_allocator)
+	if unjoined != nil {return {}, .Store_Failed}
+	path, uncloned := strings.clone_to_cstring(full, context.temp_allocator)
+	if uncloned != nil {return {}, .Store_Failed}
 	flags := (OPEN_READONLY if access == .Read else OPEN_READWRITE) | OPEN_NOFOLLOW
 	db: rawptr
 	if sqlite3_open_v2(path, &db, flags, nil) != SQLITE_OK {

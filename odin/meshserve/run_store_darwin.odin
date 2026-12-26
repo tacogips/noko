@@ -39,11 +39,11 @@ Cancel_Outcome :: enum u8 {
 }
 
 @(private)
-column :: proc(stmt: rawptr, col: i32) -> (string, bool) {
+column :: proc(stmt: rawptr, col: i32, allocator := context.temp_allocator) -> (string, bool) {
 	data := ([^]u8)(sqlite3_column_text(stmt, col))
 	size := int(sqlite3_column_bytes(stmt, col))
 	if data == nil || size <= 0 {return "", true}
-	out, err := strings.clone(string(data[:size]), context.temp_allocator)
+	out, err := strings.clone(string(data[:size]), allocator)
 	return out, err == nil
 }
 

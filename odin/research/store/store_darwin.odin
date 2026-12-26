@@ -170,9 +170,9 @@ read_turns :: proc(c: ^Conn, owner: u64, ref: string, a: mem.Allocator) -> (out:
 		turn.cited = cited
 		turn.drone = col_text(stmt, 4, a) or_return
 		if turn.role == .DroneRef {
+			// Both columns hold the one drone ID.
 			_, id_ok := rs.thread_ref_parse(turn.drone)
-			_, out_ok := rs.thread_ref_parse(turn.text)
-			if !id_ok || !out_ok {return nil, .Corrupt}
+			if !id_ok || turn.text != turn.drone {return nil, .Corrupt}
 		} else if len(turn.drone) != 0 {
 			return nil, .Corrupt
 		}

@@ -72,6 +72,13 @@ read_selection :: proc(path, workflow: string, allocator := context.allocator) -
 	return
 }
 
+when ODIN_TEST {
+	// Closes of this thread that a statement left open made fail. No product
+	// build has this.
+	@(private, thread_local)
+	failed_closes: int
+}
+
 // One transaction over one key. write takes the writer lock and may publish.
 execution_transact :: proc(
 	target: Target, identity: string, write: bool, pin: ^Root_Pin, ctx: rawptr, visit: Visitor,
@@ -96,7 +103,11 @@ execution_transact :: proc(
 	image := read_image(dir, device, allocator) or_return
 	defer delete(image, allocator)
 	db: rawptr
-	defer if db != nil { _ = sqlite3_close(db) }
+	defer if db != nil {
+		closed := sqlite3_close(db)
+		when ODIN_TEST {if closed != SQLITE_OK {failed_closes += 1}}
+		_ = closed
+	}
 	version := 2
 	rows, rows_err := make([dynamic]Row, 0, 0, allocator)
 	if rows_err != nil { return .Resource }
@@ -142,6 +153,12 @@ execution_transact :: proc(
 	change := visit(ctx, &p)
 	if change.effect == .None || change.effect == .Signal { return .None }
 	if !write { return .Invalid_Input }
+	// Before any migration or statement: the bytes of a selection are bounded,
+	// and their length is narrowed for SQLite later.
+	if change.effect == .Select {
+		if len(change.source) == 0 { return .Invalid_Input }
+		if len(change.source) > MAX_DEFINITION { return .Limit }
+	}
 	// Refuse the admission that would make this history unreadable.
 	if change.effect == .Reserve && retained_runs(history[:]) >= MAX_KEY_HISTORY { return .Limit }
 	if db != nil && has_configurations(version) {
@@ -322,7 +339,7 @@ db_apply :: proc(db: rawptr, profile: ^Text, scope: Scope, identity: ^Text, chan
 		return true
 	case .Select:
 		stmt, ok := db_keyed(db, "INSERT OR REPLACE INTO selections(profile,scope,identity,revision,source,workflow_revision,plan_instance) VALUES(?1,?2,?3,?4,?5,?6,?7)", profile, scope, identity)
-		if !ok || len(change.source) == 0 { return false }
+		if !ok { return false }
 		bound := sqlite3_bind_int64(stmt, 4, i64(change.selection.revision)) == SQLITE_OK &&
 			sqlite3_bind_blob(stmt, 5, raw_data(change.source), i32(len(change.source)), rawptr(~uintptr(0))) == SQLITE_OK &&
 			bind_digest(stmt, 6, &change.selection.digests.revision) && bind_digest(stmt, 7, &change.selection.digests.instance)

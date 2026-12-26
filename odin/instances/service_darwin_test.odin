@@ -868,6 +868,42 @@ version_one_images_upgrade_on_selection :: proc(t: ^testing.T) {
 	testing.expect_value(t, k.source, SELECTED)
 }
 
+// A selection of no bytes or of more than a definition may hold is refused
+// before the image is migrated or a statement is prepared. The close of each
+// transaction succeeds, so every statement was finalized.
+@(test)
+selected_sources_are_bounded :: proc(t: ^testing.T) {
+	f := fixture(t)
+	to := target(f)
+	put_version_one(t, f)
+	bytes := make([]u8, MAX_DEFINITION + 1, context.temp_allocator)
+	for &b, i in bytes { b = 'a' + u8(i % 26) }
+	failed_closes = 0
+	k: Keyed
+	stored := 0
+	for size, i in ([4]int{0, 1, MAX_DEFINITION, MAX_DEFINITION + 1}) {
+		before := strings.clone(image_of(f), context.temp_allocator)
+		k.change = {effect = .Select, selection = {present = true, revision = u64(i + 1)}, source = bytes[:size]}
+		why := execution_transact(to, "live", true, nil, &k, keyed_visit)
+		want := Error.None
+		if size == 0 { want = .Invalid_Input }
+		if size > MAX_DEFINITION { want = .Limit }
+		testing.expect_value(t, why, want)
+		if want == .None {
+			stored = size
+			testing.expect(t, image_of(f) != before)
+		} else {
+			testing.expect(t, image_of(f) == before, "a refused selection changed the image")
+		}
+		seen: Keyed
+		testing.expect_value(t, execution_transact(to, "live", false, nil, &seen, keyed_visit), Error.None)
+		testing.expect_value(t, len(seen.source), stored)
+		testing.expect(t, seen.source == string(bytes[:stored]))
+	}
+	testing.expect_value(t, stored, MAX_DEFINITION)
+	testing.expect_value(t, failed_closes, 0)
+}
+
 @(test)
 execution_publication_faults_keep_a_complete_image :: proc(t: ^testing.T) {
 	f := fixture(t)

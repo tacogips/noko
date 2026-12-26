@@ -6,58 +6,12 @@ package specialisthost
 // open_store refuses such a root; the gate supplies a private one.
 
 import sp "../specialist"
+import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
-
-@(private = "file")
-open_directory_fixture :: proc(path: string) -> i32 {
-	name := strings.clone_to_cstring(path, context.temp_allocator)
-	return i32(posix.open(name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
-}
-
-@(private = "file")
-Fixture :: struct {
-	root:  string, // temporary allocator
-	store: Store,
-}
-
-@(private = "file")
-fixture_open :: proc(t: ^testing.T) -> (f: Fixture, ok: bool) {
-	base := string(posix.getenv("TMPDIR"))
-	if base == "" {base = "/tmp"}
-	resolved: [posix.PATH_MAX]u8
-	if posix.realpath(strings.clone_to_cstring(base, context.temp_allocator), raw_data(resolved[:])) == nil {
-		testing.fail_now(t, "cannot resolve TMPDIR")
-	}
-	template := strings.concatenate({string(cstring(raw_data(resolved[:]))), "/specialist-store.XXXXXX", "\x00"}, context.temp_allocator)
-	made := posix.mkdtemp(raw_data(template))
-	if !testing.expect(t, made != nil) {return {}, false}
-	f.root = string(made)
-	store, status := open_store(f.root, .Create, open_directory_fixture)
-	if !testing.expect_value(t, status, Status.Ok) {
-		fixture_remove(f.root)
-		return {}, false
-	}
-	f.store = store
-	return f, true
-}
-
-@(private = "file")
-fixture_remove :: proc(root: string) {
-	for leaf in ([2]string{"/" + DATABASE_NAME, "/" + DATABASE_NAME + "-journal"}) {
-		_ = posix.unlink(strings.clone_to_cstring(strings.concatenate({root, leaf}, context.temp_allocator), context.temp_allocator))
-	}
-	_ = posix.rmdir(strings.clone_to_cstring(root, context.temp_allocator))
-}
-
-@(private = "file")
-fixture_close :: proc(f: ^Fixture) {
-	close_store(&f.store)
-	fixture_remove(f.root)
-}
 
 @(private = "file")
 add :: proc(t: ^testing.T, store: ^Store, id: string) {
@@ -568,7 +522,11 @@ a_lock_on_a_lost_leaf_is_unusable :: proc(t: ^testing.T) {
 	store := &f.store
 	run := started_run(t, store, "a")
 	path := lock_file(&f, "a")
-	locked_aside = strings.clone_to_cstring(strings.concatenate({f.root, "/aside"}, context.temp_allocator), context.temp_allocator)
+	aside, unjoined := strings.concatenate({f.root, "/aside"}, context.temp_allocator)
+	if !testing.expect(t, unjoined == nil) {return}
+	uncloned: runtime.Allocator_Error
+	locked_aside, uncloned = strings.clone_to_cstring(aside, context.temp_allocator)
+	if !testing.expect(t, uncloned == nil) {return}
 	defer _ = posix.unlink(path)
 	defer _ = posix.unlink(locked_aside)
 	for seam, index in ([2]Lock_Seam{replace_leaf, remove_leaf}) {

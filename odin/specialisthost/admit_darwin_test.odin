@@ -5,6 +5,8 @@ package specialisthost
 // Admission of the database leaf against the locks of this process. The other
 // process is the system sqlite3, which gives up at once on a locked database.
 
+import "base:runtime"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -12,6 +14,7 @@ import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import "testfds"
 
 @(private = "file")
 Race :: struct {
@@ -145,4 +148,78 @@ a_creator_close_cannot_drop_a_later_writers_lock :: proc(t: ^testing.T) {
 	thread.destroy(opener)
 	testing.expect(t, other_process_can_write(t, database))
 	free_all(context.temp_allocator)
+}
+
+// Refuses one temporary allocation, counted from one.
+// lifetime: the test owns it while it is the temporary allocator.
+@(private = "file")
+Path_Memory :: struct {
+	calls, fail_at: int,
+	inner:          runtime.Allocator,
+}
+
+@(private = "file")
+path_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	m := (^Path_Memory)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		m.calls += 1
+		if m.calls == m.fail_at {return nil, .Out_Of_Memory}
+	}
+	return m.inner.procedure(m.inner.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// open_store with the temporary allocation fail_at refused.
+@(private = "file")
+refusing_open :: proc(root: string, access: Access, fail_at: int) -> (Store, Status, int) {
+	memory := Path_Memory{fail_at = fail_at, inner = context.temp_allocator}
+	context.temp_allocator = {path_proc, &memory}
+	store, status := open_store(root, access, open_directory_fixture)
+	return store, status, memory.calls
+}
+
+// Each name of the walk, the database path and its C string are refused alone,
+// for a store that has to be made and for one that exists. SQLite opens a
+// temporary database for a nil name, which would answer Ok or Absent here.
+@(test)
+a_refused_path_allocation_opens_no_store :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator) // runs last: cleanup borrows the roots
+	base, ok := fixture_open(t, "specialist-paths")
+	if !ok {return}
+	defer fixture_close(&base)
+	root, unjoined := strings.concatenate({base.root, "/made"}, context.temp_allocator)
+	if !testing.expect(t, unjoined == nil) {return}
+	name, uncloned := strings.clone_to_cstring(root, context.temp_allocator)
+	if !testing.expect(t, uncloned == nil) {return}
+	defer fixture_remove(root)
+	// One name for each component, then the joined path and its C string.
+	parts := strings.count(root, "/")
+	before, listed := testfds.take(t)
+	if !listed {return}
+	defer testfds.destroy(&before)
+	for fail_at in 1 ..= parts + 2 {
+		store, status, calls := refusing_open(root, .Create, fail_at)
+		testing.expect_value(t, status, Status.Store_Failed)
+		testing.expect(t, store.db == nil)
+		testing.expect_value(t, calls, fail_at)
+		// The new directory exists only once its own name was built.
+		made: posix.stat_t
+		testing.expect_value(t, posix.lstat(name, &made) == .OK, fail_at > parts)
+		testing.expect(t, testfds.same(t, before), "a refused open kept a descriptor")
+		// The leaf, too, so that the next round starts as this one did.
+		fixture_remove(root)
+	}
+	store, status, _ := refusing_open(root, .Create, 0)
+	testing.expect_value(t, status, Status.Ok)
+	close_store(&store)
+
+	for fail_at in 1 ..= parts + 2 {
+		refused, failed, _ := refusing_open(root, .Write, fail_at)
+		testing.expect_value(t, failed, Status.Store_Failed)
+		testing.expect(t, refused.db == nil)
+		testing.expect(t, testfds.same(t, before))
+	}
+	again, reopened, _ := refusing_open(root, .Write, 0)
+	testing.expect_value(t, reopened, Status.Ok)
+	close_store(&again)
 }

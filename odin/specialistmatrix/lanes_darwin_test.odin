@@ -4,13 +4,17 @@
 // below a private TMPDIR: the store refuses a folder that others can write.
 package specialist_matrix
 
+import "core:c"
+import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 import mx "../connectors/matrix"
+import "../connectors/transport"
 import host "../specialisthost"
+import "../specialisthost/testfds"
 
 @(private = "file")
 Rival :: struct {
@@ -163,6 +167,7 @@ fixture :: proc(t: ^testing.T, f: ^Fixture) -> bool {
 @(private = "file")
 discard :: proc(f: ^Fixture) {
 	// Every borrowed pointer goes before the stores and the root that it names.
+	after_route_batch = nil
 	test_poll = nil
 	test_send = nil
 	rival = {}
@@ -180,12 +185,52 @@ discard :: proc(f: ^Fixture) {
 	f.root = ""
 }
 
-// The descriptor that the next open would take, which rises when one is left.
+// The descriptor that the next open would take. It stays the same when a higher
+// one is left open, so the balance is judged by the whole set.
 @(private = "file")
 next_descriptor :: proc(t: ^testing.T) -> posix.FD {
 	null := posix.open("/dev/null", {})
-	if testing.expect(t, null >= 0) {posix.close(null)}
+	if testing.expect(t, null >= 0) {expect_closed(t, null)}
 	return null
+}
+
+@(private = "file")
+expect_closed :: proc(t: ^testing.T, fd: posix.FD, loc := #caller_location) {
+	testing.expect_value(t, posix.close(fd), posix.result.OK, loc = loc)
+}
+
+// A second handle above the old scan limit of 1024, where the limits of the
+// process permit it, else any higher one.
+@(private = "file")
+open_high :: proc(low: posix.FD) -> posix.FD {
+	high := posix.FD(posix.fcntl(low, .DUPFD, c.int(1024)))
+	if high >= 0 {return high}
+	if errno := posix.errno(); errno != .EINVAL && errno != .EMFILE {return -1}
+	return posix.open("/dev/null", {})
+}
+
+// The control of the balance check: a higher handle that stays while a lower one
+// is released. False when a handle could not be had. Neither stays open.
+@(private = "file")
+higher_handle_control :: proc(t: ^testing.T, before: testfds.Snapshot, second: proc(low: posix.FD) -> posix.FD) -> bool {
+	next := next_descriptor(t)
+	low := posix.open("/dev/null", {})
+	if low < 0 {return false}
+	low_held := true
+	defer if low_held {expect_closed(t, low)}
+	high := second(low)
+	if high < 0 {return false}
+	high_held := true
+	defer if high_held {expect_closed(t, high)}
+	testing.expect(t, high > low)
+	low_held = false
+	expect_closed(t, low)
+	testing.expect_value(t, next_descriptor(t), next)
+	testing.expect(t, !testfds.same(t, before), "a leaked higher handle passed")
+	high_held = false
+	expect_closed(t, high)
+	testing.expect(t, testfds.same(t, before))
+	return true
 }
 
 @(private = "file")
@@ -195,7 +240,8 @@ expect_released :: proc(t: ^testing.T, f: ^Fixture, loc := #caller_location) {
 	testing.expect(t, f.lanes.settings.config == nil && f.lanes.settings.root == "" && f.lanes.settings.open_directory == nil, loc = loc)
 	testing.expect(t, test_poll == nil && test_send == nil && rival.store == nil && rival.key == "" && sends.calls == 0, loc = loc)
 	info: posix.stat_t
-	testing.expect(t, posix.lstat(cstring(&f.saved[0]), &info) != .OK, "the directory was left behind", loc = loc)
+	gone := posix.lstat(cstring(&f.saved[0]), &info) != .OK && posix.errno() == .ENOENT
+	testing.expect(t, gone, "the directory was left behind", loc = loc)
 }
 
 @(test)
@@ -206,13 +252,27 @@ a_failed_setup_keeps_nothing :: proc(t: ^testing.T) {
 	warm: Fixture
 	if !fixture(t, &warm) {return}
 	discard(&warm)
-	before := next_descriptor(t)
+	before, listed := testfds.take(t)
+	if !listed {return}
+	defer testfds.destroy(&before)
+	// A second handle that cannot be had leaves the first one closed.
+	testing.expect(t, !higher_handle_control(t, before, proc(low: posix.FD) -> posix.FD {return -1}))
+	testing.expect(t, testfds.same(t, before), "the first handle stayed open")
+	testing.expect(t, higher_handle_control(t, before, open_high))
+	// Under a low limit no real handle passes the old cutoff, so a number above
+	// it is added to a list.
+	above, copied := testfds.take(t)
+	if !copied {return}
+	defer testfds.destroy(&above)
+	testing.expect(t, testfds.equal(before, above))
+	_, unadded := append(&above.numbers, 4096)
+	testing.expect(t, unadded == nil && !testfds.equal(before, above), "a number above the old cutoff was not compared")
 	for stop in ([3]Stop{.Rooted, .First_Store, .Both_Stores}) {
 		f: Fixture
 		testing.expect(t, !fixture_build(&f, stop))
 		testing.expect_value(t, f.reached, stop)
 		expect_released(t, &f)
-		testing.expect_value(t, next_descriptor(t), before)
+		testing.expect(t, testfds.same(t, before))
 		if !fixture(t, &f) {return}
 		discard(&f)
 		discard(&f)
@@ -228,7 +288,7 @@ a_failed_setup_keeps_nothing :: proc(t: ^testing.T) {
 		testing.expect_value(t, paths.opens, refused - 1)
 		testing.expect_value(t, f.reached, refused == 1 ? Stop.Rooted : Stop.First_Store)
 		expect_released(t, &f)
-		testing.expect_value(t, next_descriptor(t), before)
+		testing.expect(t, testfds.same(t, before))
 		paths = {}
 		if !fixture(t, &f) {return}
 		discard(&f)
@@ -532,4 +592,198 @@ a_message_that_was_not_encoded_is_sent_again_unchanged :: proc(t: ^testing.T) {
 	// One final receipt: nothing is left to send.
 	testing.expect(t, !delivery_step(&f.lanes, true, &state))
 	testing.expect_value(t, sends.calls, 2)
+}
+
+@(private = "file", thread_local)
+refused_since: [2]string // temporary allocator
+@(private = "file", thread_local)
+refused_polls: int
+@(private = "file", thread_local)
+refuse_next: bool
+
+// A refused continuation that carries a page nothing may use, then, for the same
+// position, a good page. The first call cancels nothing and waits for nothing.
+@(private = "file")
+refusing_server :: proc(since: string) -> (mx.Page, mx.Poll_Report) {
+	if refused_polls < len(refused_since) {
+		copied, uncopied := strings.clone(since, context.temp_allocator)
+		if uncopied == nil {refused_since[refused_polls] = copied}
+	}
+	refused_polls += 1
+	@(static) sentinel, good: [1]mx.Event
+	sentinel = {{id = "$refused", sender = "@ann:x", body = "never"}}
+	good = {{id = "$job", sender = "@ann:x", body = "hello"}}
+	if refuse_next {
+		return mx.Page{next = "sentinel", events = sentinel[:]}, mx.Poll_Report{end = .Retry, retry_after_s = -1}
+	}
+	return mx.Page{next = "after", events = good[:]}, mx.Poll_Report{end = .Page, retry_after_s = -1}
+}
+
+// A refused page saves nothing: no position, report, task or outbox row, once
+// and continuous. After a reopen the same position is asked again, one job is
+// made and the position advances once, also when that page is replayed.
+@(test)
+a_refused_continuation_saves_nothing :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator) // runs last: cleanup borrows from it
+	f: Fixture
+	if !fixture(t, &f) {return}
+	defer discard(&f)
+	defer {refused_since, refused_polls, refuse_next = {}, 0, false}
+	f.lanes.settings.position = ""
+	accepted, unlisted := make([dynamic]string, context.temp_allocator)
+	if !testing.expect(t, unlisted == nil) {return}
+	seeded := host.matrix_accept(&f.other, {"account", "!room:x"}, {key = rival.key, next = "seed"}, &accepted)
+	if !testing.expect_value(t, seeded, host.Status.Ok) {return}
+	test_poll = refusing_server
+	refuse_next = true
+
+	refused_job := host.matrix_task_id("$refused")
+	for once in ([2]bool{true, false}) {
+		// The continuous lane would back off. A cancelled lane does not wait.
+		if !once {transport.cancel(&f.lanes.cancel)}
+		state: Intake_State
+		testing.expect_value(t, intake_step(&f.lanes, once, &state), !once)
+		testing.expect_value(t, halted(&f.lanes), Halt.Unreachable)
+		testing.expect_value(t, position(t, &f.other), "seed")
+		testing.expect_value(t, len(f.lanes.lanes[.Intake].first), 0)
+		testing.expect_value(t, len(f.lanes.lanes[.Intake].second), 0)
+		_, task := host.task_read(&f.other, refused_job)
+		testing.expect_value(t, task, host.Status.Not_Found)
+		waiting, looked := host.matrix_send_waiting(&f.other, {"account", "!room:x"})
+		testing.expect(t, looked == .Ok && !waiting)
+	}
+
+	host.close_store(&f.lanes.lanes[.Intake].store)
+	reopened, status := host.open_store(f.root, .Write, open_directory)
+	if !testing.expect_value(t, status, host.Status.Ok) {return}
+	f.lanes.lanes[.Intake].store = reopened
+	f.lanes.cancel = {}
+	f.lanes.halt = u32(Halt.None)
+	refuse_next, refused_polls = false, 0
+	state: Intake_State
+	testing.expect(t, !intake_step(&f.lanes, true, &state))
+	testing.expect_value(t, refused_since[0], "seed")
+	testing.expect_value(t, position(t, &f.other), "after")
+	testing.expect_value(t, len(f.lanes.lanes[.Intake].first), 1)
+	// The same page again, asked with --cursor from the old position.
+	f.lanes.settings.position = "seed"
+	replayed: Intake_State
+	testing.expect(t, !intake_step(&f.lanes, true, &replayed))
+	testing.expect_value(t, halted(&f.lanes), Halt.None)
+	testing.expect_value(t, position(t, &f.other), "after")
+	testing.expect_value(t, len(f.lanes.lanes[.Intake].first), 1)
+	ids, listed := host.matrix_route_waiting(&f.other, {"account", "!room:x"}, `{"body":"","workflow":"w"}`)
+	if testing.expect_value(t, listed, host.Status.Ok) && testing.expect_value(t, len(ids), 1) {
+		testing.expect_value(t, ids[0], "$job")
+	}
+}
+
+@(private = "file")
+ROUTING :: `{"body":"","workflow":"w"}`
+
+// What the batches of one routing showed.
+@(private = "file")
+Batches :: struct {
+	count:        int,
+	peak:         uint,
+	cancel_after: int, // zero never
+}
+
+@(private = "file", thread_local)
+batches: Batches
+
+@(private = "file")
+watch_batch :: proc(l: ^Lanes, scratch_used: uint) {
+	batches.count += 1
+	batches.peak = max(batches.peak, scratch_used)
+	if batches.count == batches.cancel_after {transport.cancel(&l.cancel)}
+}
+
+// count jobs with ids of one width, accepted in pages of one batch.
+@(private = "file")
+seed_jobs :: proc(t: ^testing.T, store: ^host.Store, count: int) -> bool {
+	for first := 0; first < count; first += host.MATRIX_ROUTE_BATCH {
+		size := min(count - first, host.MATRIX_ROUTE_BATCH)
+		events: [host.MATRIX_ROUTE_BATCH]host.Matrix_Event
+		for i in 0 ..< size {
+			id := fmt.tprintf("$%06d", first + i)
+			events[i] = {id = id, task_id = host.matrix_task_id(id), actor = "@ann:x", body = fmt.tprintf("b%06d", first + i), route = .Work}
+		}
+		old := fmt.tprintf("p%d", first)
+		page := host.Matrix_Page{"seed", old, first > 0, fmt.tprintf("p%d", first + host.MATRIX_ROUTE_BATCH), events[:size]}
+		accepted, unlisted := make([dynamic]string, context.temp_allocator)
+		if !testing.expect(t, unlisted == nil) {return false}
+		if !testing.expect_value(t, host.matrix_accept(store, {"account", "!room:x"}, page, &accepted), host.Status.Ok) {return false}
+		if !testing.expect_value(t, len(accepted), size) {return false}
+	}
+	return true
+}
+
+// The scratch of routing does not grow with the backlog, the once report owns
+// its ids in order after every reset, every body survives and a cancelled lane
+// starts no further batch.
+@(test)
+routing_holds_one_batch :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator) // runs last: cleanup borrows from it
+	one_batch: uint
+	for count in ([4]int{200, 199, 201, 1000}) {
+		for once in ([2]bool{false, true}) {
+			f: Fixture
+			if !fixture(t, &f) {return}
+			defer discard(&f)
+			f.lanes.settings.routing = ROUTING
+			if !seed_jobs(t, &f.other, count) {return}
+			defer batches = {}
+			after_route_batch = watch_batch
+			testing.expect(t, route(&f.lanes, once))
+			// A full last batch is followed by an empty one.
+			testing.expect_value(t, batches.count, count / host.MATRIX_ROUTE_BATCH + 1)
+			if count == 200 {one_batch = max(one_batch, batches.peak)}
+			testing.expectf(t, batches.peak > 0 && batches.peak <= one_batch, "%d jobs held %d bytes, one batch %d", count, batches.peak, one_batch)
+			report := f.lanes.lanes[.Intake].second[:]
+			testing.expect_value(t, len(report), once ? count : 0)
+			for id, i in report {
+				testing.expect_value(t, id, fmt.tprintf("$%06d", i))
+			}
+			for i in ([3]int{0, count / 2, count - 1}) {
+				start, status := host.dispatch_preview(&f.other, host.matrix_task_id(fmt.tprintf("$%06d", i)))
+				testing.expect_value(t, status, host.Status.Ok)
+				testing.expect_value(t, start.payload, fmt.tprintf(`{{"body":"b%06d","workflow":"w"}}`, i))
+			}
+		}
+	}
+
+	// Cancellation between batches.
+	{
+		f: Fixture
+		if !fixture(t, &f) {return}
+		defer discard(&f)
+		f.lanes.settings.routing = ROUTING
+		if !seed_jobs(t, &f.other, 450) {return}
+		defer batches = {}
+		batches = {cancel_after = 1}
+		after_route_batch = watch_batch
+		testing.expect(t, route(&f.lanes, true))
+		testing.expect_value(t, batches.count, 1)
+		testing.expect_value(t, len(f.lanes.lanes[.Intake].second), 200)
+		ids, listed := host.list_dispatchable(&f.other)
+		testing.expect(t, listed == .Ok && len(ids) == 200)
+	}
+
+	// The report cannot take an id.
+	{
+		refusing := Refusing{backing = context.allocator, fail_at = 1}
+		f: Fixture
+		if !fixture(t, &f) {return}
+		defer discard(&f)
+		f.lanes.settings.routing = ROUTING
+		if !seed_jobs(t, &f.other, 450) {return}
+		defer batches = {}
+		after_route_batch = watch_batch
+		f.lanes.lanes[.Intake].second.allocator = {refusing_proc, &refusing}
+		testing.expect(t, !route(&f.lanes, true))
+		testing.expect_value(t, halted(&f.lanes), Halt.Memory)
+		testing.expect_value(t, batches.count, 1)
+		testing.expect_value(t, len(f.lanes.lanes[.Intake].second), 0)
+	}
 }

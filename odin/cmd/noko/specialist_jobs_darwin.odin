@@ -209,24 +209,57 @@ job_admit_once :: proc(config_root, store_root, workflow: string, plan: ^^flowru
 		flowrun.plan_release(&compiled)
 		return {}, .Refused, checked == .Busy
 	}
+	// The strings are checked before anything is published: a failed encoding
+	// would leave a binding that names nothing.
+	authority_hex, authority_ok := job_hex(authority[:])
+	revision_hex, revision_ok := job_hex(revision[:])
+	instance_hex, instance_ok := job_hex(instance[:])
+	if !authority_ok || !revision_ok || !instance_ok {
+		flowrun.plan_release(&compiled)
+		return {}, .Out_Of_Memory, false
+	}
 	if plan != nil {plan^ = compiled}
-	authority_hex := hex.encode(authority[:], context.temp_allocator)
-	revision_hex := hex.encode(revision[:], context.temp_allocator)
-	instance_hex := hex.encode(instance[:], context.temp_allocator)
 	return host.Binding {
 			config_root = config_root,
 			store_root = store_root,
-			authority = string(authority_hex),
+			authority = authority_hex,
 			workflow = workflow,
 			sequence = sequence,
-			revision = string(revision_hex),
-			instance = string(instance_hex),
+			revision = revision_hex,
+			instance = instance_hex,
 		},
 		.Admitted,
 		false
 }
 
+// Test seam: allocates the digit strings of a binding instead of the temporary
+// allocator when its procedure is set.
+// lifetime: a test owns the data of the allocator and clears the seam before it
+// ends. The seam belongs to the thread that set it.
+when ODIN_TEST {
+	@(private, thread_local)
+	job_hex_allocator: mem.Allocator
+}
+
+// Exactly two lowercase hex digits for each byte, from the temporary allocator.
 @(private = "file")
+job_hex :: proc(bytes: []u8) -> (string, bool) {
+	allocator := context.temp_allocator
+	when ODIN_TEST {
+		if job_hex_allocator.procedure != nil {allocator = job_hex_allocator}
+	}
+	digits, failed := hex.encode(bytes, allocator)
+	if failed != nil || len(digits) != 2 * len(bytes) {return "", false}
+	for digit in digits {
+		switch digit {
+		case '0' ..= '9', 'a' ..= 'f':
+		case: return "", false
+		}
+	}
+	return string(digits), true
+}
+
+@(private)
 job_submit :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 	if .Workflow not_in command.present {return job_error("--workflow is required")}
 	if .Specialist_Config not_in command.present {return job_error("--specialist-config is required")}

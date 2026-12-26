@@ -29,7 +29,7 @@ target_of :: proc(t: ^testing.T, root, key: string) -> string {
 @(test)
 records_follow_the_current_main_peer :: proc(t: ^testing.T) {
 	f: Mesh_Fixture
-	mesh_fixture(t, &f)
+	if !mesh_fixture(t, &f) {return}
 	defer mesh_done(&f)
 	fake := Fake{accept = true, view = .Live}
 	defer fake_release(&fake)
@@ -85,7 +85,7 @@ summing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: in
 a_target_lookup_asks_the_arena_for_no_peer_row :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator) // runs last: cleanup borrows the root
 	f: Mesh_Fixture
-	mesh_fixture(t, &f)
+	if !mesh_fixture(t, &f) {return}
 	defer mesh_done(&f)
 	sizes: [2]int
 	// One root for both rounds: its path has one length.
@@ -127,7 +127,7 @@ a_target_that_does_not_fit_changes_nothing :: proc(t: ^testing.T) {
 	defer target_rows, target_copy = {}, {}
 	for refused in ([2]Refused_Lookup{{true, 2}, {false, 0}}) {
 		f: Mesh_Fixture
-		mesh_fixture(t, &f)
+		if !mesh_fixture(t, &f) {return}
 		defer mesh_done(&f)
 		fake := Fake{accept = true, view = .Live}
 		defer fake_release(&fake)

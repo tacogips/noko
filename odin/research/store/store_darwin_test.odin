@@ -96,7 +96,42 @@ drone_turns_commit_between_question_and_answer :: proc(t: ^testing.T) {
 		testing.expect_value(t, after.turns[1].role, rs.Role.DroneRef)
 		testing.expect_value(t, after.turns[2].role, rs.Role.Bot)
 	}
+
+	// Two valid IDs for one drone turn give no snapshot, in either column.
+	intents :: "SELECT (SELECT count(*) FROM archive_intents)+(SELECT count(*) FROM promote_intents)"
+	for column in ([2]cstring{"UPDATE turns SET drone=?1 WHERE owner=?2 AND thread=?3 AND seq=1", "UPDATE turns SET body=?1 WHERE owner=?2 AND thread=?3 AND seq=1"}) {
+		set_column(t, root, column, DRONE_B, ref)
+		tracking: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&tracking, context.allocator)
+		defer mem.tracking_allocator_destroy(&tracking)
+		refused, failed := load(root, OWNER, ref, mem.tracking_allocator(&tracking))
+		testing.expect_value(t, failed, Error.Corrupt)
+		testing.expect_value(t, len(refused.turns), 0)
+		testing.expect_value(t, refused.thread.topic, "")
+		testing.expect_value(t, len(tracking.allocation_map), 0)
+		testing.expect_value(t, count_rows(t, root, intents), i64(0))
+		set_column(t, root, column, DRONE_A, ref)
+	}
+	restored, rerr := load(root, OWNER, ref)
+	testing.expect_value(t, rerr, Error.None)
+	defer snapshot_release(&restored)
+	if testing.expect_value(t, len(restored.turns), 4) {
+		for text, i in ([4]string{"why", DRONE_A, DRONE_B, "because"}) {
+			testing.expect_value(t, restored.turns[i].text, text)
+		}
+		testing.expect_value(t, restored.turns[1].drone, DRONE_A)
+	}
 	free_all(context.temp_allocator)
+}
+
+@(private = "file")
+set_column :: proc(t: ^testing.T, root: string, sql: cstring, value: string, ref: rs.Thread_Ref) {
+	r := ref
+	c, err := open_conn(root, true, false)
+	testing.expect_value(t, err, Error.None)
+	defer close_conn(&c)
+	testing.expect_value(t, exec(c.db, sql, value, owner_key(OWNER), ref_text(&r)), Error.None)
+	testing.expect_value(t, commit(&c), Error.None)
 }
 
 @(test)

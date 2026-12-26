@@ -195,17 +195,40 @@ check_file :: proc(dir: posix.FD, create: bool) -> (id: Identity, present: bool,
 @(private)
 check_sidecars :: proc(dir: posix.FD) -> Error {
 	st: posix.stat_t
-	if posix.fstatat(dir, DB_NAME + "-journal", &st, {.SYMLINK_NOFOLLOW}) == .OK && !sqlitefile.private_file(st) {
+	journal := sidecar_stat(dir, DB_NAME + "-journal", &st) or_return
+	if journal && !sqlitefile.private_file(st) {
 		return .Unsafe
 	}
 	// Only rollback journaling is supported.
-	if posix.fstatat(dir, DB_NAME + "-wal", &st, {.SYMLINK_NOFOLLOW}) == .OK {
-		return .Unsupported
-	}
-	if posix.fstatat(dir, DB_NAME + "-shm", &st, {.SYMLINK_NOFOLLOW}) == .OK {
-		return .Unsupported
+	for name in ([2]cstring{DB_NAME + "-wal", DB_NAME + "-shm"}) {
+		if sidecar_stat(dir, name, &st) or_return {
+			return .Unsupported
+		}
 	}
 	return .None
+}
+
+when ODIN_TEST {
+	// The sidecar whose stat fails with EIO on this thread. No product build has
+	// this.
+	@(private, thread_local)
+	failing_sidecar: string
+}
+
+// Only ENOENT is absence. A stat that failed otherwise says nothing about the
+// name, so the store is refused.
+@(private = "file")
+sidecar_stat :: proc(dir: posix.FD, name: cstring, st: ^posix.stat_t) -> (present: bool, err: Error) {
+	result := posix.fstatat(dir, name, st, {.SYMLINK_NOFOLLOW})
+	when ODIN_TEST {
+		if failing_sidecar == string(name) {
+			result = .FAIL
+			posix.errno(.EIO)
+		}
+	}
+	if result == .OK {return true, .None}
+	if posix.errno() != .ENOENT {return false, .IO}
+	return false, .None
 }
 
 // The names still lead to the checked directory and file after SQLite opened.
@@ -257,6 +280,12 @@ close_conn :: proc(c: ^Conn) {
 		posix.close(c.dir)
 		c.dir = -1
 	}
+}
+
+when ODIN_TEST {
+	// The whole-store checks this thread stepped. No product build has these.
+	@(private, thread_local)
+	quick_checks, key_checks: int
 }
 
 when ODIN_TEST {
@@ -387,6 +416,7 @@ validate :: proc(db: rawptr, may_init: bool) -> (present: bool, err: Error) {
 	if attached != 0 || referring != 0 {
 		return false, .Unsupported
 	}
+	when ODIN_TEST {quick_checks += 1}
 	sound := text_is(db, "PRAGMA quick_check", "ok") or_return
 	if !sound {
 		return false, .Corrupt
@@ -404,6 +434,7 @@ validate :: proc(db: rawptr, may_init: bool) -> (present: bool, err: Error) {
 @(private)
 consistent :: proc(db: rawptr) -> Error {
 	stmt := prepare(db, "PRAGMA foreign_key_check", nil) or_return
+	when ODIN_TEST {key_checks += 1}
 	broken, err := next_row(stmt)
 	_ = sqlite3_finalize(stmt)
 	if err != .None {

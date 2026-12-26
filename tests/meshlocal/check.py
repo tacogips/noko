@@ -27,7 +27,7 @@ WITNESSES = ["initRefusalTest", "missingStoreTest", "conflictTest", "sameEnvTest
 SEEDS = range(1, 21)
 STEPS = 40
 # Test procedure counts. The store adds FAULT_TESTS when faults are compiled in.
-UNIT = {"meshrules": 6, "meshstore": 16}
+UNIT = {"meshrules": 6, "meshstore": 19}
 FAULT_TESTS = 4
 # name: (source, old text, new text, witness that must diverge)
 MUTANTS = {

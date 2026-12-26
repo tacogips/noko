@@ -271,17 +271,36 @@ session_of :: proc(l: ^Lanes, kind: Lane_Kind) -> mx.Session {
 	return {config = l.settings.config, client = &l.lanes[kind].client, token = l.token, cancel = &l.cancel}
 }
 
+@(private = "file")
+ROUTE_SCRATCH_BLOCK :: 64 * 1024
+
+when ODIN_TEST {
+	// A host test looks at each routed batch, with the scratch bytes it holds.
+	// No product build has this.
+	@(private, thread_local)
+	after_route_batch: proc(l: ^Lanes, scratch_used: uint)
+}
+
 // Routes every waiting job, in batches. False after setting a halt.
 @(private)
 route :: proc(l: ^Lanes, once: bool) -> bool {
 	if l.settings.routing == "" {return true}
 	lane := &l.lanes[.Intake]
+	// The ids and rows of one batch live in scratch until the next one, so a long
+	// backlog costs the memory of one batch. What the caller borrowed from its
+	// temporary allocator stays as it is, and once-report ids are copied into the
+	// lane's list before the reset.
+	scratch := runtime.Arena{backing_allocator = context.allocator, minimum_block_size = ROUTE_SCRATCH_BLOCK}
+	defer runtime.arena_destroy(&scratch)
+	context.temp_allocator = runtime.arena_allocator(&scratch)
 	for !cancelled(l) {
+		free_all(context.temp_allocator)
 		ids, status := host.matrix_route_waiting(&lane.store, scope_of(l), l.settings.routing)
 		if status != .Ok {
 			set_halt(l, .Store)
 			return false
 		}
+		when ODIN_TEST {if after_route_batch != nil {after_route_batch(l, scratch.total_used)}}
 		if once && !keep(&lane.second, ids[:]) {
 			set_halt(l, .Memory)
 			return false

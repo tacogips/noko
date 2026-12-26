@@ -9,7 +9,6 @@ package specialisthost
 import sp "../specialist"
 import "core:fmt"
 import "core:strings"
-import "core:sys/posix"
 import "core:testing"
 
 @(private = "file")
@@ -20,53 +19,6 @@ SCOPE :: Matrix_Scope{"acc", ROOM}
 ANN :: "@ann:x"
 @(private = "file")
 NOTHING :: "No visible task was cancelled. Use /cancel <taskId>."
-
-@(private = "file")
-directory_fixture :: proc(path: string) -> i32 {
-	name := strings.clone_to_cstring(path, context.temp_allocator)
-	return i32(posix.open(name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
-}
-
-@(private = "file")
-Matrix_Fixture :: struct {
-	root:  string, // temporary allocator
-	store: Store,
-}
-
-@(private = "file")
-matrix_open :: proc(t: ^testing.T) -> (f: Matrix_Fixture, ok: bool) {
-	base := string(posix.getenv("TMPDIR"))
-	if base == "" {base = "/tmp"}
-	resolved: [posix.PATH_MAX]u8
-	if posix.realpath(strings.clone_to_cstring(base, context.temp_allocator), raw_data(resolved[:])) == nil {
-		testing.fail_now(t, "cannot resolve TMPDIR")
-	}
-	template := strings.concatenate({string(cstring(raw_data(resolved[:]))), "/specialist-matrix.XXXXXX", "\x00"}, context.temp_allocator)
-	made := posix.mkdtemp(raw_data(template))
-	if !testing.expect(t, made != nil) {return {}, false}
-	f.root = string(made)
-	store, status := open_store(f.root, .Create, directory_fixture)
-	if !testing.expect_value(t, status, Status.Ok) {
-		matrix_remove(f.root)
-		return {}, false
-	}
-	f.store = store
-	return f, true
-}
-
-@(private = "file")
-matrix_remove :: proc(root: string) {
-	for leaf in ([2]string{"/" + DATABASE_NAME, "/" + DATABASE_NAME + "-journal"}) {
-		_ = posix.unlink(strings.clone_to_cstring(strings.concatenate({root, leaf}, context.temp_allocator), context.temp_allocator))
-	}
-	_ = posix.rmdir(strings.clone_to_cstring(root, context.temp_allocator))
-}
-
-@(private = "file")
-matrix_close :: proc(f: ^Matrix_Fixture) {
-	close_store(&f.store)
-	matrix_remove(f.root)
-}
 
 @(private = "file")
 number :: proc(t: ^testing.T, store: ^Store, statement: cstring, args: ..Value) -> i64 {
@@ -139,9 +91,9 @@ facts :: proc(t: ^testing.T, store: ^Store) -> [5]i64 {
 
 @(test)
 page_and_position_commit_together :: proc(t: ^testing.T) {
-	f, ok := matrix_open(t)
+	f, ok := fixture_open(t, "specialist-matrix")
 	if !ok {return}
-	defer matrix_close(&f)
+	defer fixture_close(&f)
 	store := &f.store
 	// Computed with Python's hashlib.
 	testing.expect_value(t, matrix_task_id("$one"), "matrix-c4d49a215ddc1f918ab02580802df054593a0ae905e76c54")
@@ -167,9 +119,9 @@ page_and_position_commit_together :: proc(t: ^testing.T) {
 
 @(test)
 known_events_are_skipped :: proc(t: ^testing.T) {
-	f, ok := matrix_open(t)
+	f, ok := fixture_open(t, "specialist-matrix")
 	if !ok {return}
-	defer matrix_close(&f)
+	defer fixture_close(&f)
 	store := &f.store
 	events := []Matrix_Event{message_event("$one", "first"), message_event("$two", "/status")}
 	testing.expect_value(t, len(accept(t, store, SCOPE, "key", events)), 2)
@@ -185,9 +137,9 @@ known_events_are_skipped :: proc(t: ^testing.T) {
 
 @(test)
 control_is_scoped :: proc(t: ^testing.T) {
-	f, ok := matrix_open(t)
+	f, ok := fixture_open(t, "specialist-matrix")
 	if !ok {return}
-	defer matrix_close(&f)
+	defer fixture_close(&f)
 	store := &f.store
 	job := matrix_task_id("$job")
 	accept(t, store, SCOPE, "key", {message_event("$job", "do it")})
@@ -229,9 +181,9 @@ control_is_scoped :: proc(t: ^testing.T) {
 
 @(test)
 older_store_keeps_its_position :: proc(t: ^testing.T) {
-	f, ok := matrix_open(t)
+	f, ok := fixture_open(t, "specialist-matrix")
 	if !ok {return}
-	defer matrix_close(&f)
+	defer fixture_close(&f)
 	_, ingested := ingest_mock_event(&f.store, "task", "mock", "e1", `"x"`, "mock-key", "c1")
 	testing.expect_value(t, ingested, Status.Ok)
 	for statement in ([5]cstring {
@@ -246,7 +198,7 @@ older_store_keeps_its_position :: proc(t: ^testing.T) {
 	count: cstring = "SELECT count(*) FROM sqlite_master WHERE name IN ('specialist_provider_cursors','specialist_service_leases','specialist_intake_metadata','specialist_matrix_sends','specialist_outbox_recipient','specialist_outbox_matrix_room','specialist_outbox_matrix_task')"
 	close_store(&f.store)
 
-	reader, opened := open_store(f.root, .Read, directory_fixture)
+	reader, opened := open_store(f.root, .Read, open_directory_fixture)
 	if !testing.expect_value(t, opened, Status.Ok) {return}
 	cursor, found, read := get_cursor(&reader, "mock-key")
 	testing.expect_value(t, read, Status.Ok)
@@ -255,7 +207,7 @@ older_store_keeps_its_position :: proc(t: ^testing.T) {
 	testing.expect_value(t, number(t, &reader, count), i64(2))
 	close_store(&reader)
 
-	writer, written := open_store(f.root, .Write, directory_fixture)
+	writer, written := open_store(f.root, .Write, open_directory_fixture)
 	if !testing.expect_value(t, written, Status.Ok) {return}
 	f.store = writer
 	testing.expect_value(t, number(t, &f.store, count), i64(7))
@@ -267,9 +219,9 @@ older_store_keeps_its_position :: proc(t: ^testing.T) {
 // that the page's transaction compares.
 @(private = "file")
 mixed_case_cursor_table_keeps_its_position :: proc(t: ^testing.T) {
-	f, ok := matrix_open(t)
+	f, ok := fixture_open(t, "specialist-matrix")
 	if !ok {return}
-	defer matrix_close(&f)
+	defer fixture_close(&f)
 	for statement in ([6]cstring {
 		"DROP INDEX specialist_tasks_state",
 		"DROP INDEX specialist_continuations_task",
@@ -291,7 +243,7 @@ mixed_case_cursor_table_keeps_its_position :: proc(t: ^testing.T) {
 	testing.expect_value(t, number(t, &f.store, new_indexes), i64(0))
 	close_store(&f.store)
 
-	reader, opened := open_store(f.root, .Read, directory_fixture)
+	reader, opened := open_store(f.root, .Read, open_directory_fixture)
 	if !testing.expect_value(t, opened, Status.Ok) {return}
 	defer close_store(&reader)
 	cursor, found, read := get_cursor(&reader, "mock-key")
@@ -303,9 +255,9 @@ mixed_case_cursor_table_keeps_its_position :: proc(t: ^testing.T) {
 
 	// The upgrade, then a store that is current.
 	for _ in 0 ..< 2 {
-		writer, written := open_store(f.root, .Write, directory_fixture)
+		writer, written := open_store(f.root, .Write, open_directory_fixture)
 		if !testing.expect_value(t, written, Status.Ok) {return}
-		f.store = writer // closed by matrix_close
+		f.store = writer // closed by fixture_close
 		testing.expect_value(t, number(t, &f.store, new_indexes), i64(3))
 		testing.expect_value(t, number(t, &f.store, tables), i64(1))
 		testing.expect_value(t, number(t, &f.store, rows, "c2"), i64(1))
@@ -316,7 +268,7 @@ mixed_case_cursor_table_keeps_its_position :: proc(t: ^testing.T) {
 		close_store(&f.store)
 	}
 
-	writer, written := open_store(f.root, .Write, directory_fixture)
+	writer, written := open_store(f.root, .Write, open_directory_fixture)
 	if !testing.expect_value(t, written, Status.Ok) {return}
 	f.store = writer
 	cursor, found, read = get_cursor(&f.store, "mock-key")
@@ -336,7 +288,7 @@ mixed_case_cursor_table_keeps_its_position :: proc(t: ^testing.T) {
 	testing.expect_value(t, facts(t, &f.store), after)
 	close_store(&f.store)
 
-	last, reopened := open_store(f.root, .Read, directory_fixture)
+	last, reopened := open_store(f.root, .Read, open_directory_fixture)
 	if !testing.expect_value(t, reopened, Status.Ok) {return}
 	defer close_store(&last)
 	cursor, found, read = get_cursor(&last, "mock-key")
@@ -349,9 +301,9 @@ mixed_case_cursor_table_keeps_its_position :: proc(t: ^testing.T) {
 
 @(test)
 routing_keeps_the_body :: proc(t: ^testing.T) {
-	f, ok := matrix_open(t)
+	f, ok := fixture_open(t, "specialist-matrix")
 	if !ok {return}
-	defer matrix_close(&f)
+	defer fixture_close(&f)
 	store := &f.store
 	body := "say \"hi\"\nthen ünïcode \\ done"
 	accept(t, store, SCOPE, "key", {message_event("$b", body), message_event("$a", "plain"), message_event("$s", "/status")})
@@ -405,9 +357,9 @@ row_state :: proc(t: ^testing.T, store: ^Store, seq: i64) -> string {
 
 @(test)
 heads_keep_order :: proc(t: ^testing.T) {
-	f, ok := matrix_open(t)
+	f, ok := fixture_open(t, "specialist-matrix")
 	if !ok {return}
-	defer matrix_close(&f)
+	defer fixture_close(&f)
 	store := &f.store
 	a, b := matrix_task_id("$a"), matrix_task_id("$b")
 	accept(t, store, SCOPE, "key", {message_event("$a", "first"), message_event("$b", "second")})
@@ -450,9 +402,9 @@ heads_keep_order :: proc(t: ^testing.T) {
 
 @(test)
 old_generation_cannot_settle :: proc(t: ^testing.T) {
-	f, ok := matrix_open(t)
+	f, ok := fixture_open(t, "specialist-matrix")
 	if !ok {return}
-	defer matrix_close(&f)
+	defer fixture_close(&f)
 	store := &f.store
 	accept(t, store, SCOPE, "key", {message_event("$a", "first")})
 	first := claim(t, store, SCOPE)
@@ -492,9 +444,9 @@ lone_send :: proc(t: ^testing.T, store: ^Store, name: string) -> Matrix_Scope {
 
 @(test)
 unknown_sends_expire :: proc(t: ^testing.T) {
-	f, ok := matrix_open(t)
+	f, ok := fixture_open(t, "specialist-matrix")
 	if !ok {return}
-	defer matrix_close(&f)
+	defer fixture_close(&f)
 	store := &f.store
 
 	// Repeated with the same id, then uncertain.
@@ -559,9 +511,9 @@ unknown_sends_expire :: proc(t: ^testing.T) {
 
 @(test)
 answer_is_posted_once :: proc(t: ^testing.T) {
-	f, ok := matrix_open(t)
+	f, ok := fixture_open(t, "specialist-matrix")
 	if !ok {return}
-	defer matrix_close(&f)
+	defer fixture_close(&f)
 	store := &f.store
 	job := matrix_task_id("$a")
 	accept(t, store, SCOPE, "key", {message_event("$a", "capital of France?")})
@@ -590,9 +542,9 @@ answer_is_posted_once :: proc(t: ^testing.T) {
 
 @(test)
 report_room_is_reserved_before_the_commit :: proc(t: ^testing.T) {
-	f, ok := matrix_open(t)
+	f, ok := fixture_open(t, "specialist-matrix")
 	if !ok {return}
-	defer matrix_close(&f)
+	defer fixture_close(&f)
 	store := &f.store
 	events := []Matrix_Event{message_event("$one", "first"), message_event("$two", "second")}
 	page := Matrix_Page{"key", "", false, "n", events}
@@ -626,9 +578,9 @@ report_room_is_reserved_before_the_commit :: proc(t: ^testing.T) {
 
 @(test)
 a_failed_row_copy_routes_nothing :: proc(t: ^testing.T) {
-	f, ok := matrix_open(t)
+	f, ok := fixture_open(t, "specialist-matrix")
 	if !ok {return}
-	defer matrix_close(&f)
+	defer fixture_close(&f)
 	store := &f.store
 	events: [MATRIX_ROUTE_BATCH]Matrix_Event
 	for &event, i in events {
@@ -708,9 +660,9 @@ page_unchanged :: proc(t: ^testing.T, a: ^Page_Attempt) {
 
 @(test)
 an_incomplete_identity_is_never_used :: proc(t: ^testing.T) {
-	f, ok := matrix_open(t)
+	f, ok := fixture_open(t, "specialist-matrix")
 	if !ok {return}
-	defer matrix_close(&f)
+	defer fixture_close(&f)
 	store := &f.store
 	saved := context.temp_allocator
 	// The digest and the joined text: whole or empty.
@@ -799,9 +751,9 @@ finish_job :: proc(a: ^Finish_Attempt) -> Status {
 // the retry has the exact bytes.
 @(test)
 an_incomplete_reply_or_notice_is_never_stored_or_sent :: proc(t: ^testing.T) {
-	f, ok := matrix_open(t)
+	f, ok := fixture_open(t, "specialist-matrix")
 	if !ok {return}
-	defer matrix_close(&f)
+	defer fixture_close(&f)
 	store := &f.store
 	job := matrix_task_id("$job")
 	accept(t, store, SCOPE, "key", {message_event("$job", "do it", thread = "$t")})
@@ -870,9 +822,9 @@ times_of :: proc(t: ^testing.T, store: ^Store, seq: i64) -> i64 {
 // in the same transaction.
 @(test)
 ending_retries_removes_the_send_times :: proc(t: ^testing.T) {
-	f, ok := matrix_open(t)
+	f, ok := fixture_open(t, "specialist-matrix")
 	if !ok {return}
-	defer matrix_close(&f)
+	defer fixture_close(&f)
 	store := &f.store
 	aged := claim(t, store, lone_send(t, store, "a"))
 	live := claim(t, store, lone_send(t, store, "b"))

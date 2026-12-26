@@ -10,6 +10,9 @@ import catalog "../../catalog"
 import flowrun "../../flowrun"
 import cli "../../specialistcli"
 import host "../../specialisthost"
+import "../../specialisthost/testfds"
+import "base:runtime"
+import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:strings"
@@ -70,13 +73,15 @@ Claim_Hook :: struct {
 seam_fixture: ^Pass_Fixture
 
 @(private = "file")
-directory :: proc(t: ^testing.T, path: string) {
-	testing.expect(t, posix.mkdir(strings.clone_to_cstring(path, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR}) == .OK)
+directory :: proc(path: string, scratch: mem.Allocator) -> bool {
+	name, failed := strings.clone_to_cstring(path, scratch)
+	return failed == nil && posix.mkdir(name, {.IRUSR, .IWUSR, .IXUSR}) == .OK
 }
 
 @(private = "file")
-joined :: proc(a, b: string) -> string {
-	return strings.concatenate({a, b}, context.temp_allocator)
+joined :: proc(a, b: string, scratch := context.temp_allocator) -> (string, bool) {
+	path, failed := strings.concatenate({a, b}, scratch)
+	return path, failed == nil
 }
 
 @(private = "file")
@@ -112,18 +117,25 @@ directories_close :: proc(t: ^testing.T, dirs: ^Directories) {
 }
 
 @(private = "file")
-open_catalog :: proc(t: ^testing.T, f: ^Pass_Fixture) -> bool {
+verified_root :: proc(dirs: Directories) -> (catalog.Verified_Root, bool) {
+	config_stat, store_stat: posix.stat_t
+	if posix.fstat(posix.FD(dirs.config), &config_stat) != .OK || posix.fstat(posix.FD(dirs.store), &store_stat) != .OK {return {}, false}
+	return {store_fd = dirs.store, config_fd = dirs.config, device = u64(store_stat.st_dev), inode = u64(store_stat.st_ino), config_device = u64(config_stat.st_dev), config_inode = u64(config_stat.st_ino)}, true
+}
+
+// Publishes the three workflows. false leaves no descriptor and no writer.
+@(private = "file")
+open_catalog :: proc(t: ^testing.T, f: ^Pass_Fixture, open: Directory_Open, data: rawptr, scratch: mem.Allocator) -> bool {
+	config_path, config_ok := joined(f.wd, "/.noko/config", scratch)
+	store_path, store_ok := joined(f.wd, "/state", scratch)
+	if !config_ok || !store_ok {return false}
 	dirs := Directories{-1, -1}
 	defer directories_close(t, &dirs)
-	opened_both := directories_open(&dirs, joined(f.wd, "/.noko/config"), joined(f.wd, "/state"), open_directory, nil)
-	if !testing.expect(t, opened_both) {return false}
-	config, store := dirs.config, dirs.store
-	config_stat, store_stat: posix.stat_t
-	stated := posix.fstat(posix.FD(config), &config_stat) == .OK && posix.fstat(posix.FD(store), &store_stat) == .OK
-	if !testing.expect(t, stated) {return false}
-	root := catalog.Verified_Root{store_fd = store, config_fd = config, device = u64(store_stat.st_dev), inode = u64(store_stat.st_ino), config_device = u64(config_stat.st_dev), config_inode = u64(config_stat.st_ino)}
+	if !directories_open(&dirs, config_path, store_path, open, data) {return false}
+	root, rooted := verified_root(dirs)
+	if !rooted {return false}
 	owner, opened := catalog.open(root, .Init, context.allocator)
-	if !testing.expect_value(t, opened, catalog.Error.None) {return false}
+	if opened != .None {return false}
 	items := [3]catalog.Change_Item {
 		{id = "plain", bytes = transmute([]u8)string(PLAIN)},
 		{id = "echo", bytes = transmute([]u8)string(ECHO)},
@@ -132,10 +144,9 @@ open_catalog :: proc(t: ^testing.T, f: ^Pass_Fixture) -> bool {
 	key: catalog.Request_ID
 	key[0] = 1
 	receipt, applied := catalog.apply(&owner, catalog.Caller{principal = "local", author = true}, key, catalog.Change{intent = .Import, items = items[:], reason = "import"}, context.allocator)
-	testing.expect_value(t, applied, catalog.Error.None)
 	if applied == .None {release_receipt(&receipt)}
-	testing.expect_value(t, catalog.close(&owner), catalog.Error.None)
-	return applied == .None
+	closed := catalog.close(&owner)
+	return applied == .None && closed == .None
 }
 
 // lifetime: data is the fixture of the pass, borrowed for this call only.
@@ -145,50 +156,76 @@ count_delivery :: proc(data: rawptr) -> string {
 	return ""
 }
 
+// What a fixture is made from. The test of the setup refuses each part.
+@(private = "file")
+Pass_Setup :: struct {
+	base:    string,
+	catalog: Directory_Open, // of the two catalog directories
+	data:    rawptr,
+	jobs:    proc(path: string) -> i32, // of the job store
+}
+
 // jobs are task id and payload pairs. "A" holds a normal lease; supersede makes
-// it stale exactly when a test says so.
+// it stale exactly when a test says so. On failure everything that was made is
+// removed and closed. The paths live in scratch until pass_close.
+@(private = "file")
+pass_setup :: proc(t: ^testing.T, f: ^Pass_Fixture, jobs: [][2]string, setup: Pass_Setup, scratch := context.temp_allocator) -> bool {
+	done := false
+	defer if !done {pass_close(f)}
+	name, unnamed := strings.clone_to_cstring(setup.base, scratch)
+	if unnamed != nil {return false}
+	resolved: [posix.PATH_MAX]u8
+	if posix.realpath(name, raw_data(resolved[:])) == nil {return false}
+	template, unjoined := strings.concatenate({string(cstring(raw_data(resolved[:]))), "/specialist-pass.XXXXXX", "\x00"}, scratch)
+	if unjoined != nil {return false}
+	made := posix.mkdtemp(raw_data(template))
+	if made == nil {return false}
+	f.base = string(made)
+	wd_ok, jobs_ok: bool
+	f.wd, wd_ok = joined(f.base, "/wd", scratch)
+	f.jobs, jobs_ok = joined(f.base, "/jobs", scratch)
+	if !wd_ok || !jobs_ok {return false}
+	// Parents come before their children.
+	for leaf in ([4]string{"", "/.noko", "/.noko/config", "/state"}) {
+		path, ok := joined(f.wd, leaf, scratch)
+		if !ok || !directory(path, scratch) {return false}
+	}
+	if !directory(f.jobs, scratch) {return false}
+	if !open_catalog(t, f, setup.catalog, setup.data, scratch) {return false}
+	status: host.Status
+	f.store, status = host.open_store(f.jobs, .Create, setup.jobs)
+	if status != .Ok {return false}
+	f.other, status = host.open_store(f.jobs, .Write, setup.jobs)
+	if status != .Ok {return false}
+	for job in jobs {
+		_, ingested := host.ingest_mock_event(&f.store, job[0], "mock", job[0], job[1], "pass", job[0])
+		if ingested != .Ok {return false}
+	}
+	lease, leased := host.acquire_lease(&f.store, LEASE_NAME, "A", 30)
+	if leased != .Ok {return false}
+	// Freshly renewed, as after the renewal of the step before.
+	f.lease = {&f.store, "A", lease.generation, flowrun.darwin_now_ms(nil)}
+	f.ctx = {command = &f.command, cwd = f.wd, job_root = f.jobs, specialist_test_hooks = &f.faults}
+	failed: [5]runtime.Allocator_Error
+	f.report.accepted, failed[0] = make([dynamic]string, context.temp_allocator)
+	f.report.continuations, failed[1] = make([dynamic]string, context.temp_allocator)
+	f.report.executed, failed[2] = make([dynamic]string, context.temp_allocator)
+	f.report.delivered, failed[3] = make([dynamic]string, context.temp_allocator)
+	f.work, failed[4] = make([dynamic]Spec_Work, context.temp_allocator)
+	for error in failed {
+		if error != nil {return false}
+	}
+	seam_fixture = f
+	done = true
+	return true
+}
+
 @(private = "file")
 pass_open :: proc(t: ^testing.T, f: ^Pass_Fixture, jobs: [][2]string) -> bool {
 	base := string(posix.getenv("TMPDIR"))
 	if base == "" {base = "/tmp"}
-	resolved: [posix.PATH_MAX]u8
-	if posix.realpath(strings.clone_to_cstring(base, context.temp_allocator), raw_data(resolved[:])) == nil {
-		testing.fail_now(t, "cannot resolve TMPDIR")
-	}
-	template := strings.concatenate({string(cstring(raw_data(resolved[:]))), "/specialist-pass.XXXXXX", "\x00"}, context.temp_allocator)
-	made := posix.mkdtemp(raw_data(template))
-	if !testing.expect(t, made != nil) {return false}
-	f.base = string(made)
-	f.wd, f.jobs = joined(f.base, "/wd"), joined(f.base, "/jobs")
-	// Parents come before their children.
-	for leaf in ([4]string{"", "/.noko", "/.noko/config", "/state"}) {
-		directory(t, joined(f.wd, leaf))
-	}
-	directory(t, f.jobs)
-	if !open_catalog(t, f) {return false}
-	status: host.Status
-	f.store, status = host.open_store(f.jobs, .Create, catalog_directory)
-	if !testing.expect_value(t, status, host.Status.Ok) {return false}
-	f.other, status = host.open_store(f.jobs, .Write, catalog_directory)
-	if !testing.expect_value(t, status, host.Status.Ok) {return false}
-	for job in jobs {
-		_, ingested := host.ingest_mock_event(&f.store, job[0], "mock", job[0], job[1], "pass", job[0])
-		testing.expect_value(t, ingested, host.Status.Ok)
-	}
-	lease, leased := host.acquire_lease(&f.store, LEASE_NAME, "A", 30)
-	testing.expect_value(t, leased, host.Status.Ok)
-	// Freshly renewed, as after the renewal of the step before.
-	f.lease = {&f.store, "A", lease.generation, flowrun.darwin_now_ms(nil)}
-	f.ctx = {command = &f.command, cwd = f.wd, job_root = f.jobs, specialist_test_hooks = &f.faults}
-	f.report = {
-		accepted      = make([dynamic]string, context.temp_allocator),
-		continuations = make([dynamic]string, context.temp_allocator),
-		executed      = make([dynamic]string, context.temp_allocator),
-		delivered     = make([dynamic]string, context.temp_allocator),
-	}
-	f.work = make([dynamic]Spec_Work, context.temp_allocator)
-	seam_fixture = f
-	return true
+	ok := pass_setup(t, f, jobs, {base, open_directory, nil, catalog_directory})
+	return testing.expect(t, ok, "the pass fixture was not made")
 }
 
 @(private = "file")
@@ -203,6 +240,7 @@ pass_close :: proc(f: ^Pass_Fixture) {
 	host.close_store(&f.store)
 	host.close_store(&f.other)
 	if f.base != "" {_ = os.remove_all(f.base)}
+	f.base = ""
 	if seam_fixture == f {seam_fixture = nil}
 }
 
@@ -488,7 +526,9 @@ specialist_pass_fixture_closes_what_it_opened :: proc(t: ^testing.T) {
 	f: Pass_Fixture
 	defer pass_close(&f)
 	if !pass_open(t, &f, {}) {return}
-	config, store := joined(f.wd, "/.noko/config"), joined(f.wd, "/state")
+	config, config_ok := joined(f.wd, "/.noko/config")
+	store, store_ok := joined(f.wd, "/state")
+	if !testing.expect(t, config_ok && store_ok) {return}
 	for fail_at in 1 ..= 2 {
 		fake := Fake_Open{fail_at = fail_at, first = -1}
 		dirs := Directories{-1, -1}
@@ -528,4 +568,190 @@ specialist_pass_fixture_leaves_no_state :: proc(t: ^testing.T) {
 	testing.expect(t, !second.claims.superseded)
 	testing.expect_value(t, second.reads, 0)
 	testing.expect_value(t, pass(&second), "")
+}
+
+// Fails one digit string of a binding, counted from one.
+// lifetime: the test owns it and clears the seam before it ends.
+@(private = "file")
+Digit_Memory :: struct {
+	calls, fail_at: int,
+}
+
+@(private = "file")
+digit_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	m := (^Digit_Memory)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		m.calls += 1
+		if m.calls == m.fail_at {return nil, .Out_Of_Memory}
+	}
+	inner := context.temp_allocator
+	return inner.procedure(inner.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(private = "file")
+digits_of :: proc(bytes: []u8) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	for value in bytes {fmt.sbprintf(&b, "%02x", value)}
+	return strings.to_string(b)
+}
+
+// The identity of the stored "plain" workflow, read through the public catalog
+// without the admission under test.
+@(private = "file")
+stored_identity :: proc(t: ^testing.T, f: ^Pass_Fixture) -> (authority, revision, instance: string, ok: bool) {
+	dirs := Directories{-1, -1}
+	defer directories_close(t, &dirs)
+	config_path, config_ok := joined(f.wd, "/.noko/config")
+	store_path, store_ok := joined(f.wd, "/state")
+	if !testing.expect(t, config_ok && store_ok) {return}
+	if !testing.expect(t, directories_open(&dirs, config_path, store_path, open_directory, nil)) {return}
+	root, rooted := verified_root(dirs)
+	if !testing.expect(t, rooted) {return}
+	caller := catalog.Caller{principal = "local", read = true, source = true}
+	reader, read := catalog.open_reader(root)
+	if !testing.expect_value(t, read, catalog.Error.None) {return}
+	set, listed := catalog.enumerate_active(&reader, caller, context.allocator)
+	key := catalog.Snapshot{id = "plain"}
+	if testing.expect_value(t, listed, catalog.Error.None) {
+		key.authority = set.authority
+		for &entry in set.entries[:set.count] {
+			if string(entry.id[:entry.id_len]) == "plain" {key.sequence = entry.sequence}
+		}
+		catalog.release_published(&set)
+	}
+	testing.expect_value(t, catalog.close(&reader), catalog.Error.None)
+	owner, opened := catalog.open(root, .Existing, context.allocator)
+	if !testing.expect_value(t, opened, catalog.Error.None) {return}
+	facts, found := catalog.revision_facts(&owner, caller, key)
+	testing.expect_value(t, catalog.close(&owner), catalog.Error.None)
+	if !testing.expect_value(t, found, catalog.Error.None) {return}
+	return digits_of(key.authority[:]), digits_of(facts.revision[:]), digits_of(facts.instance[:]), true
+}
+
+// Each of the three digit strings of a binding is refused alone. A submission
+// writes no row, a preflight keeps the queued job and no plan, and the retry
+// stores and accepts the identity of the catalog.
+@(test)
+specialist_binding_refuses_a_failed_encoding :: proc(t: ^testing.T) {
+	f: Pass_Fixture
+	defer pass_close(&f)
+	if !pass_open(t, &f, {}) {return}
+	config_file, named := joined(f.wd, "/specialist.json")
+	if !testing.expect(t, named && os.write_entire_file(config_file, transmute([]u8)string("{}")) == nil) {return}
+	submission := cli.Command{leaf = .Submit, id = "s", present = {.Workflow, .Specialist_Config}}
+	submission.values[.Workflow] = "plain"
+	submission.values[.Specialist_Config] = "specialist.json"
+	memory: Digit_Memory
+	defer job_hex_allocator = {}
+	job_hex_allocator = {digit_proc, &memory}
+	for fail_at in 1 ..= 3 {
+		memory = {fail_at = fail_at}
+		testing.expect_value(t, job_submit(&submission, f.wd, f.jobs), 1)
+		testing.expect_value(t, memory.calls, 3)
+		_, status := host.task_read(&f.other, "s")
+		testing.expect_value(t, status, host.Status.Not_Found)
+	}
+	memory = {}
+	if !testing.expect_value(t, job_submit(&submission, f.wd, f.jobs), 0) {return}
+	testing.expect_value(t, memory.calls, 3)
+
+	plans: Plan_Memory
+	mem.tracking_allocator_init(&plans.tracking, context.allocator)
+	plans.tracking.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+	defer mem.tracking_allocator_destroy(&plans.tracking)
+	defer f.faults.plans = {}
+	f.faults.plans = {plan_proc, &plans}
+	for fail_at in 1 ..= 3 {
+		memory = {fail_at = fail_at}
+		reason, fatal := spec_queued_work(&f.ctx, &f.work)
+		testing.expect_value(t, reason, "out of memory")
+		testing.expect(t, fatal)
+		testing.expect_value(t, len(f.work), 0)
+		testing.expect_value(t, len(f.report.executed), 0)
+		testing.expect_value(t, len(plans.tracking.allocation_map), 0)
+		testing.expect_value(t, len(plans.tracking.bad_free_array), 0)
+		expect_job(t, &f, "s", "queued", 0)
+	}
+	memory = {}
+	reason, fatal := spec_queued_work(&f.ctx, &f.work)
+	testing.expect_value(t, reason, "")
+	testing.expect(t, !fatal)
+	testing.expect_value(t, len(f.work), 1)
+	pass_release_work(&f)
+	testing.expect_value(t, len(plans.tracking.allocation_map), 0)
+
+	authority, revision, instance, known := stored_identity(t, &f)
+	if !known {return}
+	ids, listed := host.list_dispatchable(&f.other)
+	if !testing.expect_value(t, listed, host.Status.Ok) || !testing.expect_value(t, len(ids), 1) {return}
+	start, previewed := host.dispatch_preview(&f.other, ids[0])
+	testing.expect_value(t, previewed, host.Status.Ok)
+	testing.expect(t, start.has_binding)
+	testing.expect_value(t, start.binding.authority, authority)
+	testing.expect_value(t, start.binding.revision, revision)
+	testing.expect_value(t, start.binding.instance, instance)
+}
+
+@(private = "file")
+refuse_jobs :: proc(path: string) -> i32 {
+	return -1
+}
+
+// Every allocation of the paths, the resolution, the new directory, both catalog
+// directories and the job store are refused in turn. Nothing stays in the base
+// and no descriptor stays open, and the next setup succeeds.
+@(test)
+specialist_pass_setup_unwinds_every_boundary :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator) // runs last: cleanup borrows the paths
+	outer: Pass_Fixture
+	defer pass_close(&outer)
+	if !pass_open(t, &outer, {}) {return}
+	base, named := joined(outer.base, "/inner")
+	if !testing.expect(t, named) {return}
+	name, cloned := strings.clone_to_cstring(base, context.temp_allocator)
+	if !testing.expect(t, cloned == nil && directory(base, context.temp_allocator)) {return}
+	before, listed := testfds.take(t)
+	if !listed {return}
+	defer testfds.destroy(&before)
+	f: Pass_Fixture
+	good := Pass_Setup{base, open_directory, nil, catalog_directory}
+
+	refused := 0
+	for fail_at in 1 ..= 64 {
+		memory := Digit_Memory{fail_at = fail_at}
+		made := pass_setup(t, &f, {}, good, {digit_proc, &memory})
+		if memory.calls < fail_at {
+			testing.expect(t, made)
+			pass_close(&f)
+			break
+		}
+		refused += 1
+		testing.expect(t, !made)
+		testing.expect_value(t, f.base, "")
+	}
+	// The base, the template, the two roots, four directories with their paths,
+	// the job directory and the two catalog paths.
+	testing.expectf(t, refused >= 13, "%d refusals", refused)
+
+	bad := good
+	for missing in ([2]string{"/nonexistent-noko-pass", "/dev/null"}) {
+		bad.base = missing
+		testing.expect(t, !pass_setup(t, &f, {}, bad))
+	}
+	for fail_at in 1 ..= 2 {
+		fake := Fake_Open{fail_at = fail_at, first = -1}
+		bad = good
+		bad.catalog, bad.data = fake_open, &fake
+		testing.expect(t, !pass_setup(t, &f, {}, bad))
+		testing.expect_value(t, fake.calls, fail_at)
+	}
+	bad = good
+	bad.jobs = refuse_jobs
+	testing.expect(t, !pass_setup(t, &f, {}, bad))
+	testing.expect_value(t, f.base, "")
+	testing.expect(t, f.store.db == nil && f.other.db == nil)
+	testing.expect(t, testfds.same(t, before), "a failed setup kept a descriptor")
+	// rmdir takes only an empty directory.
+	testing.expect_value(t, posix.rmdir(name), posix.result.OK)
 }

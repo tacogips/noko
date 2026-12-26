@@ -77,7 +77,8 @@ root supplied by the caller. Append only `mesh/mesh.sqlite`. No implicit
 home or cwd lookup. Superseded for an unset variable only by
 `noko-default-root.md`: the CLI then uses `HOME/.noko/nokoapp`, and only
 `init` creates it. Reject an empty or relative value, traversal, links, wrong owner,
-public access, nonregular or multiply linked files and unsafe sidecars.
+public access, nonregular or multiply linked files and unsafe sidecars, including
+a sidecar whose inspection fails for another reason than its absence.
 Walk without following links. Pin directory identity through open and
 check the opened file. Refuse unsupported platforms or unsafe replacement.
 Create private directories at 0700 and files at 0600. Never repair permissions.

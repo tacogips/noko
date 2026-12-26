@@ -307,6 +307,24 @@ unsafe_paths_are_refused :: proc(t: ^testing.T) {
 	_, restored := initialize(root, config("local", .Main), false)
 	testing.expect_value(t, restored, Error.None)
 
+	// A stat that fails for another reason than absence refuses the store before
+	// SQLite opens it, and keeps nothing.
+	defer failing_sidecar = ""
+	for c in sidecars {
+		failing_sidecar = c.name[len("/mesh/"):]
+		dirs_held, dirs_closed, dbs_held, dbs_closed = 0, 0, 0, 0
+		_, uncertain := initialize(root, config("local", .Main), false)
+		testing.expect_value(t, uncertain, Error.IO)
+		testing.expect_value(t, dbs_held, 0)
+		testing.expect_value(t, dirs_held, 1)
+		testing.expect_value(t, dirs_closed, 1)
+		failing_sidecar = ""
+		_, retried := initialize(root, config("local", .Main), false)
+		testing.expect_value(t, retried, Error.None)
+		testing.expect_value(t, dbs_held, 1)
+		testing.expect_value(t, dbs_closed, 1)
+	}
+
 	alias :=fmt.tprintf("%s.alias", root)
 	testing.expect_value(t, posix.symlink(cpath(root, ""), cpath(alias, "")), posix.result.OK)
 	_, aliased := initialize(alias, config("local", .Main), false)

@@ -21,7 +21,7 @@ owns a running drone.
 | --- | --- |
 | An answer that asks for a drone is refused with `research drone execution is unavailable` | `odin/researchcli/agent_darwin.odin:64` |
 | `ask` runs exactly one agent turn and always prints `"drone_refs":[]` | `odin/researchcli/run_darwin.odin`, `ask` |
-| The stored format already has the `DroneRef` role: `drone` and `text` must both be UUIDs. No code writes one | `odin/research/store/store_darwin.odin`, `read_turns`, `commit_ask` |
+| The stored format already has the `DroneRef` role: `drone` and `text` must both hold the same UUID. No code writes one | `odin/research/store/store_darwin.odin`, `read_turns`, `commit_ask` |
 | `admit_append` admits a batch of 1 or 2 turns only; the Lean proof and the Quint model cover the same widths | `odin/research/decide.odin`, `odin/research/proofs/Research.lean`, `odin/research/research.qnt` |
 | `mesh serve` stores an accepted task as `pending` and never changes it again | `odin/meshserve/store_darwin.odin`, `admit_task` |
 | `POST /sub/launch` answers 503, because `process_main` never sets `Options.launcher` | `odin/meshserve/serve_darwin.odin`, `respond`; `odin/meshcli/run_darwin.odin`, `process_main` |

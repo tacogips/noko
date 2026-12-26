@@ -39,7 +39,7 @@ base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(base)
 
 PKG = "odin/specialist"
-NATIVE_TESTS = {"odin/specialist": 20, "odin/specialisthost": 32}
+NATIVE_TESTS = {"odin/specialist": 20, "odin/specialisthost": 34}
 LIMIT = 1800  # seconds, for every command and every wait
 WORKERS = 2
 MODE = b'{"mode":"durable_supervised_lanes"}\n'

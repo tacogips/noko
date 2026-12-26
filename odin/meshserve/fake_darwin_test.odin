@@ -6,6 +6,9 @@ package meshserve
 // network is involved.
 
 import store "../meshstore"
+import "../specialisthost/testfds"
+import "base:runtime"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
@@ -13,33 +16,154 @@ import "core:testing"
 
 @(private)
 Mesh_Fixture :: struct {
-	root:   string,
-	config: store.Config,
+	// lifetime: in allocator, which the setup was given. Both live until mesh_done,
+	// and so does what the allocator keeps its data in.
+	root:      string,
+	allocator: runtime.Allocator, // of root, set with it
+	config:    store.Config,
+}
+
+// What a setup is made from. The tests of the setup refuse each part.
+@(private)
+Mesh_Setup :: struct {
+	base, env_id: string,
+}
+
+// Makes a private directory in base with a sub node store in it. On failure f is
+// empty and the directory is gone. scratch holds the paths of the setup, and the
+// root and the config are owned by f until mesh_done.
+@(private)
+mesh_setup :: proc(f: ^Mesh_Fixture, setup: Mesh_Setup, scratch := context.temp_allocator, allocator := context.allocator) -> bool {
+	name, unnamed := strings.clone_to_cstring(setup.base, scratch)
+	if unnamed != nil {return false}
+	resolved: [posix.PATH_MAX]u8
+	if posix.realpath(name, raw_data(resolved[:])) == nil {return false}
+	template, unjoined := strings.concatenate({string(cstring(raw_data(resolved[:]))), "/mesh-serve-XXXXXX", "\x00"}, scratch)
+	if unjoined != nil {return false}
+	// mkdtemp makes it for this user alone.
+	made := posix.mkdtemp(raw_data(template))
+	if made == nil {return false}
+	// owned is unwound until it has moved to f.
+	owned: Mesh_Fixture
+	done := false
+	defer if !done {mesh_drop(&owned, string(made))}
+	root, uncloned := strings.clone(string(made), allocator)
+	if uncloned != nil {return false}
+	owned.root, owned.allocator = root, allocator
+	refusal, serr := store.initialize(root, {env_id = setup.env_id, role = .Sub, has_listen = true, listen = "100.64.0.1:4000", socket = "/tmp/ts.sock"}, false)
+	if refusal != .None || serr != .None || prepare_sub_tasks(root) != .None {return false}
+	config, found, cerr := store.read_config(root)
+	if !found || cerr != .None {return false}
+	owned.config = config
+	f^ = owned
+	done = true
+	return true
+}
+
+// Removes the directory a setup made and releases what it owns of it. directory
+// may be f.root, so it goes first. Without a root there is nothing to free.
+@(private = "file")
+mesh_drop :: proc(f: ^Mesh_Fixture, directory: string) {
+	store.config_destroy(&f.config)
+	_ = os.remove_all(directory)
+	if f.root != "" {delete(f.root, f.allocator)}
+	f^ = {}
 }
 
 @(private)
-mesh_fixture :: proc(t: ^testing.T, f: ^Mesh_Fixture) {
-	made, err := os.make_directory_temp("", "mesh-serve-*", context.allocator)
-	testing.expect(t, err == nil)
-	defer delete(made)
-	name := strings.clone_to_cstring(made, context.temp_allocator)
-	testing.expect(t, posix.chmod(name, {.IRUSR, .IWUSR, .IXUSR}) == .OK)
-	buf: [posix.PATH_MAX]u8
-	real := posix.realpath(name, raw_data(buf[:]))
-	f.root = strings.clone(string(real))
-	refusal, serr := store.initialize(f.root, {env_id = "sub-1", role = .Sub, has_listen = true, listen = "100.64.0.1:4000", socket = "/tmp/ts.sock"}, false)
-	testing.expect(t, refusal == .None && serr == .None)
-	testing.expect_value(t, prepare_sub_tasks(f.root), store.Error.None)
-	config, found, cerr := store.read_config(f.root)
-	testing.expect(t, found && cerr == .None)
-	f.config = config
+mesh_fixture :: proc(t: ^testing.T, f: ^Mesh_Fixture) -> bool {
+	base := string(posix.getenv("TMPDIR"))
+	if base == "" {base = "/tmp"}
+	ok := mesh_setup(f, {base, "sub-1"})
+	testing.expect(t, ok, "the mesh fixture was not made")
+	return ok
 }
 
 @(private)
 mesh_done :: proc(f: ^Mesh_Fixture) {
-	store.config_destroy(&f.config)
-	_ = os.remove_all(f.root)
-	delete(f.root)
+	if f.root == "" {return}
+	mesh_drop(f, f.root)
+}
+
+// Refuses one allocation, counted from one, of a setup.
+// lifetime: the test owns it while the allocator it backs is in use.
+@(private = "file")
+Setup_Memory :: struct {
+	calls, fail_at: int,
+	inner:          mem.Allocator,
+}
+
+@(private = "file")
+setup_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	m := (^Setup_Memory)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		m.calls += 1
+		if m.calls == m.fail_at {return nil, .Out_Of_Memory}
+	}
+	return m.inner.procedure(m.inner.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// Each boundary of the setup fails in turn, the store after the root exists
+// included. The base stays empty, no descriptor stays open and the next setup
+// succeeds.
+@(test)
+a_failed_mesh_setup_keeps_nothing :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator) // runs last: cleanup borrows the paths
+	outer: Mesh_Fixture
+	if !mesh_fixture(t, &outer) {return}
+	defer mesh_done(&outer)
+	base, unjoined := strings.concatenate({outer.root, "/base"}, context.temp_allocator)
+	if !testing.expect(t, unjoined == nil) {return}
+	name, uncloned := strings.clone_to_cstring(base, context.temp_allocator)
+	if !testing.expect(t, uncloned == nil) {return}
+	if !testing.expect(t, posix.mkdir(name, {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return}
+	defer _ = posix.rmdir(name)
+
+	f: Mesh_Fixture
+	before, listed := testfds.take(t)
+	if !listed {return}
+	defer testfds.destroy(&before)
+	// The two paths of the setup, then the owned root.
+	for fail_at in 1 ..= 2 {
+		memory := Setup_Memory{fail_at = fail_at, inner = context.temp_allocator}
+		testing.expect(t, !mesh_setup(&f, {base, "sub-1"}, scratch = {setup_proc, &memory}))
+		testing.expect_value(t, memory.calls, fail_at)
+	}
+	memory := Setup_Memory{fail_at = 1, inner = context.allocator}
+	testing.expect(t, !mesh_setup(&f, {base, "sub-1"}, allocator = {setup_proc, &memory}))
+	testing.expect_value(t, memory.calls, 1)
+	testing.expect(t, !mesh_setup(&f, {"/nonexistent-noko-mesh", "sub-1"}))
+	// A device is no directory to make one in.
+	testing.expect(t, !mesh_setup(&f, {"/dev/null", "sub-1"}))
+	// Only the root comes from roots. A release with any other allocator leaves
+	// it there, as its backing is the ambient one, which would accept the free.
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	tracker.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+	defer mem.tracking_allocator_destroy(&tracker)
+	roots := mem.tracking_allocator(&tracker)
+	// The store refuses an empty environment after the root was made.
+	testing.expect(t, !mesh_setup(&f, {base, ""}, allocator = roots))
+	testing.expect_value(t, tracker.total_allocation_count, 1)
+	testing.expect_value(t, len(tracker.allocation_map), 0)
+	testing.expect_value(t, len(tracker.bad_free_array), 0)
+	testing.expect_value(t, f.root, "")
+	testing.expect(t, testfds.same(t, before), "a failed setup kept a descriptor")
+	// rmdir takes only an empty directory.
+	testing.expect_value(t, posix.rmdir(name), posix.result.OK)
+	testing.expect_value(t, posix.mkdir(name, {.IRUSR, .IWUSR, .IXUSR}), posix.result.OK)
+
+	if !testing.expect(t, mesh_setup(&f, {base, "sub-1"}, allocator = roots)) {return}
+	testing.expect_value(t, len(tracker.allocation_map), 1)
+	testing.expect(t, rawptr(raw_data(f.root)) in tracker.allocation_map, "the root is not from its allocator")
+	mesh_done(&f)
+	mesh_done(&f)
+	testing.expect_value(t, len(tracker.allocation_map), 0)
+	testing.expect_value(t, len(tracker.bad_free_array), 0)
+	testing.expect_value(t, f.root, "")
+	testing.expect(t, testfds.same(t, before))
+	testing.expect_value(t, posix.rmdir(name), posix.result.OK)
 }
 
 // The runner double. Views and answers are set by the test.

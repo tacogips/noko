@@ -100,7 +100,7 @@ bearer_is_required_once_and_exact :: proc(t: ^testing.T) {
 @(test)
 tasks_run_once_and_settle_with_one_result :: proc(t: ^testing.T) {
 	f: Mesh_Fixture
-	mesh_fixture(t, &f)
+	if !mesh_fixture(t, &f) {return}
 	defer mesh_done(&f)
 	fake := Fake{accept = true, view = .Live}
 	defer fake_release(&fake)
@@ -140,7 +140,7 @@ a_crash_between_the_stores_never_launches_twice :: proc(t: ^testing.T) {
 	starts := [4]int{1, 0, 0, 0}
 	for view, i in views {
 		f: Mesh_Fixture
-		mesh_fixture(t, &f)
+		if !mesh_fixture(t, &f) {return}
 		fake := Fake{accept = true, view = view, state = "Unknown", answer = ""}
 		s := fake_server(&f, &fake, 1)
 		// A server that stopped after its claim leaves the task running.
@@ -162,7 +162,7 @@ a_stop_signal_starts_nothing_more_until_a_restart :: proc(t: ^testing.T) {
 	for during_look in ([]bool{true, false}) {
 		intrinsics.atomic_store(&stop_flag, false)
 		f: Mesh_Fixture
-		mesh_fixture(t, &f)
+		if !mesh_fixture(t, &f) {return}
 		fake := Fake{accept = true, view = .Live}
 		s := fake_server(&f, &fake, 4)
 		testing.expect_value(t, post(&s, "/sub/task", TASK_ONE).status, 201)
@@ -225,7 +225,7 @@ stopped_inside_the_topic_check :: proc(t: ^testing.T, direct: bool) {
 	intrinsics.atomic_store(&stop_flag, false)
 	defer intrinsics.atomic_store(&stop_flag, false)
 	f: Mesh_Fixture
-	mesh_fixture(t, &f)
+	if !mesh_fixture(t, &f) {return}
 	defer mesh_done(&f)
 	fake := Fake{accept = true, view = .Live}
 	defer fake_release(&fake)
@@ -259,7 +259,7 @@ stopped_inside_the_topic_check :: proc(t: ^testing.T, direct: bool) {
 a_drone_that_cannot_be_checked_ends_the_drain_with_a_failure :: proc(t: ^testing.T) {
 	intrinsics.atomic_store(&stop_flag, false)
 	f: Mesh_Fixture
-	mesh_fixture(t, &f)
+	if !mesh_fixture(t, &f) {return}
 	defer mesh_done(&f)
 	fake := Fake{accept = true, view = .Unknown}
 	defer fake_release(&fake)
@@ -285,7 +285,7 @@ a_drone_that_cannot_be_checked_ends_the_drain_with_a_failure :: proc(t: ^testing
 @(test)
 cancel_follows_the_phase :: proc(t: ^testing.T) {
 	f: Mesh_Fixture
-	mesh_fixture(t, &f)
+	if !mesh_fixture(t, &f) {return}
 	defer mesh_done(&f)
 	fake := Fake{accept = true, view = .Live}
 	defer fake_release(&fake)
@@ -322,7 +322,7 @@ cancel_follows_the_phase :: proc(t: ^testing.T) {
 @(test)
 capacity_refuses_without_a_row :: proc(t: ^testing.T) {
 	f: Mesh_Fixture
-	mesh_fixture(t, &f)
+	if !mesh_fixture(t, &f) {return}
 	defer mesh_done(&f)
 	fake := Fake{accept = true, view = .Live}
 	defer fake_release(&fake)
@@ -352,34 +352,116 @@ capacity_refuses_without_a_row :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
-// The rows of one query as text joined by ",", with the VM steps it took.
+// The rows of one query as text joined by ",", with the VM steps it took. A
+// query that did not end, or whose text could not be kept, gives no rows, no
+// measure and not ok.
 @(private = "file")
-visit :: proc(t: ^testing.T, db: rawptr, sql: cstring, column_index: i32) -> (rows: string, steps: int) {
+visit :: proc(db: rawptr, sql: cstring, column_index: i32, allocator := context.temp_allocator) -> (rows: string, steps: int, ok: bool) {
 	stmt, err := prepare(db, sql, nil)
-	if !testing.expect_value(t, err, store.Error.None) {return}
+	if err != .None {return}
 	defer sqlite3_finalize(stmt)
-	parts := make([dynamic]string, context.temp_allocator)
+	parts, made := make([dynamic]string, 0, 1, allocator)
+	if made != nil {return}
 	for {
 		rc := sqlite3_step(stmt)
-		if rc != 100 {
-			testing.expect_value(t, rc, i32(101))
-			break
-		}
-		text, copied := column(stmt, column_index)
-		if !testing.expect(t, copied) {break}
-		append(&parts, text)
+		if rc == 101 {break}
+		if rc != 100 {return}
+		text, copied := column(stmt, column_index, allocator)
+		if !copied {return}
+		if _, grown := append(&parts, text); grown != nil {return}
 	}
+	joined, failed := strings.join(parts[:], ",", allocator)
+	if failed != nil {return}
 	// SQLITE_STMTSTATUS_VM_STEP
-	steps = int(sqlite3_stmt_status(stmt, 4, 0))
-	return strings.join(parts[:], ",", context.temp_allocator), steps
+	return joined, int(sqlite3_stmt_status(stmt, 4, 0)), true
 }
 
-// The plan of the query names the live index.
+// Whether the plan of the query names the live index. A probe that failed is not
+// ok and says nothing, neither that the index is used nor that it is not.
 @(private = "file")
-uses_live_index :: proc(t: ^testing.T, db: rawptr, sql: cstring) -> bool {
-	explain := strings.clone_to_cstring(fmt.tprintf("EXPLAIN QUERY PLAN %s", sql), context.temp_allocator)
-	details, _ := visit(t, db, explain, 3)
-	return strings.contains(details, store.SUB_TASKS_LIVE_INDEX)
+uses_live_index :: proc(db: rawptr, sql: cstring, allocator := context.temp_allocator) -> (uses, ok: bool) {
+	text, joined := strings.concatenate({"EXPLAIN QUERY PLAN ", string(sql)}, allocator)
+	if joined != nil {return}
+	explain, cloned := strings.clone_to_cstring(text, allocator)
+	if cloned != nil {return}
+	details, _, read := visit(db, explain, 3, allocator)
+	if !read {return}
+	return strings.contains(details, store.SUB_TASKS_LIVE_INDEX), true
+}
+
+// Refuses one allocation or growth, counted from one, of a probe.
+// lifetime: the test owns it while the allocator it backs is in use.
+@(private = "file")
+Probe_Memory :: struct {
+	calls, fail_at: int,
+}
+
+@(private = "file")
+probe_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	m := (^Probe_Memory)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		m.calls += 1
+		if m.calls == m.fail_at {return nil, .Out_Of_Memory}
+	}
+	inner := context.temp_allocator
+	return inner.procedure(inner.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// Every refused allocation, a failed growth and join included, and a step that
+// fails after a row that names the index give a failed probe, never an absence.
+@(test)
+a_failed_probe_proves_nothing :: proc(t: ^testing.T) {
+	f: Mesh_Fixture
+	if !mesh_fixture(t, &f) {return}
+	defer mesh_done(&f)
+	db, err := open_db(f.root)
+	if !testing.expect_value(t, err, store.Error.None) {return}
+	defer close_db(db)
+
+	memory: Probe_Memory
+	allocator := mem.Allocator{probe_proc, &memory}
+	TWO_ROWS :: "SELECT 'first' UNION ALL SELECT 'second'"
+	refused := 0
+	for fail_at in 1 ..= 16 {
+		memory = {fail_at = fail_at}
+		rows, steps, ok := visit(db, TWO_ROWS, 0, allocator)
+		if memory.calls < fail_at {
+			testing.expect(t, ok)
+			testing.expect_value(t, rows, "first,second")
+			testing.expect(t, steps > 0)
+			break
+		}
+		refused += 1
+		testing.expect(t, !ok)
+		testing.expect_value(t, rows, "")
+		testing.expect_value(t, steps, 0)
+	}
+	// The list, two copies, its growth and the join.
+	testing.expect_value(t, refused, 5)
+
+	refused = 0
+	for fail_at in 1 ..= 16 {
+		memory = {fail_at = fail_at}
+		uses, ok := uses_live_index(db, LIVE_COUNT, allocator)
+		if memory.calls < fail_at {
+			testing.expect(t, ok && uses)
+			break
+		}
+		refused += 1
+		testing.expect(t, !ok && !uses)
+	}
+	// The text, the C string and at least the list, one copy and the join.
+	testing.expectf(t, refused >= 5, "%d refusals", refused)
+
+	// abs of the least integer fails on the second step only.
+	LATE :: "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2) " +
+		"SELECT CASE i WHEN 1 THEN 'USING INDEX sub_tasks_live' ELSE abs(-9223372036854775806-i) END FROM n"
+	rows, steps, ok := visit(db, LATE, 0)
+	testing.expect(t, !ok)
+	testing.expect_value(t, rows, "")
+	testing.expect_value(t, steps, 0)
+	free_all(context.temp_allocator)
 }
 
 @(private = "file")
@@ -407,7 +489,7 @@ live_work_queries_visit_no_history :: proc(t: ^testing.T) {
 	steps: [2][3]int
 	for history, i in ([]int{64, 128}) {
 		f: Mesh_Fixture
-		mesh_fixture(t, &f)
+		if !mesh_fixture(t, &f) {return}
 		defer mesh_done(&f)
 		seeding, err := open_db(f.root)
 		if !testing.expect_value(t, err, store.Error.None) {return}
@@ -429,9 +511,10 @@ live_work_queries_visit_no_history :: proc(t: ^testing.T) {
 		db, oerr := open_db(f.root)
 		if !testing.expect_value(t, oerr, store.Error.None) {return}
 		defer close_db(db)
-		testing.expect(t, uses_live_index(t, db, LIVE_COUNT), "the count reads the table")
-		testing.expect(t, uses_live_index(t, db, CLAIM_OLDEST), "the claim reads the table")
-		testing.expect(t, uses_live_index(t, db, UNSETTLED), "reconciling reads the table")
+		for sql in ([3]cstring{LIVE_COUNT, CLAIM_OLDEST, UNSETTLED}) {
+			uses, probed := uses_live_index(db, sql)
+			testing.expectf(t, probed && uses, "%s reads the table", sql)
+		}
 
 		count_rows, claim_rows, open_rows: string
 		vm_steps = 0
@@ -439,17 +522,22 @@ live_work_queries_visit_no_history :: proc(t: ^testing.T) {
 		steps[i][0] = vm_steps
 		testing.expect_value(t, cerr, store.Error.None)
 		testing.expect_value(t, live, 6)
-		claim_rows, steps[i][1] = visit(t, db, CLAIM_OLDEST, 0)
+		read: bool
+		claim_rows, steps[i][1], read = visit(db, CLAIM_OLDEST, 0)
+		testing.expect(t, read)
 		testing.expect_value(t, claim_rows, "b")
-		open_rows, steps[i][2] = visit(t, db, UNSETTLED, 0)
+		open_rows, steps[i][2], read = visit(db, UNSETTLED, 0)
+		testing.expect(t, read)
 		testing.expect_value(t, open_rows, "stop,run")
-		count_rows, _ = visit(t, db, "SELECT task_id FROM sub_tasks WHERE status <> 'terminal' AND status = 'pending' ORDER BY created_at, rowid", 0)
+		count_rows, _, read = visit(db, "SELECT task_id FROM sub_tasks WHERE status <> 'terminal' AND status = 'pending' ORDER BY created_at, rowid", 0)
+		testing.expect(t, read)
 		testing.expect_value(t, count_rows, "b,a,late")
 
 		// Without the index the same count walks the history, which the step
 		// measure sees. close_db rolls the drop back.
 		testing.expect_value(t, run(db, "DROP INDEX sub_tasks_live"), store.Error.None)
-		testing.expect(t, !uses_live_index(t, db, LIVE_COUNT))
+		uses, probed := uses_live_index(db, LIVE_COUNT)
+		testing.expect(t, probed && !uses)
 		vm_steps = 0
 		_, serr := number(db, LIVE_COUNT)
 		testing.expect_value(t, serr, store.Error.None)
@@ -465,7 +553,7 @@ live_work_queries_visit_no_history :: proc(t: ^testing.T) {
 @(test)
 the_live_index_is_upgraded_owned_and_retired_with_its_table :: proc(t: ^testing.T) {
 	f: Mesh_Fixture
-	mesh_fixture(t, &f)
+	if !mesh_fixture(t, &f) {return}
 	defer mesh_done(&f)
 	if !change_rows(t, f.root, "DROP INDEX sub_tasks_live", "INSERT INTO sub_tasks VALUES('kept','topic:a','go','pending',1)") {return}
 
@@ -513,7 +601,7 @@ the_live_index_is_upgraded_owned_and_retired_with_its_table :: proc(t: ^testing.
 @(test)
 a_reset_leaves_no_task_of_the_old_environment :: proc(t: ^testing.T) {
 	f: Mesh_Fixture
-	mesh_fixture(t, &f)
+	if !mesh_fixture(t, &f) {return}
 	defer mesh_done(&f)
 	fake := Fake{accept = true, view = .Live}
 	defer fake_release(&fake)
@@ -541,7 +629,7 @@ an_idle_pass_reads_once_and_asks_for_no_writer :: proc(t: ^testing.T) {
 	steps: [2]int
 	for rows, round in ([]int{64, 128}) {
 		f: Mesh_Fixture
-		mesh_fixture(t, &f)
+		if !mesh_fixture(t, &f) {return}
 		defer mesh_done(&f)
 		fake := Fake{accept = true, view = .Live}
 		defer fake_release(&fake)
@@ -591,7 +679,7 @@ an_idle_pass_reads_once_and_asks_for_no_writer :: proc(t: ^testing.T) {
 	// A read that fails is not an empty store, however long it keeps failing.
 	intrinsics.atomic_store(&stop_flag, false)
 	f: Mesh_Fixture
-	mesh_fixture(t, &f)
+	if !mesh_fixture(t, &f) {return}
 	defer mesh_done(&f)
 	fake := Fake{accept = true, view = .Live}
 	defer fake_release(&fake)
@@ -621,7 +709,7 @@ an_idle_pass_reads_once_and_asks_for_no_writer :: proc(t: ^testing.T) {
 a_recorded_launch_failure_is_final_and_never_relaunched :: proc(t: ^testing.T) {
 	for direct in ([]bool{true, false}) {
 		f: Mesh_Fixture
-		mesh_fixture(t, &f)
+		if !mesh_fixture(t, &f) {return}
 		defer mesh_done(&f)
 		fake := Fake{recorded = true, view = .Unknown}
 		defer fake_release(&fake)
@@ -655,7 +743,7 @@ a_recorded_launch_failure_is_final_and_never_relaunched :: proc(t: ^testing.T) {
 
 	// A readable row is settled by the launch request itself.
 	f: Mesh_Fixture
-	mesh_fixture(t, &f)
+	if !mesh_fixture(t, &f) {return}
 	defer mesh_done(&f)
 	fake := Fake{recorded = true, view = .Settled, state = "FailedError"}
 	defer fake_release(&fake)
@@ -702,7 +790,7 @@ claimed_task :: proc(t: ^testing.T, root: string) {
 @(test)
 a_result_that_does_not_fit_in_memory_is_not_recorded :: proc(t: ^testing.T) {
 	f: Mesh_Fixture
-	mesh_fixture(t, &f)
+	if !mesh_fixture(t, &f) {return}
 	defer mesh_done(&f)
 	claimed_task(t, f.root)
 	result := Run_Result{state = "Completed", answer = "done", total = 4}
@@ -736,7 +824,7 @@ a_result_that_does_not_fit_in_memory_is_not_recorded :: proc(t: ^testing.T) {
 @(test)
 a_task_reply_that_does_not_fit_is_not_a_success :: proc(t: ^testing.T) {
 	f: Mesh_Fixture
-	mesh_fixture(t, &f)
+	if !mesh_fixture(t, &f) {return}
 	defer mesh_done(&f)
 	claimed_task(t, f.root)
 	answer := "a \"q\"\n\x01"
@@ -798,9 +886,9 @@ swap_back :: proc() {
 @(test)
 a_swapped_database_is_refused_before_any_task_write :: proc(t: ^testing.T) {
 	own, other: Mesh_Fixture
-	mesh_fixture(t, &own)
+	if !mesh_fixture(t, &own) {return}
 	defer mesh_done(&own)
-	mesh_fixture(t, &other)
+	if !mesh_fixture(t, &other) {return}
 	defer mesh_done(&other)
 	task := Sub_Task{task_id = "t-1", topic = "topic:a", payload = "go"}
 	for root in ([]string{own.root, other.root}) {
