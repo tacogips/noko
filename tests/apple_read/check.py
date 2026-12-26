@@ -324,6 +324,65 @@ def search_offsets(c, page, after):
           {"items": [], "next_cursor": None}, "a search of no notes")
 
 
+# MAX_CONTENT of apple.odin, the UTF-8 bytes of one note.
+NOTE_LIMIT = 25_165_824
+# "needle" and this many three-byte characters are exactly the limit.
+WIDE = 8_388_606
+
+
+def repeated(head, unit, times, tail=""):
+    return {"head": head, "unit": unit, "times": times, "tail": tail}
+
+
+def built(body):
+    return body["head"] + body["unit"] * body["times"] + body["tail"] if isinstance(body, dict) else body
+
+
+def search_limits(c):
+    """A selected hit over the limit of one note is refused before it is read
+    again. What is not returned is not judged."""
+    exact = repeated("needle", "\u30c6", WIDE)
+    wide = repeated("needle", "\u30c6", WIDE, "z")
+    plain = repeated("needle", "z", NOTE_LIMIT - len("needle") + 1)
+    pairs = repeated("needle", "\U0001F600", (NOTE_LIMIT - 8) // 4, "zz")
+    equal([len(built(b).encode()) - NOTE_LIMIT for b in (exact, wide, plain, pairs)], [0, 1, 1, 0],
+          "sizes of the fixtures")
+
+    def run(*entries, first=20, after=()):
+        return c.apple("notes", "search", "--query", "needle", "--first", str(first), *after,
+                       world=notes_world(*entries, count_bodies=True))
+
+    def reads(result):
+        return [line for line in result.log.splitlines() if line.startswith("EVENT read ")]
+
+    # At the limit: the snippet and the traffic of any hit.
+    for body, snippet in ((exact, "needle" + "\u30c6" * 40), (pairs, "needle" + "\U0001F600" * 20)):
+        result = run(note("1", body))
+        equal(result.data()["items"], [{"id": "1", "name": "n-1", "snippet": snippet}], "a hit at the limit")
+        require(notes_traffic(result.log, [built(body)], ["1"]), f"traffic at the limit: {result.log[-2000:]}")
+    # One byte over, alone or behind a hit of the same page: no note is read.
+    for entries in ([note("1", plain)], [note("1", wide)], [note("1", "needle"), note("2", plain)]):
+        result = run(*entries)
+        result.failed("FILE_TOO_LARGE", 2)
+        equal(reads(result), [], "reads of a refused page")
+    # Not returned, so not judged: a note that is no hit, and the look ahead.
+    for entries in ([note("1", repeated("", "z", NOTE_LIMIT + 1)), note("2", "needle")],
+                    [note("2", "needle"), note("3", plain)]):
+        result = run(*entries, first=1)
+        equal([h["id"] for h in result.data()["items"]], ["2"], "the hit beside an oversized note")
+        require(notes_traffic(result.log, [built(e["body"]) for e in entries], ["2"]),
+                f"traffic beside an oversized note: {result.log[-2000:]}")
+    # A later page skips the oversized hit of an earlier one.
+    cursor = run(note("1", "needle"), note("2", "needle"), first=1).data()["next_cursor"]
+    result = run(note("1", plain), note("2", "needle"), first=1, after=("--after", cursor))
+    equal([h["id"] for h in result.data()["items"]], ["2"], "the page behind an oversized hit")
+    equal(reads(result), ["EVENT read body 2", "EVENT read name 2"], "reads of the later page")
+    # The note grew after the bulk call.
+    result = run({**note("1", "needle"), "later": plain})
+    result.failed("FILE_TOO_LARGE", 2)
+    equal(reads(result), ["EVENT read body 1"], "reads of a note that grew")
+
+
 def reordered_notes(c):
     """A reorder between two events never pairs one note's identifier with another's values."""
     dates = ["2026-01-01T00:00:00Z", "2026-02-02T00:00:00Z"]
@@ -686,8 +745,8 @@ def lost_output_controls():
     equal(len(raised.__notes__), 2, "ownership control hung child, the refused kill and the wait")
 
 
-CASES = [transport, calendar, calendar_denied, reminders, notes, search, reordered_notes, mail_tree, mail_body,
-         paging, injection, permissions, deadline, output_limit, child_failure, shipped]
+CASES = [transport, calendar, calendar_denied, reminders, notes, search, search_limits, reordered_notes,
+         mail_tree, mail_body, paging, injection, permissions, deadline, output_limit, child_failure, shipped]
 
 
 class Run:

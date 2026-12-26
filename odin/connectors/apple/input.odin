@@ -448,6 +448,7 @@ write_input :: proc(b: ^strings.Builder, r: ^Request) -> bool {
 		number(&o, "limit", MAX_CONTENT)
 	case .Notes_Search:
 		text(&o, "query", r.query)
+		number(&o, "limit", MAX_CONTENT)
 	case .Mail_Messages:
 		text(&o, "account", r.account)
 		list(&o, "path", r.mail_path)

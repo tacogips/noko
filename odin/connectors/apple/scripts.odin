@@ -159,14 +159,19 @@ if (body.length > input.limit) refuse('too_large');
 return {id: str(note.id()), name: str(note.name()), body: body};
 `
 
-// input: query, offset, first. One event reads every body, so no note costs an
-// event unless it is a hit of the page. The identifiers come first, in their own
-// event: a note is at most one hit, so an offset that is not below their number
-// is a change, and no body is read for it. The position of a body only proposes an
+// input: query, offset, first, limit. One event reads every body, so no note
+// costs an event unless it is a hit of the page. The identifiers come first, in
+// their own event: a note is at most one hit, so a positive offset that is not
+// below their number is a change, and no body is read for it. The position of a body only proposes an
 // identifier: the hit is read again from that note. Matching stops at the first
 // hit behind the page, and only the identifiers of the page are kept. A snippet
 // has at most 40 units on each side of the hit; an edge that would cut a UTF-16
 // pair moves inward, which the match itself never does.
+// A hit of the page whose body is over `limit` UTF-8 bytes, the limit of `notes
+// get`, is too large: its identifier is not kept and it is not read again, and
+// the value read from the note is judged once more. Skipped hits and the one
+// behind the page are not judged. This bounds only the reads by identifier: the
+// bulk event has already brought every body.
 @(private)
 NOTES_SEARCH :: NOTE_OF + `
 const notes = Application('Notes').notes;
@@ -175,17 +180,30 @@ if (input.offset > 0 && input.offset >= ids.length) refuse('changed');
 const bodies = notes.body();
 same(ids, bodies);
 const found = body => typeof body === 'string' ? body.indexOf(input.query) : -1;
-const picked = [];
-let hits = 0, more = false;
-for (let i = 0; i < ids.length; i++) {
-  if (found(bodies[i]) < 0 || hits++ < input.offset) continue;
-  if (picked.length === input.first) { more = true; break; }
-  picked.push(ids[i]);
-}
-if (input.offset > 0 && picked.length === 0) refuse('changed');
 const paired = (body, i) => i > 0 && i < body.length
   && body.charCodeAt(i - 1) >= 0xd800 && body.charCodeAt(i - 1) <= 0xdbff
   && body.charCodeAt(i) >= 0xdc00 && body.charCodeAt(i) <= 0xdfff;
+// Counts without an encoded copy. A UTF-16 unit is 1 to 3 bytes, a pair is 4.
+const bounded = body => {
+  if (body.length * 3 <= input.limit) return;
+  let bytes = 0;
+  for (let i = 0; i < body.length && bytes <= input.limit; i++) {
+    const unit = body.charCodeAt(i);
+    if (paired(body, i + 1)) { bytes += 4; i++; }
+    else bytes += unit < 0x80 ? 1 : unit < 0x800 ? 2 : 3;
+  }
+  if (bytes > input.limit) refuse('too_large');
+};
+const picked = [];
+let hits = 0, more = false;
+for (let i = 0; i < ids.length; i++) {
+  const body = bodies[i];
+  if (found(body) < 0 || hits++ < input.offset) continue;
+  if (picked.length === input.first) { more = true; break; }
+  bounded(body);
+  picked.push(ids[i]);
+}
+if (input.offset > 0 && picked.length === 0) refuse('changed');
 const snippet = (body, at) => {
   let from = Math.max(0, at - 40), to = Math.min(body.length, at + input.query.length + 40);
   if (paired(body, from)) from++;
@@ -195,6 +213,7 @@ const snippet = (body, at) => {
 return {more: more, items: picked.map(id => own(() => {
   const note = notes.byId(id), body = note.body(), at = found(body);
   if (at < 0) refuse('changed');
+  bounded(body);
   return {id: str(id), name: str(note.name()), snippet: snippet(body, at)};
 }))};
 `
