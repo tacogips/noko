@@ -11,6 +11,7 @@ foreground command with a complete log. Each test binary is built once and its
 tests are selected at run time. TMPDIR must be private to the run.
 """
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import re
@@ -27,7 +28,7 @@ sys.path.append(str(ROOT / "tests/launch_profiles"))
 import check_modes  # noqa: E402
 from sources import scratch_tree  # noqa: E402
 from workflow_process import (  # noqa: E402
-    Checkout, NONZERO, Recorder, ScriptedChild, failures_of, memory_fault, source_line, test_build, test_launches,
+    Checkout, Recorder, ScriptedChild, failures_of, memory_fault, source_line, test_build, test_launches,
     test_run)
 
 TESTS = "tests/workflow_draft"
@@ -42,6 +43,15 @@ SUITE_COUNT = 10
 MEMORY = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
 RUNS = ["ready", "repair", "stale", "late", "failed", "full", "rejectedSave", "savedReuse"]
 MODEL_CONTROL = ('val accepted = s.state == "running"', 'val accepted = s.state != "none"')
+# `safe` is the one invariant that the model run and its control select.
+EXPLORE = ("--main=workflow_drafts", "--invariant=safe", "--max-samples=20000", "--max-steps=30",
+           f"--seed={SEED}", "--backend", "rust", "--verbosity=1")
+# Quint 0.35's `run` report of a violated invariant.
+VIOLATION = re.compile(r"\[violation\] Found an issue \([0-9]+ms(?: at (?:[0-9]+|Infinity) traces/second)?\)\.")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# What journey.py completes for each binary, in order.
+SCENARIOS = ("describe_and_launch", "answers", "refusals", "discard_and_shutdown", "abandoned", "retained",
+             "deadline", "without_grants", "bad_options")
 # package -> the tests of this slice that run by name, some also listed by the
 # older gates
 LISTED = {
@@ -216,6 +226,76 @@ def diverges(text, trace, row, field):
     return first == mismatch_line(trace, row, field)
 
 
+def replay_record(count):
+    """The whole output of a replay that compared every row of `count` traces."""
+    return f"replayed {count} traces\n"
+
+
+def changed_init(trace, target):
+    """`trace` with another `out` in the model's init, written to `target`."""
+    data = json.loads(Path(trace).read_text())
+    if data["states"][0]["out"] != "ok":
+        raise Failed("the witness does not start with an accepted init")
+    data["states"][0]["out"] = "conflict"
+    target.write_text(json.dumps(data))
+    return target
+
+
+def violation_report(text):
+    """Whether `text` reports exactly one violation and nothing that contradicts
+    it. A named invariant must be `safe`; the report may leave the name out."""
+    lines = [ANSI.sub("", line).rstrip() for line in text.splitlines()]
+    verdicts = [line for line in lines if line.startswith("[")]
+    names = [line.strip() for line in lines if "❌" in line]
+    errors = [line for line in lines if line.startswith("error")]
+    return (len(verdicts) == 1 and VIOLATION.fullmatch(verdicts[0]) is not None
+            and names in ([], ["❌ safe"]) and errors in ([], ["error: Invariant violated"]))
+
+
+def itf_number(value):
+    """The integer of one ITF number; anything else raises."""
+    if set(value) != {"#bigint"} or not re.fullmatch(r"-?[0-9]{1,18}", value["#bigint"]):
+        raise ValueError("not an ITF number")
+    return int(value["#bigint"])
+
+
+def late_answer_violation(data):
+    """Whether the last step of the ITF trace `data` is the answer that the
+    edited guard lets through: a live discarded slot at revision 0 takes it,
+    gets the next revision and breaks `safe` for the first time."""
+    try:
+        states = json.loads(data)["states"]
+        before, after = states[-2], states[-1]
+        index = itf_number(after["inSlot"])
+        if not 0 <= index < len(before["slots"]) or len(after["slots"]) != len(before["slots"]):
+            return False
+        was, now = before["slots"][index], after["slots"][index]
+        good, revision = after["inGood"], itf_number(before["nextRev"])
+        return (all(state["lateChange"] is False for state in states[:-1]) and after["lateChange"] is True
+                and after["op"] == "answer" and after["out"] == "taken" and isinstance(good, bool)
+                and was["state"] == "discarded" and was["live"] is True and itf_number(was["rev"]) == 0
+                and now["state"] == ("ready" if good else "rejected") and now["live"] is False
+                and now["good"] is good and revision > 0 and itf_number(now["rev"]) == revision)
+    except (ValueError, KeyError, TypeError, IndexError, RecursionError):
+        return False
+
+
+def model_control(gate, control, explore, witness, popen=None):
+    """The edited model must violate `safe`, its one selected invariant, through
+    its one edited guard and write that run to `witness`, which no earlier run
+    made."""
+    if [option for option in explore if option.startswith("--invariant")] != ["--invariant=safe"]:
+        raise Failed("the model control must select `safe` alone")
+    if witness.exists():
+        raise Failed(f"the control trace {witness.name} exists before its run")
+    text = gate.run("quint-control", ["quint", "run", control, *explore, "--out-itf", witness], expect=(1,),
+                    popen=popen)
+    if not violation_report(text):
+        raise Failed("the model control did not report a violation of `safe`")
+    if not witness.is_file() or not late_answer_violation(witness.read_bytes()):
+        raise Failed("the model control did not show a late answer that changed a discarded draft")
+
+
 def build_replay(gate, name, edit):
     tree = replay_tree(gate.work / f"tree-{name}", edit)
     binary = gate.work / f"replay-{name}"
@@ -234,30 +314,46 @@ def model(gate):
     gate.run("quint-check", [".raven/raven", "quint", "check", MODEL])
     gate.run("quint-runs", ["quint", "test", MODEL, "--main=workflow_drafts", "--match=_run$", "--backend", "rust",
                             f"--seed={SEED}", "--out-itf", f"{traces}/{{test}}.itf.json"])
-    explore = ["--main=workflow_drafts", "--invariant=safe", "--max-samples=20000", "--max-steps=30",
-               f"--seed={SEED}", "--backend", "rust", "--verbosity=1"]
-    gate.run("quint-invariant", ["quint", "run", MODEL, *explore])
+    gate.run("quint-invariant", ["quint", "run", MODEL, *EXPLORE])
     text = (ROOT / MODEL).read_text()
     old, new = MODEL_CONTROL
     if text.count(old) != 1:
         raise Failed("the model control no longer names one decision")
-    control = gate.folder("model-control") / "drafts.qnt"
-    control.write_text(text.replace(old, new))
-    if "violation" not in gate.run("quint-control", ["quint", "run", control, *explore], expect=NONZERO).lower():
-        raise Failed("the model control failed without a violation")
+    folder = gate.folder("model-control")
+    (folder / "drafts.qnt").write_text(text.replace(old, new))
+    model_control(gate, folder / "drafts.qnt", EXPLORE, folder / "violation.itf.json")
     witnesses = [traces / f"{name}_run.itf.json" for name in RUNS]
     if sorted(traces.glob("*.itf.json")) != sorted(witnesses):
         raise Failed("witness traces differ from the required set")
     replay = gate.work / "replay"
     gate.run("replay-build", ["odin", "build", f"{TESTS}/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
-    if f"replayed {len(RUNS)} traces" not in gate.run("replay", [replay, *witnesses]):
+    if gate.run("replay", [replay, *witnesses]) != replay_record(len(RUNS)):
         raise Failed("replay did not cover every witness")
+    # The same binary and inputs with one comparison left out count one trace less.
+    if gate.run("replay-omitted", [replay, "omit-one", *witnesses]) != replay_record(len(RUNS) - 1):
+        raise Failed("replay counted a trace with an omitted comparison")
+    changed = changed_init(witnesses[0], gate.folder("init-out") / witnesses[0].name)
+    replay_mutant(gate, "replay-init-out", replay, changed, 0, "out")
     for name, (rel, old, new, witness, row, field) in REPLAY_MUTANTS.items():
         binary = build_replay(gate, name, (rel, old, new))
         replay_mutant(gate, f"mutant-{name}", binary, traces / f"{witness}_run.itf.json", row, field)
     binary = build_replay(gate, "refused_slot", REFUSED_SLOT)
     for witness, row in REFUSED_ROWS:
         replay_mutant(gate, f"mutant-refused-slot-{witness}", binary, traces / f"{witness}_run.itf.json", row, "slot")
+
+
+def journey_record(binaries):
+    """The whole output of journey.py over `binaries` executables."""
+    lines = ["ok journey controls",
+             *(f"ok binary {index} {name}" for index in range(binaries) for name in SCENARIOS),
+             f"workflow draft journey ok with {binaries} noko build(s)"]
+    return "".join(f"{line}\n" for line in lines)
+
+
+def journey_run(gate, label, command, binaries, popen=None):
+    """Exit zero and every scenario of every binary, in order, and nothing else."""
+    if gate.run(label, command, popen=popen) != journey_record(binaries):
+        raise Failed(f"{label} did not complete every scenario of {binaries} builds")
 
 
 def journey(gate, modes):
@@ -268,7 +364,8 @@ def journey(gate, modes):
             "odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,webcli,webhost,localweb,webeditor",
             f"-o:{mode}", f"-out:{binary}"])
         binaries.append(binary)
-    gate.run("journey", ["python", "-B", f"{TESTS}/journey.py", gate.folder("journey"), *binaries])
+    journey_run(gate, "journey", ["python", "-B", f"{TESTS}/journey.py", gate.folder("journey"), *binaries],
+                len(binaries))
 
 
 def test_jobs(gate, modes, tree_of=host_tree):
@@ -370,6 +467,133 @@ def check_divergences(gate):
         child = ScriptedChild(good.encode() + b"\n", waits, b"")
         expect_failed(lambda: gate.run(f"control-diverge-{name}", ["scripted", name], expect=(1,), popen=child),
                       f"a divergence with a {name} exit")
+
+
+def check_transcripts(gate):
+    """The journey verdict over real logs of scripted commands."""
+    def run(said, binaries, status=0):
+        journey_run(gate, "control-journey", ["scripted", "journey"], binaries,
+                    popen=ScriptedChild(said.encode(), (status,), b""))
+
+    for binaries in (1, 2):
+        clean = journey_record(binaries)
+        lines = clean.splitlines(keepends=True)
+        run(clean, binaries)
+        refused = {
+            "silence": "",
+            "the summary alone": lines[-1],
+            "a skipped scenario": "".join(lines[:2] + lines[3:]),
+            "a repeated scenario": "".join(lines[:2] + lines[1:]),
+            "swapped scenarios": "".join([lines[0], lines[2], lines[1], *lines[3:]]),
+            "a missing build": "".join([*lines[:1 + len(SCENARIOS) * (binaries - 1)], lines[-1]]),
+            "CRLF endings": clean.replace("\n", "\r\n"),
+            "a CR ending": clean.replace("\n", "\r", 1),
+        }
+        for what, said in refused.items():
+            expect_failed(lambda said=said: run(said, binaries), f"a journey with {what}")
+        expect_failed(lambda: run(clean, binaries, status=1), "a complete journey with exit 1")
+
+
+def check_counts():
+    """The replay count is the whole output."""
+    check(replay_record(8) == "replayed 8 traces\n", "the replay record")
+    for text in ("replayed 7 traces\n", "replayed 18 traces\n", "x replayed 8 traces\n", "replayed 8 traces",
+                 "replayed 8 traces\nreplayed 8 traces\n"):
+        check(text != replay_record(8), f"{text!r} counted as a full replay")
+
+
+def control_trace(good=True, between=False, late=True, **answer):
+    """A begin, a discard of the live turn and its answer through the edited
+    guard, as ITF. `between` adds a second discard before the answer. `answer`
+    replaces fields of the last state; `was` and `now` replace fields of the
+    answered slot before and after it."""
+    def number(value):
+        return {"#bigint": str(value)}
+
+    def slot(state, live, rev=0, kept=False):
+        return {"state": state, "live": live, "rev": number(rev), "good": kept}
+
+    def state(op, index, first, nextrev=1, out="ok", g=False, changed=False):
+        return {"op": op, "inSlot": number(index), "inGood": g, "out": out, "nextRev": number(nextrev),
+                "slots": [first, slot("none", False)], "lateChange": changed}
+
+    dead = slot("discarded", True)
+    was = answer.pop("was", {})
+    now = {**slot("ready" if good else "rejected", False, 1, good), **answer.pop("now", {})}
+    steps = [state("init", -1, slot("none", False)), state("begin", 0, slot("running", True)),
+             state("discard", 0, dead, out="cancel")]
+    if between:
+        steps.append(state("discard", 0, dead, out="cancel"))
+    steps[-1]["slots"][0] = {**dead, **was}
+    last = state("answer", 0, now, nextrev=2, out="taken", g=good, changed=late)
+    return json.dumps({"states": [*steps, {**last, **answer}]}).encode()
+
+
+def check_model_control(gate, work):
+    """The control verdict on scripted runs of the edited model: first the trace
+    under one good report, then the report over one good trace."""
+    record = "[violation] Found an issue (5ms).\n"
+    named = record + "  ❌ safe\nerror: Invariant violated\n"
+
+    def run(name, data, said=named, waits=(1,), existing=False, explore=EXPLORE):
+        witness = work / f"{name}.itf.json"
+        child = ScriptedChild(said.encode(), waits, b"")
+        commands = []
+
+        def popen(cmd, stdout, **options):
+            commands.append(cmd)
+            if data is not None:
+                witness.write_bytes(data)
+            return child(cmd, stdout, **options)
+
+        if existing:
+            witness.write_bytes(data)
+        model_control(gate, work / "drafts.qnt", explore, witness, popen=popen)
+        check([part for part in commands[0] if part.startswith("--invariant")] == ["--invariant=safe"],
+              "the control command selects another invariant")
+
+    run("late", control_trace())
+    run("late-rejected", control_trace(good=False))
+    run("late-after-steps", control_trace(between=True))
+    for name, data in {
+            "no-violation": control_trace(late=False),
+            "running-at-zero": control_trace(now={"state": "running", "rev": {"#bigint": "0"}}),
+            "kept-at-zero": control_trace(now={"rev": {"#bigint": "0"}}),
+            "still-live": control_trace(now={"live": True}),
+            "ignored": control_trace(out="ignored"),
+            "other-result": control_trace(now={"state": "rejected"}),
+            "other-good": control_trace(now={"good": False}),
+            "other-revision": control_trace(now={"rev": {"#bigint": "2"}}),
+            "unchanged-slot": control_trace(now={"state": "discarded", "live": False, "rev": {"#bigint": "0"}}),
+            "not-discarded": control_trace(was={"state": "running"}),
+            "not-live": control_trace(was={"live": False}),
+            "old-revision": control_trace(was={"rev": {"#bigint": "1"}}),
+            "not-an-answer": control_trace(op="fail"),
+            "no-slot": control_trace(inSlot={"#bigint": "-1"}),
+            "past-the-slots": control_trace(inSlot={"#bigint": "2"}),
+            "plain-number": control_trace(inSlot=0),
+            "malformed": b"{", "empty": b'{"states": []}', "missing": None}.items():
+        expect_failed(lambda: run(name, data), f"a control trace: {name}")
+
+    run("unnamed", control_trace(), said=record)
+    run("timed", control_trace(), said="[violation] Found an issue (5ms at 200 traces/second).\n  ❌ safe\n")
+    for name, said in {
+            "negative": "[ok] No violation found (5ms).\n",
+            "another-invariant": record + "  ❌ other\n",
+            "a-second-invariant": named + "  ❌ other\n",
+            "mixed": "[ok] No violation found (5ms).\n" + named,
+            "repeated": record + named,
+            "malformed-record": "[violation] Found an issue\n",
+            "another-error": named + "error: Runtime error\n",
+            "diagnostic-alone": "error: Invariant violated\n",
+            "a-word-alone": "no violation found\n"}.items():
+        expect_failed(lambda: run(f"report-{name}", control_trace(), said=said), f"a control report: {name}")
+
+    for name, waits in (("usage", (2,)), ("signal", (-9,)), ("timeout", (None, 1)), ("passed", (0,))):
+        expect_failed(lambda: run(name, control_trace(), waits=waits), f"a control run: {name}")
+    expect_failed(lambda: run("stale", control_trace(), existing=True), "a control trace from an earlier run")
+    expect_failed(lambda: run("wide", control_trace(), explore=[*EXPLORE, "--invariants=other"]),
+                  "a control with a second invariant")
 
 
 def record(name, file=None, line=None, said=None):
@@ -487,6 +711,9 @@ def check_controls(work, logs):
     check_evidence(gate)
     check_divergences(gate)
     check_diagnostics()
+    check_transcripts(gate)
+    check_counts()
+    check_model_control(gate, work)
     check_launches(work, logs)
     check_stage(work)
 

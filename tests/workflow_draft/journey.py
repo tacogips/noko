@@ -8,12 +8,13 @@ tests/delegate_agents/fake.py under the name `claude`; it has no provider,
 credential or network. Only loopback is used. Each child is owned, bounded and
 reaped. Standard library only.
 """
+import contextlib
 import http.client
+import io
 import json
 import os
 from pathlib import Path
 import re
-import select
 import signal
 import subprocess
 import sys
@@ -21,7 +22,12 @@ import tempfile
 import time
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
+sys.path.append(str(Path(__file__).resolve().parents[1] / "local_web"))
 from owned_server import Owned, check_release  # noqa: E402
+from owner import announced_port, decode_reply, read_reply  # noqa: E402
+from workflow_process import PROCESS_LIMIT  # noqa: E402
+import draft_controls  # noqa: E402
+import scripted  # noqa: E402
 
 # Makes a tree deeper than the server removes, in the turn's working folder,
 # when the file `<executable>.deep` exists.
@@ -33,12 +39,25 @@ FAKE = (Path(__file__).resolve().parents[1] / "delegate_agents" / "fake.py").rea
 BASE = "/api/v1/"
 DRAFTS = "workflow-editor/drafts"
 DESCRIPTION = "Summarize the changelog for the team."
+# The bound on one socket operation and on one wait for the product.
 LIMIT = 180
+# No reply of the draft routes comes near this.
+REPLY_BODY = 2 * 1024 * 1024
+# How long a discard may take, a failure around a stalled turn may be held up
+# and the deadline of the deadline scenario.
+DISCARD_SECONDS = 10
+ABANDON_SECONDS = 30
+AGENT_DEADLINE_MS = "1000"
 
 
-def check(condition, what, detail=""):
+# An omitted `detail` adds nothing to a message; a supplied one may be falsey.
+NO_DETAIL = object()
+
+
+def check(condition, what, detail=NO_DETAIL):
+    """`detail` is what the harness observed itself; no reply value is given."""
     if not condition:
-        raise AssertionError(f"{what}: {str(detail)[:2000]}")
+        raise AssertionError(what if detail is NO_DETAIL else f"{what}: {str(detail)[:2000]}")
 
 
 def wait(predicate, what, seconds=LIMIT):
@@ -153,22 +172,21 @@ class Fixture:
 
 
 class Server:
+    popen = staticmethod(subprocess.Popen)
+    announce = staticmethod(announced_port)
+    connection = http.client.HTTPConnection
+
     def __init__(self, fixture, args):
         self.fixture = fixture
-        self.process = subprocess.Popen([fixture.binary, "serve", "--port", "0", *args], env=fixture.env,
-                                        cwd=fixture.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE)
+        self.process = self.popen([fixture.binary, "serve", "--port", "0", *args], env=fixture.env,
+                                  cwd=fixture.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE)
         self.owned = Owned(self.process, "draft host")
         try:
-            ready, _, _ = select.select([self.process.stdout], [], [], LIMIT)
-            check(ready, "no readiness line")
-            line = os.read(self.process.stdout.fileno(), 256)
-            match = re.fullmatch(rb"http://127\.0\.0\.1:([1-9][0-9]*)\n", line)
-            check(match, "readiness line shape", line)
-            self.port = int(match.group(1))
+            self.port = self.announce(self.process.stdout.fileno(), seconds=PROCESS_LIMIT)
             status, body = self.raw("GET", BASE + "bootstrap", {})
-            check(status == 200, "bootstrap", body)
-            self.token = json.loads(body)["csrfToken"]
+            check(status == 200, f"bootstrap: status {status}, wanted 200")
+            self.token = decode_reply(body)["csrfToken"]
         except BaseException as error:
             self.owned.release(error)
             raise
@@ -209,7 +227,7 @@ class Server:
             left.append(f"server state unknown: {type(failure).__name__}")
         try:
             self.process.send_signal(signal.SIGINT)
-            self.process.communicate(timeout=LIMIT)
+            self.process.communicate(timeout=PROCESS_LIMIT)
         except BaseException as failure:
             left.append(f"no graceful shutdown: {type(failure).__name__}")
 
@@ -234,11 +252,14 @@ class Server:
             left.append(f"turn folders unreadable: {type(failure).__name__}")
 
     def raw(self, method, path, headers, body=None):
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=LIMIT)
+        connection = self.connection("127.0.0.1", self.port, timeout=LIMIT)
         try:
             connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
-            return response.status, response.read()
+            try:
+                return response.status, read_reply(response, REPLY_BODY)
+            finally:
+                response.close()
         finally:
             connection.close()
 
@@ -250,13 +271,13 @@ class Server:
 
     def post(self, path, value, status=200, headers=None):
         got, body = self.raw("POST", BASE + path, headers or self.headers(), json.dumps(value).encode())
-        check(got == status, f"POST {path}: status {got}, wanted {status}", body)
-        return json.loads(body)
+        check(got == status, f"POST {operation(path)}: status {got}, wanted {status}")
+        return decode_reply(body)
 
     def get(self, path, status=200, profile="team"):
         got, body = self.raw("GET", BASE + path, {"X-Noko-Profile": profile})
-        check(got == status, f"GET {path}: status {got}, wanted {status}", body)
-        return json.loads(body)
+        check(got == status, f"GET {operation(path)}: status {got}, wanted {status}")
+        return decode_reply(body)
 
     def start(self, source, status=202, **more):
         return self.post(DRAFTS, {"sourceId": source, "description": DESCRIPTION, **more}, status)
@@ -268,29 +289,39 @@ class Server:
         def done():
             value = self.draft(ident)
             return value if value["state"] != "running" else None
-        return wait(done, f"draft {ident}")
+        return wait(done, "a settled draft")
 
     def act(self, ident, verb, value, status=200):
         return self.post(f"{DRAFTS}/{ident}/{verb}", value, status)
 
     def stop(self):
         self.process.send_signal(signal.SIGINT)
-        out, err = self.process.communicate(timeout=LIMIT)
+        out, err = self.process.communicate(timeout=PROCESS_LIMIT)
         check(self.process.returncode == 0 and out == b"", "clean shutdown", (self.process.returncode, out, err))
         return err
 
 
+def operation(path):
+    """The fixed label of a request path: ids that a reply gave are left out."""
+    parts = path.split("/")
+    if parts[:2] == ["workflow-editor", "drafts"] and len(parts) > 2:
+        parts[2] = "{draft}"
+    if parts[:2] == ["workflow-editor", "launches"] and len(parts) > 2:
+        parts[2] = "{launch}"
+    return "/".join(parts)
+
+
 def success(value, source, state):
     check(list(value) == ["draftId", "sourceId", "state", "revision", "document", "issue", "reason", "editable"],
-          "reply members", list(value))
-    check(re.fullmatch(r"[0-9a-f]{32}", value["draftId"]), "draft id", value)
-    check(value["sourceId"] == source and value["state"] == state, f"{source} is {state}", value)
+          "reply members")
+    check(re.fullmatch(r"[0-9a-f]{32}", value["draftId"]), "draft id")
+    check(value["sourceId"] == source and value["state"] == state, f"{source} is {state}")
     kept = state in ("ready", "rejected", "saved")
-    check((value["revision"] is not None) == kept and (value["document"] is not None) == kept, "kept members", value)
+    check((value["revision"] is not None) == kept and (value["document"] is not None) == kept, "kept members")
     if kept:
-        check(re.fullmatch(r"[0-9a-f]{64}", value["revision"]), "revision", value)
-    check((value["issue"] is not None) == (state == "rejected"), "issue member", value)
-    check((value["reason"] is not None) == (state == "failed"), "reason member", value)
+        check(re.fullmatch(r"[0-9a-f]{64}", value["revision"]), "revision")
+    check((value["issue"] is not None) == (state == "rejected"), "issue member")
+    check((value["reason"] is not None) == (state == "failed"), "reason member")
     return value
 
 
@@ -298,7 +329,7 @@ def describe_and_launch(f, server):
     f.agent.say(literal("report"))
     first = success(server.start("report"), "report", "running")
     ready = success(server.settled(first["draftId"]), "report", "ready")
-    check(ready["editable"] is True and ready["document"] == literal("report"), "ready document", ready)
+    check(ready["editable"] is True and ready["document"] == literal("report"), "ready document")
 
     launch = f.agent.launches()[0]
     argv = launch["argv"]
@@ -314,7 +345,7 @@ def describe_and_launch(f, server):
     server.act(ready["draftId"], "save", {"expectedRevision": ready["revision"]}, 409)
     saved = success(server.act(ready["draftId"], "save", {"expectedRevision": changed["revision"]}), "report", "saved")
     check(f.source("report").read_bytes() == edited.encode(), "the saved bytes are the edited bytes")
-    check(saved["revision"] == changed["revision"], "saved revision", saved)
+    check(saved["revision"] == changed["revision"], "saved revision")
     server.post("workflows/sources/report/editable-copy", {"expectedRevision": saved["revision"]})
     copy = server.post("workflow-editor/definition", {"sourceId": "report", "view": "copy"})
     run = server.post("workflow-editor/launches", {"sourceId": "report", "expectedRevision": copy["revision"]}, 202)
@@ -340,7 +371,7 @@ def describe_and_launch(f, server):
 def answers(f, server):
     f.agent.say("Here it is:\n```json\n" + literal("fenced") + "\n```\n")
     ready = success(server.settled(server.start("fenced")["draftId"]), "fenced", "ready")
-    check(ready["document"] == literal("fenced"), "fenced document", ready)
+    check(ready["document"] == literal("fenced"), "fenced document")
     server.act(ready["draftId"], "discard", {})
 
     for name in ("r_1", "r-1"):
@@ -351,7 +382,7 @@ def answers(f, server):
 
     f.agent.say("I would rather talk about it.")
     bad = success(server.settled(server.start("prose")["draftId"]), "prose", "rejected")
-    check(bad["document"] == "" and bad["issue"] == "the answer holds no single workflow document", "prose", bad)
+    check(bad["document"] == "" and bad["issue"] == "the answer holds no single workflow document", "prose")
     check(server.act(bad["draftId"], "save", {"expectedRevision": bad["revision"]}, 400)
           == {"error": "unsupported_workflow"}, "a rejected draft is not saved")
     repaired = success(server.act(bad["draftId"], "edit",
@@ -361,7 +392,7 @@ def answers(f, server):
 
     f.agent.say(with_agent_step("agentic"))
     agentic = success(server.settled(server.start("agentic")["draftId"]), "agentic", "ready")
-    check(agentic["editable"] is False, "an agent workflow is not editable", agentic)
+    check(agentic["editable"] is False, "an agent workflow is not editable")
     saved = server.act(agentic["draftId"], "save", {"expectedRevision": agentic["revision"]})
     server.post("workflows/sources/agentic/editable-copy", {"expectedRevision": saved["revision"]}, 400)
 
@@ -379,10 +410,21 @@ def refusals(f, server):
     for name in ("_report", "-report"):
         check(server.post(DRAFTS, {**body, "sourceId": name}, 400) == {"error": "invalid_request"}, name)
     for name in ("\\u005freport", "\\u002dreport"):
-        sent = ('{"sourceId":"%s","description":"%s"}' % (name, DESCRIPTION)).encode()
-        status, reply = server.raw("POST", BASE + DRAFTS, server.headers(), sent)
-        check(status == 400 and json.loads(reply) == {"error": "invalid_request"}, name, (status, reply))
+        refused_name(server, name)
     check(len(f.agent.launches()) == count, "a refused request launched an agent")
+
+
+def refused_name(server, name):
+    """`name` as written in the request body, escapes included."""
+    sent = ('{"sourceId":"%s","description":"%s"}' % (name, DESCRIPTION)).encode()
+    status, reply = server.raw("POST", BASE + DRAFTS, server.headers(), sent)
+    check(status == 400, f"refused name {name}: status {status}, wanted 400")
+    check(decode_reply(reply) == {"error": "invalid_request"}, f"refused name {name}: another refusal")
+
+
+def prompt_enough(began, seconds, clock=time.monotonic):
+    """Less than `seconds` passed since `began`."""
+    return clock() - began < seconds
 
 
 def stalled(f, server, source):
@@ -395,8 +437,9 @@ def stalled(f, server, source):
         # A discarded turn holds its slot until the listener has joined it.
         body = json.dumps({"sourceId": source, "description": DESCRIPTION}).encode()
         status, reply = server.raw("POST", BASE + DRAFTS, server.headers(), body)
-        check(status in (202, 503), "start of a stalled turn", (status, reply))
-        return json.loads(reply)["draftId"] if status == 202 else None
+        check(status in (202, 503), f"start of a stalled turn: status {status}")
+        value = decode_reply(reply)
+        return value["draftId"] if status == 202 else None
     ident = wait(admitted, "a free turn")
 
     def child():
@@ -410,7 +453,7 @@ def discard_and_shutdown(f, server):
     ident, parent, child = stalled(f, server, "stop-one")
     began = time.monotonic()
     value = success(server.act(ident, "discard", {}), "stop-one", "discarded")
-    check(time.monotonic() - began < 10, "discard waited for the agent", value)
+    check(prompt_enough(began, DISCARD_SECONDS), "discard waited for the agent")
     wait(lambda: not alive(parent) and not alive(child), "the discarded processes", 15)
     wait(lambda: not f.turn_folders(), "the discarded turn folder")
 
@@ -603,7 +646,7 @@ def abandoned(work, binary):
             raise Interrupted
     except Interrupted:
         pass
-    check(len(seen) == 2 and time.monotonic() - began < 30, "the failure was held up")
+    check(len(seen) == 2 and prompt_enough(began, ABANDON_SECONDS), "the failure was held up")
     check(not any(map(alive, seen)), "processes survived the failure", seen)
     check(not f.turn_folders(), "turn folders survived the failure", f.turn_folders())
 
@@ -616,18 +659,18 @@ def retained(work, binary):
         f.agent.say(literal("deep"))
         ident = server.start("deep")["draftId"]
         value = success(server.settled(ident), "deep", "failed")
-        check(value["reason"] == "cleanup_failed", "retained folder reason", value)
-        check(f.turn_folders() == [ident], "the retained folder", f.turn_folders())
+        check(value["reason"] == "cleanup_failed", "retained folder reason")
+        check(f.turn_folders() == [ident], "the retained folder")
         err = server.stop()
-        check(ident.encode() in err and str(f.root).encode() not in err, "the cleanup line", err)
+        check(ident.encode() in err and str(f.root).encode() not in err, "the cleanup line")
 
 
 def deadline(work, binary):
     f = Fixture(work, binary)
-    with Server(f, f.mount(extra=("--editor-agent-deadline-ms", "1000"))) as server:
+    with Server(f, f.mount(extra=("--editor-agent-deadline-ms", AGENT_DEADLINE_MS))) as server:
         f.agent.say("", "stall")
         value = success(server.settled(server.start("slow")["draftId"]), "slow", "failed")
-        check(value["reason"] == "timed_out", "deadline reason", value)
+        check(value["reason"] == "timed_out", "deadline reason")
         server.stop()
 
 
@@ -640,6 +683,12 @@ def without_grants(work, binary):
         check(server.start("new", 403) == {"error": "write_denied"}, "read only")
         server.stop()
     check(not f.agent.launches(), "a server without a grant launched an agent")
+
+
+def refused_start(f, args, run=subprocess.run):
+    """One `serve` that must end by itself."""
+    return run([f.binary, "serve", "--port", "0", *args], env=f.env, cwd=f.root, stdin=subprocess.DEVNULL,
+               capture_output=True, timeout=PROCESS_LIMIT)
 
 
 def bad_options(work, binary):
@@ -661,35 +710,42 @@ def bad_options(work, binary):
         [*mount, *agent],
     ]
     for args in cases:
-        done = subprocess.run([f.binary, "serve", "--port", "0", *args], env=f.env, cwd=f.root,
-                              stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT)
+        done = refused_start(f, args)
         check(done.returncode == 2 and done.stdout == b"" and done.stderr, "a usage error", (args[4:], done))
         check(not (f.home / ".noko").exists(), "a usage error created server state", args[4:])
     check(not f.agent.launches(), "a usage error launched an agent")
 
 
-def journey(work, binary):
+def completed(index, scenario):
+    """One line for each scenario that ran to its end; check.py expects them all."""
+    print(f"ok binary {index} {scenario.__name__}", flush=True)
+
+
+def journey(work, binary, index):
     f = Fixture(work, binary)
     with Server(f, f.mount()) as server:
-        describe_and_launch(f, server)
-        answers(f, server)
-        refusals(f, server)
-        discard_and_shutdown(f, server)
-    abandoned(work, binary)
-    retained(work, binary)
-    deadline(work, binary)
-    without_grants(work, binary)
-    bad_options(work, binary)
+        for scenario in (describe_and_launch, answers, refusals, discard_and_shutdown):
+            scenario(f, server)
+            completed(index, scenario)
+    for scenario in (abandoned, retained, deadline, without_grants, bad_options):
+        scenario(work, binary)
+        completed(index, scenario)
 
 
 def main():
     check(len(sys.argv) >= 3, "usage: journey.py WORK NOKO...")
-    check_release(check)
+    # The one line the release controls print is judged and not repeated.
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        check_release(check)
+    check(said.getvalue() == scripted.RELEASE_DIAGNOSTIC, "release control diagnostic", said.getvalue())
     work = Path(sys.argv[1]).resolve(strict=True)
     check_exit(work)
-    for binary in sys.argv[2:]:
-        journey(work, Path(binary).resolve(strict=True))
-    print(f"workflow draft journey ok with {len(sys.argv) - 2} noko build(s)")
+    draft_controls.check_drafts(sys.modules[__name__])
+    print("ok journey controls", flush=True)
+    for index, binary in enumerate(sys.argv[2:]):
+        journey(work, Path(binary).resolve(strict=True), index)
+    print(f"workflow draft journey ok with {len(sys.argv) - 2} noko build(s)", flush=True)
 
 
 if __name__ == "__main__":

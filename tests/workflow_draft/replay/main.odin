@@ -1,9 +1,11 @@
 package main
 
 // ITF replay of odin/webeditor/drafts.qnt on the public draft store.
-// Usage: replay TRACE... Each step is performed from `op`, `inSlot`, `inRev`
-// and `inGood` alone. After every step `out` and the state, live flag and
-// revision of both slots are compared. A model revision maps to the production
+// Usage: replay [omit-one] TRACE... Each step is performed from `op`, `inSlot`,
+// `inRev` and `inGood` alone. After every step, the model's init included, `out`
+// and the state, live flag and revision of both slots are compared. A trace
+// counts only when every row was compared; `omit-one` is the gate's control of
+// that count and leaves one comparison of the first trace out. A model revision maps to the production
 // revision seen when it first appeared, and two model revisions never share
 // one. The first divergence prints "MISMATCH <trace> row <n> field <name>" and
 // exits 1. Bad input exits 2.
@@ -77,7 +79,8 @@ judged :: proc(path: string, good: bool, counter: ^int) -> we.Checked {
 	return {state = .Ready if good else .Rejected, document = transmute([]u8)document}
 }
 
-replay :: proc(path: string) {
+// Whether every row was compared. `omitted` is the one row left out, or -1.
+replay :: proc(path: string, omitted: int) -> (complete: bool) {
 	data, read_err := os.read_entire_file(path, context.allocator)
 	if read_err != nil {bad(path, "read")}
 	defer delete(data)
@@ -94,19 +97,20 @@ replay :: proc(path: string) {
 	defer we.draft_store_destroy(&store)
 	seen: [REVISIONS]we.Revision
 	known: [REVISIONS]bool
-	documents, drafts := 0, 0
+	documents, drafts, compared := 0, 0, 0
 
 	for value, row in states {
 		state, ok := value.(json.Object)
 		if !ok {bad(path, "state")}
 		op := text(path, state, "op")
 		if (row == 0) != (op == "init") {bad(path, "op order")}
+		// What the model's init records; every later step replaces it.
+		result := "ok"
 		if row > 0 {
 			slot := number(path, state, "inSlot")
 			expected := "stale"
 			wanted := number(path, state, "inRev")
 			if wanted > 0 && known[wanted] {expected = strings.clone(string(seen[wanted][:]), context.temp_allocator)}
-			result := ""
 			switch op {
 			case "begin":
 				got, room := we.draft_room(&store)
@@ -147,8 +151,9 @@ replay :: proc(path: string) {
 			case:
 				bad(path, "op")
 			}
-			if result != text(path, state, "out") {mismatch(path, row, "out")}
 		}
+		if row == omitted {continue}
+		if result != text(path, state, "out") {mismatch(path, row, "out")}
 		list, is_list := member(path, state, "slots").(json.Array)
 		if !is_list || len(list) != SLOTS {bad(path, "slots")}
 		for entry, i in list {
@@ -172,14 +177,22 @@ replay :: proc(path: string) {
 			}
 			if seen[rev] != d.revision {mismatch(path, row, "rev")}
 		}
+		compared += 1
 	}
+	return compared == len(states)
 }
 
 main :: proc() {
-	if len(os.args) < 2 {
-		fmt.println("usage: replay TRACE...")
+	args := os.args[1:]
+	omit := len(args) > 0 && args[0] == "omit-one"
+	if omit {args = args[1:]}
+	if len(args) == 0 {
+		fmt.println("usage: replay [omit-one] TRACE...")
 		os.exit(2)
 	}
-	for path in os.args[1:] {replay(path)}
-	fmt.printfln("replayed %d traces", len(os.args) - 1)
+	replayed := 0
+	for path, i in args {
+		if replay(path, 0 if omit && i == 0 else -1) {replayed += 1}
+	}
+	fmt.printfln("replayed %d traces", replayed)
 }

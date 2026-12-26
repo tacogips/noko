@@ -56,7 +56,10 @@ def announced_port(fd, suffix=b"", seconds=PROCESS_LIMIT, ready=select.select, r
 
 def read_reply(response, limit=REPLY_BYTES):
     """The whole body: a declared length of at most `limit` bytes, and exactly
-    that many. No read asks for more than one byte past the limit."""
+    that many, without a transfer encoding. No read asks for more than one byte
+    past the limit."""
+    if response.getheader("Transfer-Encoding") is not None:
+        raise AssertionError("configuration reply declares a transfer encoding")
     declared = response.getheader("Content-Length")
     if declared is None or not re.fullmatch(r"[0-9]{1,9}", declared) or int(declared) > limit:
         raise AssertionError("configuration reply declares no length within the limit")

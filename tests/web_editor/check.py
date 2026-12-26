@@ -35,7 +35,21 @@ TESTS = {
 RUNS = ["create", "change", "stale", "staleAsset", "profile", "denied", "interrupt", "capacity",
         "evidence", "failure", "cancel", "isolation", "owner"]
 SEEDS = ["12345", "271828", "31337"]
-VECTORS = 8
+# The Lean #guard rows of `fits` in order: used, incoming, cap, answer. Each is
+# worked out here from used <= cap and incoming <= cap - used.
+FITS_VECTORS = [
+    "0,0,0,true", "10,0,10,true", "9,1,10,true", "10,1,10,false", "11,0,10,false",
+    "18446744073709551614,1,18446744073709551615,true",
+    "18446744073709551615,1,18446744073709551615,false",
+    "1,18446744073709551615,18446744073709551615,false",
+]
+VECTORS = len(FITS_VECTORS)
+# The cases of tests/web_editor/cli.py, in the order it runs them for each binary.
+CLI_CASES = ["journey", "read_only_and_default", "refusals", "capacity"]
+CONSUMER_RECORD = "consumer ok"
+# tests/web_editor/consumer under `refuse-allocation`.
+REFUSED_EXIT = 3
+REFUSED_RECORD = "consumer refused: registry allocation"
 # name -> (source file, production text, mutated text, witness, and the row,
 # field, expected and actual value of its first divergence)
 MUTANTS = {
@@ -71,6 +85,49 @@ def completed(code, text, record):
     return code == 0 and text == record + "\n"
 
 
+def cli_record(binaries):
+    """The whole output of cli.py over `binaries` executables."""
+    return "\n".join(f"ok binary {index} {case}" for index in range(binaries) for case in CLI_CASES)
+
+
+def refused_allocation(code, text):
+    """The consumer without memory: its own exit and line, and no success line."""
+    return code == REFUSED_EXIT and text == REFUSED_RECORD + "\n"
+
+
+def fits_rows(proof):
+    return [",".join(row) for row in re.findall(r"^#guard fits (\d+) (\d+) (\d+) == (true|false)$", proof, re.M)]
+
+
+def read_log(path):
+    """A log as it was written: CR and CRLF are not read as LF."""
+    with path.open("r", encoding="utf-8", errors="replace", newline="") as log:
+        return log.read()
+
+
+def check_transcripts(work):
+    """The record verdicts over bytes in a file, read as `run` reads a log."""
+    cases = []
+    for binaries in (1, 2):
+        record = cli_record(binaries)
+        lines = record.split("\n")
+        clean = "".join(f"{line}\n" for line in lines)
+        cases.append((record, 0, clean, len(lines) == 4 * binaries))
+        refused = ["", "".join(clean.splitlines(keepends=True)[1:]), clean[:-1], clean + "x\n",
+                   clean + f"{lines[-1]}\n", "\n".join([lines[1], lines[0], *lines[2:], ""]),
+                   clean.replace("\n", "\r\n"), clean.replace("\n", "\r", 1)]
+        cases += [(record, 0, text, False) for text in refused]
+        cases.append((record, 1, clean, False))
+    cases += [(CONSUMER_RECORD, 0, CONSUMER_RECORD + "\n", True), (CONSUMER_RECORD, 0, "", False),
+              (CONSUMER_RECORD, 0, CONSUMER_RECORD + "\r\n", False), (CONSUMER_RECORD, 0, CONSUMER_RECORD, False),
+              (CONSUMER_RECORD, 1, CONSUMER_RECORD + "\n", False)]
+    path = work / "transcript.log"
+    for number, (record, code, text, good) in enumerate(cases):
+        path.write_bytes(text.encode())
+        if completed(code, read_log(path), record) != good:
+            sys.exit(f"the gate's transcript control {number} failed")
+
+
 def check_judgments():
     """Both judgments on literal outputs, before anything is compiled."""
     trace = Path("/t/evidence_run.itf.json")
@@ -90,6 +147,20 @@ def check_judgments():
         (0, "replayed 15\n", "replayed 16"), (0, "vectors 7\n", "vectors 8"),
         (0, "replayed 16\nreplayed 16\n", "replayed 16"), (0, "replayed 160\n", "replayed 16"),
         (1, "replayed 16\n", "replayed 16"))]
+    accepted.append(refused_allocation(3, "consumer refused: registry allocation\n"))
+    refused += [refused_allocation(code, text) for code, text in (
+        (0, "consumer refused: registry allocation\n"), (1, "consumer refused: registry allocation\n"),
+        (-11, ""), (3, ""), (3, "consumer ok\n"),
+        (3, "consumer refused: registry allocation\nconsumer failed: invalid release\n"))]
+    # An equal count with a repeated row, a changed operand, two swapped rows or
+    # a changed answer is not the pinned list.
+    guards = ["#guard fits %s %s %s == %s" % tuple(row.split(",")) for row in FITS_VECTORS]
+    accepted.append(fits_rows("\n".join(guards)) == FITS_VECTORS)
+    for changed in ([*guards[:-1], guards[0]],
+                    [*guards[:-1], guards[-1].replace("18446744073709551615 ==", "18446744073709551614 ==")],
+                    [guards[1], guards[0], *guards[2:]],
+                    [guards[0].replace("true", "false"), *guards[1:]]):
+        refused.append(len(changed) != VECTORS or fits_rows("\n".join(changed)) == FITS_VECTORS)
     if not all(accepted) or any(refused):
         sys.exit(f"the gate's own judgments failed: {accepted} {refused}")
 
@@ -103,6 +174,7 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="editor.", dir=run_dir))
     logs = Path(tempfile.mkdtemp(prefix="web-editor-logs.", dir=ROOT / ".raven"))
     print("logs", logs, flush=True)
+    check_transcripts(work)
     counter = [0]
 
     def run(label, command, expect=0, record=None, divergence=None, timeout=1800):
@@ -111,7 +183,7 @@ def main():
         with log.open("x") as output:
             result = subprocess.run([str(c) for c in command], stdout=output, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, timeout=timeout, cwd=ROOT)
-        text = log.read_text(errors="replace")
+        text = read_log(log)
         if divergence is not None:
             good = diverged(result.returncode, text, divergence)
         elif record is not None:
@@ -178,7 +250,10 @@ def main():
     for mode, option in MODES.items():
         run(f"consumer-build-{mode}", ["odin", "build", "tests/web_editor/consumer", "-vet", option,
                                        f"-out:{work}/consumer-{mode}"])
-        run(f"consumer-{mode}", [f"{work}/consumer-{mode}"])
+        run(f"consumer-{mode}", [f"{work}/consumer-{mode}"], record=CONSUMER_RECORD)
+        text = run(f"consumer-refused-{mode}", [f"{work}/consumer-{mode}", "refuse-allocation"], expect=REFUSED_EXIT)
+        if not refused_allocation(REFUSED_EXIT, text):
+            sys.exit(f"the consumer without memory did not refuse as expected in {mode}")
 
     traces = work / "traces"
     traces.mkdir()
@@ -205,10 +280,9 @@ def main():
     replay = work / "replay"
     run("replay-build", ["odin", "build", "tests/web_editor/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses, *seeded], record=f"replayed {len(RUNS) + len(SEEDS)}")
-    vectors = [",".join(row) for row in re.findall(r"^#guard fits (\d+) (\d+) (\d+) == (true|false)$",
-                                                  (ROOT / PROOF).read_text(), re.M)]
-    if len(vectors) != VECTORS:
-        sys.exit("Lean decision vectors are missing")
+    vectors = fits_rows((ROOT / PROOF).read_text())
+    if vectors != FITS_VECTORS:
+        sys.exit("the Lean decision vectors differ from the pinned rows")
     run("replay-vectors", [replay, "vectors", *vectors], record=f"vectors {VECTORS}")
     # The same binary and inputs with one comparison left out: a short record
     # with exit 0, which the full verdict refuses.
@@ -247,7 +321,8 @@ def main():
         binaries.append(work / mode / "noko")
     fixtures = work / "cli"
     fixtures.mkdir()
-    print(run("cli", ["python", "-B", "tests/web_editor/cli.py", fixtures, *binaries]), end="")
+    print(run("cli", ["python", "-B", "tests/web_editor/cli.py", fixtures, *binaries],
+              record=cli_record(len(binaries))), end="")
     print("web-editor gate ok; logs", logs)
 
 

@@ -4,11 +4,13 @@
 Usage: cli.py WORK NOKO... Every HOME, project and record is synthetic and lives
 below WORK. Only loopback is used. Each child is owned, bounded and reaped.
 """
+import contextlib
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
-import select
+import re
 import signal
 import socket
 import subprocess
@@ -17,15 +19,56 @@ import tempfile
 import time
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
+sys.path.append(str(Path(__file__).resolve().parents[1] / "local_web"))
 from owned_server import Owned, check_release  # noqa: E402
+from owner import announced_port, decode_reply  # noqa: E402
+from wire import parse, read_all  # noqa: E402
+from workflow_process import PROCESS_LIMIT  # noqa: E402
+import editor_controls  # noqa: E402
+import scripted  # noqa: E402
 
 CANARY = "CANARY-editor-91ab"
 BASE = "/api/v1/"
+# The largest body the editor serves, and room for the reply's header lines.
+EDITOR_BODY = 2 * 1024 * 1024
+HEADER_BYTES = 64 * 1024
+REPLY_LIMIT = EDITOR_BODY + HEADER_BYTES
 
 
 def check(condition, what):
     if not condition:
         raise AssertionError(what)
+
+
+def operation(path):
+    """The fixed label of a request path: ids that a reply gave are left out."""
+    parts = path.split("/")
+    if parts[:2] in (["workflow-editor", "launches"], ["workflow-editor", "runs"]) and len(parts) > 2:
+        parts[2] = "{id}"
+        if len(parts) > 4:
+            parts[4] = "{execution}"
+    return "/".join(parts)
+
+
+def editor_reply(data, head_only):
+    """(status, header lines, body) of a whole reply: the exact status line, one
+    declared length and no transfer encoding. Only a HEAD reply has no body; its
+    length is that of the body a GET would send."""
+    end = data.find(b"\r\n\r\n", 0, HEADER_BYTES)
+    # A prefix shorter than the bound is only incomplete and `parse` says so.
+    check(end >= 0 or len(data) < HEADER_BYTES, "header too long")
+    status, lines, body = parse(data)
+    fields = [line.partition(":") for line in lines]
+    check(all(separator and name == name.strip() for name, separator, _ in fields), "header line")
+    names = [name.lower() for name, _, _ in fields]
+    check("transfer-encoding" not in names, "transfer encoding")
+    lengths = [value.strip() for name, _, value in fields if name.lower() == "content-length"]
+    check(len(lengths) == 1 and re.fullmatch(r"[0-9]{1,7}", lengths[0]), "one declared length")
+    if head_only:
+        check(body == b"", "HEAD reply carried a body")
+    else:
+        check(int(lengths[0]) == len(body) <= EDITOR_BODY, "complete body")
+    return status, lines, body
 
 
 def workflow(name, first="left", then="right", failing=False):
@@ -76,18 +119,21 @@ class Fixture:
 
 
 class Server:
+    popen = staticmethod(subprocess.Popen)
+    announce = staticmethod(announced_port)
+    connect = staticmethod(socket.create_connection)
+    clock = staticmethod(time.monotonic)
+
     def __init__(self, fixture, *args):
-        self.process = subprocess.Popen([fixture.binary, "serve", "--port", "0", *args], env=fixture.env,
-                                        cwd=fixture.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE)
+        self.process = self.popen([fixture.binary, "serve", "--port", "0", *args], env=fixture.env,
+                                  cwd=fixture.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE)
         self.owned = Owned(self.process, "editor host")
         try:
-            ready, _, _ = select.select([self.process.stdout], [], [], 30)
-            check(ready, "no readiness line")
-            line = os.read(self.process.stdout.fileno(), 256)
-            check(line.startswith(b"http://127.0.0.1:"), "readiness line")
-            self.port = int(line.decode().strip().rsplit(":", 1)[1])
-            self.token = json.loads(self.raw("GET", BASE + "bootstrap", [])[2])["csrfToken"]
+            self.port = self.announce(self.process.stdout.fileno(), seconds=PROCESS_LIMIT)
+            status, _, body = self.raw("GET", BASE + "bootstrap", [])
+            check(status == 200, "bootstrap status")
+            self.token = decode_reply(body)["csrfToken"]
         except BaseException as error:
             self.owned.release(error)
             raise
@@ -100,25 +146,32 @@ class Server:
 
     def stop(self):
         self.process.send_signal(signal.SIGINT)
-        out, err = self.process.communicate(timeout=10)
+        out, err = self.process.communicate(timeout=PROCESS_LIMIT)
         check(self.process.returncode == 0 and out == b"" and err == b"", "clean host exit")
 
+    def open(self):
+        return self.connect(("127.0.0.1", self.port), timeout=30)
+
+    def reply(self, sock, head_only=False):
+        return editor_reply(read_all(sock, REPLY_LIMIT, clock=self.clock), head_only)
+
     def exchange(self, data, finish=False, head_only=False):
-        with socket.create_connection(("127.0.0.1", self.port), timeout=30) as sock:
+        with self.open() as sock:
             sock.sendall(data)
             if finish:
                 sock.shutdown(socket.SHUT_WR)
-            reply = b""
-            while chunk := sock.recv(65536):
-                reply += chunk
-        head, separator, body = reply.partition(b"\r\n\r\n")
-        check(separator, "incomplete response")
-        lines = head.decode("ascii").split("\r\n")
-        if head_only:
-            check(body == b"", "HEAD reply carried a body")
-        else:
-            check(f"Content-Length: {len(body)}" in lines, "complete body")
-        return int(lines[0].split(" ")[1]), lines[1:], body
+            return self.reply(sock, head_only)
+
+    def split_definition(self, head, data, definition):
+        """The request body in pieces; the reply is the whole `definition`."""
+        with self.open() as sock:
+            sock.sendall(head)
+            for at in range(0, len(data), 5):
+                sock.sendall(data[at:at + 5])
+                time.sleep(0.01)
+            status, _, body = self.reply(sock)
+        check(status == 200, f"split body: status {status}, wanted 200")
+        check(definition["workflowId"] == "demo" and decode_reply(body) == definition, "split body: another reply")
 
     def raw(self, method, path, headers, body=None, host=None):
         lines = [f"{method} {path} HTTP/1.1", f"Host: {host or f'127.0.0.1:{self.port}'}", *headers]
@@ -133,15 +186,15 @@ class Server:
     def post(self, path, body, status=200, headers=None):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         got, _, reply = self.raw("POST", BASE + path, self.headers() if headers is None else headers, data)
-        check(got == status, f"POST {path}: {got} {reply} wanted {status}")
+        check(got == status, f"POST {operation(path)}: status {got}, wanted {status}")
         check(CANARY.encode() not in reply, "instruction text leaked")
-        return json.loads(reply)
+        return decode_reply(reply)
 
     def get(self, path, status=200):
         got, _, reply = self.raw("GET", BASE + path, ["X-Noko-Profile: team"])
-        check(got == status, f"GET {path}: {got} {reply} wanted {status}")
+        check(got == status, f"GET {operation(path)}: status {got}, wanted {status}")
         check(CANARY.encode() not in reply, "instruction text leaked")
-        return json.loads(reply)
+        return decode_reply(reply)
 
     def definition(self, source, view, status=200):
         return self.post("workflow-editor/definition", {"sourceId": source, "view": view}, status)
@@ -207,7 +260,7 @@ def journey(work, binary):
         check(launch["state"] == "accepted", "accepted")
         check(server.finish(launch) == "succeeded", "original run")
         path, before = server.evidence(launch)
-        check(path == [("choose", "succeeded"), ("two", "succeeded")], f"otherwise path {path}")
+        check(path == [("choose", "succeeded"), ("two", "succeeded")], "otherwise path")
 
         stale = {"sourceId": "demo", "nodeId": "pick", "expectedRevision": read["revision"],
                  "expectedAssetRevision": read["assetRevision"], "choice": 1}
@@ -228,7 +281,7 @@ def journey(work, binary):
         check(one["sessionId"] != two["sessionId"], "distinct jobs")
         check(server.finish(two) == "succeeded" and server.finish(one) == "succeeded", "edited runs")
         path, run = server.evidence(one)
-        check(path == [("choose", "succeeded"), ("one", "succeeded"), ("tail", "succeeded")], f"equals path {path}")
+        check(path == [("choose", "succeeded"), ("one", "succeeded"), ("tail", "succeeded")], "equals path")
         check(server.evidence(one)[1] == run, "repeated evidence")
         foreign = server.evidence(two)[1]["executions"][0]["executionId"]
         server.get(f"workflow-editor/runs/{one['sessionId']}/steps/{foreign}", 404)
@@ -290,7 +343,8 @@ def refusals(work, binary):
     mount = ["--profile", "team", "--editor-root", str(f.projects), "--editor-write"]
     with Server(f, *mount) as server:
         before = f.snapshot()
-        revision = server.definition("demo", "source")["revision"]
+        definition = server.definition("demo", "source")
+        revision = definition["revision"]
         body = {"sourceId": "demo", "view": "source"}
         path = "workflow-editor/definition"
         server.definition("agent", "source", 400)
@@ -334,12 +388,7 @@ def refusals(work, binary):
         check(server.exchange(fixed + data[:5], finish=True)[0] == 400, "truncated")
         over = (head + f"\r\nContent-Length: {2 * 1024 * 1024 + 1}\r\n\r\n").encode()
         check(server.exchange(over)[0] == 413, "length over cap")
-        with socket.create_connection(("127.0.0.1", server.port), timeout=30) as sock:
-            sock.sendall(fixed)
-            for at in range(0, len(data), 5):
-                sock.sendall(data[at:at + 5])
-                time.sleep(0.01)
-            check(sock.recv(64).startswith(b"HTTP/1.1 200 "), "split body")
+        server.split_definition(fixed, data, definition)
         # A write route requires its mutation checks even without any browser header.
         copy_path = "workflows/sources/demo/editable-copy"
         for bare in ([], ["Content-Type: application/json"]):
@@ -396,10 +445,15 @@ def refusals(work, binary):
 
     for bad in (["--profile", "team", "--editor-root", str(f.projects / "absent")],
                 ["--profile", "absent", "--editor-root", str(f.projects)]):
-        result = subprocess.run([f.binary, "serve", "--port", "0", *bad], env=f.env, cwd=f.root,
-                                stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        result = refused_start(f, bad)
         check(result.returncode == 1 and not result.stdout, f"startup {bad}")
         check(str(f.root).encode() not in result.stderr, "path leaked")
+
+
+def refused_start(f, args, run=subprocess.run):
+    """One `serve` that must end by itself."""
+    return run([f.binary, "serve", "--port", "0", *args], env=f.env, cwd=f.root, stdin=subprocess.DEVNULL,
+               capture_output=True, timeout=PROCESS_LIMIT)
 
 
 def capacity(work, binary):
@@ -418,7 +472,12 @@ def capacity(work, binary):
 
 
 def main():
-    check_release(check)
+    # The one line the release controls print is judged and not repeated.
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        check_release(check)
+    check(said.getvalue() == scripted.RELEASE_DIAGNOSTIC, "release control diagnostic")
+    editor_controls.check_editor(sys.modules[__name__])
     work = Path(sys.argv[1])
     for index, binary in enumerate(sys.argv[2:]):
         for scenario in (journey, read_only_and_default, refusals, capacity):
