@@ -176,18 +176,22 @@ def captured(argv, label, folder, env, cwd, timeout=30, spawn=subprocess.Popen, 
 
 
 def await_line(path, process, limit=30, clock=time.monotonic, sleep=time.sleep):
-    """The first line that process wrote into path, with whatever came with it, or
-    nothing when there was none by limit or by its end."""
+    """The first line that process wrote into path, with whatever came with it.
+    Nothing when there is none, or when it is first seen at or after limit or once
+    the process has ended."""
     deadline = clock() + limit
     while True:
-        ended = process.poll() is not None
         with open(path, "rb") as source:
             data = source.read(257)
+        ended = process.poll() is not None
+        left = deadline - clock()
+        if ended or left <= 0:
+            return b""
         if b"\n" in data:
             return data
-        if ended or len(data) > 256 or clock() >= deadline:
+        if len(data) > 256:
             return b""
-        sleep(0.01)
+        sleep(min(0.01, left))
 
 
 def plan(text="synthetic-first", workflow="report", kind="literal"):
@@ -345,6 +349,7 @@ class Hold:
                 chunk = read(self.process.stdout.fileno(), len(HELD) - len(line))
                 line += chunk
                 check(chunk and HELD.startswith(line), "the lock was not held")
+            check(clock() < deadline, "the lock was not held")
             check(self.process.poll() is None, "the holder ended early")
         except BaseException as error:
             self.released = True
@@ -394,7 +399,7 @@ def read_all(sock, deadline, clock=time.monotonic):
 
 def parse_reply(reply):
     """(status, body) of one reply: whole header fields, one Content-Length that is
-    the body, no transfer coding, and no-store on every status but 404."""
+    the body, no transfer coding, and no-store on every status."""
     head, separator, body = reply.partition(b"\r\n\r\n")
     check(separator, "incomplete response")
     lines = head.split(b"\r\n")
@@ -410,13 +415,12 @@ def parse_reply(reply):
           "truncated response")
     check(b"transfer-encoding" not in fields, "conflicting transfer coding")
     code = int(status.group(1))
-    if code != 404:
-        values = fields.get(b"cache-control", [])
-        # A comma inside a quoted string separates nothing. The host quotes none,
-        # so a quoted value is refused instead of being scanned.
-        check(not any(b'"' in value for value in values), "cacheable response")
-        directives = [part.strip(b" \t").lower() for value in values for part in value.split(b",")]
-        check(b"no-store" in directives, "cacheable response")
+    values = fields.get(b"cache-control", [])
+    # A comma inside a quoted string separates nothing. The host quotes none,
+    # so a quoted value is refused instead of being scanned.
+    check(not any(b'"' in value for value in values), "cacheable response")
+    directives = [part.strip(b" \t").lower() for value in values for part in value.split(b",")]
+    check(b"no-store" in directives, "cacheable response")
     return code, body
 
 
@@ -519,9 +523,10 @@ class Server:
     def cancel_session(self, identity, session, generation, **kw):
         return self.post(f"/{identity}/executions/{session}/cancel", {"generation": str(generation)}, **kw)
 
-    def settle(self, identity, generation, limit=25, sleep=time.sleep):
-        """Polls until the launched session has ended. Nothing is asked, and
-        nothing counts as success, at or after the limit."""
+    def settle(self, identity, generation, session, limit=25, sleep=time.sleep):
+        """Polls until the launched session has ended. Every reply before that
+        names this session. Nothing is asked, and nothing counts as success, at
+        or after the limit."""
         deadline = self.clock() + limit
         while True:
             status, body = self.create(identity, deadline=deadline)
@@ -533,10 +538,17 @@ class Server:
                       f"settled: status {status}, not the open state, {len(body)} bytes")
                 return
             check(got.get("state") in ("running", "cancelling") and
-                  got == state(identity, generation, got["state"], session_id(got.get("sessionId"))),
+                  got == state(identity, generation, got["state"], session),
                   f"poll: status {status}, not a running or cancelling state, {len(body)} bytes")
             sleep(max(0.0, min(0.05, deadline - self.clock())))
             check(self.clock() < deadline, "session never settled")
+
+
+def succeeded_all(world, identity, sessions, text):
+    """Each of the distinct runs of identity has its exact successful report."""
+    check(len(set(sessions)) == len(sessions), "session identity repeated")
+    for session in sessions:
+        world.succeeded(identity, session, text)
 
 
 def state(identity, generation, name, session=None):
@@ -707,7 +719,7 @@ def lifecycle(work, binary, oracle):
         ok(s.act("a", "start", 3, chunked=True), 200, "a", 4, "open")
         first = s.act("a", "runs", 4)
         session = launched(first, "a", 5)
-        s.settle("a", 5)
+        s.settle("a", 5, session)
         w.succeeded("a", session, "synthetic-first")
         # A finished run for the oracle controls of check.py.
         (Path(work) / "oracle-run.json").write_text(json.dumps(
@@ -716,7 +728,8 @@ def lifecycle(work, binary, oracle):
         refused(s.act("a", "runs", 3), 409, "stale_generation")
         second = launched(s.act("a", "runs", 5, chunked=True), "a", 6)
         check(second != session, "session identity repeated")
-        s.settle("a", 6)
+        s.settle("a", 6, second)
+        w.succeeded("a", second, "synthetic-first")
         check(w.run_count("a") == 2 and w.image() == image and w.instance("show", "a") == row,
               "execution rewrote the birth record")
 
@@ -735,14 +748,14 @@ def lifecycle(work, binary, oracle):
             refused(s.cancel_session("a", active, 6), 404, "unknown_execution")
             # An unrelated instance runs while this one is held.
             other = launched(s.act("a", "runs", 6), "a", 7)
-            s.settle("a", 7)
+            s.settle("a", 7, other)
             w.succeeded("a", other, "synthetic-first")
             latched = s.act("b", "cancel", 3, chunked=True)
             ok(latched, 202, "b", 3, "cancelling", active)
             check(s.act("b", "cancel", 3) == latched, "repeat cancel")
             ok(s.cancel_session("b", active, 3), 200, "b", 3, "cancelling", active)
             hold.release()
-            s.settle("b", 3)
+            s.settle("b", 3, active)
         terminal(w.outcome("b", active), "Cancelled")
         check(w.run_count("b") == 1, "durable cancellation")
         check(s.act("b", "cancel", 3) == latched, "receipt after settlement")
@@ -752,20 +765,24 @@ def lifecycle(work, binary, oracle):
             active = launched(s.act("b", "runs", 3), "b", 4)
             ok(s.cancel_session("b", active, 4, chunked=True), 202, "b", 4, "cancelling", active)
             hold.release()
-            s.settle("b", 4)
+            s.settle("b", 4, active)
         terminal(w.outcome("b", active), "Cancelled")
 
         # Held past the wait limit: the session ends without a durable run.
         opened(s, "c")
         with Hold(w, "c"):
-            launched(s.act("c", "runs", 2), "c", 3)
-            s.settle("c", 3)
+            held = launched(s.act("c", "runs", 2), "c", 3)
+            # A second later the session still waits for the owner; one that
+            # gave up at once would show the open state.
+            time.sleep(1)
+            ok(s.create("c"), 200, "c", 3, "running", held)
+            s.settle("c", 3, held)
             check(w.run_count("c") == 0, "a run appeared without ownership")
 
         # A concurrent cancel and run never leaves a signal on a later session.
         refused(s.act("c", "cancel", 3), 409, "not_running")
         after = launched(s.act("c", "runs", 3), "c", 4)
-        s.settle("c", 4)
+        s.settle("c", 4, after)
         w.succeeded("c", after, "synthetic-first")
         s.stop(signal.SIGTERM)
     check(not w.record.exists(), "record left after SIGTERM")
@@ -775,6 +792,7 @@ def lifecycle(work, binary, oracle):
         refused(s.act("a", "runs", 7), 404, "unknown_instance")
         ok(s.create("a"), 200, "a", 1, "stopped")
         check(w.instance("show", "a") == row and w.run_count("a") == 3, "restart changed durable state")
+        succeeded_all(w, "a", (session, second, other), "synthetic-first")
         s.stop()
 
 
@@ -805,7 +823,7 @@ def reload(work, binary, oracle):
         check(s.act("a", "reload", 1) == changed, "repeat reload")
         ok(s.act("a", "start", 2), 200, "a", 3, "open")
         session = launched(s.act("a", "runs", 3), "a", 4)
-        s.settle("a", 4)
+        s.settle("a", 4, session)
         w.succeeded("a", session, "synthetic-second")
         check(w.instance("show", "a") == row, "reload rewrote the row")
         agent = json.dumps({"format": "noko-plan-1", "id": "report", "entryStepId": "s",
@@ -819,7 +837,7 @@ def reload(work, binary, oracle):
         refused(s.act("a", "reload", 4), 500, "definition_unavailable")
         # The old plan still runs after every failed reload.
         session = launched(s.act("a", "runs", 4), "a", 5)
-        s.settle("a", 5)
+        s.settle("a", 5, session)
         w.define(plan("synthetic-second"))
         w.succeeded("a", session, "synthetic-second")
 
@@ -828,7 +846,7 @@ def reload(work, binary, oracle):
         w.define(plan(kind="fail"))
         opened(s, "f")
         session = launched(s.act("f", "runs", 2), "f", 3)
-        s.settle("f", 3)
+        s.settle("f", 3, session)
         terminal(w.outcome("f", session), "Failed")
         s.stop()
 
@@ -836,6 +854,17 @@ def reload(work, binary, oracle):
 def faults(work, binary, oracle):
     w = World(work, binary, oracle, "faults")
     with Server(w) as s:
+        # Another private directory under the store's name is not the store that
+        # was selected at startup.
+        selected, other = w.base / "store-selected", w.base / "store-other"
+        w.store.rename(selected)
+        w.store.mkdir(mode=0o700)
+        w.store.chmod(0o700)
+        refused(s.create("a"), 500, "storage")
+        check(not list(w.store.iterdir()) and not (selected / "instances.img").exists() and
+              not list(w.runs.iterdir()), "a create in another store had effects")
+        w.store.rename(other)
+        selected.rename(w.store)
         w.store.chmod(0o500)
         refused(s.create("a"), 500, "storage")
         w.store.chmod(0o700)
@@ -847,7 +876,7 @@ def faults(work, binary, oracle):
         check(not list(w.runs.iterdir()), "a refused run created a directory")
         ok(s.create("a"), 200, "a", 2, "open")
         session = launched(s.act("a", "runs", 2), "a", 3)
-        s.settle("a", 3)
+        s.settle("a", 3, session)
         w.succeeded("a", session, "synthetic-first")
         w.child("a").chmod(0o500)
         refused(s.act("a", "runs", 3), 500, "storage")
@@ -977,7 +1006,7 @@ def hold_controls(base):
     world = types.SimpleNamespace(oracle="oracle", env={}, base=base, logs=base, child=lambda name: base / name)
     made, make = recording_spools()
 
-    def held(child, chunks=(HELD,), readable=True):
+    def held(child, chunks=(HELD,), readable=True, clock=lambda: 0.0):
         pending = list(chunks)
 
         def read(_, count):
@@ -989,7 +1018,7 @@ def hold_controls(base):
 
         return Hold(world, "control", spawn=lambda *_, **__: child,
                     ready=lambda watched, *_: (watched if readable and pending else [], [], []),
-                    read=read, clock=lambda: 0.0, make=make)
+                    read=read, clock=clock, make=make)
 
     # A split line, then an explicit release followed by the context exit.
     child = Child([0])
@@ -1005,6 +1034,17 @@ def hold_controls(base):
         child = Child([-9])
         error = raised(lambda: held(child, chunks, readable))
         check(type(error) is wanted and child.log == KILLED, f"control {name}: {error!r} {child.log}")
+
+    # The held line counts only before the limit.
+    for at, accepted in ((19.99, True), (20, False), (21, False)):
+        child, ticks = Child([0] if accepted else [-9]), iter([0, 1, at])
+        got = []
+        error = raised(lambda: got.append(held(child, clock=lambda: next(ticks))))
+        if accepted:
+            check(error is None, f"control held before the limit: {error!r}")
+            got[0].release()
+        check(accepted or (type(error) is AssertionError and not got and child.log == KILLED),
+              f"control held at {at}: {error!r} {child.log}")
 
     child = Child([], status=1)
     child.waits = [1]
@@ -1249,8 +1289,15 @@ def read_controls():
     check(parse_reply(reply(ok_line, length, cached)) == (200, b"abcd"), "control: an honest reply was refused")
     check(parse_reply(reply(ok_line, b"content-length: 4\r\n", b"cache-control: private, No-Store\r\n")) ==
           (200, b"abcd"), "control: a field in another spelling was refused")
-    check(parse_reply(reply(b"HTTP/1.1 404 Not Found\r\n", length)) == (404, b"abcd"),
+    missing = b"HTTP/1.1 404 Not Found\r\n"
+    check(parse_reply(reply(missing, length, b"cache-control: No-Store\r\n")) == (404, b"abcd"),
           "control: a genuine 404 was refused")
+    for body in (b'{"error":"unknown_instance"}', API_404):
+        sized = missing + b"Content-Length: %d\r\n" % len(body)
+        check(parse_reply(sized + cached + b"\r\n" + body) == (404, body), "control: a genuine 404 was refused")
+        for name, field in (("omitted", b""), ("quoted", b'Cache-Control: "no-store"\r\n')):
+            check(str(raised(lambda: parse_reply(sized + field + b"\r\n" + body))) == "cacheable response",
+                  f"control {name} directive on a 404: the reply passed")
     for name, damaged, wanted in (
             ("other field", reply(ok_line, length, b"X-Cache-Control: no-store\r\n"), "cacheable response"),
             ("other directive", reply(ok_line, length, b"Cache-Control: no-storex\r\n"), "cacheable response"),
@@ -1303,6 +1350,30 @@ def report_controls():
               f"control {name}: the report passed")
 
 
+def outcome_controls():
+    """A lost or damaged report of the second of three runs, at its completion and
+    only after a restart."""
+    text = "synthetic-first"
+    good = {"cause": "Succeeded", "sink_size": str(len(text)), "sink": hashlib.sha256(text.encode()).hexdigest(),
+            "definition_matches": "true", "policy_matches": "true"}
+    sessions = ("1", "2", "3")
+    outcomes = {session: good for session in sessions}
+    double = types.SimpleNamespace(outcome=lambda _, session: outcomes[session])
+    double.succeeded = lambda identity, session, wanted: World.succeeded(double, identity, session, wanted)
+    check(raised(lambda: succeeded_all(double, "a", sessions, text)) is None, "control: three successes")
+    for name, damaged in (("lost", {"missing": ""}), ("size", {**good, "sink_size": "0"}),
+                          ("digest", {**good, "sink": EMPTY_SINK}),
+                          ("definition", {**good, "definition_matches": "false"}),
+                          ("policy", {**good, "policy_matches": "false"})):
+        outcomes["2"] = damaged
+        for label, action in (("completion", lambda: double.succeeded("a", "2", text)),
+                              ("restart", lambda: succeeded_all(double, "a", sessions, text))):
+            check(isinstance(raised(action), AssertionError), f"control {name} second run at {label}: passed")
+    outcomes["2"] = good
+    check(isinstance(raised(lambda: succeeded_all(double, "a", ("1", "2", "2"), text)), AssertionError),
+          "control: a repeated session passed")
+
+
 def bootstrap_controls(base):
     world = types.SimpleNamespace(binary="noko", store=base, base=base, logs=base, write_env=dict)
     token = "c0ffee11" * 8
@@ -1338,6 +1409,44 @@ def bootstrap_controls(base):
         check(wire.sent.startswith(b"GET ") and b"POST" not in wire.sent, f"control bootstrap {name}: a write")
         check("c0ffee11" not in told(error).lower(), f"control bootstrap {name}: the token was told")
 
+    # The readiness line counts only before the limit and from a running host.
+    def ready_at(at, child):
+        ticks, connects, slept = iter([0, at]), [], []
+        head = f"HTTP/1.1 200 S\r\nContent-Length: {len(document())}\r\nCache-Control: no-store\r\n\r\n"
+        wire = Wire([head.encode() + document()])
+
+        def spawn(*_, stdout, **__):
+            stdout.write(line)
+            stdout.flush()
+            return child
+
+        def connect(*_, **__):
+            connects.append(True)
+            return wire
+
+        got = []
+        error = raised(lambda: got.append(Server(
+            world, spawn=spawn, connect=connect,
+            ready=lambda path, process: await_line(path, process, clock=lambda: next(ticks), sleep=slept.append))))
+        return connects, got, error
+
+    child = Child([-9], piped=False, streams=False)
+    connects, got, error = ready_at(29.999, child)
+    check(error is None and len(connects) == 1, f"control ready just before the limit: {error!r}")
+    got[0].kill()
+    for name, at, child, log in (("at the limit", 30, Child([-9], piped=False, streams=False), ["kill", "wait"]),
+                                 ("after the limit", 31, Child([-9], piped=False, streams=False), ["kill", "wait"]),
+                                 ("exited", 1, Child([1], status=1, piped=False, streams=False), ["wait"])):
+        connects, got, error = ready_at(at, child)
+        check(str(error) == "no readiness line" and not connects and not got and child.log == log,
+              f"control ready {name}: {error!r} {child.log}")
+
+    # An empty stream is asked again, after no more than what is left.
+    silent, ticks, slept = base / "silent", iter([0, 29.995, 30]), []
+    silent.write_bytes(b"")
+    check(await_line(silent, Child([]), clock=lambda: next(ticks), sleep=slept.append) == b"" and
+          len(slept) == 1 and 0 < slept[0] < 0.006, f"control bounded readiness sleep: {slept}")
+
 
 def reply_controls():
     """Duplicate keys, session bounds, polling and what a mismatch tells, over
@@ -1368,7 +1477,7 @@ def reply_controls():
             return status, pending.pop(0)
 
         server = types.SimpleNamespace(create=create, clock=lambda: next(ticks))
-        error = raised(lambda: Server.settle(server, "a", 5, sleep=slept.append))
+        error = raised(lambda: Server.settle(server, "a", 5, top, sleep=slept.append))
         return asked, slept, error
 
     asked, slept, error = poll([running(), running(name="cancelling"), opened], [0, 1, 1, 2, 3, 3, 4, 5])
@@ -1384,6 +1493,16 @@ def reply_controls():
         check(str(error) == "session never settled" and len(asked) == 1, f"control {name}: {error!r} {asked}")
     asked, slept, error = poll([running(), opened], [0, 1, 24.99, 25])
     check(len(slept) == 1 and 0 < slept[0] < 0.011 and len(asked) == 1, f"control bounded sleep: {slept}")
+
+    # An active reply names the accepted session, on the first poll and on every
+    # later one; a refusal comes before another poll.
+    for name, bodies, polls in (("wrong first", [running("8"), opened], 1),
+                                ("switched", [running(), running("8", name="cancelling"), opened], 2)):
+        asked, slept, error = poll(bodies, [0, 1, 1, 2, 3, 3, 4, 5])
+        check(type(error) is AssertionError and "not a running or cancelling" in str(error) and len(asked) == polls,
+              f"control poll {name}: {error!r} {len(asked)}")
+    asked, slept, error = poll([opened], [0, 1])
+    check(error is None and len(asked) == 1 and not slept, f"control immediate open: {error!r}")
 
     # A mismatched reply is told by its status and size, never by its content.
     extra = opened[:-1] + b',"x":"' + CANARY.encode() + b'"}'
@@ -1486,6 +1605,7 @@ def self_test(work):
     hold_controls(base)
     server_controls(base)
     bootstrap_controls(base)
+    outcome_controls()
     capture_controls(base)
     reply_controls()
     read_controls()

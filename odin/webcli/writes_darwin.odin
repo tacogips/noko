@@ -66,6 +66,8 @@ Writer :: struct {
 	at:           Locations,
 	allocator:    mem.Allocator,
 	definition:   Id, // the pinned parent directory of the definition
+	// The store directory selected at startup. A create is refused elsewhere.
+	root_pin:     ins.Root_Pin,
 	runs:         Id,
 	runs_fd:      i32,
 	entries:      [MAX_TARGETS]Entry,
@@ -96,9 +98,7 @@ writer_open :: proc(at: Locations, allocator: mem.Allocator) -> ^Writer {
 	if _, owned := private_dir(runs_fd); !owned {return nil}
 	// runstore owns the ACL and local volume rules. This probe creates nothing.
 	probe: store.Owner
-	token, status := store.acquire_existing(&probe, runs_fd, runs.device, runs.inode)
-	if status.reason == .None {_ = store.close(&probe, token)}
-	if status.reason != .None && status.reason != .Missing && status.reason != .Busy {return nil}
+	if !probe_runs(&probe, runs_fd, runs, store.acquire_existing, store.close) {return nil}
 	source, readable := read_definition(at.definition, chain_last(&definition_chain), allocator)
 	if !readable {return nil}
 	delete(source, allocator)
@@ -106,8 +106,30 @@ writer_open :: proc(at: Locations, allocator: mem.Allocator) -> ^Writer {
 	if err != nil {return nil}
 	w.at, w.allocator = at, allocator
 	w.definition, w.runs, w.runs_fd = chain_last(&definition_chain), runs, runs_fd
+	selected := chain_last(&store_chain)
+	w.root_pin = {selected.device, selected.inode}
 	keep = true
 	return w
+}
+
+@(private)
+Probe_Acquire :: #type proc(out: ^store.Owner, root_fd: i32, device, inode: u64) -> (u64, store.Status)
+@(private)
+Probe_Close :: #type proc(owner: ^store.Owner, token: u64) -> store.Status
+
+// Whether writes may be enabled over the run root. A missing lock or a busy
+// one is admissible and leaves nothing to close. An acquired owner is closed
+// once, and a release that fails refuses the root.
+@(private)
+probe_runs :: proc(
+	probe: ^store.Owner, root_fd: i32, id: Id, acquire: Probe_Acquire, release: Probe_Close,
+) -> bool {
+	token, status := acquire(probe, root_fd, id.device, id.inode)
+	#partial switch status.reason {
+	case .None: return release(probe, token).reason == .None
+	case .Missing, .Busy: return true
+	}
+	return false
 }
 
 @(private)
@@ -289,6 +311,7 @@ create :: proc(w: ^Writer, request: ^wa.Request, out: []u8) -> (status: int, bod
 		workflow = workflow,
 		display_name = identity,
 		definition = w.at.definition,
+		pin = &w.root_pin, // read by execute before it returns
 	}, w.allocator)
 	defer ins.result_release(&result)
 	pin: Pin

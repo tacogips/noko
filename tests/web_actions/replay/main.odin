@@ -323,12 +323,15 @@ replay :: proc(path: string) {
 // generation,change,expected rows of the Lean #guard list.
 vectors :: proc(rows: []string) {
 	for row in rows {
-		parts := strings.split(row, ",")
-		if len(parts) != 3 {fail("DECODE vector", row)}
-		generation, generation_ok := strconv.parse_u64_maybe_prefixed(parts[0])
-		change, change_ok := strconv.parse_u64_maybe_prefixed(parts[1])
+		// The three fields are borrowed from row. A further comma stays in the
+		// last one, which then is no Boolean.
+		first, one, rest := strings.partition(row, ",")
+		second, two, expected := strings.partition(rest, ",")
+		if one == "" || two == "" || (expected != "true" && expected != "false") {fail("DECODE vector", row)}
+		generation, generation_ok := strconv.parse_u64_maybe_prefixed(first)
+		change, change_ok := strconv.parse_u64_maybe_prefixed(second)
 		if !generation_ok || !change_ok {fail("DECODE vector", row)}
-		if wa.version_fits(generation, change) != (parts[2] == "true") {fail("MISMATCH vector", row)}
+		if wa.version_fits(generation, change) != (expected == "true") {fail("MISMATCH vector", row)}
 	}
 	fmt.println("vectors", len(rows))
 }

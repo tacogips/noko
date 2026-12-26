@@ -142,11 +142,17 @@ child `i-<hex>`, where hex is SHA-256 of the length-prefixed scope, profile and
 identity. Create it 0700 with `mkdirat`, open it without following links, check
 owner, mode and type, and pass its descriptor, device and inode to
 `runstore.acquire`, which rechecks privacy. Pin the run root's device and inode
-at startup and recheck before every child open. Never delete run data.
+at startup and recheck before every child open. Never delete run data. Startup
+also refuses the run root when releasing its probe of the root owner fails.
+
+The `--store` directory selected at startup is pinned too. A create is refused
+with 500 `storage`, before any lock or write, when the directory then under that
+path is another one. The later row reads are not yet bound to that identity.
 
 `acquire` runs on the session thread. `Busy` is retried up to a fixed 10 s,
-also while cancel is latched, so a cancellation can still be recorded. On
-expiry the session ends unavailable with no durable run. `Unknown_Commit`
+also while cancel is latched, so a cancellation can still be recorded. No retry
+starts at or after the limit and an owner that arrives late is released unused.
+On expiry the session ends unavailable with no durable run. `Unknown_Commit`
 freezes that instance (500) until restart. A nonterminal run left by a crash is
 never resumed.
 
@@ -244,7 +250,9 @@ copy of the proof, refuses replay inputs outside the model, and runs
 faults over one finished run of the HTTP journey. The oracle's running form is
 forced by a fault, not produced by an unfinished journal, and so is its refused
 result read. Failure messages give statuses, byte counts and the private log
-paths, never reply or report bytes.
+paths, never reply or report bytes, and a failed direct oracle stage shows no
+tail of its log. Every reply the journey reads, a 404 included, needs a bare
+`no-store` directive.
 
 * The live plan is held as owned source bytes and digests. Each session
   compiles its own copy before its thread starts, so no compiled plan is kept

@@ -12,7 +12,8 @@ package main
 // only after all of them were released, the allocation tracker was destroyed and
 // it had seen no live allocation and no bad free. NAME is one of
 // read-interrupted, read-failed, lock-close, directory-close, replay,
-// result-read, running and allocation. A fault mode records its releases and the
+// result-read, running and allocation, or several but the last joined by `+`.
+// A failed close is told beside the first failure, once each. A fault mode records its releases and the
 // end of the tracker on stderr. `allocation` repeats a read with every
 // allocation refused in turn.
 
@@ -30,7 +31,6 @@ import rs "../../../odin/runstate"
 import store "../../../odin/runstore"
 
 Fault :: enum {
-	None,
 	Read_Interrupted, // the first read of the held input is interrupted, the next is the end
 	Read_Failed,
 	Lock_Close, // closing the runstore owner reports a failure
@@ -42,15 +42,18 @@ Fault :: enum {
 }
 
 Control :: struct {
-	fault:        Fault,
+	faults:       bit_set[Fault],
 	reads:        int,
 	asked_result: bool, // the result reader was called
+	// Failed cleanups. Each is reported beside the first failure.
+	lock_close_failed, directory_close_failed: bool,
 }
 
-// Refuses the fail_at-th request for memory and counts every request.
+// Refuses the fail_at-th request for memory, counts every request and records
+// each one that it refused.
 Failing :: struct {
-	backing:        mem.Allocator,
-	count, fail_at: int,
+	backing:              mem.Allocator,
+	count, fail_at, hits: int,
 }
 
 failing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
@@ -58,13 +61,16 @@ failing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: in
 	#partial switch mode {
 	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
 		f.count += 1
-		if f.count == f.fail_at {return nil, .Out_Of_Memory}
+		if f.count == f.fail_at {
+			f.hits += 1
+			return nil, .Out_Of_Memory
+		}
 	}
 	return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
 recording :: proc(c: ^Control) -> bool {
-	return c.fault != .None && c.fault != .Allocation
+	return c.faults != {} && .Allocation not_in c.faults
 }
 
 released :: proc(c: ^Control, what: string) {
@@ -84,24 +90,21 @@ open_directory :: proc(path: string) -> (fd: i32, name: cstring, failure: string
 }
 
 // Releases the descriptor and then the name. The descriptor is never closed twice.
-close_directory :: proc(c: ^Control, fd: i32, name: cstring) -> (failure: string) {
+close_directory :: proc(c: ^Control, fd: i32, name: cstring) {
 	closed := posix.close(posix.FD(fd)) == .OK
 	released(c, "directory")
 	delete(name)
 	released(c, "name")
-	if !closed || c.fault == .Directory_Close {return "directory close"}
-	return ""
+	if !closed || .Directory_Close in c.faults {c.directory_close_failed = true}
 }
 
 read_input :: proc(c: ^Control, buffer: []u8) -> (int, posix.Errno) {
 	c.reads += 1
-	#partial switch c.fault {
-	case .Read_Interrupted:
+	if .Read_Interrupted in c.faults {
 		if c.reads == 1 {return -1, .EINTR}
 		return 0, .NONE
-	case .Read_Failed:
-		return -1, .EIO
 	}
+	if .Read_Failed in c.faults {return -1, .EIO}
 	n := posix.read(posix.FD(0), raw_data(buffer), uint(len(buffer)))
 	if n < 0 {return -1, posix.errno()}
 	return int(n), .NONE
@@ -133,7 +136,7 @@ hold_lock :: proc(c: ^Control, fd: i32) -> (failure: string) {
 	failure = wait_for_end(c)
 	closed := store.close(&owner, token)
 	released(c, "lock")
-	if failure == "" && (closed.reason != .None || c.fault == .Lock_Close) {failure = "lock close"}
+	if closed.reason != .None || .Lock_Close in c.faults {c.lock_close_failed = true}
 	return
 }
 
@@ -141,8 +144,8 @@ hold :: proc(c: ^Control, path: string) -> string {
 	fd, name, failure := open_directory(path)
 	if failure != "" {return failure}
 	held := hold_lock(c, fd)
-	closing := close_directory(c, fd, name)
-	return held if held != "" else closing
+	close_directory(c, fd, name)
+	return held
 }
 
 // A compute run stores no result, so replay must never ask for one. The refusal
@@ -197,8 +200,8 @@ read_run :: proc(c: ^Control, fd: i32, id: u64, definition: string, out: ^string
 	}
 	if a_err != nil || b_err != nil {return "allocation"}
 	digest := summary.digest
-	if c.fault == .Replay {digest[0] ~= 0xff}
-	if c.fault == .Result_Read {
+	if .Replay in c.faults {digest[0] ~= 0xff}
+	if .Result_Read in c.faults {
 		_, _ = no_results(c, {}, {}, nil)
 	}
 	// head borrows a or b. Its values are copied into out before they are freed.
@@ -206,7 +209,7 @@ read_run :: proc(c: ^Control, fd: i32, id: u64, definition: string, out: ^string
 	if c.asked_result {return "result read"}
 	if replayed.reason != .None {return "replay"}
 	terminal, ended := rs.terminal_view(head)
-	if !ended || c.fault == .Running {
+	if !ended || .Running in c.faults {
 		fmt.sbprintln(out, "running")
 		return ""
 	}
@@ -232,16 +235,18 @@ read :: proc(c: ^Control, path, id_text, definition: string, out: ^strings.Build
 	fd, name, failure := open_directory(path)
 	if failure != "" {return failure}
 	done := read_run(c, fd, id, definition, out)
-	closing := close_directory(c, fd, name)
-	return done if done != "" else closing
+	close_directory(c, fd, name)
+	return done
 }
 
 // One clean read counts the requests for memory. Each of them is then refused
-// in a run of its own, which must fail or give the clean report.
+// in a run of its own, which must fail or give the clean report. A row tells how
+// often its request was in fact refused. A failed close is not a refusal: it
+// stays in c and fails the whole run.
 sweep :: proc(c: ^Control, args: []string, failing: ^Failing, track: ^mem.Tracking_Allocator) -> string {
 	clean_data, data: [512]u8
 	clean := strings.builder_from_bytes(clean_data[:])
-	failing.count, failing.fail_at = 0, 0
+	failing.count, failing.fail_at, failing.hits = 0, 0, 0
 	if failure := read(c, args[0], args[1], args[2], &clean); failure != "" {return failure}
 	if len(track.allocation_map) != 0 {return "outstanding allocations"}
 	if len(track.bad_free_array) != 0 {return "bad free"}
@@ -249,45 +254,61 @@ sweep :: proc(c: ^Control, args: []string, failing: ^Failing, track: ^mem.Tracki
 	fmt.println("allocations", total)
 	for at in 1 ..= total {
 		out := strings.builder_from_bytes(data[:])
-		failing.count, failing.fail_at = 0, at
+		failing.count, failing.fail_at, failing.hits = 0, at, 0
 		failure := read(c, args[0], args[1], args[2], &out)
 		failing.fail_at = 0
 		outcome := "refused"
 		if failure == "" {
 			outcome = "reported" if strings.to_string(out) == strings.to_string(clean) else "differs"
 		}
-		fmt.println("allocation", at, outcome, "outstanding", len(track.allocation_map), "bad", len(track.bad_free_array))
+		fmt.println("allocation", at, outcome, "hits", failing.hits, "outstanding", len(track.allocation_map), "bad", len(track.bad_free_array))
 	}
 	return ""
 }
 
-fault_named :: proc(name: string) -> Fault {
+fault_named :: proc(name: string) -> (Fault, bool) {
 	switch name {
-	case "read-interrupted": return .Read_Interrupted
-	case "read-failed": return .Read_Failed
-	case "lock-close": return .Lock_Close
-	case "directory-close": return .Directory_Close
-	case "replay": return .Replay
-	case "result-read": return .Result_Read
-	case "running": return .Running
-	case "allocation": return .Allocation
+	case "read-interrupted": return .Read_Interrupted, true
+	case "read-failed": return .Read_Failed, true
+	case "lock-close": return .Lock_Close, true
+	case "directory-close": return .Directory_Close, true
+	case "replay": return .Replay, true
+	case "result-read": return .Result_Read, true
+	case "running": return .Running, true
+	case "allocation": return .Allocation, true
 	}
-	return .None
+	return nil, false
+}
+
+// The `+` separated names, or nothing when one is unknown or the allocation
+// sweep is combined with another.
+faults_named :: proc(names: string) -> (faults: bit_set[Fault], ok: bool) {
+	rest := names
+	for {
+		name, separator, tail := strings.partition(rest, "+")
+		fault := fault_named(name) or_return
+		faults += {fault}
+		if separator == "" {break}
+		rest = tail
+	}
+	if .Allocation in faults && card(faults) != 1 {return {}, false}
+	return faults, true
 }
 
 // Runs the command that the arguments name. A read report is left in out.
 command :: proc(c: ^Control, failing: ^Failing, track: ^mem.Tracking_Allocator, out: ^strings.Builder) -> string {
 	args := os.args[1:]
 	if len(args) >= 2 && args[0] == "fault" {
-		c.fault = fault_named(args[1])
-		if c.fault == .None {args = nil} else {args = args[2:]}
+		named: bool
+		c.faults, named = faults_named(args[1])
+		args = args[2:] if named else nil
 	}
 	switch {
-	case c.fault == .Allocation && len(args) == 4 && args[0] == "read":
+	case .Allocation in c.faults && len(args) == 4 && args[0] == "read":
 		return sweep(c, args[1:], failing, track)
-	case c.fault != .Allocation && len(args) == 2 && args[0] == "hold":
+	case .Allocation not_in c.faults && len(args) == 2 && args[0] == "hold":
 		return hold(c, args[1])
-	case c.fault != .Allocation && len(args) == 4 && args[0] == "read":
+	case .Allocation not_in c.faults && len(args) == 4 && args[0] == "read":
 		return read(c, args[1], args[2], args[3], out)
 	}
 	return "usage"
@@ -316,11 +337,14 @@ run :: proc(out: ^strings.Builder) -> bool {
 		fmt.eprintln("outstanding", outstanding, "bad", bad)
 		fmt.eprintln("tracker destroyed")
 	}
-	// The first failure stays, and a failed cleanup is reported beside it.
+	// The first failure stays, and each failed cleanup is reported beside it.
 	if failure != "" {fmt.eprintln("oracle:", failure)}
+	if control.lock_close_failed {fmt.eprintln("oracle: lock close")}
+	if control.directory_close_failed {fmt.eprintln("oracle: directory close")}
 	if outstanding != 0 {fmt.eprintln("oracle: outstanding allocations", outstanding)}
 	if bad != 0 {fmt.eprintln("oracle: bad frees", bad)}
-	return failure == "" && outstanding == 0 && bad == 0
+	closed := !control.lock_close_failed && !control.directory_close_failed
+	return failure == "" && closed && outstanding == 0 && bad == 0
 }
 
 main :: proc() {

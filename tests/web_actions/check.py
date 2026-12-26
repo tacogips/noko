@@ -64,6 +64,7 @@ TESTS = {
                "session_allocation_failures_release_everything",
                "editor_options_need_an_explicit_root_and_profile",
                "configuration_grant_needs_one_absolute_root",
+               "session_lock_wait_stops_at_its_limit", "run_root_probe_refuses_a_failed_release",
                "webcli_catalog_registry_flags_need_the_catalog_and_pair_the_project"],
 }
 RUNS = ["create", "action", "launch", "cancel", "cancelSession", "reload", "cancelFirst", "staleCompletion",
@@ -314,13 +315,15 @@ def watch_group(group, until, problems, attempt, killpg, clock, sleep):
 
 
 def run_stage(label, command, log, *, fails=False, code=0, timeout=1800, report=False,
-              spawn=subprocess.Popen, opener=open, read=read_report, tail=read_tail, record=print,
+              private=False, spawn=subprocess.Popen, opener=open, read=read_report, tail=read_tail, record=print,
+              size=os.path.getsize,
               killpg=os.killpg, clock=time.monotonic, sleep=time.sleep, signals=signal):
     """One command with its whole output in log, in a process group of its own,
     so that what it started can be ended with it. The group is signalled only
     while its leader is known not to be reaped, after a timeout or a stop. After
     that its id may name another job, so it is only watched. The record names the
-    exit, or says that none was confirmed, and the log on every path. Only a
+    exit, or says that none was confirmed, and the log on every path. A failed
+    private stage tells the size of its output instead of its tail. Only a
     report is read back, and only an unbroken stage with a confirmed exit and a
     group seen gone can pass."""
     log = Path(log).absolute()
@@ -401,6 +404,10 @@ def run_stage(label, command, log, *, fails=False, code=0, timeout=1800, report=
         if interrupted:
             raise interrupted[0]
         if not good:
+            if private:
+                _, length = attempt(lambda: size(log))
+                record(f"{label}: {length} bytes of output kept in {log}", flush=True)
+                raise SystemExit(1)
             _, data = attempt(lambda: tail(log))
             if data is not None:
                 record(data.decode(errors="replace"), flush=True)
@@ -546,17 +553,18 @@ def stage_controls():
 
         def tail(_):
             reads.append("tail")
-            return b"the end"
+            return b"the end synthetic-canary"
 
         def record(line, **_):
             lines.append(line)
             world.reach("record")
 
         value = None
+        world.lines = lines
         try:
             value = run_stage("control", ["child"], where, spawn=spawn, opener=opener, read=read,
-                              tail=tail, record=record, killpg=world.killpg, clock=world.clock,
-                              sleep=world.sleep, signals=world, **options)
+                              tail=tail, record=record, size=lambda _: log.size, killpg=world.killpg,
+                              clock=world.clock, sleep=world.sleep, signals=world, **options)
         except BaseException as caught:
             world.error = caught
         terminal = [line for line in lines if line.startswith(("ok  ", "FAIL"))]
@@ -587,6 +595,13 @@ def stage_controls():
     expect("report", stage([0], data=b"r\n", report=True), "r\n", none, ["report"], passed)
     expect("expected failure", stage([1], fails=True), None, none, [], "ok   control: exit 1")
     expect("expected code", stage([1], code=1), None, none, [], "ok   control: exit 1")
+    # A private stage with an unexpected exit reads nothing back.
+    world = expect("private failure", stage([1], report=True, private=True), None, SystemExit, [],
+                   "FAIL control: exit 1")
+    # The double's command writes 100 000 lines of eight bytes.
+    kept = f"control: 800000 bytes of output kept in {where}"
+    if world.lines[1:] != [kept] or any("synthetic-canary" in line for line in world.lines):
+        sys.exit(f"control stage private failure: {world.lines}")
     expect("other code", stage([0], code=1), None, SystemExit, ["tail"], "FAIL control: exit 0")
     expect("refusal ended by a signal", stage([-6], code=1, report=True), None, SystemExit, ["tail"],
            "FAIL control: exit -6")
@@ -679,14 +694,23 @@ def suite_problems(declared, names):
     return [f"missing {sorted(set(names) - set(declared))}, unlisted {sorted(set(declared) - set(names))}"]
 
 
+# Every line that says something about the outcome of a test run, whole or not.
+SUMMARY = re.compile(r"^\s*Finish|tests? (?:was|were) (?:successful|left)|(?:All tests|The test) (?:were|was|failed)|"
+                     r"\d+ tests? failed")
+# A duration as core:fmt prints it.
+DURATION = r"(?:0s|\d+(?:\.\d+)?(?:ns|µs|ms)|(?:(?:\d+h)?\d+m)?\d+(?:\.\d+)?s)"
+
+
 def finished_problems(text, count):
-    """One whole runner summary that says every one of count tests passed."""
+    """One whole runner summary that says every one of count tests passed, and no
+    other or partial one."""
     text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
-    verdict = "The test was successful." if count == 1 else "All tests were successful."
-    summaries = re.findall(r"^Finished (\d+) tests? in [^\n]*?\. ([^\n]*)$", text, re.M)
-    if summaries == [(str(count), verdict)] and "No test found for the name" not in text:
+    verdict = (f"1 test in {DURATION}\\. The test was successful\\." if count == 1
+               else f"{count} tests in {DURATION}\\. All tests were successful\\.")
+    said = [line.rstrip("\r") for line in text.split("\n") if SUMMARY.search(line)]
+    if len(said) == 1 and re.fullmatch("Finished " + verdict, said[0]) and "No test found for the name" not in text:
         return []
-    return [f"no summary of {count} passed tests: {summaries}"]
+    return [f"no single summary of {count} passed tests: {said}"]
 
 
 def replay_problems(text, traces):
@@ -863,24 +887,34 @@ def releases(*names):
 READ_RELEASES = ("workspace", "workspace", "owner", "plan", "source", "directory", "name")
 
 
-def held_report(reads, failure=None):
-    """The whole output of a faulted hold: one release of each handle, and the
-    failure when there is one."""
-    end = f"oracle: {failure}\n" if failure else ""
+def held_report(reads, *failures):
+    """The whole output of a faulted hold: one release of each handle, and each
+    failure."""
+    end = "".join(f"oracle: {failure}\n" for failure in failures)
     return f"held\nreads {reads}\n" + releases("lock", "directory", "name") + end
 
 
-def sweep_problems(text):
-    """Every refused allocation ends with nothing outstanding, no bad free and no
-    report that differs from the clean one."""
+def private_difference(what, text, code, log):
+    """What a differing oracle output is told as: its size and where it is, never
+    its content."""
+    return [f"{what}: exit {code}, output of {len(text.encode())} bytes differs, log {log}"]
+
+
+def oracle_problems(label, text, wanted, code=0, log=None):
+    return [] if text == wanted else private_difference(f"{label}, wanted {wanted!r}", text, code, log)
+
+
+def sweep_problems(text, log=None):
+    """Every row had exactly its one allocation refused, and ended with nothing
+    outstanding, no bad free and no report that differs from the clean one."""
     lines = text.splitlines()
     head = re.fullmatch(r"allocations (\d+)", lines[0]) if lines else None
     if not head or len(lines) != int(head[1]) + 1:
-        return [f"allocation report differs: {text[-2000:]!r}"]
-    rows = [re.fullmatch(rf"allocation {at} (refused|reported) outstanding 0 bad 0", line)
+        return private_difference("oracle-allocation", text, 0, log)
+    rows = [re.fullmatch(rf"allocation {at} (refused|reported) hits 1 outstanding 0 bad 0", line)
             for at, line in enumerate(lines[1:], 1)]
     if not all(rows):
-        return [f"allocation report differs: {text[-2000:]!r}"]
+        return private_difference("oracle-allocation", text, 0, log)
     # The name, the definition and both workspaces cannot be done without.
     refused = [row[1] for row in rows].count("refused")
     return [] if refused >= 4 and rows[0][1] == "refused" else [f"only {refused} allocations were refused"]
@@ -921,11 +955,21 @@ def self_test():
     names = ["a", "b", "c"]
     expect("tests", suite_problems(["c", "a", "b"], names),
            {"omission": suite_problems(["a", "b"], names), "substitution": suite_problems(["a", "b", "d"], names)})
-    done = "Finished 8 tests in 1.5ms. All tests were successful.\n"
-    expect("summary", finished_problems(done, 8),
-           {"cut": finished_problems("Finished 8 tests in 1.5ms.", 8), "silence": finished_problems("", 8),
-            "seven": finished_problems(done.replace("8", "7"), 8),
-            "unknown name": finished_problems('No test found for the name: "x"\n' + done, 8)})
+    for count in (len(TESTS["webactions"]), 8, len(TESTS["webcli"])):
+        done = f"Finished {count} tests in 1.5ms. All tests were successful.\n"
+        for duration in ("850µs", "12.345s", "1m2.5s"):
+            require_clean(finished_problems(done.replace("1.5ms", duration), count))
+        require_clean(finished_problems("\x1b[32m" + done, count))
+        partial = f"Finished {count} tests in 1."
+        expect("summary", finished_problems(done, count),
+               {"cut": finished_problems(done.split(" All")[0], count), "silence": finished_problems("", count),
+                "other count": finished_problems(done.replace(f" {count} ", f" {count - 1} "), count),
+                "cut before": finished_problems(partial + "\n" + done, count),
+                "cut after": finished_problems(done + partial, count),
+                "two verdicts": finished_problems(done + done, count),
+                "contradiction": finished_problems(done + "1 test failed.\n", count),
+                "junk duration": finished_problems(done.replace("1.5ms", "soon"), count),
+                "unknown name": finished_problems('No test found for the name: "x"\n' + done, count)})
     traces = [("a.itf.json", 3), ("b.itf.json", 4)]
     first, second = "replayed 3 states a.itf.json\n", "replayed 4 states b.itf.json\n"
     expect("replay", replay_problems(first + second, traces),
@@ -1006,17 +1050,28 @@ def self_test():
             "repeated": refusal(first + "\n" + honest),
             "another error": refusal(honest + f"{path}:2:0: error: unknown\n"),
             "silence": refusal("")})
-    sweep = "allocations 4\n" + "".join(f"allocation {at} refused outstanding 0 bad 0\n" for at in range(1, 5))
+    row = "refused hits 1 outstanding 0 bad 0"
+    sweep = "allocations 4\n" + "".join(f"allocation {at} {row}\n" for at in range(1, 5))
+    fifth = sweep.replace("allocations 4", "allocations 5") + "allocation 5 reported hits 1 outstanding 0 bad 0\n"
+    require_clean(sweep_problems(fifth))
     expect("allocations", sweep_problems(sweep),
-           {"leak": sweep_problems(sweep.replace("3 refused outstanding 0", "3 refused outstanding 1")),
-            "bad free": sweep_problems(sweep.replace("3 refused outstanding 0 bad 0", "3 refused outstanding 0 bad 1")),
-            "partial": sweep_problems(sweep.replace("allocation 4 refused outstanding 0 bad 0\n", "")),
+           {"missed injection": sweep_problems(fifth.replace("5 reported hits 1", "5 reported hits 0")),
+            "refused twice": sweep_problems(fifth.replace("5 reported hits 1", "5 reported hits 2")),
+            "leak": sweep_problems(sweep.replace("3 " + row, "3 refused hits 1 outstanding 1 bad 0")),
+            "bad free": sweep_problems(sweep.replace("3 " + row, "3 refused hits 1 outstanding 0 bad 1")),
+            "partial": sweep_problems(sweep.replace(f"allocation 4 {row}\n", "")),
             "differs": sweep_problems(sweep.replace("2 refused", "2 differs")),
             "tolerated": sweep_problems(sweep.replace("refused", "reported")),
             "silence": sweep_problems("")})
+    canary = "cause=synthetic-canary\n"
+    for label, problems in (("oracle comparison", oracle_problems("oracle-missing", canary, "missing\n")),
+                            ("sweep report", sweep_problems(canary)),
+                            ("sweep row", sweep_problems("allocations 1\n" + canary))):
+        if not problems or "synthetic-canary" in "".join(problems) or "bytes" not in problems[0]:
+            sys.exit(f"control {label}: passed or told its input")
     read = releases(*READ_RELEASES) + "oracle: result read\n"
-    expect("oracle releases", line_problems(read, read),
-           {name: line_problems(text, read) for name, text in {
+    expect("oracle releases", oracle_problems("read", read, read),
+           {name: oracle_problems("read", text, read) for name, text in {
                "missing release": read.replace("release owner\n", ""),
                "one workspace": read.replace("release workspace\n", "", 1),
                "repeated release": "release plan\n" + read,
@@ -1071,8 +1126,12 @@ def oracle_controls(run, oracle, work, fixtures):
     held.mkdir(mode=0o700)
     held.chmod(0o700)
 
+    def output(label, arguments, code=0):
+        return run(label, [oracle, *arguments], report=True, private=True, code=code)
+
     def expect(label, arguments, wanted, code=0):
-        require_clean(line_problems(run(label, [oracle, *arguments], report=True, code=code), wanted))
+        text = output(label, arguments, code)
+        require_clean(oracle_problems(label, text, wanted, code, run.log))
 
     expect("oracle-hold", ["hold", held], "held\n")
     expect("oracle-hold-interrupted", ["fault", "read-interrupted", "hold", held], held_report(2))
@@ -1080,14 +1139,16 @@ def oracle_controls(run, oracle, work, fixtures):
                                   ("oracle-hold-lock", "lock-close", "lock close"),
                                   ("oracle-hold-directory", "directory-close", "directory close")):
         expect(label, ["fault", fault, "hold", held], held_report(1, failure), code=1)
+    expect("oracle-hold-read-and-lock", ["fault", "read-failed+lock-close", "hold", held],
+           held_report(1, "read", "lock close"), code=1)
 
     named = json.loads((fixtures / "oracle-run.json").read_text())
     read = ["read", named["directory"], named["id"], named["definition"]]
     absent = ["read", named["directory"], str(int(named["id"]) % (2 ** 63) + 1), named["definition"]]
-    clean = run("oracle-read", [oracle, *read], report=True)
+    clean = output("oracle-read", read)
     if not re.fullmatch(r"cause=Succeeded\nsink_size=\d+\nsink=[0-9a-f]{64}\n"
                         r"definition_matches=true\npolicy_matches=true\n", clean):
-        sys.exit(f"oracle read differs: {len(clean)} characters, see the oracle-read log")
+        sys.exit("\n".join(private_difference("oracle-read", clean, 0, run.log)))
     expect("oracle-missing", absent, "missing\n")
     expect("oracle-missing-directory", ["fault", "directory-close", *absent],
            releases("directory", "name") + "oracle: directory close\n", code=1)
@@ -1096,7 +1157,10 @@ def oracle_controls(run, oracle, work, fixtures):
     expect("oracle-replay", ["fault", "replay", *read], released + "oracle: replay\n", code=1)
     expect("oracle-result-read", ["fault", "result-read", *read], released + "oracle: result read\n", code=1)
     expect("oracle-directory", ["fault", "directory-close", *read], released + "oracle: directory close\n", code=1)
-    require_clean(sweep_problems(run("oracle-allocation", [oracle, "fault", "allocation", *read], report=True)))
+    expect("oracle-replay-and-directory", ["fault", "replay+directory-close", *read],
+           released + "oracle: replay\noracle: directory close\n", code=1)
+    text = output("oracle-allocation", ["fault", "allocation", *read])
+    require_clean(sweep_problems(text, run.log))
 
 
 def terminated(number, _):
@@ -1125,7 +1189,9 @@ def main():
 
     def run(label, command, **expected):
         counter[0] += 1
-        return run_stage(label, command, logs / f"{counter[0]:02d}-{label}.log", **expected)
+        # The log of the latest stage, for a verdict on its report.
+        run.log = logs / f"{counter[0]:02d}-{label}.log"
+        return run_stage(label, command, run.log, **expected)
 
     def deps(label, entry, require=(), forbid=()):
         command = ["python", "-B", DEPS, entry]
@@ -1204,6 +1270,13 @@ def main():
     require_clean(vector_problems(rows))
     require_clean(vectors_report_problems(
         run("replay-vectors", [replay, "vectors", *(",".join(r) for r in rows)], report=True)))
+    # A row is three fields and a literal Boolean, compared with production.
+    for label, given, line in (
+            ("vector-word", f"{TOP_U64},1,typo", "DECODE vector"),
+            ("vector-extra", f"{TOP_U64},1,false,extra", "DECODE vector"),
+            ("vector-inverted", "0,0,false", "MISMATCH vector")):
+        text = run(label, [replay, "vectors", given], code=1, report=True)
+        require_clean(line_problems(text, f"{line} {given}\n"))
 
     # Each corrupted expectation must be reported as its own failure.
     def copied(label, name, change):
