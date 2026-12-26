@@ -292,38 +292,32 @@ opened_destroy :: proc(o: ^Opened) {
 	o^ = {}
 }
 
-// Fills out, which the caller destroys also after a failure.
+// Fills out, which the caller destroys also after a failure. The secret, the
+// destination and the limits come from one read of the store, so a login between
+// two reads cannot pair them.
 @(private)
 account_open :: proc(env: ^Env, name: string, out: ^Opened) -> Status {
 	if env.store == nil || !env.store.open {return .No_Account}
-	for _ in 0 ..< 2 {
-		opened_destroy(out)
-		lease, lease_st := auth.acquire(env.store, {
-			service = SERVICE,
-			account = name,
-			ctx = env,
-			now = proc(ctx: rawptr) -> i64 {
-				e := (^Env)(ctx)
-				return e.now(e.ctx)
-			},
-			// A record of this service never expires and has no refresh key.
-			refresh = proc(_: rawptr, _: ^auth.Grant, _: ^auth.Refreshed) -> auth.Refresh_Result {return .Rejected},
-			cancelled = proc(ctx: rawptr) -> bool {
-				e := (^Env)(ctx)
-				return e.cancel != nil && sync.atomic_load(&e.cancel.flag) != 0
-			},
-		})
-		if lease_st != .Ok {return status_of(lease_st)}
-		out.lease = lease
-		summary, summary_st := auth.inspect(env.store, SERVICE, name)
-		if summary_st != .Ok {return status_of(summary_st)}
-		out.summary = summary
-		// The two reads saw one record only when they name one generation.
-		if summary.generation != lease.generation {continue}
-		account, ok := account_decode(out.summary.subject, out.summary.scopes)
-		if !ok {return .Store_Failed}
-		out.account = account
-		return .Ok
-	}
-	return .Store_Busy
+	opened_destroy(out)
+	lease, summary, st := auth.acquire_with_summary(env.store, {
+		service = SERVICE,
+		account = name,
+		ctx = env, // lifetime: the caller's Env; acquire calls back before it returns
+		now = proc(ctx: rawptr) -> i64 {
+			e := (^Env)(ctx)
+			return e.now(e.ctx)
+		},
+		// A record of this service never expires and has no refresh key.
+		refresh = proc(_: rawptr, _: ^auth.Grant, _: ^auth.Refreshed) -> auth.Refresh_Result {return .Rejected},
+		cancelled = proc(ctx: rawptr) -> bool {
+			e := (^Env)(ctx)
+			return e.cancel != nil && sync.atomic_load(&e.cancel.flag) != 0
+		},
+	})
+	if st != .Ok {return status_of(st)}
+	out.lease, out.summary = lease, summary
+	account, ok := account_decode(out.summary.subject, out.summary.scopes)
+	if !ok {return .Store_Failed}
+	out.account = account
+	return .Ok
 }

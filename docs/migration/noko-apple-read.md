@@ -498,6 +498,8 @@ A parse error is `Native` (`Memory` for an allocation error). With `ok` false: `
 
 **Memory.** `run` opens one `virtual.Arena` for the request and destroys it at its end; the script, reply and records live there. `out` belongs to the caller. The script output is a `[dynamic]u8` on that arena. `read(sys, r, out, allocator) -> Failure` appends to `out` only after the whole data was encoded with `json.marshal`, so a failure never follows half a result. `read` wraps its allocator and answers `Memory` after any failed allocation, also one that a core library call hid.
 
+**Open limit (CONNECT-A1-016 part B).** The memory of the `osascript` child during `notes search` is not bounded: the one event for all bodies returns every body, whatever the page. The Notes scripting dictionary gives a note no size or length property and JXA has no range read, so a budget cannot be applied before the bodies are loaded. The parent's output limit, the time limit and the count of identifiers bound something else. A per-note scan is ruled out by the one-event design.
+
 **Permissions.** `permissions status` runs `PERMISSIONS_STATUS` and `probe`. For calendar and reminders 0 is `undetermined`, 1 and 2 `denied`, 3 `granted`, 4 `write_only`, others `unavailable`. Contacts and microphone are the same with 4 as `granted`. `permissions request` runs `REQUEST_EVENTKIT` (type 0 or 1) or `REQUEST_AUTOMATION` (`Notes` or `Mail`) and reports the state by the first table. An `event` reply with -1743 or -1744 is a success with `denied`; other failures stay failures.
 
 **Message text** (`mime.odin`). `mail_body(source: string, decode: Decode, allocator) -> (string, Status)`:
