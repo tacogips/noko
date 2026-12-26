@@ -701,6 +701,314 @@ offer_cases :: proc(t: ^testing.T) {
 	offer, found := find_offer({name = "fixture", version = "2.0.0"}, cwd, home, context.allocator)
 	testing.expect_value(t, found, Offer_Status.Found)
 	testing.expect_value(t, offer, Offer{"r", second_root, "packages/fixture", "plugin", "fixture", "2.0.0"})
+
+	indexless_cases(t)
+	paired_listing_cases(t)
+}
+
+// A project whose one registry r names the root "a", and the second root that
+// every project has beside it. lifetime: all texts live in the context allocator.
+@(private = "file")
+Two_Roots :: struct {
+	folder, cwd, home, first, second: string,
+}
+
+@(private = "file")
+two_roots :: proc(t: ^testing.T) -> (w: Two_Roots, ok: bool) {
+	temporary := string(posix.getenv("TMPDIR"))
+	if temporary == "" {temporary = DEFAULT_TEMPORARY}
+	base, resolved := real_path(temporary)
+	if !testing.expect(t, resolved) {return}
+	pattern := join(base, "pkgcli-listing-test.XXXXXXXX")
+	buffer := make([]u8, len(pattern) + 1)
+	copy(buffer, pattern)
+	if !testing.expect(t, posix.mkdtemp(raw_data(buffer)) != nil) {return}
+	w.folder = string(buffer[:len(pattern)])
+	w.cwd, w.home = join(w.folder, "project"), join(w.folder, "home")
+	w.first, w.second = join(w.cwd, "a"), join(w.folder, "project-packages")
+	config := join(w.cwd, ".noko")
+	packages := join(config, "workflow-packages")
+	for directory in ([]string{w.cwd, w.home, config, packages, w.first}) {
+		if !testing.expect(t, posix.mkdir(cstr(directory), transmute(posix.mode_t)u16(0o700)) == .OK) {return}
+	}
+	dir, opened := open_dir(packages)
+	if !testing.expect(t, opened == .Found) {return}
+	_, wrote := create_file(dir, "registries.json", `{"registries":[{"id":"r","url":"https://github.com/o/r","localPath":"a"}]}`)
+	close_fd(dir)
+	return w, testing.expect(t, wrote)
+}
+
+// root/packages/fixture as `init` writes it, version 0.1.0, in a root without an index.
+@(private = "file")
+browsed_root :: proc(t: ^testing.T, w: Two_Roots, root: string) -> bool {
+	packages := join(root, "packages")
+	for directory in ([]string{root, packages}) {
+		if posix.mkdir(cstr(directory), transmute(posix.mode_t)u16(0o700)) == .OK {continue}
+		dir, at := open_dir(directory)
+		if !testing.expect(t, at == .Found) {return false}
+		close_fd(dir)
+	}
+	o := run({"init", join(packages, "fixture")}, w.folder, "")
+	return testing.expect_value(t, o.code, 0)
+}
+
+@(private = "file")
+indexed_root :: proc(t: ^testing.T, root, title: string) -> bool {
+	posix.mkdir(cstr(root), transmute(posix.mode_t)u16(0o700))
+	dir, found := open_dir(root)
+	if !testing.expect(t, found == .Found) {return false}
+	defer close_fd(dir)
+	posix.unlinkat(posix.FD(dir), "registry-index.json", {})
+	text := strings.concatenate({
+		`{"packages":[{"name":"fixture","directory":"packages/fixture","version":"0.1.0","title":"`, title,
+		`","description":"about `, title, `","tags":["t"],"workflowIds":["`, title, `-flow"]}]}`,
+	})
+	_, wrote := create_file(dir, "registry-index.json", text)
+	return testing.expect(t, wrote)
+}
+
+// The one row of the listing, or nothing.
+@(private = "file")
+listed_is :: proc(t: ^testing.T, w: Two_Roots, choice: Offer_Choice, root, title: string, loc := #caller_location) {
+	rows, status := find_listing({}, w.cwd, w.home, context.allocator)
+	defer listing_destroy(rows, context.allocator)
+	if !testing.expect_value(t, status, Offer_Status.Found, loc = loc) || !testing.expect_value(t, len(rows), 1, loc = loc) {return}
+	row := rows[0]
+	testing.expect_value(t, row.choice, choice, loc = loc)
+	registry := "r" if choice == .Installable else ""
+	testing.expect_value(t, row.offer, Offer{registry, root, "packages/fixture", "workflow", "fixture", "0.1.0"}, loc = loc)
+	testing.expect_value(t, row.title, title, loc = loc)
+}
+
+// A root without an index is browsed and never offered: discover skips it.
+@(private = "file")
+indexless_cases :: proc(t: ^testing.T) {
+	// Alone.
+	alone, made := two_roots(t)
+	if !made {return}
+	defer remove_package(alone.folder)
+	if !browsed_root(t, alone, alone.first) {return}
+	listed_is(t, alone, .Browse_Only, "", "")
+	shown := run({"search", "--output", "json"}, alone.cwd, alone.home, context.allocator)
+	testing.expectf(t, shown.code == 0 && strings.contains(shown.out, `"name":"fixture"`), "%q %q", shown.out, shown.err)
+	_, status := find_offer({name = "fixture"}, alone.cwd, alone.home, context.allocator)
+	testing.expect_value(t, status, Offer_Status.Missing)
+	listed_offers(t, {}, alone.cwd, alone.home, {})
+
+	// A later root with an index under the same registry, name and directory, and
+	// the reverse order. Either way the row and its offer are the indexed ones.
+	for indexed_first in ([2]bool{false, true}) {
+		w, ok := two_roots(t)
+		if !ok {return}
+		defer remove_package(w.folder)
+		indexed, browsed := w.second, w.first
+		if indexed_first {indexed, browsed = w.first, w.second}
+		if !browsed_root(t, w, browsed) || !indexed_root(t, indexed, "Indexed") {return}
+		listed_is(t, w, .Installable, indexed, "Indexed")
+		listed_offers(t, {}, w.cwd, w.home, {Offer{"r", indexed, "packages/fixture", "workflow", "fixture", "0.1.0"}})
+		offer, found := find_offer({name = "fixture"}, w.cwd, w.home, context.allocator)
+		testing.expect_value(t, found, Offer_Status.Found)
+		testing.expect_value(t, offer.root, indexed)
+		row := run({"search", "--output", "json"}, w.cwd, w.home, context.allocator)
+		testing.expect(t, row.code == 0 && strings.contains(row.out, `"title":"Indexed"`), row.out)
+	}
+
+	// The control: two indexed roots that show alike name neither.
+	w, ok := two_roots(t)
+	if !ok {return}
+	defer remove_package(w.folder)
+	if !indexed_root(t, w.first, "One") {return}
+	listed_is(t, w, .Installable, w.first, "One")
+	if !indexed_root(t, w.second, "Two") {return}
+	listed_is(t, w, .Ambiguous, "", "One")
+	// The cut leaves the duplicate of a row out of sight, not out of account.
+	cut, status_cut := find_listing({}, w.cwd, w.home, context.allocator, 1)
+	defer listing_destroy(cut, context.allocator)
+	testing.expect_value(t, status_cut, Offer_Status.Found)
+	testing.expect(t, len(cut) == 1 && cut[0].choice == .Ambiguous && cut[0].offer.root == "")
+}
+
+// Exchanges two roots at allocation number at of search_roots, or only counts
+// those allocations when at is 0.
+@(private = "file")
+Swapping :: struct {
+	backing:            mem.Allocator,
+	first, aside, other: cstring, // lifetime: borrowed from the test frame
+	seen, at:           int,
+}
+
+@(private = "file")
+swap_between_samples :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	s := (^Swapping)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if size > 0 && loc.procedure == "search_roots" {
+			s.seen += 1
+			if s.seen == s.at {
+				posix.rename(s.first, s.aside)
+				posix.rename(s.other, s.first)
+				posix.rename(s.aside, s.other)
+			}
+		}
+	}
+	return s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+// The displayed texts and the identity come from one sample, or nothing does.
+@(private = "file")
+paired_listing_cases :: proc(t: ^testing.T) {
+	w, made := two_roots(t)
+	if !made {return}
+	defer remove_package(w.folder)
+	other := join(w.folder, "other")
+	if !indexed_root(t, w.first, "Alpha") || !indexed_root(t, other, "Omega") {return}
+
+	rows, status := find_listing({name = "fixture"}, w.cwd, w.home, context.allocator)
+	if testing.expect(t, status == .Found && len(rows) == 1) {
+		testing.expect_value(t, rows[0].title, "Alpha")
+		testing.expect_value(t, rows[0].description, "about Alpha")
+		testing.expect(t, len(rows[0].tags) == 1 && rows[0].tags[0] == "t")
+		testing.expect(t, len(rows[0].workflow_ids) == 1 && rows[0].workflow_ids[0] == "Alpha-flow")
+		testing.expect_value(t, rows[0].offer.root, w.first)
+	}
+	listing_destroy(rows, context.allocator)
+	rows, status = find_listing({name = "absent"}, w.cwd, w.home, context.allocator)
+	testing.expect(t, status == .Missing && rows == nil)
+
+	// The roots change places after the first sample: equal name, version, kind
+	// and directory, another title and workflow.
+	counting := Swapping{backing = context.allocator}
+	steady, steady_status := read_listing({}, w.cwd, w.home, max(u64), mem.Allocator{swap_between_samples, &counting}, context.allocator)
+	listing_destroy(steady, context.allocator)
+	testing.expect_value(t, steady_status, Offer_Status.Found)
+	if !testing.expect(t, counting.seen > 0 && counting.seen % 2 == 0, "the samples were not alike") {return}
+	swapping := Swapping{backing = context.allocator, first = cstr(w.first), aside = cstr(join(w.folder, "aside")), other = cstr(other), at = counting.seen / 2 + 1}
+	mixed, mixed_status := read_listing({}, w.cwd, w.home, max(u64), mem.Allocator{swap_between_samples, &swapping}, context.allocator)
+	testing.expect_value(t, mixed_status, Offer_Status.Unreadable)
+	testing.expect(t, mixed == nil)
+	rows, status = find_listing({}, w.cwd, w.home, context.allocator)
+	if testing.expect(t, status == .Found && len(rows) == 1) {
+		testing.expect(t, rows[0].title == "Omega" && rows[0].workflow_ids[0] == "Omega-flow" && rows[0].offer.root == w.first)
+	}
+	listing_destroy(rows, context.allocator)
+
+	// Every refused scratch allocation and every refused copy lists nothing.
+	refused := 0
+	for site in ([]string{"search_roots", "shaped", "add_hit", "text_list", "field", "watch_row", "read_listing", "shown_key"}) {
+		for ordinal in 1 ..< 10_000 {
+			state := Procedure_Refusal{backing = context.allocator, procedure = site, ordinal = ordinal}
+			got, result := read_listing({}, w.cwd, w.home, max(u64), mem.Allocator{refuse_in_procedure, &state}, context.allocator)
+			if state.seen < ordinal {
+				testing.expectf(t, result == .Found && len(got) == 1, "%s: healthy %v", site, result)
+				listing_destroy(got, context.allocator)
+				break
+			}
+			refused += 1
+			if !testing.expectf(t, result == .Memory && got == nil, "%s %d: %v", site, ordinal, result) {break}
+		}
+	}
+	testing.expect(t, refused > 0)
+	for k in 1 ..< 1000 {
+		state := Nth_Refusal{backing = context.allocator, refuse_at = k}
+		got, result := find_listing({}, w.cwd, w.home, mem.Allocator{refuse_nth, &state})
+		if state.calls < k {
+			testing.expect(t, result == .Found && k > 8)
+			listing_destroy(got, mem.Allocator{refuse_nth, &state})
+			break
+		}
+		if !testing.expectf(t, result == .Memory && got == nil, "copy %d: %v", k, result) {break}
+	}
+	listing_selection_cases(t)
+}
+
+// registries.json of one config root, naming one registry with the root "a".
+@(private = "file")
+configure :: proc(t: ^testing.T, config_root, id: string) -> bool {
+	noko := join(config_root, ".noko")
+	folder := join(noko, "workflow-packages")
+	for directory in ([]string{config_root, noko, folder, join(config_root, "a")}) {
+		posix.mkdir(cstr(directory), transmute(posix.mode_t)u16(0o700))
+	}
+	dir, found := open_dir(folder)
+	if !testing.expect(t, found == .Found) {return false}
+	defer close_fd(dir)
+	posix.unlinkat(posix.FD(dir), "registries.json", {})
+	_, wrote := create_file(dir, "registries.json", strings.concatenate({`{"registries":[{"id":"`, id, `","url":"https://github.com/o/r","localPath":"a"}]}`}))
+	return testing.expect(t, wrote)
+}
+
+@(private = "file")
+index_of :: proc(t: ^testing.T, root: string, rows: ..string) -> bool {
+	posix.mkdir(cstr(root), transmute(posix.mode_t)u16(0o700))
+	dir, found := open_dir(root)
+	if !testing.expect(t, found == .Found) {return false}
+	defer close_fd(dir)
+	posix.unlinkat(posix.FD(dir), "registry-index.json", {})
+	text := strings.concatenate({`{"packages":[`, strings.join(rows, ","), `]}`})
+	_, wrote := create_file(dir, "registry-index.json", text)
+	return testing.expect(t, wrote)
+}
+
+@(private = "file")
+index_row :: proc(name, directory, version, title: string) -> string {
+	return strings.concatenate({
+		`{"name":"`, name, `","directory":"`, directory, `","version":"`, version,
+		`","title":"`, title, `","workflowIds":["`, title, `-flow"]}`,
+	})
+}
+
+// The listing has these titles in this order.
+@(private = "file")
+listed_titles :: proc(t: ^testing.T, query: Offer_Query, cwd, home: string, limit: u64, titles: []string, loc := #caller_location) {
+	rows, status := find_listing(query, cwd, home, context.allocator, limit)
+	defer listing_destroy(rows, context.allocator)
+	if !testing.expect_value(t, status, Offer_Status.Found, loc = loc) || !testing.expect_value(t, len(rows), len(titles), loc = loc) {return}
+	for row, i in rows {
+		testing.expect_value(t, row.title, titles[i], loc = loc)
+		testing.expect_value(t, row.choice, Offer_Choice.Installable, loc = loc)
+		testing.expect_value(t, row.offer.registry, "z" if titles[i] == "Project" else "a", loc = loc)
+	}
+}
+
+// The listing cuts where `package search` cuts: by name and directory, before
+// the identity order of `--all`.
+@(private = "file")
+listing_selection_cases :: proc(t: ^testing.T) {
+	w, made := two_roots(t)
+	if !made {return}
+	defer remove_package(w.folder)
+	if !configure(t, w.cwd, "z") || !configure(t, w.home, "a") {return}
+	mine := join(w.home, "a")
+	project := index_row("fixture", "a", "0.1.0", "Project")
+	user := index_row("fixture", "z", "0.2.0", "User")
+	if !index_of(t, w.first, project) || !index_of(t, mine, user) {return}
+
+	for user_scope in ([2]bool{false, true}) {
+		scope: string = "user" if user_scope else "project"
+		query := Offer_Query{all = true, user_scope = user_scope}
+		one := run({"search", "--scope", scope, "--all", "--limit", "1", "--output", "json"}, w.cwd, w.home, context.allocator)
+		testing.expectf(t, one.code == 0 && strings.contains(one.out, `"title":"Project"`) && !strings.contains(one.out, `"title":"User"`), "%q %q", one.out, one.err)
+		listed_titles(t, query, w.cwd, w.home, 1, {"Project"})
+		both := run({"search", "--scope", scope, "--all", "--output", "json"}, w.cwd, w.home, context.allocator)
+		first, second := strings.index(both.out, `"title":"User"`), strings.index(both.out, `"title":"Project"`)
+		testing.expectf(t, both.code == 0 && first >= 0 && second > first, "%q %q", both.out, both.err)
+		listed_titles(t, query, w.cwd, w.home, max(u64), {"User", "Project"})
+	}
+
+	// Exact filters select before the cut, past rows that sort earlier.
+	if !index_of(t, w.first, index_row("aaa", "0", "0.1.0", "Other"), project) {return}
+	listed_titles(t, {all = true, name = "fixture"}, w.cwd, w.home, 1, {"Project"})
+	listed_titles(t, {all = true, version = "0.2.0"}, w.cwd, w.home, 1, {"User"})
+
+	// A second root of the same registry shows alike: it is never listed and
+	// still leaves the row without a source.
+	if !index_of(t, w.second, index_row("fixture", "a", "0.1.0", "Twin")) {return}
+	rows, status := find_listing({all = true, name = "fixture"}, w.cwd, w.home, context.allocator, 1)
+	defer listing_destroy(rows, context.allocator)
+	if !testing.expect_value(t, status, Offer_Status.Found) || !testing.expect_value(t, len(rows), 1) {return}
+	testing.expect_value(t, rows[0].title, "Project")
+	testing.expect_value(t, rows[0].choice, Offer_Choice.Ambiguous)
+	testing.expect(t, rows[0].offer.registry == "" && rows[0].offer.root == "")
 }
 
 // Writes the index of root again at allocation number at of search_roots, or

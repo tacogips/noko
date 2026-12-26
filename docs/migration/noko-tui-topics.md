@@ -559,6 +559,9 @@ One thread. Each pass, in this order:
    another status shows `answer: <line>`, or `answer: failed with status N; see the
    list` without a line. After a signal or a failed wait it shows `answer: the result
    is unknown; see the list`. Nothing is tried again.
+   A failure or an unknown result stays until the operator acts; a later success
+   does not replace it. A further failure adds `[another failed]` and an answer that
+   still runs adds `[answer pending]` in front of the line.
 5. Refresh if 2000 ms have passed, on `r`, after an act and after a screen change.
 6. `free_all(context.temp_allocator)`.
 

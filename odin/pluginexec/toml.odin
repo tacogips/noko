@@ -1,6 +1,7 @@
 // Bounded TOML subset for plugin manifests and the merged plugin config:
 // tables, table arrays, inline tables, arrays, strings, booleans and integers.
-// Anything else refuses. All values live in the caller's arena.
+// Anything else refuses. All values live in the caller's arena. A lost
+// allocation refuses the whole document: a shorter one could drop a denial.
 package pluginexec
 
 import "base:runtime"
@@ -60,7 +61,8 @@ lookup_string :: proc(t: ^Table, key: string) -> (string, bool) {
 
 @(private)
 new_table :: proc(a: runtime.Allocator) -> ^Table {
-	t := new(Table, a)
+	t, error := new(Table, a)
+	if error != nil {return nil}
 	t.keys.allocator = a
 	t.values.allocator = a
 	return t
@@ -68,16 +70,19 @@ new_table :: proc(a: runtime.Allocator) -> ^Table {
 
 @(private)
 new_list :: proc(a: runtime.Allocator, tables: bool) -> ^List {
-	l := new(List, a)
+	l, error := new(List, a)
+	if error != nil {return nil}
 	l.items.allocator = a
 	l.tables = tables
 	return l
 }
 
+// Keys and values stay paired: the value goes first and a refused one adds no key.
 @(private)
-put_key :: proc(t: ^Table, key: string, value: Value) {
-	append(&t.keys, key)
-	append(&t.values, value)
+put_key :: proc(t: ^Table, key: string, value: Value) -> bool {
+	if _, error := append(&t.values, value); error != nil {return false}
+	_, error := append(&t.keys, key)
+	return error == nil
 }
 
 @(private)
@@ -124,7 +129,8 @@ quoted :: proc(r: ^Reader) -> (out: string, ok: bool) {
 	quote := peek(r)
 	if quote != '"' && quote != '\'' {return}
 	r.i += 1
-	b := strings.builder_make(r.allocator)
+	b, error := strings.builder_make(r.allocator)
+	if error != nil {return}
 	for r.i < len(r.s) {
 		c := r.s[r.i]
 		if c == quote {
@@ -147,7 +153,7 @@ quoted :: proc(r: ^Reader) -> (out: string, ok: bool) {
 				return
 			}
 		}
-		strings.write_byte(&b, c)
+		if strings.write_byte(&b, c) != 1 {return}
 		r.i += 1
 	}
 	return
@@ -180,11 +186,12 @@ toml_value :: proc(r: ^Reader, depth: int) -> (out: Value, ok: bool) {
 	case '[':
 		r.i += 1
 		list := new_list(r.allocator, false)
+		if list == nil {return}
 		for {
 			skip_blank(r)
 			if peek(r) == ']' {break}
 			item := toml_value(r, depth + 1) or_return
-			append(&list.items, item)
+			if _, error := append(&list.items, item); error != nil {return}
 			skip_blank(r)
 			if peek(r) == ',' {
 				r.i += 1
@@ -197,6 +204,7 @@ toml_value :: proc(r: ^Reader, depth: int) -> (out: Value, ok: bool) {
 	case '{':
 		r.i += 1
 		table := new_table(r.allocator)
+		if table == nil {return}
 		table.defined = true
 		for {
 			skip_space(r)
@@ -241,8 +249,7 @@ pair :: proc(r: ^Reader, table: ^Table, depth: int) -> bool {
 	r.i += 1
 	skip_space(r)
 	v := toml_value(r, depth) or_return
-	put_key(table, key, v)
-	return true
+	return put_key(table, key, v)
 }
 
 // A [table] or [[table array]] header, walking into the last array element.
@@ -266,11 +273,12 @@ header :: proc(r: ^Reader, root: ^Table) -> (out: ^Table, ok: bool) {
 				if !list.tables {return}
 			} else {
 				list = new_list(r.allocator, true)
-				put_key(current, key, list)
+				if list == nil || !put_key(current, key, list) {return}
 			}
 			item := new_table(r.allocator)
+			if item == nil {return}
 			item.defined = true
-			append(&list.items, Value(item))
+			if _, error := append(&list.items, Value(item)); error != nil {return}
 			current = item
 		} else if found {
 			switch x in existing {
@@ -284,7 +292,7 @@ header :: proc(r: ^Reader, root: ^Table) -> (out: ^Table, ok: bool) {
 			}
 		} else {
 			made := new_table(r.allocator)
-			put_key(current, key, made)
+			if made == nil || !put_key(current, key, made) {return}
 			current = made
 		}
 		if last {break}
@@ -307,9 +315,11 @@ header :: proc(r: ^Reader, root: ^Table) -> (out: ^Table, ok: bool) {
 // text is copied into the allocator, so the result does not borrow it.
 parse_toml :: proc(text: string, allocator: runtime.Allocator) -> (root: ^Table, ok: bool) {
 	if len(text) > MAX_TOML_BYTES || !utf8.valid_string(text) {return}
-	owned := strings.clone(text, allocator)
+	owned, error := strings.clone(text, allocator)
+	if error != nil || len(owned) != len(text) {return}
 	r := Reader{owned, 0, allocator}
 	root = new_table(allocator)
+	if root == nil {return}
 	current := root
 	for {
 		skip_blank(&r)

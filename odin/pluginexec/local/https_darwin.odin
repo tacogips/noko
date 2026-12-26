@@ -42,27 +42,29 @@ route_of :: proc(url: string) -> Route {
 }
 
 // Where the archive of a release is fetched from. An HTTPS catalog never leads
-// to plain HTTP, and a loopback catalog never leads off this machine.
+// to plain HTTP, and a loopback catalog never leads off this machine. lost says
+// that the address could not be built, which refuses nothing about the release.
+// lifetime: url borrows archive_url or lives in allocator.
 @(private)
-archive_address :: proc(catalog_url, archive_url: string) -> (url: string, route: Route) {
+archive_address :: proc(catalog_url, archive_url: string, allocator := context.allocator) -> (url: string, route: Route, lost: bool) {
 	catalog := route_of(catalog_url)
 	archive := route_of(archive_url)
 	switch catalog {
 	case .Https:
-		if archive == .Https {return archive_url, .Https}
+		if archive == .Https {return archive_url, .Https, false}
 	case .Loopback:
-		if archive == .Loopback {return archive_url, .Loopback}
+		if archive == .Loopback {return archive_url, .Loopback, false}
 		if archive == .Https {
 			// A published address is served by the loopback mirror itself.
 			mirror, _ := http.parse_uri(catalog_url, true)
 			published, _ := http.parse_uri(archive_url, true)
-			joined, joined_error := strings.concatenate({"http://", mirror.authority, published.origin})
-			if joined_error != nil {return "", .Refused}
-			return joined, .Loopback
+			joined, joined_error := strings.concatenate({"http://", mirror.authority, published.origin}, allocator)
+			if joined_error != nil || len(joined) != len("http://") + len(mirror.authority) + len(published.origin) {return "", .Refused, true}
+			return joined, .Loopback, false
 		}
 	case .Refused:
 	}
-	return "", .Refused
+	return "", .Refused, false
 }
 
 @(private)

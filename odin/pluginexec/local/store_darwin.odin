@@ -167,7 +167,7 @@ record_json :: proc(r: New_Record) -> string {
 // Add one record, keeping every peer spelled as stored and IDs ascending.
 // The caller holds the index lock.
 @(private)
-publish_record :: proc(s: ^Store, id, spelled: string, fault: ^Faults = nil) -> Publication {
+publish_record :: proc(s: ^Store, id, spelled: string, fault: ^Faults = nil, session: ^Session = nil) -> Publication {
 	b := strings.builder_make()
 	strings.write_string(&b, RECORDS_PREFIX)
 	added := false
@@ -196,7 +196,7 @@ publish_record :: proc(s: ^Store, id, spelled: string, fault: ^Faults = nil) -> 
 	text := strings.to_string(b)
 	_, status := reg.decode(text, s.root, context.allocator)
 	if status != .Ok {return .Unpublished}
-	return replace_file(s.root, INDEX_NAME, transmute([]u8)text, fault != nil && fault.index_rename, fault != nil && fault.index_sync)
+	return replace_file(s.root, INDEX_NAME, transmute([]u8)text, fault != nil && fault.index_rename, fault != nil && fault.index_sync, session = session)
 }
 
 // The recorded digest of each pinned executable of one plugin.
@@ -230,6 +230,12 @@ read_serials :: proc(home_root: string, allocator := context.allocator) -> (seri
 	path, path_error := strings.concatenate({home_root, "/", SERIALS_NAME}, allocator)
 	if path_error != nil || len(path) != len(home_root) + 1 + len(SERIALS_NAME) {return}
 	data, mode, status := read_file(path, MAX_SERIALS_BYTES, allocator)
+	return parse_serials(data, mode, status, allocator)
+}
+
+// The watermarks of one read of the file. An absent file records none.
+@(private)
+parse_serials :: proc(data: []u8, mode: u32, status: Read_Status, allocator := context.allocator) -> (serials: Serials, ok: bool) {
 	if status == .Missing {return serials, true}
 	if status != .Ok || mode & 0o777 != 0o600 {return}
 	parsed, err := json.parse(data, parse_integers = true, allocator = allocator)
@@ -285,9 +291,10 @@ render_serials :: proc(serials: Serials, registry_id: string, serial: u64, alloc
 	return buffer[:len(written)], true
 }
 
-// made names the sidecar once it is in place, also when its sync failed.
+// The evidence that binds a release to the record it is published as and to the
+// installed tree. ok only when it reads back under store_path.
 @(private)
-write_verified :: proc(store_path: string, release: ^px.Release, tree, spelled: string, made: ^Object_Id) -> bool {
+verified_text :: proc(release: ^px.Release, tree, spelled, store_path: string) -> (text: string, ok: bool) {
 	b := strings.builder_make()
 	strings.write_string(&b, `{"record":`)
 	strings.write_string(&b, spelled)
@@ -307,11 +314,18 @@ write_verified :: proc(store_path: string, release: ^px.Release, tree, spelled: 
 		json_string(&b, member[1])
 	}
 	strings.write_string(&b, "}}")
-	text := strings.to_string(b)
+	text = strings.to_string(b)
 	_, status := reg.decode_verified(text, store_path, context.allocator)
-	if status != .Ok {return false}
+	return text, status == .Ok
+}
+
+// made names the sidecar once it is in place, also when its sync failed.
+@(private)
+write_verified :: proc(store_path: string, release: ^px.Release, tree, spelled: string, made: ^Object_Id, session: ^Session = nil) -> bool {
+	text := verified_text(release, tree, spelled, store_path) or_return
 	name := strings.concatenate({release.plugin_id, ".json"})
-	return replace_file(join(store_path, "verified-releases"), name, transmute([]u8)text, made = made) == .Durable
+	refused := session != nil && session.env.fault != nil && session.env.fault.sidecar_rename
+	return replace_file(join(store_path, "verified-releases"), name, transmute([]u8)text, refused, made = made, session = session, kind = .Sidecar) == .Durable
 }
 
 @(private)

@@ -237,21 +237,26 @@ package_verify_service :: proc(ctx: rawptr, scope: string) -> string {
 // The heap allocator, not the arena of the command: the transport starts a
 // guard thread and the client outlives that arena.
 package_github_service :: proc(ctx: rawptr, source: reg.Github_Source, revision, path: string) -> string {
-	host := (^Package_Store_Host)(ctx)
-	result: connector_github.Result
-	if host.download != nil {
-		result = host.download(source, revision, path)
-	} else {
-		if !host.connected {
-			if !connector_github.open_public(&host.client, runtime.heap_allocator()) {
-				return package_github_refusal({status = .Unsupported})
-			}
-			host.connected = true
-		}
-		result = connector_github.fetch(&host.client, source, revision, path)
-	}
+	result := package_github_fetch((^Package_Store_Host)(ctx), source, revision, path)
 	if result.status == .Ok {return ""}
 	return package_github_refusal(result)
+}
+
+// The same download with the publication bit of the connector, which does not
+// depend on the memory of its message.
+package_github_download_service :: proc(ctx: rawptr, source: reg.Github_Source, revision, path: string) -> pkglocal.Download {
+	result := package_github_fetch((^Package_Store_Host)(ctx), source, revision, path)
+	if result.status == .Ok {return {}}
+	return {package_github_refusal(result), result.published}
+}
+
+package_github_fetch :: proc(host: ^Package_Store_Host, source: reg.Github_Source, revision, path: string) -> connector_github.Result {
+	if host.download != nil {return host.download(source, revision, path)}
+	if !host.connected {
+		if !connector_github.open_public(&host.client, runtime.heap_allocator()) {return {status = .Unsupported}}
+		host.connected = true
+	}
+	return connector_github.fetch(&host.client, source, revision, path)
 }
 
 // "" would report success, so a refusal whose message cannot be made still has
@@ -307,6 +312,7 @@ package_store_main :: proc(args: []string) -> int {
 		verified     = package_verified_service,
 		verify_scope = package_verify_service,
 		github       = package_github_service,
+		github_download = package_github_download_service,
 	}
 	result := pkglocal.run(command.options, environment, services)
 	defer pkglocal.outcome_destroy(&result)

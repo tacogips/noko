@@ -233,8 +233,8 @@ install :: proc(
 	_, duplicate := find_record(&store, manifest.id)
 	// The next watermark, on disk before any tree changes and renamed only after
 	// the index names the plugin.
-	staged_serial: Staged_Serial
-	defer close_serial(s, &staged_serial)
+	staged_serial: Staged_File
+	defer close_staged(s, &staged_serial)
 	if release != nil {
 		serials, known := read_serials(home_root, scratch)
 		if !known {return fail(s, "catalog serial state is unreadable")}
@@ -248,7 +248,7 @@ install :: proc(
 		if refusal != .None {return fail(s, px.acquire_refusal_text(refusal))}
 		serial_text, rendered := render_serials(serials, release.registry_id, release.catalog_serial, scratch)
 		if !rendered {return fail(s, "catalog serial state cannot be prepared; nothing was installed")}
-		if !stage_serial(&staged_serial, home_root, serial_text, s.env.fault, scratch) {
+		if !stage_file(&staged_serial, .Serial, home_root, SERIALS_NAME, serial_text, s.env.fault, scratch) {
 			return fail(s, "catalog serial state cannot be staged; nothing was installed")
 		}
 	} else if duplicate {
@@ -295,13 +295,13 @@ install :: proc(
 	sidecar := paths.sidecar
 	published := Publication.Unpublished
 	sidecar_id: Object_Id
-	if !verified || write_verified(store.root, release, string(facts.tree[:]), spelled, &sidecar_id) {
+	if !verified || write_verified(store.root, release, string(facts.tree[:]), spelled, &sidecar_id, s) {
 		reached(s.env.fault, .Before_Index)
 		// A watermark that could not follow the record stops the publication.
-		if release != nil && !serial_staged(&staged_serial) {
+		if release != nil && !file_staged(&staged_serial) {
 			say(s, "the staged catalog serial was lost or replaced")
 		} else {
-			published = publish_record(&store, manifest.id, spelled, s.env.fault)
+			published = publish_record(&store, manifest.id, spelled, s.env.fault, s)
 		}
 	}
 	// Files are removed only when the index certainly does not name them.
@@ -311,15 +311,18 @@ install :: proc(
 		return fail(s, "publishing the plugin record failed")
 	}
 	// Only after the index names the plugin, or may name it.
-	recorded := Serial_Commit.Recorded
+	recorded := Commit.Recorded
 	if release != nil {
-		recorded = commit_serial(s, &staged_serial)
+		reached(s.env.fault, .Serial_Published)
+		refused := s.env.fault != nil && s.env.fault.serial_rename
+		unsynced := s.env.fault != nil && s.env.fault.serial_sync
+		recorded = commit_file(s, &staged_serial, refused, unsynced)
 		switch recorded {
 		case .Refused:
 			say(s, "recording the catalog serial failed; the plugin is kept and the recorded serial is unchanged")
 		case .Unsynced:
 			say(s, "catalog serial written but not confirmed durable; the plugin is kept")
-		case .Unconfirmed:
+		case .Lost, .Unconfirmed:
 			say(s, "the recorded catalog serial could not be confirmed; the plugin is kept, check: ", home_root, "/", SERIALS_NAME)
 		case .Recorded:
 		}
@@ -369,25 +372,46 @@ destroy_offer :: proc(o: ^Offer, fault: ^Faults = nil) {
 
 // A verified release whose signed manifest names the same plugin and version.
 @(private)
-offer_of :: proc(index: []u8, id: string, catalog: Catalog, fault: ^Faults = nil) -> (offer: Offer, problem: string) {
-	release, status := px.verify_release(index, id, catalog.registry_id, catalog.keys)
-	if status != .None {return offer, px.release_error_text(status)}
-	manifest, parsed := px.parse_manifest(release.manifest)
+offer_of :: proc(index: []u8, id: string, catalog: Catalog, fault: ^Faults = nil) -> (offer: Offer, problem: string, lost: bool) {
+	// lifetime: both outlive the readers they are passed to.
+	verifying, parsing: px.Reader_Memory
+	if fault != nil {
+		fault.offers += 1
+		if fault.offers == fault.lost_offer {
+			verifying.fail_at, parsing.fail_at = fault.lost_release_at, fault.lost_manifest_at
+		}
+	}
+	release, status := px.verify_release(index, id, catalog.registry_id, catalog.keys, &verifying)
+	if status == .Resource {return offer, LOOKUP_FAILED, true}
+	if status != .None {return offer, px.release_error_text(status), false}
+	manifest, parsed := px.parse_manifest(release.manifest, &parsing)
+	if parsing.lost {
+		px.destroy_manifest(&manifest)
+		px.destroy_release(&release)
+		return offer, LOOKUP_FAILED, true
+	}
 	if !parsed || manifest.id != release.plugin_id || manifest.version != release.version {
 		px.destroy_manifest(&manifest)
 		px.destroy_release(&release)
-		return offer, "plugin release manifest identity mismatch"
+		return offer, "plugin release manifest identity mismatch", false
 	}
 	// A refused address is reported before anything is offered, dry runs too.
-	archive, route := archive_address(catalog.url, release.archive_url)
+	mirrors := context.allocator
+	if fault != nil && fault.offers == fault.lost_offer && fault.lost_mirror.procedure != nil {mirrors = fault.lost_mirror}
+	archive, route, lost_address := archive_address(catalog.url, release.archive_url, mirrors)
+	if lost_address {
+		px.destroy_manifest(&manifest)
+		px.destroy_release(&release)
+		return offer, LOOKUP_FAILED, true
+	}
 	if route == .Refused {
 		px.destroy_manifest(&manifest)
 		px.destroy_release(&release)
-		return offer, "invalid release archive address"
+		return offer, "invalid release archive address", false
 	}
 	if fault != nil {fault.acquired += 1}
 	held(fault, &manifest)
-	return Offer{index, release, manifest, archive, route}, ""
+	return Offer{index, release, manifest, archive, route}, "", false
 }
 
 // Download, verify and install one offered release.
@@ -423,7 +447,7 @@ acquire :: proc(
 ) -> int {
 	index, unfetched := fetch_index(s, catalog)
 	if unfetched != "" {return fail(s, unfetched)}
-	offer, problem := offer_of(index, id, catalog, s.env.fault)
+	offer, problem, _ := offer_of(index, id, catalog, s.env.fault)
 	if problem != "" {return fail(s, problem)}
 	defer destroy_offer(&offer, s.env.fault)
 	serials, known := read_serials(home_root, scratch_of(s.env.fault))
@@ -503,15 +527,35 @@ Admitted :: struct {
 	digest_ok: bool,
 }
 
-// Read the registered manifest. ok is false when it cannot be parsed at all.
+// Read the registered manifest. ok is false when it cannot be read or parsed,
+// and lost when that is for lack of memory: the record may declare anything.
 // The caller releases the manifest of an admitted record.
 @(private)
-admit :: proc(store: ^Store, record: ^reg.Record, fault: ^Faults = nil) -> (out: Admitted, ok: bool) {
-	data, _, status := read_file(join(record.root_path, MANIFEST_NAME), MAX_SOURCE_MANIFEST)
+admit :: proc(store: ^Store, record: ^reg.Record, fault: ^Faults = nil) -> (out: Admitted, ok, lost: bool) {
+	// lifetime: outlives the parse.
+	parsing: px.Reader_Memory
+	reads := context.allocator
+	if fault != nil {
+		fault.admissions += 1
+		if fault.admissions == fault.lost_admission {
+			parsing.fail_at = fault.lost_manifest_at
+			if fault.lost_read.procedure != nil {reads = fault.lost_read}
+		}
+	}
+	path, joined := walk_path(record.root_path, MANIFEST_NAME, reads)
+	if !joined {return out, false, true}
+	data, _, status := read_file(path, MAX_SOURCE_MANIFEST, reads)
+	if status == .Lost {return out, false, true}
 	if status != .Ok {return}
-	manifest := px.parse_manifest(string(data)) or_return
+	manifest, parsed := px.parse_manifest(string(data), &parsing)
+	if parsing.lost {
+		px.destroy_manifest(&manifest)
+		return out, false, true
+	}
+	if !parsed {return}
 	held(fault, &manifest)
-	return Admitted{store, record, manifest, hex_of(data) == record.digest}, true
+	digest: [DIGEST_BYTES]u8
+	return Admitted{store, record, manifest, reg.digest_hex(data, &digest) == record.digest}, true, false
 }
 
 // The bytes of one executable, only while they match the recorded digest.
@@ -579,7 +623,7 @@ plugin_action :: proc(s: ^Session, r: ^px.Plugin_Request, config: Config, home_r
 		if !allowed {return usage(s, "plugin action not found")}
 		index, unfetched := fetch_index(s, catalog)
 		if unfetched != "" {return fail(s, unfetched)}
-		offer, problem := offer_of(index, r.plugin, catalog, s.env.fault)
+		offer, problem, _ := offer_of(index, r.plugin, catalog, s.env.fault)
 		if problem != "" {return fail(s, problem)}
 		defer destroy_offer(&offer, s.env.fault)
 		action, declared := px.find_action(&offer.manifest, r.name)
@@ -597,7 +641,8 @@ plugin_action :: proc(s: ^Session, r: ^px.Plugin_Request, config: Config, home_r
 	for &store in stores_of(&set) {
 		record := find_record(&store, r.plugin) or_continue
 		if !record.enabled {return fail(s, px.launch_refusal_text(.Disabled))}
-		admitted, parsed := admit(&store, record, s.env.fault)
+		admitted, parsed, lost := admit(&store, record, s.env.fault)
+		if lost {return fail(s, LOOKUP_FAILED)}
 		if !parsed {return fail(s, px.launch_refusal_text(.Manifest_Drift))}
 		if _, declared := px.find_action(&admitted.manifest, r.name); declared {
 			if !collected(s.env.fault) {
@@ -636,7 +681,9 @@ list_commands :: proc(s: ^Session, stores: []Store) -> int {
 	for &store in stores {
 		for &record in store.document.records {
 			if !record.enabled {continue}
-			admitted, parsed := admit(&store, &record, s.env.fault)
+			admitted, parsed, lost := admit(&store, &record, s.env.fault)
+			// A list without its commands would read as complete.
+			if lost {return fail(s, LOOKUP_FAILED)}
 			// The names are copied out, so every listed manifest ends here.
 			defer release_manifest(s.env.fault, &admitted.manifest)
 			refusal := px.Launch_Refusal.Manifest_Drift
@@ -682,7 +729,13 @@ declaring_commands :: proc(s: ^Session, stores: []Store, name: string, out: ^Dec
 	for &store in stores {
 		for &record in store.document.records {
 			if !record.enabled {continue}
-			admitted, parsed := admit(&store, &record, s.env.fault)
+			admitted, parsed, lost := admit(&store, &record, s.env.fault)
+			if lost {
+				// It could be the second declaration.
+				release_manifest(s.env.fault, &out.chosen.manifest)
+				out^ = {}
+				return false
+			}
 			if !parsed {
 				say(s, "skipping plugin ", record.id, ": ", px.launch_refusal_text(.Manifest_Drift))
 				continue
@@ -742,7 +795,9 @@ auto_install_command :: proc(
 	}
 	matches := 0
 	for id in names {
-		offer, problem := offer_of(index, id, catalog, s.env.fault)
+		offer, problem, lost := offer_of(index, id, catalog, s.env.fault)
+		// A candidate that was not read could be the second match.
+		if lost {return fail(s, problem)}
 		if problem != "" {continue}
 		if _, declared := px.find_command(&offer.manifest, r.name); declared {
 			matches += 1
