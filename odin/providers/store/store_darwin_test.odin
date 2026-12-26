@@ -194,7 +194,8 @@ injected_commit_faults_are_distinct :: proc(t: ^testing.T) {
 	when FAULTS {
 		f: Fixture
 		if !fixture_open(t, &f) {return}
-		s := new(pv.Snapshot)
+		s, err := new(pv.Snapshot)
+		if !testing.expect_value(t, err, mem.Allocator_Error.None) {return}
 		defer free(s)
 		inject_fault(.Before_Commit)
 		first := add(0, "one")
@@ -211,6 +212,61 @@ injected_commit_faults_are_distinct :: proc(t: ^testing.T) {
 		testing.expect_value(t, s.revision, 0)
 		testing.expect_value(t, load(&f.loc, "local", s), pv.Reason.None)
 		testing.expect_value(t, s.revision, 2)
+
+		counter: Counter
+		source := Source{ctx = &counter, lookup = counted, now = 9}
+		observe := refresh(2)
+		testing.expect_value(t, mutate(&f.loc, "local", &observe, source, s), pv.Reason.None)
+		if !testing.expect_value(t, load(&f.loc, "local", s), pv.Reason.None) {return}
+		testing.expect_value(t, s.revision, 3)
+		testing.expect_value(t, s.reg_count, 2)
+		testing.expect_value(t, counter.calls, pv.BUILTIN_COUNT + 2)
+		expected_reports: [pv.BUILTIN_COUNT + 2]pv.Observation
+		testing.expect_value(t, s.obs_count, len(expected_reports))
+		expected_regs := [2]pv.Registration{s.regs[0], s.regs[1]}
+		for reg, i in expected_regs {
+			testing.expect_value(t, reg.id, i == 0 ? first.id : second.id)
+			testing.expect_value(t, reg.custom, i == 0 ? first.custom : second.custom)
+			report := pv.find_observation(s, pv.text_of(&expected_regs[i].id), reg.driver)
+			if !testing.expect(t, report != nil, "registration has a stored report") {return}
+			testing.expect_value(t, report.state, pv.Availability.Unknown)
+			testing.expect_value(t, report.at, 9)
+		}
+		copy(expected_reports[:], s.obs[:len(expected_reports)])
+
+		update := relabel(3)
+		cases := [?]struct {fault: Fault, reason: pv.Reason, revision: u64}{
+			{.Before_Commit, .IO, 3},
+			{.After_Commit, .Uncertain, 4},
+			{.None, .Stale, 4},
+		}
+		for test in cases {
+			if test.fault != .None {inject_fault(test.fault)}
+			testing.expect_value(t, mutate(&f.loc, "local", &update, {}, s), test.reason)
+			testing.expect_value(t, s.revision, 0)
+			testing.expect_value(t, s.reg_count, 0)
+			testing.expect_value(t, s.obs_count, 0)
+			committed := test.revision == 4
+			report_count := len(expected_reports)
+			if committed {report_count -= 1}
+			if !testing.expect_value(t, load(&f.loc, "local", s), pv.Reason.None) {return}
+			testing.expect_value(t, s.revision, test.revision)
+			testing.expect_value(t, s.reg_count, len(expected_regs))
+			testing.expect_value(t, s.obs_count, report_count)
+			for reg, i in expected_regs {
+				expected := reg
+				if committed && reg.id == update.id {expected.label = update.label}
+				testing.expect_value(t, s.regs[i], expected)
+			}
+			for &expected in expected_reports {
+				report := pv.find_observation(s, pv.text_of(&expected.id), expected.driver)
+				if committed && expected.id == update.id {
+					testing.expect(t, report == nil, "the committed label evicts only its report")
+				} else if testing.expect(t, report != nil, "unaffected report survives") {
+					testing.expect_value(t, report^, expected)
+				}
+			}
+		}
 	} else {
 		testing.expect(t, false, "build this suite with -define:PROVIDERS_FAULTS=true")
 	}
