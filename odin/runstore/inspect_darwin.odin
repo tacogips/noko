@@ -6,6 +6,32 @@ import "core:sys/posix"
 // Inspect returns structural metadata only; it never grants a replay cursor.
 // A zero checkpoint revision disables the optional checkpoint comparison.
 inspect :: proc(owner: ^Owner, token: u64, identity: rs.Identity, checkpoint_revision: u64, checkpoint: Digest, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (summary: Summary, status: Status) {
+ return inspect_selected(owner, token, identity, checkpoint_revision, checkpoint, cancel, cancel_ctx, nil, sync_selected)
+}
+
+// inspect of the head the caller holds as its live cursor, at its own stamp. For
+// the cursor of a nonterminal window append the facts that append verified are
+// reused: both passes around the barrier still read every byte and recompute the
+// chain and the seal, and no record is decoded. Every other query, and every
+// image that is not the verified one, is inspect. It grants nothing.
+inspect_live :: proc(owner: ^Owner, token: u64, identity: rs.Identity, stamp: Stamp, head: ^rs.Workspace) -> (summary: Summary, status: Status) {
+ return inspect_live_through(owner, token, identity, stamp, head, sync_selected)
+}
+
+@(private)
+inspect_live_through :: proc(owner: ^Owner, token: u64, identity: rs.Identity, stamp: Stamp, head: ^rs.Workspace, barrier: Barrier) -> (summary: Summary, status: Status) {
+ known: Maybe(Verified_Tail)
+ if identity == stamp.identity && cursor_valid(owner, token, i32(posix.getpid()), stamp, head) {
+  if tail := owner.verified; tail.live && tail.stamp == stamp && tail.head == head && tail.header == head.header &&
+     tail.summary.mode == .Window && tail.summary.terminal.cause == .None {
+   known = tail
+  }
+ }
+ return inspect_selected(owner, token, identity, stamp.revision, stamp.digest, nil, nil, known, barrier)
+}
+
+@(private)
+inspect_selected :: proc(owner: ^Owner, token: u64, identity: rs.Identity, checkpoint_revision: u64, checkpoint: Digest, cancel: Cancel_Check, cancel_ctx: rawptr, known: Maybe(Verified_Tail), barrier: Barrier) -> (summary: Summary, status: Status) {
  status.phase = .Read
  dir, opened := open_run_directory(owner, token, identity.run_id)
  if opened.reason != .None {return {}, opened}
@@ -15,7 +41,7 @@ inspect :: proc(owner: ^Owner, token: u64, identity: rs.Identity, checkpoint_rev
  if reason != .None {status.reason = reason; return}
  defer posix.close(posix.FD(fd))
  status.phase = .Validate
- header, result, valid := validate_selected(dir, fd, owner.root_device, owner.root_uid, checkpoint_revision, checkpoint, cancel, cancel_ctx)
+ header, result, valid := validate_selected(dir, fd, owner.root_device, owner.root_uid, checkpoint_revision, checkpoint, cancel, cancel_ctx, known = known, barrier = barrier)
  if valid != .None {status.reason = valid; return}
  if header.identity != identity {status.reason = .Identity_Mismatch; return}
  if reason = validate_owner_binding(owner, token); reason != .None {status.reason = reason; return}

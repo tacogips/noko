@@ -6,9 +6,10 @@ import importlib.util
 from pathlib import Path
 import shutil
 import sys
-from concurrent.futures import ThreadPoolExecutor
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tests" / "command_steps"))
+from children import run_jobs  # noqa: E402
 
 # The staging and test runners of the command controls.
 _spec = importlib.util.spec_from_file_location("command_controls", ROOT / "tests" / "command_steps" / "mutations.py")
@@ -103,8 +104,7 @@ def main():
         shutil.rmtree(copy, ignore_errors=True)
         return None
 
-    with ThreadPoolExecutor(3) as pool:
-        problems = [p for p in pool.map(control, enumerate(CONTROLS, 1)) if p]
+    problems = [p for p in run_jobs(control, enumerate(CONTROLS, 1)) if p]
     for p in problems:
         print("FAIL " + p)
     print("dynamic_fanout mutations: %d controls, %d failures" % (len(CONTROLS), len(problems)))

@@ -1059,6 +1059,8 @@ Invocation :: struct {
 	path:   [posix.PATH_MAX + 16]u8,
 	facts:  Standalone_Facts,
 	asked:  int,
+	root_n: int, // the fixture directory in path, 0 when there is none
+	walks:  int,
 }
 
 @(private = "file")
@@ -1072,23 +1074,41 @@ invocation_admit :: proc(ctx: rawptr, facts: Standalone_Facts) -> bool {
 	return facts.bytes_unchanged && facts.root_unchanged && v.alive
 }
 
-// lifetime: v.intent borrows the root (the test's buffer) and v.path.
+// The source write and its close. A test refuses either one.
 @(private = "file")
-invocation_open :: proc(t: ^testing.T, v: ^Invocation, buf: ^[posix.PATH_MAX + 1]u8, suffix, text: string) -> bool {
-	root := fixture_store(t, buf, suffix)
+Setup_Io :: struct {
+	write: proc(fd: posix.FD, text: string) -> int,
+	close: proc(fd: posix.FD) -> bool,
+}
+
+@(private = "file")
+setup_write :: proc(fd: posix.FD, text: string) -> int {return int(posix.write(fd, raw_data(text), len(text)))}
+
+@(private = "file")
+setup_close :: proc(fd: posix.FD) -> bool {return posix.close(fd) == .OK}
+
+// Both results of the source file are checked, with the descriptor already
+// released, before the root is walked. Nothing is admitted on a refusal.
+// lifetime: v.intent borrows `root` (the test's buffer) and v.path.
+@(private = "file")
+invocation_set :: proc(v: ^Invocation, root, text: string, io := Setup_Io{setup_write, setup_close}) -> bool {
 	n := copy(v.path[:], root)
 	n += copy(v.path[n:], "/wf.json")
 	path := string(v.path[:n])
+	// The directory is the fixture's from here, admitted or not.
+	v.root_n = len(root)
 	fd := posix.open(cstring(&v.path[0]), {.WRONLY, .CREAT, .EXCL}, {.IRUSR, .IWUSR})
-	if !testing.expect(t, fd >= 0) {return false}
-	wrote := posix.write(fd, raw_data(text), len(text))
-	posix.close(fd)
+	if fd < 0 {return false}
+	wrote := io.write(fd, text)
+	closed := io.close(fd)
+	if wrote != len(text) || !closed {return false}
+	v.walks += 1
 	root_fd, device, inode, reason := walk_root(root)
-	if !testing.expect(t, wrote == len(text) && reason == .None) {return false}
+	if reason != .None {return false}
 	close_fd(root_fd)
 	fdev, finode, _, fsize, _, _, found := launch_file_meta(path)
 	commit, committed := launch_grant_commit({})
-	if !testing.expect(t, found && committed) {return false}
+	if !found || !committed {return false}
 	v.intent = {
 		req = {root = root, file = path, run_id = 1}, device = device, inode = inode,
 		file_device = fdev, file_inode = finode, file_size = fsize,
@@ -1096,16 +1116,70 @@ invocation_open :: proc(t: ^testing.T, v: ^Invocation, buf: ^[posix.PATH_MAX + 1
 	}
 	v.alive = true
 	lg.lg_init(&v.gate)
-	return testing.expect(t, lg.lg_prepare(&v.gate, true) && lg.lg_publish(&v.gate, true) &&
-		lg.lg_begin(&v.gate) && lg.lg_identify(&v.gate, true) && lg.lg_admit(&v.gate, true))
+	return lg.lg_prepare(&v.gate, true) && lg.lg_publish(&v.gate, true) &&
+		lg.lg_begin(&v.gate) && lg.lg_identify(&v.gate, true) && lg.lg_admit(&v.gate, true)
+}
+
+@(private = "file")
+invocation_open :: proc(t: ^testing.T, v: ^Invocation, buf: ^[posix.PATH_MAX + 1]u8, suffix, text: string) -> bool {
+	root := fixture_store(t, buf, suffix)
+	return testing.expect(t, invocation_set(v, root, text), "invocation setup")
 }
 
 @(private = "file")
 invocation_remove :: proc(v: ^Invocation) {
-	if v.intent.req.file == "" {return}
+	if v.root_n == 0 {return}
 	posix.unlink(cstring(&v.path[0]))
-	v.path[len(v.intent.req.root)] = 0
+	v.path[v.root_n] = 0
 	posix.rmdir(cstring(&v.path[0]))
+}
+
+@(private = "file")
+refused_short_write :: proc(fd: posix.FD, text: string) -> int {return int(posix.write(fd, raw_data(text), len(text) - 1))}
+
+// Closes all the same, so the refusal leaks no descriptor.
+@(private = "file")
+refused_close :: proc(fd: posix.FD) -> bool {
+	posix.close(fd)
+	return false
+}
+
+// The closes a setup made: every opened source is closed exactly once.
+@(private = "file")
+setup_closes: int
+
+@(private = "file")
+counted_close :: proc(fd: posix.FD) -> bool {
+	setup_closes += 1
+	return setup_close(fd)
+}
+
+@(private = "file")
+counted_refused_close :: proc(fd: posix.FD) -> bool {
+	setup_closes += 1
+	return refused_close(fd)
+}
+
+@(test)
+a_refused_invocation_setup_walks_no_root :: proc(t: ^testing.T) {
+	Row :: struct {io: Setup_Io, ok: bool, walks: int}
+	for row, index in ([?]Row{
+		{{refused_short_write, counted_close}, false, 0},
+		{{setup_write, counted_refused_close}, false, 0},
+		{{setup_write, counted_close}, true, 1},
+	}) {
+		buf: [posix.PATH_MAX + 1]u8
+		v: Invocation
+		defer invocation_remove(&v)
+		root := fixture_store(t, &buf, "/rh-setup-XXXXXX")
+		setup_closes = 0
+		ok := invocation_set(&v, root, "text", row.io)
+		testing.expectf(t, ok == row.ok && v.walks == row.walks, "row %d: %v after %d walks", index, ok, v.walks)
+		testing.expectf(t, setup_closes == 1, "row %d: %d closes", index, setup_closes)
+		if !row.ok {
+			testing.expectf(t, v.gate == (lg.Gate{}) && v.intent.req.file == "" && !v.alive, "row %d: something was admitted", index)
+		}
+	}
 }
 
 @(private = "file")

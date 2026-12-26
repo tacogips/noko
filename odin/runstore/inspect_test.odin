@@ -43,6 +43,12 @@ inspect_checks_identity_checkpoint_and_reservation :: proc(t: ^testing.T) {
  if !testing.expect(t, ok) {return}
  summary, result := inspect(&owner, token, h.identity, 1, digest)
  testing.expect(t, result.reason == .None && summary.identity == h.identity && summary.revision == 1 && summary.digest == digest)
+ // Without a live cursor the live inspection is the ordinary one.
+ live, live_status := inspect_live(&owner, token, h.identity, Stamp{generation = token, cursor = 1, identity = h.identity, revision = 1, digest = digest}, nil)
+ testing.expect(t, live_status.reason == .None && live == summary)
+ _, live_status = inspect_live(&owner, token, h.identity, Stamp{identity = h.identity, revision = 1, digest = {0 = 9}}, nil)
+ _, result = inspect(&owner, token, h.identity, 1, Digest{0 = 9})
+ testing.expect(t, live_status.reason != .None && live_status.reason == result.reason)
  probe := Cancel_Fixture{stop_at = 100}
  _, result = inspect(&owner, token, h.identity, 1, digest, cancel_fixture, &probe)
  if !testing.expect(t, result.reason == .None && probe.calls > 0) {return}

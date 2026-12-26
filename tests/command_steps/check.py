@@ -16,6 +16,7 @@ import base64
 import codecs
 import contextlib
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -51,15 +52,53 @@ MARKER_SECONDS = 60
 LOCK = threading.Lock()
 checks = 0
 failures = []
+# The expectations of the job that runs on this thread: [checks, failed].
+COLLECTED = threading.local()
 
 
 def expect(condition, what):
     global checks
+    box = getattr(COLLECTED, "box", None)
+    if box is not None:
+        box[0] += 1
+        if not condition:
+            box[1].append(what)
+        return
     with LOCK:
         checks += 1
         if not condition:
             failures.append(what)
             print("FAIL " + what, flush=True)
+
+
+def publish(box):
+    global checks
+    with LOCK:
+        checks += box[0]
+        for what in box[1]:
+            failures.append(what)
+            print("FAIL " + what, flush=True)
+
+
+def collected_jobs(one, items):
+    """run_jobs, with the expectations of each job held back until all have
+    joined and then counted and printed job by job in item order."""
+    items = list(items)
+    boxes = [[0, []] for _ in items]
+
+    def job(index):
+        previous = getattr(COLLECTED, "box", None)
+        COLLECTED.box = boxes[index]
+        try:
+            return one(items[index])
+        finally:
+            COLLECTED.box = previous
+
+    try:
+        return run_jobs(job, range(len(items)))
+    finally:
+        for box in boxes:
+            publish(box)
 
 
 # ---------------------------------------------------------------- pure
@@ -589,9 +628,99 @@ def case_stopping(binary, scratch, how):
         expect(cause(after) == "ambiguous" and len(h.starts()) == 1, "a killed command never repeats " + describe(after))
 
 
-def crashed(h, point, plan, *flags):
-    done = h.run(plan, *flags, env={"RH_CRASH_POINT": point})
-    expect(done.returncode == 42, "crash point %s reached %s" % (point, describe(done)))
+class Cut(Exception):
+    """A crash cut that did not happen as asked. The case stops before anything
+    recovers or compares the store."""
+
+
+def crashed(h, point, plan, *flags, grant=None, result=None):
+    """A run cut at `point`, proved by its exit and by the journal it left.
+    `grant` replaces the default grant of the Home; an empty list asks for no
+    authority. `result` is the bytes a cut after the result sync has staged."""
+    done = h.run(plan, *flags, env={"RH_CRASH_POINT": point}, grant=grant)
+    if done.returncode != 42:
+        problem = describe(done)
+    else:
+        problem = cut_problem(h, point, result)
+    expect(problem is None, "crash point %s reached %s" % (point, problem))
+    if problem is not None:
+        raise Cut("crash point %s: %s" % (point, problem))
+
+
+def cut_operations(point):
+    """The operations of a serial run cut at `point`, or None for an unknown
+    point. Every earlier step committed reserve, dispatch and complete."""
+    name, _, occurrence = point.partition(":")
+    n, step = int(occurrence or "1"), ["reserve", "dispatch", "complete"]
+    if name == "after_reserve":
+        return step * (n - 1) + step[:1]
+    if name == "after_dispatch":
+        return step * (n - 1) + step[:2]
+    if name == "after_receipt_commit":
+        return step * n
+    # The literal first step stages nothing, so sync n is that of serial n + 1.
+    if name == "after_result_sync":
+        return step * n + step[:2]
+    return None
+
+
+def result_name(key, data):
+    """The blob name of `data` under the 104 wire bytes of its key."""
+    wire = key + len(data).to_bytes(4, "little") + hashlib.sha256(data).digest()
+    return "r-" + hashlib.sha256(wire).hexdigest()
+
+
+def cut_problem(h, point, result):
+    """Why the stored run is not the one cut at `point`, or None."""
+    journal = journal_decoder()
+    try:
+        image = (h.store / RUN_JOURNAL).read_bytes()
+        records = journal.decode(image)
+        replay(journal, records)
+    except (OSError, journal.Bad) as error:
+        return "no readable journal: %s" % error
+    operations = [r["op"] for r in records]
+    if operations != cut_operations(point):
+        return "the journal holds %r" % operations
+    serial = 0
+    for index, record in enumerate(records):
+        key = record["key"]
+        if record["op"] == "reserve":
+            serial += 1
+            if [k.serial for k in record["issued"]] != [serial]:
+                return "record %d reserves another ticket" % index
+            continue
+        if key.serial != serial:
+            return "record %d names serial %d, not %d" % (index, key.serial, serial)
+        if record["op"] == "complete":
+            closed = [(c["ticket"], c["attempt"], c["disposition"]) for c in record["closed"]]
+            if closed != [(key.raw[72:96], key.attempt, journal.SUCCESS)]:
+                return "record %d is no success of its ticket" % index
+    ended = [r["cause"] for r in records]
+    last = (journal.CAUSE_NONE, journal.CAUSE_SUCCEEDED) if operations[-1] == "complete" else (journal.CAUSE_NONE,)
+    if any(c != journal.CAUSE_NONE for c in ended[:-1]) or ended[-1] not in last:
+        return "the journal ends the run early"
+    name = point.partition(":")[0]
+    if name not in ("after_dispatch", "after_result_sync"):
+        return None
+    # A dispatch and a later result sync leave the same journal: only the staged
+    # blob of the outstanding key tells them apart.
+    key = records[-1]["key"].raw
+    staged = []
+    try:
+        for path in (h.store / HOST_DIR).glob("r-*"):
+            data = path.read_bytes()
+            if path.name == result_name(key, data):
+                staged.append(data)
+    except OSError as error:
+        return "a staged result is unreadable: %s" % error
+    if name == "after_dispatch":
+        return "a result of the outstanding ticket is staged" if staged else None
+    if len(staged) != 1:
+        return "%d staged results of the outstanding ticket" % len(staged)
+    if result is not None and staged[0] != result:
+        return "the staged result is %r" % staged[0][:80]
+    return None
 
 
 def case_crash(binary, scratch, point, repeatable):
@@ -599,7 +728,7 @@ def case_crash(binary, scratch, point, repeatable):
     name = "crash_%s_%s" % (point, repeatable)
     h = Home(binary, scratch, name.replace(":", "_"))
     plan = h.plan(h.recorder("say", "done", output="stdout", repeatable=repeatable))
-    crashed(h, point, plan)
+    crashed(h, point, plan, result=b"done")
     before = len(h.starts())
     ran = point.startswith(("after_result_sync", "after_receipt_commit"))
     expect(before == (1 if ran else 0), name + " starts before recovery %d" % before)
@@ -757,7 +886,96 @@ def process(binary, scratch):
         except Exception:
             expect(False, "%s%r raised %s" % (case[0].__name__, case[1:], traceback.format_exc()[-800:]))
 
-    run_jobs(one, cases)
+    collected_jobs(one, cases)
+
+
+# ------------------------------------------------------------ live dispatch
+
+# Run 7: its journal, host directory and host binding, below the store.
+RUN_ID = 7
+RUN_JOURNAL = "0000000000000007/journal"
+HOST_DIR = "h-0000000000000007"
+HOST_BINDING = HOST_DIR + "/binding"
+OBSERVE_SECONDS = 600
+
+
+def journal_decoder():
+    """The independent decoder of the answer checks. Loaded on first use, so a
+    staged copy of this folder alone still imports this module."""
+    spec = importlib.util.spec_from_file_location("journal_decoder", ROOT / "tests" / "answer_cross" / "journal.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def replay(journal, records):
+    """The tickets live after the decoded records of a run without recovery, as
+    {ticket bytes: (issued key, dispatched)}, empty once the run has ended.
+    Raises journal.Bad for a history such a run never writes."""
+    live, highest, identity = {}, 0, None
+    run = RUN_ID.to_bytes(8, "little")
+    for record in records:
+        op, key = record["op"], record["key"]
+        identity = record["identity"] if identity is None else identity
+        journal.need(record["identity"] == identity and identity[:8] == run, "another run")
+        journal.need(op in ("reserve", "dispatch", "progress", "poll", "complete"), "operation " + op)
+        journal.need(op == "complete" or not record["closed"], op + " closes a ticket")
+        journal.need(op == "reserve" or not record["issued"], op + " issues a ticket")
+        if op == "dispatch":
+            held = live.get(key.raw[72:96])
+            journal.need(held is not None and held[0].raw == key.raw, "dispatch of a key that was not issued")
+            journal.need(not held[1], "dispatched twice")
+            live[key.raw[72:96]] = (held[0], True)
+        if op == "complete":
+            held = live.get(key.raw[72:96])
+            journal.need(held is not None and held[0].raw == key.raw and held[1], "completion of a key not dispatched")
+            journal.need(any(c["ticket"] == key.raw[72:96] for c in record["closed"]), "completion without its closure")
+        for receipt in record["closed"]:
+            held = live.pop(receipt["ticket"], None)
+            journal.need(held is not None and held[0].attempt == receipt["attempt"], "closure of another attempt")
+        for issued in record["issued"]:
+            ticket = issued.raw[72:96]
+            journal.need(issued.raw[:72] == identity and ticket[:8] == run, "a key of another run")
+            journal.need(ticket not in live, "a live ticket is issued again")
+            journal.need(issued.attempt > highest, "a stale attempt")
+            highest = issued.attempt
+            live[ticket] = (issued, False)
+        if record["cause"] != journal.CAUSE_NONE:
+            live.clear()
+    return live
+
+
+def outstanding(journal, image):
+    """The (run, serial, step, wave, item) of every ticket that one image holds
+    dispatched and not closed, empty once it is terminal. None for bytes that
+    are not one whole sealed journal of a history without recovery."""
+    try:
+        live = replay(journal, journal.decode(image))
+    except journal.Bad:
+        return None
+    return {(int.from_bytes(k.raw[72:80], "little"), k.serial, k.step, k.wave, k.item)
+            for k, dispatched in live.values() if dispatched}
+
+
+def observe_dispatched(h, child, want, seconds=None):
+    """True once one selected image of the run holds exactly the tickets `want`
+    dispatched while the child lives. False when the child has exited or the
+    time is up."""
+    journal = journal_decoder()
+    deadline = time.monotonic() + (OBSERVE_SECONDS if seconds is None else seconds)
+    while child.poll() is None:
+        try:
+            # One read of one file: a publication replaces it by name.
+            image = (h.store / RUN_JOURNAL).read_bytes()
+            bound = (h.store / HOST_BINDING).stat().st_size > 0
+        except OSError:
+            image, bound = b"", False
+        if bound and outstanding(journal, image) == want and child.poll() is None:
+            return True
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    return False
 
 
 # ---------------------------------------------------------------- surfaces

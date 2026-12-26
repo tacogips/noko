@@ -2,6 +2,8 @@
 #+build darwin
 package runhost
 
+import "base:runtime"
+import "core:mem"
 import ds "../datastep"
 import fr "../flowrun"
 import rs "../runstate"
@@ -185,19 +187,114 @@ versioned_runs_refuse_other_run_modes :: proc(t: ^testing.T) {
 	testing.expect(t, !versioned_request_ok({durable_window = true}, false))
 }
 
+// The owners a data step test acts on, all from one allocator.
+// lifetime: the fixture owns every pointer. The slot borrows views of the plan
+// and a job borrows the slot, so the pool is joined and destroyed first.
+@(private = "file")
+Step_Fix :: struct {
+	a:       mem.Allocator,
+	plan:    ^fr.Plan,
+	session: ^Session,
+	head:    ^rs.Workspace,
+	slot:    ^Data_Slot,
+	pool:    ^fr.Effect_Pool,
+}
+
+// The whole fixture or nothing: a refusal releases what was made. Without a
+// plan text there is no plan.
+@(private = "file")
+step_fix_open :: proc(f: ^Step_Fix, plan_text: string, a: mem.Allocator) -> bool {
+	f^ = {a = a}
+	complete := false
+	defer if !complete {step_fix_close(f)}
+	if plan_text != "" {
+		plan, code := fr.plan_compile(transmute([]u8)plan_text, a)
+		if code != .None {return false}
+		f.plan = plan
+	}
+	err: mem.Allocator_Error
+	f.session, err = new(Session, a)
+	if err != nil {return false}
+	f.head, err = new(rs.Workspace, a)
+	if err != nil {return false}
+	f.slot, err = new(Data_Slot, a)
+	if err != nil {return false}
+	f.pool, err = new(fr.Effect_Pool, a)
+	if err != nil {return false}
+	if !fr.effect_pool_create(f.pool, a, 9, fr.native_now_ms(), 60000) {return false}
+	complete = true
+	return true
+}
+
+@(private = "file")
+step_fix_close :: proc(f: ^Step_Fix) {
+	if f.pool != nil {
+		fr.effect_pool_destroy(f.pool)
+		free(f.pool, f.a)
+	}
+	if f.slot != nil {free(f.slot, f.a)}
+	if f.head != nil {free(f.head, f.a)}
+	if f.session != nil {free(f.session, f.a)}
+	if f.plan != nil {fr.plan_release(&f.plan)}
+	f^ = {}
+}
+
+@(private = "file")
+Refusing :: struct {
+	backing:        mem.Allocator,
+	count, fail_at: int,
+}
+
+@(private = "file")
+refusing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	f := (^Refusing)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		f.count += 1
+		if f.count == f.fail_at {return nil, .Out_Of_Memory}
+	}
+	return f.backing.procedure(f.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+// Every setup allocation refused on its own: the fixture says so and keeps
+// nothing, so no test body acts on a missing owner and no job starts.
+@(test)
+a_step_fixture_is_whole_or_absent :: proc(t: ^testing.T) {
+	succeeded := false
+	refusals := 0
+	for at in 1 ..= 256 {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, runtime.heap_allocator())
+		defer mem.tracking_allocator_destroy(&track)
+		refusing := Refusing{backing = mem.tracking_allocator(&track), fail_at = at}
+		f: Step_Fix
+		ok := step_fix_open(&f, JOIN_PLAN, {procedure = refusing_proc, data = &refusing})
+		if ok {
+			succeeded = true
+			step_fix_close(&f)
+		} else {
+			refusals += 1
+			testing.expectf(t, refusing.count >= at, "allocation %d: refused without the injection", at)
+			testing.expectf(t, f == (Step_Fix{}), "allocation %d: an owner is left", at)
+		}
+		testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "allocation %d leaks", at)
+		if succeeded {break}
+	}
+	// The plan, the session, the head, the slot, the pool and its runner.
+	testing.expectf(t, succeeded && refusals >= 6, "%d refusals", refusals)
+}
+
 @(test)
 step_failures_hold_no_input :: proc(t: ^testing.T) {
 	MARKER :: "canary-91c3-input"
 	input := `{"items":[{"secret":"` + MARKER + `"}]}`
-	slot := new(Data_Slot)
-	defer free(slot)
+	f: Step_Fix
+	if !testing.expect(t, step_fix_open(&f, "", context.allocator), "setup refused") {return}
+	defer step_fix_close(&f)
+	slot, pool := f.slot, f.pool
 	slot.a = context.allocator
 	slot.view = {op = .Select, config = `{"items":"{{items}}","whereAll":[{"path":"/zz","equals":"q"}]}`}
 	slot.limit = 4096
-	pool := new(fr.Effect_Pool)
-	defer free(pool)
-	defer fr.effect_pool_destroy(pool)
-	if !pool_open(t, pool) {return}
 	eff := fr.Effect{kind = .Data, ticket = {run_id = 9, serial = 1}, input = input}
 	job, started := fr.effect_pool_begin_command(pool, eff, {ctx = slot, run = data_work})
 	if !testing.expect(t, started) {return}
@@ -233,16 +330,14 @@ the_join_source_is_the_latest_success_of_the_fanout_step :: proc(t: ^testing.T) 
 	if !testing.expect_value(t, made, st_none()) {return}
 	defer close_fd(host)
 
-	plan, code := fr.plan_compile(transmute([]u8)string(JOIN_PLAN), context.allocator)
-	if !testing.expect_value(t, code, fr.Code.None) {return}
-	defer fr.plan_release(&plan)
-
-	s := new(Session)
-	defer free(s)
+	f: Step_Fix
+	if !testing.expect(t, step_fix_open(&f, JOIN_PLAN, context.allocator), "setup refused") {return}
+	// Destroys the pool first; the slot, the plan and their views outlive every join.
+	defer step_fix_close(&f)
+	s, slot, pool := f.session, f.slot, f.pool
 	s.a = context.allocator
-	s.plan = plan
-	s.head = new(rs.Workspace)
-	defer free(s.head)
+	s.plan = f.plan
+	s.head = f.head
 	s.identity = {run_id = 1, definition = {0 = 1}, policy = {0 = 2}}
 	s.result_ctx = {host_fd = host, device = device, identity = s.identity}
 
@@ -262,8 +357,6 @@ the_join_source_is_the_latest_success_of_the_fanout_step :: proc(t: ^testing.T) 
 		if !testing.expect_value(t, stage_result(&s.result_ctx, key, ref, text), st_none()) {return}
 		s.head.receipts[row.serial-1] = {ticket = key.ticket, attempt = key.attempt, disposition = .Success, output = ref}
 	}
-	slot := new(Data_Slot)
-	defer free(slot)
 	join := fr.Ticket{run_id = 1, serial = 5, step = 2}
 	testing.expect(t, join_source(s, join, slot))
 	testing.expect_value(t, string(slot.source[:slot.source_n]), "latest")
@@ -274,10 +367,6 @@ the_join_source_is_the_latest_success_of_the_fanout_step :: proc(t: ^testing.T) 
 
 	// The reused slot: each gather, failed or not, is wiped before a compose,
 	// and the same gather works again afterwards.
-	pool := new(fr.Effect_Pool)
-	defer free(pool)
-	defer fr.effect_pool_destroy(pool)
-	if !pool_open(t, pool) {return}
 	Gather :: struct {serial: u32, ok: bool}
 	for row, round in ([?]Gather{{5, true}, {1, false}, {5, true}}) {
 		data_gather_cleared = 0

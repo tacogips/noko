@@ -926,7 +926,8 @@ for mode in $check_modes; do
   odin test odin/rootresult -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/rootresult-$mode"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,operator,rootresult -o:"$mode" -out:"$d/noko-$mode"
   # A fresh private fixture for each mode, seeded by the production writer of the checked build.
-  RR_FIXTURE="$d/fixture-$mode"
+  # The space in the name is part of the check: the manifest is split at spaces.
+  RR_FIXTURE="$d/root fixture-$mode"
   python -B tests/root_result/prepare.py "$d/noko-$mode" "$RR_FIXTURE"
   export RR_FIXTURE
   odin test tests/root_result/native -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/root-native-$mode"
@@ -6134,7 +6135,7 @@ for mode in $check_modes; do
   for suite in datastep flowplan flowplan/local runstate sessiondiff noderun; do
     odin test "odin/$suite" $opts -o:"$mode" -out:"$work/$mode/$(echo "$suite" | tr / -)-tests"
   done
-  for row in flowrun:4 runstore:2 runhost:6; do
+  for row in flowrun:4 runstore:2 runhost:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$work/$mode/$package.XXXXXXXX")
     mkdir "$fixture/.raven"

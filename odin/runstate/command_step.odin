@@ -26,7 +26,8 @@ record_payload :: proc(plan: ^fc.Plan, h: Header, r: Record) -> (ref: Ref, neede
 	if plan == nil || e.op != .Complete {return {}, false, true}
 	kind := fc.plan_node_kind(plan, e.key.ticket.step)
 	traits := fc.kind_traits(kind)
-	// An agent result exists in every journal; other recorded kinds only in version 4.
+	// An agent result exists in every journal. Another recorded kind has one only
+	// under header.commands, which command version 4 and dynamic version 5 set.
 	recorded := traits.recorded && (kind == .Agent || h.commands)
 	evidence := keeps_evidence(plan, h, e.key.ticket.step)
 	single := r.closed_count == 1 && r.closed[0].ticket == e.key.ticket && r.closed[0].attempt == e.key.attempt

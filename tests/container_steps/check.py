@@ -564,7 +564,7 @@ def case_mixed(binary, scratch):
 def case_crash(driver, scratch, point, repeatable):
     h = Box(driver, scratch, "crash_%s_%s" % (point.replace(":", "_"), repeatable))
     name = "crash_%s_%s" % (point, repeatable)
-    cs.crashed(h, point, h.plan(box("say", "done", repeatable=repeatable)))
+    cs.crashed(h, point, h.plan(box("say", "done", repeatable=repeatable)), result=b"done")
     before = len(h.runs())
     expect(before == (1 if point.startswith(("after_result_sync", "after_receipt_commit")) else 0),
            "%s starts before recovery %d" % (name, before))
@@ -664,8 +664,7 @@ def records(driver, scratch):
 
     command = Box(old, scratch, "old_command")
     plan = cs.Home.plan(command, command.recorder("say", "old", output="stdout"))
-    done = command.run(plan, env={"RH_CRASH_POINT": "after_dispatch:2"}, grant=cs.Home.grant(command))
-    expect(done.returncode == 42, "the base binary writes a command store " + describe(done))
+    cs.crashed(command, "after_dispatch:2", plan, grant=cs.Home.grant(command))
     command.binary = str(Path(driver).resolve())
     done = command.call("resume")
     expect(cause(done) == "ambiguous" and not command.starts(), "a command store resumes " + describe(done))
@@ -673,8 +672,7 @@ def records(driver, scratch):
     data = Box(old, scratch, "old_data")
     plan = data.write_plan([{"id": "s", "kind": "literal", "text": "{}"},
                             {"id": "c", "kind": "data", "data": {"op": "noko/json-compose", "config": {"payload": {}}}}])
-    done = data.run(plan, env={"RH_CRASH_POINT": "after_dispatch:2"}, grant=[])
-    expect(done.returncode == 42, "the base binary writes a data store " + describe(done))
+    cs.crashed(data, "after_dispatch:2", plan, grant=[])
     data.binary = str(Path(driver).resolve())
     done = data.call("resume")
     expect(cause(done) == "succeeded", "a data store resumes " + describe(done))

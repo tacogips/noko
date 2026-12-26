@@ -3,7 +3,10 @@ package runstate
 import fc "../flowcore"
 
 // The store supplies a stable snapshot, followed by exactly one End.
-// Payload is borrowed until the next read and present only for agent success.
+// Payload is borrowed until the next read. It is present for the reference
+// record_payload names (a recorded success under the matching header, or a
+// failure that keeps evidence) and for the canonical window overflow closure,
+// and absent from every other record.
 Read_Status :: enum u8 {Failed, Next, End}
 Read_Record :: #type proc(ctx: rawptr) -> (record: Record, payload: []u8, status: Read_Status)
 

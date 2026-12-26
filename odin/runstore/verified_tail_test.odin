@@ -251,3 +251,81 @@ a_failed_candidate_sync_yields_no_pin :: proc(t: ^testing.T) {
 	reason = prepare_pending(i32(dir), i32(fd), r.owner.root_device, r.owner.root_uid, r.h, expected, pin_out = &pin)
 	testing.expect(t, reason == .None && pin == r.owner.verified.pin && pin.pinned)
 }
+
+// One live inspection of the current cursor and its counts.
+@(private = "file")
+looked :: proc(r: ^Tail_Run, barrier: Barrier = sync_selected) -> (summary: Summary, reason: Reason, decodes, checks: int) {
+	record_decodes, frame_checks = 0, 0
+	got, status := inspect_live_through(&r.owner, r.token, r.h.identity, r.stamp, r.head, barrier)
+	return got, status.reason, record_decodes, frame_checks
+}
+
+// The live inspection checks every frame twice and decodes none, the cold one
+// decodes each once. Both report the same summary.
+@(test)
+a_live_inspection_decodes_no_record :: proc(t: ^testing.T) {
+	for old in ([?]int{1, FRAME_BLOCK, FRAME_BLOCK + 1}) {
+		r := Tail_Run{root = -1}
+		defer tail_close(&r)
+		if !tail_open(t, &r, old, "vtf") {return}
+		live, reason, decodes, checks := looked(&r)
+		testing.expectf(t, reason == .None && decodes == 0 && checks == 2 * old, "%d frames live: %v, %d decodes, %d checks", old, reason, decodes, checks)
+		testing.expect(t, live.revision == r.stamp.revision && live.digest == r.stamp.digest && live.terminal == (rs.Terminal{}) && live.mode == .Window)
+
+		// Facts of another cursor are not this one's.
+		saved := r.owner.verified
+		r.owner.verified.stamp.cursor -= 1
+		cold, cold_reason, cold_decodes, cold_checks := looked(&r)
+		testing.expectf(t, cold_reason == .None && cold_decodes == old && cold_checks == 2 * old, "%d stale: %d decodes, %d checks", old, cold_decodes, cold_checks)
+		testing.expect(t, cold == live)
+		r.owner.verified = {}
+		cold, cold_reason, cold_decodes, _ = looked(&r)
+		testing.expect(t, cold_reason == .None && cold_decodes == old && cold == live)
+		r.owner.verified = saved
+
+		// A refused barrier ends both routes the same way and keeps the owner.
+		_, reason, decodes, checks = looked(&r, refused_barrier)
+		testing.expectf(t, reason == .IO && decodes == 0 && checks == old, "%d barrier: %v, %d checks", old, reason, checks)
+		testing.expect(t, !r.owner.poisoned && r.owner.verified.live)
+		_, reason, _, _ = looked(&r)
+		testing.expect_value(t, reason, Reason.None)
+	}
+}
+
+// A damaged or resealed image ends a live inspection as it ends a cold one, and
+// a replaced owner lock revokes the cursor.
+@(test)
+a_live_inspection_fails_as_a_cold_one :: proc(t: ^testing.T) {
+	Damage :: enum {Changed_Byte, Resealed}
+	for damage in Damage {
+		reasons: [2]Reason
+		for cold, i in ([2]bool{false, true}) {
+			r := Tail_Run{root = -1}
+			defer tail_close(&r)
+			if !tail_open(t, &r, 3, "vtg") {return}
+			if cold {r.owner.verified = {}}
+			switch damage {
+			case .Changed_Byte:
+				if !damage_second_frame(t, &r) {return}
+			case .Resealed:
+				if !reseal(t, &r) {return}
+			}
+			summary, reason, _, _ := looked(&r)
+			reasons[i] = reason
+			testing.expectf(t, reason != .None && summary == (Summary{}), "%v cold %v: accepted", damage, cold)
+		}
+		testing.expectf(t, reasons[0] == reasons[1], "%v: %v live, %v cold", damage, reasons[0], reasons[1])
+	}
+
+	r := Tail_Run{root = -1}
+	defer tail_close(&r)
+	if !tail_open(t, &r, 3, "vth") {return}
+	if !testing.expect(t, posix.renameat(r.root, "owner.lock", r.root, "lock.aside") == .OK) {return}
+	defer posix.renameat(r.root, "lock.aside", r.root, "owner.lock")
+	_, reason, _, _ := looked(&r)
+	testing.expect_value(t, reason, Reason.Ownership_Lost)
+	testing.expect(t, r.owner.poisoned && !r.owner.verified.live)
+}
+
+@(private = "file")
+refused_barrier :: proc "contextless" (file, directory: i32) -> Reason {return .IO}

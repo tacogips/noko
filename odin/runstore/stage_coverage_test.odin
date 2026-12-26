@@ -21,19 +21,96 @@ blob_fixture :: proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) -> (int, 
  }
 }
 
+// The steps of the fixture after its directory is open. A test refuses one.
+Coverage_Steps :: struct {
+ metadata: proc "contextless" (fd: i32) -> (Metadata, bool),
+ acquire:  proc(owner: ^Owner, root: i32, device, inode: u64) -> (u64, Status),
+ close:    proc(fd: posix.FD) -> posix.result,
+}
+
+@(private)
+coverage_close :: proc(fd: posix.FD) -> posix.result {return posix.close(fd)}
+
+// Takes over `fd`. It is returned with a published token, or closed once with
+// nothing published. The owner opens descriptors of its own.
+@(private)
+coverage_hold :: proc(fd: posix.FD, owner: ^Owner, token: ^u64, steps := Coverage_Steps{fd_metadata, acquire, coverage_close}) -> (root: posix.FD, meta: Metadata, ok: bool) {
+ held, found := steps.metadata(i32(fd))
+ if !found {
+  _ = steps.close(fd)
+  return -1, {}, false
+ }
+ got, status := steps.acquire(owner, i32(fd), held.device, held.inode)
+ if got == 0 || status.reason != .None {
+  _ = steps.close(fd)
+  return -1, {}, false
+ }
+ token^ = got
+ return fd, held, true
+}
+
 @(private)
 coverage_root :: proc(t: ^testing.T, owner: ^Owner, token: ^u64, prefix: string) -> (root: posix.FD, meta: Metadata, ok: bool) {
  path := [18]u8{'.','r','a','v','e','n','/',0,0,0,0,0,0,0,0,0,0,0}
  copy(path[7:], prefix)
  copy(path[7+len(prefix):], "XXXXXX")
  if posix.mkdtemp(&path[0]) == nil {testing.expect(t, false); return -1, {}, false}
- root = posix.open(cstring(&path[0]), {.DIRECTORY})
- if root < 0 {testing.expect(t, false); return -1, {}, false}
- meta, ok = fd_metadata(i32(root))
- if !ok {testing.expect(t, false); return -1, {}, false}
- token^, _ = acquire(owner, i32(root), meta.device, meta.inode)
- if !testing.expect(t, token^ != 0) {return -1, {}, false}
- return root, meta, true
+ opened := posix.open(cstring(&path[0]), {.DIRECTORY})
+ if opened < 0 {testing.expect(t, false); return -1, {}, false}
+ root, meta, ok = coverage_hold(opened, owner, token)
+ testing.expect(t, ok, "the fixture owner")
+ return
+}
+
+@(private = "file", thread_local)
+coverage_closes: int
+
+@(private = "file")
+counted_coverage_close :: proc(fd: posix.FD) -> posix.result {
+ coverage_closes += 1
+ return posix.close(fd)
+}
+
+@(private = "file")
+refused_metadata :: proc "contextless" (fd: i32) -> (Metadata, bool) {return {}, false}
+
+@(private = "file")
+refused_acquire :: proc(owner: ^Owner, root: i32, device, inode: u64) -> (u64, Status) {return 0, {reason = .IO, phase = .Acquire}}
+
+@(test)
+a_refused_coverage_root_closes_its_directory :: proc(t: ^testing.T) {
+ Row :: struct {steps: Coverage_Steps, ok: bool}
+ for row, index in ([?]Row{
+  {{refused_metadata, acquire, counted_coverage_close}, false},
+  {{fd_metadata, refused_acquire, counted_coverage_close}, false},
+  {{fd_metadata, acquire, counted_coverage_close}, true},
+ }) {
+  path := [18]u8{'.','r','a','v','e','n','/','c','v','h','X','X','X','X','X','X',0,0}
+  if !testing.expect(t, posix.mkdtemp(&path[0]) != nil) {return}
+  defer posix.rmdir(cstring(&path[0]))
+  opened := posix.open(cstring(&path[0]), {.DIRECTORY})
+  if !testing.expect(t, opened >= 0) {return}
+  owner: Owner
+  token: u64
+  coverage_closes = 0
+  root, _, ok := coverage_hold(opened, &owner, &token, row.steps)
+  testing.expectf(t, ok == row.ok, "row %d: %v", index, ok)
+  if !row.ok {
+   testing.expectf(t, root == -1 && token == 0 && !owner.live, "row %d: something was published", index)
+   testing.expectf(t, coverage_closes == 1, "row %d: %d closes", index, coverage_closes)
+   continue
+  }
+  testing.expect(t, root == opened && token != 0 && coverage_closes == 0)
+  // The two ownerships end independently.
+  testing.expect(t, close(&owner, token).reason == .None)
+  _, still := fd_metadata(i32(root))
+  testing.expect(t, still, "the fixture descriptor outlives the owner")
+  testing.expect_value(t, posix.close(root), posix.result.OK)
+  owner_root := posix.open(cstring(&path[0]), {.DIRECTORY})
+  if !testing.expect(t, owner_root >= 0) {return}
+  posix.unlinkat(owner_root, "owner.lock", {})
+  posix.close(owner_root)
+ }
 }
 
 @(test)

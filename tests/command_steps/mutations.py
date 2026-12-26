@@ -29,6 +29,9 @@ def stage(work, name):
     copy.mkdir(parents=True)
     shutil.copytree(ROOT / "odin", copy / "odin")
     shutil.copytree(ROOT / "tests" / "command_steps", copy / "tests" / "command_steps")
+    # The staged harness reads stored journals with the independent decoder.
+    (copy / "tests" / "answer_cross").mkdir()
+    shutil.copy(ROOT / "tests" / "answer_cross" / "journal.py", copy / "tests" / "answer_cross" / "journal.py")
     shutil.copytree(ROOT / "examples", copy / "examples")
     (copy / "vendor").symlink_to(ROOT / "vendor")
     return copy

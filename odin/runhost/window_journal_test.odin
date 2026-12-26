@@ -9,6 +9,7 @@ package runhost
 
 import "base:runtime"
 import "core:mem"
+import "core:fmt"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -236,6 +237,23 @@ wj_store_revision :: proc(fx: ^Wj_Fix) -> u64 {
 	return summary.revision
 }
 
+// Flips the middle byte of the selected journal in place.
+@(private = "file")
+wj_flip_middle :: proc(t: ^testing.T, fx: ^Wj_Fix) -> bool {
+	name := id_hex(WJ_RUN)
+	path := fmt.ctprintf("%s/%s/journal", fx.root, string(name[:]))
+	fd := posix.open(path, {.RDWR})
+	if !testing.expect(t, fd >= 0) {return false}
+	defer posix.close(fd)
+	info: posix.stat_t
+	if !testing.expect(t, posix.fstat(fd, &info) == .OK) {return false}
+	at := posix.off_t(info.st_size / 2)
+	one: [1]u8
+	if !testing.expect(t, posix.pread(fd, raw_data(one[:]), 1, at) == 1) {return false}
+	one[0] ~= 1
+	return testing.expect(t, posix.pwrite(fd, raw_data(one[:]), 1, at) == 1)
+}
+
 @(private = "file")
 wj_receipt :: proc(fx: ^Wj_Fix) -> (data: Receipt_Data, ok: bool) {
 	buf: [RECEIPT_BYTES]u8
@@ -260,6 +278,15 @@ window_journal_pure_run_commits_swaps_and_publishes_receipts :: proc(t: ^testing
 	testing.expect(t, wj_dispatch(t, fx, k0) && wj_dispatch(t, fx, k1))
 	// The operand of item one is the exact text, and the head matches the store.
 	testing.expect_value(t, wj_store_revision(fx), fx.s.head.revision)
+	// The live head is owned. With an interior frame changed it is not, and a
+	// start observed without ownership is refused.
+	testing.expect(t, window_journal_owner_ok(&fx.j))
+	if !wj_flip_middle(t, fx) {return}
+	refused := Right{key = k1, present = true}
+	observed := Start_Observation{live_key = k1, has_live = true, owner_ok = window_journal_owner_ok(&fx.j), has_authority = true, clock_ok = true, remaining_ok = true}
+	testing.expect(t, !observed.owner_ok && !consume_start(&refused, observed) && !refused.spent)
+	if !wj_flip_middle(t, fx) {return}
+	testing.expect(t, window_journal_owner_ok(&fx.j), "the restored image is owned again")
 	// Reverse settlement, then a refill into the freed slot without waiting.
 	testing.expect(t, wj_complete(t, fx, k1))
 	k2, ok2 := wj_reserve(t, fx)

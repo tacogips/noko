@@ -22,7 +22,6 @@ import tarfile
 import tempfile
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -37,7 +36,6 @@ TIMEOUT = cs.TIMEOUT
 # The commit this slice starts from, and the one before command steps.
 BASE_COMMIT = "9b6f091c003b09ae7ef76bc98b7a0dd85127aa21"
 OLD_COMMIT = cs.BASE_COMMIT
-RUN_DIR = "h-0000000000000007"
 MARKER = "canary-9d3e-items"
 
 
@@ -284,11 +282,16 @@ def crash_plan(h):
 
 
 CRASH_WANT = canonical({"got": [canonical({"v": v}) for v in "abc"]}).encode()
+# What result sync k of crash_plan stages: the source, three workers, the join.
+CRASH_STAGED = [canonical({"items": ["a", "b", "c"]}).encode(), *[canonical({"v": v}).encode() for v in "abc"],
+                CRASH_WANT]
 
 
 def case_crash(driver, scratch, point):
     h = cs.Home(driver, scratch, "crash_" + point.replace(":", "_"))
-    cs.crashed(h, point, crash_plan(h))
+    name, _, occurrence = point.partition(":")
+    staged = CRASH_STAGED[int(occurrence) - 1] if name == "after_result_sync" else None
+    cs.crashed(h, point, crash_plan(h), grant=[], result=staged)
     done = h.call("resume")
     expect(cause(done) == "succeeded" and sink(done) == ref(CRASH_WANT) and len(receipts(done)) == 6,
            point + " resumes to the uncut join " + describe(done))
@@ -306,26 +309,13 @@ def crash_points():
 
 def case_crash_command(driver, scratch):
     h = cs.Home(driver, scratch, "crash_command")
-    plan = wave_plan(h, '["a","b"]', worker={"id": "w", "kind": "command", "command": h.recorder("say", "x")})
-    cs.crashed(h, "after_result_sync:1", plan, *h.grant())
+    # The stdout form: the sync cut stages exactly the text, not a JSON report.
+    plan = wave_plan(h, '["a","b"]', worker={"id": "w", "kind": "command",
+                                             "command": h.recorder("say", "x", output="stdout")})
+    cs.crashed(h, "after_result_sync:1", plan, result=b"x")
     done = h.call("resume")
     expect(done.returncode == 1 and cause(done) == "ambiguous" and len(h.starts()) == 1,
            "a command worker that may have run is not repeated " + describe(done))
-
-
-def dispatched(h, child):
-    """Waits until the workers have been dispatched: the journal stops growing."""
-    journal = h.store / RUN_DIR / "journal"
-    deadline = time.monotonic() + 600
-    size, since = -1, time.monotonic()
-    while time.monotonic() < deadline and child.poll() is None:
-        now = journal.stat().st_size if journal.exists() else -1
-        if now != size:
-            size, since = now, time.monotonic()
-        elif size > 0 and time.monotonic() - since > 2:
-            return True
-        time.sleep(0.05)
-    return False
 
 
 def case_cancel(binary, scratch):
@@ -335,13 +325,15 @@ def case_cancel(binary, scratch):
     child = subprocess.Popen(h.argv("run", [plan]), env=h.env(None), cwd=h.root,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        expect(dispatched(h, child), "two sleeps are dispatched")
+        # Items 0 and 1 of the wave of the source serial 1, at step 1.
+        if not cs.observe_dispatched(h, child, {(7, 2, 1, 1, 0), (7, 3, 1, 1, 1)}):
+            expect(False, "two sleeps are dispatched")
+            return
         start = time.monotonic()
         expect(h.call("cancel").returncode in (0, 1), "cancel is accepted")
         out, err = child.communicate(timeout=TIMEOUT)
     finally:
-        if child.poll() is None:
-            child.kill()
+        expect(cs.reap(child), "the cancelled driver is reaped")
     done = subprocess.CompletedProcess([], child.returncode, out, err)
     expect(cause(done) == "cancelled" and time.monotonic() - start < 30, "cancel ends the wave " + describe(done))
     states = [r.get("disposition") for r in receipts(done)]
@@ -363,10 +355,9 @@ def process(binary, scratch):
         try:
             case[0](binary, scratch, *case[1:])
         except Exception:
-            expect(False, "%s%r raised %s" % (case[0].__name__, case[1:], traceback.format_exc()[-800:]))
+            cs.expect(False, "%s%r raised %s" % (case[0].__name__, case[1:], traceback.format_exc()[-800:]))
 
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(one, cases))
+    cs.collected_jobs(one, cases)
 
 
 # ---------------------------------------------------------------- records
@@ -392,9 +383,9 @@ def build_driver(scratch, commit):
 def new_store(driver, scratch, older):
     """A store of this binary is refused by every older one before any write."""
     h = cs.Home(driver, scratch, "new")
-    cs.crashed(h, "after_dispatch:10", wave_plan(h, json.dumps(list("abcdefghi"))))
+    cs.crashed(h, "after_dispatch:10", wave_plan(h, json.dumps(list("abcdefghi"))), grant=[])
     stored = h.snapshot()
-    binding, journal = stored[RUN_DIR + "/binding"], stored[RUN_DIR + "/journal"]
+    binding, journal = stored[cs.HOST_BINDING], stored[cs.RUN_JOURNAL]
     expect(binding[:16] == b"NOKOHST2NOKORUN2", "the binding pair %r" % binding[:16])
     expect(journal[:10] == b"NOKORUN1\x05\x00", "journal version five %r" % journal[:10])
     for binary, label in older:
@@ -427,12 +418,12 @@ def old_stores(driver, scratch, base):
         h = cs.Home(base, scratch, "old_" + name)
         plan = build(h)
         if point:
-            cs.crashed(h, point, plan)
+            cs.crashed(h, point, plan, grant=[])
         else:
             done = h.call("run", plan)
             expect(cause(done) == "succeeded", name + " base run " + describe(done))
         before, was = h.snapshot(), h.call("status")
-        expect(before[RUN_DIR + "/journal"][8:10] == bytes((version, 0)), name + " base version")
+        expect(before[cs.RUN_JOURNAL][8:10] == bytes((version, 0)), name + " base version")
         h.binary = str(Path(driver).resolve())
         now = h.call("status")
         expect(now.stdout == was.stdout and now.returncode == was.returncode, name + " same report " + describe(now))
@@ -440,7 +431,7 @@ def old_stores(driver, scratch, base):
         if point:
             done = h.call("resume")
             expect(cause(done) == "succeeded", name + " resumes " + describe(done))
-            expect(h.snapshot()[RUN_DIR + "/journal"][8:10] == bytes((version, 0)), name + " keeps its version")
+            expect(h.snapshot()[cs.RUN_JOURNAL][8:10] == bytes((version, 0)), name + " keeps its version")
 
 
 def records(driver, scratch):

@@ -4,7 +4,9 @@
 The unit adapter is fed transcripts of runs that must not count, and the stage
 of the command controls must import check_modes from itself."""
 import contextlib
+import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -102,8 +104,8 @@ def staged_import(scratch):
     command = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(command)
     copy = command.command_stage(scratch, "staged").resolve()
-    program = ("import runpy, sys; runpy.run_path(sys.argv[1], run_name='staged'); "
-               "print(sys.modules['check_modes'].__file__)")
+    program = ("import runpy, sys; staged = runpy.run_path(sys.argv[1], run_name='staged'); "
+               "print(sys.modules['check_modes'].__file__); print(staged['journal_decoder']().__file__)")
     environment = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
 
     def load():
@@ -112,9 +114,14 @@ def staged_import(scratch):
                               cwd=copy, env=environment, capture_output=True, text=True, timeout=1800)
 
     done = load()
-    want = str(copy / "scripts" / "check_modes.py")
-    expect(done.returncode == 0 and done.stdout.strip() == want,
-           "check_modes of the stage: %r %r" % (done.stdout, done.stderr[-500:]))
+    decoder = copy / "tests" / "answer_cross" / "journal.py"
+    want = [str(copy / "scripts" / "check_modes.py"), str(decoder)]
+    expect(done.returncode == 0 and done.stdout.split("\n")[:-1] == want,
+           "check_modes and the decoder of the stage: %r %r" % (done.stdout, done.stderr[-500:]))
+    decoder.rename(decoder.with_suffix(".absent"))
+    done = load()
+    expect(done.returncode != 0 and "journal.py" in done.stderr, "a stage without the decoder still reads journals")
+    decoder.with_suffix(".absent").rename(decoder)
     (copy / "scripts" / "check_modes.py").rename(copy / "scripts" / "check_modes.absent")
     done = load()
     expect(done.returncode != 0 and "check_modes" in done.stderr, "a stage without check_modes still imports it")
@@ -375,9 +382,585 @@ def case_cleanup(scratch):
         commands.failures.clear()
 
 
+# The black box checks that cut, observe and cancel a driver.
+class Reached(Exception):
+    """The crash request of a case was captured; the case goes no further."""
+
+
+def capturing(seen, gather_version=None):
+    """A Home.call that records a crash request and answers every other call as
+    a success."""
+    def call(home, verb, *args, env=None):
+        if env and "RH_CRASH_POINT" in env:
+            seen.append((home.argv(verb, args), env["RH_CRASH_POINT"]))
+            raise Reached()
+        if gather_version and verb == "run":
+            # The only stored bytes a caller reads before its own cut.
+            journal = home.store / "0000000000000007" / "journal"
+            journal.parent.mkdir(exist_ok=True)
+            version = 4 if "array-gather" in Path(args[-1]).read_text() else 1
+            journal.write_bytes(b"NOKORUN1" + bytes((version, 0)))
+        return subprocess.CompletedProcess([], 0, '{"terminal":{"cause":"succeeded"}}', "")
+    return call
+
+
+def crash_grants(scratch):
+    """Each crash request asks for exactly the authority its plan needs."""
+    data = load("data_grants", "tests/data_steps/check.py")
+    dynamic = load("dynamic_grants", "tests/dynamic_fanout/check.py")
+    calls = load("call_grants", "tests/workflow_calls/check.py")
+    boxes = load("container_grants", "tests/container_steps/check.py")
+    commands = load("command_grants", "tests/command_steps/check.py")
+    data.build_driver = lambda scratch, commit: "/nonexistent/driver"
+    none = {"--commands": 0, "--containers": 0, "--authorize-launch": 0, "--claude": 0}
+    agent = {**none, "--authorize-launch": 1, "--claude": 1}
+    command = {**none, "--commands": 1, "--authorize-launch": 1}
+    container = {**none, "--containers": 1, "--authorize-launch": 1}
+    driver = str(scratch / "driver")
+    rows = [
+        ("data cut", data, lambda w: data.case_crash(driver, w, "after_reserve:2"), "after_reserve:2", none),
+        ("data and agent", data, lambda w: data.case_agent_and_data(driver, w), "after_dispatch:2", agent),
+        ("data records", data, lambda w: data.records(driver, w), "after_dispatch:2", none),
+        ("item cut", dynamic, lambda w: dynamic.case_crash(driver, w, "after_dispatch:3"), "after_dispatch:3", none),
+        ("command worker", dynamic, lambda w: dynamic.case_crash_command(driver, w), "after_result_sync:1", command),
+        ("new item store", dynamic, lambda w: dynamic.new_store(driver, w, ()), "after_dispatch:10", none),
+        ("old item store", dynamic, lambda w: dynamic.old_stores(driver, w, driver), "after_dispatch:2", none),
+        ("old call store", calls, lambda w: calls.old_stores(driver, w, driver), "after_dispatch:2", none),
+        ("command default", commands, lambda w: commands.crashed(
+            commands.Home(driver, w, "c"), "after_dispatch", "plan.json"), "after_dispatch", command),
+        ("container default", boxes, lambda w: boxes.cs.crashed(
+            boxes.Box(driver, w, "b"), "after_dispatch", "plan.json"), "after_dispatch", container),
+    ]
+    for index, (what, module, run, point, want) in enumerate(rows):
+        where = scratch / str(index)
+        where.mkdir(parents=True)
+        harness = getattr(module, "cs", module)
+        seen, real = [], harness.Home.call
+        harness.Home.call = capturing(seen, what == "old item store")
+        try:
+            run(where)
+        except Reached:
+            pass
+        finally:
+            harness.Home.call = real
+        harness.failures.clear()
+        if len(seen) != 1:
+            expect(False, "%s: %d crash requests" % (what, len(seen)))
+            continue
+        argv, at = seen[0]
+        got = {flag: argv.count(flag) for flag in want}
+        expect(at == point and got == want, "%s: cut %s with %r" % (what, at, got))
+
+
+def key(serial, step, wave=0, item=0, attempt=1, run=7):
+    """The 104 wire bytes of a key: identity, ticket and attempt."""
+    identity = run.to_bytes(8, "little") + bytes(64)
+    fields = ((run, 8), (serial, 4), (step, 4), (wave, 4), (item, 4), (attempt, 8))
+    return identity + b"".join(v.to_bytes(n, "little") for v, n in fields)
+
+
+def image(*records, cause=0):
+    """A sealed journal written from the stored layout. A record is (op, key):
+    op 0 reserves the key, 1 dispatches it and 3 completes it, closing the key
+    itself or a third element. `cause` ends the last record."""
+    header = b"NOKORUN1" + bytes((1, 0)) + bytes(102)
+    previous = hashlib.sha256(header).digest()
+    out = header + previous
+    for index, (op, k, *closing) in enumerate(records):
+        body = bytearray(1042)
+        body[0:72] = k[:72]
+        body[72:80] = (index + 1).to_bytes(8, "little")
+        body[80:88] = (index + 2).to_bytes(8, "little")
+        body[96] = op
+        body[97:201] = k
+        if op == 0:
+            body[203:307] = k
+            body[411:415] = (1).to_bytes(4, "little")
+        if op == 3:
+            closed = closing[0] if closing else k
+            body[415:447] = closed[72:104]
+            body[455] = 1
+            body[571:575] = (1).to_bytes(4, "little")
+        if index == len(records) - 1:
+            body[677] = cause
+        frame = b"NOKOREC1" + bytes((1, 0, 0x12, 0x04, 0, 0)) + bytes(body)
+        previous = hashlib.sha256(previous + frame).digest()
+        out += frame + previous
+    seal = b"NOKOEND1" + (len(records) + 1).to_bytes(8, "little") + previous
+    return out + seal + hashlib.sha256(seal).digest()
+
+
+def blob(k, data):
+    """The staged result file of one key, named from the wire layout."""
+    wire = k + len(data).to_bytes(4, "little") + hashlib.sha256(data).digest()
+    return ("r-" + hashlib.sha256(wire).hexdigest(), data)
+
+
+# The literal step of a serial run, and the second step's ticket.
+FIRST, SECOND = key(1, 0), key(2, 1, attempt=2)
+LITERAL_DONE = [(0, FIRST), (1, FIRST), (3, FIRST)]
+
+
+def cut_home(module, journal, staged, code, calls):
+    """Home.call of a driver that leaves `journal` and `staged` behind and ends
+    a crash request with `code`."""
+    def call(home, verb, *args, env=None):
+        calls.append(verb)
+        if not (env and "RH_CRASH_POINT" in env):
+            return subprocess.CompletedProcess([], 0, '{"terminal":{"cause":"succeeded"}}', "")
+        if journal is not None:
+            (home.store / "0000000000000007").mkdir()
+            (home.store / "0000000000000007" / "journal").write_bytes(journal)
+        (home.store / "h-0000000000000007").mkdir()
+        for name, data in staged:
+            (home.store / "h-0000000000000007" / name).write_bytes(data)
+        return subprocess.CompletedProcess([], code, "", "")
+    module.cs.Home.call = call
+
+
+def worker_cut(dynamic, scratch):
+    """The command worker case asks for the stdout form and resumes only behind
+    a sync that staged the text of its program."""
+    worker = key(2, 1, 1, 0, attempt=2)
+    journal = image(*LITERAL_DONE, (0, worker), (1, worker))
+    for what, staged, reached in (("the text", b"x", True), ("other bytes", b"x\n", False)):
+        where = scratch / str(int(reached))
+        where.mkdir(parents=True)
+        calls, asked, starts = [], [], []
+
+        def call(home, verb, *args, env=None):
+            calls.append(verb)
+            if verb == "resume":
+                starts.append(len(home.starts()))
+                return subprocess.CompletedProcess([], 1, '{"terminal":{"cause":"ambiguous"}}', "")
+            nodes = {n["id"]: n for n in json.loads(Path(args[-1]).read_text())["nodes"]}
+            command = nodes["w"]["command"]
+            asked.append((env.get("RH_CRASH_POINT"), command["output"], command["argv"][-2:]))
+            home.log.write_text(json.dumps({"argv": command["argv"][-2:]}) + "\n")
+            for part in ("0000000000000007", "h-0000000000000007"):
+                (home.store / part).mkdir()
+            (home.store / "0000000000000007" / "journal").write_bytes(journal)
+            name, data = blob(worker, staged)
+            (home.store / "h-0000000000000007" / name).write_bytes(data)
+            return subprocess.CompletedProcess([], 42, "", "")
+
+        real = dynamic.cs.Home.call
+        dynamic.cs.Home.call = call
+        dynamic.cs.failures.clear()
+        raised = False
+        try:
+            dynamic.case_crash_command(str(scratch / "driver"), where)
+        except dynamic.cs.Cut:
+            raised = True
+        finally:
+            dynamic.cs.Home.call = real
+        failures = list(dynamic.cs.failures)
+        dynamic.cs.failures.clear()
+        expect(asked == [("after_result_sync:1", "stdout", ["say", "x"])],
+               "command worker, %s: asked %r" % (what, asked))
+        if reached:
+            expect(not raised and calls == ["run", "resume"] and starts == [1] and not failures,
+                   "command worker, %s: %r %r %r %r" % (what, raised, calls, starts, failures[:2]))
+        else:
+            expect(raised and calls == ["run"] and len(failures) == 1 and "the staged result is" in failures[0],
+                   "command worker, %s: %r %r %r" % (what, raised, calls, failures[:2]))
+
+
+def crash_cuts(scratch):
+    """Nothing recovers or compares a store whose cut was not the one asked for."""
+    data = load("data_cuts", "tests/data_steps/check.py")
+    dynamic = load("dynamic_cuts", "tests/dynamic_fanout/check.py")
+    driver = str(scratch / "driver")
+    dispatched = [*LITERAL_DONE, (0, SECOND), (1, SECOND)]
+    whole = image(*dispatched)
+    flipped = whole[:400] + bytes((whole[400] ^ 1,)) + whole[401:]
+    result = b'{"a":1}'
+    good = [blob(SECOND, result)]
+    sync, plain = "after_result_sync", "after_dispatch:2"
+    rows = [
+        ("the intended sync", sync, 42, whole, good, True),
+        ("the intended dispatch", plain, 42, whole, [], True),
+        ("a wrong exit", sync, 0, whole, good, False),
+        ("another exit", sync, 1, whole, good, False),
+        ("no journal", sync, 42, None, good, False),
+        ("a truncated journal", sync, 42, whole[:-1], good, False),
+        ("a damaged journal", sync, 42, flipped, good, False),
+        ("an earlier operation", sync, 42, image(*dispatched[:-1]), good, False),
+        ("a later operation", sync, 42, image(*dispatched, (3, SECOND)), good, False),
+        ("an earlier occurrence", sync, 42, image(*dispatched[:2]), good, False),
+        ("a later occurrence", sync, 42,
+         image(*dispatched, (3, SECOND), (0, key(3, 2, attempt=3)), (1, key(3, 2, attempt=3))), good, False),
+        ("no staged result", sync, 42, whole, [], False),
+        ("the result of another key", sync, 42, whole, [blob(FIRST, result)], False),
+        ("an unrelated file", sync, 42, whole, [("r-" + "0" * 64, result)], False),
+        ("other staged bytes", sync, 42, whole, [blob(SECOND, b'{"a":2}')], False),
+        ("a sync where a dispatch was asked", plain, 42, whole, good, False),
+    ]
+    for index, (what, point, code, journal, staged, reached) in enumerate(rows):
+        where = scratch / str(index)
+        where.mkdir(parents=True)
+        calls = []
+        cut_home(data, journal, staged, code, calls)
+        data.cs.failures.clear()
+        raised = False
+        try:
+            data.case_crash(driver, where, point)
+        except data.cs.Cut:
+            raised = True
+        if reached:
+            expect(not raised and calls == ["run", "resume"], "%s: %r %r" % (what, raised, calls))
+        else:
+            expect(raised and calls == ["run"] and len(data.cs.failures) == 1,
+                   "%s: %r %r %r" % (what, raised, calls, data.cs.failures[:2]))
+    # A records caller compares stores only behind a cut that was reached.
+    nine = [(0, FIRST), (1, FIRST), (3, FIRST)]
+    for serial in range(2, 11):
+        worker = key(serial, 1, 1, serial - 2, attempt=serial)
+        nine += [(0, worker), (1, worker), (3, worker)]
+    where = scratch / "records"
+    where.mkdir(parents=True)
+    calls, snapshots = [], []
+    cut_home(dynamic, image(*nine[:-1]), [], 0, calls)
+    real = dynamic.cs.Home.snapshot
+
+    def counted(home):
+        snapshots.append(home)
+        return real(home)
+
+    dynamic.cs.Home.snapshot = counted
+    raised = False
+    try:
+        dynamic.new_store(driver, where, ((driver, "the base binary"),))
+    except dynamic.cs.Cut:
+        raised = True
+    expect(raised and calls == ["run"] and not snapshots, "records: %r %r %d" % (raised, calls, len(snapshots)))
+    worker_cut(dynamic, scratch / "worker")
+
+
+def observation(scratch):
+    """Only a live child with exactly the wanted outstanding tickets counts."""
+    commands = load("command_observation", "tests/command_steps/check.py")
+    sleep = key(2, 1, attempt=2)
+    a, b = key(2, 1, 1, 0, attempt=2), key(3, 1, 1, 1, attempt=3)
+    one, two = {(7, 2, 1, 0, 0)}, {(7, 2, 1, 1, 0), (7, 3, 1, 1, 1)}
+    alone = [*LITERAL_DONE, (0, sleep), (1, sleep)]
+    reserved = [*LITERAL_DONE, (0, a), (0, b)]
+    first, both = reserved + [(1, a)], reserved + [(1, a), (1, b)]
+    live = SimpleNamespace(poll=lambda: None)
+    late = iter([None, 0])
+    foreign = [(0, key(1, 0, run=8)), (1, key(1, 0, run=8)), (3, key(1, 0, run=8)),
+               (0, key(2, 1, attempt=2, run=8)), (1, key(2, 1, attempt=2, run=8))]
+    other = key(3, 1, attempt=3)
+    rows = [
+        ("one dispatch", image(*alone), one, live, True),
+        ("two dispatches", image(*both), two, live, True),
+        ("a stable reserve", image(*alone[:-1]), one, live, False),
+        ("one of two", image(*first), two, live, False),
+        ("a wave worker as the standalone", image(*first), one, live, False),
+        ("two, one wanted", image(*both), one, live, False),
+        ("another run", image(*foreign), {(8, 2, 1, 0, 0)}, live, False),
+        ("another wave", image(*reserved[:-2], (0, key(2, 1, 2, 0, attempt=2)), (1, key(2, 1, 2, 0, attempt=2)),
+                               (0, b), (1, b)), two, live, False),
+        ("another serial", image(*LITERAL_DONE, (0, other), (1, other)), one, live, False),
+        ("a dispatch that was not issued", image(*LITERAL_DONE, (1, sleep)), one, live, False),
+        ("a dispatch of another attempt", image(*alone[:-1], (1, key(2, 1, attempt=3))), one, live, False),
+        ("a closure of another attempt", image(*both, (3, a, key(2, 1, 1, 0, attempt=4))),
+         {(7, 3, 1, 1, 1)}, live, False),
+        ("a second ticket of one step and item", image(*alone, (0, other), (1, other)), one, live, False),
+        ("a second dispatch of one key", image(*alone, (1, sleep)), one, live, False),
+        ("a live ticket issued again", image(*alone, (0, key(2, 1, attempt=3))), set(), live, False),
+        ("completed", image(*alone, (3, sleep)), one, live, False),
+        ("one completed", image(*both, (3, a)), {(7, 3, 1, 1, 1)}, live, True),
+        ("terminal", image(*alone, cause=1), one, live, False),
+        ("truncated", image(*alone)[:-1], one, live, False),
+        ("exited", image(*alone), one, SimpleNamespace(poll=lambda: 0), False),
+        ("exited before the second poll", image(*alone), one, SimpleNamespace(poll=lambda: next(late)), False),
+    ]
+    for index, (what, data, want, child, ok) in enumerate(rows):
+        store = scratch / str(index)
+        for part, name, text in (("0000000000000007", "journal", data), ("h-0000000000000007", "binding", b"x")):
+            (store / part).mkdir(parents=True)
+            (store / part / name).write_bytes(text)
+        got = commands.observe_dispatched(SimpleNamespace(store=store), child, want, seconds=0)
+        expect(got is ok, "observation %s: %r" % (what, got))
+    # The journal below the host folder, and a run without its binding.
+    for index, parts in enumerate((("h-0000000000000007/journal", "h-0000000000000007/binding"),
+                                   ("0000000000000007/journal",))):
+        store = scratch / ("decoy%d" % index)
+        for part in parts:
+            (store / part).parent.mkdir(parents=True, exist_ok=True)
+            (store / part).write_bytes(image(*alone))
+        got = commands.observe_dispatched(SimpleNamespace(store=store), live, one, seconds=0)
+        expect(got is False, "a decoy journal or a missing binding qualifies: %r" % (parts,))
+
+
+def cancelled_drivers(scratch):
+    """The three cancellation cases leave no child and no open pipe, whatever
+    fails, and resume only after a real SIGKILL."""
+    children = load("command_cancel_children", "tests/command_steps/children.py")
+    data = load("data_cancel", "tests/data_steps/check.py")
+    dynamic = load("dynamic_cancel", "tests/dynamic_fanout/check.py")
+    cases = [("data cancel", data, data.case_cancel), ("data killed", data, data.case_killed),
+             ("item cancel", dynamic, dynamic.case_cancel)]
+    real = subprocess.Popen
+    for index, (name, module, case) in enumerate(cases):
+        killed = name == "data killed"
+        for mode in ("unobserved", "timeout", "held") + (("exited", "normal") if killed else ()):
+            what = "%s, %s" % (name, mode)
+            where = scratch / ("%d-%s" % (index, mode))
+            where.mkdir(parents=True)
+            program = [sys.executable, "-B", "-c", "pass"] if mode == "exited" else SLEEPER
+            resumes, started = [], []
+
+            def call(home, verb, *args, env=None):
+                resumes.append(verb)
+                return subprocess.CompletedProcess([], 0, "{}", "")
+
+            def observe(h, child, want, mode=mode):
+                if mode == "exited":
+                    child.wait(timeout=1800)
+                return mode not in ("unobserved", "held")
+
+            module.cs.Home.argv = lambda home, verb, args, program=program: program
+            module.cs.Home.call = call
+            module.cs.observe_dispatched = observe
+            module.cs.reap = lambda child: children.reap(child, grace=1)
+            module.TIMEOUT = 1
+            module.cs.failures.clear()
+            with contextlib.ExitStack() as owned:
+
+                def keep(argv, *args, **keywords):
+                    if argv != program:
+                        return real(argv, *args, **keywords)
+                    if mode == "held":
+                        child, _ = shared_output(owned, children, argv, real, True, **keywords)
+                    else:
+                        child = real(argv, **keywords)
+                        owned.callback(finish, children, child)
+                    if mode == "timeout" and killed:
+                        child.wait = failing_once(child.wait, subprocess.TimeoutExpired(argv, 1))
+                    started.append(child)
+                    return child
+
+                raised = None
+                subprocess.Popen = keep
+                try:
+                    case("fake", where)
+                except (KeyError, subprocess.TimeoutExpired) as error:
+                    raised = error
+                finally:
+                    subprocess.Popen = real
+                if len(started) != 1:
+                    expect(False, what + ": %d drivers" % len(started))
+                    continue
+                child = started[0]
+                expect(child.returncode is not None, what + ": the driver survives")
+                expect(child.stdout.closed and child.stderr.closed, what + ": the pipes stay open")
+            expect((raised is not None) == (mode == "timeout"), "%s: the failure is %r" % (what, raised))
+            if mode in ("unobserved", "held"):
+                expect(any("dispatched" in f for f in module.cs.failures), what + ": the refusal is not reported")
+                expect(not resumes, what + ": the case goes on: %r" % resumes)
+            if killed:
+                expect(("resume" in resumes) == (mode == "normal"), "%s: resumes %r" % (what, resumes))
+            module.cs.failures.clear()
+
+
+class Meter:
+    """Counts the items that run at once. The first one waits for a second."""
+
+    def __init__(self):
+        self.lock, self.pair = threading.Lock(), threading.Event()
+        self.seen, self.active, self.peak = [], 0, 0
+
+    def run(self, item):
+        with self.lock:
+            self.seen.append(item)
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            if self.active >= 2:
+                self.pair.set()
+        try:
+            self.pair.wait(30)
+            time.sleep(0.02)
+        finally:
+            with self.lock:
+                self.active -= 1
+
+    def judge(self, what, count):
+        expect(self.peak == 2, "%s: %d at once" % (what, self.peak))
+        expect(len(self.seen) == count and len(set(self.seen)) == count,
+               "%s: %d runs of %d items" % (what, len(self.seen), count))
+        expect(self.active == 0, what + ": jobs survive")
+
+
+def printed(run):
+    """What run() printed."""
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        run()
+    return output.getvalue()
+
+
+def ordered(harness, what, run, total):
+    """The failures of `harness` after run(): printed once each, in the order
+    they are listed, with exactly `total` checks counted."""
+    harness.failures.clear()
+    before = harness.checks
+    out = printed(run)
+    got = list(harness.failures)
+    expect(harness.checks - before == total, "%s: %d checks, not %d" % (what, harness.checks - before, total))
+    expect(out == "".join("FAIL %s\n" % f for f in got), what + ": printed another order")
+    harness.failures.clear()
+    return got
+
+
+def pooled_cases(scratch, name, relative, count, first, second, third):
+    """process() of one check, with every case replaced. `first`, `second` and
+    `third` are its first three cases."""
+    module = load(name, relative)
+    meter, later = Meter(), threading.Event()
+
+    def replace(failing):
+        for attribute in [a for a in vars(module) if a.startswith("case_")]:
+            def fake(binary, where, *args, attribute=attribute):
+                if not failing:
+                    meter.run((attribute, args))
+                elif attribute == first:
+                    # `third` starts on the other worker once `second` is done.
+                    expect(later.wait(60), relative + ": the third case never started")
+                    module.expect(False, "first one")
+                    module.expect(True, "held")
+                    module.expect(False, "first two")
+                    raise KeyError(attribute)
+                elif attribute == second:
+                    module.expect(False, "second one")
+                    module.expect(True, "held")
+                elif attribute == third:
+                    later.set()
+            fake.__name__ = attribute
+            setattr(module, attribute, fake)
+
+    replace(False)
+    module.process("driver", scratch)
+    meter.judge(relative, count)
+    expect(not module.cs.failures, "%s: %r" % (relative, module.cs.failures[:2]))
+    replace(True)
+    got = ordered(module.cs, relative, lambda: module.process("driver", scratch), 6)
+    expect(len(got) == 4 and got[:2] == ["first one", "first two"] and got[2].startswith(first + "() raised ")
+           and got[3] == "second one", "%s: failures in input order: %r" % (relative, [f[:40] for f in got]))
+
+
+def pooled_pure(scratch):
+    data = load("data_pure_jobs", "tests/data_steps/check.py")
+    meter, real, later = Meter(), subprocess.run, threading.Event()
+
+    def fake(argv, **keywords):
+        meter.run(argv[2])
+        return subprocess.CompletedProcess(argv, 0, "x", "")
+
+    def reversed_order(argv, **keywords):
+        name = Path(argv[2]).name
+        if name == "split0.json":
+            expect(later.wait(60), "data_steps pure: the third split never started")
+        if name == "split2.json":
+            later.set()
+        return subprocess.CompletedProcess(argv, 0, "x", "")
+
+    def failing(argv, **keywords):
+        name = Path(argv[2]).name
+        if name == "split0.json":
+            time.sleep(0.2)
+        if name in ("split0.json", "split1.json"):
+            raise KeyError(name)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    try:
+        # 206 splits and 143 operations, each one failed check.
+        subprocess.run = fake
+        ordered(data.cs, "data_steps pure", lambda: data.pure("consumer", scratch), 349)
+        meter.judge("data_steps pure", 349)
+        subprocess.run = reversed_order
+        got = ordered(data.cs, "data_steps pure reversed", lambda: data.pure("consumer", scratch), 349)
+        starts = ["split [1, 1, 1] 3 5:", "split [1, 1, 1] 3 4:", "split [4] 1 5:"]
+        expect(len(got) == 349 and all(f.startswith(w) for f, w in zip(got, starts)),
+               "data_steps pure: failures in input order: %r" % [f[:40] for f in got[:3]])
+        subprocess.run = failing
+        try:
+            printed(lambda: data.pure("consumer", scratch))
+        except KeyError as error:
+            expect(error.args == ("split0.json",), "data_steps pure: item order: %r" % (error.args,))
+        else:
+            expect(False, "data_steps pure: a failing job is lost")
+    finally:
+        subprocess.run = real
+
+
+def pooled_controls(scratch, part):
+    """main() of one mutation suite, with its stage and checks replaced."""
+    module = load(part + "_jobs", "tests/%s/mutations.py" % part)
+    module.cm.claim_work = Path
+
+    def stage(work, name):
+        copy = work / name
+        copy.mkdir(parents=True)
+        (copy / "f").write_text("old\n")
+        return copy
+
+    module.stage = stage
+    for mode in ("caught", "survivor", "raising"):
+        work = scratch / mode
+        meter = Meter()
+
+        def check(copy, mode=mode, meter=meter):
+            edited = "new" in (copy / "f").read_text()
+            if not edited:
+                meter.run(copy.name)
+            if mode == "raising" and copy.name in ("m1", "m2"):
+                if copy.name == "m1":
+                    time.sleep(0.2)
+                raise KeyError(copy.name)
+            survives = mode == "survivor" and copy.name == "m3"
+            return (1, "reason") if edited and not survives else (0, "")
+
+        module.CONTROLS = [("M%d" % i, "f", "old", "new", check, "reason") for i in range(1, 5)]
+        argv, raised, code = sys.argv, None, None
+        sys.argv = ["mutations.py", str(work)]
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output):
+                module.main()
+        except SystemExit as error:
+            code = error.code
+        except KeyError as error:
+            raised = error
+        finally:
+            sys.argv = argv
+        what = "%s mutations, %s" % (part, mode)
+        meter.judge(what, 4)
+        if mode == "raising":
+            expect(raised is not None and raised.args == ("m1",), "%s: %r" % (what, raised))
+        else:
+            expect(code == (1 if mode == "survivor" else 0), "%s: exit %r" % (what, code))
+            expect(("FAIL M3: not caught" in output.getvalue()) == (mode == "survivor"),
+                   what + ": the returned problem")
+
+
+def pooled_sites(scratch):
+    pooled_pure(scratch / "pure")
+    for name, part, count, first, second, third in (
+            ("data_jobs", "data_steps", 13, "case_values", "case_branch", "case_gather"),
+            ("dynamic_jobs", "dynamic_fanout", 32, "case_values", "case_forms", "case_empty"),
+            ("call_jobs", "workflow_calls", 25, "case_values", "case_object", "case_wave")):
+        pooled_cases(scratch, name, "tests/%s/check.py" % part, count, first, second, third)
+        pooled_controls(scratch / part, part)
+
+
 # The checks that run their cases through the shared job budget.
 POOLED = ["tests/command_steps/check.py", "tests/git_steps/check.py", "tests/git_steps/rules.py",
-          "tests/state_steps/check.py", "tests/otlp_traces/check.py"]
+          "tests/state_steps/check.py", "tests/otlp_traces/check.py",
+          "tests/data_steps/check.py", "tests/data_steps/mutations.py",
+          "tests/dynamic_fanout/check.py", "tests/dynamic_fanout/mutations.py",
+          "tests/workflow_calls/check.py", "tests/workflow_calls/mutations.py"]
 
 
 def jobs():
@@ -428,9 +1011,11 @@ def jobs():
         expect(error.args == (0,), "item order, not completion order: %r" % (error.args,))
     else:
         expect(False, "a failing job is lost")
+    expect(children.run_jobs(lambda i: i * 2, range(5)) == [0, 2, 4, 6, 8], "results in item order")
     for relative in POOLED:
         source = (ROOT / relative).read_text()
-        expect("run_jobs(" in source and "Executor" not in source, relative + " starts its own pool")
+        expect(("run_jobs(" in source or "collected_jobs(" in source) and "Executor" not in source,
+               relative + " starts its own pool")
 
 
 def main():
@@ -442,6 +1027,12 @@ def main():
     case_cleanup(scratch / "cases")
     git_pause()
     jobs()
+    crash_grants(scratch / "grants")
+    crash_cuts(scratch / "cuts")
+    observation(scratch / "observed")
+    cancelled_drivers(scratch / "cancelled")
+    (scratch / "jobs" / "pure").mkdir(parents=True)
+    pooled_sites(scratch / "jobs")
     for failure in FAILURES:
         print("FAIL " + failure)
     print("mutation controls: %d failures" % len(FAILURES))

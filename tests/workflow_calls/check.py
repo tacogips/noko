@@ -21,7 +21,6 @@ import struct
 import subprocess
 import sys
 import traceback
-from concurrent.futures import ThreadPoolExecutor
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -626,10 +625,9 @@ def process(binary, scratch):
         try:
             case[0](binary, scratch, *case[1:])
         except Exception:
-            expect(False, "%s%r raised %s" % (case[0].__name__, case[1:], traceback.format_exc()[-800:]))
+            cs.expect(False, "%s%r raised %s" % (case[0].__name__, case[1:], traceback.format_exc()[-800:]))
 
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(one, cases))
+    cs.collected_jobs(one, cases)
 
 
 # ---------------------------------------------------------------- records
@@ -648,7 +646,7 @@ def old_stores(driver, scratch, base):
             path = h.root / "plan.json"
             path.write_text(json.dumps(plan))
             if point:
-                cs.crashed(h, point, str(path))
+                cs.crashed(h, point, str(path), grant=[])
             else:
                 done = h.call("run", str(path))
                 expect(cause(done) == "succeeded", name + " run " + describe(done))

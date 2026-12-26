@@ -284,7 +284,8 @@ window_journal_owner_ok :: proc(j: ^Window_Journal) -> bool {
 		return false
 	}
 	s := j.s
-	summary, ist := st.inspect(&s.owner, s.token, s.identity, s.stamp.revision, s.stamp.digest)
+	// Between appends the head is the one the last append verified.
+	summary, ist := st.inspect_live(&s.owner, s.token, s.identity, s.stamp, s.head)
 	return ist.reason == .None && summary.mode == .Window && st.compare_head(s.stamp, summary) == .None &&
 		summary.revision == s.head.revision && receipt_recheck_binding(s)
 }

@@ -9,12 +9,12 @@ JOBS = 2
 
 
 def run_jobs(one, items):
-    """Runs one(item) for every item, at most JOBS at once. Every item runs even
-    when one raises, and then the first failure in item order is raised."""
+    """Runs one(item) for every item, at most JOBS at once, and returns what
+    they returned in item order. Every item runs even when one raises, and then
+    the first failure in item order is raised."""
     with ThreadPoolExecutor(JOBS) as pool:
         futures = [pool.submit(one, item) for item in items]
-    for future in futures:
-        future.result()
+    return [future.result() for future in futures]
 
 
 # Seconds to read what a killed child left, and then to reap it.
