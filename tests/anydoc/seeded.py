@@ -170,6 +170,32 @@ def controls(launch, work, package, define, prefix, table):
         raise RuntimeError("\n".join(failures))
 
 
+# ---- private false copies of a Lean proof. `run(name, argv, expect=...)` judges
+# the exit status and gives the output; no refusal repeats that output. ----
+
+def rejected_proof(run, prover, directory, original, name, copy, text, lines, message):
+    """`text`, a changed copy of `original`, is rejected with `message` as an
+    error at one of its `lines`, by the ordinary exit of the prover."""
+    if text == original:
+        raise ValueError(f"{name}: the private copy is unchanged")
+    path = directory / copy
+    path.write_text(text)
+    out = run(name, [*prover, path], expect=(1,))
+    found = re.finditer(rf"(?m)^(?:.*/)?{re.escape(copy)}:([0-9]+):[0-9]+: error(?:\([^)\n]*\))?: {message}", out)
+    if not any(int(at[1]) in lines for at in found):
+        raise ValueError(f"{name}: rejected for another reason")
+
+
+def false_example(run, prover, directory, original, name, copy, proposition):
+    """A private copy that ends in a `decide` of the false `proposition`, which
+    the prover refutes at that line."""
+    example = f"example : {proposition} := by decide"
+    false = original + "\n" + example + "\n"
+    rejected_proof(run, prover, directory, original, name, copy, false,
+                   {number for number, line in enumerate(false.split("\n"), 1) if line == example},
+                   rf"Tactic `decide` proved that the proposition\n  {re.escape(proposition)}\nis false$")
+
+
 def diagnostic(place, line=None, message=None):
     proc = place.test.rsplit(".", 1)[1]
     said = place.sample if message is None else message
