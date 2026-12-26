@@ -370,9 +370,7 @@ publish :: proc(s: ^Store, image: []u8, version: u64) -> kn.Reason {
 	if r := fullsync(fd); r != .None {return abandon_stage(s.dir, name, staged, s.device, r)}
 	if cut_here(s) {return abandon_stage(s.dir, name, staged, s.device, .IO)}
 	if !probed(s, .Image_Staged, s.dir) {return abandon_stage(s.dir, name, staged, s.device, .IO)}
-	if named, same := names_staged(s.dir, name, staged); !same || !file_ok(named, s.device) {
-		return abandon_stage(s.dir, name, staged, s.device, .Unsafe_Path)
-	}
+	if r := stage_holds(s, s.dir, name, staged, image); r != .None {return abandon_stage(s.dir, name, staged, s.device, r)}
 	if cut_here(s) {return abandon_stage(s.dir, name, staged, s.device, .IO)}
 	if posix.renameat(posix.FD(s.dir), name, posix.FD(s.dir), IMAGE_NAME) != .OK {return abandon_stage(s.dir, name, staged, s.device, .IO)}
 	s.needs_reload = true
@@ -441,31 +439,34 @@ object_open :: proc(s: ^Store, objfd: i32, digest: kn.Content_ID, length: u64) -
 	return fd, .None
 }
 
-// Read an object completely and verify it matches its content ID.
+// Read an object completely and verify it matches its content ID. verified is
+// the identity of the file whose bytes were checked.
 @(private)
-object_read :: proc(s: ^Store, objfd: i32, digest: kn.Content_ID, length: u64, a: mem.Allocator) -> (data: []u8, why: kn.Reason) {
+object_read :: proc(s: ^Store, objfd: i32, digest: kn.Content_ID, length: u64, a: mem.Allocator) -> (data: []u8, verified: Meta, why: kn.Reason) {
 	fd, orc := object_open(s, objfd, digest, length)
-	if orc != .None {return nil, orc}
+	if orc != .None {return nil, {}, orc}
 	defer posix.close(posix.FD(fd))
+	opened, mok := fd_meta(fd)
+	if !mok {return nil, {}, .Unsafe_Path}
 	buf, err := make([]u8, int(length), a)
-	if err != .None {return nil, .Out_Of_Memory}
+	if err != .None {return nil, {}, .Out_Of_Memory}
 	if !read_all(fd, buf) {
 		delete(buf, a)
-		return nil, .Object_Corrupt
+		return nil, {}, .Object_Corrupt
 	}
 	if kn.content_id_of(buf) != digest {
 		delete(buf, a)
-		return nil, .Object_Corrupt
+		return nil, {}, .Object_Corrupt
 	}
-	return buf, .None
+	return buf, opened, .None
 }
 
 @(private)
-object_verify :: proc(s: ^Store, objfd: i32, digest: kn.Content_ID, length: u64, a: mem.Allocator) -> kn.Reason {
-	data, why := object_read(s, objfd, digest, length, a)
-	if why != .None {return why}
+object_verify :: proc(s: ^Store, objfd: i32, digest: kn.Content_ID, length: u64, a: mem.Allocator) -> (verified: Meta, why: kn.Reason) {
+	data, m, rc := object_read(s, objfd, digest, length, a)
+	if rc != .None {return {}, rc}
 	delete(data, a)
-	return .None
+	return m, .None
 }
 
 @(private)
@@ -473,9 +474,17 @@ probed :: proc(s: ^Store, step: Object_Step, objfd: i32) -> bool {
 	return s.probe.call == nil || s.probe.call(s.probe.data, step, objfd)
 }
 
+// Sync the objects directory, then require that the store still reaches the
+// verified file under the digest through it: neither may have been replaced.
 @(private)
-sync_objects :: proc(s: ^Store, objfd: i32) -> kn.Reason {
+sync_objects :: proc(s: ^Store, objfd: i32, digest: kn.Content_ID, verified: Meta) -> kn.Reason {
 	if !probed(s, .Sync_Objects, objfd) || posix.fsync(posix.FD(objfd)) != .OK {return .IO}
+	held, hok := fd_meta(objfd)
+	dir, dfound, dok := named_meta(s.dir, OBJECTS_NAME)
+	if !hok || !dok || !dfound || !dir_ok(dir) || dir.inode != held.inode || dir.device != held.device {return .Unsafe_Path}
+	buf: [65]u8
+	now, same := names_staged(objfd, object_name(&buf, digest), verified)
+	if !same || !file_ok(now, s.device) || now.size != verified.size {return .Unsafe_Path}
 	return .None
 }
 
@@ -483,10 +492,10 @@ sync_objects :: proc(s: ^Store, objfd: i32) -> kn.Reason {
 // may have stopped before the directory sync, so sync before it is referenced.
 @(private)
 confirm_reused :: proc(s: ^Store, objfd: i32, digest: kn.Content_ID, length: u64, a: mem.Allocator) -> kn.Reason {
-	r := object_verify(s, objfd, digest, length, a)
+	verified, r := object_verify(s, objfd, digest, length, a)
 	if r == .Object_Corrupt {return .Object_Conflict}
 	if r != .None {return r}
-	return sync_objects(s, objfd)
+	return sync_objects(s, objfd, digest, verified)
 }
 
 // Does name in dir still hold the file that was staged? A check covers
@@ -495,6 +504,43 @@ confirm_reused :: proc(s: ^Store, objfd: i32, digest: kn.Content_ID, length: u64
 names_staged :: proc(dir: i32, name: cstring, staged: Meta) -> (now: Meta, same: bool) {
 	m, found, ok := named_meta(dir, name)
 	return m, ok && found && m.inode == staged.inode && m.device == staged.device
+}
+
+// Bytes compared per read of a stage before it is renamed.
+@(private)
+COMPARE_CHUNK :: 64 * 1024
+
+// Whether name in dir is still the staged file, private and holding exactly
+// data. The image and every object stage pass this just before their rename,
+// which the check does not make atomic with it.
+@(private)
+stage_holds :: proc(s: ^Store, dir: i32, name: cstring, staged: Meta, data: []u8) -> kn.Reason {
+	named, same := names_staged(dir, name, staged)
+	if !same || !file_ok(named, s.device) || named.size != u64(len(data)) {return .Unsafe_Path}
+	fd := i32(posix.openat(posix.FD(dir), name, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	if fd < 0 {return .Unsafe_Path}
+	result := fd_holds(s, fd, staged, data)
+	if posix.close(posix.FD(fd)) != .OK && result == .None {result = .IO}
+	return result
+}
+
+@(private)
+fd_holds :: proc(s: ^Store, fd: i32, staged: Meta, data: []u8) -> kn.Reason {
+	opened, ok := fd_meta(fd)
+	if !ok || !file_ok(opened, s.device) || opened.inode != staged.inode || opened.size != u64(len(data)) || !acl_private(fd) {
+		return .Unsafe_Path
+	}
+	chunk: [COMPARE_CHUNK]u8
+	for done := 0; done < len(data); {
+		n := min(len(chunk), len(data) - done)
+		if !read_all(fd, chunk[:n]) {return .IO}
+		if mem.compare(chunk[:n], data[done:done + n]) != 0 {return .Unsafe_Path}
+		done += n
+	}
+	// Appended bytes would not be seen by the reads above.
+	after, aok := fd_meta(fd)
+	if !aok || after.size != u64(len(data)) {return .Unsafe_Path}
+	return .None
 }
 
 // Remove a failed stage. Only a name that still holds the staged file as a
@@ -546,11 +592,9 @@ object_install :: proc(s: ^Store, digest: kn.Content_ID, data: []u8, a: mem.Allo
 	if r := fullsync(fd); r != .None {return abandon_stage(objfd, stage, staged, s.device, r)}
 	if cut_here(s) {return abandon_stage(objfd, stage, staged, s.device, .IO)}
 	if !probed(s, .Before_Install, objfd) {return abandon_stage(objfd, stage, staged, s.device, .IO)}
-	// The digest was computed from data, so only the file that received data
-	// may take its name.
-	if named, same := names_staged(objfd, stage, staged); !same || !file_ok(named, s.device) {
-		return abandon_stage(objfd, stage, staged, s.device, .Unsafe_Path)
-	}
+	// The digest was computed from data, so only the file that received data,
+	// still holding it, may take its name.
+	if r := stage_holds(s, objfd, stage, staged, data); r != .None {return abandon_stage(objfd, stage, staged, s.device, r)}
 	if !darwinfs.rename_exclusive(objfd, stage, objfd, final) {
 		if sys_errno()^ == EEXIST {
 			// Another writer installed it first: it must match exactly.
@@ -562,11 +606,10 @@ object_install :: proc(s: ^Store, digest: kn.Content_ID, data: []u8, a: mem.Allo
 	probed(s, .Installed, objfd)
 	// Nothing binds the digest unless the staged file is what took its name. A
 	// file that did is left where it is.
-	if installed, same := names_staged(objfd, final, staged); !same || !file_ok(installed, s.device) || installed.size != u64(len(data)) {
-		return .Unsafe_Path
-	}
+	installed, same := names_staged(objfd, final, staged)
+	if !same || !file_ok(installed, s.device) || installed.size != u64(len(data)) {return .Unsafe_Path}
 	if cut_here(s) {return .IO}
-	if r := sync_objects(s, objfd); r != .None {return r}
+	if r := sync_objects(s, objfd, digest, installed); r != .None {return r}
 	if cut_here(s) {return .IO}
 	return .None
 }
@@ -667,7 +710,7 @@ verify_note :: proc(s: ^Store, state: ^kn.State, id: kn.Note_ID, a: mem.Allocato
 	defer posix.close(posix.FD(objfd))
 	for k := first; k < len(state.bindings) && state.bindings[k].note == id; k += 1 {
 		b := state.bindings[k]
-		if r := object_verify(s, objfd, b.digest, b.length, a); r != .None {return r}
+		if _, r := object_verify(s, objfd, b.digest, b.length, a); r != .None {return r}
 	}
 	return .None
 }
@@ -746,7 +789,7 @@ read_attachment :: proc(s: ^Store, grant: kn.Grant, id: kn.Note_ID, revision: u6
 		return {}, orc
 	}
 	defer posix.close(posix.FD(objfd))
-	data, drc := object_read(s, objfd, digest, row.length, allocator)
+	data, _, drc := object_read(s, objfd, digest, row.length, allocator)
 	if drc != .None {
 		kn.binding_row_release(&row, allocator)
 		return {}, drc

@@ -6,6 +6,7 @@ package pkgcli
 import "core:mem"
 import vmem "core:mem/virtual"
 import "core:strings"
+import idx "../pkgindex"
 
 // Where one offer comes from. Every text is owned by the caller's allocator.
 Offer :: struct {
@@ -206,4 +207,136 @@ read_offers :: proc(query: Offer_Query, cwd, home: string, scratch, allocator: m
 		copies[i] = copied
 	}
 	return copies, .Found
+}
+
+// What a listed row may be used for. The zero value installs nothing.
+Offer_Choice :: enum u8 {
+	Browse_Only, // its root has no index, so an install would not find it
+	Ambiguous, // another identity has the same name, version, directory and kind
+	Installable,
+}
+
+// One row of `package search` with the source it was read from in the same
+// sample. offer.registry and offer.root are set only when choice is Installable;
+// a row never carries the source of another one.
+Listed_Offer :: struct {
+	offer:        Offer,
+	title:        string,
+	description:  string,
+	tags:         []string,
+	workflow_ids: []string,
+	choice:       Offer_Choice,
+}
+
+listing_destroy :: proc(rows: []Listed_Offer, allocator := context.allocator) {
+	for &row in rows {listed_destroy(&row, allocator)}
+	delete(rows, allocator)
+}
+
+@(private = "file")
+listed_destroy :: proc(row: ^Listed_Offer, allocator: mem.Allocator) {
+	offer_destroy(&row.offer, allocator)
+	delete(row.title, allocator)
+	delete(row.description, allocator)
+	for list in ([2][]string{row.tags, row.workflow_ids}) {
+		for text in list {delete(text, allocator)}
+		delete(list, allocator)
+	}
+	row^ = {}
+}
+
+@(private = "file")
+list_copy :: proc(from: []string, allocator: mem.Allocator) -> (out: []string, ok: bool) {
+	copies, err := make([]string, len(from), allocator)
+	if err != nil || len(copies) != len(from) {return nil, false}
+	for text, i in from {
+		copied, kept := copy_text(text, allocator)
+		if !kept {
+			for earlier in copies[:i] {delete(earlier, allocator)}
+			delete(copies, allocator)
+			return nil, false
+		}
+		copies[i] = copied
+	}
+	return copies, true
+}
+
+// row is complete or holds what listed_destroy releases.
+@(private = "file")
+listed_copy :: proc(row: ^Listed_Offer, offer: Offer, m: idx.Match, allocator: mem.Allocator) -> bool {
+	row.offer = offer_copy(offer, allocator) or_return
+	row.title = copy_text(m.title, allocator) or_return
+	row.description = copy_text(m.description, allocator) or_return
+	row.tags = list_copy(m.tags, allocator) or_return
+	row.workflow_ids = list_copy(m.workflow_ids, allocator) or_return
+	return true
+}
+
+// Name, version, directory and kind: what two identities may not share if a
+// listed row is to name one of them.
+@(private = "file")
+shown_key :: proc(o: Offer) -> string {
+	return strings.concatenate({o.name, "\x00", o.version, "\x00", o.directory, "\x00", o.kind})
+}
+
+// The rows that `package search` lists, in its order, each with its own source,
+// from one sample that a second reading confirmed. query.name "" means every
+// name; limit cuts the rows as `--limit` does, while another identity past the
+// cut still makes a row ambiguous. The rows are released with listing_destroy.
+// .Missing: no usable root or no row. .Ambiguous is never returned.
+find_listing :: proc(query: Offer_Query, cwd, home: string, allocator := context.allocator, limit := max(u64)) -> (rows: []Listed_Offer, status: Offer_Status) {
+	arena: vmem.Arena
+	if vmem.arena_init_growing(&arena) != nil {return nil, .Memory}
+	defer vmem.arena_destroy(&arena)
+	return read_listing(query, cwd, home, limit, vmem.arena_allocator(&arena), allocator)
+}
+
+// find_listing over scratch, which holds both samples and is released as a whole
+// by the caller.
+@(private)
+read_listing :: proc(query: Offer_Query, cwd, home: string, limit: u64, scratch, allocator: mem.Allocator) -> (rows: []Listed_Offer, status: Offer_Status) {
+	if home == "" {return nil, .Unreadable}
+	// lifetime: latch and scratch outlive every scratch container of this call.
+	latch := Latch{backing = scratch}
+	context.allocator = latch_allocator(&latch)
+	context.temp_allocator = context.allocator
+	primary, other := cwd, home
+	if query.user_scope {primary, other = home, cwd}
+	// lifetime: the list borrows the rows of the samples, all held by scratch.
+	identities := make([dynamic]Offer)
+	watch := Offer_Watch{name = query.name, version = query.version, every = &identities}
+	stamp := strings.builder_make()
+	// The selection of `package search`: what it cuts, this cuts.
+	sample, usable, problem := search_sample(primary, other, home, query.registry, {}, limit, query.all, &watch, &stamp, query.name, query.version)
+	same: bool
+	if problem == "" {
+		again := strings.builder_make()
+		repeated := make([dynamic]Offer)
+		second := Offer_Watch{name = query.name, version = query.version, every = &repeated}
+		_, still_usable, failed := search_sample(primary, other, home, query.registry, {}, limit, query.all, &second, &again, query.name, query.version)
+		same = failed == "" && still_usable == usable && strings.to_string(again) == strings.to_string(stamp)
+	}
+	shared := make(map[string]int)
+	for offer in identities {shared[shown_key(offer)] += 1}
+	if latch.failed {return nil, .Memory}
+	if problem != "" || !same || watch.overflow {return nil, .Unreadable}
+	if !usable || len(sample.selected) == 0 {return nil, .Missing}
+
+	listed, err := make([]Listed_Offer, len(sample.selected), allocator)
+	if err != nil || len(listed) != len(sample.selected) {return nil, .Memory}
+	for m, i in sample.selected {
+		row := sample.rows[m.ref]
+		offer := Offer{m.registry, m.root, m.directory, text_of(row, "kind"), m.name, text_of(row, "version")}
+		choice := Offer_Choice.Browse_Only
+		if sample.indexed[m.ref] {
+			choice = .Installable if shared[shown_key(offer)] == 1 else .Ambiguous
+		}
+		if choice != .Installable {offer.registry, offer.root = "", ""}
+		if latch.failed || !listed_copy(&listed[i], offer, m, allocator) {
+			listing_destroy(listed, allocator)
+			return nil, .Memory
+		}
+		listed[i].choice = choice
+	}
+	return listed, .Found
 }

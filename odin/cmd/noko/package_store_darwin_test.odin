@@ -177,6 +177,23 @@ package_store_download_cases :: proc(t: ^testing.T) {
 	download_reply = {status = .Ok}
 	testing.expect_value(t, package_github_service(&host, source, "", "p"), "")
 	testing.expect_value(t, package_store_starved_github(&host, source, "", "p"), "")
+	testing.expect_value(t, package_github_download_service(&host, source, "", "p"), pkglocal.Download{})
+
+	// The publication bit survives a callback with no memory for its message.
+	download_reply = {status = .File, published = true}
+	for starved in ([]bool{false, true}) {
+		done: pkglocal.Download
+		if starved {
+			context.allocator = mem.Allocator{procedure = package_store_refuse_alloc}
+			done = package_github_download_service(&host, source, "", "p")
+		} else {
+			done = package_github_download_service(&host, source, "", "p")
+		}
+		testing.expectf(t, done.problem != "" && done.published, "%v: %v", starved, done)
+	}
+	download_reply = {status = .File}
+	unpublished := package_github_download_service(&host, source, "", "p")
+	testing.expect(t, unpublished.problem != "" && !unpublished.published)
 
 	// The store stops at a refused pinned download, whether or not its message
 	// could be made. A lock entry with a commit is replayed, so the download is
@@ -220,6 +237,39 @@ package_store_download_cases :: proc(t: ^testing.T) {
 			testing.expect(t, !os.exists(store_path) && !os.exists(database_path))
 		}
 	}
+
+	// A published failure through the command's own callback keeps its stage.
+	download_reply = {status = .File, published = true}
+	published := services
+	published.github_download = package_store_published_github
+	download_trace = {}
+	done := pkglocal.run({verb = .Ci, scope = "project"}, {folder, "", database_path}, published)
+	defer pkglocal.outcome_destroy(&done)
+	testing.expect_value(t, download_trace.calls, 1)
+	testing.expectf(t, done.code == 1 && !done.committed && done.recovery && done.out == "", "%d %q", done.code, done.out)
+	file := string(published_path[:published_length])
+	stage := file[:max(strings.last_index_byte(file, '/'), 0)]
+	testing.expect(t, stage != "" && strings.contains(done.err, stage))
+	kept, read := os.read_entire_file(file, context.temp_allocator)
+	testing.expect(t, read == nil && string(kept) == "rival")
+	testing.expect(t, !os.exists(store_path) && !os.exists(database_path))
+	os.remove_all(stage)
+}
+
+@(private = "file", thread_local)
+published_path: [posix.PATH_MAX]u8
+
+@(private = "file", thread_local)
+published_length: int
+
+// The command's callback, then another object under the name it left.
+@(private = "file")
+package_store_published_github :: proc(ctx: rawptr, source: reg.Github_Source, revision, path: string) -> pkglocal.Download {
+	download_trace.calls += 1
+	published_length = copy(published_path[:], path)
+	done := package_github_download_service(ctx, source, revision, path)
+	_ = os.write_entire_file(path, "rival")
+	return done
 }
 
 @(private = "file")

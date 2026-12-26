@@ -2,6 +2,7 @@
 package connector_notion
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:testing"
@@ -108,8 +109,49 @@ write_refusals :: proc(t: ^testing.T) {
 	refused(t, "publishPage", strings.repeat(" ", 4 * 1024 * 1024 + 1, context.temp_allocator), "input")
 }
 
+// A listed block on the way to a later write must hold the text that was sent:
+// as decoded runs, however they are cut, beside what is no text.
+@(private = "file")
+listed_text :: proc(t: ^testing.T) {
+	SENT :: `"rich_text":[{"text":{"content":"Al\u00e9 \"a\""},"type":"text"},{"mention":{},"type":"mention"},{"text":{"content":"z"}}]`
+	MENTION :: `{"type":"mention","mention":{},"plain_text":"who"}`
+	Z :: `{"type":"text","text":{"content":"z","link":null},"href":null}`
+	rows := []struct {
+		rich: string,
+		want: Status,
+	} {
+		{`[{"type":"text","text":{"content":"Al\u00e9 \"a\""}},` + MENTION + `,` + Z + `]`, .Ok},
+		{`[{"text":{"content":"A"}},{"text":{"content":""}},{"text":{"content":"lé \"a\""},"annotations":{}},` + MENTION + `,` + Z + `]`, .Ok},
+		{`[{"text":{"content":"Alé \"b\""}},` + MENTION + `,` + Z + `]`, .Bad_Response},
+		{`[{"text":{"content":"Alé \"a\""}},` + MENTION + `]`, .Bad_Response},
+		{`[{"text":{"content":"Alé \"a\""}},` + MENTION + `,` + Z + `,` + Z + `]`, .Bad_Response},
+		{`[{"text":{"content":"Alé \"a\"z"}},` + MENTION + `]`, .Bad_Response},
+		{`[{"text":{"content":"Alé \"a\""}},` + Z + `]`, .Bad_Response},
+		{`[{"type":"text","text":{"content":5}},` + MENTION + `,` + Z + `]`, .Bad_Response},
+		{`[1]`, .Bad_Response},
+		{`5`, .Bad_Response},
+	}
+	b := Block{kind = "toggle", rich = SENT}
+	for row, i in rows {
+		arena: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+		defer mem.dynamic_arena_destroy(&arena)
+		allocator := mem.dynamic_arena_allocator(&arena)
+		body := strings.concatenate({`{"toggle":{"rich_text":`, row.rich, `}}`}, allocator)
+		item, st := parse_answer(transmute([]u8)body, allocator)
+		testing.expect_value(t, st, Status.Ok)
+		testing.expectf(t, same_text(item, &b, allocator) == row.want, "row %d", i)
+	}
+	// A block sent without the list is not compared; one sent with it must show it.
+	bare := Block{kind = "toggle"}
+	testing.expect_value(t, same_text(json.Object(nil), &bare, context.temp_allocator), Status.Ok)
+	testing.expect_value(t, same_text(json.Object(nil), &b, context.temp_allocator), Status.Bad_Response)
+}
+
 @(test)
 text_cuts :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	listed_text(t)
 	for row in ([]struct {
 		raw:  string,
 		want: int,
@@ -764,9 +806,43 @@ countdown_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: 
 	return c.backing.procedure(c.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
+// Each growth of the index of ids is refused once: the answer is .Memory, never
+// a wrong one, and an id is one key in every spelling.
+@(private = "file")
+bound_ids_fail_cleanly :: proc(t: ^testing.T) {
+	refusals := 0
+	finished := false
+	for n in 0 ..< 64 {
+		countdown := Countdown{backing = context.allocator, remaining = n}
+		bound: Bound
+		// lifetime: countdown outlives bound, deleted in this iteration.
+		bound.allocator = {countdown_proc, &countdown}
+		defer delete(bound)
+		st := Status.Ok
+		for i in 0 ..< 200 {
+			id := fmt.tprintf("00000000-0000-4000-9000-%012x", 0xabc000 + i)
+			if st = bind(&bound, id); st != .Ok {break}
+		}
+		if countdown.refused {
+			refusals += 1
+			testing.expect_value(t, st, Status.Memory)
+			continue
+		}
+		testing.expect_value(t, st, Status.Ok)
+		testing.expect_value(t, len(bound), 200)
+		testing.expect_value(t, bind(&bound, "00000000000040009000000000ABC000"), Status.Bad_Response)
+		testing.expect_value(t, bind(&bound, "00000000-0000-4000-9000-000000aBc0c7"), Status.Bad_Response)
+		testing.expect_value(t, len(bound), 200)
+		finished = true
+		break
+	}
+	testing.expect(t, finished && refusals > 1, "the index never grew under a refusal")
+}
+
 @(test)
 write_memory_fails :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
+	bound_ids_fail_cleanly(t)
 	long := strings.repeat("x", 4001, context.temp_allocator)
 	input := strings.concatenate({`{"parentId":"`, ID, `","title":"T","path":["a"],"children":[{"paragraph":{"rich_text":[{"text":{"content":"`, long,
 		`"}}],"children":[{"paragraph":{"children":[{"paragraph":{"children":[{"paragraph":{}}]}}]}}]}},{"image":{"local_file":{"path":"a.png"}}}]}`}, context.temp_allocator)
@@ -958,7 +1034,9 @@ followed_cursors_are_bounded :: proc(t: ^testing.T) {
 		list := [1]Block{{kind = "toggle"}}
 		up := Block{children = list[:], keep = 1}
 		at := 0
-		next, st = read_ids(transmute([]u8)body, &up, &at)
+		bound: Bound
+		defer delete(bound)
+		next, st = read_ids(transmute([]u8)body, &up, &at, &bound)
 		testing.expectf(t, st == (fits ? Status.Ok : Status.Bad_Response), "resolve, %d bytes: %v", length, st)
 		testing.expect(t, next == (fits ? cursor : "") && at == 0)
 		delete(next)

@@ -74,6 +74,15 @@ Failure :: enum u8 {
 	Uncertain, // the head rename happened but its durability is unknown
 }
 
+// Descriptor operations a test can make report a failure. The operation itself
+// still runs, so every descriptor is released exactly once.
+Fault_Site :: enum u8 {
+	Stage_Write, // the flush of a staged file, named by its first stage name
+	Manifest_Close,
+	Copy_Source_Close, // named by the copied database
+	Copy_Target_Close,
+}
+
 // Test points for real fault injection. A hook that returns true makes the
 // operation fail at that point and leaves every file as a crash would.
 Phase :: enum u8 {
@@ -95,6 +104,8 @@ Hooks :: struct {
 	swept:     proc(data: rawptr, id: u64),
 	// Called once the new sweep position is staged, before it is installed.
 	installing: proc(data: rawptr),
+	// True makes the named operation report a failure.
+	faults:     proc(data: rawptr, site: Fault_Site, name: string) -> bool,
 }
 
 Report :: struct {

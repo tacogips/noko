@@ -58,7 +58,9 @@ read_catalog :: proc(plugin: ^px.Table) -> (catalog: Maybe(Catalog), ok: bool) {
 	keys_value := px.lookup(table, "keys") or_return
 	list := keys_value.(^px.List) or_return
 	if len(list.items) == 0 || len(list.items) > MAX_KEYS {return}
-	c.keys = make([][32]u8, len(list.items))
+	keys, error := make([][32]u8, len(list.items))
+	if error != nil {return}
+	c.keys = keys
 	for item, i in list.items {
 		text := item.(string) or_return
 		if !px.parse_publisher_key(text, &c.keys[i]) {return}
@@ -66,14 +68,28 @@ read_catalog :: proc(plugin: ^px.Table) -> (catalog: Maybe(Catalog), ok: bool) {
 	return c, true
 }
 
-// A project layer may never enroll a catalog.
+// A project layer may never enroll a catalog. Only a name that certainly is not
+// there counts as absent.
 @(private)
 project_enrolls_catalog :: proc(env: Env, work: string) -> (declared, ok: bool) {
-	path := join(work, ".noko/config.toml")
-	project, found := canonical(path)
-	if !found {return false, !exists(path)}
-	user, has_user := canonical(join(config_base(env), "noko/config.toml"))
-	if has_user && user == project {return false, true}
+	path := walk_path(work, ".noko/config.toml") or_return
+	switch presence(path) {
+	case .Absent:
+		return false, true
+	case .Unknown:
+		return
+	case .Present:
+	}
+	project := canonical(path) or_return
+	mine := walk_path(config_base(env), "noko/config.toml") or_return
+	switch presence(mine) {
+	case .Unknown:
+		return
+	case .Present:
+		user := canonical(mine) or_return
+		if user == project {return false, true}
+	case .Absent:
+	}
 	data, _, status := read_file(project, MAX_CONFIG_BYTES)
 	if status != .Ok {return}
 	root := px.parse_toml(string(data), context.allocator) or_return
@@ -82,9 +98,11 @@ project_enrolls_catalog :: proc(env: Env, work: string) -> (declared, ok: bool) 
 	return declared, true
 }
 
-// The merged view of both layers. The message is empty on success.
+// The merged view of both layers. The message is empty on success, and only
+// then is config complete: a lost allocation is a problem, never a default.
 @(private)
 load_config :: proc(env: Env, work: string) -> (config: Config, problem: string) {
+	if env.fault != nil && env.fault.config_memory.procedure != nil {context.allocator = env.fault.config_memory}
 	roots := policy_store.Roots{config_base(env), work, env.home}
 	text, err := policy_store.show(roots, context.allocator)
 	if err != .None {return config, policy_store.error_text(err)}
@@ -102,11 +120,14 @@ load_config :: proc(env: Env, work: string) -> (config: Config, problem: string)
 			if value, set := px.lookup(exec, "denied_commands"); set {
 				list, is_list := value.(^px.List)
 				if !is_list {return config, "invalid denied_commands"}
-				rules := make([]string, len(list.items))
+				rules, error := make([]string, len(list.items))
+				if error != nil {return config, "out of memory"}
 				for item, i in list.items {
 					rule, is_text := item.(string)
 					if !is_text {return config, "invalid denied_commands"}
-					rules[i] = strings.clone(rule)
+					copied, clone_error := strings.clone(rule)
+					if clone_error != nil || len(copied) != len(rule) {return config, "out of memory"}
+					rules[i] = copied
 				}
 				config.denials = rules
 			}

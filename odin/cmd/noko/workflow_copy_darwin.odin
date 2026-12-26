@@ -22,6 +22,10 @@ Copy_Source :: struct {
 	caller:     catalog.Caller,
 	id, result: string,
 	authority:  [16]u8,
+	sequence:   i64, // of the selected head
+	// The rendered export of that head.
+	// lifetime: owned by copy_fenced, which outlives publish.
+	current:    []u8,
 	allocator:  mem.Allocator,
 	host:       ^Copy_Host, // lifetime: the local of workflow_copy_run, outlives publish
 }
@@ -68,40 +72,72 @@ copy_head :: proc(data: rawptr) -> wc.Evidence {
 	return copy_evidence(&d, s.id)
 }
 
+// The history reads of the ownership proof.
+@(private)
+Copy_Read :: enum u8 {Page, Detail, Render}
+
+// The allocator of one history read, or the error that stands for its failure.
 @(private = "file")
-copy_matches_revision :: proc(s: ^Copy_Source, sequence: i64, tree: []wc.Entry) -> bool {
-	key := catalog.Snapshot{authority = s.authority, id = s.id, sequence = sequence}
-	d, err := catalog.detail_inputs(s.owner, s.caller, s.id, key, true, {}, s.allocator)
-	if err != .None {return false}
-	defer catalog.release_detail(&d)
-	bytes, render_err := wc.render(d.bytes, s.id, s.result, s.allocator)
-	if render_err != .None {return false}
-	defer delete(bytes, s.allocator)
+copy_reading :: proc(s: ^Copy_Source, step: Copy_Read) -> (mem.Allocator, catalog.Error) {
+	if s.host.history == nil {return s.allocator, .None}
+	return s.host.history(s.host.data, step, s.allocator)
+}
+
+// A read that failed says nothing about the tree.
+@(private = "file")
+copy_unproven :: proc(err: catalog.Error) -> publisher.Proof {
+	return .Out_Of_Memory if err == .Out_Of_Memory else .Unavailable
+}
+
+@(private = "file")
+copy_bundle :: proc(tree: []wc.Entry, bytes: []u8) -> bool {
 	expected := [1]wc.Entry{{path = wc.BUNDLE_FILE, kind = .File, bytes = bytes}}
 	return wc.same_tree(tree, expected[:])
 }
 
-// An existing tree is owned only when it is the complete export of this source
-// at one verified revision with the same output identity.
 @(private = "file")
-copy_owned :: proc(data: rawptr, tree: []wc.Entry) -> bool {
+copy_matches_revision :: proc(s: ^Copy_Source, sequence: i64, tree: []wc.Entry) -> publisher.Proof {
+	key := catalog.Snapshot{authority = s.authority, id = s.id, sequence = sequence}
+	allocator, refused := copy_reading(s, .Detail)
+	if refused != .None {return copy_unproven(refused)}
+	d, err := catalog.detail_inputs(s.owner, s.caller, s.id, key, true, {}, allocator)
+	if err != .None {return copy_unproven(err)}
+	defer catalog.release_detail(&d)
+	allocator, refused = copy_reading(s, .Render)
+	if refused != .None {return copy_unproven(refused)}
+	bytes, render_err := wc.render(d.bytes, s.id, s.result, allocator)
+	if render_err == .Out_Of_Memory {return .Out_Of_Memory}
+	// A revision that cannot be exported was never the source of this tree.
+	if render_err != .None {return .Mismatch}
+	defer delete(bytes, allocator)
+	return .Match if copy_bundle(tree, bytes) else .Mismatch
+}
+
+// An existing tree is owned only when it is the complete export of this source
+// at one verified revision with the same output identity. A tree no revision
+// could own and the selected head's own export are decided without history.
+@(private = "file")
+copy_prove :: proc(data: rawptr, tree: []wc.Entry) -> publisher.Proof {
 	s := (^Copy_Source)(data)
+	if len(tree) != 1 || tree[0].path != wc.BUNDLE_FILE || tree[0].kind != .File || tree[0].executable {return .Mismatch}
+	if copy_bundle(tree, s.current) {return .Match}
 	query := catalog.Query{kind = .Versions, id = s.id, limit = catalog.default_limits().max_page}
 	for {
-		reply, err := catalog.read(s.owner, s.caller, query, s.allocator)
-		if err != .None {return false}
-		found := false
+		allocator, refused := copy_reading(s, .Page)
+		if refused != .None {return copy_unproven(refused)}
+		reply, err := catalog.read(s.owner, s.caller, query, allocator)
+		if err != .None {return copy_unproven(err)}
+		proof := publisher.Proof.Mismatch
 		for i in 0 ..< reply.count {
 			entry := reply.entries[i]
-			if entry.kind != .Delete && copy_matches_revision(s, entry.sequence, tree) {
-				found = true
-				break
-			}
+			// The head was compared above.
+			if entry.kind == .Delete || entry.sequence == s.sequence {continue}
+			proof = copy_matches_revision(s, entry.sequence, tree)
+			if proof != .Mismatch {break}
 		}
 		next := reply.next
 		catalog.release_reply(&reply)
-		if found {return true}
-		if next == (catalog.Cursor{}) {return false}
+		if proof != .Mismatch || next == (catalog.Cursor{}) {return proof}
 		query.cursor = next
 	}
 }
@@ -116,6 +152,9 @@ Copy_Host :: struct {
 	close:   proc(data: rawptr, owner: ^catalog.Owner) -> catalog.Close_State,
 	release: proc(fd: i32, data: rawptr) -> bool,
 	observe: proc(data: rawptr, point: publisher.Point) -> bool,
+	// Stands before each history read: it may replace that read's allocator or
+	// fail it. nil reads with the given one.
+	history: proc(data: rawptr, step: Copy_Read, a: mem.Allocator) -> (mem.Allocator, catalog.Error),
 	// Every byte the command prints goes here.
 	say:     proc(data: rawptr, stream: pdfcli.Stream, text: string) -> bool,
 }
@@ -354,7 +393,7 @@ copy_fenced :: proc(ctx: rawptr) -> Copy_Outcome {
 
 	// lifetime: source_state and everything request borrows outlive the
 	// synchronous publish call, which runs before the selection is finished.
-	source_state := Copy_Source{owner = &run.owner, caller = run.caller, id = run.source, result = run.result_id, authority = run.detail.authority, allocator = context.allocator, host = run.host}
+	source_state := Copy_Source{owner = &run.owner, caller = run.caller, id = run.source, result = run.result_id, authority = run.detail.authority, sequence = run.detail.sequence, current = bytes, allocator = context.allocator, host = run.host}
 	tree := [1]wc.Entry{{path = wc.BUNDLE_FILE, kind = .File, bytes = bytes}}
 	forbidden := [2]publisher.Identity{{run.root.device, run.root.inode}, {run.root.config_device, run.root.config_inode}}
 	request := publisher.Request {
@@ -363,7 +402,7 @@ copy_fenced :: proc(ctx: rawptr) -> Copy_Outcome {
 		selected = copy_evidence(&run.detail, run.source),
 		overwrite = run.overwrite,
 		forbidden = forbidden[:],
-		host = {data = &source_state, head = copy_head, owned = copy_owned},
+		host = {data = &source_state, head = copy_head, prove = copy_prove},
 	}
 	if run.host.observe != nil {request.host.observe = copy_observe}
 	return {end = .Reported, report = publisher.publish(&request, context.allocator)}

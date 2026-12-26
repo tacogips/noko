@@ -90,26 +90,26 @@ place :: proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place,
 	}, root
 }
 
+// Both scopes and the wanted detail from one image of the pinned folder.
 @(private = "file")
-list :: proc(user: rawptr, home, profile: string, scope: instances.Scope, pin: instances.Root_Pin, a: mem.Allocator) -> instances.Result {
+view :: proc(user: rawptr, home, profile: string, want: instances.View_Want, pin: instances.Root_Pin, a: mem.Allocator) -> instances.View {
 	buf: [PATH_MAX]u8
 	root, ok := folder_path(buf[:], home, "")
 	if !ok {return {error = .Invalid_Input}}
+	// A zero pin would be filled by the read instead of checked.
 	if pin.inode == 0 {return {error = .Unsafe}}
-	// lifetime: borrowed by execute, which keeps no pointer.
+	// lifetime: borrowed by read_view, which keeps no pointer.
 	held := pin
-	return instances.execute({root = root, profile = profile, scope = scope}, {verb = .List, all = true, pin = &held}, a)
+	return instances.read_view(root, profile, want, &held, a)
 }
 
+// The environment values of a result do not stay in freed memory.
 @(private = "file")
-show :: proc(user: rawptr, home: string, who: Who, a: mem.Allocator) -> instances.Result {
-	buf: [PATH_MAX]u8
-	root, ok := folder_path(buf[:], home, "")
-	if !ok {return {error = .Invalid_Input}}
-	if who.root.inode == 0 {return {error = .Unsafe}}
-	// lifetime: borrowed by execute, which keeps no pointer.
-	held := who.root
-	return instances.execute({root = root, profile = who.profile, scope = who.scope}, {verb = .Show, identity = who.identity, pin = &held}, a)
+release :: proc(result: ^instances.Result) {
+	for &item in result.items {
+		mem.zero_explicit(&item.env, size_of(item.env))
+	}
+	instances.result_release(result)
 }
 
 @(private = "file")
@@ -280,8 +280,7 @@ native_store :: proc() -> Store {
 	return Store{
 		profile = observe_profile,
 		place = place,
-		list = list,
-		show = show,
+		view = view,
 		runs = runs,
 		remove = remove,
 		stop = stop,

@@ -90,6 +90,10 @@ Step :: enum u8 {
 	// written out.
 	Archive_Open,
 	Archive_Extract,
+	// Right after a private directory is made, before its first lookup, open or
+	// identity read; refusing stands for a failure of that read. index 0 is a
+	// staging folder, 1 a copied tree.
+	Created,
 }
 
 @(private)

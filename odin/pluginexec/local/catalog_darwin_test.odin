@@ -31,7 +31,8 @@ archive_addresses_follow_the_catalog :: proc(t: ^testing.T) {
 		{"https://catalog.example.test:8443/index.json", "https://assets.example.test/a", "", .Refused},
 		{"https://catalog.example.test/index.json#part", "https://assets.example.test/a", "", .Refused},
 	}) {
-		url, route := archive_address(row.catalog, row.archive)
+		url, route, lost := archive_address(row.catalog, row.archive)
+		testing.expect(t, !lost)
 		testing.expect_value(t, route, row.route)
 		testing.expect_value(t, url, row.url)
 	}

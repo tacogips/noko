@@ -41,8 +41,34 @@ Fetched :: struct {
 
 @(private)
 Stage :: struct {
-	path: string,
-	id:   Identity,
+	path:     string,
+	id:       Identity,
+	retained: bool, // holds something this command cannot own: never removed
+}
+
+// A directory this command made, or left, and cannot account for. Its name is
+// recorded before it is made, so reporting it needs no memory. It is never
+// removed here: what is at the name may belong to someone else.
+@(private)
+Residual :: struct {
+	path:   [posix.PATH_MAX]u8,
+	length: int,
+	left:   bool,
+}
+
+// Record the name of the next directory. false, before anything is made, when it
+// cannot be reported or an earlier one is already left.
+@(private)
+expect_residual :: proc(w: ^Work, path: string) -> bool {
+	if w.residual.left || path == "" || len(path) > len(w.residual.path) {return false}
+	w.residual.length = copy(w.residual.path[:], path)
+	return true
+}
+
+@(private)
+keep_residual :: proc(w: ^Work) {
+	w.residual.left = true
+	w.recovery = true
 }
 
 // One command. Private staging folders are removed when it ends.
@@ -59,6 +85,7 @@ Work :: struct {
 	// An interrupted or unconfirmed change may need recovery. Set by the effect
 	// that leaves it in doubt and cleared only by verified cleanup.
 	recovery:  bool,
+	residual:  Residual,
 	receipt_limit: int, // tests lower the receipt size bound; 0 is DOCUMENT_LIMIT
 	// lifetime: owned by the caller of the command. nil unless the install is guarded.
 	observed:  ^Observed_Offer,
@@ -67,6 +94,7 @@ Work :: struct {
 @(private)
 work_destroy :: proc(w: ^Work) {
 	for stage in w.stages {
+		if stage.retained {continue}
 		parent, leaf := parent_of(stage.path)
 		dir, found := open_dir(parent)
 		if found != .Found {continue}
@@ -183,11 +211,19 @@ new_stage :: proc(w: ^Work) -> (string, bool) {
 	buffer, failed := make([]u8, len(pattern) + 1)
 	if failed != nil {return "", false}
 	copy(buffer, pattern)
+	// The pattern has the length of the name it becomes.
+	if !expect_residual(w, pattern) {return "", false}
 	if posix.mkdtemp(raw_data(buffer)) == nil {return "", false}
 	stage := string(buffer[:len(pattern)])
-	m, found := path_kind(stage)
-	if found != .Found {return "", false}
-	append(&w.stages, Stage{stage, m.id})
+	if !expect_residual(w, stage) {return "", false}
+	m: Meta
+	found := Stat_Result.Failed
+	if proceed(w, .Created, 0) {m, found = path_kind(stage)}
+	if found != .Found || !is_dir(m) {
+		keep_residual(w)
+		return "", false
+	}
+	append(&w.stages, Stage{path = stage, id = m.id})
 	return stage, true
 }
 
@@ -434,7 +470,22 @@ github_archive :: proc(w: ^Work, source: reg.Github_Source, revision: string) ->
 	if revision != "" && len(w.fetched) == cap(w.fetched) {
 		if reserve(&w.fetched, max(4, 2 * cap(w.fetched))) != nil {return "", OUT_OF_MEMORY}
 	}
-	if problem := w.services.github(w.services.ctx, source, revision, target); problem != "" {return "", problem}
+	problem: string
+	if w.services.github_download != nil {
+		done := w.services.github_download(w.services.ctx, source, revision, target)
+		if done.published {
+			// The stage was made by the last new_stage. Removing it could remove
+			// what now holds the name, so it is kept and reported.
+			w.stages[len(w.stages) - 1].retained = true
+			if expect_residual(w, stage) {keep_residual(w)}
+			w.recovery = true
+			return "", done.problem if done.problem != "" else GITHUB_FAILED
+		}
+		problem = done.problem
+	} else {
+		problem = w.services.github(w.services.ctx, source, revision, target)
+	}
+	if problem != "" {return "", problem}
 	if !complete(w) {return "", OUT_OF_MEMORY}
 	if revision != "" {
 		// lifetime: the strings live in the arena of run, like w itself.
@@ -450,7 +501,7 @@ github_archive :: proc(w: ^Work, source: reg.Github_Source, revision: string) ->
 admit_github :: proc(w: ^Work, source: reg.Github_Source, revision: string) -> (c: Candidate, err: string) {
 	bad := "invalid GitHub archive"
 	unsafe_directory := "unsafe or missing package directory"
-	if w.services.github == nil {return c, "GitHub package sources are not available"}
+	if w.services.github == nil && w.services.github_download == nil {return c, "GitHub package sources are not available"}
 	path, problem := github_archive(w, source, revision)
 	if problem != "" {return c, problem}
 	b: Path_Buffer

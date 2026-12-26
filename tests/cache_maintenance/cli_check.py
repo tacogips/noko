@@ -363,13 +363,19 @@ def layouts():
              "fetched_ms INTEGER NOT NULL,revision TEXT NOT NULL,byte_count INTEGER NOT NULL,access_seq INTEGER NOT NULL,"
              "{extra}PRIMARY KEY({primary}));")
 
-    def build(name, scope="", key="", primary="scope,key", index="", encoding="", extra=""):
+    bound = ("CREATE TABLE durable_bindings(scope TEXT NOT NULL,key TEXT NOT NULL,value TEXT NOT NULL,"
+             "{extra}PRIMARY KEY(scope,key));")
+
+    def build(name, scope="", key="", primary="scope,key", index="", encoding="", extra="",
+              policy_extra="", binding_extra=None):
         with database(root / f"{name}.cache.sqlite") as db:
             db.executescript(
                 encoding + "PRAGMA application_id=1380533064; PRAGMA user_version=1;"
-                "CREATE TABLE cache_policy(id INTEGER PRIMARY KEY,ttl_seconds INTEGER NOT NULL,max_bytes INTEGER NOT NULL,sequence INTEGER NOT NULL);"
+                "CREATE TABLE cache_policy(id INTEGER PRIMARY KEY,ttl_seconds INTEGER NOT NULL,max_bytes INTEGER NOT NULL,sequence INTEGER NOT NULL"
+                + policy_extra + ");"
                 "INSERT INTO cache_policy VALUES(1,86400,10000,1);"
-                + table.format(scope=scope, key=key, primary=primary, extra=extra) + index)
+                + table.format(scope=scope, key=key, primary=primary, extra=extra) + index
+                + ("" if binding_extra is None else bound.format(extra=binding_extra)))
             db.execute("INSERT INTO cache_entries VALUES('s','a','42',?,?,514,1)", (int(time.time() * 1000), "a" * 64))
         os.chmod(root / f"{name}.cache.sqlite", 0o644)
 
@@ -388,13 +394,19 @@ def layouts():
             ("generated-nocase", {"extra": "extra TEXT COLLATE NOCASE GENERATED ALWAYS AS (key) VIRTUAL,"}),
             ("generated-stored", {"extra": "extra TEXT GENERATED ALWAYS AS (key) STORED,"}),
             ("generated-protected", {"extra": "protected INTEGER NOT NULL GENERATED ALWAYS AS (0) STORED,"}),
+            ("generated-sequence", {"extra": "extra INTEGER GENERATED ALWAYS AS (access_seq) VIRTUAL,"}),
+            *((f"policy-{kind.lower()}",
+               {"policy_extra": f",extra INTEGER GENERATED ALWAYS AS (sequence) {kind}"}) for kind in ("VIRTUAL", "STORED")),
+            *((f"binding-{kind.lower()}",
+               {"binding_extra": f"extra TEXT GENERATED ALWAYS AS (value) {kind},"}) for kind in ("VIRTUAL", "STORED")),
             ("wide", {"encoding": "PRAGMA encoding='UTF-16le';"})):
         build(name, **change)
         refused(root, name)
     # Every spelling SQLite reads as binary is the same legacy layout.
     for name, change in (("plain", {}), ("spelled", {"key": " COLLATE BINARY"}),
                          ("spaced", {"key": " COLLATE  BINARY"}), ("quoted", {"scope": ' COLLATE "BINARY"'}),
-                         ("cased", {"scope": " collate BiNaRy", "key": " Collate binary"})):
+                         ("cased", {"scope": " collate BiNaRy", "key": " Collate binary"}),
+                         ("bound", {"binding_extra": ""})):
         build(name, **change)
         require(keys(root, name) == ["a"], f"{name} layout was refused")
 

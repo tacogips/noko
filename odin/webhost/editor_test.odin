@@ -4,6 +4,7 @@ package webhost
 
 // Native owner API journeys over a private synthetic project.
 
+import "core:mem"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -137,6 +138,91 @@ copy_close_keeps_the_old_copy :: proc(t: ^testing.T, e: ^Editor, root: string, f
 	testing.expect(t, revision_of(t, again, "copy") != revision)
 }
 
+// Refuses the allocations made by one named procedure and passes the rest.
+// lifetime: the check below owns it and backing for each request it covers.
+@(private = "file")
+Refusal :: struct {
+	backing:   mem.Allocator,
+	procedure: string,
+	refused:   int,
+}
+
+@(private = "file")
+refusal_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	r := (^Refusal)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if loc.procedure == r.procedure {
+			r.refused += 1
+			return nil, .Out_Of_Memory
+		}
+	}
+	return r.backing.procedure(r.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(private = "file")
+record_replace :: proc(t: ^testing.T, fd: i32, data: []u8) {
+	file := i32(posix.openat(posix.FD(fd), "team/copies/demo.rec", {.WRONLY, .TRUNC, .NOFOLLOW, .CLOEXEC}, {}))
+	if !testing.expect(t, file >= 0) {return}
+	defer close_fd(file)
+	testing.expect(t, write_fd(file, data))
+}
+
+// Refused storage while the copy is checked is unavailability, for the first
+// copy of the base and for a later splice. A real unrelated edit stays corrupt.
+@(private = "file")
+copy_check_refusals_are_not_corruption :: proc(t: ^testing.T, e: ^Editor, fd: i32) {
+	DEFINITION :: "/api/v1/workflow-editor/definition"
+	VIEW :: `{"sourceId":"demo","view":"copy"}`
+	RECORD :: "team/copies/demo.rec"
+	before_buf, after_buf: [16384]u8
+	before, found := read_private(fd, RECORD, before_buf[:])
+	testing.expect_value(t, found, File_State.Safe)
+	view := call(t, e, "POST", DEFINITION, VIEW, 200)
+	revision := field(view, "revision")
+	settings := strings.concatenate({
+		`{"sourceId":"demo","nodeId":"pick","expectedRevision":"`, revision,
+		`","expectedAssetRevision":"`, field(view, "assetRevision"), `","choice":0}`,
+	}, context.temp_allocator)
+	launch := strings.concatenate({`{"sourceId":"demo","expectedRevision":"`, revision, `"}`}, context.temp_allocator)
+
+	original := e.allocator
+	launches := e.registry.count
+	for procedure in ([2]string{"derivation", "splice"}) {
+		for request in ([3][2]string{{DEFINITION, VIEW}, {"/api/v1/workflow-editor/node-settings", settings}, {"/api/v1/workflow-editor/launches", launch}}) {
+			tracking: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&tracking, original)
+			defer mem.tracking_allocator_destroy(&tracking)
+			denial := Refusal{backing = mem.tracking_allocator(&tracking), procedure = procedure}
+			e.allocator = mem.Allocator{refusal_proc, &denial}
+			reply := call(t, e, "POST", request[0], request[1], 503)
+			e.allocator = original
+			testing.expect(t, field(reply, "error") == "unavailable")
+			testing.expect_value(t, denial.refused, 1)
+			testing.expect_value(t, len(tracking.allocation_map), 0)
+		}
+	}
+	testing.expect_value(t, e.registry.count, launches)
+	after, read := read_private(fd, RECORD, after_buf[:])
+	testing.expect_value(t, read, File_State.Safe)
+	testing.expect(t, string(after_buf[:after]) == string(before_buf[:before]), "a refused request wrote")
+	source_unchanged(t, e)
+	testing.expect(t, revision_of(t, e, "copy") == revision)
+
+	// Renaming an unrelated node is a well-formed workflow but not a derivation.
+	record, decoded := we.decode_record(before_buf[:before])
+	if !testing.expect(t, decoded) {return}
+	renamed, _ := strings.replace_all(string(record.current), `"keep"`, `"held"`, context.temp_allocator)
+	record.current = transmute([]u8)renamed
+	edited, encoded := we.encode_record(record, context.temp_allocator)
+	if !testing.expect(t, encoded) {return}
+	record_replace(t, fd, edited)
+	corrupt := call(t, e, "POST", DEFINITION, VIEW, 500)
+	testing.expect(t, field(corrupt, "error") == "corrupt_storage")
+	record_replace(t, fd, before_buf[:before])
+	_ = call(t, e, "POST", "/api/v1/workflow-editor/launches", launch, 202)
+}
+
 @(test)
 editor_publication_failures_keep_source_and_recover :: proc(t: ^testing.T) {
 	project: Project
@@ -182,6 +268,7 @@ editor_publication_failures_keep_source_and_recover :: proc(t: ^testing.T) {
 	_ = call(t, e, "POST", COPY_PATH, body, 409)
 	source_unchanged(t, e)
 	copy_close_keeps_the_old_copy(t, e, root, project.fd)
+	copy_check_refusals_are_not_corruption(t, e, project.fd)
 	// Gates list the webhost tests by exact name, so the draft checks run here.
 	check_drafts(t)
 }

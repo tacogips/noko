@@ -77,7 +77,8 @@ resolve_scratch :: proc(env: Env, want: px.Step_Want, target: ^Step_Target, allo
 	id_matches, disabled_matches := 0, false
 	for &store in stores_of(&set) {
 		for &record in store.document.records {
-			admitted, parsed := admit(&store, &record)
+			admitted, parsed, lost := admit(&store, &record)
+			if lost {return .Memory}
 			if !parsed {
 				// It could hide a second match.
 				if record.enabled {return .Changed}

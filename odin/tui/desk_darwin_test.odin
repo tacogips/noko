@@ -35,8 +35,70 @@ answer_command :: proc(user: rawptr, _: tc.Act, id: string, stamp: u64, _: strin
 	return list, true
 }
 
+// Two answers that have ended are reaped by one poll, in both orders, while a
+// third still runs. A later success must not replace the failure.
+@(private = "file")
+a_failure_is_kept_over_a_later_success :: proc(t: ^testing.T) {
+	Order :: struct {
+		scripts: [3]string,
+		says:    string,
+	}
+	FAIL :: "echo grant refused >&2; exit 3"
+	LIVE :: "exec sleep 30"
+	orders := [3]Order {
+		{{FAIL, "exit 0", LIVE}, PEER_PENDING + "answer: grant refused"},
+		{{"exit 0", FAIL, LIVE}, PEER_PENDING + "answer: grant refused"},
+		{{FAIL, FAIL, LIVE}, MORE_FAILED + PEER_PENDING + "answer: grant refused"},
+	}
+	ids := [3]string{"7", "8", "9"}
+	for order in orders {
+		v := new(Desk_View)
+		defer free(v)
+		// Ends the peer and reaps whatever a failed assertion left.
+		defer for &child in v.children {
+			if !child.live {continue}
+			posix.kill(child.pid, .SIGKILL)
+			status: i32
+			for posix.waitpid(child.pid, &status, {}) < 0 && posix.errno() == .EINTR {}
+			child_leave(&child)
+		}
+		asked: Answering
+		v.source = {user = &asked, command = answer_command}
+		v.program = "/bin/sh"
+		for script, i in order.scripts {
+			asked.script = script
+			subject, made := tc.subject_make(ids[i], 42)
+			testing.expect(t, made)
+			testing.expect(t, tc.desk_arm(&v.core, .Answer_Yes, subject, true, true))
+			tc.desk_drawn(&v.core, true)
+			desk_commit(v, true)
+			if !testing.expect(t, v.children[i].live, script) {return}
+		}
+		// Both have exited and neither is reaped yet.
+		for i in 0 ..< 2 {
+			info: posix.siginfo_t
+			waited: i32
+			for {
+				waited = i32(posix.waitid(.P_PID, posix.id_t(v.children[i].pid), &info, {.EXITED, .NOWAIT}))
+				if waited == 0 || posix.errno() != .EINTR {break}
+			}
+			if !testing.expect_value(t, waited, i32(0)) {return}
+		}
+		testing.expect(t, desk_children(v))
+		testing.expect(t, !v.children[0].live)
+		testing.expect(t, !v.children[1].live)
+		testing.expect(t, v.children[2].live)
+		testing.expect_value(t, v.core.children[0].act, tc.Act.None)
+		testing.expect_value(t, v.core.children[1].act, tc.Act.None)
+		testing.expect_value(t, v.core.children[2].act, tc.Act.Answer_Yes)
+		testing.expect_value(t, desk_status(v), order.says)
+		testing.expect_value(t, asked.asked, 3)
+	}
+}
+
 @(test)
 an_answer_is_sent_only_when_its_child_ends_well :: proc(t: ^testing.T) {
+	a_failure_is_kept_over_a_later_success(t)
 	Row :: struct {
 		script:  string,
 		program: cstring,

@@ -42,6 +42,12 @@ Identity :: struct {
 }
 
 @(private)
+SIDE_SUFFIXES := [3]string{"-wal", "-shm", "-journal"}
+// A resolved root, a separator, the longest leaf of this package and the NUL.
+@(private)
+PATH_BYTES :: 4096 + 256
+
+@(private)
 File_Info :: struct {
 	exists:   bool,
 	identity: Identity,
@@ -49,6 +55,13 @@ File_Info :: struct {
 	mode:     u32,
 	links:    int,
 	owned:    bool,
+}
+
+// What inspection accepted. An absent side file is part of it.
+@(private)
+Admitted :: struct {
+	main:  File_Info,
+	sides: [len(SIDE_SUFFIXES)]File_Info,
 }
 
 @(private)
@@ -205,16 +218,78 @@ take_lock :: proc(dir: posix.FD) -> (fd: posix.FD, err: Error) {
 }
 
 @(private)
-sync_name :: proc(dir: posix.FD, name: string) -> Error {
-	fd := posix.openat(dir, strings.clone_to_cstring(name), {.RDWR, .NOFOLLOW, .CLOEXEC})
+admission_step :: proc(store: Store, at: Admission_Step, name: string) {
+	when CACHE_FAULTS {
+		if store.on_step != nil {
+			store.on_step(store.step_data, at, name)
+		}
+	}
+}
+
+// SQLite is given a path while every check holds descriptors. Require that
+// `full` still leads to the private directory held by `dir`, and `name` below it
+// to the expected file. A check covers changes visible when it runs.
+@(private)
+path_bound :: proc(dir: posix.FD, full, name: string, want: Identity) -> Error {
+	held, now: posix.stat_t
+	if posix.fstat(dir, &held) != .OK {
+		return .Io
+	}
+	buffer: [PATH_BYTES]u8
+	if len(full) == 0 || len(full) + len(name) + 2 > len(buffer) {
+		return .Io
+	}
+	end := copy(buffer[:], full)
+	if posix.lstat(cstring(&buffer[0]), &now) != .OK {
+		return .Foreign_Database
+	}
+	root := info_of(now)
+	if root.identity != info_of(held).identity || root.mode != 0o040700 || !root.owned {
+		return .Foreign_Database
+	}
+	buffer[end] = '/'
+	copy(buffer[end + 1:], name)
+	if posix.lstat(cstring(&buffer[0]), &now) != .OK {
+		return .Foreign_Database
+	}
+	leaf := info_of(now)
+	if leaf.identity != want || !regular_owned(leaf) {
+		return .Foreign_Database
+	}
+	return .None
+}
+
+// Make the created seed durable, and only that file.
+@(private)
+sync_created :: proc(dir: posix.FD, name: string, made: Identity) -> Error {
+	fd := posix.openat(dir, strings.clone_to_cstring(name), {.RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
 	if fd < 0 {
 		return .Io
 	}
-	defer posix.close(fd)
-	return .None if fsync(i32(fd)) == 0 else .Io
+	result := Error.None
+	st: posix.stat_t
+	if posix.fstat(fd, &st) != .OK {
+		result = .Io
+	} else if info_of(st).identity != made {
+		result = .Foreign_Database
+	} else if fsync(i32(fd)) != 0 {
+		result = .Io
+	}
+	if posix.close(fd) != .OK && result == .None {
+		result = .Io
+	}
+	return result
 }
 
-// Publish an identity-only database without replacing any name.
+// Whether `name` is the private file this call created.
+@(private)
+created_here :: proc(dir: posix.FD, name: string, made: Identity) -> bool {
+	now, err := inspect_name(dir, name)
+	return err == .None && now.exists && now.identity == made && regular_owned(now) && now.mode & 0o777 == 0o600
+}
+
+// Publish an identity-only database without replacing any name. The stage is
+// removed only while it is still the file created here and was not installed.
 @(private)
 publish_seed :: proc(store: Store, dir: posix.FD, full, leaf: string) -> Error {
 	stage := random_name(".seed-")
@@ -223,34 +298,61 @@ publish_seed :: proc(store: Store, dir: posix.FD, full, leaf: string) -> Error {
 	if fd < 0 {
 		return .Io
 	}
-	posix.close(fd)
-	defer remove_name(dir, stage)
+	st: posix.stat_t
+	stated := posix.fstat(fd, &st) == .OK
+	closed := posix.close(fd) == .OK
+	// Without the identity of the stage its name is never touched again.
+	if !stated {
+		return .Io
+	}
+	made := info_of(st).identity
+	staged := true
+	defer if staged && created_here(dir, stage, made) {
+		remove_name(dir, stage)
+	}
+	if !closed {
+		return .Io
+	}
+	path_bound(dir, full, stage, made) or_return
 	{
 		db := open_db(strings.concatenate({full, "/", stage}), OPEN_READWRITE | OPEN_NOFOLLOW) or_return
 		defer close_db(db)
+		path_bound(dir, full, stage, made) or_return
 		_ = execute(db, "PRAGMA auto_vacuum=FULL") or_return
 		_ = execute(db, "PRAGMA application_id=1380533064") or_return
 		_ = execute(db, "PRAGMA user_version=2") or_return
 	}
-	sync_name(dir, stage) or_return
+	sync_created(dir, stage, made) or_return
+	admission_step(store, .Seed_Synced, stage)
+	if !created_here(dir, stage, made) {
+		return .Foreign_Database
+	}
 	when CACHE_FAULTS {
 		if store.fault == .Before_Publish {
 			posix._exit(86)
 		}
 	}
 	if renameatx_np(i32(dir), cstage, i32(dir), strings.clone_to_cstring(leaf), RENAME_EXCL) != 0 {
+		// Another file holds the leaf: admission judges it, the stage goes.
 		if posix.errno() != .EEXIST {
 			return .Io
 		}
+	} else {
+		staged = false
+		installed := inspect_name(dir, leaf) or_return
+		if installed.identity != made {
+			return .Foreign_Database
+		}
+		admission_step(store, .Seed_Installed, stage)
 	}
 	return .None if fsync(i32(dir)) == 0 else .Io
 }
 
-// "name:type:not-null:primary;" for each column. With `xinfo` the statement is
-// PRAGMA table_xinfo, which also lists the generated and hidden columns that
-// table_info leaves out. No historical layout has one, so each is refused.
+// "name:type:not-null:primary;" for each column. `sql` is PRAGMA table_xinfo,
+// which also lists the generated and hidden columns that table_info leaves out.
+// No historical layout has one, so each is refused.
 @(private)
-table_shape :: proc(db: rawptr, sql: cstring, xinfo := false) -> (shape: string, err: Error) {
+table_shape :: proc(db: rawptr, sql: cstring) -> (shape: string, err: Error) {
 	stmt := prepare(db, sql) or_return
 	defer finalize(stmt)
 	b := strings.builder_make()
@@ -263,11 +365,9 @@ table_shape :: proc(db: rawptr, sql: cstring, xinfo := false) -> (shape: string,
 		kind := column_string(stmt, 2) or_return
 		not_null := column_int(stmt, 3) or_return
 		primary := column_int(stmt, 5) or_return
-		if xinfo {
-			hidden := column_int(stmt, 6) or_return
-			if hidden != 0 {
-				return "", .Foreign_Database
-			}
+		hidden := column_int(stmt, 6) or_return
+		if hidden != 0 {
+			return "", .Foreign_Database
 		}
 		fmt.sbprintf(&b, "%s:%s:%d:%d;", name, strings.to_upper(kind), not_null, primary)
 	}
@@ -394,13 +494,13 @@ inspect_layout :: proc(db: rawptr) -> (generation: i64, err: Error) {
 	if policies != 1 || entries != 1 {
 		return 0, .Foreign_Database
 	}
-	policy_shape := table_shape(db, "PRAGMA table_info(cache_policy)") or_return
-	entry_shape := table_shape(db, "PRAGMA table_xinfo(cache_entries)", true) or_return
+	policy_shape := table_shape(db, "PRAGMA table_xinfo(cache_policy)") or_return
+	entry_shape := table_shape(db, "PRAGMA table_xinfo(cache_entries)") or_return
 	if policy_shape != POLICY_SHAPE || (entry_shape != ENTRY_SHAPE && entry_shape != ENTRY_SHAPE + PROTECTED_SHAPE) {
 		return 0, .Foreign_Database
 	}
 	if bindings == 1 {
-		binding_shape := table_shape(db, "PRAGMA table_info(durable_bindings)") or_return
+		binding_shape := table_shape(db, "PRAGMA table_xinfo(durable_bindings)") or_return
 		if binding_shape != BINDING_SHAPE {
 			return 0, .Foreign_Database
 		}
@@ -499,50 +599,104 @@ probe_copy :: proc(dir: posix.FD, full, leaf: string, has_wal: bool) -> (err: Er
 		wal := strings.concatenate({leaf, "-wal"})
 		copy_file(dir, wal, target, wal, &budget) or_return
 	}
-	db := open_db(strings.concatenate({full, "/", stage, "/", leaf}), OPEN_READWRITE | OPEN_NOFOLLOW) or_return
+	copied := inspect_name(target, leaf) or_return
+	probe_root := strings.concatenate({full, "/", stage})
+	path_bound(target, probe_root, leaf, copied.identity) or_return
+	db := open_db(strings.concatenate({probe_root, "/", leaf}), OPEN_READWRITE | OPEN_NOFOLLOW) or_return
 	defer close_db(db)
+	path_bound(target, probe_root, leaf, copied.identity) or_return
 	_ = inspect_layout(db) or_return
+	return .None
+}
+
+@(private)
+inspect_sides :: proc(dir: posix.FD, leaf: string) -> (sides: [len(SIDE_SUFFIXES)]File_Info, err: Error) {
+	for suffix, i in SIDE_SUFFIXES {
+		sides[i] = inspect_name(dir, strings.concatenate({leaf, suffix})) or_return
+	}
+	return sides, .None
+}
+
+// The names still hold exactly what was admitted: the same files with the same
+// size, mode, links and owner, and nothing where nothing was.
+@(private)
+still_admitted :: proc(dir: posix.FD, leaf: string, admitted: Admitted) -> Error {
+	main := inspect_name(dir, leaf) or_return
+	sides := inspect_sides(dir, leaf) or_return
+	if main != admitted.main {
+		return .Foreign_Database
+	}
+	for side, i in sides {
+		if side != admitted.sides[i] {
+			return .Foreign_Database
+		}
+	}
 	return .None
 }
 
 // Every check that must pass before the live files may change.
 @(private)
-admit_existing :: proc(dir: posix.FD, full, leaf: string, main: File_Info) -> Error {
+admit_existing :: proc(dir: posix.FD, full, leaf: string, main: File_Info) -> (admitted: Admitted, err: Error) {
 	if !regular_owned(main) || main.size < 100 {
-		return .Foreign_Database
+		return {}, .Foreign_Database
 	}
-	wal := inspect_name(dir, strings.concatenate({leaf, "-wal"})) or_return
-	shm := inspect_name(dir, strings.concatenate({leaf, "-shm"})) or_return
-	journal := inspect_name(dir, strings.concatenate({leaf, "-journal"})) or_return
-	for side in ([]File_Info{wal, shm, journal}) {
+	sides := inspect_sides(dir, leaf) or_return
+	for side in sides {
 		if side.exists && (!regular_owned(side) || side.mode & 0o777 != 0o600) {
-			return .Foreign_Database
+			return {}, .Foreign_Database
 		}
 	}
+	wal, journal := sides[0], sides[2]
 	if journal.exists && journal.size > 0 {
 		first: [1]u8
 		n := read_header(dir, strings.concatenate({leaf, "-journal"}), first[:]) or_return
 		if n != 1 || first[0] != 0 {
-			return .Foreign_Database
+			return {}, .Foreign_Database
 		}
 	}
 	header: [100]u8
 	n := read_header(dir, leaf, header[:]) or_return
 	if n != 100 || string(header[:16]) != "SQLite format 3\x00" {
-		return .Foreign_Database
+		return {}, .Foreign_Database
 	}
+	path_bound(dir, full, leaf, main.identity) or_return
 	if (header[18] == 2 && header[19] == 2) || (wal.exists && wal.size > 0) {
 		probe_copy(dir, full, leaf, wal.exists) or_return
 	} else {
 		db := open_db(strings.concatenate({full, "/", leaf}), OPEN_READONLY | OPEN_NOFOLLOW) or_return
 		defer close_db(db)
+		path_bound(dir, full, leaf, main.identity) or_return
 		_ = inspect_layout(db) or_return
 	}
-	after := inspect_name(dir, leaf) or_return
-	if after.identity != main.identity || after.size != main.size {
+	admitted = {main, sides}
+	still_admitted(dir, leaf, admitted) or_return
+	return admitted, .None
+}
+
+// Narrow the admitted database to owner access. The descriptor must be that very
+// file before its mode is touched.
+@(private)
+tighten_admitted :: proc(dir: posix.FD, leaf: string, admitted: ^Admitted) -> Error {
+	fd := posix.openat(dir, strings.clone_to_cstring(leaf), {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	if fd < 0 {
 		return .Foreign_Database
 	}
-	return .None
+	result := Error.None
+	st: posix.stat_t
+	if posix.fstat(fd, &st) != .OK {
+		result = .Io
+	} else if info_of(st) != admitted.main {
+		result = .Foreign_Database
+	} else if posix.fchmod(fd, permissions(0o600)) != .OK {
+		result = .Io
+	}
+	if posix.close(fd) != .OK && result == .None {
+		result = .Io
+	}
+	if result == .None {
+		admitted.main.mode = 0o100600
+	}
+	return result
 }
 
 @(private)
@@ -590,8 +744,8 @@ open_conn :: proc(store: Store, id: string, existing_only: bool, expected: Maybe
 		if existing_only {
 			return conn, .Foreign_Database
 		}
-		for suffix in ([]string{"-wal", "-shm", "-journal"}) {
-			side := inspect_name(dir, strings.concatenate({leaf, suffix})) or_return
+		sides := inspect_sides(dir, leaf) or_return
+		for side in sides {
 			if side.exists {
 				return conn, .Foreign_Database
 			}
@@ -602,28 +756,24 @@ open_conn :: proc(store: Store, id: string, existing_only: bool, expected: Maybe
 	if want, ok := expected.?; ok && main.identity != want {
 		return conn, .Foreign_Database
 	}
-	admit_existing(dir, full, leaf, main) or_return
-	{
-		fd := posix.openat(dir, strings.clone_to_cstring(leaf), {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
-		if fd < 0 {
-			return conn, .Foreign_Database
-		}
-		changed := posix.fchmod(fd, permissions(0o600))
-		posix.close(fd)
-		if changed != .OK {
-			return conn, .Io
-		}
-	}
+	admitted := admit_existing(dir, full, leaf, main) or_return
+	admission_step(store, .Inspected, leaf)
+	still_admitted(dir, leaf, admitted) or_return
+	// Those checks use the held directory. A root moved since inspection is
+	// refused before its file's mode is touched.
+	path_bound(dir, full, leaf, admitted.main.identity) or_return
+	tighten_admitted(dir, leaf, &admitted) or_return
+	admission_step(store, .Writable_Open, leaf)
+	// The side files steer recovery, so they are checked again right before it.
+	still_admitted(dir, leaf, admitted) or_return
+	path_bound(dir, full, leaf, main.identity) or_return
 	conn.db = open_db(strings.concatenate({full, "/", leaf}), OPEN_READWRITE | OPEN_NOFOLLOW) or_return
 	when CACHE_FAULTS {
 		if store.probe != nil && !register_nfc(conn.db, store.probe) {
 			return conn, .Io
 		}
 	}
-	current := inspect_name(dir, leaf) or_return
-	if current.identity != main.identity {
-		return conn, .Foreign_Database
-	}
+	path_bound(dir, full, leaf, main.identity) or_return
 	mode := query_text(conn.db, "PRAGMA journal_mode=DELETE") or_return
 	if mode != "delete" {
 		return conn, .Foreign_Database
@@ -634,6 +784,7 @@ open_conn :: proc(store: Store, id: string, existing_only: bool, expected: Maybe
 	}
 	_ = execute(conn.db, "BEGIN IMMEDIATE") or_return
 	conn.in_txn = true
+	path_bound(dir, full, leaf, main.identity) or_return
 	_ = inspect_layout(conn.db) or_return
 	ensure_schema(conn.db) or_return
 	return conn, .None

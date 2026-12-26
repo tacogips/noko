@@ -24,7 +24,7 @@ open_reader :: proc(dir: Dir, allocator := context.allocator) -> (r: ^Reader, f:
 	if f = dir_checked(dir); f != .None {return nil, f}
 	if f = lock_ok(dir.fd, LOCK_SH); f != .None {return nil, f}
 	defer si_flock(dir.fd, LOCK_UN)
-	head, hf := read_head(dir, allocator)
+	head, hf := read_head(dir)
 	if hf != .None {return nil, hf}
 	if !head.exists {return nil, .Missing}
 	gfd, gf := open_gen(dir, head.file.generation)
