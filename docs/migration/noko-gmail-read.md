@@ -77,10 +77,10 @@ Deliberate differences:
 - **M3.** A request is repeated at most once, only after a 401, and only with a renewed token. A 403 never renews and never repeats.
 - **M4.** In a collection, each request, including a repeat and the profile read, has its own committed reservation before it leaves.
 - **M5.** A bearer is read from `Env` after the renewal and before each attempt. No copy outlives a renewal.
-- **M6.** A page is committed only if the mailbox behind the current token is the one bound to the account name.
+- **M6.** A page is committed only if every response in it was served by a token whose mailbox is the one bound to the account name. When the mailbox check itself renews the token, the earlier response was never proved: it is dropped and the run stops as `stale`.
 - **M7.** Ctrl-C and SIGTERM stop the current request. Committed pages stay.
-- **M8.** `--save` creates a new 0600 file with exactly the stated number of bytes, or leaves no file. It never replaces anything. A kill or a power loss during the write can leave a short file.
-- **M9.** No token appears in stdout, stderr, arguments or the database.
+- **M8.** `--save` creates a new 0600 file with exactly the stated number of bytes, or leaves nothing under that name. It never replaces or removes another writer's file. A kill during the write can leave a private `.part` folder beside the target.
+- **M9.** No token appears in stdout, stderr, arguments or the database. An answer that echoes the token of its own request, as written or with JSON escapes, or inside decoded attachment text, is refused.
 - **M10.** `digest` opens neither the credential store nor a connection.
 - **M11.** The fixture configuration behaves as before when the new `Env` fields are zero.
 
@@ -199,7 +199,7 @@ Grants are built per request in a fixed array: the requested operation, plus `Me
 
 ### 6.2 `fetch`
 
-The present body becomes `fetch_once`. `fetch` keeps its signature:
+The present body becomes `fetch_once`. `fetch` keeps its signature and is `fetch_with` with a consumer that copies the body. `fetch_with` gives the body of a 200 to its consumer while the response is alive, without a copy; `draft forward` and `send forward` project the raw original that way, parsing it in an arena of its own that is gone before the message is built. The hosts of a family are looked up once per `Env`, that is once per command (`endpoint`); a missing family or one without a host for the token sends nothing and is not remembered. The loop:
 
 ```odin
 for attempt in 0 ..< 2 {
@@ -229,8 +229,9 @@ Changes in `fetch_once`:
 - `cancelled_at` is also true when `env.cancel` is set (`sync.atomic_load(&env.cancel.flag) != 0`).
 - Both deadline checks use `env.invocation` if it is not 0.
 - `store_create` returning `.Invalid` sets `Already_Collected`. A `resume` or `digest` that finds nothing sets `Not_Collected`.
-- **Mailbox.** `run_collect` keeps `bound := -1`. `bind_current` returns `.Ok` at once if `!env.bind_mailbox || bound == env.renewals`. Otherwise it fetches the profile **with the ledger**, requires an address, calls `store_bind_mailbox`, and sets `bound = env.renewals` *after* the fetch, because the answer belongs to the token of the last attempt. It is called at the start of each page, after the cancel check, and again directly before `page_commit`. `.Denied` sets `Other_Mailbox`.
+- **Mailbox.** `run_collect` keeps `bound := -1`. `bind_current` returns `.Ok` at once if `!env.bind_mailbox || bound == env.renewals`. Otherwise it fetches the profile **with the ledger**, requires an address, calls `store_bind_mailbox`, and sets `bound = env.renewals` *after* the fetch, because the answer belongs to the token of the last attempt. It is called at the start of each page, after the cancel check, and after every list, detail and part response before its bytes are used (`fetch_bound`). `.Denied` sets `Other_Mailbox`.
 - A finished collection does not enter the loop and needs no profile.
+- **Scratch memory.** `execute` uses temporary memory of its own and never resets the caller's. A collection keeps what a page stages in one arena, released after that page's commit or reconciliation, and each profile, list, detail and part read in another, released with the read. The key, the ledger and the committed collection are outside both.
 
 New table, created by the same `SCHEMA` string:
 
@@ -278,10 +279,10 @@ The rule "the address is never selected" ends here. It is the user's own address
 
 1. `save_absent` uses `lstat`; if something is there, return `.Invalid` with `File_Exists` before any request.
 2. Fetch as today, then `decode_envelope`. It gets two more parameters: `want_size = -1` skips the comparison with the message detail, and `keep := MAX_TEXT_PREFIX` is raised to `MAX_ATTACHMENT`. Check the result of its `make`.
-3. `save_new` opens with `O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC`, mode 0600; `EEXIST` gives `File_Exists`. It writes in a loop that handles `EINTR` and short writes, then calls `fsync` and `close`. After any failure it unlinks the path it created and returns `.Storage` with `File_Failed`.
+3. `save_new` calls `transport.save_exclusive`. It writes a file (mode 0600) in a new private staging folder (mode 0700) inside the pinned parent folder, in a loop that handles `EINTR` and short writes, calls `fsync` and `close`, and only then renames it with `RENAME_EXCL`. An existing name gives `File_Exists`. The file is published or removed only while its name still leads to the created inode, so a substitute is neither published nor removed. After any failure only that file and its empty folder are removed and the result is `.Storage` with `File_Failed`. A folder that cannot be synced after the rename keeps the file and reports `File_Unsynced`.
 4. Output: the usual fields plus `"path"` as given.
 
-`O_EXCL` on the final name was chosen over a rename or a hard link because exFAT disks support neither exclusive form.
+A file system without exclusive rename, such as exFAT, refuses the save. Writing in place under the final name could leave a short file there, and removing it after a failure could remove another writer's file.
 
 ### 6.7 Messages
 
@@ -396,11 +397,14 @@ Changed expectations: `routes_test` (masks, outputs); `attach_test` lines 149, 1
 
 | Mutant | Seeded defect | Must fail |
 | --- | --- | --- |
-| `renew_never` | `fetch` returns after the first attempt | `budget`, `rejected_token`, `rejected_twice` |
+| `renew_never` | `fetch` returns after the first attempt | `budget`, `lease_moves_in_check`, `rejected_token`, `rejected_twice`, `renewal_during_list` |
 | `renew_forbidden` | A 403 also renews and repeats | `forbidden_kinds` |
 | `mailbox_unbound` | `store_bind_mailbox` returns `.Ok` without comparing | `mailbox_changes_in_page`, `other_mailbox` |
 | `short_attachment_id` | `valid_attachment_id` uses `MAX_ID` | `long_ids` |
-| `save_replaces` | No `save_absent`, and `O_TRUNC` instead of `O_EXCL` | `save_file` |
+| `save_replaces` | No `save_absent`, and the rename replaces | `save_file` |
+| `lease_unchecked` | A response stays usable after the mailbox check renewed the token | `lease_moves_in_check` |
+| `echo_passed` | An echoed token is not refused | `echoed_token` |
+| `depth_masked` | The mask does not ask for children below level six | `mime_depth` |
 
 ## 11. The mise task
 

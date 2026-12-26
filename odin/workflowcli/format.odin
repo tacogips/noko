@@ -120,14 +120,16 @@ format_list :: proc(items: []Item, output: Output, a: mem.Allocator) -> string {
 	return strings.to_string(out)
 }
 
-// scratch should be an arena. ok is false for a source that is not JSON.
+// scratch should be an arena. ok is false for a source that is not JSON and when
+// a refused allocation left the text short.
 format_show :: proc(item: Item, source: string, output: Output, compact: bool, scratch, a: mem.Allocator) -> (result: string, ok: bool) {
 	definition := read_document(source, scratch) or_return
-	out := strings.builder_make(a)
+	latch := Latch{parent = a}
+	out := strings.builder_make(latch_allocator(&latch))
 	if output != .Json {
 		write_value(&out, definition, !compact, 0)
 		strings.write_byte(&out, '\n')
-		return strings.to_string(out), true
+		return latched_text(strings.to_string(out), latch.failed)
 	}
 	m := item.meta
 	strings.write_string(&out, `{"active":`)
@@ -151,7 +153,7 @@ format_show :: proc(item: Item, source: string, output: Output, compact: bool, s
 	write_optional(&out, m.source_store_root)
 	strings.write_string(&out, `,"updatedAt":null}`)
 	strings.write_byte(&out, '\n')
-	return strings.to_string(out), true
+	return latched_text(strings.to_string(out), latch.failed)
 }
 
 format_updated :: proc(item: Item, output: Output, a: mem.Allocator) -> string {

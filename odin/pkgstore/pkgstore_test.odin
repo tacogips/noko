@@ -3,6 +3,39 @@ package pkgstore
 
 import "core:slice"
 import "core:testing"
+import "core:mem"
+
+@(private = "file")
+Plan_Allocator :: struct {
+	backing: mem.Allocator,
+	sizes: map[rawptr]int,
+	wrong, calls, fail_at: int,
+	failed: bool,
+}
+
+@(private = "file")
+plan_allocator :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	s := (^Plan_Allocator)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		at := s.calls
+		s.calls += 1
+		if at == s.fail_at {s.failed = true; return nil, .Out_Of_Memory}
+	}
+	#partial switch mode {
+	case .Free, .Resize, .Resize_Non_Zeroed:
+		if old != nil {
+			if s.sizes[old] != old_size {s.wrong += 1}
+			delete_key(&s.sizes, old)
+		}
+	}
+	out, err := s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if err == nil && len(out) > 0 {s.sizes[raw_data(out)] = size}
+	}
+	return out, err
+}
 
 @(private = "file")
 base :: proc(verb: Verb) -> Facts {
@@ -87,6 +120,23 @@ dependency_order_refuses_cycles_and_holes :: proc(t: ^testing.T) {
 	hole, missing := dependency_order([]Node{{"a", {"z"}}}, "a")
 	testing.expect(t, hole == nil && missing == .Missing_Dependency)
 	testing.expect(t, has_dependents(nodes, "c") && !has_dependents(nodes, "a"))
+	// An unreachable node ensures the closure is shorter than the input.
+	with_extra := []Node{{"a", {"b"}}, {"b", {}}, {"unused", {}}}
+	for fail_at in 0 ..< 4 {
+		state := Plan_Allocator{backing = context.allocator, fail_at = fail_at}
+		a := mem.Allocator{plan_allocator, &state}
+		actual, why := dependency_order(with_extra, "a", a)
+		if fail_at < 3 {testing.expect(t, state.failed)} else {testing.expect(t, !state.failed)}
+		if state.failed {
+			testing.expect(t, actual == nil && why != .None)
+		} else {
+			testing.expect(t, why == .None && slice.equal(actual, []string{"b", "a"}))
+		}
+		delete(actual, a)
+		testing.expect_value(t, state.wrong, 0)
+		testing.expect_value(t, len(state.sizes), 0)
+		delete(state.sizes)
+	}
 }
 
 @(test)

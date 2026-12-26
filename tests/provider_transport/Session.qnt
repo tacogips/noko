@@ -410,6 +410,9 @@ module session {
     val i = { ...noInput, kind: "close" }
     commit("close", i, doClose(m, i))
   }
+  // The one client close of exploration. The client holds no connection, and so
+  // has nothing to close, before the hand-out.
+  action clientClose = all { m.handed, closeConn }
   action releaseNow: bool = {
     val i = { ...noInput, kind: "release" }
     commit("release", i, doRelease(m, i))
@@ -473,7 +476,7 @@ module session {
       all { not(midDial(m)), recv(rk, 3, t) },
       all { not(midDial(m)), setDeadline(t + dur, t) },
       all { not(midDial(m)), setTimeout(dur, t) },
-      closeConn, releaseNow,
+      clientClose, releaseNow,
       reenter("dial"), reenter("conn"), reenter("release"), lateCb("tls"),
       signalCancel, signalRevoke
     }
@@ -707,6 +710,15 @@ module session {
     .expect(res == "Refused" and m.reentry and m.stage == "Secure" and m.frees == 0)
     .then(reenter("conn")).expect(m.fault == "Policy" and m.stage == "Terminal" and m.writes == 0)
     .then(closeConn).then(releaseNow).expect(m.frees == 1 and m.fdCloses == 1 and safe)
+  // Directed checks of the clientClose guard, run by the gate and not replayed.
+  // With the guard the first of the two runs stops at its first step. A private
+  // copy without it must reach the end: a closed session with an open descriptor.
+  run close_before_handout_guard = initWith(1, 50).then(clientClose).then(dial(1, "exact", 0, 0))
+    .then(answers(4, [1], 1, true, false)).then(answers(6, [], 0, true, false)).then(seal(1))
+    .then(connect(true, 2)).expect(m.closed and m.fdOpen and not(safe))
+  run close_after_handout_guard = toHead(50).then(clientClose)
+    .expect(res == "Ok" and m.closed and not(m.fdOpen) and safe)
+
   run release_unusedTest = initWith(2, 50).then(releaseNow)
     .expect(m.stage == "Released" and m.frees == 1 and m.dials == 0 and not(m.possible) and safe)
   run release_mid_dial_refusedTest = toResolved(50).then(releaseNow)

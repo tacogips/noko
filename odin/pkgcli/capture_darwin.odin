@@ -29,6 +29,19 @@ Entry :: struct {
 Definition :: struct {
 	id, path: string,
 	value:    Value,
+	bytes:    []u8, // exactly the content the package digest was computed over
+}
+
+// The content of one selected definition, taken while it was framed.
+@(private)
+Framed :: struct {
+	found: bool,
+	bytes: []u8,
+}
+
+@(private)
+definition_path :: proc(dir: string) -> string {
+	return "workflow.json" if dir == "" else strings.concatenate({dir, "/workflow.json"})
 }
 
 @(private)
@@ -57,14 +70,21 @@ walk :: proc(w: ^Walk, fd: i32, prefix: string, depth: int, excluded: bool) -> s
 	for name in names {
 		w.visited += 1
 		if w.visited > ENTRY_LIMIT {return "package has too many entries"}
-		rel := name if prefix == "" else strings.concatenate({prefix, "/", name})
+		rel := name
+		if prefix != "" {
+			full, failed := strings.concatenate({prefix, "/", name})
+			if failed != nil {return "out of memory"}
+			rel = full
+		}
 		if !view.safe_inventory_path(rel) {return "unsafe package path"}
 		path, normal := nfc(rel)
 		if !normal || !view.safe_inventory_path(path) {return "unsupported package path encoding"}
 		m, found := stat_at(fd, name)
 		if found != .Found {return "package changed while reading"}
 		skip := excluded || view.ignored_name(name)
-		fmt.sbprintf(&w.stamp, "%q %d %d %d %d %d %d\n", rel, m.ino, m.mode, m.size, m.mtime, m.mtime_ns, m.links)
+		// A short line would let two different inventories compare equal.
+		line := fmt.aprintf("%q %d %d %d %d %d %d\n", rel, m.ino, m.mode, m.size, m.mtime, m.mtime_ns, m.links)
+		if !strings.has_suffix(line, "\n") || strings.write_string(&w.stamp, line) != len(line) {return "out of memory"}
 		if is_dir(m) {
 			child := open_dir_at(fd, name)
 			if child < 0 {return "package changed while reading"}
@@ -75,9 +95,10 @@ walk :: proc(w: ^Walk, fd: i32, prefix: string, depth: int, excluded: bool) -> s
 			if skip {continue}
 			if path in w.seen {return "duplicate normalized package path"}
 			w.seen[path] = true
+			if path not_in w.seen {return "out of memory"}
 			if m.size > FILE_LIMIT || TOTAL_LIMIT - w.total < m.size {return "package is too large"}
 			w.total += m.size
-			append(&w.files, Entry{rel, path, m})
+			if _, failed := append(&w.files, Entry{rel, path, m}); failed != nil {return "out of memory"}
 		} else {
 			return "unsupported package entry"
 		}
@@ -102,7 +123,7 @@ open_parent :: proc(root: i32, rel: string) -> (dir: i32, name: string) {
 }
 
 @(private)
-frame_stream :: proc(f: ^view.Framer, root: i32, e: Entry) -> bool {
+frame_stream :: proc(f: ^view.Framer, root: i32, e: Entry, keep: []u8 = nil) -> bool {
 	dir, name := open_parent(root, e.raw)
 	if dir < 0 {return false}
 	defer close_fd(dir)
@@ -119,6 +140,7 @@ frame_stream :: proc(f: ^view.Framer, root: i32, e: Entry) -> bool {
 		n := posix.read(posix.FD(fd), raw_data(chunk[:]), uint(want))
 		if n <= 0 {return false}
 		view.frame_content(f, chunk[:n])
+		if keep != nil {copy(keep[e.meta.size - left:], chunk[:n])}
 		left -= u64(n)
 	}
 	after, aok := fd_meta(fd)
@@ -126,15 +148,13 @@ frame_stream :: proc(f: ^view.Framer, root: i32, e: Entry) -> bool {
 }
 
 @(private)
-definitions :: proc(root: i32, m: Manifest) -> ([]Definition, string) {
+definitions :: proc(m: Manifest, framed: []Framed) -> ([]Definition, string) {
 	out := make([dynamic]Definition)
-	for dir in m.selections {
-		rel := "workflow.json" if dir == "" else strings.concatenate({dir, "/workflow.json"})
-		parent, leaf := open_parent(root, rel)
-		if parent < 0 {return nil, fmt.aprintf("missing workflow definition: %s", rel)}
-		data, _, result := read_at(parent, leaf, MANIFEST_LIMIT)
-		close_fd(parent)
-		if result != .Found {return nil, fmt.aprintf("missing workflow definition: %s", rel)}
+	for dir, i in m.selections {
+		rel := definition_path(dir)
+		// A definition outside the framed files is not covered by the digest.
+		if !framed[i].found {return nil, fmt.aprintf("missing workflow definition: %s", rel)}
+		data := framed[i].bytes
 		v, ok := parse_json(data)
 		if !ok {return nil, fmt.aprintf("malformed workflow definition: %s", rel)}
 		id := text_of(v, "id")
@@ -145,7 +165,7 @@ definitions :: proc(root: i32, m: Manifest) -> ([]Definition, string) {
 		for d in out {
 			if d.id == id {return nil, fmt.aprintf("duplicate workflow id: %s", id)}
 		}
-		append(&out, Definition{id, dir, v})
+		if _, failed := append(&out, Definition{id, dir, v, data}); failed != nil {return nil, "out of memory"}
 	}
 	slice.sort_by(out[:], proc(a, b: Definition) -> bool {return a.id < b.id})
 	return out[:], ""
@@ -154,7 +174,7 @@ definitions :: proc(root: i32, m: Manifest) -> ([]Definition, string) {
 // staged replaces the manifest bytes so init can compute the final digest
 // before publication.
 @(private)
-inspect :: proc(root: i32, staged: []u8 = nil) -> (p: Package, err: string) {
+inspect :: proc(root: i32, staged: []u8 = nil, after_framing: proc(root: i32) = nil) -> (p: Package, err: string) {
 	identity, ok := fd_meta(root)
 	if !ok {return p, "cannot read package directory"}
 	p.identity = identity
@@ -178,16 +198,35 @@ inspect :: proc(root: i32, staged: []u8 = nil) -> (p: Package, err: string) {
 	framed := make([dynamic]Entry)
 	for f in w.files {
 		if f.raw == "noko-package.json" || f.raw == "riela-package.json" {continue}
-		append(&framed, f)
+		if _, failed := append(&framed, f); failed != nil {return p, "out of memory"}
 	}
 	slice.sort_by(framed[:], proc(a, b: Entry) -> bool {return a.path < b.path})
+	selected := make(map[string]int)
+	contents, contents_failed := make([]Framed, len(p.manifest.selections))
+	if contents_failed != nil {return p, "out of memory"}
+	for dir, i in p.manifest.selections {
+		path, normal := nfc(definition_path(dir))
+		if !normal {return p, "unsupported package path encoding"}
+		selected[path] = i
+		if path not_in selected {return p, "out of memory"}
+	}
+	if len(selected) != len(p.manifest.selections) {return p, "duplicate workflow definition selection"}
 	f: view.Framer
 	view.frame_begin(&f, p.manifest.meta, u64(len(framed)))
 	for e in framed {
-		if !frame_stream(&f, root, e) {return p, "package changed while reading"}
+		keep: []u8
+		if i, wanted := selected[e.path]; wanted {
+			if e.meta.size > MANIFEST_LIMIT {return p, fmt.aprintf("missing workflow definition: %s", e.path)}
+			held, failed := make([]u8, int(e.meta.size))
+			if failed != nil {return p, "out of memory"}
+			contents[i] = {true, held}
+			keep = held
+		}
+		if !frame_stream(&f, root, e, keep) {return p, "package changed while reading"}
 	}
 	p.digest = view.frame_finish(&f)
-	p.definitions, err = definitions(root, p.manifest)
+	if after_framing != nil {after_framing(root)}
+	p.definitions, err = definitions(p.manifest, contents)
 	p.inventory = strings.to_string(w.stamp)
 	return
 }

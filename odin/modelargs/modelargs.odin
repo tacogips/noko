@@ -239,28 +239,34 @@ plan :: proc(args: []string) -> (p: Plan) {
 	return
 }
 
-// Insert the configured models. A required route without one is returned with
-// ok false. When nothing is inserted the result is args itself. missing is
-// also returned with ok false when allocation fails.
-fill :: proc(args: []string, p: ^Plan, c: ^mc.Config, a: mem.Allocator) -> (out: []string, missing: mc.Route, ok: bool) {
+Fill_Failure :: enum u8 {
+	None,
+	Missing, // a required route has no configured model
+	Memory,
+}
+
+// Insert the configured models, whose strings the result borrows from c. missing
+// names the route only when failure is Missing. When nothing is inserted the
+// result is args itself.
+fill :: proc(args: []string, p: ^Plan, c: ^mc.Config, a: mem.Allocator) -> (out: []string, missing: mc.Route, failure: Fill_Failure) {
 	models: [MAX_NEEDS]string
 	extra := 0
 	for n, i in p.needs[:p.count] {
 		models[i] = mc.resolve(c, n.route, "").model
 		if models[i] == "" {
 			if n.required {
-				return nil, n.route, false
+				return nil, n.route, .Missing
 			}
 			continue
 		}
 		extra += 4 if n.pair else 2
 	}
 	if extra == 0 {
-		return args, {}, true
+		return args, {}, .None
 	}
 	built, err := make([]string, len(args) + extra, a)
 	if err != nil {
-		return nil, {}, false
+		return nil, {}, .Memory
 	}
 	from, to := 0, 0
 	for n, i in p.needs[:p.count] {
@@ -279,5 +285,5 @@ fill :: proc(args: []string, p: ^Plan, c: ^mc.Config, a: mem.Allocator) -> (out:
 		}
 	}
 	copy(built[to:], args[from:])
-	return built, {}, true
+	return built, {}, .None
 }

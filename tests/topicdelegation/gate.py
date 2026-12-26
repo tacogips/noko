@@ -12,6 +12,8 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import native_tests  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/workboard"
@@ -118,13 +120,12 @@ def main():
         require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
     run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
 
-    # Unit tests in checked and speed modes, bad memory fatal, exact count.
-    names = ",".join("workboard." + name for name in UNIT_TESTS)
+    # Unit tests in checked and speed modes, bad memory fatal, exact names.
+    binaries = native_tests.Binaries(work, run)
     for mode in check_modes.select(("none", "speed")):
-        text = run("unit-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}",
-                                    "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
-                                    f"-define:ODIN_TEST_NAMES={names}", f"-out:{work}/unit-{mode}"])
-        require(f"Finished {len(UNIT_TESTS)} tests" in text, "unit test count changed")
+        binaries.select("unit-" + mode, PKG,
+                        ["-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                         "-define:ODIN_TEST_THREADS=1"], ["workboard." + name for name in UNIT_TESTS])
 
     # Quint: model check, deterministic witnesses and seeded traces.
     model = PKG / "delegation.qnt"
@@ -182,6 +183,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (RuntimeError, ValueError) as error:
+    except (RuntimeError, ValueError, native_tests.Rejected) as error:
         print(error, file=sys.stderr)
         sys.exit(1)

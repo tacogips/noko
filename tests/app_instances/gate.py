@@ -1,27 +1,33 @@
 """Gate for the Instances and Settings screens of the Noko app
 (docs/migration/noko-app-instances.md, section 10).
 
-usage: gate.py model <ask-replay> <dir>
+usage: gate.py source
+       gate.py model <ask-replay> <dir>
        gate.py run <driver> <noko-app> <noko> <dir>
 
 Expected values are written by hand from the design. Every HOME is new and lies
 below <dir>. No window is shown, noko-app is only asked for its help, the plan
 makes no agent call and every server listens on loopback.
 """
-from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import http.client
+import io
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import socket
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app_shell"))
 import check  # noqa: E402
-from check import Box, equal, private, quint, require  # noqa: E402
+import harness  # noqa: E402
+from check import Box, equal, number, private, require, run_parts  # noqa: E402
+from held import strict_object, strict_value  # noqa: E402
 
 check.MODELS["ask"] = ("odin/appscreens/fence/ask.qnt",
                        ["detail_run", "answered_waits_run", "stale_run", "back_and_forth_run", "full_hub_run"])
@@ -30,13 +36,116 @@ check.MODELS["ask"] = ("odin/appscreens/fence/ask.qnt",
 MARKER = "synthetic-private-value-7c1e"
 UPDATE = "mutation($i: JSON!) { updateWorkflowInstance(input: $i) }"
 READY_LIMIT = 60
+# The longest readiness record.
+READY_BYTES = 256
+# One whole HTTP exchange, headers and body: at most this many bytes received and
+# this many seconds, however the server splits them.
+REPLY_BYTES = 1 << 20
+REPLY_LIMIT = 60
+
+
+# The screen and the command that cancel a run of a plan they selected. The
+# Instances fixture has no engine journal, so no run of it reaches the cancel.
+CANCEL_CALLERS = ("odin/appscreens/instances/store_darwin.odin", "odin/cmd/noko/instance_execution_darwin.odin")
+CANCEL_PINS = "c.target.selected.revision, c.target.selected.instance"
+
+
+def cancels_checked(text):
+    """Whether text cancels once, through the checked call with both pins, and
+    never through the unchecked one."""
+    code = re.sub(r"//[^\n]*", "", text)
+    calls = re.findall(r"\bpinned_cancel_checked\(([^\n]*)", code)
+    return (len(calls) == 1 and CANCEL_PINS in calls[0]
+            and re.search(r"\bpinned_cancel\(", code) is None)
+
+
+def source():
+    for name in CANCEL_CALLERS:
+        text = (check.ROOT / name).read_text()
+        require(cancels_checked(text), name + ": a cancel does not name the selected plan")
+        # The rule refuses one pin less and the old call.
+        one_pin = text.replace(CANCEL_PINS, "c.target.selected.revision")
+        old_call = re.sub(r"pinned_cancel_checked\(([^\n]*?), " + re.escape(CANCEL_PINS),
+                          r"pinned_cancel(\1", text)
+        for mutant in (one_pin, old_call):
+            require(mutant != text and not cancels_checked(mutant), name + ": the cancel rule accepts a defect")
+    print(f"source: {len(CANCEL_CALLERS)} cancel callers", flush=True)
+
+
+def quiet_before(before, last):
+    """ask.qnt need changes only the event, the post decision and `posting`, and
+    is disabled while a post is on its way. So the state before it posts
+    nothing and has every other value, read as integers, the same."""
+    if not before or before["post"] is not False or before["posting"] is not False:
+        return False
+
+    def kept(state):
+        return ([number(state["a"][name]) for name in ("ticket", "asked")]
+                + [number(state["seen"][name]) for name in ("stamp", "detail")]
+                + [number(state[name]) for name in
+                   ("selected", "list", "want", "read", "nextTicket", "posts", "refusals", "moves")]
+                + [state["flight"] == {"#set": []}])
+
+    return kept(before) == kept(last)
+
+
+def reposts_answered_key(states):
+    """ask.qnt: with no request open, a detail that is not on screen is asked for
+    again under the key of the last one. The key is stamp * 10 + selection of the
+    screen, whatever list the reader has by now. That list is never older than
+    the screen's: change only raises it, take and answer copy it to the screen.
+
+    The last key stays only after a success (answer): the reader then wants the
+    selection, no request is in flight and not every post was refused. Each post
+    took one ticket and, until this one, followed a move or a refusal
+    (ask.qnt safe: posts <= moves + refusals). The state before it (quiet_before) had that key and no
+    request open already.
+
+    A request is refused when the list moved past its stamp, and answer then
+    shows the newer list, so every refusal is its own advance of seen.stamp from
+    1: there are at most seen.stamp - 1. Each advance counted a move, as did the
+    first selection, so a newer stamp than 1 is at least one advance. An advance
+    can jump over a stamp. Only select (while moves < 6) and a strict advance of
+    seen.stamp count, so moves <= 6 + seen.stamp - 1.
+
+    The reader loads only the identity it was asked for, and only a success
+    changes that. With a single success it has asked for the selection alone, so
+    it has published no detail or that one, and the screen, which does not show
+    the selection, shows none."""
+    before, last = states[-2] if len(states) > 1 else {}, states[-1]
+    event, seen = last["ev"], last["seen"]
+    key = number(event["key"])
+    selected, stamp, shown = number(last["selected"]), number(seen["stamp"]), number(seen["detail"])
+    listed = number(last["list"])
+    want, posts, refusals = number(last["want"]), number(last["posts"]), number(last["refusals"])
+    moves = number(last["moves"])
+    read = number(last["read"])
+    loaded = read in (0, 1, 2) and (posts - refusals != 1 or (read in (0, selected) and shown == 0))
+    answered = (want == selected and last["flight"] == {"#set": []} and 0 <= refusals < posts
+                and refusals <= stamp - 1 and posts <= moves + refusals
+                and 1 + max(refusals, int(stamp > 1)) <= moves <= 6 + stamp - 1
+                and number(last["nextTicket"]) == posts + 1)
+    return (quiet_before(before, last) and answered and loaded and selected in (1, 2)
+            and stamp in (1, 2, 3) and stamp <= listed <= 3 and key == stamp * 10 + selected
+            # Some other detail or none is on screen.
+            and shown in (0, 1, 2) and shown != selected
+            and number(last["a"]["asked"]) == key and number(last["a"]["ticket"]) == 0
+            and event["kind"] == "need" and event["shown"] is False and number(event["ticket"]) == 0
+            and event["done"] is False and last["post"] is True and last["posting"] is True)
+
+
+def require_removed(result, revision):
+    """The one answer about an instance that was removed: its tombstone's
+    revision, which no key that was never made has."""
+    equal((result.returncode, result.stdout, result.stderr),
+          (1, b"", f"noko: instance: NotFound revision={revision}\n".encode()), "a removed instance")
 
 
 def model(replay, directory):
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, mode=0o700)
     traces = check.traces_of("ask", directory / "ask")
-    subprocess.run([str(Path(replay).resolve()), *traces], check=True, timeout=check.PROCESS_LIMIT)
+    check.replay(replay, traces, ignored="none")
 
     # A screen that asks again for the key it has asked for must be caught.
     text = (check.ROOT / check.MODELS["ask"][0]).read_text()
@@ -44,17 +153,14 @@ def model(replay, directory):
     equal(text.count(rule), 1, "the rule to replace")
     mutant = directory / "ask.qnt"
     mutant.write_text(text.replace(rule, "not(e.shown) }"))
-    broken = quint(directory, "run", str(mutant), "--invariant=safe", "--max-samples=20000", "--max-steps=30",
-                   "--seed=12345", "--backend", "rust", "--verbosity=1", check=False)
-    require(broken.returncode != 0 and b"violation" in (broken.stdout + broken.stderr).lower(),
-            "a repeated request was not found")
+    check.seeded(directory, mutant, reposts_answered_key)
     print("model: traces replayed and the repeated request violates safe", flush=True)
 
 
 def drive(box, driver, mode):
     """The driver's lines and everything it wrote."""
     done = box.run(driver, mode, str(box.base))
-    return [json.loads(line) for line in done.stdout.decode().splitlines()], done.stdout + done.stderr
+    return harness.read_objects(done.stdout), done.stdout + done.stderr
 
 
 def write_private(path, data):
@@ -92,43 +198,161 @@ def instances_box(directory, name, noko):
     return box, store, definition
 
 
-def set_environment(box, noko, store):
+class TimedReader(io.RawIOBase):
+    """The bytes of one socket against one deadline and one byte budget. A socket
+    timeout alone starts again at every fragment."""
+
+    def __init__(self, sock, deadline, clock):
+        super().__init__()
+        self.sock, self.deadline, self.clock, self.total = sock, deadline, clock, 0
+        self.raw = sock.makefile("rb", buffering=0)
+
+    def readable(self):
+        return True
+
+    def left(self):
+        left = self.deadline - self.clock()
+        require(left > 0, "the reply took too long")
+        return left
+
+    def readinto(self, buffer):
+        self.sock.settimeout(self.left())
+        count = self.raw.readinto(buffer)
+        require(count is not None, "the reply stalled")
+        self.total += count
+        require(self.total <= REPLY_BYTES, "the reply is too long")
+        self.left()
+        return count
+
+    def close(self):
+        self.raw.close()
+        super().close()
+
+
+class TimedSocket:
+    """Stands for the socket of one connection of http.client."""
+
+    def __init__(self, sock, deadline, clock):
+        self.sock, self.deadline, self.clock = sock, deadline, clock
+
+    def sendall(self, data):
+        left = self.deadline - self.clock()
+        require(left > 0, "the request took too long")
+        self.sock.settimeout(left)
+        self.sock.sendall(data)
+
+    def makefile(self, *_):
+        return io.BufferedReader(TimedReader(self.sock, self.deadline, self.clock))
+
+    def close(self):
+        self.sock.close()
+
+
+def exchange(connect, port, method, path, body=None, headers=None, clock=time.monotonic):
+    """One request to a loopback server: (status, the whole reply body), bounded
+    by REPLY_BYTES and REPLY_LIMIT. The response and the connection are closed on
+    every path."""
+    deadline = clock() + REPLY_LIMIT
+    with contextlib.closing(connect("127.0.0.1", port, timeout=REPLY_LIMIT)) as connection:
+        connection.connect()
+        connection.sock = TimedSocket(connection.sock, deadline, clock)
+        connection.request(method, path, body, headers or {})
+        with contextlib.closing(connection.getresponse()) as response:
+            # length: what Content-Length still promises, None without one.
+            require(response.length is None or response.length <= REPLY_BYTES,
+                    f"the reply announces {response.length} bytes")
+            reply = bytearray()
+            while part := response.read1(65536):
+                reply += part
+                require(len(reply) <= REPLY_BYTES, "the reply is too long")
+                require(clock() < deadline, "the reply took too long")
+            require(not response.length, f"the reply was cut {response.length} bytes short")
+            return response.status, bytes(reply)
+
+
+def holds_marker(value):
+    """Whether MARKER is in some key or text of one JSON value, however the reply
+    wrote it."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if type(item) is str:
+            if MARKER in item:
+                return True
+        elif type(item) is dict:
+            pending.extend(item)
+            pending.extend(item.values())
+        elif type(item) is list:
+            pending.extend(item)
+    return False
+
+
+def require_updated(status, raw):
+    """The one reply to the update: nightly of the user scope at revision 2 with
+    the one variable it now names, and the fields the update left alone: its
+    workflow, the workflow scope user that the CLI's create gave it
+    (odin/instances/service_darwin.odin, no selector) and its display name.
+    errors is absent or an empty list. The body never goes into a message: it may
+    hold the value that must not be shown."""
+    require(status == 200, f"update: status {status}")
+    require(MARKER.encode() not in raw, "update: the reply shows the value of the variable")
+    try:
+        reply = strict_object(raw)
+    except ValueError:
+        reply = None
+    # Outside the handler: its error keeps the whole reply.
+    require(reply is not None, "update: the reply is not one strict JSON object")
+    require(not holds_marker(reply), "update: the reply shows the value of the variable")
+    require(harness.same(reply.get("errors", []), []), "update: the reply has errors")
+    row = reply.get("data")
+    row = row.get("updateWorkflowInstance") if type(row) is dict else None
+    require(type(row) is dict, "update: no data.updateWorkflowInstance")
+    config = row.get("configuration")
+    got = [row.get("identity"), row.get("scope"), row.get("workflowId"), row.get("workflowScope"),
+           row.get("displayName"), row.get("revision"),
+           config.get("environmentVariables") if type(config) is dict else None]
+    require(harness.same(got, ["nightly", "user", "daily", "user", "Nightly", "2", ["GATE_NAME"]]),
+            "update: the reply is not the updated instance")
+
+
+def set_environment(box, noko, store, popen=subprocess.Popen, connect=http.client.HTTPConnection, ready=None):
     """One update through the loopback server of the instance commands."""
+    ready = ready or ready_port
     secret = os.urandom(32).hex()
-    server = subprocess.Popen(
+    server = popen(
         [str(noko), "instance", "serve", *store_args(store, "user"), "--once", "--allow", "write", "--historical"],
         env=box.env(), cwd=box.base, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
+    with harness.owned_child(server, "the instance server"):
         server.stdin.write(secret.encode() + b"\n")
         server.stdin.close()
         server.stdin = None
-        port = ready_port(server, b"/graphql")
+        port = ready(server, b"/graphql")
         body = {"query": UPDATE, "variables": {"i": {
             "identity": "nightly", "ifRevision": "1",
             "configuration": {"environmentVariables": {"GATE_NAME": MARKER}}}}}
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=READY_LIMIT)
-        connection.request("POST", "/graphql", json.dumps(body),
-                           {"Content-Type": "application/json", "Authorization": "Bearer " + secret})
-        response = connection.getresponse()
-        reply = json.loads(response.read())
-        connection.close()
-        require(response.status == 200 and not reply.get("errors"), f"update: {response.status} {reply}")
+        status, raw = exchange(connect, port, "POST", "/graphql", json.dumps(body),
+                               {"Content-Type": "application/json", "Authorization": "Bearer " + secret})
+        require_updated(status, raw)
         server.communicate(timeout=READY_LIMIT)
         equal(server.returncode, 0, "the instance server")
-    finally:
-        if server.poll() is None:
-            server.kill()
-            server.wait(timeout=10)
 
 
-def ready_port(process, path):
-    """The port of the one readiness line http://127.0.0.1:PORT<path>."""
-    ready, _, _ = select.select([process.stdout], [], [], READY_LIMIT)
-    require(ready, "no readiness line")
-    line = os.read(process.stdout.fileno(), 256)
-    prefix, suffix = b"http://127.0.0.1:", path + b"\n"
-    require(line.startswith(prefix) and line.endswith(suffix), f"readiness line {line!r}")
-    return int(line[len(prefix):len(line) - len(suffix)])
+def ready_port(process, path, limit=READY_LIMIT, wait=select.select, read=os.read, clock=time.monotonic):
+    """The port of the one readiness record http://127.0.0.1:PORT<path>, read
+    through its LF against one deadline and at most READY_BYTES long."""
+    deadline = clock() + limit
+    fd = process.stdout.fileno()
+    line = b""
+    while b"\n" not in line:
+        left = deadline - clock()
+        require(left > 0 and wait([fd], [], [], left)[0], f"no readiness line: {line!r}")
+        part = read(fd, READY_BYTES + 1 - len(line))
+        require(part, f"the server ended in its readiness line: {line!r}")
+        line += part
+        require(len(line) <= READY_BYTES, f"the readiness line is too long: {line!r}")
+    found = re.fullmatch(rb"http://127\.0\.0\.1:([1-9][0-9]{0,4})" + re.escape(path) + rb"\n", line)
+    require(found is not None and int(found[1]) <= 65535, f"readiness line {line!r}")
+    return int(found[1])
 
 
 def row(scope, identity, name, revision):
@@ -156,7 +380,7 @@ def instances_part(directory, driver, noko):
     ], "instances")
     require(b"GATE_NAME" in raw and MARKER.encode() not in raw, "a value of the environment was shown")
     gone = instance(box, noko, "show", store, "project", "--identity", "team", code=None)
-    require(gone.returncode != 0 and b"NotFound" in gone.stdout + gone.stderr, f"team: {gone.stderr!r}")
+    require_removed(gone, 2)  # made at revision 1
     after = instance(box, noko, "show", store, "user", "--identity", "nightly").stdout
     equal(after, before, "nightly")
     print("instances: listed, shown and removed", flush=True)
@@ -172,7 +396,7 @@ def stop_part(directory, driver, noko):
         detail("", [(2, "completed"), (1, "completed")], 2),
     ], "stop")
     out = instance(box, noko, "executions", store, "user", "--identity", "nightly").stdout
-    equal([(r["sessionId"], r["status"]) for r in json.loads(out)], [("2", "completed"), ("1", "completed")],
+    equal([(r["sessionId"], r["status"]) for r in strict_value(out, list)], [("2", "completed"), ("1", "completed")],
           "executions")
     print("stop: a run that had ended was settled", flush=True)
 
@@ -211,31 +435,27 @@ def answer(action, code):
     return {"action": action, "code": code}
 
 
-def serving(box, noko, driver, write):
+def serving(box, noko, driver, write, popen=subprocess.Popen, connect=http.client.HTTPConnection, ready=None):
     """The workers mode against a `noko serve` of this box."""
     env = box.env()
     env["NOKO_WORKERS_PROFILE"] = "default"
     if write:
         env["NOKO_WORKERS_WRITE_PROFILE"] = "default"
-    server = subprocess.Popen([str(noko), "serve", "--port", "0"], env=env, cwd=box.base,
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
-        port = ready_port(server, b"")
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=READY_LIMIT)
-        connection.request("GET", "/api/v1/bootstrap")
-        token = json.loads(connection.getresponse().read())["csrfToken"]
-        connection.close()
-        probe = json.loads((box.home / ".noko/serve-web.json").read_bytes())["probe_token"]
+    ready = ready or ready_port
+    server = popen([str(noko), "serve", "--port", "0"], env=env, cwd=box.base,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    with harness.owned_child(server, "noko serve"):
+        port = ready(server, b"")
+        status, raw = exchange(connect, port, "GET", "/api/v1/bootstrap")
+        require(status == 200, f"bootstrap: status {status}")
+        token = strict_object(raw)["csrfToken"]
+        probe = strict_object((box.home / ".noko/serve-web.json").read_bytes())["probe_token"]
         lines, raw = drive(box, driver, "workers")
         for secret in (token, probe):
             require(secret.encode() not in raw, "a token was shown")
         server.send_signal(signal.SIGINT)
         server.communicate(timeout=READY_LIMIT)
         equal(server.returncode, 0, "noko serve")
-    finally:
-        if server.poll() is None:
-            server.kill()
-            server.wait(timeout=10)
     return lines
 
 
@@ -270,6 +490,50 @@ def workers_part(directory, driver, noko):
     print("workers: changed, started and stopped; read only, absent and silent servers", flush=True)
 
 
+# What the driver's records mode prints: each builder's refused requests for
+# memory, then its whole record.
+RECORDS = [
+    {"builder": "rows", "refused": 1},
+    {"profile": "default", "folder": "Ready", "rows": [row("user", "nightly", "Nightly", 2)]},
+    {"builder": "detail", "refused": 1},
+    detail("GATE_NAME", [(1, "completed")], 1),
+    {"builder": "profiles", "refused": 1},
+    {"step": "used", "state": "Ready", "active": "work", "names": ["default", "work"], "has_settings": True,
+     "color": "Dark"},
+    {"builder": "store path", "refused": 1},
+    {"builder": "run folder", "refused": 2},
+    {"folder": "/synthetic/store/run-12"},
+    {"builder": "serialization", "refused": 1},
+]
+
+
+# Then the steps with a dependent request on a session with fake effects: show
+# after the rows, remove after the details and use after the profiles. A refused
+# place writes no byte of its line and makes no request that depends on it.
+def steps_expected():
+    rows, shown, used = RECORDS[1], RECORDS[3], RECORDS[5]
+    show, remove, use = ("show", 1), ("remove", 2), ("use", 3)
+
+    def ended(name, code, *asked):
+        return harness.trace(name, code, asked, 10_000, True)
+
+    return [ended("rows array", 1), ended("rows line", 1),
+            rows, ended("runs array", 1, show), rows, ended("detail line", 1, show),
+            rows, shown, ended("names array", 1, show, remove), rows, shown, ended("profiles line", 1, show, remove),
+            rows, shown, used, ended("nothing refused", 0, show, remove, use),
+            # A line that is not written whole stops the steps before the request.
+            ended("rows cut", 1), ended("rows unended", 1),
+            rows, ended("detail cut", 1, show), rows, ended("detail unended", 1, show),
+            rows, shown, ended("profiles cut", 1, show, remove),
+            rows, shown, ended("profiles unended", 1, show, remove),
+            rows, shown, used, ended("short writes", 0, show, remove, use)]
+
+
+def records_part(directory, driver):
+    lines, _ = drive(Box(directory, "records"), driver, "records")
+    equal(lines, RECORDS + steps_expected(), "records and steps under refused memory")
+
+
 def entry_part(directory, noko_app):
     box = Box(directory, "entry")
     out = box.run(noko_app, "--help").stdout
@@ -282,17 +546,19 @@ def run(driver, noko_app, noko, directory):
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, mode=0o700)
     driver, noko_app, noko = (Path(p).resolve() for p in (driver, noko_app, noko))
-    parts = [
-        lambda: instances_part(directory, driver, noko),
-        lambda: stop_part(directory, driver, noko),
-        lambda: profiles_part(directory, driver, noko),
-        lambda: workers_part(directory, driver, noko),
-        lambda: entry_part(directory, noko_app),
-    ]
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(lambda part: part(), parts))
+    parts = {
+        "instances": lambda: instances_part(directory, driver, noko),
+        "stop": lambda: stop_part(directory, driver, noko),
+        "profiles": lambda: profiles_part(directory, driver, noko),
+        "workers": lambda: workers_part(directory, driver, noko),
+        "entry": lambda: entry_part(directory, noko_app),
+        "records": lambda: records_part(directory, driver),
+        "session": lambda: harness.require_sessions(
+            harness.require_contained(driver, "instances", directory), [(10_000, True), (3000, True)]),
+    }
+    run_parts("app instances", parts)
 
 
 if __name__ == "__main__":
     command, *arguments = sys.argv[1:]
-    {"model": model, "run": run}[command](*arguments)
+    {"source": source, "model": model, "run": run}[command](*arguments)

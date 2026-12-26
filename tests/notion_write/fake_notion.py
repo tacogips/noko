@@ -30,6 +30,15 @@ class Refused(Exception):
     pass
 
 
+class BadList(Refused):
+    """Children that are no list, or a list above the limit, with what they are."""
+
+    def __init__(self, level, blocks):
+        super().__init__("a list above 100" if isinstance(blocks, list) else "children that are no list")
+        self.level, self.type = level, type(blocks).__name__
+        self.length = len(blocks) if isinstance(blocks, (list, dict, str)) else None
+
+
 class Fake:
     def __init__(self, page_size=100):
         self.page_size = page_size
@@ -39,6 +48,7 @@ class Fake:
         self.appends = []  # first-level blocks of each successful append
         self.uploads = {}  # id -> {"filename", "content_type", "status"}
         self.problems = []
+        self.list_faults = []  # the request and what its refused list was
 
     def make_id(self):
         self.count += 1
@@ -80,7 +90,8 @@ class Fake:
             raise Refused(reason)
 
     def check_list(self, blocks, depth, total):
-        self.require(isinstance(blocks, list) and len(blocks) <= MAX_LIST, "a list above 100")
+        if not isinstance(blocks, list) or len(blocks) > MAX_LIST:
+            raise BadList(depth, blocks)
         self.require(depth <= MAX_DEPTH, "more than two levels below the first")
         for block in blocks:
             total[0] += 1
@@ -123,6 +134,9 @@ class Fake:
         try:
             return self.handle(request)
         except (Refused, KeyError, ValueError) as error:
+            if isinstance(error, BadList):
+                self.list_faults.append({"method": request["method"], "path": request["path"], "level": error.level,
+                                         "type": error.type, "length": error.length})
             self.problems.append(f"{request['method']} {request['path']}: {error!r}")
             return respond({"object": "error", "code": "validation_error", "message": str(error)}, 400)
 

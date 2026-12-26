@@ -1,8 +1,9 @@
 package main
 
 // ITF replay for odin/specialist/service.qnt. It keeps its own queue and drives
-// the production service steps. SPECIALIST_MUTANT=late_mark marks the store as
-// seen at the end of a pass, which loses a job that arrived during it.
+// the production service steps and lease decision. SPECIALIST_MUTANT=late_mark
+// marks the store as seen at the end of a pass, which loses a job that arrived
+// during it. unfenced_claim lets a superseded coordinator claim.
 
 import "core:encoding/json"
 import "core:fmt"
@@ -21,6 +22,8 @@ Machine :: struct {
 	cursor:  int,
 	outcome: string,
 	job:     int,
+	holder:  int,
+	claimer: int,
 }
 
 // The look of one pass step: the smallest queued job above the cursor.
@@ -38,6 +41,21 @@ look :: proc(m: ^Machine) {
 
 apply_step :: proc(m: ^Machine, op: string, job: int) -> bool {
 	switch op {
+	case "takeover":
+		m.holder, m.job, m.outcome = 2, job, "ok"
+	case "claim":
+		m.job = job
+		// Each takeover raises the generation with the holder, so one fact
+		// stands for both.
+		same := m.holder == job
+		switch {
+		case MUTANT != "unfenced_claim" && !sp.lease_hold_admit(same, same):
+			m.outcome = "lost"
+		case m.claimer != 0:
+			m.outcome = "refused"
+		case:
+			m.claimer, m.outcome = job, "ok"
+		}
 	case "submit":
 		if job < 1 || job > JOBS {return false}
 		m.queued[job] = true
@@ -93,6 +111,8 @@ difference :: proc(m: ^Machine, state: json.Object) -> (field: string, ok: bool)
 	seen := integer(state["seen"]) or_return
 	passing := state["passing"].(json.Boolean) or_return
 	cursor := integer(state["cursor"]) or_return
+	holder := integer(state["holder"]) or_return
+	claimer := integer(state["claimer"]) or_return
 	switch {
 	case m.outcome != string(outcome):
 		return "outcome", true
@@ -106,6 +126,10 @@ difference :: proc(m: ^Machine, state: json.Object) -> (field: string, ok: bool)
 		return "passing", true
 	case m.cursor != cursor:
 		return "cursor", true
+	case m.holder != holder:
+		return "holder", true
+	case m.claimer != claimer:
+		return "claimer", true
 	}
 	return "", true
 }
@@ -125,7 +149,7 @@ main :: proc() {
 	if !is_object {fail(2, "DECODE no object")}
 	states, has_states := document["states"].(json.Array)
 	if !has_states || len(states) == 0 {fail(2, "DECODE no states")}
-	machine := Machine{outcome = "ok"}
+	machine := Machine{outcome = "ok", holder = 1}
 	for row, index in states {
 		object, row_ok := row.(json.Object)
 		if !row_ok {fail(2, "DECODE row")}

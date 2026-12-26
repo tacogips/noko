@@ -10,6 +10,7 @@ package providertransport
 // itself as a helper.
 
 import "core:c"
+import "core:mem"
 // Only the witness replay uses these, and only when traces are passed in.
 @(require) import "core:encoding/json"
 @(require) import "core:fmt"
@@ -38,6 +39,9 @@ Fx :: struct {
 }
 
 @(private = "file")
+STAND_IN_SECONDS :: 120
+
+@(private = "file")
 seam :: proc(ctx: rawptr, child_fd, parent_fd: c.int) -> (c.int, bool) {
 	fx := (^Fx)(ctx)
 	sync.atomic_add(&fx.launches, 1)
@@ -48,9 +52,12 @@ seam :: proc(ctx: rawptr, child_fd, parent_fd: c.int) -> (c.int, bool) {
 		for fd in 0 ..< 1024 {
 			_ = c_close(c.int(fd))
 		}
-		for {
-			_ = c_poll(nil, 0, 1000) // a stalled stand-in until it is killed
+		// Stalled until it is killed. It ends by itself long after any case, so a
+		// cleanup that gave up leaves nothing behind. That exit is no reap.
+		for _ in 0 ..< STAND_IN_SECONDS {
+			_ = c_poll(nil, 0, 1000)
 		}
+		l_exit(0)
 	}
 	return pid, true
 }
@@ -63,6 +70,7 @@ Ctl :: struct {
 	reentered:       Reserve_Status,
 	probe_reserve:   bool,
 	cancel_spawned:  ^Trust_Slot, // cancels once this slot owns a child
+	spawned_pid:     c.int, // the PID that cancel saw
 }
 
 @(private = "file")
@@ -71,7 +79,10 @@ c_cancelled :: proc(ctx: rawptr) -> bool {
 	if s := cx.cancel_spawned; s != nil {
 		sync.mutex_lock(&s.mu)
 		defer sync.mutex_unlock(&s.mu)
-		if s.live != 0 { return true }
+		if s.live != 0 {
+			cx.spawned_pid = s.live
+			return true
+		}
 	}
 	return cx.cancel_after_ns > 0 && tick_ns() - cx.began >= cx.cancel_after_ns
 }
@@ -89,56 +100,717 @@ c_now :: proc(ctx: rawptr) -> i64 { return 0 }
 @(private = "file")
 LIM :: http.Limits{connect = 5 * time.Second, request = 5 * time.Second, idle = 5 * time.Second}
 
+// Refuses every allocation, so that one open or one thread creation fails.
 @(private = "file")
-open_slot :: proc(t: ^testing.T, ctl: ^Ctl, slot: ^Trust_Slot, fx: ^Fx) -> (Handle, ^State) {
+refuse_alloc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	return nil, .Out_Of_Memory
+}
+
+@(private = "file")
+REFUSING :: mem.Allocator{procedure = refuse_alloc}
+
+// Opens a session on the slot. Records nothing, so a refused setup can be a
+// control. The session is wired only when it opened.
+@(private = "file")
+bind_slot :: proc(ctl: ^Ctl, slot: ^Trust_Slot, fx: ^Fx, allocator: mem.Allocator) -> (Handle, ^State, Open_Status) {
 	ctl.began = tick_ns()
-	h, status := open(.OpenAi, "", Control{ctx = ctl, cancelled = c_cancelled, revoked = c_revoked, now_ms = c_now, end_ms = 120_000})
-	testing.expect_value(t, status, Open_Status.Ok)
+	h, status := open(.OpenAi, "", Control{ctx = ctl, cancelled = c_cancelled, revoked = c_revoked, now_ms = c_now, end_ms = 120_000}, allocator)
+	if status != .Ok { return nil, nil, status }
 	st := state_of(rawptr(h))
 	st.native.slot = slot
 	st.native.launch = seam
 	st.native.launch_ctx = fx
 	ctl.h = h
-	return h, st
+	return h, st, status
 }
 
+// A case returns at once when ok is false, before it touches the state.
 @(private = "file")
-gone :: proc(pid: c.int) -> bool {
+open_slot :: proc(t: ^testing.T, ctl: ^Ctl, slot: ^Trust_Slot, fx: ^Fx, loc := #caller_location) -> (h: Handle, st: ^State, ok: bool) {
+	status: Open_Status
+	h, st, status = bind_slot(ctl, slot, fx, context.allocator)
+	ok = testing.expect_value(t, status, Open_Status.Ok, loc = loc)
+	return
+}
+
+// The child the slot owns, read under its mutex. Only a positive PID is one.
+@(private = "file")
+owned_pid :: proc(t: ^testing.T, slot: ^Trust_Slot, loc := #caller_location) -> (pid: c.int, ok: bool) {
+	sync.mutex_lock(&slot.mu)
+	pid = slot.live
+	sync.mutex_unlock(&slot.mu)
+	ok = testing.expect(t, pid > 0, "the slot owns no child", loc = loc)
+	return
+}
+
+// One non-blocking wait: its result and, when that is negative, the error.
+@(private = "file")
+Wait_Proc :: proc(ctx: rawptr, pid: c.int) -> (result: c.int, error: c.int)
+
+@(private = "file")
+system_wait :: proc(ctx: rawptr, pid: c.int) -> (result: c.int, error: c.int) {
 	status: c.int
-	return c_waitpid(pid, &status, WNOHANG) == -1 // exact PID already reaped
+	result = c_waitpid(pid, &status, WNOHANG)
+	if result < 0 { error = c_errno_loc()^ }
+	return
 }
 
 @(private = "file")
-supervise_until_free :: proc(slot: ^Trust_Slot, limit_ms: int) -> bool {
-	for _ in 0 ..< limit_ms {
-		if trust_slot_reap(slot) { return true }
-		_ = c_poll(nil, 0, 1)
+WAIT_TRIES :: 32
+
+// True only when the exact wait says this child was already reaped. A PID of
+// zero or below names a group, so nothing is waited for.
+@(private = "file")
+gone_by :: proc(pid: c.int, wait: Wait_Proc, ctx: rawptr) -> bool {
+	if pid <= 0 { return false }
+	for _ in 0 ..< WAIT_TRIES {
+		result, error := wait(ctx, pid)
+		if result != -1 { return false } // live, or reaped only now
+		if error != EINTR { return error == ECHILD }
 	}
 	return false
 }
 
+// The diagnostic wait reaps, so it runs only on a child nobody can still own:
+// the worker is finished, ownership is not lost and the slot holds the PID in no
+// place. Drainer threads are joined by the caller. A failed gate waits nothing.
+@(private = "file")
+gone_after :: proc(slot: ^Trust_Slot, pid: c.int, wait: Wait_Proc, ctx: rawptr) -> bool {
+	sync.mutex_lock(&slot.mu)
+	owned := slot.live == pid || slot.retained == pid
+	lost := sync.atomic_load(&slot.poisoned) != 0
+	finished := sync.atomic_load(&slot.job.state) == JOB_IDLE || sync.atomic_load(&slot.job.done) != 0
+	sync.mutex_unlock(&slot.mu)
+	if pid <= 0 || owned || lost || !finished { return false }
+	return gone_by(pid, wait, ctx)
+}
+
+@(private = "file")
+gone :: proc(slot: ^Trust_Slot, pid: c.int) -> bool {
+	return gone_after(slot, pid, system_wait, nil)
+}
+
+// The timing marks, copied under the mutex every write of them holds.
+@(private = "file")
+timing_of :: proc(slot: ^Trust_Slot) -> Launch_Timing {
+	sync.mutex_lock(&slot.mu)
+	defer sync.mutex_unlock(&slot.mu)
+	return slot.timing
+}
+
+@(private = "file")
+Holder :: enum u8 {Live, Retained}
+
+// The one guard of a directly forked stand-in. Nothing is published for a
+// refused fork.
+@(private = "file")
+acquire_child :: proc(slot: ^Trust_Slot, fx: ^Fx, holder: Holder) -> (pid: c.int, ok: bool) {
+	pid, ok = seam(fx, -1, -1)
+	if !ok || pid <= 0 { return 0, false }
+	slot.busy = 1
+	switch holder {
+	case .Live:
+		slot.live = pid
+	case .Retained:
+		slot.retained = pid
+		slot.violation = 1
+	}
+	return pid, true
+}
+
+@(private = "file")
+Verdict :: enum u8 {
+	Free,
+	Timed_Out,
+	Poisoned,
+	Invalid, // busy with no worker and no PID, nothing can progress it
+}
+
+@(private = "file")
+Reap_Proc :: #type proc(ctx: rawptr, slot: ^Trust_Slot) -> bool
+
+@(private = "file")
+supervisor_reap :: proc(ctx: rawptr, slot: ^Trust_Slot) -> bool {
+	return trust_slot_reap(slot)
+}
+
+@(private = "file")
+counted_reap :: proc(ctx: rawptr, slot: ^Trust_Slot) -> bool {
+	(^int)(ctx)^ += 1
+	return trust_slot_reap(slot)
+}
+
+// Supervises until the slot is free or cannot become free, never past limit_ns.
+// A success after the deadline is still a miss. Call after the slot's owners
+// have returned.
+@(private = "file")
+probe_slot :: proc(slot: ^Trust_Slot, limit_ns: i64, reap: Reap_Proc = supervisor_reap, ctx: rawptr = nil) -> Verdict {
+	end := tick_ns() + limit_ns
+	for {
+		freed := reap(ctx, slot)
+		late := tick_ns() > end
+		if freed { return .Timed_Out if late else .Free }
+		sync.mutex_lock(&slot.mu)
+		idle := sync.atomic_load(&slot.job.state) == JOB_IDLE
+		finished := idle || sync.atomic_load(&slot.job.done) != 0
+		poisoned := sync.atomic_load(&slot.poisoned) != 0
+		stuck := idle && sync.atomic_load(&slot.busy) != 0 && slot.retained == 0
+		sync.mutex_unlock(&slot.mu)
+		if poisoned && finished { return .Poisoned }
+		if !poisoned && stuck { return .Invalid }
+		if late { return .Timed_Out }
+		_ = c_poll(nil, 0, 1)
+	}
+}
+
+// The PID operations of a disposal, so that a control can script them.
+@(private = "file")
+Dispose_Ops :: struct {
+	ctx:   rawptr,
+	wait:  proc(ctx: rawptr, pid, options: c.int) -> (result: c.int, error: c.int),
+	kill:  proc(ctx: rawptr, pid, sig: c.int) -> c.int,
+	now:   proc(ctx: rawptr) -> i64, // monotonic
+	delay: proc(ctx: rawptr), // called without the slot mutex
+}
+
+@(private = "file")
+dispose_wait :: proc(ctx: rawptr, pid, options: c.int) -> (result: c.int, error: c.int) {
+	status: c.int
+	result = c_waitpid(pid, &status, options)
+	if result < 0 { error = c_errno_loc()^ }
+	return
+}
+
+@(private = "file")
+dispose_kill :: proc(ctx: rawptr, pid, sig: c.int) -> c.int { return c_kill(pid, sig) }
+
+@(private = "file")
+dispose_now :: proc(ctx: rawptr) -> i64 { return tick_ns() }
+
+@(private = "file")
+dispose_delay :: proc(ctx: rawptr) { _ = c_poll(nil, 0, 5) }
+
+@(private = "file")
+SYSTEM_DISPOSE :: Dispose_Ops{wait = dispose_wait, kill = dispose_kill, now = dispose_now, delay = dispose_delay}
+
+// Both bounds cover one whole disposal, both owner fields together.
+@(private = "file")
+DISPOSE_TRIES :: 400
+@(private = "file")
+DISPOSE_NS :: 2 * SECOND_NS
+
+// Waits for and kills the one PID that field owns, never blocking. True only
+// when the wait returned that PID, which alone clears the field. A spent budget
+// keeps the owner. A lost identity keeps it too and poisons the slot, so no
+// later pass touches the PID.
+@(private = "file")
+dispose_owner :: proc(slot: ^Trust_Slot, field: ^c.int, ops: Dispose_Ops, tries: ^int, end_ns: i64) -> bool {
+	sync.mutex_lock(&slot.mu)
+	owned := field^
+	sync.mutex_unlock(&slot.mu)
+	if owned <= 0 { return false }
+	for tries^ < DISPOSE_TRIES && ops.now(ops.ctx) < end_ns {
+		tries^ += 1
+		sync.mutex_lock(&slot.mu)
+		if field^ != owned || sync.atomic_load(&slot.poisoned) != 0 {
+			sync.mutex_unlock(&slot.mu)
+			return false
+		}
+		result, error := ops.wait(ops.ctx, owned, WNOHANG)
+		reaped := result == owned
+		lost := !reaped && result != 0 && !(result == -1 && error == EINTR)
+		switch {
+		case reaped:
+			field^ = 0
+		case lost:
+			sync.atomic_store(&slot.poisoned, 1)
+			sync.atomic_store(&slot.violation, 1)
+		case result == 0:
+			_ = ops.kill(ops.ctx, owned, SIGKILL) // a failure shows at the next wait
+		}
+		sync.mutex_unlock(&slot.mu)
+		if reaped { return true }
+		if lost { return false }
+		ops.delay(ops.ctx)
+	}
+	sync.atomic_store(&slot.violation, 1) // a missed bound
+	return false
+}
+
+// Lifts each test hold, joins the outstanding worker outside the mutex and
+// disposes of the exact children the slot still owns. It clears no violation or
+// poison. False when an owner or the job is left, and the slot then stays busy
+// with it. Calling it again is safe: only what is still owned is touched.
+@(private = "file")
+dispose_with :: proc(slot: ^Trust_Slot, ops: Dispose_Ops) -> bool {
+	j := &slot.job
+	for &held in j.held { sync.atomic_store(&held, 0) }
+	sync.atomic_store(&j.guard_hold, 0)
+	sync.mutex_lock(&slot.mu)
+	th: ^thread.Thread
+	if sync.atomic_load(&j.state) != JOB_IDLE {
+		sync.atomic_store(&j.abort, 1)
+		th = j.thread
+	}
+	sync.mutex_unlock(&slot.mu)
+	released := false
+	if th != nil {
+		thread.join(th) // lifetime: the callers have returned, only this frame claims the job
+		sync.mutex_lock(&slot.mu)
+		claimed, fd, step := job_claim_locked(slot, false)
+		sync.mutex_unlock(&slot.mu)
+		if step == .Claim {
+			job_dispose(claimed, fd)
+			released = true
+		}
+	}
+	tries := 0
+	end := ops.now(ops.ctx) + DISPOSE_NS
+	for field in ([?]^c.int{&slot.live, &slot.retained}) {
+		if dispose_owner(slot, field, ops, &tries, end) { released = true }
+	}
+	// Only what was really disposed of frees a slot, and slot_try_free refuses
+	// while an owner, the job or poison remains.
+	if released && sync.atomic_load(&slot.busy) != 0 { _ = slot_try_free(slot) }
+	sync.mutex_lock(&slot.mu)
+	defer sync.mutex_unlock(&slot.mu)
+	return slot.live == 0 && slot.retained == 0 && sync.atomic_load(&j.state) == JOB_IDLE
+}
+
+// The mandatory cleanup of a fixture slot, deferred before anything is acquired
+// so that it runs after every session is released. A failure is reported here,
+// also after an early return.
+// lifetime: every slot that can own a child is static, one per case and row, so
+// an owner that could not be disposed of stays reachable and is never reused.
+@(private = "file")
+dispose_slot :: proc(t: ^testing.T, slot: ^Trust_Slot, loc := #caller_location) -> bool {
+	return testing.expect(t, dispose_with(slot, SYSTEM_DISPOSE), "the fixture could not dispose of its slot", loc = loc)
+}
+
+// The bounded probe must free the slot. A miss stays a failure although the
+// cleanup then finishes the work.
+@(private = "file")
+expect_disposed :: proc(t: ^testing.T, slot: ^Trust_Slot, limit_ms: i64, loc := #caller_location) -> bool {
+	verdict := probe_slot(slot, limit_ms * MS_TO_NS)
+	ok := testing.expect_value(t, verdict, Verdict.Free, loc = loc)
+	disposed := dispose_slot(t, slot, loc)
+	return ok && disposed
+}
+
+// True only when the guard ended the job and drained the child by itself within
+// the bound, with no owner involved.
+@(private = "file")
+await_guard :: proc(slot: ^Trust_Slot, bound_ns: i64) -> bool {
+	end := tick_ns() + bound_ns
+	for sync.atomic_load(&slot.job.done) == 0 {
+		if tick_ns() >= end { return false }
+		_ = c_poll(nil, 0, 2)
+	}
+	sync.mutex_lock(&slot.mu)
+	defer sync.mutex_unlock(&slot.mu)
+	return sync.atomic_load(&slot.job.state) == JOB_ENDED && slot.live == 0 && slot.retained == 0 && slot.timing.reap_ns > 0
+}
+
+@(private = "file")
+Scripted_Waits :: struct {
+	errors: []c.int, // one per call, the last one repeats
+	calls:  int,
+}
+
+@(private = "file")
+scripted_wait :: proc(ctx: rawptr, pid: c.int) -> (result: c.int, error: c.int) {
+	w := (^Scripted_Waits)(ctx)
+	error = w.errors[min(w.calls, len(w.errors) - 1)]
+	w.calls += 1
+	return -1, error
+}
+
 @(test)
-reserve_prepares_and_the_dial_only_claims :: proc(t: ^testing.T) {
+a_child_is_gone_only_on_echild_for_an_owned_pid :: proc(t: ^testing.T) {
+	echild := [?]c.int{ECHILD}
+	for pid in ([?]c.int{0, -1}) {
+		w := Scripted_Waits{errors = echild[:]}
+		testing.expect(t, !gone_by(pid, scripted_wait, &w))
+		testing.expect_value(t, w.calls, 0)
+	}
+	interrupted := [?]c.int{EINTR}
+	persistent := Scripted_Waits{errors = interrupted[:]}
+	testing.expect(t, !gone_by(7, scripted_wait, &persistent))
+	testing.expect_value(t, persistent.calls, WAIT_TRIES)
+	invalid := [?]c.int{22} // EINVAL
+	other := Scripted_Waits{errors = invalid[:]}
+	testing.expect(t, !gone_by(7, scripted_wait, &other))
+	then_reaped := [?]c.int{EINTR, ECHILD}
+	retried := Scripted_Waits{errors = then_reaped[:]}
+	testing.expect(t, gone_by(7, scripted_wait, &retried))
+	testing.expect_value(t, retried.calls, 2)
+}
+
+@(private = "file")
+Wait_Outcome :: enum u8 {Interrupted, Running, Exact, No_Child, Other_Error, Other_Pid}
+
+// Scripted PID operations. No process exists and no signal is sent.
+@(private = "file")
+Dispose_Record :: struct {
+	script:      []Wait_Outcome, // one per wait, the last one repeats
+	pids:        [2]c.int, // the only PIDs a call may name
+	last:        Wait_Outcome,
+	waits:       int,
+	kills:       int,
+	delays:      int,
+	bad:         bool, // a blocking wait, a foreign PID or an unprovoked signal
+	kill_result: c.int,
+	now_ns:      i64,
+	step_ns:     i64, // what each clock read adds
+	replace:     ^c.int, // an owner field that the next delay gives another PID
+}
+
+@(private = "file")
+scripted_dispose_wait :: proc(ctx: rawptr, pid, options: c.int) -> (result: c.int, error: c.int) {
+	r := (^Dispose_Record)(ctx)
+	if options != WNOHANG || pid <= 0 || (pid != r.pids[0] && pid != r.pids[1]) { r.bad = true }
+	r.last = r.script[min(r.waits, len(r.script) - 1)]
+	r.waits += 1
+	switch r.last {
+	case .Interrupted: return -1, EINTR
+	case .Running:     return 0, 0
+	case .Exact:       return pid, 0
+	case .No_Child:    return -1, ECHILD
+	case .Other_Error: return -1, 22 // EINVAL
+	case .Other_Pid:   return pid + 1, 0
+	}
+	return -1, ECHILD
+}
+
+@(private = "file")
+scripted_dispose_kill :: proc(ctx: rawptr, pid, sig: c.int) -> c.int {
+	r := (^Dispose_Record)(ctx)
+	if r.last != .Running || sig != SIGKILL || (pid != r.pids[0] && pid != r.pids[1]) { r.bad = true }
+	r.kills += 1
+	return r.kill_result
+}
+
+@(private = "file")
+scripted_dispose_now :: proc(ctx: rawptr) -> i64 {
+	r := (^Dispose_Record)(ctx)
+	now := r.now_ns
+	r.now_ns += r.step_ns
+	return now
+}
+
+@(private = "file")
+scripted_dispose_delay :: proc(ctx: rawptr) {
+	r := (^Dispose_Record)(ctx)
+	r.delays += 1
+	if r.replace != nil {
+		r.replace^ += 1
+		r.replace = nil
+	}
+}
+
+// lifetime: the record is the caller's and outlives every call through the ops.
+@(private = "file")
+scripted_ops :: proc(r: ^Dispose_Record) -> Dispose_Ops {
+	return {ctx = r, wait = scripted_dispose_wait, kill = scripted_dispose_kill, now = scripted_dispose_now, delay = scripted_dispose_delay}
+}
+
+@(private = "file")
+SCRIPTED_PID :: c.int(4242)
+
+// A busy slot whose one owner field names a PID that no process stands behind.
+@(private = "file")
+scripted_owner :: proc(slot: ^Trust_Slot, holder: Holder) -> (field: ^c.int) {
+	field = &slot.live if holder == .Live else &slot.retained
+	slot.busy = 1
+	field^ = SCRIPTED_PID
+	return
+}
+
+@(test)
+a_disposal_releases_only_on_its_exact_wait :: proc(t: ^testing.T) {
+	retried := [?]Wait_Outcome{.Interrupted, .Running, .Exact}
+	unsignaled := [?]Wait_Outcome{.Running, .Running, .Exact}
+	Row :: struct { script: []Wait_Outcome, kill_result: c.int, kills: int }
+	for holder in ([?]Holder{.Live, .Retained}) {
+		for row in ([?]Row{{retried[:], 0, 1}, {unsignaled[:], -1, 2}}) {
+			slot: Trust_Slot
+			field := scripted_owner(&slot, holder)
+			r := Dispose_Record{script = row.script, pids = {SCRIPTED_PID, SCRIPTED_PID}, kill_result = row.kill_result}
+			testing.expect(t, dispose_with(&slot, scripted_ops(&r)))
+			testing.expect_value(t, r.waits, 3)
+			testing.expect_value(t, r.delays, 2)
+			testing.expect_value(t, r.kills, row.kills)
+			testing.expect(t, !r.bad)
+			testing.expect_value(t, field^, c.int(0))
+			testing.expect_value(t, slot.busy, u32(0))
+			testing.expect_value(t, slot.violation, u32(0))
+		}
+	}
+}
+
+@(test)
+an_exhausted_disposal_keeps_its_owner_for_a_later_pass :: proc(t: ^testing.T) {
+	interrupted := [?]Wait_Outcome{.Interrupted}
+	running := [?]Wait_Outcome{.Running}
+	exact := [?]Wait_Outcome{.Exact}
+	Row :: struct { script: []Wait_Outcome, kill_result: c.int, kills: int }
+	for holder in ([?]Holder{.Live, .Retained}) {
+		for row in ([?]Row{{interrupted[:], 0, 0}, {running[:], -1, DISPOSE_TRIES}}) {
+			slot: Trust_Slot
+			field := scripted_owner(&slot, holder)
+			r := Dispose_Record{script = row.script, pids = {SCRIPTED_PID, SCRIPTED_PID}, kill_result = row.kill_result}
+			testing.expect(t, !dispose_with(&slot, scripted_ops(&r)))
+			testing.expect_value(t, r.waits, DISPOSE_TRIES)
+			testing.expect_value(t, r.kills, row.kills)
+			testing.expect_value(t, field^, SCRIPTED_PID)
+			testing.expect_value(t, slot.busy, u32(1))
+			testing.expect_value(t, slot.violation, u32(1))
+			testing.expect_value(t, slot.poisoned, u32(0))
+			fx: Fx
+			ch: Trust_Child
+			trust_child_init(&ch)
+			testing.expect_value(t, trust_prepare(&slot, &ch, exit_seam, &fx), Op.Failed) // no reuse
+			testing.expect_value(t, sync.atomic_load(&fx.launches), 0)
+
+			r.script, r.waits = exact[:], 0
+			testing.expect(t, dispose_with(&slot, scripted_ops(&r)))
+			testing.expect_value(t, r.waits, 1)
+			testing.expect_value(t, r.kills, row.kills)
+			testing.expect_value(t, field^, c.int(0))
+			testing.expect_value(t, slot.busy, u32(0))
+			testing.expect_value(t, slot.violation, u32(1)) // the miss stays recorded
+
+			slot.busy = 1 // a later admission, which a repeat must not release
+			testing.expect(t, dispose_with(&slot, scripted_ops(&r)))
+			testing.expect_value(t, r.waits, 1)
+			testing.expect_value(t, slot.busy, u32(1))
+			testing.expect(t, !r.bad)
+		}
+	}
+}
+
+@(test)
+a_disposal_stops_every_pid_operation_on_a_lost_identity :: proc(t: ^testing.T) {
+	for holder in ([?]Holder{.Live, .Retained}) {
+		for outcome in ([?]Wait_Outcome{.No_Child, .Other_Error, .Other_Pid}) {
+			slot: Trust_Slot
+			field := scripted_owner(&slot, holder)
+			script := [1]Wait_Outcome{outcome}
+			r := Dispose_Record{script = script[:], pids = {SCRIPTED_PID, SCRIPTED_PID}}
+			for _ in 0 ..< 2 { // the repeat finds the latched loss
+				testing.expect(t, !dispose_with(&slot, scripted_ops(&r)))
+				testing.expect_value(t, r.waits, 1)
+				testing.expect_value(t, r.kills, 0)
+				testing.expect_value(t, field^, SCRIPTED_PID)
+				testing.expect_value(t, slot.busy, u32(1))
+				testing.expect_value(t, slot.poisoned, u32(1))
+				testing.expect_value(t, slot.violation, u32(1))
+			}
+			testing.expect(t, !r.bad)
+		}
+	}
+}
+
+@(test)
+a_disposal_touches_no_poisoned_nonpositive_or_replaced_pid :: proc(t: ^testing.T) {
+	interrupted := [?]Wait_Outcome{.Interrupted}
+	for holder in ([?]Holder{.Live, .Retained}) {
+		poisoned: Trust_Slot
+		field := scripted_owner(&poisoned, holder)
+		poisoned.poisoned = 1
+		r := Dispose_Record{script = interrupted[:], pids = {SCRIPTED_PID, SCRIPTED_PID}}
+		testing.expect(t, !dispose_with(&poisoned, scripted_ops(&r)))
+		testing.expect_value(t, r.waits + r.kills, 0)
+		testing.expect_value(t, field^, SCRIPTED_PID)
+		testing.expect_value(t, poisoned.busy, u32(1))
+
+		negative: Trust_Slot
+		field = scripted_owner(&negative, holder)
+		field^ = -1
+		testing.expect(t, !dispose_with(&negative, scripted_ops(&r)))
+		testing.expect_value(t, r.waits + r.kills, 0)
+		testing.expect_value(t, negative.busy, u32(1))
+
+		replaced: Trust_Slot
+		field = scripted_owner(&replaced, holder)
+		r.replace = field
+		testing.expect(t, !dispose_with(&replaced, scripted_ops(&r)))
+		testing.expect_value(t, r.waits, 1)
+		testing.expect_value(t, r.kills, 0)
+		testing.expect_value(t, field^, SCRIPTED_PID + 1)
+		testing.expect_value(t, replaced.busy, u32(1))
+		testing.expect(t, !r.bad)
+	}
+}
+
+// One clock and one attempt cap bound both owner fields together.
+@(test)
+a_disposal_has_one_budget_for_both_owners :: proc(t: ^testing.T) {
+	interrupted := [?]Wait_Outcome{.Interrupted}
+	late: Trust_Slot
+	field := scripted_owner(&late, .Live)
+	// The first read sets the end, so the fourth attempt check reaches it.
+	clock := Dispose_Record{script = interrupted[:], pids = {SCRIPTED_PID, SCRIPTED_PID}, step_ns = DISPOSE_NS / 4}
+	testing.expect(t, !dispose_with(&late, scripted_ops(&clock)))
+	testing.expect_value(t, clock.waits, 3)
+	testing.expect_value(t, field^, SCRIPTED_PID)
+	testing.expect_value(t, late.violation, u32(1))
+	testing.expect(t, !clock.bad)
+
+	both := [?]Wait_Outcome{.Exact, .Exact}
+	stuck := [?]Wait_Outcome{.Exact, .Interrupted}
+	second := SCRIPTED_PID + 100
+	freed: Trust_Slot
+	freed.busy, freed.live, freed.retained = 1, SCRIPTED_PID, second
+	r := Dispose_Record{script = both[:], pids = {SCRIPTED_PID, second}}
+	testing.expect(t, dispose_with(&freed, scripted_ops(&r)))
+	testing.expect_value(t, r.waits, 2)
+	testing.expect(t, freed.live == 0 && freed.retained == 0 && freed.busy == 0)
+
+	half: Trust_Slot
+	half.busy, half.live, half.retained = 1, SCRIPTED_PID, second
+	s := Dispose_Record{script = stuck[:], pids = {SCRIPTED_PID, second}}
+	testing.expect(t, !dispose_with(&half, scripted_ops(&s)))
+	testing.expect_value(t, s.waits, DISPOSE_TRIES)
+	testing.expect_value(t, half.live, c.int(0))
+	testing.expect_value(t, half.retained, second)
+	testing.expect_value(t, half.busy, u32(1))
+	testing.expect(t, !r.bad && !s.bad)
+}
+
+@(test)
+a_refused_setup_leaves_nothing_to_dereference :: proc(t: ^testing.T) {
 	slot: Trust_Slot
 	fx: Fx
 	ctl: Ctl
-	h, st := open_slot(t, &ctl, &slot, &fx)
+	h, st, status := bind_slot(&ctl, &slot, &fx, REFUSING)
+	testing.expect_value(t, status, Open_Status.Allocation)
+	testing.expect(t, h == nil && st == nil)
+	testing.expect_value(t, sync.atomic_load(&fx.launches), 0)
+	testing.expect_value(t, slot.busy, u32(0))
+}
+
+@(test)
+a_refused_worker_thread_leaves_the_slot_idle :: proc(t: ^testing.T) {
+	@(static) slot: Trust_Slot
+	fx: Fx
+	defer dispose_slot(t, &slot) // in case the refusal does not hold
+	ctl: Ctl
+	h, _, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
 	defer release(&h)
-	testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Ok)
+	old := context.allocator
+	context.allocator = REFUSING // the thread object is the launch's one allocation
+	status := reserve_guarded(h, LIM)
+	context.allocator = old
+	testing.expect_value(t, status, Reserve_Status.Allocation)
+	testing.expect_value(t, sync.atomic_load(&fx.launches), 0)
+	testing.expect(t, slot.job.thread == nil)
+	expect_clean(t, &slot)
+}
+
+@(test)
+a_delayed_worker_keeps_its_fixture_until_disposal :: proc(t: ^testing.T) {
+	@(static) slot: Trust_Slot
+	fx: Fx
+	defer dispose_slot(t, &slot)
+	ctl := Ctl{cancel_after_ns = 30 * MS_TO_NS}
+	h, _, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
+	defer release(&h)
+	sync.atomic_store(&slot.job.held[.Before_Spawn], 1)
+	if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Cancelled) { return }
+	testing.expect_value(t, probe_slot(&slot, 50 * MS_TO_NS), Verdict.Timed_Out)
+	if !testing.expect(t, sync.atomic_load(&slot.job.state) != JOB_IDLE, "a held worker was disposed of") { return }
+	sync.atomic_store(&slot.job.held[.Before_Spawn], 0)
+	if !expect_disposed(t, &slot, 2000) { return }
+	testing.expect_value(t, sync.atomic_load(&slot.job.state), JOB_IDLE)
+	testing.expect(t, slot.job.thread == nil)
+	testing.expect_value(t, slot.busy, u32(0))
+	testing.expect_value(t, sync.atomic_load(&fx.launches), 0)
+}
+
+// Stands for what the dial does after its claim: only an Ok claim goes on.
+@(private = "file")
+claim_then :: proc(st: ^State, l: http.Limits, continued: ^int) -> Op {
+	op := native_prepare(st, l)
+	if op == .Ok { continued^ += 1 }
+	return op
+}
+
+@(test)
+an_expired_reservation_is_refused_at_the_transfer :: proc(t: ^testing.T) {
+	end := i64(1_000_000)
+	testing.expect(t, !claim_expired(end - 1, end))
+	testing.expect(t, claim_expired(end, end))
+	testing.expect(t, claim_expired(end + 1, end))
+
+	@(static) slot: Trust_Slot
+	fx: Fx
+	defer dispose_slot(t, &slot)
+	ctl: Ctl
+	h, st, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
+	defer release(&h)
+	// The guard cannot take the expired child first.
+	sync.atomic_store(&slot.job.guard_hold, 1)
+	if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Ok) { return }
+	pid, owned := owned_pid(t, &slot)
+	if !owned { return }
+	if !testing.expect(t, st.native.reservation.end_ns > tick_ns()) { return } // only the prepared lifetime is over
+	sync.atomic_store(&slot.job.expire_ns, tick_ns())
+
+	// No dial: without the judgement after the claim this goes on, offline.
+	continued := 0
+	if !testing.expect_value(t, claim_then(st, LIM, &continued), Op.Timeout) { return }
+	testing.expect_value(t, continued, 0)
+	testing.expect_value(t, sync.atomic_load(&slot.job.state), JOB_CLAIMED) // the claim was won
+	testing.expect(t, st.native.reservation.active)
+	if !testing.expect(t, !st.native.reservation.transferred) { return }
+	testing.expect(t, st.native.trust.state == .Empty && st.native.trust.pid == 0)
+	if !testing.expect(t, native_unreserve(st)) { return }
+	testing.expect(t, !native_unreserve(st))
+	testing.expect(t, !st.facts.cleanup_failed)
+	testing.expect(t, gone(&slot, pid))
+	expect_clean(t, &slot)
+
+	sync.atomic_store(&slot.job.guard_hold, 0)
+	next_ctl: Ctl
+	next, next_st, next_ok := open_slot(t, &next_ctl, &slot, &fx)
+	if !next_ok { return }
+	defer release(&next)
+	if !testing.expect_value(t, reserve_guarded(next, LIM), Reserve_Status.Ok) { return }
+	if !testing.expect_value(t, claim_then(next_st, LIM, &continued), Op.Ok) { return }
+	testing.expect_value(t, continued, 1) // the recorder does see a fresh claim
+	native_close(next_st)
+	expect_clean(t, &slot)
+}
+
+@(test)
+reserve_prepares_and_the_dial_only_claims :: proc(t: ^testing.T) {
+	@(static) slot: Trust_Slot
+	fx: Fx
+	defer dispose_slot(t, &slot)
+	ctl: Ctl
+	h, st, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
+	defer release(&h)
+	if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Ok) { return }
 	testing.expect_value(t, sync.atomic_load(&fx.launches), 1)
 	testing.expect_value(t, sync.atomic_load(&slot.job.state), JOB_READY)
-	pid := slot.live
-	testing.expect(t, pid > 0 && st.native.reservation.gen != 0)
+	pid, owned := owned_pid(t, &slot)
+	if !owned { return }
+	testing.expect(t, st.native.reservation.gen != 0)
 
 	// A second reservation of the same session and a second claim are refused.
 	testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Already_Reserved)
-	testing.expect_value(t, native_prepare(st, LIM), Op.Ok)
+	if !testing.expect_value(t, native_prepare(st, LIM), Op.Ok) { return }
 	testing.expect_value(t, native_prepare(st, LIM), Op.Failed)
 	testing.expect_value(t, sync.atomic_load(&fx.launches), 1) // the claim spawned nothing
 	testing.expect(t, st.native.trust.state == .Prepared && st.native.trust.pid == pid)
 
 	native_close(st)
-	testing.expect(t, gone(pid))
+	testing.expect(t, gone(&slot, pid))
 	testing.expect_value(t, slot.busy, u32(0))
 	testing.expect_value(t, sync.atomic_load(&slot.job.state), JOB_IDLE)
 	testing.expect(t, !st.facts.cleanup_failed)
@@ -146,15 +818,17 @@ reserve_prepares_and_the_dial_only_claims :: proc(t: ^testing.T) {
 
 @(test)
 claim_needs_matching_or_tighter_limits :: proc(t: ^testing.T) {
-	slot: Trust_Slot
+	@(static) slot: Trust_Slot
 	fx: Fx
+	defer dispose_slot(t, &slot)
 	ctl: Ctl
-	h, st := open_slot(t, &ctl, &slot, &fx)
+	h, st, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
 	defer release(&h)
-	testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Ok)
+	if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Ok) { return }
 	longer := LIM
 	longer.idle += time.Nanosecond
-	testing.expect_value(t, native_prepare(st, longer), Op.Failed)
+	if !testing.expect_value(t, native_prepare(st, longer), Op.Failed) { return }
 	tighter := LIM
 	tighter.request -= time.Nanosecond
 	testing.expect_value(t, native_prepare(st, tighter), Op.Ok)
@@ -162,123 +836,210 @@ claim_needs_matching_or_tighter_limits :: proc(t: ^testing.T) {
 
 @(test)
 unsafe_limits_are_refused_before_any_launch :: proc(t: ^testing.T) {
-	slot: Trust_Slot
+	@(static) slot: Trust_Slot
 	fx: Fx
+	defer dispose_slot(t, &slot)
 	ctl: Ctl
-	h, _ := open_slot(t, &ctl, &slot, &fx)
+	h, _, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
 	defer release(&h)
 	testing.expect_value(t, reserve_guarded(h, {connect = 11 * time.Second, request = time.Second, idle = time.Second}), Reserve_Status.Invalid_Limits)
 	testing.expect_value(t, sync.atomic_load(&fx.launches), 0)
 	testing.expect_value(t, slot.busy, u32(0))
 }
 
+@(private = "file")
+Admission :: struct {
+	first:        Reserve_Status,
+	second:       Reserve_Status,
+	second_tried: bool,
+	dropped:      bool,
+}
+
+// a reserves, b is tried against the held slot and a drops. Nothing follows a
+// reservation that was not made.
+@(private = "file")
+admit_a_then_b :: proc(a: Handle, sa: ^State, b: Handle) -> (r: Admission) {
+	r.first = reserve_guarded(a, LIM)
+	if r.first != .Ok { return }
+	r.second = reserve_guarded(b, LIM)
+	r.second_tried = true
+	r.dropped = native_unreserve(sa)
+	return
+}
+
 @(test)
 one_slot_admits_one_reservation_and_a_failed_launch_frees_it :: proc(t: ^testing.T) {
-	slot: Trust_Slot
+	@(static) slot: Trust_Slot
 	fx: Fx
+	defer dispose_slot(t, &slot)
 	ctl_a, ctl_b: Ctl
-	a, sa := open_slot(t, &ctl_a, &slot, &fx)
-	b, _ := open_slot(t, &ctl_b, &slot, &fx)
+	a, sa, a_ok := open_slot(t, &ctl_a, &slot, &fx)
+	if !a_ok { return }
 	defer release(&a)
+	b, _, b_ok := open_slot(t, &ctl_b, &slot, &fx)
+	if !b_ok { return }
 	defer release(&b)
-	testing.expect_value(t, reserve_guarded(a, LIM), Reserve_Status.Ok)
-	testing.expect_value(t, reserve_guarded(b, LIM), Reserve_Status.Launch_Failed)
+	r := admit_a_then_b(a, sa, b)
+	if !testing.expect_value(t, r.first, Reserve_Status.Ok) { return }
+	testing.expect_value(t, r.second, Reserve_Status.Launch_Failed)
 	testing.expect_value(t, sync.atomic_load(&fx.launches), 1)
-	testing.expect(t, native_unreserve(sa))
+	if !testing.expect(t, r.dropped) { return }
 	testing.expect_value(t, slot.busy, u32(0))
 
 	fx.fail = true
-	testing.expect_value(t, reserve_guarded(b, LIM), Reserve_Status.Launch_Failed)
+	if !testing.expect_value(t, reserve_guarded(b, LIM), Reserve_Status.Launch_Failed) { return }
 	testing.expect_value(t, slot.busy, u32(0)) // nothing outstanding after the failure
 	testing.expect_value(t, sync.atomic_load(&slot.job.state), JOB_IDLE)
 }
 
 @(test)
+a_refused_first_reservation_stops_the_admission_case :: proc(t: ^testing.T) {
+	@(static) slot: Trust_Slot
+	fx := Fx{fail = true}
+	defer dispose_slot(t, &slot)
+	ctl_a, ctl_b: Ctl
+	a, sa, a_ok := open_slot(t, &ctl_a, &slot, &fx)
+	if !a_ok { return }
+	defer release(&a)
+	b, sb, b_ok := open_slot(t, &ctl_b, &slot, &fx)
+	if !b_ok { return }
+	defer release(&b)
+	r := admit_a_then_b(a, sa, b)
+	testing.expect_value(t, r.first, Reserve_Status.Launch_Failed)
+	testing.expect(t, !r.second_tried && !r.dropped)
+	testing.expect_value(t, sync.atomic_load(&fx.launches), 1)
+	testing.expect(t, !sa.native.reservation.active && !sb.native.reservation.active) // nothing to claim
+	testing.expect_value(t, sync.atomic_load(&slot.job.state), JOB_IDLE)
+}
+
+@(test)
 an_unused_reservation_expires_by_itself :: proc(t: ^testing.T) {
-	slot: Trust_Slot
+	@(static) slot: Trust_Slot
 	fx: Fx
+	defer dispose_slot(t, &slot)
 	ctl: Ctl
-	h, st := open_slot(t, &ctl, &slot, &fx)
+	h, st, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
 	defer release(&h)
-	testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Ok)
-	pid := slot.live
+	if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Ok) { return }
+	pid, owned := owned_pid(t, &slot)
+	if !owned { return }
 	sync.atomic_store(&slot.job.expire_ns, tick_ns() + 30 * MS_TO_NS) // the worker re-reads it every slice
-	for _ in 0 ..< 500 {
-		if sync.atomic_load(&slot.job.done) != 0 { break }
-		_ = c_poll(nil, 0, 2)
-	}
-	testing.expect_value(t, sync.atomic_load(&slot.job.state), JOB_ENDED)
-	testing.expect(t, gone(pid))
+	if !testing.expect(t, await_guard(&slot, SECOND_NS), "the guard did not drain the child") { return }
+	testing.expect(t, gone(&slot, pid))
 	testing.expect_value(t, native_prepare(st, LIM), Op.Failed) // a late claim cannot win
-	testing.expect(t, reservation_drop(st))
+	if !testing.expect(t, reservation_drop(st)) { return }
 	testing.expect_value(t, slot.busy, u32(0))
 }
 
 @(test)
-release_drains_within_the_cleanup_budget :: proc(t: ^testing.T) {
-	slot: Trust_Slot
+a_held_guard_is_never_waited_behind :: proc(t: ^testing.T) {
+	@(static) slot: Trust_Slot
 	fx: Fx
+	defer dispose_slot(t, &slot)
 	ctl: Ctl
-	h, st := open_slot(t, &ctl, &slot, &fx)
+	h, st, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
 	defer release(&h)
-	testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Ok)
-	pid := slot.live
-	testing.expect(t, native_unreserve(st))
-	testing.expect(t, slot.timing.return_ns - slot.timing.detect_ns <= TRUST_CLEANUP_NS)
-	testing.expect(t, slot.timing.reap_ns >= slot.timing.kill_ns && slot.timing.kill_ns >= slot.timing.detect_ns)
-	testing.expect(t, gone(pid))
+	sync.atomic_store(&slot.job.guard_hold, 1)
+	if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Ok) { return }
+	pid, owned := owned_pid(t, &slot)
+	if !owned { return }
+	sync.atomic_store(&slot.job.expire_ns, tick_ns() + 30 * MS_TO_NS)
+	testing.expect(t, !await_guard(&slot, 100 * MS_TO_NS), "a held guard drained the child")
+	echild := [?]c.int{ECHILD}
+	waits := Scripted_Waits{errors = echild[:]}
+	testing.expect(t, !gone_after(&slot, pid, scripted_wait, &waits))
+	testing.expect_value(t, waits.calls, 0) // the slot still owns the PID
+
+	sync.atomic_store(&slot.job.guard_hold, 0)
+	if !testing.expect(t, await_guard(&slot, 2 * SECOND_NS), "the guard did not drain the child") { return }
+	testing.expect(t, gone(&slot, pid))
+	testing.expect(t, reservation_drop(st))
+}
+
+@(test)
+release_drains_within_the_cleanup_budget :: proc(t: ^testing.T) {
+	@(static) slot: Trust_Slot
+	fx: Fx
+	defer dispose_slot(t, &slot)
+	ctl: Ctl
+	h, st, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
+	defer release(&h)
+	if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Ok) { return }
+	pid, owned := owned_pid(t, &slot)
+	if !owned { return }
+	if !testing.expect(t, native_unreserve(st)) { return }
+	tm := timing_of(&slot)
+	testing.expect(t, tm.return_ns - tm.detect_ns <= TRUST_CLEANUP_NS)
+	testing.expect(t, tm.reap_ns >= tm.kill_ns && tm.kill_ns >= tm.detect_ns)
+	testing.expect(t, gone(&slot, pid))
 	testing.expect_value(t, slot.busy, u32(0))
 	testing.expect(t, !native_unreserve(st)) // a second release finds nothing
 }
 
 @(test)
 stop_before_the_pid_exists_misses_the_bound_and_stays_supervised :: proc(t: ^testing.T) {
-	slot: Trust_Slot
+	@(static) slot: Trust_Slot
 	fx: Fx
+	defer dispose_slot(t, &slot)
 	ctl := Ctl{cancel_after_ns = 30 * MS_TO_NS}
-	h, st := open_slot(t, &ctl, &slot, &fx)
+	h, st, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
 	defer release(&h)
 	slot.barrier_ms[.Before_Spawn] = 400 // a controlled stand-in for a blocked spawn
-	testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Cancelled)
-	span := slot.timing.return_ns - slot.timing.detect_ns
+	if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Cancelled) { return }
+	tm := timing_of(&slot) // the worker still runs
+	span := tm.return_ns - tm.detect_ns
 	testing.expect(t, span >= TRUST_CLEANUP_NS && span < TRUST_CLEANUP_NS + 100 * MS_TO_NS)
 	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1)) // a miss is never success
 	testing.expect(t, st.facts.cleanup_failed)
-	testing.expect_value(t, slot.busy, u32(1)) // the slot keeps the worker
+	testing.expect_value(t, sync.atomic_load(&slot.busy), u32(1)) // the slot keeps the worker
 	testing.expect(t, !trust_slot_reap(&slot))
-	testing.expect(t, supervise_until_free(&slot, 2000))
+	if !expect_disposed(t, &slot, 2000) { return }
 	testing.expect_value(t, sync.atomic_load(&fx.launches), 0) // a late worker never spawns
 	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1))
 }
 
 @(test)
 stop_after_the_pid_exists_reaps_it_even_when_the_worker_is_blocked :: proc(t: ^testing.T) {
-	slot: Trust_Slot
+	@(static) slot: Trust_Slot
 	fx: Fx
+	defer dispose_slot(t, &slot)
 	ctl := Ctl{cancel_after_ns = 30 * MS_TO_NS}
-	h, _ := open_slot(t, &ctl, &slot, &fx)
+	h, _, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
 	defer release(&h)
 	slot.barrier_ms[.After_Spawn] = 400
-	testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Cancelled)
+	if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Cancelled) { return }
 	testing.expect_value(t, sync.atomic_load(&fx.launches), 1)
-	testing.expect(t, slot.timing.reap_ns > 0 && slot.timing.reap_ns - slot.timing.detect_ns <= TRUST_CLEANUP_NS)
+	tm := timing_of(&slot)
+	testing.expect(t, tm.reap_ns > 0 && tm.reap_ns - tm.detect_ns <= TRUST_CLEANUP_NS)
 	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1)) // the worker missed the bound
-	testing.expect_value(t, slot.live, c.int(0))
-	testing.expect(t, supervise_until_free(&slot, 2000))
+	sync.mutex_lock(&slot.mu)
+	live := slot.live
+	sync.mutex_unlock(&slot.mu)
+	testing.expect_value(t, live, c.int(0))
+	expect_disposed(t, &slot, 2000)
 }
 
 @(test)
 a_prompt_stop_during_startup_drains_cleanly :: proc(t: ^testing.T) {
-	slot: Trust_Slot
+	@(static) slot: Trust_Slot
 	fx: Fx
+	defer dispose_slot(t, &slot)
 	ctl := Ctl{cancel_after_ns = 30 * MS_TO_NS}
-	h, _ := open_slot(t, &ctl, &slot, &fx)
+	h, _, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
 	defer release(&h)
 	slot.barrier_ms[.After_Spawn] = 60 // shorter than the budget
-	testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Cancelled)
-	testing.expect(t, slot.timing.return_ns - slot.timing.detect_ns <= TRUST_CLEANUP_NS + 20 * MS_TO_NS)
+	if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Cancelled) { return }
+	tm := timing_of(&slot)
+	testing.expect(t, tm.return_ns - tm.detect_ns <= TRUST_CLEANUP_NS + 20 * MS_TO_NS)
 	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(0))
-	testing.expect_value(t, slot.busy, u32(0))
+	testing.expect_value(t, sync.atomic_load(&slot.busy), u32(0))
 }
 
 // Detection, invalidation, kill and reap in order, within one cleanup budget.
@@ -293,45 +1054,45 @@ expect_drain_order :: proc(t: ^testing.T, tm: Launch_Timing, loc := #caller_loca
 
 @(test)
 a_guard_expiry_keeps_its_detection_through_a_later_release :: proc(t: ^testing.T) {
-	slot: Trust_Slot
+	@(static) slot: Trust_Slot
 	fx: Fx
+	defer dispose_slot(t, &slot)
 	ctl: Ctl
-	h, st := open_slot(t, &ctl, &slot, &fx)
+	h, st, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
 	defer release(&h)
-	testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Ok)
-	pid := slot.live
+	if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Ok) { return }
+	pid, owned := owned_pid(t, &slot)
+	if !owned { return }
 	sync.atomic_store(&slot.job.expire_ns, tick_ns() + 30 * MS_TO_NS)
-	for _ in 0 ..< 500 {
-		if sync.atomic_load(&slot.job.done) != 0 { break }
-		_ = c_poll(nil, 0, 2)
-	}
-	if !testing.expect(t, sync.atomic_load(&slot.job.done) != 0, "the guard did not finish") { return }
-	sync.mutex_lock(&slot.mu)
-	worker := slot.timing
-	sync.mutex_unlock(&slot.mu)
-	testing.expect(t, native_unreserve(st))
-	expect_drain_order(t, slot.timing)
-	testing.expect_value(t, slot.timing.detect_ns, worker.detect_ns)
-	testing.expect_value(t, slot.timing.invalidate_ns, worker.invalidate_ns)
-	testing.expect(t, slot.timing.worker_done_ns >= slot.timing.detect_ns)
-	testing.expect(t, slot.timing.return_ns >= slot.timing.detect_ns)
-	testing.expect(t, gone(pid))
+	if !testing.expect(t, await_guard(&slot, SECOND_NS), "the guard did not drain the child") { return }
+	worker := timing_of(&slot)
+	if !testing.expect(t, native_unreserve(st)) { return }
+	tm := timing_of(&slot)
+	expect_drain_order(t, tm)
+	testing.expect_value(t, tm.detect_ns, worker.detect_ns)
+	testing.expect_value(t, tm.invalidate_ns, worker.invalidate_ns)
+	testing.expect(t, tm.worker_done_ns >= tm.detect_ns)
+	testing.expect(t, tm.return_ns >= tm.detect_ns)
+	testing.expect(t, gone(&slot, pid))
 	expect_clean(t, &slot)
 }
 
 @(test)
 a_startup_failure_keeps_the_worker_detection :: proc(t: ^testing.T) {
-	slot: Trust_Slot
+	@(static) slot: Trust_Slot
 	fx: Fx
+	defer dispose_slot(t, &slot)
 	ctl: Ctl
-	h, st := open_slot(t, &ctl, &slot, &fx)
+	h, st, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
 	defer release(&h)
 	// The stand-in closes its channel end and stays alive, so the exchange fails
 	// with a live child and the owner only learns of it from the finished worker.
 	st.native.reservation.seam_exchange = true
-	testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Launch_Failed)
+	if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Launch_Failed) { return }
 	testing.expect_value(t, sync.atomic_load(&fx.launches), 1)
-	tm := slot.timing
+	tm := timing_of(&slot)
 	expect_drain_order(t, tm)
 	// An owner detection would be later than the finished worker.
 	testing.expect(t, tm.detect_ns <= tm.worker_done_ns)
@@ -343,14 +1104,16 @@ a_startup_failure_keeps_the_worker_detection :: proc(t: ^testing.T) {
 
 @(test)
 an_owner_stop_keeps_its_detection_through_the_worker_drain :: proc(t: ^testing.T) {
-	slot: Trust_Slot
+	@(static) slot: Trust_Slot
 	fx: Fx
+	defer dispose_slot(t, &slot)
 	ctl := Ctl{cancel_spawned = &slot}
-	h, _ := open_slot(t, &ctl, &slot, &fx)
+	h, _, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
 	defer release(&h)
 	slot.barrier_ms[.After_Spawn] = 60 // the worker detects only after the owner drained
-	testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Cancelled)
-	tm := slot.timing
+	if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Cancelled) { return }
+	tm := timing_of(&slot)
 	expect_drain_order(t, tm)
 	testing.expect(t, tm.invalidate_ns <= tm.kill_ns)
 	testing.expect(t, tm.reap_ns <= tm.worker_done_ns)
@@ -374,7 +1137,7 @@ generation_exhaustion_refuses_for_good :: proc(t: ^testing.T) {
 a_lost_pid_poisons_the_slot_and_is_never_signaled :: proc(t: ^testing.T) {
 	// PID 1 is not our child: the exact wait reports ECHILD, which must not
 	// count as a reap. The wait precedes any signal, so nothing is sent.
-	slot: Trust_Slot
+	@(static) slot: Trust_Slot
 	slot.busy = 1
 	slot.retained = 1
 	testing.expect(t, !trust_slot_reap(&slot))
@@ -385,8 +1148,10 @@ a_lost_pid_poisons_the_slot_and_is_never_signaled :: proc(t: ^testing.T) {
 	trust_child_init(&ch)
 	testing.expect_value(t, trust_prepare(&slot, &ch, nil, nil), Op.Failed)
 	fx: Fx
+	defer dispose_slot(t, &slot)
 	ctl: Ctl
-	h, _ := open_slot(t, &ctl, &slot, &fx)
+	h, _, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
 	defer release(&h)
 	testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Launch_Failed)
 	testing.expect_value(t, sync.atomic_load(&fx.launches), 0)
@@ -394,79 +1159,192 @@ a_lost_pid_poisons_the_slot_and_is_never_signaled :: proc(t: ^testing.T) {
 
 @(test)
 reentry_from_a_control_callback_is_refused :: proc(t: ^testing.T) {
-	slot: Trust_Slot
+	@(static) slot: Trust_Slot
 	fx: Fx
+	defer dispose_slot(t, &slot)
 	ctl := Ctl{probe_reserve = true}
-	h, st := open_slot(t, &ctl, &slot, &fx)
+	h, st, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
 	defer release(&h)
-	_ = st
-	testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Ok)
+	if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Ok) { return }
 	testing.expect_value(t, ctl.reentered, Reserve_Status.Reentry)
 	testing.expect(t, st.facts.reentry)
 	testing.expect_value(t, sync.atomic_load(&fx.launches), 1)
 }
 
+// A meeting that a failed or late party leaves: everyone who waits for the rest
+// sees the abort, so no thread waits for one that will not come.
 @(private = "file")
-Racer :: struct {
-	slot:     ^Trust_Slot,
-	fx:       ^Fx,
-	status:   Reserve_Status,
-	finished: ^int, // atomic count of contenders past their reserve call
+Meet :: struct {
+	arrived: int, // atomic
+	abort:   u32, // atomic
 }
 
 @(private = "file")
-race :: proc(th: ^thread.Thread) {
-	r := (^Racer)(th.data)
-	ctl: Ctl
-	h, status := open(.OpenAi, "", Control{ctx = &ctl, cancelled = c_cancelled, revoked = c_revoked, now_ms = c_now, end_ms = 120_000})
-	if status != .Ok { return }
-	st := state_of(rawptr(h))
-	st.native.slot = r.slot
-	st.native.launch = seam
-	st.native.launch_ctx = r.fx
-	r.status = reserve_guarded(h, LIM)
-	// Hold the reservation until every contender has finished, then release.
-	sync.atomic_add(r.finished, 1)
-	for sync.atomic_load(r.finished) < 4 { _ = c_poll(nil, 0, 1) }
-	release(&h)
+MEET_NS :: 30 * SECOND_NS
+
+@(private = "file")
+meet :: proc(m: ^Meet, parties: int) -> bool {
+	sync.atomic_add(&m.arrived, 1)
+	end := tick_ns() + MEET_NS
+	for sync.atomic_load(&m.arrived) < parties {
+		if sync.atomic_load(&m.abort) != 0 || tick_ns() >= end {
+			sync.atomic_store(&m.abort, 1)
+			return false
+		}
+		_ = c_poll(nil, 0, 1)
+	}
+	return true
+}
+
+@(private = "file")
+RACERS :: 4
+
+@(private = "file")
+Racer :: struct {
+	status: Reserve_Status,
+	tried:  bool, // a zeroed status reads as Ok
+	met:    bool,
+	pid:    c.int, // the child its cancel saw
+}
+
+@(private = "file")
+Racer_Job :: struct {
+	slot:          ^Trust_Slot,
+	fx:            ^Fx,
+	meet:          ^Meet,
+	out:           ^Racer, // written by this racer, read after its join
+	refuse:        bool, // the injected open failure
+	stop_on_spawn: bool, // cancels once the slot owns a child
+}
+
+@(private = "file")
+race :: proc(job: Racer_Job) {
+	ctl := Ctl{cancel_spawned = job.slot if job.stop_on_spawn else nil}
+	h, _, status := bind_slot(&ctl, job.slot, job.fx, REFUSING if job.refuse else context.allocator)
+	if status != .Ok {
+		sync.atomic_store(&job.meet.abort, 1)
+		return
+	}
+	defer release(&h)
+	job.out.status = reserve_guarded(h, LIM)
+	job.out.tried = true
+	job.out.pid = ctl.spawned_pid
+	// The winner holds the reservation until every contender has finished.
+	job.out.met = meet(job.meet, RACERS)
+}
+
+// Races four reservations of one slot. A refused position is 1-based, zero for
+// none. set_up is true only when every racer started, opened and met the rest.
+@(private = "file")
+run_race :: proc(slot: ^Trust_Slot, fx: ^Fx, refuse_thread, refuse_open: int, stop_on_spawn := false) -> (won: int, set_up: bool, racers: [RACERS]Racer) {
+	threads: [RACERS]^thread.Thread
+	m: Meet
+	for i in 0 ..< RACERS {
+		old := context.allocator
+		if refuse_thread == i + 1 { context.allocator = REFUSING }
+		// lifetime: slot and fx are the caller's, m and racers[i] are this frame's. All are
+		// used only until the join below.
+		threads[i] = thread.create_and_start_with_poly_data(Racer_Job{slot = slot, fx = fx, meet = &m, out = &racers[i], refuse = refuse_open == i + 1, stop_on_spawn = stop_on_spawn}, race)
+		context.allocator = old
+		if threads[i] == nil {
+			sync.atomic_store(&m.abort, 1)
+			break
+		}
+	}
+	for th in threads {
+		if th != nil { thread.destroy(th) }
+	}
+	set_up = true
+	for r in racers {
+		if r.tried && r.status == .Ok { won += 1 }
+		set_up &&= r.met
+	}
+	return
 }
 
 @(test)
 simultaneous_reservations_admit_exactly_one :: proc(t: ^testing.T) {
-	slot: Trust_Slot
+	@(static) slot: Trust_Slot
 	fx: Fx
-	racers: [4]Racer
-	threads: [4]^thread.Thread
-	finished: int
-	for i in 0 ..< len(racers) {
-		racers[i] = Racer{slot = &slot, fx = &fx, status = .Unsupported, finished = &finished}
-		threads[i] = thread.create(race)
-		threads[i].data = &racers[i]
-		thread.start(threads[i])
-	}
-	for th in threads {
-		thread.join(th)
-		thread.destroy(th)
-	}
-	won := 0
-	for r in racers {
-		if r.status == .Ok { won += 1 }
-	}
+	defer dispose_slot(t, &slot)
+	won, set_up, _ := run_race(&slot, &fx, 0, 0)
+	testing.expect(t, set_up, "a contender did not take part")
 	testing.expect_value(t, won, 1)
 	testing.expect_value(t, sync.atomic_load(&fx.launches), 1)
 	expect_clean(t, &slot)
 }
 
-// Nothing outstanding and nothing latched.
+@(test)
+a_refused_contender_strands_nobody :: proc(t: ^testing.T) {
+	@(static) slots: [RACERS]Trust_Slot
+	for position in 1 ..= RACERS {
+		row := &slots[position - 1]
+		fx: Fx
+		defer dispose_slot(t, row)
+		began := tick_ns()
+		_, set_up, _ := run_race(row, &fx, position, 0)
+		testing.expect(t, !set_up, "a refused thread went unreported")
+		testing.expect(t, tick_ns() - began < MEET_NS, "a peer waited out the meeting")
+		expect_clean(t, row)
+	}
+	@(static) slot: Trust_Slot
+	fx: Fx
+	defer dispose_slot(t, &slot)
+	began := tick_ns()
+	_, set_up, _ := run_race(&slot, &fx, 0, 2)
+	testing.expect(t, !set_up, "a refused open went unreported")
+	testing.expect(t, tick_ns() - began < MEET_NS, "a peer waited out the meeting")
+	expect_clean(t, &slot)
+}
+
+// The first racer's worker is held with its child spawned and the second thread
+// is refused, so the frame is left with a retained launch.
+@(test)
+a_partial_race_leaves_a_retained_worker_that_is_finished :: proc(t: ^testing.T) {
+	@(static) slot: Trust_Slot
+	fx: Fx
+	defer dispose_slot(t, &slot)
+	sync.atomic_store(&slot.job.held[.After_Spawn], 1)
+	won, set_up, racers := run_race(&slot, &fx, 2, 0, stop_on_spawn = true)
+	testing.expect(t, !set_up, "a refused thread went unreported")
+	testing.expect_value(t, won, 0)
+	first := racers[0]
+	if !testing.expect(t, first.tried && first.pid > 0, "no child was published") { return }
+	testing.expect_value(t, first.status, Reserve_Status.Cancelled)
+	sync.mutex_lock(&slot.mu)
+	retained := slot.job_retained
+	sync.mutex_unlock(&slot.mu)
+	if !testing.expect(t, retained, "the launch was not retained") { return }
+	testing.expect_value(t, probe_slot(&slot, 50 * MS_TO_NS), Verdict.Timed_Out)
+
+	sync.atomic_store(&slot.job.held[.After_Spawn], 0)
+	if !expect_disposed(t, &slot, 2000) { return }
+	testing.expect(t, gone(&slot, first.pid))
+	testing.expect(t, slot.job.thread == nil)
+	testing.expect_value(t, sync.atomic_load(&slot.job.state), JOB_IDLE)
+	testing.expect_value(t, slot.job_retained, false)
+	testing.expect_value(t, slot.retained, c.int(0))
+	testing.expect_value(t, slot.busy, u32(0))
+	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1))
+}
+
+// Nothing outstanding and nothing latched, read under the slot mutex.
 @(private = "file")
 expect_clean :: proc(t: ^testing.T, slot: ^Trust_Slot, loc := #caller_location) {
-	testing.expect_value(t, sync.atomic_load(&slot.poisoned), u32(0), loc = loc)
-	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(0), loc = loc)
-	testing.expect_value(t, slot.live, c.int(0), loc = loc)
-	testing.expect_value(t, slot.retained, c.int(0), loc = loc)
-	testing.expect_value(t, sync.atomic_load(&slot.job.state), JOB_IDLE, loc = loc)
-	testing.expect_value(t, slot.job_retained, false, loc = loc)
-	testing.expect_value(t, sync.atomic_load(&slot.busy), u32(0), loc = loc)
+	sync.mutex_lock(&slot.mu)
+	poisoned, violation := sync.atomic_load(&slot.poisoned), sync.atomic_load(&slot.violation)
+	live, retained := slot.live, slot.retained
+	state, job_retained := sync.atomic_load(&slot.job.state), slot.job_retained
+	busy := sync.atomic_load(&slot.busy)
+	sync.mutex_unlock(&slot.mu)
+	testing.expect_value(t, poisoned, u32(0), loc = loc)
+	testing.expect_value(t, violation, u32(0), loc = loc)
+	testing.expect_value(t, live, c.int(0), loc = loc)
+	testing.expect_value(t, retained, c.int(0), loc = loc)
+	testing.expect_value(t, state, JOB_IDLE, loc = loc)
+	testing.expect_value(t, job_retained, false, loc = loc)
+	testing.expect_value(t, busy, u32(0), loc = loc)
 }
 
 // A stand-in child that exits without ever answering the startup exchange.
@@ -482,15 +1360,17 @@ exit_seam :: proc(ctx: rawptr, child_fd, parent_fd: c.int) -> (c.int, bool) {
 
 @(test)
 an_early_child_exit_fails_the_reservation_at_once :: proc(t: ^testing.T) {
-	slot: Trust_Slot
+	@(static) slot: Trust_Slot
 	fx: Fx
+	defer dispose_slot(t, &slot)
 	ctl: Ctl
-	h, st := open_slot(t, &ctl, &slot, &fx)
+	h, st, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
 	defer release(&h)
 	st.native.launch = exit_seam
 	st.native.reservation.seam_exchange = true
 	began := tick_ns()
-	testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Launch_Failed)
+	if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Launch_Failed) { return }
 	testing.expect(t, tick_ns() - began < 2 * SECOND_NS, "the parent still held the child end")
 	expect_clean(t, &slot)
 }
@@ -498,70 +1378,92 @@ an_early_child_exit_fails_the_reservation_at_once :: proc(t: ^testing.T) {
 @(test)
 release_racing_the_guard_drains_exactly_once :: proc(t: ^testing.T) {
 	fx: Fx
-	for i in 0 ..< 48 {
-		slot: Trust_Slot
+	@(static) raced: [48]Trust_Slot
+	for i in 0 ..< len(raced) {
+		slot := &raced[i]
+		defer dispose_slot(t, slot)
 		ctl: Ctl
-		h, st := open_slot(t, &ctl, &slot, &fx)
-		testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Ok)
+		h, st, ok := open_slot(t, &ctl, slot, &fx)
+		if !ok { return }
+		defer release(&h)
+		if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Ok) { return }
 		// The guard expires around the time the owner releases.
 		sync.atomic_store(&slot.job.expire_ns, tick_ns() + i64(i % 8) * MS_TO_NS)
 		_ = c_poll(nil, 0, c.int(i % 7))
-		testing.expect(t, native_unreserve(st))
-		expect_clean(t, &slot)
-		release(&h)
+		if !testing.expect(t, native_unreserve(st)) { return }
+		expect_clean(t, slot)
 	}
-	for _ in 0 ..< 8 { // the worker fails after the spawn and drains by itself
-		slot: Trust_Slot
+	@(static) failed: [8]Trust_Slot
+	for i in 0 ..< len(failed) { // the worker fails after the spawn and drains by itself
+		slot := &failed[i]
+		defer dispose_slot(t, slot)
 		ctl: Ctl
-		h, st := open_slot(t, &ctl, &slot, &fx)
+		h, st, ok := open_slot(t, &ctl, slot, &fx)
+		if !ok { return }
+		defer release(&h)
 		st.native.launch = exit_seam
 		st.native.reservation.seam_exchange = true
-		testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Launch_Failed)
-		expect_clean(t, &slot)
-		release(&h)
+		if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Launch_Failed) { return }
+		expect_clean(t, slot)
 	}
 }
 
 @(private = "file")
-Drainer :: struct {
-	slot:    ^Trust_Slot,
-	arrived: ^int, // atomic
-	ok:      bool,
+Drainer_Job :: struct {
+	slot: ^Trust_Slot,
+	meet: ^Meet,
+	ok:   ^bool, // written by this drainer, read after its join
 }
 
 @(private = "file")
-drain_together :: proc(th: ^thread.Thread) {
-	d := (^Drainer)(th.data)
-	sync.atomic_add(d.arrived, 1)
-	for sync.atomic_load(d.arrived) < 2 {}
-	d.ok = slot_drain_live(d.slot, tick_ns() + 2 * SECOND_NS)
+drain_together :: proc(job: Drainer_Job) {
+	if !meet(job.meet, 2) { return }
+	job.ok^ = slot_drain_live(job.slot, tick_ns() + 2 * SECOND_NS)
+}
+
+// Two drainers of the child the slot owns. set_up is false when one did not
+// start. The child is drained on every exit, and drained says that succeeded.
+@(private = "file")
+run_drainers :: proc(slot: ^Trust_Slot, refuse_thread: int) -> (ok: [2]bool, set_up, drained: bool) {
+	threads: [2]^thread.Thread
+	m: Meet
+	set_up = true
+	for i in 0 ..< len(threads) {
+		old := context.allocator
+		if refuse_thread == i + 1 { context.allocator = REFUSING }
+		// lifetime: slot is the caller's, m and ok are this frame's, joined below.
+		threads[i] = thread.create_and_start_with_poly_data(Drainer_Job{slot = slot, meet = &m, ok = &ok[i]}, drain_together)
+		context.allocator = old
+		if threads[i] == nil {
+			sync.atomic_store(&m.abort, 1)
+			set_up = false
+			break
+		}
+	}
+	for th in threads {
+		if th != nil { thread.destroy(th) }
+	}
+	drained = slot_drain_live(slot, tick_ns() + 2 * SECOND_NS) // nothing is left when both ran
+	return
 }
 
 @(test)
 two_drainers_of_one_child_never_poison_the_slot :: proc(t: ^testing.T) {
 	fx: Fx
-	for _ in 0 ..< 64 {
-		slot: Trust_Slot
-		pid, ok := seam(&fx, -1, -1)
-		testing.expect(t, ok)
-		slot.busy = 1
-		slot.live = pid
-		arrived: int
-		drainers: [2]Drainer
-		threads: [2]^thread.Thread
-		for i in 0 ..< len(drainers) {
-			drainers[i] = Drainer{slot = &slot, arrived = &arrived}
-			threads[i] = thread.create(drain_together)
-			threads[i].data = &drainers[i]
-			thread.start(threads[i])
-		}
-		for th in threads {
-			thread.join(th)
-			thread.destroy(th)
-		}
-		testing.expect(t, drainers[0].ok && drainers[1].ok)
-		testing.expect(t, slot_try_free(&slot))
-		expect_clean(t, &slot)
+	@(static) slots: [66]Trust_Slot
+	for i in 0 ..< len(slots) {
+		slot := &slots[i]
+		defer dispose_slot(t, slot)
+		pid, acquired := acquire_child(slot, &fx, .Live)
+		if !testing.expect(t, acquired, "no stand-in child") { return }
+		refused := i - 63 // the last two rows refuse the first and the second drainer
+		ok, set_up, drained := run_drainers(slot, refused)
+		testing.expect_value(t, set_up, refused <= 0)
+		if set_up { testing.expect(t, ok[0] && ok[1]) }
+		if !testing.expect(t, drained) { return }
+		testing.expect(t, gone(slot, pid))
+		if !testing.expect(t, slot_try_free(slot)) { return }
+		expect_clean(t, slot)
 	}
 }
 
@@ -596,27 +1498,28 @@ an_aborted_job_stays_with_its_active_owner :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
-Contender :: struct {
+Contender_Job :: struct {
 	slot:     ^Trust_Slot,
 	launches: ^int, // the owner's launch count, atomic
-	fx:       Fx,
-	stop:     u32, // atomic
+	fx:       ^Fx,
+	meet:     ^Meet,
+	stop:     ^u32, // atomic
 }
 
 @(private = "file")
-contend :: proc(th: ^thread.Thread) {
-	x := (^Contender)(th.data)
+contend :: proc(job: Contender_Job) {
 	ctl: Ctl
-	h, status := open(.OpenAi, "", Control{ctx = &ctl, cancelled = c_cancelled, revoked = c_revoked, now_ms = c_now, end_ms = 120_000})
-	if status != .Ok { return }
+	h, st, status := bind_slot(&ctl, job.slot, job.fx, context.allocator)
+	if status != .Ok {
+		sync.atomic_store(&job.meet.abort, 1)
+		return
+	}
 	defer release(&h)
-	st := state_of(rawptr(h))
-	st.native.slot = x.slot
-	st.native.launch = seam
-	st.native.launch_ctx = &x.fx
-	for sync.atomic_load(&x.stop) == 0 {
-		if sync.atomic_load(x.launches) > 0 {
-			_ = trust_slot_reap(x.slot)
+	if !meet(job.meet, 2) { return }
+	end := tick_ns() + MEET_NS
+	for sync.atomic_load(job.stop) == 0 && tick_ns() < end {
+		if sync.atomic_load(job.launches) > 0 {
+			_ = trust_slot_reap(job.slot)
 			if reserve_guarded(h, LIM) == .Ok { _ = native_unreserve(st) }
 		}
 		_ = c_poll(nil, 0, 1)
@@ -625,54 +1528,62 @@ contend :: proc(th: ^thread.Thread) {
 
 @(test)
 contenders_during_an_owner_drain_take_nothing :: proc(t: ^testing.T) {
-	slot: Trust_Slot
-	fx: Fx
+	@(static) slot: Trust_Slot
+	fx, other: Fx
+	defer dispose_slot(t, &slot)
 	ctl := Ctl{cancel_after_ns = 30 * MS_TO_NS}
-	h, _ := open_slot(t, &ctl, &slot, &fx)
+	h, _, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
 	defer release(&h)
 	slot.barrier_ms[.After_Spawn] = 60
-	x := Contender{slot = &slot, launches = &fx.launches}
-	th := thread.create(contend)
-	th.data = &x
-	thread.start(th)
-	testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Cancelled)
-	sync.atomic_store(&x.stop, 1)
-	thread.join(th)
+	m: Meet
+	stop: u32
+	// lifetime: every pointer of the job is in this frame and the thread is joined here.
+	th := thread.create_and_start_with_poly_data(Contender_Job{slot = &slot, launches = &fx.launches, fx = &other, meet = &m, stop = &stop}, contend)
+	if !testing.expect(t, th != nil) { return }
+	if testing.expect(t, meet(&m, 2), "the contender did not open") {
+		ctl.began = tick_ns() // the cancel counts from the reservation, not from the meeting
+		testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Cancelled)
+	}
+	sync.atomic_store(&stop, 1)
 	thread.destroy(th)
 	expect_clean(t, &slot)
 }
 
 @(private = "file")
-Held_Worker :: struct {
+Held_Job :: struct {
 	job:    ^Launch_Job,
-	finish: u32, // atomic
+	finish: ^u32, // atomic
 }
 
 @(private = "file")
-held_worker :: proc(th: ^thread.Thread) {
-	w := (^Held_Worker)(th.data)
-	for sync.atomic_load(&w.finish) == 0 { _ = c_poll(nil, 0, 1) }
+held_worker :: proc(w: Held_Job) {
+	end := tick_ns() + MEET_NS
+	for sync.atomic_load(w.finish) == 0 && tick_ns() < end { _ = c_poll(nil, 0, 1) }
 	sync.atomic_store(&w.job.done, 1)
 }
 
 @(test)
 a_missed_teardown_join_is_recovered_by_the_supervisor :: proc(t: ^testing.T) {
-	slot: Trust_Slot
+	@(static) slot: Trust_Slot
 	slot.busy = 1
 	slot.job.state = JOB_CLAIMED
 	slot.job.sock = -1
-	w := Held_Worker{job = &slot.job}
-	slot.job.thread = thread.create(held_worker)
-	slot.job.thread.data = &w
-	thread.start(slot.job.thread)
+	finish: u32
+	defer dispose_slot(t, &slot)
+	defer sync.atomic_store(&finish, 1) // runs first, so the join below it ends
+	// lifetime: slot is static and finish is in this frame, which returns only
+	// after the supervisor or the deferred cleanup joined the worker.
+	slot.job.thread = thread.create_and_start_with_poly_data(Held_Job{job = &slot.job, finish = &finish}, held_worker)
+	if !testing.expect(t, slot.job.thread != nil) { return }
 	ch := Trust_Child{state = .Claimed, fd = -1, cleanup_ok = true}
-	testing.expect(t, !trust_teardown(&slot, &ch))
+	if !testing.expect(t, !trust_teardown(&slot, &ch)) { return }
 	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1))
 	testing.expect_value(t, slot.job_retained, true)
 	testing.expect(t, !trust_slot_reap(&slot)) // the worker still runs
 	testing.expect_value(t, slot.busy, u32(1))
-	sync.atomic_store(&w.finish, 1)
-	testing.expect(t, supervise_until_free(&slot, 2000))
+	sync.atomic_store(&finish, 1)
+	if !expect_disposed(t, &slot, 2000) { return }
 	testing.expect_value(t, slot.job_retained, false)
 	testing.expect_value(t, sync.atomic_load(&slot.job.state), JOB_IDLE)
 }
@@ -719,45 +1630,85 @@ helper_environment_accepts_only_the_runtime_encoding_entry :: proc(t: ^testing.T
 	testing.expect(t, !env_ok(good, "DYLD_INSERT_LIBRARIES=/nonexistent"))
 }
 
-@(test)
-a_child_retained_at_the_deadline_latches_and_is_reaped_later :: proc(t: ^testing.T) {
-	fx: Fx
-	slot: Trust_Slot
-	pid, ok := seam(&fx, -1, -1)
-	testing.expect(t, ok)
-	slot.busy = 1
-	slot.live = pid
+// False, having touched and supervised nothing, when no child was forked.
+@(private = "file")
+retained_at_deadline_case :: proc(t: ^testing.T, slot: ^Trust_Slot, fx: ^Fx, probes: ^int) -> bool {
+	pid := acquire_child(slot, fx, .Live) or_return
 	// The exact wait precedes the signal, so an expired deadline always retains.
-	testing.expect(t, !slot_drain_live(&slot, 0))
+	testing.expect(t, !slot_drain_live(slot, 0))
 	testing.expect_value(t, slot.retained, pid)
 	testing.expect_value(t, slot.live, c.int(0))
 	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1))
-	testing.expect(t, !slot_try_free(&slot))
+	testing.expect(t, !slot_try_free(slot))
 	testing.expect_value(t, slot.busy, u32(1))
-	testing.expect(t, supervise_until_free(&slot, 2000))
-	testing.expect(t, gone(pid))
+	testing.expect_value(t, probe_slot(slot, 2 * SECOND_NS, counted_reap, probes), Verdict.Free)
+	testing.expect(t, gone(slot, pid))
 	testing.expect_value(t, slot.retained, c.int(0))
 	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1))
 	testing.expect_value(t, sync.atomic_load(&slot.poisoned), u32(0))
+	return true
+}
+
+@(private = "file")
+live_retained_case :: proc(t: ^testing.T, slot: ^Trust_Slot, fx: ^Fx, probes: ^int) -> bool {
+	pid := acquire_child(slot, fx, .Retained) or_return
+	// The first supervision finds it live, signals it and keeps everything.
+	testing.expect(t, !counted_reap(probes, slot))
+	testing.expect_value(t, slot.retained, pid)
+	testing.expect_value(t, slot.busy, u32(1))
+	testing.expect_value(t, probe_slot(slot, 2 * SECOND_NS, counted_reap, probes), Verdict.Free)
+	testing.expect(t, gone(slot, pid))
+	testing.expect_value(t, slot.busy, u32(0))
+	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1))
+	return true
+}
+
+@(test)
+a_child_retained_at_the_deadline_latches_and_is_reaped_later :: proc(t: ^testing.T) {
+	fx: Fx
+	@(static) slot: Trust_Slot
+	defer dispose_slot(t, &slot)
+	probes: int
+	testing.expect(t, retained_at_deadline_case(t, &slot, &fx, &probes), "no stand-in child")
 }
 
 @(test)
 a_live_retained_child_keeps_the_slot_until_its_reap :: proc(t: ^testing.T) {
 	fx: Fx
+	@(static) slot: Trust_Slot
+	defer dispose_slot(t, &slot)
+	probes: int
+	testing.expect(t, live_retained_case(t, &slot, &fx, &probes), "no stand-in child")
+}
+
+@(test)
+a_refused_fork_publishes_and_supervises_nothing :: proc(t: ^testing.T) {
+	fx := Fx{fail = true}
+	@(static) slots: [2]Trust_Slot
+	for run, i in ([?]proc(t: ^testing.T, slot: ^Trust_Slot, fx: ^Fx, probes: ^int) -> bool{retained_at_deadline_case, live_retained_case}) {
+		slot := &slots[i]
+		defer dispose_slot(t, slot)
+		probes: int
+		testing.expect(t, !run(t, slot, &fx, &probes))
+		testing.expect_value(t, probes, 0)
+		testing.expect_value(t, slot.busy, u32(0))
+		testing.expect_value(t, slot.live, c.int(0))
+		testing.expect_value(t, slot.retained, c.int(0))
+		testing.expect_value(t, slot.violation, u32(0))
+		testing.expect(t, slot.timing.kill_ns == 0 && slot.timing.reap_ns == 0) // no signal and no reap
+	}
+	testing.expect_value(t, sync.atomic_load(&fx.launches), 2)
+}
+
+// Busy with nothing to supervise is reported at once and left as it is.
+@(test)
+a_busy_slot_that_owns_nothing_is_reported_at_once :: proc(t: ^testing.T) {
 	slot: Trust_Slot
-	pid, ok := seam(&fx, -1, -1)
-	testing.expect(t, ok)
 	slot.busy = 1
-	slot.retained = pid
-	slot.violation = 1
-	// The first supervision finds it live, signals it and keeps everything.
-	testing.expect(t, !trust_slot_reap(&slot))
-	testing.expect_value(t, slot.retained, pid)
+	probes: int
+	testing.expect_value(t, probe_slot(&slot, 30 * SECOND_NS, counted_reap, &probes), Verdict.Invalid)
+	testing.expect_value(t, probes, 1)
 	testing.expect_value(t, slot.busy, u32(1))
-	testing.expect(t, supervise_until_free(&slot, 2000))
-	testing.expect(t, gone(pid))
-	testing.expect_value(t, slot.busy, u32(0))
-	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1))
 }
 
 @(test)
@@ -771,6 +1722,234 @@ a_lost_retained_child_poisons_and_latches :: proc(t: ^testing.T) {
 	testing.expect_value(t, sync.atomic_load(&slot.poisoned), u32(1))
 	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1))
 	testing.expect_value(t, slot.busy, u32(1))
+}
+
+// How a lost child meets the job its owner gave up on.
+@(private = "file")
+Loss :: enum u8 {
+	Before_Finish_Then_Supervise, // the worker finishes after the loss
+	Before_Finish_Then_Reserve,   // and a later refused reservation services it
+	After_Finish,                 // the worker had finished when the loss showed
+}
+
+@(private = "file")
+await_worker :: proc(slot: ^Trust_Slot, bound_ns: i64) -> bool {
+	end := tick_ns() + bound_ns
+	for sync.atomic_load(&slot.job.done) == 0 {
+		if tick_ns() >= end { return false }
+		_ = c_poll(nil, 0, 1)
+	}
+	return true
+}
+
+// The synthetic lost PID. It is no child of this process.
+@(private = "file")
+LOST_PID :: c.int(1)
+
+// Where PID 1 may stand in for the child of an abandoned launch without hiding a
+// real one: the owner gave up a job the worker has not handed back, both PID
+// fields are empty, ownership is not lost and this launch recorded its exact
+// reap. Admission resets the timing and an idle drain records no reap, so a zero
+// reap_ns is no evidence. It waits and signals nothing. Caller holds slot.mu.
+@(private = "file")
+sentinel_ready_locked :: proc(slot: ^Trust_Slot, child: c.int) -> bool {
+	return child > 0 && slot.live == 0 && slot.retained == 0 && sync.atomic_load(&slot.poisoned) == 0 &&
+		slot.job_retained && sync.atomic_load(&slot.job.state) != JOB_IDLE && slot.timing.reap_ns > 0
+}
+
+@(private = "file")
+sentinel_ready :: proc(slot: ^Trust_Slot, child: c.int) -> bool {
+	sync.mutex_lock(&slot.mu)
+	defer sync.mutex_unlock(&slot.mu)
+	return sentinel_ready_locked(slot, child)
+}
+
+// Checks and installs in one critical section, so a worker transition between an
+// earlier check and this write cannot be overwritten.
+@(private = "file")
+install_lost_sentinel :: proc(slot: ^Trust_Slot, child: c.int) -> bool {
+	sync.mutex_lock(&slot.mu)
+	defer sync.mutex_unlock(&slot.mu)
+	if !sentinel_ready_locked(slot, child) { return false }
+	slot.retained = LOST_PID
+	return true
+}
+
+// The repeat probe: only on a latched loss with the job handed back and no PID.
+@(private = "file")
+install_repeat_sentinel :: proc(slot: ^Trust_Slot) -> bool {
+	sync.mutex_lock(&slot.mu)
+	defer sync.mutex_unlock(&slot.mu)
+	if slot.live != 0 || slot.retained != 0 || sync.atomic_load(&slot.poisoned) == 0 || sync.atomic_load(&slot.job.state) != JOB_IDLE { return false }
+	slot.retained = LOST_PID
+	return true
+}
+
+// Clears only what the repeat probe installed.
+@(private = "file")
+clear_repeat_sentinel :: proc(slot: ^Trust_Slot) {
+	sync.mutex_lock(&slot.mu)
+	defer sync.mutex_unlock(&slot.mu)
+	if slot.retained == LOST_PID { slot.retained = 0 }
+}
+
+@(private = "file")
+retained_of :: proc(slot: ^Trust_Slot) -> c.int {
+	sync.mutex_lock(&slot.mu)
+	defer sync.mutex_unlock(&slot.mu)
+	return slot.retained
+}
+
+@(private = "file")
+open_fd :: proc(fd: c.int) -> bool { return c_fcntl(fd, F_GETFD, 0) >= 0 }
+
+@(private = "file")
+lost_job_case :: proc(t: ^testing.T, slot: ^Trust_Slot, fx: ^Fx, loss: Loss) {
+	sync.atomic_store(&slot.job.held[.After_Spawn], 1)
+	ctl := Ctl{cancel_spawned = slot}
+	h, _, ok := open_slot(t, &ctl, slot, fx)
+	if !ok { return }
+	defer release(&h)
+	// The worker is held with its socket, so the cancelled owner misses its
+	// bound and leaves the job behind. Its child is drained first.
+	if !testing.expect_value(t, reserve(h, LIM), Reserve_Status.Cancelled) { return }
+	fd := sync.atomic_load(&slot.job.sock)
+	if !testing.expect(t, fd >= 0 && open_fd(fd), "the held worker owns no socket") { return }
+	// The abandoning drain must have reaped the child itself. A diagnostic wait
+	// here would consume that reap. A miss returns with every owner in place for
+	// the deferred release and disposal.
+	if !testing.expect(t, sentinel_ready(slot, ctl.spawned_pid), "the cancelled owner did not reap its child") { return }
+	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1))
+	if loss == .After_Finish {
+		sync.atomic_store(&slot.job.held[.After_Spawn], 0)
+		if !testing.expect(t, await_worker(slot, SECOND_NS)) { return }
+	}
+
+	// PID 1 is not our child: the exact wait reports ECHILD and signals nothing.
+	if !testing.expect(t, install_lost_sentinel(slot, ctl.spawned_pid), "a real owner would be overwritten") { return }
+	testing.expect(t, !trust_slot_reap(slot))
+	testing.expect_value(t, sync.atomic_load(&slot.poisoned), u32(1))
+	testing.expect_value(t, retained_of(slot), c.int(0))
+
+	if loss != .After_Finish {
+		// An active worker is never taken.
+		testing.expect(t, sync.atomic_load(&slot.job.state) != JOB_IDLE)
+		testing.expect(t, open_fd(fd))
+		sync.atomic_store(&slot.job.held[.After_Spawn], 0)
+		if !testing.expect(t, await_worker(slot, SECOND_NS)) { return }
+	}
+
+	if loss == .Before_Finish_Then_Reserve {
+		later_ctl: Ctl
+		later, _, opened := open_slot(t, &later_ctl, slot, fx)
+		if !opened { return }
+		testing.expect_value(t, reserve(later, LIM), Reserve_Status.Launch_Failed)
+		release(&later)
+	} else if loss == .Before_Finish_Then_Supervise {
+		testing.expect(t, !trust_slot_reap(slot))
+	}
+
+	// Joined and closed once: the job is idle and the descriptor is free.
+	testing.expect_value(t, sync.atomic_load(&slot.job.state), JOB_IDLE)
+	testing.expect(t, slot.job.thread == nil)
+	testing.expect(t, !open_fd(fd))
+	// Whoever takes the number next keeps it through a second supervision.
+	next := c_fcntl(0, F_DUPFD_CLOEXEC, fd)
+	if !testing.expect_value(t, next, fd) {
+		if next >= 0 { _ = c_close(next) }
+		return
+	}
+	defer _ = c_close(next)
+
+	// A lost PID is never waited again: a wait would report ECHILD and clear it.
+	if !testing.expect(t, install_repeat_sentinel(slot), "the job is not handed back after a loss") { return }
+	testing.expect(t, !trust_slot_reap(slot))
+	testing.expect_value(t, retained_of(slot), LOST_PID)
+	clear_repeat_sentinel(slot)
+	testing.expect(t, open_fd(next))
+	testing.expect_value(t, sync.atomic_load(&slot.busy), u32(1))
+	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1))
+	testing.expect_value(t, sync.atomic_load(&slot.poisoned), u32(1))
+
+	// No admission afterwards.
+	launches := sync.atomic_load(&fx.launches)
+	again_ctl: Ctl
+	again, _, opened := open_slot(t, &again_ctl, slot, fx)
+	if !opened { return }
+	testing.expect_value(t, reserve(again, LIM), Reserve_Status.Launch_Failed)
+	release(&again)
+	testing.expect_value(t, sync.atomic_load(&fx.launches), launches)
+}
+
+// No process stands behind these slots. Every refusal leaves the owners as they
+// were, records no signal or reap, and the retained identity is still disposed of
+// by its own exact wait.
+@(test)
+a_lost_sentinel_never_replaces_a_real_owner :: proc(t: ^testing.T) {
+	Miss :: enum u8 {None, Retained_Child, Live_Child, No_Reap, No_Child_Seen, Poisoned, Idle_Job, Owned_Job}
+	for miss in Miss {
+		slot: Trust_Slot
+		slot.busy, slot.job_retained, slot.job.state, slot.timing.reap_ns = 1, true, JOB_STARTING, 7
+		child := SCRIPTED_PID
+		switch miss {
+		case .None:
+		case .Retained_Child: slot.retained = SCRIPTED_PID
+		case .Live_Child:     slot.live = SCRIPTED_PID
+		case .No_Reap:        slot.timing.reap_ns = 0
+		case .No_Child_Seen:  child = 0
+		case .Poisoned:       slot.poisoned = 1
+		case .Idle_Job:       slot.job.state = JOB_IDLE
+		case .Owned_Job:      slot.job_retained = false
+		}
+		live, retained, reap_ns := slot.live, slot.retained, slot.timing.reap_ns
+		want := miss == .None
+		testing.expect_value(t, sentinel_ready(&slot, child), want)
+		testing.expect_value(t, install_lost_sentinel(&slot, child), want)
+		testing.expect_value(t, slot.live, live)
+		testing.expect_value(t, slot.retained, LOST_PID if want else retained)
+		testing.expect_value(t, slot.timing.reap_ns, reap_ns)
+		testing.expect_value(t, slot.timing.kill_ns, i64(0))
+		if miss == .Retained_Child {
+			slot.job.state, slot.job_retained = JOB_IDLE, false
+			script := [1]Wait_Outcome{.Exact}
+			r := Dispose_Record{script = script[:], pids = {SCRIPTED_PID, SCRIPTED_PID}}
+			testing.expect(t, dispose_with(&slot, scripted_ops(&r)))
+			testing.expect_value(t, r.waits, 1)
+			testing.expect_value(t, r.kills, 0)
+			testing.expect(t, !r.bad)
+			testing.expect_value(t, slot.retained, c.int(0))
+			testing.expect_value(t, slot.busy, u32(0))
+		}
+	}
+	Repeat :: enum u8 {None, Retained_Child, Live_Child, Not_Poisoned, Busy_Job}
+	for miss in Repeat {
+		slot: Trust_Slot
+		slot.poisoned = 1
+		switch miss {
+		case .None:
+		case .Retained_Child: slot.retained = SCRIPTED_PID
+		case .Live_Child:     slot.live = SCRIPTED_PID
+		case .Not_Poisoned:   slot.poisoned = 0
+		case .Busy_Job:       slot.job.state = JOB_STARTING
+		}
+		retained := slot.retained
+		want := miss == .None
+		testing.expect_value(t, install_repeat_sentinel(&slot), want)
+		testing.expect_value(t, slot.retained, LOST_PID if want else retained)
+		clear_repeat_sentinel(&slot)
+		testing.expect_value(t, slot.retained, c.int(0) if want else retained)
+	}
+}
+
+@(test)
+a_lost_child_still_releases_the_job_its_owner_left :: proc(t: ^testing.T) {
+	@(static) slots: [len(Loss)]Trust_Slot
+	for loss in Loss {
+		slot := &slots[int(loss)]
+		fx: Fx
+		defer dispose_slot(t, slot)
+		lost_job_case(t, slot, &fx, loss)
+	}
 }
 
 // Witness replay. The gate passes the directory of freshly generated ITF
@@ -816,7 +1995,7 @@ when SLOT_TRACE_DIR != "" {
 	slot_witnesses_replay_through_production :: proc(t: ^testing.T) {
 		seen := make(map[string]bool)
 		defer delete(seen)
-		for name in ([?]string{"dual_drain_run", "active_supervise_run", "teardown_miss_run", "echild_run", "retained_pid_reap_run", "retained_pid_lost_run"}) {
+		for name in ([?]string{"dual_drain_run", "active_supervise_run", "teardown_miss_run", "echild_run", "retained_pid_reap_run", "retained_pid_lost_run", "lost_job_claim_run"}) {
 			path := strings.concatenate({SLOT_TRACE_DIR, "/", name, ".itf.json"}, context.temp_allocator)
 			data, read_err := os.read_entire_file(path, context.allocator)
 			defer delete(data)
@@ -833,6 +2012,8 @@ when SLOT_TRACE_DIR != "" {
 		for outcome in ([?]string{"Idle", "Reaped", "Poison", "Retain", "Wait", "Claim", "Refuse", "Free", "Held", "Latch", "Keep"}) {
 			testing.expect(t, seen[outcome], outcome)
 		}
+		// The gate runs this once with every other test and requires this line.
+		testing.log(t, "slot witness replay completed")
 	}
 }
 
@@ -882,13 +2063,16 @@ startup_frames_reject_oversize_and_unrelated_bytes :: proc(t: ^testing.T) {
 
 @(test)
 public_reserve_is_open_in_a_product_build :: proc(t: ^testing.T) {
-	slot: Trust_Slot
+	@(static) slot: Trust_Slot
 	fx: Fx
+	defer dispose_slot(t, &slot)
 	ctl: Ctl
-	h, _ := open_slot(t, &ctl, &slot, &fx)
-	testing.expect_value(t, reserve(h, LIM), Reserve_Status.Ok)
+	h, _, ok := open_slot(t, &ctl, &slot, &fx)
+	if !ok { return }
+	defer release(&h) // nothing is left after the release below
+	if !testing.expect_value(t, reserve(h, LIM), Reserve_Status.Ok) { return }
 	testing.expect_value(t, sync.atomic_load(&fx.launches), 1)
 	testing.expect_value(t, sync.atomic_load(&slot.busy), u32(1))
 	release(&h)
-	testing.expect(t, supervise_until_free(&slot, 1000))
+	expect_disposed(t, &slot, 1000)
 }

@@ -144,12 +144,15 @@ GATE_SLICE     :: 10 * time.Millisecond
 ```
 
 Private: `Gate`, `gate_try`, `gate_release`, `gate_wait`, `Ops`, `perform`,
-`perform_ops`. `Ops` holds `open`, `reserve`, `dialer`, `inspect`, `release` and
-`supervise`, so tests replace the native session but still run the real
+`perform_ops`. `Ops` holds `open`, `reserve`, `dialer`, `unreserve`, `inspect`,
+`release` and `supervise`, so tests replace the native session but still run the real
 `http.perform_with`.
 
 `perform_ops` in order: map the destination, wait for the gate, open, reserve,
-perform, inspect, release, and supervise once if the end was not clean. The gate
+perform, inspect, release, and supervise once if the end was not clean. A request
+refused after `reserve` but before the dial leaves the reservation unclaimed:
+`unreserve` drops it before `inspect`, and a missed drain makes the end unclean,
+because `release` would otherwise wipe it without a fact. The gate
 is taken before `open`, so waiting does not use up the connect limit of the
 session. It is given back in one of two places:
 
@@ -212,8 +215,11 @@ and stays denied.
 repeats an argument.
 
 `execute` order: usage, read and compile the plan, access check, binding check,
-descriptor check, arm signals, read the key, run, wipe the key, disarm, usage
-line, answer. The plan input is wiped after the compile. Time spent on the key
+descriptor check, node binding, arm signals, read the key, run, wipe the key,
+disarm, usage line, answer. More than 16 distinct agent nodes give `limit`
+before the key is touched, and the run uses the requests and offers bound there
+(`Bound`). `Bound` stays private: a caller of `execute` with its own `Host` keeps
+the original `run` callback. The plan input is wiped after the compile. Time spent on the key
 counts against `--deadline-ms`.
 
 `run_native` keeps a `flowrun.Effect_Pool` on the heap only to borrow its native
@@ -310,13 +316,22 @@ interleave, so a model is warranted.
 - Witness runs: `both_run` (2 waits, 1 dials, 2 dials), `stop_wait_run`,
   `dial_fail_run` (1 fails to dial; the try of 2 fails before `drop` and again
   before `leave`, then succeeds), `retained_run` (`drop` misses, 1 leaves, 2 takes
-  the gate and is refused while `slot` is 3), `late_release_run`.
+  the gate and is refused while `slot` is 3), `late_release_run`,
+  `unreserve_miss_run` (1 is refused before the dial and its drop misses; 2 waits
+  until 1 left).
 - Switches, all `false`: `NO_GATE`, `RELEASE_UNCHECKED`, `KEEP_ON_LEAVE` and
   `EARLY_LEAVE` (`dialFail` frees the gate). Each must break `safe` when set to
-  `true` in a copy.
+  `true` in a copy: exit 1 with the simulator's `[violation] Found an issue` and
+  `error: Invariant violated`. An error that only names `safe`, an unknown
+  invariant, a syntax error or a signal is not a counterexample.
+- The witness files are exactly the seven runs, and each one's states (holder,
+  slot, both phases, posts, stop flags and `obs`) equal the sequence written in
+  `check.py` before any replay. So a substituted, shortened or altered run fails.
 
-`obs.kind` is `none`, `try` or `release`. `obs.out` is what `gate_try` or
-`gate_release` must return. The package test
+`obs.kind` is `none`, `stopped`, `try` or `release`. `obs.out` is what `gate_try`
+or `gate_release` must return. The replay refuses any other kind, id or text, and
+compares the production holder with the model's `holder` in every state, also
+where `obs` is `none` and its own `holder` text is `0`. The package test
 `gate_witnesses_replay_through_production` reads the ITF files from
 `-define:GATE_TRACE_DIR=...` and calls the production procedures. Follow
 `slot_witnesses_replay_through_production` in
@@ -426,16 +441,16 @@ stops, so an unpatched binary can never reach the network. Keys are synthetic.
 | each of five providers | exit 0, `ANSWER\n`, one connection, one POST, exact target, `Host` equals the authority, exact authentication header, prompt in the body, `dials=1` |
 | usage, all but Cursor | `input=3 output=2`; Cursor `?` |
 | certificate for another name, expired, unknown CA | not 0, zero requests, `writes=0`, `possible_write=false` |
-| 302, 429 | not 0 or 124, one connection, the `Location` target is never contacted |
-| TLS cut inside the body | not 0, empty standard output, `unknown_outcome=true` |
-| no response head, deadline 1500 ms | exit 124 in under 5 s |
-| revocation inside the body | exit 3, one connection |
+| 302, 429 | not 0 or 124, one connection, one POST to the target, the `Location` target is never contacted |
+| TLS cut inside the body | one POST, the partial reply sent and then cut; not 0, empty standard output, `unknown_outcome=true` |
+| no response head, deadline 1500 ms | one POST, its head never sent, exit 124 in under 5 s from launch to exit |
+| revocation inside the body | one POST, the partial reply sent and then one byte of revocation; exit 3, one connection |
 | two chained agent steps | two POSTs; the second body contains the first answer; standard output is the second answer |
 | fan-out of two | the server delays the first TLS handshake by 500 ms; both POSTs arrive, exit 0 |
 | 65 chained steps that share one agent node | not 0, exactly 64 POSTs, empty standard output |
-| workflow, SIGINT inside the body | exit 130, empty standard output |
-| workflow, revocation inside the body | not 0, empty standard output, one connection |
-| every case | the key and its Base64 form are in neither output; no child process is left |
+| workflow, SIGINT inside the body | one POST, the partial reply sent and then SIGINT to the live child; exit 130, empty standard output |
+| workflow, revocation inside the body | one POST, the partial reply sent and then one byte of revocation; not 0, empty standard output, one connection |
+| every case | the key and its Base64 form are in neither output; `noko` exits by itself, never by a signal; a process listing that succeeded shows no orphaned child |
 
 The targets are `/v1/responses`, `/v1/messages`,
 `/v1beta/models/MODEL:streamGenerateContent?alt=sse`,
@@ -457,10 +472,15 @@ the named evidence to fail while the unedited copy passes.
 | `no-gate` | `gate_try` returns true always | the two-thread test and the replay in `publicturns` |
 | `early-leave` | `turn_dial` calls `turn_leave` also when `err != .None` | the test "inner dial returns an error" |
 | `free-foreign` | `gate_release` stores 0 without comparing | the non-holder test and the replay |
+| `no-unreserve` | an undialed reservation is not dropped before `inspect` | the drop-before-inspect test |
 | `any-run` | `broker_attest` skips the run id | the broker test |
 | `no-enter` | `main.odin` without the `enter` call | the e2e success case, which then exits 3 |
 
-A mutant that does not compile is a failure of the control, not a kill.
+A mutant that does not compile is a failure of the control, not a kill. Each
+named test fails alone with exit 1, one complete summary and exactly its own
+failure row; a signal, leak, timeout, failed setup or a selected test that the
+runner did not find is not a detection. The
+unedited copy exits 0 with one summary of exactly the selected count.
 
 ## Mise task
 
@@ -536,8 +556,8 @@ and rules above are enough to write the code.
      near `odin/operator/tests/check.py:92` too.
 7. Write `Gate.qnt` and the replay test. Run the model with
    `quint test --backend rust --match _run$ --seed=12345 --out-itf`, then
-   `raven quint simulate Gate.qnt safe 2000 12 12345`, as in `slot_ownership` of
-   `tests/provider_transport/gate/run.py:129`.
+   `raven quint simulate Gate.qnt safe 2000 12 12345`, as in `slot_controls` of
+   `tests/provider_transport/gate/run.py`.
 8. Update the provider transport gate. Remove no file and no unrelated check.
    - `check.py`: only `odin/publicturns` may name `providertransport`. Keep the
      ban for all other packages and the check of the constant in `httpturns`.

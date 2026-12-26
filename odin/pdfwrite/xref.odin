@@ -43,6 +43,12 @@ set_entry :: proc(s: ^Source, num: u64, kind: Obj_Kind, at: u64, gen: u16, index
 	if o.seen {
 		return nil
 	}
+	// The winning entry of a number in use. No object starts at offset 0 (the
+	// header is there), and parsing from it would skip the header as a comment.
+	// Skipping the entry instead would revive an older revision's object.
+	if kind == .Offset && at == 0 {
+		return damaged("xref-offset")
+	}
 	o^ = Obj{seen = true, kind = kind, at = at, gen = gen, index = index}
 	return nil
 }
@@ -264,9 +270,7 @@ read_table :: proc(s: ^Source, pos: ^int, frees: ^[dynamic]u32) -> (trailer: u32
 				return 0, damaged("xref-table")
 			}
 			if take_word(buf, pos, "n") {
-				if offset != 0 {
-					set_entry(s, first + i, .Offset, offset, u16(gen), 0) or_return
-				}
+				set_entry(s, first + i, .Offset, offset, u16(gen), 0) or_return
 			} else if take_word(buf, pos, "f") {
 				if !push(frees, u32(first + i)) {
 					return 0, no_memory()

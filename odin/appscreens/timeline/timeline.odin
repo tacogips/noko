@@ -5,6 +5,7 @@
 package timeline_screen
 
 import appshell "../../appshell"
+import runs_screen "../runs"
 import runhost "../../runhost"
 import rs "../../runstate"
 import runstore "../../runstore"
@@ -15,8 +16,6 @@ MUTANT :: #config(TIMELINE_SCREEN_MUTANT, "")
 
 @(private)
 ID :: "timeline"
-@(private)
-RUNS_ID :: "runs" // the source of the Runs screen
 
 SCREEN :: appshell.Screen {
 	title = "Timeline",
@@ -33,6 +32,7 @@ SCREEN :: appshell.Screen {
 	destroy = screen_destroy,
 	build = screen_build,
 	event = screen_event,
+	uses = runs_screen.ID,
 }
 
 VERB_SHOW :: u8(1)
@@ -84,6 +84,7 @@ Data :: struct {
 	now:      u64, // offset: the clock while open, else the last event
 	attempts: []Step_Row, // lifetime: snapshot arena; in order of issue
 	omitted:  int,
+	step_count: int, // rows of attempts with ordinal 1, counted when published
 	steps:    []string, // lifetime: snapshot arena; by step index, empty when unknown
 	events:   []Event_Line, // lifetime: snapshot arena; oldest first
 	output:   Output_State,

@@ -680,4 +680,82 @@ independent_messages_are_retired_alone :: proc(t: ^testing.T) {
 	testing.expect_value(t, second.messages.removed_count, u64(1))
 	testing.expect_value(t, second.messages.orphans, u64(1))
 	testing.expect_value(t, count(g, "SELECT count(*) FROM workflow_messages"), i64(0))
+
+	combined_preview_matches_apply(t)
+}
+
+// The clock is 2026-03-01: TWO_DAYS is 2 days old and SIXTY_DAYS 60.
+@(private = "file")
+TWO_DAYS :: "2026-02-27T00:00:00Z"
+@(private = "file")
+SIXTY_DAYS :: "2025-12-31T00:00:00Z"
+
+@(private = "file")
+add_message_at :: proc(f: Fixture, session, created: string) {
+	execute(f, `INSERT INTO workflow_messages VALUES (?1,'{"m":1}','[]',?2)`, {session, created})
+}
+
+@(private = "file")
+both_policies :: proc(f: Fixture, mode: gs.Mode) -> Store_Request {
+	r := request(f)
+	r.mode = mode
+	r.results = {has_age = true, age_days = 1}
+	r.messages = {has_age = true, age_days = 30}
+	r.independent = true
+	return r
+}
+
+// One preview and one apply over unchanged data select the same messages, though
+// the results pass of the apply first splits the family and changes its date.
+@(private = "file")
+combined_preview_matches_apply :: proc(t: ^testing.T) {
+	// Results two days old, the messages of one member 60 days old.
+	{
+		f := fixture()
+		add_session(f, "old", "old", "", "completed", TWO_DAYS)
+		add_session(f, "old-c", "old", "old", "completed", TWO_DAYS)
+		add_message_at(f, "old", SIXTY_DAYS)
+		add_message_at(f, "old-c", TWO_DAYS)
+		add_session(f, "run", "run", "", "running", SIXTY_DAYS)
+		add_message_at(f, "run", SIXTY_DAYS)
+		execute(f, "INSERT INTO workflow_nested_invocations VALUES ('k','old','old-c','{}')")
+		before := dump(f)
+		preview := apply(both_policies(f, .Preview))
+		testing.expect_value(t, preview.state, gs.Store_State.Done)
+		testing.expect_value(t, dump(f), before)
+		testing.expect_value(t, preview.results.totals.selected_count, 1)
+		testing.expect_value(t, preview.messages.totals.selected_count, 1)
+		// '{"m":1}' and '[]' are nine bytes.
+		testing.expect_value(t, preview.messages.totals.selected_bytes, u64(9))
+
+		done := apply(both_policies(f, .Apply))
+		testing.expect_value(t, done.state, gs.Store_State.Done)
+		testing.expect_value(t, done.results.removed_count, u64(1))
+		testing.expect_value(t, done.messages.removed_count, u64(1))
+		testing.expect_value(t, done.messages.removed_bytes, u64(9))
+		testing.expect_value(t, count(f, "SELECT count(*) FROM session_message_retention_tombstones"), i64(1))
+		testing.expect_value(t, count(f, "SELECT count(*) FROM session_message_retention_tombstones WHERE session_id='old'"), i64(1))
+		testing.expect_value(t, count(f, "SELECT count(*) FROM workflow_messages WHERE workflow_execution_id='old-c'"), i64(1))
+		testing.expect_value(t, count(f, "SELECT count(*) FROM workflow_messages WHERE workflow_execution_id='run'"), i64(1))
+		testing.expect_value(t, stored(f, "run"), i64(1))
+	}
+	// The ages reversed: the retired session is dated by its new message.
+	{
+		g := fixture()
+		add_session(g, "old", "old", "", "completed", SIXTY_DAYS)
+		add_message_at(g, "old", TWO_DAYS)
+		before := dump(g)
+		preview := apply(both_policies(g, .Preview))
+		testing.expect_value(t, preview.state, gs.Store_State.Done)
+		testing.expect_value(t, dump(g), before)
+		testing.expect_value(t, preview.results.totals.selected_count, 1)
+		testing.expect_value(t, preview.messages.totals.selected_count, 0)
+		testing.expect_value(t, preview.messages.totals.selected_bytes, u64(0))
+		done := apply(both_policies(g, .Apply))
+		testing.expect_value(t, done.state, gs.Store_State.Done)
+		testing.expect_value(t, done.results.removed_count, u64(1))
+		testing.expect_value(t, done.messages.removed_count, u64(0))
+		testing.expect_value(t, count(g, "SELECT count(*) FROM workflow_messages"), i64(1))
+		testing.expect_value(t, count(g, "SELECT count(*) FROM session_message_retention_tombstones"), i64(0))
+	}
 }

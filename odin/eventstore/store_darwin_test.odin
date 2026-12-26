@@ -781,3 +781,179 @@ legacy_reconciliation_is_refused_and_changes_nothing :: proc(t: ^testing.T) {
 	testing.expect_value(t, sink_count(root), 0)
 	expect_phase(t, root, "feed", "e1", .Uncertain, 0)
 }
+
+// An issued event whose frame is at its final name, as a killed publisher
+// leaves it, with the request that acknowledges it.
+@(private = "file")
+issued_frame :: proc(t: ^testing.T, root: string, rec: ^Snapshot) -> string {
+	raw_sql(t, root, "UPDATE meta SET next_generation=2; UPDATE events SET phase=1, generation=1")
+	frame := fmt.tprintf("noko-delivery 1\ntoken %s\ninstance local\nsource feed\nevent e1\ncursor 1\nlength 1\nx", rec.token)
+	testing.expect(t, put_file(root, "sink", rec.token, transmute([]u8)frame))
+	return frame
+}
+
+@(private = "file")
+link_leaf :: proc(t: ^testing.T, root, from, to: string) {
+	a := strings.clone_to_cstring(fmt.tprintf("%s/%s", root, from), context.temp_allocator)
+	b := strings.clone_to_cstring(fmt.tprintf("%s/%s", root, to), context.temp_allocator)
+	testing.expect_value(t, posix.link(a, b), posix.result.OK)
+}
+
+@(test)
+ack_removes_only_the_verified_staging_twin :: proc(t: ^testing.T) {
+	root := fresh(t)
+	rec, e0 := receive_one(t, root, "feed", "e1", 1, "x")
+	defer snapshot_destroy(&rec)
+	testing.expect_value(t, e0, Error.None)
+	req := authority("feed", "e1", &rec)
+	frame := issued_frame(t, root, &rec)
+	final_name := fmt.tprintf("sink/%s", rec.token)
+	stage := fmt.tprintf(".stage-%s", rec.token)
+
+	// The second link is elsewhere and the staging name holds an unrelated file.
+	link_leaf(t, root, final_name, "inbox/elsewhere")
+	testing.expect(t, put_file(root, "sink", stage, transmute([]u8)string("unrelated")))
+	refused, re := ack(root, req)
+	snapshot_destroy(&refused)
+	testing.expect_value(t, re, Error.Evidence_Mismatch)
+	kept, found := read_file(root, "sink", stage)
+	testing.expect(t, found && string(kept) == "unrelated")
+	for leaf in ([2][2]string{{"sink", rec.token}, {"inbox", "elsewhere"}}) {
+		data, there := read_file(root, leaf[0], leaf[1])
+		testing.expect(t, there && string(data) == frame)
+	}
+	expect_phase(t, root, "feed", "e1", .Issued, 0)
+
+	// A symbolic link at the staging name is no twin either.
+	stage_path := strings.clone_to_cstring(fmt.tprintf("%s/sink/%s", root, stage), context.temp_allocator)
+	target := strings.clone_to_cstring(fmt.tprintf("%s/%s", root, final_name), context.temp_allocator)
+	testing.expect_value(t, posix.unlink(stage_path), posix.result.OK)
+	testing.expect_value(t, posix.symlink(target, stage_path), posix.result.OK)
+	refused2, re2 := ack(root, req)
+	snapshot_destroy(&refused2)
+	testing.expect_value(t, re2, Error.Evidence_Mismatch)
+	info: posix.stat_t
+	testing.expect(t, posix.lstat(stage_path, &info) == .OK && posix.S_ISLNK(info.st_mode))
+	testing.expect_value(t, posix.unlink(stage_path), posix.result.OK)
+	testing.expect_value(t, posix.unlink(strings.clone_to_cstring(fmt.tprintf("%s/inbox/elsewhere", root), context.temp_allocator)), posix.result.OK)
+
+	// A twin with another frame stays untouched.
+	wrong := "not the frame"
+	testing.expect_value(t, posix.unlink(target), posix.result.OK)
+	testing.expect(t, put_file(root, "sink", rec.token, transmute([]u8)wrong))
+	link_leaf(t, root, final_name, fmt.tprintf("sink/%s", stage))
+	refused3, re3 := ack(root, req)
+	snapshot_destroy(&refused3)
+	testing.expect_value(t, re3, Error.Evidence_Mismatch)
+	testing.expect_value(t, sink_count(root), 2)
+
+	// The genuine interrupted publication is repaired and confirmed once.
+	testing.expect_value(t, posix.unlink(stage_path), posix.result.OK)
+	testing.expect_value(t, posix.unlink(target), posix.result.OK)
+	testing.expect(t, put_file(root, "sink", rec.token, transmute([]u8)frame))
+	link_leaf(t, root, final_name, fmt.tprintf("sink/%s", stage))
+	done, de := ack(root, req)
+	defer snapshot_destroy(&done)
+	testing.expect_value(t, de, Error.None)
+	testing.expect(t, done.phase == .Confirmed && done.committed == 1 && done.receipt == 1)
+	testing.expect_value(t, sink_count(root), 1)
+	again, ae := ack(root, req)
+	defer snapshot_destroy(&again)
+	testing.expect_value(t, ae, Error.None)
+	testing.expect(t, again.duplicate && again.receipt == 1)
+}
+
+// The fault build reads the action for one point from the environment.
+when EVENTSTORE_FAULTS {
+	@(private)
+	set_fault :: proc(text: string) {
+		posix.setenv("NOKO_EVENTS_FAULT", strings.clone_to_cstring(text, context.temp_allocator), true)
+	}
+
+	@(private)
+	clear_fault :: proc() {
+		posix.unsetenv("NOKO_EVENTS_FAULT")
+		clear_cancel()
+	}
+
+	@(test)
+	a_legacy_commit_that_cannot_be_ended_reports_no_success_and_retries_once :: proc(t: ^testing.T) {
+		defer clear_fault()
+		root := fresh(t)
+		set_fault("stuck@commit-receive")
+		none, e0 := receive_one(t, root, "feed", "e1", 1, "payload")
+		clear_fault()
+		testing.expect_value(t, e0, Error.Storage)
+		testing.expect(t, !none.found && none.token == "")
+		snapshot_destroy(&none)
+		gone, ge := replay(root, ident("feed", "e1"))
+		snapshot_destroy(&gone)
+		testing.expect_value(t, ge, Error.Unknown_Event)
+		rec, e1 := receive_one(t, root, "feed", "e1", 1, "payload")
+		defer snapshot_destroy(&rec)
+		testing.expect_value(t, e1, Error.None)
+		testing.expect(t, !rec.duplicate)
+		req := authority("feed", "e1", &rec)
+
+		// Nothing may be published on a row that only this connection sees.
+		set_fault("stuck@commit-issue")
+		d0, de := deliver(root, req)
+		clear_fault()
+		snapshot_destroy(&d0)
+		testing.expect_value(t, de, Error.Storage)
+		testing.expect_value(t, sink_count(root), 0)
+		expect_phase(t, root, "feed", "e1", .Pending, 0)
+		d1, de1 := deliver(root, req)
+		defer snapshot_destroy(&d1)
+		testing.expect_value(t, de1, Error.None)
+		testing.expect(t, d1.phase == .Issued && d1.published)
+		testing.expect_value(t, sink_count(root), 1)
+
+		set_fault("stuck@commit-ack")
+		a0, ae := ack(root, req)
+		clear_fault()
+		snapshot_destroy(&a0)
+		testing.expect_value(t, ae, Error.Storage)
+		expect_phase(t, root, "feed", "e1", .Issued, 0)
+		a1, ae1 := ack(root, req)
+		defer snapshot_destroy(&a1)
+		testing.expect_value(t, ae1, Error.None)
+		testing.expect(t, a1.phase == .Confirmed && a1.committed == 1 && !a1.duplicate)
+	}
+
+	@(test)
+	a_durable_legacy_commit_reported_failed_recovers_once :: proc(t: ^testing.T) {
+		defer clear_fault()
+		root := fresh(t)
+		set_fault("lost@commit-receive")
+		rec, e0 := receive_one(t, root, "feed", "e1", 1, "payload")
+		clear_fault()
+		defer snapshot_destroy(&rec)
+		testing.expect_value(t, e0, Error.None)
+		testing.expect(t, !rec.duplicate && rec.phase == .Pending)
+		req := authority("feed", "e1", &rec)
+
+		set_fault("lost@commit-issue")
+		d0, de := deliver(root, req)
+		clear_fault()
+		defer snapshot_destroy(&d0)
+		testing.expect_value(t, de, Error.None)
+		testing.expect(t, d0.phase == .Issued && d0.published)
+		d1, de1 := deliver(root, req)
+		defer snapshot_destroy(&d1)
+		testing.expect_value(t, de1, Error.None)
+		testing.expect(t, d1.duplicate)
+		testing.expect_value(t, sink_count(root), 1)
+
+		set_fault("lost@commit-ack")
+		a0, ae := ack(root, req)
+		clear_fault()
+		defer snapshot_destroy(&a0)
+		testing.expect_value(t, ae, Error.None)
+		testing.expect(t, a0.phase == .Confirmed && a0.committed == 1)
+		a1, ae1 := ack(root, req)
+		defer snapshot_destroy(&a1)
+		testing.expect_value(t, ae1, Error.None)
+		testing.expect(t, a1.duplicate && a1.receipt == 1 && a1.committed == 1)
+	}
+}

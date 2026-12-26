@@ -388,6 +388,11 @@ decode_document :: proc(l: ^Loaded) -> Decode_Result {
 load_bytes :: proc(l: ^Loaded, data: []u8, allocator: mem.Allocator) -> Decode_Result {
 	l.allocator = allocator
 	l.parser.data = data
+	// The one size rule, so that no rewrite stores what a reader refuses.
+	if len(data) > MAX_DOCUMENT {
+		_ = fail(&l.parser, "exceeded resource bounds")
+		return .Invalid
+	}
 	bound := node_bound(data)
 	if bound > MAX_NODES {
 		_ = fail(&l.parser, "exceeded resource bounds")

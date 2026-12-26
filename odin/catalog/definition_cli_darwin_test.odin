@@ -355,3 +355,66 @@ definition_cli_and_audited_publications_coexist :: proc(t: ^testing.T) {
   testing.expect_value(t, Row{entry.version, entry.operation, entry.retained}, want[i])
  }
 }
+
+@(private = "file")
+refuse_cli_rollback :: proc "c" (arg: rawptr, action: i32, first, second, database, trigger: cstring) -> i32 {
+ if action == 22 && first != nil && string(first) == "ROLLBACK" {
+  (^int)(arg)^ += 1
+  return 1
+ }
+ return 0
+}
+
+@(test)
+definition_content_rollback_failure_returns_no_owned_data :: proc(t: ^testing.T) {
+ owner, fd, ok := publish_fixture(t)
+ defer if fd >= 0 { _ = test_close(fd) }
+ if !ok { return }
+ defer _ = close(&owner)
+ expect_content(t, &owner, "alpha", 1, "a")
+ hits := 0
+ testing.expect_value(t, sqlite3_set_authorizer(owner.db, refuse_cli_rollback, &hits), i32(0))
+ bytes, digest, why := definition_content(&owner, OWNER_CALLER, "alpha", 1, context.allocator)
+ testing.expect_value(t, hits, 1)
+ testing.expect_value(t, why, Error.Unknown)
+ testing.expect(t, owner.quarantined && bytes == nil && digest == Digest{})
+ delete(bytes)
+ _ = sqlite3_set_authorizer(owner.db, nil, nil)
+}
+
+@(test)
+definition_cli_history_rollback_failure_returns_empty :: proc(t: ^testing.T) {
+ owner, fd, ok := publish_fixture(t)
+ defer if fd >= 0 { _ = test_close(fd) }
+ if !ok { return }
+ defer _ = close(&owner)
+ expect_versions(t, &owner, "alpha", {1}, 1, 1)
+ hits := 0
+ testing.expect_value(t, sqlite3_set_authorizer(owner.db, refuse_cli_rollback, &hits), i32(0))
+ history, why := definition_cli_history(&owner, OWNER_CALLER, "alpha", context.allocator)
+ testing.expect_value(t, hits, 1)
+ testing.expect_value(t, why, Error.Unknown)
+ testing.expect(t, owner.quarantined && len(history.rows) == 0 && raw_data(history.rows) == nil && history.cursor == 0 && history.revision == 0)
+ release_definition_cli_history(&history)
+ _ = sqlite3_set_authorizer(owner.db, nil, nil)
+}
+
+@(test)
+published_set_rollback_failure_returns_empty :: proc(t: ^testing.T) {
+ owner, fd, ok := publish_fixture(t)
+ defer if fd >= 0 { _ = test_close(fd) }
+ if !ok { return }
+ defer _ = close(&owner)
+ initial, initial_error := enumerate_active(&owner, OWNER_CALLER, context.allocator)
+ testing.expect_value(t, initial_error, Error.None)
+ testing.expect(t, initial.count > 0)
+ release_published(&initial)
+ hits := 0
+ testing.expect_value(t, sqlite3_set_authorizer(owner.db, refuse_cli_rollback, &hits), i32(0))
+ result, why := enumerate_active(&owner, OWNER_CALLER, context.allocator)
+ testing.expect_value(t, hits, 1)
+ testing.expect_value(t, why, Error.Unknown)
+ testing.expect(t, owner.quarantined && result.entries == nil && result.count == 0 && result.commit == 0 && result.authority == {} && result.allocator == mem.Allocator{})
+ release_published(&result)
+ _ = sqlite3_set_authorizer(owner.db, nil, nil)
+}

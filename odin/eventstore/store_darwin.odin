@@ -61,6 +61,10 @@ Handle :: struct {
 	owner:         [16]u8,
 	store_id:      [TOKEN_LEN]u8,
 	init_bindings: []policy.Binding,
+	// Only a fault build sets it: ROLLBACK then leaves the transaction open.
+	commit_stuck:  bool,
+	// The caller's budget for lock retries and validation.
+	budget:        Budget,
 }
 
 @(private)
@@ -148,8 +152,9 @@ open_private_dir :: proc(parent: i32, name: string) -> (fd: i32, err: Error) {
 }
 
 @(private)
-open_handle :: proc(h: ^Handle, root, instance: string, mode: Mode, bindings: []policy.Binding = nil) -> Error {
+open_handle :: proc(h: ^Handle, root, instance: string, mode: Mode, bindings: []policy.Binding = nil, budget := Budget{}) -> Error {
 	h^ = {}
+	h.budget = budget
 	h.root_fd, h.lock_fd, h.inbox_fd, h.sink_fd = -1, -1, -1, -1
 	h.mode = mode
 	if !policy.valid_id(instance) {
@@ -222,8 +227,8 @@ open_handle_inner :: proc(h: ^Handle, instance: string) -> Error {
 			return .Unsafe_Store
 		}
 	}
-	if !lock_fd(h.lock_fd, h.mode != .Read) {
-		return .Busy
+	if e := lock_fd(h.lock_fd, h.mode != .Read, h.budget); e != .None {
+		return e
 	}
 	if h.mode == .Init {
 		for name in ([?]string{"inbox", "sink"}) {
@@ -321,12 +326,12 @@ open_handle_inner :: proc(h: ^Handle, instance: string) -> Error {
 	verr: Error
 	switch format {
 	case .Legacy_V1:
-		len_, h.shape, verr = sql_validate(h.db, h.instance[:], &h.authority)
+		len_, h.shape, verr = sql_validate(h.db, h.instance[:], &h.authority, h.budget)
 		if verr == .None {
 			_, h.routines, verr = source_binding(h, "")
 		}
 	case .Bound_V2:
-		len_, verr = sql_validate_bound(h.db, h.instance[:], &h.authority)
+		len_, verr = sql_validate_bound(h.db, h.instance[:], &h.authority, h.budget)
 		if verr == .None {
 			h.shape, verr = sql_hook_shape(h.db)
 		}
@@ -622,7 +627,46 @@ begin :: proc(h: ^Handle) -> Error {
 
 @(private)
 rollback :: proc(h: ^Handle) {
+	when EVENTSTORE_FAULTS {
+		if h.commit_stuck {
+			return
+		}
+	}
 	_ = sql_execute(h.db, "ROLLBACK")
+}
+
+// A COMMIT whose outcome the caller inspects when it fails. A fault build can
+// fail it at point, leaving the transaction open or after it became durable.
+@(private)
+commit :: proc(h: ^Handle, point: string) -> Error {
+	when EVENTSTORE_FAULTS {
+		switch commit_fault(point) {
+		case .Stuck:
+			h.commit_stuck = true
+			return .Storage
+		case .Lost:
+			_ = sql_execute(h.db, "COMMIT")
+			return .Storage
+		case .None:
+		}
+	}
+	return sql_execute(h.db, "COMMIT")
+}
+
+// While a transaction is open a read sees this connection's own pending
+// writes, so it is no evidence of anything durable.
+@(private)
+transaction_open :: proc(h: ^Handle) -> bool {
+	return sqlite3_get_autocommit(h.db) == 0
+}
+
+// Ends a transaction whose COMMIT failed. Only after true may the handle be
+// asked what became of it. On false the caller reports the failure and stops;
+// closing the handle discards the writes.
+@(private)
+commit_ended :: proc(h: ^Handle) -> bool {
+	rollback(h)
+	return !transaction_open(h)
 }
 
 // Receives one envelope from the private inbox. Exact duplicates return the
@@ -745,10 +789,12 @@ receive :: proc(root: string, req: Receive_Request, allocator := context.allocat
 	); e != .None {
 		return {}, e
 	}
-	if e := sql_execute(h.db, "COMMIT"); e != .None {
+	if e := commit(&h, "commit-receive"); e != .None {
 		// An ambiguous outcome is inspected before anything is reported.
-		rollback(&h)
 		finished = true
+		if !commit_ended(&h) {
+			return {}, e
+		}
 		check: Row
 		scratch: [PAYLOAD_MAX]u8
 		if load_event(&h, req.source, req.event, &check, scratch[:]) != .None || !check.found || check.position != req.position || string(scratch[:check.payload_len]) != string(env.payload) {
@@ -877,39 +923,21 @@ publish :: proc(h: ^Handle, token: string, frame: []u8) -> policy.Attempt {
 	return .Published
 }
 
-// Reopens the exact final file and compares the whole frame. A file that
-// still has the staging link is repaired by removing only that known name.
+// The exact durable evidence of the final leaf. A leaf that still has its
+// staging twin is repaired as for a bound sink: only after the twin is the same
+// inode and the whole frame is private and equal. Anything else that exists is
+// left as it is and is not evidence.
 @(private)
 verify_sink :: proc(h: ^Handle, token: string, frame: []u8) -> policy.Evidence {
-	fd, errno := open_leaf(h.sink_fd, token, O_RDONLY)
-	if fd < 0 {
-		return .Missing if errno == ENOENT else .Mismatch
+	seen := inspect_sink(h.sink_fd, token, frame, true)
+	if seen.known {
+		return seen.evidence
 	}
-	defer ev_close(fd)
-	s: posix.stat_t
-	if posix.fstat(posix.FD(fd), &s) != .OK {
-		return .Mismatch
-	}
-	if s.st_nlink == 2 {
-		stage_buf: [TOKEN_LEN + 8]u8
-		n := copy(stage_buf[:], ".stage-")
-		n += copy(stage_buf[n:], token)
-		l: Leaf
-		_ = ev_unlinkat(h.sink_fd, leaf_of(&l, string(stage_buf[:n])), 0)
-	}
-	size, _, fine := private_file_ok(fd)
-	if !fine || size != i64(len(frame)) {
-		return .Mismatch
-	}
-	read_buf: [policy.FRAME_MAX]u8
-	n, too_big, read_ok := read_all(fd, read_buf[:len(frame)])
-	if !read_ok || too_big || n != len(frame) || string(read_buf[:n]) != string(frame) {
-		return .Mismatch
-	}
-	if !sync_fd(fd) || !sync_fd(h.sink_fd) {
+	// Verified but unknown is a failed removal or sync, to be tried again.
+	if seen.evidence == .Verified || probe_leaf(h.sink_fd, token) == .Absent {
 		return .Missing
 	}
-	return .Verified
+	return .Mismatch
 }
 
 // Publishes the frame of a pending event once and records the outcome. Only the
@@ -1003,9 +1031,11 @@ issue_and_publish :: proc(h: ^Handle, ident: Ident, row: ^Row, payload: []u8, al
 	if fault("issue-write") {
 		return {}, .Full
 	}
-	if e := sql_execute(h.db, "COMMIT"); e != .None {
-		rollback(h)
+	if e := commit(h, "commit-issue"); e != .None {
 		finished = true
+		if !commit_ended(h) {
+			return {}, e
+		}
 		check: Row
 		scratch: [PAYLOAD_MAX]u8
 		if load_event(h, ident.source, ident.event, &check, scratch[:]) != .None || !check.found || check.phase != .Issued || check.generation != generation {
@@ -1152,9 +1182,11 @@ confirm :: proc(h: ^Handle, ident: Ident, row: ^Row, cursor: i64, payload: []u8,
 	if fault("ack-write") {
 		return {}, .Full
 	}
-	if e := sql_execute(h.db, "COMMIT"); e != .None {
-		rollback(h)
+	if e := commit(h, "commit-ack"); e != .None {
 		finished = true
+		if !commit_ended(h) {
+			return {}, e
+		}
 		check: Row
 		scratch: [PAYLOAD_MAX]u8
 		if load_event(h, ident.source, ident.event, &check, scratch[:]) != .None || !check.found || check.phase != .Confirmed {

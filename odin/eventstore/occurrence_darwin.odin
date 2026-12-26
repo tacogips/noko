@@ -313,10 +313,12 @@ occurrence_run :: proc(root: string, req: Occurrence_Request, allocator := conte
 	if fault("occurrence-commit") {
 		return res, .Full
 	}
-	if e := sql_execute(h.db, "COMMIT"); e != .None {
+	if e := commit(&h, "commit-occurrence"); e != .None {
 		// An ambiguous outcome is inspected before anything is reported.
-		rollback(&h)
 		finished = true
+		if !commit_ended(&h) {
+			return res, .Uncertain
+		}
 		check: Row
 		scratch: [PAYLOAD_MAX]u8
 		if load_row(&h, source, ident.event, &check, scratch[:]) != .None || !check.found || check.position != req.position || string(scratch[:check.payload_len]) != string(payload) {

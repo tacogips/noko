@@ -6,12 +6,12 @@ Stages: the Lean axiom audit with a failure control, the Quint named runs with
 the ignore-active control, the production replay with three rejected mutants,
 unit and host tests by exact count with unit mutants, and the cases S1 to S12
 against real noko processes with only HOME set, with one process mutant. The
-only agent is the offline fixture tests/direct_run/fake_claude.py. No network
+only agent is the offline fixture tests/services_claude.py. No network
 but owned loopback, no provider and no user data. The Lean proof, the Quint
 check and the model run are in the mise task.
 
 Run through `.raven/raven builds run` so RAVEN_RUN_DIR names private scratch.
-At most three jobs run at once. S11 waits for real minutes.
+At most two jobs run at once. S11 waits for real minutes.
 """
 import atexit
 from concurrent.futures import ThreadPoolExecutor
@@ -22,7 +22,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import shlex
 import shutil
 import signal
 import subprocess
@@ -33,22 +32,32 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
+sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import native_tests  # noqa: E402
+import owned  # noqa: E402
+import services_agent  # noqa: E402
+import verdicts  # noqa: E402
 
 PKG = ROOT / "odin/schedulefire"
 PROOF = PKG / "proofs/Schedules.lean"
 SPEC = PKG / "model.qnt"
 THEOREMS = ["due_is_new", "decided_once", "clock_back_is_quiet", "skip_starts_idle", "queue_within_cap"]
-NAMED = ["skip", "skip_settle", "queue", "queue_full", "cancel", "concurrent_cap", "busy", "collapse",
+NAMED = ["skip", "skip_settle", "queue", "queue_full", "cancel", "concurrent_cap", "busy", "lock", "collapse",
          "clock_back"]
-REPLAY_MUTANTS = {"ignore_overlap": "skip", "stuck_clock": "clock_back", "queue_inclusive": "queue_full"}
+# mutant: (named run, the field that must differ)
+REPLAY_MUTANTS = {"ignore_overlap": ("skip", "skipped"), "stuck_clock": ("clock_back", "lastChecked"),
+                  "queue_inclusive": ("queue_full", "queued")}
 UNIT_MUTANTS = {"ignore_overlap": "skip_drops_while_active", "stuck_clock": "fires_on_the_second",
                 "queue_inclusive": "queue_keeps_order", "newest_first": "queue_keeps_order"}
-HOST_TESTS = ["slots_count_by_schedule", "offered_values_are_the_declared_ones", "overlap_names_map"]
+HOST_TESTS = ["slots_count_by_schedule", "offered_values_are_the_declared_ones", "overlap_names_map",
+              "events_schedule_drops_the_authority_of_a_replaced_routine_store",
+              "events_schedule_rejects_a_page_of_another_directory",
+              "events_schedule_reopens_a_contended_store_after_the_path_moves",
+              "events_schedule_drops_the_routine_rows_without_moving_them"]
 ATTR = "-custom-attribute:raven_checked,raven_wrap"
 LIMIT = 3600
-# The fixture echoes this name. It is test data, never a product default.
-MODEL = "claude-sonnet-5-6"
+MODEL = services_agent.MODEL
 APP = ".noko/nokoapp"
 EVERY_SECOND = "* * * * * *"
 TESTS = re.compile(r"^@\(test\)\n(\w+) :: proc", re.M)
@@ -156,10 +165,8 @@ class Box:
         sources = [source for source, _ in schedules] + list(extra_sources)
         rules = [rule for _, rule in schedules] + list(extra_rules)
         put(self.events / "events.json", compact({"sources": sources, "rules": rules}))
-        put(self.home / APP / "models.conf", f"format=noko-models-1\nrevision=1\nroute=claude-code\nuser={MODEL}\n")
-        self.claude = self.base / "claude"
-        command = [sys.executable, "-IB", str(ROOT / "tests/direct_run/fake_claude.py"), str(self.record)]
-        put(self.claude, "#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n', 0o700)
+        put(self.home / APP / "models.conf", services_agent.settings())
+        self.claude = services_agent.install(self.base, self.record)
         self.grant = ["--authorize-launch", "--claude", str(self.claude), "--workdir", str(self.base / "work"),
                       "--home", str(self.base / "agent-home")]
 
@@ -209,14 +216,6 @@ class Box:
     def session(self, number):
         return json.loads(self.command("session", "show", str(number), "--output", "json"))
 
-    def cleanup(self):
-        """Ends fixture agents that a killed server left behind."""
-        for start in self.starts():
-            try:
-                os.kill(start["pid"], signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-
 
 class Server:
     def __init__(self, box, *args):
@@ -225,21 +224,13 @@ class Server:
             self.process = subprocess.Popen([box.binary, "events", "serve", *args], cwd=box.cwd, env=box.env,
                                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
 
-        def ready():
-            require(self.process.poll() is None, "the server ended before it was ready", self.output())
+        def ready(process):
             # Schedule notices can precede the ready line.
-            for line in self.log.read_bytes().split(b"\n")[:-1]:
-                if line.startswith(b'{"ready"'):
-                    return line
-            return None
+            info = json.loads(owned.wait_line(self.log, process, b'{"ready"', seconds=120, live=True))
+            require(info.get("ready") is True, "not ready", info)
+            self.port, self.token = info["port"], info["probe_token"]
 
-        try:
-            info = json.loads(wait_until("the ready line", ready))
-        except BaseException:
-            self.close()
-            raise
-        require(info.get("ready") is True, "not ready", info)
-        self.port, self.token = info["port"], info["probe_token"]
+        owned.started(self.process, ready)
 
     def output(self):
         return self.log.read_bytes()[-900:]
@@ -274,9 +265,7 @@ class Server:
         self.stopped()
 
     def close(self):
-        if self.process.poll() is None:
-            self.process.kill()
-        self.process.wait()
+        owned.reap([self.process], grace=0.0)
 
 
 class Serving:
@@ -289,9 +278,9 @@ class Serving:
         self.server = Server(self.box, *self.args)
         return self.server
 
-    def __exit__(self, *exc):
+    def __exit__(self, _kind, failure, _trace):
         self.server.close()
-        self.box.cleanup()
+        services_agent.end(self.box.record, failure)
 
 
 def second_of(event_id):
@@ -337,6 +326,8 @@ def s2_skip_s10_http(scratch, binary):
         wait_until("three skips or a second agent",
                    lambda: len(box.starts()) > 1 or server.row("tick")["skipped"] >= 3)
         require(len(box.starts()) == 1, "S2 second agent", box.starts())
+        argv = box.starts()[0]["argv"]
+        require(argv[argv.index("--model") + 1] == MODEL, "S2 model", argv)
         row = server.row("tick")
         require(row["active"] == 1 and row["kind"] == "cron" and row["overlapPolicy"] == "skip" and row["firing"],
                 "S2 row", row)
@@ -358,7 +349,8 @@ def s3_queue(scratch, binary):
         noted = int(time.time())
         require(len(box.starts()) == 1, "S3 second agent while the first runs", box.starts())
         box.release()
-        os.kill(box.starts()[0]["pid"], signal.SIGKILL)
+        services_agent.wake(box.record, box.starts()[0]["pid"])
+        wait_until("the first run to end", lambda: box.session(1)["status"] == "completed")
         wait_until("the queued run", lambda: len(box.starts()) >= 2)
         ticks = box.receipts()
         first, second = ticks[0]["envelope"]["occurred_at"], ticks[1]["envelope"]["occurred_at"]
@@ -399,8 +391,7 @@ def s6_two_servers(scratch, binary):
             require(b"noko: events serve: another server fires these schedules\n" in second.log.read_bytes(),
                     "S6 line", second.output())
             require(second.row("tick")["firing"] is False and second.row("tick")["fired"] == 0, "S6 quiet")
-            first.process.kill()
-            first.process.wait()
+            owned.crash(first.process)
             wait_until("the second server to fire", lambda: second.row("tick")["fired"] >= 1, 15)
             require(second.row("tick")["firing"] is True, "S6 firing")
             second.terminate()
@@ -525,6 +516,14 @@ CASES = [s1_fires, s2_skip_s10_http, s3_queue, s4_cancel_running, s5_concurrent,
          s8_quiet_sources, s9_restart, s12_refused]
 
 
+def run_case(case, scratch, binary):
+    """One case, after which no fixture of its boxes runs or can start."""
+    try:
+        case(scratch, binary)
+    finally:
+        services_agent.close_below(scratch, sys.exception())
+
+
 def private_scratch():
     """Below the per-user temporary directory, whose ancestors no other user can write."""
     user = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], check=True, capture_output=True,
@@ -547,15 +546,18 @@ def main():
     cases = private_scratch()
     print("evidence", evidence.relative_to(ROOT), flush=True)
 
-    def run(name, argv, expect_fail=False):
+    def run(name, argv, expect_fail=False, replay=None):
         log = evidence / (name + ".log")
         with log.open("x") as output:
             result = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT, env=env,
                                     cwd=ROOT, stdin=subprocess.DEVNULL, timeout=LIMIT)
         with PRINT:
             print(name, "exit", result.returncode, "log", log.relative_to(ROOT),
-                  "(expected failure)" if expect_fail else "", flush=True)
+                  "(expected failure)" if expect_fail or replay else "", flush=True)
         text = log.read_text(errors="replace")
+        if replay:
+            verdicts.replay_rejected(result.returncode, text, *replay)
+            return text
         require((result.returncode != 0) == expect_fail, name, "exit", result.returncode, text[-2500:])
         return text
 
@@ -596,27 +598,27 @@ def main():
         run("replay-build", ["odin", "build", "odin/schedulefire/replay", check_modes.tool(), "-vet", ATTR,
                              f"-out:{replay}"])
         run("replay-named", [replay, *named.values()])
-        for mutant, rejected in REPLAY_MUTANTS.items():
+        for mutant, (rejected, field) in REPLAY_MUTANTS.items():
             bad = work / ("replay-" + mutant)
             run("replay-build-" + mutant,
                 ["odin", "build", "odin/schedulefire/replay", check_modes.tool(), "-vet", ATTR,
                  f"-define:SCHEDULES_MUTANT={mutant}", f"-out:{bad}"])
-            run("replay-rejects-" + mutant, [bad, named[rejected]], expect_fail=True)
+            run("replay-rejects-" + mutant, [bad, named[rejected]], replay=(named[rejected], field))
 
     def units():
-        pure = len(declared(PKG / "schedulefire_test.odin"))
+        sources = sorted(PKG.glob("*_test.odin"))
+        pure = [name for source in sources for name in declared(source)]
         host = declared(ROOT / "odin/cmd/noko/events_schedule_darwin_test.odin")
-        require(pure == 13 and host == HOST_TESTS, "unexpected test declarations", pure, host)
+        require(len(pure) == 13 and host == HOST_TESTS, "unexpected test declarations", len(pure), host)
+        binaries = native_tests.Binaries(work, run)
         for mode in modes:
-            for label, package, count, names in (
-                    ("decisions", "odin/schedulefire", pure, []),
-                    ("options", "odin/eventsserve", 1, ["eventsserve.routine_store_belongs_to_serve"]),
-                    ("host", "odin/cmd/noko", len(host), ["main." + name for name in host])):
-                name = f"unit-{label}-{mode}"
-                chosen = ["-define:ODIN_TEST_NAMES=" + ",".join(names)] if names else []
-                out = run(name, ["odin", "test", package, "-vet", f"-o:{mode}", ATTR, "-define:ODIN_TEST_THREADS=1",
-                                 "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", *chosen, f"-out:{work}/{name}"])
-                require(re.search(rf"Finished {count} tests?\b", out), name, "did not run exactly", count)
+            flags = ["-vet", f"-o:{mode}", ATTR, "-define:ODIN_TEST_THREADS=1",
+                     "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
+            for label, package, names in (
+                    ("decisions", "odin/schedulefire", ["schedulefire." + name for name in pure]),
+                    ("options", "odin/eventsserve", ["eventsserve.routine_store_belongs_to_serve"]),
+                    ("host", "odin/cmd/noko", ["main." + name for name in host])):
+                binaries.select(f"unit-{label}-{mode}", package, flags, names)
         for mutant, test in UNIT_MUTANTS.items():
             out = run("unit-rejects-" + mutant,
                       ["odin", "test", "odin/schedulefire", check_modes.tool(), ATTR, "-define:ODIN_TEST_THREADS=1",
@@ -633,13 +635,13 @@ def main():
             built.set()
         for mode, binary in binaries.items():
             for case in CASES:
-                case(private(cases / f"{mode}-{case.__name__}"), str(binary))
+                run_case(case, private(cases / f"{mode}-{case.__name__}"), str(binary))
                 passed(mode, case.__name__)
         mutant = work / "noko-ignore-overlap"
         run("build-noko-ignore-overlap", ["odin", "build", "odin/cmd/noko", check_modes.tool(), ATTR,
                                           "-define:SCHEDULES_MUTANT=ignore_overlap", f"-out:{mutant}"])
         try:
-            s2_skip_s10_http(private(cases / "mutant"), str(mutant))
+            run_case(s2_skip_s10_http, private(cases / "mutant"), str(mutant))
         except ValueError as rejected:
             require("S2 second agent" in str(rejected), "the mutant failed for another reason", rejected)
         else:
@@ -649,12 +651,12 @@ def main():
         built.wait()
         for mode, binary in binaries.items():
             require(binary.is_file(), "no binary for the routine case", mode)
-            s11_routine(private(cases / f"{mode}-s11"), str(binary))
+            run_case(s11_routine, private(cases / f"{mode}-s11"), str(binary))
             passed(mode, "s11_routine")
 
     # minutes mostly sleeps. It takes the place of a job that has ended and runs
     # beside the other process cases.
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         for future in [pool.submit(job) for job in (processes, proofs_and_replay, units, minutes)]:
             future.result()
     print("schedules check passed", evidence.relative_to(ROOT))
@@ -663,6 +665,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired, http.client.HTTPException) as error:
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired, http.client.HTTPException,
+            owned.RaceFailed, native_tests.Rejected) as error:
         print(f"{type(error).__name__}: {error}", file=sys.stderr)
         sys.exit(1)

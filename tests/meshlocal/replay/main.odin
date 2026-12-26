@@ -15,7 +15,11 @@ import q "../../../vendor/raven/quint-odin"
 import rules "../../../odin/meshrules"
 import store "../../../odin/meshstore"
 
-#assert(store.FAULTS)
+// Write faults exist only in a build with MESH_FAULTS, which check.py passes.
+// main refuses any other build, so a replay without faults never passes.
+fail_after :: proc(writes: int) {
+	when store.FAULTS {store.fail_after_writes = writes}
+}
 
 foreign import sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
 
@@ -31,9 +35,10 @@ foreign sqlite {
 }
 
 ENVS := [2]string{"a", "b"}
-STATE_VARS := [?]string{"cfg", "envs", "now", "rep", "health", "inp"}
+STATE_VARS := [?]string{"cfg", "envs", "now", "rep", "health", "work", "inp"}
 INP_FIELDS := [?]string{"op", "env", "id", "role", "addr", "reset", "tags", "point", "at"}
 CFG_FIELDS := [?]string{"present", "env", "role"}
+WORK_FIELDS := [?]string{"task", "history"}
 NODE_FIELDS := [?]string{"peer", "id", "role", "addr", "binding", "policy", "cache", "dead", "outbox"}
 
 Action :: struct {
@@ -55,6 +60,8 @@ Expected :: struct {
 	env, role, rep:      string,
 	now:                 i64,
 	nodes:               [2]Node,
+	task:                string,
+	history:             i64,
 }
 
 State :: struct {
@@ -137,6 +144,10 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q
 	e.present = bool_field(cfg, "present") or_return
 	e.env = text_field(cfg, "env") or_return
 	e.role = text_field(cfg, "role") or_return
+	work := q.expect_record(q.field_value(row, "work")) or_return
+	q.require_exact_fields(work, WORK_FIELDS[:]) or_return
+	e.task = text_field(work, "task") or_return
+	e.history = int_value(q.field_value(work, "history")) or_return
 	nodes := q.expect_map(q.field_value(row, "envs")) or_return
 	views := q.expect_map(q.field_value(row, "health")) or_return
 	if len(nodes) != len(ENVS) || len(views) != len(ENVS) {
@@ -220,16 +231,16 @@ perform :: proc(s: ^State, a: Action) -> bool {
 			listen     = role == .Sub ? "100.64.0.1:1" : "",
 			socket     = "/synthetic/tailscaled.sock",
 		}
-		store.fail_after_writes = int(a.point)
+		fail_after(int(a.point))
 		refusal, err = store.initialize(root, config, a.reset || a.op == "faultReset")
 	case "add", "faultAdd":
 		if !role_ok {
 			return false
 		}
-		store.fail_after_writes = int(a.point)
+		fail_after(int(a.point))
 		refusal, err = store.peer_add(root, a.env, a.id, role, a.addr, "100.64.0.2:1")
 	case "remove", "faultRemove":
-		store.fail_after_writes = int(a.point)
+		fail_after(int(a.point))
 		err = store.peer_remove(root, a.env)
 	case "policy":
 		one := [1]string{"rust"}
@@ -248,12 +259,17 @@ perform :: proc(s: ^State, a: Action) -> bool {
 		s.queued += 1
 		_ = sql(s, fmt.ctprintf("INSERT INTO dead_letters VALUES('d%d','%s',x'00')", s.queued, a.env), true) or_return
 		_ = sql(s, fmt.ctprintf("INSERT INTO outbox VALUES('o%d','%s',x'00')", s.queued, a.env), true) or_return
+	case "task":
+		// The tables as meshserve makes them; this package does not import it.
+		_ = sql(s, "CREATE TABLE IF NOT EXISTS sub_tasks (task_id TEXT PRIMARY KEY, topic TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL)", true) or_return
+		_ = sql(s, "CREATE TABLE IF NOT EXISTS sub_runs (task_id TEXT PRIMARY KEY, attempt_id INTEGER NOT NULL, drone_id TEXT NOT NULL, terminal_status TEXT, reason TEXT NOT NULL, output_bytes INTEGER NOT NULL, output_total INTEGER NOT NULL, output_sha256 TEXT NOT NULL, updated_at INTEGER NOT NULL)", true) or_return
+		_ = sql(s, fmt.ctprintf("INSERT OR REPLACE INTO sub_tasks VALUES('t1','topic:a','go','%s',1)", a.tags), true) or_return
 	case "tick":
 		s.now = a.at
 	case:
 		return false
 	}
-	store.fail_after_writes = 0
+	fail_after(0)
 	s.rep = err == .None ? fmt.tprintf("%v", refusal) : fmt.tprintf("%v", err)
 	return true
 }
@@ -295,11 +311,30 @@ count :: proc(s: ^State, table, column, env: string) -> (i64, bool) {
 	return i64(value[0] - '0'), true
 }
 
+// The live task and the number of rows kept in history tables.
+observe_work :: proc(s: ^State) -> (task: string, history: i64, ok: bool) {
+	task = "none"
+	live := sql(s, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sub_tasks'", false) or_return
+	if live == "1" {
+		status := sql(s, "SELECT status FROM sub_tasks WHERE task_id='t1'", false) or_return
+		if status != "" {task = status}
+	}
+	for n in 1 ..< 64 {
+		present := sql(s, fmt.ctprintf("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sub_tasks_reset_%d'", n), false) or_return
+		if present != "1" {continue}
+		rows := sql(s, fmt.ctprintf("SELECT count(*) FROM sub_tasks_reset_%d", n), false) or_return
+		if len(rows) != 1 {return task, history, false}
+		history += i64(rows[0] - '0')
+	}
+	return task, history, true
+}
+
 // Observe the durable state through readers that do not share the replay input.
 observe :: proc(s: ^State) -> (out: Expected, ok: bool) {
 	root := root_of(s)
 	out.rep = s.rep
 	out.now = s.now
+	out.task = "none"
 	config, found, cerr := store.read_config(root)
 	if cerr != .None {
 		return out, false
@@ -321,6 +356,10 @@ observe :: proc(s: ^State) -> (out: Expected, ok: bool) {
 	}
 	defer store.telemetry_destroy(&cached)
 
+	present: posix.stat_t
+	if posix.stat(database(s), &present) == .OK {
+		out.task, out.history = observe_work(s) or_return
+	}
 	for env, i in ENVS {
 		n := &out.nodes[i]
 		n.view = "unknown"
@@ -365,6 +404,8 @@ compare :: proc(s: ^State, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
 	ok = q.check_field(diffs, "env", e.env, got.env) && ok
 	ok = q.check_field(diffs, "role", e.role, got.role) && ok
 	ok = q.check_field(diffs, "now", e.now, got.now) && ok
+	ok = q.check_field(diffs, "task", e.task, got.task) && ok
+	ok = q.check_field(diffs, "history", e.history, got.history) && ok
 	for env, i in ENVS {
 		x, y := e.nodes[i], got.nodes[i]
 		ok = q.check_field(diffs, fmt.tprintf("%s.peer", env), x.peer, y.peer) && ok
@@ -399,6 +440,10 @@ action_name :: proc(a: Action) -> string {
 }
 
 main :: proc() {
+	when !store.FAULTS {
+		fmt.eprintln("meshlocal replay needs -define:MESH_FAULTS=true")
+		os.exit(1)
+	}
 	driver := q.Driver(State, Expected, Action) {
 		name            = "meshlocal",
 		decode_action   = decode_action,

@@ -25,7 +25,6 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import signal
 import socket
 import subprocess
@@ -34,7 +33,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.append(str(ROOT / "tests"))
 from noko_simulation import run_dir  # noqa: E402
+import one_shot  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -147,39 +148,16 @@ class Case:
         return Host(self.binary, tail)
 
 
-class Host:
+class Host(one_shot.Host):
     """One `--control` process with its announced URL."""
 
     def __init__(self, binary, tail, token=None):
-        self.token = token or hashlib.sha256(os.urandom(32)).hexdigest()
-        self.proc = subprocess.Popen([str(binary), *map(str, tail)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-        self.proc.stdin.write(self.token.encode() + b"\n")
-        self.proc.stdin.close()
-        ready = select.select([self.proc.stdout], [], [], 20)[0]
-        self.line = self.proc.stdout.readline().decode() if ready else ""
-        m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
-        self.port = int(m.group(1)) if m else None
+        super().__init__([str(binary), *map(str, tail)], ENV, RUN, token=token)
+        self.failed = None
 
-    def request(self, raw, timeout=60):
-        s = socket.create_connection(("127.0.0.1", self.port), timeout=timeout)
-        try:
-            try:
-                s.sendall(raw)
-            except OSError:
-                pass
-            chunks = []
-            while True:
-                try:
-                    chunk = s.recv(65536)
-                except (socket.timeout, ConnectionResetError):
-                    break
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        finally:
-            s.close()
+    def request(self, raw, timeout=60, read=True):
+        reply, self.failed = super().request(raw, timeout, read)
+        return reply
 
     def post(self, body, token=None, host=None, length=None, auth=True):
         body = body if isinstance(body, bytes) else body.encode()
@@ -190,16 +168,8 @@ class Host:
         return self.request(b"\r\n".join(lines) + b"\r\n\r\n" + body)
 
     def finish(self, timeout=60):
-        try:
-            code = self.proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            code = None
-        out = self.proc.stdout.read().decode("utf-8", "replace")
-        err = self.proc.stderr.read().decode("utf-8", "replace")
-        self.proc.stdout.close()
-        self.proc.stderr.close()
+        code, out, err = super().finish(timeout)
+        check(not self.echoed, "a token leaked into a host stream or reply")
         LEAKS.append((self.token, self.line + out + err))
         return code, out, err
 
@@ -221,20 +191,23 @@ def doc(field, revision, question=None, answer=None):
 
 def exchange(srv, body, **kw):
     """Send one request, reap the host and prove the listener is gone."""
-    if not check(srv.port is not None, f"no announced URL: {srv.line!r}"):
-        srv.finish(5)
-        return None, None, None
-    reply = srv.post(body, **kw)
-    code, out, err = srv.finish()
-    check(code is not None, "the one-shot host never exited")
     try:
-        socket.create_connection(("127.0.0.1", srv.port), timeout=2).close()
-        check(False, "the listener is still open after exit")
-    except OSError:
-        check(True, "listener closed")
-    LEAKS.append((srv.token, (reply or b"").decode("utf-8", "replace")))
-    status, text = parse(reply)
-    return status, text, code
+        if not check(srv.port is not None, f"no announced URL: {srv.line!r}"):
+            return None, None, None
+        reply = srv.post(body, **kw)
+        code, out, err = srv.finish()
+        check(srv.failed is None, f"the exchange failed: {srv.failed}")
+        check(code is not None, "the one-shot host never exited")
+        try:
+            socket.create_connection(("127.0.0.1", srv.port), timeout=2).close()
+            check(False, "the listener is still open after exit")
+        except OSError:
+            check(True, "listener closed")
+        LEAKS.append((srv.token, (reply or b"").decode("utf-8", "replace")))
+        status, text = parse(reply)
+        return status, text, code
+    finally:
+        srv.close()
 
 
 def confirmed(text):
@@ -245,6 +218,43 @@ def confirmed(text):
 def unchanged(case, before, launches, what):
     check(tree(case.store) == before, f"{what}: the store changed")
     check(len(case.launches()) == launches, f"{what}: launches changed")
+
+
+def competing_write(c, tag):
+    """A host that waits while another one cancels the run is refused."""
+    rev = c.revision()
+    waiting = c.serve("resume", rev)
+    try:
+        check(waiting.port is not None, f"{tag}: competing-write host announced")
+        status, text, _ = exchange(c.serve("cancel", rev), doc("workflowCancel", rev))
+        check(confirmed(text) is not None, f"{tag}: competing cancel confirmed")
+        before, count = tree(c.store), len(c.launches())
+        reply = waiting.post(doc("workflowResume", rev))
+        waiting.finish()
+        check(waiting.failed is None and not waiting.echoed, f"{tag}: waiting exchange: {waiting.failed}")
+        _, text = parse(reply)
+        LEAKS.append((waiting.token, text))
+        check(confirmed(text) is None, f"{tag}: resume after a competing write confirmed: {text!r}")
+        unchanged(c, before, count, f"{tag}: competing write")
+    finally:
+        waiting.close()
+
+
+def idle_signal(host, sig, want, tag):
+    """An idle host ends cooperatively on sig and closes its listener."""
+    try:
+        check(host.port is not None, f"{tag}: signal host announced")
+        host.proc.send_signal(sig)
+        code, _, _ = host.finish(20)
+        check(code == want, f"{tag}: signal {sig.name} exit {code}")
+        if host.port is not None:
+            try:
+                socket.create_connection(("127.0.0.1", host.port), timeout=2).close()
+                check(False, f"{tag}: listener open after {sig.name}")
+            except OSError:
+                check(True, "listener closed")
+    finally:
+        host.close()
 
 
 def run_suite(binary):
@@ -378,46 +388,34 @@ def run_suite(binary):
     check(confirmed(text) == c.revision(), f"{tag}: granted resume revision equals session status")
 
     # A competing write between host start and the request makes the launch revision stale.
-    c = Case(binary)
-    rev = c.revision()
-    waiting = c.serve("resume", rev)
-    check(waiting.port is not None, f"{tag}: competing-write host announced")
-    status, text, _ = exchange(c.serve("cancel", rev), doc("workflowCancel", rev))
-    check(confirmed(text) is not None, f"{tag}: competing cancel confirmed")
-    before, count = tree(c.store), len(c.launches())
-    reply = waiting.post(doc("workflowResume", rev))
-    waiting.finish()
-    _, text = parse(reply)
-    LEAKS.append((waiting.token, text))
-    check(confirmed(text) is None, f"{tag}: resume after a competing write confirmed: {text!r}")
-    unchanged(c, before, count, f"{tag}: competing write")
+    competing_write(Case(binary), tag)
 
     # SIGTERM and SIGINT while idle stop cooperatively: signal exit status, listener closed, no change.
     for sig, want in ((signal.SIGTERM, 143), (signal.SIGINT, 130)):
         c = Case(binary)
         rev = c.revision()
         before, count = tree(c.store), len(c.launches())
-        host = c.serve("resume", rev)
-        check(host.port is not None, f"{tag}: signal host announced")
-        host.proc.send_signal(sig)
-        code, out, err = host.finish(20)
-        check(code == want, f"{tag}: signal {sig.name} exit {code}")
-        try:
-            socket.create_connection(("127.0.0.1", host.port), timeout=2).close()
-            check(False, f"{tag}: listener open after {sig.name}")
-        except OSError:
-            check(True, "listener closed")
+        idle_signal(c.serve("resume", rev), sig, want, tag)
         unchanged(c, before, count, f"{tag}: idle {sig.name}")
 
 
-for binary in sys.argv[1:]:
-    run_suite(binary)
 
-for token, data in LEAKS:
-    check(token not in data, "a token leaked into a host stream or reply")
-    check(PROMPT not in data, "the question prompt leaked into a host stream or reply")
-check(CHECKED[0] > 100, f"too few checks ran: {CHECKED[0]}")
-if FAILURES:
-    print(f"\n{len(FAILURES)} of {CHECKED[0]} checks failed", flush=True)
-    sys.exit(1)
-print(f"graphql-control acceptance ok: {CHECKED[0]} checks over {CASES[0]} stores")
+def main():
+    try:
+        for binary in sys.argv[1:]:
+            run_suite(binary)
+    finally:
+        one_shot.close_all()
+
+    for token, data in LEAKS:
+        check(token not in data, "a token leaked into a host stream or reply")
+        check(PROMPT not in data, "the question prompt leaked into a host stream or reply")
+    check(CHECKED[0] > 100, f"too few checks ran: {CHECKED[0]}")
+    if FAILURES:
+        print(f"\n{len(FAILURES)} of {CHECKED[0]} checks failed", flush=True)
+        sys.exit(1)
+    print(f"graphql-control acceptance ok: {CHECKED[0]} checks over {CASES[0]} stores")
+
+
+if __name__ == "__main__":
+    main()

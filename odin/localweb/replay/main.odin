@@ -3,15 +3,21 @@ package main
 // ITF replay for odin/localweb/web.qnt. Every row decodes its inputs from
 // `inp`, runs the public production decisions and compares every field of `s`.
 // `vectors` mode runs the Lean #guard rows against the production comparisons.
+// A success code is an abstract name of the route; an error code is the one
+// production put in the reply body.
+// A mismatch names the first differing field as `expected -> actual`. Success
+// prints the number of traces or vectors that were compared completely.
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strconv"
 import "core:strings"
 import lw ".."
 
 SUCCESSOR :: 99
+CODE_BYTES :: 64
 
 Record :: struct {
 	buf: [lw.RECORD_BUF]u8,
@@ -25,6 +31,8 @@ Runner :: struct {
 	inventory:                   lw.Inventory,
 	status:                      int,
 	code:                        string,
+	// lifetime: `code` may view these bytes, which live as long as the Runner.
+	code_buf:                    [CODE_BYTES]u8,
 }
 
 fail :: proc(text: string, detail: string = "") -> ! {
@@ -79,19 +87,52 @@ make_record :: proc(r: ^Record, pid, port, generation: int) {
 	r.n = len(lw.render_record(r.buf[:], pid, u16(port), token(generation, &live)))
 }
 
-request :: proc(run: ^Runner, inp: json.Object) {
-	live, supplied: [lw.TOKEN_BYTES]u8
-	host_port := integer(inp, "hostPort")
-	presented := integer(inp, "token")
-	headers: [4]lw.Header
-	headers[0] = {"Host", fmt.tprintf("127.0.0.1:%d", host_port)}
-	count := 1
-	if presented >= 0 {
-		headers[1] = {"Origin", fmt.tprintf("http://127.0.0.1:%d", host_port)}
-		headers[2] = {"X-Noko-CSRF", token(presented, &supplied)}
-		headers[3] = {"Content-Type", "application/json"}
-		count = 4
+// The error code of a refused reply, flat {"error":CODE} or nested
+// {"error":{"code":CODE}}, copied into `out`. False when the body has neither,
+// does not fit or could not be decoded.
+error_code :: proc(body: string, out: []u8, scratch: mem.Allocator) -> (code: string, ok: bool) {
+	value, err := json.parse_string(body, json.DEFAULT_SPECIFICATION, true, scratch)
+	if err != .None {return}
+	defer json.destroy_value(value, scratch)
+	root := value.(json.Object) or_return
+	found: json.String
+	#partial switch v in root["error"] {
+	case json.String: found = v
+	case json.Object: found = v["code"].(json.String) or_return
+	case: return
 	}
+	if len(found) > len(out) {return}
+	n := copy(out, found)
+	return string(out[:n]), true
+}
+
+// Each buffer holds its prefix and any signed int.
+Authority :: struct {
+	host:     [32]u8,
+	origin:   [40]u8,
+	supplied: [lw.TOKEN_BYTES]u8,
+}
+
+host_header :: proc(a: ^Authority, port: int) -> lw.Header {
+	return {"Host", fmt.bprintf(a.host[:], "127.0.0.1:%d", port)}
+}
+
+// The headers of one request; a negative `presented` is a client that is not a
+// browser. The returned strings view `a`, which outlives the admission.
+request_headers :: proc(a: ^Authority, port, presented: int) -> (headers: [4]lw.Header, count: int) {
+	headers[0] = host_header(a, port)
+	if presented < 0 {return headers, 1}
+	headers[1] = {"Origin", fmt.bprintf(a.origin[:], "http://127.0.0.1:%d", port)}
+	headers[2] = {"X-Noko-CSRF", token(presented, &a.supplied)}
+	headers[3] = {"Content-Type", "application/json"}
+	return headers, 4
+}
+
+request :: proc(run: ^Runner, inp: json.Object) {
+	live: [lw.TOKEN_BYTES]u8
+	// lifetime: the header strings view `authority` until `admit` has returned.
+	authority: Authority
+	headers, count := request_headers(&authority, integer(inp, "hostPort"), integer(inp, "token"))
 	scratch: [256]u8
 	admitted, reject := lw.admit(
 		lw.Gate{port = u16(run.port), csrf = token(run.generation, &live), peer_loopback = true},
@@ -105,13 +146,17 @@ request :: proc(run: ^Runner, inp: json.Object) {
 		run.status, run.code = lw.reject_status(reject)
 		return
 	}
-	run.status = lw.reply_for(admitted.action, run.inventory).status
-	switch admitted.action {
+	reply := lw.reply_for(admitted.action, run.inventory)
+	run.status = reply.status
+	if reply.status != 200 {
+		// An unreadable body leaves the code empty, which no expected row has.
+		run.code, _ = error_code(reply.body, run.code_buf[:], context.allocator)
+		return
+	}
+	#partial switch admitted.action {
 	case .Health: run.code = "health"
-	case .Overview: run.code = "empty" if run.status == 200 else "unavailable"
+	case .Overview: run.code = "empty"
 	case .Bootstrap: run.code = "bootstrap"
-	case .Auth_Unavailable: run.code = "service_unavailable"
-	case .Unknown_Api, .Unknown_Auth, .Not_Found: run.code = "not_found"
 	}
 }
 
@@ -138,7 +183,9 @@ step :: proc(run: ^Runner, inp: json.Object) {
 		request(run, inp)
 	case "stream":
 		scratch: [256]u8
-		host := [1]lw.Header{{"Host", fmt.tprintf("127.0.0.1:%d", run.port)}}
+		// lifetime: the header string views `authority` until `admit` has returned.
+		authority: Authority
+		host := [1]lw.Header{host_header(&authority, run.port)}
 		admitted, reject := lw.admit(lw.Gate{port = u16(run.port), peer_loopback = true}, "POST", text(inp, "path"), host[:], 0, scratch[:])
 		if reject != .None {fail("DECODE stream path")}
 		if !lw.append_fits(u64(integer(inp, "accumulated")), u64(integer(inp, "announced")), admitted.cap) {
@@ -181,7 +228,13 @@ step :: proc(run: ^Runner, inp: json.Object) {
 	}
 }
 
-compare :: proc(run: ^Runner, want: json.Object, path: string, row: int) {
+agree :: proc(field: string, want, got: $T, path: string, row: int) {
+	if want == got {return}
+	fmt.eprintfln("MISMATCH %s row %d field %s %v -> %v", path, row, field, want, got)
+	os.exit(1)
+}
+
+compare :: proc(run: ^Runner, want: json.Object, path: string, row: int) -> (compared: bool) {
 	observed_record := 0
 	if run.record.n > 0 {
 		mine := string(bytes_of(&run.record)) == string(bytes_of(&run.published))
@@ -193,23 +246,20 @@ compare :: proc(run: ^Runner, want: json.Object, path: string, row: int) {
 	case .Present: inventory = "present"
 	case .Unreadable: inventory = "unreadable"
 	}
-	same :=
-		run.phase == text(want, "phase") &&
-		run.requested == integer(want, "requested") &&
-		run.port == integer(want, "port") &&
-		run.generation == integer(want, "generation") &&
-		observed_record == integer(want, "record") &&
-		inventory == text(want, "inventory") &&
-		text(want, "profile") == "default" &&
-		run.status == integer(want, "status") &&
-		run.code == text(want, "code")
-	if !same {
-		fmt.eprintfln("MISMATCH %s row %d: phase=%s port=%d record=%d status=%d code=%s", path, row, run.phase, run.port, observed_record, run.status, run.code)
-		os.exit(1)
-	}
+	agree("phase", text(want, "phase"), run.phase, path, row)
+	agree("requested", integer(want, "requested"), run.requested, path, row)
+	agree("port", integer(want, "port"), run.port, path, row)
+	agree("generation", integer(want, "generation"), run.generation, path, row)
+	agree("record", integer(want, "record"), observed_record, path, row)
+	agree("inventory", text(want, "inventory"), inventory, path, row)
+	agree("profile", text(want, "profile"), "default", path, row)
+	agree("status", integer(want, "status"), run.status, path, row)
+	agree("code", text(want, "code"), run.code, path, row)
+	return true
 }
 
-replay :: proc(path: string) {
+// omitted is the one row the gate's control leaves uncompared, or -1.
+replay :: proc(path: string, omitted: int) -> (complete: bool) {
 	data, read_err := os.read_entire_file(path, context.allocator)
 	if read_err != nil {fail("DECODE read", path)}
 	defer delete(data)
@@ -219,14 +269,16 @@ replay :: proc(path: string) {
 	states, ok := object(value, "trace")["states"].(json.Array)
 	if !ok || len(states) < 2 {fail("DECODE states", path)}
 	run := Runner{phase = "stopped", generation = 1}
+	compared := 0
 	for state, row in states {
 		fields := object(state, "state")
 		if row > 0 {step(&run, object(fields["inp"], "inp"))}
-		compare(&run, object(fields["s"], "s"), path, row)
+		if row != omitted && compare(&run, object(fields["s"], "s"), path, row) {compared += 1}
 	}
+	return compared == len(states)
 }
 
-vector :: proc(row: string) {
+vector :: proc(row: string) -> (compared: bool) {
 	parts := strings.split(row, ",")
 	defer delete(parts)
 	if len(parts) != 5 {fail("DECODE vector", row)}
@@ -243,16 +295,29 @@ vector :: proc(row: string) {
 	case: fail("DECODE vector name", row)
 	}
 	if got != (parts[4] == "true") {fail("MISMATCH vector", row)}
+	return true
 }
 
+// `omit-one` is the gate's control of the counting: it leaves one comparison
+// out of the same inputs.
 main :: proc() {
-	if len(os.args) < 2 {fail("usage: replay TRACE... | replay vectors ROW...")}
-	if os.args[1] == "vectors" {
-		if len(os.args) < 3 {fail("no vectors")}
-		for row in os.args[2:] {vector(row)}
-		fmt.println("vectors", len(os.args) - 2)
+	args := os.args[1:]
+	omit := len(args) > 0 && args[0] == "omit-one"
+	if omit {args = args[1:]}
+	if len(args) == 0 {fail("usage: replay [omit-one] TRACE... | [omit-one] vectors ROW...")}
+	if args[0] == "vectors" {
+		if len(args) < 2 {fail("no vectors")}
+		checked := 0
+		for row, i in args[1:] {
+			if omit && i == 0 {continue}
+			if vector(row) {checked += 1}
+		}
+		fmt.println("vectors", checked)
 		return
 	}
-	for path in os.args[1:] {replay(path)}
-	fmt.println("replayed", len(os.args) - 1)
+	replayed := 0
+	for path, i in args {
+		if replay(path, 1 if omit && i == 0 else -1) {replayed += 1}
+	}
+	fmt.println("replayed", replayed)
 }

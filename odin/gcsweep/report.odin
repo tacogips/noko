@@ -211,7 +211,7 @@ fill_category :: proc(c: ^Category_Report, run: Category_Run) {
 }
 
 @(private)
-evaluate_store :: proc(t: ^Target_Report, store: Store, pruning: bool, mode: Mode) {
+evaluate_store :: proc(t: ^Target_Report, store: Store, pruning: bool, mode: Mode, independent: bool) {
 	// Results keeps its active policy snapshot even when no store was examined.
 	t.results.has_policy = t.results.state == .Active
 	if !store.bound {
@@ -236,7 +236,8 @@ evaluate_store :: proc(t: ^Target_Report, store: Store, pruning: bool, mode: Mod
 		fill_category(&t.results, run.results)
 		fill_category(&t.messages, run.messages)
 		// Messages that follow results report what left with them.
-		if mode == .Apply && !run.messages.examined && run.results.examined {
+		// Messages with a policy of their own stay when results are removed.
+		if mode == .Apply && !independent && !run.messages.examined && run.results.examined {
 			t.messages.removed_count = run.results.removed_count
 			t.messages.removed_bytes = run.followed_bytes
 		}
@@ -313,14 +314,17 @@ build :: proc(
 	allocator := context.allocator,
 ) -> (report: Report, ok: bool) {
 	if len(inputs) > MAX_TARGETS {return}
-	report.mode = mode
-	report.count = len(inputs)
-	report.skipped.allocator = allocator
-	defer if !ok {report_destroy(&report)}
+	// Built here and published once: a defer cannot take back a returned value.
+	built: Report
+	built.mode = mode
+	built.count = len(inputs)
+	built.skipped.allocator = allocator
+	published := false
+	defer if !published {report_destroy(&built)}
 	pruning := pruning_requested(inputs)
 	store_failed, cap_missed := false, false
 	for input, i in inputs {
-		t := &report.targets[i]
+		t := &built.targets[i]
 		t.kind, t.root = input.kind, input.root
 		t.results = category_report(input.policy, .Results)
 		t.messages = category_report(input.policy, .Messages)
@@ -333,37 +337,38 @@ build :: proc(
 			continue
 		}
 		if i == 0 {
-			evaluate_store(t, store, pruning, mode)
+			evaluate_store(t, store, pruning, mode, input.policy.independent)
 			store_failed = t.warnings != {}
 		}
 		evaluate_logs(t, input, mode, now_ns, allocator)
 		if .Logs_Unavailable in t.warnings || (t.logs.has_cap && !t.logs.cap_achieved) {cap_missed = true}
-		if t.logs.before > max(u64) - report.log_before || t.logs.remaining > max(u64) - report.log_remaining {
+		if t.logs.before > max(u64) - built.log_before || t.logs.remaining > max(u64) - built.log_remaining {
 			return
 		}
-		report.log_before += t.logs.before
-		report.log_remaining += t.logs.remaining
-		report.log_selected += t.logs.selected_count
-		report.log_removed += t.logs.removed_count
+		built.log_before += t.logs.before
+		built.log_remaining += t.logs.remaining
+		built.log_selected += t.logs.selected_count
+		built.log_removed += t.logs.removed_count
 		if input.generated_failed {
 			t.warnings += {.Generated_Unavailable}
 		} else {
 			for path in input.aged {
-				if _, err := append(&report.skipped, path); err != nil {return}
+				if _, err := append(&built.skipped, path); err != nil {return}
 			}
 		}
 	}
-	report.results = {state = state_of(summary.limits[.Results]), cap_achieved = !store_failed}
-	report.messages = {
+	built.results = {state = state_of(summary.limits[.Results]), cap_achieved = !store_failed}
+	built.messages = {
 		state        = state_of(summary.limits[.Messages]),
 		follows      = !summary.independent,
 		cap_achieved = !store_failed,
 	}
-	report.logs = {state = state_of(summary.limits[.Logs]), cap_achieved = !cap_missed}
+	built.logs = {state = state_of(summary.limits[.Logs]), cap_achieved = !cap_missed}
 	// Only the first target owns the shared store.
 	if len(inputs) > 0 && store.bound && !inputs[0].unsafe_root {
-		summarize(&report.results, store.run.results, inputs[0].policy.limits[.Results])
-		summarize(&report.messages, store.run.messages, inputs[0].policy.limits[.Messages])
+		summarize(&built.results, store.run.results, inputs[0].policy.limits[.Results])
+		summarize(&built.messages, store.run.messages, inputs[0].policy.limits[.Messages])
 	}
-	return report, true
+	published = true
+	return built, true
 }

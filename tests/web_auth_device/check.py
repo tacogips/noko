@@ -14,9 +14,11 @@ import re
 import select
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 
 PREFIX = "/api/v1/auth/device/"
 ROUTES = ["start", "info", "poll", "cancel"]
@@ -256,6 +258,115 @@ def exchange(work, approve, binary):
         server.kill()
 
 
+def refused_busy(answer):
+    """A 503 whose whole body is the service_unavailable envelope."""
+    head, separator, body = answer.partition(b"\r\n\r\n")
+    return bool(separator) and head.startswith(b"HTTP/1.1 503 ") and body == envelope("service_unavailable")
+
+
+def control_connect(fixture):
+    """The private control socket of the default profile, connected by its short
+    name because the full path may exceed the address limit."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    before = os.getcwd()
+    try:
+        sock.settimeout(20)
+        os.chdir(fixture.home / ".noko" / "serve-control" / "default")
+        sock.connect("control.sock")
+    except BaseException:
+        sock.close()
+        raise
+    finally:
+        os.chdir(before)
+    return sock
+
+
+def read_to_close(sock, deadline):
+    received = b""
+    while True:
+        remaining = deadline - time.monotonic()
+        check(remaining > 0, "a staged request stalled")
+        sock.settimeout(remaining)
+        chunk = sock.recv(4096)
+        if not chunk:
+            return received
+        received += chunk
+
+
+def staged(server, fixture, value):
+    """Several partial polls, a bootstrap and one control status frame are held
+    open, then completed together. Every answer arrives under one deadline,
+    shorter than a single busy wait, while the other writer still holds the
+    store."""
+    text = json.dumps(bound(value)).encode()
+    poll = server.head("poll", f"Content-Length: {len(text)}") + text
+    bootstrap = f"GET /api/v1/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:{server.port}\r\n\r\n".encode()
+    # Version 1, the status verb, the profile and an identity. With no instance
+    # store the answer is Unconfigured.
+    payload = bytes([1, 0, 7]) + b"default" + bytes([5]) + b"probe"
+    frame = len(payload).to_bytes(2, "big") + payload
+    requests = [poll, poll, poll, poll, bootstrap, frame]
+    sockets = []
+    try:
+        for data in requests[:-1]:
+            sockets.append(socket.create_connection(("127.0.0.1", server.port), timeout=20))
+            sockets[-1].sendall(data[:-1])
+        sockets.append(control_connect(fixture))
+        sockets[-1].sendall(frame[:-1])
+        for sock, data in zip(sockets, requests):
+            sock.sendall(data[-1:])
+        sockets[-1].shutdown(socket.SHUT_WR)
+        deadline = time.monotonic() + 2
+        answers = [read_to_close(sock, deadline) for sock in sockets]
+    finally:
+        for sock in sockets:
+            sock.close()
+    refusal = b"HTTP/1.1 503 Service Unavailable\r\n\r\n" + envelope("service_unavailable")
+    padded = refusal.replace(b"\r\n\r\n", b"\r\n\r\nx")
+    check(refused_busy(refusal) and not refused_busy(padded), "the refusal check accepts extra bytes")
+    for answer in answers[:4]:
+        check(refused_busy(answer), "a staged poll was not refused")
+    check(answers[4].startswith(b"HTTP/1.1 200 "), "a staged bootstrap stalled")
+    check(answers[5] == b"\x00\x02\x01\x03", "the control reply differs")
+
+
+def contention(work, approve, binary):
+    """Another writer holds the store: every change is refused at once and the
+    listener and the control socket keep serving."""
+    fixture = Fixture(work, binary, "contention")
+    server = Server(fixture, fixture.store)
+    writer = None
+    try:
+        value = started(server)
+        result = subprocess.run([str(approve), str(fixture.store), value["deviceID"], "kim"], env=fixture.env,
+                                cwd=fixture.root, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        check(result.returncode == 0, "approval seam")
+        writer = sqlite3.connect(fixture.store / DATABASE, isolation_level=None)
+        writer.execute("BEGIN IMMEDIATE")
+        devices = writer.execute("SELECT count(*) FROM devices").fetchone()
+        began = time.monotonic()
+        for _ in range(5):
+            expect(server.device("poll", bound(value)), 503, "service_unavailable")
+        expect(server.device("start", {}), 503, "service_unavailable")
+        # One busy wait of the normal policy is two seconds.
+        check(time.monotonic() - began < 2, "the listener slept on the writer")
+        check(server.request("GET", "/api/v1/bootstrap")[0] == 200, "an unrelated route stalled")
+        staged(server, fixture, value)
+        writer.execute("ROLLBACK")
+        check(writer.execute("SELECT count(*) FROM devices").fetchone() == devices, "a refused start issued a device")
+        status, body = server.device("poll", bound(value))
+        check(status == 200 and json.loads(body)["status"] == "authorized", "the device was not collected")
+        expect(server.device("poll", bound(value)), 410, "expired")
+        # A stop is not delayed by a held writer.
+        writer.execute("BEGIN IMMEDIATE")
+        expect(server.device("start", {}), 503, "service_unavailable")
+        server.stop()
+    finally:
+        if writer is not None:
+            writer.close()
+        server.kill()
+
+
 def capacity(work, binary):
     fixture = Fixture(work, binary, "capacity")
     server = Server(fixture, fixture.store)
@@ -274,6 +385,7 @@ def main():
     for binary in binaries:
         unmounted(work, binary)
         exchange(work, approve, binary)
+        contention(work, approve, binary)
         capacity(work, binary)
         print("loopback device authorization ok", Path(binary).parent.name, flush=True)
 

@@ -6,21 +6,52 @@ executable and appends what it saw to `<self>.obs`: its argv, process ID and
 group, every stdin line and, when `db` names the drone database, the states of
 the rows that exist when it starts. A stalled fixture ends itself after 40 s.
 It has no provider, credential or network.
+
+Custody, for a harness that opts in: a fixture and the child it spawns hold a
+shared lock on `fixture.lock` beside the executable until they exit, and both
+end when the file `closed` appears there, also before anything was logged. The
+harness writes `closed` and then takes the lock exclusively
+(tests/owned.py wait_unlocked). Without `closed` nothing changes. The file is
+self-contained: it is copied into the fixture executable.
 """
+import fcntl
 import json
 import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 SELF = os.path.abspath(sys.argv[0])
+CLOSED = os.path.join(os.path.dirname(SELF), "closed")
+# Taken before `closed` is looked at: a harness that did not wait for this
+# fixture wrote `closed` before.
+ALIVE = os.open(os.path.join(os.path.dirname(SELF), "fixture.lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+fcntl.flock(ALIVE, fcntl.LOCK_SH)
+if os.path.exists(CLOSED):
+    os._exit(143)
 ARGS = sys.argv[1:]
 with open(SELF + ".cfg", encoding="utf-8") as handle:
     CFG = json.load(handle)
 SCENARIO = CFG.get("scenario", "ok")
 NAME = os.path.basename(SELF)
 STALL_SECONDS = 40
+# The child of a stalled turn. It ends on `closed` or after the stall.
+CHILD = """import os, sys, time
+end = time.monotonic() + float(sys.argv[2])
+while not os.path.exists(sys.argv[1]) and time.monotonic() < end:
+    time.sleep(0.02)
+"""
+
+
+def watch_closed():
+    while not os.path.exists(CLOSED):
+        time.sleep(0.02)
+    os._exit(143)
+
+
+threading.Thread(target=watch_closed, daemon=True).start()
 
 
 def note(**record):
@@ -71,8 +102,12 @@ def wait_for_release():
 
 
 def stall():
-    if SCENARIO == "stall_with_child":
-        child = subprocess.Popen(["/bin/sleep", str(STALL_SECONDS)])
+    if SCENARIO in ("stall_with_child", "die_before_note"):
+        # It inherits the lock, so that its exit is witnessed too.
+        child = subprocess.Popen([sys.executable, "-I", "-B", "-c", CHILD, CLOSED, str(STALL_SECONDS)],
+                                 pass_fds=(ALIVE,))
+        if SCENARIO == "die_before_note":
+            os._exit(9)
         note(child=child.pid)
     time.sleep(STALL_SECONDS)
     sys.exit(94)
@@ -88,7 +123,7 @@ def claude(read):
     if SCENARIO in ("stall", "stall_with_child", "gate"):
         send({"type": "stream_event", "session_id": "s", "event": {
             "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "working"}}})
-    if SCENARIO in ("stall", "stall_with_child"):
+    if SCENARIO in ("stall", "stall_with_child", "die_before_note"):
         stall()
     if SCENARIO == "gate":
         wait_for_release()

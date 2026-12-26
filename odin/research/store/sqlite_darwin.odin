@@ -4,6 +4,7 @@ package researchstore
 // Private SQLite primitives over Hako's pinned archive. No system SQLite and no
 // extension loading. Declarations match odin/memory/store exactly.
 
+import "../../sqlitefile"
 import "core:mem"
 import "core:sys/posix"
 
@@ -34,6 +35,7 @@ Error :: enum u8 {
 	Corrupt,
 	Io,
 	Conflict, // the admission or compare in the write transaction refused
+	Full, // the append would pass the turn or transcript bound
 }
 
 @(private) DB_NAME :: "research.db"
@@ -138,8 +140,9 @@ col_text :: proc(stmt: rawptr, col: i32, a: mem.Allocator) -> (string, Error) {
 // One open database. Closing rolls back anything uncommitted.
 @(private)
 Conn :: struct {
-	db:     rawptr,
-	in_txn: bool,
+	db:      rawptr,
+	in_txn:  bool,
+	writing: bool, // the transaction holds the writer
 }
 
 @(private)
@@ -157,50 +160,64 @@ commit :: proc(c: ^Conn) -> Error {
 	return .None
 }
 
-@(private)
-private_file :: proc(st: posix.stat_t) -> bool {
-	return u32(transmute(posix._mode_t)st.st_mode) == 0o100600 && u32(st.st_uid) == u32(posix.geteuid()) && st.st_nlink == 1
+when ODIN_TEST {
+	// A host test swaps the path only while SQLite opens it: false before the
+	// open, true right after it. No product build has this variable.
+	@(private, thread_local)
+	around_open: proc(opened: bool)
 }
 
 // Check the 0700 directory and its 0600 database, then begin a transaction and
-// validate the format. A read never creates anything.
+// validate the format. A read never creates anything. On an error no connection
+// stays open.
 @(private)
-open_conn :: proc(root: string, write, create: bool) -> (c: Conn, err: Error) {
-	defer if err != .None {close_conn(&c)}
-	if len(root) < 1 || len(root) > 4096 {return c, .Invalid}
+open_conn :: proc(root: string, write, create: bool) -> (Conn, Error) {
+	c: Conn
+	if err := open_into(&c, root, write, create); err != .None {
+		close_conn(&c)
+		return {}, err
+	}
+	return c, .None
+}
+
+// The caller closes c on every result.
+@(private)
+open_into :: proc(c: ^Conn, root: string, write, create: bool) -> Error {
+	if len(root) < 1 || len(root) > 4096 {return .Invalid}
 	path: [4200]u8
 	n := copy(path[:], root)
 	dir := posix.open(cstring(&path[0]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	if dir < 0 {return c, .Invalid}
+	if dir < 0 {return .Invalid}
 	defer posix.close(dir)
 	dst: posix.stat_t
-	if posix.fstat(dir, &dst) != .OK {return c, .Io}
-	if u32(transmute(posix._mode_t)dst.st_mode) != 0o040700 || u32(dst.st_uid) != u32(posix.geteuid()) {return c, .Invalid}
-	fd := posix.openat(dir, DB_NAME, {.RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
-	if fd < 0 {
-		if posix.errno() != .ENOENT {return c, .Invalid}
-		if !create {return c, .Not_Found}
-		fd = posix.openat(dir, DB_NAME, {.RDWR, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600))
-		if fd < 0 {return c, .Busy}
+	if posix.fstat(dir, &dst) != .OK {return .Io}
+	if u32(transmute(posix._mode_t)dst.st_mode) != 0o040700 || u32(dst.st_uid) != u32(posix.geteuid()) {return .Invalid}
+	// No descriptor of ours is left on an existing database: SQLite owns them all.
+	leaf, admission := sqlitefile.admit(dir, DB_NAME, create)
+	switch admission {
+	case .Admitted:
+	case .Absent: return .Not_Found
+	case .Unsafe: return .Invalid
+	case .Io: return .Io
 	}
-	st: posix.stat_t
-	ok := posix.fstat(fd, &st) == .OK && private_file(st)
-	// Close before SQLite opens the path so no descriptor of ours drops its locks.
-	posix.close(fd)
-	if !ok {return c, .Invalid}
 	n += copy(path[n:], "/" + DB_NAME)
-	if rc := sqlite3_open_v2(cstring(&path[0]), &c.db, 0x2, nil); rc != 0 {return c, rc_error(rc)}
+	when ODIN_TEST {if around_open != nil {around_open(false)}}
+	rc := sqlite3_open_v2(cstring(&path[0]), &c.db, 0x2, sqlitefile.VFS)
+	when ODIN_TEST {if around_open != nil {around_open(true)}}
+	if rc != 0 {return rc_error(rc)}
+	// Before the first statement: nothing is read from or written to another file.
+	if !sqlitefile.opened_file_is(c.db, leaf.device, leaf.inode) {return .Invalid}
 	after: posix.stat_t
-	if posix.fstatat(dir, DB_NAME, &after, {.SYMLINK_NOFOLLOW}) != .OK || !private_file(after) || after.st_ino != st.st_ino || after.st_dev != st.st_dev {
-		return c, .Invalid
+	if posix.fstatat(dir, DB_NAME, &after, {.SYMLINK_NOFOLLOW}) != .OK || !sqlitefile.private_file(after) || u64(after.st_ino) != leaf.inode || u64(after.st_dev) != leaf.device {
+		return .Invalid
 	}
-	if sqlite3_busy_timeout(c.db, BUSY_MS) != 0 {return c, .Io}
+	if sqlite3_busy_timeout(c.db, BUSY_MS) != 0 {return .Io}
 	exec(c.db, "PRAGMA trusted_schema=OFF") or_return
 	exec(c.db, "PRAGMA synchronous=FULL") or_return
 	exec(c.db, "PRAGMA fullfsync=ON") or_return
 	exec(c.db, write ? "BEGIN IMMEDIATE" : "BEGIN") or_return
-	c.in_txn = true
-	return c, validate(&c, create)
+	c.in_txn, c.writing = true, write
+	return validate(c, create)
 }
 
 @(private) APPLICATION_ID :: 1313755731

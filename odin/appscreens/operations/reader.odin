@@ -132,47 +132,108 @@ unreadable :: proc(problem: ^appmodel.Problem) -> appmodel.Read_Status {
 	return .Failed
 }
 
-reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
-	marks: Marks
+// The log is rotated by a writer that the reader never locks: an attempt that
+// meets a rotation is repeated this often, then left to the next poll.
+MAX_ATTEMPTS :: 3
+
+// The descriptors of one attempt.
+@(private)
+Handles :: struct {
+	folder:     Log_Folder,
+	has_folder: bool,
+	fds:        [Which]i32,
+	open:       [Which]bool,
+}
+
+// Closes every descriptor of the attempt, each once. False: a close failed.
+@(private)
+release :: proc(r: ^Reader, h: ^Handles) -> bool {
+	ok := true
 	for which in Which {
-		marks.stamps[which], marks.states[which] = r.store.stamp(r.store.user, r.home, which)
-		if marks.states[which] == .Refused || marks.states[which] == .Failed {return unreadable(problem)}
+		if h.open[which] && !r.store.close(r.store.user, h.fds[which]) {ok = false}
 	}
-	if !full && r.published && marks == r.marks {return .Unchanged}
-	if stop != nil && appservice.signal_stopped(stop) {return .Unchanged}
+	if h.has_folder && !r.store.close(r.store.user, h.folder.fd) {ok = false}
+	h^ = {}
+	return ok
+}
+
+// marks tells what r.published and r.marks become, only after a Published draft
+// whose descriptors all closed.
+reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
+	for _ in 0 ..< MAX_ATTEMPTS {
+		if stop != nil && appservice.signal_stopped(stop) {return .Unchanged}
+		h: Handles
+		marks := Marks{states = {.Current = .Missing, .Rotated = .Missing}}
+		status, again := read_attempt(r, &h, &marks, full, stop, draft, problem)
+		if !release(r, &h) {return unreadable(problem)}
+		if again {continue}
+		if status == .Published {r.published, r.marks = true, marks}
+		return status
+	}
+	// Still being replaced: what is shown stays and the next poll reads again.
+	return .Unchanged
+}
+
+// Fills h, which the caller releases, and marks. again: the log was replaced
+// under the attempt, which published nothing.
+@(private)
+read_attempt :: proc(r: ^Reader, h: ^Handles, marks: ^Marks, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> (status: appmodel.Read_Status, again: bool) {
+	folder, found := r.store.folder(r.store.user, r.home)
+	if found == .Refused || found == .Failed {return unreadable(problem), false}
+	if found == .Read {
+		h.folder, h.has_folder = folder, true
+		for which in Which {
+			fd, stamp, state := r.store.open(r.store.user, folder, which)
+			switch state {
+			case .Read:
+				h.fds[which], h.open[which] = fd, true
+				marks.stamps[which] = stamp
+			case .Missing:
+			case .Replaced:
+				return .Unchanged, true
+			case .Refused, .Failed:
+				return unreadable(problem), false
+			}
+			marks.states[which] = state
+		}
+	}
+	// A rotation between the two opens shows one file under both names.
+	current, rotated := marks.stamps[.Current], marks.stamps[.Rotated]
+	if h.open[.Current] && h.open[.Rotated] && current.device == rotated.device && current.inode == rotated.inode {
+		return .Unchanged, true
+	}
+	if !full && r.published && marks^ == r.marks {return .Unchanged, false}
+	if stop != nil && appservice.signal_stopped(stop) {return .Unchanged, false}
 	r.count, r.skipped, r.cut = 0, 0, false
-	current, rotated: File_State = .Missing, .Missing
-	n, whole, state := r.store.tail(r.store.user, r.home, .Current, r.buffer)
-	current = state
-	if state == .Refused || state == .Failed {return unreadable(problem)}
-	if state == .Read {
-		if n < 0 || n > len(r.buffer) {return unreadable(problem)}
-		if !whole {r.cut = true}
-		scan(r, r.buffer[:n], whole)
+	whole := false
+	if h.open[.Current] {
+		n, all, state := r.store.tail(r.store.user, h.fds[.Current], current.size, r.buffer)
+		if state != .Read || n < 0 || n > len(r.buffer) {return unreadable(problem), false}
+		whole = all
+		if !all {r.cut = true}
+		scan(r, r.buffer[:n], all)
 	}
 	// The rest comes from the rotated file, unless older current lines are hidden.
-	if state == .Missing || (whole && r.count < MAX_ENTRIES) {
-		m, all, other := r.store.tail(r.store.user, r.home, .Rotated, r.buffer)
-		rotated = other
-		if other == .Refused || other == .Failed {return unreadable(problem)}
-		if other == .Read {
-			if m < 0 || m > len(r.buffer) {return unreadable(problem)}
+	if h.open[.Rotated] {
+		if !h.open[.Current] || (whole && r.count < MAX_ENTRIES) {
+			n, all, state := r.store.tail(r.store.user, h.fds[.Rotated], rotated.size, r.buffer)
+			if state != .Read || n < 0 || n > len(r.buffer) {return unreadable(problem), false}
 			if !all {r.cut = true}
-			scan(r, r.buffer[:m], all)
+			scan(r, r.buffer[:n], all)
+		} else {
+			r.cut = true
 		}
-	} else if state == .Read && marks.states[.Rotated] == .Read {
-		r.cut = true
 	}
 	data, ok := appmodel.draft_new(draft, Data)
 	if !ok {
 		appmodel.problem_set(problem, "Not enough memory.")
-		return .Failed
+		return .Failed, false
 	}
 	entries, eerr := make([]Entry, r.count, draft.allocator)
 	services, serr := make([]Service, MAX_SERVICES, draft.allocator)
 	if eerr != nil || serr != nil {
 		appmodel.problem_set(problem, "Not enough memory.")
-		return .Failed
+		return .Failed, false
 	}
 	copy(entries, r.entries[:r.count])
 	count := services_of(entries, services)
@@ -181,10 +242,9 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 		services = services[:count],
 		skipped  = r.skipped,
 		cut      = r.cut,
-		absent   = current == .Missing && rotated == .Missing,
+		absent   = !h.open[.Current] && !h.open[.Rotated],
 	}
-	r.published, r.marks = true, marks
-	return .Published
+	return .Published, false
 }
 
 // The last event of each name and how often it restarted, ordered by name.

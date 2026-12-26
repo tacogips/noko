@@ -74,6 +74,11 @@ in Noko. Never retry a refused device with the default.
   before output. Require string uid and name and boolean default. Emit
   compact escaped JSON lines in input order with sorted keys
   `isDefault`, `name`, `uid`. End with a newline even for an empty array.
+  One monotonic budget of ten seconds covers every read, interruption,
+  diagnostic and the helper's exit. It is checked again before a chunk, an
+  end of stream, an exit or the finished list is accepted. Teardown keeps its
+  own two second windows. On expiry output nothing. Refuse the
+  whole list when a byte of it cannot be retained. Capture has no budget.
 * Run `capture [--device UID] --voice-processing true|false` as separate
   arguments. Read one JSON line within 4096 bytes. Require integer
   protocol 1, sampleRate 16000, channels 1 and format string `s16le`.
@@ -88,10 +93,18 @@ Check cancellation before each read and interrupt blocked I/O. Header
 cancellation fails startup. After admission, explicit cancellation stops
 reads and discards undelivered data. Flush delivered samples once on that
 stop or clean prefix-boundary EOF with successful child exit. Never flush
-on corruption, read failure or nonzero exit. Drain stderr concurrently,
+on corruption, read failure or nonzero exit. An end of stream, a read error
+or an observed exit is judged as such even when a cancellation arrives with
+it, and a lost child or an expired exit wait stays a failure. A device
+inventory instead refuses everything once cancelled or expired. Drain stderr concurrently,
 keeping at most 8192 bytes. Own cleanup from spawn even on header refusal.
-Close pipes, shut down with two seconds of grace, force termination if
-needed, reap and join drains. Bound exit waits and make them interruptible.
+The helper leads its own process group. Observe its exit without reaping,
+so that its pid and group id cannot be reused. Close pipes, send TERM to the
+group unless the leader has exited and nothing holds stderr, allow two
+seconds, send KILL to the group, then reap once and signal nothing further.
+Bound exit waits and make them interruptible.
+If the helper is ever found not to be our child, signal nothing further,
+close both pipes and report failed shutdown.
 Report the first failure, including shutdown failure if otherwise successful.
 Return 1 on unavailable, capture, inbox or output failure and 0 on success.
 
@@ -123,14 +136,18 @@ refuse collisions. Write all bytes to a private temporary file with mode
 0600. Encode a 44-byte canonical RIFF/WAVE PCM header, mono 16000 Hz,
 32000 bytes/s, alignment 2, 16 bits, then little-endian samples. Check
 u32 data and RIFF sizes. Sync, atomically publish without replacement
-and sync the directory. Fail closed where these guarantees are unavailable.
+and sync the directory. Close the staged writer before publishing and refuse
+on a failed close. Publish or remove the staged name only while it still
+holds the file this commit created. Fail closed where these guarantees are
+unavailable.
 
 Before publication a failed write leaves prior entries and bytes unchanged.
 Remove owned temporary state and any newly created empty inbox on rollback.
 Do not prune or announce. After publication prune only regular matching
 files. Ignore vanished entries. Remove age strictly above retention, then
 oldest by ascending (mtime ns, name) until at most 1000 remain. Zero
-seconds disables both limits. After successful pruning flush one sorted
+seconds disables both limits, so nothing is listed. Remove nothing unless
+the whole listing was read and its stream closed cleanly. After successful pruning flush one sorted
 JSON line with `durationMs` equal to sample count divided by 16 rounded
 down, canonical absolute `path` and finite `peakDb` equal to
 `20 log10(max(abs(widened sample))/32768)` or -120 for zero.
@@ -170,15 +187,21 @@ Report this gap explicitly. Never promise session rollback or retry blindly.
    and no placeholders or added axioms. Prove the inclusive comparator
    given ordered finite RMS and cutoff, exact frame length acceptance,
    minimum and hangover decisions, suffix bound and positive bounded take
-   for used below L and nonempty remainder. Prove conservation across
-   splits. Native vectors check floating math, encoding and OS behavior.
+   for used below L and nonempty remainder. Prove that enough fuel completes
+   a split with positive bounded takes, the first within the remaining space,
+   adding up to the input. Leftover input is never a take. Native vectors check floating math, encoding and OS behavior.
 5. Check Quint with fixed seeds and deterministic witnesses for admission,
-   fragmented reads, split, drop, publish, cancel, refusal and reap.
+   fragmented reads, split, drop, publish, cancel, refusal and reap. A tail
+   stays pending until completed. A refused sink fails the step and nothing
+   after it is processed. An admitted frame is delivered once, whole.
    Record init and all action inputs. Replay from a separate Odin consumer
    through production steps using only inputs. Compare phase, pending,
-   suffix, used, voiced, silence, ordered emissions, errors and ownership
-   after init and every step. Require divergence on targeted comparator,
-   odd-length, cap, reorder, double-flush and missing-reap mutants.
+   suffix, used, voiced, silence, ordered emissions, sink attempts, delivered
+   frames and samples, errors and ownership (both streams) after init and
+   every step. Require each mutant to diverge in its named witness: comparator,
+   odd-length, cap, reorder, double-flush, missing-reap, missing-stderr-close,
+   drop-pending, ignore-sink, lost-frame and short-frame. The last two act on
+   the maximum frame only.
    Minimize genuine failures and retain replayed regressions under tests.
 6. Check compiler dependency closure and external positive and negative
    imports. Require host to voice and reject access to private adapters.

@@ -34,6 +34,8 @@ def main():
     save(script)
     if kind == "sleep":
         time.sleep(60)
+        # Only a sleep that ran out gets here: what a signal ended leaves no file.
+        (case / "slept.json").write_text(json.dumps({"pid": os.getpid()}))
         return 0
     if kind == "huge":
         block = b"x" * 65536

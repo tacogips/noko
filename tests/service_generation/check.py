@@ -43,6 +43,7 @@ import re
 import select
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -107,21 +108,77 @@ def cli(binary, args, timeout=60):
     return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
 
 
+def observed(path):
+    """Type, mode and content of one entry. A link is its target and is never followed."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        return ("link", os.readlink(path))
+    if stat.S_ISDIR(st.st_mode):
+        return ("dir", stat.S_IMODE(st.st_mode))
+    if stat.S_ISREG(st.st_mode):
+        return ("file", stat.S_IMODE(st.st_mode), hashlib.sha256(Path(path).read_bytes()).hexdigest())
+    return ("other", stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode))
+
+
 def tree(root):
-    """Names, modes and content digests of everything under root, links not followed."""
-    seen = {}
-    for base, dirs, files in os.walk(root):
+    """Root and everything under it, by relative name. A walk that cannot finish raises."""
+    def refuse(error):
+        raise error
+
+    seen = {".": observed(root)}
+    if seen["."][0] != "dir":
+        return seen
+    for base, dirs, files in os.walk(root, onerror=refuse):
         for name in sorted(dirs + files):
             path = os.path.join(base, name)
-            st = os.lstat(path)
-            rel = os.path.relpath(path, root)
-            if os.path.islink(path):
-                seen[rel] = ("link", os.readlink(path))
-            elif os.path.isdir(path):
-                seen[rel] = ("dir", st.st_mode & 0o7777)
-            else:
-                seen[rel] = ("file", st.st_mode & 0o7777, hashlib.sha256(Path(path).read_bytes()).hexdigest())
+            seen[os.path.relpath(path, root)] = observed(path)
     return seen
+
+
+def tree_controls():
+    """The observation above must see every change the store checks depend on."""
+    base = Path(tempfile.mkdtemp(prefix="tree-controls.", dir=RUN))
+    empty, full = base / "empty", base / "full"
+    for root in (empty, full):
+        root.mkdir(mode=0o700)
+    (full / "inner").mkdir(mode=0o700)
+    child = full / "inner" / "file"
+    child.write_text("content")
+    child.chmod(0o600)
+    link = full / "link"
+    link.symlink_to("first")
+    check(tree(empty) != tree(full), "tree: empty and populated look alike")
+    before = tree(full)
+    check(tree(full) == before, "tree: an unchanged tree differs")
+    for root in (empty, full):
+        plain = tree(root)
+        root.chmod(0o750)
+        check(tree(root) != plain, f"tree: a root mode change on {root.name} was missed")
+        root.chmod(0o700)
+    child.chmod(0o640)
+    check(tree(full) != before, "tree: a child mode change was missed")
+    child.chmod(0o600)
+    link.unlink()
+    link.symlink_to("second")
+    check(tree(full) != before, "tree: a link target change was missed")
+
+    scandir = os.scandir
+
+    def refuse(path="."):
+        if os.fspath(path) == str(full / "inner"):
+            raise PermissionError(13, "forced listing failure")
+        return scandir(path)
+
+    os.scandir = refuse
+    try:
+        for attempt in (1, 2):
+            try:
+                tree(full)
+                check(False, f"tree: a failed walk was observed, attempt {attempt}")
+            except PermissionError:
+                check(True, "tree: failed walk refused")
+    finally:
+        os.scandir = scandir
 
 
 SCRATCH = {}
@@ -707,6 +764,7 @@ def run_all(binary):
 
 if len(sys.argv) < 2:
     sys.exit("usage: check.py BINARY [BINARY ...]")
+tree_controls()
 for exe in sys.argv[1:]:
     if not os.access(exe, os.X_OK):
         sys.exit(f"missing executable {exe}")

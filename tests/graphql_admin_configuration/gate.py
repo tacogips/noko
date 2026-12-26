@@ -17,6 +17,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import native_tests  # noqa: E402
+import native_tests_check  # noqa: E402
 
 if len(sys.argv) != 1:
     sys.exit("usage: gate.py")
@@ -51,6 +54,14 @@ def run(label, cmd, expect=(0,), cwd=ROOT, needles=(), timeout=1800):
         FAILURES.append(f"{label}: exit {code}, log {log}")
         print("\n".join(text.splitlines()[-30:]), flush=True)
     return ok, text
+
+
+def checked(label, cmd, cwd=ROOT):
+    """run for a test binary: a failed command ends the selection."""
+    ok, out = run(label, cmd, cwd=cwd)
+    if not ok:
+        raise native_tests.Rejected(f"{label} failed")
+    return out
 
 
 def require(cond, what):
@@ -89,32 +100,60 @@ private.mkdir()
     'main :: proc() {\n\tp: lc.Profile\n\t_, _ = lc.read_base(&p)\n}\n')
 run("private-access-refused", ["odin", "check", private], expect=(1,))
 
+# The verdicts of both hold also when optimization removes asserts.
+for label, flags in (("", []), ("-optimized", ["-O"])):
+    run(f"one-shot-controls{label}", ["python", "-B", *flags, "tests/one_shot_test.py"])
+    run(f"settings-record-controls{label}",
+        ["python", "-B", *flags, "tests/graphql_admin_configuration/settings_record.py"])
+
 # 2. Lean.
 run("lean", [".raven/raven", "lean", "prove", "odin/configadmin/proofs/Configadmin.lean"])
 
 # 3. Native tests with checked memory in both modes.
 store = ROOT / "odin/localconfig"
-ADMIN_TESTS = ",".join("localconfig." + n for n in (
+ADMIN_TESTS = ["localconfig." + n for n in (
     "admin_publish_is_conditional_and_preserving",
     "admin_publish_refuses_bad_records_pins_and_capacity",
     "admin_publish_refuses_while_locked",
-    "admin_publish_faults_are_transparent"))
-HOST_TESTS = ",".join("main." + n for n in (
+    "admin_publish_faults_are_transparent")]
+HOST_TESTS = ["main." + n for n in (
     "config_admin_foreign_principals_open_nothing",
-    "config_admin_ungranted_argument_opens_nothing"))
+    "config_admin_ungranted_argument_opens_nothing")]
 CHECKED = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
+
+
+def store_pair(binaries, mode, package, scratch, report):
+    """One store binary, run twice in private directories of its own under
+    scratch. Returns the output of each run that passed."""
+    flags = ["-vet", f"-o:{mode}", "-define:LOCALCONFIG_FAULTS=true", *CHECKED]
+    passed = {}
+    for label, names in (("admin", ADMIN_TESTS), ("store", None)):
+        fixture = Path(tempfile.mkdtemp(prefix=f"{label}-{mode}.", dir=scratch))
+        (fixture / ".raven").mkdir()
+        try:
+            if names is None:
+                passed[label] = binaries.suite(f"unit-{label}-{mode}", package, flags, cwd=fixture)
+            else:
+                passed[label] = binaries.select(f"unit-{label}-{mode}", package, flags, names, cwd=fixture)
+        except native_tests.Rejected as error:
+            report(f"unit-{label}-{mode}: {error}")
+    return passed
+
+
+# The control of that pair: a recorder stands for the compiler and the binary.
+for mode in check_modes.select(("none", "speed")):
+    native_tests_check.admin_store_control(store_pair, mode, store, Path(tempfile.mkdtemp(prefix="pair.", dir=RUN)))
+
+binaries = native_tests.Binaries(RUN, checked)
 for mode in check_modes.select(("none", "speed")):
     run(f"unit-pure-{mode}", ["odin", "test", PKG, "-vet", f"-o:{mode}", *CHECKED, f"-out:{RUN}/pure-{mode}"],
         needles=("Finished 5 tests",))
-    run(f"unit-host-{mode}", ["odin", "test", "odin/cmd/noko", "-vet", "-vet-packages:main", f"-o:{mode}", *CHECKED,
-                              f"-define:ODIN_TEST_NAMES={HOST_TESTS}", f"-out:{RUN}/host-{mode}"],
-        needles=("Finished 2 tests",))
-    for label, names, needles in (("admin", [f"-define:ODIN_TEST_NAMES={ADMIN_TESTS}"], ("Finished 4 tests",)),
-                                  ("store", [], ())):
-        fixture = Path(tempfile.mkdtemp(prefix=f"{label}-{mode}.", dir=RUN))
-        (fixture / ".raven").mkdir()
-        run(f"unit-{label}-{mode}", ["odin", "test", store, "-vet", f"-o:{mode}", "-define:LOCALCONFIG_FAULTS=true",
-                                     *CHECKED, *names, f"-out:{RUN}/{label}-{mode}"], cwd=fixture, needles=needles)
+    try:
+        binaries.select(f"unit-host-{mode}", "odin/cmd/noko",
+                        ["-vet", "-vet-packages:main", f"-o:{mode}", *CHECKED], HOST_TESTS)
+    except native_tests.Rejected as error:
+        require(False, f"unit-host-{mode}: {error}")
+    store_pair(binaries, mode, store, RUN, lambda what: require(False, what))
 
 # 4. Model, production replay and negative controls.
 traces = RUN / "traces"

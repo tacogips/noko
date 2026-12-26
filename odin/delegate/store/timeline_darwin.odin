@@ -37,7 +37,11 @@ timeline :: proc(s: ^Store, topic: string, limit: int) -> (rows: []Timeline_Row,
 			more = true
 			break
 		}
-		row := Timeline_Row{record = read_record(stmt), start = text_at(stmt, 20)}
+		row: Timeline_Row
+		read: Status
+		row.record, read = read_record(stmt)
+		if read == .Ok {row.start, read = text_at(stmt, 20)}
+		if read != .Ok {return nil, false, read}
 		if _, e := append(&out, row); e != nil {return nil, false, .Io}
 	}
 	for i in 0 ..< len(out) / 2 {
@@ -51,7 +55,7 @@ message :: proc(s: ^Store, id: string) -> (text: string, status: Status) {
 	stmt := prepare(s.db, "SELECT text FROM drones WHERE id=?", {id}) or_return
 	defer _ = sqlite3_finalize(stmt)
 	status = next_row(stmt)
-	if status == .Ok {text = text_at(stmt, 0)}
+	if status == .Ok {text, status = text_at(stmt, 0)}
 	return
 }
 
@@ -71,7 +75,9 @@ topics :: proc(s: ^Store, limit: int) -> (rows: []Topic_Row, status: Status) {
 		status = next_row(stmt)
 		if status == .Not_Found {return out[:], .Ok}
 		if status != .Ok {return nil, status}
-		row := Topic_Row{text_at(stmt, 0), sqlite3_column_int64(stmt, 1), sqlite3_column_int64(stmt, 2)}
+		topic, read := text_at(stmt, 0)
+		if read != .Ok {return nil, read}
+		row := Topic_Row{topic, sqlite3_column_int64(stmt, 1), sqlite3_column_int64(stmt, 2)}
 		if _, e := append(&out, row); e != nil {return nil, .Io}
 	}
 }

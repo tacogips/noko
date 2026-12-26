@@ -178,7 +178,7 @@ list_dir :: proc(fd: i32) -> ([]string, bool) {
 		name := strings.clone_from_cstring(cstring(raw_data(entry.d_name[:])))
 		if name == "." || name == ".." {continue}
 		if len(names) >= 100_000 {return nil, false}
-		append(&names, name)
+		if _, failed := append(&names, name); failed != nil {return nil, false}
 	}
 	if c_errno()^ != 0 {return nil, false}
 	slice.sort(names[:])

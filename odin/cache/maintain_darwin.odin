@@ -26,10 +26,10 @@ clock_now :: proc(clock: Clock, origin: time.Tick) -> i64 {
 }
 
 @(private)
-maintain_one :: proc(store: Store, id: string, expected: Identity, now_ms: i64, out: ^Result) -> Error {
+maintain_one :: proc(store: Store, id: string, arena: ^Arena, expected: Identity, now_ms: i64, out: ^Result) -> Error {
 	conn := open_conn(store, id, true, expected) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, apply_policy(conn.db, nil, now_ms, out))
+	return publish(store, &conn, arena, apply_policy(conn.db, nil, now_ms, arena, out))
 }
 
 @(private)
@@ -61,7 +61,7 @@ run_maintenance :: proc(store: Store, ids: []string, now_ms, duration_ns: i64, c
 			continue
 		}
 		one: Result
-		#partial switch maintain_one(store, id, info.identity, now_ms, &one) {
+		#partial switch maintain_one(store, id, out.arena, info.identity, now_ms, &one) {
 		case .None:
 			out.cache_count += 1
 			out.entry_count += one.stats.entry_count
@@ -89,10 +89,14 @@ maintain :: proc(store: Store, ids: []string, now_ms, duration_ns: i64, clock :=
 	if len(ids) < 1 || len(ids) > policy.MAX_BATCH || duration_ns <= 0 || duration_ns > MAXIMUM_MAINTENANCE_NS || now_ms < 0 || len(store.root) == 0 {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_maintenance(store, ids, now_ms, duration_ns, clock, &result)
+	err = settled(arena, err)
 	if err != .None {
 		destroy_maintenance(&result)
 	}

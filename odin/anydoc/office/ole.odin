@@ -28,6 +28,8 @@ Compound :: struct {
 	fat:                        []u32, // owned: sector numbers of the FAT
 	directory:                  []u8, // owned
 	root_start, mini_fat_start: u32,
+	mini_fat_count:             u32, // sectors of the mini FAT, from the header
+	root_size:                  u64, // bytes of the mini stream
 	allocator:                  runtime.Allocator,
 }
 
@@ -107,10 +109,14 @@ mini_read :: proc(
 	data: []u8,
 	f: anydoc.Failure,
 ) {
+	// The declared size is judged before it can be mistaken for WHOLE.
+	if c.root_size > MAX_STREAM {return nil, .Limit}
 	table, tf := chain_read(c, c.mini_fat_start, WHOLE, b, l)
 	if tf != .None {return nil, tf}
 	defer delete(table, c.allocator)
-	stream, sf := chain_read(c, c.root_start, WHOLE, b, l)
+	if u64(len(table)) != u64(c.mini_fat_count) * c.sector {return nil, .Malformed}
+	// Exactly the declared bytes: no mini sector lies outside the root's extent.
+	stream, sf := chain_read(c, c.root_start, c.root_size, b, l)
 	if sf != .None {return nil, sf}
 	defer delete(stream, c.allocator)
 
@@ -164,15 +170,18 @@ ole_open :: proc(
 	}
 	header, ok := cut(input, 0, 512)
 	if !ok || !starts(header, "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {return .Malformed}
+	version, _ := rd16(header, 26)
 	byte_order, _ := rd16(header, 28)
 	shift, _ := rd16(header, 30)
 	mini_shift, _ := rd16(header, 32)
-	if byte_order != 0xfffe || (shift != 9 && shift != 12) || mini_shift != 6 {return .Malformed}
+	sized := (version == 3 && shift == 9) || (version == 4 && shift == 12)
+	if byte_order != 0xfffe || !sized || mini_shift != 6 {return .Malformed}
 	c.sector = u64(1) << shift
 	c.sectors = u64(len(input)) / c.sector
 	fat_count, _ := rd32(header, 44)
 	directory_start, _ := rd32(header, 48)
 	c.mini_fat_start, _ = rd32(header, 60)
+	c.mini_fat_count, _ = rd32(header, 64)
 	difat_id, _ := rd32(header, 68)
 	difat_count, _ := rd32(header, 72)
 	if u64(fat_count) > c.sectors || u64(difat_count) > c.sectors || fat_count == 0 {return .Malformed}
@@ -213,6 +222,7 @@ ole_open :: proc(
 	c.directory = directory // owned by c from here
 	if u64(len(directory)) < DIRECTORY_ENTRY || directory[66] != 5 {return .Malformed}
 	c.root_start, _ = rd32(directory, 116)
+	c.root_size = entry_size(c, directory[:DIRECTORY_ENTRY])
 	return .None
 }
 
@@ -264,15 +274,25 @@ ole_find :: proc(c: ^Compound, name: string) -> (entry: int, found: bool, f: any
 	return 0, false, .None
 }
 
+// The declared size of a directory entry. Version 3 (512 byte sectors) leaves the high word
+// undefined; version 4 counts both words.
+@(private)
+entry_size :: proc(c: ^Compound, record: []u8) -> u64 {
+	low, _ := rd32(record, 120)
+	if c.sector != 4096 {return u64(low)}
+	high, _ := rd32(record, 124)
+	return u64(high) << 32 | u64(low)
+}
+
 // The bytes of one stream, owned by the caller and exactly as long as its declared size.
 @(private)
 ole_read :: proc(c: ^Compound, entry: int, b: ^anydoc.Budget, l: anydoc.Limits) -> (data: []u8, f: anydoc.Failure) {
 	record, ok := cut(c.directory, u64(entry) * DIRECTORY_ENTRY, DIRECTORY_ENTRY)
 	if !ok {return nil, .Malformed}
 	start, _ := rd32(record, 116)
-	size, _ := rd32(record, 120)
-	if u64(size) > MAX_STREAM {return nil, .Limit}
+	size := entry_size(c, record)
+	if size > MAX_STREAM {return nil, .Limit}
 	if size == 0 {return nil, .None}
-	if u64(size) < MINI_CUTOFF {return mini_read(c, start, u64(size), b, l)}
-	return chain_read(c, start, u64(size), b, l)
+	if size < MINI_CUTOFF {return mini_read(c, start, size, b, l)}
+	return chain_read(c, start, size, b, l)
 }

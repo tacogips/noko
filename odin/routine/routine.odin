@@ -235,8 +235,10 @@ record_valid :: proc(r: Record) -> bool {
 	if !step_valid(r.step_minutes) || !overlap_valid(r.policy, r.cap) || r.revision < 1 { return false }
 	if !time_valid(r.created_ms) || !time_valid(r.updated_ms) || !time_valid(r.anchor_ms) { return false }
 	if r.updated_ms < r.created_ms || r.anchor_ms < r.created_ms || r.anchor_ms > r.updated_ms { return false }
-	if r.status == .Completed { return r.completed_ms == r.updated_ms }
-	return r.completed_ms == 0
+	if r.status != .Completed { return r.completed_ms == 0 }
+	// Deletion advances updated_ms past a completion it keeps.
+	if r.deleted { return r.anchor_ms <= r.completed_ms && r.completed_ms <= r.updated_ms }
+	return r.completed_ms == r.updated_ms
 }
 
 // The one transition function. prior is ignored for create, where id is the

@@ -26,6 +26,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(ROOT / "tests" / "web_editor"))
+from judgments import one_summary  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -71,6 +73,36 @@ def require(cond, what):
     return cond
 
 
+def unit(run, require, mode):
+    """The native tests of one mode: a zero exit and one whole success of seven."""
+    ok, out = run(f"unit-{mode}", ["odin", "test", "odin/diffgraph", "-vet", f"-o:{mode}", ATTR,
+                                   "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                                   f"-out:{RUN}/unit-{mode}"])
+    require(ok and one_summary(out, 7), f"unit-{mode} did not pass exactly 7 tests")
+
+
+def check_unit():
+    """Before any command: what the unit decision accepts. Its refusals are
+    collected apart from the failures of the gate."""
+    good = "Finished 7 tests in 1ms. All tests were successful.\n"
+    for what, ok, out in (
+            ("one run", True, good),
+            ("a duplicate", True, good + good),
+            ("a conflicting count", True, good + "Finished 9 tests in 1ms. All tests were successful.\n"),
+            ("a cut count", True, good + "Finished 9 tests"),
+            ("a singular verdict", True, good.replace("All tests were", "The test was")),
+            ("an embedded count", True, "x " + good),
+            ("a missing verdict", True, "Finished 7 tests in 1ms.\n"),
+            ("a failed exit", False, good)):
+        refused = []
+        unit(lambda label, cmd, ok=ok, out=out: (ok, out),
+             lambda cond, message: cond or refused.append(message), "none")
+        if bool(refused) == (what == "one run"):
+            sys.exit(f"the unit decision failed its control: {what}")
+
+
+check_unit()
+
 # 1. Boundary. The package is pure and imports nothing but the standard test library.
 run("deps", ["python", "-B", DEPS, "odin/diffgraph", "--forbid", "odin/cmd", "--forbid", "odin/runhost",
              "--forbid", "odin/runstore", "--forbid", "odin/operator", "--forbid", "odin/flowapi",
@@ -112,10 +144,7 @@ for name, theorem in (("Identity", "control_identity"), ("Ordered", "control_ord
 
 # 3. Native tests in both optimization modes with an exact count.
 for mode in check_modes.select(("none", "speed")):
-    ok, out = run(f"unit-{mode}", ["odin", "test", "odin/diffgraph", "-vet", f"-o:{mode}", ATTR,
-                                   "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                                   f"-out:{RUN}/unit-{mode}"])
-    require(ok and re.search(r"Finished 7 tests", out) is not None, f"unit-{mode} did not run exactly 7 tests")
+    unit(run, require, mode)
 
 # 4. Public consumer and the negative private access probe.
 run("deps-consumer", ["python", "-B", DEPS, "tests/diffgraph_consumer", "--require", "odin/diffgraph",

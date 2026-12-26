@@ -40,7 +40,7 @@ Uploaded :: struct {
 	filename: string, // borrowed from the options
 	content:  string, // borrowed from the options or static
 	size:     int,
-	answer:   Sink, // owned: Notion's answer, compact
+	answer:   Sink, // owned: Notion's answer, compact and without any sent token; empty unless asked for
 }
 
 @(private)
@@ -96,6 +96,31 @@ upload_answer :: proc(body: []u8, status: string, id: ^Id) -> Status {
 	return id_set(id, found) ? .Ok : .Bad_Response
 }
 
+// The answer of the send request: its id and status are checked, and only when
+// keep says so is it rendered into answer, which stays empty on failure.
+@(private)
+uploaded_answer :: proc(s: ^Session, body: []u8, id: ^Id, keep: bool, answer: ^Sink) -> Status {
+	if got := upload_answer(body, "uploaded", id); got != .Ok {return got}
+	if !keep {return .Ok}
+	got := clean_answer(s, body, answer)
+	if got != .Ok {sink_destroy(answer)}
+	return got
+}
+
+// body compact and with every sent token replaced. Compacting turns an escaped
+// spelling of a token into the token itself, so the replacement comes after it.
+// The compact copy still holds the tokens: append_answer reserves it once, so that
+// growth leaves no copy behind, and it is wiped before it is released.
+@(private)
+clean_answer :: proc(s: ^Session, body: []u8, answer: ^Sink) -> Status {
+	scratch: Sink
+	scratch.b.buf.allocator = answer.b.buf.allocator
+	defer sink_wipe(&scratch)
+	if a := append_answer(&scratch, body); a.status != .Ok {return a.status}
+	list: [MAX_TOKENS]string
+	return redacted(answer, sink_text(&scratch), held_tokens(s, &list)) ? .Ok : .Memory
+}
+
 // A 2xx answer that cannot be used: the upload may be there.
 @(private)
 unusable :: proc(st: Status) -> Fault {
@@ -105,9 +130,10 @@ unusable :: proc(st: Status) -> Fault {
 }
 
 // Uploads the file of o.path, which must lie below a folder of files. up is
-// filled on success only; release it with uploaded_destroy.
+// filled on success only; release it with uploaded_destroy. keep_answer asks for
+// Notion's answer in up.answer, for the output of uploadLocalFile.
 @(private)
-upload_file :: proc(s: ^Session, files: ^Files, o: Upload_Options, up: ^Uploaded) -> Fault {
+upload_file :: proc(s: ^Session, files: ^Files, o: Upload_Options, keep_answer: bool, up: ^Uploaded) -> Fault {
 	filename := o.filename == "" ? last_part(o.path) : o.filename
 	if !safe_filename(filename) || (o.content != "" && !content_type_ok(o.content)) {return fault_of(.File_Refused)}
 	data, st := files_read(files, o.path, MULTIPART_BEFORE, MULTIPART_AFTER)
@@ -153,26 +179,23 @@ upload_file :: proc(s: ^Session, files: ^Files, o: Upload_Options, up: ^Uploaded
 	resp, f := call(s, {http = .Post, path = sink_text(&path), body = body, content = sink_text(&content_header)})
 	defer transport.response_destroy(&resp)
 	if f.status != .Ok {return f}
-	if got := upload_answer(resp.body, "uploaded", &id); got != .Ok {return unusable(got)}
 	answer: Sink
-	if append_answer(&answer, resp.body).status != .Ok {
-		sink_destroy(&answer)
-		return unusable(.Memory)
-	}
+	if got := uploaded_answer(s, resp.body, &id, keep_answer, &answer); got != .Ok {return unusable(got)}
 	up^ = {id = id, filename = filename, content = content, size = len(file), answer = answer}
 	return fault_of(.Ok)
 }
 
 // The output of uploadLocalFile.
 @(private)
-put_uploaded :: proc(out: ^Sink, up: ^Uploaded) {
+put_uploaded :: proc(s: ^Session, out: ^Sink, up: ^Uploaded) {
 	number: [24]u8
 	put(out, `{"contentType":`)
 	quote(out, up.content)
 	put(out, `,"fileUploadId":`)
-	quote(out, id_text(&up.id))
+	quote_clean(s, out, id_text(&up.id))
 	put(out, `,"filename":`)
 	quote(out, up.filename)
 	put(out, `,"sizeBytes":`, strconv.write_int(number[:], i64(up.size), 10))
-	put(out, `,"upload":`, sink_text(&up.answer), "}")
+	put(out, `,"upload":`)
+	put(out, sink_text(&up.answer), "}")
 }

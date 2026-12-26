@@ -6,7 +6,6 @@ package specialisthost
 import sp "../specialist"
 import "core:crypto/sha2"
 import "core:encoding/hex"
-import "core:fmt"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
@@ -39,39 +38,104 @@ deterministic_id :: proc(parts: []string, allocator := context.temp_allocator) -
 	}
 	digest: [32]u8
 	sha2.final(&ctx, digest[:])
-	encoded := hex.encode(digest[:], allocator)
+	return hex_text(digest[:], allocator)
+}
+
+@(private)
+DIGEST_HEX :: 2 * sha2.DIGEST_SIZE_256
+
+// Lowercase hex of digest, or "" when it could not be built whole.
+@(private)
+hex_text :: proc(digest: []u8, allocator := context.temp_allocator) -> string {
+	encoded, failed := hex.encode(digest, allocator)
+	if failed != nil || len(encoded) != 2 * len(digest) {return ""}
 	return string(encoded)
 }
 
+// prefix and hex_len hex digits in temporary storage, or "" when either part is
+// incomplete.
+@(private)
+prefixed_hex :: proc(prefix, digits: string, hex_len: int) -> string {
+	if len(digits) != hex_len {return ""}
+	text, failed := strings.concatenate({prefix, digits}, context.temp_allocator)
+	return text if failed == nil else ""
+}
+
+// "specialist-" and the 64 hex digits of the dispatch id, or "". Temporary.
 child_session_id :: proc(dispatch_id: string) -> string {
-	return strings.concatenate({CHILD_PREFIX, deterministic_id({dispatch_id})}, context.temp_allocator)
+	return prefixed_hex(CHILD_PREFIX, deterministic_id({dispatch_id}), DIGEST_HEX)
 }
 
 // A process holds one lock file for as long as it runs a dispatch. The kernel
 // drops the lock when the process dies, which is the only proof of an orphan.
 Run_Lock :: struct {
 	fd:   posix.FD,
-	path: cstring,
+	path: cstring, // temporary allocator
 }
 
-hold_run :: proc(root, dispatch_id: string) -> (Run_Lock, bool) {
-	name := strings.concatenate({root, "/run-", deterministic_id({dispatch_id}), ".lock"}, context.temp_allocator)
-	path := strings.clone_to_cstring(name, context.temp_allocator)
-	fd := posix.open(path, {.WRONLY, .CREAT, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
-	if fd < 0 {return {}, false}
-	opened, linked: posix.stat_t
-	// The second look refuses a file that its last holder removed meanwhile.
-	if run_flock(i32(fd), LOCK_EX | LOCK_NB) != 0 || posix.fstat(fd, &opened) != .OK ||
-	   posix.stat(path, &linked) != .OK || opened.st_ino != linked.st_ino || opened.st_dev != linked.st_dev {
+// The zero value is the refusal: it is no evidence about a run.
+Run_Hold :: enum {
+	Unusable, // the leaf is not a private regular file of this user
+	Live, // another holder has it
+	Held,
+}
+
+// Runs after the exclusive lock was taken and before the path is checked
+// against it. nil in every command; tests replace the leaf here.
+Lock_Seam :: proc(path: cstring)
+
+// The path still names the file that is open.
+@(private)
+same_file :: proc(path: cstring, opened: ^posix.stat_t) -> bool {
+	linked: posix.stat_t
+	return posix.lstat(path, &linked) == .OK && linked.st_ino == opened.st_ino && linked.st_dev == opened.st_dev
+}
+
+@(private)
+run_lock_path :: proc(root, dispatch_id: string) -> (path: cstring, ok: bool) {
+	digest := deterministic_id({dispatch_id})
+	if len(digest) != DIGEST_HEX {return nil, false}
+	name, failed := strings.concatenate({root, "/run-", digest, ".lock"}, context.temp_allocator)
+	if failed != nil {return nil, false}
+	cloned, clone_failed := strings.clone_to_cstring(name, context.temp_allocator)
+	return cloned, clone_failed == nil
+}
+
+hold_run :: proc(root, dispatch_id: string, seam: Lock_Seam = nil) -> (Run_Lock, Run_Hold) {
+	path, named := run_lock_path(root, dispatch_id)
+	if !named {return {}, .Unusable}
+	// NONBLOCK: a FIFO at this leaf fails at once instead of waiting for a reader.
+	fd := posix.open(path, {.WRONLY, .CREAT, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, {.IRUSR, .IWUSR})
+	if fd < 0 {return {}, .Unusable}
+	opened: posix.stat_t
+	if posix.fstat(fd, &opened) != .OK || !posix.S_ISREG(opened.st_mode) || opened.st_uid != posix.geteuid() {
 		_ = posix.close(fd)
-		return {}, false
+		return {}, .Unusable
 	}
-	return Run_Lock{fd, path}, true
+	if run_flock(i32(fd), LOCK_EX | LOCK_NB) != 0 {
+		held := posix.errno() == .EAGAIN
+		_ = posix.close(fd)
+		return {}, .Live if held else .Unusable
+	}
+	if seam != nil {seam(path)}
+	// The second look refuses a leaf that was removed or replaced meanwhile.
+	// Winning the lock proves that no holder has this file, so a mismatch is not
+	// evidence of a live run.
+	if !same_file(path, &opened) {
+		_ = posix.close(fd)
+		return {}, .Unusable
+	}
+	return Run_Lock{fd, path}, .Held
 }
 
+// Removes the leaf if it is still the locked file when it is looked at. The
+// look and the unlink are two calls, so this is no atomic compare-and-unlink:
+// participants cooperate in a private directory and do not swap a held leaf
+// while it is released.
 release_run :: proc(lock: ^Run_Lock) {
 	if lock.path == nil {return}
-	_ = posix.unlink(lock.path)
+	opened: posix.stat_t
+	if posix.fstat(lock.fd, &opened) == .OK && same_file(lock.path, &opened) {_ = posix.unlink(lock.path)}
 	_ = posix.close(lock.fd)
 	lock^ = {}
 }
@@ -92,6 +156,10 @@ Dispatch_Row :: struct {
 	phase: i64,
 }
 
+// The first continuation of a task. A test reads its plan.
+@(private)
+FIRST_PAYLOAD :: "SELECT payload FROM specialist_continuations WHERE task_id=?1 ORDER BY id LIMIT 1"
+
 @(private)
 dispatch_read :: proc(store: ^Store, dispatch_id: string) -> (out: Dispatch_Row, status: Status) {
 	db := store.db
@@ -99,6 +167,8 @@ dispatch_read :: proc(store: ^Store, dispatch_id: string) -> (out: Dispatch_Row,
 	if !ok {return {}, .Store_Failed}
 	out.start.task_id = existing.texts[0] if existing.found else dispatch_id
 	out.start.child_session = child_session_id(dispatch_id)
+	// An incomplete id is neither shown, compared nor stored.
+	if out.start.child_session == "" {return {}, .Store_Failed}
 	task, read := task_read(store, out.start.task_id)
 	if read != .Ok {return {}, read}
 	out.task = task
@@ -117,7 +187,7 @@ dispatch_read :: proc(store: ^Store, dispatch_id: string) -> (out: Dispatch_Row,
 		out.facts.child_matches = existing.texts[3] == out.start.child_session
 		out.phase = existing.integers[2]
 	}
-	payload, payload_ok := query(db, "SELECT payload FROM specialist_continuations WHERE task_id=?1 ORDER BY id LIMIT 1", 1, out.start.task_id)
+	payload, payload_ok := query(db, FIRST_PAYLOAD, 1, out.start.task_id)
 	if !payload_ok {return {}, .Store_Failed}
 	if !payload.found {return {}, .Not_Found}
 	out.start.payload = payload.texts[0]
@@ -190,10 +260,24 @@ start_locked :: proc(store: ^Store, dispatch_id: string) -> (Dispatch_Start, Sta
 	return row.start, .Ok
 }
 
-// Reserves, claims and starts one dispatch in a single transaction.
-start_dispatch :: proc(store: ^Store, dispatch_id: string) -> (Dispatch_Start, Status) {
+// The service lease that a claim depends on. The zero value claims without a
+// lease, which is the explicit execute of one dispatch.
+Lease_Claim :: struct {
+	name, holder: string,
+	generation:   i64,
+}
+
+// Reserves, claims and starts one dispatch in a single transaction. A leased
+// claim reads the lease in that transaction, so a superseded service that was
+// paused after its last renewal takes nothing.
+start_dispatch :: proc(store: ^Store, dispatch_id: string, lease := Lease_Claim{}) -> (Dispatch_Start, Status) {
 	db := store.db
 	if !begin(db) {return {}, .Store_Failed}
+	if lease.name != "" {
+		if held := lease_held_by(db, lease.name, lease.holder, lease.generation); held != .Ok {
+			return {}, finish(db, held)
+		}
+	}
 	started, status := start_locked(store, dispatch_id)
 	status = finish(db, status)
 	if status != .Ok {return {}, status}
@@ -227,7 +311,8 @@ finish_dispatch :: proc(store: ^Store, dispatch_id, task_id: string, expected_ve
 	if succeeded && answer != "" {
 		// The newest row is the completed state that the update just wrote. A CLI
 		// job has no room, so zero changed rows is right for it.
-		message := strings.concatenate({"task ", task_id, " is ", sp.state_name(.Completed), "\n\n", answer}, context.temp_allocator)
+		message, unmade := strings.concatenate({"task ", task_id, " is ", sp.state_name(.Completed), "\n\n", answer}, context.temp_allocator)
+		if unmade != nil {return finish(db, .Store_Failed)}
 		_, posted := execute(db, "UPDATE specialist_outbox SET payload=json_set(payload,'$.message',?2) WHERE seq=(SELECT max(seq) FROM specialist_outbox WHERE task_id=?1) AND room_id IS NOT NULL",
 			task_id, message)
 		if !posted {return finish(db, .Store_Failed)}
@@ -280,12 +365,8 @@ ingest_mock_event :: proc(store: ^Store, task_id, principal, event_id, payload, 
 	digest := request_hash(principal, payload)
 	row, ok := query(db, "SELECT hex(request_hash) FROM specialist_tasks WHERE task_id=?1", 1, task_id)
 	if !ok {return false, finish(db, .Store_Failed)}
-	expected := strings.builder_make(context.temp_allocator)
-	for byte_value in digest {
-		fmt.sbprintf(&expected, "%02X", byte_value)
-	}
 	fresh := false
-	switch sp.intake_decide(row.found, row.texts[0] == strings.to_string(expected)) {
+	switch sp.intake_decide(row.found, same_request(row.texts[0], digest)) {
 	case .Conflict:
 		return false, finish(db, .Conflict)
 	case .Create:
@@ -325,20 +406,22 @@ select_mock_dispatchable :: proc(store: ^Store, task_id, principal, event_id: st
 // other unfinished state blocks the rows behind it.
 deliver_mock_outbox :: proc(store: ^Store, task_id: string) -> (delivered: [dynamic]string, status: Status) {
 	db := store.db
-	delivered = make([dynamic]string, context.temp_allocator)
-	if !begin(db) {return delivered, .Store_Failed}
+	sent, unmade := make([dynamic]string, context.temp_allocator)
+	if unmade != nil || !begin(db) {return nil, .Store_Failed}
 	for {
 		head, ok := query(db,
 			"SELECT o.seq,o.state,COALESCE(o.event_id,'outbox-' || o.seq) FROM specialist_outbox o JOIN specialist_tasks t ON t.task_id=o.task_id AND t.principal=o.destination WHERE o.task_id=?1 AND o.state NOT IN ('delivered','permanent_failure') ORDER BY o.seq LIMIT 1",
 			3, task_id)
-		if !ok {return delivered, finish(db, .Store_Failed)}
+		if !ok {return nil, finish(db, .Store_Failed)}
 		if !head.found || head.texts[1] != "pending" {break}
 		n, done := execute(db, "UPDATE specialist_outbox SET state='delivered',generation=generation+1,event_id=?2 WHERE seq=?1 AND state='pending'",
 			head.integers[0], head.texts[2])
-		if !done || n != 1 {return delivered, finish(db, .Store_Failed)}
-		append(&delivered, head.texts[2])
+		if !done || n != 1 {return nil, finish(db, .Store_Failed)}
+		if _, failed := append(&sent, head.texts[2]); failed != nil {return nil, finish(db, .Store_Failed)}
 	}
-	return delivered, finish(db, .Ok)
+	status = finish(db, .Ok)
+	if status != .Ok {return nil, status}
+	return sent, .Ok
 }
 
 Lease :: struct {
@@ -346,7 +429,7 @@ Lease :: struct {
 }
 
 @(private)
-later :: proc(ttl_seconds: i64) -> string {
+later :: proc(ttl_seconds: i64) -> Stamp {
 	return stamp(time.time_add(time.now(), time.Duration(ttl_seconds) * time.Second))
 }
 
@@ -356,7 +439,8 @@ acquire_lease :: proc(store: ^Store, name, holder: string, ttl_seconds: i64) -> 
 	row, ok := query(db, "SELECT holder,generation,stale_after FROM specialist_service_leases WHERE name=?1", 3, name)
 	if !ok {return {}, finish(db, .Store_Failed)}
 	has_holder := row.found && !row.null[0]
-	next, admitted := sp.lease_acquire_admit(has_holder, row.texts[2] < stamp(time.now()), row.integers[1])
+	now := stamp(time.now())
+	next, admitted := sp.lease_acquire_admit(has_holder, row.texts[2] < string(now[:]), row.integers[1])
 	if !admitted {return {}, finish(db, .Lease_Held)}
 	n, done := execute(db, "INSERT INTO specialist_service_leases(name,holder,generation,stale_after) VALUES(?1,?2,?3,?4) ON CONFLICT(name) DO UPDATE SET holder=excluded.holder,generation=excluded.generation,stale_after=excluded.stale_after",
 		name, holder, next, later(ttl_seconds))
@@ -394,19 +478,22 @@ release_lease :: proc(store: ^Store, name, holder: string, generation: i64) -> S
 }
 
 // Moves running dispatches without a live owner process to recovery. A held
-// run lock proves a live owner, whatever its age.
-recover_orphans :: proc(store: ^Store, root: string) -> (recovered: i64, status: Status) {
+// run lock proves a live owner, whatever its age. An unusable lock proves
+// nothing: its dispatch is left alone and the result is .Unsafe_Path.
+recover_orphans :: proc(store: ^Store, root: string, seam: Lock_Seam = nil) -> (recovered: i64, status: Status) {
 	db := store.db
 	running, ok := query_texts(db, "SELECT dispatch_id FROM specialist_dispatches WHERE state=?1 ORDER BY dispatch_id", sp.dispatch_state_name(.Running))
 	if !ok {return 0, .Store_Failed}
+	unusable := false
 	for id in running {
-		lock, orphan := hold_run(root, id)
-		if !orphan {continue}
+		lock, held := hold_run(root, id, seam)
+		if held == .Unusable {unusable = true}
+		if held != .Held {continue}
 		n, done := execute(db, "UPDATE specialist_dispatches SET state=?2 WHERE dispatch_id=?1 AND state=?3",
 			id, sp.dispatch_state_name(.Recovery_Required), sp.dispatch_state_name(.Running))
 		release_run(&lock)
 		if !done {return recovered, .Store_Failed}
 		recovered += i64(n)
 	}
-	return recovered, .Ok
+	return recovered, .Unsafe_Path if unusable else .Ok
 }

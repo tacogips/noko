@@ -5,14 +5,13 @@
 package operations_screen
 
 import appshell "../../appshell"
+import runs_screen "../runs"
 
 // Test only. Empty in every shipped build.
 MUTANT :: #config(OPERATIONS_SCREEN_MUTANT, "")
 
 @(private)
 ID :: "operations"
-@(private)
-RUNS_ID :: "runs" // the source of the Runs screen
 
 SCREEN :: appshell.Screen {
 	title = "Operations",
@@ -28,6 +27,7 @@ SCREEN :: appshell.Screen {
 	destroy = screen_destroy,
 	build = screen_build,
 	event = screen_event,
+	uses = runs_screen.ID,
 }
 
 MAX_TAIL :: 64 * 1024
@@ -70,6 +70,7 @@ File_State :: enum u8 {
 	Missing,
 	Refused,
 	Failed,
+	Replaced, // rotated away between its open and its check
 }
 
 Stamp :: struct {
@@ -77,9 +78,21 @@ Stamp :: struct {
 	seconds, nanoseconds: i64,
 }
 
+// The verified logs folder of one attempt.
+Log_Folder :: struct {
+	fd:     i32,
+	device: u64,
+}
+
+// One attempt opens the folder once and each file at most once, so that the
+// marks and the bytes of a file come from one descriptor. Nothing is kept
+// between attempts. A state of Read hands over a descriptor to close.
+// close gives the descriptor up even when it fails and reports that with false.
 Store :: struct {
-	user:  rawptr, // lifetime: the caller keeps it past reader_close
-	stamp: proc(user: rawptr, home: string, which: Which) -> (Stamp, File_State),
-	// The last len(buf) bytes. whole: the file starts at buf[0].
-	tail:  proc(user: rawptr, home: string, which: Which, buf: []u8) -> (n: int, whole: bool, state: File_State),
+	user:   rawptr, // lifetime: the caller keeps it past reader_close
+	folder: proc(user: rawptr, home: string) -> (folder: Log_Folder, state: File_State),
+	open:   proc(user: rawptr, folder: Log_Folder, which: Which) -> (fd: i32, stamp: Stamp, state: File_State),
+	// The last len(buf) bytes of a file of size bytes. whole: it starts at buf[0].
+	tail:   proc(user: rawptr, fd: i32, size: u64, buf: []u8) -> (n: int, whole: bool, state: File_State),
+	close:  proc(user: rawptr, fd: i32) -> bool,
 }

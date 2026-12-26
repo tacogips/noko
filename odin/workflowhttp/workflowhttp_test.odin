@@ -3,13 +3,19 @@
 package workflowhttp
 
 // The command with a fake host, and the broker and node binding against the
-// production admission of odin/flowrun. No file, descriptor, signal, network or
+// production admission of odin/flowrun. Only the key and revocation cases use
+// descriptors, private pipes of the test. No file, signal, network or real
 // credential is touched.
 
+import "core:c"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
+import "core:sync"
+import "core:sys/posix"
 import "core:testing"
+import "core:thread"
+import "core:time"
 import "../flowusage"
 import fr "../flowrun"
 import hg "../httpgrant"
@@ -119,7 +125,11 @@ Fake :: struct {
 	plan:        string,
 	verdict:     httpturns.Verdict,
 	use_real_check: bool,
-	secrets, runs: int,
+	arms, secrets, runs: int,
+	offers:      int, // of the last bound run
+	offers_ok:   bool,
+	ids:         [256]u8, // its offered node ids, each followed by a comma
+	ids_n:       int,
 	secret_ok:   bool,
 	stopped:     bool,
 	now:         u64,
@@ -175,6 +185,7 @@ h_fd_open :: proc(ctx: rawptr, fd: i32) -> bool {
 
 @(private = "file")
 h_arm :: proc(ctx: rawptr) -> bool {
+	(^Fake)(ctx).arms += 1
 	return true
 }
 
@@ -215,6 +226,22 @@ h_run :: proc(ctx: rawptr, plan: ^fr.Plan, cfg: fr.Run_Config, g: Grant, credent
 	return {code = .None, output = output, len = 6, a = a}
 }
 
+// The private callback: records the offers while the plan they borrow is alive,
+// then answers as h_run does.
+@(private = "file")
+h_run_bound :: proc(ctx: rawptr, plan: ^fr.Plan, bound: ^Bound, cfg: fr.Run_Config, g: Grant, credential: string, revoke_fd: i32, a: mem.Allocator) -> fr.Run_Result {
+	f := (^Fake)(ctx)
+	f.offers = bound.n
+	f.offers_ok = true
+	for i in 0 ..< bound.n {
+		o := bound.offers[i]
+		f.offers_ok &&= o.node_id == bound.turns[i].node_id && o.handle == handle_of(i)
+		f.ids_n += copy(f.ids[f.ids_n:], o.node_id)
+		f.ids_n += copy(f.ids[f.ids_n:], ",")
+	}
+	return h_run(ctx, plan, cfg, g, credential, revoke_fd, a)
+}
+
 @(private = "file")
 fake_new :: proc(plan: string) -> Fake {
 	return Fake{plan = plan, verdict = .Ok, secret_ok = true, now = 1000}
@@ -224,6 +251,13 @@ fake_new :: proc(plan: string) -> Fake {
 run_cmd :: proc(f: ^Fake, tail: []string) -> int {
 	h := Host{f, h_snapshot, h_write, h_check, h_fd_open, h_arm, h_disarm, h_secret, h_stopped, h_now, h_run}
 	return execute(tail, h, context.allocator)
+}
+
+// run_cmd through the path process_main takes, with the bound-aware callback.
+@(private = "file")
+run_bound_cmd :: proc(f: ^Fake, tail: []string) -> int {
+	h := Host{f, h_snapshot, h_write, h_check, h_fd_open, h_arm, h_disarm, h_secret, h_stopped, h_now, h_run}
+	return execute_with(tail, h, h_run_bound, context.allocator)
 }
 
 @(test)
@@ -250,6 +284,38 @@ nothing_is_read_from_the_key_pipe_before_the_plan_and_binding_pass :: proc(t: ^t
 	f := fake_new(SANDBOXED)
 	_ = run_cmd(&f, good_tail())
 	testing.expect(t, strings.contains(string(f.err[:f.err_n]), "access_unsupported node=a"))
+	too_many_nodes_leave_the_key_alone(t)
+}
+
+// The node bound is decided before the signals are armed and the key is read.
+@(private = "file")
+too_many_nodes_leave_the_key_alone :: proc(t: ^testing.T) {
+	f := fake_new(chain(17))
+	testing.expect_value(t, run_cmd(&f, good_tail()), fr.exit_code(.Limit))
+	testing.expect(t, strings.contains(string(f.err[:f.err_n]), fr.code_text(.Limit)))
+	testing.expect_value(t, f.arms, 0)
+	testing.expect_value(t, f.secrets, 0)
+	testing.expect_value(t, f.runs, 0)
+	testing.expect_value(t, f.out_n, 0)
+
+	// A public caller's callback still runs for an admitted plan.
+	public := fake_new(chain(16))
+	testing.expect_value(t, run_cmd(&public, good_tail()), 0)
+	testing.expect_value(t, public.runs, 1)
+	testing.expect_value(t, string(public.seen_key[:public.seen_key_n]), "sk-workflow")
+
+	// 16 distinct nodes and 17 uses of one node are inside the bound.
+	sixteen := "a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,"
+	for row in ([]struct {plan: string, offers: int, ids: string}{{chain(16), 16, sixteen}, {reused(17), 1, "ag,"}}) {
+		g := fake_new(row.plan)
+		testing.expect_value(t, run_bound_cmd(&g, good_tail()), 0)
+		testing.expect_value(t, g.arms, 1)
+		testing.expect_value(t, g.secrets, 1)
+		testing.expect_value(t, g.runs, 1)
+		testing.expect_value(t, g.offers, row.offers)
+		testing.expect_value(t, string(g.ids[:g.ids_n]), row.ids)
+		testing.expect(t, g.offers_ok)
+	}
 }
 
 @(test)
@@ -287,6 +353,320 @@ an_unusable_key_never_runs :: proc(t: ^testing.T) {
 	f.now_after = 301_000
 	testing.expect_value(t, run_cmd(&f, good_tail()), 124)
 	testing.expect_value(t, f.runs, 0)
+}
+
+// --- the production key read with its revocation pipe ---------------------------
+
+// Native is first, so the production secret, stop and clock procedures read
+// this context as theirs. The fake procedures take the second field.
+@(private = "file")
+Keyed :: struct {
+	native:        Native,
+	fake:          Fake,
+	revoke_after:  posix.FD, // written once the key was read, negative for never
+	returned:      bool, // the key read came back
+	wiped:         bool, // and left nothing in the buffer after a failure
+	drained:       u32, // atomic: the revoker saw the partial key taken
+}
+
+@(private = "file")
+keyed_secret :: proc(ctx: rawptr, fd: i32, buf: []u8, deadline_ms: u64) -> (n: int, ok: bool) {
+	k := (^Keyed)(ctx)
+	n, ok = host_secret(ctx, fd, buf, deadline_ms)
+	k.returned = true
+	k.wiped = n == 0
+	for b in buf {
+		k.wiped &&= b == 0
+	}
+	if k.revoke_after >= 0 {
+		byte := [1]u8{'x'}
+		posix.write(k.revoke_after, raw_data(byte[:]), 1)
+	}
+	return
+}
+
+@(private = "file")
+keyed_host :: proc(k: ^Keyed) -> Host {
+	h := native_host(&k.native)
+	h.ctx = k
+	h.snapshot = proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot { return h_snapshot(&(^Keyed)(ctx).fake, path, a) }
+	h.write = proc(ctx: rawptr, stream: fr.Stream, data: string) -> bool { return h_write(&(^Keyed)(ctx).fake, stream, data) }
+	h.check = proc(ctx: rawptr, req: Request) -> httpturns.Verdict { return .Ok }
+	h.arm = proc(ctx: rawptr) -> bool { return true }
+	h.disarm = proc(ctx: rawptr) {}
+	h.secret = keyed_secret
+	return h
+}
+
+@(private = "file")
+keyed_run :: proc(ctx: rawptr, plan: ^fr.Plan, bound: ^Bound, cfg: fr.Run_Config, g: Grant, credential: string, revoke_fd: i32, a: mem.Allocator) -> fr.Run_Result {
+	return h_run_bound(&(^Keyed)(ctx).fake, plan, bound, cfg, g, credential, revoke_fd, a)
+}
+
+@(private = "file")
+Revoking :: enum u8 {
+	Byte,       // data on the revocation pipe while the key writer is idle
+	Closed,     // its writer closed instead
+	After_Key,  // revoked once the whole key was read
+	Never_Sent, // no revocation: the idle writer runs into the deadline
+	Valid,      // the whole key and its end, the revocation pipe quiet
+	No_Pipe,    // the same without a revocation descriptor
+}
+
+// Revokes only after the reader has drained the partial key, so the stop meets a
+// buffer that holds secret bytes. lifetime: k is the caller's, joined before it ends.
+@(private = "file")
+revoker :: proc(k: ^Keyed, key_rd, revoke_wr: posix.FD, by_close: bool) {
+	for _ in 0 ..< 3000 {
+		p := posix.pollfd{fd = key_rd, events = {.IN}}
+		if posix.poll(&p, 1, 0) == 0 {
+			sync.atomic_store(&k.drained, 1)
+			break
+		}
+		time.sleep(time.Millisecond)
+	}
+	if by_close {
+		posix.close(revoke_wr)
+	} else {
+		byte := [1]u8{'x'}
+		posix.write(revoke_wr, raw_data(byte[:]), 1)
+	}
+}
+
+@(private = "file")
+open_fd :: proc(fd: posix.FD) -> bool { return posix.fcntl(fd, .GETFD) >= 0 }
+
+// The pipe ends sit at or above this number, so nothing else takes one that was freed.
+@(private = "file")
+HIGH_FD :: 100
+
+@(private = "file")
+End :: enum u8 {Key_Read, Key_Write, Revoke_Read, Revoke_Write}
+
+// Who closes what in one case. An end is either still the fixture's (held) or
+// was handed to exactly one other owner, the native one or the revoker.
+@(private = "file")
+Ends :: struct {
+	at:       [End]posix.FD, // the number each end was acquired at, zero for never
+	held:     [End]bool,
+	handed:   [End]bool,
+	closes:   [End]int, // closes the fixture made
+	kept:     [End]posix.FD, // put on a number the native owner released, zero for none
+	joins:    int,
+	executed: bool,
+}
+
+@(private = "file")
+Fault :: enum u8 {
+	None,
+	Second_Pipe,   // the revocation pipe cannot be made
+	Partial_Claim, // the native owner takes the key reader only
+	Refused_Start, // no revoker thread after both claims
+}
+
+@(private = "file")
+pipe_acquire :: proc(e: ^Ends, rd, wr: End) -> bool {
+	p: [2]posix.FD
+	if posix.pipe(&p) != .OK { return false }
+	for end, i in ([2]End{rd, wr}) {
+		high := posix.FD(posix.fcntl(p[i], .DUPFD_CLOEXEC, c.int(HIGH_FD)))
+		posix.close(p[i])
+		if high >= 0 { e.at[end], e.held[end] = high, true }
+	}
+	return e.held[rd] && e.held[wr]
+}
+
+@(private = "file")
+end_close :: proc(e: ^Ends, end: End) {
+	if !e.held[end] { return }
+	e.held[end] = false
+	e.closes[end] += 1
+	posix.close(e.at[end])
+}
+
+@(private = "file")
+end_hand :: proc(e: ^Ends, end: End) {
+	if !e.held[end] { return }
+	e.held[end], e.handed[end] = false, true
+}
+
+@(private = "file")
+ends_close :: proc(e: ^Ends) {
+	for end in End { end_close(e, end) }
+}
+
+@(private = "file")
+Starter :: #type proc(k: ^Keyed, key_rd, revoke_wr: posix.FD, by_close: bool) -> ^thread.Thread
+
+@(private = "file")
+start_revoker :: proc(k: ^Keyed, key_rd, revoke_wr: posix.FD, by_close: bool) -> ^thread.Thread {
+	// lifetime: k lives on the caller's frame, which joins the thread before it ends.
+	return thread.create_and_start_with_poly_data4(k, key_rd, revoke_wr, by_close, revoker)
+}
+
+@(private = "file")
+refuse_start :: proc(k: ^Keyed, key_rd, revoke_wr: posix.FD, by_close: bool) -> ^thread.Thread { return nil }
+
+// e is the caller's, so the ledger can be read after every defer here has run.
+@(private = "file")
+revocation_case :: proc(t: ^testing.T, how: Revoking, e: ^Ends, fault: Fault = .None) {
+	defer ends_close(e)
+	if !testing.expect(t, pipe_acquire(e, .Key_Read, .Key_Write)) { return }
+	if fault == .Second_Pipe { return }
+	if !testing.expect(t, pipe_acquire(e, .Revoke_Read, .Revoke_Write)) { return }
+	key_rd, key_wr := e.at[.Key_Read], e.at[.Key_Write]
+	revoke_rd, revoke_wr := e.at[.Revoke_Read], e.at[.Revoke_Write]
+
+	complete := how == .After_Key || how == .Valid || how == .No_Pipe
+	text := "sk-workflow" if complete else "sk-part"
+	if !testing.expect_value(t, int(posix.write(key_wr, raw_data(text), uint(len(text)))), len(text)) { return }
+	if complete { end_close(e, .Key_Write) }
+
+	deadline_ms := 400 if how == .Never_Sent else 20_000
+	// A number far above the descriptor limit is never open.
+	named := posix.FD(65535) if fault == .Partial_Claim else revoke_rd
+	key_text, deadline_text, revoke_text: [24]u8
+	args: [len(GOOD) + 4]string
+	n := copy(args[:], GOOD[:len(GOOD) - 2])
+	args[n] = fmt.bprintf(key_text[:], "%d", i32(key_rd))
+	args[n + 1] = "--deadline-ms"
+	args[n + 2] = fmt.bprintf(deadline_text[:], "%d", deadline_ms)
+	n += 3
+	if how != .No_Pipe {
+		args[n] = "--revoke-fd"
+		args[n + 1] = fmt.bprintf(revoke_text[:], "%d", i32(named))
+		n += 2
+	}
+	args[n] = GOOD[len(GOOD) - 1]
+	tail := args[:n + 1]
+	req, valid := decide(tail)
+	if !testing.expect(t, valid && req.credential_fd == i32(key_rd) && req.revoke_fd == (-1 if how == .No_Pipe else i32(named))) { return }
+
+	k := Keyed{native = native_claim(tail), fake = fake_new(ONE), revoke_after = -1}
+	// Each transfer counts by itself, so a partial claim leaves no end with two owners.
+	if k.native.credential == i32(key_rd) { end_hand(e, .Key_Read) }
+	if k.native.revoke.fd == c.int(revoke_rd) { end_hand(e, .Revoke_Read) }
+	// The handed readers are released only by their owner, on every path.
+	defer native_release(&k.native)
+	claimed := e.handed[.Key_Read] && e.handed[.Revoke_Read] == (how != .No_Pipe)
+	if !claimed {
+		testing.expect(t, fault == .Partial_Claim, "the native owner did not take its descriptors")
+		return
+	}
+	if how == .After_Key { k.revoke_after = revoke_wr }
+
+	th: ^thread.Thread
+	if how == .Byte || how == .Closed {
+		start := refuse_start if fault == .Refused_Start else start_revoker
+		th = start(&k, key_rd, revoke_wr, how == .Closed)
+		if th == nil {
+			testing.expect(t, fault == .Refused_Start, "no revoker thread")
+			native_release(&k.native)
+			// Whoever takes the two numbers next keeps them through the cleanup of this case.
+			for end in ([?]End{.Key_Read, .Revoke_Read}) {
+				e.kept[end] = posix.FD(posix.fcntl(0, .DUPFD_CLOEXEC, c.int(e.at[end])))
+			}
+			return
+		}
+		if how == .Closed { end_hand(e, .Revoke_Write) } // the revoker closes it
+	}
+
+	start := time.tick_now()
+	e.executed = true
+	code := execute_with(tail, keyed_host(&k), keyed_run, context.allocator)
+	spent := time.tick_since(start)
+	if th != nil {
+		thread.join(th)
+		thread.destroy(th)
+		e.joins += 1
+		testing.expect(t, sync.atomic_load(&k.drained) == 1, "the revocation did not meet a partial key")
+	}
+
+	testing.expect(t, k.returned)
+	testing.expect(t, !open_fd(key_rd), "the key descriptor stayed open")
+	if how != .No_Pipe { testing.expect(t, open_fd(revoke_rd)) } // owned until the release
+	native_release(&k.native)
+	if how != .No_Pipe { testing.expect(t, !open_fd(revoke_rd), "the revocation descriptor stayed open") }
+
+	switch how {
+	case .Byte, .Closed:
+		testing.expect_value(t, code, 130)
+		testing.expect(t, spent < 10 * time.Second, "cancellation waited for the deadline")
+		testing.expect(t, k.wiped)
+		testing.expect_value(t, k.fake.runs, 0)
+	case .After_Key:
+		testing.expect_value(t, code, 130)
+		testing.expect_value(t, k.fake.runs, 0)
+	case .Never_Sent:
+		testing.expect_value(t, code, 124)
+		testing.expect(t, k.wiped)
+		testing.expect_value(t, k.fake.runs, 0)
+	case .Valid, .No_Pipe:
+		testing.expect_value(t, code, 0)
+		testing.expect_value(t, k.fake.runs, 1)
+		testing.expect_value(t, string(k.fake.seen_key[:k.fake.seen_key_n]), "sk-workflow")
+	}
+}
+
+// Every acquired end has one close: the fixture's own, or that of the one owner
+// it was handed to. None stays open.
+@(private = "file")
+expect_one_close_each :: proc(t: ^testing.T, e: ^Ends, loc := #caller_location) {
+	for end in End {
+		if e.at[end] == 0 { continue }
+		testing.expect(t, !e.held[end], "an end was not released", loc = loc)
+		testing.expect_value(t, e.closes[end] + int(e.handed[end]), 1, loc = loc)
+		if e.kept[end] == 0 { testing.expect(t, !open_fd(e.at[end]), "an end stayed open", loc = loc) }
+	}
+}
+
+@(test)
+a_revocation_ends_the_wait_for_the_key :: proc(t: ^testing.T) {
+	for how in Revoking {
+		e: Ends
+		revocation_case(t, how, &e)
+		expect_one_close_each(t, &e)
+		testing.expect(t, e.executed)
+		testing.expect_value(t, e.joins, 1 if how == .Byte || how == .Closed else 0)
+	}
+}
+
+@(test)
+a_refused_revoker_closes_each_pipe_end_once :: proc(t: ^testing.T) {
+	for how in ([?]Revoking{.Byte, .Closed}) {
+		e: Ends
+		revocation_case(t, how, &e, .Refused_Start)
+		expect_one_close_each(t, &e)
+		testing.expect(t, !e.executed)
+		testing.expect_value(t, e.joins, 0)
+		testing.expect(t, e.handed[.Key_Read] && e.handed[.Revoke_Read] && !e.handed[.Revoke_Write])
+		testing.expect_value(t, e.closes[.Revoke_Read], 0)
+		testing.expect_value(t, e.closes[.Revoke_Write], 1)
+		// A second close of a released reader would have taken its successor.
+		for end in ([?]End{.Key_Read, .Revoke_Read}) {
+			testing.expect_value(t, e.kept[end], e.at[end])
+			testing.expect(t, open_fd(e.kept[end]), "a released number was closed again")
+			if e.kept[end] > 0 { posix.close(e.kept[end]) }
+		}
+	}
+}
+
+@(test)
+a_failed_setup_or_partial_claim_closes_each_pipe_end_once :: proc(t: ^testing.T) {
+	short: Ends
+	revocation_case(t, .Byte, &short, .Second_Pipe)
+	expect_one_close_each(t, &short)
+	testing.expect_value(t, short.closes[.Key_Read], 1)
+	testing.expect_value(t, short.closes[.Key_Write], 1)
+	testing.expect_value(t, short.at[.Revoke_Read], posix.FD(0))
+	testing.expect(t, !short.executed)
+
+	part: Ends
+	revocation_case(t, .Byte, &part, .Partial_Claim)
+	expect_one_close_each(t, &part)
+	testing.expect(t, part.handed[.Key_Read] && !part.handed[.Revoke_Read])
+	testing.expect_value(t, part.closes[.Revoke_Read], 1)
+	testing.expect(t, !part.executed)
 }
 
 @(test)
@@ -328,6 +708,20 @@ chain :: proc(n: int) -> string {
 	}
 	return fmt.tprintf(`{{"format":"noko-local-v1","id":"t","entryStepId":"s0","nodes":[%s],"steps":[%s],"transitions":[%s]}}`,
 		strings.to_string(nodes), strings.to_string(steps), strings.to_string(moves))
+}
+
+// A literal step followed by n steps of one agent node.
+@(private = "file")
+reused :: proc(n: int) -> string {
+	steps := strings.builder_make(context.temp_allocator)
+	moves := strings.builder_make(context.temp_allocator)
+	strings.write_string(&steps, `{"id":"s0","nodeId":"lit"}`)
+	for i in 1 ..= n {
+		fmt.sbprintf(&steps, `,{{"id":"s%d","nodeId":"ag"}}`, i)
+		fmt.sbprintf(&moves, `%s{{"fromStepId":"s%d","target":{{"kind":"local","toStepId":"s%d"}}}}`, "," if i > 1 else "", i - 1, i)
+	}
+	return fmt.tprintf(`{{"format":"noko-local-v1","id":"t","entryStepId":"s0","nodes":[{{"id":"lit","kind":"literal","text":"go"}},{{"id":"ag","kind":"agent"}}],"steps":[%s],"transitions":[%s]}}`,
+		strings.to_string(steps), strings.to_string(moves))
 }
 
 @(private = "file")

@@ -35,7 +35,6 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import shutil
 import socket
 import subprocess
@@ -45,7 +44,12 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.append(str(ROOT / "tests"))
 from noko_simulation import run_dir  # noqa: E402
+import one_shot  # noqa: E402
+import owned  # noqa: E402
+import store_snapshot  # noqa: E402
+from store_snapshot import stat_tree, tree  # noqa: E402
 
 PROMPT_SENTINEL = "CANARY-PROMPT-SENTINEL-5d2e"
 ID = "noko.workflow.serve.runtime"
@@ -107,23 +111,6 @@ def cli(binary, args, stdin=b"", timeout=60):
     return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
 
 
-def tree(root):
-    """Names, modes and content digests of everything under root, links not followed."""
-    seen = {}
-    for base, dirs, files in os.walk(root):
-        for name in sorted(dirs + files):
-            path = os.path.join(base, name)
-            st = os.lstat(path)
-            rel = os.path.relpath(path, root)
-            if os.path.islink(path):
-                seen[rel] = ("link", os.readlink(path))
-            elif os.path.isdir(path):
-                seen[rel] = ("dir", st.st_mode & 0o7777)
-            else:
-                seen[rel] = ("file", st.st_mode & 0o7777, hashlib.sha256(Path(path).read_bytes()).hexdigest())
-    return seen
-
-
 SCRATCH = {}  # binary path -> its own private scratch directory
 
 
@@ -133,17 +120,6 @@ def scratch(binary):
     if key not in SCRATCH:
         SCRATCH[key] = Path(tempfile.mkdtemp(prefix=f"suite-{Path(binary).parent.name}.", dir=RUN))
     return SCRATCH[key]
-
-
-def stat_tree(root):
-    """Inode, mtime, mode and size of everything under root, including directories, links not followed."""
-    seen = {}
-    for base, dirs, files in os.walk(root):
-        for name in sorted(dirs + files):
-            path = os.path.join(base, name)
-            st = os.lstat(path)
-            seen[os.path.relpath(path, root)] = (st.st_ino, st.st_mtime_ns, st.st_mode, st.st_size)
-    return seen
 
 
 def new_store(binary, name, run_id):
@@ -162,44 +138,17 @@ def session_json(binary, store, run_id):
     return code, (json.loads(out)["session"] if code == 0 else None), err
 
 
-class Host:
+class Host(one_shot.Host):
     """One `--runtime` process with its announced URL."""
 
     def __init__(self, binary, store, run_id, token, tail=None):
         args = tail if tail is not None else ["workflow", "serve", "--runtime", str(run_id), "--store", str(store), "--once"]
-        self.token = token
-        self.proc = subprocess.Popen([str(binary), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-        self.proc.stdin.write(token.encode() + b"\n")
-        self.proc.stdin.close()
-        self.port = None
-        ready = select.select([self.proc.stdout], [], [], 20)[0]
-        self.line = self.proc.stdout.readline().decode() if ready else ""
-        m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
-        if m:
-            self.port = int(m.group(1))
+        super().__init__([str(binary), *args], ENV, RUN, token=token)
+        self.failed = None
 
     def request(self, raw, timeout=15, read=True):
-        s = socket.create_connection(("127.0.0.1", self.port), timeout=timeout)
-        try:
-            try:
-                s.sendall(raw)
-            except OSError:
-                pass  # the host may refuse and close before the whole body is sent
-            if not read:
-                return None
-            chunks = []
-            while True:
-                try:
-                    chunk = s.recv(65536)
-                except (socket.timeout, ConnectionResetError):
-                    break
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        finally:
-            s.close()
+        reply, self.failed = super().request(raw, timeout, read)
+        return reply
 
     def post(self, body, token=None, host=None, extra=(), length=None, auth=True):
         body = body if isinstance(body, bytes) else body.encode()
@@ -211,16 +160,8 @@ class Host:
         return self.request(b"\r\n".join(lines) + b"\r\n\r\n" + body)
 
     def finish(self, timeout=30):
-        try:
-            code = self.proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            code = None
-        rest = self.proc.stdout.read().decode("utf-8", "replace")
-        err = self.proc.stderr.read().decode("utf-8", "replace")
-        self.proc.stdout.close()
-        self.proc.stderr.close()
+        code, rest, err = super().finish(timeout)
+        check(not self.echoed, "a secret or prompt sentinel reached a response or log")
         LEAKS.append((self.token, self.line + rest + err))
         return code, rest, err
 
@@ -239,14 +180,21 @@ def token():
     return hashlib.sha256(os.urandom(32)).hexdigest()
 
 
-def serve_once(binary, store, run_id, send):
-    """Start a host, let `send(host)` talk to it, reap it, return (reply, exit, stdout, stderr)."""
+def serve_once(binary, store, run_id, send, gives_up=False):
+    """Start a host, let `send(host)` talk to it, reap it, return (reply, exit, stdout, stderr).
+    A host without a usable announcement raises, so that no comparison of the
+    store can count as evidence. The exchange must end by itself, except that
+    with gives_up the client may stop waiting for a reply."""
     host = Host(binary, store, run_id, token())
-    if not check(host.port is not None, f"no announced URL for {store.name}: {host.line!r}"):
-        host.finish(5)
-        return None, None, "", ""
-    reply = send(host)
-    code, out, err = host.finish()
+    try:
+        if not check(host.port is not None, f"no announced URL for {store.name}: {host.line!r}"):
+            raise owned.RaceFailed(f"no host for {store.name}: {host.failure}")
+        reply = send(host)
+        code, out, err = host.finish()
+        allowed = (None, "the reply did not end in time") if gives_up else (None,)
+        check(host.failed in allowed, f"{store.name}: the exchange: {host.failed}")
+    finally:
+        host.close()
     gone = False
     try:
         socket.create_connection(("127.0.0.1", host.port), timeout=2).close()
@@ -348,17 +296,7 @@ def suite(binary):
                 ["--runtime", "7", "--store", "/x", "--once", "--once"], ["--runtime", "7", "--store", "/x", "--once", "--read"],
                 ["--runtime", "7", "--store", "/x", "--catalog", "--once"], ["--runtime", "--help", "7"]):
         # stdin stays open and empty: only an exit before any read returns in time.
-        p = subprocess.Popen([str(binary), "workflow", "serve", *bad], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-        try:
-            code = p.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
-            code = None
-        stdout, stderr = p.stdout.read(), p.stderr.read()
-        for stream in (p.stdin, p.stdout, p.stderr):
-            stream.close()
+        code, stdout, stderr = one_shot.misuse([str(binary), "workflow", "serve", *bad], ENV, RUN)
         check(code == 2 and stdout == b"", f"invalid form {bad}: exit {code} {stdout!r}")
         if "--catalog" not in bad:
             check(stderr.decode() == USAGE, f"invalid form {bad}: stderr {stderr!r}")
@@ -380,11 +318,9 @@ def suite(binary):
         check(tree(store) == before, f"run {run_id}: the store changed")
         check(session_json(binary, store, run_id)[1] == expected, f"run {run_id}: the CLI receipt changed")
     # A bearer minted for one host never opens another.
-    host_a = Host(binary, first, 7, token())
-    host_b_token = token()
-    reply = host_a.post(graphql_body(QUERY), token=host_b_token)
+    foreign = token()
+    reply, _, _, _ = serve_once(binary, first, 7, lambda h: h.post(graphql_body(QUERY), token=foreign))
     check(parse(reply)[0] == 401 and not VALUE.search(parse(reply)[1]), "foreign credential accepted")
-    host_a.finish()
 
     # Unavailable state fails both interfaces, never as a confirmed receipt.
     def broken(name, damage):
@@ -459,7 +395,8 @@ def suite(binary):
     }
     for name, send in cases.items():
         before = tree(first)
-        reply, exit_code, out, err = serve_once(binary, first, 7, send)
+        # A body shorter than its stated length may leave the host waiting.
+        reply, exit_code, out, err = serve_once(binary, first, 7, send, gives_up=name == "lying length")
         status, body = parse(reply)
         check(not VALUE.search(body), f"{name}: data in a rejected response: {body[:200]}")
         check(status != 200 or "errors" in body, f"{name}: HTTP 200 without errors")
@@ -470,7 +407,8 @@ def suite(binary):
     reply, exit_code, _, _ = serve_once(binary, first, 7, lambda h: h.request(b"", read=False))
     check(exit_code in (0, 1), f"disconnect: exit {exit_code}")
     started = time.monotonic()
-    reply, exit_code, _, _ = serve_once(binary, first, 7, lambda h: h.request(b"POST /graphql HTTP/1.1\r\nHost: 127", timeout=10))
+    reply, exit_code, _, _ = serve_once(binary, first, 7, lambda h: h.request(b"POST /graphql HTTP/1.1\r\nHost: 127", timeout=10),
+                                        gives_up=True)
     # The client gives up after 10 s (closing its socket); the host must then be reaped well before the 60 s deadline.
     check(exit_code in (0, 1) and time.monotonic() - started < 45, f"stalled client: exit {exit_code}")
 
@@ -479,6 +417,7 @@ def main():
     binaries = sys.argv[1:]
     if not binaries:
         sys.exit("usage: check.py BINARY [BINARY ...]")
+    store_snapshot.controls(RUN)
     try:
         for binary in binaries:
             suite(Path(binary).resolve())
@@ -486,6 +425,7 @@ def main():
         for secret, text in LEAKS:
             check(secret not in text and PROMPT_SENTINEL not in text, "a secret or prompt sentinel reached a response or log")
     finally:
+        one_shot.close_all()
         print(f"checked={CHECKED[0]} failures={len(FAILURES)} scratch={RUN}", flush=True)
     if FAILURES:
         print("FAILED:", *FAILURES, sep="\n  ")

@@ -23,6 +23,12 @@ import "core:time"
 import http "../../../vendor/odin-http-client/odin/http"
 import pt "../../../odin/providertransport"
 
+// The adapter exists only under the trace define, so the whole program does. A
+// build without it is a stub that says so, and the package still type checks.
+TRACED :: #config(PROVIDER_TRANSPORT_TRACE, false)
+
+when TRACED {
+
 TICK_NS :: i64(1_000_000_000)
 MAX_LINE :: 1 << 16
 READ_CHUNK :: 4096
@@ -31,7 +37,7 @@ HEAD_CAP_TICKS :: i64(60)
 IDLE_CAP_TICKS :: i64(60)
 DEFAULT_CONNECT_TICKS :: i64(10)
 DEFAULT_REQUEST_TICKS :: i64(60)
-GEMINI_MODEL :: "gemini-pro"
+GEMINI_MODEL :: "synthetic-segment"
 EXIT_PROTOCOL :: 2
 
 // Rows of the design table. A model row or destination id r is Destination(r).
@@ -505,4 +511,23 @@ main :: proc() {
 	final := pt.trace_obs(&d.t)
 	fmt.println(braces(fmt.tprintf(`<"op":"end","leaks":%d,"bad_frees":%d,"fd_closes":%d,"stray_close":%v>`, leaks, bad, final.fd_closes, final.stray_close)))
 	if leaks != 0 || bad != 0 || final.stray_close { os.exit(1) }
+}
+
+} else {
+
+// Keeps every import used when the program is compiled out.
+Unused_Imports :: struct {
+	object:      json.Object,
+	allocator:   mem.Allocator,
+	builder:     strings.Builder,
+	duration:    time.Duration,
+	error:       http.Error,
+	destination: pt.Destination,
+}
+
+main :: proc() {
+	fmt.eprintln("build the replay consumer with -define:PROVIDER_TRANSPORT_TRACE=true")
+	os.exit(2)
+}
+
 }

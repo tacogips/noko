@@ -78,6 +78,24 @@ open_home :: proc(home: string) -> (dir: posix.FD, cause: Cause) {
 	return dir, .None
 }
 
+// The seam of the walk tests. A nil procedure is the real close. A replacement
+// closes too and may then report an error.
+@(private)
+Release_Seam :: struct {
+	data:    rawptr, // lifetime: owned by the test that set it
+	release: proc(data: rawptr, fd: posix.FD) -> bool,
+}
+
+@(private, thread_local)
+release_seam: Release_Seam
+
+// The close of a directory that a successful walk passes or returns.
+@(private)
+release_dir :: proc(fd: posix.FD) -> bool {
+	if release_seam.release != nil {return release_seam.release(release_seam.data, fd)}
+	return posix.close(fd) == .OK
+}
+
 @(private)
 open_child :: proc(parent: posix.FD, part: cstring) -> posix.FD {
 	return posix.openat(parent, part, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
@@ -136,14 +154,22 @@ open_explained :: proc(home: string, area: Area, create: bool) -> (fd: i32, stat
 	current, cause := open_home(home)
 	if cause != .None {return -1, .Unsafe, {"HOME", cause}}
 	parts, n := area_parts(area)
+	holder := "HOME"
 	for i in 0 ..< n {
 		next, step, refused := open_component(current, parts[i], create)
-		posix.close(current)
+		released := release_dir(current)
+		// A parent that did not close cleanly withdraws a success or an absence.
+		// An earlier refusal stands.
+		if !released && (step == .Ready || step == .Absent) {
+			if step == .Ready {_ = release_dir(next)}
+			return -1, .IO, {holder, .Release}
+		}
 		if step != .Ready {
 			if step == .Absent {return -1, step, {}}
 			return -1, step, {string(parts[i]), refused}
 		}
 		current = next
+		holder = string(parts[i])
 	}
 	return i32(current), .Ready, {}
 }
@@ -154,9 +180,9 @@ open :: proc(home: string, area: Area, create: bool) -> (fd: i32, status: Status
 	return fd, status
 }
 
-// open, then close.
+// open, then close. A folder that does not close cleanly is not admitted.
 admit :: proc(home: string, area: Area, create: bool) -> Status {
 	fd, status := open(home, area, create)
-	if status == .Ready {posix.close(posix.FD(fd))}
+	if status == .Ready && !release_dir(posix.FD(fd)) {return .IO}
 	return status
 }

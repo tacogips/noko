@@ -58,7 +58,7 @@ load_body :: proc(sys: ^System, r: ^Request, allocator: mem.Allocator) -> Failur
 	case .Too_Large: return {status = .Too_Large, message = "The body is larger than 1 MiB.", untouched = true}
 	case .Memory: return not_sent(failure(.Memory))
 	case .Unsupported: return not_sent(failure(.Platform))
-	case .Failed, .Launch, .Timeout: return {status = .Usage, message = "The body file cannot be read."}
+	case .Failed, .Launch, .Timeout, .Setup: return {status = .Usage, message = "The body file cannot be read."}
 	}
 	text := string(bytes[:])
 	if !utf8.valid_string(text) {return {status = .Usage, message = "The body file is not UTF-8."}}

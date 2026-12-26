@@ -7,6 +7,7 @@ package catalog
 
 import "core:mem"
 import "core:strings"
+import "core:sync"
 import "core:time"
 import de "../definitionedit"
 
@@ -264,19 +265,57 @@ collect_history :: proc(o: ^Owner, id: string, limit: int, result: ^Definition_H
 // healthy store with no event for id answers with no entries. Any failure
 // returns no entries. The result is released with release_definition_history.
 definition_history :: proc(root: Verified_Root, caller: Caller, id: string, limit: int, a: mem.Allocator, cancelled: ^u32 = nil) -> (result: Definition_History, err: Error) {
+ return definition_history_with_hook(root, caller, id, limit, a, cancelled, nil, nil)
+}
+
+@(private)
+definition_history_with_hook :: proc(root: Verified_Root, caller: Caller, id: string, limit: int, a: mem.Allocator, cancelled: ^u32, hook: proc(^Owner, rawptr), hook_data: rawptr) -> (result: Definition_History, err: Error) {
  if !valid_principal(caller.principal) || !caller.read { return {}, .Unauthorized }
  if !valid_id(id) || limit < 0 || limit > de.HISTORY_LIMIT { return {}, .Invalid_Input }
- owner := open_retention_reader(root) or_return
- defer if close(&owner) != .None { release_definition_history(&result); err = .Unknown }
- sql_execute(owner.db, "BEGIN") or_return
- defer if sql_rollback(owner.db) != .None { release_definition_history(&result); err = .Unknown }
+ // Reserve the single allocation-free quarantine slot before opening a reader.
+ // Readers serialize so a failed close can never overwrite a live owner.
+ sync.mutex_lock(&history_reader_mutex)
+ defer sync.mutex_unlock(&history_reader_mutex)
+ if history_reader_pending {
+  if close(&history_reader_owner) != .None { return {}, .Unknown }
+  history_reader_pending = false
+ }
+ owner, open_error := open_retention_reader(root)
+ if open_error != .None { return {}, open_error }
+ if hook != nil { hook(&owner, hook_data) }
+ local := Definition_History{allocator = a}
+ err = sql_execute(owner.db, "BEGIN")
+ begun := err == .None
+ if begun { err = definition_history_body(&owner, id, limit, &local, a, cancelled) }
+ rollback_error := Error.None
+ if begun { rollback_error = sql_rollback(owner.db) }
+ close_error := close(&owner)
+ if close_error != .None {
+  owner.quarantined = true
+  history_reader_owner = owner
+  history_reader_pending = true
+ }
+ if rollback_error != .None || close_error != .None { err = .Unknown }
+ if err != .None {
+  release_definition_history(&local)
+  return {}, err
+ }
+ return local, .None
+}
+
+@(private = "file")
+history_reader_mutex: sync.Mutex
+@(private = "file")
+history_reader_pending: bool
+@(private = "file")
+history_reader_owner: Owner
+
+@(private = "file")
+definition_history_body :: proc(owner: ^Owner, id: string, limit: int, result: ^Definition_History, a: mem.Allocator, cancelled: ^u32) -> (err: Error) {
  sql_check_authority(owner.db, owner.root.authority) or_return
  check_layout(owner.db, owner.root.authority) or_return
  now := time.tick_now()
  guard := Operation_Guard{started = now, last = now, cancelled = cancelled}
  guard_check(&guard) or_return
- result.allocator = a
- err = collect_history(&owner, id, limit, &result, &guard, a)
- if err != .None { release_definition_history(&result) }
- return
+ return collect_history(owner, id, limit, result, &guard, a)
 }

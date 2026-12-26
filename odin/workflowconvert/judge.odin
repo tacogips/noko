@@ -418,7 +418,7 @@ collect_nodes :: proc(j: Judge, g: ^Graph, w: Workflow) {
 				continue
 			}
 			if id in g.node_of {
-				refuse(j, .Duplicate_Id, join(j.s.a, "node ", id), "id")
+				refuse(j, .Duplicate_Id, location(j.s.a, "node ", id), "id")
 				continue
 			}
 			at, found := payload_of[id]
@@ -436,7 +436,7 @@ add_step :: proc(j: Judge, g: ^Graph, step: Step) {
 		return
 	}
 	if step.id in g.step_of {
-		refuse(j, .Duplicate_Id, join(j.s.a, "step ", step.id), "id")
+		refuse(j, .Duplicate_Id, location(j.s.a, "step ", step.id), "id")
 		return
 	}
 	// The index is recorded only for a step that is in the list.
@@ -619,7 +619,7 @@ judge_payload :: proc(j: Judge, tree: Node, where_: string) {
 
 @(private)
 judge_node :: proc(j: Judge, w: Workflow, node: Node_Ref) {
-	where_ := join(j.s.a, "node ", node.id)
+	where_ := location(j.s.a, "node ", node.id)
 	if !valid_id(node.id) {
 		refuse(j, .Invalid_Field, where_, "id")
 	}
@@ -671,7 +671,7 @@ judge_node :: proc(j: Judge, w: Workflow, node: Node_Ref) {
 
 @(private)
 judge_step :: proc(j: Judge, g: ^Graph, step: Step) {
-	where_ := join(j.s.a, "step ", step.id)
+	where_ := location(j.s.a, "step ", step.id)
 	if step.authored {
 		for child in step.object.children {
 			if judge_member(j, STEP_RULES[:], child, where_, "") {
@@ -787,7 +787,7 @@ judge_edges :: proc(j: Judge, g: ^Graph) {
 		if edge.from >= 0 && !g.steps[edge.from].reachable {
 			continue
 		}
-		where_ := join(j.s.a, "step ", edge.from_name)
+		where_ := location(j.s.a, "step ", edge.from_name)
 		if edge.from < 0 {
 			refuse(j, .Missing_Reference, where_, "fromStepId")
 		} else {
@@ -842,7 +842,7 @@ find_loop :: proc(j: Judge, g: ^Graph) {
 				color[next] = 1
 				append(&stack, Frame{next, 0})
 			case 1:
-				refuse(j, .Loop, join(j.s.a, "step ", g.steps[next].id), "transitions")
+				refuse(j, .Loop, location(j.s.a, "step ", g.steps[next].id), "transitions")
 				return
 			}
 		}
@@ -886,14 +886,14 @@ judge_workflow :: proc(j: Judge, w: Workflow) -> (g: Graph, ok: bool) {
 		if node.used {
 			judge_node(j, w, node)
 		} else {
-			report_add(j.r, .Node_Not_Used, join(j.s.a, "node ", node.id), "")
+			report_add(j.r, .Node_Not_Used, location(j.s.a, "node ", node.id), "")
 		}
 	}
 	for step in g.steps {
 		if step.reachable {
 			judge_step(j, &g, step)
 		} else {
-			report_add(j.r, .Step_Not_Reached, join(j.s.a, "step ", step.id), "")
+			report_add(j.r, .Step_Not_Reached, location(j.s.a, "step ", step.id), "")
 		}
 	}
 	judge_edges(j, &g)

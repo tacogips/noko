@@ -105,17 +105,6 @@ store_text :: proc(err: store.Error) -> string {
 	return "mesh store io failed"
 }
 
-// The enrolled main peer that queued records are addressed to, if any.
-@(private)
-main_peer :: proc(list: ^store.Peer_List) -> string {
-	for peer in list.rows {
-		if peer.role == .Main {
-			return peer.env_id
-		}
-	}
-	return ""
-}
-
 @(private)
 error_reply :: proc(status: int, text: string) -> Reply {
 	return {status, fmt.tprintf("{{\"error\":\"%s\"}}", text)}
@@ -159,12 +148,11 @@ respond :: proc(s: ^Server, method, path: string, body: []u8) -> Reply {
 		if !ok {
 			return error_reply(400, "invalid sub task")
 		}
-		peers, perr := store.read_peers(s.root)
-		if perr != .None {
-			return store_reply(perr)
+		target, terr := result_target(s.root)
+		if terr != .None {
+			return store_reply(terr)
 		}
-		defer store.peers_destroy(&peers)
-		outcome, err := admit_task(s.root, task, main_peer(&peers), time.to_unix_seconds(time.now()))
+		outcome, err := admit_task(s.root, task, target, time.to_unix_seconds(time.now()))
 		if err != .None {
 			return store_reply(err)
 		}
@@ -214,8 +202,13 @@ ready :: proc(sock: net.TCP_Socket, events: posix.Poll_Event, start: time.Tick) 
 
 @(private)
 send_reply :: proc(client: net.TCP_Socket, reply: Reply, start: time.Tick) {
-	wire := fmt.tprintf("HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", reply.status, reason_phrase(reply.status), len(reply.body), reply.body)
-	data := transmute([]u8)wire
+	head_buffer: [160]u8
+	head := fmt.bprintf(head_buffer[:], "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", reply.status, reason_phrase(reply.status), len(reply.body))
+	// The whole response or nothing: a body cut short must not look complete.
+	data, merr := make([]u8, len(head) + len(reply.body), context.temp_allocator)
+	if merr != nil {return}
+	copy(data, head)
+	copy(data[len(head):], reply.body)
 	sent := 0
 	for sent < len(data) {
 		if !ready(client, {.OUT}, start) {
@@ -333,7 +326,7 @@ drain :: proc(s: ^Server, err_fd: i32) -> int {
 
 @(private)
 serve_loop :: proc(s: ^Server, address: rules.Address, limit: int, out_fd, err_fd: i32) -> int {
-	stop_flag = false
+	intrinsics.atomic_store(&stop_flag, false)
 	ignore := posix.SIG_IGN
 	posix.signal(.SIGPIPE, cast(proc "c" (posix.Signal))ignore)
 	posix.signal(.SIGINT, on_stop)
@@ -397,6 +390,13 @@ serve_loop :: proc(s: ^Server, address: rules.Address, limit: int, out_fd, err_f
 // Admit and serve the configured sub node. Zero after a clean stop, one after a
 // refusal or failure. A refusal writes nothing to the store.
 serve_cli :: proc(root: string, out_fd, err_fd: i32, options: Options) -> int {
+	// Held from the read of the configuration until the server ends, so that no
+	// reset changes the environment under it.
+	hold, herr := store.hold_serving(root)
+	if herr != .None {
+		return fail(err_fd, store_text(herr))
+	}
+	defer store.release_serving(&hold)
 	config, found, cerr := store.read_config(root)
 	if cerr != .None {
 		return fail(err_fd, store_text(cerr))
@@ -404,7 +404,7 @@ serve_cli :: proc(root: string, out_fd, err_fd: i32, options: Options) -> int {
 	defer store.config_destroy(&config)
 
 	facts := Serve_Facts {
-		configured     = found,
+		configured     = found && hold.held,
 		role           = config.role,
 		has_listen     = config.has_listen,
 		socket_valid   = rules.socket_valid(config.socket),

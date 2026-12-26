@@ -56,7 +56,11 @@ monitor, provider discovery, configured passkeys, sessions or mutations.
    links. Require current owner, regular file, single link and 0600 for
    state and lock. Under exclusive `serve-web.lock`, atomically publish
    sorted compact `serve-web.json` with actual `host`, numeric `port`,
-   own `pid` and `probe_token`. Reject unsafe existing entries.
+   own `pid` and `probe_token`. Reject unsafe existing entries. The record is
+   staged under one of four fixed names and renamed only after its write, sync
+   and close succeeded. Under the same lock a publisher first removes the
+   abandoned stages that are our private single-link 0600 files. Any other
+   entry under those names stays and is not used.
    Print and flush only `http://127.0.0.1:N` with newline after publication.
    N here is the bound port. A bind, setup, publish or announcement failure
    unwinds resources. Never announce a failed bind or erase a successor.

@@ -32,7 +32,24 @@ Desk :: struct {
 	poll:   proc(user: rawptr, h: status_item.Handle) -> (id: u64, ok: bool),
 	pump:   proc(user: rawptr, wait_ms: int) -> bool, // wait_ms is at least 1
 	run:    proc(user: rawptr, turn: proc(window.Resident_Event, rawptr) -> window.Resident_Request, data: rawptr) -> window.Result,
+	// Why the last pump that returned false did so. May be nil.
+	pump_error: proc(user: rawptr) -> status_item.Result,
 	config: window.Config, // title, size and activation; copied for each open
+}
+
+// A failure of the desktop side, which no window result carries.
+@(private)
+Desk_Operation :: enum u8 {
+	None,
+	Pump, // the desktop events cannot be served: the app quits
+	Painter, // no window could be prepared; a later open that works clears it
+}
+
+@(private)
+Desk_Failure :: struct {
+	operation: Desk_Operation,
+	pump:      status_item.Result, // Pump
+	painter:   paint.Error, // Painter
 }
 
 // Heap allocated and never moved: the window hooks hold the address of host and
@@ -54,6 +71,8 @@ Shell :: struct {
 	generation:    u64,
 	dirty:         bool,
 	shown_pending: bool,
+	content_valid: bool,
+	refused:       appmodel.Sections, // view_post failed and no frame was asked for it yet
 	width, height: f64,
 	pressed:       ui.ID,
 	intents:       decide.Intents,
@@ -61,9 +80,12 @@ Shell :: struct {
 	attached:      bool,
 	candidate:     Menu,
 	published:     Menu,
+	menu_stale:    bool, // a contributor changed: build the candidate again
+	menu_unsent:   bool, // the candidate differs from what the desk accepted
 	spec:          Menu_Spec,
 	failure:       window.Failure, // shown in the menu until the next open
 	last_result:   window.Result,
+	desk_failure:  Desk_Failure,
 }
 
 // Copies the sources of the screens into out, in section order.
@@ -138,11 +160,12 @@ view_of :: proc(sh: ^Shell, section: int) -> View {
 	}
 }
 
+// Only the active screen is drawn, so only its wish to redraw dirties the view.
 @(private)
 send_event :: proc(sh: ^Shell, section: int, e: Event) -> bool {
 	view := view_of(sh, section)
 	redraw := sh.screens[section].event(sh.states[section], &view, e)
-	if redraw {sh.dirty = true}
+	if redraw && section == sh.active {sh.dirty = true}
 	return redraw
 }
 
@@ -151,10 +174,21 @@ request_redraw :: proc(sh: ^Shell) {
 	if sh.dirty && sh.win != nil {window.request_display(sh.win)}
 }
 
+// The content on screen is no longer that of the active section: its captured
+// press is cancelled and nothing of it is clickable until a frame is committed.
+@(private)
+drop_content :: proc(sh: ^Shell) {
+	ui.deliver(&sh.scene, ui.input_cancel(&sh.scene), effect_sink, sh)
+	sh.pressed = ui.NO_ID
+	sh.content_valid = false
+	sh.shown_pending = false
+}
+
 // Leaving a screen hides its prompt, as hiding the window does.
 @(private)
 set_active :: proc(sh: ^Shell, section: int) {
 	if section == sh.active || section < 0 || section >= sh.count {return}
+	drop_content(sh)
 	send_event(sh, sh.active, {kind = .Hidden})
 	sh.active = section
 	sh.dirty = true
@@ -174,7 +208,10 @@ chrome :: proc(sh: ^Shell) {
 		frame_target(f, row, {KIND_SECTION, u64(i)}, color)
 		frame_label(f, sh.screens[i].title, .Strong, 20, row.top + 21, SIDEBAR - 40, theme.ink)
 	}
+	// The section rows come first: the toggle is left out where it would lie on
+	// one of them.
 	toggle := ui.Rect{8, height - 44, SIDEBAR - 16, ITEM - 4}
+	if toggle.top < 44 + f32(sh.count) * ITEM {return}
 	frame_target(f, toggle, {KIND_THEME, 0}, ui.Color{})
 	frame_label(f, "Theme: Dark" if theme.dark else "Theme: Light", .Body, 20, toggle.top + 21, SIDEBAR - 40, theme.ink_secondary)
 }
@@ -186,7 +223,8 @@ effect_sink :: proc(user: rawptr, w: ^ui.Window, e: ui.Effect) {
 }
 
 // Builds the scene when it is dirty or the size changed. A failed build draws
-// the earlier scene without labels and stays dirty.
+// the earlier scene without labels, takes no click on its content and stays
+// dirty.
 @(private)
 shell_build :: proc(sh: ^Shell, width, height: f64) {
 	if !sh.dirty && width == sh.width && height == sh.height {return}
@@ -195,6 +233,7 @@ shell_build :: proc(sh: ^Shell, width, height: f64) {
 	viewport := ui.Rect{0, 0, f32(width), f32(height)}
 	if ui.begin_frame(&sh.scene, viewport) != .None {
 		sh.frame.label_count = 0
+		drop_content(sh)
 		return
 	}
 	frame_reset(&sh.frame, &sh.scene, viewport)
@@ -207,11 +246,13 @@ shell_build :: proc(sh: ^Shell, width, height: f64) {
 	effects, err := ui.commit_frame(&sh.scene)
 	if err != .None {
 		sh.frame.label_count = 0
+		drop_content(sh)
 		return
 	}
 	ui.deliver(&sh.scene, effects, effect_sink, sh)
 	sh.generation += 1
 	sh.dirty = false
+	sh.content_valid = true
 	sh.shown_pending = true
 }
 
@@ -220,6 +261,8 @@ shell_build :: proc(sh: ^Shell, width, height: f64) {
 shell_shown :: proc(sh: ^Shell) {
 	if !sh.shown_pending {return}
 	sh.shown_pending = false
+	// The screen asks again now; a refusal puts the section back.
+	sh.refused -= {sh.active}
 	send_event(sh, sh.active, {kind = .Shown})
 }
 
@@ -286,20 +329,57 @@ menu_build :: proc(sh: ^Shell, m: ^Menu) {
 		view := view_of(sh, i)
 		screen.menu(sh.states[i], &view, m)
 	}
-	title := fmt.bprintf(m.title[:], "Noko %d", m.badge) if m.badge > 0 else fmt.bprint(m.title[:], "Noko")
+	title: string
+	switch {
+	case m.partial: title = fmt.bprintf(m.title[:], "Noko %d+", m.badge)
+	case m.badge > 0: title = fmt.bprintf(m.title[:], "Noko %d", m.badge)
+	case: title = fmt.bprint(m.title[:], "Noko")
+	}
 	m.title_n = len(title)
 	if sh.failure != .None {
 		m.failure_n = len(fmt.bprintf(m.failure[:], "The window stopped: %v", sh.failure))
 	}
 }
 
-// Publishes the menu when its values changed.
+// Publishes the menu when its values changed. It is built only after a
+// contributor changed; a refused update is sent again without a build.
 @(private)
 menu_publish :: proc(sh: ^Shell) {
-	menu_build(sh, &sh.candidate)
-	if !sh.attached || sh.candidate == sh.published {return}
+	if sh.menu_stale {
+		sh.menu_stale = false
+		menu_build(sh, &sh.candidate)
+		sh.menu_unsent = sh.candidate != sh.published
+	}
+	if !sh.attached || !sh.menu_unsent {return}
 	spec := menu_spec(&sh.candidate, &sh.spec)
-	if sh.desk.update(sh.desk.user, sh.handle, spec) {sh.published = sh.candidate}
+	if sh.desk.update(sh.desk.user, sh.handle, spec) {
+		sh.published = sh.candidate
+		sh.menu_unsent = false
+	}
+}
+
+@(private)
+set_failure :: proc(sh: ^Shell, failure: window.Failure) {
+	if sh.failure == failure {return}
+	sh.failure = failure
+	sh.menu_stale = true
+}
+
+// The result of a run that ended without a window failure but with a desktop one.
+@(private)
+desk_result :: proc(out: ^window.Result, f: Desk_Failure) {
+	text: string
+	switch f.operation {
+	case .None:
+		return
+	case .Pump:
+		out.failure = .Loop_Exited
+		text = fmt.bprintf(out.diag[:], "status item pump: %v", f.pump)
+	case .Painter:
+		out.failure = .Allocation if f.painter == .Allocation else .Renderer
+		text = fmt.bprintf(out.diag[:], "painter: %v", f.painter)
+	}
+	out.diag_len = len(text)
 }
 
 @(private)
@@ -324,16 +404,19 @@ menu_choose :: proc(sh: ^Shell, id: u64) {
 // Runs the status item and the window until the person quits.
 shell_run :: proc(sh: ^Shell) -> window.Result {
 	sh.intents.open = true
+	sh.desk_failure = {}
 	menu_build(sh, &sh.candidate)
 	spec := menu_spec(&sh.candidate, &sh.spec)
 	handle, ok := sh.desk.attach(sh.desk.user, spec)
 	if !ok {return {failure = .Init_Rejected}}
 	sh.handle, sh.attached = handle, true
 	sh.published = sh.candidate
+	sh.menu_stale, sh.menu_unsent = false, false
 	result := sh.desk.run(sh.desk.user, shell_turn, sh)
 	sh.desk.detach(sh.desk.user, handle)
 	sh.attached = false
 	if result.failure == .None && sh.last_result.failure != .None {return sh.last_result}
+	if result.failure == .None {desk_result(&result, sh.desk_failure)}
 	return result
 }
 
@@ -350,12 +433,14 @@ decide_phase :: proc "contextless" (phase: window.Resident_Phase) -> decide.Phas
 
 @(private)
 open_request :: proc(sh: ^Shell) -> window.Resident_Request {
-	sh.failure = .None
 	paint.destroy(&sh.painter)
-	if paint.init(&sh.painter, {max_quads = MAX_QUADS, max_labels = MAX_LABELS}, sh.allocator) != .None {
-		sh.failure = .Allocation
+	if err := paint.init(&sh.painter, {max_quads = MAX_QUADS, max_labels = MAX_LABELS}, sh.allocator); err != .None {
+		set_failure(sh, .Allocation)
+		if sh.desk_failure.operation != .Pump {sh.desk_failure = {operation = .Painter, painter = err}}
 		return {action = .Wait}
 	}
+	set_failure(sh, .None)
+	if sh.desk_failure.operation == .Painter {sh.desk_failure = {}}
 	sh.host = paint.Host {
 		painter  = &sh.painter,
 		user     = sh,
@@ -380,7 +465,7 @@ shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Residen
 	phase := decide_phase(event.phase)
 	if phase == .Ended {
 		sh.last_result = event.result
-		if event.result.failure != .None {sh.failure = event.result.failure}
+		if event.result.failure != .None {set_failure(sh, event.result.failure)}
 		// A drain timeout leaves the frame resources to the retained session.
 		if event.result.failure != .Drain_Timeout {paint.destroy(&sh.painter)}
 		sh.win = nil
@@ -395,7 +480,13 @@ shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Residen
 		case .Ended:
 		}
 		if sh.intents != {} {wait = 1}
-		if !sh.desk.pump(sh.desk.user, wait) {sh.intents.quit = true}
+		if !sh.desk.pump(sh.desk.user, wait) {
+			if sh.desk_failure.operation != .Pump {
+				sh.desk_failure = {operation = .Pump}
+				if sh.desk.pump_error != nil {sh.desk_failure.pump = sh.desk.pump_error(sh.desk.user)}
+			}
+			sh.intents.quit = true
+		}
 	}
 	if sh.attached {
 		for _ in 0 ..< MAX_MENU_EVENTS {
@@ -408,16 +499,25 @@ shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Residen
 	for i in 0 ..< sh.count {
 		if i in changed {
 			send_event(sh, i, {kind = .Data})
-			sh.dirty = true
+			if i == sh.active || sh.screens[i].source.id == sh.screens[sh.active].uses {sh.dirty = true}
+			if sh.screens[i].menu != nil {sh.menu_stale = true}
 		}
 	}
+	freed := false
 	for {
 		outcome, ok := appmodel.model_outcome(&sh.model)
 		if !ok {break}
+		freed = true
 		if outcome.section >= 0 && outcome.section < sh.count {
 			send_event(sh, outcome.section, {kind = .Outcome, outcome = outcome})
-			sh.dirty = true
+			if outcome.section == sh.active {sh.dirty = true}
 		}
+	}
+	// Room in the queue again: the frame's Shown lets the active screen retry what
+	// was refused. Nothing else is drawn for another screen's result.
+	if freed && sh.active in sh.refused {
+		sh.refused -= {sh.active}
+		sh.dirty = true
 	}
 	menu_publish(sh)
 	if phase == .Live {request_redraw(sh)}

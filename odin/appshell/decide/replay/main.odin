@@ -2,6 +2,9 @@
 // record and the send decision after each step.
 //
 // usage: replay <trace.itf.json>...
+//
+// Exit 3 with "mismatch step=N field=NAME trace=PATH" when production differs
+// from a trace; exit 1 when a trace cannot be replayed.
 package main
 
 import "core:encoding/json"
@@ -14,6 +17,14 @@ fail :: proc(where_: string, what: string, args: ..any) -> ! {
 	fmt.eprintf("replay %s: ", where_)
 	fmt.eprintfln(what, ..args)
 	os.exit(1)
+}
+
+MISMATCH :: 3
+
+// Production differs from the trace; a trace that cannot be read is fail's.
+mismatch :: proc(path: string, step: int, field: string) -> ! {
+	fmt.eprintfln("mismatch step=%d field=%s trace=%s", step, field, path)
+	os.exit(MISMATCH)
 }
 
 integer :: proc(where_: string, value: json.Value) -> u64 {
@@ -65,15 +76,14 @@ phase_name :: proc(phase: decide.Confirm_Phase) -> string {
 	return ""
 }
 
-compare :: proc(where_: string, c: decide.Confirm, send: bool, state: json.Object) {
+compare :: proc(path: string, n: int, c: decide.Confirm, send: bool, state: json.Object) {
+	where_ := fmt.tprintf("%s step %d", path, n)
 	want, ok := state["c"].(json.Object)
 	if !ok {fail(where_, "no record")}
-	if phase_name(c.phase) != text_of(where_, want["phase"]) ||
-	   c.run != integer(where_, want["run"]) ||
-	   c.ticket != integer(where_, want["ticket"]) {
-		fail(where_, "production %v, model %v", c, want)
-	}
-	if send != boolean(where_, state["sent"]) {fail(where_, "send is %v", send)}
+	if phase_name(c.phase) != text_of(where_, want["phase"]) {mismatch(path, n, "phase")}
+	if c.run != integer(where_, want["run"]) {mismatch(path, n, "run")}
+	if c.ticket != integer(where_, want["ticket"]) {mismatch(path, n, "ticket")}
+	if send != boolean(where_, state["sent"]) {mismatch(path, n, "sent")}
 }
 
 main :: proc() {
@@ -102,7 +112,7 @@ main :: proc() {
 				c, send = decide.confirm_step(c, e)
 				steps += 1
 			}
-			compare(where_, c, send, state)
+			compare(path, n, c, send, state)
 		}
 		json.destroy_value(value)
 		delete(data)

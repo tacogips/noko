@@ -1,11 +1,11 @@
 {
   "frozen": {
-    "cases.json": "58fdd91d3e26ef9896553970d35cd6afdbeb20dd434919c68893c2f620115171"
+    "cases.json": "1663ae678e48addecd78d4e3c5a806da87b7935ae9dccc2dfcd6b79995646be8"
   },
   "inputs": {
-    "odin/providertransport/dialer.odin": "c5689b2a15baac2baaff5efc3555443b13fc286abae28fb7915a3f209eede100",
+    "odin/providertransport/dialer.odin": "a1c274df7cff4c0f6172a65b61c2c6eb40857d7278f8d3db312681326eef506b",
     "odin/providertransport/fd_darwin.odin": "8b3aba889e62032eafc378033be796b4468a0d1aa82dda5584ab520527cb5a73",
-    "odin/providertransport/launch_darwin.odin": "3be2ab0cd11baaccb97067d9434aa7a073149cadc8b0efe3fae321e838fa2dde",
+    "odin/providertransport/launch_darwin.odin": "7fd76348290ed2e365face48c16d0909ecdc544c725c15161687eb89e3c07b6a",
     "odin/providertransport/launch_helper_darwin.odin": "0f15ca27ccf6c166a4a3bb559e9e43b1d5753817c217b215b616351338123880",
     "odin/providertransport/launch_image_darwin.odin": "c8d78874fd3c377e3ffd83229c4e306a817553bde93f1d0b78336ea80482ecd3",
     "odin/providertransport/native_other.odin": "176d757a22022fcba1546391a4865bfc92673f132f520e07222458816d3f4bf0",
@@ -18,7 +18,7 @@
     "odin/providertransport/trace_adapter.odin": "e1f132fa5177e113a6eb88952840859aa3123796cc8df84590565add9602f905",
     "odin/providertransport/trust_child_darwin.odin": "5ab8033ecee2737f224a57d29b321d2323ab7b746cd62f5d77fa35be2ab0b188",
     "odin/providertransport/trust_frame.odin": "52899143b3bc98c590aad438ea85c52c99ef6936bba58987b9bf6d1cab3739f3",
-    "odin/providertransport/trust_super_darwin.odin": "441c98a74c2f5f059ade14065f53d70349dfa5aea5627bf391f00bb8b193071e"
+    "odin/providertransport/trust_super_darwin.odin": "0802fc7fe0d6f7e6a3c8285bb49c62378f21f7f99e7006bb91b1dc06f6e8d6e6"
   },
   "substitution_old": {
     "S1": "50445485dd555f6ae8c45493cdba7db87c3cd6e9431434f9277ebd851b40f80e"

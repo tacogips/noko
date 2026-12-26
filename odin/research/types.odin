@@ -49,6 +49,7 @@ Thread_Facts :: struct {
 	conflict:  bool, // a close or promote intent is pending
 	revision:  u64,
 	last_seq:  i64, // -1 for a thread with no turn
+	bytes:     u64, // size of the stored transcript
 }
 
 Admission :: struct {
@@ -56,6 +57,7 @@ Admission :: struct {
 	topic:    Topic_ID,
 	revision: u64,
 	width:    u64, // turns appended by this batch, 1 to MAX_BATCH
+	added:    u64, // transcript bytes this batch adds
 }
 
 Admit_Result :: enum u8 {

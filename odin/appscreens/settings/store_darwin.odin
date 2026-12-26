@@ -16,7 +16,7 @@ import screenprofiles "../profiles"
 
 @(private = "file")
 observe :: proc(user: rawptr, home: string, out: ^screenprofiles.Observed) {
-	screenprofiles.observe(home, out)
+	screenprofiles.observe(home, out, screenprofiles.release_of(user))
 }
 
 @(private = "file")
@@ -29,10 +29,10 @@ locator :: proc(home, profile: string) -> (lc.Locator, bool) {
 }
 
 @(private = "file")
-diagnose :: proc(user: rawptr, home, profile: string) -> (lc.Diagnosis, bool) {
+diagnose :: proc(user: rawptr, home, profile: string) -> (lc.Diagnosis, lc.Locator, bool) {
 	loc, ok := locator(home, profile)
-	if !ok {return {}, false}
-	return lc.diagnose(&loc), true
+	if !ok {return {}, {}, false}
+	return lc.diagnose(&loc), loc, true
 }
 
 @(private = "file")
@@ -57,10 +57,11 @@ change :: proc(user: rawptr, home: string, input: lc.Catalog_Input) -> lc.Catalo
 }
 
 @(private = "file")
-color :: proc(user: rawptr, home, profile: string, change: lc.Appearance_Change) -> lc.Reason {
-	loc, ok := locator(home, profile)
-	if !ok {return .Missing}
-	_, reason := lc.set_appearance(&loc, profile, change)
+color :: proc(user: rawptr, home: string, seen: lc.Observed_Selection, color: lc.Color) -> lc.Reason {
+	buf: [approot.MAX_PATH]u8
+	root, ok := screenprofiles.root(home, buf[:])
+	if !ok {return .Unsafe}
+	_, reason := lc.set_observed_appearance(root, seen, color)
 	return reason
 }
 
@@ -70,8 +71,8 @@ workers :: proc(user: rawptr, home: string, s: ^webhost.Workers_Session) -> (ww.
 }
 
 @(private = "file")
-command :: proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c: webhost.Workers_Command) -> webhost.Workers_Fault {
-	return webhost.workers_send(home, s, c)
+command :: proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c: webhost.Workers_Command, seen: webhost.Workers_Observation) -> webhost.Workers_Fault {
+	return webhost.workers_send_bound(home, s, c, seen)
 }
 
 native_store :: proc() -> Store {

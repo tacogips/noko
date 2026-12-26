@@ -1,14 +1,15 @@
 #+build darwin
 // Driver of tests/app_runs/check.py. Every mode prints one JSON object per line
 // and judges nothing: the expected values are in check.py. No window is ever
-// shown and HOME must lie below the given scratch folder.
+// shown and HOME must be a private folder directly in the given scratch folder.
 //
-// usage: driver pixels|runs|damaged|log SCRATCH
+// usage: driver pixels|runs|damaged|log|records|session SCRATCH
 package main
 
-import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:os"
+import "core:reflect"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
@@ -18,14 +19,16 @@ import operations_screen "../../../odin/appscreens/operations"
 import runs_screen "../../../odin/appscreens/runs"
 import timeline_screen "../../../odin/appscreens/timeline"
 import runtrace "../../../odin/appscreens/timeline/trace"
-import appservice "../../../odin/appservice"
 import appshell "../../../odin/appshell"
 import runhost "../../../odin/runhost"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
 import ui "../../../vendor/emaki/odin/gekko/ui"
 import window "../../../vendor/emaki/odin/gekko/window"
+import kit "../../app_shell/kit"
 
 WAIT :: 30 * time.Second
+// The live session: the periods of a hidden window.
+LIVE :: kit.Config{grace_ms = 10_000, visible = false}
 
 main :: proc() {
 	os.exit(run(os.args[1:]))
@@ -37,24 +40,21 @@ fail :: proc(why: string) -> int {
 }
 
 run :: proc(args: []string) -> int {
-	if len(args) != 2 {return fail("usage: driver pixels|runs|damaged|log SCRATCH")}
+	if len(args) != 2 {return fail("usage: driver pixels|runs|damaged|log|records|session SCRATCH")}
 	home := string(posix.getenv("HOME"))
-	below := strings.concatenate({args[1], "/"}, context.temp_allocator)
-	if !strings.has_prefix(home, below) {return fail("HOME is not below the scratch folder")}
+	if why := kit.check_home(home, args[1], context.temp_allocator); why != .None {
+		fmt.eprintfln("driver: HOME refused: %v", why)
+		return 1
+	}
 	switch args[0] {
 	case "pixels": return pixels()
 	case "runs": return runs(home)
 	case "damaged": return damaged(home)
 	case "log": return service_log(home)
+	case "records": return records()
+	case "session": return kit.session_control({LIVE}, home, args[1])
 	}
 	return fail("unknown mode")
-}
-
-print :: proc(value: any) -> bool {
-	bytes, err := json.marshal(value, {}, context.temp_allocator)
-	if err != nil {return false}
-	fmt.println(string(bytes))
-	return true
 }
 
 // ---- pixels ------------------------------------------------------------------
@@ -64,6 +64,7 @@ Shot :: struct {
 	scale, width, height:                int,
 	row1, row2, row1_far, row2_far:      [4]int,
 	run_rows, event_rows, commands, labels: int,
+	held_events:                         int, // in the model the capture drew
 }
 
 nap :: proc(user: rawptr, wait_ms: int) -> bool {
@@ -121,7 +122,7 @@ publish_timeline :: proc(hub: ^appmodel.Hub, count: int) -> bool {
 	for &line, i in events {
 		line.row = {revision = u64(i + 2), kind = .Reserve}
 	}
-	data^ = {run = 30, recorded = true, ending = .Succeeded, now = 10000, attempts = attempts, events = events}
+	data^ = {run = 30, recorded = true, ending = .Succeeded, now = 10000, attempts = attempts, step_count = 2, events = events}
 	appmodel.hub_publish(hub, 1, snapshot, draft)
 	return true
 }
@@ -133,7 +134,13 @@ shot :: proc(sh: ^appshell.Shell, scale: int, name: string) -> bool {
 		return false
 	}
 	defer paint.release(&p)
-	out := Shot{shot = name, scale = scale, width = p.width, height = p.height}
+	// Only its length is read, and nothing newer is taken.
+	data, held := appmodel.model_data(&sh.model, timeline_screen.SCREEN.source.id, timeline_screen.Data)
+	if !held {
+		fmt.eprintln("driver: the capture holds no timeline")
+		return false
+	}
+	out := Shot{shot = name, scale = scale, width = p.width, height = p.height, held_events = len(data.events)}
 	out.row1 = pixel(&p, 1007 * scale, 114 * scale)
 	out.row2 = pixel(&p, 1007 * scale, 142 * scale)
 	out.row1_far = pixel(&p, 1245 * scale, 114 * scale)
@@ -147,7 +154,7 @@ shot :: proc(sh: ^appshell.Shell, scale: int, name: string) -> bool {
 		if label.text == "reserve" {out.event_rows += 1}
 	}
 	out.commands, out.labels = len(commands), sh.frame.label_count
-	return print(out)
+	return kit.emit(out, context.temp_allocator)
 }
 
 pixels :: proc() -> int {
@@ -185,36 +192,12 @@ RUNS :: 0
 TIMELINE :: 1
 OPERATIONS :: 2
 
-App :: struct {
-	supervisor: ^appservice.Supervisor,
-	hub:        ^appmodel.Hub,
-	model:      appmodel.Model,
-}
-
-start :: proc(app: ^App, home: string) -> bool {
-	supervisor, opened := appservice.open(posix.FD(-1), appservice.DEFAULT_TIMING, context.allocator)
-	if !opened {return false}
-	sources := [?]appmodel.Source{runs_screen.SCREEN.source, timeline_screen.SCREEN.source, operations_screen.SCREEN.source}
-	hub, made := appmodel.hub_create({home = home}, sources[:], context.allocator)
-	if !made {return false}
-	app.supervisor, app.hub, app.model = supervisor, hub, {hub = hub}
-	return appservice.spawn(supervisor, appmodel.hub_service(hub)) == .None
-}
-
-// The process ends afterwards: a worker that did not stop keeps the hub.
-stop :: proc(app: ^App) -> bool {
-	if !appservice.shutdown(app.supervisor, 10_000) {return false}
-	appmodel.model_destroy(&app.model)
-	appmodel.hub_destroy(app.hub)
-	return true
-}
-
-timeline_data :: proc(app: ^App) -> (^timeline_screen.Data, bool) {
+timeline_data :: proc(app: ^kit.Session) -> (^timeline_screen.Data, bool) {
 	_ = appmodel.model_take(&app.model)
 	return appmodel.model_data(&app.model, "timeline", timeline_screen.Data)
 }
 
-wait_first :: proc(app: ^App) -> (run: u64, ok: bool) {
+wait_first :: proc(app: ^kit.Session) -> (run: u64, ok: bool) {
 	begun := time.tick_now()
 	for time.tick_since(begun) < WAIT {
 		if data, has := timeline_data(app); has {return data.run, true}
@@ -224,7 +207,7 @@ wait_first :: proc(app: ^App) -> (run: u64, ok: bool) {
 }
 
 // Posts the key and waits for its outcome.
-post :: proc(app: ^App, run, attempt: u64) -> (code: int, ok: bool) {
+post :: proc(app: ^kit.Session, run, attempt: u64) -> (code: int, ok: bool) {
 	key, good := timeline_screen.show_key(run, attempt)
 	if !good {return}
 	ticket, posted := appmodel.hub_post(app.hub, TIMELINE, timeline_screen.VERB_SHOW, key)
@@ -256,58 +239,97 @@ Output_Line :: struct {
 	lines:        []string,
 }
 
-show_run :: proc(app: ^App, run: u64, open: bool) -> bool {
-	code, ok := post(app, run, 0)
-	if !ok {return false}
-	begun := time.tick_now()
-	for time.tick_since(begun) < WAIT {
-		data, has := timeline_data(app)
-		if has && data.run == run && data.attempt == 0 && data.recorded && (data.open if open else data.ending != .None) {
-			phases := make([]string, len(data.attempts), context.temp_allocator)
-			for row, i in data.attempts {phases[i] = fmt.tprint(row.phase)}
-			events := make([]string, len(data.events), context.temp_allocator)
-			for line, i in data.events {
-				names := runhost.event_row_names(line.row)
-				events[i] = fmt.tprintf("%s|%s|%s", names.kind, names.outcome, names.cause)
-			}
-			return print(Run_Line{run = run, code = code, names = data.steps, phases = phases, events = events, open = data.open})
-		}
-		time.sleep(10 * time.Millisecond)
+// The line of a followed run, made of the published fields. Its lists are of a;
+// names and texts are borrowed from data until the next model_take. False:
+// memory was refused and there is no line.
+run_line :: proc(data: ^timeline_screen.Data, code: int, a: mem.Allocator) -> (Run_Line, bool) {
+	phases, perr := make([]string, len(data.attempts), a)
+	events, eerr := make([]string, len(data.events), a)
+	if perr != nil || eerr != nil {return {}, false}
+	for row, i in data.attempts {phases[i] = reflect.enum_string(row.phase)}
+	for line, i in data.events {
+		names := runhost.event_row_names(line.row)
+		text, err := strings.concatenate({names.kind, "|", names.outcome, "|", names.cause}, a)
+		if err != nil {return {}, false}
+		events[i] = text
 	}
-	return false
+	return {run = data.run, code = code, names = data.steps, phases = phases, events = events, open = data.open}, true
 }
 
-show_output :: proc(app: ^App, run, attempt: u64) -> bool {
-	code, ok := post(app, run, attempt)
-	if !ok {return false}
+// Asks for the run and attempt and waits for the data that answers, borrowed
+// until the next request. open: a run that is still open answers for itself.
+Ask :: proc(ctx: rawptr, run, attempt: u64, open: bool) -> (data: ^timeline_screen.Data, code: int, ok: bool)
+
+// ctx: the ^kit.Session.
+ask_hub :: proc(ctx: rawptr, run, attempt: u64, open: bool) -> (data: ^timeline_screen.Data, code: int, ok: bool) {
+	app := (^kit.Session)(ctx)
+	answered, posted := post(app, run, attempt)
+	if !posted {return}
 	begun := time.tick_now()
 	for time.tick_since(begun) < WAIT {
-		data, has := timeline_data(app)
-		if has && data.run == run && data.attempt == attempt {
-			return print(Output_Line{run = run, attempt = attempt, code = code, output = fmt.tprint(data.output), lines = data.lines})
+		got, has := timeline_data(app)
+		if has && got.run == run && got.attempt == attempt &&
+		   (attempt != 0 || got.recorded && (got.open if open else got.ending != .None)) {
+			return got, answered, true
 		}
 		time.sleep(10 * time.Millisecond)
 	}
-	return false
+	return
+}
+
+// Nothing more is asked for unless the line of the answer was written.
+show_run :: proc(ask: Ask, ctx: rawptr, memory: kit.Memory, run: u64, open: bool) -> bool {
+	data, code, ok := ask(ctx, run, 0, open)
+	if !ok {return false}
+	line, made := run_line(data, code, memory.build)
+	return made && kit.emit_step(line, memory)
+}
+
+show_output :: proc(ask: Ask, ctx: rawptr, memory: kit.Memory, run, attempt: u64) -> bool {
+	data, code, ok := ask(ctx, run, attempt, false)
+	if !ok {return false}
+	line := Output_Line{run = data.run, attempt = data.attempt, code = code, output = reflect.enum_string(data.output), lines = data.lines}
+	return kit.emit_step(line, memory)
 }
 
 // Runs 1 and 2 have ended and run 3 is held by its agent; check.py made them.
-follow :: proc(app: ^App) -> int {
-	first, ok := wait_first(app)
-	if !ok {return fail("no first snapshot")}
-	if !print(struct {first: u64}{first}) {return 1}
-	if !show_run(app, 1, false) || !show_output(app, 1, 1) {return fail("run 1 was not shown")}
-	if !show_run(app, 2, false) || !show_output(app, 2, 1) || !show_output(app, 2, 2) {return fail("run 2 was not shown")}
-	if !show_run(app, 3, true) || !show_output(app, 3, 2) {return fail("run 3 was not shown")}
+follow_runs :: proc(ask: Ask, ctx: rawptr, memory: kit.Memory) -> int {
+	if !show_run(ask, ctx, memory, 1, false) || !show_output(ask, ctx, memory, 1, 1) {return fail("run 1 was not shown")}
+	if !show_run(ask, ctx, memory, 2, false) || !show_output(ask, ctx, memory, 2, 1) || !show_output(ask, ctx, memory, 2, 2) {
+		return fail("run 2 was not shown")
+	}
+	if !show_run(ask, ctx, memory, 3, true) || !show_output(ask, ctx, memory, 3, 2) {return fail("run 3 was not shown")}
 	return 0
 }
 
-runs :: proc(home: string) -> int {
-	app: App
-	if !start(&app, home) {return fail("no worker")}
-	code := follow(&app)
-	if !stop(&app) {return fail("the worker did not stop")}
+// user: the u64 that gets the run of the first snapshot.
+first_snapshot :: proc(app: ^kit.Session, user: rawptr) -> bool {
+	run, ok := wait_first(app)
+	(^u64)(user)^ = run
+	return ok
+}
+
+First_Line :: struct {
+	first: u64,
+}
+
+follow :: proc(app: ^kit.Session, user: rawptr) -> int {
+	if !kit.emit(First_Line{(^u64)(user)^}, context.temp_allocator) {return 1}
+	return follow_runs(ask_hub, app, kit.live_memory())
+}
+
+// The live session of this screen; the sources keep their order, which RUNS,
+// TIMELINE and OPERATIONS name.
+session :: proc(home: string, body: proc(app: ^kit.Session, user: rawptr) -> int, user: rawptr) -> int {
+	sources := [?]appmodel.Source{runs_screen.SCREEN.source, timeline_screen.SCREEN.source, operations_screen.SCREEN.source}
+	code, _ := kit.session_run(kit.production(), LIVE, {home = home}, sources[:], body, user)
 	return code
+}
+
+runs :: proc(home: string) -> int {
+	body :: proc(app: ^kit.Session, user: rawptr) -> int {return kit.after_first(app, user, first_snapshot, follow)}
+	first: u64
+	return session(home, body, &first)
 }
 
 Damaged_Line :: struct {
@@ -318,32 +340,53 @@ Damaged_Line :: struct {
 	problem: string,
 }
 
-// Attempt 2 of run 2 in a damaged copy: its data or the problem line.
-damaged :: proc(home: string) -> int {
-	app: App
-	if !start(&app, home) {return fail("no worker")}
-	out: Damaged_Line
-	_, ok := wait_first(&app)
-	code, posted := post(&app, 2, 2)
-	if !ok || !posted {return fail("no answer")}
-	out.code = code
+// The problem text of a failed source, copied into a.
+problem_copy :: proc(health: ^appmodel.Health, a: mem.Allocator) -> (string, bool) {
+	text, err := strings.clone(appmodel.problem_text(&health.problem), a)
+	return text, err == nil
+}
+
+// The line of what a damaged copy answered: its data, or the problem text copied
+// into memory. data is nil when none answered.
+report_damaged :: proc(data: ^timeline_screen.Data, health: ^appmodel.Health, code: int, memory: kit.Memory) -> bool {
+	out := Damaged_Line{code = code}
+	if data != nil {
+		out.data, out.output, out.lines = true, reflect.enum_string(data.output), len(data.lines)
+	} else if health.failed {
+		problem, copied := problem_copy(health, memory.build)
+		if !copied {
+			fmt.eprintln("driver: no memory")
+			return false
+		}
+		out.problem = problem
+	}
+	return kit.emit_step(out, memory)
+}
+
+// Attempt 2 of run 2 in a damaged copy.
+read_damaged :: proc(app: ^kit.Session, user: rawptr) -> int {
+	code, posted := post(app, 2, 2)
+	if !posted {return fail("no answer")}
+	answer: ^timeline_screen.Data
+	health := &app.model.health[TIMELINE]
 	begun := time.tick_now()
 	for time.tick_since(begun) < WAIT {
-		data, has := timeline_data(&app)
-		health := &app.model.health[TIMELINE]
+		data, has := timeline_data(app)
+		health = &app.model.health[TIMELINE]
 		if has && data.run == 2 && data.attempt == 2 {
-			out.data, out.output, out.lines = true, fmt.tprint(data.output), len(data.lines)
+			answer = data
 			break
 		}
-		if health.failed {
-			out.problem = strings.clone(appmodel.problem_text(&health.problem), context.temp_allocator)
-			break
-		}
+		if health.failed {break}
 		time.sleep(10 * time.Millisecond)
 	}
-	printed := print(out)
-	if !stop(&app) {return fail("the worker did not stop")}
-	return 0 if printed else 1
+	return 0 if report_damaged(answer, health, code, kit.live_memory()) else 1
+}
+
+damaged :: proc(home: string) -> int {
+	body :: proc(app: ^kit.Session, user: rawptr) -> int {return kit.after_first(app, user, first_snapshot, read_damaged)}
+	first: u64
+	return session(home, body, &first)
 }
 
 Log_Line :: struct {
@@ -352,28 +395,228 @@ Log_Line :: struct {
 	absent:  bool,
 }
 
-service_log :: proc(home: string) -> int {
-	app: App
-	if !start(&app, home) {return fail("no worker")}
-	printed := false
+// Like run_line: all of the entries or no line.
+log_line :: proc(data: ^operations_screen.Data, a: mem.Allocator) -> (Log_Line, bool) {
+	entries, eerr := make([]string, len(data.entries), a)
+	if eerr != nil {return {}, false}
+	for &e, i in data.entries {
+		text, err := strings.concatenate({operations_screen.text_of(&e.name), "|", operations_screen.text_of(&e.event), "|", operations_screen.text_of(&e.detail)}, a)
+		if err != nil {return {}, false}
+		entries[i] = text
+	}
+	return {entries = entries, skipped = data.skipped, absent = data.absent}, true
+}
+
+report_log :: proc(data: ^operations_screen.Data, memory: kit.Memory) -> bool {
+	line, made := log_line(data, memory.build)
+	return made && kit.emit_step(line, memory)
+}
+
+read_log :: proc(app: ^kit.Session, user: rawptr) -> int {
 	begun := time.tick_now()
-	for !printed && time.tick_since(begun) < WAIT {
+	for time.tick_since(begun) < WAIT {
 		_ = appmodel.model_take(&app.model)
 		data, has := appmodel.model_data(&app.model, "operations", operations_screen.Data)
-		if !has {
-			time.sleep(10 * time.Millisecond)
-			continue
-		}
-		entries := make([]string, len(data.entries), context.temp_allocator)
-		for &e, i in data.entries {
-			entries[i] = fmt.tprintf(
-				"%s|%s|%s",
-				operations_screen.text_of(&e.name), operations_screen.text_of(&e.event), operations_screen.text_of(&e.detail),
-			)
-		}
-		printed = print(Log_Line{entries = entries, skipped = data.skipped, absent = data.absent})
-		if !printed {break}
+		if has {return 0 if report_log(data, kit.live_memory()) else 1}
+		time.sleep(10 * time.Millisecond)
 	}
-	if !stop(&app) {return fail("the worker did not stop")}
-	return 0 if printed else fail("no log data")
+	return fail("no log data")
+}
+
+service_log :: proc(home: string) -> int {
+	return session(home, read_log, nil)
+}
+
+// ---- records under refused memory --------------------------------------------
+
+Refused_Line :: struct {
+	builder: string,
+	refused: int,
+}
+
+Problem_Line :: struct {
+	problem: string,
+}
+
+// How many requests for memory a builder makes, each refused in turn without a
+// record, and then the record itself. check.py holds the expected lines.
+refused_line :: proc(builder: string, ctx: rawptr, build: proc(ctx: rawptr, a: mem.Allocator) -> bool) -> bool {
+	count, ok := kit.refusals(ctx, build)
+	return ok && kit.emit(Refused_Line{builder, count}, context.temp_allocator)
+}
+
+set_text :: proc(t: ^operations_screen.Text, value: string) {
+	t.n = u8(copy(t.bytes[:], value))
+}
+
+records :: proc() -> int {
+	a := context.temp_allocator
+	steps := [?]string{"a", "q"}
+	attempts: [2]timeline_screen.Step_Row
+	attempts[0].phase, attempts[1].phase = .Done, .Running
+	events: [2]timeline_screen.Event_Line
+	events[0].row = {revision = 2, kind = .Reserve}
+	events[1].row = {revision = 3, kind = .Dispatch}
+	timeline := timeline_screen.Data{run = 7, open = true, steps = steps[:], attempts = attempts[:], events = events[:]}
+	if !refused_line("events", &timeline, proc(ctx: rawptr, a: mem.Allocator) -> bool {
+		_, ok := run_line((^timeline_screen.Data)(ctx), 0, a)
+		return ok
+	}) {return 1}
+	line, made := run_line(&timeline, 0, a)
+	if !made || !kit.emit(line, a) {return 1}
+
+	entries: [2]operations_screen.Entry
+	set_text(&entries[0].name, "watch")
+	set_text(&entries[0].event, "started")
+	set_text(&entries[1].name, "feed")
+	set_text(&entries[1].event, "restarted")
+	set_text(&entries[1].detail, "exit")
+	logs := [?]operations_screen.Data{{entries = entries[:], skipped = 1}, {absent = true}}
+	for &data, i in logs {
+		if !refused_line("log" if i == 0 else "empty log", &data, proc(ctx: rawptr, a: mem.Allocator) -> bool {
+			_, ok := log_line((^operations_screen.Data)(ctx), a)
+			return ok
+		}) {return 1}
+		entry_line, built := log_line(&data, a)
+		if !built || !kit.emit(entry_line, a) {return 1}
+	}
+
+	health := appmodel.Health{failed = true}
+	appmodel.problem_set(&health.problem, "The journal of run 2 is damaged.")
+	if !refused_line("problem", &health, proc(ctx: rawptr, a: mem.Allocator) -> bool {
+		_, ok := problem_copy((^appmodel.Health)(ctx), a)
+		return ok
+	}) {return 1}
+	problem, copied := problem_copy(&health, a)
+	if !copied || !kit.emit(Problem_Line{problem}, a) {return 1}
+
+	// A line that cannot be serialized is not written at all.
+	none := kit.Refusing{backing = a}
+	written := kit.emit(line, kit.refusing(&none))
+	if !kit.emit(Refused_Line{"serialization", 0 if written else 1}, a) {return 1}
+	return 0 if refusals_stop_the_steps() else 1
+}
+
+// ---- the steps of the live modes under refused memory ------------------------
+
+Control_Mode :: enum u8 {
+	Runs,
+	Damaged,
+	Log,
+}
+
+// What one live step runs on in a control. Every pointer is owned by the caller
+// of traced.
+Control :: struct {
+	mode:   Control_Mode,
+	memory: kit.Memory,
+	steps:  ^kit.Steps,
+	answer: ^timeline_screen.Data, // what ask_noted hands out
+	health: ^appmodel.Health,
+	log:    ^operations_screen.Data,
+}
+
+// Notes the request in place of the post and answers it from control.answer.
+ask_noted :: proc(ctx: rawptr, run, attempt: u64, open: bool) -> (data: ^timeline_screen.Data, code: int, ok: bool) {
+	c := (^Control)(ctx)
+	kit.note_request(c.steps, "ask", run * 10 + attempt)
+	c.answer.run, c.answer.attempt, c.answer.open = run, attempt, open
+	return c.answer, 0, true
+}
+
+control_step :: proc(s: ^kit.Session, user: rawptr) -> int {
+	c := (^Control)(user)
+	switch c.mode {
+	case .Runs: return follow_runs(ask_noted, c, c.memory)
+	case .Damaged: return 0 if report_damaged(nil, c.health, 0, c.memory) else 1
+	case .Log: return 0 if report_log(c.log, c.memory) else 1
+	}
+	return 1
+}
+
+// Refused memory at every place of the live steps, and each of them whole.
+// check.py holds what each must have done.
+refusals_stop_the_steps :: proc() -> bool {
+	steps := [?]string{"a", "q"}
+	attempts: [2]timeline_screen.Step_Row
+	attempts[0].phase, attempts[1].phase = .Done, .Running
+	events: [2]timeline_screen.Event_Line
+	events[0].row = {revision = 2, kind = .Reserve}
+	events[1].row = {revision = 3, kind = .Dispatch}
+	output := [?]string{"answer"}
+	answer := timeline_screen.Data{steps = steps[:], attempts = attempts[:], events = events[:], output = .Shown, lines = output[:]}
+	health := appmodel.Health{failed = true}
+	appmodel.problem_set(&health.problem, "The journal of run 2 is damaged.")
+	entries: [2]operations_screen.Entry
+	set_text(&entries[0].name, "watch")
+	set_text(&entries[0].event, "started")
+	set_text(&entries[1].name, "feed")
+	set_text(&entries[1].event, "restarted")
+	set_text(&entries[1].detail, "exit")
+	log := operations_screen.Data{entries = entries[:], skipped = 1}
+	// A run line makes two arrays, then one text for each event; a log line one
+	// array and one text for each entry.
+	cases := [?]struct {
+		name:         string,
+		mode:         Control_Mode,
+		build, write: int,
+	}{
+		{"phases array", .Runs, 0, kit.ALL},
+		{"events array", .Runs, 1, kit.ALL},
+		{"second event text", .Runs, 3, kit.ALL},
+		{"run line", .Runs, kit.ALL, 0},
+		{"runs whole", .Runs, kit.ALL, kit.ALL},
+		{"problem copy", .Damaged, 0, kit.ALL},
+		{"problem line", .Damaged, kit.ALL, 0},
+		{"damaged whole", .Damaged, kit.ALL, kit.ALL},
+		{"entries array", .Log, 0, kit.ALL},
+		{"second entry text", .Log, 2, kit.ALL},
+		{"log line", .Log, kit.ALL, 0},
+		{"log whole", .Log, kit.ALL, kit.ALL},
+	}
+	for c in cases {
+		short: kit.Short
+		noted: kit.Steps
+		control := Control{
+			mode = c.mode,
+			memory = kit.short_memory(&short, c.build, c.write),
+			steps = &noted,
+			answer = &answer,
+			health = &health,
+			log = &log,
+		}
+		if !kit.traced(c.name, LIVE, control_step, &control, &noted) {return false}
+	}
+	// A line that is not written whole, after a prefix or at its LF, stops the
+	// steps before the next request. whole: the lines before the faulted one.
+	faults := [?]struct {
+		name:          string,
+		mode:          Control_Mode,
+		whole, prefix: int,
+		step:          int,
+	}{
+		{"run cut", .Runs, 0, 5, max(int)},
+		{"run unended", .Runs, 0, kit.ALL, max(int)},
+		{"output unended", .Runs, 1, kit.ALL, max(int)},
+		{"damaged cut", .Damaged, 0, 5, max(int)},
+		{"damaged unended", .Damaged, 0, kit.ALL, max(int)},
+		{"log cut", .Log, 0, 5, max(int)},
+		{"log unended", .Log, 0, kit.ALL, max(int)},
+		{"short writes", .Log, kit.ALL, 0, 3},
+	}
+	for c in faults {
+		noted: kit.Steps
+		writer := kit.Faulty{whole = c.whole, prefix = c.prefix, step = c.step}
+		control := Control{
+			mode = c.mode,
+			memory = kit.live_memory(),
+			steps = &noted,
+			answer = &answer,
+			health = &health,
+			log = &log,
+		}
+		control.memory.out = kit.faulty(&writer)
+		if !kit.traced(c.name, LIVE, control_step, &control, &noted) {return false}
+	}
+	return true
 }

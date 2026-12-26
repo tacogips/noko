@@ -77,4 +77,23 @@ the_family_reaches_two_hosts_without_a_credential :: proc(t: ^testing.T) {
 	testing.expect(t, slice.equal(family.hosts, []string{"github.com", "codeload.github.com"}))
 	testing.expect(t, len(family.credential_hosts) == 0 && family.credential_header == "" && family.credential_prefix == "")
 	testing.expect(t, !family.any_host)
+
+	// The production opener and the nil path give the same client: exactly the
+	// registry's hosts, nothing else reachable and no test setup.
+	public, legacy: transport.Client
+	opened := open_public(&public, context.allocator)
+	testing.expect_value(t, open(&legacy), opened)
+	// Only macOS has a connector transport; elsewhere both refuse.
+	testing.expect_value(t, opened, ODIN_OS == .Darwin)
+	for client in ([]^transport.Client{&public, &legacy}) {
+		testing.expect_value(t, client.ready, opened)
+		if opened {
+			testing.expect(t, slice.equal(client.options.hosts, []string{"github.com", "codeload.github.com"}))
+		} else {
+			testing.expect_value(t, len(client.options.hosts), 0)
+		}
+		testing.expect(t, client.options.test == nil && client.options.endpoint == nil && !client.options.any_host)
+		transport.client_close(client)
+		testing.expect(t, !client.ready && len(client.options.hosts) == 0)
+	}
 }

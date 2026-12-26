@@ -64,11 +64,13 @@ calendar_main :: proc(args: []string) -> int {
 		code, _ := calendar.exit_of(prepared)
 		return code
 	}
+	// A closed reader must be a failed write here, not the end of the process.
+	flowrun.native_ignore_sigpipe()
 	if plan.help {
-		os.write_string(os.stdout, calendar.USAGE)
+		usage := string(calendar.USAGE)
+		if !calendar_write(transmute([]u8)usage) {return calendar_fail(5, "TEMPORARY", "output failed")}
 		return 0
 	}
-	flowrun.native_ignore_sigpipe()
 
 	home := os.get_env("HOME", context.temp_allocator)
 	app_fd, app_status, why := approot.open_explained(home, .App, false)

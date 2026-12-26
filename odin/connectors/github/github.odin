@@ -41,9 +41,22 @@ Result :: struct {
 	wait:        i64, // seconds before another try, -1 when unknown
 }
 
-// Fills c in place; do not move it. allocator must be thread safe. test is nil
-// in every command.
+// Fills c in place; do not move it. allocator must be thread safe. The client
+// reaches the registry's hosts only, sends no credential and has no test setup.
+// False leaves c zero; client_close ends it.
+open_public :: proc(c: ^transport.Client, allocator := context.allocator) -> bool {
+	family, found := registry.find("github")
+	if !found {
+		c^ = {}
+		return false
+	}
+	return transport.client_open(c, {hosts = family.hosts}, allocator) == .None
+}
+
+// open_public for the command. A non-nil test is the driver's typed loopback
+// setup, kept until the driver builds its own client.
 open :: proc(c: ^transport.Client, test: ^transport.Test_Setup = nil, allocator := context.allocator) -> bool {
+	if test == nil {return open_public(c, allocator)}
 	family, found := registry.find("github")
 	if !found {
 		c^ = {}

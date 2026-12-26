@@ -27,9 +27,46 @@ state_of_errno :: proc(e: posix.Errno) -> File_State {
 	return .Failed
 }
 
+// The calls whose failure decides whether an observation counts. Store.user
+// points to one in a check and is nil in the production store.
+@(private)
+Calls :: struct {
+	user:  rawptr, // lifetime: the maker's, as long as the store
+	close: proc(user: rawptr, fd: i32) -> bool, // the number is gone either way
+	read:  proc(user: rawptr, fd: i32, buf: []u8) -> (n: int, error: posix.Errno),
+}
+
+@(private)
+native_close :: proc(user: rawptr, fd: i32) -> bool {
+	return posix.close(posix.FD(fd)) == .OK
+}
+
+// n is negative on an error, which error then names.
+@(private)
+native_read :: proc(user: rawptr, fd: i32, buf: []u8) -> (int, posix.Errno) {
+	n := posix.read(posix.FD(fd), raw_data(buf), uint(len(buf)))
+	if n < 0 {return -1, posix.errno()}
+	return int(n), .NONE
+}
+
+@(private)
+calls_of :: proc(user: rawptr) -> Calls {
+	if user != nil {return (^Calls)(user)^}
+	return {close = native_close, read = native_read}
+}
+
+// The state of an observation once a descriptor under it is closed, which is
+// tried once. After a failed close neither what was read nor an absence counts;
+// an earlier refusal or failure stays.
+@(private)
+released :: proc(calls: Calls, fd: posix.FD, state: File_State) -> File_State {
+	if calls.close(calls.user, i32(fd)) || (state != .Read && state != .Missing) {return state}
+	return .Failed
+}
+
 // runs/<N>. The caller closes fd when state is Read.
 @(private)
-open_run :: proc(home: string, run: u64) -> (fd: posix.FD, state: File_State) {
+open_run :: proc(calls: Calls, home: string, run: u64) -> (fd: posix.FD, state: File_State) {
 	runs, status, _ := approot.open_explained(home, .Runs, false)
 	switch status {
 	case .Ready:
@@ -37,14 +74,19 @@ open_run :: proc(home: string, run: u64) -> (fd: posix.FD, state: File_State) {
 	case .Unsafe: return -1, .Refused
 	case .No_Home, .IO: return -1, .Failed
 	}
-	defer posix.close(posix.FD(runs))
 	digits: [runhome.MAX_NAME]u8
 	text := runhome.number_text(run, &digits)
 	name: [runhome.MAX_NAME + 1]u8
 	copy(name[:runhome.MAX_NAME], text)
 	fd = posix.openat(posix.FD(runs), cstring(&name[0]), FOLDER)
-	if fd < 0 {return -1, state_of_errno(posix.errno())}
-	return fd, .Read
+	// errno is read before the close can change it.
+	state = .Read if fd >= 0 else state_of_errno(posix.errno())
+	state = released(calls, posix.FD(runs), state)
+	if state != .Read && fd >= 0 {
+		_ = calls.close(calls.user, i32(fd)) // failed already
+		fd = -1
+	}
+	return fd, state
 }
 
 // <prefix><16 hex digits of run> below parent.
@@ -62,15 +104,14 @@ open_hex :: proc(parent: posix.FD, prefix: string, run: u64) -> (fd: posix.FD, s
 }
 
 @(private)
-native_stamp :: proc(user: rawptr, home: string, run: u64) -> (Stamp, File_State) {
-	folder, state := open_run(home, run)
-	if state != .Read {return {}, state}
-	defer posix.close(folder)
+stamp_below :: proc(calls: Calls, folder: posix.FD, run: u64) -> (stamp: Stamp, state: File_State) {
 	store, inner := open_hex(folder, "", run)
 	if inner != .Read {return {}, inner}
-	defer posix.close(store)
 	st: posix.stat_t
-	if posix.fstatat(store, "journal", &st, {.SYMLINK_NOFOLLOW}) != .OK {return {}, state_of_errno(posix.errno())}
+	state = .Read
+	if posix.fstatat(store, "journal", &st, {.SYMLINK_NOFOLLOW}) != .OK {state = state_of_errno(posix.errno())}
+	state = released(calls, store, state)
+	if state != .Read {return {}, state}
 	return {
 		device      = u64(st.st_dev),
 		inode       = u64(st.st_ino),
@@ -81,48 +122,82 @@ native_stamp :: proc(user: rawptr, home: string, run: u64) -> (Stamp, File_State
 }
 
 @(private)
+native_stamp :: proc(user: rawptr, home: string, run: u64) -> (Stamp, File_State) {
+	calls := calls_of(user)
+	folder, state := open_run(calls, home, run)
+	if state != .Read {return {}, state}
+	stamp, below := stamp_below(calls, folder, run)
+	below = released(calls, folder, below)
+	if below != .Read {return {}, below}
+	return stamp, .Read
+}
+
+// A header, and so the frames that observe saw, counts only with .None.
+@(private)
 native_journal :: proc(user: rawptr, home: string, run: u64, observe: runstore.Observer, ctx: rawptr) -> (rs.Header, runstore.Reason) {
-	folder, state := open_run(home, run)
+	calls := calls_of(user)
+	folder, state := open_run(calls, home, run)
 	switch state {
 	case .Read:
 	case .Missing: return {}, .Missing
 	case .Refused: return {}, .Policy
 	case .Failed: return {}, .IO
 	}
-	defer posix.close(folder)
 	header, _, status := runstore.committed(i32(folder), run, observe = observe, observe_ctx = ctx)
+	if !calls.close(calls.user, i32(folder)) && (status.reason == .None || status.reason == .Missing) {
+		return {}, .IO
+	}
 	return header, status.reason
 }
 
-// A regular private file of this user with one link, on the device of its
-// folder, no larger than buf.
+// Interrupted reads in a row before a file is given up.
 @(private)
-read_private :: proc(folder: posix.FD, name: cstring, buf: []u8) -> (int, File_State) {
-	parent: posix.stat_t
-	if posix.fstat(folder, &parent) != .OK {return 0, .Failed}
-	fd := posix.openat(folder, name, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
-	if fd < 0 {return 0, state_of_errno(posix.errno())}
-	defer posix.close(fd)
-	before: posix.stat_t
-	if posix.fstat(fd, &before) != .OK {return 0, .Failed}
+MAX_INTERRUPTS :: 64
+
+// The whole file of size bytes into buf, or fewer when it ends early.
+@(private)
+read_whole :: proc(calls: Calls, fd: posix.FD, buf: []u8, size: int) -> (done: int, ok: bool) {
+	interrupted := 0
+	for done < size {
+		n, error := calls.read(calls.user, i32(fd), buf[done:size])
+		if n < 0 {
+			if error != .EINTR || interrupted >= MAX_INTERRUPTS {return 0, false}
+			interrupted += 1
+			continue
+		}
+		if n == 0 {break}
+		interrupted = 0
+		done += n
+	}
+	return done, true
+}
+
+@(private)
+read_checked :: proc(calls: Calls, folder, fd: posix.FD, buf: []u8) -> (int, File_State) {
+	parent, before, after: posix.stat_t
+	if posix.fstat(folder, &parent) != .OK || posix.fstat(fd, &before) != .OK {return 0, .Failed}
 	if !posix.S_ISREG(before.st_mode) || before.st_uid != posix.geteuid() ||
 	   u32(transmute(posix._mode_t)before.st_mode) & 0o7777 != 0o600 || before.st_nlink != 1 ||
 	   before.st_dev != parent.st_dev || before.st_size < 0 || i64(before.st_size) > i64(len(buf)) {
 		return 0, .Refused
 	}
 	size := int(before.st_size)
-	done := 0
-	for done < size {
-		n := posix.read(fd, raw_data(buf[done:]), uint(size - done))
-		if n < 0 && posix.errno() == .EINTR {continue}
-		if n < 0 {return 0, .Failed}
-		if n == 0 {break}
-		done += int(n)
-	}
-	after: posix.stat_t
-	if posix.fstat(fd, &after) != .OK {return 0, .Failed}
+	done, ok := read_whole(calls, fd, buf, size)
+	if !ok || posix.fstat(fd, &after) != .OK {return 0, .Failed}
 	if done != size || after.st_size != before.st_size || after.st_ino != before.st_ino {return 0, .Refused}
 	return size, .Read
+}
+
+// A regular private file of this user with one link, on the device of its
+// folder, no larger than buf.
+@(private)
+read_private :: proc(calls: Calls, folder: posix.FD, name: cstring, buf: []u8) -> (int, File_State) {
+	fd := posix.openat(folder, name, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	if fd < 0 {return 0, state_of_errno(posix.errno())}
+	n, state := read_checked(calls, folder, fd, buf)
+	state = released(calls, fd, state)
+	if state != .Read {return 0, state}
+	return n, .Read
 }
 
 @(private)
@@ -133,13 +208,18 @@ native_file :: proc(user: rawptr, home: string, run: u64, name: string, buf: []u
 		if c == '/' || c == 0 {return 0, .Refused}
 	}
 	copy(text[:], name)
-	folder, state := open_run(home, run)
+	calls := calls_of(user)
+	folder, state := open_run(calls, home, run)
 	if state != .Read {return 0, state}
-	defer posix.close(folder)
+	n := 0
 	host, inner := open_hex(folder, "h-", run)
+	if inner == .Read {
+		n, inner = read_private(calls, host, cstring(&text[0]), buf)
+		inner = released(calls, host, inner)
+	}
+	inner = released(calls, folder, inner)
 	if inner != .Read {return 0, inner}
-	defer posix.close(host)
-	return read_private(host, cstring(&text[0]), buf)
+	return n, .Read
 }
 
 @(private)

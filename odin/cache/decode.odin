@@ -35,7 +35,11 @@ decode_keys :: proc(value: policy.Value) -> (names: []string, ok: bool) {
 	if value.kind != .Array {
 		return
 	}
-	names = make([]string, len(value.items))
+	out, err := make([]string, len(value.items))
+	if err != nil || len(out) != len(value.items) {
+		return nil, false
+	}
+	names = out
 	for item, i in value.items {
 		if item.kind != .String {
 			return nil, false
@@ -49,7 +53,11 @@ decode_puts :: proc(value: policy.Value) -> (entries: []Put, ok: bool) {
 	if value.kind != .Array {
 		return
 	}
-	entries = make([]Put, len(value.items))
+	out, err := make([]Put, len(value.items))
+	if err != nil || len(out) != len(value.items) {
+		return nil, false
+	}
+	entries = out
 	for item, i in value.items {
 		if item.kind != .Object {
 			return nil, false
@@ -70,7 +78,11 @@ decode_references :: proc(value: policy.Value) -> (entries: []Reference, ok: boo
 	if value.kind != .Array {
 		return
 	}
-	entries = make([]Reference, len(value.items))
+	out, err := make([]Reference, len(value.items))
+	if err != nil || len(out) != len(value.items) {
+		return nil, false
+	}
+	entries = out
 	for item, i in value.items {
 		if item.kind != .Object {
 			return nil, false
@@ -86,7 +98,11 @@ decode_protections :: proc(value: policy.Value) -> (entries: []Protection, ok: b
 	if value.kind != .Array {
 		return
 	}
-	entries = make([]Protection, len(value.items))
+	out, err := make([]Protection, len(value.items))
+	if err != nil || len(out) != len(value.items) {
+		return nil, false
+	}
+	entries = out
 	for item, i in value.items {
 		if item.kind != .Object {
 			return nil, false

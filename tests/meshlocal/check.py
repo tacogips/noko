@@ -3,7 +3,7 @@
 Package and dispatch boundaries, Lean theorems, checked unit and native store
 tests with fatal bad memory in debug and speed modes, real debug and -o:speed
 noko children, an external consumer, a private access probe, the Quint model
-with named witnesses and seeded traces, production replay and five source
+with named witnesses and seeded traces, production replay and six source
 mutants in an isolated copy. Run through `raven builds run` so RAVEN_RUN_DIR
 names private scratch. Logs stay under .raven. A missing tool, witness, test
 count or proof is a failure. No network, provider or user data.
@@ -23,12 +23,12 @@ TESTS = ROOT / "tests/meshlocal"
 MODEL = TESTS / "model.qnt"
 PROOF = ROOT / "odin/meshrules/proofs/MeshRules.lean"
 WITNESSES = ["initRefusalTest", "missingStoreTest", "conflictTest", "sameEnvTest", "scopedRemoveTest",
-             "thresholdTest", "faultTest", "resetTest"]
+             "thresholdTest", "faultTest", "resetTest", "isolationTest"]
 SEEDS = range(1, 21)
 STEPS = 40
-# Test procedure counts. The store adds two tests when faults are compiled in.
-UNIT = {"meshrules": 6, "meshstore": 7}
-FAULT_TESTS = 2
+# Test procedure counts. The store adds FAULT_TESTS when faults are compiled in.
+UNIT = {"meshrules": 6, "meshstore": 19}
+FAULT_TESTS = 4
 # name: (source, old text, new text, witness that must diverge)
 MUTANTS = {
     "reset-bypass": ("odin/meshrules/meshrules.odin",
@@ -43,6 +43,8 @@ MUTANTS = {
                        "\t\tfor sql in statements {\n\t\t\tchange(c.db, sql) or_return\n\t\t}\n"
                        "\t\texec(c.db, \"COMMIT\") or_return\n\t\texec(c.db, \"BEGIN IMMEDIATE\") or_return\n",
                        "faultTest"),
+    "history-kept": ("odin/meshstore/store_darwin.odin",
+                     "\t\tretire_tasks(c.db) or_return\n", "", "isolationTest"),
     "inclusive-threshold": ("odin/meshrules/meshrules.odin", "if age < ONLINE_BELOW_MS {",
                             "if age <= ONLINE_BELOW_MS {", "thresholdTest"),
 }
@@ -84,7 +86,8 @@ def main():
     code = "\n".join(line.split("--")[0] for line in PROOF.read_text().splitlines())
     require(not re.search(r"\b(sorry|admit|axiom|native_decide)\b", code), "proof has a hole or a new axiom")
     for theorem in ("age_exact", "online_iff", "suspected_iff", "offline_iff", "changed_identity_refuses",
-                    "refusal_preserves", "replacement_idempotent"):
+                    "refusal_preserves", "replacement_idempotent",
+                    "active_work_refuses_reset"):
         require("theorem " + theorem in code, "missing theorem " + theorem)
     run("lean", [raven, "lean", "prove", PROOF])
 
@@ -145,7 +148,7 @@ def main():
 
     # Mutants change a private copy. The unmodified copy must pass first.
     stage = work / "stage"
-    for relative in ("odin/meshrules", "odin/meshstore", "tests/meshlocal/replay", "vendor/raven/quint-odin"):
+    for relative in ("odin/meshrules", "odin/meshstore", "odin/sqlitefile", "tests/meshlocal/replay", "vendor/raven/quint-odin"):
         (stage / relative).mkdir(parents=True)
         for source in (ROOT / relative).glob("*.odin"):
             if not source.name.endswith("_test.odin"):

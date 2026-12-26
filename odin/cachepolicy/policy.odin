@@ -47,9 +47,11 @@ expired :: proc(fetched_ms, now_ms, ttl_seconds: i64) -> bool {
 	return fetched_ms <= expiry_cutoff(now_ms, ttl_seconds)
 }
 
-// A put time must be nonnegative, not in the future and still live.
+// A put time must be nonnegative, not in the future, still live and have an
+// expiry that can be written.
 fetched_admissible :: proc(fetched_ms, now_ms, ttl_seconds: i64) -> bool {
-	return fetched_ms >= 0 && fetched_ms <= now_ms && !expired(fetched_ms, now_ms, ttl_seconds)
+	_, writable := expiry_ms(fetched_ms, ttl_seconds)
+	return writable && fetched_ms <= now_ms && !expired(fetched_ms, now_ms, ttl_seconds)
 }
 
 // Equal times may replace. A strictly newer stored row wins.
@@ -233,6 +235,31 @@ content_revision :: proc(scope, document: string) -> (out: Revision) {
 		out[0] = '1'
 	}
 	return
+}
+
+// The revision of an ordinary put: the scope and the canonical document of key,
+// normalized time and canonical payload. Recency, protection and the durable
+// sequence are no part of it, so putting the same content again keeps it. write
+// is the sequence the row takes; only the replay mutant reads it.
+put_revision :: proc(scope, key: string, fetched_ms: i64, payload: string, write: i64) -> Revision {
+	b := strings.builder_make()
+	defer strings.builder_destroy(&b)
+	// A timestamp has no character that JSON escapes.
+	strings.write_string(&b, `{"fetchedAt":"`)
+	write_ms(&b, fetched_ms)
+	strings.write_string(&b, `","key":`)
+	write_string(&b, key)
+	strings.write_string(&b, `,"payload":`)
+	strings.write_string(&b, payload)
+	strings.write_byte(&b, '}')
+	// The first write stays right, so a replay diverges on the repeated put and
+	// its trace can be shrunk.
+	when CACHE_MUTANT == "fresh_revision" {
+		if write > 1 {
+			write_int(&b, write)
+		}
+	}
+	return content_revision(scope, strings.to_string(b))
 }
 
 // 32 zero digits, 16 hex digits of the durable sequence and 16 zero digits.

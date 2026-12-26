@@ -1,6 +1,7 @@
 #+test
 package catalog
 
+import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:sys/posix"
@@ -303,6 +304,9 @@ retention_allocation_failure_writes_nothing :: proc(t: ^testing.T) {
  for allowed in 0..<4096 {
   failing := Failing{context.allocator, allowed}
   result, err := apply_retention(&s.owner, KEEPER, purge_named(1, 3, 20), mem.Allocator{failing_proc, &failing})
+  if err != .None {
+   testing.expect(t, len(result.targets) == 0 && result.plan == (Digest{}) && !result.replayed && result.allocator.procedure == nil)
+  }
   release_retention_result(&result)
   if err == .None { succeeded = true; break }
   failures += 1
@@ -382,8 +386,12 @@ retention_batch_skips_consolidated_sources :: proc(t: ^testing.T) {
  release_retention_result(&preview)
  before: [1]i64
  testing.expect_value(t, sql_row(s.owner.db, "SELECT count(*) FROM history", before[:]), Error.None)
+ rows(t, &s.owner, 9, 7)
  expect_apply(t, &s.owner, KEEPER, req, .None)
- rows(t, &s.owner, before[0] + 1, before[0])
+ rows(t, &s.owner, 10, 8)
+ testing.expect_value(t, sql_scalar(s.owner.db, "SELECT count(*) FROM history", before[0] + 1), Error.None)
+ testing.expect_value(t, sql_scalar(s.owner.db, "SELECT count(*) FROM retention_targets WHERE id='c' AND commit_id IS NOT NULL", 1), Error.None)
+ testing.expect_value(t, sql_scalar(s.owner.db, "SELECT count(*) FROM retention_targets WHERE id='merged' AND commit_id IS NULL", 1), Error.None)
  testing.expect_value(t, check_layout(s.owner.db, s.owner.root.authority), Error.None)
 }
 
@@ -471,4 +479,342 @@ retention_damaged_history_fails_closed :: proc(t: ^testing.T) {
  expect_apply(t, &s.owner, KEEPER, purge_named(3, 3, 20), .Corrupt)
  rows(t, &s.owner, 3, 3)
  testing.expect_value(t, sql_scalar(s.owner.db, "SELECT count(*) FROM sqlite_master WHERE name='retention_requests'", 0), Error.None)
+}
+
+foreign import retention_sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign retention_sqlite {
+ sqlite3_set_authorizer :: proc "c" (db: rawptr, callback: proc "c" (rawptr, i32, cstring, cstring, cstring, cstring) -> i32, arg: rawptr) -> i32 ---
+}
+
+@(private = "file")
+refuse_retention_rollback :: proc "c" (arg: rawptr, action: i32, first, second, database, trigger: cstring) -> i32 {
+ if action == 22 && first != nil && string(first) == "ROLLBACK" {
+  (^int)(arg)^ += 1
+  return 1
+ }
+ return 0
+}
+
+@(test)
+retention_preview_rollback_failure_returns_empty :: proc(t: ^testing.T) {
+ s, ok := store_fixture(t, {"demo"})
+ defer store_close(&s)
+ if !ok { return }
+ update(t, &s.owner, "demo", 1, 1, 10, "b")
+ hits := 0
+ testing.expect_value(t, sqlite3_set_authorizer(s.owner.db, refuse_retention_rollback, &hits), i32(0))
+ req := Retention_Request{operation = .Prune, id = "demo", keep = 1, reason = "cleanup", actor = "test"}
+ result, why := preview_retention(&s.owner, KEEPER, req, context.allocator)
+ testing.expect_value(t, hits, 1)
+ testing.expect_value(t, why, Error.Unknown)
+ testing.expect(t, s.owner.quarantined && result.targets == nil && result.plan == Digest{} && !result.replayed && result.allocator == mem.Allocator{})
+ release_retention_result(&result)
+ _ = sqlite3_set_authorizer(s.owner.db, nil, nil)
+}
+
+@(test)
+retention_retry_rollback_failure_returns_empty :: proc(t: ^testing.T) {
+ s, ok := store_fixture(t, {"demo"})
+ defer store_close(&s)
+ if !ok { return }
+ update(t, &s.owner, "demo", 1, 1, 10, "b")
+ update(t, &s.owner, "demo", 2, 2, 11, "c")
+ move(t, &s.owner, "demo", true, 3, 3, 12, 2)
+ req := purge_named(2, 4, 20)
+ first, first_err := apply_retention(&s.owner, KEEPER, req, context.allocator)
+ testing.expect_value(t, first_err, Error.None)
+ release_retention_result(&first)
+ hits := 0
+ testing.expect_value(t, sqlite3_set_authorizer(s.owner.db, refuse_retention_rollback, &hits), i32(0))
+ result, why := apply_retention(&s.owner, KEEPER, req, context.allocator)
+ testing.expect_value(t, hits, 1)
+ testing.expect_value(t, why, Error.Unknown)
+ testing.expect(t, s.owner.quarantined && len(result.targets) == 0 && result.plan == Digest{} && !result.replayed)
+ release_retention_result(&result)
+ _ = sqlite3_set_authorizer(s.owner.db, nil, nil)
+}
+
+@(test)
+retention_supplied_plan_retry_rollback_failure_returns_empty :: proc(t: ^testing.T) {
+ s, ok := store_fixture(t, {"demo"})
+ defer store_close(&s)
+ if !ok { return }
+ update(t, &s.owner, "demo", 1, 1, 10, "b")
+ update(t, &s.owner, "demo", 2, 2, 11, "c")
+ move(t, &s.owner, "demo", true, 3, 3, 12, 2)
+ req := purge_named(2, 4, 20)
+ preview, preview_err := preview_retention(&s.owner, KEEPER, req, context.allocator)
+ testing.expect_value(t, preview_err, Error.None)
+ req.has_plan, req.plan = true, preview.plan
+ release_retention_result(&preview)
+ first, first_err := apply_retention(&s.owner, KEEPER, req, context.allocator)
+ testing.expect_value(t, first_err, Error.None)
+ release_retention_result(&first)
+ hits := 0
+ testing.expect_value(t, sqlite3_set_authorizer(s.owner.db, refuse_retention_rollback, &hits), i32(0))
+ result, why := apply_retention(&s.owner, KEEPER, req, context.allocator)
+ testing.expect_value(t, hits, 1)
+ testing.expect_value(t, why, Error.Unknown)
+ testing.expect(t, s.owner.quarantined && result.targets == nil && result.plan == Digest{} && !result.replayed && result.allocator == mem.Allocator{})
+ release_retention_result(&result)
+ _ = sqlite3_set_authorizer(s.owner.db, nil, nil)
+}
+
+@(test)
+detail_rollback_failure_returns_empty :: proc(t: ^testing.T) {
+ s, ok := store_fixture(t, {"demo"})
+ defer store_close(&s)
+ if !ok { return }
+ d, e := detail(&s.owner, KEEPER, "demo", {}, true, context.allocator)
+ testing.expect_value(t, e, Error.None)
+ testing.expect(t, len(d.bytes) > 0)
+ release_detail(&d)
+ hits := 0
+ testing.expect_value(t, sqlite3_set_authorizer(s.owner.db, refuse_retention_rollback, &hits), i32(0))
+ d, e = detail(&s.owner, KEEPER, "demo", {}, true, context.allocator)
+ testing.expect_value(t, hits, 1)
+ testing.expect_value(t, e, Error.Unknown)
+ testing.expect(t, s.owner.quarantined && d.bytes == nil && d.id_len == 0 && d.id == {} && d.authority == {})
+ testing.expect(t, d.sequence == 0 && d.commit == 0 && d.parent == 0 && d.restore == 0 && d.revision == Digest{} && d.instance == Digest{})
+ testing.expect(t, !d.current && !d.active && d.allocator == mem.Allocator{})
+ release_detail(&d)
+ _ = sqlite3_set_authorizer(s.owner.db, nil, nil)
+}
+
+@(test)
+page_rollback_failure_returns_empty :: proc(t: ^testing.T) {
+ s, ok := store_fixture(t, {"demo"})
+ defer store_close(&s)
+ if !ok { return }
+ hits := 0
+ testing.expect_value(t, sqlite3_set_authorizer(s.owner.db, refuse_retention_rollback, &hits), i32(0))
+ result, why := read(&s.owner, KEEPER, {kind = .List, limit = 10}, context.allocator)
+ testing.expect_value(t, hits, 1)
+ testing.expect_value(t, why, Error.Unknown)
+ expect_empty_reply(t, result)
+ testing.expect(t, s.owner.quarantined)
+ release_reply(&result)
+ _ = sqlite3_set_authorizer(s.owner.db, nil, nil)
+}
+
+@(test)
+current_definition_rollback_failure_returns_empty :: proc(t: ^testing.T) {
+ s, ok := store_fixture(t, {"demo"})
+ defer store_close(&s)
+ if !ok { return }
+ hits := 0
+ testing.expect_value(t, sqlite3_set_authorizer(s.owner.db, refuse_retention_rollback, &hits), i32(0))
+ result, why := current_definition(&s.owner, KEEPER, "demo", context.allocator)
+ testing.expect_value(t, hits, 1)
+ testing.expect_value(t, why, Error.Unknown)
+ testing.expect(t, s.owner.quarantined && result.document == nil && result.version == 0 && result.revision == 0 && !result.replayed && result.allocator == mem.Allocator{})
+ release_definition_result(&result)
+ _ = sqlite3_set_authorizer(s.owner.db, nil, nil)
+}
+
+@(private = "file")
+expect_empty_reply :: proc(t: ^testing.T, r: Reply, loc := #caller_location) {
+ testing.expect(t, r.entries == nil && r.count == 0 && r.next == Cursor{} && r.allocator == mem.Allocator{}, loc = loc)
+ testing.expect(t, r.receipt.items == nil && r.receipt.commit == 0 && r.receipt.key == Request_ID{} && r.receipt.allocator == mem.Allocator{}, loc = loc)
+}
+
+@(test)
+versions_and_lookup_rollback_failure_returns_empty :: proc(t: ^testing.T) {
+ queries := [2]Query{{kind = .Versions, id = "demo", limit = 10}, {kind = .Lookup, request = Request_ID{0 = 1, 1 = 1}}}
+ for q in queries {
+  s, ok := store_fixture(t, {"demo"})
+  defer store_close(&s)
+  if !ok { return }
+  healthy, healthy_error := read(&s.owner, KEEPER, q, context.allocator)
+  testing.expect_value(t, healthy_error, Error.None)
+  if q.kind == .Versions {
+   testing.expect(t, healthy.count == 1 && len(healthy.entries) >= 1 && healthy.entries[0].sequence == 1)
+  } else {
+   receipt := healthy.receipt
+   testing.expect(t, receipt.key == q.request && receipt.commit > 0 && receipt.action == .Import && len(receipt.items) == 1)
+   if len(receipt.items) == 1 {
+    item := receipt.items[0]
+    testing.expect(t, item.key.id == "demo" && item.key.sequence == 1)
+   }
+  }
+  release_reply(&healthy)
+  hits := 0
+  testing.expect_value(t, sqlite3_set_authorizer(s.owner.db, refuse_retention_rollback, &hits), i32(0))
+  result, why := read(&s.owner, KEEPER, q, context.allocator)
+  testing.expect_value(t, hits, 1)
+  testing.expect_value(t, why, Error.Unknown)
+  testing.expect(t, s.owner.quarantined)
+  expect_empty_reply(t, result)
+  release_reply(&result)
+  _ = sqlite3_set_authorizer(s.owner.db, nil, nil)
+ }
+}
+
+// History, receipts and recorded retention requests of an open store.
+@(private = "file")
+retention_counts :: proc(t: ^testing.T, o: ^Owner) -> (counts: [3]i64) {
+ testing.expect_value(t, sql_row(o.db, "SELECT (SELECT count(*) FROM history),(SELECT count(*) FROM receipts),(SELECT count(*) FROM sqlite_master WHERE name='retention_requests')", counts[:]), Error.None)
+ if counts[2] == 1 {
+  testing.expect_value(t, sql_row(o.db, "SELECT count(*) FROM retention_requests", counts[2:]), Error.None)
+ }
+ return
+}
+
+// One denied rollback leaves an empty result and unchanged durable rows.
+@(private = "file")
+expect_retention_unknown :: proc(t: ^testing.T, s: ^Store, req: Retention_Request) {
+ before := retention_counts(t, &s.owner)
+ hits := 0
+ testing.expect_value(t, sqlite3_set_authorizer(s.owner.db, refuse_retention_rollback, &hits), i32(0))
+ result, why := apply_retention(&s.owner, KEEPER, req, context.allocator)
+ testing.expect_value(t, hits, 1)
+ testing.expect_value(t, why, Error.Unknown)
+ testing.expect(t, s.owner.quarantined && result.targets == nil && result.plan == Digest{} && !result.replayed && result.allocator == mem.Allocator{})
+ release_retention_result(&result)
+ _ = sqlite3_set_authorizer(s.owner.db, nil, nil)
+ testing.expect_value(t, close(&s.owner), Error.None)
+ owner, err := open(s.root, .Existing, context.allocator)
+ testing.expect_value(t, err, Error.None)
+ s.owner = owner
+ if err == .None { testing.expect_value(t, retention_counts(t, &s.owner), before) }
+}
+
+@(test)
+retention_empty_change_rollback_failure_returns_empty :: proc(t: ^testing.T) {
+ s, ok := store_fixture(t, {"demo"})
+ defer store_close(&s)
+ if !ok { return }
+ update(t, &s.owner, "demo", 1, 1, 10, "b")
+ req := purge_named(2, 2, 30)
+ preview, preview_err := preview_retention(&s.owner, KEEPER, req, context.allocator)
+ testing.expect_value(t, preview_err, Error.None)
+ testing.expect(t, len(preview.targets) == 1 && len(preview.targets[0].removed) == 0)
+ req.has_plan, req.plan = true, preview.plan
+ release_retention_result(&preview)
+ // The clean no-op reserves no key.
+ before := retention_counts(t, &s.owner)
+ clean, clean_err := apply_retention(&s.owner, KEEPER, req, context.allocator)
+ testing.expect_value(t, clean_err, Error.None)
+ testing.expect(t, !clean.replayed && len(clean.targets) == 1)
+ release_retention_result(&clean)
+ testing.expect_value(t, retention_counts(t, &s.owner), before)
+ testing.expect_value(t, before[2], 0)
+ expect_retention_unknown(t, &s, req)
+}
+
+// Two workflows with one removable version each, and the previewed purge.
+@(private = "file")
+retention_batch :: proc(t: ^testing.T) -> (s: Store, req: Retention_Request, ok: bool) {
+ s, ok = store_fixture(t, {"b", "a"})
+ if !ok { return }
+ for id, i in ([2]string{"b", "a"}) {
+  base := u8(40 + 4*i)
+  update(t, &s.owner, id, 1, 1, base, "b")
+  update(t, &s.owner, id, 2, 2, base+1, "c")
+  move(t, &s.owner, id, true, 3, 3, base+2, 2)
+ }
+ req = Retention_Request{operation = .Purge, all = true, reason = "cleanup", actor = "test"}
+ preview, preview_err := preview_retention(&s.owner, KEEPER, req, context.allocator)
+ testing.expect_value(t, preview_err, Error.None)
+ req.request = Request_ID{0 = 61}
+ req.has_plan, req.plan = true, preview.plan
+ release_retention_result(&preview)
+ return s, req, preview_err == .None
+}
+
+@(private = "file")
+Fence_Probe :: struct {
+ root: Verified_Root,
+ deny: bool,
+ rollbacks: int,
+ seen: Error, // what ordinal one answered while the rollback ran
+}
+
+@(private = "file")
+probe_first_fence :: proc "c" (arg: rawptr, action: i32, first, second, database, trigger: cstring) -> i32 {
+ if action != 22 || first == nil || string(first) != "ROLLBACK" { return 0 }
+ context = runtime.default_context()
+ probe := cast(^Fence_Probe)arg
+ probe.rollbacks += 1
+ fd, err := acquire_pin(probe.root.store_fd, File_Identity{device = probe.root.device, inode = probe.root.inode}, 1, false)
+ probe.seen = err
+ if fd >= 0 { _ = posix.close(posix.FD(fd)) }
+ return 1 if probe.deny else 0
+}
+
+@(test)
+retention_fences_are_held_until_rollback :: proc(t: ^testing.T) {
+ for deny in ([2]bool{false, true}) {
+  s, req, ok := retention_batch(t)
+  defer store_close(&s)
+  if !ok { return }
+  identity := File_Identity{device = s.owner.root.device, inode = s.owner.root.inode}
+  pinned, pin_err := acquire_pin(s.owner.root.store_fd, identity, 2, false)
+  testing.expect_value(t, pin_err, Error.None)
+  probe := Fence_Probe{root = s.owner.root, deny = deny}
+  testing.expect_value(t, sqlite3_set_authorizer(s.owner.db, probe_first_fence, &probe), i32(0))
+  result, why := apply_retention(&s.owner, KEEPER, req, context.allocator)
+  testing.expect_value(t, why, Error.Unknown if deny else Error.In_Use)
+  testing.expect(t, probe.rollbacks == 1 && probe.seen == .In_Use, "ordinal one must be fenced during rollback")
+  testing.expect(t, result.targets == nil && result.plan == Digest{} && result.allocator == mem.Allocator{})
+  release_retention_result(&result)
+  _ = sqlite3_set_authorizer(s.owner.db, nil, nil)
+  after, after_err := acquire_pin(s.owner.root.store_fd, identity, 1, false)
+  testing.expect_value(t, after_err, Error.None)
+  if after >= 0 { _ = posix.close(posix.FD(after)) }
+  if pinned >= 0 { _ = posix.close(posix.FD(pinned)) }
+ }
+}
+
+@(private = "file")
+Retention_Budget :: struct { backing: mem.Allocator, remaining: int }
+
+@(private = "file")
+retention_budget_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+ budget := cast(^Retention_Budget)data
+ #partial switch mode {
+ case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+  if budget.remaining == 0 { return nil, .Out_Of_Memory }
+  budget.remaining -= 1
+ }
+ return budget.backing.procedure(budget.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(test)
+retention_batch_retry_fails_cleanly :: proc(t: ^testing.T) {
+ s, req, ok := retention_batch(t)
+ defer store_close(&s)
+ if !ok { return }
+ expect_apply(t, &s.owner, KEEPER, req, .None)
+ // The target list, then an ID and a removed list per target.
+ failures, completed := retention_budget_sweep(t, &s, req, 64, false)
+ testing.expect(t, completed, "no budget let the replay succeed")
+ testing.expectf(t, failures >= 5, "only %d allocation failures", failures)
+ // Control: a budget that always refuses must fail the completion check above.
+ refused, reached := retention_budget_sweep(t, &s, req, 8, true)
+ testing.expect(t, refused == 8 && !reached, "an always-refusing budget looked complete")
+ expect_retention_unknown(t, &s, req)
+}
+
+// Replays with one more allowed allocation each time until a replay succeeds.
+// `completed` is true only after that result passed its checks and was released.
+@(private = "file")
+retention_budget_sweep :: proc(t: ^testing.T, s: ^Store, req: Retention_Request, attempts: int, refuse_all: bool) -> (failures: int, completed: bool) {
+ for allowed in 0 ..< attempts {
+  budget := Retention_Budget{context.allocator, 0 if refuse_all else allowed}
+  result, err := apply_retention(&s.owner, KEEPER, req, mem.Allocator{retention_budget_proc, &budget})
+  if err == .None {
+   testing.expect(t, result.replayed && len(result.targets) == 2)
+   same_removed(t, result, 0, {3})
+   same_removed(t, result, 1, {3})
+   release_retention_result(&result)
+   completed = true
+   break
+  }
+  failures += 1
+  testing.expect_value(t, err, Error.Out_Of_Memory)
+  testing.expect(t, !s.owner.quarantined && result.targets == nil && result.plan == Digest{} && !result.replayed && result.allocator == mem.Allocator{})
+  release_retention_result(&result)
+ }
+ return
 }

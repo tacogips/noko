@@ -19,6 +19,8 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import transcripts  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PURE = ROOT / "odin/cachepolicy"
@@ -30,16 +32,19 @@ ARCHIVE = ROOT / "vendor/hako/.raven/libhako_sqlite.a"
 SEEDS = 20
 STEPS = 30
 WITNESSES = ["commit_run", "scope_run", "stale_run", "partial_run", "boundary_run", "tie_run",
-             "protected_run", "lru_run", "crash_run", "busy_run", "exchange_run"]
-# mutant: (unit test that must fail, replay field that must differ)
+             "protected_run", "lru_run", "crash_run", "busy_run", "exchange_run", "identity_run",
+             "refusal_run", "ambiguous_run"]
+# mutant: (the unit tests that must fail, replay field that must differ, the
+# witness that shows it, the action at which it differs, the step or None)
 CONTROLS = {
-    "expiry_equality": ("expiry_boundary", "cur"),
-    "reversed_ties": ("victim_order", "cur"),
-    "ignore_protection": ("victim_order", "cur"),
-    "accept_stale": ("revision_checks", "status"),
-    "partial_commit": ("revision_checks", "cur"),
+    "expiry_equality": (("expiry_boundary",), "cur", "boundary_run", "lookup", None),
+    "reversed_ties": (("victim_order",), "cur", "tie_run", "configure", None),
+    "ignore_protection": (("victim_order",), "cur", "protected_run", "configure", None),
+    "accept_stale": (("revision_checks",), "status", "stale_run", "remove", None),
+    "partial_commit": (("revision_checks",), "cur", "partial_run", "remove", None),
+    "fresh_revision": (("revision_identity",), "cur", "identity_run", "store", 2),
 }
-UNIT_TESTS = {"policy": (PURE, 7), "cli": (CLI, 4)}
+UNIT_TESTS = {"policy": (PURE, 14), "cli": (CLI, 8)}
 FORBIDDEN_SHARED = ["odin/memory", "odin/memorycli", "odin/knowledge", "odin/knowledgecli", "odin/topics",
                     "odin/adapter", "odin/cmd", "odin/aicli", "odin/flowapi", "odin/runhost", "odin/runstore",
                     "odin/runstate", "odin/planhost", "odin/operator", "vendor/miko"]
@@ -80,9 +85,14 @@ def main():
             raise RuntimeError(name + " failed, log " + str(log.relative_to(ROOT)) + ":\n" + text[-3000:])
         return text
 
+    def exit_of_last():
+        return summary["steps"][-1]["exit"]
+
     def require(ok, detail):
         if not ok:
             raise ValueError(detail)
+
+    transcripts.controls(require)
 
     require(ARCHIVE.is_file() and ARCHIVE.stat().st_size > 0, "the pinned Hako SQLite archive is missing, run build:hako-sqlite")
     require((ROOT / ".raven/raven").exists(), ".raven/raven is missing, run noko:raven")
@@ -133,12 +143,13 @@ def main():
             text = run(f"unit-{label}-{mode}", ["odin", "test", package, "-vet", f"-o:{mode}",
                                                 "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                                 "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{label}-{mode}"])
-            require(re.search(rf"Finished {count} tests\b", text), f"{label} did not run {count} tests")
-    for mutant, (test, _) in CONTROLS.items():
+            require(transcripts.unit_verdict(exit_of_last(), text, count), f"{label} did not pass exactly {count} tests")
+    for mutant, (tests, _, _, _, _) in CONTROLS.items():
         text = run("unit-control-" + mutant, ["odin", "test", PURE, *check_modes.plain(), f"-define:CACHE_MUTANT={mutant}",
+                                              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                               "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mutant}"],
                    expect_fail=True)
-        require(test in text, f"control {mutant} did not fail {test}")
+        require(transcripts.unit_verdict(exit_of_last(), text, UNIT_TESTS["policy"][1], tests), f"control {mutant} did not fail exactly {tests}")
 
     for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / f"consumer-executable-{mode}"
@@ -175,30 +186,56 @@ def main():
     env = {"RAVEN_RUN_DIR": str(private("replay-scratch"))}
     run("replay-build-clean", ["odin", "build", PURE / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env=env)
-    for mutant, (_, field) in CONTROLS.items():
+    for mutant, (_, field, witness, action, step) in CONTROLS.items():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", PURE / "replay", check_modes.tool(),
                                        f"-define:CACHE_MUTANT={mutant}", f"-out:{binary}"])
-        failing = None
-        for trace in traces:
-            log = evidence / f"control-{mutant}-{trace.stem}.log"
-            with log.open("x") as output:
-                result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
-                                        env=dict(base_env, **env), timeout=900)
-            if result.returncode != 0 and ("field " + field) in log.read_text(errors="replace"):
-                failing = trace
-                break
-        require(failing is not None, f"control {mutant} never failed the {field} comparison")
+        def differs(name, trace):
+            text = run(name, [binary, trace], expect_fail=True, env=env)
+            require(transcripts.mismatch(exit_of_last(), text, trace, field, (step, action)),
+                    f"control {mutant}: {name} is not a {field} difference at {action}")
+
+        found = sorted(evidence.glob(f"*{witness}*.itf.json"))
+        require(len(found) == 1, f"one trace for {witness}: {found}")
+        failing = found[0]
+        differs("control-" + mutant, failing)
         minimized = evidence / f"minimized-{mutant}.itf.json"
         run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
             env={"RAVEN_RUNNER_BIN": str(binary), **env})
-        run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env=env)
+        # The shrunk trace must still fail for the same cause.
+        differs("minimized-" + mutant + "-fails", minimized)
         run("minimized-" + mutant + "-clean", [clean, minimized], env=env)
+    # A revision left in an absent row differs, durable or candidate. The altered
+    # copies stay out of the clean set.
+    for name, status, holder, action in (("durable", "Stored", (), "store"),
+                                         ("candidate", "RolledBack", ("txn",), "rollback")):
+        witness = "identity_run" if name == "durable" else "refusal_run"
+        found = sorted(evidence.glob(f"*{witness}*.itf.json"))
+        require(len(found) == 1, f"one trace for {witness}: {found}")
+        trace = json.loads(found[0].read_text())
+        step = next((i for i, state in enumerate(trace["states"]) if state["status"] == status), None)
+        require(step is not None, f"{witness} has no {status} state")
+        row = trace["states"][step]["cur"]
+        for key in holder:
+            row = row[key]
+        row = row["rows"][3]
+        was = row["rev"]
+        require(not row["live"] and int(was["#bigint"] if isinstance(was, dict) else was) == 0,
+                f"{name} slot is not absent and zero")
+        row["rev"] = {"#bigint": "5"} if isinstance(was, dict) else 5
+        altered = work / f"altered-{name}.itf.json"
+        altered.write_text(json.dumps(trace))
+        text = run("replay-altered-" + name, [clean, altered], expect_fail=True, env=env)
+        require(transcripts.mismatch(exit_of_last(), text, altered, "cur", (step, action)),
+                f"a leftover {name} revision was not seen")
     run("replay-clean-final", [clean, *traces], env=env)
 
     harness = work / "harness"
     run("harness-build", ["odin", "build", TESTS / "consumer", *check_modes.plain(), "-vet", "-vet-packages:main",
                           "-define:CACHE_FAULTS=true", f"-out:{harness}"])
+    # The scratch array refusals need the fault hooks, so they run on the harness.
+    out = run("harness-refusals", [harness, "fault-refusals", private("refusals-fixture")])
+    require("cache refusals ok" in out, "the scratch refusals did not finish")
     packages = "main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,knowledgecli,memorycli,cachecli,cache,cachepolicy"
     for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / f"noko-{mode}"

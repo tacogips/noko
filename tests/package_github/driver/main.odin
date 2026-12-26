@@ -13,6 +13,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import connector_github "../../../odin/connectors/github"
+import registry "../../../odin/connectors/registry"
 import transport "../../../odin/connectors/transport"
 import pkgcli "../../../odin/pkgcli"
 import store "../../../odin/pkgstore"
@@ -44,30 +45,19 @@ resolver :: proc(ctx: rawptr, host: string, out: []transport.Address) -> int {
 	return 0
 }
 
-reason :: proc(text: string) -> string {
-	return strings.clone(strings.trim_suffix(strings.trim_prefix(text, "package: "), "\n"))
-}
-
 validate_service :: proc(ctx: rawptr, path: string) -> (v: pkglocal.Validated, err: string) {
 	host := (^Host)(ctx)
 	result := pkgcli.run({"validate", path, "--output", "json"}, host.cwd, host.home)
 	defer pkgcli.outcome_destroy(&result)
-	if result.code != 0 {return v, reason(result.err)}
-	parsed, problem := json.parse(transmute([]u8)result.out, .JSON, true)
-	object, is_object := parsed.(json.Object)
-	if problem != nil || !is_object {return v, "unreadable package validation"}
-	name, named := object["name"].(json.String)
-	version, versioned := object["version"].(json.String)
-	digest, digested := object["digest"].(json.String)
-	if !named || !versioned || !digested {return v, "unreadable package validation"}
-	return pkglocal.Validated{strings.clone(name), strings.clone(version), strings.clone(digest)}, ""
+	if result.code != 0 {return v, pkglocal.service_reason(result.err)}
+	return pkglocal.validated_result(result.out)
 }
 
 verify_service :: proc(ctx: rawptr, scope: string) -> string {
 	host := (^Host)(ctx)
 	result := pkgcli.run({"list", "--scope", scope}, host.cwd, host.home)
 	defer pkgcli.outcome_destroy(&result)
-	if result.code != 0 {return reason(result.err)}
+	if result.code != 0 {return pkglocal.service_reason(result.err)}
 	return ""
 }
 
@@ -75,7 +65,10 @@ github_service :: proc(ctx: rawptr, source: reg.Github_Source, revision, path: s
 	host := (^Host)(ctx)
 	result := connector_github.fetch(&host.client, source, revision, path)
 	if result.status == .Ok {return ""}
-	return connector_github.message(result)
+	// "" would report success, so a refusal whose message cannot be made still has
+	// a text.
+	text := connector_github.message(result)
+	return text if text != "" else pkglocal.GITHUB_FAILED
 }
 
 verb_of :: proc(word: string) -> store.Verb {
@@ -121,7 +114,7 @@ main :: proc() {
 	}
 	grants: [dynamic]transport.Test_Grant
 	for g in config.grants {
-		append(&grants, transport.Test_Grant{host = g.host, address = {127, 0, 0, 1}, port = u16(g.port)})
+		if n, failed := append(&grants, transport.Test_Grant{host = g.host, address = {127, 0, 0, 1}, port = u16(g.port)}); failed != nil || n != 1 {die("grants")}
 	}
 	setup := transport.Test_Setup {
 		grants  = grants[:],
@@ -132,7 +125,11 @@ main :: proc() {
 		},
 	}
 	host := Host{cwd = config.cwd, home = config.home}
-	if !connector_github.open(&host.client, &setup) {die("client")}
+	// The command names no test setup, so the client is opened here with the
+	// hosts of the GitHub family. lifetime: setup, grants, roots and the hosts
+	// outlive the client, which is closed below.
+	family, found := registry.find("github")
+	if !found || transport.client_open(&host.client, {hosts = family.hosts, test = &setup}) != .None {die("client")}
 
 	services := pkglocal.Services {
 		ctx          = &host,

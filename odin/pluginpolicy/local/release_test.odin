@@ -8,6 +8,7 @@ package pluginpolicy_local
 import "base:runtime"
 import "core:crypto/sha2"
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -220,6 +221,78 @@ receipt_collections_reject_legacy_and_ambiguous_entries :: proc(t: ^testing.T) {
 	}) {
 		testing.expect_value(t, read(text), Error.Invalid_Document)
 	}
+
+	failed_receipt_reads_return_nothing(t, entry)
+}
+
+// A refused read owns nothing: it can be destroyed and nothing is left behind.
+@(private = "file")
+failed_receipt_reads_return_nothing :: proc(t: ^testing.T, unsandboxed: string) {
+	egress_entry := "[[plugin.exec.egress_releases]]\napproved_at = \"2025-01-02T03:04:05Z\"\n" +
+		"egress_hosts = [\"a.example.test\", \"b.example.test\"]\n" +
+		"installed_dir_digest = \"" + ARTIFACT + "\"\nkind = \"egress\"\n" +
+		"[plugin.exec.egress_releases.release_id]\nartifact_sha256 = \"" + ARTIFACT + "\"\n" +
+		"plugin = \"widget\"\nregistry = \"alpha\"\ntarget = \"any\"\nversion = \"1.0.0\"\n"
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+	tracked := mem.tracking_allocator(&track)
+
+	empty :: proc(t: ^testing.T, got: Stored) {
+		testing.expect(t, raw_data(got.receipts) == nil && len(got.receipts) == 0)
+		testing.expect(t, raw_data(got.positions) == nil && len(got.positions) == 0)
+		testing.expect(t, got.allocator.procedure == nil)
+	}
+	// Duplicates found after a valid egress receipt, and hosts out of order.
+	unsorted, _ := strings.replace_all(egress_entry, `["a.example.test", "b.example.test"]`, `["b.example.test", "a.example.test"]`, context.temp_allocator)
+	for text in ([]string {
+		fmt.tprintf("%s%s%s", egress_entry, unsandboxed, unsandboxed),
+		unsorted,
+		fmt.tprintf("%s%s", unsandboxed, unsorted),
+	}) {
+		doc, parsed := parse_document(text, context.allocator)
+		testing.expect_value(t, parsed, Error.None)
+		if parsed != .None {continue}
+		defer destroy_table(doc, context.allocator)
+		exec, found := exec_table(doc)
+		testing.expect_value(t, found, Error.None)
+		got, e := stored_receipts(exec, tracked)
+		testing.expect_value(t, e, Error.Invalid_Receipt)
+		empty(t, got)
+		destroy_stored(&got)
+		testing.expect_value(t, len(track.allocation_map), 0)
+	}
+
+	// Every allocation and append refusal on the way to two receipts.
+	doc, parsed := parse_document(fmt.tprintf("%s%s", unsandboxed, egress_entry), context.allocator)
+	testing.expect_value(t, parsed, Error.None)
+	if parsed != .None {return}
+	defer destroy_table(doc, context.allocator)
+	exec, found := exec_table(doc)
+	testing.expect_value(t, found, Error.None)
+	completed := false
+	refusals := 0
+	for budget in 0 ..< 64 {
+		failing := Release_Failing{tracked, budget}
+		got, e := stored_receipts(exec, {release_failing_proc, &failing})
+		if e == .None {
+			completed = true
+			testing.expect_value(t, len(got.receipts), 2)
+			testing.expect_value(t, len(got.positions), 2)
+			destroy_stored(&got)
+			testing.expect_value(t, len(track.allocation_map), 0)
+			break
+		}
+		refusals += 1
+		testing.expect_value(t, e, Error.Memory)
+		empty(t, got)
+		destroy_stored(&got)
+		testing.expect_value(t, len(track.allocation_map), 0)
+	}
+	testing.expect(t, completed)
+	testing.expect(t, refusals > 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
 }
 
 when FAULTS {

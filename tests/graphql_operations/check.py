@@ -51,13 +51,20 @@ def rerun_args(case, child, parent, revision, *extra):
 
 
 def serve(binary, argv, request, **kw):
-    host = h.Host(binary, argv, h.tok())
-    if not check(host.port is not None, f"no URL for {argv[2:4]}: {host.line!r}"):
-        host.finish(5)
-        return None, "", {}
-    reply = h.parse(host.post(request, **kw))
-    host.finish()
+    with h.Host(binary, argv, h.tok()) as host:
+        if not check(host.port is not None, f"no URL for {argv[2:4]}: {host.line!r}"):
+            host.finish(5)
+            return None, "", {}
+        reply = h.parse(host.post(request, **kw))
+        host.finish()
     return reply
+
+
+def refused_unchanged(binary, case, argv, name, label):
+    """A preflight refusal that leaves the store as it was."""
+    before = h.tree(case.store)
+    check(h.refused_before_endpoint(binary, argv), f"{name}: {label}: not a preflight refusal")
+    check(h.tree(case.store) == before, f"{name}: {label}: the store changed")
 
 
 def error_code(data):
@@ -120,20 +127,14 @@ def main(binary, suite):
     rebound = execute_args(case, "2", agent, *case.grant())
     rebound[rebound.index("--workflow-name") + 1] = "other"
     for label, argv in [("used run ID", execute_args(case, "1", agent, *case.grant())), ("rebound ID", rebound)]:
-        before = h.tree(case.store)
-        host = h.Host(binary, argv, h.tok())
-        check(host.port is None and host.finish(20)[0] == 1, f"{name}: {label} was served")
-        check(h.tree(case.store) == before, f"{name}: {label}: the store changed")
+        refused_unchanged(binary, case, argv, name, label)
 
     # A damaged identity record refuses the rerun. The restored bytes serve again below.
     original, mode = record.read_bytes(), record.stat().st_mode & 0o777
     record.chmod(0o600)
     record.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
     record.chmod(mode)
-    before = h.tree(case.store)
-    host = h.Host(binary, rerun_args(case, "2", "1", revision, "--max-steps", "4"), h.tok())
-    check(host.port is None and host.finish(20)[0] == 1, f"{name}: a damaged identity was served")
-    check(h.tree(case.store) == before, f"{name}: damaged identity: the store changed")
+    refused_unchanged(binary, case, rerun_args(case, "2", "1", revision, "--max-steps", "4"), name, "damaged identity")
     record.chmod(0o600)
     record.write_bytes(original)
     record.chmod(mode)
@@ -189,10 +190,7 @@ def main(binary, suite):
     agent = case.file(h.AGENT)
     code, out, err = h.cli(binary, ["workflow", "run", "--store", case.store, "--run-id", "1", *case.grant(), agent])
     check(code == 0, f"{name}: unbound parent run {code} {err}")
-    before = h.tree(case.store)
-    host = h.Host(binary, rerun_args(case, "2", "1", "1"), h.tok())
-    check(host.port is None and host.finish(20)[0] == 1, f"{name}: an unbound parent was served")
-    check(h.tree(case.store) == before, f"{name}: the unbound store changed")
+    refused_unchanged(binary, case, rerun_args(case, "2", "1", "1"), name, "unbound parent")
 
 
 OBJECTS = """mutation Run($v: JSONObject!, $p: JSONObject) {
@@ -432,20 +430,20 @@ def disconnected_rerun(binary, suite, name):
     out = h.cli(binary, ["workflow", "status", "--store", case.store, "--run-id", "1"])[1]
     argv = rerun_args(case, "2", "1", str(json.loads(out)["revision"]))
     request = body(RERUN, {"input": {"workflowId": "demo-1", "sessionId": "1", "stepId": "end"}, "options": None}).encode()
-    host = h.Host(binary, argv, h.tok())
-    if not check(host.port is not None, f"{name}: disconnect: no URL: {host.line!r}"):
-        host.finish(5)
-        return
-    head = ["POST /graphql HTTP/1.1", f"Host: 127.0.0.1:{host.port}", "Content-Type: application/json",
-            f"Content-Length: {len(request)}", f"Authorization: Bearer {host.token}"]
     journal = case.store / "0000000000000002"
-    with socket.create_connection(("127.0.0.1", host.port), timeout=60) as client:
-        client.sendall("\r\n".join(head).encode() + b"\r\n\r\n" + request)
-        end = time.time() + 30
-        while not journal.exists() and time.time() < end:
-            time.sleep(0.01)
-        check(journal.exists(), f"{name}: disconnect: the child was not committed")
-    check(host.finish()[0] is not None, f"{name}: disconnect: the host did not exit")
+    with h.Host(binary, argv, h.tok()) as host:
+        if not check(host.port is not None, f"{name}: disconnect: no URL: {host.line!r}"):
+            host.finish(5)
+            return
+        head = ["POST /graphql HTTP/1.1", f"Host: 127.0.0.1:{host.port}", "Content-Type: application/json",
+                f"Content-Length: {len(request)}", f"Authorization: Bearer {host.token}"]
+        with socket.create_connection(("127.0.0.1", host.port), timeout=60) as client:
+            client.sendall("\r\n".join(head).encode() + b"\r\n\r\n" + request)
+            end = time.time() + 30
+            while not journal.exists() and time.time() < end:
+                time.sleep(0.01)
+            check(journal.exists(), f"{name}: disconnect: the child was not committed")
+        check(host.finish()[0] is not None, f"{name}: disconnect: the host did not exit")
     code, saved = h.status(binary, case.store, "2")
     check(((saved or {}).get("terminal") or {}).get("cause") == "succeeded", f"{name}: disconnect: child {saved}")
     identity = case.store / "h-0000000000000001" / "identity"
@@ -557,28 +555,33 @@ def replay_model():
     tool("replay-restored", [exe, *named])
 
 
-if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        sys.exit("usage: check.py BINARY [BINARY ...]")
-    for index, binary in enumerate(sys.argv[1:]):
-        sub = h.RUN / f"binary{index}"
-        sub.mkdir()
-        main(binary, sub)
-        name = Path(binary).parent.name
-        empty_objects(binary, sub, name)
-        other_identity(binary, sub, name)
-        failed_child(binary, sub, name)
-        disconnected_rerun(binary, sub, name)
-        object_refusals(binary, sub, name)
-    public_boundary()
-    replay_model()
-    for proc in h.PROCS:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+def run(binaries):
+    """Every binary, then the model. Every host is reaped also when a case
+    raises; then the streams are scanned and the verdict is given."""
+    try:
+        for index, binary in enumerate(binaries):
+            sub = h.RUN / f"binary{index}"
+            sub.mkdir()
+            main(binary, sub)
+            name = Path(binary).parent.name
+            empty_objects(binary, sub, name)
+            other_identity(binary, sub, name)
+            failed_child(binary, sub, name)
+            disconnected_rerun(binary, sub, name)
+            object_refusals(binary, sub, name)
+        public_boundary()
+        replay_model()
+    finally:
+        h.one_shot.close_all()
     for secret, text in h.LEAKS:
         check(secret not in text, "a token appeared on a host stream")
     if h.FAILURES:
         print(f"\n{len(h.FAILURES)} of {h.CHECKED[0]} checks failed", flush=True)
         sys.exit(1)
     print(f"graphql operations acceptance ok: {h.CHECKED[0]} checks", flush=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit("usage: check.py BINARY [BINARY ...]")
+    run(sys.argv[1:])

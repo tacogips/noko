@@ -36,7 +36,7 @@ dependency_list :: proc(manifest: Value, own: string) -> (deps: []view.Dependenc
 		for prior in out {
 			if prior.name == d.name {return nil, invalid("duplicate dependency")}
 		}
-		append(&out, d)
+		if _, failed := append(&out, d); failed != nil {return nil, "out of memory"}
 	}
 	return out[:], ""
 }
@@ -62,12 +62,14 @@ selection_paths :: proc(manifest: Value) -> (paths: []string, err: string) {
 		if p == "" {
 			joined = base
 		} else if base != "" {
-			joined = strings.concatenate({base, "/", p})
+			full, failed := strings.concatenate({base, "/", p})
+			if failed != nil {return "out of memory"}
+			joined = full
 		}
 		for have in out^ {
 			if have == joined {return ""}
 		}
-		append(out, joined)
+		if _, failed := append(out, joined); failed != nil {return "out of memory"}
 		return ""
 	}
 	if one, ok := get(manifest, "workflow"); ok {
@@ -78,7 +80,10 @@ selection_paths :: proc(manifest: Value) -> (paths: []string, err: string) {
 			if e := add(&out, base, x); e != "" {return nil, e}
 		}
 	}
-	if len(out) == 0 {append(&out, base)}
+	// Every listed selection was collected, so an empty list means none was listed.
+	if len(out) == 0 {
+		if _, failed := append(&out, base); failed != nil {return nil, "out of memory"}
+	}
 	return out[:], ""
 }
 
@@ -126,11 +131,14 @@ decode_manifest :: proc(data: []u8) -> (m: Manifest, err: string) {
 	items := make([dynamic]Value)
 	for k, i in v.keys {
 		if k == "integrity" || k == "checksum" || k == "checksumAlgorithm" {continue}
-		append(&keys, k)
-		append(&items, v.items[i])
+		if _, failed := append(&keys, k); failed != nil {return m, "out of memory"}
+		if _, failed := append(&items, v.items[i]); failed != nil {return m, "out of memory"}
 	}
-	typed := with_default(object(keys[:], items[:]), "kind", str("workflow"))
-	m.meta = encode_json(object({"packageShape", "workflowManifest"}, {str("workflow"), typed}))
+	cloned, cloned_ok := object(keys[:], items[:])
+	typed, typed_ok := with_default(cloned, "kind", str("workflow"))
+	wrapped, wrapped_ok := object({"packageShape", "workflowManifest"}, {str("workflow"), typed})
+	if !cloned_ok || !typed_ok || !wrapped_ok {return m, "out of memory"}
+	m.meta = encode_json(wrapped)
 	m.selections, err = selection_paths(v)
 	if err != "" {return}
 	m.dependencies, err = dependency_list(v, m.name)

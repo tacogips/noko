@@ -4,6 +4,8 @@ It never reads the Odin implementation. Pins are recomputed here from the docume
 manifest layout and the linked source files. Receipts are recomputed from the fixture bytes
 and the exact result object bytes. Every fixture is synthetic and lives in private
 directories under the caller's scratch. No network, no account, no user data."""
+import concurrent.futures
+import copy
 import hashlib
 import json
 import os
@@ -12,6 +14,7 @@ import re
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +23,8 @@ import fixtures  # noqa: E402
 
 HOST = ROOT / "odin/connectors/host"
 POLICY = b"read-private-directory;one-file;json-only;stop"
+# One deadline for every child. It only ends a hang: a slow machine is not a failure.
+TIMEOUT = 1800
 ROUTES = {
     "noko.document.detect": dict(handler=1, request=1, result=1, output=256, impl="anydoc"),
     "noko.document.convert": dict(handler=2, request=2, result=2, output=1_000_000, impl="anydoc"),
@@ -103,6 +108,8 @@ class Lab:
     def __init__(self, binary, base, log, store_name="store"):
         self.binary, self.base, self.log = binary, Path(base), log
         self.fails = []
+        # The process calls, replaced by the scripted checks.
+        self.runner, self.popen = subprocess.run, subprocess.Popen
         for name in ("home", "tmp", "cwd", "input", store_name):
             (self.base / name).mkdir(mode=0o700, parents=True, exist_ok=True)
         self.env = {"HOME": str(self.base / "home"), "TMPDIR": str(self.base / "tmp"), "TMP": str(self.base / "tmp"),
@@ -121,15 +128,14 @@ class Lab:
     def cmd(self, args):
         return [str(self.binary), *args]
 
-    def run(self, args, timeout=120, stdout=subprocess.PIPE):
-        p = subprocess.run(self.cmd(args), capture_output=stdout is subprocess.PIPE, stdout=None if stdout is subprocess.PIPE else stdout,
-                           cwd=self.base / "cwd", env=self.env, timeout=timeout)
+    def run(self, args, timeout=TIMEOUT):
+        p = self.runner(self.cmd(args), capture_output=True, cwd=self.base / "cwd", env=self.env, timeout=timeout)
         if self.log:
             print("RUN", args[:3], "exit", p.returncode, file=self.log, flush=True)
         return p
 
     def spawn(self, args):
-        return subprocess.Popen(self.cmd(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.base / "cwd", env=self.env)
+        return self.popen(self.cmd(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.base / "cwd", env=self.env)
 
     def put(self, name, data, mode=0o600):
         path = Path(self.input) / name
@@ -376,18 +382,198 @@ def expiry_and_limits(lab):
     cact = lab.doc(lab.activate(c, cgen, 2, "bad.txt", b"ab\xff"), "activate bad text", "noko.connector.change/1")
     lab.refused(lab.use("invoke", c, cact.get("generation", cgen), 2, "bad.txt"), "invalid text", "handler")
     # A failed or short stdout write is a failure, never a delivery.
-    lab.put("wide.csv", b"a,b\n" + b"x," * 100 + b"y\n" + (b"1,2\n" * 50_000))
+    lab.put("wide.csv", b"a,b\n" + b"1,2\n" * 20_000)
     wgen = lab.doc(lab.simple("revoke", c, cact.get("generation", cgen), 2), "revoke", "noko.connector.change/1").get("generation")
-    wide = lab.activate(c, wgen, 2, "wide.csv", (Path(lab.input) / "wide.csv").read_bytes())
-    wgen = json.loads(wide.stdout).get("generation", wgen)
-    with open("/dev/full", "wb") as full:
-        q = lab.run(lab.base_args("invoke", c, wgen, lab.pin(c, 2)) + ["--directory", lab.input, "--file", "wide.csv"], stdout=full)
-    check(q.returncode == 1, f"write to a full device exited {q.returncode}")
-    p = lab.spawn(lab.base_args("invoke", c, wgen, lab.pin(c, 2)) + ["--directory", lab.input, "--file", "wide.csv"])
-    p.stdout.close()
-    p.wait(timeout=60)
-    check(p.returncode == 1, f"closed pipe exited {p.returncode}")
-    p.stderr.close()
+    wide = lab.doc(lab.activate(c, wgen, 2, "wide.csv", (Path(lab.input) / "wide.csv").read_bytes()), "activate wide", "noko.connector.change/1")
+    wgen = wide.get("generation", wgen)
+    unwritable_stdout(lab, lab.base_args("invoke", c, wgen, lab.pin(c, 2)) + ["--directory", lab.input, "--file", "wide.csv"])
+
+
+def reap(child):
+    """Stops a child that still runs, waits for it and closes the parent's ends of its pipes."""
+    try:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    finally:
+        for pipe in (child.stdout, child.stderr):
+            if pipe is not None and not pipe.closed:
+                pipe.close()
+
+
+def stderr_with_stdout(lab, args, out):
+    """The exit status and stderr of one bounded, reaped child. A child past the deadline has no status."""
+    p = lab.popen(lab.cmd(args), stdout=out, stderr=subprocess.PIPE, cwd=lab.base / "cwd", env=lab.env)
+    try:
+        err = p.communicate(timeout=TIMEOUT)[1]
+        return p.returncode, err
+    except subprocess.TimeoutExpired:
+        return None, b""
+    finally:
+        reap(p)
+
+
+def run_pair(lab, first, second):
+    """Starts both commands, then drains both children at once. Returns (status, stdout, stderr) in argument
+    order. A failed spawn, a failed read or the deadline stops and reaps every started child and raises."""
+    children = []
+    try:
+        for args in (first, second):
+            children.append(lab.spawn(args))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(child.communicate, timeout=TIMEOUT) for child in children]
+            done = concurrent.futures.wait(jobs, return_when=concurrent.futures.FIRST_EXCEPTION).done
+            if any(job.exception() is not None for job in done):
+                # The other reader ends once its child is gone.
+                for child in children:
+                    child.kill()
+            outputs = [job.result() for job in jobs]
+        return [(child.returncode, out, err) for child, (out, err) in zip(children, outputs)]
+    finally:
+        for child in children:
+            reap(child)
+
+
+class ScriptedPipe:
+    closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class ScriptedChild:
+    """A child that answers one communicate as scripted and records how it was released."""
+
+    def __init__(self, out=b"", err=b"", fails=None, together=None):
+        self.out, self.err, self.fails, self.together = out, err, fails, together
+        self.returncode, self.deadline, self.killed, self.reaped = None, None, False, False
+        self.stdout, self.stderr = ScriptedPipe(), ScriptedPipe()
+
+    def communicate(self, timeout=None):
+        self.deadline = timeout
+        if self.together is not None:
+            # Passes only while the other child is being drained too.
+            self.together.wait()
+        if self.fails is not None:
+            raise self.fails
+        self.returncode, self.reaped = 0, True
+        self.stdout.close()
+        self.stderr.close()
+        return self.out, self.err
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+
+    def wait(self, timeout=None):
+        self.returncode, self.reaped = -9, True
+        return self.returncode
+
+    def released(self):
+        return self.reaped and self.stdout.closed and self.stderr.closed
+
+
+def scripted_processes(lab):
+    """The deadlines and the cleanup of the harness itself, with no real child and no sleep."""
+    fake, children, deadlines = copy.copy(lab), [], []
+    fake.log = None
+
+    def runner(argv, **options):
+        deadlines.append(options.get("timeout"))
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    def popen(argv, **options):
+        child = children.pop(0)
+        if isinstance(child, BaseException):
+            raise child
+        return child
+
+    fake.runner, fake.popen = runner, popen
+    fake.run(["connector", "list"])
+    lab.check(deadlines == [TIMEOUT] and TIMEOUT >= 1800, f"run deadline {deadlines}")
+
+    # Past the deadline there is no status, whatever the child would have printed.
+    want = b"noko: connector: output: io\n"
+    for name in ("saturated", "closed"):
+        stalled = ScriptedChild(err=want, fails=subprocess.TimeoutExpired("noko", TIMEOUT))
+        children[:] = [stalled]
+        got = stderr_with_stdout(fake, [], None)
+        lab.check(got == (None, b"") and stalled.deadline == TIMEOUT and stalled.killed and stalled.released(),
+                  f"{name} pipe past the deadline: {got}")
+
+    first = ScriptedChild()
+    children[:] = [first, OSError("second spawn")]
+    try:
+        run_pair(fake, [], [])
+        lab.check(False, "a failed second spawn was reported as a result")
+    except OSError:
+        lab.check(first.killed and first.released(), "a failed second spawn left the first child")
+
+    writer = ScriptedChild(fails=subprocess.TimeoutExpired("noko", TIMEOUT))
+    other = ScriptedChild()
+    children[:] = [writer, other]
+    try:
+        run_pair(fake, [], [])
+        lab.check(False, "a stalled writer was reported as a result")
+    except subprocess.TimeoutExpired:
+        lab.check(writer.killed and writer.released() and other.released(), "a stalled writer left a child")
+
+    both = threading.Barrier(2, timeout=TIMEOUT)
+    loud = ScriptedChild(out=b"loud", err=b"e" * 1_000_000, together=both)
+    quiet = ScriptedChild(out=b"quiet", together=both)
+    children[:] = [loud, quiet]
+    got = run_pair(fake, [], [])
+    lab.check(got == [(0, b"loud", b"e" * 1_000_000), (0, b"quiet", b"")] and loud.released() and quiet.released(),
+              "a full stderr stream or the pairing of results")
+
+
+def saturate(fd):
+    """Fills a nonblocking pipe until a single byte is refused."""
+    os.set_blocking(fd, False)
+    for chunk in (b"x" * 65536, b"x"):
+        try:
+            while True:
+                os.write(fd, chunk)
+        except BlockingIOError:
+            pass
+
+
+def refuses(fd):
+    try:
+        os.write(fd, b"x")
+    except BlockingIOError:
+        return True
+    return False
+
+
+def unwritable_stdout(lab, args):
+    """An invocation that converts fails with exactly the output diagnostic when stdout takes nothing."""
+    control = lab.run(args)
+    lab.check(control.returncode == 0 and control.stderr == b"" and control.stdout.endswith(b"}\n"),
+              f"output control: {control.returncode} {control.stderr[:120]!r}")
+    if control.returncode != 0:
+        return
+    want = (1, b"noko: connector: output: io\n")
+
+    reader, writer = os.pipe()
+    try:
+        saturate(writer)
+        lab.check(refuses(writer), "the pipe fixture is not saturated")
+        got = stderr_with_stdout(lab, args, writer)
+        lab.check(got == want, f"saturated pipe: {got}")
+    finally:
+        os.close(writer)
+        os.close(reader)
+
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        got = stderr_with_stdout(lab, args, writer)
+        lab.check(got == want, f"closed pipe: {got}")
+    finally:
+        os.close(writer)
 
 
 def races(lab):
@@ -400,35 +586,22 @@ def races(lab):
         gen = lab.doc(lab.install(op, 2), "install", "noko.connector.change/1").get("generation", gen)
     gen = lab.doc(lab.activate(op, gen, 2, "race.pdf", pdf), "activate", "noko.connector.change/1").get("generation", gen)
     # Two real writers at one generation: exactly one wins, the other sees the new generation.
-    a = lab.spawn(lab.base_args("revoke", op, gen, lab.pin(op, 2)))
-    b = lab.spawn(lab.base_args("revoke", op, gen, lab.pin(op, 2)))
-    outs = []
-    for p in (a, b):
-        p.stdout.read()
-        err = p.stderr.read()
-        p.wait(timeout=60)
-        outs.append((p.returncode, err))
-        p.stdout.close()
-        p.stderr.close()
+    revoke = lab.base_args("revoke", op, gen, lab.pin(op, 2))
+    outs = [(code, err) for code, _, err in run_pair(lab, revoke, revoke)]
     codes = sorted(code for code, _ in outs)
     check(codes[0] == 0 and codes[1] in (1, 3), f"two writers at one generation: {outs}")
     check(lab.inspect(op).get("generation") == gen + 1 and lab.inspect(op).get("state") == "revoked", "exactly one mutation published")
     gen += 1
     gen = lab.doc(lab.activate(op, gen, 2, "race.pdf", pdf), "reactivate", "noko.connector.change/1").get("generation", gen)
     # An invocation racing a revoke: no dispatch follows the revoke.
-    inv = lab.spawn(lab.base_args("invoke", op, gen, lab.pin(op, 2)) + ["--directory", lab.input, "--file", "race.pdf"])
-    rev = lab.spawn(lab.base_args("revoke", op, gen, lab.pin(op, 2)))
-    iout, ierr = inv.stdout.read(), inv.stderr.read()
-    inv.wait(timeout=60)
-    rout, rerr = rev.stdout.read(), rev.stderr.read()
-    rev.wait(timeout=60)
-    for pipe in (inv.stdout, inv.stderr, rev.stdout, rev.stderr):
-        pipe.close()
-    if inv.returncode == 0:
+    (icode, iout, ierr), (rcode, rout, rerr) = run_pair(
+        lab, lab.base_args("invoke", op, gen, lab.pin(op, 2)) + ["--directory", lab.input, "--file", "race.pdf"],
+        lab.base_args("revoke", op, gen, lab.pin(op, 2)))
+    if icode == 0:
         check(json.loads(iout)["receipt"]["generation"] == gen, "an invocation that won ran at the approved generation")
     else:
-        check(inv.returncode in (1, 3) and iout == b"", f"losing invocation: {inv.returncode} {ierr!r}")
-    check(rev.returncode == 0 or (rev.returncode in (1, 3) and rout == b""), f"revoke: {rev.returncode} {rerr!r}")
+        check(icode in (1, 3) and iout == b"", f"losing invocation: {icode} {ierr!r}")
+    check(rcode == 0 or (rcode in (1, 3) and rout == b""), f"revoke: {rcode} {rerr!r}")
     check(lab.inspect(op).get("state") in ("revoked", "active"), "state after the race")
 
 
@@ -497,6 +670,7 @@ def suite(binary, work, label, log=None):
     lab = Lab(binary, Path(work) / f"connector-{label}", log)
     check = lab.check
     pins, vendor = lock_lines()
+    scripted_processes(lab)
     # ---- discovery of the closed set, help and refusals before any IO ------------------------------------------
     p = lab.run(["connector", "list"])
     doc = lab.doc(p, "list", "noko.connector.list/1")

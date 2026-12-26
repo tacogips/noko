@@ -45,6 +45,8 @@ device_open :: proc(root: string, port: u16, accounts: ^wl.Service, allocator: m
 		free(d, allocator)
 		return nil, false
 	}
+	// One thread serves every connection, so a poll never sleeps on a writer.
+	wdl.refuse_contention(store)
 	d.store = store
 	return d, true
 }

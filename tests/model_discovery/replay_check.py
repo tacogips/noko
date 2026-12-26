@@ -38,7 +38,7 @@ MUTANTS = [
 
 
 def run(args):
-    return subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=600)
+    return subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=1800)
 
 
 def require(result, what):
@@ -94,4 +94,5 @@ def main():
     print(f"ok: clean replay again, mutants={len(MUTANTS)}")
 
 
-main()
+if __name__ == "__main__":
+    main()

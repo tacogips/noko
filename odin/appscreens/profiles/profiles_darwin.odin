@@ -27,6 +27,25 @@ Observed :: struct {
 @(private)
 DAMAGED :: "The profile settings are damaged or not private. Look in ~/.noko/nokoapp/profiles or run: noko doctor"
 
+// How a folder opened for one observation is released. close nil: posix, else a
+// check's. Store.user of the two screens points to one in a check and is nil in
+// production.
+Release :: struct {
+	user:  rawptr, // lifetime: the maker's, as long as the store
+	close: proc(user: rawptr, fd: i32) -> bool, // the number is gone either way
+}
+
+// The release a store's user names.
+release_of :: proc "contextless" (user: rawptr) -> Release {
+	return (^Release)(user)^ if user != nil else Release{}
+}
+
+// One release. A failed one is never repeated.
+release_folder :: proc(release: Release, fd: i32) -> bool {
+	if release.close == nil {return posix.close(posix.FD(fd)) == .OK}
+	return release.close(release.user, fd)
+}
+
 // The name of the active profile. Borrows o.
 active_name :: proc "contextless" (o: ^Observed) -> string {
 	return string(o.catalog.active.buf[:o.catalog.active.n])
@@ -78,13 +97,16 @@ fresh_root :: proc(path: string) -> bool {
 	return diagnosis.status[.Root] == .Ready && diagnosis.status[.Profile] == .Missing
 }
 
-observe :: proc(home: string, out: ^Observed) {
+observe :: proc(home: string, out: ^Observed, release := Release{}) {
 	out^ = {}
 	lc.catalog_initial(&out.catalog)
 	fd, status, why := approot.open_explained(home, .Profiles, false)
 	switch status {
 	case .Ready:
-		_ = posix.close(posix.FD(fd))
+		if !release_folder(release, fd) {
+			refuse(out, "The profiles folder could not be closed.")
+			return
+		}
 	case .Absent:
 		out.state = .Absent
 		return

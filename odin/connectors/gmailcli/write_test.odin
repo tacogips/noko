@@ -14,6 +14,8 @@ each_write_has_its_need :: proc(t: ^testing.T) {
 		if op == .None {continue}
 		sender := op == .Send_Message || op == .Send_Reply || op == .Send_Forward || op == .Send_Draft
 		testing.expect_value(t, write_need(op), google.Need{.Gmail, .Sender if sender else .Draft})
+		read := op == .Drafts_List || op == .Draft_Get
+		testing.expect_value(t, gmailwrite.mutates(op), !read)
 	}
 }
 
@@ -31,6 +33,7 @@ writes_use_the_default_account :: proc(t: ^testing.T) {
 
 @(test)
 each_failure_has_one_line :: proc(t: ^testing.T) {
+	check_write_finalizer(t)
 	Case :: struct {
 		result: gmailwrite.Result,
 		op:     gmailwrite.Operation,
@@ -60,6 +63,7 @@ each_failure_has_one_line :: proc(t: ^testing.T) {
 		{{st = .Auth}, .Send_Message, .Ok, 403, .Scope, "noko gmail: The sign-in of \"work\" does not allow this. Run: noko google auth login --account work --service gmail:sender\n"},
 		{{st = .Auth}, .Draft_Create, .Ok, 401, .None, "noko gmail: Gmail refused the sign-in of \"work\". Run: noko google auth login --account work --service gmail:draft\n"},
 		{{st = .Auth}, .Draft_Create, .Ok, 403, .Api_Disabled, "noko gmail: The Gmail API is not enabled in your Google Cloud project. Enable it in the console, then try again.\n"},
+		{{st = .Storage}, .Draft_Get, .Ok, 200, .Answer_Lost, "noko gmail: The answer could not be put together. Nothing was changed.\n"},
 		{{st = .Http}, .Draft_Create, .Ok, 400, .None, ""},
 		{{st = .Ok}, .Draft_Create, .Ok, 200, .None, ""},
 	}
@@ -86,4 +90,64 @@ help_for_the_write_words :: proc(t: ^testing.T) {
 	testing.expect(t, !is_help({"draft", "create"}))
 	testing.expect(t, !is_help({"profile", "--help"}))
 	testing.expect(t, strings.contains(USAGE, "noko gmail send draft --id ID --allow-send"))
+}
+
+// The newline of a receipt and its publication refused in turn, at the code
+// that run_write ends with. Only an accepted change is warned about.
+@(private = "file")
+check_write_finalizer :: proc(t: ^testing.T) {
+	UNREAD :: "noko gmail: Gmail accepted the request, but its answer could not be read. Do not repeat it.\n"
+	ACCEPTED :: "kept|{\"ok\":false,\"status\":\"bad_response\"}\n"
+	NOTHING :: "noko gmail: The answer could not be put together. Nothing was changed.\n"
+	STORAGE :: "kept|{\"ok\":false,\"status\":\"storage\"}\n"
+	Row :: struct {
+		op:                gmailwrite.Operation,
+		body, failed, said: string,
+	}
+	for row in ([]Row{
+		{.Send_Message, `{"ok":true,"data":{"id":"m1","threadId":"t1","labelIds":["SENT"]}}`, ACCEPTED, UNREAD},
+		{.Draft_Update, `{"ok":true,"data":{"id":"r1","message":{"id":"m1","threadId":"t1"}}}`, ACCEPTED, UNREAD},
+		{.Draft_Delete, `{"ok":true,"data":null}`, ACCEPTED, UNREAD},
+		{.Drafts_List, `{"ok":true,"data":{"drafts":[{"id":"r1","message":{"id":"m1","threadId":"t1"}}]}}`, STORAGE, NOTHING},
+		{.Draft_Get, `{"ok":true,"data":{"id":"r1","message":{"id":"m1","threadId":"t1","snippet":"a\\\"b"}}}`, STORAGE, NOTHING},
+	}) {
+		// 0: the newline, 1: the destination, 2: nothing.
+		for fault in 0 ..< 3 {
+			held := One_Refusal{backing = context.allocator}
+			sink := One_Refusal{backing = context.allocator}
+			line: gmail.Output
+			testing.expect(t, gmail.output_init(&line, one_refusal(&held)))
+			defer gmail.output_destroy(&line)
+			out := strings.builder_make(one_refusal(&sink))
+			defer strings.builder_destroy(&out)
+			err := strings.builder_make(context.allocator)
+			defer strings.builder_destroy(&err)
+			strings.write_string(&out, "kept|")
+			if !stage_full(t, &line, row.body) {return}
+			testing.expect(t, cap(out.buf) - len(out.buf) <= len(row.body))
+			held.armed, sink.armed = fault == 0, fault == 1
+			code := finish_write_line(&line, {st = .Ok}, {op = row.op, account = "work"}, .Ok, 200, .None, &out, &err)
+			testing.expect_value(t, held.hits, fault == 0 ? 1 : 0)
+			testing.expect_value(t, sink.hits, fault == 1 ? 1 : 0)
+			if fault == 2 {
+				testing.expect_value(t, code, 0)
+				testing.expect_value(t, strings.to_string(out), strings.concatenate({"kept|", row.body, "\n"}, context.temp_allocator))
+				testing.expect_value(t, strings.to_string(err), "")
+			} else {
+				testing.expect_value(t, code, 5)
+				testing.expect_value(t, strings.to_string(out), row.failed)
+				testing.expect_value(t, strings.to_string(err), row.said)
+			}
+		}
+	}
+	// An unknown outcome stays what it is.
+	line: gmail.Output
+	testing.expect(t, gmail.output_init(&line))
+	defer gmail.output_destroy(&line)
+	out := strings.builder_make(context.temp_allocator)
+	err := strings.builder_make(context.temp_allocator)
+	code := finish_write_line(&line, {st = .Transport, unknown = true}, {op = .Send_Message, account = "work"}, .Ok, 0, .None, &out, &err)
+	testing.expect_value(t, code, 5)
+	testing.expect_value(t, strings.to_string(out), "{\"ok\":false,\"status\":\"outcome_unknown\"}\n")
+	testing.expect_value(t, strings.to_string(err), "noko gmail: The answer of Gmail was lost, so the mail may have been sent. Look in Sent before you try again.\n")
 }

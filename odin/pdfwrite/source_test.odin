@@ -35,18 +35,14 @@ up_predicted :: proc(data: []u8) -> []u8 {
 	return out[:]
 }
 
-// A file whose catalog, pages and page sit in an object stream, indexed by a
-// predicted and compressed xref stream. Returns that stream's offset.
+// A file of objects 1 to 3 in an object stream with the given header, indexed by
+// a predicted and compressed xref stream. Returns that stream's offset.
 @(private = "file")
-compressed_file :: proc(b: ^strings.Builder) -> int {
+object_stream_file :: proc(b: ^strings.Builder, header, members: string, count: int) -> int {
 	strings.write_string(b, "%PDF-1.5\n")
-	catalog := "<< /Type /Catalog /Pages 2 0 R >>"
-	pages := "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
-	page := "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>"
-	header := fmt.tprintf("1 0 2 %d 3 %d ", len(catalog) + 1, len(catalog) + len(pages) + 2)
-	body := deflated(transmute([]u8)fmt.tprintf("%s%s %s %s", header, catalog, pages, page))
+	body := deflated(transmute([]u8)fmt.tprintf("%s%s", header, members))
 	objstm := strings.builder_len(b^)
-	fmt.sbprintf(b, "4 0 obj\n<< /Type /ObjStm /N 3 /First %d /Filter /FlateDecode /Length %d >>\nstream\n", len(header), len(body))
+	fmt.sbprintf(b, "4 0 obj\n<< /Type /ObjStm /N %d /First %d /Filter /FlateDecode /Length %d >>\nstream\n", count, len(header), len(body))
 	strings.write_bytes(b, body)
 	strings.write_string(b, "\nendstream\nendobj\n")
 	content := strings.builder_len(b^)
@@ -66,6 +62,21 @@ compressed_file :: proc(b: ^strings.Builder) -> int {
 	strings.write_bytes(b, packed)
 	strings.write_string(b, "\nendstream\nendobj\n")
 	return xref
+}
+
+@(private = "file")
+MEMBER_CATALOG :: "<< /Type /Catalog /Pages 2 0 R >>"
+@(private = "file")
+MEMBER_PAGES :: "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+@(private = "file")
+MEMBER_PAGE :: "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>"
+
+// A file whose catalog, pages and page sit in an object stream.
+@(private = "file")
+compressed_file :: proc(b: ^strings.Builder) -> int {
+	header := fmt.tprintf("1 0 2 %d 3 %d ", len(MEMBER_CATALOG) + 1, len(MEMBER_CATALOG) + len(MEMBER_PAGES) + 2)
+	members := fmt.tprintf("%s %s %s", MEMBER_CATALOG, MEMBER_PAGES, MEMBER_PAGE)
+	return object_stream_file(b, header, members, 3)
 }
 
 @(private = "file")
@@ -108,6 +119,61 @@ test_xref_stream_and_object_stream :: proc(t: ^testing.T) {
 	defer output_destroy(&out)
 	testing.expect(t, has(out.buf[:], "NEWER-CONTENT"))
 	testing.expect(t, !has(out.buf[:], "BASE-CONTENT"))
+}
+
+// A newer in-use entry at offset 0 is damage in both encodings; it must not
+// fall through to the older object.
+@(test)
+test_zero_offset_in_use_is_refused :: proc(t: ^testing.T) {
+	refused :: proc(t: ^testing.T, input: []u8, loc := #caller_location) {
+		s: Session
+		defer session_close(&s)
+		f := session_open(&s, {input})
+		testing.expect_value(t, status_of(f), Status.Damaged, loc = loc)
+		testing.expect_value(t, code_of(f), "xref-offset", loc = loc)
+	}
+	b := strings.builder_make(context.temp_allocator)
+	first := compressed_file(&b)
+	fmt.sbprintf(&b, "startxref\n%d\n%%%%EOF\n", first)
+	base := strings.clone(strings.to_string(b), context.temp_allocator)
+
+	// A classic table replaces object 5.
+	table := len(base)
+	refused(t, transmute([]u8)fmt.tprintf("%sxref\n5 1\n0000000000 00000 n \ntrailer\n<< /Size 7 /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n", base, first, table))
+
+	// The same with an xref stream, object 7.
+	row: [dynamic]u8
+	row.allocator = context.temp_allocator
+	entry(&row, 1, 0, 0)
+	s := strings.builder_make(context.temp_allocator)
+	strings.write_string(&s, base)
+	stream := strings.builder_len(s)
+	fmt.sbprintf(&s, "7 0 obj\n<< /Type /XRef /Size 8 /Index [5 1] /W [1 4 2] /Root 1 0 R /Prev %d /Length %d >>\nstream\n", first, len(row))
+	strings.write_bytes(&s, row[:])
+	fmt.sbprintf(&s, "\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n", stream)
+	refused(t, s.buf[:])
+
+	// An older zero entry that a newer revision replaces is never read.
+	old := strings.builder_make(context.temp_allocator)
+	strings.write_string(&old, "%PDF-1.7\n")
+	bodies := []string{CATALOG, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"}
+	offsets: [3]int
+	for body, i in bodies {
+		offsets[i] = strings.builder_len(old)
+		fmt.sbprintf(&old, "%d 0 obj\n%s\nendobj\n", i + 1, body)
+	}
+	xref := strings.builder_len(old)
+	fmt.sbprintf(&old, "xref\n0 5\n0000000000 65535 f \n%010d 00000 n \n%010d 00000 n \n%010d 00000 n \n0000000000 00000 n \n", offsets[0], offsets[1], offsets[2])
+	fmt.sbprintf(&old, "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xref)
+	refused(t, transmute([]u8)strings.clone(strings.to_string(old), context.temp_allocator))
+	body := strings.builder_len(old)
+	fmt.sbprintf(&old, "4 0 obj\n%s\nendobj\n", stream_object("VALID-CONTENT"))
+	newer := strings.builder_len(old)
+	fmt.sbprintf(&old, "xref\n4 1\n%010d 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n", body, xref, newer)
+	out, got := rewritten(t, old.buf[:])
+	defer output_destroy(&out)
+	testing.expect_value(t, got.pages, 1)
+	testing.expect(t, has(out.buf[:], "VALID-CONTENT"))
 }
 
 @(test)
@@ -184,4 +250,44 @@ test_damaged_table :: proc(t: ^testing.T) {
 	s: Session
 	defer session_close(&s)
 	testing.expect(t, session_open(&s, {deep_file(64)}) == nil)
+}
+
+@(test)
+test_object_stream_members_are_confined :: proc(t: ^testing.T) {
+	second := len(MEMBER_CATALOG) + 1
+	third := second + len(MEMBER_PAGES) + 1
+	noted := "<< /Type /Page /Parent 2 0 R /Note (abcdef) >>"
+	plain := fmt.tprintf("%s %s %s", MEMBER_CATALOG, MEMBER_PAGES, MEMBER_PAGE)
+	text := fmt.tprintf("%s %s %s", MEMBER_CATALOG, MEMBER_PAGES, noted)
+	padded := fmt.tprintf("%s %s %s %% comment\n null", MEMBER_CATALOG, MEMBER_PAGES, MEMBER_PAGE)
+	two_values := fmt.tprintf("%s %s %s 7", MEMBER_CATALOG, MEMBER_PAGES, MEMBER_PAGE)
+	Case :: struct {
+		header, members: string,
+		count:           int,
+		opens:           bool,
+	}
+	cases := []Case{
+		// Repeated, decreasing and past-the-end offsets.
+		{fmt.tprintf("1 0 2 0 3 %d ", third), plain, 3, false},
+		{fmt.tprintf("1 0 2 %d 3 1 ", second), plain, 3, false},
+		{fmt.tprintf("1 0 2 %d 3 %d ", second, len(plain)), plain, 3, false},
+		// An entry nothing uses still ends the page inside its string.
+		{fmt.tprintf("1 0 2 %d 3 %d 9 %d ", second, third, third + strings.index(noted, "cde")), text, 4, false},
+		// Two values in one span.
+		{fmt.tprintf("1 0 2 %d 3 %d ", second, third), two_values, 3, false},
+		// A sparse stream: an unused member after the page, comment as padding.
+		{fmt.tprintf("1 0 2 %d 3 %d 9 %d ", second, third, len(padded) - 4), padded, 4, true},
+	}
+	for c, i in cases {
+		b := strings.builder_make(context.temp_allocator)
+		first := object_stream_file(&b, c.header, c.members, c.count)
+		fmt.sbprintf(&b, "startxref\n%d\n%%%%EOF\n", first)
+		s: Session
+		defer session_close(&s)
+		f := session_open(&s, {b.buf[:]})
+		testing.expectf(t, (f == nil) == c.opens, "case %d: %v", i, f)
+		if !c.opens {
+			testing.expect_value(t, status_of(f), Status.Damaged)
+		}
+	}
 }

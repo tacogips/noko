@@ -46,6 +46,7 @@ Files and descriptions, never started
   inspect      [--check-agent] [--file] FILE | ID --output text|json|jsonl [--structure] [--executable]
   usage        ID [--output text|json|jsonl]
   validate     [--check-agent] --file FILE
+  convert      PATH... [--base PATH]... [--dir DIR] [--output text|json]
   manifest     validate PATH [--working-dir DIR] [--output text|json]
   package      ACTION ...    the same actions as noko package
 

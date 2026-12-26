@@ -86,13 +86,23 @@ empty_document :: proc(allocator: runtime.Allocator) -> Document {
 }
 
 decode :: proc(src, store: string, allocator: runtime.Allocator) -> (doc: Document, status: Status) {
+	built, built_status := build_document(src, store, allocator)
+	if built_status != .Ok {
+		destroy_document(&built)
+		return {}, built_status
+	}
+	return built, .Ok
+}
+
+// The result owns whatever was built, also on failure: the caller releases it.
+@(private)
+build_document :: proc(src, store: string, allocator: runtime.Allocator) -> (doc: Document, status: Status) {
 	if len(src) > MAX_DOCUMENT_BYTES {return {}, .Limit}
 	p: Parser
 	ok := parse_json(&p, src, allocator)
 	// The decoded text moves to the document, so only the nodes are freed here.
 	doc = Document{src = src, text = p.text, allocator = allocator}
 	defer delete(p.nodes)
-	defer if status != .Ok {destroy_document(&doc)}
 	if p.oom {return doc, .Memory}
 	if !ok || p.nodes[0].kind != .Object {return doc, .Invalid_Document}
 	records, version := -1, -1
@@ -300,35 +310,42 @@ put_field :: proc(out: ^[dynamic]u8, r: ^Record, field: Field) -> bool {
 }
 
 // Records are already in ascending ID order.
+// The caller owns out only when the status is Ok.
 encode :: proc(doc: ^Document, allocator: runtime.Allocator) -> (out: [dynamic]u8, status: Status) {
-	out = make([dynamic]u8, allocator)
-	defer if status != .Ok {
-		delete(out)
-		out = nil
+	built := make([dynamic]u8, allocator)
+	status = encode_into(&built, doc)
+	if status != .Ok {
+		delete(built)
+		return nil, status
 	}
-	if !put(&out, `{"records":[`) {return out, .Memory}
+	return built, .Ok
+}
+
+@(private)
+encode_into :: proc(out: ^[dynamic]u8, doc: ^Document) -> Status {
+	if !put(out, `{"records":[`) {return .Memory}
 	written := 0
 	for &r in doc.records {
 		when MUTANT == "drop_peers" {
 			if !r.enabled && !r.rewritten {continue}
 		}
-		if written > 0 && !put(&out, ",") {return out, .Memory}
+		if written > 0 && !put(out, ",") {return .Memory}
 		written += 1
-		if !put(&out, "{") {return out, .Memory}
+		if !put(out, "{") {return .Memory}
 		first := true
 		for field in Field {
 			span := r.spans[field]
 			replaced := field in r.replaced || (r.rewritten && (field == .Enabled || field == .Updated_At))
 			if span.end == 0 && !replaced {continue}
-			if !first && !put(&out, ",") {return out, .Memory}
+			if !first && !put(out, ",") {return .Memory}
 			first = false
-			if !put(&out, `"`) || !put(&out, FIELD_NAMES[field]) || !put(&out, `":`) {return out, .Memory}
-			ok := replaced ? put_field(&out, &r, field) : put_compact(&out, doc.src[span.start:span.end])
-			if !ok {return out, .Memory}
+			if !put(out, `"`) || !put(out, FIELD_NAMES[field]) || !put(out, `":`) {return .Memory}
+			ok := replaced ? put_field(out, &r, field) : put_compact(out, doc.src[span.start:span.end])
+			if !ok {return .Memory}
 		}
-		if !put(&out, "}") {return out, .Memory}
+		if !put(out, "}") {return .Memory}
 	}
-	if !put(&out, "],\"version\":1}\n") {return out, .Memory}
-	if len(out) > MAX_DOCUMENT_BYTES {return out, .Limit}
-	return out, .Ok
+	if !put(out, "],\"version\":1}\n") {return .Memory}
+	if len(out^) > MAX_DOCUMENT_BYTES {return .Limit}
+	return .Ok
 }

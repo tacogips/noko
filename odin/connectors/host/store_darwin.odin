@@ -12,6 +12,7 @@ package connector_host
 
 import "core:crypto"
 import "core:math/rand"
+import "core:sync"
 import "core:sys/posix"
 
 STORE_FILE :: "connectors.store"
@@ -28,6 +29,8 @@ Fault :: enum u8 {
 	Rename_Ack, // the rename happened but reports failure
 	Dir_Sync, // after the rename
 	Readback, // acknowledgement readback fails
+	Stale_Errno, // errno holds an earlier failure when the directory is listed
+	List_Directory, // the listing fails after the dot entries
 }
 
 when FAULTS {
@@ -37,6 +40,16 @@ when FAULTS {
 	inject_fault :: proc(f: Fault) {
 		fault_next = f
 	}
+
+	// Each runs once when publication reaches it, with the pinned directory and the
+	// stage name: after the stage is made, and before it is checked for the rename.
+	@(private)
+	stage_made, stage_written: proc(dir: i32, name: cstring)
+
+	// Each runs once in the next input snapshot, with the pinned input directory and
+	// the leaf: after the leaf is opened, and after the open file is described.
+	@(private)
+	input_opened, input_described: proc(dir: i32, name: cstring)
 }
 
 @(private)
@@ -100,11 +113,24 @@ dir_empty :: proc(fd: i32) -> (empty: bool, ok: bool) {
 	}
 	defer posix.closedir(d)
 	posix.rewinddir(d)
+	if fault_hit(.Stale_Errno) {fs_errno()^ = EIO}
+	dots := 0
 	for {
-		ent := posix.readdir(d)
-		if ent == nil {return true, true}
+		// readdir returns nil both at the end and on a failure; only errno tells.
+		fs_errno()^ = 0
+		ent: ^posix.dirent
+		if dots == 2 && fault_hit(.List_Directory) {
+			fs_errno()^ = EIO
+		} else {
+			ent = posix.readdir(d)
+		}
+		if ent == nil {
+			ended := fs_errno()^ == 0
+			return ended, ended
+		}
 		name := cstring(rawptr(&ent.d_name[0]))
 		if name != "." && name != ".." {return false, true}
+		dots += 1
 	}
 }
 
@@ -207,6 +233,8 @@ store_open :: proc(s: ^Store, path: string, create: bool) -> Reason {
 	return .None
 }
 
+// Numbers the stage names of this process. Stores in other threads share it, so
+// it is only taken with an atomic add.
 @(private)
 staging_seq: u32
 
@@ -231,10 +259,10 @@ publish :: proc(s: ^Store, next: Image, exclusive: bool) -> (p: Publish, why: Re
 	stage: Cname
 	fd: i32 = -1
 	for _ in 0 ..< 8 {
-		staging_seq += 1
+		number := sync.atomic_add(&staging_seq, 1) + 1
 		seq: [20]u8
 		pid_text := format_u64(&pid, u64(posix.getpid()))
-		seq_text := format_u64(&seq, u64(staging_seq))
+		seq_text := format_u64(&seq, u64(number))
 		raw: [96]u8
 		i := copy(raw[:], ".connectors.store.")
 		i += copy(raw[i:], pid_text)
@@ -250,35 +278,55 @@ publish :: proc(s: ^Store, next: Image, exclusive: bool) -> (p: Publish, why: Re
 	}
 	if fd < 0 {return .Failed, .IO}
 	defer close_fd(fd)
-	// Only a stage proven to be ours is removed.
-	fail :: proc(st: ^Store, name: ^Cname, w: Reason) -> (Publish, Reason) {
-		_ = posix.unlinkat(posix.FD(st.dir), cptr(name), {})
+	// Only a stage proven to be ours is removed: the directory is still the pinned
+	// private one and the name still leads to the file that is open. Any other name is
+	// left alone, and a stage that cannot be proven stays behind.
+	fail :: proc(st: ^Store, name: ^Cname, opened: i32, w: Reason) -> (Publish, Reason) {
+		dm, dok := dir_private(st.dir)
+		sm, sok := fd_meta(opened)
+		nm, nok, nfound := named_meta(st.dir, cptr(name))
+		if dok && dm.device == st.dir_meta.device && dm.inode == st.dir_meta.inode &&
+		   sok && nok && nfound && nm.device == sm.device && nm.inode == sm.inode {
+			_ = posix.unlinkat(posix.FD(st.dir), cptr(name), {})
+		}
 		return .Failed, w
 	}
-	if posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o600)) != .OK {return fail(s, &stage, .IO)}
+	if posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o600)) != .OK {return fail(s, &stage, fd, .IO)}
 	sm0, sok0 := fd_meta(fd)
-	if !sok0 || sm0.mode != MODE_FILE_PRIVATE || sm0.links != 1 || sm0.device != s.dir_meta.device || !fd_acl_none(fd) {return fail(s, &stage, .Unsafe)}
+	if !sok0 || sm0.mode != MODE_FILE_PRIVATE || sm0.links != 1 || sm0.device != s.dir_meta.device || !fd_acl_none(fd) {return fail(s, &stage, fd, .Unsafe)}
+	when FAULTS {
+		if hook := stage_made; hook != nil {
+			stage_made = nil
+			hook(s.dir, cptr(&stage))
+		}
+	}
 	if fault_hit(.Write) {
 		_ = write_fd_all(fd, image[:n / 2])
-		return fail(s, &stage, .IO)
+		return fail(s, &stage, fd, .IO)
 	}
-	if !write_fd_all(fd, image[:n]) {return fail(s, &stage, .IO)}
-	if fault_hit(.File_Sync) || posix.fsync(posix.FD(fd)) != .OK || !fullsync(fd) {return fail(s, &stage, .IO)}
+	if !write_fd_all(fd, image[:n]) {return fail(s, &stage, fd, .IO)}
+	if fault_hit(.File_Sync) || posix.fsync(posix.FD(fd)) != .OK || !fullsync(fd) {return fail(s, &stage, fd, .IO)}
+	when FAULTS {
+		if hook := stage_written; hook != nil {
+			stage_written = nil
+			hook(s.dir, cptr(&stage))
+		}
+	}
 	// Recheck: directory still the pinned private one, stage still ours.
 	dm, dok := dir_private(s.dir)
-	if !dok || dm.inode != s.dir_meta.inode || dm.device != s.dir_meta.device || !getpath_equals(s.dir, store_path(s)) {return fail(s, &stage, .Unsafe)}
+	if !dok || dm.inode != s.dir_meta.inode || dm.device != s.dir_meta.device || !getpath_equals(s.dir, store_path(s)) {return fail(s, &stage, fd, .Unsafe)}
 	sm, sok := fd_meta(fd)
 	nm, nok, nfound := named_meta(s.dir, cptr(&stage))
-	if !sok || !nok || !nfound || nm.inode != sm.inode || nm.size != u64(n) || sm.size != u64(n) {return fail(s, &stage, .Unsafe)}
+	if !sok || !nok || !nfound || nm.device != sm.device || nm.inode != sm.inode || nm.size != u64(n) || sm.size != u64(n) {return fail(s, &stage, fd, .Unsafe)}
 	target := cname(STORE_FILE)
-	if fault_hit(.Rename) {return fail(s, &stage, .IO)}
+	if fault_hit(.Rename) {return fail(s, &stage, fd, .IO)}
 	if exclusive {
 		if fs_renameatx(s.dir, cptr(&stage), s.dir, cptr(&target), RENAME_EXCL) != 0 {
-			if fs_errno()^ == EEXIST {return fail(s, &stage, .Exists)}
-			return fail(s, &stage, .IO)
+			if fs_errno()^ == EEXIST {return fail(s, &stage, fd, .Exists)}
+			return fail(s, &stage, fd, .IO)
 		}
 	} else if posix.renameat(posix.FD(s.dir), cptr(&stage), posix.FD(s.dir), cptr(&target)) != .OK {
-		return fail(s, &stage, .IO)
+		return fail(s, &stage, fd, .IO)
 	}
 	// From here on the head may be the new one. Nothing is confirmed without readback.
 	s.pending = next

@@ -29,6 +29,7 @@ Cause :: enum u8 {
 	Mode,
 	Open,
 	Create,
+	Release,
 }
 
 // part is a literal such as "HOME", ".noko" or "runs". It is never user text.
@@ -46,6 +47,7 @@ cause_text :: proc "contextless" (c: Cause) -> string {
 	case .Mode: return "must be private (mode 0700)"
 	case .Open: return "cannot be opened"
 	case .Create: return "cannot be created"
+	case .Release: return "did not close cleanly"
 	}
 	return ""
 }

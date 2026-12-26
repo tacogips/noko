@@ -10,7 +10,7 @@ import http.client
 import json
 import os
 from pathlib import Path
-import select
+import re
 import signal
 import socket
 import sqlite3
@@ -18,6 +18,14 @@ import subprocess
 import sys
 import tempfile
 import time
+
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import owned  # noqa: E402
+
+# Deadlines of the readiness line and of the exit of a served process.
+READY_SECONDS = 30.0
+STOP_SECONDS = 30.0
+LISTENING = re.compile(rb"listening (127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})\n")
 
 NOKO = SEED = SCRATCH = ENV = None
 SOCKET = "/synthetic/tailscaled.sock"
@@ -193,23 +201,29 @@ class Server:
         self.process = subprocess.Popen([NOKO, "mesh", "serve"], env=env, cwd=SCRATCH / "cwd",
                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
+        self.ended = None
+
     def __enter__(self):
-        try:
-            ready, _, _ = select.select([self.process.stdout], [], [], 30)
-            require(ready, "no readiness line")
-            line = self.process.stdout.readline().decode()
-            require(line.startswith("listening "), line)
-            host, port = line.split()[1].rsplit(":", 1)
-            self.host, self.port = host.strip("[]"), int(port)
-        except BaseException:
-            self.__exit__()
-            raise
+        def ready(process):
+            line = owned.read_line(process.stdout, READY_SECONDS)
+            found = LISTENING.fullmatch(line)
+            require(found and int(found.group(2)) <= 65535, f"bad readiness line {line[:200]!r}")
+            return found
+
+        found = owned.started(self.process, ready)
+        self.host, self.port = found.group(1).decode().strip("[]"), int(found.group(2))
         return self
 
     def __exit__(self, *_):
-        if self.process.poll() is None:
+        if self.ended is None and self.process.poll() is None:
             self.process.kill()
-        self.process.communicate(timeout=30)
+        self.collect()
+
+    def collect(self):
+        """Drains and collects the server once. Returns what it left."""
+        if self.ended is None:
+            self.ended = owned.settle(self.process, STOP_SECONDS)
+        return self.ended
 
     def request(self, method, path, body=None):
         connection = http.client.HTTPConnection(self.host, self.port, timeout=30)
@@ -229,8 +243,10 @@ class Server:
         return reply
 
     def stopped(self):
-        out, err = self.process.communicate(timeout=30)
-        require(self.process.returncode == 0 and out == b"" and err == b"", (self.process.returncode, out, err))
+        """The server ended by itself: clean exit and nothing more written."""
+        ended = self.collect()
+        require(not ended.timed_out and not ended.errors and ended.code == 0 and ended.out == b""
+                and ended.err == b"", ended)
 
 
 def check_serving():

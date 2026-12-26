@@ -230,7 +230,7 @@ send :: proc(env: ^Env, p: ^Plan, family: ^registry.Family, lease: ^auth.Lease) 
 read_reasons :: proc(env: ^Env, body: []u8, token: string, allocator: mem.Allocator) -> (rate_limited: bool) {
 	env.reason_n = 0
 	if len(body) == 0 || len(body) > ERROR_LIMIT {return false}
-	root, e := json_parse(body, allocator)
+	root, e := json_parse(body, allocator, MAX_RESPONSE_MEMBERS)
 	if e != .None {return false}
 	error_value, _ := json_get(&root, "error")
 	errors, found := json_get(error_value, "errors")
@@ -245,7 +245,8 @@ read_reasons :: proc(env: ^Env, body: []u8, token: string, allocator: mem.Alloca
 			c := reason[i]
 			if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') {plain = false}
 		}
-		if plain && !holds_token(reason, token) {env.reason_n = copy(env.reason[:], reason)}
+		// A reason is letters only, so the token can only be in it literally.
+		if plain && (token == "" || !strings.contains(reason, token)) {env.reason_n = copy(env.reason[:], reason)}
 	}
 	return rate_limited
 }
@@ -258,15 +259,16 @@ render :: proc(body: []u8, token: string, change: bool, allocator: mem.Allocator
 		v = {kind = .Null, text = "null"}
 	} else {
 		e: Json_Error
-		v, e = json_parse(body, allocator)
+		v, e = json_parse(body, allocator, MAX_RESPONSE_MEMBERS)
 		switch e {
+		case .Limit:  return .Too_Large
 		case .Syntax: return .Bad_Response
 		case .Memory: return .Memory
 		case .None:
 		}
 	}
 	// lifetime: v borrows from body, and is written before the response ends.
-	switch json_line(out, v, token) {
+	switch json_line(out, v, token, allocator) {
 	case .Memory: return .Memory
 	case .Unsafe: return .Unsafe_Response
 	case .None:
@@ -286,13 +288,14 @@ unsent_status :: proc(code: transport.Code) -> Status {
 	return .Network
 }
 
-// Replaces a refused lease. The old secret is gone before the new one is asked
-// for, and the variable is empty between.
+// Replaces a refused lease with one of the same sign-in: a request must not be
+// sent again to another account. The old secret is gone before the new one is
+// asked for, and the variable is empty between.
 @(private)
 renew :: proc(env: ^Env, p: ^Plan, lease: ^auth.Lease) -> bool {
-	rejected := lease.generation
+	rejected, login := lease.generation, lease.login
 	auth.lease_destroy(lease)
-	fresh, st := google.lease(env.google_env, p.account, {.Calendar, needed_access(p)}, rejected)
+	fresh, st := google.lease(env.google_env, p.account, {.Calendar, needed_access(p)}, rejected, login)
 	if st != .Ok {
 		auth.lease_destroy(&fresh)
 		env.sign_in = st
@@ -413,7 +416,8 @@ change_once :: proc(env: ^Env, p: ^Plan, family: ^registry.Family, lease: ^auth.
 		return render(resp.body, token, true, allocator, out) == .Ok ? .Ok : .Applied_Unread, true
 	case .Applied_Unread:              return .Applied_Unread, true
 	case .Refused, .Unauthorized:      return .Refused, true
-	case .Rate_Limited:                return .Rate_Limited, true
+	// A cancel that cut the refusal off is still a cancel; nothing was changed.
+	case .Rate_Limited:                return f.code == .Cancelled ? .Cancelled : .Rate_Limited, true
 	case .Not_Sent:                    return unsent_status(f.code), true
 	case .Unknown:                     return .Outcome_Unknown, true
 	}
