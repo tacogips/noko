@@ -358,11 +358,12 @@ def wait_pids(read, path):
 
 
 @contextlib.contextmanager
-def owned_driver(child, known, recorded, what):
+def owned_driver(child, known, recorded, what, seconds=5):
     """Owns a driver from its launch. `known` takes the PIDs of its programs as
     the case learns them; recorded() names those of complete private records.
     On every path the driver is reaped first and then every known process must
-    be gone. A failure of this cleanup is reported and replaces nothing."""
+    be gone within `seconds`. A failure of this cleanup is reported and replaces
+    nothing."""
     try:
         yield
     finally:
@@ -370,7 +371,7 @@ def owned_driver(child, known, recorded, what):
             expect(reap(child), what + ": the driver is reaped")
             known.extend(pid for pid in recorded() if pid not in known)
             if known:
-                expect(group_gone(known), what)
+                expect(group_gone(known, seconds), what)
         except Exception:
             expect(False, "%s: cleanup raised %s" % (what, traceback.format_exc()[-800:]))
 
@@ -675,8 +676,8 @@ def cut_problem(h, point, result):
     journal = journal_decoder()
     try:
         image = (h.store / RUN_JOURNAL).read_bytes()
-        records = journal.decode(image)
-        replay(journal, records)
+        identity, records = bound_records(journal, image)
+        replay(journal, identity, records)
     except (OSError, journal.Bad) as error:
         return "no readable journal: %s" % error
     operations = [r["op"] for r in records]
@@ -908,17 +909,55 @@ def journal_decoder():
     return module
 
 
-def replay(journal, records):
+# The header versions of a plain, a command and a dynamic fan-out run.
+HEADER_VERSIONS = (1, 4, 5)
+
+
+def bound_records(journal, image):
+    """The identity one whole sealed journal's header declares and its records.
+    Raises journal.Bad for an image the store would not open. The layout is that
+    of odin/runstore/codec.odin."""
+    records = journal.decode(image)
+    journal.need(int.from_bytes(image[8:10], "little") in HEADER_VERSIONS, "header version")
+    journal.need(int.from_bytes(image[10:12], "little") == journal.FRAME_BYTES, "header frame size")
+    identity = bytes(image[12:84])
+    journal.need(identity[8:40] != bytes(32) and identity[40:72] != bytes(32), "header without identity")
+    return identity, records
+
+
+def closure_problem(journal, record, receipt):
+    """One closure as canonical_record_slots admits it in a run without a stop."""
+    journal.need(receipt["revision"] == record["revision"], "closure of another revision")
+    size, digest = receipt["output"]
+    disposition, failed = receipt["disposition"], receipt["failure"] != 0
+    own = record["op"] == "complete" and receipt["ticket"] == record["key"].raw[72:96]
+    stored = size > 0 and digest != bytes(32)
+    journal.need(disposition != 0, "an absent closure")
+    if disposition == journal.SUCCESS:
+        journal.need(own and record["outcome"] == 1, "a success without a successful completion")
+        journal.need(stored, "a success without its output")
+    else:
+        # Only the report of a failed command is kept beside a failure.
+        report = own and record["outcome"] == 2 and disposition == 2 and stored
+        journal.need(report or (size == 0 and digest == bytes(32)), "output on an unsuccessful closure")
+    journal.need((disposition == 2) == failed, "the failure of a closure")
+
+
+def replay(journal, identity, records):
     """The tickets live after the decoded records of a run without recovery, as
     {ticket bytes: (issued key, dispatched)}, empty once the run has ended.
     Raises journal.Bad for a history such a run never writes."""
-    live, highest, identity = {}, 0, None
+    live, highest, ended = {}, 0, False
     run = RUN_ID.to_bytes(8, "little")
+    journal.need(identity[:8] == run, "the header names another run")
     for record in records:
         op, key = record["op"], record["key"]
-        identity = record["identity"] if identity is None else identity
-        journal.need(record["identity"] == identity and identity[:8] == run, "another run")
+        journal.need(not ended, "a record after the terminal one")
+        journal.need(record["identity"] == identity, "a record of another identity")
         journal.need(op in ("reserve", "dispatch", "progress", "poll", "complete"), "operation " + op)
+        journal.need((op == "complete") == (record["outcome"] != 0), "the outcome of " + op)
+        journal.need(record["reason"] == 0, "a stop reason on " + op)
+        journal.need(op not in ("reserve", "poll") or key.raw == bytes(104), op + " names a key")
         journal.need(op == "complete" or not record["closed"], op + " closes a ticket")
         journal.need(op == "reserve" or not record["issued"], op + " issues a ticket")
         if op == "dispatch":
@@ -933,6 +972,7 @@ def replay(journal, records):
         for receipt in record["closed"]:
             held = live.pop(receipt["ticket"], None)
             journal.need(held is not None and held[0].attempt == receipt["attempt"], "closure of another attempt")
+            closure_problem(journal, record, receipt)
         for issued in record["issued"]:
             ticket = issued.raw[72:96]
             journal.need(issued.raw[:72] == identity and ticket[:8] == run, "a key of another run")
@@ -942,6 +982,7 @@ def replay(journal, records):
             live[ticket] = (issued, False)
         if record["cause"] != journal.CAUSE_NONE:
             live.clear()
+            ended = True
     return live
 
 
@@ -950,7 +991,7 @@ def outstanding(journal, image):
     dispatched and not closed, empty once it is terminal. None for bytes that
     are not one whole sealed journal of a history without recovery."""
     try:
-        live = replay(journal, journal.decode(image))
+        live = replay(journal, *bound_records(journal, image))
     except journal.Bad:
         return None
     return {(int.from_bytes(k.raw[72:80], "little"), k.serial, k.step, k.wave, k.item)

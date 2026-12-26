@@ -64,9 +64,11 @@ inspect_selected :: proc(owner: ^Owner, token: u64, identity: rs.Identity, check
 Barrier :: proc "contextless" (file, directory: i32) -> Reason
 
 // inspect for one case only: `successor` is the cursor a definite window append
-// installed on `head` over `predecessor`. The append read its candidate back and
-// decoded every record of it, and the successor digest commits to those bytes,
-// so both passes here recompute the chain without decoding the prefix again.
+// installed on `head` over `predecessor`. The append read its candidate back,
+// checked every frame and decoded its new record; the earlier records were
+// decoded when their own image was verified. The successor digest commits to
+// those bytes, so both passes here recompute the chain without decoding the
+// prefix again.
 // Both are bound to the successor digest and to the predecessor's as checkpoint.
 // Only the final record is decoded, from the first pass, for the terminal facts.
 // Every other query, and every cold one, is inspect.

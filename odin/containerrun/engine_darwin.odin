@@ -84,33 +84,39 @@ stat_of :: proc(path: string) -> (s: posix.stat_t, ok: bool) {
 
 // The resolved program: a regular executable file of root or this user that
 // nobody else may write, in directories with the same property. The result is
-// allocated from a.
-trusted_runner :: proc(path: string, a: mem.Allocator) -> (resolved: string, ok: bool) {
-	if len(path) == 0 || len(path) > cr.MAX_PATH || path[0] != '/' {return "", false}
+// allocated from a and published only when reason is None. Every refusal of the
+// path is Runner_Untrusted; only the failed copy of an admitted path is
+// Out_Of_Memory.
+trusted_runner :: proc(path: string, a: mem.Allocator) -> (resolved: string, reason: Reason) {
+	if len(path) == 0 || len(path) > cr.MAX_PATH || path[0] != '/' {return "", .Runner_Untrusted}
 	request: [cr.MAX_PATH + 1]u8
 	copy(request[:], path)
 	real: [posix.PATH_MAX + 1]u8
-	if posix.realpath(cstring(raw_data(request[:])), raw_data(real[:])) == nil {return "", false}
+	if posix.realpath(cstring(raw_data(request[:])), raw_data(real[:])) == nil {return "", .Runner_Untrusted}
 	full := string(cstring(raw_data(real[:])))
 	me := u32(posix.geteuid())
-	info := stat_of(full) or_return
+	info, found := stat_of(full)
+	if !found {return "", .Runner_Untrusted}
 	mode := u32(transmute(posix._mode_t)info.st_mode)
 	uid := u32(info.st_uid)
-	if mode & 0o170000 != 0o100000 || mode & 0o111 == 0 || mode & 0o6022 != 0 || uid != 0 && uid != me {return "", false}
+	if mode & 0o170000 != 0o100000 || mode & 0o111 == 0 || mode & 0o6022 != 0 || uid != 0 && uid != me {
+		return "", .Runner_Untrusted
+	}
 	for end := len(full) - 1; end >= 0; end -= 1 {
 		if full[end] != '/' {continue}
 		parent := full[:max(end, 1)]
-		dir := stat_of(parent) or_return
+		dir, present := stat_of(parent)
+		if !present {return "", .Runner_Untrusted}
 		dir_mode := u32(transmute(posix._mode_t)dir.st_mode)
 		owner, group := u32(dir.st_uid), u32(dir.st_gid)
 		if dir_mode & 0o170000 != 0o040000 || owner != 0 && owner != me || dir_mode & 0o002 != 0 ||
 		   dir_mode & 0o020 != 0 && group != 0 && group != 80 {
-			return "", false
+			return "", .Runner_Untrusted
 		}
 	}
 	owned, err := strings.clone(full, a)
-	if err != nil {return "", false}
-	return owned, true
+	if err != nil {return "", .Out_Of_Memory}
+	return owned, .None
 }
 
 // Enough free space on the volume of path. NOKO_CONTAINER_MIN_FREE_MIB sets the

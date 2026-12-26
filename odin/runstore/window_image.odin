@@ -102,13 +102,23 @@ scan_frame :: proc(frame: []u8, previous: Digest, header: rs.Header, revision: u
 	if !format_valid(contract, mode, header.monitored, header.commands) {return {}, {}, false}
 	digest, good := verify_mode_frame(frame, previous, contract, mode)
 	if !good {return {}, {}, false}
-	body, decoded := read_record_body(frame[14:1056], contract)
-	if !decoded || body.identity != header.identity || body.expected != revision-1 || body.revision != revision {return {}, {}, false}
-	moved, advanced := window_pin_advance(pin^, body)
-	if !advanced || !canonical_record_slots(body, header, revision, moved, contract) {return {}, {}, false}
-	if body.terminal.cause != .None && !canonical_terminal(body.terminal, header, revision, moved) {return {}, {}, false}
-	pin^ = moved
+	body, accepted := scan_body(frame, header, revision, contract, pin)
+	if !accepted {return {}, {}, false}
 	return digest, body, true
+}
+
+// The record rules of a frame whose envelope and chain the caller has already
+// verified. The pin only advances when the record is accepted.
+@(private)
+scan_body :: proc(frame: []u8, header: rs.Header, revision: u64, contract: Contract, pin: ^Window_Pin) -> (record: rs.Record, ok: bool) {
+	if len(frame) != FRAME_BYTES {return {}, false}
+	body, decoded := read_record_body(frame[14:1056], contract)
+	if !decoded || body.identity != header.identity || body.expected != revision-1 || body.revision != revision {return {}, false}
+	moved, advanced := window_pin_advance(pin^, body)
+	if !advanced || !canonical_record_slots(body, header, revision, moved, contract) {return {}, false}
+	if body.terminal.cause != .None && !canonical_terminal(body.terminal, header, revision, moved) {return {}, false}
+	pin^ = moved
+	return body, true
 }
 
 // The envelope and chain digest of one frame of an image of this mode.

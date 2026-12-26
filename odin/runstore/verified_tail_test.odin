@@ -7,8 +7,9 @@ import "core:testing"
 import fc "../flowcore"
 import rs "../runstate"
 
-// The selection of a window append that follows a definite one reads and checks
-// every old frame but decodes none of them.
+// A window append that follows a definite one reads and checks every old frame
+// at selection, at the copy and in the synced candidate, and decodes only the
+// record it adds.
 
 // lifetime: the test's frame. The owner points at itself and is never copied.
 @(private = "file")
@@ -97,7 +98,8 @@ a_following_window_append_decodes_only_its_candidate :: proc(t: ^testing.T) {
 
 		// old selection checks, old copy checks and old+1 of the candidate.
 		decodes, checks := counted(t, &r)
-		testing.expectf(t, decodes == old + 1 && checks == 3 * old + 1, "%d old: %d decodes, %d checks", old, decodes, checks)
+		testing.expectf(t, decodes == 1 && checks == 3 * old + 1, "%d old: %d decodes, %d checks", old, decodes, checks)
+		if !same_as_full_scan(t, &r) {return}
 
 		// Cold: the same checks and every old record decoded at selection too.
 		r.owner.verified = {}
@@ -119,6 +121,19 @@ a_following_window_append_decodes_only_its_candidate :: proc(t: ^testing.T) {
 		summary, status := inspect(&r.owner, r.token, r.h.identity, 0, {})
 		testing.expect(t, status.reason == .None && summary.revision == before.revision)
 	}
+}
+
+// The facts an append published are those of a full decoding scan of the image.
+@(private = "file")
+same_as_full_scan :: proc(t: ^testing.T, r: ^Tail_Run) -> bool {
+	size, sized := image_size(r.stamp.revision)
+	fd := posix.openat(r.root, JOURNAL, {})
+	if !testing.expect(t, sized && fd >= 0) {return false}
+	defer posix.close(fd)
+	pin: Window_Pin
+	header, summary, reason := validate_stream_prefixes_checked(i32(fd), size, 0, {}, 0, nil, 0, nil, native_transfer, pin_out = &pin)
+	tail := r.owner.verified
+	return testing.expect(t, reason == .None && tail.live && header == tail.header && summary == tail.summary && pin == tail.pin)
 }
 
 // Rewrites the journal in place as another sound image of the same length: one

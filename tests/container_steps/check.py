@@ -29,7 +29,6 @@ import tarfile
 import tempfile
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -53,6 +52,10 @@ PLATFORM_VARIABLES = {"LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
 
 
 # ---------------------------------------------------------------- the fixture
+
+# Seconds a case waits for its fake guest to appear.
+GUEST_SECONDS = 120
+
 
 class Box(cs.Home):
     """A command Home with a private directory holding the fake engine."""
@@ -106,8 +109,8 @@ class Box(cs.Home):
                 out.append(pid)
         return out
 
-    def wait_guest(self, seconds=120):
-        end = time.monotonic() + seconds
+    def wait_guest(self, seconds=None):
+        end = time.monotonic() + (GUEST_SECONDS if seconds is None else seconds)
         while not self.guests():
             if time.monotonic() > end:
                 raise RuntimeError("no guest started in %s" % self.root)
@@ -419,21 +422,21 @@ def case_stopping(binary, scratch, how):
     flags = ["--deadline-ms", "30000"] if how == "run_deadline" else []
     child = h.start(plan, *flags)
     try:
-        guest = h.wait_guest()
-        if how == "cancel":
-            expect(h.call("cancel").returncode in (0, 1), "cancel is accepted")
-        elif how == "sigint":
-            child.send_signal(signal.SIGINT)
-        out, err = child.communicate(timeout=TIMEOUT)
+        with cs.owned_driver(child, [], list, how):
+            guest = h.wait_guest()
+            if how == "cancel":
+                expect(h.call("cancel").returncode in (0, 1), "cancel is accepted")
+            elif how == "sigint":
+                child.send_signal(signal.SIGINT)
+            out, err = child.communicate(timeout=TIMEOUT)
+        done = subprocess.CompletedProcess([], child.returncode, out, err)
+        want = "timeout" if how == "run_deadline" else "cancelled"
+        expect(cause(done) == want, how + " " + describe(done))
+        expect(cs.group_gone([guest]), how + " removes the container")
+        expect(removals(h) == [r["name"] for r in h.runs()] and len(h.runs()) == 1, how + " one rm %r" % h.verbs())
     finally:
-        if child.poll() is None:
-            child.kill()
-    done = subprocess.CompletedProcess([], child.returncode, out, err)
-    want = "timeout" if how == "run_deadline" else "cancelled"
-    expect(cause(done) == want, how + " " + describe(done))
-    expect(cs.group_gone([guest]), how + " removes the container")
-    expect(removals(h) == [r["name"] for r in h.runs()] and len(h.runs()) == 1, how + " one rm %r" % h.verbs())
-    h.close(how)
+        # A failed case leaves no listed guest either.
+        h.close(how)
 
 
 def killed(h, plan, env=None, mark=None):
@@ -626,8 +629,7 @@ def process(binary, scratch):
         except Exception:
             expect(False, "%s%r raised %s" % (case[0].__name__, case[1:], traceback.format_exc()[-800:]))
 
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(one, cases))
+    cs.collected_jobs(one, cases)
 
 
 # ---------------------------------------------------------------- records

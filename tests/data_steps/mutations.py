@@ -84,6 +84,13 @@ CONTROLS = [
      "result:if (cur.sleep) (if (cur.cause != 0) 3 else 1) else",
      "result:if (cur.sleep) (if (cur.due == 1) 1 else 3) else",
      model, "cancel_beats_due_run"),
+    ("M10 a long number is paid at once", "odin/datastep/number.odin",
+     "\tmeter := Scan{w = w}\n\tif w != nil {tick(w) or_return}\n\ti := 0",
+     "\tif w != nil {tick_bytes(w, len(s)) or_return}\n\tmeter := Scan{}\n\ti := 0",
+     cm.unit("datastep", "a_single_long_number_is_polled_as_it_is_read"), "a_single_long_number_is_polled_as_it_is_read"),
+    ("M11 a comparison is not charged", "odin/datastep/number.odin",
+     "scan_charge(&meter, 2*(limit-i)) or_return", "_ = meter",
+     cm.unit("datastep", "a_long_comparison_is_charged_and_polled"), "a_long_comparison_is_charged_and_polled"),
 ]
 
 

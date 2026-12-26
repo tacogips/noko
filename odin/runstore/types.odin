@@ -88,7 +88,8 @@ Owner :: struct {
 }
 
 // What one window append established by reading its synced candidate back in
-// full and decoding every record: the image its own cursor selected. The next
+// full: the image its own cursor selected. Every record of it was decoded, by
+// that append or by the earlier verification whose facts it extended. The next
 // selection for that cursor still reads every byte and recomputes the chain and
 // the seal; only when they end at this summary does it take these facts without
 // decoding. It holds no record bodies.

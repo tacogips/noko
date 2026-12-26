@@ -2,6 +2,7 @@
 #+build darwin
 package containerrun
 
+import "core:mem"
 import "core:slice"
 import "core:strings"
 import "core:sys/posix"
@@ -176,9 +177,24 @@ program :: proc(t: ^testing.T, path: string, mode: u16) {
 	testing.expect(t, posix.chmod(c(path), transmute(posix.mode_t)mode) == .OK)
 }
 
+// A refusal of the path itself, never of memory, and no published path.
 @(private = "file")
 trusted :: proc(path: string) -> (string, bool) {
-	return trusted_runner(path, context.temp_allocator)
+	resolved, reason := trusted_runner(path, context.temp_allocator)
+	if reason == .None {return resolved, true}
+	// An impossible path marks a wrong reason or a path published with one.
+	return "" if reason == .Runner_Untrusted && resolved == "" else "wrong refusal", false
+}
+
+// Refuses every allocation and counts the attempts.
+@(private = "file")
+refusing :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		(^int)(data)^ += 1
+		return nil, .Out_Of_Memory
+	}
+	return nil, nil
 }
 
 @(test)
@@ -201,11 +217,26 @@ runner_trust_follows_owner_and_mode :: proc(t: ^testing.T) {
 		testing.expectf(t, ok && resolved == path, "mode %o refused", mode)
 		testing.expect(t, posix.unlink(c(path)) == .OK)
 	}
+	// The only allocation is the copy of an admitted path.
+	{
+		path := join(base, "/admitted")
+		program(t, path, 0o755)
+		attempts := 0
+		resolved, reason := trusted_runner(path, mem.Allocator{procedure = refusing, data = &attempts})
+		testing.expect_value(t, reason, Reason.Out_Of_Memory)
+		testing.expect(t, resolved == "" && attempts == 1)
+		// A refused path never asks for memory.
+		testing.expect(t, posix.chmod(c(path), transmute(posix.mode_t)u16(0o777)) == .OK)
+		attempts = 0
+		resolved, reason = trusted_runner(path, mem.Allocator{procedure = refusing, data = &attempts})
+		testing.expect(t, reason == .Runner_Untrusted && resolved == "" && attempts == 0)
+		testing.expect(t, posix.unlink(c(path)) == .OK)
+	}
 	for mode in ([]u16{0o775, 0o757, 0o777, 0o4755, 0o2755, 0o644}) {
 		path := join(base, "/bad")
 		program(t, path, mode)
-		_, ok := trusted(path)
-		testing.expectf(t, !ok, "mode %o admitted", mode)
+		refusal, ok := trusted(path)
+		testing.expectf(t, !ok && refusal == "", "mode %o admitted or refused for memory", mode)
 		testing.expect(t, posix.unlink(c(path)) == .OK)
 	}
 

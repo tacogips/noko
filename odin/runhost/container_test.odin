@@ -3,6 +3,7 @@
 package runhost
 
 import "core:crypto/sha2"
+import "core:mem"
 import "core:slice"
 import "core:testing"
 import crun "../containerrun"
@@ -152,4 +153,44 @@ container_failures_hold_no_output :: proc(t: ^testing.T) {
 	testing.expect_value(t, got, `{"status":"engine_failed","stage":"run"}`)
 	_, ok = failure_of("canary", dst[:])
 	testing.expect(t, !ok)
+}
+
+@(private = "file")
+refuse_memory :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		(^int)(data)^ += 1
+		return nil, .Out_Of_Memory
+	}
+	return nil, nil
+}
+
+// The preflight stops here, before any engine probe, so the reported reason is
+// the one of the pin. The fixture is the system shell, a root-owned program.
+@(test)
+a_failed_runner_copy_is_out_of_memory_and_pins_nothing :: proc(t: ^testing.T) {
+	s, serr := new(Session)
+	if !testing.expect(t, serr == nil) {return}
+	defer free(s)
+	attempts := 0
+	s.a = mem.Allocator{procedure = refuse_memory, data = &attempts}
+	out: Report
+	testing.expect(t, !container_pin_runner(s, &out, 0, "/bin/sh"))
+	testing.expect_value(t, string(out.code[:out.code_len]), "out_of_memory")
+	testing.expect(t, attempts == 1 && !out.container.set && s.container.pins[0].runner == "")
+
+	// An untrusted path keeps its own reason.
+	out = {}
+	attempts = 0
+	testing.expect(t, !container_pin_runner(s, &out, 0, "relative"))
+	testing.expect_value(t, string(out.code[:out.code_len]), "container_unavailable")
+	testing.expect(t, out.container.set && out.container.reason == "runner_untrusted" && attempts == 0)
+
+	// A healthy pin owns its copy.
+	s.a = context.allocator
+	out = {}
+	testing.expect(t, container_pin_runner(s, &out, 0, "/bin/sh") && out.code_len == 0)
+	testing.expect_value(t, s.container.pins[0].runner, "/bin/sh")
+	delete(s.container.pins[0].runner, s.a)
+	s.container.pins[0].runner = ""
 }

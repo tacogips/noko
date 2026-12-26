@@ -452,42 +452,91 @@ def crash_grants(scratch):
         expect(at == point and got == want, "%s: cut %s with %r" % (what, at, got))
 
 
+# The definition and policy digests of every fixture header and key.
+DEFINITION, POLICY = bytes(range(1, 33)), bytes(range(33, 65))
+
+
 def key(serial, step, wave=0, item=0, attempt=1, run=7):
     """The 104 wire bytes of a key: identity, ticket and attempt."""
-    identity = run.to_bytes(8, "little") + bytes(64)
+    identity = run.to_bytes(8, "little") + DEFINITION + POLICY
     fields = ((run, 8), (serial, 4), (step, 4), (wave, 4), (item, 4), (attempt, 8))
     return identity + b"".join(v.to_bytes(n, "little") for v, n in fields)
 
 
-def image(*records, cause=0):
-    """A sealed journal written from the stored layout. A record is (op, key):
-    op 0 reserves the key, 1 dispatches it and 3 completes it, closing the key
-    itself or a third element. `cause` ends the last record."""
-    header = b"NOKORUN1" + bytes((1, 0)) + bytes(102)
+def image(*records, cause=0, version=None, frame_size=1088, identity=None, alter=None):
+    """A sealed journal written from the stored layout of odin/runstore. A
+    record is (op, key): op 0 reserves the key, 1 dispatches it and 3 completes
+    it successfully, closing the key itself or a third element. `cause` ends the
+    last record. `version` is by default 5 when a key is in a wave and 4
+    otherwise. `identity` is the header's alone, and `alter(index, body)` changes
+    a record before it is chained and sealed."""
+    bound = records[0][1][:72]
+    if version is None:
+        version = 5 if any(r[1][88:92] != bytes(4) for r in records) else 4
+    header = b"NOKORUN1" + version.to_bytes(2, "little") + frame_size.to_bytes(2, "little")
+    header += bound if identity is None else identity
+    # The budget, then the start, deadline and stall times.
+    header += (32).to_bytes(4, "little") + bytes(8) + (60000).to_bytes(8, "little") + bytes(8)
     previous = hashlib.sha256(header).digest()
     out = header + previous
     for index, (op, k, *closing) in enumerate(records):
         body = bytearray(1042)
-        body[0:72] = k[:72]
+        body[0:72] = bound
         body[72:80] = (index + 1).to_bytes(8, "little")
-        body[80:88] = (index + 2).to_bytes(8, "little")
+        revision = (index + 2).to_bytes(8, "little")
+        body[80:88] = revision
         body[96] = op
-        body[97:201] = k
         if op == 0:
             body[203:307] = k
             body[411:415] = (1).to_bytes(4, "little")
+        else:
+            body[97:201] = k
         if op == 3:
             closed = closing[0] if closing else k
+            body[201] = 1
             body[415:447] = closed[72:104]
+            body[447:455] = revision
             body[455] = 1
+            body[456:460] = (1).to_bytes(4, "little")
+            body[460:492] = hashlib.sha256(b"x").digest()
             body[571:575] = (1).to_bytes(4, "little")
-        if index == len(records) - 1:
+        if index == len(records) - 1 and cause:
+            body[597:669] = bound
+            body[669:677] = revision
             body[677] = cause
+        if alter is not None:
+            alter(index, body)
         frame = b"NOKOREC1" + bytes((1, 0, 0x12, 0x04, 0, 0)) + bytes(body)
         previous = hashlib.sha256(previous + frame).digest()
         out += frame + previous
     seal = b"NOKOEND1" + (len(records) + 1).to_bytes(8, "little") + previous
     return out + seal + hashlib.sha256(seal).digest()
+
+
+def at(index, start, data):
+    """An alter of image() that writes `data` at `start` of one record body."""
+    def alter(number, body):
+        if number == index:
+            body[start:start + len(data)] = data
+    return alter
+
+
+def refused_images(records):
+    """(what, sealed image, the reason it is refused) for histories that are
+    whole journals but not the store's. `records` starts with the literal step."""
+    other_run = (8).to_bytes(8, "little") + DEFINITION + POLICY
+    other_policy = (7).to_bytes(8, "little") + DEFINITION + DEFINITION
+    return [
+        ("a wrong frame size", image(*records, frame_size=1087), "header frame size"),
+        ("a header of another run", image(*records, identity=other_run), "the header names another run"),
+        ("a header of another policy", image(*records, identity=other_policy), "a record of another identity"),
+        ("a reserve that names a key", image(*records, alter=at(0, 97, FIRST)), "reserve names a key"),
+        ("a failed success", image(*records, alter=at(2, 201, b"\x02")), "without a successful completion"),
+        ("a closure of another revision", image(*records, alter=at(2, 447, (9).to_bytes(8, "little"))),
+         "closure of another revision"),
+        ("a success without output", image(*records, alter=at(2, 456, bytes(36))), "without its output"),
+        ("a record after the end", image(*records, alter=at(1, 677, b"\x02")), "after the terminal one"),
+    ]
 
 
 def blob(k, data):
@@ -612,6 +661,22 @@ def crash_cuts(scratch):
         else:
             expect(raised and calls == ["run"] and len(data.cs.failures) == 1,
                    "%s: %r %r %r" % (what, raised, calls, data.cs.failures[:2]))
+    # A whole journal the store would not open is refused for its own reason,
+    # before any resume.
+    for index, (what, journal, reason) in enumerate(refused_images(dispatched)):
+        where = scratch / ("refused%d" % index)
+        where.mkdir(parents=True)
+        calls = []
+        cut_home(data, journal, good, 42, calls)
+        data.cs.failures.clear()
+        raised = False
+        try:
+            data.case_crash(driver, where, sync)
+        except data.cs.Cut:
+            raised = True
+        failures = list(data.cs.failures)
+        expect(raised and calls == ["run"] and len(failures) == 1 and reason in failures[0],
+               "%s: %r %r %r" % (what, raised, calls, failures[:2]))
     # A records caller compares stores only behind a cut that was reached.
     nine = [(0, FIRST), (1, FIRST), (3, FIRST)]
     for serial in range(2, 11):
@@ -683,6 +748,28 @@ def observation(scratch):
             (store / part / name).write_bytes(text)
         got = commands.observe_dispatched(SimpleNamespace(store=store), child, want, seconds=0)
         expect(got is ok, "observation %s: %r" % (what, got))
+    # A plain run has a version one header.
+    store = scratch / "plain"
+    for part, name, text in (("0000000000000007", "journal", image(*alone, version=1)),
+                             ("h-0000000000000007", "binding", b"x")):
+        (store / part).mkdir(parents=True)
+        (store / part / name).write_bytes(text)
+    got = commands.observe_dispatched(SimpleNamespace(store=store), live, one, seconds=0)
+    expect(got is True, "observation of a plain run: %r" % got)
+    # What the store would not open never counts, so nothing is signalled.
+    decoder = commands.journal_decoder()
+    for index, (what, data, reason) in enumerate(refused_images(alone)):
+        store = scratch / ("refused%d" % index)
+        for part, name, text in (("0000000000000007", "journal", data), ("h-0000000000000007", "binding", b"x")):
+            (store / part).mkdir(parents=True)
+            (store / part / name).write_bytes(text)
+        got = commands.observe_dispatched(SimpleNamespace(store=store), live, one, seconds=0)
+        try:
+            commands.replay(decoder, *commands.bound_records(decoder, data))
+            why = "accepted"
+        except decoder.Bad as error:
+            why = str(error)
+        expect(got is False and reason in why, "observation of %s: %r %s" % (what, got, why))
     # The journal below the host folder, and a run without its binding.
     for index, parts in enumerate((("h-0000000000000007/journal", "h-0000000000000007/binding"),
                                    ("0000000000000007/journal",))):
@@ -763,6 +850,117 @@ def cancelled_drivers(scratch):
             if killed:
                 expect(("resume" in resumes) == (mode == "normal"), "%s: resumes %r" % (what, resumes))
             module.cs.failures.clear()
+
+
+# A driver that writes the markers of a case below its root, also in folders
+# that do not exist, and ignores SIGINT. Its programs end with it unless they
+# are asked to last, as programs do that lost their guard.
+MARKING_DRIVER = """
+import json, os, signal, subprocess, sys, time
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+root, markers, lasting = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3] == "1"
+code = "import time; time.sleep(100)" if lasting else "import sys; sys.stdin.read()"
+held = [subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL if lasting else subprocess.PIPE,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=lasting)
+        for _ in range(2)]
+with open(os.path.join(root, "fake.pids"), "w") as out:
+    out.write("%d %d" % (held[0].pid, held[1].pid))
+for name, text in markers.items():
+    path = os.path.join(root, name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".part", "w") as out:
+        out.write(text.replace("LEADER", str(held[0].pid)).replace("CHILD", str(held[1].pid)))
+    os.rename(path + ".part", path)
+time.sleep(100)
+"""
+
+
+def ended(commands, pids, seconds=10):
+    """Waits for processes to end without signalling any."""
+    end = time.monotonic() + seconds
+    while any(commands.alive(p) for p in pids):
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def remaining_drivers(scratch):
+    """The workflow, container and plugin cases that start a driver: a missing
+    marker, a timeout and a held pipe each leave a reaped driver, closed pipes
+    and no program."""
+    children = load("command_driver_children", "tests/command_steps/children.py")
+    calls = load("call_drivers", "tests/workflow_calls/check.py")
+    boxes = load("container_drivers", "tests/container_steps/check.py")
+    plugins = load("plugin_drivers", "tests/plugin_steps/check.py")
+    state = "home/.noko/plugins/state/"
+    # name, module, case, the markers, whether its programs outlive the driver
+    rows = [
+        ("workflow cancel", calls, lambda w: calls.case_cancel("fake", w), {"pids": "LEADER CHILD LEADER"}, False),
+        ("container stop", boxes, lambda w: boxes.case_stopping("fake", w, "cancel"),
+         {"bin/boxes/held": "LEADER"}, False),
+        ("plugin drift", plugins, lambda w: plugins.case_drift_live("fake", w),
+         {state + "wait/pids": "LEADER\n", state + "wait/started": ""}, False),
+        ("plugin stop", plugins, lambda w: plugins.case_stopping("fake", w, "cancel"),
+         {state + "demo/pids": "LEADER CHILD\n"}, False),
+        ("lost guard", plugins, lambda w: plugins.case_guard_killed("fake", w),
+         {state + "demo/pids": "LEADER CHILD\n"}, True),
+    ]
+    real = subprocess.Popen
+    for index, (name, module, case, markers, lasting) in enumerate(rows):
+        harness = module.cs
+        for mode in ("missing", "timeout", "held"):
+            what = "%s, %s" % (name, mode)
+            where = scratch / ("%d-%s" % (index, mode))
+            where.mkdir(parents=True)
+            written = {} if mode == "missing" else markers
+            seconds = 10 if mode == "missing" else 60
+            harness.MARKER_SECONDS = boxes.GUEST_SECONDS = plugins.PIDS_SECONDS = seconds
+            module.TIMEOUT = 1
+            harness.reap = lambda child: children.reap(child, grace=1)
+            harness.Home.call = lambda home, verb, *args, env=None: subprocess.CompletedProcess([], 0, "{}", "")
+            keep_alive = "1" if lasting and written else "0"
+            harness.Home.argv = lambda home, verb, args, written=written, keep_alive=keep_alive: [
+                sys.executable, "-B", "-c", MARKING_DRIVER, str(home.root), json.dumps(written), keep_alive]
+            harness.failures.clear()
+            started, raised = [], None
+            with contextlib.ExitStack() as owned:
+
+                def keep(argv, *args, **keywords):
+                    if MARKING_DRIVER not in argv:
+                        return real(argv, *args, **keywords)
+                    if mode == "held":
+                        child, _ = shared_output(owned, children, argv, real, True, **keywords)
+                    else:
+                        child = real(argv, **keywords)
+                        owned.callback(finish, children, child)
+                    started.append(child)
+                    return child
+
+                subprocess.Popen = keep
+                try:
+                    case(where)
+                except (RuntimeError, subprocess.TimeoutExpired) as error:
+                    raised = error
+                finally:
+                    subprocess.Popen = real
+                # Observed before any fallback can hide a survivor.
+                recorded = [int(x) for path in where.glob("*/fake.pids") for x in path.read_text().split()]
+                gone = len(recorded) == 2 and ended(harness, recorded)
+                for pid in recorded:
+                    if harness.alive(pid):
+                        os.kill(pid, signal.SIGKILL)
+                expect(gone, "%s: a program survives %r" % (what, recorded))
+                expect(len(started) == 1, "%s: %d drivers" % (what, len(started)))
+                for child in started:
+                    expect(child.returncode is not None, what + ": the driver survives")
+                    expect(child.stdout.closed and child.stderr.closed, what + ": the pipes stay open")
+            if mode == "missing":
+                expect(isinstance(raised, RuntimeError) and str(raised).startswith("no "),
+                       "%s: the failure is %r" % (what, raised))
+            else:
+                expect(isinstance(raised, subprocess.TimeoutExpired), "%s: the failure is %r" % (what, raised))
+            harness.failures.clear()
 
 
 class Meter:
@@ -896,15 +1094,22 @@ def pooled_pure(scratch):
 
 
 def pooled_controls(scratch, part):
-    """main() of one mutation suite, with its stage and checks replaced."""
+    """main() of one mutation suite, with its stage and checks replaced. The
+    controls have the suite's own tuple shape."""
     module = load(part + "_jobs", "tests/%s/mutations.py" % part)
     module.cm.claim_work = Path
 
     def stage(work, name):
         copy = work / name
         copy.mkdir(parents=True)
-        (copy / "f").write_text("old\n")
+        (copy / "f").write_text("old\nother\n")
         return copy
+
+    def control(i, check):
+        # The plugin suite lists several edits in one control.
+        if part == "plugin_steps":
+            return ("M%d" % i, "f", [("old", "new"), ("other", "more")], check, "reason")
+        return ("M%d" % i, "f", "old", "new", check, "reason")
 
     module.stage = stage
     for mode in ("caught", "survivor", "raising"):
@@ -912,17 +1117,21 @@ def pooled_controls(scratch, part):
         meter = Meter()
 
         def check(copy, mode=mode, meter=meter):
-            edited = "new" in (copy / "f").read_text()
+            text = (copy / "f").read_text()
+            # Every edit of the control, or none.
+            edited = "new" in text and ("more" in text or part != "plugin_steps")
             if not edited:
                 meter.run(copy.name)
             if mode == "raising" and copy.name in ("m1", "m2"):
                 if copy.name == "m1":
                     time.sleep(0.2)
                 raise KeyError(copy.name)
-            survives = mode == "survivor" and copy.name == "m3"
+            survives = mode == "survivor" and copy.name in ("m2", "m3")
+            if edited and survives and copy.name == "m2":
+                time.sleep(0.2)
             return (1, "reason") if edited and not survives else (0, "")
 
-        module.CONTROLS = [("M%d" % i, "f", "old", "new", check, "reason") for i in range(1, 5)]
+        module.CONTROLS = [control(i, check) for i in range(1, 5)]
         argv, raised, code = sys.argv, None, None
         sys.argv = ["mutations.py", str(work)]
         output = io.StringIO()
@@ -941,8 +1150,9 @@ def pooled_controls(scratch, part):
             expect(raised is not None and raised.args == ("m1",), "%s: %r" % (what, raised))
         else:
             expect(code == (1 if mode == "survivor" else 0), "%s: exit %r" % (what, code))
-            expect(("FAIL M3: not caught" in output.getvalue()) == (mode == "survivor"),
-                   what + ": the returned problem")
+            failed = [line.split(":")[0] for line in output.getvalue().splitlines() if line.startswith("FAIL ")]
+            expect(failed == (["FAIL M2", "FAIL M3"] if mode == "survivor" else []),
+                   "%s: the returned problems %r" % (what, failed))
 
 
 def pooled_sites(scratch):
@@ -950,7 +1160,9 @@ def pooled_sites(scratch):
     for name, part, count, first, second, third in (
             ("data_jobs", "data_steps", 13, "case_values", "case_branch", "case_gather"),
             ("dynamic_jobs", "dynamic_fanout", 32, "case_values", "case_forms", "case_empty"),
-            ("call_jobs", "workflow_calls", 25, "case_values", "case_object", "case_wave")):
+            ("call_jobs", "workflow_calls", 25, "case_values", "case_object", "case_wave"),
+            ("container_jobs", "container_steps", 30, "case_values", "case_arguments", "case_fanout"),
+            ("plugin_jobs", "plugin_steps", 17, "case_value", "case_limits", "case_failures")):
         pooled_cases(scratch, name, "tests/%s/check.py" % part, count, first, second, third)
         pooled_controls(scratch / part, part)
 
@@ -960,7 +1172,9 @@ POOLED = ["tests/command_steps/check.py", "tests/git_steps/check.py", "tests/git
           "tests/state_steps/check.py", "tests/otlp_traces/check.py",
           "tests/data_steps/check.py", "tests/data_steps/mutations.py",
           "tests/dynamic_fanout/check.py", "tests/dynamic_fanout/mutations.py",
-          "tests/workflow_calls/check.py", "tests/workflow_calls/mutations.py"]
+          "tests/workflow_calls/check.py", "tests/workflow_calls/mutations.py",
+          "tests/container_steps/check.py", "tests/container_steps/mutations.py",
+          "tests/plugin_steps/check.py", "tests/plugin_steps/mutations.py"]
 
 
 def jobs():
@@ -1031,6 +1245,7 @@ def main():
     crash_cuts(scratch / "cuts")
     observation(scratch / "observed")
     cancelled_drivers(scratch / "cancelled")
+    remaining_drivers(scratch / "drivers")
     (scratch / "jobs" / "pure").mkdir(parents=True)
     pooled_sites(scratch / "jobs")
     for failure in FAILURES:

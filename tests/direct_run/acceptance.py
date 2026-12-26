@@ -4,7 +4,10 @@ Usage: python3 -B tests/direct_run/acceptance.py SCRATCH DEBUG_BINARY SPEED_BINA
 
 SCRATCH is a private directory the caller owns and removes. Catalog workflows
 enter through the real catalog CLI. The only agent is the offline fixture.
+The fixture and the ownership of an interrupted run are checked first, without
+a binary under test.
 """
+import contextlib
 import json
 import os
 import shlex
@@ -14,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -23,9 +27,155 @@ sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from fixture_fds import fd_env, fixture_fds  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(ROOT / "tests" / "command_steps"))
+from children import reap  # noqa: E402
 
 REQUEST_KEY = "%032x"
-MODEL = "claude-sonnet-5-6"
+# A name no provider has: the checks only compare it.
+MODEL = "fixture-model-direct"
+# Seconds a started fixture has to end once its driver is gone.
+EXIT_SECONDS = 5
+
+
+def complete_starts(record):
+    """Every complete record of the ledger below `record`. A line that is still
+    being written is none."""
+    ledger = record / "ledger"
+    if not ledger.exists():
+        return []
+    return [json.loads(line) for line in ledger.read_bytes().split(b"\n")[:-1] if line]
+
+
+def pids_of(starts):
+    return [s["pid"] for s in starts if type(s.get("pid")) is int and s["pid"] > 1]
+
+
+def running(pid):
+    """Whether a process answers to `pid`. It may be another one by now, so this
+    is an observation and no authority to signal it."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def lingering(pids, seconds):
+    """Those of `pids` that still answer after `seconds`. Signals nothing."""
+    left, end = list(pids), time.monotonic() + seconds
+    while True:
+        left = [pid for pid in left if running(pid)]
+        if not left or time.monotonic() >= end:
+            return tuple(left)
+        time.sleep(0.02)
+
+
+def cleanup_failed(problem, passed):
+    """A failed cleanup fails a case that passed and replaces no other failure."""
+    if passed:
+        raise AssertionError(problem)
+    print("FAIL " + problem, flush=True)
+
+
+class Cleanup:
+    """What one launch left behind. The caller owns it, so it is there after an
+    exception. What was never observed is a failure."""
+
+    def __init__(self):
+        self.reaped = self.closed = False
+        self.starts, self.error = [], None
+        # Fixtures of this launch alive after the grace period and before any
+        # fallback, and those still alive after it. None is not observed.
+        self.survivors = self.remaining = None
+
+    def problem(self):
+        if self.survivors is None or self.remaining is None:
+            return "no exit evidence: %r" % (self.error,)
+        if not self.reaped or not self.closed:
+            return "driver reaped %r, pipes closed %r" % (self.reaped, self.closed)
+        if self.survivors:
+            return "fixtures outlived the driver %r, after the stop %r" % (self.survivors, self.remaining)
+        return None
+
+
+class Launches:
+    """The owner of a record directory, as driven() uses it. `record` is that
+    directory and spawn(argv) starts one driver."""
+
+    exit_seconds = EXIT_SECONDS
+
+    def starts(self):
+        return complete_starts(self.record)
+
+    def new_launch(self):
+        """A name the fixtures of the next launch read when they start."""
+        token = uuid.uuid4().hex
+        (self.record / "launch").write_text(token)
+        return token
+
+    def stop_launch(self, token):
+        """Asks the holding fixtures of that launch alone to end."""
+        (self.record / ("stop-" + token)).write_text("")
+
+    def ready(self, child):
+        pass
+
+
+def retire(fx, child, before, token, seconds, result):
+    """Bounded cleanup of one launch. Only the driver is signalled, through its
+    handle. Only the records this launch added are looked at."""
+    try:
+        if child is None:
+            result.reaped = result.closed = True
+        else:
+            result.reaped = reap(child, grace=seconds)
+            result.closed = all(p is None or p.closed for p in (child.stdin, child.stdout, child.stderr))
+        result.starts = fx.starts()[before:]
+        pids = pids_of(result.starts)
+        if len(pids) != len(result.starts):
+            result.error = "a start names no process %r" % result.starts
+            return
+        result.survivors = lingering(pids, fx.exit_seconds)
+        if result.survivors:
+            fx.stop_launch(token)
+        # The stopped fixtures get the whole grace, whatever a control waits above.
+        result.remaining = lingering(result.survivors, EXIT_SECONDS)
+    except Exception as error:
+        result.error = error
+
+
+def driven(fx, argv, body, seconds, result=None):
+    """body(child, starts before) over a driver that is owned from its start."""
+    result = Cleanup() if result is None else result
+    before = len(fx.starts())
+    token = fx.new_launch()
+    child, passed = None, False
+    try:
+        child = fx.spawn(argv)
+        fx.ready(child)
+        value = body(child, before)
+        passed = True
+    finally:
+        retire(fx, child, before, token, seconds, result)
+        problem = result.problem()
+        if problem:
+            cleanup_failed(problem, passed)
+    return value
+
+
+def completed(fx, argv, seconds, result=None):
+    """A launch that ends by itself."""
+    def body(child, _):
+        out, err = child.communicate(timeout=seconds)
+        return subprocess.CompletedProcess(child.args, child.returncode, out, err)
+
+    return driven(fx, argv, body, seconds, result)
+
+
+def one_start(starts):
+    assert len(starts) == 1 and len(pids_of(starts)) == 1, ("not exactly one fixture start", starts)
 
 
 def literal(node, text):
@@ -58,9 +208,10 @@ AGENT = workflow("agent", [literal("seed", "SENTINEL-ENTRY"), ASK], [step("a", "
                  [local("a", "q")])
 
 
-class Fixture:
+class Fixture(Launches):
     def __init__(self, binary, job, stack):
         self.binary, self.job, self.requests, self.run_id = binary, job, 0, 0
+        self.record = job / "record"
         job.chmod(0o700)
         for name in ("config", "store", "project", "cwd", "home", "tmp", "receipts", "durable", "record", "work",
                      "agent-home"):
@@ -83,9 +234,8 @@ class Fixture:
         self.claude.chmod(0o700)
         self.heads = {}
 
-    def process(self, argv):
-        return subprocess.run([self.binary, *argv], cwd=self.job / "cwd", env=self.env, pass_fds=self.fds,
-                              stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    def process(self, argv, result=None):
+        return completed(self, argv, 60, result)
 
     def spawn(self, argv):
         return subprocess.Popen([self.binary, *argv], cwd=self.job / "cwd", env=self.env, pass_fds=self.fds,
@@ -131,10 +281,6 @@ class Fixture:
                 "--target-expected", target_expected or self.heads[target],
                 "--store", str(self.job / "receipts"), "--run-id", run or self.next_run(),
                 "--timeout-ms", timeout, "--max-steps", "8", *extra]
-
-    def starts(self):
-        ledger = self.job / "record" / "ledger"
-        return [json.loads(line) for line in ledger.read_text().splitlines()] if ledger.exists() else []
 
     def rows(self):
         database = self.job / "receipts" / "callstep-v1.sqlite"
@@ -198,29 +344,35 @@ def standalone_and_durable(fx):
 
     mode = fx.job / "record" / "mode"
     mode.write_text("hold")
+    before = len(fx.starts())
     done = fx.process(["run", "agent.json", "--timeout-ms", "2000", *fx.grant(model=True)])
     assert done.returncode != 0 and done.stdout == b"", done
+    one_start(fx.starts()[before:])
+    before = len(fx.starts())
     done = fx.process(["run", "agent.json", *fx.durable(), "--timeout-ms", "3000", *fx.grant(model=True)])
     assert done.returncode == 124, done
+    one_start(fx.starts()[before:])
     interrupted(fx, ["run", "agent.json", *fx.durable(), *fx.grant(model=True)])
     mode.unlink()
 
 
-def interrupted(fx, argv):
-    count = len(fx.starts())
-    child = fx.spawn(argv)
-    try:
-        deadline = time.monotonic() + 30
-        while len(fx.starts()) == count and time.monotonic() < deadline and child.poll() is None:
+def interrupted(fx, argv, seconds=30, result=None):
+    """SIGINT once this launch has recorded its one fixture."""
+    def body(child, before):
+        deadline = time.monotonic() + seconds
+        while True:
+            current = fx.starts()[before:]
+            if current or child.poll() is not None or time.monotonic() >= deadline:
+                break
             time.sleep(0.02)
-        assert len(fx.starts()) == count + 1, "the fixture never started"
+        one_start(current)
         child.send_signal(signal.SIGINT)
-        out, err = child.communicate(timeout=30)
-    finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait()
-    assert child.returncode == 130, (argv, child.returncode, out, err)
+        out, err = child.communicate(timeout=seconds)
+        assert fx.starts()[before:] == current, ("the launch started again", fx.starts()[before:])
+        return child.returncode, out, err
+
+    code, out, err = driven(fx, argv, body, seconds, result)
+    assert code == 130, (argv, code, out, err)
     return out, err
 
 
@@ -318,7 +470,9 @@ def calls(fx):
     mode = fx.job / "record" / "mode"
     mode.write_text("hold")
     run = fx.next_run()
+    before = len(fx.starts())
     reported(fx, fx.call("agent", *fx.grant(), run=run, timeout="3000"), 124, "timed_out", None)
+    one_start(fx.starts()[before:])
     # The spent run ID stays closed and a new one recovers.
     mode.unlink()
     fx.refused(fx.call("agent", *fx.grant(), run=run), 1)
@@ -328,12 +482,252 @@ def calls(fx):
     out, _ = interrupted(fx, fx.call("agent", *fx.grant(), run=run))
     assert json.loads(out) == {"output": None, "sessionId": run, "status": "cancelled"}, out
     mode.unlink()
-    for entry in fx.starts():
-        try:
-            os.kill(entry["pid"], 0)
-        except ProcessLookupError:
-            continue
-        raise AssertionError(("a child survived", entry["pid"]))
+
+
+def echoed(output):
+    """The model of the init record and the models of the usage record."""
+    events = [json.loads(line) for line in output.splitlines()]
+    init = [e["model"] for e in events if e["type"] == "system"]
+    usage = [list(e["modelUsage"]) for e in events if e["type"] == "result"]
+    return init, usage
+
+
+def require_echo(output, model):
+    assert echoed(output) == ([model], [[model]]), ("the fixture echoes another model", model, echoed(output))
+
+
+def rejected(check):
+    try:
+        check()
+    except AssertionError:
+        return True
+    return False
+
+
+PROMPT = json.dumps({"message": {"content": [{"type": "text", "text": "control"}]}}) + "\n"
+
+
+def echo_controls(scratch):
+    """Two selections, each read back from both records; a mismatch in either
+    one is refused."""
+    record = Path(tempfile.mkdtemp(prefix="echo.", dir=scratch))
+    for model in ("synthetic-model-one", "synthetic-model-two"):
+        done = subprocess.run([sys.executable, "-IB", str(HERE / "fake_claude.py"), str(record), "--model", model],
+                              input=PROMPT.encode(), capture_output=True, timeout=60)
+        assert done.returncode == 0, done
+        require_echo(done.stdout, model)
+        for kind, field, wrong in (("system", "model", "other"), ("result", "modelUsage", {"other": {}})):
+            events = [json.loads(line) for line in done.stdout.splitlines()]
+            next(e for e in events if e["type"] == kind)[field] = wrong
+            changed = "\n".join(json.dumps(e) for e in events)
+            assert rejected(lambda: require_echo(changed, model)), ("a mismatched echo passes", kind)
+
+
+# A driver for the ownership controls. It starts `count` real fixtures and then
+# holds until it is signalled, or ends with status `finish` once they have.
+# "detached" puts a process between, which outlives the driver, so the fixture
+# does not end with it. "foreign" records a process nobody here started.
+CONTROL_DRIVER = """
+import json, os, signal, subprocess, sys, time
+fake, record, count, finish, how, prompt = sys.argv[1:7]
+signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
+quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+between = ("import subprocess, sys; subprocess.run([sys.executable, '-IB', sys.argv[1], sys.argv[2]], "
+           "input=sys.argv[3].encode(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)")
+children = []
+for _ in range(int(count)):
+    if how == "detached":
+        subprocess.Popen([sys.executable, "-IB", "-c", between, fake, record, prompt], stdin=subprocess.DEVNULL,
+                         **quiet)
+        continue
+    child = subprocess.Popen([sys.executable, "-IB", fake, record], stdin=subprocess.PIPE, **quiet)
+    child.stdin.write(prompt.encode())
+    child.stdin.close()
+    children.append(child)
+if how.startswith("foreign:"):
+    with open(os.path.join(record, "ledger"), "a") as out:
+        out.write(json.dumps({"prompt": "foreign", "argv": [], "pid": int(how[8:])}) + "\\n")
+if finish:
+    for child in children:
+        child.wait(timeout=60)
+    sys.exit(int(finish))
+time.sleep(100)
+"""
+# A process id no system gives out here. The recorder answers for it as a live
+# process of somebody else, so no real process stands in for a reused number.
+SIMULATED = 1 << 30
+SLEEPER = [sys.executable, "-IB", "-c", "import time; time.sleep(100)"]
+
+
+@contextlib.contextmanager
+def recorded_signals():
+    sent, real = [], os.kill
+
+    def kill(pid, number):
+        sent.append((pid, number))
+        if pid != SIMULATED:
+            real(pid, number)
+
+    os.kill = kill
+    try:
+        yield sent
+    finally:
+        os.kill = real
+
+
+def refuse_wait(child):
+    """Makes reap() fail for `child`. Returns the real wait for the control."""
+    real = child.wait
+
+    def never(*_, timeout=None, **__):
+        raise subprocess.TimeoutExpired("control", timeout)
+
+    child.wait = child.communicate = never
+    return real
+
+
+class Control(Launches):
+    """One launch of CONTROL_DRIVER. With `held` the control starts a second
+    writer of the driver's output pipe and owns it itself."""
+
+    def __init__(self, record, owned, count=1, finish="", how="child", held=False, abort=None, broken=None,
+                 exit_seconds=EXIT_SECONDS):
+        self.record, self.owned, self.count, self.finish, self.how = record, owned, count, finish, how
+        self.held, self.abort, self.broken, self.exit_seconds = held, abort, broken, exit_seconds
+        self.child = self.writer = self.reader = self.end = self.real_wait = None
+        self.writer_wait = None
+
+    def spawn(self, argv):
+        output = subprocess.PIPE
+        if self.held:
+            read, write = os.pipe()
+            self.reader = self.owned.enter_context(os.fdopen(read, "rb"))
+            self.end = output = self.owned.enter_context(os.fdopen(write, "wb"))
+            self.writer = subprocess.Popen(SLEEPER, stdin=subprocess.DEVNULL, stdout=output,
+                                           stderr=subprocess.DEVNULL)
+            self.owned.callback(reap, self.writer, 30)
+            if self.broken == "writer":
+                self.writer_wait = refuse_wait(self.writer)
+        if self.broken == "spawn":
+            raise KeyError("spawn")
+        self.child = subprocess.Popen(
+            [sys.executable, "-IB", "-c", CONTROL_DRIVER, str(HERE / "fake_claude.py"), str(self.record),
+             str(self.count), self.finish, self.how, PROMPT],
+            stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.PIPE)
+        self.owned.callback(reap, self.child, 30)
+        if self.held:
+            self.end.close()
+            self.child.stdout = self.reader
+        if self.broken == "driver":
+            self.real_wait = refuse_wait(self.child)
+        if self.abort:
+            def send(number, real=self.child.send_signal):
+                # reap() kills through the same call.
+                if number == signal.SIGINT:
+                    raise self.abort
+                real(number)
+            self.child.send_signal = send
+        return self.child
+
+    def ready(self, child):
+        # Every record of this launch exists before the body looks, so what it
+        # finds does not depend on the speed of the fixtures.
+        expected = 1 + self.count + (1 if self.how.startswith("foreign:") else 0)
+        deadline = time.monotonic() + 60
+        while len(self.starts()) < expected and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if self.broken == "ready":
+            raise KeyError("ready")
+
+
+def verdict(result, raised, failure, reason, writer_reaped):
+    """Why a control row fails, or None. The one judge of every row."""
+    if failure is None:
+        if raised is not None:
+            return "raised %r" % raised
+    elif not isinstance(raised, failure) or reason not in str(raised):
+        return "not the intended failure: %r" % raised
+    if not writer_reaped:
+        return "the writer was not reaped"
+    return result.problem()
+
+
+# name, how it is run, the Control, the failure and its text, why it is refused
+FOREIGN = "foreign:%d" % SIMULATED
+ROWS = [
+    ("a prior record", "interrupted", {}, None, "", None),
+    ("no current record", "interrupted", {"count": 0}, AssertionError, "not exactly one fixture start", None),
+    ("two current records", "interrupted", {"count": 2}, AssertionError, "not exactly one fixture start", None),
+    ("an abort after the start", "interrupted", {"abort": KeyError("abort")}, KeyError, "abort", None),
+    ("a failed readiness wait", "interrupted", {"broken": "ready"}, KeyError, "ready", None),
+    ("a held pipe", "interrupted", {"held": True}, subprocess.TimeoutExpired, "", None),
+    ("a failed start after the writer", "interrupted", {"count": 0, "held": True, "broken": "spawn"}, KeyError,
+     "spawn", None),
+    ("a completed launch", "completed", {"finish": "0"}, None, "", None),
+    ("a nonzero exit", "completed", {"finish": "7"}, None, "", None),
+    ("a timeout", "completed", {"count": 0}, subprocess.TimeoutExpired, "", None),
+    ("a survivor the fallback ends", "interrupted",
+     {"how": "detached", "abort": KeyError("abort"), "exit_seconds": 1}, KeyError, "abort", "outlived"),
+    ("a live process nobody owns", "completed", {"count": 0, "how": FOREIGN, "finish": "0", "exit_seconds": 1},
+     AssertionError, "outlived", "outlived"),
+    ("a driver that is not reaped", "interrupted", {"abort": KeyError("abort"), "broken": "driver"}, KeyError,
+     "abort", "driver reaped False"),
+    ("a writer that is not reaped", "interrupted", {"held": True, "broken": "writer"}, subprocess.TimeoutExpired,
+     "", "writer was not reaped"),
+]
+
+
+def ownership_controls(scratch):
+    """Each row ends in bounded time. An accepted one has its driver reaped, its
+    pipes closed and no fixture left before any fallback. The earlier record of
+    every row names a live process, which is never looked at or signalled."""
+    for name, mode, options, failure, reason, refused in ROWS:
+        record = Path(tempfile.mkdtemp(prefix="own.", dir=scratch))
+        if "finish" not in options:
+            (record / "mode").write_text("hold")
+        prior = json.dumps({"prompt": "prior", "argv": [], "pid": SIMULATED}) + "\n"
+        # A line another writer has not finished is no record.
+        cut = options.get("count", 1) == 0 and options.get("how", "child") == "child"
+        (record / "ledger").write_text(prior + ('{"prompt": "cut' if cut else ""))
+        result, raised, began = Cleanup(), None, time.monotonic()
+        with contextlib.ExitStack() as owned, recorded_signals() as sent:
+            fx = Control(record, owned, **options)
+            seconds = 5 if options.get("count", 1) else 2
+            try:
+                if mode == "completed":
+                    done = completed(fx, ["control"], 60 if options.get("finish") else 2, result)
+                    assert done.returncode == int(options["finish"]), (name, done)
+                else:
+                    interrupted(fx, ["control"], seconds, result)
+            except (AssertionError, KeyError, subprocess.TimeoutExpired) as error:
+                raised = error
+            writer_reaped = True
+            if fx.writer is not None:
+                # It stays alive through the drain, or the timeout proves nothing.
+                assert fx.writer.poll() is None, (name, "the writer ended by itself")
+                writer_reaped = reap(fx.writer, grace=5)
+                if fx.writer_wait:
+                    fx.writer_wait(timeout=60)
+                assert fx.writer.returncode is not None or not writer_reaped, (name, "writer handle")
+            if fx.real_wait:
+                fx.real_wait(timeout=60)
+            owned_pids = {p.pid for p in (fx.child, fx.writer) if p is not None}
+        assert time.monotonic() - began < 90, (name, "unbounded")
+        why = verdict(result, raised, failure, reason, writer_reaped)
+        if refused is None:
+            assert why is None, (name, why)
+        else:
+            assert why is not None and refused in why, (name, "accepted", why)
+        assert all(handle is None or handle.closed for handle in (fx.reader, fx.end)), (name, "open pipe")
+        assert all(pid != SIMULATED or number == 0 for pid, number in sent), (name, "signalled", sent)
+        assert all(number == 0 or pid in owned_pids for pid, number in sent), (name, "signalled", sent)
+        if options.get("how") == FOREIGN:
+            assert result.survivors == result.remaining == (SIMULATED,), (name, result.survivors, result.remaining)
+        else:
+            assert (SIMULATED, 0) not in sent, (name, "an earlier record was looked at")
+            # The final state, after any fallback.
+            assert result.remaining == (), (name, result.remaining)
+            assert not lingering(pids_of(fx.starts()[1:]), 0), (name, "a fixture is left", fx.starts())
 
 
 def verify(label, binary, scratch):
@@ -361,6 +755,8 @@ def main(argv):
         raise SystemExit(__doc__)
     scratch, debug, speed = (Path(a).resolve(strict=True) if a else "" for a in argv[1:])
     assert debug != speed, "the debug and speed binaries must differ"
+    echo_controls(scratch)
+    ownership_controls(scratch)
     for label, binary in check_modes.given((("debug", debug), ("speed", speed))):
         verify(label, binary, scratch)
 

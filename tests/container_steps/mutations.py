@@ -6,9 +6,10 @@ import importlib.util
 from pathlib import Path
 import shutil
 import sys
-from concurrent.futures import ThreadPoolExecutor
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tests" / "command_steps"))
+from children import run_jobs  # noqa: E402
 
 # The helpers of the command controls.
 _spec = importlib.util.spec_from_file_location("command_mutations", ROOT / "tests" / "command_steps" / "mutations.py")
@@ -89,7 +90,8 @@ CONTROLS = [
     ("M8 an unconfirmed removal is an engine failure", OUTCOME,
      "if !removed {return .Lost}", "if !removed {return .Engine_Failed}", replay, "outcome"),
     ("M9 a removal without its runner", HOST,
-     "s.container.pins[i].runner = resolved", "if images {s.container.pins[i].runner = resolved}",
+     "if !container_pin_runner(s, out, i, target.runner) {return false}",
+     "if images {if !container_pin_runner(s, out, i, target.runner) {return false}}",
      case("settle_only"), "settled without what a start needs"),
 ]
 
@@ -117,8 +119,7 @@ def main():
         shutil.rmtree(copy, ignore_errors=True)
         return None
 
-    with ThreadPoolExecutor(3) as pool:
-        problems = [p for p in pool.map(control, enumerate(CONTROLS, 1)) if p]
+    problems = [p for p in run_jobs(control, enumerate(CONTROLS, 1)) if p]
     for p in problems:
         print("FAIL " + p)
     print("container_steps mutations: %d controls, %d failures" % (len(CONTROLS), len(problems)))

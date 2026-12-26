@@ -303,17 +303,14 @@ def case_cancel(binary, scratch):
     # Ignores TERM, so the child commits its end only after the group is killed.
     t.define(chain("slow", [literal("v", "x"), command("c", t.h.recorder("stubborn", pids, output="stdout"))]))
     child = spawn(t, chain("t", [literal("s", "x"), call("w", "slow", inputAs="none")]), grant=True)
-    try:
-        started = [int(x) for x in cs.wait_file(pids).split()]
+    started = []
+    with cs.owned_driver(child, started, lambda: cs.marked_pids(pids), "no process of the child is left"):
+        started.extend(cs.wait_pids(cs.marked_pids, pids))
         child.send_signal(signal.SIGINT)
         out, err = child.communicate(timeout=TIMEOUT)
-    finally:
-        if child.poll() is None:
-            child.kill()
     done = subprocess.CompletedProcess([], child.returncode, out, err)
     expect(done.returncode == 130 and cause(done) == "cancelled", "the root is cancelled " + describe(done))
     expect([r.get("status") for r in rows(done)] == ["cancelled"], "the child row is cancelled %r" % rows(done))
-    expect(cs.group_gone(started[:2]), "no process of the child is left")
 
 
 def case_timeout(binary, scratch):

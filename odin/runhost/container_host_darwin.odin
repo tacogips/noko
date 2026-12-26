@@ -226,6 +226,15 @@ container_engine :: proc(s: ^Session, node: int) -> crun.Engine {
 	}
 }
 
+// Pins the trusted form of one resolved runner for a plan node.
+@(private)
+container_pin_runner :: proc(s: ^Session, out: ^Report, node: int, runner: string) -> bool {
+	resolved, reason := crun.trusted_runner(runner, s.a)
+	if reason != .None {return container_refuse(s, out, node, engine_reason_word(reason))}
+	s.container.pins[node].runner = resolved
+	return true
+}
+
 // The checks of section 10. With images a start may follow, so everything is
 // checked. Without images only what a removal needs is prepared: an unset
 // secret, a full disk or a missing image must not keep a leftover alive.
@@ -272,9 +281,7 @@ container_preflight :: proc(s: ^Session, out: ^Report, images: bool) -> bool {
 		target, reason := cli.step_target({view.profile, view.runtime, view.image}, s.a)
 		if reason != .None {return container_refuse(s, out, i, step_reason_word(reason))}
 		targets[i] = target
-		resolved, trusted := crun.trusted_runner(target.runner, s.a)
-		if !trusted {return container_refuse(s, out, i, engine_reason_word(.Runner_Untrusted))}
-		s.container.pins[i].runner = resolved
+		if !container_pin_runner(s, out, i, target.runner) {return false}
 	}
 	if images {
 		home := posix.getenv("HOME")

@@ -129,7 +129,11 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  result.revision, result.digest = summary.revision, summary.digest
  result.status.phase = .Sync
  candidate_pin: Window_Pin
- if reason = prepare_pending(dir, fd, owner.root_device, owner.root_uid, header, summary, cancel, cancel_ctx, pin_out = &candidate_pin); reason != .None {
+ // The facts of the live cursor also cover the prefix of the candidate. They
+ // are the ones the selection above matched against the selected image.
+ prior: Maybe(Verified_Tail)
+ if tail, have := known.?; have && tail.summary == selected && tail.pin == pin {prior = tail}
+ if reason = prepare_pending(dir, fd, owner.root_device, owner.root_uid, header, summary, cancel, cancel_ctx, pin_out = &candidate_pin, prior = prior); reason != .None {
   if reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
   result.status.reason = reason; return
  }

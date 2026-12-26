@@ -275,17 +275,26 @@ a_refused_fixture_releases_its_rows :: proc(t: ^testing.T) {
 	testing.expect(t, succeeded, "the fixture loads once every allocation passes")
 }
 
+// `data` grows with its own allocator, never with the export's, so the export
+// fault sweep cannot fail a capture.
 Capture :: struct {
 	calls: int,
 	data:  [dynamic]u8,
 	fail:  bool,
 }
 
+// Takes the whole slice or nothing: a refused growth keeps the earlier bytes.
 capture_write :: proc(ctx: rawptr, data: []u8) -> bool {
 	c := (^Capture)(ctx)
 	c.calls += 1
 	if c.fail {return false}
-	append(&c.data, ..data)
+	before := len(c.data)
+	if reserve(&c.data, before + len(data)) != nil {return false}
+	added, err := append(&c.data, ..data)
+	if err != nil || added != len(data) {
+		resize(&c.data, before)
+		return false
+	}
 	return true
 }
 
@@ -420,6 +429,38 @@ write_failure_is_reported_after_one_call :: proc(t: ^testing.T) {
 	w := Capture{fail = true}
 	defer delete(w.data)
 	testing.expect(t, export(c.store, c.id, &w, context.allocator) == .Write_Failed && w.calls == 1)
+}
+
+// The capture cannot grow, empty or already holding bytes: the export reports
+// the failed write and the earlier bytes stay as they were.
+@(test)
+a_refused_capture_growth_fails_the_write :: proc(t: ^testing.T) {
+	f, ok := load_fixture(t)
+	defer free_fixture(&f)
+	if !ok {return}
+	c, found := fixture_case(t, &f, "literal")
+	if !found || !testing.expect(t, len(c.expected) > 0) {return}
+	for prior in ([]string{"", "kept"}) {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, runtime.heap_allocator())
+		fail := Failing{backing = mem.tracking_allocator(&track)}
+		w := Capture{}
+		made: mem.Allocator_Error
+		// Full to its capacity, so that any byte more needs growth.
+		w.data, made = make([dynamic]u8, len(prior), len(prior), mem.Allocator{procedure = failing_proc, data = &fail})
+		if testing.expect(t, made == nil) {
+			copy(w.data[:], prior)
+			fail.count, fail.fail_at = 0, 1
+			out := export(c.store, c.id, &w, context.allocator)
+			testing.expectf(t, out == .Write_Failed && w.calls == 1, "%q: outcome %v calls %d", prior, out, w.calls)
+			testing.expectf(t, fail.count == 1, "%q: %d growth attempts", prior, fail.count)
+			testing.expectf(t, string(w.data[:]) == prior, "%q: the capture changed", prior)
+		}
+		delete(w.data)
+		leaked, bad := len(track.allocation_map), len(track.bad_free_array)
+		mem.tracking_allocator_destroy(&track)
+		testing.expectf(t, leaked == 0 && bad == 0, "%q: leaked %d bad %d", prior, leaked, bad)
+	}
 }
 
 Swap :: struct {

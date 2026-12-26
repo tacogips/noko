@@ -10,11 +10,14 @@ json_equal :: proc(w: ^Work, a, b: ^Value, canonical: bool) -> (bool, Reason) {
 	case .Null, .False, .True:
 		return true, .None
 	case .Number:
-		x, ok1 := decimal_of(a.text)
-		y, ok2 := decimal_of(b.text)
+		x, ok1, r1 := decimal_scan(w, a.text)
+		if r1 != .None {return false, r1}
+		y, ok2, r2 := decimal_scan(w, b.text)
+		if r2 != .None {return false, r2}
 		if !ok1 || !ok2 {return false, .Input}
-		if r := tick_bytes(w, len(a.text)+len(b.text)); r != .None {return false, r}
-		return decimal_cmp(x, y) == 0, .None
+		order, r3 := decimal_compare(w, x, y)
+		if r3 != .None {return false, r3}
+		return order == 0, .None
 	case .String:
 		if r := tick_bytes(w, len(a.text)+len(b.text)); r != .None {return false, r}
 		if !canonical {return a.text == b.text, .None}
