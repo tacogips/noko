@@ -566,6 +566,49 @@ validate_service :: proc(ctx: rawptr, path: string) -> (v: pkglocal.Validated, e
 	return pkglocal.Validated{cloned_name, cloned_version, cloned_digest}, ""
 }
 
+// The definitions of one verified package, of the arena of the run.
+@(private = "file")
+owned_definitions :: proc(taken: []pkgcli.Snapshot_Workflow) -> ([]pkglocal.Workflow, bool) {
+	definitions, failed := make([]pkglocal.Workflow, len(taken))
+	if failed != nil {return nil, false}
+	for w, i in taken {definitions[i] = {w.id, w.path, w.bytes}}
+	return definitions, true
+}
+
+// The validated facts and definition bytes of one directory, from one sample, as
+// in odin/cmd/noko. Everything is of the arena of the run.
+@(private = "file")
+snapshot_service :: proc(ctx: rawptr, path: string) -> (v: pkglocal.Package_Snapshot, err: string) {
+	request := (^Request)(ctx)
+	taken, problem := pkgcli.snapshot(path, request.native.real)
+	if problem != "" {return {}, refused(problem)}
+	// The check of validate_service, on the sample that is admitted.
+	if !offer_matches(request.name, request.version, taken.name, taken.version) {
+		return {}, refused("package version differs from the one offered")
+	}
+	definitions, ok := owned_definitions(taken.workflows)
+	if !ok {return {}, refused("out of memory")}
+	v.validated = {taken.name, taken.version, taken.digest}
+	v.dependencies, v.workflows = taken.dependencies, definitions
+	return v, ""
+}
+
+// The verified installations of one scope with their definition bytes.
+@(private = "file")
+verified_service :: proc(ctx: rawptr, scope: string) -> (v: pkglocal.Scope_Evidence, err: string) {
+	n := (^Request)(ctx).native
+	taken, problem := pkgcli.verified_scope(scope, n.real, n.real)
+	if problem != "" {return {}, refused(problem)}
+	verified, failed := make([]pkglocal.Verified_Package, len(taken.packages))
+	if failed != nil {return {}, refused("out of memory")}
+	for p, i in taken.packages {
+		definitions, ok := owned_definitions(p.workflows)
+		if !ok {return {}, refused("out of memory")}
+		verified[i] = {p.name, p.version, definitions}
+	}
+	return {taken.lock_name, taken.lock_bytes, verified}, ""
+}
+
 // An empty refusal text would mean "accepted", so a failure always has one.
 @(private = "file")
 refused :: proc(text: string) -> string {
@@ -584,17 +627,41 @@ verify_service :: proc(ctx: rawptr, scope: string) -> string {
 	return ""
 }
 
+// The identities behind the offered listing: the same roots, read twice. Without
+// a registry there is none, as the listing is empty then.
 @(private = "file")
-install_package :: proc(user: rawptr, name, version: string, a: mem.Allocator) -> (out, warning, problem: string, unknown: bool) {
+offered_identities :: proc(user: rawptr, a: mem.Allocator) -> ([]pkgcli.Offer, string) {
+	n := (^Native)(user)
+	if n.real == "" {return nil, "HOME is not set."}
+	found, status := pkgcli.find_offers({user_scope = true}, n.real, n.real, a)
+	switch status {
+	case .Found: return found, ""
+	case .Missing: return nil, ""
+	case .Memory: return nil, NO_MEMORY
+	case .Unreadable, .Ambiguous:
+	}
+	return nil, CANNOT_READ_PACKAGES
+}
+
+@(private = "file")
+install_package :: proc(user: rawptr, offer: pkgcli.Offer, a: mem.Allocator) -> (out, warning, problem: string, unknown: bool) {
 	n := (^Native)(user)
 	if n.real == "" {return "", "", "HOME is not set.", false}
-	options := pkglocal.Options{verb = store.Verb.Install, target = name, scope = pkglocal.SCOPE_USER, json = true}
+	options := pkglocal.Options{verb = store.Verb.Install, target = offer.name, scope = pkglocal.SCOPE_USER, json = true}
 	env := pkglocal.Env{cwd = NO_FOLDER, home = n.real, db_path = n.db}
 	// lifetime: run is synchronous, so request outlives every use of ctx.
-	request := Request{native = n, name = name, version = version}
+	request := Request{native = n, name = offer.name, version = offer.version}
 	// The screen installs from the local registries only, so no GitHub fetcher.
-	services := pkglocal.Services{ctx = &request, validate = validate_service, verify_scope = verify_service}
-	result := pkglocal.run(options, env, services, a)
+	services := pkglocal.Services {
+		ctx          = &request,
+		validate     = validate_service,
+		snapshot     = snapshot_service,
+		verified     = verified_service,
+		verify_scope = verify_service,
+	}
+	// lifetime: the six texts are borrowed from the caller for this call.
+	observed := pkglocal.Observed_Offer{offer.registry, offer.root, offer.directory, offer.kind, offer.name, offer.version}
+	result := pkglocal.install_observed(options, observed, env, services, a)
 	defer pkglocal.outcome_destroy(&result, a)
 	return install_reply(&result, a)
 }
@@ -635,7 +702,7 @@ installed_of :: proc(result: ^pkglocal.Outcome, a: mem.Allocator) -> (out, warni
 }
 
 native_store :: proc(n: ^Native) -> Store {
-	return Store{user = n, stamp = stamp, workflows = workflows, definition = definition, activation = activation, held = owner_waits, packages = packages, install = install_package}
+	return Store{user = n, stamp = stamp, workflows = workflows, definition = definition, activation = activation, held = owner_waits, packages = packages, offers = offered_identities, install = install_package}
 }
 
 // ---- the source --------------------------------------------------------------

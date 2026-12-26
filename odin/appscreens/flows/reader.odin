@@ -15,6 +15,7 @@ import "core:strings"
 
 import appmodel "../../appmodel"
 import appservice "../../appservice"
+import pkgcli "../../pkgcli"
 import flowcanvas "canvas"
 
 // Heap allocated: its arena must not move. Each kind of read uses its own field.
@@ -308,14 +309,18 @@ same_listed :: proc(a, b: []Listed) -> bool {
 	return true
 }
 
-// The identity of what row offers: the one of the row before while version, kind
-// and directory are the same, else a new one. 0 when nothing can be installed or
+// The identity of what row offers: the one of the row before while version,
+// kind, directory, registry and root are the same, else a new one. 0 when nothing can be installed or
 // the serials are used up.
 @(private)
 offer_of :: proc(r: ^Reader, row: ^Package, before: ^Package) -> u64 {
 	if row.key == 0 || row.state != .Offered {return 0}
+	same_source := before != nil && before.registry == row.registry && before.root == row.root
+	when MUTANT == "source_blind" {
+		same_source = true
+	}
 	if before != nil && before.offer != 0 && before.key == row.key && before.offered == row.offered &&
-	   before.kind == row.kind && before.directory == row.directory {
+	   before.kind == row.kind && before.directory == row.directory && same_source {
 		return before.offer
 	}
 	if r.offer_serial >= OFFER_SERIALS {return 0}
@@ -356,6 +361,13 @@ read_listing :: proc(r: ^Reader, part: Part) -> bool {
 	scratch := virtual.arena_allocator(&r.scratch)
 	text, problem := r.store.packages(r.store.user, listing, scratch)
 	if problem != "" {return part_failed(p, problem)}
+	// The identities behind the offered rows, of the same moment.
+	identities: []pkgcli.Offer
+	if part == .Offered {
+		failed: string
+		identities, failed = r.store.offers(r.store.user, scratch)
+		if failed != "" {return part_failed(p, failed)}
+	}
 	b, ok := bundle_new(r)
 	if !ok {return part_failed(p, NO_MEMORY)}
 	a := virtual.arena_allocator(&b.arena)
@@ -364,6 +376,10 @@ read_listing :: proc(r: ^Reader, part: Part) -> bool {
 	if !parsed {
 		bundle_free(r, b)
 		return part_failed(p, CANNOT_READ_PACKAGES)
+	}
+	if part == .Offered && !join_offers(b.listed, identities, a) {
+		bundle_free(r, b)
+		return part_failed(p, NO_MEMORY)
 	}
 	if p.bundle != nil && p.bundle.cut_off == b.cut_off && same_listed(p.bundle.listed, b.listed) {
 		bundle_free(r, b)
@@ -507,6 +523,8 @@ publish :: proc(r: ^Reader, draft: ^appmodel.Draft) -> bool {
 			out.workflows = keep(row.workflows, a) or_return
 			out.needs = keep(row.needs, a) or_return
 			out.tags = keep(row.tags, a) or_return
+			out.registry = keep(row.registry, a) or_return
+			out.root = keep(row.root, a) or_return
 			rows[i] = out
 		}
 		data.packages, data.more_packages = rows, m.more
@@ -637,7 +655,10 @@ install :: proc(r: ^Reader, offer: u64) -> u8 {
 		if !read {return finish_install(r, key, .Failed, CANNOT_READ_PACKAGES)}
 		if !same {return finish_install(r, key, .Changed, CHANGED)}
 	}
-	report, warning, failure, unknown := r.store.install(r.store.user, row.name, row.offered, scratch)
+	// The identity that was listed, never one looked up now.
+	// lifetime: the row lives in the merged bundle, which only a read replaces.
+	shown := pkgcli.Offer{row.registry, row.root, row.directory, row.kind, row.name, row.offered}
+	report, warning, failure, unknown := r.store.install(r.store.user, shown, scratch)
 	// Never asked again from here: the relists show what the store holds.
 	if unknown {return finish_install(r, key, .Unknown, INSTALL_UNKNOWN)}
 	if failure != "" {return finish_install(r, key, .Failed, failure)}

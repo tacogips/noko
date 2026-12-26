@@ -10,6 +10,8 @@ import "core:slice"
 import "core:strings"
 import "core:unicode/utf8"
 
+import pkgcli "../../pkgcli"
+
 @(private)
 MAX_JSON :: 16 * 1024 * 1024
 @(private)
@@ -20,6 +22,9 @@ MAX_ROWS_PER_LISTING :: MAX_PACKAGES + 1
 Listed :: struct {
 	name, directory, kind, version:           string,
 	title, description, workflows, tags, needs: string,
+	// The source of an offered row, when exactly one offer is that row.
+	registry, root:                             string,
+	typed:                                      bool,
 }
 
 // Cuts at a character boundary.
@@ -183,6 +188,35 @@ parse_listing :: proc(text: string, listing: Listing, a, scratch: mem.Allocator)
 	return out[:n], cut_off, true
 }
 
+@(private = "file")
+offer_by_name :: proc(a, b: pkgcli.Offer) -> bool {
+	return a.name < b.name
+}
+
+// A listed row takes the source of the one offer with its name, version,
+// directory and kind, compared in full. rows is sorted by name; offers is sorted
+// here and both are walked once. The kept texts are cloned into a. False: no
+// memory.
+@(private)
+join_offers :: proc(rows: []Listed, offers: []pkgcli.Offer, a: mem.Allocator) -> bool {
+	slice.sort_by(offers, offer_by_name)
+	j := 0
+	for &row in rows {
+		for j < len(offers) && offers[j].name < row.name {j += 1}
+		at, matches := 0, 0
+		for k := j; k < len(offers) && offers[k].name == row.name; k += 1 {
+			o := &offers[k]
+			if o.version != row.version || o.directory != row.directory || o.kind != row.kind {continue}
+			at, matches = k, matches + 1
+		}
+		if matches != 1 {continue}
+		row.registry = keep(offers[at].registry, a) or_return
+		row.root = keep(offers[at].root, a) or_return
+		row.typed = true
+	}
+	return true
+}
+
 // False when the tree found for the package that was asked for has another
 // version than the offer. Other packages, its dependencies, have their own
 // versions, and an offer without a version accepts any.
@@ -227,6 +261,9 @@ merge_listings :: proc(installed, offered: []Listed, cut_off: bool, a: mem.Alloc
 			p.kind = keep(first.kind, a) or_return
 			p.workflows = keep(first.workflows, a) or_return
 			p.tags = keep(first.tags, a) or_return
+			p.registry = keep(first.registry, a) or_return
+			p.root = keep(first.root, a) or_return
+			p.typed = first.typed
 		}
 		if has_installed {
 			p.installed = keep(installed[i].version, a) or_return
@@ -234,8 +271,11 @@ merge_listings :: proc(installed, offered: []Listed, cut_off: bool, a: mem.Alloc
 			p.state = .Other_Version if offers == 1 && p.offered != "" && p.offered != p.installed else .Installed
 		} else if offers > 1 {
 			p.state = .Ambiguous
+		} else if p.kind != "workflow" {
+			p.state = .Unsupported
 		} else {
-			p.state = .Offered if p.kind == "workflow" else .Unsupported
+			// A row whose source is not one identity cannot be installed.
+			p.state = .Offered if p.typed else .Ambiguous
 		}
 		if _, e := append(&rows, p); e != nil {return nil, false, false}
 		if has_installed {

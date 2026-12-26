@@ -507,6 +507,10 @@ draw_package :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, da
 	pane_line(f, x, width, &y, sentence, .Body, theme.ink)
 	if data.result.key == p.key {draw_result(s, v, f, data, x, width, &y)}
 	if s.full {pane_line(f, x, width, &y, "Too many requests are waiting. Try again.", .Body, theme.coral)}
+	// Below everything else: a source line must not move the button.
+	if p.registry != "" {
+		pane_line(f, x, width, &y, fmt.bprintf(text[:], "Registry: %s, %s", p.registry, p.root), .Body, theme.ink_secondary)
+	}
 }
 
 @(private)

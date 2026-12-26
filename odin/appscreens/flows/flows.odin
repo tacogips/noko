@@ -8,6 +8,7 @@ import "core:mem"
 
 import appmodel "../../appmodel"
 import appshell "../../appshell"
+import pkgcli "../../pkgcli"
 import flowcanvas "canvas"
 
 MAX_WORKFLOWS :: 4096 // the catalog's own limit
@@ -43,11 +44,15 @@ Package_State :: enum u8 {
 Package :: struct {
 	key:                                             u64,
 	// What VERB_INSTALL names: key << 32 | a serial that changes whenever the
-	// offered version, kind or directory does. 0: cannot be installed.
+	// offered version, kind, directory, registry or root does. 0: cannot be
+	// installed.
 	offer:                                           u64,
 	name, title, description:                        string,
 	offered, installed:                              string, // versions, "" when none
 	directory, kind, workflows, needs, tags:         string, // lists are joined with ", "
+	registry, root:                                  string, // the source of the offer, "" without typed
+	// The listed row is that of exactly one offer, which an install names.
+	typed:                                           bool,
 	offers:                                          int, // entries of this name in the registries
 	state:                                           Package_State,
 }
@@ -205,10 +210,13 @@ Store :: struct {
 	// next call that opens the catalog closes it first.
 	held:       proc(user: rawptr) -> bool,
 	packages:   proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (json: string, problem: string),
-	// version is the one the offer showed, "" when it showed none: a package of
-	// that name with another version is refused. unknown: the command failed and
-	// said nothing, so it may have committed; the other results are empty.
-	install:    proc(user: rawptr, name, version: string, a: mem.Allocator) -> (json, warning, problem: string, unknown: bool),
+	// Every identity behind the offered listing, to be called right after it.
+	offers:     proc(user: rawptr, a: mem.Allocator) -> (offers: []pkgcli.Offer, problem: string),
+	// Installs exactly offer, the identity that was shown; offer.version is ""
+	// when it showed none. It is refused when the roots no longer give it.
+	// unknown: the command failed and said nothing, so it may have committed;
+	// the other results are empty.
+	install:    proc(user: rawptr, offer: pkgcli.Offer, a: mem.Allocator) -> (json, warning, problem: string, unknown: bool),
 }
 
 @(private)

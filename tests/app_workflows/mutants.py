@@ -21,6 +21,7 @@ MUTANTS = [
       "graph_refused", "activation_follows_catalog", "catalog_close_is_held", "one_show_at_a_time",
       "probe_errors_keep_rows"]),
     ("FLOWS_SCREEN_MUTANT", "blind_install", SCREEN, ["install_checks_offer"]),
+    ("FLOWS_SCREEN_MUTANT", "source_blind", SCREEN, ["install_names_the_listed_source"]),
     ("FLOWS_SCREEN_MUTANT", "prefix_scan", SCREEN, ["cost_is_visible_rows"]),
 ]
 

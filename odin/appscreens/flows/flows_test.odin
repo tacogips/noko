@@ -6,6 +6,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
+import "core:slice"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -58,6 +59,10 @@ Fake :: struct {
 	installs_change_installed: bool,
 	install_version:           [32]u8, // of the last install
 	install_version_n:         int,
+	own_sources:               bool, // offers are sources, not derived from the listing
+	sources:                   []pkgcli.Offer, // lifetime: borrowed from the test frame
+	offer_reads:               int,
+	installed_offer:           pkgcli.Offer, // of the last install, in the temp allocator
 	// Set: every install answers what the production conversion makes of it.
 	native:                    ^pkglocal.Outcome, // lifetime: owned by the test, outlives the reader
 }
@@ -133,11 +138,51 @@ fake_packages :: proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (stri
 	return text if text != "" else EMPTY, ""
 }
 
+// One offer per listed row, of registry r at /registry, unless the test gives
+// its own.
 @(private = "file")
-fake_install :: proc(user: rawptr, name, version: string, a: mem.Allocator) -> (string, string, string, bool) {
+fake_offers :: proc(user: rawptr, a: mem.Allocator) -> ([]pkgcli.Offer, string) {
+	f := (^Fake)(user)
+	f.offer_reads += 1
+	if f.own_sources {
+		out, err := make([]pkgcli.Offer, len(f.sources), a)
+		if err != nil {return nil, FAKE_NO_MEMORY}
+		copy(out, f.sources)
+		return out, ""
+	}
+	// An answer that cannot be read is told by the listing.
+	parsed, err := json.parse(transmute([]u8)f.listings[.Offered], .JSON, true, a)
+	if err != nil {return nil, ""}
+	root, is_object := parsed.(json.Object)
+	if !is_object {return nil, ""}
+	list, is_list := root["packages"].(json.Array)
+	if !is_list {return nil, ""}
+	out, made := make([]pkgcli.Offer, len(list), a)
+	if made != nil {return nil, FAKE_NO_MEMORY}
+	for item, i in list {
+		row, object := item.(json.Object)
+		if !object {continue}
+		name, _ := row["name"].(json.String)
+		directory, _ := row["directory"].(json.String)
+		kind, _ := row["kind"].(json.String)
+		version, _ := row["version"].(json.String)
+		out[i] = {"r", "/registry", string(directory), string(kind), string(name), string(version)}
+	}
+	return out, ""
+}
+
+@(private = "file")
+fake_install :: proc(user: rawptr, offer: pkgcli.Offer, a: mem.Allocator) -> (string, string, string, bool) {
 	f := (^Fake)(user)
 	f.installs += 1
-	f.install_version_n = copy(f.install_version[:], version)
+	f.install_version_n = copy(f.install_version[:], offer.version)
+	texts := [6]string{offer.registry, offer.root, offer.directory, offer.kind, offer.name, offer.version}
+	for &text in texts {
+		kept, err := strings.clone(text, context.temp_allocator)
+		if err != nil {return "", "", FAKE_NO_MEMORY, false}
+		text = kept
+	}
+	f.installed_offer = {texts[0], texts[1], texts[2], texts[3], texts[4], texts[5]}
 	if f.native != nil {return install_reply(f.native, a)}
 	if f.refusal != "" {return "", "", f.refusal, false}
 	if f.installs_change_installed {
@@ -149,7 +194,7 @@ fake_install :: proc(user: rawptr, name, version: string, a: mem.Allocator) -> (
 
 @(private = "file")
 store_of :: proc(f: ^Fake) -> Store {
-	return {user = f, stamp = fake_stamp, workflows = fake_workflows, definition = fake_definition, activation = fake_activation, held = fake_held, packages = fake_packages, install = fake_install}
+	return {user = f, stamp = fake_stamp, workflows = fake_workflows, definition = fake_definition, activation = fake_activation, held = fake_held, packages = fake_packages, offers = fake_offers, install = fake_install}
 }
 
 @(private = "file")
@@ -1400,6 +1445,151 @@ long_versions :: proc(t: ^testing.T, track: ^mem.Tracking_Allocator) {
 		testing.expect_value(t, install_case(t, track, c), c.end)
 		testing.expect_value(t, len(track.allocation_map), 0)
 	}
+}
+
+// An install names the source that was listed: another source of the same row is
+// another offer, and a row without exactly one source cannot be installed.
+@(test)
+install_names_the_listed_source :: proc(t: ^testing.T) {
+	first := [1]pkgcli.Offer{{"r", "/a", "app", "workflow", "app", "1.0.0"}}
+	second := [1]pkgcli.Offer{{"r", "/b", "app", "workflow", "app", "1.0.0"}}
+	both := [2]pkgcli.Offer{first[0], second[0]}
+	f := Fake{listings = #partial {.Offered = OFFER_APP}, own_sources = true, sources = first[:], report = REPORT_ONE}
+	defer fake_done(&f)
+	r, ready := opened(t, &f)
+	if !ready {return}
+	defer reader_close(r)
+	if _, ok := settle(t, r); !ok {return}
+	old := merged_offer(r, "app")
+	testing.expect(t, old != 0)
+
+	// The listing is the same; the root behind it is not.
+	f.sources = second[:]
+	f.stamps[.Offered] += 1
+	if _, ok := settle(t, r); !ok {return}
+	testing.expect_value(t, act(r, VERB_INSTALL, old), u8(Act_Code.Changed))
+	testing.expect_value(t, f.installs, 0)
+	if _, ok := settle(t, r); !ok {return}
+	current := merged_offer(r, "app")
+	testing.expect(t, current != 0 && current != old)
+	asked := f.offer_reads
+	testing.expect_value(t, act(r, VERB_INSTALL, current), u8(Act_Code.Done))
+	// The click never looks an identity up.
+	testing.expect_value(t, f.offer_reads, asked)
+	testing.expect_value(t, f.installs, 1)
+	testing.expect_value(t, f.installed_offer, second[0])
+
+	for sources in ([2][]pkgcli.Offer{both[:], nil}) {
+		f.sources = sources
+		f.stamps[.Offered] += 1
+		data, ok := settle(t, r)
+		if !ok || !testing.expect(t, data != nil) {return}
+		testing.expect_value(t, offer_named(data, "app"), u64(0))
+		for row in data.packages {
+			testing.expect_value(t, row.state, Package_State.Ambiguous)
+		}
+		testing.expect_value(t, act(r, VERB_INSTALL, current), u8(Act_Code.Gone))
+		testing.expect_value(t, f.installs, 1)
+	}
+}
+
+// Writes one file of a private folder that already has its parents.
+@(private = "file")
+put_file :: proc(t: ^testing.T, path, text: string) -> bool {
+	cpath, err := strings.clone_to_cstring(path, context.temp_allocator)
+	if !testing.expect(t, err == nil) {return false}
+	fd := posix.open(cpath, {.WRONLY, .CREAT, .TRUNC}, {.IRUSR, .IWUSR})
+	if !testing.expectf(t, fd >= 0, "cannot create %s", path) {return false}
+	written := posix.write(fd, raw_data(text), len(text))
+	closed := posix.close(fd)
+	return testing.expect(t, written == len(text) && closed == .OK)
+}
+
+// Every path below folder with the bytes of its files, in name order.
+@(private = "file")
+tree_text :: proc(t: ^testing.T, folder: string, out: ^strings.Builder) {
+	cpath, err := strings.clone_to_cstring(folder, context.temp_allocator)
+	if !testing.expect(t, err == nil) {return}
+	dir := posix.opendir(cpath)
+	if !testing.expect(t, dir != nil) {return}
+	names := make([dynamic]string, context.temp_allocator)
+	for {
+		entry := posix.readdir(dir)
+		if entry == nil {break}
+		name := string(cstring(&entry.d_name[0]))
+		if name == "." || name == ".." {continue}
+		kept, clone_err := strings.clone(name, context.temp_allocator)
+		if !testing.expect(t, clone_err == nil) {break}
+		append(&names, kept)
+	}
+	posix.closedir(dir)
+	slice.sort(names[:])
+	for name in names {
+		path := fmt.tprintf("%s/%s", folder, name)
+		at, path_err := strings.clone_to_cstring(path, context.temp_allocator)
+		if !testing.expect(t, path_err == nil) {return}
+		status: posix.stat_t
+		if !testing.expect(t, posix.lstat(at, &status) == .OK) {return}
+		fmt.sbprintf(out, "%s\n", path)
+		if posix.S_ISDIR(status.st_mode) {
+			tree_text(t, path, out)
+		} else if posix.S_ISREG(status.st_mode) {
+			fd := posix.open(at, {})
+			if !testing.expect(t, fd >= 0) {return}
+			chunk: [4096]u8
+			for {
+				n := posix.read(fd, raw_data(chunk[:]), len(chunk))
+				if n <= 0 {break}
+				strings.write_bytes(out, chunk[:n])
+			}
+			posix.close(fd)
+		}
+	}
+}
+
+// The production install, with the configured root swapped after the listing.
+@(test)
+native_install_refuses_a_swapped_source :: proc(t: ^testing.T) {
+	home, made := private_home(t)
+	if !made {return}
+	for folder in ([]string{".noko", ".noko/workflow-packages", "a", "a/app", "b", "b/app"}) {
+		at, err := strings.clone_to_cstring(fmt.tprintf("%s/%s", home, folder), context.temp_allocator)
+		if !testing.expect(t, err == nil && posix.mkdir(at, {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return}
+	}
+	for root, i in ([]string{"a", "b"}) {
+		index := `{"packages":[{"name":"app","directory":"app","version":"1.0.0"}]}`
+		manifest := `{"name":"app","version":"1.0.0","workflowDirectory":".","dependencies":[]}`
+		definition := `{"id":"app","nodes":[]}` if i == 0 else `{"id":"app","nodes":[],"description":"other"}`
+		if !put_file(t, fmt.tprintf("%s/%s/registry-index.json", home, root), index) {return}
+		if !put_file(t, fmt.tprintf("%s/%s/app/noko-package.json", home, root), manifest) {return}
+		if !put_file(t, fmt.tprintf("%s/%s/app/workflow.json", home, root), definition) {return}
+	}
+	config := fmt.tprintf("%s/.noko/workflow-packages/registries.json", home)
+	registries :: proc(home, root: string) -> string {
+		return fmt.tprintf(`{{"registries":[{{"id":"r","url":"https://github.com/o/r","localPath":"%s/%s"}}]}}`, home, root)
+	}
+	if !put_file(t, config, registries(home, "a")) {return}
+
+	n: Native
+	if !testing.expect(t, native_open(&n, home, context.allocator)) {return}
+	defer native_close(&n)
+	store := native_store(&n)
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	offers, problem := store.offers(&n, a)
+	if !testing.expect_value(t, problem, "") || !testing.expect_value(t, len(offers), 1) {return}
+	testing.expect_value(t, offers[0].root, fmt.tprintf("%s/a", n.real))
+
+	if !put_file(t, config, registries(home, "b")) {return}
+	before, after := strings.builder_make(a), strings.builder_make(a)
+	tree_text(t, home, &before)
+	_, _, refusal, unknown := store.install(&n, offers[0], a)
+	testing.expect(t, strings.contains(refusal, "package offer changed since it was shown"), refusal)
+	testing.expect(t, !unknown)
+	tree_text(t, home, &after)
+	testing.expect(t, strings.to_string(before) == strings.to_string(after), "the refused install changed the home")
 }
 
 @(test)
