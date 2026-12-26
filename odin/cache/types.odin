@@ -4,6 +4,7 @@ package cache
 
 import policy "../cachepolicy"
 import "core:mem"
+import "core:strings"
 
 Policy :: policy.Policy
 MAXIMUM_FRAME_BYTES :: policy.MAXIMUM_FRAME_BYTES
@@ -68,6 +69,19 @@ Probe :: struct {
 	matched:           int, // allocations made by refuse_in
 	refused_size:      int,
 	refused_old_size:  int,
+	bytes:             int, // total size of every allocation request
+	// Capacity eviction: rows checked once, rows read into pages, and a failure
+	// after the chosen provisional deletion, counted from 1; 0 fails none.
+	ranked:             int,
+	walked:             int,
+	deleted:            int,
+	fail_after_delete:  int,
+	failed_after_delete: bool,
+	// What a refused COMMIT left: whether the transaction was still active and
+	// how many rows the connection had changed.
+	commit_refused:    bool,
+	commit_active:     bool,
+	commit_changes:    int,
 	inner:             mem.Allocator, // set by the operation
 }
 
@@ -77,6 +91,7 @@ probe_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
 	#partial switch mode {
 	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
 		p.allocations += 1
+		p.bytes += size
 		if p.allocations == p.refuse_allocation {
 			return nil, .Out_Of_Memory
 		}
@@ -151,6 +166,22 @@ Arena :: struct {
 	// Remembers a failed allocation of the operation that fills this arena.
 	// Nothing is published or returned once it failed.
 	latch:  policy.Latch,
+	// Eviction scratch, made by the first eviction over capacity and reused by
+	// every later page and cache of the operation.
+	page:   ^Eviction_Page,
+	probe:  ^Probe, // borrowed from the Store, set only in fault builds
+}
+
+// Rows read from the LRU index before its statement ends and deletion starts.
+EVICT_PAGE :: 64
+
+// Each builder keeps its capacity, so eviction scratch follows the page size and
+// the longest name, not the number of rows.
+@(private)
+Eviction_Page :: struct {
+	ranks:  [EVICT_PAGE]policy.Row_Rank, // names borrow scopes and keys
+	scopes: [EVICT_PAGE]strings.Builder,
+	keys:   [EVICT_PAGE]strings.Builder,
 }
 
 Result :: struct {

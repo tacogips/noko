@@ -26,6 +26,8 @@ import tempfile
 import time
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from transcripts import matcher_controls, mismatch  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/voice"
@@ -54,41 +56,6 @@ FALLBACK_S = 150
 def require(ok, detail):
     if not ok:
         raise ValueError(detail)
-
-
-def mismatch(status, text, trace, field, at=None, values=None):
-    """True only for a replay that failed on this field of this trace.
-
-    at is (step, action) and values is (expected, actual), when they are fixed."""
-    step, action = (str(at[0]), re.escape(at[1])) if at else (r"\d+", r"\S+")
-    expected, actual = map(re.escape, values) if values else (r".+?", r".+")
-    header = rf"^{re.escape(str(trace))} step {step} action {action} kind STATE_MISMATCH$"
-    line = rf"^  field {re.escape(field)}: expected {expected} actual {actual}$"
-    found = re.search(header, text, re.M)
-    # The field must belong to this failure, so it is sought after its header.
-    return status == 1 and found is not None and re.search(line, text[found.end():], re.M) is not None
-
-
-def matcher_controls():
-    head = "/e/t.itf.json step 3 action release kind STATE_MISMATCH\n  detail: d\n"
-    good = head + "  field errOpen: expected true actual false\n  replay: r /e/t.itf.json\n"
-    fixed = ((3, "release"), ("true", "false"))
-    require(mismatch(1, good, "/e/t.itf.json", "errOpen", *fixed), "a scalar difference was refused")
-    lists = head + "  field emittedLengths: expected [2] actual []\n  field emitted: expected [200, 200] actual []\n"
-    require(mismatch(1, lists, "/e/t.itf.json", "emitted"), "a list difference was refused")
-    for status, text, field in (
-            (1, "/e/t.itf.json\n", "errOpen"),
-            (1, "  replay: /w/replay-drop_pending /e/t.itf.json\n", "pend"),
-            (1, "/e/t.itf.json step 3 action ? kind DECODE\n  detail: errOpen\n", "errOpen"),
-            (1, good, "reaped"),
-            (1, head + "  field emittedLengths: expected [2] actual []\n", "emitted"),
-            (0, good, "errOpen"),
-            (2, good, "errOpen"),
-            (3, good, "errOpen")):
-        require(not mismatch(status, text, "/e/t.itf.json", field), f"accepted {status} {field} {text!r}")
-    require(not mismatch(1, good, "/e/t.itf.json", "errOpen", (4, "release")), "accepted the wrong step")
-    require(not mismatch(1, good, "/e/t.itf.json", "errOpen", (3, "release"), ("false", "true")),
-            "accepted inverted values")
 
 
 def samples(*runs):
@@ -929,7 +896,7 @@ def main():
         if not mismatch(status, text, trace, field, at, values):
             raise RuntimeError(f"{name} did not diverge on {field}, exit {status}, log {log}:\n{text[-3000:]}")
 
-    matcher_controls()
+    matcher_controls(require)
     owned_controls()
 
     deps = [sys.executable, "-B", ROOT / ".agents/skills/odin-package-design/scripts/deps.py"]

@@ -281,6 +281,31 @@ index_shape :: proc(db: rawptr, sql: cstring) -> (shape: string, err: Error) {
 	return strings.to_string(b), .None
 }
 
+// "partial:column:descending:collation;" for each key column of the selected
+// index, in key order. Auxiliary index records are not key columns.
+@(private)
+index_keys :: proc(db: rawptr, sql: cstring) -> (shape: string, err: Error) {
+	stmt := prepare(db, sql) or_return
+	defer finalize(stmt)
+	b := strings.builder_make()
+	for {
+		row := step(stmt) or_return
+		if !row {
+			break
+		}
+		partial := column_int(stmt, 0) or_return
+		name := column_string(stmt, 1) or_return
+		descending := column_int(stmt, 2) or_return
+		collation := column_string(stmt, 3) or_return
+		fmt.sbprintf(&b, "%d:%s:%d:%s;", partial, name, descending, collation)
+	}
+	return strings.to_string(b), .None
+}
+
+@(private)
+PRIMARY_KEYS :: "0:scope:0:BINARY;0:key:0:BINARY;"
+@(private)
+LRU_KEYS :: "0:access_seq:0:BINARY;0:scope:0:BINARY;0:key:0:BINARY;"
 @(private)
 POLICY_SHAPE :: "id:INTEGER:0:1;ttl_seconds:INTEGER:1:0;max_bytes:INTEGER:1:0;sequence:INTEGER:1:0;"
 @(private)
@@ -297,6 +322,11 @@ inspect_layout :: proc(db: rawptr) -> (generation: i64, err: Error) {
 	app := query_int(db, "PRAGMA application_id") or_return
 	generation = query_int(db, "PRAGMA user_version") or_return
 	if app != APPLICATION_ID || generation < 0 || generation > 2 {
+		return 0, .Foreign_Database
+	}
+	// Eviction compares names as bytes, so they must be stored as UTF-8.
+	encoding := query_text(db, "PRAGMA encoding") or_return
+	if encoding != "UTF-8" {
 		return 0, .Foreign_Database
 	}
 	objects, policies, entries, bindings: int
@@ -344,9 +374,13 @@ inspect_layout :: proc(db: rawptr) -> (generation: i64, err: Error) {
 			return 0, .Foreign_Database
 		}
 	}
-	lru := index_shape(db, "PRAGMA index_info(cache_lru)") or_return
+	// Names are compared by their column's collation, so none may be declared
+	// other than binary, and both indexes over them must agree.
+	collated := query_int(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='cache_entries' AND instr(replace(upper(sql),'COLLATE BINARY',''),'COLLATE')>0") or_return
+	primary := index_keys(db, `SELECT l.partial,x.name,x."desc",x.coll FROM pragma_index_list('cache_entries') AS l,pragma_index_xinfo(l.name) AS x WHERE l.origin='pk' AND x."key"=1 ORDER BY x.seqno`) or_return
+	lru := index_keys(db, `SELECT l.partial,x.name,x."desc",x.coll FROM pragma_index_list('cache_entries') AS l,pragma_index_xinfo(l.name) AS x WHERE l.name='cache_lru' AND x."key"=1 ORDER BY x.seqno`) or_return
 	expiry := index_shape(db, "PRAGMA index_info(cache_expiry)") or_return
-	if (lru != "" && lru != "access_seq;scope;key;") || (expiry != "" && expiry != "fetched_ms;") {
+	if collated != 0 || primary != PRIMARY_KEYS || (lru != "" && lru != LRU_KEYS) || (expiry != "" && expiry != "fetched_ms;") {
 		return 0, .Foreign_Database
 	}
 	rows := query_int(db, "SELECT count(*) FROM cache_policy") or_return
@@ -496,7 +530,7 @@ ensure_schema :: proc(db: rawptr) -> Error {
 	if has == 0 {
 		_ = execute(db, "ALTER TABLE cache_entries ADD COLUMN protected INTEGER NOT NULL DEFAULT 0") or_return
 	}
-	_ = execute(db, "CREATE INDEX IF NOT EXISTS cache_lru ON cache_entries(access_seq,scope,key)") or_return
+	_ = execute(db, "CREATE INDEX IF NOT EXISTS cache_lru ON cache_entries(access_seq,scope COLLATE BINARY,key COLLATE BINARY)") or_return
 	_ = execute(db, "CREATE INDEX IF NOT EXISTS cache_expiry ON cache_entries(fetched_ms)") or_return
 	return .None
 }
@@ -591,6 +625,13 @@ publish :: proc(store: Store, conn: ^Conn, arena: ^Arena, err: Error) -> Error {
 		}
 	}
 	if _, commit := execute(conn.db, "COMMIT"); commit != .None {
+		when CACHE_FAULTS {
+			if probe := arena.probe; probe != nil {
+				probe.commit_refused = true
+				probe.commit_active = sqlite3_get_autocommit(conn.db) == 0
+				probe.commit_changes = int(sqlite3_total_changes(conn.db))
+			}
+		}
 		return commit
 	}
 	conn.in_txn = false
