@@ -19,7 +19,7 @@ mise.local.toml
 __pycache__/
 *.pyc
 
-# Local Riela runtime state
-/.riela/sessions/
+# Local Riela workflows and runtime state
+/.riela/
 
 /ODIN-HANDOFF-*.md

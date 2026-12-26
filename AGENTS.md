@@ -67,3 +67,22 @@ proofs, waive a gate or authorize their own acceptance, and an unavailable
 reviewer leaves the stage open with no silent fallback. Keep the proof and
 verification commands in the workflow. `scripts/check-workflow-roles.py`
 checks the seven `.riela/workflows/noko-*` bundles and every generated job.
+
+## Completion workflows
+
+The owner set these roles on 2026-12-27 for the bundles `noko-completion-plan` and
+`noko-completion-slice`, which finish the migration. They replace the table above
+for these two bundles only. All use medium effort. The two Codex models run with
+`service_tier="ultrafast"`, which the owner asked for by name.
+
+| Completion role | Agent | Model name |
+| --- | --- | --- |
+| plan and gap judgement, design | codex-agent | gpt-6.3-astra |
+| design-review, implementation-review | claude-code-agent | claude-opus-5-6 |
+| implement | codex-agent | gpt-6.2-sol |
+
+Run `mise exec -- python -B scripts/migration/completion.py` from a clean checkout.
+Run it again to continue a stopped run. State and logs are under `.raven/completion`.
+Reviewers never edit. A gate accepts only the commit that was checked and reviewed.
+Run checks with `scripts/migration/run_checks.py`, which limits all checkouts of a
+machine to four checks at once.

@@ -235,8 +235,50 @@ def check(pkg, workflows=Path(".riela/workflows")):
     print(f"{pkg} workflow roles and audit order verified")
 
 
+COMPLETION_CODEX = ["-c", 'service_tier="ultrafast"']
+COMPLETION = {
+    "noko-completion-plan": {"plan": "gpt-6.3-astra"},
+    "noko-completion-slice": {"design": "gpt-6.3-astra", "design-review": "claude-opus-5-6",
+                              "implement": "gpt-6.2-sol", "implementation-review": "claude-opus-5-6"},
+}
+COMPLETION_ROUTES = {
+    "noko-completion-plan": {"plan": [("plan-check", None)], "plan-check": [("plan", "!(passed)")]},
+    "noko-completion-slice": {
+        "design": [("design-seal", None)], "design-seal": [("design-review", None)],
+        "design-review": [("implement", "approved"), ("design", "!(approved)")],
+        "implement": [("verify", None)],
+        "verify": [("implementation-review", "reviewable"), ("implement", "!(reviewable)")],
+        "implementation-review": [("accept", "approved"), ("design", "!(approved) && needsDesign"),
+                                  ("implement", "!(approved) && !(needsDesign)")],
+        "accept": [("verify", "!(accepted)")]},
+}
+
+
+def check_completion(label, workflows):
+    """The two bundles that finish the migration, with the roles the owner set for them."""
+    _, nodes, steps = load(workflows / label)
+    routes = {name: [(e["toStepId"], e.get("label")) for e in step.get("transitions", [])]
+              for name, step in steps.items()}
+    require(routes == COMPLETION_ROUTES[label], f"{label} invalid routing")
+    agents = {n: node for n, node in nodes.items() if node.get("nodeType") != "command"}
+    require({n: node["model"] for n, node in agents.items()} == COMPLETION[label], f"{label} invalid models")
+    for name, node in agents.items():
+        codex = node["model"].startswith("gpt-")
+        key = "codexAdditionalArgs" if codex else "claudeAdditionalArgs"
+        require(node["executionBackend"] == ("codex-agent" if codex else "claude-code-agent"), f"{label} {name} backend")
+        require(node["effort"] == "medium" and node[key] == (COMPLETION_CODEX if codex else []),
+                f"{label} {name} effort or arguments")
+        require(not (FOREIGN_KEYS | (ARG_KEYS - {key})) & set(node), f"{label} {name} carries an override")
+        if name.endswith("review"):
+            prompt = (workflows / label / node["promptTemplateFile"]).read_text()
+            require("Review only." in prompt and "P0/P1" in prompt, f"{label} {name} lacks the review policy")
+    print(f"{label} roles and routing verified")
+
+
 def main():
     workflows = ROOT / ".riela/workflows"
+    for label in COMPLETION:
+        check_completion(label, workflows)
     for package in CHECKED_IN:
         if package in LINEAR:
             check(package, workflows)
