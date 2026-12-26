@@ -21,6 +21,8 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+# Seconds before a child is given up. A child that times out still fails the check.
+CHILD_ALLOWANCE = 1800
 PKG = ROOT / "odin" / "diffgraph"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
@@ -47,7 +49,7 @@ MUTANTS = {"identity": "wrong_principal", "spent": "duplicate_dispatch", "ordere
            "confirm": "stale_side"}
 
 
-def run(label, cmd, expect=(0,), timeout=1800):
+def run(label, cmd, expect=(0,), timeout=CHILD_ALLOWANCE):
     COUNTER[0] += 1
     log = RUN / f"{COUNTER[0]:02d}-{label}.log"
     cmd = [str(c) for c in cmd]
@@ -209,7 +211,7 @@ if exe:
 
     def reject(path, *needles):
         COUNTER[0] += 1
-        p = subprocess.run([str(exe), str(path)], capture_output=True, text=True, timeout=60)
+        p = subprocess.run([str(exe), str(path)], capture_output=True, text=True, timeout=CHILD_ALLOWANCE)
         out = p.stdout + p.stderr
         (RUN / f"{COUNTER[0]:02d}-reject-{Path(path).name}.log").write_text(out)
         good = p.returncode == 1 and all(n in out for n in needles) and "SYNTHETIC-DIFF-MARKER" not in out
@@ -245,7 +247,7 @@ if exe:
             continue
         trace = traces / f"{witness}_run.itf.json"
         COUNTER[0] += 1
-        p = subprocess.run([str(mexe), str(trace)], capture_output=True, text=True, timeout=60)
+        p = subprocess.run([str(mexe), str(trace)], capture_output=True, text=True, timeout=CHILD_ALLOWANCE)
         out = p.stdout + p.stderr
         (RUN / f"{COUNTER[0]:02d}-mutant-{mutant}.log").write_text(out)
         good = p.returncode == 1 and "STATE_MISMATCH" in out

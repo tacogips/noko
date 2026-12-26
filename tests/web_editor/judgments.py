@@ -72,7 +72,13 @@ def diverged(text, runner, path, step, action, kind, fields=()):
     memory report or a second header refuses it. The exit status is judged
     apart."""
     plain = ANSI.sub("", text)
-    if REPLAYED.search(plain) or "memory error" in plain:
+    # The caller's own path and runner may hold these words and are not a record;
+    # only those two exact texts are masked, the longer one first.
+    masked = plain
+    for own in sorted((str(path), str(runner)), key=len, reverse=True):
+        if own:
+            masked = masked.replace(own, "\0")
+    if REPLAYED.search(masked) or "memory error" in masked:
         return False
     heads = list(DIVERGED.finditer(plain))
     if len(heads) != 1 or heads[0].groups() != (str(path), str(step), action, kind):

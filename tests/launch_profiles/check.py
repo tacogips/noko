@@ -1006,6 +1006,24 @@ def case_unused_earlier_slot_blocks_the_catalog():
                            sets=((0, "b", "agy"), (1, "b", "codex")))
 
 
+def drain():
+    """Ends every owner in procs, empties it, returns how many outlived SIGKILL."""
+    outlived = 0
+    for p in procs:
+        # Each owner leads its own session; kill the whole group so no
+        # held provider fake outlives a failed or interrupted case.
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            p.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            outlived += 1
+    procs.clear()
+    return outlived
+
+
 def main():
     for name, fn in list(globals().items()):
         if name.startswith("case_") and callable(fn):
@@ -1013,18 +1031,8 @@ def main():
                 fn()
             except Exception as exc:  # a crashed case is a failed check
                 check(False, f"{name} raised {exc!r}")
-            for p in procs:
-                # Each owner leads its own session; kill the whole group so no
-                # held provider fake outlives a failed or interrupted case.
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-                try:
-                    p.communicate(timeout=30)
-                except subprocess.TimeoutExpired:
-                    check(False, "an owner process outlived its case")
-            procs.clear()
+            for _ in range(drain()):
+                check(False, "an owner process outlived its case")
     print(f"checked={checked} failures={len(failures)}")
     sys.exit(1 if failures else 0)
 

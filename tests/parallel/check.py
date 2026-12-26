@@ -608,15 +608,25 @@ class Windows(unittest.TestCase):
 
     def execute(self, workers, fail=None):
         calls, events, lock = [], [], threading.Lock()
+        steps = planner.plan("windows")
+        # With two workers one driver build stays open until every step that does not
+        # need it has ended, or a suite that needs it has started without waiting.
+        held = [s for s in steps if s.kind != "reuse" and s.output.startswith("driver-")][-1]
+        waiting = {s.phase for s in steps if held.output in s.needs}
+        others = {s.phase for s in steps} - waiting - {held.phase}
+        ended, release, late = set(), threading.Event(), []
 
         def runner(argv, cwd, capture):
             with lock:
                 calls.append(tuple(argv))
             builds = argv[:2] == ["odin", "build"]
             if builds:
-                # Far longer than the other fake steps together, so a suite that does
-                # not wait for its build starts before the build ends.
+                # The sleep only lets the other worker run ahead. The fault of a missing
+                # dependency is made certain by the held build below, not by this length.
                 time.sleep(1.5)
+                if workers == 2 and fail is None and argv[-1].endswith("/" + held.output):
+                    if not release.wait(60):
+                        late.append(held.phase)
                 if fail is None or argv[-1] != fail:
                     Path(argv[-1].removeprefix("-out:")).write_bytes(b"x")
             if argv[1:3] == ["lean", "prove"]:
@@ -631,15 +641,19 @@ class Windows(unittest.TestCase):
             def step(self, step):
                 with lock:
                     events.append(("start", step))
+                    if step.phase in waiting:
+                        release.set()
                 super().step(step)
                 with lock:
                     events.append(("end", step))
+                    ended.add(step.phase)
+                    if others <= ended:
+                        release.set()
 
         with tempfile.TemporaryDirectory(dir=os.environ.get("RAVEN_RUN_DIR") or None) as work, \
                 contextlib.redirect_stdout(io.StringIO()):
             options = {} if workers is None else {"workers": workers}
             executor = Recording(ROOT, work, runner, lambda root: "same", **options)
-            steps = planner.plan("windows")
             failure = None
             if fail:
                 fail = fail.replace("{work}", work)
@@ -647,6 +661,7 @@ class Windows(unittest.TestCase):
                 executor.execute(steps)
             except window.Failure as error:
                 failure = error
+            self.assertEqual(late, [], "the held build was never released")
             return steps, [tuple(a.replace(work, "{work}") for a in c) for c in calls], events, failure
 
     def test_t13_suite_jobs_need_their_producers(self):

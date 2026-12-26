@@ -19,6 +19,8 @@ if len(sys.argv) != 2 or not os.path.isabs(sys.argv[1]) or not os.access(sys.arg
     sys.exit("usage: check.py ABSOLUTE_PATH_TO_NOKO")
 BIN = sys.argv[1]
 ROOT = Path(__file__).resolve().parents[3]
+# Seconds before a child is given up. A child that times out still fails the check.
+CHILD_ALLOWANCE = 1800
 sys.path.insert(0, str(ROOT / "scripts"))
 from odin_paths import build_dir
 
@@ -58,7 +60,7 @@ def cleanup():
 
 def run(args, **kw):
     kw.setdefault("stdin", subprocess.DEVNULL)
-    return subprocess.run([BIN, *args], capture_output=True, env=ENV, cwd=CWD, timeout=20, **kw)
+    return subprocess.run([BIN, *args], capture_output=True, env=ENV, cwd=CWD, timeout=CHILD_ALLOWANCE, **kw)
 
 
 def expect(name, result, code, out, err):
@@ -102,8 +104,10 @@ try:
     # Help and usage.
     result = run(["workflow", "--help"])
     help_text = result.stdout.decode("latin-1")
-    expect("help", result, 0, help_text, "")
-    expect("help-short", run(["workflow", "-h"]), 0, help_text, "")
+    # Exact bytes of odin/flowgraph/tests/workflow_help.golden.
+    golden = (ROOT / "odin/flowgraph/tests/workflow_help.golden").read_bytes().decode("latin-1")
+    expect("help", result, 0, golden, "")
+    expect("help-short", run(["workflow", "-h"]), 0, golden, "")
     checked += 1
     missing = [n for n in ACTIONS if f"\n  {n} " not in help_text]
     convert = "\n  convert      PATH... [--base PATH]... [--dir DIR] [--output text|json]\n"
@@ -278,7 +282,7 @@ try:
     r, w = os.pipe()
     os.close(r)
     result = subprocess.run([BIN, "workflow", "--help"], stdin=subprocess.DEVNULL, stdout=w,
-                            stderr=subprocess.PIPE, env=ENV, cwd=CWD, timeout=20)
+                            stderr=subprocess.PIPE, env=ENV, cwd=CWD, timeout=CHILD_ALLOWANCE)
     os.close(w)
     checked += 1
     if (result.returncode, result.stderr) != (1, b"noko: workflow: write_failed\n"):

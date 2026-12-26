@@ -26,7 +26,7 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-NAMES = ",".join("flowrun.window_" + n for n in """
+NAMES = ",".join("flowcore.window_" + n for n in """
 room_counts_source_workers_and_join refills_before_the_slowest_sibling_settles
 empty_has_zero_workers_and_one_join open_fails_on_shortage_without_state
 rejects_duplicate_start_and_stale_receipts failure_drains_and_never_joins
@@ -38,7 +38,7 @@ RAVEN = "-custom-attribute:raven_checked,raven_wrap"
 NOKO = "odin build odin/cmd/noko -vet -vet-packages:main,tui"
 BOTH = ("none", "speed")
 DEPS = "python -B .agents/skills/odin-package-design/scripts/deps.py"
-FORBID = "--forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven"
+FORBID = "--forbid odin/flowrun --forbid odin/adapter --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven"
 UNIT = "python -B tests/durable_window/unit_check.py {work}/window-unit"
 
 
@@ -49,7 +49,7 @@ def pair(script, prefix=""):
 DURABLE = [
     "odin/runstate/window.odin",
     "odin/runstate/window_test.odin",
-    f"{DEPS} odin/runstate --require odin/flowrun {FORBID}",
+    f"{DEPS} odin/runstate --require odin/flowcore {FORBID}",
     f"{DEPS} odin/runstore --require odin/runstate {FORBID}",
     UNIT,
 ]
@@ -71,10 +71,11 @@ DURABLE += [
     f"{NOKO} -o:speed -define:RUNHOST_DRIVER=true -out:{{work}}/driver-speed/noko",
     pair("tests/durable_window/fault_check.py", "driver-"),
 ]
-FANOUT = ["odin/flowrun/window.odin", "odin/flowrun/window_test.odin"]
+FANOUT = ["odin/flowcore/window.odin", "odin/flowcore/window_test.odin"]
 for m in ("none", "speed"):
     FANOUT += [
-        f"odin test odin/flowrun -vet -o:{m} {RAVEN} {SAFE} -define:ODIN_TEST_NAMES={NAMES} -out:{{work}}/window-{m}",
+        f"odin test odin/flowcore -vet -o:{m} {SAFE} -define:ODIN_TEST_NAMES={NAMES} -out:{{work}}/window-{m}",
+        f"odin test odin/flowcore -vet -o:{m} {SAFE} -out:{{work}}/flowcore-{m}",
         f"odin test odin/flowrun -vet -o:{m} {RAVEN} {SAFE} -out:{{work}}/flowrun-{m}",
     ]
     FANOUT += [f"odin test odin/{p} -vet -o:{m} {SAFE} -out:{{work}}/{p.split('/')[-1]}-{m}"
@@ -87,7 +88,7 @@ FANOUT += [
 ]
 QUICK = [
     UNIT + " --debug-only",
-    f"odin test odin/flowrun -vet -o:none {RAVEN} {SAFE} -define:ODIN_TEST_NAMES={NAMES} -out:{{work}}/window-none",
+    f"odin test odin/flowcore -vet -o:none {SAFE} -define:ODIN_TEST_NAMES={NAMES} -out:{{work}}/window-none",
 ]
 DUPLICATES = Counter([
     f"{NOKO} -debug -out:{{work}}/debug/noko",
@@ -97,7 +98,7 @@ DUPLICATES = Counter([
 ])
 # The counted packages of the quick unit script, fixed here and not read from the
 # runner: with the focused names they are the total the task describes.
-PACKAGES = (("runstate", "runstate", 14), ("runhost", "runhost", 49),
+PACKAGES = (("runstate", "runstate", 14), ("runhost", "runhost", 50),
             ("runstore", "runstore", 11), ("flowplan/local", "local", 10))
 UNITS = tuple(f"unit_check ok odin/{package} none {count} tests" for package, _, count in PACKAGES)
 QUICK_TOTAL = sum(count for _, _, count in PACKAGES) + len(NAMES.split(","))
@@ -112,7 +113,7 @@ def empty_pair(script, prefix=""):
 DEFAULT_DURABLE = [
     "odin/runstate/window.odin",
     "odin/runstate/window_test.odin",
-    f"{DEPS} odin/runstate --require odin/flowrun {FORBID}",
+    f"{DEPS} odin/runstate --require odin/flowcore {FORBID}",
     f"{DEPS} odin/runstore --require odin/runstate {FORBID}",
     UNIT,
     f"odin test odin/runstate -vet -o:none {SAFE} -out:{{work}}/runstate-none",
@@ -128,9 +129,10 @@ DEFAULT_DURABLE = [
     empty_pair("tests/durable_window/fault_check.py", "driver-"),
 ]
 DEFAULT_FANOUT = [
-    "odin/flowrun/window.odin",
-    "odin/flowrun/window_test.odin",
-    f"odin test odin/flowrun -vet -o:none {RAVEN} {SAFE} -define:ODIN_TEST_NAMES={NAMES} -out:{{work}}/window-none",
+    "odin/flowcore/window.odin",
+    "odin/flowcore/window_test.odin",
+    f"odin test odin/flowcore -vet -o:none {SAFE} -define:ODIN_TEST_NAMES={NAMES} -out:{{work}}/window-none",
+    f"odin test odin/flowcore -vet -o:none {SAFE} -out:{{work}}/flowcore-none",
     f"odin test odin/flowrun -vet -o:none {RAVEN} {SAFE} -out:{{work}}/flowrun-none",
     f"odin test odin/flowplan -vet -o:none {SAFE} -out:{{work}}/flowplan-none",
     f"odin test odin/flowplan/local -vet -o:none {SAFE} -out:{{work}}/local-none",
@@ -256,6 +258,22 @@ class Plans(unittest.TestCase):
                     changed = steps[:i] + mutant + steps[i + 1:]
                     self.assertFalse(matches(selector, changed), (selector, step.phase, mutant))
 
+    def test_split_packages_are_required(self):
+        for selector in ("durable", "windows"):
+            steps = planner.plan(selector, BOTH)
+            index = next(i for i, s in enumerate(steps) if s.phase == "package boundary runstate")
+            argv = tuple("odin/flowrun" if a == "odin/flowcore" else a for a in steps[index].argv)
+            self.assertNotEqual(argv, steps[index].argv)
+            changed = steps[:index] + [replace(steps[index], argv=argv)] + steps[index + 1:]
+            self.assertFalse(matches(selector, changed), (selector, "runstate requires flowrun"))
+        for selector in ("fanout", "windows"):
+            steps = planner.plan(selector, BOTH)
+            full = [s for s in steps if s.phase.startswith("unit tests full flowcore ")]
+            self.assertEqual(len(full), 2)
+            for step in full:
+                without = [s for s in steps if s != step]
+                self.assertFalse(matches(selector, without), (selector, "no full flowcore run"))
+
     def test_reuse_cwd_and_output_ownership(self):
         steps = planner.plan("windows", BOTH)
         self.assertEqual(sorted(s.share for s in steps if s.kind == "reuse"), sorted(planner.SHARED))
@@ -263,7 +281,7 @@ class Plans(unittest.TestCase):
         outputs = [s.output for s in steps if s.output and s.kind != "reuse"]
         self.assertEqual(len(outputs), len(set(outputs)))
         self.assertEqual(sum(s.argv[:2] == ("odin", "test") and s.kind == "run"
-                             and "ODIN_TEST_NAMES" not in " ".join(s.argv) for s in steps), 16)
+                             and "ODIN_TEST_NAMES" not in " ".join(s.argv) for s in steps), 18)
 
     def test_execution(self):
         for selector, wanted in (("durable", DURABLE), ("fanout", FANOUT)):
@@ -356,7 +374,7 @@ class Plans(unittest.TestCase):
                 execute(planner.plan("quick", BOTH), record)
         # A runner that expects one runhost test more or less refuses the true results.
         for step in (-1, 1):
-            stale = tuple(line.replace("49 tests", f"{49 + step} tests") for line in runner.QUICK_UNIT)
+            stale = tuple(line.replace("50 tests", f"{50 + step} tests") for line in runner.QUICK_UNIT)
             self.assertNotEqual(stale, runner.QUICK_UNIT)
             with mock.patch.object(runner, "QUICK_UNIT", stale), self.assertRaises(runner.Failure):
                 execute(planner.plan("quick", BOTH), Recorder())
@@ -408,7 +426,7 @@ class Plans(unittest.TestCase):
                     self.assertEqual(runner.main(["quick"]), 2)
 
     def test_quick_scan(self):
-        source = (ROOT / "odin/flowrun/window_test.odin").read_text()
+        source = (ROOT / "odin/flowcore/window_test.odin").read_text()
         first = "window_budget_bounds_every_debit ::"
         other = "window_stale_receipts_never_authorize_more_work ::"
         with scratch() as directory:
@@ -496,7 +514,7 @@ class Tasks(unittest.TestCase):
                              if selector == "windows" else [], name)
         depends = [d for task in tasks.values() for d in task.get("depends", [])]
         described = f"Quick edit check: {QUICK_TOTAL} counted window tests "
-        self.assertEqual(QUICK_TOTAL, 95)
+        self.assertEqual(QUICK_TOTAL, 96)
         self.assertTrue(tasks["test:window-quick"]["description"].startswith(described))
         stale = tasks["test:window-quick"]["description"].replace(str(QUICK_TOTAL), str(QUICK_TOTAL - 1), 1)
         self.assertFalse(stale.startswith(described))

@@ -32,7 +32,8 @@ commands = [audit]
 if pkg == "runstate":
     deps = ["python", "-B", ".agents/skills/odin-package-design/scripts/deps.py"]
     commands.extend([
-        deps + [path, "--require", "odin/flowrun", "--forbid", "odin/flowapi",
+        deps + [path, "--require", "odin/flowcore", "--forbid", "odin/flowrun",
+                "--forbid", "odin/adapter", "--forbid", "odin/flowapi",
                 "--forbid", "odin/cmd", "--forbid", "vendor/raven"],
         deps + [path + "/replay", "--require", path, "--require", "vendor/raven/quint-odin"],
     ])

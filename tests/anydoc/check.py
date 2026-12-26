@@ -658,6 +658,20 @@ def check_replay_judgments(directory):
             ("a memory exit", 3, report), ("a signal", -11, report), ("a success", 0, report)):
         refused(lambda: caught(code, text), what)
 
+    # A path or runner that holds the words of a record is not a record; a real
+    # success record or memory report beside the same report is still refused.
+    odd_path = "/Replayed 3/memory error/stop_run.itf.json"
+    odd_runner = "/memory error/Replayed 3/b"
+    odd = scripted_report(odd_runner, odd_path, 2, "Commit_Failed", "STATE_MISMATCH", fields)
+
+    def caught_odd(text):
+        replay_caught(Scripted(lambda argv: (1, text)), "caught", odd_runner, odd_path, 2, "Commit_Failed",
+                      "STATE_MISMATCH", fields)
+
+    caught_odd(odd)
+    refused(lambda: caught_odd(odd + "Replayed 1 traces (anydoc) leaks=0 bad_frees=0\n"), "a real success record")
+    refused(lambda: caught_odd(odd + "memory error: 1 leaked allocations, 0 bad frees\n"), "a real memory report")
+
 
 def check_judgments(directory):
     """Before any build: every judgment accepts its own intended result and

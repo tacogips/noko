@@ -1262,7 +1262,6 @@ check(tui_help.returncode == 0 and tui_help.stderr == b"" and
 
 # Dedicated help for routes that provide it (sole --help only, never -h).
 DEDICATED = {
-    ("workflow", "--help"): b"usage: noko workflow inspect FILE\n",
     ("workflow", "validate", "--help"): b"usage: noko workflow validate [--check-agent] --file FILE\n",
     ("workflow", "run", "--help"): b"usage: noko workflow run [--max-steps N] [--deadline-ms N] [--authorize-launch --claude PATH --workdir DIR --home DIR [--model NAME]] FILE\n",
     ("workflow", "run", "--store", "--help"): b"usage: noko workflow run --store ROOT --run-id ID",
@@ -1281,6 +1280,13 @@ for args, prefix in DEDICATED.items():
     check(proc.stdout != EXPECTED and proc.stdout != narrow.stdout, f"{args}: distinct from root and ai help")
     again = run(list(args))
     check(again.stdout == proc.stdout, f"{args}: help is deterministic")
+# The workflow help is the reviewed text, exact to the byte, from the one file every check reads.
+workflow_help = open(os.path.join(REPO, "odin/flowgraph/tests/workflow_help.golden"), "rb").read()
+proc = run(["workflow", "--help"])
+check((proc.returncode, proc.stdout, proc.stderr) == (0, workflow_help, b""),
+      "workflow --help: dedicated help, bytes of odin/flowgraph/tests/workflow_help.golden")
+check(proc.stdout != EXPECTED and proc.stdout != narrow.stdout, "workflow --help: distinct from root and ai help")
+check(run(["workflow", "--help"]).stdout == proc.stdout, "workflow --help: help is deterministic")
 # Session status and workflow inspect have no dedicated help: usage, exit 2.
 for args in (["session", "status", "--help"], ["workflow", "inspect", "--help"]):
     proc = run(args)
@@ -1943,7 +1949,7 @@ OVERRIDES = [["--endpoint", "http://127.0.0.1:1"], ["--access-key", "k"], ["--se
              ["--region", "r"], ["--proxy", "http://127.0.0.1:1"], ["--s3", "1"], ["--url", "x"], ["--store", "x"]]
 ST_COMMON = ["--dir-fd", "3", "--grant-fd", "4", "--attempt", "1", "--owner", "7", "--generation", "1", "--bucket", "demo"]
 ST_REFUSED = [
-    ["storage"], ["storage", "bogus"], ["storage", "PUT"], ["storage", "put "], ["storage", "s3"],
+    ["storage"], ["storage", "bogus"], ["storage", "PUT"], ["storage", "put "],
     ["storage", "--help", "extra"], ["storage", "-h", "-h"], ["storage", "put", "--help", "x"], ["storage", "get", "-h", "--key", "k"],
     ["storage", "put"], ["storage", "get", *ST_COMMON], ["storage", "put", *ST_COMMON[:-2], "--key", "a/x"],
     ["storage", "get", *ST_COMMON, "--key", "a/x", "--key", "a/y"],
@@ -1985,6 +1991,43 @@ for args in (["Storage", "get"], [" storage", "get"]):
     proc = run(args)
     check(proc.returncode == 2 and proc.stdout == b"", f"{args}: near spelling exit {proc.returncode}")
     check(b"invalid storage arguments" not in proc.stderr, f"{args}: near spelling reached the storage parser")
+# `noko storage s3` is a command of its own (docs/migration/noko-s3-live.md, "Command
+# line"): no arguments, --help and -h print the usage, exit 0 and touch nothing.
+# The rows are copied by hand from that section, indented by two more spaces.
+S3_COMMANDS = (
+    b"  noko storage s3 login    --account NAME --endpoint URL --region REGION --bucket BUCKET\n"
+    b"                           [--prefix PREFIX/] [--allow read,write,delete] [--max-bytes N] [--replace] < KEY.json\n"
+    b"  noko storage s3 accounts\n"
+    b"  noko storage s3 logout   --account NAME\n"
+    b"  noko storage s3 check    --account NAME\n"
+    b"  noko storage s3 put      --account NAME --key KEY [--if-match ETAG] [--if-none-match ETAG] < BODY\n"
+    b"  noko storage s3 get      --account NAME --key KEY [--range FIRST-LAST] [--if-match ETAG] [--if-none-match ETAG]\n"
+    b"  noko storage s3 head     --account NAME --key KEY\n"
+    b"  noko storage s3 list     --account NAME [--prefix PREFIX] [--delimiter TEXT] [--limit N] [--cursor CURSOR]\n"
+    b"  noko storage s3 delete   --account NAME --key KEY\n")
+# Exit code names of the design's exit table; INPUT is the later Input_Failed status.
+S3_CODES = ("NOT_FOUND", "NO_BUCKET", "PRECONDITION", "NOT_MODIFIED", "RANGE", "LIMIT", "REJECTED", "BAD_RESPONSE",
+            "INPUT", "STORE", "OUTPUT", "USAGE", "CONFIG", "ACCESS", "TEMPORARY", "UNKNOWN_RESULT", "CANCELLED")
+s3_help = run(["storage", "s3"])
+for args in (["storage", "s3"], ["storage", "s3", "--help"], ["storage", "s3", "-h"]):
+    proc = run(args)
+    check(proc.returncode == 0 and proc.stderr == b"", f"{args}: s3 help exit {proc.returncode}")
+    check(proc.stdout == s3_help.stdout, f"{args}: the three s3 help forms print the same bytes")
+    check(proc.stdout.startswith(b"usage:\n" + S3_COMMANDS), f"{args}: the command rows of noko-s3-live.md")
+    check(b"chmod 600" in proc.stdout, f"{args}: the key file needs chmod 600")
+    missing = [name for name in S3_CODES if not re.search(rb"\b" + name.encode() + rb"\b", proc.stdout)]
+    check(not missing, f"{args}: exit code names absent: {missing}")
+    check(tree(SCRATCH) == snapshot, f"{args}: s3 help changed the scratch tree")
+    check(not os.path.exists(SENTINEL), f"{args}: s3 help launched a program")
+    check(CANARY.encode() not in proc.stdout + proc.stderr, f"{args}: s3 help echoed a secret")
+    check(proc.stdout != EXPECTED and proc.stdout != sroot.stdout, f"{args}: s3 help is the root or storage help")
+S3_USAGE_ERROR = b'{"error":{"code":"USAGE","message":"Bad arguments. Run: noko storage s3 --help"}}\n'
+for args in (["storage", "s3", "copy"], ["storage", "s3", "--help", "extra"]):
+    proc = run(args)
+    check(proc.returncode == 2 and proc.stdout == b"" and proc.stderr == S3_USAGE_ERROR,
+          f"{args}: s3 usage refusal exit {proc.returncode} {proc.stderr!r}")
+    check(tree(SCRATCH) == snapshot, f"{args}: s3 refusal changed the scratch tree")
+    check(not os.path.exists(SENTINEL), f"{args}: s3 refusal launched a program")
 check(tree(SCRATCH) == snapshot, "storage help or refusal changed the scratch tree")
 check(os.listdir(HOME) == [] and os.listdir(CWD) == [], "storage help or refusal wrote HOME or the working directory")
 check(not os.path.exists(STORE), "storage help or refusal created a store")

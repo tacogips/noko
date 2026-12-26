@@ -21,7 +21,7 @@ def copy_tree(folder):
     odin = folder / "odin"
     odin.mkdir()
     (folder / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
-    # runstore -> runstate -> flowrun -> flowgraph -> flowplan. Odin
+    # runstore -> runstate -> flowcore -> flowgraph -> flowplan. Odin
     # resolves #load relative to the staged path, including linked packages.
     fixture = Path("examples/workflows/fanout.json")
     (folder / fixture).parent.mkdir(parents=True, exist_ok=True)

@@ -176,6 +176,11 @@ disposition :: proc(sig: posix.Signal) -> uintptr {
 	return old.handler
 }
 
+// XNU marks a descriptor that carried bytes in the flags GETFL answers, and
+// SETFL cannot clear the mark. Every other bit is compared.
+@(private = "file")
+FD_WAS_WRITTEN :: c.int(0x10000)
+
 @(private = "file")
 delivery_is_bounded_and_restores_flags :: proc(t: ^testing.T) {
 	ends: [2]posix.FD
@@ -226,7 +231,7 @@ delivery_is_bounded_and_restores_flags :: proc(t: ^testing.T) {
 	for posix.write(ends[1], &filler[0], 1) > 0 {}
 	testing.expect(t, posix.fcntl(ends[1], .SETFL, flags) >= 0, "blocking again")
 	testing.expect_value(t, deliver(ends[1], data, deadline_after(50 * time.Millisecond), false), Io.Timeout)
-	testing.expect(t, posix.fcntl(ends[1], .GETFL) == flags, "flags after a timeout")
+	testing.expect(t, posix.fcntl(ends[1], .GETFL) &~ FD_WAS_WRITTEN == flags &~ FD_WAS_WRITTEN, "flags after a timeout")
 }
 
 // An interrupted restoration is repeated a bounded number of times, a failed one

@@ -11,7 +11,7 @@ The work was designed and measured on base 87ed07e. It now sits on 3f1178b, whic
 - `documentcli/check.py` builds three `noko` binaries, not four,
 - the window plan has no optimized step. The builds started first are the two of the last mode that runs, so `-debug` in the default run.
 
-Both forms take their modes from `scripts/check_modes.py`. T14 writes out both. `scripts/verify_check_modes.py` got one exemption, for `tests/parallel/check.py`, which writes command lists and compiles nothing, as the two other command-list tests do. T13's fake build takes 1.5 s: with 0.2 s the mutant M9 survived in the default run. With two workers both builds may still end together, so T13 also compares the jobs themselves.
+Both forms take their modes from `scripts/check_modes.py`. T14 writes out both. `scripts/verify_check_modes.py` got one exemption, for `tests/parallel/check.py`, which writes command lists and compiles nothing, as the two other command-list tests do. With two workers T13 holds one driver build open until all steps that do not need it have ended, or a suite that needs it has started, so M9 fails every time and not only when the two fake builds happen to end apart. T13 also compares the jobs themselves.
 
 ## 1. Current gap
 
@@ -275,7 +275,7 @@ The seven `.sh` files, `plan.py`, both existing `check.py` files of the matrix a
 | T11 `leftover_is_removed_and_counted` | A passing script leaves an orphan. Outcome passed, `leftover=1`, pid gone. |
 | T12 `foreign_processes_are_untouched` | A process of another temp directory with a similar name (`t1` against `t10`) survives. `members` never returns the runner, its group or its ancestors. |
 | T13 `suite_jobs_need_their_producers` | No step runs. The prerequisites of every job of `plan("windows")` equal those derived in the test from the build outputs and shared records, with ordinary, driver and reuse edges present. It sees a lost edge that two builds ending together would hide. |
-| T13 `windows_plan_in_parallel` | With a recording runner and 2 workers, `plan("windows")` runs the same multiset of commands as with 1 worker. Every binary suite starts after the end of its two builds, every reuse after its producer. A failing build starts no suite that needs it. |
+| T13 `windows_plan_in_parallel` | With a recording runner and 2 workers, `plan("windows")` runs the same multiset of commands as with 1 worker. Every binary suite starts after the end of its two builds, every reuse after its producer. A failing build starts no suite that needs it. With 2 workers one driver build is held open until every step that does not need it has ended. |
 | T14 `wiring` | `mise.toml`: the new task has the exact text below and is once in `[tasks.test]`. `tests/runhost_native.py` yields exactly the two `odin test` commands written out in the test. The four document builds are the four argument vectors written out in the test. |
 | T15 `no_shared_resource_appears` | Scan the seven scripts and the Python files they name, followed through their local imports, for `.bind(`, `.listen(`, `gettempdir`, a write below `"/tmp` and a fixed file directly under `.raven`. The allowed list holds the shared parents of section 4. |
 
@@ -293,8 +293,6 @@ Mutation controls. The check copies `pool.py`, `matrix.py` and `run.py` to a scr
 | M8 final snapshot comparison removed | T10 |
 | M10 `run_jobs` accepts more than two workers | T2 |
 | M9 suite dependencies dropped in `run.py` | T13 jobs, naming the missing dependencies, and T13 run |
-
-The T13 run needs the whole plan to pass. It does not while `plan("windows")` requires `odin/flowrun/window.odin` and its test, which are under `odin/flowcore` (REQ-engine-02). The T13 jobs test does not depend on those files.
 
 The task, placed after `verify:cli-matrix`:
 

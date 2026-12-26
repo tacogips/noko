@@ -43,7 +43,7 @@ LANES = {
     "authoring": {
         "flowplan": """Compile one immutable executable workflow plan shared by inspection,
         admission and execution as described in docs/migration/runtime.md R1. Audit actual
-        odin/flowrun/plan.odin and odin/flowgraph first. Use one bounded parser, dense
+        odin/flowcore/plan.odin and odin/flowgraph first. Use one bounded parser, dense
         indices, allocator-owned strings and explicit tagged edges. Resolve distinct node
         and step identities, parameters, inheritance, guards, projections and requirements.
         Never drop unsupported behavior. Require precise field diagnostics with no secrets.

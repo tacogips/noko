@@ -823,9 +823,9 @@ for args in (["workflow", "serve", "--help"],):
     proc = run(args)
     check((proc.returncode, proc.stdout, proc.stderr) == (0, golden, b""), f"{' '.join(args)}: exact golden bytes")
 proc = run(["workflow", "--help"])
-check((proc.returncode, proc.stdout, proc.stderr) == (
-    0, b"usage: noko workflow inspect FILE\nInspect local JSON topology only. Does not validate executability.\n", b""),
-    "workflow --help: exact golden bytes")
+workflow_help = (ROOT / "odin/flowgraph/tests/workflow_help.golden").read_bytes()
+check((proc.returncode, proc.stdout, proc.stderr) == (0, workflow_help, b""),
+    "workflow --help: exact bytes of odin/flowgraph/tests/workflow_help.golden")
 
 # ---------------------------------------------------------------------------
 print(f"{checked} checks, {len(failures)} failures")

@@ -248,7 +248,7 @@ def main():
 
     # With the injected failure suppressed, both cleanup traces must be refused.
     unarmed = binaries / "replay-unarmed"
-    run("build-replay-unarmed", "odin", "build", replay_stage.stage(evidence / "replay-unarmed", armed=False),
+    run("build-replay-unarmed", "odin", "build", replay_stage.stage(evidence / "replay-unarmed-tree", armed=False),
         "-vet", *check_modes.plain(), "-out:" + str(unarmed))
     for key, step in (("cleanup", 3), ("pending_cleanup", 4)):
         command = [str(unarmed), str(traces[key])]
