@@ -400,9 +400,7 @@ check_prompt_owner_through :: proc(owner: ^Owner, token: u64, stamp: Stamp, curr
 	if opened.reason != .None {return opened.reason}
 	image: i32 = -1
 	reason := check_prompt_opened(owner, token, stamp, current, anchor, dir, &image, after_walk, after_ctx)
-	released := image < 0 || release(image, release_ctx)
-	if !release(dir, release_ctx) {released = false}
-	if reason == .None && !released {return .IO}
+	if !release_read(image, dir, release, release_ctx) && reason == .None {return .IO}
 	if reason == .Ownership_Lost {prompt_revoke(owner)}
 	return reason
 }
@@ -498,9 +496,7 @@ committed_prompt_through :: proc(root: i32, expected: rs.Header, plan: ^fc.Plan,
 			walked, reason = prompt_replay_pinned(root, i32(dir), fd, meta.device, uid, expected, anchor, &replay)
 		}
 	}
-	released := image < 0 || release(image, release_ctx)
-	if !release(i32(dir), release_ctx) {released = false}
-	if reason == .None && !released {reason = .IO}
+	if !release_read(image, i32(dir), release, release_ctx) && reason == .None {reason = .IO}
 	if reason != .None {status.reason = reason; return}
 	head, chain, summary = walked.head, walked.chain, walked.summary
 	status.revision = summary.revision
@@ -521,12 +517,13 @@ reopen_prompt_through :: proc(owner: ^Owner, token: u64, expected: rs.Header, bi
 	status.phase = .Read
 	if r := validate_owner_binding(owner, token); r != .None {status.reason = r; return}
 	invalidate_cursor(owner)
-	if binding.plan == nil || binding.identity != expected.identity || a == nil || b == nil || a == b {status.reason = .Invalid; return}
-	// The cursor above is gone, so neither workspace is live any more.
+	// The cursor above is gone, so neither workspace is live any more: every
+	// refusal from here on wipes each supplied one once.
 	defer if status.reason != .None {
-		mem.zero_explicit(a, size_of(rs.Workspace))
-		mem.zero_explicit(b, size_of(rs.Workspace))
+		if a != nil {mem.zero_explicit(a, size_of(rs.Workspace))}
+		if b != nil && b != a {mem.zero_explicit(b, size_of(rs.Workspace))}
 	}
+	if binding.plan == nil || binding.identity != expected.identity || a == nil || b == nil || a == b {status.reason = .Invalid; return}
 	dir, opened := open_run_directory(owner, token, expected.identity.run_id)
 	if opened.reason != .None {status = opened; return}
 	image: i32 = -1
@@ -546,9 +543,7 @@ reopen_prompt_through :: proc(owner: ^Owner, token: u64, expected: rs.Header, bi
 			if reason == .None {reason = validate_owner_binding(owner, token)}
 		}
 	}
-	released := image < 0 || release(image, release_ctx)
-	if !release(dir, release_ctx) {released = false}
-	if reason == .None && !released {reason = .IO}
+	if !release_read(image, dir, release, release_ctx) && reason == .None {reason = .IO}
 	if reason != .None {
 		if reason == .Ownership_Lost {prompt_revoke(owner)}
 		status.phase, status.reason = phase, reason

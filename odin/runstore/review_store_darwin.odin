@@ -363,7 +363,9 @@ review_inspect_at :: proc(owner: ^Owner, token, run_id, revision: u64, digest: D
 @(private)
 review_inspect_through :: proc(owner: ^Owner, token, run_id, revision: u64, digest: Digest, cancel: Cancel_Check, cancel_ctx: rawptr, release: Release, release_ctx: rawptr) -> (summary: Review_Summary, status: Status) {
 	status.phase = .Read
-	defer if status.reason == .Ownership_Lost && owner != nil {owner.poisoned = true; invalidate_cursor(owner)}
+	// A caller with a stale generation never revokes the owner it does not hold.
+	held := owner_valid(owner, token, i32(posix.getpid()))
+	defer if status.reason == .Ownership_Lost && held {owner.poisoned = true; invalidate_cursor(owner)}
 	pin, pinned := review_pin_open(owner, token, run_id, cancel, cancel_ctx)
 	if pinned.reason != .None {status = pinned; return}
 	observed := pin.summary
@@ -399,9 +401,7 @@ classify_run_through :: proc(owner: ^Owner, token, run_id: u64, release: Release
 		_, reason = transfer_all_checked(fd, lead[:], 0, false, native_transfer)
 		if reason == .None && !private_named_binding(dir, fd, "journal", .Image, owner.root_device, owner.root_uid) {reason = .Ownership_Lost}
 	}
-	released := image < 0 || release(image, release_ctx)
-	if !release(dir, release_ctx) {released = false}
-	if reason == .None && !released {reason = .IO}
+	if !release_read(image, dir, release, release_ctx) && reason == .None {reason = .IO}
 	if reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
 	if reason != .None {status.reason = reason; return}
 	return classify_journal(lead[:]), status
@@ -547,7 +547,8 @@ review_resolve_initial :: proc(owner: ^Owner, token: u64, identity: rs.Identity,
 @(private)
 review_resolve_initial_through :: proc(owner: ^Owner, token: u64, identity: rs.Identity, proposed: Digest, cancel: Cancel_Check, cancel_ctx: rawptr, release: Release, release_ctx: rawptr) -> (outcome: Resolution, status: Status) {
 	status.phase = .Validate
-	defer if status.reason == .Ownership_Lost && owner != nil {owner.poisoned = true; invalidate_cursor(owner)}
+	held := owner_valid(owner, token, i32(posix.getpid()))
+	defer if status.reason == .Ownership_Lost && held {owner.poisoned = true; invalidate_cursor(owner)}
 	pin, pinned := review_pin_open(owner, token, identity.run_id, cancel, cancel_ctx)
 	if pinned.reason != .None {return .Unresolved, pinned}
 	found := Resolution.Unresolved
@@ -573,7 +574,8 @@ review_resolve :: proc(owner: ^Owner, token: u64, identity: rs.Identity, previou
 review_resolve_through :: proc(owner: ^Owner, token: u64, identity: rs.Identity, previous_revision: u64, previous: Digest, proposed_revision: u64, proposed: Digest, cancel: Cancel_Check, cancel_ctx: rawptr, release: Release, release_ctx: rawptr) -> (outcome: Resolution, status: Status) {
 	status.phase = .Validate
 	if previous_revision == 0 || previous_revision >= rs.MAX_REVISION || proposed_revision != previous_revision+1 {status.reason = .Invalid; return}
-	defer if status.reason == .Ownership_Lost && owner != nil {owner.poisoned = true; invalidate_cursor(owner)}
+	held := owner_valid(owner, token, i32(posix.getpid()))
+	defer if status.reason == .Ownership_Lost && held {owner.poisoned = true; invalidate_cursor(owner)}
 	pin, pinned := review_pin_open(owner, token, identity.run_id, cancel, cancel_ctx)
 	if pinned.reason != .None {return .Unresolved, pinned}
 	found := Resolution.Unresolved

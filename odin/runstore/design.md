@@ -240,6 +240,12 @@ accept a shorter valid-looking prefix on failure.
    success. After definite success a later close error is a separate
    cleanup failure and cannot undo the commit.
 
+Every inspection, replay, rebuild, resolution and evidence read closes the
+image and then the run directory, each once, before it publishes a result,
+verdict or cursor. A failed close after a sound read is IO: no head, stamp,
+summary or revision, and a resolution stays Unresolved. An earlier failure
+keeps its own reason. A definite write is never undone by a close.
+
 Return a closed reason plus phase and bounded revision/offset, no OS text.
 Distinguish Invalid, Busy, OwnershipLost, Policy, Unsupported, Missing,
 Incomplete, IdentityMismatch, Stale, Frozen, Limit, Corrupt, MissingResult,
