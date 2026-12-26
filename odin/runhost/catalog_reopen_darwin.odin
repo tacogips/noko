@@ -5,7 +5,9 @@ package runhost
 // `snapshot`, `instance` and `source` files plus the binding checksum are the
 // whole durable material. Verification grants no execution right by itself.
 
+import fr "../flowrun"
 import st "../runstore"
+import "core:mem"
 
 @(private)
 SNAPSHOT_FILE_NAME :: "snapshot"
@@ -28,34 +30,114 @@ read_snapshot_file :: proc(host_fd: i32, device: u64, buf: ^[CATALOG_SNAPSHOT_MA
 // and recomputes the committed policy. Binding_Info carries the Plan_1 pin
 // semantics, so the shared pin and ceiling checks apply unchanged.
 @(private)
-verify_catalog_binding :: proc(s: ^Session, host_fd: i32, device: u64, bytes: []u8) -> (info: Binding_Info, pin: Maybe([32]u8), r: st.Reason) {
+read_catalog_binding :: proc(host_fd: i32, device: u64, bytes: []u8, snap: ^[CATALOG_SNAPSHOT_MAX]u8) -> (info: Binding_Info, pin: [32]u8, n: int, r: st.Reason) {
 	kind := catalog_binding_kind(bytes)
 	if kind == .Invalid {
-		return {}, nil, .Corrupt
+		return {}, {}, 0, .Corrupt
 	}
 	h, boot, fp, ok := decode_binding_body(bytes)
 	if !ok {
-		return {}, nil, .Corrupt
+		return {}, {}, 0, .Corrupt
 	}
 	instance, pr := read_instance_pin(host_fd, device)
 	if pr != .None {
-		return {}, nil, pr
+		return {}, {}, 0, pr
 	}
-	snap: [CATALOG_SNAPSHOT_MAX]u8
-	n, sr := read_snapshot_file(host_fd, device, &snap)
+	used, sr := read_snapshot_file(host_fd, device, snap)
 	if sr != .None {
-		return {}, nil, sr
+		return {}, {}, 0, sr
 	}
-	rule, matched := catalog_binding_policy_rule(bytes, snap[:n], h.identity.definition, instance)
+	rule, matched := catalog_binding_policy_rule(bytes, snap[:used], h.identity.definition, instance)
 	if !matched {
-		return {}, nil, .Policy
+		return {}, {}, 0, .Policy
+	}
+	return {header = h, boot = boot, fingerprint = fp, kind = kind, version = .Plan_1, rule = rule}, instance, used, .None
+}
+
+@(private)
+verify_catalog_binding :: proc(s: ^Session, host_fd: i32, device: u64, bytes: []u8) -> (Binding_Info, Maybe([32]u8), st.Reason) {
+	snap: [CATALOG_SNAPSHOT_MAX]u8
+	info, pin, n, r := read_catalog_binding(host_fd, device, bytes, &snap)
+	if r != .None {
+		return {}, nil, r
 	}
 	s.is_catalog = true
 	copy(s.cat_snap[:], snap[:n])
 	s.cat_snap_n = n
-	pin = instance
-	info = {header = h, boot = boot, fingerprint = fp, kind = kind, version = .Plan_1, rule = rule}
 	return info, pin, .None
+}
+
+// A busy reader can only signal the run whose journal and frozen host agree.
+// It keeps the verified bytes local so owner acquisition starts with a fresh read.
+@(private)
+verify_catalog_cancel_target :: proc(s: ^Session, hname: string, binding: ^[BINDING_BYTES]u8, info: Binding_Info, pin: [32]u8, snapshot: []u8) -> st.Status {
+	header, summary, status := st.committed(s.root_fd, s.req.run_id)
+	if status.reason != .None {
+		return status
+	}
+	if header != info.header || summary.identity != info.header.identity || summary.contract != .V1 {
+		return {reason = .Identity_Mismatch, phase = .Validate}
+	}
+	source, err := make([]u8, fr.MAX_INPUT_BYTES, s.a)
+	if err != nil {
+		return {reason = .Limit, phase = .Validate}
+	}
+	defer {
+		mem.zero_explicit(raw_data(source), len(source))
+		delete(source, s.a)
+	}
+	n, r := read_cancel_material(s, "source", source, 0)
+	if r != .None {
+		return {reason = r, phase = .Validate}
+	}
+	if sha256(source[:n]) != header.identity.definition {
+		return {reason = .Corrupt, phase = .Validate}
+	}
+
+	seen_binding: [BINDING_BYTES]u8
+	if r = recheck_cancel_material(s, "binding", seen_binding[:], binding[:]); r != .None {
+		return {reason = r, phase = .Validate}
+	}
+	seen_pin: [32]u8
+	pin_bytes := pin
+	if r = recheck_cancel_material(s, INSTANCE_PIN_NAME, seen_pin[:], pin_bytes[:]); r != .None {
+		return {reason = r, phase = .Validate}
+	}
+	seen_snapshot: [CATALOG_SNAPSHOT_MAX]u8
+	if r = recheck_cancel_material(s, SNAPSHOT_FILE_NAME, seen_snapshot[:], snapshot); r != .None {
+		return {reason = r, phase = .Validate}
+	}
+	if !host_dir_ok(s.root_fd, s.host_fd, hname, s.device) {
+		return {reason = .Ownership_Lost, phase = .Validate}
+	}
+	return {}
+}
+
+@(private = "file")
+read_cancel_material :: proc(s: ^Session, name: string, dst: []u8, size: int) -> (int, st.Reason) {
+	fd, n, r := open_private_file(s.host_fd, name, dst, size, s.device)
+	if r != .None {
+		return 0, r
+	}
+	if !release_fd(s.platform.release_probe, fd) {
+		return 0, .IO
+	}
+	return n, .None
+}
+
+@(private = "file")
+recheck_cancel_material :: proc(s: ^Session, name: string, dst, original: []u8) -> st.Reason {
+	n, r := read_cancel_material(s, name, dst, len(original))
+	if r == .Missing || r == .Bad_Result {
+		return .Corrupt
+	}
+	if r != .None {
+		return r
+	}
+	if string(dst[:n]) != string(original) {
+		return .Corrupt
+	}
+	return .None
 }
 
 // Recheck after hydration and before launch rights. The snapshot file must

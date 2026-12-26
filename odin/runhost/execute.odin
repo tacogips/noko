@@ -1828,9 +1828,22 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 			return false
 		}
 	} else {
-		// A derived child is checked through the shared hook, never by the plain
-		// policy rule, and a plain binding never reaches the hook.
-		info, _, vreason := verify_binding_any(host_fd, s.device, &binding_buf)
+		catalog_kind := catalog_binding_kind(binding_buf[:])
+		info: Binding_Info
+		vreason: st.Reason
+		catalog_pin: [32]u8
+		catalog_snap: [CATALOG_SNAPSHOT_MAX]u8
+		catalog_n: int
+		switch catalog_kind {
+		case .Ordinary:
+			info, catalog_pin, catalog_n, vreason = read_catalog_binding(host_fd, s.device, binding_buf[:], &catalog_snap)
+		case .Invalid:
+			// Derived children use the shared hook. Plain bindings never reach it.
+			info, _, vreason = verify_binding_any(host_fd, s.device, &binding_buf)
+		case .Model, .Profile, .Monitored, .Http:
+			// These catalog modes require separate sealed-manifest verification.
+			vreason = .Corrupt
+		}
 		if vreason != .None {
 			set_store_error(out, vreason, .Validate)
 			return false
@@ -1875,6 +1888,13 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 		if r := progress_open(s, binding_buf[:], fp); r != .None {
 			set_store_error(out, r, .Validate)
 			return false
+		}
+		if catalog_kind == .Ordinary {
+			status := verify_catalog_cancel_target(s, hname, &binding_buf, info, catalog_pin, catalog_snap[:catalog_n])
+			if status.reason != .None {
+				set_store_error(out, status.reason, status.phase)
+				return false
+			}
 		}
 	}
 	return cancel_mark_and_wait(s, out, host_fd)

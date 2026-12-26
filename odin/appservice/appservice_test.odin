@@ -808,22 +808,30 @@ Faults :: struct {
 	swap_on_open:  int, // after this open returned
 	swap_on_stat:  int, // before this status is read
 	path, healthy: string,
+	lock_errors:   []posix.Errno, // then use the native open
+	lock_opens:    int,
+	lock_flags:    [EINTR_LIMIT]posix.O_Flags,
+	lock_fd:       posix.FD,
 	// Releases: each is made for real and then reported as refused.
 	closes, unlocks: int,
 	fail_close:      int, // from 1; 0 none
 	fail_unlock:     bool,
+	closed_fds:     [2]posix.FD,
+	unlocked_fd:    posix.FD,
 }
 
 @(private = "file")
 fault_unlock :: proc(user: rawptr, fd: posix.FD) -> bool {
 	f := (^Faults)(user)
 	f.unlocks += 1
+	f.unlocked_fd = fd
 	return native_unlock(nil, fd) && !f.fail_unlock
 }
 
 @(private = "file")
 fault_close :: proc(user: rawptr, fd: posix.FD) -> bool {
 	f := (^Faults)(user)
+	if f.closes < len(f.closed_fds) {f.closed_fds[f.closes] = fd}
 	f.closes += 1
 	return native_close(nil, fd) && f.closes != f.fail_close
 }
@@ -836,6 +844,17 @@ faulty_files :: proc(f: ^Faults) -> Log_Files {
 @(private = "file")
 fault_open :: proc(user: rawptr, dir: posix.FD, name: cstring, flags: posix.O_Flags, mode: posix.mode_t) -> posix.FD {
 	f := (^Faults)(user)
+	if string(name) == string(LOCK_NAME) {
+		attempt := f.lock_opens
+		f.lock_opens += 1
+		if attempt < len(f.lock_flags) {f.lock_flags[attempt] = flags}
+		if attempt < len(f.lock_errors) {
+			posix.set_errno(f.lock_errors[attempt])
+			return -1
+		}
+		f.lock_fd = native_open(nil, dir, name, flags, mode)
+		return f.lock_fd
+	}
 	f.opens += 1
 	if f.fail_open != 0 && (f.opens == f.fail_open || (f.always && f.opens > f.fail_open)) {
 		posix.set_errno(f.error)
@@ -920,11 +939,83 @@ rotation :: proc(t: ^testing.T) {
 	testing.expect(t, !exists(fmt.tprintf("%s/supervisor.jsonl.1", swapped)))
 }
 
+// Force the cold-open race and verify that only an existing lock can recover it.
+@(private = "file")
+expect_lock_open_recovery :: proc(t: ^testing.T) {
+	Case :: struct {
+		name: string,
+		errors: []posix.Errno,
+		attempts, create_attempts: int,
+		lock_exists: bool,
+		fail_unlock: bool,
+		fail_close: int,
+		failures: u64,
+	}
+	interrupted: [EINTR_LIMIT]posix.Errno
+	for &err in interrupted {err = .EINTR}
+	cases := [?]Case{
+		{name = "race", errors = {.ENOENT}, attempts = 2, create_attempts = 1, lock_exists = true},
+		{name = "interrupted-race", errors = {.EINTR, .ENOENT, .EINTR}, attempts = 4, create_attempts = 2, lock_exists = true},
+		{name = "missing", errors = {.ENOENT}, attempts = 2, create_attempts = 1, failures = 1},
+		{name = "descriptors", errors = {.EMFILE}, attempts = 1, create_attempts = 1, failures = 1},
+		{name = "interrupted", errors = interrupted[:], attempts = EINTR_LIMIT, create_attempts = EINTR_LIMIT, failures = 1},
+		{name = "race-unlock", errors = {.ENOENT}, attempts = 2, create_attempts = 1, lock_exists = true, fail_unlock = true, failures = 1},
+		{name = "race-close", errors = {.ENOENT}, attempts = 2, create_attempts = 1, lock_exists = true, fail_close = 2, failures = 1},
+	}
+	for c in cases {
+		dir, made := folder(c.name)
+		if !testing.expect(t, made) {return}
+		defer erase(dir)
+		s, opened := logging(dir, {1, 4})
+		if !testing.expect(t, opened) {return}
+		defer testing.expect(t, shutdown(s, 10_000))
+		if c.lock_exists {
+			// An independent open supplies the lock that the losing creator can use.
+			fd := posix.open(cstr(fmt.tprintf("%s/supervisor.lock", dir)), {.CREAT, .EXCL, .RDWR, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
+			if !testing.expect(t, fd >= 0) {return}
+			if !testing.expect_value(t, posix.close(fd), posix.result.OK) {return}
+		}
+
+		faults := Faults{lock_errors = c.errors, fail_unlock = c.fail_unlock, fail_close = c.fail_close}
+		log_event(s, "feed", "started", "", LOG_LOCK_MS, faulty_files(&faults))
+		testing.expectf(t, faults.lock_opens == c.attempts, "%s: got %d lock opens, expected %d", c.name, faults.lock_opens, c.attempts)
+		for flags, i in faults.lock_flags[:min(faults.lock_opens, c.attempts)] {
+			want: posix.O_Flags = {.RDWR, .NOFOLLOW, .NONBLOCK, .CLOEXEC}
+			if i < c.create_attempts {want += {.CREAT}}
+			testing.expect_value(t, flags, want)
+		}
+		testing.expectf(t, log_failures(s) == c.failures, "%s: got %d failures, expected %d", c.name, log_failures(s), c.failures)
+		path := fmt.tprintf("%s/supervisor.jsonl", dir)
+		if !c.lock_exists {
+			_, lock_seen := read_text(fmt.tprintf("%s/supervisor.lock", dir))
+			_, log_seen := read_text(path)
+			testing.expect_value(t, lock_seen, Seen.Absent)
+			testing.expect_value(t, log_seen, Seen.Absent)
+			testing.expect_value(t, faults.opens, 0)
+			testing.expect_value(t, faults.unlocks, 0)
+			testing.expect_value(t, faults.closes, 0)
+			continue
+		}
+		testing.expect_value(t, faults.unlocks, 1)
+		testing.expect_value(t, faults.closes, 2)
+		testing.expect_value(t, faults.unlocked_fd, faults.lock_fd)
+		testing.expect(t, faults.closed_fds[0] >= 0 && faults.closed_fds[0] != faults.lock_fd)
+		testing.expect_value(t, faults.closed_fds[1], faults.lock_fd)
+		started :: `{"detail":null,"event":"started","name":"feed"}` + "\n"
+		testing.expect_value(t, text_of(t, path), started)
+		log_event(s, "feed", "exited", "", LOG_LOCK_MS)
+		testing.expect_value(t, log_failures(s), c.failures)
+		testing.expect_value(t, text_of(t, path), started + `{"detail":null,"event":"exited","name":"feed"}` + "\n")
+	}
+}
+
 // A refused release of the lock or of the data file is one failure of the
 // event, whose line is written once, and nothing is released twice. A refused
 // close before a rotation renames nothing.
 @(test)
 refused_releases :: proc(t: ^testing.T) {
+	expect_lock_open_recovery(t)
+
 	Case :: struct {
 		fail_close:  int,
 		fail_unlock: bool,
