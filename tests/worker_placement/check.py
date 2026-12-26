@@ -15,9 +15,8 @@ Checks per executable
               at most two children at once, empty child environment, only
               descriptors 0 to 5, the fixed limits, and charges equal to
               the number of accepted attempts
-  inspect     read-only: the root bytes are identical before and after, a
-              missing store and a damaged store are rejected, and the output
-              never contains a private path or raw input
+  inspect     fresh processes leave the complete batch tree unchanged and
+              distinguish missing, corrupt and unsupported-version stores
   cancel      a durable request on a finished batch is recorded and repeats
   recovery    a controller and its children are killed during a run, then
               `resume` converges with one receipt per job and no refund
@@ -27,12 +26,15 @@ A failed check is printed and the script exits 1. A pass claims only what is
 listed here.
 """
 import base64
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
+import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -51,7 +53,9 @@ sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from odin_paths import build_dir  # noqa: E402
 
 WORK = Path(os.path.realpath(tempfile.mkdtemp(prefix="worker-placement-", dir=build_dir(ROOT))))
-ENV = {"PATH": "/usr/bin:/bin"}
+HOME = WORK / "home"
+HOME.mkdir(mode=0o700)
+ENV = {"PATH": "/usr/bin:/bin", "HOME": str(HOME)}
 FORMATS = {"Unknown", "Csv", "Text", "Markdown", "Rtf", "Pdf", "Epub"}
 
 failures = []
@@ -91,12 +95,19 @@ def run(exe, args, data=b"", timeout=120):
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def unique_json_object(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
+
+
 def parse(out):
     lines = out.decode("utf-8", "replace").splitlines()
     if len(lines) != 1:
         return None
     try:
-        return json.loads(lines[0])
+        return json.loads(lines[0], object_pairs_hook=unique_json_object)
     except ValueError:
         return None
 
@@ -117,11 +128,17 @@ def tree_digest(root):
     return h.hexdigest()
 
 
-def expect_reject(exe, label, args, reason, data=b""):
+def expect_reject(exe, label, args, reason, data=b"", *, op=None):
     code, out, err = run(exe, args, data)
     doc = parse(out)
-    check(code == 2 and doc is not None and doc.get("outcome") == "rejected" and doc.get("reason") == reason,
-          f"{label}: exit {code} {out[:200]!r} wanted rejected {reason}")
+    if op is None:
+        check(code == 2 and isinstance(doc, dict) and doc.get("outcome") == "rejected" and doc.get("reason") == reason,
+              f"{label}: exit {code} {out[:200]!r} wanted rejected {reason}")
+    else:
+        expected = {"v": 1, "op": op, "outcome": "rejected", "reason": reason}
+        actual_reason = doc.get("reason") if isinstance(doc, dict) else None
+        check(code == 2 and doc == expected and type(doc["v"]) is int,
+              f"{label}: exit {code}, reason {actual_reason!r}, expected exact {reason!r} rejection")
     check(err == b"", f"{label}: standard error must stay empty")
     return doc
 
@@ -187,26 +204,166 @@ def stage_classify(mode, exe):
     return root, doc
 
 
+def tree_snapshot(root):
+    """Capture identities and contents without following links."""
+    entries = {}
+
+    def visit(path):
+        info = path.lstat()
+        digest = None
+        if stat.S_ISREG(info.st_mode):
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        elif not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"{root.name}: unexpected file type at {path.relative_to(root)}")
+        entries[path.relative_to(root).as_posix()] = (
+            info.st_mode, info.st_size, digest, (info.st_dev, info.st_ino),
+        )
+        if stat.S_ISDIR(info.st_mode):
+            for child in sorted(path.iterdir()):
+                visit(child)
+
+    visit(root)
+    return dict(sorted(entries.items()))
+
+
+def require_fixture(condition, root, what):
+    if not condition:
+        raise ValueError(f"{root.name} inspect fixture: {what}")
+
+
+def require_closed_store(root):
+    for suffix in ("-journal", "-wal", "-shm"):
+        require_fixture(not os.path.lexists(root / f"state.db{suffix}"), root, f"state.db{suffix} present")
+
+
+def connect_db(root, mode):
+    return closing(sqlite3.connect(f"{(root / 'state.db').as_uri()}?mode={mode}", uri=True))
+
+
+def read_batch(root):
+    require_closed_store(root)
+    with connect_db(root, "ro") as db:
+        ok = db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        require_fixture(ok, root, "SQLite integrity_check did not return ok")
+        schema = db.execute("SELECT * FROM sqlite_schema ORDER BY type, name").fetchall()
+        batch = db.execute("SELECT * FROM batch ORDER BY id").fetchall()
+        kinds = db.execute("SELECT id, typeof(version) FROM batch ORDER BY id").fetchall()
+        require_fixture(kinds == [(1, "integer")], root, "expected one batch with id 1 and an integer version")
+        tables = {
+            "batch": batch,
+            "job": db.execute("SELECT * FROM job ORDER BY idx").fetchall(),
+            "slot": db.execute("SELECT * FROM slot ORDER BY slot").fetchall(),
+            "outbox": db.execute("SELECT * FROM outbox ORDER BY idx, attempt, gen, kind").fetchall(),
+        }
+    require_closed_store(root)
+    return schema, tables
+
+
+def non_database_entries(snapshot):
+    entries = snapshot.copy()
+    entries.pop("state.db", None)
+    # Unlinking a directory entry can change the root directory's size.
+    mode, _, digest, identity = entries["."]
+    entries["."] = (mode, None, digest, identity)
+    return entries
+
+
+def inspect_fixtures(mode, root, source):
+    schema, tables = read_batch(root)
+    require_fixture(tree_snapshot(root) == source, root, "independent SQLite read changed the source")
+    missing, broken, unsupported = copies = [
+        WORK / f"{mode}-{case}" for case in ("missing-db", "broken", "unsupported")
+    ]
+    copied = {}
+    identities = {entry[-1] for entry in source.values()}
+    source_contents = {name: entry[:-1] for name, entry in source.items()}
+    for copy in copies:
+        shutil.copytree(root, copy, symlinks=True)
+        snapshot = tree_snapshot(copy)
+        require_fixture(stat.S_IMODE(snapshot["."][0]) == 0o700, copy, "root mode must be 0700")
+        require_fixture(stat.S_IMODE(snapshot["state.db"][0]) == 0o600, copy, "state.db mode must be 0600")
+        require_fixture({name: entry[:-1] for name, entry in snapshot.items()} == source_contents,
+                        copy, "copy differs from source")
+        copy_ids = {entry[-1] for entry in snapshot.values()}
+        require_fixture(identities.isdisjoint(copy_ids), copy, "copy shares a filesystem identity")
+        identities.update(copy_ids)
+        copied[copy] = snapshot
+
+    (missing / "state.db").unlink()
+    require_fixture(not os.path.lexists(missing / "state.db"), missing, "state.db still exists")
+
+    header = b"this is not a database at all"
+    with (broken / "state.db").open("r+b") as stream:
+        stream.seek(0)
+        stream.write(header)
+    original = (root / "state.db").read_bytes()
+    require_fixture((broken / "state.db").read_bytes() == header + original[len(header):],
+                    broken, "expected only the header overwrite")
+    with connect_db(broken, "ro") as db:
+        try:
+            db.execute("SELECT * FROM batch").fetchall()
+        except sqlite3.DatabaseError as error:
+            require_fixture(error.sqlite_errorcode == sqlite3.SQLITE_NOTADB, broken,
+                            f"expected SQLITE_NOTADB, got {error.sqlite_errorname}")
+        else:
+            require_fixture(False, broken, "SQLite read accepted the damaged header")
+
+    batch = tables["batch"][0]
+    version = 2 if batch[1] == 1 else 1
+    with connect_db(unsupported, "rw") as db:
+        updated = db.execute("UPDATE batch SET version = ? WHERE id = 1", (version,))
+        require_fixture(updated.rowcount == 1, unsupported, "version update must affect exactly one row")
+        db.commit()
+    new_schema, new_tables = read_batch(unsupported)
+    expected = dict(tables, batch=[(batch[0], version, *batch[2:])])
+    require_fixture(new_schema == schema and new_tables == expected, unsupported,
+                    "SQLite schema or rows differ beyond batch.version")
+
+    for copy, reason in zip(copies, ("missing", "corrupt", "unsupported-version")):
+        require_closed_store(copy)
+        snapshot = tree_snapshot(copy)
+        require_fixture(non_database_entries(snapshot) == non_database_entries(copied[copy]),
+                        copy, "non-database entries changed")
+        yield copy, reason, snapshot
+
+
+@contextmanager
+def unchanged_tree(root, baseline, label):
+    check(tree_snapshot(root) == baseline, f"{label}: tree differs before inspection")
+    try:
+        yield
+    finally:
+        check(tree_snapshot(root) == baseline, f"{label}: tree differs after inspection")
+
+
 def stage_inspect(mode, exe, root, first):
-    before = tree_digest(root)
-    code, out, _ = run(exe, ["inspect", "--root", str(root)])
-    doc = parse(out)
-    check(code == 0 and doc is not None and doc["op"] == "inspect" and doc["outcome"] == "complete", f"{mode} inspect {code} {out[:200]!r}")
-    check(tree_digest(root) == before, f"{mode} inspect changed the batch root")
-    if doc is not None:
-        check(doc["jobs"] == first["jobs"], f"{mode} inspect jobs differ from the run report")
-        check(doc["batch"] == first["batch"] and doc["pending"] == {"stop": 0, "ack": 0}, f"{mode} inspect batch or pending")
-    expect_reject(exe, f"{mode} inspect missing", ["inspect", "--root", str(private_root(f"{mode}-missing"))], "missing")
-    broken = private_root(f"{mode}-broken")
-    shutil.copy(root / "state.db", broken / "state.db")
-    os.chmod(broken / "state.db", 0o600)
-    with open(broken / "state.db", "r+b") as f:
-        f.seek(0)
-        f.write(b"this is not a database at all")
-    code, out, _ = run(exe, ["inspect", "--root", str(broken)])
-    doc = parse(out)
-    check(code == 2 and doc is not None and doc["outcome"] == "rejected" and doc["reason"] in ("corrupt", "unsupported-version"),
-          f"{mode} damaged store {code} {out[:200]!r}")
+    source = tree_snapshot(root)
+    digest = tree_digest(root)
+    for attempt in (1, 2):
+        label = f"{mode} inspect complete pass {attempt}"
+        with unchanged_tree(root, source, label):
+            code, out, _ = run(exe, ["inspect", "--root", str(root)])
+        check(tree_digest(root) == digest, f"{label}: batch root digest changed")
+        doc = parse(out)
+        check(code == 0 and isinstance(doc, dict) and doc.get("op") == "inspect" and doc.get("outcome") == "complete",
+              f"{label}: exit {code} {out[:200]!r}")
+        if isinstance(doc, dict):
+            check(doc.get("jobs") == first["jobs"], f"{label}: jobs differ from the run report")
+            check(doc.get("batch") == first["batch"] and doc.get("pending") == {"stop": 0, "ack": 0},
+                  f"{label}: batch or pending differs")
+            for field in ("charges", "launches", "revision", "epoch"):
+                check(doc.get(field) == first[field], f"{label}: {field} differs from the run report")
+            check(doc.get("children") == [] and doc.get("peak_children") == 0, f"{label}: unexpected children")
+
+    empty = private_root(f"{mode}-missing")
+    fixtures = [(empty, "missing", tree_snapshot(empty)), *inspect_fixtures(mode, root, source)]
+    for copy, reason, baseline in fixtures:
+        for attempt in (1, 2):
+            label = f"{mode} inspect {copy.name.removeprefix(mode + '-')} pass {attempt}"
+            with unchanged_tree(copy, baseline, label):
+                expect_reject(exe, label, ["inspect", "--root", str(copy)], reason, op="inspect")
+    check(tree_snapshot(root) == source and tree_digest(root) == digest,
+          f"{mode} inspect fixtures changed the original batch root")
 
 
 def stage_cancel(mode, exe, root):
