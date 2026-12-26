@@ -456,3 +456,34 @@ final native-journeys: ok. Shared build succeeded before task dispatch. Both com
 
 - `/Volumes/NVME 4TB/builds/raven/r1-parity-plans-5822d7a734e681b6/checks.2jevv4b0/builds.log`
 - `/Volumes/NVME 4TB/builds/raven/r1-parity-plans-5822d7a734e681b6/checks.2jevv4b0/verify-native-journeys.log`
+
+### Implementation-stage evidence
+
+Recomputed ownership against the current TSVs and pinned TOML at a5e62e1. The
+347 plan rows and 117 evidence replacements have 464 distinct capability keys
+and 581 source/key pairs. The 13 reference families partition the plan rows
+exactly. The path predicate gives 310 candidate joins and 37 empty joins.
+The triage join gives 82 assignments. The DOCSECTION scan gives 91 owned
+blocks and 56 with other owners. The 361 Rust test citations name 217 distinct
+functions. E88 joins through the exact key
+`vemna-feature:infra.md:Excluded command family`. Its Kaiba decision comes
+from the pinned row comment.
+
+The same foreground command ran on clean 6edf69a6d0c5f9c1c64df9b435c1e657dc308fd3,
+the independently approved design commit. At 07:21:15 JST on 2026-12-27,
+`.raven/completion/parity-plans-check.json` recorded `finished: true`,
+`runnerExit: 0` and an empty failure list. The complete logs are:
+
+- Shared builds, exit 0.
+  `/Volumes/NVME 4TB/builds/raven/r1-parity-plans-5822d7a734e681b6/checks.m7hcz62f/builds.log`
+- `verify:native-journeys`, exit 0 in 23 seconds.
+  `/Volumes/NVME 4TB/builds/raven/r1-parity-plans-5822d7a734e681b6/checks.m7hcz62f/verify-native-journeys.log`
+
+The log verifies all 11 debug journeys together and separately, including both
+V1 cases. It records rejection of all 19 evidence mutants, standalone validation
+and the `native-journeys: ok` completion marker. The V1 cases exercise the file
+run and validation successes and refusals described above. The proposed
+`plan_family_unmapped_effect` and `documentation_with_runtime_rule` controls
+remain open. The whole scopes G01–G12, partial scopes G13–G17, workflow gaps
+G18–G19 and unverified feature links remain open for their owning consumers.
+The gate must check the candidate revision for independent implementation review.
