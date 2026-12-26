@@ -2,7 +2,8 @@ package main
 
 // ITF replay of odin/webactions/model.qnt. Each row decodes only `input`, runs
 // the public production transitions and compares `targets`, `seen` and the
-// effect counts. `vectors` mode runs the Lean #guard rows natively.
+// effect counts. A row that is no request must show the model's QUIET value as
+// `seen`. `vectors` mode runs the Lean #guard rows natively.
 
 import "core:encoding/json"
 import "core:fmt"
@@ -78,24 +79,34 @@ flag :: proc(obj: json.Object, key: string) -> bool {
 	return v
 }
 
-// An ITF map with string keys.
-entry :: proc(state: json.Object, name, key: string) -> json.Value {
+// The values of one ITF map in the order of KEYS. The map holds exactly those
+// keys, each once, in any order.
+keyed :: proc(state: json.Object, name: string) -> (values: [len(KEYS)]json.Value) {
 	pairs, ok := object(state[name], name)["#map"].(json.Array)
 	if !ok {fail("DECODE map", name)}
+	seen_keys: [len(KEYS)]bool
 	for pair in pairs {
 		row, is_row := pair.(json.Array)
 		if !is_row || len(row) != 2 {fail("DECODE map row", name)}
-		if found, is_text := row[0].(json.String); is_text && found == key {return row[1]}
+		key, is_text := row[0].(json.String)
+		at := -1
+		for known, i in KEYS {
+			if is_text && known == key {at = i}
+		}
+		if at < 0 {fail("DECODE map foreign key", name)}
+		if seen_keys[at] {fail("DECODE map repeated key", name)}
+		seen_keys[at], values[at] = true, row[1]
 	}
-	fail("DECODE map key", key)
+	for present in seen_keys {
+		if !present {fail("DECODE map missing key", name)}
+	}
+	return
 }
 
-count :: proc(state: json.Object, name, key: string) -> i64 {
-	return number(entry(state, name, key), name)
-}
-
-// Model versions above half of TOP stand for the same distance below max(u64).
+// Model versions lie in 0 ..= TOP. Those above half of TOP stand for the same
+// distance below max(u64).
 version :: proc(model: i64) -> u64 {
+	if model < 0 || model > TOP {fail("DECODE generation", "bounds")}
 	if model > TOP / 2 {return max(u64) - u64(TOP - model)}
 	return u64(model)
 }
@@ -107,16 +118,30 @@ named :: proc(names: [$E]string, value: string) -> E {
 	fail("DECODE name", value)
 }
 
-same_receipt :: proc(model: json.Object, got: wa.Receipt) -> bool {
-	return text(model, "out") == outcome_names[got.outcome] && version(integer(model, "gen")) == got.generation &&
+// generation is the decoded `gen` of model.
+same_receipt :: proc(model: json.Object, generation: u64, got: wa.Receipt) -> bool {
+	return text(model, "out") == outcome_names[got.outcome] && generation == got.generation &&
 	       text(model, "phase") == phase_names[got.phase] && u64(integer(model, "session")) == got.session
+}
+
+// The model's QUIET: what init, settle and seed show as `seen`.
+quiet :: proc(state: json.Object, at: int) {
+	seen := object(state["seen"], "seen")
+	none := wa.Receipt{outcome = .Created, generation = 0, phase = .Absent, session = 0}
+	receipt := object(seen["receipt"], "receipt")
+	if !same_receipt(receipt, version(integer(receipt, "gen")), none) || text(seen, "effect") != effect_names[.None] ||
+	   flag(seen, "replayed") {
+		fail("MISMATCH receipt", fmt.tprintf("state %d", at))
+	}
 }
 
 compare :: proc(state: json.Object, slots: ^[4]Slot, at: int) {
 	where_ := fmt.tprintf("state %d", at)
-	for key, i in KEYS {
+	targets := keyed(state, "targets")
+	launches, signals, swaps := keyed(state, "launches"), keyed(state, "signals"), keyed(state, "swaps")
+	for _, i in KEYS {
 		slot := &slots[i]
-		model := object(entry(state, "targets", key), "target")
+		model := object(targets[i], "target")
 		t := &slot.target
 		if version(integer(model, "gen")) != t.generation {fail("MISMATCH generation", where_)}
 		if text(model, "phase") != phase_names[t.phase] || u64(integer(model, "session")) != t.session ||
@@ -124,17 +149,21 @@ compare :: proc(state: json.Object, slots: ^[4]Slot, at: int) {
 			fail("MISMATCH target", where_)
 		}
 		latest := object(model["latest"], "latest")
+		// Both generations are decoded whether or not there is a latest command.
+		latest_generation := version(integer(latest, "gen"))
+		receipt := object(latest["receipt"], "receipt")
+		receipt_generation := version(integer(receipt, "gen"))
 		if flag(latest, "present") != t.latest.present {fail("MISMATCH latest", where_)}
 		if t.latest.present {
 			if text(latest, "kind") != kind_names[t.latest.kind] ||
-			   version(integer(latest, "gen")) != t.latest.generation ||
+			   latest_generation != t.latest.generation ||
 			   u64(integer(latest, "session")) != t.latest.session ||
-			   !same_receipt(object(latest["receipt"], "receipt"), t.latest.receipt) {
+			   !same_receipt(receipt, receipt_generation, t.latest.receipt) {
 				fail("MISMATCH latest", where_)
 			}
 		}
-		if count(state, "launches", key) != slot.launches || count(state, "signals", key) != slot.signals ||
-		   count(state, "swaps", key) != slot.swaps {
+		if number(launches[i], "launches") != slot.launches || number(signals[i], "signals") != slot.signals ||
+		   number(swaps[i], "swaps") != slot.swaps {
 			fail("MISMATCH effects", where_)
 		}
 	}
@@ -147,16 +176,17 @@ key_index :: proc(key: string) -> int {
 	fail("DECODE key", key)
 }
 
-apply :: proc(state: json.Object, slots: ^[4]Slot, at: int) {
+// generation is the decoded `gen` of the row's input command.
+apply :: proc(state: json.Object, slots: ^[4]Slot, generation: u64, at: int) {
 	input := object(state["input"], "input")
-	seen := object(state["seen"], "seen")
 	slot := &slots[key_index(text(input, "key"))]
 	command := object(input["command"], "command")
 	switch text(input, "op") {
 	case "request":
+		seen := object(state["seen"], "seen")
 		c := wa.Command {
 			kind = named(kind_names, text(command, "kind")),
-			generation = version(integer(command, "gen")),
+			generation = generation,
 			session = u64(integer(command, "session")),
 			plan = u64(integer(command, "plan")),
 			existing = flag(command, "existing"),
@@ -172,15 +202,18 @@ apply :: proc(state: json.Object, slots: ^[4]Slot, at: int) {
 			case .Swap: slot.swaps += 1
 			}
 		}
-		if !same_receipt(object(seen["receipt"], "receipt"), receipt) ||
+		shown := object(seen["receipt"], "receipt")
+		if !same_receipt(shown, version(integer(shown, "gen")), receipt) ||
 		   text(seen, "effect") != effect_names[decision.effect] || flag(seen, "replayed") != decision.replay {
 			fail("MISMATCH receipt", fmt.tprintf("state %d", at))
 		}
 	case "settle":
 		slot.target, _ = wa.settle(slot.target, u64(integer(command, "session")), flag(input, "uncertain"))
+		quiet(state, at)
 	case "seed":
 		// Injected test input. No production transition reaches this directly.
 		slot.target.generation = max(u64)
+		quiet(state, at)
 	case:
 		fail("DECODE op", text(input, "op"))
 	}
@@ -198,10 +231,14 @@ replay :: proc(path: string) {
 	slots: [4]Slot
 	for value, at in states {
 		state := object(value, "state")
+		// Decoded on every row, also where no transition uses it.
+		command := object(object(state["input"], "input")["command"], "command")
+		generation := version(integer(command, "gen"))
 		if at == 0 {
 			if text(object(state["input"], "input"), "op") != "init" {fail("DECODE init", path)}
+			quiet(state, at)
 		} else {
-			apply(state, &slots, at)
+			apply(state, &slots, generation, at)
 		}
 		compare(state, &slots, at)
 	}

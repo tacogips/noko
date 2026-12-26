@@ -294,6 +294,22 @@ def alarms(c):
     equal(asked.log.count("EVENT ask accessibility"), 1, "asked once")
 
 
+def clock_labels(c):
+    """A label that cannot be read proves neither absence nor uniqueness: nothing
+    is pressed."""
+    wake, blank = alarm("Wake", "07:00"), alarm(None, "08:00")
+    world = clock_world(wake, blank)
+    read_failure(c.apple("alarms", "list", world=world), "NATIVE_FAILURE", 6)
+    for command in (("create", "--label", "Tea", "--time", "1:00"), ("delete", "--label", "Wake"),
+                    ("update", "--label", "Wake", "--new-label", "Up", "--time", "1:00"),
+                    ("toggle", "--label", "Wake", "--enabled", "false")):
+        blind = c.apple("alarms", *command, world=world)
+        refused(blind, "NATIVE_FAILURE", 6)
+        equal(presses(blind), [], f"a press beside an unread label: {command[0]}")
+    # A genuine empty string is a label.
+    done(c.apple("alarms", "list", world=clock_world(alarm("", "07:00"))), [alarm("", "07:00")])
+
+
 def clock_tab(c):
     wake = alarm("Wake", "07:00")
     # The other tab comes first: it is the check the mutant removes.
@@ -303,6 +319,15 @@ def clock_tab(c):
         observed(listed.code != 0, "clock_tab_ignored", "alarms were listed from another view of Clock")
         read_failure(listed, "APP_UNAVAILABLE", 5)
         refused(c.apple("alarms", "create", "--label", "x", "--time", "1:00", world=world), "APP_UNAVAILABLE", 5)
+    # The tab goes away after the script started, while the rows are first read:
+    # an empty reading of another view is neither a list nor an absence.
+    switching = clock_world(wake, switches=True)
+    read_failure(c.apple("alarms", "list", world=switching), "APP_UNAVAILABLE", 5)
+    for command in (("create", "--label", "x", "--time", "1:00"), ("delete", "--label", "Wake"),
+                    ("update", "--label", "Wake", "--new-label", "Up", "--time", "1:00"),
+                    ("toggle", "--label", "Wake", "--enabled", "false")):
+        refused(c.apple("alarms", *command, world=switching), "APP_UNAVAILABLE", 5)
+    done(c.apple("alarms", "list", world=clock_world()), [])
 
 
 def outcome(c):
@@ -363,6 +388,10 @@ def outcome(c):
         hidden = c.apple("alarms", "delete", "--label", "Wake", world=clock_world(wake, hides=hides))
         check(hidden, "APP_UNAVAILABLE", 5, "unknown", MAYBE)
         equal(writes(hidden), [("delete_alarm", {"label": "Wake"})], f"one Delete {hides}")
+    # The one Delete is ignored and the label of the row can no longer be read.
+    muted = c.apple("alarms", "delete", "--label", "Wake", world=clock_world(wake, mutes=True))
+    check(muted, "NATIVE_FAILURE", 6, "unknown", MAYBE)
+    equal(writes(muted), [("delete_alarm", {"label": "Wake"})], "one Delete of an unread label")
     blurred = c.apple("alarms", "toggle", "--label", "Wake", "--enabled", "false",
                       world=clock_world(wake, blurs=None))
     check(blurred, "NATIVE_FAILURE", 6, "unknown", MAYBE)
@@ -385,6 +414,17 @@ def body_file(c):
     r = c.apple(*create, str(largest), world=world)
     equal(r.data(), {"id": "new", "name": "n"}, "a file of 1 MiB")
     equal([len(data["body"]) for _, data in writes(r)], [1_048_576], "the whole body arrives")
+    # The same limit counted in bytes of standard input, which then ends.
+    started = len(c.records())
+    r = c.apple(*create, "-", world=world, data=b"a" * 1_048_576)
+    equal(r.data(), {"id": "new", "name": "n"}, "1 MiB of standard input")
+    # require, not equal: a failure message must not format megabytes.
+    require(writes(r) == [("create_note", {"folder": "F", "name": "n", "body": "a" * 1_048_576})],
+            "the body from standard input did not arrive whole and once")
+    equal(len(c.records()), started + 1, "one process for a body from standard input")
+    refused(c.apple(*create, "-", world=world, data=b"a" * 1_048_577), "FILE_TOO_LARGE", 2,
+            "The body is larger than 1 MiB.")
+    equal(len(c.records()), started + 1, "a process ran for a body over the limit")
     before = len(c.records())
     (c.dir / "over").write_bytes(b"a" * 1_048_577)
     (c.dir / "folder").mkdir()
@@ -415,7 +455,7 @@ def shipped(c):
     equal(sorted(os.listdir(c.home)), [], "HOME stays empty")
 
 
-CASES = [events, series, reminders, notes, attachments, mail, notification, alarms, clock_tab, outcome, injection,
+CASES = [events, series, reminders, notes, attachments, mail, notification, alarms, clock_labels, clock_tab, outcome, injection,
          body_file, shipped]
 
 

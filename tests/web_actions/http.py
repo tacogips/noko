@@ -33,11 +33,34 @@ ROOT_PATH = "/api/v1/instances"
 REPLY_MAX = 1536
 EXCHANGE_SECONDS = 30
 HELD = b"held\n"
+# The five lines of an ended run, as tests/web_actions/oracle/main.odin prints them.
+TERMINAL = re.compile(rb"cause=([A-Za-z_]+)\nsink_size=(0|[1-9][0-9]*)\nsink=([0-9a-f]{64})\n"
+                      rb"definition_matches=(true|false)\npolicy_matches=(true|false)\n")
+FIELDS = ("cause", "sink_size", "sink", "definition_matches", "policy_matches")
 
 
 def check(condition, what):
     if not condition:
         raise AssertionError(what)
+
+
+def parse_report(data):
+    """One whole oracle report: {"missing": ""} or {"running": ""} for a run that
+    has not ended, else exactly the five terminal fields. Anything else, a cut or
+    repeated line included, is refused."""
+    if data in (b"missing\n", b"running\n"):
+        return {data[:-1].decode(): ""}
+    match = TERMINAL.fullmatch(data)
+    check(match, f"oracle report {data[:400]!r}")
+    return dict(zip(FIELDS, (value.decode() for value in match.groups())))
+
+
+def terminal(report, cause):
+    """An ended run of this cause, of the definition and policy that were given."""
+    got = parse_report(report) if isinstance(report, bytes) else report
+    check(got.get("cause") == cause and got.get("definition_matches") == "true" and
+          got.get("policy_matches") == "true", f"durable {cause} {got}")
+    return got
 
 
 def plan(text="synthetic-first", workflow="report", kind="literal"):
@@ -101,8 +124,7 @@ class World:
                                 env=self.env, cwd=self.base, stdin=subprocess.DEVNULL, capture_output=True,
                                 timeout=30)
         check(result.returncode == 0, f"oracle: {result.stderr!r}")
-        lines = result.stdout.decode().splitlines()
-        return dict(line.split("=", 1) if "=" in line else (line, "") for line in lines)
+        return parse_report(result.stdout)
 
     def succeeded(self, identity, session, text):
         got = self.outcome(identity, session)
@@ -231,12 +253,31 @@ def read_all(sock, deadline, clock=time.monotonic):
 
 
 def parse_reply(reply):
+    """(status, body) of one reply: whole header fields, one Content-Length that is
+    the body, no transfer coding, and no-store on every status but 404."""
     head, separator, body = reply.partition(b"\r\n\r\n")
     check(separator, "incomplete response")
-    lengths = re.findall(rb"\r\nContent-Length: ([0-9]+)(?=\r\n|\Z)", head)
-    check(len(lengths) == 1 and int(lengths[0]) == len(body), "truncated response")
-    check(b"Cache-Control: no-store" in head or b" 404 " in head.split(b"\r\n")[0], "cacheable response")
-    return int(head.split(b" ")[1]), body
+    lines = head.split(b"\r\n")
+    status = re.fullmatch(rb"HTTP/1\.1 ([0-9]{3}) [^\r\n]*", lines[0])
+    check(status, "status line")
+    fields = {}
+    for line in lines[1:]:
+        name, colon, value = line.partition(b":")
+        check(colon and re.fullmatch(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name), "header field")
+        fields.setdefault(name.lower(), []).append(value.strip(b" \t"))
+    lengths = fields.get(b"content-length", [])
+    check(len(lengths) == 1 and re.fullmatch(rb"[0-9]+", lengths[0]) and int(lengths[0]) == len(body),
+          "truncated response")
+    check(b"transfer-encoding" not in fields, "conflicting transfer coding")
+    code = int(status.group(1))
+    if code != 404:
+        values = fields.get(b"cache-control", [])
+        # A comma inside a quoted string separates nothing. The host quotes none,
+        # so a quoted value is refused instead of being scanned.
+        check(not any(b'"' in value for value in values), "cacheable response")
+        directives = [part.strip(b" \t").lower() for value in values for part in value.split(b",")]
+        check(b"no-store" in directives, "cacheable response")
+    return code, body
 
 
 class Server:
@@ -529,7 +570,8 @@ def lifecycle(work, binary, oracle):
             ok(s.cancel_session("b", active, 3), 200, "b", 3, "cancelling", active)
             hold.release()
             s.settle("b", 3)
-        check(w.outcome("b", active)["cause"] == "Cancelled" and w.run_count("b") == 1, "durable cancellation")
+        terminal(w.outcome("b", active), "Cancelled")
+        check(w.run_count("b") == 1, "durable cancellation")
         check(s.act("b", "cancel", 3) == latched, "receipt after settlement")
         refused(s.cancel_session("b", active, 3), 409, "not_running")
 
@@ -538,7 +580,7 @@ def lifecycle(work, binary, oracle):
             ok(s.cancel_session("b", active, 4, chunked=True), 202, "b", 4, "cancelling", active)
             hold.release()
             s.settle("b", 4)
-        check(w.outcome("b", active)["cause"] == "Cancelled", "cancel by session")
+        terminal(w.outcome("b", active), "Cancelled")
 
         # Held past the wait limit: the session ends without a durable run.
         opened(s, "c")
@@ -575,7 +617,7 @@ def shutdown(work, binary, oracle):
             hold.release()
             s.finish()
     check(not w.record.exists(), "record left after shutdown")
-    check(w.outcome("a", active)["cause"] == "Cancelled", "shutdown did not cancel durably")
+    terminal(w.outcome("a", active), "Cancelled")
 
 
 def reload(work, binary, oracle):
@@ -614,7 +656,7 @@ def reload(work, binary, oracle):
         opened(s, "f")
         session = launched(s.act("f", "runs", 2), "f", 3)
         s.settle("f", 3)
-        check(w.outcome("f", session)["cause"] == "Failed", "application failure")
+        terminal(w.outcome("f", session), "Failed")
         s.stop()
 
 
@@ -917,12 +959,61 @@ def read_controls():
     wire, value, error = read((b"x" for _ in iter(int, 1)), step=1)
     check(error == "response deadline" and len(wire.asked) < 30, f"control trickle: {error} {len(wire.asked)}")
 
+    # Whole fields only: no substring stands for a header, in any spelling.
+    ok_line, cached = b"HTTP/1.1 200 OK\r\n", b"Cache-Control: no-store\r\n"
+    length = b"Content-Length: 4\r\n"
+
+    def reply(*lines):
+        return b"".join(lines) + b"\r\nabcd"
+
+    check(parse_reply(reply(ok_line, length, cached)) == (200, b"abcd"), "control: an honest reply was refused")
+    check(parse_reply(reply(ok_line, b"content-length: 4\r\n", b"cache-control: private, No-Store\r\n")) ==
+          (200, b"abcd"), "control: a field in another spelling was refused")
+    check(parse_reply(reply(b"HTTP/1.1 404 Not Found\r\n", length)) == (404, b"abcd"),
+          "control: a genuine 404 was refused")
+    for name, damaged, wanted in (
+            ("other field", reply(ok_line, length, b"X-Cache-Control: no-store\r\n"), "cacheable response"),
+            ("other directive", reply(ok_line, length, b"Cache-Control: no-storex\r\n"), "cacheable response"),
+            ("quoted directive", reply(ok_line, length, b'Cache-Control: ext="x,no-store,y"\r\n'),
+             "cacheable response"),
+            ("second length", reply(ok_line, length, b"content-length: 4\r\n", cached), "truncated response"),
+            ("transfer coding", reply(ok_line, length, cached, b"Transfer-Encoding: chunked\r\n"),
+             "conflicting transfer coding"),
+            ("404 in the reason", reply(b"HTTP/1.1 200 404 \r\n", length), "cacheable response")):
+        check(str(raised(lambda: parse_reply(damaged))) == wanted, f"control {name}: the reply passed")
+
+
+def report_controls():
+    size, sink = b"sink_size=3\n", b"sink=" + b"a" * 64 + b"\n"
+    identity = b"definition_matches=true\npolicy_matches=true\n"
+
+    def report(cause, rest=size + sink + identity):
+        return b"cause=" + cause + b"\n" + rest
+
+    for cause in ("Succeeded", "Cancelled", "Failed"):
+        got = terminal(report(cause.encode()), cause)
+        check(tuple(got) == FIELDS and got["sink_size"] == "3" and got["sink"] == "a" * 64,
+              f"control full {cause}: {got}")
+    check(parse_report(b"missing\n") == {"missing": ""} and parse_report(b"running\n") == {"running": ""},
+          "control: a run that has not ended")
+    for name, damaged in (
+            ("conflicting cause", b"cause=Succeeded\n" + report(b"Cancelled")),
+            ("cause only", b"cause=Cancelled\n"),
+            ("cut", report(b"Cancelled")[:-1]),
+            ("extra field", report(b"Cancelled") + b"extra=1\n"),
+            ("definition", report(b"Cancelled").replace(b"definition_matches=true", b"definition_matches=false")),
+            ("policy", report(b"Cancelled").replace(b"policy_matches=true", b"policy_matches=false")),
+            ("running", b"running\n"), ("missing", b"missing\n"), ("silence", b"")):
+        check(isinstance(raised(lambda: terminal(damaged, "Cancelled")), AssertionError),
+              f"control {name}: the report passed")
+
 
 def self_test(work):
     base = Path(tempfile.mkdtemp(prefix="controls.", dir=work))
     hold_controls(base)
     server_controls(base)
     read_controls()
+    report_controls()
 
 
 def main(argv):

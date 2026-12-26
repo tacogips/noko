@@ -267,8 +267,14 @@ paged :: proc(sys: ^System, r: ^Request, body: string, $T: typeid, allocator: me
 	reply, f := exchange(sys, r, body, Page_Reply(T), allocator)
 	if f.status != .Ok {return nil, f}
 	if len(reply.items) > r.first {return nil, failure(.Native)}
+	// A continuation never ends in an empty page (A8), and a first page that has
+	// more has an item to show.
+	if len(reply.items) == 0 {
+		if r.offset > 0 {return nil, failure(.Changed)}
+		if reply.more {return nil, failure(.Native)}
+	}
 	page := Page(T){items = reply.items}
-	if reply.more && len(reply.items) > 0 {
+	if reply.more {
 		next := r.offset + len(reply.items)
 		if next > MAX_OFFSET {return nil, failure(.Too_Large)}
 		cursor, ok := cursor_write(r, next, allocator)

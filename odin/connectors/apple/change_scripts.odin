@@ -263,12 +263,18 @@ app.displayNotification(input.body, {withTitle: input.title});
 return true;
 `
 
+// ALARMS_VISIBLE guards the start of a script and PREFLIGHT every reading of the
+// rows before a change. The seeded defect removes both.
 when MUTANT == "clock_tab_ignored" {
 	@(private)
 	ALARMS_VISIBLE :: ""
+	@(private)
+	PREFLIGHT :: "const preflight = read => read();"
 } else {
 	@(private)
 	ALARMS_VISIBLE :: "if (!add.exists()) refuse('clock');"
+	@(private)
+	PREFLIGHT :: "const preflight = read => shown(read);"
 }
 
 // Clock has no scripting interface: System Events reads and presses its window.
@@ -283,7 +289,12 @@ const win = clock.windows.at(0);
 const add = win.buttons.byName('Add Alarm');
 ` + ALARMS_VISIBLE + `
 const rows = () => win.groups.whose({description: 'Alarm'})();
-const labelOf = row => str(row.staticTexts.at(0).value());
+// A label that cannot be read proves neither absence nor uniqueness.
+const labelOf = row => {
+  const label = row.staticTexts.at(0).value();
+  if (typeof label !== 'string') refuse('native');
+  return label;
+};
 // A missing or mixed checkbox (null, 2) says neither on nor off.
 const enabled = row => {
   const state = row.checkboxes.at(0).value();
@@ -293,8 +304,19 @@ const enabled = row => {
 };
 const alarm = row => ({label: labelOf(row), time: str(row.staticTexts.at(1).value()), enabled: enabled(row)});
 const named = label => rows().filter(row => labelOf(row) === label);
+// What read finds, with the Alarms view shown both before and after the reading:
+// another view has no alarm groups and looks like an empty list. The two checks
+// do not make the reading atomic, and a view that leaves and returns between them
+// is not seen.
+const shown = read => {
+  if (!add.exists()) refuse('clock');
+  const found = read();
+  if (!add.exists()) refuse('clock');
+  return found;
+};
+` + PREFLIGHT + `
 const only = label => {
-  const found = named(label);
+  const found = preflight(() => named(label));
   if (found.length === 0) refuse('not_found');
   if (found.length > 1) refuse('ambiguous');
   return found[0];
@@ -315,18 +337,10 @@ const settled = check => {
     delay(0.1);
   }
 };
-// What read finds in the rows after a change, with the Alarms view shown both
-// before and after the reading: another view has no alarm groups and looks like
-// an empty list, and Alarms may come back while such a list is read. The two
-// checks do not make the reading atomic. This is not ALARMS_VISIBLE, which
-// guards the start of a script.
-const confirmed = read => settled(() => {
-  if (win.sheets.length > 0) return null;
-  if (!add.exists()) refuse('clock');
-  const found = read();
-  if (!add.exists()) refuse('clock');
-  return found;
-});
+// What read finds in the rows after a change. Alarms may come back while another
+// view's empty list is read, so both checks of shown are needed. They are not
+// removed by the seeded defect.
+const confirmed = read => settled(() => win.sheets.length > 0 ? null : shown(read));
 // An editor that is already open is someone else's: it is left as it is.
 const vacant = () => { if (win.sheets.length > 0) refuse('clock'); };
 // old is the label the opened editor must show, or null for a new alarm.
@@ -350,13 +364,13 @@ const fill = old => {
 
 @(private)
 ALARMS_LIST :: CLOCK + `
-return rows().map(alarm);
+return preflight(() => rows().map(alarm));
 `
 
 // input: label, time.
 @(private)
 ALARMS_CREATE :: CLOCK + `
-if (named(input.label).length > 0) refuse('exists');
+if (preflight(() => named(input.label)).length > 0) refuse('exists');
 vacant();
 will();
 add.click();
@@ -367,7 +381,7 @@ return fill(null);
 @(private)
 ALARMS_UPDATE :: CLOCK + `
 const row = only(input.old);
-if (input.label !== input.old && named(input.label).length > 0) refuse('exists');
+if (input.label !== input.old && preflight(() => named(input.label)).length > 0) refuse('exists');
 vacant();
 will();
 row.buttons.byName('Edit').click();
@@ -378,7 +392,7 @@ return fill(input.old);
 @(private)
 ALARMS_TOGGLE :: CLOCK + `
 const row = only(input.label);
-const before = alarm(row);
+const before = preflight(() => alarm(row));
 if (before.label !== input.label) refuse('native');
 if (before.enabled === input.value) return before;
 will();

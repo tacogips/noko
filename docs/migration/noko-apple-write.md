@@ -84,6 +84,7 @@ The argument rules of the reader apply. New rules:
 - `calendar update` needs `--title`, or `--start` and `--end` together. `reminders update` needs `--title` or `--completed`.
 - `--start` after `--end` is refused. There is no 1,460-day limit for one event.
 - `--occurrence` is a TIME and is compared in whole seconds.
+- `--body-file -` must end within 30 seconds; an open writer that sends nothing more is `The body file cannot be read.` and nothing starts. An end that arrives when the 30 seconds are over fails the same way.
 - `--time` of an alarm goes into the Clock window as typed, as in Rust, because its form follows the settings of the Mac.
 
 New events and reminders go to the default calendar and list, as in Rust. Delete commands ask nothing. Notes and Mail move deleted items to their own trash; Calendar and Reminders do not.
@@ -202,7 +203,7 @@ Failure :: struct {
 ### 5.2 Ownership
 
 - `Request` strings borrow from the arguments. Mailbox parts and a loaded body live on the arena of `run`, which outlives `read`.
-- `native_load` closes its descriptor on every path and never closes standard input.
+- `native_load` closes its descriptor once on every path and never closes standard input. A refused close fails a load that had otherwise succeeded.
 - No thread, no foreign callback and no new global.
 
 ### 5.3 The scripts
@@ -212,7 +213,7 @@ They are in `change_scripts.odin` of the patch. The points a reviewer must check
 - **Events.** Without `--occurrence`, `eventWithIdentifier` finds the event, and `hasRecurrenceRules` or `isDetached` refuses. With it, the script asks EventKit for the events from one second before to two seconds after the given second and needs exactly one with that identifier and start. The save uses span 0, only this event.
 - **Adding an event** works with state 3 and with 4, add only. Every other event change and every reminder change needs state 3.
 - **Notes and Mail** read the identifier of each named object first. A missing one gives -1728, thus `NOT_FOUND` and `not_dispatched`.
-- **Clock** has no scripting interface, so System Events presses the buttons of its window, with the names of Rust. The script first needs the accessibility permission, a running Clock with a window, and the `Add Alarm` button, which only the Alarms tab has. After a change it waits up to five seconds until the list shows the result, and returns that row. `toggle` does nothing when the state is already right.
+- **Clock** has no scripting interface, so System Events presses the buttons of its window, with the names of Rust. The script first needs the accessibility permission, a running Clock with a window, and the `Add Alarm` button, which only the Alarms tab has. Every reading of the rows, before a change and in `list`, is taken between two checks of that button, so an empty reading of another view is not an answer. A label that is not a string is `NATIVE_FAILURE`, before and after a change. After a change it waits up to five seconds until the list shows the result, and returns that row. `toggle` does nothing when the state is already right.
 - **`permissions request --domain accessibility`** opens the macOS prompt and answers `granted` or `denied` with the state at that moment.
 
 ## 6. Models and proofs
@@ -268,7 +269,8 @@ Additions to `world.js`, without changing what the reader's cases see:
 | `mail` | Read, flag, move into a nested mailbox, delete; the log names message and target. An unknown message, mailbox or target writes nothing |
 | `notification` | One `displayNotification` with title and body |
 | `alarms` | List, create, update, toggle, delete with the returned row. Toggle to the present state writes nothing. Two equal labels, an existing new label, no accessibility permission |
-| `clock_tab` | Another tab, no window and no running Clock: `APP_UNAVAILABLE`, for `list` too |
+| `clock_labels` | A row without a readable label: `list` and every change are `NATIVE_FAILURE`, nothing is pressed. A genuine empty label is listed |
+| `clock_tab` | Another tab, no window and no running Clock: `APP_UNAVAILABLE`, for `list` too. A tab that goes away while the rows are first read: the same for `list` and every change. An empty list on the Alarms tab succeeds |
 | `outcome` | Notes with -600 at the start: `not_dispatched`. `world.fail` with -1712 on `push`: `APPLE_EVENT_TIMEOUT`, `unknown`. A stuck Clock sheet: `unknown`. A time that Save did not take: `unknown` after one Save, and a delayed one is returned. A sleeping child with a ten-second limit: `TIMEOUT`, `unknown`, and the child is gone. Exit 1: `unknown`. A missing program: `not_dispatched`. One process record per command |
 | `injection` | The body `"}; Application("Mail"); const rest = {"x":"` arrives unchanged, and `EVENT app Mail` is not in the log; that check comes first. `body` is the last key, so unescaped it would be a valid program |
 | `body_file` | 1,048,576 bytes are accepted. One more, a missing file, a folder, a FIFO and invalid UTF-8 are refused without a process |

@@ -58,7 +58,7 @@ stream_control :: proc(ops: Stream_Ops, fd: posix.FD, cmd: posix.FCNTL_Cmd, arg:
 }
 
 // pthread_sigmask returns its error and leaves errno alone.
-@(private = "file")
+@(private)
 stream_mask :: proc(ops: Stream_Ops, how: posix.Sig, set, old: ^posix.sigset_t) -> bool {
 	for _ in 0 ..< CALL_TRIES {
 		err := ops.mask != nil ? ops.mask(ops.ctx, how, set, old) : posix.pthread_sigmask(how, set, old)
@@ -81,7 +81,7 @@ stream_wait :: proc(ops: Stream_Ops, fd: posix.FD, ms: int) {
 
 // Whether a blocking write to fd cannot wait for a reader: a regular file or the
 // null device. What cannot be identified is neither.
-@(private = "file")
+@(private)
 never_stalls :: proc(fd: posix.FD) -> bool {
 	info, null: posix.stat_t
 	if posix.fstat(fd, &info) != .OK {return false}
@@ -89,7 +89,7 @@ never_stalls :: proc(fd: posix.FD) -> bool {
 	return posix.S_ISCHR(info.st_mode) && posix.stat("/dev/null", &null) == .OK && posix.S_ISCHR(null.st_mode) && info.st_rdev == null.st_rdev
 }
 
-@(private = "file")
+@(private)
 stop_pending :: proc() -> bool {
 	pending: posix.sigset_t
 	if posix.sigpending(&pending) != .OK {return false}

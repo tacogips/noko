@@ -234,7 +234,8 @@
     // The alarm that a Save or a toggle changed, and the row lookups since then.
     let target = null, lookups = 0;
     // Set by a Delete that loses the Alarms view during the next query.
-    let losing = false;
+    // clock.switches: the tab goes away while the rows are first queried.
+    let losing = clock.switches === true;
     const open = editing => {
       // clock.opens: the editor shows the label of another alarm.
       const typed = {Label: editing ? clock.opens || editing.label : '', Time: editing ? editing.time : ''};
@@ -282,6 +283,8 @@
         // clock.hides: Delete does nothing and the window shows another tab, at
         // once or, for 'during', while the rows are next queried.
         if (clock.hides === 'during') { losing = true; return; }
+        // clock.mutes: Delete does nothing and the label can no longer be read.
+        if (clock.mutes) { a.label = null; return; }
         if (clock.hides) { clock.tab = 'timers'; return; }
         alarms.splice(alarms.indexOf(a), 1);
       }})},

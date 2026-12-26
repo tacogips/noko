@@ -481,6 +481,25 @@ pages :: proc(t: ^testing.T) {
 	// Offset 100 and two items: the next page starts at 102.
 	testing.expect_value(t, next_cursor(first), "MTowOjA6MTAyOjZlYTMzOWYyNDU5ZjZkOGM5YWNkMjRiYg")
 
+	// An empty page: only the first one, with nothing more, is the end of a list.
+	for row in ([]struct {
+		after, more: bool,
+		code:        int,
+		prefix:      string,
+	} {
+		{false, false, 0, `{"ok":true,`},
+		{false, true, 6, `{"ok":false,"code":"NATIVE_FAILURE",`},
+		{true, false, 2, `{"ok":false,"code":"CONFLICT",`},
+		{true, true, 2, `{"ok":false,"code":"CONFLICT",`},
+	}) {
+		f := ok_fake(row.more ? `{"items":[],"more":true}` : `{"items":[],"more":false}`)
+		args := []string{"notes", "list", "--folder", "f1", "--after", FIRST_CURSOR}
+		empty_code, empty_line := call(&f, row.after ? args : args[:4])
+		testing.expectf(t, empty_code == row.code && strings.has_prefix(empty_line, row.prefix), "after %v more %v: %d %s", row.after, row.more, empty_code, empty_line)
+		testing.expect_value(t, f.calls, 1)
+		if row.code == 0 {testing.expect(t, strings.contains(empty_line, `"data":{"items":[],"next_cursor":null}`))}
+	}
+
 	many := strings.builder_make(context.temp_allocator)
 	strings.write_string(&many, `{"items":[`)
 	for i in 0 ..< 101 {
