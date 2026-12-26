@@ -28,6 +28,8 @@ Wire :: struct {
 	cancels:     bool, // cancel inside the first writable wait after cancel_at bytes
 	cancel_at:   int,
 	cancelled:   bool,
+	cancel_poll: int, // the one poll that answers true without cancels, zero is none
+	polls:       int,
 	hello_read:  bool,
 	end_read:    bool,
 	launches:    int,
@@ -265,7 +267,9 @@ a_probe_payload_is_checked_like_a_request :: proc(t: ^testing.T) {
 @(private = "file")
 wire_cancelled :: proc(ctx: rawptr) -> bool {
 	// lifetime: ctx is the Wire of the calling test.
-	return (^Wire)(ctx).cancelled
+	w := (^Wire)(ctx)
+	w.polls += 1
+	return w.cancelled || w.polls == w.cancel_poll
 }
 
 // One scripted run of {"/bin/true"}: a probe under w.deadline, or an ordinary
@@ -354,6 +358,23 @@ a_failed_greeting_needs_a_reaped_guard :: proc(t: ^testing.T) {
 			_, status := wire_run(&w, 10000, 50 if row.left == 0 else DEFAULT_HELLO_MS, &capture)
 			testing.expectf(t, status == (Run_Status.Not_Launched if reaps else .Lost), "%s, reaped %v: %v", row.what, reaps, status)
 			testing.expectf(t, w.n == 0 && w.launches == 1 && w.releases == 1, "%s: %d bytes, %d releases", row.what, w.n, w.releases)
+		}
+	}
+}
+
+// A cancellation may be answered only once. Seen before the greeting it is
+// kept: nothing is written, and only the reap decides between Cancelled and Lost.
+// The poll that follows the greeting still counts when none was seen before.
+@(test)
+a_cancellation_seen_once_is_kept :: proc(t: ^testing.T) {
+	for poll in ([2]int{1, 2}) {
+		for reaps in ([2]bool{true, false}) {
+			w := Wire{now = 1000, hello_at = 1000, chunk = 256, reaps = reaps, cancel_poll = poll}
+			capture: Capture
+			_, status := wire_run(&w, 10000, DEFAULT_HELLO_MS, &capture)
+			testing.expectf(t, status == (Run_Status.Cancelled if reaps else .Lost), "poll %d, reaped %v: %v", poll, reaps, status)
+			testing.expectf(t, w.n == 0 && w.releases == 1, "poll %d: %d bytes, %d releases", poll, w.n, w.releases)
+			testing.expectf(t, w.polls == poll, "poll %d: %d polls", poll, w.polls)
 		}
 	}
 }

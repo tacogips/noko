@@ -104,8 +104,8 @@ copy_frames :: proc($FRAMES: int, c: ^Copy_Frames, digest: Digest, trusted: bool
   if r != .None {return {}, false, r}
   if trusted {
    // `running` is the stored digest of the frame before, verified just now,
-   // so within a block both parts of the chain reach the hash in one update.
-   next, good := verify_mode_frame(frame_read, running, c.contract, c.mode, block_chain(&block, rev))
+   // so both parts of the chain reach the hash in one update.
+   next, good := verify_mode_frame(frame_read, running, c.contract, c.mode, block_chain(&block, rev, running))
    if !good {return {}, false, .Corrupt}
    running = next
   } else {
@@ -120,7 +120,8 @@ copy_frames :: proc($FRAMES: int, c: ^Copy_Frames, digest: Digest, trusted: bool
   if (at+1) % FRAME_BLOCK == 0 || at == block.whole-1 {
    from := at - at % FRAME_BLOCK
    offset := u64(HEADER_BYTES)+(block.first-2+from)*FRAME_BYTES
-   if _, written := transfer_all(c.candidate, block.bytes[from*FRAME_BYTES:(at+1)*FRAME_BYTES], offset, true, c.transfer); !written {return {}, false, .IO}
+   held := block.bytes[size_of(Digest):]
+   if _, written := transfer_all(c.candidate, held[from*FRAME_BYTES:(at+1)*FRAME_BYTES], offset, true, c.transfer); !written {return {}, false, .IO}
   }
  }
  return running, terminal_seen, .None

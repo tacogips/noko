@@ -11,7 +11,14 @@ ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "odin/runstore"
 TESTS = PACKAGE / "tests"
 sys.path.insert(0, str(ROOT / "odin/runhost"))
+sys.path.insert(0, str(PACKAGE))
+sys.path.insert(0, str(TESTS))
 from scratch import active_run, fixture_cwd
+import cuts
+import mutations
+import publication_link
+import replay_control
+import replay_records
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 DIRECTED = {
@@ -48,9 +55,53 @@ def statfs_controls():
             raise ValueError("the %s fstatfs binding passes" % what)
 
 
+def deferred_successor_clear(source):
+    """Whether a `defer` statement in Odin `source` assigns `successor`. Such an
+    assignment runs after the result was copied and changes nothing."""
+    code = re.sub(r'//[^\n]*|"(?:\\.|[^"\\\n])*"|`[^`]*`', "", source)
+    for found in re.finditer(r"\bdefer\b", code):
+        depth, end = 0, found.end()
+        while end < len(code) and (depth or code[end] != "\n"):
+            depth += {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}.get(code[end], 0)
+            end += 1
+        if re.search(r"\bsuccessor\b\s*(?:,[^=\n]*)?=(?!=)", code[found.end():end]):
+            return True
+    return False
+
+
+# The two forms that were removed, and forms that must stay allowed.
+DEFERRED_CLEARS = (
+    "defer if result.status.reason != .None {\n  // why\n  successor = {}\n  wipe(scratch)\n }\n",
+    "defer if reason != .None && scratch != nil {\n  mem.zero_explicit(scratch, 1)\n  successor = {}\n }\n",
+    "defer if x != (Stamp{}) {successor = {}}\n",
+    "defer successor, reason = {}, .IO\n",
+)
+PERMITTED_SOURCES = (
+    "defer if result.status.reason != .None {mem.zero_explicit(scratch, 1)}\n successor = installed\n",
+    "defer if successor == (Stamp{}) {wipe()}\n",
+    "defer close(fd) // successor = {}\n successor = {}\n",
+)
+
+
+def successor_controls():
+    if not all(map(deferred_successor_clear, DEFERRED_CLEARS)) or any(map(deferred_successor_clear, PERMITTED_SOURCES)):
+        raise ValueError("the deferred successor control judges its own examples wrongly")
+    for name in ("append_darwin.odin", "recover_darwin.odin"):
+        if deferred_successor_clear((PACKAGE / name).read_text()):
+            raise ValueError(name + " clears successor in a defer")
+
+
 def main():
     os.chdir(ROOT)
     statfs_controls()
+    successor_controls()
+    # The readers of the steps below refuse their synthetic transcripts before
+    # anything is built.
+    replay_records.controls()
+    replay_control.controls()
+    cuts.controls()
+    publication_link.controls()
+    mutations.controls()
     evidence = Path(tempfile.mkdtemp(prefix="runstore-check.", dir=ROOT / ".raven"))
     print(evidence, flush=True)
     scratch = active_run()
@@ -61,7 +112,7 @@ def main():
         with log.open("x") as output:
             result = subprocess.run(args, stdout=output, stderr=subprocess.STDOUT,
                                     timeout=900, env=dict(os.environ, **extra), cwd=cwd or ROOT)
-        print(name, "exit", result.returncode, flush=True)
+        print(name, "exit", result.returncode, "log", log, flush=True)
         if result.returncode:
             raise RuntimeError(log.read_text()[-1200:])
         return log.read_text()
@@ -80,8 +131,8 @@ def main():
 
     pub = PACKAGE / "publication.qnt"
     run("publication-types", "quint", "typecheck", pub)
-    witnesses = run("publication", "quint", "test", pub, "--backend", "rust", "--match", "_run$")
-    require("6 passing" in witnesses, "missing publication witness")
+    witnesses = evidence / "publication.log"
+    publication_link.witnessed(run("publication", "quint", "test", pub, "--backend", "rust", "--match", "_run$"))
     bounds = run("publication-samples", "quint", "run", pub, "--backend", "rust",
                  "--invariant", "safe", "--max-steps", "60", "--max-samples", "1000", "--seed", "12345")
     require("No violation found" in bounds, "missing publication invariant result")
@@ -116,21 +167,23 @@ def main():
         raced = run("contention-" + mode, sys.executable, "-B", TESTS / "contention.py", consumer, evidence)
         require(raced.splitlines() == [kind + " busy=1 committed=1 stale=1 reopens=2"
                                       for kind in ("release", "kill")], "missing contention evidence")
-        cut = run("cuts-" + mode, sys.executable, "-B", TESTS / "cuts.py", consumer, evidence)
-        require("cuts passed" in cut.splitlines() and "terminal rev=31" in cut, "missing cut evidence")
+        # The one cuts run of this mode; publication_link.py judges its log.
+        run("cuts-" + mode, sys.executable, "-B", TESTS / "cuts.py", consumer, evidence, pausing)
         linked = run("publication-link-" + mode, sys.executable, "-B", TESTS / "publication_link.py", consumer, evidence,
-                     pausing)
+                     witnesses, evidence / ("cuts-" + mode + ".log"))
         require("publication linked" in linked.splitlines(), "missing publication linkage")
         runner = build("replay")
         replayed = run("directed-" + mode, runner, *traces.values(), cwd=fixture_cwd())
-        require("Replayed 6 traces (runstore) leaks=0 bad_frees=0" in replayed.splitlines(), "missing replay")
+        require(replay_records.passed(0, replayed, len(traces)), "missing replay")
         controls = run("controls-" + mode, sys.executable, "-B", PACKAGE / "replay_control.py",
                        runner, traces["finish"], evidence / ("controls-" + mode))
-        require(controls.count("exit 1") == 4 and controls.count("exit 0") == 2, "missing control")
+        require(controls.splitlines() == ["control %s ok" % name for name in replay_control.NAMES],
+                "missing control")
 
-    mutations = run("mutation", sys.executable, "-B", TESTS / "mutations.py",
-                    evidence / "mutations", traces["replace"])
-    require(mutations.count("-mutant 1") == 3 and mutations.count("-restored 0") == 3,
+    mutated = run("mutation", sys.executable, "-B", TESTS / "mutations.py",
+                  evidence / "mutations", traces["replace"])
+    require(mutated.splitlines() == ["%s-%s ok" % (case[3], phase)
+                                     for case in mutations.CASES for phase in mutations.PHASES],
             "missing mutation evidence")
     print("Runstore format sizes, directed replays, contention and mutation controls passed")
 

@@ -146,11 +146,10 @@ same_as_full_scan :: proc(t: ^testing.T, r: ^Tail_Run) -> bool {
 // once by the publication and twice by the inspection barrier.
 //
 // Each of the h = 5r+3 verification hashes is one timed interval from
-// initialization through finalization. A check takes one update when its chain
-// input lies joined in a read block and two otherwise, which is the first frame
-// of each block of RECHECK_BLOCK: the two passes over r frames and the three
-// over r+1. The one candidate frame is encoded once, timed apart. The times are
-// reported and not judged.
+// initialization through finalization. Every check takes one update: its chain
+// input lies joined in a read block, also for the first frame of each block of
+// RECHECK_BLOCK. The one candidate frame is encoded once, timed apart. The times
+// are reported and not judged.
 @(test)
 a_live_commit_and_its_inspection_have_an_exact_cost :: proc(t: ^testing.T) {
 	for old in ([?]int{1, FRAME_BLOCK, FRAME_BLOCK + 1, RECHECK_BLOCK - 1, RECHECK_BLOCK, RECHECK_BLOCK + 1, 2 * RECHECK_BLOCK + 1}) {
@@ -168,8 +167,7 @@ a_live_commit_and_its_inspection_have_an_exact_cost :: proc(t: ^testing.T) {
 		want := 5 * old + 3
 		testing.expectf(t, frame_checks == want, "%d old: %d checks", old, frame_checks)
 		testing.expectf(t, frame_hash_intervals == want, "%d old: %d timed hashes", old, frame_hash_intervals)
-		blocks := 2 * ((old + RECHECK_BLOCK - 1) / RECHECK_BLOCK) + 3 * ((old + 1 + RECHECK_BLOCK - 1) / RECHECK_BLOCK)
-		testing.expectf(t, frame_inputs == want + blocks, "%d old: %d updates", old, frame_inputs)
+		testing.expectf(t, frame_inputs == want, "%d old: %d updates", old, frame_inputs)
 		testing.expectf(t, frame_input_bytes == 1088 * want, "%d old: %d hash bytes", old, frame_input_bytes)
 		testing.expectf(t, frame_encodes == 1, "%d old: %d encodes", old, frame_encodes)
 		testing.expectf(t, record_decodes == 2, "%d old: %d decodes", old, record_decodes)

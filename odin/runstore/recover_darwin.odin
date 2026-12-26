@@ -12,10 +12,7 @@ recover :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace,
  if owner != nil {active = owner.workspace}
  // Do not expose stale provisional data on early rejection, but never wipe
  // either the caller's current head or the owner's actual live head.
- defer if result.status.reason != .None && scratch != nil && scratch != current && scratch != active {
-  mem.zero_explicit(scratch, size_of(rs.Workspace))
-  successor = {}
- }
+ defer if result.status.reason != .None && scratch != nil && scratch != current && scratch != active {mem.zero_explicit(scratch, size_of(rs.Workspace))}
  if reason := validate_owner_binding(owner, token); reason != .None {result.status.reason = reason; return}
  if !cursor_valid(owner, token, i32(posix.getpid()), stamp, current) {result.status.reason = .Stale; return}
  if binding.plan == nil || binding.plan != owner.plan || binding.mode != .Normal {result.status.reason = .Invalid; return}

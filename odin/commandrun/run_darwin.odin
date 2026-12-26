@@ -233,14 +233,20 @@ run_with :: proc(
 	}
 
 	started := port.now(port.ctx)
+	// The first true answer is kept: a later poll may not repeat it.
+	seen_cancel := false
 	for !link.hello && !link.broken {
 		elapsed := port.now(port.ctx) - started
-		if elapsed >= l.hello_ms || cancelled != nil && cancelled(ctx) {break}
+		if elapsed >= l.hello_ms {break}
+		if cancelled != nil && cancelled(ctx) {
+			seen_cancel = true
+			break
+		}
 		bound, ok := within(l.budget, min(process.POLL_SLICE_MS, l.hello_ms - elapsed))
 		if !ok {break}
 		if port.wait(port.ctx, &link.child, false, bound).stdout_ready {pump(port, &link)}
 	}
-	if cancelled != nil && cancelled(ctx) {
+	if seen_cancel || cancelled != nil && cancelled(ctx) {
 		return {}, .Cancelled if port.release(port.ctx, &link.child) else .Lost
 	}
 	_, in_time := within(l.budget, 1)
