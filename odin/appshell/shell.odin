@@ -174,14 +174,21 @@ request_redraw :: proc(sh: ^Shell) {
 	if sh.dirty && sh.win != nil {window.request_display(sh.win)}
 }
 
-// Leaving a screen hides its prompt, as hiding the window does.
+// The content on screen is no longer that of the active section: its captured
+// press is cancelled and nothing of it is clickable until a frame is committed.
 @(private)
-set_active :: proc(sh: ^Shell, section: int) {
-	if section == sh.active || section < 0 || section >= sh.count {return}
+drop_content :: proc(sh: ^Shell) {
 	ui.deliver(&sh.scene, ui.input_cancel(&sh.scene), effect_sink, sh)
 	sh.pressed = ui.NO_ID
 	sh.content_valid = false
 	sh.shown_pending = false
+}
+
+// Leaving a screen hides its prompt, as hiding the window does.
+@(private)
+set_active :: proc(sh: ^Shell, section: int) {
+	if section == sh.active || section < 0 || section >= sh.count {return}
+	drop_content(sh)
 	send_event(sh, sh.active, {kind = .Hidden})
 	sh.active = section
 	sh.dirty = true
@@ -201,7 +208,10 @@ chrome :: proc(sh: ^Shell) {
 		frame_target(f, row, {KIND_SECTION, u64(i)}, color)
 		frame_label(f, sh.screens[i].title, .Strong, 20, row.top + 21, SIDEBAR - 40, theme.ink)
 	}
+	// The section rows come first: the toggle is left out where it would lie on
+	// one of them.
 	toggle := ui.Rect{8, height - 44, SIDEBAR - 16, ITEM - 4}
+	if toggle.top < 44 + f32(sh.count) * ITEM {return}
 	frame_target(f, toggle, {KIND_THEME, 0}, ui.Color{})
 	frame_label(f, "Theme: Dark" if theme.dark else "Theme: Light", .Body, 20, toggle.top + 21, SIDEBAR - 40, theme.ink_secondary)
 }
@@ -213,7 +223,8 @@ effect_sink :: proc(user: rawptr, w: ^ui.Window, e: ui.Effect) {
 }
 
 // Builds the scene when it is dirty or the size changed. A failed build draws
-// the earlier scene without labels and stays dirty.
+// the earlier scene without labels, takes no click on its content and stays
+// dirty.
 @(private)
 shell_build :: proc(sh: ^Shell, width, height: f64) {
 	if !sh.dirty && width == sh.width && height == sh.height {return}
@@ -222,8 +233,7 @@ shell_build :: proc(sh: ^Shell, width, height: f64) {
 	viewport := ui.Rect{0, 0, f32(width), f32(height)}
 	if ui.begin_frame(&sh.scene, viewport) != .None {
 		sh.frame.label_count = 0
-		// The earlier frame is no longer what the screens last built.
-		sh.shown_pending = false
+		drop_content(sh)
 		return
 	}
 	frame_reset(&sh.frame, &sh.scene, viewport)
@@ -236,7 +246,7 @@ shell_build :: proc(sh: ^Shell, width, height: f64) {
 	effects, err := ui.commit_frame(&sh.scene)
 	if err != .None {
 		sh.frame.label_count = 0
-		sh.shown_pending = false
+		drop_content(sh)
 		return
 	}
 	ui.deliver(&sh.scene, effects, effect_sink, sh)

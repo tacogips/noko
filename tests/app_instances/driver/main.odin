@@ -342,7 +342,9 @@ follow_stop :: proc(s: ^kit.Session, user: rawptr) -> int {
 	}
 	data, ok = wait_data(s, id, newest_running)
 	if !ok {return fail("the run was not shown as running")}
-	if !detail_then(data, kit.live_memory(), instance_act, s, instances_screen.VERB_STOP, held) {return 1}
+	if data.detail.runs[0].session != held {return fail("another session was shown")}
+	if data.stop == 0 {return fail("no stop was offered")}
+	if !detail_then(data, kit.live_memory(), instance_act, s, instances_screen.VERB_STOP, data.stop) {return 1}
 	data, ok = wait_data(s, id, newest_ended)
 	if !ok {return fail("the run stayed active")}
 	if !emit_detail(data) {return 1}

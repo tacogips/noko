@@ -643,6 +643,48 @@ click_needs_same_target :: proc(t: ^testing.T) {
 	press_release(r.sh, 100, 60, 100, 60)
 	if !expect_count(t, &r.probe, .Click, 1) {return}
 	testing.expect_value(t, cross_section_cases(t), 1)
+	theme_keeps_clear(t)
+}
+
+// The toggle never lies on a section row. With two sections their rows end at
+// y = 116, so it needs 160 points: at 92 it would lie on the first row, at 128 on
+// the second.
+@(private = "file")
+theme_keeps_clear :: proc(t: ^testing.T) {
+	r: Rig
+	if !rig_open(t, &r, 2) {return}
+	defer rig_close(&r)
+	dark := r.sh.theme.dark
+	Case :: struct {
+		height, y: f64,
+		section:   int,
+	}
+	for c in ([?]Case{{92, 64, 0}, {128, 100, 1}, {159, 120, -1}}) {
+		shell_key(r.sh, {kind = .Down, key_code = window.KEY_1 if c.section == 1 else window.KEY_2, modifiers = {.Command}})
+		shell_build(r.sh, 1380, c.height)
+		testing.expect_value(t, toggles(r.sh), 0)
+		for label in r.sh.frame.labels[:r.sh.frame.label_count] {
+			testing.expect(t, !strings.has_prefix(label.text, "Theme:"), label.text)
+		}
+		press_release(r.sh, 100, c.y, 100, c.y)
+		if c.section >= 0 {testing.expect_value(t, r.sh.active, c.section)}
+		testing.expect_value(t, r.sh.theme.dark, dark)
+	}
+	shell_build(r.sh, 1380, 160)
+	testing.expect_value(t, toggles(r.sh), 1)
+	shell_build(r.sh, 1380, 840)
+	testing.expect_value(t, toggles(r.sh), 1)
+	press_release(r.sh, 100, 812, 100, 812)
+	testing.expect_value(t, r.sh.theme.dark, !dark)
+}
+
+// The Theme targets of the committed frame.
+@(private = "file")
+toggles :: proc(sh: ^Shell) -> (n: int) {
+	for command in ui.window_commands(&sh.scene) {
+		if command.kind == .Target && u8(u64(command.id) >> 56) == KIND_THEME {n += 1}
+	}
+	return
 }
 
 
@@ -1080,6 +1122,34 @@ build_failure_keeps_scene :: proc(t: ^testing.T) {
 	testing.expect(t, !view_presented(&view))
 	shell_shown(r.sh)
 	testing.expect(t, view_presented(&view))
+
+	// The same section fails to build: its old targets take no click and show
+	// nothing.
+	shown, counted = count_kind(&r.probe, .Shown)
+	if !testing.expect(t, counted, HISTORY_LOST) {return}
+	r.probe.break_build = true
+	r.sh.dirty = true
+	shell_build(r.sh, 1380, 840)
+	press_release(r.sh, 260, 115, 260, 115)
+	shell_shown(r.sh)
+	if !expect_count(t, &r.probe, .Click, 0) {return}
+	if !expect_count(t, &r.probe, .Shown, shown) {return}
+
+	// A press held across a failure and the recovery is gone.
+	r.probe.break_build = false
+	shell_build(r.sh, 1380, 840)
+	shell_pointer(r.sh, {kind = .Down, x = 260, y = 115})
+	testing.expect(t, r.sh.pressed != ui.NO_ID)
+	r.probe.break_build = true
+	r.sh.dirty = true
+	shell_build(r.sh, 1380, 840)
+	testing.expect_value(t, r.sh.pressed, ui.NO_ID)
+	r.probe.break_build = false
+	shell_build(r.sh, 1380, 840)
+	shell_pointer(r.sh, {kind = .Up, x = 260, y = 115})
+	if !expect_count(t, &r.probe, .Click, 0) {return}
+	press_release(r.sh, 260, 115, 260, 115)
+	if !expect_count(t, &r.probe, .Click, 1) {return}
 }
 
 // A read of a section that ends without a snapshot: Failed with a problem, or

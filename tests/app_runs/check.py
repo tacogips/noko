@@ -86,6 +86,17 @@ def nothing_delivered(last):
     return last["known"] is True and shell.number(last["sent"]) == 0
 
 
+def followed(before, older, answers):
+    """follow.qnt target, of the state a post starts from while ticket `older`
+    is open: work(true) sets it to the key asked before the delivery, and before
+    the first work, a pending failure of ticket 1 included, it is 0. A later
+    success can be a pause, key 0; ticket 1 cannot."""
+    target = shell.number(before["target"])
+    if answers and answers[-1]["ok"] is True:
+        return 0 <= target <= 2 and target == shell.number(before["asked"]) and (older > 1 or target != 0)
+    return target == 0 if older == 1 else 0 <= target <= 2
+
+
 def appended(before, last):
     """follow.qnt post as a step: `last` is `before` with one request appended,
     for what was wanted under the next ticket, which is consumed. The answers,
@@ -122,6 +133,7 @@ def second_request(states):
     # While ticket 1 is open nothing was delivered: known is true and sent is 0,
     # so no post had key 0.
     return (appended(before, last) and shell.number(before["ticket"]) == older
+            and followed(before, older, shell.sequence(before["answers"]))
             and queued[-1] == older + 1 and (older > 1 or (nothing_delivered(last) and 0 not in queued_keys(last)))
             # The source was open: the other broken rule is the one that posts before.
             and last["ready"] is True and last["opened"] is True and posted(last, queued[-1]))
@@ -130,12 +142,13 @@ def second_request(states):
 def posted_before_open(states):
     """follow.qnt: a post that queued a request before the source was open. It is
     the first violation, so it is ticket 1, and key 0 is not due before it. No
-    ticket was open."""
+    ticket was open, and with nothing sent nor worked the target was what was
+    sent, 0."""
     before, last = states[-2] if len(states) > 1 else {}, states[-1]
     queued, answered = requests(last)
     return (appended(before, last) and shell.number(before["ticket"]) == 0
             and last["lastAction"] == "post" and last["ready"] is False and last["opened"] is False
-            and queued == [1] and answered == [] and nothing_delivered(last)
+            and queued == [1] and answered == [] and nothing_delivered(last) and shell.number(last["target"]) == 0
             and queued_keys(last) != [0] and posted(last, 1))
 
 

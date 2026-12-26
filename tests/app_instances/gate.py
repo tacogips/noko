@@ -68,7 +68,8 @@ def reposts_answered_key(states):
 
     The last key stays only after a success (answer): the reader then wants the
     selection, no request is in flight and not every post was refused. Each post
-    took one ticket. The state before it (quiet_before) had that key and no
+    took one ticket and, until this one, followed a move or a refusal
+    (ask.qnt safe: posts <= moves + refusals). The state before it (quiet_before) had that key and no
     request open already."""
     before, last = states[-2] if len(states) > 1 else {}, states[-1]
     event, seen = last["ev"], last["seen"]
@@ -76,7 +77,9 @@ def reposts_answered_key(states):
     selected, stamp, shown = number(last["selected"]), number(seen["stamp"]), number(seen["detail"])
     listed = number(last["list"])
     want, posts, refusals = number(last["want"]), number(last["posts"]), number(last["refusals"])
+    moves = number(last["moves"])
     answered = (want == selected and last["flight"] == {"#set": []} and 0 <= refusals < posts
+                and 0 <= moves and posts <= moves + refusals
                 and number(last["nextTicket"]) == posts + 1)
     return (quiet_before(before, last) and answered and selected in (1, 2) and stamp in (1, 2, 3) and stamp <= listed <= 3 and key == stamp * 10 + selected
             # Some other detail or none is on screen.

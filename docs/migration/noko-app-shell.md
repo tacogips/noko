@@ -570,7 +570,9 @@ maps through the table published with this menu; the status item drops queued
 events when it is updated, so an old id never meets a new table.
 
 **Layout**, in points: sidebar 200 wide, 36 per screen, theme toggle at its
-bottom; the rest is `View.area`. All widths are limited to zero or more, so any
+bottom, left out where it would lie on a screen's row. A frame that fails to
+build takes no click on its content, and a press held across it is dropped. The
+rest is `View.area`. All widths are limited to zero or more, so any
 window size is valid.
 
 ### 6.5 `odin/appscreens/runs` (package `runs_screen`)

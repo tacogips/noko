@@ -37,13 +37,13 @@ observe_profile :: proc(user: rawptr, home: string, out: ^screenprofiles.Observe
 }
 
 @(private = "file")
-refuse :: proc(problem: ^appmodel.Problem, text: string) -> (Place, Stamp) {
+refuse :: proc(problem: ^appmodel.Problem, text: string) -> (Place, Stamp, instances.Root_Pin) {
 	appmodel.problem_set(problem, text)
-	return .Refused, {}
+	return .Refused, {}, {}
 }
 
 @(private = "file")
-place :: proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place, Stamp) {
+place :: proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place, Stamp, instances.Root_Pin) {
 	fd, status, why := approot.open_explained(home, .App, false)
 	switch status {
 	case .Ready:
@@ -51,7 +51,7 @@ place :: proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place,
 			return refuse(problem, "The instances folder could not be closed.")
 		}
 	case .Absent:
-		return .Absent, {}
+		return .Absent, {}, {}
 	case .No_Home:
 		return refuse(problem, "HOME is not set.")
 	case .Unsafe, .IO:
@@ -69,14 +69,16 @@ place :: proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place,
 	if !ok {return refuse(problem, "The instances folder cannot be read.")}
 	st: posix.stat_t
 	if posix.lstat(cstring(&buf[0]), &st) != .OK {
-		if posix.errno() == .ENOENT {return .Absent, {}}
+		if posix.errno() == .ENOENT {return .Absent, {}, {}}
 		return refuse(problem, "The instances folder cannot be read.")
 	}
 	if !posix.S_ISDIR(st.st_mode) {return refuse(problem, "The instances folder must be a folder, not a link.")}
+	// The widths of the store's own pin check.
+	root := instances.Root_Pin{u64(u32(st.st_dev)), u64(st.st_ino)}
 	_, ok = folder_path(buf[:], home, "/instances.img")
 	if !ok {return refuse(problem, "The instances folder cannot be read.")}
 	if posix.lstat(cstring(&buf[0]), &st) != .OK {
-		if posix.errno() == .ENOENT {return .Ready, {}}
+		if posix.errno() == .ENOENT {return .Ready, {}, root}
 		return refuse(problem, "The instances folder cannot be read.")
 	}
 	return .Ready, {
@@ -85,15 +87,18 @@ place :: proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place,
 		size        = u64(st.st_size),
 		seconds     = i64(st.st_mtim.tv_sec),
 		nanoseconds = i64(st.st_mtim.tv_nsec),
-	}
+	}, root
 }
 
 @(private = "file")
-list :: proc(user: rawptr, home, profile: string, scope: instances.Scope, a: mem.Allocator) -> instances.Result {
+list :: proc(user: rawptr, home, profile: string, scope: instances.Scope, pin: instances.Root_Pin, a: mem.Allocator) -> instances.Result {
 	buf: [PATH_MAX]u8
 	root, ok := folder_path(buf[:], home, "")
 	if !ok {return {error = .Invalid_Input}}
-	return instances.execute({root = root, profile = profile, scope = scope}, {verb = .List, all = true}, a)
+	if pin.inode == 0 {return {error = .Unsafe}}
+	// lifetime: borrowed by execute, which keeps no pointer.
+	held := pin
+	return instances.execute({root = root, profile = profile, scope = scope}, {verb = .List, all = true, pin = &held}, a)
 }
 
 @(private = "file")
@@ -101,7 +106,10 @@ show :: proc(user: rawptr, home: string, who: Who, a: mem.Allocator) -> instance
 	buf: [PATH_MAX]u8
 	root, ok := folder_path(buf[:], home, "")
 	if !ok {return {error = .Invalid_Input}}
-	return instances.execute({root = root, profile = who.profile, scope = who.scope}, {verb = .Show, identity = who.identity}, a)
+	if who.root.inode == 0 {return {error = .Unsafe}}
+	// lifetime: borrowed by execute, which keeps no pointer.
+	held := who.root
+	return instances.execute({root = root, profile = who.profile, scope = who.scope}, {verb = .Show, identity = who.identity, pin = &held}, a)
 }
 
 @(private = "file")
@@ -109,9 +117,12 @@ remove :: proc(user: rawptr, home: string, who: Who, revision: u64, a: mem.Alloc
 	buf: [PATH_MAX]u8
 	root, ok := folder_path(buf[:], home, "")
 	if !ok {return .Invalid_Input}
+	if who.root.inode == 0 {return .Unsafe}
+	// lifetime: borrowed by execute, which keeps no pointer.
+	held := who.root
 	result := instances.execute(
 		{root = root, profile = who.profile, scope = who.scope},
-		{verb = .Remove, identity = who.identity, expected = revision},
+		{verb = .Remove, identity = who.identity, expected = revision, pin = &held},
 		a,
 	)
 	defer release(&result)
@@ -150,9 +161,13 @@ runs :: proc(user: rawptr, home: string, who: Who, detail: ^Detail, a: mem.Alloc
 	buf: [PATH_MAX]u8
 	root, ok := folder_path(buf[:], home, "")
 	if !ok {return .Invalid_Input}
+	// A zero pin would be filled by the transaction instead of checked.
+	if who.root.inode == 0 {return .Unsafe}
+	// lifetime: borrowed by execution_transact, which keeps no pointer.
+	held := who.root
 	call := Runs_Call{detail = detail}
 	target := instances.Target{root = root, profile = who.profile, scope = who.scope}
-	why := instances.execution_transact(target, who.identity, false, nil, &call, visit_runs, a)
+	why := instances.execution_transact(target, who.identity, false, &held, &call, visit_runs, a)
 	if why != .None {return why}
 	return .None if call.live else .Not_Found
 }
@@ -247,9 +262,13 @@ stop :: proc(user: rawptr, home: string, who: Who, run: Run, a: mem.Allocator) -
 	buf: [PATH_MAX]u8
 	root, ok := folder_path(buf[:], home, "")
 	if !ok {return .Failed}
+	// A zero pin would be filled by the transaction instead of checked.
+	if who.root.inode == 0 {return .Stale}
+	// lifetime: borrowed by execution_transact, which keeps no pointer.
+	held := who.root
 	call := Stop_Call{root = root, run = run, code = .Failed, allocator = a}
 	target := instances.Target{root = root, profile = who.profile, scope = who.scope}
-	#partial switch instances.execution_transact(target, who.identity, true, nil, &call, visit_stop, a) {
+	#partial switch instances.execution_transact(target, who.identity, true, &held, &call, visit_stop, a) {
 	case .None: return call.code
 	case .Busy: return .Busy
 	case .Indeterminate: return .Uncertain

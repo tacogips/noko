@@ -31,7 +31,7 @@ Workers are a part of Settings and not a third screen: the shell has nine places
 3. Run 12 is running. **Stop run** asks "Stop run 12 of nightly?" with
    **Yes, stop** and **Keep**. The bar then says "Stop requested. Run 12 ends
    after its current work." The row changes when the run has settled.
-4. **Remove** asks "Remove instance nightly?". If somebody changed the instance
+4. **Remove** asks "Remove user instance nightly?". If somebody changed the instance
    in the meantime nothing is removed and the bar says so.
 5. In **Settings** they select the profile `work` and press **Use this
    profile**. Instances then shows the instances of `work`.
@@ -89,8 +89,13 @@ never creates the folder.
   the settings revision, that belonged to that list.
 * **S4 Removing and stopping are confirmed** with `appdecide.confirm_step`: once,
   for the subject on screen, only while the latest data still shows it.
-* **S5 A run is stopped only by its session.** Session numbers are unique in a
-  store and never reused. The request also carries the row revision of the run.
+* **S5 A run is stopped only by its session, in the folder it was shown in.**
+  Session numbers are unique in a store and never reused, but another folder under
+  the same path numbers its own. The screen therefore sends the stop key of the
+  publication (`Data.stop`): a number issued once, for one folder (device and
+  inode), profile, scope, identity, session and run revision. The request also
+  carries the row revision of the run. List, Show, history, Remove and Stop are
+  pinned to the published folder and refuse another one or a zero pin.
 * **S6 An instance with an active run is not removed from the app.** The check and
   the removal are two transactions; a run that starts between them continues, as
   with the CLI, and its history is retired. If the runs cannot be read, nothing is
@@ -341,29 +346,30 @@ Detail :: struct {
 }
 Names :: struct {text: [512]u8, n: int, count: int} // "A, B, C", cut at a name with "…"
 Data :: struct {
-	stamp:   u64,   // changes exactly when rows or profile change; from 1
+	stamp:   u64,   // changes exactly when rows, profile or store folder change; from 1
 	profile: instances.Text,
 	folder:  Folder,
 	rows:    []Row, // user then project, each in identity order
 	detail:  Detail,
+	stop:    u64,   // key that stops the newest active run, 0 none, never issued twice
 }
 Folder :: enum u8 {Ready, Absent}
 
 VERB_SHOW   :: u8(1) // key: screenfence key of a row
 VERB_REMOVE :: u8(2) // key: screenfence key of a row
-VERB_STOP   :: u8(3) // key: session
+VERB_STOP   :: u8(3) // key: Data.stop
 Code :: enum u8 {Done, Stale, Running, Settled, Busy, Unreachable, Uncertain, Failed}
 
 Place :: enum u8 {Ready, Absent, Refused}
 Stamp :: struct {device, inode, size: u64, seconds, nanoseconds: i64}
-Who   :: struct {profile: string, scope: instances.Scope, identity: string}
+Who   :: struct {profile: string, scope: instances.Scope, identity: string, root: instances.Root_Pin}
 
 // The effects of the reader. Production binds screenprofiles, instances and runhost.
 Store :: struct {
 	user:    rawptr,
 	profile: proc(user: rawptr, home: string, out: ^screenprofiles.Observed),
-	place:   proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place, Stamp),
-	list:    proc(user: rawptr, home, profile: string, scope: instances.Scope, a: mem.Allocator) -> instances.Result,
+	place:   proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place, Stamp, instances.Root_Pin),
+	list:    proc(user: rawptr, home, profile: string, scope: instances.Scope, root: instances.Root_Pin, a: mem.Allocator) -> instances.Result,
 	show:    proc(user: rawptr, home: string, who: Who, a: mem.Allocator) -> instances.Result,
 	runs:    proc(user: rawptr, home: string, who: Who, detail: ^Detail, a: mem.Allocator) -> instances.Error,
 	remove:  proc(user: rawptr, home: string, who: Who, revision: u64, a: mem.Allocator) -> instances.Error,
@@ -393,19 +399,20 @@ into a `Result` is kept.
    profiles are in use by another command." The profile name is the active one.
 2. `store.place`. Refused: Failed. The stamp is taken before any image is read,
    so a change during the read is seen next time.
-3. If `valid`, not `full`, the same profile, folder and image stamp, and
-   `detail_done`: Unchanged. (`read_always` skips this test.)
+3. If `valid`, not `full`, the same profile, folder, image stamp and folder pin,
+   and `detail_done`: Unchanged. (`read_always` skips this test.)
 4. If anything but the selection changed: Absent gives no rows. Otherwise `list`
    for `.User`, look at `stop`, `list` for `.Project`, look at `stop`. Copy each
    item into `next` and release each `Result` at once, on every path.
    `stop` set: `valid = false`, Unchanged. More than `MAX_ROWS` together:
    problem "There are too many instances."
-5. If the rows or the profile differ from the kept ones, or nothing was published
-   yet, `stamp += 1` and swap.
+5. If the rows, the profile or the folder pin differ from the kept ones, or
+   nothing was published yet, `stamp += 1` and swap. Equal rows of another folder
+   are other rows.
 6. Detail: `want` not set, or not in `rows`: empty. Otherwise `show` for the names
    and `runs` for the history. `Not_Found` gives an empty detail. Another error is
    the problem of the read. If anything was listed or shown, `store.place`
-   again: another place or stamp means nothing that was read is kept or
+   again: another place, stamp or folder pin means nothing that was read is kept or
    published, `valid` stays false and the read is Failed with "The instances
    changed while they were read." A replacement that no stamp shows is not
    detected.
@@ -430,8 +437,10 @@ again after the period.
   4. A first run that is active (`instanceexecution.active`) is Running.
   5. `store.remove` with the row's revision. `.None` Done, `.Stale` and
      `.Not_Found` Stale, `.Busy` Busy, `.Indeterminate` Uncertain, others Failed.
-* `VERB_STOP`: the session must be in the kept `detail`, present and active, else
-  Stale. `store.stop` with that `Run`. `valid = false`.
+* `VERB_STOP`: the key must be that of the last publication and its newest run
+  active, else Stale. `store.stop` with that `Run` and the pinned folder.
+  `valid = false`. No key is issued after `MAX_TARGET_KEY` of them, or for a
+  session above it.
 * Another verb: `appmodel.CODE_UNSUPPORTED`.
 
 **`store_darwin.odin`**
@@ -488,10 +497,15 @@ The bar has one button, at the right edge:
 * the newest run is active: **Stop run**;
 * otherwise, when the detail is present: **Remove**.
 
-`Confirm.run` is the subject: the row key for Remove, `session | 1 << 62` for
-Stop. A session of `1 << 56` or more gets no button. `live` for Remove: the key
-opens with the data's stamp and the detail shows no active run. For Stop: the
-detail shows this session active. While armed the bar shows the question,
+`Confirm.run` is the subject: the row key for Remove, `Data.stop | 1 << 62` for
+Stop. Without a stop key there is no Stop button. `live` for Remove: the key
+opens with the data's stamp and the detail shows no active run. For Stop: the key
+is still `Data.stop` and the newest run is active. The removal question names the
+scope and identity, and the label too when it differs: `Remove user instance
+"Nightly" (a1)?`. It is shown whole or without **Yes**.
+
+The detail panel has only the space below the header and the problem line and
+above the bar, and clips its lines there. While armed the bar shows the question,
 **Keep** where the button was and **Yes, remove** or **Yes, stop** to its left.
 Escape, another selection and `Hidden` are `Back`; Return confirms only in Ready
 and without repeat, as in Runs.
@@ -812,8 +826,9 @@ its `realpath`, because `localconfig` and `instances` refuse linked spellings.
    action gives Stale, `want` unchanged, 0 `remove` calls; the fake gets the
    revision of the shown row otherwise.
 8. `remove_refuses_running`: active newest run: Running and 0 calls.
-9. `stop_is_fenced`: an ended or unknown session gives Stale and 0 calls; the
-   active one passes session and revision.
+9. `stop_is_fenced`: a key that was not issued gives Stale and 0 calls; the
+   current one passes session and revision. A replaced folder, published or not,
+   refuses the earlier key, also after returning to the first folder.
 10. `native_stop_without_journal`: a real store in a new folder, made with
     `instances.execute` and `execution_transact` (Reload, Run, Start) from a
     literal plan. `stop` gives Unreachable and the record is still running. `place`

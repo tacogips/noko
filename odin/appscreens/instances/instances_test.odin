@@ -22,6 +22,7 @@ import screenfence "../fence"
 import screenprofiles "../profiles"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
 import ui "../../../vendor/emaki/odin/gekko/ui"
+import window "../../../vendor/emaki/odin/gekko/window"
 
 @(private = "file")
 Item :: struct {
@@ -52,6 +53,12 @@ Fake :: struct {
 	place_calls:      int,
 	swap_at_list:     int, // that list call finds another image; 0 none
 	swap_at_runs:     bool, // once: the image moves between show and runs
+	root:             instances.Root_Pin, // the store folder under the path now
+	swap_root_at_list: int, // that list call finds another folder; 0 none
+	swap_root_at_runs: bool, // once: the folder moves before the history is read
+	swap_root_after_runs: bool, // once: the folder moves after the history was read
+	removed:          int, // instances really removed
+	stops_done:       int, // stops that reached the folder they were pinned to
 }
 
 @(private = "file")
@@ -69,11 +76,12 @@ fake_profile :: proc(user: rawptr, home: string, out: ^screenprofiles.Observed) 
 }
 
 @(private = "file")
-fake_place :: proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place, Stamp) {
+fake_place :: proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place, Stamp, instances.Root_Pin) {
 	f := (^Fake)(user)
 	f.place_calls += 1
 	if f.place == .Refused {appmodel.problem_set(problem, "The instances folder must be private (mode 0700).")}
-	return f.place, f.image
+	if f.place != .Ready {return f.place, f.image, {}}
+	return f.place, f.image, f.root
 }
 
 @(private = "file")
@@ -89,11 +97,16 @@ instance_of :: proc(item: Item) -> instances.Instance {
 }
 
 @(private = "file")
-fake_list :: proc(user: rawptr, home, profile: string, scope: instances.Scope, a: mem.Allocator) -> (result: instances.Result) {
+fake_list :: proc(user: rawptr, home, profile: string, scope: instances.Scope, root: instances.Root_Pin, a: mem.Allocator) -> (result: instances.Result) {
 	f := (^Fake)(user)
 	f.list_calls += 1
 	if f.list_calls == f.swap_at_list {f.image.inode += 1}
+	if f.list_calls == f.swap_root_at_list {f.root.inode += 1}
 	result.allocator = a
+	if root != f.root {
+		result.error = .Unsafe
+		return
+	}
 	count := 0
 	for item in f.items {
 		if item.profile == profile && item.scope == scope {count += 1}
@@ -131,6 +144,10 @@ fake_show :: proc(user: rawptr, home: string, who: Who, a: mem.Allocator) -> (re
 	f := (^Fake)(user)
 	f.show_calls += 1
 	result.allocator = a
+	if who.root != f.root {
+		result.error = .Unsafe
+		return
+	}
 	for item in f.items {
 		if item.profile != who.profile || item.scope != who.scope || item.identity != who.identity {continue}
 		items, err := make([]instances.Instance, 1, a)
@@ -161,12 +178,21 @@ fake_runs :: proc(user: rawptr, home: string, who: Who, detail: ^Detail, a: mem.
 		f.image.inode += 1
 	}
 	detail.run_count, detail.total = 0, 0
+	if f.swap_root_at_runs {
+		f.swap_root_at_runs = false
+		f.root.inode += 1
+	}
+	if who.root != f.root {return .Unsafe}
 	if f.runs_error != .None {return f.runs_error}
 	for run in f.history {
 		detail.total += 1
 		if detail.run_count == MAX_RUNS {continue}
 		detail.runs[detail.run_count] = run
 		detail.run_count += 1
+	}
+	if f.swap_root_after_runs {
+		f.swap_root_after_runs = false
+		f.root.inode += 1
 	}
 	return .None
 }
@@ -176,11 +202,13 @@ fake_remove :: proc(user: rawptr, home: string, who: Who, revision: u64, a: mem.
 	f := (^Fake)(user)
 	f.remove_calls += 1
 	f.removed_revision = revision
+	if who.root != f.root {return .Unsafe}
 	if f.remove_result != .None {return f.remove_result}
 	for item, i in f.items {
 		if item.profile == who.profile && item.scope == who.scope && item.identity == who.identity {
 			ordered_remove(&f.items, i)
 			f.image.size += 1
+			f.removed += 1
 			break
 		}
 	}
@@ -191,6 +219,8 @@ fake_remove :: proc(user: rawptr, home: string, who: Who, revision: u64, a: mem.
 fake_stop :: proc(user: rawptr, home: string, who: Who, run: Run, a: mem.Allocator) -> Code {
 	f := (^Fake)(user)
 	f.stop_calls += 1
+	if who.root != f.root {return .Failed}
+	f.stops_done += 1
 	f.stopped = run
 	return f.stop_code
 }
@@ -211,7 +241,7 @@ store_of :: proc(f: ^Fake) -> Store {
 
 @(private = "file")
 fake_make :: proc() -> Fake {
-	return {profile = "default", image = {inode = 1, size = 1}}
+	return {profile = "default", image = {inode = 1, size = 1}, root = {device = 1, inode = 100}}
 }
 
 @(private = "file")
@@ -409,6 +439,28 @@ read_across_images_is_refused :: proc(t: ^testing.T) {
 	testing.expect(t, shown.detail.present)
 	testing.expect_value(t, string_of(&shown.detail.identity), "alpha")
 
+	// Another folder under the path while it is read: between the scopes, before
+	// the history and after it. Nothing is published and the stamp stays.
+	for swap in 0 ..< 3 {
+		f.image.size += 1
+		switch swap {
+		case 0: f.swap_root_at_list = f.list_calls + 2
+		case 1: f.swap_root_at_runs = true
+		case 2: f.swap_root_after_runs = true
+		}
+		root, stamp := r.root, r.stamp
+		refused = read(r)
+		testing.expect_value(t, refused.status, appmodel.Read_Status.Failed)
+		testing.expect(t, refused.data == nil)
+		testing.expect_value(t, r.stamp, stamp)
+		testing.expect(t, r.root == root && len(r.rows) == 3)
+		// The next read is of the new folder, whose equal rows are other rows.
+		moved, recovered_again := must_publish(t, r, 3)
+		if !recovered_again {return}
+		testing.expect_value(t, moved.stamp, stamp + 1)
+		testing.expect(t, r.root == f.root)
+	}
+
 	// An idle read looks at the image once and reads nothing.
 	places, lists := f.place_calls, f.list_calls
 	testing.expect_value(t, read(r).status, appmodel.Read_Status.Unchanged)
@@ -525,8 +577,35 @@ remove_is_fenced :: proc(t: ^testing.T) {
 	testing.expect_value(t, again.stamp, u64(2))
 	testing.expect_value(t, act(r, VERB_REMOVE, screenfence.key_make(1, 0)), Code.Stale)
 	testing.expect_value(t, f.remove_calls, 0)
-	testing.expect_value(t, act(r, VERB_REMOVE, screenfence.key_make(2, 0)), Code.Done)
-	testing.expect_value(t, f.remove_calls, 1)
+
+	// The same folder read again keeps the stamp and with it the key.
+	testing.expect_value(t, read(r, full = true).status, appmodel.Read_Status.Unchanged)
+	testing.expect_value(t, r.stamp, u64(2))
+
+	// Another folder with an equal row, identity and revision, and an equal image.
+	f.root.inode += 1
+	moved, published := must_publish(t, r, 1)
+	if !published {return}
+	testing.expect_value(t, moved.stamp, u64(3))
+	testing.expect_value(t, act(r, VERB_REMOVE, screenfence.key_make(2, 0)), Code.Stale)
+	testing.expect_value(t, f.remove_calls, 0)
+
+	// The folder is replaced after the last publication: before the history is
+	// read, and between it and the removal. Nothing is removed.
+	for swap in 0 ..< 2 {
+		if swap == 0 {f.root.inode += 1} else {f.swap_root_after_runs = true}
+		stamp := r.stamp
+		testing.expect_value(t, act(r, VERB_REMOVE, screenfence.key_make(stamp, 0)), Code.Failed)
+		testing.expect_value(t, f.removed, 0)
+		testing.expect_value(t, len(f.items), 1)
+		again_moved, relisted_moved := must_publish(t, r, 1)
+		if !relisted_moved {return}
+		testing.expect_value(t, again_moved.stamp, stamp + 1)
+	}
+	calls := f.remove_calls
+	testing.expect_value(t, act(r, VERB_REMOVE, screenfence.key_make(r.stamp, 0)), Code.Done)
+	testing.expect_value(t, f.remove_calls, calls + 1)
+	testing.expect_value(t, f.removed, 1)
 	testing.expect_value(t, f.removed_revision, u64(2))
 }
 
@@ -556,16 +635,57 @@ stop_is_fenced :: proc(t: ^testing.T) {
 	if !ok {return}
 	defer reader_close(r)
 	if _, listed := must_publish(t, r, 1); !listed {return}
-	// No detail was published yet.
-	testing.expect_value(t, act(r, VERB_STOP, 4), Code.Stale)
+	// No detail was published yet, so no key was issued.
+	testing.expect_value(t, act(r, VERB_STOP, 0), Code.Stale)
+	testing.expect_value(t, act(r, VERB_STOP, 1), Code.Stale)
 	testing.expect_value(t, act(r, VERB_SHOW, screenfence.key_make(1, 0)), Code.Done)
-	if _, shown := must_publish(t, r, 1); !shown {return}
-	testing.expect_value(t, act(r, VERB_STOP, 9), Code.Stale)
-	testing.expect_value(t, act(r, VERB_STOP, 3), Code.Stale)
+	first, shown := must_publish(t, r, 1)
+	if !shown {return}
+	on_a := first.stop
+	testing.expect(t, on_a != 0 && on_a <= appshell.MAX_TARGET_KEY)
+	testing.expect_value(t, act(r, VERB_STOP, 0), Code.Stale)
+	testing.expect_value(t, act(r, VERB_STOP, on_a + 1), Code.Stale)
 	testing.expect_value(t, f.stop_calls, 0)
-	testing.expect_value(t, act(r, VERB_STOP, 4), Code.Done)
+	testing.expect_value(t, act(r, VERB_STOP, on_a), Code.Done)
 	testing.expect_value(t, f.stop_calls, 1)
 	testing.expect_value(t, f.stopped, Run{session = 4, revision = 9, phase = .Running})
+
+	// Replaced after the publication: the key still opens, the folder does not.
+	f.root.inode += 1
+	testing.expect_value(t, act(r, VERB_STOP, on_a), Code.Failed)
+	testing.expect_value(t, f.stops_done, 1)
+
+	// Published: B has the same session and run revision, and another key.
+	second, replaced := must_publish(t, r, 1)
+	if !replaced {return}
+	on_b := second.stop
+	testing.expect(t, on_b != 0 && on_b != on_a)
+	calls := f.stop_calls
+	testing.expect_value(t, act(r, VERB_STOP, on_a), Code.Stale)
+	// Back to A: neither earlier key is issued again.
+	f.root.inode -= 1
+	third, returned := must_publish(t, r, 1)
+	if !returned {return}
+	testing.expect(t, third.stop != 0 && third.stop != on_a && third.stop != on_b)
+	testing.expect_value(t, act(r, VERB_STOP, on_a), Code.Stale)
+	testing.expect_value(t, act(r, VERB_STOP, on_b), Code.Stale)
+	testing.expect_value(t, f.stop_calls, calls)
+
+	// A new run revision is a new key, and the last one is the limit.
+	r.stops = MAX_STOP_KEY - 1
+	f.history[0].revision = 10
+	f.image.size += 1
+	last, limit := must_publish(t, r, 1)
+	if !limit {return}
+	testing.expect_value(t, last.stop, MAX_STOP_KEY)
+	f.history[0].revision = 11
+	f.image.size += 1
+	none, exhausted := must_publish(t, r, 1)
+	if !exhausted {return}
+	testing.expect_value(t, none.stop, u64(0))
+	testing.expect_value(t, act(r, VERB_STOP, MAX_STOP_KEY), Code.Stale)
+	testing.expect_value(t, act(r, VERB_STOP, 0), Code.Stale)
+	testing.expect_value(t, f.stop_calls, calls)
 }
 
 @(test)
@@ -835,11 +955,11 @@ native_stop_case :: proc(user: rawptr, home: string) {
 	t := (^testing.T)(user)
 	store := native_store()
 	problem: appmodel.Problem
-	place, _ := store.place(store.user, home, &problem)
+	place, _, _ := store.place(store.user, home, &problem)
 	testing.expect_value(t, place, Place.Absent)
 	make_dir(t, fmt.tprintf("%s/.noko", home))
 	make_dir(t, fmt.tprintf("%s/.noko/nokoapp", home))
-	place, _ = store.place(store.user, home, &problem)
+	place, _, _ = store.place(store.user, home, &problem)
 	testing.expect_value(t, place, Place.Absent)
 	root := fmt.tprintf("%s%s", home, FOLDER)
 	make_dir(t, root)
@@ -868,10 +988,12 @@ native_stop_case :: proc(user: rawptr, home: string) {
 	image := fmt.tprintf("%s/instances.img", root)
 	before, whole := read_image_file(image)
 	if !testing.expect(t, whole, "cannot read the whole image") {return}
-	who := Who{profile = "default", scope = .User, identity = "nightly"}
-	place, _ = store.place(store.user, home, &problem)
+	pin: instances.Root_Pin
+	place, _, pin = store.place(store.user, home, &problem)
 	testing.expect_value(t, place, Place.Ready)
-	listed := store.list(store.user, home, "default", .User, context.allocator)
+	testing.expect(t, pin.inode != 0)
+	who := Who{profile = "default", scope = .User, identity = "nightly", root = pin}
+	listed := store.list(store.user, home, "default", .User, pin, context.allocator)
 	testing.expect_value(t, len(listed.items), 1)
 	instances.result_release(&listed)
 	detail: Detail
@@ -879,7 +1001,7 @@ native_stop_case :: proc(user: rawptr, home: string) {
 	if !testing.expect_value(t, detail.run_count, 1) {return}
 	testing.expect_value(t, detail.runs[0].session, session)
 	testing.expect_value(t, detail.runs[0].phase, execution.Phase.Running)
-	nobody := Who{profile = "default", scope = .User, identity = "nobody"}
+	nobody := Who{profile = "default", scope = .User, identity = "nobody", root = pin}
 	other: Detail
 	testing.expect_value(t, store.runs(store.user, home, nobody, &other, context.allocator), instances.Error.Not_Found)
 	read_back, again := read_image_file(image)
@@ -898,6 +1020,48 @@ native_stop_case :: proc(user: rawptr, home: string) {
 	left, last := read_image_file(image)
 	if !testing.expect(t, last, "cannot read the whole image") {return}
 	testing.expect_value(t, left, before)
+
+	// Another folder under the same path, with the same instance and the same
+	// running session: A's pin names none of it.
+	if !testing.expect(t, posix.rename(cpath(root), cpath(fmt.tprintf("%s.a", root))) == 0) {return}
+	make_dir(t, root)
+	again_created := instances.execute(target, {verb = .Create, identity = "nightly", workflow = "daily", display_name = "nightly", definition = definition})
+	testing.expect_value(t, again_created.error, instances.Error.None)
+	instances.result_release(&again_created)
+	second := Step_Call{source = source, request = {op = .Reload, expected = 1, candidate = {binding.revision, binding.instance}}}
+	testing.expect_value(t, instances.execution_transact(target, "nightly", true, nil, &second, step_visit), instances.Error.None)
+	second.request = {op = .Run, expected = 1}
+	testing.expect_value(t, instances.execution_transact(target, "nightly", true, nil, &second, step_visit), instances.Error.None)
+	second.request = {op = .Start, session = second.record.session}
+	testing.expect_value(t, instances.execution_transact(target, "nightly", true, nil, &second, step_visit), instances.Error.None)
+	testing.expect_value(t, second.reason, execution.Reason.None)
+	testing.expect_value(t, second.record.session, session)
+	replaced, readable := read_image_file(image)
+	if !testing.expect(t, readable, "cannot read the whole image") {return}
+
+	refused_list := store.list(store.user, home, "default", .User, pin, context.allocator)
+	testing.expect_value(t, refused_list.error, instances.Error.Unsafe)
+	instances.result_release(&refused_list)
+	refused_show := store.show(store.user, home, who, context.allocator)
+	testing.expect_value(t, refused_show.error, instances.Error.Unsafe)
+	instances.result_release(&refused_show)
+	unread: Detail
+	testing.expect_value(t, store.runs(store.user, home, who, &unread, context.allocator), instances.Error.Unsafe)
+	testing.expect_value(t, unread.run_count, 0)
+	testing.expect_value(t, store.remove(store.user, home, who, 1, context.allocator), instances.Error.Unsafe)
+	testing.expect_value(t, store.stop(store.user, home, who, detail.runs[0], virtual.arena_allocator(&arena)), Code.Failed)
+	// A zero pin is filled by no transaction.
+	unpinned := Who{profile = "default", scope = .User, identity = "nightly"}
+	testing.expect_value(t, store.runs(store.user, home, unpinned, &unread, context.allocator), instances.Error.Unsafe)
+	testing.expect_value(t, store.remove(store.user, home, unpinned, 1, context.allocator), instances.Error.Unsafe)
+	testing.expect_value(t, store.stop(store.user, home, unpinned, detail.runs[0], virtual.arena_allocator(&arena)), Code.Stale)
+	untouched, still := read_image_file(image)
+	if !testing.expect(t, still, "cannot read the whole image") {return}
+	testing.expect_value(t, untouched, replaced)
+	marker: posix.stat_t
+	testing.expect(t, posix.lstat(cpath(fmt.tprintf("%s/run-%d", root, session)), &marker) != .OK, "a stop marker")
+	_, _, pin_b := store.place(store.user, home, &problem)
+	testing.expect(t, pin_b != pin && pin_b.inode != 0)
 }
 
 // ---- the screen in a shell ---------------------------------------------------
@@ -1143,12 +1307,12 @@ remove_flow :: proc(t: ^testing.T) {
 	draw(t, &r)
 	press(&r, RIGHT_X, BAR_Y)
 	draw(t, &r)
-	testing.expect(t, drawn(&r, "Remove instance nightly?"))
+	testing.expect(t, drawn(&r, "Remove user instance nightly?"))
 	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Ready)
 	testing.expect_value(t, barcheck.hidden(r.sh, r.hub, &state_of(&r).confirm.phase, "Yes, remove"), "")
 	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Ready)
 	// A low window must not print the screen's other text across the question.
-	testing.expect_value(t, barcheck.low_windows(r.sh, r.hub, &state_of(&r).prompt_drawn, "Remove instance nightly?", "Yes, remove", "Keep", {KIND_YES, KIND_KEEP}), "")
+	testing.expect_value(t, barcheck.low_windows(r.sh, r.hub, &state_of(&r).prompt_drawn, "Remove user instance nightly?", "Yes, remove", "Keep", {KIND_YES, KIND_KEEP}), "")
 	testing.expect_value(t, f.remove_calls, 0)
 	testing.expect(t, barcheck.keep_narrow(r.sh))
 	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
@@ -1166,6 +1330,135 @@ remove_flow :: proc(t: ^testing.T) {
 	testing.expect(t, drawn(&r, "Removed nightly."))
 	press(&r, LEFT_X, BAR_Y)
 	testing.expect_value(t, r.hub.queued, 0)
+
+	// Two instances of one name never ask the same question, in the lowest
+	// window where only the bar is left either.
+	removal_names_one(t, {
+		{profile = "default", scope = .User, identity = "nightly", name = "nightly", workflow = "daily", revision = 1},
+		{profile = "default", scope = .Project, identity = "nightly", name = "nightly", workflow = "daily", revision = 1},
+	}, {"Remove user instance nightly?", "Remove project instance nightly?"})
+	removal_names_one(t, {
+		{profile = "default", scope = .User, identity = "a1", name = "Nightly", workflow = "daily", revision = 1},
+		{profile = "default", scope = .User, identity = "b1", name = "Nightly", workflow = "daily", revision = 1},
+	}, {`Remove user instance "Nightly" (a1)?`, `Remove user instance "Nightly" (b1)?`})
+	long_subject_waits(t)
+	panel_stays_below(t)
+}
+
+// Selects each of the two rows in turn, asks to remove it in a window 73 points
+// high and answers Yes in a whole one.
+@(private = "file")
+removal_names_one :: proc(t: ^testing.T, items: [2]Item, questions: [2]string) {
+	// Rows cover y = 64 to 108 and 108 to 152.
+	ROWS_Y := [2]f64{86, 130}
+	for question, i in questions {
+		f := fake_make()
+		defer fake_done(&f)
+		n, err := append(&f.items, items[0], items[1])
+		if !testing.expect(t, err == nil && n == 2) {return}
+		r: Rig
+		if !rig_open(t, &r, &f) {return}
+		defer rig_close(&r)
+		if !rows_fed(t, &r, 2) {return}
+		draw(t, &r)
+		press(&r, 400, ROWS_Y[i])
+		if !worked(t, &r, .Published) {return}
+		draw(t, &r)
+		press(&r, RIGHT_X, BAR_Y)
+		if !testing.expect(t, barcheck.draw(r.sh, 73)) {return}
+		testing.expect(t, drawn(&r, question), question)
+		testing.expect(t, !drawn(&r, questions[1 - i]))
+		draw(t, &r)
+		press(&r, LEFT_X, BAR_Y)
+		action, ok := take(&r, VERB_REMOVE, screenfence.key_make(model_data_of(&r).stamp, i))
+		if !testing.expect(t, ok) {return}
+		testing.expect_value(t, Code(reader_act(r.reader, action)), Code.Done)
+		testing.expect_value(t, f.removed, 1)
+		if !testing.expect_value(t, len(f.items), 1) {return}
+		testing.expect_value(t, f.items[0], items[1 - i])
+	}
+}
+
+// The longest label and identity: no Yes, and nothing posted, until the whole
+// question fits.
+@(private = "file")
+long_subject_waits :: proc(t: ^testing.T) {
+	name_bytes, identity_bytes: [instances.TEXT_BYTES]u8
+	for i in 0 ..< instances.TEXT_BYTES {name_bytes[i], identity_bytes[i] = 'w', 'm'}
+	f := fake_make()
+	defer fake_done(&f)
+	n, err := append(&f.items, Item{profile = "default", identity = string(identity_bytes[:]), name = string(name_bytes[:]), workflow = "daily", revision = 1})
+	if !testing.expect(t, err == nil && n == 1) {return}
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	if !testing.expect_value(t, select_first(t, &r), Setup.Ok) {return}
+	press(&r, RIGHT_X, BAR_Y)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Enlarge the window to confirm."))
+	testing.expect(t, !drawn(&r, "Yes, remove"))
+	press(&r, LEFT_X, BAR_Y)
+	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_RETURN})
+	testing.expect_value(t, r.hub.queued, 0)
+	// Wide enough for two lines of it. Yes keeps its place from the right.
+	if !testing.expect(t, barcheck.draw(r.sh, 840, 3800)) {return}
+	testing.expect(t, drawn(&r, "Yes, remove"))
+	press(&r, 3800 - 1380 + LEFT_X, BAR_Y)
+	testing.expect_value(t, r.hub.queued, 1)
+}
+
+// The detail panel gives way to the header and to a read error. With the error
+// its top is 96, so from 152 points down nothing of it is left above the bar.
+@(private = "file")
+panel_stays_below :: proc(t: ^testing.T) {
+	f := fake_make()
+	defer fake_done(&f)
+	if !testing.expect(t, add(&f, "nightly")) {return}
+	if !testing.expect(t, add_run(&f, {session = 3, revision = 1, phase = .Completed})) {return}
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	if !testing.expect_value(t, select_first(t, &r), Setup.Ok) {return}
+	if !testing.expect(t, barcheck.draw(r.sh, 232)) {return}
+	expect_panel_below(t, &r, "nightly runs daily", 64)
+	// Before the detail is here.
+	data := model_data_of(&r)
+	if !testing.expect(t, data != nil) {return}
+	data.detail.present = false
+	r.sh.dirty = true
+	if !testing.expect(t, barcheck.draw(r.sh, 232)) {return}
+	expect_panel_below(t, &r, "Loading…", 64)
+	data.detail.present = true
+	// A read error adds its line, and the snapshot stays.
+	f.place = .Refused
+	if !fed(t, &r, .Failed) {return}
+	for height in ([?]f64{232, 176}) {
+		if !testing.expect(t, barcheck.draw(r.sh, height)) {return}
+		testing.expect(t, drawn(&r, PRIVATE_FOLDER))
+		expect_panel_below(t, &r, "nightly runs daily", 96)
+	}
+	// One point of panel holds no line of it; none is left below that.
+	for height in ([?]f64{153, 152, 151}) {
+		if !testing.expect(t, barcheck.draw(r.sh, height)) {return}
+		testing.expect(t, !drawn(&r, "nightly runs daily") && !drawn(&r, "Run 3  completed"))
+	}
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "nightly runs daily") && drawn(&r, "Run 3  completed"))
+	testing.expect_value(t, state_of(&r).index, 0)
+}
+
+// text is on screen, and nothing of the panel reaches above top.
+@(private = "file")
+expect_panel_below :: proc(t: ^testing.T, r: ^Rig, text: string, top: f32, loc := #caller_location) {
+	found := false
+	for label in r.sh.frame.labels[:r.sh.frame.label_count] {
+		if label.text == text {found = true}
+		if label.text == text || strings.has_prefix(label.text, "Run ") || label.text == "No runs yet." {
+			testing.expect(t, label.clip.top >= top, label.text, loc = loc)
+			testing.expect(t, f32(label.baseline.y - label.size_pt) >= top, label.text, loc = loc)
+		}
+	}
+	testing.expect(t, found, text, loc = loc)
 }
 
 // A stop asks about a session, tagged so that no row key can pass for it.
@@ -1206,15 +1499,58 @@ stop_needs_whole_prompt :: proc(t: ^testing.T) {
 	testing.expect(t, barcheck.keep_narrow(r.sh))
 	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
 	testing.expect_value(t, r.hub.queued, 0)
+
+	// Another folder is published with the same active session before Yes: the
+	// question is withdrawn and the old Yes does nothing.
 	draw(t, &r)
 	press(&r, RIGHT_X, BAR_Y)
 	draw(t, &r)
+	f.root.inode += 1
+	if !rows_fed(t, &r, 1) {return}
+	press(&r, LEFT_X, BAR_Y)
+	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
+	testing.expect_value(t, r.hub.queued, 0)
+	draw(t, &r)
+	testing.expect(t, !drawn(&r, "Stop run 3 of nightly?"))
+	press(&r, LEFT_X, BAR_Y)
+	testing.expect_value(t, r.hub.queued, 0)
+
+	// Yes is queued, and the reader has published another folder before it gets
+	// to it. Replaced again or back to the first: nothing is called.
+	for step_back in ([2]bool{false, true}) {
+		press(&r, RIGHT_X, BAR_Y)
+		draw(t, &r)
+		press(&r, LEFT_X, BAR_Y)
+		if !testing.expect_value(t, r.hub.queued, 1) {return}
+		sent := model_data_of(&r).stop
+		f.root.inode += 1
+		if !rows_fed(t, &r, 1) {return}
+		if step_back {
+			f.root.inode -= 1
+			if !rows_fed(t, &r, 1) {return}
+		}
+		action, ok := take(&r, VERB_STOP, sent)
+		if !testing.expect(t, ok) {return}
+		code := reader_act(r.reader, action)
+		testing.expect_value(t, Code(code), Code.Stale)
+		appmodel.hub_finish_action(r.hub, action, code)
+		turn(&r)
+		draw(t, &r)
+		testing.expect_value(t, f.stop_calls, 0)
+	}
+
+	// A fresh confirmation sends once, with the key on screen.
+	press(&r, RIGHT_X, BAR_Y)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Stop run 3 of nightly?"))
 	press(&r, LEFT_X, BAR_Y)
 	testing.expect_value(t, r.hub.queued, 1)
-	action, ok := take(&r, VERB_STOP, 3)
+	action, ok := take(&r, VERB_STOP, model_data_of(&r).stop)
 	if !testing.expect(t, ok) {return}
 	appmodel.hub_finish_action(r.hub, action, reader_act(r.reader, action))
 	testing.expect_value(t, f.stop_calls, 1)
+	testing.expect_value(t, f.stops_done, 1)
+	testing.expect_value(t, f.stopped.session, u64(3))
 }
 
 @(test)
@@ -1235,7 +1571,7 @@ double_click_is_safe :: proc(t: ^testing.T) {
 	press(&r, RIGHT_X, BAR_Y)
 	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
 	draw(t, &r)
-	testing.expect(t, !drawn(&r, "Remove instance nightly?"))
+	testing.expect(t, !drawn(&r, "Remove user instance nightly?"))
 	testing.expect_value(t, r.hub.queued, 0)
 	testing.expect_value(t, f.remove_calls, 0)
 }
@@ -1313,6 +1649,11 @@ failed_reads_are_told :: proc(t: ^testing.T) {
 	testing.expect_value(t, appmodel.problem_text(&health.problem), PRIVATE_FOLDER)
 	testing.expect(t, r.sh.model.current[0] == held && held.revision == revision)
 	testing.expect(t, drawn(&r, PRIVATE_FOLDER) && drawn(&r, "alpha runs daily"))
+	// In a short window the title stays below the error, not across it.
+	if !testing.expect(t, barcheck.draw(r.sh, 232)) {return}
+	testing.expect(t, drawn(&r, PRIVATE_FOLDER))
+	expect_panel_below(t, &r, "alpha runs daily", 96)
+	draw(t, &r)
 
 	// Recovery with the same rows publishes nothing and still clears it.
 	f.place = .Ready

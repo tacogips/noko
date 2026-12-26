@@ -539,6 +539,9 @@ class ForcedExit(unittest.TestCase):
                     ("the other's report", f"{held}\n{other_report}\n", 1),
                     ("a line of the other too", f"{good}{other_held}\n", 1),
                     ("a held line inside another", f"note {held}\n{report}\n", 1),
+                    ("the report without its LF", good[:-1], 1),
+                    ("a cut copy after the report", good + held[:9], 1),
+                    ("a cut copy on its own line", f"{good}{report[:-7]}\n", 1),
                     ("a cleanup", good + harness.CLEANUP_RAN + "\n", 1),
                     ("success", good, 0),
                     ("a signal", good, -6)):
@@ -546,6 +549,15 @@ class ForcedExit(unittest.TestCase):
                     self.forced(package, err, code)
             with self.subTest(package=package, what="a cleanup on stdout"), self.assertRaises(AssertionError):
                 self.forced(package, good, out=harness.CLEANUP_RAN + "\n")
+            # The transcript on stderr is whole; stdout may not speak for a fixture.
+            for what, out in (
+                    ("the held line again", f"{held}\n"), ("the report again", f"{report}\n"),
+                    ("the report cut at its LF", report), ("a cut held line", held[:9]),
+                    ("the other's held line", f"{other_held}\n"), ("the other's report", f"{other_report}\n")):
+                with self.subTest(package=package, what=f"stdout: {what}"), self.assertRaises(AssertionError):
+                    self.forced(package, good, out=out)
+            with self.subTest(package=package, what="ordinary text on stdout"):
+                self.forced(package, good, out="[INFO ] --- note\n")
 
     def test_the_fixtures_say_these_lines(self):
         sources = {"appservice": "appservice/appservice_test.odin", "cmd/noko-app": "cmd/noko-app/cleanup_darwin_test.odin"}

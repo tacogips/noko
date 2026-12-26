@@ -170,7 +170,9 @@ DEFECTS = {
          {"seen": screen(4, 0), "ev": need(41), "a": pending(41)},
          # The detail is on screen already, or is none of ask.qnt.
          {"seen": screen(1, 1)}, {"seen": screen(1, 3)},
-         {"ev": {**need(11), "ticket": big(1)}}, {"ev": {**need(11), "done": True}}]),
+         {"ev": {**need(11), "ticket": big(1)}}, {"ev": {**need(11), "done": True}},
+         # More posts than moves and refusals allow: safe was broken before.
+         {"moves": big(0)}, {"moves": big(-1)}, {"moves": True}, {**OTHER_DETAIL, "moves": big(1)}]),
     "second request": (
         runs.second_request,
         {"lastAction": "post", "queue": [request(1), request(2, 2)], "answers": [], "ready": True, "opened": True,
@@ -198,6 +200,14 @@ DEFECTS = {
          {"ticket": big(1)}, {"ticket": big(0)}, {"nextTicket": big(2)}, {"nextTicket": big(4)},
          {"asked": big(1)}, {"wanted": big(1)}, {"argument": big(1)}, {"held": True}, {"ready": False},
          {"opened": False},
+         # Nothing has worked yet: a target that no work could have set.
+         {"target": big(1)}, {"target": big(3)}, {"target": big(-1)}, {"target": True},
+         {"queue": [request(2, 2)], "answers": [{"ticket": big(1), "ok": False}], **screened(2, 2),
+          "target": big(1)},
+         # A success of ticket 1 set the target to its key, 1.
+         {"queue": [request(2, 2)], "answers": [{"ticket": big(1), "ok": True}], **screened(2, 2)},
+         {"queue": [request(2, 2)], "answers": [{"ticket": big(1), "ok": True}], **screened(2, 2),
+          "target": big(2)},
          # The value in another type.
          {"held": 0}, {"ready": 1}, {"opened": 1}, {"argument": False}, {"ticket": 2.0}, {"nextTicket": "3"},
          {"asked": True}, {"wanted": {"#bigint": 2}}]),
@@ -210,7 +220,7 @@ DEFECTS = {
          {"queue": [request(1), request(2)], **screened(2, 1)}, {"answers": [{"ticket": big(1), "ok": True}]},
          {"sent": big(1)}, {"sent": big(2)}, {"known": False}, {"known": 1}, {"sent": False}, {"sent": "0"},
          {"held": True}, {"argument": big(1)}, {"ticket": big(0)}, {"nextTicket": big(3)}, {"asked": big(2)},
-         {"wanted": big(2)},
+         {"wanted": big(2)}, {"target": big(1)}, {"target": big(3)},
          {"ready": 0}, {"opened": 0}, {"held": 0}, {"argument": False}, {"ticket": True}, {"nextTicket": 2.0},
          {"asked": "1"}, {"wanted": True}]),
 }
@@ -412,6 +422,8 @@ class Verdict(unittest.TestCase):
                 # Ticket 1 still open, answered or queued: both keys are nonzero.
                 ([request(2, 2)], [{"ticket": big(1), "ok": False}], 2, 2, {}, 1),
                 ([request(1, 2), request(2, 1)], [], 2, 1, {}, 0),
+                # Ticket 1 answered with success: the target is its key, sent is not.
+                ([request(2, 2)], [{"ticket": big(1), "ok": True}], 2, 2, {"target": big(1)}, 1),
                 # The same key again: nothing says it was sent.
                 ([request(1, 2), request(2, 2)], [], 2, 2, {}, 0),
                 # After a delivery key 0, the pause, can be due: another key was
@@ -421,11 +433,29 @@ class Verdict(unittest.TestCase):
                 # Ticket 3 is still undelivered, so two earlier deliveries: a
                 # success for another key, then the failure that left it unknown.
                 ([request(4, 0)], [{"ticket": big(3), "ok": False}], 4, 0,
-                 {"known": False, "sent": big(1), "target": big(1)}, 0)):
+                 {"known": False, "sent": big(1), "target": big(1)}, 0),
+                # A successful pause not delivered yet: the target is 0, sent is 1.
+                ([request(3, 0)], [{"ticket": big(2), "ok": True}], 3, 0,
+                 {"known": True, "sent": big(1), "target": big(0)}, 0)):
             model = self.model()
             state = {**good, "queue": queue, "answers": answers, **screened(ticket, key), **delivered}
             with self.subTest(queue=queue, answers=answers, delivered=delivered):
                 path = self.trace(model, state, before=before_post(state, failed))
+                shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
+        pause = {**good, "queue": [request(3, 0)], "answers": [{"ticket": big(2), "ok": True}],
+                 **screened(3, 0), "sent": big(1), "target": big(0)}
+        before = before_post(pause, 0)
+        # The work that paused, then a post that keeps its answer.
+        self.assertEqual((before["argument"], before["answers"], before["nextTicket"], pause["nextTicket"]),
+                         (big(1), pause["answers"], big(3), big(4)))
+        first = {**good, "queue": [request(2, 2)], "answers": [{"ticket": big(1), "ok": True}], **screened(2, 2)}
+        for what, state in (
+                ("a target the successful pause did not set", {**pause, "target": big(1)}),
+                # Ticket 1 was never for key 0: nothing had been delivered.
+                ("a first request that paused", first)):
+            model = self.model()
+            with self.subTest(what), self.assertRaises(AssertionError):
+                path = self.trace(model, state, before=before_post(state, 0))
                 shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
 
     def test_every_other_end_is_refused(self):

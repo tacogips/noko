@@ -354,21 +354,29 @@ CLEANUP_RAN = "cleanup ran after a failed join"
 
 
 def require_forced_exit(package, stdout, stderr, returncode):
-    """A held worker, then the forced exit, before anything unwound: the held
-    line once, then the report once, exit 1 and no line of a deferred cleanup.
-    A report without a held worker shows nothing."""
+    """A held worker, then the forced exit, before anything unwound: on stderr
+    the held line once, then the report once, each ended by its LF, exit 1 and
+    no line of a deferred cleanup. No other line of either stream, a cut one
+    included, is one of either fixture. A report without a held worker shows
+    nothing."""
     _, held, report = STUCK[package]
-    lines = ANSI.sub("", stderr).split("\n")
+    # The last element of each is what no LF ended: empty in a whole transcript.
+    out = ANSI.sub("", stdout).split("\n")
+    err = ANSI.sub("", stderr).split("\n")
+    lines = err[:-1]
 
     def check(ok, what):
         require(ok, f"{package}: {what}: exit {returncode}:\nstdout:\n{stdout[-4000:]}\nstderr:\n{stderr[-4000:]}")
 
     check(returncode == 1, "the exit status")
     check(lines.count(held) == 1, "the held line, exactly once")
-    check(lines.count(report) == 1, "the report, exactly once")
+    check(lines.count(report) == 1, "the whole report, exactly once")
     check(lines.index(held) < lines.index(report), "the report came before the worker was held")
-    others = [line for name, spoken in STUCK.items() if name != package for line in spoken[1:]]
-    check(not any(line in lines for line in others), "a line of the other fixture")
+    markers = [line for spoken in STUCK.values() for line in spoken[1:]]
+    spoken = [line for line in out + err if any(f"{name.rsplit('/', 1)[-1]} fixture:" in line for name in STUCK)]
+    check(spoken == [held, report], "another or a cut line of a fixture")
+    check(not any(tail and any(marker.startswith(tail) for marker in markers) for tail in (out[-1], err[-1])),
+          "a cut line of a fixture")
     check(CLEANUP_RAN not in stdout and CLEANUP_RAN not in stderr, "a deferred cleanup ran")
 
 
