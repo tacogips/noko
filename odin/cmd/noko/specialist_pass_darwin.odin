@@ -245,14 +245,18 @@ spec_once_reply :: proc(report: ^Spec_Report, a: mem.Allocator, write: proc(text
 	return write(strings.to_string(b))
 }
 
-// The one dispatch of `specialist execute`. The work runs exactly once. A reply
+// The one dispatch of `specialist execute`. The work runs exactly once. Only a
+// run that ended Completed without a reason is printed as completed. A reply
 // that cannot be written whole is an error and never repeats the work. ctx is
 // borrowed for the call; the id that run returns must outlive the write.
 // lifetime: a owns the text.
 @(private)
-spec_execute_once :: proc(dispatch_id, cwd: string, ctx: rawptr, run: proc(ctx: rawptr) -> (task_id, reason: string), a: mem.Allocator, write: proc(text: string) -> int = job_reply) -> int {
-	task_id, reason := run(ctx)
-	if reason != "" {return job_error(reason)}
+spec_execute_once :: proc(dispatch_id, cwd: string, ctx: rawptr, run: proc(ctx: rawptr) -> (task_id: string, end: Spec_End, reason: string), a: mem.Allocator, write: proc(text: string) -> int = job_reply) -> int {
+	task_id, end, reason := run(ctx)
+	// The end decides: a failed run may have no text to report.
+	if end != .Completed || reason != "" {
+		return job_error(reason if reason != "" else "specialist dispatch did not complete")
+	}
 	latch: Typed_Latch
 	b := strings.builder_make(typed_latch(&latch, a, strict = true))
 	defer strings.builder_destroy(&b)

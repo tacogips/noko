@@ -270,6 +270,7 @@ python -B scripts/odin-build.py test "$safety/examples" -vet -vet-nil-deref -vet
 depends = ["builds:prepare", "build:http-tls"]
 run = [
   "python .agents/skills/odin-package-design/scripts/deps.py vendor/miko/agent --forbid vendor/miko/claude --forbid vendor/miko/codex",
+  "python .agents/skills/odin-package-design/scripts/deps.py odin/renameexcl --forbid vendor --forbid odin/cmd --forbid odin/pkgstore --forbid odin/pluginexec",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/cliargs --forbid vendor/miko --forbid odin/adapter",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/adapter --require vendor/miko/agent --forbid odin/cliargs",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/storage --forbid vendor --forbid odin/cmd --forbid odin/adapter --forbid odin/runhost",
@@ -2355,7 +2356,7 @@ python -B "$deps" odin/pkgregistry --require odin/pkgview --forbid odin/connecto
 python -B "$deps" odin/pkgarchive --forbid odin/connectors --forbid odin/pkgregistry --forbid odin/cmd --forbid vendor
 python -B "$deps" odin/connectors/registry --forbid odin/connectors/transport --forbid odin/connectors/github --forbid vendor --forbid odin/cmd
 python -B "$deps" odin/connectors/github --require odin/connectors/transport --require odin/connectors/registry --require odin/pkgregistry --forbid odin/connectors/auth --forbid odin/pkgstore --forbid odin/pkgcli --forbid odin/cmd --forbid vendor/miko --forbid vendor/raven
-python -B "$deps" odin/pkgstore/local --require odin/pkgregistry --require odin/pkgarchive --forbid odin/connectors --forbid odin/pkgcli --forbid odin/cmd
+python -B "$deps" odin/pkgstore/local --require odin/pkgregistry --require odin/pkgarchive --require odin/renameexcl --forbid odin/connectors --forbid odin/pkgcli --forbid odin/cmd
 python -B "$deps" odin/cmd/noko --require odin/connectors/github --require odin/pkgstore/local
 for mode in $check_modes; do
   mkdir "$d/$mode"
@@ -5507,7 +5508,7 @@ set -eu
 . scripts/check-modes.sh
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/pluginexec --require odin/pluginregistry --forbid odin/pluginexec/local --forbid odin/cmd --forbid odin/aicli --forbid odin/adapter --forbid odin/runhost --forbid vendor
-python -B "$deps" odin/pluginexec/local --require odin/pluginexec --require odin/pluginregistry --require odin/pluginpolicy/local --require vendor/odin-http-client/odin/http --forbid odin/cmd --forbid odin/aicli --forbid odin/adapter --forbid odin/runhost
+python -B "$deps" odin/pluginexec/local --require odin/pluginexec --require odin/pluginregistry --require odin/pluginpolicy/local --require odin/renameexcl --require vendor/odin-http-client/odin/http --forbid odin/cmd --forbid odin/aicli --forbid odin/adapter --forbid odin/runhost
 python -B "$deps" odin/cmd/noko --require odin/pluginexec/local
 work="$RAVEN_RUN_DIR"
 root=$(python3 -B scripts/odin_paths.py)
