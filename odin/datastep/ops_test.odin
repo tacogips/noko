@@ -75,6 +75,9 @@ batch_plan_counts_brackets_and_commas :: proc(t: ^testing.T) {
 	// "[1,2]" is five bytes.
 	n, ok := batch_plan({1, 1, 1}, 3, 5, ends[:])
 	testing.expect(t, ok && n == 2 && ends[0] == 2 && ends[1] == 3)
+	// The second item's comma must remain charged when considering the third.
+	n, ok = batch_plan({1, 1, 1}, 3, 6, ends[:])
+	testing.expect(t, ok && n == 2 && ends[0] == 2 && ends[1] == 3)
 	n, ok = batch_plan({1, 1, 1}, 3, 4, ends[:])
 	testing.expect(t, ok && n == 3 && ends[0] == 1 && ends[1] == 2 && ends[2] == 3)
 	_, ok = batch_plan({4}, 1, 5, ends[:])

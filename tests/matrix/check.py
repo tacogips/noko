@@ -636,9 +636,10 @@ def cli_refusals(c):
         equal(f.call(*arguments, code=1), f"specialist: {text}\n".encode(), "refusal")
     path.write_text(json.dumps({"matrix": good}))
     f.env["NOKO_MATRIX_TOKEN"] = ENVIRONMENT_TOKEN
-    for extra in (("--workflow", "flow"), ("--variables", "{}")):
-        equal(f.call(*arguments, *extra, code=1),
-              b"specialist: serve routing requires --workflow and --specialist-config\n", "routing")
+    equal(f.call(*arguments, "--workflow", "flow", code=2),
+          b"specialist: invalid specialist arguments\n", "incomplete routing arguments")
+    equal(f.call(*arguments, "--variables", "{}", code=1),
+          b"specialist: serve routing requires --workflow and --specialist-config\n", "variables without routing")
     equal(f.call(*arguments, "--cursor", "a\nb", code=1), b"specialist: invalid --cursor\n", "cursor")
     require(not f.database.exists(), "a refusal created the store")
 
@@ -659,7 +660,8 @@ def cli_message(c):
     f.sql("INSERT INTO specialist_tasks(task_id,principal,request_hash,state,created_at,event_at) "
           "VALUES(?,'p',?,'queued','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')", task, bytes(32))
     f.sql("INSERT INTO specialist_continuations VALUES('$cli',?,?)", task,
-          json.dumps({"body": body, "specialistConfig": "{}", "variables": {}, "workflow": "echo"}))
+          json.dumps({"body": body, "specialistConfig": "{}", "variables": {}, "workflow": "echo"},
+                     separators=(",", ":")))
     equal(f.call("serve", "--once"), base.line(
         {"acceptedInbound": [], "continuations": [], "deliveries": [], "executed": [task],
          "mode": "durable_supervised_lanes"}), "reply")

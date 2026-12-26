@@ -6,6 +6,7 @@ copied there and vendor/ is linked. The unmutated copy must pass every control
 command first. Each mutant replaces one anchor that must occur exactly once,
 must still compile and must fail with its labels. The checkout is never edited.
 """
+import os
 import shutil
 import subprocess
 import sys
@@ -69,6 +70,24 @@ def execute(commands):
     return done.returncode, output
 
 
+def check_staged_peer():
+    """The discovery submodule must resolve its sibling in this mirror."""
+    probe = ("import runpy, sys; "
+             "runpy.run_path('tests/custom_models/check.py'); "
+             "print(sys.modules['peer'].__file__)")
+    argv = [sys.executable, "-B", "-c", probe]
+    staged = subprocess.run(argv, cwd=TREE, capture_output=True, text=True, timeout=30)
+    assert staged.returncode == 0 and Path(staged.stdout.strip()).resolve() == TREE / "tests/model_discovery/peer.py", (
+        staged.returncode, staged.stdout, staged.stderr)
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    isolated = subprocess.run(argv, cwd=TREE, env=env, capture_output=True, text=True, timeout=30)
+    assert isolated.returncode == 1 and "ModuleNotFoundError: No module named 'peer'" in isolated.stderr, (
+        isolated.returncode, isolated.stdout, isolated.stderr)
+    print(f"staged peer exit {staged.returncode}: {staged.stdout.strip()}", flush=True)
+    print(f"missing peer path exit {isolated.returncode}: {isolated.stderr.strip()}", flush=True)
+
+
 def main():
     WORK.mkdir(parents=True, exist_ok=True)
     assert not any(WORK.iterdir()), f"scratch is not empty: {WORK}"
@@ -77,6 +96,7 @@ def main():
     for name in ("odin", "tests", "examples", "scripts"):
         shutil.copytree(ROOT / name, TREE / name, symlinks=True)
     (TREE / "vendor").symlink_to(ROOT / "vendor")
+    check_staged_peer()
     for name, _, _, _, _, commands in MUTANTS:
         code, output = execute(commands)
         assert code == 0, f"unmutated copy fails for {name}:\n{output[-3000:]}"

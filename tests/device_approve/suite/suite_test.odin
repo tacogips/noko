@@ -499,16 +499,30 @@ failed_allocations_leave_no_transaction :: proc(t: ^testing.T) {
 	defer rig_close(&rig)
 	if !invite(t, &rig, "kim") {return}
 
-	_, refused := wdl.devices(rig.store, T, allocator = mem.nil_allocator())
-	testing.expect_value(t, refused, wd.Error.Store_Unavailable)
-	list, err := wdl.devices(rig.store, T)
-	testing.expect_value(t, err, wd.Error.None)
-	wdl.release_devices(&list)
-
 	token := strings.repeat("A", wa.TOKEN_BYTES, context.temp_allocator)
 	device := strings.repeat("E", wd.TOKEN_LEN, context.temp_allocator)
-	testing.expect_value(t, wl.issue_device_session(rig.accounts, token, device, "kim", T * S, mem.nil_allocator()), wa.Error.Unavailable)
-	testing.expect_value(t, wl.issue_device_session(rig.accounts, token, device, "kim", T * S), wa.Error.None)
+	allocators := [?]mem.Allocator{mem.nil_allocator(), {refuse_allocation, nil}}
+	for allocator in allocators {
+		empty, refused := wdl.devices(rig.store, T, allocator = allocator)
+		testing.expect(t, refused == .Store_Unavailable, "device list allocation must return Store_Unavailable")
+		testing.expect(t, empty.buffer == nil && empty.count == 0 && !empty.truncated)
+		wdl.release_devices(&empty)
+		list, err := wdl.devices(rig.store, T)
+		testing.expect_value(t, err, wd.Error.None)
+		wdl.release_devices(&list)
+
+		session_err := wl.issue_device_session(rig.accounts, token, device, "kim", T * S, allocator)
+		testing.expect(t, session_err == .Unavailable, "session allocation must return Unavailable")
+		testing.expect_value(t, wl.issue_device_session(rig.accounts, token, device, "kim", T * S), wa.Error.None)
+	}
+}
+
+@(private = "file")
+refuse_allocation :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed: return nil, .Out_Of_Memory
+	}
+	return nil, .Mode_Not_Implemented
 }
 
 @(private = "file")

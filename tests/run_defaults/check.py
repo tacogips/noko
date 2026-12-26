@@ -25,7 +25,9 @@ import threading
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
+sys.path.append(str(ROOT / "tests/launch_profiles"))
 import check_modes  # noqa: E402
+from sources import scratch_tree  # noqa: E402
 PKG = ROOT / "odin/runhome"
 TESTS = ROOT / "tests/run_defaults"
 PROOF = PKG / "proofs/RunNumber.lean"
@@ -37,6 +39,33 @@ NEW_COMMAND_FILES = ["odin/cmd/noko/" + n for n in
 MUTANTS = {"share_number": ("RUNHOME_MUTANT", "G"), "hide_unrecorded": ("RUNHOME_MUTANT", "K"),
            "reuse_gap": ("RUNHOME_MUTANT", "K"), "trust_entry": ("RUNHOME_MUTANT", "K"),
            "accept_mode": ("APPROOT_MUTANT", "F")}
+SUMMARY_SOURCE = "odin/runhost/status_summary_darwin.odin"
+REOPEN_SOURCE = "odin/runhost/execute.odin"
+ADMISSION = "\t\tad, acode = admit_source_inputs(source_buf[:sn], input_view(&s.req.inputs), true, s.a)"
+DIGEST_READ = "if sha256(source_buf[:sn]) != s.identity.definition {"
+SUMMARY_MUTANTS = {
+    "summary-disabled": (SUMMARY_SOURCE,
+                         "return s.req.summary && s.req.op == .Status && s.is_catalog && s.has_pin &&",
+                         "return false && s.req.summary && s.req.op == .Status && s.is_catalog && s.has_pin &&",
+                         "session show expected completed"),
+    "summary-trusts-source": (REOPEN_SOURCE, DIGEST_READ,
+                              DIGEST_READ.replace("if ", "if !summary_allowed(s) && ", 1),
+                              "damaged source must stay unreadable"),
+}
+PLACEMENT = """	if summary_allowed(s) && inputs_differ(s) {
+		fill_summary(s, out)
+		return
+	}
+	if pr := check_admitted_pin(info, pin, &s.admitted); pr != .None {
+		structural(s, out, store_reason_name(pr))
+		return
+	}
+"""
+BEFORE_PIN, PIN_CHECK = PLACEMENT.split("\tif pr :=")
+SUMMARY_MUTANTS["summary-after-pin"] = (
+    REOPEN_SOURCE, PLACEMENT, "\tif pr :=" + PIN_CHECK + BEFORE_PIN,
+    "overridden-default summary expected completed",
+)
 LIMIT = 3600
 PRINT = threading.Lock()
 
@@ -97,10 +126,11 @@ def main():
     cases = private_scratch(work)
     print("evidence", evidence.relative_to(ROOT), flush=True)
 
-    def run(name, argv, expect_fail=False):
+    def run(name, argv, expect_fail=False, extra_env=None):
         log = evidence / (name + ".log")
         with log.open("x") as output:
-            result = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT, env=env,
+            result = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
+                                    env={**env, **(extra_env or {})},
                                     cwd=ROOT, stdin=subprocess.DEVNULL, timeout=LIMIT)
         with PRINT:
             print(name, "exit", result.returncode, "log", log.relative_to(ROOT),
@@ -144,16 +174,29 @@ def main():
                                                   f"-out:{binaries['speed']}"]))
     both(builds)
 
-    def cli(name, binary, only=None, expect_fail=False):
+    def cli(name, binary, only=None, expect_fail=False, native=None):
         area = cases / name
         area.mkdir(mode=0o700)
         argv = [sys.executable, "-IB", TESTS / "cli_check.py", binary, driver, area]
         if only:
             argv += ["--only", only]
-        return run("cli-" + name, argv, expect_fail=expect_fail)
+        test_env = {"RUN_DEFAULTS_SUMMARY_TESTS": str(native)} if native else {}
+        return run("cli-" + name, argv, expect_fail=expect_fail, extra_env=test_env)
+
+    def summary_test_binary(name, edits=()):
+        counter = (REOPEN_SOURCE, ADMISSION, "\t\tif s.req.summary {summary_admissions += 1}\n" + ADMISSION)
+        staged = scratch_tree(work / ("tree-" + name), [counter, *edits])
+        shutil.copyfile(TESTS / "status_summary_test.odin", staged / "odin/runhost/status_summary_test.odin")
+        binary = work / name
+        run("build-" + name, ["odin", "build", staged / "odin/runhost", "-build-mode:test", "-vet",
+                              *check_modes.plain(), "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
+                              "-define:ODIN_TEST_NAMES=summary_preserves_frozen_evidence", f"-out:{binary}"])
+        return binary
+
+    native = summary_test_binary("summary")
 
     for name, binary in binaries.items():
-        require("run defaults CLI checks ok (16 cases)" in cli(name, binary), "CLI checks did not finish")
+        require("run defaults CLI checks ok (16 cases)" in cli(name, binary, native=native), "CLI checks did not finish")
 
     def mutant(name, define, case):
         binary = work / ("noko-" + name)
@@ -164,6 +207,23 @@ def main():
         require(f"FAIL case {case}:" in out, f"mutant {name} was not rejected by case {case}\n{out[-2000:]}")
 
     both([lambda n=n, d=d, c=c: mutant(n, d, c) for n, (d, c) in MUTANTS.items()])
+
+    for name, (source, old, new, assertion) in SUMMARY_MUTANTS.items():
+        staged = scratch_tree(work / ("tree-" + name), [(source, old, new)])
+        binary = work / ("noko-" + name)
+        run("build-" + name, ["odin", "build", staged / "odin/cmd/noko", "-debug",
+                              *check_modes.plain(), f"-out:{binary}"])
+        out = cli(name, binary, only="M", expect_fail=True)
+        require("FAIL case M:" in out and assertion in out, f"{name} missed its summary assertion")
+
+    ignored = summary_test_binary("summary-ignores-park", [
+        (SUMMARY_SOURCE, "case .Park: o^ = {true, record.event.key, revision}", "case .Park:"),
+    ])
+    out = cli("summary-ignores-park", binaries["debug"], only="M", expect_fail=True, native=ignored)
+    require("FAIL case M:" in out and "journal projection must match the committed Park key and revision" in out,
+            "the observer mutant missed the real Park assertion")
+    require("ok case M" in cli("summary-restored", binaries["debug"], only="M", native=native),
+            "the unmodified summary checks did not pass again")
 
     print("run defaults check passed", evidence.relative_to(ROOT))
 

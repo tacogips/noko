@@ -53,7 +53,9 @@ BASE_COMMIT = "250cdd2a7774e151422d01436dc38dd15492e17e"
 RUN_DIR = "h-0000000000000007"
 # Names no provider has. The grant compares them and the fake agent echoes them.
 MODEL, OTHER_MODEL = "fixture-model-sealed", "fixture-model-alternate"
-CUT = {"RH_CRASH_POINT": "after_dispatch:1"}
+# The literal has finished and the next step is reserved. Recovering a
+# dispatched literal settles it as ambiguous, before the grant is compared.
+CUT = {"RH_CRASH_POINT": "after_reserve:2"}
 INPUT = gitc.compact({"message": "Fix", "files": ["a.txt"]})
 OTHER_ENDPOINT = {"DOCKER_HOST": "unix:///private/other.sock"}
 PLUGIN_SCRIPT = 'echo x >> "$NOKO_PLUGIN_STATE_DIR/marks"; echo "{}"'
@@ -144,7 +146,7 @@ def plugin_node(identity="p", pid="demo"):
 
 
 def agent_node(identity="a"):
-    return {"id": identity, "kind": "agent", "role": "reviewer"}
+    return {"id": identity, "kind": "agent", "role": "assistant"}
 
 
 def container_node(identity="c", *actions):
@@ -280,10 +282,10 @@ def check_seal(env, need, calls, what):
         return
     data = env.snapshot().get(RUN_DIR + "/callees", b"")
     digest = hashlib.sha256(data).digest()
-    root = [v for k, v in found.items() if k.startswith(RUN_DIR + "/")]
-    rest = [v for k, v in found.items() if not k.startswith(RUN_DIR + "/")]
+    root_binding = RUN_DIR + "/binding"
+    rest = [v for k, v in found.items() if k != root_binding]
     expect(data[8:40] == want, "%s: the seal of the callees file %s want %s" % (what, data[8:40].hex(), want.hex()))
-    expect(root == [digest], what + ": the root binding holds the digest of the callees file")
+    expect(found.get(root_binding) == digest, what + ": the root binding holds the digest of the callees file")
     expect(rest == [V.agent(None)], "%s: the literal child holds the value for none %r" % (what, rest))
 
 
@@ -612,23 +614,42 @@ def noko_pairs(noko, scratch):
 # ---------------------------------------------------------------- records
 
 def records(driver, scratch):
-    """Stores of the base binary, agents and commands only, resume unchanged."""
+    """Resume each old format and preserve its frozen files and committed frames."""
     base = df.build_driver(scratch, BASE_COMMIT)
+    seal_bytes = cs.journal_decoder().SEAL_BYTES
     for rows in (["agent"], ["command"], ["command", "agent"]):
         name = "base_" + "_".join(rows)
         env = Env(base, scratch, name)
         need = needs_of(rows)
-        done = env.call("run", *env.options(need), env.plan_of(rows), env=CUT)
+        # The first step is a literal. Its completion leaves a durable old
+        # journal without an uncertain dispatch of any external effect.
+        cut = {"RH_CRASH_POINT": "after_receipt_commit:1"}
+        done = env.call("run", *env.options(need), env.plan_of(rows), env=cut)
         expect(done.returncode == 42, name + " cut reached " + describe(done))
+        if done.returncode != 42:
+            env.close(name)
+            continue
         check_seal(env, need, False, name + " of the base binary")
         before = env.snapshot()
         was = env.call("status")
         env.binary = str(Path(driver).resolve())
         now = env.call("status")
-        expect(now.stdout == was.stdout and env.snapshot() == before, name + " same report, no byte changed")
-        succeeded(env.call("resume", *env.options(need)), name + " resumed")
+        expect((now.returncode, now.stdout) == (was.returncode, was.stdout) and env.snapshot() == before,
+               name + " same report, no byte changed")
+        done = env.call("resume", *env.options(need))
+        succeeded(done, name + " resumed")
         after = env.snapshot()
-        expect(all(after.get(k, b"").startswith(v) for k, v in before.items()), name + " no old byte changed")
+        receipt = f"{cs.HOST_DIR}/receipt"
+        mutable = {cs.RUN_JOURNAL, receipt}
+        expect(all(after.get(k) == v for k, v in before.items() if k not in mutable),
+               name + " frozen files keep every byte")
+        journal_before = before[cs.RUN_JOURNAL]
+        journal_after = after[cs.RUN_JOURNAL]
+        expect(len(journal_after) > len(journal_before) and journal_after.startswith(journal_before[:-seal_bytes]),
+               name + " keeps the old header and committed frames")
+        settled = env.call("status")
+        expect(settled.returncode == 0 and view(settled) == view(done) and after[receipt] != before[receipt],
+               name + " the updated receipt reports the completed resume")
         once(env, rows, name)
         env.close(name)
 

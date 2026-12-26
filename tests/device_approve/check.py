@@ -60,6 +60,16 @@ MUTANTS = {
         "DELETE FROM web_auth_sessions WHERE cred_id=?1",
         "DELETE FROM web_auth_sessions WHERE cred_id=?1 AND expires_at<0",
         "a_lost_exchange_can_be_repeated"),
+    "missing_device_buffer": (
+        "odin/webdevice/local/admin_darwin.odin",
+        "if alloc_err != nil || len(buffer) != limit",
+        "if alloc_err != nil",
+        "failed_allocations_leave_no_transaction"),
+    "missing_auth_arena": (
+        "odin/authusers/local/store_darwin.odin",
+        "if err != nil || len(buffer) != ARENA_BYTES",
+        "if err != nil",
+        "failed_allocations_leave_no_transaction"),
 }
 # entry, required, forbidden
 BOUNDARIES = [
@@ -71,6 +81,9 @@ BOUNDARIES = [
     ("odin/webhost", ["odin/webdevice/local", "odin/webauth/local"], ["odin/webcli", "odin/cmd"]),
     ("odin/cmd/noko", ["odin/authcli", "odin/webhost"], []),
 ]
+
+
+from poll_trace import EDITS as POLL_TRACE_EDITS
 
 
 class Failed(Exception):
@@ -122,14 +135,15 @@ def main():
             "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-out:{binary}"])
         return binary
 
-    def suite(mode):
+    def suite(mode, label=None):
         declared = re.findall(r"^@\(test\)\n(\w+) ::", (ROOT / SUITE / "suite_test.odin").read_text(), re.M)
         if len(declared) != TEST_COUNT:
             raise Failed(f"the suite declares {len(declared)} tests, expected {TEST_COUNT}")
-        binary = build_suite(mode, SUITE, [f"-o:{mode}"])
-        text = run(f"suite-{mode}", [binary])
+        label = label or mode
+        binary = build_suite(label, SUITE, [f"-o:{mode}"])
+        text = run(f"suite-{label}", [binary])
         if not re.search(rf"Finished {TEST_COUNT} tests\b", text):
-            raise Failed(f"the {mode} suite did not finish {TEST_COUNT} tests")
+            raise Failed(f"the {label} suite did not finish {TEST_COUNT} tests")
 
     def mutant(name):
         rel, old, new, test = MUTANTS[name]
@@ -139,6 +153,15 @@ def main():
         text = run(f"mutant-{name}", [binary, f"-tests:{test}"], fails=True)
         if not re.search(r"Finished 1 test\b", text) or test not in text:
             raise Failed(f"mutant {name} did not fail in {test}")
+        if name == "missing_auth_arena" and re.search(
+                r"files_darwin\.odin:\d+:read_store\(\)\] panic: Allocation on uninitialized Arena allocator\.", text):
+            return
+        allocation_assertions = {
+            "missing_device_buffer": "device list allocation must return Store_Unavailable",
+            "missing_auth_arena": "session allocation must return Unavailable",
+        }
+        if name in allocation_assertions and allocation_assertions[name] not in text:
+            raise Failed(f"mutant {name} missed its allocation assertion")
 
     def model():
         traces = folder("traces")
@@ -174,7 +197,11 @@ def main():
                 "-vet-packages:main,authcli,authlocal,webhost,webdevice,devicelocal,weblocal",
                 f"-o:{mode}", f"-out:{binary}"])
             binaries.append(binary)
-        run("journey", ["python", "-B", f"{TESTS}/journey.py", folder("journey"), *binaries])
+        traced = work / "noko-traced"
+        tree = scratch_tree(work / "poll-listener", POLL_TRACE_EDITS)
+        run("listener-build", ["odin", "build", tree / "odin/cmd/noko", "-vet",
+                               *check_modes.plain(), f"-out:{traced}"])
+        run("journey", ["python", "-B", f"{TESTS}/journey.py", folder("journey"), traced, logs, *binaries])
 
     jobs = [boundaries, model, *[lambda mode=mode: suite(mode) for mode in modes],
             *[lambda name=name: mutant(name) for name in MUTANTS], journey]
@@ -185,6 +212,11 @@ def main():
                 future.result()
             except (Failed, SystemExit, OSError, subprocess.TimeoutExpired) as error:
                 failures.append(str(error))
+    for mode in modes:
+        try:
+            suite(mode, f"restored-{mode}")
+        except (Failed, SystemExit, OSError, subprocess.TimeoutExpired) as error:
+            failures.append(str(error))
     if failures:
         sys.exit("device-approve gate failed: " + "; ".join(failures))
     print(f"device-approve gate ok, {check_modes.describe(modes)}; logs {logs}", flush=True)

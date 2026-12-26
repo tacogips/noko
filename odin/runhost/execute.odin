@@ -1127,7 +1127,9 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		return
 	}
 	ist: st.Status
-	if history_caller(s.observer, s.guard != nil, req.op) {
+	if req.summary && req.op == .Status {
+		ist = acquire_existing_owner(s)
+	} else if history_caller(s.observer, s.guard != nil, req.op) {
 		// Status and resume must not create a lock before a historical record
 		// is ruled out.
 		ist = acquire_existing_owner(s)
@@ -1387,6 +1389,19 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		structural(s, out, "corrupt_validate")
 		return
 	}
+	if summary_allowed(s) {
+		required, code := summary_requires_inputs(s, source_buf[:sn])
+		if required || code != "" {
+			mem.zero_explicit(raw_data(source_buf), len(source_buf))
+			delete(source_buf, s.a)
+			if code != "" {
+				structural(s, out, code)
+			} else {
+				fill_summary(s, out)
+			}
+			return
+		}
+	}
 	ad: Admitted
 	qplan: ^fr.Plan
 	acode: string
@@ -1414,6 +1429,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	// Legacy bindings predate the ceiling and keep their stored limit.
 	if info.version == .Plan_1 && header.limit > s.admitted.max_issues {
 		structural(s, out, "corrupt_validate")
+		return
+	}
+	if summary_allowed(s) && inputs_differ(s) {
+		fill_summary(s, out)
 		return
 	}
 	if pr := check_admitted_pin(info, pin, &s.admitted); pr != .None {

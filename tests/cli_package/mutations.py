@@ -18,6 +18,8 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from private_scratch import private_scratch  # noqa: E402
 TIMEOUT = 1800
 RUNS = itertools.count(1)
 
@@ -133,6 +135,7 @@ def main():
     scratch = Path(sys.argv[1]).resolve()
     scratch.mkdir(parents=True, exist_ok=True)
     assert not any(scratch.iterdir()), f"scratch is not empty: {scratch}"
+    scratch = private_scratch(scratch, plain=True)
     clean_work = scratch / "clean"
     tree = copy_tree(clean_work)
     fixtures = scratch / "fixtures"

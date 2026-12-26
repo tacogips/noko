@@ -33,12 +33,19 @@ a_child_owns_its_endpoint :: proc(t: ^testing.T) {
 		testing.expect(t, raw_data(children[i].container.endpoint) == first)
 		testing.expect_value(t, children[i].container.endpoint, "unix:///a.sock")
 	}
-	testing.expect(t, raw_data(children[0].container.endpoint) != raw_data(root))
-	testing.expect(t, raw_data(children[1].container.endpoint) != raw_data(root))
-	testing.expect(t, raw_data(children[0].container.endpoint) != raw_data(children[1].container.endpoint))
+	first := raw_data(children[0].container.endpoint)
+	second := raw_data(children[1].container.endpoint)
+	testing.expect(t, first != raw_data(root))
+	testing.expect(t, second != raw_data(root))
+	testing.expect(t, first != second)
+	// On an ownership assertion failure, leave the aliased pointer with its
+	// first owner so cleanup still releases every allocation exactly once.
+	if first == raw_data(root) {children[0].container.endpoint = ""}
+	second_owns := second != raw_data(root) && second != first
+	if !second_owns {children[1].container.endpoint = ""}
 	container_release(children[0])
 	testing.expect_value(t, root, "unix:///a.sock")
-	testing.expect_value(t, children[1].container.endpoint, "unix:///a.sock")
+	if second_owns {testing.expect_value(t, children[1].container.endpoint, "unix:///a.sock")}
 	container_release(children[1])
 	testing.expect_value(t, root, "unix:///a.sock")
 	for child in children {free(child)}

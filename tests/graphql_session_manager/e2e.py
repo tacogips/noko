@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -24,6 +25,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
 sys.path.append(str(ROOT / "tests"))
 import one_shot  # noqa: E402
+import owned  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -109,10 +111,13 @@ class World:
         for sub in ("provider", "wd"):
             (self.dir / sub).mkdir()
         self.claude = self.dir / "claude"
-        self.claude.write_text(f"#!{sys.executable}\n" + (ROOT / "odin/flowrun/tests/claude_fixture.py").read_text())
+        fixture = (ROOT / "odin/flowrun/tests/claude_fixture.py").read_text()
+        self.claude.write_text(f"#!{sys.executable}\n" + (owned.FIXTURE_PRELUDE if waves else "") + fixture)
         self.claude.chmod(0o755)
         rules = [{"prompt": p, "action": "reply", "text": f"{p}-out"}
-                 for p in ("left", "right", "true", "false", "one", "two")]
+                 for p in ("left", "right", "true", "false", "one", "two") if p != "one" or not waves]
+        if waves:
+            rules.append({"prompt": "one", "action": "stall", "key": "second-wave"})
         (self.dir / "provider" / "script.json").write_text(json.dumps({"rules": rules}))
         fan = {"items": ["left", "right"], "concurrency": 1,
                "question": {"item": 1, "prompt": "Publish result?", "response": "boolean"}}
@@ -128,7 +133,7 @@ class World:
             wf["transitions"] += [{"fromStepId": "end", "target": {"kind": "local", "toStepId": "next"}},
                                   {"fromStepId": "next", "target": {
                                       "kind": "fanout", "targetStepId": "again", "joinStepId": "last",
-                                      "fanoutDecl": {**fan, "items": ["one", "two"]}}}]
+                                      "fanoutDecl": {"items": ["one", "two"], "concurrency": 1}}}]
         self.file = self.dir / "wf.json"
         self.file.write_text(json.dumps(wf))
         self.runs = {}
@@ -152,10 +157,35 @@ class World:
         return self
 
     def advance(self, rid):
-        code, _, err = run_cli(self.binary, ["workflow", "continue", "--store", self.store, "--run-id", rid,
-                                             "--question-id", self.runs[rid]["q"], "--if-revision",
-                                             self.runs[rid]["R"], "--answer", "true", *self.grant()])
-        check(code == 0, f"advance run {rid}: exit {code} {err!r}")
+        previous = self.runs[rid]["R"]
+        argv = [self.binary, "workflow", "continue", "--store", self.store, "--run-id", rid,
+                "--question-id", self.runs[rid]["q"], "--if-revision", previous,
+                "--answer", "true", *self.grant()]
+        provider = self.dir / "provider"
+        worker = None
+        with subprocess.Popen(list(map(str, argv)), start_new_session=True, env={**ENV, "HOME": str(self.home)},
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as owner:
+            try:
+                worker = int(owned.wait_marker(provider / "launch-second-wave", owner, limit=30))
+                if worker <= 1:
+                    raise ValueError("second wave recorded an invalid PID")
+            finally:
+                if owner.poll() is None:
+                    owner.kill()
+                try:
+                    if worker is not None and worker > 1:
+                        try:
+                            os.kill(worker, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                finally:
+                    # Also covers a worker that had not yet written its PID.
+                    (provider / "closed").touch()
+                    owner.wait(timeout=30)
+                    owned.wait_unlocked(provider, limit=10)
+        moved = self.session(rid)
+        check(int(moved["revision"]) > int(previous) and moved["terminal"] is None,
+              f"advance run {rid} did not leave a moved nonterminal head")
 
     def gql(self, action, *args, prefix="graphql", driver=False, env=None):
         """One command over the default store of this HOME."""
@@ -276,7 +306,7 @@ def main_flow(w):
     check(code == 0 and json.loads(out)["managerMessageId"] == "comm-7-2", f"file send {code} {err!r}")
     code, out, err = w.send("--message", "--dashed", "--output", "text")
     lines = [f"{k}: {compact(v)}" for k, v in {**receipt, "managerMessageId": "comm-7-3",
-                                               "createdCommunicationIds": ["comm-7-3"]}.items()]
+                                               "createdCommunicationIds": ["comm-7-3"], "managerSessionId": ""}.items()]
     check((code, out, err) == (0, "".join(lines), ""), f"text send {code} {out!r} {err!r}")
 
     view = w.view("m")
@@ -334,8 +364,11 @@ def main_flow(w):
     check(got == refusal("SESSION_NOT_FOUND"), f"spent retry {got}")
 
     check(w.counts() == (7, 7, 6), f"publications, receipts and inbox {w.counts()}")
-    check(w.rows("SELECT publication FROM inbox ORDER BY ord") ==
+    check(w.rows("SELECT publication FROM inbox ORDER BY rowid") ==
           [(f"comm-{i}",) for i in ("7-1", "7-2", "7-3", "8-1", "7-4", "7-6")], "inbox order")
+    check(w.rows("SELECT manager, ord, publication FROM inbox ORDER BY manager, ord") ==
+          [("m", i, f"comm-7-{i}") for i in (1, 2, 3, 4, 6)] + [("n", 1, "comm-8-1")],
+          "per-manager inbox order")
     check(tree(w.store, skip=("noko-manager",)) == {k: v for k, v in before.items()
                                                     if not k.startswith("noko-manager")},
           "a manager command changed run evidence")

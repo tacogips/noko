@@ -14,12 +14,15 @@ with its own HOME. No provider, network or user file is touched."""
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
+import select
 import signal
 import struct
 import subprocess
 import sys
+import time
 import traceback
 
 HERE = Path(__file__).resolve().parent
@@ -135,9 +138,9 @@ def chain(name, nodes, parameters=(), **root):
     return plan
 
 
-def wave(name, items, worker, join=None, parameters=(), **decl):
+def wave(name, text, worker, join=None, parameters=(), **decl):
     """A literal source, one worker step and one join step."""
-    nodes = [literal("s", items), dict(worker, id="w"), join or plain("j")]
+    nodes = [literal("s", text), dict(worker, id="w"), join or plain("j")]
     plan = chain(name, nodes, parameters)
     plan["transitions"] = [df.fanout("s", "w", "j", **(decl or {"itemsFrom": ""}))]
     return plan
@@ -259,14 +262,15 @@ def case_failure(binary, scratch):
 def case_size(binary, scratch):
     """A 4097-byte result fits an ordinary step and not a worker."""
     # {"a":"…","b":"…"} has 15 bytes around the two values.
-    big = chain("big", [literal("v", "x"),
+    big = chain("big", [literal("v", "{}"),
                         df.data("d", "noko/json-compose", {"payload": {"a": "a" * 2041, "b": "b" * 2041}})])
     want = ('{"a":"%s","b":"%s"}' % ("a" * 2041, "b" * 2041)).encode()
     t = Tree(binary, scratch, "size_step")
     t.define(big)
     done = t.run(chain("t", [literal("s", "x"), call("w", "big", inputAs="none")]))
     succeeded(done, "an ordinary step takes 4097 bytes")
-    expect(len(want) == 4097 and sink(done) == ref(want), "the whole result " + describe(done))
+    expect(len(want) == 4097 and sink(done) == ref(want) and want in cs.results(t.h),
+           "the whole result " + describe(done))
     t = Tree(binary, scratch, "size_worker")
     t.define(big)
     done = t.run(wave("t", '["a"]', call("w", "big", inputAs="none")))
@@ -292,8 +296,8 @@ def case_inputs(binary, scratch):
                "%s rows %r" % (reason, calls(done)))
 
 
-def spawn(t, plan, *flags, grant=False):
-    return subprocess.Popen(t.h.argv("run", [*t.flags(grant), *flags, t.write(plan)]), env=t.h.env(None), cwd=t.h.root,
+def spawn(t, plan, *flags, grant=False, env=None):
+    return subprocess.Popen(t.h.argv("run", [*t.flags(grant), *flags, t.write(plan)]), env=t.h.env(env), cwd=t.h.root,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
@@ -312,6 +316,90 @@ def case_cancel(binary, scratch):
     done = subprocess.CompletedProcess([], child.returncode, out, err)
     expect(done.returncode == 130 and cause(done) == "cancelled", "the root is cancelled " + describe(done))
     expect([r.get("status") for r in rows(done)] == ["cancelled"], "the child row is cancelled %r" % rows(done))
+
+
+def case_traced_cancel(binary, scratch):
+    t = Tree(binary, scratch, "traced")
+    pids = t.h.root / "pids"
+    events, release = (t.h.root / name for name in ("events", "release"))
+    for pipe in (events, release):
+        os.mkfifo(pipe, 0o600)
+    trace_fd = os.open(events, os.O_RDWR | os.O_NONBLOCK)
+    release_fd = os.open(release, os.O_RDWR | os.O_NONBLOCK)
+    t.define(chain("slow", [literal("v", "x"), command("c", t.h.recorder("stubborn", pids, output="stdout"))]))
+    trace = []
+    received = bytearray()
+
+    def read_events():
+        while select.select([trace_fd], [], [], 0)[0]:
+            received.extend(os.read(trace_fd, 4096))
+        while b"\n" in received:
+            line, _, remainder = received.partition(b"\n")
+            received[:] = remainder
+            trace.append(line.decode("ascii"))
+
+    try:
+        child = spawn(t, chain("t", [literal("s", "x"), call("w", "slow", inputAs="none")]),
+                      grant=True, env={"NOKO_CALL_EVENT_PIPE": str(events), "NOKO_CALL_RELEASE_PIPE": str(release)})
+        started = []
+        with cs.owned_driver(child, started, lambda: cs.marked_pids(pids), "no process of the child is left",
+                             cs.stopper(t.h.log)):
+            released = False
+            try:
+                started.extend(cs.wait_pids(cs.marked_pids, pids))
+                trace.append("child-started")
+                child.send_signal(signal.SIGINT)
+                trace.append("SIGINT")
+                deadline = time.monotonic() + 35
+                while not released:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([trace_fd], [], [], remaining)[0]:
+                        raise RuntimeError("timed out waiting for child barrier and release event")
+                    read_events()
+                    triggers = ("root-drain-enter", "row-interrupted", "join-workflow-enter", "drain-workflow-enter")
+                    if "child-barrier" in trace and any(event in trace for event in triggers):
+                        os.write(release_fd, b"R")
+                        released = True
+                        trace.append("release")
+                out, err = child.communicate(timeout=TIMEOUT)
+            finally:
+                if not released:
+                    os.write(release_fd, b"R")
+                    trace.append("cleanup-release")
+        read_events()
+        print("driver exit", child.returncode, "stdout", out, "stderr", err, flush=True)
+    finally:
+        read_events()
+        print("cancel trace:", json.dumps(trace), flush=True)
+        os.close(trace_fd)
+        os.close(release_fd)
+
+    def ordered(*events):
+        try:
+            indices = [trace.index(event) for event in events]
+        except ValueError:
+            return False
+        return indices == sorted(set(indices))
+
+    done = subprocess.CompletedProcess([], child.returncode, out, err)
+    status = [r.get("status") for r in rows(done)]
+    expect(not received and "barrier-failed" not in trace and trace.count("child-barrier") == 1,
+           "the trace has exactly one completed child barrier")
+    expect(ordered("SIGINT", "root-stop", "report-drain-site", "report-row-ready"), "root stop and report order")
+    expect(ordered("child-started", "child-barrier", "release", "child-terminal"), "child publication follows the release")
+    expect(done.returncode == 130 and cause(done) == "cancelled", "the root is cancelled " + describe(done))
+    preceding_join = [event for event in ("join-workflow-enter", "drain-workflow-enter")
+                      if ordered(event, "report-drain-site")]
+    expect(not preceding_join, f"an earlier workflow join covered the terminal drain: {preceding_join}")
+    if status == ["cancelled"]:
+        expect(ordered("report-drain-site", "root-drain-enter", "release", "child-terminal",
+                       "drain-workflow-exit", "root-drain-exit", "row-cancelled", "report-row-ready"),
+               "terminal drain joins before the child row read")
+    elif status == ["interrupted"]:
+        expect(ordered("report-drain-site", "row-interrupted", "release", "child-terminal"),
+               "the mutant sampled the nonterminal child before release")
+    expect(status in (["cancelled"], ["interrupted"]), "the trace must show a cancelled or interrupted row")
+    expect(status == ["cancelled"], "the child row is cancelled %r" % rows(done))
 
 
 def case_timeout(binary, scratch):
@@ -731,7 +819,7 @@ def noko_cases(noko, scratch):
     expect(t.h.snapshot() == before, "the reads change nothing")
 
 
-CASES = {"refusals": case_refusals, "cancel": case_cancel, "tampered": case_tampered, "running": case_running,
+CASES = {"refusals": case_refusals, "cancel": case_cancel, "traced-cancel": case_traced_cancel, "tampered": case_tampered, "running": case_running,
          "values": case_values, "damaged": case_damaged, "gap": case_gap,
          "unacknowledged": case_unacknowledged}
 

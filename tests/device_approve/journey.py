@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A waiting device approved and revoked with the real `noko serve` and `noko auth`.
 
-Usage: journey.py WORK NOKO...
+Usage: journey.py WORK LISTENER EVIDENCE NOKO...
 (docs/migration/noko-device-approve.md, section 7). Every HOME, store and record
 is synthetic and lives below WORK, a private directory. Only loopback is used.
 Each child is owned, bounded and reaped. Secrets and tokens are compared, never
@@ -14,10 +14,12 @@ from pathlib import Path
 import re
 import select
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 ORIGIN = "http://localhost:8787"
 PREFIX = "/api/v1/auth/device/"
@@ -71,13 +73,13 @@ class Fixture:
 
 
 class Server:
-    def __init__(self, fixture, devices=True, port=0):
-        env = dict(fixture.env)
+    def __init__(self, fixture, devices=True, port=0, binary=None, env=None):
+        env = {**fixture.env, **(env or {})}
         if not devices:
             del env["NOKO_DEVICE_AUTH_ROOT"]
         self.fixture = fixture
         self.process = subprocess.Popen(
-            [fixture.binary, "serve", "--port", str(port), "--auth-root", str(fixture.accounts),
+            [str(binary or fixture.binary), "serve", "--port", str(port), "--auth-root", str(fixture.accounts),
              "--auth-origin", ORIGIN],
             env=env, cwd=fixture.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
@@ -225,26 +227,128 @@ def restarts(fixture, secrets, port):
             server.kill()
 
 
-def concurrent(fixture, server, secrets):
-    """The command reads the clock beside a busy server. A stress test of
-    invariant 7, not a proof that the race cannot happen."""
-    device = server.start()
-    secrets.append(device["deviceSecret"])
-    statuses = []
+PENDING = (200, b'{"status":"pending"}')
+UNAVAILABLE = (503, b'{"error":{"code":"service_unavailable","message":"service_unavailable"}}')
+
+
+def idle(fixture, server, device, expected_failures=()):
+    bad = []
+    for command in range(20):
+        code, _, err = fixture.auth("devices")
+        check(code == 0 and err == b"", "idle command")
+        for poll in range(10):
+            response = server.poll(device)
+            if response != PENDING:
+                bad.append((command * 10 + poll + 1, response == UNAVAILABLE))
+    check(tuple(bad) == expected_failures, f"idle poll refused: {bad}")
+    if expected_failures:
+        print(f"idle fault control reproduced and rejected {bad}", flush=True)
+
+
+def take_trace(trace, count):
+    check({p.name for p in trace.iterdir()} == {str(i) for i in range(1, count + 1)},
+          "missing, extra or duplicated listener poll records")
+    records = []
+    for i in range(1, count + 1):
+        match = re.fullmatch(r"(-?\d+) (true|false)", (trace / str(i)).read_text())
+        check(match is not None, f"malformed listener poll record {i}")
+        records.append((int(match[1]), match[2] == "true"))
+    return records
+
+
+def observed_poll(server, device):
+    began = time.monotonic_ns()
+    try:
+        reply = server.poll(device)
+        result = "pending" if reply == PENDING else "503" if reply == UNAVAILABLE else "other"
+    except (OSError, http.client.HTTPException) as error:
+        result = type(error).__name__
+    return began, time.monotonic_ns(), result
+
+
+def concurrent(fixture, server, device, trace, evidence, clock_control=False):
+    """Judge every response against its own SQLite step and command interval."""
+    observations, commands = [], []
+    start = threading.Barrier(2, timeout=10)
 
     def polls():
+        start.wait()
         for _ in range(200):
-            statuses.append(server.poll(device)[0])
+            observations.append(observed_poll(server, device))
 
     thread = threading.Thread(target=polls)
     thread.start()
     try:
+        start.wait()
         for _ in range(20):
+            began = time.monotonic_ns()
             code, _, err = fixture.auth("devices")
-            check(code == 0 and err == b"", "list beside the server")
+            commands.append((began, time.monotonic_ns(), code == 0 and err == b""))
     finally:
         thread.join(timeout=600)
-    check(not thread.is_alive() and statuses == [200] * 200, "a poll failed beside the command")
+        if thread.is_alive():
+            server.kill()
+            thread.join()
+            raise AssertionError("concurrent poll thread exceeded its limit")
+        evidence.write_text(json.dumps({"commands": commands, "polls": observations}))
+
+    check(len(commands) == 20 and all(ok for _, _, ok in commands), "command failed beside listener")
+    check(len(observations) == 200, "concurrent poll did not record all 200 responses")
+    records = take_trace(trace, 200)
+    evidence.write_text(json.dumps({"commands": commands, "polls": observations, "listener": records}))
+    overlaps = 0
+    bad = []
+    for ordinal, ((began, ended, response), (rc, restored)) in enumerate(zip(observations, records), 1):
+        overlap = any(began < finish and begin < ended for begin, finish, _ in commands)
+        overlaps += overlap
+        if response == "pending" and rc == 101 and restored:
+            continue
+        if response == "503" and rc == 5 and restored and overlap:
+            continue
+        bad.append((ordinal, response, rc, restored, overlap))
+    check(overlaps > 0, "no poll overlapped a completed device command")
+    if clock_control:
+        check(any(response == "503" and rc == 101 and restored and overlap
+                  for _, response, rc, restored, overlap in bad), "overlapping clock control did not reach its oracle")
+        check(all(response == "503" and rc == 101 and restored for _, response, rc, restored, _ in bad),
+              "clock control failed for another reason")
+        print(f"overlapping clock refusals rejected: {len(bad)} of 200, evidence {evidence}", flush=True)
+    else:
+        check(not bad, f"a poll failed without proven contention: {bad}")
+
+
+def traced_journey(work, binary, listener, evidence, control=""):
+    fixture = Fixture(work, binary)
+    trace = fixture.root / "trace"
+    trace.mkdir(mode=0o700)
+    server = Server(fixture, binary=listener, env={"NOKO_TEST_POLL_TRACE": str(trace),
+                                                   "NOKO_TEST_POLL_CONTROL": control})
+    secrets = []
+    try:
+        device = server.start()
+        secrets.append(device["deviceSecret"])
+        if control == "idle":
+            idle(fixture, server, device, expected_failures=((1, True),))
+            records = take_trace(trace, 200)
+            check(records == [(101, True)] * 200, "idle control did not reach the clock rejection")
+            evidence.write_text(json.dumps(records))
+        else:
+            concurrent(fixture, server, device, trace, evidence, clock_control=control == "clock")
+        if not control:
+            connection = sqlite3.connect(fixture.devices / "device_auth.sqlite", isolation_level=None)
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                check(server.poll(device) == UNAVAILABLE, "a held writer did not refuse the poll")
+            finally:
+                connection.close()
+            check(server.poll(device) == PENDING, "poll failed after writer release")
+            recovery = take_trace(trace, 202)[-2:]
+            check(recovery == [(5, True), (101, True)], "held writer and recovery lack exact SQLite results")
+            evidence.write_text(json.dumps({**json.loads(evidence.read_text()), "held_and_released": recovery}))
+        server.stop()
+    finally:
+        server.kill()
+    no_secret_left(fixture, secrets)
 
 
 def no_secret_left(fixture, secrets):
@@ -267,7 +371,9 @@ def journey(work, binary):
         approve_and_revoke(fixture, server, secrets)
         refuse(fixture, server, secrets)
         refusals(fixture, server, secrets)
-        concurrent(fixture, server, secrets)
+        device = server.start()
+        secrets.append(device["deviceSecret"])
+        idle(fixture, server, device)
         server.stop()
     finally:
         server.kill()
@@ -276,11 +382,14 @@ def journey(work, binary):
 
 
 def main():
-    check(len(sys.argv) >= 3, "usage: journey.py WORK NOKO...")
-    work = Path(sys.argv[1]).resolve(strict=True)
-    for binary in sys.argv[2:]:
-        journey(work, Path(binary).resolve(strict=True))
-    print(f"device approval journey ok with {len(sys.argv) - 2} noko build(s)")
+    check(len(sys.argv) >= 5, "usage: journey.py WORK LISTENER EVIDENCE NOKO...")
+    work, listener, evidence = (Path(arg).resolve(strict=True) for arg in sys.argv[1:4])
+    for index, arg in enumerate(sys.argv[4:]):
+        binary = Path(arg).resolve(strict=True)
+        journey(work, binary)
+        for control in ("", "clock", "idle"):
+            traced_journey(work, binary, listener, evidence / f"polls-{index}-{control or 'clean'}.json", control)
+    print(f"device approval journey ok with {len(sys.argv) - 4} noko build(s)")
 
 
 if __name__ == "__main__":

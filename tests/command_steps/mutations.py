@@ -206,12 +206,13 @@ def quint_run(model, name):
     return run
 
 
-def traced_replay(package, driver, traces):
+def traced_replay(package, driver, traces, prepare=None):
     """The traces of a staged model replayed by the runner `package`, built from
     the staged sources, whose driver is named `driver`. traces(copy, directory)
     is the quint command that writes them into `directory`, a new one for every
     phase: no phase replays the files of another. It is judged by the report of
-    the runner, not by the exit status alone."""
+    the runner, not by the exit status alone. A directed exporter can prepare
+    the contents of its trace files before replay."""
     def run(copy):
         # Run directories of Raven belong to the checkout, so the traces of the
         # staged model are replayed by a runner built from the staged sources.
@@ -226,10 +227,13 @@ def traced_replay(package, driver, traces):
         files = sorted(str(p) for p in directory.iterdir())
         if not files:
             return 1, NO_TRACES
+        if run.prepare is not None:
+            run.prepare(directory)
         code, text = sh([str(runner), *files], copy)
         given = [REPLAY_INPUT % (len(files), directory), *(REPLAY_TRACE % file for file in files)]
         return code, "\n".join([*given, text])
     run.driver = driver
+    run.prepare = prepare
     return run
 
 

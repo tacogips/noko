@@ -149,9 +149,9 @@ profile_manifest_encode :: proc(m: Profile_Manifest, out: []u8) -> int {
 // The SHA-256 of the one earlier Claude model whose version 1 sealed bytes may
 // still be read as history. A digest, so no model name is spelled here.
 @(private)
-HISTORICAL_CLAUDE_MODEL_SHA256 :: "c13e66682022f86247ee30b2336ba8d28a498e2b2f683b85dd5290315ceb7949"
+HISTORICAL_V1_MODEL_SHA256 :: "c13e66682022f86247ee30b2336ba8d28a498e2b2f683b85dd5290315ceb7949"
 
-// `pin` is always HISTORICAL_CLAUDE_MODEL_SHA256 in the product. Package tests
+// `pin` is always HISTORICAL_V1_MODEL_SHA256 in the product. Package tests
 // pass the digest of a synthetic name, so no fixture spells the real one.
 @(private)
 historical_claude_model :: proc(model: []u8, pin: string) -> bool {
@@ -193,7 +193,7 @@ profile_manifest_inspect :: proc(data: []u8) -> (Profile_Inspection, bool) {
 
 @(private)
 profile_manifest_parse :: proc(
-	data: []u8, allow_historical: bool, pin := HISTORICAL_CLAUDE_MODEL_SHA256,
+	data: []u8, allow_historical: bool, pin := HISTORICAL_V1_MODEL_SHA256,
 ) -> (out: Profile_Inspection, ok: bool) {
 	m: Profile_Manifest
 	if len(data) < 8 + 2 + 32 || len(data) > PROFILE_MANIFEST_MAX {

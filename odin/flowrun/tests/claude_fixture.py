@@ -13,6 +13,7 @@ count launches and compare every input independently of the code under test.
 
 Actions
   reply        answer with `text` (optional `stop`: null for no stop evidence)
+  error_result emit an explicit failed result after initialization
   exit         exit with `code` without a protocol frame
   garbage      print a line that is not JSON, then exit 0
   tool         request a tool, then wait
@@ -158,6 +159,10 @@ def main():
         touch(f"grandchild-{key}", str(child.pid))
         touch(f"launch-{key}", str(os.getpid()))
         time.sleep(WAIT_LIMIT)
+    elif action == "error_result":
+        emit(INIT)
+        emit(dict(result(rule.get("text", "fixture error"), None),
+                  subtype="error_during_execution", is_error=True))
     elif action == "exit":
         sys.exit(int(rule.get("code", 7)))
     elif action == "garbage":

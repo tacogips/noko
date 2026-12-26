@@ -154,10 +154,10 @@ def unit_reports(scratch):
     for caller, make in (("command", lambda run: command.unit_in("p", "p", "a", run=run)),
                          ("otlp", lambda run: otlp.unit("p", "p", "a", run=run))):
         for what, code, text, want in rows:
-            def fake(argv, code=code, text=text, **keywords):
+            def fake(argv, code=code, report=text, **keywords):
                 if argv[0] == "odin":
                     return SimpleNamespace(returncode=0, stdout="", stderr="")
-                return SimpleNamespace(returncode=code, stdout="", stderr=text)
+                return SimpleNamespace(returncode=code, stdout="", stderr=report)
 
             check = make(fake)
             got, out = check(copy)
@@ -730,12 +730,18 @@ def suite_adapters(scratch):
             answer[1].append(argv)
             return answer[0]
 
+        if suite == "workflow_calls":
+            # This transcript test supplies neither an Odin tree nor a compiler.
+            module._trace.instrument = contextlib.nullcontext
         runner.sh = fake
         for control in module.CONTROLS:
             name, check, reason = control[0], control[-2], control[-1]
             case, run = getattr(check, "case_name", None), getattr(check, "run_name", None)
             if case is None and run is None:
                 if getattr(check, "driver", None) is not None:
+                    # These are verdict transcripts, with placeholder trace files.
+                    if getattr(check, "prepare", None) is not None:
+                        check.prepare = None
                     replay_transcripts(runner, check, reason, scratch / (suite + "-replay"))
                     runner.sh = fake
                 else:
@@ -752,7 +758,7 @@ def suite_adapters(scratch):
                 selected = case if case is not None else "^%s$" % run
                 expect(len(answer[1]) == 1 and selected in answer[1][0],
                        "%s %s: the check ran %r" % (suite, name, answer[1]))
-    expect(total == 110, "110 controls across the ten suites, not %d" % total)
+    expect(total == 115, "115 controls across the ten suites, not %d" % total)
 
 
 def case_transcripts(suite, case, reason):
@@ -803,6 +809,9 @@ def case_transcripts(suite, case, reason):
         rows.append(("only the setup", "edited", 1, "FAIL deep: the grandchild is sleeping\n" + summary(3, 1), False))
     if case == "index_refs_held":
         rows.append(("another index failure", "edited", 1, "FAIL refs_held: no lock stays []\n" + summary(3, 1), False))
+    if case == "traced-cancel":
+        rows.append(("an additional trace assertion", "edited", 1,
+                     assertion + "FAIL the trace is incomplete\n" + summary(3, 2), False))
     return rows
 
 
@@ -2199,7 +2208,7 @@ def plugin_pid_evidence(scratch):
             where.mkdir()
             written = {"home/.noko/plugins/state/demo/pids": text}
             harness.Home.argv = lambda home, verb, args, written=written: [
-                sys.executable, "-B", "-c", MARKING_DRIVER, str(home.root), json.dumps(written), "0"]
+                sys.executable, "-B", "-c", MARKING_DRIVER, str(home.root), json.dumps(written), "0", str(home.root / "release")]
             harness.failures.clear()
             started, signalled, raised = [], [], None
 

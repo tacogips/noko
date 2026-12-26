@@ -26,6 +26,7 @@ def stage(work, name):
     for part in ("command_steps", "git_steps"):
         shutil.copytree(ROOT / "tests" / part, copy / "tests" / part)
     (copy / "vendor").symlink_to(ROOT / "vendor")
+    (copy / "examples").symlink_to(ROOT / "examples")
     return copy
 
 

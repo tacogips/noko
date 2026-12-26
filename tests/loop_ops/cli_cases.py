@@ -145,18 +145,23 @@ def recover_and_start(cli):
     cli.loop(["start", "--help"])
     cli.loop(["start", "--store", store, "--run-id", "5", workflow])
 
-    policy = cli.file("policy.json", {"loop": {"gates": [{"id": "review", "stepId": "mid"},
+    policy = cli.file("policy.json", {"loop": {"gates": [{"id": "review", "stepId": "start"},
+                                                         {"id": "late", "stepId": "mid"},
                                                          {"id": "ghost", "stepId": "absent"}]}})
     base = ["recover", "5", "--store", store]
-    for child, selector in (("6", ["--from-step", "mid"]), ("7", ["--from-gate", "review", "--policy", policy])):
+    for child, selector in (("6", ["--from-step", "start"]), ("7", ["--from-gate", "review", "--policy", policy])):
         cli.loop([*base, "--run-id", child, *selector])
         code, out, err = cli.raw(["session", "lineage", child, "--store", store, "--output", "json"])
-        assert code == 0 and json.loads(out)["lineage"]["parent"] == "5", (out, err)
+        assert code == 0, (out, err)
+        lineage = json.loads(out)["lineage"]
+        assert (lineage["parent"], lineage["child"], lineage["form"], lineage["step"]) == ("5", child, "empty", "0"), lineage
 
     def refused(selector, err, code=1):
         cli.refused([*base, "--run-id", "8", *selector], err, code)
         assert cli.raw(["session", "lineage", "8", "--store", store])[0] != 0, selector
 
+    refused(["--from-step", "mid"], "rerun_unsupported_carry")
+    refused(["--from-gate", "late", "--policy", policy], "rerun_unsupported_carry")
     refused(["--from-step", "mid", "--from-gate", "review", "--policy", policy], "choose either")
     refused([], "specify --from-step or --from-gate")
     refused(["--from-gate", "review"], "usage", 2)

@@ -188,8 +188,20 @@ model_main :: proc(tail: []string) -> int {
 
 // status_snapshot reuses the CLI's durable status path without serializing JSON.
 status_snapshot :: proc(tail: []string, out: ^Report) -> int {
+	return read_status(tail, out, false)
+}
+
+// Read-only status for lists. When catalog inputs are unavailable the report
+// describes the verified journal and omits compiled plan details.
+status_summary :: proc(tail: []string, out: ^Report) -> int {
+	return read_status(tail, out, true)
+}
+
+@(private = "file")
+read_status :: proc(tail: []string, out: ^Report, summary: bool) -> int {
 	fr.native_ignore_sigpipe()
 	req, kind := parse_request("status", tail)
 	if kind != .Ok {return 2}
+	req.summary = summary
 	return execute(req, native_platform(), context.allocator, out)
 }

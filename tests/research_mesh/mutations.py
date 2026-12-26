@@ -26,6 +26,7 @@ import check_modes  # noqa: E402
 import clean_tests  # noqa: E402
 import mutant_tests  # noqa: E402
 import verdicts  # noqa: E402
+from private_scratch import private_scratch  # noqa: E402
 verdicts.refuse_optimized()
 WORK = Path(sys.argv[1]).resolve()
 SEED = Path(sys.argv[2]).resolve()
@@ -87,6 +88,9 @@ def one(mutant):
     tree.mkdir(parents=True)
     shutil.copytree(ROOT / "odin", tree / "odin", symlinks=True)
     (tree / "vendor").symlink_to(ROOT / "vendor")
+    (tree / "examples").symlink_to(ROOT / "examples")
+    code, output = run(["odin", "build", "odin/cmd/noko", *check_modes.plain(), f"-out:{base / 'clean-noko'}"], tree)
+    verdicts.succeeded(f"{name} clean mirror build", code, output)
     for file, anchor, replacement in edits:
         verdicts.replace_once(tree / file, anchor, replacement, name)
     binary = None
@@ -106,12 +110,14 @@ def one(mutant):
 
 
 def main():
+    global WORK
     broken = mutant_tests.controls()
     if broken:
         sys.exit(f"mutant verdict controls: {broken}")
     WORK.mkdir(parents=True, exist_ok=True)
     if any(WORK.iterdir()):
         sys.exit(f"scratch is not empty: {WORK}")
+    WORK = private_scratch(WORK)
     # The unmutated tests pass first; the unmutated CLI cases ran in check.py.
     clean = clean_tests.CleanTests(ROOT, WORK / "control", run, SUITE)
     for _, _, controls in MUTANTS:

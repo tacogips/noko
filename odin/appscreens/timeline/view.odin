@@ -116,7 +116,8 @@ attempt_at :: proc(s: ^Screen_State, v: ^appshell.View, data: ^Data, attempt: u6
 	revision := appshell.view_revision(v, ID)
 	old := s.attempt_place
 	s.attempt_place = {revision, attempt, -1}
-	when MUTANT != "prefix_scan" {
+	use_cached := MUTANT != "prefix_scan"
+	if use_cached {
 		if old.revision == revision && old.key == attempt {
 			s.attempt_place = old
 			return old.at

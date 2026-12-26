@@ -127,7 +127,8 @@ def boundaries():
 
 
 # The packages a private copy needs beside the package under test.
-DEPENDENCIES = ("odin/workflowcli", "odin/flowplan", "odin/datastep", "odin/agentaccess")
+DEPENDENCIES = ("odin/workflowcli", "odin/flowplan", "odin/datastep", "odin/agentaccess",
+                "odin/statestep", "odin/cachepolicy")
 IMPORT = re.compile(r'^import\s+(?:\w+\s+)?"(\.{1,2}/[^"]+)"', re.M)
 WORKERS = 2
 
@@ -356,7 +357,7 @@ def check_controls():
     broken = RUN / "controls" / "broken"
     stage(broken)
     shutil.rmtree(broken / "odin" / "datastep")
-    require(missing_imports(broken) == ["odin/flowplan/data.odin: ../datastep"],
+    require(missing_imports(broken) == [f"odin/flowplan/{name}.odin: ../datastep" for name in ("data", "git", "plugin")],
             f"a copy without datastep was accepted: {missing_imports(broken)}")
 
     good = Recorder()

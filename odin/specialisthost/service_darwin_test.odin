@@ -700,15 +700,25 @@ seed_history :: proc(t: ^testing.T, store: ^Store, rows: i64) {
 	change(t, store, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1) INSERT INTO specialist_dispatches(dispatch_id,task_id,child_session_id,state,launch_phase) SELECT printf('h%06d',i),printf('h%06d',i),printf('c%06d',i),'completed',0 FROM n", rows)
 }
 
+// The prefix includes SQLite's exact search form for this alias.
+@(private = "file")
+searches_index :: proc(detail, prefix, index, predicate: string) -> bool {
+	if !strings.has_prefix(detail, prefix) {return false}
+	rest := detail[len(prefix):]
+	if !strings.has_prefix(rest, index) {return false}
+	rest = rest[len(index):]
+	if !strings.has_prefix(rest, " (") {return false}
+	return predicate == "" || strings.has_prefix(rest[2:], predicate)
+}
+
 // Whether the plan of a statement searches the table of that alias through that
 // index. Every row of the plan must be read; a partial plan proves nothing.
 @(private = "file")
-expect_search :: proc(t: ^testing.T, store: ^Store, explain: cstring, alias, index: string, want: bool, loc := #caller_location) {
+expect_search :: proc(t: ^testing.T, store: ^Store, explain: cstring, alias, index: string, want: bool, search_form := " USING ", predicate := "", loc := #caller_location) {
 	stmt, ok := prepare(store.db, explain, {})
 	if !testing.expect(t, ok, loc = loc) {return}
-	prefix, prefixed := strings.concatenate({"SEARCH ", alias, " USING "}, context.temp_allocator)
-	named, naming := strings.concatenate({"INDEX ", index, " ("}, context.temp_allocator)
-	complete := prefixed == nil && naming == nil
+	prefix, prefixed := strings.concatenate({"SEARCH ", alias, search_form}, context.temp_allocator)
+	complete := prefixed == nil
 	found, rows := false, 0
 	rc := sqlite3_step(stmt)
 	for rc == SQLITE_ROW {
@@ -718,7 +728,15 @@ expect_search :: proc(t: ^testing.T, store: ^Store, explain: cstring, alias, ind
 			break
 		}
 		rows += 1
-		if strings.has_prefix(detail, prefix) && strings.contains(detail, named) {found = true}
+		if strings.has_prefix(detail, prefix) {
+			index_kind := "INDEX "
+			if search_form == " USING " && strings.has_prefix(detail[len(prefix):], "COVERING ") {
+				index_kind = "COVERING INDEX "
+			}
+			search_prefix, err := strings.concatenate({prefix, index_kind}, context.temp_allocator)
+			if err != nil {complete = false}
+			if err == nil && searches_index(detail, search_prefix, index, predicate) {found = true}
+		}
 		rc = sqlite3_step(stmt)
 	}
 	complete = complete && rc == SQLITE_DONE
@@ -731,6 +749,17 @@ expect_search :: proc(t: ^testing.T, store: ^Store, explain: cstring, alias, ind
 // its first payload and a settlement the same steps.
 @(test)
 job_looks_visit_no_ended_history :: proc(t: ^testing.T) {
+	prefix :: "SEARCH c EXISTS USING INDEX "
+	index :: "specialist_continuations_task"
+	for wrong in ([]string{
+		"SCAN c EXISTS USING INDEX specialist_continuations_task (task_id=?)",
+		"SEARCH d EXISTS USING INDEX specialist_continuations_task (task_id=?)",
+		"SEARCH c EXISTS USING INDEX wrong_index (task_id=?)",
+		"SEARCH c EXISTS USING INDEX specialist_continuations_task (id=?)",
+		"SEARCH c USING INDEX specialist_continuations_task (task_id=?)",
+	}) {
+		testing.expect(t, !searches_index(wrong, prefix, index, "task_id=?)"))
+	}
 	steps: [2][4]int
 	unindexed: [2]int
 	for rows, round in ([]i64{200, 400}) {
@@ -777,7 +806,7 @@ job_looks_visit_no_ended_history :: proc(t: ^testing.T) {
 		// its index. Without the dispatch index neither listing finds one by task.
 		expect_search(t, store, "EXPLAIN QUERY PLAN " + NEXT_JOB, "t", "specialist_tasks_state", true)
 		expect_search(t, store, "EXPLAIN QUERY PLAN " + NEXT_JOB, "d", "specialist_dispatches_task", true)
-		expect_search(t, store, "EXPLAIN QUERY PLAN " + NEXT_JOB, "c", "specialist_continuations_task", true)
+		expect_search(t, store, "EXPLAIN QUERY PLAN " + NEXT_JOB, "c", "specialist_continuations_task", true, " EXISTS USING ", "task_id=?)")
 		expect_search(t, store, "EXPLAIN QUERY PLAN " + SETTLE_CANDIDATES, "t", "specialist_tasks_state", true)
 		expect_search(t, store, "EXPLAIN QUERY PLAN " + SETTLE_CANDIDATES, "d", "specialist_dispatches_task", true)
 		expect_search(t, store, "EXPLAIN QUERY PLAN " + FIRST_PAYLOAD, "specialist_continuations", "specialist_continuations_task", true)

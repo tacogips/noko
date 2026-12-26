@@ -30,21 +30,23 @@ def unsafe_ancestor(path):
     return None
 
 
-def private_scratch(preferred, run=subprocess.run, unsafe=unsafe_ancestor):
+def private_scratch(preferred, run=subprocess.run, unsafe=unsafe_ancestor, *, plain=False):
     """A new 0700 directory below preferred when that is private, else below the
     per-user temporary directory. Only the new directory is removed at exit.
     `run` and `unsafe` are replaced only by the controls of this function."""
     base = Path(os.path.realpath(preferred))
-    if unsafe(base / "x") is not None:
+    if unsafe(base / "x") is not None or (plain and any(c.isspace() for c in str(base))):
         user_tmp = run(["getconf", "DARWIN_USER_TEMP_DIR"], check=True, stdout=subprocess.PIPE,
                        stdin=subprocess.DEVNULL, timeout=LIMIT).stdout.decode().strip()
         env = dict(os.environ, ODIN_BUILD_ROOT=os.path.join(os.path.realpath(user_tmp), "odin"))
         found = run([sys.executable, "-B", str(ROOT / "scripts" / "odin_paths.py")], check=True, env=env,
                     cwd=ROOT, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=LIMIT)
-        base = Path(found.stdout.decode().strip())
+        base = Path(found.stdout.decode().strip()).resolve()
     offending = unsafe(base / "x")
     if offending is not None:
         sys.exit(f"no private place for fixtures: {offending} is writable by others or has a foreign owner")
+    if plain and any(c.isspace() for c in str(base)):
+        sys.exit(f"no private place for fixtures: {base} contains whitespace")
     path = Path(tempfile.mkdtemp(prefix="run.", dir=base)).resolve()
     path.chmod(0o700)
     atexit.register(shutil.rmtree, path, True)
