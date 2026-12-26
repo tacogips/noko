@@ -177,3 +177,34 @@ Clean checked commit `efa9c32ae4153e96437d699630c0315f7b817912`, report `.raven/
 **Witnessed offline scope.** T app_topics/check.py run:232–245 reports pixels, topics, empty, entry, records and session. pixels:29–56 checks light/dark BGRA samples, 1x/2x sizes, clipping, 17 topic and 20 task targets, equal command and label counts at distinct loads. topics:125–168 uses a private CLI topic, two board rows and held fixture sender, requires requested then cancelled, then paused with identical board bytes. require_cancelled:87–97 requires sender exit 1, one complete matching terminal line and fresh status exit 0 on the same ID. require_paused:106–122 parses a complete UTF-8 row for bot 1 and topic:side. entry:225–229 exercises only --help with empty HOME afterward. odin/appscreens/topics/reader_test.odin act_resolves:558–581 selects the older of two fake agents and rejects unknown and zero keys with no second cancel. The any_key mutation isolates that assertion. These are offscreen and process observations. No installed, desktop launch, web, live provider, manual or release witness follows. No other T or R test in this report was executed for this audit.
 
 Leave all named probes and installed journeys open. Follow-up repairs require a failing consumer regression before change, then the same success, refusal, state and restart assertions after change. Preserve proofs, mutations and independent gates. Require independent design review and implementation review of the exact checked revision before acceptance. This report adds no authority to merge.
+
+## Implementation audit handoff
+
+The design review approved `fd63957e5502239b93ed230c520a1f9a27908a9a` with no findings. The report's TSV predicates reproduced 61 deferred, 34 web-desktop, 51 vemna-delta-app-infra and 14 shell replacement keys. A sum-of-partitions assertion also matched the union of 160 keys. The joined inventory has 235 records and 38 triage assignments.
+
+### Foreground check evidence
+
+```sh
+mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/completion/checks.json verify:app-topics
+```
+
+The runner sampled clean commit `fd63957e5502239b93ed230c520a1f9a27908a9a` at startup. The report is complete and the runner exited 0. This handoff is a documentation-only addition to that revision.
+
+| Task | Final exit | Complete log |
+| --- | --- | --- |
+| Shared builds, including `verify:packages` | 0 | `/Volumes/NVME 4TB/builds/raven/r1-parity-clients-3c81dc2c9140c3ab/checks.cfcko5g8/builds.log` |
+| `verify:app-topics` | 0 | `/Volumes/NVME 4TB/builds/raven/r1-parity-clients-3c81dc2c9140c3ab/checks.cfcko5g8/verify-app-topics.log` |
+
+The log records 24 cleanup tests, 32 Odin tests, all six application parts, and detection of all six seeded defects between passing clean controls. It includes compiler warnings about references to local test storage in appshell and appservice, and duplicate-library linker warnings. The fresh offscreen and process results reproduce the bounded witness above.
+
+### Open evidence
+
+| Open regression | First missing boundary | Follow-up evidence |
+| --- | --- | --- |
+| P2 `stale_profile_callback` | Offscreen profile selection with an issued result from the previous selection | Exercise both read delivery and write rejection at the selection boundary. Cover A → B → recreated A so a matching name cannot substitute for a matching generation. |
+| C1 `stale_owner_rejected` | Same-profile attachment and owner replacement in separate processes | Capture the stale outcome before dispatch and inspect the replacement's durable effect count. The existing competing-owner refusal is a separate case. |
+| L1 `cancel_one_of_two_reopen` | Same-binding overlapping executions and reload for future runs | Capture the original revision of each run and the new revision of the third. Reopen the journal and timeline after cancellation replay. The current busy refusal remains a distinct contract. |
+| L2 `busy_terminal_wins` | Both orders of completion and cancellation at real terminal publication | Compare journal, receipt and reopened view in each order. The app-recovery marker and cold-writer controls cover their narrower cases. |
+| F2 `device_late_approval` | HTTP cancellation followed by approval of the same challenge across host restart | Establish the process result and durable state first. Exercise stale repaint separately through the offscreen client when the device interaction exists. |
+
+The gap sections above carry the other open operations, owner choices and manual or installed boundaries. The Topics task consumes its existing driver and fixtures, so the handoff adds no probe fixture, Odin code, Lean theorem or Quint model. Independent implementation review follows the gate run on the resulting commit.
