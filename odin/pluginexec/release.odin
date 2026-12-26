@@ -1,6 +1,7 @@
 // Signed catalog index decoding and publisher signature verification.
 package pluginexec
 
+import "base:runtime"
 import "core:crypto/ed25519"
 import "core:encoding/json"
 import "core:mem/virtual"
@@ -257,21 +258,33 @@ read_release :: proc(data: []u8, plugin, registry_id: string, keys: [][32]u8, ou
 	return .None
 }
 
+Names_Status :: enum u8 {
+	Invalid,
+	Listed,
+	Lost, // a name could not be kept: the list says nothing about the others
+}
+
 // Package names offered by an index, for command discovery. Nothing is trusted
-// until verify_release admits the named entry.
-release_names :: proc(data: []u8, allocator := context.allocator) -> (names: []string, ok: bool) {
+// until verify_release admits the named entry. names is empty unless Listed.
+// lifetime: the names and the list live in allocator, or the list in
+// list_allocator when a test sets it.
+release_names :: proc(data: []u8, allocator := context.allocator, list_allocator := runtime.Allocator{}) -> (names: []string, status: Names_Status) {
 	if len(data) > MAX_INDEX_BYTES {return}
 	parsed, err := json.parse(data, parse_integers = true, allocator = allocator)
 	if err != .None {return}
-	root := parsed.(json.Object) or_return
-	packages := root["packages"].(json.Array) or_return
-	list := make([dynamic]string, allocator)
+	root, is_object := parsed.(json.Object)
+	if !is_object {return}
+	packages, has_packages := root["packages"].(json.Array)
+	if !has_packages {return}
+	list := make([dynamic]string, list_allocator.procedure != nil ? list_allocator : allocator)
 	for candidate in packages {
 		o := candidate.(json.Object) or_continue
 		name := text_field(o, "name") or_continue
-		if reg.valid_id(name) {append(&list, name)}
+		if !reg.valid_id(name) {continue}
+		if _, append_error := append(&list, name); append_error != nil {return nil, .Lost}
 	}
-	return list[:], true
+	// safety: the slice lives in the caller's arena and is never deleted.
+	return list[:], .Listed
 }
 
 // Verify the one release named plugin in the index. Serial monotonicity is a

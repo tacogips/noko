@@ -39,6 +39,9 @@ Result :: struct {
 	status:      Status,
 	http_status: int,
 	wait:        i64, // seconds before another try, -1 when unknown
+	// A .File status only: the whole file has its name, but its folder was not
+	// synced, so a crash may lose it.
+	published:   bool,
 }
 
 // Fills c in place; do not move it. allocator must be thread safe. The client
@@ -51,18 +54,6 @@ open_public :: proc(c: ^transport.Client, allocator := context.allocator) -> boo
 		return false
 	}
 	return transport.client_open(c, {hosts = family.hosts}, allocator) == .None
-}
-
-// open_public for the command. A non-nil test is the driver's typed loopback
-// setup, kept until the driver builds its own client.
-open :: proc(c: ^transport.Client, test: ^transport.Test_Setup = nil, allocator := context.allocator) -> bool {
-	if test == nil {return open_public(c, allocator)}
-	family, found := registry.find("github")
-	if !found {
-		c^ = {}
-		return false
-	}
-	return transport.client_open(c, {hosts = family.hosts, test = test}, allocator) == .None
 }
 
 // The parts need no escaping: the grammar allows only unreserved bytes.
@@ -104,6 +95,14 @@ result_of :: proc(code: transport.Code, status: int, retry_after: i64) -> Result
 	return r
 }
 
+// What a finished download means. status is the last HTTP status.
+@(private)
+outcome_of :: proc(status: int, failure: transport.Failure) -> Result {
+	r := result_of(failure.code, status, failure.retry_after)
+	r.published = r.status == .File && failure.published
+	return r
+}
+
 @(private)
 download :: proc(c: ^transport.Client, url, path: string, cancel: ^transport.Cancel) -> Result {
 	headers := [2]http.Field{{"User-Agent", "noko-package/1"}, {"Accept", "*/*"}}
@@ -123,11 +122,13 @@ download :: proc(c: ^transport.Client, url, path: string, cancel: ^transport.Can
 		},
 	}
 	_, status, failure := transport.download(c, request, path)
-	return result_of(failure.code, status, failure.retry_after)
+	return outcome_of(status, failure)
 }
 
 // Writes one snapshot to the new file path. revision "" follows the branch,
-// which may also be a tag. Any result but Ok leaves no file.
+// which may also be a tag. Any result but Ok leaves no file, except a published
+// one: the whole snapshot is then at path, and it is neither fetched again nor
+// removed here.
 fetch :: proc(c: ^transport.Client, s: reg.Github_Source, revision, path: string, cancel: ^transport.Cancel = nil) -> Result {
 	failed := Result{status = .Failed, wait = -1}
 	if revision != "" && !reg.valid_revision(revision) {return failed}
@@ -165,7 +166,9 @@ message :: proc(r: Result, allocator := context.allocator) -> string {
 	case .Timeout: text = "the GitHub download took too long"
 	case .Tls: text = "the connection to GitHub is not trusted"
 	case .Too_Large: text = "the GitHub repository is too large"
-	case .File: text = "cannot write the GitHub download"
+	case .File:
+		text = "cannot write the GitHub download"
+		if r.published {text = "the GitHub download was saved but its folder was not synced; it may be lost in a crash"}
 	case .Cancelled: text = "the GitHub download was cancelled"
 	case .Memory: text = "out of memory"
 	case .Unsupported: text = "GitHub packages need macOS"

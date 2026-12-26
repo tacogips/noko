@@ -724,6 +724,84 @@ class Verdict(unittest.TestCase):
                         shell.seeded(model.parent, model, shows, run)
 
 
+def require_echo(out, model):
+    """The init record and the usage of the fake both name `model`."""
+    records = [shell.strict_object(line) for line in out.splitlines()]
+    init = [r for r in records if r.get("type") == "system" and r.get("subtype") == "init"]
+    result = [r for r in records if r.get("type") == "result"]
+    harness.require(len(init) == 1 and init[0].get("model") == model, "the init record names another model")
+    harness.require(len(result) == 1 and list(result[0]["modelUsage"]) == [model], "the usage names another model")
+
+
+class Selection(unittest.TestCase):
+    """The offline agent of both held journeys, without noko: its route, the
+    echo of what it is asked for and the ledger the journeys read."""
+
+    # Names no real model, and is not what the fake says without --model.
+    SYNTHETIC = "noko-echo-model"
+
+    def box(self):
+        folder = Path(tempfile.mkdtemp(dir=self.scratch.name))
+        base = shell.private(folder / "box")
+        home = shell.private(base / "home")
+        shell.private(home / Path(shell.APP).parts[0])
+        shell.private(home / shell.APP)
+        return SimpleNamespace(base=base, home=home)
+
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+
+    def launch(self, box, *args):
+        prompt = json.dumps({"message": {"content": [{"type": "text", "text": "ASK:q"}]}}) + "\n"
+        done_ = subprocess.run([str(box.base / "claude"), *args], input=prompt.encode(), capture_output=True,
+                               cwd=box.base, env={"PATH": "/usr/bin:/bin", "HOME": str(box.home)},
+                               timeout=harness.PROCESS_LIMIT)
+        self.assertEqual((done_.returncode, done_.stderr), (0, b""))
+        return done_.stdout
+
+    def test_both_journeys_write_the_synthetic_route(self):
+        self.assertEqual(shell.FIXTURE_MODEL, self.SYNTHETIC)
+        self.assertEqual(runs.shell.FIXTURE_MODEL, self.SYNTHETIC)
+        for writer in (shell.offline_agent, runs.shell.offline_agent):
+            box = self.box()
+            grant = writer(box)
+            models = box.home / shell.APP / "models.conf"
+            self.assertEqual(models.read_text(),
+                             f"format=noko-models-1\nrevision=1\nroute=claude-code\nuser={self.SYNTHETIC}\n")
+            self.assertEqual(models.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(grant, ["--authorize-launch", "--claude", str(box.base / "claude"), "--workdir",
+                                     str(box.base / "work"), "--home", str(box.base / "agent-home")])
+
+    def test_the_fake_echoes_the_selection(self):
+        box = self.box()
+        shell.offline_agent(box)
+        out = self.launch(box, "--model", self.SYNTHETIC, "--permission-mode", "plan")
+        require_echo(out, self.SYNTHETIC)
+        self.assertIn(b'"permissionMode":"plan"', out)
+        ledger = box.base / "record" / "ledger"
+        shell.require_selected(ledger)
+        # Each echo is checked on its own.
+        quoted = f'"model":"{self.SYNTHETIC}"'.encode()
+        usage = f'"modelUsage":{{"{self.SYNTHETIC}"'.encode()
+        for old, new in ((quoted, b'"model":"other"'), (usage, b'"modelUsage":{"other"')):
+            self.assertEqual(out.count(old), 1)
+            with self.assertRaises(AssertionError):
+                require_echo(out.replace(old, new), self.SYNTHETIC)
+
+    def test_another_selection_is_refused(self):
+        for args in (["--model", "other"], []):
+            box = self.box()
+            shell.offline_agent(box)
+            out = self.launch(box, *args)
+            with self.assertRaises(AssertionError):
+                require_echo(out, self.SYNTHETIC)
+            with self.assertRaises(AssertionError):
+                shell.require_selected(box.base / "record" / "ledger")
+        with self.assertRaises(AssertionError):
+            shell.require_selected(self.box().base / "record" / "ledger")
+
+
 class Inventory(unittest.TestCase):
     """traces_of with a stub in place of quint."""
 

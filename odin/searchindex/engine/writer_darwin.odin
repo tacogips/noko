@@ -15,6 +15,8 @@ HEAD_NAME :: "head"
 HEAD_TMP :: "head.tmp"
 MANIFEST_NAME :: "manifest"
 WRITER_LOCK :: "writer.lock"
+SWEEP_NAME :: "sweep" // the saved position of the older sweep
+SWEEP_TMP :: "sweep.tmp" // the first stage name of a new position
 
 @(private)
 hooked :: proc(h: ^Hooks, p: Phase) -> bool {
@@ -277,21 +279,44 @@ lock_ok :: proc(fd: i32, op: i32) -> Failure {
 	return .Busy
 }
 
-// Retire only unreferenced, unpinned generations. A pinned one is deferred.
+// Retire one generation when it is owned, below the head and unpinned.
 @(private)
-retire_old :: proc(dir: Dir, head_gen: u64, upto: u64) {
-	lo := u64(1)
-	if upto > MAX_GENERATION_PROBES {lo = upto - MAX_GENERATION_PROBES}
-	for id in lo ..= upto {
-		if id == head_gen {continue}
-		fd, f := open_gen(dir, id)
-		if f != .None {continue}
-		pinned := lock_ok(fd, LOCK_EX) != .None
-		if policy.retire_verdict(true, id == head_gen, pinned) {
-			remove_gen(dir, id, fd)
-		}
-		posix.close(posix.FD(fd)) // also drops the lock
+retire_one :: proc(dir: Dir, id, head_gen: u64) {
+	fd, f := open_gen(dir, id)
+	if f != .None {return}
+	pinned := lock_ok(fd, LOCK_EX) != .None
+	if policy.retire_verdict(true, id == head_gen, pinned) {
+		remove_gen(dir, id, fd)
 	}
+	posix.close(posix.FD(fd)) // also drops the lock
+}
+
+// Ids are probed by number, never listed, so the work does not depend on what
+// else the directory holds. Each publication examines the SWEEP_RECENT ids
+// below the head, the previous head wherever it is, and the next SWEEP_BUDGET
+// older ids of a pass over [1, upper). `upper` is fixed when a pass starts, so a
+// pass ends although the head grows, and takes at most
+// ceil((upper - 1) / SWEEP_BUDGET) publications. A generation released after its
+// turn waits for the rest of that pass and the next one. This assumes the cursor
+// can be read and saved. The caller holds the writer lock, so no generation below
+// the head is being built.
+@(private)
+retire_old :: proc(dir: Dir, head_gen, previous: u64, hooks: ^Hooks) {
+	floor: u64 = 1
+	if head_gen > SWEEP_RECENT {floor = head_gen - SWEEP_RECENT}
+	for id := floor; id < head_gen; id += 1 {retire_one(dir, id, head_gen)}
+	if previous > 0 && previous < floor {retire_one(dir, previous, head_gen)}
+
+	c, seen := load_cursor(dir)
+	if c.next >= c.upper || c.upper > head_gen {c = {1, floor}}
+	budget := SWEEP_BUDGET
+	if hooks != nil && hooks.sweep_budget > 0 {budget = hooks.sweep_budget}
+	for probes := 0; probes < budget && c.next < c.upper; probes += 1 {
+		if hooks != nil && hooks.swept != nil {hooks.swept(hooks.data, c.next)}
+		retire_one(dir, c.next, head_gen)
+		c.next += 1
+	}
+	save_cursor(dir, c, seen, hooks)
 }
 
 // Rebuild writes a complete new generation from the target alone.
@@ -476,7 +501,7 @@ write_generation :: proc(dir: Dir, t: ^Target, hooks: ^Hooks, do_sync: bool, all
 	if hooked(hooks, .After_Rename) || !flush(dir.fd) {return {}, .Uncertain}
 	si_flock(dir.fd, LOCK_UN)
 	locked = false
-	retire_old(dir, gen, gen)
+	retire_old(dir, gen, head.file.generation, hooks)
 	return Report{generation = gen, docs = len(inv), upserted = upserted, removed = removed, bytes = i64(llen + wlen)}, .None
 }
 

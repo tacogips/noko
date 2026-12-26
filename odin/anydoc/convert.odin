@@ -87,6 +87,7 @@ convert_textual :: proc(format: Format, input: []u8, out: []u8, b: ^Budget, l: L
 Reader :: struct {
 	data: []u8,
 	pos:  int,
+	lf:   [1]u8, // what a CR or CRLF is lent as
 }
 
 reader_make :: proc(input: []u8) -> Reader {
@@ -95,9 +96,8 @@ reader_make :: proc(input: []u8) -> Reader {
 	return r
 }
 
-LF := [1]u8{'\n'}
-
-// One scalar. `raw` is the UTF-8 to copy (a one-byte LF for any newline form).
+// One scalar. `raw` is the UTF-8 to copy (a one-byte LF for any newline form). It
+// borrows the input or the reader and lasts until the next call on `r`.
 // ok=false is malformed UTF-8 or a forbidden control: C0 except tab and LF, DEL, C1.
 reader_next :: proc(r: ^Reader) -> (c: rune, raw: []u8, ok: bool, end: bool) {
 	if r.pos >= len(r.data) {return 0, nil, true, true}
@@ -106,7 +106,8 @@ reader_next :: proc(r: ^Reader) -> (c: rune, raw: []u8, ok: bool, end: bool) {
 	if b == '\r' {
 		r.pos += 1
 		if r.pos < len(r.data) && r.data[r.pos] == '\n' {r.pos += 1}
-		return '\n', LF[:], true, false
+		r.lf[0] = '\n'
+		return '\n', r.lf[:], true, false
 	}
 	if b < 0x80 {
 		r.pos += 1

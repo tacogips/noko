@@ -9,6 +9,7 @@ import "core:strings"
 import "core:sys/posix"
 import store "../../pkgstore"
 import view "../../pkgview"
+import "../../renameexcl"
 
 foreign import libsystem "system:c"
 
@@ -18,8 +19,6 @@ foreign libsystem {
 	c_errno :: proc() -> ^i32 ---
 	@(private, link_name = "flock")
 	c_flock :: proc(fd: i32, operation: i32) -> i32 ---
-	@(private, link_name = "renameatx_np")
-	c_renameatx_np :: proc(from_dir: i32, from: cstring, to_dir: i32, to: cstring, flags: u32) -> i32 ---
 }
 
 @(private)
@@ -440,12 +439,11 @@ remove_owned :: proc(dir: i32, name: string, id: Identity, trash: string) -> boo
 	return move_owned(dir, name, trash, id, .Transfer) == .Moved && remove_tree_checked(dir, trash)
 }
 
-// Darwin RENAME_EXCL: keep any competing destination intact.
-// Gekko gap: descriptor-relative exclusive rename belongs in Gekko.
+// Keep any competing destination intact.
 @(private)
 rename_exclusive_at :: proc(from_dir: i32, from: string, to_dir: i32, to: string) -> bool {
 	a, b: Path_Buffer
-	return c_renameatx_np(from_dir, cstr(from, &a), to_dir, cstr(to, &b), 0x00000004) == 0
+	return renameexcl.rename(posix.FD(from_dir), cstr(from, &a), posix.FD(to_dir), cstr(to, &b))
 }
 
 @(private)

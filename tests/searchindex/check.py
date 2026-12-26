@@ -40,7 +40,7 @@ SEEDS = 20
 STEPS = 30
 MUTANTS = ("partial_swap", "early_advance", "skip_grant", "premature_reclaim", "ignored_tombstone")
 # The unit tests of each counted package, and the ones each policy mutant fails.
-UNIT_TESTS = {"policy": 8, "package": 7, "searchcli": 48, "retrieval": 8, "operator": 48}
+UNIT_TESTS = {"policy": 8, "package": 8, "searchcli": 48, "retrieval": 8, "operator": 48}
 FAILED_TESTS = {"partial_swap": ("publish_requires_every_guard",),
                 "early_advance": ("publish_requires_every_guard", "only_a_publish_verdict_moves_the_head"),
                 "skip_grant": ("reads_need_head_scope_authority_and_fresh_vector",),

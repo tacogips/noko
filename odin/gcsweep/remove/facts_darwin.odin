@@ -224,7 +224,7 @@ SESSION_COLUMNS :: "SELECT s.session_id, s.root_session_id, s.parent_session_id,
 	" FROM workflow_runtime_snapshots s"
 
 @(private)
-NAMED_SESSIONS :: SESSION_COLUMNS + " WHERE s.session_id=?1 OR s.root_session_id=?1 OR s.parent_session_id=?1"
+NAMED_SESSIONS :: SESSION_COLUMNS + " WHERE s.session_id IN (SELECT value FROM json_each(?1)) OR s.root_session_id IN (SELECT value FROM json_each(?1)) OR s.parent_session_id IN (SELECT value FROM json_each(?1))"
 
 @(private)
 status_of :: proc(text: string) -> gs.Status {
@@ -343,6 +343,32 @@ session_less :: proc(a, b: gs.Session) -> bool {
 	return a.id < b.id
 }
 
+// The member ids as one JSON array, the bound parameter of a set-wide query.
+// The exact size is allocated first: a list cut short by a failed allocation
+// would hide members. A valid session id needs no escape.
+@(private)
+member_array :: proc(ids: []string, allocator: mem.Allocator) -> (string, Read_State) {
+	size := 1
+	for id in ids {
+		if !sc.session_id_ok(id) {return "", .Invalid}
+		size += len(id) + 3 // two quotes and the separator or the closing bracket
+	}
+	buf, err := make([]u8, max(size, 2), allocator)
+	if err != nil {return "", .Failed}
+	buf[0] = '['
+	at := 1
+	for id in ids {
+		buf[at] = '"'
+		at += 1
+		at += copy(buf[at:], id)
+		buf[at] = '"'
+		buf[at + 1] = ','
+		at += 2
+	}
+	buf[len(buf) - 1] = ']'
+	return string(buf), .Ok
+}
+
 // Every session that is a member, has a member as root or parent, or is a
 // retired session with messages among the members, in id order. An outsider
 // that joined since planning makes the set larger.
@@ -354,28 +380,26 @@ read_family :: proc(db: ^Db, schema: Schema, ids: []string, allocator: mem.Alloc
 	if !queries_open(db, schema, &q) {return out, .Failed}
 	seen, seen_err := make(map[string]bool, len(ids), allocator)
 	if seen_err != nil {return out, .Failed}
-	stmt, ok := prepare_text(db, NAMED_SESSIONS)
+	// One pass over the snapshots, whatever the size of the family.
+	members := member_array(ids, allocator) or_return
+	stmt, ok := prepare(db, NAMED_SESSIONS, {members})
 	if !ok {return out, .Failed}
 	defer sqlite3_finalize(stmt)
-	for id in ids {
-		_ = sqlite3_reset(stmt)
-		if !bind(db, stmt, {id}) {return out, .Failed}
-		for {
-			rc := sqlite3_step(stmt)
-			if rc == STEP_DONE {break}
-			if rc != STEP_ROW {
-				note(db)
-				return out, .Failed
-			}
-			view, view_ok := column_view(stmt, 0)
-			if !view_ok {return out, .Invalid}
-			if view in seen {continue}
-			if len(out) >= MAX_SESSIONS {return out, .Invalid}
-			session := read_session(stmt, allocator) or_return
-			complete_session(db, &q, &session) or_return
-			if map_insert(&seen, session.id, true) == nil {return out, .Failed}
-			if _, err := append(&out, session); err != nil {return out, .Failed}
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == STEP_DONE {break}
+		if rc != STEP_ROW {
+			note(db)
+			return out, .Failed
 		}
+		if len(out) >= MAX_SESSIONS {return out, .Invalid}
+		session := read_session(stmt, allocator) or_return
+		complete_session(db, &q, &session) or_return
+		if map_insert(&seen, session.id, true) == nil {return out, .Failed}
+		if _, err := append(&out, session); err != nil {return out, .Failed}
+	}
+	when FAULTS {
+		recheck_family_steps = int(sqlite3_stmt_status(stmt, FULLSCAN_STEP, 0))
 	}
 	for id in ids {
 		if id in seen {continue}
@@ -492,38 +516,39 @@ project_retired :: proc(db: ^Db, schema: Schema, retired: []gs.Session, sessions
 	return .Ok
 }
 
-// Append the nested invocations of the whole store (`ids` empty) or of the
-// named sessions. A pair may appear twice, which changes nothing.
+// Append the nested invocations of the whole store (`ids` empty) or those with
+// either end among the named sessions. Each stored row is read once, so parallel
+// invocations stay apart and one inside a family counts once against the bound.
 @(private)
 read_links :: proc(db: ^Db, schema: Schema, ids: []string, allocator: mem.Allocator) -> (out: [dynamic]gs.Link, state: Read_State) {
 	out.allocator = allocator
 	if .Nested not_in schema.tables {return out, .Ok}
-	text: cstring = "SELECT parent_session_id, child_session_id FROM workflow_nested_invocations"
+	stmt: rawptr
+	ok: bool
 	if len(ids) > 0 {
-		text = "SELECT parent_session_id, child_session_id FROM workflow_nested_invocations WHERE parent_session_id=?1 OR child_session_id=?1"
+		members := member_array(ids, allocator) or_return
+		stmt, ok = prepare(db, "SELECT parent_session_id, child_session_id FROM workflow_nested_invocations WHERE parent_session_id IN (SELECT value FROM json_each(?1)) OR child_session_id IN (SELECT value FROM json_each(?1))", {members})
+	} else {
+		stmt, ok = prepare_text(db, "SELECT parent_session_id, child_session_id FROM workflow_nested_invocations")
 	}
-	stmt, ok := prepare_text(db, text)
 	if !ok {return out, .Failed}
 	defer sqlite3_finalize(stmt)
-	passes := max(len(ids), 1)
-	for pass in 0 ..< passes {
-		if len(ids) > 0 {
-			_ = sqlite3_reset(stmt)
-			if !bind(db, stmt, {ids[pass]}) {return out, .Failed}
+	limit := link_limit()
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == STEP_DONE {break}
+		if rc != STEP_ROW {
+			note(db)
+			return out, .Failed
 		}
-		for {
-			rc := sqlite3_step(stmt)
-			if rc == STEP_DONE {break}
-			if rc != STEP_ROW {
-				note(db)
-				return out, .Failed
-			}
-			if len(out) >= MAX_LINKS {return out, .Invalid}
-			parent, parent_ok := column_clone(stmt, 0, allocator)
-			child, child_ok := column_clone(stmt, 1, allocator)
-			if !parent_ok || !child_ok {return out, .Failed}
-			if _, err := append(&out, gs.Link{parent, child}); err != nil {return out, .Failed}
-		}
+		if len(out) >= limit {return out, .Invalid}
+		parent, parent_ok := column_clone(stmt, 0, allocator)
+		child, child_ok := column_clone(stmt, 1, allocator)
+		if !parent_ok || !child_ok {return out, .Failed}
+		if _, err := append(&out, gs.Link{parent, child}); err != nil {return out, .Failed}
+	}
+	when FAULTS {
+		if len(ids) > 0 {recheck_link_steps = int(sqlite3_stmt_status(stmt, FULLSCAN_STEP, 0))}
 	}
 	return out, .Ok
 }

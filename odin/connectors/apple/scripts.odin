@@ -160,7 +160,9 @@ return {id: str(note.id()), name: str(note.name()), body: body};
 `
 
 // input: query, offset, first. One event reads every body, so no note costs an
-// event unless it is a hit of the page. The position of a body only proposes an
+// event unless it is a hit of the page. The identifiers come first, in their own
+// event: a note is at most one hit, so an offset that is not below their number
+// is a change, and no body is read for it. The position of a body only proposes an
 // identifier: the hit is read again from that note. Matching stops at the first
 // hit behind the page, and only the identifiers of the page are kept. A snippet
 // has at most 40 units on each side of the hit; an edge that would cut a UTF-16
@@ -168,7 +170,9 @@ return {id: str(note.id()), name: str(note.name()), body: body};
 @(private)
 NOTES_SEARCH :: NOTE_OF + `
 const notes = Application('Notes').notes;
-const ids = notes.id(), bodies = notes.body();
+const ids = notes.id();
+if (input.offset > 0 && input.offset >= ids.length) refuse('changed');
+const bodies = notes.body();
 same(ids, bodies);
 const found = body => typeof body === 'string' ? body.indexOf(input.query) : -1;
 const picked = [];

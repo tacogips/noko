@@ -336,6 +336,7 @@ a_refused_outline_fixture_publishes_no_partial_title :: proc(t: ^testing.T) {
 Released :: struct {
 	guard:   Guard_Fake,
 	angle:   i32,
+	facts:   Maybe(Doc_Facts), // what the load says, when not the usual three pages
 	written: int,
 	error:   [512]u8,
 	error_n: int,
@@ -351,6 +352,10 @@ released_host :: proc(f: ^Released, checked: bool) -> Host {
 		return Snapshot{status = .Ok, bytes = bytes}
 	}
 	load :: proc(ctx: rawptr, bytes: []u8, want_text: bool) -> (Doc, Doc_Facts) {
+		if facts, given := (^Released)(ctx).facts.?; given {
+			if facts.status != .Ok {return {}, facts}
+			return Doc{data = rawptr(uintptr(1)), cg = rawptr(uintptr(1))}, facts
+		}
 		return Doc{data = rawptr(uintptr(1)), cg = rawptr(uintptr(1))}, Doc_Facts{status = .Ok, page_count = 3, major = 1, minor = 7}
 	}
 	geometry :: proc(ctx: rawptr, doc: Doc, page: u32) -> (crop, media: Rect, angle: i32, ok: bool) {
@@ -746,4 +751,54 @@ a_refused_sigpipe_installation_dispatches_nothing :: proc(t: ^testing.T) {
 			testing.expect_value(t, [3]int{r.inspect, r.write, r.read}, ([3]int{} if refuse else k.want))
 		}
 	}
+}
+
+@(test)
+metadata_is_withheld_when_the_last_release_fails :: proc(t: ^testing.T) {
+	header := "%PDF-1.7\n"
+	bytes := make([]u8, len(header), context.temp_allocator)
+	copy(bytes, header)
+
+	Case :: struct {
+		facts: Doc_Facts,
+		want:  Info_Outcome, // of a clean release
+	}
+	cases := []Case{
+		{{status = .Ok, page_count = 3, major = 1, minor = 7}, {pages = 3, major = 1, minor = 7}},
+		{{status = .Ok, page_count = 0, major = 1, minor = 7}, {stop = .Invalid_Pdf}},
+		{{status = .Ok, page_count = MAX_DOC_PAGES + 1, major = 1, minor = 7}, {stop = .Too_Many_Pages}},
+		{{status = .Ok, page_count = 3, major = 100, minor = 7}, {stop = .Native_Failed}},
+		{{status = .Invalid}, {stop = .Invalid_Pdf}},
+		{{status = .Encrypted}, {stop = .Encrypted}},
+		{{status = .No_Memory}, {stop = .No_Memory}},
+	}
+	for closed_stderr in ([]bool{false, true}) {
+		for c, i in cases {
+			for step in Step {
+				f := Released{guard = {fail = step, code = EIO, times = max(int)}, facts = c.facts}
+				f.guard.slots[0], f.guard.slots[1] = .Terminal, .Terminal
+				if !closed_stderr {f.guard.slots[2] = .Terminal}
+				got := info_with(released_host(&f, true), bytes)
+				loaded := c.facts.status == .Ok
+				testing.expectf(t, f.guard.releases == (1 if loaded else 0), "case %d, %v closed %v: %d releases", i, step, closed_stderr, f.guard.releases)
+				want := c.want
+				// A closed stderr needs only the probe. Setup, restoration and the
+				// saved close each fail the release, which only a success reports.
+				faulted := loaded && step != .None && (!closed_stderr || step == .Stat)
+				if faulted && want.stop == .None {want = {stop = .Native_Failed}}
+				testing.expectf(t, got == want, "case %d, %v closed %v: %v", i, step, closed_stderr, got)
+				testing.expect_value(t, f.guard.released_unguarded if step == .None else 0, 0)
+			}
+		}
+	}
+
+	// A host with only the void close still releases once and keeps the result.
+	legacy: Released
+	got := info_with(released_host(&legacy, false), bytes)
+	testing.expect_value(t, got, Info_Outcome{pages = 3, major = 1, minor = 7})
+	testing.expect_value(t, legacy.guard.releases, 1)
+
+	// Refused before any load.
+	testing.expect_value(t, info_with(released_host(&legacy, true), nil), Info_Outcome{stop = .Input_Empty})
+	testing.expect_value(t, legacy.guard.releases, 1)
 }

@@ -99,13 +99,18 @@ clean_artifact :: proc(p: ^Pass, id: string, allocator: mem.Allocator) -> Cleanu
 	directory, kind, reason := classify(root, device, id, p.store_dir, p.r.default_layout, allocator)
 	switch kind {
 	case .Absent: return .Clean
+	case .Leftover:
+		if forget_record(root, id, p.store_dir) {return .Clean}
+		_ = record_skipped(p, id, p.r.artifact_root, INCOMPLETE)
+		return .Incomplete
 	case .Kept, .Refused:
 		_ = record_skipped(p, id, p.r.artifact_root, reason)
 		return .Kept
-	case .Owned:
+	case .Owned, .Recorded:
 	}
 	defer gsl.close_fd(directory)
-	if !remove_artifact(root, directory, device, id, allocator) {
+	removed := remove_recorded(root, directory, id, p.store_dir) if kind == .Recorded else remove_artifact(root, directory, device, id, p.store_dir, p.r.default_layout, allocator)
+	if !removed {
 		_ = record_skipped(p, id, p.r.artifact_root, INCOMPLETE)
 		return .Incomplete
 	}
@@ -176,9 +181,9 @@ artifact_would_go :: proc(p: ^Pass, id: string, allocator: mem.Allocator) -> boo
 	defer gsl.close_fd(root)
 	directory, kind, _ := classify(root, device, id, p.store_dir, p.r.default_layout, allocator)
 	switch kind {
-	case .Absent: return true
+	case .Absent, .Leftover: return true
 	case .Kept, .Refused: return false
-	case .Owned:
+	case .Owned, .Recorded:
 	}
 	gsl.close_fd(directory)
 	return true
@@ -504,7 +509,7 @@ preview_artifact :: proc(p: ^Pass, id, root_path: string) -> bool {
 	defer virtual.arena_free_all(p.family)
 	owned := p.r.default_layout && root_path == p.r.artifact_root
 	directory, kind, reason := classify(root, device, id, p.store_dir, owned, alloc)
-	if kind == .Owned {gsl.close_fd(directory)}
+	if kind == .Owned || kind == .Recorded {gsl.close_fd(directory)}
 	if kind != .Kept {return true}
 	return record_skipped(p, id, root_path, reason)
 }

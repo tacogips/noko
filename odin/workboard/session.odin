@@ -143,37 +143,6 @@ Session_Result :: struct {
 
 // ---- canonical bytes -------------------------------------------------------
 
-session_canonical :: proc(in_: ^Session_Intent, allocator := context.allocator) -> []u8 {
-	out := make([dynamic]u8, 0, 512 + len(in_.reason), allocator)
-	append(&out, SESSION_MAGIC)
-	append(&out, u8(in_.action), SESSION_SCOPE_LOCAL)
-	append(&out, in_.topic.n)
-	append(&out, ..in_.topic.bytes[:in_.topic.n])
-	put_le(&out, u64(in_.task))
-	append(&out, ..in_.actor[:])
-	append(&out, ..in_.nonce[:])
-	put_le(&out, in_.device)
-	put_le(&out, in_.inode)
-	put_le(&out, in_.run_device)
-	put_le(&out, in_.run_inode)
-	put_le(&out, in_.version)
-	put_le(&out, in_.revision)
-	put_le(&out, in_.edit_version)
-	append(&out, ..in_.content[:])
-	append(&out, ..in_.head[:])
-	put_le(&out, in_.generation)
-	put_le(&out, in_.attempt)
-	put_le(&out, in_.run_id)
-	append(&out, ..in_.definition[:])
-	append(&out, ..in_.policy[:])
-	put_le(&out, in_.run_revision)
-	append(&out, ..in_.run_digest[:])
-	append(&out, transmute(u8)in_.sinks)
-	put_blob(&out, transmute([]u8)in_.reason)
-	append(&out, ..in_.target[:])
-	return out[:]
-}
-
 // Field shape that every signed record must have, independent of any state.
 session_shape_ok :: proc(in_: ^Session_Intent) -> bool {
 	if in_.action == .None || in_.action > .Withdraw {return false}
@@ -237,18 +206,13 @@ session_parse :: proc(data: []u8) -> (in_: Session_Intent, ok: bool) {
 
 @(private)
 session_hash :: proc(in_: ^Session_Intent, sig: Signature, stamp: u64, with_stamp: bool) -> (d: Digest) {
-	canon := session_canonical(in_, context.temp_allocator)
-	defer delete(canon, context.temp_allocator)
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
-	sha2.update(&ctx, canon)
+	c := Canon{hash = &ctx}
+	session_emit(&c, in_)
 	sig_copy := sig
 	sha2.update(&ctx, sig_copy[:])
-	if with_stamp {
-		raw: [8]u8
-		for i in 0 ..< 8 {raw[i] = u8(stamp >> (8 * u64(i)))}
-		sha2.update(&ctx, raw[:])
-	}
+	if with_stamp {put_le(&c, stamp)}
 	sha2.final(&ctx, d[:])
 	return
 }
@@ -260,14 +224,16 @@ session_request_id :: proc(in_: ^Session_Intent, sig: Signature) -> (id: Request
 	return
 }
 
+// As signature_ok: an intent that passed session_shape_ok always fits.
 session_signature_ok :: proc(in_: ^Session_Intent, sig: Signature) -> bool {
 	pub: ed25519.Public_Key
 	actor := in_.actor
 	if !ed25519.public_key_set_bytes(&pub, actor[:]) {return false}
-	canon := session_canonical(in_, context.temp_allocator)
-	defer delete(canon, context.temp_allocator)
+	stack: [CANON_MAX]u8 = ---
+	n, fits := session_write(in_, stack[:])
+	if !fits {return false}
 	s := sig
-	return ed25519.verify(&pub, canon, s[:])
+	return ed25519.verify(&pub, stack[:n], s[:])
 }
 
 // Copy the borrowed reason into allocator-owned memory and seal the entry.

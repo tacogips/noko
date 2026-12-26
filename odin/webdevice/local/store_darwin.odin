@@ -454,13 +454,21 @@ info :: proc(s: ^Store, id: string, now: i64) -> (code: [wd.CODE_LEN]u8, err: wd
 approve_device :: proc(s: ^Store, id, user: string, now: i64) -> wd.Error {
 	at, begun := begin(s, now)
 	if !begun {return .Store_Unavailable}
-	row, found, ok := load(s, id)
+	decided, ok := approve_row(s, id, user, at)
 	if !ok {return abort(s)}
-	decided := wd.decide_approve(row.record, user, at) if found else wd.Error.Expired
-	if decided == .None && !exec(s.db, "UPDATE devices SET status=?1, user_name=?2 WHERE device_id=?3", i64(wd.Status.Authorized), user, id) {
-		return abort(s)
-	}
 	return end(s, decided)
+}
+
+// Decide and record one approval inside the open transaction. ok is false when
+// the store failed and the transaction must be given up.
+@(private)
+approve_row :: proc(s: ^Store, id, user: string, at: i64) -> (decided: wd.Error, ok: bool) {
+	row, found := load(s, id) or_return
+	decided = wd.decide_approve(row.record, user, at) if found else wd.Error.Expired
+	if decided == .None {
+		exec(s.db, "UPDATE devices SET status=?1, user_name=?2 WHERE device_id=?3", i64(wd.Status.Authorized), user, id) or_return
+	}
+	return decided, true
 }
 
 revoke_device :: proc(s: ^Store, id: string, now: i64) -> wd.Error {
