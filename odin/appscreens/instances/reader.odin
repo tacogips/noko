@@ -1,10 +1,12 @@
 #+build darwin
 // The reader behind the screen. It runs on the worker thread only.
 //
-// The list is read when the store image, the folder, its device and inode or the
-// active profile changed, or a change or refresh asks for it. The image is looked at again
-// after the store was read: what moved meanwhile is not mixed into one
-// publication. A list becomes the kept one only
+// The store is read when the store image, the folder, its device and inode or the
+// active profile changed, or a change, refresh or selection asks for it. One read
+// takes the rows of both scopes and the selected detail from one image
+// (instances.read_view). The image is looked at again after the store was read:
+// what moved meanwhile is not mixed into one publication, and new detail is never
+// put beside kept rows it does not match. A list becomes the kept one only
 // together with a publication, so a key of the screen never goes stale because
 // a later step of a read failed.
 package instances_screen
@@ -110,7 +112,7 @@ error_text :: proc(why: instances.Error) -> string {
 @(private = "file")
 CHANGED_WHILE_READ :: "The instances changed while they were read."
 
-// What a row shows of one instance, from a listing or from Show.
+// What a row shows of one instance.
 @(private = "file")
 row_of :: proc(item: ^instances.Instance) -> Row {
 	return {
@@ -123,36 +125,42 @@ row_of :: proc(item: ^instances.Instance) -> Row {
 	}
 }
 
-// Appends the items of one scope to next. The caller releases result.
-@(private)
-append_rows :: proc(r: ^Reader, result: ^instances.Result, problem: ^appmodel.Problem) -> bool {
-	if result.error != .None {
-		appmodel.problem_set(problem, error_text(result.error))
+// Puts the rows of one view, both scopes in the view's order, into next. The view
+// must be of profile, and a found instance must be the wanted one. The caller
+// releases view.
+@(private = "file")
+stage_view :: proc(r: ^Reader, view: ^instances.View, want: ^Want, profile: ^instances.Text, problem: ^appmodel.Problem) -> bool {
+	if view.error != .None {
+		appmodel.problem_set(problem, error_text(view.error))
 		return false
 	}
-	total := len(r.next) + len(result.items)
-	if total > MAX_ROWS {
+	if len(view.items) > MAX_ROWS {
 		appmodel.problem_set(problem, "There are too many instances.")
 		return false
 	}
-	if reserve(&r.next, total) != nil {
+	if reserve(&r.next, len(view.items)) != nil {
 		appmodel.problem_set(problem, "Not enough memory.")
 		return false
 	}
-	for &item in result.items {
+	for &item in view.items {
+		if item.profile != profile^ {
+			appmodel.problem_set(problem, CHANGED_WHILE_READ)
+			return false
+		}
 		// Reserved above, so this cannot fail.
 		append(&r.next, row_of(&item))
 	}
-	return true
-}
-
-// The environment values of a result do not stay in freed memory.
-@(private)
-release :: proc(result: ^instances.Result) {
-	for &item in result.items {
-		mem.zero_explicit(&item.env, size_of(item.env))
+	if !view.found {return true}
+	if !want.set || view.selected < 0 || view.selected >= len(view.items) {
+		appmodel.problem_set(problem, CHANGED_WHILE_READ)
+		return false
 	}
-	instances.result_release(result)
+	chosen := &view.items[view.selected]
+	if chosen.scope != want.scope || chosen.identity != want.identity {
+		appmodel.problem_set(problem, CHANGED_WHILE_READ)
+		return false
+	}
+	return true
 }
 
 // False once a name no longer fits; the text then ends with the mark.
@@ -214,51 +222,28 @@ find_wanted :: proc(r: ^Reader, rows: []Row, kept: bool) -> int {
 	return -1
 }
 
-// The details of the wanted instance, whose listed row is row. Empty when nothing
-// is wanted, the instance is not listed (row nil) or it is gone. Show must give
-// the instance of that row and of profile: another revision of it, or another
-// profile's instance, is not published beside it.
-@(private)
-read_detail :: proc(r: ^Reader, row: ^Row, profile: ^instances.Text, root: instances.Root_Pin, out: ^Detail, problem: ^appmodel.Problem) -> bool {
+// The detail of the found instance of a view: names only, and the newest runs
+// that are not retired.
+@(private = "file")
+detail_of :: proc(view: ^instances.View, want: ^Want, out: ^Detail) {
 	out^ = {}
-	if row == nil {return true}
-	want := r.want
-	who := Who{
-		profile  = instances.text_string(profile),
-		scope    = want.scope,
-		identity = instances.text_string(&want.identity),
-		root     = root,
-	}
-	result := r.store.show(r.store.user, r.home, who, r.allocator)
-	defer release(&result)
-	if result.error == .Not_Found {return true}
-	if result.error != .None || len(result.items) != 1 {
-		appmodel.problem_set(problem, error_text(result.error))
-		return false
-	}
-	if result.items[0].profile != profile^ || row_of(&result.items[0]) != row^ {
-		appmodel.problem_set(problem, CHANGED_WHILE_READ)
-		return false
-	}
-	environment_names(&out.environment, &result.items[0].env)
-	if len(result.keys) == 1 {
-		key_names(&out.variables, &result.keys[0].defaults)
-		key_names(&out.nodes, &result.keys[0].patches)
-	}
-	#partial switch why := r.store.runs(r.store.user, r.home, who, out, r.allocator); why {
-	case .None:
-	case .Not_Found:
-		out^ = {}
-		return true
-	case:
-		out^ = {}
-		appmodel.problem_set(problem, error_text(why))
-		return false
-	}
 	out.present = true
 	out.scope = want.scope
 	out.identity = want.identity
-	return true
+	environment_names(&out.environment, &view.environment)
+	key_names(&out.variables, &view.keys.defaults)
+	key_names(&out.nodes, &view.keys.patches)
+	// The view gives the runs in admission order.
+	out.total = len(view.history)
+	#reverse for &item in view.history {
+		if out.run_count == MAX_RUNS {break}
+		out.runs[out.run_count] = {
+			session  = item.record.session,
+			revision = item.record.revision,
+			phase    = item.record.phase,
+		}
+		out.run_count += 1
+	}
 }
 
 // The stop this publication offers: the newest run of the detail, while active.
@@ -307,27 +292,35 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 	// Stays false unless this read completes.
 	r.valid = false
 
-	if stale {
-		clear(&r.next)
-		if folder == .Ready {
-			for scope in ([2]instances.Scope{.User, .Project}) {
-				result := r.store.list(r.store.user, r.home, instances.text_string(&profile), scope, root, r.allocator)
-				added := append_rows(r, &result, problem)
-				release(&result)
-				if !added {return .Failed}
-				if stop != nil && appservice.signal_stopped(stop) {return .Unchanged}
-			}
-		}
+	clear(&r.next)
+	want := r.want
+	// lifetime: owns its items and history until the one release at return.
+	view: instances.View
+	defer instances.view_release(&view)
+	if folder == .Ready {
+		asked := instances.View_Want{set = want.set, scope = want.scope, identity = instances.text_string(&want.identity)}
+		view = r.store.view(r.store.user, r.home, instances.text_string(&profile), asked, root, r.allocator)
+		if !stage_view(r, &view, &want, &profile, problem) {return .Failed}
+		if stop != nil && appservice.signal_stopped(stop) {return .Unchanged}
+	}
+	// Detail of another image than the kept rows is not put beside them.
+	if !stale && !slice.equal(r.next[:], r.rows[:]) {
+		appmodel.problem_set(problem, CHANGED_WHILE_READ)
+		return .Failed
 	}
 	rows := r.next[:] if stale else r.rows[:]
 	// Equal rows of another folder are other rows: their keys must not carry over.
 	changed := stale && (!r.published || profile != r.profile || root != r.root || !slice.equal(rows, r.rows[:]))
 	wanted := find_wanted(r, rows, !changed)
+	if view.found != (wanted >= 0) || (view.found && view.selected != wanted) {
+		appmodel.problem_set(problem, CHANGED_WHILE_READ)
+		return .Failed
+	}
 	detail: Detail
-	if !read_detail(r, &rows[wanted] if wanted >= 0 else nil, &profile, root, &detail, problem) {return .Failed}
-	// Rows and detail are of one image of one folder: nothing is kept when either
-	// moved while the store was read. r.valid stays false, so the next poll reads again.
-	if stale || wanted >= 0 {
+	if view.found {detail_of(&view, &want, &detail)}
+	// Nothing is kept when the image or the folder moved while the store was read.
+	// r.valid stays false, so the next poll reads again.
+	if stale || folder == .Ready {
 		after, moved, moved_root := r.store.place(r.store.user, r.home, problem)
 		if after == .Refused {return .Failed}
 		if after != place || moved != image || moved_root != root {

@@ -34,6 +34,16 @@ Item :: struct {
 	revision: u64,
 }
 
+// A view that contradicts what was asked or what it lists.
+@(private = "file")
+Reply :: enum {
+	Good,
+	Wrong_Profile, // the last row is of another profile
+	Out_Of_Range, // found, past the rows
+	Other_Row, // found, at another row
+	Unfound, // listed, and said not to be
+}
+
 @(private = "file")
 Fake :: struct {
 	profile:          string,
@@ -44,22 +54,22 @@ Fake :: struct {
 	runs_error:       instances.Error,
 	remove_result:    instances.Error,
 	stop_code:        Code,
-	list_calls:       int,
-	show_calls:       int,
+	view_calls:       int,
 	remove_calls:     int,
 	stop_calls:       int,
 	removed_revision: u64,
 	stopped:          Run,
 	place_calls:      int,
-	swap_at_list:     int, // that list call finds another image; 0 none
-	swap_at_runs:     bool, // once: the image moves between show and runs
+	swap_at_view:     bool, // once: the image moves while it is read
 	root:             instances.Root_Pin, // the store folder under the path now
-	swap_root_at_list: int, // that list call finds another folder; 0 none
-	swap_root_at_runs: bool, // once: the folder moves before the history is read
+	swap_root_at_view: bool, // once: the folder moves before the view opens it
+	swap_root_after_view: bool, // once: the folder moves after the view was read
 	swap_root_after_runs: bool, // once: the folder moves after the history was read
-	show_revision:    u64, // Show answers this revision instead of the listed one; 0 none
-	show_workflow:    string, // and this workflow; "" none
-	show_profile:     string, // and this profile; "" none
+	// Image B, which one view reads and which is A again at the next look.
+	b_once:           bool,
+	items_b:          [dynamic]Item,
+	history_b:        [dynamic]Run, // newest first
+	reply:            Reply,
 	runs_calls:       int,
 	removed:          int, // instances really removed
 	stops_done:       int, // stops that reached the folder they were pinned to
@@ -100,37 +110,6 @@ instance_of :: proc(item: Item) -> instances.Instance {
 	}
 }
 
-@(private = "file")
-fake_list :: proc(user: rawptr, home, profile: string, scope: instances.Scope, root: instances.Root_Pin, a: mem.Allocator) -> (result: instances.Result) {
-	f := (^Fake)(user)
-	f.list_calls += 1
-	if f.list_calls == f.swap_at_list {f.image.inode += 1}
-	if f.list_calls == f.swap_root_at_list {f.root.inode += 1}
-	result.allocator = a
-	if root != f.root {
-		result.error = .Unsafe
-		return
-	}
-	count := 0
-	for item in f.items {
-		if item.profile == profile && item.scope == scope {count += 1}
-	}
-	if count == 0 {return}
-	items, err := make([]instances.Instance, count, a)
-	if err != nil {
-		result.error = .Resource
-		return
-	}
-	at := 0
-	for item in f.items {
-		if item.profile != profile || item.scope != scope {continue}
-		items[at] = instance_of(item)
-		at += 1
-	}
-	result.items = items
-	return
-}
-
 // The environment form of the store: name, NUL, value, NUL.
 @(private = "file")
 env_add :: proc(env: ^instances.Env, name, value: string) {
@@ -143,37 +122,79 @@ env_add :: proc(env: ^instances.Env, name, value: string) {
 	env.count += 1
 }
 
+// Both scopes of one image, user first, with the runs in admission order, as
+// instances.read_view gives them. The values are there so that a reader that
+// copied one would show it.
 @(private = "file")
-fake_show :: proc(user: rawptr, home: string, who: Who, a: mem.Allocator) -> (result: instances.Result) {
+fake_view :: proc(user: rawptr, home, profile: string, want: instances.View_Want, pin: instances.Root_Pin, a: mem.Allocator) -> (view: instances.View) {
 	f := (^Fake)(user)
-	f.show_calls += 1
-	result.allocator = a
-	if who.root != f.root {
-		result.error = .Unsafe
+	f.view_calls += 1
+	if f.swap_at_view {
+		f.swap_at_view = false
+		f.image.inode += 1
+	}
+	if f.swap_root_at_view {
+		f.swap_root_at_view = false
+		f.root.inode += 1
+	}
+	view.allocator = a
+	if pin != f.root {
+		view.error = .Unsafe
 		return
 	}
-	for item in f.items {
-		if item.profile != who.profile || item.scope != who.scope || item.identity != who.identity {continue}
-		items, err := make([]instances.Instance, 1, a)
-		keys, kerr := make([]instances.Item_Keys, 1, a)
-		if err != nil || kerr != nil {
-			delete(items, a)
-			delete(keys, a)
-			result.error = .Resource
+	if f.swap_root_after_view {
+		// Nothing below looks at the folder again.
+		f.swap_root_after_view = false
+		f.root.inode += 1
+	}
+	listed, history := f.items[:], f.history[:]
+	if f.b_once {
+		f.b_once = false
+		listed, history = f.items_b[:], f.history_b[:]
+	}
+	count := 0
+	for item in listed {
+		if item.profile == profile {count += 1}
+	}
+	if count == 0 {return}
+	items, err := make([]instances.Instance, count, a)
+	if err != nil {
+		view.error = .Resource
+		return
+	}
+	view.items = items
+	at := 0
+	for scope in ([2]instances.Scope{.User, .Project}) {
+		for item in listed {
+			if item.profile != profile || item.scope != scope {continue}
+			items[at] = instance_of(item)
+			if want.set && scope == want.scope && item.identity == want.identity {view.found, view.selected = true, at}
+			at += 1
+		}
+	}
+	if view.found {
+		env_add(&view.environment, "A", "secret-one")
+		env_add(&view.environment, "B", "secret-two")
+		view.keys.defaults.count = 1
+		view.keys.defaults.n[0] = u8(copy(view.keys.defaults.b[0][:], "limit"))
+		runs, rerr := make([]instances.Execution, len(history), a)
+		if rerr != nil {
+			instances.view_release(&view)
+			view.allocator, view.error = a, .Resource
 			return
 		}
-		items[0] = instance_of(item)
-		if f.show_revision != 0 {items[0].revision = f.show_revision}
-		if f.show_workflow != "" {items[0].binding.workflow = text_of(f.show_workflow)}
-		if f.show_profile != "" {items[0].profile = text_of(f.show_profile)}
-		env_add(&items[0].env, "A", "secret-one")
-		env_add(&items[0].env, "B", "secret-two")
-		keys[0].defaults.count = 1
-		keys[0].defaults.n[0] = u8(copy(keys[0].defaults.b[0][:], "limit"))
-		result.items, result.keys = items, keys
-		return
+		for run, i in history {
+			runs[len(history) - 1 - i].record = {session = run.session, revision = run.revision, phase = run.phase}
+		}
+		view.history = runs
 	}
-	result.error = .Not_Found
+	switch f.reply {
+	case .Good:
+	case .Wrong_Profile: items[count - 1].profile = text_of("work")
+	case .Out_Of_Range: view.found, view.selected = true, count
+	case .Other_Row: view.selected = (view.selected + 1) % count
+	case .Unfound: view.found = false
+	}
 	return
 }
 
@@ -181,15 +202,7 @@ fake_show :: proc(user: rawptr, home: string, who: Who, a: mem.Allocator) -> (re
 fake_runs :: proc(user: rawptr, home: string, who: Who, detail: ^Detail, a: mem.Allocator) -> instances.Error {
 	f := (^Fake)(user)
 	f.runs_calls += 1
-	if f.swap_at_runs {
-		f.swap_at_runs = false
-		f.image.inode += 1
-	}
 	detail.run_count, detail.total = 0, 0
-	if f.swap_root_at_runs {
-		f.swap_root_at_runs = false
-		f.root.inode += 1
-	}
 	if who.root != f.root {return .Unsafe}
 	if f.runs_error != .None {return f.runs_error}
 	for run in f.history {
@@ -239,8 +252,7 @@ store_of :: proc(f: ^Fake) -> Store {
 		user = f,
 		profile = fake_profile,
 		place = fake_place,
-		list = fake_list,
-		show = fake_show,
+		view = fake_view,
 		runs = fake_runs,
 		remove = fake_remove,
 		stop = fake_stop,
@@ -256,6 +268,8 @@ fake_make :: proc() -> Fake {
 fake_done :: proc(f: ^Fake) {
 	delete(f.items)
 	delete(f.history)
+	delete(f.items_b)
+	delete(f.history_b)
 }
 
 @(private = "file")
@@ -372,18 +386,19 @@ lists_both_scopes :: proc(t: ^testing.T) {
 
 	// A refused reader: nothing is read.
 	testing.expect_value(t, both_scopes(t, &f, {failing_proc, &refused}, context.temp_allocator), Listing.No_Reader)
-	testing.expect_value(t, f.list_calls, 0)
+	testing.expect_value(t, f.view_calls, 0)
 	testing.expect_value(t, len(tracking.allocation_map), 0)
 
-	// A refused first snapshot: the lists are read, and nothing depends on them.
+	// A refused first snapshot: the view is read, and nothing depends on them.
 	testing.expect_value(t, both_scopes(t, &f, {failing_proc, &memory}, {failing_proc, &refused}), Listing.Not_Published)
-	testing.expect_value(t, f.list_calls, 2)
-	testing.expect_value(t, f.show_calls + f.remove_calls + f.stop_calls, 0)
+	testing.expect_value(t, f.view_calls, 1)
+	testing.expect_value(t, f.runs_calls + f.remove_calls + f.stop_calls, 0)
 	testing.expect_value(t, len(tracking.allocation_map), 0)
 
 	testing.expect_value(t, both_scopes(t, &f, {failing_proc, &memory}, context.temp_allocator), Listing.Ok)
-	testing.expect_value(t, f.list_calls, 4)
+	testing.expect_value(t, f.view_calls, 2)
 	testing.expect_value(t, len(tracking.allocation_map), 0)
+	testing.expect_value(t, len(tracking.bad_free_array), 0)
 }
 
 @(test)
@@ -396,10 +411,10 @@ image_read_on_change :: proc(t: ^testing.T) {
 	defer reader_close(r)
 	if _, listed := must_publish(t, r, 1); !listed {return}
 	for _ in 0 ..< 9 {testing.expect_value(t, read(r).status, appmodel.Read_Status.Unchanged)}
-	testing.expect_value(t, f.list_calls, 2) // one per scope
+	testing.expect_value(t, f.view_calls, 1) // both scopes at once
 	f.image.size += 1
 	read(r)
-	testing.expect_value(t, f.list_calls, 4)
+	testing.expect_value(t, f.view_calls, 2)
 }
 
 @(test)
@@ -415,10 +430,10 @@ read_across_images_is_refused :: proc(t: ^testing.T) {
 	if _, listed := must_publish(t, r, 2); !listed {return}
 	image := r.image
 
-	// Replaced between the two scopes: nothing is published or kept.
+	// Replaced while it was read: nothing is published or kept.
 	if !testing.expect(t, add(&f, "beta")) {return}
 	f.image.size += 1
-	f.swap_at_list = f.list_calls + 2
+	f.swap_at_view = true
 	refused := read(r)
 	testing.expect_value(t, refused.status, appmodel.Read_Status.Failed)
 	testing.expect_value(t, appmodel.problem_text(&refused.problem), CHANGED)
@@ -430,10 +445,10 @@ read_across_images_is_refused :: proc(t: ^testing.T) {
 	if !recovered {return}
 	testing.expect_value(t, got.stamp, u64(2))
 
-	// Replaced between Show and runs: no detail of the old image.
+	// Replaced while the selection was read: no detail of the old image.
 	testing.expect_value(t, act(r, VERB_SHOW, screenfence.key_make(2, 0)), Code.Done)
 	image = r.image
-	f.swap_at_runs = true
+	f.swap_at_view = true
 	refused = read(r)
 	testing.expect_value(t, refused.status, appmodel.Read_Status.Failed)
 	testing.expect_value(t, appmodel.problem_text(&refused.problem), CHANGED)
@@ -447,21 +462,17 @@ read_across_images_is_refused :: proc(t: ^testing.T) {
 	testing.expect(t, shown.detail.present)
 	testing.expect_value(t, string_of(&shown.detail.identity), "alpha")
 
-	// Another folder under the path while it is read: between the scopes, before
-	// the history and after it. Nothing is published and the stamp stays.
-	for swap in 0 ..< 3 {
+	// Another folder under the path: before the view opens it, and after it was
+	// read. Nothing is published and the stamp stays.
+	for swap in 0 ..< 2 {
 		f.image.size += 1
-		switch swap {
-		case 0: f.swap_root_at_list = f.list_calls + 2
-		case 1: f.swap_root_at_runs = true
-		case 2: f.swap_root_after_runs = true
-		}
+		if swap == 0 {f.swap_root_at_view = true} else {f.swap_root_after_view = true}
 		root, stamp := r.root, r.stamp
 		refused = read(r)
 		testing.expect_value(t, refused.status, appmodel.Read_Status.Failed)
-		// The list and the history are refused by the pin, which says nothing
-		// about the mode. The last swap is found by the second look at the folder.
-		told := CHANGED if swap == 2 else "The instances folder changed or is not safe to use."
+		// The view is refused by the pin, which says nothing about the mode. The
+		// later swap is found by the second look at the folder.
+		told := CHANGED if swap == 1 else "The instances folder changed or is not safe to use."
 		testing.expect_value(t, appmodel.problem_text(&refused.problem), told)
 		testing.expect(t, refused.data == nil)
 		testing.expect_value(t, r.stamp, stamp)
@@ -473,41 +484,91 @@ read_across_images_is_refused :: proc(t: ^testing.T) {
 		testing.expect(t, r.root == f.root)
 	}
 
-	// Equal stamps do not make Show of the row's revision: a contradiction with
-	// the listed row publishes nothing and reads no history.
+	// A view that contradicts the profile or the request publishes nothing and
+	// keeps the publication, its row stamp and its Stop key.
 	if !testing.expect(t, add_run(&f, Run{session = 3, revision = 1, phase = .Running})) {return}
 	f.image.size += 1
 	if _, running := must_publish(t, r, 3); !running {return}
 	testing.expect(t, r.stop != 0)
-	for field in 0 ..< 3 {
-		f.show_revision = 9 if field == 0 else 0
-		f.show_workflow = "weekly" if field == 1 else ""
-		f.show_profile = "work" if field == 2 else ""
+	for reply in ([?]Reply{.Wrong_Profile, .Out_Of_Range, .Other_Row, .Unfound}) {
+		f.reply = reply
 		root, stamp, stop, stops, image_before := r.root, r.stamp, r.stop, r.stops, r.image
-		runs := f.runs_calls
 		refused = read(r, full = true)
 		testing.expect_value(t, refused.status, appmodel.Read_Status.Failed)
 		testing.expect_value(t, appmodel.problem_text(&refused.problem), CHANGED)
 		testing.expect(t, refused.data == nil)
-		testing.expect_value(t, f.runs_calls, runs)
 		testing.expect_value(t, r.stamp, stamp)
 		testing.expect_value(t, r.stop, stop)
 		testing.expect_value(t, r.stops, stops)
 		testing.expect(t, r.root == root && r.image == image_before && len(r.rows) == 3 && !r.valid)
-		// The next read, with Show in agreement, reads again and finds what was kept.
-		f.show_revision, f.show_workflow, f.show_profile = 0, "", ""
-		lists := f.list_calls
+		// The next read, with a good view, reads again and finds what was kept.
+		f.reply = .Good
+		views := f.view_calls
 		testing.expect_value(t, read(r).status, appmodel.Read_Status.Unchanged)
-		testing.expect_value(t, f.list_calls, lists + 2)
+		testing.expect_value(t, f.view_calls, views + 1)
 		testing.expect(t, r.valid && r.detail_done)
 		testing.expect_value(t, r.stop, stop)
 	}
+	// No read asks for runs apart from its view.
+	testing.expect_value(t, f.runs_calls, 0)
 
 	// An idle read looks at the image once and reads nothing.
-	places, lists := f.place_calls, f.list_calls
+	places, views := f.place_calls, f.view_calls
 	testing.expect_value(t, read(r).status, appmodel.Read_Status.Unchanged)
 	testing.expect_value(t, f.place_calls, places + 1)
-	testing.expect_value(t, f.list_calls, lists)
+	testing.expect_value(t, f.view_calls, views)
+
+	images_restored_between_probes(t)
+}
+
+// Image B is there only while one view reads it, so both looks at the file are
+// equal. A publication is of one image whole, or nothing is published.
+@(private = "file")
+images_restored_between_probes :: proc(t: ^testing.T) {
+	CHANGED :: "The instances changed while they were read."
+	f := fake_make()
+	defer fake_done(&f)
+	if !testing.expect(t, add(&f, "alpha")) {return}
+	if !testing.expect(t, add(&f, "team", .Project)) {return}
+	if !testing.expect(t, add_run(&f, Run{session = 3, revision = 1, phase = .Running})) {return}
+	n, err := append(&f.items_b,
+		Item{profile = "default", scope = .User, identity = "alpha", name = "alpha", workflow = "daily", revision = 1},
+		Item{profile = "default", scope = .Project, identity = "team", name = "team-b", workflow = "daily", revision = 1},
+	)
+	if !testing.expect(t, err == nil && n == 2) {return}
+	m, herr := append(&f.history_b, Run{session = 9, revision = 1, phase = .Running})
+	if !testing.expect(t, herr == nil && m == 1) {return}
+	r, ok := opened(t, &f)
+	if !ok {return}
+	defer reader_close(r)
+	if _, listed := must_publish(t, r, 2); !listed {return}
+
+	// Only the selection changes: B's detail is not put beside A's rows.
+	testing.expect_value(t, act(r, VERB_SHOW, screenfence.key_make(1, 1)), Code.Done)
+	f.b_once = true
+	views := f.view_calls
+	refused := read(r)
+	testing.expect_value(t, f.view_calls, views + 1)
+	testing.expect_value(t, refused.status, appmodel.Read_Status.Failed)
+	testing.expect_value(t, appmodel.problem_text(&refused.problem), CHANGED)
+	testing.expect(t, refused.data == nil && !r.detail.present && r.stop == 0 && r.stamp == 1)
+	got, recovered := must_publish(t, r, 2)
+	if !recovered {return}
+	testing.expect_value(t, string_of(&got.rows[1].name), "team")
+	if !testing.expect_value(t, got.detail.run_count, 1) {return}
+	testing.expect_value(t, got.detail.runs[0].session, u64(3))
+
+	// A whole refresh takes rows and runs of B together.
+	f.b_once = true
+	views = f.view_calls
+	whole := read(r, full = true)
+	testing.expect_value(t, f.view_calls, views + 1)
+	testing.expect_value(t, whole.status, appmodel.Read_Status.Published)
+	if !testing.expect(t, whole.data != nil) {return}
+	if !testing.expect_value(t, len(whole.data.rows), 2) {return}
+	testing.expect_value(t, string_of(&whole.data.rows[1].name), "team-b")
+	if !testing.expect_value(t, whole.data.detail.run_count, 1) {return}
+	testing.expect_value(t, whole.data.detail.runs[0].session, u64(9))
 }
 
 @(test)
@@ -521,7 +582,7 @@ absent_and_refused :: proc(t: ^testing.T) {
 	got, listed := must_publish(t, r, 0)
 	if !listed {return}
 	testing.expect_value(t, got.folder, Folder.Absent)
-	testing.expect_value(t, f.list_calls, 0)
+	testing.expect_value(t, f.view_calls, 0)
 	f.place = .Refused
 	refused := read(r)
 	testing.expect_value(t, refused.status, appmodel.Read_Status.Failed)
@@ -569,6 +630,8 @@ detail_follows_request :: proc(t: ^testing.T) {
 	testing.expect_value(t, act(r, VERB_SHOW, screenfence.key_make(1, 0)), Code.Done)
 	got, shown := must_publish(t, r, 1)
 	if !shown {return}
+	testing.expect_value(t, f.view_calls, 2) // one for the selection
+	testing.expect_value(t, f.runs_calls, 0)
 	testing.expect_value(t, got.stamp, u64(1))
 	detail := &got.detail
 	testing.expect(t, detail.present)
@@ -777,9 +840,9 @@ remove_needs_runs :: proc(t: ^testing.T) {
 		f.runs_error = c.why
 		testing.expect_value(t, act(r, VERB_REMOVE, screenfence.key_make(1, 0)), c.code)
 		testing.expect_value(t, f.remove_calls, 0)
-		calls := f.list_calls
+		calls := f.view_calls
 		read(r)
-		testing.expect_value(t, f.list_calls, calls + 2)
+		testing.expect_value(t, f.view_calls, calls + 1)
 	}
 	f.runs_error = .None
 	testing.expect_value(t, act(r, VERB_REMOVE, screenfence.key_make(1, 0)), Code.Done)
@@ -1495,10 +1558,19 @@ native_stop_case :: proc(user: rawptr, home: string) {
 	if !testing.expect_value(t, place, Place.Ready) {return}
 	if !testing.expect(t, pin.inode != 0) {return}
 	who := Who{profile = "default", scope = .User, identity = "nightly", root = pin}
-	listed := store.list(store.user, home, "default", .User, pin, context.allocator)
-	rows := len(listed.items)
-	instances.result_release(&listed)
-	if !testing.expect_value(t, rows, 1) {return}
+	listed := store.view(store.user, home, "default", {set = true, scope = .User, identity = "nightly"}, pin, context.allocator)
+	listed_error, rows, found, selected, history := listed.error, len(listed.items), listed.found, listed.selected, len(listed.history)
+	shown_session: u64
+	if history == 1 {shown_session = listed.history[0].record.session}
+	instances.view_release(&listed)
+	if !testing.expect_value(t, listed_error, instances.Error.None) {return}
+	testing.expect_value(t, rows, 1)
+	testing.expect(t, found && selected == 0)
+	testing.expect_value(t, history, 1)
+	testing.expect_value(t, shown_session, session)
+	unwanted := store.view(store.user, home, "default", {set = true, scope = .User, identity = "nobody"}, pin, context.allocator)
+	testing.expect(t, unwanted.error == .None && len(unwanted.items) == 1 && !unwanted.found && len(unwanted.history) == 0)
+	instances.view_release(&unwanted)
 	detail: Detail
 	if !testing.expect_value(t, store.runs(store.user, home, who, &detail, context.allocator), instances.Error.None) {return}
 	if !testing.expect_value(t, detail.run_count, 1) {return}
@@ -1539,12 +1611,14 @@ native_stop_case :: proc(user: rawptr, home: string) {
 	if !testing.expect(t, len(run_folder) < len(run_path), "the run folder has no path") {return}
 	testing.expect(t, shown_absent(entry_lookup, run_folder, context.temp_allocator), "a run folder before Stop")
 
-	refused_list := store.list(store.user, home, "default", .User, pin, context.allocator)
-	testing.expect_value(t, refused_list.error, instances.Error.Unsafe)
-	instances.result_release(&refused_list)
-	refused_show := store.show(store.user, home, who, context.allocator)
-	testing.expect_value(t, refused_show.error, instances.Error.Unsafe)
-	instances.result_release(&refused_show)
+	refused_view := store.view(store.user, home, "default", {set = true, scope = .User, identity = "nightly"}, pin, context.allocator)
+	testing.expect_value(t, refused_view.error, instances.Error.Unsafe)
+	testing.expect(t, len(refused_view.items) == 0 && len(refused_view.history) == 0 && !refused_view.found)
+	instances.view_release(&refused_view)
+	// A zero pin is filled by no read.
+	blind := store.view(store.user, home, "default", {}, {}, context.allocator)
+	testing.expect_value(t, blind.error, instances.Error.Unsafe)
+	instances.view_release(&blind)
 	unread: Detail
 	testing.expect_value(t, store.runs(store.user, home, who, &unread, context.allocator), instances.Error.Unsafe)
 	testing.expect_value(t, unread.run_count, 0)
@@ -2157,10 +2231,10 @@ failed_reads_are_told :: proc(t: ^testing.T) {
 
 	// Recovery with the same rows publishes nothing and still clears it.
 	f.place = .Ready
-	lists := f.list_calls
+	views := f.view_calls
 	if !fed(t, &r, .Unchanged) {return}
 	draw(t, &r)
-	testing.expect_value(t, f.list_calls, lists + 2)
+	testing.expect_value(t, f.view_calls, views + 1)
 	testing.expect(t, !health.failed)
 	testing.expect(t, r.sh.model.current[0] == held && held.revision == revision)
 	testing.expect(t, !drawn(&r, PRIVATE_FOLDER) && drawn(&r, "alpha runs daily"))
@@ -2245,7 +2319,7 @@ refused_detail_is_asked_again :: proc(t: ^testing.T) {
 	if !fed(t, &r, .Published) || !testing.expect(t, detail_is(&r, "beta")) {return}
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "beta runs daily"))
-	testing.expect_value(t, f.show_calls, 1)
+	testing.expect_value(t, f.view_calls, 2) // the rows, then the selection
 	r.sh.dirty = true
 	draw(t, &r)
 	testing.expect_value(t, r.hub.queued, 0)
@@ -2383,7 +2457,7 @@ refused_setup_stops :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.hub.outcome_count, int(shows))
 		testing.expect_value(t, r.hub.queued, 0)
 		testing.expect_value(t, r.hub.running, 0)
-		testing.expect_value(t, f.show_calls, 0)
+		testing.expect_value(t, f.view_calls, refused - 1)
 		testing.expect_value(t, f.remove_calls + f.stop_calls, 0)
 	}
 	// An empty queue gives no action to run or finish.
@@ -2458,16 +2532,24 @@ allocation_failures :: proc(t: ^testing.T) {
 	defer fake_done(&f)
 	if !testing.expect(t, add(&f, "alpha")) {return}
 	if !testing.expect(t, add(&f, "team", .Project)) {return}
+	if !testing.expect(t, add_run(&f, Run{session = 3, revision = 1, phase = .Completed})) {return}
 	drafts: virtual.Arena
 	testing.expect(t, virtual.arena_init_growing(&drafts) == nil)
 	defer virtual.arena_destroy(&drafts)
 	finished := false
 	for limit in 0 ..< 64 {
 		budget := Budget{left = limit}
-		memory := Failing{budget = &budget, backing = context.allocator}
+		// lifetime: outlives the reader, which is closed before the next turn.
+		tracking: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&tracking, context.allocator)
+		defer mem.tracking_allocator_destroy(&tracking)
+		memory := Failing{budget = &budget, backing = mem.tracking_allocator(&tracking)}
 		draft_memory := Failing{budget = &budget, backing = virtual.arena_allocator(&drafts)}
 		r, ok := reader_open(store_of(&f), "/home", {failing_proc, &memory})
-		if !ok {continue}
+		if !ok {
+			testing.expect_value(t, len(tracking.allocation_map), 0)
+			continue
+		}
 		draft := appmodel.Draft{allocator = {failing_proc, &draft_memory}}
 		problem: appmodel.Problem
 		status := reader_read(r, false, nil, &draft, &problem)
@@ -2482,6 +2564,9 @@ allocation_failures :: proc(t: ^testing.T) {
 		}
 		done := !budget.failed
 		reader_close(r)
+		// Every view and the reader were released, once each.
+		testing.expect_value(t, len(tracking.allocation_map), 0)
+		testing.expect_value(t, len(tracking.bad_free_array), 0)
 		free_all(virtual.arena_allocator(&drafts))
 		if done {
 			finished = true
