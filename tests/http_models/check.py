@@ -209,27 +209,34 @@ def run_tests(binary, names):
 # ---- what a test run, a simulation and a witness say ----------------------------
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-SUMMARY = re.compile(r"Finished (\d+) tests? in \S+\. (.+)")
+SUMMARY = re.compile(r"Finished (\d+) (tests?) in \S+\. (.+)")
 FAILED_ROW = re.compile(r"(\S+)[ \t]*\t(.*)")
-# A crash, a leak, a timeout or a failed setup is no verdict about a rule.
-NOT_A_VERDICT = ("setup:", "Memory failure", "Caught signal", "trapped, which ends", "has been running for")
+# A crash, a leak, a timeout, a failed setup or a selection the runner did not
+# run whole is no verdict about a rule, whatever the summary says.
+NOT_A_VERDICT = ("setup:", "Memory failure", "Caught signal", "trapped, which ends", "has been running for",
+                 "No test found for the name:", "No tests to run.", "No test names specified",
+                 "Unknown argument encountered")
 # Reasons of a failed test that is no assertion of it.
 NOT_AN_ASSERTION = ("Signal caught", "Test timed out", "returned without the assertion")
 
 
 def verdict_of(out):
     """(number finished, verdict, failure rows) of the one complete summary of a
-    run, or None: without one, with a further or cut off summary line, or with a
-    row that does not follow it."""
-    lines = [line.rstrip() for line in ANSI.sub("", out).split("\n")]
+    run, or None: without one, with a further or cut off summary line, with a row
+    that does not follow it, with a noun that does not fit its number, or with a
+    fault the runner reported."""
+    text = ANSI.sub("", out)
+    if any(mark in text for mark in NOT_A_VERDICT):
+        return None
+    lines = [line.rstrip() for line in text.split("\n")]
     finished = [at for at, line in enumerate(lines) if line.startswith("Finished")]
     rows = [at for at, line in enumerate(lines) if line.startswith(" - ")]
     if len(finished) != 1 or any(at < finished[0] for at in rows):
         return None
     found = SUMMARY.fullmatch(lines[finished[0]])
-    if not found:
+    if not found or (found[2] == "test") != (int(found[1]) == 1):
         return None
-    return int(found[1]), found[2], [lines[at][3:] for at in rows]
+    return int(found[1]), found[3], [lines[at][3:] for at in rows]
 
 
 def tests_passed(code, out, count):
@@ -247,8 +254,7 @@ def test_failed(code, out, test):
         return False
     row = FAILED_ROW.fullmatch(found[2][0])
     return (row is not None and row[1] == test and row[2].strip() != ""
-            and not any(mark in row[2] for mark in NOT_AN_ASSERTION)
-            and not any(mark in ANSI.sub("", out) for mark in NOT_A_VERDICT))
+            and not any(mark in row[2] for mark in NOT_AN_ASSERTION))
 
 
 def violated(code, out):
@@ -288,6 +294,18 @@ def verdict_controls():
                              (0, " - p.a      \texpected 1\n" + two, 2), (0, two + "Finished 1 test", 2),
                              (0, "Finished 1 test\n" + two, 2)):
         expect(not tests_passed(code, out, count), f"verdict control: a run was accepted: {code} {count} {out!r}")
+
+    # Beside each accepted run: a selected test that was not there, a leak, and
+    # the other noun. Colours alone change nothing.
+    single = summary(1, "The test was successful.")
+    faults = ('No test found for the name: "p.c"\n', "Memory failure in `p.a` with 1 leak and 0 bad frees.\n")
+    accepted = ((one, lambda out: test_failed(1, out, "p.a"), ("1 test ", "1 tests ")),
+                (single, lambda out: tests_passed(0, out, 1), ("1 test ", "1 tests ")),
+                (two, lambda out: tests_passed(0, out, 2), ("2 tests ", "2 test ")))
+    for out, accepts, (noun, wrong) in accepted:
+        expect(accepts("\x1b[32m" + out + "\x1b[0m"), f"verdict control: a coloured run was refused: {out!r}")
+        for spoiled in (*(fault + out for fault in faults), out.replace(noun, wrong)):
+            expect(spoiled != out and not accepts(spoiled), f"verdict control: accepted {spoiled!r}")
 
     real = "[violation] Found an issue (45ms).\nerror: Invariant violated\n"
     expect(violated(1, real), "verdict control: a violation was refused")
@@ -1046,6 +1064,41 @@ class DoubleChild:
         self.calls.append(("wait", timeout))
         raise subprocess.TimeoutExpired("noko", timeout)
 
+    def send_signal(self, number):
+        self.calls.append(("signal", number))
+
+
+class PlayedChild(DoubleChild):
+    """A child during whose run `play` happens. `exited` has ended before it."""
+
+    def __init__(self, play, code, out=b"", err=b"", exited=False):
+        super().__init__(code, out, err)
+        self.play = play
+        if exited:
+            self.returncode = code
+
+    def communicate(self, stdin=None, timeout=None):
+        self.play()
+        return super().communicate(stdin, timeout)
+
+
+class DoubleConn:
+    """A connection for a server's script; `broken` names the calls that fail."""
+
+    def __init__(self, broken=()):
+        self.broken = broken
+
+    def sendall(self, data):
+        if "send" in self.broken:
+            raise BrokenPipeError("injected send")
+
+    def shutdown(self, how):
+        if "cut" in self.broken:
+            raise OSError("injected cut")
+
+    def recv(self, size):
+        return b""
+
 
 # A usable listing without a helper of the doubles.
 SYNTHETIC_TABLE = "    1 /sbin/launchd\n"
@@ -1129,6 +1182,7 @@ def process_controls(real):
                     expect(isinstance(raised, KeyShown) and form.decode() not in str(raised),
                            f"process control: a key split at {cut} was not refused safely")
     exit_controls(env, listings)
+    request_controls(env)
     listing_controls()
     no_head_controls(real)
     for code, left, passes in ((2, KEY.encode(), True), (0, KEY.encode(), False), (2, b"x" * len(KEY), False)):
@@ -1197,18 +1251,30 @@ def no_head_controls(real):
 
 class Fake:
     """An Env whose server has already seen `requests` and `connections`, and
-    whose noko is a double that ends with `code`."""
+    whose noko is a double that ends with `code`. With `conn` the server's script
+    runs on it for each request while that noko runs."""
 
-    def __init__(self, env, code, connections, requests, out=b""):
-        self.env, self.code, self.out = env, code, out
-        self.observed = types.SimpleNamespace(port=1, connections=connections, requests=[None] * requests)
+    def __init__(self, env, code, connections, requests, out=b"", err=b"", conn=None, exited=False):
+        self.env, self.code, self.out, self.err = env, code, out, err
+        self.conn, self.exited, self.script = conn, exited, None
+        self.observed = types.SimpleNamespace(port=1, connections=connections, requests=list(requests))
 
     @contextmanager
-    def server(self, *_, **__):
+    def server(self, provider, script, *_, **__):
+        self.script = script
         yield self.observed
 
+    def play(self):
+        if self.conn is None:
+            return
+        for index, request in enumerate(self.observed.requests, 1):
+            try:
+                self.script(self.observed, self.conn, request, index)
+            except OSError:
+                pass  # the script stopped where its connection failed
+
     def child(self, argv, **_):
-        return DoubleChild(code=self.code, out=self.out)
+        return PlayedChild(self.play, self.code, self.out, self.err, self.exited)
 
     def ai_run(self, binary, provider, server, extra=(), **kw):
         return self.env.ai_run(binary, provider, server, extra, spawn=self.child, **kw)
@@ -1217,25 +1283,107 @@ class Fake:
         return self.env.workflow(binary, server, plan, extra, spawn=self.child, **kw)
 
 
+def expected_post():
+    return {"method": "POST", "target": PROVIDERS["openai"][2], "body": b'{"input":"FIRST-ANSWER"}'}
+
+
 def exit_controls(env, listings):
     """Otherwise correct outputs with a signalled noko after a 429, after the 64th
     request and after a revocation are refused; a handled exit is not."""
     binary = "/nonexistent/noko"
-    rows = (("429", lambda fake: check_status(binary, fake, 429), 1, 1, 1),
-            ("limit", lambda fake: check_attempt_limit(binary, fake), 1, 64, 1),
-            ("revoke", lambda fake: check_workflow_revoke(binary, fake), 1, 1, 1),
-            ("sigint exit", lambda fake: check_status(binary, fake, 429), 1, 1, 130))
-    for name, drive, connections, requests, handled in rows:
+    rows = (("429", lambda fake: check_status(binary, fake, 429), 1, 1, 1, None),
+            ("limit", lambda fake: check_attempt_limit(binary, fake), 1, 64, 1, None),
+            ("revoke", lambda fake: check_workflow_revoke(binary, fake), 1, 1, 1, DoubleConn()),
+            ("sigint exit", lambda fake: check_status(binary, fake, 429), 1, 1, 130, None))
+    for name, drive, connections, count, handled, conn in rows:
+        requests = [expected_post()] * count
         before, listed = len(FAILURES), len(listings)
-        drive(Fake(env, handled, connections, requests))
+        drive(Fake(env, handled, connections, requests, conn=conn))
         expect(len(FAILURES) == before, f"exit control {name}: a handled exit was refused")
         try:
-            drive(Fake(env, -9, connections, requests))
+            drive(Fake(env, -9, connections, requests, conn=conn))
         except Signalled:
             pass
         else:
             fail(f"exit control {name}: a signalled noko was judged")
         expect(len(listings) == listed + 2, f"exit control {name}: {len(listings) - listed} synthetic listings")
+
+
+def request_controls(env):
+    """Each check that counts requests, over a synthetic server and noko: only the
+    POSTs to the configured target pass, an interrupted reply needs its one
+    completed send and then its one trigger, and a refusal repeats no request
+    value."""
+    binary = "/nonexistent/noko"
+    post = expected_post()
+    wrong = (("a GET", {**post, "method": "GET"}), ("no method", {"target": post["target"], "body": post["body"]}),
+             ("no target", {"method": "POST", "body": post["body"]}),
+             ("another target", {**post, "target": "/v1/elsewhere"}))
+
+    def failures(check, requests, code, out=b"", err=b"", **options):
+        found = []
+        fake = Fake(env, code, 1, requests, out, err, **{k: v for k, v in options.items() if k != "write"})
+        extra = {"write": options["write"]} if "write" in options else {}
+        check(binary, fake, report=lambda ok, message: ok or found.append(message), **extra)
+        return found
+
+    markers = [form.decode() for form in (KEY.encode(), base64.b64encode(KEY.encode()),
+                                          base64.b64encode((KEY + ":").encode()))]
+
+    def silent(label, found):
+        # The label and no message: a failing control must not show a marker either.
+        expect(found and not any(marker in message for marker in markers for message in found),
+               f"request control {label}: not refused, or a diagnostic repeats a request value")
+
+    status = lambda binary, fake, report: check_status(binary, fake, 429, report)
+    counted = (("status", status, 1, 1, b""), ("chain", check_chain, 2, 0, b"SECOND-ANSWER\n"),
+               ("fanout", check_fanout, 2, 0, b""), ("limit", check_attempt_limit, 64, 1, b""))
+    for name, check, count, code, out in counted:
+        good = [post] * count
+        found = failures(check, good, code, out)
+        expect(not found, f"request control {name}: the POSTs were refused: {found}")
+        for label, changed in wrong:
+            expect(failures(check, good[:-1] + [changed], code, out), f"request control {name}: accepted {label}")
+        for number, marker in enumerate(markers):
+            leaking = {**post, "target": "/v1/" + marker}
+            silent(f"{name} marker {number}", failures(check, good[:-1] + [leaking], code, out))
+
+    # (name, check, exit, standard error, how its trigger is made to fail)
+    interrupted = (("cut", check_cut, 1, b"unknown_outcome=true", {"conn": DoubleConn(("cut",))}),
+                   ("revoke", check_revoke, 3, b"", {"conn": DoubleConn(), "write": lambda fd, data: 0}),
+                   ("sigint", check_workflow_signal, 130, b"", {"conn": DoubleConn(), "exited": True}),
+                   ("workflow revoke", check_workflow_revoke, 1, b"",
+                    {"conn": DoubleConn(), "write": lambda fd, data: 0}))
+    for name, check, code, err, untriggered in interrupted:
+        sound = {"conn": DoubleConn()}
+        found = failures(check, [post], code, err=err, **sound)
+        expect(not found, f"request control {name}: an interrupted reply was refused: {found}")
+        rows = [(label, [changed], sound) for label, changed in wrong]
+        rows += [("a connection alone", [], sound), ("no send", [post], {"conn": DoubleConn(("send",))}),
+                 ("a failed trigger", [post], untriggered), ("a second action", [post, post], sound)]
+        for label, requests, options in rows:
+            expect(failures(check, requests, code, err=err, **options), f"request control {name}: accepted {label}")
+        for number, marker in enumerate(markers):
+            leaking = {**post, "target": "/v1/" + marker}
+            silent(f"{name} marker {number}", failures(check, [leaking], code, err=err, **sound))
+
+    for provider, (authority, _, target, header) in PROVIDERS.items():
+        headers = {"host": authority, header: key_header(provider)}
+        good = {"method": "POST", "target": target, "headers": headers,
+                "body": json.dumps({"input": PROMPT}).encode()}
+
+        def check(binary, fake, report, provider=provider):
+            check_provider(binary, fake, provider, False, report)
+
+        answered = (0, b"ANSWER\n", b"dials=1 ")
+        found = failures(check, [good], *answered)
+        expect(not found, f"request control {provider}: the genuine request was refused: {found}")
+        for number, marker in enumerate(markers):
+            wrong_value = "x" + marker
+            for label, changed in (("method", {"method": wrong_value}), ("target", {"target": wrong_value}),
+                                   ("host", {"headers": {**headers, "host": wrong_value}}),
+                                   ("authentication", {"headers": {**headers, header: wrong_value}})):
+                silent(f"{provider} {label} marker {number}", failures(check, [{**good, **changed}], *answered))
 
 
 class Env:
@@ -1405,30 +1553,29 @@ FANOUT_PLAN = json.dumps({
 })
 
 
-def check_provider(binary, env, provider, usage):
+def key_header(provider):
+    """The value of the authentication header that carries KEY to the provider."""
+    if provider == "cursor-api":
+        return "Basic " + base64.b64encode((KEY + ":").encode()).decode()
+    return f"Bearer {KEY}" if PROVIDERS[provider][3] == "authorization" else KEY
+
+
+def check_provider(binary, env, provider, usage, report=expect):
     authority, _, target, header = PROVIDERS[provider]
     with env.server(provider, answering(provider, "ANSWER")) as server:
         done = env.ai_run(binary, provider, server, ["--usage"] if usage else [])
     tag = f"{provider} usage={usage}"
     err = done.stderr.decode("utf-8", "replace")
-    expect(done.returncode == 0 and done.stdout == b"ANSWER\n", f"{tag}: exit {done.returncode} {done.stdout!r} {err[-600:]}")
-    expect(server.connections == 1 and len(server.requests) == 1, f"{tag}: {server.connections} connections")
-    expect("dials=1 " in err, f"{tag}: status line {err[-600:]}")
+    report(done.returncode == 0 and done.stdout == b"ANSWER\n", f"{tag}: exit {done.returncode} {done.stdout!r} {err[-600:]}")
+    report(server.connections == 1, f"{tag}: {server.connections} connections")
+    report("dials=1 " in err, f"{tag}: status line {err[-600:]}")
     if usage:
         counts = "input=? output=?" if provider == "cursor-api" else "input=3 output=2"
-        expect(counts in err, f"{tag}: usage line {err[-600:]}")
-    if not server.requests:
-        return
-    request = server.requests[0]
-    headers = request["headers"]
-    expect(request["method"] == "POST" and request["target"] == target, f"{tag}: {request['method']} {request['target']}")
-    expect(headers.get("host") == authority, f"{tag}: host {headers.get('host')}")
-    if provider == "cursor-api":
-        value = "Basic " + base64.b64encode((KEY + ":").encode()).decode()
-    else:
-        value = f"Bearer {KEY}" if header == "authorization" else KEY
-    expect(headers.get(header) == value, f"{tag}: authentication header")
-    expect(PROMPT in HTTP_TURNS.strings_of(json.loads(request["body"])), f"{tag}: the prompt is not in the body")
+        report(counts in err, f"{tag}: usage line {err[-600:]}")
+    posts(server.requests, 1, tag, report, target, (("host", authority), (header, key_header(provider))))
+    if server.requests:
+        report(PROMPT in HTTP_TURNS.strings_of(json.loads(server.requests[0]["body"])),
+               f"{tag}: the prompt is not in the body")
 
 
 def check_certificate(binary, env, leaf):
@@ -1440,26 +1587,56 @@ def check_certificate(binary, env, leaf):
     expect("writes=0 " in err and "possible_write=false" in err, f"{leaf}: facts {err[-600:]}")
 
 
-def check_status(binary, env, status):
+def request_faults(requests, count, target, headers=()):
+    """Fixed names and numbers for what differs from `count` POSTs to target that
+    carry headers. No value of a request is in them: a wrong one can hold the key."""
+    faults = [] if len(requests) == count else ["count"]
+    for number, request in enumerate(requests, 1):
+        fields = [("method", request.get("method"), "POST"), ("target", request.get("target"), target)]
+        fields += [(f"{name} header", request.get("headers", {}).get(name), value) for name, value in headers]
+        faults += [f"request {number}: {name}" for name, got, want in fields if got != want]
+    return faults
+
+
+def posts(requests, count, tag, report=expect, target=PROVIDERS["openai"][2], headers=()):
+    """Exactly `count` requests, each a POST to target with headers."""
+    faults = request_faults(requests, count, target, headers)
+    report(not faults, f"{tag}: {len(requests)} requests, want {count}, {len(faults)} faults {faults[:3]}")
+
+
+def interrupted_verdict(tag, requests, events, trigger, report=expect):
+    """One POST, a partial reply that was sent whole and then the one trigger."""
+    posts(requests, 1, tag, report)
+    report(events == ["partial", trigger], f"{tag}: not one interruption inside the reply: {events}")
+
+
+def check_status(binary, env, status, report=expect):
     def script(server, conn, request, index):
         extra = ["Location: https://api.openai.com/v1/elsewhere"] if status == 302 else []
         conn.sendall(response(status, b"no", extra))
 
     with env.server("openai", script) as server:
         done = env.ai_run(binary, "openai", server)
-    expect(done.returncode not in (0, 124) and done.stdout == b"", f"{status}: exit {done.returncode} {done.stdout!r}")
-    expect(server.connections == 1 and len(server.requests) == 1, f"{status}: {server.connections} connections")
+    report(done.returncode not in (0, 124) and done.stdout == b"", f"{status}: exit {done.returncode} {done.stdout!r}")
+    report(server.connections == 1, f"{status}: {server.connections} connections")
+    posts(server.requests, 1, str(status), report)
 
 
-def check_cut(binary, env):
+def check_cut(binary, env, report=expect):
+    events = []
+
     def script(server, conn, request, index):
         partial_body(conn)
+        events.append("partial")
         conn.shutdown(socket.SHUT_RDWR)  # no close_notify and no last chunk
+        events.append("cut")
 
     with env.server("openai", script) as server:
         done = env.ai_run(binary, "openai", server)
-    expect(done.returncode != 0 and done.stdout == b"", f"cut: exit {done.returncode} {done.stdout!r}")
-    expect(b"unknown_outcome=true" in done.stderr, f"cut: {done.stderr[-600:]!r}")
+    # Read after the server has ended its threads.
+    interrupted_verdict("cut", server.requests, events, "cut", report)
+    report(done.returncode != 0 and done.stdout == b"", f"cut: exit {done.returncode} {done.stdout!r}")
+    report(b"unknown_outcome=true" in done.stderr, f"cut: {done.stderr[-600:]!r}")
 
 
 def check_no_head(binary, env):
@@ -1478,18 +1655,20 @@ def no_head_verdict(done, requests, withheld, report=expect):
     """One POST whose head never came, and the deadline's own exit in under the
     5 s of the design, measured from launch to exit."""
     report(done.returncode == 124, f"no head: exit {done.returncode} {done.stderr[-600:]!r}")
-    sent = [(request.get("method"), request.get("target")) for request in requests]
-    report(sent == [("POST", PROVIDERS["openai"][2])], f"no head: requests {sent}")
+    posts(requests, 1, "no head", report)
     report(withheld == [1], f"no head: the head was not withheld once: {withheld}")
     report(done.took < 5.0, f"no head: {done.took:.1f} s")
 
 
-def check_revoke(binary, env):
+def check_revoke(binary, env, report=expect, write=os.write):
     rd, wr = os.pipe()
+    events = []
 
     def script(server, conn, request, index):
         partial_body(conn)
-        os.write(wr, b"x")
+        events.append("partial")
+        if write(wr, b"x") == 1:
+            events.append("revoked")
         wait_for_close(conn)
 
     try:
@@ -1498,54 +1677,63 @@ def check_revoke(binary, env):
     finally:
         os.close(rd)
         os.close(wr)
-    expect(done.returncode == 3 and done.stdout == b"", f"revoke: exit {done.returncode} {done.stdout!r} {done.stderr[-600:]!r}")
-    expect(server.connections == 1, f"revoke: {server.connections} connections")
+    interrupted_verdict("revoke", server.requests, events, "revoked", report)
+    report(done.returncode == 3 and done.stdout == b"", f"revoke: exit {done.returncode} {done.stdout!r} {done.stderr[-600:]!r}")
+    report(server.connections == 1, f"revoke: {server.connections} connections")
 
 
-def check_chain(binary, env):
+def check_chain(binary, env, report=expect):
     with env.server("openai", answering("openai", "FIRST-ANSWER", "SECOND-ANSWER")) as server:
         done = env.workflow(binary, server, chain_plan(2))
-    expect(done.returncode == 0 and done.stdout == b"SECOND-ANSWER\n", f"chain: exit {done.returncode} {done.stdout!r} {done.stderr[-600:]!r}")
-    expect(len(server.requests) == 2, f"chain: {len(server.requests)} requests")
+    report(done.returncode == 0 and done.stdout == b"SECOND-ANSWER\n", f"chain: exit {done.returncode} {done.stdout!r} {done.stderr[-600:]!r}")
+    posts(server.requests, 2, "chain", report)
     if len(server.requests) == 2:
         texts = HTTP_TURNS.strings_of(json.loads(server.requests[1]["body"]))
-        expect(any("FIRST-ANSWER" in t for t in texts), "chain: the second prompt lacks the first answer")
+        report(any("FIRST-ANSWER" in t for t in texts), "chain: the second prompt lacks the first answer")
 
 
-def check_fanout(binary, env):
+def check_fanout(binary, env, report=expect):
     # The first handshake is slow, so the second turn asks while the first dials.
     with env.server("openai", answering("openai", "ANSWER"), first_delay=0.5) as server:
         done = env.workflow(binary, server, FANOUT_PLAN)
-    expect(done.returncode == 0, f"fanout: exit {done.returncode} {done.stderr[-600:]!r}")
-    expect(len(server.requests) == 2, f"fanout: {len(server.requests)} requests")
+    report(done.returncode == 0, f"fanout: exit {done.returncode} {done.stderr[-600:]!r}")
+    posts(server.requests, 2, "fanout", report)
 
 
-def check_attempt_limit(binary, env):
+def check_attempt_limit(binary, env, report=expect):
     with env.server("openai", answering("openai", "A")) as server:
         done = env.workflow(binary, server, chain_plan(65))
-    expect(done.returncode != 0 and done.stdout == b"", f"limit: exit {done.returncode} {done.stdout!r}")
-    expect(len(server.requests) == 64, f"limit: {len(server.requests)} requests")
+    report(done.returncode != 0 and done.stdout == b"", f"limit: exit {done.returncode} {done.stdout!r}")
+    posts(server.requests, 64, "limit", report)
 
 
-def check_workflow_signal(binary, env):
-    holder = []
+def check_workflow_signal(binary, env, report=expect):
+    holder, events = [], []
 
     def script(server, conn, request, index):
         partial_body(conn)
-        holder[0].send_signal(signal.SIGINT)
+        events.append("partial")
+        child = holder[0]
+        if child.poll() is None:  # only the child this case owns, while it lives
+            child.send_signal(signal.SIGINT)
+            events.append("signalled")
         wait_for_close(conn)
 
     with env.server("openai", script) as server:
         done = env.workflow(binary, server, chain_plan(1), on_start=holder.append)
-    expect(done.returncode == 130 and done.stdout == b"", f"sigint: exit {done.returncode} {done.stdout!r} {done.stderr[-600:]!r}")
+    interrupted_verdict("sigint", server.requests, events, "signalled", report)
+    report(done.returncode == 130 and done.stdout == b"", f"sigint: exit {done.returncode} {done.stdout!r} {done.stderr[-600:]!r}")
 
 
-def check_workflow_revoke(binary, env):
+def check_workflow_revoke(binary, env, report=expect, write=os.write):
     rd, wr = os.pipe()
+    events = []
 
     def script(server, conn, request, index):
         partial_body(conn)
-        os.write(wr, b"x")
+        events.append("partial")
+        if write(wr, b"x") == 1:
+            events.append("revoked")
         wait_for_close(conn)
 
     try:
@@ -1554,8 +1742,9 @@ def check_workflow_revoke(binary, env):
     finally:
         os.close(rd)
         os.close(wr)
-    expect(done.returncode != 0 and done.stdout == b"", f"workflow revoke: exit {done.returncode} {done.stdout!r}")
-    expect(server.connections == 1, f"workflow revoke: {server.connections} connections")
+    interrupted_verdict("workflow revoke", server.requests, events, "revoked", report)
+    report(done.returncode != 0 and done.stdout == b"", f"workflow revoke: exit {done.returncode} {done.stdout!r}")
+    report(server.connections == 1, f"workflow revoke: {server.connections} connections")
 
 
 def check_key_revoke(binary, env, by_eof):

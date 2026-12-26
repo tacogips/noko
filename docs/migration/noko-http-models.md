@@ -441,15 +441,15 @@ stops, so an unpatched binary can never reach the network. Keys are synthetic.
 | each of five providers | exit 0, `ANSWER\n`, one connection, one POST, exact target, `Host` equals the authority, exact authentication header, prompt in the body, `dials=1` |
 | usage, all but Cursor | `input=3 output=2`; Cursor `?` |
 | certificate for another name, expired, unknown CA | not 0, zero requests, `writes=0`, `possible_write=false` |
-| 302, 429 | not 0 or 124, one connection, the `Location` target is never contacted |
-| TLS cut inside the body | not 0, empty standard output, `unknown_outcome=true` |
+| 302, 429 | not 0 or 124, one connection, one POST to the target, the `Location` target is never contacted |
+| TLS cut inside the body | one POST, the partial reply sent and then cut; not 0, empty standard output, `unknown_outcome=true` |
 | no response head, deadline 1500 ms | one POST, its head never sent, exit 124 in under 5 s from launch to exit |
-| revocation inside the body | exit 3, one connection |
+| revocation inside the body | one POST, the partial reply sent and then one byte of revocation; exit 3, one connection |
 | two chained agent steps | two POSTs; the second body contains the first answer; standard output is the second answer |
 | fan-out of two | the server delays the first TLS handshake by 500 ms; both POSTs arrive, exit 0 |
 | 65 chained steps that share one agent node | not 0, exactly 64 POSTs, empty standard output |
-| workflow, SIGINT inside the body | exit 130, empty standard output |
-| workflow, revocation inside the body | not 0, empty standard output, one connection |
+| workflow, SIGINT inside the body | one POST, the partial reply sent and then SIGINT to the live child; exit 130, empty standard output |
+| workflow, revocation inside the body | one POST, the partial reply sent and then one byte of revocation; not 0, empty standard output, one connection |
 | every case | the key and its Base64 form are in neither output; `noko` exits by itself, never by a signal; a process listing that succeeded shows no orphaned child |
 
 The targets are `/v1/responses`, `/v1/messages`,
@@ -478,7 +478,8 @@ the named evidence to fail while the unedited copy passes.
 
 A mutant that does not compile is a failure of the control, not a kill. Each
 named test fails alone with exit 1, one complete summary and exactly its own
-failure row; a signal, leak, timeout or failed setup is not a detection. The
+failure row; a signal, leak, timeout, failed setup or a selected test that the
+runner did not find is not a detection. The
 unedited copy exits 0 with one summary of exactly the selected count.
 
 ## Mise task

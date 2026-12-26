@@ -469,6 +469,7 @@ class Case:
         self.store = self.dir / "credentials"
         self.calls = 0
         self.seen = []  # every output of every process of this case
+        self.status = None  # how the last process ended
         # What no stream and no report of this case may hold.
         self.canaries = {TOKEN.encode(), NEWER.encode(), SHORT.encode()}
         self.spawn = subprocess.run  # replaced only by diagnostics_are_clean
@@ -500,6 +501,7 @@ class Case:
         done = self.spawn(argv, cwd=self.dir, env=self.environment(home or self.dir), input=stdin,
                           capture_output=True, timeout=PROCESS_LIMIT)
         self.seen += [done.stdout, done.stderr]
+        self.status = done.returncode
         self.clean(done.stdout, done.stderr)
         return done
 
@@ -832,12 +834,34 @@ def download_refused(c):
         equal(len(files.requests), asked, f"row {number} file requests")
 
 
+def echo_of_page():
+    """What the answer of redaction is when nothing in it is replaced."""
+    page = {"plain": f"a {TOKEN} b", "escaped": TOKEN, TOKEN: 1}
+    return {"data": {"page": page}, "errors": [], "notice": NOTICE, "ok": True, "untrusted": True}
+
+
+def only_page_echoed(c, server):
+    """True when the command just run read the page once, ended well and put the
+    token where the page holds it and nowhere else. It formats no stream."""
+    out, err = c.seen[-2:]
+    others = c.canaries - {TOKEN.encode()}
+    if c.status != 0 or request_lines(server) != [("GET", f"/v1/pages/{ID}")]:
+        return False
+    if any(secret in err for secret in c.canaries) or any(secret in out for secret in others):
+        return False
+    try:
+        return json.loads(out) == echo_of_page()
+    except ValueError:
+        return False
+
+
 def redaction(c):
     c.put()
     escaped = "".join("\\u%04x" % ord(ch) for ch in TOKEN)
     body = '{"plain":"a %s b","escaped":"%s","%s":1}' % (TOKEN, escaped, TOKEN)
-    with intended("token_printed", Leaked):
-        r, _ = c.serve([answer(body.encode())], "page", arguments(id=ID))
+    with c.server(script=[answer(body.encode())]) as server:
+        with intended("token_printed", Leaked, lambda _: only_page_echoed(c, server)):
+            r = c.notion("page", arguments(id=ID), servers={API: server})
     equal(r.data, {"page": {"plain": "a [redacted] b", "escaped": "[redacted]", "[redacted]": 1}}, "replaced")
     r, _ = c.serve([answer({"code": "validation_error", "message": f"token {TOKEN} refused"}, 400)],
                    "page", arguments(id=ID))
@@ -1382,6 +1406,7 @@ class Double(Case):
     def notion(self, *words, servers=None, stdin=b""):
         r = self.play(self, servers or {}, words, stdin)
         self.seen += [r.out, r.err]
+        self.status = r.code
         self.clean(r.out, r.err)
         return r
 
@@ -1442,6 +1467,21 @@ def probe_controls():
 
         return play
 
+    read_page = ("GET", f"/v1/pages/{ID}")
+
+    def echoed(sent=(read_page,), page=None, err=b"", code=0):
+        body = echo_of_page()
+        if page is not None:
+            body["data"]["page"] = page
+        return in_order((list(sent), Result(code, json.dumps(body).encode(), err)))
+
+    def leaving_a_file(play):
+        def also(case, servers, words, stdin):
+            (case.dir / "left.bin").write_bytes(TOKEN.encode())
+            return play(case, servers, words, stdin)
+
+        return also
+
     empty = lambda: Result(0, b"", b"")
     mangled = lambda: Result(5, b"{}", b"")
     rows = [
@@ -1462,7 +1502,14 @@ def probe_controls():
         (download_refused, download(other, True), ("other_block_downloaded",)),
         (download_refused, download(other, False), (None,)),
         (download_refused, download(rejected("DOWNLOAD_FAILED", 6), True), (None,)),
-        (redaction, in_order(([], answered("page", {"plain": TOKEN}))), ("token_printed",)),
+        (redaction, echoed(), ("token_printed",)),
+        (redaction, echoed(sent=[]), (None,)),
+        (redaction, echoed(sent=[read_page] * 2), (None,)),
+        (redaction, echoed(sent=[("GET", f"/v1/pages/{OTHER_ID}")]), (None,)),
+        (redaction, echoed(page={"plain": f"a {NEWER} b", "escaped": TOKEN, TOKEN: 1}), (None,)),
+        (redaction, echoed(err=TOKEN.encode()), (None,)),
+        (redaction, echoed(code=-9), (None,)),
+        (redaction, leaving_a_file(echoed()), ("token_printed", None)),
         (redaction, in_order(([], rejected("INTERNAL", 1))), (None,)),
     ]
     with tempfile.TemporaryDirectory() as directory:

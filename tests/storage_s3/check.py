@@ -86,11 +86,12 @@ def equal(got, want, what):
 
 class WrongExit(AssertionError):
     """A command that ended with another status than the case wants. code is that
-    of its error when it wrote nothing else than one well formed error line."""
+    of its error when it wrote nothing else than one well formed error line.
+    streams is (stdout, stderr) of an unwanted exit 0 and never in the text."""
 
-    def __init__(self, got, what, code=None):
+    def __init__(self, got, what, code=None, streams=None):
         super().__init__(redact(what))
-        self.got, self.code = got, code
+        self.got, self.code, self.streams = got, code, streams
 
 
 # The service.
@@ -182,6 +183,16 @@ def signature_fault(request):
     return None if hmac.compare_digest(want, signature) else "the signature"
 
 
+def action_tag(action):
+    """What the service did, in a few bytes: a digest names one exact reply
+    without keeping it."""
+    if action.get("silent"):
+        return "silent"
+    if action.get("close"):
+        return "close"
+    return ("cut " if action.get("cut") else "sent ") + hashlib.sha256(action["raw"]).hexdigest()
+
+
 class S3(Server):
     """One bucket in a dictionary. override(request) may answer instead."""
 
@@ -189,7 +200,7 @@ class S3(Server):
         self.objects = {}
         self.failures = []
         self.override = None
-        self.exchanges = []  # (request, the action it was answered with)
+        self.exchanges = []  # (request, action_tag of its answer)
         super().__init__(cert, key, script=self.answer)
 
     def put(self, key, body, encoding=None):
@@ -223,8 +234,9 @@ class S3(Server):
         except Exception:
             self.failures.append(traceback.format_exc())
             return
+        tag = action_tag(action)
         with self.lock:
-            self.exchanges.append((request, action))
+            self.exchanges.append((request, tag))
         if action.get("silent"):
             self.stop.wait(15)
             return
@@ -452,7 +464,8 @@ class Case:
         if result.returncode != code:
             raise WrongExit(result.returncode, f"{args[:1]}: exit {result.returncode}, want {code}: "
                             + (result.stdout + result.stderr)[-800:].decode(errors="replace"),
-                            classified(result.stdout, result.stderr))
+                            classified(result.stdout, result.stderr),
+                            (result.stdout, result.stderr) if result.returncode == 0 else None)
         return result.stdout, result.stderr.decode()
 
     def ok(self, *args, **values):
@@ -518,10 +531,17 @@ def exchanged(c, before, request, action):
     and answered it with action."""
     new = c.server.exchanges[before:]
     return len(new) == 1 and (new[0][0]["method"], new[0][0]["path"], new[0][0]["body"]) == request \
-        and new[0][1] == action
+        and new[0][1] == action_tag(action)
 
 
 # Cases.
+
+def outputs_held(c):
+    """The attributes of the case that hold an output as large as an object."""
+    return [name for name, value in vars(c).items()
+            if any(isinstance(item, (bytes, str)) and len(item) >= MAX_OBJECT
+                   for item in (value if isinstance(value, (tuple, list)) else (value,)))]
+
 
 def round_trip(c):
     c.login()
@@ -534,6 +554,9 @@ def round_trip(c):
         equal(c.server.objects[key]["body"] == body, True, "the stored bytes of " + key)
         equal(c.ok("head", "--account", "reports", "--key", key), line, "head")
         equal(c.get(key) == body, True, "the bytes of " + key)
+        equal(outputs_held(c), [], "the output of the get is retained")
+    # The largest object was read back and the history holds none of its reply.
+    require(all(isinstance(tag, str) and len(tag) < 80 for _, tag in c.server.exchanges), "a reply is retained")
     equal(c.ok("check", "--account", "reports"), {"status": "ok", "account": "reports", "bucket": BUCKET}, "check")
     equal(c.ok("delete", "--account", "reports", "--key", "reports/all"), {"status": "ok", "key": "reports/all"},
           "delete")
@@ -579,18 +602,36 @@ def pages(c):
     equal(page["objects"][0], {"key": "reports/p1", "size": 1, "etag": etag_of(b"x")}, "a row")
 
 
+# Answers to a get of bytes 1-2 of b"data" that are each refused. Only the
+# second is a well formed 206, for other bytes.
+WRONG_RANGES = (raw(200, b"data"),
+                raw(206, b"da", ["Content-Range: bytes 0-1/4"]),
+                raw(206, b"at", ["Content-Range: bytes 1-2/2"]))
+
+
+def other_range_accepted(c, before, streams):
+    """True when since before the command asked once for bytes 1-2 of reports/a,
+    got the 206 for bytes 0-1 and wrote its two bytes as a success."""
+    new = c.server.exchanges[before:]
+    if len(new) != 1 or streams != (b"da", b""):
+        return False
+    request, tag = new[0]
+    return ((request["method"], request["path"]) == ("GET", f"/{BUCKET}/reports/a")
+            and [value for name, value in request["headers"] if name.lower() == "range"] == ["bytes=1-2"]
+            and tag == action_tag(WRONG_RANGES[1]))
+
+
 def ranges(c):
     c.login()
     c.server.put("reports/a", b"data")
     equal(c.get("reports/a", "--range", "1-2"), b"at", "a range")
     equal(c.get("reports/a", "--range", "2-99"), b"ta", "a range past the end")
-    wrong = [raw(200, b"data"),
-             raw(206, b"da", ["Content-Range: bytes 0-1/4"]),
-             raw(206, b"at", ["Content-Range: bytes 1-2/2"])]
-    for number, answer in enumerate(wrong):
+    for number, answer in enumerate(WRONG_RANGES):
         c.server.override = lambda request, answer=answer: answer
+        before = len(c.server.exchanges)
         # Row 1 is a 206 for other bytes, which only the range comparison refuses.
-        with intended("wrong_range_accepted" if number == 1 else None, WrongExit, lambda e: e.got == 0):
+        with intended("wrong_range_accepted" if number == 1 else None, WrongExit,
+                      lambda e: e.got == 0 and other_range_accepted(c, before, e.streams)):
             c.fails(1, "RANGE", "get", "--account", "reports", "--key", "reports/a", "--range", "1-2")
 
 
@@ -690,6 +731,32 @@ def destination_drift(c):
               change.__name__ + ": no request and no change")
 
 
+def unbound_cursor_followed(c, before, streams):
+    """True when since before one listing continued the first one's token under
+    the limit 2, and its page was written as a success."""
+    new = c.server.exchanges[before:]
+    if len(new) != 1:
+        return False
+    request, tag = new[0]
+    path, _, query = request["path"].partition("?")
+    want = {"list-type": "2", "prefix": "reports/", "max-keys": "2", "continuation-token": "page +/= 1"}
+    if (request["method"], path) != ("GET", f"/{BUCKET}") \
+            or sorted(parse_qsl(query, keep_blank_values=True)) != sorted(want.items()) \
+            or tag != action_tag(c.server.listing(want)):
+        return False
+    if streams is None:
+        return False
+    out, err = streams
+    if err or not out.endswith(b"\n") or out.count(b"\n") != 1:
+        return False
+    try:
+        line = json.loads(out)
+        return ([row["key"] for row in line["objects"]], line["commonPrefixes"], line["nextCursor"]) \
+            == (["reports/p/2"], [], None)
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 def cursor_binding(c):
     c.login()
     c.login("wide", prefix="")
@@ -704,7 +771,9 @@ def cursor_binding(c):
                                    ["--account", "reports", "--limit", "1", "--delimiter", "/"],
                                    ["--account", "wide", "--limit", "1", "--prefix", "reports/"])):
         # A foreign cursor that is followed answers with a page and exit 0.
-        with intended("foreign_cursor_accepted" if number == 0 else None, WrongExit, lambda e: e.got == 0):
+        sent = len(c.server.exchanges)
+        with intended("foreign_cursor_accepted" if number == 0 else None, WrongExit,
+                      lambda e: e.got == 0 and unbound_cursor_followed(c, sent, e.streams)):
             c.fails(2, "USAGE", "list", *args, "--cursor", cursor)
     equal(c.server.connections, before, "a foreign cursor reaches no service")
 
@@ -1527,26 +1596,122 @@ def reasons_self_test(run, record):
         equal(report.causes, expected, f"reason control {case.__name__}")
 
     probe_self_test(run, record)
+    evidence_self_test(run, record)
 
 
-def scripted_driver(c, sent, code, name, out=b"", connects=True, err=None):
-    """A driver that signs in as asked and answers any other command with the
-    exit code and error name, after the service took the (request, action)s."""
+def step(sent=(), code=0, name="", out=b"", connects=True, err=None):
+    """One answer of a scripted driver: the service takes the (request, action)s,
+    a request being (method, path, body[, headers]), and the command ends with
+    the code, stdout and either err or the error line of name."""
+    if err is None:
+        err = json.dumps({"error": {"code": name}}, separators=(",", ":")) + "\n" if name else ""
+    return sent, code, out, err, connects
+
+
+def staged_driver(c, *steps):
+    """A driver that signs in as asked and answers each other command with its
+    step, the last one again for every further command."""
+    rest = list(steps)
+
     def spawn(argv, **_):
         args = json.loads(Path(argv[1]).read_text())["args"]
         if args[0] == "login":
             account = args[args.index("--account") + 1]
             line = json.dumps({"status": "ok", "account": account}) + "\n"
             return SimpleNamespace(returncode=0, stdout=line.encode(), stderr=b"")
+        sent, code, out, err, connects = rest.pop(0) if len(rest) > 1 else rest[0]
         c.server.connections += int(connects)
-        for (method, path, body), action in sent:
-            request = {"method": method, "path": path, "body": body, "headers": []}
+        for (method, path, body, *headers), action in sent:
+            request = {"method": method, "path": path, "body": body, "headers": headers[0] if headers else []}
             c.server.requests.append(request)
-            c.server.exchanges.append((request, action))
-        line = err if err is not None else json.dumps({"error": {"code": name}}, separators=(",", ":")) + "\n"
-        return SimpleNamespace(returncode=code, stdout=out, stderr=line.encode())
+            c.server.exchanges.append((request, action_tag(action)))
+        return SimpleNamespace(returncode=code, stdout=out, stderr=err.encode())
 
     return spawn
+
+
+def service_self_test(run):
+    """The real exchange of a large reply: its bytes leave on the wire and only
+    the request and a short tag stay."""
+    case = Offline(run, "service")
+    server = case.server
+    action = raw(200, bytes(MAX_OBJECT))
+    server.script = lambda request: action
+    wire = []
+    conn = SimpleNamespace(sendall=lambda data: wire.append((len(data), data is action["raw"])), unwrap=lambda: None)
+    request = {"method": "GET", "path": "/x", "body": b"", "headers": []}
+    server._answer(conn, request)
+    equal(wire, [(len(action["raw"]), True)], "the reply on the wire")
+    equal(server.exchanges, [(request, action_tag(action))], "the history")
+    require(server.exchanges[0][0] is request and len(server.exchanges[0][1]) < 80, "the reply is retained")
+    equal(len({action_tag(a) for a in (action, {"close": True}, {"silent": True}, {**action, "cut": True},
+                                       error(404, "NoSuchKey"), error(404, "NoSuchBucket"))}), 6, "tags differ")
+
+
+def evidence_self_test(run, record):
+    """The real ranges and cursor_binding cases: only the one request, its own
+    reply and the output of the defect together are the label."""
+    path = f"/{BUCKET}/reports/a"
+
+    def get(value="bytes=1-2", answer=WRONG_RANGES[1]):
+        return ("GET", path, b"", [("Range", value)]), answer
+
+    def wrong_bytes(sent=(get(),), **values):
+        return step(sent, **{"out": b"da", **values})
+
+    valid = (step(out=b"at"), step(out=b"ta"), step(code=1, name="RANGE"))
+
+    def page(*keys, cursor=None):
+        rows = [{"key": key, "size": 0, "etag": etag_of(b"")} for key in keys]
+        line = {"objects": rows, "commonPrefixes": [], "nextCursor": cursor}
+        return (json.dumps(line, separators=(",", ":")) + "\n").encode()
+
+    base = {"list-type": "2", "prefix": "reports/", "max-keys": "2", "continuation-token": "page +/= 1"}
+    second = [row_xml("reports/p/2", 0, etag_of(b""))]
+
+    def listed(fields=None, extra="", answer=None):
+        fields = base if fields is None else fields
+        query = "&".join(f"{name}={quote(value, safe='-._~')}" for name, value in fields.items()) + extra
+        # What the service of the case itself would answer to the genuine query.
+        answer = answer or raw(200, listing_xml("".join(second), (), 2, False, None))
+        return ("GET", f"/{BUCKET}?{query}", b""), answer
+
+    replay = (step(out=page("reports/p/1", cursor="c")), step(out=page("reports/p/2")))
+
+    def followed(sent=None, **values):
+        return step((listed(),) if sent is None else sent, **{"out": page("reports/p/2"), **values})
+
+    ranged, unbound, none = ("wrong_range_accepted",), ("foreign_cursor_accepted",), (None,)
+    restarted = {name: value for name, value in base.items() if name != "continuation-token"}
+    rows = [
+        (ranges, (*valid[:2], step(code=1, name="RANGE"), wrong_bytes()), None, ranged),
+        (ranges, (*valid, wrong_bytes(())), None, none),
+        (ranges, (*valid, wrong_bytes((get(), get()))), None, none),
+        (ranges, (*valid, wrong_bytes((get("bytes=0-1"),))), None, none),
+        (ranges, (*valid, wrong_bytes((get(answer=WRONG_RANGES[0]),))), None, none),
+        (ranges, (*valid, wrong_bytes(out=b"")), None, none),
+        (ranges, (*valid, wrong_bytes(err="trace\n")), None, none),
+        (ranges, (*valid, wrong_bytes()), late_fault, (*ranged, None)),
+        (cursor_binding, (*replay, followed()), None, unbound),
+        (cursor_binding, (*replay, followed(())), None, none),
+        (cursor_binding, (*replay, followed((listed(restarted),))), None, none),
+        (cursor_binding, (*replay, followed((listed(extra="&max-keys=2"),))), None, none),
+        (cursor_binding, (*replay, followed(out=page("reports/p/1"))), None, none),
+        (cursor_binding, (*replay, followed(out=b"{\n")), None, none),
+        (cursor_binding, (*replay, followed((listed(answer=error(500, "InternalError")),))), None, none),
+        (cursor_binding, (*replay, followed()), late_fault, (*unbound, None)),
+    ]
+    for number, (probe, steps, fault, expected) in enumerate(rows):
+        def renamed(c, probe=probe, steps=steps, fault=fault):
+            if fault:
+                fault(c)
+            c.spawn = staged_driver(c, *steps)
+            probe(c)
+
+        renamed.__name__ = f"evidence_{number}"
+        with redirect_stdout(io.StringIO()):
+            _, report = report_case(run, record, "self", renamed, make=Offline)
+        equal(report.causes, expected, f"evidence control {number} {probe.__name__}")
 
 
 def probe_self_test(run, record):
@@ -1586,7 +1751,7 @@ def probe_self_test(run, record):
         def renamed(c, probe=probe, answer=answer, options=options, fault=fault):
             if fault:
                 fault(c)
-            c.spawn = scripted_driver(c, *answer, **options)
+            c.spawn = staged_driver(c, step(*answer, **options))
             probe(c)
 
         renamed.__name__ = f"probe_{number}"
@@ -1689,6 +1854,7 @@ def diagnostics_self_test():
         for text in (*failed.values(), said.getvalue(), evidence, report):
             require("canary-" not in text, "a diagnostic repeats a secret")
 
+        service_self_test(run)
         scan_and_close_self_test(run, record)
         reasons_self_test(run, record)
 

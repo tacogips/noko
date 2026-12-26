@@ -417,7 +417,7 @@ The driver is the shipped package with a `connect` that adds a `Test_Setup`. `S3
 
 ### Mutation controls (`mutants.py`)
 
-Each defect is compiled with `-define:S3_MUTANT=name` and must fail exactly its case, by the one check that tells it (`tests/mutation_reasons.py`): a close error alone, another assertion, a leak or an extra fault of the service is not a detection. For `prefix_open` the check is exactly one `GET` of the outside key, answered `NoSuchKey`, and exit 1 with `NOT_FOUND`; for `loss_hidden` exactly one `PUT` with the body, the connection closed on it, and exit 1 with `BAD_RESPONSE` or 5 with `TEMPORARY`. A clean run comes before and after.
+Each defect is compiled with `-define:S3_MUTANT=name` and must fail exactly its case, by the one check that tells it (`tests/mutation_reasons.py`): a close error alone, another assertion, a leak or an extra fault of the service is not a detection. For `prefix_open` the check is exactly one `GET` of the outside key, answered `NoSuchKey`, and exit 1 with `NOT_FOUND`; for `loss_hidden` exactly one `PUT` with the body, the connection closed on it, and exit 1 with `BAD_RESPONSE` or 5 with `TEMPORARY`. For `range_unchecked` it is one `GET` with `Range: bytes=1-2`, the 206 for bytes 0-1 and its two bytes as a success; for `cursor_unbound` one listing that continues the token under the other limit and prints exactly the second key. The service keeps each request and a digest of its reply, never the reply. A clean run comes before and after.
 
 | Mutant | Defect | Case |
 | --- | --- | --- |

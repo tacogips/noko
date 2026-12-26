@@ -590,6 +590,14 @@ Changes in `tests/notion_read/check.py`: the `access` field in the expected logi
 
 A clean run before and after. Each defect must fail exactly the cases named here, each by the one check that tells that defect (`tests/mutation_reasons.py`). Another assertion, a timeout, a leak, a failed cleanup, a missing or extra case is not a detection. A label needs the defect's observed effect, such as the write sent twice or the outside file fully uploaded; `cases.py` runs the real cases against doubles to hold that.
 
+The observations are:
+
+- `rest_lost`: the page was made where it belongs, its roots were appended and accepted, nothing followed and it holds exactly the initial tree, written out by hand.
+- `list_long`: the one refused request is a `PATCH` of 101 first-level blocks to the expected block.
+- `partial_hidden`: the writes before the failed request were accepted, the failing request was sent, and the answer admits no change.
+
+The Lean reader takes the axiom reports whole: a cut off or further report, text after one, an empty list or a stray comma is refused.
+
 | `NOTION_MUTANT` | Defect | Fails |
 | --- | --- | --- |
 | `write_repeated` | writes set `repeatable = true` | `outcomes`, `limited`, `stops`, `upload` |
