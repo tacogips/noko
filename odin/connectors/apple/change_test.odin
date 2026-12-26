@@ -351,6 +351,7 @@ refused_output :: proc(t: ^testing.T) {
 change_memory :: proc(t: ^testing.T) {
 	refused_output(t)
 	when ODIN_OS == .Darwin {setup_refusals(t)}
+	substituted_run(t)
 	args := []string{"calendar", "create", "--title", "é", "--start", "2026-03-01T00:00:00Z", "--end", "2026-03-01T01:00:00Z"}
 	// Not the temporary allocator, for the reason given in the reader's test.
 	arena: virtual.Arena

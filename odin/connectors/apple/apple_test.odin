@@ -8,6 +8,7 @@ import "core:mem/virtual"
 import "core:slice"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import registry "../registry"
 
 // 2026-01-02T03:04:05Z
@@ -21,7 +22,6 @@ Fake :: struct {
 	limits: Run_Limits,
 	reply:  string,
 	status: Run_Status,
-	unreaped: bool,
 	access: Access,
 	body:        string, // what load appends
 	load_status: Run_Status,
@@ -37,15 +37,15 @@ fake_load :: proc(ctx: rawptr, path: string, limit: int, out: ^[dynamic]u8) -> R
 }
 
 @(private)
-fake_run :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> (Run_Status, bool) {
+fake_run :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> Run_Status {
 	f := (^Fake)(ctx)
 	f.calls += 1
 	f.limits = limits
 	text, err := strings.clone(script, context.temp_allocator)
-	if err != nil {return .Memory, false}
+	if err != nil {return .Memory}
 	f.script = text
-	if _, e := append(out, f.reply); e != nil {return .Memory, false}
-	return f.status, f.unreaped
+	if _, e := append(out, f.reply); e != nil {return .Memory}
+	return f.status
 }
 
 @(private)
@@ -94,6 +94,40 @@ call :: proc(f: ^Fake, args: []string, now := NOW) -> (code: int, line: string) 
 @(private)
 parse :: proc(args: ..string) -> (Request, string) {
 	return parse_arguments(args, NOW, context.temp_allocator)
+}
+
+// A caller's own run, as the test driver has: it lowers the time limit and keeps
+// the one result of System.run.
+@(private = "file")
+Lowered :: struct {
+	inner: Fake,
+	runs:  int,
+}
+
+// The substituted callback runs exactly once, with the lowered limit, and its
+// failure carries no process note that it cannot know. Called from
+// change_memory, so that the package keeps its registrations.
+@(private)
+substituted_run :: proc(t: ^testing.T) {
+	lowered_run :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> Run_Status {
+		l := (^Lowered)(ctx)
+		l.runs += 1
+		lower := limits
+		lower.timeout = time.Millisecond
+		return fake_run(&l.inner, script, lower, out)
+	}
+	// lifetime: l outlives the one run that borrows it.
+	l := Lowered{inner = {status = .Timeout}}
+	system := fake_system(&l.inner)
+	system.run, system.ctx = lowered_run, &l
+	// load and probe would read ctx as a Fake; a delete calls neither.
+	system.load, system.probe = nil, nil
+	out := strings.builder_make(context.temp_allocator)
+	testing.expect_value(t, run(&system, {"notes", "delete", "--id", "n"}, &out), 6)
+	testing.expect_value(t, strings.to_string(out), `{"ok":false,"code":"TIMEOUT","message":"` + MAYBE_AFTER_DIALOG + `","write_outcome":"unknown"}` + "\n")
+	testing.expect_value(t, l.runs, 1)
+	testing.expect_value(t, l.inner.calls, 1)
+	testing.expect_value(t, l.inner.limits.timeout, time.Millisecond)
 }
 
 @(private = "file")

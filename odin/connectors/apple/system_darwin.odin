@@ -8,7 +8,7 @@ import "core:sys/posix"
 import "core:time"
 
 // <sys/fcntl.h>: a write to a closed pipe returns EPIPE and raises no signal.
-@(private = "file")
+@(private)
 F_SETNOSIGPIPE :: posix.FCNTL_Cmd(73)
 
 @(private = "file")
@@ -114,7 +114,13 @@ reap_child :: proc(ops: Child_Ops, process: os.Process) -> bool {
 // process group so that Ctrl-C reaches it. It is reaped before this returns, or
 // reported as unreaped.
 @(private)
-native_run :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> (Run_Status, bool) {
+native_run :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> Run_Status {
+	status, _ := native_run_detailed(ctx, script, limits, out)
+	return status
+}
+
+@(private)
+native_run_detailed :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> (status: Run_Status, unreaped: bool) {
 	return native_run_with((^Native)(ctx), Child_Ops{}, script, limits, out)
 }
 

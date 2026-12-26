@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 import traceback
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
@@ -30,6 +31,12 @@ NOW = 1767323045  # 2026-01-02T03:04:05Z
 def require(ok, what):
     if not ok:
         raise AssertionError(what)
+
+
+def observed(ok, fault, what):
+    """The behaviour one seeded fault of the mutation run shows. The run counts a
+    mutant only when its case fails here, so each fault has its own line."""
+    require(ok, f"[{fault}] {what}")
 
 
 def equal(got, want, what):
@@ -139,6 +146,8 @@ def calendar_denied(c):
     for state, message in messages.items():
         for command in ("events", "list"):
             r = c.apple("calendar", command, world={"state": {"0": state}, "calendars": CALENDARS})
+            observed(not (r.code == 0 and r.json and r.json["ok"]), "denied_as_empty",
+                     "a refused calendar was answered as data")
             equal(r.failed("PERMISSION_DENIED", 4), message, f"state {state} {command}")
             require("EVENT store" not in r.log, "the store was created without permission")
 
@@ -307,8 +316,8 @@ def mail_body(c):
         box("Outer", None, [box("Inner", messages=messages)])]}], "local": []}}
     for number, body in ((1, "\u30c6\u30b9\u30c8"), (2, "\u30c6\u30b9\u30c8"), (3, "body")):
         got = c.apple("mail", "get", "--id", str(number), world=world)
+        observed("SECRET" not in got.out.decode(), "attachment_in_body", "an attachment is in the body")
         equal(got.data(), {"id": str(number), "subject": f"s{number}", "body": body}, f"message {number}")
-        require("SECRET" not in got.out.decode(), "an attachment is in the body")
     large = c.apple("mail", "get", "--id", "4", world=world)
     large.failed("FILE_TOO_LARGE", 2)
     require("EVENT source" not in large.log, "the source was read")
@@ -331,8 +340,9 @@ def paging(c):
     equal(pages, [["1", "2"], ["3", "4"], ["5"]], "pages")
     equal(cursors[2], None, "the last page")
     before = len(c.records())
-    c.apple("mail", "messages", "--mailbox", "imap://acct/Other", "--after", cursors[0],
-            world=world(5)).failed("INVALID_ARGUMENT", 2)
+    foreign = c.apple("mail", "messages", "--mailbox", "imap://acct/Other", "--after", cursors[0], world=world(5))
+    observed(foreign.code != 0, "cursor_unbound", "the cursor of another mailbox was accepted")
+    foreign.failed("INVALID_ARGUMENT", 2)
     equal(len(c.records()), before, "a process ran for a foreign cursor")
     c.apple(*args, "--after", cursors[0], world=world(1)).failed("CONFLICT", 2)
 
@@ -342,7 +352,7 @@ def injection(c):
     query = '"}; Application("Mail"); const rest = {"x":"'
     world = notes_world(note("1", "before " + query + " after"))
     found = c.apple("notes", "search", "--query", query, world=world)
-    require("EVENT app Mail" not in found.log, "the query ran as a program")
+    observed("EVENT app Mail" not in found.log, "raw_input", "the query ran as a program")
     equal([h["id"] for h in found.data()["items"]], ["1"], "the note with that text")
 
 
@@ -371,10 +381,23 @@ def permissions(c):
 
 
 def deadline(c):
+    slept = c.dir / "slept.json"
+    slept.unlink(missing_ok=True)
+    before = len(c.records())
     # Ten seconds, not one: the fake has to start and record itself on a loaded machine.
     r = c.apple("notes", "accounts", mode={"kind": "sleep"}, limit=10_000)
+    started = c.records()[before:]
+    require(len(started) == 1, f"{len(started)} starts of the program, not one")
+    pid = started[0]["pid"]
+    require(gone(pid), "the child is alive")
+    completed = json.loads(slept.read_text()) if slept.exists() else None
+    answer = (r.code, r.json and r.json.get("ok"), r.json and r.json.get("code"))
+    # A child left to end by itself wrote nothing, which is a native failure. The
+    # same answer without this child's completion says nothing about the limit.
+    observed(not (completed == {"pid": pid} and answer == (6, False, "NATIVE_FAILURE")), "deadline_ignored",
+             "the child ran to its own end past the limit")
+    require(completed is None, f"a child finished its sleep: {completed}")
     r.failed("TIMEOUT", 6)
-    require(gone(c.records()[-1]["pid"]), "the child is alive")
 
 
 def output_limit(c):
@@ -408,7 +431,194 @@ def shipped(c):
                  ("notes", "list", "--folder", "f", "--after", "x")):
         r = noko(*args)
         equal((r.returncode, json.loads(r.stdout)["code"]), (2, "INVALID_ARGUMENT"), f"arguments {args}")
+    # Help stops before a process, so a lost stream is safe to try on the shipped command.
+    for reader_closes, stderr_full in ((False, False), (True, True), (False, True)):
+        lost_output(c, reader_closes, stderr_full)
     equal(sorted(os.listdir(c.home)), [], "HOME stays empty")
+
+
+# Writes of one size before a pipe that still takes them counts as never full.
+FILL_LIMIT = 4096
+
+
+def full_pipe(ends, io=os):
+    """A pipe with no room left: (reader, writer), blocking again. Both ends are
+    in ends from the call that makes them, so a failed fill leaks neither. The
+    last size is one byte: nothing fits once that would block."""
+    reader, writer = io.pipe()
+    ends += [reader, writer]
+    io.set_blocking(writer, False)
+    for size in (65536, 4096, 512, 1):
+        for _ in range(FILL_LIMIT):
+            try:
+                require(io.write(writer, bytes(size)) > 0, "a write to the pipe made no progress")
+            except BlockingIOError:
+                break
+        else:
+            raise AssertionError("the pipe does not fill")
+    io.set_blocking(writer, True)
+    require(io.get_blocking(writer), "the pipe stayed nonblocking")
+    return reader, writer
+
+
+def release(child, ends, io):
+    """Ends and reaps the child within a bound and closes every owned end, each
+    with one attempt. No step is skipped because an earlier one failed. Returns
+    the failed steps."""
+    problems = []
+
+    def attempt(step, action):
+        try:
+            action()
+        except Exception as error:
+            problems.append(f"{step}: {type(error).__name__}")
+
+    if child is not None:
+        attempt("kill", lambda: child.poll() is None and child.kill())
+        attempt("wait", lambda: child.wait(timeout=PROCESS_LIMIT))
+        if child.stderr:
+            attempt("stderr", child.stderr.close)
+    while ends:
+        end = ends.pop(0)  # forgotten before its close, which is never retried
+        attempt("close", lambda: io.close(end))
+    return problems
+
+
+def lost_output(c, reader_closes, stderr_full, io=os, spawn=subprocess.Popen, pause=time.sleep):
+    """Standard output takes nothing: it is held open, or held and then closed.
+    The command ends by itself and leaves both streams as it got them."""
+    what = f"lost output, closes {reader_closes}, stderr full {stderr_full}"
+    ends, child, failure = [], None, None
+    try:
+        out_reader, out_writer = full_pipe(ends, io)
+        errors = subprocess.PIPE
+        if stderr_full:
+            _, errors = full_pipe(ends, io)
+        child = spawn([str(c.run.noko), "apple", "--help"], cwd=c.dir, env=c.environment(),
+                      stdin=subprocess.DEVNULL, stdout=out_writer, stderr=errors)
+        if reader_closes:
+            pause(1)
+            ends.remove(out_reader)
+            io.close(out_reader)
+        _, said = child.communicate(timeout=PROCESS_LIMIT)
+        equal(child.returncode, 5, what)
+        require(io.get_blocking(out_writer), f"{what}: standard output was left nonblocking")
+        if stderr_full:
+            require(io.get_blocking(errors), f"{what}: standard error was left nonblocking")
+        else:
+            equal(said, b"noko apple: output failed\n", what)
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        problems = release(child, ends, io)
+        if problems and failure is None:
+            raise AssertionError(f"{what}: cleanup failed: {problems}")
+        for problem in problems:
+            failure.add_note(f"{what}: cleanup failed: {problem}")
+
+
+class ScriptedPipes:
+    """The pipe calls of lost_output without a descriptor. A pipe is full at
+    once unless its write is scripted otherwise."""
+
+    def __init__(self, refused_pipe=0, write=None, refused_close=None):
+        self.refused_pipe, self.written, self.refused_close = refused_pipe, write, refused_close
+        self.made, self.acquired, self.closed, self.blocking = 0, [], [], {}
+
+    def pipe(self):
+        self.made += 1
+        if self.made == self.refused_pipe:
+            raise OSError("scripted pipe")
+        ends = (self.made * 10, self.made * 10 + 1)
+        self.acquired += ends
+        return ends
+
+    def set_blocking(self, end, blocking):
+        self.blocking[end] = blocking
+
+    def get_blocking(self, end):
+        return self.blocking.get(end, True)
+
+    def write(self, end, data):
+        if self.written:
+            return self.written(data)
+        raise BlockingIOError
+
+    def close(self, end):
+        self.closed.append(end)
+        if end == self.refused_close:
+            raise OSError("scripted close")
+
+
+class ScriptedChild:
+    """A command that ends with exit 5, or one that hangs and refuses a signal."""
+    stderr = None
+
+    def __init__(self, hung):
+        self.hung, self.returncode, self.kills, self.waits = hung, None, 0, []
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.kills += 1
+        raise PermissionError("scripted kill")
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if self.hung:
+            raise subprocess.TimeoutExpired("scripted", timeout)
+        return self.returncode
+
+    def communicate(self, timeout=None):
+        if self.hung:
+            raise subprocess.TimeoutExpired("scripted", timeout)
+        self.returncode = 5
+        return None, b"noko apple: output failed\n"
+
+
+def lost_output_controls():
+    """The ownership of lost_output against scripted pipes and children: no child
+    before both pipes are full, bounded waits and one close per acquired end."""
+    case = SimpleNamespace(run=SimpleNamespace(noko="noko"), dir=".", environment=dict)
+
+    def refused_write(data):
+        raise OSError("scripted write")
+
+    def refused_spawn(*_, **__):
+        raise OSError("scripted spawn")
+
+    def attempt(label, pipes, expected, hung=False, spawn=None):
+        children = []
+
+        def start(*_, **__):
+            children.append(ScriptedChild(hung))
+            return children[-1]
+
+        raised = None
+        try:
+            lost_output(case, True, True, io=pipes, spawn=spawn or start, pause=lambda _: None)
+        except Exception as error:
+            raised = error
+        equal(type(raised), expected, f"ownership control {label}")
+        equal(sorted(pipes.closed), sorted(pipes.acquired), f"ownership control {label}, closes")
+        return children, raised
+
+    for label, pipes, expected in (("first pipe", ScriptedPipes(refused_pipe=1), OSError),
+                                   ("second pipe", ScriptedPipes(refused_pipe=2), OSError),
+                                   ("fill", ScriptedPipes(write=refused_write), OSError),
+                                   ("no progress", ScriptedPipes(write=lambda _: 0), AssertionError),
+                                   ("never full", ScriptedPipes(write=len), AssertionError)):
+        children, _ = attempt(label, pipes, expected)
+        equal(children, [], f"ownership control {label}, children")
+    attempt("spawn", ScriptedPipes(), OSError, spawn=refused_spawn)
+    children, _ = attempt("clean", ScriptedPipes(), type(None))
+    equal((len(children), children[0].kills, children[0].waits), (1, 0, [PROCESS_LIMIT]), "ownership control clean")
+    attempt("refused close", ScriptedPipes(refused_close=11), AssertionError)
+    children, raised = attempt("hung child", ScriptedPipes(), subprocess.TimeoutExpired, hung=True)
+    equal((children[0].kills, children[0].waits), (1, [PROCESS_LIMIT]), "ownership control hung child")
+    equal(len(raised.__notes__), 2, "ownership control hung child, the refused kill and the wait")
 
 
 CASES = [transport, calendar, calendar_denied, reminders, notes, search, reordered_notes, mail_tree, mail_body,
@@ -445,6 +655,7 @@ def run_cases(driver, noko, directory, names=None, cases=None):
 
 def main():
     case_selection.self_test()
+    lost_output_controls()
     try:
         driver, noko, directory, names, chosen = case_selection.command(sys.argv[1:], CASES, {"run": False})
     except case_selection.Refused as refusal:

@@ -163,6 +163,20 @@ event_failure :: proc(op: Operation, number: i64) -> Failure {
 	return failure(.Native)
 }
 
+// One run that also reports an unconfirmed end of the script's process.
+// System.run keeps its one result, so this stays inside the package.
+@(private)
+Run_Detailed :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> (status: Run_Status, unreaped: bool)
+
+// The request's own detailed run, else the native one behind native_run, else
+// the System's callback, which cannot tell.
+@(private = "file")
+run_script :: proc(sys: ^System, r: ^Request, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> (Run_Status, bool) {
+	if r.runner != nil {return r.runner(sys.ctx, script, limits, out)}
+	if sys.run == native_run {return native_run_detailed(sys.ctx, script, limits, out)}
+	return sys.run(sys.ctx, script, limits, out), false
+}
+
 // Runs the script of the request once and decodes its reply.
 @(private = "file")
 exchange :: proc(sys: ^System, r: ^Request, body: string, $T: typeid, allocator: mem.Allocator) -> (value: T, f: Failure) {
@@ -174,7 +188,7 @@ exchange :: proc(sys: ^System, r: ^Request, body: string, $T: typeid, allocator:
 	if !whole {return value, not_sent(failure(.Memory))}
 	output := make([dynamic]u8, allocator)
 	row := COMMANDS[r.op]
-	status, unreaped := sys.run(sys.ctx, strings.to_string(script), {row.timeout, row.output}, &output)
+	status, unreaped := run_script(sys, r, strings.to_string(script), {row.timeout, row.output}, &output)
 	if status != .Ok {
 		f = run_failure(status)
 		f.unreaped = unreaped

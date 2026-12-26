@@ -224,6 +224,8 @@ Decode :: #type proc(body: []u8, content_type: string, allocator: mem.Allocator)
 
 // The only contact with macOS. run appends the script's output to out, which
 // the caller owns; probe reports whether protected files can be read.
+// The native run also knows whether a killed child may still run; that reaches the
+// failure line inside the package and is not part of this callback.
 // lifetime: ctx is owned by the caller and outlives every call.
 System :: struct {
 	run:    proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> Run_Status,
@@ -490,7 +492,7 @@ A parse error is `Native` (`Memory` for an allocation error). With `ok` false: `
 
 **Snippet.** At most 40 UTF-16 units on each side of the hit; an edge that would cut a surrogate pair moves inward.
 
-**Output.** `run` reserves room for one failure line before anything runs and reports a refusal of help or of the success line in that room. When not even that room exists nothing is appended or started, and the exit status is 5 with `output failed`.
+**Output.** `run` reserves room for one failure line before anything runs and reports a refusal of help or of the success line in that room. When not even that room exists nothing is appended or started, and the exit status is 5 with `output failed`. `process_main` gives standard output, and then standard error for `noko apple: output failed`, 10 seconds each: a reader that stalls or is gone ends the command with exit 5 and nothing is run again. A stream is written only once it is confirmed nonblocking; a regular file or the null device may also be written without the flag, and nothing else. Before returning, the flags, the no-SIGPIPE setting and the signal mask are each put back and each result checked, an interrupted call at most 16 times; when one cannot be put back the delivery fails with exit 5, even after all bytes left, and that setting may stay changed. SIGINT and SIGTERM wait until the restoration has been tried. Off macOS the write has no budget.
 
 **Next cursor.** Only when `more` is true and `items` is not empty: OFFSET is `offset + len(items)`. More than `first` items is `Native`. The sum is at most 1,000,000,100; when it is above 1,000,000,000, the answer is `Too_Large`.
 
@@ -929,7 +931,7 @@ It runs the script with `/System/Library/Frameworks/JavaScriptCore.framework/Ver
 
 ### 7.3 Mutation controls
 
-`mutants.py` builds the driver once per value of `APPLE_MUTANT`, takes the clean driver the task has just built (or builds it when run alone), runs at most two builds at once and expects exactly the named case to fail. A clean run comes before and after. `shipped` takes no define and is left out.
+`mutants.py` builds the driver once per value of `APPLE_MUTANT`, takes the clean driver the task has just built (or builds it when run alone), runs at most two builds at once and expects exactly the named case to fail, at the assertion that observes the seeded defect (`check.observed` with the mutant's name); any other exception in that case is no evidence. The `deadline` case tags its failure only when the one child it started left its own completion record after its whole sleep and the answer is `NATIVE_FAILURE` with exit 6. A clean run comes before and after. `shipped` takes no define and is left out.
 
 | Mutant | Fails |
 | --- | --- |

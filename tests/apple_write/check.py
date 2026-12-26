@@ -23,6 +23,7 @@ _spec.loader.exec_module(read)
 case_selection = read.case_selection
 
 require, equal, iso, NOW = read.require, read.equal, read.iso, read.NOW
+observed = read.observed
 PROCESS_LIMIT = read.PROCESS_LIMIT
 
 MAYBE = "The change may have been made. Look before you repeat it."
@@ -111,7 +112,9 @@ def series(c):
     world = {"calendars": CALENDARS, "events": days + [event("d", 100, detached=True)]}
     message = "The event repeats. Name one with --occurrence and its start from calendar events."
     for command in (("update", "--id", "s", "--title", "x"), ("delete", "--id", "s"), ("delete", "--id", "d")):
-        refused(c.apple("calendar", *command, world=world), "AMBIGUOUS_TARGET", 2, message)
+        r = c.apple("calendar", *command, world=world)
+        observed(not writes(r), "first_occurrence", "a series was changed without an occurrence")
+        refused(r, "AMBIGUOUS_TARGET", 2, message)
     second = ("--id", "s", "--occurrence", iso(NOW + 86_500))
     done(c.apple("calendar", "update", *second, "--title", "x", world=world),
          row("s", "x", NOW + 86_500, NOW + 86_560), saved("s", "x", NOW + 86_500, NOW + 86_560))
@@ -181,8 +184,9 @@ def notes(c):
 
 def attachments(c):
     world = notes_world({**read.note("1", "b"), "attachments": ["picture"]}, read.note("2", "b"))
-    refused(c.apple("notes", "replace", "--id", "1", "--body", "n", world=world), "UNSUPPORTED_OPERATION", 2,
-            "The note has attachments. Replacing its text would delete them.")
+    kept = c.apple("notes", "replace", "--id", "1", "--body", "n", world=world)
+    observed(not writes(kept), "attachments_dropped", "a note with attachments was rewritten")
+    refused(kept, "UNSUPPORTED_OPERATION", 2, "The note has attachments. Replacing its text would delete them.")
     done(c.apple("notes", "replace", "--id", "2", "--body", "n", world=world), {"id": "2", "name": "n-2"},
          ("set_body", {"id": "2", "body": "n"}))
 
@@ -262,7 +266,9 @@ def clock_tab(c):
     # The other tab comes first: it is the check the mutant removes.
     for clock in ({"tab": "timers"}, {"window": False}, {"running": False}):
         world = clock_world(wake, **clock)
-        read_failure(c.apple("alarms", "list", world=world), "APP_UNAVAILABLE", 5)
+        listed = c.apple("alarms", "list", world=world)
+        observed(listed.code != 0, "clock_tab_ignored", "alarms were listed from another view of Clock")
+        read_failure(listed, "APP_UNAVAILABLE", 5)
         refused(c.apple("alarms", "create", "--label", "x", "--time", "1:00", world=world), "APP_UNAVAILABLE", 5)
 
 
@@ -274,6 +280,8 @@ def outcome(c):
     def check(result, code, status, state, message=None, ran=True):
         nonlocal started
         got = result.failed(code, status)
+        observed(not (state == "unknown" and result.json.get("write_outcome") == "not_dispatched"),
+                 "unknown_as_clean", "a change that may have been made is reported as not sent")
         equal(result.json.get("write_outcome"), state, f"outcome of {code}")
         if message is not None:
             equal(got, message, f"message of {code}")
@@ -309,7 +317,7 @@ def injection(c):
     # Unescaped, this closes `input` and leaves a valid program that calls Mail.
     body = '"}; Application("Mail"); const rest = {"x":"'
     r = c.apple("notes", "create", "--folder", "F", "--name", "n", "--body", body, world=notes_world())
-    require("EVENT app Mail" not in r.log, "the body ran as a program")
+    observed("EVENT app Mail" not in r.log, "raw_input", "the body ran as a program")
     done(r, {"id": "new", "name": "n"}, ("create_note", {"folder": "F", "name": "n", "body": body}))
 
 

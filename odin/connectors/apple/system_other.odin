@@ -2,7 +2,12 @@
 package connector_apple
 
 @(private)
-native_run :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> (Run_Status, bool) {
+native_run :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> Run_Status {
+	return .Unsupported
+}
+
+@(private)
+native_run_detailed :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> (status: Run_Status, unreaped: bool) {
 	return .Unsupported, false
 }
 

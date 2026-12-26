@@ -115,6 +115,9 @@ Request :: struct {
 	window:                               [2]Maybe(i64), // milliseconds
 	first:                                int, // 1 to MAX_ITEMS
 	offset:                               int,
+	// Runs the script of this request and also says whether its process may
+	// still run. nil asks the System, see run_script.
+	runner:                               Run_Detailed,
 }
 
 @(private)

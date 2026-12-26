@@ -96,6 +96,7 @@ setup_refusals :: proc(t: ^testing.T) {
 		testing.expect_value(t, d.stray, 0)
 	}
 	child_cleanup(t)
+	stream_cases(t)
 }
 
 @(private = "file")
@@ -178,10 +179,20 @@ child_cleanup :: proc(t: ^testing.T) {
 	short_output(t)
 
 	// The exit that is not confirmed is reported beside the first failure.
-	f := Fake{status = .Timeout, unreaped = true}
-	code, line := call(&f, {"notes", "delete", "--id", "n"})
-	testing.expect_value(t, code, 6)
-	testing.expect_value(t, line, `{"ok":false,"code":"TIMEOUT","message":"` + MAYBE_AFTER_DIALOG + `","write_outcome":"unknown","process_exit":"unconfirmed"}` + "\n")
+	r, problem := parse_arguments({"notes", "delete", "--id", "n"}, NOW, context.temp_allocator)
+	testing.expect_value(t, problem, "")
+	r.runner = proc(ctx: rawptr, _: string, _: Run_Limits, _: ^[dynamic]u8) -> (Run_Status, bool) {
+		(^Fake)(ctx).calls += 1
+		return .Timeout, true
+	}
+	f := Fake{}
+	system := fake_system(&f)
+	out := strings.builder_make(context.temp_allocator)
+	result := read(&system, &r, &out, context.temp_allocator)
+	testing.expect_value(t, STATUS_ROWS[result.status].exit, 6)
+	line := strings.builder_make(context.temp_allocator)
+	render_failure(&line, result, true)
+	testing.expect_value(t, strings.to_string(line), `{"ok":false,"code":"TIMEOUT","message":"` + MAYBE_AFTER_DIALOG + `","write_outcome":"unknown","process_exit":"unconfirmed"}` + "\n")
 	testing.expect_value(t, f.calls, 1)
 }
 
@@ -223,7 +234,8 @@ short_output :: proc(t: ^testing.T) {
 			memory = {virtual.arena_allocator(&arena), 0, max(int)},
 			native = {program = "/nonexistent"},
 		}
-		system := System{run = short_run, probe = fake_probe, load = fake_load, ctx = &s, decode = fake_decode, now = NOW}
+		system := System{probe = fake_probe, load = fake_load, ctx = &s, decode = fake_decode, now = NOW}
+		r.runner = short_run
 		out := strings.builder_make(context.temp_allocator)
 		f := read(&system, &r, &out, {flaky_proc, &s.memory})
 		testing.expectf(t, s.memory.calls >= s.memory.fail_at, "no growth was refused")

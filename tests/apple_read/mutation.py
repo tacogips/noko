@@ -1,14 +1,16 @@
 """The mutation run of tests/apple_read and tests/apple_write.
 
 Each seeded defect builds its own driver once and makes exactly its named case
-fail; a clean run comes before and after. A clean driver that the task has just
-built can be handed in, else it is built here.
+fail, at the assertion that observes that defect (check.observed); a clean run
+comes before and after. A clean driver that the task has just built can be
+handed in, else it is built here.
 """
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+import traceback
 
 # Builds at once.
 WORKERS = 2
@@ -17,6 +19,13 @@ WORKERS = 2
 def require(ok, what):
     if not ok:
         raise AssertionError(what)
+
+
+def shows(failure, fault):
+    """Whether the exception that failed the case is the observation of the fault.
+    Another assertion, an OSError or a timeout in the same case is no evidence."""
+    lines = failure.rstrip().split("\n")
+    return lines[-1].startswith(f"AssertionError: [{fault}] ")
 
 
 def build_driver(directory, name, source, root, limit):
@@ -53,6 +62,7 @@ def controls(argv, mutants, build, run_cases):
     for name, case in mutants.items():
         failed = run(name, name)
         require(sorted(failed) == [case], f"mutant {name} failed {sorted(failed)}, expected only {case}: {failed}")
+        require(shows(failed[case], name), f"mutant {name}: {case} failed for another reason: {failed[case]}")
         print(f"mutant {name} failed {case} only", flush=True)
     failed = run("", "clean-after")
     require(not failed, f"clean run failed: {failed}")
@@ -67,7 +77,13 @@ def self_test():
     ready.write_text("")
     ready.chmod(0o700)
 
-    def attempt(label, extra, wrong=None):
+    def raised(error):
+        try:
+            raise error
+        except BaseException:
+            return traceback.format_exc()
+
+    def attempt(label, extra, wrong=None, instead=None):
         built, ran = [], []
 
         def build(directory, name):
@@ -77,7 +93,8 @@ def self_test():
         def run_cases(driver, directory):
             ran.append((driver.name, directory.name))
             name = directory.name
-            failed = {mutants[name]: "seeded"} if name in mutants else {}
+            seeded = raised(AssertionError(f"[{name}] seeded"))
+            failed = {mutants[name]: seeded if instead is None else raised(instead)} if name in mutants else {}
             if wrong == name:
                 failed["c"] = "hidden"
             return failed
@@ -98,6 +115,12 @@ def self_test():
     require([label for _, label in ran] == ["clean-before", "one", "two", "clean-after"], f"case runs: {ran}")
     built, ran, refused = attempt("missing", [str(scratch / "absent")])
     require(refused and not built and not ran, "a missing clean driver was accepted")
+    for label, instead in (("os-error", OSError("no space")),
+                           ("timeout", subprocess.TimeoutExpired("driver", 1800)),
+                           ("assertion", AssertionError("data: got 1, want 2")),
+                           ("another-fault", AssertionError("[two] seeded"))):
+        _, _, refused = attempt("instead-" + label, [str(ready)], instead=instead)
+        require(refused, f"an {label} failure in the expected case was accepted")
     for hidden in ("clean-before", "two", "clean-after"):
         _, _, refused = attempt("hidden-" + hidden, [str(ready)], wrong=hidden)
         require(refused, f"a failure in {hidden} was hidden")

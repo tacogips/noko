@@ -31,7 +31,7 @@ decode :: proc(body: []u8, content_type: string, allocator: mem.Allocator) -> (s
 	return text, st == .Ok
 }
 
-short_run :: proc(ctx: rawptr, script: string, limits: apple.Run_Limits, out: ^[dynamic]u8) -> (apple.Run_Status, bool) {
+short_run :: proc(ctx: rawptr, script: string, limits: apple.Run_Limits, out: ^[dynamic]u8) -> apple.Run_Status {
 	lower := limits
 	lower.timeout = shortened.limit
 	return shortened.system.run(ctx, script, lower, out)

@@ -92,12 +92,11 @@ Run_Limits :: struct {
 Decode :: #type proc(body: []u8, content_type: string, allocator: mem.Allocator) -> (string, bool)
 
 // The only contact with macOS. run appends the script's output to out, which
-// the caller owns, and says whether the script's process could not be confirmed
-// to have ended; probe reports whether protected files can be read; load
+// the caller owns; probe reports whether protected files can be read; load
 // appends a regular file, or standard input for "-", up to limit bytes.
 // lifetime: ctx is owned by the caller and outlives every call.
 System :: struct {
-	run:    proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> (status: Run_Status, unreaped: bool),
+	run:    proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> Run_Status,
 	probe:  proc(ctx: rawptr) -> Access,
 	load:   proc(ctx: rawptr, path: string, limit: int, out: ^[dynamic]u8) -> Run_Status,
 	ctx:    rawptr,

@@ -1,10 +1,9 @@
 // `noko apple`: arguments are checked in full before a process starts (A2).
 package connector_apple
 
-import "core:fmt"
 import "core:mem/virtual"
-import "core:os"
 import "core:strings"
+import "core:time"
 import registry "../registry"
 
 @(private)
@@ -115,8 +114,23 @@ run :: proc(sys: ^System, args: []string, out: ^strings.Builder) -> int {
 	return STATUS_ROWS[f.status].exit
 }
 
-// run, then writes the line to standard output; exit 5 when that fails.
+// How long one standard stream may take to accept its bytes.
+@(private)
+OUTPUT_TIME :: 10 * time.Second
+
+@(private = "file")
+OUTPUT_ADVICE := "noko apple: output failed\n"
+
+// run, then writes the line to standard output; exit 5 when that fails. Nothing
+// is run again.
 process_main :: proc(sys: ^System, args: []string) -> int {
+	return process_into(sys, args, 1, 2, OUTPUT_TIME)
+}
+
+// process_main with the streams and their budget, so that a test can lose them.
+// out_ops replaces calls of the standard output write only.
+@(private)
+process_into :: proc(sys: ^System, args: []string, out_fd, err_fd: int, budget: time.Duration, out_ops := Stream_Ops{}) -> int {
 	out := strings.builder_make()
 	defer strings.builder_destroy(&out)
 	code := OUTPUT_FAILED
@@ -126,18 +140,8 @@ process_main :: proc(sys: ^System, args: []string) -> int {
 		render_failure(&out, failure(.Platform))
 		code = STATUS_ROWS[.Platform].exit
 	}
-	text := strings.to_string(out)
-	if len(text) == 0 {
-		fmt.eprintln("noko apple: output failed")
-		return OUTPUT_FAILED
-	}
-	for len(text) > 0 {
-		n, err := os.write_string(os.stdout, text)
-		if err != nil || n <= 0 {
-			fmt.eprintln("noko apple: output failed")
-			return OUTPUT_FAILED
-		}
-		text = text[n:]
-	}
-	return code
+	if len(out.buf) > 0 && write_stream(out_fd, out.buf[:], budget, out_ops) {return code}
+	// The advice has its own budget; there is nothing left to tell when it fails.
+	_ = write_stream(err_fd, transmute([]u8)OUTPUT_ADVICE, budget)
+	return OUTPUT_FAILED
 }
