@@ -2217,10 +2217,16 @@ class Transports(Adapter):
         models = load("models_fixtures", "graphql_models/check.py")
         round_trip = one_shot.Host.round_trip
 
-        for caller, (mode, cause), released in itertools.product(
-                ("events", "models"), (("partial", "no line in"), ("refused", "no connection")), (True, False)):
+        def assert_teardown_order(trace):
+            self.assertEqual(trace, ["case failed", "drain", "cleanup"])
+
+        cases = itertools.product(
+            ("events", "models"), (("partial", "no line in"), ("refused", "no connection")), (True, False), (0,))
+        leak_case = ("models", ("refused", "no connection"), True, 1)
+        owner_failure = "an owner process outlived its case"
+        for caller, (mode, cause), released, drain_count in itertools.chain(cases, (leak_case,)):
             home, launches, process = self.held_fixture()
-            held, closed = [], []
+            held, closed, teardown = [], [], []
 
             def watched(host, *args, **kwargs):
                 held.append(lock_held(home))
@@ -2232,10 +2238,19 @@ class Transports(Adapter):
 
             def case(gate, _fixtures):
                 gate.one(self.folder, 7, "{ x }")
+                teardown.append("case failed")
                 raise RuntimeError("synthetic case failure")
 
+            def drain():
+                teardown.append("drain")
+                return drain_count
+
+            def cleanup():
+                teardown.append("cleanup")
+                release()
+
             self.launched = len(one_shot.HOSTS)
-            with self.subTest(caller=caller, mode=mode, released=released), \
+            with self.subTest(caller=caller, mode=mode, released=released, drain_count=drain_count), \
                     mock.patch.object(one_shot, "ANNOUNCE_SECONDS", self.mode(mode)), \
                     mock.patch.object(one_shot.Host, "round_trip", watched), \
                     contextlib.redirect_stdout(io.StringIO()):
@@ -2248,13 +2263,22 @@ class Transports(Adapter):
                 else:
                     failures = models.FAILURES
                     failures.clear()
-                    fixtures = types.SimpleNamespace(ENV={"PATH": "/usr/bin:/bin"}, WORK=self.folder,
-                                                     cleanup=release)
-                    with mock.patch.object(models, "load", return_value=fixtures), \
+                    mc = types.SimpleNamespace(ENV={"PATH": "/usr/bin:/bin"}, WORK=self.folder, cleanup=cleanup)
+                    lp = types.SimpleNamespace(drain=drain)
+                    with mock.patch.object(models, "load", side_effect=[mc, lp]), \
                             mock.patch.object(models, "v2_case", case), \
                             self.assertRaisesRegex(RuntimeError, "synthetic case failure"):
                         models.run_binary(str(self.binary))
                     self.assert_collected(1)
+                    assert_teardown_order(teardown)
+                    with self.assertRaises(AssertionError):
+                        assert_teardown_order(teardown[:1] + teardown[2:])
+                    with self.assertRaises(AssertionError):
+                        assert_teardown_order([teardown[0], teardown[2], teardown[1]])
+                    if drain_count:
+                        self.assertEqual(failures[1:], [owner_failure])
+                    else:
+                        self.assertNotIn(owner_failure, failures)
                 self.assertRegex(failures[0], cause)
                 self.assertEqual(held, [True])
                 if released:
@@ -2262,6 +2286,9 @@ class Transports(Adapter):
                     self.assert_released(home, process)
                 else:
                     # An owner that does not release does not pass.
+                    self.assertEqual(closed, [])
+                    self.assertIsNone(owned.collected(process))
+                    self.assertTrue(lock_held(home))
                     with self.assertRaises(AssertionError):
                         self.assert_released(home, process)
             launches.close()
