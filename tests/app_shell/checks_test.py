@@ -54,6 +54,7 @@ def big(value):
 
 VIOLATION = b"[violation] Found an issue (12ms at 830 traces/second).\n  x safe\n"
 INVARIANT = b"error: Invariant violated\n"
+RED = b"\x1b[31m"
 
 def request(ticket, key=1):
     return {"ticket": big(ticket), "key": big(key)}
@@ -91,7 +92,8 @@ def confirmed(kind="confirm", run=0, ticket=0, live=True):
 def armed(run=1, live=(1, 2), sends=0):
     """confirm.qnt: the state before an undrawn send of this run, after `sends`
     confirmations that each sent and were refused, so no ticket was issued."""
-    return {"c": sent(run, "Armed"), "shown": big(0), "bad": False, "live": members(*live), "sends": big(sends),
+    return {"c": sent(run, "Armed"), "sent": False, "shown": big(0), "bad": False, "live": members(*live),
+            "sends": big(sends),
             "confirms": big(sends), "outstanding": members(), "answered": members(), "nextTicket": big(1)}
 
 
@@ -285,6 +287,9 @@ class Verdict(unittest.TestCase):
                 ("a ticket", {**before, "c": sent(1, "Armed", 1)}),
                 ("drawn", {**before, "shown": big(1)}),
                 ("bad already", {**before, "bad": True}),
+                ("a send before", {**before, "sent": True}),
+                ("zero for no send", {**before, "sent": 0}),
+                ("no send decision", {name: value for name, value in before.items() if name != "sent"}),
                 ("a run that had ended", {**before, "live": members(2)}),
                 ("no new send", {**before, "sends": big(1)}),
                 ("a run that ends with the send", {**before, "live": members(1)}),
@@ -485,6 +490,33 @@ class Verdict(unittest.TestCase):
                     with self.assertRaisesRegex(AssertionError, "seeded defect"):
                         shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
 
+    def test_the_moves_are_those_of_the_model(self):
+        shows, good, _ = DEFECTS["ask"]
+
+        def at(stamp, listed, moves):
+            """The mutant's repeat of one request that succeeded, never refused."""
+            key = stamp * 10 + 1
+            return {**good, "seen": screen(stamp, 0), "list": big(listed), "ev": need(key), "a": pending(key),
+                    "moves": big(moves)}
+
+        for what, stamp, listed, moves, accepted in (
+                ("a newer list not yet seen", 1, 3, 1, True),
+                ("a jump over one list", 3, 3, 2, True),
+                ("six selections", 1, 1, 6, True),
+                ("six selections and two advances", 3, 3, 8, True),
+                ("a newer screen that no move led to", 2, 2, 1, False),
+                ("a seventh selection", 1, 1, 7, False),
+                ("more than two advances", 3, 3, 9, False)):
+            model = self.model()
+            with self.subTest(what):
+                state = at(stamp, listed, moves)
+                path = self.trace(model, state, before=quiet(state))
+                if accepted:
+                    shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
+                else:
+                    with self.assertRaisesRegex(AssertionError, "seeded defect"):
+                        shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
+
     def test_the_list_is_not_older_than_the_screen(self):
         shows, good, _ = DEFECTS["ask"]
         other = {**good, **OTHER_DETAIL}
@@ -596,6 +628,10 @@ class Verdict(unittest.TestCase):
                 ("a runtime error on stderr", done(1, VIOLATION, INVARIANT + b"[error] Runtime error (12ms).\n")),
                 ("a second violation on stderr", done(1, VIOLATION, INVARIANT + VIOLATION)),
                 ("another error on stdout", done(1, VIOLATION + b"error: other\n", INVARIANT)),
+                ("a coloured second violation", done(1, VIOLATION + RED + VIOLATION, INVARIANT)),
+                ("a coloured violation on stderr", done(1, VIOLATION, INVARIANT + RED + VIOLATION)),
+                ("a coloured error on stderr", done(1, VIOLATION, INVARIANT + RED + b"error: other\n")),
+                ("a coloured error on stdout", done(1, VIOLATION + RED + b"error: other\n", INVARIANT)),
                 ("switched streams", done(1, INVARIANT, VIOLATION)),
                 ("a verdict without the error", done(1, VIOLATION))):
             model = self.model()
@@ -949,6 +985,33 @@ class Progress(unittest.TestCase):
         with self.assertRaises(AssertionError):
             runs.require_events([step, ask, more, last], two, "a step missing")
 
+    def test_an_object_is_no_event_array(self):
+        want = [self.STEP, self.ASK, self.LAST]
+        for events in (want, [self.STEP, self.ASK, self.MORE, self.LAST]):
+            with self.subTest(events=events):
+                runs.require_events(events, want, "an array")
+                # Its keys iterate in the same order.
+                with self.assertRaisesRegex(AssertionError, "no array"):
+                    runs.require_events(dict.fromkeys(events), want, "an object")
+
+    def test_events_are_formatted_only_for_a_failure(self):
+        class Counted(list):
+            formatted = 0
+
+            def __repr__(self):
+                self.formatted += 1
+                return super().__repr__()
+
+        want = [self.STEP, self.ASK, self.LAST]
+        burst = Counted([self.STEP, self.ASK, self.MORE, self.MORE, self.MORE, self.LAST])
+        runs.require_events(burst, want, "a burst")
+        self.assertEqual(burst.formatted, 0)
+        misplaced = Counted([self.MORE, *want])
+        with self.assertRaises(AssertionError) as caught:
+            runs.require_events(misplaced, want, "misplaced")
+        self.assertEqual(str(caught.exception), f"misplaced: progress outside a dispatch: {list(misplaced)!r}")
+        self.assertEqual(misplaced.formatted, 1)
+
 
 class Homes(unittest.TestCase):
     def check(self, accepted=(), writes=None, says=None):
@@ -1083,6 +1146,47 @@ class Held(unittest.TestCase):
             return len(self.probed) <= alive
 
         return held.settle_launch(self.ledger, child, before, passed, ready, probe, self.clock, self.clock.sleep)
+
+    def finished_runs(self, records):
+        """runs.runs up to the launch of its held run, with a fake noko whose
+        completed ask run left `records` (None: no ledger). No process starts."""
+        base = Path(tempfile.mkdtemp()).resolve()
+        home = base / "home"
+        (home / shell.APP).mkdir(parents=True)
+
+        def run(noko, *args):
+            if args[:2] == ("run", "ask") and records is not None:
+                (base / "record" / "ledger").write_bytes(records)
+
+        box = SimpleNamespace(base=base, home=home, run=run, env=dict)
+        with mock.patch.object(runs.shell, "Box", lambda *a: box), \
+                mock.patch.object(runs.subprocess, "Popen", side_effect=LookupError("launched")) as popen:
+            try:
+                runs.runs("driver", "noko", base)
+            finally:
+                self.launched = popen.call_count
+
+    def test_the_finished_run_launched_once(self):
+        with self.assertRaisesRegex(LookupError, "launched"):
+            self.finished_runs(launch(100))
+        self.assertEqual(self.launched, 1)
+        for what, records in (("two launches", launch(100) + launch(200)), ("no ledger", None), ("an empty one", b""),
+                              ("a cut record", launch(100)[:-1]), ("a record without a prompt", b'{"pid": 100}\n'),
+                              ("a cut record after one", launch(100) + launch(200)[:-1])):
+            with self.subTest(what):
+                with self.assertRaisesRegex(AssertionError, "finished run"):
+                    self.finished_runs(records)
+                self.assertEqual(self.launched, 0)
+        self.assertEqual(self.probed, [])
+
+    def test_an_overflowing_number_is_no_launch(self):
+        record = launch(200)[:-2] + b', "x": 1e400}\n'
+        problems = self.settle(Child(), True, records=launch(100) + record)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn("beyond the floats", problems[0])
+        self.assertIn("no complete launch record", problems[1])
+        self.assertNotIn("1e400", str(problems))
+        self.assertEqual(self.probed, [])
 
     def test_a_passed_run_signals_nothing(self):
         child = Child()
@@ -1994,6 +2098,13 @@ class DuplicateKeys(unittest.TestCase):
                            (b'[{"n":{"state":"a","state":"b"}}]', list)):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 held.strict_value(data, root)
+
+    def test_a_number_beyond_the_floats(self):
+        for data, root in ((b'[1e400]', list), (b'{"a":{"b":-1e400}}', dict)):
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, "beyond the floats"):
+                held.strict_value(data, root)
+        big_integer = 10 ** 400 + 1
+        self.assertEqual(held.strict_value(b"[1.5e300, %d]" % big_integer, list), [1.5e300, big_integer])
 
     def test_the_session_list(self):
         def listed(out):

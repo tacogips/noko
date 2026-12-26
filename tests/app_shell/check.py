@@ -218,15 +218,17 @@ def members(value):
 def violated(result, trace, model, shows):
     """The one accepted end of a run of a seeded model: exit 1, on both streams
     together only the verdict that says violation (stdout) and the error that
-    says so (stderr), and a trace of this model whose states end in the defect."""
-    streams = [(name, text.decode(errors="replace"))
-               for name, text in (("stdout", result.stdout), ("stderr", result.stderr))]
+    says so (stderr), and a trace of this model whose states end in the defect.
+    Lines are read without their colour codes; the report keeps the raw log."""
+    raw = [(name, text.decode(errors="replace"))
+           for name, text in (("stdout", result.stdout), ("stderr", result.stderr))]
+    streams = [(name, harness.ANSI.sub("", text)) for name, text in raw]
     whole = "".join(text for _, text in streams)
     verdicts, errors = ([(name, line) for name, text in streams for line in text.splitlines()
                          if line.startswith(mark)] for mark in ("[", "error:"))
     require(result.returncode == 1 and len(verdicts) == 1 and verdicts[0][0] == "stdout"
             and verdicts[0][1].startswith("[violation] Found an issue ") and "No violation found" not in whole,
-            f"{model.name}: not one violation: exit {result.returncode}: {whole[-2000:]!r}")
+            f"{model.name}: not one violation: exit {result.returncode}: {''.join(text for _, text in raw)[-2000:]!r}")
     equal(errors, [("stderr", "error: Invariant violated")], model.name + " errors")
     # Not through a link: a link could name the trace of an earlier run.
     try:
@@ -258,7 +260,8 @@ def sent_before_display(states):
     """confirm.qnt: a confirmation sent the cancel of a live run whose prompt was
     not drawn. Arming clears `shown` and only the draw of the armed run sets it
     and makes Ready, so an undrawn send has shown 0 and a new Sent record. The
-    step before it left that run Armed. confirm.qnt emit keeps the live runs of a
+    step before it left that run Armed and had sent nothing: after any send
+    emit leaves Sent. confirm.qnt emit keeps the live runs of a
     confirmation and counts it and its send once, never more sends than
     confirmations. A ticket stays outstanding only while its send is Sent, so
     none is open on either side of this step: with one, safe was at its limit
@@ -281,7 +284,7 @@ def sent_before_display(states):
             and number(record["ticket"]) == 0 and number(event["run"]) == 0
             and number(event["ticket"]) == 0 and number(last["shown"]) == 0
             and armed["phase"] == "Armed" and number(armed["run"]) == run and number(armed["ticket"]) == 0
-            and number(before["shown"]) == 0 and before["bad"] is False
+            and number(before["shown"]) == 0 and before["bad"] is False and before.get("sent") is False
             and members(before["outstanding"]) == set() and members(last["outstanding"]) == set()
             and number(last["nextTicket"]) == issued and members(last["answered"]) == answered
             # Distinct integers, so their count and range say which they are.

@@ -20,7 +20,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tests/app_shell"))
-from held import REAP_LIMIT, held_run, launches  # noqa: E402
+from held import REAP_LIMIT, finished_launch, held_run  # noqa: E402
 import harness  # noqa: E402
 
 
@@ -240,11 +240,14 @@ def require_events(events, want, what):
     """The events are want, in this order, with any number of progress records
     while a dispatch is open and none elsewhere: runstate takes Progress only for
     a dispatched step (odin/runstate/transition.odin) and these workflows run one
-    step at a time."""
+    step at a time. An object iterates over its keys and is no ordered array."""
+    require(isinstance(events, list), f"{what}: the events are no array: {type(events).__name__}")
     dispatched, rest = False, []
     for event in events:
         if event == "progress||":
-            require(dispatched, f"{what}: progress outside a dispatch: {events!r}")
+            # Not require: its message would format every event for each record.
+            if not dispatched:
+                raise AssertionError(f"{what}: progress outside a dispatch: {events!r}")
             continue
         dispatched = event == "dispatch||"
         rest.append(event)
@@ -357,8 +360,8 @@ def runs(driver, noko, directory):
     box.run(noko, "run", "ask", *grant)
     (box.base / "record" / "mode").write_text("hold")
     ledger = box.base / "record" / "ledger"
-    # The launch of the finished run of ask, which the cleanup leaves alone.
-    earlier = len(launches(ledger))
+    # The one launch of the finished run of ask, which the cleanup leaves alone.
+    earlier = finished_launch(ledger)
 
     with open(box.base / "held.log", "wb") as log:
         held = subprocess.Popen([str(noko), "run", "ask", *grant], env=box.env(), cwd=box.base,

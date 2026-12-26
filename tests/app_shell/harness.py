@@ -45,10 +45,12 @@ COUNTS = {
 }
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-SUMMARY = re.compile(r"Finished (\d+) tests? in \S+\.(.*)")
+SUMMARY = re.compile(r"Finished (\d+) (tests?) in \S+\.(.*)")
 # The start of the runner's count record, whole or cut anywhere after the count.
 # A diagnostic with a prefix of its own is none.
 COUNT_RECORD = re.compile(r"Finished \d+(?:(?: t| te| tes)?$| tests?\b)")
+# The start of a failure record, whole or cut anywhere after the name.
+NAMED_ROW = re.compile(r" - \w+\.\w+")
 # The whole record: " - package.name", padding, a tab, a reason and the LF.
 FAILED_LINE = re.compile(r" - (\w+)\.(\w+) *\t[ \t]*\S[^\n]*\n")
 
@@ -267,18 +269,23 @@ def read_summary(stdout, stderr, returncode, name, total, label):
     # The runner writes LF only: from the summary on, a carriage return is no end.
     check(not any("\r" in line for line in lines[at:]), "a carriage return in the report")
     check(int(summary[1]) == total, f"ran {summary[1]} of {total} tests")
-    tail = summary[2].strip()
-    some = re.fullmatch(r"(\d+) tests? failed\.", tail)
-    if tail in ("All tests were successful.", "The test was successful."):
+    # core/testing chooses the noun and the verdict by the total, and the noun of
+    # a partial failure by the number that failed.
+    one = total == 1
+    check(summary[2] == ("test" if one else "tests"), f"the noun {summary[2]!r} for {total} tests")
+    tail = summary[3].strip()
+    some = re.fullmatch(r"(\d+) (tests?) failed\.", tail)
+    if tail == ("The test was successful." if one else "All tests were successful."):
         count = 0
-    elif tail in ("All tests failed.", "The test failed."):
+    elif tail == ("The test failed." if one else "All tests failed."):
         count = total
     else:
-        check(some is not None and 0 < int(some[1]) < total, f"summary {tail!r}")
+        check(some is not None and 0 < int(some[1]) < total
+              and some[2] == ("test" if int(some[1]) == 1 else "tests"), f"summary {tail!r}")
         count = int(some[1])
-    # The runner names failures after its summary. A whole record before it
-    # contradicts the report, unlike a diagnostic of a test.
-    early = [part for part in re.split(r"[\r\n]", "".join(lines[:at])) if FAILED_LINE.fullmatch(part + "\n")]
+    # The runner names failures after its summary. A record before it, whole or
+    # cut, contradicts the report, unlike a diagnostic with a prefix of its own.
+    early = [part for part in re.split(r"[\r\n]", "".join(lines[:at])) if NAMED_ROW.match(part)]
     check(not early, f"failure lines before the summary {early!r}")
     failed = []
     for line in lines[at + 1:]:
@@ -390,7 +397,10 @@ def require_forced_exit(package, stdout, stderr, returncode):
     check(spoken == [held, report], "another or a cut line of a fixture")
     check(not any(tail and any(marker.startswith(tail) for marker in markers) for tail in (out[-1], err[-1])),
           "a cut line of a fixture")
-    check(CLEANUP_RAN not in stdout and CLEANUP_RAN not in stderr, "a deferred cleanup ran")
+    # Terminal codes can split the marker, and removing them can also eat its
+    # first letter: the streams are searched as written and without the codes.
+    check(not any(CLEANUP_RAN in text for text in (stdout, stderr, ANSI.sub("", stdout), ANSI.sub("", stderr))),
+          "a deferred cleanup ran")
     # The exit came before the runner could report: a completion, whole or cut,
     # means the test ran to its end.
     completed = count_records(stdout, stderr)

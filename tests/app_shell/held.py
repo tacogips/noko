@@ -11,6 +11,7 @@ ledger and ends itself after 30 seconds.
 """
 from contextlib import contextmanager
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -81,11 +82,20 @@ def _no_constant(name):
     raise ValueError(f"not JSON: {name}")
 
 
+def _finite(text):
+    value = float(text)
+    # 1e400 is a number of JSON that no float holds. Its text is not shown.
+    if not math.isfinite(value):
+        raise ValueError("a number beyond the floats")
+    return value
+
+
 def strict_value(data, root):
     """data (bytes) as one JSON value of the type `root`, dict or list, in UTF-8
     with no key twice at any depth and no NaN or infinity, else ValueError. Of
     two fields of one name neither is taken. No message holds a value of data."""
-    value = json.loads(data.decode("utf-8"), object_pairs_hook=_one_of_each, parse_constant=_no_constant)
+    value = json.loads(data.decode("utf-8"), object_pairs_hook=_one_of_each, parse_constant=_no_constant,
+                       parse_float=_finite)
     if type(value) is not root:
         raise ValueError("no object" if root is dict else "no array")
     return value
@@ -141,6 +151,17 @@ def new_launches(ledger, before):
         else:
             complete += 1
     return pids, complete, faults
+
+
+def finished_launch(ledger):
+    """1, the ledger lines of a finished run of one agent step: exactly one
+    complete record and nothing beside it. A second launch, a fault or no record
+    fails. Nothing is probed or signalled: the run has ended and its numbers may
+    belong to others."""
+    _, complete, faults = new_launches(ledger, 0)
+    if faults or complete != 1:
+        raise AssertionError(f"the finished run has {complete} complete launch records, want 1: {faults}")
+    return 1
 
 
 def reap(held, passed, limit=REAP_LIMIT):

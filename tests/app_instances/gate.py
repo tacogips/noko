@@ -75,7 +75,9 @@ def reposts_answered_key(states):
     A request is refused when the list moved past its stamp, and answer then
     shows the newer list, so every refusal is its own advance of seen.stamp from
     1: there are at most seen.stamp - 1. Each advance counted a move, as did the
-    first selection.
+    first selection, so a newer stamp than 1 is at least one advance. An advance
+    can jump over a stamp. Only select (while moves < 6) and a strict advance of
+    seen.stamp count, so moves <= 6 + seen.stamp - 1.
 
     The reader loads only the identity it was asked for, and only a success
     changes that. With a single success it has asked for the selection alone, so
@@ -91,7 +93,8 @@ def reposts_answered_key(states):
     read = number(last["read"])
     loaded = read in (0, 1, 2) and (posts - refusals != 1 or (read in (0, selected) and shown == 0))
     answered = (want == selected and last["flight"] == {"#set": []} and 0 <= refusals < posts
-                and refusals <= stamp - 1 and refusals + 1 <= moves and posts <= moves + refusals
+                and refusals <= stamp - 1 and posts <= moves + refusals
+                and 1 + max(refusals, int(stamp > 1)) <= moves <= 6 + stamp - 1
                 and number(last["nextTicket"]) == posts + 1)
     return (quiet_before(before, last) and answered and loaded and selected in (1, 2)
             and stamp in (1, 2, 3) and stamp <= listed <= 3 and key == stamp * 10 + selected

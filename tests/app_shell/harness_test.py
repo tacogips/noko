@@ -39,12 +39,13 @@ def output(total, failed=(), tail=None, name="appshell"):
     """What the runner prints at the end of a run, written from core/testing."""
     if tail is None:
         if not failed:
-            tail = "All tests were successful."
+            tail = "The test was successful." if total == 1 else "All tests were successful."
         elif len(failed) == total:
-            tail = "All tests failed."
+            tail = "The test failed." if total == 1 else "All tests failed."
         else:
             tail = f"{len(failed)} test{'' if len(failed) == 1 else 's'} failed."
-    lines = ["[ERROR] --- - a log line", f"Finished {total} tests in 12.5ms. \x1b[32m{tail}\x1b[0m"]
+    noun = "test" if total == 1 else "tests"
+    lines = ["[ERROR] --- - a log line", f"Finished {total} {noun} in 12.5ms. \x1b[32m{tail}\x1b[0m"]
     lines += [f" - {name}.{test}    \texpected 1" for test in failed]
     if failed and len(failed) != total:
         lines += ["", "To run only the failed tests, use:", f"\t-define:ODIN_TEST_NAMES={name}.{failed[0]},"]
@@ -111,6 +112,43 @@ class Reader(unittest.TestCase):
         # A diagnostic with a prefix of its own is no record.
         self.assertEqual(read("[INFO ] --- - appshell.b\tx\n" + output(3), 0), [])
         self.assertEqual(read("note: - appshell.b\tx\n" + output(3, ["a"]), 1), ["a"])
+
+    def test_a_cut_failure_row_before_the_summary_is_refused(self):
+        for row in (" - appshell.b\n", " - appshell.b\t\n", "note\r - appshell.b\n",
+                    "\x1b[31m - appshell.b\x1b[0m\n"):
+            for report, code in ((output(3), 0), (output(3, ["a"]), 1)):
+                for out, err in (("", row + report), (row, report), (report, row)):
+                    with self.subTest(row=row, code=code, first=out[:20]), self.assertRaises(AssertionError):
+                        read(err, code, out=out)
+        # A diagnostic with a prefix of its own is no record.
+        self.assertEqual(read("note: - appshell.b\n" + output(3), 0), [])
+        self.assertEqual(read("[INFO ] --- - appshell.b\t\n" + output(3, ["a"]), 1), ["a"])
+
+    def test_the_noun_and_the_verdict_match_the_count(self):
+        def summed(total, line, rows=()):
+            text = f"Finished {line}\n" + "".join(f" - appshell.{row}\tx\n" for row in rows)
+            return harness.read_summary("", text, 1 if rows else 0, "appshell", total, "control")
+
+        for total, line, rows in (
+                (1, "1 test in 1ms. The test was successful.", ()),
+                (1, "1 test in 1ms. The test failed.", ("a",)),
+                (3, "3 tests in 1ms. All tests were successful.", ()),
+                (3, "3 tests in 1ms. 1 test failed.", ("a",)),
+                (3, "3 tests in 1ms. 2 tests failed.", ("a", "b")),
+                (3, "3 tests in 1ms. All tests failed.", ("a", "b", "c"))):
+            with self.subTest(line=line):
+                self.assertEqual(summed(total, line, rows), list(rows))
+        for total, line, rows in (
+                (1, "1 tests in 1ms. The test was successful.", ()),
+                (1, "1 test in 1ms. All tests were successful.", ()),
+                (1, "1 test in 1ms. All tests failed.", ("a",)),
+                (3, "3 test in 1ms. All tests were successful.", ()),
+                (3, "3 tests in 1ms. The test was successful.", ()),
+                (3, "3 tests in 1ms. The test failed.", ("a", "b", "c")),
+                (3, "3 tests in 1ms. 1 tests failed.", ("a",)),
+                (3, "3 tests in 1ms. 2 test failed.", ("a", "b"))):
+            with self.subTest(line=line), self.assertRaises(AssertionError):
+                summed(total, line, rows)
 
     def test_a_cut_failure_row_is_refused(self):
         # One failure, so the count and the exit stay right however it is cut.
@@ -605,6 +643,15 @@ class ForcedExit(unittest.TestCase):
                     self.forced(package, good, out=out)
             with self.subTest(package=package, what="ordinary text on stdout"):
                 self.forced(package, good, out="[INFO ] --- note\n")
+            with self.subTest(package=package, what="coloured diagnostics"):
+                self.forced(package, f"\x1b[33mnote\x1b[0m\n{good}", out="\x1b[32m[INFO ] --- ok\x1b[0m\n")
+            # A colour code inside the text must not hide that a cleanup ran.
+            split = harness.CLEANUP_RAN.replace(" after", "\x1b[0m after") + "\n"
+            self.assertNotIn(harness.CLEANUP_RAN, split)
+            for stream, out, err in (("stdout", split, good), ("stderr", "", good + split)):
+                with self.subTest(package=package, what=f"a split cleanup on {stream}"):
+                    with self.assertRaisesRegex(AssertionError, "a deferred cleanup ran"):
+                        self.forced(package, err, out=out)
             # The runner reported: the test ran on and was not forced out.
             for completion in ("Finished 1 test in 1ms. The test failed.\n",
                                "Finished 1 test in 1ms. The test was successful.\n",
