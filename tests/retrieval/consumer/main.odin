@@ -673,6 +673,25 @@ case_display_bounds :: proc() {
 		check(utf8.rune_count_in_string(h.snippet) <= rt.DISPLAY_SCALARS, "snippet bound")
 		check(h.kind == .Task && h.stage == .Substring, "kind and stage")
 	}
+	// The distinct final scalar of the fitting match must remain in the snippet.
+	left := strings.repeat("é検🦉á", 20, context.temp_allocator)
+	needle := strings.concatenate({strings.repeat("q", 150, context.temp_allocator), "尾"}, context.temp_allocator)
+	right := strings.repeat("🦉検éá", 50, context.temp_allocator)
+	text := strings.concatenate({left, needle, right}, context.temp_allocator)
+	_ = add_task(e, "topic:alpha", text, true)
+	refresh_ok(s, view)
+	long_hit, lf := rt.search(s, view, needle, 5)
+	expect_failure(lf, .None, "interior fitting literal")
+	defer rt.results_release(&long_hit)
+	check(len(long_hit.hits) == 1, "unique interior hit")
+	if len(long_hit.hits) == 1 {
+		// Ten five-scalar blocks were before the old window. Drop one more
+		// scalar to expose all 151 matched scalars with 49 scalars of context.
+		context_text := strings.concatenate({"検🦉á", strings.repeat("é検🦉á", 9, context.temp_allocator)},
+			context.temp_allocator)
+		want := strings.concatenate({context_text, needle}, context.temp_allocator)
+		check(long_hit.hits[0].snippet == want, "exact interior fitting literal window")
+	}
 }
 
 // --- allocation failure sweep ---------------------------------------------------

@@ -73,6 +73,11 @@ next_head :: proc "contextless" (base: Head, generation: u64, target: Vector, v:
 	}
 }
 
+// Only an installed and flushed head can be acknowledged.
+acknowledge_install :: proc "contextless" (flushed: bool) -> bool {
+	return flushed
+}
+
 // Generation IDs and versions never wrap.
 next_generation :: proc "contextless" (previous: u64) -> (u64, bool) {
 	if previous == max(u64) {return 0, false}

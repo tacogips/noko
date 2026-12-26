@@ -12,13 +12,17 @@ rebuild, sync, status, query, idempotent retries, deletion, revocation, stale
 snapshots, corruption, refusal with no output and a comparison with disposable
 search and a brute-force eligible-corpus reference. Plain search stays no-write.
 Logs and metrics stay under .raven. Scratch is private (RAVEN_RUN_DIR)."""
+import atexit
 import collections
+from contextlib import contextmanager, ExitStack
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -55,12 +59,92 @@ FIELD = {"partial_swap": "head_gen", "early_advance": "head_gen", "skip_grant": 
 GOALS = ("neverPublish", "neverIncomplete", "neverBase", "neverGrant", "neverRevoked", "neverStale",
          "neverRefused", "neverSeen")
 
+# Directed witnesses whose exact terminal observations must reach replay.
+DIRECTED = {
+    "flushed_install_run": ("Ok", 2, []),
+    "uncertain_install_run": ("Uncertain", 2, []),
+    "uncertain_reopen_run": ("Ok", 2, [1, 2, 3]),
+    "uncertain_prior_run": ("Ok", 1, []),
+    "uncertain_new_run": ("Ok", 2, []),
+    "uncertain_absent_run": ("Ok", 0, []),
+    "fault_refused_run": ("Incomplete", 1, []),
+    "principal_switch_run": ("Ok", 1, [1, 2, 3]),
+    "uncovered_source_run": ("Ok", 1, [1]),
+    "missing_current_source_run": ("Ok", 1, [1]),
+    "zero_version_source_run": ("Stale", 1, []),
+}
+
+
+def itf_number(value):
+    return int(value["#bigint"])
+
+
+def legacy_projection_controls(evidence, require):
+    def state(name, step):
+        return json.loads((evidence / f"{name}.itf.json").read_text())["states"][step]
+
+    flushed = state("flushed_install_run", 9)
+    unflushed = state("uncertain_install_run", 9)
+    require(flushed["prev"] == unflushed["prev"], "flush controls used different preinstall states")
+    require(flushed["inp"] == dict(unflushed["inp"], a={"#bigint": "0"}), "flush is not the sole input difference")
+    # The old transition ignored publish operands and assigned Ok to any installation.
+    def publication(row):
+        return {key: value for key, value in row["cur"].items() if key not in ("pending", "prior")}
+
+    require(publication(flushed) == publication(unflushed) and flushed["status"] == "Ok"
+            and unflushed["status"] == "Uncertain", "old publish observation did not hide the flush failure")
+    observations = {"publication": {"old": ["Ok", "Ok"], "new": [flushed["status"], unflushed["status"]]}}
+
+    # Before principal and source presence were recorded, the read decision used
+    # existence, active, epoch, requested cursors and their version/image pairs.
+    def read_inputs(head, world):
+        def cursors(vector):
+            return [(src["ver"], src["img"]) for src in vector["s"]]
+
+        return head["exists"], world["active"], head["epoch"] == world["epoch"], cursors(head), cursors(world)
+
+    for name, step, wanted in (("principal_switch_run", 7, "Stale"),
+                               ("uncovered_source_run", 8, "Widening"),
+                               ("missing_current_source_run", 7, "Stale")):
+        row = state(name, step)
+        head, world = row["cur"]["head"], row["cur"]["w"]
+        fixed_head, fixed_world = head, world
+        if name == "principal_switch_run":
+            require(head["principal"] != world["principal"], "principal control did not change identity")
+            fixed_world = dict(world, principal=head["principal"])
+        else:
+            require(head["s"][1]["available"] != world["s"][1]["available"], "source control did not change presence")
+            if name == "uncovered_source_run":
+                fixed_head = dict(head, s=[head["s"][0], dict(head["s"][1], available=True)])
+            else:
+                fixed_world = dict(world, s=[world["s"][0], dict(world["s"][1], available=True)])
+        projected = read_inputs(head, world)
+        require(projected == read_inputs(fixed_head, fixed_world) and all(projected[:3])
+                and projected[3] == projected[4], f"old read inputs differ for {name}")
+        require(row["status"] == wanted and row["cur"]["visible"] == [], f"wrong new refusal for {name}")
+        observations[name] = {"step": step, "old_inputs": projected, "old": ["Allow", "Allow"], "new": wanted}
+    (evidence / "legacy-projections.json").write_text(json.dumps(observations, indent=2))
+
 
 def load_cases():
     spec = importlib.util.spec_from_file_location("searchcli_check", ROOT / "tests/searchcli/check.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def publication_control(exit_code, output, control):
+    """Match the complete pinned Lean diagnostic, including each false proposition."""
+    fields = ("literalDone", "wordDone", "verified", "pinsSame")
+    expected = []
+    for field, line, column in zip(fields, (17, 18, 19), (69, 66, 66)):
+        update = ", ".join(f"{name} := " + ("false" if name == field else "__src." + name)
+                           for name in fields)
+        expected.append(
+            f"{control}:{line}:{column}: error: Tactic `decide` proved that the proposition\n"
+            f"  publishes\n      (let __src := fine;\n      {{ {update} }}) =\n    false\nis false\n"
+        )
+    return exit_code == 1 and output == "".join(expected)
 
 
 def from_anywhere(model, invariant, depth, port):
@@ -130,6 +214,8 @@ def gate(pool):
     print("evidence", evidence.relative_to(ROOT), "initial load", os.getloadavg(), flush=True)
     summary = {"revision": git("rev-parse", "HEAD"), "steps": [], "quint_verify": []}
 
+    atexit.register(lambda: (evidence / "summary.json").write_text(json.dumps(summary, indent=2)))
+
     def run(name, argv, env=None, expect_fail=False, cwd=None):
         log = evidence / (name + ".log")
         merged = dict(os.environ, **(env or {}))
@@ -141,7 +227,7 @@ def gate(pool):
         ok = (result.returncode != 0) if expect_fail else (result.returncode == 0)
         elapsed = round(time.monotonic() - started, 2)
         summary["steps"].append({"name": name, "exit": result.returncode, "seconds": elapsed,
-                                 "expected_failure": expect_fail, "log": str(log.relative_to(ROOT))})
+                                 "expected_failure": expect_fail, "argv": list(map(str, argv)), "log": str(log.relative_to(ROOT))})
         print(name, "exit", result.returncode, f"in {elapsed:.2f}s",
               "(expected failure)" if expect_fail else "", flush=True)
         if not ok:
@@ -206,9 +292,48 @@ def gate(pool):
         require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
     require(code.count("theorem") >= 10 and code.count("example") >= 15, "proof file lost theorems or witnesses")
     run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
-    run("lean-negative-baseline", [ROOT / ".raven/raven", "lean", "prove", TESTS / "negative/Baseline.lean"])
-    run("lean-negative-control", [ROOT / ".raven/raven", "lean", "prove", TESTS / "negative/Control.lean"],
-        expect_fail=True)
+    baseline = TESTS / "negative/Baseline.lean"
+    control = TESTS / "negative/Control.lean"
+    good_definition = "c.literalDone && c.wordDone && c.verified && c.pinsSame"
+    bad_definition = "(c.literalDone || c.wordDone) && c.pinsSame"
+    baseline_body = baseline.read_text().split("namespace Control\n", 1)[1]
+    control_body = control.read_text().split("namespace Control\n", 1)[1]
+    require(baseline_body.count(good_definition) == 1
+            and baseline_body.replace(good_definition, bad_definition) == control_body,
+            "publication control differs outside the intended definition")
+    lean_argv = [ROOT / ".raven/raven", "lean", "prove"]
+    run("lean-negative-baseline", [*lean_argv, baseline])
+    diagnostic = run("lean-negative-control", [*lean_argv, control], expect_fail=True)
+    require(publication_control(exit_of_last(), diagnostic, control), "wrong publication-control diagnostic")
+    for label, altered in (("location", diagnostic.replace(":17:69:", ":17:68:", 1)),
+                           ("omitted", diagnostic[diagnostic.index(f"{control}:18:"):]),
+                           ("duplicate", diagnostic + diagnostic)):
+        require(not publication_control(1, altered, control), f"accepted {label} diagnostic")
+    require(not publication_control(0, diagnostic, control), "accepted control with exit zero")
+    for label, source in (("unrelated", control.read_text().replace(bad_definition, good_definition)),
+                          ("mixed", control.read_text())):
+        scratch = evidence / label
+        scratch.mkdir()
+        unrelated = scratch / "Control.lean"
+        unrelated.write_text(source + "\n#check unknown_publication_control_identifier\n")
+        output = run(f"lean-negative-{label}", [*lean_argv, unrelated], expect_fail=True)
+        require(exit_of_last() == 1 and "Unknown identifier `unknown_publication_control_identifier`" in output,
+                f"{label} did not run its intended Lean error")
+        require(not publication_control(exit_of_last(), output, unrelated),
+                f"accepted {label} Lean failure")
+    retention = evidence / "LiveDeletion.lean"
+    proof_prefix = lean.read_text().split("\ninductive LiveStep ", 1)[0]
+    pin_guard = "retire owned false false = true ∧ ¬isHead s id ∧ ¬referenced s id"
+    require(proof_prefix.count(pin_guard) == 1, "live pin control anchor")
+    retention.write_text(proof_prefix + "\nend Searchindex\n")
+    run("lean-live-deletion-clean", [*lean_argv, retention])
+    retention.write_text(proof_prefix.replace(pin_guard, pin_guard.replace("¬referenced s id", "True"))
+                         + "\nend Searchindex\n")
+    output = run("lean-live-deletion-control", [*lean_argv, retention], expect_fail=True)
+    obligation_line = next(i for i, line in enumerate(proof_prefix.splitlines(), 1) if "exact fun same => allow.2.2" in line)
+    require(exit_of_last() == 1 and output.count(": error") == 1
+            and f"{retention}:{obligation_line}:" in output and "Function expected" in output,
+            f"unrelated live-deletion proof failure: {output}")
 
     # --- unit tests: checked and speed builds, bad memory fatal --------------------------
     env = {"TMPDIR": str(work)}
@@ -224,6 +349,7 @@ def gate(pool):
                     f"-out:{work}/unit-{mutant}"], expect_fail=True, env=env)
         require(transcripts.unit_verdict(exit_of_last(), text, UNIT_TESTS["policy"], FAILED_TESTS[mutant]),
                 f"control {mutant} did not fail exactly {FAILED_TESTS[mutant]}")
+    native_publication_controls(run, exit_of_last, require, evidence, flags, env)
     for pkg in ("odin/retrieval", "odin/operator"):
         label = pkg.split("/")[-1]
         text = run("unit-" + label, ["odin", "test", pkg, *flags, "-o:none", f"-out:{work}/{label}"], env=env)
@@ -239,7 +365,16 @@ def gate(pool):
                                          "--out-itf", str(evidence / "{test}.itf.json")])
     require("passing" in witnesses and "failing" not in witnesses, "witness runs did not all pass")
     traces = sorted(evidence.glob("*_run*.itf.json")) or sorted(evidence.glob("*.itf.json"))
-    require(len(traces) >= 14, "expected a trace per named witness")
+    names = set(re.findall(r"^  run (\w+_run)\s*=", model.read_text(), re.M))
+    require(len(names) == 22 + len(DIRECTED), "named witness count changed")
+    require({trace.name for trace in traces} == {f"{name}.itf.json" for name in names},
+            "expected a trace for every named witness")
+    for name, (verdict, generation, visible) in DIRECTED.items():
+        terminal = json.loads((evidence / f"{name}.itf.json").read_text())["states"][-1]
+        require((terminal["status"], itf_number(terminal["cur"]["head"]["gen"]),
+                 list(map(itf_number, terminal["cur"]["visible"]))) == (verdict, generation, visible),
+                f"unexpected terminal state for {name}")
+    legacy_projection_controls(evidence, require)
     proof = pool.submit(prove_model, model.resolve(), work, evidence, summary["quint_verify"], require)
     # One process writes every seeded trace: {seq} counts from zero.
     run("quint-seeds", ["quint", "run", model, "--backend", "rust", "--invariant", "inductive", "--max-steps", str(STEPS),
@@ -255,12 +390,13 @@ def gate(pool):
     for goal in GOALS:
         target = evidence / f"reach-{goal}.itf.json"
         text = run("quint-reach-" + goal, ["quint", "run", model, "--backend", "rust", "--invariant", goal,
-                                           "--max-steps", "8", "--max-samples", "200000", "--seed", "12345",
+                                           "--step", "reachStep", "--max-steps", "8", "--max-samples", "200000", "--seed", "12345",
                                            "--verbosity", "1", "--out-itf", str(target)], expect_fail=True)
         require(re.search(r"^\[violation\] Found an issue", text, re.M) and re.search(rf"❌ {goal}$", text, re.M),
                 f"{goal} was not reached")
         require(2 <= len(json.loads(target.read_text())["states"]) <= 9, f"{goal} has no trace")
         traces.append(target)
+    traces.extend(sorted((TESTS / "regression").glob("*.itf.json")))
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
@@ -288,8 +424,15 @@ def gate(pool):
                        expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})
         require(exit_of_last() == 1 and "STATE_MISMATCH" in mismatch and f"field {FIELD[mutant]}:" in mismatch,
                 f"minimizing changed the diagnostic for {mutant}")
+        if mutant == "ignored_tombstone":
+            for field, values in (("status", ("Ok", "Incomplete")),
+                                  ("head_gen", ("2", "1")),
+                                  ("head_keys", ("[true, false, true]", "[true, true, true]"))):
+                require(transcripts.mismatch(exit_of_last(), mismatch, minimized, field, (None, "publish"), values),
+                        f"tombstone lacks exact {field} comparison: {mismatch}")
         run("minimized-" + mutant + "-clean", [clean, minimized], env={"RAVEN_RUN_DIR": str(work)})
         summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "minimized": str(minimized.relative_to(ROOT))}
+    replay_tuple_controls(run, exit_of_last, require, evidence, work)
     run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
 
     # --- built binaries: debug and speed -----------------------------------------------------
@@ -299,7 +442,18 @@ def gate(pool):
     fixture = work / "fixture"
     run("build-fixture", ["odin", "build", ROOT / "tests/searchcli/fixture", "-vet", check_modes.tool(), f"-out:{fixture}"])
     run("operator-discovery", [sys.executable, "-B", ROOT / "odin/operator/tests/check.py", noko])
+    host = work / "search-host"
+    run("host-build", ["odin", "build", TESTS / "host", "-vet", check_modes.tool(), f"-out:{host}"])
+    flush_cli = work / "noko-final-flush-fault"
+    run("build-noko-final-flush-fault", ["odin", "build", ROOT / "odin/cmd/noko", "-vet",
+                                       check_modes.tool(), "-define:SEARCHINDEX_TEST_PARENT_FLUSH=true",
+                                       f"-out:{flush_cli}"])
+    deleted_cli = work / "noko-ignored-tombstone"
+    run("build-noko-ignored-tombstone", ["odin", "build", ROOT / "odin/cmd/noko", "-vet",
+                                       check_modes.tool(), "-define:SEARCHINDEX_MUTANT=ignored_tombstone",
+                                       f"-out:{deleted_cli}"])
     base = load_cases()
+    host_cases(base, debug, fixture, host, flush_cli, deleted_cli, work, evidence)
     metrics = {"binaries": {}}
     for label, binary in check_modes.select((("debug", debug), ("speed", noko))):
         cases = IndexCases(base, binary, fixture, work / ("cases-" + label), evidence)
@@ -312,6 +466,301 @@ def gate(pool):
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
     print("SEARCHINDEX_METRICS", json.dumps(metrics))
     print("searchindex check passed", (evidence / "summary.json").relative_to(ROOT))
+
+
+def native_publication_controls(run, exit_of_last, require, evidence, flags, env):
+    native_test = "released_generation_is_retired_however_far_the_head_moved"
+    for label, connected, mutant in (("tombstone-disconnected", False, "ignored_tombstone"),
+                                     ("tombstone-shipped", True, "ignored_tombstone"),
+                                     ("flush-false-success", True, None)):
+        root = evidence / label
+        pkg = root / "odin/searchindex"
+        shutil.copytree(PKG, pkg)
+        (root / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
+        for sibling in PKG.parent.iterdir():
+            if sibling.is_dir() and sibling != PKG:
+                (root / "odin" / sibling.name).symlink_to(sibling, target_is_directory=True)
+        if not connected:
+            writer = pkg / "engine/writer_darwin.odin"
+            text = writer.read_text()
+            guard = "if !policy.live_after(true, false) {"
+            require(text.count(guard) == 1, "native tombstone anchor")
+            writer.write_text(text.replace(guard, "{"))
+        if mutant is None:
+            policy = pkg / "policy/policy.odin"
+            text = policy.read_text()
+            require(text.count("return flushed") == 1, "native flush acknowledgement anchor")
+            policy.write_text(text.replace("return flushed", "return true"))
+        defines = [] if mutant is None else [f"-define:SEARCHINDEX_MUTANT={mutant}"]
+        output = run(label, ["odin", "test", pkg, *flags, check_modes.tool(), *defines,
+                             f"-define:ODIN_TEST_NAMES={native_test}", f"-out:{root}/unit"],
+                     expect_fail=connected, env=env)
+        expected = (native_test,) if connected else ()
+        require(transcripts.unit_verdict(exit_of_last(), output, 1, expected), f"wrong {label} verdict")
+        if mutant is None:
+            require("final parent flush acknowledgement" in output, "flush control did not acknowledge failure")
+        elif connected:
+            for mode in ("Literal", "Word"):
+                require(f"{mode} shadow tombstone retained record=true posting=true" in output,
+                        f"{mode} native removal was not observed in the reopened shadow")
+            require("retained record and posting disagree" not in output, "only half the tombstone survived")
+
+
+def replay_tuple_controls(run, exit_of_last, require, evidence, work):
+    source = (POLICY / "policy.odin").read_text()
+    install = "return Head{exists = true, generation = generation, vector = target}"
+
+    def prepare(label, policy_source):
+        scratch = evidence / ("source-" + label)
+        pkg = scratch / "odin/searchindex"
+        shutil.copytree(PKG / "replay", pkg / "replay")
+        (pkg / "policy").mkdir()
+        (scratch / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
+        (pkg / "policy/policy.odin").write_text(policy_source)
+        return pkg / "replay"
+
+    def old_replay(label, path, trace):
+        replay = path / "main.odin"
+        text = replay.read_text()
+        anchor = "if after == sh.target.binding {"
+        require(text.count(anchor) == 1, "old projection anchor")
+        replay.write_text(text.replace(anchor, "if after != before.binding {"))
+        binary = work / f"old-replay-{label}"
+        run("old-replay-build-" + label, ["odin", "build", path, "-vet", check_modes.tool(), f"-out:{binary}"])
+        run("old-replay-control-" + label, [binary, trace])
+
+    def notes_cursor(version, last=0):
+        return f"Cursor{{version = {version}, image = {[1, *([0] * 30), last]}}}"
+
+    cases = [
+        ("wrong-generation", install, install.replace("generation = generation", "generation = generation + 1"),
+         "publish_run", 4, "publish", "head_gen", ("1", "2")),
+        ("wrong-image", install, "v := target; v.image[1][31] = 1; " + install.replace("vector = target", "vector = v"),
+         "publish_run", 4, "publish", "cursor_notes", (notes_cursor(1), notes_cursor(1, 1))),
+        ("wrong-principal", install, "v := target; v.principal += 1; " + install.replace("vector = target", "vector = v"),
+         "publish_run", 4, "publish", "head_principal", ("1", "2")),
+        ("wrong-presence", install, "v := target; v.present[1] = false; " + install.replace("vector = target", "vector = v"),
+         "publish_run", 4, "publish", "head_presence", ("[true, true]", "[true, false]")),
+        ("wrong-epoch", install, "v := target; v.epoch += 1; " + install.replace("vector = target", "vector = v"),
+         "publish_run", 4, "publish", "head_epoch", ("1", "2")),
+        ("wrong-version", install, "v := target; v.version[1] += 1; " + install.replace("vector = target", "vector = v"),
+         "publish_run", 4, "publish", "cursor_notes", (notes_cursor(1), notes_cursor(2))),
+        ("wrong-existence", install, install.replace("exists = true", "exists = false"),
+         "publish_run", 4, "publish", "head_exists", ("true", "false")),
+        ("false-ack", "return flushed", "return true",
+         "uncertain_reopen_run", 9, "publish", "status", ("Uncertain", "Ok")),
+        ("ignore-principal", "head.vector.principal != now.principal || ", "",
+         "principal_switch_run", 7, "query", "status", ("Stale", "Ok")),
+        ("ignore-coverage", "if want[i] && !head.vector.present[i] {return .Widening}",
+         "if false && want[i] && !head.vector.present[i] {return .Widening}",
+         "uncovered_source_run", 8, "query", "status", ("Widening", "Ok")),
+        ("ignore-current-presence", "!now.present[i] || ", "",
+         "missing_current_source_run", 7, "query", "status", ("Stale", "Ok")),
+    ]
+    old_replay("clean", prepare("old-clean", source), evidence / "publish_run.itf.json")
+    for label, before, after, trace, step, action, field, values in cases:
+        require(source.count(before) == (2 if before == install else 1), f"mutation anchor {label}")
+        prior, anchor, end = source.rpartition(before)
+        path = prepare(label, prior + after + end)
+        binary = work / f"replay-{label}"
+        run("replay-build-" + label, ["odin", "build", path, "-vet",
+                                     check_modes.tool(), f"-out:{binary}"])
+        original = evidence / f"{trace}.itf.json"
+        output = run("replay-control-" + label, [binary, original], expect_fail=True)
+        headers = re.findall(r"^.* step \d+ action \S+ kind \S+$", output, re.M)
+        require(len(headers) == 1 and transcripts.mismatch(exit_of_last(), output, original, field,
+                                                            (step, action), values),
+                f"wrong {label} failure: {output}")
+        require(not transcripts.MEMORY.search(output) and f"  replay: {binary} {original}" in output,
+                f"incomplete or unrelated {label} failure: {output}")
+        minimized = evidence / f"minimized-{label}.itf.json"
+        run("shrink-" + label, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py",
+                                original, minimized],
+            env={"RAVEN_RUNNER_BIN": str(binary), "RAVEN_RUN_DIR": str(work)})
+        output = run("minimized-" + label + "-fails", [binary, minimized], expect_fail=True)
+        require(transcripts.mismatch(exit_of_last(), output, minimized, field, (None, action), values),
+                f"minimizing changed {label} failure")
+        run("minimized-" + label + "-clean", [work / "replay-clean", minimized])
+        if before == install:
+            # Reproduce the former head substitution on the same schema and mutant.
+            old_replay(label, path, original)
+
+
+@contextmanager
+def held_process(host, mode, args, env, evidence):
+    ready_read, ready_write = os.pipe()
+    release_read, release_write = os.pipe()
+    argv = [str(host), mode, str(ready_write), str(release_read), *map(str, args)]
+    with ExitStack() as fds:
+        ready = fds.enter_context(os.fdopen(ready_read, "rb", buffering=0))
+        release = fds.enter_context(os.fdopen(release_write, "wb", buffering=0))
+        child_ready = fds.enter_context(os.fdopen(ready_write, "wb", buffering=0))
+        child_release = fds.enter_context(os.fdopen(release_read, "rb", buffering=0))
+        with subprocess.Popen(argv, pass_fds=(ready_write, release_read), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=env) as process:
+            child_ready.close()
+            child_release.close()
+            try:
+                if not select.select([ready], [], [], 30)[0] or ready.read(1) != b"R":
+                    raise RuntimeError(f"{mode} did not reach its barrier")
+                yield process
+            finally:
+                try:
+                    release.write(b"G")
+                except BrokenPipeError:
+                    pass
+                try:
+                    stdout, stderr = process.communicate(timeout=30)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    stdout, stderr = process.communicate()
+                evidence.write_text(json.dumps({"argv": argv, "exit": process.returncode,
+                    "stdout": stdout.decode(errors="replace"), "stderr": stderr.decode(errors="replace")}))
+                if process.returncode != 0:
+                    raise RuntimeError(f"{mode} exited {process.returncode}: {stdout!r} {stderr!r}")
+
+
+def host_cases(base, noko, fixture, host, flush_cli, deleted_cli, work, evidence):
+    cases = IndexCases(base, noko, fixture, work / "host-cases", evidence)
+    cases.standard()
+    cases.adopt_stores()
+    c = cases.c
+    idx = cases.idx("host")
+    build = ["--index", str(idx), *cases.stores(), "--output", "json"]
+    query = ["query", *build, "quartzneedle"]
+    mismatch = b"noko search-index: error: the index does not match the stores or the request, rebuild or sync it\n"
+    uncertain = b"noko search-index: error: publication is uncertain, run status and retry\n"
+    corrupt_index = b"noko search-index: error: a store is corrupt\n"
+
+    def record(done):
+        with (evidence / "host-invocations.jsonl").open("a") as log:
+            log.write(json.dumps({"argv": done.args, "exit": done.returncode, "stdout": done.stdout.decode(),
+                                  "stderr": done.stderr.decode()}) + "\n")
+        return done
+
+    real_noko_run = c.noko_run
+    c.noko_run = lambda *args, **kwargs: record(real_noko_run(*args, **kwargs))
+
+    def invoke(binary, *args):
+        return record(subprocess.run([str(binary), *args], stdin=subprocess.DEVNULL, capture_output=True,
+                                     env=c.env, cwd=c.cwd, timeout=120))
+
+    case = cases.check
+    case(cases.index("rebuild", idx).returncode == 0, "host fixture rebuild")
+    expected = sorted([cases.std_task, cases.std_note])
+    case(result_keys(invoke(host, "matching", *query)) == expected, "matching authority before switch")
+    refused = invoke(host, "principal", *query)
+    case(refused.returncode == 1 and refused.stdout == b"" and refused.stderr == mismatch,
+         "same epoch different principal refuses before ranking")
+    changed = invoke(host, "switch", *query)
+    case(changed.returncode == 1 and changed.stdout == b"" and changed.stderr ==
+         b"noko search-index: error: a store changed while searching\n", "authority switch at release")
+    case(result_keys(invoke(host, "matching", *query)) == expected, "matching authority after switch")
+
+    narrow_idx = cases.idx("narrow")
+    case(cases.noko(["search-index", "rebuild", "--index", str(narrow_idx), *c.board_args()]).returncode == 0,
+         "board-only index")
+    broad = cases.query(narrow_idx, "quartzneedle")
+    case(broad.returncode == 1 and broad.stdout == b"" and broad.stderr == mismatch, "cannot widen board-only index")
+    case(result_keys(cases.narrow_query(narrow_idx, "quartzneedle")) == [cases.std_task], "board-only key")
+    missing = invoke(noko, "search-index", "query", "--index", str(idx), *c.board_args(),
+                     "--knowledge", str(c.base / "missing-notes"), "--note-scope", "lib", "book", "ops", "quartzneedle")
+    case(missing.returncode == 1 and missing.stdout == b"" and missing.stderr ==
+         b"noko search-index: error: a store, topic or committed image is missing\n", "missing source refuses at capture")
+
+    # A process stays in the production Locked callback while the fixture attempts the write.
+    search = [*c.board_args(), "--scope", "tasks", "--output", "json", "quartzneedle"]
+    spec = c.base / "locked.tsv"
+    spec.write_text("task\ttopic:ops\tlockedwriter task\n")
+    with held_process(host, "locked", search, c.env, evidence / "host-locked.json"):
+        busy = invoke(fixture, str(c.board), str(c.know), str(spec))
+        case(busy.returncode == 1 and busy.stdout == b"Busy\n" and not busy.stderr, "in-flight writer precommit busy")
+    locked = json.loads((evidence / "host-locked.json").read_text())
+    case([r["doc_key"] for r in json.loads(locked["stdout"])["results"]] == [cases.std_task],
+         "barrier-held read returned the exact old task")
+    written = cases.edit(["task\ttopic:ops\tlockedwriter task"])
+    case(len(written) == 1, "writer retry after read release")
+    if len(written) != 1:
+        raise RuntimeError("barrier fixture did not report one committed task")
+    written_key = f"item:{written[0]:020d}"
+
+    prior = (idx / "head").read_bytes()
+    with held_process(host, "pin", (idx, cases.std_task), c.env, evidence / "host-pin-second.json"):
+        with held_process(host, "pin", (idx, cases.std_task), c.env, evidence / "host-pin-first.json"):
+            done = invoke(flush_cli, "search-index", "sync", *build)
+            case(done.returncode == 1 and done.stdout == b"" and done.stderr == uncertain,
+                 "final flush reports uncertainty without output")
+            new_query = cases.query(idx, "lockedwriter")
+            case(result_keys(new_query) == [written_key], "installed generation query")
+            installed = (idx / "head").read_bytes()
+            status = cases.index("status", idx, "--output", "json")
+            case(status.returncode == 0 and json.loads(status.stdout)["generation"] == 2
+                 and json.loads(status.stdout)["fresh"], "flush fault installed generation 2")
+            retry = cases.index("sync", idx, "--output", "json")
+            case(retry.returncode == 0 and json.loads(retry.stdout)["unchanged"]
+                 and (idx / "head").read_bytes() == installed, "retry observes exact installed head")
+            (idx / "head").write_bytes(prior)
+            status = cases.index("status", idx, "--output", "json")
+            case(status.returncode == 0 and json.loads(status.stdout)["generation"] == 1,
+                 "intact prior head wins over higher orphan")
+            (idx / "head").write_bytes(b"corrupt")
+            corrupt = cases.query(idx, "quartzneedle")
+            case(corrupt.returncode == 1 and corrupt.stdout == b"" and corrupt.stderr == corrupt_index,
+                 "corrupt recovery candidate refused")
+            (idx / "head").write_bytes(installed)
+        cases.edit(["task\ttopic:ops\tthirdgeneration task"])
+        case(cases.index("sync", idx).returncode == 0 and (idx / "gen-1").is_dir(), "second pin keeps first generation")
+    cases.edit(["task\ttopic:ops\tfourthgeneration task"])
+    case(cases.index("sync", idx).returncode == 0 and not (idx / "gen-1").exists(), "released generation swept")
+
+    crash_idx = cases.idx("crash")
+    crashed = invoke(host, "crash", "rebuild", "--index", str(crash_idx), *cases.stores())
+    case(crashed.returncode == 1 and crashed.stdout == b"" and crashed.stderr == uncertain, "crash boundary after rename")
+    case(result_keys(cases.query(crash_idx, "quartzneedle")) == expected, "reopen after rename crash")
+    prior = (idx / "head").read_bytes()
+    cases.edit(["delete\t1\t1\tops"])
+    kept = invoke(deleted_cli, "search-index", "sync", *build)
+    case(kept.returncode == 1 and kept.stdout == b"" and kept.stderr == corrupt_index
+         and (idx / "head").read_bytes() == prior,
+         "surviving tombstone refuses sync and preserves the old head")
+    stale = invoke(noko, "search-index", *query)
+    case(stale.returncode == 1 and stale.stdout == b"" and stale.stderr == mismatch,
+         "the current CLI refuses the stale prior head")
+    clean_retry = invoke(noko, "search-index", "sync", *build)
+    case(clean_retry.returncode == 0 and json.loads(clean_retry.stdout)["removed"] == 1,
+         "clean retry removes the tombstone")
+    for mode in ("literal", "word"):
+        broad = invoke(noko, "search-index", *query, "--mode", mode)
+        case(result_keys(broad) == [cases.std_task], f"{mode} surviving CLI key after tombstone")
+    if cases.fails:
+        raise RuntimeError("host observations failed:\n" + "\n".join(cases.fails))
+
+    display = IndexCases(base, noko, fixture, work / "display-cases", evidence)
+    client = display.c
+    client.board, client.know = client.world("display")
+    prefix = "é検🦉á" * 20
+    needle = "q" * 150 + "尾"
+    title = prefix + needle + "🦉検éá" * 50
+    ids = client.apply(client.board, client.know, [f"task\ttopic:ops\t{title}"])
+    display.adopt_stores()
+    idx = display.idx("display")
+    rebuilt = display.noko(["search-index", "rebuild", "--index", str(idx), *client.board_args()])
+    (evidence / "display-rebuild.json").write_text(json.dumps(
+        {"argv": rebuilt.args, "exit": rebuilt.returncode, "stderr": rebuilt.stderr.decode(),
+         "stdout": rebuilt.stdout.decode()}))
+    display.check(rebuilt.returncode == 0, "rebuild the board-only display fixture")
+    wanted = {"results": [{"doc_key": f"item:{ids[0]:020d}", "rank": 1,
+                           "snippet": prefix[-49:] + needle, "title": title[:200]}]}
+    for label, done in (
+            ("disposable", client.search(*client.board_args(), "--scope", "tasks", "--output", "json", needle)),
+            ("indexed", display.narrow_query(idx, needle))):
+        (evidence / f"display-{label}.json").write_text(json.dumps(
+            {"argv": done.args, "exit": done.returncode, "stderr": done.stderr.decode(), "stdout": done.stdout.decode()},
+            ensure_ascii=False))
+        display.check(done.returncode == 0 and json.loads(done.stdout) == wanted,
+                      f"{label} exact fitting literal window")
+    if display.fails:
+        raise RuntimeError("display observations failed:\n" + "\n".join(display.fails))
 
 
 def build_cases(base):
@@ -567,11 +1016,20 @@ class IndexCases:
         self.check(narrowing_judgement(self.std_task, self.std_note, broad, narrow),
                    f"scope narrowing: {broad.stdout[:300]!r} then {narrow.returncode} {narrow.stdout[:300]!r}")
         self.check(result_keys(narrow) == self.disposable_board("quartzneedle"), "narrow query differs from a board search")
+        for mode in ("literal", "word"):
+            self.check(result_keys(self.query(idx, "--mode", mode, "note")) == [self.std_note],
+                       f"{mode} deleted-only term initially identifies the note")
         self.edit(["delete\t1\t1\tops"])
-        self.check(self.query(idx, "日本語").returncode == 1, "deleted note leaves the index stale")
+        stale = self.query(idx, "日本語")
+        self.check(stale.returncode == 1 and stale.stdout == b"", "deleted note leaves the index stale")
         done = self.index("sync", idx, "--output", "json")
-        self.check(done.returncode == 0, "sync after delete")
-        self.check(self.keys_of(self.query(idx, "日本語")) == self.disposable("日本語"), "tombstoned note is gone")
+        self.check(done.returncode == 0 and json.loads(done.stdout)["removed"] == 1, "sync after delete")
+        for mode in ("literal", "word"):
+            deleted = self.query(idx, "--mode", mode, "note")
+            self.check(result_keys(deleted) == [], f"{mode} deleted-only results: {deleted.stdout!r}")
+            survivor = self.query(idx, "--mode", mode, "purpleharbor")
+            self.check(result_keys(survivor) == got, f"{mode} survivor identity after delete")
+        self.check(result_keys(self.query(idx, "日本語")) == self.disposable("日本語") == [], "tombstoned note is gone")
         retry = self.index("sync", idx, "--output", "json")
         self.check(retry.returncode == 0 and json.loads(retry.stdout).get("unchanged") is True, "retry is idempotent")
         done = self.index("rebuild", idx, "--output", "json")

@@ -15,6 +15,7 @@ KEYS :: 3
 
 Src :: struct {
 	ver, img: u64,
+	available: bool,
 }
 
 World :: struct {
@@ -22,15 +23,12 @@ World :: struct {
 	present: [KEYS]bool,
 	content: [KEYS]u64,
 	perm:    [2]u64,
-	epoch:   u64,
+	principal, epoch: u64,
 	active:  bool,
 }
 
 Head :: struct {
-	exists:  bool,
-	gen:     u64,
-	s:       [2]Src,
-	epoch:   u64,
+	using binding: policy.Head,
 	keys:    [KEYS]bool,
 	content: [KEYS]u64,
 }
@@ -49,11 +47,15 @@ Action :: struct {
 }
 
 Expected :: struct {
-	head:                  Head,
+	head, pinv, prior:      Head,
+	w:                      World,
+	target:                 Head,
+	shadow_gen, shadow_base, shadow_mode: u64,
+	pending:               bool,
 	sh_on, litdone, worddone: bool,
-	gens:                  [dynamic]u64,
+	gens:                  []u64,
 	nextgen, pin:          u64,
-	visible:               [dynamic]u64,
+	visible:               []u64,
 	status:                string,
 }
 
@@ -64,7 +66,8 @@ Replay_State :: struct {
 	gens:    [dynamic]u64,
 	nextgen: u64,
 	pin:     u64,
-	pinv:    Head,
+	pinv, prior: Head,
+	pending: bool,
 	visible: [dynamic]u64,
 	status:  string,
 	started: bool,
@@ -82,6 +85,26 @@ num :: proc(r: q.Record, field: string) -> (u64, q.Decode_Error) {
 
 flag :: proc(r: q.Record, field: string) -> (bool, q.Decode_Error) {
 	return q.expect_bool(q.field_value(r, field))
+}
+
+decode_sources :: proc(r: q.Record) -> (out: [2]Src, err: q.Decode_Error) {
+	srcs := q.expect_list(q.field_value(r, "s")) or_return
+	if len(srcs) != len(out) {return {}, bad("source list length")}
+	for x, i in srcs {
+		sr := q.expect_record(x) or_return
+		q.require_exact_fields(sr, {"ver", "img", "available"}) or_return
+		out[i].ver = num(sr, "ver") or_return
+		out[i].img = num(sr, "img") or_return
+		out[i].available = flag(sr, "available") or_return
+	}
+	return out, nil
+}
+
+decode_tokens :: proc(r: q.Record, field: string, $N: int) -> (out: [N]u64, err: q.Decode_Error) {
+	list := q.expect_list(q.field_value(r, field)) or_return
+	if len(list) != N {return {}, bad("token list length")}
+	for x, i in list {out[i] = q.expect_int(x, u64) or_return}
+	return out, nil
 }
 
 decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Decode_Error) {
@@ -104,42 +127,71 @@ bool_keys :: proc(r: q.Record, field: string) -> (out: [KEYS]bool, err: q.Decode
 
 decode_head :: proc(v: q.Value) -> (h: Head, err: q.Decode_Error) {
 	r := q.expect_record(v) or_return
-	q.require_exact_fields(r, {"exists", "gen", "s", "epoch", "keys", "content"}) or_return
+	q.require_exact_fields(r, {"exists", "gen", "s", "principal", "epoch", "keys", "content"}) or_return
 	h.exists = flag(r, "exists") or_return
-	h.gen = num(r, "gen") or_return
-	h.epoch = num(r, "epoch") or_return
+	h.generation = num(r, "gen") or_return
+	h.vector.epoch = num(r, "epoch") or_return
+	h.vector.principal = num(r, "principal") or_return
 	h.keys = bool_keys(r, "keys") or_return
-	srcs := q.expect_list(q.field_value(r, "s")) or_return
-	if len(srcs) != 2 {return {}, bad("source list length")}
-	for x, i in srcs {
-		sr := q.expect_record(x) or_return
-		q.require_exact_fields(sr, {"ver", "img"}) or_return
-		h.s[i].ver = num(sr, "ver") or_return
-		h.s[i].img = num(sr, "img") or_return
+	srcs := decode_sources(r) or_return
+	for src, i in srcs {
+		h.vector.version[i] = src.ver
+		h.vector.present[i] = src.available
+		token := src.img
+		for &digit in h.vector.image[i][:8] {
+			digit = u8(token % 256)
+			token /= 256
+		}
 	}
-	content := q.expect_list(q.field_value(r, "content")) or_return
-	if len(content) != KEYS {return {}, bad("content length")}
-	for x, i in content {h.content[i] = q.expect_int(x, u64) or_return}
+	h.content = decode_tokens(r, "content", KEYS) or_return
 	return h, nil
+}
+
+decode_world :: proc(value: q.Value) -> (w: World, err: q.Decode_Error) {
+	r := q.expect_record(value) or_return
+	q.require_exact_fields(r, {"s", "present", "content", "perm", "principal", "epoch", "active"}) or_return
+	w.s = decode_sources(r) or_return
+	w.present = bool_keys(r, "present") or_return
+	w.content = decode_tokens(r, "content", KEYS) or_return
+	w.perm = decode_tokens(r, "perm", 2) or_return
+	w.principal = num(r, "principal") or_return
+	w.epoch = num(r, "epoch") or_return
+	w.active = flag(r, "active") or_return
+	return w, nil
+}
+
+decode_ids :: proc(r: q.Record, field: string, a: mem.Allocator) -> (out: []u64, failure: q.Decode_Error) {
+	list := q.expect_list(q.field_value(r, field)) or_return
+	ids, err := make([]u64, len(list), a)
+	if err != .None {return nil, bad("ID list allocation")}
+	for x, i in list {ids[i] = q.expect_int(x, u64) or_return}
+	return ids, nil
 }
 
 decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q.Decode_Error) {
 	r := q.expect_record(q.field_value(row, "cur")) or_return
-	q.require_exact_fields(r, {"w", "head", "sh", "gens", "nextgen", "pin", "pinv", "visible"}) or_return
+	q.require_exact_fields(r, {"w", "head", "sh", "gens", "nextgen", "pin", "pinv", "pending", "prior", "visible"}) or_return
 	e.head = decode_head(q.field_value(r, "head")) or_return
+	e.pinv = decode_head(q.field_value(r, "pinv")) or_return
+	e.prior = decode_head(q.field_value(r, "prior")) or_return
+	e.pending = flag(r, "pending") or_return
+	e.w = decode_world(q.field_value(r, "w")) or_return
 	sh := q.expect_record(q.field_value(r, "sh")) or_return
 	q.require_exact_fields(sh, {"on", "gen", "base", "mode", "target", "lit", "word", "litdone", "worddone"}) or_return
 	e.sh_on = flag(sh, "on") or_return
 	e.litdone = flag(sh, "litdone") or_return
 	e.worddone = flag(sh, "worddone") or_return
+	e.target = decode_head(q.field_value(sh, "target")) or_return
+	e.shadow_gen = num(sh, "gen") or_return
+	e.shadow_base = num(sh, "base") or_return
+	e.shadow_mode = num(sh, "mode") or_return
+	// Decode staged keys, but observe them through verification on publish.
+	_ = bool_keys(sh, "lit") or_return
+	_ = bool_keys(sh, "word") or_return
 	e.nextgen = num(r, "nextgen") or_return
 	e.pin = num(r, "pin") or_return
-	e.gens = make([dynamic]u64, a)
-	gens := q.expect_list(q.field_value(r, "gens")) or_return
-	for x in gens {append(&e.gens, q.expect_int(x, u64) or_return)}
-	e.visible = make([dynamic]u64, a)
-	vis := q.expect_list(q.field_value(r, "visible")) or_return
-	for x in vis {append(&e.visible, q.expect_int(x, u64) or_return)}
+	e.gens = decode_ids(r, "gens", a) or_return
+	e.visible = decode_ids(r, "visible", a) or_return
 	e.status = q.expect_string(q.field_value(row, "status")) or_return
 	return e, nil
 }
@@ -152,17 +204,16 @@ apply_init :: proc(s: ^Replay_State, a: Action) -> bool {
 		delete(s.visible)
 	}
 	s^ = {}
-	base := Src{1, 1}
+	base := Src{1, 1, true}
 	s.w = World {
 		s       = {base, base},
 		present = {true, true, true},
 		content = {1, 1, 1},
 		perm    = {1, 1},
+		principal = 1,
 		epoch   = 1,
 		active  = true,
 	}
-	s.pinv.s = {base, base}
-	s.head.s = {base, base}
 	s.nextgen = 1
 	s.status = "Ok"
 	s.started = true
@@ -174,7 +225,7 @@ apply_init :: proc(s: ^Replay_State, a: Action) -> bool {
 src_of :: proc(k: int) -> int {return 0 if k == 0 else 1}
 
 eligible :: proc(w: ^World, k: int) -> bool {
-	return w.present[k] && w.active && w.perm[src_of(k)] == 1
+	return w.present[k] && w.s[src_of(k)].available && w.active && w.perm[src_of(k)] == 1
 }
 
 keys_now :: proc(w: ^World) -> (out: [KEYS]bool) {
@@ -182,33 +233,24 @@ keys_now :: proc(w: ^World) -> (out: [KEYS]bool) {
 	return
 }
 
-vector_of :: proc(s: [2]Src, epoch: u64) -> policy.Vector {
-	v := policy.Vector {
-		present   = {true, true},
-		principal = 1,
-		epoch     = epoch,
-	}
-	for i in 0 ..< 2 {
-		v.version[i] = s[i].ver
-		v.image[i][0] = u8(s[i].img)
-		v.image[i][1] = u8(s[i].img >> 8)
+vector_of :: proc(w: World) -> policy.Vector {
+	v := policy.Vector{principal = w.principal, epoch = w.epoch}
+	for src, i in w.s {
+		v.present[i] = src.available
+		v.version[i] = src.ver
+		for byte in 0 ..< 8 {
+			v.image[i][byte] = u8(src.img >> u32(8 * byte))
+		}
 	}
 	return v
 }
 
 target_of :: proc(s: ^Replay_State, gen: u64) -> Head {
-	return Head{exists = true, gen = gen, s = s.w.s, epoch = s.w.epoch, keys = keys_now(&s.w), content = s.w.content}
-}
-
-policy_head :: proc(h: Head) -> policy.Head {
-	return policy.Head{exists = h.exists, generation = h.gen, vector = vector_of(h.s, h.epoch)}
-}
-
-has_gen :: proc(s: ^Replay_State, g: u64) -> bool {
-	for x in s.gens {
-		if x == g {return true}
+	return Head {
+		binding = policy.Head{exists = true, generation = gen, vector = vector_of(s.w)},
+		keys = keys_now(&s.w),
+		content = s.w.content,
 	}
-	return false
 }
 
 drop_gen :: proc(s: ^Replay_State, g: u64) {
@@ -232,29 +274,30 @@ publish_status :: proc(v: policy.Publish_Verdict) -> string {
 	return "Other"
 }
 
-capture :: proc(s: ^Replay_State, mode: u64) {
+capture :: proc(s: ^Replay_State, mode: u64) -> bool {
 	switch {
 	case s.sh.on: s.status = "Unavailable"
 	case !s.w.active: s.status = "Denied"
 	case:
 		target := target_of(s, s.nextgen)
 		if mode == 1 {
-			switch policy.sync_verdict(policy_head(s.head), true, true, vector_of(target.s, target.epoch)) {
+			switch policy.sync_verdict(s.head.binding, true, true, target.vector) {
 			case .Apply:
 			case .Missing_Base:
 				s.status = "Missing"
-				return
+				return true
 			case .Bad_Format, .Bad_Binding, .Regression, .Changed_Image:
 				s.status = "Refused"
-				return
+				return true
 			}
 		}
 		base := u64(0)
-		if s.head.exists {base = s.head.gen}
+		if s.head.exists {base = s.head.generation}
+		if _, err := append(&s.gens, s.nextgen); err != .None {return false}
 		s.sh = Shadow{on = true, gen = s.nextgen, base = base, mode = mode, target = target}
-		append(&s.gens, s.nextgen)
 		s.nextgen += 1
 	}
+	return true
 }
 
 // What a built mode holds: a key lives exactly when the complete walk lists it.
@@ -266,35 +309,48 @@ build_mode :: proc(s: ^Replay_State) -> (out: [KEYS]bool) {
 	return
 }
 
-publish :: proc(s: ^Replay_State) {
+publish :: proc(s: ^Replay_State, fault: u64) {
 	if !s.sh.on {
 		s.status = "Unavailable"
 		return
 	}
 	sh := &s.sh
 	base_gen := u64(0)
-	if s.head.exists {base_gen = s.head.gen}
+	if s.head.exists {base_gen = s.head.generation}
+	now := vector_of(s.w)
 	check := policy.Publish_Check {
 		literal_done = sh.litdone,
 		word_done    = sh.worddone,
 		verified     = (!sh.litdone || sh.lit == sh.target.keys) && (!sh.worddone || sh.word == sh.target.keys),
-		pins_same    = sh.target.s == s.w.s,
-		grant_same   = sh.target.epoch == s.w.epoch && s.w.active,
+		pins_same    = sh.target.vector.present == now.present &&
+			sh.target.vector.version == now.version && sh.target.vector.image == now.image,
+		grant_same   = sh.target.vector.principal == now.principal &&
+			sh.target.vector.epoch == now.epoch && s.w.active,
 		base_same    = base_gen == sh.base,
 	}
 	verdict := policy.publish_verdict(check)
-	before := policy_head(s.head)
-	after := policy.next_head(before, sh.gen, vector_of(sh.target.s, sh.target.epoch), verdict)
-	if after != before {s.head = sh.target}
+	before := s.head
+	after := policy.next_head(before.binding, sh.gen, sh.target.vector, verdict)
+	if after == sh.target.binding {
+		s.head = sh.target
+	} else if after != before.binding {
+		// Unknown bindings carry no inventory. The comparison rejects them on this step.
+		s.head = Head{binding = after}
+	}
 	if verdict != .Publish {drop_gen(s, sh.gen)}
 	s.status = publish_status(verdict)
+	if verdict == .Publish && !policy.acknowledge_install(fault == 0) {
+		s.pending = true
+		s.prior = before
+		s.status = "Uncertain"
+	}
 	s.sh = {}
 }
 
-query :: proc(s: ^Replay_State, reader, scope: u64) {
+query :: proc(s: ^Replay_State, reader, scope: u64) -> bool {
 	if reader == 1 && s.pin == 0 {
 		s.status = "Unavailable"
-		return
+		return true
 	}
 	view := s.head if reader == 0 else s.pinv
 	want := [2]bool{true, true}
@@ -302,27 +358,28 @@ query :: proc(s: ^Replay_State, reader, scope: u64) {
 	case 1: want = {true, false}
 	case 2: want = {false, true}
 	}
-	switch policy.read_verdict(policy_head(view), vector_of(s.w.s, s.w.epoch), want, s.w.active) {
+	switch policy.read_verdict(view.binding, vector_of(s.w), want, s.w.active) {
 	case .Allow:
 	case .Missing:
 		s.status = "Missing"
-		return
+		return true
 	case .Revoked:
 		s.status = "Revoked"
-		return
+		return true
 	case .Stale:
 		s.status = "Stale"
-		return
+		return true
 	case .Widening:
 		s.status = "Widening"
-		return
+		return true
 	}
 	for k in 0 ..< KEYS {
 		in_request := want[src_of(k)] && eligible(&s.w, k)
 		if policy.hit_allowed(view.keys[k], view.content[k] == s.w.content[k], in_request) {
-			append(&s.visible, u64(k + 1))
+			if _, err := append(&s.visible, u64(k + 1)); err != .None {return false}
 		}
 	}
+	return true
 }
 
 cleanup :: proc(s: ^Replay_State) {
@@ -332,7 +389,7 @@ cleanup :: proc(s: ^Replay_State) {
 	}
 	for i := len(s.gens) - 1; i >= 0; i -= 1 {
 		g := s.gens[i]
-		if policy.retire_verdict(true, s.head.exists && g == s.head.gen, g == s.pin) {
+		if policy.retire_verdict(true, s.head.exists && g == s.head.generation, g == s.pin) {
 			ordered_remove(&s.gens, i)
 		}
 	}
@@ -346,13 +403,34 @@ bump :: proc(w: ^World, k: int, present: bool) {
 	w.content[k] += 1
 }
 
+recover :: proc(s: ^Replay_State, a: Action) {
+	if a.a == 1 {
+		if a.b == 2 {
+			s.status = "Refused"
+			return
+		}
+		if a.b == 0 {s.head = s.prior}
+		s.pin = 0
+		s.pinv = {}
+	}
+	s.pending = false
+	s.prior = {}
+}
+
 apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 	if !s.started {return false}
 	steps += 1
 	clear(&s.visible)
 	s.status = "Ok"
+	if s.pending {
+		if a.op == "recover" {recover(s, a)} else {s.status = "Unavailable"}
+		return true
+	}
 	k := int(a.a)
 	switch a.op {
+	case "recover": s.status = "Unavailable"
+	case "principal": s.w.principal = a.a + 1
+	case "source": s.w.s[a.a % 2].available = a.b == 1
 	case "add": bump(&s.w, k, true)
 	case "edit": bump(&s.w, k, s.w.present[k])
 	case "remove": bump(&s.w, k, false)
@@ -373,7 +451,7 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 	case "regrant":
 		s.w.perm[a.a % 2] = a.b
 		s.w.epoch += 1
-	case "capture": capture(s, a.a)
+	case "capture": return capture(s, a.a)
 	case "build_lit":
 		if !s.sh.on || s.sh.litdone {
 			s.status = "Unavailable"
@@ -394,16 +472,16 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 		} else {
 			s.sh = {}
 		}
-	case "publish": publish(s)
+	case "publish": publish(s, a.a)
 	case "rival":
+		if _, err := append(&s.gens, s.nextgen); err != .None {return false}
 		s.head = target_of(s, s.nextgen)
-		append(&s.gens, s.nextgen)
 		s.nextgen += 1
 	case "pin":
 		if !s.head.exists || s.pin != 0 {
 			s.status = "Unavailable"
 		} else {
-			s.pin = s.head.gen
+			s.pin = s.head.generation
 			s.pinv = s.head
 		}
 	case "release":
@@ -412,27 +490,46 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 		} else {
 			s.pin = 0
 			s.pinv = {}
-			s.pinv.s = {Src{1, 1}, Src{1, 1}}
 		}
-	case "query": query(s, a.a, a.b)
+	case "query": return query(s, a.a, a.b)
 	case "cleanup": cleanup(s)
 	case: return false
 	}
 	return true
 }
 
+Cursor :: struct {
+	version: u64,
+	image: [32]u8,
+}
+
+cursor :: proc(h: Head, i: int) -> Cursor {
+	return Cursor{h.vector.version[i], h.vector.image[i]}
+}
+
 compare :: proc(s: ^Replay_State, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
 	ok := q.check_field(diffs, "status", e.status, s.status)
 	ok = q.check_field(diffs, "head_exists", e.head.exists, s.head.exists) && ok
-	ok = q.check_field(diffs, "head_gen", e.head.gen, s.head.gen) && ok
-	ok = q.check_field(diffs, "head_epoch", e.head.epoch, s.head.epoch) && ok
+	ok = q.check_field(diffs, "head_gen", e.head.generation, s.head.generation) && ok
+	ok = q.check_field(diffs, "head_epoch", e.head.vector.epoch, s.head.vector.epoch) && ok
 	// Both source cursors: the committed version and the image of each source.
-	ok = q.check_field(diffs, "cursor_board", e.head.s[0], s.head.s[0]) && ok
-	ok = q.check_field(diffs, "cursor_notes", e.head.s[1], s.head.s[1]) && ok
+	ok = q.check_field(diffs, "cursor_board", cursor(e.head, 0), cursor(s.head, 0)) && ok
+	ok = q.check_field(diffs, "cursor_notes", cursor(e.head, 1), cursor(s.head, 1)) && ok
+	ok = q.check_field(diffs, "head_principal", e.head.vector.principal, s.head.vector.principal) && ok
+	ok = q.check_field(diffs, "head_presence", e.head.vector.present, s.head.vector.present) && ok
 	ok = q.check_field(diffs, "head_keys", e.head.keys, s.head.keys) && ok
+	ok = q.check_field(diffs, "head_content", e.head.content, s.head.content) && ok
+	ok = q.check_field(diffs, "pinv", e.pinv, s.pinv) && ok
+	ok = q.check_field(diffs, "pending", e.pending, s.pending) && ok
+	ok = q.check_field(diffs, "prior", e.prior, s.prior) && ok
+	ok = q.check_field(diffs, "world", e.w, s.w) && ok
 	ok = q.check_field(diffs, "pin", e.pin, s.pin) && ok
 	ok = q.check_field(diffs, "nextgen", e.nextgen, s.nextgen) && ok
 	ok = q.check_field(diffs, "shadow_on", e.sh_on, s.sh.on) && ok
+	ok = q.check_field(diffs, "shadow_gen", e.shadow_gen, s.sh.gen) && ok
+	ok = q.check_field(diffs, "shadow_base", e.shadow_base, s.sh.base) && ok
+	ok = q.check_field(diffs, "shadow_mode", e.shadow_mode, s.sh.mode) && ok
+	ok = q.check_field(diffs, "shadow_target", e.target, s.sh.target) && ok
 	ok = q.check_field(diffs, "litdone", e.litdone, s.sh.litdone) && ok
 	ok = q.check_field(diffs, "worddone", e.worddone, s.sh.worddone) && ok
 	ok = q.check_list(diffs, "gens", e.gens[:], s.gens[:]) && ok

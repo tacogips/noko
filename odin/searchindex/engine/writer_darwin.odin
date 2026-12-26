@@ -129,11 +129,13 @@ apply_mode :: proc(path: string, mode: Mode, t: ^Target, inv: []Inv, order: []in
 		}
 		switch step {
 		case .Remove:
-			if e := hako.remove(ix, hako.Key{scope = SCOPE, kind = .Document, id = base[i].key}); e != .None {
-				hako.close(ix)
-				return upserted, removed, engine_failure(e)
+			if !policy.live_after(true, false) {
+				if e := hako.remove(ix, hako.Key{scope = SCOPE, kind = .Document, id = base[i].key}); e != .None {
+					hako.close(ix)
+					return upserted, removed, engine_failure(e)
+				}
+				removed += 1
 			}
-			removed += 1
 			i += 1
 		case .Add:
 			if pf := put_doc(ix, mode, t.docs[order[j]], t.field_scalars, t.encode, allocator); pf != .None {
@@ -567,7 +569,13 @@ write_generation :: proc(dir: Dir, t: ^Target, hooks: ^Hooks, do_sync: bool, all
 	}
 	// The rename is the visibility point. From here a failure is uncertain.
 	crashed = true
-	if hooked(hooks, .After_Rename) || !flush(dir.fd) {return {}, .Uncertain}
+	if hooked(hooks, .After_Rename) {return {}, .Uncertain}
+	flushed := flush(dir.fd)
+	if faulted(hooks, .Parent_Flush, HEAD_NAME) {flushed = false}
+	when #config(SEARCHINDEX_TEST_PARENT_FLUSH, false) {
+		if do_sync {flushed = false}
+	}
+	if !policy.acknowledge_install(flushed) {return {}, .Uncertain}
 	si_flock(dir.fd, LOCK_UN)
 	locked = false
 	retire_old(dir, gen, head.file.generation, hooks)

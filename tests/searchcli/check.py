@@ -13,6 +13,7 @@ output, real concurrent writers, fresh-invocation visibility, zero side
 effects and an independently generated corpus compared with a brute-force
 reference. Complete logs and metrics stay under .raven. Scratch is private
 (RAVEN_RUN_DIR); nothing is deleted here."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -25,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -236,6 +238,52 @@ def tree(root):
     return seen
 
 
+SEARCH_BUSY = b"noko search: error: a store is busy\n"
+
+
+def race_rows(tasks):
+    return [{"doc_key": f"item:{task:020d}", "rank": rank, "snippet": title, "title": title}
+            for rank, (task, title) in enumerate(sorted(tasks.items()), 1)]
+
+
+def race_verdict(result, allowed, allow_busy):
+    if result.returncode != 0:
+        return None if (allow_busy and result.returncode == 1 and not result.stdout
+                        and result.stderr == SEARCH_BUSY) else "refusal"
+    if result.stderr:
+        return "stderr"
+    try:
+        obj = json.loads(result.stdout)
+    except ValueError:
+        return "schema"
+    if type(obj) is not dict or list(obj) != ["results"] or type(obj["results"]) is not list:
+        return "schema"
+    rows = obj["results"]
+    if not rows:
+        return "empty"
+    for i, row in enumerate(rows, 1):
+        if (type(row) is not dict or list(row) != ["doc_key", "rank", "snippet", "title"]
+                or any(type(row[k]) is not str for k in ("doc_key", "snippet", "title"))):
+            return "schema"
+        if type(row["rank"]) is not int or row["rank"] != i:
+            return "rank"
+    if len({row["doc_key"] for row in rows}) != len(rows):
+        return "duplicate"
+    return None if any(rows == snapshot for snapshot in allowed) else "snapshot"
+
+
+def old_race_verdict(result):
+    if result.returncode:
+        return result.returncode == 1 and result.stdout == b""
+    rows = json.loads(result.stdout)["results"]
+    return (len({row["doc_key"] for row in rows}) == len(rows)
+            and [row["rank"] for row in rows] == list(range(1, len(rows) + 1)))
+
+
+def successful_overlap(reads):
+    return sum(problem is None and code == 0 and overlap for problem, code, overlap in reads)
+
+
 class Cases:
     """Runs the CLI against private stores. Failures are collected, never raised."""
 
@@ -272,13 +320,13 @@ class Cases:
         spec = self.base / f"spec-{self.count}.tsv"
         spec.write_text("\n".join(lines) + "\n")
         done = subprocess.run([str(self.fixture), str(board), str(know), str(spec)], capture_output=True, text=True,
-                              timeout=600)
+                              env=self.env, cwd=self.cwd, timeout=600)
         self.check(done.returncode == 0, f"fixture failed: {done.stdout[-300:]} {done.stderr[-300:]}")
         return [int(line.split()[1]) for line in done.stdout.splitlines() if line.startswith("ok ")]
 
     def standard(self, name="std"):
         self.board, self.know = self.world(name)
-        self.apply(self.board, self.know, ["task\ttopic:ops\tquartzneedle task",
+        return self.apply(self.board, self.know, ["task\ttopic:ops\tquartzneedle task",
                                             "note\t1\tops\t-\t" + esc("# quartzneedle note\n日本語の検索資料")])
 
     def board_args(self, topic="ops"):
@@ -640,7 +688,7 @@ class Cases:
         self.check(tree(self.base / "refuse") == before, "searches and refusals changed a store file")
 
     def fresh_and_concurrent(self):
-        self.standard("fresh")
+        initial = self.standard("fresh")
         both = [*self.board_args(), *self.know_args()]
         r = self.json(*both, "--output", "json", "quartzneedle")
         self.check(len(r["results"]) == 2, "baseline rows")
@@ -653,45 +701,134 @@ class Cases:
                    f"fresh process sees the edit and note deletion: {self.keys(r)}")
         r = self.json(*both, "--output", "json", "日本語")
         self.check(r == {"results": []}, "deleted note text is gone")
-        # A real writer process races repeated searches; each search is complete or refused, never partial.
-        import threading
-        stop = threading.Event()
-        writes = []
+        if len(initial) != 2 or initial[0] <= 0:
+            self.check(False, f"initial fixture IDs: {initial}")
+            return
+        self.race_search(initial[0])
 
-        board, know = self.board, self.know
-
-        def writer():
-            n = 0
-            while not stop.is_set() and n < 6:
-                spec = self.base / f"race-{n}.tsv"
-                spec.write_text(f"task\ttopic:ops\tracing quartzneedle {n}\n")
-                for _ in range(400):  # a held read makes the writer busy; it retries, never loses the write
-                    done = subprocess.run([str(self.fixture), str(board), str(know), str(spec)], capture_output=True,
-                                          text=True, timeout=600)
-                    if done.returncode == 0:
-                        writes.append(n)
-                        break
-                    time.sleep(0.01)
-                n += 1
-
-        thread = threading.Thread(target=writer)
-        thread.start()
+    def race_search(self, initial_id):
+        evidence = Path(tempfile.mkdtemp(prefix="race.", dir=self.evidence))
+        query = [str(self.noko), "search", *self.board_args(),
+                 "--scope", "tasks", "--limit", "50", "--output", "json", "quartzneedle"]
+        committed = {initial_id: "quartzneedle task"}
         outcomes = []
-        for _ in range(12):
-            done = self.search(*self.board_args(), "--scope", "tasks", "--output", "json", "quartzneedle")
-            if done.returncode == 0:
-                parsed = json.loads(done.stdout)
-                keys = self.keys(parsed)
-                self.check(len(set(keys)) == len(keys), "race keys are distinct")
-                self.check([h["rank"] for h in parsed["results"]] == list(range(1, len(keys) + 1)), "race ranks")
-            else:
-                self.check(done.returncode == 1 and done.stdout == b"", "a refused race prints nothing")
-            outcomes.append(done.returncode)
-        stop.set()
-        thread.join()
-        final = self.json(*self.board_args(), "--scope", "tasks", "--limit", "50", "--output", "json", "quartzneedle")
-        self.check(len(writes) > 0 and len(final["results"]) == 1 + len(writes),
-                   f"final state includes every committed write: {len(final['results'])} vs {len(writes)}")
+        rounds = []
+
+        def timed(argv, tag):
+            start = time.monotonic_ns()
+            with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=self.env, cwd=self.cwd) as process:
+                try:
+                    stdout, stderr = process.communicate(timeout=120)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    stdout, stderr = process.communicate()
+                    timed_out = True
+                else:
+                    timed_out = False
+                end = time.monotonic_ns()
+            (evidence / f"{tag}.stdout").write_bytes(stdout)
+            (evidence / f"{tag}.stderr").write_bytes(stderr)
+            (evidence / f"{tag}.json").write_text(json.dumps({"argv": argv, "start_ns": start,
+                "end_ns": end, "exit": process.returncode, "timed_out": timed_out}))
+            if timed_out:
+                raise RuntimeError(f"{tag} timed out")
+            return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr), start, end
+
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            for round_num in range(6):
+                pre = race_rows(committed)
+                title = f"racing quartzneedle {round_num}"
+                spec = self.base / f"race-{round_num}.tsv"
+                spec.write_text(f"task\ttopic:ops\t{title}\n")
+                launch = threading.Barrier(3, timeout=30)
+
+                def writer():
+                    for attempt in range(20):
+                        outcome = timed([str(self.fixture), str(self.board), str(self.know), str(spec)],
+                                        f"{round_num}-writer-{attempt}")
+                        done, _, _ = outcome
+                        match = re.fullmatch(rb"ok ([1-9][0-9]*)\n", done.stdout)
+                        if done.returncode == 0 and match and not done.stderr:
+                            return (int(match[1]), *outcome)
+                        # With a one-line spec, a Busy from board.apply reports no commit.
+                        if done.returncode != 1 or done.stdout != b"Busy\n" or done.stderr:
+                            raise RuntimeError(f"writer returned {done.returncode}, {done.stdout!r}, {done.stderr!r}")
+                    raise RuntimeError("writer never left the precommit Busy state")
+
+                def launch_job(job, *args):
+                    try:
+                        launch.wait()
+                        return job(*args)
+                    except BaseException:
+                        launch.abort()
+                        raise
+
+                jobs = [workers.submit(launch_job, writer)]
+                jobs.extend(workers.submit(launch_job, timed, query, f"{round_num}-read-{i}") for i in range(2))
+                try:
+                    task_id, _, write_start, write_end = jobs[0].result()
+                    reads = [job.result() for job in jobs[1:]]
+                finally:
+                    launch.abort()
+                    # Drain all workers on every path. Each owns and reaps its child.
+                    for job in jobs:
+                        job.exception()
+                if task_id in committed:
+                    raise RuntimeError(f"duplicate committed fixture ID {task_id}")
+                committed[task_id] = title
+                post = race_rows(committed)
+                observations = []
+                for done, read_start, read_end in reads:
+                    overlap = read_start < write_end and write_start < read_end
+                    allowed = (pre, post) if overlap else (pre,) if read_end <= write_start else (post,)
+                    problem = race_verdict(done, allowed, overlap)
+                    outcomes.append((problem, done.returncode, overlap))
+                    observation = {"allowed": allowed, "overlap": overlap, "exit": done.returncode, "verdict": problem}
+                    observations.append(observation)
+                    self.check(problem is None, f"round {round_num} race {problem}, {done.returncode}, {done.stdout!r}")
+                    if problem is None and done.returncode == 0:
+                        empty = subprocess.CompletedProcess(done.args, 0, b'{"results":[]}', done.stderr)
+                        old_clean = old_race_verdict(done)
+                        old_fault = old_race_verdict(empty)
+                        new_fault = race_verdict(empty, allowed, overlap)
+                        observation["empty_control"] = {"old_clean": old_clean, "old_fault": old_fault,
+                                                        "new_clean": problem, "new_fault": new_fault}
+                        self.check(old_clean and old_fault and new_fault == "empty",
+                                   f"round {round_num} empty-success control")
+                quiet, _, _ = timed(query, f"{round_num}-quiescent")
+                quiet_problem = race_verdict(quiet, (post,), False)
+                self.check(quiet_problem is None, f"round {round_num} committed snapshot")
+                rounds.append({"committed_id": task_id, "reads": observations, "quiescent": quiet_problem})
+
+        final, _, _ = timed(query, "final")
+        self.check(len(committed) == 7 and race_verdict(final, (race_rows(committed),), False) is None,
+                   "final state includes every committed write")
+        overlapping = successful_overlap(outcomes)
+        successes = sum(problem is None and code == 0 for problem, code, _ in outcomes)
+        refusals = sum(problem is None and code == 1 for problem, code, _ in outcomes)
+        self.check(overlapping > 0, "no successful overlapping CLI read")
+        self.check(successful_overlap([(None, 1, True)] * len(outcomes)) == 0, "all-busy transcript control")
+        self.race_controls(final, race_rows(committed))
+        (evidence / "summary.json").write_text(json.dumps({"successful": successes, "refused": refusals,
+            "overlapping_successful": overlapping, "committed": committed, "rounds": rounds}))
+        print(f"race evidence {evidence}, successful={successes}, refused={refusals}, overlapping={overlapping}", flush=True)
+
+    def race_controls(self, final, expected):
+        original = json.loads(final.stdout)["results"]
+        def payload(rows):
+            return subprocess.CompletedProcess(final.args, 0, json.dumps({"results": rows}).encode(), b"")
+
+        controls = {
+            "missing row": (payload(original[:-1]), "snapshot"),
+            "foreign key": (payload([*original[:-1], dict(original[-1], doc_key="item:99999999999999999999")]), "snapshot"),
+            "earlier prefix": (payload(original[:-2]), "snapshot"),
+            "duplicate": (payload([*original[:-1], dict(original[-2], rank=len(original))]), "duplicate"),
+            "rank": (payload([dict(original[0], rank=True), *original[1:]]), "rank"),
+            "refusal bytes": (subprocess.CompletedProcess(final.args, 1, final.stdout, SEARCH_BUSY), "refusal"),
+        }
+        for name, (mutant, reason) in controls.items():
+            self.check(race_verdict(mutant, (expected,), True) == reason, f"race control {name}")
 
     def differential(self):
         """Fixed-seed independent corpus against a brute-force reference."""

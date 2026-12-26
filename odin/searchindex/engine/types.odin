@@ -77,6 +77,7 @@ Failure :: enum u8 {
 // Descriptor operations a test can make report a failure. The operation itself
 // still runs, so every descriptor is released exactly once.
 Fault_Site :: enum u8 {
+	Parent_Flush,
 	Stage_Write, // the flush of a staged file, named by its first stage name
 	Manifest_Close,
 	Copy_Source_Close, // named by the copied database

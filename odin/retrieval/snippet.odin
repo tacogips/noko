@@ -42,9 +42,9 @@ bounded_prefix :: proc(text: string, max_scalars: int, allocator: mem.Allocator)
 window_text :: proc(text: string, start, length, max_scalars: int, allocator: mem.Allocator) -> (string, bool) {
 	total := scalar_count(text)
 	if total <= max_scalars {return clone_text(text, allocator)}
-	from := max(0, start - max_scalars / 4)
-	if length > max_scalars {from = start}
-	if from + max_scalars > total {from = total - max_scalars}
+	matched := min(length, max_scalars)
+	left := min(max_scalars / 4, max_scalars - matched)
+	from := min(start - min(start, left), total - max_scalars)
 	lo := scalar_offset(text, from)
 	hi := lo + scalar_offset(text[lo:], max_scalars)
 	return clone_text(text[lo:hi], allocator)

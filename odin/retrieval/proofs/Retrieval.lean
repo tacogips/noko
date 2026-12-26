@@ -1,3 +1,5 @@
+import Init.Data.String.Decode
+
 -- Proofs for the pure decisions of `odin/retrieval` (see contract.md):
 --   1. Eligibility is sound and complete: exactly the tasks that are in a
 --      granted topic, selected and individually granted are projected, and
@@ -193,5 +195,151 @@ example : eligible g1 none { id := 10, topic := 2, isTask := true } = false := b
 example : eligible g1 (some 2) { id := 10, topic := 1, isTask := true } = false := by decide
 example : eligible { g1 with active := false } none { id := 10, topic := 1, isTask := true } = false := by decide
 example : eligible g1 none { id := 10, topic := 1, isTask := false } = false := by decide
+
+/-! ## Literal positions and UTF-8 display windows
+
+Hako supplies absolute half-open offsets and includes the first whole occurrence
+in the selected match span. At the right boundary a later touching match may
+be clipped. Odin's encoder checks count ≤ max(int) / 7 before multiplication.
+The UTF-8 part concerns valid scalar input, with Lean Char carrying validity.
+-/
+
+def literalDigits : List Nat :=
+  [33, 35, 36, 37, 38, 40, 41, 42, 43, 44, 45, 46, 47, 58, 59, 61]
+
+theorem marker_distinct : 126 ∉ literalDigits := by decide
+
+-- Each code starts with 126, followed by six elements of literalDigits.
+theorem marker_aligned (offset byte : Nat)
+    (digit : offset % 7 ≠ 0 → byte ∈ literalDigits) (marker : byte = 126) :
+    offset = 7 * (offset / 7) := by
+  by_cases aligned : offset % 7 = 0
+  · omega
+  · exact False.elim (marker_distinct (marker ▸ digit aligned))
+
+theorem literal_occurrence (offset length total : Nat)
+    (aligned : offset % 7 = 0) (inField : offset + 7 * length ≤ 7 * total) :
+    let s := offset / 7
+    offset = 7 * s ∧ offset + 7 * length = 7 * (s + length) ∧
+      (offset + 7 * length - offset) / 7 = length ∧ s + length ≤ total := by
+  dsimp
+  omega
+
+theorem clipped_touching_span (start length stop total : Nat)
+    (firstWhole : 7 * (start + length) ≤ stop) (inField : stop ≤ 7 * total) :
+    let decoded := (stop - 7 * start) / 7
+    length ≤ decoded ∧ start + decoded ≤ total ∧ 7 * (start + decoded) ≤ stop ∧
+      stop - 7 * (start + decoded) < 7 := by
+  dsimp
+  omega
+
+def utf8Bytes (xs : List Char) : List UInt8 := xs.flatMap String.utf8EncodeChar
+
+def byteOffset (xs : List Char) (i : Nat) : Nat := (utf8Bytes (xs.take i)).length
+
+theorem byte_offsets (xs : List Char) :
+    byteOffset xs 0 = 0 ∧ byteOffset xs xs.length = (utf8Bytes xs).length := by
+  simp [byteOffset, utf8Bytes]
+
+theorem byte_offset_succ (xs : List Char) (i : Nat) (h : i < xs.length) :
+    byteOffset xs (i + 1) = byteOffset xs i + xs[i].utf8Size := by
+  unfold byteOffset
+  rw [List.take_succ_eq_append_getElem h]
+  simp only [utf8Bytes, List.flatMap_append, List.length_append, List.flatMap_cons,
+    List.flatMap_nil, List.append_nil, String.length_utf8EncodeChar]
+
+theorem byte_offset_increment (xs : List Char) (i : Nat) (h : i < xs.length) :
+    1 ≤ byteOffset xs (i + 1) - byteOffset xs i ∧
+    byteOffset xs (i + 1) - byteOffset xs i ≤ 4 := by
+  rw [byte_offset_succ xs i h, Nat.add_sub_cancel_left]
+  exact ⟨Char.utf8Size_pos _, Char.utf8Size_le_four _⟩
+
+theorem utf8_slice (pre middle post : List Char) :
+    (((utf8Bytes (pre ++ middle ++ post)).drop (utf8Bytes pre).length).take
+      (utf8Bytes middle).length) = utf8Bytes middle := by
+  simp [utf8Bytes]
+
+theorem suffix_offset (pre suffix : List Char) (width : Nat) :
+    byteOffset (pre ++ suffix) (pre.length + width) =
+      (utf8Bytes pre).length + byteOffset suffix width := by
+  unfold byteOffset
+  rw [List.take_length_add_append]
+  simp only [utf8Bytes, List.flatMap_append, List.length_append]
+
+theorem scalar_slice_exact (xs : List Char) (start length : Nat)
+    (within : start + length ≤ xs.length) :
+    ((utf8Bytes xs).drop (byteOffset xs start)).take
+      (byteOffset xs (start + length) - byteOffset xs start) =
+      utf8Bytes ((xs.drop start).take length) := by
+  let pre := xs.take start
+  let tail := xs.drop start
+  let matched := tail.take length
+  let post := tail.drop length
+  have pre_len : pre.length = start := by
+    simp [pre, List.length_take, Nat.min_eq_left (show start ≤ xs.length by omega)]
+  have whole : pre ++ tail = xs := List.take_append_drop start xs
+  have rest : matched ++ post = tail := List.take_append_drop length tail
+  have first : byteOffset xs start = (utf8Bytes pre).length := rfl
+  have last : byteOffset xs (start + length) = (utf8Bytes pre).length + (utf8Bytes matched).length := by
+    conv => lhs; rw [← whole, ← pre_len]
+    exact suffix_offset pre tail length
+  have encoded : utf8Bytes xs = utf8Bytes (pre ++ matched ++ post) := by
+    rw [List.append_assoc, rest, whole]
+  rw [encoded, first, last, Nat.add_sub_cancel_left]
+  exact utf8_slice pre matched post
+
+theorem utf8_byte_bound (xs : List Char) :
+    (utf8Bytes xs).length ≤ 4 * xs.length := by
+  induction xs with
+  | nil => decide
+  | cons c xs ih =>
+    have hc := Char.utf8Size_le_four c
+    simp [utf8Bytes] at *
+    omega
+
+def windowFrom (total start length cap : Nat) : Nat :=
+  let left := min (cap / 4) (cap - min length cap)
+  min (start - min start left) (total - cap)
+
+def windowEnd (total start length cap : Nat) : Nat :=
+  if total ≤ cap then total else windowFrom total start length cap + cap
+
+theorem window_contains (total start length cap : Nat)
+    (valid : start + length ≤ total) :
+    let lo := windowFrom total start length cap
+    let hi := windowEnd total start length cap
+    lo ≤ start ∧ start + min length cap ≤ hi ∧ hi ≤ total ∧ hi - lo ≤ cap := by
+  dsimp [windowFrom, windowEnd]
+  split <;> omega
+
+theorem window_bytes (xs : List Char) (start length cap : Nat)
+    (valid : start + length ≤ xs.length) :
+    let lo := windowFrom xs.length start length cap
+    let hi := windowEnd xs.length start length cap
+    byteOffset xs lo ≤ byteOffset xs start ∧
+    byteOffset xs (start + min length cap) ≤ byteOffset xs hi ∧
+    (utf8Bytes ((xs.drop lo).take (hi - lo))).length ≤ 4 * cap := by
+  have monotone (i j : Nat) (h : i ≤ j) (hj : j ≤ xs.length) :
+      byteOffset xs i ≤ byteOffset xs j := by
+    induction j with
+    | zero => simp_all
+    | succ j ih =>
+      by_cases equal : i = j + 1
+      · simp [equal]
+      · have bound : i ≤ j := by omega
+        have step := (byte_offset_increment xs j (by omega)).1
+        have prev := ih bound (by omega)
+        omega
+  dsimp
+  obtain ⟨left, contains, inBounds, width⟩ := window_contains xs.length start length cap valid
+  refine ⟨monotone _ _ left (by omega), monotone _ _ contains inBounds, ?_⟩
+  have h := utf8_byte_bound ((xs.drop (windowFrom xs.length start length cap)).take
+    (windowEnd xs.length start length cap - windowFrom xs.length start length cap))
+  simp only [List.length_take, List.length_drop] at h
+  omega
+
+example : windowFrom 500 100 151 200 = 51 ∧ windowEnd 500 100 151 200 = 251 := by decide
+example : 100 + 151 > (100 - 200 / 4) + 200 := by decide
+example : (7 * 12 + 3 - 7 * 10) / 7 = 2 := by decide
 
 end Retrieval

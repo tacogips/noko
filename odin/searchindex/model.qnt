@@ -11,34 +11,35 @@
 // (codes 2 and 3) in source 1. A key is eligible when it is present, the
 // principal is active and the grant of its source is 1.
 module model {
-  type Src = { ver:int, img:int }
-  type World = { s:List[Src], present:List[bool], content:List[int], perm:List[int], epoch:int, active:bool }
-  type Head = { exists:bool, gen:int, s:List[Src], epoch:int, keys:List[bool], content:List[int] }
+  type Src = { ver:int, img:int, available:bool }
+  type World = { s:List[Src], present:List[bool], content:List[int], perm:List[int], principal:int, epoch:int, active:bool }
+  type Head = { exists:bool, gen:int, s:List[Src], principal:int, epoch:int, keys:List[bool], content:List[int] }
   type Shadow = {
     on:bool, gen:int, base:int, mode:int, target:Head,
     lit:List[bool], word:List[bool], litdone:bool, worddone:bool
   }
   type State = {
     w:World, head:Head, sh:Shadow, gens:List[int], nextgen:int,
-    pin:int, pinv:Head, visible:List[int]
+    pin:int, pinv:Head, pending:bool, prior:Head, visible:List[int]
   }
   type Input = { op:str, a:int, b:int }
   type Out = { s:State, st:str }
 
-  pure val src0: Src = { ver:1, img:1 }
+  pure val src0: Src = { ver:1, img:1, available:true }
+  pure val absent: Src = { ver:0, img:0, available:false }
   pure val none3: List[bool] = List(false, false, false)
-  pure val nohead: Head = { exists:false, gen:0, s:List(src0, src0), epoch:0, keys:none3, content:List(0, 0, 0) }
+  pure val nohead: Head = { exists:false, gen:0, s:List(absent, absent), principal:0, epoch:0, keys:none3, content:List(0, 0, 0) }
   pure val noshadow: Shadow = {
     on:false, gen:0, base:0, mode:0, target:nohead,
     lit:none3, word:none3, litdone:false, worddone:false
   }
   pure val world0: World = {
     s:List(src0, src0), present:List(true, true, true), content:List(1, 1, 1),
-    perm:List(1, 1), epoch:1, active:true
+    perm:List(1, 1), principal:1, epoch:1, active:true
   }
   pure val blank: State = {
     w:world0, head:nohead, sh:noshadow, gens:List(), nextgen:1,
-    pin:0, pinv:nohead, visible:List()
+    pin:0, pinv:nohead, pending:false, prior:nohead, visible:List()
   }
 
   var cur: State
@@ -50,16 +51,16 @@ module model {
   pure def keep(s: State, st: str): Out = { s:{ ...s, visible:List() }, st:st }
 
   pure def srcOf(k: int): int = if (k == 0) 0 else 1
-  pure def eligible(w: World, k: int): bool = w.present[k] and w.active and w.perm[srcOf(k)] == 1
+  pure def eligible(w: World, k: int): bool = w.present[k] and w.s[srcOf(k)].available and w.active and w.perm[srcOf(k)] == 1
   pure def keysNow(w: World): List[bool] = List(0, 1, 2).foldl(List(), (acc, k) => acc.append(eligible(w, k)))
   pure def has(l: List[int], x: int): bool = l.indices().exists(i => l[i] == x)
 
   // A committed change: version, image and the key content move together.
   pure def bump(w: World, k: int, p: bool): World = {
-    s:w.s.replaceAt(srcOf(k), { ver:w.s[srcOf(k)].ver + 1, img:w.s[srcOf(k)].img + 1 }),
+    s:w.s.replaceAt(srcOf(k), { ...w.s[srcOf(k)], ver:w.s[srcOf(k)].ver + 1, img:w.s[srcOf(k)].img + 1 }),
     present:w.present.replaceAt(k, p),
     content:w.content.replaceAt(k, w.content[k] + 1),
-    perm:w.perm, epoch:w.epoch, active:w.active
+    perm:w.perm, principal:w.principal, epoch:w.epoch, active:w.active
   }
 
   // The decisions, written again here from the design rather than from the code.
@@ -72,20 +73,23 @@ module model {
 
   pure def syncVerdict(base: Head, target: Head): str =
     if (not(base.exists)) "Missing"
-    else if (Set(0, 1).exists(i => target.s[i].ver < base.s[i].ver)) "Refused"
+    else if (base.principal != target.principal or
+      Set(0, 1).exists(i => base.s[i].available != target.s[i].available)) "Refused"
+    else if (Set(0, 1).exists(i => target.s[i].available and target.s[i].ver < base.s[i].ver)) "Refused"
     else if (target.epoch < base.epoch) "Refused"
-    else if (Set(0, 1).exists(i => target.s[i].ver == base.s[i].ver and target.s[i].img != base.s[i].img)) "Refused"
+    else if (Set(0, 1).exists(i => target.s[i].available and target.s[i].ver == base.s[i].ver and target.s[i].img != base.s[i].img)) "Refused"
     else "Apply"
 
   pure def readVerdict(h: Head, now: World, want: List[bool]): str =
     if (not(h.exists)) "Missing"
+    else if (Set(0, 1).exists(i => want[i] and not(h.s[i].available))) "Widening"
     else if (not(now.active)) "Revoked"
-    else if (h.epoch != now.epoch) "Stale"
+    else if (h.epoch != now.epoch or h.principal != now.principal) "Stale"
     else if (Set(0, 1).exists(i => want[i] and h.s[i] != now.s[i])) "Stale"
     else "Allow"
 
   pure def targetOf(s: State, gen: int): Head =
-    { exists:true, gen:gen, s:s.w.s, epoch:s.w.epoch, keys:keysNow(s.w), content:s.w.content }
+    { exists:true, gen:gen, s:s.w.s, principal:s.w.principal, epoch:s.w.epoch, keys:keysNow(s.w), content:s.w.content }
 
   pure def doCapture(s: State, mode: int): Out =
     if (s.sh.on) keep(s, "Unavailable")
@@ -99,22 +103,27 @@ module model {
 
   // A build holds the keys of the complete walk only: a key missing from the
   // walk is a tombstone, whatever the base held.
-  pure def doPublish(s: State): Out =
+  pure def guard(s: State): str =
+    pubVerdict(
+      s.sh.litdone, s.sh.worddone,
+      (not(s.sh.litdone) or s.sh.lit == s.sh.target.keys) and (not(s.sh.worddone) or s.sh.word == s.sh.target.keys),
+      s.sh.target.s == s.w.s,
+      s.sh.target.principal == s.w.principal and s.sh.target.epoch == s.w.epoch and s.w.active,
+      (if (s.head.exists) s.head.gen else 0) == s.sh.base)
+
+  pure def doPublish(s: State, fault: int): Out =
     if (not(s.sh.on)) keep(s, "Unavailable")
-    else if (pubVerdict(
-        s.sh.litdone, s.sh.worddone,
-        (not(s.sh.litdone) or s.sh.lit == s.sh.target.keys) and (not(s.sh.worddone) or s.sh.word == s.sh.target.keys),
-        s.sh.target.s == s.w.s,
-        s.sh.target.epoch == s.w.epoch and s.w.active,
-        (if (s.head.exists) s.head.gen else 0) == s.sh.base) == "Publish")
-      keep({ ...s, head:s.sh.target, sh:noshadow }, "Ok")
-    else keep({ ...s, sh:noshadow, gens:s.gens.select(g => g != s.sh.gen) },
-      pubVerdict(
-        s.sh.litdone, s.sh.worddone,
-        (not(s.sh.litdone) or s.sh.lit == s.sh.target.keys) and (not(s.sh.worddone) or s.sh.word == s.sh.target.keys),
-        s.sh.target.s == s.w.s,
-        s.sh.target.epoch == s.w.epoch and s.w.active,
-        (if (s.head.exists) s.head.gen else 0) == s.sh.base))
+    else if (guard(s) != "Publish")
+      keep({ ...s, sh:noshadow, gens:s.gens.select(g => g != s.sh.gen) }, guard(s))
+    else if (fault == 0) keep({ ...s, head:s.sh.target, sh:noshadow }, "Ok")
+    else keep({ ...s, head:s.sh.target, sh:noshadow, pending:true, prior:s.head }, "Uncertain")
+
+  // Reopen observes the visible install. Restart accepts only an intact candidate.
+  pure def recover(s: State, restart: int, choice: int): Out =
+    if (restart == 0) keep({ ...s, pending:false, prior:nohead }, "Ok")
+    else if (choice == 2) keep(s, "Refused")
+    else keep({ ...s, head:if (choice == 0) s.prior else s.head,
+                pin:0, pinv:nohead, pending:false, prior:nohead }, "Ok")
 
   pure def doQuery(s: State, reader: int, scope: int): Out =
     if (reader == 1 and s.pin == 0) keep(s, "Unavailable")
@@ -132,14 +141,20 @@ module model {
     }
 
   pure def advance(s: State, a: Input): Out =
-    if (a.op == "add") keep({ ...s, w:bump(s.w, a.a, true) }, "Ok")
+    if (s.pending)
+      (if (a.op == "recover") recover(s, a.a, a.b) else keep(s, "Unavailable"))
+    else if (a.op == "principal")
+      keep({ ...s, w:{ ...s.w, principal:a.a + 1 } }, "Ok")
+    else if (a.op == "source")
+      keep({ ...s, w:{ ...s.w, s:s.w.s.replaceAt(a.a, { ...s.w.s[a.a], available:a.b == 1 }) } }, "Ok")
+    else if (a.op == "add") keep({ ...s, w:bump(s.w, a.a, true) }, "Ok")
     else if (a.op == "edit") keep({ ...s, w:bump(s.w, a.a, s.w.present[a.a]) }, "Ok")
     else if (a.op == "remove") keep({ ...s, w:bump(s.w, a.a, false) }, "Ok")
     else if (a.op == "replace")
-      keep({ ...s, w:{ ...s.w, s:s.w.s.replaceAt(a.a, { ver:s.w.s[a.a].ver, img:s.w.s[a.a].img + 1 }) } }, "Ok")
+      keep({ ...s, w:{ ...s.w, s:s.w.s.replaceAt(a.a, { ...s.w.s[a.a], img:s.w.s[a.a].img + 1 }) } }, "Ok")
     else if (a.op == "rollback")
       (if (s.w.s[a.a].ver == 0) keep(s, "Unavailable")
-       else keep({ ...s, w:{ ...s.w, s:s.w.s.replaceAt(a.a, { ver:s.w.s[a.a].ver - 1, img:s.w.s[a.a].img + 1 }) } }, "Ok"))
+       else keep({ ...s, w:{ ...s.w, s:s.w.s.replaceAt(a.a, { ...s.w.s[a.a], ver:s.w.s[a.a].ver - 1, img:s.w.s[a.a].img + 1 }) } }, "Ok"))
     else if (a.op == "revoke") keep({ ...s, w:{ ...s.w, active:false, epoch:s.w.epoch + 1 } }, "Ok")
     else if (a.op == "restore") keep({ ...s, w:{ ...s.w, active:true, epoch:s.w.epoch + 1 } }, "Ok")
     else if (a.op == "regrant")
@@ -153,7 +168,7 @@ module model {
        else keep({ ...s, sh:{ ...s.sh, word:s.sh.target.keys, worddone:true } }, "Ok"))
     else if (a.op == "interrupt")
       (if (not(s.sh.on)) keep(s, "Unavailable") else keep({ ...s, sh:noshadow }, "Ok"))
-    else if (a.op == "publish") doPublish(s)
+    else if (a.op == "publish") doPublish(s, a.a)
     else if (a.op == "rival")
       keep({ ...s, head:targetOf(s, s.nextgen), nextgen:s.nextgen + 1, gens:s.gens.append(s.nextgen) }, "Ok")
     else if (a.op == "pin")
@@ -172,30 +187,53 @@ module model {
     all { cur' = d.s, prev' = cur, inp' = a, status' = d.st }
   }
 
-  action step = {
+  pure def choose(k: int, a: int, b: int): Input =
+    if (k == 0) mk("add", a, 0)
+    else if (k == 1) mk("edit", a, 0)
+    else if (k == 2) mk("remove", a, 0)
+    else if (k == 3) mk("replace", a % 2, 0)
+    else if (k == 4) mk("rollback", a % 2, 0)
+    else if (k == 5) mk("revoke", 0, 0)
+    else if (k == 6) mk("restore", 0, 0)
+    else if (k == 7) mk("regrant", a % 2, b % 2)
+    else if (k == 8) mk("capture", a % 2, 0)
+    else if (k == 9) mk("build_lit", 0, 0)
+    else if (k == 10) mk("build_word", 0, 0)
+    else if (k == 11) mk("interrupt", 0, 0)
+    else if (k == 12) mk("publish", 0, 0)
+    else if (k == 13) mk("rival", 0, 0)
+    else if (k == 14) mk("pin", 0, 0)
+    else if (k == 15) mk("release", 0, 0)
+    else if (k == 16) mk("query", a % 2, b)
+    else if (k == 17) mk("cleanup", 0, 0)
+    else if (k == 18) mk("principal", a % 2, 0)
+    else if (k == 19) mk("source", a % 2, b % 2)
+    else if (k == 20) mk("recover", a % 2, b)
+    else mk("publish", 1, 0)
+
+  // Retain the original distribution for the eight seeded reach witnesses.
+  // Seeded safety runs and the induction use all actions through step.
+  action reachStep = {
     nondet k = 0.to(17).oneOf()
     nondet a = 0.to(2).oneOf()
     nondet b = 0.to(2).oneOf()
-    act(
-      if (k == 0) mk("add", a, 0)
-      else if (k == 1) mk("edit", a, 0)
-      else if (k == 2) mk("remove", a, 0)
-      else if (k == 3) mk("replace", a % 2, 0)
-      else if (k == 4) mk("rollback", a % 2, 0)
-      else if (k == 5) mk("revoke", 0, 0)
-      else if (k == 6) mk("restore", 0, 0)
-      else if (k == 7) mk("regrant", a % 2, b % 2)
-      else if (k == 8) mk("capture", a % 2, 0)
-      else if (k == 9) mk("build_lit", 0, 0)
-      else if (k == 10) mk("build_word", 0, 0)
-      else if (k == 11) mk("interrupt", 0, 0)
-      else if (k == 12) mk("publish", 0, 0)
-      else if (k == 13) mk("rival", 0, 0)
-      else if (k == 14) mk("pin", 0, 0)
-      else if (k == 15) mk("release", 0, 0)
-      else if (k == 16) mk("query", a % 2, b)
-      else mk("cleanup", 0, 0)
-    )
+    act(choose(k, a, b))
+  }
+
+  action step = {
+    nondet k = 0.to(21).oneOf()
+    nondet a = 0.to(2).oneOf()
+    nondet b = 0.to(2).oneOf()
+    act(choose(k, a, b))
+  }
+
+  // Independent criteria for a verified rename, including the observed base.
+  pure def installAllowed(s: State): bool = and {
+    not(s.pending), s.sh.on, s.sh.litdone, s.sh.worddone,
+    s.sh.lit == s.sh.target.keys, s.sh.word == s.sh.target.keys,
+    s.w.s == s.sh.target.s, s.w.active,
+    s.w.principal == s.sh.target.principal, s.w.epoch == s.sh.target.epoch,
+    (if (s.head.exists) s.head.gen else 0) == s.sh.base
   }
 
   // Safety.
@@ -204,17 +242,23 @@ module model {
     cur.head.exists implies has(cur.gens, cur.head.gen),
     cur.pin != 0 implies has(cur.gens, cur.pin),
     cur.sh.on implies has(cur.gens, cur.sh.gen),
-    // The head moves only by a complete publication or a rival one.
-    (cur.head != prev.head) implies (inp.op == "rival" or (inp.op == "publish" and status == "Ok")),
-    // A successful publication installs exactly the verified, current capture.
-    (inp.op == "publish" and status == "Ok") implies and {
-      prev.sh.on, prev.sh.litdone, prev.sh.worddone,
-      prev.sh.lit == prev.sh.target.keys, prev.sh.word == prev.sh.target.keys,
-      prev.w.s == prev.sh.target.s, prev.w.epoch == prev.sh.target.epoch, prev.w.active,
-      cur.head == prev.sh.target
+    // Visibility requires a verified rename, independent of acknowledgement.
+    (cur.head != prev.head) implies (inp.op == "rival"
+      or (inp.op == "publish" and (status == "Ok" or status == "Uncertain"))
+      or (inp.op == "recover" and prev.pending and inp.a == 1 and inp.b == 0 and status == "Ok")),
+    (inp.op == "publish") implies and {
+      (status == "Ok") == (installAllowed(prev) and inp.a == 0),
+      (status == "Uncertain") == (installAllowed(prev) and inp.a == 1),
+      if (status == "Ok" or status == "Uncertain") cur.head == prev.sh.target else cur.head == prev.head,
+      (status == "Uncertain") implies (cur.pending and cur.prior == prev.head and cur.gens == prev.gens)
     },
-    // A refused or interrupted build leaves the old head.
-    (inp.op == "publish" and status != "Ok") implies (cur.head == prev.head),
+    (inp.op == "recover" and status == "Ok") implies and {
+      prev.pending, not(cur.pending), cur.gens == prev.gens,
+      cur.head == (if (inp.a == 1 and inp.b == 0) prev.prior else prev.head),
+      (inp.a == 1) implies (cur.pin == 0)
+    },
+    (prev.pending and status != "Ok") implies (cur.pending and cur.prior == prev.prior and cur.head == prev.head),
+    (prev.pin != 0 and cur.pin != 0) implies (cur.pin == prev.pin and cur.pinv == prev.pinv),
     (inp.op == "interrupt") implies (cur.head == prev.head),
     // Nothing is visible without a successful query, and only eligible keys are.
     (status != "Ok") implies (cur.visible == List()),
@@ -226,15 +270,18 @@ module model {
 
   // Reachable states also number generations below nextgen, and an open build
   // is neither the head nor pinned.
-  pure def headOf(b: (bool, bool, bool, bool), n: (int, int, int, int, int, int, int, int, int)): Head = {
-    exists:b._1, gen:n._1, s:List({ ver:n._2, img:n._3 }, { ver:n._4, img:n._5 }), epoch:n._6,
+  pure def headOf(b: (bool, bool, bool, bool, bool, bool), n: (int, int, int, int, int, int, int, int, int, int)): Head = {
+    exists:b._1, gen:n._1, s:List({ ver:n._2, img:n._3, available:b._5 }, { ver:n._4, img:n._5, available:b._6 }),
+    principal:n._10, epoch:n._6,
     keys:List(b._2, b._3, b._4), content:List(n._7, n._8, n._9)
   }
   pure def framedState(s: State): bool = and {
     s.nextgen >= 1, s.pin >= 0,
     s.gens.indices().forall(i => 1 <= s.gens[i] and s.gens[i] < s.nextgen),
     s.head.exists implies has(s.gens, s.head.gen),
-    s.pin != 0 implies has(s.gens, s.pin),
+    s.pin != 0 implies (has(s.gens, s.pin) and s.pinv.exists and s.pinv.gen == s.pin),
+    s.pending implies (s.head.exists and not(s.sh.on) and
+      (s.prior.exists implies has(s.gens, s.prior.gen))),
     s.sh.on implies (s.sh.target.exists and s.sh.target.gen == s.sh.gen),
     s.sh.on implies has(s.gens, s.sh.gen),
     s.sh.on implies (s.sh.gen != s.pin and (s.head.exists implies s.head.gen != s.sh.gen))
@@ -246,22 +293,24 @@ module model {
   // predecessor needed through depth eight because each step allocates at most one.
   action anywhere = {
     nondet sv = tuples(Int, Int, Int, Int).oneOf()
-    nondet here = tuples(Bool, Bool, Bool, Bool).oneOf()
-    nondet wn = tuples(Int, Int, Int, Int, Int, Int).oneOf()
-    nondet hb = tuples(Bool, Bool, Bool, Bool).oneOf()
-    nondet hn = tuples(Int, Int, Int, Int, Int, Int, Int, Int, Int).oneOf()
-    nondet pb = tuples(Bool, Bool, Bool, Bool).oneOf()
-    nondet pn = tuples(Int, Int, Int, Int, Int, Int, Int, Int, Int).oneOf()
-    nondet tb = tuples(Bool, Bool, Bool, Bool).oneOf()
-    nondet tn = tuples(Int, Int, Int, Int, Int, Int, Int, Int, Int).oneOf()
+    nondet here = tuples(Bool, Bool, Bool, Bool, Bool, Bool).oneOf()
+    nondet wn = tuples(Int, Int, Int, Int, Int, Int, Int).oneOf()
+    nondet hb = tuples(Bool, Bool, Bool, Bool, Bool, Bool).oneOf()
+    nondet hn = tuples(Int, Int, Int, Int, Int, Int, Int, Int, Int, Int).oneOf()
+    nondet pb = tuples(Bool, Bool, Bool, Bool, Bool, Bool).oneOf()
+    nondet pn = tuples(Int, Int, Int, Int, Int, Int, Int, Int, Int, Int).oneOf()
+    nondet tb = tuples(Bool, Bool, Bool, Bool, Bool, Bool).oneOf()
+    nondet tn = tuples(Int, Int, Int, Int, Int, Int, Int, Int, Int, Int).oneOf()
+    nondet rb = tuples(Bool, Bool, Bool, Bool, Bool, Bool).oneOf()
+    nondet rn = tuples(Int, Int, Int, Int, Int, Int, Int, Int, Int, Int).oneOf()
     nondet built = tuples(Bool, Bool, Bool, Bool, Bool, Bool).oneOf()
-    nondet flags = tuples(Bool, Bool, Bool).oneOf()
+    nondet flags = tuples(Bool, Bool, Bool, Bool).oneOf()
     nondet nums = tuples(Int, Int, Int, Int, Int).oneOf()
     nondet kept = 1.to(9).powerset().oneOf()
     val s: State = {
-      w:{ s:List({ ver:sv._1, img:sv._2 }, { ver:sv._3, img:sv._4 }), present:List(here._1, here._2, here._3),
-          content:List(wn._1, wn._2, wn._3), perm:List(wn._4, wn._5), epoch:wn._6, active:here._4 },
-      head:headOf(hb, hn), pin:nums._1, pinv:headOf(pb, pn),
+      w:{ s:List({ ver:sv._1, img:sv._2, available:here._5 }, { ver:sv._3, img:sv._4, available:here._6 }), present:List(here._1, here._2, here._3),
+          content:List(wn._1, wn._2, wn._3), perm:List(wn._4, wn._5), epoch:wn._6, active:here._4, principal:wn._7 },
+      head:headOf(hb, hn), pin:nums._1, pinv:headOf(pb, pn), pending:flags._4, prior:headOf(rb, rn),
       sh:{ on:flags._1, gen:nums._2, base:nums._3, mode:nums._4, target:headOf(tb, tn),
            lit:List(built._1, built._2, built._3), word:List(built._4, built._5, built._6),
            litdone:flags._2, worddone:flags._3 },
@@ -352,4 +401,45 @@ module model {
     .then(act(mk("build_lit", 0, 0))).then(act(mk("build_word", 0, 0))).then(act(mk("publish", 0, 0)))
     .expect(safe and status == "Ok" and cur.head.epoch == 2 and cur.head.keys == List(true, true, true)
       and cur.head.gen == 2)
+
+  action stagedSync = rebuilt.then(act(mk("edit", 0, 0))).then(act(mk("capture", 1, 0)))
+    .then(act(mk("build_lit", 0, 0))).then(act(mk("build_word", 0, 0)))
+  run flushed_install_run = stagedSync.then(act(mk("publish", 0, 0)))
+    .expect(safe and status == "Ok" and not(cur.pending) and cur.head.gen == 2)
+  action uncertainSync = stagedSync.then(act(mk("publish", 1, 0)))
+  run uncertain_install_run = uncertainSync
+    .expect(safe and status == "Uncertain" and cur.pending and cur.prior.gen == 1 and cur.head.gen == 2)
+  run uncertain_reopen_run = uncertainSync.then(act(mk("recover", 0, 0))).then(act(mk("query", 0, 0)))
+    .expect(safe and status == "Ok" and cur.head.gen == 2 and cur.visible == List(1, 2, 3))
+  run uncertain_prior_run = uncertainSync.then(act(mk("recover", 1, 0)))
+    .expect(safe and status == "Ok" and cur.head.gen == 1 and cur.gens == List(1, 2))
+  run uncertain_new_run = uncertainSync.then(act(mk("recover", 1, 2)))
+    .expect(safe and status == "Refused" and cur.visible == List())
+    .then(act(mk("recover", 1, 1))).expect(safe and status == "Ok" and cur.head.gen == 2)
+  run uncertain_absent_run = init.then(act(mk("capture", 0, 0))).then(act(mk("build_lit", 0, 0)))
+    .then(act(mk("build_word", 0, 0))).then(act(mk("publish", 1, 0)))
+    .then(act(mk("recover", 1, 0))).expect(safe and status == "Ok" and cur.head == nohead)
+  run fault_refused_run = rebuilt.then(act(mk("capture", 0, 0))).then(act(mk("publish", 1, 0)))
+    .expect(safe and status == "Incomplete" and cur.head.gen == 1 and not(cur.pending))
+
+  run principal_switch_run = rebuilt.then(act(mk("pin", 0, 0))).then(act(mk("principal", 1, 0)))
+    .then(act(mk("query", 0, 0))).expect(safe and status == "Stale")
+    .then(act(mk("query", 1, 1))).expect(safe and status == "Stale")
+    .then(act(mk("capture", 1, 0))).expect(safe and status == "Refused")
+    .then(act(mk("principal", 0, 0))).then(act(mk("query", 1, 0)))
+    .expect(safe and status == "Ok" and cur.visible == List(1, 2, 3))
+  run uncovered_source_run = init.then(act(mk("source", 1, 0))).then(act(mk("capture", 0, 0)))
+    .then(act(mk("build_lit", 0, 0))).then(act(mk("build_word", 0, 0))).then(act(mk("publish", 0, 0)))
+    .then(act(mk("pin", 0, 0))).then(act(mk("source", 1, 1))).then(act(mk("query", 0, 0)))
+    .expect(safe and status == "Widening").then(act(mk("query", 1, 0)))
+    .expect(safe and status == "Widening").then(act(mk("query", 1, 1)))
+    .expect(safe and status == "Ok" and cur.visible == List(1))
+  run missing_current_source_run = rebuilt.then(act(mk("pin", 0, 0))).then(act(mk("source", 1, 0)))
+    .then(act(mk("query", 0, 0))).expect(safe and status == "Stale")
+    .then(act(mk("query", 1, 0))).expect(safe and status == "Stale")
+    .then(act(mk("query", 0, 1))).expect(safe and status == "Ok" and cur.visible == List(1))
+  run zero_version_source_run = init.then(act(mk("rollback", 1, 0))).then(act(mk("capture", 0, 0)))
+    .then(act(mk("build_lit", 0, 0))).then(act(mk("build_word", 0, 0))).then(act(mk("publish", 0, 0)))
+    .then(act(mk("query", 0, 0))).expect(safe and status == "Ok" and cur.head.s[1].ver == 0)
+    .then(act(mk("source", 1, 0))).then(act(mk("query", 0, 0))).expect(safe and status == "Stale")
 }

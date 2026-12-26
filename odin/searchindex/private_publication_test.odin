@@ -8,6 +8,7 @@ package searchindex
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import hako "../../vendor/hako/search"
 import engine "engine"
 
 // A failed close of the manifest, of either copied file, of the published base
@@ -83,6 +84,143 @@ failed_closes_stop_the_publication :: proc(t: ^testing.T) {
 	expect_complete(t, x.dir, 2)
 	testing.expect_value(t, engine.reader_verify(old), engine.Failure.None)
 	rebuild_recovers_from_a_failed_base_close(t)
+	final_flush_failure_keeps_verified_install(t)
+	deletion_removes_records_and_postings(t)
+}
+
+@(private = "file")
+final_flush_failure_keeps_verified_install :: proc(t: ^testing.T) {
+	x: Published
+	defer published_close(&x)
+	if !published_open(t, &x) {return}
+	x.docs[0].body = "changed content"
+	x.target.vector.version[0] += 1
+	x.target.vector.image[0][31] = 42
+	fault := Op_Fault{site = .Parent_Flush, name = engine.HEAD_NAME}
+	// lifetime: sync calls the hook synchronously while fault and x are live.
+	hooks := engine.Hooks{data = &fault, faults = fail_operation}
+	report, err := engine.sync(x.dir, &x.target, &hooks)
+	testing.expect_value(t, fault.hits, 1)
+	testing.expectf(t, err == .Uncertain, "final parent flush acknowledgement: %v", err)
+	testing.expect_value(t, report, engine.Report{})
+	testing.expect(t, exists(x.root, "gen-1"))
+	reopened, read_err := engine.open_reader(x.dir)
+	if !testing.expect_value(t, read_err, engine.Failure.None) {return}
+	defer engine.reader_close(reopened)
+	info := engine.reader_info(reopened)
+	testing.expect_value(t, info.generation, u64(2))
+	testing.expect_value(t, info.vector, x.target.vector)
+	testing.expect_value(t, engine.reader_verify(reopened), engine.Failure.None)
+}
+
+@(private = "file")
+Deletion_Probe :: struct {
+	root: string,
+	count: int,
+	ok: [engine.Mode]bool,
+	record, posting: [engine.Mode]bool,
+}
+
+@(private = "file")
+deletion_state :: proc(ix: ^hako.Index, mode: engine.Mode) -> (record, posting, ok: bool) {
+	deleted := hako.Key{scope = engine.SCOPE, kind = .Document, id = "note:002"}
+	rec, found, read_err := hako.get(ix, deleted)
+	defer hako.free_record(&rec)
+	if read_err != .None {return false, false, false}
+	needle := "sentineldeleted"
+	if mode == .Literal {
+		encoded, good := engine.encode_literal_limit(needle, 64, context.temp_allocator)
+		if !good {return false, false, false}
+		needle = encoded
+	}
+	hits, query_err := hako.query(ix, hako.Query{scope = engine.SCOPE, kind = .Document, text = needle, limit = 5})
+	defer hako.free_hits(hits)
+	return found, len(hits) == 1 && hits[0].record.key.id == deleted.id,
+		query_err == .None && (len(hits) == 0 || (len(hits) == 1 && hits[0].record.key.id == deleted.id))
+}
+
+@(private = "file")
+inspect_deletion_shadow :: proc(data: rawptr, phase: engine.Phase) -> bool {
+	if phase != .After_Word {return false}
+	probe := (^Deletion_Probe)(data)
+	probe.count += 1
+	for mode in engine.Mode {
+		name := "gen-2/literal.db" if mode == .Literal else "gen-2/word.db"
+		if !exists(probe.root, name) {continue}
+		ix, err := hako.open_file(fmt.tprintf("%s/%s", probe.root, name))
+		if err != .None {continue}
+		probe.record[mode], probe.posting[mode], probe.ok[mode] = deletion_state(ix, mode)
+		closed := hako.close(ix)
+		probe.ok[mode] = probe.ok[mode] && closed == .None
+	}
+	return false
+}
+
+@(private = "file")
+deletion_removes_records_and_postings :: proc(t: ^testing.T) {
+	x: Published
+	defer published_close(&x)
+	if !published_open(t, &x, false) {return}
+	docs := [?]engine.Doc{x.docs[0], {key = "note:002", title = "sentineldeleted"}}
+	x.target.docs = docs[:]
+	_, bf := engine.rebuild(x.dir, &x.target)
+	if !testing.expect_value(t, bf, engine.Failure.None) {return}
+	head := fmt.tprintf("%s/%s", x.root, engine.HEAD_NAME)
+	before := strings.clone(content(head), context.temp_allocator)
+	old, of := engine.open_reader(x.dir)
+	if !testing.expect_value(t, of, engine.Failure.None) {return}
+	defer engine.reader_close(old)
+	x.target.docs = docs[:1]
+	x.target.vector.version[0] += 1
+	probe := Deletion_Probe{root = x.root}
+	// lifetime: sync calls the shadow probe before returning and before verification.
+	hooks := engine.Hooks{data = &probe, fail = inspect_deletion_shadow}
+	report, sf := engine.sync(x.dir, &x.target, &hooks)
+	testing.expect_value(t, probe.count, 1)
+	for mode in engine.Mode {
+		testing.expectf(t, probe.ok[mode], "%v shadow record and posting inspection", mode)
+		testing.expectf(t, !probe.record[mode] && !probe.posting[mode],
+			"%v shadow tombstone retained record=%v posting=%v", mode, probe.record[mode], probe.posting[mode])
+	}
+	testing.expect_value(t, engine.reader_verify(old), engine.Failure.None)
+	if probe.record[.Literal] || probe.record[.Word] || probe.posting[.Literal] || probe.posting[.Word] {
+		for mode in engine.Mode {
+			testing.expectf(t, probe.record[mode] && probe.posting[mode], "%v retained record and posting disagree", mode)
+		}
+		testing.expect_value(t, sf, engine.Failure.Corrupt)
+		testing.expect_value(t, report, engine.Report{})
+		testing.expect_value(t, content(head), before)
+		return
+	}
+	if !testing.expect_value(t, sf, engine.Failure.None) {return}
+	testing.expect(t, content(head) != before)
+	testing.expect_value(t, report.removed, 1)
+	reader, rf := engine.open_reader(x.dir)
+	if !testing.expect_value(t, rf, engine.Failure.None) {return}
+	defer engine.reader_close(reader)
+	testing.expect_value(t, engine.reader_info(reader).generation, u64(2))
+	for mode in engine.Mode {
+		ix, xf := engine.reader_index(reader, mode)
+		if !testing.expect_value(t, xf, engine.Failure.None) {continue}
+		record, posting, ok := deletion_state(ix, mode)
+		testing.expectf(t, ok && !record && !posting, "%v published deletion", mode)
+	}
+	_, survivor := engine.reader_lookup(reader, docs[0].key)
+	testing.expect(t, survivor)
+	x.target.docs = docs[:]
+	x.target.vector.version[0] += 1
+	readded, readd_failure := engine.sync(x.dir, &x.target)
+	if !testing.expect_value(t, readd_failure, engine.Failure.None) {return}
+	testing.expect_value(t, readded.upserted, 1)
+	new_reader, reopen_failure := engine.open_reader(x.dir)
+	if !testing.expect_value(t, reopen_failure, engine.Failure.None) {return}
+	defer engine.reader_close(new_reader)
+	for mode in engine.Mode {
+		ix, f := engine.reader_index(new_reader, mode)
+		if !testing.expect_value(t, f, engine.Failure.None) {continue}
+		record, posting, ok := deletion_state(ix, mode)
+		testing.expect(t, ok && record && posting)
+	}
 }
 
 @(private = "file")

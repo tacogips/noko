@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -21,6 +22,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from local_quint import verify as verify_quint  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(ROOT / "tests"))
+import transcripts  # noqa: E402
 PKG = ROOT / "odin/retrieval"
 TESTS = ROOT / "tests/retrieval"
 HAKO = ROOT / "vendor/hako"
@@ -32,6 +35,93 @@ CONTROLS = {
     "publish_interrupted": ("interrupted_attempt_never_publishes", "status"),
     "skip_read": ("ungranted_task_is_never_visible", "live"),
 }
+
+
+def display_controls(run, exit_of_last, require, evidence):
+    """Compile production helpers with exactly one changed mapping or bound."""
+    shifted_start = ("return sp.start / CODE_BYTES, (sp.end - sp.start) / CODE_BYTES",
+                     "decoded := sp.start / CODE_BYTES\n\t\t\tif decoded == 123 {decoded += 1}\n"
+                     "\t\t\treturn decoded, (sp.end - sp.start) / CODE_BYTES")
+    calc = "from := min(start - min(start, left), total - max_scalars)"
+    shifted_window = (calc, calc + "\n\tif from > 0 && from < total - max_scalars {from += 1}")
+    boundary = ("matched := min(length, max_scalars)\n\tleft := min(max_scalars / 4, max_scalars - matched)\n\t" + calc,
+                "from := max(0, start - max_scalars / 4)\n\tif length > max_scalars {from = start}\n"
+                "\tif from + max_scalars > total {from = total - max_scalars}")
+    unit_name = "display_text_is_bounded_on_scalar_boundaries"
+    for label, filename, patch, diagnostic in (
+            ("decode-start", "session.odin", shifted_start, "exact literal scalar start 124 vs 123"),
+            ("shift-window", "snippet.odin", shifted_window, "exact literal window bytes at start 123 length 1"),
+            ("old-context", "snippet.odin", boundary, "exact literal window bytes at start 100 length 151")):
+        root = evidence / label
+        copy = root / "odin/retrieval"
+        copy.mkdir(parents=True)
+        (root / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
+        for sibling in PKG.parent.iterdir():
+            if sibling.is_dir() and sibling != PKG:
+                (root / "odin" / sibling.name).symlink_to(sibling, target_is_directory=True)
+        for path in PKG.glob("*.odin"):
+            shutil.copyfile(path, copy / path.name)
+        mutated = copy / filename
+        source = mutated.read_text()
+        before, after = patch
+        require(source.count(before) == 1, f"wrong display control anchor for {label}")
+        mutated.write_text(source.replace(before, after))
+        argv = ["odin", "test", copy, "-vet", check_modes.tool(), "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                "-define:ODIN_TEST_THREADS=1", f"-define:ODIN_TEST_NAMES={unit_name}", f"-out:{root}/unit"]
+        output = run("unit-display-" + label, argv, expect_fail=True)
+        require(transcripts.unit_verdict(exit_of_last(), output, 1, (unit_name,)) and diagnostic in output,
+                f"wrong display failure for {label}: {output}")
+        if label in ("decode-start", "shift-window"):
+            original_test = subprocess.run(["git", "show", "b090b1e8df8c1c5ae3f55f3c47721201cdbcc00d:"
+                                           "odin/retrieval/retrieval_test.odin"], capture_output=True, check=True)
+            (copy / "retrieval_test.odin").write_bytes(original_test.stdout)
+            old = f"unit-display-old-repeated-text-{label}"
+            output = run(old, argv)
+            require(transcripts.unit_verdict(exit_of_last(), output, 1), "old repeated-text case failed")
+            mutated.write_text(source)
+            output = run(old + "-clean", argv)
+            require(transcripts.unit_verdict(exit_of_last(), output, 1), "old clean repeated-text case failed")
+        if label == "old-context":
+            original = subprocess.run(
+                ["git", "show", "b090b1e8df8c1c5ae3f55f3c47721201cdbcc00d:odin/retrieval/snippet.odin"],
+                capture_output=True, text=True, check=True).stdout
+            require(mutated.read_text() == original, "window boundary control differs from the reviewed baseline")
+            mutated.write_text(source)
+            fixed = run("unit-display-fixed-context", argv)
+            require(transcripts.unit_verdict(exit_of_last(), fixed, 1), "fixed context failed original bound inputs")
+            mutated.write_text(original)
+            reverted = run("unit-display-reverted-context", argv, expect_fail=True)
+            require(transcripts.unit_verdict(exit_of_last(), reverted, 1, (unit_name,)) and diagnostic in reverted,
+                    "restoring the original context did not restore the boundary failure")
+
+    lean = PKG / "proofs/Retrieval.lean"
+    for label, before, after, objective, example in (
+            ("shift-quotient", "let s := offset / 7", "let s := offset / 7 + 1",
+             "literal_occurrence", "example : 21 / 7 + 1 = 3 := by decide"),
+            ("old-bound", "min (cap / 4) (cap - min length cap)", "min (cap / 4) (if length > cap then 0 else cap)",
+             "window_contains", None)):
+        source = lean.read_text()
+        require(source.count(before) == 1, f"wrong proof control anchor for {label}")
+        mutant = evidence / f"{label}.lean"
+        source = source.replace(before, after)
+        if example:
+            source = source.replace("end Retrieval", f"{example}\n\nend Retrieval")
+        mutant.write_text(source)
+        output = run(f"lean-display-{label}", [ROOT / ".raven/raven", "lean", "prove", mutant], expect_fail=True)
+        block = source[source.index("theorem " + objective):]
+        line = source[:source.index("theorem " + objective)].count("\n") + 1
+        end = line + block.split("\n\n", 1)[0].count("\n")
+        counterexample_line = next(n for n, content in enumerate(source.splitlines(), 1)
+                                   if content.startswith("example : " + ("21 / 7" if example else "windowFrom 500")))
+        diagnostics = re.findall(rf"^{re.escape(str(mutant))}:(\d+):\d+: error: (.*)$", output, re.M)
+        require(exit_of_last() == 1 and len(diagnostics) == output.count(": error:") and diagnostics
+                and any(line <= int(n) <= end and message == "omega could not prove the goal:"
+                        for n, message in diagnostics)
+                and any(int(n) == counterexample_line and message.startswith("Tactic `decide`")
+                        for n, message in diagnostics)
+                and all(line <= int(n) <= end or int(n) == counterexample_line for n, _ in diagnostics)
+                and "is false" in output,
+                f"wrong proof-control diagnostic for {label}: {output}")
 
 
 def main():
@@ -62,6 +152,9 @@ def main():
         if not ok:
             raise RuntimeError(name + " failed:\n" + text[-2000:])
         return text
+
+    def exit_of_last():
+        return summary["steps"][-1]["exit"]
 
     def require(ok, detail):
         if not ok:
@@ -105,6 +198,7 @@ def main():
     for mode in check_modes.select(("none", "speed")):
         run("unit-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mode}"])
+    display_controls(run, exit_of_last, require, evidence)
     # Seeded defects make exactly the intended unit test fail.
     for mutant, (test, _) in CONTROLS.items():
         text = run("unit-control-" + mutant,
