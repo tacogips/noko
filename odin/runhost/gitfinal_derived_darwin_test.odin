@@ -75,3 +75,58 @@ gf_derived_child_rebuilds_and_allocation_failures_refuse_without_leaks :: proc(t
 	}
 	testing.expect(t, succeeded)
 }
+
+// The status form reports only a record of the generation its own store
+// confirms, and takes the owner lock only where one exists.
+@(test)
+gf_status_reports_only_its_own_generation_and_creates_no_lock :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	h: Hist
+	defer hist_close(&h)
+	if !derive_hist_open(t, &h, &tmpl) || !hist_run(t, &h, -1) {return}
+	testing.expect_value(t, st.close(&h.owner, h.token).reason, st.Reason.None)
+	c: Derive_Ctx
+	out: Report
+	res: Derive_Outcome
+	code := rerun_derive(derive_request(&h, GF_TEST_CHILD, "end"), derive_platform(&c), context.allocator, &out, &res)
+	if !testing.expect(t, code == 0 && res.published) {return}
+	receipt, reason := session_read(h.root, GF_TEST_CHILD)
+	if !testing.expect_value(t, reason, st_none()) {return}
+	{
+		s := gf_new_session(context.allocator)
+		if !testing.expect(t, s != nil) {return}
+		defer cleanup_session(s)
+		if !testing.expect_value(t, gf_open_host(s, h.root, GF_TEST_CHILD, true), st_none()) {return}
+		state := Gf_State{valid = true}
+		testing.expect_value(t, gf_status_bound(s, receipt, &state), gf.Reason.None)
+		state.present = true
+		state.intent.claim.generation = gf_generation(receipt.terminal, receipt.chain)
+		testing.expect_value(t, gf_status_bound(s, receipt, &state), gf.Reason.None)
+		own := state.intent.claim.generation
+		others := [4]gf.Generation{own, own, own, own}
+		others[0].ticket[0] += 1
+		others[1].attempt += 1
+		others[2].digest[0] ~= 1
+		others[3].policy[0] ~= 1
+		for generation in others {
+			state.intent.claim.generation = generation
+			testing.expect_value(t, gf_status_bound(s, receipt, &state), gf.Reason.Identity)
+		}
+		stale := receipt
+		stale.revision += 1
+		state.present = false
+		testing.expect_value(t, gf_status_bound(s, stale, &state), gf.Reason.Missing_Evidence)
+	}
+
+	root_fd, _, _, wreason := walk_root(h.root)
+	if !testing.expect_value(t, wreason, st_none()) {return}
+	defer close_fd(root_fd)
+	if !testing.expect(t, posix.renameat(posix.FD(root_fd), "owner.lock", posix.FD(root_fd), "owner.aside") == .OK) {return}
+	defer _ = posix.renameat(posix.FD(root_fd), "owner.aside", posix.FD(root_fd), "owner.lock")
+	s := gf_new_session(context.allocator)
+	if !testing.expect(t, s != nil) {return}
+	defer cleanup_session(s)
+	testing.expect(t, gf_open_host(s, h.root, GF_TEST_CHILD, true) != st_none())
+	exists, uncertain := entry_exists(root_fd, "owner.lock")
+	testing.expect(t, !exists && !uncertain, "status created an owner lock")
+}

@@ -731,3 +731,60 @@ review_reads_settle_their_pin_before_publishing :: proc(t: ^testing.T) {
 	outcome, resolved := review_resolve(&d.owner, d.token, identity, before.revision, before.digest, after.revision, after.digest)
 	testing.expect(t, outcome == .Selected && resolved.reason == .None && resolved.revision == after.revision)
 }
+
+@(private = "file")
+Rvs_Read :: enum {Inspect, Inspect_At, Resolve_Initial, Resolve}
+
+// One of the four public readers with otherwise valid inputs.
+@(private = "file")
+rvs_read_with :: proc(d: ^Rvs, which: Rvs_Read, token: u64, before, after: Stamp) -> Status {
+	identity := d.header.base.identity
+	status: Status
+	switch which {
+	case .Inspect: _, status = review_inspect(&d.owner, token, 7)
+	case .Inspect_At: _, status = review_inspect_at(&d.owner, token, 7, after.revision, after.digest)
+	case .Resolve_Initial: _, status = review_resolve_initial(&d.owner, token, identity, before.digest)
+	case .Resolve: _, status = review_resolve(&d.owner, token, identity, before.revision, before.digest, after.revision, after.digest)
+	}
+	return status
+}
+
+// A stale generation is refused without touching the owner it does not hold. A
+// lock that was really replaced still revokes it.
+@(test)
+review_reads_with_a_stale_generation_keep_the_owner :: proc(t: ^testing.T) {
+	d, ok := rvs_new(t)
+	if !ok {return}
+	defer rvs_free(d)
+	if _, verified := rvs_verified(t, d); !verified {return}
+	before := d.stamp
+	if !rvs_ok(t, rvs_step(d, {event = {op = .Reserve}})) {return}
+	after := d.stamp
+	head, active := d.owner.review, d.owner.active_stamp
+
+	for which in Rvs_Read {
+		status := rvs_read_with(d, which, d.token + 1, before, after)
+		testing.expectf(t, status.reason == .Ownership_Lost, "%v stale: %v", which, status.reason)
+		testing.expectf(t, !d.owner.poisoned && d.owner.review == head && d.owner.active_stamp == active, "%v revoked", which)
+		status = rvs_read_with(d, which, d.token, before, after)
+		testing.expectf(t, status.reason == .None, "%v follow-up: %v", which, status.reason)
+	}
+
+	// Bad arguments keep their own reason, with a stale generation too.
+	_, numbered := review_inspect(&d.owner, d.token + 1, 0)
+	testing.expect_value(t, numbered.reason, Reason.Invalid)
+	_, ordered := review_resolve(&d.owner, d.token + 1, d.header.base.identity, 2, before.digest, 2, after.digest)
+	testing.expect_value(t, ordered.reason, Reason.Invalid)
+	testing.expect(t, !d.owner.poisoned && d.owner.review == head)
+
+	for which in Rvs_Read {
+		if !testing.expect(t, posix.renameat(d.root, "owner.lock", d.root, "lock.aside") == .OK) {return}
+		fd := posix.openat(d.root, "owner.lock", {.CREAT, .EXCL, .RDWR}, transmute(posix.mode_t)u16(0o600))
+		if !testing.expect(t, fd >= 0) {return}
+		posix.close(fd)
+		status := rvs_read_with(d, which, d.token, before, after)
+		testing.expectf(t, status.reason == .Ownership_Lost && d.owner.poisoned && d.owner.review == nil, "%v kept a lost lock: %v", which, status.reason)
+		if !testing.expect(t, posix.renameat(d.root, "lock.aside", d.root, "owner.lock") == .OK) {return}
+		if !rvs_reopen(t, d) {return}
+	}
+}

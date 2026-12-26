@@ -141,7 +141,8 @@ same_as_full_scan :: proc(t: ^testing.T, r: ^Tail_Run) -> bool {
 // selection, the copy and the synced candidate check r, r and r+1 frames, and
 // the successor inspection reads the r+1 frames twice: 5r+3 checks of 1088 hash
 // bytes each, the previous digest and the 1056 digested bytes of a frame. Only
-// the new record and the final record of the inspection are decoded. A volume
+// the new record is decoded, once: both inspections reuse the facts of the live
+// cursor. A volume
 // flush is requested twice by the selection barrier, once for the candidate,
 // once by the publication and twice by the inspection barrier.
 //
@@ -151,7 +152,7 @@ same_as_full_scan :: proc(t: ^testing.T, r: ^Tail_Run) -> bool {
 // seal: 1088(5r+3)+1040 bytes read. The candidate is written once, 1088(r+1)+224
 // bytes. The inspection a start takes adds two passes over the r+1 frames, so
 // 1088(7r+5)+1488 bytes read, 7r+5 frame checks and eight volume flushes, with
-// the writes, the two decodes and the one encode unchanged.
+// the writes, the one decode and the one encode unchanged.
 //
 // Each of the h = 5r+3 verification hashes is one timed interval from
 // initialization through finalization. Every check takes one update: its chain
@@ -179,7 +180,7 @@ a_live_commit_and_its_inspection_have_an_exact_cost :: proc(t: ^testing.T) {
 		testing.expectf(t, frame_inputs == want, "%d old: %d updates", old, frame_inputs)
 		testing.expectf(t, frame_input_bytes == 1088 * want, "%d old: %d hash bytes", old, frame_input_bytes)
 		testing.expectf(t, frame_encodes == 1, "%d old: %d encodes", old, frame_encodes)
-		testing.expectf(t, record_decodes == 2, "%d old: %d decodes", old, record_decodes)
+		testing.expectf(t, record_decodes == 1, "%d old: %d decodes", old, record_decodes)
 		testing.expectf(t, full_flushes == 6, "%d old: %d volume flushes", old, full_flushes)
 		log.infof("%d old frames: verification hashing %d ns in %d hashes of %d updates, encoding %d ns in %d, volume flushes %d ns", old, frame_hash_ns, frame_hash_intervals, frame_inputs, frame_encode_ns, frame_encodes, full_flush_ns)
 		testing.expectf(t, transfer_read_bytes == 1088 * want + 1040, "%d old: %d bytes read", old, transfer_read_bytes)
@@ -194,7 +195,7 @@ a_live_commit_and_its_inspection_have_an_exact_cost :: proc(t: ^testing.T) {
 		testing.expectf(t, transfer_read_bytes == 1088 * started + 1488, "%d old: %d bytes read before a start", old, transfer_read_bytes)
 		testing.expectf(t, transfer_write_bytes == written, "%d old: a start wrote %d bytes", old, transfer_write_bytes)
 		testing.expectf(t, frame_checks == started, "%d old: %d checks before a start", old, frame_checks)
-		testing.expectf(t, record_decodes == 2 && frame_encodes == 1, "%d old: %d decodes, %d encodes", old, record_decodes, frame_encodes)
+		testing.expectf(t, record_decodes == 1 && frame_encodes == 1, "%d old: %d decodes, %d encodes", old, record_decodes, frame_encodes)
 		testing.expectf(t, full_flushes == 8, "%d old: %d volume flushes before a start", old, full_flushes)
 		log.infof("%d old frames: the pre-start inspection added %d ns of hashing and %d ns of volume flushes", old, frame_hash_ns - hashed, full_flush_ns - flushed)
 	}
@@ -408,3 +409,45 @@ a_live_inspection_fails_as_a_cold_one :: proc(t: ^testing.T) {
 
 @(private = "file")
 refused_barrier :: proc "contextless" (file, directory: i32) -> Reason {return .IO}
+
+// The successor inspection decodes its final record only when the facts of that
+// very cursor are not there to take, and says the same either way.
+@(test)
+a_successor_inspection_reuses_only_current_facts :: proc(t: ^testing.T) {
+	for old in ([?]int{1, FRAME_BLOCK, FRAME_BLOCK + 1}) {
+		r := Tail_Run{root = -1}
+		defer tail_close(&r)
+		if !tail_open(t, &r, old, "vtk") {return}
+		predecessor := r.stamp
+		if !testing.expect_value(t, tail_append(&r, tail_poll(&r)), Reason.None) {return}
+
+		record_decodes = 0
+		known, status := inspect_successor(&r.owner, r.token, predecessor, r.stamp, r.head)
+		testing.expectf(t, status.reason == .None && record_decodes == 0, "%d known: %v, %d decodes", old, status.reason, record_decodes)
+		testing.expect(t, known.revision == r.stamp.revision && known.digest == r.stamp.digest && known.terminal == (rs.Terminal{}) && known.mode == .Window)
+
+		saved := r.owner.verified
+		Case :: enum {Stale_Cursor, Cleared, Callback}
+		for which in Case {
+			r.owner.verified = saved
+			check: Cancel_Check
+			probe := Cancel_Fixture{}
+			switch which {
+			case .Stale_Cursor: r.owner.verified.stamp.cursor -= 1
+			case .Cleared: r.owner.verified = {}
+			case .Callback: check = cancel_fixture
+			}
+			record_decodes = 0
+			cold, cold_status := inspect_successor(&r.owner, r.token, predecessor, r.stamp, r.head, check, &probe)
+			testing.expectf(t, cold_status.reason == .None && record_decodes == 1, "%d %v: %v, %d decodes", old, which, cold_status.reason, record_decodes)
+			testing.expectf(t, cold == known, "%d %v: summary differs", old, which)
+		}
+
+		// The facts do not stand in for the predecessor checkpoint.
+		r.owner.verified = saved
+		claimed := predecessor
+		claimed.digest[0] ~= 1
+		refused, refusal := inspect_successor(&r.owner, r.token, claimed, r.stamp, r.head)
+		testing.expectf(t, refusal.reason == .Corrupt && refused == (Summary{}), "%d false checkpoint: %v", old, refusal.reason)
+	}
+}
