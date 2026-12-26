@@ -59,16 +59,18 @@ module signin {
 
   pure def held(r: Record): bool = r.state == "active" or r.state == "rejected"
 
-  // may_replace of flow.odin.
+  // may_replace of flow.odin. A held record can change state only as
+  // part of a later generation of the same login with unchanged scopes.
   pure def mayReplace(seen: Record, now: Record): bool =
-    if (seen.state == "absent" or now.state == "absent")
+    if (seen.scopes != now.scopes) false
+    else if (seen.state == "absent" or now.state == "absent")
       and { seen.state == "absent", now.state == "absent", seen.gen == 0, now.gen == 0, seen.login == 0, now.login == 0 }
     else and {
       // Login 0 is an unknown sign-in, as in a record of the first format.
       seen.login != 0, seen.login == now.login,
       or {
         and { now.state == seen.state, now.gen == seen.gen },
-        and { held(seen), held(now), now.scopes == seen.scopes },
+        and { held(seen), held(now), now.gen > seen.gen },
       },
     }
 
@@ -242,8 +244,21 @@ module signin {
   pure val unknown: Record = { state: "active", gen: 1, login: 0, scopes: Set("gmail") }
   val unknownNeverMatches = mayReplace(absent, absent) and not(mayReplace(unknown, unknown))
     and not(mayReplace(unknown, { ...unknown, gen: 2 })) and not(mayReplace(absent, unknown))
+  pure val observed: Record = { state: "active", gen: 3, login: 1, scopes: Set("gmail") }
+  val replacementGuards = and {
+    mayReplace(observed, observed),
+    mayReplace(observed, { ...observed, gen: 4 }),
+    mayReplace(observed, { ...observed, state: "rejected", gen: 4 }),
+    not(mayReplace(observed, { ...observed, state: "rejected" })),
+    not(mayReplace(observed, { ...observed, gen: 2 })),
+    not(mayReplace(observed, { ...observed, scopes: Set("docs") })),
+    not(mayReplace(observed, { ...observed, gen: 4, scopes: Set("docs") })),
+    not(mayReplace(observed, { ...observed, gen: 4, login: 2 })),
+    not(mayReplace(observed, { ...observed, gen: 4, state: "revoked" })),
+    not(mayReplace(absent, { ...absent, scopes: Set("gmail") })),
+  }
   val safe = and { oneAnswer, oneRefresher, generationsNeverFall, noLostScope, noStaleLogin, revokeHolds,
-    refreshesNeedExpiry, unknownNeverMatches }
+    refreshesNeedExpiry, unknownNeverMatches, replacementGuards }
 
   // Signs in once, so that a record exists.
   run signedIn = init.then(begin(0, "gmail")).then(callback(0, "good")).then(exchange(0, "all")).then(store(0))

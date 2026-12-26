@@ -500,7 +500,9 @@ suite=tests/http_models
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/publicturns --require odin/providertransport --require odin/httpturns --forbid odin/flowrun --forbid odin/aicli --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/httpturns --forbid odin/providertransport --forbid odin/publicturns
-python -B "$deps" odin/workflowhttp --require odin/flowrun --require odin/httpgrant --forbid odin/publicturns --forbid odin/providertransport --forbid odin/runhost --forbid odin/planhost --forbid odin/cmd --forbid vendor/raven
+# Require exactly odin/planhost under its subtree in the compiler closure, and
+# forbid all direct imports from workflowhttp into that subtree.
+python -B "$deps" odin/workflowhttp --require odin/flowrun --require odin/httpgrant --forbid odin/publicturns --forbid odin/providertransport --forbid odin/runhost --forbid odin/planhost/cli --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/cmd/noko --require odin/publicturns --require odin/workflowhttp
 python -B "$deps" odin/aicli/cmd --require odin/publicturns
 for package in httpturns httpgrant modelargs providertransport publicturns workflowhttp; do

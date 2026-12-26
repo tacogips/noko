@@ -47,6 +47,8 @@ MUTANTS = [
 ]
 
 
+IMPORTS = {"desk.odin": [], "terminalinput.odin": ["core:unicode", "core:unicode/utf8"]}
+
 def require(ok, detail):
     if not ok:
         sys.exit(f"terminal input: {detail}")
@@ -86,9 +88,10 @@ def main():
                               "odin/cmd", "odin/adapter", "vendor", "tests"])
     deps("tui", "odin/tui", require_dirs=["odin/terminalinput", "odin/runhost", "vendor/neko"], forbid=["tests"])
     deps("main", "odin/cmd/noko", require_dirs=["odin/tui", "odin/terminalinput"])
-    for source in PKG.glob("*.odin"):
-        imports = re.findall(r'^\s*import\s+(?:\w+\s+)?"([^"]+)"', source.read_text(), re.M)
-        require(sorted(imports) == ["core:unicode", "core:unicode/utf8"], f"{source.name} imports {imports}")
+    # Each source file and exactly what it imports. A new file has to be named here.
+    found = {source.name: sorted(re.findall(r'^\s*import\s+(?:\w+\s+)?"([^"]+)"', source.read_text(), re.M))
+             for source in PKG.glob("*.odin")}
+    require(found == IMPORTS, f"imports are {found}")
     run("probe-ok", ["odin", "build", HERE / "probe_ok", "-vet", "-o:none", f"-out:{work}/probe-ok"])
     text = run("probe-private", ["odin", "build", HERE / "probe_private", "-vet", "-o:none", "-max-error-count:20",
                                  f"-out:{work}/probe-private"], expect_fail=True)

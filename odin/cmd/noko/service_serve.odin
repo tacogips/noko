@@ -26,7 +26,7 @@ SERVICE_RESERVED := [?]string {
 	"ai", "apple", "auth", "board", "cache", "calendar", "call-step", "config", "connector", "doctor", "document", "drone",
 	"environment", "events", "gc", "gdocs", "gmail", "google", "gql", "graphql", "help", "hook", "instance", "knowledge",
 	"loop",
-	"memory", "mesh", "model", "node", "package", "pdf", "plugin", "provider", "quota", "research",
+	"memory", "mesh", "model", "node", "notion", "package", "pdf", "plugin", "provider", "quota", "research",
 	"routine", "rrun", "run", "sandbox", "search", "search-index", "send", "serve", "service", "session",
 	"setup", "specialist", "storage", "task", "topic", "tui", "version", "voice", "web", "work", "worker",
 	"workflow", "workflow-call",

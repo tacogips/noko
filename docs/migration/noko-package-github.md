@@ -91,10 +91,13 @@ Checked locally with git 2.56 (`git archive --format=zip` on an annotated tag): 
 | `odin/connectors/registry` | `family_github.odin` | transport, vendor |
 | `odin/connectors/github` (`connector_github`) | `github.odin`: the download | `pkgstore`, `pkgcli`, `connectors/auth`, `odin/cmd` |
 | `odin/pkgstore` | `Pin.revision` | effects |
-| `odin/pkgstore/local` | acquisition through an injected service | `odin/connectors/*`, `pkgcli`, `odin/cmd` |
+| `odin/pkgstore/local` | acquisition through an injected service | `connectors/github`, `connectors/registry`, `connectors/auth`, `pkgcli`, `odin/cmd` |
 | `odin/cmd/noko/package_store_darwin.odin` | wires the service | - |
 
-`pkgstore/local` gets the download as a service, as it already gets validation. So it links no TLS, and the test driver can pass a loopback client.
+`pkgstore/local` gets the download as a service, as it already gets validation, and the test driver can pass a loopback client.
+The compiler closure under `odin/connectors` must contain exactly `odin/connectors/secret`
+and `odin/connectors/transport`, reached through `runhost` and `pluginexec/local`.
+Every direct import from `odin/pkgstore/local` into `odin/connectors` is forbidden.
 
 ### 5.1 `pkgregistry/github.odin`
 
@@ -271,7 +274,9 @@ python -B "$deps" odin/pkgregistry --require odin/pkgview --forbid odin/connecto
 python -B "$deps" odin/pkgarchive --forbid odin/connectors --forbid odin/pkgregistry --forbid odin/cmd --forbid vendor
 python -B "$deps" odin/connectors/registry --forbid odin/connectors/transport --forbid odin/connectors/github --forbid vendor --forbid odin/cmd
 python -B "$deps" odin/connectors/github --require odin/connectors/transport --require odin/connectors/registry --require odin/pkgregistry --forbid odin/connectors/auth --forbid odin/pkgstore --forbid odin/pkgcli --forbid odin/cmd --forbid vendor/miko --forbid vendor/raven
-python -B "$deps" odin/pkgstore/local --require odin/pkgregistry --require odin/pkgarchive --forbid odin/connectors --forbid odin/pkgcli --forbid odin/cmd
+# Require exactly secret and transport under odin/connectors in the closure,
+# and forbid all direct imports from pkgstore/local into odin/connectors.
+python -B "$deps" odin/pkgstore/local --require odin/pkgregistry --require odin/pkgarchive --require odin/renameexcl --forbid odin/connectors/github --forbid odin/connectors/registry --forbid odin/connectors/auth --forbid odin/pkgcli --forbid odin/cmd
 python -B "$deps" odin/cmd/noko --require odin/connectors/github --require odin/pkgstore/local
 for mode in $check_modes; do
   mkdir "$d/$mode"

@@ -629,7 +629,7 @@ def cli_cases(binary, mode, work, require, summary, driver):
     ref_file = f.repo / ".git" / REF
     ref_file.unlink()
     os.symlink(f.repo / ".git/refs/heads/main", ref_file)
-    refused("indirect ref", f, f.args(), 1, "unknown", ref_after=f.p)
+    refused("indirect ref", f, f.args(), 1, "workspace", ref_after=f.p)
     f2 = Fix(sink="noko-git-v1 " + "0" * 64 + " " + REF + " x y")
     r = noko(f2.args())
     expect("malformed sink", (r.returncode, r.stdout), (1, b""))

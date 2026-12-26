@@ -331,12 +331,12 @@ Seen :: struct {
 }
 
 // True when storing now replaces nothing that the sign-in did not see: still no
-// record, the unchanged record of a known login, or that login with the same
-// scopes that a refresh or a rejection rewrote. Equal scopes or a generation that
-// a logout reset do not show that, and a record without a login is never known.
+// record, the unchanged record of a known login, or a later generation of that
+// login after a refresh or rejection. All cases require the original scopes.
 may_replace :: proc(seen, now: Seen) -> bool {
 	if !auth.same_sign_in({seen.state, seen.generation, seen.login}, {now.state, now.generation, now.login}) {return false}
+	if seen.scopes != now.scopes {return false}
 	if seen.state == now.state && seen.generation == now.generation {return true}
 	held :: proc(s: auth.State) -> bool {return s == .Active || s == .Rejected}
-	return held(seen.state) && held(now.state) && seen.scopes == now.scopes
+	return held(seen.state) && held(now.state) && now.generation > seen.generation
 }

@@ -80,6 +80,9 @@ Store :: struct {
 	// Test control: the confirming read after an external reference
 	// publication fails.
 	readback_fault: bool,
+	// Test control: the numbers of the next stage names, so a test can plant every
+	// name one write will try. nil draws them from the system.
+	stage_number: proc "contextless" () -> u64,
 	barrier:      Read_Barrier,
 }
 
@@ -482,7 +485,11 @@ publish :: proc(s: ^Store, image: []u8, version: u64) -> wb.Reason {
 	// the attempts of a new handle.
 	for _ in 0 ..< 16 {
 		nonce: u64
-		crypto.rand_bytes(mem.ptr_to_bytes(&nonce))
+		if s.stage_number != nil {
+			nonce = s.stage_number()
+		} else {
+			crypto.rand_bytes(mem.ptr_to_bytes(&nonce))
+		}
 		name = stage_name(&name_buf, version, nonce)
 		fd = i32(posix.openat(posix.FD(s.dir), name, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))
 		if fd >= 0 {break}

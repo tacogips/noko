@@ -1003,7 +1003,7 @@ def r5_collision(binary, label):
     expect(fx.run(fx.spec(fx.default_body())), "hook source colliding with an R5 source", 409, "conflict")
     c, j, err = fx.replay("e1")
     check(c == 0 and j.get("payload_hex") == b"hello".hex() and j.get("phase") == "pending", "R5 row untouched")
-    check(fx.rows("SELECT count(*) FROM hook_sources")[0][0] == 0, "no hook source was bound")
+    check(fx.rows("SELECT name FROM sqlite_master WHERE name GLOB 'hook_*'") == [], "no hook table was made")
 
 
 @case("quotas")

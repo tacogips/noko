@@ -1523,12 +1523,16 @@ discovery_failures_stop_at_the_entry :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(d.host.sources), 1 if i == 0 else 2)
 		testing.expect(t, saw(d, .Open, "nested"))
 	}
-	// The leaf copy is the last request before the parent is held.
+	// The leaf copy is the last request before the parent is held. The walk closes
+	// its own directory when that copy fails, so no parent is ever handed over.
 	leaf_at := count_at(clean, .Acquired, "")
+	held := open_descriptors()
 	leaf := discover_with(t, arguments, leaf_at, a)
+	testing.expect(t, open_descriptors() == held, "the walk left a descriptor")
 	expect_stopped(t, leaf, clean, leaf_at)
 	testing.expect_value(t, len(leaf.host.sources), 0)
-	testing.expect_value(t, leaf.record.acquired, 1)
+	testing.expect_value(t, leaf.record.acquired, 0)
+	testing.expect_value(t, leaf.record.released, 0)
 	testing.expect(t, !saw(leaf, .Lookup, "direct") && !saw(leaf, .Lookup, ""))
 
 	// A refusal whose text cannot be built is still a failure.

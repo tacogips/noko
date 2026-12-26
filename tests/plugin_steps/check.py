@@ -590,7 +590,7 @@ def case_unchanged(driver, scratch):
     for name, grant_of, second in (
             ("data", lambda h: [], {"id": "d", "kind": "data", "data": {"op": "noko/json-compose", "config": {"payload": {}}}}),
             ("command", lambda h: ["--commands", str(h.work), "--authorize-launch"],
-             {"id": "c", "kind": "command", "command": {"argv": ["/bin/echo"], "output": "stdout"}})):
+             {"id": "c", "kind": "command", "command": {"argv": ["/bin/echo", "{}"], "output": "stdout"}})):
         h = Home(driver, scratch, "unchanged_" + name)
         plan = write_plan(h, [literal("s", "{}"), second])
 
