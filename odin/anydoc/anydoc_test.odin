@@ -243,6 +243,32 @@ pdf_page_text :: proc(t: ^testing.T) {
 }
 
 @(test)
+pdf_page_capacity_after_trim :: proc(t: ^testing.T) {
+ buf: [3]u8
+ s := Sink{buf = buf[:], active = true}
+ a := [?]u16{'a', ' ', ' ', ' '}
+ b := [?]u16{'b'}
+ testing.expect_value(t, pdf_append_page(&s, a[:], true), Failure.None)
+ testing.expect_value(t, s.len, 1)
+ testing.expect_value(t, s.high, 3)
+ testing.expect_value(t, pdf_append_page(&s, b[:], false), Failure.None)
+ testing.expect_value(t, string(buf[:s.len]), "a\nb")
+ testing.expect_value(t, s.high, 3)
+ testing.expect(t, !s.omitted)
+ one: [1]u8
+ x := Sink{buf = one[:], active = true}
+ testing.expect_value(t, pdf_append_page(&x, a[:1], true), Failure.None)
+ testing.expect_value(t, pdf_append_page(&x, nil, false), Failure.None)
+ testing.expect(t, x.omitted)
+ y := Sink{buf = buf[:], active = true}
+ euro := [?]u16{'a', 0x20ac}
+ testing.expect_value(t, pdf_append_page(&y, euro[:], true), Failure.None)
+ testing.expect_value(t, pdf_append_page(&y, b[:], false), Failure.None)
+ testing.expect_value(t, string(buf[:y.len]), "a")
+ testing.expect(t, y.omitted)
+}
+
+@(test)
 detect_vectors :: proc(t: ^testing.T) {
 	Case :: struct {
 		name: string,

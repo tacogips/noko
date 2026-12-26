@@ -8,6 +8,7 @@ product. No network, private HOME, synthetic folders.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from functools import partial
 import hashlib
 import importlib.util
 import json
@@ -18,15 +19,34 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+import threading
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from workflow_fixture import DEPS, MEMORY, ROOT, Fixture, check_calls  # noqa: E402
+from workflow_process import ANY, Checkout, failures_of, memory_fault, source_line  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1] / "web_editor"))
+from judgments import one_summary  # noqa: E402
 
-_spec = importlib.util.spec_from_file_location(
-    "definition_edit_gate", Path(__file__).resolve().parents[1] / "definition_edits" / "check.py")
-edits = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(edits)
+if not os.environ.get("RAVEN_RUN_DIR") or not os.environ.get("TMPDIR"):
+    sys.exit("run through mise run verify:workflow-convert")
+RUN = Path(tempfile.mkdtemp(prefix="workflow-convert.", dir=os.environ["RAVEN_RUN_DIR"]))
+SCRATCH = Path(os.environ["TMPDIR"])
+CHECKOUT = Checkout(RUN, ROOT)
 
-ROOT, RUN, require, run = edits.ROOT, edits.RUN, edits.require, edits.run
+
+def require(cond, what):
+    if not cond:
+        raise SystemExit(f"FAIL {what} (logs in {RUN})")
+
+
+def run(label, cmd, expect=(0,), checkout=None):
+    done = (checkout or CHECKOUT)(label, cmd, expect=expect)
+    require(done.ok, label)
+    return done.text
+
+
 PACKAGE = "odin/workflowconvert"
 FIXTURES = ROOT / "tests" / "workflow_convert" / "fixtures"
 LIMIT = 1800
@@ -98,22 +118,63 @@ NOTES = (
 # -- static and unit gates ---------------------------------------------------
 
 def boundaries():
-    run("deps-convert", ["python", "-B", edits.DEPS, PACKAGE, "--require", "odin/flowplan", "--require",
+    run("deps-convert", ["python", "-B", DEPS, PACKAGE, "--require", "odin/flowplan", "--require",
                          "odin/workflowcli", "--forbid", "odin/catalog", "--forbid", "odin/cmd", "--forbid",
                          "odin/runhost", "--forbid", "vendor"])
-    run("deps-workflowcli", ["python", "-B", edits.DEPS, "odin/workflowcli", "--forbid", "odin/catalog",
+    run("deps-workflowcli", ["python", "-B", DEPS, "odin/workflowcli", "--forbid", "odin/catalog",
                              "--forbid", "odin/cmd", "--forbid", "odin/flowplan", "--forbid", "vendor"])
-    run("deps-host", ["python", "-B", edits.DEPS, "odin/cmd/noko", "--require", PACKAGE])
+    run("deps-host", ["python", "-B", DEPS, "odin/cmd/noko", "--require", PACKAGE])
 
 
-def unit():
-    count = sum(len(re.findall(r"^@\(test\)$", path.read_text(), re.M))
-                for path in (ROOT / PACKAGE).glob("*_test.odin"))
+# The packages a private copy needs beside the package under test.
+DEPENDENCIES = ("odin/workflowcli", "odin/flowplan", "odin/datastep", "odin/agentaccess")
+IMPORT = re.compile(r'^import\s+(?:\w+\s+)?"(\.{1,2}/[^"]+)"', re.M)
+WORKERS = 2
+
+
+def stage(tree):
+    """A private copy of the package and of the production sources it imports."""
+    shutil.copytree(ROOT / PACKAGE, tree / PACKAGE)
+    for part in DEPENDENCIES:
+        shutil.copytree(ROOT / part, tree / part, ignore=shutil.ignore_patterns("proofs", "*_test.odin"))
+
+
+def missing_imports(tree):
+    """Relative imports of the staged packages that lead to no source."""
+    tree = Path(os.path.normpath(tree))
+    missing, queue, seen = [], [tree / PACKAGE], set()
+    while queue:
+        folder = queue.pop()
+        if folder in seen:
+            continue
+        seen.add(folder)
+        for source in sorted(folder.glob("*.odin")):
+            for relative in IMPORT.findall(source.read_text()):
+                target = Path(os.path.normpath(folder / relative))
+                if any(target.glob("*.odin")):
+                    queue.append(target)
+                else:
+                    missing.append(f"{source.relative_to(tree)}: {relative}")
+    return missing
+
+
+def unit_count():
+    return sum(len(re.findall(r"^@\(test\)$", path.read_text(), re.M))
+               for path in (ROOT / PACKAGE).glob("*_test.odin"))
+
+
+def unit(launch=run, root=RUN):
+    count = unit_count()
     require(count >= 24, f"only {count} unit tests")
+    clean = root / "clean"
+    stage(clean)
+    require(not missing_imports(clean), f"the private copy misses {missing_imports(clean)}")
     for mode in check_modes.select(("none", "speed")):
-        out = run(f"unit-{mode}", ["odin", "test", PACKAGE, "-vet", f"-o:{mode}", *edits.MEMORY,
-                                   f"-out:{RUN}/unit-{mode}"])
-        require(re.search(rf"Finished {count} tests", out), f"unit-{mode} did not run exactly {count} tests")
+        binary = root / f"unit-{mode}"
+        launch(f"build-unit-{mode}", ["odin", "build", clean / PACKAGE, "-build-mode:test", "-vet", f"-o:{mode}",
+                                      *MEMORY, f"-out:{binary}"])
+        out = launch(f"unit-{mode}", [binary])
+        require(one_summary(out, count), f"unit-{mode} did not pass exactly {count} tests")
 
 
 MUTANTS = (
@@ -126,34 +187,217 @@ MUTANTS = (
     ("failed", "emit.odin", "if watched.failed do return nil, false", "", "allocation_failure_publishes_nothing"),
 )
 
+# mutant -> the test file and the assertions of it that the edit must break, each
+# as (statement, message). Other assertions may break with them.
+ASSERTIONS = {
+    # The one case that expects `branch` at `transitions` stops being refused.
+    "branch": ("refusal_test.odin", ((
+        'testing.expectf(t, has(results[0].refusals, c.code, c.where_, c.field), "%s %s", code_name(c.code), c.field)',
+        r"branch transitions"),)),
+    # Shortest first turns the expected `cc` into `bc`.
+    "order": ("inherit_test.odin", (
+        ('testing.expect(t, contains(results[0].bytes, `"value": "cc\\n\\nInput:\\n"`))',
+         re.escape('expected contains(results[0].bytes, `"value": "cc\\n\\nInput:\\n"`) to be true')),)),
+    # 4088 bytes and the 9 of the input suffix pass the 4096 byte boundary.
+    "text": ("prompt_test.odin", (
+        ("testing.expect_value(t, has_code(result.refusals, .Prompt_Too_Long), !c.fits)",
+         re.escape("expected has_code(result.refusals, .Prompt_Too_Long) to be true, got false")),)),
+    # The refusal of workflowInput.topic is gone.
+    "placeholder": ("prompt_test.odin", (
+        ("testing.expect_value(t, len(result.refusals), 1)",
+         re.escape("expected len(result.refusals) to be 1, got 0")),)),
+    # The first refused allocation that is ignored is reported as a conversion with no result.
+    "failed": ("convert_test.odin", (
+        ("testing.expect_value(t, len(results), 1)", re.escape("expected len(results) to be 1, got 0")),)),
+}
 
-def mutant(case):
+
+def assertion_broke(name, test, text):
+    """One of the named assertions of this mutant failed, with its values."""
+    file, expected = ASSERTIONS[name]
+    records = failures_of(text)
+    for statement, message in expected:
+        line = source_line(ROOT / PACKAGE / file, test, statement)
+        if any(at == file and number == line and re.fullmatch(message, found, re.S)
+               for at, number, found in records):
+            return True
+    return False
+
+
+def mutant(case, launch, root):
     """Each mutant edits a private copy, so the checkout source never changes."""
     name, file, clean, broken, test = case
-    copy = RUN / f"mutant-{name}"
-    shutil.copytree(ROOT / PACKAGE, copy / PACKAGE)
-    for part in ("odin/workflowcli", "odin/flowplan", "odin/agentaccess"):
-        shutil.copytree(ROOT / part, copy / part, ignore=shutil.ignore_patterns("proofs", "*_test.odin"))
+    copy = root / f"mutant-{name}"
+    stage(copy)
+    # A copy that cannot compile would fail for the wrong reason.
+    require(not missing_imports(copy), f"mutant {name} misses {missing_imports(copy)}")
     target = copy / PACKAGE / file
     text = target.read_text()
     require(text.count(clean) == 1, f"mutant {name} does not select exactly one site")
     target.write_text(text.replace(clean, broken))
-    out = run(f"mutant-{name}", ["odin", "test", copy / PACKAGE, *check_modes.plain(), *edits.MEMORY,
-                                 f"-define:ODIN_TEST_NAMES=workflowconvert.{test}", f"-out:{RUN}/test-{name}"],
-              expect=(1,))
-    require(test in out and "Finished 1 test" in out, f"mutant {name} did not fail {test}")
+    binary = root / f"test-{name}"
+    launch(f"build-{name}", ["odin", "build", copy / PACKAGE, "-build-mode:test", *check_modes.plain(), *MEMORY,
+                             f"-out:{binary}"])
+    qualified = f"workflowconvert.{test}"
+    out = launch(f"mutant-{name}", [binary, f"-tests:{qualified}"], expect=(1,))
+    require(one_summary(out, 1, failed=True) and qualified in out, f"mutant {name} did not fail {test}")
+    require(assertion_broke(name, test, out) and not memory_fault(out),
+            f"mutant {name} failed {test} somewhere else")
 
 
-def mutants():
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        list(pool.map(mutant, MUTANTS))
+def mutants(launch=run, root=RUN):
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        list(pool.map(partial(mutant, launch=launch, root=root), MUTANTS))
+
+
+# What a correct mutant prints for its broken assertion, spelled a second time.
+SAMPLES = {
+    "branch": "branch transitions",
+    "order": 'expected contains(results[0].bytes, `"value": "cc\\n\\nInput:\\n"`) to be true',
+    "text": "expected has_code(result.refusals, .Prompt_Too_Long) to be true, got false",
+    "placeholder": "expected len(result.refusals) to be 1, got 0",
+    "failed": "expected len(results) to be 1, got 0",
+}
+
+
+class Recorder:
+    """A launcher that compiles nothing. It records each command and answers as
+    correct mutants would, except for the one fault it is given, or for `other`:
+    (mutant, statement or None, message), the one record that mutant prints."""
+
+    def __init__(self, fault=None, other=None):
+        self.fault, self.other, self.commands, self.started, self.ended = fault, other, [], 0, 0
+        self.lock = threading.Lock()
+
+    def __call__(self, label, cmd, expect=(0,)):
+        cmd = [str(c) for c in cmd]
+        with self.lock:
+            self.commands.append(cmd)
+            self.started += 1
+        try:
+            code, out = self.answer(cmd)
+            require(code in expect, label)
+            return out
+        finally:
+            with self.lock:
+                self.ended += 1
+
+    def answer(self, cmd):
+        if cmd[0] == "odin":
+            return (1, "Error: cannot import") if self.fault == "compile" else (0, "")
+        if self.fault == "timeout":
+            raise subprocess.TimeoutExpired(cmd, LIMIT)
+        echo = "Finished 9 tests in 1ms. All tests were successful.\n" if self.fault == "echo" else ""
+        if len(cmd) == 1:
+            return 0, f"{echo}Finished {unit_count()} tests in 1ms. All tests were successful.\n"
+        name = cmd[1].removeprefix("-tests:")
+        case = next(case for case in MUTANTS if name == f"workflowconvert.{case[4]}")
+        file, expected = ASSERTIONS[case[0]]
+        statement, message = expected[0][0], SAMPLES[case[0]]
+        if self.other and self.other[0] == case[0]:
+            statement, message = self.other[1] or statement, self.other[2]
+        line = source_line(ROOT / PACKAGE / file, case[4], statement)
+        if self.fault == "name":
+            name = "workflowconvert.other"
+        if self.fault == "assertion":
+            line += 1
+        if self.fault == "values":
+            message += " and something else"
+        record = f"[ERROR] --- [2000-01-01 00:00:00] [{file}:{line}:{case[4]}()] {message}\n"
+        if self.fault == "summary":
+            record = ""
+        if self.fault == "memory":
+            record += f"[ERROR] --- [runner.odin:1:x()] Memory failure in `{name}` with 1 leak and 0 bad frees.\n"
+        count = 2 if self.fault == "count" else 1
+        summary = f"Finished {count} test{'s' if count > 1 else ''} in 1ms. The test failed.\n"
+        return 1, f"{record}{echo}{summary} - {name}\n"
+
+
+def check_import():
+    """The shared modules are imported without creating or starting anything."""
+    effects = []
+
+    def effect(*args, **options):
+        effects.append(args)
+        raise OSError("an import had an effect")
+
+    real = os.mkdir, os.open, subprocess.Popen
+    os.mkdir = os.open = subprocess.Popen = effect
+    try:
+        for name in ("workflow_process", "workflow_fixture"):
+            spec = importlib.util.spec_from_file_location(f"fresh_{name}", ROOT / "tests" / f"{name}.py")
+            spec.loader.exec_module(importlib.util.module_from_spec(spec))
+    finally:
+        os.mkdir, os.open, subprocess.Popen = real
+    require(not effects, f"importing the shared modules had effects {effects}")
+
+
+def check_controls():
+    """The mutation gate refuses what it must, before anything is compiled."""
+    check_import()
+    (RUN / "controls").mkdir()
+    check_calls(lambda stack, checkout: job("noko", stack, checkout), run, RUN / "controls" / "calls", require)
+    broken = RUN / "controls" / "broken"
+    stage(broken)
+    shutil.rmtree(broken / "odin" / "datastep")
+    require(missing_imports(broken) == ["odin/flowplan/data.odin: ../datastep"],
+            f"a copy without datastep was accepted: {missing_imports(broken)}")
+
+    good = Recorder()
+    mutants(good, RUN / "controls" / "good")
+    builds = [c for c in good.commands if c[0] == "odin"]
+    runs = [c for c in good.commands if c[0] != "odin"]
+    require(len(builds) == len({c[2] for c in builds}) == len(MUTANTS) == 5, f"not five distinct builds: {builds}")
+    require(sorted(c[1:] for c in runs) == sorted([f"-tests:workflowconvert.{case[4]}"] for case in MUTANTS),
+            f"not one selected test for each mutant: {runs}")
+    require(good.started == good.ended == 10, "a worker was not joined")
+    check_other_records()
+    # A clean run exits 0 and holds one count; a second count is refused.
+    unit(Recorder(), RUN / "controls" / "unit")
+    try:
+        unit(Recorder("echo"), RUN / "controls" / "unit-echo")
+    except SystemExit as error:
+        require("did not pass exactly" in str(error), f"a clean run was refused for another reason: {error}")
+    else:
+        require(False, "a clean run with two counts was accepted")
+    for fault in ("count", "name", "compile", "timeout", "summary", "assertion", "memory", "values", "echo"):
+        bad = Recorder(fault)
+        try:
+            mutants(bad, RUN / "controls" / fault)
+        except (SystemExit, subprocess.TimeoutExpired):
+            require(bad.started == bad.ended and bad.started > 0, f"a worker was not joined after {fault}")
+        else:
+            require(False, f"a mutant run with a {fault} fault was accepted")
+
+
+# Records at the right test, file and summary that are not what their mutant breaks.
+OTHER_RECORDS = (
+    ("branch", None, "branch label"),
+    ("branch", None, "branch condition"),
+    ("branch", None, "branch"),
+    ("failed", None, "expected len(results) to be 1, got 2"),
+    ("failed", "testing.expect_value(t, string(results[0].bytes), GOLDEN_OUTPUT)",
+     'expected string(results[0].bytes) to be bogus, got ""'),
+)
+
+
+def check_other_records():
+    """One mutant prints another record while the rest answer correctly."""
+    for number, other in enumerate(OTHER_RECORDS):
+        bad = Recorder(other=other)
+        try:
+            mutants(bad, RUN / "controls" / f"other-{number}")
+        except SystemExit as error:
+            require(f"mutant {other[0]} failed " in str(error), f"{other} was refused for another reason: {error}")
+            require(bad.started == bad.ended and bad.started > 0, f"a worker was not joined after {other}")
+        else:
+            require(False, f"mutant {other[0]} got credit for {other[2]!r}")
 
 
 # -- processes ---------------------------------------------------------------
 
 def convert(f, *args, expect=0):
-    p = subprocess.run([f.binary, "workflow", "convert", *args], cwd=f.job / "cwd", env=f.env, pass_fds=f.fds,
-                       stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT)
+    p = f.launch("convert", [f.binary, "workflow", "convert", *args])
     require(p.returncode == expect, f"{args} exit {p.returncode} want {expect}: {p.stdout[:600]!r} {p.stderr[:600]!r}")
     require(SENTINEL.encode() not in p.stdout + p.stderr, f"{args} printed outside content")
     return p.stdout.decode(), p.stderr.decode()
@@ -184,8 +428,8 @@ def place(f, fixture, target):
     return f.job / "cwd" / target
 
 
-def job(binary, stack):
-    return edits.Fixture(binary, None, stack)
+def job(binary, stack, checkout=None):
+    return Fixture(binary, None, stack, SCRATCH, checkout or CHECKOUT, require, SENTINEL)
 
 
 def staged(path):
@@ -214,8 +458,7 @@ def report_and_publish(binary, stack):
     require(not staged(cwd / "out"), "a staged file was left behind")
 
     # The product accepts its own result through validate, import and show.
-    p = subprocess.run([binary, "workflow", "validate", "--check-agent", "--file", f"out/{ID}.json"], cwd=cwd,
-                       env=f.env, pass_fds=f.fds, stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT)
+    p = f.launch("validate", [binary, "workflow", "validate", "--check-agent", "--file", f"out/{ID}.json"])
     require(p.returncode == 0, f"validate exit {p.returncode}: {p.stderr[:600]!r}")
     f.call("catalog", "init")
     require(f.call("import", "out") == f"{ID}\n".encode(), "import reply")
@@ -318,6 +561,40 @@ def links(binary, stack):
     require(tree(cwd) == before, "a source folder changed")
 
 
+def destinations(binary, stack):
+    """A destination that cannot be verified gets no directory and no file."""
+    f = job(binary, stack)
+    cwd = f.job / "cwd"
+    place(f, "worker", "src/worker")
+    prefixes = [cwd / "d1", cwd / "d1" / "d2", cwd / "d1" / "d2" / "d3"]
+    prefixes[-1].mkdir(parents=True)
+    for prefix in prefixes:
+        mode = stat.S_IMODE(os.lstat(prefix).st_mode)
+        prefix.chmod(0o000)
+        try:
+            out, err = convert(f, "src/worker", "--dir", "d1/d2/d3/out", expect=1)
+        finally:
+            prefix.chmod(mode)
+        require(out == "" and err == f"cannot create directory '{prefixes[-1] / 'out'}'\n", f"{prefix.name} {err!r}")
+        require(not (prefixes[-1] / "out").exists(), f"{prefix.name}: the directory was made")
+    # A missing leaf outside every source is still made, private.
+    convert(f, "src/worker", "--dir", "d1/d2/d3/out")
+    require(stat.S_IMODE(os.lstat(prefixes[-1] / "out").st_mode) == 0o700, "directory mode")
+
+    # A closed standard output leaves the committed file.
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        p = subprocess.run([binary, "workflow", "convert", "src/worker", "--dir", "kept"], cwd=cwd, env=f.env,
+                           pass_fds=f.fds, stdin=subprocess.DEVNULL, stdout=writer, stderr=subprocess.PIPE,
+                           timeout=LIMIT)
+    finally:
+        os.close(writer)
+    require(p.returncode == 1, f"closed stdout exit {p.returncode}")
+    require((cwd / "kept" / f"{ID}.json").read_bytes() == GOLDEN.encode(), "the committed file changed")
+    require(not staged(cwd / "kept"), "a staged file was left behind")
+
+
 def usage(binary, stack):
     f = job(binary, stack)
     _, err = convert(f, expect=2)
@@ -329,7 +606,7 @@ def usage(binary, stack):
 
 def processes(binary):
     with ExitStack() as stack:
-        for case in (report_and_publish, refusals, parents, links, usage):
+        for case in (report_and_publish, refusals, parents, links, destinations, usage):
             case(binary, stack)
             print(f"{case.__name__}: ok", flush=True)
 
@@ -339,6 +616,7 @@ def main():
     binary = str(Path(sys.argv[1]).resolve(strict=True))
     os.chdir(ROOT)
     boundaries()
+    check_controls()
     unit()
     mutants()
     processes(binary)

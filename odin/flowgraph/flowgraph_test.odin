@@ -519,17 +519,20 @@ test_command_surface :: proc(t: ^testing.T) {
 		testing.expect_value(t, strings.to_string(f.out), HELP_TEXT)
 		testing.expect_value(t, strings.to_string(f.err), "")
 		testing.expect_value(t, f.snapshots, 0)
+		// The syntax as odin/workflowconvert parses it, once.
+		convert := "\n  convert      PATH... [--base PATH]... [--dir DIR] [--output text|json]\n"
+		testing.expect_value(t, strings.count(strings.to_string(f.out), convert), 1)
 	}
 	testing.expect(t, strings.has_prefix(HELP_TEXT, "usage: noko workflow ACTION"))
 	// Authored here, not derived from the text: every action of the command.
 	actions := [?]string {
 		"list", "show", "register", "import", "export", "update", "delete", "activate", "deactivate",
 		"checkout", "create", "consolidate", "self-improve", "catalog", "versions", "version", "restore",
-		"definition", "inspect", "usage", "validate", "manifest", "package", "run", "review-run",
+		"definition", "inspect", "usage", "validate", "convert", "manifest", "package", "run", "review-run",
 		"status", "cancel", "resume", "continue", "reconcile", "rerun", "run-child", "resume-child",
 		"cancel-child", "model", "manager", "git-finalize", "serve",
 	}
-	testing.expect_value(t, len(actions), 38)
+	testing.expect_value(t, len(actions), 39)
 	for name in actions {
 		line := strings.concatenate({"\n  ", name, " "}, context.temp_allocator)
 		testing.expectf(t, strings.contains(HELP_TEXT, line), "help lacks %s", name)

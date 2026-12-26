@@ -23,8 +23,27 @@ Order of decisions: grant present with read permission, operation, policy, overr
 limits, count, every name, duplicates (the whole batch is rejected before any `stat`);
 then directory owner, type and mode; then per item `fstatat` without following links,
 `openat` with `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`, `fstat` on the descriptor, identity and
-size comparison, bounded reads on that descriptor only, an extra read that must return
-EOF, and a final `fstat`. A refusal is never converted. Names are 1 to 255 bytes of
+size comparison, bounded reads on that descriptor only, a final `fstat` with the same
+admission, and one close of the descriptor.
+
+What is read and rechecked depends on the item:
+
+| Item | Reads | After the reads |
+| --- | --- | --- |
+| Detect, every item that is not an EPUB candidate (a full 8-byte head starting `PK 03 04` and the `.epub` suffix) | the head, at most 8 bytes (none of an empty file); no EOF probe | final `fstat`, then classification |
+| Detect, EPUB candidate, marker short or wrong | the first min(size, 58) bytes | nothing: `Unsupported`, without a final `fstat` |
+| Detect, EPUB candidate with a matching marker | the whole file, then one probe that must return EOF | final `fstat` |
+| Convert, every format | the whole file, then one probe that must return EOF | final `fstat` |
+
+The final `fstat` repeats the admission and requires the opened device, inode and size.
+It does not require equal permission bits: the file must still be owner-readable with no
+group or other bits, so a change from 0600 to 0400 still qualifies and a change to 0644
+is `Denied`. Growth past a size cap is `Limit`, found before the sizes are compared; any
+other file that grew or shrank is `Io`, as is a byte found by the EOF probe. A held descriptor with no name left was
+replaced or removed after the open and fails as `Io`; more than one name is `Denied`.
+A refusal is never converted. The descriptor is closed once and the close is not retried.
+If it fails, an item that had succeeded is `Io` with no format and no Markdown; a failed
+item keeps its failure, and every debit stays. Names are 1 to 255 bytes of
 strict UTF-8 with no `/`, `:`, controls (NUL included) or dot entries, and must be distinct.
 Overrides (converter, URL, provider, environment, shell) and unknown tags reject the
 batch. Nothing reads the working directory, configuration, environment, shell or network.
@@ -40,7 +59,8 @@ Per item (default / ceiling): documents 10 / 50, input 25,000,000 / 256,000,000,
 units, 16,384 read attempts, 1,000 PDF pages; all lowerable, never raisable. Every debit
 checks `n > cap - used` first. Input is reserved before reading and stays charged on
 failure; emitted bytes stay charged on rollback; a work or read debit that does not fit
-fails the item with `Limit`. One output arena is allocated up front and never grows.
+fails the item with `Limit`. A worksheet gap costs one work unit per tab written, plus one for the
+first tab that does not fit; a gap after lost output costs nothing. One output arena is allocated up front and never grows.
 
 ## Result ownership
 
@@ -76,7 +96,7 @@ cancel; terminal states absorb every event; no suffix item is read.
 | PDF locked / invalid | text scan | `Encrypted` / `Malformed` | improved |
 | Unknown or ZIP/OLE input | extension forced or lossy | `Unsupported`; never plaintext. The local adapter makes the Office and EPUB exceptions below | improved |
 | docx, pptx, xlsx, odt, ods, odp, doc, ppt (local exception) | extraction by suffix | Suffix and signature must both fit (`office_candidate`); Detect names the format from 8 bytes, Convert goes through `anydoc/office`. Differences are listed in `docs/migration/noko-office-read.md` section 3 | improved, not yet built or tested |
-| EPUB (local exception to the ZIP refusal) | not supported | Pure `detect` still refuses every ZIP. The local adapter selects a `.epub` suffix (ASCII case-insensitive) with a `PK 03 04` head, requires the exact 58-byte first member (stored `mimetype`, flags only `0x0800`, sizes 20, no extra field), then reads the bytes already admitted through `odin-epub` (in memory, one bounded allocator, no member extraction). Ordinary detection probes only a prefix, but the bundled reader needs the whole file, so an eligible size-capped EPUB is read in full even by Detect, which opens and indexes only; Convert imports every spine occurrence once, joins non-empty pages with two LF bytes and publishes a bounded scalar prefix. Reader failures are `Malformed`, `Limit` or `Allocation`; `Unsupported` comes only from dispatch and the marker | new |
+| EPUB (local exception to the ZIP refusal) | not supported | Pure `detect` still refuses every ZIP. The local adapter selects a `.epub` suffix (ASCII case-insensitive) with a `PK 03 04` head, requires the exact 58-byte first member (stored `mimetype`, flags only `0x0800`, sizes 20, no extra field), then reads the bytes already admitted through `odin-epub` (in memory, one bounded allocator, no member extraction). Ordinary detection reads only a prefix (and still rechecks the descriptor); a candidate with a short or wrong marker stops at the marker. The bundled reader needs the whole file, so a size-capped EPUB with the exact marker is read in full even by Detect, which opens and indexes only; Convert imports every spine occurrence once, joins non-empty pages with two LF bytes and publishes a bounded scalar prefix. Reader failures are `Malformed`, `Limit` or `Allocation`; `Unsupported` comes only from dispatch and the marker | new |
 | Roots and path echo | ambient allowed roots, paths in output | one lent directory, leaf names, no paths | changed |
 
 ## Open list (not implemented, not pretended)

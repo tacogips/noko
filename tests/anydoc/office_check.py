@@ -3,6 +3,7 @@ memory, mutation controls, connector pins and `noko document` over private synth
 Run through `.raven/raven builds run` so RAVEN_RUN_DIR is private scratch. Logs stay under
 .raven. No network, account or user data."""
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,10 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parent))
+import seeded  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1] / "web_editor"))
+from judgments import one_summary  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/anydoc"
@@ -19,19 +24,34 @@ OFFICE = PKG / "office"
 LOCAL = PKG / "local"
 TESTS = ROOT / "tests/anydoc"
 LIMIT = 1800
-WORKERS = 3
-OFFICE_TESTS = 17
+WORKERS = seeded.WORKERS
+OFFICE_TESTS = 24
 IMPORTS = {"base:runtime", "core:compress", "core:compress/deflate", "core:hash", "core:io",
            "core:slice", "core:unicode/utf8", ".."}
 CONTROLS = {
-    # OFFICE_MUTANT: the test that must fail
-    "slide_order": "slides_in_number_order",
-    "skip_crc": "zip_refuses_damage",
-    "no_total": "zip_total_limit",
-    "next_string": "sheet_cells",
-    "free_strings": "shared_strings_are_charged",
-    "keep_deleted": "word_text_rules",
-    "stay_full": "trailing_space_reopens",
+    # OFFICE_MUTANT: the expectation that must fail
+    "slide_order": seeded.Expect(
+        "slides_in_number_order", None,
+        r'expect_text(t, .Pptx, input, "one\n\ntwo\n\nten\n\neleven")',
+        r"expected r\.text to be one", "expected r.text to be one"),
+    "skip_crc": seeded.Expect(
+        "zip_refuses_damage", None, "expect_failure(t, .Docx, changed, .Malformed)",
+        r"expected r\.res\.failure to be Malformed, got None", "expected r.res.failure to be Malformed, got None"),
+    "no_total": seeded.Expect(
+        "zip_total_limit", None, "testing.expect_value(t, r.res.failure, anydoc.Failure.Limit)",
+        r"expected r\.res\.failure to be Limit, got Malformed", "expected r.res.failure to be Limit, got Malformed"),
+    "next_string": seeded.Expect(
+        "sheet_cells", None, r'expect_text(t, .Excel, book(shared), "zero\t\ttwo")',
+        r"expected r\.res\.failure to be None, got Malformed", "expected r.res.failure to be None, got Malformed"),
+    "free_strings": seeded.Expect(
+        "shared_strings_are_charged", None, "testing.expect_value(t, r.res.failure, anydoc.Failure.Limit)",
+        r"expected r\.res\.failure to be Limit, got None", "expected r.res.failure to be Limit, got None"),
+    "keep_deleted": seeded.Expect(
+        "word_text_rules", None, r'expect_text(t, .Docx, docx(body), "A\tB\nC-D\nbox\n東京")',
+        r"expected r\.text to be A", "expected r.text to be A"),
+    "stay_full": seeded.Expect(
+        "trailing_space_reopens", None, "testing.expect_value(t, r.text, c.want)",
+        r"expected r\.text to be a", "expected r.text to be ab"),
 }
 # `detect` of the rows of office_cases.txt that do not convert: the format named by head and
 # suffix, or the failure word.
@@ -43,6 +63,36 @@ DETECT_FAILURES = {"renamed.docx": "unsupported", "book.xlsb": "unsupported"}
 def require(ok, detail):
     if not ok:
         raise ValueError(detail)
+
+
+def pure_count():
+    return sum(len(re.findall(r"^@\(test\)", p.read_text(), re.M)) for p in PKG.glob("*_test.odin"))
+
+
+def unit(run, work, label, package, mode, count):
+    """One package and mode. `run` judges the exit status; the output holds one
+    whole success of exactly `count` tests."""
+    text = run(f"{label}-{mode}", ["odin", "test", package, "-vet", f"-o:{mode}",
+                                   "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
+                                   f"-out:{work}/{label}-{mode}"])
+    require(one_summary(text, count), f"{label}: expected {count} tests to finish and pass")
+
+
+def check_unit():
+    """Before any build: only one whole success counts, for either package."""
+    for label, package, count in (("office", OFFICE, OFFICE_TESTS), ("pure", PKG, pure_count())):
+        line = f"Finished {count} tests in 1ms. All tests were successful.\n"
+        unit(lambda name, argv: line, Path("/t"), label, package, "none", count)
+        for what, text in (
+                ("a lone duration", f"Finished {count} tests in 1ms."),
+                ("a cut second count", line + "Finished 9 tests"),
+                ("a duplicate report", line + line),
+                ("another count", line.replace(f" {count} ", f" {count + 1} "))):
+            try:
+                unit(lambda name, argv, text=text: text, Path("/t"), label, package, "none", count)
+            except ValueError:
+                continue
+            require(False, f"{label}: {what} was accepted")
 
 
 def rows():
@@ -60,6 +110,7 @@ def main():
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
+    check_unit()
     (ROOT / ".raven").mkdir(exist_ok=True)
     evidence = Path(tempfile.mkdtemp(prefix="office-check.", dir=ROOT / ".raven"))
     work = Path(tempfile.mkdtemp(prefix="office-bin.", dir=scratch_root))
@@ -114,34 +165,18 @@ def main():
         text = run("lean-false", [ROOT / ".raven/raven", "lean", "prove", copy], expect_fail=True)
         require("error" in text.lower(), "the false statement was not rejected by the prover")
 
-    # ---- package tests, then one build per seeded defect ---------------------------------
-    pure_tests = sum(len(re.findall(r"^@\(test\)", p.read_text(), re.M)) for p in PKG.glob("*_test.odin"))
-
-    def unit(label, package, mode, count):
-        def job():
-            text = run(f"{label}-{mode}", ["odin", "test", package, "-vet", f"-o:{mode}",
-                                           "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
-                                           f"-out:{work}/{label}-{mode}"])
-            ran = re.findall(r"Finished (\d+) tests? in", text)
-            require(ran == [str(count)], f"{label}: expected {count} finished tests, got {ran}")
-        return job
-
-    def control(mutant, test):
-        def job():
-            text = run("control-" + mutant, ["odin", "test", OFFICE, "-vet", "-o:none", f"-define:OFFICE_MUTANT={mutant}",
-                                             f"-define:ODIN_TEST_NAMES=anydoc_office.{test}",
-                                             "-define:ODIN_TEST_THREADS=1", f"-out:{work}/control-{mutant}"],
-                       expect_fail=True)
-            # A control that does not compile never reaches the runner and is not counted.
-            require("Finished 1 test in" in text and test in text, f"control {mutant} did not fail {test}")
-        return job
+    # ---- package tests, then one build per seeded defect (seeded.py) ---------------------
+    pure_tests = pure_count()
 
     jobs = [lean]
     for mode in check_modes.select(("none", "speed")):
-        jobs.append(unit("office", OFFICE, mode, OFFICE_TESTS))
-        jobs.append(unit("pure", PKG, mode, pure_tests))
-    jobs += [control(mutant, test) for mutant, test in CONTROLS.items()]
+        jobs.append(partial(unit, run, work, "office", OFFICE, mode, OFFICE_TESTS))
+        jobs.append(partial(unit, run, work, "pure", PKG, mode, pure_tests))
     parallel(jobs)
+    # The mutants run after the clean jobs, under the same bound of two.
+    require(len(CONTROLS) == 7, "seven Office mutants")
+    seeded.check_controls(work, OFFICE, "OFFICE_MUTANT", "anydoc_office", CONTROLS)
+    seeded.controls(seeded.launcher(evidence, ROOT), work, OFFICE, "OFFICE_MUTANT", "anydoc_office", CONTROLS)
 
     # ---- connector pins cover the changed pure files -------------------------------------
     import cli_oracle

@@ -2041,11 +2041,14 @@ sh tests/local_package_contracts/gate.sh
 
 [tasks."verify:workflow-copy"]
 description = "Verify noko workflow checkout and create: package boundaries, private import probe, Lean, Quint replay with targeted mutants, checked native tests, publisher fault consumer and real debug and speed CLIs over private catalogs"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+depends = ["noko:raven", "verify:packages", "verify:documents-host", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 python -B odin/workflowcopy/check.py
+.raven/raven quint check odin/workflowcopy/report.qnt
+quint test odin/workflowcopy/report.qnt --match '_run$' --backend rust --seed=12345
+quint run odin/workflowcopy/report.qnt --invariant=safe --max-samples=1000 --max-steps=6 --seed=12345 --backend rust --verbosity=1
 '''
 
 [tasks."verify:container-registry"]
@@ -6618,9 +6621,18 @@ python -B tests/cli_package/check.py "$work/noko-release" "$fixtures" "$product"
 python -B tests/cli_package/mutations.py "$scratch/mutations"
 '''
 
+[tasks."verify:documents-host"]
+description = "Run the host tests of noko workflow convert, checkout and create from one test binary of odin/cmd/noko, with exact test counts"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko-check"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python3 -B tests/documents_host/check.py
+'''
+
 [tasks."verify:workflow-convert"]
 description = "Verify noko workflow convert: boundaries, unit tests with hand-written documents, source mutants, and real CLI processes over private folders and catalogs"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko-check"]
+depends = ["noko:raven", "verify:packages", "verify:documents-host", "build:hako-sqlite", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -6631,6 +6643,10 @@ trap 'chmod -R u+rwx "$scratch"; rm -rf "$scratch"' EXIT
 # HOME stays for the pinned tool caches. Every product child gets its own HOME.
 export TMPDIR="$scratch" TMP="$scratch" TEMP="$scratch"
 python -B tests/workflow_convert/check.py $check_noko
+RAVEN_LEAN_SRC="${RAVEN_LEAN_SRC:-$PWD}" .raven/raven lean prove odin/workflowconvert/proofs/Report.lean
+.raven/raven quint check odin/workflowconvert/publish.qnt
+quint test odin/workflowconvert/publish.qnt --match '_run$' --backend rust --seed=12345
+quint run odin/workflowconvert/publish.qnt --invariant=safe --max-samples=2000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
 '''
 
 [tasks."verify:office-read"]

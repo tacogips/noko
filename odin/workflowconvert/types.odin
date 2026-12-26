@@ -16,6 +16,7 @@ MAX_DEPTH        :: 16       // parents
 MAX_REPLACEMENTS :: 256
 MAX_REPLACED     :: 16777216 // bytes of replaced strings in one workflow
 MAX_TEXT         :: 4096     // one authored text of the current format
+MAX_SCANNED      :: 1073741824 // bytes searched for replacements per call
 
 Command :: struct {
 	paths, bases: []string, // borrow args
@@ -30,13 +31,15 @@ Source :: struct {
 	only_base:   bool,
 }
 
-Read_Status :: enum u8 {Ok, Unreadable, Out_Of_Memory}
+// Too_Large is a file over the limit of the call. Nothing of it is kept.
+Read_Status :: enum u8 {Ok, Unreadable, Out_Of_Memory, Too_Large}
 
 Files :: struct {
 	data: rawptr,
 	// path is "" for the definition itself, else a checked relative path.
-	// The bytes belong to a.
-	read: proc(data: rawptr, source: int, path: string, a: mem.Allocator) -> ([]u8, Read_Status),
+	// The bytes belong to a. limit is the most bytes that may be copied into a:
+	// the host answers Too_Large for a longer file without allocating from a.
+	read: proc(data: rawptr, source: int, path: string, limit: int, a: mem.Allocator) -> ([]u8, Read_Status),
 }
 
 // None is the zero value and names no finding. It is also a payload without a

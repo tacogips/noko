@@ -131,23 +131,32 @@ w_image :: proc(w: ^Writer, r: Image) {
 	w_byte(w, '}')
 }
 
+// Releases the builder with its capacity on every path and publishes one copy
+// of exactly the line's length, so that the caller's delete frees what was
+// allocated.
 @(private)
 finish :: proc(w: ^Writer) -> (line: []u8, f: Failure) {
+	defer delete(w.buf)
 	if w.oom {
-		delete(w.buf)
 		return nil, Failure{status = .No_Memory}
 	}
 	if w.over {
-		delete(w.buf)
 		return nil, limited(.Json)
 	}
-	return w.buf[:], {}
+	out, err := make([]u8, len(w.buf), w.buf.allocator)
+	if err != nil {
+		return nil, Failure{status = .No_Memory}
+	}
+	copy(out, w.buf[:])
+	return out, {}
 }
 
 @(private)
 writer_open :: proc(a: mem.Allocator) -> Writer {
 	w: Writer
-	w.buf, _ = make([dynamic]u8, 0, 256, a)
+	buf, err := make([dynamic]u8, 0, 256, a)
+	w.buf = buf
+	w.oom = err != nil // reported, not retried by the first append
 	return w
 }
 

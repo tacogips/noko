@@ -122,11 +122,12 @@ MAX_NODES :: 8_000_000;  MAX_DEPTH :: 64;  MAX_TREE_NODES :: 200_000
 MAX_SECTIONS :: 1_024;  MAX_XREF_ENTRIES :: 2_000_000
 MAX_DECODED :: 256 << 20                          // xref and object streams, per command
 MAX_PART_BYTES :: 512 << 20;  MAX_TOTAL_BYTES :: 4 << 30
+MAX_PROBES :: 1 << 26; MAX_FORM_VISITS :: 1 << 25; MAX_HOPS :: 1 << 27   // see section 6
 
 Status :: enum u8 {Ok, Usage, Damaged, Unsupported, Limit, Password_Required, Wrong_Password, No_Memory, Internal}
 Failure :: struct {status: Status, code: string}  // code: a string literal, never input text
 
-Budget :: struct {nodes, decoded, slots, entries, written: u64}   // one per command, passed by pointer
+Budget :: struct {nodes, decoded, slots, entries, written, probes, form, key_bytes, hops, part_cap: u64}   // one per command, passed by pointer
 
 // source.odin
 Source :: struct { /* all fields private by convention; see section 7 */ }
@@ -203,6 +204,17 @@ Kept: objects, pages, inputs, files, output per file, password file. Changed: 64
 of every other verb) and 256 MiB for all inputs of one merge, because the inputs are held in memory together. New: 4 GiB for all split parts together,
 the token, nesting and decoded structure limits. The document page limit is checked against the walked tree and against each `/Count`.
 
+Work that repeated references can multiply is counted per command, over all parts, and charged before it runs:
+
+- dictionary pairs compared to classify a listed annotation (`MAX_PROBES`);
+- form field references: the roots, the kids scheduled and the kids examined when pruning (`MAX_FORM_VISITS`; the roots
+  also fit `MAX_TREE_NODES`);
+- dictionary pairs compared to read a destination or GoTo action (`MAX_DEST_PROBES`, apart from the annotation count):
+  each search of `/S` or `/D` is charged the pairs of its dictionary plus one, so links that share one wide action pay each time;
+- destination steps (`MAX_HOPS`) and the bytes of destination keys decoded (`MAX_DECODED`). A key held by an indirect
+  object is decoded once per input and the place its name leads to is kept with that object; whether a part includes that
+  page is decided per part. An input without names decodes nothing.
+
 ## 7. Reading a source
 
 Grammar in `token.odin`. A node is `{kind: u8, src: []u8, first, count: u32}`:
@@ -226,7 +238,7 @@ dictionaries, the emitter checks duplicates only for dictionaries of at most 64 
 5. Objects are parsed on demand and cached: state `Unread, Reading, Ready`. Meeting `Reading` again is `Damaged "object-loop"`.
    `N G obj` must match the entry. After a dictionary, `stream` followed by LF or CRLF starts a payload of `/Length` bytes. An indirect length is loaded first and must be an integer.
    After the payload optional CR, LF or CRLF and then `endstream` are required. A wrong length is damaged; there is no search and no repair.
-6. An object stream is decoded once, its header read once, and the offset of each member recorded if the xref names this stream and index. The stream itself may not be inside an object stream.
+6. An object stream is decoded once and its header read once. Offsets must increase and lie inside the body. A member the xref names with this stream and index gets the span from its offset to the next header offset, used or not, and is parsed within that span only: one complete value and padding. The stream itself may not be inside an object stream.
 
 Structure streams accept no filter or one `FlateDecode` with predictor 1 or 10 to 15 (`/Columns`, `/Colors` 1, `/BitsPerComponent` 8). Other filters: `Unsupported "structure-filter"`.
 `inflate_zlib` refuses bytes after the checksum, so on `Bad_Data` try again without one and then two trailing bytes when these are CR or LF. Its cap is 8 MiB per stream, which is far above any
@@ -271,6 +283,10 @@ Rotate is resolved, must be an integer accepted by `turn`, and the new value is 
 **Reference rule.** Tree node: `null`. Page in the picks: its number. Other page: `null`. Dropped object (below): omitted from an array under the keys `Kids`, `Fields`, `CO`, `Annots`, `AF`, otherwise `null`. Anything else: its number.
 The rule applies in all modes; in Full mode nothing is dropped.
 
+An object is written once. An array that both a listed key and another key reach, also through a chain of objects that are only references, has two forms only when one of its entries is dropped; then the part is refused as unsupported (`shared-array`), whatever the order of the keys. Otherwise it stays shared.
+
+**Plan checks.** `emitter_write` refuses a Full plan that does not name every page of its source once (`page-coverage`, `page-duplicate`) and a `delta` other than 0, 90, 180, 270 or -90 (`rotate-delta`). In Full mode it drops page labels when the picks are out of order, whatever `reordered` says.
+
 **Streams.** Payload is copied as stored. `/Length` is replaced by the direct new length. With `compress`, a payload of 64 bytes or more without `/Filter` and `/F` is compressed with `deflate.compress_zlib` and used only if smaller; then `/Filter /FlateDecode` is written and `/DecodeParms` omitted.
 
 **Catalog and Info by mode.**
@@ -293,7 +309,8 @@ A widget or field (`/Subtype /Widget` or `/FT`) that no page lists but whose `/P
 A field shared by a kept and a removed page stays with its value, as in Rust.
 
 *Destinations.* `target(source, node)` follows at most 32 references: an array gives the page of its first element; a dictionary continues at `/D`; a name or string is looked up. The answer is `Kept`, `Removed` or `Unknown`. A cycle is Removed, as in Rust. An integer first element or an unknown name is Unknown.
-Named destinations are read once per source into a sorted array of decoded key and node (name tree and old `/Dests`); lookup is a binary search.
+Named destinations are read once per source into a sorted array of token kind, decoded key and node; lookup is a binary search.
+A name is looked up in the old `/Dests` dictionary only and a string in the name tree only: `/k` and `(k)` may name different pages.
 In every dictionary: `Dest` with a Removed target is left out; `A` with `/S /GoTo` and a Removed target is left out; the same for catalog OpenAction.
 
 *Name trees.* Written as one flat node `<< /Names [...] >>`, which is valid for any size and needs no `/Limits`. `Dests` keeps pairs that are not Removed. `EmbeddedFiles` keeps pairs whose value is not dropped. `JavaScript` and `AP` are copied. Other trees are left out with Document_Data (`Templates` and `Pages` hold hidden pages).
@@ -329,14 +346,16 @@ The encryption dictionary is its own object and is not encrypted. `/Contents` of
 4. `source_open` each; build picks. Only `decrypt` passes a password. `decrypt` of a plain file is accepted and copies it, as Rust.
 5. Split the output path into parent and leaf, `open_dir(parent)`; no slash means `.`. The parent may contain symbolic links, as for any shell command; from here on all work is relative to its descriptor.
    `fs.exists(leaf)` true: exit 3 before any work is staged.
-6. Create the stage `.noko-pdf-<16 hex from host.random>` in the parent: a file, or for split a directory. On `Exists` try again, at most 8 times.
+6. Create the stage `.noko-pdf-<16 hex from host.random>` in the parent: a file, or for split a directory. On `Exists` try again, at most 8 times. A collision reported after something may have been made ends the command with the residue warning instead. The identity of the stage, and of each split part, is read from its descriptor (`fs.stat`) before it is closed.
 7. For each part: `emitter_write`, `agree`, write all bytes, `sync`, `close`, `output_destroy`. Only one part is in memory.
-8. Split: `sync` the stage directory.
+8. Split: `sync` the stage directory. Then, before Seal, look at the names again without following links: the stage must still be the created entry; a file must be regular, mode 0600, owned by this user, under one name and of the written length; a split stage must be a private directory holding exactly its parts (`fs.entries`), each such a file. A difference or a failed lookup is exit 7 and nothing is renamed.
 9. `rename_excl(stage, leaf)`. `Exists` is exit 3.
-10. `sync` the parent. A failure here is exit 7 with "the output was published but could not be confirmed on disk"; the output stays.
+10. `sync` the parent, then close it. A split stage descriptor is closed first. A failed parent sync, or a failed close of either directory descriptor after the rename, is exit 7 with "the output was published but could not be confirmed on disk"; the output stays, nothing is written to stdout and nothing is removed.
 11. Write the line. A failure is exit 1 with "the output was published but the result could not be written".
 
-A failure from 6 to 9 removes exactly the names this call created: its parts, then the stage. If that fails the message ends with ", a private staging file may remain".
+A failure from 6 to 9 removes the parts, then the stage, but only a name that still is the entry this call created. A replaced or unidentifiable entry is left alone. If anything may remain the message ends with ", a private staging file may remain".
+
+The check of step 8 and the rename of step 9 are separate calls. Another writer in the output directory can replace a name between them, and between a check and a removal; the directory is assumed to be the caller's own.
 
 `agree` runs CoreGraphics on the finished bytes, stderr silenced by the existing `quiet_begin`: plain output must open with the expected page count; encrypted output must report `Encrypted`. A disagreement is exit 1, `Internal`, and nothing is published.
 
@@ -375,14 +394,14 @@ The shell renames only when `may_commit`, and cleans only when `phase == .Failed
 | nodes, kids, objects, pages, decoded streams, named destinations, edges | their Source | `source_close` |
 | Emitter arrays | `execute_write` | `emitter_destroy`, before the sources |
 | `Output.buf` | the loop body | `output_destroy` after the part is written. `emitter_write` builds in a local and returns it once; on failure it frees it and returns `{}` |
-| parent and stage descriptors | `execute_write` | closed once on every path. The stage file descriptor is closed before the rename and its result is checked |
+| parent and stage descriptors | `execute_write` | closed once on every path. The stage file descriptor is closed before the rename and its result is checked. Both directory results are checked after a commit (step 10); on a refusal the earlier error is kept |
 | passwords, keys | stack, Emitter | zeroed on every exit |
 
 Every `make`, `reserve` and `append` result is checked before counters move. No node pointer is kept over an append: use indices. There are no threads and no callbacks from foreign code.
 Named results are not touched in a `defer`.
 
 Host details (`write_host_darwin.odin`): `open_dir` is `open$NOCANCEL` with `O_RDONLY|O_DIRECTORY|O_CLOEXEC`, EINTR retried; ENOENT gives Missing. `sync` is `fsync` with EINTR retried.
-`secret`: `/dev/fd/N` (digits only) is opened without O_NONBLOCK and may be a pipe; any other path uses the snapshot flags and must be regular. Read until end or `len(dst)`; short reads and EINTR continue. `random` is `crypto.rand_bytes`.
+`secret`: `/dev/fd/N` (digits only) is opened without O_NONBLOCK and may be a terminal, pipe or socket; any other path uses the snapshot flags and must be regular. Readiness is polled before every read, so a silent writer fails after 30 seconds without a byte (`Read_Failed`, exit 7). A handed descriptor that is not a regular file is made non-blocking for the transfer, because another reader could drain it after it became ready; nothing is read if that cannot be set. Its original flags are restored before the result is used, interrupted `fcntl` calls being retried 16 times, and a failed restore or close wipes the bytes and is `Read_Failed`. A process killed during the read leaves the descriptor non-blocking. Read until end or `len(dst)`; short reads and EINTR continue. `random` is `crypto.rand_bytes`.
 A killed process can leave one `.noko-pdf-*` name behind, never a partial output under the requested name.
 `agree` and `secret` reuse the private libc declarations of `host_darwin.odin`; add only `fsync`.
 
@@ -534,3 +553,12 @@ In this checkout the whole type check fails before any change on `odin/cmd/noko`
 13. Tests of section 11, then `oracle.py`, `check.py`, `mutants.py`.
 14. `mise.toml`: section 14, nothing else.
 15. `notes/implementation.md`: list every test, model, proof and control as NOT RUN. Name first for the build phase: the 2.B hash, xref streams with predictor, `renameatx_np` on the test volume, the `ctypes` signatures, and memory of the 1,000 part split.
+
+## Output progress bound
+
+`noko pdf` and the routes of `noko workflow` that `odin/flowgraph` answers (among them `workflow --help` and
+`inspect`) write stdout and stderr through one writer (`odin/pdfcli/stall_darwin.odin`). Other `workflow` routes
+have their own writers and are not covered. A nonblocking stream that takes no byte for 30 seconds is a write
+failure; EINTR, EAGAIN and spurious readiness do not extend the time. The writer does not change descriptor flags,
+so a blocking stream still blocks in the kernel. A published output file is kept when reporting it fails.
+`odin/flowgraph` gets the writer from the composing command and does not import `pdfcli`.

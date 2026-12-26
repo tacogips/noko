@@ -1,0 +1,180 @@
+"""Judgments shared by the editor and the draft journey: fixed labels of known
+routes, exact error objects, the binding of one copy and of one launch. The
+test drivers of several gates share the count of one test run. No failure
+quotes a reply value. Importing this module starts nothing.
+"""
+import re
+from pathlib import Path
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# The duration that the summary of Odin's test runner (core:testing) prints: one
+# or more number and unit pairs.
+DURATION = r"(?:[0-9]+(?:\.[0-9]+)?(?:ns|\u00b5s|ms|s|m|h))+"
+# Any mention of a count, also inside another line or cut short.
+COUNTED = re.compile(r"Finished [0-9]+ test")
+
+# The members that a launch keeps for its whole life.
+BINDING = ("launchId", "sessionId", "sourceId", "workflowId", "revision")
+
+
+def _check(condition, what):
+    if not condition:
+        raise AssertionError(what)
+
+
+def one_summary(text, count, failed=False):
+    """Whether `text` holds one summary of a test run, a whole line with its
+    verdict, and it counts `count` tests. The verdict is success, or with
+    `failed` the failure of the one selected test, as the caller's contract
+    requires; exit status is judged apart. A second count, one inside a line, a
+    cut record or the other verdict is refused."""
+    if failed:
+        _check(count == 1, "a failure is expected of one selected test")
+        verdict = "The test failed."
+    else:
+        verdict = "The test was successful." if count == 1 else "All tests were successful."
+    plain = ANSI.sub("", text)
+    line = rf"(?m)^Finished {count} test{'' if count == 1 else 's'} in {DURATION}\. {re.escape(verdict)}$"
+    return len(COUNTED.findall(plain)) == 1 and re.search(line, plain) is not None
+
+
+def declared_tests(paths):
+    """The names of the tests that the Odin files declare, with multiplicity, or
+    None when some `@` does not begin a line of one of two exact layouts, so no
+    test can be declared out of this list."""
+    declared = []
+    for path in paths:
+        text = Path(path).read_text()
+        tests = re.findall(r"^@\(test\)\n(\w+) ::", text, re.M)
+        private = re.findall(r'^@\(private = "file"\)$', text, re.M)
+        if text.count("@") != len(tests) + len(private):
+            return None
+        declared += tests
+    return declared
+
+
+def unit_controls(require, unit, scripted, expected, launches, labels):
+    """Controls of one driver's unit stage on a runner that compiles nothing.
+    `unit(run)` is the stage, `scripted(**faults)` a new runner, `expected` what
+    the stage must build and select as `launches` (workflow_process.test_launches)
+    reads it, and `labels` the names of its test runs."""
+    good = scripted()
+    unit(good)
+    found = good.test_commands()
+    require(launches(found) == expected, f"test launches {found}")
+    build = next(command for command in found if command[:2] == ["odin", "build"])
+    for what, commands in (("an embedded name", [[*build, "-define:ODIN_TEST_NAMES=x.y"]]),
+                           ("a second identical build", [build, list(build)])):
+        try:
+            launches(commands)
+        except ValueError:
+            continue
+        require(False, f"launches accepted {what}")
+    selections = [command for command in found if any(part.startswith("-tests:") for part in command)]
+    if selections:
+        short = [[part.rsplit(",", 1)[0] if part.startswith("-tests:") else part for part in command]
+                 for command in found]
+        require(launches(short) != expected, "a dropped test name was not noticed")
+
+    def refused(run, what):
+        try:
+            unit(run)
+        except SystemExit:
+            return
+        require(False, f"a unit stage with {what} was accepted")
+
+    refused(scripted(fault="selection"), "an empty selection")
+    for label in labels:
+        refused(scripted(fault=f"build-{label}"), f"a failed build of {label}")
+        for count in (4, 9):
+            line = f"Finished {count} tests in 1ms. All tests were successful.\n"
+            refused(scripted(says={label: line}), f"a second count of {count} on {label}")
+        for what, change in (("a cut record", lambda text: text.split(".", 1)[0]),
+                             ("a failed process", None)):
+            runner = scripted()
+
+            def damaged(name, command, expect=(0,), runner=runner, label=label, change=change):
+                text = runner(name, command, expect)
+                if name != label:
+                    return text
+                if change is None:
+                    require(1 in expect, f"{name} exit 1")
+                    return text
+                return change(text)
+
+            refused(damaged, f"{what} of {label}")
+
+
+class Verdicts:
+    """A scripted runner (workflow_process.ScriptedTests) whose successful test
+    output ends at the duration, completed with the verdict that the real runner
+    appends. A test binary is a command that selects tests at run time or whose
+    basename the script counts; every other output is the runner's own."""
+
+    def __init__(self, scripted):
+        self.scripted = scripted
+
+    def __getattr__(self, name):
+        return getattr(self.scripted, name)
+
+    def __call__(self, label, command, expect=(0,)):
+        text = self.scripted(label, command, expect)
+        parts = [str(part) for part in command]
+        if parts[0] == "odin" or not (Path(parts[0]).name in self.scripted.counts
+                                      or any(part.startswith("-tests:") for part in parts[1:])):
+            return text
+        ran = re.search(rf"Finished ([0-9]+) tests? in {DURATION}\.\Z", text)
+        if ran is None:
+            return text
+        return text + (" The test was successful." if ran[1] == "1" else " All tests were successful.")
+
+
+def route_label(routes, path):
+    """The label of the first of `routes`, (pattern, template) pairs, that the
+    whole path matches. A template of None keeps the path. Any other path is
+    refused before it is sent, without repeating it."""
+    for pattern, template in routes:
+        match = re.fullmatch(pattern, path)
+        if match:
+            return path if template is None else match.expand(template)
+    raise AssertionError("unknown editor operation")
+
+
+def refused(reply, code):
+    """Exactly the one error object of `code`."""
+    _check(reply == {"error": code}, f"not the {code} refusal")
+
+
+def is_token(value):
+    """One draft, launch, session or execution token."""
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
+def is_revision(value):
+    """One SHA-256 revision or asset revision."""
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def copied(reply, source, base):
+    """The reply to a successful copy of `source` from its saved revision `base`."""
+    _check(isinstance(reply, dict) and reply.get("sourceId") == source and reply.get("baseRevision") == base,
+           "copy binding")
+    _check(is_revision(reply.get("revision")), "copy revision")
+    return reply
+
+
+def admitted(launch, source, revision):
+    """The accepted reply to a launch of `source` at copy `revision`, whose
+    workflow has the name of its source."""
+    _check(isinstance(launch, dict) and launch.get("state") == "accepted", "launch not accepted")
+    _check(is_token(launch.get("launchId")) and is_token(launch.get("sessionId"))
+           and launch["launchId"] != launch["sessionId"], "launch tokens")
+    _check(launch.get("sourceId") == source and launch.get("workflowId") == source
+           and launch.get("revision") == revision, "launch binding")
+    return launch
+
+
+def bound(reply, launch, what):
+    """A status or run read of the admitted `launch`."""
+    _check(isinstance(reply, dict) and all(reply.get(key) == launch[key] for key in BINDING), what)
+    return reply

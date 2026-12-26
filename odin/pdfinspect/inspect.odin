@@ -211,29 +211,31 @@ read_structure :: proc(p: ^Parser, a: mem.Allocator) -> (header_end, xref_off, t
 }
 
 @(private)
-read_trailer :: proc(p: ^Parser, sx_end: int, slots: int) -> (root: u32, f: Failure) {
+// `info` is the object number of the document information dictionary, 0 without
+// one. Objects are not parsed yet, so check_info judges its value later.
+read_trailer :: proc(p: ^Parser, sx_end: int, slots: int) -> (root, info: u32, f: Failure) {
 	d, ok := parse_value(p, 0)
 	if !ok {
-		return 0, p.fail
+		return 0, 0, p.fail
 	}
 	if p.nodes[d].kind != .Dict {
-		return 0, damaged(.Trailer)
+		return 0, 0, damaged(.Trailer)
 	}
 	skip_ws(p)
 	if p.pos != sx_end {
-		return 0, damaged(.Trailer)
+		return 0, 0, damaged(.Trailer)
 	}
 	if _, enc := dict_find(p, d, "Encrypt"); enc {
-		return 0, Failure{status = .Encrypted}
+		return 0, 0, Failure{status = .Encrypted}
 	}
 	if _, prev := dict_find(p, d, "Prev"); prev {
-		return 0, damaged(.Revision)
+		return 0, 0, damaged(.Revision)
 	}
 	if _, stm := dict_find(p, d, "XRefStm"); stm {
-		return 0, damaged(.Revision)
+		return 0, 0, damaged(.Revision)
 	}
 	if !dict_only(p, d, {"Size", "Root", "Info", "ID"}) {
-		return 0, damaged(.Trailer)
+		return 0, 0, damaged(.Trailer)
 	}
 	sv, has := dict_find(p, d, "Size")
 	size: i64
@@ -242,31 +244,43 @@ read_trailer :: proc(p: ^Parser, sx_end: int, slots: int) -> (root: u32, f: Fail
 		size, sok = node_int(p, sv)
 	}
 	if !has || !sok || size != i64(slots) {
-		return 0, damaged(.Trailer)
+		return 0, 0, damaged(.Trailer)
 	}
 	rv, rhas := dict_find(p, d, "Root")
 	if !rhas || p.nodes[rv].kind != .Ref {
-		return 0, damaged(.Trailer)
+		return 0, 0, damaged(.Trailer)
 	}
 	if iv, ihas := dict_find(p, d, "Info"); ihas {
 		num, rok := resolve(p, iv)
 		if !rok {
-			return 0, p.fail
+			return 0, 0, p.fail
 		}
-		if p.nodes[p.objs[num].root].kind != .Dict {
-			return 0, damaged(.Trailer)
-		}
+		info = num
 	}
 	if idv, idhas := dict_find(p, d, "ID"); idhas {
 		if p.nodes[idv].kind != .Array {
-			return 0, damaged(.Trailer)
+			return 0, 0, damaged(.Trailer)
 		}
 		ids := array_items(p, idv)
 		if len(ids) != 2 || p.nodes[ids[0]].kind != .Str || p.nodes[ids[1]].kind != .Str {
-			return 0, damaged(.Trailer)
+			return 0, 0, damaged(.Trailer)
 		}
 	}
-	return rv, {}
+	return rv, info, {}
+}
+
+// The information dictionary must be a plain dictionary, judged after the
+// objects were parsed.
+@(private)
+check_info :: proc(p: ^Parser, info: u32) -> Failure {
+	if info == 0 {
+		return {}
+	}
+	o := p.objs[info]
+	if o.stream || p.nodes[o.root].kind != .Dict {
+		return damaged(.Trailer)
+	}
+	return {}
 }
 
 @(private)
@@ -376,7 +390,15 @@ stream_bytes :: proc(
 		return nil, 0, limited(.Charge)
 	}
 	allow, by_total := decode_allowance(b)
-	res, st := inflate_zlib(src, allow, a)
+	res: []u8 // stays nil when only the size is wanted
+	n: int
+	st: Inflate_Status
+	if keep {
+		res, st = inflate_zlib(src, allow, a)
+		n = len(res)
+	} else {
+		n, st = inflate_size(src, allow, a)
+	}
 	switch st {
 	case .Ok:
 	case .Bad_Data:
@@ -386,16 +408,11 @@ stream_bytes :: proc(
 	case .No_Memory:
 		return nil, 0, Failure{status = .No_Memory}
 	}
-	if !spend(&b.charge, u64(len(res)), MAX_CHARGE) {
+	if !spend(&b.charge, u64(n), MAX_CHARGE) {
 		delete(res, a)
 		return nil, 0, limited(.Charge)
 	}
-	if keep {
-		return res, u64(len(res)), {}
-	}
-	n := u64(len(res))
-	delete(res, a)
-	return nil, n, {}
+	return res, u64(n), {}
 }
 
 // Decodes the payload of one inventory row again for publication. Every use
@@ -417,6 +434,26 @@ decode_row :: proc(
 		return nil, damaged(.Embedded_Size)
 	}
 	return data, {}
+}
+
+// Every reference in the file names a live object, also one that no walk
+// visits. The nodes are the parsed syntax only, so text inside a string or a
+// stream is not a reference. Each one is charged like a visit, before it is
+// checked.
+@(private)
+check_references :: proc(p: ^Parser) -> Failure {
+	for n in p.nodes {
+		if n.kind != .Ref {
+			continue
+		}
+		if !tick(p) {
+			return p.fail
+		}
+		if !ref_live(p, n) {
+			return damaged(.Missing_Reference)
+		}
+	}
+	return {}
 }
 
 @(private)
@@ -468,12 +505,18 @@ inspect :: proc(bytes: []u8, budget: ^Budget, a: mem.Allocator) -> (ins: Inspect
 	}
 	sx_end -= 10 // "startxref\n"
 	p.pos = trailer_at
-	root, tf := read_trailer(&p, sx_end, len(p.objs))
+	root, info, tf := read_trailer(&p, sx_end, len(p.objs))
 	if tf.status != .Ok {
 		return {}, tf
 	}
 	if of := read_objects(&p, header_end, xref_off, a); of.status != .Ok {
 		return {}, of
+	}
+	if info_fail := check_info(&p, info); info_fail.status != .Ok {
+		return {}, info_fail
+	}
+	if rf := check_references(&p); rf.status != .Ok {
+		return {}, rf
 	}
 	if vf := validate_streams(&p, a); vf.status != .Ok {
 		return {}, vf
