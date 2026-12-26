@@ -34,7 +34,7 @@ run_checked :: proc(c: ^Checks, tail: []string, with_check: bool) -> int {
 agy_args :: proc(node: string, file: string) -> []string {
 	out := make([dynamic]string, context.temp_allocator)
 	append(&out, "--authorize-launch", "--antigravity", "/x/agy", "--workdir", "/w", "--scratch-root", "/s",
-		"--model", "gemini-4-neon")
+		"--model", "fixture-route-b")
 	append(&out, "--node", node, file)
 	return out[:]
 }
@@ -139,12 +139,12 @@ test_usage_flag_fits_the_longest_complete_standalone_grants :: proc(t: ^testing.
 test_standalone_usage_precedes_snapshot_and_strict_form_rejects_selectors :: proc(t: ^testing.T) {
 	c := Checks{fake = Fake{data = transmute([]u8)string(AGENT)}, allow = true}
 	// Missing node: usage, exit 2, the file is never read.
-	args := []string{"--authorize-launch", "--antigravity", "/x/agy", "--workdir", "/w", "--scratch-root", "/s", "--model", "gemini-4-neon", "f"}
+	args := []string{"--authorize-launch", "--antigravity", "/x/agy", "--workdir", "/w", "--scratch-root", "/s", "--model", "fixture-route-b", "f"}
 	testing.expect_value(t, run_checked(&c, args, true), 2)
 	testing.expect_value(t, c.snaps, 0)
 	// The strict --file form keeps the Claude-only parser.
 	c2 := Checks{fake = Fake{data = transmute([]u8)string(AGENT)}, allow = true}
-	strict := []string{"--file", "f", "--authorize-launch", "--antigravity", "/x/agy", "--workdir", "/w", "--scratch-root", "/s", "--node", "a", "--model", "gemini-4-neon"}
+	strict := []string{"--file", "f", "--authorize-launch", "--antigravity", "/x/agy", "--workdir", "/w", "--scratch-root", "/s", "--node", "a", "--model", "fixture-route-b"}
 	testing.expect_value(t, run_checked(&c2, strict, true), 2)
 	testing.expect_value(t, c2.snaps, 0)
 	testing.expect_value(t, c2.starts, 0)

@@ -16,7 +16,7 @@ sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
 EARLIER = "claude-sonnet-5-5"
 # Production spells no model name. The harness passes this one with --grant-model.
-CURRENT = "claude-sonnet-5-6"
+CURRENT = "fixture-current-a"
 
 # Checked-in files outside the copied directories that odin/ sources `#load`.
 LOADED_FILES = ("examples/workflows/fanout.json", "tests/task_reconcile/schema.sql",

@@ -98,7 +98,7 @@ def make_fixture(base, fx, writer, default):
             exes[role].chmod(0o755)
         (d / "wf.json").write_text(json.dumps(WF))
         grant = ["--authorize-launch", "--workdir", wd, "--default-profile", default]
-        models = {"claude": FIXTURES[fx][0], "codex": "gpt-6.3-astra", "agy": "gemini-4-neon"}
+        models = {"claude": FIXTURES[fx][0], "codex": "fixture-code", "agy": "fixture-agy"}
         for role in roots:
             grant += ["--profile", role, exes[role], roots[role], "--grant-model", models[role]]
         common = ["--store", store, "--run-id", rid]

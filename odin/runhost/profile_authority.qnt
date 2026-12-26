@@ -16,8 +16,8 @@ module profile_authority {
   var inp: Inp
 
   pure val old = "claude-sonnet-5-5"
-  pure val cur = "claude-sonnet-5-6"
-  pure val other = "gpt-6.3-astra"
+  pure val cur = "fixture-current-a"
+  pure val other = "fixture-code"
   // 1 current, 2 earlier, 3 earlier bytes with a current fingerprint,
   // 4 current bytes with an earlier fingerprint, 5 earlier and unused,
   // 6 current and unused.

@@ -242,7 +242,7 @@ test_profile_model_set_parse :: proc(t: ^testing.T) {
 	unknown := []string{"--store", "/s", "--run-id", "7", "--if-revision", "0", "--step", "a", "--profile", "claude-sonnet-5-5"}
 	_, kind = parse_model_request("set", unknown)
 	testing.expect_value(t, kind, Parse_Kind.Usage)
-	current := []string{"--store", "/s", "--run-id", "7", "--if-revision", "0", "--step", "a", "--profile", "claude-sonnet-5-6"}
+	current := []string{"--store", "/s", "--run-id", "7", "--if-revision", "0", "--step", "a", "--profile", "fixture-current-a"}
 	_, kind = parse_model_request("set", current)
 	testing.expect_value(t, kind, Parse_Kind.Usage)
 	dup := []string{"--store", "/s", "--run-id", "7", "--if-revision", "0", "--step", "a", "--profile", "agy", "--profile", "codex"}

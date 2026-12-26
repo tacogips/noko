@@ -10,7 +10,7 @@ import sys
 import time
 
 RECORD = sys.argv[1]
-MODEL = "claude-sonnet-5-6"
+MODEL = "fixture-call"
 
 
 # The real CLI echoes its permission mode, and a tool level requires the echo.
