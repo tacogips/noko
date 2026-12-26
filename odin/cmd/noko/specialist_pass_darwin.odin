@@ -2,7 +2,7 @@
 package main
 
 // The one shot passes of `noko specialist serve`: the effects they drive, the
-// lists they report and the reply. Every list is checked, so an id is never
+// lists they report and the reply, and the reply of `specialist execute`. Every list is checked, so an id is never
 // left out of a reply that claims success. See
 // docs/migration/noko-specialist-serve.md.
 
@@ -252,6 +252,28 @@ spec_once_reply :: proc(report: ^Spec_Report, a: mem.Allocator, write: proc(text
 	spec_write_list(&b, report.executed[:])
 	strings.write_string(&b, `,"mode":`)
 	cli.write_string(&b, SERVE_MODE)
+	strings.write_string(&b, "}\n")
+	if latch.failed {return job_error("out of memory")}
+	return write(strings.to_string(b))
+}
+
+// The one dispatch of `specialist execute`. The work runs exactly once. A reply
+// that cannot be written whole is an error and never repeats the work. ctx is
+// borrowed for the call; the id that run returns must outlive the write.
+// lifetime: a owns the text.
+@(private)
+spec_execute_once :: proc(dispatch_id, cwd: string, ctx: rawptr, run: proc(ctx: rawptr) -> (task_id, reason: string), a: mem.Allocator, write: proc(text: string) -> int = job_reply) -> int {
+	task_id, reason := run(ctx)
+	if reason != "" {return job_error(reason)}
+	latch: Typed_Latch
+	b := strings.builder_make(typed_latch(&latch, a, strict = true))
+	defer strings.builder_destroy(&b)
+	strings.write_string(&b, `{"dispatchId":`)
+	cli.write_string(&b, dispatch_id)
+	strings.write_string(&b, `,"state":"completed","taskId":`)
+	cli.write_string(&b, task_id)
+	strings.write_string(&b, `,"workingDir":`)
+	cli.write_string(&b, cwd)
 	strings.write_string(&b, "}\n")
 	if latch.failed {return job_error("out of memory")}
 	return write(strings.to_string(b))

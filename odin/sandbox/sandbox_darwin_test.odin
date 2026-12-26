@@ -447,3 +447,64 @@ failed_allocations_leave_nothing :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, succeeded)
 }
+
+// Two open relays without real descriptors: close(-1) does nothing harmful.
+@(private = "file")
+unbacked :: proc() -> (relays: [2]Relay) {
+	for &r in relays {r = {reader = -1, sink = -1, open = true}}
+	return
+}
+
+@(test)
+a_failed_sink_or_reader_loses_output_even_when_drained :: proc(t: ^testing.T) {
+	for stream in 0 ..< 2 {
+		// A partial write, retries, a full disk, more bytes and the end.
+		relays := unbacked()
+		r := &relays[stream]
+		received(r, 10, .NONE)
+		wrote(r, 3, .NONE)
+		testing.expect_value(t, r.off, 3)
+		testing.expect_value(t, r.len, 10)
+		wrote(r, -1, .EINTR)
+		wrote(r, -1, .EAGAIN)
+		testing.expect_value(t, r.off, 3)
+		testing.expect(t, !delivery_lost(true, &relays), "a retry counted as loss")
+		wrote(r, -1, .ENOSPC)
+		received(r, 5, .NONE)
+		testing.expect_value(t, r.len, 0)
+		received(r, 0, .NONE)
+		testing.expect(t, !r.open)
+		received(&relays[1 - stream], 0, .NONE)
+		testing.expect(t, delivery_lost(true, &relays), "a failed write was forgotten")
+
+		// A read that fails.
+		relays = unbacked()
+		received(&relays[stream], -1, .EINTR)
+		testing.expect(t, relays[stream].open && !delivery_lost(true, &relays))
+		received(&relays[stream], -1, .EIO)
+		testing.expect(t, !relays[stream].open)
+		testing.expect(t, delivery_lost(true, &relays), "a failed read was forgotten")
+	}
+}
+
+@(test)
+whole_delivery_and_a_closed_reader_lose_nothing :: proc(t: ^testing.T) {
+	relays := unbacked()
+	for &r in relays {
+		received(&r, 10, .NONE)
+		wrote(&r, 10, .NONE)
+		received(&r, 0, .NONE)
+		testing.expect_value(t, r.len, 0)
+	}
+	testing.expect(t, !delivery_lost(true, &relays))
+	// The drain limit counts by itself.
+	testing.expect(t, delivery_lost(false, &relays))
+
+	// The caller closed its reader: later bytes are dropped without a warning.
+	relays = unbacked()
+	received(&relays[0], 10, .NONE)
+	wrote(&relays[0], -1, .EPIPE)
+	received(&relays[0], 7, .NONE)
+	testing.expect(t, relays[0].dead && relays[0].len == 0)
+	testing.expect(t, !delivery_lost(true, &relays))
+}

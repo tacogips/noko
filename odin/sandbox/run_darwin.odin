@@ -78,7 +78,7 @@ group_state :: proc "contextless" (ok: bool, err: posix.Errno) -> Group {
 }
 
 // One stream of the command and the caller's descriptor it goes to.
-@(private = "file")
+@(private)
 Relay :: struct {
 	reader:  posix.FD, // ours, valid only while open
 	sink:    posix.FD, // the caller's
@@ -89,6 +89,7 @@ Relay :: struct {
 	open:    bool,
 	dead:    bool, // the sink failed: read and drop
 	regular: bool, // a file: written without a poll
+	lost:    bool, // output of the command did not reach the caller
 }
 
 @(private = "file")
@@ -175,10 +176,49 @@ close_reader :: proc "contextless" (r: ^Relay) {
 	r.open = false
 }
 
+// EPIPE is the caller closing its reader, which is not reported. Any other
+// failure of the sink loses output.
 @(private = "file")
-sink_failed :: proc "contextless" (r: ^Relay) {
+sink_failed :: proc "contextless" (r: ^Relay, err: posix.Errno) {
+	if err != .EPIPE {r.lost = true}
 	r.dead = true
 	r.off, r.len = 0, 0
+}
+
+// The effect of one write of buffered bytes. err is read only when n < 0.
+@(private)
+wrote :: proc "contextless" (r: ^Relay, n: int, err: posix.Errno) {
+	if n < 0 {
+		if err != .EINTR && err != .EAGAIN {sink_failed(r, err)}
+		return
+	}
+	r.off += n
+	if r.off >= r.len {r.off, r.len = 0, 0}
+}
+
+// The effect of one read of the command's stream. err is read only when n < 0.
+@(private)
+received :: proc "contextless" (r: ^Relay, n: int, err: posix.Errno) {
+	if n < 0 {
+		if err != .EINTR && err != .EAGAIN {
+			r.lost = true
+			close_reader(r)
+		}
+		return
+	}
+	if n == 0 {
+		close_reader(r)
+		return
+	}
+	r.heard = time.tick_now()
+	if !r.dead {r.off, r.len = 0, n}
+}
+
+// Output is lost when the drain ended early or either stream lost bytes,
+// whether or not a buffer still holds any.
+@(private)
+delivery_lost :: proc "contextless" (drained: bool, relays: ^[2]Relay) -> bool {
+	return !drained || relays[0].lost || relays[1].lost
 }
 
 // One write of what is buffered. limit keeps a blocking pipe or terminal from
@@ -187,29 +227,18 @@ sink_failed :: proc "contextless" (r: ^Relay) {
 flush :: proc "contextless" (r: ^Relay, limit: int) {
 	want := min(limit, r.len - r.off)
 	n := posix.write(r.sink, raw_data(r.buf[r.off:]), libc.size_t(want))
-	if n < 0 {
-		err := posix.errno()
-		if err != .EINTR && err != .EAGAIN {sink_failed(r)}
-		return
-	}
-	r.off += int(n)
-	if r.off >= r.len {r.off, r.len = 0, 0}
+	// errno is read directly after the failed call.
+	err: posix.Errno = .NONE
+	if n < 0 {err = posix.errno()}
+	wrote(r, int(n), err)
 }
 
 @(private = "file")
 fill :: proc "contextless" (r: ^Relay) {
 	n := posix.read(r.reader, raw_data(r.buf), libc.size_t(len(r.buf)))
-	if n < 0 {
-		err := posix.errno()
-		if err != .EINTR && err != .EAGAIN {close_reader(r)}
-		return
-	}
-	if n == 0 {
-		close_reader(r)
-		return
-	}
-	r.heard = time.tick_now()
-	if !r.dead {r.off, r.len = 0, int(n)}
+	err: posix.Errno = .NONE
+	if n < 0 {err = posix.errno()}
+	received(r, int(n), err)
 }
 
 // Waits at most wait_ms for any stream and moves what is ready.
@@ -365,7 +394,7 @@ supervise :: proc(plan: ^Plan, pid: libc.int, relays: ^[2]Relay, stop: ^Cancel) 
 			return {outcome = .Not_Stopped}
 		}
 		if m.phase == .Done {
-			result.output_lost = !drained
+			result.output_lost = delivery_lost(drained, relays)
 			break
 		}
 

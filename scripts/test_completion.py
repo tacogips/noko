@@ -4,14 +4,17 @@ usage: test_completion.py EXPECTED EXIT_STATUS   (the whole run output on stdin)
 
 The count alone proves nothing: a quoted line, a cut report or a failed run can
 carry it. A run passes only with exit status 0 and exactly one runner line that
-states the expected count and success. The caller keeps the log.
+states the expected count and success. core:testing writes "1 test ... The test
+was successful." for one test and "N tests ... All tests were successful." for
+any other count, so a line that mixes the forms is not its line. The caller
+keeps the log.
 """
 import re
 import sys
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 MENTION = re.compile(r"Finished \d+ tests?\b")
-VERDICT = re.compile(r"Finished (\d+) tests? in \S+\. (?:All tests were|The test was) successful\.")
+VERDICT = re.compile(r"Finished (?:(1) test in \S+\. The test was|(?!1 )(\d+) tests in \S+\. All tests were) successful\.")
 NEGATIVE = re.compile(r"\b\d+ tests? failed\.|\bAll tests failed\.|\bThe test failed\.|"
                       r"\btests? (?:was|were) left undone")
 
@@ -27,8 +30,9 @@ def problem(output, expected, status):
     verdict = VERDICT.fullmatch(reports[0])
     if not verdict:
         return f"not a successful runner report: {reports[0]!r}"
-    if int(verdict.group(1)) != expected:
-        return f"finished {verdict.group(1)} tests, expected {expected}"
+    finished = verdict.group(1) or verdict.group(2)
+    if int(finished) != expected:
+        return f"finished {finished} tests, expected {expected}"
     if any(NEGATIVE.search(line) for line in lines):
         return "the report contradicts itself"
     return None

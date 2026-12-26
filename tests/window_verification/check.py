@@ -369,6 +369,9 @@ class Plans(unittest.TestCase):
             f'note: "{whole.strip()}"\n', "Finished 11 tests in 1s.\n", "Finished 11 tests\n", whole + whole,
             whole + " 1 test failed.\n", "Finished 11 tests in 1s. 1 test failed.\n",
             "Finished 11 tests in 1s. 1 test was left undone. All tests were successful.\n",
+            "Finished 11 tests in 1s. The test was successful.\n",
+            "Finished 11 test in 1s. All tests were successful.\n",
+            "Finished 11 test in 1s. The test was successful.\n",
             success(10), success(12), "",
         ):
             with self.assertRaisesRegex(runner.Failure, "expected 11 tests once", msg=transcript):

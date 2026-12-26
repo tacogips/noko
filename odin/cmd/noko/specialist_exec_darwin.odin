@@ -477,17 +477,23 @@ specialist_execute :: proc(command: ^cli.Command, cwd, job_root: string) -> int 
 	defer host.close_store(&store)
 	if !flowrun.darwin_arm(nil) {return job_error("cannot install signal handlers")}
 	defer flowrun.darwin_disarm(nil)
-	task_id, _, reason := spec_run(&ctx, &store, nil, command.id, &prepared)
-	if reason != "" {return job_error(reason)}
-	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, `{"dispatchId":`)
-	cli.write_string(&b, command.id)
-	strings.write_string(&b, `,"state":"completed","taskId":`)
-	cli.write_string(&b, task_id)
-	strings.write_string(&b, `,"workingDir":`)
-	cli.write_string(&b, cwd)
-	strings.write_string(&b, "}\n")
-	return job_reply(strings.to_string(b))
+	execution := Spec_Execution{&ctx, &store, &prepared}
+	return spec_execute_once(command.id, cwd, &execution, spec_execution_run, context.temp_allocator)
+}
+
+// lifetime: every pointer is owned by specialist_execute for the one run.
+@(private = "file")
+Spec_Execution :: struct {
+	ctx:      ^Spec_Context,
+	store:    ^host.Store,
+	prepared: ^Spec_Prepared,
+}
+
+@(private = "file")
+spec_execution_run :: proc(ctx: rawptr) -> (task_id, reason: string) {
+	execution := (^Spec_Execution)(ctx)
+	task_id, _, reason = spec_run(execution.ctx, execution.store, nil, execution.ctx.command.id, execution.prepared)
+	return
 }
 
 // http only, a numeric loopback address and an explicit port.

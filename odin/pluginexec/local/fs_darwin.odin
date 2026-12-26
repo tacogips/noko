@@ -4,6 +4,8 @@
 // per-operation arena.
 package pluginexec_local
 
+import "base:runtime"
+import "core:crypto/sha2"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
@@ -54,6 +56,7 @@ Tree_File :: struct {
 	data:       []u8,
 }
 
+// nil when it cannot be allocated, which every system call refuses.
 @(private)
 cstr :: proc(s: string) -> cstring {
 	return strings.clone_to_cstring(s)
@@ -70,7 +73,8 @@ canonical :: proc(path: string) -> (string, bool) {
 	resolved: [posix.PATH_MAX + 1]u8
 	got := posix.realpath(cstr(path), raw_data(resolved[:]))
 	if got == nil {return "", false}
-	return strings.clone(string(got)), true
+	copied, copy_error := strings.clone(string(got))
+	return copied, copy_error == nil
 }
 
 @(private)
@@ -103,10 +107,15 @@ Read_Status :: enum u8 {
 	Unsafe,
 }
 
-// A single-link regular file of the caller that no one else can write.
+// A single-link regular file of the caller that no one else can write. Missing
+// is only said of the whole path: an empty, cut or unterminated one, as a lost
+// allocation leaves behind, is Unsafe.
 @(private)
-read_file :: proc(path: string, limit: int) -> (data: []u8, mode: u32, status: Read_Status) {
-	fd := posix.open(cstr(path), {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
+read_file :: proc(path: string, limit: int, allocator := context.allocator) -> (data: []u8, mode: u32, status: Read_Status) {
+	if path == "" || strings.index_byte(path, 0) >= 0 {return nil, 0, .Unsafe}
+	name, name_error := strings.clone_to_cstring(path, allocator)
+	if name_error != nil || name == nil {return nil, 0, .Unsafe}
+	fd := posix.open(name, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
 	if fd < 0 {return nil, 0, pxl_errno()^ == ENOENT ? .Missing : .Unsafe}
 	defer posix.close(fd)
 	s: posix.stat_t
@@ -116,7 +125,8 @@ read_file :: proc(path: string, limit: int) -> (data: []u8, mode: u32, status: R
 		return nil, 0, .Unsafe
 	}
 	if s.st_size < 0 || int(s.st_size) > limit {return nil, 0, .Unsafe}
-	buf := make([]u8, int(s.st_size) + 1)
+	buf, buf_error := make([]u8, int(s.st_size) + 1, allocator)
+	if buf_error != nil || len(buf) != int(s.st_size) + 1 {return nil, 0, .Unsafe}
 	done := 0
 	for done < len(buf) {
 		// Declared first so the conversion does not type `len` as uint.
@@ -260,14 +270,15 @@ Publication :: enum u8 {
 	Durable,
 }
 
-// Rename inside one directory. The rename is the commit.
+// Rename inside one directory. The rename is the commit. The refusals are only
+// set by a test.
 @(private)
-rename_in :: proc(dir, from, to: string, fault: ^Faults = nil) -> Publication {
+rename_in :: proc(dir, from, to: string, refuse_rename := false, refuse_sync := false) -> Publication {
 	fd := posix.open(cstr(dir), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	if fd < 0 {return .Unpublished}
 	defer posix.close(fd)
-	if (fault != nil && fault.index_rename) || posix.renameat(fd, cstr(from), fd, cstr(to)) != .OK {return .Unpublished}
-	if (fault != nil && fault.index_sync) || posix.fsync(fd) != .OK {return .Visible}
+	if refuse_rename || posix.renameat(fd, cstr(from), fd, cstr(to)) != .OK {return .Unpublished}
+	if refuse_sync || posix.fsync(fd) != .OK {return .Visible}
 	return .Durable
 }
 
@@ -281,13 +292,13 @@ process_name :: proc() -> string {
 // Atomic private replacement of dir/name. Only an Unpublished result leaves the
 // previous file in place. made names the new file unless it is Unpublished.
 @(private)
-replace_file :: proc(dir, name: string, data: []u8, fault: ^Faults = nil, made: ^Object_Id = nil) -> Publication {
+replace_file :: proc(dir, name: string, data: []u8, refuse_rename := false, refuse_sync := false, made: ^Object_Id = nil) -> Publication {
 	staged := strings.concatenate({".", name, ".stage.", process_name()})
 	path := join(dir, staged)
 	_ = posix.unlink(cstr(path))
 	created: Object_Id
 	if !create_file(path, data, 0o600, &created) {return .Unpublished}
-	publication := rename_in(dir, staged, name, fault)
+	publication := rename_in(dir, staged, name, refuse_rename, refuse_sync)
 	if publication == .Unpublished {
 		_ = posix.unlink(cstr(path))
 	} else if made != nil {
@@ -386,26 +397,89 @@ hex_of :: proc(data: []u8) -> string {
 	return strings.clone(reg.digest_hex(data, &out))
 }
 
-// Digest over sorted relative path, permissions, kind, size and content. For one
-// file it equals the registry's single file tree digest.
+// A SHA-256 sum in hex.
 @(private)
-tree_digest :: proc(files: []Tree_File) -> string {
-	sorted := slice.clone(files)
-	slice.sort_by(sorted, proc(a, b: Tree_File) -> bool {return a.path < b.path})
-	bytes := make([dynamic]u8)
-	put_u64 :: proc(out: ^[dynamic]u8, value: u64) {
-		for i in 0 ..< 8 {append(out, u8(value >> uint(8 * (7 - i))))}
-	}
+DIGEST_BYTES :: 64
+
+@(private)
+hash_u64 :: proc(ctx: ^sha2.Context_256, value: u64) {
+	bytes: [8]u8
+	for i in 0 ..< 8 {bytes[i] = u8(value >> uint(8 * (7 - i)))}
+	sha2.update(ctx, bytes[:])
+}
+
+// Digest over sorted relative path, permissions, kind, size and content. For one
+// file it equals the registry's single file tree digest. The frame is hashed as
+// it is walked: only one reference per file is allocated, never the contents.
+@(private)
+tree_digest :: proc(files: []Tree_File, allocator := context.allocator) -> (out: [DIGEST_BYTES]u8, ok: bool) {
+	sorted, error := make([]^Tree_File, len(files), allocator)
+	if error != nil {return}
+	defer delete(sorted, allocator)
+	for &file, i in files {sorted[i] = &file}
+	slice.sort_by(sorted, proc(a, b: ^Tree_File) -> bool {return a.path < b.path})
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
 	for file in sorted {
-		put_u64(&bytes, u64(len(file.path)))
-		append(&bytes, file.path)
+		hash_u64(&ctx, u64(len(file.path)))
+		sha2.update(&ctx, transmute([]u8)file.path)
 		mode: u32 = file.executable ? 0o700 : 0o600
-		append(&bytes, u8(mode >> 24), u8(mode >> 16), u8(mode >> 8), u8(mode))
-		append(&bytes, u8('f'))
-		put_u64(&bytes, u64(len(file.data)))
-		append(&bytes, ..file.data)
+		tag := [5]u8{u8(mode >> 24), u8(mode >> 16), u8(mode >> 8), u8(mode), 'f'}
+		sha2.update(&ctx, tag[:])
+		hash_u64(&ctx, u64(len(file.data)))
+		sha2.update(&ctx, file.data)
 	}
-	return hex_of(bytes[:])
+	sum: [32]u8
+	sha2.final(&ctx, sum[:])
+	digits := "0123456789abcdef"
+	for b, i in sum {
+		out[2 * i] = digits[b >> 4]
+		out[2 * i + 1] = digits[b & 15]
+	}
+	return out, true
+}
+
+// What an install knows about a checked tree before it takes a lock.
+// lifetime: digests and their strings live in the allocator of install_facts.
+@(private)
+Install_Facts :: struct {
+	digests:  []string, // one per manifest executable
+	manifest: [DIGEST_BYTES]u8,
+	tree:     [DIGEST_BYTES]u8, // only when asked for
+}
+
+// Every allocation here is checked. problem is empty on success; nothing on the
+// disk was touched either way.
+@(private)
+install_facts :: proc(files: []Tree_File, manifest: ^px.Manifest, with_tree: bool, allocator: runtime.Allocator) -> (facts: Install_Facts, problem: string) {
+	digests, error := make([]string, len(manifest.executables), allocator)
+	if error != nil {return {}, "out of memory"}
+	for path, i in manifest.executables {
+		for file in files {
+			if file.path == path && file.executable {
+				hex: [DIGEST_BYTES]u8
+				copied, clone_error := strings.clone(reg.digest_hex(file.data, &hex), allocator)
+				if clone_error != nil || len(copied) != DIGEST_BYTES {return {}, "out of memory"}
+				digests[i] = copied
+			}
+		}
+		if digests[i] == "" {return {}, "plugin executable is missing or not executable"}
+	}
+	facts.digests = digests
+	described := false
+	for file in files {
+		if file.path == MANIFEST_NAME {
+			reg.digest_hex(file.data, &facts.manifest)
+			described = true
+		}
+	}
+	if !described {return {}, "plugin manifest is missing"}
+	if with_tree {
+		summed: bool
+		facts.tree, summed = tree_digest(files, allocator)
+		if !summed {return {}, "out of memory"}
+	}
+	return facts, ""
 }
 
 // An advisory lock held until unlock. Waiting is bounded to about ten seconds.

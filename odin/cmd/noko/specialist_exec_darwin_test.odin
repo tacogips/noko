@@ -780,3 +780,86 @@ specialist_preflight_skips_only_a_refused_job :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(work), c.kept)
 	}
 }
+
+@(private = "file")
+Execute_Run :: struct {
+	runs:   int,
+	task:   string,
+	reason: string,
+}
+
+@(private = "file")
+execute_run :: proc(ctx: rawptr) -> (task_id, reason: string) {
+	run := (^Execute_Run)(ctx)
+	run.runs += 1
+	return run.task, run.reason
+}
+
+@(private = "file")
+refusing_sink :: proc(text: string) -> int {
+	(^Reply_Record)(context.user_ptr).writes += 1
+	return 3
+}
+
+// Quotes and newlines double when escaped, so the document grows many times.
+@(private = "file")
+LONG_FIELD := "\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n\"\n"
+
+@(test)
+execute_reply_is_written_whole_or_not_at_all :: proc(t: ^testing.T) {
+	record: Reply_Record
+	context.user_ptr = &record
+
+	healthy := Execute_Run{task = "t\n1"}
+	testing.expect_value(t, spec_execute_once(`d"1`, `/w\x`, &healthy, execute_run, context.allocator, record_reply), 0)
+	testing.expect_value(t, healthy.runs, 1)
+	testing.expect_value(t, record.writes, 1)
+	testing.expect_value(t, string(record.text[:record.size]), `{"dispatchId":"d\"1","state":"completed","taskId":"t\n1","workingDir":"/w\\x"}` + "\n")
+
+	// A sink that fails keeps its status and the work is not repeated.
+	sunk := Execute_Run{task = "t"}
+	record = {}
+	testing.expect_value(t, spec_execute_once("d", "/w", &sunk, execute_run, context.allocator, refusing_sink), 3)
+	testing.expect_value(t, sunk.runs, 1)
+	testing.expect_value(t, record.writes, 1)
+
+	// A failed run writes nothing.
+	failed := Execute_Run{reason = "specialist workflow did not complete: fault"}
+	record = {}
+	testing.expect_value(t, spec_execute_once("d", "/w", &failed, execute_run, context.allocator, record_reply), 1)
+	testing.expect_value(t, record.writes, 0)
+
+	// The first allocation, then every later growth.
+	faults := 0
+	for at := 0; ; at += 1 {
+		fault := Once_Fault{backing = context.allocator, at = at}
+		run := Execute_Run{task = LONG_FIELD}
+		record = {}
+		code := spec_execute_once(LONG_FIELD, LONG_FIELD, &run, execute_run, once_fault(&fault), record_reply)
+		if fault.hits == 0 {break}
+		faults += 1
+		testing.expect_value(t, code, 1)
+		testing.expect_value(t, record.writes, 0)
+		testing.expect_value(t, run.runs, 1)
+	}
+	testing.expect(t, faults > 1, "no late growth was faulted")
+
+	// Growth that drops bytes while every later write succeeds.
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	dropped := 0
+	for skip := 0; ; skip += 1 {
+		fault := Growth_Fault{backing = virtual.arena_allocator(&arena), skip = skip}
+		run := Execute_Run{task = LONG_FIELD}
+		record = {}
+		code := spec_execute_once(LONG_FIELD, LONG_FIELD, &run, execute_run, {growth_fault_proc, &fault}, record_reply)
+		if fault.hits == 0 {break}
+		dropped += 1
+		expect_dropped_growth(t, fault)
+		testing.expect_value(t, code, 1)
+		testing.expect_value(t, record.writes, 0)
+		testing.expect_value(t, run.runs, 1)
+	}
+	testing.expect(t, dropped > 1, "no late growth was dropped")
+}
