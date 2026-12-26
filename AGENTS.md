@@ -72,8 +72,8 @@ checks the seven `.riela/workflows/noko-*` bundles and every generated job.
 
 The owner set these roles on 2026-12-27 for the bundles `noko-completion-plan` and
 `noko-completion-slice`, which finish the migration. They replace the table above
-for these two bundles only. All use medium effort. The two Codex models run with
-`service_tier="ultrafast"`, which the owner asked for by name.
+for these two bundles only. All use medium effort. Only Sol requests
+`service_tier="ultrafast"`. Astra has no workflow speed override.
 
 | Completion role | Agent | Model name |
 | --- | --- | --- |

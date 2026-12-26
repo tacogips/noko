@@ -235,7 +235,7 @@ def check(pkg, workflows=Path(".riela/workflows")):
     print(f"{pkg} workflow roles and audit order verified")
 
 
-COMPLETION_CODEX = ["-c", 'service_tier="ultrafast"']
+SOL_ARGS = ["-c", 'service_tier="ultrafast"']
 COMPLETION = {
     "noko-completion-plan": {"plan": "gpt-6.3-astra"},
     "noko-completion-slice": {"design": "gpt-6.3-astra", "design-review": "claude-opus-5-6",
@@ -266,7 +266,7 @@ def check_completion(label, workflows):
         codex = node["model"].startswith("gpt-")
         key = "codexAdditionalArgs" if codex else "claudeAdditionalArgs"
         require(node["executionBackend"] == ("codex-agent" if codex else "claude-code-agent"), f"{label} {name} backend")
-        require(node["effort"] == "medium" and node[key] == (COMPLETION_CODEX if codex else []),
+        require(node["effort"] == "medium" and node[key] == (SOL_ARGS if node["model"] == "gpt-6.2-sol" else []),
                 f"{label} {name} effort or arguments")
         require(not (FOREIGN_KEYS | (ARG_KEYS - {key})) & set(node), f"{label} {name} carries an override")
         if name.endswith("review"):
