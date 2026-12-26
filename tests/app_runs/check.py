@@ -44,14 +44,52 @@ FOLLOW = "odin/appscreens/timeline/decide/follow.qnt"
 WITNESSES = ["latest_wins_run", "failed_waits_run", "pause_run", "refused_run", "opening_run"]
 
 
+def ticket_of(entry, fields):
+    """The ticket of a queue or answer entry of follow.qnt with exactly these
+    fields and values of their domains, else None."""
+    if type(entry) is not dict or entry.keys() != {"ticket", *fields}:
+        return None
+    if "key" in fields and shell.number(entry["key"]) not in (0, 1, 2):
+        return None
+    if "ok" in fields and type(entry["ok"]) is not bool:
+        return None
+    ticket = shell.number(entry["ticket"])
+    return ticket if ticket > 0 else None
+
+
+def requests(last):
+    """The tickets of (the queue, the answers); None marks an entry that is none."""
+    queue, answers = shell.sequence(last["queue"]), shell.sequence(last["answers"])
+    return ([ticket_of(entry, ("key",)) for entry in queue],
+            [ticket_of(entry, ("ok",)) for entry in answers])
+
+
+def queued_keys(last):
+    """The keys of a queue that requests() accepted whole."""
+    return [shell.number(entry["key"]) for entry in shell.sequence(last["queue"])]
+
+
 def second_request(states):
+    """follow.qnt: a post while a request is open, queued or already answered."""
     last = states[-1]
-    return len(shell.sequence(last["queue"])) + len(shell.sequence(last["answers"])) == 2
+    queued, answered = requests(last)
+    if (last["lastAction"] != "post" or not queued or len(queued + answered) != 2
+            or None in queued + answered):
+        return False
+    # Tickets are issued in order: the open one, answered or at the head of the
+    # queue, and then the one just queued.
+    older = (answered or queued)[0]
+    # While ticket 1 is open nothing was delivered: sent is 0, so no post had key 0.
+    return queued[-1] == older + 1 and (older > 1 or 0 not in queued_keys(last))
 
 
 def posted_before_open(states):
+    """follow.qnt: a post that queued a request before the source was open. It is
+    the first violation, so it is ticket 1, and key 0 is not due before it."""
     last = states[-1]
-    return last["lastAction"] == "post" and last["opened"] is False
+    queued, answered = requests(last)
+    return (last["lastAction"] == "post" and last["opened"] is False
+            and queued == [1] and answered == [] and queued_keys(last) != [0])
 
 
 # rule in follow.qnt -> what replaces it, what that allows, and the trace of it

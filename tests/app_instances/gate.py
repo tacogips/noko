@@ -10,6 +10,7 @@ makes no agent call and every server listens on loopback.
 """
 import contextlib
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -35,12 +36,20 @@ UPDATE = "mutation($i: JSON!) { updateWorkflowInstance(input: $i) }"
 READY_LIMIT = 60
 # The longest readiness record.
 READY_BYTES = 256
+# One whole HTTP exchange, headers and body: at most this many bytes received and
+# this many seconds, however the server splits them.
+REPLY_BYTES = 1 << 20
+REPLY_LIMIT = 60
 
 
 def reposts_answered_key(states):
+    """ask.qnt: with no request open, a detail that is not on screen is asked for
+    again under the key of the last one. A key is stamp * 10 + selection."""
     last = states[-1]
-    return (last["post"] is True and last["ev"]["kind"] == "need"
-            and number(last["ev"]["key"]) == number(last["a"]["asked"]))
+    key = number(last["ev"]["key"])
+    return (key // 10 in (1, 2, 3) and key % 10 in (1, 2) and number(last["a"]["asked"]) == key
+            and last["post"] is True and last["ev"]["kind"] == "need" and last["ev"]["shown"] is False
+            and last["posting"] is True and number(last["a"]["ticket"]) == 0)
 
 
 def require_removed(result, revision):
@@ -107,6 +116,78 @@ def instances_box(directory, name, noko):
     return box, store, definition
 
 
+class TimedReader(io.RawIOBase):
+    """The bytes of one socket against one deadline and one byte budget. A socket
+    timeout alone starts again at every fragment."""
+
+    def __init__(self, sock, deadline, clock):
+        super().__init__()
+        self.sock, self.deadline, self.clock, self.total = sock, deadline, clock, 0
+        self.raw = sock.makefile("rb", buffering=0)
+
+    def readable(self):
+        return True
+
+    def left(self):
+        left = self.deadline - self.clock()
+        require(left > 0, "the reply took too long")
+        return left
+
+    def readinto(self, buffer):
+        self.sock.settimeout(self.left())
+        count = self.raw.readinto(buffer)
+        require(count is not None, "the reply stalled")
+        self.total += count
+        require(self.total <= REPLY_BYTES, "the reply is too long")
+        self.left()
+        return count
+
+    def close(self):
+        self.raw.close()
+        super().close()
+
+
+class TimedSocket:
+    """Stands for the socket of one connection of http.client."""
+
+    def __init__(self, sock, deadline, clock):
+        self.sock, self.deadline, self.clock = sock, deadline, clock
+
+    def sendall(self, data):
+        left = self.deadline - self.clock()
+        require(left > 0, "the request took too long")
+        self.sock.settimeout(left)
+        self.sock.sendall(data)
+
+    def makefile(self, *_):
+        return io.BufferedReader(TimedReader(self.sock, self.deadline, self.clock))
+
+    def close(self):
+        self.sock.close()
+
+
+def exchange(connect, port, method, path, body=None, headers=None, clock=time.monotonic):
+    """One request to a loopback server: (status, the whole reply body), bounded
+    by REPLY_BYTES and REPLY_LIMIT. The response and the connection are closed on
+    every path."""
+    deadline = clock() + REPLY_LIMIT
+    with contextlib.closing(connect("127.0.0.1", port, timeout=REPLY_LIMIT)) as connection:
+        connection.connect()
+        connection.sock = TimedSocket(connection.sock, deadline, clock)
+        connection.request(method, path, body, headers or {})
+        with contextlib.closing(connection.getresponse()) as response:
+            # length: what Content-Length still promises, None without one.
+            require(response.length is None or response.length <= REPLY_BYTES,
+                    f"the reply announces {response.length} bytes")
+            reply = bytearray()
+            while part := response.read1(65536):
+                reply += part
+                require(len(reply) <= REPLY_BYTES, "the reply is too long")
+                require(clock() < deadline, "the reply took too long")
+            require(not response.length, f"the reply was cut {response.length} bytes short")
+            return response.status, bytes(reply)
+
+
 def set_environment(box, noko, store, popen=subprocess.Popen, connect=http.client.HTTPConnection, ready=None):
     """One update through the loopback server of the instance commands."""
     ready = ready or ready_port
@@ -122,12 +203,10 @@ def set_environment(box, noko, store, popen=subprocess.Popen, connect=http.clien
         body = {"query": UPDATE, "variables": {"i": {
             "identity": "nightly", "ifRevision": "1",
             "configuration": {"environmentVariables": {"GATE_NAME": MARKER}}}}}
-        with contextlib.closing(connect("127.0.0.1", port, timeout=READY_LIMIT)) as connection:
-            connection.request("POST", "/graphql", json.dumps(body),
+        status, raw = exchange(connect, port, "POST", "/graphql", json.dumps(body),
                                {"Content-Type": "application/json", "Authorization": "Bearer " + secret})
-            response = connection.getresponse()
-            reply = json.loads(response.read())
-        require(response.status == 200 and not reply.get("errors"), f"update: {response.status} {reply}")
+        reply = json.loads(raw)
+        require(status == 200 and not reply.get("errors"), f"update: {status} {reply}")
         server.communicate(timeout=READY_LIMIT)
         equal(server.returncode, 0, "the instance server")
 
@@ -241,9 +320,9 @@ def serving(box, noko, driver, write, popen=subprocess.Popen, connect=http.clien
                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     with harness.owned_child(server, "noko serve"):
         port = ready(server, b"")
-        with contextlib.closing(connect("127.0.0.1", port, timeout=READY_LIMIT)) as connection:
-            connection.request("GET", "/api/v1/bootstrap")
-            token = json.loads(connection.getresponse().read())["csrfToken"]
+        status, raw = exchange(connect, port, "GET", "/api/v1/bootstrap")
+        require(status == 200, f"bootstrap: status {status}")
+        token = json.loads(raw)["csrfToken"]
         probe = json.loads((box.home / ".noko/serve-web.json").read_bytes())["probe_token"]
         lines, raw = drive(box, driver, "workers")
         for secret in (token, probe):

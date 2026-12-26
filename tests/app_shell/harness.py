@@ -26,20 +26,20 @@ MOST_JOBS = 2
 # The number of tests in each package, stated apart from any output of a run.
 # The rows in mise.toml and harness_test.py must agree with it.
 COUNTS = {
-    "appservice": 17,
-    "appmodel": 10,
+    "appservice": 18,
+    "appmodel": 11,
     "appshell/decide": 8,
     "appshell": 19,
     "appscreens/runs": 23,
-    "appscreens/topics": 31,
+    "appscreens/topics": 32,
     "appscreens/flows/canvas": 10,
-    "appscreens/flows": 28,
+    "appscreens/flows": 29,
     "appscreens/fence": 6,
-    "appscreens/instances": 25,
-    "appscreens/settings": 20,
+    "appscreens/instances": 26,
+    "appscreens/settings": 21,
     "appscreens/timeline/decide": 6,
     "appscreens/timeline/trace": 7,
-    "appscreens/timeline": 26,
+    "appscreens/timeline": 29,
     "appscreens/operations": 17,
 }
 
@@ -254,6 +254,10 @@ def read_summary(stdout, stderr, returncode, name, total, label):
     else:
         check(some is not None and 0 < int(some[1]) < total, f"summary {tail!r}")
         count = int(some[1])
+    # The runner names failures after its summary. A whole record before it
+    # contradicts the report, unlike a diagnostic of a test.
+    early = [line for line in lines[:at] if FAILED_LINE.fullmatch(line)]
+    check(not early, f"failure lines before the summary {early!r}")
     failed = []
     for line in lines[at + 1:]:
         if line.startswith(" - "):
@@ -279,6 +283,21 @@ def failed_tests(directory, label, package, define, run=subprocess.run):
                "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                f"-out:{work / 'tests'}", define]
     return _finish(command, work, label, package, run)
+
+
+def first_run(package, count, directory, command, run=subprocess.run):
+    """The first run of one app package, by the command of its recipe, in the
+    empty folder `directory`. Passes on one complete report of exactly `count`
+    successful tests; both streams are printed whatever happens."""
+    equal(COUNTS.get(package), count, f"the declared number of tests of {package}")
+    r = run(command, cwd=directory, env={**os.environ, "TMPDIR": str(directory)}, capture_output=True,
+            text=True, errors="replace", timeout=PROCESS_LIMIT)
+    sys.stdout.write(r.stdout)
+    sys.stderr.write(r.stderr)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    failed = read_summary(r.stdout, r.stderr, r.returncode, package_name(package), count, package)
+    require(not failed, f"{package}: failed tests {failed}")
 
 
 def kept_tests(binaries, directory, label, package, run=subprocess.run):
@@ -426,3 +445,10 @@ def require_contained(driver, mode, directory, run=subprocess.run):
     r = start("session", f"{scratch}/home")
     require(r.returncode == 0, f"a private HOME: exit {r.returncode} {(r.stdout + r.stderr)[-2000:]!r}")
     return read_objects(r.stdout)
+
+
+if __name__ == "__main__":
+    # usage: harness.py first-run <package> <count> <folder> <command>...
+    mode, package, count, directory, *command = sys.argv[1:]
+    require(mode == "first-run" and command, f"usage: {sys.argv[0]} first-run <package> <count> <folder> <command>...")
+    first_run(package, int(count), directory, command)

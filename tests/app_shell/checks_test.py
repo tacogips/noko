@@ -5,6 +5,7 @@ process is a fake and every output is written by hand.
 usage: checks_test.py
 """
 import fcntl
+import http.client
 import importlib.util
 import io
 import json
@@ -51,24 +52,61 @@ def big(value):
 VIOLATION = b"[violation] Found an issue (12ms at 830 traces/second).\n  x safe\n"
 INVARIANT = b"error: Invariant violated\n"
 
-# predicate -> (a final state that shows the seeded defect, states that do not)
+def request(ticket, key=1):
+    return {"ticket": big(ticket), "key": big(key)}
+
+
+def members(*values):
+    return {"#set": [big(value) for value in values]}
+
+
+def need(key, shown=False):
+    return {"kind": "need", "key": big(key), "shown": shown}
+
+
+def pending(asked, ticket=0):
+    return {"ticket": big(ticket), "asked": big(asked)}
+
+
+# predicate -> (a final state that shows the seeded defect, changes of it that do not)
 DEFECTS = {
     "confirm": (
         shell.sent_before_display,
-        {"bad": True, "sent": True, "ev": {"kind": "confirm"}, "shown": big(0), "c": {"run": big(1)}},
-        [{"bad": False}, {"sent": False}, {"ev": {"kind": "arm"}}, {"shown": big(1)}]),
+        {"bad": True, "sent": True, "ev": {"kind": "confirm", "live": True}, "shown": big(0),
+         "c": {"phase": "Sent", "run": big(1)}, "live": members(1, 2)},
+        [{"bad": False}, {"sent": False}, {"ev": {"kind": "arm", "live": True}},
+         {"ev": {"kind": "confirm", "live": False}}, {"shown": big(1)}, {"live": members(2)},
+         {"c": {"phase": "Armed", "run": big(1)}},
+         # No run is the zero subject, whatever was drawn.
+         {"c": {"phase": "Sent", "run": big(0)}, "shown": big(1), "live": members(0, 1, 2)}]),
     "ask": (
         gate.reposts_answered_key,
-        {"post": True, "ev": {"kind": "need", "key": big(11)}, "a": {"asked": big(11)}},
-        [{"post": False}, {"ev": {"kind": "outcome", "key": big(11)}}, {"a": {"asked": big(0)}}]),
+        {"post": True, "posting": True, "ev": need(11), "a": pending(11)},
+        [{"post": False}, {"posting": False}, {"ev": {**need(11), "kind": "outcome"}}, {"a": pending(0)},
+         {"ev": need(11, shown=True)}, {"a": pending(11, ticket=1)},
+         {"ev": need(0), "a": pending(0)}, {"ev": need(13), "a": pending(13)},
+         {"ev": need(41), "a": pending(41)}]),
     "second request": (
         runs.second_request,
-        {"queue": [{}], "answers": [{}]},
-        [{"answers": []}, {"queue": []}, {"queue": [{}, {}]}]),
+        {"lastAction": "post", "queue": [request(1), request(2, 2)], "answers": []},
+        [{"lastAction": "work"}, {"queue": [request(1)]}, {"queue": [request(1), request(2), request(3)]},
+         {"queue": [request(1), request(1, 2)]}, {"queue": [{}, {}]}, {"queue": [request(1), request(0)]},
+         {"queue": [request(1), request(2, 3)]},
+         # No delivery before ticket 1 is answered: key 0 was never due.
+         {"queue": [request(1), request(2, 0)]}, {"queue": [request(1, 0), request(2, 2)]},
+         {"queue": [request(2, 0)], "answers": [{"ticket": big(1), "ok": False}]},
+         # The open ticket and the new one follow each other.
+         {"queue": [request(2), request(1)]}, {"queue": [request(1), request(3)]},
+         {"queue": [request(1)], "answers": [{"ticket": big(2), "ok": True}]},
+         {"queue": [], "answers": [{"ticket": big(1), "ok": True}, {"ticket": big(2), "ok": True}]},
+         {"queue": [request(2)], "answers": [{"ticket": big(2), "ok": True}]},
+         {"queue": [request(2)], "answers": [{"ticket": big(1), "ok": 1}]}]),
     "post before open": (
         runs.posted_before_open,
-        {"lastAction": "post", "opened": False},
-        [{"opened": True}, {"lastAction": "want"}]),
+        {"lastAction": "post", "opened": False, "queue": [request(1, 1)], "answers": []},
+        [{"opened": True}, {"lastAction": "want"}, {"queue": []}, {"queue": [{}]},
+         {"queue": [request(1, 0)]}, {"queue": [request(2, 1)]},
+         {"queue": [request(1), request(2)]}, {"answers": [{"ticket": big(1), "ok": True}]}]),
 }
 
 
@@ -100,6 +138,20 @@ class Verdict(unittest.TestCase):
                 with self.subTest(name, change=change), self.assertRaises(AssertionError):
                     shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, {**good, **change}), model, shows)
 
+    def test_every_reachable_second_request(self):
+        shows, good, _ = DEFECTS["second request"]
+        for queue, answers in (
+                # Ticket 1 still open, answered or queued: both keys are nonzero.
+                ([request(2, 2)], [{"ticket": big(1), "ok": False}]),
+                ([request(1, 2), request(2, 1)], []),
+                # After a delivery key 0, the pause, can be due.
+                ([request(2, 0), request(3, 0)], []),
+                ([request(3, 0)], [{"ticket": big(2), "ok": False}])):
+            model = self.model()
+            state = {**good, "queue": queue, "answers": answers}
+            with self.subTest(queue=queue, answers=answers):
+                shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, state), model, shows)
+
     def test_every_other_end_is_refused(self):
         shows, good, _ = DEFECTS["post before open"]
         ok = b"[ok] No violation found (12ms at 830 traces/second).\n"
@@ -127,6 +179,7 @@ class Verdict(unittest.TestCase):
                 ("a fraction for a bigint", "confirm", {"shown": {"#bigint": "1.5"}}),
                 ("a number in a bigint", "confirm", {"shown": {"#bigint": 0}}),
                 ("a two-character queue", "second request", {"queue": "ab", "answers": []}),
+                ("live runs that are no set", "confirm", {"live": [big(1)]}),
                 ("answers that are no list", "second request", {"queue": [{}], "answers": {"a": 1}})):
             shows, good, _ = DEFECTS[name]
             model = self.model()
@@ -849,7 +902,11 @@ class Connection:
     """fails: where the request breaks, at the answer or at its decoding."""
 
     def __init__(self, fails):
-        self.fails, self.closed = fails, 0
+        self.fails, self.closed, self.answered = fails, 0, []
+        self.sock = None
+
+    def connect(self):
+        self.sock = SimpleNamespace()
 
     def request(self, *args):
         pass
@@ -857,10 +914,125 @@ class Connection:
     def getresponse(self):
         if self.fails == "answer":
             raise ConnectionResetError("answer lost")
-        return SimpleNamespace(status=200, read=lambda: b"not JSON")
+        parts = [b"not JSON", b""]
+        response = SimpleNamespace(status=200, length=None, read1=lambda n: parts.pop(0), closed=0)
+        response.close = lambda: setattr(response, "closed", response.closed + 1)
+        self.answered.append(response)
+        return response
 
     def close(self):
         self.closed += 1
+
+
+class Wire:
+    """The server's side of one connection as its socket shows it: each part of
+    the reply arrives `every` seconds after the one before."""
+
+    def __init__(self, clock, parts, every=0.0):
+        self.clock, self.parts, self.every = clock, iter(parts), every
+        self.sent, self.timeouts, self.closed, self.reader = b"", [], 0, None
+
+    def settimeout(self, seconds):
+        self.timeouts.append(seconds)
+
+    def sendall(self, data):
+        self.sent += data
+
+    def makefile(self, mode, buffering=None):
+        wire = self
+
+        class Raw(io.RawIOBase):
+            held = b""
+
+            def readable(self):
+                return True
+
+            def readinto(self, buffer):
+                if not self.held:
+                    self.held = next(wire.parts, b"")
+                    wire.clock.now += wire.every
+                count = min(len(buffer), len(self.held))
+                buffer[:count], self.held = self.held[:count], self.held[count:]
+                return count
+
+        self.reader = Raw()
+        return self.reader
+
+    def close(self):
+        self.closed += 1
+
+
+class Replies(unittest.TestCase):
+    """gate.exchange over the real parser of http.client and a fake socket."""
+
+    def exchange(self, parts, every=0.0):
+        clock = Clock()
+        wire, made = Wire(clock, parts, every), []
+
+        class Faked(http.client.HTTPConnection):
+            def connect(self):
+                self.sock = wire
+
+            def close(self):
+                made.append("closed")
+                super().close()
+
+        try:
+            return wire, made, gate.exchange(Faked, 1, "GET", "/x", clock=clock)
+        except BaseException as error:
+            error.wire, error.made = wire, made
+            raise
+
+    def test_a_split_reply(self):
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n"
+        reply = head + b"abcdef"
+        parts = [reply[i:i + 1] for i in range(len(reply))]
+        wire, made, got = self.exchange(parts, every=0.5)
+        self.assertEqual(got, (200, b"abcdef"))
+        self.assertTrue(wire.sent.startswith(b"GET /x HTTP/1.1\r\n"))
+        # Each read waits at most for what is left of the one deadline.
+        self.assertTrue(all(0 < seconds <= gate.REPLY_LIMIT for seconds in wire.timeouts))
+        self.assertEqual(wire.timeouts[-1], min(wire.timeouts))
+        self.assertTrue(wire.reader.closed)
+        self.assertTrue(made)
+
+    def test_refused_replies(self):
+        head = b"HTTP/1.1 200 OK\r\n"
+        long = gate.REPLY_BYTES + 1
+        for what, parts, every, say in (
+                ("an excessive length", [head + b"Content-Length: %d\r\n\r\n" % long], 0.0, "announces"),
+                ("a streamed overflow", [head + b"Connection: close\r\n\r\n"] + [b"x" * 65536] * 17, 0.0,
+                 "too long"),
+                ("a chunked overflow", [head + b"Transfer-Encoding: chunked\r\n\r\n"]
+                 + [b"10000\r\n" + b"x" * 65536 + b"\r\n"] * 17, 0.0, "too long"),
+                ("endless headers", [head] + [b"X: " + b"y" * 60000 + b"\r\n"] * 40, 0.0, "too long"),
+                # A fragment a second never meets the inactivity timeout.
+                ("a slow body", [head + b"Content-Length: 1000\r\n\r\n"] + [b"x"] * 1000, 1.0, "took too long"),
+                ("slow headers", [head] + [b"x"] * 1000, 1.0, "took too long"),
+                ("a cut body", [head + b"Content-Length: 9\r\n\r\nabc"], 0.0, "cut")):
+            with self.subTest(what), self.assertRaisesRegex(AssertionError, say) as caught:
+                self.exchange(parts, every)
+            self.assertTrue(caught.exception.made, "the connection was not closed")
+            self.assertTrue(caught.exception.wire.closed, "the socket was not closed")
+
+    def test_a_failed_exchange_collects_the_server(self):
+        base = Path(tempfile.mkdtemp())
+        box = SimpleNamespace(env=dict, base=base, home=base)
+        clock = Clock()
+        wire = Wire(clock, [b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % (gate.REPLY_BYTES + 1)])
+
+        class Faked(http.client.HTTPConnection):
+            def connect(self):
+                self.sock = wire
+
+        for call in (lambda **hooks: gate.set_environment(box, "noko", base, **hooks),
+                     lambda **hooks: gate.serving(box, "noko", "driver", False, **hooks)):
+            child = Piped(self)
+            wire.parts = iter([b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % (gate.REPLY_BYTES + 1)])
+            with self.assertRaisesRegex(AssertionError, "announces"):
+                call(popen=lambda *a, **k: child, connect=Faked, ready=lambda process, path: 1)
+            self.assertEqual((child.kills, child.waits), (1, 1))
+            self.assertTrue(child.stdout.closed and child.stderr.closed)
 
 
 class Servers(unittest.TestCase):
@@ -882,6 +1054,8 @@ class Servers(unittest.TestCase):
                         call(popen=lambda *a, **k: child, connect=lambda *a, **k: connection,
                              ready=lambda process, path: 1)
                     self.assertEqual(connection.closed, 1)
+                    self.assertEqual([response.closed for response in connection.answered],
+                                     [1] * len(connection.answered))
                     self.assertEqual((child.kills, child.waits), (1, 1))
                     self.assertTrue(child.stdout.closed and child.stderr.closed)
                     if refuses or stuck:

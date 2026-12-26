@@ -708,7 +708,7 @@ clean run before and after.
 | --- | --- | --- |
 | `FLOWCANVAS_MUTANT=first_layer` | the first input decides the layer | `longest_path`, `layers_match_scan`, `loops_go_back` |
 | `FLOWCANVAS_MUTANT=frame_free` | the map frame is not moved left | `map_frame_values` |
-| `FLOWS_SCREEN_MUTANT=reread` | stamps are ignored, every part is read again | `first_read_in_parts`, `unchanged_costs_nothing`, `stamp_reads_one_part`, `failure_keeps_rows` |
+| `FLOWS_SCREEN_MUTANT=reread` | stamps are ignored, every part is read again | `first_read_in_parts`, `unchanged_costs_nothing`, `stamp_reads_one_part`, `failure_keeps_rows`, `probe_errors_keep_rows` |
 | `FLOWS_SCREEN_MUTANT=blind_install` | no second search | `install_checks_offer` |
 
 Trace each mutant by hand while writing. If it must fail another test too, correct
@@ -739,12 +739,10 @@ if grep -nwE 'sorry|admit|native_decide|unsafe|partial|^axiom' "$proof"; then ec
 python -B tests/app_workflows/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/flows/canvas:10 appscreens/flows:15; do
+  for row in appscreens/flows/canvas:10 appscreens/flows:29; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
   done
   odin build tests/app_workflows/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,flows_screen,flowcanvas -o:"$mode" -out:"$d/$mode/noko-app"

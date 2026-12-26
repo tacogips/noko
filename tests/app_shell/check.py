@@ -165,6 +165,12 @@ def sequence(value):
     return value
 
 
+def members(value):
+    """The integers of a set of an ITF trace."""
+    require(type(value) is dict and value.keys() == {"#set"}, f"not a set of a trace: {value!r}")
+    return {number(item) for item in sequence(value["#set"])}
+
+
 def violated(result, trace, model, shows):
     """The one accepted end of a run of a seeded model: exit 1, on both streams
     together only the verdict that says violation (stdout) and the error that
@@ -199,9 +205,13 @@ def seeded(directory, model, shows, run=None):
 
 
 def sent_before_display(states):
+    """confirm.qnt: a confirmation sent the cancel of a live run whose prompt was
+    not the one drawn."""
     last = states[-1]
+    run = number(last["c"]["run"])
     return (last["bad"] is True and last["sent"] is True and last["ev"]["kind"] == "confirm"
-            and number(last["shown"]) != number(last["c"]["run"]))
+            and last["ev"]["live"] is True and last["c"]["phase"] == "Sent" and run in (1, 2)
+            and run in members(last["live"]) and number(last["shown"]) != run)
 
 
 def model(confirm_replay, feed_replay, directory):

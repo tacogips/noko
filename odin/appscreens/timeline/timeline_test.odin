@@ -5,6 +5,7 @@ package timeline_screen
 import "core:crypto/sha2"
 import "core:mem"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 
 import appmodel "../../appmodel"
@@ -13,6 +14,7 @@ import fr "../../flowrun"
 import runhost "../../runhost"
 import rs "../../runstate"
 import runstore "../../runstore"
+import timelinefixture "../../../tests/app_runs/timelinefixture"
 
 // ---- a store in memory -------------------------------------------------------
 
@@ -363,12 +365,12 @@ failed_read_keeps_data :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(first.data.events), 6)
 	run.stamp, run.reason, run.partial = 1, .Corrupt, 3
 	got := fake_read(r)
-	testing.expect_value(t, got.status, appmodel.Read_Status.Failed)
+	testing.expect_value(t, got.status, appmodel.Read_Status.Damaged)
 	testing.expect_value(t, problem_of(&got.problem), "The journal of run 1 is damaged.")
 	testing.expect(t, got.data == nil)
 	testing.expect_value(t, f.journals, 2)
 	// The same damaged bytes are not read again.
-	testing.expect_value(t, fake_read(r).status, appmodel.Read_Status.Failed)
+	testing.expect_value(t, fake_read(r).status, appmodel.Read_Status.Damaged)
 	testing.expect_value(t, f.journals, 2)
 	run.stamp, run.reason = 2, .None
 	good := fake_read(r)
@@ -746,4 +748,203 @@ open_fails_cleanly :: proc(t: ^testing.T) {
 		testing.expect(t, r == nil)
 	}
 	testing.expect(t, opened)
+}
+
+// A journal repaired in place keeps its stamp: only a refresh reads it again,
+// once, and a still damaged one stays unread until the next refresh.
+@(test)
+refresh_rereads_damage :: proc(t: ^testing.T) {
+	f: Fake
+	defer fake_done(&f)
+	run := fake_history(&f, 1, "answer")
+	if !testing.expect(t, run != nil) {return}
+	r := fake_opened(t, &f)
+	if r == nil {return}
+	defer reader_close(r)
+	fake_show(t, r, 1, 0)
+	testing.expect_value(t, fake_read(r).status, appmodel.Read_Status.Published)
+	run.stamp, run.reason = 1, .Corrupt
+	testing.expect_value(t, fake_read(r).status, appmodel.Read_Status.Damaged)
+	testing.expect_value(t, f.journals, 2)
+	// Still damaged: a refresh reads once, a poll does not.
+	testing.expect_value(t, fake_read(r, full = true).status, appmodel.Read_Status.Damaged)
+	testing.expect_value(t, fake_read(r).status, appmodel.Read_Status.Damaged)
+	testing.expect_value(t, f.journals, 3)
+	run.reason = .None // the stamp is unchanged
+	testing.expect_value(t, fake_read(r).status, appmodel.Read_Status.Damaged)
+	testing.expect_value(t, f.journals, 3)
+	repaired := fake_read(r, full = true)
+	testing.expect_value(t, repaired.status, appmodel.Read_Status.Published)
+	if testing.expect(t, repaired.data != nil) {testing.expect_value(t, len(repaired.data.events), 6)}
+	testing.expect_value(t, f.journals, 4)
+	testing.expect_value(t, fake_read(r).status, appmodel.Read_Status.Unchanged)
+	testing.expect_value(t, f.journals, 4)
+
+	// A refresh that meets a busy journal is still owed to the next poll.
+	run.stamp, run.reason = 2, .Corrupt
+	testing.expect_value(t, fake_read(r).status, appmodel.Read_Status.Damaged)
+	run.reason = .Busy
+	testing.expect_value(t, fake_read(r, full = true).status, appmodel.Read_Status.Unchanged)
+	run.reason = .None
+	testing.expect_value(t, fake_read(r).status, appmodel.Read_Status.Published)
+	testing.expect_value(t, f.journals, 7)
+
+	// A journal that cannot be read is no diagnosis: the feed keeps the refresh.
+	run.reason = .IO
+	testing.expect_value(t, fake_read(r, full = true).status, appmodel.Read_Status.Failed)
+}
+
+// ---- the native store --------------------------------------------------------
+
+// The releases and reads of the native store over real files. Every release is
+// made; the `refuse`th is reported as failed.
+@(private = "file")
+Watched :: struct {
+	closes, refuse, failures: int,
+	// The reads of one file: `early` EINTR, `prefix` bytes, `interrupts` EINTR,
+	// then the rest.
+	early, prefix, interrupts: int,
+	scripted:           bool,
+	taken:              int, // bytes read from the file
+}
+
+@(private = "file")
+watched_close :: proc(user: rawptr, fd: i32) -> bool {
+	w := (^Watched)(user)
+	w.closes += 1
+	if posix.close(posix.FD(fd)) != .OK {w.failures += 1}
+	return w.closes != w.refuse
+}
+
+@(private = "file")
+watched_read :: proc(user: rawptr, fd: i32, buf: []u8) -> (int, posix.Errno) {
+	w := (^Watched)(user)
+	part := buf
+	if w.scripted {
+		if w.early > 0 {
+			w.early -= 1
+			return -1, .EINTR
+		}
+		if w.taken < w.prefix {
+			part = buf[:min(len(buf), w.prefix - w.taken)]
+		} else if w.interrupts > 0 {
+			w.interrupts -= 1
+			return -1, .EINTR
+		}
+	}
+	n, error := native_read(nil, fd, part)
+	if n > 0 {w.taken += n}
+	return n, error
+}
+
+@(private = "file")
+SOURCE_TEXT :: "prefix-suffix"
+
+@(test)
+interrupted_reads_are_bounded :: proc(t: ^testing.T) {
+	files: timelinefixture.Home
+	if !testing.expect(t, timelinefixture.make_home(&files, SOURCE_TEXT), "no private home with run 1 below TMPDIR") {return}
+	home := timelinefixture.home_path(&files) // lifetime: borrowed from files, for the whole case
+	w: Watched
+	calls := Calls{user = &w, close = watched_close, read = watched_read}
+	store := native_store()
+	store.user = &calls
+	buf: [64]u8
+	// The whole budget twice, with bytes between: progress starts it again.
+	for interrupts in ([?]int{1, MAX_INTERRUPTS}) {
+		w = {scripted = true, early = interrupts, prefix = 6, interrupts = interrupts}
+		n, state := store.file(store.user, home, 1, "source", buf[:])
+		testing.expect_value(t, state, File_State.Read)
+		testing.expect_value(t, string(buf[:n]), SOURCE_TEXT)
+		testing.expect_value(t, w.early + w.interrupts, 0)
+		testing.expect_value(t, w.failures, 0)
+	}
+	w = {scripted = true, prefix = 6, interrupts = MAX_INTERRUPTS + 1}
+	n, state := store.file(store.user, home, 1, "source", buf[:])
+	testing.expect_value(t, state, File_State.Failed)
+	testing.expect_value(t, n, 0)
+	// The call that would have brought the rest was never made.
+	testing.expect_value(t, w.taken, 6)
+	testing.expect_value(t, w.failures, 0)
+}
+
+@(test)
+refused_closes_give_nothing :: proc(t: ^testing.T) {
+	files: timelinefixture.Home
+	if !testing.expect(t, timelinefixture.make_home(&files, SOURCE_TEXT), "no private home with run 1 below TMPDIR") {return}
+	home := timelinefixture.home_path(&files) // lifetime: borrowed from files, for the whole case
+	w: Watched
+	calls := Calls{user = &w, close = watched_close, read = watched_read}
+	store := native_store()
+	store.user = &calls
+	nothing :: proc(ctx: rawptr, revision: u64, digest: runstore.Digest, record: ^rs.Record) {}
+	buf: [64]u8
+
+	// attempts[i]: the releases tried when the release i + 1 is refused, one for
+	// each descriptor that was opened.
+	stamp_attempts := [?]int{2, 3, 3}
+	journal_attempts := [?]int{2, 2}
+	file_attempts := [?]int{2, 4, 4, 4}
+	for attempts, i in stamp_attempts {
+		w = {refuse = i + 1}
+		stamp, state := store.stamp(store.user, home, 1)
+		testing.expect_value(t, state, File_State.Failed)
+		testing.expect_value(t, stamp, Stamp{})
+		testing.expect_value(t, w.closes, attempts)
+		testing.expect_value(t, w.failures, 0)
+	}
+	for attempts, i in journal_attempts {
+		w = {refuse = i + 1}
+		header, reason := store.journal(store.user, home, 1, nothing, nil)
+		testing.expect_value(t, reason, runstore.Reason.IO)
+		testing.expect(t, header == rs.Header{})
+		testing.expect_value(t, w.closes, attempts)
+		testing.expect_value(t, w.failures, 0)
+	}
+	for attempts, i in file_attempts {
+		w = {refuse = i + 1}
+		n, state := store.file(store.user, home, 1, "source", buf[:])
+		testing.expect_value(t, state, File_State.Failed)
+		testing.expect_value(t, n, 0)
+		testing.expect_value(t, w.closes, attempts)
+		testing.expect_value(t, w.failures, 0)
+	}
+
+	// Clean again, with one release for each descriptor.
+	w = {}
+	_, stamped := store.stamp(store.user, home, 1)
+	testing.expect_value(t, stamped, File_State.Read)
+	testing.expect_value(t, w.closes, len(stamp_attempts))
+	testing.expect_value(t, w.failures, 0)
+	w = {}
+	header, reason := store.journal(store.user, home, 1, nothing, nil)
+	testing.expect_value(t, reason, runstore.Reason.None)
+	testing.expect_value(t, header.identity.run_id, u64(1))
+	testing.expect_value(t, w.closes, len(journal_attempts))
+	testing.expect_value(t, w.failures, 0)
+	w = {}
+	n, state := store.file(store.user, home, 1, "source", buf[:])
+	testing.expect_value(t, state, File_State.Read)
+	testing.expect_value(t, string(buf[:n]), SOURCE_TEXT)
+	testing.expect_value(t, w.closes, len(file_attempts))
+	testing.expect_value(t, w.failures, 0)
+
+	// The reader commits nothing over a refused release: the stamp's three come
+	// first, then the journal's two.
+	r, ok := reader_open(store, home, context.allocator)
+	if !testing.expect(t, ok) {return}
+	defer reader_close(r)
+	fake_show(t, r, 1, 0)
+	w = {}
+	testing.expect_value(t, fake_read(r).status, appmodel.Read_Status.Published)
+	kept := r.kept
+	for refuse in 1 ..= 5 {
+		w = {refuse = refuse}
+		testing.expect_value(t, fake_read(r, full = true).status, appmodel.Read_Status.Failed)
+		testing.expect_value(t, r.kept, kept)
+		testing.expect_value(t, w.failures, 0)
+	}
+	w = {}
+	testing.expect_value(t, fake_read(r, full = true).status, appmodel.Read_Status.Published)
+	testing.expect_value(t, w.failures, 0)
 }

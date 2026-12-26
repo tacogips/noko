@@ -150,7 +150,8 @@ cannot_read :: proc(problem: ^appmodel.Problem, run: u64) -> appmodel.Read_Statu
 
 @(private)
 damaged :: proc(problem: ^appmodel.Problem, run: u64) -> appmodel.Read_Status {
-	return failed_run(problem, "The journal of run %d is damaged.", run)
+	_ = failed_run(problem, "The journal of run %d is damaged.", run)
+	return .Damaged
 }
 
 // Offset of the clock while the run is open, never before the last record. A
@@ -381,6 +382,9 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 	when MUTANT == "reread" {
 		reread = true
 	}
+	// A refresh looks once more: a repair can keep the stamp. A read that does not
+	// finish, by a race or a stop, is still owed to the next poll.
+	if full && r.damaged_run == run {r.damaged_run, r.has = 0, false}
 	// The same bytes cannot become good, so they are not read again.
 	if r.damaged_run == run && r.damaged_stamp == stamp {return damaged(problem, run)}
 	need := full || reread || !r.has || r.kept_run != run || r.kept_stamp != stamp

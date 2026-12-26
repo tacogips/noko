@@ -925,12 +925,10 @@ python -B tests/app_shell/check.py source
 python -B tests/app_instances/webhost_client_test.py
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/fence:6 appscreens/instances:24 appscreens/settings:20; do
+  for row in appscreens/fence:6 appscreens/instances:26 appscreens/settings:21; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
   done
   # The four workers client tests of odin/webhost: built once, selected at run time.
   python -B tests/app_instances/webhost_client.py "$d/$mode" "$mode"

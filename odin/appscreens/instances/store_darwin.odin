@@ -33,7 +33,7 @@ folder_path :: proc(buf: []u8, home, suffix: string) -> (string, bool) {
 
 @(private = "file")
 observe_profile :: proc(user: rawptr, home: string, out: ^screenprofiles.Observed) {
-	screenprofiles.observe(home, out)
+	screenprofiles.observe(home, out, screenprofiles.release_of(user))
 }
 
 @(private = "file")
@@ -47,7 +47,9 @@ place :: proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place,
 	fd, status, why := approot.open_explained(home, .App, false)
 	switch status {
 	case .Ready:
-		_ = posix.close(posix.FD(fd))
+		if !screenprofiles.release_folder(screenprofiles.release_of(user), fd) {
+			return refuse(problem, "The instances folder could not be closed.")
+		}
 	case .Absent:
 		return .Absent, {}
 	case .No_Home:

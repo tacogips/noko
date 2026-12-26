@@ -787,9 +787,7 @@ python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
   fixture=$(mktemp -d "$d/$mode/topics.XXXXXXXX")
-  out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/appscreens/topics" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/appscreens-topics-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
-  echo "$out"
-  echo "$out" | grep -Eq "Finished 21 tests"
+  python -B tests/app_shell/harness.py first-run appscreens/topics 32 "$fixture" odin test "$root/odin/appscreens/topics" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/appscreens-topics-tests" -keep-executable
   odin build tests/app_topics/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,topics_screen,delegatestore -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_topics/check.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"

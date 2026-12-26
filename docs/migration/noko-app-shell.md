@@ -994,12 +994,10 @@ python -B tests/app_shell/harness_test.py
 python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appservice:11 appmodel:10 appshell/decide:8 appshell:16 appscreens/runs:17; do
+  for row in appservice:18 appmodel:11 appshell/decide:8 appshell:19 appscreens/runs:23; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
   done
   odin build tests/app_shell/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen -o:"$mode" -out:"$d/$mode/noko-app"

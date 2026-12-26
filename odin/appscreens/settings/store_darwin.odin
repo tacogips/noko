@@ -16,7 +16,7 @@ import screenprofiles "../profiles"
 
 @(private = "file")
 observe :: proc(user: rawptr, home: string, out: ^screenprofiles.Observed) {
-	screenprofiles.observe(home, out)
+	screenprofiles.observe(home, out, screenprofiles.release_of(user))
 }
 
 @(private = "file")

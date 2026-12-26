@@ -292,6 +292,51 @@ health_transitions :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.health[0].acted, last)
 }
 
+// A diagnosis of damaged data ends the refresh that found it and keeps the
+// failed health; a failure that could pass keeps the refresh owed.
+@(test)
+damage_ends_a_refresh :: proc(t: ^testing.T) {
+	Damage :: struct {
+		status:    Read_Status,
+		asked:     int,
+		refreshes: int, // reads that were told to read in full
+	}
+	read :: proc(state: rawptr, full: bool, stop: ^appservice.Signal, draft: ^Draft, problem: ^Problem) -> Read_Status {
+		d := (^Damage)(state)
+		d.asked += 1
+		if full {d.refreshes += 1}
+		problem_set(problem, "damaged")
+		return d.status
+	}
+	// Set before the hub opens the source, and used by this test alone.
+	@(static) damage: Damage
+	damage = {status = .Damaged}
+	open :: proc(env: Env, a: mem.Allocator) -> (rawptr, bool) {return &damage, true}
+	close :: proc(state: rawptr) {}
+	h, ok := hub_create({}, []Source{{id = "a", open = open, read = read, close = close, visible_ms = 100, hidden_ms = 100}}, context.allocator)
+	if !testing.expect(t, ok) {return}
+	defer hub_destroy(h)
+	m := Model{hub = h}
+	defer model_destroy(&m)
+	w: Worker
+	signal: appservice.Signal
+	for refresh in 1 ..= 2 {
+		w.full += {0}
+		read_section(&w, h, 0, &signal)
+		testing.expect(t, !(0 in w.full), "the refresh stayed owed")
+		for _ in 0 ..< 3 {read_section(&w, h, 0, &signal)}
+		testing.expect_value(t, damage.refreshes, refresh)
+		testing.expect_value(t, damage.asked, 4 * refresh)
+		model_take(&m)
+		testing.expect(t, m.health[0].failed)
+		testing.expect_value(t, problem_text(&m.health[0].problem), "damaged")
+	}
+	damage.status = .Failed
+	w.full += {0}
+	read_section(&w, h, 0, &signal)
+	testing.expect(t, 0 in w.full)
+}
+
 @(test)
 room :: proc(t: ^testing.T) {
 	h, ok := hub_create({}, []Source{source("a")}, context.allocator)

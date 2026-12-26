@@ -801,6 +801,29 @@ Faults :: struct {
 	swap_on_open:  int, // after this open returned
 	swap_on_stat:  int, // before this status is read
 	path, healthy: string,
+	// Releases: each is made for real and then reported as refused.
+	closes, unlocks: int,
+	fail_close:      int, // from 1; 0 none
+	fail_unlock:     bool,
+}
+
+@(private = "file")
+fault_unlock :: proc(user: rawptr, fd: posix.FD) -> bool {
+	f := (^Faults)(user)
+	f.unlocks += 1
+	return native_unlock(nil, fd) && !f.fail_unlock
+}
+
+@(private = "file")
+fault_close :: proc(user: rawptr, fd: posix.FD) -> bool {
+	f := (^Faults)(user)
+	f.closes += 1
+	return native_close(nil, fd) && f.closes != f.fail_close
+}
+
+@(private = "file")
+faulty_files :: proc(f: ^Faults) -> Log_Files {
+	return {user = f, open = fault_open, status = fault_status, unlock = fault_unlock, close = fault_close}
 }
 
 @(private = "file")
@@ -831,7 +854,7 @@ write_faulty :: proc(t: ^testing.T, dir: string, f: ^Faults) -> bool {
 	if !testing.expect(t, ok) {return false}
 	defer posix.close(logs)
 	line := "line\n"
-	return write_line(logs, transmute([]u8)line, {user = f, open = fault_open, status = fault_status})
+	return write_line(logs, transmute([]u8)line, faulty_files(f))
 }
 
 @(private = "file")
@@ -888,6 +911,58 @@ rotation :: proc(t: ^testing.T) {
 	testing.expect(t, !write_faulty(t, swapped, &replaced))
 	testing.expect_value(t, text_of(t, big), "new\n")
 	testing.expect(t, !exists(fmt.tprintf("%s/supervisor.jsonl.1", swapped)))
+}
+
+// A refused release of the lock or of the data file is one failure of the
+// event, whose line is written once, and nothing is released twice. A refused
+// close before a rotation renames nothing.
+@(test)
+refused_releases :: proc(t: ^testing.T) {
+	Case :: struct {
+		fail_close:  int,
+		fail_unlock: bool,
+		failures:    u64,
+	}
+	// The data file is closed first, then the lock.
+	cases := [?]Case{{}, {fail_unlock = true, failures = 1}, {fail_close = 2, failures = 1},
+		{fail_close = 2, fail_unlock = true, failures = 1}, {fail_close = 1, failures = 1}}
+	for c, i in cases {
+		dir, made := folder(fmt.tprintf("release%d", i))
+		if !testing.expect(t, made) {return}
+		defer erase(dir)
+		logs, ok := log_fd(dir)
+		if !testing.expect(t, ok) {return}
+		s, opened := open(logs, {1, 4}, context.allocator) // owns logs
+		if !testing.expect(t, opened) {return}
+		defer testing.expect(t, shutdown(s, 10_000))
+		faults := Faults{fail_close = c.fail_close, fail_unlock = c.fail_unlock}
+		log_event(s, "feed", "started", "", LOG_LOCK_MS, faulty_files(&faults))
+		testing.expectf(t, log_failures(s) == c.failures, "case %d: %d failures", i, log_failures(s))
+		testing.expect_value(t, faults.closes, 2)
+		testing.expect_value(t, faults.unlocks, 1)
+		testing.expect_value(t, text_of(t, fmt.tprintf("%s/supervisor.jsonl", dir)), `{"detail":null,"event":"started","name":"feed"}` + "\n")
+		// The lock is free again, whatever was reported.
+		log_event(s, "feed", "exited", "", LOG_LOCK_MS)
+		testing.expect_value(t, log_failures(s), c.failures)
+	}
+
+	dir, made := folder("release-rotate")
+	if !testing.expect(t, made) {return}
+	defer erase(dir)
+	path := fmt.tprintf("%s/supervisor.jsonl", dir)
+	backup := fmt.tprintf("%s/supervisor.jsonl.1", dir)
+	write_file(t, path, "full\n", 0o600, MAX_LOG_BYTES + 1)
+	write_file(t, backup, "backup\n", 0o600)
+	faults := Faults{fail_close = 1}
+	testing.expect(t, !write_faulty(t, dir, &faults))
+	testing.expect_value(t, faults.closes, 1)
+	testing.expect_value(t, text_of(t, backup), "backup\n")
+	testing.expect(t, strings.has_prefix(text_of(t, path), "full\n"))
+	again: Faults
+	testing.expect(t, write_faulty(t, dir, &again))
+	testing.expect_value(t, again.closes, 2)
+	testing.expect_value(t, text_of(t, path), "line\n")
+	testing.expect(t, strings.has_prefix(text_of(t, backup), "full\n"))
 }
 
 @(test)

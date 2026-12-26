@@ -8,7 +8,9 @@
 package main
 
 import "core:fmt"
+import "core:mem"
 import "core:os"
+import "core:strings"
 import "core:sys/posix"
 import "core:time"
 
@@ -58,31 +60,65 @@ nap :: proc(user: rawptr, wait_ms: int) -> bool {
 	return true
 }
 
+// Refuses the request for a name with index `at`, once, and grants every other
+// one. asked counts them all.
+Denial :: struct {
+	backing:   mem.Allocator, // lifetime: the draft's, set by publish
+	at, asked: int,
+}
+
+// lifetime: d outlives the returned allocator.
+denying :: proc(d: ^Denial) -> mem.Allocator {
+	return {procedure = denying_proc, data = d}
+}
+
+denying_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	d := (^Denial)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		d.asked += 1
+		if d.asked - 1 == d.at {return nil, .Out_Of_Memory}
+	}
+	return d.backing.procedure(d.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// The id of topic number, formatted here and copied into a: whole or none.
+topic_label :: proc(a: mem.Allocator, number: int) -> (string, bool) {
+	text: [32]u8
+	out, err := strings.clone(fmt.bprintf(text[:], "topic:t%d", number), a)
+	return out, err == nil
+}
+
 // Publishes topics topics and tasks board tasks, all of the first topic and all
-// in one lane.
-publish :: proc(hub: ^appmodel.Hub, topics, tasks: int) -> bool {
+// in one lane. A draft that lacks anything is given up and nothing is
+// published. denial refuses one of its names, for a control.
+publish :: proc(hub: ^appmodel.Hub, topics, tasks: int, denial: ^Denial = nil) -> (published: bool) {
 	snapshot, draft, ok := appmodel.snapshot_begin(hub)
 	if !ok {return false}
+	whole := false
+	// safety: publish owns the draft until hub_publish takes it.
+	defer if !whole {appmodel.snapshot_free(snapshot, hub.allocator)}
 	a := draft.allocator
+	names := a
+	if denial != nil {
+		denial.backing = a
+		names = denying(denial)
+	}
 	data, made := appmodel.draft_new(&draft, topics_screen.Data)
 	stored, serr := make([]topics_screen.Topic_In, topics, a)
 	board, berr := make([]topics_screen.Task_In, tasks, a)
-	if !made || serr != nil || berr != nil {
-		appmodel.snapshot_free(snapshot, hub.allocator)
-		return false
-	}
+	if !made || serr != nil || berr != nil {return false}
 	for &t, i in stored {
-		t = {id = fmt.aprintf("topic:t%d", i, allocator = a), life = .Active}
+		id := topic_label(names, i) or_return
+		t = {id = id, life = .Active}
 	}
 	for &t, i in board {
 		t = {id = u64(i + 1), topic = "topic:t0", title = "task", kind = .Task, status = .Todo}
 	}
-	if !topics_screen.assemble(data, stored, board, nil, false, a, a) {
-		appmodel.snapshot_free(snapshot, hub.allocator)
-		return false
-	}
+	if !topics_screen.assemble(data, stored, board, nil, false, a, a) {return false}
 	// Every part is given here, as after a first read of all three.
 	data.known = {.Topics, .Board, .Agents}
+	whole = true
 	appmodel.hub_publish(hub, 0, snapshot, draft)
 	return true
 }
@@ -457,9 +493,39 @@ synthetic :: proc(s: ^Synthetic, key: u64, state: delegate.State, life: tp.Lifec
 	return &s.data
 }
 
+Dropped_Line :: struct {
+	family:    string,
+	published: bool,
+}
+
+Labels_Line :: struct {
+	topics:     int,
+	last_topic: string,
+}
+
+// The name of the last topic, far off the screen, refused: the model takes
+// nothing. Then the whole list, with its last name.
+names_are_whole_or_nothing :: proc() -> bool {
+	sources := [?]appmodel.Source{topics_screen.SCREEN.source}
+	hub, made := appmodel.hub_create({}, sources[:], context.allocator)
+	if !made {return false}
+	defer appmodel.hub_destroy(hub)
+	model := appmodel.Model{hub = hub}
+	defer appmodel.model_destroy(&model)
+	denial := Denial{at = 255}
+	published := publish(hub, 256, 4096, &denial)
+	line := Dropped_Line{"topic", published || appmodel.model_take(&model) != {}}
+	if !kit.emit(line, context.temp_allocator) {return false}
+	if !publish(hub, 256, 4096) || appmodel.model_take(&model) != {0} {return false}
+	data, ok := appmodel.model_data(&model, "topics", topics_screen.Data)
+	if !ok || len(data.topics) == 0 {return false}
+	return kit.emit(Labels_Line{len(data.topics), data.topics[len(data.topics) - 1].id}, context.temp_allocator)
+}
+
 // Replaced and foreign snapshots, then each place of the output that can fail.
 // check.py holds what each must have done.
 records :: proc() -> int {
+	if !names_are_whole_or_nothing() {return 1}
 	stored: [7]Synthetic
 	working := synthetic(&stored[0], 9, .Running, .Active)
 	ended := synthetic(&stored[1], 9, .Cancelled, .Active)

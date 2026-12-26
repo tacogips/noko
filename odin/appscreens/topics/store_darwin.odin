@@ -32,6 +32,33 @@ OTHER_VERSION :: "written by another version of Noko."
 NO_MEMORY :: "not enough memory."
 @(private = "file")
 UNREADABLE :: "cannot be read."
+@(private = "file")
+UNCLOSED :: "a folder could not be closed."
+
+// How the store releases its folders. Store.user points to one in a check and is
+// nil in production.
+@(private)
+Folders :: struct {
+	user:  rawptr, // lifetime: the maker's, as long as the store
+	close: proc(user: rawptr, fd: i32) -> bool, // the number is gone either way
+}
+
+// One release of an owned folder. A failed one is never repeated.
+@(private = "file")
+folder_close :: proc(user: rawptr, fd: i32) -> bool {
+	if user == nil {return posix.close(posix.FD(fd)) == .OK}
+	folders := (^Folders)(user)
+	return folders.close(folders.user, fd)
+}
+
+// The result of a read once its folder is released: a refused release fails a
+// read that had not failed already, and what it read is not taken.
+@(private = "file")
+close_read :: proc(user: rawptr, fd: i32, result: Part_Result, why: ^appmodel.Problem) -> Part_Result {
+	if folder_close(user, fd) || result == .Failed {return result}
+	appmodel.problem_set(why, UNCLOSED)
+	return .Failed
+}
 
 @(private = "file")
 Part_Open :: enum u8 {
@@ -41,9 +68,10 @@ Part_Open :: enum u8 {
 }
 
 // Opens HOME/.noko/nokoapp/<name> without following a link and never creates.
-// fd is owned by the caller and valid only on Ready.
+// fd is owned by the caller and valid only on Ready. The application root is
+// released before the folder is handed over.
 @(private = "file")
-open_part :: proc(home: string, name: cstring, why: ^appmodel.Problem) -> (fd: i32, result: Part_Open) {
+open_part :: proc(user: rawptr, home: string, name: cstring, why: ^appmodel.Problem) -> (fd: i32, result: Part_Open) {
 	root, status, refusal := approot.open_explained(home, .App, false)
 	switch status {
 	case .Ready:
@@ -65,8 +93,19 @@ open_part :: proc(home: string, name: cstring, why: ^appmodel.Problem) -> (fd: i
 		}
 		return -1, .Failed
 	}
-	defer posix.close(posix.FD(root))
-	child := posix.openat(posix.FD(root), name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	fd, result = open_child(user, posix.FD(root), name, why)
+	if !folder_close(user, root) {
+		if result == .Ready {_ = folder_close(user, fd)} // failed already
+		// The first diagnosis stays.
+		if result != .Failed {appmodel.problem_set(why, UNCLOSED)}
+		return -1, .Failed
+	}
+	return
+}
+
+@(private = "file")
+open_child :: proc(user: rawptr, root: posix.FD, name: cstring, why: ^appmodel.Problem) -> (fd: i32, result: Part_Open) {
+	child := posix.openat(root, name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	if child < 0 {
 		#partial switch posix.errno() {
 		case .ENOENT:
@@ -83,7 +122,7 @@ open_part :: proc(home: string, name: cstring, why: ^appmodel.Problem) -> (fd: i
 	   !approot.component_private(
 		   {mode = u32(transmute(posix._mode_t)st.st_mode), uid = u32(st.st_uid), euid = u32(posix.geteuid())},
 	   ) {
-		posix.close(child)
+		_ = folder_close(user, i32(child)) // failed already
 		appmodel.problem_set(why, NOT_PRIVATE)
 		return -1, .Failed
 	}
@@ -128,13 +167,17 @@ stamp :: proc(user: rawptr, home: string, part: Part) -> Stamp {
 
 @(private = "file")
 read_topics :: proc(user: rawptr, home: string, a: mem.Allocator, out: ^[]Topic_In, why: ^appmodel.Problem) -> Part_Result {
-	fd, opened := open_part(home, "topics", why)
+	fd, opened := open_part(user, home, "topics", why)
 	switch opened {
 	case .Ready:
 	case .Absent: return .Read
 	case .Failed: return .Failed
 	}
-	defer posix.close(posix.FD(fd))
+	return close_read(user, fd, list_topics(fd, a, out, why), why)
+}
+
+@(private = "file")
+list_topics :: proc(fd: i32, a: mem.Allocator, out: ^[]Topic_In, why: ^appmodel.Problem) -> Part_Result {
 	// About 100 KB, too large for the stack.
 	views, verr := new([tp.MAX_TOPICS]tp.View, a)
 	if verr != nil {
@@ -306,13 +349,18 @@ store_problem :: proc(status: delegatestore.Status, why: ^appmodel.Problem) -> P
 
 @(private = "file")
 read_agents :: proc(user: rawptr, home: string, a: mem.Allocator, out: ^[]Agent_In, more: ^bool, why: ^appmodel.Problem) -> Part_Result {
-	fd, opened := open_part(home, "drones", why)
+	fd, opened := open_part(user, home, "drones", why)
 	switch opened {
 	case .Ready:
 	case .Absent: return .Read
 	case .Failed: return .Failed
 	}
-	defer posix.close(posix.FD(fd))
+	return close_read(user, fd, list_agents(fd, home, a, out, more, why), why)
+}
+
+// The store is closed on return, before the caller releases its folder.
+@(private = "file")
+list_agents :: proc(fd: i32, home: string, a: mem.Allocator, out: ^[]Agent_In, more: ^bool, why: ^appmodel.Problem) -> Part_Result {
 	store, status := open_agents(fd, home, .Read)
 	if status != .Ok {return store_problem(status, why)}
 	defer delegatestore.close(&store)
@@ -355,9 +403,16 @@ read_agents :: proc(user: rawptr, home: string, a: mem.Allocator, out: ^[]Agent_
 @(private = "file")
 owner :: proc(user: rawptr, home, id: string) -> Owner {
 	why: appmodel.Problem
-	fd, opened := open_part(home, "drones", &why)
+	fd, opened := open_part(user, home, "drones", &why)
 	if opened != .Ready {return .Alive}
-	defer posix.close(posix.FD(fd))
+	found := probe_owner(fd, home, id)
+	// A probe whose folder was not released proves nothing.
+	if !folder_close(user, fd) {return .Alive}
+	return found
+}
+
+@(private = "file")
+probe_owner :: proc(fd: i32, home, id: string) -> Owner {
 	buffer: [64]u8
 	name, ok := delegatestore.run_lock_name(&buffer, id)
 	if !ok || delegatestore.lock_probe(fd, name) != .Free {return .Alive}
@@ -383,13 +438,30 @@ code_of :: proc(status: delegatestore.Status) -> Act_Code {
 @(private = "file")
 cancel :: proc(user: rawptr, home, id: string) -> Act_Code {
 	why: appmodel.Problem
-	fd, opened := open_part(home, "drones", &why)
+	fd, opened := open_part(user, home, "drones", &why)
 	switch opened {
 	case .Ready:
 	case .Absent: return .Gone
 	case .Failed: return .Failed
 	}
-	defer posix.close(posix.FD(fd))
+	code := ask_cancel(fd, home, id)
+	return closed_action(user, fd, code)
+}
+
+// The code of an action once its folder is released. An applied one stays
+// applied: it is told apart and neither repeated nor called failed.
+@(private = "file")
+closed_action :: proc(user: rawptr, fd: i32, code: Act_Code) -> Act_Code {
+	if folder_close(user, fd) {return code}
+	#partial switch code {
+	case .Done: return .Done_Unclosed
+	case .Requested: return .Requested_Unclosed
+	}
+	return code
+}
+
+@(private = "file")
+ask_cancel :: proc(fd: i32, home, id: string) -> Act_Code {
 	store, status := open_agents(fd, home, .Write)
 	if status != .Ok {return code_of(status)}
 	defer delegatestore.close(&store)
@@ -402,13 +474,17 @@ cancel :: proc(user: rawptr, home, id: string) -> Act_Code {
 @(private = "file")
 pause :: proc(user: rawptr, home, topic: string, pausing: bool) -> Act_Code {
 	why: appmodel.Problem
-	fd, opened := open_part(home, "topics", &why)
+	fd, opened := open_part(user, home, "topics", &why)
 	switch opened {
 	case .Ready:
 	case .Absent: return .Gone
 	case .Failed: return .Failed
 	}
-	defer posix.close(posix.FD(fd))
+	return closed_action(user, fd, apply_pause(fd, topic, pausing))
+}
+
+@(private = "file")
+apply_pause :: proc(fd: i32, topic: string, pausing: bool) -> Act_Code {
 	id, ok := wb.topic_make(topic)
 	if !ok {return .Gone}
 	op: tp.Op = tp.Pause{}

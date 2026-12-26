@@ -1764,3 +1764,70 @@ native_case :: proc(user: rawptr, home: string) {
 	testing.expect(t, strings.contains(appmodel.problem_text(&observed.problem), "must be private (mode 0700)"))
 	testing.expect(t, posix.chmod(cpath(root), transmute(posix.mode_t)u16(0o700)) == .OK)
 }
+
+@(private = "file")
+Releases :: struct {
+	count, refuse, failures: int,
+}
+
+@(private = "file")
+release_counted :: proc(user: rawptr, fd: i32) -> bool {
+	r := (^Releases)(user)
+	r.count += 1
+	if posix.close(posix.FD(fd)) != .OK {r.failures += 1}
+	return r.count != r.refuse
+}
+
+// A profile folder that was not released makes the whole observation refused,
+// with a catalog that is still a valid one, until the next read.
+@(test)
+refused_profile_release :: proc(t: ^testing.T) {
+	testing.expect(t, with_home(context.temp_allocator, t, refused_release_case), "no private home")
+}
+
+@(private = "file")
+refused_release_case :: proc(user: rawptr, home: string) {
+	t := (^testing.T)(user)
+	for folder in ([?]string{".noko", ".noko/nokoapp", ".noko/nokoapp/profiles"}) {
+		if !make_dir(t, fmt.tprintf("%s/%s", home, folder)) {return}
+	}
+	buf: [approot.MAX_PATH]u8
+	root, ok := screenprofiles.root(home, buf[:])
+	if !testing.expect(t, ok) {return}
+	loc, reason := lc.resolve(root, "default")
+	if !testing.expect_value(t, reason, lc.Reason.None) {return}
+	_, made := lc.init(&loc)
+	if !testing.expect_value(t, made, lc.Reason.None) {return}
+
+	releases: Releases
+	release := screenprofiles.Release{user = &releases, close = release_counted}
+	observed, err := new(screenprofiles.Observed)
+	if !testing.expect(t, err == nil) {return}
+	defer free(observed)
+	releases = {refuse = 1}
+	screenprofiles.observe(home, observed, release)
+	testing.expect_value(t, observed.state, screenprofiles.State.Refused)
+	testing.expect_value(t, appmodel.problem_text(&observed.problem), "The profiles folder could not be closed.")
+	testing.expect_value(t, releases.count, 1)
+
+	store := native_store()
+	store.user = &release
+	releases = {}
+	r, opened_ok := reader_open(store, home, context.allocator)
+	if !testing.expect(t, opened_ok) {return}
+	defer reader_close(r)
+	first := read(r)
+	if !testing.expect(t, first.data != nil) {return}
+	testing.expect_value(t, first.data.profiles.state, screenprofiles.State.Ready)
+	testing.expect_value(t, releases.count, 1)
+	releases = {refuse = 1}
+	refused := read(r)
+	if !testing.expect(t, refused.data != nil) {return}
+	testing.expect_value(t, refused.data.profiles.state, screenprofiles.State.Refused)
+	testing.expect_value(t, releases.count, 1)
+	testing.expect_value(t, releases.failures, 0)
+	releases = {}
+	recovered := read(r)
+	if !testing.expect(t, recovered.data != nil) {return}
+	testing.expect_value(t, recovered.data.profiles.state, screenprofiles.State.Ready)
+}

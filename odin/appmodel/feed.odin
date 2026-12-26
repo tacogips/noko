@@ -93,7 +93,7 @@ read_complete :: proc(h: ^Hub, section: int, snapshot: ^Snapshot, draft: Draft, 
 	case .Published, .More:
 		hub_publish(h, section, snapshot, draft)
 		set_health(h, section, {})
-	case .Failed:
+	case .Failed, .Damaged:
 		snapshot_free(snapshot, h.allocator)
 		set_health(h, section, {failed = true, problem = problem})
 	}

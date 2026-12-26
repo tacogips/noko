@@ -250,6 +250,12 @@ RECORDS = [
     # The wait for an install ends only when both listings were tried again.
     {"case": "offered held back", "shown": False},
     {"case": "offered after installed", "shown": True},
+    # A refused name, the last and off the screen, publishes nothing.
+    {"family": "workflow", "published": False},
+    {"family": "package", "published": False},
+    {"family": "step", "published": False},
+    {"workflows": 4096, "last_workflow": "flow4095", "packages": 2048, "last_package": "pkg2047",
+     "steps": 7, "last_step": "step06"},
 ]
 
 

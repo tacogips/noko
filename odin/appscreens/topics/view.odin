@@ -393,6 +393,9 @@ key_down :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool
 edit_note :: proc(code: u8, pause: bool) -> string {
 	switch code {
 	case u8(Act_Code.Done): return "The topic is paused." if pause else "The topic is active."
+	case u8(Act_Code.Done_Unclosed):
+		if pause {return "The topic is paused, but its folder could not be closed."}
+		return "The topic is active, but its folder could not be closed."
 	case u8(Act_Code.Gone): return "This topic is no longer there."
 	case u8(Act_Code.Busy): return "The topics are in use. Try again."
 	case u8(Act_Code.Refused): return "The topic cannot be changed in its present state."
@@ -405,6 +408,8 @@ edit_note :: proc(code: u8, pause: bool) -> string {
 cancel_note :: proc(s: ^Screen_State, code: u8) {
 	switch code {
 	case u8(Act_Code.Done): say(s, "The task has ended.")
+	case u8(Act_Code.Done_Unclosed): say(s, "The task has ended, but its folder could not be closed.")
+	case u8(Act_Code.Requested_Unclosed): say(s, "Cancel requested, but the task folder could not be closed.")
 	case u8(Act_Code.Requested): say(s, "Cancel requested. The agent is being stopped.")
 	case u8(Act_Code.Gone): say(s, "This task is no longer there.")
 	case u8(Act_Code.Busy): say(s, "The agent tasks are in use. Try again.")

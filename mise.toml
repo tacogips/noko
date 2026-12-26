@@ -6363,13 +6363,11 @@ python -B tests/app_shell/checks_test.py
 python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appservice:17 appmodel:10 appshell/decide:8 appshell:19 appscreens/runs:23; do
+  for row in appservice:18 appmodel:11 appshell/decide:8 appshell:19 appscreens/runs:23; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
     # The mutation controls, and appservice below, run the kept binary again.
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
     if [ "$package" = appservice ]; then
       # A join that fails ends the process before any owner is unwound or erased.
       fixture=$(mktemp -d "$d/$mode/stuck.XXXXXXXX")
@@ -6405,9 +6403,7 @@ python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
   fixture=$(mktemp -d "$d/$mode/topics.XXXXXXXX")
-  out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/appscreens/topics" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/appscreens-topics-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
-  echo "$out"
-  echo "$out" | grep -Eq "Finished 31 tests"
+  python -B tests/app_shell/harness.py first-run appscreens/topics 32 "$fixture" odin test "$root/odin/appscreens/topics" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/appscreens-topics-tests" -keep-executable
   odin build tests/app_topics/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,topics_screen,delegatestore -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_topics/check.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
@@ -6434,12 +6430,10 @@ if grep -nwE 'sorry|admit|native_decide|unsafe|partial|^axiom' "$proof"; then ec
 python -B tests/app_workflows/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/flows/canvas:10 appscreens/flows:28; do
+  for row in appscreens/flows/canvas:10 appscreens/flows:29; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
   done
   odin build tests/app_workflows/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,flows_screen,flowcanvas -o:"$mode" -out:"$d/$mode/noko-app"
@@ -6473,12 +6467,10 @@ python -B tests/app_shell/check.py source
 python -B tests/app_instances/webhost_client_test.py
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/fence:6 appscreens/instances:25 appscreens/settings:20; do
+  for row in appscreens/fence:6 appscreens/instances:26 appscreens/settings:21; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
   done
   python -B tests/app_instances/webhost_client.py "$d/$mode" "$mode"
   odin build tests/app_instances/driver -vet -o:"$mode" -out:"$d/$mode/driver"
@@ -6513,12 +6505,10 @@ python -B tests/app_runs/check.py model "$d/follow-replay" "$d/model"
 python -B tests/app_runs/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/timeline/decide:6 appscreens/timeline/trace:7 appscreens/timeline:26 appscreens/operations:17; do
+  for row in appscreens/timeline/decide:6 appscreens/timeline/trace:7 appscreens/timeline:29 appscreens/operations:17; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
   done
   odin build tests/app_runs/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen,rundecide,runtrace,timeline_screen,operations_screen -o:"$mode" -out:"$d/$mode/noko-app"

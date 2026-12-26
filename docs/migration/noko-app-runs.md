@@ -969,7 +969,9 @@ above 512), `services` (last event and restarts by name), `reads_on_change`, `co
 unchanged, all closed), `rotation_retries`, `native_log_checks` (real files),
 `failed_reads_are_told`, `runs_failure_is_flagged`, `counts_once_per_publication`,
 `open_fails_cleanly`, `close_failures_are_told`. The file changes of `native_log_checks`
-are in `tests/app_runs/logfixture`, which only the tests import.
+are in `tests/app_runs/logfixture`, which only the tests import. The home, journal and
+host file of the Timeline native store tests are made by
+`tests/app_runs/timelinefixture` for the same reason.
 
 ### 12.2 `tests/app_runs/check.py`
 
@@ -980,8 +982,10 @@ are in `tests/app_runs/logfixture`, which only the tests import.
 
 * `model`: the five witnesses, 20 random traces, the replay, and two model mutants that
   must each violate `safe`: `r and t == 0 and not(h)` -> `r and not(h)` (a second
-  request: the trace ends with two outstanding) and `r and t == 0` -> `t == 0` (a
-  request before the source is open: the trace ends with such a post). The verdict
+  request: the trace ends with two outstanding, the open one and then the next ticket,
+  no key 0 while ticket 1 is open) and `r and t == 0` -> `t == 0` (a
+  request before the source is open: the trace ends with the post of ticket 1 with a
+  nonzero key and no answer). The verdict
   is read strictly (`noko-app-shell.md`, section 10).
 * `source`: in the new packages no `flock`, `O_CREAT`, `.CREAT`, `.WRONLY`, `.RDWR`,
   `unlink`, `rename`, `mkdir`, `status_snapshot`, `pinned_cancel` or `vendor:`. In
@@ -1031,7 +1035,7 @@ Each value must fail exactly the named tests. A clean run comes before and after
 | `RUNDECIDE_MUTANT` | `post_unopened` | `follow_due` ignores `ready` | `follow_opening`, and the replay of `opening_run` |
 | `RUNDECIDE_MUTANT` | `bar_overflow` | `left` is not limited to `track - MIN_BAR` | `bar_values`, `bar_scan`, `bar_limits` |
 | `RUNTRACE_MUTANT` | `keep_old_open` | a replaced attempt is not ended | `repeated_command`, `replaced_bound` |
-| `TIMELINE_SCREEN_MUTANT` | `reread` | the stamp is ignored | `reads_on_change`, `live_clock`, `failed_view_reads` |
+| `TIMELINE_SCREEN_MUTANT` | `reread` | the stamp is ignored | `reads_on_change`, `live_clock`, `failed_view_reads`, `refresh_rereads_damage` |
 | `TIMELINE_SCREEN_MUTANT` | `trust_output` | the digest is not compared | `output_checked`, `output_limits`, `texts` |
 | `TIMELINE_SCREEN_MUTANT` | `prefix_scan` | no place is kept: every lookup searches from the start | `work_follows_view` |
 
@@ -1068,12 +1072,10 @@ python -B tests/app_runs/check.py model "$d/follow-replay" "$d/model"
 python -B tests/app_runs/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/timeline/decide:6 appscreens/timeline/trace:7 appscreens/timeline:24 appscreens/operations:16; do
+  for row in appscreens/timeline/decide:6 appscreens/timeline/trace:7 appscreens/timeline:29 appscreens/operations:17; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
   done
   odin build tests/app_runs/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen,rundecide,runtrace,timeline_screen,operations_screen -o:"$mode" -out:"$d/$mode/noko-app"

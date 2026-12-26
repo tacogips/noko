@@ -62,6 +62,14 @@ class Client(unittest.TestCase):
             with self.subTest(first=out[:20]), self.assertRaises(AssertionError):
                 check(Runner(err, 0, out))
 
+    def test_a_failure_row_before_success_is_refused(self):
+        clean = "Finished 4 tests in 1ms. All tests were successful.\n"
+        row = " - webhost.workers_client_faults\tx\n"
+        for out, err in ((row + clean, ""), ("", row + clean)):
+            with self.subTest(first=out[:20]), self.assertRaises(AssertionError):
+                check(Runner(err, 0, out))
+        check(Runner("[INFO ] --- - webhost.note\tx\n" + clean))
+
     def test_records_split_between_the_streams_are_refused(self):
         clean = "Finished 4 tests in 1ms. All tests were successful.\n"
         for what, out, err, code in (

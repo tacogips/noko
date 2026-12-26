@@ -68,25 +68,62 @@ Spec :: struct {
 	workflows, packages: int,
 }
 
+// Refuses the request for a name with index `at`, once, and grants every other
+// one. asked counts them all.
+Denial :: struct {
+	backing:   mem.Allocator, // lifetime: the draft's, set by publish
+	at, asked: int,
+}
+
+// lifetime: d outlives the returned allocator.
+denying :: proc(d: ^Denial) -> mem.Allocator {
+	return {procedure = denying_proc, data = d}
+}
+
+denying_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	d := (^Denial)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		d.asked += 1
+		if d.asked - 1 == d.at {return nil, .Out_Of_Memory}
+	}
+	return d.backing.procedure(d.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// prefix and number, formatted here and copied into a: the whole name or none.
+label :: proc(a: mem.Allocator, format: string, number: int) -> (string, bool) {
+	text: [32]u8
+	out, err := strings.clone(fmt.bprintf(text[:], format, number), a)
+	return out, err == nil
+}
+
 // Publishes a list of workflows with the graph of the first one, and a list of
 // packages. tall: 11 steps in one layer, so that the world is higher than the
-// canvas and the lower steps must be cut.
-publish :: proc(hub: ^appmodel.Hub, spec: Spec, tall: bool) -> bool {
+// canvas and the lower steps must be cut. A draft that lacks anything is given
+// up and nothing is published. denial refuses one of its names, for a control.
+publish :: proc(hub: ^appmodel.Hub, spec: Spec, tall: bool, denial: ^Denial = nil) -> (published: bool) {
 	snapshot, draft, ok := appmodel.snapshot_begin(hub)
 	if !ok {return false}
+	whole := false
+	// safety: publish owns the draft until hub_publish takes it.
+	defer if !whole {appmodel.snapshot_free(snapshot, hub.allocator)}
 	data, made := appmodel.draft_new(&draft, flows_screen.Data)
 	a := draft.allocator
+	names := a
+	if denial != nil {
+		denial.backing = a
+		names = denying(denial)
+	}
 	rows, rerr := make([]flows_screen.Workflow, spec.workflows, a)
 	packages, perr := make([]flows_screen.Package, spec.packages, a)
-	if !made || rerr != nil || perr != nil {
-		appmodel.snapshot_free(snapshot, hub.allocator)
-		return false
-	}
+	if !made || rerr != nil || perr != nil {return false}
 	for &row, i in rows {
-		row = {key = u64(i + 1), id = fmt.aprintf("flow%04d", i, allocator = a), sequence = 1}
+		id := label(names, "flow%04d", i) or_return
+		row = {key = u64(i + 1), id = id, sequence = 1}
 	}
 	for &p, i in packages {
-		p = {key = u64(i + 1), offer = u64(i + 1) << 32 | 1, name = fmt.aprintf("pkg%04d", i, allocator = a), offered = "1.0.0", offers = 1, state = .Offered}
+		name := label(names, "pkg%04d", i) or_return
+		p = {key = u64(i + 1), offer = u64(i + 1) << 32 | 1, name = name, offered = "1.0.0", offers = 1, state = .Offered}
 	}
 	pairs: [][2]u16
 	steps := 7
@@ -101,18 +138,13 @@ publish :: proc(hub: ^appmodel.Hub, spec: Spec, tall: bool) -> bool {
 	edges, eerr := make([]flowcanvas.Edge, len(pairs), a)
 	places, lerr := make([]flowcanvas.Place, steps, a)
 	list, serr := make([]flows_screen.Step, steps, a)
-	if eerr != nil || lerr != nil || serr != nil {
-		appmodel.snapshot_free(snapshot, hub.allocator)
-		return false
-	}
+	if eerr != nil || lerr != nil || serr != nil {return false}
 	for p, i in pairs {edges[i] = {from = p.x, to = p.y}}
 	world, laid := flowcanvas.layout(steps, 0, edges, places)
-	if !laid {
-		appmodel.snapshot_free(snapshot, hub.allocator)
-		return false
-	}
+	if !laid {return false}
 	for &s, i in list {
-		s = {name = fmt.aprintf("step%02d", i, allocator = a), kind = .Agent, place = places[i]}
+		name := label(names, "step%02d", i) or_return
+		s = {name = name, kind = .Agent, place = places[i]}
 	}
 	data.workflows, data.packages = rows, packages
 	data.offered = spec.packages // every one is offered, none installed
@@ -121,6 +153,7 @@ publish :: proc(hub: ^appmodel.Hub, spec: Spec, tall: bool) -> bool {
 	data.notes[.Installed].ready = true
 	data.notes[.Offered].ready = true
 	data.graph = {key = 1, row_sequence = 1, sequence = 1, active = true, world = world, steps = list, edges = edges}
+	whole = true
 	appmodel.hub_publish(hub, 0, snapshot, draft)
 	return true
 }
@@ -501,8 +534,54 @@ records :: proc() -> int {
 	none := kit.Refusing{backing = a}
 	written := kit.emit(graph, kit.refusing(&none))
 	if !emit(Refused_Line{"serialization", 0 if written else 1}) {return 1}
-	if !waits_for_both_listings() {return 1}
+	if !waits_for_both_listings() || !names_are_whole_or_nothing() {return 1}
 	return 0 if refusals_stop_the_steps() else 1
+}
+
+// ---- the names of the synthetic list -----------------------------------------
+
+Dropped_Line :: struct {
+	family:    string,
+	published: bool,
+}
+
+Labels_Line :: struct {
+	workflows:     int,
+	last_workflow: string,
+	packages:      int,
+	last_package:  string,
+	steps:         int,
+	last_step:     string,
+}
+
+// The last name of each family, far off the screen, refused: the model takes
+// nothing. Then the whole list, with its last names.
+names_are_whole_or_nothing :: proc() -> bool {
+	sources := [?]appmodel.Source{flows_screen.SCREEN.source}
+	hub, made := appmodel.hub_create({}, sources[:], context.allocator)
+	if !made {return false}
+	defer appmodel.hub_destroy(hub)
+	model := appmodel.Model{hub = hub}
+	defer appmodel.model_destroy(&model)
+	spec := Spec{workflows = 4096, packages = 2048}
+	// Names are asked for in this order; the demo graph has 7 steps.
+	cases := [?]struct {
+		family: string,
+		at:     int,
+	}{{"workflow", 4095}, {"package", 4096 + 2047}, {"step", 4096 + 2048 + 6}}
+	for c in cases {
+		denial := Denial{at = c.at}
+		published := publish(hub, spec, false, &denial)
+		if !emit(Dropped_Line{c.family, published || appmodel.model_take(&model) != {}}) {return false}
+	}
+	if !publish(hub, spec, false) || appmodel.model_take(&model) != {0} {return false}
+	data, ok := appmodel.model_data(&model, "flows", flows_screen.Data)
+	if !ok || len(data.workflows) == 0 || len(data.packages) == 0 || len(data.graph.steps) == 0 {return false}
+	return emit(Labels_Line{
+		len(data.workflows), data.workflows[len(data.workflows) - 1].id,
+		len(data.packages), data.packages[len(data.packages) - 1].name,
+		len(data.graph.steps), data.graph.steps[len(data.graph.steps) - 1].name,
+	})
 }
 
 // ---- the wait for an install's listings --------------------------------------

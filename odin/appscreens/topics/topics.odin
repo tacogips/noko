@@ -31,6 +31,9 @@ Act_Code :: enum u8 {
 	Refused,
 	Not_Due,
 	Failed,
+	// The change was made and a folder of the store could not be closed after it.
+	Done_Unclosed,
+	Requested_Unclosed,
 }
 
 // Working, then the lanes in workboard.Status order, then Finished.

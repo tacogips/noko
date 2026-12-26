@@ -161,7 +161,12 @@ def steps_expected():
     def end(name, exit_code, *asked):
         return harness.trace(name, exit_code, asked, 10_000, True)
 
-    return [*working, requested, *ended, done, paused, end("emptied between takes", 0, cancel, pause),
+    # First the synthetic list: the refused last name, off the screen, publishes
+    # nothing, and the whole list ends in it.
+    names = [{"family": "topic", "published": False}, {"topics": 256, "last_topic": "topic:t255"}]
+
+    return [*names,
+            *working, requested, *ended, done, paused, end("emptied between takes", 0, cancel, pause),
             *working, requested, *ended, end("another agent ended", 1, cancel),
             # A take with no snapshot expires the one before: nothing of it is printed.
             *working, requested, end("another agent ended, then none", 1, cancel),

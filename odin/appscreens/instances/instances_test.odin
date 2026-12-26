@@ -1625,3 +1625,71 @@ allocation_failures :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, finished)
 }
+
+// Folder releases of the native store: each one made, the `refuse`th reported as
+// failed.
+@(private = "file")
+Releases :: struct {
+	count, refuse, failures: int,
+}
+
+@(private = "file")
+release_counted :: proc(user: rawptr, fd: i32) -> bool {
+	r := (^Releases)(user)
+	r.count += 1
+	if posix.close(posix.FD(fd)) != .OK {r.failures += 1}
+	return r.count != r.refuse
+}
+
+@(test)
+refused_folder_release :: proc(t: ^testing.T) {
+	testing.expect(t, with_home(context.temp_allocator, t, refused_release_case), "no private home")
+}
+
+@(private = "file")
+refused_release_case :: proc(user: rawptr, home: string) {
+	t := (^testing.T)(user)
+	for leaf in ([?]string{"/.noko", "/.noko/nokoapp", "/.noko/nokoapp/profiles", FOLDER}) {
+		make_dir(t, fmt.tprintf("%s%s", home, leaf))
+	}
+	root := fmt.tprintf("%s%s", home, FOLDER)
+	definition := fmt.tprintf("%s/plan.json", home)
+	put_file(t, definition, PLAN)
+	target := instances.Target{root = root, profile = "default", scope = .User}
+	created := instances.execute(target, {verb = .Create, identity = "nightly", workflow = "daily", display_name = "nightly", definition = definition})
+	testing.expect_value(t, created.error, instances.Error.None)
+	instances.result_release(&created)
+
+	releases: Releases
+	release := screenprofiles.Release{user = &releases, close = release_counted}
+	store := native_store()
+	store.user = &release
+	r, ok := reader_open(store, home, context.allocator)
+	if !testing.expect(t, ok) {return}
+	defer reader_close(r)
+	first := read(r)
+	if !testing.expect(t, first.data != nil) {return}
+	testing.expect_value(t, len(first.data.rows), 1)
+	// The profile observation, the place before the list and the place after it.
+	testing.expect_value(t, releases.count, 3)
+	PROBLEMS := [3]string{
+		"The profiles folder could not be closed.",
+		"The instances folder could not be closed.",
+		"The instances folder could not be closed.",
+	}
+	for want, i in PROBLEMS {
+		releases = {refuse = i + 1}
+		got := read(r, full = true)
+		testing.expect_value(t, got.status, appmodel.Read_Status.Failed)
+		testing.expect_value(t, appmodel.problem_text(&got.problem), want)
+		// Nothing is looked at after the refused release.
+		testing.expect_value(t, releases.count, i + 1)
+		testing.expect_value(t, releases.failures, 0)
+		testing.expect_value(t, len(r.rows), 1)
+		releases = {}
+		again := read(r)
+		testing.expect_value(t, again.status, appmodel.Read_Status.Unchanged)
+		testing.expect_value(t, releases.count, 3)
+		testing.expect_value(t, len(r.rows), 1)
+	}
+}

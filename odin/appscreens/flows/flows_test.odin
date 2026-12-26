@@ -2822,6 +2822,8 @@ catalog_close_is_held :: proc(t: ^testing.T) {
 	if !made {return}
 	refusal, close_calls, closed_without_folders, release_n = .None, 0, 0, 0
 	fail_release, release_errors = -1, 0
+	// The last refusal here is for good; no later test on this thread may meet it.
+	defer refusal = .None
 	if !detail_close_refused(t, home) || !activation_close_refused(t, home) || !shutdown_closes_held(t, home) {return}
 	if !folder_close_reported(t, home) || !partial_open_reported(t) {return}
 
@@ -2892,4 +2894,90 @@ catalog_close_is_held :: proc(t: ^testing.T) {
 	testing.expect(t, posix.close(posix.FD(n.kept.store)) == .OK)
 	testing.expect(t, posix.close(posix.FD(n.kept.config)) == .OK)
 	n.held = .None
+}
+
+// What the two catalog files answer to a probe: .NONE asks the file system.
+@(private = "file")
+probe_answers: [2]posix.Errno
+
+@(private = "file")
+answered_probe :: proc(dir: i32, name: cstring) -> posix.Errno {
+	answer := probe_answers[0 if name == "catalog.authority" else 1]
+	if answer != .NONE {return answer}
+	return probe_entry(dir, name)
+}
+
+// The native listing, so that its probes run, and then the one row of the fake.
+@(private = "file")
+probed_row :: proc(user: rawptr, a: mem.Allocator) -> ([]Found, string) {
+	native := native_store((^Native)(user))
+	_, problem := native.workflows(user, a)
+	if problem != "" {return nil, problem}
+	return one_row(user, a)
+}
+
+// A probe that fails is no absence: the rows and the graph stay, with a problem,
+// until a later read works. Two files that are not there are an empty catalog.
+@(test)
+probe_errors_keep_rows :: proc(t: ^testing.T) {
+	home, made := catalog_home(t)
+	if !made {return}
+	probe_answers = {}
+	// Before any watched open: the owners of this test close.
+	refusal = .None
+	release_n, fail_release, release_errors = 0, -1, 0
+	CANNOT :: "The workflow catalog cannot be read."
+
+	// The store: both folders are released once on every answer.
+	{
+		cases := [?]struct {
+			answers: [2]posix.Errno,
+			problem: string,
+		}{{{.EIO, .EIO}, CANNOT}, {{.EIO, .ENOENT}, CANNOT}, {{.ENOENT, .EIO}, CANNOT},
+			{{.EIO, .NONE}, CANNOT}, {{.ENOENT, .ENOENT}, ""}}
+		for c in cases {
+			n: Native
+			if !watched_open(t, &n, home) {return}
+			defer native_close(&n)
+			n.probe, probe_answers = answered_probe, c.answers
+			store := native_store(&n)
+			release_n = 0
+			found, problem := store.workflows(store.user, context.temp_allocator)
+			testing.expect_value(t, problem, c.problem)
+			testing.expect_value(t, len(found), 0)
+			testing.expect_value(t, n.opens, 0)
+			testing.expect_value(t, release_n, 2)
+		}
+	}
+
+	// The reader keeps what it showed and recovers.
+	n: Native
+	if !watched_open(t, &n, home) {return}
+	defer native_close(&n)
+	n.probe, probe_answers = answered_probe, {}
+	store := quiet_store(&n)
+	store.workflows, store.definition = probed_row, daily_definition
+	r, ready := reader_open(store, context.allocator)
+	if !testing.expect(t, ready) {return}
+	defer reader_close(r)
+	data, ok := settle(t, r)
+	if !ok || !testing.expect(t, data != nil && len(data.workflows) == 1) {return}
+	testing.expect_value(t, act(r, VERB_SHOW, data.workflows[0].key), u8(Act_Code.Done))
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil && len(data.graph.steps) == 1) {return}
+	probe_answers = {.EIO, .ENOENT}
+	list_stamp += 1
+	status, shown := read(r)
+	testing.expect_value(t, status, appmodel.Read_Status.Published)
+	if !testing.expect(t, shown != nil) {return}
+	testing.expect_value(t, shown.notes[.Workflows].problem, CANNOT)
+	testing.expect_value(t, len(shown.workflows), 1)
+	testing.expect_value(t, len(shown.graph.steps), 1)
+	probe_answers = {}
+	list_stamp += 1
+	status, shown = read(r)
+	testing.expect_value(t, status, appmodel.Read_Status.Published)
+	if !testing.expect(t, shown != nil) {return}
+	testing.expect_value(t, shown.notes[.Workflows].problem, "")
+	testing.expect_value(t, len(shown.workflows), 1)
 }

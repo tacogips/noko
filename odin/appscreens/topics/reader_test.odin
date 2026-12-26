@@ -839,3 +839,167 @@ recent_case :: proc(user: rawptr, dir: string) {
 	testing.expect_value(t, len(none), 0)
 	testing.expect(t, !any_older)
 }
+
+// The releases of one call, by the folder each number named, and the one that is
+// refused. Every release is made for real.
+@(private = "file")
+Releases :: struct {
+	seen:       [8]u64, // inodes, in order
+	count:      int,
+	refuse:     int, // from 1; 0 none
+	refuse_all: bool,
+	failures:   int, // releases that did not happen
+}
+
+@(private = "file")
+release_folder :: proc(user: rawptr, fd: i32) -> bool {
+	r := (^Releases)(user)
+	st: posix.stat_t
+	if posix.fstat(posix.FD(fd), &st) == .OK && r.count < len(r.seen) {r.seen[r.count] = u64(st.st_ino)}
+	r.count += 1
+	if posix.close(posix.FD(fd)) != .OK {r.failures += 1}
+	return !r.refuse_all && r.count != r.refuse
+}
+
+@(private = "file")
+inode_of :: proc(path: string) -> u64 {
+	spelled, err := strings.clone_to_cstring(path, context.temp_allocator)
+	st: posix.stat_t
+	if err != nil || posix.stat(spelled, &st) != .OK {return 0}
+	return u64(st.st_ino)
+}
+
+@(test)
+folder_releases :: proc(t: ^testing.T) {
+	testing.expect(t, with_folder(context.allocator, t, folder_releases_case), "no private folder")
+}
+
+@(private = "file")
+folder_releases_case :: proc(user: rawptr, home: string) {
+	t := (^testing.T)(user)
+	noko := fmt.tprintf("%s/.noko", home)
+	app := fmt.tprintf("%s/nokoapp", noko)
+	topics_dir := fmt.tprintf("%s/topics", app)
+	drones_dir := fmt.tprintf("%s/drones", app)
+	for folder in ([]string{noko, app}) {
+		if !testing.expect(t, make_private(folder), folder) {return}
+	}
+	releases: Releases
+	folders := Folders{user = &releases, close = release_folder}
+	store := production_store()
+	store.user = &folders
+	a := context.temp_allocator
+	why: appmodel.Problem
+
+	// An absent part behind a root that was not released is a failure.
+	{
+		releases = {refuse = 1}
+		out: []Topic_In
+		testing.expect_value(t, store.topics(store.user, home, a, &out, &why), Part_Result.Failed)
+		testing.expect_value(t, appmodel.problem_text(&why), "a folder could not be closed.")
+		testing.expect_value(t, releases.count, 1)
+		testing.expect_value(t, releases.seen[0], inode_of(app))
+	}
+	for folder in ([]string{topics_dir, drones_dir}) {
+		if !testing.expect(t, make_private(folder), folder) {return}
+	}
+	topics_fd, topics_open := open_folder(topics_dir)
+	if !testing.expect(t, topics_open) {return}
+	defer posix.close(posix.FD(topics_fd))
+	side, made := wb.topic_make("topic:side")
+	if !testing.expect(t, made) {return}
+	created := ts.apply_default(topics_fd, tp.MainBot_ID(1), side, tp.Create{title = "Side", repository = {kind = .Local}}, a)
+	if !testing.expect_value(t, created.reason, tp.Reason.None) {return}
+	drones_fd, drones_open := open_folder(drones_dir)
+	if !testing.expect(t, drones_open) {return}
+	defer posix.close(posix.FD(drones_fd))
+	s, status := delegatestore.open(drones_fd, drones_dir, .Create)
+	if !testing.expect_value(t, status, delegatestore.Status.Ok) {return}
+	defer delegatestore.close(&s)
+	for id, i in ([]string{"drone-1", "drone-2"}) {
+		_, inserted := delegatestore.insert(&s, record(id, i64(1000 + i)), {}, .Running)
+		if !testing.expect_value(t, inserted, delegatestore.Status.Ok) {return}
+	}
+	buffer: [64]u8
+	name, named := delegatestore.run_lock_name(&buffer, "drone-2")
+	if !testing.expect(t, named) {return}
+	lock: delegatestore.Lock
+	if !testing.expect_value(t, delegatestore.lock_acquire(&lock, drones_fd, name, false), delegatestore.Lock_State.Free) {return}
+	defer delegatestore.lock_release(&lock)
+
+	// Each call releases the root, then its own folder, once.
+	released :: proc(t: ^testing.T, r: ^Releases, root, part: u64, loc := #caller_location) {
+		testing.expect_value(t, r.count, 2, loc = loc)
+		testing.expect_value(t, r.seen[0], root, loc = loc)
+		testing.expect_value(t, r.seen[1], part, loc = loc)
+		testing.expect_value(t, r.failures, 0, loc = loc)
+	}
+	root_ino, topics_ino, drones_ino := inode_of(app), inode_of(topics_dir), inode_of(drones_dir)
+	for refuse in 0 ..= 2 {
+		out: []Topic_In
+		releases = {refuse = refuse}
+		want := Part_Result.Read if refuse == 0 else .Failed
+		testing.expect_value(t, store.topics(store.user, home, a, &out, &why), want)
+		released(t, &releases, root_ino, topics_ino)
+		agents: []Agent_In
+		more: bool
+		releases = {refuse = refuse}
+		testing.expect_value(t, store.agents(store.user, home, a, &agents, &more, &why), want)
+		released(t, &releases, root_ino, drones_ino)
+		// drone-1 has no owner, but only a probe that released everything says so.
+		releases = {refuse = refuse}
+		testing.expect_value(t, store.owner(store.user, home, "drone-1"), Owner.Lost if refuse == 0 else .Alive)
+		released(t, &releases, root_ino, drones_ino)
+	}
+
+	// Not applied behind a refused root release; applied once and told apart
+	// behind a refused release of the folder.
+	releases = {refuse = 1}
+	testing.expect_value(t, store.cancel(store.user, home, "drone-2"), Act_Code.Failed)
+	released(t, &releases, root_ino, drones_ino)
+	before, found := delegatestore.get(&s, "drone-2")
+	testing.expect(t, found == .Ok && !before.cancel_requested)
+	releases = {refuse = 2}
+	testing.expect_value(t, store.cancel(store.user, home, "drone-2"), Act_Code.Requested_Unclosed)
+	released(t, &releases, root_ino, drones_ino)
+	after, again := delegatestore.get(&s, "drone-2")
+	testing.expect(t, again == .Ok && after.cancel_requested)
+
+	views, verr := new([tp.MAX_TOPICS]tp.View, context.allocator)
+	if !testing.expect(t, verr == nil) {return}
+	defer free(views)
+	releases = {refuse = 1}
+	testing.expect_value(t, store.pause(store.user, home, "topic:side", true), Act_Code.Failed)
+	released(t, &releases, root_ino, topics_ino)
+	n, listed_why := ts.list(topics_fd, tp.MainBot_ID(1), views, a)
+	life, listed := second_life(views, n, listed_why)
+	testing.expect(t, listed && life == .Active)
+	releases = {refuse = 2}
+	testing.expect_value(t, store.pause(store.user, home, "topic:side", true), Act_Code.Done_Unclosed)
+	released(t, &releases, root_ino, topics_ino)
+	n, listed_why = ts.list(topics_fd, tp.MainBot_ID(1), views, a)
+	life, listed = second_life(views, n, listed_why)
+	testing.expect(t, listed && life == .Paused)
+
+	// The reader keeps its rows over refused releases and recovers.
+	releases = {}
+	r, ok := reader_open(store, home, context.allocator)
+	if !testing.expect(t, ok) {return}
+	defer reader_close(r)
+	clean := read(r)
+	if !testing.expect(t, clean.data != nil) {return}
+	testing.expect_value(t, len(clean.data.topics), 2)
+	testing.expect_value(t, len(clean.data.agents), 2)
+	releases = {refuse_all = true}
+	refused := read(r, full = true)
+	if !testing.expect(t, refused.data != nil) {return}
+	testing.expect_value(t, len(refused.data.topics), 2)
+	testing.expect_value(t, len(refused.data.agents), 2)
+	testing.expect_value(t, refused.data.problems[.Topics], "Topics: a folder could not be closed.")
+	testing.expect_value(t, refused.data.problems[.Agents], "Agent tasks: a folder could not be closed.")
+	releases = {}
+	recovered := read(r)
+	if !testing.expect(t, recovered.data != nil) {return}
+	testing.expect_value(t, recovered.data.problems[.Topics], "")
+	testing.expect_value(t, recovered.data.problems[.Agents], "")
+}

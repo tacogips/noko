@@ -61,12 +61,13 @@ Native :: struct {
 	held:        Held,
 	close_owner: proc(o: ^catalog.Owner) -> catalog.Error, // catalog.close
 	close_folder: proc(fd: i32) -> bool, // once for each folder of a catalog
+	probe:       proc(dir: i32, name: cstring) -> posix.Errno, // probe_entry
 	opens:       int, // catalogs opened
 }
 
 @(private)
 native_open :: proc(n: ^Native, home: string, a: mem.Allocator) -> bool {
-	n^ = {home = home, allocator = a, close_owner = catalog.close, close_folder = close_descriptor}
+	n^ = {home = home, allocator = a, close_owner = catalog.close, close_folder = close_descriptor, probe = probe_entry}
 	if !strings.has_prefix(home, "/") {return true}
 	buf: [posix.PATH_MAX]u8
 	typed: [posix.PATH_MAX]u8
@@ -189,10 +190,12 @@ area_open :: proc(home: string, area: approot.Area, a: mem.Allocator) -> (fd: i3
 	return -1, false, "HOME is not set."
 }
 
-@(private = "file")
-present :: proc(dir: i32, name: cstring) -> bool {
+// .NONE when name is in dir, else why it was not seen. No link is followed.
+@(private)
+probe_entry :: proc(dir: i32, name: cstring) -> posix.Errno {
 	st: posix.stat_t
-	return posix.fstatat(posix.FD(dir), name, &st, {.SYMLINK_NOFOLLOW}) == .OK
+	if posix.fstatat(posix.FD(dir), name, &st, {.SYMLINK_NOFOLLOW}) == .OK {return .NONE}
+	return posix.errno()
 }
 
 @(private = "file")
@@ -216,9 +219,15 @@ catalog_open :: proc(n: ^Native, c: ^Catalog, a: mem.Allocator) -> (exists: bool
 		unclosed := close_folders(n, c)
 		return false, unclosed if unclosed != "" else problem
 	}
-	authority := present(c.config, "catalog.authority")
-	database := present(c.store, "catalog.sqlite")
-	if !authority && !database {return false, close_folders(n, c)}
+	authority := n.probe(c.config, "catalog.authority")
+	database := n.probe(c.store, "catalog.sqlite")
+	// Only ENOENT says that there is no file: any other answer tells nothing,
+	// and an empty catalog must not replace the rows that were read.
+	if (authority != .NONE && authority != .ENOENT) || (database != .NONE && database != .ENOENT) {
+		unclosed := close_folders(n, c)
+		return false, unclosed if unclosed != "" else "The workflow catalog cannot be read."
+	}
+	if authority == .ENOENT && database == .ENOENT {return false, close_folders(n, c)}
 	cs, ds: posix.stat_t
 	if posix.fstat(posix.FD(c.config), &cs) != .OK || posix.fstat(posix.FD(c.store), &ds) != .OK {
 		unclosed := close_folders(n, c)

@@ -3,7 +3,7 @@ compiles or starts an Odin program: every run is a recorded fake.
 
 usage: harness_test.py
 """
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import os
@@ -89,6 +89,18 @@ class Reader(unittest.TestCase):
                     read(err, code, out=out)
         # Other diagnostics beside a report stay legal.
         self.assertEqual(read(output(3, ["b"]), 1, out="[INFO ] --- - note\n"), ["b"])
+
+    def test_a_failure_row_before_the_summary_is_refused(self):
+        row = " - appshell.b\tx\n"
+        for what, report, code in (("before success", output(3), 0),
+                                   ("before a report of another failure", output(3, ["a"]), 1)):
+            for out, err in (("", row + report), (row + report, "")):
+                with self.subTest(what, first=out[:20]), self.assertRaises(AssertionError) as caught:
+                    read(err, code, out=out)
+                self.assertIn("before the summary", str(caught.exception))
+        # A diagnostic with a prefix of its own is no record.
+        self.assertEqual(read("[INFO ] --- - appshell.b\tx\n" + output(3), 0), [])
+        self.assertEqual(read("note: - appshell.b\tx\n" + output(3, ["a"]), 1), ["a"])
 
     def test_a_cut_failure_row_is_refused(self):
         # One failure, so the count and the exit stay right however it is cut.
@@ -346,7 +358,7 @@ class Kept(unittest.TestCase):
 
         def run(command, **_):
             seen.append(command)
-            return subprocess.CompletedProcess(command, 1, "", output(10, ["room"], name="appmodel"))
+            return subprocess.CompletedProcess(command, 1, "", output(11, ["room"], name="appmodel"))
 
         with mock.patch.dict(os.environ, {"ODIN_CHECK_RELEASE": ""}):
             self.assertEqual(harness.failed_tests(self.base, "seeded", "appmodel", "-define:X=y", run), ["room"])
@@ -354,6 +366,48 @@ class Kept(unittest.TestCase):
         self.assertEqual(command[:2], ["odin", "test"])
         self.assertIn("-o:none", command)
         self.assertEqual(command[-1], "-define:X=y")
+
+
+class FirstRun(unittest.TestCase):
+    """harness.first_run over a stub: only one complete report of success passes."""
+
+    def first(self, out="", err="", code=0, count=18):
+        seen = []
+
+        def run(command, cwd=None, env=None, **_):
+            seen.append((command, cwd, env["TMPDIR"]))
+            return subprocess.CompletedProcess(command, code, out, err)
+
+        said, told = io.StringIO(), io.StringIO()
+        with redirect_stdout(said), redirect_stderr(told):
+            try:
+                harness.first_run("appservice", count, "/fixture", ["suite", "x"], run)
+            finally:
+                self.assertEqual(seen, [(["suite", "x"], "/fixture", "/fixture")] if count == 18 else [])
+                if seen:
+                    self.assertEqual((said.getvalue(), told.getvalue()), (out, err), "both streams are kept")
+
+    def test_a_complete_success(self):
+        clean = output(18, name="appservice")
+        self.first(err=clean)
+        self.first(out=clean, err="[INFO ] --- note\n")
+
+    def test_every_other_run_is_refused(self):
+        clean = output(18, name="appservice")
+        row = " - appservice.a\texpected 1\n"
+        for what, out, err, code in (
+                ("the count with no verdict", "", "Finished 18 tests\n", 0),
+                ("a cut report", "", "Finished 18 tests in 1ms.\n", 0),
+                ("a second report", clean, clean, 0),
+                ("a failure before success", "", row + clean, 0),
+                ("a failure beside success", row, clean, 0),
+                ("a named failure", "", output(18, ["a"], name="appservice"), 1),
+                ("another count", "", output(17, name="appservice"), 0),
+                ("a nonzero exit", "", clean, 1)):
+            with self.subTest(what), self.assertRaises(AssertionError):
+                self.first(out, err, code)
+        with self.assertRaises(AssertionError):
+            self.first(err=clean, count=17)
 
 
 class Recipes(unittest.TestCase):
@@ -369,6 +423,33 @@ class Recipes(unittest.TestCase):
                 compiles = [line for line in script.splitlines() if "odin test " in line]
                 self.assertEqual(len(compiles), 1)
                 self.assertIn(" -keep-executable", compiles[0])
+                # The compile and first run is validated by the strict reader.
+                self.assertIn("python -B tests/app_shell/harness.py first-run ", compiles[0])
+                self.assertNotIn("Finished ", script)
+
+    def test_inventories(self):
+        tasks = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]
+        inventories = {
+            "app-shell": ["appservice", "appmodel", "appshell/decide", "appshell", "appscreens/runs"],
+            "app-topics": ["appscreens/topics"],
+            "app-workflows": ["appscreens/flows/canvas", "appscreens/flows"],
+            "app-instances": ["appscreens/fence", "appscreens/instances", "appscreens/settings"],
+            "app-runs": ["appscreens/timeline/decide", "appscreens/timeline/trace", "appscreens/timeline",
+                         "appscreens/operations"],
+        }
+        for task, packages in inventories.items():
+            script = tasks["verify:" + task]["run"]
+            with self.subTest(task):
+                if task == "app-topics":
+                    rows = re.findall(r"harness\.py first-run (\S+) (\d+) ", script)
+                else:
+                    [listed] = re.findall(r"^ *for row in ([^;]+); do$", script, re.MULTILINE)
+                    rows = [row.split(":") for row in listed.split()]
+                self.assertEqual([(package, int(count)) for package, count in rows],
+                                 [(package, COUNTS[package]) for package in packages])
+        self.assertEqual(sorted(sum(inventories.values(), [])), sorted(COUNTS))
+        # The run that must exit 1 stays its own, outside the reader.
+        self.assertIn("NOKO_APPSERVICE_STUCK=1", tasks["verify:app-shell"]["run"])
 
     def test_counts(self):
         text = (ROOT / "mise.toml").read_text()
@@ -378,7 +459,7 @@ class Recipes(unittest.TestCase):
                                for path in (ROOT / "odin" / package).glob("*.odin"))
                 self.assertEqual(declared, count)
                 if package == "appscreens/topics":
-                    self.assertIn(f"Finished {count} tests", text)
+                    self.assertIn(f"first-run {package} {count} ", text)
                 else:
                     self.assertRegex(text, rf"(?<![\w/]){re.escape(package)}:{count}\b")
 

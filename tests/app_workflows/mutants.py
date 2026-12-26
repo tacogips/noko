@@ -18,7 +18,8 @@ MUTANTS = [
     ("FLOWCANVAS_MUTANT", "frame_free", CANVAS, ["map_frame_values"]),
     ("FLOWS_SCREEN_MUTANT", "reread", SCREEN,
      ["first_read_in_parts", "unchanged_costs_nothing", "stamp_reads_one_part", "failure_keeps_rows",
-      "graph_refused", "activation_follows_catalog", "catalog_close_is_held", "one_show_at_a_time"]),
+      "graph_refused", "activation_follows_catalog", "catalog_close_is_held", "one_show_at_a_time",
+      "probe_errors_keep_rows"]),
     ("FLOWS_SCREEN_MUTANT", "blind_install", SCREEN, ["install_checks_offer"]),
     ("FLOWS_SCREEN_MUTANT", "prefix_scan", SCREEN, ["cost_is_visible_rows"]),
 ]
