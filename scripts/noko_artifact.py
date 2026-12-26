@@ -27,11 +27,15 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
 sys.path.insert(0, str(SCRIPTS))
+from noko_child import (  # noqa: E402
+    ACQUIRE_SECONDS, DEADLINE, Rejected, run_owned, supervise, time_left,
+)
 from odin_paths import build_dir  # noqa: E402
 
 STATE_VARIABLE = "NOKO_ARTIFACT_STATE"
@@ -71,10 +75,6 @@ class Fallback(Exception):
     """Reuse does not apply. The original command runs unchanged."""
 
 
-class Rejected(Exception):
-    """A session or its inputs cannot be trusted. Nothing is delivered."""
-
-
 def framed_digest(entries):
     """SHA-256 over sorted, length framed (name, content digest) pairs."""
     total = hashlib.sha256()
@@ -93,10 +93,38 @@ def content_digest(path):
 
 
 def walk_files(top, skipped=SKIPPED_DIRECTORIES):
-    for folder, names, files in os.walk(top, followlinks=True):
-        names[:] = sorted(name for name in names if name not in skipped)
+    """Every file below top, following links. Only a top that does not exist is empty.
+
+    A failed listing and a directory that contains itself would silently shrink
+    the build identity, so both refuse it.
+    """
+    try:
+        os.lstat(top)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise Rejected(f"unreadable input tree {Path(top).name}: {error.strerror}") from error
+    pending = [(Path(top), frozenset())]
+    while pending:
+        folder, ancestors = pending.pop()
+        files, folders = [], []
+        try:
+            info = os.stat(folder)
+            identity = (info.st_dev, info.st_ino)
+            if identity in ancestors:
+                raise Rejected(f"input tree cycle at {folder.name}")
+            with os.scandir(folder) as listing:
+                for entry in listing:
+                    if not entry.is_dir():
+                        files.append(entry.name)
+                    elif entry.name not in skipped:
+                        folders.append(entry.name)
+        except OSError as error:
+            raise Rejected(f"unreadable input tree {folder.name}: {error.strerror}") from error
+        below = ancestors | {identity}
+        pending.extend((folder / name, below) for name in sorted(folders, reverse=True))
         for name in files:
-            yield Path(folder, name)
+            yield folder / name
 
 
 def referenced_inputs(source, text):
@@ -125,10 +153,8 @@ def tree_identity(root):
                 if path.suffix == ".odin":
                     paths.update(referenced_inputs(path, path.read_bytes()))
     for tree in PREPARED_TREES:
-        # The prepared tree itself may be a placed link, so resolve its top only.
-        top = root / tree
-        for path in walk_files(os.path.realpath(top), skipped={".git", "__pycache__"}):
-            paths.add(top / path.relative_to(os.path.realpath(top)))
+        # A placed link is followed. A dangling one is refused, not read as absent.
+        paths.update(walk_files(root / tree, skipped={".git", "__pycache__"}))
     return framed_digest(
         (os.path.relpath(os.path.normpath(path), root), content_digest(path))
         for path in paths
@@ -136,10 +162,19 @@ def tree_identity(root):
     )
 
 
-def git_output(directory, *args):
-    done = subprocess.run(
-        ["git", "--no-optional-locks", "-C", str(directory), *args], capture_output=True
+def probe(argv):
+    """One metadata command with separate streams, bounded even outside an acquisition.
+
+    It owns its process group, so a helper it started ends with it.
+    """
+    status, out, err = run_owned(
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, probing=True
     )
+    return subprocess.CompletedProcess(argv, status, out, err)
+
+
+def git_output(directory, *args):
+    done = probe(["git", "--no-optional-locks", "-C", str(directory), *args])
     if done.returncode:
         raise Fallback("unproven-git")
     return done.stdout.decode()
@@ -164,7 +199,7 @@ def gitlink_identity(root):
 
 
 def command_output(argv):
-    done = subprocess.run(argv, capture_output=True)
+    done = probe(argv)
     if done.returncode:
         raise Fallback("unproven-toolchain")
     return done.stdout.strip()
@@ -218,6 +253,8 @@ class Config:
     compiler: str = "odin"
     gitlinks: object = gitlink_identity
     toolchain: object = toolchain_identity
+    clock: object = time.monotonic
+    seconds: float = ACQUIRE_SECONDS
 
 
 @dataclasses.dataclass(frozen=True)
@@ -269,17 +306,68 @@ def read_private(path, mode=0o600):
         return handle.read()
 
 
-def write_private(path, data, mode=0o600):
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    descriptor = os.open(path, flags, 0o600)
-    # Only this call created the file, so only its own partial write is removed.
+def create_private(path):
+    """Exclusively create path. Only fill_private closes the returned descriptor."""
+    return os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+
+
+def read_back(descriptor, size):
+    """The file's content, reading at most one byte more than size."""
+    found = bytearray()
+    while len(found) <= size:
+        part = os.pread(descriptor, size + 1 - len(found), len(found))
+        if not part:
+            break
+        found += part
+    return bytes(found)
+
+
+def fill_private(path, descriptor, data, mode, verify=False):
+    """Fill the file create_private made, set its mode and close it.
+
+    Returns its (device, inode), taken before the first write. Everything acts on
+    the descriptor, never on the name. After a failure the name is removed only
+    while it is proven to be this file, and the first failure is the one raised.
+    """
+    made = None
     try:
-        with os.fdopen(descriptor, "wb") as handle:
+        made = file_identity(os.fstat(descriptor))
+        with os.fdopen(descriptor, "wb", closefd=False) as handle:
             handle.write(data)
-            os.fchmod(handle.fileno(), mode)
+        if verify and read_back(descriptor, len(data)) != data:
+            raise Rejected("delivered bytes differ")
+        os.fchmod(descriptor, mode)
+        # A failed close leaves the descriptor unusable, so it is never retried.
+        closing, descriptor = descriptor, None
+        os.close(closing)
     except BaseException:
-        Path(path).unlink(missing_ok=True)
+        if descriptor is not None:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+        if made is not None:
+            retire(path, made)
         raise
+    return made
+
+
+def write_private(path, data, mode=0o600):
+    """Create path and return the (device, inode) of the file this call made."""
+    return fill_private(path, create_private(path), data, mode)
+
+
+def file_identity(info):
+    return (info.st_dev, info.st_ino)
+
+
+def retire(output, made):
+    """Remove output only while it still names the file this call produced."""
+    try:
+        if file_identity(os.lstat(output)) == made:
+            os.unlink(output)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        print(f"noko-artifact: cannot remove {Path(output).name}: {error.strerror}", file=sys.stderr)
 
 
 def member_state(config, environ):
@@ -331,103 +419,6 @@ def events(state):
         return []
 
 
-def stand_down(watchdog, writer, reaped):
-    """Stand the watchdog down, reap it and return why it failed, or None."""
-    failure = None
-    if reaped:
-        # The child is reaped, so the watchdog must not signal its identity.
-        try:
-            if os.write(writer, b".") != 1:
-                failure = OSError(errno.EIO, "the compiler watchdog was not stood down")
-        except OSError as error:
-            failure = OSError(error.errno, "the compiler watchdog was not stood down")
-        if failure:
-            # Still unreaped, so this identity is ours. It must be gone before
-            # the pipe closes, or end of file would make it signal the child.
-            with contextlib.suppress(OSError):
-                os.kill(watchdog, signal.SIGKILL)
-    with contextlib.suppress(OSError):
-        os.close(writer)
-    try:
-        status = os.waitpid(watchdog, 0)[1]
-    except OSError as error:
-        return failure or OSError(error.errno, "the compiler watchdog was not reaped")
-    if status and not failure:
-        failure = OSError(errno.ECHILD, "the compiler watchdog failed")
-    return failure
-
-
-def supervise(argv, cwd=None, env=None, capture=False):
-    """Run a compiler child that cannot outlive this process, even after SIGKILL.
-
-    Every acquisition is covered: whatever fails, the pipe is closed, the child
-    group and the watchdog are reaped, the handlers are restored and the first
-    failure is the one raised. A watchdog that failed to set up, left early or
-    could not be stood down fails the run, whatever the compiler returned.
-    """
-    reader = writer = child = watchdog = output = failure = None
-    previous = {}
-
-    def forward(number, _frame):
-        # A reaped identity may already name another process group.
-        if child.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(child.pid, number)
-
-    try:
-        reader, writer = os.pipe()
-        pipe = subprocess.PIPE if capture else None
-        child = subprocess.Popen(
-            argv, cwd=cwd, env=env, process_group=0, stdout=pipe,
-            stderr=subprocess.STDOUT if capture else None,
-        )
-        watchdog = os.fork()
-        if watchdog == 0:
-            status = 1
-            try:
-                os.close(writer)
-                os.setpgid(0, 0)
-                null = os.open(os.devnull, os.O_RDWR)
-                for descriptor in (0, 1, 2):
-                    os.dup2(null, descriptor)
-                if child.stdout:
-                    child.stdout.close()
-                if not os.read(reader, 1):
-                    os.killpg(child.pid, signal.SIGKILL)
-                status = 0
-            finally:
-                os._exit(status)
-        os.close(reader)
-        reader = None
-        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            previous[number] = signal.signal(number, forward)
-        output = child.communicate()[0]
-    finally:
-        if child is not None:
-            if child.returncode is None:
-                with contextlib.suppress(OSError):
-                    os.killpg(child.pid, signal.SIGKILL)
-                with contextlib.suppress(OSError):
-                    child.wait()
-            if child.stdout:
-                with contextlib.suppress(OSError):
-                    child.stdout.close()
-        if reader is not None:
-            with contextlib.suppress(OSError):
-                os.close(reader)
-        if watchdog:
-            failure = stand_down(watchdog, writer, child.returncode is not None)
-        elif writer is not None:
-            with contextlib.suppress(OSError):
-                os.close(writer)
-        for number, handler in previous.items():
-            signal.signal(number, handler)
-    # Reached only without an earlier failure, which keeps its precedence.
-    if failure:
-        raise failure
-    return child.returncode, output or b""
-
-
 def emit(data):
     sys.stdout.flush()
     sys.stdout.buffer.write(data)
@@ -455,50 +446,94 @@ def file_facts(info):
             info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
-def usable(path):
-    """A nonempty, executable, singly linked regular file."""
-    try:
-        info = os.lstat(path)
-    except OSError:
-        return False
+def usable(info):
+    """The stat result of a nonempty, executable, singly linked regular file."""
     return bool(
         stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size
         and info.st_mode & stat.S_IXUSR
     )
 
 
-def publish(config, state, produced, identity):
-    """Stage a sealed private copy of a verified build and rename it into place."""
+def require_name(path, made):
+    """The name must still be the file that was validated or delivered."""
+    try:
+        found = file_identity(os.lstat(path))
+    except FileNotFoundError:
+        found = None
+    if found != made:
+        raise Rejected("the output was replaced")
+
+
+@contextlib.contextmanager
+def held_product(path):
+    """One no-follow descriptor on the compiler output, or none when it cannot be one.
+
+    Holding it open also keeps its identity from being given to a later file. Yields
+    the list that owns it. A success path empties the list and closes the descriptor
+    itself; a close made here never replaces the failure that is unwinding.
+    """
+    held = []
+    try:
+        # O_NONBLOCK: a FIFO under this name must be refused, not waited for.
+        held.append(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK))
+    except OSError as error:
+        if error.errno not in (errno.ENOENT, errno.ELOOP):
+            raise
+    try:
+        yield held
+    finally:
+        if held:
+            with contextlib.suppress(OSError):
+                os.close(held.pop())
+
+
+def stage_publication(config, state, descriptor, identity):
+    """Seal a private copy of a verified build. Returns the marker to commit, or
+    None when there is no output root to seal it in."""
     placed = config.root / ".raven"
     if not placed.is_dir():
-        return False
+        return None
     output_root = Path(os.path.realpath(placed))
     if output_root.stat().st_uid != os.getuid():
         raise Rejected("the Raven output root has another owner")
+    time_left()
     holder = Path(tempfile.mkdtemp(prefix="noko-artifact.", dir=output_root))
     # Recorded before any content, so the owner can always remove it.
     with open(state / "session.holders", "a") as holders:
         holders.write(f"{holder}\n")
     staging = holder / "staging"
     staging.mkdir(mode=0o700)
-    data = produced.read_bytes()
+    # Bytes and mode come from the validated file, never from its name.
+    info = os.fstat(descriptor)
+    data = read_back(descriptor, info.st_size)
+    if len(data) != info.st_size:
+        raise Rejected("the product changed while it was read")
     write_private(staging / MASTER, data, MASTER_MODE)
     receipt = json.dumps({
         "identity": identity,
         "sha256": hashlib.sha256(data).hexdigest(),
-        "mode": stat.S_IMODE(os.lstat(produced).st_mode),
+        "mode": stat.S_IMODE(info.st_mode),
         "master": file_facts(os.lstat(staging / MASTER)),
     }).encode()
     write_private(staging / RECEIPT, receipt, RECEIPT_MODE)
     published = holder / "published"
     os.rename(staging, published)
     published.chmod(SEALED_MODE)
-    write_private(state / PUBLISHED, json.dumps({
+    return json.dumps({
         "directory": str(published),
         "receipt": hashlib.sha256(receipt).hexdigest(),
         "facts": file_facts(os.lstat(published)),
-    }).encode())
-    return True
+    }).encode()
+
+
+def commit_publication(state, publication):
+    """Write the marker. One that lands after the deadline is retired."""
+    made = write_private(state / PUBLISHED, publication)
+    try:
+        time_left()
+    except Rejected:
+        retire(state / PUBLISHED, made)
+        raise
 
 
 def sealed_master(state):
@@ -527,46 +562,130 @@ def sealed_master(state):
 
 
 def current_identity(config, environ):
-    return {
+    """One full sample. A sample that ends after the deadline is refused."""
+    identity = {
         "tree": tree_identity(config.root),
         "gitlinks": config.gitlinks(config.root),
         "toolchain": config.toolchain(config, environ),
     }
+    time_left()
+    return identity
 
 
-def require_unchanged(state, before, after, output=None):
+def require_unchanged(state, before, after):
     if before == after:
         return
-    if output is not None:
-        output.unlink(missing_ok=True)
     (state / INVALID).touch()
     raise Rejected("compile inputs changed during the session")
 
 
-def copy_out(data, destination, mode):
-    write_private(destination, data, 0o600)
+def invalidate(state):
+    with contextlib.suppress(OSError):
+        (state / INVALID).touch()
+
+
+@contextlib.contextmanager
+def delivered(state, output, made):
+    """The output exists. A later failure retires it, ends reuse and is final.
+
+    A Fallback from here would run the compiler a second time over a result that
+    could not be confirmed.
+    """
     try:
-        if destination.read_bytes() != data:
-            raise Rejected("delivered bytes differ")
-        destination.chmod(mode)
-    except BaseException:
-        destination.unlink(missing_ok=True)
+        yield
+    except BaseException as error:
+        retire(output, made)
+        invalidate(state)
+        if isinstance(error, (Fallback, OSError)):
+            raise Rejected(f"the delivery was not confirmed: {type(error).__name__}: {error}") from error
         raise
+
+
+@contextlib.contextmanager
+def ending_reuse(state, environ, output, stage):
+    """The output exists. A failure ends reuse and is recorded once.
+
+    It keeps its own type, which is never a Fallback, so nothing runs the
+    compiler again.
+    """
+    try:
+        yield
+    except BaseException as error:
+        invalidate(state)
+        # acquire records a Rejected itself.
+        if not isinstance(error, Rejected):
+            with contextlib.suppress(OSError):
+                record_event(state, environ, "failure", output, f"{stage}: {type(error).__name__}")
+        raise
+
+
+def copy_out(state, environ, data, destination, mode):
+    """Deliver sealed bytes into a new file and return its identity."""
+    # A refused creation made nothing, so it leaves the session as it was.
+    descriptor = create_private(destination)
+    with ending_reuse(state, environ, destination, "copy"):
+        return fill_private(destination, descriptor, data, mode, verify=True)
+
+
+def proven_absent(path):
+    """True only when the name is known to hold nothing. A lookup that fails for
+    any other reason proves nothing."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def produce(config, state, recipe, argv, environ, identity):
     destination = config.root / recipe.output
     record_event(state, environ, "build", recipe.output)
-    status, _ = supervise([config.compiler, *argv[1:]], config.root, environ)
+    try:
+        status, _ = supervise([config.compiler, *argv[1:]], config.root, environ)
+    except BaseException:
+        # A compiler nobody confirmed may have left an executable. It is not proven
+        # ours, so it stays, and no later acquisition trusts this session. A failure
+        # that made nothing leaves the session as it was.
+        if not proven_absent(destination):
+            with ending_reuse(state, environ, recipe.output, "supervision"):
+                raise
+        raise
     if status:
         record_event(state, environ, "failure", recipe.output, "build")
         return status
-    if not usable(destination):
-        record_event(state, environ, "failure", recipe.output, "product")
-        raise Rejected("the compiler succeeded without a usable product")
-    require_unchanged(state, identity, current_identity(config, environ), destination)
-    if not publish(config, state, destination, identity):
-        record_event(state, environ, "fallback", recipe.output, "no-output-root")
+    with contextlib.ExitStack() as owned_files:
+        with ending_reuse(state, environ, recipe.output, "product"):
+            # Opened first, so the one lookup that validates the product can only
+            # agree with the descriptor that supplies its bytes and mode.
+            held = owned_files.enter_context(held_product(destination))
+            try:
+                info = os.lstat(destination)
+            except FileNotFoundError:
+                info = None
+            if not held or info is None or not usable(info):
+                raise Rejected("the compiler succeeded without a usable product")
+            made = file_identity(info)
+            if file_identity(os.fstat(held[0])) != made:
+                raise Rejected("the output was replaced")
+        with delivered(state, destination, made):
+            # A compiler that returned late must not leave its product behind.
+            time_left()
+            require_unchanged(state, identity, current_identity(config, environ))
+            require_name(destination, made)
+            publication = stage_publication(config, state, held[0], identity)
+            # Closed before any credit, so a failed close still retires the output.
+            # It is detached first and never retried.
+            os.close(held.pop())
+            # Staging reads and writes the whole product, so the output and the
+            # deadline are checked again before either kind of success.
+            require_name(destination, made)
+            time_left()
+            if publication is None:
+                record_event(state, environ, "fallback", recipe.output, "no-output-root")
+            else:
+                commit_publication(state, publication)
     return 0
 
 
@@ -581,29 +700,56 @@ def deliver(config, state, recipe, environ, identity):
     if status:
         record_event(state, environ, "failure", recipe.output, "check")
         return status
-    copy_out(data, destination, receipt["mode"])
-    require_unchanged(state, identity, current_identity(config, environ), destination)
-    record_event(state, environ, "copy", recipe.output)
+    time_left()
+    made = copy_out(state, environ, data, destination, receipt["mode"])
+    with delivered(state, destination, made):
+        require_name(destination, made)
+        require_unchanged(state, identity, current_identity(config, environ))
+        # The last sample takes time, so the name is checked again before credit.
+        require_name(destination, made)
+        time_left()
+        record_event(state, environ, "copy", recipe.output)
     return 0
+
+
+def lock_bounded(lock):
+    """flock has no timeout, so contention is retried until the deadline refuses it."""
+    pause = 0.01
+    while True:
+        time_left()
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # A lock that arrives after the deadline is not used.
+            time_left()
+            return
+        except BlockingIOError:
+            time.sleep(min(pause, time_left()))
+            pause = min(pause * 2, 0.5)
 
 
 def acquire(config, argv, environ, cwd):
     """Produce or deliver one build. Raises Fallback or Rejected."""
     state = member_state(config, environ)
+    token = DEADLINE.set((config.clock, config.clock() + config.seconds))
     try:
-        if os.path.realpath(cwd) != str(config.root):
-            raise Fallback("other-directory")
-        recipe = parse_recipe(config, argv)
-        with open(state / PUBLISH_LOCK, "ab") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if (state / INVALID).exists():
-                raise Rejected("an earlier input change invalidated this session")
-            if os.path.lexists(config.root / recipe.output):
-                raise Rejected("the output already exists")
-            identity = current_identity(config, environ)
-            if (state / PUBLISHED).exists():
-                return deliver(config, state, recipe, environ, identity)
-            return produce(config, state, recipe, argv, environ, identity)
+        try:
+            if os.path.realpath(cwd) != str(config.root):
+                raise Fallback("other-directory")
+            recipe = parse_recipe(config, argv)
+            with open(state / PUBLISH_LOCK, "ab") as lock:
+                lock_bounded(lock)
+                if (state / INVALID).exists():
+                    raise Rejected("an earlier input change invalidated this session")
+                if os.path.lexists(config.root / recipe.output):
+                    raise Rejected("the output already exists")
+                identity = current_identity(config, environ)
+                if (state / PUBLISHED).exists():
+                    return deliver(config, state, recipe, environ, identity)
+                return produce(config, state, recipe, argv, environ, identity)
+        except Fallback:
+            # An expired acquisition is refused, never handed to a second compiler.
+            time_left()
+            raise
     except Fallback as reason:
         output = next((a[5:] for a in argv if a.startswith("-out:")), "")
         record_event(state, environ, "fallback", output, str(reason))
@@ -611,6 +757,8 @@ def acquire(config, argv, environ, cwd):
     except Rejected as reason:
         record_event(state, environ, "failure", reason=str(reason))
         raise
+    finally:
+        DEADLINE.reset(token)
 
 
 def command(argv):

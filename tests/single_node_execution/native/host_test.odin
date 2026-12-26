@@ -107,15 +107,25 @@ use_state :: proc(root: string) {
 invoke :: proc(s: ^Seen, tail: []string, a: mem.Allocator, fixed: u64 = 0) -> int {
 	clear(&s.out)
 	clear(&s.err)
+	// lifetime: both fields borrow s for this call only and end together on every
+	// exit, so no later invocation can reach a context its caller has released.
 	runhost.standalone_after_execute = after_execute
 	runhost.standalone_after_execute_ctx = s
-	defer runhost.standalone_after_execute = nil
+	defer {
+		runhost.standalone_after_execute = nil
+		runhost.standalone_after_execute_ctx = nil
+	}
 	return host.run(.Rrun, tail, {s, capture}, {ctx = s, fixed_id = fixed, prepared = prepared, admitted = admitted}, a)
 }
 
 destroy :: proc(s: ^Seen) {
 	delete(s.out)
 	delete(s.err)
+}
+
+expect_hook_clear :: proc(t: ^testing.T, loc := #caller_location) {
+	testing.expect(t, runhost.standalone_after_execute == nil, "the hook outlived its call", loc = loc)
+	testing.expect(t, runhost.standalone_after_execute_ctx == nil, "the hook context outlived its call", loc = loc)
 }
 
 saved :: proc(root: string, id: u64) -> bool {
@@ -135,6 +145,7 @@ barriers_keep_zero_or_one_create_and_recover :: proc(t: ^testing.T) {
 	for action in ([?]type_of(s.action){.Remove_Source, .Replace_Source, .Cancel_Before}) {
 		s.action, s.created = action, 0
 		code := invoke(&s, tail, context.allocator)
+		expect_hook_clear(t)
 		testing.expect_value(t, code, 1)
 		testing.expect_value(t, len(s.out), 0)
 		testing.expect_value(t, s.created, 0)
@@ -171,8 +182,25 @@ barriers_keep_zero_or_one_create_and_recover :: proc(t: ^testing.T) {
 
 	s.broken, s.created = true, 0
 	testing.expect_value(t, invoke(&s, tail, context.allocator), 1)
+	expect_hook_clear(t)
 	testing.expect_value(t, string(s.err[:]), "writing the result failed\n")
 	testing.expect_value(t, s.created, 1)
+
+	// Two contexts: an ordinary return, then an early refusal that must not reach
+	// the first one.
+	first := Seen{root = root}
+	defer destroy(&first)
+	second := Seen{root = root, action = .Cancel_Before}
+	defer destroy(&second)
+	testing.expect_value(t, invoke(&first, tail, context.allocator), 0)
+	expect_hook_clear(t)
+	created, id := first.created, first.id
+	output := strings.clone(string(first.out[:]))
+	defer delete(output)
+	testing.expect_value(t, invoke(&second, tail, context.allocator), 1)
+	expect_hook_clear(t)
+	testing.expect_value(t, second.created, 0)
+	testing.expect(t, first.created == created && first.id == id && string(first.out[:]) == output, "the first context changed")
 }
 
 Failing :: struct {
@@ -204,9 +232,19 @@ every_allocation_failure_exits_one :: proc(t: ^testing.T) {
 	for limit in 0 ..< 2000 {
 		f := Failing{context.allocator, limit}
 		code := invoke(&s, tail, {failing_proc, &f})
+		expect_hook_clear(t)
 		free_all(context.temp_allocator)
 		if code == 0 {
 			testing.expect(t, limit > 0)
+			testing.expect_value(t, string(s.out[:]), "{\"a\":1,\"b\":2}\n")
+			// A second context that is refused early leaves the first untouched.
+			other := Seen{root = root}
+			defer destroy(&other)
+			id := s.id
+			refused := Failing{context.allocator, 0}
+			testing.expect_value(t, invoke(&other, tail, {failing_proc, &refused}), 1)
+			expect_hook_clear(t)
+			testing.expect_value(t, s.id, id)
 			testing.expect_value(t, string(s.out[:]), "{\"a\":1,\"b\":2}\n")
 			return
 		}

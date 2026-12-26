@@ -55,7 +55,12 @@ def unit():
                   "workflow_cli_maps_errors_to_distinct_refusals",
                   "definition_cli_dispatch_claims_only_its_words",
                   "definition_cli_paths_collapse_and_refuse_parents",
-                  "workflow_export_refuses_before_placement")), 7, ["-vet-packages:main,workflowcli"]))
+                  "workflow_export_refuses_before_placement",
+                  "entry_visitor_streams_a_large_directory_with_one_release",
+                  "sorted_entry_names_survive_on_top_of_the_visitor",
+                  "import_discovery_holds_only_its_selection",
+                  "import_discovery_refuses_the_first_failure_in_name_order",
+                  "import_discovery_takes_eight_sources_and_refuses_nine")), 12, ["-vet-packages:main,workflowcli"]))
     for mode in check_modes.select(("none", "speed")):
         for package, names, count, extra in suites:
             label = f"unit-{Path(package).name}-{mode}"

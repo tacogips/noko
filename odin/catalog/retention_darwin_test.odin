@@ -787,15 +787,28 @@ retention_batch_retry_fails_cleanly :: proc(t: ^testing.T) {
  if !ok { return }
  expect_apply(t, &s.owner, KEEPER, req, .None)
  // The target list, then an ID and a removed list per target.
- failures := 0
- for allowed in 0 ..< 64 {
-  budget := Retention_Budget{context.allocator, allowed}
+ failures, completed := retention_budget_sweep(t, &s, req, 64, false)
+ testing.expect(t, completed, "no budget let the replay succeed")
+ testing.expectf(t, failures >= 5, "only %d allocation failures", failures)
+ // Control: a budget that always refuses must fail the completion check above.
+ refused, reached := retention_budget_sweep(t, &s, req, 8, true)
+ testing.expect(t, refused == 8 && !reached, "an always-refusing budget looked complete")
+ expect_retention_unknown(t, &s, req)
+}
+
+// Replays with one more allowed allocation each time until a replay succeeds.
+// `completed` is true only after that result passed its checks and was released.
+@(private = "file")
+retention_budget_sweep :: proc(t: ^testing.T, s: ^Store, req: Retention_Request, attempts: int, refuse_all: bool) -> (failures: int, completed: bool) {
+ for allowed in 0 ..< attempts {
+  budget := Retention_Budget{context.allocator, 0 if refuse_all else allowed}
   result, err := apply_retention(&s.owner, KEEPER, req, mem.Allocator{retention_budget_proc, &budget})
   if err == .None {
    testing.expect(t, result.replayed && len(result.targets) == 2)
    same_removed(t, result, 0, {3})
    same_removed(t, result, 1, {3})
    release_retention_result(&result)
+   completed = true
    break
   }
   failures += 1
@@ -803,6 +816,5 @@ retention_batch_retry_fails_cleanly :: proc(t: ^testing.T) {
   testing.expect(t, !s.owner.quarantined && result.targets == nil && result.plan == Digest{} && !result.replayed && result.allocator == mem.Allocator{})
   release_retention_result(&result)
  }
- testing.expectf(t, failures >= 5, "only %d allocation failures", failures)
- expect_retention_unknown(t, &s, req)
+ return
 }
