@@ -13,6 +13,7 @@ import fcntl
 import os
 import re
 import select
+import selectors
 import signal
 import subprocess
 import threading
@@ -219,6 +220,14 @@ def collected(process):
     return getattr(process, "collected_as", None)
 
 
+def withhold(process):
+    """Drops both streams from what a later settle or reap of a collected child
+    returns. Exit status, timeout and cleanup errors stay."""
+    first = collected(process)
+    if first is not None:
+        process.collected_as = first._replace(out=b"", err=b"")
+
+
 def settle(process, limit=LIMIT):
     """Drains, reaps and closes one child. Both pipes are read while it is
     awaited, and it is killed when limit seconds pass. A child is collected
@@ -255,6 +264,72 @@ def settle(process, limit=LIMIT):
     # A child that could not be reaped is tried again by the next caller.
     if process.returncode is not None:
         process.collected_as = ended
+    return ended
+
+
+def settle_all(processes, limit=LIMIT):
+    """settle() of several children at once in the calling thread: one selector
+    reads every pipe under one deadline, so that none waits for the reading of
+    another. A child that has not closed its pipes and ended by then is killed.
+    Returns the Ended of each, in order. A pipe must not have been read through
+    its own buffer before, as read_line() does not."""
+    errors = [[] for _ in processes]
+    late = [False] * len(processes)
+    taken = [{"stdout": bytearray(), "stderr": bytearray()} for _ in processes]
+    pending = [index for index, process in enumerate(processes) if collected(process) is None]
+    with selectors.DefaultSelector() as ready:
+        for index in pending:
+            process = processes[index]
+            if process.stdin is not None:
+                guarded(errors[index], "close stdin", process.stdin.close)
+                process.stdin = None
+            for name in ("stdout", "stderr"):
+                stream = getattr(process, name)
+                if stream is not None and not stream.closed:
+                    ready.register(stream.fileno(), selectors.EVENT_READ, (index, name))
+
+        def pump(deadline):
+            while ready.get_map():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return
+                for key, _ in ready.select(left):
+                    index, name = key.data
+                    chunk = guarded(errors[index], "drain", lambda: os.read(key.fd, 65536))
+                    if chunk:
+                        taken[index][name] += chunk
+                    else:
+                        ready.unregister(key.fd)
+
+        deadline = time.monotonic() + limit
+        pump(deadline)
+        for index in {key.data[0] for key in ready.get_map().values()}:
+            late[index] = True
+            guarded(errors[index], "kill", processes[index].kill)
+        # What a killed child had written. A pipe that a grandchild holds stays.
+        pump(time.monotonic() + END_GRACE)
+        for index in {key.data[0] for key in ready.get_map().values()}:
+            errors[index].append("drain: a pipe stayed open")
+    for index in pending:
+        process = processes[index]
+        try:
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            late[index] = True
+            guarded(errors[index], "kill", process.kill)
+            guarded(errors[index], "wait", lambda: process.wait(timeout=LIMIT))
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                guarded(errors[index], "close", stream.close)
+    ended = []
+    for index, process in enumerate(processes):
+        first = collected(process)
+        if first is None:
+            first = Ended(bytes(taken[index]["stdout"]), bytes(taken[index]["stderr"]), process.returncode,
+                          late[index], errors[index])
+            if process.returncode is not None:
+                process.collected_as = first
+        ended.append(first)
     return ended
 
 

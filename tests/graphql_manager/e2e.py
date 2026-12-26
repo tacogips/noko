@@ -176,7 +176,7 @@ class Host(one_shot.Host):
 def contend(writers, bodies):
     """Launches every writer before any is sent to, then posts them at once.
     Each is owned from its launch and all are collected on every path. Returns
-    the reply texts."""
+    (status, reply text, exit status) of each."""
     hosts = []
     try:
         for launch in writers:
@@ -187,14 +187,49 @@ def contend(writers, bodies):
     finally:
         for host in hosts:
             host.close()
-    return [text for _, text in replies]
+    return [(status, text, host.exit) for (status, text), host in zip(replies, hosts)]
 
 
-def post(world, binary, document, variables=None, allow=None, **host):
-    """One authenticated request. Returns the parsed reply and raw text."""
+# A writer that finds the store owner held by the other one is refused with this
+# code before any decision (odin/runhost/manager_borrow_darwin.odin). Every
+# other refusal of a race is the one of odin/managerpolicy/policy.odin decide().
+OWNER_HELD = "SESSION_CONTROL_UNAVAILABLE"
+
+
+def race_winner(replies, roots, wanted, refusals):
+    """The index of the one winner of two racing writers, or None. Both replies
+    are complete: HTTP 200 and a host that then exited 0. roots and wanted are
+    the mutation field and the whole winning value of each writer; the loser
+    carries no data and exactly one error whose code is in refusals."""
+    if len(replies) != 2:
+        return None
+    winners = []
+    for index, (status, text, code) in enumerate(replies):
+        if status != 200 or code != 0:
+            return None
+        try:
+            reply = json.loads(text)
+        except ValueError:
+            return None
+        errors = reply.get("errors")
+        value = (reply.get("data") or {}).get(roots[index])
+        if errors is None:
+            if value != wanted[index]:
+                return None
+            winners.append(index)
+        elif value is not None or len(errors) != 1 or errors[0].get("extensions", {}).get("code") not in refusals:
+            return None
+    return winners[0] if len(winners) == 1 else None
+
+
+def post(world, binary, document, variables=None, allow=None, statuses=(200,), **host):
+    """One authenticated request. Returns the parsed reply and raw text. A
+    served request answers 200, granted or refused. statuses names what else a
+    request that the engine rejects may answer."""
     h = Host(world, binary, allow or ALLOW.get(document, "read"), **host)
-    _, text = h.exchange(json.dumps({"query": document, "variables": variables or {}}))
-    # A served request exits cleanly, whether it was granted or refused.
+    status, text = h.exchange(json.dumps({"query": document, "variables": variables or {}}))
+    check(h.port is None or status in statuses, f"HTTP {status}, wanted {statuses}: {text[:200]!r}")
+    # The host then exits cleanly.
     check(h.port is None or h.exit == 0, f"host exit {h.exit}: {text[:200]!r}")
     try:
         return json.loads(text), text
@@ -319,7 +354,7 @@ def main_flow():
     got = post(w, DEBUG, skipped, {"input": w.input()}, allow="send")
     check(failure(got)[0] == "INVALID_INPUT", f"skipped root {got[1]!r}")
     for variables in ({"input": 1}, {"input": w.input(message=1)}, {}):
-        got = post(w, SPEED, SEND, variables)
+        got = post(w, SPEED, SEND, variables, statuses=(200, 400))
         check("errors" in got[0] and not got[0].get("data"), f"invalid variables {variables}: {got[1]!r}")
     reply = post(w, DEBUG, QUERY, {"id": "m"}, rid=99)
     check("data" in reply[0] and data(reply, "managerSession") is None, f"an absent run is null {reply[1]!r}")
@@ -333,7 +368,7 @@ def main_flow():
             "{ managerSession(managerSessionId: 1) { session } }",
             "mutation { sendManagerMessage(input: {}) { accepted } }",
             "{ managerSession { session } }" + " " * 10000):
-        got = post(w, DEBUG, document)
+        got = post(w, DEBUG, document, statuses=(200, 400))
         check("errors" in got[0] and not got[0].get("data"), f"bad document accepted {got[1][:200]!r}")
     got = mutate(w, DEBUG, SEND, managerSessionId="m", message="x", ifRevision=w.runs[7]["R"])
     check("errors" in got[0], f"wire revision accepted {got[1]!r}")
@@ -414,8 +449,15 @@ def fault_flow():
     bodies = [json.dumps({"query": RETRY, "variables": {"input": w.input(
         communicationId="comm-7-5", idempotencyKey=f"race{i}")}}) for i in range(2)]
     replies = contend(writers, bodies)
-    check(sum('"queued"' in r for r in replies) == 1, f"retry race {replies}")
+    queued = {"communicationId": "comm-7-5", "activeDeliveryAttemptId": "comm-7-6", "status": "queued"}
+    won = race_winner(replies, ["retryCommunicationDelivery"] * 2, [queued] * 2, ("SESSION_NOT_FOUND", OWNER_HELD))
+    if not check(won is not None, f"retry race {replies}"):
+        return
     check(w.counts() == (6, 6, 5), f"one retry child: {w.counts()}")
+    # Asked again, the loser finds the failure spent, whatever refused it before.
+    got = mutate(w, DEBUG, RETRY, communicationId="comm-7-5", idempotencyKey=f"race{1 - won}")
+    check(failure(got)[0] == "SESSION_NOT_FOUND", f"the losing retry {got[1]!r}")
+    check(w.counts() == (6, 6, 5), f"the losing retry wrote nothing: {w.counts()}")
 
     # A pending publication is never dispatched after the head moved.
     host = Host(w, DRIVER_SPEED, "send", env={"NOKO_MANAGER_STOP": "after_publish"})
@@ -447,7 +489,8 @@ def overflow_and_damage_flow():
     wide = '{ managerSession(managerSessionId: "m") { %s } }'
     got = post(w, DEBUG, wide % "a: messages b: messages")
     check(len((data(got, "managerSession") or {}).get("b", [])) == 64, f"aliased history {got[1][:200]!r}")
-    got = post(w, DEBUG, wide % "a: messages b: messages c: messages d: messages e: messages")
+    # The bound that refuses may be the engine's (200) or the transport's (500).
+    got = post(w, DEBUG, wide % "a: messages b: messages c: messages d: messages e: messages", statuses=(200, 500))
     check("errors" in got[0] and not got[0].get("data"), f"an over-budget response {got[1][:200]!r}")
     code, _, err = w.typed(SPEED, "send-manager-message", idempotency_key="k64", message="x")
     check(code == 0, f"send past the read bound {err!r}")
@@ -476,12 +519,17 @@ def claim_race_flow():
     bodies = [json.dumps({"query": SEND, "variables": {"input": w.input(rid, managerSessionId="m", message="mine")}})
               for rid in (7, 8)]
     replies = contend(writers, bodies)
-    won = [rid for rid, text in zip((7, 8), replies) if '"accepted":true' in text]
-    if not check(len(won) == 1, f"claim race {replies}"):
+    accepted = [{"accepted": True, "managerMessageId": f"comm-{rid}-1", "parsedIntent": [],
+                 "createdCommunicationIds": [f"comm-{rid}-1"], "queuedNodeIds": [], "rejectionReason": None,
+                 "workflowId": w.runs[rid]["W"], "workflowExecutionId": str(rid), "managerSessionId": "m"}
+                for rid in (7, 8)]
+    index = race_winner(replies, ["sendManagerMessage"] * 2, accepted, ("MANAGER_SESSION_MISMATCH", OWNER_HELD))
+    if not check(index is not None, f"claim race {replies}"):
         return
-    check(w.counts() == (1, 1, 1) and w.rows("SELECT manager, run FROM claims") == [("m", str(won[0]))],
+    won = (7, 8)[index]
+    check(w.counts() == (1, 1, 1) and w.rows("SELECT manager, run FROM claims") == [("m", str(won))],
           "one claim and one publication")
-    got = mutate(w, DEBUG, SEND, rid=15 - won[0], managerSessionId="m", message="mine")
+    got = mutate(w, DEBUG, SEND, rid=15 - won, managerSessionId="m", message="mine")
     check(failure(got)[0] == "MANAGER_SESSION_MISMATCH", f"the losing run {got[1]!r}")
     check(w.counts() == (1, 1, 1), "the losing run changed the ledger")
 

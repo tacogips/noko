@@ -14,8 +14,10 @@ import collections
 import hashlib
 import os
 import re
+import selectors
 import socket
 import subprocess
+import threading
 import time
 
 import owned
@@ -28,6 +30,7 @@ REPLY_LIMIT = 16 * 1024 * 1024
 # exchange and the exit all finished in time. output is everything the child
 # wrote besides the reply. echoed means that it wrote a bearer: text and output
 # are then empty.
+Trip = collections.namedtuple("Trip", "status body reply failure code out err")
 Answer = collections.namedtuple("Answer", "status text output failure echoed")
 ECHOED = "the child echoed a bearer, its output is withheld"
 HOSTS = []
@@ -53,43 +56,115 @@ def cut(reply):
     return length is not None and len(body) < int(length.group(1))
 
 
-def exchange(port, request, seconds, read=True):
-    """Sends one request and reads to the end of the reply under one deadline.
-    Returns (reply, failure). A host may refuse and close before it has taken
-    the whole request; its reply is still read. A reset after the request ends
-    the reply. With read false the client leaves after the request."""
-    deadline = time.monotonic() + seconds
-    reply = bytearray()
+CUT = "the reply was cut"
+SLOW = "the reply did not end in time"
+LONG = "the reply is too long"
+
+
+def dispatch(port, request, seconds):
+    """Connects and sends one request. Returns (the open connection, None) or
+    (None, failure). A host may refuse and close before it has taken the whole
+    request, so a send that fails that way keeps the connection."""
     try:
         connection = socket.create_connection(("127.0.0.1", port), timeout=seconds)
     except OSError as error:
-        return b"", f"no connection: {error!r}"
+        return None, f"no connection: {error!r}"
+    try:
+        connection.sendall(request)
+    except TimeoutError:
+        connection.close()
+        return None, "the request was not taken in time"
+    except OSError:
+        pass
+    except BaseException:
+        connection.close()
+        raise
+    return connection, None
+
+
+def gather(connections, deadline):
+    """Reads every connection to the end of its reply with one selector under
+    one deadline. Returns (reply, failure) of each; a None connection has
+    neither. The connections stay open."""
+    got = [bytearray() for _ in connections]
+    failures = [None] * len(connections)
+    with selectors.DefaultSelector() as ready:
+        for index, connection in enumerate(connections):
+            if connection is not None:
+                ready.register(connection, selectors.EVENT_READ, index)
+        while ready.get_map():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            for key, _ in ready.select(left):
+                index = key.data
+                try:
+                    chunk = key.fileobj.recv(65536)
+                except OSError:
+                    chunk = b""
+                got[index] += chunk
+                if len(got[index]) > REPLY_LIMIT:
+                    failures[index] = LONG
+                if not chunk or failures[index]:
+                    ready.unregister(key.fileobj)
+        for key in ready.get_map().values():
+            failures[key.data] = SLOW
+    for index, reply in enumerate(got):
+        if connections[index] is not None and failures[index] is None and cut(bytes(reply)):
+            failures[index] = CUT
+    return [(bytes(reply), failure) for reply, failure in zip(got, failures)]
+
+
+def exchange(port, request, seconds, read=True, pause=0.0):
+    """Sends one request and reads to the end of the reply under one deadline.
+    Returns (reply, failure). A host may refuse and close before it has taken
+    the whole request; its reply is still read. A reset after the request ends
+    the reply. With read false the client leaves after the request. pause is
+    the time a slow reader waits before its first read, within seconds."""
+    deadline = time.monotonic() + seconds
+    reply = bytearray()
+    connection, failure = dispatch(port, request, seconds)
+    if connection is None:
+        return b"", failure
     with connection:
-        try:
-            connection.sendall(request)
-        except TimeoutError:
-            return b"", "the request was not taken in time"
-        except OSError:
-            pass
         if not read:
             return b"", None
+        time.sleep(pause)
         try:
             while True:
                 left = deadline - time.monotonic()
                 if left <= 0:
-                    return bytes(reply), "the reply did not end in time"
+                    return bytes(reply), SLOW
                 connection.settimeout(left)
                 chunk = connection.recv(65536)
                 if not chunk:
                     break
                 reply += chunk
                 if len(reply) > REPLY_LIMIT:
-                    return bytes(reply), "the reply is too long"
+                    return bytes(reply), LONG
         except TimeoutError:
-            return bytes(reply), "the reply did not end in time"
+            return bytes(reply), SLOW
         except OSError:
             pass
-    return bytes(reply), "the reply was cut" if cut(bytes(reply)) else None
+    return bytes(reply), CUT if cut(bytes(reply)) else None
+
+
+def request_bytes(port, body, token=None, host=None, extra=(), path="/graphql"):
+    """One POST in the framing the hosts read. Without a token there is no
+    Authorization header. extra headers come before it."""
+    raw = body.encode() if isinstance(body, str) else body
+    lines = [f"POST {path} HTTP/1.1", f"Host: {host or '127.0.0.1:%d' % port}", "Content-Type: application/json",
+             f"Content-Length: {len(raw)}", *extra]
+    if token is not None:
+        lines.append(f"Authorization: Bearer {token}")
+    return "\r\n".join(lines).encode() + b"\r\n\r\n" + raw
+
+
+def parse(reply):
+    """(HTTP status or None, body text) of a raw reply."""
+    head, _, body = (reply or b"").partition(b"\r\n\r\n")
+    status = re.match(rb"HTTP/1\.[01] (\d{3}) ", head)
+    return (int(status.group(1)) if status else None), body.decode("utf-8", "replace")
 
 
 def holds(secrets, *written):
@@ -105,7 +180,9 @@ def bearers(request):
 
 
 class Host:
-    def __init__(self, argv, env, cwd, seconds=None, popen=subprocess.Popen, token=None):
+    def __init__(self, argv, env, cwd, seconds=None, popen=subprocess.Popen, token=None, refusable=False):
+        """With refusable, a child that ends without a byte of output is left to
+        finish(), which then tells its own exit status."""
         seconds = ANNOUNCE_SECONDS if seconds is None else seconds
         self.token = token or hashlib.sha256(os.urandom(32)).hexdigest()
         self.proc = popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -116,59 +193,75 @@ class Host:
         # Owned before anything is fed to it.
         HOSTS.append(self)
         try:
-            announced = owned.announce(self.proc, self.token.encode() + b"\n", seconds=seconds)
+            announced = owned.announce(self.proc, self.token.encode() + b"\n", refusable=refusable, seconds=seconds)
         except BaseException as error:
             # The notes of the failure quote the child, which was reaped.
             self.collected = True
             left = getattr(error, "left", None)
             if left is not None and holds([self.token], left.out, left.err):
+                owned.withhold(self.proc)
                 raise RuntimeError(ECHOED) from None
             raise
         self.line, self.port, self.failure, self.left = announced
-        if self.port is None:
+        if self.failure is not None:
             self.collected = True
             self.ended = self.left
             # The failure quotes the start of the line, perhaps only a part of
             # the bearer, so all of it goes.
-            if holds([self.token], self.line.encode() + self.left.out, self.left.err):
-                self.echoed, self.line, self.failure, self.left = True, "", ECHOED, None
-                self.ended = self.ended._replace(out=b"", err=b"")
+            self._screen()
+            if self.echoed:
+                self.line, self.failure, self.left = "", ECHOED, None
+
+    def _screen(self, secrets=(), replies=()):
+        """Withholds what the reaped child left, here and in what owned keeps of
+        it, if it or one of replies has a bearer."""
+        ended = self.ended
+        if ended is None or not holds({self.token, *secrets}, *replies, self.line.encode() + ended.out, ended.err):
+            return
+        self.echoed = True
+        self.ended = ended._replace(out=b"", err=b"")
+        owned.withhold(self.proc)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
 
     def close(self):
         """Ends and reaps a host that was not collected. Safe to repeat."""
         if not self.collected:
             self.collected = True
             [self.ended] = owned.reap([self.proc], grace=0.0)
+            self._screen()
 
-    def _exchange(self, raw, seconds, read, drain, kill_on_failure, secrets):
-        """The one exchange of this host: the request and the drain of both
-        pipes run together, and the child is reaped. Returns (reply, failure)."""
+    def _drive(self, talk, seconds, drain, secrets):
+        """Runs talk(port), which returns (the replies it read, failure), while
+        both pipes of the child are drained, then reaps the child. Returns what
+        talk did; with an echoed bearer the failure is ECHOED."""
         if self.echoed:
-            return b"", ECHOED
+            return (), ECHOED
         if self.port is None:
-            return b"", f"no announced URL: {self.failure}"
+            return (), f"no announced URL: {self.failure}"
         if self.collected:
-            return b"", "the host was already collected"
+            return (), "the host was already collected"
 
-        def talk():
+        def go():
             try:
-                reply, failure = exchange(self.port, raw, seconds, read)
+                return talk(self.port)
             except BaseException:
                 # The drain must not wait out its deadline for a lost client.
                 self.proc.kill()
                 raise
-            if failure is not None and (kill_on_failure or failure.startswith("no connection")):
-                # Ends the drain, which would otherwise wait for the child.
-                self.proc.kill()
-            return reply, failure
 
         self.collected = True
         try:
-            (reply, failure), ended = owned.race_threads(
-                [talk, lambda: owned.settle(self.proc, drain)], limit=seconds + drain + 30,
+            (replies, failure), ended = owned.race_threads(
+                [go, lambda: owned.settle(self.proc, drain)], limit=seconds + drain + 30,
                 unblock=[self.proc.kill])
         except BaseException:
             [self.ended] = owned.reap([self.proc], grace=0.0)
+            self._screen(secrets)
             raise
         self.ended = ended
         if failure is None and ended.timed_out:
@@ -176,18 +269,62 @@ class Host:
         if failure is None and ended.errors:
             failure = f"cleanup failed: {ended.errors}"
         # Judged on the bytes, before any of them becomes printable text.
-        if holds({self.token, *secrets}, reply, self.line.encode() + ended.out, ended.err):
-            self.echoed = True
-            self.ended = ended._replace(out=b"", err=b"")
-            return reply, ECHOED
-        return reply, failure
+        self._screen(secrets, replies)
+        return replies, ECHOED if self.echoed else failure
 
-    def request(self, raw, seconds=70.0, read=True):
+    def _exchange(self, raw, seconds, read, drain, kill_on_failure, secrets, pause=0.0):
+        """The one exchange of this host. Returns (reply, failure)."""
+        def talk(port):
+            reply, failure = exchange(port, raw, seconds, read, *((pause,) if pause else ()))
+            if failure is not None and (kill_on_failure or failure.startswith("no connection")):
+                # Ends the drain, which would otherwise wait for the child.
+                self.proc.kill()
+            return (reply,), failure
+
+        replies, failure = self._drive(talk, seconds, drain, secrets)
+        return (replies[0] if replies else b""), failure
+
+    def request(self, raw, seconds=70.0, read=True, pause=0.0):
         """One request of the caller's own bytes. Returns (reply, failure). An
         echoed bearer, the launch bearer or one that the request carries,
         withholds the reply and the output."""
-        reply, failure = self._exchange(raw, seconds, read, seconds + 30, False, bearers(raw))
+        reply, failure = self._exchange(raw, seconds, read, seconds + 30, False, bearers(raw), pause)
         return (b"" if self.echoed else reply), failure
+
+    def converse(self, talk, seconds=70.0, secrets=()):
+        """For a client that needs more than one request and reply: talk(port)
+        returns the replies it read, while the pipes are drained. Returns
+        (replies, failure); an echoed bearer withholds the replies."""
+        replies, failure = self._drive(lambda port: (talk(port), None), seconds, seconds + 30, secrets)
+        return (() if self.echoed else replies), failure
+
+    def each(self, raws, seconds=20.0):
+        """Sends every request on its own connection, also after a refused one.
+        Returns (the (reply, failure) of each connection that was tried,
+        failure of the host)."""
+        made = []
+
+        def talk(port):
+            for raw in raws:
+                made.append(exchange(port, raw, seconds))
+            return [reply for reply, _ in made]
+
+        secrets = set().union(*map(bearers, raws))
+        _, failure = self.converse(talk, seconds * len(raws), secrets)
+        return ([] if self.echoed else made), failure
+
+    def round_trip(self, body, bearer=None, auth=True, seconds=15.0):
+        """One request to /graphql with the launch bearer, or bearer, and the
+        end of the child. Returns a Trip; a result counts only if failure is
+        None and the caller accepts status and code."""
+        if self.port is None:
+            code, out, err = self.finish(seconds)
+            return Trip(None, "", "", f"no announced URL: {self.failure}", code, out, err)
+        raw = request_bytes(self.port, body, (bearer or self.token) if auth else None)
+        reply, failure = Host.request(self, raw, seconds)
+        status, text = parse(reply)
+        code, out, err = self.finish()
+        return Trip(status, text, reply.decode("utf-8", "replace"), failure, code, out, err)
 
     def finish(self, seconds=30.0):
         """Reaps the child once. Returns (exit status, or None for a child that
@@ -195,9 +332,7 @@ class Host:
         if not self.collected:
             self.collected = True
             self.ended = owned.settle(self.proc, seconds)
-            if holds([self.token], self.line.encode() + self.ended.out, self.ended.err):
-                self.echoed = True
-                self.ended = self.ended._replace(out=b"", err=b"")
+            self._screen()
         ended = self.ended
         code = None if ended.timed_out else ended.code
         return code, ended.out.decode("utf-8", "replace"), ended.err.decode("utf-8", "replace")
@@ -207,22 +342,80 @@ class Host:
         if self.echoed:
             return Answer(None, "", "", ECHOED, True)
         if self.port is None:
-            output = self.line + (self.left.out + self.left.err).decode("utf-8", "replace")
-            return Answer(None, "", output, f"no announced URL: {self.failure}", False)
-        raw = body.encode()
-        head = ["POST /graphql HTTP/1.1", f"Host: {host or '127.0.0.1:%d' % self.port}",
-                "Content-Type: application/json", f"Content-Length: {len(raw)}"]
-        if auth:
-            head.append(f"Authorization: Bearer {token or self.token}")
-        request = "\r\n".join(head).encode() + b"\r\n\r\n" + raw
+            left = (self.left.out + self.left.err).decode("utf-8", "replace") if self.left else ""
+            return Answer(None, "", self.line + left, f"no announced URL: {self.failure}", False)
+        request = request_bytes(self.port, body, (token or self.token) if auth else None, host)
         reply, failure = self._exchange(request, seconds, True, seconds, True, [token or self.token])
-        head, _, payload = reply.partition(b"\r\n\r\n")
-        status = re.match(rb"HTTP/1\.[01] (\d{3}) ", head)
-        code = int(status.group(1)) if status else None
+        code, payload = parse(reply)
         if self.echoed:
             return Answer(code, "", "", ECHOED, True)
         output = self.line + (self.ended.out + self.ended.err).decode("utf-8", "replace")
-        return Answer(code, payload.decode("utf-8", "replace"), output, failure, False)
+        return Answer(code, payload, output, failure, False)
+
+
+def race(hosts, body, seconds=15.0, thread_factory=threading.Thread):
+    """round_trip() of one body to every host at once: every request is sent
+    before any reply is waited for. Two workers in all, one that drains the
+    pipes of every child and one that owns every connection. Returns a Trip per
+    host and leaves every child collected. An error or a failed start of a
+    worker is raised after both ended; the hosts are then the caller's to
+    close."""
+    raws = [None if host.port is None else request_bytes(host.port, body, host.token) for host in hosts]
+    procs = [host.proc for host in hosts]
+
+    def kill_all():
+        for proc in procs:
+            proc.kill()
+
+    def send():
+        connections = [None] * len(hosts)
+        refused = [None] * len(hosts)
+        try:
+            for index, host in enumerate(hosts):
+                if raws[index] is None:
+                    refused[index] = f"no announced URL: {host.failure}"
+                else:
+                    connections[index], refused[index] = dispatch(host.port, raws[index], seconds)
+            read = gather(connections, time.monotonic() + seconds)
+            made = [(reply, refused[index] or failure) for index, (reply, failure) in enumerate(read)]
+            for proc, (_, failure) in zip(procs, made):
+                # Ends the drain, which would otherwise wait for this child.
+                if failure not in (None, CUT):
+                    proc.kill()
+            return made
+        except BaseException:
+            kill_all()
+            raise
+        finally:
+            for connection in connections:
+                if connection is not None:
+                    connection.close()
+
+    def drain():
+        try:
+            return owned.settle_all(procs, seconds + 30)
+        except BaseException:
+            kill_all()
+            raise
+
+    made, ended = owned.race_threads([send, drain], limit=seconds * 2 + 90,
+                                     unblock=[proc.kill for proc in procs], thread_factory=thread_factory)
+    trips = []
+    for host, raw, (reply, failure), left in zip(hosts, raws, made, ended):
+        if not host.collected:
+            host.collected = True
+            host.ended = left
+            host._screen(bearers(raw), [reply])
+        code, out, err = host.finish()
+        if failure is None and host.ended.timed_out:
+            failure = "the one-shot host never exited"
+        if failure is None and host.ended.errors:
+            failure = f"cleanup failed: {host.ended.errors}"
+        if host.echoed:
+            reply, failure = b"", ECHOED
+        status, text = parse(reply)
+        trips.append(Trip(status, text, reply.decode("utf-8", "replace"), failure, code, out, err))
+    return trips
 
 
 def misuse(argv, env, cwd, seconds=10.0, popen=subprocess.Popen):

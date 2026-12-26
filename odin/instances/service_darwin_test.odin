@@ -780,6 +780,38 @@ write_during_projection :: proc(user: rawptr, _: ^Projection) {
 	contention.why, _ = call(contention.to, {verb = .Remove, identity = "alpha", expected = 1})
 }
 
+// Checks that every block is zero when it is released and counts live blocks.
+@(private = "file")
+Scrubbed :: struct {
+	backing:            mem.Allocator,
+	live, frees, dirty: int,
+}
+
+@(private = "file")
+scrubbed :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> ([]u8, mem.Allocator_Error) {
+	state := (^Scrubbed)(data)
+	if mode == .Free && old_memory != nil {
+		state.frees += 1
+		state.live -= 1
+		for b in ([^]u8)(old_memory)[:old_size] {
+			if b != 0 {
+				state.dirty += 1
+				break
+			}
+		}
+	}
+	out, err := state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, location)
+	if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && err == nil && size > 0 {state.live += 1}
+	return out, err
+}
+
 @(test)
 names_projection_is_locked_and_value_free :: proc(t: ^testing.T) {
 	f := fixture(t)
@@ -801,6 +833,44 @@ names_projection_is_locked_and_value_free :: proc(t: ^testing.T) {
 	contention := Contention{to = to}
 	testing.expect_value(t, project(to, "alpha", write_during_projection, &contention), Error.None)
 	testing.expect_value(t, contention.why, Error.Busy)
+	testing.expect_value(t, image_of(f), before)
+
+	// A pinned read refuses another root with identical bytes before its lock.
+	pin, pin_why := root_identity(f.root)
+	testing.expect_value(t, pin_why, Error.None)
+	kept := fmt.tprintf("%s.kept", f.root)
+	if posix.rename(cpath(f.root), cpath(kept)) != 0 { testing.fail_now(t, "cannot move the store aside") }
+	testing.expect(t, posix.mkdir(cpath(f.root), transmute(posix.mode_t)u16(0o700)) == .OK)
+	substitute := fmt.tprintf("%s/%s", f.root, IMAGE_NAME)
+	put_file(t, substitute, before)
+	other: Seen
+	{
+		dir, _, root_why := open_root(f.root)
+		testing.expect_value(t, root_why, Error.None)
+		if root_why != .None { return }
+		defer _ = close_fd(dir)
+		testing.expect_value(t, lock_writer(dir), Error.None)
+		// Without a pin the read reaches the held lock.
+		testing.expect_value(t, project(to, "alpha", record_projection, &other), Error.Busy)
+		testing.expect_value(t, project_pinned(to, "alpha", pin, record_projection, &other), Error.Unsafe)
+		testing.expect_value(t, other.calls, 0)
+		testing.expect_value(t, image_of(f), before)
+	}
+	testing.expect(t, posix.unlink(cpath(substitute)) == .OK && posix.rmdir(cpath(f.root)) == .OK)
+	if posix.rename(cpath(kept), cpath(f.root)) != 0 { testing.fail_now(t, "cannot restore the store") }
+
+	// The pinned root is read once, names only, with every owned block wiped.
+	state := Scrubbed{backing = context.allocator}
+	checked := mem.Allocator{procedure = scrubbed, data = &state}
+	testing.expect_value(t, project_pinned(to, "alpha", pin, record_projection, &other, checked), Error.None)
+	testing.expect(t, other.calls == 1 && other.row.count == 2 && other.row.revision == 1)
+	testing.expect_value(t, string(other.row.names[0].b[:other.row.names[0].n]), "A_NAME")
+	testing.expect_value(t, string(other.row.names[1].b[:other.row.names[1].n]), "b_name")
+	testing.expect(t, state.frees > 0 && state.dirty == 0 && state.live == 0)
+	testing.expect_value(t, image_of(f), before)
+	held := Contention{to = to}
+	testing.expect_value(t, project_pinned(to, "alpha", pin, write_during_projection, &held), Error.None)
+	testing.expect_value(t, held.why, Error.Busy)
 	testing.expect_value(t, image_of(f), before)
 
 	testing.expect_value(t, project(to, "missing", record_projection, &seen), Error.Not_Found)
