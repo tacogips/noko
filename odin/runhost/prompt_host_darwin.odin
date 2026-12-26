@@ -33,6 +33,8 @@ Prompt_Host :: struct {
 	root_fd, host_fd: i32,
 	device: u64,
 	owns_fds: bool,
+	// Observes the descriptor releases in a test build; empty otherwise.
+	release_probe: st.Release_Probe,
 	owner: st.Owner,
 	token: u64,
 	owner_live: bool,
@@ -137,12 +139,27 @@ prompt_host_new :: proc(a: mem.Allocator) -> (h: ^Prompt_Host, ok: bool) {
 
 // Wipe and release once. Safe on a partly built host.
 prompt_host_close :: proc(h: ^Prompt_Host) {
-	if h == nil {return}
+	_ = prompt_host_close_checked(h)
+}
+
+@(private)
+prompt_host_seam :: proc(h: ^Prompt_Host, platform: Platform) {
+	when st.RELEASE_FAULTS {
+		h.release_probe = platform.release_probe
+		h.owner.release_probe = platform.release_probe
+	}
+}
+
+// As prompt_host_close. False when the owner or a directory did not close,
+// now or after an earlier append of this host. Borrowed directories stay open.
+prompt_host_close_checked :: proc(h: ^Prompt_Host) -> (released: bool) {
+	if h == nil {return true}
 	a := h.a
-	if h.owner_live {_ = st.close(&h.owner, h.token)}
+	released = true
+	if h.owner_live && st.close(&h.owner, h.token).reason != .None {released = false}
 	if h.owns_fds {
-		close_fd(h.host_fd)
-		close_fd(h.root_fd)
+		if !release_slot(h.release_probe, &h.host_fd) {released = false}
+		if !release_slot(h.release_probe, &h.root_fd) {released = false}
 	}
 	if h.plan != nil {fr.plan_release(&h.plan)}
 	if h.engines != nil {
@@ -157,6 +174,7 @@ prompt_host_close :: proc(h: ^Prompt_Host) {
 	}
 	mem.zero_explicit(h, size_of(Prompt_Host))
 	free(h, a)
+	return
 }
 
 @(private)
@@ -565,7 +583,15 @@ prompt_session :: proc(s: ^Session, out: ^Report) {
 		set_store_error(out, reason, .Validate)
 		return
 	}
-	defer prompt_host_close(h)
+	prompt_host_seam(h, s.platform)
+	prompt_session_run(s, out, h)
+	// The view is copied into the report, so a failed release leaves it whole.
+	if !prompt_host_close_checked(h) {s.cleanup_failed = true}
+}
+
+@(private = "file")
+prompt_session_run :: proc(s: ^Session, out: ^Report, h: ^Prompt_Host) {
+	req := s.req
 	if s.guard != nil || req.profile_mode || len(req.allow_model) != 0 || req.progress.enabled {
 		report_error(out, "unsupported")
 		return

@@ -61,6 +61,7 @@ prompt_attach :: proc(s: ^Session, h: ^Prompt_Host) {
 	s.token = h.token
 	s.result_ctx = {host_fd = h.host_fd, device = h.device, identity = s.identity}
 	s.mon.policy = h.policy.recovery
+	prompt_host_seam(h, s.platform)
 	prompt_sync(s)
 }
 
@@ -75,7 +76,7 @@ prompt_release :: proc(s: ^Session) {
 	if p.host != nil {
 		s.host_fd, s.root_fd = -1, -1
 		s.plan, s.head, s.scratch = nil, nil, nil
-		prompt_host_close(p.host)
+		if !prompt_host_close_checked(p.host) {s.cleanup_failed = true}
 	}
 	mem.zero_explicit(p, size_of(Prompt_Live))
 	free(p, s.a)

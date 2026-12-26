@@ -374,6 +374,9 @@ Report :: struct {
 	container:  Container_Detail,
 	// Set with the call_* codes and a callee refusal.
 	call:       Call_Detail,
+	// An owner or a descriptor of this run did not close. What was committed
+	// and the view stand; a successful exit becomes a failure.
+	cleanup_failed: bool,
 }
 
 // Named coordinator boundaries a test-only barrier may observe (or, in
@@ -438,6 +441,9 @@ Platform :: struct {
 	// Coordinator thread only; the clock callback's copy of this struct never
 	// touches it. lifetime: owned by the CLI entry's Trace, which outlives execute; nil when off.
 	trace: ^tm.Recorder,
+	// Observes every checked release of a session, its store owner and its
+	// prompt or family host in a test build; empty otherwise.
+	release_probe: st.Release_Probe,
 }
 
 report_error :: proc "contextless" (out: ^Report, code: string) {

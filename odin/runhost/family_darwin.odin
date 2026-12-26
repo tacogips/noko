@@ -42,6 +42,7 @@ Family_Session :: struct {
 	next_gen:    u64,
 	has_row:     bool,
 	row:         Family_Row,
+	cleanup_failed: bool, // a release did not succeed
 }
 
 // family_main serves run-child, resume-child and cancel-child. Pure parsing
@@ -82,29 +83,39 @@ family_execute :: proc(req: Family_Request, platform: Platform, a: mem.Allocator
 	}
 	f.a, f.platform, f.req, f.out = a, platform, req, &out
 	f.root_fd, f.host_fd = -1, -1
-	defer family_cleanup(f)
+	family_session(f)
+	// The row is read for the output and exit while the session is live.
+	code := family_report(f, platform)
+	if !family_cleanup(f) {
+		out.cleanup_failed = true
+		if out.kind != .Error {write_cleanup_line(&out, platform)}
+		if code == 0 {code = 1}
+	}
+	return code
+}
+
+@(private = "file")
+family_session :: proc(f: ^Family_Session) {
+	a, req, out := f.a, f.req, f.out
+	err: mem.Allocator_Error
 	f.ws_a, err = new(rs.Family_Workspace, a)
 	if err == nil {f.ws_b, err = new(rs.Family_Workspace, a)}
 	if err != nil {
-		report_error(&out, "out_of_memory")
+		report_error(out, "out_of_memory")
 	} else if req.verb == .Run_Child {
 		family_create_run(f)
 	} else {
 		family_reopen_run(f)
 	}
-	return family_report(f, platform)
 }
 
 @(private)
-family_cleanup :: proc(f: ^Family_Session) {
+family_cleanup :: proc(f: ^Family_Session) -> (released: bool) {
 	a := f.a
-	if f.owner_live {
-		_ = st.close(&f.owner, f.token)
-		f.owner_live = false
-	}
+	family_close_owner(f)
 	if f.armed && f.platform.disarm != nil {f.platform.disarm(f.platform.ctx)}
-	if f.host_fd >= 0 {close_fd(f.host_fd)}
-	if f.root_fd >= 0 {close_fd(f.root_fd)}
+	if !release_slot(f.platform.release_probe, &f.host_fd) {f.cleanup_failed = true}
+	if !release_slot(f.platform.release_probe, &f.root_fd) {f.cleanup_failed = true}
 	family_release_snapshots(f)
 	if f.plans.parent != nil {fr.plan_release(&f.plans.parent)}
 	if f.plans.child != nil {fr.plan_release(&f.plans.child)}
@@ -116,8 +127,17 @@ family_cleanup :: proc(f: ^Family_Session) {
 		mem.zero_explicit(f.ws_b, size_of(rs.Family_Workspace))
 		free(f.ws_b, a)
 	}
+	released = !f.cleanup_failed
 	mem.zero_explicit(f, size_of(Family_Session))
 	free(f, a)
+	return
+}
+
+@(private)
+family_close_owner :: proc(f: ^Family_Session) {
+	if !f.owner_live {return}
+	f.owner_live = false
+	if st.close(&f.owner, f.token).reason != .None {f.cleanup_failed = true}
 }
 
 @(private)
@@ -327,6 +347,7 @@ family_acquire :: proc(f: ^Family_Session) -> st.Status {
 	if status.reason == .None {
 		f.token = token
 		f.owner_live = true
+		when st.RELEASE_FAULTS {f.owner.release_probe = f.platform.release_probe}
 	}
 	return status
 }
@@ -728,8 +749,8 @@ family_unknown :: proc(f: ^Family_Session, prev: st.Stamp, result: st.Commit_Res
 	out.unknown_prop_rev, out.unknown_prop_digest = result.revision, result.digest
 	report_error(out, "unknown_commit")
 	if f.owner_live {
-		_ = st.close(&f.owner, f.token)
-		f.owner, f.token, f.owner_live = {}, 0, false
+		family_close_owner(f)
+		f.owner, f.token = {}, 0
 	}
 	ist := family_acquire(f)
 	if ist.reason != .None {return}

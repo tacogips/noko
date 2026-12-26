@@ -91,7 +91,9 @@ close :: proc(owner: ^Owner, token: u64) -> Status {
  invalidate_cursor(owner)
  owner.lock_fd = -1
  owner.root_fd = -1
- if posix.close(posix.FD(lock)) != .OK {status.reason = .IO}
- if posix.close(posix.FD(root)) != .OK {status.reason = .IO}
+ if !owner_close_fd(owner, lock) {status.reason = .IO}
+ if !owner_close_fd(owner, root) {status.reason = .IO}
+ // A late close of an earlier publication on this owner.
+ if owner.cleanup_failed {status.reason = .IO}
  return status
 }

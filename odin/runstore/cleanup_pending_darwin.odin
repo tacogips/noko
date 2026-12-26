@@ -30,11 +30,19 @@ cleanup_pending :: proc(dir, selected: i32, device: u64, uid: u32, owner: ^Owner
  if !private_metadata(before, kind, device, uid, true) {return .Policy}
  fd := sys_openat(posix.FD(dir), "pending", {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
  if fd < 0 {return checked_open_error(io_errno()^, false)}
- defer posix.close(fd)
- opened, ok := fd_metadata(i32(fd))
+ // Pinned through the unlink and released before this returns: a failed
+ // release stops the caller before it stages anything.
+ reason := unlink_pinned_pending(dir, selected, i32(fd), before, device, uid, owner, token, run_id, kind)
+ if !owner_close_fd(owner, i32(fd)) && reason == .None {return .IO}
+ return reason
+}
+
+@(private = "file")
+unlink_pinned_pending :: proc(dir, selected, fd: i32, before: Metadata, device: u64, uid: u32, owner: ^Owner, token, run_id: u64, kind: Entry_Kind) -> Reason {
+ opened, ok := fd_metadata(fd)
  if !ok {return .IO}
  if !same_inode(before, opened) {return .Ownership_Lost}
- if binding_reason := named_binding_reason(dir, i32(fd), "pending", kind, device, uid); binding_reason != .None {return binding_reason}
+ if binding_reason := named_binding_reason(dir, fd, "pending", kind, device, uid); binding_reason != .None {return binding_reason}
  if owner != nil {
   if reason := validate_owner_binding(owner, token); reason != .None {return reason}
   name, valid := run_name(run_id)
@@ -43,7 +51,7 @@ cleanup_pending :: proc(dir, selected: i32, device: u64, uid: u32, owner: ^Owner
   copy(raw[:16], name[:])
   if !private_named_binding(owner.root_fd, dir, cstring(&raw[0]), .Directory, device, uid) ||
      !private_named_binding(dir, selected, "journal", kind, device, uid) ||
-     !private_named_binding(dir, i32(fd), "pending", kind, device, uid) {return .Ownership_Lost}
+     !private_named_binding(dir, fd, "pending", kind, device, uid) {return .Ownership_Lost}
  }
  // The namespace is required to exclude uncooperative same-uid renamers.
  if posix.unlinkat(posix.FD(dir), "pending", {}) != .OK {return .IO}

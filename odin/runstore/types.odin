@@ -63,6 +63,11 @@ Summary :: struct {
 	contract: Contract,
 }
 
+// Closes one descriptor and says whether that succeeded. Only the private read
+// helpers take one, as a parameter; their public callers pass native_release.
+@(private)
+Release :: proc "contextless" (fd: i32, ctx: rawptr) -> bool
+
 // The coordinator serializes all use. Tokens and cursors never cross processes.
 Owner :: struct {
 	self: ^Owner,
@@ -85,6 +90,11 @@ Owner :: struct {
 	review_claimed: bool,
 	// Set only beside the cursor of a definite window append, and cleared with it.
 	verified: Verified_Tail,
+	// A descriptor of a publication did not close. Kept until close, which
+	// reports it; only a fresh acquisition clears it.
+	cleanup_failed: bool,
+	// Observes the releases through this owner in a test build; empty otherwise.
+	release_probe: Release_Probe,
 }
 
 // What one window append established by reading its synced candidate back in

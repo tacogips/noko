@@ -220,7 +220,8 @@ rerun_derive_with :: proc(req: Derive_Request, guard: ^Rerun_Guard, platform: Pl
 	s.result_ctx.host_fd = -1
 	s.identity = {run_id = req.child}
 	s.expected = expected
-	defer cleanup_session(s)
+	released := false
+	defer if !released {cleanup_session(s)}
 	w, provisioned := derive_provision(s, a)
 	defer if w != nil {
 		mem.zero_explicit(w, size_of(Derive_Work))
@@ -234,6 +235,8 @@ rerun_derive_with :: proc(req: Derive_Request, guard: ^Rerun_Guard, platform: Pl
 	if done != nil && result.published && out.kind == .View_Report && out.view.has_terminal {
 		done.manifest, done.head, done.cause = w.manifest, s.stamp, out.view.terminal.cause
 	}
+	released = true
+	if !cleanup_session(s) {out.cleanup_failed = true}
 	return exit_for_report(out)
 }
 

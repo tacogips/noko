@@ -877,3 +877,45 @@ prompt_reopen_refusal_wipes_retired_workspaces :: proc(t: ^testing.T) {
 	head, _, summary, _, status := reopen_prompt(&f.owner, f.token, f.header, f.binding, f.anchor, nil, nil, nil, nil, f.a, f.b)
 	testing.expect(t, status.reason == .None && head != nil && summary.revision == 2 && f.owner.recovery_required)
 }
+
+// Paired create releases the pinned candidate and the directory after the
+// selection, a paired append the pin, the source image and the directory. The
+// writer has its own checked close and still selects nothing when it fails.
+@(test)
+prompt_late_close_failures_keep_the_pair_and_reach_owner_close :: proc(t: ^testing.T) {
+	for create_fail in 0 ..= 2 {
+		f: Prompt_Fix
+		defer pf_close(&f)
+		if !pf_open(t, &f) {return}
+		fault: Release_Count
+		late_arm(&f.owner, &fault, create_fail)
+		created, stamp := create_prompt(&f.owner, f.token, f.header, f.binding, f.anchor, f.out)
+		if !testing.expect_value(t, created.status.reason, Reason.None) {return}
+		testing.expect(t, fault.calls == 2 && stamp.digest == created.digest)
+		head, _, summary, read := committed_prompt(i32(f.root), f.header, f.plan, f.anchor, nil, nil, nil, nil, f.a, f.b)
+		testing.expect(t, read.reason == .None && head != nil && summary.digest == created.digest)
+		f.owner.release_probe = {}
+		testing.expect_value(t, close(&f.owner, f.token).reason, Reason.IO if create_fail != 0 else Reason.None)
+	}
+	for append_fail in 1 ..= 3 {
+		f: Prompt_Fix
+		defer pf_close(&f)
+		if !pf_create(t, &f) {return}
+		fault: Release_Count
+		late_arm(&f.owner, &fault, append_fail)
+		result, successor := pf_append(t, &f)
+		if !testing.expect_value(t, result.status.reason, Reason.None) {return}
+		testing.expect(t, fault.calls == 3 && successor.revision == 2 && successor.digest == result.digest)
+		head, _, summary, read := committed_prompt(i32(f.root), f.header, f.plan, f.anchor, nil, nil, nil, nil, f.a, f.b)
+		testing.expect(t, read.reason == .None && head != nil && summary.revision == 2 && summary.digest == result.digest)
+		f.owner.release_probe = {}
+		testing.expect_value(t, close(&f.owner, f.token).reason, Reason.IO)
+	}
+	f: Prompt_Fix
+	defer pf_close(&f)
+	if !pf_create(t, &f) {return}
+	result, successor := pf_append(t, &f, writer_close = pf_failed_close)
+	testing.expect(t, result.status.reason == .IO && successor == (Stamp{}))
+	_, _, summary, read := committed_prompt(i32(f.root), f.header, f.plan, f.anchor, nil, nil, nil, nil, f.a, f.b)
+	testing.expect(t, read.reason == .None && summary.revision == 1)
+}

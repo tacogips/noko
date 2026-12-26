@@ -14,6 +14,7 @@ import "core:testing"
 import fr "../flowrun"
 import rp "../reviewpersist"
 import rs "../runstate"
+import st "../runstore"
 
 @(private = "file")
 RH_REVIEW_PLAN :: `{"format":"noko-local-v1","id":"rv","entryStepId":"start",
@@ -33,6 +34,8 @@ Rv_World :: struct {
 	proof_fails: bool,
 	roles: [16]fr.Review_Role,
 	done: Review_Completion,
+	// Checked releases; release fail_at (one based) reports failure.
+	count: st.Release_Count,
 }
 
 @(private = "file")
@@ -122,7 +125,7 @@ rv_world :: proc() -> Rv_World {
 rv_platform :: proc(w: ^Rv_World) -> Platform {
 	return Platform{
 		ctx = w, snapshot = rv_snapshot, arm = fake_arm, disarm = fake_disarm, signalled = fake_signalled,
-		wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot,
+		wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot, release_probe = {count = &w.count},
 	}
 }
 
@@ -379,4 +382,40 @@ review_host_wrong_receipt_fails_closed_without_overwrite :: proc(t: ^testing.T) 
 	// The untrusted receipt is neither repaired nor replaced.
 	now, err := os.read_entire_file(path, context.temp_allocator)
 	testing.expect(t, err == nil && string(now) == string(damaged))
+}
+
+// An accepted review whose final release fails keeps the acceptance, starts no
+// further role and exits nonzero.
+@(test)
+review_host_exit_reports_a_failed_release_beside_acceptance :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fixture_store(t, &tmpl, "/rh-review-release-XXXXXX")
+	w := rv_world()
+	code, _, first := rv_run(&w, rv_request(root, 43))
+	testing.expect(t, code == 0 && first.accepted)
+	releases, starts := w.count.calls, w.starts
+
+	// The same drive on its own store, failing its last release.
+	other: [posix.PATH_MAX + 1]u8
+	fresh := fixture_store(t, &other, "/rh-review-release-late-XXXXXX")
+	faulted := rv_world()
+	faulted.count.fail_at = releases
+	code2, out2, second := rv_run(&faulted, rv_request(fresh, 43))
+	testing.expect(t, code2 == 1 && out2.cleanup_failed && out2.kind != .Error)
+	testing.expect(t, second.accepted && second.revision == first.revision && second.view == first.view)
+	testing.expect(t, faulted.count.calls == releases && faulted.starts == starts)
+
+	again := rv_request(root, 43)
+	again.resume, again.file, again.max_steps, again.deadline_ms = true, "", 0, 0
+	w.count.calls = 0
+	code3, out3, clean := rv_run(&w, again)
+	testing.expect(t, code3 == 0 && !out3.cleanup_failed && clean.accepted)
+	observed := w.count.calls
+	for k in 1 ..= observed {
+		w.count = {fail_at = k}
+		code4, out4, result := rv_run(&w, again)
+		testing.expectf(t, code4 == 1 && out4.cleanup_failed, "release %d exits zero", k)
+		testing.expect(t, result.accepted && result.revision == clean.revision && result.digest == clean.digest)
+		testing.expect(t, w.count.calls == observed && w.starts == starts)
+	}
 }

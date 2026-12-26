@@ -354,6 +354,12 @@ sync_file_and_dir :: proc(fd: i32, dir: i32) -> st.Reason {
 // closes the descriptor exactly once.
 @(private)
 walk_root :: proc(root: string) -> (fd: i32, device: u64, inode: u64, reason: st.Reason) {
+	return walk_root_releasing(root, {})
+}
+
+// walk_root with every close of the walk observed by probe.
+@(private)
+walk_root_releasing :: proc(root: string, probe: st.Release_Probe) -> (fd: i32, device: u64, inode: u64, reason: st.Reason) {
 	if !root_spelling_ok(root) {
 		return -1, 0, 0, .Policy
 	}
@@ -366,7 +372,8 @@ walk_root :: proc(root: string) -> (fd: i32, device: u64, inode: u64, reason: st
 	}
 	keep := false
 	defer if !keep {
-		posix.close(posix.FD(cur))
+		// The walk already failed, so this close adds nothing to its reason.
+		_ = release_fd(probe, i32(cur))
 	}
 	start := 1
 	last := false
@@ -395,11 +402,16 @@ walk_root :: proc(root: string) -> (fd: i32, device: u64, inode: u64, reason: st
 		// Exact spelling at every prefix: a case-aliased or otherwise
 		// non-canonical component reports a different kernel path.
 		if !getpath_equals(i32(next), root[:end]) {
-			posix.close(posix.FD(next))
+			_ = release_fd(probe, i32(next))
 			return -1, 0, 0, .Policy
 		}
-		posix.close(posix.FD(cur))
+		// The child is held before the parent goes, so a failed close of the
+		// parent releases the child and returns no directory.
+		parent := cur
 		cur = next
+		if !release_fd(probe, i32(parent)) {
+			return -1, 0, 0, .IO
+		}
 		last = end == len(root)
 		start = end + 1
 	}

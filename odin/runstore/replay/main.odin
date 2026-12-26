@@ -17,6 +17,7 @@ View :: struct {
 	receiptRev, launches, uncertain, acknowledged: int,
 	lost: bool,
 	proposed: int,
+	dirty: bool,
 }
 
 Input :: struct { op: string, actor, expected: int }
@@ -24,7 +25,7 @@ Expected :: struct { prev, cur: View, outcome: string }
 
 decode_view :: proc(v: q.Value) -> (x: View, err: q.Decode_Error) {
 	r := q.expect_record(v) or_return
-	q.require_exact_fields(r, {"owner","head","phase","attempt","receipt","receiptRev","launches","uncertain","acknowledged","lost","proposed"}) or_return
+	q.require_exact_fields(r, {"owner","head","phase","attempt","receipt","receiptRev","launches","uncertain","acknowledged","lost","proposed","dirty"}) or_return
 	x.owner = q.expect_int(q.field_value(r,"owner"),int) or_return
 	x.head = q.expect_int(q.field_value(r,"head"),int) or_return
 	x.phase = q.expect_string(q.field_value(r,"phase")) or_return
@@ -36,6 +37,7 @@ decode_view :: proc(v: q.Value) -> (x: View, err: q.Decode_Error) {
 	x.acknowledged = q.expect_int(q.field_value(r,"acknowledged"),int) or_return
 	x.lost = q.expect_bool(q.field_value(r,"lost")) or_return
 	x.proposed = q.expect_int(q.field_value(r,"proposed"),int) or_return
+	x.dirty = q.expect_bool(q.field_value(r,"dirty")) or_return
 	return
 }
 
@@ -56,7 +58,21 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (x: Expected, err: q
 	return
 }
 
+// An append releases the writer, the pinned candidate, the source image and
+// then the run directory. When an earlier cancelled append left its staging file,
+// the append first releases that pin too. The lateFail row fails the last
+// release, the directory, after its real close. Only the copy replay_stage.py
+// makes has a probe to arm.
+APPEND_RELEASES :: 4
+
+when store.RELEASE_FAULTS {
+	Late_Count :: store.Release_Count
+} else {
+	Late_Count :: struct {}
+}
+
 State :: struct {
+	late: Late_Count,
 	path: [64]u8,
 	root: posix.FD,
 	created: bool,
@@ -69,12 +85,20 @@ State :: struct {
 	prev, cur: View,
 	outcome: string,
 	cancel_count: int,
+	// A row was refused, so teardown must not assert over its report.
+	rejected: bool,
 }
 
 // The replay creates ordinary journals only, never window images.
 binding :: proc(s: ^State) -> store.Binding { return {plan = s.plan, identity = s.header.identity, mode = .Normal} }
 
 apply_init :: proc(s: ^State, x: Input) -> bool {
+	ok := init_step(s,x)
+	if !ok { s.rejected = true }
+	return ok
+}
+
+init_step :: proc(s: ^State, x: Input) -> bool {
 	if x != (Input{"init",0,0}) { return false }
 	s.prev = {phase="Missing",receipt="Absent"}
 	s.cur = s.prev
@@ -96,16 +120,26 @@ apply_init :: proc(s: ^State, x: Input) -> bool {
 	return true
 }
 
+// The close outcome is the owner's own report, never the model's flag. The
+// token and the slots are spent by the one close, whatever it reports.
 release :: proc(s: ^State) -> bool {
-	if store.close(&s.owner,s.token).reason != .None { return false }
+	want: store.Reason = .IO if s.cur.dirty else .None
+	status := store.close(&s.owner,s.token)
 	s.owner = {}
 	s.token = 0
 	s.cur.owner = 0
-	return true
+	s.cur.dirty = false
+	if status.reason == .IO { s.outcome = "CleanupIO" }
+	return status.reason == want
 }
 
 cleanup :: proc(s: ^State) {
-	if s.token != 0 { assert(release(s)) }
+	// An owner still open at the end of an accepted trace must close as
+	// expected. After a refused row the refusal is the report.
+	if s.token != 0 {
+		closed := release(s)
+		assert(closed || s.rejected)
+	}
 	if s.plan != nil { fc.plan_release(&s.plan) }
 	if s.a != nil { free(s.a) }
 	if s.b != nil { free(s.b) }
@@ -162,6 +196,7 @@ open_owner :: proc(s: ^State, actor: int) -> bool {
 	if status.reason != .None || token == 0 { return false }
 	s.token = token
 	s.cur.owner = actor
+	s.cur.dirty = false
 	return true
 }
 
@@ -226,6 +261,12 @@ cancel_at_select :: proc "contextless" (ctx: rawptr) -> bool {
 }
 
 apply_step :: proc(s: ^State, x: Input) -> bool {
+	ok := step_row(s,x)
+	if !ok { s.rejected = true }
+	return ok
+}
+
+step_row :: proc(s: ^State, x: Input) -> bool {
 	s.prev = s.cur
 	s.outcome = "Ok"
 	if x.actor < 1 || x.actor > 2 || x.expected < 0 || x.expected > rs.MAX_REVISION { return false }
@@ -289,7 +330,7 @@ apply_step :: proc(s: ^State, x: Input) -> bool {
 
 	cmd: rs.Command
 	switch x.op {
-	case "reserve", "loseAck", "loseAckMiss": cmd.op = .Reserve
+	case "reserve", "loseAck", "loseAckMiss", "lateFail": cmd.op = .Reserve
 	case "dispatch", "stale": cmd.op = .Dispatch; cmd.key = s.a.active[0].key
 	case "complete", "late", "completeOk":
 		cmd.op = .Complete
@@ -313,13 +354,34 @@ apply_step :: proc(s: ^State, x: Input) -> bool {
 	cursor.revision = u64(x.expected)
 	result: store.Commit_Result
 	next: store.Stamp
+	releases := APPEND_RELEASES
 	if x.op == "loseAckMiss" {
 		// Public pre-rename cancellation: a genuine candidate is staged and
 		// synced, its exact digest is reported, and nothing is selected.
 		s.cancel_count = 0
 		result, next = store.append(&s.owner,s.token,cursor,s.a,binding(s),{now_ms=1},cmd,decision.record,nil,nil,s.b,cancel_at_select,&s.cancel_count)
 	} else {
+		if x.op == "lateFail" {
+			// A cancelled append may have left its staging file, which this
+			// append releases first. The disk says so, not the model.
+			pending: posix.stat_t
+			if posix.fstatat(s.root,"0000000000000007/pending",&pending,{.SYMLINK_NOFOLLOW}) == .OK {
+				releases += 1
+			} else if posix.get_errno() != .ENOENT {
+				return false
+			}
+			when store.RELEASE_FAULTS {
+				s.late = {fail_at = releases}
+				s.owner.release_probe = {count = &s.late}
+			} else {
+				return false // this build cannot replay the row
+			}
+		}
 		result, next = store.append(&s.owner,s.token,cursor,s.a,binding(s),{now_ms=1},cmd,decision.record,nil,nil,s.b)
+		s.owner.release_probe = {}
+		// The owner's own record, taken before anything can refuse the row, so
+		// that teardown expects what close will really report.
+		if x.op == "lateFail" && s.owner.cleanup_failed { s.cur.dirty = true }
 	}
 	if x.op == "stale" {
 		if result.status.reason != .Stale || next != {} { return false }
@@ -363,6 +425,15 @@ apply_step :: proc(s: ^State, x: Input) -> bool {
 		s.outcome = "Lost"
 		return true
 	}
+	// Only a release that really failed marks the owner.
+	if x.op == "lateFail" {
+		// Another count, or a fault on another release than the last, is not
+		// the directory release. An unarmed probe fails none.
+		when store.RELEASE_FAULTS {
+			if s.late.calls != releases || (s.late.fail_at != 0 && s.late.fail_at != s.late.calls) { return false }
+		}
+		if !s.owner.cleanup_failed { return false }
+	}
 	if decision.record.event.op == .Dispatch { s.cur.launches += 1 }
 	s.cur.acknowledged = int(result.revision)
 	return true
@@ -372,6 +443,7 @@ compare :: proc(s: ^State, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
 	q.check_field(diffs,"prev",e.prev,s.prev)
 	q.check_field(diffs,"cur",e.cur,s.cur)
 	q.check_field(diffs,"outcome",e.outcome,s.outcome)
+	if len(diffs^) != 0 { s.rejected = true }
 	return len(diffs^) == 0
 }
 

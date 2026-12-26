@@ -49,12 +49,12 @@ create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: B
  if !created {result.status.reason = .Invalid; return}
  dir, reserved := reserve_directory(owner, token, header.identity.run_id)
  if reserved.reason != .None {result.status = reserved; return}
- defer posix.close(posix.FD(dir))
+ defer owner_release_fd(owner, dir)
  result.status.phase = .Stage
  fd, reason := create_pending(dir, owner.root_device, owner.root_uid)
  if reason != .None {result.status.reason = reason; return}
  open := true
- defer if open {posix.close(posix.FD(fd))}
+ defer if open {_ = owner_close_fd(owner, fd)}
  summary, staged := stage_initial(fd, header, native_transfer, binding.contract, binding.mode)
  if staged != .None {result.status.reason = staged; return}
  result.revision, result.digest = summary.revision, summary.digest
@@ -67,15 +67,15 @@ create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: B
  if !ok {result.status.reason = .IO; return}
  // Close the writer exactly once; reopen and pin the same staged inode for
  // name validation and the post-selection volume flush.
- close_result := posix.close(posix.FD(fd))
+ written := owner_close_fd(owner, fd)
  open = false
- if close_result != .OK {result.status.reason = .IO; return}
+ if !written {result.status.reason = .IO; return}
  pinned, pin_reason := reopen_pending(dir)
  if pin_reason != .None {
   if pin_reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
   result.status.reason = pin_reason; return
  }
- defer posix.close(posix.FD(pinned))
+ defer owner_release_fd(owner, pinned)
  current, found := fd_metadata(i32(pinned))
  name, _ := run_name(header.identity.run_id)
  raw: [17]u8

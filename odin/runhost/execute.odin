@@ -13,6 +13,7 @@ import rs "../runstate"
 import st "../runstore"
 import sg "../stepgrant"
 import "core:mem"
+import "core:sync"
 
 @(private)
 Session :: struct {
@@ -121,6 +122,8 @@ Session :: struct {
 	expected:    Maybe(u64),
 	// The open run is a historical observation. It only yields a final view.
 	historical:  bool,
+	// A release did not succeed. cleanup_session returns it.
+	cleanup_failed: bool,
 	// Typed HTTP mode (NOKOHTP1, http_host.odin). `typed` is set for any
 	// typed entry. `http_on` only after a fresh run prepared its state.
 	typed:       ^Http_Input,
@@ -332,21 +335,30 @@ execute_with_host :: proc(
 	s.host_fd = -1
 	s.lock_fd = -1
 	s.clock_ctx = {platform = platform}
-	defer cleanup_session(s)
+	execute_session(s, out)
+	// Joins the workers first. The exit is decided only after every release.
+	if !cleanup_session(s) {out.cleanup_failed = true}
+	return exit_for_report(out)
+}
+
+@(private)
+execute_session :: proc(s: ^Session, out: ^Report) {
+	a, req := s.a, s.req
+	serr: mem.Allocator_Error
 	s.ws_a, serr = new(rs.Workspace, a)
 	if serr != nil {
 		report_error(out, "out_of_memory")
-		return exit_for_report(out)
+		return
 	}
 	s.ws_b, serr = new(rs.Workspace, a)
 	if serr != nil {
 		report_error(out, "out_of_memory")
-		return exit_for_report(out)
+		return
 	}
 	s.input_copy, serr = make([]u8, fr.MAX_JOINED_BYTES, a)
 	if serr != nil {
 		report_error(out, "out_of_memory")
-		return exit_for_report(out)
+		return
 	}
 	s.result_ctx.host_fd = -1
 	switch req.op {
@@ -359,7 +371,6 @@ execute_with_host :: proc(
 		report_error(out, "usage")
 	}
 	call_capture(s) // does nothing without a caller
-	return exit_for_report(out)
 }
 
 // Arms the stop signals of this session once; cleanup_session disarms them
@@ -375,14 +386,19 @@ arm_signals :: proc(s: ^Session, out: ^Report) -> bool {
 	return true
 }
 
+// Releases the session. False when an owner or a descriptor did not close.
 @(private)
-cleanup_session :: proc(s: ^Session) {
+cleanup_session :: proc(s: ^Session) -> (released: bool) {
 	a := s.a
 	if s.pool != nil {
 		fr.effect_pool_destroy(s.pool)
 		mem.zero_explicit(s.pool, size_of(fr.Effect_Pool))
 		free(s.pool, a)
 		s.pool = nil
+	}
+	// A callee session reports its failed release through the shared tree.
+	if s.calls.frame == nil && s.calls.tree != nil && sync.atomic_load(&s.calls.tree.cleanup_failed) {
+		s.cleanup_failed = true
 	}
 	// The command and step slots are only borrowed by joined workers.
 	command_release(s)
@@ -402,10 +418,7 @@ cleanup_session :: proc(s: ^Session) {
 		s.http = nil
 		s.http_on = false
 	}
-	if s.owner_live {
-		_ = st.close(&s.owner, s.token)
-		s.owner_live = false
-	}
+	_ = session_close_owner(s)
 	if s.armed {
 		if s.platform.disarm != nil {
 			s.platform.disarm(s.platform.ctx)
@@ -414,17 +427,10 @@ cleanup_session :: proc(s: ^Session) {
 	}
 	if s.lock_fd >= 0 {
 		model_unlock(s)
-		close_fd(s.lock_fd)
-		s.lock_fd = -1
+		_ = session_close_fd(s, &s.lock_fd)
 	}
-	if s.host_fd >= 0 {
-		close_fd(s.host_fd)
-		s.host_fd = -1
-	}
-	if s.root_fd >= 0 {
-		close_fd(s.root_fd)
-		s.root_fd = -1
-	}
+	_ = session_close_fd(s, &s.host_fd)
+	_ = session_close_fd(s, &s.root_fd)
 	// Runstore resources first, then the catalog selection, so the release
 	// order is the reverse of the acquisition order. Every exit that never
 	// reached st.create refuses the run, so a release failure adds nothing.
@@ -457,8 +463,10 @@ cleanup_session :: proc(s: ^Session) {
 		mem.zero_explicit(s.ws_b, size_of(rs.Workspace))
 		free(s.ws_b, a)
 	}
+	released = !s.cleanup_failed
 	mem.zero_explicit(s, size_of(Session))
 	free(s, a)
+	return
 }
 
 @(private)
@@ -468,6 +476,7 @@ acquire_owner :: proc(s: ^Session) -> st.Status {
 	if ist.reason == .None {
 		s.token = tok
 		s.owner_live = true
+		session_arm_owner(s)
 	}
 	return ist
 }
@@ -480,6 +489,7 @@ acquire_existing_owner :: proc(s: ^Session) -> st.Status {
 	if ist.reason == .None {
 		s.token = tok
 		s.owner_live = true
+		session_arm_owner(s)
 	}
 	return ist
 }
@@ -1138,8 +1148,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 		ist = st.Status{reason = .None}
-		close_fd(s.host_fd)
-		s.host_fd = -1
+		_ = session_close_fd(s, &s.host_fd)
 	} else if ist.reason != .None {
 		set_store_error(out, ist.reason, ist.phase)
 		return
@@ -1237,12 +1246,18 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			report_error(out, "usage")
 			return
 		}
-		_ = st.close(&s.owner, s.token)
-		s.owner_live = false
+		// The prompt host opens its own owner and descriptors. A release that
+		// fails here stops before anything is opened, repaired or launched.
 		if req.prompt != {} {
-			close_fd(s.host_fd)
-			s.host_fd = -1
+			if !session_release_store(s) {
+				set_store_error(out, .IO, .Acquire)
+				return
+			}
 			prompt_resume(s, out)
+			return
+		}
+		if !session_close_owner(s) {
+			set_store_error(out, .IO, .Acquire)
 			return
 		}
 		prompt_session(s, out)

@@ -42,6 +42,8 @@ Call_Tree :: struct {
 	root:    [1024]u8, // ROOT/h-IDHEX/calls
 	root_n:  int,
 	runs:    u32, // atomic: try records in calls_fd
+	// atomic: a callee session, on a worker thread, did not close something.
+	cleanup_failed: bool,
 	// lifetime: both borrow the root Session (s.container.endpoint, s.targets),
 	// which frees them after the pool joined every child. Children only read
 	// them, on worker threads. calls_release does not free them.

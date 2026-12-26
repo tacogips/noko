@@ -423,6 +423,50 @@ def private_refusals(code, text, names):
     return len(errors) == len(names) and sorted(rejected) == sorted(names)
 
 
+# The fields through which an importing package could once choose how a store
+# owner, a platform or a prompt host closed a descriptor.
+REMOVED_RELEASE_FIELDS = (("owner", "Owner", "release"), ("owner", "Owner", "release_ctx"),
+                          ("platform", "Platform", "release"), ("host", "^Prompt_Host", "release"),
+                          ("host", "^Prompt_Host", "release_ctx"))
+
+
+def stage_release_visibility():
+    """An importing package holds all three types and can neither read nor
+    assign any of the removed release fields."""
+    collection = f"-collection:noko={ROOT / 'odin'}"
+    head = ('package main\nimport runhost "noko:runhost"\nimport st "noko:runstore"\n'
+            'main :: proc() {\n\towner: st.Owner\n\tplatform: runhost.Platform\n'
+            '\thost: ^runhost.Prompt_Host\n')
+    ok_dir = DISPOSABLE / "fields-ok"
+    ok_dir.mkdir(parents=True, exist_ok=True)
+    (ok_dir / "main.odin").write_text(head + '\t_, _, _ = owner.live, platform.write, host != nil\n}\n')
+    good = stage("fields-public-probe", ["odin", "check", ok_dir, collection, "-vet"])
+    bad_dir = DISPOSABLE / "fields-removed"
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    uses = "".join(f"\t_ = {name}.{field}\n\t{name}.{field} = nil\n" for name, _, field in REMOVED_RELEASE_FIELDS)
+    (bad_dir / "main.odin").write_text(head + uses + '}\n')
+    log = WORK / "fields-removed-probe.log"
+    with log.open("w") as fh:
+        r = subprocess.run(["odin", "check", str(bad_dir), collection, "-vet",
+                            f"-max-error-count:{2 * len(REMOVED_RELEASE_FIELDS) + 1}"],
+                           stdout=fh, stderr=subprocess.STDOUT, env=ENV, cwd=ROOT, timeout=1800)
+    refused = field_refusals(r.returncode, log.read_text())
+    results.append(("fields-removed-probe", refused, r.returncode, str(log)))
+    print(f"   exit={r.returncode} log={log} {'ok' if refused else 'FAILED'}", flush=True)
+    return note("release-visibility", good and refused,
+                "the three types import; every read and assignment of a removed release field is refused")
+
+
+def field_refusals(code, text):
+    """One missing-field error per read and per assignment of each removed
+    field, and no other error: a broken import or one refusal cannot cover another."""
+    if code != 1:
+        return False
+    errors = [line for line in text.splitlines() if "Error:" in line]
+    found = re.findall(r" Error: '(\w+)' of type '(\^?\w+)' has no field '(\w+)' *$", text, re.M)
+    return len(errors) == len(found) and sorted(found) == sorted(REMOVED_RELEASE_FIELDS * 2)
+
+
 def stage_semantic_controls():
     """Pristine -> single-mutant -> restored controls for the five
     required semantic mutations (design.md review obligations):
@@ -839,6 +883,7 @@ def main():
                         "--require", "odin/pdfcli", "--require", "odin/aicli",
                         "--require", "odin/flowapi"])
     stage_external_visibility()
+    stage_release_visibility()
     stage_tools()
     stage("quint-check", [ROOT / ".raven" / "raven", "quint", "check", SPEC])
     stage_quint_test()
