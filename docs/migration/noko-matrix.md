@@ -625,13 +625,14 @@ Commits of a lane change `PRAGMA data_version` of the main connection, so new jo
 `specialist_jobs_darwin.odin`: `job_admit_workflow` and `job_admit_once` get `message: ^Job_Message = nil`:
 
 ```odin
-Job_Message :: struct {text: string, refused: bool}
+Job_Message :: struct {text: string, refused: bool, memory: mem.Allocator} // memory is a test seam
 ```
 
 `job_admit_once` first compiles the verified bytes as today. With a message it calls `cli.fill_message`; if something
 was filled it releases the first plan and compiles the new text. If that fails, `refused` is set and the reason is
 `the message is blank, or longer than 4096 bytes`. The job then waits, visible on stderr, and its sender can cancel it. It is
-never cut: half an instruction is dangerous for a full access agent.
+never cut: half an instruction is dangerous for a full access agent. A body that cannot be decoded or filled is a lack of
+memory: it ends the preflight, also when refused jobs are skipped, and nothing is launched.
 
 `odin/specialistcli/message.odin`:
 

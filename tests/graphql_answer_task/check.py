@@ -27,6 +27,7 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 sys.path.append(str(ROOT / "tests"))
 import owned  # noqa: E402
+import native_tests  # noqa: E402
 
 
 def load(name, path):
@@ -470,16 +471,14 @@ def main():
                        "odin/taskhandover", "--require", "odin/runhost"], logs)
     model_and_replay(work, logs)
 
-    names = ",".join(f"main.{n}" for n in HOST_TESTS)
+    binaries = native_tests.Binaries(work, lambda label, argv: must(label, argv, logs))
     builds = []
     for mode in check_modes.select(("none", "speed")):
         must(f"consumer-{mode}", ["odin", "run", CONSUMER, "-vet", "-vet-packages:main,answergraphql", f"-o:{mode}",
                                   f"-out:{work}/consumer-{mode}"], logs)
-        out = must(f"host-tests-{mode}", ["odin", "test", "odin/cmd/noko", "-vet", "-vet-packages:main", f"-o:{mode}",
-                                          "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
-                                          f"-define:ODIN_TEST_NAMES={names}", f"-out:{work}/host-{mode}"], logs)
-        if f"Finished {len(HOST_TESTS)} tests" not in out:
-            sys.exit(f"FAIL host tests did not run exactly {len(HOST_TESTS)} tests")
+        binaries.select(f"host-tests-{mode}", "odin/cmd/noko",
+                        ["-vet", "-vet-packages:main", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                         "-define:ODIN_TEST_THREADS=1"], [f"main.{n}" for n in HOST_TESTS])
         binary, driver = work / f"noko-{mode}", work / f"noko-driver-{mode}"
         flags = ["-vet", "-vet-packages:main,taskhandover,answergraphql", f"-o:{mode}"]
         must(f"build-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", *flags, f"-out:{binary}"], logs)
@@ -501,4 +500,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except native_tests.Rejected as error:
+        sys.exit(f"FAIL {error}")

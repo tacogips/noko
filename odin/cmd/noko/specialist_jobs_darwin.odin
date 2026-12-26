@@ -211,6 +211,10 @@ ADMIT_WAIT :: 20 * time.Millisecond
 Job_Message :: struct {
 	text:    string,
 	refused: bool,
+	// Test seam: when set, holds what the message is decoded into and filled
+	// with, in place of the temporary allocator. lifetime: the caller owns its
+	// data for the whole preflight.
+	memory:  mem.Allocator,
 }
 
 // How one admission ended. The zero value is a plain refusal. Out_Of_Memory is
@@ -296,12 +300,19 @@ job_admit_once :: proc(config_root, store_root, workflow: string, plan: ^^flowru
 	// The message goes into the verified bytes after they compiled unchanged, and
 	// the result is compiled again. It is never cut.
 	if message != nil && checked == .None && code == .None && plan != nil {
+		context.temp_allocator = message.memory if message.memory.procedure != nil else context.temp_allocator
 		text := strings.builder_make(context.temp_allocator)
 		filled, understood := cli.fill_message(string(selection.bytes), message.text, &text)
 		if filled || !understood {
 			flowrun.plan_release(&compiled)
-			if filled {compiled, code = flowrun.plan_compile(transmute([]u8)strings.to_string(text), plans)}
-			message.refused = !understood || (code != .None && code != .Out_Of_Memory)
+			// The source compiled, so only memory can fail the filling. A
+			// partial text is never compiled.
+			if !understood {
+				code = .Out_Of_Memory
+			} else {
+				compiled, code = flowrun.plan_compile(transmute([]u8)strings.to_string(text), plans)
+				message.refused = code != .None && code != .Out_Of_Memory
+			}
 		}
 	}
 	released := catalog.durable_release(&selection)
@@ -388,8 +399,9 @@ job_submit :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 	binding, admitted := job_admit_workflow(config_root, store_root, command.values[.Workflow])
 	if admitted == .Out_Of_Memory {return job_error("out of memory")}
 	if admitted != .Admitted {return job_error("workflow selection failed")}
-	body := strings.builder_make(context.temp_allocator)
-	cli.payload(&body, command.values[.Workflow], config, strings.to_string(variables))
+	// The stored request is complete or nothing is written.
+	body := strings.builder_make(scratch)
+	if !cli.payload_checked(&body, command.values[.Workflow], config, strings.to_string(variables)) {return job_error(OUT_OF_MEMORY)}
 	store, status := host.open_store(job_root, .Create, catalog_directory)
 	if status != .Ok {return job_error(job_status_text(status))}
 	defer host.close_store(&store)

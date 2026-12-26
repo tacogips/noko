@@ -34,6 +34,28 @@ close_fd :: proc(fd: i32) {
 	if fd >= 0 {posix.close(posix.FD(fd))}
 }
 
+when ODIN_TEST {
+	// Counts the closes of stages on this thread and reports the close numbered
+	// fail_at as failed, after the real close. The zero value fails none.
+	Stage_Close_Fault :: struct {
+		calls, fail_at: int,
+	}
+	@(private, thread_local)
+	test_stage_close: Stage_Close_Fault
+}
+
+// The one close of a stage that is about to be published. Only a true result
+// allows the rename. It is never retried: the descriptor is gone either way.
+@(private)
+close_stage :: proc(fd: i32) -> bool {
+	closed := posix.close(posix.FD(fd)) == .OK
+	when ODIN_TEST {
+		test_stage_close.calls += 1
+		if test_stage_close.calls == test_stage_close.fail_at {return false}
+	}
+	return closed
+}
+
 @(private)
 entry_ok :: proc(fd: i32, want_mode: u32) -> (size: i64, ok: bool) {
 	st: posix.stat_t
@@ -235,15 +257,21 @@ publish :: proc(dir: i32, record: []u8) -> bool {
 	previous: [lw.RECORD_MAX + 1]u8
 	if _, state := read_private(dir, STATE_NAME, previous[:]); state == .Unsafe {return false}
 	staging := [?]cstring{".serve-web.0.tmp", ".serve-web.1.tmp", ".serve-web.2.tmp", ".serve-web.3.tmp"}
-	for stage in staging {
+	// A stage exists only while its publisher holds the lock, so each one found
+	// here was abandoned. Anything but our own private file stays untouched and
+	// its name is passed over.
+	usable: [len(staging)]bool
+	for stage, i in staging {usable[i] = recover_stage(dir, stage)}
+	for stage, i in staging {
+		if !usable[i] {continue}
 		fd := i32(posix.openat(posix.FD(dir), stage, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600)))
 		if fd < 0 {
 			if posix.errno() == .EEXIST {continue}
 			return false
 		}
 		written := posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o600)) == .OK && write_fd(fd, record) && posix.fsync(posix.FD(fd)) == .OK
-		close_fd(fd)
-		if written && posix.renameat(posix.FD(dir), stage, posix.FD(dir), STATE_NAME) == .OK {
+		closed := close_stage(fd)
+		if written && closed && posix.renameat(posix.FD(dir), stage, posix.FD(dir), STATE_NAME) == .OK {
 			return true
 		}
 		_ = posix.unlinkat(posix.FD(dir), stage, {})

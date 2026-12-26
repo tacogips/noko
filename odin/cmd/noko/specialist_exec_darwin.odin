@@ -61,11 +61,12 @@ Spec_Context :: struct {
 }
 
 // Test seams of a preflight and a run. A nil member keeps the production step.
-// lifetime: the owner of the hooks owns the data of plans and whatever a hook
+// lifetime: the owner of the hooks owns the data of the allocators and whatever a hook
 // reads. No step keeps a hook or an argument of one after the call returns.
 @(private)
 Spec_Faults :: struct {
 	plans:        mem.Allocator, // compiles the plans of a preflight
+	message:      mem.Allocator, // decodes and fills the message of a job
 	before_claim: proc(dispatch_id: string),
 	cancel_read:  host.Cancel_Read, // the reads of the settlement only
 	settle:       proc(store: ^host.Store, limit: i64) -> (i64, host.Status), // after the jobs of a pass
@@ -306,11 +307,15 @@ spec_prepare :: proc(ctx: ^Spec_Context, start: ^host.Dispatch_Start, fallback: 
 	message: Job_Message
 	wanted: ^Job_Message
 	if !start.has_binding {
-		if value, found := cli.json_member(start.payload, "body"); found {
-			if text, is_text := cli.json_text(value); is_text {
-				message.text = text
-				wanted = &message
-			}
+		if value, found := cli.json_member(start.payload, "body"); found && strings.has_prefix(value, `"`) {
+			if ctx.specialist_test_hooks != nil {message.memory = ctx.specialist_test_hooks.message}
+			context.temp_allocator = message.memory if message.memory.procedure != nil else context.temp_allocator
+			// A stored string decodes unless memory ran out. Running without the
+			// message would be a different job.
+			text, decoded := cli.json_text(value)
+			if !decoded {return {}, OUT_OF_MEMORY, true}
+			message.text = text
+			wanted = &message
 		}
 	}
 	plans := context.allocator

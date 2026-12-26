@@ -15,6 +15,8 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import native_tests  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests/mesh_drone_ops"
@@ -99,15 +101,12 @@ def main():
         require(re.search(r"\btheorem " + theorem + r"\b", code), "missing theorem " + theorem)
     run("lean", [raven, "lean", "prove", PROOF])
 
+    binaries = native_tests.Binaries(work, run)
     for mode in check_modes.select(("none", "speed")):
         for directory, (package, tests) in UNIT.items():
-            name = f"unit-{directory.replace('/', '-')}-{mode}"
-            names = ",".join(f"{package}.{test}" for test in tests)
-            text = run(name, ["odin", "test", ROOT / directory, "-vet", f"-o:{mode}",
-                              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
-                              f"-define:ODIN_TEST_NAMES={names}", f"-out:{work / name}"])
-            found = re.search(r"Finished (\d+) tests?", text)
-            require(found and int(found.group(1)) == len(tests), f"{name}: expected {len(tests)} tests")
+            binaries.select(f"unit-{directory.replace('/', '-')}-{mode}", ROOT / directory,
+                            ["-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                             "-define:ODIN_TEST_THREADS=1"], [f"{package}.{test}" for test in tests])
 
     run("quint-check", [raven, "quint", "check", MODEL])
     traces_dir = evidence / "traces"
@@ -200,6 +199,6 @@ def boundaries(run):
 if __name__ == "__main__":
     try:
         main()
-    except ValueError as error:
+    except (ValueError, native_tests.Rejected) as error:
         print(error, file=sys.stderr)
         sys.exit(1)

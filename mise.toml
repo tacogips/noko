@@ -5105,14 +5105,13 @@ python -B "$deps" odin/modelcatalog --require odin/providers --forbid odin/confi
 python -B "$deps" odin/configadmin --forbid odin/modelcatalog --forbid odin/providers --forbid odin/localconfig --forbid odin/cmd --forbid vendor
 python -B "$deps" "$suite/replay" --require odin/modelcatalog --require odin/configadmin --forbid odin/providers/store --forbid odin/cmd --forbid vendor/odin-graphql --forbid vendor/miko
 python -B "$deps" odin/cmd/noko --require odin/modelcatalog --require odin/configadmin --require odin/providers/store
-package="$(pwd -P)/odin/cmd/noko"
+root="$(pwd -P)"
 names=main.runtime_catalog_keys_name_one_instance,main.runtime_catalog_registration_composes_for_a_second_caller,main.runtime_catalog_listener_observation_drives_server_state
 for mode in $check_modes; do
   fixture=$(mktemp -d "$d/native-fixture.XXXXXXXX")
   mkdir "$fixture/.raven"
-  out=$(cd "$fixture" && odin test "$package" -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -out:"$d/native-$mode" 2>&1) || { echo "$out"; exit 1; }
-  echo "$out"
-  echo "$out" | grep -Eq "Finished 3 tests"
+  odin build "$root/odin/cmd/noko" -build-mode:test -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_LOG_STATE_CHANGES=true -out:"$d/native-$mode"
+  (cd "$fixture" && python -B "$root/tests/native_tests.py" "$d/native-$mode" 3 "$names" </dev/null)
 done
 .raven/raven lean prove "$suite/RuntimeCatalog.lean"
 .raven/raven quint check "$suite/runtime_catalog.qnt"

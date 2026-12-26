@@ -7,10 +7,15 @@ import "core:strings"
 
 MESSAGE_PLACEHOLDER :: "{{message}}"
 
+@(private = "file")
+CANONICAL_PLACEHOLDER :: `"` + MESSAGE_PLACEHOLDER + `"`
+
 // Replaces the text of each literal node that is exactly the placeholder, and
 // writes the canonical workflow with those texts to out. source is a workflow
 // that already compiled. The message is data: it cannot add nodes or keys.
-// filled is false when no node asks for it. Scratch memory is temporary.
+// filled is false when no node asks for it. Scratch memory is temporary. For
+// a source that compiled only a lack of memory makes ok false, and out then
+// holds a partial text that must not be used.
 fill_message :: proc(source, message: string, out: ^strings.Builder) -> (filled: bool, ok: bool) {
 	buffer := strings.builder_make(context.temp_allocator)
 	canonical(source, &buffer) or_return
@@ -23,9 +28,9 @@ fill_message :: proc(source, message: string, out: ^strings.Builder) -> (filled:
 			kind, has_kind := json_member(item, "kind")
 			value, has_value := json_member(item, "text")
 			if !has_kind || !has_value {continue}
-			kind_text := json_text(kind) or_continue
-			body := json_text(value) or_continue
-			if kind_text != "literal" || body != MESSAGE_PLACEHOLDER {continue}
+			// Canonical strings have one spelling, so the slices are compared
+			// as they are. Nothing is decoded that could fail and be skipped.
+			if kind != `"literal"` || value != CANONICAL_PLACEHOLDER {continue}
 			// value is a slice of document.
 			at := int(uintptr(raw_data(value)) - uintptr(raw_data(document)))
 			put_string(out, document[written:at]) or_return
