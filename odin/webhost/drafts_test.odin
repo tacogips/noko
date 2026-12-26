@@ -7,6 +7,7 @@ package webhost
 // from a test that the older gates list by name. Expected states, issues and
 // bytes are written here from section 3.
 
+import "core:mem"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -169,6 +170,69 @@ check_drafts :: proc(t: ^testing.T) {
 	check_refused_starts(t)
 	check_answers(t)
 	check_saves(t)
+	check_edit_judgment(t)
+}
+
+// Refuses every allocation of one size.
+// lifetime: the test restores the editor's allocator before the editor closes.
+@(private = "file")
+Deny :: struct {
+	backing:       mem.Allocator,
+	size, refused: int,
+}
+
+@(private = "file")
+deny_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	d := (^Deny)(data)
+	if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && size == d.size {
+		d.refused += 1
+		return nil, .Out_Of_Memory
+	}
+	return d.backing.procedure(d.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// A stale edit compiles nothing and a judged one compiles once. A refused graph
+// keeps the old draft, and the same edit then succeeds.
+@(private = "file")
+check_edit_judgment :: proc(t: ^testing.T) {
+	project: Project
+	root := project_make(t, &project)
+	defer {
+		close_fd(project.fd)
+		_ = fr.remove_child(root)
+	}
+	fake: Fake
+	e, ok := editor_open({root, true}, "team", 6, context.allocator, fake_drafter(&fake))
+	testing.expect(t, ok)
+	if !ok {return}
+	defer editor_close(e)
+
+	id, revision := ready(t, e, &fake, "report")
+	changed := doc_of("report", "s", `"kind":"literal","text":"changed"`)
+	stale := strings.concatenate({`{"expectedRevision":"stale","document":"`, quoted_json(changed), `"}`}, context.temp_allocator)
+	body := strings.concatenate({`{"expectedRevision":"`, revision, `","document":"`, quoted_json(changed), `"}`}, context.temp_allocator)
+
+	test_compiles = 0
+	_ = act(t, e, id, "edit", stale, 409)
+	testing.expect_value(t, test_compiles, 0)
+
+	original := e.allocator
+	deny := Deny{backing = original, size = size_of(we.Graph)}
+	e.allocator = mem.Allocator{deny_proc, &deny}
+	_ = act(t, e, id, "edit", body, 503)
+	e.allocator = original
+	testing.expect_value(t, deny.refused, 1)
+	kept := show(t, e, id)
+	testing.expect_value(t, member_of(kept, "revision"), revision)
+	testing.expect_value(t, member_of(kept, "state"), "ready")
+	testing.expectf(t, strings.contains(kept, quoted_json(`"text":"hi"`)) && !strings.contains(kept, "changed"), "%v", kept)
+
+	test_compiles = 0
+	edited := act(t, e, id, "edit", body, 200)
+	testing.expect_value(t, test_compiles, 1)
+	testing.expect_value(t, member_of(edited, "state"), "ready")
+	testing.expect(t, strings.contains(edited, `"editable":true`) && strings.contains(edited, "changed"))
+	_ = act(t, e, id, "edit", body, 409)
 }
 
 @(private = "file")

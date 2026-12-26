@@ -78,21 +78,35 @@ text_of :: proc(row: json.Object, key: string, limit: int, a: mem.Allocator) -> 
 	return keep(cut(text, limit), a)
 }
 
-// The string list joined with ", " and cut to MAX_JOINED bytes. Every item is
-// checked, also those past the cut. False for another type or no memory.
+// Room for a joined list and the character that the cut falls into.
+@(private = "file")
+Joined :: [MAX_JOINED + utf8.UTF_MAX]u8
+
+// A list of strings joined with ", " and cut to MAX_JOINED bytes, in out.
+@(private = "file")
+joined_in :: proc(out: ^Joined, list: json.Array) -> string {
+	n := 0
+	for item, i in list {
+		if i > 0 {n += copy(out[n:], ", ")}
+		n += copy(out[n:], string(item.(json.String)))
+	}
+	return cut(string(out[:n]), MAX_JOINED)
+}
+
+// The joined list, kept in a: the only allocation. Every item is checked, also
+// those past the cut. False for another type or no memory.
 @(private)
 joined_of :: proc(row: json.Object, key: string, a: mem.Allocator) -> (string, bool) {
 	list, ok := text_list(row, key)
 	if !ok {return "", false}
-	// Fixed, with room for the character that the cut falls into: the only
-	// allocation is the kept result.
-	joined: [MAX_JOINED + utf8.UTF_MAX]u8
-	n := 0
-	for item, i in list {
-		if i > 0 {n += copy(joined[n:], ", ")}
-		n += copy(joined[n:], string(item.(json.String)))
-	}
-	return keep(cut(string(joined[:n]), MAX_JOINED), a)
+	joined: Joined
+	return keep(joined_in(&joined, list), a)
+}
+
+// The texts of an offered row that the pane shows, as parse_listing keeps them.
+@(private)
+Displayed :: struct {
+	title, description, workflows, tags: string,
 }
 
 // The rows of a listing, parsed into scratch. False when it cannot be read.
@@ -117,13 +131,14 @@ named_row :: proc(item: json.Value) -> (row: json.Object, name: string, ok: bool
 }
 
 // Whether a fresh offered listing still offers what a row showed: exactly one
-// hit of the name, a workflow of that version and directory. Every row is
+// hit of the name, a workflow of that version and directory with the same
+// displayed texts. Every row is
 // checked as parse_listing checks it, in one pass over the parsed values, and
 // nothing is kept, joined or sorted. A listing as long as the search limit
 // omits its last name (parse_listing): a name then counts only when it and the
 // names before it fill less than the limit. ok false: it cannot be read.
 @(private)
-still_offered :: proc(text, name, version, directory: string, scratch: mem.Allocator) -> (same: bool, ok: bool) {
+still_offered :: proc(text, name, version, directory: string, shown: Displayed, scratch: mem.Allocator) -> (same: bool, ok: bool) {
 	list := listing_rows(text, scratch) or_return
 	hits, up_to_name := 0, 0
 	match := false
@@ -132,12 +147,18 @@ still_offered :: proc(text, name, version, directory: string, scratch: mem.Alloc
 		its_version := borrowed(row, "version") or_return
 		its_directory := borrowed(row, "directory") or_return
 		kind := borrowed(row, "kind") or_return
-		for key in ([2]string{"title", "description"}) {_ = borrowed(row, key) or_return}
-		for key in ([2]string{"workflowIds", "tags"}) {_ = text_list(row, key) or_return}
+		title := borrowed(row, "title") or_return
+		description := borrowed(row, "description") or_return
+		workflows := text_list(row, "workflowIds") or_return
+		tags := text_list(row, "tags") or_return
 		if found <= name {up_to_name += 1}
 		if found != name {continue}
 		hits += 1
-		match = kind == "workflow" && its_version == version && its_directory == directory
+		joined_workflows, joined_tags: Joined
+		match =
+			kind == "workflow" && its_version == version && its_directory == directory &&
+			cut(title, MAX_JOINED) == shown.title && cut(description, MAX_JOINED) == shown.description &&
+			joined_in(&joined_workflows, workflows) == shown.workflows && joined_in(&joined_tags, tags) == shown.tags
 	}
 	complete := len(list) < MAX_ROWS_PER_LISTING || up_to_name < MAX_ROWS_PER_LISTING
 	return hits == 1 && match && complete, true

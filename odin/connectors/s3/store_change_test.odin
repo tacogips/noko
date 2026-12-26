@@ -242,3 +242,142 @@ the_raw_key_ends_before_connect_and_output :: proc(t: ^testing.T) {
 		testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "%s: one release per owner", args[0])
 	}
 }
+
+// Two records of account "a" with their own secret and destination. Replacing
+// one by the other logs out and in, so the new record has generation 1 again.
+@(private = "file")
+Pair :: struct {
+	t:        ^testing.T,
+	root:     string, // lifetime: the test's
+	next:     int, // the record the first replacement writes, -1 once done
+	at_input: bool, // replace while put reads its input instead
+	connects: int,
+	host:     [64]u8,
+	host_n:   int,
+}
+
+@(private = "file")
+PAIR_HOSTS := [2]string{"a.test", "b.test"}
+
+@(private = "file")
+pair_put :: proc(t: ^testing.T, root: string, which: int) {
+	store, st := auth.open(root, true)
+	if !testing.expect_value(t, st, auth.Status.Ok) {return}
+	defer auth.close(&store)
+	_ = auth.delete_account(&store, SERVICE, "a")
+	endpoints := [2]string{"https://a.test", "https://b.test"}
+	keys := [2]string{"AKIAAAAAAAAAAAAAAAAA", "AKIABBBBBBBBBBBBBBBB"}
+	secrets := [2]string{"canary-secret-a-0123456789", "canary-secret-b-0123456789"}
+	subject, scopes, encoded := account_encode({endpoint = endpoints[which], region = "r", key_id = keys[which], bucket = "bkt", rights = {.Read, .Write}, max_bytes = 64})
+	testing.expect_value(t, encoded, Status.Ok)
+	defer delete(subject)
+	defer delete(scopes)
+	access, made := secret.make_secret(secrets[which], context.temp_allocator)
+	testing.expect(t, made)
+	generation, put_st := auth.put(&store, SERVICE, "a", {subject = subject, scopes = scopes, access = access})
+	testing.expect_value(t, put_st, auth.Status.Ok)
+	testing.expect_value(t, generation, u64(1))
+}
+
+@(private = "file")
+pair_replace :: proc(p: ^Pair) {
+	if p.next < 0 {return}
+	// The replacement belongs to another process: it takes no memory from the
+	// command under test.
+	context.allocator = context.temp_allocator
+	pair_put(p.t, p.root, p.next)
+	p.next = -1
+}
+
+@(private = "file")
+pair_env :: proc(store: ^auth.Store, p: ^Pair) -> Env {
+	return {
+		store = store,
+		ctx = p, // lifetime: the caller's, for one run
+		now = proc(ctx: rawptr) -> i64 {
+			p := (^Pair)(ctx) // lifetime: the caller's, for one run
+			// The store asks for the time after it has read the record.
+			if !p.at_input {pair_replace(p)}
+			return 1369353600
+		},
+		// The last step before the network: the request is already signed.
+		connect = proc(ctx: rawptr, _: ^transport.Client, hosts: []string) -> transport.Code {
+			p := (^Pair)(ctx) // lifetime: the caller's, for one run
+			p.connects += 1
+			if len(hosts) == 1 {p.host_n = copy(p.host[:], hosts[0])}
+			return .Host_Refused
+		},
+		input = proc(ctx: rawptr, _: bool, limit: int, out: ^[dynamic]u8) -> Input {
+			p := (^Pair)(ctx) // lifetime: the caller's, for one run
+			if p.at_input {pair_replace(p)}
+			if reserve(out, limit + 1) != nil {return .Memory}
+			n, err := append(out, "x")
+			return err == nil && n == 1 ? .Ok : .Memory
+		},
+		write = proc(_: rawptr, _: Stream, _: []u8) -> bool {return true},
+	}
+}
+
+@(private = "file")
+pair_run :: proc(t: ^testing.T, p: ^Pair, args: []string, allocator := context.allocator) -> int {
+	store, st := auth.open(p.root, false)
+	if !testing.expect_value(t, st, auth.Status.Ok) {return -1}
+	defer auth.close(&store)
+	request, ok := parse(args)
+	testing.expect(t, ok)
+	env := pair_env(&store, p)
+	context.allocator = allocator
+	return run(&env, &request)
+}
+
+// The secret that signs and the destination come from one record, although a
+// login replaces it, at the same generation, right after it was read.
+@(test)
+a_replaced_record_never_pairs_secret_and_destination :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	root, made := private_root(t)
+	if !made {return}
+	defer os.remove_all(root)
+	head := []string{"head", "--account", "a", "--key", "k"}
+	for first in 0 ..< 2 {
+		pair_put(t, root, first)
+		p := Pair{t = t, root = root, next = 1 - first}
+		testing.expect_value(t, pair_run(t, &p, head), 3) // the hook refuses the host
+		testing.expect_value(t, p.connects, 1)
+		testing.expect_value(t, p.next, -1)
+		testing.expect_value(t, string(p.host[:p.host_n]), PAIR_HOSTS[first])
+
+		// put reads its input for one destination and signs for no other.
+		pair_put(t, root, first)
+		changed := Pair{t = t, root = root, next = 1 - first, at_input = true}
+		testing.expect_value(t, pair_run(t, &changed, {"put", "--account", "a", "--key", "k"}), 5)
+		testing.expect_value(t, changed.connects, 0)
+
+		// An unchanged record connects once, to its own destination.
+		pair_put(t, root, first)
+		stable := Pair{t = t, root = root, next = -1}
+		testing.expect_value(t, pair_run(t, &stable, head), 3)
+		testing.expect_value(t, stable.connects, 1)
+		testing.expect_value(t, string(stable.host[:stable.host_n]), PAIR_HOSTS[first])
+	}
+
+	// With every allocation refused in turn nothing is sent anywhere else.
+	finished := false
+	for fail_at in 1 ..= 500 {
+		pair_put(t, root, 0)
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		f := Failing{backing = mem.tracking_allocator(&track), fail_at = fail_at}
+		p := Pair{t = t, root = root, next = 1}
+		pair_run(t, &p, head, {failing_proc, &f})
+		testing.expectf(t, p.connects <= 1 && (p.connects == 0 || string(p.host[:p.host_n]) == PAIR_HOSTS[0]), "at %d: %d connects", fail_at, p.connects)
+		testing.expectf(t, len(track.allocation_map) == 0, "at %d leaks", fail_at)
+		if !f.failed {
+			testing.expect_value(t, p.connects, 1)
+			finished = true
+			break
+		}
+	}
+	testing.expect(t, finished)
+}

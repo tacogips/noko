@@ -11,6 +11,25 @@ Release :: proc "contextless" (fd: i32, ctx: rawptr) -> bool
 @(private)
 native_release :: proc "contextless" (fd: i32, ctx: rawptr) -> bool {return posix.close(posix.FD(fd)) == .OK}
 
+// Closes the image, when one was opened, and then the run directory, each once
+// whatever the other does. False means a close failed.
+@(private)
+release_read :: proc "contextless" (image, dir: i32, release: Release, ctx: rawptr) -> bool {
+ released := image < 0 || release(image, ctx)
+ if !release(dir, ctx) {released = false}
+ return released
+}
+
+// The status of a finished read once its descriptors are closed. A read that
+// succeeded but did not close is an I/O failure with no revision; an earlier
+// failure keeps its reason. Nothing may be published before this.
+@(private)
+settle_read :: proc "contextless" (read: Status, image, dir: i32, release: Release, ctx: rawptr) -> Status {
+ status := read
+ if !release_read(image, dir, release, ctx) && status.reason == .None {status.reason, status.revision = .IO, 0}
+ return status
+}
+
 // Read a selected journal without taking the writer lock or issuing a sync.
 // The borrowed root remains the caller's responsibility. final_check runs while
 // all store descriptors are pinned, immediately before the journal name check.
@@ -53,11 +72,7 @@ committed_releasing :: proc(root: i32, id: u64, final_check: Cancel_Check, ctx: 
  if dir < 0 {status.reason = checked_open_error(io_errno()^, true); return}
  image: i32 = -1
  h, s, read := committed_selected(root, id, i32(dir), path, meta, before_name, uid, &image, final_check, ctx, observe, observe_ctx, durable)
- // The image and then the directory, each once, before anything is published.
- released := image < 0 || release(image, release_ctx)
- if !release(i32(dir), release_ctx) {released = false}
- status = read
- if status.reason == .None && !released {status.reason = .IO}
+ status = settle_read(read, image, i32(dir), release, release_ctx)
  if status.reason != .None {return}
  header, summary = h, s
  status.revision = s.revision

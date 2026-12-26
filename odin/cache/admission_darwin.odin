@@ -246,8 +246,11 @@ publish_seed :: proc(store: Store, dir: posix.FD, full, leaf: string) -> Error {
 	return .None if fsync(i32(dir)) == 0 else .Io
 }
 
+// "name:type:not-null:primary;" for each column. With `xinfo` the statement is
+// PRAGMA table_xinfo, which also lists the generated and hidden columns that
+// table_info leaves out. No historical layout has one, so each is refused.
 @(private)
-table_shape :: proc(db: rawptr, sql: cstring) -> (shape: string, err: Error) {
+table_shape :: proc(db: rawptr, sql: cstring, xinfo := false) -> (shape: string, err: Error) {
 	stmt := prepare(db, sql) or_return
 	defer finalize(stmt)
 	b := strings.builder_make()
@@ -260,6 +263,12 @@ table_shape :: proc(db: rawptr, sql: cstring) -> (shape: string, err: Error) {
 		kind := column_string(stmt, 2) or_return
 		not_null := column_int(stmt, 3) or_return
 		primary := column_int(stmt, 5) or_return
+		if xinfo {
+			hidden := column_int(stmt, 6) or_return
+			if hidden != 0 {
+				return "", .Foreign_Database
+			}
+		}
 		fmt.sbprintf(&b, "%s:%s:%d:%d;", name, strings.to_upper(kind), not_null, primary)
 	}
 	return strings.to_string(b), .None
@@ -297,7 +306,8 @@ index_keys :: proc(db: rawptr, sql: cstring) -> (shape: string, err: Error) {
 		name := column_string(stmt, 1) or_return
 		descending := column_int(stmt, 2) or_return
 		collation := column_string(stmt, 3) or_return
-		fmt.sbprintf(&b, "%d:%s:%d:%s;", partial, name, descending, collation)
+		// Collation names are case-insensitive and reported as declared.
+		fmt.sbprintf(&b, "%d:%s:%d:%s;", partial, name, descending, strings.to_upper(collation))
 	}
 	return strings.to_string(b), .None
 }
@@ -314,6 +324,27 @@ ENTRY_SHAPE :: "scope:TEXT:1:1;key:TEXT:1:2;payload_json:TEXT:1:0;fetched_ms:INT
 PROTECTED_SHAPE :: "protected:INTEGER:1:0;"
 @(private)
 BINDING_SHAPE :: "scope:TEXT:1:1;key:TEXT:1:2;value:TEXT:1:0;"
+
+// Every present column must collate as binary, however its layout spells that.
+// SQLite's parsed schema answers, so no declaration text is interpreted here.
+@(private)
+binary_columns :: proc(db: rawptr, protected: bool) -> Error {
+	columns := [?]cstring{"scope", "key", "payload_json", "fetched_ms", "revision", "byte_count", "access_seq", "protected"}
+	present := len(columns) if protected else len(columns) - 1
+	for column in columns[:present] {
+		collation: cstring
+		rc := sqlite3_table_column_metadata(db, "main", "cache_entries", column, nil, &collation, nil, nil, nil)
+		if rc != SQLITE_OK {
+			return rc_error(rc)
+		}
+		// lifetime: SQLite owns the name until the schema changes, so it is
+		// compared before the connection is used again.
+		if collation == nil || !strings.equal_fold(string(collation), "BINARY") {
+			return .Foreign_Database
+		}
+	}
+	return .None
+}
 
 // Accept the identity seed or an exact historical layout, returning its
 // generation.
@@ -364,7 +395,7 @@ inspect_layout :: proc(db: rawptr) -> (generation: i64, err: Error) {
 		return 0, .Foreign_Database
 	}
 	policy_shape := table_shape(db, "PRAGMA table_info(cache_policy)") or_return
-	entry_shape := table_shape(db, "PRAGMA table_info(cache_entries)") or_return
+	entry_shape := table_shape(db, "PRAGMA table_xinfo(cache_entries)", true) or_return
 	if policy_shape != POLICY_SHAPE || (entry_shape != ENTRY_SHAPE && entry_shape != ENTRY_SHAPE + PROTECTED_SHAPE) {
 		return 0, .Foreign_Database
 	}
@@ -374,13 +405,13 @@ inspect_layout :: proc(db: rawptr) -> (generation: i64, err: Error) {
 			return 0, .Foreign_Database
 		}
 	}
-	// Names are compared by their column's collation, so none may be declared
-	// other than binary, and both indexes over them must agree.
-	collated := query_int(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='cache_entries' AND instr(replace(upper(sql),'COLLATE BINARY',''),'COLLATE')>0") or_return
+	// Names are compared by their column's collation, so every column must be
+	// binary, and both indexes over them must agree.
+	binary_columns(db, entry_shape != ENTRY_SHAPE) or_return
 	primary := index_keys(db, `SELECT l.partial,x.name,x."desc",x.coll FROM pragma_index_list('cache_entries') AS l,pragma_index_xinfo(l.name) AS x WHERE l.origin='pk' AND x."key"=1 ORDER BY x.seqno`) or_return
 	lru := index_keys(db, `SELECT l.partial,x.name,x."desc",x.coll FROM pragma_index_list('cache_entries') AS l,pragma_index_xinfo(l.name) AS x WHERE l.name='cache_lru' AND x."key"=1 ORDER BY x.seqno`) or_return
 	expiry := index_shape(db, "PRAGMA index_info(cache_expiry)") or_return
-	if collated != 0 || primary != PRIMARY_KEYS || (lru != "" && lru != LRU_KEYS) || (expiry != "" && expiry != "fetched_ms;") {
+	if primary != PRIMARY_KEYS || (lru != "" && lru != LRU_KEYS) || (expiry != "" && expiry != "fetched_ms;") {
 		return 0, .Foreign_Database
 	}
 	rows := query_int(db, "SELECT count(*) FROM cache_policy") or_return

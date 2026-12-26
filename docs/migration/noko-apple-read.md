@@ -498,6 +498,8 @@ A parse error is `Native` (`Memory` for an allocation error). With `ok` false: `
 
 **Memory.** `run` opens one `virtual.Arena` for the request and destroys it at its end; the script, reply and records live there. `out` belongs to the caller. The script output is a `[dynamic]u8` on that arena. `read(sys, r, out, allocator) -> Failure` appends to `out` only after the whole data was encoded with `json.marshal`, so a failure never follows half a result. `read` wraps its allocator and answers `Memory` after any failed allocation, also one that a core library call hid.
 
+**Open limit (CONNECT-A1-016 part B).** The memory of the `osascript` child during `notes search` is not bounded: the one event for all bodies returns every body, whatever the page. The Notes scripting dictionary gives a note no size or length property and JXA has no range read, so a budget cannot be applied before the bodies are loaded. The parent's output limit, the time limit and the count of identifiers bound something else. A per-note scan is ruled out by the one-event design.
+
 **Permissions.** `permissions status` runs `PERMISSIONS_STATUS` and `probe`. For calendar and reminders 0 is `undetermined`, 1 and 2 `denied`, 3 `granted`, 4 `write_only`, others `unavailable`. Contacts and microphone are the same with 4 as `granted`. `permissions request` runs `REQUEST_EVENTKIT` (type 0 or 1) or `REQUEST_AUTOMATION` (`Notes` or `Mail`) and reports the state by the first table. An `event` reply with -1743 or -1744 is a success with `denied`; other failures stay failures.
 
 **Message text** (`mime.odin`). `mail_body(source: string, decode: Decode, allocator) -> (string, Status)`:
@@ -673,13 +675,17 @@ if (body.length > input.limit) refuse('too_large');
 return {id: str(note.id()), name: str(note.name()), body: body};
 `
 
-// input: query, offset, first. One event reads every body, so no note costs an
-// event unless it is a hit of the page. The position of a body only proposes an
-// identifier: the hit is read again from that note.
+// input: query, offset, first. The identifiers are read first: a note is at most
+// one hit, so an offset that is not below their number is `changed` and no body
+// is read. Else one event reads every body, so no note costs an event unless it
+// is a hit of the page. The position of a body only proposes an identifier: the
+// hit is read again from that note.
 @(private)
 NOTES_SEARCH :: NOTE_OF + `
 const notes = Application('Notes').notes;
-const ids = notes.id(), bodies = notes.body();
+const ids = notes.id();
+if (input.offset > 0 && input.offset >= ids.length) refuse('changed');
+const bodies = notes.body();
 same(ids, bodies);
 const found = body => typeof body === 'string' ? body.indexOf(input.query) : -1;
 // Matching stops at the first hit behind the page; scripts.odin has the text.
@@ -918,7 +924,7 @@ It runs the script with `/System/Library/Frameworks/JavaScriptCore.framework/Ver
 | `calendar_denied` | States 0, 1, 2 and 4 exit 4 with their message. The store was never created |
 | `reminders` | Due at 10 and 20 seconds, completed at 25, one undated. `[0.5 s, 20 s)` returns the first; `[20 s, 30 s)` the second and third; no bound returns all four with the undated last. `never` gives `TIMEOUT` |
 | `notes` | Folders of one and of all accounts. A note list with one missing date. A body with `é` and `😀` arrives unchanged. An unknown id is `NOT_FOUND` |
-| `search` | A hit at character 50 has a snippet from character 10. A locked note without a body is skipped. Lists of different length give `CONFLICT` |
+| `search` | A hit at character 50 has a snippet from character 10. A locked note without a body is skipped. Lists of different length give `CONFLICT`. An offset not below the number of notes gives `CONFLICT` with the identifiers as the only bulk call |
 | `mail_tree` | The identifiers from `mailboxes`, including `[Gmail]`, `a/b` and `..`, each read back their own mailbox. An unknown account is `NOT_FOUND` |
 | `mail_body` | ISO-2022-JP `\x1b$B%F%9%H\x1b(B` and Shift_JIS base64 `g2WDWINn` both give `テスト`. An attached text part never appears. A size above the limit exits 2 without reading the source |
 | `paging` | 5 messages with `--first 2` give 2, 2, 1 with every id once. The cursor of one mailbox is refused for another without a process. After the list shrank, `CONFLICT` |

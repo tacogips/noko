@@ -1,7 +1,6 @@
 package runstore
 
 import rs "../runstate"
-import "core:sys/posix"
 
 // Resolution is metadata only. The caller must retain the exact predecessor
 // and proposed digests from the indeterminate operation and reacquire first.
@@ -10,15 +9,41 @@ Resolution :: enum u8 {Unresolved, Not_Selected, Selected, Conflict}
 // Resolve an uncertain initial selection without treating an empty reserved
 // directory as reusable. A missing journal remains Incomplete and confers no
 // authority. Later committed frames retain the initial digest as a prefix.
+// No verdict leaves either resolution before both descriptors are closed. One
+// that does not close is Unresolved.
 resolve_initial :: proc(owner: ^Owner, token: u64, identity: rs.Identity, proposed: Digest, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (outcome: Resolution, status: Status) {
+ return resolve_initial_through(owner, token, identity, proposed, cancel, cancel_ctx, native_release, nil)
+}
+
+@(private)
+resolve_initial_through :: proc(owner: ^Owner, token: u64, identity: rs.Identity, proposed: Digest, cancel: Cancel_Check, cancel_ctx: rawptr, release: Release, release_ctx: rawptr) -> (outcome: Resolution, status: Status) {
  status.phase = .Validate
  dir, opened := open_run_directory(owner, token, identity.run_id)
  if opened.reason != .None {return .Unresolved, opened}
- defer if status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
- defer posix.close(posix.FD(dir))
+ image: i32 = -1
+ found, read := initial_opened(owner, token, identity, proposed, cancel, cancel_ctx, dir, &image)
+ return settle_resolution(owner, found, read, image, dir, release, release_ctx)
+}
+
+// Publishes a verdict only after its descriptors closed. Ownership loss still
+// revokes the owner's cursor.
+@(private)
+settle_resolution :: proc(owner: ^Owner, found: Resolution, read: Status, image, dir: i32, release: Release, release_ctx: rawptr) -> (outcome: Resolution, status: Status) {
+ status = settle_read(read, image, dir, release, release_ctx)
+ if status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
+ if status.reason != .None {return}
+ outcome = found
+ return
+}
+
+// The initial resolution below the opened run directory. It opens the image into
+// image^, which the caller closes, and closes neither descriptor itself.
+@(private = "file")
+initial_opened :: proc(owner: ^Owner, token: u64, identity: rs.Identity, proposed: Digest, cancel: Cancel_Check, cancel_ctx: rawptr, dir: i32, image: ^i32) -> (outcome: Resolution, status: Status) {
+ status.phase = .Validate
  fd, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
  if reason != .None {status.reason = reason; return}
- defer posix.close(posix.FD(fd))
+ image^ = fd
  header, selected, valid := validate_selected(dir, fd, owner.root_device, owner.root_uid, 0, {}, cancel, cancel_ctx)
  if valid != .None {status.reason = valid; return}
  if header.identity != identity {status.reason = .Identity_Mismatch; return}
@@ -34,20 +59,32 @@ resolve_initial :: proc(owner: ^Owner, token: u64, identity: rs.Identity, propos
  copy(raw[:16], name[:])
  if !private_named_binding(owner.root_fd, dir, cstring(&raw[0]), .Directory, owner.root_device, owner.root_uid) || !private_named_binding(dir, fd, "journal", .Image, owner.root_device, owner.root_uid) {status.reason = .Ownership_Lost; return}
  status.revision = selected.revision
- if initial != proposed {return .Conflict, status}
- return .Selected, status
+ outcome = .Conflict if initial != proposed else .Selected
+ return
 }
 
 resolve :: proc(owner: ^Owner, token: u64, identity: rs.Identity, previous_revision: u64, previous: Digest, proposed_revision: u64, proposed: Digest, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (outcome: Resolution, status: Status) {
+ return resolve_through(owner, token, identity, previous_revision, previous, proposed_revision, proposed, cancel, cancel_ctx, native_release, nil)
+}
+
+@(private)
+resolve_through :: proc(owner: ^Owner, token: u64, identity: rs.Identity, previous_revision: u64, previous: Digest, proposed_revision: u64, proposed: Digest, cancel: Cancel_Check, cancel_ctx: rawptr, release: Release, release_ctx: rawptr) -> (outcome: Resolution, status: Status) {
  status.phase = .Validate
  if previous_revision == 0 || previous_revision >= rs.MAX_REVISION || proposed_revision != previous_revision+1 {status.reason = .Invalid; return}
  dir, opened := open_run_directory(owner, token, identity.run_id)
  if opened.reason != .None {return .Unresolved, opened}
- defer if status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
- defer posix.close(posix.FD(dir))
+ image: i32 = -1
+ found, read := appended_opened(owner, token, identity, previous_revision, previous, proposed_revision, proposed, cancel, cancel_ctx, dir, &image)
+ return settle_resolution(owner, found, read, image, dir, release, release_ctx)
+}
+
+// The append resolution below the opened run directory, like initial_opened.
+@(private = "file")
+appended_opened :: proc(owner: ^Owner, token: u64, identity: rs.Identity, previous_revision: u64, previous: Digest, proposed_revision: u64, proposed: Digest, cancel: Cancel_Check, cancel_ctx: rawptr, dir: i32, image: ^i32) -> (outcome: Resolution, status: Status) {
+ status.phase = .Validate
  fd, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
  if reason != .None {status.reason = reason; return}
- defer posix.close(posix.FD(fd))
+ image^ = fd
  header, selected, valid := validate_selected(dir, fd, owner.root_device, owner.root_uid, 0, {}, cancel, cancel_ctx)
  if valid != .None {status.reason = valid; return}
  if header.identity != identity {status.reason = .Identity_Mismatch; return}
@@ -64,8 +101,11 @@ resolve :: proc(owner: ^Owner, token: u64, identity: rs.Identity, previous_revis
  copy(raw[:16], name[:])
  if !private_named_binding(owner.root_fd, dir, cstring(&raw[0]), .Directory, owner.root_device, owner.root_uid) || !private_named_binding(dir, fd, "journal", .Image, owner.root_device, owner.root_uid) {status.reason = .Ownership_Lost; return}
  status.revision = selected.revision
- if old_digest != previous {return .Conflict, status}
- if selected.revision == previous_revision {return .Not_Selected, status}
- if new_digest != proposed {return .Conflict, status}
- return .Selected, status
+ switch {
+ case old_digest != previous: outcome = .Conflict
+ case selected.revision == previous_revision: outcome = .Not_Selected
+ case new_digest != proposed: outcome = .Conflict
+ case: outcome = .Selected
+ }
+ return
 }

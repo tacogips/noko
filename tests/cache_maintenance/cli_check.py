@@ -361,15 +361,15 @@ def layouts():
     root = private("layouts")
     table = ("CREATE TABLE cache_entries(scope TEXT{scope} NOT NULL,key TEXT{key} NOT NULL,payload_json TEXT NOT NULL,"
              "fetched_ms INTEGER NOT NULL,revision TEXT NOT NULL,byte_count INTEGER NOT NULL,access_seq INTEGER NOT NULL,"
-             "PRIMARY KEY({primary}));")
+             "{extra}PRIMARY KEY({primary}));")
 
-    def build(name, scope="", key="", primary="scope,key", index="", encoding=""):
+    def build(name, scope="", key="", primary="scope,key", index="", encoding="", extra=""):
         with database(root / f"{name}.cache.sqlite") as db:
             db.executescript(
                 encoding + "PRAGMA application_id=1380533064; PRAGMA user_version=1;"
                 "CREATE TABLE cache_policy(id INTEGER PRIMARY KEY,ttl_seconds INTEGER NOT NULL,max_bytes INTEGER NOT NULL,sequence INTEGER NOT NULL);"
                 "INSERT INTO cache_policy VALUES(1,86400,10000,1);"
-                + table.format(scope=scope, key=key, primary=primary) + index)
+                + table.format(scope=scope, key=key, primary=primary, extra=extra) + index)
             db.execute("INSERT INTO cache_entries VALUES('s','a','42',?,?,514,1)", (int(time.time() * 1000), "a" * 64))
         os.chmod(root / f"{name}.cache.sqlite", 0o644)
 
@@ -378,14 +378,23 @@ def layouts():
             ("nocase-key", {"key": " COLLATE NOCASE"}),
             ("nocase-scope", {"primary": "scope COLLATE NOCASE,key"}),
             ("nocase-column", {"scope": " COLLATE NOCASE", "primary": "scope COLLATE BINARY,key"}),
+            ("nocase-key-column", {"key": " COLLATE NOCASE", "primary": "scope,key COLLATE BINARY"}),
             ("descending-key", {"primary": "scope,key DESC"}),
             ("folded-lru", {"index": lru + "(access_seq,scope,key COLLATE NOCASE);"}),
             ("descending-lru", {"index": lru + "(access_seq,scope DESC,key);"}),
             ("partial-lru", {"index": lru + "(access_seq,scope,key) WHERE byte_count>0;"}),
+            # table_info leaves generated columns out; the last one looks like
+            # the optional protected column.
+            ("generated-nocase", {"extra": "extra TEXT COLLATE NOCASE GENERATED ALWAYS AS (key) VIRTUAL,"}),
+            ("generated-stored", {"extra": "extra TEXT GENERATED ALWAYS AS (key) STORED,"}),
+            ("generated-protected", {"extra": "protected INTEGER NOT NULL GENERATED ALWAYS AS (0) STORED,"}),
             ("wide", {"encoding": "PRAGMA encoding='UTF-16le';"})):
         build(name, **change)
         refused(root, name)
-    for name, change in (("plain", {}), ("spelled", {"key": " COLLATE BINARY"})):
+    # Every spelling SQLite reads as binary is the same legacy layout.
+    for name, change in (("plain", {}), ("spelled", {"key": " COLLATE BINARY"}),
+                         ("spaced", {"key": " COLLATE  BINARY"}), ("quoted", {"scope": ' COLLATE "BINARY"'}),
+                         ("cased", {"scope": " collate BiNaRy", "key": " Collate binary"})):
         build(name, **change)
         require(keys(root, name) == ["a"], f"{name} layout was refused")
 

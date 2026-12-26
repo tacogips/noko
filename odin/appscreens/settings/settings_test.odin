@@ -1011,6 +1011,7 @@ unpresented_writes_nothing :: proc(t: ^testing.T) {
 // The list is 840 - 64 - 212 - 56 = 508 points high: 508 / 36 = 14.1, so 15 rows.
 @(test)
 visible_rows_only :: proc(t: ^testing.T) {
+	arrow_at_an_end_redraws(t)
 	names: [256]string
 	for i in 0 ..< 256 {
 		names[i] = fmt.tprintf("p%03d", i)
@@ -2146,4 +2147,42 @@ refused_release_case :: proc(user: rawptr, home: string) {
 	recovered := read(r)
 	if !testing.expect(t, recovered.data != nil) {return}
 	testing.expect_value(t, recovered.data.profiles.state, screenprofiles.State.Ready)
+}
+
+// An arrow at an end of the list brings its row back into view without moving
+// the selection, so it has to redraw. 64 rows of 36 in a list 508 high: the
+// offset of the last row is 2304 - 508 = 1796.
+@(private = "file")
+arrow_at_an_end_redraws :: proc(t: ^testing.T) {
+	names: [64]string
+	for i in 0 ..< 64 {
+		names[i] = fmt.tprintf("p%03d", i)
+	}
+	f, built := fake_make(names[:], "p000")
+	if !testing.expect(t, built) {return}
+	defer fake_done(&f)
+	r: Rig
+	if !testing.expect(t, rig_open(&r, &f)) {return}
+	defer rig_close(&r)
+	feed(t, &r)
+	draw(t, &r)
+	s := state_of(&r)
+	for last in ([2]bool{false, true}) {
+		code: u16 = window.KEY_DOWN if last else window.KEY_UP
+		near := i64(1796 * 64) if last else 0
+		far := i64(0) if last else i64(1796 * 64)
+		for _ in 0 ..< len(names) {appshell.shell_key(r.sh, {kind = .Down, key_code = code})}
+		appshell.shell_scroll(r.sh, {x = 600, y = 600, dy = 100000 if last else -100000, precise = true})
+		draw(t, &r)
+		testing.expect(t, !r.sh.dirty)
+		testing.expect_value(t, s.list.offset, far)
+		name := s.name
+		appshell.shell_key(r.sh, {kind = .Down, key_code = code})
+		testing.expect(t, r.sh.dirty)
+		testing.expect(t, s.name == name)
+		testing.expect_value(t, s.list.offset, near)
+		draw(t, &r)
+		appshell.shell_key(r.sh, {kind = .Down, key_code = code})
+		testing.expect(t, !r.sh.dirty)
+	}
 }

@@ -9,7 +9,10 @@ import "core:c"
 import "core:crypto/sha2"
 import "core:fmt"
 import "core:mem"
+import "core:strconv"
+import "core:strings"
 import "core:sys/posix"
+import darwinfs "../../darwinfs"
 
 foreign import si_libc "system:c"
 
@@ -108,6 +111,151 @@ gen_cname :: proc(n: ^Name, id: u64) -> cstring {
 	s := fmt.bprintf(n.buf[:len(n.buf) - 1], "gen-%d", id)
 	n.buf[len(s)] = 0
 	return cstring(&n.buf[0])
+}
+
+// The id of a directory name exactly as gen_cname writes it. Any other
+// spelling is foreign.
+@(private)
+gen_id :: proc "contextless" (name: string) -> (id: u64, ok: bool) {
+	if len(name) < 5 || name[:4] != "gen-" || name[4] == '0' {return 0, false}
+	for i in 4 ..< len(name) {
+		if name[i] < '0' || name[i] > '9' {return 0, false}
+		digit := u64(name[i] - '0')
+		if id > (max(u64) - digit) / 10 {return 0, false}
+		id = id * 10 + digit
+	}
+	return id, true
+}
+
+// Where the older sweep stands: the ids [next, upper) are left in this pass.
+@(private)
+Sweep_Cursor :: struct {
+	next, upper: u64,
+}
+
+@(private)
+SWEEP_MAGIC :: "sweep 1\n"
+@(private)
+SWEEP_BYTES :: 64
+// Stage names tried: a foreign or left-over file at one must not stop saving.
+@(private)
+SWEEP_STAGE_TRIES :: 8
+
+@(private)
+sweep_text :: proc(buf: []u8, c: Sweep_Cursor) -> string {
+	return fmt.bprintf(buf, "%s%d %d\n", SWEEP_MAGIC, c.next, c.upper)
+}
+
+@(private)
+Cursor_State :: enum u8 {
+	Unusable, // foreign, damaged or unreadable: left alone, nothing is saved
+	Absent,
+	Valid,
+}
+
+// What held the cursor name, kept apart from the cursor that then advances.
+// `meta` and `text` are those of a valid file, read through its descriptor.
+@(private)
+Cursor_Seen :: struct {
+	state: Cursor_State,
+	meta:  Meta,
+	text:  [SWEEP_BYTES]u8,
+}
+
+// The saved cursor. Only a private single-link file with exactly the spelling
+// written here is valid. A cursor only chooses which ids are examined.
+@(private)
+load_cursor :: proc(dir: Dir) -> (Sweep_Cursor, Cursor_Seen) {
+	n: Name
+	fd, m, f := open_private(dir.fd, cname(&n, SWEEP_NAME))
+	if f == .Missing {return {}, {state = .Absent}}
+	if f != .None {return {}, {}}
+	defer posix.close(posix.FD(fd))
+	if m.size == 0 || m.size > SWEEP_BYTES {return {}, {}}
+	seen := Cursor_Seen{state = .Valid, meta = m}
+	if !read_exact(fd, seen.text[:m.size]) {return {}, {}}
+	text := string(seen.text[:m.size])
+	if !strings.has_prefix(text, SWEEP_MAGIC) {return {}, {}}
+	rest := text[len(SWEEP_MAGIC):]
+	space := strings.index_byte(rest, ' ')
+	if space < 0 || rest[len(rest) - 1] != '\n' {return {}, {}}
+	next, next_ok := strconv.parse_u64(rest[:space], 10)
+	upper, upper_ok := strconv.parse_u64(rest[space + 1:len(rest) - 1], 10)
+	if !next_ok || !upper_ok || next < 1 || next > upper {return {}, {}}
+	read := Sweep_Cursor{next, upper}
+	buf: [SWEEP_BYTES]u8
+	if sweep_text(buf[:], read) != text {return {}, {}}
+	return read, seen
+}
+
+// Unlink a stage only while its name is the private file that was created.
+@(private)
+discard_stage :: proc(dir: i32, name: cstring, made: Meta) {
+	m, found, ok := named_meta(dir, name)
+	if ok && found && file_private(m) && m.dev == made.dev && m.ino == made.ino {
+		posix.unlinkat(posix.FD(dir), name, {})
+	}
+}
+
+// Write `data` to a new private file under the first free stage name. An
+// occupant of a stage name is skipped, never changed. `name` points into `n`.
+@(private)
+stage_cursor :: proc(dir: i32, data: []u8, n: ^Name) -> (name: cstring, staged: Meta, ok: bool) {
+	for attempt in 0 ..< SWEEP_STAGE_TRIES {
+		if attempt == 0 {
+			name = cname(n, SWEEP_TMP)
+		} else {
+			made := fmt.bprintf(n.buf[:len(n.buf) - 1], "%s.%d", SWEEP_TMP, attempt)
+			n.buf[len(made)] = 0
+			name = cstring(&n.buf[0])
+		}
+		fd := i32(posix.openat(posix.FD(dir), name, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(PRIVATE_FILE_PERMISSIONS)))
+		if fd < 0 {
+			if si_errno()^ == EEXIST {continue}
+			return nil, {}, false
+		}
+		wrote := posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(PRIVATE_FILE_PERMISSIONS)) == .OK && write_exact(fd, data) && flush(fd)
+		// The identity comes from the descriptor, never from a later lookup.
+		m, described := fd_meta(fd)
+		closed := posix.close(posix.FD(fd)) == .OK
+		if wrote && closed && described && file_private(m) && m.size == u64(len(data)) {return name, m, true}
+		if described {discard_stage(dir, name, m)}
+		return nil, {}, false
+	}
+	return nil, {}, false
+}
+
+// Replace the cursor that was `seen`, or install one where there was none.
+// Losing it only repeats ids, so the directory is not flushed. An absent name is
+// taken without replacing anything. A valid file is read again and replaced only
+// while it is the same file with the same bytes. That check and the rename are
+// not one step: it is the writer lock, which the caller holds, that keeps other
+// writers out between them.
+@(private)
+save_cursor :: proc(dir: Dir, c: Sweep_Cursor, seen: Cursor_Seen, hooks: ^Hooks) {
+	if seen.state == .Unusable {return}
+	buf: [SWEEP_BYTES]u8
+	text := sweep_text(buf[:], c)
+	n, final: Name
+	stage, staged, ok := stage_cursor(dir.fd, transmute([]u8)text, &n)
+	if !ok {return}
+	if hooks != nil && hooks.installing != nil {hooks.installing(hooks.data)}
+	unchanged := true
+	if seen.state == .Valid {
+		_, now := load_cursor(dir)
+		unchanged = now.state == .Valid && now.meta == seen.meta && now.text == seen.text
+	}
+	// A substitute at the stage name stays where it is.
+	named, found, looked := named_meta(dir.fd, stage)
+	if unchanged && looked && found && named == staged {
+		to := cname(&final, SWEEP_NAME)
+		if seen.state == .Absent {
+			if darwinfs.rename_exclusive(dir.fd, stage, dir.fd, to) {return}
+		} else if posix.renameat(posix.FD(dir.fd), stage, posix.FD(dir.fd), to) == .OK {
+			return
+		}
+	}
+	discard_stage(dir.fd, stage, staged)
 }
 
 @(private)

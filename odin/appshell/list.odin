@@ -40,8 +40,13 @@ list_scroll :: proc(l: ^List, area: ui.Rect, count: int, row_height: f32, e: Eve
 	return changed
 }
 
-list_reveal :: proc(l: ^List, area: ui.Rect, count: int, row_height: f32, index: int) {
-	l.offset = decide.reveal_row(l.offset, index, count, units(row_height), units(area.height))
+// Scrolls the row into view. True when the offset changed, which can happen
+// without a change of the selection, so the caller has to redraw.
+list_reveal :: proc(l: ^List, area: ui.Rect, count: int, row_height: f32, index: int) -> bool {
+	next := decide.reveal_row(l.offset, index, count, units(row_height), units(area.height))
+	changed := next != l.offset
+	l.offset = next
+	return changed
 }
 
 // The selection after an Up or Down key, else ok false.

@@ -160,6 +160,28 @@ one_listing_hashes_each_shared_source_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, cache.impl_hashes, 2)
 }
 
+// Each row of the lock in turn, so the document and the PDF rows are both covered:
+// one changed hex digit refuses that registration and no other.
+@(test)
+a_damaged_row_refuses_its_registration_only :: proc(t: ^testing.T) {
+	for victim in 0 ..< catalog.REG_COUNT {
+		v, _ := catalog.registration_at(victim)
+		expected, found := locked_pin(v.id, v.release)
+		if !testing.expectf(t, found, "no locked pin for row %d", victim) {continue}
+		right := hex_of(expected)
+		wrong := fmt.tprintf("%s%s", "1" if right[:1] == "0" else "0", right[1:])
+		lock, _ := strings.replace(PINS_LOCK, right, wrong, 1, context.temp_allocator)
+		testing.expectf(t, lock != PINS_LOCK, "row %d was not damaged", victim)
+		cache: Pin_Cache
+		for i in 0 ..< catalog.REG_COUNT {
+			r, _ := catalog.registration_at(i)
+			_, why := verified_pin(r.id, r.release)
+			_, verified := listed_pin(r, lock, &cache)
+			testing.expectf(t, verified == (why == .None && i != victim), "row %d damaged: row %d verified %v", victim, i, verified)
+		}
+	}
+}
+
 @(test)
 registrations_are_closed :: proc(t: ^testing.T) {
 	testing.expect_value(t, catalog.REG_COUNT, 6)

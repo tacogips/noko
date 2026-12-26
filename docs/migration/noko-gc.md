@@ -454,7 +454,9 @@ are kept on purpose do not count. Families beyond it set `work_limit_reached`.
    fences (6.5). A later rollback undoes them; remember them only after a commit.
 3. Re-read the family: every session where `session_id`, `root_session_id` or
    `parent_session_id` equals a member id, without duplicates, sorted by id; and the links that
-   name a member. An outsider that joined makes the set larger and is refused.
+   name a member. Each table is read in one pass with the member ids as one bound set, so an
+   invocation inside the family is one link against `MAX_LINKS`. An outsider that joined makes
+   the set larger and is refused.
 4. `gs.admit_family` with the bytes still stored. Anything but `Committed`: roll back, count
    `Changed_During_Admission` or `Execution_Locked`, continue.
 5. Insert one row per member into `session_retention_tombstones` with
@@ -525,6 +527,33 @@ constant list, never from the database.
   `fchmod` when it is sealed, remove its children, then `unlinkat(REMOVEDIR)`. Everything that
   is not a directory, links included, is unlinked by name and never opened. The marker is removed
   after all other entries. Free each name list when its level ends.
+- Without `default_layout` the marker is the only proof inside the directory, and the record
+  `<artifact root>/.noko-cleanup.<session id>` carries it past the marker. The default layout
+  never reads, writes or removes that name.
+  - Content, byte for byte: `noko-cleanup 2`, the device and inode of the held artifact root, the
+    device and inode of the session directory, the session id and the canonical store, separated
+    by newlines, the store last. A record is valid only when it is a regular file of the user with
+    one link and no group or other access, the file that was stat'ed is the one that was opened
+    and still has the name, and the whole content matches.
+  - Preview, work accounting, removal and resume classify alike. An occupant of the name that is
+    not this store's valid record of this directory is never replaced or removed: the directory is
+    kept with `artifactOwnerUnreadable` before anything in it goes, also when the directory is
+    absent. A record never overrides a foreign or unreadable marker.
+  - Publication: after the tree is emptied, write, check and sync `.noko-cleanup.stage` (0600)
+    inside the still marked directory. Just before the exclusive rename to the record name the stage
+    name must still be the written file (same device and inode, owner, one link, 0600, exact
+    length); anything else stays where it is. A record installed now is read back as that very file,
+    an existing valid record of the same directory is reused. The root is synced before the marker
+    goes. A leftover stage goes with the next emptying. The family locks, not the check, keep other
+    removals out between the check and the rename.
+  - Before the marker is removed and again before `REMOVEDIR`, the name must still be the held
+    directory; before the marker also its marker and the record must still match. An unmarked
+    directory with a matching record is finished with `REMOVEDIR` alone, so nothing inside it can
+    be lost. Any other unmarked directory is kept.
+  - After the directory is gone the root is synced, the record is validated again and unlinked,
+    and the root is synced again. A failure leaves the cleanup pending with its payload charge.
+  - The one exception to "a missing entry is clean": a missing entry with a valid record drops the
+    record first, and a missing entry with any other occupant of the name stays pending.
 - The first refusal or error stops this directory: it stays pending with the reason
   `artifactRemovalIncomplete`.
 - `skipped` lists kept directories of pending tombstones, sorted by path. In `Preview` it also

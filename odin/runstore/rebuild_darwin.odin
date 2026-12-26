@@ -41,7 +41,7 @@ rebuild_derived :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding:
 // no window fold and a window binding must bring one. Window journals never mix
 // with derived or monitored ones. The selected image version has to agree.
 @(private)
-rebuild_core :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Binding, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, cancel: Cancel_Check, cancel_ctx: rawptr, seed: ^rs.Seed, window: Window_Replay, window_ctx: rawptr) -> (head: ^rs.Workspace, stamp: Stamp, status: Status) {
+rebuild_core :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Binding, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, cancel: Cancel_Check, cancel_ctx: rawptr, seed: ^rs.Seed, window: Window_Replay, window_ctx: rawptr, release: Release = native_release, release_ctx: rawptr = nil) -> (head: ^rs.Workspace, stamp: Stamp, status: Status) {
  status.phase = .Read
  active: ^rs.Workspace
  if owner != nil {active = owner.workspace}
@@ -49,8 +49,6 @@ rebuild_core :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Bi
  defer if status.reason != .None {
   if a != nil && (retired || a != active) {mem.zero_explicit(a, size_of(rs.Workspace))}
   if b != nil && b != a && (retired || b != active) {mem.zero_explicit(b, size_of(rs.Workspace))}
-  head = nil
-  stamp = {}
  }
  if reason := validate_owner_binding(owner, token); reason != .None {status.reason = reason; return}
  invalidate_cursor(owner)
@@ -65,11 +63,36 @@ rebuild_core :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Bi
  }
  dir, opened := open_run_directory(owner, token, expected.identity.run_id)
  if opened.reason != .None {status = opened; return}
- defer if status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
- defer posix.close(posix.FD(dir))
+ image: i32 = -1
+ candidate, summary, read := rebuild_opened(owner, token, expected, binding, checkpoint_revision, checkpoint, reader, ctx, a, b, cancel, cancel_ctx, seed, window, window_ctx, dir, &image)
+ // Both descriptors are closed before the cursor exists.
+ status = settle_read(read, image, dir, release, release_ctx)
+ if status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
+ if status.reason != .None {return}
+ installed, reason := install_cursor(owner, token, i32(posix.getpid()), candidate, summary)
+ if reason != .None {
+  if reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
+  status.reason = reason
+  return
+ }
+ owner.plan = binding.plan
+ owner.recovery_required = candidate.terminal.cause == .None
+ // A fresh owner never issued the open dispatch it finds, so the effect is
+ // uncertain until one explicit decision or a stop closes the run.
+ owner.paused_uncertain = rs.project(candidate) == .Paused_Uncertain
+ head, stamp = candidate, installed
+ status.revision = summary.revision
+ return
+}
+
+// The replay below the opened run directory. It opens the image into image^,
+// which the caller closes, closes neither descriptor itself and installs nothing.
+@(private = "file")
+rebuild_opened :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Binding, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, cancel: Cancel_Check, cancel_ctx: rawptr, seed: ^rs.Seed, window: Window_Replay, window_ctx: rawptr, dir: i32, image: ^i32) -> (head: ^rs.Workspace, summary: Summary, status: Status) {
+ status.phase = .Read
  fd, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
  if reason != .None {status.reason = reason; return}
- defer posix.close(posix.FD(fd))
+ image^ = fd
  status.phase = .Validate
  header, selected, valid := validate_selected(dir, fd, owner.root_device, owner.root_uid, checkpoint_revision, checkpoint, cancel, cancel_ctx)
  if valid != .None {status.reason = valid; return}
@@ -79,9 +102,9 @@ rebuild_core :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Bi
  if owner.cursor == max(u64) {status.reason = .Limit; return}
  meta, ok := fd_metadata(fd)
  if !ok {status.reason = .IO; return}
- candidate, summary, replayed := replay_stream(fd, meta.size, expected, binding.plan, checkpoint_revision, checkpoint, native_transfer, reader, ctx, a, b, cancel, cancel_ctx, seed, window, window_ctx)
+ candidate, replayed_summary, replayed := replay_stream(fd, meta.size, expected, binding.plan, checkpoint_revision, checkpoint, native_transfer, reader, ctx, a, b, cancel, cancel_ctx, seed, window, window_ctx)
  if replayed != .None {status.reason = replayed; return}
- if summary != selected {status.reason = .Corrupt; return}
+ if replayed_summary != selected {status.reason = .Corrupt; return}
  if reason = validate_owner_binding(owner, token); reason != .None {status.reason = reason; return}
  name, _ := run_name(expected.identity.run_id)
  raw: [17]u8
@@ -93,14 +116,6 @@ rebuild_core :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Bi
  after, found := fd_metadata(fd)
  if !found || !same_inode(meta, after) || meta.size != after.size {status.reason = .Ownership_Lost; return}
  if cancel != nil && cancel(cancel_ctx) {status.reason = .Cancelled; return}
- stamp, reason = install_cursor(owner, token, i32(posix.getpid()), candidate, summary)
- if reason != .None {status.reason = reason; return}
- owner.plan = binding.plan
- owner.recovery_required = candidate.terminal.cause == .None
- // A fresh owner never issued the open dispatch it finds, so the effect is
- // uncertain until one explicit decision or a stop closes the run.
- owner.paused_uncertain = rs.project(candidate) == .Paused_Uncertain
- head = candidate
- status.revision = summary.revision
+ head, summary = candidate, replayed_summary
  return
 }

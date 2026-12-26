@@ -91,7 +91,8 @@ Writer :: struct {
 	at:           Locations,
 	allocator:    mem.Allocator,
 	definition:   Id, // the pinned parent directory of the definition
-	// The store directory selected at startup. A create is refused elsewhere.
+	// The store directory selected at startup. A create or a row read is refused
+	// elsewhere.
 	root_pin:     ins.Root_Pin,
 	runs:         Id,
 	runs_fd:      i32,
@@ -308,10 +309,12 @@ pin_row :: proc(user: rawptr, row: ^ins.Projection) {
 	pin.revision, pin.binding = row.revision, row.binding
 }
 
-// Locked read of the live row. Nothing borrowed survives the visit.
+// Locked read of the live row. Only the store directory selected at startup is
+// read, so a copy put at its path authorizes nothing. Nothing borrowed survives
+// the visit.
 @(private)
 project_row :: proc(w: ^Writer, identity: string) -> (pin: Pin, why: ins.Error) {
-	why = ins.project(store_target(w), identity, pin_row, &pin, w.allocator)
+	why = ins.project_pinned(store_target(w), identity, w.root_pin, pin_row, &pin, w.allocator)
 	return
 }
 
