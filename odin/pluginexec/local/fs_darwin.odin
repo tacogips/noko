@@ -29,6 +29,8 @@ ENOENT :: 2
 @(private)
 EINTR :: 4
 @(private)
+EIO :: 5
+@(private)
 EEXIST :: 17
 @(private)
 EWOULDBLOCK :: 35
@@ -80,6 +82,31 @@ canonical :: proc(path: string) -> (string, bool) {
 @(private)
 mode_of :: proc(s: posix.stat_t) -> u32 {
 	return u32(transmute(posix._mode_t)s.st_mode)
+}
+
+// What one lookup of a name found. Only ENOENT says that nothing is there.
+@(private)
+Presence :: enum u8 {
+	Unknown,
+	Absent,
+	Present,
+}
+
+// io_error makes the lookup fail with EIO, for a test.
+// lifetime: the C name lives in names.
+@(private)
+presence :: proc(path: string, names := context.allocator, io_error := false) -> Presence {
+	if path == "" || strings.index_byte(path, 0) >= 0 {return .Unknown}
+	name, name_error := strings.clone_to_cstring(path, names)
+	if name_error != nil || name == nil {return .Unknown}
+	s: posix.stat_t
+	found := posix.lstat(name, &s)
+	if io_error {
+		found = .FAIL
+		pxl_errno()^ = EIO
+	}
+	if found == .OK {return .Present}
+	return pxl_errno()^ == ENOENT ? .Absent : .Unknown
 }
 
 @(private)
@@ -241,16 +268,26 @@ discard_owned :: proc(holder_parent, path: string, owned: Object_Id, fault: ^Fau
 // A new private file that must not exist yet. made names it when it was kept.
 @(private)
 create_file :: proc(path: string, data: []u8, mode: u16, made: ^Object_Id = nil) -> bool {
-	fd := posix.open(cstr(path), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)mode)
+	if path == "" || strings.index_byte(path, 0) >= 0 {return false}
+	name, name_error := strings.clone_to_cstring(path)
+	if name_error != nil || name == nil {return false}
+	return create_named(name, data, mode, made)
+}
+
+// create_file for a C name the caller already prepared and checked.
+@(private)
+create_named :: proc(name: cstring, data: []u8, mode: u16, made: ^Object_Id = nil) -> bool {
+	fd := posix.open(name, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)mode)
 	if fd < 0 {return false}
-	ok := posix.fchmod(fd, transmute(posix.mode_t)mode) == .OK && write_fd(fd, data) && full_sync(fd)
+	ok := posix.fchmod(fd, transmute(posix.mode_t)mode) == .OK
+	ok = ok && write_fd(fd, data) && full_sync(fd)
 	s: posix.stat_t
 	if ok && made != nil {
 		ok = posix.fstat(fd, &s) == .OK
 		if ok {made^ = object_id(s)}
 	}
 	if posix.close(fd) != .OK {ok = false}
-	if !ok {_ = posix.unlink(cstr(path))}
+	if !ok {_ = posix.unlink(name)}
 	return ok
 }
 
@@ -318,64 +355,126 @@ private_dir :: proc(path: string) -> bool {
 }
 
 @(private)
-entry_names :: proc(dir: string) -> (names: []string, ok: bool) {
-	stream := posix.opendir(cstr(dir))
-	if stream == nil {return}
-	defer posix.closedir(stream)
-	list := make([dynamic]string)
+walk_names :: proc(walk: ^Walk) -> runtime.Allocator {
+	return walk != nil && walk.names.procedure != nil ? walk.names : context.allocator
+}
+
+// parent/leaf, or nothing: a lost or cut path never reaches a filesystem call.
+// lifetime: the path lives in allocator.
+@(private)
+walk_path :: proc(parent, leaf: string, allocator := context.allocator) -> (string, bool) {
+	if parent == "" || leaf == "" {return "", false}
+	path, error := strings.concatenate({parent, "/", leaf}, allocator)
+	if error != nil || len(path) != len(parent) + 1 + len(leaf) {return "", false}
+	return path, true
+}
+
+// Every name of an open directory, through its end. A failed read is not the end.
+@(private)
+read_names :: proc(stream: posix.DIR, walk: ^Walk, allocator: runtime.Allocator) -> (names: []string, ok: bool) {
+	list := make([dynamic]string, allocator)
 	for {
+		pxl_errno()^ = 0
 		entry := posix.readdir(stream)
-		if entry == nil {break}
+		if walk != nil && walk.eio_at > 0 {
+			walk.reads += 1
+			if walk.reads == walk.eio_at {
+				entry = nil
+				pxl_errno()^ = EIO
+			}
+		}
+		if entry == nil {
+			if pxl_errno()^ != 0 {return}
+			break
+		}
 		name := string(cstring(rawptr(&entry.d_name[0])))
 		if name == "." || name == ".." {continue}
 		if len(list) >= MAX_TREE_FILES {return}
-		append(&list, strings.clone(name))
+		copied, copy_error := strings.clone(name, allocator)
+		if copy_error != nil || len(copied) != len(name) {return}
+		if _, append_error := append(&list, copied); append_error != nil {return}
 	}
-	slice.sort(list[:])
+	// safety: the slice lives in the operation or walk arena and is never deleted.
 	return list[:], true
+}
+
+// The complete sorted listing of one directory, or nothing.
+// lifetime: the names live in the walk's allocator.
+@(private)
+entry_names :: proc(dir: string, walk: ^Walk = nil) -> (names: []string, ok: bool) {
+	allocator := walk_names(walk)
+	if dir == "" {return}
+	path, path_error := strings.clone_to_cstring(dir, allocator)
+	if path_error != nil || path == nil {return}
+	stream := posix.opendir(path)
+	if stream == nil {return}
+	listed, complete := read_names(stream, walk, allocator)
+	closed := posix.closedir(stream) == .OK
+	if walk != nil && walk.close_fails {closed = false}
+	if !complete || !closed {return}
+	slice.sort(listed)
+	return listed, true
 }
 
 @(private)
 remove_tree :: proc(path: string, depth := 0) -> bool {
+	if path == "" {return false}
+	name, name_error := strings.clone_to_cstring(path)
+	if name_error != nil || name == nil {return false}
+	return remove_named(path, name, depth)
+}
+
+// name is the prepared C spelling of path.
+@(private)
+remove_named :: proc(path: string, name: cstring, depth := 0) -> bool {
 	s: posix.stat_t
-	if posix.lstat(cstr(path), &s) != .OK {return pxl_errno()^ == ENOENT}
-	if mode_of(s) & TYPE_MASK != TYPE_DIR {return posix.unlink(cstr(path)) == .OK}
+	if posix.lstat(name, &s) != .OK {return pxl_errno()^ == ENOENT}
+	if mode_of(s) & TYPE_MASK != TYPE_DIR {return posix.unlink(name) == .OK}
 	if depth > MAX_TREE_DEPTH {return false}
-	names := entry_names(path) or_return
-	for name in names {
-		if !remove_tree(join(path, name), depth + 1) {return false}
+	leaves := entry_names(path) or_return
+	for leaf in leaves {
+		child := walk_path(path, leaf) or_return
+		if !remove_tree(child, depth + 1) {return false}
 	}
-	return posix.rmdir(cstr(path)) == .OK
+	return posix.rmdir(name) == .OK
 }
 
 @(private)
-collect :: proc(root, prefix: string, depth: int, out: ^[dynamic]Tree_File, total: ^int) -> bool {
+collect :: proc(root, prefix: string, depth: int, out: ^[dynamic]Tree_File, total: ^int, walk: ^Walk) -> bool {
 	if depth > MAX_TREE_DEPTH {return false}
-	names := entry_names(prefix == "" ? root : join(root, prefix)) or_return
+	allocator := walk_names(walk)
+	folder := root
+	if prefix != "" {folder = walk_path(root, prefix, allocator) or_return}
+	names := entry_names(folder, walk) or_return
 	for name in names {
-		relative := prefix == "" ? name : join(prefix, name)
-		path := join(root, relative)
+		relative := name
+		if prefix != "" {relative = walk_path(prefix, name, allocator) or_return}
+		path := walk_path(root, relative, allocator) or_return
+		spelled, spelled_error := strings.clone_to_cstring(path, allocator)
+		if spelled_error != nil || spelled == nil {return false}
 		s: posix.stat_t
-		if posix.lstat(cstr(path), &s) != .OK {return false}
+		if posix.lstat(spelled, &s) != .OK {return false}
 		if mode_of(s) & TYPE_MASK == TYPE_DIR {
-			collect(root, relative, depth + 1, out, total) or_return
+			collect(root, relative, depth + 1, out, total, walk) or_return
 			continue
 		}
 		data, mode, status := read_file(path, MAX_TREE_BYTES)
 		if status != .Ok || len(out) >= MAX_TREE_FILES {return false}
 		total^ += len(data)
 		if total^ > MAX_TREE_BYTES || !px.valid_relative_path(relative) {return false}
-		append(out, Tree_File{relative, mode & 0o100 != 0, data})
+		if _, append_error := append(out, Tree_File{relative, mode & 0o100 != 0, data}); append_error != nil {return false}
 	}
 	return true
 }
 
-// Every regular file below root. Links and special files refuse the tree.
+// Every regular file below root, or nothing. Links and special files refuse the
+// tree. lifetime: the files live in the walk's allocators and context.allocator.
 @(private)
-read_tree :: proc(root: string) -> (files: []Tree_File, ok: bool) {
-	list := make([dynamic]Tree_File)
+read_tree :: proc(root: string, walk: ^Walk = nil) -> (files: []Tree_File, ok: bool) {
+	list := make([dynamic]Tree_File, walk != nil && walk.files.procedure != nil ? walk.files : context.allocator)
 	total := 0
-	collect(root, "", 0, &list, &total) or_return
+	collect(root, "", 0, &list, &total, walk) or_return
+	// safety: the slice lives in the operation or walk arena and is never deleted.
 	return list[:], true
 }
 

@@ -155,6 +155,51 @@ scratch_of :: proc(fault: ^Faults) -> runtime.Allocator {
 	return fault != nil && fault.scratch.procedure != nil ? fault.scratch : context.allocator
 }
 
+// Every name an install removes or publishes below one store, prepared and
+// checked before the first removal. lifetime: all of them live in the allocator
+// of tree_paths.
+@(private)
+Tree_Paths :: struct {
+	installed, stage_name, destination, stage, sidecar: string,
+	destination_c, stage_c:                             cstring,
+}
+
+// A child of an absolute folder that is one component long, or nothing.
+@(private)
+child_path :: proc(parent, leaf: string, allocator: runtime.Allocator) -> (string, bool) {
+	if len(parent) < 2 || parent[0] != '/' || leaf == "." || leaf == ".." {return "", false}
+	if strings.index_byte(leaf, '/') >= 0 || strings.index_byte(leaf, 0) >= 0 || strings.index_byte(parent, 0) >= 0 {return "", false}
+	return walk_path(parent, leaf, allocator)
+}
+
+@(private)
+tree_paths :: proc(root, id: string, allocator: runtime.Allocator) -> (paths: Tree_Paths, ok: bool) {
+	if id == "" {return}
+	built: Tree_Paths
+	built.installed = child_path(root, "installed", allocator) or_return
+	stage_name, stage_error := strings.concatenate({".stage.", id}, allocator)
+	if stage_error != nil || len(stage_name) != len(".stage.") + len(id) {return}
+	built.stage_name = stage_name
+	built.destination = child_path(built.installed, id, allocator) or_return
+	built.stage = child_path(built.installed, stage_name, allocator) or_return
+	verified := child_path(root, "verified-releases", allocator) or_return
+	file, file_error := strings.concatenate({id, ".json"}, allocator)
+	if file_error != nil || len(file) != len(id) + len(".json") {return}
+	built.sidecar = child_path(verified, file, allocator) or_return
+	destination_c, destination_error := strings.clone_to_cstring(built.destination, allocator)
+	stage_c, copy_error := strings.clone_to_cstring(built.stage, allocator)
+	if destination_error != nil || copy_error != nil || destination_c == nil || stage_c == nil {return}
+	built.destination_c, built.stage_c = destination_c, stage_c
+	return built, true
+}
+
+// Remove what an interrupted install left at one prepared name.
+@(private)
+clear_debris :: proc(fault: ^Faults, path: string, name: cstring) -> bool {
+	if fault != nil && fault.removal.remove != nil {return fault.removal.remove(fault.removal.data, path)}
+	return remove_named(path, name)
+}
+
 // Commit one checked tree. With a release, the serial is re-checked under the
 // transaction lock and the watermark advances only after the record exists.
 @(private)
@@ -181,11 +226,15 @@ install :: proc(
 	if !locked {return fail(s, "plugin store is busy")}
 	defer unlock(index_lock)
 
-	store, loaded := load_store(target_root)
-	if !loaded {return fail(s, UNSAFE_STORE)}
+	// Its lock was just taken below it, so a root that is not found is a failed
+	// lookup, not an empty store.
+	store, loaded := load_store(target_root, s.env.fault != nil ? s.env.fault.locked_root : Lookup_Fault{})
+	if !loaded || !store.present {return fail(s, UNSAFE_STORE)}
 	_, duplicate := find_record(&store, manifest.id)
-	// The next watermark, complete before anything is installed.
-	serial_text: []u8
+	// The next watermark, on disk before any tree changes and renamed only after
+	// the index names the plugin.
+	staged_serial: Staged_Serial
+	defer close_serial(s, &staged_serial)
 	if release != nil {
 		serials, known := read_serials(home_root, scratch)
 		if !known {return fail(s, "catalog serial state is unreadable")}
@@ -197,19 +246,23 @@ install :: proc(
 			stored_serial = serials[release.registry_id],
 		})
 		if refusal != .None {return fail(s, px.acquire_refusal_text(refusal))}
-		rendered: bool
-		serial_text, rendered = render_serials(serials, release.registry_id, release.catalog_serial, scratch)
+		serial_text, rendered := render_serials(serials, release.registry_id, release.catalog_serial, scratch)
 		if !rendered {return fail(s, "catalog serial state cannot be prepared; nothing was installed")}
+		if !stage_serial(&staged_serial, home_root, serial_text, s.env.fault, scratch) {
+			return fail(s, "catalog serial state cannot be staged; nothing was installed")
+		}
 	} else if duplicate {
 		return fail(s, px.acquire_refusal_text(.Installed))
 	}
 
-	installed := join(store.root, "installed")
-	destination := join(installed, manifest.id)
-	stage_name := strings.concatenate({".stage.", manifest.id})
-	stage := join(installed, stage_name)
+	preparing := s.env.fault != nil && s.env.fault.paths.procedure != nil ? s.env.fault.paths : scratch
+	paths, prepared := tree_paths(store.root, manifest.id, preparing)
+	if !prepared {return fail(s, "plugin store paths cannot be prepared; nothing was installed")}
+	installed, destination, stage, stage_name := paths.installed, paths.destination, paths.stage, paths.stage_name
 	// Under the lock a tree without a record is debris of an interrupted install.
-	if !remove_tree(stage) || !remove_tree(destination) {return fail(s, UNSAFE_STORE)}
+	if !clear_debris(s.env.fault, stage, paths.stage_c) || !clear_debris(s.env.fault, destination, paths.destination_c) {
+		return fail(s, UNSAFE_STORE)
+	}
 	// Every later removal is of an object this call made, known by identity.
 	// Another writer may take a public name at any time.
 	tree_id, claimed := claim_dir(stage)
@@ -239,12 +292,17 @@ install :: proc(
 		digests         = facts.digests,
 		installed_at    = now_text(),
 	})
-	sidecar := join(store.root, "verified-releases", strings.concatenate({manifest.id, ".json"}))
+	sidecar := paths.sidecar
 	published := Publication.Unpublished
 	sidecar_id: Object_Id
 	if !verified || write_verified(store.root, release, string(facts.tree[:]), spelled, &sidecar_id) {
 		reached(s.env.fault, .Before_Index)
-		published = publish_record(&store, manifest.id, spelled, s.env.fault)
+		// A watermark that could not follow the record stops the publication.
+		if release != nil && !serial_staged(&staged_serial) {
+			say(s, "the staged catalog serial was lost or replaced")
+		} else {
+			published = publish_record(&store, manifest.id, spelled, s.env.fault)
+		}
 	}
 	// Files are removed only when the index certainly does not name them.
 	if published == .Unpublished {
@@ -253,16 +311,17 @@ install :: proc(
 		return fail(s, "publishing the plugin record failed")
 	}
 	// Only after the index names the plugin, or may name it.
-	serial_state := Publication.Durable
+	recorded := Serial_Commit.Recorded
 	if release != nil {
-		serial_state = replace_file(home_root, SERIALS_NAME, serial_text,
-			s.env.fault != nil && s.env.fault.serial_rename, s.env.fault != nil && s.env.fault.serial_sync)
-		switch serial_state {
-		case .Unpublished:
+		recorded = commit_serial(s, &staged_serial)
+		switch recorded {
+		case .Refused:
 			say(s, "recording the catalog serial failed; the plugin is kept and the recorded serial is unchanged")
-		case .Visible:
+		case .Unsynced:
 			say(s, "catalog serial written but not confirmed durable; the plugin is kept")
-		case .Durable:
+		case .Unconfirmed:
+			say(s, "the recorded catalog serial could not be confirmed; the plugin is kept, check: ", home_root, "/", SERIALS_NAME)
+		case .Recorded:
 		}
 	}
 	if published == .Visible {
@@ -275,7 +334,7 @@ install :: proc(
 		}
 		return fail(s, "plugin publication is uncertain; its files are kept")
 	}
-	return serial_state == .Durable ? EXIT_OK : EXIT_FAILURE
+	return recorded == .Recorded ? EXIT_OK : EXIT_FAILURE
 }
 
 @(private)
@@ -420,7 +479,7 @@ node_install :: proc(s: ^Session, argv: []string) -> int {
 
 	source, found := canonical(directory)
 	if !found || !is_directory(source) {return fail(s, "plugin source is not a directory")}
-	files, readable := read_tree(source)
+	files, readable := read_tree(source, s.env.fault != nil ? &s.env.fault.walk : nil)
 	if !readable {return fail(s, "plugin source is unsafe or too large")}
 	text := ""
 	for file in files {
@@ -671,8 +730,16 @@ auto_install_command :: proc(
 ) -> int {
 	index, unfetched := fetch_index(s, catalog)
 	if unfetched != "" {return fail(s, unfetched)}
-	names, listed := px.release_names(index)
-	if !listed {return fail(s, px.release_error_text(.Invalid))}
+	list_allocator := s.env.fault != nil ? s.env.fault.catalog_names : runtime.Allocator{}
+	names, listed := px.release_names(index, context.allocator, list_allocator)
+	switch listed {
+	case .Invalid:
+		return fail(s, px.release_error_text(.Invalid))
+	case .Lost:
+		// A name that was not kept could be the second match.
+		return fail(s, LOOKUP_FAILED)
+	case .Listed:
+	}
 	matches := 0
 	for id in names {
 		offer, problem := offer_of(index, id, catalog, s.env.fault)
