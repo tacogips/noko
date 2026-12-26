@@ -49,6 +49,9 @@ VIEW = "profile revision profiles appearance { colorScheme }"
 READ = "query { configuration { " + VIEW + " } }"
 # Stands for text that must not be repeated.
 WITHHELD = "<withheld: it echoed a secret>"
+# A launch token is 64 hex digits. Runs are of lowercased text.
+HEX_TOKEN = re.compile(r"[0-9a-f]{64}")
+HEX_RUN = re.compile(r"[0-9a-f]{64,}")
 # Requests that no client library would send. Without bytes the client connects
 # and leaves at once.
 RAW_PROBES = (("disconnect", b""), ("bad framing", b"POST /graphql HTTP/1.1\r\nContent-Length: -1\r\n\r\n"))
@@ -87,14 +90,55 @@ def tree(root):
     return seen
 
 
+class TokenIndex:
+    """The launch tokens of the hosts of an append-only list, each indexed once.
+    found() takes expected time linear in the text, whatever the number of
+    hosts: every 64 digit window of a hex run is one lookup."""
+
+    def __init__(self, hosts):
+        self.hosts, self.indexed, self.lookups = hosts, 0, 0
+        self.tokens = set()
+        # A token of another shape can only be searched for on its own.
+        self.others = []
+
+    def found(self, lowered):
+        for host in self.hosts[self.indexed:]:
+            token = host.token.lower()
+            if HEX_TOKEN.fullmatch(token):
+                self.tokens.add(token)
+            else:
+                self.others.append(token)
+        self.indexed = len(self.hosts)
+        if any(token in lowered for token in self.others):
+            return True
+        for run in HEX_RUN.finditer(lowered):
+            for at in range(run.start(), run.end() - 63):
+                self.lookups += 1
+                if lowered[at:at + 64] in self.tokens:
+                    return True
+        return False
+
+
+TOKENS = TokenIndex(one_shot.HOSTS)
+
+
+def private_markers():
+    """What a setter has no reason to write: the private root and the markers."""
+    return (str(RUN), "store marker", "sibling", "home-marker", "ambient-marker")
+
+
 def cli(binary, *args, stdin=b"", bearers=()):
     p = subprocess.run([binary, *map(str, args)], input=stdin, capture_output=True, env=ENV, cwd=RUN, timeout=60)
     out, err = p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
     # Paths may be printed by an offline command; the key and a bearer may not.
     written = (out + err).lower()
-    secrets = [SECRET, *bearers, *(host.token for host in one_shot.HOSTS)]
-    if not check(not any(secret.lower() in written for secret in secrets), "a command echoed a secret"):
+    echoed = any(secret.lower() in written for secret in (SECRET, *bearers)) or TOKENS.found(written)
+    if not check(not echoed, "a command echoed a secret"):
         out = err = WITHHELD
+    elif tuple(map(str, args[:2])) == ("config", "set"):
+        clean = not any(marker.lower() in written for marker in private_markers())
+        if not check(clean, "a setter echoed a private marker"):
+            out = err = WITHHELD
     return p.returncode, out, err
 
 
@@ -294,7 +338,7 @@ def lifecycle(binary):
     check(offline(store) == expected, "an offline command output changed beyond the revision")
     loc = ["--profile-dir", store.root, "--profile", "dev"]
     code, out, err = cli(binary, "config", "set", "run_store", "gamma", *loc, "--expected-revision", "3")
-    check(code == 0 and out == "updated run_store; revision 4\n", f"set after change: {code} {out!r} {err!r}")
+    check(code == 0 and out == "updated run_store; revision 4\n", f"set after change: exit {code}")
     check(store.bytes() == b"format=1\nrevision=4\nrun_store=gamma\nartifact_root=beta\ncolor_scheme=dark\n",
           f"set did not keep the color {store.bytes()!r}")
     code, _, _ = cli(binary, "config", "init", *loc)
@@ -444,12 +488,12 @@ def host_and_cli(binary, attempt):
         for host in hosts:
             host.close()
     winner = appearance_race.host_and_cli(served, command, view(2, "dark"))
-    if not check(winner is not None, f"writer against set {attempt}: graphql={served} set={command}"):
+    if not check(winner is not None, f"writer against set {attempt}: graphql={served} set exit {command[0]}"):
         return
     if winner == "graphql":
         check(store.bytes() == b"format=1\nrevision=2\ncolor_scheme=dark\n", f"graphql winner {store.bytes()!r}")
-        code, _, err = cli(binary, *setter, "2")
-        check(code == 0, f"set retry: {err!r}")
+        code, _, _ = cli(binary, *setter, "2")
+        check(code == 0, f"set retry: exit {code}")
     else:
         check(store.bytes() == b"format=1\nrevision=2\nrun_store=gamma\n", f"set winner {store.bytes()!r}")
         _, text, doc = ask(store.serve("update-appearance"), change("dark", 2))

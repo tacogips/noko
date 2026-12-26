@@ -174,6 +174,27 @@ def crash(process, limit=LIMIT):
     return ended
 
 
+def drained(process, talk, limit=LIMIT):
+    """Runs talk() with a live child while both of its pipes are read, so that a
+    talking child never waits for a reader, then collects it. Returns (what talk
+    returned, Ended). A talk that raises ends the child at once; the failure is
+    raised after it was collected. talk must not raise SystemExit."""
+    def go():
+        try:
+            return talk()
+        except BaseException:
+            process.kill()
+            raise
+
+    try:
+        result, ended = race_threads([go, lambda: settle(process, limit)], limit=limit + LIMIT,
+                                     unblock=[process.kill])
+    except BaseException:
+        reap([process], grace=0.0)
+        raise
+    return result, ended
+
+
 def reap_at_exit(process):
     """Owns a child until the harness ends, however it ends. A child that was
     already collected is left alone."""

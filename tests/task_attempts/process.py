@@ -11,12 +11,20 @@ import os
 from pathlib import Path
 import re
 import secrets
-import select
 import socket
 import struct
 import subprocess
 import sys
 import threading
+
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import one_shot  # noqa: E402
+import owned  # noqa: E402
+
+# Deadlines of an announcement, of one exchange and of the exit of a child.
+ANNOUNCE_SECONDS = 20.0
+EXCHANGE_SECONDS = 20.0
+EXIT_SECONDS = 70.0
 
 TOPIC = "topic:alpha"
 FIELDS = ("attempt", "session", "decision", "actor", "host")
@@ -27,6 +35,19 @@ LAUNCH = ("import os,sys\nfd=int(sys.argv[1])\nos.dup2(fd,3)\nos.set_inheritable
 def need(cond, message):
     if not cond:
         raise SystemExit(f"task attempt process check failed: {message}")
+
+
+def filled_pipe(raw):
+    """The read end of a pipe that holds raw and then ends."""
+    read_end, write_end = os.pipe()
+    try:
+        os.write(write_end, raw)
+    except BaseException:
+        os.close(read_end)
+        raise
+    finally:
+        os.close(write_end)
+    return read_end
 
 
 def with_fd3(binary, args, fd, env):
@@ -43,6 +64,21 @@ class Suite:
         self.store = base / "board"
         self.store.mkdir(mode=0o700)
         os.chmod(self.store, 0o700)
+        # Every host and client that was started. close() collects them.
+        self.children = []
+        # The hosts by announced URL, and what the collected ones left.
+        self.hosts, self.left = {}, {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        """Ends and collects every child that still runs. Safe to repeat."""
+        owned.reap(self.children, grace=0.0)
+        self.children.clear()
 
     def cli(self, *args):
         done = subprocess.run([str(self.binary), *args], capture_output=True, text=True, env=self.env, timeout=60)
@@ -163,28 +199,32 @@ class Suite:
     def serve(self, operation, binding):
         """Start one host. Returns the process, its bearer and its URL."""
         state = binding["grant"]
-        read_end, write_end = os.pipe()
-        os.write(write_end, json.dumps(binding).encode())
-        os.close(write_end)
         args = ["task", "serve", "--attempts", "--store", str(self.store), "--topic", TOPIC, "--task", "2",
                 "--revision", state["revision"], "--profile", "local", "--target", "local", "--operation", operation,
                 "--write", "--expected", state["expected"], "--principal", "alice", "--host", "host-1", "--once"]
-        proc = with_fd3(self.binary, args, read_end, self.env)
-        os.close(read_end)
+        read_end = filled_pipe(json.dumps(binding).encode())
+        try:
+            proc = with_fd3(self.binary, args, read_end, self.env)
+        finally:
+            os.close(read_end)
+        self.children.append(proc)
         bearer = secrets.token_hex(32)
-        proc.stdin.write(bearer.encode() + b"\n")
-        proc.stdin.close()
-        ready = select.select([proc.stdout], [], [], 20)[0]
-        line = proc.stdout.readline().decode() if ready else ""
-        if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}/graphql\n", line):
-            proc.kill()
-            need(False, f"{operation} did not announce: {line!r} {proc.stderr.read()!r}")
-        return proc, bearer, line.strip()
+        announced = owned.announce(proc, bearer.encode() + b"\n", seconds=ANNOUNCE_SECONDS)
+        need(announced.port is not None, f"{operation} did not announce: {announced.line!r} {announced.failure}")
+        url = announced.line.strip()
+        self.hosts[url] = proc
+        return proc, bearer, url
+
+    def collect(self, proc):
+        """Drains and collects one host under one deadline, once."""
+        ended = self.left.pop(proc, None) or owned.settle(proc, EXIT_SECONDS)
+        need(not ended.timed_out and not ended.errors, owned.evidence("host did not end", ended))
+        return ended
 
     def finish_host(self, proc, code=0):
-        got = proc.wait(timeout=70)
-        err = proc.stderr.read().decode()
-        need(got == code, f"host exit {got}, wanted {code}: {err}")
+        ended = self.collect(proc)
+        err = ended.err.decode("utf-8", "replace")
+        need(ended.code == code, f"host exit {ended.code}, wanted {code}: {err}")
         return err
 
     def post(self, url, bearer, document, variables):
@@ -192,16 +232,14 @@ class Suite:
         body = json.dumps({"query": document, "variables": variables}).encode()
         head = (f"POST /graphql HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {bearer}\r\n"
                 f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n")
-        with socket.create_connection(("127.0.0.1", port), timeout=20) as s:
-            s.sendall(head.encode() + body)
-            chunks = b""
-            while True:
-                part = s.recv(65536)
-                if not part:
-                    break
-                chunks += part
-        head, _, reply = chunks.partition(b"\r\n\r\n")
-        return int(head.split()[1]), reply
+        host = self.hosts.pop(url)
+        (reply, failure), self.left[host] = owned.drained(
+            host, lambda: one_shot.exchange(port, head.encode() + body, EXCHANGE_SECONDS), EXIT_SECONDS)
+        need(failure is None, f"exchange: {failure}")
+        head, _, reply = reply.partition(b"\r\n\r\n")
+        status = re.match(rb"HTTP/1\.[01] ([0-9]{3}) ", head)
+        need(status is not None, f"no HTTP status: {head[:200]!r}")
+        return int(status.group(1)), reply
 
     def call(self, operation, binding, document, variables, code=0):
         proc, bearer, url = self.serve(operation, binding)
@@ -229,12 +267,25 @@ class Suite:
             except BrokenPipeError:
                 pass
 
-        proc = with_fd3(self.binary, args, read_end, self.env)
-        os.close(read_end)
         writer = threading.Thread(target=feed)
-        writer.start()
-        out, _ = proc.communicate((secrets.token_hex(32) + "\n").encode(), timeout=60)
-        writer.join(timeout=20)
+        proc = None
+        try:
+            try:
+                proc = with_fd3(self.binary, args, read_end, self.env)
+                self.children.append(proc)
+            finally:
+                os.close(read_end)
+            writer.start()
+            out, _ = proc.communicate((secrets.token_hex(32) + "\n").encode(), timeout=EXIT_SECONDS)
+        finally:
+            # The end of the only reader lets a blocked writer return.
+            if proc is not None:
+                owned.reap([proc], grace=0.0)
+            if writer.ident is None:
+                os.close(write_end)
+            else:
+                writer.join(timeout=20)
+        need(not writer.is_alive(), f"{label} binding: the writer did not end")
         need(proc.returncode == 1 and not out and self.image() == before, f"{label} binding: {proc.returncode}")
 
     def denied(self, label, operation, binding, document, variables):
@@ -242,7 +293,7 @@ class Suite:
         before = self.image()
         proc, bearer, url = self.serve(operation, binding)
         _, reply = self.post(url, bearer, document, variables)
-        need(proc.wait(timeout=70) in (0, 1), f"{label}: host exit {proc.returncode}")
+        need(self.collect(proc).code in (0, 1), f"{label}: host exit {proc.returncode}")
         parsed = json.loads(reply)
         need(bool(parsed.get("errors")) and not any((parsed.get("data") or {}).values()), f"{label}: {reply!r}")
         need(self.image() == before, f"{label} changed the board")
@@ -250,11 +301,15 @@ class Suite:
     def claim_cli(self, document_binding):
         proc, bearer, url = self.serve("takeoverTask", document_binding)
         read_end, write_end = os.pipe()
-        client = with_fd3(self.binary, ["task", "takeover", "2", "--handover-id", "h1", "--endpoint", url], write_end,
-                          self.env)
-        os.close(write_end)
-        out, err = client.communicate(bearer.encode() + b"\n", timeout=60)
         with os.fdopen(read_end, "rb") as pipe:
+            try:
+                client = with_fd3(self.binary, ["task", "takeover", "2", "--handover-id", "h1", "--endpoint", url],
+                                  write_end, self.env)
+                self.children.append(client)
+            finally:
+                os.close(write_end)
+            (out, err), self.left[proc] = owned.drained(
+                proc, lambda: client.communicate(bearer.encode() + b"\n", timeout=EXIT_SECONDS), EXIT_SECONDS)
             token = pipe.read().decode()
         self.finish_host(proc)
         need(client.returncode == 0, f"takeover exit {client.returncode} {err!r}")
@@ -338,14 +393,18 @@ def request_refusals(t):
     # A client that leaves mid request spends the shot.
     proc, _, url = t.serve("takeoverTask", take())
     port = int(url.split(":")[2].split("/")[0])
-    with socket.create_connection(("127.0.0.1", port), timeout=20) as s:
+    with socket.create_connection(("127.0.0.1", port), timeout=EXCHANGE_SECONDS) as s:
         s.sendall(b"POST /graphql HTTP/1.1\r\n")
-    need(proc.wait(timeout=70) in (0, 1) and t.image() == before, "disconnect")
+    need(t.collect(proc).code in (0, 1) and t.image() == before, "disconnect")
 
 
 def independent_claim(binary, base):
     """A claim by the second client, without the noko client."""
-    t = Suite(binary, base)
+    with Suite(binary, base) as t:
+        claim_without_client(t)
+
+
+def claim_without_client(t):
     t.build_board()
     reply = t.call("takeoverTask", t.grant("takeoverTask", source=t.source()), TAKE, {"input": {"taskId": "2"}})
     need(codes(reply, "takeoverTask") == [], f"independent claim {reply}")
@@ -358,7 +417,11 @@ def independent_claim(binary, base):
 
 def unselected_token(binary, base):
     """A claim may omit the token. It still spends the seal and recovers nothing."""
-    t = Suite(binary, base)
+    with Suite(binary, base) as t:
+        claim_without_token(t)
+
+
+def claim_without_token(t):
     t.build_board()
     document = ("mutation Take($input: TakeoverTaskInput!) { takeoverTask(input: $input) "
                 "{ attemptId fence errors { code message } } }")
@@ -371,7 +434,11 @@ def unselected_token(binary, base):
 
 
 def suite(binary, base):
-    t = Suite(binary, base)
+    with Suite(binary, base) as t:
+        lifecycle(t)
+
+
+def lifecycle(t):
     t.build_board()
 
     # Offline help and usage. Neither needs FD 3, stdin or a store.
@@ -387,21 +454,22 @@ def suite(binary, base):
     bad = t.grant("takeoverTask", source=t.source())
     good_expected = bad["grant"]["expected"]
     bad["grant"]["principal"] = "mallory"
-    read_end, write_end = os.pipe()
-    os.write(write_end, json.dumps(bad).encode())
-    os.close(write_end)
     args = ["task", "serve", "--attempts", "--store", str(t.store), "--topic", TOPIC, "--task", "2", "--revision",
             bad["grant"]["revision"], "--profile", "local", "--target", "local", "--operation", "takeoverTask",
             "--write", "--expected", good_expected, "--principal", "alice", "--host", "host-1", "--once"]
-    proc = with_fd3(binary, args, read_end, t.env)
-    os.close(read_end)
-    out, _ = proc.communicate((secrets.token_hex(32) + "\n").encode(), timeout=60)
+    read_end = filled_pipe(json.dumps(bad).encode())
+    try:
+        proc = with_fd3(t.binary, args, read_end, t.env)
+        t.children.append(proc)
+    finally:
+        os.close(read_end)
+    out, _ = proc.communicate((secrets.token_hex(32) + "\n").encode(), timeout=EXIT_SECONDS)
     need(proc.returncode == 1 and not out and t.image() == before, "mismatched binding was served")
 
     # A wrong bearer consumes the shot and changes nothing.
     proc, _, url = t.serve("takeoverTask", t.grant("takeoverTask", source=t.source()))
     status, _ = t.post(url, "0" * 64, "{ x }", {})
-    proc.wait(timeout=70)
+    t.collect(proc)
     need(status == 401 and t.image() == before, "wrong bearer")
 
     launch_refusals(t)
@@ -531,7 +599,7 @@ def suite(binary, base):
     (t.store / "board.img").write_bytes(before)
     reply = t.call("reportAttempt", current, FINISH, variables(snapshot, deliverables))
     need(codes(reply, "reportAttempt") == [] and t.image() == before, "restored retry")
-    print(f"task attempt process check passed for {binary}")
+    print(f"task attempt process check passed for {t.binary}")
 
 
 def main():

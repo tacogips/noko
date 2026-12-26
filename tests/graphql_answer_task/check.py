@@ -14,7 +14,6 @@ import importlib.util
 import json
 import os
 import re
-import select
 import subprocess
 import sys
 import tempfile
@@ -27,6 +26,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(ROOT / "tests"))
+import owned  # noqa: E402
 
 
 def load(name, path):
@@ -61,6 +62,14 @@ ACTOR = "operator-1"
 DOCUMENT = ("mutation($input: AnswerTaskInput!) { answerTask(input: $input) "
             "{ taskId taskState decisionKind requestId errors { code message } } }")
 SUCCESS = {"taskState": "scheduled", "decisionKind": "answer", "requestId": None, "errors": []}
+# The whole answerTask of the HTTP side that lost the race for the pause.
+CONFLICT = {"taskId": None, "taskState": None, "decisionKind": None, "requestId": None,
+            "errors": [{"code": "conflict", "message": "handover state conflicts with the request"}]}
+# The deadline of an announcement and of the exit of a host or command.
+ANNOUNCE_SECONDS = 20.0
+EXIT_SECONDS = 60.0
+# The refusal of a continuation that lost the race for the pause.
+CLI_LOSER = re.compile(rb"noko: workflow continue: (stale_question|busy[a-z_]*)\n")
 
 check, need = packets.check, packets.need
 
@@ -147,52 +156,100 @@ class Grant:
 
 
 class Serve:
-    """One announced server that receives its one request."""
+    """One announced server that receives its one request. It is owned from its
+    launch: leaving the context, or close(), collects it once."""
 
     def __init__(self, w, tail, binary=None, topic="topic:demo", env=None):
         self.p = subprocess.Popen([str(binary or w.binary), "task", "serve", *map(str, w.scope(topic)),
                                    *map(str, tail)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, env=env or packets.ENV, cwd=w.base)
-        self.p.stdin.write((packets.TOKEN + "\n").encode())
-        self.p.stdin.close()
-        ready, _, _ = select.select([self.p.stdout], [], [], 20)
-        line = self.p.stdout.readline().decode().strip() if ready else ""
-        need(line.startswith("http://127.0.0.1:"), f"server announces: {line!r}")
-        self.authority = line[len("http://"):-len("/graphql")]
+        self.ended = None
+        announced = owned.announce(self.p, (packets.TOKEN + "\n").encode(), seconds=ANNOUNCE_SECONDS)
+        self.port = announced.port
+        need(self.port is not None, f"server announces: {announced.line!r} {announced.failure}")
+        self.authority = f"127.0.0.1:{self.port}"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.ended is None:
+            [self.ended] = owned.reap([self.p], grace=0.0)
 
     def post(self, document, variables=None, bearer=packets.TOKEN):
-        """Returns the status and body, or (0, {}) when the reply was lost."""
+        """Returns the status and body, or (0, {}) when the reply was lost. The
+        host is drained meanwhile and collected."""
         request = {"query": document} if variables is None else {"query": document, "variables": variables}
-        conn = http.client.HTTPConnection("127.0.0.1", int(self.authority.rsplit(":", 1)[1]), timeout=60)
-        try:
-            conn.request("POST", "/graphql", json.dumps(request),
-                         {"Host": self.authority, "Authorization": f"Bearer {bearer}",
-                          "Content-Type": "application/json"})
-            response = conn.getresponse()
-            body = response.read().decode()
-            return response.status, json.loads(body) if body.startswith("{") else {}
-        except (OSError, http.client.HTTPException):
-            return 0, {}
-        finally:
-            conn.close()
+
+        def talk():
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=EXIT_SECONDS)
+            try:
+                conn.request("POST", "/graphql", json.dumps(request),
+                             {"Host": self.authority, "Authorization": f"Bearer {bearer}",
+                              "Content-Type": "application/json"})
+                response = conn.getresponse()
+                body = response.read().decode()
+                return response.status, json.loads(body) if body.startswith("{") else {}
+            except (OSError, http.client.HTTPException):
+                return 0, {}
+            finally:
+                conn.close()
+
+        reply, self.ended = owned.drained(self.p, talk, EXIT_SECONDS)
+        return reply
 
     def close(self):
-        try:
-            code = self.p.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            self.p.kill()
-            code = self.p.wait()
-        self.p.stdout.close()
-        self.p.stderr.close()
-        return code
+        """Drains and collects the host, once. Returns what it left."""
+        if self.ended is None:
+            self.ended = owned.settle(self.p, EXIT_SECONDS)
+        return self.ended
 
 
 def serve(w, tail, document, variables=None, **kw):
     bearer = kw.pop("bearer", packets.TOKEN)
-    server = Serve(w, tail, **kw)
-    reply = server.post(document, variables, bearer)
-    server.close()
+    with Serve(w, tail, **kw) as server:
+        reply = server.post(document, variables, bearer)
+        server.close()
     return reply
+
+
+def exited(ended, code):
+    """Whether a child ended by itself, in time, with this status."""
+    return not ended.timed_out and not ended.errors and ended.code == code
+
+
+def status_view(w, rid):
+    """The terminal view of a succeeded run as `workflow status` reads it from
+    the store, or None. Exit status 0 alone also covers a pending run."""
+    try:
+        r = w.run("workflow", "status", "--store", w.store, "--run-id", rid)
+        view = json.loads(r.stdout)
+        succeeded = view["id"] == str(rid) and view["terminal"]["cause"] == "succeeded"
+    except (subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        return None
+    return view if r.returncode == 0 and succeeded else None
+
+
+def race_verdict(status, body, host, command, w, rid, task):
+    """True if the HTTP answer won, False if the CLI continuation won and None
+    if this was not exactly one win and one documented refusal. host and command
+    are what the two processes left. A CLI continuation wins only if what it
+    printed is the whole view of run rid in the store of w."""
+    value = (body.get("data") or {}).get("answerTask")
+    served = status == 200 and set(body) == {"data"} and set(body["data"] or ()) == {"answerTask"}
+    if not exited(host, 0) or host.out or host.err or not served or not isinstance(value, dict):
+        return None
+    if value == dict(SUCCESS, taskId=task):
+        lost = exited(command, 1) and command.out == b"" and CLI_LOSER.fullmatch(command.err) is not None
+        return True if lost else None
+    if not exited(command, 0) or command.err or value != CONFLICT:
+        return None
+    try:
+        printed = json.loads(command.out)
+    except ValueError:
+        return None
+    view = status_view(w, rid)
+    return False if view is not None and printed == view else None
 
 
 def answer(grant, value, **change):
@@ -346,10 +403,11 @@ def crash_cases(binary, driver, base):
     w = packets.World(binary, base / "crash")
     g = Grant(w, "t-a", 1)
     before = w.journals()
-    server = Serve(w, g.tail(), binary=driver, env=dict(packets.ENV, RH_CRASH_POINT="after_answer"))
-    status, body = server.post(DOCUMENT, g.variables(True))
-    code = server.close()
-    check(status == 0 and body == {} and code == 42, f"cut after the confirmed answer: {status} {body} {code}")
+    with Serve(w, g.tail(), binary=driver, env=dict(packets.ENV, RH_CRASH_POINT="after_answer")) as server:
+        status, body = server.post(DOCUMENT, g.variables(True))
+        ended = server.close()
+    check(status == 0 and body == {} and exited(ended, 42),
+          f"cut after the confirmed answer: {status} {body} {ended.code}")
     check(one_answer(records(w, before), True) and w.launches() == 0, "the answer is durable before any dispatch")
     listed = w.awaiting()[1]
     check([r["needsAnswer"] for r in listed.get("tasks", [])] == [False], f"needsAnswer clears: {listed}")
@@ -360,24 +418,36 @@ def crash_cases(binary, driver, base):
     check(sorted(prompts(w)) == ["right", "true"], f"one delivery after recovery: {prompts(w)}")
 
 
+def contend(server, spawn, document, variables):
+    """Posts to the live host while a second command runs against the same pause.
+    Both are collected on every path. Returns (status, body, host, command)."""
+    command = None
+    try:
+        command = spawn()
+        status, body = server.post(document, variables)
+        host = server.close()
+        ended = owned.settle(command, EXIT_SECONDS)
+    except BaseException:
+        owned.reap([server.p, *([command] if command is not None else [])], grace=0.0)
+        raise
+    return status, body, host, ended
+
+
 def race_cases(binary, base):
     w = packets.World(binary, base / "race")
     g = Grant(w, "t-a", 1)
     before = w.journals()
-    server = Serve(w, g.tail())
-    cli = subprocess.Popen([str(binary), *map(str, w.answer_args(1, g.q, "false"))], stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, env=packets.ENV, cwd=w.base)
-    status, body = server.post(DOCUMENT, g.variables(True))
-    server.close()
-    try:
-        cli.communicate(timeout=60)
-    except subprocess.TimeoutExpired:
-        cli.kill()
-        cli.communicate()
-    value = (body.get("data") or {}).get("answerTask") or {}
-    won = value.get("errors") == []
-    check(status == 200 and won != (cli.returncode == 0), f"exactly one channel wins: {body} {cli.returncode}")
-    check(one_answer(records(w, before), won), "the race commits one answer of the winner")
+
+    def cli():
+        return subprocess.Popen([str(binary), *map(str, w.answer_args(1, g.q, "false"))], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=packets.ENV, cwd=w.base)
+
+    with Serve(w, g.tail()) as server:
+        status, body, host, command = contend(server, cli, DOCUMENT, g.variables(True))
+    won = race_verdict(status, body, host, command, w, g.rid, "t-a")
+    check(won is not None, f"exactly one channel wins: {status} {body} {host} {command}")
+    if won is not None:
+        check(one_answer(records(w, before), won), "the race commits one answer of the winner")
 
 
 def main():

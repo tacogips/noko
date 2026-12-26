@@ -94,7 +94,14 @@ def exchange(port, request, seconds, read=True):
 
 def holds(secrets, *written):
     """Whether any of the raw byte strings that a child wrote has a secret."""
-    return any(secret.encode() in data for secret in secrets for data in written)
+    return any((secret.encode() if isinstance(secret, str) else secret) in data
+               for secret in secrets for data in written)
+
+
+def bearers(request):
+    """Every nonempty bearer that the head of a raw request carries."""
+    head = request.partition(b"\r\n\r\n")[0]
+    return set(re.findall(rb"(?im)^Authorization:[ \t]*Bearer[ \t]+([^\r\n]*[^ \t\r\n])[ \t]*\r?$", head))
 
 
 class Host:
@@ -172,8 +179,9 @@ class Host:
 
     def request(self, raw, seconds=70.0, read=True):
         """One request of the caller's own bytes. Returns (reply, failure). An
-        echoed bearer withholds the reply."""
-        reply, failure = self._exchange(raw, seconds, read, seconds + 30, False, ())
+        echoed bearer, the launch bearer or one that the request carries,
+        withholds the reply and the output."""
+        reply, failure = self._exchange(raw, seconds, read, seconds + 30, False, bearers(raw))
         return (b"" if self.echoed else reply), failure
 
     def finish(self, seconds=30.0):

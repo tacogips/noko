@@ -66,6 +66,9 @@ class Env:
         answer = host.send(json.dumps(payload), seconds=60.0)
         if answer.echoed or answer.failure is not None:
             raise owned.RaceFailed(f"no answer: {answer.failure}")
+        # JSON behind a line that is no HTTP status line is no answer.
+        if answer.status is None or not 100 <= answer.status <= 599:
+            raise owned.RaceFailed(f"no HTTP status: {answer.status}")
         return json.loads(answer.text)
 
     def kill(self, host):

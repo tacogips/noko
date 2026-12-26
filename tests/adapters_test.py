@@ -11,6 +11,7 @@ tests/one_shot_test.py controls the shared host itself.
 """
 import contextlib
 import fcntl
+import hashlib
 import importlib.util
 import io
 import json
@@ -79,6 +80,17 @@ def say(text):
     sys.stdout.flush()
 key = os.environ.get("ANTHROPIC_API_KEY", "")
 if sys.argv[1:2] == ["config"]:
+    # A command: echoes the private root or a marker, says what its mode names
+    # or writes the key.
+    if mode == "echoroot":
+        say(sys.argv[sys.argv.index("--profile-dir") + 1])
+        sys.exit(0)
+    if mode == "echomarker":
+        sys.stderr.write(os.environ["NOKO_PROFILE"])
+        sys.exit(1)
+    if mode.startswith("say:"):
+        say(mode[4:])
+        sys.exit(0)
     sys.stderr.write(key)
     sys.exit(1)
 if mode == "leakline":
@@ -121,14 +133,51 @@ sys.stderr.flush()
 reply = b'{"data":{}}'
 if mode == "leakreply":
     reply = b'{"data":{"leak":"%s"}}' % key.encode()
+status = {"bogus": b"BOGUS", "badcode": b"HTTP/1.1 999 No", "clean401": b"HTTP/1.1 401 No",
+          "bearer401": b"HTTP/1.1 401 No", "bearer401err": b"HTTP/1.1 401 No"}.get(mode, b"HTTP/1.1 200 OK")
+if mode.startswith("bearer401"):
+    [bearer] = [line.split(b" ", 2)[2] for line in head.split(b"\r\n") if line.startswith(b"Authorization: Bearer ")]
+    if mode == "bearer401":
+        reply = b'{"leak":"%s"}' % bearer
+    else:
+        sys.stderr.write(bearer.decode())
+        sys.stderr.flush()
 if mode == "cut":
     connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + reply)
     connection.close()
     sys.exit(0)
-connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(reply) + reply)
+connection.sendall(status + b"\r\nContent-Length: %d\r\n\r\n" % len(reply) + reply)
 connection.close()
+if mode == "linger":
+    time.sleep(120)
 """
 BROKEN = ("partial", "eof", "badport")
+# The view of a succeeded run 1 as `workflow status` prints it, and what a
+# winning `workflow continue` prints for it. Both are written out by hand.
+STATUS_VIEW = (
+    '{"id":"1","definition":"aa","policy":"bb","revision":"7","digest":"cc","used":"2","highest_attempt":"1",'
+    '"active":[],"receipts":[{"key":{"ticket":"1"},"revision":"6","disposition":"success","failure":"none",'
+    '"output":null}],"terminal":{"cause":"succeeded"}}\n')
+CLI_VIEW = {
+    "terminal": {"cause": "succeeded"}, "id": "1", "revision": "7", "digest": "cc", "definition": "aa",
+    "policy": "bb", "used": "2", "highest_attempt": "1", "active": [],
+    "receipts": [{"revision": "6", "disposition": "success", "failure": "none", "output": None,
+                  "key": {"ticket": "1"}}],
+}
+# Why each of BROKEN must fail. A reader that waits for the end of the output
+# would report that end for a held prefix, so the cause is judged.
+CAUSES = {"partial": "no line in", "eof": "end of output before a line", "badport": "not a loopback URL"}
+
+
+def open_descriptors():
+    found = set()
+    for descriptor in range(256):
+        try:
+            os.fstat(descriptor)
+        except OSError:
+            continue
+        found.add(descriptor)
+    return found
 
 
 class Adapter(unittest.TestCase):
@@ -166,6 +215,7 @@ class Callers(Adapter):
                 host = launch()
                 if mode in BROKEN:
                     self.assertIsNone(host.port)
+                    self.assertRegex(host.failure, CAUSES[mode])
                 else:
                     reply = host.post('{"query":"{ x }"}')
                     self.assertIn(b'{"data":{}}', reply)
@@ -230,9 +280,18 @@ class Owner(Adapter):
         self.assertEqual(self.env.ask([], "{ x }"), {"data": {}})
         for mode in BROKEN:
             with self.subTest(mode=mode), mock.patch.object(one_shot, "ANNOUNCE_SECONDS", self.mode(mode)):
-                with self.assertRaisesRegex(owned.RaceFailed, "server did not start"):
+                with self.assertRaisesRegex(owned.RaceFailed, "server did not start.*" + CAUSES[mode]):
                     self.env.serve([])
         self.assert_collected(1 + len(BROKEN))
+
+    def test_only_a_valid_http_status_line_counts(self):
+        for mode in ("bogus", "badcode"):
+            self.mode(mode)
+            with self.subTest(mode=mode), self.assertRaisesRegex(owned.RaceFailed, "no HTTP status"):
+                self.env.ask([], "{ x }")
+        self.mode("ok")
+        self.assertEqual(self.env.ask([], "{ x }"), {"data": {}})
+        self.assert_collected(3)
 
     def test_a_failed_second_launch_and_a_failed_exchange_reap_every_host(self):
         self.mode("ok")
@@ -397,6 +456,81 @@ class Appearance(Adapter):
         self.assertEqual(self.module.FAILURES, [])
 
 
+    def command(self, mode, *args, **kwargs):
+        """(exit, stdout, stderr) of the module's cli() and what it reported."""
+        self.mode(mode)
+        results = []
+        text = self.reported(lambda: results.append(self.module.cli(self.binary, *args, **kwargs)))
+        return results[0], text
+
+    def test_a_setter_that_echoes_the_root_or_a_marker_is_withheld(self):
+        root = self.module.RUN / "store marker 99"
+        setter = ("config", "set", "run_store", "gamma", "--profile-dir", root, "--profile", "dev")
+        withheld = self.module.WITHHELD
+        for mode, private in (("echoroot", str(root)), ("echomarker", "ambient-marker")):
+            with self.subTest(mode=mode):
+                (_, out, err), text = self.command(mode, *setter)
+                self.assertEqual((out, err), (withheld, withheld))
+                self.assertIn("a setter echoed a private marker", text)
+                self.assertNotIn(private, text)
+                # An offline command may name its root; its output is unchanged.
+                if mode == "echoroot":
+                    result, text = self.command(mode, "config", "show", "--profile-dir", root)
+                    self.assertEqual(result, (0, str(root), ""))
+                    self.assertEqual(self.module.FAILURES, [])
+
+    def test_the_setter_of_a_race_and_of_its_retry_is_not_repeated(self):
+        store = self.store()
+        self.mode("echomarker")
+        with mock.patch.object(self.module, "Store", return_value=store):
+            text = self.reported(lambda: self.module.host_and_cli(self.binary, 0))
+            self.assertIn("writer against set 0: ", text)
+            self.assertNotIn("ambient-marker", text)
+            # The winner is forced, so that the retry of the setter runs.
+            with mock.patch.object(self.module.appearance_race, "host_and_cli", return_value="graphql"):
+                text = self.reported(lambda: self.module.host_and_cli(self.binary, 1))
+        self.assertIn("set retry: exit 1", text)
+        self.assertNotIn("ambient-marker", text)
+
+    def test_old_current_uppercase_and_embedded_tokens_are_found(self):
+        self.mode("ok")
+        store = self.store()
+        old, current = store.serve("read"), store.serve("read")
+        old.close()
+        current.close()
+        for token in (old.token, current.token):
+            for said in (token, token.upper(), "0f" + token + "a9", "x" * 9 + token + "\n"):
+                with self.subTest(said=said[:8]):
+                    (_, out, _), text = self.command("say:" + said, "config", "show")
+                    self.assertEqual(out, self.module.WITHHELD)
+                    self.assertNotIn(token, text.lower())
+        short = "0123456789abcdef" * 3
+        (_, out, _), _ = self.command("say:" + short, "config", "show", bearers=(short,))
+        self.assertEqual(out, self.module.WITHHELD)
+        clean = "updated run_store; revision 4\n" + short + "\n"
+        result, _ = self.command("say:" + clean, "config", "set")
+        self.assertEqual((result, self.module.FAILURES), ((0, clean, ""), []))
+        (_, _, err), _ = self.command("ok", "config", "show")
+        self.assertEqual(err, self.module.WITHHELD)
+
+    def test_lookups_do_not_grow_with_the_number_of_hosts(self):
+        def hosts(count):
+            return [types.SimpleNamespace(token=hashlib.sha256(b"%d" % n).hexdigest()) for n in range(count)]
+
+        text = "revision 4 " + "0123456789abcdef" * 20 + " done"
+        for count in (50, 100):
+            index = self.module.TokenIndex(hosts(count))
+            self.assertFalse(index.found(text))
+            # One window for every start in the run of 320 digits.
+            self.assertEqual(index.lookups, 320 - 63)
+        listed = hosts(2)
+        index = self.module.TokenIndex(listed)
+        later = hashlib.sha256(b"later").hexdigest()
+        self.assertFalse(index.found(later))
+        listed.append(types.SimpleNamespace(token=later))
+        self.assertTrue(index.found(later))
+
+
 class Control(Adapter):
     """tests/graphql_control: a held host and idle signals."""
 
@@ -436,12 +570,421 @@ class Control(Adapter):
         self.assert_collected(1)
 
 
+class Bearers(Adapter):
+    """D126: a bearer that a request carries, besides the launch bearer, is not
+    repeated by the reply or by the output of the host."""
+
+    def test_every_adapter_withholds_a_request_bearer_and_accepts_a_clean_refusal(self):
+        runtime = load("runtime_bearers", "graphql_runtime/check.py")
+        work = load("work_bearers", "graphql_work/check.py")
+        control = load("control_bearers", "graphql_control/check.py", [sys.executable])
+        configuration = load("config_bearers", "graphql_configuration/check.py", [sys.executable])
+        adapters = (
+            (runtime, lambda: runtime.Host(self.binary, self.folder, 1, runtime.token())),
+            (work, lambda: work.Host(self.binary, self.folder, "topic:a", work.token())),
+            (control, lambda: control.Host(self.binary, [])),
+            (configuration, lambda: configuration.Host(self.binary, [], self.folder / "root")),
+        )
+        other = hashlib.sha256(b"another bearer").hexdigest()
+        for module, launch in adapters:
+            for mode in ("bearer401", "bearer401err", "clean401"):
+                with self.subTest(module=module.__name__, mode=mode):
+                    self.mode(mode)
+                    module.FAILURES.clear()
+                    printed = io.StringIO()
+                    with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+                        host = launch()
+                        reply = host.post("{}", token=other)
+                        host.finish()
+                    said = printed.getvalue() + repr(module.FAILURES) + repr(getattr(module, "LEAKS", []))
+                    self.assertNotIn(other, said)
+                    if mode == "clean401":
+                        self.assertTrue(reply.startswith(b"HTTP/1.1 401 "), reply)
+                        self.assertEqual((host.failed, module.FAILURES), (None, []))
+                    else:
+                        self.assertEqual(reply, b"")
+                        self.assertTrue(host.echoed and module.FAILURES)
+
+        self.mode("bearer401")
+        runtime.FAILURES.clear()
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            reply = runtime.serve_once(self.binary, self.folder, 1, lambda host: host.post("{}", token=other))[0]
+        self.assertEqual(reply, b"")
+        self.assertTrue(runtime.FAILURES)
+        self.assertNotIn(other, printed.getvalue() + repr(runtime.FAILURES) + repr(runtime.LEAKS))
+
+    def test_every_nonempty_bearer_of_a_request_head_is_taken(self):
+        head = b"POST / HTTP/1.1\r\nAuthorization: Bearer aa\r\nauthorization: bearer bb \r\nHost: h"
+        self.assertEqual(one_shot.bearers(head + b"\r\n\r\nAuthorization: Bearer cc"), {b"aa", b"bb"})
+        self.assertEqual(one_shot.bearers(b"GET / HTTP/1.1\r\nAuthorization: Bearer \r\n\r\n"), set())
+
+
+# `noko mesh serve`: its mode says what it announces.
+LISTENER = r"""
+import os, sys, time
+mode = open(os.path.abspath(sys.argv[0]) + ".mode").read()
+def say(text):
+    sys.stdout.write(text)
+    sys.stdout.flush()
+if mode == "partial":
+    say("listening 127.0.0.1:12"); time.sleep(120)
+if mode == "eof":
+    say("listening 127"); sys.exit(1)
+if mode == "badport":
+    say("listening 127.0.0.1:70000\n"); time.sleep(120)
+if mode == "malformed":
+    say("listening example.invalid:12\n"); time.sleep(120)
+say("listening %s\n" % ("[::1]:12" if mode == "v6" else "127.0.0.1:12"))
+if mode == "chatty":
+    sys.stderr.write("e" * (1 << 20))
+"""
+
+# A commit that holds a lock until it gets one byte.
+HOLDER = r"""
+import fcntl, os, sys, time
+mode = open(os.path.abspath(sys.argv[0]) + ".mode").read()
+lock = open(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "lock"), "a")
+fcntl.flock(lock, fcntl.LOCK_EX)
+def say(text):
+    sys.stderr.write(text)
+    sys.stderr.flush()
+if mode == "partial":
+    say("hold"); time.sleep(120)
+if mode == "eof":
+    say("hold"); sys.exit(1)
+say("holding\n")
+if sys.stdin.buffer.read(1) != b"x":
+    sys.exit(2)
+if mode == "chatty":
+    say("e" * (1 << 20))
+sys.stdout.write("released")
+"""
+
+
+class Entries(Adapter):
+    """D119 and D122: the harnesses that launch their own children. A held
+    prefix, an early end and a bad address fail for their own cause; a child
+    under stderr pressure does not block; every child ends collected."""
+
+    @contextlib.contextmanager
+    def spawned(self, count):
+        """Every child started inside is collected, with closed pipes."""
+        children = []
+
+        class Recorded(subprocess.Popen):
+            def __init__(child, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                children.append(child)
+
+        with mock.patch.object(subprocess, "Popen", Recorded):
+            yield children
+        self.assertEqual(len(children), count)
+        for child in children:
+            self.assertIsNotNone(child.returncode)
+            for stream in (child.stdin, child.stdout, child.stderr):
+                self.assertTrue(stream is None or stream.closed)
+
+    def broken(self, module, name, failure, launch):
+        """launch() must fail for the cause of each broken announcement."""
+        for mode in BROKEN:
+            with self.subTest(mode=mode), mock.patch.object(module, name, self.mode(mode)), self.spawned(1), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(failure, CAUSES[mode]):
+                launch()
+
+    def answer(self):
+        module = load("answer_check", "graphql_answer_task/check.py")
+        world = types.SimpleNamespace(binary=self.binary, base=self.folder, scope=lambda _topic: [])
+        return module, world
+
+    def test_the_answer_server(self):
+        module, world = self.answer()
+        self.broken(module, "ANNOUNCE_SECONDS", SystemExit, lambda: module.Serve(world, []))
+        self.mode("ok")
+        with self.spawned(1), module.Serve(world, []) as server:
+            self.assertEqual(server.post("{ x }"), (200, {"data": {}}))
+            self.assertEqual(server.close().code, 0)
+
+    def test_a_failed_second_answer_channel_or_connection_collects_both(self):
+        module, world = self.answer()
+        self.mode("ok")
+        failing = mock.Mock(side_effect=OSError("synthetic launch failure"))
+        with self.spawned(1), module.Serve(world, []) as server, self.assertRaises(OSError):
+            module.contend(server, failing, "{ x }", None)
+        self.mode("refused")
+        sleeper = [sys.executable, "-c", "import time; time.sleep(120)"]
+        with mock.patch.object(module, "EXIT_SECONDS", 5.0), self.spawned(2), module.Serve(world, []) as server:
+            status, body, host, command = module.contend(
+                server, lambda: subprocess.Popen(sleeper, stdout=subprocess.PIPE, stderr=subprocess.PIPE),
+                "{ x }", None)
+            self.assertEqual((status, body), (0, {}))
+            self.assertTrue(host.timed_out and command.timed_out)
+            unused = types.SimpleNamespace(store="store", run=mock.Mock(side_effect=AssertionError("status read")))
+            self.assertIsNone(module.race_verdict(status, body, host, command, unused, 1, "t-a"))
+
+    def test_only_one_win_and_one_documented_refusal_pass_the_answer_race(self):
+        module, _ = self.answer()
+
+        def ended(code=0, out=b"", err=b"", timed_out=False):
+            return owned.Ended(out, err, code, timed_out, [])
+
+        def printed(value):
+            return ended(out=json.dumps(value).encode() + b"\n")
+
+        def payload(value):
+            return {"data": {"answerTask": value}}
+
+        def world(out=STATUS_VIEW, code=0, **how):
+            """A store whose status read prints out, or raises as how says."""
+            how = how or {"return_value": subprocess.CompletedProcess([], code, out, "")}
+            return types.SimpleNamespace(store="race-store", run=mock.Mock(**how))
+
+        def verdict(status, body, served, command, w=None):
+            return module.race_verdict(status, body, served, command, w or world(), 1, "t-a")
+
+        won = payload(dict(module.SUCCESS, taskId="t-a"))
+        refusal = {"code": "conflict", "message": "handover state conflicts with the request"}
+        lost_value = {"taskId": None, "taskState": None, "decisionKind": None, "requestId": None, "errors": [refusal]}
+        lost = payload(lost_value)
+        host = ended()
+        cli_won = printed(CLI_VIEW)
+        for reason in (b"stale_question", b"busy_acquire"):
+            cli_lost = ended(1, err=b"noko: workflow continue: " + reason + b"\n")
+            unread = world()
+            self.assertIs(verdict(200, won, host, cli_lost, unread), True)
+            unread.run.assert_not_called()
+        read = world()
+        self.assertIs(verdict(200, lost, host, cli_won, read), False)
+        read.run.assert_called_once_with("workflow", "status", "--store", "race-store", "--run-id", 1)
+
+        # One change to the winning output at a time.
+        receipt = CLI_VIEW["receipts"][0]
+        for name, value in (
+                ("terminal only", {"terminal": {"cause": "succeeded"}}),
+                ("another run", dict(CLI_VIEW, id="2")),
+                ("changed revision", dict(CLI_VIEW, revision="8")),
+                ("changed digest", dict(CLI_VIEW, digest="cd")),
+                ("no receipt", dict(CLI_VIEW, receipts=[])),
+                ("changed receipt", dict(CLI_VIEW, receipts=[dict(receipt, revision="5")])),
+                ("an added member", dict(CLI_VIEW, extra=None))):
+            with self.subTest(printed=name):
+                self.assertIsNone(verdict(200, lost, host, printed(value)))
+        # One change to the losing document at a time.
+        for name, body in (
+                ("no message", payload(dict(lost_value, errors=[{"code": "conflict"}]))),
+                ("another message", payload(dict(lost_value, errors=[dict(refusal, message="m")]))),
+                ("a second error", payload(dict(lost_value, errors=[refusal, refusal]))),
+                ("a task id", payload(dict(lost_value, taskId="t-a"))),
+                ("an added root member", dict(lost, errors=[]))):
+            with self.subTest(document=name):
+                self.assertIsNone(verdict(200, body, host, cli_won))
+        # A status read that failed, is malformed or is not of a succeeded run 1.
+        for name, w in (
+                ("failed", world(code=1)),
+                ("not JSON", world(out="{")),
+                ("not an object", world(out="[]")),
+                ("pending", world(out=STATUS_VIEW.replace('{"cause":"succeeded"}', "null"))),
+                ("another run", world(out=STATUS_VIEW.replace('"id":"1"', '"id":"2"'))),
+                ("timed out", world(side_effect=subprocess.TimeoutExpired("status", 60)))):
+            with self.subTest(status=name):
+                self.assertIsNone(verdict(200, lost, host, cli_won, w))
+        # A view that both print but that is not of this run does not count.
+        other = world(out=STATUS_VIEW.replace('"id":"1"', '"id":"2"'))
+        self.assertIsNone(verdict(200, lost, host, printed(dict(CLI_VIEW, id="2")), other))
+
+        cli_lost = ended(1, err=b"noko: workflow continue: stale_question\n")
+        malformed = payload({"errors": []})
+        for status, body, served, command in (
+                (200, {}, host, cli_lost), (200, {}, host, cli_won), (200, {"data": None}, host, cli_won),
+                (200, malformed, host, cli_lost), (200, malformed, host, cli_won), (500, won, host, cli_lost),
+                (200, won, host, ended(1, err=b"noko: workflow continue: corrupt\n")),
+                (200, won, host, ended(1)), (200, won, host, cli_won), (200, lost, host, cli_lost),
+                (200, won, host, ended(-9, err=cli_lost.err, timed_out=True)),
+                (200, won, host, ended(-11, err=cli_lost.err)), (200, lost, host, ended(out=b"{}")),
+                (200, won, ended(1), cli_lost), (200, won, ended(-9, timed_out=True), cli_lost),
+                (200, lost, ended(err=b"noise"), cli_won)):
+            with self.subTest(body=body, served=served, command=command):
+                self.assertIsNone(verdict(status, body, served, command))
+
+    def attempts(self):
+        module = load("attempts_process", "task_attempts/process.py")
+        suite = module.Suite(self.binary, Path(tempfile.mkdtemp(dir=SCRATCH)) / "suite")
+        self.addCleanup(suite.close)
+        return module, suite, {"grant": {"revision": "1", "expected": "1"}}
+
+    def test_the_attempt_hosts(self):
+        module, suite, binding = self.attempts()
+        self.broken(module, "ANNOUNCE_SECONDS", SystemExit, lambda: suite.serve("takeoverTask", binding))
+        self.mode("ok")
+        with self.spawned(1):
+            process, bearer, url = suite.serve("takeoverTask", binding)
+            self.assertEqual(suite.post(url, bearer, "{ x }", {}), (200, b'{"data":{}}'))
+            suite.finish_host(process)
+
+    def test_a_stalled_second_attempt_host_and_a_failed_post_leave_nothing(self):
+        module, suite, binding = self.attempts()
+        before = open_descriptors()
+        with self.spawned(2), suite:
+            self.mode("ok")
+            _, bearer, url = suite.serve("reportAttempt", binding)
+            with mock.patch.object(module, "ANNOUNCE_SECONDS", self.mode("partial")), \
+                    self.assertRaisesRegex(SystemExit, "no line in"):
+                suite.serve("reportAttempt", binding)
+            with mock.patch.object(module, "EXIT_SECONDS", 5.0), \
+                    mock.patch.object(one_shot, "exchange", return_value=(b"", "synthetic exchange failure")), \
+                    self.assertRaisesRegex(SystemExit, "synthetic exchange failure"):
+                suite.post(url, bearer, "{ x }", {})
+        self.assertEqual(open_descriptors(), before)
+
+    def handover(self):
+        module = load("handover_check", "task_handover_packets/check.py")
+        self.addCleanup(module.release)
+        world = types.SimpleNamespace(binary=self.binary, base=self.folder, store=self.folder, scope=lambda: [])
+        claim = types.SimpleNamespace(w=world, task="t-a")
+        return module, world, claim, {"grant": {"operation": "takeoverTask", "revision": "1", "expected": "1"}}
+
+    def test_the_handover_servers(self):
+        module, world, claim, binding = self.handover()
+
+        def announced():
+            with module.World.server(world, []):
+                self.fail("a broken server was used")
+
+        self.broken(module, "ANNOUNCE_SECONDS", SystemExit, announced)
+        self.broken(module, "ANNOUNCE_SECONDS", SystemExit, lambda: module.Claim.serve(claim, binding))
+        self.mode("ok")
+        with self.spawned(1), module.World.server(world, []) as post:
+            self.assertEqual(post("{ x }"), (200, {"data": {}}))
+        with self.spawned(1):
+            code, data, err = module.Claim.post(claim, module.Claim.serve(claim, binding), "{ x }", {})
+            self.assertEqual((code, data, len(err)), (0, {}, 1 << 20))
+
+    def test_a_reply_counts_only_if_its_host_then_ends_cleanly(self):
+        module, world, _, _ = self.handover()
+        settle = owned.settle
+        # linger answers and closes as ok does, then stays alive.
+        for mode, seconds, change, cause in (
+                ("ok", 60.0, {}, None),
+                ("linger", 5.0, {}, "did not exit in 5.0 seconds"),
+                ("ok", 60.0, {"errors": ["synthetic cleanup failure"]}, "synthetic cleanup failure"),
+                ("ok", 60.0, {"code": None}, "did not end cleanly: exit None")):
+            self.mode(mode)
+            collect = mock.patch.object(owned, "settle",
+                                        side_effect=lambda *args: settle(*args)._replace(**change))
+            with self.subTest(mode=mode, change=change), mock.patch.object(module, "EXIT_SECONDS", seconds), \
+                    self.spawned(1), collect as collected:
+                with module.World.server(world, []) as post:
+                    if cause is None:
+                        self.assertEqual(post("{ x }"), (200, {"data": {}}))
+                    else:
+                        with self.assertRaisesRegex(owned.RaceFailed, cause):
+                            post("{ x }")
+                self.assertEqual(collected.call_count, 1)
+
+    def test_a_failed_competitor_or_exchange_leaves_no_handover_server(self):
+        module, world, claim, binding = self.handover()
+        self.mode("ok")
+        # The competing command fails while a server is held.
+        with self.spawned(1):
+            module.Claim.serve(claim, binding)
+            module.release()
+        interrupted = mock.patch.object(module.http.client.HTTPConnection, "getresponse",
+                                        side_effect=RuntimeError("synthetic interruption"))
+        with interrupted, self.spawned(1), self.assertRaisesRegex(owned.RaceFailed, "synthetic interruption"):
+            with module.World.server(world, []) as post:
+                post("{ x }")
+        with interrupted, self.spawned(1), self.assertRaisesRegex(owned.RaceFailed, "synthetic interruption"):
+            module.Claim.post(claim, module.Claim.serve(claim, binding), "{ x }", {})
+
+    def test_the_instance_console(self):
+        with mock.patch.dict(os.environ, {"TMPDIR": str(SCRATCH)}):
+            module = load("instance_check", "instance_console/check.py")
+        world = module.World(self.binary, f"entry-{self.folder.name}")
+        for mode in (*BROKEN, "refused"):
+            cause = CAUSES.get(mode, "no connection")
+            with self.subTest(mode=mode), mock.patch.object(one_shot, "ANNOUNCE_SECONDS", self.mode(mode)):
+                self.launched = len(one_shot.HOSTS)
+                with self.assertRaisesRegex(SystemExit, cause):
+                    world.post("read", "{ x }")
+                self.assert_collected(1)
+        self.mode("ok")
+        self.launched = len(one_shot.HOSTS)
+        self.assertEqual(world.post("read", "{ x }"), {"data": {}})
+        self.assertEqual(world.status, 200)
+        self.assert_collected(1)
+
+    def test_the_mesh_server(self):
+        module = load("mesh_cli", "mesh_drone_ops/cli_check.py")
+        (self.folder / "cwd").mkdir()
+        listener = script(self.folder, LISTENER, "listener")
+        module.NOKO, module.SCRATCH, module.ENV = str(listener), self.folder, {"PATH": "/usr/bin:/bin"}
+
+        def mode(name):
+            Path(f"{listener}.mode").write_text(name)
+            return 5.0 if name == "partial" else 60.0
+
+        for name, cause in (("partial", "no line in"), ("eof", "end of output before a line"),
+                            ("badport", "bad readiness line"), ("malformed", "bad readiness line")):
+            with self.subTest(mode=name), mock.patch.object(module, "READY_SECONDS", mode(name)), self.spawned(1), \
+                    self.assertRaisesRegex((owned.NotReady, AssertionError), cause):
+                with module.Server(self.folder):
+                    self.fail("a broken server was used")
+        for name, host in (("ok", "127.0.0.1"), ("v6", "::1")):
+            mode(name)
+            with self.subTest(mode=name), self.spawned(1), module.Server(self.folder) as server:
+                self.assertEqual((server.host, server.port), (host, 12))
+                server.stopped()
+        mode("chatty")
+        with self.spawned(1), self.assertRaisesRegex(AssertionError, "eeee"):
+            with module.Server(self.folder) as server:
+                server.stopped()
+
+    def test_a_held_commit(self):
+        module = load("topic_check", "topicdelegation/check.py", ["noko", "forge", "cuts"])
+        holder = script(self.folder, HOLDER, "holder")
+
+        def mode(name):
+            Path(f"{holder}.mode").write_text(name)
+            return 5.0 if name == "partial" else 60.0
+
+        def lock_free():
+            with open(self.folder / "lock", "a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+                return True
+
+        def busy():
+            self.assertFalse(lock_free(), "the lock is not held during the competing edit")
+
+        for name, cause in (("partial", "no line in"), ("eof", "end of output before a line")):
+            with self.subTest(mode=name), mock.patch.object(module, "HOLD_SECONDS", mode(name)), self.spawned(1), \
+                    self.assertRaisesRegex(owned.NotReady, cause):
+                module.held_commit([str(holder)], busy)
+            self.assertTrue(lock_free())
+        mode("ok")
+        with self.spawned(1), self.assertRaisesRegex(OSError, "synthetic edit failure"):
+            module.held_commit([str(holder)], mock.Mock(side_effect=OSError("synthetic edit failure")))
+        self.assertTrue(lock_free())
+        for name, noise in (("ok", 0), ("chatty", 1 << 20)):
+            mode(name)
+            with self.subTest(mode=name), self.spawned(1):
+                ended = module.held_commit([str(holder)], busy)
+                self.assertEqual((ended.code, ended.out, len(ended.err)), (0, b"released", noise))
+            self.assertTrue(lock_free())
+
+
 # `noko serve` for tests/web_auth_accounts: the file mode in its folder decides.
 SERVE = r"""
 import os, sys, time
 mode = open("mode").read()
+if mode == "silent":
+    time.sleep(120)
 if mode == "stall":
     sys.stdout.write("http://127.0.0.1:12"); sys.stdout.flush(); time.sleep(120)
+if mode == "eof":
+    sys.stdout.write("http://127.0.0.1:12"); sys.stdout.flush(); sys.exit(1)
 sys.stderr.write("e" * (1 << 20))
 sys.stdout.write("http://127.0.0.1:%s\n" % ("70000" if mode == "badport" else "12"))
 sys.stdout.flush()
@@ -459,11 +1002,13 @@ class Passkey(unittest.TestCase):
         (first.root / "mode").write_text("ready")
         first.start()
         live = first.process
-        for mode in ("stall", "badport"):
+        for mode, seconds, cause in (("silent", 10.0, "no line in"), ("stall", 10.0, "no line in"),
+                                     ("eof", 60.0, "end of output before a line"),
+                                     ("badport", 60.0, "not a loopback URL")):
             (second.root / "mode").write_text(mode)
-            with mock.patch.object(module, "START_SECONDS", 20.0), \
+            with mock.patch.object(module, "START_SECONDS", seconds), \
                     mock.patch.object(module.owned, "reap", wraps=owned.reap) as reaped, \
-                    self.assertRaises(owned.NotReady):
+                    self.assertRaisesRegex(owned.NotReady, cause):
                 second.start()
             self.assertIsNone(second.process)
             [child] = reaped.call_args.args[0]
@@ -540,11 +1085,13 @@ class Delegate(unittest.TestCase):
     def test_every_broken_line_fails_in_time_and_is_reaped(self):
         world = self.world()
         write = "import sys, time; sys.stderr.write({!r}); sys.stderr.flush(); {}"
-        for out, then, seconds in (("", "time.sleep(120)", 5.0), ("Drone: a", "time.sleep(120)", 5.0),
-                                   ("Drone: a", "sys.exit(0)", 60.0), ("a" * 5000 + "\n", "time.sleep(120)", 60.0)):
+        for out, then, seconds, cause in (
+                ("", "time.sleep(120)", 5.0, "no line in"), ("Drone: a", "time.sleep(120)", 5.0, "no line in"),
+                ("Drone: a", "sys.exit(0)", 60.0, "end of output before a line"),
+                ("a" * 5000 + "\n", "time.sleep(120)", 60.0, "a line longer than")):
             with self.subTest(out=out[:20], then=then), mock.patch.object(self.module, "LINE_SECONDS", seconds):
                 process = world.start(sys.executable, "-B", "-c", write.format(out, then))
-                with self.assertRaises(owned.NotReady):
+                with self.assertRaisesRegex(owned.NotReady, cause):
                     world.line(process)
                 self.assertNotIn(process, world.processes)
                 self.assertIsNotNone(process.returncode)
