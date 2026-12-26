@@ -146,7 +146,10 @@ lower_len :: proc(c: ^Ctx, target: Type, arg: ^ast.Expr, sp: Source_Span) -> ^Ex
 }
 
 lower_array_lit :: proc(c: ^Ctx, n: ^ast.Comp_Lit, t: Type, sp: Source_Span) -> ^Expr {
-    elems := make([]^Expr, t.array_len)
+    elems, elems_err := make([]^Expr, t.array_len)
+    if elems_err != nil {
+        return refused_expr(c, sp)
+    }
     ok := true
     if len(n.elems) > t.array_len {
         diag(c, .E_ARITY, sp, "%d values for an array of length %d", len(n.elems), t.array_len)
@@ -180,7 +183,6 @@ lower_array_lit :: proc(c: ^Ctx, n: ^ast.Comp_Lit, t: Type, sp: Source_Span) -> 
 // `a[i] op= v` reads and writes the same element: bind every non-trivial index
 // to a temporary so it is evaluated (and guarded) once.
 hoist_place_indexes :: proc(c: ^Ctx, p: ^Place, out: ^[dynamic]^Stmt, sp: Source_Span) {
-    pd := &c.m.procs[c.fn.pi]
     for &step in p.path {
         if step.kind != .Index {
             continue
@@ -189,10 +191,7 @@ hoist_place_indexes :: proc(c: ^Ctx, p: ^Place, out: ^[dynamic]^Stmt, sp: Source
         case Int_Lit, Const_Ref, Local_Ref:
             continue
         }
-        tmp := len(pd.locals)
-        append(&pd.locals, Local{tmp, "_idx", step.index.type, false, false})
-        push_stmt(out, sp, Local_Decl{tmp, step.index})
-        step.index = new_expr(c, step.index.span, step.index.type, Local_Ref{tmp, "_idx"})
+        freeze_index(c, &step, out, sp)
     }
 }
 
@@ -230,7 +229,7 @@ lower_call_stmt :: proc(c: ^Ctx, e: ^ast.Expr, out: ^[dynamic]^Stmt, sp: Source_
     args, ok := lower_args(c, call.args, pd, call)
     if ok {
         record_callee(c, pd.name, sp)
-        push_stmt(out, sp, Call_Stmt{pd.name, args})
+        push_stmt(c, out, sp, Call_Stmt{pd.name, args})
     }
     return true
 }
@@ -331,7 +330,9 @@ parse_loop_header :: proc(c: ^Ctx, stmts: []^ast.Stmt, allow_decreases: bool, al
                 continue
             }
             if spec_expr_ok(c, e, "spec.invariant") {
-                append(&h.invariants, e)
+                if _, err := append(&h.invariants, e); err != nil {
+                    c.m.rejected = true
+                }
             }
         case "decreases":
             if !allow_decreases || h.decreases != nil {
@@ -395,17 +396,17 @@ lower_for :: proc(c: ^Ctx, n: ^ast.For_Stmt, out: ^[dynamic]^Stmt, sp: Source_Sp
     if !is_invalid(cond) && cond.type.kind != .Bool {
         diag(c, .E_TYPE_MISMATCH, cond.span, "a `for` condition must be bool, found %s", type_string(cond.type))
     }
-    push_scope(c)
+    if !push_scope(c) {
+        return
+    }
+    defer pop_scope(c)
     errors_before := len(c.m.diags)
     rest, h := parse_loop_header(c, body_block.stmts, true)
     header_failed := len(c.m.diags) > errors_before // already reported; do not pile on
     body: [dynamic]^Stmt
-    push_scope(c)
-    append(&c.fn.breakables, true)
-    lower_stmts(c, rest, &body)
-    pop(&c.fn.breakables)
-    pop_scope(c)
-    pop_scope(c)
+    if !lower_breakable(c, rest, &body, true) {
+        return
+    }
     if header_failed {
         return
     }
@@ -414,7 +415,7 @@ lower_for :: proc(c: ^Ctx, n: ^ast.For_Stmt, out: ^[dynamic]^Stmt, sp: Source_Sp
         return
     }
     if !is_invalid(cond) {
-        push_stmt(out, sp, For_Loop_Stmt{cond = cond, body = body[:], invariants = h.invariants[:], decreases = h.decreases, bound = h.bound})
+        push_stmt(c, out, sp, For_Loop_Stmt{cond = cond, body = body[:], invariants = h.invariants[:], decreases = h.decreases, bound = h.bound})
     }
 }
 
@@ -436,13 +437,13 @@ lower_branch :: proc(c: ^Ctx, n: ^ast.Branch_Stmt, out: ^[dynamic]^Stmt, sp: Sou
         } else if !c.fn.breakables[len(c.fn.breakables) - 1] {
             diag(c, .E_BRANCH, sp, "`break` inside a switch case leaves the switch, not the loop; restructure the loop exit")
         } else {
-            push_stmt(out, sp, Break_Stmt{})
+            push_stmt(c, out, sp, Break_Stmt{})
         }
     case "continue":
         if !in_loop {
             diag(c, .E_BRANCH, sp, "`continue` outside a loop")
         } else {
-            push_stmt(out, sp, Continue_Stmt{})
+            push_stmt(c, out, sp, Continue_Stmt{})
         }
     case:
         diag(c, .E_BRANCH, sp, "`%s` is not supported (switch cases do not fall through)", n.tok.text)
@@ -687,14 +688,23 @@ lower_range :: proc(c: ^Ctx, n: ^ast.Range_Stmt, out: ^[dynamic]^Stmt, sp: Sourc
     }
     kt := lo.type
     pd := &c.m.procs[c.fn.pi]
-    push_scope(c)
+    if !push_scope(c) {
+        return
+    }
     defer pop_scope(c)
     iname := intern(c, vid.name)
-    idx := declare_local(c, n.vals[0], iname, kt)
+    idx, declared := declare_local(c, n.vals[0], iname, kt)
+    if !declared {
+        return
+    }
     hi_tmp := len(pd.locals)
-    append(&pd.locals, Local{hi_tmp, "_hi", kt, false, false})
-    push_stmt(out, sp, Local_Decl{idx, lo})
-    push_stmt(out, sp, Local_Decl{hi_tmp, hi})
+    if _, err := append(&pd.locals, Local{hi_tmp, "_hi", kt, false, false}); err != nil {
+        c.m.rejected = true
+        return
+    }
+    if !push_stmt(c, out, sp, Local_Decl{idx, lo}) || !push_stmt(c, out, sp, Local_Decl{hi_tmp, hi}) {
+        return
+    }
     i_ref := new_expr(c, sp, kt, Local_Ref{idx, iname})
     hi_ref := new_expr(c, sp, kt, Local_Ref{hi_tmp, "_hi"})
     cond := new_expr(c, sp, type_bool(), Binary{op = .Lt, left = i_ref, right = hi_ref})
@@ -702,11 +712,9 @@ lower_range :: proc(c: ^Ctx, n: ^ast.Range_Stmt, out: ^[dynamic]^Stmt, sp: Sourc
 
     rest, h := parse_loop_header(c, body_block.stmts, false)
     body: [dynamic]^Stmt
-    push_scope(c)
-    append(&c.fn.breakables, true)
-    lower_stmts(c, rest, &body)
-    pop(&c.fn.breakables)
-    pop_scope(c)
+    if !lower_breakable(c, rest, &body, true) {
+        return
+    }
     // the index is immutable in Odin (the real compiler rejects a write); the trip
     // count of a static range relies on it
     scan := Index_Write_Scan{local = idx}
@@ -736,7 +744,9 @@ lower_range :: proc(c: ^Ctx, n: ^ast.Range_Stmt, out: ^[dynamic]^Stmt, sp: Sourc
     one := new_expr(c, sp, kt, Int_Lit{1})
     step := new_expr(c, sp, kt, Binary{op = .Add, left = i_ref, right = one, mode = .Wrap})
     post: [dynamic]^Stmt
-    push_stmt(&post, sp, Assign{Place{root = .Local, local = idx, type = kt}, step})
+    if !push_stmt(c, &post, sp, Assign{Place{root = .Local, local = idx, type = kt}, step}) {
+        return
+    }
 
     // constant bounds: the trip count is exact and needs no spec.bound
     bound := h.bound
@@ -748,7 +758,7 @@ lower_range :: proc(c: ^Ctx, n: ^ast.Range_Stmt, out: ^[dynamic]^Stmt, sp: Sourc
             bound = Loop_Bound{.Static_Range, u64(max(trips, 0))}
         }
     }
-    push_stmt(out, sp, For_Loop_Stmt{cond = cond, body = body[:], invariants = h.invariants[:], decreases = measure, bound = bound, post = post[:]})
+    push_stmt(c, out, sp, For_Loop_Stmt{cond = cond, body = body[:], invariants = h.invariants[:], decreases = measure, bound = bound, post = post[:]})
 }
 
 // ---------------------------------------------------------------- slice analysis
@@ -782,7 +792,10 @@ collect_call_stmt :: proc(s: ^Stmt, data: rawptr) {
         append(cc.out, Call_Info{n.callee, n.args, s.span})
     case Borrow_Call:
         // value arguments by parameter position; a borrowed position is nil
-        args := make([]^Expr, len(n.args), context.temp_allocator)
+        args, err := make([]^Expr, len(n.args), context.temp_allocator)
+        if err != nil {
+            return // the gate has rejected the module
+        }
         for a, i in n.args {
             if !a.is_borrow {
                 args[i] = a.value
@@ -854,8 +867,23 @@ view_root_local :: proc(e: ^Expr) -> int {
 // The locals of one procedure whose storage is (conservatively) written, for the slice classification.
 @(private = "file")
 Mut_Scan :: struct {
-    p: ^Proc_Decl,
-    w: map[int]bool,
+    p:       ^Proc_Decl,
+    w:       map[int]bool,
+    refused: bool, // the write set could not grow: the analysis must stop, not repeat
+}
+
+// Add `local` to the write set; true only when it is new. A refused insertion is not progress.
+@(private = "file")
+mark_written :: proc(sc: ^Mut_Scan, local: int) -> bool {
+    if sc.refused || sc.w[local] {
+        return false
+    }
+    sc.w[local] = true
+    if !sc.w[local] {
+        sc.refused = true
+        return false
+    }
+    return true
 }
 
 // A write to `pl`: a slice local only changes through an index step, any other local changes as a whole.
@@ -867,11 +895,7 @@ note_written :: proc(sc: ^Mut_Scan, pl: Place) -> bool {
     if sc.p.locals[pl.local].type.kind == .Slice && !(len(pl.path) > 0 && pl.path[0].kind == .Index) {
         return false
     }
-    if sc.w[pl.local] {
-        return false
-    }
-    sc.w[pl.local] = true
-    return true
+    return mark_written(sc, pl.local)
 }
 
 @(private = "file")
@@ -928,7 +952,7 @@ classify_slice_mutation :: proc(c: ^Ctx) {
                         continue
                     }
                     if root := view_root_local(a); root >= 0 {
-                        sc.w[root] = true
+                        mark_written(&sc, root)
                     }
                 }
             }
@@ -940,9 +964,13 @@ classify_slice_mutation :: proc(c: ^Ctx) {
                         grew = true
                     }
                 }
-                if !grew {
+                if !grew || sc.refused {
                     break
                 }
+            }
+            if sc.refused || m.refused {
+                m.refused, m.rejected = true, true
+                return
             }
             for i in 0 ..< p.param_count {
                 if p.locals[i].type.kind == .Slice && sc.w[i] && mark_mutates(&p, i) {

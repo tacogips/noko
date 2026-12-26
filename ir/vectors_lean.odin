@@ -59,9 +59,6 @@ lean_value :: proc(sb: ^strings.Builder, ns: string, m: ^Module, t: Type, v: Val
 // reference evaluator, fault kinds by name, so a fault of another kind fails the guard.
 @(private = "file")
 lean_vectors_adv :: proc(m: ^Module, namespace, import_name: string, seed: u64, count: int, check_invariants: bool, vec_native: ^Vec_Native) -> (text: string, ok: bool) {
-    vec_small_bias = true
-    defer vec_small_bias = false
-    defer vec_small_only = false
     sb: strings.Builder
     fmt.sbprintf(&sb, "-- raven-ir lean-vectors: expected values computed by the IR reference evaluator\n")
     fmt.sbprintf(&sb, "-- seed %d, %d vectors per procedure (and %d with small integers only)\n", seed, count, count / 2)
@@ -73,23 +70,34 @@ lean_vectors_adv :: proc(m: ^Module, namespace, import_name: string, seed: u64, 
     for t in m.enums { type_names[t.name] = ltype_name(t.name) }
     for t in m.structs { type_names[t.name] = ltype_name(t.name) }
     for &p in m.procs {
-        r := Vec_Rng{seed * 0x9E3779B97F4A7C15 + u64(len(p.name)) * 2654435761 + 1}
+        r := Vec_Rng{s = seed * 0x9E3779B97F4A7C15 + u64(len(p.name)) * 2654435761 + 1, small_bias = true}
         for _ in 0 ..< 4 {
             vec_rng_next(&r)
         }
         fmt.sbprintf(&sb, "-- %s\n", p.name)
         retry_small := false
         for i := 0; i < count + count / 2; {
-            vec_small_only = retry_small || i >= count
+            r.small_only = retry_small || i >= count
             budget := Vector_Budget{steps = 2048}
-            args := make([]Value, p.param_count, context.allocator)
+            args, aerr := make([]Value, p.param_count, context.allocator)
+            if aerr != nil {
+                return "", false
+            }
             for j in 0 ..< p.param_count {
-                args[j] = gen_value(m, p.locals[j].type, &r, i, j)
+                arg, made := gen_value(m, p.locals[j].type, &r, i, j)
+                if !made {
+                    return "", false
+                }
+                args[j] = arg
             }
             state: Value
             sp: ^Value
             if p.kind == .State_Update {
-                state = gen_value(m, Type{kind = .Struct, name = p.state_type}, &r, i, 3)
+                made: bool
+                state, made = gen_value(m, Type{kind = .Struct, name = p.state_type}, &r, i, 3)
+                if !made {
+                    return "", false
+                }
                 sp = &state
             }
             // the call text first: the evaluator writes through slice arguments
@@ -106,7 +114,7 @@ lean_vectors_adv :: proc(m: ^Module, namespace, import_name: string, seed: u64, 
             strings.write_string(&call, ")")
             native_body := vec_native_body(m, &p, sp, args) if vec_native != nil else ""
             ret, outs, f, called := call_proc_borrows(m, p.name, sp, args, Eval_Options{check_invariants = check_invariants}, context.allocator, &budget)
-            if budget.exhausted && !vec_small_only {
+            if budget.exhausted && !r.small_only {
                 retry_small = true
                 fmt.sbprintf(&sb, "-- %s vector %d: resampled with small inputs after evaluator budget\n", p.name, i)
                 continue
@@ -161,15 +169,34 @@ lean_vectors :: proc(m: ^Module, namespace, import_name: string, seed: u64, coun
     scratch: mem.Dynamic_Arena
     mem.dynamic_arena_init(&scratch, allocator, allocator)
     defer mem.dynamic_arena_destroy(&scratch)
-    context.allocator = mem.dynamic_arena_allocator(&scratch)
+    // A refused growth of the text under construction would otherwise only shorten it.
+    refused := false
+    watch := Alloc_Gate{mem.dynamic_arena_allocator(&scratch), &refused}
+    temp := Alloc_Gate{context.temp_allocator, &refused}
+    context.allocator, context.temp_allocator = gate_allocator(&watch), gate_allocator(&temp)
+    if vec_native != nil && vec_native.unusable {
+        return "", false
+    }
+    mark := vec_native_mark(vec_native)
+    defer if !ok {
+        vec_native_rollback(vec_native, mark)
+    }
     faulty := make(map[string]bool)
     _, _, extracted := extract_lean(m, Lean_Options{module_name = namespace, check_invariants = check_invariants}, context.allocator, &faulty)
     if !extracted {
         return "", false
     }
-    if module_is_advanced(m) {
+    advanced, probed := probe_advanced(m)
+    if !probed {
+        return "", false
+    }
+    if advanced {
         t, vok := lean_vectors_adv(m, namespace, import_name, seed, count, check_invariants, vec_native)
-        return strings.clone(t, allocator), vok
+        if !vok || refused {
+            return "", false
+        }
+        out, cerr := strings.clone(t, allocator)
+        return out, cerr == nil
     }
     sb: strings.Builder
     fmt.sbprintf(&sb, "-- raven-ir lean-vectors: expected values computed by the IR reference evaluator\n")
@@ -181,25 +208,40 @@ lean_vectors :: proc(m: ^Module, namespace, import_name: string, seed: u64, coun
     for t in m.enums { type_names[t.name] = ltype_name(t.name) }
     for t in m.structs { type_names[t.name] = ltype_name(t.name) }
     for &p in m.procs {
-        r := Vec_Rng{seed * 0x9E3779B97F4A7C15 + u64(len(p.name)) * 2654435761 + 1}
+        r := Vec_Rng{s = seed * 0x9E3779B97F4A7C15 + u64(len(p.name)) * 2654435761 + 1}
         for _ in 0 ..< 4 {
             vec_rng_next(&r)
         }
         fmt.sbprintf(&sb, "-- %s\n", p.name)
         for i in 0 ..< count {
-            args := make([]Value, p.param_count, context.allocator)
+            args, aerr := make([]Value, p.param_count, context.allocator)
+            if aerr != nil {
+                return "", false
+            }
             for j in 0 ..< p.param_count {
-                args[j] = gen_value(m, p.locals[j].type, &r, i, j)
+                arg, made := gen_value(m, p.locals[j].type, &r, i, j)
+                if !made {
+                    return "", false
+                }
+                args[j] = arg
             }
             state: Value
             sp: ^Value
             if p.kind == .State_Update {
-                state = gen_value(m, Type{kind = .Struct, name = p.state_type}, &r, i, 3)
+                made: bool
+                state, made = gen_value(m, Type{kind = .Struct, name = p.state_type}, &r, i, 3)
+                if !made {
+                    return "", false
+                }
                 sp = &state
             }
             before: Value
             if sp != nil {
-                before = clone_value(state, context.allocator)
+                cloned: bool
+                before, cloned = vec_clone(state, context.allocator)
+                if !cloned {
+                    return "", false
+                }
             }
             ret, f, called := call_proc(m, p.name, sp, args, context.allocator)
             if !called {
@@ -252,5 +294,9 @@ lean_vectors :: proc(m: ^Module, namespace, import_name: string, seed: u64, coun
         }
     }
     fmt.sbprintf(&sb, "-- %d vectors, %d expected faults\n", total, faults)
-    return strings.clone(strings.to_string(sb), allocator), true
+    if refused {
+        return "", false
+    }
+    out, cerr := strings.clone(strings.to_string(sb), allocator)
+    return out, cerr == nil
 }

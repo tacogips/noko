@@ -9,7 +9,6 @@ package ir
 // structural rejections in checks.odin.
 
 import "core:crypto/sha2"
-import "core:encoding/hex"
 import "core:fmt"
 import "core:mem"
 import "core:odin/ast"
@@ -101,6 +100,7 @@ Ctx :: struct {
     pending:     [dynamic]^Entry, // proc instances whose body is not lowered yet
     call_cache:  map[Call_Key]Call_Inst,
     suppressed:  int, // calls dropped after an error reported elsewhere (keeps E_MISSING_RETURN from piling on)
+    refused:     Expr, // the Invalid expression handed out when an expression cannot be allocated
 }
 
 Parse_Sink :: struct {
@@ -119,34 +119,50 @@ load_path :: proc(path: string, opts := Options{}, backing := context.allocator)
     arena: mem.Dynamic_Arena
     mem.dynamic_arena_init(&arena, backing, backing)
     defer mem.dynamic_arena_destroy(&arena)
-    tmp := mem.dynamic_arena_allocator(&arena)
+    refused := false
+    gate := Alloc_Gate{mem.dynamic_arena_allocator(&arena), &refused}
+    tmp := gate_allocator(&gate)
 
     files: [dynamic]Source_File
     files.allocator = tmp
     io_error := ""
+    // Every step stops at the first refusal: a shorter list of names or files is not a smaller package.
     if os.is_directory(path) {
         infos, err := os.read_all_directory_by_path(path, tmp)
         if err != nil {
             io_error = fmt.aprintf("cannot read directory %s", path, allocator = tmp)
-        } else {
+        } else if !refused {
             names: [dynamic]string
             names.allocator = tmp
             for info in infos {
                 if strings.has_suffix(info.name, ".odin") && !strings.has_suffix(info.name, "_test.odin") {
                     append(&names, info.name)
+                    if refused {
+                        break
+                    }
                 }
             }
             slice.sort(names[:])
             for n in names {
-                full, _ := os.join_path([]string{path, n}, tmp)
+                if refused {
+                    break
+                }
+                full, join_err := os.join_path([]string{path, n}, tmp)
+                if join_err != nil || refused {
+                    refused = true
+                    break
+                }
                 data, rerr := os.read_entire_file_from_path(full, tmp)
                 if rerr != nil {
                     io_error = fmt.aprintf("cannot read %s", full, allocator = tmp)
                     break
                 }
+                if refused {
+                    break
+                }
                 append(&files, Source_File{n, string(data)})
             }
-            if io_error == "" && len(files) == 0 {
+            if io_error == "" && !refused && len(files) == 0 {
                 io_error = fmt.aprintf("no .odin files in %s", path, allocator = tmp)
             }
         }
@@ -154,34 +170,60 @@ load_path :: proc(path: string, opts := Options{}, backing := context.allocator)
         data, err := os.read_entire_file_from_path(path, tmp)
         if err != nil {
             io_error = fmt.aprintf("cannot read %s", path, allocator = tmp)
-        } else {
+        } else if !refused {
             _, base := os.split_path(path)
             append(&files, Source_File{base, string(data)})
         }
     }
-    m := load_files(files[:], opts, backing)
-    if io_error != "" {
+    // Incomplete input is never parsed: an empty load gives the rejected module.
+    incomplete := refused || io_error != ""
+    m := load_files(nil if incomplete else files[:], opts, backing)
+    if incomplete && m != &rejected_module {
+        m.rejected = true
+        m.refused ||= refused
+    }
+    if io_error != "" && m != &rejected_module {
         context.allocator = m.alloc
-        append(&m.diags, Diagnostic{.E_IO, Source_Span{file = strings.clone(path)}, strings.clone(io_error)})
+        record_diag(m, Diagnostic{.E_IO, Source_Span{file = strings.clone(path)}, strings.clone(io_error)})
     }
     return m
 }
 
+// The answer when not even a Module can be had: rejected, without diagnostics, and never written
+// or freed.
+@(private, rodata)
+rejected_module := Module{rejected = true}
+
+// The result is rejected, and still readable and destroyable, when an allocation is refused.
 load_files :: proc(inputs: []Source_File, opts: Options, backing: mem.Allocator) -> ^Module {
-    m := new(Module, backing)
+    m, merr := new(Module, backing)
+    if merr != nil {
+        return &rejected_module
+    }
     m.backing = backing
     m.default_mode = opts.default_mode
     m.fragment = opts.fragment
     mem.dynamic_arena_init(&m.arena, backing, backing)
-    m.alloc = mem.dynamic_arena_allocator(&m.arena)
+    mem.dynamic_arena_init(&m.scratch, backing, backing)
+    m.scratch_gate = {mem.dynamic_arena_allocator(&m.scratch), &m.refused}
+    m.alloc = {module_alloc_proc, &m.arena}
+
+    m.diags.allocator = m.alloc // not the syntax arena, which parse errors are reported from
 
     ast_arena: mem.Dynamic_Arena
     mem.dynamic_arena_init(&ast_arena, backing, backing)
     defer mem.dynamic_arena_destroy(&ast_arena)
-    ast_alloc := mem.dynamic_arena_allocator(&ast_arena)
+    ast_gate := Alloc_Gate{mem.dynamic_arena_allocator(&ast_arena), &m.refused}
+    ast_alloc := gate_allocator(&ast_gate)
 
     context.allocator = m.alloc
-    c := new(Ctx)
+    // Temporaries of lowering and analysis live as long as the module, and refuse like it does.
+    context.temp_allocator = gate_allocator(&m.scratch_gate)
+    c, cerr := new(Ctx)
+    if cerr != nil {
+        m.rejected = true
+        return m
+    }
     c.m = m
     c.advanced = opts.fragment == .Advanced
     c.by_name = make(map[string]^Entry)
@@ -198,8 +240,10 @@ load_files :: proc(inputs: []Source_File, opts: Options, backing: mem.Allocator)
         sha2.init_256(&sctx)
         sha2.update(&sctx, transmute([]byte)in_file.src)
         sha2.final(&sctx, sum[:])
-        hexed := hex.encode(sum[:])
-        append(&m.files, File_Info{strings.clone(in_file.name), string(hexed)})
+        append(&m.files, File_Info{strings.clone(in_file.name), hex_string(sum[:])})
+        if m.refused {
+            break // a file may be missing: nothing that depends on the whole package may run
+        }
 
         before := len(m.diags)
         if reason := build_selection_reason(in_file); reason != "" {
@@ -215,10 +259,13 @@ load_files :: proc(inputs: []Source_File, opts: Options, backing: mem.Allocator)
             append(&parsed, f)
         }
     }
-    if parse_errors == 0 {
+    if parse_errors == 0 && !m.refused {
         lower_files(c, parsed[:])
     }
     finish_diags(m)
+    if m.refused {
+        m.rejected = true
+    }
     return m
 }
 
@@ -274,10 +321,20 @@ parse_one :: proc(c: ^Ctx, in_file: Source_File, ast_alloc: mem.Allocator) -> ^a
     context.allocator = ast_alloc
     context.user_ptr = &sink
 
-    pkg := new(ast.Package)
+    pkg, pkg_err := new(ast.Package)
+    if pkg_err != nil {
+        context = saved
+        c.m.rejected = true
+        return nil
+    }
     pkg.kind = .Normal
     pkg.fullpath = in_file.name
-    f := new(ast.File)
+    f, file_err := new(ast.File)
+    if file_err != nil {
+        context = saved
+        c.m.rejected = true
+        return nil
+    }
     f.pkg = pkg
     f.fullpath = in_file.name
     f.src = in_file.src
@@ -308,7 +365,7 @@ parse_error_handler :: proc(pos: tokenizer.Pos, msg: string, args: ..any) {
     sink := cast(^Parse_Sink)context.user_ptr
     c := sink.c
     text := fmt.aprintf(msg, ..args, allocator = c.m.alloc)
-    append(&c.m.diags, Diagnostic{.E_PARSE, pos_span(c, pos), text})
+    record_diag(c.m, Diagnostic{.E_PARSE, pos_span(c, pos), text})
 }
 
 parse_warning_handler :: proc(pos: tokenizer.Pos, msg: string, args: ..any) {}
@@ -347,7 +404,14 @@ diag :: proc(c: ^Ctx, code: Diag_Code, span: Source_Span, format: string, args: 
         text = fmt.aprintf("%s [in instantiation of '%s' at %s:%d:%d]", text, c.cur_inst.display, c.cur_inst.site.file,
             c.cur_inst.site.start_line, c.cur_inst.site.start_col, allocator = c.m.alloc)
     }
-    append(&c.m.diags, Diagnostic{code, span, text})
+    record_diag(c.m, Diagnostic{code, span, text})
+}
+
+// The verdict does not depend on the diagnostic being stored: a list that cannot grow must not
+// turn a rejected module into an accepted one.
+record_diag :: proc(m: ^Module, d: Diagnostic) {
+    m.rejected = true
+    append(&m.diags, d)
 }
 
 diag_node :: proc(c: ^Ctx, code: Diag_Code, n: ^ast.Node, format: string, args: ..any) {
@@ -398,47 +462,64 @@ lower_files :: proc(c: ^Ctx, files: []^ast.File) {
     for f in files {
         collect_decls(c, f)
     }
+    // A lost declaration or name would change what the rest of the package means.
+    if m.refused {
+        return
+    }
     if c.advanced {
         // Procedure and struct instances are appended while other bodies are being lowered; code holds pointers
         // into these arrays, so their storage must never move (instantiate_* fails closed at the capacity).
-        reserve(&c.m.procs, len(c.entries) + MAX_MONO_INSTANCES)
-        reserve(&c.m.structs, len(c.entries) + MAX_MONO_INSTANCES)
+        if reserve(&c.m.procs, len(c.entries) + MAX_MONO_INSTANCES) != nil ||
+           reserve(&c.m.structs, len(c.entries) + MAX_MONO_INSTANCES) != nil {
+            c.m.rejected = true
+            return // without the reserved storage the held pointers would move
+        }
         validate_generics(c)
     }
     // types and constants first, in source order (dependencies resolve first)
     for e in c.entries {
-        if e.kind != .Proc {
+        if e.kind != .Proc && !m.refused {
             resolve_entry(c, e)
         }
     }
     // procedure signatures, then bodies
     for e in c.entries {
-        if e.kind == .Proc {
+        if e.kind == .Proc && !m.refused {
             resolve_signature(c, e)
         }
     }
     for e in c.entries {
-        if e.kind == .Proc && !e.failed {
+        if e.kind == .Proc && !e.failed && !m.refused {
             lower_proc_body(c, e)
         }
     }
+    // The analyses index what lowering built: after a refusal it may be incomplete.
+    if m.refused {
+        return
+    }
     if c.advanced {
         drain_instances(c)
+        if m.refused {
+            return
+        }
         check_uninstantiated(c)
         check_recursion_advanced(c)
-        if len(m.diags) == 0 {
+        if module_ok(m) {
             classify_borrow_slices(c) // before the fixed point: `f(&xs[i])` writes through xs
             classify_slice_mutation(c)
+            if m.refused {
+                return // a write set is incomplete: no parameter mode and no borrow check may use it
+            }
             finalize_param_modes(c)
             check_borrows(c)
         }
-        if len(m.diags) == 0 {
+        if module_ok(m) {
             analyze_loops(c)
         }
-    } else if len(m.diags) == 0 {
+    } else if module_ok(m) {
         check_recursion(c)
     }
-    if len(m.diags) == 0 {
+    if module_ok(m) {
         for msg in validate_module(m) {
             diag(c, .E_INTERNAL, Source_Span{}, "%s", msg)
         }
@@ -509,7 +590,11 @@ collect_value_decl :: proc(c: ^Ctx, vd: ^ast.Value_Decl) {
         diag_node(c, .E_DUPLICATE_DECL, name_ident, "'%s' redeclares a universe name or compiler temporary; the verified fragment does not model shadowing it", name)
         return
     }
-    entry := new(Entry)
+    entry, entry_err := new(Entry)
+    if entry_err != nil {
+        c.m.rejected = true
+        return
+    }
     entry.name = name
     entry.vd = vd
     entry.proc_index = -1
@@ -612,8 +697,8 @@ check_attributes :: proc(c: ^Ctx, vd: ^ast.Value_Decl, entry: ^Entry, is_proc: b
                 name = id.name
             } else if fv, ok2 := elem.derived_expr.(^ast.Field_Value); ok2 {
                 has_value = true
-                if id, ok3 := fv.field.derived_expr.(^ast.Ident); ok3 {
-                    name = id.name
+                if field_id, ok3 := fv.field.derived_expr.(^ast.Ident); ok3 {
+                    name = field_id.name
                 }
             }
             switch {
@@ -651,6 +736,9 @@ Type_Ctx :: enum u8 {
 }
 
 resolve_type :: proc(c: ^Ctx, e: ^ast.Expr, where_: Type_Ctx) -> (t: Type, ok: bool) {
+    if c.m.refused {
+        return {}, false
+    }
     x := ast.unparen_expr(e)
     switch n in x.derived_expr {
     case ^ast.Ident:
@@ -809,7 +897,7 @@ resolve_array_type :: proc(c: ^Ctx, n: ^ast.Array_Type, x: ^ast.Expr, where_: Ty
         if !eok {
             return {}, false
         }
-        return type_slice(elem, c.m.alloc), true
+        return type_slice(elem, c.m.alloc)
     }
     if q, is_q := n.len.derived_expr.(^ast.Unary_Expr); is_q && q.op.kind == .Question {
         diag_node(c, .E_ARRAY_LEN, x, "inferred array lengths `[?]T` are not supported; write the length")
@@ -838,7 +926,7 @@ resolve_array_type :: proc(c: ^Ctx, n: ^ast.Array_Type, x: ^ast.Expr, where_: Ty
     if !eok {
         return {}, false
     }
-    return type_array(elem, int(length), c.m.alloc), true
+    return type_array(elem, int(length), c.m.alloc)
 }
 
 classify_unknown :: proc(c: ^Ctx, e: ^Entry) {
@@ -888,6 +976,9 @@ classify_unknown :: proc(c: ^Ctx, e: ^Entry) {
 }
 
 resolve_entry :: proc(c: ^Ctx, e: ^Entry) -> bool {
+    if c.m.refused {
+        return false
+    }
     if e.kind == .Unknown {
         classify_unknown(c, e)
     }
@@ -994,8 +1085,12 @@ lower_struct :: proc(c: ^Ctx, e: ^Entry) -> bool {
     if !ok {
         return false
     }
-    append(&c.m.structs, Struct_Decl{name = e.name, span = node_span(c, e.vd), fields = fields[:]})
-    return true
+    // a refused field or declaration fails the entry: nothing may look it up
+    if c.m.refused {
+        return false
+    }
+    _, err := append(&c.m.structs, Struct_Decl{name = e.name, span = node_span(c, e.vd), fields = fields[:]})
+    return err == nil
 }
 
 Member_Ref_Scan :: struct {
@@ -1116,8 +1211,11 @@ lower_enum :: proc(c: ^Ctx, e: ^Entry) -> bool {
     if !ok {
         return false
     }
-    append(&c.m.enums, Enum_Decl{e.name, node_span(c, e.vd), bt.int_kind, members[:]})
-    return true
+    if c.m.refused {
+        return false
+    }
+    _, err := append(&c.m.enums, Enum_Decl{e.name, node_span(c, e.vd), bt.int_kind, members[:]})
+    return err == nil
 }
 
 // `NAME :: expr` or `NAME : T : expr`
@@ -1161,8 +1259,8 @@ lower_const :: proc(c: ^Ctx, e: ^Entry) -> bool {
     }
     e.type = ex.type
     e.cvalue = v
-    append(&c.m.consts, Const_Decl{e.name, node_span(c, e.vd), ex.type, v})
-    return true
+    _, err := append(&c.m.consts, Const_Decl{e.name, node_span(c, e.vd), ex.type, v})
+    return err == nil
 }
 
 // ---------------------------------------------------------------- procedures
@@ -1277,8 +1375,7 @@ resolve_signature :: proc(c: ^Ctx, e: ^Entry) {
                         continue
                     }
                     // any other `^T`: an exclusive borrow; the local holds the pointee
-                    append(&pd.locals, Local{len(pd.locals), pname, elem_t, true, false})
-                    append(&pd.param_modes, Param_Mode.Mut_Ptr)
+                    ok &= add_param(c, &pd, pname, elem_t, .Mut_Ptr)
                     continue
                 }
                 if is_ptr {
@@ -1325,8 +1422,7 @@ resolve_signature :: proc(c: ^Ctx, e: ^Entry) {
                     ok = false
                     continue
                 }
-                append(&pd.locals, Local{len(pd.locals), pname, pt_, true, false})
-                append(&pd.param_modes, Param_Mode.Shared_Ptr if by_ptr else Param_Mode.Value)
+                ok &= add_param(c, &pd, pname, pt_, .Shared_Ptr if by_ptr else .Value)
             }
         }
     }
@@ -1351,5 +1447,24 @@ resolve_signature :: proc(c: ^Ctx, e: ^Entry) {
     pd.valid = ok
     e.failed = !ok
     e.proc_index = len(c.m.procs)
-    append(&c.m.procs, pd)
+    if _, err := append(&c.m.procs, pd); err != nil {
+        // no procedure to lower or call: fail the entry instead of naming a missing one
+        c.m.rejected = true
+        e.failed = true
+        e.proc_index = -1
+    }
+}
+
+// A parameter local and its mode are added together or not at all, so the two lists stay aligned.
+add_param :: proc(c: ^Ctx, pd: ^Proc_Decl, name: string, type: Type, mode: Param_Mode) -> bool {
+    if _, err := append(&pd.locals, Local{len(pd.locals), name, type, true, false}); err != nil {
+        c.m.rejected = true
+        return false
+    }
+    if _, err := append(&pd.param_modes, mode); err != nil {
+        pop(&pd.locals)
+        c.m.rejected = true
+        return false
+    }
+    return true
 }
