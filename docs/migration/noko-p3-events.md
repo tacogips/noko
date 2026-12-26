@@ -3,8 +3,10 @@
 ## Integration at `60c86545b313988abfca8db3a569172cadbeef0b`
 
 The parallel events result is prepared and unaccepted. Its early design
-review approved the independent work with no findings. Neither local
-review report exists. The preliminary implementation patch passes
+review approved the independent work with no findings. Local design review
+of `c5ddb840` raised two P1 findings. Section 11 item 4 fixes the ordering
+specification and sections 2.7, 8 and 11 include the lock probe repair.
+The preliminary implementation patch passes
 `git apply --check`. Reuse its 17 files for rows 2, 8a, 8b and 11 with
 the refinements below. It supplies no integration verdict.
 
@@ -36,7 +38,7 @@ implementation and verification here. Both need independent review.
 | 6b | research-mesh R3, hidden behind 6a | check | `0cd28e3` | trial |
 | 7a | specialist-serve: `c through specialist_continuations_task: false` | check | `a378c16` | query plan printed |
 | 7b | specialist-serve: 4 errors in `verify:verdicts` | check | `541cb37` | trial |
-| 7c | specialist-serve lock probe | check, open outside scope | `odin/specialisthost/admit_darwin_test.odin:70–79` | integrated baseline below |
+| 7c | specialist-serve lock probe | check, included in this slice | `odin/specialisthost/admit_darwin_test.odin:70–79` | integrated baseline below |
 | 8a | device-approve: a refused allocation is reported as success | **product** | `49c1912` | trial |
 | 8b | device-approve: the next line then panics | **product** (`work_open`) | `a89b738` | trial: 12 of 12 |
 | 8c | device-approve: `a poll failed beside the command` | check | `21cf112` | seen: 194 times 200, 6 times 503 |
@@ -90,8 +92,10 @@ the journal, receipt and log. `noko session show 1` says `unreadable`.
    of the frozen source. For a catalog run it then compiles that source again with the inputs of
    the *request*: `admit_source_inputs(source_buf[:sn], input_view(&s.req.inputs), true, s.a)`.
 3. A list has no inputs to give. A workflow with a required parameter gives `invalid_input` (seen).
-   An overridden default would compile to another instance, which `catalog_reopen_matches` refuses
-   (read, not run).
+   An overridden default compiles to another instance. `read_catalog_binding`
+   (`catalog_reopen_darwin.odin:50–54`) returns Plan_1 and the frozen pin.
+   `check_admitted_pin` (`admit_pin_darwin.odin:66–74`) rejects the different
+   instance as Corrupt before `catalog_reopen_matches` can run.
 
 Finished runs with missing required values or a different default instance are unreadable in `session list`, `show`,
 `latest`, in the TUI pages that use `session_row`, and on the app's Runs page.
@@ -144,7 +148,7 @@ call `lp.drain()`. The old stand-in lacked `drain`. The merged fixture defines i
 about refused connections and D16 above it belong to passing controls. `verify:research-mesh` and
 `verify:delegate-agents` depend on `verify:verdicts` too.
 
-**7c. Separate lock evidence, outside the file list.** The integrated native
+**7c. Preserve the failed BEGIN diagnostic.** The integrated native
 suite also failed `a_creator_close_cannot_drop_a_later_writers_lock`.
 At `odin/specialisthost/admit_darwin_test.odin:72` one SQLite shell
 argument submits both BEGIN IMMEDIATE and ROLLBACK. Line 78 saw only
@@ -155,8 +159,7 @@ exclude another opener until the creator closes. The later writer must
 exclude a second process until release. This result establishes a probe
 defect and leaves the product invariant unverified.
 
-The owner of `odin/specialisthost/admit_darwin_test.odin` should change
-only the probe to use batch mode with `-bail` and separate SQL arguments
+Change only the probe to use batch mode with `-bail` and separate SQL arguments
 `BEGIN IMMEDIATE;` and `ROLLBACK;` so failure of the first stops the
 probe. Require normal process execution, the specific locked diagnostic
 during the held phase at 146 and successful BEGIN and ROLLBACK after
@@ -165,8 +168,7 @@ injection and nil-handle cleanup. A deliberately released writer during
 the held probe must fail the exclusion assertion. An unrelated SQL
 error must fail the diagnostic assertion. Repeat the same native test
 through specialist and matrix. If BEGIN reports another fault, investigate
-it and leave the gate red. No change to this file is authorized by the
-current slice. The same pattern occurs at `odin/webdevice/local/store_darwin_test.odin:177`,
+it and leave the gate red. The same pattern occurs at `odin/webdevice/local/store_darwin_test.odin:177`,
 `odin/meshstore/store_darwin_test.odin:845` and
 `odin/research/store/store_darwin_test.odin:629`. Check the corresponding
 device and research gates without assuming those probes failed.
@@ -314,6 +316,11 @@ noko-p3-proofs owns them.
 
 ## 8. Files
 
+Extend the implementation scope by one file for 7c under the completion
+workflow's exception for a cause outside the initial file list
+(`.riela/workflows/noko-completion-slice/prompts/implement.md:18`).
+The failed specialist probe is required work in this slice.
+
 | File | Change |
 | --- | --- |
 | `odin/runhost/status_summary_darwin.odin` | new |
@@ -323,6 +330,7 @@ noko-p3-proofs owns them.
 | `odin/webdevice/local/admin_darwin.odin`, `odin/authusers/local/store_darwin.odin` | length checks |
 | `odin/appscreens/timeline/reader.odin` | the test switch |
 | `odin/appscreens/flows/flows_test.odin`, `odin/containercli/engine_darwin_test.odin`, `odin/specialisthost/service_darwin_test.odin` | tests |
+| `odin/specialisthost/admit_darwin_test.odin` | 7c, stop the SQLite probe on the first failed statement |
 | `odin/flowrun/tests/claude_fixture.py` | one more action |
 | `tests/run_defaults/cli_check.py`, `check.py` and staged test source under `tests/run_defaults/` | summary cases and controls |
 | `tests/{container_steps,step_combinations,loop_ops,graphql_session_manager,research_mesh,device_approve,workflow_convert,dynamic_fanout,workflow_calls,data_steps,command_steps,known_faults_runtime,cli_package}` | see section 11 |
@@ -556,11 +564,26 @@ items here except the merged item 16. Use §12 for all runs.
    Do not catch `invalid_input` after a failed compilation. That diagnostic
    groups multiple errors (`admit.odin:118–128`).
 
-   With no required values the defaults are complete. Use normal admission,
-   propagate all errors, keep the ceiling check and take the reduced path
-   only for `summary_allowed && inputs_differ` immediately before line 1419.
-   This handles overridden defaults without guessing the stored values.
-   Equal instances keep full replay. Preserve cleanup of the admitted handle.
+   With no required values use normal admission and propagate all errors.
+   After the Plan_1 ceiling guard and **immediately before the call to
+   `check_admitted_pin(info, pin, &s.admitted)`**, insert the following
+   branch, as in the preliminary patch. At `c5ddb840` the ceiling guard
+   ends at execute.odin:1418, the pin check starts at 1419 and the catalog
+   match starts at 1423. Use the call as the insertion anchor.
+
+   ```odin
+   if summary_allowed(s) && inputs_differ(s) {
+       fill_summary(s, out)
+       return
+   }
+   ```
+
+   Leave both checks unchanged on fallthrough, including equal instances,
+   supplied inputs and all non-summary requests. Preserve cleanup of the
+   admitted handle. In case M, moving this branch after the pin check must
+   make the overridden-default run unreadable. With the correct order
+   require completed, a reduced view matching the supplied-input terminal
+   evidence and an unchanged tree. An unmodified default keeps full replay.
    The catalog policy decoder already rejects monitored headers
    (`catalog_binding.odin:117,177`). Preserve that check and full verification
    on the monitored path.
@@ -610,6 +633,10 @@ items here except the merged item 16. Use §12 for all runs.
     for complete traversal, successful finalize, removed index and identical
     measured steps at 200 and 400 history rows (lines 785–798). Reject SCAN,
     another alias or index, and a missing predicate in negative controls.
+    For 7c change the command vector at `admit_darwin_test.odin:72` to
+    `{"/usr/bin/sqlite3", "-batch", "-bail", "-init", "/dev/null", database, "BEGIN IMMEDIATE;", "ROLLBACK;"}`.
+    Keep the assertions at 77–78 and 135–149 and run the two negative
+    controls in §2.7. Require both native tests to pass in the same run.
 11. `flows_test.odin:1979`: add `"integrity":{"algorithm":"sha256","format":"noko-pkg-sha256-v1","digest":D}`
     with D = `sha256:0561a0d3cf45a3c30639a70ea12e09b7554a5d462c560a3a65a42f34ed672143` for `a` and
     `sha256:c1815ce8ffdf41e49fd1f23d346f5a3698bdd39b09fba7f76766eae04d71a98d` for `b`.
@@ -869,7 +896,7 @@ Use only odin check for standalone vetting. Keep all runtime builds,
 dependency exports, proofs, witnesses, replays and mutation controls.
 
 Integrate both mirrors and preliminary work first. Recheck 7b through
-verdicts, 7a through specialist and matrix, 2 through schedules and
+verdicts, 7a and 7c through specialist and matrix, 2 through schedules and
 events-agents, 11 through launch profiles and CLI matrix. Include all
 deferred proof consumers. Run from the clean implementation commit.
 
