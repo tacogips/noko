@@ -8,7 +8,9 @@ package runhost
 // adoption by a new owner is one exclusive gf-a-EPOCH marker.
 
 import gf "../gitfinalize"
+import rs "../runstate"
 import st "../runstore"
+import "core:sys/posix"
 
 @(private)
 GF_RECORD_BYTES :: 424
@@ -22,8 +24,19 @@ GF_DONE :: "gf-done"
 GF_CONFLICT :: "gf-conflict"
 @(private)
 GF_REVOKE :: "gf-revoke"
+// The last epoch a marker may record. Every accepted marker can be read back.
 @(private)
-GF_ADOPT_SCAN :: 4096
+GF_EPOCH_CAP :: u64(4096)
+@(private)
+GF_ADOPT_PREFIX :: "gf-a-"
+// Host directory entries beside the markers and the two dot entries: the fixed
+// records plus, for each of at most MAX_REVISION revisions, its result, evidence,
+// two images and event companion, with room for uncommitted leftovers.
+@(private)
+GF_HOST_ALLOWANCE :: 8 * int(rs.MAX_REVISION) + 64
+// The most entries one marker scan reads before it refuses the directory.
+@(private)
+GF_VISIT_CAP :: int(GF_EPOCH_CAP) - 1 + 2 + GF_HOST_ALLOWANCE
 
 @(private)
 gf_put64 :: proc(dst: []u8, v: u64) {
@@ -98,8 +111,15 @@ gf_decode :: proc(src: []u8) -> (r: gf.Record, ok: bool) {
 	copy(cl.p[:], src[312:352])
 	copy(cl.c[:], src[352:392])
 	cl.epoch = 1
-	if !gf.ref_valid(string(cl.ref[:cl.ref_len])) || !gf.oid_valid(string(cl.p[:])) || !gf.oid_valid(string(cl.c[:])) {
+	if !gf.ref_valid(string(cl.ref[:cl.ref_len])) || !gf.oid_valid(string(cl.p[:])) || !gf.oid_valid(string(cl.c[:])) || cl.p == cl.c {
 		return {}, false
+	}
+	// Canonical: a zeroed ref tail and a lowercase hex workspace.
+	for i in cl.ref_len ..< gf.MAX_REF {
+		if cl.ref[i] != 0 {return {}, false}
+	}
+	for b in cl.workspace {
+		if gf_nibble(b) > 15 {return {}, false}
 	}
 	return r, true
 }
@@ -169,24 +189,67 @@ gf_read_state :: proc(host_fd: i32, device: u64) -> (state: Gf_State) {
 	return
 }
 
-// Count adoption markers in order. A gap is never skipped.
+// The newest adoption epoch, 1 with no marker. Every gf-a- name must be a
+// private eight byte record of its own epoch and the epochs must run from 2
+// without a gap, or the history is refused. One pass over the directory finds
+// every marker, so a later one cannot hide behind a gap. Every returned entry
+// counts against limit before it is looked at; the first one past it refuses the
+// whole scan. visited reports the count.
 @(private)
-gf_epoch :: proc(host_fd: i32) -> (epoch: u64, ok: bool) {
-	epoch = 1
-	for i in 0 ..< GF_ADOPT_SCAN {
-		name := gf_adopt_name(epoch + 1)
-		exists, uncertain := entry_exists(host_fd, string(name[:]))
-		if uncertain {return 0, false}
-		if !exists {return epoch, true}
-		epoch += 1
-		_ = i
+gf_epoch :: proc(host_fd: i32, device: u64, limit := GF_VISIT_CAP, visited: ^int = nil) -> (epoch: u64, ok: bool) {
+	// A fresh descriptor, so no shared directory offset moves.
+	fd := sys_openat(posix.FD(host_fd), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	if fd < 0 {return 0, false}
+	note_scan(i32(fd))
+	dir := posix.fdopendir(fd)
+	if dir == nil {
+		posix.close(fd)
+		return 0, false
 	}
-	return 0, false
+	defer _ = posix.closedir(dir)
+	count, highest := u64(0), u64(1)
+	visits := 0
+	for {
+		posix.set_errno(.NONE)
+		item := posix.readdir(dir)
+		if item == nil {
+			if posix.errno() != .NONE {return 0, false}
+			break
+		}
+		visits += 1
+		if visited != nil {visited^ = visits}
+		if visits > limit {return 0, false}
+		leaf := string(cstring(rawptr(&item.d_name[0])))
+		if len(leaf) < len(GF_ADOPT_PREFIX) || leaf[:len(GF_ADOPT_PREFIX)] != GF_ADOPT_PREFIX {continue}
+		marker, valid := gf_marker_epoch(leaf)
+		if !valid {return 0, false}
+		data: [8]u8
+		n, reason := read_private_file(host_fd, leaf, data[:], len(data), device)
+		if reason != .None || n != len(data) || gf_get64(data[:]) != marker {return 0, false}
+		count += 1
+		highest = max(highest, marker)
+	}
+	// Names are unique and lie in [2, highest], so this count means no gap.
+	if count != highest - 1 {return 0, false}
+	return highest, true
+}
+
+// The epoch a marker name spells: the prefix and 16 lowercase hex digits.
+@(private)
+gf_marker_epoch :: proc(name: string) -> (epoch: u64, ok: bool) {
+	if len(name) != len(GF_ADOPT_PREFIX) + 16 {return 0, false}
+	for i in len(GF_ADOPT_PREFIX) ..< len(name) {
+		digit := gf_nibble(name[i])
+		if digit > 15 {return 0, false}
+		epoch = epoch << 4 | u64(digit)
+	}
+	if epoch < 2 || epoch > GF_EPOCH_CAP {return 0, false}
+	return epoch, true
 }
 
 @(private)
 gf_adopt_name :: proc(epoch: u64) -> (name: [21]u8) {
-	copy(name[:5], "gf-a-")
+	copy(name[:5], GF_ADOPT_PREFIX)
 	hex := id_hex(epoch)
 	copy(name[5:], hex[:])
 	return
@@ -208,6 +271,8 @@ gf_write_phase :: proc(host_fd: i32, device: u64, name: string, r: gf.Record) ->
 
 @(private)
 gf_write_adopt :: proc(host_fd: i32, device: u64, epoch: u64) -> st.Reason {
+	// gf_epoch could not confirm a marker outside its range.
+	if epoch < 2 || epoch > GF_EPOCH_CAP {return .Invalid}
 	name := gf_adopt_name(epoch)
 	data: [8]u8
 	gf_put64(data[:], epoch)

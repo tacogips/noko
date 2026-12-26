@@ -211,8 +211,8 @@ accept a shorter valid-looking prefix on failure.
    validation of the selected image and name binding. Never promote it.
    Reject unsafe staging entries. Create pending exclusively, 0600, read/write.
    Copy validated header and frames through pinned descriptors, checking
-   the chain again as copied, omit the old seal, add the validated frame
-   and new seal. Creation writes just header and seal. Loop positioned I/O
+   the chain again as copied, omit the old seal, and write the validated
+   frame and new seal as one adjacent tail of 1168 bytes. Creation writes just header and seal. Loop positioned I/O
    on positive short counts, advance by actual count, cap consecutive EINTR
    at 16 retries, reject zero progress, premature EOF, impossible counts and
    all other errors. Check offsets in u64 before conversion. Read back and

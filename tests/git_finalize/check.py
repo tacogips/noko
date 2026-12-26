@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -324,6 +325,29 @@ def cli_cases(binary, mode, work, require, summary, driver):
     def noko(args, extra_env=None, bin_path=None, timeout=60):
         return subprocess.run([str(bin_path or binary), *args], capture_output=True, env=dict(env, **(extra_env or {})), cwd=home, timeout=timeout)
 
+    def held(args, point, change):
+        """Stop the driver at one boundary, change evidence, then let it decide. The change must be quick:
+        the stop counts against the Git child's budget."""
+        p = subprocess.Popen([str(driver), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             stdin=subprocess.DEVNULL, env=dict(env, GF_HOLD_POINT=point), cwd=home)
+        try:
+            deadline = time.time() + 60
+            while True:
+                pid, state = os.waitpid(p.pid, os.WUNTRACED | os.WNOHANG)
+                if pid:
+                    require(os.WIFSTOPPED(state), f"[{mode}] exited before {point}")
+                    break
+                require(time.time() < deadline, f"[{mode}] never reached {point}")
+                time.sleep(0.01)
+            change()
+            os.kill(p.pid, signal.SIGCONT)
+            out, err = p.communicate(timeout=60)
+        finally:
+            if p.returncode is None:
+                p.kill()
+                p.communicate(timeout=30)
+        return p.returncode, out, err
+
     def expect(label, got, want):
         require(got == want, f"[{mode}] {label}: got {got!r} want {want!r}")
 
@@ -461,6 +485,118 @@ def cli_cases(binary, mode, work, require, summary, driver):
     f = Fix()
     git(f.repo, "symbolic-ref", "HEAD", REF)
     refused("checked-out target", f, f.args(), 1, "workspace")
+    # HEAD -> alias -> target would move with the target while index and work tree stay.
+    f = Fix()
+    git(f.repo, "symbolic-ref", "refs/heads/alias", REF)
+    git(f.repo, "symbolic-ref", "HEAD", "refs/heads/alias")
+    refused("aliased checked-out target", f, f.args(), 1, "workspace")
+    expect("alias left no record", f.files(), [])
+    if driver is not None:
+        f = Fix()
+        before = f.snapshot()
+
+        def alias_head():
+            git(f.repo, "symbolic-ref", "refs/heads/alias", REF)
+            git(f.repo, "symbolic-ref", "HEAD", "refs/heads/alias")
+
+        got = held(f.args(), "prepared", alias_head)
+        expect("alias after prepare", got, (1, b"", b"noko workflow git-finalize: error: workspace\n"))
+        f.wait_unlocked()
+        expect("alias after prepare ref", f.ref(), f.p)
+        (f.repo / ".git/HEAD").write_bytes(before["head"])
+        expect("alias after prepare left no commit", f.snapshot(), before)
+        require("gf-done" not in f.files(), f"[{mode}] alias after prepare wrote done")
+
+        # Forced at the live guards only: a target that cannot be looked up, and a
+        # marker scan past its visit limit. No commit at prepare, no Done and no
+        # rollback at settlement; without the fault the same request completes.
+        for fault, reason in (("gf-target", b"workspace"), ("gf-guard-visits", b"claim")):
+            for boundary, ref_then in (("prepare", "p"), ("settlement", "c")):
+                f = Fix()
+                if boundary == "settlement":
+                    expect(fault + " cut", noko(f.args(), extra_env={"GF_CRASH_POINT": "cas"}, bin_path=driver).returncode, 42)
+                    f.wait_unlocked()
+                r = noko(f.args(), extra_env={"GF_FAULT_POINT": fault}, bin_path=driver)
+                expect(f"{fault} at {boundary}", (r.returncode, r.stdout, r.stderr),
+                       (1, b"", b"noko workflow git-finalize: error: " + reason + b"\n"))
+                f.wait_unlocked()
+                expect(f"{fault} at {boundary} ref", f.ref(), f.p if ref_then == "p" else f.c)
+                require("gf-done" not in f.files(), f"[{mode}] {fault} at {boundary} wrote done")
+                r = noko(f.args())
+                expect(f"{fault} at {boundary} retry", (r.returncode, r.stdout), (0, f.done_line().encode()))
+        # An overflowing scan of a retry adopts nothing.
+        f = Fix()
+        expect("overflow cut", noko(f.args(), extra_env={"GF_CRASH_POINT": "intent"}, bin_path=driver).returncode, 42)
+        r = noko(f.args(), extra_env={"GF_FAULT_POINT": "gf-visits"}, bin_path=driver)
+        expect("overflowing retry", (r.returncode, r.stdout, r.stderr), (1, b"", b"noko workflow git-finalize: error: claim\n"))
+        expect("overflowing retry adopted nothing", f.files(), ["gf-intent"])
+        expect("overflowing retry ref", f.ref(), f.p)
+
+        # A marker is a record, not a name. Bad history adopts nothing.
+        def markers(fx, rows):
+            for epoch, content in rows:
+                path = fx.host / ("gf-a-%016x" % epoch)
+                if path.exists():
+                    path.unlink()
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.write(fd, content)
+                os.close(fd)
+
+        for label, rows in (("empty marker", ((2, b""),)), ("wrong epoch", ((2, struct.pack("<Q", 3)),)),
+                            ("gap", ((3, struct.pack("<Q", 3)),))):
+            f = Fix()
+            expect(label + " cut", noko(f.args(), extra_env={"GF_CRASH_POINT": "intent"}, bin_path=driver).returncode, 42)
+            markers(f, rows)
+            listed = f.files()
+            refused(label, f, f.args(), 1, "claim")
+            expect(label + " adopted nothing", f.files(), listed)
+        # Replaced after prepare: no commit and no Done.
+        f = Fix()
+        expect("replacement cut", noko(f.args(), extra_env={"GF_CRASH_POINT": "intent"}, bin_path=driver).returncode, 42)
+        got = held(f.args(), "prepared", lambda: markers(f, ((2, struct.pack("<Q", 9)),)))
+        expect("replaced marker", got, (1, b"", b"noko workflow git-finalize: error: claim\n"))
+        f.wait_unlocked()
+        expect("replaced marker ref", f.ref(), f.p)
+        require("gf-done" not in f.files(), f"[{mode}] replaced marker wrote done")
+        # A valid history is adopted again.
+        markers(f, ((2, struct.pack("<Q", 2)),))
+        r = noko(f.args())
+        expect("valid retry", (r.returncode, r.stdout), (0, f.done_line().encode()))
+        expect("valid retry markers", f.files(), ["gf-a-0000000000000002", "gf-a-0000000000000003", "gf-done", "gf-intent"])
+
+    # Status reports only the generation its own store confirms and writes nothing.
+    f = Fix()
+    require(noko(f.args()).returncode == 0, "status setup finalize")
+    records = {name: (f.host / name).read_bytes() for name in ("gf-intent", "gf-done")}
+
+    def put_records(change):
+        for name, good in records.items():
+            data = bytearray(good)
+            change(data)
+            data[392:424] = hashlib.sha256(bytes(data[:392])).digest()
+            os.chmod(f.host / name, 0o600)
+            (f.host / name).write_bytes(bytes(data))
+
+    # Offsets of the fixed record: policy 64, digest 96, ticket 128, attempt 144.
+    for label, at in (("policy", 64), ("digest", 96), ("ticket", 128), ("attempt", 144)):
+        put_records(lambda data: data.__setitem__(at, data[at] ^ 1))
+        r = noko(f.status_args())
+        expect("foreign " + label + " status", (r.returncode, r.stdout, r.stderr),
+               (1, b"", b"noko workflow git-finalize: error: identity\n"))
+    put_records(lambda data: None)
+    expect("own records report again", noko(f.status_args()).stdout, f.done_line().encode())
+
+    lock = f.store / "owner.lock"
+    aside = f.store / "owner.aside"
+    lock.rename(aside)
+    listed = sorted(p.name for p in f.store.iterdir())
+    r = noko(f.status_args())
+    expect("status without a lock", (r.returncode, r.stdout, r.stderr),
+           (1, b"", b"noko workflow git-finalize: error: missing_evidence\n"))
+    expect("status created nothing", sorted(p.name for p in f.store.iterdir()), listed)
+    aside.rename(lock)
+    expect("status with the lock restored", noko(f.status_args()).stdout, f.done_line().encode())
+
     f = Fix()
     os.makedirs(f.repo / ".git/refs/replace", exist_ok=True)
     refused("replacement refs", f, f.args(), 1, "workspace")
