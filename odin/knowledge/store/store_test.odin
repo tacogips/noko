@@ -463,6 +463,8 @@ reused_objects_are_confirmed_before_binding :: proc(t: ^testing.T) {
 	substituted_image_stages_are_left_alone(t)
 	substituted_objects_are_never_bound(t)
 	linked_stages_are_left_alone(t)
+	changed_stage_bytes_are_never_installed(t)
+	moved_objects_are_never_bound(t)
 	object_observations_fail_closed(t)
 	// A fresh install syncs the directory once.
 	{
@@ -578,6 +580,30 @@ substituted_objects_are_never_bound :: proc(t: ^testing.T) {
 	}
 }
 
+// The publisher does not report its stage name, so the directory is listed.
+@(private = "file")
+image_stage_name :: proc(dir: i32, out: ^[128]u8) -> (found: bool) {
+	fd := posix.openat(posix.FD(dir), ".", {.DIRECTORY, .CLOEXEC})
+	if fd < 0 {return false}
+	listing := posix.fdopendir(fd)
+	if listing == nil {
+		posix.close(fd)
+		return false
+	}
+	defer posix.closedir(listing) // closes fd
+	for {
+		e := posix.readdir(listing)
+		if e == nil {break}
+		name := string(cstring(&e.d_name[0]))
+		if strings.has_prefix(name, STAGE_PREFIX) {
+			out^ = {}
+			copy(out[:len(out) - 1], name)
+			found = true
+		}
+	}
+	return
+}
+
 // Moves the image stage aside and puts another file under its name.
 @(private = "file")
 Image_Swap :: struct {
@@ -593,21 +619,7 @@ image_swap_step :: proc(data: rawptr, step: Object_Step, dir: i32) -> bool {
 	w := cast(^Image_Swap)data
 	if step != .Image_Staged {return true}
 	w.hits += 1
-	// The publisher does not report its stage name, so the directory is listed.
-	fd := posix.openat(posix.FD(dir), ".", {.DIRECTORY, .CLOEXEC})
-	if !testing.expect(w.t, fd >= 0) {return false}
-	listing := posix.fdopendir(fd)
-	if !testing.expect(w.t, listing != nil) {
-		posix.close(fd)
-		return false
-	}
-	for {
-		e := posix.readdir(listing)
-		if e == nil {break}
-		name := string(cstring(&e.d_name[0]))
-		if strings.has_prefix(name, STAGE_PREFIX) {copy(w.name[:len(w.name) - 1], name)}
-	}
-	posix.closedir(listing)
+	if !testing.expect(w.t, image_stage_name(dir, &w.name), "no image stage") {return false}
 	name := cstring(&w.name[0])
 	testing.expect(w.t, posix.renameat(posix.FD(dir), name, posix.FD(dir), "moved") == .OK)
 	testing.expect(w.t, put_object(dir, name, OTHER_BYTES))
@@ -843,4 +855,176 @@ decode_sweep :: proc(t: ^testing.T, image: []u8, rising: bool) -> (failures: int
 		kn.state_release(&state)
 	}
 	return
+}
+
+// Changes the bytes of the stage in place, keeping its inode.
+@(private = "file")
+Rewrite :: struct {
+	store:    ^Store, // lifetime: the handle that carries this probe
+	at:       Object_Step,
+	truncate: bool, // else one byte is overwritten
+	hits:     int,
+	done:     bool,
+}
+
+@(private = "file")
+rewrite_step :: proc(data: rawptr, step: Object_Step, dirfd: i32) -> bool {
+	w := cast(^Rewrite)data
+	if step != w.at {return true}
+	w.hits += 1
+	buf: [128]u8
+	if step == .Image_Staged {
+		if !image_stage_name(dirfd, &buf) {return true}
+	} else {
+		num_name(&buf, OBJECT_STAGE, u64(posix.getpid()), w.store.stage_seq)
+	}
+	name := cstring(&buf[0])
+	m, found, ok := named_meta(dirfd, name)
+	if !ok || !found || m.size == 0 {return true}
+	fd := posix.openat(posix.FD(dirfd), name, {.WRONLY, .NOFOLLOW, .CLOEXEC})
+	if fd < 0 {return true}
+	if w.truncate {
+		w.done = posix.ftruncate(fd, posix.off_t(m.size - 1)) == .OK
+	} else {
+		other := [1]u8{'!'} // neither the image nor BLOB starts with it
+		w.done = posix.write(fd, raw_data(other[:]), 1) == 1
+	}
+	if posix.close(fd) != .OK {w.done = false}
+	return true // the step succeeds: only the byte check can refuse
+}
+
+@(private = "file")
+expect_version :: proc(t: ^testing.T, r: ^Reuse, version: u64, bindings: int, loc := #caller_location) {
+	s, why := open(r.dir)
+	if !testing.expect_value(t, why, kn.Reason.None, loc = loc) {return}
+	defer close(s)
+	state, lwhy := snapshot(s)
+	if !testing.expect_value(t, lwhy, kn.Reason.None, loc = loc) {return}
+	defer kn.state_release(&state)
+	testing.expect_value(t, state.version, version, loc = loc)
+	testing.expect_value(t, len(state.bindings), bindings, loc = loc)
+}
+
+@(private = "file")
+changed_stage_bytes_are_never_installed :: proc(t: ^testing.T) {
+	Case :: struct {
+		at:       Object_Step,
+		truncate: bool,
+	}
+	for c in ([]Case{{.Image_Staged, true}, {.Image_Staged, false}, {.Before_Install, true}, {.Before_Install, false}}) {
+		r: Reuse
+		if !reuse_open(t, &r) {return}
+		defer reuse_close(&r)
+		w := Rewrite{at = c.at, truncate = c.truncate}
+		s, why := open(r.dir)
+		if !testing.expect_value(t, why, kn.Reason.None) {return}
+		w.store = s
+		s.probe = {&w, rewrite_step}
+		second := kn.Create{id = 2, library = "lib", notebook = "book", category = .Knowledge, markdown = "# two"}
+		result: kn.Result
+		if c.at == .Image_Staged {
+			result = apply(s, 1, reuse_grant(), second)
+		} else {
+			result = attach(s, 1, reuse_grant(), 1, 1, "text/plain", transmute([]u8)string(BLOB))
+		}
+		testing.expectf(t, w.hits == 1 && w.done, "%v: the stage was not changed", c)
+		testing.expectf(t, result == kn.Result{reason = .Unsafe_Path}, "%v: %v", c, result)
+		testing.expectf(t, !s.needs_reload, "%v: nothing was renamed", c)
+		close(s)
+		expect_version(t, &r, 1, 0)
+		left: [128]u8
+		testing.expectf(t, !image_stage_name(r.dir, &left), "%v: an image stage stayed", c)
+		if c.at == .Before_Install {expect_entries(t, &r, 0)}
+
+		// The same operation works once nothing interferes.
+		retry, rwhy := open(r.dir)
+		if !testing.expect_value(t, rwhy, kn.Reason.None) {return}
+		if c.at == .Image_Staged {
+			result = apply(retry, 1, reuse_grant(), second)
+		} else {
+			result = attach(retry, 1, reuse_grant(), 1, 1, "text/plain", transmute([]u8)string(BLOB))
+		}
+		close(retry)
+		testing.expectf(t, result.reason == .None && result.changed, "%v: retry %v", c, result)
+		expect_version(t, &r, 2, 1 if c.at == .Before_Install else 0)
+	}
+}
+
+// Replaces objects/ or the file under the digest when the directory is about to
+// be synced.
+@(private = "file")
+Displace :: struct {
+	root:      i32, // lifetime: the test's directory descriptor
+	directory: bool, // else the digest
+	hits:      int,
+	inode:     u64, // of the substitute
+}
+
+@(private = "file")
+displace_step :: proc(data: rawptr, step: Object_Step, objfd: i32) -> bool {
+	w := cast(^Displace)data
+	if step != .Sync_Objects {return true}
+	w.hits += 1
+	if w.directory {
+		if posix.renameat(posix.FD(w.root), OBJECTS_NAME, posix.FD(w.root), "objects.moved") != .OK {return true}
+		if posix.mkdirat(posix.FD(w.root), OBJECTS_NAME, transmute(posix.mode_t)u16(0o700)) != .OK {return true}
+		m, _, _ := named_meta(w.root, OBJECTS_NAME)
+		w.inode = m.inode
+	} else {
+		buf: [65]u8
+		name := object_name(&buf, kn.content_id_of(transmute([]u8)string(BLOB)))
+		if posix.renameat(posix.FD(objfd), name, posix.FD(objfd), "moved") != .OK {return true}
+		if !put_object(objfd, name, BLOB) {return true}
+		m, _, _ := named_meta(objfd, name)
+		w.inode = m.inode
+	}
+	return true // the sync succeeds: only the recheck can refuse
+}
+
+@(private = "file")
+moved_objects_are_never_bound :: proc(t: ^testing.T) {
+	Case :: struct {
+		directory, reused: bool,
+	}
+	for c in ([]Case{{true, false}, {true, true}, {false, false}, {false, true}}) {
+		r: Reuse
+		if !reuse_open(t, &r) {return}
+		defer reuse_close(&r)
+		if c.reused {
+			// An interrupted install leaves the renamed object.
+			s, why := open(r.dir)
+			if !testing.expect_value(t, why, kn.Reason.None) {return}
+			s.cut = 5
+			cut := attach(s, 1, reuse_grant(), 1, 1, "text/plain", transmute([]u8)string(BLOB))
+			close(s)
+			testing.expect_value(t, cut.reason, kn.Reason.IO)
+			expect_entries(t, &r, 1)
+		}
+		w := Displace{root = r.dir, directory = c.directory}
+		s, why := open(r.dir)
+		if !testing.expect_value(t, why, kn.Reason.None) {return}
+		s.probe = {&w, displace_step}
+		result := attach(s, 1, reuse_grant(), 1, 1, "text/plain", transmute([]u8)string(BLOB))
+		close(s)
+		testing.expectf(t, w.hits == 1 && w.inode != 0, "%v: nothing was displaced", c)
+		testing.expectf(t, result == kn.Result{reason = .Unsafe_Path}, "%v: %v", c, result)
+		expect_version(t, &r, 1, 0)
+
+		if c.directory {
+			m, found, ok := named_meta(r.dir, OBJECTS_NAME)
+			testing.expectf(t, ok && found && m.inode == w.inode, "%v: the substitute was disturbed", c)
+			testing.expect(t, posix.unlinkat(posix.FD(r.dir), OBJECTS_NAME, {.REMOVEDIR}) == .OK)
+			testing.expect(t, posix.renameat(posix.FD(r.dir), "objects.moved", posix.FD(r.dir), OBJECTS_NAME) == .OK)
+		} else {
+			objfd := posix.openat(posix.FD(r.dir), OBJECTS_NAME, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+			if !testing.expect(t, objfd >= 0) {return}
+			buf: [65]u8
+			m, found, ok := named_meta(i32(objfd), object_name(&buf, kn.content_id_of(transmute([]u8)string(BLOB))))
+			testing.expectf(t, ok && found && m.inode == w.inode, "%v: the substitute was disturbed", c)
+			testing.expect(t, posix.unlinkat(objfd, "moved", {}) == .OK)
+			posix.close(objfd)
+		}
+		nothing: Watch
+		expect_recovery(t, &r, &nothing)
+	}
 }

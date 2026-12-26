@@ -4,6 +4,7 @@ package gcsweep_local
 
 import gs ".."
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -172,6 +173,148 @@ inject :: proc(point: Fault_Point, name: string) {
 	act(armed.root)
 }
 
+// Records each allocation and requires its release with the same size.
+@(private = "file")
+Sizes :: struct {
+	at:         [8]rawptr,
+	bytes:      [8]int,
+	made:       int,
+	freed:      int,
+	mismatched: int,
+}
+
+@(private = "file")
+sized_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	s := (^Sizes)(data)
+	backing := context.temp_allocator
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		out, err := backing.procedure(backing.data, mode, size, alignment, old, old_size, loc)
+		if err == nil && size > 0 {
+			if s.made < len(s.at) {s.at[s.made], s.bytes[s.made] = raw_data(out), size}
+			s.made += 1
+		}
+		return out, err
+	case .Free:
+		if old == nil {return nil, nil}
+		s.freed += 1
+		known := false
+		for i in 0 ..< min(s.made, len(s.at)) {
+			if s.at[i] == old && s.bytes[i] == old_size {known, s.at[i] = true, nil}
+		}
+		if !known {s.mismatched += 1}
+		return nil, nil
+	}
+	return nil, .Mode_Not_Implemented
+}
+
+when FAULTS {
+	// Reads of one read_config call, set up by the case that arms them.
+	@(private = "file")
+	Script :: struct {
+		probe:     bool, // the reads to disturb: the end probe or the content
+		interrupt: [2]int, // interruptions before and after the one short read
+		calls:     int, // disturbed reads so far
+		closes:    int,
+		failing:   string, // the handle whose close reports a failure
+		act:       proc(), // runs once before the first disturbed read
+	}
+
+	@(private = "file")
+	script: Script
+
+	@(private = "file")
+	scripted_read :: proc(probe: bool) -> Read_Fault {
+		if probe != script.probe {return .None}
+		if script.act != nil {
+			act := script.act
+			script.act = nil
+			act()
+		}
+		call := script.calls
+		script.calls += 1
+		if call < script.interrupt[0] {return .Interrupt}
+		if call == script.interrupt[0] {return .One_Byte}
+		if call <= script.interrupt[0] + script.interrupt[1] {return .Interrupt}
+		return .None
+	}
+
+	@(private = "file")
+	scripted_close :: proc(name: string) -> bool {
+		script.closes += 1
+		return name == script.failing
+	}
+
+	@(private = "file")
+	script_root: string // lifetime: temporary memory of the running test
+
+	// Read the fixture's configuration under `plan` and require every
+	// allocation to be released exactly.
+	@(private = "file")
+	expect_config :: proc(t: ^testing.T, plan: Script, want: Config_Read, text: string, loc := #caller_location) {
+		script = plan
+		sizes: Sizes
+		data, state := read_config(script_root, mem.Allocator{sized_proc, &sizes})
+		testing.expect_value(t, state, want, loc = loc)
+		testing.expect_value(t, string(data), text, loc = loc)
+		if state != .Read {testing.expect(t, data == nil, "partial output", loc = loc)}
+		delete(data, mem.Allocator{sized_proc, &sizes})
+		testing.expect(t, sizes.freed == sizes.made && sizes.mismatched == 0, "unbalanced release", loc = loc)
+	}
+
+	@(private = "file")
+	bounded_config_reads :: proc(t: ^testing.T) {
+		script_root = fixture()
+		dirs(script_root, ".noko")
+		read_fault, close_fault = scripted_read, scripted_close
+		defer read_fault, close_fault = nil, nil
+
+		file(script_root, ".noko/config.json", 0)
+		expect_config(t, {}, .Read, "")
+		testing.expect_value(t, script.closes, 3)
+		assert(posix.unlink(path(script_root, ".noko/config.json")) == .OK)
+		file(script_root, ".noko/config.json", 4)
+
+		// The seventeenth consecutive interruption gives up; sixteen, one
+		// byte, sixteen more and the rest complete.
+		expect_config(t, {interrupt = {17, 0}}, .Unreadable, "")
+		testing.expect_value(t, script.calls, 17)
+		expect_config(t, {interrupt = {16, 16}}, .Read, "xxxx")
+		testing.expect_value(t, script.calls, 34)
+		// The end probe is bounded on its own.
+		expect_config(t, {probe = true, interrupt = {17, 0}}, .Unreadable, "")
+		testing.expect_value(t, script.calls, 17)
+		expect_config(t, {probe = true, interrupt = {16, 0}}, .Read, "xxxx")
+		testing.expect_value(t, script.calls, 17)
+
+		// The file grows before the end probe, then shrinks before the read.
+		expect_config(t, {probe = true, act = proc() {
+			fd := posix.open(path(script_root, ".noko/config.json"), {.WRONLY, .APPEND})
+			assert(fd >= 0)
+			extra := [1]u8{'y'}
+			assert(posix.write(fd, raw_data(extra[:]), 1) == 1)
+			posix.close(fd)
+		}}, .Unreadable, "")
+		assert(posix.unlink(path(script_root, ".noko/config.json")) == .OK)
+		file(script_root, ".noko/config.json", 4)
+		expect_config(t, {act = proc() {
+			assert(posix.truncate(path(script_root, ".noko/config.json"), 2) == .OK)
+		}}, .Unreadable, "")
+		assert(posix.unlink(path(script_root, ".noko/config.json")) == .OK)
+		file(script_root, ".noko/config.json", 4)
+
+		for name in ([]string{"config.json", ".noko", "base"}) {
+			expect_config(t, {failing = name}, .Unreadable, "")
+			testing.expectf(t, script.closes == 3, "%s: %d closes", name, script.closes)
+			expect_config(t, {}, .Read, "xxxx")
+		}
+		// A failed close outranks an ordinary absence.
+		assert(posix.unlink(path(script_root, ".noko/config.json")) == .OK)
+		expect_config(t, {}, .Absent, "")
+		expect_config(t, {failing = "base"}, .Unreadable, "")
+	}
+}
+
 @(test)
 injected_swaps_and_changes_make_the_category_unavailable :: proc(t: ^testing.T) {
 	when !FAULTS {
@@ -229,5 +372,6 @@ injected_swaps_and_changes_make_the_category_unavailable :: proc(t: ^testing.T) 
 			// Leave the fixture removable.
 			_ = posix.chmod(path(root, ".noko/logs"), mode(0o700))
 		}
+		bounded_config_reads(t)
 	}
 }

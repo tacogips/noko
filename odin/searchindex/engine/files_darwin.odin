@@ -206,9 +206,11 @@ discard_stage :: proc(dir: i32, name: cstring, made: Meta) {
 // then `base.1` to `base.7`, or `base.<salt>.1` to `base.<salt>.7` when `salt`
 // is not zero. A salt that no earlier attempt used keeps left-over stages from
 // ever filling the names. An occupant of a stage name is skipped, never
-// changed. `name` points into `n`.
+// changed. `name` points into `n`. A refused open, every name taken or a file
+// that is not the private one just written is .Inaccessible; a failed write,
+// flush or close is .Engine.
 @(private)
-stage_file :: proc(dir: i32, base: string, salt: u64, data: []u8, n: ^Name) -> (name: cstring, staged: Meta, ok: bool) {
+stage_file :: proc(dir: i32, base: string, salt: u64, data: []u8, n: ^Name, hooks: ^Hooks) -> (name: cstring, staged: Meta, f: Failure) {
 	for attempt in 0 ..< STAGE_TRIES {
 		if attempt == 0 {
 			name = cname(n, base)
@@ -220,17 +222,18 @@ stage_file :: proc(dir: i32, base: string, salt: u64, data: []u8, n: ^Name) -> (
 		fd := i32(posix.openat(posix.FD(dir), name, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(PRIVATE_FILE_PERMISSIONS)))
 		if fd < 0 {
 			if si_errno()^ == EEXIST {continue}
-			return nil, {}, false
+			return nil, {}, .Inaccessible
 		}
 		wrote := posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(PRIVATE_FILE_PERMISSIONS)) == .OK && write_exact(fd, data) && flush(fd)
+		if faulted(hooks, .Stage_Write, base) {wrote = false}
 		// The identity comes from the descriptor, never from a later lookup.
 		m, described := fd_meta(fd)
 		closed := posix.close(posix.FD(fd)) == .OK
-		if wrote && closed && described && file_private(m) && m.size == u64(len(data)) {return name, m, true}
+		if wrote && closed && described && file_private(m) && m.size == u64(len(data)) {return name, m, .None}
 		if described {discard_stage(dir, name, m)}
-		return nil, {}, false
+		return nil, {}, wrote && closed ? Failure.Inaccessible : Failure.Engine
 	}
-	return nil, {}, false
+	return nil, {}, .Inaccessible
 }
 
 // Replace the cursor that was `seen`, or install one where there was none.
@@ -245,8 +248,8 @@ save_cursor :: proc(dir: Dir, c: Sweep_Cursor, seen: Cursor_Seen, hooks: ^Hooks)
 	buf: [SWEEP_BYTES]u8
 	text := sweep_text(buf[:], c)
 	n, final: Name
-	stage, staged, ok := stage_file(dir.fd, SWEEP_TMP, 0, transmute([]u8)text, &n)
-	if !ok {return}
+	stage, staged, sf := stage_file(dir.fd, SWEEP_TMP, 0, transmute([]u8)text, &n, hooks)
+	if sf != .None {return}
 	if hooks != nil && hooks.installing != nil {hooks.installing(hooks.data)}
 	unchanged := true
 	if seen.state == .Valid {
@@ -269,6 +272,8 @@ save_cursor :: proc(dir: Dir, c: Sweep_Cursor, seen: Cursor_Seen, hooks: ^Hooks)
 FILE_TYPE_MASK :: 0o170000
 @(private)
 REGULAR_FILE :: 0o100000
+@(private)
+DIRECTORY_FILE :: 0o040000
 @(private)
 PRIVATE_FILE_PERMISSIONS :: 0o600
 
@@ -415,30 +420,54 @@ hash_named :: proc(dir: i32, name: string) -> (sum: [32]u8, length: u64, f: Fail
 }
 
 @(private)
-create_file :: proc(dir: i32, name: string, data: []u8) -> Failure {
+faulted :: proc(h: ^Hooks, site: Fault_Site, name: string) -> bool {
+	return h != nil && h.faults != nil && h.faults(h.data, site, name)
+}
+
+// Release a descriptor and report whether that worked.
+@(private)
+close_checked :: proc(fd: i32, hooks: ^Hooks, site: Fault_Site, name: string) -> bool {
+	closed := posix.close(posix.FD(fd)) == .OK
+	return !faulted(hooks, site, name) && closed
+}
+
+@(private)
+create_file :: proc(dir: i32, name: string, data: []u8, hooks: ^Hooks) -> Failure {
 	n: Name
 	fd := i32(posix.openat(posix.FD(dir), cname(&n, name), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600)))
 	if fd < 0 {return .Inaccessible}
-	defer posix.close(posix.FD(fd))
-	if !write_exact(fd, data) || !flush(fd) {return .Engine}
-	return .None
+	wrote := write_exact(fd, data) && flush(fd)
+	closed := close_checked(fd, hooks, .Manifest_Close, name)
+	return wrote && closed ? Failure.None : Failure.Engine
 }
 
 // Independent copy of a closed base file, never a link.
 @(private)
-copy_file :: proc(src_dir, dst_dir: i32, name: string) -> Failure {
+copy_file :: proc(src_dir, dst_dir: i32, name: string, hooks: ^Hooks) -> Failure {
 	n: Name
 	sfd, m, of := open_private(src_dir, cname(&n, name))
 	if of != .None {return of}
-	defer posix.close(posix.FD(sfd))
-	if m.size > MAX_FILE_BYTES {return .Too_Large}
-	dfd := i32(posix.openat(posix.FD(dst_dir), cname(&n, name), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600)))
-	if dfd < 0 {return .Inaccessible}
-	defer posix.close(posix.FD(dfd))
+	f := Failure.None
+	dfd: i32 = -1
+	if m.size > MAX_FILE_BYTES {
+		f = .Too_Large
+	} else {
+		dfd = i32(posix.openat(posix.FD(dst_dir), cname(&n, name), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600)))
+		if dfd < 0 {f = .Inaccessible}
+	}
+	if f == .None {f = copy_bytes(sfd, dfd, m.size)}
+	// Both closes run once; the first failure is the one reported.
+	if dfd >= 0 && !close_checked(dfd, hooks, .Copy_Target_Close, name) && f == .None {f = .Engine}
+	if !close_checked(sfd, hooks, .Copy_Source_Close, name) && f == .None {f = .Engine}
+	return f
+}
+
+@(private)
+copy_bytes :: proc(sfd, dfd: i32, size: u64) -> Failure {
 	chunk: [CHUNK]u8
 	total: u64
-	for total < m.size {
-		want := min(u64(CHUNK), m.size - total)
+	for total < size {
+		want := min(u64(CHUNK), size - total)
 		if !read_exact(sfd, chunk[:want]) || !write_exact(dfd, chunk[:want]) {return .Engine}
 		total += want
 	}
@@ -471,10 +500,24 @@ open_gen :: proc(dir: Dir, id: u64) -> (fd: i32, f: Failure) {
 @(private)
 GEN_FILES := [?]string{"manifest", "literal.db", "word.db", "literal.db-journal", "word.db-journal"}
 
-// Remove one generation directory and the files this package puts in it.
+// Whether the name of generation `id` still is the private directory held by
+// `gen_fd`. A check covers changes visible when it runs.
+@(private)
+gen_bound :: proc(dir: Dir, id: u64, gen_fd: i32) -> bool {
+	n: Name
+	held, ok := fd_meta(gen_fd)
+	named, found, nok := named_meta(dir.fd, gen_cname(&n, id))
+	return ok && nok && found && dir_private(named) && named.dev == held.dev && named.ino == held.ino
+}
+
+// Remove one generation directory and the files this package puts in it. A
+// directory that was moved from its name keeps its files, and whatever holds
+// the name instead is left alone.
 @(private)
 remove_gen :: proc(dir: Dir, id: u64, gen_fd: i32) {
+	if !gen_bound(dir, id, gen_fd) {return}
 	for name in GEN_FILES {unlink_file(gen_fd, name)}
+	if !gen_bound(dir, id, gen_fd) {return}
 	n: Name
 	posix.unlinkat(posix.FD(dir.fd), gen_cname(&n, id), {.REMOVEDIR})
 }
