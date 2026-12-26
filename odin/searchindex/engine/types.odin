@@ -81,6 +81,10 @@ Fault_Site :: enum u8 {
 	Manifest_Close,
 	Copy_Source_Close, // named by the copied database
 	Copy_Target_Close,
+	Head_Read, // the read of the head, named HEAD_NAME
+	Head_Close,
+	Validation_Close, // the manifest and each database of a published generation
+	Seal_Close, // each database of the new generation, hashed for its manifest
 }
 
 // Test points for real fault injection. A hook that returns true makes the

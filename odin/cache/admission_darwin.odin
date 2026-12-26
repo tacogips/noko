@@ -153,11 +153,18 @@ make_directories :: proc(path: string) {
 	_ = posix.mkdir(strings.clone_to_cstring(path), permissions(0o700))
 }
 
+// Checked before a root reaches any system call: a NUL or an overlong name
+// would otherwise act on a prefix of it.
+@(private)
+valid_root :: proc(root: string) -> bool {
+	return len(root) >= 1 && len(root) <= 1024 && strings.index_byte(root, 0) < 0
+}
+
 // Pin the private owner directory and return its resolved path.
 @(private)
 pin_root :: proc(root: string) -> (dir: posix.FD, full: string, err: Error) {
 	dir = -1
-	if len(root) < 1 || len(root) > 1024 || strings.index_byte(root, 0) >= 0 {
+	if !valid_root(root) {
 		return -1, "", .Invalid
 	}
 	name := strings.clone_to_cstring(root)
@@ -374,22 +381,6 @@ table_shape :: proc(db: rawptr, sql: cstring) -> (shape: string, err: Error) {
 	return strings.to_string(b), .None
 }
 
-@(private)
-index_shape :: proc(db: rawptr, sql: cstring) -> (shape: string, err: Error) {
-	stmt := prepare(db, sql) or_return
-	defer finalize(stmt)
-	b := strings.builder_make()
-	for {
-		row := step(stmt) or_return
-		if !row {
-			break
-		}
-		name := column_string(stmt, 2) or_return
-		fmt.sbprintf(&b, "%s;", name)
-	}
-	return strings.to_string(b), .None
-}
-
 // "partial:column:descending:collation;" for each key column of the selected
 // index, in key order. Auxiliary index records are not key columns.
 @(private)
@@ -416,6 +407,8 @@ index_keys :: proc(db: rawptr, sql: cstring) -> (shape: string, err: Error) {
 PRIMARY_KEYS :: "0:scope:0:BINARY;0:key:0:BINARY;"
 @(private)
 LRU_KEYS :: "0:access_seq:0:BINARY;0:scope:0:BINARY;0:key:0:BINARY;"
+@(private)
+EXPIRY_KEYS :: "0:fetched_ms:0:BINARY;"
 @(private)
 POLICY_SHAPE :: "id:INTEGER:0:1;ttl_seconds:INTEGER:1:0;max_bytes:INTEGER:1:0;sequence:INTEGER:1:0;"
 @(private)
@@ -444,6 +437,35 @@ binary_columns :: proc(db: rawptr, protected: bool) -> Error {
 		}
 	}
 	return .None
+}
+
+// Every stored row holds what this package can have written: names and a
+// revision within their limits, a protection flag of 0 or 1, and no rank or
+// exchange revision ahead of the durable counter, which would be issued again.
+// The values are read as SQLite's own views, so nothing is copied.
+@(private)
+inspect_rows :: proc(db: rawptr, protected: bool) -> Error {
+	counter := query_int(db, "SELECT sequence FROM cache_policy WHERE id=1") or_return
+	sql: cstring = "SELECT scope,key,revision,access_seq,protected FROM cache_entries" if protected else "SELECT scope,key,revision,access_seq,0 FROM cache_entries"
+	stmt := prepare(db, sql) or_return
+	defer finalize(stmt)
+	for {
+		found := step(stmt) or_return
+		if !found {
+			return .None
+		}
+		scope := column_view(stmt, 0) or_return
+		key := column_view(stmt, 1) or_return
+		revision := column_view(stmt, 2) or_return
+		rank := column_int(stmt, 3) or_return
+		flag := column_int(stmt, 4) or_return
+		if !policy.valid_name(scope, 512) || !policy.valid_name(key, 1024) || !policy.valid_revision(revision) {
+			return .Foreign_Database
+		}
+		if (flag != 0 && flag != 1) || !policy.counter_covers(counter, rank, revision) {
+			return .Foreign_Database
+		}
+	}
 }
 
 // Accept the identity seed or an exact historical layout, returning its
@@ -510,15 +532,25 @@ inspect_layout :: proc(db: rawptr) -> (generation: i64, err: Error) {
 	binary_columns(db, entry_shape != ENTRY_SHAPE) or_return
 	primary := index_keys(db, `SELECT l.partial,x.name,x."desc",x.coll FROM pragma_index_list('cache_entries') AS l,pragma_index_xinfo(l.name) AS x WHERE l.origin='pk' AND x."key"=1 ORDER BY x.seqno`) or_return
 	lru := index_keys(db, `SELECT l.partial,x.name,x."desc",x.coll FROM pragma_index_list('cache_entries') AS l,pragma_index_xinfo(l.name) AS x WHERE l.name='cache_lru' AND x."key"=1 ORDER BY x.seqno`) or_return
-	expiry := index_shape(db, "PRAGMA index_info(cache_expiry)") or_return
-	if primary != PRIMARY_KEYS || (lru != "" && lru != LRU_KEYS) || (expiry != "" && expiry != "fetched_ms;") {
+	if primary != PRIMARY_KEYS || (lru != "" && lru != LRU_KEYS) {
 		return 0, .Foreign_Database
+	}
+	// Absent before an upgrade. A unique or partial one would constrain or miss
+	// rows, so only the ordinary index of ensure_schema is accepted.
+	indexed := query_int(db, "SELECT count(*) FROM sqlite_master WHERE name='cache_expiry'") or_return
+	if indexed != 0 {
+		expiry := index_keys(db, `SELECT l.partial,x.name,x."desc",x.coll FROM pragma_index_list('cache_entries') AS l,pragma_index_xinfo(l.name) AS x WHERE l.name='cache_expiry' AND l."unique"=0 AND x."key"=1 ORDER BY x.seqno`) or_return
+		if expiry != EXPIRY_KEYS {
+			return 0, .Foreign_Database
+		}
 	}
 	rows := query_int(db, "SELECT count(*) FROM cache_policy") or_return
 	good := query_int(db, "SELECT count(*) FROM cache_policy WHERE id=1 AND typeof(ttl_seconds)='integer' AND ttl_seconds BETWEEN 1 AND 31536000 AND typeof(max_bytes)='integer' AND max_bytes BETWEEN 1 AND 68719476736 AND typeof(sequence)='integer' AND sequence>=0") or_return
 	if rows != 1 || good != 1 {
 		return 0, .Foreign_Database
 	}
+	// Before anything composes, copies or changes a stored value.
+	inspect_rows(db, entry_shape != ENTRY_SHAPE) or_return
 	ambiguous := query_int(db, "SELECT EXISTS(SELECT 1 FROM cache_entries GROUP BY cache_nfc(scope),cache_nfc(key) HAVING count(*) > 1)") or_return
 	if ambiguous != 0 {
 		return 0, .Invalid
@@ -526,33 +558,62 @@ inspect_layout :: proc(db: rawptr) -> (generation: i64, err: Error) {
 	return generation, .None
 }
 
+// Close a descriptor of an inspection once and report whether that worked.
 @(private)
-read_header :: proc(dir: posix.FD, name: string, buffer: []u8) -> (n: int, err: Error) {
+release :: proc(fd: posix.FD, probe: ^Probe, site: Close_Site) -> bool {
+	closed := posix.close(fd) == .OK
+	when CACHE_FAULTS {
+		if probe != nil {
+			probe.releases[site] += 1
+			if probe.fail_close == site {
+				return false
+			}
+		}
+	}
+	return closed
+}
+
+@(private)
+read_header :: proc(dir: posix.FD, name: string, buffer: []u8, probe: ^Probe) -> (n: int, err: Error) {
 	fd := posix.openat(dir, strings.clone_to_cstring(name), {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
 	if fd < 0 {
 		return 0, .Foreign_Database
 	}
-	defer posix.close(fd)
 	got := posix.read(fd, raw_data(buffer), c.size_t(len(buffer)))
-	if got < 0 {
+	if !release(fd, probe, .Header) || got < 0 {
 		return 0, .Io
 	}
 	return int(got), .None
 }
 
+// Both descriptors are released once, and the first failure is the result.
 @(private)
-copy_file :: proc(source_dir: posix.FD, source: string, target_dir: posix.FD, target: string, budget: ^i64) -> Error {
+copy_file :: proc(source_dir: posix.FD, source: string, target_dir: posix.FD, target: string, budget: ^i64, probe: ^Probe) -> Error {
+	buffer := make([]u8, 65536)
+	if len(buffer) != 65536 {
+		return .Io
+	}
 	input := posix.openat(source_dir, strings.clone_to_cstring(source), {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
 	if input < 0 {
 		return .Foreign_Database
 	}
-	defer posix.close(input)
 	output := posix.openat(target_dir, strings.clone_to_cstring(target), {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, permissions(0o600))
 	if output < 0 {
+		_ = release(input, probe, .Copy_Source)
 		return .Io
 	}
-	defer posix.close(output)
-	buffer := make([]u8, 65536)
+	result := copy_bytes(input, output, buffer, budget)
+	if !release(output, probe, .Copy_Target) && result == .None {
+		result = .Io
+	}
+	if !release(input, probe, .Copy_Source) && result == .None {
+		result = .Io
+	}
+	return result
+}
+
+@(private)
+copy_bytes :: proc(input, output: posix.FD, buffer: []u8, budget: ^i64) -> Error {
 	for {
 		n := int(posix.read(input, raw_data(buffer), c.size_t(len(buffer))))
 		if n < 0 {
@@ -579,7 +640,7 @@ copy_file :: proc(source_dir: posix.FD, source: string, target_dir: posix.FD, ta
 
 // Inspect a WAL database on an owned copy so the live files stay untouched.
 @(private)
-probe_copy :: proc(dir: posix.FD, full, leaf: string, has_wal: bool) -> (err: Error) {
+probe_copy :: proc(dir: posix.FD, full, leaf: string, has_wal: bool, probe: ^Probe) -> (err: Error) {
 	stage := random_name(".probe-")
 	if posix.mkdirat(dir, strings.clone_to_cstring(stage), permissions(0o700)) != .OK {
 		return .Io
@@ -594,10 +655,10 @@ probe_copy :: proc(dir: posix.FD, full, leaf: string, has_wal: bool) -> (err: Er
 		remove_name(target, strings.concatenate({leaf, suffix}))
 	}
 	budget := i64(COPY_LIMIT)
-	copy_file(dir, leaf, target, leaf, &budget) or_return
+	copy_file(dir, leaf, target, leaf, &budget, probe) or_return
 	if has_wal {
 		wal := strings.concatenate({leaf, "-wal"})
-		copy_file(dir, wal, target, wal, &budget) or_return
+		copy_file(dir, wal, target, wal, &budget, probe) or_return
 	}
 	copied := inspect_name(target, leaf) or_return
 	probe_root := strings.concatenate({full, "/", stage})
@@ -636,7 +697,7 @@ still_admitted :: proc(dir: posix.FD, leaf: string, admitted: Admitted) -> Error
 
 // Every check that must pass before the live files may change.
 @(private)
-admit_existing :: proc(dir: posix.FD, full, leaf: string, main: File_Info) -> (admitted: Admitted, err: Error) {
+admit_existing :: proc(dir: posix.FD, full, leaf: string, main: File_Info, probe: ^Probe) -> (admitted: Admitted, err: Error) {
 	if !regular_owned(main) || main.size < 100 {
 		return {}, .Foreign_Database
 	}
@@ -649,19 +710,19 @@ admit_existing :: proc(dir: posix.FD, full, leaf: string, main: File_Info) -> (a
 	wal, journal := sides[0], sides[2]
 	if journal.exists && journal.size > 0 {
 		first: [1]u8
-		n := read_header(dir, strings.concatenate({leaf, "-journal"}), first[:]) or_return
+		n := read_header(dir, strings.concatenate({leaf, "-journal"}), first[:], probe) or_return
 		if n != 1 || first[0] != 0 {
 			return {}, .Foreign_Database
 		}
 	}
 	header: [100]u8
-	n := read_header(dir, leaf, header[:]) or_return
+	n := read_header(dir, leaf, header[:], probe) or_return
 	if n != 100 || string(header[:16]) != "SQLite format 3\x00" {
 		return {}, .Foreign_Database
 	}
 	path_bound(dir, full, leaf, main.identity) or_return
 	if (header[18] == 2 && header[19] == 2) || (wal.exists && wal.size > 0) {
-		probe_copy(dir, full, leaf, wal.exists) or_return
+		probe_copy(dir, full, leaf, wal.exists, probe) or_return
 	} else {
 		db := open_db(strings.concatenate({full, "/", leaf}), OPEN_READONLY | OPEN_NOFOLLOW) or_return
 		defer close_db(db)
@@ -726,7 +787,7 @@ ensure_schema :: proc(db: rawptr) -> Error {
 open_conn :: proc(store: Store, id: string, existing_only: bool, expected: Maybe(Identity)) -> (conn: Conn, err: Error) {
 	conn.dir = -1
 	conn.lock = -1
-	if !policy.valid_id(id, existing_only) {
+	if !policy.valid_id(id, existing_only) || !valid_root(store.root) {
 		return conn, .Invalid
 	}
 	defer if err != .None {
@@ -756,7 +817,7 @@ open_conn :: proc(store: Store, id: string, existing_only: bool, expected: Maybe
 	if want, ok := expected.?; ok && main.identity != want {
 		return conn, .Foreign_Database
 	}
-	admitted := admit_existing(dir, full, leaf, main) or_return
+	admitted := admit_existing(dir, full, leaf, main, store.probe) or_return
 	admission_step(store, .Inspected, leaf)
 	still_admitted(dir, leaf, admitted) or_return
 	// Those checks use the held directory. A root moved since inspection is

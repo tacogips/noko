@@ -231,35 +231,49 @@ Head_Read :: struct {
 	sum:    [32]u8, // digest of the head bytes, zero when none were read
 }
 
+// .Corrupt and .Too_Large describe a head that was observed completely.
+// A failed read or close observed nothing that may be compared, and is .Engine.
+
 @(private)
-read_head :: proc(dir: Dir) -> (h: Head_Read, f: Failure) {
+read_head :: proc(dir: Dir, hooks: ^Hooks) -> (h: Head_Read, f: Failure) {
 	n: Name
 	fd, m, of := open_private(dir.fd, cname(&n, HEAD_NAME))
 	if of == .Missing {return {}, .None}
 	if of != .None {return {}, of}
-	defer posix.close(posix.FD(fd))
 	h.exists, h.meta = true, m
-	if m.size > MAX_HEAD_BYTES {return h, .Too_Large}
-	if m.size == 0 {return h, .Corrupt}
 	buf: [MAX_HEAD_BYTES]u8
-	data := buf[:m.size]
-	if !read_exact(fd, data) {return h, .Corrupt}
-	h.sum = digest(data)
-	file, ok := head_decode(data)
-	if !ok {return h, .Corrupt}
-	h.file = file
-	return h, .None
+	switch {
+	case m.size > MAX_HEAD_BYTES:
+		f = .Too_Large
+	case m.size == 0:
+		f = .Corrupt
+	case:
+		data := buf[:m.size]
+		complete := read_exact(fd, data)
+		if faulted(hooks, .Head_Read, HEAD_NAME) {complete = false}
+		if !complete {
+			f = .Engine
+		} else {
+			h.sum = digest(data)
+			file, ok := head_decode(data)
+			if ok {h.file = file} else {f = .Corrupt}
+		}
+	}
+	// A content verdict does not outlive a failed close.
+	if !close_checked(fd, hooks, .Head_Close, HEAD_NAME) && (f == .None || f == .Corrupt) {f = .Engine}
+	return h, f
 }
 
 // Whether the head name still is what `seen` observed: the same file with the
 // same bytes, or still nothing. A directory in its place is .Engine, as the
 // rename onto it would be.
 @(private)
-head_unchanged :: proc(dir: Dir, seen: Head_Read) -> Failure {
+head_unchanged :: proc(dir: Dir, seen: Head_Read, hooks: ^Hooks) -> Failure {
 	n: Name
 	m, found, ok := named_meta(dir.fd, cname(&n, HEAD_NAME))
 	if ok && found && m.mode & FILE_TYPE_MASK == DIRECTORY_FILE {return .Engine}
-	again, f := read_head(dir)
+	again, f := read_head(dir, hooks)
+	if f == .Engine {return f}
 	if f != .None && f != .Corrupt {return .Stale}
 	if again.exists != seen.exists || again.meta != seen.meta || again.sum != seen.sum {return .Stale}
 	return .None
@@ -282,8 +296,8 @@ install_head :: proc(dir: Dir, stage: cstring, seen: Head_Read) -> Failure {
 // The manifest under a generation directory, bound to the head's digest and
 // to the exact length and digest of both Hako files.
 @(private)
-validate_generation :: proc(gen_fd: i32, id: u64, want: [32]u8, allocator: mem.Allocator) -> (m: Manifest, f: Failure) {
-	data, rf := read_small(gen_fd, MANIFEST_NAME, MAX_MANIFEST_BYTES, allocator)
+validate_generation :: proc(gen_fd: i32, id: u64, want: [32]u8, hooks: ^Hooks, allocator: mem.Allocator) -> (m: Manifest, f: Failure) {
+	data, rf := read_small(gen_fd, MANIFEST_NAME, MAX_MANIFEST_BYTES, hooks, allocator)
 	if rf != .None {
 		if rf == .Missing {return {}, .Corrupt}
 		return {}, rf
@@ -298,7 +312,7 @@ validate_generation :: proc(gen_fd: i32, id: u64, want: [32]u8, allocator: mem.A
 	}
 	refs := [Mode]File_Ref{.Literal = made.literal, .Word = made.word}
 	for mode in Mode {
-		sum, length, hf := hash_named(gen_fd, db_name(mode))
+		sum, length, hf := hash_named(gen_fd, db_name(mode), hooks, .Validation_Close)
 		if hf != .None || length != refs[mode].length || sum != refs[mode].sha {
 			manifest_release(&made)
 			return {}, hf if hf != .None && hf != .Missing else .Corrupt
@@ -388,8 +402,9 @@ write_generation :: proc(dir: Dir, t: ^Target, hooks: ^Hooks, do_sync: bool, all
 	if lm, lok := fd_meta(lfd); !lok || !file_private(lm) {return {}, .Inaccessible}
 	if f = lock_ok(lfd, LOCK_EX); f != .None {return {}, f}
 
-	// The base is read under the writer lock. Rebuild survives an unreadable base.
-	head, hf := read_head(dir)
+	// The base is read under the writer lock. Rebuild survives a missing or
+	// corrupt base, but not one whose release failed: that leaves it unobserved.
+	head, hf := read_head(dir, hooks)
 	if hf != .None && do_sync {return {}, hf}
 	if hf != .None && hf != .Corrupt {return {}, hf}
 	base: Manifest
@@ -399,12 +414,12 @@ write_generation :: proc(dir: Dir, t: ^Target, hooks: ^Hooks, do_sync: bool, all
 	if hf == .None && head.exists {
 		gfd, gf := open_gen(dir, head.file.generation)
 		if gf == .None {
-			bm, vf := validate_generation(gfd, head.file.generation, head.file.manifest, allocator)
+			bm, vf := validate_generation(gfd, head.file.generation, head.file.manifest, hooks, allocator)
 			posix.close(posix.FD(gfd))
 			if vf == .None {
 				base, have_base = bm, true
 				base_head = policy.Head{exists = true, generation = head.file.generation, vector = bm.vector}
-			} else if do_sync {
+			} else if do_sync || vf == .Engine {
 				return {}, vf
 			}
 		} else if do_sync {
@@ -485,9 +500,9 @@ write_generation :: proc(dir: Dir, t: ^Target, hooks: ^Hooks, do_sync: bool, all
 
 	// Seal: digests of the closed files, then the manifest, then the directories.
 	m := Manifest{allocator = allocator, generation = gen, vector = t.vector, identity = t.identity, inv = inv}
-	lsum, llen, lf := hash_named(gen_fd, db_name(.Literal))
+	lsum, llen, lf := hash_named(gen_fd, db_name(.Literal), hooks, .Seal_Close)
 	if lf != .None {return {}, lf}
-	wsum, wlen, wf := hash_named(gen_fd, db_name(.Word))
+	wsum, wlen, wf := hash_named(gen_fd, db_name(.Word), hooks, .Seal_Close)
 	if wf != .None {return {}, wf}
 	m.literal, m.word = File_Ref{llen, lsum}, File_Ref{wlen, wsum}
 	bytes, mok := manifest_encode(&m, allocator)
@@ -501,7 +516,8 @@ write_generation :: proc(dir: Dir, t: ^Target, hooks: ^Hooks, do_sync: bool, all
 	if f = lock_ok(dir.fd, LOCK_EX); f != .None {return {}, f}
 	locked := true
 	defer if locked {si_flock(dir.fd, LOCK_UN)}
-	now, nf := read_head(dir)
+	now, nf := read_head(dir, hooks)
+	if nf == .Engine {return {}, nf}
 	sources_same := hooks == nil || hooks.recheck == nil || hooks.recheck(hooks.data)
 	check := policy.Publish_Check {
 		literal_done = true,
@@ -543,7 +559,7 @@ write_generation :: proc(dir: Dir, t: ^Target, hooks: ^Hooks, do_sync: bool, all
 	// only replace what the base check observed.
 	refused := Failure.None
 	if !gen_bound(dir, gen, gen_fd) {refused = .Inaccessible}
-	if refused == .None {refused = head_unchanged(dir, now)}
+	if refused == .None {refused = head_unchanged(dir, now, hooks)}
 	if refused == .None {refused = install_head(dir, stage, now)}
 	if refused != .None {
 		discard_stage(dir.fd, stage, staged)

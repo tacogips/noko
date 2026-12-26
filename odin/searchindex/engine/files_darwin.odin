@@ -380,41 +380,58 @@ open_private :: proc(dir: i32, name: cstring) -> (fd: i32, m: Meta, f: Failure) 
 	return fd, om, .None
 }
 
+// Nothing is returned unless the close worked too. The first failure is kept.
 @(private)
-read_small :: proc(dir: i32, name: string, max_bytes: int, allocator: mem.Allocator) -> (data: []u8, f: Failure) {
+read_small :: proc(dir: i32, name: string, max_bytes: int, hooks: ^Hooks, allocator: mem.Allocator) -> (data: []u8, f: Failure) {
 	n: Name
 	fd, m, of := open_private(dir, cname(&n, name))
 	if of != .None {return nil, of}
-	defer posix.close(posix.FD(fd))
-	if m.size > u64(max_bytes) {return nil, .Too_Large}
-	if m.size == 0 {return nil, .Corrupt}
-	buf, err := make([]u8, int(m.size), allocator)
-	if err != .None {return nil, .Allocation}
-	if !read_exact(fd, buf) {
+	buf: []u8
+	switch {
+	case m.size > u64(max_bytes):
+		f = .Too_Large
+	case m.size == 0:
+		f = .Corrupt
+	case:
+		made, err := make([]u8, int(m.size), allocator)
+		if err != .None {
+			f = .Allocation
+		} else {
+			buf = made
+			if !read_exact(fd, buf) {f = .Corrupt}
+		}
+	}
+	if !close_checked(fd, hooks, .Validation_Close, name) && f == .None {f = .Engine}
+	if f != .None {
 		delete(buf, allocator)
-		return nil, .Corrupt
+		return nil, f
 	}
 	return buf, .None
 }
 
-// Streamed length and digest of a whole file.
+// Streamed length and digest of a whole file, returned only when the close
+// worked too. `site` names which close a test may report as failed.
 @(private)
-hash_named :: proc(dir: i32, name: string) -> (sum: [32]u8, length: u64, f: Failure) {
+hash_named :: proc(dir: i32, name: string, hooks: ^Hooks, site: Fault_Site) -> (sum: [32]u8, length: u64, f: Failure) {
 	n: Name
 	fd, m, of := open_private(dir, cname(&n, name))
 	if of != .None {return {}, 0, of}
-	defer posix.close(posix.FD(fd))
-	if m.size > MAX_FILE_BYTES {return {}, 0, .Too_Large}
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
 	chunk: [CHUNK]u8
 	total: u64
-	for total < m.size {
+	if m.size > MAX_FILE_BYTES {f = .Too_Large}
+	for f == .None && total < m.size {
 		want := min(u64(CHUNK), m.size - total)
-		if !read_exact(fd, chunk[:want]) {return {}, 0, .Corrupt}
+		if !read_exact(fd, chunk[:want]) {
+			f = .Corrupt
+			break
+		}
 		sha2.update(&ctx, chunk[:want])
 		total += want
 	}
+	if !close_checked(fd, hooks, site, name) && f == .None {f = .Engine}
+	if f != .None {return {}, 0, f}
 	sha2.final(&ctx, sum[:])
 	return sum, total, .None
 }

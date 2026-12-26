@@ -32,6 +32,15 @@ maintain_one :: proc(store: Store, id: string, arena: ^Arena, expected: Identity
 	return publish(store, &conn, arena, apply_policy(conn.db, nil, now_ms, arena, out))
 }
 
+// A failed cache and, for the first of them, its id.
+@(private)
+record_failure :: proc(out: ^Maintenance, failed: ^[dynamic]string, id: string) {
+	out.failed_cache_count += 1
+	if len(failed) < 32 {
+		append(failed, strings.clone(id))
+	}
+}
+
 @(private)
 run_maintenance :: proc(store: Store, ids: []string, now_ms, duration_ns: i64, clock: Clock, out: ^Maintenance) -> Error {
 	sorted := slice.clone(ids)
@@ -47,8 +56,21 @@ run_maintenance :: proc(store: Store, ids: []string, now_ms, duration_ns: i64, c
 	for id in sorted {
 		path := strings.concatenate({store.root, "/", id, ".cache.sqlite"})
 		st: posix.stat_t
-		if posix.lstat(strings.clone_to_cstring(path), &st) != .OK {
+		found := posix.lstat(strings.clone_to_cstring(path), &st) == .OK
+		// Only a missing name is skipped. Any other refusal is a failure.
+		missing := !found && posix.errno() == .ENOENT
+		when CACHE_FAULTS {
+			if probe := store.probe; probe != nil && probe.fail_lookup != "" && strings.has_prefix(id, probe.fail_lookup) {
+				probe.lookups_failed += 1
+				found, missing = false, false
+			}
+		}
+		if missing {
 			out.skipped_cache_count += 1
+			continue
+		}
+		if !found {
+			record_failure(out, &failed, id)
 			continue
 		}
 		info := info_of(st)
@@ -74,10 +96,7 @@ run_maintenance :: proc(store: Store, ids: []string, now_ms, duration_ns: i64, c
 		case .Busy:
 			out.deferred_cache_count += 1
 		case:
-			out.failed_cache_count += 1
-			if len(failed) < 32 {
-				append(&failed, strings.clone(id))
-			}
+			record_failure(out, &failed, id)
 		}
 	}
 	out.failed_cache_ids = failed[:]
@@ -86,7 +105,7 @@ run_maintenance :: proc(store: Store, ids: []string, now_ms, duration_ns: i64, c
 }
 
 maintain :: proc(store: Store, ids: []string, now_ms, duration_ns: i64, clock := Clock{}, allocator := context.allocator) -> (result: Maintenance, err: Error) {
-	if len(ids) < 1 || len(ids) > policy.MAX_BATCH || duration_ns <= 0 || duration_ns > MAXIMUM_MAINTENANCE_NS || now_ms < 0 || len(store.root) == 0 {
+	if len(ids) < 1 || len(ids) > policy.MAX_BATCH || duration_ns <= 0 || duration_ns > MAXIMUM_MAINTENANCE_NS || now_ms < 0 || !valid_root(store.root) {
 		return {}, .Invalid
 	}
 	arena, scratch := start(store, allocator)

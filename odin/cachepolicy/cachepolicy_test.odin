@@ -90,6 +90,21 @@ revision_checks :: proc(t: ^testing.T) {
 	first := exchange_revision(1)
 	testing.expect_value(t, string(first[:]), "0000000000000000000000000000000000000000000000010000000000000000")
 	testing.expect(t, commit_allowed(false) && !commit_allowed(true))
+
+	issued, named := exchange_sequence("0000000000000000000000000000000000000000000001a20000000000000000")
+	testing.expect(t, named && issued == 0x1a2)
+	for other in ([]string {
+		"", // too short
+		"8265d0f3c9646c182a5012d7f60ea478b359debcca49a83592a6ca02d26cb8ea",
+		"0000000000000000000000000000000000000000000000010000000000000001",
+	}) {
+		_, found := exchange_sequence(other)
+		testing.expectf(t, !found, "named %q", other)
+	}
+	second := exchange_revision(2)
+	testing.expect(t, counter_covers(2, 2, string(second[:])) && counter_covers(0, 0, "a"))
+	testing.expect(t, !counter_covers(1, 0, string(second[:])), "an exchange revision ahead")
+	testing.expect(t, !counter_covers(2, 3, string(second[:])), "a rank ahead")
 }
 
 @(test)

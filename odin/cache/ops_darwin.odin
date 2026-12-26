@@ -6,7 +6,6 @@ package cache
 
 import policy "../cachepolicy"
 import "core:mem"
-import "core:slice"
 import "core:strings"
 
 @(private)
@@ -196,136 +195,6 @@ scratch_array :: proc(store: Store, $T: typeid, count: int, point: Fault) -> (ou
 	return made, true
 }
 
-// ---- reference snapshots
-
-@(private)
-References :: struct {
-	order:    []string, // composed keys in binary order
-	revision: map[string]string,
-}
-
-@(private)
-Node :: struct {
-	value: policy.Value,
-	depth: int,
-}
-
-@(private)
-collect_references :: proc(text, scope: string) -> (refs: References, err: Error) {
-	snapshot, ok := policy.parse(text)
-	if !ok || (snapshot.kind != .Object && snapshot.kind != .Array) {
-		return refs, .Invalid
-	}
-	wanted, wanted_ok := nfc(scope)
-	if !wanted_ok {
-		return refs, .Io
-	}
-	stack: [dynamic]Node
-	append(&stack, Node{snapshot, 0})
-	order: [dynamic]string
-	nodes := 0
-	for len(stack) > 0 {
-		node := pop(&stack)
-		nodes += 1
-		if node.depth > policy.MAX_REFERENCE_DEPTH || nodes > policy.MAX_NODES {
-			return refs, .Invalid
-		}
-		value := node.value
-		#partial switch value.kind {
-		case .Object:
-			key, has_key := policy.member(value, "key")
-			revision, has_revision := policy.member(value, "revision")
-			if !has_key || !has_revision {
-				for m in policy.sorted_members(value.members) {
-					append(&stack, Node{m.value, node.depth + 1})
-				}
-				continue
-			}
-			other, has_scope := policy.member(value, "scope")
-			if has_scope && other.kind == .String {
-				theirs, converted := nfc(other.text)
-				if !converted {
-					return refs, .Io
-				}
-				if theirs != wanted {
-					continue
-				}
-			}
-			if key.kind != .String || revision.kind != .String || !policy.valid_name(key.text, 1024) || !policy.valid_revision(revision.text) {
-				return refs, .Invalid
-			}
-			composed, converted := nfc(key.text)
-			if !converted {
-				return refs, .Io
-			}
-			if old, found := refs.revision[composed]; found {
-				if old != revision.text {
-					return refs, .Revision_Conflict
-				}
-				continue
-			}
-			refs.revision[composed] = revision.text
-			append(&order, composed)
-			if len(order) > policy.MAX_REFERENCES {
-				return refs, .Invalid
-			}
-		case .Array:
-			for item in value.items {
-				append(&stack, Node{item, node.depth + 1})
-			}
-		}
-	}
-	slice.sort(order[:])
-	refs.order = order[:]
-	return
-}
-
-@(private)
-reconcile_rows :: proc(db: rawptr, scope: string, refs: References, out: ^[dynamic]Lookup) -> Error {
-	for key in refs.order {
-		row := read_row(db, scope, key) or_return
-		if policy.check_revision(row.exists, row.revision, refs.revision[key], true) == .Conflict {
-			return .Revision_Conflict
-		}
-	}
-	Held :: struct {
-		key:     string,
-		protect: bool,
-	}
-	rows: [dynamic]Held
-	{
-		stmt := prepare(db, "SELECT key,protected FROM cache_entries WHERE cache_nfc(scope)=cache_nfc(?1) ORDER BY key", scope) or_return
-		defer finalize(stmt)
-		for {
-			found := step(stmt) or_return
-			if !found {
-				break
-			}
-			key := column_string(stmt, 0) or_return
-			flag := column_int(stmt, 1) or_return
-			append(&rows, Held{key, flag != 0})
-		}
-	}
-	for row in rows {
-		composed, converted := nfc(row.key)
-		if !converted {
-			return .Io
-		}
-		desired := composed in refs.revision
-		if desired != row.protect {
-			_ = execute(db, "UPDATE cache_entries SET protected=?3" + MATCH, scope, row.key, flag_value(desired)) or_return
-			append(out, Lookup{key = row.key, status = "protected" if desired else "released"})
-		}
-	}
-	for key in refs.order {
-		row := read_row(db, scope, key) or_return
-		if !row.exists {
-			append(out, Lookup{key = key, status = "missing", reason = "notFound"})
-		}
-	}
-	return .None
-}
-
 // ---- configure and prune
 
 @(private)
@@ -480,8 +349,7 @@ apply_put :: proc(db: rawptr, scope: string, prepared: []Prepared, now_ms: i64, 
 	}
 	expired_count := expire(db, limits, now_ms) or_return
 	if retained, ok := refs.?; ok {
-		released: [dynamic]Lookup
-		reconcile_rows(db, scope, retained, &released) or_return
+		reconcile_nested(db, scope, retained, out.arena) or_return
 	}
 	protected_batch: i64
 	for item in accepted {
@@ -798,7 +666,7 @@ apply_reconcile :: proc(db: rawptr, scope: string, refs: References, now_ms: i64
 	limits := read_policy(db) or_return
 	expired_count := expire(db, limits, now_ms) or_return
 	results: [dynamic]Lookup
-	reconcile_rows(db, scope, refs, &results) or_return
+	reconcile_rows(db, scope, refs, &results, out.arena) or_return
 	out.results = results[:]
 	out.stats = read_stats(db, limits, expired_count, 0) or_return
 	return bounded(out^, MAXIMUM_FRAME_BYTES)

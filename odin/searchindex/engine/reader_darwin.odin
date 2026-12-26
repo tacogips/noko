@@ -24,7 +24,7 @@ open_reader :: proc(dir: Dir, allocator := context.allocator) -> (r: ^Reader, f:
 	if f = dir_checked(dir); f != .None {return nil, f}
 	if f = lock_ok(dir.fd, LOCK_SH); f != .None {return nil, f}
 	defer si_flock(dir.fd, LOCK_UN)
-	head, hf := read_head(dir)
+	head, hf := read_head(dir, nil)
 	if hf != .None {return nil, hf}
 	if !head.exists {return nil, .Missing}
 	gfd, gf := open_gen(dir, head.file.generation)
@@ -33,7 +33,7 @@ open_reader :: proc(dir: Dir, allocator := context.allocator) -> (r: ^Reader, f:
 		posix.close(posix.FD(gfd))
 		return nil, f
 	}
-	m, vf := validate_generation(gfd, head.file.generation, head.file.manifest, allocator)
+	m, vf := validate_generation(gfd, head.file.generation, head.file.manifest, nil, allocator)
 	if vf != .None {
 		posix.close(posix.FD(gfd))
 		return nil, vf
@@ -84,7 +84,7 @@ reader_lookup :: proc(r: ^Reader, key: string) -> (fp: [32]u8, found: bool) {
 reader_verify :: proc(r: ^Reader) -> Failure {
 	refs := [Mode]File_Ref{.Literal = r.manifest.literal, .Word = r.manifest.word}
 	for mode in Mode {
-		sum, length, hf := hash_named(r.gen_fd, db_name(mode))
+		sum, length, hf := hash_named(r.gen_fd, db_name(mode), nil, .Validation_Close)
 		if hf != .None {return hf}
 		if length != refs[mode].length || sum != refs[mode].sha {return .Corrupt}
 	}
