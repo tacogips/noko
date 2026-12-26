@@ -463,20 +463,22 @@ def key(serial, step, wave=0, item=0, attempt=1, run=7):
     return identity + b"".join(v.to_bytes(n, "little") for v, n in fields)
 
 
-def image(*records, cause=0, version=None, frame_size=1088, identity=None, alter=None):
+def image(*records, cause=0, version=None, frame_size=1088, identity=None, alter=None,
+          budget=32, deadline=60000, stall=0):
     """A sealed journal written from the stored layout of odin/runstore. A
     record is (op, key): op 0 reserves the key, 1 dispatches it and 3 completes
     it successfully, closing the key itself or a third element. `cause` ends the
     last record. `version` is by default 5 when a key is in a wave and 4
     otherwise. `identity` is the header's alone, and `alter(index, body)` changes
-    a record before it is chained and sealed."""
+    a record before it is chained and sealed. `budget`, `deadline` and `stall`
+    are the header's, so every digest and the seal cover them."""
     bound = records[0][1][:72]
     if version is None:
         version = 5 if any(r[1][88:92] != bytes(4) for r in records) else 4
     header = b"NOKORUN1" + version.to_bytes(2, "little") + frame_size.to_bytes(2, "little")
     header += bound if identity is None else identity
     # The budget, then the start, deadline and stall times.
-    header += (32).to_bytes(4, "little") + bytes(8) + (60000).to_bytes(8, "little") + bytes(8)
+    header += budget.to_bytes(4, "little") + bytes(8) + deadline.to_bytes(8, "little") + stall.to_bytes(8, "little")
     previous = hashlib.sha256(header).digest()
     out = header + previous
     for index, (op, k, *closing) in enumerate(records):
@@ -536,6 +538,13 @@ def refused_images(records):
          "closure of another revision"),
         ("a success without output", image(*records, alter=at(2, 456, bytes(36))), "without its output"),
         ("a record after the end", image(*records, alter=at(1, 677, b"\x02")), "after the terminal one"),
+        ("no budget", image(*records, budget=0), "header budget"),
+        ("too large a budget", image(*records, budget=257), "header budget"),
+        ("no deadline", image(*records, deadline=0), "header deadline"),
+        ("too late a deadline", image(*records, deadline=86_399_001), "header deadline"),
+        ("a stall of a command run", image(*records, version=4, stall=1), "header stall"),
+        ("a stall of a dynamic run", image(*records, version=5, stall=1), "header stall"),
+        ("too long a stall", image(*records, version=1, stall=86_399_001), "header stall"),
     ]
 
 
@@ -748,6 +757,21 @@ def observation(scratch):
             (store / part / name).write_bytes(text)
         got = commands.observe_dispatched(SimpleNamespace(store=store), child, want, seconds=0)
         expect(got is ok, "observation %s: %r" % (what, got))
+    # The bounds themselves are a header the store opens: a plain run alone may
+    # have a stall time.
+    # A budget of one holds one ticket.
+    only = [(0, FIRST), (1, FIRST)]
+    for index, (what, data, want) in enumerate((
+            ("the smallest budget and deadline", image(*only, budget=1, deadline=1), {(7, 1, 0, 0, 0)}),
+            ("the largest budget and deadline", image(*alone, budget=256, deadline=86_399_000), one),
+            ("a plain run with the longest stall", image(*alone, version=1, stall=86_399_000), one),
+            ("a dynamic run without a stall", image(*alone, version=5), one))):
+        store = scratch / ("bound%d" % index)
+        for part, name, text in (("0000000000000007", "journal", data), ("h-0000000000000007", "binding", b"x")):
+            (store / part).mkdir(parents=True)
+            (store / part / name).write_bytes(text)
+        got = commands.observe_dispatched(SimpleNamespace(store=store), live, want, seconds=0)
+        expect(got is True, "observation at %s: %r" % (what, got))
     # A plain run has a version one header.
     store = scratch / "plain"
     for part, name, text in (("0000000000000007", "journal", image(*alone, version=1)),
@@ -866,7 +890,7 @@ held = [subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL 
 with open(os.path.join(root, "fake.pids"), "w") as out:
     out.write("%d %d" % (held[0].pid, held[1].pid))
 for name, text in markers.items():
-    path = os.path.join(root, name)
+    path = os.path.join(root, name.replace("LEADER", str(held[0].pid)))
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path + ".part", "w") as out:
         out.write(text.replace("LEADER", str(held[0].pid)).replace("CHILD", str(held[1].pid)))
@@ -898,7 +922,7 @@ def remaining_drivers(scratch):
     rows = [
         ("workflow cancel", calls, lambda w: calls.case_cancel("fake", w), {"pids": "LEADER CHILD LEADER"}, False),
         ("container stop", boxes, lambda w: boxes.case_stopping("fake", w, "cancel"),
-         {"bin/boxes/held": "LEADER"}, False),
+         {"bin/boxes/held": "LEADER", "bin/marks/released.LEADER": ""}, False),
         ("plugin drift", plugins, lambda w: plugins.case_drift_live("fake", w),
          {state + "wait/pids": "LEADER\n", state + "wait/started": ""}, False),
         ("plugin stop", plugins, lambda w: plugins.case_stopping("fake", w, "cancel"),
@@ -961,6 +985,371 @@ def remaining_drivers(scratch):
             else:
                 expect(isinstance(raised, subprocess.TimeoutExpired), "%s: the failure is %r" % (what, raised))
             harness.failures.clear()
+
+
+def plugin_pid_evidence(scratch):
+    """The plugin cases use a complete line of exactly the wanted pids, all below
+    their driver, and signal nothing for any other line."""
+    plugins = load("plugin_pid_lines", "tests/plugin_steps/check.py")
+    children = load("command_pid_children", "tests/command_steps/children.py")
+    scratch.mkdir(parents=True)
+    marker = scratch / "pids"
+    for text, count, want in (("41 42\n", 2, [41, 42]), ("41\n", 1, [41]),
+                              ("", 2, None), ("41 4", 2, None), ("41 junk", 2, None)):
+        marker.write_text(text)
+        got = plugins.written_pids(marker, count)
+        expect(got == want, "pid line %r of %d: %r" % (text, count, got))
+    expect(plugins.written_pids(scratch / "absent", 2) is None, "an absent marker is pending")
+    for what, text, count in (
+            ("junk after the pids", "41 42 junk\n", 2), ("a junk field", "41 junk\n", 2),
+            ("a second line", "41 42\n43\n", 2), ("a missing pid", "41\n", 2), ("an extra pid", "41 42 43\n", 2),
+            ("two pids for one", "41 42\n", 1), ("an empty line", "\n", 1), ("a double space", "41  42\n", 2),
+            ("a duplicate", "41 41\n", 2), ("zero", "0 42\n", 2), ("one", "1 42\n", 2),
+            ("a negative pid", "-41 42\n", 2), ("a signed pid", "+41 42\n", 2),
+            ("too large a pid", "2147483648 42\n", 2), ("another digit", "\u0664\u0661 42\n", 2)):
+        marker.write_text(text, encoding="utf-8")
+        try:
+            got = plugins.written_pids(marker, count)
+        except RuntimeError:
+            continue
+        expect(False, "%s is used: %r" % (what, got))
+    # One read per poll, until the line is complete.
+    reads = []
+    lines = iter(("", "41 4", "41 42\n"))
+
+    def read_text():
+        reads.append(next(lines))
+        return reads[-1]
+
+    real_below = plugins.below
+    plugins.below = lambda root, pids: True
+    try:
+        got = plugins.pids_in(SimpleNamespace(read_text=read_text), 2, 40)
+    finally:
+        plugins.below = real_below
+    expect(got == [41, 42] and len(reads) == 3, "an incomplete then complete line: %r after %d" % (got, len(reads)))
+
+    harness, real_popen, real_kill = plugins.cs, subprocess.Popen, os.kill
+    harness.reap = lambda child: children.reap(child, grace=1)
+    with contextlib.ExitStack() as owned:
+        other = real_popen(SLEEPER, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        owned.callback(finish, children, other)
+        cases = [("plugin stop", lambda w: plugins.case_stopping("fake", w, "cancel")),
+                 ("lost guard", lambda w: plugins.case_guard_killed("fake", w))]
+        texts = [("junk", "LEADER junk\n"), ("one of two", "LEADER\n"),
+                 ("an unrelated program", "LEADER %d\n" % other.pid)]
+        for index, ((name, case), (kind, text)) in enumerate((c, t) for c in cases for t in texts):
+            what = "%s, %s" % (name, kind)
+            where = scratch / str(index)
+            where.mkdir()
+            written = {"home/.noko/plugins/state/demo/pids": text}
+            harness.Home.argv = lambda home, verb, args, written=written: [
+                sys.executable, "-B", "-c", MARKING_DRIVER, str(home.root), json.dumps(written), "0"]
+            harness.failures.clear()
+            started, signalled, raised = [], [], None
+
+            def keep(argv, *args, **keywords):
+                child = real_popen(argv, *args, **keywords)
+                if MARKING_DRIVER in argv:
+                    owned.callback(finish, children, child)
+                    started.append(child)
+                return child
+
+            def kill(pid, number):
+                if number:
+                    signalled.append(pid)
+                real_kill(pid, number)
+
+            subprocess.Popen, os.kill = keep, kill
+            try:
+                case(where)
+            except RuntimeError as error:
+                raised = error
+            finally:
+                subprocess.Popen, os.kill = real_popen, real_kill
+            expect(raised is not None and str(raised).startswith(("not ", "a pid ")),
+                   "%s: the failure is %r" % (what, raised))
+            expect(len(started) == 1 and started[0].returncode is not None, what + ": the driver survives")
+            expect(set(signalled) <= {c.pid for c in started}, "%s: signalled %r" % (what, signalled))
+            expect(other.poll() is None, what + ": the unrelated program was stopped")
+            harness.failures.clear()
+
+
+# The options the engine fixture takes, written here and not read from it.
+ENGINE_RUN = ["--rm", "--pull=never", "--read-only", "--privileged=false", "--cap-drop=ALL",
+              "--security-opt=no-new-privileges", "--no-healthcheck", "--restart=no", "--log-driver=none",
+              "--interactive", "--network=none", "--tmpfs=/tmp:rw,nosuid,nodev,mode=1777", "--label=noko.run=7",
+              "--cpus=1", "--memory=64m", "--memory-swap=64m", "--pids-limit=16", "--env-file=/dev/fd/3"]
+APPEND = str(ROOT / "tests" / "command_steps" / "failing_append.py")
+
+
+def engine_call(h, args, append=None, log=None):
+    """One client of the engine fixture, with descriptor 3 as the product gives
+    it. `append` is the mode of its ledger's append."""
+    config, empty = h.root / "config", h.root / "no-variables"
+    config.mkdir(mode=0o700, exist_ok=True)
+    empty.write_text("")
+    wrapper = [] if append is None else [sys.executable, "-IB", APPEND, append, "calls.jsonl", str(log)]
+    argv = ["/bin/sh", "-c", 'exec 3<"$0"; exec "$@"', str(empty), *wrapper, str(h.engine),
+            "--host=unix:///private/fake.sock", "--config=%s" % config, *args]
+    return subprocess.run(argv, env={}, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+
+
+def engine_run(name, action):
+    return ["run", *ENGINE_RUN, "--name=" + name, "--entrypoint=" + action, "--", "sha256:" + "a" * 64]
+
+
+def marked(h, kind, seconds=60):
+    """The pids of the guests that wrote a `kind` mark, once there is one."""
+    end = time.monotonic() + seconds
+    while True:
+        found = [int(p.suffix[1:]) for p in (h.bin / "marks").glob(kind + ".*")]
+        if found or time.monotonic() > end:
+            return found
+        time.sleep(0.02)
+
+
+CUT_SECONDS = 30
+
+
+def cut_guest(h):
+    """The pid the case's box names, or None: no box, or nothing published."""
+    try:
+        text = (h.bin / "boxes" / "noko-cut").read_text()
+    except FileNotFoundError:
+        return None
+    return int(text) if text.isascii() and text.isdigit() and int(text) > 0 else None
+
+
+def engine_cut(commands, h, behavior, blocked, observe=marked, judged=None, call=engine_call):
+    """One cut of a client. Returns (setup, cleanup, named, retired): what the
+    case found wrong, what its teardown found wrong, the guest its box named and
+    the guests seen to end. Nothing is signalled here. A guest seen to end is
+    never probed again, as its pid may belong to another process."""
+    setup, cleanup, guests, retired = [], [], set(), set()
+    named = None
+
+    def require(condition, what):
+        if not condition:
+            setup.append(what)
+
+    def exited(pid):
+        if pid not in retired and ended(commands, [pid], CUT_SECONDS):
+            retired.add(pid)
+        return pid in retired
+
+    try:
+        h.behave(run=behavior)
+        if blocked:
+            # The box cannot be replaced by a folder's name.
+            (h.bin / "noko-cut.pending").mkdir()
+        done = call(h, engine_run("noko-cut", "stubborn"))
+        # Saved before a removal can erase the box.
+        named = cut_guest(h)
+        if named is not None:
+            guests.add(named)
+        started = observe(h, "started")
+        guests.update(started)
+        if len(started) != 1 or named not in (None, started[0]):
+            raise RuntimeError("%d guests %r, box %r: %r" % (len(started), started, named, done.stderr[-300:]))
+        guest_pid = started[0]
+        box = h.bin / "boxes" / "noko-cut"
+        if behavior == "cut_release":
+            # The removal client signals whatever group has the box's pid, so
+            # each of these ends the case before there is one.
+            if done.returncode != -signal.SIGKILL:
+                raise RuntimeError("the client ends %r" % done.returncode)
+            if named != guest_pid:
+                raise RuntimeError("the box does not name the guest")
+            if observe(h, "released") != [guest_pid]:
+                raise RuntimeError("the guest is not released")
+            time.sleep(0.5)
+            # Read from the folder: Box.guests would probe the pid and forget
+            # that it was gone.
+            listed = [p.name for p in (h.bin / "boxes").iterdir()]
+            if listed != [box.name] or cut_guest(h) != guest_pid:
+                raise RuntimeError("the guest is not the one listed: %r" % listed)
+            if not commands.alive(guest_pid):
+                retired.add(guest_pid)
+                raise RuntimeError("the listed guest ends with its client")
+            removed = call(h, ["rm", "--force", "--volumes", "--", "noko-cut"])
+            require(removed.returncode == 0 and exited(guest_pid) and not box.exists(), "the removal does not end it")
+            removals = [c["argv"][-2:] for c in h.calls() if c["verb"] == "rm"]
+            require(removals == [["--", "noko-cut"]], "removals %r" % removals)
+        else:
+            require(exited(guest_pid), "the guest waits for a client")
+            require(not list((h.bin / "marks").glob("released.*")) and done.returncode != 0,
+                    "something ran, or the client succeeded: %r" % done.returncode)
+            if blocked:
+                require(not box.exists(), "the box stays")
+            else:
+                require(done.returncode == -signal.SIGKILL and box.read_text() == "0", "the box is named")
+        if judged is not None:
+            judged()
+    except Exception as error:
+        setup.append(repr(error))
+    finally:
+        # Every early exit ends here. The stop file ends a stubborn guest, even
+        # one that has not started its action yet.
+        try:
+            (h.bin / "stop").write_text("")
+            last = cut_guest(h)
+            if last is not None:
+                named = last if named is None else named
+                guests.add(last)
+            for pid in sorted(guests - retired):
+                if not exited(pid):
+                    cleanup.append("guest %d survives the stop" % pid)
+        except Exception as error:
+            cleanup.append(repr(error))
+    return setup, cleanup, named, retired
+
+
+def engine_cuts(scratch):
+    """A guest runs only once its box names it. A client that ends before that
+    ends it; a client that ends later leaves it listed until a removal."""
+    boxes = load("container_cuts", "tests/container_steps/check.py")
+    commands = boxes.cs
+    scratch.mkdir(parents=True)
+    rows = (("a cut before publication", "cut_publish", False),
+            ("a failed publication", "normal", True),
+            ("a cut after release", "cut_release", False))
+    for what, behavior, blocked in rows:
+        setup, cleanup, _, _ = engine_cut(commands, boxes.Box("fake", scratch, "cut"), behavior, blocked)
+        expect(not setup, "%s: %r" % (what, setup))
+        expect(not cleanup, "%s, teardown: %r" % (what, cleanup))
+
+    # A case whose setup fails still ends the guest its box names.
+    for what, failure in (("no started mark", None), ("a failing mark reader", "injected mark failure")):
+        h = boxes.Box("fake", scratch, "cut")
+        seen = []
+
+        def observe(box, kind, failure=failure):
+            seen.append(cut_guest(box))
+            if failure is not None:
+                raise RuntimeError(failure)
+            return []
+
+        setup, cleanup, named, retired = engine_cut(commands, h, "cut_release", False, observe=observe)
+        expect(len(seen) == 1 and seen[0] is not None and seen[0] == named, "%s: no guest was published" % what)
+        wanted = "0 guests" if failure is None else failure
+        expect(len(setup) == 1 and wanted in setup[0], "%s: the failure is %r" % (what, setup))
+        expect(not cleanup and named in retired, "%s, teardown: %r" % (what, cleanup))
+
+    # No removal is asked for a guest that is seen to be gone, or without its
+    # release. No guest runs here: both clients and every probe are stand-ins.
+    pid = 424242
+    for what, marks, wanted in (
+            ("a guest gone before its removal", [pid], "the listed guest ends with its client"),
+            ("a guest without its release", [], "the guest is not released")):
+        probed, requests = [], []
+
+        def probe(asked, probed=probed):
+            probed.append(asked)
+            return False
+
+        def client(box, args, requests=requests):
+            requests.append(args[0])
+            if args[0] == "run":
+                (box.bin / "boxes").mkdir(exist_ok=True)
+                (box.bin / "boxes" / "noko-cut").write_text(str(pid))
+            return SimpleNamespace(returncode=-signal.SIGKILL, stderr=b"")
+
+        def observe(box, kind, marks=marks):
+            return [pid] if kind == "started" else marks
+
+        setup, cleanup, named, retired = engine_cut(SimpleNamespace(alive=probe), boxes.Box("fake", scratch, "cut"),
+                                                    "cut_release", False, observe=observe, call=client)
+        expect(setup == [repr(RuntimeError(wanted))], "%s: the failure is %r" % (what, setup))
+        expect(not cleanup and named == pid and retired == {pid}, "%s, teardown: %r %r" % (what, cleanup, retired))
+        # One probe either way: before the removal, or in the teardown.
+        expect(probed == [pid] and requests == ["run"], "%s: probed %r, asked %r" % (what, probed, requests))
+
+    # The pid of an ended guest may be another process's: one probe says so, and
+    # no probe and no signal follows, also after a failing assertion.
+    for what, behavior, blocked in (rows[0], rows[2]):
+        gone, probed, signalled = set(), [], []
+        real_alive, real_kill, real_killpg = commands.alive, os.kill, os.killpg
+
+        def alive(pid):
+            if pid in gone:
+                probed.append(pid)
+                return True
+            if real_alive(pid):
+                return True
+            gone.add(pid)
+            return False
+
+        def kill(pid, number):
+            if number:
+                signalled.append(pid)
+            real_kill(pid, number)
+
+        def killpg(pid, number):
+            signalled.append(pid)
+            real_killpg(pid, number)
+
+        def judged():
+            raise RuntimeError("a later assertion")
+
+        h = boxes.Box("fake", scratch, "cut")
+        commands.alive, os.kill, os.killpg = alive, kill, killpg
+        try:
+            setup, cleanup, _, retired = engine_cut(commands, h, behavior, blocked, judged=judged)
+        finally:
+            commands.alive, os.kill, os.killpg = real_alive, real_kill, real_killpg
+        expect(setup == [repr(RuntimeError("a later assertion"))], "%s, reused pid: %r" % (what, setup))
+        expect(not cleanup and len(gone) == 1 and retired == gone, "%s, reused pid: %r %r" % (what, cleanup, gone))
+        expect(not probed and not signalled, "%s: probed %r, signalled %r" % (what, probed, signalled))
+
+
+def fixture_ledgers(scratch):
+    """A fixture appends one whole line and closes once. A failed or short
+    append is not finished later and nothing follows it."""
+    boxes = load("container_ledgers", "tests/container_steps/check.py")
+    combinations = load("combination_ledgers", "tests/step_combinations/check.py")
+    scratch.mkdir(parents=True)
+    for mode in ("zero", "short", "raise"):
+        h = boxes.Box("fake", scratch, mode)
+        log = h.root / "appends"
+        done = engine_call(h, engine_run("noko-append", "say"), mode, log)
+        expect(done.returncode != 0 and done.stdout == b"" and log.read_text() == "write\nclose\n",
+               "engine %s: %r %r" % (mode, done.returncode, done.stderr[-300:]))
+        expect(not list((h.bin / "boxes").iterdir()) and not list((h.bin / "marks").iterdir()),
+               "engine %s: a guest follows a failed append" % mode)
+    h = boxes.Box("fake", scratch, "whole")
+    log = h.root / "appends"
+    done = engine_call(h, ["info", "--format", boxes.INFO_FORMAT], "none", log)
+    data = (h.bin / "calls.jsonl").read_bytes()
+    row = json.loads(data)
+    expect(done.returncode == 0 and log.read_text() == "write\nclose\n" and row["verb"] == "info" and
+           data == (json.dumps(row) + "\n").encode(), "engine: one whole line %r" % data)
+
+    prompt = b"synthetic prompt"
+    for mode in ("zero", "short", "raise", "none"):
+        where = scratch / ("agent-" + mode)
+        where.mkdir()
+        ledger, log, script = where / "agent.log", where / "appends", where / "claude.py"
+        script.write_text(combinations.FAKE_AGENT.replace("__LEDGER__", str(ledger)))
+        done = subprocess.run([sys.executable, "-IB", APPEND, mode, "agent.log", str(log), str(script),
+                               "--model", "fixture-model"], input=prompt, capture_output=True, timeout=120)
+        expect(log.read_text() == "write\nclose\n", "agent %s: %r" % (mode, log.read_text()))
+        if mode == "none":
+            expect(done.returncode == 0 and done.stdout and ledger.read_bytes() == b'{"bytes": %d}\n' % len(prompt),
+                   "agent: one whole line and a reply %r" % done.stderr[-300:])
+        else:
+            expect(done.returncode != 0 and done.stdout == b"", "agent %s: it replies %r" % (mode, done.stdout))
+
+    # A record that cannot be encoded opens no ledger at all.
+    where = scratch / "agent-encode"
+    where.mkdir()
+    ledger, log, script = where / "agent.log", where / "appends", where / "claude.py"
+    script.write_text(combinations.FAKE_AGENT.replace("__LEDGER__", str(ledger)))
+    done = subprocess.run([sys.executable, "-IB", APPEND, "encode", "agent.log", str(log), str(script),
+                           "--model", "fixture-model"], input=prompt, capture_output=True, timeout=120)
+    expect(log.exists() and log.read_text() == "encode\n" and b"injected encoding failure" in done.stderr,
+           "agent encode: %r" % done.stderr[-300:])
+    expect(done.returncode != 0 and done.stdout == b"" and not ledger.exists(), "agent encode: it goes on")
 
 
 class Meter:
@@ -1165,6 +1554,96 @@ def pooled_sites(scratch):
             ("plugin_jobs", "plugin_steps", 17, "case_value", "case_limits", "case_failures")):
         pooled_cases(scratch, name, "tests/%s/check.py" % part, count, first, second, third)
         pooled_controls(scratch / part, part)
+    pooled_combinations(scratch / "combinations")
+
+
+def pooled_combinations(scratch):
+    """The pair and tree jobs of all step kinds in one plan, and its fourteen
+    controls, under the same job budget."""
+    module = load("combination_jobs", "tests/step_combinations/check.py")
+    mutations = load("combination_mutation_jobs", "tests/step_combinations/mutations.py")
+    pairs = list(module.CASES)
+    trees = list(module.TREE_CASES)
+    push = [p for p in pairs if "push" in p]
+    expect(len(pairs) == 45 and len(set(pairs)) == 45 and len(trees) == 9 and len(push) == 9,
+           "45 pairs, 9 of them with a push, and 9 call trees")
+    for what, run, want in (
+            ("process", lambda: module.process("driver", scratch),
+             [(p, True) for p in pairs] + [(name, None) for name in trees]),
+            ("noko", lambda: module.noko_pairs("noko", scratch), [(p, False) for p in pairs if p not in push])):
+        meter, later, failing = Meter(), threading.Event(), [False]
+
+        def pair_case(binary, where, pair, cuts):
+            if not failing[0]:
+                meter.run((pair, cuts))
+            elif pair == want[0][0]:
+                # The third job starts on the other worker once the second is done.
+                expect(later.wait(60), "combinations: the third job never started")
+                module.expect(False, "first one")
+                module.expect(True, "held")
+                module.expect(False, "first two")
+                raise KeyError(pair)
+            elif pair == want[1][0]:
+                module.expect(False, "second one")
+                module.expect(True, "held")
+            elif pair == want[2][0]:
+                later.set()
+
+        module.pair_case = pair_case
+        for name in trees:
+            module.TREE_CASES[name] = lambda binary, where, name=name: failing[0] or meter.run((name, None))
+        module.cs.failures.clear()
+        run()
+        meter.judge("combinations " + what, len(want))
+        expect(sorted(map(repr, meter.seen)) == sorted(map(repr, want)), "combinations %s: every job once" % what)
+        expect(len(want) == (54 if what == "process" else 36), "combinations %s: %d jobs" % (what, len(want)))
+        expect(not module.cs.failures, "combinations %s: %r" % (what, module.cs.failures[:2]))
+        failing[0] = True
+        # process() checks the number of pairs before its jobs.
+        got = ordered(module.cs, "combinations " + what, run, 7 if what == "process" else 6)
+        label = "+".join(want[0][0])
+        expect(len(got) == 4 and got[:2] == ["first one", "first two"] and got[2].startswith(label + " raised ")
+               and got[3] == "second one", "combinations %s: failures in input order: %r" % (what, [f[:40] for f in got]))
+
+    names = [c[0] for c in mutations.CONTROLS]
+    expect([n.split()[0] for n in names] == ["U%d" % i for i in range(1, 15)], "U1 to U14 once each: %r" % names)
+    mutations.cm.claim_work = Path
+
+    def stage(work, name):
+        copy = work / name
+        copy.mkdir(parents=True)
+        (copy / "f").write_text("old\n")
+        return copy
+
+    mutations.stage = stage
+    for mode, survivors in (("caught", ()), ("survivor", ("U2", "U3"))):
+        meter = Meter()
+
+        def check_of(name, meter=meter, survivors=survivors):
+            def check(copy):
+                edited = (copy / "f").read_text() == "new\n"
+                if not edited:
+                    meter.run(name)
+                # The earlier control ends after the later one.
+                if edited and name.split()[0] == "U2":
+                    time.sleep(0.2)
+                return (1, "reason") if edited and name.split()[0] not in survivors else (0, "")
+            return check
+
+        mutations.CONTROLS = [(name, "f", "old", "new", check_of(name), "reason") for name in names]
+        argv, code, output = sys.argv, None, io.StringIO()
+        sys.argv = ["mutations.py", str(scratch / mode)]
+        try:
+            with contextlib.redirect_stdout(output):
+                mutations.main()
+        except SystemExit as error:
+            code = error.code
+        finally:
+            sys.argv = argv
+        what = "combination mutations, " + mode
+        meter.judge(what, 14)
+        failed = [line.split()[1] for line in output.getvalue().splitlines() if line.startswith("FAIL ")]
+        expect(code == (1 if survivors else 0) and failed == list(survivors), "%s: exit %r, %r" % (what, code, failed))
 
 
 # The checks that run their cases through the shared job budget.
@@ -1174,7 +1653,8 @@ POOLED = ["tests/command_steps/check.py", "tests/git_steps/check.py", "tests/git
           "tests/dynamic_fanout/check.py", "tests/dynamic_fanout/mutations.py",
           "tests/workflow_calls/check.py", "tests/workflow_calls/mutations.py",
           "tests/container_steps/check.py", "tests/container_steps/mutations.py",
-          "tests/plugin_steps/check.py", "tests/plugin_steps/mutations.py"]
+          "tests/plugin_steps/check.py", "tests/plugin_steps/mutations.py",
+          "tests/step_combinations/check.py", "tests/step_combinations/mutations.py"]
 
 
 def jobs():
@@ -1246,6 +1726,9 @@ def main():
     observation(scratch / "observed")
     cancelled_drivers(scratch / "cancelled")
     remaining_drivers(scratch / "drivers")
+    plugin_pid_evidence(scratch / "pids")
+    engine_cuts(scratch / "engine")
+    fixture_ledgers(scratch / "ledgers")
     (scratch / "jobs" / "pure").mkdir(parents=True)
     pooled_sites(scratch / "jobs")
     for failure in FAILURES:

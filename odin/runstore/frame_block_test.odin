@@ -23,6 +23,7 @@ Disk :: struct {
 	interrupt:    bool, // every other call is EINTR
 	calls:        int,
 	broken_at:    int, // reading this offset of the source fails with EIO; 0 is none
+	seal_spared:  bool, // the seal stays readable behind broken_at
 }
 
 @(private = "file", thread_local) disk: Disk
@@ -43,7 +44,7 @@ disk_transfer :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bo
 		copy(disk.images[fd][at:at+n], data[:n])
 		return n, false
 	}
-	if fd == 0 && disk.broken_at != 0 {
+	if fd == 0 && disk.broken_at != 0 && !(disk.seal_spared && at >= disk.size-SEAL_BYTES) {
 		if at >= disk.broken_at {return -1, false}
 		n = min(n, disk.broken_at-at)
 	}
@@ -292,5 +293,90 @@ a_carried_pin_refuses_another_wave :: proc(t: ^testing.T) {
 		next := win_dispatch(h, 4, win_key(h, 3, WIN_WORKER, row.wave, 1, 4))
 		_, got := stage_append(0, 1, u64(len(image)), summary, next, disk_transfer, scanned = Scanned{header, pin})
 		testing.expectf(t, got == row.want, "wave %d: %v", row.wave, got)
+	}
+}
+
+@(private = "file")
+Seen :: struct {calls: u64, ordered: bool}
+
+@(private = "file")
+see_revision :: proc(ctx: rawptr, revision: u64, digest: Digest, record: ^rs.Record) {
+	seen := cast(^Seen)ctx
+	// Revisions 2 and up, one call each, and no record in a recheck.
+	seen.ordered &&= revision == seen.calls+2 && record == nil
+	seen.calls += 1
+}
+
+// A recheck that nothing samples between frames reads them 32 at a time; with a
+// cancel callback or an observer it stays at 16. Every frame is checked either
+// way.
+@(test)
+a_recheck_reads_wide_blocks_only_when_nothing_samples_it :: proc(t: ^testing.T) {
+	for frames in ([?]int{0, 1, 16, 17, 31, 32, 33}) {
+		_, size := load(frames)
+		header, summary, scanned := validate_stream_prefixes_checked(0, u64(size), 0, {}, 0, nil, 0, nil, disk_transfer)
+		if !testing.expectf(t, scanned == .None, "%d frames: %v", frames, scanned) {return}
+		final: string
+		if frames > 0 {
+			final = string(disk.images[0][HEADER_BYTES+(frames-1)*FRAME_BYTES:HEADER_BYTES+frames*FRAME_BYTES])
+		}
+		last: [FRAME_BYTES]u8
+		disk.reads, frame_checks = 0, 0
+		reason := recheck_stream(0, u64(size), 0, {}, header, summary, disk_transfer, last = &last)
+		testing.expectf(t, reason == .None, "%d frames: %v", frames, reason)
+		testing.expect_value(t, disk.reads, (frames+31)/32)
+		testing.expect_value(t, frame_checks, frames)
+		testing.expectf(t, frames == 0 || string(last[:]) == final, "%d frames: the last frame", frames)
+
+		probe := Cancel_Fixture{}
+		last = {}
+		disk.reads, frame_checks = 0, 0
+		reason = recheck_stream(0, u64(size), 0, {}, header, summary, disk_transfer, cancel_fixture, &probe, last = &last)
+		testing.expectf(t, reason == .None, "%d frames cancellable: %v", frames, reason)
+		testing.expect_value(t, disk.reads, (frames+15)/16)
+		testing.expect_value(t, frame_checks, frames)
+		// Before the header, before every frame and after the last one.
+		testing.expect_value(t, probe.calls, frames+2)
+		testing.expectf(t, frames == 0 || string(last[:]) == final, "%d frames: the last frame", frames)
+
+		seen := Seen{ordered = true}
+		disk.reads = 0
+		reason = recheck_stream(0, u64(size), 0, {}, header, summary, disk_transfer, observe = see_revision, observe_ctx = &seen)
+		testing.expectf(t, reason == .None && seen.ordered && seen.calls == u64(frames), "%d frames observed: %v %v", frames, reason, seen)
+		testing.expect_value(t, disk.reads, (frames+15)/16)
+
+		// Short and interrupted transfers give the same frames.
+		disk.step, disk.interrupt = 777, true
+		last = {}
+		frame_checks = 0
+		reason = recheck_stream(0, u64(size), 0, {}, header, summary, disk_transfer, last = &last)
+		testing.expectf(t, reason == .None && frame_checks == frames, "%d frames short: %v", frames, reason)
+		testing.expectf(t, frames == 0 || string(last[:]) == final, "%d frames: the last frame", frames)
+	}
+}
+
+// A defect before a failed transfer wins within a wide block too; one behind it
+// is never reached.
+@(test)
+a_wide_recheck_keeps_the_order_of_its_failures :: proc(t: ^testing.T) {
+	frames :: 33
+	frame_at :: proc(i: int) -> int {return HEADER_BYTES+i*FRAME_BYTES}
+	Row :: struct {corrupt, broken: int, want: Reason, checks: int}
+	rows := [?]Row{
+		{corrupt = frame_at(2)+20, broken = frame_at(20)+100, want = .Corrupt, checks = 3},
+		{corrupt = frame_at(25)+20, broken = frame_at(20)+100, want = .IO, checks = 20},
+		{broken = frame_at(32)+100, want = .IO, checks = 32},
+		{corrupt = frame_at(32)+20, want = .Corrupt, checks = 33},
+	}
+	for row, i in rows {
+		_, size := load(frames)
+		header, summary, scanned := validate_stream_prefixes_checked(0, u64(size), 0, {}, 0, nil, 0, nil, disk_transfer)
+		if !testing.expect_value(t, scanned, Reason.None) {return}
+		if row.corrupt != 0 {disk.images[0][row.corrupt] ~= 1}
+		disk.broken_at, disk.seal_spared = row.broken, true
+		frame_checks = 0
+		reason := recheck_stream(0, u64(size), 0, {}, header, summary, disk_transfer)
+		testing.expectf(t, reason == row.want, "row %d: %v", i, reason)
+		testing.expectf(t, frame_checks == row.checks, "row %d: %d frames checked", i, frame_checks)
 	}
 }

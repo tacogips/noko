@@ -24,7 +24,6 @@ import sys
 import tempfile
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -52,7 +51,8 @@ TIMEOUT = cs.TIMEOUT
 
 BASE_COMMIT = "250cdd2a7774e151422d01436dc38dd15492e17e"
 RUN_DIR = "h-0000000000000007"
-MODEL, OTHER_MODEL = "claude-sonnet-5-6", "claude-opus-5-6"
+# Names no provider has. The grant compares them and the fake agent echoes them.
+MODEL, OTHER_MODEL = "fixture-model-sealed", "fixture-model-alternate"
 CUT = {"RH_CRASH_POINT": "after_dispatch:1"}
 INPUT = gitc.compact({"message": "Fix", "files": ["a.txt"]})
 OTHER_ENDPOINT = {"DOCKER_HOST": "unix:///private/other.sock"}
@@ -65,9 +65,14 @@ LAUNCHES = {"agent", "command", "plugin", "container"}
 FAKE_AGENT = r'''
 import json, os, sys
 raw = sys.stdin.buffer.read()
+line = (json.dumps({"bytes": len(raw)}) + "\n").encode()
 fd = os.open("__LEDGER__", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-os.write(fd, (json.dumps({"bytes": len(raw)}) + "\n").encode())
-os.close(fd)
+try:
+    # One append holds one line, and a start without its whole line never replies.
+    if os.write(fd, line) != len(line):
+        raise OSError("short append to the agent ledger")
+finally:
+    os.close(fd)
 args = sys.argv
 model = args[args.index("--model") + 1] if "--model" in args[:-1] else "none"
 echo = {"permissionMode": args[args.index("--permission-mode") + 1]} if "--permission-mode" in args[:-1] else {}
@@ -98,6 +103,25 @@ def private_base():
 
 def literal(identity, text):
     return {"id": identity, "kind": "literal", "text": text}
+
+
+def agent_starts(ledger):
+    """How many starts the fake agent's ledger records. Anything but whole
+    records is a failure of the fixture: it is never counted, and never read as
+    no start."""
+    if not ledger.exists():
+        return 0
+    rows = ledger.read_bytes().split(b"\n")
+    if rows.pop() != b"" or not rows:
+        raise RuntimeError("an unfinished agent record in %s" % ledger)
+    for line in rows:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            row = None
+        if not (type(row) is dict and set(row) == {"bytes"} and type(row["bytes"]) is int and row["bytes"] >= 0):
+            raise RuntimeError("not an agent record in %s: %r" % (ledger, line[:200]))
+    return len(rows)
 
 
 def call(identity, callee):
@@ -236,7 +260,7 @@ class Env(cont.Box):
 
         commits = len(self.repo.tokens())
         pushed = self.repo.tip("main", cwd=self.remote) != self.base_tip
-        return {"agent": lines(self.ledger), "command": len(self.starts()),
+        return {"agent": agent_starts(self.ledger), "command": len(self.starts()),
                 "records": int(any(self.state.iterdir())),
                 "plugin": lines(plug.store_of(self.user) / "state" / "demo" / "marks"), "container": len(self.runs()),
                 "git": commits, "push": int(pushed and self.repo.tip("main", cwd=self.remote) == self.repo.tip())}
@@ -576,15 +600,13 @@ def process(binary, scratch):
     jobs = [("+".join(pair), lambda p=pair: pair_case(binary, scratch, p, True)) for pair in CASES]
     jobs += [(name, lambda c=case: c(binary, scratch)) for name, case in TREE_CASES.items()]
     expect(len(CASES) == 45, "every unordered pair of ten rows")
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(lambda job: guarded(*job), jobs))
+    cs.collected_jobs(lambda job: guarded(*job), jobs)
 
 
 def noko_pairs(noko, scratch):
     # A push goes to a local directory, which only the check driver accepts.
     pairs = [p for p in CASES if "push" not in p]
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(lambda p: guarded("+".join(p), lambda: pair_case(noko, scratch, p, False)), pairs))
+    cs.collected_jobs(lambda p: guarded("+".join(p), lambda: pair_case(noko, scratch, p, False)), pairs)
 
 
 # ---------------------------------------------------------------- records
@@ -611,15 +633,36 @@ def records(driver, scratch):
         env.close(name)
 
 
-def pure():
+def pure(scratch):
     expect(V.samples() == [], "the encoder gives the literal values %r" % V.samples())
     expect(len(V.TABLE) == 29, "every row of the table")
+    expect(MODEL != OTHER_MODEL and MODEL.startswith("fixture-") and OTHER_MODEL.startswith("fixture-"),
+           "two synthetic selections")
+    ledger = Path(tempfile.mkdtemp(prefix="ledger.", dir=scratch)) / "agent.log"
+    expect(agent_starts(ledger) == 0, "an absent ledger holds no start")
+    record = b'{"bytes": 0}\n'
+    for count, data in ((1, record), (2, record + b'{"bytes": 41}\n')):
+        ledger.write_bytes(data)
+        expect(agent_starts(ledger) == count, "%d agent records" % count)
+    for what, data in (("an empty ledger", b""), ("a prefix", b'{"bytes": 1'),
+                       ("a record without its newline", record[:-1]), ("a second prefix", record + b'{"by'),
+                       ("a malformed second row", record + b"x\n"), ("an empty row", record + b"\n"),
+                       ("another record", b'{"pid": 1}\n'), ("a negative count", b'{"bytes": -1}\n'),
+                       ("a count that is no integer", b'{"bytes": 1.0}\n'), ("a boolean", b'{"bytes": true}\n')):
+        ledger.write_bytes(data)
+        try:
+            agent_starts(ledger)
+        except RuntimeError:
+            continue
+        expect(False, what + " is counted")
 
 
 def main():
     args = sys.argv[1:]
     if args[:1] == ["pure"] and len(args) == 2:
-        pure()
+        scratch = Path(args[1]).resolve()
+        scratch.mkdir(parents=True, exist_ok=True)
+        pure(scratch)
     elif args[:1] == ["case"] and len(args) == 4:
         binary, scratch = str(Path(args[2]).resolve()), Path(args[3]).resolve()
         scratch.mkdir(parents=True, exist_ok=True)

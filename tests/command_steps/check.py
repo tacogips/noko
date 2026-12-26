@@ -913,12 +913,24 @@ def journal_decoder():
 HEADER_VERSIONS = (1, 4, 5)
 
 
+# The header bounds of odin/runstate/admission.odin header_valid.
+HEADER_MAX_BUDGET, HEADER_MAX_TIME_MS = 256, 86_399_000
+
+
 def bound_records(journal, image):
     """The identity one whole sealed journal's header declares and its records.
     Raises journal.Bad for an image the store would not open. The layout is that
     of odin/runstore/codec.odin."""
     records = journal.decode(image)
-    journal.need(int.from_bytes(image[8:10], "little") in HEADER_VERSIONS, "header version")
+    version = int.from_bytes(image[8:10], "little")
+    budget = int.from_bytes(image[84:88], "little")
+    deadline = int.from_bytes(image[96:104], "little")
+    stall = int.from_bytes(image[104:112], "little")
+    journal.need(version in HEADER_VERSIONS, "header version")
+    journal.need(1 <= budget <= HEADER_MAX_BUDGET, "header budget")
+    journal.need(1 <= deadline <= HEADER_MAX_TIME_MS, "header deadline")
+    # A command or dynamic run (versions 4 and 5) has no stall time.
+    journal.need(stall <= HEADER_MAX_TIME_MS and (version == 1 or stall == 0), "header stall")
     journal.need(int.from_bytes(image[10:12], "little") == journal.FRAME_BYTES, "header frame size")
     identity = bytes(image[12:84])
     journal.need(identity[8:40] != bytes(32) and identity[40:72] != bytes(32), "header without identity")

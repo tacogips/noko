@@ -45,9 +45,15 @@ def main():
     if os.path.exists(launch):
         with open(launch) as handle:
             stop = os.path.join(RECORD, "stop-" + handle.read())
+    line = (json.dumps({"prompt": prompt, "argv": argv, "pid": os.getpid()}) + "\n").encode()
     fd = os.open(os.path.join(RECORD, "ledger"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    os.write(fd, (json.dumps({"prompt": prompt, "argv": argv, "pid": os.getpid()}) + "\n").encode())
-    os.close(fd)
+    try:
+        # One append holds one line. A start whose line is not whole neither
+        # holds nor replies.
+        if os.write(fd, line) != len(line):
+            raise OSError("short append to the ledger")
+    finally:
+        os.close(fd)
     mode_path = os.path.join(RECORD, "mode")
     if os.path.exists(mode_path):
         with open(mode_path) as handle:

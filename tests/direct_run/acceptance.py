@@ -30,6 +30,7 @@ import check_modes  # noqa: E402
 sys.path.append(str(ROOT / "tests" / "command_steps"))
 from children import reap  # noqa: E402
 
+FAILING_APPEND = str(ROOT / "tests" / "command_steps" / "failing_append.py")
 REQUEST_KEY = "%032x"
 # A name no provider has: the checks only compare it.
 MODEL = "fixture-model-direct"
@@ -523,6 +524,32 @@ def echo_controls(scratch):
             assert rejected(lambda: require_echo(changed, model)), ("a mismatched echo passes", kind)
 
 
+def append_controls(scratch):
+    """The fixture appends one whole line and closes once. After a failed or
+    short append it neither holds nor replies, and writes no rest."""
+    for mode in ("zero", "short", "raise", "none"):
+        record = Path(tempfile.mkdtemp(prefix="append.", dir=scratch))
+        log = record / "appends"
+        if mode != "none":
+            (record / "mode").write_text("hold")
+        child = subprocess.Popen([sys.executable, "-IB", FAILING_APPEND, mode, "ledger", str(log),
+                                  str(HERE / "fake_claude.py"), str(record), "--model", "fixture-model"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            # Shorter than the hold, so a fixture that holds is seen.
+            out, err = child.communicate(PROMPT.encode(), timeout=20)
+        finally:
+            reap(child)
+        assert log.read_text() == "write\nclose\n", (mode, log.read_text(), err)
+        ledger = (record / "ledger").read_bytes()
+        if mode == "none":
+            want = json.dumps({"prompt": "control", "argv": ["--model", "fixture-model"], "pid": child.pid}) + "\n"
+            assert child.returncode == 0 and out and ledger == want.encode(), (mode, child.returncode, ledger, err)
+            continue
+        assert child.returncode not in (0, 94) and out == b"", (mode, child.returncode, out)
+        assert b"\n" not in ledger and (mode == "short") == bool(ledger), (mode, ledger)
+
+
 # A driver for the ownership controls. It starts `count` real fixtures and then
 # holds until it is signalled, or ends with status `finish` once they have.
 # "detached" puts a process between, which outlives the driver, so the fixture
@@ -586,13 +613,20 @@ def refuse_wait(child):
     return real
 
 
+class SetupError(Exception):
+    """The fixtures of a control did not record the starts it is about, so
+    whatever it would do next proves nothing."""
+
+
 class Control(Launches):
     """One launch of CONTROL_DRIVER. With `held` the control starts a second
-    writer of the driver's output pipe and owns it itself."""
+    writer of the driver's output pipe and owns it itself. `count` starts are
+    configured; `launched`, when given, is how many the driver really makes."""
 
     def __init__(self, record, owned, count=1, finish="", how="child", held=False, abort=None, broken=None,
-                 exit_seconds=EXIT_SECONDS):
+                 exit_seconds=EXIT_SECONDS, launched=None, ready_seconds=60):
         self.record, self.owned, self.count, self.finish, self.how = record, owned, count, finish, how
+        self.launched, self.ready_seconds = count if launched is None else launched, ready_seconds
         self.held, self.abort, self.broken, self.exit_seconds = held, abort, broken, exit_seconds
         self.child = self.writer = self.reader = self.end = self.real_wait = None
         self.writer_wait = None
@@ -612,7 +646,7 @@ class Control(Launches):
             raise KeyError("spawn")
         self.child = subprocess.Popen(
             [sys.executable, "-IB", "-c", CONTROL_DRIVER, str(HERE / "fake_claude.py"), str(self.record),
-             str(self.count), self.finish, self.how, PROMPT],
+             str(self.launched), self.finish, self.how, PROMPT],
             stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.PIPE)
         self.owned.callback(reap, self.child, 30)
         if self.held:
@@ -629,19 +663,32 @@ class Control(Launches):
             self.child.send_signal = send
         return self.child
 
+    def wanted(self):
+        """The records this launch adds: its fixtures and the foreign line."""
+        return self.count + (1 if self.how.startswith("foreign:") else 0)
+
     def ready(self, child):
         # Every record of this launch exists before the body looks, so what it
-        # finds does not depend on the speed of the fixtures.
-        expected = 1 + self.count + (1 if self.how.startswith("foreign:") else 0)
-        deadline = time.monotonic() + 60
+        # finds does not depend on the speed of the fixtures. The one record of
+        # an earlier launch is already there.
+        expected = 1 + self.wanted()
+        deadline = time.monotonic() + self.ready_seconds
         while len(self.starts()) < expected and time.monotonic() < deadline:
             time.sleep(0.02)
+        added = self.starts()[1:]
+        if len(added) != self.wanted() or len(pids_of(added)) != len(added):
+            raise SetupError("%d of %d starts" % (len(added), self.wanted()))
         if self.broken == "ready":
             raise KeyError("ready")
 
 
-def verdict(result, raised, failure, reason, writer_reaped):
-    """Why a control row fails, or None. The one judge of every row."""
+def verdict(result, raised, failure, reason, writer_reaped, wanted):
+    """Why a control row fails, or None. The one judge of every row. `wanted`
+    is how many starts the launch must have recorded."""
+    if isinstance(raised, SetupError):
+        return "setup: %s" % raised
+    if len(result.starts) != wanted:
+        return "%d starts, not %d" % (len(result.starts), wanted)
     if failure is None:
         if raised is not None:
             return "raised %r" % raised
@@ -674,6 +721,12 @@ ROWS = [
      "abort", "driver reaped False"),
     ("a writer that is not reaped", "interrupted", {"held": True, "broken": "writer"}, subprocess.TimeoutExpired,
      "", "writer was not reaped"),
+    # Nothing outlives these two, and they still fail.
+    ("both starts withheld", "interrupted", {"count": 2, "launched": 0, "ready_seconds": 2}, AssertionError,
+     "not exactly one fixture start", "setup: 0 of 2 starts"),
+    ("one of two starts withheld", "interrupted",
+     {"count": 2, "launched": 1, "ready_seconds": 10, "broken": "ready"}, KeyError, "ready",
+     "setup: 1 of 2 starts"),
 ]
 
 
@@ -681,6 +734,11 @@ def ownership_controls(scratch):
     """Each row ends in bounded time. An accepted one has its driver reaped, its
     pipes closed and no fixture left before any fallback. The earlier record of
     every row names a live process, which is never looked at or signalled."""
+    empty = Cleanup()
+    empty.reaped = empty.closed = True
+    empty.survivors = empty.remaining = ()
+    assert verdict(empty, None, None, "", True, 0) is None, "a clean launch without a start"
+    assert verdict(empty, None, None, "", True, 2) == "0 starts, not 2", "missing starts pass"
     for name, mode, options, failure, reason, refused in ROWS:
         record = Path(tempfile.mkdtemp(prefix="own.", dir=scratch))
         if "finish" not in options:
@@ -699,7 +757,7 @@ def ownership_controls(scratch):
                     assert done.returncode == int(options["finish"]), (name, done)
                 else:
                     interrupted(fx, ["control"], seconds, result)
-            except (AssertionError, KeyError, subprocess.TimeoutExpired) as error:
+            except (AssertionError, KeyError, subprocess.TimeoutExpired, SetupError) as error:
                 raised = error
             writer_reaped = True
             if fx.writer is not None:
@@ -713,7 +771,8 @@ def ownership_controls(scratch):
                 fx.real_wait(timeout=60)
             owned_pids = {p.pid for p in (fx.child, fx.writer) if p is not None}
         assert time.monotonic() - began < 90, (name, "unbounded")
-        why = verdict(result, raised, failure, reason, writer_reaped)
+        # A launch that never started its driver recorded nothing.
+        why = verdict(result, raised, failure, reason, writer_reaped, fx.wanted())
         if refused is None:
             assert why is None, (name, why)
         else:
@@ -756,6 +815,7 @@ def main(argv):
     scratch, debug, speed = (Path(a).resolve(strict=True) if a else "" for a in argv[1:])
     assert debug != speed, "the debug and speed binaries must differ"
     echo_controls(scratch)
+    append_controls(scratch)
     ownership_controls(scratch)
     for label, binary in check_modes.given((("debug", debug), ("speed", speed))):
         verify(label, binary, scratch)

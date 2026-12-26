@@ -54,7 +54,7 @@ stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary
  running: Digest
  copy(running[:], hbytes[112:])
  terminal_seen := false
- block: Frame_Block
+ block: Frame_Block(FRAME_BLOCK)
  for rev in u64(2)..=expected.revision {
   if cancel != nil && cancel(cancel_ctx) {return {}, .Cancelled}
   frame_read, r := block_frame(&block, source, rev, expected.revision, transfer)

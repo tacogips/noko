@@ -109,13 +109,20 @@ class Box(cs.Home):
                 out.append(pid)
         return out
 
+    def released(self):
+        """The listed guests that run their actions. A guest that is only listed
+        still ends with its client, so a case kills no client before this."""
+        return [pid for pid in self.guests() if (self.bin / "marks" / ("released.%d" % pid)).exists()]
+
     def wait_guest(self, seconds=None):
         end = time.monotonic() + (GUEST_SECONDS if seconds is None else seconds)
-        while not self.guests():
+        while True:
+            found = self.released()
+            if found:
+                return found[0]
             if time.monotonic() > end:
                 raise RuntimeError("no guest started in %s" % self.root)
             time.sleep(0.05)
-        return self.guests()[0]
 
     def close(self, what, leftover=False):
         """Kills what is still listed. A guest nobody expected is a failure."""

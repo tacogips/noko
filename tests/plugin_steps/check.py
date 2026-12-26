@@ -160,21 +160,54 @@ def finished(child):
 PIDS_SECONDS = 120
 
 
-def written_pids(path):
-    """The pids of a complete line a script wrote; empty before that."""
+def written_pids(path, count):
+    """The `count` pids of the one line a script writes, or None while the line
+    is not complete. Raises RuntimeError for any other line: a part of it is
+    never used."""
     try:
         text = path.read_text()
     except OSError:
-        return []
-    return [int(x) for x in text.split() if x.isdigit() and int(x) > 1] if text.endswith("\n") else []
+        return None
+    except UnicodeDecodeError:
+        raise RuntimeError("bytes that are no pids in " + str(path))
+    if "\n" not in text:
+        return None
+    line, _, rest = text.partition("\n")
+    words = line.split(" ")
+    # A pid_t above 1: 0, 1 and negative numbers signal more than one process.
+    valid = all(w.isascii() and w.isdigit() and 1 < int(w) < 2 ** 31 for w in words)
+    if rest or not valid or len(words) != count or len(set(map(int, words))) != count:
+        raise RuntimeError("not %d pids in %s: %r" % (count, path, text[:200]))
+    return [int(w) for w in words]
 
 
-def pids_in(path):
-    """The pids a script wrote as one line, once the line is complete."""
+def below(root, pids):
+    """True when one process listing shows every pid as a descendant of `root`."""
+    listing = subprocess.run(["/bin/ps", "-axo", "pid=,ppid="], capture_output=True, text=True,
+                             timeout=TIMEOUT).stdout.split()
+    parents = {int(pid): int(parent) for pid, parent in zip(listing[::2], listing[1::2])}
+    for pid in pids:
+        seen = set()
+        while pid in parents and pid not in seen:
+            seen.add(pid)
+            pid = parents[pid]
+            if pid == root:
+                break
+        if pid != root:
+            return False
+    return True
+
+
+def pids_in(path, count, driver):
+    """The `count` pids a script wrote as one line, once the line is complete.
+    A pid the check may signal runs below the live driver: the text alone does
+    not show that the program is its own."""
     end = time.monotonic() + PIDS_SECONDS
     while time.monotonic() < end:
-        found = written_pids(path)
-        if found:
+        found = written_pids(path, count)
+        if found is not None:
+            if not below(driver, found):
+                raise RuntimeError("a pid of %s is not below the driver: %r" % (path, found))
             return found
         time.sleep(0.02)
     raise RuntimeError("no " + str(path))
@@ -363,7 +396,7 @@ def crashed_running(h, plan):
     """A real SIGKILL of noko while the program of the first attempt sleeps."""
     child = started(h, plan)
     try:
-        pids = pids_in(h.state("demo") / "pids")
+        pids = pids_in(h.state("demo") / "pids", 2, child.pid)
     finally:
         child.kill()
         child.communicate(timeout=TIMEOUT)
@@ -408,9 +441,10 @@ def case_drift_live(binary, scratch):
     second = 'echo x >> "$NOKO_PLUGIN_STATE_DIR/starts"; echo "{}"'
     h.plugin("demo", second)
     child = started(h, write_plan(h, [literal("s", "{}"), node("a", "wait"), node("b", "demo")]))
-    waiter = h.state("wait") / "pids"
-    with cs.owned_driver(child, [], lambda: written_pids(waiter), "drift_live leaves no program"):
+    pids = []
+    with cs.owned_driver(child, pids, list, "drift_live leaves no program"):
         cs.wait_file(h.state("wait") / "started", PIDS_SECONDS)
+        pids.extend(pids_in(h.state("wait") / "pids", 1, child.pid))
         h.plugin("demo", second + "\n# another build", version="1.0.1")
         (h.state("wait") / "go").touch()
         done = finished(child)
@@ -448,8 +482,8 @@ def case_stopping(binary, scratch, how):
     flags = h.grant() + (["--deadline-ms", "20000"] if how == "deadline" else [])
     child = started(h, one_step(h), *flags)
     marker, pids = h.state("demo") / "pids", []
-    with cs.owned_driver(child, pids, lambda: written_pids(marker), how + " ends the program and its child", seconds=10):
-        pids.extend(pids_in(marker))
+    with cs.owned_driver(child, pids, list, how + " ends the program and its child", seconds=10):
+        pids.extend(pids_in(marker, 2, child.pid))
         if how == "cancel":
             expect(h.call("cancel").returncode in (0, 1), "cancel is accepted")
         done = finished(child)
@@ -463,7 +497,7 @@ def case_guard_killed(binary, scratch):
     marker, pids = h.state("demo") / "pids", []
     try:
         with cs.owned_driver(child, [], list, "guard_killed"):
-            pids = pids_in(marker)
+            pids = pids_in(marker, 2, child.pid)
             rows = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True,
                                   timeout=TIMEOUT).stdout.splitlines()
             guards = [int(r.split()[0]) for r in rows
@@ -476,13 +510,12 @@ def case_guard_killed(binary, scratch):
                    "a lost guard is never a success " + describe(done))
     finally:
         # The program outlived its guard.
-        left = pids or written_pids(marker)
-        for pid in left:
+        for pid in pids:
             try:
                 os.kill(pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
-        expect(not left or cs.group_gone(left, 10), "the lost guard's program and child end")
+        expect(not pids or cs.group_gone(pids, 10), "the lost guard's program and child end")
 
 
 def case_mixed(binary, scratch):

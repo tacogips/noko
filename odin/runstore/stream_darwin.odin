@@ -37,7 +37,7 @@ validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision
  if second != nil && second_revision == 1 {second_value = digest}
  terminal := false
  terminal_metadata: rs.Terminal
- block: Frame_Block
+ block: Frame_Block(FRAME_BLOCK)
  for rev in u64(2)..=revision {
   if cancel != nil && cancel(cancel_ctx) {return {}, {}, .Cancelled}
   frame, r := block_frame(&block, fd, rev, revision, transfer)
@@ -85,19 +85,37 @@ recheck_stream :: proc(fd: i32, size: u64, checkpoint_revision: u64, checkpoint:
  digest: Digest
  copy(digest[:], hbytes[112:144])
  if checkpoint_revision == 1 && digest != checkpoint {return .Corrupt}
- block: Frame_Block
- for rev in u64(2)..=revision {
-  if cancel != nil && cancel(cancel_ctx) {return .Cancelled}
-  frame, r := block_frame(&block, fd, rev, revision, transfer)
-  if r != .None {return r}
-  next, good := verify_mode_frame(frame, digest, contract, mode)
-  if !good {return .Corrupt}
-  digest = next
-  if last != nil && rev == revision {copy(last[:], frame)}
-  if observe != nil {observe(observe_ctx, rev, digest, nil)}
-  if checkpoint_revision == rev && digest != checkpoint {return .Corrupt}
+ // A cancel callback is sampled and an observer called once per frame, and
+ // they keep the small block. Without them nothing runs between the frames.
+ reason: Reason
+ if cancel == nil && observe == nil {
+  digest, reason = recheck_frames(RECHECK_BLOCK, fd, revision, checkpoint_revision, checkpoint, contract, mode, digest, transfer, nil, nil, nil, nil, last)
+ } else {
+  digest, reason = recheck_frames(FRAME_BLOCK, fd, revision, checkpoint_revision, checkpoint, contract, mode, digest, transfer, cancel, cancel_ctx, observe, observe_ctx, last)
  }
+ if reason != .None {return reason}
  if cancel != nil && cancel(cancel_ctx) {return .Cancelled}
  if digest != first.digest {return .Corrupt}
  return .None
+}
+
+// The frames of one recheck, read FRAMES at a time. `digest` is the header's;
+// the digest of the last frame comes back. Its own procedure, so that only the
+// block that is used takes stack.
+@(private)
+recheck_frames :: proc($FRAMES: int, fd: i32, revision, checkpoint_revision: u64, checkpoint: Digest, contract: Contract, mode: Image_Mode, digest: Digest, transfer: Transfer, cancel: Cancel_Check, cancel_ctx: rawptr, observe: Observer, observe_ctx: rawptr, last: ^[FRAME_BYTES]u8) -> (Digest, Reason) {
+ digest := digest
+ block: Frame_Block(FRAMES)
+ for rev in u64(2)..=revision {
+  if cancel != nil && cancel(cancel_ctx) {return {}, .Cancelled}
+  frame, r := block_frame(&block, fd, rev, revision, transfer)
+  if r != .None {return {}, r}
+  next, good := verify_mode_frame(frame, digest, contract, mode)
+  if !good {return {}, .Corrupt}
+  digest = next
+  if last != nil && rev == revision {copy(last[:], frame)}
+  if observe != nil {observe(observe_ctx, rev, digest, nil)}
+  if checkpoint_revision == rev && digest != checkpoint {return {}, .Corrupt}
+ }
+ return digest, .None
 }
