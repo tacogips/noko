@@ -3,14 +3,13 @@
 Package boundaries, public consumer tests, Quint check, witnesses and seeded
 traces replayed through the production decisions, targeted mutants and the real
 CLI on headless PTYs with fixture agents. Run through `.raven/raven builds run`
-so RAVEN_RUN_DIR is private scratch. Independent parts run at most three at
+so RAVEN_RUN_DIR is private scratch. Independent parts run at most two at
 once. Complete logs and traces stay under .raven. No network or user data.
 """
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -20,12 +19,17 @@ import threading
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(ROOT / "tests"))
+import native_tests  # noqa: E402
 
 HERE = ROOT / "tests/tui_topics"
 PKG = ROOT / "odin/tuicontrol"
 DEPS = ROOT / ".agents/skills/odin-package-design/scripts/deps.py"
 MODEL = PKG / "desk.qnt"
-CONSUMER_TESTS = 12
+CONSUMER_TESTS = tuple("consumer." + n for n in (
+    "late_escape_tail_is_no_key", "late_paste_stays_a_paste", "every_split_is_equal", "draft_keys",
+    "expiry_boundaries", "subject_limits", "desk_confirms_only_the_shown_subject", "desk_sends_once",
+    "desk_restores_the_terminal", "timeline_reads", "proposals_listed", "proposals_absent_and_unsafe"))
 WITNESSES = 7
 SEEDS = range(1, 9)
 PTY_CASES = 11
@@ -74,16 +78,26 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="tui-topics-bin.", dir=scratch))
     print("evidence", evidence.relative_to(ROOT), flush=True)
 
-    def run(name, argv, expect_fail=False, cwd=ROOT):
+    def execute(name, argv, cwd):
         log = evidence / (name + ".log")
         with log.open("x") as output:
             code = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
                                   timeout=LIMIT, cwd=cwd).returncode
         text = log.read_text(errors="replace")
         with PRINT:
-            print(name, "exit", code, "(expected failure)" if expect_fail else "", log.relative_to(ROOT), flush=True)
+            print(name, "exit", code, log.relative_to(ROOT), flush=True)
+        return code, text
+
+    def run(name, argv, expect_fail=False, cwd=ROOT):
+        code, text = execute(name, argv, cwd)
         require((code != 0) == expect_fail, f"{name} exit {code}\n{text[-4000:]}")
         return text
+
+    def judged(name, verdict, subject, code, text):
+        try:
+            verdict(subject, code, text)
+        except native_tests.Rejected as error:
+            require(False, f"{name}: {error}")
 
     def deps(name, entry, require_dirs=(), forbid=()):
         argv = [sys.executable, "-B", DEPS, entry]
@@ -112,21 +126,24 @@ def main():
         return tree
 
     def consumer():
-        for mode in check_modes.select(("-debug", "-o:speed")):
+        native_tests.clean_controls(CONSUMER_TESTS)
+        for *_, test in TEST_MUTANTS:
+            native_tests.failed_controls("consumer." + test)
+        for mode in check_modes.select(("-o:none", "-o:speed")):
             label = mode.replace(":", "-")
-            text = run("consumer" + label, [
+            code, text = execute("consumer" + label, [
                 "odin", "test", HERE / "consumer", "-vet", mode, "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                "-define:ODIN_TEST_THREADS=1", f"-out:{work}/consumer{label}"])
-            require(re.search(rf"Finished {CONSUMER_TESTS} tests", text), "consumer test count changed")
+                "-define:ODIN_TEST_THREADS=1", native_tests.STATE_LOG, f"-out:{work}/consumer{label}"], ROOT)
+            judged("consumer" + label, native_tests.clean, CONSUMER_TESTS, code, text)
         for name, file, old, new, test in TEST_MUTANTS:
             tree = copy_tree(name, "consumer", file, old, new)
             binary = work / ("test-" + name)
             run("mutant-build-" + name, [
                 "odin", "build", tree / "tests/tui_topics/consumer", "-build-mode:test", check_modes.tool(),
-                "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
-                f"-define:ODIN_TEST_NAMES=consumer.{test}", f"-out:{binary}"], cwd=tree)
-            text = run("mutant-" + name, [binary], expect_fail=True)
-            require(test in text, f"mutant {name} failed outside {test}\n{text}")
+                "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1", native_tests.STATE_LOG,
+                f"-out:{binary}"], cwd=tree)
+            code, text = execute("mutant-" + name, [binary, f"-tests:consumer.{test}"], ROOT)
+            judged("mutant " + name, native_tests.failed_only, "consumer." + test, code, text)
 
     def model():
         run("quint-check", [ROOT / ".raven/raven", "quint", "check", MODEL])
@@ -177,11 +194,11 @@ def main():
             text = run("cli-pty" + label, [sys.executable, "-B", HERE / "pty_check.py", binary, directory, seed])
             require(f"tui topics PTY cases passed: {PTY_CASES}\n" in text, "PTY case count changed")
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         parts = [pool.submit(part) for part in (consumer, model, cli)]
         for part in parts:
             part.result()
-    print(f"tui topics: {CONSUMER_TESTS} consumer tests per mode, {WITNESSES} witnesses, {len(SEEDS)} seeded "
+    print(f"tui topics: {len(CONSUMER_TESTS)} consumer tests per mode, {WITNESSES} witnesses, {len(SEEDS)} seeded "
           f"traces, {len(MODEL_MUTANTS) + len(TEST_MUTANTS)} mutants rejected, {PTY_CASES} PTY cases per mode")
 
 

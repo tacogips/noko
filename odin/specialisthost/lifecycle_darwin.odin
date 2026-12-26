@@ -6,7 +6,6 @@ package specialisthost
 import sp "../specialist"
 import "core:crypto/sha2"
 import "core:encoding/hex"
-import "core:fmt"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
@@ -366,12 +365,8 @@ ingest_mock_event :: proc(store: ^Store, task_id, principal, event_id, payload, 
 	digest := request_hash(principal, payload)
 	row, ok := query(db, "SELECT hex(request_hash) FROM specialist_tasks WHERE task_id=?1", 1, task_id)
 	if !ok {return false, finish(db, .Store_Failed)}
-	expected := strings.builder_make(context.temp_allocator)
-	for byte_value in digest {
-		fmt.sbprintf(&expected, "%02X", byte_value)
-	}
 	fresh := false
-	switch sp.intake_decide(row.found, row.texts[0] == strings.to_string(expected)) {
+	switch sp.intake_decide(row.found, same_request(row.texts[0], digest)) {
 	case .Conflict:
 		return false, finish(db, .Conflict)
 	case .Create:

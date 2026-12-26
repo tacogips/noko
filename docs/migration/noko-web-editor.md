@@ -127,7 +127,8 @@ instructions and diagnostics from projections, logs and traces.
   stale reuse even when workflow bytes return to the original.
 * Serialize compare and publish. Create at counter zero without replacement.
   For edits recheck both revisions and increment once. Stage a complete
-  private sibling, flush, atomically publish and sync the directory.
+  private sibling, flush and close it, then atomically publish and sync the
+  directory. A failed close publishes nothing and is never retried.
   Never open source for writing. Before commit remove only owned staging
   on failure. Recover abandoned owned stages under exclusive authority
   after interruption. Preserve unrelated files. After uncertain publication

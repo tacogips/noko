@@ -13,7 +13,6 @@ announcement is named only, and a reply or command output that echoes one is
 recorded as a failure and withheld from every later report.
 """
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -31,6 +30,8 @@ from noko_simulation import run_dir  # noqa: E402
 import appearance_race  # noqa: E402
 import one_shot  # noqa: E402
 import owned  # noqa: E402
+import store_snapshot  # noqa: E402
+from store_snapshot import tree  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -71,23 +72,6 @@ def check(cond, what):
 def change(color, revision, name="dev", selection=VIEW):
     return ("mutation { updateAppearanceConfiguration(input: {expectedProfile: %s, expectedRevision: %s, "
             "colorScheme: %s}) { %s } }" % (json.dumps(name), json.dumps(str(revision)), json.dumps(color), selection))
-
-
-def tree(root):
-    """Names, types, modes and content digests under root, links not followed."""
-    seen = {}
-    for base, dirs, files in os.walk(root):
-        for name in sorted(dirs + files):
-            path = os.path.join(base, name)
-            rel = os.path.relpath(path, root)
-            mode = os.lstat(path).st_mode
-            if os.path.islink(path):
-                seen[rel] = ("link", os.readlink(path))
-            elif os.path.isdir(path):
-                seen[rel] = ("dir", mode)
-            else:
-                seen[rel] = ("file", mode, hashlib.sha256(Path(path).read_bytes()).hexdigest())
-    return seen
 
 
 class TokenIndex:
@@ -559,6 +543,7 @@ def files(binary):
 
 
 def main():
+    store_snapshot.controls(RUN)
     idle = []
     try:
         for binary in sys.argv[1:]:

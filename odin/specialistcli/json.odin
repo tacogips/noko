@@ -407,13 +407,29 @@ json_text :: proc(value: string) -> (string, bool) {
 	return text, ok && s.at == len(s.text)
 }
 
+// The reply to a submission, with its newline. False is a refused growth or a
+// short write: b then holds a shortened text that must not be sent.
+submit_reply :: proc(b: ^strings.Builder, id: string, created: bool) -> bool {
+	put_string(b, `{"created":`) or_return
+	put_string(b, "true" if created else "false") or_return
+	put_string(b, `,"state":"queued","taskId":`) or_return
+	put_quoted(b, id) or_return
+	return put_string(b, "}\n")
+}
+
 // The historical request payload. variables must already be canonical.
 payload :: proc(b: ^strings.Builder, workflow, config, variables: string) {
-	strings.write_string(b, `{"specialistConfig":`)
-	write_string(b, config)
-	strings.write_string(b, `,"variables":`)
-	strings.write_string(b, variables)
-	strings.write_string(b, `,"workflow":`)
-	write_string(b, workflow)
-	strings.write_byte(b, '}')
+	_ = payload_checked(b, workflow, config, variables)
+}
+
+// payload for a request that is stored. False is a refused growth or a short
+// write: b then holds a shortened text that must not be used.
+payload_checked :: proc(b: ^strings.Builder, workflow, config, variables: string) -> bool {
+	put_string(b, `{"specialistConfig":`) or_return
+	put_quoted(b, config) or_return
+	put_string(b, `,"variables":`) or_return
+	put_string(b, variables) or_return
+	put_string(b, `,"workflow":`) or_return
+	put_quoted(b, workflow) or_return
+	return put_byte(b, '}')
 }

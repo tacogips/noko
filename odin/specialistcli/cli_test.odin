@@ -7,14 +7,14 @@ import "core:testing"
 
 // Refuses one allocation or growth, counted from one, or with all every one.
 // Zero and no all refuse nothing. Frees always reach the backing allocator.
-@(private = "file")
+@(private)
 Refusing :: struct {
 	backing:        runtime.Allocator,
 	calls, fail_at: int,
 	all, refused:   bool,
 }
 
-@(private = "file")
+@(private)
 refusing_proc :: proc(
 	data: rawptr,
 	mode: runtime.Allocator_Mode,
@@ -259,4 +259,46 @@ canonical_json_sorts_nested_keys :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, failures > 0, "no output refusal was reported")
+
+	// The request payload, with escapes in the workflow and the configuration.
+	// A success under any refused growth holds exactly the whole request.
+	workflow := "w\"f"
+	config := "line\n\"q\"\\\t\x01 0123456789012345678901234567890123456789012345678901234567890123456789"
+	variables := `{"long":"0123456789012345678901234567890123456789012345678901234567890123456789"}`
+	request := `{"specialistConfig":"line\n\"q\"\\\t\u0001 0123456789012345678901234567890123456789012345678901234567890123456789","variables":{"long":"0123456789012345678901234567890123456789012345678901234567890123456789"},"workflow":"w\"f"}`
+	failures = 0
+	for fail_at := 1; fail_at <= 1000; fail_at += 1 {
+		r := Refusing{backing = context.allocator, fail_at = fail_at}
+		out := strings.builder_make({refusing_proc, &r})
+		ok := payload_checked(&out, workflow, config, variables)
+		if ok {testing.expectf(t, strings.to_string(out) == request, "payload %d changed %q", fail_at, strings.to_string(out))}
+		if !ok {failures += 1}
+		strings.builder_destroy(&out)
+		if !r.refused {
+			testing.expect(t, ok)
+			break
+		}
+	}
+	testing.expect(t, failures > 2, "no payload refusal was reported")
+
+	// The submission reply, for a long escaped id.
+	id := "q\"\\\n0123456789012345678901234567890123456789012345678901234567890123456789"
+	for created in ([2]bool{false, true}) {
+		reply := `{"created":false,"state":"queued","taskId":"q\"\\\n0123456789012345678901234567890123456789012345678901234567890123456789"}` + "\n"
+		if created {reply = `{"created":true,"state":"queued","taskId":"q\"\\\n0123456789012345678901234567890123456789012345678901234567890123456789"}` + "\n"}
+		failures = 0
+		for fail_at := 1; fail_at <= 1000; fail_at += 1 {
+			r := Refusing{backing = context.allocator, fail_at = fail_at}
+			out := strings.builder_make({refusing_proc, &r})
+			ok := submit_reply(&out, id, created)
+			if ok {testing.expectf(t, strings.to_string(out) == reply, "reply %d changed %q", fail_at, strings.to_string(out))}
+			if !ok {failures += 1}
+			strings.builder_destroy(&out)
+			if !r.refused {
+				testing.expect(t, ok)
+				break
+			}
+		}
+		testing.expect(t, failures > 2, "no reply refusal was reported")
+	}
 }

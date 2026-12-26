@@ -461,6 +461,27 @@ plan_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, 
 	return inner.procedure(inner.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
+// Refuses one allocation or growth, counted from one, of the storage that a
+// seam replaces.
+// lifetime: the test owns it, keeps backing alive and clears the seam before it
+// ends.
+@(private = "file")
+Growth_Memory :: struct {
+	backing:        mem.Allocator,
+	calls, fail_at: int,
+}
+
+@(private = "file")
+growth_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	m := (^Growth_Memory)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		m.calls += 1
+		if m.calls == m.fail_at {return nil, .Out_Of_Memory}
+	}
+	return m.backing.procedure(m.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
 // Job a takes a plan and its pool. Job c takes the same for the source as stored
 // and again for the source with the message in it.
 @(test)
@@ -501,6 +522,101 @@ specialist_preflight_stops_when_a_plan_does_not_fit :: proc(t: ^testing.T) {
 		expect_job(t, &f, "a", "queued", 0)
 		expect_job(t, &f, "c", "queued", 0)
 	}
+
+	// The workflow name of the second queued job alone cannot be decoded. Each
+	// short name takes one allocation, so the second call is that of job c.
+	name := Growth_Memory{backing = context.temp_allocator}
+	defer f.faults.workflow = {}
+	f.faults.workflow = {growth_proc, &name}
+	names := Plan_Memory{}
+	mem.tracking_allocator_init(&names.tracking, context.allocator)
+	names.tracking.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+	defer mem.tracking_allocator_destroy(&names.tracking)
+	defer f.faults.plans = {}
+	f.faults.plans = {plan_proc, &names}
+	for skip in ([2]bool{false, true}) {
+		name.calls, name.fail_at = 0, 2
+		reason, fatal := spec_queued_work(&f.ctx, &f.work, skip)
+		testing.expect_value(t, name.calls, 2)
+		testing.expect_value(t, reason, OUT_OF_MEMORY)
+		testing.expect(t, fatal)
+		testing.expect_value(t, len(f.work), 1)
+		pass_release_work(&f)
+		testing.expect_value(t, len(names.tracking.allocation_map), 0)
+		testing.expect_value(t, len(names.tracking.bad_free_array), 0)
+	}
+	name.calls, name.fail_at = 0, 2
+	testing.expect_value(t, pass(&f), OUT_OF_MEMORY)
+	pass_release_work(&f)
+	testing.expect_value(t, f.deliveries, 0)
+	testing.expect_value(t, len(f.report.executed), 0)
+	testing.expect_value(t, len(names.tracking.allocation_map), 0)
+	expect_job(t, &f, "a", "queued", 0)
+	expect_job(t, &f, "c", "queued", 0)
+	// The retry decodes both names; nothing runs before the pass below.
+	name.calls, name.fail_at = 0, 0
+	retried, broken := spec_queued_work(&f.ctx, &f.work, true)
+	testing.expect_value(t, retried, "")
+	testing.expect(t, !broken)
+	testing.expect_value(t, len(f.work), 2)
+	pass_release_work(&f)
+	testing.expect_value(t, len(names.tracking.allocation_map), 0)
+	f.faults.workflow, f.faults.plans = {}, {}
+
+	// Only a present, non-empty string names a workflow.
+	Named :: struct {
+		payload, fallback, workflow, reason: string,
+	}
+	for c in ([7]Named {
+		{"null", "back", "back", ""},
+		{"{}", "back", "back", ""},
+		{"{}", "", "", REQUIRES_WORKFLOW},
+		{`{"other":1}`, "back", "", REQUIRES_WORKFLOW},
+		{`{"workflow":1}`, "back", "", REQUIRES_WORKFLOW},
+		{`{"workflow":""}`, "back", "", REQUIRES_WORKFLOW},
+		{`{"workflow":"w"}`, "back", "w", ""},
+	}) {
+		workflow, why, stopped := spec_payload_workflow(c.payload, c.fallback)
+		testing.expect_value(t, workflow, c.workflow)
+		testing.expect_value(t, why, c.reason)
+		testing.expect(t, !stopped)
+	}
+
+	// The message of job c: every refusal of its decoding and filling is fatal,
+	// also when a refused job would be skipped. Nothing is sent or started.
+	body := Growth_Memory{backing = context.temp_allocator}
+	defer f.faults.message = {}
+	f.faults.message = {growth_proc, &body}
+	refused := 0
+	for fail_at in 1 ..= 256 {
+		body.calls, body.fail_at = 0, fail_at
+		reason, fatal := spec_queued_work(&f.ctx, &f.work, true)
+		if body.calls < fail_at {
+			testing.expect_value(t, reason, "")
+			testing.expect_value(t, len(f.work), 2)
+			pass_release_work(&f)
+			break
+		}
+		refused += 1
+		testing.expect_value(t, reason, OUT_OF_MEMORY)
+		testing.expect(t, fatal)
+		testing.expect_value(t, len(f.work), 1)
+		pass_release_work(&f)
+		body.calls = 0
+		testing.expect_value(t, pass(&f), OUT_OF_MEMORY)
+		pass_release_work(&f)
+		testing.expect_value(t, f.deliveries, 0)
+		testing.expect_value(t, len(f.report.executed), 0)
+		expect_job(t, &f, "a", "queued", 0)
+		expect_job(t, &f, "c", "queued", 0)
+	}
+	// The decoded body and the filled text at least.
+	testing.expectf(t, refused >= 2, "%d refusals", refused)
+	// The retry runs both jobs.
+	body.calls, body.fail_at = 0, 0
+	testing.expect_value(t, pass(&f), "")
+	expect_job(t, &f, "a", "completed", 3)
+	expect_job(t, &f, "c", "completed", 3)
 }
 
 // Answers every open before fail_at with a real descriptor of path.
@@ -691,6 +807,132 @@ specialist_binding_refuses_a_failed_encoding :: proc(t: ^testing.T) {
 	testing.expect_value(t, start.binding.authority, authority)
 	testing.expect_value(t, start.binding.revision, revision)
 	testing.expect_value(t, start.binding.instance, instance)
+
+	// The stored request: each refused growth writes no task and so no
+	// continuation or binding. The same id then stores the exact request once.
+	long_file, long_named := joined(f.wd, "/long.json")
+	text := "line\n\"q\"\\ 0123456789012345678901234567890123456789012345678901234567890123456789"
+	if !testing.expect(t, long_named && os.write_entire_file(long_file, transmute([]u8)text) == nil) {return}
+	long := cli.Command{leaf = .Submit, id = "p", present = {.Workflow, .Specialist_Config, .Variables}}
+	long.values[.Workflow] = "plain"
+	long.values[.Specialist_Config] = "long.json"
+	long.values[.Variables] = `{ "b" : "0123456789012345678901234567890123456789", "a" : "\"\n" }`
+	want := `{"specialistConfig":"line\n\"q\"\\ 0123456789012345678901234567890123456789012345678901234567890123456789","variables":{"a":"\"\n","b":"0123456789012345678901234567890123456789"},"workflow":"plain"}`
+	growth := Growth_Memory{backing = context.temp_allocator}
+	defer job_probe_seam = {}
+	job_probe_seam = {scratch = {growth_proc, &growth}}
+	refused := 0
+	for fail_at in 1 ..= 256 {
+		growth.calls, growth.fail_at = 0, fail_at
+		code := job_submit(&long, f.wd, f.jobs)
+		if growth.calls < fail_at {
+			testing.expect_value(t, code, 0)
+			break
+		}
+		refused += 1
+		testing.expect_value(t, code, 1)
+		_, status := host.task_read(&f.other, "p")
+		testing.expect_value(t, status, host.Status.Not_Found)
+		pending, read := host.list_dispatchable(&f.other)
+		testing.expect_value(t, read, host.Status.Ok)
+		testing.expect_value(t, len(pending), 1)
+	}
+	testing.expectf(t, refused >= 8, "%d refusals", refused)
+	job_probe_seam = {}
+	testing.expect_value(t, job_submit(&long, f.wd, f.jobs), 0)
+	both, again := host.list_dispatchable(&f.other)
+	if !testing.expect_value(t, again, host.Status.Ok) || !testing.expect_value(t, len(both), 2) {return}
+	stored := 0
+	for id in both {
+		queued, read := host.dispatch_preview(&f.other, id)
+		testing.expect_value(t, read, host.Status.Ok)
+		if queued.payload == want {stored += 1}
+	}
+	testing.expect_value(t, stored, 1)
+
+	encoding_refusals_open_no_store(t, &f, long, want)
+	reply_refusals_send_nothing(t, &f, long)
+}
+
+// Refuses each growth of the stored request alone. The job root is fresh, and a
+// refused encoding never opens a store in it, so no task, continuation or
+// binding can exist. The same id is then stored once and reused.
+@(private = "file")
+encoding_refusals_open_no_store :: proc(t: ^testing.T, f: ^Pass_Fixture, submission: cli.Command, want: string) {
+	fresh, named := joined(f.base, "/fresh")
+	if !testing.expect(t, named) {return}
+	command := submission
+	growth := Growth_Memory{backing = context.temp_allocator}
+	defer job_probe_seam = {}
+	job_probe_seam = {request = {growth_proc, &growth}}
+	refused := 0
+	for fail_at in 1 ..= 256 {
+		growth.calls, growth.fail_at = 0, fail_at
+		code := job_submit(&command, f.wd, fresh)
+		if growth.calls < fail_at {
+			testing.expect_value(t, code, 0)
+			break
+		}
+		refused += 1
+		testing.expect_value(t, code, 1)
+		absent, status := host.open_store(fresh, .Read, catalog_directory)
+		testing.expect_value(t, status, host.Status.Absent)
+		host.close_store(&absent)
+	}
+	// Zero means that the request is no longer encoded through this allocator.
+	testing.expectf(t, refused >= 3, "%d refusals", refused)
+	job_probe_seam = {}
+	testing.expect_value(t, job_submit(&command, f.wd, fresh), 0)
+	store, status := host.open_store(fresh, .Read, catalog_directory)
+	if !testing.expect_value(t, status, host.Status.Ok) {return}
+	defer host.close_store(&store)
+	ids, listed := host.list_dispatchable(&store)
+	if !testing.expect_value(t, listed, host.Status.Ok) || !testing.expect_value(t, len(ids), 1) {return}
+	queued, read := host.dispatch_preview(&store, ids[0])
+	testing.expect_value(t, read, host.Status.Ok)
+	testing.expect_value(t, queued.payload, want)
+	testing.expect(t, queued.has_binding)
+}
+
+// Refuses each growth of the reply, which comes after the commit. Nothing
+// partial is sent, and the same id then reports the one stored job.
+@(private = "file")
+reply_refusals_send_nothing :: proc(t: ^testing.T, f: ^Pass_Fixture, submission: cli.Command) {
+	PADDING :: "0123456789012345678901234567890123456789012345678901234567890123456789"
+	sent := strings.builder_make(context.temp_allocator)
+	defer job_reply_sent = nil
+	job_reply_sent = &sent
+	growth := Growth_Memory{backing = context.temp_allocator}
+	defer job_probe_seam = {}
+	refused := 0
+	for fail_at in 1 ..= 256 {
+		command := submission
+		command.id = fmt.tprintf("r%d\"\\\n%s", fail_at, PADDING)
+		reply := fmt.tprintf(`{{"created":true,"state":"queued","taskId":"r%d\"\\\n%s"}}` + "\n", fail_at, PADDING)
+		before, listed := host.list_dispatchable(&f.other)
+		testing.expect_value(t, listed, host.Status.Ok)
+		count := len(before)
+		strings.builder_reset(&sent)
+		job_probe_seam = {reply = {growth_proc, &growth}}
+		growth.calls, growth.fail_at = 0, fail_at
+		code := job_submit(&command, f.wd, f.jobs)
+		if growth.calls < fail_at {
+			testing.expect_value(t, code, 0)
+			testing.expect_value(t, strings.to_string(sent), reply)
+			break
+		}
+		refused += 1
+		testing.expect_value(t, code, 1)
+		testing.expect_value(t, strings.to_string(sent), "")
+		job_probe_seam = {}
+		testing.expect_value(t, job_submit(&command, f.wd, f.jobs), 0)
+		again := fmt.tprintf(`{{"created":false,"state":"queued","taskId":"r%d\"\\\n%s"}}` + "\n", fail_at, PADDING)
+		testing.expect_value(t, strings.to_string(sent), again)
+		after, relisted := host.list_dispatchable(&f.other)
+		testing.expect_value(t, relisted, host.Status.Ok)
+		testing.expect_value(t, len(after), count + 1)
+	}
+	testing.expectf(t, refused >= 3, "%d refusals", refused)
 }
 
 // The path whose stat fails with EIO.

@@ -57,8 +57,87 @@ outbox_count :: proc(t: ^testing.T, store: ^Store) -> i64 {
 	return row.integers[0]
 }
 
+// An equal request reuses its rows and another one conflicts. The payload was
+// picked, and its digest computed, with Python's hashlib: the first byte has a
+// leading zero and the digest has letters from A to F.
+@(private = "file")
+equal_requests_reuse_their_rows :: proc(t: ^testing.T) {
+	PAYLOAD :: `{"n":1,"workflow":"flow"}`
+	HEX :: "0387FC2435C6DF69FE92A09837CF62915F4C43423E6D61584C8550AFF970278D"
+
+	// The comparison needs no memory.
+	digest := request_hash("cli", PAYLOAD)
+	lower :: "0387fc2435c6df69fe92a09837cf62915f4c43423e6d61584c8550aff970278d"
+	matched: [5]bool
+	{
+		context.allocator = mem.panic_allocator()
+		context.temp_allocator = mem.panic_allocator()
+		matched = {
+			same_request(HEX, digest),
+			same_request(lower, digest),
+			same_request(HEX[:len(HEX) - 1], digest),
+			same_request("0387FC2435C6DF69FE92A09837CF62915F4C43423E6D61584C8550AFF9702780", digest),
+			same_request("", digest),
+		}
+	}
+	testing.expect_value(t, matched, [5]bool{true, false, false, false, false})
+
+	f, ok := fixture_open(t)
+	if !ok {return}
+	defer fixture_close(&f)
+	store := &f.store
+	binding := Binding{"/synthetic/config", "/synthetic/store", "00", "flow", 1, "01", "02"}
+	counted :: proc(t: ^testing.T, store: ^Store) -> [3]i64 {
+		out: [3]i64
+		for statement, i in ([3]cstring {
+			"SELECT count(*) FROM specialist_tasks",
+			"SELECT count(*) FROM specialist_continuations",
+			"SELECT count(*) FROM specialist_task_catalog_bindings",
+		}) {
+			row, read := query(store.db, statement, 1)
+			testing.expect(t, read && row.found)
+			out[i] = row.integers[0]
+		}
+		return out
+	}
+	created, status := submit(store, "s", "cli", PAYLOAD, binding)
+	testing.expect(t, created)
+	testing.expect_value(t, status, Status.Ok)
+	row, read := query(store.db, "SELECT hex(request_hash) FROM specialist_tasks WHERE task_id='s'", 1)
+	testing.expect(t, read && row.found)
+	testing.expect_value(t, row.texts[0], HEX)
+	_, cancelled := cancel(store, "s")
+	testing.expect_value(t, cancelled, Status.Ok)
+	before, _ := task_read(store, "s")
+	again, repeated := submit(store, "s", "cli", PAYLOAD, binding)
+	testing.expect(t, !again)
+	testing.expect_value(t, repeated, Status.Ok)
+	after, _ := task_read(store, "s")
+	testing.expect_value(t, after.version, before.version)
+	testing.expect_value(t, after.state, before.state)
+	testing.expect_value(t, counted(t, store), [3]i64{1, 1, 1})
+	_, changed := submit(store, "s", "cli", `{"workflow":"other"}`, binding)
+	testing.expect_value(t, changed, Status.Conflict)
+	testing.expect_value(t, counted(t, store), [3]i64{1, 1, 1})
+
+	fresh, first := ingest_mock_event(store, "m", "cli", "e1", PAYLOAD, "key", "c1")
+	testing.expect(t, fresh)
+	testing.expect_value(t, first, Status.Ok)
+	fresh, first = ingest_mock_event(store, "m", "cli", "e1", PAYLOAD, "key", "c1")
+	testing.expect(t, !fresh)
+	testing.expect_value(t, first, Status.Ok)
+	testing.expect_value(t, counted(t, store), [3]i64{2, 2, 1})
+	_, conflicted := ingest_mock_event(store, "m", "cli", "e2", `{"workflow":"other"}`, "key", "c2")
+	testing.expect_value(t, conflicted, Status.Conflict)
+	testing.expect_value(t, counted(t, store), [3]i64{2, 2, 1})
+	cursor, found, got := get_cursor(store, "key")
+	testing.expect(t, found && got == .Ok)
+	testing.expect_value(t, cursor, "c1")
+}
+
 @(test)
 unstarted_cancels_settle_once :: proc(t: ^testing.T) {
+	equal_requests_reuse_their_rows(t)
 	f, ok := fixture_open(t)
 	if !ok {return}
 	defer fixture_close(&f)

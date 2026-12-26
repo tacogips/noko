@@ -48,6 +48,8 @@ sys.path.append(str(ROOT / "tests"))
 from noko_simulation import run_dir  # noqa: E402
 import one_shot  # noqa: E402
 import owned  # noqa: E402
+import store_snapshot  # noqa: E402
+from store_snapshot import stat_tree, tree  # noqa: E402
 
 PROMPT_SENTINEL = "CANARY-PROMPT-SENTINEL-5d2e"
 ID = "noko.workflow.serve.runtime"
@@ -109,23 +111,6 @@ def cli(binary, args, stdin=b"", timeout=60):
     return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
 
 
-def tree(root):
-    """Names, modes and content digests of everything under root, links not followed."""
-    seen = {}
-    for base, dirs, files in os.walk(root):
-        for name in sorted(dirs + files):
-            path = os.path.join(base, name)
-            st = os.lstat(path)
-            rel = os.path.relpath(path, root)
-            if os.path.islink(path):
-                seen[rel] = ("link", os.readlink(path))
-            elif os.path.isdir(path):
-                seen[rel] = ("dir", st.st_mode & 0o7777)
-            else:
-                seen[rel] = ("file", st.st_mode & 0o7777, hashlib.sha256(Path(path).read_bytes()).hexdigest())
-    return seen
-
-
 SCRATCH = {}  # binary path -> its own private scratch directory
 
 
@@ -135,17 +120,6 @@ def scratch(binary):
     if key not in SCRATCH:
         SCRATCH[key] = Path(tempfile.mkdtemp(prefix=f"suite-{Path(binary).parent.name}.", dir=RUN))
     return SCRATCH[key]
-
-
-def stat_tree(root):
-    """Inode, mtime, mode and size of everything under root, including directories, links not followed."""
-    seen = {}
-    for base, dirs, files in os.walk(root):
-        for name in sorted(dirs + files):
-            path = os.path.join(base, name)
-            st = os.lstat(path)
-            seen[os.path.relpath(path, root)] = (st.st_ino, st.st_mtime_ns, st.st_mode, st.st_size)
-    return seen
 
 
 def new_store(binary, name, run_id):
@@ -443,6 +417,7 @@ def main():
     binaries = sys.argv[1:]
     if not binaries:
         sys.exit("usage: check.py BINARY [BINARY ...]")
+    store_snapshot.controls(RUN)
     try:
         for binary in binaries:
             suite(Path(binary).resolve())

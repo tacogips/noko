@@ -218,7 +218,8 @@ Each turn gets a private folder `~/.noko/nokoapp/drafts/ID` with `work` as worki
 Save, under the project lock:
 
 1. Remove a leftover `sources/.draft-stage`, only if it is our private folder with at most our private `workflow.json`. Otherwise 500 `corrupt_storage`.
-2. Create the stage (0700) and the file (0600), write, sync the file and the folder.
+2. Create the stage (0700) and the file (0600), write, sync the file and the folder, and close both. A failed close
+   publishes nothing and is never retried.
 3. `renameatx_np(…, RENAME_EXCL)` to `sources/ID`. An existing name is 409.
 4. Sync `sources`. If this fails, the source exists and the reply is 503 `publication_uncertain`.
 
