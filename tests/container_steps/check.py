@@ -55,6 +55,9 @@ PLATFORM_VARIABLES = {"LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
 
 # Seconds a case waits for its fake guest to appear.
 GUEST_SECONDS = 120
+# Seconds a teardown waits for a guest asked to stop; the longest guest that
+# does not look for the request ends within 60 s by itself.
+STOP_SECONDS = 90
 
 
 class Box(cs.Home):
@@ -68,6 +71,8 @@ class Box(cs.Home):
         self.engine = self.bin / "docker"
         self.engine.write_text("#!%s -IB\n%s" % (PYTHON, (HERE / "fake_engine.py").read_text()))
         self.engine.chmod(0o700)
+        # Guests seen to have ended. Such a number is never probed again.
+        self.retired = set()
 
     def env(self, extra):
         env = super().env({"PATH": "%s:/usr/bin:/bin" % self.bin, "DOCKER_HOST": ENDPOINT,
@@ -105,9 +110,39 @@ class Box(cs.Home):
                 pid = int(box.read_text() or "0")
             except (FileNotFoundError, ValueError):
                 continue
-            if pid > 0 and cs.alive(pid):
+            if pid <= 0 or pid in self.retired:
+                continue
+            if cs.alive(pid):
                 out.append(pid)
+            else:
+                self.retired.add(pid)
         return out
+
+    def retire(self, pid):
+        """Forgets an ended guest, also in the box that names it, so that no
+        later removal signals the process group of its number."""
+        self.retired.add(pid)
+        for box in (self.bin / "boxes").iterdir():
+            try:
+                if box.read_text() == str(pid):
+                    box.unlink()
+            except FileNotFoundError:
+                pass
+
+    def gone(self, pid, seconds=5):
+        """True when the guest ends in time. Nothing is signalled."""
+        if cs.left_alive([pid], seconds):
+            return False
+        self.retired.add(pid)
+        return True
+
+    def stop(self, what, left=None):
+        """Asks every guest of the case to end, by the file the stubborn ones
+        look for, and waits for the listed ones."""
+        left = self.guests() if left is None else left
+        (self.bin / "stop").write_text("")
+        expect(not cs.left_alive(left, STOP_SECONDS), "%s: guests survive the stop %r" % (what, left))
+        self.retired.update(left)
 
     def released(self):
         """The listed guests that run their actions. A guest that is only listed
@@ -125,14 +160,10 @@ class Box(cs.Home):
             time.sleep(0.05)
 
     def close(self, what, leftover=False):
-        """Kills what is still listed. A guest nobody expected is a failure."""
+        """Stops what is still listed. A guest nobody expected is a failure."""
         left = self.guests()
-        for pid in left:
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
         expect(bool(left) == leftover, "%s: guests left %r" % (what, left))
+        self.stop(what, left)
 
     def empty_store(self):
         return not any(p.name != "owner.lock" for p in self.store.iterdir())
@@ -439,7 +470,7 @@ def case_stopping(binary, scratch, how):
         done = subprocess.CompletedProcess([], child.returncode, out, err)
         want = "timeout" if how == "run_deadline" else "cancelled"
         expect(cause(done) == want, how + " " + describe(done))
-        expect(cs.group_gone([guest]), how + " removes the container")
+        expect(h.gone(guest), how + " removes the container")
         expect(removals(h) == [r["name"] for r in h.runs()] and len(h.runs()) == 1, how + " one rm %r" % h.verbs())
     finally:
         # A failed case leaves no listed guest either.
@@ -447,27 +478,38 @@ def case_stopping(binary, scratch, how):
 
 
 def killed(h, plan, env=None, mark=None):
-    """A real SIGKILL of noko while the guest runs. The guest lives on."""
+    """A real SIGKILL of noko while the guest runs. The guest lives on; a case
+    whose guest does not ends here, before any lookup, resume or removal."""
     child = h.start(plan, env=env)
     try:
-        guest = h.wait_guest()
-        if mark:
-            cs.wait_file(h.bin / "marks" / mark)
-    finally:
-        child.kill()
-        out, err = child.communicate(timeout=TIMEOUT)
-    time.sleep(0.5)
-    expect(cs.alive(guest), "a container outlives its owner")
+        with cs.owned_driver(child, [], list, "killed"):
+            guest = h.wait_guest()
+            if mark:
+                cs.wait_file(h.bin / "marks" / mark)
+            child.kill()
+            out, err = child.communicate(timeout=TIMEOUT)
+        time.sleep(0.5)
+        survives = cs.alive(guest)
+        if not survives:
+            h.retire(guest)
+        expect(survives, "a container outlives its owner")
+        if not survives:
+            raise RuntimeError("the container ended with its owner")
+    except BaseException:
+        h.stop("killed")
+        raise
     return guest, out + err
 
 
 def case_killed_once(binary, scratch):
     h = Box(binary, scratch, "killed_once")
     guest, _ = killed(h, h.plan(box("stubborn")))
-    done = h.call("resume", *h.grant())
-    expect(cause(done) == "ambiguous" and len(h.runs()) == 1, "it is not repeated " + describe(done))
-    expect(cs.group_gone([guest]), "the resume removes the leftover")
-    h.close("killed_once")
+    try:
+        done = h.call("resume", *h.grant())
+        expect(cause(done) == "ambiguous" and len(h.runs()) == 1, "it is not repeated " + describe(done))
+        expect(h.gone(guest), "the resume removes the leftover")
+    finally:
+        h.close("killed_once")
 
 
 def case_settle_only(binary, scratch):
@@ -477,47 +519,55 @@ def case_settle_only(binary, scratch):
     plan = h.plan(box("stubborn", env=[{"name": "K", "secret": "MY_SECRET"}]),
                   {"profile": "later", "command": ["say", "x"], "output": "stdout"})
     guest, _ = killed(h, plan, env={"MY_SECRET": cs.SECRET})
-    h.registry("", {})
-    before = len(h.calls())
-    done = h.call("resume", *h.grant(), env={"NOKO_CONTAINER_MIN_FREE_MIB": "0"})
-    expect(cause(done) == "ambiguous", "settled without what a start needs " + describe(done))
-    expect(cs.group_gone([guest]), "the leftover is removed")
-    expect(h.verbs(before) == ["rm"], "only a removal %r" % h.verbs(before))
-    h.close("settle_only")
+    try:
+        h.registry("", {})
+        before = len(h.calls())
+        done = h.call("resume", *h.grant(), env={"NOKO_CONTAINER_MIN_FREE_MIB": "0"})
+        expect(cause(done) == "ambiguous", "settled without what a start needs " + describe(done))
+        expect(h.gone(guest), "the leftover is removed")
+        expect(h.verbs(before) == ["rm"], "only a removal %r" % h.verbs(before))
+    finally:
+        h.close("settle_only")
 
 
 def case_killed_repeat(binary, scratch):
     h = Box(binary, scratch, "killed_repeat")
     guest, _ = killed(h, h.plan(box("first", "done", repeatable=True)), mark="first")
-    done = h.call("resume", *h.grant())
-    expect(cause(done) == "succeeded", "a repeatable step repeats " + describe(done))
-    order = [(c["verb"], c.get("name") or c["argv"][-1]) for c in h.calls() if c["verb"] in ("run", "rm")]
-    names = {name for _, name in order}
-    expect([verb for verb, _ in order] == ["run", "rm", "run"] and len(names) == 1, "run, rm, run %r" % order)
-    expect(cs.group_gone([guest]), "the first container is gone")
-    h.close("killed_repeat")
+    try:
+        done = h.call("resume", *h.grant())
+        expect(cause(done) == "succeeded", "a repeatable step repeats " + describe(done))
+        order = [(c["verb"], c.get("name") or c["argv"][-1]) for c in h.calls() if c["verb"] in ("run", "rm")]
+        names = {name for _, name in order}
+        expect([verb for verb, _ in order] == ["run", "rm", "run"] and len(names) == 1, "run, rm, run %r" % order)
+        expect(h.gone(guest), "the first container is gone")
+    finally:
+        h.close("killed_repeat")
 
 
 def case_sweep_fails(binary, scratch):
     h = Box(binary, scratch, "sweep_fails")
     killed(h, h.plan(box("stubborn", repeatable=True)))
-    stored = h.snapshot()
-    h.behave(rm_fail=True, ls_fail=True)
-    done = h.call("resume", *h.grant())
-    expect(done.returncode == 1 and "container_unavailable node=c0 reason=engine_unavailable" in done.stderr,
-           "an unconfirmed removal refuses the resume " + describe(done))
-    expect(h.snapshot() == stored and len(h.runs()) == 1, "nothing is written or started")
-    h.close("sweep_fails", leftover=True)
+    try:
+        stored = h.snapshot()
+        h.behave(rm_fail=True, ls_fail=True)
+        done = h.call("resume", *h.grant())
+        expect(done.returncode == 1 and "container_unavailable node=c0 reason=engine_unavailable" in done.stderr,
+               "an unconfirmed removal refuses the resume " + describe(done))
+        expect(h.snapshot() == stored and len(h.runs()) == 1, "nothing is written or started")
+    finally:
+        h.close("sweep_fails", leftover=True)
 
 
 def case_other_engine(binary, scratch):
     h = Box(binary, scratch, "other_engine")
     killed(h, h.plan(box("stubborn", repeatable=True)))
-    stored, before = h.snapshot(), len(h.calls())
-    done = h.call("resume", *h.grant(), env={"DOCKER_HOST": "unix:///private/other.sock"})
-    expect(done.returncode == 1 and "denied" in done.stderr, "another engine is refused " + describe(done))
-    expect(h.snapshot() == stored and len(h.calls()) == before, "no change and no engine call %r" % h.verbs(before))
-    h.close("other_engine", leftover=True)
+    try:
+        stored, before = h.snapshot(), len(h.calls())
+        done = h.call("resume", *h.grant(), env={"DOCKER_HOST": "unix:///private/other.sock"})
+        expect(done.returncode == 1 and "denied" in done.stderr, "another engine is refused " + describe(done))
+        expect(h.snapshot() == stored and len(h.calls()) == before, "no change and no engine call %r" % h.verbs(before))
+    finally:
+        h.close("other_engine", leftover=True)
 
 
 def case_secret(binary, scratch, kill):
@@ -608,14 +658,16 @@ def case_deadline_after_kill(driver, scratch):
     The driver's scripted clock decides, so no run expires before the kill."""
     h = Box(driver, scratch, "late")
     guest, _ = killed(h, h.plan(box("stubborn", repeatable=True)))
-    env = {"RH_FAKE_NOW": "exact", "RH_FAKE_STRICT": "immediate", "RH_FAKE_EVIDENCE": str(h.root / "clock"),
-           "RH_STORE": str(h.store), "RH_RUN_ID": "7"}
-    before = len(h.calls())
-    done = h.call("resume", *h.grant(), env=env)
-    expect(cause(done) == "timeout" and len(h.runs()) == 1, "the deadline ends the run " + describe(done))
-    expect(h.verbs(before) == ["rm"], "one removal %r" % h.verbs(before))
-    expect(cs.group_gone([guest]), "the leftover is removed")
-    h.close("late")
+    try:
+        env = {"RH_FAKE_NOW": "exact", "RH_FAKE_STRICT": "immediate", "RH_FAKE_EVIDENCE": str(h.root / "clock"),
+               "RH_STORE": str(h.store), "RH_RUN_ID": "7"}
+        before = len(h.calls())
+        done = h.call("resume", *h.grant(), env=env)
+        expect(cause(done) == "timeout" and len(h.runs()) == 1, "the deadline ends the run " + describe(done))
+        expect(h.verbs(before) == ["rm"], "one removal %r" % h.verbs(before))
+        expect(h.gone(guest), "the leftover is removed")
+    finally:
+        h.close("late")
 
 
 def process(binary, scratch):

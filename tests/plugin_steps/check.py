@@ -10,6 +10,7 @@
 The expected values are written here. Everything runs below SCRATCH with its own
 HOME, plugins are shell scripts in a store written by this check, and the only
 network is a listener of this check on the loopback address."""
+import contextlib
 import hashlib
 import importlib.util
 import io
@@ -213,8 +214,11 @@ def pids_in(path, count, driver):
     raise RuntimeError("no " + str(path))
 
 
-# The script records itself and one child, then waits.
-SLEEPER = 'sleep 100 & printf "%s %s\\n" "$$" "$!" > "$NOKO_PLUGIN_STATE_DIR/pids"; wait; echo "{}"'
+# The script records itself and one child, then waits. The child ends after about
+# 100 s, or at once when a case that lost the guard writes the state file `stop`.
+SLEEPER = ('( i=0; while [ ! -e "$NOKO_PLUGIN_STATE_DIR/stop" ] && [ "$i" -lt 1000 ]; '
+           'do sleep 0.1; i=$((i+1)); done ) & '
+           'printf "%s %s\\n" "$$" "$!" > "$NOKO_PLUGIN_STATE_DIR/pids"; wait; echo "{}"')
 
 
 def no_run_folders(h, seconds=10):
@@ -224,6 +228,29 @@ def no_run_folders(h, seconds=10):
         if not left or time.monotonic() > end:
             return left
         time.sleep(0.1)
+
+
+@contextlib.contextmanager
+def owned_plugin(child, pids, count, release, what, seconds=10):
+    """Owns a driver whose plugin records `count` programs in `pids`. On every
+    exit the driver is reaped first and then the recorded programs must end
+    within `seconds`. No program is signalled: its number was read earlier and
+    may be another process's by now. A survivor fails the case and is then asked
+    to end through the `release` file of its script, as is one whose number was
+    never learned. A failure of this cleanup is reported and replaces nothing."""
+    try:
+        yield
+    finally:
+        try:
+            expect(cs.reap(child), what + ": the driver is reaped")
+            left = cs.left_alive(pids, seconds)
+            expect(not left, what)
+            if left or len(pids) < count:
+                release.parent.mkdir(parents=True, exist_ok=True)
+                release.touch()
+                expect(not cs.left_alive(left, 30), what + ": asked to end, they do")
+        except Exception:
+            expect(False, "%s: cleanup raised %s" % (what, traceback.format_exc()[-800:]))
 
 
 # ---------------------------------------------------------------- process
@@ -395,12 +422,10 @@ def case_refusals(binary, scratch):
 def crashed_running(h, plan):
     """A real SIGKILL of noko while the program of the first attempt sleeps."""
     child = started(h, plan)
-    try:
-        pids = pids_in(h.state("demo") / "pids", 2, child.pid)
-    finally:
+    pids = []
+    with owned_plugin(child, pids, 2, h.state("demo") / "stop", "the program dies with its owner"):
+        pids.extend(pids_in(h.state("demo") / "pids", 2, child.pid))
         child.kill()
-        child.communicate(timeout=TIMEOUT)
-    expect(cs.group_gone(pids, 10), "the program dies with its owner")
     return pids
 
 
@@ -436,13 +461,15 @@ def case_drift(binary, scratch):
 def case_drift_live(binary, scratch):
     """The second plugin is replaced while the first step runs."""
     h = Home(binary, scratch, "drift_live")
+    # The wait ends by itself after about 300 s if nothing ever asks it to.
     h.plugin("wait", 'echo "$$" > "$NOKO_PLUGIN_STATE_DIR/pids"; touch "$NOKO_PLUGIN_STATE_DIR/started"; '
-             'while [ ! -e "$NOKO_PLUGIN_STATE_DIR/go" ]; do sleep 0.1; done; echo "{}"')
+             'i=0; while [ ! -e "$NOKO_PLUGIN_STATE_DIR/go" ] && [ "$i" -lt 3000 ]; '
+             'do sleep 0.1; i=$((i+1)); done; echo "{}"')
     second = 'echo x >> "$NOKO_PLUGIN_STATE_DIR/starts"; echo "{}"'
     h.plugin("demo", second)
     child = started(h, write_plan(h, [literal("s", "{}"), node("a", "wait"), node("b", "demo")]))
     pids = []
-    with cs.owned_driver(child, pids, list, "drift_live leaves no program"):
+    with owned_plugin(child, pids, 1, h.state("wait") / "go", "drift_live leaves no program"):
         cs.wait_file(h.state("wait") / "started", PIDS_SECONDS)
         pids.extend(pids_in(h.state("wait") / "pids", 1, child.pid))
         h.plugin("demo", second + "\n# another build", version="1.0.1")
@@ -482,7 +509,7 @@ def case_stopping(binary, scratch, how):
     flags = h.grant() + (["--deadline-ms", "20000"] if how == "deadline" else [])
     child = started(h, one_step(h), *flags)
     marker, pids = h.state("demo") / "pids", []
-    with cs.owned_driver(child, pids, list, how + " ends the program and its child", seconds=10):
+    with owned_plugin(child, pids, 2, h.state("demo") / "stop", how + " ends the program and its child"):
         pids.extend(pids_in(marker, 2, child.pid))
         if how == "cancel":
             expect(h.call("cancel").returncode in (0, 1), "cancel is accepted")
@@ -509,13 +536,11 @@ def case_guard_killed(binary, scratch):
             expect(cause(done) == "ambiguous" and done.returncode == 1,
                    "a lost guard is never a success " + describe(done))
     finally:
-        # The program outlived its guard.
-        for pid in pids:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-        expect(not pids or cs.group_gone(pids, 10), "the lost guard's program and child end")
+        # The program outlived its guard. It is asked to stop and never
+        # signalled: a number read earlier may be another process's by now.
+        h.state("demo").mkdir(parents=True, exist_ok=True)
+        (h.state("demo") / "stop").touch()
+        expect(not cs.left_alive(pids, 30), "the lost guard's program and child end")
 
 
 def case_mixed(binary, scratch):

@@ -286,3 +286,90 @@ the_private_configuration_directory_is_made_and_removed :: proc(t: ^testing.T) {
 	config_close(&dir)
 	testing.expect(t, dir.n == 0 && posix.lstat(cstring(raw_data(kept.path[:])), &info) != .OK)
 }
+
+// A fake of commandrun.run that counts launches. The stop it is told about is
+// raised before the first probe or during the launch named by raise_at.
+@(private = "file")
+Engine_Fake :: struct {
+	raise_at: int, // 1-based launch during which the stop arrives; 0 is never
+	lost:     bool, // that launch could not be reaped
+	stopped:  bool,
+	launches: int,
+	verbs:    [8]string,
+	watched:  [8]bool, // whether the launch was given a stop to watch
+}
+
+@(private = "file", thread_local) fake: Engine_Fake
+
+@(private = "file")
+HEX_16 :: "0123456789abcdef"
+
+@(private = "file")
+fake_stopped :: proc(ctx: rawptr) -> bool {
+	return (^Engine_Fake)(ctx).stopped
+}
+
+@(private = "file")
+fake_command :: proc(guard: string, r: cr.Request, l: cr.Limits, cancelled: cr.Cancel_Check, ctx: rawptr, out: ^cr.Capture, a: mem.Allocator) -> (cr.End, cr.Run_Status) {
+	verb := r.argv[3] // RUNNER --host --config VERB
+	if fake.launches < len(fake.verbs) {
+		fake.verbs[fake.launches] = verb
+		fake.watched[fake.launches] = cancelled != nil
+	}
+	fake.launches += 1
+	out.n, out.total = 0, 0
+	if fake.launches == fake.raise_at {
+		fake.stopped = true
+		if cancelled != nil && cancelled(ctx) {return {}, .Lost if fake.lost else .Cancelled}
+	}
+	answer := ""
+	switch verb {
+	case "info": answer = "linux true true true true\n/var/lib/docker\n"
+	case "image": answer = "sha256:" + HEX_16 + HEX_16 + HEX_16 + HEX_16 + " linux 0\n"
+	}
+	out.n = copy(out.data[:], answer)
+	out.total = u64(out.n)
+	return {kind = .Exited, code = 0}, .Ended
+}
+
+@(private = "file")
+two_images :: proc() -> [3]Probe {
+	return {{engine = ENGINE, image = "tools:1"}, {engine = ENGINE, image = "other:3"}, {engine = ENGINE, image = "tools:1"}}
+}
+
+@(test)
+a_stop_ends_the_admission_probes :: proc(t: ^testing.T) {
+	stop := Stop{fake_stopped, &fake}
+	// Healthy: one info for the runner, then one inspect for each image.
+	fake = {}
+	probes := two_images()
+	_, reason := probe_with(fake_command, "/bin/noko", probes[:], stop, context.allocator)
+	testing.expect_value(t, reason, Reason.None)
+	testing.expect_value(t, fake.launches, 3)
+	testing.expect(t, fake.verbs[0] == "info" && fake.verbs[1] == "image" && fake.verbs[2] == "image")
+	testing.expect(t, fake.watched[0] && fake.watched[1] && fake.watched[2])
+	testing.expect(t, probes[0].id == probes[2].id && string(probes[1].id[:7]) == "sha256:")
+
+	// Already raised, during info, during the first image and during the last.
+	Row :: struct {raised: bool, raise_at, launches: int}
+	for row in ([?]Row{{true, 0, 0}, {false, 1, 1}, {false, 2, 2}, {false, 3, 3}}) {
+		fake = {stopped = row.raised, raise_at = row.raise_at}
+		probes = two_images()
+		_, got := probe_with(fake_command, "/bin/noko", probes[:], stop, context.allocator)
+		testing.expectf(t, got == .Cancelled, "%v: %v", row, got)
+		testing.expectf(t, fake.launches == row.launches, "%v: %d launches", row, fake.launches)
+	}
+
+	// A stop whose guard is lost stays the refusal of that probe.
+	fake = {raise_at = 1, lost = true}
+	probes = two_images()
+	_, reason = probe_with(fake_command, "/bin/noko", probes[:], stop, context.allocator)
+	testing.expect_value(t, reason, Reason.Engine_Unavailable)
+	testing.expect_value(t, fake.launches, 1)
+
+	// A removal ignores the stop.
+	fake = {stopped = true}
+	testing.expect(t, remove_with(fake_command, "/bin/noko", ENGINE, "noko-abc", context.allocator))
+	testing.expect_value(t, fake.launches, 1)
+	testing.expect(t, fake.verbs[0] == "rm" && !fake.watched[0])
+}

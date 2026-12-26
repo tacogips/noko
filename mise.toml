@@ -915,6 +915,14 @@ fi
 for name in root_result_stage Staged_Result wipe_staged session_result_main root_result_recheck Result_Trace trace_reader result_reader session_read_final_check native_result_write; do
   grep -q "'$name' is not exported by 'runhost'" "$d/probe-private.log"
 done
+here=$(pwd -P)
+# The observed export is a test seam: a normal program cannot name it.
+mkdir "$d/observed-probe"
+printf 'package main\nimport runhost "noko:runhost"\nmain :: proc() {_ = runhost.root_result_export_observed}\n' > "$d/observed-probe/main.odin"
+if odin check "$d/observed-probe" -vet -collection:noko="$here/odin" > "$d/observed-probe.log" 2>&1; then
+  echo "observed export probe compiled"; exit 1
+fi
+grep -q "'root_result_export_observed' is not declared by 'runhost'" "$d/observed-probe.log"
 mkdir -p "$d/itf"
 quint test tests/root_result/RootResult.qnt --backend rust --match '_run$' --seed=12345 --out-itf "$d/itf/{test}.itf.json"
 ls "$d"/itf/*.itf.json > "$d/itf.list"
@@ -3013,6 +3021,8 @@ for mode in $check_modes; do
   flags="-vet -o:$mode -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1"
   odin test odin/noderun $flags -out:"$d/noderun-$mode" > "$d/noderun-$mode.log" 2>&1 || { cat "$d/noderun-$mode.log"; exit 1; }
   grep -q "Finished 8 tests" "$d/noderun-$mode.log"
+  odin test odin/noderun/host $flags -out:"$d/host-$mode" > "$d/host-$mode.log" 2>&1 || { cat "$d/host-$mode.log"; exit 1; }
+  grep -q "Finished 2 tests" "$d/host-$mode.log"
   odin test tests/single_node_execution/native $flags -out:"$d/native-$mode" > "$d/native-$mode.log" 2>&1 || { cat "$d/native-$mode.log"; exit 1; }
   grep -q "Finished 2 tests" "$d/native-$mode.log"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,noderun,host -o:"$mode" -out:"$d/noko-$mode"
@@ -6107,7 +6117,8 @@ if [ -n "$check_release" ]; then
 fi
 python -B tests/command_steps/check.py process "$check_noko" "$scratch"
 python -B tests/command_steps/check.py noko "$check_noko" "$work/none/driver" "$scratch"
-python -B tests/command_steps/mutations.py "$scratch/mutations"
+# The phase logs are a sibling of scratch and stay after the run.
+python -B tests/command_steps/mutations.py "$scratch/mutations" "$root/command-logs.${scratch##*/}"
 '''
 
 [tasks."verify:data-steps"]

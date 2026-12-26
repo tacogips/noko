@@ -122,6 +122,7 @@ engine_reason_word :: proc(reason: crun.Reason) -> string {
 	case .Image_Unsupported: return "image_unsupported"
 	case .Out_Of_Memory: return "out_of_memory"
 	case .Io: return "io"
+	case .Cancelled: return "cancelled"
 	}
 	return "io"
 }
@@ -293,39 +294,32 @@ container_preflight :: proc(s: ^Session, out: ^Report, images: bool) -> bool {
 	}
 	if !images {return true}
 	guard := string(s.container.guard[:s.container.guard_n])
+	// lifetime: the image strings borrow targets, the engines s; both outlive
+	// the probes, which are joined before probe_images returns.
+	probes: [128]crun.Probe
+	nodes: [128]int
+	n := 0
 	for i in 0 ..< plan.n_nodes {
 		if !wanted[i] {continue}
-		seen := false
-		for j in 0 ..< i {
-			if wanted[j] && s.container.pins[j].runner == s.container.pins[i].runner {seen = true; break}
-		}
-		if seen {continue}
-		if r := crun.check_engine(guard, container_engine(s, i), s.a); r != .None {
-			return container_refuse(s, out, i, engine_reason_word(r))
-		}
+		probes[n] = {engine = container_engine(s, i), image = targets[i].image}
+		nodes[n] = i
+		n += 1
 	}
-	for i in 0 ..< plan.n_nodes {
-		if !wanted[i] {continue}
-		source := -1
-		for j in 0 ..< i {
-			if wanted[j] && s.container.pins[j].runner == s.container.pins[i].runner && targets[j].image == targets[i].image {
-				source = j
-				break
-			}
+	// Only a called workflow can see its stop before its run exists: the parent
+	// job's cancel. A root has not armed its signals yet.
+	stop: crun.Stop
+	if s.calls.frame != nil {stop = {s.platform.signalled, s.platform.ctx}}
+	if at, r := crun.probe_images(guard, probes[:n], stop, s.a); r != .None {
+		if r == .Cancelled {
+			report_error(out, "cancelled")
+			return false
 		}
-		identity: [crun.IMAGE_ID_BYTES]u8
-		id := ""
-		if source >= 0 {
-			id = s.container.pins[source].image_id
-		} else {
-			if r := crun.image_identity(guard, container_engine(s, i), targets[i].image, &identity, s.a); r != .None {
-				return container_refuse(s, out, i, engine_reason_word(r))
-			}
-			id = string(identity[:])
-		}
-		owned, err := strings.clone(id, s.a)
-		if err != nil {return container_refuse(s, out, i, "out_of_memory")}
-		s.container.pins[i].image_id = owned
+		return container_refuse(s, out, nodes[at], engine_reason_word(r))
+	}
+	for k in 0 ..< n {
+		owned, err := strings.clone(string(probes[k].id[:]), s.a)
+		if err != nil {return container_refuse(s, out, nodes[k], "out_of_memory")}
+		s.container.pins[nodes[k]].image_id = owned
 	}
 	return true
 }

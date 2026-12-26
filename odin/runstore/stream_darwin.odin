@@ -105,12 +105,20 @@ recheck_stream :: proc(fd: i32, size: u64, checkpoint_revision: u64, checkpoint:
 @(private)
 recheck_frames :: proc($FRAMES: int, fd: i32, revision, checkpoint_revision: u64, checkpoint: Digest, contract: Contract, mode: Image_Mode, digest: Digest, transfer: Transfer, cancel: Cancel_Check, cancel_ctx: rawptr, observe: Observer, observe_ctx: rawptr, last: ^[FRAME_BYTES]u8) -> (Digest, Reason) {
  digest := digest
+ // Without a callback the digest of a frame still lies in front of the next
+ // one of the same block, so only the first frame of a block takes two updates.
+ joined := cancel == nil && observe == nil
  block: Frame_Block(FRAMES)
  for rev in u64(2)..=revision {
   if cancel != nil && cancel(cancel_ctx) {return {}, .Cancelled}
   frame, r := block_frame(&block, fd, rev, revision, transfer)
   if r != .None {return {}, r}
-  next, good := verify_mode_frame(frame, digest, contract, mode)
+  chained: []u8
+  if joined && rev > block.first {
+   at := int(rev-block.first)*FRAME_BYTES
+   chained = block.bytes[at-size_of(Digest):at+FRAME_BYTES-size_of(Digest)]
+  }
+  next, good := verify_mode_frame(frame, digest, contract, mode, chained)
   if !good {return {}, .Corrupt}
   digest = next
   if last != nil && rev == revision {copy(last[:], frame)}

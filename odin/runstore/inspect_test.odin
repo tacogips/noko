@@ -542,3 +542,68 @@ a_successor_inspection_refuses_what_the_append_did_not_install :: proc(t: ^testi
  summary, status = inspect_successor(&fx.owner, fx.token, fx.predecessor, fx.successor, fx.head)
  refused(t, summary, status, .Corrupt, "resealed replacement")
 }
+
+// A close that fails publishes nothing on any inspection path: the image's, the
+// directory's or both. The image is closed first and each descriptor once; an
+// earlier failure and its owner invalidation stay.
+@(test)
+an_inspection_publishes_nothing_when_a_descriptor_does_not_close :: proc(t: ^testing.T) {
+ fx: Appended
+ defer appended_close(&fx)
+ if !appended_open(t, &fx, 2) {return}
+ identity, revision, digest := fx.successor.identity, fx.successor.revision, fx.successor.digest
+ wrong := digest
+ wrong[0] ~= 1
+ released :: proc(t: ^testing.T, summary: Summary, status: Status, want: Reason, release: Release_Fixture, name: string) {
+  testing.expectf(t, status.reason == want && status.revision == 0 && summary == (Summary{}), "%s %d: %v", name, release.fail, status.reason)
+  testing.expectf(t, release.calls == 2 && !release.kinds[0] && release.kinds[1], "%s %d: %d releases", name, release.fail, release.calls)
+ }
+
+ for fail in u8(1)..=3 {
+  release := Release_Fixture{fail = fail}
+  summary, status := inspect_selected(&fx.owner, fx.token, identity, revision, digest, nil, nil, nil, sync_selected, release_fixture, &release)
+  released(t, summary, status, .IO, release, "ordinary")
+  release = {fail = fail}
+  summary, status = inspect_live_through(&fx.owner, fx.token, identity, fx.successor, fx.head, sync_selected, release_fixture, &release)
+  released(t, summary, status, .IO, release, "live")
+  release = {fail = fail}
+  summary, status = inspect_successor_through(&fx.owner, fx.token, fx.predecessor, fx.successor, fx.head, sync_selected, release = release_fixture, release_ctx = &release)
+  released(t, summary, status, .IO, release, "successor")
+  // A close fault alone costs the owner nothing, and the next read is clean.
+  testing.expect(t, !fx.owner.poisoned && fx.owner.workspace == fx.head && fx.owner.active_stamp == fx.successor)
+  summary, status = inspect(&fx.owner, fx.token, identity, revision, digest)
+  testing.expect(t, status.reason == .None && status.revision == revision && summary.digest == digest)
+  summary, status = inspect_live(&fx.owner, fx.token, identity, fx.successor, fx.head)
+  testing.expect(t, status.reason == .None && status.revision == revision && summary.digest == digest)
+  summary, status = inspect_successor(&fx.owner, fx.token, fx.predecessor, fx.successor, fx.head)
+  testing.expect(t, status.reason == .None && status.revision == revision && summary.digest == digest)
+ }
+
+ // An earlier validation failure keeps its reason.
+ release := Release_Fixture{fail = 3}
+ summary, status := inspect_selected(&fx.owner, fx.token, identity, revision, wrong, nil, nil, nil, sync_selected, release_fixture, &release)
+ released(t, summary, status, .Corrupt, release, "ordinary after a failure")
+ release = {fail = 3}
+ summary, status = inspect_live_through(&fx.owner, fx.token, identity, fx.successor, fx.head, unsupported_barrier, release_fixture, &release)
+ released(t, summary, status, .Unsupported, release, "live after a failure")
+ release = {fail = 3}
+ summary, status = inspect_successor_through(&fx.owner, fx.token, fx.predecessor, fx.successor, fx.head, unsupported_barrier, release = release_fixture, release_ctx = &release)
+ released(t, summary, status, .Unsupported, release, "successor after a failure")
+ testing.expect(t, !fx.owner.poisoned && fx.owner.workspace == fx.head)
+
+ // Ownership loss still revokes the cursor when a close fails too.
+ release = {fail = 3}
+ summary, status = inspect_live_through(&fx.owner, fx.token, identity, fx.successor, fx.head, lost_barrier, release_fixture, &release)
+ released(t, summary, status, .Ownership_Lost, release, "live after ownership loss")
+ testing.expect(t, fx.owner.poisoned && fx.owner.workspace == nil && fx.owner.active_stamp == (Stamp{}))
+}
+
+@(private = "file")
+unsupported_barrier :: proc "contextless" (file, directory: i32) -> Reason {
+ return .Unsupported
+}
+
+@(private = "file")
+lost_barrier :: proc "contextless" (file, directory: i32) -> Reason {
+ return .Ownership_Lost
+}

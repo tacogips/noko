@@ -9,6 +9,11 @@ inspect :: proc(owner: ^Owner, token: u64, identity: rs.Identity, checkpoint_rev
  return inspect_selected(owner, token, identity, checkpoint_revision, checkpoint, cancel, cancel_ctx, nil, sync_selected)
 }
 
+// Every inspection closes the image and then the run directory, each once, before
+// it publishes anything. A read whose descriptors do not close is an I/O failure
+// with no summary and no revision; an earlier failure keeps its own reason.
+// `release` is that close, and a test replaces it.
+
 // inspect of the head the caller holds as its live cursor, at its own stamp. For
 // the cursor of a nonterminal window append the facts that append verified are
 // reused: both passes around the barrier still read every byte and recompute the
@@ -19,7 +24,7 @@ inspect_live :: proc(owner: ^Owner, token: u64, identity: rs.Identity, stamp: St
 }
 
 @(private)
-inspect_live_through :: proc(owner: ^Owner, token: u64, identity: rs.Identity, stamp: Stamp, head: ^rs.Workspace, barrier: Barrier) -> (summary: Summary, status: Status) {
+inspect_live_through :: proc(owner: ^Owner, token: u64, identity: rs.Identity, stamp: Stamp, head: ^rs.Workspace, barrier: Barrier, release: Release = native_release, release_ctx: rawptr = nil) -> (summary: Summary, status: Status) {
  known: Maybe(Verified_Tail)
  if identity == stamp.identity && cursor_valid(owner, token, i32(posix.getpid()), stamp, head) {
   if tail := owner.verified; tail.live && tail.stamp == stamp && tail.head == head && tail.header == head.header &&
@@ -27,19 +32,42 @@ inspect_live_through :: proc(owner: ^Owner, token: u64, identity: rs.Identity, s
    known = tail
   }
  }
- return inspect_selected(owner, token, identity, stamp.revision, stamp.digest, nil, nil, known, barrier)
+ return inspect_selected(owner, token, identity, stamp.revision, stamp.digest, nil, nil, known, barrier, release, release_ctx)
 }
 
 @(private)
-inspect_selected :: proc(owner: ^Owner, token: u64, identity: rs.Identity, checkpoint_revision: u64, checkpoint: Digest, cancel: Cancel_Check, cancel_ctx: rawptr, known: Maybe(Verified_Tail), barrier: Barrier) -> (summary: Summary, status: Status) {
+inspect_selected :: proc(owner: ^Owner, token: u64, identity: rs.Identity, checkpoint_revision: u64, checkpoint: Digest, cancel: Cancel_Check, cancel_ctx: rawptr, known: Maybe(Verified_Tail), barrier: Barrier, release: Release = native_release, release_ctx: rawptr = nil) -> (summary: Summary, status: Status) {
  status.phase = .Read
  dir, opened := open_run_directory(owner, token, identity.run_id)
  if opened.reason != .None {return {}, opened}
- defer if status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
- defer posix.close(posix.FD(dir))
+ image: i32 = -1
+ result, read := inspect_opened(owner, token, identity, checkpoint_revision, checkpoint, cancel, cancel_ctx, known, barrier, dir, &image)
+ status = inspect_released(owner, read, image, dir, release, release_ctx)
+ if status.reason != .None {return}
+ summary = result
+ return
+}
+
+// Closes what an inspection opened and settles its status. Ownership loss still
+// revokes the owner's cursor, after the descriptors are closed.
+@(private = "file")
+inspect_released :: proc(owner: ^Owner, read: Status, image, dir: i32, release: Release, release_ctx: rawptr) -> Status {
+ status := read
+ released := image < 0 || release(image, release_ctx)
+ if !release(dir, release_ctx) {released = false}
+ if status.reason == .None && !released {status.reason = .IO; status.revision = 0}
+ if status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
+ return status
+}
+
+// The inspection below the opened run directory. It opens the image into image^,
+// which the caller closes, and closes neither descriptor itself.
+@(private = "file")
+inspect_opened :: proc(owner: ^Owner, token: u64, identity: rs.Identity, checkpoint_revision: u64, checkpoint: Digest, cancel: Cancel_Check, cancel_ctx: rawptr, known: Maybe(Verified_Tail), barrier: Barrier, dir: i32, image: ^i32) -> (summary: Summary, status: Status) {
+ status.phase = .Read
  fd, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
  if reason != .None {status.reason = reason; return}
- defer posix.close(posix.FD(fd))
+ image^ = fd
  status.phase = .Validate
  header, result, valid := validate_selected(dir, fd, owner.root_device, owner.root_uid, checkpoint_revision, checkpoint, cancel, cancel_ctx, known = known, barrier = barrier)
  if valid != .None {status.reason = valid; return}
@@ -77,7 +105,7 @@ inspect_successor :: proc(owner: ^Owner, token: u64, predecessor, successor: Sta
 }
 
 @(private)
-inspect_successor_through :: proc(owner: ^Owner, token: u64, predecessor, successor: Stamp, head: ^rs.Workspace, barrier: Barrier, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (summary: Summary, status: Status) {
+inspect_successor_through :: proc(owner: ^Owner, token: u64, predecessor, successor: Stamp, head: ^rs.Workspace, barrier: Barrier, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, release: Release = native_release, release_ctx: rawptr = nil) -> (summary: Summary, status: Status) {
  status.phase = .Read
  if !cursor_valid(owner, token, i32(posix.getpid()), successor, head) || predecessor.identity != successor.identity ||
     predecessor.revision < 1 || predecessor.revision >= successor.revision || successor.revision-predecessor.revision != 1 {
@@ -86,11 +114,21 @@ inspect_successor_through :: proc(owner: ^Owner, token: u64, predecessor, succes
  }
  dir, opened := open_run_directory(owner, token, successor.identity.run_id)
  if opened.reason != .None {return {}, opened}
- defer if status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
- defer posix.close(posix.FD(dir))
+ image: i32 = -1
+ result, read := successor_opened(owner, token, predecessor, successor, head, barrier, cancel, cancel_ctx, dir, &image)
+ status = inspect_released(owner, read, image, dir, release, release_ctx)
+ if status.reason != .None {return}
+ summary = result
+ return
+}
+
+// The successor inspection below the opened run directory, like inspect_opened.
+@(private = "file")
+successor_opened :: proc(owner: ^Owner, token: u64, predecessor, successor: Stamp, head: ^rs.Workspace, barrier: Barrier, cancel: Cancel_Check, cancel_ctx: rawptr, dir: i32, image: ^i32) -> (summary: Summary, status: Status) {
+ status.phase = .Read
  fd, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
  if reason != .None {status.reason = reason; return}
- defer posix.close(posix.FD(fd))
+ image^ = fd
  status.phase = .Validate
  if !private_named_binding(dir, fd, "journal", .Image, owner.root_device, owner.root_uid) {status.reason = .Ownership_Lost; return}
  before, ok := fd_metadata(fd)

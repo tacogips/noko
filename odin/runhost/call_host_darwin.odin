@@ -376,7 +376,10 @@ call_child :: proc(slot: ^Call_Slot, job: ^fr.Job, name: wc.Call_Name, run_id: u
 		frame.end, frame.has_end, frame.text_n = {}, false, 0
 		_ = execute_with_host(req, child_platform(frame), nil, tree.a, report, nil, false, nil, nil, frame)
 		busy := report.kind == .Error && strings.has_prefix(report_code(report), "busy")
-		if op != .Resume || frame.has_end || !busy || fr.job_cancelled(job) {break}
+		// The admission probes of a reopen saw the stop and wrote nothing. The
+		// next try sees it first, prepares only the removal and records the end.
+		stopped := report.kind == .Error && report_code(report) == "cancelled"
+		if op != .Resume || frame.has_end || !(stopped || busy && !fr.job_cancelled(job)) {break}
 		child_wait(frame, 20)
 	}
 	call_cut("call_child_done")
@@ -406,6 +409,12 @@ call_settle :: proc(slot: ^Call_Slot, job: ^fr.Job, report: ^Report, name: wc.Ca
 	// proves no such thing.
 	if state == .Debris || state == .Absent {
 		switch code {
+		case "cancelled":
+			// The child's admission saw the parent job's stop. Nothing ran.
+			if fr.job_cancelled(job) {
+				fr.job_command_stopped(job)
+				return
+			}
 		case "input_unknown":
 			call_fail(job, .Input_Unknown, name)
 			return

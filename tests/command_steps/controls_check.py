@@ -21,6 +21,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 import mutation_unit  # noqa: E402
+import odin_paths  # noqa: E402
 
 FAILURES = []
 
@@ -125,6 +126,158 @@ def staged_import(scratch):
     (copy / "scripts" / "check_modes.py").rename(copy / "scripts" / "check_modes.absent")
     done = load()
     expect(done.returncode != 0 and "check_modes" in done.stderr, "a stage without check_modes still imports it")
+
+
+def command_verdicts(scratch):
+    """The command controls credit only a completed rejection, keep every whole
+    phase output and report their problems in order."""
+    command = load("command_verdict_controls", "tests/command_steps/mutations.py")
+
+    def stage(work, name):
+        copy = work / name
+        copy.mkdir(parents=True)
+        (copy / "f").write_text("old\n")
+        return copy
+
+    reason = "is never repeated"
+    summary = "command_steps case crash_plain: 4 checks, 1 failures\n"
+    assertion = "FAIL it %s rc=0\n" % reason
+    long = "first line\n" + "filler\n" * 2000 + "last line\n"
+
+    def judged(kind, edited, clean=(0, "")):
+        def check(copy):
+            return clean if (copy / "f").read_text() == "old\n" else edited
+        if kind == "case":
+            check.case_name = "crash_plain"
+        check.unit_verdict = kind == "unit"
+        return check
+
+    # name of the row, the kind of check, the edited result, caught or not
+    rows = [
+        ("genuine", "case", (1, assertion + summary), True),
+        ("signal", "case", (-11, assertion + summary), False),
+        ("no summary", "case", (1, assertion), False),
+        ("another case", "case", (1, assertion + summary.replace("crash_plain", "sigkill")), False),
+        ("no failure counted", "case", (1, assertion + summary.replace("1 failures", "0 failures")), False),
+        ("reason outside an assertion", "case", (1, "Traceback: %s\n%s" % (reason, summary)), False),
+        ("status two", "case", (2, assertion + summary), False),
+        ("build failure", "case", (1, "BUILD FAILED " + assertion + summary), False),
+        ("survivor", "case", (0, summary.replace("1 failures", "0 failures")), False),
+        ("unit failure", "unit", (1, reason), True),
+        ("unit unusable", "unit", (2, reason), False),
+    ]
+    for index, (what, kind, edited, caught) in enumerate(rows):
+        work = scratch / str(index)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            got = command.run_controls(work, [(what, "f", "old", "new", judged(kind, edited), reason)], stage)
+        expect((not got) == caught, "command verdict %s: %r" % (what, got))
+        log = work / "logs" / "m1-edited.log"
+        source = "unit verdict" if kind == "unit" else "build exit" if what == "build failure" else "case exit"
+        expect(log.read_text() == "%s %d\n%s" % (source, edited[0], edited[1]), "command verdict %s: the log" % what)
+        clean = (work / "logs" / "m1-unedited.log").read_text()
+        expect(clean == ("unit verdict" if kind == "unit" else "case exit") + " 0\n",
+               "command verdict %s: the clean log %r" % (what, clean))
+
+    # The replay runner's own failures.
+    real = command.replay
+    for what, edited, caught in (("divergence", (1, "cause differs"), True), ("signal", (-6, "cause"), False),
+                                 ("no traces", (1, "TRACES FAILED cause"), False)):
+        check = judged("replay", edited)
+        command.replay = check
+        try:
+            got = command.rejected(check, *edited, "cause")
+        finally:
+            command.replay = real
+        expect(got == caught, "replay verdict %s: %r" % (what, got))
+
+    work = scratch / "baseline"
+    got = command.run_controls(work, [("baseline", "f", "old", "new",
+                                       judged("case", (0, ""), clean=(1, long)), reason)], stage)
+    log = work / "logs" / "m1-unedited.log"
+    saved = log.read_text().splitlines()
+    expect(len(got) == 1 and "unedited copy fails" in got[0] and str(log) in got[0], "baseline: %r" % got[:1])
+    expect(saved[:2] == ["case exit 1", "first line"] and saved[-1] == "last line" and len(saved) == 2003,
+           "baseline: %d lines saved" % len(saved))
+    expect(not (work / "logs" / "m1-edited.log").exists(), "baseline: the edit still ran")
+
+    names = [c[0] for c in command.CONTROLS]
+    expect([n.split()[0] for n in names] == ["M%d" % i for i in range(1, 13)], "M1 to M12 once each: %r" % names)
+    survivors = [(n, "f", "old", "new", judged("unit", (0, "")), "r") for n in names]
+    with contextlib.redirect_stdout(io.StringIO()):
+        got = command.run_controls(scratch / "all", survivors, stage)
+    expect([p.split(":")[0] for p in got] == names, "every survivor in order: %r" % [p[:20] for p in got])
+
+
+    for out, source in ((command.NO_TRACES, "synthetic status"), ("TRACES FAILED quint", "quint exit"),
+                        ("BUILD FAILED odin", "build exit"), ("cause differs", "replay exit")):
+        got = command.source_of(command.replay, out)
+        expect(got == source, "the source of %r: %r" % (out, got))
+
+    # A log that cannot be written fails its control before the edit.
+    work = scratch / "unwritable"
+    (work / "logs" / "m1-unedited.log").mkdir(parents=True)
+    with contextlib.redirect_stdout(io.StringIO()):
+        got = command.run_controls(work, [("evidence", "f", "old", "new", judged("unit", (1, reason)), reason)], stage)
+    expect(len(got) == 1 and "no saved evidence" in got[0], "unwritable: %r" % got)
+    expect(not (work / "logs" / "m1-edited.log").exists(), "unwritable: the edit still ran")
+
+
+def retained_evidence(scratch):
+    """The destinations the feature task passes: the whole output of a failed
+    baseline is read back after the tree of the run is gone."""
+    command = load("command_evidence_controls", "tests/command_steps/mutations.py")
+    task = 'python -B tests/command_steps/mutations.py "$scratch/mutations" "$root/command-logs.${scratch##*/}"\n'
+    expect((ROOT / "mise.toml").read_text().count(task) == 1, "the task keeps its logs outside its scratch tree")
+
+    def stage(work, name):
+        copy = work / name
+        copy.mkdir(parents=True)
+        (copy / "f").write_text("old\n")
+        return copy
+
+    long = "first line\n" + "filler\n" * 2000 + "last line\n"
+
+    def check(copy):
+        return 1, long
+
+    check.case_name = "crash_plain"
+    command.CONTROLS = [("baseline", "f", "old", "new", check, "r")]
+    command.command_stage = stage
+    saved_root, saved_argv = os.environ.get("ODIN_BUILD_ROOT"), sys.argv
+    output, code = io.StringIO(), None
+    try:
+        os.environ["ODIN_BUILD_ROOT"] = str(scratch / "build-root")
+        root = odin_paths.build_dir(ROOT)
+        run = root / "run.evidence"
+        run.mkdir()
+        sys.argv = ["mutations.py", str(run / "mutations"), str(root / "command-logs.run.evidence")]
+        with contextlib.redirect_stdout(output):
+            try:
+                command.main()
+            except SystemExit as stopped:
+                code = stopped.code
+        run.rename(root / "gone")
+        sys.argv = ["mutations.py", str(root / "run.inside"), str(root / "run.inside" / "logs")]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                command.main()
+            expect(False, "logs inside the work directory are accepted")
+        except SystemExit as stopped:
+            expect("inside the work directory" in str(stopped.code), "inside: %r" % stopped.code)
+    finally:
+        sys.argv = saved_argv
+        if saved_root is None:
+            os.environ.pop("ODIN_BUILD_ROOT", None)
+        else:
+            os.environ["ODIN_BUILD_ROOT"] = saved_root
+    lines = output.getvalue().splitlines()
+    advertised = [line.split(": ", 1)[1] for line in lines if line.startswith("command_steps mutation logs: ")]
+    expect(code == 1 and len(advertised) == 1, "evidence: %r %r" % (code, advertised))
+    log = Path(advertised[0]) / "m1-unedited.log" if advertised else scratch / "none"
+    expect(any(str(log) in line for line in lines), "the failure names the retained log")
+    text = log.read_text() if log.exists() else ""
+    expect(text == "case exit 1\n" + long, "the retained log holds %d bytes" % len(text))
 
 
 def load(name, relative):
@@ -559,6 +712,106 @@ FIRST, SECOND = key(1, 0), key(2, 1, attempt=2)
 LITERAL_DONE = [(0, FIRST), (1, FIRST), (3, FIRST)]
 
 
+def terminal(decisive=SECOND, used=2, highest=2, sink=b"x"):
+    """An alter of image() that completes the success of its last record, the
+    sixth: the two tickets used, the decisive key and the sink."""
+    def alter(number, body):
+        if number == 5:
+            body[678:782] = decisive
+            body[782:786] = used.to_bytes(4, "little")
+            body[786:794] = highest.to_bytes(8, "little")
+            if sink:
+                body[794:798] = len(sink).to_bytes(4, "little")
+                body[798:830] = hashlib.sha256(sink).digest()
+    return alter
+
+
+def canonical_rows():
+    """(what, cut point, sealed image, the reason it is refused, or None for an
+    image the store opens)."""
+    def dispatched(k=SECOND, **more):
+        return "after_dispatch:2", image(*LITERAL_DONE, (0, k), (1, k), **more)
+
+    def done(alter=None):
+        records = [*LITERAL_DONE, (0, SECOND), (1, SECOND), (3, SECOND)]
+        return "after_receipt_commit:2", image(*records, cause=1, alter=alter)
+
+    def changed(*alters):
+        def alter(number, body):
+            for one in alters:
+                one(number, body)
+        return alter
+
+    waved = dict(serial=2, step=1, wave=1, attempt=2)
+    return [
+        ("a budget of one for two tickets", *dispatched(budget=1), "key serial"),
+        ("a budget of exactly two", *dispatched(budget=2), None),
+        ("serial zero", *dispatched(key(0, 1, attempt=2)), "key serial"),
+        ("the last step", *dispatched(key(2, 127, attempt=2)), None),
+        ("a step past the last", *dispatched(key(2, 128, attempt=2)), "key step"),
+        ("the highest attempt", *dispatched(key(2, 1, attempt=8)), None),
+        ("an attempt past it", *dispatched(key(2, 1, attempt=9)), "key attempt"),
+        ("a wave below the serial", *dispatched(key(**waved)), None),
+        ("a wave equal to the serial", *dispatched(key(2, 1, wave=2, attempt=2)), "key wave and item"),
+        ("an item without a wave", *dispatched(key(2, 1, item=1, attempt=2)), "key wave and item"),
+        ("the last static item", *dispatched(key(item=7, **waved), version=4), None),
+        ("a static item past it", *dispatched(key(item=8, **waved), version=4), "key wave and item"),
+        ("the last dynamic item", *dispatched(key(item=253, **waved), version=5), None),
+        ("a dynamic item past it", *dispatched(key(item=254, **waved), version=5), "key wave and item"),
+        ("a dirty second issue slot", *dispatched(alter=at(0, 307, b"\x01")), "unused issued slot"),
+        ("a dirty absent terminal", *dispatched(alter=at(0, 597, b"\x01")), "absent terminal"),
+        ("a success", *done(terminal()), None),
+        ("a success without a decisive key or sink", *done(), "success without a sink"),
+        ("a success without a decisive key", *done(terminal(decisive=bytes(104))), "without a decisive key"),
+        ("a success without a sink", *done(terminal(sink=b"")), "success without a sink"),
+        ("a decisive key beyond the tickets used", *done(terminal(used=1)), "beyond its counts"),
+        ("more tickets used than the budget", *done(terminal(used=33)), "terminal counts"),
+        ("the largest output",
+         *done(changed(terminal(), at(5, 456, (196_633).to_bytes(4, "little")))), None),
+        ("an output past it",
+         *done(changed(terminal(), at(5, 456, (196_634).to_bytes(4, "little")))), "output reference"),
+        ("a dirty second closed slot",
+         *done(changed(terminal(), at(5, 493, b"\x01"))), "unused closed slot"),
+        ("a route that is not flagged", *done(changed(terminal(), at(5, 577, b"\x01"))), "unused route slot"),
+    ]
+
+
+def canonical_journals(scratch):
+    """The command checks refuse what the store would not open, before a resume
+    and before an observed dispatch is signalled, and keep the boundaries."""
+    data = load("data_canonical", "tests/data_steps/check.py")
+    live = SimpleNamespace(poll=lambda: None)
+    for index, (what, point, journal, reason) in enumerate(canonical_rows()):
+        where = scratch / str(index)
+        where.mkdir(parents=True)
+        calls = []
+        cut_home(data, journal, [], 42, calls)
+        data.cs.failures.clear()
+        raised = False
+        try:
+            data.case_crash(str(scratch / "driver"), where, point)
+        except data.cs.Cut:
+            raised = True
+        failures = list(data.cs.failures)
+        data.cs.failures.clear()
+        if reason is None:
+            expect(not raised and calls == ["run", "resume"], "%s: %r %r %r" % (what, raised, calls, failures[:2]))
+        else:
+            expect(raised and calls == ["run"] and len(failures) == 1 and reason in failures[0],
+                   "%s: %r %r %r" % (what, raised, calls, failures[:2]))
+        # The observation that precedes a signal judges by the same rules.
+        got = data.cs.outstanding(data.cs.journal_decoder(), journal)
+        expect((got is None) == (reason is not None), "%s: outstanding %r" % (what, got))
+        if reason is None and point.startswith("after_dispatch"):
+            store = where / "observed"
+            for part, name, text in (("0000000000000007", "journal", journal),
+                                     ("h-0000000000000007", "binding", b"x")):
+                (store / part).mkdir(parents=True)
+                (store / part / name).write_bytes(text)
+            expect(len(got) == 1 and data.cs.observe_dispatched(SimpleNamespace(store=store), live, got, seconds=0),
+                   "%s: not observed %r" % (what, got))
+
+
 def cut_home(module, journal, staged, code, calls):
     """Home.call of a driver that leaves `journal` and `staged` behind and ends
     a crash request with `code`."""
@@ -883,8 +1136,12 @@ MARKING_DRIVER = """
 import json, os, signal, subprocess, sys, time
 signal.signal(signal.SIGINT, signal.SIG_IGN)
 root, markers, lasting = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3] == "1"
-code = "import time; time.sleep(100)" if lasting else "import sys; sys.stdin.read()"
-held = [subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL if lasting else subprocess.PIPE,
+code = ("import os, sys, time; end = time.monotonic() + 100; [time.sleep(0.05) for _ in iter(lambda: "
+        "not os.path.exists(sys.argv[1]) and time.monotonic() < end, False)]" if lasting else
+        "import sys; sys.stdin.read()")
+# A program that lost its guard ends when the case asks it to.
+stop = os.path.join(root, "home", ".noko", "plugins", "state", "demo", "stop")
+held = [subprocess.Popen([sys.executable, "-c", code, stop], stdin=subprocess.DEVNULL if lasting else subprocess.PIPE,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=lasting)
         for _ in range(2)]
 with open(os.path.join(root, "fake.pids"), "w") as out:
@@ -930,7 +1187,7 @@ def remaining_drivers(scratch):
         ("lost guard", plugins, lambda w: plugins.case_guard_killed("fake", w),
          {state + "demo/pids": "LEADER CHILD\n"}, True),
     ]
-    real = subprocess.Popen
+    real, real_kill = subprocess.Popen, os.kill
     for index, (name, module, case, markers, lasting) in enumerate(rows):
         harness = module.cs
         for mode in ("missing", "timeout", "held"):
@@ -947,7 +1204,13 @@ def remaining_drivers(scratch):
             harness.Home.argv = lambda home, verb, args, written=written, keep_alive=keep_alive: [
                 sys.executable, "-B", "-c", MARKING_DRIVER, str(home.root), json.dumps(written), keep_alive]
             harness.failures.clear()
-            started, raised = [], None
+            started, raised, signalled = [], None, []
+
+            def kill(pid, number, signalled=signalled):
+                if number:
+                    signalled.append(pid)
+                real_kill(pid, number)
+
             with contextlib.ExitStack() as owned:
 
                 def keep(argv, *args, **keywords):
@@ -961,13 +1224,13 @@ def remaining_drivers(scratch):
                     started.append(child)
                     return child
 
-                subprocess.Popen = keep
+                subprocess.Popen, os.kill = keep, kill
                 try:
                     case(where)
                 except (RuntimeError, subprocess.TimeoutExpired) as error:
                     raised = error
                 finally:
-                    subprocess.Popen = real
+                    subprocess.Popen, os.kill = real, real_kill
                 # Observed before any fallback can hide a survivor.
                 recorded = [int(x) for path in where.glob("*/fake.pids") for x in path.read_text().split()]
                 gone = len(recorded) == 2 and ended(harness, recorded)
@@ -975,6 +1238,8 @@ def remaining_drivers(scratch):
                     if harness.alive(pid):
                         os.kill(pid, signal.SIGKILL)
                 expect(gone, "%s: a program survives %r" % (what, recorded))
+                # Every program ends without a signal to its number.
+                expect(not set(signalled) & set(recorded), "%s: signalled %r" % (what, signalled))
                 expect(len(started) == 1, "%s: %d drivers" % (what, len(started)))
                 for child in started:
                     expect(child.returncode is not None, what + ": the driver survives")
@@ -985,6 +1250,212 @@ def remaining_drivers(scratch):
             else:
                 expect(isinstance(raised, subprocess.TimeoutExpired), "%s: the failure is %r" % (what, raised))
             harness.failures.clear()
+
+
+def plugin_fallback(scratch):
+    """The three plugin paths that end a driver themselves. A recorded number is
+    never signalled: the driver is reaped, one that ended is probed once, and a
+    survivor fails the case and is then asked to end through its file. No program
+    runs here; the numbers, the probes and the clock are stand-ins."""
+    children = load("command_fallback_children", "tests/command_steps/children.py")
+    departed, survivor = 424242, 424243
+    real_kill = os.kill
+    # name, path, the pids its marker gives (None: no marker), the label of a survivor
+    rows = [("crash", "crash", [departed, survivor], "the program dies with its owner"),
+            ("stop", "stop", [departed, survivor], "cancel ends the program and its child"),
+            ("drift survivor", "drift", [survivor], "drift_live leaves no program"),
+            ("drift departed", "drift", [departed], ""),
+            ("crash, no marker", "crash", None, ""),
+            ("stop, no marker", "stop", None, ""),
+            ("drift, no marker", "drift", None, "")]
+    for index, (what, path, found, label) in enumerate(rows):
+        where = scratch / str(index)
+        where.mkdir(parents=True)
+        plugins = load("plugin_fallback_%d" % index, "tests/plugin_steps/check.py")
+        cs = plugins.cs
+        clock, events, at_request, signalled, installs = [0.0], [], [], [], []
+        injected = KeyError(what)
+        release = "go" if path == "drift" else "stop"
+
+        def alive(pid):
+            events.append(("probe", pid))
+            if pid == departed:
+                # Ended, and at once another process has the number.
+                return events.count(("probe", pid)) > 1
+            if not any(where.rglob(release)):
+                return True
+            if not at_request:
+                at_request.append(list(cs.failures))
+            return False
+
+        def pids_in(marker, count, driver, found=found):
+            if found is None:
+                raise RuntimeError("no marker")
+            return list(found)
+
+        def reaped(child):
+            events.append(("reap", 0))
+            return True
+
+        def finished(child):
+            raise subprocess.TimeoutExpired("driver", 1)
+
+        def install(*args, real=plugins.install, **keywords):
+            installs.append(1)
+            if len(installs) == 3:
+                raise injected
+            real(*args, **keywords)
+
+        cs.alive, cs.reap = alive, reaped
+        cs.time = SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+        cs.wait_file = lambda path, seconds=60: ""
+        cs.Home.call = lambda home, verb, *args, env=None: subprocess.CompletedProcess([], 0, "{}", "")
+        plugins.pids_in, plugins.finished = pids_in, finished
+        plugins.started = lambda h, plan, *flags: SimpleNamespace(pid=1, kill=lambda: events.append(("kill", 0)))
+        if path == "drift":
+            # An exit before the case itself asks the first program to go on.
+            plugins.install = install
+        raised = None
+        os.kill = lambda pid, number: signalled.append(pid)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                if path == "crash":
+                    h = SimpleNamespace(state=lambda pid, where=where: where / pid)
+                    plugins.crashed_running(h, "plan")
+                elif path == "stop":
+                    plugins.case_stopping("fake", where, "cancel")
+                else:
+                    plugins.case_drift_live("fake", where)
+        except (KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
+            raised = error
+        finally:
+            os.kill = real_kill
+        failures = list(cs.failures)
+        cs.failures.clear()
+        probes = [pid for kind, pid in events if kind == "probe"]
+        expect(not signalled, "%s: signalled %r" % (what, signalled))
+        expect([e for e in events if e[0] != "kill"][:1] == [("reap", 0)], "%s: not reaped first %r" % (what, events[:3]))
+        expect(probes.count(departed) == (1 if found and departed in found else 0),
+               "%s: the departed number is probed %d times" % (what, probes.count(departed)))
+        want = [label] if label else []
+        expect(failures == want, "%s: failures %r" % (what, failures))
+        expect(at_request == ([want] if label else []), "%s: at the request %r" % (what, at_request))
+        asked = found is None or survivor in found
+        expect(any(where.rglob(release)) == asked, "%s: asked to end %r" % (what, not asked))
+        expect(clock[0] < 45, "%s: the teardown takes %.0f s" % (what, clock[0]))
+        if found is None:
+            expect(isinstance(raised, RuntimeError) and str(raised) == "no marker", "%s: %r" % (what, raised))
+        elif path == "stop":
+            expect(isinstance(raised, subprocess.TimeoutExpired), "%s: %r" % (what, raised))
+        elif path == "drift":
+            expect(raised is injected, "%s: %r" % (what, raised))
+        else:
+            expect(raised is None and ("kill", 0) in events, "%s: %r %r" % (what, raised, events[:3]))
+
+    # The crash cut with a second writer on the driver's output pipe.
+    plugins = load("plugin_fallback_held", "tests/plugin_steps/check.py")
+    cs, real_popen = plugins.cs, subprocess.Popen
+    where = scratch / "held"
+    where.mkdir(parents=True)
+    cs.reap = lambda child: children.reap(child, grace=1)
+    cs.alive = lambda pid: False
+    with contextlib.ExitStack() as owned:
+        child, writer = shared_output(owned, children, SLEEPER, real_popen, True, stdin=subprocess.DEVNULL,
+                                      stderr=subprocess.PIPE, text=True)
+        plugins.started = lambda h, plan, *flags: child
+        plugins.pids_in = lambda marker, count, driver: [departed, survivor]
+        began = time.monotonic()
+        plugins.crashed_running(SimpleNamespace(state=lambda pid: where / pid), "plan")
+        expect(time.monotonic() - began < 30, "held pipe: the teardown is bounded")
+        expect(child.returncode == -signal.SIGKILL and child.stdout.closed and child.stderr.closed,
+               "held pipe: the driver %r" % child.returncode)
+        expect(writer.poll() is None and not cs.failures, "held pipe: %r" % cs.failures)
+
+
+def departed_pids():
+    """A number seen to have ended gets no later probe and no signal, although
+    another process has it by then; a survivor is killed and reported."""
+    commands = load("command_departed", "tests/command_steps/check.py")
+    departed, survivor = 424242, 424243
+    probed, signalled = [], []
+
+    def alive(pid):
+        probed.append(pid)
+        # The departed number is taken again right after its exit was seen.
+        return pid == survivor or probed.count(pid) > 1
+
+    real_kill = os.kill
+    commands.alive, os.kill = alive, lambda pid, number: signalled.append((pid, number))
+    try:
+        started = time.monotonic()
+        gone = commands.group_gone([departed, survivor], seconds=0.2)
+    finally:
+        os.kill = real_kill
+    expect(not gone, "a surviving child passes")
+    expect(probed.count(departed) == 1, "the retired number is probed again: %r" % probed)
+    expect(signalled == [(survivor, signal.SIGKILL)], "signalled %r" % signalled)
+    expect(time.monotonic() - started < 30, "the wait is bounded")
+
+
+def killed_guest(scratch):
+    """The real killed path of the container checks, with a guest that is gone
+    when its survival is asked and whose number another process has after that."""
+    boxes = load("container_killed", "tests/container_steps/check.py")
+    commands = boxes.cs
+    pid = 424242
+    for what, survives in (("a guest that ended", False), ("a surviving guest", True)):
+        where = scratch / str(int(survives))
+        where.mkdir(parents=True)
+        probed, resumed, signalled = [], [], []
+
+        def wait_guest(h, seconds=None):
+            (h.bin / "boxes" / "noko-cut").write_text(str(pid))
+            (h.bin / "calls.jsonl").write_text(json.dumps({"verb": "run", "argv": []}) + "\n")
+            return pid
+
+        def alive(asked):
+            probed.append(asked)
+            # Alive exactly once when it survives; when it does not, gone once
+            # and another process's afterwards.
+            return (len(probed) == 1) == survives
+
+        def call(home, verb, *args, env=None):
+            resumed.append(verb)
+            return subprocess.CompletedProcess([], 0, '{"terminal":{"cause":"ambiguous"}}', "")
+
+        boxes.Box.wait_guest = wait_guest
+        commands.Home.argv = lambda home, verb, args: SLEEPER
+        commands.Home.call = call
+        commands.alive = alive
+        commands.failures.clear()
+        real_kill, real_killpg = os.kill, os.killpg
+
+        def kill(asked, number):
+            if asked == pid:
+                signalled.append(asked)
+            else:
+                real_kill(asked, number)
+
+        os.kill, os.killpg = kill, lambda asked, number: signalled.append(asked)
+        raised = None
+        try:
+            boxes.case_killed_once("fake", where)
+        except RuntimeError as error:
+            raised = error
+        finally:
+            os.kill, os.killpg = real_kill, real_killpg
+        failures = list(commands.failures)
+        commands.failures.clear()
+        expect(not signalled, "%s: signalled %r" % (what, signalled))
+        if survives:
+            expect(raised is None and resumed == ["resume"] and not failures and probed == [pid, pid],
+                   "%s: %r %r %r %r" % (what, raised, resumed, failures[:2], probed))
+        else:
+            calls = [p.read_text() for p in where.glob("*/bin/calls.jsonl")]
+            expect(raised is not None and failures == ["a container outlives its owner"],
+                   "%s: %r %r" % (what, raised, failures[:2]))
+            expect(probed == [pid] and not resumed and not any('"rm"' in text for text in calls),
+                   "%s: probed %r, resumed %r, calls %r" % (what, probed, resumed, calls))
 
 
 def plugin_pid_evidence(scratch):
@@ -1717,16 +2188,22 @@ def main():
     transcripts()
     builds(scratch / "builds")
     staged_import(scratch / "stages")
+    command_verdicts(scratch / "verdicts")
+    retained_evidence(scratch / "evidence")
     cleanup()
     case_cleanup(scratch / "cases")
     git_pause()
     jobs()
     crash_grants(scratch / "grants")
     crash_cuts(scratch / "cuts")
+    canonical_journals(scratch / "canonical")
     observation(scratch / "observed")
     cancelled_drivers(scratch / "cancelled")
     remaining_drivers(scratch / "drivers")
     plugin_pid_evidence(scratch / "pids")
+    departed_pids()
+    plugin_fallback(scratch / "fallback")
+    killed_guest(scratch / "killed")
     engine_cuts(scratch / "engine")
     fixture_ledgers(scratch / "ledgers")
     (scratch / "jobs" / "pure").mkdir(parents=True)

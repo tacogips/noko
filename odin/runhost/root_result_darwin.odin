@@ -55,24 +55,33 @@ Result_Trace :: struct {
 	verifying: bool,
 	seen:      int, // reads matched by the verifying replay
 	reads:     int, // result files read by both replays
+	probe:     ^Result_Probe, // lifetime: the caller's, outlives the release; nil in production
 	keys:      [fr.MAX_BUDGET]rs.Key,
 	refs:      [fr.MAX_BUDGET]rs.Ref,
 	ids:       [fr.MAX_BUDGET]Result_Identity,
 	pins:      [fr.MAX_BUDGET]i32, // only pins[:n] are descriptors
 }
 
-// Test seam: counts the result reads and pins of an export and refuses the pin
-// numbered deny_at. Nil in production.
+// Test seam: counts the result reads and pins of one export and refuses the pin
+// numbered deny_at.
 Result_Probe :: struct {
 	deny_at:                       int, // 0 refuses none
 	reads, pinned, released, peak: int,
 }
-root_result_probe: ^Result_Probe
+
+// The test seams of one export. Both production entries pass the zero value.
+// lifetime: ctx and probe are the caller's and outlive the export.
+Result_Hooks :: struct {
+	// Runs after staging and before the final checks, so a test can replace a
+	// pinned file at that exact moment.
+	after_stage: proc(ctx: rawptr),
+	ctx:         rawptr,
+	probe:       ^Result_Probe,
+}
 
 // False when the probe refuses this pin.
 @(private)
-result_pin_allowed :: proc() -> bool {
-	p := root_result_probe
+result_pin_allowed :: proc(p: ^Result_Probe) -> bool {
 	if p == nil {return true}
 	if p.deny_at == p.pinned + 1 {return false}
 	p.pinned += 1
@@ -85,8 +94,9 @@ result_pin_allowed :: proc() -> bool {
 result_trace_release :: proc(t: ^Result_Trace) {
 	for fd in t.pins[:t.n] {
 		close_fd(fd)
-		if root_result_probe != nil && fd >= 0 {root_result_probe.released += 1}
+		if t.probe != nil && fd >= 0 {t.probe.released += 1}
 	}
+	if t.probe != nil {t.probe.reads = t.reads}
 	t.n, t.seen, t.verifying = 0, 0, false
 }
 
@@ -136,7 +146,7 @@ trace_reader :: proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) -> (int, 
 		case t.n >= len(t.keys):
 			t.overflow = true
 			return n, .None
-		case result_pin_allowed():
+		case result_pin_allowed(t.probe):
 			t.keys[t.n], t.refs[t.n], t.ids[t.n], t.pins[t.n] = key, ref, id, fd
 			t.n += 1
 			pinned = true
@@ -148,11 +158,6 @@ trace_reader :: proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) -> (int, 
 	if len(dst) > 0 {mem.zero_explicit(raw_data(dst), len(dst))}
 	return 0, refused
 }
-
-// Test seam. It runs after staging and before the final checks, nil in
-// production, so tests can replace a pinned file at that exact moment.
-root_result_after_stage: proc(ctx: rawptr)
-root_result_after_stage_ctx: rawptr
 
 // Staged bytes are owned by the caller, who must wipe and delete them.
 @(private)
@@ -175,7 +180,7 @@ wipe_staged :: proc(s: ^Staged_Result, a: mem.Allocator) {
 // revision and terminal, and every later check is made against the files of
 // this read.
 @(private)
-root_result_stage :: proc(root: string, id: u64, a: mem.Allocator, expected: ^Receipt_Data = nil) -> (staged: Staged_Result, reason: st.Reason) {
+root_result_stage :: proc(root: string, id: u64, a: mem.Allocator, expected: ^Receipt_Data = nil, hooks := Result_Hooks{}) -> (staged: Staged_Result, reason: st.Reason) {
 	if id == 0 {return {}, .Invalid}
 	root_fd, device, _, rr_reason := walk_root(root)
 	if rr_reason != .None {return {}, rr_reason}
@@ -251,6 +256,7 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator, expected: ^Re
 		free(trace, a)
 	}
 	trace.inner = {host_fd = host, device = device, identity = header.identity}
+	trace.probe = hooks.probe
 	raise_result_pin_limit()
 
 	// A derived child replays from its authenticated seed, never as an entry.
@@ -288,11 +294,10 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator, expected: ^Re
 		staged.data = data
 	}
 
-	if root_result_after_stage != nil {root_result_after_stage(root_result_after_stage_ctx)}
+	if hooks.after_stage != nil {hooks.after_stage(hooks.ctx)}
 	staged.evidence.final_ok = root_result_recheck(&check, host, device, header, sfd, source[:sn]) &&
 		root_result_seed_unchanged(&check, root_fd, plan, derived, a) &&
 		root_result_rereplay(&check, root_fd, header, plan, receipt, contract, trace, ws_a, ws_b, staged.data, seed)
-	if root_result_probe != nil {root_result_probe.reads = trace.reads}
 	return staged, .None
 }
 
@@ -356,9 +361,17 @@ root_result_export_confirmed :: proc(root: string, id: u64, expected: Receipt_Da
 	return root_result_emit(root, id, &expected, write, wctx, a)
 }
 
+// Test adapter: the export of root_result_export under one invocation's own
+// seams. It exists in test builds only, so no other program can pass hooks.
+when ODIN_TEST {
+	root_result_export_observed :: proc(root: string, id: u64, hooks: Result_Hooks, write: rr.Writer, wctx: rawptr, a: mem.Allocator) -> Result_Outcome {
+		return root_result_emit(root, id, nil, write, wctx, a, hooks)
+	}
+}
+
 @(private)
-root_result_emit :: proc(root: string, id: u64, expected: ^Receipt_Data, write: rr.Writer, wctx: rawptr, a: mem.Allocator) -> Result_Outcome {
-	staged, reason := root_result_stage(root, id, a, expected)
+root_result_emit :: proc(root: string, id: u64, expected: ^Receipt_Data, write: rr.Writer, wctx: rawptr, a: mem.Allocator, hooks := Result_Hooks{}) -> Result_Outcome {
+	staged, reason := root_result_stage(root, id, a, expected, hooks)
 	if reason != .None {return .Unavailable}
 	defer wipe_staged(&staged, a)
 	emitted, _ := rr.emit(staged.evidence, staged.data, write, wctx)

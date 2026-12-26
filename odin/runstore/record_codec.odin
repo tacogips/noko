@@ -160,6 +160,8 @@ when ODIN_TEST {
 	record_decodes: int
 	@(private, thread_local)
 	frame_checks: int
+	@(private, thread_local)
+	frame_inputs: int // digest input updates of the frames checked
 }
 
 // Checks byte tags and slot counts; production replay must still check the

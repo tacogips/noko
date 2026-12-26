@@ -355,6 +355,42 @@ a_recheck_reads_wide_blocks_only_when_nothing_samples_it :: proc(t: ^testing.T) 
 	}
 }
 
+// An unsampled recheck gives the hash one span for every frame but the first of
+// its block; a sampled one keeps two parts per frame.
+@(test)
+a_wide_recheck_hashes_each_chained_frame_in_one_update :: proc(t: ^testing.T) {
+	for frames in ([?]int{0, 1, 2, RECHECK_BLOCK-1, RECHECK_BLOCK, RECHECK_BLOCK+1, MOST}) {
+		_, size := load(frames)
+		header, summary, scanned := validate_stream_prefixes_checked(0, u64(size), 0, {}, 0, nil, 0, nil, disk_transfer)
+		if !testing.expectf(t, scanned == .None, "%d frames: %v", frames, scanned) {return}
+		frame_inputs = 0
+		testing.expect_value(t, recheck_stream(0, u64(size), 0, {}, header, summary, disk_transfer), Reason.None)
+		testing.expectf(t, frame_inputs == frames+(frames+31)/32, "%d frames: %d updates", frames, frame_inputs)
+		probe := Cancel_Fixture{}
+		frame_inputs = 0
+		testing.expect_value(t, recheck_stream(0, u64(size), 0, {}, header, summary, disk_transfer, cancel_fixture, &probe), Reason.None)
+		testing.expectf(t, frame_inputs == 2*frames, "%d frames cancellable: %d updates", frames, frame_inputs)
+	}
+}
+
+// Both sides of a block boundary are refused: the digest and the body of the
+// last frame of one block and of the first of the next.
+@(test)
+a_wide_recheck_refuses_damage_on_both_sides_of_a_block :: proc(t: ^testing.T) {
+	frames :: MOST
+	for frame in ([?]int{0, 1, RECHECK_BLOCK-1, RECHECK_BLOCK}) {
+		for offset in ([?]int{14, 1055, 1056, FRAME_BYTES-1}) {
+			_, size := load(frames)
+			header, summary, scanned := validate_stream_prefixes_checked(0, u64(size), 0, {}, 0, nil, 0, nil, disk_transfer)
+			if !testing.expect_value(t, scanned, Reason.None) {return}
+			disk.images[0][HEADER_BYTES+frame*FRAME_BYTES+offset] ~= 1
+			frame_checks = 0
+			reason := recheck_stream(0, u64(size), 0, {}, header, summary, disk_transfer)
+			testing.expectf(t, reason == .Corrupt && frame_checks == frame+1, "frame %d offset %d: %v after %d", frame, offset, reason, frame_checks)
+		}
+	}
+}
+
 // A defect before a failed transfer wins within a wide block too; one behind it
 // is never reached.
 @(test)

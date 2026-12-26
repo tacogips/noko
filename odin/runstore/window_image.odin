@@ -123,9 +123,10 @@ scan_body :: proc(frame: []u8, header: rs.Header, revision: u64, contract: Contr
 
 // The envelope and chain digest of one frame of an image of this mode.
 @(private)
-verify_mode_frame :: proc(frame: []u8, previous: Digest, contract: Contract, mode: Image_Mode) -> (digest: Digest, ok: bool) {
-	if mode == .Window {return verify_frame_version(frame, previous, IMAGE_VERSION_WINDOW)}
-	return verify_frame_envelope(frame, previous, contract)
+verify_mode_frame :: proc(frame: []u8, previous: Digest, contract: Contract, mode: Image_Mode, chained: []u8 = nil) -> (digest: Digest, ok: bool) {
+	if mode == .Window {return verify_frame_wire(frame, previous, frame_magic(.V1), u64(IMAGE_VERSION_WINDOW), chained)}
+	if !contract_known(contract) {return {}, false}
+	return verify_frame_wire(frame, previous, frame_magic(contract), wire_version(contract), chained)
 }
 
 // The decisive closure of a canonical window overflow, or false. A successful

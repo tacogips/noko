@@ -237,18 +237,28 @@ def alive(pid):
     return True
 
 
-def group_gone(pids, seconds=5):
+def left_alive(pids, seconds=5):
+    """The pids still alive after at most `seconds`; nothing is signalled. An
+    exit seen once retires its number: it is never probed again, as it may
+    belong to another process by then."""
     end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        if not any(alive(p) for p in pids):
-            return True
+    left = list(pids)
+    while True:
+        left = [p for p in left if alive(p)]
+        if not left or time.monotonic() >= end:
+            return left
         time.sleep(0.05)
-    for p in pids:
+
+
+def group_gone(pids, seconds=5):
+    """True when every pid ends in time. Only a survivor is killed."""
+    left = left_alive(pids, seconds)
+    for p in left:
         try:
             os.kill(p, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    return False
+    return not left
 
 
 def wait_file(path, seconds=60):
@@ -675,9 +685,7 @@ def cut_problem(h, point, result):
     """Why the stored run is not the one cut at `point`, or None."""
     journal = journal_decoder()
     try:
-        image = (h.store / RUN_JOURNAL).read_bytes()
-        identity, records = bound_records(journal, image)
-        replay(journal, identity, records)
+        records, _ = stored(journal, (h.store / RUN_JOURNAL).read_bytes())
     except (OSError, journal.Bad) as error:
         return "no readable journal: %s" % error
     operations = [r["op"] for r in records]
@@ -998,12 +1006,108 @@ def replay(journal, identity, records):
     return live
 
 
+# odin/flowcore/types.odin, the item limits of odin/runstate/dynamic.odin and
+# the causes a failed closure may name in odin/runstore/image.odin.
+MAX_STEPS, MAX_CONCURRENCY, MAX_JOINED_BYTES = 128, 2, 196_633
+SERIAL_ITEMS, DYNAMIC_ITEMS = 8, 254
+FAILURE_CAUSES = (2, 4, 5, 9, 10)
+
+
+def number(data):
+    return int.from_bytes(data, "little")
+
+
+def canonical(journal, image):
+    """The fields of one image that the decoder and replay() leave unread, under
+    the rules of odin/runstore/image.odin. `image` has passed bound_records().
+    Raises journal.Bad."""
+    identity = bytes(image[12:84])
+    limit, dynamic = number(image[84:88]), number(image[8:10]) == 5
+    items = DYNAMIC_ITEMS if dynamic else SERIAL_ITEMS
+
+    def key(raw, revision):
+        serial, step, wave, item = (number(raw[at:at + 4]) for at in (80, 84, 88, 92))
+        journal.need(raw[:72] == identity and raw[72:80] == identity[:8], "key identity")
+        journal.need(1 <= serial <= limit, "key serial")
+        journal.need(step < MAX_STEPS, "key step")
+        journal.need(1 <= number(raw[96:104]) <= 2 * (revision - 1), "key attempt")
+        journal.need((wave == 0 and item == 0) or (0 < wave < serial and item < items), "key wave and item")
+        return serial, number(raw[96:104])
+
+    def output(size, digest):
+        journal.need(size <= MAX_JOINED_BYTES and (size > 0 or not any(digest)), "output reference")
+
+    for at in range(journal.HEADER_BYTES, len(image) - journal.SEAL_BYTES, journal.FRAME_BYTES):
+        body = bytes(image[at + 14:at + 1056])
+        op, revision = body[96], number(body[80:88])
+        issued, closed = number(body[411:415]), number(body[571:575])
+        journal.need(not any(body[203 + 104 * issued:411]), "an unused issued slot")
+        journal.need(not any(body[415 + 78 * closed:571]), "an unused closed slot")
+        for i in range(issued):
+            key(body[203 + 104 * i:307 + 104 * i], revision)
+        if any(body[97:201]):
+            key(body[97:201], revision)
+        for i in range(closed):
+            slot = body[415 + 78 * i:493 + 78 * i]
+            key(identity + slot[:32], revision)
+            journal.need(1 <= slot[40] <= 4, "closure disposition")
+            output(number(slot[41:45]), slot[45:77])
+            journal.need(slot[77] in FAILURE_CAUSES if slot[40] == 2 else slot[77] == 0, "closure failure")
+
+        journal.need(body[575] <= 1, "route flag")
+        if body[575] == 0:
+            journal.need(not any(body[576:597]), "an unused route slot")
+        else:
+            journal.need(op == 3 and body[201] == 1, "a route without a success")
+            kind = body[576]
+            following, worker, join, count, at_once = (number(body[i:i + 4]) for i in range(577, 597, 4))
+            if kind == 0:
+                journal.need(not any(body[577:597]), "a sink route")
+            elif kind == 1:
+                journal.need(following < MAX_STEPS and not any(body[581:597]), "a local route")
+            else:
+                journal.need(kind == 2 and following == 0 and worker < MAX_STEPS and join < MAX_STEPS and
+                             count <= items and 1 <= at_once <= MAX_CONCURRENCY and
+                             (dynamic or 0 < count and at_once <= count), "a fan-out route")
+
+        end = body[597:1042]
+        cause = end[80]
+        if cause == journal.CAUSE_NONE:
+            journal.need(not any(end), "an absent terminal")
+            continue
+        journal.need(cause <= 10, "terminal cause")
+        uncertain = number(end[441:445])
+        journal.need(uncertain <= 2 and not any(end[233 + 104 * uncertain:441]), "an unused uncertain slot")
+        journal.need(end[:72] == identity and number(end[72:80]) == revision, "terminal identity and revision")
+        used, highest = number(end[185:189]), number(end[189:197])
+        journal.need(used <= limit and highest <= 2 * (revision - 1), "terminal counts")
+        size, digest, decisive = number(end[197:201]), end[201:233], end[81:185]
+        output(size, digest)
+        if cause == journal.CAUSE_SUCCEEDED:
+            journal.need(size > 0 and any(digest), "success without a sink")
+            journal.need(any(decisive) and uncertain == 0, "success without a decisive key")
+        else:
+            journal.need(not any(end[197:233]), "a sink on an unsuccessful end")
+        named = [decisive] if any(decisive) else []
+        for raw in named + [end[233 + 104 * i:337 + 104 * i] for i in range(uncertain)]:
+            serial, attempt = key(raw, revision)
+            journal.need(attempt <= highest and serial <= used, "a terminal key beyond its counts")
+
+
+def stored(journal, image):
+    """The records of one image the store would open, and its live tickets."""
+    identity, records = bound_records(journal, image)
+    live = replay(journal, identity, records)
+    canonical(journal, image)
+    return records, live
+
+
 def outstanding(journal, image):
     """The (run, serial, step, wave, item) of every ticket that one image holds
     dispatched and not closed, empty once it is terminal. None for bytes that
     are not one whole sealed journal of a history without recovery."""
     try:
-        live = replay(journal, *bound_records(journal, image))
+        _, live = stored(journal, image)
     except journal.Bad:
         return None
     return {(int.from_bytes(k.raw[72:80], "little"), k.serial, k.step, k.wave, k.item)

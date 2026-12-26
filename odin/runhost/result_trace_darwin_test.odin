@@ -142,9 +142,8 @@ a_result_trace_releases_every_pin_once :: proc(t: ^testing.T) {
 	if !testing.expect(t, err == nil) {return}
 	defer free(trace)
 	probe: Result_Probe
-	// lifetime: the probe is this frame's local and the defer clears the seam.
-	root_result_probe = &probe
-	defer root_result_probe = nil
+	// lifetime: the probe is this frame's local; the deferred release runs first.
+	trace.probe = &probe
 	defer result_trace_release(trace)
 	trace.inner = ctx
 

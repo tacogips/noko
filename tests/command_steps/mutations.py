@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""mutations.py WORK: each control edits one line of a staged copy of the
+"""mutations.py WORK [LOGS]: each control edits one line of a staged copy of the
 sources and must make its named check fail for the stated reason. The unedited
-copy must pass every one of those checks first. The checkout is never edited."""
+copy must pass every one of those checks first. The checkout is never edited.
+The whole output of every phase stays in LOGS, a new directory outside WORK, or
+in WORK/logs without it."""
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -16,6 +19,8 @@ import mutation_unit  # noqa: E402
 from mutation_work import claim_work  # noqa: E402
 
 TIMEOUT = 1800
+# The one result of a replay that no process produced.
+NO_TRACES = "TRACES FAILED none written"
 
 
 def sh(argv, cwd, env=None):
@@ -49,7 +54,10 @@ def command_stage(work, name):
 
 def unit(package, *tests):
     """Tests of odin/<package>, whose package name is <package>."""
-    return mutation_unit.unit(package, package, tests)
+    check = mutation_unit.unit(package, package, tests)
+    # Its status is the adapter's judgment of 0, 1 or 2, not a process exit.
+    check.unit_verdict = True
+    return check
 
 
 def case(name, kind="driver"):
@@ -64,6 +72,8 @@ def case(name, kind="driver"):
             return code, "BUILD FAILED " + text
         return sh([sys.executable, "-B", "tests/command_steps/check.py", "case", name, str(out),
                    str(copy / "scratch")], copy)
+    # Judged by the case's own report, not by the exit status alone.
+    run.case_name = name
     return run
 
 
@@ -83,7 +93,7 @@ def replay(copy):
         return code, "TRACES FAILED " + text
     files = sorted(str(p) for p in traces.iterdir())
     if not files:
-        return 1, "TRACES FAILED none written"
+        return 1, NO_TRACES
     return sh([str(runner), *files], copy)
 
 
@@ -131,31 +141,89 @@ CONTROLS = [
 ]
 
 
-def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    work = claim_work(sys.argv[1])
+def rejected(check, code, out, reason):
+    """True when the edited copy was refused for `reason` by a check that ran to
+    its end. A case exits 1 after its own summary and a failing assertion that
+    states the reason. The unit adapter answers 1 for exactly the named test.
+    The replay runner exits with a positive status. A signal is never a
+    rejection."""
+    if "BUILD FAILED" in out or "TRACES FAILED" in out:
+        return False
+    name = getattr(check, "case_name", None)
+    if name is not None:
+        lines = out.splitlines()
+        summary = re.compile(r"command_steps case %s: \d+ checks, [1-9]\d* failures" % re.escape(name))
+        return (code == 1 and any(summary.fullmatch(line) for line in lines) and
+                any(line.startswith("FAIL ") and reason in line for line in lines))
+    if check is replay:
+        return code > 0 and reason in out
+    return code == 1 and reason in out
+
+
+def source_of(check, out):
+    """What the status of a result is, as its saved evidence names it."""
+    if getattr(check, "unit_verdict", False):
+        return "unit verdict"
+    if out == NO_TRACES:
+        return "synthetic status"
+    if out.startswith("BUILD FAILED"):
+        return "build exit"
+    if out.startswith("TRACES FAILED"):
+        return "quint exit"
+    return "replay exit" if check is replay else "case exit"
+
+
+def run_controls(work, controls, stage_copy=command_stage, logs=None):
+    """The problems of the controls, in their order. Every phase keeps its whole
+    output and status in `logs`, work/logs by default, outside the staged copy.
+    A phase whose evidence cannot be written fails its control."""
+    logs = work / "logs" if logs is None else logs
+    logs.mkdir(parents=True, exist_ok=True)
 
     def control(item):
         index, (name, path, old, new, check, reason) = item
-        copy = command_stage(work, "m%d" % index)
+        copy = stage_copy(work, "m%d" % index)
         source = copy / path
         text = source.read_text()
         if text.count(old) != 1:
             return "%s: the edited text is found %d times" % (name, text.count(old))
-        code, out = check(copy)
-        if code != 0:
-            return "%s: the unedited copy fails\n%s" % (name, out[-1500:])
-        source.write_text(text.replace(old, new))
-        code, out = check(copy)
-        if code == 0 or "BUILD FAILED" in out or "TRACES FAILED" in out or reason not in out:
-            return "%s: not caught for its reason (rc=%d)\n%s" % (name, code, out[-1500:])
+
+        def phase(what):
+            code, out = check(copy)
+            status = "%s %d" % (source_of(check, out), code)
+            log = logs / ("m%d-%s.log" % (index, what))
+            log.write_text("%s\n%s" % (status, out))
+            return code, out, "(%s, whole output in %s)\n%s" % (status, log, out[-1500:])
+
+        try:
+            code, out, report = phase("unedited")
+            if code != 0:
+                return "%s: the unedited copy fails %s" % (name, report)
+            source.write_text(text.replace(old, new))
+            code, out, report = phase("edited")
+        except OSError as error:
+            return "%s: a phase has no saved evidence: %s" % (name, error)
+        if not rejected(check, code, out, reason):
+            return "%s: not caught for its reason %s" % (name, report)
         print("caught " + name, flush=True)
         shutil.rmtree(copy, ignore_errors=True)
         return None
 
     with ThreadPoolExecutor(2) as pool:
-        problems = [p for p in pool.map(control, enumerate(CONTROLS, 1)) if p]
+        return [p for p in pool.map(control, enumerate(controls, 1)) if p]
+
+
+def main():
+    if len(sys.argv) not in (2, 3):
+        sys.exit(__doc__)
+    work = claim_work(sys.argv[1])
+    logs = work / "logs"
+    if len(sys.argv) == 3:
+        logs = claim_work(sys.argv[2])
+        if logs.is_relative_to(work):
+            sys.exit("log directory refused, it is inside the work directory: %s" % logs)
+    print("command_steps mutation logs: %s" % logs, flush=True)
+    problems = run_controls(work, CONTROLS, command_stage, logs)
     for p in problems:
         print("FAIL " + p)
     print("command_steps mutations: %d controls, %d failures" % (len(CONTROLS), len(problems)))

@@ -29,6 +29,24 @@ foreign statvfs_libc {
 Reason :: enum u8 {
 	None, Runner_Untrusted, Storage_Low, Storage_Config, Engine_Unavailable,
 	Engine_Limits, Image_Missing, Image_Unsupported, Out_Of_Memory, Io,
+	Cancelled, // the caller's stop was seen and the probe's guard was joined
+}
+
+// The caller's stop, asked before every probe and while one runs. The zero
+// value never stops.
+// lifetime: ctx is the caller's and outlives the probes.
+Stop :: struct {stopped: cr.Cancel_Check, ctx: rawptr}
+
+// One engine and image a start needs. id is filled by probe_images.
+Probe :: struct {engine: Engine, image: string, id: [IMAGE_ID_BYTES]u8}
+
+// commandrun.run, or a test's fake of it.
+@(private)
+Command :: #type proc(guard: string, r: cr.Request, l: cr.Limits, cancelled: cr.Cancel_Check, ctx: rawptr, out: ^cr.Capture, a: mem.Allocator) -> (cr.End, cr.Run_Status)
+
+@(private)
+stop_requested :: proc(s: Stop) -> bool {
+	return s.stopped != nil && s.stopped(s.ctx)
 }
 
 // A private empty client configuration directory, so that no credential helper
@@ -140,49 +158,98 @@ check_storage :: proc(path: string) -> Reason {
 	return .None if blocks * info.f_frsize / (1024 * 1024) >= minimum else .Storage_Low
 }
 
-// One engine command with an empty environment. ran is false unless the client
-// ended on its own and its whole output was kept.
 @(private)
-ask :: proc(guard: string, argv: []string, timeout_ms: u64, out: ^cr.Capture, a: mem.Allocator) -> (code: i32, ran: bool) {
+Ask :: enum u8 {Failed, Ran, Cancelled}
+
+// One engine command with an empty environment. Ran only when the client ended
+// on its own and its whole output was kept. Cancelled only when the stop was
+// seen and nothing is left behind: a stop whose guard could not be reaped is
+// Failed, as any lost command.
+@(private)
+ask :: proc(command: Command, guard: string, argv: []string, timeout_ms: u64, out: ^cr.Capture, stop: Stop, a: mem.Allocator) -> (code: i32, asked: Ask) {
+	if stop_requested(stop) {return 0, .Cancelled}
 	limits := cr.Limits{timeout_ms = timeout_ms, grace_ms = cr.DEFAULT_GRACE_MS, hello_ms = cr.DEFAULT_HELLO_MS}
-	end, status := cr.run(guard, {argv = argv, cwd = "/"}, limits, nil, nil, out, a)
-	if status != .Ended || end.kind != .Exited || out.total != u64(out.n) || out.n > ANSWER_BYTES {return 0, false}
-	return end.code, true
+	end, status := command(guard, {argv = argv, cwd = "/"}, limits, stop.stopped, stop.ctx, out, a)
+	if status == .Cancelled {return 0, .Cancelled}
+	if status != .Ended || end.kind != .Exited || out.total != u64(out.n) || out.n > ANSWER_BYTES {return 0, .Failed}
+	return end.code, .Ran
 }
 
-check_engine :: proc(guard: string, e: Engine, a: mem.Allocator) -> Reason {
+@(private)
+check_engine :: proc(command: Command, guard: string, e: Engine, stop: Stop, a: mem.Allocator) -> Reason {
 	client: Client
 	if !build_info(&client, e) {return .Engine_Unavailable}
 	capture: cr.Capture
-	code, ran := ask(guard, client.argv[:client.argc], PROBE_MS, &capture, a)
-	if !ran || code != 0 {return .Engine_Unavailable}
+	code, asked := ask(command, guard, client.argv[:client.argc], PROBE_MS, &capture, stop, a)
+	if asked == .Cancelled {return .Cancelled}
+	if asked != .Ran || code != 0 {return .Engine_Unavailable}
 	return .None if parse_info(string(capture.data[:capture.n])) else .Engine_Limits
 }
 
-image_identity :: proc(guard: string, e: Engine, image: string, dst: ^[IMAGE_ID_BYTES]u8, a: mem.Allocator) -> Reason {
+@(private)
+image_identity :: proc(command: Command, guard: string, e: Engine, image: string, dst: ^[IMAGE_ID_BYTES]u8, stop: Stop, a: mem.Allocator) -> Reason {
 	client: Client
 	if !build_image(&client, e, image) {return .Image_Missing}
 	capture: cr.Capture
-	code, ran := ask(guard, client.argv[:client.argc], PROBE_MS, &capture, a)
-	if !ran || code != 0 {return .Image_Missing}
+	code, asked := ask(command, guard, client.argv[:client.argc], PROBE_MS, &capture, stop, a)
+	if asked == .Cancelled {return .Cancelled}
+	if asked != .Ran || code != 0 {return .Image_Missing}
 	id, ok := parse_image(string(capture.data[:capture.n]))
 	if !ok {return .Image_Unsupported}
 	copy(dst[:], id)
 	return .None
 }
 
+// Every check of the engines before a start: each runner's limits once, then
+// the identity of each image of a runner once. reason is None only when all
+// passed and no stop was seen; at names the probe that was refused.
+probe_images :: proc(guard: string, probes: []Probe, stop: Stop, a: mem.Allocator) -> (at: int, reason: Reason) {
+	return probe_with(cr.run, guard, probes, stop, a)
+}
+
+@(private)
+probe_with :: proc(command: Command, guard: string, probes: []Probe, stop: Stop, a: mem.Allocator) -> (at: int, reason: Reason) {
+	for probe, i in probes {
+		seen := false
+		for earlier in probes[:i] {
+			if earlier.engine.runner == probe.engine.runner {seen = true; break}
+		}
+		if seen {continue}
+		if r := check_engine(command, guard, probe.engine, stop, a); r != .None {return i, r}
+	}
+	for &probe, i in probes {
+		source := -1
+		for earlier, j in probes[:i] {
+			if earlier.engine.runner == probe.engine.runner && earlier.image == probe.image {source = j; break}
+		}
+		if source >= 0 {
+			probe.id = probes[source].id
+			continue
+		}
+		if r := image_identity(command, guard, probe.engine, probe.image, &probe.id, stop, a); r != .None {return i, r}
+	}
+	// A stop during the last probe admits nothing either.
+	if len(probes) > 0 && stop_requested(stop) {return len(probes) - 1, .Cancelled}
+	return 0, .None
+}
+
 // True when the container of this name is confirmed absent. Neither command
 // observes a cancel: a cancelled step must still be cleaned.
 remove :: proc(guard: string, e: Engine, name: string, a: mem.Allocator) -> bool {
+	return remove_with(cr.run, guard, e, name, a)
+}
+
+@(private)
+remove_with :: proc(command: Command, guard: string, e: Engine, name: string, a: mem.Allocator) -> bool {
 	client: Client
 	capture: cr.Capture
 	if build_remove(&client, e, name) {
-		code, ran := ask(guard, client.argv[:client.argc], REMOVE_MS, &capture, a)
-		if ran && code == 0 {return true}
+		code, asked := ask(command, guard, client.argv[:client.argc], REMOVE_MS, &capture, {}, a)
+		if asked == .Ran && code == 0 {return true}
 	}
 	if !build_list(&client, e, name) {return false}
-	code, ran := ask(guard, client.argv[:client.argc], REMOVE_MS, &capture, a)
-	if !ran || code != 0 {return false}
+	code, asked := ask(command, guard, client.argv[:client.argc], REMOVE_MS, &capture, {}, a)
+	if asked != .Ran || code != 0 {return false}
 	for b in capture.data[:capture.n] {
 		if b != ' ' && b != '\n' && b != '\r' && b != '\t' {return false}
 	}

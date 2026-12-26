@@ -12,7 +12,6 @@ import "base:runtime"
 import "core:mem"
 import "core:os"
 import "core:strings"
-import "core:sys/posix"
 import "core:testing"
 import runhost "../../../odin/runhost"
 
@@ -339,70 +338,6 @@ exports_exact_bytes_for_each_kind :: proc(t: ^testing.T) {
 	testing.expect(t, has_join && len(join.expected) > 4096)
 }
 
-// The result pins alive when staging ends.
-Live_Pins :: struct {
-	probe: ^runhost.Result_Probe,
-	live:  int,
-}
-
-see_live_pins :: proc(ctx: rawptr) {
-	v := (^Live_Pins)(ctx)
-	v.live = v.probe.pinned - v.probe.released
-}
-
-// Each result file is read by the first and the final replay only. The first
-// read's descriptor stays open for the whole export and none outlives it.
-@(test)
-an_unchanged_result_is_read_twice :: proc(t: ^testing.T) {
-	f, ok := load_fixture(t)
-	defer free_fixture(&f)
-	if !ok {return}
-	probe: runhost.Result_Probe
-	// lifetime: the probe is this frame's local and the defer clears the seam.
-	runhost.root_result_probe = &probe
-	seen := Live_Pins{probe = &probe}
-	runhost.root_result_after_stage = see_live_pins
-	runhost.root_result_after_stage_ctx = &seen
-	defer {
-		runhost.root_result_probe = nil
-		runhost.root_result_after_stage = nil
-		runhost.root_result_after_stage_ctx = nil
-	}
-	for name, i in ([]string{"literal", "agent", "agents"}) {
-		c, found := fixture_case(t, &f, name)
-		if !found {continue}
-		probe = {reads = -1}
-		seen.live = -1
-		w := Capture{}
-		defer delete(w.data)
-		out := export(c.store, c.id, &w, context.allocator)
-		testing.expectf(t, out == .Written && string(w.data[:]) == string(c.expected), "%s: outcome %v", name, out)
-		testing.expectf(t, probe.reads == 2 * i, "%s: %d result reads", name, probe.reads)
-		testing.expectf(t, seen.live == i, "%s: %d pins alive at staging", name, seen.live)
-		testing.expectf(t, probe.pinned == i && probe.peak == i && probe.released == i, "%s: pins %d peak %d released %d", name, probe.pinned, probe.peak, probe.released)
-	}
-}
-
-// A descriptor refused for the second result, after the first is pinned, writes
-// nothing and releases the live pin.
-@(test)
-a_refused_result_pin_releases_the_live_one :: proc(t: ^testing.T) {
-	f, ok := load_fixture(t)
-	defer free_fixture(&f)
-	if !ok {return}
-	c, found := fixture_case(t, &f, "agents")
-	if !found {return}
-	probe := runhost.Result_Probe{deny_at = 2}
-	// lifetime: the probe is this frame's local and the defer clears the seam.
-	runhost.root_result_probe = &probe
-	defer runhost.root_result_probe = nil
-	w := Capture{}
-	defer delete(w.data)
-	out := export(c.store, c.id, &w, context.allocator)
-	testing.expectf(t, out == .Unavailable && w.calls == 0 && len(w.data) == 0, "outcome %v calls %d", out, w.calls)
-	testing.expectf(t, probe.pinned == 1 && probe.peak == 1 && probe.released == 1, "pins %d peak %d released %d", probe.pinned, probe.peak, probe.released)
-}
-
 @(test)
 failed_and_unknown_sessions_write_nothing :: proc(t: ^testing.T) {
 	f, ok := load_fixture(t)
@@ -460,95 +395,6 @@ a_refused_capture_growth_fails_the_write :: proc(t: ^testing.T) {
 		leaked, bad := len(track.allocation_map), len(track.bad_free_array)
 		mem.tracking_allocator_destroy(&track)
 		testing.expectf(t, leaked == 0 && bad == 0, "%q: leaked %d bad %d", prior, leaked, bad)
-	}
-}
-
-Swap :: struct {
-	from, to: cstring,
-	calls:    int,
-	renamed:  bool,
-	live:     int, // result pins held at the moment of the replacement
-}
-
-do_swap :: proc(ctx: rawptr) {
-	s := (^Swap)(ctx)
-	s.calls += 1
-	if p := runhost.root_result_probe; p != nil {s.live = p.pinned - p.released}
-	s.renamed = posix.rename(s.from, s.to) == 0
-}
-
-late_swap_case :: proc(t: ^testing.T, f: ^Fixture, name: string) {
-	c, found := fixture_case(t, f, name)
-	swap, has := fixture_swap(t, f, name)
-	if !found || !has {return}
-	from, from_err := strings.clone_to_cstring(swap[0])
-	defer delete(from)
-	to, to_err := strings.clone_to_cstring(swap[1])
-	defer delete(to)
-	if !testing.expect(t, from_err == nil && to_err == nil) {return}
-	s := Swap{from = from, to = to}
-	probe: runhost.Result_Probe
-	// lifetime: both seams point at this frame's locals until the defer clears them.
-	runhost.root_result_after_stage = do_swap
-	runhost.root_result_after_stage_ctx = &s
-	runhost.root_result_probe = &probe
-	defer {
-		runhost.root_result_after_stage = nil
-		runhost.root_result_after_stage_ctx = nil
-		runhost.root_result_probe = nil
-	}
-	w := Capture{}
-	defer delete(w.data)
-	out := export(c.store, c.id, &w, context.allocator)
-	testing.expectf(t, out == .Unavailable && w.calls == 0 && len(w.data) == 0, "%s: late replacement must write no byte", name)
-	testing.expectf(t, s.calls == 1 && s.renamed, "%s: the replacement did not happen", name)
-	testing.expectf(t, s.live == probe.pinned && probe.released == probe.pinned, "%s: %d live at staging, %d pinned, %d released", name, s.live, probe.pinned, probe.released)
-}
-
-// Equal bytes under another inode are another file: the source and a result.
-identical_replacement_case :: proc(t: ^testing.T, f: ^Fixture, name: string) {
-	swap, has := fixture_swap(t, f, name)
-	if !has {return}
-	before, before_err := os.read_entire_file(swap[1], context.allocator)
-	defer delete(before)
-	next, next_err := os.read_entire_file(swap[0], context.allocator)
-	defer delete(next)
-	testing.expect(t, before_err == nil && next_err == nil && string(before) == string(next), "the replacement differs")
-	from, from_err := strings.clone_to_cstring(swap[0])
-	defer delete(from)
-	to, to_err := strings.clone_to_cstring(swap[1])
-	defer delete(to)
-	if !testing.expect(t, from_err == nil && to_err == nil) {return}
-	old, new_file, landed: posix.stat_t
-	if !testing.expect(t, posix.stat(to, &old) == .OK && posix.stat(from, &new_file) == .OK) {return}
-	testing.expect(t, old.st_ino != new_file.st_ino, "one inode")
-	late_swap_case(t, f, name)
-	testing.expect(t, posix.stat(to, &landed) == .OK && landed.st_ino == new_file.st_ino)
-}
-
-@(test)
-late_identical_source_replacement_denies :: proc(t: ^testing.T) {
-	f, ok := load_fixture(t)
-	defer free_fixture(&f)
-	if !ok {return}
-	identical_replacement_case(t, &f, "swap_source_same")
-}
-
-@(test)
-late_identical_result_replacement_denies :: proc(t: ^testing.T) {
-	f, ok := load_fixture(t)
-	defer free_fixture(&f)
-	if !ok {return}
-	identical_replacement_case(t, &f, "swap_result_same")
-}
-
-@(test)
-late_binding_replacements_deny_without_partial_bytes :: proc(t: ^testing.T) {
-	f, ok := load_fixture(t)
-	defer free_fixture(&f)
-	if !ok {return}
-	for name in ([]string{"swap_receipt", "swap_source", "swap_blob", "swap_binding", "swap_journal"}) {
-		late_swap_case(t, &f, name)
 	}
 }
 
