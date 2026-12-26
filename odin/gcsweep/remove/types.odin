@@ -52,7 +52,22 @@ Fault_Point :: enum u8 {
 	Before_Record_Open, // a cleanup record was examined and is about to be opened
 	Before_Install, // a record is written and not yet under its name
 	Before_Forget, // the directory is gone and its record is not
+	Before_Skip, // the reason for a kept directory is about to be recorded
 }
+
+// The reads and writes of one file that a test can script.
+Transfer :: enum u8 {
+	Marker_Read,
+	Record_Read,
+	Stage_Write,
+}
+
+// Interrupted reads or writes accepted in a row. Progress starts the count anew,
+// so a signal storm cannot hold the family locks for ever.
+TRANSFER_RETRIES :: 16
+
+// Records held from the pending queue at one time.
+PENDING_PAGE :: 64
 
 when FAULTS {
 	// A hook that returns false stops the run there as if the process had died.
@@ -64,6 +79,25 @@ when FAULTS {
 	test_link_cap: int
 	// Full-table steps of the last family and link rechecks.
 	recheck_family_steps, recheck_link_steps: int
+	// Scripts one read or write: an interruption instead of the system call, or
+	// with `room` above zero a shorter one.
+	transfer_hook: proc(kind: Transfer) -> (interrupted: bool, room: int)
+	// The most pending records any page held, a test resets it.
+	pending_page_peak: int
+}
+
+// The room of the next system call, and whether it is replaced by an
+// interruption.
+@(private)
+scripted_transfer :: proc(kind: Transfer, room: int) -> (int, bool) {
+	when FAULTS {
+		if transfer_hook != nil {
+			interrupted, limit := transfer_hook(kind)
+			if limit > 0 {return min(room, limit), interrupted}
+			return room, interrupted
+		}
+	}
+	return room, false
 }
 
 @(private)

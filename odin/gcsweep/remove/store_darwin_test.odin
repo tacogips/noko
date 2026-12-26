@@ -11,6 +11,8 @@ import gsl "../local"
 import st "../../runstore"
 import tr "../../taskreconcile"
 import "core:fmt"
+import "core:mem"
+import "core:mem/virtual"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -261,6 +263,7 @@ when FAULTS {
 
 @(test)
 an_expired_family_is_deleted_and_nothing_else :: proc(t: ^testing.T) {
+	a_preview_uri_is_whole_or_refused(t)
 	f := fixture()
 	add_old_family(f)
 	add_session(f, "new", "new", "", "completed", FRESH_TIME)
@@ -614,6 +617,90 @@ a_crash_after_commit_is_finished_by_the_next_run :: proc(t: ^testing.T) {
 		testing.expect_value(t, again.results.pending, u64(0))
 		testing.expect(t, !exists(directory))
 		testing.expect_value(t, count(f, "SELECT count(*) FROM session_retention_tombstones WHERE cleanup_pending=1"), i64(0))
+		for queued in ([3]int{500, 501, 1200}) {a_long_pending_queue_is_paged(t, queued)}
+		for blob in ([2]bool{false, true}) {a_non_text_pending_id_stops_before_cleanup(t, blob)}
+		other_rows_do_not_stop_a_pending_walk(t)
+	}
+}
+
+// Named outside the fault build's block, which alone uses it.
+@(private = "file")
+Family_Arena :: virtual.Arena
+
+when FAULTS {
+	// `queued` cleanups of absent trees, behind one kept and one stored row that
+	// sort before them and cost no attempt. An expired session tells whether a run
+	// spent its whole results budget on the queue.
+	@(private = "file")
+	a_long_pending_queue_is_paged :: proc(t: ^testing.T, queued: int) {
+		CHARGE :: 7
+		f := fixture()
+		execute(f, CREATE_TOMBSTONES)
+		execute(f, CREATE_MESSAGE_TOMBSTONES)
+		execute(
+			f,
+			"INSERT INTO session_retention_tombstones WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i+1<?1) SELECT printf('p%05d',i),'wf','p','t',?2,'',7,1 FROM n",
+			{i64(queued), f.artifacts},
+		)
+		for id in ([2]string{"a-kept", "a-stored"}) {
+			execute(f, "INSERT INTO session_retention_tombstones VALUES (?1,'wf','p','t',?2,'',7,1)", {id, f.artifacts})
+		}
+		add_session(f, "a-stored", "a-stored", "", "completed", FRESH_TIME)
+		add_session(f, "expired", "expired", "", "completed", OLD_TIME)
+		kept := fmt.tprintf("%s/a-kept", f.artifacts)
+		make_directory(kept)
+		marker := fmt.tprintf("%s/%s", kept, MARKER_NAME)
+		fd := posix.open(c_path(marker), {.WRONLY, .CREAT, .EXCL}, file_mode(0o600))
+		assert(fd >= 0)
+		owner := `{"version":1,"sessionId":"a-kept","sessionStore":"/somewhere/else"}`
+		assert(posix.write(fd, raw_data(owner), uint(len(owner))) == len(owner))
+		posix.close(fd)
+
+		// The preview takes the same attempts from the results budget.
+		pending_page_peak = 0
+		spent, counted := preview_walk(t, f, request(f))
+		testing.expect(t, counted)
+		testing.expectf(t, spent == min(queued, 500), "%d queued: preview spends %d", queued, spent)
+		testing.expectf(t, pending_page_peak == PENDING_PAGE, "%d queued: %d records held", queued, pending_page_peak)
+
+		left := queued
+		retired := false
+		for round in 0 ..< 4 {
+			attempts := min(left, 500)
+			left -= attempts
+			pending_page_peak = 0
+			out := apply(request(f))
+			testing.expectf(t, out.state == .Done, "%d queued, run %d: %v", queued, round, out.state)
+			testing.expectf(t, pending_page_peak <= PENDING_PAGE, "%d queued: %d records held", queued, pending_page_peak)
+			// The expired session goes in the first run that leaves budget.
+			removes := !retired && attempts < 500
+			retired |= removes
+			testing.expectf(t, out.results.removed_count == (1 if removes else 0), "%d queued, run %d: removed %d", queued, round, out.results.removed_count)
+			testing.expectf(t, out.results.work_limit_reached == !retired, "%d queued, run %d: work limit", queued, round)
+			testing.expectf(t, out.results.pending == u64(left + 2), "%d queued, run %d: %d pending", queued, round, out.results.pending)
+			testing.expect_value(t, count(f, "SELECT coalesce(sum(payload_bytes),0) FROM session_retention_tombstones WHERE cleanup_pending=1"), i64((left + 2) * CHARGE))
+		}
+		testing.expect(t, retired && left == 0)
+		testing.expect(t, exists(marker), "the kept tree changed")
+	}
+
+	// The walk of a preview alone, without the category pass and the final
+	// listing. `counted` is false when the store or the queue is refused.
+	preview_walk :: proc(t: ^testing.T, f: Fixture, r: Store_Request) -> (spent: int, counted: bool) {
+		w := Writer{directory = -1}
+		defer writer_end(&w)
+		w.db.allocator = context.temp_allocator
+		if !testing.expect(t, db_open(&w.db, f.database, OPEN_READWRITE)) {return}
+		schema, admitted := admit_schema(&w.db)
+		if !testing.expect(t, admitted) {return}
+		family: Family_Arena
+		if !testing.expect(t, virtual.arena_init_growing(&family) == nil) {return}
+		defer virtual.arena_destroy(&family)
+		preview := r
+		preview.mode = .Preview
+		// lifetime: the pass borrows `w` and `family` of this procedure.
+		p := Pass{r = preview, w = &w, schema = schema, scratch = context.temp_allocator, family = &family, store_dir = f.sessions}
+		return pending_attempts(&p)
 	}
 }
 
@@ -859,4 +946,52 @@ recheck_visits_each_row_once :: proc(t: ^testing.T) {
 			}
 		}
 	}
+}
+
+// Allocations of the temporary allocator, the one numbered `fail_at` refused.
+@(private = "file")
+Refusing :: struct {
+	calls, fail_at: int,
+	backing:        mem.Allocator,
+}
+
+@(private = "file")
+refusing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	state := (^Refusing)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		state.calls += 1
+		if state.calls == state.fail_at {return nil, .Out_Of_Memory}
+	}
+	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+// A preview opens the store by this URI, so it is whole or nothing.
+@(private = "file")
+a_preview_uri_is_whole_or_refused :: proc(t: ^testing.T) {
+	long := strings.repeat("a", 5000, context.temp_allocator)
+	path := strings.concatenate({"/p/", long, "%b?c#d"}, context.temp_allocator)
+	want := strings.concatenate({"file:/p/", long, "%25b%3Fc%23d?immutable=1"}, context.temp_allocator)
+	refused, whole := 0, 0
+	for fail_at in 1 ..= 16 {
+		state := Refusing{fail_at = fail_at, backing = context.temp_allocator}
+		// lifetime: the allocator is used only during the call below.
+		uri, ok := immutable_uri(path, {refusing_proc, &state})
+		if ok {
+			whole += 1
+			testing.expectf(t, uri == want, "allocation %d: a partial URI of %d bytes", fail_at, len(uri))
+		} else {
+			refused += 1
+			testing.expectf(t, uri == "", "allocation %d: a refusal with text", fail_at)
+		}
+	}
+	testing.expect(t, refused > 0 && whole > 0)
+
+	f := fixture()
+	add_old_family(f)
+	before := dump(f)
+	preview := request(f)
+	preview.mode = .Preview
+	testing.expect_value(t, apply(preview).state, gs.Store_State.Done)
+	testing.expect_value(t, dump(f), before)
 }

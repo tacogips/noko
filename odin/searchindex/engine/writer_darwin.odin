@@ -12,7 +12,7 @@ import hako "../../../vendor/hako/search"
 import policy "../policy"
 
 HEAD_NAME :: "head"
-HEAD_TMP :: "head.tmp"
+HEAD_TMP :: "head.tmp" // the first stage name of a new head
 MANIFEST_NAME :: "manifest"
 WRITER_LOCK :: "writer.lock"
 SWEEP_NAME :: "sweep" // the saved position of the older sweep
@@ -310,7 +310,8 @@ retire_old :: proc(dir: Dir, head_gen, previous: u64, hooks: ^Hooks) {
 	c, seen := load_cursor(dir)
 	if c.next >= c.upper || c.upper > head_gen {c = {1, floor}}
 	budget := SWEEP_BUDGET
-	if hooks != nil && hooks.sweep_budget > 0 {budget = hooks.sweep_budget}
+	// A hook only lowers the ceiling.
+	if hooks != nil && hooks.sweep_budget > 0 {budget = min(hooks.sweep_budget, SWEEP_BUDGET)}
 	for probes := 0; probes < budget && c.next < c.upper; probes += 1 {
 		if hooks != nil && hooks.swept != nil {hooks.swept(hooks.data, c.next)}
 		retire_one(dir, c.next, head_gen)
@@ -485,15 +486,20 @@ write_generation :: proc(dir: Dir, t: ^Target, hooks: ^Hooks, do_sync: bool, all
 	hbytes, hok := head_encode(Head_File{generation = gen, manifest = mdigest}, allocator)
 	if !hok {return {}, .Allocation}
 	defer delete(hbytes, allocator)
-	unlink_file(dir.fd, HEAD_TMP)
-	if cf := create_file(dir.fd, HEAD_TMP, hbytes); cf != .None {return {}, cf}
+	// The head is staged in a new file: whatever already holds a stage name is
+	// kept. The generation id is new at every attempt, so stages left by
+	// crashes never fill the names.
+	stage_name, headn: Name
+	stage, staged, sok := stage_file(dir.fd, HEAD_TMP, gen, hbytes, &stage_name)
+	if !sok {return {}, .Engine}
 	if hooked(hooks, .Before_Rename) {
 		crashed = true
 		return {}, .Interrupted
 	}
-	tmp, headn: Name
-	if posix.renameat(posix.FD(dir.fd), cname(&tmp, HEAD_TMP), posix.FD(dir.fd), cname(&headn, HEAD_NAME)) != .OK {
-		unlink_file(dir.fd, HEAD_TMP)
+	// A substitute at the stage name is neither published nor removed.
+	if !stage_unchanged(dir.fd, stage, staged) {return {}, .Inaccessible}
+	if posix.renameat(posix.FD(dir.fd), stage, posix.FD(dir.fd), cname(&headn, HEAD_NAME)) != .OK {
+		discard_stage(dir.fd, stage, staged)
 		return {}, .Engine
 	}
 	// The rename is the visibility point. From here a failure is uncertain.

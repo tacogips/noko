@@ -246,11 +246,11 @@ publish_seed :: proc(store: Store, dir: posix.FD, full, leaf: string) -> Error {
 	return .None if fsync(i32(dir)) == 0 else .Io
 }
 
-// "name:type:not-null:primary;" for each column. With `xinfo` the statement is
-// PRAGMA table_xinfo, which also lists the generated and hidden columns that
-// table_info leaves out. No historical layout has one, so each is refused.
+// "name:type:not-null:primary;" for each column. `sql` is PRAGMA table_xinfo,
+// which also lists the generated and hidden columns that table_info leaves out.
+// No historical layout has one, so each is refused.
 @(private)
-table_shape :: proc(db: rawptr, sql: cstring, xinfo := false) -> (shape: string, err: Error) {
+table_shape :: proc(db: rawptr, sql: cstring) -> (shape: string, err: Error) {
 	stmt := prepare(db, sql) or_return
 	defer finalize(stmt)
 	b := strings.builder_make()
@@ -263,11 +263,9 @@ table_shape :: proc(db: rawptr, sql: cstring, xinfo := false) -> (shape: string,
 		kind := column_string(stmt, 2) or_return
 		not_null := column_int(stmt, 3) or_return
 		primary := column_int(stmt, 5) or_return
-		if xinfo {
-			hidden := column_int(stmt, 6) or_return
-			if hidden != 0 {
-				return "", .Foreign_Database
-			}
+		hidden := column_int(stmt, 6) or_return
+		if hidden != 0 {
+			return "", .Foreign_Database
 		}
 		fmt.sbprintf(&b, "%s:%s:%d:%d;", name, strings.to_upper(kind), not_null, primary)
 	}
@@ -394,13 +392,13 @@ inspect_layout :: proc(db: rawptr) -> (generation: i64, err: Error) {
 	if policies != 1 || entries != 1 {
 		return 0, .Foreign_Database
 	}
-	policy_shape := table_shape(db, "PRAGMA table_info(cache_policy)") or_return
-	entry_shape := table_shape(db, "PRAGMA table_xinfo(cache_entries)", true) or_return
+	policy_shape := table_shape(db, "PRAGMA table_xinfo(cache_policy)") or_return
+	entry_shape := table_shape(db, "PRAGMA table_xinfo(cache_entries)") or_return
 	if policy_shape != POLICY_SHAPE || (entry_shape != ENTRY_SHAPE && entry_shape != ENTRY_SHAPE + PROTECTED_SHAPE) {
 		return 0, .Foreign_Database
 	}
 	if bindings == 1 {
-		binding_shape := table_shape(db, "PRAGMA table_info(durable_bindings)") or_return
+		binding_shape := table_shape(db, "PRAGMA table_xinfo(durable_bindings)") or_return
 		if binding_shape != BINDING_SHAPE {
 			return 0, .Foreign_Database
 		}

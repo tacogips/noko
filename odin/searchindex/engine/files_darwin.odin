@@ -137,9 +137,9 @@ Sweep_Cursor :: struct {
 SWEEP_MAGIC :: "sweep 1\n"
 @(private)
 SWEEP_BYTES :: 64
-// Stage names tried: a foreign or left-over file at one must not stop saving.
+// Stage names tried: a foreign or left-over file at one must not stop a write.
 @(private)
-SWEEP_STAGE_TRIES :: 8
+STAGE_TRIES :: 8
 
 @(private)
 sweep_text :: proc(buf: []u8, c: Sweep_Cursor) -> string {
@@ -188,24 +188,32 @@ load_cursor :: proc(dir: Dir) -> (Sweep_Cursor, Cursor_Seen) {
 	return read, seen
 }
 
+// Whether `name` still is the private single-link file that was written, with
+// its identity and its length.
+@(private)
+stage_unchanged :: proc(dir: i32, name: cstring, made: Meta) -> bool {
+	m, found, ok := named_meta(dir, name)
+	return ok && found && file_private(m) && m == made
+}
+
 // Unlink a stage only while its name is the private file that was created.
 @(private)
 discard_stage :: proc(dir: i32, name: cstring, made: Meta) {
-	m, found, ok := named_meta(dir, name)
-	if ok && found && file_private(m) && m.dev == made.dev && m.ino == made.ino {
-		posix.unlinkat(posix.FD(dir), name, {})
-	}
+	if stage_unchanged(dir, name, made) {posix.unlinkat(posix.FD(dir), name, {})}
 }
 
-// Write `data` to a new private file under the first free stage name. An
-// occupant of a stage name is skipped, never changed. `name` points into `n`.
+// Write `data` to a new private file under the first free stage name: `base`,
+// then `base.1` to `base.7`, or `base.<salt>.1` to `base.<salt>.7` when `salt`
+// is not zero. A salt that no earlier attempt used keeps left-over stages from
+// ever filling the names. An occupant of a stage name is skipped, never
+// changed. `name` points into `n`.
 @(private)
-stage_cursor :: proc(dir: i32, data: []u8, n: ^Name) -> (name: cstring, staged: Meta, ok: bool) {
-	for attempt in 0 ..< SWEEP_STAGE_TRIES {
+stage_file :: proc(dir: i32, base: string, salt: u64, data: []u8, n: ^Name) -> (name: cstring, staged: Meta, ok: bool) {
+	for attempt in 0 ..< STAGE_TRIES {
 		if attempt == 0 {
-			name = cname(n, SWEEP_TMP)
+			name = cname(n, base)
 		} else {
-			made := fmt.bprintf(n.buf[:len(n.buf) - 1], "%s.%d", SWEEP_TMP, attempt)
+			made := salt == 0 ? fmt.bprintf(n.buf[:len(n.buf) - 1], "%s.%d", base, attempt) : fmt.bprintf(n.buf[:len(n.buf) - 1], "%s.%d.%d", base, salt, attempt)
 			n.buf[len(made)] = 0
 			name = cstring(&n.buf[0])
 		}
@@ -237,7 +245,7 @@ save_cursor :: proc(dir: Dir, c: Sweep_Cursor, seen: Cursor_Seen, hooks: ^Hooks)
 	buf: [SWEEP_BYTES]u8
 	text := sweep_text(buf[:], c)
 	n, final: Name
-	stage, staged, ok := stage_cursor(dir.fd, transmute([]u8)text, &n)
+	stage, staged, ok := stage_file(dir.fd, SWEEP_TMP, 0, transmute([]u8)text, &n)
 	if !ok {return}
 	if hooks != nil && hooks.installing != nil {hooks.installing(hooks.data)}
 	unchanged := true
@@ -246,8 +254,7 @@ save_cursor :: proc(dir: Dir, c: Sweep_Cursor, seen: Cursor_Seen, hooks: ^Hooks)
 		unchanged = now.state == .Valid && now.meta == seen.meta && now.text == seen.text
 	}
 	// A substitute at the stage name stays where it is.
-	named, found, looked := named_meta(dir.fd, stage)
-	if unchanged && looked && found && named == staged {
+	if unchanged && stage_unchanged(dir.fd, stage, staged) {
 		to := cname(&final, SWEEP_NAME)
 		if seen.state == .Absent {
 			if darwinfs.rename_exclusive(dir.fd, stage, dir.fd, to) {return}
