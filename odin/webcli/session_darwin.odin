@@ -27,6 +27,10 @@ Session :: struct {
 	worker:        ^thread.Thread,
 	cancel, done:  i32, // atomics
 	uncertain:     bool, // read only after join
+	// The run lock could not be released. Read only after join. It says nothing
+	// about what was committed.
+	release_failed: bool,
+	close_lock:     Probe_Close, // closes the run lock, once
 	plan:          fp.Plan,
 	owner:         fpl.Owner,
 	lock:          store.Owner,
@@ -67,14 +71,21 @@ wait_owner :: proc(ops: Lock_Ops) -> (token: u64, held: bool) {
 	return 0, false
 }
 
-@(private = "file")
+@(private)
 Disk_Wait :: struct {
 	session: ^Session,
 	since:   time.Tick,
 }
 
-// lifetime: wait lives in the caller's frame and is used only during wait_owner.
-@(private = "file")
+// The one release of a held run lock, on time or late. A failure is recorded
+// apart from the durable result and the close is never tried again.
+@(private)
+session_release :: proc(s: ^Session, token: u64) {
+	if s.close_lock(&s.lock, token).reason != .None {s.release_failed = true}
+}
+
+// lifetime: wait lives in the caller's frame and is used only during execute.
+@(private)
 disk_lock_ops :: proc(wait: ^Disk_Wait) -> Lock_Ops {
 	return {
 		user = wait,
@@ -83,7 +94,7 @@ disk_lock_ops :: proc(wait: ^Disk_Wait) -> Lock_Ops {
 			return store.acquire(&s.lock, s.root_fd, s.device, s.inode)
 		},
 		release = proc(user: rawptr, token: u64) {
-			_ = store.close(&(^Disk_Wait)(user).session.lock, token)
+			session_release((^Disk_Wait)(user).session, token)
 		},
 		elapsed = proc(user: rawptr) -> time.Duration {
 			return time.tick_since((^Disk_Wait)(user).since)
@@ -100,6 +111,7 @@ session_create :: proc(source: []u8, header: rs.Header, allocator: mem.Allocator
 	s, err := new(Session, allocator)
 	if err != nil {return nil}
 	s.allocator, s.root_fd, s.header = allocator, -1, header
+	s.close_lock = store.close
 	diagnostic: fp.Diagnostic
 	s.plan, diagnostic = fp.compile(source, nil, allocator)
 	code := fp.Code.Internal
@@ -133,7 +145,8 @@ session_start :: proc(s: ^Session) -> bool {
 
 @(private)
 session_run :: proc(s: ^Session) {
-	s.uncertain = execute(s)
+	wait := Disk_Wait{s, time.tick_now()}
+	s.uncertain = execute(s, disk_lock_ops(&wait))
 	intrinsics.atomic_store(&s.done, 1)
 }
 
@@ -152,11 +165,10 @@ next_command :: proc(head: ^rs.Workspace, plan: ^fr.Plan) -> rs.Command {
 // Returns true only when a commit has an unknown result. Every other failure
 // ends the session with whatever was durably committed.
 @(private)
-execute :: proc(s: ^Session) -> (uncertain: bool) {
-	wait := Disk_Wait{s, time.tick_now()}
-	token, held := wait_owner(disk_lock_ops(&wait))
+execute :: proc(s: ^Session, ops: Lock_Ops) -> (uncertain: bool) {
+	token, held := wait_owner(ops)
 	if !held {return false}
-	defer _ = store.close(&s.lock, token)
+	defer session_release(s, token)
 
 	head, head_err := new(rs.Workspace, s.allocator)
 	scratch, scratch_err := new(rs.Workspace, s.allocator)

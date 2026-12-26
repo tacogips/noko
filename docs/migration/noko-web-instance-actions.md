@@ -98,6 +98,10 @@ the row's **birth record**, not the revision of the plan this host runs.
   not yet admitted here, project, require the same workflow name, admit the
   current definition stopped and return 200. An already admitted key returns
   its current state and keeps its live plan. A removed identity stays 409.
+* Every definition read ends at the end of the file and then checks size,
+  identity, mode, owner, links and ACL again on the same descriptor. A file that
+  grew, shrank or changed one of these is unavailable and nothing is swapped. An
+  edit of the same size is not detected.
 * Reload rereads the pinned definition path. An equal source digest is a
   no-op. A different one with the same workflow id swaps the live plan.
 * After restart nothing is admitted. An explicit create admits the bytes then
@@ -142,7 +146,10 @@ child `i-<hex>`, where hex is SHA-256 of the length-prefixed scope, profile and
 identity. Create it 0700 with `mkdirat`, open it without following links, check
 owner, mode and type, and pass its descriptor, device and inode to
 `runstore.acquire`, which rechecks privacy. Pin the run root's device and inode
-at startup and recheck before every child open. Never delete run data. Startup
+at startup and recheck before every child open. That recheck includes the ACL of
+the pinned root descriptor, through `runstore.acquire_existing`, so it creates no
+lock. A refusal is 500 `storage` before the child is made. Never delete run data.
+Startup
 also refuses the run root when releasing its probe of the root owner fails.
 
 The `--store` directory selected at startup is pinned too. A create is refused
@@ -154,7 +161,14 @@ also while cancel is latched, so a cancellation can still be recorded. No retry
 starts at or after the limit and an owner that arrives late is released unused.
 On expiry the session ends unavailable with no durable run. `Unknown_Commit`
 freezes that instance (500) until restart. A nonterminal run left by a crash is
-never resumed.
+never resumed. A release of the run lock that fails, on time or late, is not
+retried and changes no result. After joining the session the serving thread tries
+one fixed line on standard error without waiting: a full or interrupted
+descriptor loses the line rather than delaying the next join.
+
+Other standard output and error strings are written nonblocking within 5 s each,
+counted to the end of the last write, and the descriptor flags are restored. An announcement that cannot be written whole
+is the usual announce failure.
 
 ## Checked invariant
 

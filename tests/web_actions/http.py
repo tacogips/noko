@@ -38,6 +38,10 @@ REPLY_MAX = 1536
 STREAM_MAX = 64 * 1024
 # The all-zero digest of the sink that a cancelled or failed run keeps.
 EMPTY_SINK = "0" * 64
+# A literal whose characters and UTF-8 bytes differ. Counted by hand: ten ASCII
+# characters, one of two bytes and one of three.
+MULTIBYTE = "synthetic-\u00e9\u6f22"
+MULTIBYTE_CHARACTERS, MULTIBYTE_BYTES = 12, 15
 EXCHANGE_SECONDS = 30
 HELD = b"held\n"
 # The five lines of an ended run, as tests/web_actions/oracle/main.odin prints them.
@@ -60,6 +64,14 @@ def parse_report(data):
     match = TERMINAL.fullmatch(data)
     check(match, f"oracle report of {len(data)} bytes is malformed")
     return dict(zip(FIELDS, (value.decode() for value in match.groups())))
+
+
+def successful(text):
+    """The report of a run that kept the literal text: the size and digest of its
+    UTF-8 bytes."""
+    data = text.encode("utf-8")
+    return {"cause": "Succeeded", "sink_size": str(len(data)), "sink": hashlib.sha256(data).hexdigest(),
+            "definition_matches": "true", "policy_matches": "true"}
 
 
 def terminal(report, cause):
@@ -199,7 +211,7 @@ def plan(text="synthetic-first", workflow="report", kind="literal"):
     if kind == "literal":
         node["text"] = text
     return json.dumps({"format": "noko-plan-1", "id": workflow, "entryStepId": "s", "nodes": [node],
-                       "steps": [{"id": "s", "nodeId": "n"}], "transitions": []})
+                       "steps": [{"id": "s", "nodeId": "n"}], "transitions": []}, ensure_ascii=False)
 
 
 class World:
@@ -226,7 +238,7 @@ class World:
                 "NOKO_WEB_INSTANCE_DEFINITION": str(self.definition), "NOKO_WEB_INSTANCE_RUNS": str(self.runs)}
 
     def define(self, text):
-        self.definition.write_text(text)
+        self.definition.write_text(text, encoding="utf-8")
         self.definition.chmod(0o600)
 
     def command(self, argv, label, env=None):
@@ -265,9 +277,7 @@ class World:
 
     def succeeded(self, identity, session, text):
         got = self.outcome(identity, session)
-        check(got == {"cause": "Succeeded", "sink_size": str(len(text)),
-                      "sink": hashlib.sha256(text.encode()).hexdigest(), "definition_matches": "true",
-                      "policy_matches": "true"}, "durable outcome differs")
+        check(got == successful(text), "durable outcome differs")
 
 
 class Unconfirmed(BaseException):
@@ -523,10 +533,11 @@ class Server:
     def cancel_session(self, identity, session, generation, **kw):
         return self.post(f"/{identity}/executions/{session}/cancel", {"generation": str(generation)}, **kw)
 
-    def settle(self, identity, generation, session, limit=25, sleep=time.sleep):
+    def settle(self, identity, generation, session, phase, limit=25, sleep=time.sleep):
         """Polls until the launched session has ended. Every reply before that
-        names this session. Nothing is asked, and nothing counts as success, at
-        or after the limit."""
+        names this session in phase, which is running, or cancelling once a
+        cancellation was accepted. Nothing is asked, and nothing counts as
+        success, at or after the limit."""
         deadline = self.clock() + limit
         while True:
             status, body = self.create(identity, deadline=deadline)
@@ -537,9 +548,8 @@ class Server:
                 check(got == state(identity, generation, "open"),
                       f"settled: status {status}, not the open state, {len(body)} bytes")
                 return
-            check(got.get("state") in ("running", "cancelling") and
-                  got == state(identity, generation, got["state"], session),
-                  f"poll: status {status}, not a running or cancelling state, {len(body)} bytes")
+            check(got == state(identity, generation, phase, session),
+                  f"poll: status {status}, not the {phase} state, {len(body)} bytes")
             sleep(max(0.0, min(0.05, deadline - self.clock())))
             check(self.clock() < deadline, "session never settled")
 
@@ -549,6 +559,16 @@ def succeeded_all(world, identity, sessions, text):
     check(len(set(sessions)) == len(sessions), "session identity repeated")
     for session in sessions:
         world.succeeded(identity, session, text)
+
+
+def cancelled_both(world, identity, sessions):
+    """Both cancellations of identity are distinct runs, each with its own run
+    directory and a cancelled terminal that survived the other."""
+    check(len(set(sessions)) == len(sessions) == 2, "session identity repeated")
+    count = world.run_count(identity)
+    check(count == 2, f"{count} run directories for two cancellations")
+    for session in sessions:
+        terminal(world.outcome(identity, session), "Cancelled")
 
 
 def state(identity, generation, name, session=None):
@@ -650,6 +670,11 @@ def granted(work, binary, oracle):
         s.stop()
 
 
+def chunk(data):
+    """One whole chunk of a chunked request body."""
+    return b"%x\r\n%s\r\n" % (len(data), data)
+
+
 def gates(work, binary, oracle):
     w = World(work, binary, oracle, "gates")
     body = {"identity": "a", "workflow": "report"}
@@ -689,12 +714,23 @@ def gates(work, binary, oracle):
               (400, b'{"error":"invalid_request_body"}'), "short chunked body")
         check(s.exchange((chunked + "zz\r\n").encode()) == (400, b'{"error":"invalid_request_body"}'), "bad chunk")
         check(s.exchange((chunked + "200001\r\n").encode()) == (413, b'{"error":"body_too_large"}'), "chunk cap")
+        # Each of the two sizes is within the cap and only their sum is over it.
+        # The reply comes on the second size, before any of its payload.
+        half = CAP // 2
+        over = chunked.encode() + chunk(b" " * half) + b"%x\r\n" % (half + 1)
+        check(s.exchange(over) == (413, b'{"error":"body_too_large"}'), "cumulative chunk cap")
         check(s.exchange((head + f"Content-Length: {CAP + 1}\r\n\r\n").encode()) ==
               (413, b'{"error":"body_too_large"}'), "announced cap")
         check(w.image() is None and not list(w.runs.iterdir()), "a refused request had effects")
         exact = json.dumps(body).encode()
         ok(s.post("", exact + b" " * (CAP - len(exact))), 201, "a", 1, "stopped")
         ok(s.create("b", chunked=True), 201, "b", 1, "stopped")
+        # Two chunks that reach the cap exactly are one whole body.
+        padded = json.dumps({"identity": "c", "workflow": "report"}).encode()
+        padded += b" " * (CAP - len(padded))
+        whole = chunked.encode() + chunk(padded[:CAP // 2]) + chunk(padded[CAP // 2:]) + b"0\r\n\r\n"
+        status, reply = s.exchange(whole)
+        ok((status, reply), 201, "c", 1, "stopped")
         s.stop()
 
 
@@ -719,7 +755,7 @@ def lifecycle(work, binary, oracle):
         ok(s.act("a", "start", 3, chunked=True), 200, "a", 4, "open")
         first = s.act("a", "runs", 4)
         session = launched(first, "a", 5)
-        s.settle("a", 5, session)
+        s.settle("a", 5, session, "running")
         w.succeeded("a", session, "synthetic-first")
         # A finished run for the oracle controls of check.py.
         (Path(work) / "oracle-run.json").write_text(json.dumps(
@@ -728,7 +764,7 @@ def lifecycle(work, binary, oracle):
         refused(s.act("a", "runs", 3), 409, "stale_generation")
         second = launched(s.act("a", "runs", 5, chunked=True), "a", 6)
         check(second != session, "session identity repeated")
-        s.settle("a", 6, second)
+        s.settle("a", 6, second, "running")
         w.succeeded("a", second, "synthetic-first")
         check(w.run_count("a") == 2 and w.image() == image and w.instance("show", "a") == row,
               "execution rewrote the birth record")
@@ -748,14 +784,15 @@ def lifecycle(work, binary, oracle):
             refused(s.cancel_session("a", active, 6), 404, "unknown_execution")
             # An unrelated instance runs while this one is held.
             other = launched(s.act("a", "runs", 6), "a", 7)
-            s.settle("a", 7, other)
+            s.settle("a", 7, other, "running")
             w.succeeded("a", other, "synthetic-first")
+            first_cancelled = active
             latched = s.act("b", "cancel", 3, chunked=True)
             ok(latched, 202, "b", 3, "cancelling", active)
             check(s.act("b", "cancel", 3) == latched, "repeat cancel")
             ok(s.cancel_session("b", active, 3), 200, "b", 3, "cancelling", active)
             hold.release()
-            s.settle("b", 3, active)
+            s.settle("b", 3, active, "cancelling")
         terminal(w.outcome("b", active), "Cancelled")
         check(w.run_count("b") == 1, "durable cancellation")
         check(s.act("b", "cancel", 3) == latched, "receipt after settlement")
@@ -765,8 +802,8 @@ def lifecycle(work, binary, oracle):
             active = launched(s.act("b", "runs", 3), "b", 4)
             ok(s.cancel_session("b", active, 4, chunked=True), 202, "b", 4, "cancelling", active)
             hold.release()
-            s.settle("b", 4, active)
-        terminal(w.outcome("b", active), "Cancelled")
+            s.settle("b", 4, active, "cancelling")
+        cancelled_both(w, "b", (first_cancelled, active))
 
         # Held past the wait limit: the session ends without a durable run.
         opened(s, "c")
@@ -776,13 +813,13 @@ def lifecycle(work, binary, oracle):
             # gave up at once would show the open state.
             time.sleep(1)
             ok(s.create("c"), 200, "c", 3, "running", held)
-            s.settle("c", 3, held)
+            s.settle("c", 3, held, "running")
             check(w.run_count("c") == 0, "a run appeared without ownership")
 
         # A concurrent cancel and run never leaves a signal on a later session.
         refused(s.act("c", "cancel", 3), 409, "not_running")
         after = launched(s.act("c", "runs", 3), "c", 4)
-        s.settle("c", 4, after)
+        s.settle("c", 4, after, "running")
         w.succeeded("c", after, "synthetic-first")
         s.stop(signal.SIGTERM)
     check(not w.record.exists(), "record left after SIGTERM")
@@ -817,14 +854,14 @@ def reload(work, binary, oracle):
         ok(s.create("a"), 201, "a", 1, "stopped")
         row = w.instance("show", "a")
         ok(s.act("a", "reload", 1), 200, "a", 1, "stopped")
-        w.define(plan("synthetic-second"))
+        w.define(plan(MULTIBYTE))
         changed = s.act("a", "reload", 1, chunked=True)
         ok(changed, 200, "a", 2, "stopped")
         check(s.act("a", "reload", 1) == changed, "repeat reload")
         ok(s.act("a", "start", 2), 200, "a", 3, "open")
         session = launched(s.act("a", "runs", 3), "a", 4)
-        s.settle("a", 4, session)
-        w.succeeded("a", session, "synthetic-second")
+        s.settle("a", 4, session, "running")
+        w.succeeded("a", session, MULTIBYTE)
         check(w.instance("show", "a") == row, "reload rewrote the row")
         agent = json.dumps({"format": "noko-plan-1", "id": "report", "entryStepId": "s",
                             "nodes": [{"id": "n", "kind": "agent"}], "steps": [{"id": "s", "nodeId": "n"}],
@@ -837,16 +874,16 @@ def reload(work, binary, oracle):
         refused(s.act("a", "reload", 4), 500, "definition_unavailable")
         # The old plan still runs after every failed reload.
         session = launched(s.act("a", "runs", 4), "a", 5)
-        s.settle("a", 5, session)
-        w.define(plan("synthetic-second"))
-        w.succeeded("a", session, "synthetic-second")
+        s.settle("a", 5, session, "running")
+        w.define(plan(MULTIBYTE))
+        w.succeeded("a", session, MULTIBYTE)
 
         w.define(agent)
         refused(s.create("z"), 422, "plan_rejected")
         w.define(plan(kind="fail"))
         opened(s, "f")
         session = launched(s.act("f", "runs", 2), "f", 3)
-        s.settle("f", 3, session)
+        s.settle("f", 3, session, "running")
         terminal(w.outcome("f", session), "Failed")
         s.stop()
 
@@ -876,7 +913,7 @@ def faults(work, binary, oracle):
         check(not list(w.runs.iterdir()), "a refused run created a directory")
         ok(s.create("a"), 200, "a", 2, "open")
         session = launched(s.act("a", "runs", 2), "a", 3)
-        s.settle("a", 3, session)
+        s.settle("a", 3, session, "running")
         w.succeeded("a", session, "synthetic-first")
         w.child("a").chmod(0o500)
         refused(s.act("a", "runs", 3), 500, "storage")
@@ -1350,6 +1387,43 @@ def report_controls():
               f"control {name}: the report passed")
 
 
+def cancelled_controls():
+    """A repeated identity, one journal and a lost first terminal are each
+    refused; two distinct cancelled runs pass."""
+    empty = {"cause": "Cancelled", "sink_size": "0", "sink": EMPTY_SINK, "definition_matches": "true",
+             "policy_matches": "true"}
+
+    def run(sessions, count, reports):
+        double = types.SimpleNamespace(run_count=lambda _: count, outcome=lambda _, session: reports[session])
+        return raised(lambda: cancelled_both(double, "b", sessions))
+
+    both = {"1": empty, "2": empty}
+    check(run(("1", "2"), 2, both) is None, "control: two cancellations were refused")
+    for name, sessions, count, reports in (("repeated identity", ("2", "2"), 2, both),
+                                           ("one journal", ("1", "2"), 1, both),
+                                           ("third journal", ("1", "2"), 3, both),
+                                           ("lost first", ("1", "2"), 2, {**both, "1": {"missing": ""}})):
+        check(isinstance(run(sessions, count, reports), AssertionError), f"control {name}: passed")
+
+
+def multibyte_controls():
+    """The size and digest of a success count UTF-8 bytes, not characters."""
+    check((len(MULTIBYTE), len(MULTIBYTE.encode("utf-8"))) == (MULTIBYTE_CHARACTERS, MULTIBYTE_BYTES),
+          "control: the multibyte literal")
+    good = {"cause": "Succeeded", "sink_size": "15", "sink": hashlib.sha256(MULTIBYTE.encode("utf-8")).hexdigest(),
+            "definition_matches": "true", "policy_matches": "true"}
+    wrong = ("0" if good["sink"][0] != "0" else "1") + good["sink"][1:]
+
+    def run(report):
+        double = types.SimpleNamespace(outcome=lambda *_: report)
+        return raised(lambda: World.succeeded(double, "a", "1", MULTIBYTE))
+
+    check(run(good) is None, "control: the byte size was refused")
+    for name, damaged in (("character count", {**good, "sink_size": "12"}), ("other size", {**good, "sink_size": "16"}),
+                          ("digit", {**good, "sink": wrong})):
+        check(isinstance(run(damaged), AssertionError), f"control multibyte {name}: passed")
+
+
 def outcome_controls():
     """A lost or damaged report of the second of three runs, at its completion and
     only after a restart."""
@@ -1469,7 +1543,7 @@ def reply_controls():
         check(str(raised(lambda: launched((202, running(session)), "a", 5))) == "session shape",
               f"control session {session} passed")
 
-    def poll(bodies, times, status=200):
+    def poll(bodies, times, status=200, phase="running"):
         asked, slept, ticks, pending = [], [], iter(times), list(bodies)
 
         def create(identity, deadline):
@@ -1477,11 +1551,21 @@ def reply_controls():
             return status, pending.pop(0)
 
         server = types.SimpleNamespace(create=create, clock=lambda: next(ticks))
-        error = raised(lambda: Server.settle(server, "a", 5, top, sleep=slept.append))
+        error = raised(lambda: Server.settle(server, "a", 5, top, phase, sleep=slept.append))
         return asked, slept, error
 
-    asked, slept, error = poll([running(), running(name="cancelling"), opened], [0, 1, 1, 2, 3, 3, 4, 5])
-    check(error is None and asked == [25, 25, 25] and slept == [0.05, 0.05], f"control poll: {error!r} {slept}")
+    for phase in ("running", "cancelling"):
+        asked, slept, error = poll([running(name=phase), running(name=phase), opened], [0, 1, 1, 2, 3, 3, 4, 5],
+                                   phase=phase)
+        check(error is None and asked == [25, 25, 25] and slept == [0.05, 0.05],
+              f"control poll {phase}: {error!r} {slept}")
+    # The other phase is refused at the first reply that shows it: running after
+    # either cancel route, and a cancellation that nobody asked for.
+    for phase, other in (("cancelling", "running"), ("running", "cancelling")):
+        for bodies, polls in (([running(name=other), opened], 1), ([running(name=phase), running(name=other), opened], 2)):
+            asked, slept, error = poll(bodies, [0, 1, 1, 2, 3, 3, 4, 5], phase=phase)
+            check(type(error) is AssertionError and f"not the {phase} state" in str(error) and len(asked) == polls,
+                  f"control poll {other} while {phase}: {error!r} {len(asked)}")
     for name, body in (("conflicting", running(extra=',"state":"open"')),
                        ("escaped", opened[:-1] + b',"identit\\u0079":"a"}')):
         asked, slept, error = poll([body], [0, 1])
@@ -1497,9 +1581,9 @@ def reply_controls():
     # An active reply names the accepted session, on the first poll and on every
     # later one; a refusal comes before another poll.
     for name, bodies, polls in (("wrong first", [running("8"), opened], 1),
-                                ("switched", [running(), running("8", name="cancelling"), opened], 2)):
+                                ("switched", [running(), running("8"), opened], 2)):
         asked, slept, error = poll(bodies, [0, 1, 1, 2, 3, 3, 4, 5])
-        check(type(error) is AssertionError and "not a running or cancelling" in str(error) and len(asked) == polls,
+        check(type(error) is AssertionError and "not the running state" in str(error) and len(asked) == polls,
               f"control poll {name}: {error!r} {len(asked)}")
     asked, slept, error = poll([opened], [0, 1])
     check(error is None and len(asked) == 1 and not slept, f"control immediate open: {error!r}")
@@ -1606,6 +1690,8 @@ def self_test(work):
     server_controls(base)
     bootstrap_controls(base)
     outcome_controls()
+    cancelled_controls()
+    multibyte_controls()
     capture_controls(base)
     reply_controls()
     read_controls()

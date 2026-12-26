@@ -13,6 +13,7 @@ import "core:crypto/sha2"
 import "core:mem"
 import "core:sys/posix"
 import "core:thread"
+import "core:time"
 import fp "../flowplan"
 import fpl "../flowplan/local"
 import fr "../flowrun"
@@ -70,6 +71,10 @@ Writer :: struct {
 	root_pin:     ins.Root_Pin,
 	runs:         Id,
 	runs_fd:      i32,
+	probe:        Probe_Ops, // the run root check before a run directory is made
+	io:           Definition_Io,
+	output:       Output_Ops, // where a fixed diagnostic for the operator goes
+	output_since: time.Tick, // borrowed by output
 	entries:      [MAX_TARGETS]Entry,
 	used:         int,
 }
@@ -99,12 +104,15 @@ writer_open :: proc(at: Locations, allocator: mem.Allocator) -> ^Writer {
 	// runstore owns the ACL and local volume rules. This probe creates nothing.
 	probe: store.Owner
 	if !probe_runs(&probe, runs_fd, runs, store.acquire_existing, store.close) {return nil}
-	source, readable := read_definition(at.definition, chain_last(&definition_chain), allocator)
+	source, readable := read_definition(at.definition, chain_last(&definition_chain), disk_definition_io(), allocator)
 	if !readable {return nil}
 	delete(source, allocator)
 	w, err := new(Writer, allocator)
 	if err != nil {return nil}
 	w.at, w.allocator = at, allocator
+	w.probe, w.io = {store.acquire_existing, store.close}, disk_definition_io()
+	// lifetime: output borrows output_since of the same heap writer.
+	w.output = fd_output_ops(&w.output_since)
 	w.definition, w.runs, w.runs_fd = chain_last(&definition_chain), runs, runs_fd
 	selected := chain_last(&store_chain)
 	w.root_pin = {selected.device, selected.inode}
@@ -116,6 +124,22 @@ writer_open :: proc(at: Locations, allocator: mem.Allocator) -> ^Writer {
 Probe_Acquire :: #type proc(out: ^store.Owner, root_fd: i32, device, inode: u64) -> (u64, store.Status)
 @(private)
 Probe_Close :: #type proc(owner: ^store.Owner, token: u64) -> store.Status
+@(private)
+Probe_Ops :: struct {
+	acquire: Probe_Acquire,
+	release: Probe_Close,
+}
+
+@(private)
+RELEASE_WARNING :: "noko serve: warning: a run lock could not be released\n"
+
+// Best effort: one attempt on standard error with no wait, so that a full pipe
+// cannot hold up the joins that follow.
+@(private)
+warn_release :: proc(output: Output_Ops) {
+	line := RELEASE_WARNING
+	_ = write_now(output, 2, transmute([]u8)line)
+}
 
 // Whether writes may be enabled over the run root. A missing lock or a busy
 // one is admissible and leaves nothing to close. An acquired owner is closed
@@ -159,24 +183,26 @@ drain :: proc(w: ^Writer) {
 		if entry.session != nil {intrinsics.atomic_store(&entry.session.cancel, 1)}
 	}
 	for &entry in w.entries[:w.used] {
-		if entry.session != nil {finish(&entry)}
+		if entry.session != nil {finish(w, &entry)}
 	}
 }
 
 // Join one session and apply its completion to the reservation it belongs to.
 @(private)
-finish :: proc(entry: ^Entry) {
+finish :: proc(w: ^Writer, entry: ^Entry) {
 	s := entry.session
 	thread.join(s.worker)
 	entry.target, _ = wa.settle(entry.target, s.header.identity.run_id, s.uncertain)
+	release_failed := s.release_failed
 	session_destroy(s)
 	entry.session = nil
+	if release_failed {warn_release(w.output)}
 }
 
 @(private)
 reap :: proc(w: ^Writer) {
 	for &entry in w.entries[:w.used] {
-		if entry.session != nil && intrinsics.atomic_load(&entry.session.done) != 0 {finish(&entry)}
+		if entry.session != nil && intrinsics.atomic_load(&entry.session.done) != 0 {finish(w, &entry)}
 	}
 }
 
@@ -213,7 +239,7 @@ Load_Error :: enum u8 {
 // question. On success the caller owns source.
 @(private)
 load_candidate :: proc(w: ^Writer) -> (candidate: Live_Plan, why: Load_Error) {
-	source, readable := read_definition(w.at.definition, w.definition, w.allocator)
+	source, readable := read_definition(w.at.definition, w.definition, w.io, w.allocator)
 	if !readable {return {}, .Unavailable}
 	defer if why != .None {delete(source, w.allocator)}
 	plan, diagnostic := fp.compile(source, nil, w.allocator)
@@ -427,6 +453,10 @@ run_directory :: proc(w: ^Writer, identity: string) -> (fd: i32, id: Id, ok: boo
 	close_fd(root)
 	if chain_last(&chain) != w.runs {return -1, {}, false}
 	if _, owned := private_dir(w.runs_fd); !owned {return -1, {}, false}
+	// The mode and owner say nothing of an ACL granted since startup. runstore
+	// refuses one on the pinned descriptor. This probe creates nothing.
+	probe: store.Owner
+	if !probe_runs(&probe, w.runs_fd, w.runs, w.probe.acquire, w.probe.release) {return -1, {}, false}
 
 	hash: sha2.Context_256
 	sha2.init_256(&hash)

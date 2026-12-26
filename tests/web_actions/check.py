@@ -11,6 +11,7 @@ independent oracle. Every stage is a foreground command with a complete log. A l
 and the named witness traces are checked against the scenarios written here.
 """
 import copy
+import hashlib
 import io
 import json
 import os
@@ -65,6 +66,14 @@ TESTS = {
                "editor_options_need_an_explicit_root_and_profile",
                "configuration_grant_needs_one_absolute_root",
                "session_lock_wait_stops_at_its_limit", "run_root_probe_refuses_a_failed_release",
+               "session_allocation_sweep_refuses_faulty_constructors",
+               "session_release_failure_is_recorded_apart_from_the_commit",
+               "session_release_failure_is_told_after_the_join",
+               "session_fixture_refusals_close_once_and_keep_no_session",
+               "launch_rechecks_the_privacy_of_the_run_root", "definition_read_refuses_a_file_that_changed",
+               "reload_keeps_the_old_plan_when_the_definition_grows",
+               "output_stalls_and_setup_failures_are_bounded",
+               "output_reaches_a_real_pipe_and_restores_its_flags",
                "webcli_catalog_registry_flags_need_the_catalog_and_pair_the_project"],
 }
 RUNS = ["create", "action", "launch", "cancel", "cancelSession", "reload", "cancelFirst", "staleCompletion",
@@ -896,8 +905,10 @@ def held_report(reads, *failures):
 
 def private_difference(what, text, code, log):
     """What a differing oracle output is told as: its size and where it is, never
-    its content."""
-    return [f"{what}: exit {code}, output of {len(text.encode())} bytes differs, log {log}"]
+    its content. text is decoded with replacements, so the size is that of the
+    completed private log when there is one."""
+    size = os.path.getsize(log) if log else len(text.encode())
+    return [f"{what}: exit {code}, output of {size} bytes differs, log {log}"]
 
 
 def oracle_problems(label, text, wanted, code=0, log=None):
@@ -917,7 +928,21 @@ def sweep_problems(text, log=None):
         return private_difference("oracle-allocation", text, 0, log)
     # The name, the definition and both workspaces cannot be done without.
     refused = [row[1] for row in rows].count("refused")
-    return [] if refused >= 4 and rows[0][1] == "refused" else [f"only {refused} allocations were refused"]
+    if refused >= 4 and rows[0][1] == "refused":
+        return []
+    return private_difference(f"oracle-allocation: only {refused} allocations were refused", text, 0, log)
+
+
+def direct_read_wanted(text):
+    """The oracle's read of a run that kept the literal text, derived here: the
+    size and digest of its UTF-8 bytes, under the given definition and policy."""
+    data = text.encode("utf-8")
+    return (f"cause=Succeeded\nsink_size={len(data)}\nsink={hashlib.sha256(data).hexdigest()}\n"
+            "definition_matches=true\npolicy_matches=true\n")
+
+
+def direct_read_problems(text, literal, log=None):
+    return oracle_problems("oracle-read", text, direct_read_wanted(literal), 0, log)
 
 
 def vector_problems(rows):
@@ -1069,6 +1094,34 @@ def self_test():
                             ("sweep row", sweep_problems("allocations 1\n" + canary))):
         if not problems or "synthetic-canary" in "".join(problems) or "bytes" not in problems[0]:
             sys.exit(f"control {label}: passed or told its input")
+    # A size in characters, another size or one wrong digit is refused.
+    literal = "synthetic-\u00e9\u6f22"
+    direct = direct_read_wanted(literal)
+    digit = direct.index("sink=") + len("sink=")
+    wrong = direct[:digit] + ("0" if direct[digit] != "0" else "1") + direct[digit + 1:]
+    expect("direct read", direct_read_problems(direct, literal),
+           {"character count": direct_read_problems(direct.replace("sink_size=15", "sink_size=12"), literal),
+            "other size": direct_read_problems(direct.replace("sink_size=15", "sink_size=16"), literal),
+            "digit": direct_read_problems(wrong, literal),
+            "definition": direct_read_problems(direct.replace("definition_matches=true", "definition_matches=false"),
+                                               literal)})
+    # The size told is that of the private log, not of its decoded text.
+    with tempfile.TemporaryDirectory() as folder:
+        report = Path(folder) / "report.log"
+        report.write_bytes(b"\xff")
+        said = oracle_problems("oracle-one-byte", "\ufffd", "missing\n", 1, report)
+        few = ("allocations 4\nallocation 1 refused hits 1 outstanding 0 bad 0\n" +
+               "".join(f"allocation {at} reported hits 1 outstanding 0 bad 0\n" for at in range(2, 5)))
+        report_of_few = Path(folder) / "few.log"
+        report_of_few.write_text(few)
+        refusals = sweep_problems(few, report_of_few)
+        for label, problems, parts in (
+                ("one byte", said, ("oracle-one-byte", "exit 1", "output of 1 bytes", str(report))),
+                ("few refusals", refusals, ("oracle-allocation", "only 1 allocations were refused", "exit 0",
+                                            f"output of {len(few)} bytes", str(report_of_few)))):
+            text = "".join(problems)
+            if len(problems) != 1 or not all(part in text for part in parts) or "\ufffd" in text or "hits" in text:
+                sys.exit(f"control private size, {label}: {len(problems)} problems")
     read = releases(*READ_RELEASES) + "oracle: result read\n"
     expect("oracle releases", oracle_problems("read", read, read),
            {name: oracle_problems("read", text, read) for name, text in {
@@ -1145,10 +1198,8 @@ def oracle_controls(run, oracle, work, fixtures):
     named = json.loads((fixtures / "oracle-run.json").read_text())
     read = ["read", named["directory"], named["id"], named["definition"]]
     absent = ["read", named["directory"], str(int(named["id"]) % (2 ** 63) + 1), named["definition"]]
-    clean = output("oracle-read", read)
-    if not re.fullmatch(r"cause=Succeeded\nsink_size=\d+\nsink=[0-9a-f]{64}\n"
-                        r"definition_matches=true\npolicy_matches=true\n", clean):
-        sys.exit("\n".join(private_difference("oracle-read", clean, 0, run.log)))
+    # The run http.py named is its first, of the literal synthetic-first.
+    require_clean(direct_read_problems(output("oracle-read", read), "synthetic-first", run.log))
     expect("oracle-missing", absent, "missing\n")
     expect("oracle-missing-directory", ["fault", "directory-close", *absent],
            releases("directory", "name") + "oracle: directory close\n", code=1)

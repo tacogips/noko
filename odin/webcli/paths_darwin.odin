@@ -192,10 +192,80 @@ split_path :: proc(path: string) -> (parent, leaf: string, ok: bool) {
 	return path[:at], path[at + 1:], true
 }
 
-// Read the pinned definition. The parent must still be the pinned directory and
-// the file a private single-link regular file of the serving user.
+// What reading a definition needs of its open descriptor.
 @(private)
-read_definition :: proc(path: string, pinned: Id, allocator: mem.Allocator) -> (data: []u8, ok: bool) {
+Definition_Io :: struct {
+	user:    rawptr,
+	// The metadata, and whether the file carries no extended ACL.
+	inspect: proc(user: rawptr, fd: i32) -> (Meta, bool),
+	read:    proc(user: rawptr, fd: i32, data: []u8) -> (got: int, err: posix.Errno),
+}
+
+@(private)
+disk_definition_io :: proc() -> Definition_Io {
+	return {
+		inspect = proc(user: rawptr, fd: i32) -> (Meta, bool) {
+			meta, ok := stat_fd(fd)
+			if !ok {return {}, false}
+			acl := wc_acl_get(fd, 0x100)
+			if acl != nil {
+				wc_acl_free(acl)
+				return {}, false
+			}
+			return meta, posix.errno() == .ENOENT
+		},
+		read = proc(user: rawptr, fd: i32, data: []u8) -> (got: int, err: posix.Errno) {
+			got = int(posix.read(posix.FD(fd), raw_data(data), uint(len(data))))
+			if got < 0 {err = posix.errno()}
+			return
+		},
+	}
+}
+
+// A private single-link regular file of the serving user within the cap.
+@(private)
+definition_meta_ok :: proc(meta: Meta) -> bool {
+	return meta.mode & 0o170000 == 0o100000 && meta.mode & 0o7077 == 0 && meta.links == 1 &&
+	       meta.uid == u32(posix.geteuid()) && meta.size > 0 && meta.size <= MAX_DEFINITION
+}
+
+// Fill buffer and then find the end of the file.
+@(private)
+read_whole :: proc(io: Definition_Io, fd: i32, buffer: []u8) -> bool {
+	total := 0
+	extra: [1]u8
+	for {
+		full := total == len(buffer)
+		got, err := io.read(io.user, fd, extra[:] if full else buffer[total:])
+		if got < 0 && err == .EINTR {continue}
+		// A byte past the announced size means the file grew.
+		if full {return got == 0}
+		if got <= 0 {return false}
+		total += got
+	}
+}
+
+// The whole of an admissible definition, unchanged in size, identity and
+// privacy from before the read to after it. An edit of the same size is not
+// detected. On success the caller owns data.
+@(private)
+read_descriptor :: proc(io: Definition_Io, fd: i32, allocator: mem.Allocator) -> (data: []u8, ok: bool) {
+	before, seen := io.inspect(io.user, fd)
+	if !seen || !definition_meta_ok(before) {return nil, false}
+	buffer, err := make([]u8, int(before.size), allocator)
+	if err != nil {return nil, false}
+	whole := read_whole(io, fd, buffer)
+	after, still := io.inspect(io.user, fd)
+	if !whole || !still || after != before {
+		delete(buffer, allocator)
+		return nil, false
+	}
+	return buffer, true
+}
+
+// Read the pinned definition. The parent must still be the pinned directory.
+@(private)
+read_definition :: proc(path: string, pinned: Id, io: Definition_Io, allocator: mem.Allocator) -> (data: []u8, ok: bool) {
 	parent, leaf := split_path(path) or_return
 	chain: Chain
 	dir := walk(parent, &chain) or_return
@@ -206,29 +276,5 @@ read_definition :: proc(path: string, pinned: Id, allocator: mem.Allocator) -> (
 	fd := i32(posix.openat(posix.FD(dir), cstring(&name[0]), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}, {}))
 	if fd < 0 {return nil, false}
 	defer close_fd(fd)
-	meta := stat_fd(fd) or_return
-	if meta.mode & 0o170000 != 0o100000 || meta.mode & 0o7077 != 0 || meta.links != 1 ||
-	   meta.uid != u32(posix.geteuid()) || meta.size == 0 || meta.size > MAX_DEFINITION {
-		return nil, false
-	}
-	acl := wc_acl_get(fd, 0x100)
-	if acl != nil {
-		wc_acl_free(acl)
-		return nil, false
-	}
-	if posix.errno() != .ENOENT {return nil, false}
-	buffer, err := make([]u8, int(meta.size), allocator)
-	if err != nil {return nil, false}
-	total := 0
-	for total < len(buffer) {
-		room: int = len(buffer) - total
-		got := posix.read(posix.FD(fd), raw_data(buffer[total:]), uint(room))
-		if got < 0 && posix.errno() == .EINTR {continue}
-		if got <= 0 {
-			delete(buffer, allocator)
-			return nil, false
-		}
-		total += int(got)
-	}
-	return buffer, true
+	return read_descriptor(io, fd, allocator)
 }
