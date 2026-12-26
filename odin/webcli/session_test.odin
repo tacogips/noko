@@ -4,23 +4,27 @@ package webcli
 
 import "base:intrinsics"
 import "core:c"
+import "core:crypto/sha2"
 import "core:mem"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import fpl "../flowplan/local"
+import fr "../flowrun"
 import rs "../runstate"
 import store "../runstore"
 
 // An allocator that refuses exactly one request, counted from zero. A negative
 // target refuses none.
-@(private = "file")
+@(private)
 Denying :: struct {
 	backing:              mem.Allocator,
 	target, seen, denied: int,
 }
 
-@(private = "file")
+@(private)
 denying :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -41,6 +45,9 @@ denying :: proc(
 	}
 	return d.backing.procedure(d.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
+
+@(private = "file")
+SESSION_SOURCE :: `{"format":"noko-plan-1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"synthetic"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
 
 // What one construction under one denial left behind.
 @(private = "file")
@@ -95,7 +102,7 @@ sweep :: proc(construct: Construct) -> (clean, first: Attempt, attempts, wrong: 
 
 @(private = "file")
 construct_session :: proc(allocator: mem.Allocator) -> bool {
-	source := `{"format":"noko-plan-1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"synthetic"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+	source := SESSION_SOURCE
 	header := rs.Header{identity = {run_id = 1, definition = 1, policy = 1}, limit = 8, deadline_ms = DEADLINE_MS}
 	session := session_create(transmute([]u8)source, header, allocator)
 	if session == nil {return false}
@@ -326,9 +333,9 @@ Rooting :: struct {
 
 // A session over a fresh run directory, which it owns and closes.
 @(private = "file")
-rooted_session :: proc(t: ^testing.T, root: ^Run_Root) -> ^Session {
+rooted_session :: proc(t: ^testing.T, root: ^Run_Root, source := SESSION_SOURCE) -> ^Session {
 	if !run_root(t, root) {return nil}
-	s := session_over(Rooting{stat_fd, session_create, close_fd}, root.fd)
+	s := session_over(Rooting{stat_fd, session_create, close_fd}, root.fd, source)
 	testing.expect(t, s != nil)
 	return s
 }
@@ -336,15 +343,15 @@ rooted_session :: proc(t: ^testing.T, root: ^Run_Root) -> ^Session {
 // Takes the descriptor: the session owns it on success and it is closed here,
 // once, on a refusal. Nothing is constructed before the directory is known.
 @(private = "file")
-session_over :: proc(rooting: Rooting, fd: i32) -> ^Session {
+session_over :: proc(rooting: Rooting, fd: i32, source := SESSION_SOURCE) -> ^Session {
 	meta, found := rooting.stat(fd)
 	if !found {
 		rooting.close(fd)
 		return nil
 	}
-	source := `{"format":"noko-plan-1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"synthetic"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+	text := source
 	header := rs.Header{identity = {run_id = 7, definition = 1, policy = 1}, limit = 8, deadline_ms = DEADLINE_MS}
-	s := rooting.create(transmute([]u8)source, header, context.allocator)
+	s := rooting.create(transmute([]u8)text, header, context.allocator)
 	if s == nil {
 		rooting.close(fd)
 		return nil
@@ -383,26 +390,88 @@ session_fixture_refusals_close_once_and_keep_no_session :: proc(t: ^testing.T) {
 	testing.expect_value(t, seen, Rooted{creates = 1, closes = 1, closed = 42})
 }
 
-// The entries of a directory, without the two links.
-@(private = "file")
-entry_count :: proc(path: cstring) -> int {
-	dir := posix.opendir(path)
-	if dir == nil {return -1}
-	defer posix.closedir(dir)
-	count := 0
-	for entry := posix.readdir(dir); entry != nil; entry = posix.readdir(dir) {
-		name := string(cstring(raw_data(entry.d_name[:])))
-		if name != "." && name != ".." {count += 1}
-	}
-	return count
-}
-
 // The first reading is before the limit and every later one is at it.
 @(private = "file")
 late_clock :: proc(user: rawptr) -> time.Duration {
 	calls := (^int)(context.user_ptr)
 	calls^ += 1
 	return 0 if calls^ == 1 else 10 * time.Second
+}
+
+// Whether the root holds the run of this header, replayed with this plan to a
+// success whose sink is the plan's literal.
+@(private = "file")
+committed_success :: proc(root: i32, header: rs.Header, plan: ^fr.Plan) -> bool {
+	_, summary, status := store.committed(root, header.identity.run_id)
+	if status.reason != .None {return false}
+	head, head_err := new(rs.Workspace)
+	if head_err != nil {return false}
+	defer free(head)
+	scratch, scratch_err := new(rs.Workspace)
+	if scratch_err != nil {return false}
+	defer free(scratch)
+	replayed, _, outcome := store.committed_replay(root, header, plan, summary.revision, summary.digest, nil, nil, head, scratch)
+	if outcome.reason != .None {return false}
+	end, ended := rs.terminal_view(replayed)
+	// The sink is named by the size and SHA-256 of the literal's bytes.
+	text := "synthetic"
+	sink := rs.Ref{size = 9}
+	hash: sha2.Context_256
+	sha2.init_256(&hash)
+	sha2.update(&hash, transmute([]u8)text)
+	sha2.final(&hash, sink.hash[:])
+	return ended && end.cause == .Succeeded && end.sink == sink
+}
+
+// The check above must be able to fail.
+@(test)
+committed_success_refuses_unfinished_failed_and_other_runs :: proc(t: ^testing.T) {
+	// A journal that holds nothing but its header.
+	root: Run_Root
+	s := rooted_session(t, &root)
+	if s == nil {return}
+	defer session_destroy(s)
+	// Allocated first: nothing may return between the acquire and its close.
+	head, head_err := new(rs.Workspace)
+	if !testing.expect(t, head_err == nil) {return}
+	defer free(head)
+	token, acquired := store.acquire(&s.lock, s.root_fd, s.device, s.inode)
+	if !testing.expect(t, acquired.reason == .None) {return}
+	plan := fpl.owner_plan(&s.owner)
+	created, _ := store.create(&s.lock, token, s.header, {plan = plan, identity = s.header.identity}, head)
+	testing.expect(t, created.status.reason == .None)
+	testing.expect(t, store.close(&s.lock, token).reason == .None)
+	_, summary, status := store.committed(s.root_fd, 7)
+	testing.expect(t, status.reason == .None && summary.terminal.cause == .None)
+	testing.expect(t, !committed_success(s.root_fd, s.header, plan))
+
+	// A run that ended in failure.
+	failed_root: Run_Root
+	failing := rooted_session(t, &failed_root, `{"format":"noko-plan-1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"fail"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`)
+	if failing == nil {return}
+	defer session_destroy(failing)
+	failing.close_lock = store.close
+	wait := Disk_Wait{failing, time.tick_now()}
+	testing.expect(t, !execute(failing, disk_lock_ops(&wait)))
+	_, summary, status = store.committed(failing.root_fd, 7)
+	testing.expect(t, status.reason == .None && summary.terminal.cause == .Failed)
+	testing.expect(t, !committed_success(failing.root_fd, failing.header, fpl.owner_plan(&failing.owner)))
+
+	// A success, asked for as another run and as another definition.
+	done_root: Run_Root
+	done := rooted_session(t, &done_root)
+	if done == nil {return}
+	defer session_destroy(done)
+	done.close_lock = store.close
+	wait = Disk_Wait{done, time.tick_now()}
+	testing.expect(t, !execute(done, disk_lock_ops(&wait)))
+	done_plan := fpl.owner_plan(&done.owner)
+	testing.expect(t, committed_success(done.root_fd, done.header, done_plan))
+	other_run, other_definition := done.header, done.header
+	other_run.identity.run_id = 8
+	other_definition.identity.definition = 2
+	testing.expect(t, !committed_success(done.root_fd, other_run, done_plan))
+	testing.expect(t, !committed_success(done.root_fd, other_definition, done_plan))
 }
 
 @(test)
@@ -418,6 +487,7 @@ session_release_failure_is_recorded_apart_from_the_commit :: proc(t: ^testing.T)
 	testing.expect(t, s.release_failed)
 	testing.expect_value(t, intrinsics.atomic_load(&failed_closes), 1)
 	testing.expect(t, entry_count(cstring(raw_data(root.path[:]))) > 1)
+	testing.expect(t, committed_success(s.root_fd, s.header, fpl.owner_plan(&s.owner)))
 	session_destroy(s)
 
 	// Late: the owner that arrives at the limit is closed once and nothing but
@@ -435,18 +505,37 @@ session_release_failure_is_recorded_apart_from_the_commit :: proc(t: ^testing.T)
 	testing.expect(t, s.release_failed)
 	testing.expect_value(t, intrinsics.atomic_load(&failed_closes), 1)
 	testing.expect_value(t, entry_count(cstring(raw_data(late_root.path[:]))), 1)
+	_, _, absent := store.committed(s.root_fd, 7)
+	testing.expect(t, absent.reason == .Missing)
 	session_destroy(s)
 }
 
-// Two completed or running sessions with failing releases, held by one writer
-// whose warnings go to a recording descriptor.
+// session_run, then the fixture's word that it returned.
 @(private = "file")
-two_sessions :: proc(t: ^testing.T, writer: ^Writer, roots: ^[2]Run_Root, output: ^Recorded) -> bool {
+signalled_run :: proc(s: ^Session, returned: ^sync.Sema) {
+	session_run(s)
+	sync.sema_post(returned)
+}
+
+// Two completed or running sessions with failing releases, held by one writer
+// whose warnings go to a recording descriptor. With returned, each thread posts
+// its semaphore when session_run is over; without, production starts it.
+@(private = "file")
+two_sessions :: proc(t: ^testing.T, writer: ^Writer, roots: ^[2]Run_Root, output: ^Recorded, returned: ^[2]sync.Sema) -> bool {
 	writer.output = recorded_ops(output)
 	for &root, i in roots {
 		s := rooted_session(t, &root)
 		if s == nil {return false}
-		if !testing.expect(t, session_start(s)) {
+		started := false
+		if returned == nil {
+			started = session_start(s)
+		} else {
+			// lifetime: s is joined in finish before session_destroy, and the
+			// caller keeps returned until that join.
+			s.worker = thread.create_and_start_with_poly_data2(s, &returned[i], signalled_run)
+			started = s.worker != nil
+		}
+		if !testing.expect(t, started) {
 			session_destroy(s)
 			return false
 		}
@@ -479,12 +568,14 @@ session_release_failure_is_told_after_the_join :: proc(t: ^testing.T) {
 			output := Recorded{steps = {{-1, .EAGAIN}} if full else {{256, .NONE}}, flags = 1}
 			roots: [2]Run_Root
 			writer: Writer
+			returned: [2]sync.Sema
 			// Also joins a partial start.
 			defer drain(&writer)
-			if !two_sessions(t, &writer, &roots, &output) {return}
+			if !two_sessions(t, &writer, &roots, &output, &returned if by_reap else nil) {return}
 			if by_reap {
-				for &entry in writer.entries[:writer.used] {
-					for intrinsics.atomic_load(&entry.session.done) == 0 {thread.yield()}
+				for &entry, i in writer.entries[:writer.used] {
+					if !testing.expect(t, sync.sema_wait_with_timeout(&returned[i], 60 * time.Second)) {return}
+					testing.expect(t, intrinsics.atomic_load(&entry.session.done) != 0)
 				}
 				reap(&writer)
 				reap(&writer)

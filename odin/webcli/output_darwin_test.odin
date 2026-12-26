@@ -22,6 +22,7 @@ Recorded :: struct {
 	flags:                  c.int,
 	fail_get, fail_wait:    bool,
 	fail_set:               int, // the set call, from one, that fails
+	restore_interrupts:     int, // set calls after the first that are interrupted
 	writes, sets, waits:    int,
 	fd:                     i32, // of the last write
 	offered:                time.Duration, // to the last wait, before the clip
@@ -37,12 +38,16 @@ recorded_ops :: proc(r: ^Recorded) -> Output_Ops {
 			r := (^Recorded)(user)
 			return r.flags, !r.fail_get
 		},
-		set_flags = proc(user: rawptr, fd: i32, flags: c.int) -> bool {
+		set_flags = proc(user: rawptr, fd: i32, flags: c.int) -> posix.Errno {
 			r := (^Recorded)(user)
 			r.sets += 1
-			if r.sets == r.fail_set {return false}
+			if r.sets == r.fail_set {return .EIO}
+			if r.sets > 1 && r.restore_interrupts > 0 {
+				r.restore_interrupts -= 1
+				return .EINTR
+			}
 			r.flags = flags
-			return true
+			return .NONE
 		},
 		write = proc(user: rawptr, fd: i32, data: []u8) -> (int, posix.Errno) {
 			r := (^Recorded)(user)
@@ -129,6 +134,31 @@ output_stalls_and_setup_failures_are_bounded :: proc(t: ^testing.T) {
 	restore := Recorded{steps = {{64, .NONE}}, fail_set = 2}
 	testing.expect(t, !write_bounded(recorded_ops(&restore), 1, data))
 	testing.expect_value(t, restore.length, len(text))
+	// Both writers put the flags back through interrupts, without writing again.
+	// Three interrupts and a success are four attempts, and no more are made.
+	for now in ([?]bool{false, true}) {
+		for interrupts in ([?]int{1, 3}) {
+			again := Recorded{steps = {{64, .NONE}}, flags = 1, restore_interrupts = interrupts}
+			ok := write_now(recorded_ops(&again), 1, data) if now else write_bounded(recorded_ops(&again), 1, data)
+			testing.expect(t, ok)
+			testing.expect_value(t, again.flags, c.int(1))
+			testing.expect_value(t, again.sets, 2 + interrupts)
+			testing.expect_value(t, again.writes, 1)
+			testing.expect_value(t, again.waits, 0)
+			testing.expect_value(t, string(again.taken[:again.length]), text)
+		}
+		stuck := Recorded{steps = {{64, .NONE}}, flags = 1, restore_interrupts = 1000}
+		ok := write_now(recorded_ops(&stuck), 1, data) if now else write_bounded(recorded_ops(&stuck), 1, data)
+		testing.expect(t, !ok)
+		// The change and then four attempts to undo it.
+		testing.expect_value(t, stuck.sets, 5)
+		testing.expect_value(t, stuck.writes, 1)
+		testing.expect_value(t, stuck.length, len(text))
+		hard := Recorded{steps = {{64, .NONE}}, flags = 1, fail_set = 2}
+		ok = write_now(recorded_ops(&hard), 1, data) if now else write_bounded(recorded_ops(&hard), 1, data)
+		testing.expect(t, !ok)
+		testing.expect_value(t, hard.sets, 2)
+	}
 	waiting := Recorded{steps = {{-1, .EAGAIN}}, fail_wait = true}
 	testing.expect(t, !write_bounded(recorded_ops(&waiting), 1, data))
 	testing.expect_value(t, waiting.writes, 1)

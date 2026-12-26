@@ -74,6 +74,11 @@ TESTS = {
                "reload_keeps_the_old_plan_when_the_definition_grows",
                "output_stalls_and_setup_failures_are_bounded",
                "output_reaches_a_real_pipe_and_restores_its_flags",
+               "directory_count_needs_a_complete_scan",
+               "writer_fixture_uses_no_path_after_a_refused_allocation",
+               "launch_leaves_a_replaced_run_directory_as_it_is",
+               "definition_read_publishes_nothing_after_a_failed_close",
+               "committed_success_refuses_unfinished_failed_and_other_runs",
                "webcli_catalog_registry_flags_need_the_catalog_and_pair_the_project"],
 }
 RUNS = ["create", "action", "launch", "cancel", "cancelSession", "reload", "cancelFirst", "staleCompletion",

@@ -62,6 +62,30 @@ Entry :: struct {
 	session:  ^Session,
 }
 
+// The boundary of making and opening one instance directory.
+@(private)
+Dir_Ops :: struct {
+	user:  rawptr,
+	// .NONE when this call made the directory.
+	make:  proc(user: rawptr, root_fd: i32, name: cstring) -> posix.Errno,
+	open:  proc(user: rawptr, root_fd: i32, name: cstring) -> i32,
+	close: proc(user: rawptr, fd: i32),
+}
+
+@(private)
+disk_dir_ops :: proc() -> Dir_Ops {
+	return {
+		make = proc(user: rawptr, root_fd: i32, name: cstring) -> posix.Errno {
+			if posix.mkdirat(posix.FD(root_fd), name, transmute(posix.mode_t)u16(0o700)) == .OK {return .NONE}
+			return posix.errno()
+		},
+		open = proc(user: rawptr, root_fd: i32, name: cstring) -> i32 {
+			return i32(posix.openat(posix.FD(root_fd), name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, {}))
+		},
+		close = proc(user: rawptr, fd: i32) {close_fd(fd)},
+	}
+}
+
 @(private)
 Writer :: struct {
 	at:           Locations,
@@ -72,6 +96,7 @@ Writer :: struct {
 	runs:         Id,
 	runs_fd:      i32,
 	probe:        Probe_Ops, // the run root check before a run directory is made
+	dirs:         Dir_Ops,
 	io:           Definition_Io,
 	output:       Output_Ops, // where a fixed diagnostic for the operator goes
 	output_since: time.Tick, // borrowed by output
@@ -111,6 +136,7 @@ writer_open :: proc(at: Locations, allocator: mem.Allocator) -> ^Writer {
 	if err != nil {return nil}
 	w.at, w.allocator = at, allocator
 	w.probe, w.io = {store.acquire_existing, store.close}, disk_definition_io()
+	w.dirs = disk_dir_ops()
 	// lifetime: output borrows output_since of the same heap writer.
 	w.output = fd_output_ops(&w.output_since)
 	w.definition, w.runs, w.runs_fd = chain_last(&definition_chain), runs, runs_fd
@@ -477,17 +503,15 @@ run_directory :: proc(w: ^Writer, identity: string) -> (fd: i32, id: Id, ok: boo
 		name[3 + 2 * i] = digits[value & 15]
 	}
 	path := cstring(&name[0])
-	made := posix.mkdirat(posix.FD(w.runs_fd), path, transmute(posix.mode_t)u16(0o700)) == .OK
-	if !made && posix.errno() != .EEXIST {return -1, {}, false}
-	fd = i32(posix.openat(posix.FD(w.runs_fd), path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, {}))
+	// The mode is asked for at creation and never changed afterwards: what is
+	// opened may not be what was made, so it is only accepted or refused.
+	made := w.dirs.make(w.dirs.user, w.runs_fd, path)
+	if made != .NONE && made != .EEXIST {return -1, {}, false}
+	fd = w.dirs.open(w.dirs.user, w.runs_fd, path)
 	if fd < 0 {return -1, {}, false}
-	if made && posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o700)) != .OK {
-		close_fd(fd)
-		return -1, {}, false
-	}
 	id, ok = private_dir(fd)
 	if !ok {
-		close_fd(fd)
+		w.dirs.close(w.dirs.user, fd)
 		return -1, {}, false
 	}
 	return fd, id, true

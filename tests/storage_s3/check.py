@@ -41,6 +41,7 @@ sys.path.insert(0, str(ROOT / "tests/connector_base"))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
 sys.path.append(str(ROOT / "tests"))
 import case_selection  # noqa: E402
+import fixture_records  # noqa: E402
 import job_record  # noqa: E402
 from pki import Pki  # noqa: E402
 from server import Server  # noqa: E402
@@ -60,6 +61,12 @@ MARK = b"canary-"
 LEAKED = "a secret or the service's text reached output or a file"
 CHUNK = 64 * 1024
 REAP_LIMIT = 60
+# Writes to one pipe before it counts as never filling.
+FILL_CALLS = 4096
+# The accounts the cases store a record under: in the store of a case and, for
+# the shipped command, under HOME. "broken" holds junk and is read.
+STORE_ACCOUNTS = ("reports", "narrow", "wide", "small", "second")
+HOME_ACCOUNTS = ("reports",)
 
 
 def redact(text):
@@ -464,10 +471,13 @@ class Case:
         return self.store / "s3" / f"{account}.cred"
 
     def scan(self):
-        """Every file of the case, joined to what the streams already held."""
-        for path in self.dir.rglob("*"):
-            if path.is_file() and path.suffix != ".cred" and path not in self.exempt:
-                self.marks.file(path)
+        """Every file of the case but its records and the key file of the user,
+        joined to what the streams already held."""
+        home = self.dir / "home" / ".noko" / "nokoapp" / "credentials"
+        kept = (fixture_records.expected(self.store, "s3", STORE_ACCOUNTS)
+                | fixture_records.expected(home, "s3", HOME_ACCOUNTS) | self.exempt)
+        for path in fixture_records.to_scan(self.dir, kept):
+            self.marks.file(path)
 
 
 def error_of(err):
@@ -882,12 +892,8 @@ def shipped(c):
     key.chmod(0o644)
     with key.open("rb") as stream:
         equal(error_of(noko(*login, code=3, stdin=stream)[1])["code"], "CONFIG", "a file others can read")
-    main_end, terminal = pty.openpty()
-    try:
-        equal(error_of(noko(*login, code=3, stdin=terminal)[1])["code"], "CONFIG", "typed input")
-    finally:
-        os.close(main_end)
-        os.close(terminal)
+    with Pair(pty.openpty) as ends:
+        equal(error_of(noko(*login, code=3, stdin=ends.second)[1])["code"], "CONFIG", "typed input")
     record = home / ".noko/nokoapp/credentials/s3/reports.cred"
     require(not record.exists(), "a refused login saves nothing")
     key.chmod(0o600)
@@ -905,24 +911,60 @@ def shipped(c):
     stalled_output(c, noko, login, key, home)
 
 
-def saturated():
-    """A pipe with no room left: (reader, writer, filler bytes). Blocking again."""
-    reader, writer = os.pipe()
-    os.set_blocking(writer, False)
-    filled = 0
+class Pair:
+    """Both ends of a new pipe or terminal, owned from the moment they exist.
+    Each is closed exactly once, whatever the body or another close did."""
+
+    def __init__(self, make=os.pipe, close=os.close):
+        self.make, self.shut, self.held = make, close, []
+
+    def __enter__(self):
+        self.first, self.second = self.make()
+        self.held = [self.first, self.second]
+        return self
+
+    def close(self, end):
+        self.held.remove(end)  # never tried again, whatever close says
+        self.shut(end)
+
+    def __exit__(self, kind, value, trace):
+        failed = []
+        while self.held:
+            try:
+                self.close(self.held[0])
+            except BaseException as error:
+                failed.append(error)
+        primary = value if value is not None else failed.pop(0) if failed else None
+        for error in failed:
+            primary.add_note(f"close: {error!r}")
+        if value is None and primary is not None:
+            raise primary
+
+
+def saturate(writer, write=os.write, blocking=os.set_blocking):
+    """Fills the pipe until not one more byte is taken and returns how many
+    were. Blocking again."""
+    blocking(writer, False)
+    filled, calls = 0, 0
     for size in (65536, 4096, 512, 1):
-        try:
-            while True:
-                filled += os.write(writer, bytes(size))
-        except BlockingIOError:
-            pass
-    try:
-        os.write(writer, b"x")
-        raise AssertionError("the pipe was not full")
-    except BlockingIOError:
-        pass
-    os.set_blocking(writer, True)
-    return reader, writer, filled
+        while True:
+            require(calls < FILL_CALLS, "the pipe never filled")
+            calls += 1
+            try:
+                wrote = write(writer, bytes(size))
+            except BlockingIOError:
+                break
+            require(wrote > 0, "the pipe took nothing")
+            filled += wrote
+    blocking(writer, True)
+    return filled
+
+
+@contextmanager
+def saturated(make=os.pipe, close=os.close, write=os.write, blocking=os.set_blocking):
+    """A pipe with no room left, as (Pair, filler bytes)."""
+    with Pair(make, close) as ends:
+        yield ends, saturate(ends.second, write, blocking)
 
 
 def nonblocking(fd):
@@ -975,8 +1017,8 @@ def stalled_output(c, noko, login, key, home):
     # A diagnostic that nobody reads ends at its deadline, or at once on a signal.
     # SIGTERM arrives after the input, so it cancels and does not end the process.
     for name, send in (("stalled diagnostic", False), ("cancelled diagnostic", True)):
-        reader, writer, _ = saturated()
-        try:
+        with saturated() as (ends, _):
+            reader, writer = ends.first, ends.second
             with c.run.record.command([str(c.run.noko), *bad_cursor]) as entry:
                 with owned(start(bad_cursor, err=writer), entry) as process:
                     await_write(process, writer)
@@ -988,13 +1030,10 @@ def stalled_output(c, noko, login, key, home):
                         require(time.monotonic() - began < 6, name + ": waited after the signal")
             taken(c, reader)
             require(not nonblocking(writer), name + ": flags")
-        finally:
-            os.close(reader)
-            os.close(writer)
 
     # Before the input is complete a signal ends the process, flags restored first.
-    reader, writer, _ = saturated()
-    try:
+    with saturated() as (ends, _):
+        reader, writer = ends.first, ends.second
         with c.run.record.command([str(c.run.noko), *help_args]) as entry:
             with owned(start(help_args, out=writer), entry) as process:
                 await_write(process, writer)
@@ -1002,13 +1041,10 @@ def stalled_output(c, noko, login, key, home):
                 finish(process, -signal.SIGTERM, "a signal before the input")
         taken(c, reader)
         require(not nonblocking(writer), "a signal before the input: flags")
-    finally:
-        os.close(reader)
-        os.close(writer)
 
     # Room for part of the text only: the rest leaves as the reader takes it.
-    reader, writer, filled = saturated()
-    try:
+    with saturated() as (ends, filled):
+        reader, writer = ends.first, ends.second
         first = os.read(reader, 700)
         c.clean(first)
         with c.run.record.command([str(c.run.noko), *help_args]) as entry:
@@ -1027,9 +1063,6 @@ def stalled_output(c, noko, login, key, home):
         equal(bytes(got[-len(want_help):]), want_help, "the whole text")
         equal(len(got), want, "nothing but the filler before it")
         require(not nonblocking(writer), "a partial write: flags")
-    finally:
-        os.close(reader)
-        os.close(writer)
 
     # A refused result of a change is a failure and the change is made once.
     record = home / ".noko/nokoapp/credentials/s3/reports.cred"
@@ -1038,9 +1071,9 @@ def stalled_output(c, noko, login, key, home):
         return int(dict(line.split(" ", 1) for line in record.read_text().split("\n") if " " in line)["generation"])
 
     before = generation()
-    reader, writer = os.pipe()
-    os.close(reader)
-    try:
+    with Pair() as ends:
+        ends.close(ends.first)
+        writer = ends.second
         with key.open("rb") as stream:
             with c.run.record.command([str(c.run.noko), *login, "--replace"]) as entry:
                 replacing = start((*login, "--replace"), stdin=stream, out=writer, err=subprocess.PIPE)
@@ -1050,8 +1083,6 @@ def stalled_output(c, noko, login, key, home):
         equal((process.returncode, error_of(err.decode())["code"]), (1, "OUTPUT"), "a lost reader")
         equal(generation(), before + 1, "one change")
         require(not nonblocking(writer), "a lost reader: flags")
-    finally:
-        os.close(writer)
 
     # One command a start, under its fixed name and with how the child ended.
     equal([(entry["command"], entry["exit"]) for entry in commands()[recorded:]],
@@ -1302,6 +1333,50 @@ def clean_close(c):
     c.second = c.serve()
 
 
+def planted(c, path):
+    """A mark across a chunk edge of a file of the case."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x" * (CHUNK - 3) + b"canary-planted")
+
+
+def unrelated_record(c):
+    planted(c, c.dir / "unrelated.cred")
+
+
+def unrelated_record_failing(c):
+    unrelated_record(c)
+    raise AssertionError("the early failure")
+
+
+def wrong_account(c):
+    planted(c, c.record_path("stranger"))
+
+
+def wrong_account_failing(c):
+    wrong_account(c)
+    raise AssertionError("the early failure")
+
+
+def home_record(c, account):
+    return c.dir / "home" / ".noko" / "nokoapp" / "credentials" / "s3" / f"{account}.cred"
+
+
+def wrong_home_account(account, failing):
+    """A case with a mark in a record that only the store may hold, not HOME."""
+    def case(c):
+        planted(c, home_record(c, account))
+        require(not failing, "the early failure")
+
+    case.__name__ = f"wrong_home_{account}_{int(failing)}"
+    return case
+
+
+def genuine_records(c):
+    for path in (*(c.record_path(account) for account in STORE_ACCOUNTS), home_record(c, "reports")):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(CREDENTIAL)
+
+
 def scan_and_close_self_test(run, record):
     """One scan however a case ends, and one close of every server before the
     verdict, whose failures join the case's own."""
@@ -1328,6 +1403,14 @@ def scan_and_close_self_test(run, record):
 
     for case, kind, texts, absent in (
             (halves, Offline, [], None),
+            (unrelated_record, Offline, [LEAKED], None),
+            (unrelated_record_failing, Offline, ["the early failure", LEAKED], None),
+            (wrong_account, Offline, [LEAKED], None),
+            (wrong_account_failing, Offline, ["the early failure", LEAKED], None),
+            (genuine_records, Offline, [], None),
+            *((wrong_home_account(account, failing), Offline,
+               ["the early failure", LEAKED] if failing else [LEAKED], None)
+              for account in ("narrow", "wide", "small", "second") for failing in (False, True)),
             (halves_failing, Offline, ["the early failure"], LEAKED),
             (service_fault, Offline, ["the service saw a wrong request"], None),
             (passes, Unreadable, ["the scan failed [canary]"], None),
@@ -1344,6 +1427,70 @@ def scan_and_close_self_test(run, record):
         require(absent is None or absent not in fault, f"{case.__name__}: a second scan")
         if case in (refused_close, clean_close):
             equal((context.server.closes, context.second.closes), (1, 1), f"{case.__name__}: closes")
+
+
+def pipes_self_test():
+    """A setup that is refused, makes no progress or never fills ends in a finite
+    failure with each end closed once, and the body, which would start the child,
+    does not run."""
+    def room(capacity):
+        left = [capacity]
+
+        def write(_, data):
+            if len(data) > left[0]:
+                raise BlockingIOError
+            left[0] -= len(data)
+            return len(data)
+
+        return write
+
+    def raising(error):
+        def refuse(*_):
+            raise error
+
+        return refuse
+
+    def attempt(write=None, blocking=lambda *_: None, make=lambda: (7, 8), bad_closes=(), early=False):
+        closed, ran = [], []
+        write = write or room(70000)
+
+        def close(fd):
+            closed.append(fd)
+            if fd in bad_closes:
+                raise OSError(f"close {fd}")
+
+        try:
+            with saturated(make, close, write, blocking) as (ends, filled):
+                ran.append(filled)
+                if early:
+                    ends.close(ends.first)
+        except BaseException as error:
+            return error, closed, ran
+        return None, closed, ran
+
+    equal(attempt(), (None, [7, 8], [70000]), "a pipe that fills")
+    equal(attempt(write=room(70000), early=True), (None, [7, 8], [70000]), "a reader closed early")
+    refused = OSError("refused")
+    for what, values in (("write", {"write": raising(refused)}), ("first mode", {"blocking": raising(refused)}),
+                         ("second mode", {"blocking": lambda _, on: raising(refused)() if on else None,
+                                          "write": room(3)})):
+        equal(attempt(**values), (refused, [7, 8], []), what + " refused")
+    equal(attempt(make=raising(refused)), (refused, [], []), "no pipe")
+    for what, write, text in (("no progress", lambda *_: 0, "took nothing"),
+                              ("endless", lambda _, data: len(data), "never filled")):
+        error, closed, ran = attempt(write=write)
+        require(isinstance(error, AssertionError) and text in str(error), f"{what}: {error!r}")
+        equal((closed, ran), ([7, 8], []), what)
+    calls = []
+    attempt(write=lambda _, data: calls.append(1) or len(data))
+    equal(len(calls), 4096, "the writes of an endless pipe")
+    for bad in ((7,), (8,), (7, 8)):
+        error, closed, _ = attempt(bad_closes=bad)
+        require(isinstance(error, OSError) and str(error) == f"close {bad[0]}", f"close {bad}: {error!r}")
+        equal(closed, [7, 8], f"close {bad}")
+        error, closed, _ = attempt(write=raising(refused), bad_closes=bad)
+        require(error is refused, f"close {bad} replaced the write error: {error!r}")
+        equal(closed, [7, 8], f"close {bad} after a refused write")
 
 
 def diagnostics_self_test():
@@ -1402,7 +1549,8 @@ def diagnostics_self_test():
             key = case.dir / "key.json"
             key.write_bytes(CREDENTIAL)
             case.exempt.add(key)
-            (case.dir / "account.cred").write_bytes(CREDENTIAL)
+            case.record_path().parent.mkdir(parents=True)
+            case.record_path().write_bytes(CREDENTIAL)
             case.marks = Marks()
             case.clean(largest)
             equal(case.marks.examined, MAX_OBJECT, "the result is examined once")
@@ -1422,6 +1570,7 @@ def main():
     case_selection.self_test()
     case_selection.runner_control(parse, "pages", "ranges")
     ownership_self_test()
+    pipes_self_test()
     diagnostics_self_test()
     try:
         driver, noko, directory, names, chosen = parse(sys.argv[1:])

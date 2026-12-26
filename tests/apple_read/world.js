@@ -21,7 +21,15 @@
   globalThis.delay = () => {
     if (pendingAlarm && --pendingAlarm.ticks === 0) { pendingAlarm.apply(); pendingAlarm = null; }
   };
-  // With world.count_bodies, each body taken from the bulk answer is noted.
+  // With world.count_bodies the Notes traffic is noted: each bulk call for ids or
+  // bodies, the number and UTF-8 bytes of the bodies a bulk call acquired, each
+  // name or body read from one note, and each body looked at in a bulk answer.
+  let bulk = false;
+  const traced = text => { if (world.count_bodies && !bulk) note(text); };
+  const acquired = values => {
+    const size = v => typeof v === 'string' ? unescape(encodeURIComponent(v)).length : 0;
+    note('acquired ' + values.length + ' ' + values.reduce((sum, v) => sum + size(v), 0));
+  };
   const counted = values => new Proxy(values, {
     get: (list, p) => {
       if (typeof p === 'string' && /^[0-9]+$/.test(p)) note('candidate ' + p);
@@ -135,7 +143,12 @@
         if (p === 'byId') return id => items.find(x => x.id() === id) || missing();
         if (p === 'byName') return name => items.find(x => x.name() === name) || missing();
         return () => {
-          const values = items.map(x => x[p]());
+          const notes = items.length > 0 && items[0].kind === 'note';
+          if (notes && (p === 'id' || p === 'body')) traced('bulk ' + p);
+          let values;
+          bulk = true;
+          try { values = items.map(x => x[p]()); } finally { bulk = false; }
+          if (notes && p === 'body' && world.count_bodies) acquired(values);
           const given = () => world.count_bodies && p === 'body' ? counted(values) : values;
           if (!world.swap || items.length < 2 || items[0].kind !== 'note') return given();
           if (p === 'id') reordered = true;
@@ -150,8 +163,8 @@
   };
 
   const noteOf = n => ({
-    kind: 'note', id: () => n.id, name: () => n.name,
-    get body() { return () => n.body; },
+    kind: 'note', id: () => n.id, name: () => { traced('read name ' + n.id); return n.name; },
+    get body() { return () => { traced('read body ' + n.id); return n.body; }; },
     set body(value) { write('set_body', {id: n.id, body: value}); n.body = value; },
     attachments: collection(n.attachments || []),
     modificationDate: () => n.modified === null ? null : new Date(n.modified),

@@ -12,13 +12,16 @@ import "core:time"
 
 @(private)
 OUTPUT_BUDGET :: 5 * time.Second
+// Attempts to put the descriptor flags back while the call is interrupted.
+@(private)
+RESTORE_TRIES :: 4
 
 // What one nonblocking write needs. elapsed is the time since the write began.
 @(private)
 Output_Ops :: struct {
 	user:      rawptr,
 	get_flags: proc(user: rawptr, fd: i32) -> (flags: c.int, ok: bool),
-	set_flags: proc(user: rawptr, fd: i32, flags: c.int) -> bool,
+	set_flags: proc(user: rawptr, fd: i32, flags: c.int) -> (err: posix.Errno),
 	write:     proc(user: rawptr, fd: i32, data: []u8) -> (wrote: int, err: posix.Errno),
 	// Waits for room for at most left. False when the wait itself failed.
 	ready:     proc(user: rawptr, fd: i32, left: time.Duration) -> bool,
@@ -61,6 +64,17 @@ send_now :: proc(ops: Output_Ops, fd: i32, data: []u8) -> bool {
 	return true
 }
 
+// An interrupted restoration is tried again, since the stream is shared and
+// would otherwise stay nonblocking. Any other error ends it.
+@(private = "file")
+restore_flags :: proc(ops: Output_Ops, fd: i32, flags: c.int) -> bool {
+	for _ in 0 ..< RESTORE_TRIES {
+		err := ops.set_flags(ops.user, fd, flags)
+		if err != .EINTR {return err == .NONE}
+	}
+	return false
+}
+
 // True only when send succeeded and the flags are as they were. Nothing is
 // written when the descriptor cannot be made nonblocking.
 @(private = "file")
@@ -69,9 +83,9 @@ nonblocking :: proc(ops: Output_Ops, fd: i32, data: []u8, send: Send) -> bool {
 	if !known {return false}
 	nonblock := transmute(c.int)posix.O_Flags{.NONBLOCK}
 	changed := flags & nonblock == 0
-	if changed && !ops.set_flags(ops.user, fd, flags | nonblock) {return false}
+	if changed && ops.set_flags(ops.user, fd, flags | nonblock) != .NONE {return false}
 	sent := send(ops, fd, data)
-	if changed && !ops.set_flags(ops.user, fd, flags) {return false}
+	if changed && !restore_flags(ops, fd, flags) {return false}
 	return sent
 }
 
@@ -96,8 +110,11 @@ fd_output_ops :: proc(since: ^time.Tick) -> Output_Ops {
 			flags = posix.fcntl(posix.FD(fd), .GETFL)
 			return flags, flags >= 0
 		},
-		set_flags = proc(user: rawptr, fd: i32, flags: c.int) -> bool {
-			return posix.fcntl(posix.FD(fd), .SETFL, flags) == 0
+		set_flags = proc(user: rawptr, fd: i32, flags: c.int) -> (err: posix.Errno) {
+			if posix.fcntl(posix.FD(fd), .SETFL, flags) == 0 {return .NONE}
+			err = posix.errno()
+			if err == .NONE {err = .EIO}
+			return
 		},
 		write = proc(user: rawptr, fd: i32, data: []u8) -> (wrote: int, err: posix.Errno) {
 			wrote = int(posix.write(posix.FD(fd), raw_data(data), uint(len(data))))

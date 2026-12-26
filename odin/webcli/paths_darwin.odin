@@ -22,6 +22,10 @@ foreign webcli_libc {
 MAX_DEFINITION :: 1024 * 1024
 @(private)
 MAX_DEPTH :: 64
+// Interrupted reads of one definition, over the whole of it. The serving thread
+// does this read, so it cannot retry without end.
+@(private)
+MAX_INTERRUPTS :: 16
 
 @(private)
 Id :: struct {
@@ -199,6 +203,9 @@ Definition_Io :: struct {
 	// The metadata, and whether the file carries no extended ACL.
 	inspect: proc(user: rawptr, fd: i32) -> (Meta, bool),
 	read:    proc(user: rawptr, fd: i32, data: []u8) -> (got: int, err: posix.Errno),
+	// Closes a descriptor of this read. False when the close reported an error.
+	// The descriptor is gone either way.
+	close:   proc(user: rawptr, fd: i32) -> bool,
 }
 
 @(private)
@@ -219,6 +226,7 @@ disk_definition_io :: proc() -> Definition_Io {
 			if got < 0 {err = posix.errno()}
 			return
 		},
+		close = proc(user: rawptr, fd: i32) -> bool {return posix.close(posix.FD(fd)) == .OK},
 	}
 }
 
@@ -232,12 +240,16 @@ definition_meta_ok :: proc(meta: Meta) -> bool {
 // Fill buffer and then find the end of the file.
 @(private)
 read_whole :: proc(io: Definition_Io, fd: i32, buffer: []u8) -> bool {
-	total := 0
+	total, interrupted := 0, 0
 	extra: [1]u8
 	for {
 		full := total == len(buffer)
 		got, err := io.read(io.user, fd, extra[:] if full else buffer[total:])
-		if got < 0 && err == .EINTR {continue}
+		if got < 0 && err == .EINTR {
+			interrupted += 1
+			if interrupted > MAX_INTERRUPTS {return false}
+			continue
+		}
 		// A byte past the announced size means the file grew.
 		if full {return got == 0}
 		if got <= 0 {return false}
@@ -264,17 +276,37 @@ read_descriptor :: proc(io: Definition_Io, fd: i32, allocator: mem.Allocator) ->
 }
 
 // Read the pinned definition. The parent must still be the pinned directory.
+// Both descriptors are settled before any byte is handed out, so a failed close
+// refuses the read. On success the caller owns data.
 @(private)
 read_definition :: proc(path: string, pinned: Id, io: Definition_Io, allocator: mem.Allocator) -> (data: []u8, ok: bool) {
 	parent, leaf := split_path(path) or_return
 	chain: Chain
 	dir := walk(parent, &chain) or_return
-	defer close_fd(dir)
-	if chain_last(&chain) != pinned {return nil, false}
+	held: []u8
+	read := false
+	if chain_last(&chain) == pinned {held, read = read_leaf(dir, leaf, io, allocator)}
+	closed := io.close(io.user, dir)
+	if !read {return nil, false}
+	if !closed {
+		delete(held, allocator)
+		return nil, false
+	}
+	return held, true
+}
+
+@(private = "file")
+read_leaf :: proc(dir: i32, leaf: string, io: Definition_Io, allocator: mem.Allocator) -> (data: []u8, ok: bool) {
 	name: [256]u8
 	copy(name[:255], leaf)
 	fd := i32(posix.openat(posix.FD(dir), cstring(&name[0]), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}, {}))
 	if fd < 0 {return nil, false}
-	defer close_fd(fd)
-	return read_descriptor(io, fd, allocator)
+	held, read := read_descriptor(io, fd, allocator)
+	closed := io.close(io.user, fd)
+	if !read {return nil, false}
+	if !closed {
+		delete(held, allocator)
+		return nil, false
+	}
+	return held, true
 }

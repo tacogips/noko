@@ -101,7 +101,10 @@ the row's **birth record**, not the revision of the plan this host runs.
 * Every definition read ends at the end of the file and then checks size,
   identity, mode, owner, links and ACL again on the same descriptor. A file that
   grew, shrank or changed one of these is unavailable and nothing is swapped. An
-  edit of the same size is not detected.
+  edit of the same size is not detected. Interrupted reads are retried at most
+  16 times over one definition, the end probe included. The file and its
+  directory are each closed once before the bytes are used, and a close that
+  reports an error makes the definition unavailable.
 * Reload rereads the pinned definition path. An equal source digest is a
   no-op. A different one with the same workflow id swaps the live plan.
 * After restart nothing is admitted. An explicit create admits the bytes then
@@ -143,14 +146,16 @@ user, mode 0700, without extra ACL or symlinked component. It must not equal,
 contain or lie inside the `--store` root, and the definition file must lie
 outside it. `runstore` allows one owner per root, so each instance gets its own
 child `i-<hex>`, where hex is SHA-256 of the length-prefixed scope, profile and
-identity. Create it 0700 with `mkdirat`, open it without following links, check
-owner, mode and type, and pass its descriptor, device and inode to
-`runstore.acquire`, which rechecks privacy. Pin the run root's device and inode
-at startup and recheck before every child open. That recheck includes the ACL of
-the pinned root descriptor, through `runstore.acquire_existing`, so it creates no
-lock. A refusal is 500 `storage` before the child is made. Never delete run data.
-Startup
-also refuses the run root when releasing its probe of the root owner fails.
+identity. Request mode 0700 from `mkdirat`, open the child without following
+links and check the owner, mode and type of what was opened. Launch never changes
+the child's permissions: an opened child with unacceptable metadata, such as one
+whose mode the umask reduced, is refused. These checks do not prove that it is
+the directory `mkdirat` made, so a replacement that satisfies them is accepted.
+Pass its descriptor, device and inode to `runstore.acquire`, which rechecks
+privacy. Pin the run root's device and inode at startup and recheck before every
+child open. That recheck includes the ACL of the pinned root descriptor, through
+`runstore.acquire_existing`, so it creates no lock. A refusal is 500 `storage`
+before the child is made. Never delete run data. Startup also refuses the run root when releasing its probe of the root owner fails.
 
 The `--store` directory selected at startup is pinned too. A create is refused
 with 500 `storage`, before any lock or write, when the directory then under that
@@ -167,7 +172,9 @@ one fixed line on standard error without waiting: a full or interrupted
 descriptor loses the line rather than delaying the next join.
 
 Other standard output and error strings are written nonblocking within 5 s each,
-counted to the end of the last write, and the descriptor flags are restored. An announcement that cannot be written whole
+counted to the end of the last write, and the descriptor flags are restored. An
+interrupted restoration is tried at most four times; a restoration that fails
+makes the write fail. An announcement that cannot be written whole
 is the usual announce failure.
 
 ## Checked invariant

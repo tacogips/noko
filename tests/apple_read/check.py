@@ -226,6 +226,38 @@ def snippets(c):
         require("\ufffd" not in snippet, "a replaced character")
 
 
+def notes_traffic(log, bodies, hits):
+    """Whether the log shows one bulk call for the ids and one for the bodies,
+    every body acquired once with its UTF-8 size, and from single notes only the
+    body and the name of each returned hit."""
+    lines = log.splitlines()
+
+    def noted(prefix):
+        return sorted(line for line in lines if line.startswith("EVENT " + prefix))
+
+    size = sum(len(body.encode()) for body in bodies if body is not None)
+    return (noted("bulk ") == ["EVENT bulk body", "EVENT bulk id"]
+            and noted("acquired ") == [f"EVENT acquired {len(bodies)} {size}"]
+            and noted("read ") == sorted(f"EVENT read {what} {hit}" for hit in hits for what in ("body", "name")))
+
+
+def traffic_controls():
+    """A second bulk call, a read of a note that is no hit, a missing read and a
+    wrong volume are each refused."""
+    good = ["EVENT bulk id", "EVENT bulk body", "EVENT acquired 2 9", "EVENT read body 1", "EVENT read name 1"]
+
+    def accepted(lines):
+        return notes_traffic("\n".join(lines), ["needle", "\u30c6"], ["1"])
+
+    require(accepted(good), "control: the exact traffic was refused")
+    for name, damaged in (("second bulk call", good + ["EVENT bulk body"]),
+                          ("non-hit reread", good + ["EVENT read body 2"]),
+                          ("repeated hit read", good + ["EVENT read body 1"]),
+                          ("missing name", good[:-1]),
+                          ("volume", [line.replace(" 2 9", " 2 7") for line in good])):
+        require(not accepted(damaged), f"control {name}: accepted")
+
+
 def search_pages(c):
     def candidates(result):
         return result.log.count("EVENT candidate ")
@@ -233,17 +265,24 @@ def search_pages(c):
     def page(world, first, after=()):
         result = c.apple("notes", "search", "--query", "needle", "--first", str(first), *after, world=world)
         data = result.data()
-        return [h["id"] for h in data["items"]], data["next_cursor"], candidates(result)
+        ids = [h["id"] for h in data["items"]]
+        bodies = [n["body"] for n in world["notes"]["accounts"][0]["folders"][0]["notes"]]
+        require(notes_traffic(result.log, bodies, ids), f"the Notes traffic of {ids}: {result.log[-2000:]}")
+        return ids, data["next_cursor"], candidates(result)
 
-    dense = notes_world(*[note(str(i), "needle") for i in range(1, 8)], count_bodies=True)
+    traffic_controls()
+    # A large last body that is no hit: it is acquired and never read again.
+    tail = "\u30c6" * 20000
+    dense = notes_world(*[note(str(i), "needle") for i in range(1, 8)], note("8", tail), count_bodies=True)
     ids, cursor, inspected = page(dense, 1)
     equal((ids, inspected), (["1"], 2), "one hit and one look ahead")
     require(cursor is not None, "no next page")
 
     # Hits at the positions 1, 3 and 5.
-    sparse = notes_world(*[note(str(i), "needle" if i % 2 else "other") for i in range(6)], count_bodies=True)
+    sparse = notes_world(*[note(str(i), "needle" if i % 2 else "other") for i in range(6)], note("6", tail),
+                         count_bodies=True)
     seen, after = [], ()
-    for want, inspected_want in ((["1"], 4), (["3"], 6), (["5"], 6)):
+    for want, inspected_want in ((["1"], 4), (["3"], 6), (["5"], 7)):
         ids, cursor, inspected = page(sparse, 1, after)
         equal((ids, inspected), (want, inspected_want), "a sparse page")
         seen += ids

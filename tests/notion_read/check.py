@@ -36,6 +36,7 @@ from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 sys.path.append(str(ROOT / "tests"))
 import case_selection  # noqa: E402
+import fixture_records  # noqa: E402
 
 API = "api.notion.com"
 FILES = "prod-files-secure.s3.us-west-2.amazonaws.com"
@@ -1168,11 +1169,23 @@ def streams_are_clean(c):
         c.clean(text)
 
 
+# The accounts the cases, and those of notion_write, store a record under: in the
+# store of a case and in the seeded HOME. Logins as "other" are only refused.
+STORE_ACCOUNTS = ("default", "work", "broken")
+SEEDED_ACCOUNTS = ("default", "work")
+
+
+def records(c):
+    """The records of a case: under its store and under the seeded HOME."""
+    seeded = c.dir / "seeded" / ".noko" / "nokoapp" / "credentials"
+    return (fixture_records.expected(c.store, "notion", STORE_ACCOUNTS)
+            | fixture_records.expected(seeded, "notion", SEEDED_ACCOUNTS))
+
+
 def files_are_clean(c):
-    """No canary of the case in any file but a credential record."""
-    for path in c.dir.rglob("*"):
-        if path.is_file() and path.suffix != ".cred":
-            require(not holds(path, c.canaries), f"a token is in {path}")
+    """No canary of the case in any file but its credential records."""
+    for path in fixture_records.to_scan(c.dir, records(c)):
+        require(not holds(path, c.canaries), f"a token is in {path}")
 
 
 def report_case(run, case_class, case):
@@ -1203,24 +1216,35 @@ def files_are_scanned(run, case_class):
     """A canary that only one case added, planted across a chunk edge of a file
     that is no record, fails a clean and an already failing case."""
     planted = [b"abcdefabcdefabcdefabcdefabcdefab", SHORT.encode()]
+    # A plain file, and others that only look like records: an unknown name, or
+    # an account that has no record under that root.
+    under_home = "seeded/.noko/nokoapp/credentials/notion/"
+    places = ("notes.bin", "unrelated.cred", "credentials/notion/stranger.cred",
+              "credentials/notion/other.cred", under_home + "other.cred", under_home + "broken.cred")
     for number, secret in enumerate(planted):
-        for failing in (False, True):
-            def case(c):
-                c.canaries.add(secret)
-                (c.dir / "notes.bin").write_bytes(b"x" * (CHUNK - 3) + secret)
-                require(not failing, "the primary reason")
+        for position, place in enumerate(places):
+            for failing in (False, True):
+                def case(c):
+                    c.canaries.add(secret)
+                    (c.dir / place).parent.mkdir(parents=True, exist_ok=True)
+                    (c.dir / place).write_bytes(b"x" * (CHUNK - 3) + secret)
+                    require(not failing, "the primary reason")
 
-            case.__name__ = f"planted_{number}_{int(failing)}"
-            _, error = report_case(run, case_class, case)
-            require(error is not None and "a token is in" in error, f"{case.__name__}: not found")
-            require(("the primary reason" in error) == failing, f"{case.__name__}: the primary reason")
-            require(secret.decode() not in error, f"{case.__name__}: the report repeats it")
+                case.__name__ = f"planted_{number}_{position}_{int(failing)}"
+                _, error = report_case(run, case_class, case)
+                require(error is not None and "a token is in" in error, f"{case.__name__}: not found")
+                require(("the primary reason" in error) == failing, f"{case.__name__}: the primary reason")
+                require(secret.decode() not in error, f"{case.__name__}: the report repeats it")
 
     def near(c):
         for number, secret in enumerate(planted):
             c.canaries.add(secret)
             (c.dir / f"notes-{number}.bin").write_bytes(b"x" * (CHUNK - 3) + secret[:-1])
-        (c.dir / "kept.cred").write_bytes(TOKEN.encode())
+        seeded = c.dir / "seeded" / ".noko" / "nokoapp" / "credentials" / "notion"
+        for path in (c.record(), c.record("work"), c.record("broken"), seeded / "default.cred",
+                     seeded / "work.cred"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(TOKEN.encode())
 
     near.__name__ = "planted_clean"
     equal(report_case(run, case_class, near)[1], None, "a clean case")

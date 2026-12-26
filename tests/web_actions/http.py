@@ -571,6 +571,15 @@ def cancelled_both(world, identity, sessions):
         terminal(world.outcome(identity, session), "Cancelled")
 
 
+def reloaded_both(world, identity, sessions, text):
+    """The runs before and after the rejected reloads are distinct, each with its
+    own run directory and its exact successful report."""
+    check(len(set(sessions)) == len(sessions) == 2, "session identity repeated")
+    count = world.run_count(identity)
+    check(count == 2, f"{count} run directories for two runs")
+    succeeded_all(world, identity, sessions, text)
+
+
 def state(identity, generation, name, session=None):
     value = {"identity": identity, "generation": str(generation), "state": name}
     if session is not None:
@@ -859,9 +868,9 @@ def reload(work, binary, oracle):
         ok(changed, 200, "a", 2, "stopped")
         check(s.act("a", "reload", 1) == changed, "repeat reload")
         ok(s.act("a", "start", 2), 200, "a", 3, "open")
-        session = launched(s.act("a", "runs", 3), "a", 4)
-        s.settle("a", 4, session, "running")
-        w.succeeded("a", session, MULTIBYTE)
+        first = launched(s.act("a", "runs", 3), "a", 4)
+        s.settle("a", 4, first, "running")
+        w.succeeded("a", first, MULTIBYTE)
         check(w.instance("show", "a") == row, "reload rewrote the row")
         agent = json.dumps({"format": "noko-plan-1", "id": "report", "entryStepId": "s",
                             "nodes": [{"id": "n", "kind": "agent"}], "steps": [{"id": "s", "nodeId": "n"}],
@@ -873,10 +882,10 @@ def reload(work, binary, oracle):
         w.definition.unlink()
         refused(s.act("a", "reload", 4), 500, "definition_unavailable")
         # The old plan still runs after every failed reload.
-        session = launched(s.act("a", "runs", 4), "a", 5)
-        s.settle("a", 5, session, "running")
+        second = launched(s.act("a", "runs", 4), "a", 5)
+        s.settle("a", 5, second, "running")
         w.define(plan(MULTIBYTE))
-        w.succeeded("a", session, MULTIBYTE)
+        reloaded_both(w, "a", (first, second), MULTIBYTE)
 
         w.define(agent)
         refused(s.create("z"), 422, "plan_rejected")
@@ -1406,6 +1415,27 @@ def cancelled_controls():
         check(isinstance(run(sessions, count, reports), AssertionError), f"control {name}: passed")
 
 
+def reloaded_controls():
+    """A repeated identity, a missing second run, a lost first terminal and an
+    extra directory are each refused; two intact successes pass."""
+    text = "synthetic-first"
+    good = {"cause": "Succeeded", "sink_size": str(len(text)), "sink": hashlib.sha256(text.encode()).hexdigest(),
+            "definition_matches": "true", "policy_matches": "true"}
+
+    def run(sessions, count, reports):
+        double = types.SimpleNamespace(run_count=lambda _: count, outcome=lambda _, session: reports[session])
+        double.succeeded = lambda identity, session, wanted: World.succeeded(double, identity, session, wanted)
+        return raised(lambda: reloaded_both(double, "a", sessions, text))
+
+    both = {"1": good, "2": good}
+    check(run(("1", "2"), 2, both) is None, "control: two successes were refused")
+    for name, sessions, count, reports in (("repeated identity", ("1", "1"), 2, both),
+                                           ("missing second", ("1", "2"), 1, both),
+                                           ("extra directory", ("1", "2"), 3, both),
+                                           ("lost first", ("1", "2"), 2, {**both, "1": {"missing": ""}})):
+        check(isinstance(run(sessions, count, reports), AssertionError), f"control {name}: passed")
+
+
 def multibyte_controls():
     """The size and digest of a success count UTF-8 bytes, not characters."""
     check((len(MULTIBYTE), len(MULTIBYTE.encode("utf-8"))) == (MULTIBYTE_CHARACTERS, MULTIBYTE_BYTES),
@@ -1691,6 +1721,7 @@ def self_test(work):
     bootstrap_controls(base)
     outcome_controls()
     cancelled_controls()
+    reloaded_controls()
     multibyte_controls()
     capture_controls(base)
     reply_controls()
