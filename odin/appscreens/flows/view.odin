@@ -439,12 +439,15 @@ empty_text :: proc(s: ^Screen_State, v: ^appshell.View, data: ^Data, have: bool)
 	return "" if problem != "" else "Loading…"
 }
 
+@(private)
+NO_PACKAGES :: "No packages. Check your local user registries, then press Cmd-R to refresh."
+
 // What a list without any package says, "" while the listings are not read. A
 // list left empty by a cut search is not an empty registry.
 @(private)
 no_packages_text :: proc(data: ^Data) -> string {
 	if data.more_packages {return "The list is incomplete: a registry offers more than one search returns."}
-	if data.notes[.Installed].ready && data.notes[.Offered].ready {return "No packages. Add a registry with: noko package registry add"}
+	if data.notes[.Installed].ready && data.notes[.Offered].ready {return NO_PACKAGES}
 	return ""
 }
 
@@ -483,6 +486,10 @@ draw_package :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, da
 		pane_line(f, x, width, &y, fmt.bprintf(text[:], "%s%s", row[0], row[1]), .Body, theme.ink_secondary)
 	}
 	y += 8
+	// A committed install that warned: the pane says so, and advises nothing
+	// that assumes the install is in order.
+	result := &data.result
+	warned := result.key == p.key && result.code == .Done && result.warning_at > 0 && !superseded(s, result)
 	sentence := ""
 	switch {
 	case installing(s) && s.install.key == p.key && data.result.serial <= s.install.serial:
@@ -498,17 +505,23 @@ draw_package :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, da
 	case p.state == .Offered:
 		sentence = "Install is not available. Restart Noko."
 
+	case warned && (p.state == .Installed || p.state == .Other_Version):
+		// The warning below is the news; running or updating is not advised.
 	case p.state == .Installed:
 		sentence = fmt.bprintf(text[:], "Run it with: noko package run %s --scope user", p.name)
 	case p.state == .Other_Version:
-		sentence = fmt.bprintf(text[:], "Update it with: noko package update %s --scope user", p.name)
+		// An update reopens the installed source, which need not be this offer.
+		sentence = fmt.bprintf(text[:], "An update follows the installed source, which may differ: noko package update %s --scope user", p.name)
 	case p.state == .Ambiguous && p.offers > 1:
-		sentence = fmt.bprintf(text[:], "More than one entry has this name. Use: noko package install %s --registry ID --scope user", p.name)
+		// The command takes the first match of the name in the registry. The
+		// condition is in front, so that a cut line cannot lose it.
+		pane_line(f, x, width, &y, "More than one entry has this name.", .Body, theme.ink)
+		sentence = fmt.bprintf(text[:], "Only if a registry has one such entry: noko package install %s --registry ID --scope user", p.name)
 	case p.state == .Ambiguous:
 		// One listed row without one source: not a duplicate, and nothing to install.
 		sentence = UNRESOLVED_OFFER
 	case p.state == .Unsupported:
-		sentence = "This package holds no workflow."
+		sentence = "This screen installs only workflow packages."
 	}
 	pane_line(f, x, width, &y, sentence, .Body, theme.ink)
 	if data.result.key == p.key {draw_result(s, v, f, data, x, width, &y)}
@@ -608,9 +621,11 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool 
 		s.tab = Tab(t.key)
 		return changed
 	case KIND_CONTROL:
-		if t.key > u64(Control.Map) {return false}
+		// The canvas of the earlier frame is not on screen on the other tab.
+		if s.tab != .Workflows || t.key > u64(Control.Map) {return false}
 		return control(s, v, Control(t.key))
 	case KIND_MAP:
+		if s.tab != .Workflows {return false}
 		return jump(s, v, e.point)
 	case KIND_INSTALL:
 		return post_install(s, v, t.key)
@@ -640,8 +655,8 @@ key_down :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool
 		s.selected[.Packages], s.at[.Packages] = key, next
 		s.full = false
 	}
-	appshell.list_reveal(&s.lists[s.tab], areas_of(s, v).list, count, ROW, next)
-	return changed
+	revealed := appshell.list_reveal(&s.lists[s.tab], areas_of(s, v).list, count, ROW, next)
+	return changed || revealed
 }
 
 @(private)

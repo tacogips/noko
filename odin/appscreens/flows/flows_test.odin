@@ -700,7 +700,61 @@ merge_states :: proc(t: ^testing.T) {
 	if !ok || !testing.expect(t, data != nil) {return}
 	testing.expect_value(t, len(data.packages), 0)
 	testing.expect(t, !data.more_packages)
-	testing.expect_value(t, no_packages_text(data), "No packages. Add a registry with: noko package registry add")
+	testing.expect_value(t, no_packages_text(data), "No packages. Check your local user registries, then press Cmd-R to refresh.")
+	if !update_guidance_follows_source(t) {return}
+	_ = only_workflow_packages_install(t)
+}
+
+// An installed package whose offer is another version: the pane says that an
+// update follows the installed source, promises no version and offers no
+// button. The versions and the source line stay.
+@(private = "file")
+update_guidance_follows_source :: proc(t: ^testing.T) -> bool {
+	f := Fake{listings = #partial {
+		.Installed = INSTALLED_APP,
+		.Offered = `{"packages":[{"name":"app","directory":"app","kind":"workflow","version":"2.0.0"}]}`,
+	}}
+	defer fake_done(&f)
+	r: Rig
+	if !rig_open(t, &r, &f) {return false}
+	defer rig_close(&r)
+	if !feed(t, &r) || !draw(t, &r) {return false}
+	press(&r, 1304, 32) // Packages
+	if !draw(t, &r) {return false}
+	press(&r, LIST_X, 86)
+	if !draw(t, &r) {return false}
+	testing.expect(t, drawn(&r, "An update follows the installed source, which may differ: noko package update app --scope user"))
+	testing.expect(t, !drawn(&r, "Update it with: noko package update app --scope user"))
+	testing.expect(t, drawn(&r, "Offered 2.0.0, installed 1.0.0"))
+	testing.expect(t, drawn(&r, "Registry: r, /registry"))
+	return testing.expect_value(t, install_targets(&r), 0)
+}
+
+// A combined package may list workflows, and still cannot be installed here.
+@(private = "file")
+only_workflow_packages_install :: proc(t: ^testing.T) -> bool {
+	f := Fake{listings = #partial {
+		.Installed = EMPTY,
+		.Offered = `{"packages":[{"name":"both","directory":"both","kind":"combined","version":"1.0.0","workflowIds":["daily"]},{"name":"plug","directory":"plug","kind":"plugin","version":"1.0.0"},{"name":"work","directory":"work","kind":"workflow","version":"1.0.0"}]}`,
+	}}
+	defer fake_done(&f)
+	r: Rig
+	if !rig_open(t, &r, &f) {return false}
+	defer rig_close(&r)
+	if !feed(t, &r) || !draw(t, &r) {return false}
+	press(&r, 1304, 32) // Packages
+	if !draw(t, &r) {return false}
+	GUIDE :: "This screen installs only workflow packages."
+	// The rows are 44 high from 64.
+	for y, i in ([3]f64{86, 130, 174}) {
+		press(&r, LIST_X, y)
+		if !draw(t, &r) {return false}
+		testing.expect_value(t, install_targets(&r), 1 if i == 2 else 0)
+		testing.expect_value(t, times_drawn(&r, GUIDE), 0 if i == 2 else 1)
+		testing.expect_value(t, labels_with(&r, "holds no workflow"), 0)
+		testing.expect_value(t, times_drawn(&r, "Workflows: daily"), 1 if i == 0 else 0)
+	}
+	return true
 }
 
 @(test)
@@ -1192,6 +1246,62 @@ install_checks_offer :: proc(t: ^testing.T) {
 		_, _, parsed := parse_listing(bad, .Offered, context.temp_allocator, context.temp_allocator)
 		testing.expect(t, !parsed, tail)
 	}
+	if !changed_texts_refuse(t) {return}
+}
+
+// An offer whose displayed texts changed is another offer: the old click is
+// Changed, also before the listing was read again, and a new click installs.
+@(private = "file")
+changed_texts_refuse :: proc(t: ^testing.T) -> bool {
+	BASE :: `{"packages":[{"name":"app","directory":"app","kind":"workflow","version":"1.0.0","title":"T","description":"d","workflowIds":["one"],"tags":["q"]}]}`
+	variants := [?]string {
+		`{"packages":[{"name":"app","directory":"app","kind":"workflow","version":"1.0.0","title":"U","description":"d","workflowIds":["one"],"tags":["q"]}]}`,
+		`{"packages":[{"name":"app","directory":"app","kind":"workflow","version":"1.0.0","title":"T","description":"e","workflowIds":["one"],"tags":["q"]}]}`,
+		`{"packages":[{"name":"app","directory":"app","kind":"workflow","version":"1.0.0","title":"T","description":"d","workflowIds":["two"],"tags":["q"]}]}`,
+		`{"packages":[{"name":"app","directory":"app","kind":"workflow","version":"1.0.0","title":"T","description":"d","workflowIds":["one"],"tags":["r"]}]}`,
+		`{"packages":[{"name":"app","directory":"app","kind":"workflow","version":"1.0.0","description":"d","workflowIds":["one"],"tags":["q"]}]}`,
+	}
+	f := Fake{listings = #partial {.Offered = BASE, .Installed = EMPTY}, report = REPORT_ONE}
+	defer fake_done(&f)
+	r, ready := opened(t, &f)
+	if !ready {return false}
+	defer reader_close(r)
+	for variant in variants {
+		for refreshed in ([2]bool{false, true}) {
+			f.listings[.Offered] = BASE
+			f.stamps[.Offered] += 1
+			if _, settled := settle(t, r, full = true); !settled {return false}
+			offer := merged_offer(r, "app")
+			if !testing.expect(t, offer != 0) {return false}
+			installs := f.installs
+			f.listings[.Offered] = variant
+			if refreshed {
+				f.stamps[.Offered] += 1
+				if _, settled := settle(t, r); !settled {return false}
+				testing.expect(t, merged_offer(r, "app") != offer, variant)
+			}
+			testing.expect_value(t, act(r, VERB_INSTALL, offer), u8(Act_Code.Changed))
+			testing.expect_value(t, f.installs, installs)
+			if _, settled := settle(t, r); !settled {return false}
+			testing.expect_value(t, act(r, VERB_INSTALL, merged_offer(r, "app")), u8(Act_Code.Done))
+			testing.expect_value(t, f.installs, installs + 1)
+			if _, settled := settle(t, r); !settled {return false}
+		}
+	}
+	// A change past the cut is not a change of what was shown: 480 bytes of
+	// title are kept, and the difference is byte 481.
+	long, err := strings.repeat("t", 480, context.temp_allocator)
+	if !testing.expect(t, err == nil) {return false}
+	HEAD :: `{"packages":[{"name":"app","directory":"app","kind":"workflow","version":"1.0.0","title":"`
+	f.listings[.Offered] = fmt.tprintf(`%s%sa"}}]}}`, HEAD, long)
+	f.stamps[.Offered] += 1
+	if _, settled := settle(t, r, full = true); !settled {return false}
+	offer := merged_offer(r, "app")
+	if !testing.expect(t, offer != 0) {return false}
+	installs := f.installs
+	f.listings[.Offered] = fmt.tprintf(`%s%sb"}}]}}`, HEAD, long)
+	testing.expect_value(t, act(r, VERB_INSTALL, offer), u8(Act_Code.Done))
+	return testing.expect_value(t, f.installs, installs + 1)
 }
 
 // The fake offers the joined parts and offer is installed. ok false, with
@@ -1232,7 +1342,7 @@ recheck_keeps_nothing :: proc(t: ^testing.T) {
 			_, err := json.parse(transmute([]u8)string(TEXT), .JSON, true, a)
 			testing.expect(t, err == nil)
 		case 1:
-			same, ok := still_offered(TEXT, "a", "1.0.0", "a", a)
+			same, ok := still_offered(TEXT, "a", "1.0.0", "a", {title = "A", workflows = "z"}, a)
 			testing.expect(t, ok && same)
 		case 2:
 			rows, _, ok := parse_listing(TEXT, .Offered, a, a)
@@ -1493,6 +1603,9 @@ pane_of_ambiguous :: proc(t: ^testing.T, f: ^Fake, duplicated: bool, loc := #cal
 	testing.expect_value(t, install_targets(&r), 0, loc = loc)
 	testing.expect_value(t, labels_with(&r, "More than one"), 1 if duplicated else 0, loc = loc)
 	testing.expect_value(t, labels_with(&r, "package install"), 1 if duplicated else 0, loc = loc)
+	// The command takes the first match of a registry, so the condition is told.
+	CONDITION :: "Only if a registry has one such entry: noko package install app --registry ID --scope user"
+	testing.expect_value(t, times_drawn(&r, CONDITION), 1 if duplicated else 0, loc = loc)
 	return testing.expect_value(t, drawn(&r, UNRESOLVED_OFFER), !duplicated, loc = loc)
 }
 
@@ -1546,7 +1659,18 @@ install_names_the_listed_source :: proc(t: ^testing.T) {
 	APP :: `{"name":"app","directory":"app","kind":"workflow","version":"1.0.0"}`
 	twice := Fake{listings = #partial {.Offered = `{"packages":[` + APP + `,` + APP + `]}`}}
 	defer fake_done(&twice)
-	pane_of_ambiguous(t, &twice, true)
+	if !pane_of_ambiguous(t, &twice, true) {return}
+
+	// Two directories of one registry, and one directory in two registries.
+	OTHER :: `{"name":"app","directory":"other","kind":"workflow","version":"1.0.0"}`
+	one_registry := [2]pkgcli.Offer{{"r", "/a", "app", "workflow", "app", "1.0.0"}, {"r", "/a", "other", "workflow", "app", "1.0.0"}}
+	two_registries := [2]pkgcli.Offer{{"r1", "/a", "app", "workflow", "app", "1.0.0"}, {"r2", "/b", "app", "workflow", "app", "1.0.0"}}
+	for sources, i in ([2][]pkgcli.Offer{one_registry[:], two_registries[:]}) {
+		listing := `{"packages":[` + APP + `,` + OTHER + `]}` if i == 0 else `{"packages":[` + APP + `,` + APP + `]}`
+		each := Fake{listings = #partial {.Offered = listing}, own_sources = true, sources = sources}
+		defer fake_done(&each)
+		if !pane_of_ambiguous(t, &each, true) {return}
+	}
 }
 
 // Writes one file of a private folder that already has its parents.
@@ -1941,7 +2065,7 @@ times_drawn :: proc(r: ^Rig, text: string) -> (n: int) {
 @(private = "file")
 result_outlives_its_row :: proc(t: ^testing.T, r: ^Rig, f: ^Fake) -> bool {
 	CHANGED :: "The registry changed. Look at it again before you install."
-	NONE :: "No packages. Add a registry with: noko package registry add"
+	NONE :: "No packages. Check your local user registries, then press Cmd-R to refresh."
 	offered := f.listings[.Offered]
 	app := state_of(r).selected[.Packages]
 	testing.expect(t, app != 0)
@@ -1954,6 +2078,7 @@ result_outlives_its_row :: proc(t: ^testing.T, r: ^Rig, f: ^Fake) -> bool {
 	if !offer(t, r, f, EMPTY) {return false}
 	testing.expect_value(t, times_drawn(r, CHANGED), 1)
 	testing.expect_value(t, times_drawn(r, NONE), 1)
+	testing.expect_value(t, labels_with(r, "package registry add"), 0)
 	testing.expect(t, !drawn(r, "Install"))
 
 	if !offer(t, r, f, `{"packages":[{"name":"zed","directory":"zed","kind":"workflow","version":"1.0.0"}]}`) {return false}
@@ -2253,6 +2378,50 @@ install_by_click :: proc(t: ^testing.T) {
 	testing.expect(t, drawn(&r, "Run it with: noko package run app --scope user"))
 	testing.expect(t, !drawn(&r, "Installing app…"))
 	testing.expect_value(t, f.installs, 1)
+
+	// A warned install advises neither run nor update, for a warning that names
+	// the database or any other, while the row of another package does.
+	if !warned_row_advises_nothing(t, "store committed; database not synced: x", "1.0.0") {return}
+	if !warned_row_advises_nothing(t, "The answer of the package command was lost.", "1.0.0") {return}
+	if !warned_row_advises_nothing(t, "store committed; database not synced: x", "0.9.0") {return}
+	_ = warned_row_advises_nothing(t, "", "1.0.0")
+}
+
+// app is installed by a click and then listed at version installed_version,
+// beside zed, which was installed before. warning is that of the install.
+@(private = "file")
+warned_row_advises_nothing :: proc(t: ^testing.T, warning, installed_version: string) -> bool {
+	RUN :: "Run it with: noko package run app --scope user"
+	f := Fake{listings = #partial {.Offered = OFFER_APP}, report = REPORT_ONE, warning = warning}
+	defer fake_done(&f)
+	r: Rig
+	if !rig_open(t, &r, &f) {return false}
+	defer rig_close(&r)
+	if !feed(t, &r) || !draw(t, &r) {return false}
+	press(&r, 1304, 32) // Packages
+	if !draw(t, &r) {return false}
+	press(&r, LIST_X, 86)
+	if !draw(t, &r) {return false}
+	press(&r, 600, 144)
+	f.listings[.Installed] = fmt.tprintf(
+		`{{"packages":[{{"name":"app","version":"%s"}},{{"name":"zed","version":"1.0.0"}}]}}`,
+		installed_version,
+	)
+	f.stamps[.Installed] += 1
+	if !work(t, &r) || !feed(t, &r) || !draw(t, &r) {return false}
+	testing.expect_value(t, f.installs, 1)
+	advised := labels_with(&r, "package run app") + labels_with(&r, "package update app")
+	testing.expect_value(t, advised, 0 if warning != "" else 1)
+	if warning == "" {
+		testing.expect(t, drawn(&r, RUN))
+	} else {
+		testing.expect_value(t, times_drawn(&r, warning), 1)
+	}
+
+	press(&r, LIST_X, 130) // zed
+	if !draw(t, &r) {return false}
+	testing.expect(t, drawn(&r, "Run it with: noko package run zed --scope user"))
+	return testing.expect_value(t, labels_with(&r, "database"), 0)
 }
 
 // The install stays the only one until both listings were tried since it, however
@@ -2396,11 +2565,49 @@ draw_at :: proc(t: ^testing.T, r: ^Rig, width, height: f64) -> bool {
 	return testing.expect_value(t, err, paint.Error.None)
 }
 
+// Between the click on Packages and the next build the controls and the map of
+// the canvas are still in the scene. They change nothing there, and work again on
+// their own tab.
+@(private = "file")
+hidden_canvas_takes_no_click :: proc(t: ^testing.T) -> bool {
+	f: Fake
+	defer fake_done(&f)
+	r: Rig
+	if !rig_open(t, &r, &f) {return false}
+	defer rig_close(&r)
+	if !publish_graph(t, &r, 7, DEMO) || !draw(t, &r) {return false}
+	press(&r, LIST_X, 86)
+	if !draw(t, &r) {return false}
+	press(&r, 661, CONTROL_Y) // Right
+	s := state_of(&r)
+	before := s.view
+	testing.expect_value(t, before, flowcanvas.Viewport{pan = {120, 0}, zoom = 100})
+	press(&r, 1304, 32) // Packages, not drawn yet
+	Point :: [2]f64
+	// Right, zoom out, map toggle and the map.
+	for at in ([4]Point{{661, CONTROL_Y}, {697, CONTROL_Y}, {921, CONTROL_Y}, {1266, 747}}) {
+		press(&r, at.x, at.y)
+		testing.expect_value(t, s.view, before)
+		testing.expect(t, !s.hide_map)
+	}
+	press(&r, 1176, 32) // Workflows
+	if !draw(t, &r) {return false}
+	press(&r, 661, CONTROL_Y)
+	testing.expect_value(t, s.view.pan.x, i64(240))
+	press(&r, 1266, 747)
+	testing.expect_value(t, s.view.pan, [2]i64{243, 0})
+	press(&r, 697, CONTROL_Y)
+	testing.expect_value(t, s.view.zoom, i64(85))
+	press(&r, 921, CONTROL_Y)
+	return testing.expect(t, s.hide_map)
+}
+
 @(private = "file")
 DEMO := [][2]u16{{0, 1}, {1, 2}, {1, 3}, {1, 4}, {2, 5}, {3, 5}, {4, 5}, {5, 6}}
 
 @(test)
 canvas_controls :: proc(t: ^testing.T) {
+	if !hidden_canvas_takes_no_click(t) {return}
 	f: Fake
 	defer fake_done(&f)
 	r: Rig
@@ -3092,6 +3299,7 @@ cost_is_visible_rows :: proc(t: ^testing.T) {
 
 @(test)
 index_follows_rows :: proc(t: ^testing.T) {
+	arrow_at_an_end_redraws(t)
 	f: Fake
 	defer fake_done(&f)
 	r: Rig
@@ -4049,5 +4257,44 @@ each_stored_kind_has_a_title :: proc(t: ^testing.T) {
 		shown := step_kind({kind = kind})
 		testing.expectf(t, kind_title(shown) != "", "%v has no title", kind)
 		testing.expectf(t, (kind_title(shown) == "Text") == (kind == .Literal), "%v is shown as %s", kind, kind_title(shown))
+	}
+}
+
+// An arrow at an end of either list brings its row back into view without
+// moving the selection, so it has to redraw. 100 rows of 44 in a list 776
+// high: the offset of the last row is 4400 - 776 = 3624.
+@(private = "file")
+arrow_at_an_end_redraws :: proc(t: ^testing.T) {
+	f: Fake
+	defer fake_done(&f)
+	keys: [100]u64
+	for &key, i in keys {key = u64(i + 1)}
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	if !publish_rows(t, &r, keys[:], len(keys)) {return}
+	if !draw(t, &r) {return}
+	for tab in Tab {
+		if tab == .Packages {press(&r, 1304, 32)}
+		if !draw(t, &r) {return}
+		s := state_of(&r)
+		for last in ([2]bool{false, true}) {
+			code: u16 = window.KEY_DOWN if last else window.KEY_UP
+			near := i64(3624 * 64) if last else 0
+			far := i64(0) if last else i64(3624 * 64)
+			for _ in 0 ..< len(keys) {appshell.shell_key(r.sh, {kind = .Down, key_code = code})}
+			appshell.shell_scroll(r.sh, {x = LIST_X, y = 400, dy = 100000 if last else -100000, precise = true})
+			if !draw(t, &r) {return}
+			testing.expect(t, !r.sh.dirty)
+			testing.expect_value(t, s.lists[tab].offset, far)
+			selected := s.selected[tab]
+			appshell.shell_key(r.sh, {kind = .Down, key_code = code})
+			testing.expect(t, r.sh.dirty)
+			testing.expect_value(t, s.selected[tab], selected)
+			testing.expect_value(t, s.lists[tab].offset, near)
+			if !draw(t, &r) {return}
+			appshell.shell_key(r.sh, {kind = .Down, key_code = code})
+			testing.expect(t, !r.sh.dirty)
+		}
 	}
 }

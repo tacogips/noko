@@ -310,7 +310,8 @@ same_listed :: proc(a, b: []Listed) -> bool {
 }
 
 // The identity of what row offers: the one of the row before while version,
-// kind, directory, registry and root are the same, else a new one. 0 when nothing can be installed or
+// kind, directory, registry, root and the displayed texts are the same, else a
+// new one. 0 when nothing can be installed or
 // the serials are used up.
 @(private)
 offer_of :: proc(r: ^Reader, row: ^Package, before: ^Package) -> u64 {
@@ -319,8 +320,10 @@ offer_of :: proc(r: ^Reader, row: ^Package, before: ^Package) -> u64 {
 	when MUTANT == "source_blind" {
 		same_source = true
 	}
+	same_texts := before != nil && before.title == row.title && before.description == row.description &&
+		before.workflows == row.workflows && before.tags == row.tags
 	if before != nil && before.offer != 0 && before.key == row.key && before.offered == row.offered &&
-	   before.kind == row.kind && before.directory == row.directory && same_source {
+	   before.kind == row.kind && before.directory == row.directory && same_source && same_texts {
 		return before.offer
 	}
 	if r.offer_serial >= OFFER_SERIALS {return 0}
@@ -651,7 +654,7 @@ install :: proc(r: ^Reader, offer: u64) -> u8 {
 	when MUTANT != "blind_install" {
 		text, problem := r.store.packages(r.store.user, .Offered, scratch)
 		if problem != "" {return finish_install(r, key, .Failed, problem)}
-		same, read := still_offered(text, row.name, row.offered, row.directory, scratch)
+		same, read := still_offered(text, row.name, row.offered, row.directory, {row.title, row.description, row.workflows, row.tags}, scratch)
 		if !read {return finish_install(r, key, .Failed, CANNOT_READ_PACKAGES)}
 		if !same {return finish_install(r, key, .Changed, CHANGED)}
 	}
