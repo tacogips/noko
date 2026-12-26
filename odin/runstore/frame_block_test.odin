@@ -417,23 +417,24 @@ a_wide_recheck_keeps_the_order_of_its_failures :: proc(t: ^testing.T) {
 	}
 }
 
-// The copy of a carried scan gives the hash one span for every frame but the
-// first of its block, with or without a cancel callback. The candidate bytes are
-// the ones an independent build makes.
+// A carried copy that nothing samples between frames reads them 32 at a time and
+// gives the hash one span for every frame but the first of its block; with a
+// cancel callback it stays at 16. Either way the candidate is written 16 frames
+// at a time and holds the bytes an independent build makes.
 @(test)
 a_carried_copy_hashes_each_chained_frame_in_one_update :: proc(t: ^testing.T) {
 	want, made := image_buffer(context.allocator)
 	if !testing.expect(t, made) {return}
 	defer free(want)
-	for frames in ([?]int{0, 1, 2, 15, 16, 17, 35}) {
+	for frames in ([?]int{0, 1, 2, 15, 16, 17, 31, 32, 33, 35}) {
 		summary, size := load(frames)
 		pin: Window_Pin
 		header, seen, scanned := validate_stream_prefixes_checked(0, u64(size), 0, {}, 0, nil, 0, nil, disk_transfer, pin_out = &pin)
 		if !testing.expectf(t, scanned == .None && seen == summary, "%d frames: %v", frames, scanned) {return}
 		record := rs.Record{identity = HEAD.identity, expected = summary.revision, revision = summary.revision+1}
 		last, want_size := build(want[:], HEAD, frames+1)
-		inputs := frames+(frames+15)/16
 		for cancellable in ([?]bool{false, true}) {
+			per_read := 16 if cancellable else 32
 			// Whole transfers first, then short and interrupted ones.
 			for step in ([?]int{0, 777}) {
 				disk.step, disk.interrupt = step, step != 0
@@ -441,26 +442,31 @@ a_carried_copy_hashes_each_chained_frame_in_one_update :: proc(t: ^testing.T) {
 				probe := Cancel_Fixture{}
 				check: Cancel_Check
 				if cancellable {check = cancel_fixture}
-				record_decodes, frame_checks, frame_inputs = 0, 0, 0
+				record_decodes, frame_checks, frame_inputs, disk.reads, disk.writes = 0, 0, 0, 0, 0
 				next, reason := stage_append(0, 1, u64(size), summary, record, disk_transfer, check, &probe, Scanned{header, pin})
 				testing.expectf(t, reason == .None && next.digest == last, "%d frames: %v", frames, reason)
 				testing.expectf(t, string(disk.images[1][:want_size]) == string(want[:want_size]), "%d frames: candidate bytes", frames)
-				testing.expectf(t, frame_inputs == inputs, "%d frames: %d updates", frames, frame_inputs)
+				testing.expectf(t, frame_inputs == frames+(frames+per_read-1)/per_read, "%d frames: %d updates", frames, frame_inputs)
 				testing.expect_value(t, frame_checks, frames)
 				testing.expect_value(t, record_decodes, 0)
 				testing.expect_value(t, probe.calls, frames if cancellable else 0)
+				if step == 0 {
+					testing.expectf(t, disk.reads == (frames+per_read-1)/per_read, "%d frames: %d reads", frames, disk.reads)
+					testing.expectf(t, disk.writes == (frames+15)/16, "%d frames: %d writes", frames, disk.writes)
+				}
 			}
 			disk.step, disk.interrupt = 0, false
 		}
 	}
 }
 
-// A damaged byte of the last frame of a block or of the first of the next one is
-// refused at that frame: in its body or in its stored digest.
+// A damaged byte of the last frame of a write run or wide block, or of the first
+// of the next one, is refused at that frame: in its body or in its stored digest.
+// The candidate holds every run before it and none after.
 @(test)
 a_carried_copy_refuses_damage_on_both_sides_of_a_block :: proc(t: ^testing.T) {
 	frames :: 35
-	for frame in ([?]int{0, 1, FRAME_BLOCK-1, FRAME_BLOCK}) {
+	for frame in ([?]int{0, 1, FRAME_BLOCK-1, FRAME_BLOCK, RECHECK_BLOCK-1, RECHECK_BLOCK}) {
 		for offset in ([?]int{14, 1055, 1056, FRAME_BYTES-1}) {
 			summary, size := load(frames)
 			pin: Window_Pin
@@ -468,9 +474,35 @@ a_carried_copy_refuses_damage_on_both_sides_of_a_block :: proc(t: ^testing.T) {
 			if !testing.expect_value(t, scanned, Reason.None) {return}
 			disk.images[0][HEADER_BYTES+frame*FRAME_BYTES+offset] ~= 1
 			record := rs.Record{identity = HEAD.identity, expected = summary.revision, revision = summary.revision+1}
-			frame_checks = 0
+			frame_checks, disk.writes = 0, 0
 			_, reason := stage_append(0, 1, u64(size), summary, record, disk_transfer, scanned = Scanned{header, pin})
 			testing.expectf(t, reason == .Corrupt && frame_checks == frame+1, "frame %d offset %d: %v after %d", frame, offset, reason, frame_checks)
+			testing.expectf(t, disk.writes == frame/FRAME_BLOCK, "frame %d: %d writes", frame, disk.writes)
+		}
+	}
+}
+
+// A transfer that fails inside a wide block leaves the candidate bytes the
+// narrow copy leaves: every complete frame before the failure, and no later one.
+@(test)
+a_carried_copy_writes_what_was_checked_before_a_failed_read :: proc(t: ^testing.T) {
+	frames :: 35
+	frame_at :: proc(i: int) -> int {return HEADER_BYTES+i*FRAME_BYTES}
+	for good in ([?]int{5, 16, 20, 33}) {
+		for cancellable in ([?]bool{false, true}) {
+			summary, size := load(frames)
+			pin: Window_Pin
+			header, _, scanned := validate_stream_prefixes_checked(0, u64(size), 0, {}, 0, nil, 0, nil, disk_transfer, pin_out = &pin)
+			if !testing.expect_value(t, scanned, Reason.None) {return}
+			disk.broken_at = frame_at(good)+100
+			record := rs.Record{identity = HEAD.identity, expected = summary.revision, revision = summary.revision+1}
+			probe := Cancel_Fixture{}
+			check: Cancel_Check
+			if cancellable {check = cancel_fixture}
+			_, reason := stage_append(0, 1, u64(size), summary, record, disk_transfer, check, &probe, Scanned{header, pin})
+			testing.expectf(t, reason == .IO, "%d good: %v", good, reason)
+			testing.expectf(t, string(disk.images[1][frame_at(0):frame_at(good)]) == string(disk.images[0][frame_at(0):frame_at(good)]), "%d good: checked frames", good)
+			testing.expectf(t, disk.images[1][frame_at(good)] == 0, "%d good: a later frame", good)
 		}
 	}
 }

@@ -382,6 +382,7 @@ Removal :: struct {
 	verbs:     [2]string,
 	listed:    string,
 	list_code: i32,
+	budgeted:  bool, // a command was given a probe budget
 }
 
 @(private = "file")
@@ -396,6 +397,7 @@ removal_command :: proc(guard: string, r: cr.Request, l: cr.Limits, cancelled: c
 		f.watched[f.commands] = cancelled != nil
 	}
 	f.commands += 1
+	if l.budget.left != nil {f.budgeted = true}
 	if verb == "rm" {return {kind = .Exited, code = 1}, .Ended}
 	out.n = copy(out.data[:], f.listed)
 	out.total = u64(out.n)
@@ -413,5 +415,92 @@ a_failed_removal_is_confirmed_by_an_empty_list :: proc(t: ^testing.T) {
 		testing.expectf(t, got == row.absent, "%v: %v", row, got)
 		testing.expectf(t, f.commands == 2 && f.verbs[0] == "rm" && f.verbs[1] == "list", "%v: %d commands %v", row, f.commands, f.verbs)
 		testing.expectf(t, !f.watched[0] && !f.watched[1], "%v: a removal watched a stop", row)
+		testing.expectf(t, !f.budgeted, "%v: a removal took a probe budget", row)
+	}
+}
+
+// A machine whose commands take stated times on a scripted clock.
+@(private = "file")
+Timed :: struct {
+	now:              u64, // zero is a clock that cannot be read
+	takes:            [3]u64,
+	lose, reverse:    int, // 1-based command during which the clock is lost or goes back; 0 is never
+	cut:              int, // 1-based command that its time limit ends
+	launches:         int,
+	limits, greeting: [3]u64,
+	left:             [3]u64, // what each command's budget answered at its launch
+}
+
+@(private = "file")
+timed_now :: proc(ctx: rawptr) -> u64 {
+	return (^Timed)(ctx).now
+}
+
+@(private = "file")
+timed_command :: proc(guard: string, r: cr.Request, l: cr.Limits, cancelled: cr.Cancel_Check, ctx: rawptr, out: ^cr.Capture, a: mem.Allocator) -> (cr.End, cr.Run_Status) {
+	// lifetime: ctx is the Timed of the calling test.
+	f := (^Timed)(ctx)
+	out.n, out.total = 0, 0
+	at := f.launches
+	f.launches += 1
+	if at >= len(f.takes) {return {}, .Lost}
+	f.limits[at], f.greeting[at] = l.timeout_ms, l.hello_ms
+	if l.budget.left != nil {f.left[at], _ = l.budget.left(l.budget.ctx)}
+	f.now += f.takes[at]
+	if f.lose == at + 1 {f.now = 0}
+	if f.reverse == at + 1 {f.now -= f.takes[at] + 1}
+	if f.cut == at + 1 {return {kind = .Timed_Out, timeout_ms = l.timeout_ms}, .Ended}
+	// RUNNER --host --config VERB
+	answer := "linux true true true true\n/var/lib/docker\n" if r.argv[3] == "info" else
+		"sha256:" + HEX_16 + HEX_16 + HEX_16 + HEX_16 + " linux 0\n"
+	out.n = copy(out.data[:], answer)
+	out.total = u64(out.n)
+	return {kind = .Exited, code = 0}, .Ended
+}
+
+// info and both images of two_images share PROBE_MS: each command is limited to
+// what is left, an answer at the end is no answer, and nothing is launched on a
+// spent, lost or reversed clock. Time never makes an image missing.
+@(test)
+the_probes_of_one_list_share_one_allowance :: proc(t: ^testing.T) {
+	Row :: struct {
+		what:              string,
+		start:             u64,
+		takes:             [3]u64,
+		lose, reverse, cut: int,
+		reason:            Reason,
+		at, launches:      int,
+		limits:            [3]u64,
+	}
+	rows := [?]Row{
+		{what = "just in time", start = 50, takes = {6000, 3999, 0}, launches = 3, limits = {10000, 4000, 1}},
+		{what = "first image ends at the end", start = 50, takes = {6000, 4000, 0}, reason = .Engine_Unavailable, launches = 2, limits = {10000, 4000, 0}},
+		{what = "second image ends at the end", start = 50, takes = {6000, 3999, 1}, reason = .Engine_Unavailable, at = 1, launches = 3, limits = {10000, 4000, 1}},
+		{what = "info takes all", start = 50, takes = {10000, 0, 0}, reason = .Engine_Unavailable, launches = 1, limits = {10000, 0, 0}},
+		{what = "no clock", start = 0, reason = .Engine_Unavailable},
+		{what = "clock lost", start = 50, takes = {1, 0, 0}, lose = 1, reason = .Engine_Unavailable, launches = 1, limits = {10000, 0, 0}},
+		{what = "clock reversed", start = 50, takes = {1, 0, 0}, reverse = 1, reason = .Engine_Unavailable, launches = 1, limits = {10000, 0, 0}},
+		{what = "image cut off", start = 50, takes = {1, 2, 0}, cut = 2, reason = .Engine_Unavailable, launches = 2, limits = {10000, 9999, 0}},
+	}
+	for row in rows {
+		f := Timed{now = row.start, takes = row.takes, lose = row.lose, reverse = row.reverse, cut = row.cut}
+		allowance := Allowance{now = timed_now, ctx = &f}
+		probes := two_images()
+		at, reason := probe_with(timed_command, "/bin/noko", probes[:], {ctx = &f}, context.allocator, &allowance)
+		testing.expectf(t, reason == row.reason && at == row.at, "%s: %v at %d", row.what, reason, at)
+		testing.expectf(t, f.launches == row.launches, "%s: %d launches", row.what, f.launches)
+		testing.expectf(t, f.limits == row.limits, "%s: limits %v", row.what, f.limits)
+		// The runner is handed the allowance itself, not only its first cap.
+		testing.expectf(t, f.left == row.limits, "%s: budgets %v", row.what, f.left)
+		for limit, i in f.limits {
+			testing.expectf(t, f.greeting[i] == min(limit, u64(cr.DEFAULT_HELLO_MS)), "%s: greeting %d", row.what, f.greeting[i])
+		}
+		if reason == .None {testing.expect(t, probes[0].id == probes[2].id && string(probes[1].id[:7]) == "sha256:")}
+		// What one list spent stays spent for the next. A cut command leaves time.
+		if reason != .None && row.cut == 0 {
+			launched := f.launches
+			_, again := probe_with(timed_command, "/bin/noko", probes[:], {ctx = &f}, context.allocator, &allowance)
+			testing.expectf(t, again == .Engine_Unavailable && f.launches == launched, "%s: a spent allowance launched", row.what)
+		}
 	}
 }

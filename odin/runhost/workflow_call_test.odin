@@ -77,9 +77,13 @@ other_run_modes_refuse_calls :: proc(t: ^testing.T) {
 
 @(test)
 a_child_gets_only_the_grants_it_needs :: proc(t: ^testing.T) {
+	catalog_route := 0
 	root := Request{has_grant = true, grant = {model = "m"}, commands = true, command_dir = "/work",
-		state = true, state_grant = {dir = "/st"}, plugins = true, plugin_dir = "/p", containers = true,
+		state = true, state_grant = {dir = "/st"}, links = {ctx = &catalog_route}, plugins = true, plugin_dir = "/p", containers = true,
 		git = {on = true, push = true, repo = "/r"}}
+	// A route that is only compared and never called.
+	never := proc() {}
+	root.links.with = cast(type_of(root.links.with))never
 	for mask in 0 ..< 128 {
 		given: sg.Needs
 		for a, i in ([7]sg.Authority{.Agent, .Command, .Records, .Plugin, .Container, .Git, .Git_Push}) {
@@ -93,6 +97,9 @@ a_child_gets_only_the_grants_it_needs :: proc(t: ^testing.T) {
 		testing.expect_value(t, child.commands, .Command in given)
 		testing.expect_value(t, child.command_dir, "/work" if .Command in given else "")
 		testing.expect_value(t, child.state_grant.dir, "/st" if .Records in given else "")
+		// The catalog route, with its nested reads, goes with Records only.
+		testing.expect(t, (child.links.with != nil) == (.Records in given))
+		testing.expect(t, child.links.ctx == (rawptr(&catalog_route) if .Records in given else nil))
 		testing.expect_value(t, child.plugin_dir, "/p" if .Plugin in given else "")
 		testing.expect_value(t, child.containers, .Container in given)
 		testing.expect_value(t, child.git.repo, "/r" if .Git in given else "")

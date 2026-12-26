@@ -206,6 +206,10 @@ TWO_CONTAINERS :: `{"format":"noko-plan-2","id":"c","entryStepId":"seed","nodes"
 @(private = "file")
 CALLS_CONTAINERS :: `{"format":"noko-plan-2","id":"t","entryStepId":"s","nodes":[{"id":"s","kind":"literal","text":"x"},{"id":"w","kind":"workflow","workflow":{"id":"c","inputAs":"none"}}],"steps":[{"id":"s","nodeId":"s"},{"id":"w","nodeId":"w"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"w"}}]}`
 
+// Starts a container and calls a workflow that starts two.
+@(private = "file")
+STARTS_AND_CALLS :: `{"format":"noko-plan-2","id":"t","entryStepId":"s","nodes":[{"id":"s","kind":"literal","text":"x"},{"id":"a","kind":"container","container":{"runtime":"docker","image":"tools:9","command":["say"],"output":"stdout"}},{"id":"w","kind":"workflow","workflow":{"id":"c","inputAs":"none"}}],"steps":[{"id":"s","nodeId":"s"},{"id":"a","nodeId":"a"},{"id":"w","nodeId":"w"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"a"}},{"fromStepId":"a","target":{"kind":"local","toStepId":"w"}}]}`
+
 // A machine and a signal that count what a fresh run asks of them. The engine
 // commands are answered here; nothing is launched.
 @(private = "file")
@@ -216,6 +220,11 @@ Admission :: struct {
 	stop_at:                 int, // 1-based engine command during which the stop arrives
 	arms, disarms:           int,
 	commands, publications:  int,
+	// The scripted monotonic clock of the probe allowance, on top of one, and the
+	// time each engine command takes and was limited to.
+	clock:                   u64,
+	takes, limits:           [8]u64,
+	both_probe:              bool, // the root starts a container and so does its callee
 	// For a resumed run.
 	now:                     u64, // zero reads as the fixed clock
 	at_stop:                 Admission_Stop,
@@ -235,6 +244,7 @@ admission_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Sn
 	f := (^Admission)(ctx)
 	text := string(TWO_CONTAINERS)
 	if f.callee_only && !strings.has_suffix(path, "/c.json") {text = CALLS_CONTAINERS}
+	if f.both_probe && !strings.has_suffix(path, "/c.json") {text = STARTS_AND_CALLS}
 	buf, err := make([]u8, len(text), a)
 	if err != nil {return {status = .Out_Of_Memory}}
 	copy(buf, text)
@@ -247,6 +257,10 @@ admission_engine :: proc(guard: string, r: cr.Request, l: cr.Limits, cancelled: 
 	f.commands += 1
 	out.n, out.total = 0, 0
 	if r.argv[3] == "rm" {f.removals += 1}
+	if f.commands <= len(f.takes) {
+		f.limits[f.commands - 1] = l.timeout_ms
+		f.clock += f.takes[f.commands - 1]
+	}
 	if f.commands == f.stop_at {
 		switch f.at_stop {
 		case .Cancel:     f.signalled = true
@@ -274,6 +288,7 @@ admission_platform :: proc(f: ^Admission) -> Platform {
 		},
 		disarm = proc(ctx: rawptr) {(^Admission)(ctx).disarms += 1},
 		signalled = proc(ctx: rawptr) -> bool {return (^Admission)(ctx).signalled},
+		raw_now = proc(ctx: rawptr) -> u64 {return (^Admission)(ctx).clock + 1},
 		// The last point before anything durable: refusing it ends the control
 		// run without a container.
 		before_create = proc(ctx: rawptr, device, inode: u64) -> bool {
@@ -343,6 +358,55 @@ a_root_stop_ends_fresh_admission :: proc(t: ^testing.T) {
 			testing.expectf(t, posix.rmdir(strings.clone_to_cstring(root, context.temp_allocator)) == .OK,
 				"%s, callee %v: the store is not empty", row.what, callee_only)
 		}
+	}
+}
+
+// The root's probes and the callee's share one allowance of 10000 ms: the
+// callee's commands are limited to what the root left, nothing is launched once
+// it is spent, and a refusal for time publishes nothing. The root runs info and
+// one image, the callee info and two images.
+@(test)
+the_callee_probes_use_what_the_root_left :: proc(t: ^testing.T) {
+	Row :: struct {
+		what:                   string,
+		takes, limits:          [8]u64,
+		commands, publications: int,
+		code:                   string,
+	}
+	rows := [?]Row{
+		{what = "in time", takes = {0 = 6000, 1 = 3999}, limits = {0 = 10000, 1 = 4000, 2 = 1, 3 = 1, 4 = 1},
+			commands = 5, publications = 1, code = "denied"},
+		{what = "the callee's info ends at the end", takes = {0 = 6000, 1 = 3999, 2 = 1}, limits = {0 = 10000, 1 = 4000, 2 = 1},
+			commands = 3, code = "container_unavailable"},
+		{what = "the callee's image ends at the end", takes = {0 = 6000, 1 = 3999, 3 = 1}, limits = {0 = 10000, 1 = 4000, 2 = 1, 3 = 1},
+			commands = 4, code = "container_unavailable"},
+		{what = "the root takes all", takes = {0 = 6000, 1 = 4000}, limits = {0 = 10000, 1 = 4000},
+			commands = 2, code = "container_unavailable"},
+	}
+	for row in rows {
+		tmpl: [posix.PATH_MAX + 1]u8
+		root := fixture_store(t, &tmpl, "/rh-share-XXXXXX")
+		argv := [?]string{"--store", root, "--run-id", "7", "--containers", "--authorize-launch", "--workflows", "/defs", "wf.json"}
+		req, kind := parse_request("run", argv[:])
+		if !testing.expect_value(t, kind, Parse_Kind.Ok) {return}
+		f := Admission{both_probe = true, takes = row.takes}
+		// A second admission starts with a whole allowance again.
+		for again in ([?]bool{false, true}) {
+			f.commands, f.publications, f.limits = 0, 0, {}
+			out: Report
+			execute(req, admission_platform(&f), context.allocator, &out)
+			testing.expectf(t, report_code(&out) == row.code, "%s %v: code %q", row.what, again, report_code(&out))
+			testing.expectf(t, f.commands == row.commands, "%s %v: %d commands", row.what, again, f.commands)
+			testing.expectf(t, f.limits == row.limits, "%s %v: limits %v", row.what, again, f.limits)
+			testing.expectf(t, f.publications == row.publications, "%s %v: %d publications", row.what, again, f.publications)
+			if row.code == "container_unavailable" {
+				testing.expectf(t, out.container.reason == "engine_unavailable", "%s %v: %q", row.what, again, out.container.reason)
+			}
+			lock := strings.clone_to_cstring(strings.concatenate({root, "/owner.lock"}, context.temp_allocator), context.temp_allocator)
+			if row.publications > 0 {posix.unlink(lock)}
+		}
+		testing.expectf(t, posix.rmdir(strings.clone_to_cstring(root, context.temp_allocator)) == .OK,
+			"%s: the store is not empty", row.what)
 	}
 }
 

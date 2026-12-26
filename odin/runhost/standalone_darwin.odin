@@ -86,7 +86,8 @@ Standalone_Hooks :: struct {
 }
 
 // The process-wide form of the same seam, kept for test builds only until its
-// last user passes Standalone_Hooks. Product builds have no mutable seam.
+// last user passes Standalone_Hooks. It is called only for an invocation that
+// supplies no hook of its own. Product builds have no mutable seam.
 when ODIN_TEST {
 	standalone_after_execute: proc(ctx: rawptr)
 	standalone_after_execute_ctx: rawptr // lifetime: the test that set it
@@ -101,10 +102,13 @@ standalone_execute :: proc(intent: ^Launch_Intent, admit: Standalone_Admit, ctx:
 	report.started = own.started
 	report.out_of_memory = out.kind == .Error && report_code(&out) == "out_of_memory"
 	if !own.started || out.kind != .View_Report || !out.view.has_terminal { return }
-	when ODIN_TEST {
-		if standalone_after_execute != nil { standalone_after_execute(standalone_after_execute_ctx) }
+	if hooks.after_execute != nil {
+		hooks.after_execute(hooks.ctx)
+	} else {
+		when ODIN_TEST {
+			if standalone_after_execute != nil { standalone_after_execute(standalone_after_execute_ctx) }
+		}
 	}
-	if hooks.after_execute != nil { hooks.after_execute(hooks.ctx) }
 	receipt, reason := session_read(intent.req.root, intent.req.run_id)
 	if reason != .None { return }
 	header, _, _, decoded := decode_binding(receipt.binding[:])

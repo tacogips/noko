@@ -3,7 +3,9 @@
 sources and must make its named check fail for the stated reason. The unedited
 copy must pass every one of those checks first. The checkout is never edited.
 The whole output of every phase stays in LOGS, a new directory outside WORK, or
-in WORK/logs without it.
+in WORK/logs without it: the judged output in m<n>-<phase>.log and every command
+of the phase, with its status, in m<n>-<phase>.commands.log. A phase that times
+out is incomplete and fails its control.
 
 The runner and its verdicts (run_suite) also serve the controls of data steps,
 dynamic fan-out, workflow calls, plugin steps, OTLP traces, container steps,
@@ -15,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tests" / "command_steps"))
@@ -27,14 +30,47 @@ from mutation_work import claim_work  # noqa: E402
 TIMEOUT = 1800
 # The one result of a replay that no process produced.
 NO_TRACES = "TRACES FAILED none written"
-# The line that states what the replay of one phase was given.
+# The lines that state what the replay of one phase was given: the count, then
+# each submitted file.
 REPLAY_INPUT = "replay input: %d traces in %s"
+REPLAY_TRACE = "replay trace: %s"
+# The first line of one failed trace in print_failure of
+# vendor/raven/quint-odin/driver.odin; its other lines are indented.
+FAILURE_HEADER = re.compile(r"(\S.*) step \d+ action .* kind ([A-Z_]+)")
+# Where the phase that runs on this thread keeps its commands.
+EVIDENCE = threading.local()
+
+
+class Incomplete(Exception):
+    """A phase that timed out: no status and only part of its output."""
+
+
+def text_of(output):
+    if output is None:
+        return ""
+    return output.decode(errors="replace") if isinstance(output, bytes) else output
+
+
+def record(argv, status, output):
+    """Appends one command of the running phase to its evidence. Nothing that
+    judges the phase reads this file."""
+    path = getattr(EVIDENCE, "path", None)
+    if path is None:
+        return
+    with path.open("a") as log:
+        log.write("command: %s\nstatus: %s\n%s\nend of command\n" % (" ".join(map(str, argv)), status, output))
 
 
 def sh(argv, cwd, env=None):
-    done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=TIMEOUT,
-                          env={**os.environ, **(env or {})})
-    return done.returncode, done.stdout + done.stderr
+    try:
+        done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=TIMEOUT,
+                              env={**os.environ, **(env or {})})
+    except subprocess.TimeoutExpired as expired:
+        record(argv, "timed out, output incomplete", text_of(expired.stdout) + text_of(expired.stderr))
+        raise
+    output = done.stdout + done.stderr
+    record(argv, done.returncode, output)
+    return done.returncode, output
 
 
 def stage(work, name):
@@ -124,7 +160,8 @@ def traced_replay(package, driver, traces):
         if not files:
             return 1, NO_TRACES
         code, text = sh([str(runner), *files], copy)
-        return code, "%s\n%s" % (REPLAY_INPUT % (len(files), directory), text)
+        given = [REPLAY_INPUT % (len(files), directory), *(REPLAY_TRACE % file for file in files)]
+        return code, "\n".join([*given, text])
     run.driver = driver
     return run
 
@@ -203,11 +240,43 @@ def run_result(lines, name, result):
 
 
 def replay_input(lines):
-    """(count, directory) of the traces a replay phase was given, or None."""
-    found = [m for m in map(re.compile(r"replay input: (\d+) traces in (.+)").fullmatch, lines) if m]
-    if len(found) != 1 or int(found[0][1]) == 0:
+    """(submitted files, output of the runner) of a replay phase, or None. Only
+    the leading lines state what was submitted, so nothing that the runner
+    prints can add a file."""
+    header = re.fullmatch(r"replay input: (\d+) traces in (.+)", lines[0]) if lines else None
+    if header is None or int(header[1]) == 0:
         return None
-    return int(found[0][1]), found[0][2]
+    count, directory = int(header[1]), header[2]
+    prefix = REPLAY_TRACE % ""
+    given = lines[1:count + 1]
+    if len(given) != count or not all(line.startswith(prefix) for line in given):
+        return None
+    files = [line[len(prefix):] for line in given]
+    if len(set(files)) != count or any(os.path.dirname(file) != directory for file in files):
+        return None
+    return files, lines[count + 1:]
+
+
+def failed_field(files, lines, field):
+    """True when the runner reports exactly one failed trace, a state difference
+    of a submitted file in `field`, and no success."""
+    headers = [(at, found) for at, found in ((at, FAILURE_HEADER.fullmatch(line)) for at, line in enumerate(lines))
+               if found]
+    if len(headers) != 1 or any(line.startswith("Replayed ") for line in lines):
+        return False
+    at, header = headers[0]
+    path, kind = header[1], header[2]
+    if kind != "STATE_MISMATCH" or path not in files:
+        return False
+    # The one replay line of the output ends the report, so a cut, repeated or
+    # displaced one earns nothing. A difference counts only before it.
+    footers = [number for number, line in enumerate(lines) if line.startswith("  replay: ")]
+    if len(footers) != 1 or footers[0] <= at or not lines[footers[0]].endswith(" " + path):
+        return False
+    report, rest = lines[at + 1:footers[0]], lines[footers[0] + 1:]
+    if not all(line.startswith("  ") for line in report) or any(line.startswith("  field ") for line in rest):
+        return False
+    return any(line.startswith("  field %s: expected " % field) for line in report)
 
 
 def memory_error(lines):
@@ -229,11 +298,14 @@ def accepted(check, code, out):
         return len(found) == 1 and found[0][0] == name and found[0][1] > 0 and found[0][2] == 0
     driver = getattr(check, "driver", None)
     if driver is not None:
-        lines = out.splitlines()
-        given = replay_input(lines)
+        given = replay_input(out.splitlines())
+        if given is None:
+            return False
+        files, lines = given
         report = re.compile(r"Replayed (\d+) traces \(%s\) leaks=0 bad_frees=0" % re.escape(driver))
         replayed = [int(m[1]) for m in map(report.fullmatch, lines) if m]
-        return given is not None and replayed == [given[0]] and not memory_error(lines)
+        return (replayed == [len(files)] and not any(map(FAILURE_HEADER.fullmatch, lines)) and
+                not memory_error(lines))
     run = getattr(check, "run_name", None)
     return run is None or run_result(report_lines(out), run, "passed")
 
@@ -243,8 +315,8 @@ def rejected(check, code, out, reason):
     its end. A case exits 1 after its own summary and a failing assertion that
     states the reason. The unit adapter answers 1 for exactly the named test. A
     named quint run reports its own failure. A replay exits 1 with clean memory
-    after a state difference in one of the traces of this phase, in the field
-    `reason`. A signal is never a rejection."""
+    after one state difference, in a trace submitted by this phase and in the
+    field `reason`. A signal is never a rejection."""
     if "BUILD FAILED" in out or "TRACES FAILED" in out:
         return False
     name = getattr(check, "case_name", None)
@@ -257,13 +329,10 @@ def rejected(check, code, out, reason):
     if run is not None:
         return code == 1 and run_result(report_lines(out), run, "failed")
     if getattr(check, "driver", None) is not None:
-        lines = out.splitlines()
-        given = replay_input(lines)
-        if code != 1 or given is None or memory_error(lines):
+        given = replay_input(out.splitlines())
+        if code != 1 or given is None or memory_error(given[1]):
             return False
-        mismatch = re.compile(re.escape(given[1]) + r"/[^/]+ step \d+ action .* kind STATE_MISMATCH")
-        field = "  field %s: expected " % reason
-        return any(map(mismatch.fullmatch, lines)) and any(line.startswith(field) for line in lines)
+        return failed_field(*given, reason)
     return code == 1 and reason in out
 
 
@@ -315,9 +384,17 @@ def run_controls(work, controls, stage_copy=command_stage, logs=None):
             texts[path] = texts[path].replace(old, new)
 
         def phase(what):
-            code, out = check(copy)
-            status = "%s %d" % (source_of(check, out), code)
             log = logs / ("m%d-%s.log" % (index, what))
+            EVIDENCE.path = logs / ("m%d-%s.commands.log" % (index, what))
+            try:
+                code, out = check(copy)
+            except subprocess.TimeoutExpired as expired:
+                log.write_text("timed out after %s seconds, incomplete, no status\n%s%s" %
+                               (expired.timeout, text_of(expired.stdout), text_of(expired.stderr)))
+                raise Incomplete(log) from expired
+            finally:
+                EVIDENCE.path = None
+            status = "%s %d" % (source_of(check, out), code)
             log.write_text("%s\n%s" % (status, out))
             return code, out, "(%s, whole output in %s)\n%s" % (status, log, out[-1500:])
 
@@ -330,6 +407,8 @@ def run_controls(work, controls, stage_copy=command_stage, logs=None):
             code, out, report = phase("edited")
         except OSError as error:
             return "%s: a phase has no saved evidence: %s" % (name, error)
+        except Incomplete as error:
+            return "%s: a phase timed out, its incomplete output is in %s" % (name, error)
         if not rejected(check, code, out, reason):
             return "%s: not caught for its reason %s" % (name, report)
         print("caught " + name, flush=True)

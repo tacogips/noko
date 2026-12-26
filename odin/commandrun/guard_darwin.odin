@@ -213,7 +213,7 @@ exec_child :: proc "contextless" (fds: Child_Fds, cwd: cstring, argv, envp: [^]c
 }
 
 // The calls a test may replace. A nil Guard.calls uses the system ones, and so
-// does a nil read or send. read reports a failure in errno, like read(2).
+// does a nil read, send or now. read reports a failure in errno, like read(2).
 @(private)
 Guard_Calls :: struct {
 	ctx:   rawptr,
@@ -221,6 +221,7 @@ Guard_Calls :: struct {
 	fork:  proc(ctx: rawptr) -> c.int,
 	read:  proc(ctx: rawptr, fd: c.int, buf: []u8) -> int,
 	send:  proc(ctx: rawptr, data: []u8) -> bool,
+	now:   proc(ctx: rawptr) -> u64,
 }
 
 @(private)
@@ -257,6 +258,9 @@ Guard :: struct {
 	failed_start:         bool,
 	stop_since:           u64,
 	end:                  End,
+	// A probe's deadline in now_ms time, zero for an ordinary request, and when
+	// the request was read.
+	deadline, received:   u64,
 	// lifetime: borrowed from a test for the length of spawn; nil in the guard.
 	calls:                ^Guard_Calls,
 }
@@ -305,14 +309,17 @@ spawn :: proc(g: ^Guard, cwd: cstring, argv, envp: [^]cstring, has_input: bool) 
 		stdin, stdout, status: [2]c.int,
 		null:                  c.int,
 	}
-	// errno is read before any close can change it.
-	fail :: proc(g: ^Guard, fds: ^Fds, stage: Spawn_Stage) -> bool {
-		g.end = {kind = .Spawn_Failed, stage = stage, code = i32(g_errno()^)}
+	release_fds :: proc(fds: ^Fds) {
 		for pair in ([?]^[2]c.int{&fds.stdin, &fds.stdout, &fds.status}) {
 			close_fd(&pair[0])
 			close_fd(&pair[1])
 		}
 		close_fd(&fds.null)
+	}
+	// errno is read before any close can change it.
+	fail :: proc(g: ^Guard, fds: ^Fds, stage: Spawn_Stage) -> bool {
+		g.end = {kind = .Spawn_Failed, stage = stage, code = i32(g_errno()^)}
+		release_fds(fds)
 		return false
 	}
 	fds := Fds{stdin = {-1, -1}, stdout = {-1, -1}, status = {-1, -1}, null = -1}
@@ -324,6 +331,15 @@ spawn :: proc(g: ^Guard, cwd: cstring, argv, envp: [^]cstring, has_input: bool) 
 	// The parent ends: a full or empty pipe must never stop supervise.
 	if !nonblocking(g, fds.stdin[1]) || !nonblocking(g, fds.stdout[0]) || !nonblocking(g, fds.status[0]) {
 		return fail(g, &fds, .Pipe)
+	}
+	// The last thing before the fork: a request may have waited in the pipe.
+	if g.deadline != 0 {
+		now := g.calls.now(g.calls.ctx) if g.calls != nil && g.calls.now != nil else now_ms()
+		if now == 0 || g.received == 0 || now < g.received || now >= g.deadline {
+			release_fds(&fds)
+			g.end = {kind = .Timed_Out}
+			return false
+		}
 	}
 	pid := g.calls.fork(g.calls.ctx) if g.calls != nil else g_fork()
 	if pid < 0 {return fail(g, &fds, .Fork)}
@@ -503,18 +519,26 @@ cstring_of :: proc(s: string, a: mem.Allocator) -> (cstring, bool) {
 }
 
 @(private)
-read_request :: proc(a: mem.Allocator) -> (r: Request, event: Guard_Event) {
+read_request :: proc(a: mem.Allocator) -> (r: Request, deadline: u64, event: Guard_Event) {
 	head: [FRAME_HEAD]u8
-	if !read_exact(0, head[:]) {return {}, .Owner_Gone}
+	if !read_exact(0, head[:]) {return {}, 0, .Owner_Gone}
 	size := int(load_u32(head[1:]))
-	if head[0] == 'T' && size == 0 {return {}, .Stop}
-	if head[0] != 'R' || size < 1 || size > MAX_REQUEST {return {}, .Request_Bad}
+	if head[0] == 'T' && size == 0 {return {}, 0, .Stop}
+	probe := head[0] == 'P'
+	extra := PROBE_HEAD if probe else 0
+	if head[0] != 'R' && !probe || size <= extra || size > MAX_REQUEST + extra {return {}, 0, .Request_Bad}
 	body, err := make([]u8, size, a)
-	if err != nil {return {}, .Request_Bad}
-	if !read_exact(0, body) {return {}, .Owner_Gone}
-	request, ok := decode_request(body, a)
-	if !ok {return {}, .Request_Bad}
-	return request, .Request_Ok
+	if err != nil {return {}, 0, .Request_Bad}
+	if !read_exact(0, body) {return {}, 0, .Owner_Gone}
+	request: Request
+	ok: bool
+	if probe {
+		request, deadline, ok = decode_probe(body, a)
+	} else {
+		request, ok = decode_request(body, a)
+	}
+	if !ok {return {}, 0, .Request_Bad}
+	return request, deadline, .Request_Ok
 }
 
 // The whole guard process. Its memory ends with it.
@@ -526,8 +550,8 @@ guard_main :: proc() -> int {
 	hello := HELLO
 	if !send_frame('H', transmute([]u8)hello) {return 1}
 	a := context.allocator
-	request, event := read_request(a)
-	g := Guard{child_in = -1, child_out = -1, status_rd = -1}
+	request, deadline, event := read_request(a)
+	g := Guard{child_in = -1, child_out = -1, status_rd = -1, deadline = deadline, received = now_ms()}
 	next, action := guard_step(g.phase, event)
 	g.phase = next
 	if action != .Spawn {return 0}

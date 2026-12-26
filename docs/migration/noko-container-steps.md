@@ -310,10 +310,24 @@ limit of command steps stays 64 in `flowplan/command.odin`.
 | runner | resolve links with `realpath`; regular file; owner root or this user; an execute bit; `mode & 0o6022 == 0`; each parent directory owned by root or this user, not world-writable, group-writable only for group 0 or 80 | `runner_untrusted` |
 | free space | `statvfs` of HOME, `f_bavail * f_frsize` with overflow check, at least the minimum | `storage_low` |
 | minimum | `NOKO_CONTAINER_MIN_FREE_MIB`, 1 to 1048576, default 1024; parse with `containerops.policy_apply_env` | `storage_config` |
-| engine answers | `info --format INFO_FORMAT` exits 0 within 10 s with at most 4096 bytes | `engine_unavailable` |
+| engine answers | `info --format INFO_FORMAT` exits 0 within the probe allowance with at most 4096 bytes | `engine_unavailable` |
 | engine limits | first line equals `linux true true true true`, second line is an absolute path, nothing follows but one LF | `engine_limits` |
 | image | `image inspect --format IMAGE_FORMAT -- IMAGE` exits 0 | `image_missing` |
 | image shape | `sha256:` and 64 lower-case hexadecimal digits, `linux`, `0` | `image_unsupported` |
+
+All probes of one admission share one allowance of 10 s on a monotonic clock, from the first
+`info` through the last image, callee checks included. Each command and its greeting get no more
+than is left. Nothing is launched once it is spent or the clock is lost or goes back, an answer at
+its end is refused, and time is reported as `engine_unavailable`, never as a missing image. The
+removal and list commands keep their own limits.
+
+The command runner is handed the allowance itself (`commandrun.Limits.budget`). It asks before
+the guard is launched, after the greeting and immediately before every request write, and no wait
+for the greeting or for the answer is longer than what is left. A request cut short is closed
+without a stop frame. The request carries the deadline to the guard, which refuses to fork at or
+after it, or on a lost or reversed clock. A completed request still gets its stop, grace, shutdown
+and confirmed reap with no time left. These are decisions of the two processes: they do not bound
+how the system schedules them, the time of a fork and exec already begun, or when the probe returns.
 
 A setting of 0 clears the value in `containerops`; here it is `storage_config`, as in
 Rust. The storage limit in `config.toml` is a cleanup policy and is not read.

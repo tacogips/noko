@@ -11,6 +11,7 @@ Faults :: struct {
 	fail_at: int, // 1-based fcntl call to fail, 0 for none
 	forks:   int,
 	real:    bool, // fork for real
+	now:     u64, // the guard's clock at the fork
 }
 
 @(private = "file")
@@ -34,6 +35,11 @@ fault_fork :: proc(ctx: rawptr) -> c.int {
 	if f.real {return g_fork()}
 	g_errno()^ = FAULT_ERRNO
 	return -1
+}
+
+@(private = "file")
+fault_now :: proc(ctx: rawptr) -> u64 {
+	return (^Faults)(ctx).now
 }
 
 @(private = "file")
@@ -66,6 +72,21 @@ spawn_checks_every_flag_before_the_fork :: proc(t: ^testing.T) {
 		testing.expect_value(t, g.end.stage, Spawn_Stage.Pipe if at <= SETUP_CALLS else Spawn_Stage.Fork)
 		testing.expect_value(t, g.end.code, i32(FAULT_ERRNO))
 		testing.expect_value(t, open_descriptors(), before)
+	}
+
+	// A probe past its deadline, or on a lost or reversed clock, is refused after
+	// the last descriptor and before the fork. An ordinary request has none.
+	// A lost receipt clock refuses too, however early the second sample looks.
+	Late :: struct {deadline, received, now: u64, forks: int}
+	for row in ([?]Late{{100, 50, 99, 1}, {100, 0, 99, 0}, {100, 50, 100, 0}, {100, 50, 49, 0}, {100, 50, 0, 0}, {0, 50, 1000, 1}}) {
+		faults := Faults{now = row.now}
+		calls := Guard_Calls{ctx = &faults, fcntl = fault_fcntl, fork = fault_fork, now = fault_now}
+		g := Guard{child_in = -1, child_out = -1, status_rd = -1, calls = &calls, deadline = row.deadline, received = row.received}
+		testing.expect(t, !spawn(&g, "/", raw_data(argv[:]), raw_data(envp[:]), true))
+		testing.expectf(t, faults.forks == row.forks, "%v: %d forks", row, faults.forks)
+		testing.expectf(t, g.end.kind == (End_Kind.Spawn_Failed if row.forks == 1 else End_Kind.Timed_Out), "%v: %v", row, g.end.kind)
+		if row.forks == 0 {testing.expectf(t, g.end.stage == .None && g.end.code == 0, "%v: %v", row, g.end)}
+		testing.expectf(t, open_descriptors() == before, "%v: a descriptor was left", row)
 	}
 
 	// A real start: the parent ends do not block, the child ends do, and a

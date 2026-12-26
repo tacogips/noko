@@ -3,6 +3,7 @@
 package statestephost
 
 import statestep ".."
+import routine "../../routine"
 import testdir "../../testdir"
 import "base:intrinsics"
 import "core:mem"
@@ -28,14 +29,15 @@ Run :: struct {
 }
 
 @(private = "file")
-step :: proc(dir: string, op: statestep.Op, config: string, input := "", allow: []statestep.Allowance = nil, limit := 65_536, stop := Stop{}, a := context.allocator, now: ^i64 = nil) -> Run {
+step :: proc(dir: string, op: statestep.Op, config: string, input := "", allow: []statestep.Allowance = nil, limit := 65_536, stop := Stop{}, a := context.allocator, now: ^i64 = nil, link := Route_Link{}, attempt := 0) -> Run {
 	r := Request {
 		op = op, config = config, input = input, dir = dir, workflow = "flow", node = "n", step = "s",
-		allow = allow, limit = limit, stop = stop,
+		allow = allow, limit = limit, stop = stop, link = link,
 	}
 	if now != nil {r.now_ms, r.now_data = read_clock, now}
 	digits := "0123456789abcdef"
-	for &c, i in r.request_id {c = digits[i % 16]}
+	// One request id per step of a run: a receipt answers a repeated one.
+	for &c, i in r.request_id {c = digits[(i + attempt) % 16]}
 	out := make([]u8, max(limit, MIN_OUT), context.temp_allocator)
 	n, o := execute(r, out, a)
 	return {n, o, string(out[:n])}
@@ -293,4 +295,95 @@ a_rendered_name_is_the_name_checked :: proc(t: ^testing.T) {
 	}
 	// A blank cache scope is the plan id and needs no allowance.
 	testing.expect_value(t, step(dir, .Cache_Get, `{"cacheId":"c","key":"k","scope":" "}`).o, Outcome.Done)
+}
+
+// A catalog route that records what each nested read was asked for, apart from
+// the product table. It admits exactly what it is asked.
+@(private = "file")
+Catalog :: struct {
+	reads:                                   int,
+	authority:                               [16]u8,
+	sequence:                                i64,
+	workflow, criteria, instruction:         [32]u8,
+	workflow_n, criteria_n, instruction_n:   int,
+}
+
+@(private = "file")
+catalog_with :: proc(ctx: rawptr, authority: [16]u8, workflow: string, sequence: i64, criteria, instruction: string,
+	data: rawptr, body: proc(data: rawptr, link: ^routine.Link)) {
+	// lifetime: ctx is the Catalog of the calling test, on this thread.
+	c := (^Catalog)(ctx)
+	c.reads += 1
+	c.authority, c.sequence = authority, sequence
+	c.workflow_n = copy(c.workflow[:], workflow)
+	c.criteria_n = copy(c.criteria[:], criteria)
+	c.instruction_n = copy(c.instruction[:], instruction)
+	link := routine.Link{authority = authority, sequence = sequence, revision = {0 = 1}, instance = {0 = 2}}
+	body(data, &link)
+}
+
+// The created routine supplies one token and texts. Its reactivation is given
+// others and must ask for the stored ones.
+@(test)
+only_create_and_reactivation_read_the_catalog :: proc(t: ^testing.T) {
+	dir, ok := state_dir(t)
+	if !ok {return}
+	defer os.remove_all(dir)
+	catalog: Catalog
+	route := Route_Link{ctx = &catalog, with = catalog_with}
+	attempt := 0
+	run :: proc(dir: string, op: statestep.Op, config: string, route: Route_Link, attempt: ^int, input := "") -> Run {
+		attempt^ += 1
+		return step(dir, op, config, input, link = route, attempt = attempt^)
+	}
+	CREATE :: `{"name":"r","workflowName":"flow","task":"do","every":"30m","catalogToken":"07000000000000000000000000000000/flow/3","completionCriteria":"stored","instruction":"kept"}`
+	stored: [16]u8
+	stored[0] = 7
+
+	// Without a route nothing is read and nothing is admitted.
+	denied := run(dir, .Routine_Create, CREATE, {}, &attempt)
+	testing.expect_value(t, denied.text, refused("noko/routine-create", "unapproved"))
+	testing.expect_value(t, catalog.reads, 0)
+
+	created := run(dir, .Routine_Create, CREATE, route, &attempt)
+	if !testing.expectf(t, created.o == .Done, "create: %s", created.text) {return}
+	testing.expect_value(t, catalog.reads, 1)
+	testing.expect(t, catalog.authority == stored && catalog.sequence == 3)
+	testing.expect(t, string(catalog.workflow[:catalog.workflow_n]) == "flow" &&
+		string(catalog.criteria[:catalog.criteria_n]) == "stored" && string(catalog.instruction[:catalog.instruction_n]) == "kept")
+	at := strings.index(created.text, `"routineId":"`)
+	if !testing.expect(t, at >= 0) {return}
+	id := created.text[at + len(`"routineId":"`):][:routine.ID_BYTES]
+	named :: proc(id: string, rest: string) -> string {
+		return strings.concatenate({`{"routineId":"`, id, `"`, rest, `}`}, context.temp_allocator)
+	}
+
+	// Every other routine operation, a disabling update and a missing row.
+	OTHER :: `{"catalogToken":"09000000000000000000000000000000/else/9","workflowName":"else","completionCriteria":"supplied","instruction":"other"}`
+	Row :: struct {op: statestep.Op, config: string}
+	for row in ([]Row{
+		{.Routine_Get, named(id, "")},
+		{.Routine_List, `{}`},
+		{.Routine_Update_Status, named(id, `,"status":"disabled"`)},
+		{.Routine_Update_Status, named("0123456789abcdef0123456789abcdef", `,"status":"active"`)},
+	}) {
+		catalog.reads = 0
+		run(dir, row.op, row.config, route, &attempt)
+		testing.expectf(t, catalog.reads == 0, "%v: %d reads", row, catalog.reads)
+	}
+
+	// Reactivation asks for the saved link and texts, whatever it is given.
+	catalog = {}
+	enabled := run(dir, .Routine_Update_Status, named(id, `,"status":"active"`), route, &attempt, OTHER)
+	testing.expectf(t, enabled.o == .Done, "reactivation: %s", enabled.text)
+	testing.expect_value(t, catalog.reads, 1)
+	testing.expect(t, catalog.authority == stored && catalog.sequence == 3)
+	testing.expect(t, string(catalog.workflow[:catalog.workflow_n]) == "flow" &&
+		string(catalog.criteria[:catalog.criteria_n]) == "stored" && string(catalog.instruction[:catalog.instruction_n]) == "kept")
+
+	for row in ([]Row{{.Routine_Complete, named(id, "")}, {.Routine_Delete, named(id, "")}}) {
+		catalog.reads = 0
+		run(dir, row.op, row.config, route, &attempt)
+		testing.expectf(t, catalog.reads == 0, "%v: %d reads", row, catalog.reads)
+	}
 }

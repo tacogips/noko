@@ -38,6 +38,27 @@ Run :: struct {
 	a:        mem.Allocator,
 	gate:     nr.Gate,
 	files:    Files,
+	signals:  ^Signal_Scope, // lifetime: the caller's, outlives the invocation; nil arms its own
+}
+
+// The signal handlers of an invocation. The invocation that finds the scope
+// unarmed owns it: it arms, and alone disarms after its last path. A nested
+// invocation is lent the armed scope, because arming again would clear a stop
+// the owner has not acted on and disarming would drop the owner's handlers.
+@(private)
+Signal_Scope :: struct {
+	ctx:    rawptr, // lifetime: the caller's, as long as the scope
+	arm:    proc(ctx: rawptr) -> bool, // false leaves nothing installed
+	disarm: proc(ctx: rawptr),
+	armed:  bool,
+}
+
+@(private)
+native_signals :: proc() -> Signal_Scope {
+	return {
+		arm = proc(ctx: rawptr) -> bool {return fr.native_arm()},
+		disarm = proc(ctx: rawptr) {fr.native_disarm()},
+	}
 }
 
 // The calls on the staged source that can fail after something was acquired.
@@ -90,8 +111,8 @@ run :: proc(spelling: nr.Spelling, tail: []string, io: IO, hooks: Hooks, a: mem.
 }
 
 @(private)
-run_with :: proc(spelling: nr.Spelling, tail: []string, io: IO, hooks: Hooks, files: Files, a: mem.Allocator) -> int {
-	r := Run{io = io, hooks = hooks, spelling = spelling, a = a, files = files}
+run_with :: proc(spelling: nr.Spelling, tail: []string, io: IO, hooks: Hooks, files: Files, a: mem.Allocator, signals: ^Signal_Scope = nil) -> int {
+	r := Run{io = io, hooks = hooks, spelling = spelling, a = a, files = files, signals = signals}
 	req, rerr := new(nr.Request, a)
 	if rerr != nil {
 		return fail(&r, .Out_Of_Memory, "")
@@ -376,10 +397,19 @@ execute_prepared :: proc(r: ^Run, req: ^nr.Request, prepared: ^nr.Prepared) -> i
 		return fail(r, .Storage, "")
 	}
 	// Signals stay armed through completion, so a cancellation is never lost.
-	if !fr.native_arm() {
-		return fail(r, .Storage, "")
+	own := native_signals()
+	scope := r.signals if r.signals != nil else &own
+	owner := !scope.armed
+	if owner {
+		if !scope.arm(scope.ctx) {
+			return fail(r, .Storage, "")
+		}
+		scope.armed = true
 	}
-	defer fr.native_disarm()
+	defer if owner {
+		scope.disarm(scope.ctx)
+		scope.armed = false
+	}
 	scratch: Scratch
 	code: int
 	if scratch_stage(&scratch, prepared.source, r.files) {

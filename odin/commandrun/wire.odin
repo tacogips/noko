@@ -6,8 +6,10 @@ import "core:mem"
 // a payload.
 //
 //   guard to noko: 'H' HELLO once; 'O' 1 to 4096 stdout bytes; 'X' kind u8,
-//                  stage u8, code i32, once, last.
-//   noko to guard: 'R' request, once; 'T' with length 0, stop politely.
+//                  stage u8, code i32, once, last. A probe guard may also send
+//                  Timed_Out, None, 0 when it declines to start the program.
+//   noko to guard: 'R' request or 'P' probe request, once; 'T' with length 0,
+//                  stop politely.
 
 MAX_REQUEST :: 1 << 20
 MAX_ARGS    :: 192
@@ -19,6 +21,8 @@ FRAME_HEAD  :: 5
 FRAME_MAX   :: 4096
 END_SIZE    :: 6
 HELLO       :: "NOKOGRD1"
+// The bytes a probe request puts before the ordinary payload.
+PROBE_HEAD  :: 8
 
 // Request payload: u32 argc, argc strings, cwd, u32 envc, envc (name, value),
 // stdin. Every string is a u32 length and its bytes.
@@ -148,6 +152,16 @@ decode_request :: proc(src: []u8, a: mem.Allocator) -> (r: Request, ok: bool) {
 	return r, true
 }
 
+// A probe request payload: the deadline, a u64 little-endian in the guard's
+// monotonic milliseconds and never zero, then an ordinary request payload.
+decode_probe :: proc(src: []u8, a: mem.Allocator) -> (r: Request, deadline: u64, ok: bool) {
+	if len(src) < PROBE_HEAD {return}
+	deadline = u64(load_u32(src)) | u64(load_u32(src[4:])) << 32
+	if deadline == 0 {return {}, 0, false}
+	r, ok = decode_request(src[PROBE_HEAD:], a)
+	return
+}
+
 Frame :: struct {tag: u8, data: []u8}
 Frame_Status :: enum u8 {Need_More, Ready, Bad}
 
@@ -192,6 +206,16 @@ encode_end :: proc "contextless" (dst: ^[END_SIZE]u8, e: End) {
 	dst[0] = u8(e.kind)
 	dst[1] = u8(e.stage)
 	store_u32(dst[2:], u32(e.code))
+}
+
+// The end of a probe whose request was written whole: the guard may also have
+// declined to start it, which is exactly Timed_Out, None, 0. Every other payload
+// is checked like any end.
+decode_probe_end :: proc(src: []u8) -> (End, bool) {
+	if len(src) == END_SIZE && src[0] == u8(End_Kind.Timed_Out) && src[1] == u8(Spawn_Stage.None) && load_u32(src[2:]) == 0 {
+		return {kind = .Timed_Out}, true
+	}
+	return decode_end(src)
 }
 
 decode_end :: proc(src: []u8) -> (End, bool) {

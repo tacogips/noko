@@ -4,8 +4,9 @@ package runstore
 // a fixed stack buffer of the caller and carries nothing from call to call.
 FRAME_BLOCK :: 16
 
-// Frames of one call of a chain recheck that nothing samples between frames
-// (stream_darwin.odin): 34 KiB of the 64 KiB of working storage, design.md.
+// Frames of one call of a chain recheck or of a copy of a scanned prefix that
+// nothing samples between frames (stream_darwin.odin, stage_append_darwin.odin):
+// 34 KiB of the 64 KiB of working storage, design.md.
 RECHECK_BLOCK :: 2*FRAME_BLOCK
 
 @(private)

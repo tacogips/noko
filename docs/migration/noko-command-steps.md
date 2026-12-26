@@ -225,7 +225,12 @@ a payload.
 | Direction | Frame |
 |---|---|
 | guard to noko | `H` + `NOKOGRD1`, once, first. `O` + 1 to 4096 stdout bytes. `X` + kind u8, stage u8, code i32, once, last |
-| noko to guard | `R` + request, once. `T` with length 0: stop the command politely |
+| noko to guard | `R` + request, once, or `P` + probe request, once: a nonzero deadline (u64 little-endian, guard monotonic ms) and then the request. `T` with length 0: stop the command politely |
+
+A probe guard that reads a whole `P` but will not start the program (its deadline passed, or its
+clock was lost or went back) sends `X` with exactly `03 00 00 00 00 00`: `Timed_Out`, stage `None`,
+code 0. `run` admits that payload only after it wrote the complete `P`, and ends as `Timed_Out` once
+the guard is reaped. Anywhere else, and with any other stage or code, it is a bad frame.
 
 ```odin
 MAX_REQUEST :: 1 << 20
@@ -262,7 +267,9 @@ guard_step   :: proc "contextless" (p: Guard_Phase, e: Guard_Event) -> (Guard_Ph
 
 ```odin
 Run_Status :: enum u8 {Not_Launched, Ended, Cancelled, Lost}
-Limits     :: struct {timeout_ms, grace_ms, hello_ms: u64}
+// budget.left answers the milliseconds left, at least one, or false for good.
+Budget     :: struct {left: proc(ctx: rawptr) -> (ms: u64, ok: bool), ctx: rawptr}
+Limits     :: struct {timeout_ms, grace_ms, hello_ms: u64, budget: Budget}
 DEFAULT_GRACE_MS :: 2000
 DEFAULT_HELLO_MS :: 10000
 Cancel_Check :: #type proc(ctx: rawptr) -> bool
@@ -686,7 +693,10 @@ python -B tests/command_steps/mutations.py "$work/mutations"
 
 `names.py PACKAGE COUNT` prints the comma-separated `package.test` names from a literal table and
 fails unless the table has `COUNT` rows. `check.py` prints `command_steps MODE: N checks, 0 failures`
-and exits 1 on any failure. In `process` mode it accepts both command shapes: the driver takes the
+and exits 1 on any failure. The counted test runs of this task and of the single-node,
+container, state, workflow-call and step-combination tasks pass their whole log to
+`names.py finished COUNT`, which accepts exactly one completion record of `COUNT` successful
+tests; this replaces the `grep` shown above. In `process` mode it accepts both command shapes: the driver takes the
 verb first, noko takes `workflow` first; the cut cases run only with the driver.
 
 ## 12. Files

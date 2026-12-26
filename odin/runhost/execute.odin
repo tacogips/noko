@@ -5,6 +5,7 @@ package runhost
 // operation. Cleanup drains workers, closes the owner with its token,
 // restores signals and releases every allocation exactly once.
 
+import crun "../containerrun"
 import fr "../flowrun"
 import ms "../modelswitch"
 import rc "../recovery"
@@ -84,6 +85,10 @@ Session :: struct {
 	// A fresh root armed its signals before admission, so a stop reaches the
 	// engine probes of the root and of every callee (call_probe_open).
 	stops_probes: bool,
+	// What the engine probes of the root's and the callees' admission share.
+	// lifetime: a local of execute, set only while those checks run; nil gives
+	// each probe list an allowance of its own.
+	probes:       ^crun.Allowance,
 	force_cancel: bool,
 	// In-place model selection (opted-in runs only; see model.odin).
 	model_on:    bool,
@@ -702,7 +707,12 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		if !arm_signals(s, out) {return}
 		s.stops_probes = true
 	}
-	if !step_preflight(s, out, true) || !calls_preflight(s, out) {
+	// The engine probes of the root and of every callee share one allowance.
+	allowance := crun.Allowance{now = s.platform.raw_now, ctx = s.platform.ctx}
+	s.probes = &allowance
+	checked := step_preflight(s, out, true) && calls_preflight(s, out)
+	s.probes = nil
+	if !checked {
 		return
 	}
 	// The grant is sealed here once, before the first directory, so no crash can

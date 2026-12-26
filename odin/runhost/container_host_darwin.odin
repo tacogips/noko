@@ -324,7 +324,7 @@ container_preflight :: proc(s: ^Session, out: ^Report, images: bool) -> bool {
 	// lifetime: ctx belongs to the caller of execute, which outlives the probes.
 	stop := crun.Stop{ctx = s.platform.ctx}
 	if s.calls.frame != nil || s.stops_probes {stop.stopped = s.platform.signalled}
-	if at, r := crun.probe_images(guard, probes[:n], stop, s.a, s.platform.containers.command); r != .None {
+	if at, r := crun.probe_images(guard, probes[:n], stop, s.a, s.platform.containers.command, s.probes); r != .None {
 		if r == .Cancelled {
 			report_error(out, "cancelled")
 			return false

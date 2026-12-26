@@ -172,6 +172,10 @@ def replay_phases(scratch, command):
                all(Path(name).parent == directory for directory, files in zip(directories, replays) for name in files),
                "replay, %s: replayed %r" % (what, replays))
         edited = (work / "logs" / "m1-edited.log").read_text()
+        given = ["replay trace: %s/t_%d.itf.json" % (directories[0], n) for n in range(counts[0])]
+        unedited = (work / "logs" / "m1-unedited.log").read_text().splitlines()
+        expect([line for line in unedited if line.startswith("replay trace: ")] == given,
+               "replay, %s: the submitted paths of the unedited phase" % what)
         expect(edited.startswith("replay exit 1\n" if counts[1] else "synthetic status 1\n"),
                "replay, %s: the edited log %r" % (what, edited[:80]))
 
@@ -218,6 +222,23 @@ def replay_transcripts(runner, check, field, scratch):
         ("another field", 2, 1, lambda d: raven_difference(d, other), False, False),
         ("a decode error", 2, 1, malformed, False, False),
         ("a trace of another phase", 2, 1, lambda d: raven_difference("/elsewhere", field), False, False),
+        ("an unsubmitted sibling", 2, 1, lambda d: differs(d).replace("t_0.itf", "other.itf"), False, False),
+        ("a field of another failure", 2, 1,
+         lambda d: raven_difference(d, other) + differs(d).replace("t_0.itf", "t_1.itf"), False, False),
+        ("the field after the footer", 2, 1,
+         lambda d: raven_difference(d, other) + "  field %s: expected 5 actual 0\n" % field, False, False),
+        ("the field just before the footer", 2, 1,
+         lambda d: raven_difference(d, other).replace(
+             "  replay:", "  field %s: expected 5 actual 0\n  replay:" % field), False, True),
+        ("two reports", 2, 1, lambda d: differs(d) * 2, False, False),
+        ("a split report", 2, 1,
+         lambda d: differs(d).replace("  field %s:" % field, "note\n  field %s:" % field), False, False),
+        ("a cut report", 2, 1, lambda d: differs(d).split("  replay:")[0], False, False),
+        ("a success after the difference", 2, 1, lambda d: differs(d) + clean(d), False, False),
+        ("a success beside a failure", 2, 0, lambda d: differs(d) + clean(d), False, False),
+        ("a forged input line", 2, 1,
+         lambda d: "replay trace: %s/other.itf.json\n" % d + differs(d).replace("t_0.itf", "other.itf"),
+         False, False),
         ("a usage error", 2, 2, lambda d: "usage: replay-bin TRACE... field %s\n" % field, False, False),
         ("a signal", 2, -6, differs, False, False),
         ("no trace written", 0, 1, differs, False, False),
@@ -242,6 +263,34 @@ def replay_transcripts(runner, check, field, scratch):
             runner.sh = real
         judged = (runner.accepted(check, *got), runner.rejected(check, *got, field))
         expect(judged == (green, red), "%s replay, %s: %r" % (check.driver, what, judged))
+    spaced_replay(runner, check, field, scratch / "a spaced checkout")
+
+
+def spaced_replay(runner, check, field, scratch):
+    """A submitted path with a space, of the file name a named quint run writes,
+    still binds its failure."""
+    scratch.mkdir(parents=True)
+    real = runner.sh
+    for name, caught in (("stop_run.itf.json", True), ("stop run.itf.json", False)):
+        def fake(argv, cwd, env=None, name=name, caught=caught):
+            if argv[:2] == ["odin", "build"]:
+                return 0, ""
+            if argv[0] == "quint":
+                at = next(i for i, a in enumerate(argv) if a.startswith("--out-itf"))
+                pattern = argv[at].split("=", 1)[1] if "=" in argv[at] else argv[at + 1]
+                (Path(pattern).parent / "stop_run.itf.json").write_text("{}")
+                return 0, ""
+            directory = Path(argv[1]).parent
+            return 1, raven_difference(directory, field).replace("t_0.itf.json", name)
+
+        runner.sh = fake
+        try:
+            code, out = check(scratch)
+        finally:
+            runner.sh = real
+        expect(runner.rejected(check, code, out, field) is caught and
+               ("replay trace: " in out and "a spaced checkout" in out),
+               "%s replay, spaced %r: %r" % (check.driver, name, out[:300]))
 
 
 def ordered_edits(scratch, command):
@@ -375,6 +424,111 @@ def command_verdicts(scratch):
         got = command.run_controls(work, [("evidence", "f", "old", "new", judged("unit", (1, reason)), reason)], stage)
     expect(len(got) == 1 and "no saved evidence" in got[0], "unwritable: %r" % got)
     expect(not (work / "logs" / "m1-edited.log").exists(), "unwritable: the edit still ran")
+
+
+def retained_commands(scratch):
+    """Every command of a phase is kept with its status, apart from the judged
+    output, for two controls that run side by side. A timeout earns nothing,
+    also after it printed the reason."""
+    command = load("command_evidence_controls", "tests/command_steps/mutations.py")
+
+    def stage(work, name):
+        copy = work / name
+        copy.mkdir(parents=True)
+        (copy / "f").write_text("old\n")
+        return copy
+
+    def check(copy):
+        for tool in ("build", "generator"):
+            code, _ = command.sh([tool, copy.name, (copy / "f").read_text().strip()], copy)
+            if code != 0:
+                return code, "BUILD FAILED"
+        return command.sh(["runner", copy.name, (copy / "f").read_text().strip()], copy)
+
+    check.unit_verdict = True
+    meet = threading.Barrier(2, timeout=60)
+
+    def fake(argv, **keywords):
+        tool, control, state = argv
+        if tool == "build":
+            meet.wait()
+        text = "%s of %s %s" % (tool, control, state)
+        code = 1 if tool == "runner" and state == "new" else 0
+        return SimpleNamespace(returncode=code, stdout=text + (" reason\n" if code else "\n"),
+                               stderr="stderr " + text + "\n")
+
+    def timing_out(argv, **keywords):
+        tool, control, state = argv
+        if tool == "runner" and state == hangs:
+            raise subprocess.TimeoutExpired(argv, 7, output=b"reason before the end\n", stderr=None)
+        return SimpleNamespace(returncode=0, stdout=tool + "\n", stderr="")
+
+    real = command.subprocess
+    try:
+        command.subprocess = SimpleNamespace(run=fake, TimeoutExpired=subprocess.TimeoutExpired)
+        work = scratch / "pair"
+        with contextlib.redirect_stdout(io.StringIO()):
+            got = command.run_controls(work, [(name, "f", "old", "new", check, "reason")
+                                              for name in ("one", "two")], stage)
+        expect(not got, "retained commands: %r" % got)
+        for index in (1, 2):
+            for phase, state_of, status in (("unedited", "old", 0), ("edited", "new", 1)):
+                kept = (work / "logs" / ("m%d-%s.commands.log" % (index, phase))).read_text()
+                for tool in ("build", "generator", "runner"):
+                    text = "%s of m%d %s" % (tool, index, state_of)
+                    expect(kept.count("\n" + text) == 1 and "stderr " + text in kept,
+                           "retained commands, m%d %s: %s" % (index, phase, tool))
+                expect(kept.count("command: ") == 3 and
+                       "command: runner m%d %s\nstatus: %d\n" % (index, state_of, status) in kept and
+                       "of m%d " % (3 - index) not in kept, "retained commands, m%d %s: %r" % (index, phase, kept))
+                judged = (work / "logs" / ("m%d-%s.log" % (index, phase))).read_text()
+                expect("build of" not in judged and "generator of" not in judged,
+                       "retained commands, m%d %s: auxiliary output is judged" % (index, phase))
+
+        for hangs, edited_ran in (("old", False), ("new", True)):
+            command.subprocess = SimpleNamespace(run=timing_out, TimeoutExpired=subprocess.TimeoutExpired)
+            work = scratch / ("timeout-" + hangs)
+            with contextlib.redirect_stdout(io.StringIO()):
+                got = command.run_controls(work, [("hang", "f", "old", "new", check, "reason")], stage)
+            phase = "edited" if edited_ran else "unedited"
+            expect(len(got) == 1 and "timed out" in got[0], "timeout in %s: %r" % (phase, got))
+            expect((work / "logs" / "m1-edited.log").exists() == edited_ran, "timeout in %s: the edit" % phase)
+            judged = (work / "logs" / ("m1-%s.log" % phase)).read_text()
+            expect(judged == "timed out after 7 seconds, incomplete, no status\nreason before the end\n",
+                   "timeout in %s: %r" % (phase, judged))
+            kept = (work / "logs" / ("m1-%s.commands.log" % phase)).read_text()
+            expect("status: timed out, output incomplete\nreason before the end" in kept,
+                   "timeout in %s: the command %r" % (phase, kept))
+    finally:
+        command.subprocess = real
+
+
+def completion_reader():
+    """The one reader of the counted test runs: one whole coloured record of the
+    expected count among diagnostics, and nothing else."""
+    names = load("command_names", "tests/command_steps/names.py")
+    green = "\x1b[32msuccessful.\x1b[0m"
+    one = "Finished 1 test in 2.5ms. The test was " + green
+    three = "Finished 3 tests in 1.2s. All tests were " + green
+    noise = "[INFO ] --- starting\n%s\nshutting down\n"
+    rows = [
+        ("one", 1, noise % one, True),
+        ("three", 3, noise % three, True),
+        ("missing", 3, "no tests ran\n", False),
+        ("empty", 3, "", False),
+        ("twice", 3, noise % (three + "\n" + three), False),
+        ("two counts", 3, noise % (three + "\n" + three.replace("3 tests", "2 tests")), False),
+        ("another count", 2, noise % three, False),
+        ("a longer count", 3, noise % three.replace("3 tests", "13 tests"), False),
+        ("quoted", 3, noise % ('expected "%s"' % three), False),
+        ("cut after the count", 3, noise % "Finished 3 tests in 1ms.", False),
+        ("cut inside", 3, noise % (three + "\nFinished 3 te"), False),
+        ("a failure", 3, noise % "Finished 3 tests in 1ms. 1 test failed.", False),
+        ("tests left undone", 3, noise % three.replace("s. All", "s. 1 test was left undone. All"), False),
+        ("a wrong number of nouns", 1, noise % one.replace("1 test ", "1 tests "), False),
+    ]
+    for what, count, text, want in rows:
+        expect(names.completed(text, count) is want, "completion record, %s: not %r" % (what, want))
 
 
 # Each suite whose controls share the command runner, and the folder its task
@@ -2642,6 +2796,8 @@ def main():
     builds(scratch / "builds")
     staged_import(scratch / "stages")
     command_verdicts(scratch / "verdicts")
+    retained_commands(scratch / "commands")
+    completion_reader()
     retained_evidence(scratch / "evidence")
     suite_adapters(scratch / "adapters")
     cleanup()

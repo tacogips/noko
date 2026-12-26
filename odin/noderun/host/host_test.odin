@@ -6,6 +6,7 @@ package host
 
 import nr ".."
 import fr "../../flowrun"
+import runhost "../../runhost"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
@@ -413,12 +414,40 @@ Nest :: struct {
 	replaced:   bool,
 	calls:      int,
 	inner_code: int,
+	signals:    ^Signal_Scope, // lifetime: the test frame, shared by the pair
+	after_inner: Fake_Signals, // the handlers as the inner invocation left them
+}
+
+// Signal handlers as the native ones behave: arming and disarming both forget a
+// stop.
+@(private = "file")
+Fake_Signals :: struct {
+	arms, disarms:   int,
+	pending, refuse: bool,
+}
+
+@(private = "file")
+fake_signals :: proc(f: ^Fake_Signals) -> Signal_Scope {
+	return {
+		ctx = f,
+		arm = proc(ctx: rawptr) -> bool {
+			f := (^Fake_Signals)(ctx)
+			f.arms += 1
+			f.pending = false
+			return !f.refuse
+		},
+		disarm = proc(ctx: rawptr) {
+			f := (^Fake_Signals)(ctx)
+			f.disarms += 1
+			f.pending = false
+		},
+	}
 }
 
 @(private = "file")
 nest_run :: proc(n: ^Nest) -> int {
 	tail := []string{"pass", "--variables", n.variables}
-	return run_with(.Rrun, tail, {&n.seen, record}, {ctx = n, fixed_id = n.id, after_execute = nest_after}, native_files(), context.allocator)
+	return run_with(.Rrun, tail, {&n.seen, record}, {ctx = n, fixed_id = n.id, after_execute = nest_after}, native_files(), context.allocator, n.signals)
 }
 
 @(private = "file")
@@ -426,7 +455,11 @@ nest_after :: proc(ctx: rawptr) {
 	n := (^Nest)(ctx)
 	n.calls += 1
 	if n.inner != nil {
+		// A stop the outer invocation has seen and not yet acted on.
+		f := (^Fake_Signals)(n.signals.ctx)
+		f.pending = true
 		n.inner_code = nest_run(n.inner)
+		n.after_inner = f^
 	}
 	if !n.replace {
 		return
@@ -455,11 +488,23 @@ nested_invocations_keep_their_own_barrier :: proc(t: ^testing.T) {
 @(private = "file")
 nested_barriers :: proc(ctx: rawptr) {
 	t := (^testing.T)(ctx)
+	// A hook of the process-wide form, installed around the pair. Both supply
+	// their own, so it is never theirs to run.
+	prior, prior_ctx := runhost.standalone_after_execute, runhost.standalone_after_execute_ctx
+	defer {
+		runhost.standalone_after_execute = prior
+		runhost.standalone_after_execute_ctx = prior_ctx
+	}
+	process_wide := 0
+	runhost.standalone_after_execute = proc(ctx: rawptr) {(^int)(ctx)^ += 1}
+	runhost.standalone_after_execute_ctx = &process_wide // lifetime: this call, restored above
 	// Which of the pair replaces its receipt late. The other one still exports.
 	for outer_replaces in ([?]bool{false, true}) {
 		first: u64 = 101 if !outer_replaces else 303
-		inner := Nest{id = first + 1, variables = `{"k":"inner"}`, replace = !outer_replaces}
-		outer := Nest{id = first, variables = `{"k":"outer"}`, replace = outer_replaces, inner = &inner}
+		handlers: Fake_Signals
+		scope := fake_signals(&handlers)
+		inner := Nest{id = first + 1, variables = `{"k":"inner"}`, replace = !outer_replaces, signals = &scope}
+		outer := Nest{id = first, variables = `{"k":"outer"}`, replace = outer_replaces, inner = &inner, signals = &scope}
 		defer {
 			delete(inner.seen.out)
 			delete(inner.seen.err)
@@ -469,6 +514,14 @@ nested_barriers :: proc(ctx: rawptr) {
 		code := nest_run(&outer)
 		testing.expect_value(t, outer.calls, 1)
 		testing.expect_value(t, inner.calls, 1)
+		// Only the owner arms and disarms, also when the inner one is refused.
+		testing.expect(t, outer.after_inner.pending, "the nested invocation cleared the pending stop")
+		testing.expect_value(t, outer.after_inner.arms, 1)
+		testing.expect_value(t, outer.after_inner.disarms, 0)
+		testing.expect_value(t, handlers.arms, 1)
+		testing.expect_value(t, handlers.disarms, 1)
+		testing.expect(t, !scope.armed)
+		testing.expect_value(t, process_wide, 0)
 		refused, exported := &inner, &outer
 		refused_code, exported_code := outer.inner_code, code
 		if outer_replaces {
@@ -480,5 +533,34 @@ nested_barriers :: proc(ctx: rawptr) {
 		testing.expect_value(t, len(refused.seen.out), 0)
 		testing.expect_value(t, exported_code, 0)
 		testing.expect_value(t, string(exported.seen.out[:]), "{\"k\":\"outer\"}\n" if exported == &outer else "{\"k\":\"inner\"}\n")
+	}
+	borrowed_and_refused_scopes(t)
+}
+
+// A borrowed scope is left armed by an invocation that fails, and an owner whose
+// arming fails does no work.
+@(private = "file")
+borrowed_and_refused_scopes :: proc(t: ^testing.T) {
+	Row :: struct {borrowed: bool, opens: int}
+	for row in ([?]Row{{borrowed = true, opens = 1}, {borrowed = false, opens = 0}}) {
+		handlers := Fake_Signals{refuse = !row.borrowed, pending = row.borrowed}
+		scope := fake_signals(&handlers)
+		scope.armed = row.borrowed
+		f := Fault{open_taken = true}
+		defer {
+			delete(f.out)
+			delete(f.err)
+		}
+		tail := []string{"pass", "--variables", `{"k":1}`}
+		code := run_with(.Rrun, tail, {&f, record}, {ctx = &f, admitted = launched}, fault_files(&f), context.allocator, &scope)
+		testing.expect_value(t, code, nr.exit_code(.Storage))
+		testing.expect_value(t, f.opens, row.opens)
+		testing.expect_value(t, f.launches, 0)
+		testing.expect_value(t, handlers.arms, 0 if row.borrowed else 1)
+		testing.expect_value(t, handlers.disarms, 0)
+		testing.expect_value(t, handlers.pending, row.borrowed)
+		testing.expect_value(t, scope.armed, row.borrowed)
+		// The refused open left a file another writer owns; the fixture removes
+		// its private tree.
 	}
 }

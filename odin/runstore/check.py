@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,8 +24,33 @@ DIRECTED = {
 }
 
 
+def statfs_binding(source):
+    """True when arm64 binds the plain fstatfs, every other target the 64-bit
+    inode symbol, and nothing else in `source` binds either."""
+    choice = re.search(r"^when ODIN_ARCH == \.arm64 \{\n(.*?)^\} else \{\n(.*?)^\}", source, re.M | re.S)
+    symbol = re.compile(r'link_name="(fstatfs[^"]*)"')
+    return (choice is not None and symbol.findall(choice[1]) == ["fstatfs"] and
+            symbol.findall(choice[2]) == ["fstatfs$INODE64"] and len(symbol.findall(source)) == 2)
+
+
+def statfs_controls():
+    """The binding, and that the guard refuses the unconditional symbol and the
+    swapped choice."""
+    source = (PACKAGE / "io_darwin.odin").read_text()
+    if not statfs_binding(source):
+        raise ValueError("the fstatfs symbol is not chosen by target")
+    unconditional = re.sub(r"^when ODIN_ARCH == \.arm64 \{\n.*?^\} else \{\n.*?^\}",
+                           'foreign libc {\n @(link_name="fstatfs") io_fstatfs :: proc "c" () ---\n}',
+                           source, flags=re.M | re.S)
+    swapped = source.replace("ODIN_ARCH == .arm64", "ODIN_ARCH != .arm64")
+    for what, control in (("unconditional", unconditional), ("swapped", swapped)):
+        if control == source or statfs_binding(control):
+            raise ValueError("the %s fstatfs binding passes" % what)
+
+
 def main():
     os.chdir(ROOT)
+    statfs_controls()
     evidence = Path(tempfile.mkdtemp(prefix="runstore-check.", dir=ROOT / ".raven"))
     print(evidence, flush=True)
     scratch = active_run()

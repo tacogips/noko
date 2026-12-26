@@ -40,6 +40,49 @@ Stop :: struct {stopped: cr.Cancel_Check, ctx: rawptr}
 // One engine and image a start needs. id is filled by probe_images.
 Probe :: struct {engine: Engine, image: string, id: [IMAGE_ID_BYTES]u8}
 
+// The time the engine probes of one admission share: PROBE_MS once, counted
+// from the first of them. The zero value has not started and reads the native
+// monotonic clock. A lost or reversed clock and an expiry spend it for good.
+// lifetime: ctx is the caller's and outlives the probes.
+Allowance :: struct {
+	now:            proc(ctx: rawptr) -> u64, // monotonic ms, zero when unread; nil is native
+	ctx:            rawptr,
+	last, deadline: u64,
+	started, spent: bool,
+}
+
+@(private)
+monotonic_ms :: proc() -> u64 {
+	ts: posix.timespec
+	if posix.clock_gettime(.MONOTONIC, &ts) != .OK || ts.tv_sec < 0 || ts.tv_nsec < 0 {return 0}
+	seconds := u64(ts.tv_sec)
+	if seconds > max(u64) / 1000 - 1 {return 0}
+	return seconds * 1000 + u64(ts.tv_nsec) / 1_000_000
+}
+
+// The milliseconds left, at least one, or false once nothing is.
+@(private)
+allowance_left :: proc(a: ^Allowance) -> (left: u64, ok: bool) {
+	if a.spent {return 0, false}
+	now := monotonic_ms() if a.now == nil else a.now(a.ctx)
+	if !a.started && now != 0 && now <= max(u64) - PROBE_MS {
+		a.started, a.last, a.deadline = true, now, now + PROBE_MS
+	}
+	if !a.started || now < a.last || now >= a.deadline {
+		a.spent = true
+		return 0, false
+	}
+	a.last = now
+	return a.deadline - now, true
+}
+
+// The runner's view of an allowance.
+// lifetime: ctx is the ^Allowance that ask lends for one command.
+@(private)
+allowance_budget :: proc(ctx: rawptr) -> (u64, bool) {
+	return allowance_left((^Allowance)(ctx))
+}
+
 // commandrun.run, or a test's fake of it.
 Command :: #type proc(guard: string, r: cr.Request, l: cr.Limits, cancelled: cr.Cancel_Check, ctx: rawptr, out: ^cr.Capture, a: mem.Allocator) -> (cr.End, cr.Run_Status)
 
@@ -158,40 +201,55 @@ check_storage :: proc(path: string) -> Reason {
 }
 
 @(private)
-Ask :: enum u8 {Failed, Ran, Cancelled}
+Ask :: enum u8 {Failed, Ran, Cancelled, Spent}
 
 // One engine command with an empty environment. Ran only when the client ended
 // on its own and its whole output was kept. Cancelled only when the stop was
 // seen and nothing is left behind: a stop whose guard could not be reaped is
-// Failed, as any lost command.
+// Failed, as any lost command. With an allowance the greeting and the command
+// get no more than is left of it, and the runner asks it again before every
+// request byte and before its guard forks: nothing is launched when it is spent, and an
+// answer that arrives at or after its end, or that it cut off, is Spent.
 @(private)
-ask :: proc(command: Command, guard: string, argv: []string, timeout_ms: u64, out: ^cr.Capture, stop: Stop, a: mem.Allocator) -> (code: i32, asked: Ask) {
+ask :: proc(command: Command, guard: string, argv: []string, timeout_ms: u64, out: ^cr.Capture, stop: Stop, a: mem.Allocator, allowance: ^Allowance = nil) -> (code: i32, asked: Ask) {
 	if stop_requested(stop) {return 0, .Cancelled}
 	limits := cr.Limits{timeout_ms = timeout_ms, grace_ms = cr.DEFAULT_GRACE_MS, hello_ms = cr.DEFAULT_HELLO_MS}
+	if allowance != nil {
+		left, ok := allowance_left(allowance)
+		if !ok {return 0, .Spent}
+		limits.timeout_ms, limits.hello_ms = min(limits.timeout_ms, left), min(limits.hello_ms, left)
+		limits.budget = {left = allowance_budget, ctx = allowance}
+	}
 	end, status := command(guard, {argv = argv, cwd = "/"}, limits, stop.stopped, stop.ctx, out, a)
 	if status == .Cancelled {return 0, .Cancelled}
+	if allowance != nil {
+		_, ok := allowance_left(allowance)
+		if !ok || status == .Ended && end.kind == .Timed_Out {return 0, .Spent}
+	}
 	if status != .Ended || end.kind != .Exited || out.total != u64(out.n) || out.n > ANSWER_BYTES {return 0, .Failed}
 	return end.code, .Ran
 }
 
 @(private)
-check_engine :: proc(command: Command, guard: string, e: Engine, stop: Stop, a: mem.Allocator) -> Reason {
+check_engine :: proc(command: Command, guard: string, e: Engine, stop: Stop, a: mem.Allocator, allowance: ^Allowance) -> Reason {
 	client: Client
 	if !build_info(&client, e) {return .Engine_Unavailable}
 	capture: cr.Capture
-	code, asked := ask(command, guard, client.argv[:client.argc], PROBE_MS, &capture, stop, a)
+	code, asked := ask(command, guard, client.argv[:client.argc], PROBE_MS, &capture, stop, a, allowance)
 	if asked == .Cancelled {return .Cancelled}
 	if asked != .Ran || code != 0 {return .Engine_Unavailable}
 	return .None if parse_info(string(capture.data[:capture.n])) else .Engine_Limits
 }
 
 @(private)
-image_identity :: proc(command: Command, guard: string, e: Engine, image: string, dst: ^[IMAGE_ID_BYTES]u8, stop: Stop, a: mem.Allocator) -> Reason {
+image_identity :: proc(command: Command, guard: string, e: Engine, image: string, dst: ^[IMAGE_ID_BYTES]u8, stop: Stop, a: mem.Allocator, allowance: ^Allowance) -> Reason {
 	client: Client
 	if !build_image(&client, e, image) {return .Image_Missing}
 	capture: cr.Capture
-	code, asked := ask(command, guard, client.argv[:client.argc], PROBE_MS, &capture, stop, a)
+	code, asked := ask(command, guard, client.argv[:client.argc], PROBE_MS, &capture, stop, a, allowance)
 	if asked == .Cancelled {return .Cancelled}
+	// Out of time says nothing about the image.
+	if asked == .Spent {return .Engine_Unavailable}
 	if asked != .Ran || code != 0 {return .Image_Missing}
 	id, ok := parse_image(string(capture.data[:capture.n]))
 	if !ok {return .Image_Unsupported}
@@ -202,20 +260,25 @@ image_identity :: proc(command: Command, guard: string, e: Engine, image: string
 // Every check of the engines before a start: each runner's limits once, then
 // the identity of each image of a runner once. reason is None only when all
 // passed and no stop was seen; at names the probe that was refused.
-// command replaces the process runner in a test; nil runs the engine.
-probe_images :: proc(guard: string, probes: []Probe, stop: Stop, a: mem.Allocator, command: Command = nil) -> (at: int, reason: Reason) {
-	return probe_with(cr.run if command == nil else command, guard, probes, stop, a)
+// command replaces the process runner in a test; nil runs the engine. All the
+// probes share allowance, which a caller passes to several lists of one
+// admission; nil gives this list one of its own.
+// lifetime: allowance is the caller's and is borrowed until this returns.
+probe_images :: proc(guard: string, probes: []Probe, stop: Stop, a: mem.Allocator, command: Command = nil, allowance: ^Allowance = nil) -> (at: int, reason: Reason) {
+	return probe_with(cr.run if command == nil else command, guard, probes, stop, a, allowance)
 }
 
 @(private)
-probe_with :: proc(command: Command, guard: string, probes: []Probe, stop: Stop, a: mem.Allocator) -> (at: int, reason: Reason) {
+probe_with :: proc(command: Command, guard: string, probes: []Probe, stop: Stop, a: mem.Allocator, allowance: ^Allowance = nil) -> (at: int, reason: Reason) {
+	own: Allowance
+	shared := allowance if allowance != nil else &own
 	for probe, i in probes {
 		seen := false
 		for earlier in probes[:i] {
 			if earlier.engine.runner == probe.engine.runner {seen = true; break}
 		}
 		if seen {continue}
-		if r := check_engine(command, guard, probe.engine, stop, a); r != .None {return i, r}
+		if r := check_engine(command, guard, probe.engine, stop, a, shared); r != .None {return i, r}
 	}
 	for &probe, i in probes {
 		source := -1
@@ -226,7 +289,7 @@ probe_with :: proc(command: Command, guard: string, probes: []Probe, stop: Stop,
 			probe.id = probes[source].id
 			continue
 		}
-		if r := image_identity(command, guard, probe.engine, probe.image, &probe.id, stop, a); r != .None {return i, r}
+		if r := image_identity(command, guard, probe.engine, probe.image, &probe.id, stop, a, shared); r != .None {return i, r}
 	}
 	// A stop during the last probe admits nothing either.
 	if len(probes) > 0 && stop_requested(stop) {return len(probes) - 1, .Cancelled}

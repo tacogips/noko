@@ -3020,11 +3020,11 @@ chmod 700 "$NR_FIXTURE"
 for mode in $check_modes; do
   flags="-vet -o:$mode -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1"
   odin test odin/noderun $flags -out:"$d/noderun-$mode" > "$d/noderun-$mode.log" 2>&1 || { cat "$d/noderun-$mode.log"; exit 1; }
-  grep -q "Finished 8 tests" "$d/noderun-$mode.log"
+  python -B tests/command_steps/names.py finished 8 < "$d/noderun-$mode.log"
   odin test odin/noderun/host $flags -out:"$d/host-$mode" > "$d/host-$mode.log" 2>&1 || { cat "$d/host-$mode.log"; exit 1; }
-  grep -q "Finished 3 tests" "$d/host-$mode.log"
+  python -B tests/command_steps/names.py finished 3 < "$d/host-$mode.log"
   odin test tests/single_node_execution/native $flags -out:"$d/native-$mode" > "$d/native-$mode.log" 2>&1 || { cat "$d/native-$mode.log"; exit 1; }
-  grep -q "Finished 2 tests" "$d/native-$mode.log"
+  python -B tests/command_steps/names.py finished 2 < "$d/native-$mode.log"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,noderun,host -o:"$mode" -out:"$d/noko-$mode"
   python -B tests/single_node_execution/check.py "$d/noko-$mode" "$d/cli-$mode"
 done
@@ -6100,7 +6100,7 @@ for mode in $check_modes; do
     names=$(python -B tests/command_steps/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build tests/command_steps/consumer -vet -vet-packages:main,commandrun -o:"$mode" -out:"$work/$mode/consumer"
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,commandrun -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
@@ -6251,14 +6251,14 @@ for mode in $check_modes; do
   for suite in commandrun containerrun containercli flowplan flowplan/local noderun; do
     odin test "odin/$suite" $opts -o:"$mode" -out:"$work/$mode/$(echo "$suite" | tr / -)-tests"
   done
-  for row in flowcore:1 runhost:5; do
+  for row in flowcore:1 runhost:6; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$work/$mode/$package.XXXXXXXX")
     mkdir "$fixture/.raven"
     names=$(python -B tests/container_steps/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build tests/container_steps/consumer -vet -vet-packages:main,containerrun -o:"$mode" -out:"$work/$mode/consumer"
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,containerrun -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
@@ -6746,7 +6746,7 @@ for mode in $check_modes; do
     names=$(python -B tests/state_steps/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build tests/state_steps/consumer -vet -vet-packages:main,statestep -o:"$mode" -out:"$work/$mode/consumer"
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,statestep,statestephost -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
@@ -6907,7 +6907,7 @@ for mode in $check_modes; do
     names=$(python -B tests/workflow_calls/names.py "$package" "$count")
     out=$(cd "$fixture" && odin test "$here/odin/$package" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests?"
+    printf '%s\n' "$out" | python -B tests/command_steps/names.py finished "$count"
   done
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,workflowcall,flowrun -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
 done
@@ -6957,7 +6957,7 @@ for mode in $check_modes; do
   names=$(python -B tests/step_combinations/names.py runhost 9)
   out=$(cd "$fixture" && odin test "$here/odin/runhost" $opts -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$work/$mode/runhost-tests" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
-  echo "$out" | grep -Eq "Finished 9 tests?"
+  printf '%s\n' "$out" | python -B tests/command_steps/names.py finished 9
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,stepgrant,workflowcall,flowrun -o:"$mode" -define:RUNHOST_DRIVER=true -define:GITSTEP_LOCAL_REMOTES=true -out:"$work/$mode/driver"
 done
 .raven/raven lean prove odin/stepgrant/proofs/StepGrant.lean
