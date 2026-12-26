@@ -502,12 +502,23 @@ def isolation(binary, singleton, sid):
         check(status != 200 or "errors" in body, f"{name}: HTTP 200 without errors")
         check(code in (0, 1), f"{name}: exit {code}")
         check(tree(singleton) == before, f"{name}: the store changed")
-    # A credential minted for one host never opens another.
-    host_a = Host(binary, singleton, sid, "family", token())
-    if check(host_a.port is not None, f"foreign credential: no announced URL {host_a.line!r}"):
-        reply = host_a.post(good, token=token())
-        check(parse(reply)[0] == 401, f"foreign credential accepted: {host_a.failed}")
-    host_a.finish()
+    foreign_credential(binary, singleton, sid)
+
+
+def foreign_credential(binary, singleton, sid):
+    """A credential minted for one host never opens another: a whole 401 reply
+    and a host that then ends cleanly. Neither credential reaches a message."""
+    host = Host(binary, singleton, sid, "family", token())
+    if not check(host.port is not None, f"foreign credential: no announced URL: {host.failure}"):
+        host.finish()
+        return
+    foreign = token()
+    reply = host.post(QUERIES["family"], token=foreign)
+    code, rest, err = host.finish()
+    status, body = parse(reply)
+    LEAKS.append((foreign, host.line + rest + err + body))
+    check(host.failed is None and status == 401 and code == 0,
+          f"foreign credential not refused cleanly: status {status}, exit {code}, {host.failed}")
 
 
 def discovery(binary):

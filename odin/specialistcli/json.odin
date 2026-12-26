@@ -27,35 +27,54 @@ quoted_len :: proc(text: string) -> int {
 }
 
 write_string :: proc(b: ^strings.Builder, text: string) {
+	put_quoted(b, text)
+}
+
+// The checked writers report a refused growth and a short write. Every result
+// built here stops at the first one.
+@(private)
+put_byte :: proc(b: ^strings.Builder, c: u8) -> bool {
+	n, err := strings.write_byte(b, c)
+	return err == nil && n == 1
+}
+
+@(private)
+put_string :: proc(b: ^strings.Builder, text: string) -> bool {
+	n, err := strings.write_string(b, text)
+	return err == nil && n == len(text)
+}
+
+@(private)
+put_quoted :: proc(b: ^strings.Builder, text: string) -> bool {
 	digits := "0123456789abcdef"
-	strings.write_byte(b, '"')
+	put_byte(b, '"') or_return
 	for i in 0 ..< len(text) {
 		c := text[i]
 		switch c {
 		case '"', '\\':
-			strings.write_byte(b, '\\')
-			strings.write_byte(b, c)
+			put_byte(b, '\\') or_return
+			put_byte(b, c) or_return
 		case '\b':
-			strings.write_string(b, `\b`)
+			put_string(b, `\b`) or_return
 		case '\f':
-			strings.write_string(b, `\f`)
+			put_string(b, `\f`) or_return
 		case '\n':
-			strings.write_string(b, `\n`)
+			put_string(b, `\n`) or_return
 		case '\r':
-			strings.write_string(b, `\r`)
+			put_string(b, `\r`) or_return
 		case '\t':
-			strings.write_string(b, `\t`)
+			put_string(b, `\t`) or_return
 		case:
 			if c < 0x20 {
-				strings.write_string(b, `\u00`)
-				strings.write_byte(b, digits[c >> 4])
-				strings.write_byte(b, digits[c & 0xf])
+				put_string(b, `\u00`) or_return
+				put_byte(b, digits[c >> 4]) or_return
+				put_byte(b, digits[c & 0xf]) or_return
 			} else {
-				strings.write_byte(b, c)
+				put_byte(b, c) or_return
 			}
 		}
 	}
-	strings.write_byte(b, '"')
+	return put_byte(b, '"')
 }
 
 @(private)
@@ -108,51 +127,77 @@ hex4 :: proc(s: ^Scan) -> (value: rune, ok: bool) {
 	return value, true
 }
 
-// Decodes one string after its opening quote into the temporary allocator.
+// Where the decoded bytes of a string go: into out, or without out they are
+// compared with want and never stored. The zero value discards them.
 @(private)
-scan_string :: proc(s: ^Scan) -> (result: string, ok: bool) {
-	b := strings.builder_make(context.temp_allocator)
-	for s.at < len(s.text) {
+Sink :: struct {
+	out:             ^strings.Builder,
+	want:            string,
+	at:              int,
+	differs, failed: bool,
+}
+
+@(private)
+sink_byte :: proc(k: ^Sink, c: u8) {
+	if k.out != nil {
+		if !put_byte(k.out, c) {k.failed = true}
+		return
+	}
+	if k.at >= len(k.want) || k.want[k.at] != c {k.differs = true}
+	k.at += 1
+}
+
+@(private)
+sink_matched :: proc(k: Sink) -> bool {
+	return !k.differs && k.at == len(k.want)
+}
+
+// Decodes one string after its opening quote. False is a malformed string or a
+// refused write.
+@(private)
+scan_string :: proc(s: ^Scan, k: ^Sink) -> bool {
+	for s.at < len(s.text) && !k.failed {
 		c := s.text[s.at]
 		s.at += 1
-		if c == '"' {return strings.to_string(b), true}
-		if c < 0x20 {return "", false}
+		if c == '"' {return true}
+		if c < 0x20 {return false}
 		if c != '\\' {
-			strings.write_byte(&b, c)
+			sink_byte(k, c)
 			continue
 		}
-		if s.at >= len(s.text) {return "", false}
+		if s.at >= len(s.text) {return false}
 		escape := s.text[s.at]
 		s.at += 1
 		switch escape {
 		case '"', '\\', '/':
-			strings.write_byte(&b, escape)
+			sink_byte(k, escape)
 		case 'b':
-			strings.write_byte(&b, '\b')
+			sink_byte(k, '\b')
 		case 'f':
-			strings.write_byte(&b, '\f')
+			sink_byte(k, '\f')
 		case 'n':
-			strings.write_byte(&b, '\n')
+			sink_byte(k, '\n')
 		case 'r':
-			strings.write_byte(&b, '\r')
+			sink_byte(k, '\r')
 		case 't':
-			strings.write_byte(&b, '\t')
+			sink_byte(k, '\t')
 		case 'u':
 			point := hex4(s) or_return
-			if point >= 0xdc00 && point <= 0xdfff {return "", false}
+			if point >= 0xdc00 && point <= 0xdfff {return false}
 			if point >= 0xd800 && point <= 0xdbff {
-				if !strings.has_prefix(s.text[s.at:], `\u`) {return "", false}
+				if !strings.has_prefix(s.text[s.at:], `\u`) {return false}
 				s.at += 2
 				low := hex4(s) or_return
-				if low < 0xdc00 || low > 0xdfff {return "", false}
+				if low < 0xdc00 || low > 0xdfff {return false}
 				point = 0x10000 + (point - 0xd800) * 0x400 + (low - 0xdc00)
 			}
-			strings.write_rune(&b, point)
+			encoded, width := utf8.encode_rune(point)
+			for i in 0 ..< width {sink_byte(k, encoded[i])}
 		case:
-			return "", false
+			return false
 		}
 	}
-	return "", false
+	return false
 }
 
 @(private)
@@ -196,6 +241,18 @@ member_less :: proc(a, b: Member) -> bool {
 	return a.order < b.order
 }
 
+// One literal word or number token.
+@(private)
+scan_scalar :: proc(s: ^Scan) -> bool {
+	for word in ([3]string{"true", "false", "null"}) {
+		if strings.has_prefix(s.text[s.at:], word) {
+			s.at += len(word)
+			return true
+		}
+	}
+	return scan_number(s)
+}
+
 @(private)
 scan_value :: proc(s: ^Scan, out: ^strings.Builder, depth: int) -> bool {
 	if depth > MAX_DEPTH {return false}
@@ -204,62 +261,92 @@ scan_value :: proc(s: ^Scan, out: ^strings.Builder, depth: int) -> bool {
 	switch s.text[s.at] {
 	case '"':
 		s.at += 1
-		text := scan_string(s) or_return
-		write_string(out, text)
-		return true
+		text := scan_temp_string(s) or_return
+		return put_quoted(out, text)
 	case '[':
 		s.at += 1
-		strings.write_byte(out, '[')
+		put_byte(out, '[') or_return
 		if !take(s, ']') {
 			for {
 				scan_value(s, out, depth + 1) or_return
 				if take(s, ']') {break}
 				if !take(s, ',') {return false}
-				strings.write_byte(out, ',')
+				put_byte(out, ',') or_return
 			}
 		}
-		strings.write_byte(out, ']')
-		return true
+		return put_byte(out, ']')
 	case '{':
 		s.at += 1
 		members := make([dynamic]Member, context.temp_allocator)
 		if !take(s, '}') {
 			for {
 				if !take(s, '"') {return false}
-				key := scan_string(s) or_return
+				key := scan_temp_string(s) or_return
 				if !take(s, ':') {return false}
 				value := strings.builder_make(context.temp_allocator)
 				scan_value(s, &value, depth + 1) or_return
-				append(&members, Member{key, strings.to_string(value), len(members)})
+				_, refused := append(&members, Member{key, strings.to_string(value), len(members)})
+				if refused != nil {return false}
 				if take(s, '}') {break}
 				if !take(s, ',') {return false}
 			}
 		}
 		slice.sort_by(members[:], member_less)
-		strings.write_byte(out, '{')
+		put_byte(out, '{') or_return
 		first := true
 		for member, i in members {
 			if i + 1 < len(members) && members[i + 1].key == member.key {continue}
-			if !first {strings.write_byte(out, ',')}
+			if !first {put_byte(out, ',') or_return}
 			first = false
-			write_string(out, member.key)
-			strings.write_byte(out, ':')
-			strings.write_string(out, member.value)
+			put_quoted(out, member.key) or_return
+			put_byte(out, ':') or_return
+			put_string(out, member.value) or_return
 		}
-		strings.write_byte(out, '}')
-		return true
-	}
-	for word in ([3]string{"true", "false", "null"}) {
-		if strings.has_prefix(s.text[s.at:], word) {
-			s.at += len(word)
-			strings.write_string(out, word)
-			return true
-		}
+		return put_byte(out, '}')
 	}
 	start := s.at
-	scan_number(s) or_return
-	strings.write_string(out, s.text[start:s.at])
-	return true
+	scan_scalar(s) or_return
+	return put_string(out, s.text[start:s.at])
+}
+
+// The decoded string in the temporary allocator.
+@(private)
+scan_temp_string :: proc(s: ^Scan) -> (string, bool) {
+	b := strings.builder_make(context.temp_allocator)
+	sink := Sink{out = &b}
+	if !scan_string(s, &sink) {return "", false}
+	return strings.to_string(b), true
+}
+
+// Walks one value without building or allocating anything.
+@(private)
+skip_value :: proc(s: ^Scan, depth: int) -> bool {
+	if depth > MAX_DEPTH {return false}
+	skip_space(s)
+	if s.at >= len(s.text) {return false}
+	switch s.text[s.at] {
+	case '"':
+		s.at += 1
+		discard: Sink
+		return scan_string(s, &discard)
+	case '[', '{':
+		object := s.text[s.at] == '{'
+		closing: u8 = '}' if object else ']'
+		s.at += 1
+		if take(s, closing) {return true}
+		for {
+			if object {
+				if !take(s, '"') {return false}
+				discard: Sink
+				scan_string(s, &discard) or_return
+				if !take(s, ':') {return false}
+			}
+			skip_value(s, depth + 1) or_return
+			if take(s, closing) {return true}
+			if !take(s, ',') {return false}
+		}
+	}
+	return scan_scalar(s)
 }
 
 // Writes the canonical form of one complete JSON document. Scratch memory is
@@ -274,43 +361,49 @@ canonical :: proc(text: string, out: ^strings.Builder) -> bool {
 
 // The readers below take canonical text only and return exact canonical slices.
 
-// One member of a canonical object.
+// One member of a canonical object. It allocates nothing, so a missing member
+// is never a lack of memory.
 json_member :: proc(object, key: string) -> (value: string, found: bool) {
 	s := Scan{text = object}
 	if !take(&s, '{') || take(&s, '}') {return "", false}
 	for {
 		take(&s, '"') or_return
-		name := scan_string(&s) or_return
+		name := Sink{want = key}
+		scan_string(&s, &name) or_return
 		take(&s, ':') or_return
 		start := s.at
-		ignored := strings.builder_make(context.temp_allocator)
-		scan_value(&s, &ignored, 0) or_return
-		if name == key {return s.text[start:s.at], true}
+		skip_value(&s, 0) or_return
+		if sink_matched(name) {return s.text[start:s.at], true}
 		take(&s, ',') or_return
 	}
 }
 
-// The items of a canonical array, in the temporary allocator.
+// The items of a canonical array, in the temporary allocator: all of them, or
+// nil and false.
 json_elements :: proc(array: string) -> (items: [dynamic]string, ok: bool) {
-	items = make([dynamic]string, context.temp_allocator)
 	s := Scan{text = array}
-	if !take(&s, '[') {return items, false}
-	if take(&s, ']') {return items, true}
-	for {
-		start := s.at
-		ignored := strings.builder_make(context.temp_allocator)
-		if !scan_value(&s, &ignored, 0) {return items, false}
-		append(&items, s.text[start:s.at])
-		if take(&s, ']') {return items, true}
-		if !take(&s, ',') {return items, false}
+	if !take(&s, '[') {return nil, false}
+	list := make([dynamic]string, context.temp_allocator)
+	if !take(&s, ']') {
+		for {
+			start := s.at
+			if !skip_value(&s, 0) {return nil, false}
+			_, refused := append(&list, s.text[start:s.at])
+			if refused != nil {return nil, false}
+			if take(&s, ']') {break}
+			if !take(&s, ',') {return nil, false}
+		}
 	}
+	skip_space(&s)
+	if s.at != len(s.text) {return nil, false}
+	return list, true
 }
 
 // The decoded text of a canonical string value.
 json_text :: proc(value: string) -> (string, bool) {
 	s := Scan{text = value}
 	if !take(&s, '"') {return "", false}
-	text, ok := scan_string(&s)
+	text, ok := scan_temp_string(&s)
 	return text, ok && s.at == len(s.text)
 }
 

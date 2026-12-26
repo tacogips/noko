@@ -28,12 +28,12 @@ fill_message :: proc(source, message: string, out: ^strings.Builder) -> (filled:
 			if kind_text != "literal" || body != MESSAGE_PLACEHOLDER {continue}
 			// value is a slice of document.
 			at := int(uintptr(raw_data(value)) - uintptr(raw_data(document)))
-			strings.write_string(out, document[written:at])
-			write_string(out, message)
+			put_string(out, document[written:at]) or_return
+			put_quoted(out, message) or_return
 			written = at + len(value)
 			filled = true
 		}
 	}
-	strings.write_string(out, document[written:])
+	put_string(out, document[written:]) or_return
 	return filled, true
 }

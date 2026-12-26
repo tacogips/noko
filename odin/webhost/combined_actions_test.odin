@@ -17,6 +17,8 @@ import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 import "core:time"
+import "../envlive"
+import ins "../instances"
 import lw "../localweb"
 import wa "../webactions"
 import ww "../webworkers"
@@ -166,6 +168,8 @@ rig_close :: proc(r: ^Rig) {
 	editor_close(r.host.editor)
 	ww.destroy(&r.host.workers.pool)
 	control_close(&r.control)
+	envlive.destroy(&r.control.cache)
+	delete(r.control.store.root)
 	_ = unpublish(r.host.state, r.host.record)
 	close_fd(r.host.state)
 	project_remove(&r.project)
@@ -475,6 +479,31 @@ scripted_clock :: proc() -> time.Tick {
 	return time.tick_add(clock.start, clock.before if clock.reads <= clock.early else clock.after)
 }
 
+// The private team profile with one live alpha row in a real instance store, so
+// that a reload reaches the real visitor. rig_close releases both.
+@(private = "file")
+control_serves :: proc(t: ^testing.T, r: ^Rig) -> bool {
+	PLAN :: `{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"synthetic"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+	home := string(cstring(&r.home[0]))
+	root, joined := strings.concatenate({home, "/instances"}, context.allocator)
+	if !testing.expect(t, joined == nil) {return false}
+	r.control.store = {root = root, scope = .User}
+	r.control.profile = "team"
+	definition := fmt.tprintf("%s/plan.json", home)
+	if !testing.expect(t, posix.mkdir(strings.clone_to_cstring(root, context.temp_allocator), transmute(posix.mode_t)u16(0o700)) == .OK) {return false}
+	fd := posix.open(strings.clone_to_cstring(definition, context.temp_allocator), {.WRONLY, .CREAT, .EXCL}, transmute(posix.mode_t)u16(0o600))
+	if !testing.expect(t, fd >= 0) {return false}
+	plan := string(PLAN)
+	written := posix.write(fd, raw_data(plan), len(plan))
+	testing.expect(t, posix.close(fd) == .OK && written == len(plan))
+	created := ins.execute({root, "team", .User}, {verb = .Create, identity = "alpha", workflow = "report", display_name = "Report", definition = definition})
+	defer ins.result_release(&created)
+	if !testing.expect_value(t, created.error, ins.Error.None) {return false}
+	cached: bool
+	r.control.cache, cached = envlive.create(4)
+	return testing.expect(t, cached)
+}
+
 // Only a last read that ends before the deadline may change anything. The clock
 // is read once before the read and once before the dispatch.
 @(private = "file")
@@ -488,6 +517,7 @@ deadlines :: proc(t: ^testing.T, r: ^Rig) {
 	payload: string = GENERATION
 	half := len(payload) / 2
 	head := head_of("POST", RUNS, len(GENERATION))
+	if !control_serves(t, r) {return}
 	for row in ([]Case {
 			{JUST, JUST, 200},
 			{LIMIT, LIMIT, 408},
@@ -529,6 +559,7 @@ control_case :: proc(t: ^testing.T, r: ^Rig, before, after: time.Duration, answe
 	// The bytes arrive in time. The end of the request is the read under test.
 	testing.expect(t, !control_advance(&r.control, &slot))
 	testing.expect(t, net.shutdown(net.TCP_Socket(peer), .Send) == nil)
+	held, _ := envlive.inspect(r.control.cache, "alpha")
 	clock = {start = start, before = before, after = after, early = 1}
 	test_clock = scripted_clock
 	done := control_advance(&r.control, &slot)
@@ -536,7 +567,17 @@ control_case :: proc(t: ^testing.T, r: ^Rig, before, after: time.Duration, answe
 	testing.expect(t, done)
 	reply: [CONTROL_MAX]u8
 	got := posix.recv(posix.FD(peer), raw_data(reply[:]), len(reply), {})
-	testing.expectf(t, (got > 0) == answered, "control dispatch after %v: %v bytes", after, got)
+	now, _ := envlive.inspect(r.control.cache, "alpha")
+	if !answered {
+		testing.expectf(t, got <= 0, "control answered after %v: %v bytes", after, got)
+		testing.expect(t, now == held, "an expired request changed the cache")
+		return
+	}
+	// An error frame is an answer too: only a decoded reload of alpha counts.
+	decoded, ok_reply := decode_reply(reply[:max(int(got), 0)])
+	testing.expectf(t, ok_reply && decoded.code == .Ok && decoded.identity == "alpha" && decoded.generation == held.generation + 1,
+		"control reload after %v: %v bytes, %v", after, got, decoded.code)
+	testing.expect_value(t, now.generation, held.generation + 1)
 }
 
 @(test)

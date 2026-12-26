@@ -156,6 +156,9 @@ with open(os.path.abspath(sys.argv[0]) + ".got", "wb") as got:
     got.write(head + gap + body)
 if not request:
     sys.exit(0)
+if mode == "mute":
+    connection.close()
+    sys.exit(0)
 if mode == "held3":
     # No reply before three complete requests are here at once.
     mark = os.path.abspath(sys.argv[0]) + ".arrived."
@@ -174,7 +177,8 @@ if os.path.exists(os.path.abspath(sys.argv[0]) + ".reply"):
 if mode == "leakreply":
     reply = b'{"data":{"leak":"%s"}}' % key.encode()
 status = {"bogus": b"BOGUS", "badcode": b"HTTP/1.1 999 No", "clean401": b"HTTP/1.1 401 No",
-          "bearer401": b"HTTP/1.1 401 No", "bearer401err": b"HTTP/1.1 401 No"}.get(mode, b"HTTP/1.1 200 OK")
+          "bearer401": b"HTTP/1.1 401 No", "bearer401err": b"HTTP/1.1 401 No", "cut401": b"HTTP/1.1 401 No",
+          "linger401": b"HTTP/1.1 401 No"}.get(mode, b"HTTP/1.1 200 OK")
 if mode.startswith("bearer401"):
     [bearer] = [line.split(b" ", 2)[2] for line in head.split(b"\r\n") if line.startswith(b"Authorization: Bearer ")]
     if mode == "bearer401":
@@ -182,13 +186,20 @@ if mode.startswith("bearer401"):
     else:
         sys.stderr.write(bearer.decode())
         sys.stderr.flush()
-if mode == "cut":
-    connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + reply)
+if mode.startswith("len:"):
+    # The same body under the named length fields; TE adds a transfer coding.
+    fields = [b"Transfer-Encoding: chunked" if part == "TE" else b"Content-Length: " + part.encode()
+              for part in mode[4:].split(",") if part]
+    connection.sendall(b"HTTP/1.1 200 OK\r\n" + b"".join(f + b"\r\n" for f in fields) + b"\r\n" + reply)
+    connection.close()
+    sys.exit(0)
+if mode.startswith("cut"):
+    connection.sendall(status + b"\r\nContent-Length: 100\r\n\r\n" + reply)
     connection.close()
     sys.exit(0)
 connection.sendall(status + b"\r\nContent-Length: %d\r\n\r\n" % len(reply) + reply)
 connection.close()
-if mode == "linger":
+if mode.startswith("linger"):
     time.sleep(120)
 """
 BROKEN = ("partial", "eof", "badport")
@@ -1495,15 +1506,48 @@ class Services(Adapter):
             "attemptId": "a-1", "token": "t" * 43, "snapshot": snapshot, "deliverables": []}}}
         reported = {"data": {"reportAttempt": {"taskState": "done", "handoverId": claim.handover, "errors": []}}}
         got = Path(f"{self.binary}.got")
+        # What each host was launched for and what it read, also when its post
+        # failed.
+        observed = []
 
         def post(bound, sent, env=None):
             """(operation of the host, the request it read, exit, data)."""
             got.unlink(missing_ok=True)
             served = module.Claim.serve(claim, bound, env=env)
-            code, data, _ = module.Claim.post(claim, served, sent["query"], sent["variables"])
             argv = served[0].args
-            return (argv[argv.index("--operation") + 1], json.loads(got.read_bytes().partition(b"\r\n\r\n")[2]),
-                    code, data)
+            seen = {"operation": argv[argv.index("--operation") + 1], "raw": b""}
+            observed.append(seen)
+            try:
+                code, data, _ = module.Claim.post(claim, served, sent["query"], sent["variables"])
+            finally:
+                # Only reads here: a parse error must not replace the failure.
+                if got.exists():
+                    seen["raw"] = got.read_bytes()
+            return (*read_by(seen), code, data)
+
+        def read_by(seen):
+            body = seen["raw"].partition(b"\r\n\r\n")[2]
+            return seen["operation"], json.loads(body) if body else None
+
+        def sent_again(want):
+            """The second host was launched for and read exactly want."""
+            # A boolean, so that no lease token reaches the output.
+            self.assertTrue(read_by(observed[-1]) == want, "the second host read another request")
+
+        # Written out by hand, not taken from the harness or the values sent.
+        taken_again = ("takeoverTask", {"query": (
+            "mutation($input:TakeoverTaskInput!){takeoverTask(input:$input){attemptId sessionId fence hostId "
+            "expiresAt heartbeatToken heartbeatMs packet{handoverId digest resumeStepId} errors{code}}}"),
+            "variables": {"input": {"taskId": "t-a"}}})
+        reported_again = ("reportAttempt", {"query": (
+            "mutation($input:ReportAttemptInput!){reportAttempt(input:$input){taskState handoverId errors{code}}}"),
+            "variables": {"input": {
+                "attemptId": "a-1", "token": "ttttttttttttttttttttttttttttttttttttttttttt", "deliverables": [],
+                "snapshot": {
+                    "schema": "local-terminal-1", "sessionId": "s-1", "parentSessionId": None, "workflowId": "w-1",
+                    "status": "completed", "startedMs": 1, "endedMs": 2, "priorExecutionIds": ["s-0"],
+                    "steps": [{"stepId": "each", "executionId": "e1", "status": "completed", "output": "implemented",
+                               "outputDigest": "6842ca7df10554ecae09529503fafc52abfb2b8dca1747a0811da4adc6290f52"}]}}}})
 
         def answer(payload):
             Path(f"{self.binary}.reply").write_text(json.dumps(payload))
@@ -1548,8 +1592,28 @@ class Services(Adapter):
                         else:
                             with self.assertRaisesRegex(owned.RaceFailed, cause):
                                 post(bound, sent)
+                    if replayed:
+                        sent_again(reported_again)
+                    else:
+                        sent_again(taken_again)
                     self.assertEqual(module.HELD, [])
                 self.assert_completed_once(children)
+
+        # A second host with another operation or snapshot fails the comparison,
+        # though its shutdown fails exactly as expected.
+        other = json.loads(json.dumps(reporting))
+        other["variables"]["input"]["snapshot"]["status"] = "failed"
+        for name, bound, sent in (("another operation", binding, reporting), ("another snapshot", settling, other)):
+            self.mode("ok")
+            with self.subTest(second=name), self.spawned(2) as children:
+                self.assertEqual(post(settling, reporting)[1], reported_again[1])
+                with mock.patch.object(owned, "settle",
+                                       side_effect=lambda *a: settle(*a)._replace(code=-11)), \
+                        self.assertRaisesRegex(owned.RaceFailed, "did not end cleanly"):
+                    post(bound, sent)
+                with self.assertRaisesRegex(AssertionError, "read another request"):
+                    sent_again(reported_again)
+            self.assert_completed_once(children)
 
         # What is no replay of the report does not pass as one.
         self.mode("ok")
@@ -1647,6 +1711,47 @@ class Services(Adapter):
         _, failures = self.exchanged("refused", send, module.FAILURES)
         self.assertIn("no connection", failures[0])
 
+    def test_a_session_mutation_counts_only_its_reply_and_a_normal_exit(self):
+        module = load("session_mutation_verdicts", "graphql_session_mutations/check.py", [sys.executable])
+        settle = owned.settle
+        answer = Path(f"{self.binary}.reply")
+        refusal = {"errors": [{"message": "m", "extensions": {"code": "RESOLVER"}}], "data": None}
+
+        def child(identity="2", status="completed"):
+            return {"data": {"rerunSession": {"sessionId": identity, "status": status}}}
+
+        def run(mode, payload, judge, ending=None):
+            """(failures, what the host was asked for) of one host."""
+            answer.write_text(json.dumps(payload))
+            self.mode(mode)
+            self.launched = len(one_shot.HOSTS)
+            module.FAILURES.clear()
+            patched = mock.patch.object(owned, "settle", ending) if ending else contextlib.nullcontext()
+            with patched, contextlib.redirect_stdout(io.StringIO()):
+                judge(module.Host(self.binary, []))
+            self.assert_collected(1)
+            return list(module.FAILURES)
+
+        self.assertEqual(run("ok", child(), module.rerun_child), [])
+        signalled = run("ok", child(), module.rerun_child, lambda *a: settle(*a)._replace(code=-9))
+        self.assertRegex(signalled[0], "exit -9")
+        self.assertRegex(run("mute", child(), module.rerun_child)[0], "status None")
+        for wrong in (child("3"), child("2", "failed"), {"data": {"rerunSession": None}}):
+            [failure] = run("ok", wrong, module.rerun_child)
+            self.assertIn("typed rerun", failure)
+
+        def execute(question):
+            return lambda host: module.executed(module.exchange(host, "{}"), "1", question, "execute")
+
+        completed = {"data": {"executeWorkflow": {"sessionId": "1", "status": "completed"}}}
+        self.assertEqual(run("ok", completed, execute(None)), [])
+        self.assertEqual(run("ok", refusal, execute({"id": "q"})), [])
+        for payload, question in ((refusal, None), (completed, {"id": "q"}), (refusal, {})):
+            self.assertEqual(len(run("ok", payload, execute(question))), 1)
+
+        # A refused bearer ends normally: the caller judges its status.
+        self.assertEqual(run("clean401", {}, lambda host: self.assertEqual(module.exchange(host, "{}")[0], 401)), [])
+
     def test_the_hosts_of_the_session_snapshot(self):
         module = load("snapshot_check", "graphql_session_snapshot/check.py")
         store = self.folder_named("store")
@@ -1695,12 +1800,41 @@ class Services(Adapter):
             module.FAILURES.clear()
             with contextlib.redirect_stdout(io.StringIO()):
                 module.isolation(self.binary, store, 7)
-            foreign = [f for f in module.FAILURES if f.startswith("foreign credential accepted")]
+            foreign = [f for f in module.FAILURES if f.startswith("foreign credential not refused")]
             self.assertEqual(bool(foreign), accepted, module.FAILURES)
             if not accepted:
                 self.assertEqual(module.FAILURES, [])
             for host in self.hosts():
                 self.assertTrue(host.collected)
+
+    def test_the_foreign_credential_needs_a_whole_refusal_and_a_clean_end(self):
+        module = load("views_foreign", "graphql_session_views/check.py")
+        store = self.folder_named("foreign")
+        settle = owned.settle
+
+        # Only what follows the 401 varies. A lingering host really lingers; its
+        # drain deadline is shortened so that the control does not wait 45 s.
+        for name, mode, ending, refused in (
+                ("clean refusal", "clean401", None, True),
+                ("accepted", "ok", None, False),
+                ("truncated", "cut401", None, False),
+                ("lingering", "linger401", lambda proc, _: settle(proc, 5.0), False),
+                ("signalled", "clean401", lambda *a: settle(*a)._replace(code=-9), False)):
+            with self.subTest(name=name):
+                patched = mock.patch.object(owned, "settle", ending) if ending else contextlib.nullcontext()
+                self.mode(mode)
+                self.launched = len(one_shot.HOSTS)
+                module.FAILURES.clear()
+                with patched, contextlib.redirect_stdout(io.StringIO()) as output:
+                    module.foreign_credential(self.binary, store, 7)
+                if refused:
+                    self.assertEqual(module.FAILURES, [])
+                else:
+                    [failure] = module.FAILURES
+                    self.assertTrue(failure.startswith("foreign credential not refused cleanly"), failure)
+                for host in self.hosts():
+                    self.assertNotIn(host.token, output.getvalue())
+                self.assert_collected(1)
 
     def test_the_writers_of_the_manager_checks(self):
         module = load("manager_e2e", "graphql_manager/e2e.py", [sys.executable, "", sys.executable, ""])
@@ -1785,9 +1919,76 @@ class Races(Adapter):
                 ("another child", (reply(dict(queued, activeDeliveryAttemptId="comm-7-7")), lost)),
                 ("a dead peer", (won, (None, "", -9))),
                 ("no body", (won, (200, "", 0))),
-                ("one reply", (won,))):
+                ("one reply", (won,)),
+                ("an extra root", ((200, json.dumps({"data": {root: queued, "other": None}}), 0), lost)),
+                ("a loser with another root", (won, (200, json.dumps(
+                    {"data": {"other": None}, "errors": [{"extensions": {"code": "SESSION_NOT_FOUND"}}]}), 0)))):
             with self.subTest(name=name):
                 self.assertIsNone(verdict(*replies))
+
+    def test_the_claim_race_takes_only_the_exact_winner_in_either_order(self):
+        module = load("manager_claim", "graphql_manager/e2e.py", [sys.executable, "", sys.executable, ""])
+        root = "sendManagerMessage"
+        claim = {"won": 7}
+
+        class World:
+            runs = {7: {"W": "w-7"}, 8: {"W": "w-8"}}
+
+            def __init__(world, name):
+                pass
+
+            def park(world, rid=7):
+                return world
+
+            def input(world, rid=7, **extra):
+                return {"workflowExecutionId": str(rid), **extra}
+
+            def counts(world):
+                return 1, 1, 1
+
+            def rows(world, sql):
+                return [("m", str(claim["won"]))]
+
+        def accepted(rid, **change):
+            return dict({"accepted": True, "managerMessageId": f"comm-{rid}-1", "parsedIntent": [],
+                         "createdCommunicationIds": [f"comm-{rid}-1"], "queuedNodeIds": [],
+                         "rejectionReason": None, "workflowId": f"w-{rid}", "workflowExecutionId": str(rid),
+                         "managerSessionId": "m"}, **change)
+
+        def won(value):
+            return 200, json.dumps({"data": {root: value}}), 0
+
+        def lost(data):
+            return 200, json.dumps({"data": data, "errors": [
+                {"message": "m", "extensions": {"code": "MANAGER_SESSION_MISMATCH"}}]}), 0
+
+        refusal = ({"errors": [{"extensions": {"code": "MANAGER_SESSION_MISMATCH"}}]}, "")
+
+        def failures(order, replies):
+            claim["won"] = order
+            module.FAILURES.clear()
+            with mock.patch.object(module, "World", World), \
+                    mock.patch.object(module, "contend", lambda writers, bodies: replies), \
+                    mock.patch.object(module, "mutate", lambda *a, **k: refusal), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                module.claim_race_flow()
+            return list(module.FAILURES)
+
+        # Both orders of the claim with the same stored rows.
+        for winner, other in ((7, 8), (8, 7)):
+            def pair(first, second=lost(None)):
+                replies = [first, second]
+                return replies if winner == 7 else replies[::-1]
+
+            for data in (None, {root: None}):
+                self.assertEqual(failures(winner, pair(won(accepted(winner)), lost(data))), [])
+            for name, first, second in (
+                    ("1 is not true", won(accepted(winner, accepted=1)), lost(None)),
+                    ("the other run", won(accepted(other)), lost(None)),
+                    ("a loser with a different root", won(accepted(winner)), lost({"replayCommunication": None}))):
+                with self.subTest(winner=winner, name=name):
+                    self.assertEqual(len(failures(winner, pair(first, second))), 1)
+        module.FAILURES.clear()
 
 
 # A one-shot host that writes its launch bearer, or with a mode that ends in
@@ -2084,6 +2285,60 @@ class Transports(Adapter):
                     self.assertIsNone(got)
                     self.assertRegex(module.FAILURES[0], cause)
                 self.assert_collected(1)
+
+    # The same body of 11 bytes under each length field.
+    FRAMES = (("zero", "0", one_shot.SURPLUS), ("short", "5", one_shot.SURPLUS), ("long", "100", one_shot.CUT),
+              ("missing", "", one_shot.UNFRAMED), ("not decimal", "+11", one_shot.UNFRAMED),
+              ("hex", "0xb", one_shot.UNFRAMED), ("twice", "11,11", one_shot.UNFRAMED),
+              ("coded", "11,TE", one_shot.UNFRAMED), ("exact", "11", None))
+
+    def test_only_an_exactly_framed_reply_is_complete(self):
+        module = load("document_framing", "graphql_document/check.py")
+        module.PRODUCT_ENV, module.HOME = {"PATH": "/usr/bin:/bin"}, self.folder
+        for name, lengths, cause in self.FRAMES:
+            with self.subTest(single=name), contextlib.redirect_stdout(io.StringIO()):
+                self.mode("len:" + lengths)
+                self.launched = len(one_shot.HOSTS)
+                module.FAILURES.clear()
+                got = module.loopback(self.binary, [], "{ x }", "", "")
+                if cause is None:
+                    self.assertEqual((got, module.FAILURES), ({"data": {}}, []))
+                else:
+                    self.assertIsNone(got)
+                    self.assertIn(cause, module.FAILURES[0])
+                self.assert_collected(1)
+
+        # The concurrent reader judges each reply by the same rule.
+        replies = []
+        for _, lengths, _ in self.FRAMES:
+            fields = [b"Transfer-Encoding: chunked" if part == "TE" else b"Content-Length: " + part.encode()
+                      for part in lengths.split(",") if part]
+            replies.append(b"HTTP/1.1 200 OK\r\n" + b"".join(f + b"\r\n" for f in fields) + b'\r\n{"data":{}}')
+        pairs = [socket.socketpair() for _ in replies]
+        try:
+            for (_, writer), reply in zip(pairs, replies):
+                writer.sendall(reply)
+                writer.close()
+            read = one_shot.gather([reader for reader, _ in pairs], time.monotonic() + 30)
+        finally:
+            for reader, writer in pairs:
+                reader.close()
+                writer.close()
+        self.assertEqual(read, [(reply, cause) for reply, (_, _, cause) in zip(replies, self.FRAMES)])
+        self.assertIsNone(one_shot.framing(b""))
+        self.assertEqual(one_shot.framing(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"), one_shot.CUT)
+
+        # A multibyte reply counts its bytes, and the variables go out verbatim.
+        answer = '{"data":{"caf\u00e9":"\u2713"}}'.encode()
+        Path(f"{self.binary}.reply").write_bytes(answer)
+        self.mode("ok")
+        self.launched = len(one_shot.HOSTS)
+        module.FAILURES.clear()
+        got = module.loopback(self.binary, [], "{ x(a: \"\u00e9\") }", "", '{"a":1,"a":2}')
+        self.assertEqual((got, module.FAILURES), ({"data": {"caf\u00e9": "\u2713"}}, []))
+        request = Path(f"{self.binary}.got").read_bytes().partition(b"\r\n\r\n")[2]
+        self.assertTrue(request.endswith(b',"variables":{"a":1,"a":2}}'), request)
+        self.assert_collected(1)
 
     def test_the_second_connection_after_a_spent_attempt_is_made(self):
         module = load("diff_spent", "graphql_diff/check.py")
@@ -2648,6 +2903,31 @@ class Senders(unittest.TestCase):
         with mock.patch.object(self.module, "LINE_SECONDS", 20.0), self.assertRaises(owned.NotReady):
             self.module.d16(self.binary, "c", thread_factory=self.thread)
         self.assert_quiet()
+
+
+    def test_the_launches_are_those_of_the_accepted_submissions(self):
+        done = [{"id": "a", "state": 3}, {"id": "b", "state": 3}, {"id": "c", "state": 4}]
+        sent = [("a", "/w/s0"), ("b", "/w/s1"), ("c", "/w/s3")]
+
+        def failures(sent, rows, launched):
+            self.module.failures.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.module.d16_launches(sent, rows, launched)
+            return list(self.module.failures)
+
+        # c was cancelled before its start, and may as well have started.
+        self.assertEqual(failures(sent, done, ["/w/s1", "/w/s0"]), [])
+        self.assertEqual(failures(sent, done, ["/w/s0", "/w/s1", "/w/s3"]), [])
+        # The same total: one launch repeated and another omitted.
+        self.assertEqual(failures(sent, done, ["/w/s0", "/w/s0"]),
+                         ["D16 no drone is launched twice", "D16 completed drones were launched"])
+        twice = [("a", "/w/s0"), ("a", "/w/s1"), ("c", "/w/s3")]
+        self.assertIn("D16 every accepted ID is its own", failures(twice, done, ["/w/s0", "/w/s1"]))
+        for name, launched in (("a launch nobody submitted", ["/w/s0", "/w/s1", "/w/s2"]),
+                               ("a completed drone without a launch", ["/w/s0"])):
+            with self.subTest(name=name):
+                self.assertNotEqual(failures(sent, done, launched), [])
+        self.module.failures.clear()
 
 
 # `noko send` for case D4: its mode says what it records and when.

@@ -45,20 +45,34 @@ def close_all():
 atexit.register(close_all)
 
 
-def cut(reply):
-    """Whether a reply that was started is shorter than it says."""
-    if not reply:
-        return False
-    head, found, body = reply.partition(b"\r\n\r\n")
-    if not found:
-        return True
-    length = re.search(rb"(?i)\r\nContent-Length:[ \t]*([0-9]{1,9})[ \t]*(?=\r\n|$)", head)
-    return length is not None and len(body) < int(length.group(1))
-
-
 CUT = "the reply was cut"
+SURPLUS = "the reply is longer than it says"
+UNFRAMED = "the reply does not state one length"
 SLOW = "the reply did not end in time"
 LONG = "the reply is too long"
+
+
+def framing(reply):
+    """Why a reply that was started is not one whole message, or None. Its head
+    has exactly one decimal Content-Length, equal to the number of body bytes,
+    and no transfer coding. No reply at all is not judged here."""
+    if not reply:
+        return None
+    head, found, body = reply.partition(b"\r\n\r\n")
+    if not found:
+        return CUT
+    lengths = []
+    for line in head.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        field = name.strip().lower()
+        if field == b"transfer-encoding":
+            return UNFRAMED
+        if field == b"content-length":
+            lengths.append(value.strip(b" \t") if name == name.strip() else b"")
+    if len(lengths) != 1 or not re.fullmatch(rb"[0-9]{1,9}", lengths[0]):
+        return UNFRAMED
+    missing = int(lengths[0]) - len(body)
+    return CUT if missing > 0 else SURPLUS if missing < 0 else None
 
 
 def dispatch(port, request, seconds):
@@ -110,8 +124,8 @@ def gather(connections, deadline):
         for key in ready.get_map().values():
             failures[key.data] = SLOW
     for index, reply in enumerate(got):
-        if connections[index] is not None and failures[index] is None and cut(bytes(reply)):
-            failures[index] = CUT
+        if connections[index] is not None and failures[index] is None:
+            failures[index] = framing(bytes(reply))
     return [(bytes(reply), failure) for reply, failure in zip(got, failures)]
 
 
@@ -146,7 +160,7 @@ def exchange(port, request, seconds, read=True, pause=0.0):
             return bytes(reply), SLOW
         except OSError:
             pass
-    return bytes(reply), CUT if cut(bytes(reply)) else None
+    return bytes(reply), framing(bytes(reply))
 
 
 def request_bytes(port, body, token=None, host=None, extra=(), path="/graphql"):
@@ -380,7 +394,8 @@ def race(hosts, body, seconds=15.0, thread_factory=threading.Thread):
             made = [(reply, refused[index] or failure) for index, (reply, failure) in enumerate(read)]
             for proc, (_, failure) in zip(procs, made):
                 # Ends the drain, which would otherwise wait for this child.
-                if failure not in (None, CUT):
+                # A wrongly framed reply was read to its end: the child may exit.
+                if failure not in (None, CUT, SURPLUS, UNFRAMED):
                     proc.kill()
             return made
         except BaseException:

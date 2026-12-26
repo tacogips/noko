@@ -227,14 +227,10 @@ workers_snapshot_decode :: proc(data: []u8) -> (view: ww.Snapshot, ok: bool) {
 
 // stale means that the host refused the session: nothing was done.
 @(private)
-workers_fault_of :: proc(err: Probe_Error, status: int, command: bool) -> (fault: Workers_Fault, stale: bool) {
+workers_fault_of :: proc(err: Probe_Error, status: int) -> (fault: Workers_Fault, stale: bool) {
 	#partial switch err {
 	case .None:
 		return .None, false
-	case .Invalid_Response:
-		// Accepted and pending.
-		if status == 202 && command {return .None, false}
-		return .Invalid_Reply, false
 	case .Refused:
 		return .Not_Running, false
 	case .Timeout:
@@ -256,6 +252,9 @@ when ODIN_TEST {
 	test_workers_exchange: proc(port: u16, request: string, body: []u8) -> (size: int, status: int, err: Probe_Error)
 	@(private, thread_local)
 	test_workers_port: proc() -> (u16, bool)
+	// Below the exchange: the test supplies the connected socket.
+	@(private, thread_local)
+	test_workers_dial: proc(port: u16) -> (net.TCP_Socket, Probe_Error)
 }
 
 @(private = "file")
@@ -264,15 +263,36 @@ workers_port :: proc(home: string) -> (u16, bool) {
 	return read_port(home)
 }
 
-// One exchange on a new loopback socket. since is chosen by the caller so that
-// PROBE_LIMIT counted from it ends at the deadline of the whole call.
 @(private = "file")
-workers_exchange :: proc(port: u16, request: string, body: []u8, since: time.Tick) -> (size: int, status: int, err: Probe_Error) {
+workers_dial :: proc(port: u16, since: time.Tick) -> (net.TCP_Socket, Probe_Error) {
+	when ODIN_TEST {if test_workers_dial != nil {return test_workers_dial(port)}}
+	return dial_loopback(port, since)
+}
+
+// One exchange on a new loopback socket. since is chosen by the caller so that
+// PROBE_LIMIT counted from it ends at the deadline of the whole call. pending
+// admits status 202, which only a command may see.
+@(private = "file")
+workers_exchange :: proc(port: u16, request: string, body: []u8, since: time.Tick, pending := false) -> (size: int, status: int, err: Probe_Error) {
 	when ODIN_TEST {if test_workers_exchange != nil {return test_workers_exchange(port, request, body)}}
-	socket, dial_err := dial_loopback(port, since)
+	socket, dial_err := workers_dial(port, since)
 	if dial_err != .None {return 0, 0, dial_err}
 	defer net.close(socket)
-	return exchange(socket, request, body, true, since)
+	return exchange(socket, request, body, true, since, pending)
+}
+
+// An accepted and pending command counts only with a whole, valid document in
+// the phase that this command leaves behind. A write is never pending.
+@(private = "file")
+workers_pending_ok :: proc(target: Workers_Target, status: int, reply: []u8) -> bool {
+	if status != 202 {return true}
+	view, ok := workers_snapshot_decode(reply)
+	if !ok {return false}
+	#partial switch target {
+	case .Start: return view.phase == .Starting
+	case .Stop: return view.phase == .Stopping
+	}
+	return false
 }
 
 @(private = "file")
@@ -284,7 +304,7 @@ workers_fetch :: proc(port: u16, s: ^Workers_Session, since: time.Tick) -> Worke
 	request := workers_request(request_buf[:], .Bootstrap, port, "", "", {})
 	size, status, err := workers_exchange(port, request, reply[:], since)
 	if err != .None {
-		fault, _ := workers_fault_of(err, status, false)
+		fault, _ := workers_fault_of(err, status)
 		return .Refused if fault == .Refused else fault
 	}
 	if !workers_bootstrap_decode(reply[:size], port, s) {return .Invalid_Reply}
@@ -303,7 +323,7 @@ workers_call :: proc(home: string, s: ^Workers_Session, command: Maybe(Workers_C
 		workers_session_clear(s)
 		return .Not_Running
 	}
-	since := time.tick_add(time.tick_now(), WORKERS_CLIENT_LIMIT - PROBE_LIMIT)
+	since := time.tick_add(deadline_now(), WORKERS_CLIENT_LIMIT - PROBE_LIMIT)
 	sent, writes := command.?
 	target := Workers_Target.Read
 	if writes {
@@ -334,8 +354,8 @@ workers_call :: proc(home: string, s: ^Workers_Session, command: Maybe(Workers_C
 		defer mem.zero_explicit(raw_data(request_buf[:]), len(request_buf))
 		defer mem.zero_explicit(raw_data(reply[:]), len(reply))
 		request := workers_request(request_buf[:], target, port, string(s.profile[:s.profile_n]), string(s.token[:]), sent.setting)
-		size, status, err := workers_exchange(port, request, reply[:], since)
-		fault, stale := workers_fault_of(err, status, writes)
+		size, status, err := workers_exchange(port, request, reply[:], since, writes)
+		fault, stale := workers_fault_of(err, status)
 		if stale {
 			workers_session_clear(s)
 			if fresh {return .Refused}
@@ -346,6 +366,7 @@ workers_call :: proc(home: string, s: ^Workers_Session, command: Maybe(Workers_C
 			if !ok {return .Invalid_Reply}
 			view^ = decoded
 		}
+		if fault == .None && writes && !workers_pending_ok(target, status, reply[:size]) {return .Invalid_Reply}
 		return fault
 	}
 }
@@ -362,7 +383,7 @@ workers_send_bound :: proc(home: string, s: ^Workers_Session, c: Workers_Command
 		workers_session_clear(s)
 		return .Not_Running
 	}
-	since := time.tick_add(time.tick_now(), WORKERS_CLIENT_LIMIT - PROBE_LIMIT)
+	since := time.tick_add(deadline_now(), WORKERS_CLIENT_LIMIT - PROBE_LIMIT)
 	// A session newer than seen stays for its own caller.
 	if seen == 0 || workers_observation(s) != seen {return .Refused}
 	if s.port != port {
@@ -382,9 +403,10 @@ workers_send_bound :: proc(home: string, s: ^Workers_Session, c: Workers_Command
 	defer mem.zero_explicit(raw_data(request_buf[:]), len(request_buf))
 	defer mem.zero_explicit(raw_data(reply[:]), len(reply))
 	request := workers_request(request_buf[:], target, port, string(s.profile[:s.profile_n]), string(s.token[:]), c.setting)
-	_, status, err := workers_exchange(port, request, reply[:], since)
-	fault, stale := workers_fault_of(err, status, true)
+	size, status, err := workers_exchange(port, request, reply[:], since, true)
+	fault, stale := workers_fault_of(err, status)
 	if stale {workers_session_clear(s)}
+	if fault == .None && !workers_pending_ok(target, status, reply[:size]) {return .Invalid_Reply}
 	return fault
 }
 

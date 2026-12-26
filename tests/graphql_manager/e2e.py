@@ -196,11 +196,23 @@ def contend(writers, bodies):
 OWNER_HELD = "SESSION_CONTROL_UNAVAILABLE"
 
 
+def identical(a, b):
+    """Equality that keeps JSON types apart: 1 is not true and 1.0 is not 1."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(identical(a[key], b[key]) for key in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(map(identical, a, b))
+    return a == b
+
+
 def race_winner(replies, roots, wanted, refusals):
     """The index of the one winner of two racing writers, or None. Both replies
     are complete: HTTP 200 and a host that then exited 0. roots and wanted are
-    the mutation field and the whole winning value of each writer; the loser
-    carries no data and exactly one error whose code is in refusals."""
+    the mutation field and the whole winning value of each writer. The winner's
+    data is exactly that field with that value. The loser has no data but its
+    own null field, and exactly one error whose code is in refusals."""
     if len(replies) != 2:
         return None
     winners = []
@@ -211,13 +223,15 @@ def race_winner(replies, roots, wanted, refusals):
             reply = json.loads(text)
         except ValueError:
             return None
-        errors = reply.get("errors")
-        value = (reply.get("data") or {}).get(roots[index])
+        if not isinstance(reply, dict):
+            return None
+        errors, data = reply.get("errors"), reply.get("data")
         if errors is None:
-            if value != wanted[index]:
+            if not identical(data, {roots[index]: wanted[index]}):
                 return None
             winners.append(index)
-        elif value is not None or len(errors) != 1 or errors[0].get("extensions", {}).get("code") not in refusals:
+        elif (data is not None and not identical(data, {roots[index]: None})) or len(errors) != 1 \
+                or errors[0].get("extensions", {}).get("code") not in refusals:
             return None
     return winners[0] if len(winners) == 1 else None
 

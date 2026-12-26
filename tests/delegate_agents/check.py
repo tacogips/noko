@@ -18,6 +18,8 @@ is an invalid run, which says nothing about the product: an unexpected signal,
 a missing prerequisite, an exception, an incomplete case or a failed cleanup.
 The last line, printed after the cleanup, is the record that mutations.py reads.
 """
+import collections
+import itertools
 import json
 import os
 import signal
@@ -662,18 +664,40 @@ def d15(binary, tag):
 
 # --- D16: host start and stop under load ----------------------------------------
 
+def d16_launches(sent, rows, launched):
+    """Judges the launches of accepted submissions. sent is (drone ID, private
+    working dir) of each accepted one, rows the stored drones and launched the
+    working dir of every launch that the fixture recorded."""
+    identities = [drone for drone, _ in sent]
+    check(bool(sent) and len(set(identities)) == len(sent), "D16 every accepted ID is its own", identities)
+    check(sorted(r["id"] for r in rows) == sorted(identities), "D16 the stored drones are the accepted ones",
+          (identities, [r["id"] for r in rows]))
+    submitted = {folder: drone for drone, folder in sent}
+    check(len(submitted) == len(sent), "D16 every submission has its own working dir", sent)
+    counts = collections.Counter(submitted.get(folder) for folder in launched)
+    check(None not in counts and all(n == 1 for n in counts.values()), "D16 no drone is launched twice",
+          (launched, sent))
+    # A drone that was cancelled before its start was never launched.
+    check({r["id"] for r in rows if r["state"] == 3} <= set(counts), "D16 completed drones were launched",
+          (rows, launched))
+
+
 def d16(binary, tag, thread_factory=threading.Thread):
     world = World(f"{tag}-d16")
     agent, args = world.claude()
     stop = threading.Event()
     sent, broken, busy = [], [], []
+    numbers = itertools.count()
 
     def sender():
         try:
             while not stop.is_set() and len(sent) < 60:
-                r = world.send(binary, "say it", args, "--detach", "--output", "json")
+                # One working dir per submission names its launch.
+                folder = world.work / f"s{next(numbers)}"
+                folder.mkdir(mode=0o700)
+                r = world.send(binary, "say it", args, "--working-dir", folder, "--detach", "--output", "json")
                 if r.returncode == 0:
-                    sent.append(json.loads(r.stdout)["drone_id"])
+                    sent.append((json.loads(r.stdout)["drone_id"], os.path.realpath(folder)))
                 elif r.stderr != b"detach requires a persistent host\n":
                     check(False, "D16 a sender failed otherwise", r.stderr)
                 time.sleep(0.05)
@@ -717,12 +741,7 @@ def d16(binary, tag, thread_factory=threading.Thread):
     rows = world.rows()
     check(sent and len(rows) == len(sent) and not [r for r in rows if r["state"] == 0], "D16 none stays queued",
           (len(sent), len(rows), [r["state"] for r in rows]))
-    seen = [r["rows"] for r in agent.records() if "rows" in r]
-    check(len(agent.launches()) <= len(rows), "D16 no drone is launched twice",
-          (len(agent.launches()), len(rows), len(seen)))
-    # Every completed drone was launched, and nothing was launched more often.
-    completed = [r for r in rows if r["state"] == 3]
-    check(len(agent.launches()) >= len(completed), "D16 completed drones were launched")
+    d16_launches(sent, rows, [os.path.realpath(r["cwd"]) for r in agent.launches()])
 
 
 CASES = {"D1": d1, "D2": d2, "D3": d3, "D4": d4, "D5": d5, "D6": d6, "D7": d7, "D8": d8, "D9": d9,

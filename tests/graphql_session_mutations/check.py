@@ -110,9 +110,36 @@ def exchange(host, body, token=None):
         host.close()
         return None, ""
     answer = host.send(body, token=token, seconds=60.0)
-    check(answer.failure is None, f"the one-shot host: {answer.failure}")
+    # A reply counts only if it arrived and the host then ended normally.
+    code = host.finish()[0]
+    check(answer.failure is None and answer.status is not None and code == 0,
+          f"the one-shot host: status {answer.status}, exit {code}, {answer.failure}")
     LEAKS.append((host.token, answer.output + answer.text))
     return answer.status, answer.text
+
+
+def executed(reply, rid, question, what):
+    """The reply of one executeWorkflow. A run that completes answers its id and
+    status. With question, the pending question of a run that parked instead,
+    the reply is the RESOLVER refusal and the question is there."""
+    if question is None:
+        answered(reply, "executeWorkflow", {"sessionId": rid, "status": "completed"}, what)
+        return
+    status, text = reply
+    try:
+        body = json.loads(text)
+    except ValueError:
+        body = {}
+    errors = body.get("errors") or [{}]
+    check(status == 200 and body.get("data") is None and errors[0].get("extensions", {}).get("code") == "RESOLVER"
+          and bool(question.get("id")), f"{what}: {status} {text}")
+
+
+def rerun_child(host):
+    """The typed rerun of run 1 from its end step: the child 2 completed. Its
+    lineage is read separately, by another host."""
+    body = json.dumps({"query": f'mutation {{ rerunSession(input: {{workflowId: "{WORKFLOW}", sessionId: "1", stepId: "end"}}) {{ sessionId status }} }}'})
+    answered(exchange(host, body), "rerunSession", {"sessionId": "2", "status": "completed"}, "typed rerun")
 
 
 class Case:
@@ -137,7 +164,9 @@ class Case:
         grant = self.grant() if any(n["kind"] == "agent" for n in definition["nodes"]) else []
         host = Host(binary, ["workflow", "serve", "--execute-workflow", self.rid, "--workflow-name", NAME,
                              "--workflow-id", WORKFLOW, "--store", self.store, "--once", *grant, source])
-        exchange(host, json.dumps({"query": f'mutation {{ executeWorkflow(input: {{workflowName: "{NAME}"}}) {{ sessionId status }} }}'}))
+        reply = exchange(host, json.dumps({"query": f'mutation {{ executeWorkflow(input: {{workflowName: "{NAME}"}}) {{ sessionId status }} }}'}))
+        parks = any("question" in t["target"].get("fanoutDecl", {}) for t in definition["transitions"])
+        executed(reply, self.rid, self.question() if parks else None, f"case{CASES[0]}: execute")
         check(self.session() is not None, f"case{CASES[0]}: the typed run was not created")
 
     def grant(self, home=None):
@@ -363,7 +392,7 @@ def transitions(binary):
     host = Host(binary, ["workflow", "serve", "--rerun-session", "--workflow-id", WORKFLOW, "--once", "--allow", "rerun",
                          "--if-revision", revision, "--store", case.store, "--run-id", "2", "--from-run", "1",
                          "--from-step", "end", *case.grant()])
-    exchange(host, json.dumps({"query": f'mutation {{ rerunSession(input: {{workflowId: "{WORKFLOW}", sessionId: "1", stepId: "end"}}) {{ sessionId status }} }}'}))
+    rerun_child(host)
     check(case.session("2") is not None, "the typed rerun created the child")
     answered(exchange(case.serve("resumeSession", rid="2"), document("resumeSession", rid="2")), "resumeSession",
              payload("2", True, "completed", "completed", parent="1", root="1"), "derived lineage")
