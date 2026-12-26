@@ -388,6 +388,7 @@ input_is_ascii :: proc(t: ^testing.T) {
 	testing.expect(t, strings.has_prefix(f.script, "const input = {"))
 	testing.expect(t, strings.contains(f.script, `"query":"a\"b\\\u000a\u00e9\ud83d\ude00"`))
 	testing.expect(t, strings.contains(f.script, `"limit":25165824`))
+	testing.expect(t, strings.contains(f.script, `"output":2097152`))
 	for c in transmute([]u8)f.script {
 		if c > 0x7e {
 			testing.expectf(t, false, "byte %x in the script", c)

@@ -7,7 +7,8 @@ package connector_apple
 // Script text: "const input = {...};\n" + SCRIPT_HEAD + body + SCRIPT_TAIL.
 // The result is ASCII, so the encoding of standard output does not matter.
 @(private)
-SCRIPT_HEAD :: `const result = (function () {
+SCRIPT_HEAD :: `const ascii = text => text.replace(/[\u007f-\uffff]/g, c => '\\u' + ('000' + c.charCodeAt(0).toString(16)).slice(-4));
+const result = (function () {
   const refuse = (reason, number) => { throw {noko: reason, number: number || 0}; };
   let touched = false;
   const will = () => { touched = true; };
@@ -31,7 +32,7 @@ SCRIPT_TAIL :: `
     return {ok: false, untouched: !touched, reason: 'event', number: Number(e && e.errorNumber) || (quoted ? Number(quoted[1]) : 0)};
   }
 })();
-JSON.stringify(result).replace(/[\u007f-\uffff]/g, c => '\\u' + ('000' + c.charCodeAt(0).toString(16)).slice(-4));
+ascii(JSON.stringify(result));
 `
 
 // EventKit. The status check comes first and never asks: without it EventKit
@@ -159,7 +160,7 @@ if (body.length > input.limit) refuse('too_large');
 return {id: str(note.id()), name: str(note.name()), body: body};
 `
 
-// input: query, offset, first, limit. One event reads every body, so no note
+// input: query, offset, first, limit, output. One event reads every body, so no note
 // costs an event unless it is a hit of the page. The identifiers come first, in
 // their own event: a note is at most one hit, so a positive offset that is not
 // below their number is a change, and no body is read for it. The position of a body only proposes an
@@ -171,7 +172,10 @@ return {id: str(note.id()), name: str(note.name()), body: body};
 // get`, is too large. When the bulk answer already shows it, no note is read by
 // identifier. A note that grew after the bulk event is judged on the value read
 // from it: that read has already delivered the whole body, and only then is the
-// page refused. Skipped hits and the one behind the page are not judged. No size
+// page refused. Skipped hits and the one behind the page are not judged.
+// Every snippet holds the query, so a reply holds it at least once per picked
+// hit. When that alone is over `output`, the parent's limit on the reply, no note
+// is read by identifier. A page that passes may still be over that limit. No size
 // bounds either delivery (CONNECT-A1-016 part B).
 @(private)
 NOTES_SEARCH :: NOTE_OF + `
@@ -207,6 +211,7 @@ for (let i = 0; i < ids.length; i++) {
   picked.push(ids[i]);
 }
 if (input.offset > 0 && picked.length === 0) refuse('changed');
+if (picked.length * (ascii(JSON.stringify(input.query)).length - 2) > input.output) refuse('too_large');
 const snippet = (body, at) => {
   let from = Math.max(0, at - 40), to = Math.min(body.length, at + input.query.length + 40);
   if (paired(body, from)) from++;

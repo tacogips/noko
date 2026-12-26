@@ -388,6 +388,47 @@ def search_limits(c):
     result = run({**note("1", "needle"), "later": plain})
     result.failed("FILE_TOO_LARGE", 2)
     equal(reads(result), ["EVENT read body 1"], "reads of a note that grew")
+    search_reply_limit(c)
+
+
+# MAX_OUTPUT of apple.odin, the bytes of one list reply.
+REPLY_LIMIT = 2_097_152
+
+
+def search_reply_limit(c):
+    """A snippet holds the whole query, and U+007F is six bytes in a reply. A page
+    whose copies of the query alone are over the reply limit is refused before a
+    note is read by identifier."""
+    query = "\x7f" * 4096
+    copy = 6 * len(query)
+    require(85 * copy < REPLY_LIMIT < 86 * copy, "sizes of the reply fixtures")
+
+    def world(count, **first_note):
+        entries = [note(str(i), query) for i in range(1, count + 1)]
+        entries[0].update(first_note)
+        return notes_world(*entries, count_bodies=True)
+
+    def run(entries, first):
+        return c.apple("notes", "search", "--query", query, "--first", str(first), world=entries)
+
+    def traffic(result, count, ids):
+        require(notes_traffic(result.log, [query] * count, ids),
+                f"traffic of {count} notes and {len(ids)} hits read: {result.log[-2000:]}")
+
+    # Stable, and with a first note that would have grown before its own read.
+    for first_note in ({}, {"later": query * 2}):
+        result = run(world(86, **first_note), 100)
+        result.failed("FILE_TOO_LARGE", 2)
+        traffic(result, 86, [])
+    # One hit fewer fits, whether the page is cut or the hits end there.
+    ids = [str(i) for i in range(1, 86)]
+    for count, first, more in ((86, 85, True), (85, 100, False)):
+        result = run(world(count), first)
+        data = result.data()
+        equal([h["id"] for h in data["items"]], ids, f"the hits of {count} notes")
+        require(all(h["snippet"] == query for h in data["items"]), "a snippet that is not the query")
+        equal(data["next_cursor"] is not None, more, f"a cursor after {count} notes")
+        traffic(result, count, ids)
 
 
 def reordered_notes(c):
