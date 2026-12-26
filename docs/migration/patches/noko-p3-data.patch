@@ -1,0 +1,1732 @@
+diff --git a/odin/cmd/noko/catalog_darwin.odin b/odin/cmd/noko/catalog_darwin.odin
+index cb2ea39e..d5f045b6 100644
+--- a/odin/cmd/noko/catalog_darwin.odin
++++ b/odin/cmd/noko/catalog_darwin.odin
+@@ -77,11 +77,27 @@ catalog_dispatch :: proc(tail: []string) -> int {
+  return 2
+ }
+ 
++// One fixed line for a refused explicit root. It names no path.
++CATALOG_ROOT_REFUSED :: "noko: catalog unavailable: its folders must be private and reachable only through private folders\n"
++
++// A command that ends without an answer says why. The lines name no path.
++@(private = "file")
++CATALOG_NO_FOLDER :: "noko: catalog input folder unavailable\n"
++@(private = "file")
++CATALOG_INPUT_LIMIT :: "noko: catalog input too large\n"
++@(private = "file")
++CATALOG_ANSWER_LOST :: "noko: catalog answer could not be written\n"
++@(private = "file")
++CATALOG_NO_DEFINITION :: "noko: catalog definition was deleted\n"
++
+ catalog_init :: proc(args: []string) -> int {
+  // The parser rejects every operand and option; init takes none.
+  if _, ok := catalog.cli_parse(args, {.Admin}); !ok { return 2 }
+  access, found := catalog_cli_root(.Write)
+- if found != .Ready { return 1 }
++ if found != .Ready {
++  if !access.fallback { _ = pdfcli.write_all(.Err, CATALOG_ROOT_REFUSED) }
++  return 1
++ }
+  root := access.root
+  defer catalog_close_root(root)
+  owner, err := catalog.open(root, .Init, context.allocator)
+@@ -119,7 +135,7 @@ catalog_mutate :: proc(args: []string) -> int {
+  batch: catalog.Input_Batch
+  defer catalog.free_input_batch(&batch, context.allocator)
+  if intent == .Import || intent == .Update {
+-  cwd := catalog_input_directory(); if cwd < 0 { return 1 }
++  cwd := catalog_input_directory(); if cwd < 0 { _ = pdfcli.write_all(.Err, CATALOG_NO_FOLDER); return 1 }
+   defer _ = posix.close(posix.FD(cwd))
+   total := 0
+   for i in 0..<count {
+@@ -130,7 +146,7 @@ catalog_mutate :: proc(args: []string) -> int {
+    if err != .None { return catalog_exit(err) }
+    batch.items[batch.count] = bytes; batch.count += 1
+    total += len(bytes)
+-   if total > catalog.default_limits().max_total_bytes { return 1 }
++   if total > catalog.default_limits().max_total_bytes { _ = pdfcli.write_all(.Err, CATALOG_INPUT_LIMIT); return 1 }
+    items[i].bytes = bytes
+   }
+  } else { items[0].id = parsed.positional[0] }
+@@ -145,7 +161,7 @@ catalog_mutate :: proc(args: []string) -> int {
+  defer release_receipt(&receipt)
+  output: [CATALOG_RECEIPT_BUF_BYTES]u8
+  response, valid := receipt_json(output[:], receipt)
+- if !valid || !pdfcli.write_all(.Out, response) { return 1 }
++ if !valid || !pdfcli.write_all(.Out, response) { _ = pdfcli.write_all(.Err, CATALOG_ANSWER_LOST); return 1 }
+  return 0
+ }
+ 
+@@ -168,7 +184,7 @@ catalog_receipt :: proc(args: []string) -> int {
+  defer catalog.release_reply(&reply)
+  output: [CATALOG_RECEIPT_BUF_BYTES]u8
+  response, encoded := receipt_json(output[:], reply.receipt)
+- if !encoded || !pdfcli.write_all(.Out, response) { return 1 }
++ if !encoded || !pdfcli.write_all(.Out, response) { _ = pdfcli.write_all(.Err, CATALOG_ANSWER_LOST); return 1 }
+  return 0
+ }
+ 
+@@ -325,7 +341,8 @@ catalog_source :: proc(args: []string) -> int {
+  close_err := catalog.close(&owner)
+  if read_err != .None { return catalog_exit(read_err) }
+  defer catalog.release_detail(&detail)
+- if close_err != .None || detail.kind == .Delete { return 1 }
++ if close_err != .None { return catalog_exit(close_err) }
++ if detail.kind == .Delete { _ = pdfcli.write_all(.Err, CATALOG_NO_DEFINITION); return 1 }
+  if !pdfcli.write_all(.Out, string(detail.bytes)) { return 1 }
+  return 0
+ }
+@@ -359,7 +376,7 @@ catalog_pages :: proc(args: []string) -> int {
+  defer catalog.release_reply(&reply)
+  output: [CATALOG_PAGE_BUF_BYTES]u8
+  response, encoded := pages_json(output[:], reply, q.kind)
+- if !encoded || !pdfcli.write_all(.Out, response) { return 1 }
++ if !encoded || !pdfcli.write_all(.Out, response) { _ = pdfcli.write_all(.Err, CATALOG_ANSWER_LOST); return 1 }
+  return 0
+ }
+ 
+@@ -380,7 +397,7 @@ catalog_detail :: proc(args: []string) -> int {
+  if ce != .None { return catalog_exit(ce) }
+  buf: [CATALOG_PAGE_BUF_BYTES]u8
+  result, encoded := detail_json(buf[:], d)
+- if !encoded || !pdfcli.write_all(.Out, result) { return 1 }
++ if !encoded || !pdfcli.write_all(.Out, result) { _ = pdfcli.write_all(.Err, CATALOG_ANSWER_LOST); return 1 }
+  return 0
+ }
+ 
+@@ -403,6 +420,6 @@ catalog_compare :: proc(args: []string) -> int {
+  buf := make([]u8, CATALOG_LARGE_BUF_BYTES, context.allocator)
+  defer delete(buf)
+  result, encoded := comparison_json(buf, c)
+- if !encoded || !pdfcli.write_all(.Out, result) { return 1 }
++ if !encoded || !pdfcli.write_all(.Out, result) { _ = pdfcli.write_all(.Err, CATALOG_ANSWER_LOST); return 1 }
+  return 0
+ }
+diff --git a/odin/cmd/noko/default_catalog_darwin.odin b/odin/cmd/noko/default_catalog_darwin.odin
+index ff75a083..a987dedc 100644
+--- a/odin/cmd/noko/default_catalog_darwin.odin
++++ b/odin/cmd/noko/default_catalog_darwin.odin
+@@ -86,8 +86,8 @@ default_area :: proc(home: string, area: approot.Area, create: bool, prefix: str
+ 	return -1, .Refused
+ }
+ 
+-// The explicit root exactly as before and without any output, else the default
+-// folders. A read creates nothing.
++// The explicit root, else the default folders. A read creates nothing. A refused
++// explicit root prints nothing here, so every caller must say one line for it.
+ catalog_cli_root :: proc(need: Catalog_Need, prefix := "noko: workflow: ") -> (Catalog_Access, Catalog_Found) {
+ 	if catalog_root_explicit() {
+ 		root, ok := catalog_read_root()
+@@ -156,8 +156,8 @@ catalog_cli_open :: proc(access: Catalog_Access, need: Catalog_Need, prefix := "
+ }
+ 
+ // The catalog of one command, root and owner, or the exit status. unavailable
+-// is the caller's present message for a refused explicit root.
+-catalog_cli_acquire :: proc(need: Catalog_Need, unavailable := "") -> (access: Catalog_Access, owner: catalog.Owner, code: int) {
++// is the one line for a refused explicit root.
++catalog_cli_acquire :: proc(need: Catalog_Need, unavailable := CATALOG_ROOT_REFUSED) -> (access: Catalog_Access, owner: catalog.Owner, code: int) {
+ 	found: Catalog_Found
+ 	access, found = catalog_cli_root(need)
+ 	switch found {
+@@ -166,7 +166,7 @@ catalog_cli_acquire :: proc(need: Catalog_Need, unavailable := "") -> (access: C
+ 		default_say("noko: workflow: ", NO_WORKFLOW_TEXT)
+ 		return access, {}, 1
+ 	case .Refused:
+-		if !access.fallback && unavailable != "" {_ = pdfcli.write_all(.Err, unavailable)}
++		if !access.fallback {_ = pdfcli.write_all(.Err, unavailable)}
+ 		return access, {}, 1
+ 	}
+ 	err: catalog.Error
+diff --git a/odin/cmd/noko/events_agent_child_darwin.odin b/odin/cmd/noko/events_agent_child_darwin.odin
+index 8f9aa49e..9b1bb8d2 100644
+--- a/odin/cmd/noko/events_agent_child_darwin.odin
++++ b/odin/cmd/noko/events_agent_child_darwin.odin
+@@ -170,6 +170,7 @@ events_agent_child_main :: proc() -> int {
+ 	}
+ 	access, found := catalog_cli_root(.Read, "noko: events: ")
+ 	if found != .Ready {
++		if !access.fallback {_ = ees_write(.Err, "noko: events: catalog unavailable\n")}
+ 		return 1
+ 	}
+ 	defer catalog_close_root(access.root)
+diff --git a/odin/cmd/noko/task_commands_darwin.odin b/odin/cmd/noko/task_commands_darwin.odin
+index 5931ae78..5d73932c 100644
+--- a/odin/cmd/noko/task_commands_darwin.odin
++++ b/odin/cmd/noko/task_commands_darwin.odin
+@@ -273,7 +273,7 @@ command_decide :: proc(database: string, command: ^tc.Command, arena: mem.Alloca
+ 		choice = choice,
+ 	}
+ 	if input.decision_id == "" {return command_fail("invalid decision id")}
+-	if failure := trl.decide_recovering(database, input, command_now(), arena); failure != "" {return command_fail(failure)}
++	if failure := trl.decide_task(database, input, command_now(), arena); failure != "" {return command_fail(failure)}
+ 	out := strings.builder_make(arena)
+ 	strings.write_string(&out, `{"decision":`)
+ 	tc.json_write_string(&out, tc.choice_name(choice))
+diff --git a/odin/definitiongraphql/execute.odin b/odin/definitiongraphql/execute.odin
+index 9c326ba1..ccc7ed01 100644
+--- a/odin/definitiongraphql/execute.odin
++++ b/odin/definitiongraphql/execute.odin
+@@ -30,6 +30,27 @@ Request :: struct {
+ 	failure:     Domain_Error,
+ 	over_budget: bool,
+ 	budget:      int, // escaped bytes that each selected document may occupy
++	refused:     bool, // an allocation of this request failed, so nothing built from it is complete
++}
++
++// An arena that remembers a refused allocation. Builders and appends drop the
++// error, so the result is checked once, before a publication and before the answer.
++// lifetime: it lives in the resolver's frame and no returned value keeps it.
++@(private)
++Watch :: struct {
++	backing: mem.Allocator,
++	refused: ^bool,
++}
++
++@(private)
++watch_allocate :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
++	w := cast(^Watch)data
++	out, err := w.backing.procedure(w.backing.data, mode, size, alignment, old, old_size, loc)
++	#partial switch mode {
++	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
++		if err != nil {w.refused^ = true}
++	}
++	return out, err
+ }
+ 
+ init :: proc(api: ^Api, who: Principal, hooks: Host_Hooks) {
+@@ -70,16 +91,20 @@ resolve :: proc(host, who: rawptr, kind: gql.Op_Kind, field: string, args: gql.V
+ 		request.failure = .Scope_Insufficient
+ 		return {}, .Failed
+ 	}
++	request.refused = false
++	watch := Watch{arena, &request.refused}
++	a := mem.Allocator{watch_allocate, &watch}
+ 	value: gql.Value
+ 	failure: Domain_Error
+ 	switch op {
+-	case .History: value, failure = history_query(request, args, arena)
+-	case .Definition: value, failure = definition_query(request, args, arena)
+-	case .Diff: value, failure = diff_query(request, args, arena)
+-	case .Update, .Update_Prompt, .Restore, .Undo, .Redo: value, failure = navigate(request, op, args, arena)
+-	case .Import: value, failure = import_definition(request, args, arena)
+-	case .Export: value, failure = export_definition(request, args, arena)
++	case .History: value, failure = history_query(request, args, a)
++	case .Definition: value, failure = definition_query(request, args, a)
++	case .Diff: value, failure = diff_query(request, args, a)
++	case .Update, .Update_Prompt, .Restore, .Undo, .Redo: value, failure = navigate(request, op, args, a)
++	case .Import: value, failure = import_definition(request, args, a)
++	case .Export: value, failure = export_definition(request, args, a)
+ 	}
++	if failure == .None && request.refused {failure = .Definition_Unavailable}
+ 	if failure != .None {
+ 		request.failure = failure
+ 		return {}, .Failed
+@@ -141,11 +166,20 @@ valid_reason :: proc(reason: string) -> bool {
+ 
+ @(private)
+ object :: proc(a: mem.Allocator, fields: ..gql.Field_Value) -> gql.Value {
+-	out := make([]gql.Field_Value, len(fields), a)
++	out, err := make([]gql.Field_Value, len(fields), a)
++	if err != nil {return {}}
+ 	copy(out, fields)
+ 	return gql.v_obj(out)
+ }
+ 
++@(private)
++single :: proc(a: mem.Allocator, value: gql.Value) -> gql.Value {
++	out, err := make([]gql.Value, 1, a)
++	if err != nil {return {}}
++	out[0] = value
++	return gql.v_list(out)
++}
++
+ @(private)
+ decimal :: proc(n: i64, a: mem.Allocator) -> gql.Value {
+ 	digits: [20]u8
+@@ -187,7 +221,8 @@ version_value :: proc(request: ^Request, info: Version_Info, a: mem.Allocator) -
+ 
+ @(private)
+ diff_value :: proc(rows: []Diff_Row, a: mem.Allocator) -> gql.Value {
+-	items := make([]gql.Value, len(rows), a)
++	items, err := make([]gql.Value, len(rows), a)
++	if err != nil {return {}}
+ 	for row, i in rows {
+ 		items[i] = object(a,
+ 			{"path", gql.v_str(row.path)},
+@@ -226,7 +261,8 @@ history_query :: proc(request: ^Request, args: gql.Value, a: mem.Allocator) -> (
+ 	rows := api.hooks.history(api.hooks.ctx, api.principal, workflow, int(limit), a) or_return
+ 	rows = rows[:min(len(rows), int(limit))]
+ 	name, _ := text_arg(args, "workflowName")
+-	items := make([]gql.Value, len(rows), a)
++	items, err := make([]gql.Value, len(rows), a)
++	if err != nil {return {}, .Definition_Unavailable}
+ 	for row, i in rows {
+ 		actor, reason, ok := api.hooks.project_audit(api.hooks.ctx, api.principal, row.actor, row.reason, a)
+ 		if !ok {return {}, .Projection_Failed}
+@@ -322,15 +358,18 @@ admit :: proc(gate: rawptr, document: []u8) -> Domain_Error {
+ 	g := cast(^Gate)gate
+ 	if .Source not_in g.request.api.principal.grants {
+ 		_ = projected(g.request, document, g.arena) or_return
+-		return .None
++		return .Definition_Unavailable if g.request.refused else .None
+ 	}
+ 	tree := projected(g.request, document, g.arena) or_return
+-	if !fits(g.request, json_write(tree, g.arena)) {return .Definition_Unavailable}
++	text := json_write(tree, g.arena)
++	if g.request.refused || !fits(g.request, text) {return .Definition_Unavailable}
+ 	return .None
+ }
+ 
+ @(private)
+ publish :: proc(request: ^Request, publication: Publication, a: mem.Allocator) -> (Version_Info, Domain_Error) {
++	// A shortened document must never reach the store.
++	if request.refused {return {}, .Definition_Unavailable}
+ 	api := request.api
+ 	gate := Gate{request, a}
+ 	fenced := publication
+@@ -489,15 +528,15 @@ export_definition :: proc(request: ^Request, args: gql.Value, a: mem.Allocator)
+ 	tree := projected(request, document, a) or_return
+ 	content := json_write(tree, a)
+ 	write := flag_arg(input, "writeToSource")
++	if request.refused {return {}, .Definition_Unavailable}
+ 	if write {
+ 		if !fits(request, content) {return {}, .Definition_Unavailable}
+ 		if !api.hooks.export_source(api.hooks.ctx, api.principal, workflow, transmute([]u8)content) {
+ 			return {}, .Definition_Unavailable
+ 		}
+ 	}
+-	files := make([]gql.Value, 1, a)
+-	files[0] = object(a, {"path", gql.v_str("workflow.json")}, {"content", gql.v_str(content)})
+-	return object(a, {"files", gql.v_list(files)}, {"wroteToSource", gql.v_bool(write)}), .None
++	files := single(a, object(a, {"path", gql.v_str("workflow.json")}, {"content", gql.v_str(content)}))
++	return object(a, {"files", files}, {"wroteToSource", gql.v_bool(write)}), .None
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -536,16 +575,23 @@ probe_resolve :: proc(host, who: rawptr, kind: gql.Op_Kind, field: string, args:
+ 	op, known := operation_of(kind, field)
+ 	if !known {return {}, .Failed}
+ 	probe.called = true
+-	mark := gql.v_str(probe.mark)
++	refused := false
++	watch := Watch{a, &refused}
++	value := probe_value(probe.mark, op, mem.Allocator{watch_allocate, &watch})
++	if refused {return {}, .Failed}
++	return value, .None
++}
++
++@(private)
++probe_value :: proc(text: string, op: Operation, a: mem.Allocator) -> gql.Value {
++	mark := gql.v_str(text)
+ 	one := gql.v_str("1")
+ 	version := object(a, {"versionId", one}, {"revision", gql.v_int(1)}, {"documentJson", mark})
+ 	row := object(a, {"path", gql.v_str("/a")}, {"op", gql.v_str("replace")}, {"before", mark}, {"after", mark})
+-	rows := make([]gql.Value, 1, a)
+-	rows[0] = row
++	rows := single(a, row)
+ 	switch op {
+ 	case .History:
+-		audit := make([]gql.Value, 1, a)
+-		audit[0] = object(a,
++		return single(a, object(a,
+ 			{"auditId", one},
+ 			{"workflowName", gql.v_str("w")},
+ 			{"versionId", one},
+@@ -554,18 +600,16 @@ probe_resolve :: proc(host, who: rawptr, kind: gql.Op_Kind, field: string, args:
+ 			{"reason", gql.v_str("r")},
+ 			{"createdAt", gql.v_str("t")},
+ 			{"retained", gql.v_bool(true)},
+-		)
+-		return gql.v_list(audit), .None
+-	case .Definition: return version, .None
+-	case .Diff: return gql.v_list(rows), .None
+-	case .Update, .Update_Prompt, .Restore, .Undo, .Redo: return object(a, {"version", version}), .None
+-	case .Import: return object(a, {"outcome", gql.v_str("differs")}, {"version", version}, {"diff", gql.v_list(rows)}), .None
++		))
++	case .Definition: return version
++	case .Diff: return rows
++	case .Update, .Update_Prompt, .Restore, .Undo, .Redo: return object(a, {"version", version})
++	case .Import: return object(a, {"outcome", gql.v_str("differs")}, {"version", version}, {"diff", rows})
+ 	case .Export:
+-		files := make([]gql.Value, 1, a)
+-		files[0] = object(a, {"path", gql.v_str("workflow.json")}, {"content", mark})
+-		return object(a, {"files", gql.v_list(files)}, {"wroteToSource", gql.v_bool(false)}), .None
++		files := single(a, object(a, {"path", gql.v_str("workflow.json")}, {"content", mark}))
++		return object(a, {"files", files}, {"wroteToSource", gql.v_bool(false)})
+ 	}
+-	return {}, .Failed
++	return {}
+ }
+ 
+ @(private)
+diff --git a/odin/definitiongraphql/json.odin b/odin/definitiongraphql/json.odin
+index fe2ddaff..3173a01a 100644
+--- a/odin/definitiongraphql/json.odin
++++ b/odin/definitiongraphql/json.odin
+@@ -416,7 +416,8 @@ parse_patch :: proc(text: string, a: mem.Allocator) -> (operations: []Patch_Oper
+ 	if len(text) > MAX_PATCH_BYTES {return nil, false}
+ 	root, parsed := json_parse(text, a)
+ 	if !parsed || root.kind != .Array || len(root.items) > MAX_PATCH_OPERATIONS {return nil, false}
+-	out := make([]Patch_Operation, len(root.items), a)
++	out, err := make([]Patch_Operation, len(root.items), a)
++	if err != nil {return nil, false}
+ 	names := [Patch_Kind]string{.Add = "add", .Remove = "remove", .Replace = "replace", .Test = "test"}
+ 	for &row, i in root.items {
+ 		if row.kind != .Object {return nil, false}
+diff --git a/odin/definitiongraphql/memoryhost/contract_test.odin b/odin/definitiongraphql/memoryhost/contract_test.odin
+index df410a5a..f0185b87 100644
+--- a/odin/definitiongraphql/memoryhost/contract_test.odin
++++ b/odin/definitiongraphql/memoryhost/contract_test.odin
+@@ -424,7 +424,13 @@ contract_allocation_failure_never_publishes_a_partial_document :: proc(t: ^testi
+ contract_variables_operation_name_and_retention :: proc(t: ^testing.T) {
+ 	b := start(t)
+ 	defer stop(b)
+-	body, outcome := send(t, b, `{"query":"query A($n: String!) { picked: workflowDefinition(workflowName: $n) { revision } } query B { workflowDefinition(workflowName: \"other\") { revision } }","operationName":"A","variables":{"n":"safe"}}`)
++	// Root fields are charged over every operation of the document.
++	two, two_outcome := send(t, b, `{"query":"query A($n: String!) { picked: workflowDefinition(workflowName: $n) { revision } } query B { workflowDefinition(workflowName: \"other\") { revision } }","operationName":"A","variables":{"n":"safe"}}`)
++	testing.expect_value(t, two_outcome, gql.Outcome.Rejected)
++	testing.expect_value(t, two, `{"errors":[{"message":"Resource limit exceeded","extensions":{"code":"RESOURCE_LIMIT","limit":"root_fields"}}]}`)
++	_, wrong := send(t, b, `{"query":"query A($n: String!) { picked: workflowDefinition(workflowName: $n) { revision } }","operationName":"B","variables":{"n":"safe"}}`)
++	testing.expect_value(t, wrong, gql.Outcome.Rejected)
++	body, outcome := send(t, b, `{"query":"query A($n: String!) { picked: workflowDefinition(workflowName: $n) { revision } }","operationName":"A","variables":{"n":"safe"}}`)
+ 	testing.expect_value(t, outcome, gql.Outcome.Data)
+ 	testing.expect_value(t, body, `{"data":{"picked":{"revision":1}}}`)
+ 	has(t, ask(t, b, PATCH_NAME), `"revision":2`)
+@@ -438,3 +444,64 @@ contract_variables_operation_name_and_retention :: proc(t: ^testing.T) {
+ 	refused(t, ask(t, b, fill(UNDO, "3")), .Definition_Conflict_Or_Invalid)
+ 	has(t, ask(t, b, fill(UNDO, "4")), `"versionId":"1","revision":5`)
+ }
++
++// Refuses exactly one request and grants every later one.
++// lifetime: the test owns it and backing for the whole call.
++@(private = "file")
++Refuse_One :: struct {
++	backing: mem.Allocator,
++	at:      int,
++	hit:     bool,
++}
++
++@(private = "file")
++refuse_one :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
++	f := (^Refuse_One)(data)
++	#partial switch mode {
++	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
++		f.at -= 1
++		if f.at == 0 {
++			f.hit = true
++			return nil, .Out_Of_Memory
++		}
++	}
++	return f.backing.procedure(f.backing.data, mode, size, alignment, old, old_size, loc)
++}
++
++@(test)
++contract_one_refused_allocation_never_shortens_a_document :: proc(t: ^testing.T) {
++	input := []gql.Field_Value {
++		{"workflowName", gql.v_str("safe")},
++		{"expectedVersionId", gql.v_str("1")},
++		{"expectedRevision", gql.v_int(1)},
++		{"patchJson", gql.v_str(`[{"op":"replace","path":"/name","value":"two"}]`)},
++	}
++	args := gql.v_obj([]gql.Field_Value{{"input", gql.v_obj(input)}})
++	answered := false
++	for at := 1; at < 4000 && !answered; at += 1 {
++		b := start(t)
++		// The arena itself always grants. Only the request sees the refusal.
++		arena: virtual.Arena
++		testing.expect(t, virtual.arena_init_growing(&arena) == nil)
++		one := Refuse_One{virtual.arena_allocator(&arena), at, false}
++		request := dg.Request{api = &b.api, budget = max(int)}
++		value, err := dg.resolve(&request, dg.principal(&b.api), .Mutation, "updateWorkflowDefinition", args, mem.Allocator{refuse_one, &one})
++		flow := find(&b.host, SAFE)
++		if b.host.publications != 0 {
++			testing.expectf(t, flow.docs[2] == `{"name":"two","prompt":"first","secret":"private-sentinel"}`, "allocation %d published %s", at, flow.docs[2])
++		}
++		if one.hit {
++			testing.expectf(t, err == .Failed, "allocation %d was refused and still answered", at)
++		} else {
++			answered = true
++			version, _ := gql.value_get(value, "version")
++			id, _ := gql.value_get(version, "versionId")
++			text, _ := gql.value_get(version, "documentJson")
++			testing.expect(t, err == .None && id.s == "2" && text.s == `{"name":"two","prompt":"first"}`)
++			testing.expect(t, at > 20)
++		}
++		virtual.arena_destroy(&arena)
++		stop(b)
++	}
++	testing.expect(t, answered)
++}
+diff --git a/odin/memory/store/retention_test.odin b/odin/memory/store/retention_test.odin
+index 9bc251e1..1108ca32 100644
+--- a/odin/memory/store/retention_test.odin
++++ b/odin/memory/store/retention_test.odin
+@@ -580,6 +580,34 @@ unsafe_sidecars_and_links_are_refused :: proc(t: ^testing.T) {
+ 	destroy_plan(plan)
+ }
+ 
++// A writer that stopped before its first sync leaves a journal of zero bytes.
++// Strict readers refuse it. A plain read removes it and shows the committed state.
++@(test)
++plain_read_settles_a_cold_journal :: proc(t: ^testing.T) {
++	root := r_root(t)
++	defer r_drop(root)
++	testing.expect_value(t, r_put(root, "a", "k", .Put, 0, "d1", "v"), Error.None)
++	_, _, _, serr := snapshot(root, "a", "s")
++	testing.expect_value(t, serr, Error.None)
++	journal := strings.clone_to_cstring(fmt.tprintf("%s/memory.sqlite-journal", root), context.temp_allocator)
++	fd := posix.open(journal, {.CREAT, .EXCL, .WRONLY}, {.IRUSR, .IWUSR})
++	testing.expect(t, fd >= 0)
++	zero: [512]u8
++	testing.expect(t, posix.write(fd, raw_data(zero[:]), len(zero)) == len(zero))
++	testing.expect(t, posix.close(fd) == .OK)
++	_, busy := gc_dry_run(root, {}, false, 10)
++	testing.expect_value(t, busy, Error.Busy)
++	testing.expect(t, posix.access(journal) == .OK)
++	v, err := get(root, "a", "k", 0)
++	testing.expect_value(t, err, Error.None)
++	testing.expect_value(t, string(v), "v")
++	destroy_bytes(v)
++	testing.expect(t, posix.access(journal) != .OK)
++	plan, perr := r_plan(root)
++	testing.expect_value(t, perr, Error.None)
++	destroy_plan(plan)
++}
++
+ when FAULTS {
+ 	@(private = "file")
+ 	hook_state: struct {
+@@ -588,6 +616,9 @@ when FAULTS {
+ 		point:  Fault_Point,
+ 		busy_a: Error,
+ 		busy_b: Error,
++		get:    Error,
++		seen:   bool,
++		kept:   bool, // the journal of the live writer outlived a refused read
+ 		token:  memory.Digest,
+ 	}
+ 
+@@ -603,6 +634,13 @@ when FAULTS {
+ 		hook_state.busy_b = r_apply(hook_state.root, hook_state.token, {}, false, 10)
+ 		_, e3 := stage(hook_state.root, "b", "late", transmute([]u8)string("claimed"))
+ 		hook_state.stage = int(e3)
++		// A plain read beside the live writer serves the committed state.
++		v, e4 := get(hook_state.root, "a", "k", 0)
++		hook_state.seen = string(v) == "v"
++		destroy_bytes(v)
++		hook_state.get = e4
++		journal := strings.clone_to_cstring(fmt.tprintf("%s/memory.sqlite-journal", hook_state.root), context.temp_allocator)
++		hook_state.kept = posix.access(journal) == .OK
+ 		hook = saved
+ 		return .None
+ 	}
+@@ -627,6 +665,8 @@ when FAULTS {
+ 		testing.expect_value(t, hook_state.busy_a, Error.Busy)
+ 		testing.expect_value(t, hook_state.busy_b, Error.Busy)
+ 		testing.expect_value(t, Error(hook_state.stage), Error.Busy)
++		testing.expect_value(t, hook_state.get, Error.None)
++		testing.expect(t, hook_state.seen && hook_state.kept)
+ 		// The bytes are active, so they are protected after the commit.
+ 		plan, perr := r_plan(root)
+ 		testing.expect_value(t, perr, Error.None)
+@@ -658,6 +698,8 @@ when FAULTS {
+ 		testing.expect_value(t, applied.deleted, 1)
+ 		// The writer that raced the held lock failed busy and must retry.
+ 		testing.expect_value(t, Error(hook_state.stage), Error.Busy)
++		testing.expect_value(t, hook_state.get, Error.None)
++		testing.expect(t, hook_state.seen && hook_state.kept)
+ 		destroy_plan(applied)
+ 		destroy_plan(plan)
+ 		testing.expect_value(t, r_scalar(root, "SELECT count(*) FROM blobs"), i64(1))
+diff --git a/odin/memory/store/store_darwin.odin b/odin/memory/store/store_darwin.odin
+index b79d2b45..498ce390 100644
+--- a/odin/memory/store/store_darwin.odin
++++ b/odin/memory/store/store_darwin.odin
+@@ -257,6 +257,11 @@ open_conn :: proc(root: string, mode: Mode, strict := false) -> (c: Conn, err: E
+ 			return c, .Corrupt
+ 		}
+ 	}
++	if mode == .Read {
++		if e := settle_journal(&c); e != .None {
++			return c, e
++		}
++	}
+ 	begin: cstring = "BEGIN IMMEDIATE"
+ 	if mode == .Read || mode == .Read_Only {
+ 		begin = "BEGIN"
+@@ -270,6 +275,29 @@ open_conn :: proc(root: string, mode: Mode, strict := false) -> (c: Conn, err: E
+ 	return c, err
+ }
+ 
++// A writer that stopped before its first sync leaves a journal without a valid
++// header. SQLite does not call it hot, so no read removes it, and every strict
++// read-only open would stay busy. Leaving the persistent mode makes SQLite
++// recover a hot journal, then delete the file under its write lock. While a
++// live writer holds that lock the journal stays.
++@(private)
++settle_journal :: proc(c: ^Conn) -> Error {
++	st: posix.stat_t
++	if posix.fstatat(c.dir, DB_NAME + "-journal", &st, {.SYMLINK_NOFOLLOW}) != .OK {
++		return .None if posix.errno() == .ENOENT else .Io
++	}
++	// Anything else than our own journal is left to SQLite as before.
++	if sys_mode(st) != 0o100600 || u32(st.st_uid) != u32(posix.geteuid()) || st.st_nlink != 1 {
++		return .None
++	}
++	for sql in ([2]cstring{"PRAGMA journal_mode=PERSIST", "PRAGMA journal_mode=DELETE"}) {
++		if e := exec(c.db, sql); e != .None {
++			return e
++		}
++	}
++	return .None
++}
++
+ // Create the database file for an initializing put. An existing file,
+ // including an interrupted empty initialization, is used as is.
+ @(private)
+diff --git a/odin/pkgstore/local/faults_darwin_test.odin b/odin/pkgstore/local/faults_darwin_test.odin
+index 409dad8e..4e5977cf 100644
+--- a/odin/pkgstore/local/faults_darwin_test.odin
++++ b/odin/pkgstore/local/faults_darwin_test.odin
+@@ -95,6 +95,8 @@ fixture :: proc(t: ^testing.T) -> (f: ^Fixture) {
+ 
+ @(private)
+ fixture_destroy :: proc(f: ^Fixture) {
++	context.allocator = vmem.arena_allocator(&f.arena)
++	context.temp_allocator = context.allocator
+ 	work_destroy(&f.setup)
+ 	vmem.arena_destroy(&f.arena)
+ 	free(f, runtime.heap_allocator())
+diff --git a/odin/records/pattern.odin b/odin/records/pattern.odin
+index eda5f4aa..1a9cc793 100644
+--- a/odin/records/pattern.odin
++++ b/odin/records/pattern.odin
+@@ -204,6 +204,32 @@ enqueue :: proc(m: ^Machine, l, j: int) {
+ 	m.lens[l] += 1
+ }
+ 
++// Bytes from pos that match_branch would pass without a live state, charged and
++// polled exactly as match_branch does: one step for a boundary where a front
++// anchor cannot hold, two where the first atom starts and fails. Only ASCII is
++// passed, so a skipped byte is a whole scalar. A line feed is never passed.
++@(private)
++skip_dead :: proc(alt: Alt, first: Slot, text: string, pos: int, after_lf: bool, r: ^Query_Result, run: Run) -> (n: int, stop: Reason) {
++	units := 2
++	if alt.front {
++		if pos == 0 || after_lf {return 0, .None}
++		units = 1
++	} else if first.mode != .Plain && first.mode != .Plus {
++		return 0, .None
++	}
++	for i in pos ..< len(text) {
++		c := text[i]
++		if c >= utf8.RUNE_SELF || c == '\n' || (units == 2 && rune(c) == first.r) {break}
++		for _ in 0 ..< units {
++			if run.poll != nil && run.poll(run.data, r.visited) {return n, .Interrupted}
++			if r.steps >= run.limit {return n, .Transitions}
++			r.steps += 1
++		}
++		n += 1
++	}
++	return n, .None
++}
++
+ // Match one branch against the text. Every scalar boundary including the
+ // start and the end is tried. A stop reason other than None means the answer
+ // is unknown.
+@@ -219,7 +245,14 @@ match_branch :: proc(m: ^Machine, b: int, text: string, r: ^Query_Result, run: R
+ 	m.gens[1] = m.gen
+ 	pos := 0
+ 	after_lf := false
++	first := m.slots[base]
+ 	for {
++		if m.lens[cur] == 0 {
++			// Boundaries where no state lives and none can start.
++			skipped, s := skip_dead(alt, first, text, pos, after_lf, r, run)
++			if s != .None {return false, s}
++			if skipped > 0 {pos, after_lf = pos + skipped, false}
++		}
+ 		if s := charge(r, run); s != .None {
+ 			return false, s
+ 		}
+diff --git a/odin/statestep/host/host_darwin_test.odin b/odin/statestep/host/host_darwin_test.odin
+index 71726263..545d81a7 100644
+--- a/odin/statestep/host/host_darwin_test.odin
++++ b/odin/statestep/host/host_darwin_test.odin
+@@ -148,7 +148,7 @@ a_new_directory_answers_reads_without_a_hit :: proc(t: ^testing.T) {
+ 	listed := step(dir, .Routine_List, `{}`)
+ 	testing.expect_value(t, listed.o, Outcome.Done)
+ 	testing.expect(t, strings.contains(listed.text, `"count":0`))
+-	testing.expect_value(t, step(dir, .Routine_Get, `{"routineId":"r"}`).text, refused("noko/routine-get", "missing"))
++	testing.expect_value(t, step(dir, .Routine_Get, `{"routineId":"00000000000000000000000000000001"}`).text, refused("noko/routine-get", "missing"))
+ 	testing.expect(t, !os.exists(strings.concatenate({dir, "/routines/routines.db"}, context.temp_allocator)))
+ 	testing.expect_value(t, step(dir, .Memory_Load, `{}`).o, Outcome.Done)
+ 	testing.expect_value(t, step(dir, .Cache_Get, `{"cacheId":"c","key":"k"}`).o, Outcome.Done)
+diff --git a/odin/storagecompact/check.py b/odin/storagecompact/check.py
+index f88acad0..8766c9f4 100644
+--- a/odin/storagecompact/check.py
++++ b/odin/storagecompact/check.py
+@@ -17,10 +17,14 @@ sys.path.insert(0, str(ROOT / "scripts"))
+ from noko_simulation import run_dir  # noqa: E402
+ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+ import check_modes  # noqa: E402
++sys.path.insert(0, str(ROOT / "tests"))
++from private_scratch import private_scratch  # noqa: E402
+ 
+ os.chdir(ROOT)
+ RUN = run_dir(ROOT) / "storagecompact-check"
+ RUN.mkdir()
++# The product refuses a store below a folder that others can write.
++PRIVATE = private_scratch(RUN)
+ DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
+ SPEC = "odin/storagecompact/model.qnt"
+ NAMED = ["overlap", "zero_free", "bad_counts", "overflow", "plan_live", "busy_default", "live_success",
+@@ -67,7 +71,7 @@ run("lean", [".raven/raven", "lean", "prove", "odin/storagecompact/proofs/Storag
+ 
+ # Native tests, checked memory and exact counts. Each mode has a fresh fixture.
+ for mode in check_modes.select(("none", "speed")):
+-    fixture = RUN / f"fixture-{mode}"
++    fixture = PRIVATE / f"fixture-{mode}"
+     (fixture / ".raven").mkdir(parents=True, mode=0o700)
+     out = run(f"unit-{mode}", ["odin", "test", ROOT / "tests/storage_compact/native", "-vet", f"-o:{mode}",
+                                "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+@@ -123,6 +127,6 @@ for label, extra in check_modes.select((("checked", ["-debug"]), ("speed", ["-o:
+                                f"-out:{binary}"])
+     binaries[label] = binary
+ run("linkage", ["nm", RUN / f"noko-{check_modes.last('checked')}"], contains=["sqlite3_db_readonly", "sqlite3_file_control"])
+-run("cli", ["python", "-B", "tests/storage_compact/check.py", RUN / "cli", binaries["checked"],
++run("cli", ["python", "-B", "tests/storage_compact/check.py", PRIVATE / "cli", binaries["checked"],
+             check_modes.path(binaries, "speed"), binaries["pause"]])
+ print(f"\nstoragecompact gate ok: {COUNTER[0]} commands, logs in {RUN}", flush=True)
+diff --git a/odin/taskreconcile/local/decide_darwin.odin b/odin/taskreconcile/local/decide_darwin.odin
+index 1dde57ad..4689f609 100644
+--- a/odin/taskreconcile/local/decide_darwin.odin
++++ b/odin/taskreconcile/local/decide_darwin.odin
+@@ -16,31 +16,6 @@ Decide_Input :: struct {
+ 	choice:                       tc.Choice,
+ }
+ 
+-@(private = "file")
+-Attempt_Row :: struct {
+-	id, session, state, payload:     string,
+-	generation, superseded_by_fence: i64,
+-}
+-
+-@(private = "file")
+-latest_attempt :: proc(db: ^Db, task: string) -> (row: Attempt_Row, found, ok: bool) {
+-	stmt := prepare(db, "SELECT attempt_id,session_id,state,payload_json,generation,COALESCE(superseded_by_fence,-1) FROM work_attempts WHERE task_id=?1 ORDER BY generation DESC LIMIT 1", {task}) or_return
+-	defer _ = sqlite3_finalize(stmt)
+-	rc := sqlite3_step(stmt)
+-	if rc == STEP_DONE {return {}, false, true}
+-	if rc != STEP_ROW {
+-		db_note(db)
+-		return
+-	}
+-	row.id = column_string(db, stmt, 0) or_return
+-	row.session = column_string(db, stmt, 1) or_return
+-	row.state = column_string(db, stmt, 2) or_return
+-	row.payload = column_string(db, stmt, 3) or_return
+-	row.generation = column_integer(stmt, 4) or_return
+-	row.superseded_by_fence = column_integer(stmt, 5) or_return
+-	return row, true, true
+-}
+-
+ // The verified stored session. A missing or unverifiable one is not loaded.
+ @(private = "file")
+ session_facts :: proc(db: ^Db, id: string) -> (out: tc.Session_Facts) {
+@@ -151,6 +126,26 @@ decide_task :: proc(database: string, input: Decide_Input, now: tr.Instant, allo
+ 
+ 	cancelling, cancel_ok := one_integer(db, "SELECT count(*) FROM work_cancellations WHERE session_id=?1 AND (pending<>0 OR pending_handover<>0)", {attempt.session})
+ 	if !cancel_ok {return db_message(db)}
++	// A reject or rerun of a task left running by a fenced owner reconciles that
++	// attempt and records the decision in one transaction. A refused decision
++	// rolls the reconciliation back.
++	if input.choice == .Reject || input.choice == .Rerun {
++		newer, newer_ok := one_integer(db, "SELECT count(*) FROM work_attempts WHERE task_id=?1 AND generation>=?2 AND attempt_id<>?3", {input.task, attempt.generation, attempt.id})
++		leased, leased_ok := one_integer(db, "SELECT count(*) FROM work_leases l JOIN work_attempts a ON a.session_id=l.session_id WHERE a.task_id=?1 AND l.state='active'", {input.task})
++		if !newer_ok || !leased_ok {return db_message(db)}
++		if tc.recoverable({
++			running = row.state == "running",
++			terminal = newer == 0 && attempt.state == "terminal",
++			fenced = attempt.launch_phase == "fenced",
++			superseded_by_fence = attempt.superseded_by_fence,
++			task_fence = row.fence,
++			leased = leased != 0,
++			cancel_pending = cancelling != 0,
++		}) {
++			if !reconcile_fenced(db, input.task, attempt.session, "needsDecision") {return db_message(db)}
++			row.state, attempt.state = "needsDecision", "reconciled"
++		}
++	}
+ 	facts := tc.Facts{
+ 		needs_decision = row.state == "needsDecision",
+ 		version = row.version,
+diff --git a/odin/taskreconcile/local/local_darwin_test.odin b/odin/taskreconcile/local/local_darwin_test.odin
+index f02c30bb..33f44cca 100644
+--- a/odin/taskreconcile/local/local_darwin_test.odin
++++ b/odin/taskreconcile/local/local_darwin_test.odin
+@@ -16,7 +16,7 @@ SCHEMA :: #load("../../../tests/task_reconcile/schema.sql", string)
+ @(private = "file")
+ ROWS := [?]cstring {
+ 	"PRAGMA user_version=15",
+-	`INSERT INTO workflow_runtime_snapshots VALUES('s','s',NULL,'{"sessionId":"s","rootSessionId":"s","status":"running","failureKind":null,"updatedAt":"2020-01-01T00:00:00Z","_rielaExecutionCount":0,"_rielaExecutionWitness":"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"}')`,
++	`INSERT INTO workflow_runtime_snapshots VALUES('s','s',NULL,'{"sessionId":"s","rootSessionId":"s","status":"running","failureKind":null,"updatedAt":"1970-01-01T00:02:00Z","_rielaExecutionCount":0,"_rielaExecutionWitness":"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"}')`,
+ 	`INSERT INTO work_tasks VALUES('t','i',1,3,'running','{"id":"t","version":1,"fence":3,"state":"running"}')`,
+ 	`INSERT INTO work_attempts VALUES('s','a','t','running','nodeStarted',NULL,'{"id":"a","taskId":"t","sessionId":"s","state":"running","launch":{"phase":"nodeStarted"}}')`,
+ 	"INSERT INTO work_leases VALUES('s',4,'active','d','1970-01-01T00:02:30Z')",
+diff --git a/odin/taskreconcile/local/tasks_darwin.odin b/odin/taskreconcile/local/tasks_darwin.odin
+index cf2ee01c..e3642f6c 100644
+--- a/odin/taskreconcile/local/tasks_darwin.odin
++++ b/odin/taskreconcile/local/tasks_darwin.odin
+@@ -7,9 +7,7 @@ package reconcilestore
+ // transaction of a write is then rolled back.
+ 
+ import "core:sys/posix"
+-import tr ".."
+ import st "../../runstore"
+-import tc "../../taskcommand"
+ 
+ // Stored task payloads in ascending id order. An empty id selects every task. A
+ // missing database or table is an empty result. Nothing is written.
+@@ -164,80 +162,3 @@ accept_clear :: proc(db: ^Db, task: string, row: ^Task_Row, attempt: ^Attempt_Ro
+ 	}
+ 	return plain == 1, true
+ }
+-
+-// `decide` for the CLI. A reject or rerun of a task left running by a fenced
+-// owner reconciles that attempt and records the decision in one transaction.
+-// Every other case is decide_task.
+-decide_recovering :: proc(database: string, input: Decide_Input, now: tr.Instant, allocator := context.allocator) -> (message: string) {
+-	if input.choice == .Reject || input.choice == .Rerun {
+-		orphaned, outcome := decide_orphan(database, input, now, allocator)
+-		if orphaned {return outcome}
+-	}
+-	return decide_task(database, input, now, allocator)
+-}
+-
+-// handled is false, with nothing written, when there is no fenced owner to
+-// recover. A refused decision rolls the reconciliation back.
+-@(private = "file")
+-decide_orphan :: proc(database: string, input: Decide_Input, now: tr.Instant, allocator := context.allocator) -> (handled: bool, message: string) {
+-	w := Writer{db = {allocator = allocator}}
+-	defer writer_end(&w)
+-	if wrong := writer_begin(&w, database); wrong != "" {return true, wrong}
+-	db := &w.db
+-
+-	attempt, attempted, attempt_read := latest_attempt(db, input.task)
+-	if !attempt_read {return true, db_message(db)}
+-	row, found, read := task_row(db, input.task)
+-	if !read {return true, db_message(db)}
+-	if !attempted || !found || !row.consistent {return}
+-
+-	cancelling, a := one_integer(db, "SELECT count(*) FROM work_cancellations WHERE session_id=?1 AND (pending<>0 OR pending_handover<>0)", {attempt.session})
+-	newer, b := one_integer(db, "SELECT count(*) FROM work_attempts WHERE task_id=?1 AND generation>=?2 AND attempt_id<>?3", {input.task, attempt.generation, attempt.id})
+-	leased, c := one_integer(db, "SELECT count(*) FROM work_leases l JOIN work_attempts a ON a.session_id=l.session_id WHERE a.task_id=?1 AND l.state='active'", {input.task})
+-	if !a || !b || !c {return true, db_message(db)}
+-	if !tc.recoverable({
+-		running = row.state == "running",
+-		terminal = newer == 0 && attempt.state == "terminal",
+-		fenced = attempt.launch_phase == "fenced",
+-		superseded_by_fence = attempt.superseded_by_fence,
+-		task_fence = row.fence,
+-		leased = leased != 0,
+-		cancel_pending = cancelling != 0,
+-	}) {
+-		return
+-	}
+-	if !reconcile_fenced(db, input.task, attempt.session, "needsDecision") {return true, db_message(db)}
+-
+-	active, d := one_integer(db, "SELECT count(*) FROM work_attempts WHERE task_id=?1 AND state IN ('prepared','running')", {input.task})
+-	reserved, e := one_integer(db, "SELECT count(*) FROM work_pending_reservations WHERE task_id=?1 AND consumed=0", {input.task})
+-	if !d || !e {return true, db_message(db)}
+-	// Recovery established the latest, unleased and uncancelled attempt.
+-	verdict := tc.decide(input.choice, {
+-		needs_decision = true,
+-		version = row.version,
+-		expected = input.expected,
+-		fence = row.fence,
+-		superseded_by_fence = attempt.superseded_by_fence,
+-		reconciled = true,
+-		latest = true,
+-		busy = active != 0,
+-		reserved = reserved != 0,
+-	})
+-	if verdict.refusal != .None {return true, tc.refusal_message(verdict.refusal)}
+-
+-	used, f := one_integer(db, "SELECT count(*) FROM work_decisions WHERE id=?1", {input.decision_id})
+-	if !f {return true, db_message(db)}
+-	if used != 0 {return true, "decision id conflict"}
+-	kind := `{"kind":"reject","reason":""}` if input.choice == .Reject else `{"kind":"rerun","from_step_id":null}`
+-	stamp_buf: [tr.TIMESTAMP_BYTES]u8
+-	stamp := tr.format_rfc3339(now, .Millis, &stamp_buf)
+-	state := tc.effect_state(verdict.effect)
+-	written := run(db, "INSERT INTO work_decisions(id,task_id,session_id,payload_json) VALUES(?1,?2,?3,json_object('id',?1,'task_id',?2,'attempt_id',?4,'producer','human','kind',json(?5),'reason',?6,'caused_by',json('[]'),'created_at',?7))",
+-			{input.decision_id, input.task, attempt.session, attempt.id, kind, input.principal, stamp}, 1) &&
+-		run(db, "INSERT INTO work_decision_applications(decision_id,payload_json) VALUES(?1,json_object('attemptId',?2,'fromVersion',?3,'taskId',?4,'toVersion',?5))",
+-			{input.decision_id, attempt.id, row.version, input.task, verdict.version}, 1) &&
+-		run(db, "UPDATE work_tasks SET state=?3,version=?4,payload_json=json_set(payload_json,'$.state',?3,'$.version',?4) WHERE id=?1 AND version=?2 AND fence=?5",
+-			{input.task, row.version, state, verdict.version, verdict.fence}, 1)
+-	if !written {return true, db_message(db)}
+-	return true, writer_commit(&w)
+-}
+diff --git a/odin/webauth/local/service_darwin.odin b/odin/webauth/local/service_darwin.odin
+index aef5fe03..b7937549 100644
+--- a/odin/webauth/local/service_darwin.odin
++++ b/odin/webauth/local/service_darwin.odin
+@@ -295,7 +295,7 @@ login_finish :: proc(
+ 	ceremony := wa.take_ceremony(&service.runtime, ceremony_id, .Login, at) or_return
+ 	admit_session(service, at) or_return
+ 	subject, find_err := authlocal.find_active_credential(&service.users, input.id, allocator)
+-	if find_err != .None {return {}, from_store(find_err)}
++	if find_err != .None {return {}, .Unauthorized if find_err == .Missing else from_store(find_err)}
+ 	defer authlocal.release_subject(&subject, allocator)
+ 	wa.subject_admit_decision(true, true, true, subject.credential.revoked) or_return
+ 	response := input
+diff --git a/odin/workboard/treereplay/main.odin b/odin/workboard/treereplay/main.odin
+index d6926964..3e863aa7 100644
+--- a/odin/workboard/treereplay/main.odin
++++ b/odin/workboard/treereplay/main.odin
+@@ -10,6 +10,7 @@ package main
+ 
+ import "core:crypto/ed25519"
+ import "core:fmt"
++import vmem "core:mem/virtual"
+ import "core:mem"
+ import "core:os"
+ import q "../../../vendor/raven/quint-odin"
+@@ -42,6 +43,7 @@ Actor :: struct {
+ 	key:  wb.Key,
+ }
+ Replay_State :: struct {
++	models: vmem.Arena, // owns the link lists of cur and prev, released by cleanup
+ 	board:                   wb.State,
+ 	ids:                     [6]wb.Task_ID,
+ 	owner, worker, reviewer: Actor,
+@@ -169,6 +171,7 @@ reason_name :: proc(r: wb.Reason) -> string {
+ 
+ cleanup :: proc(s: ^Replay_State) {
+ 	if s.started {wb.state_release(&s.board)}
++	vmem.arena_destroy(&s.models)
+ 	s^ = {}
+ }
+ 
+@@ -342,6 +345,9 @@ observe :: proc(s: ^Replay_State) {
+ 			case .Pending: m.ph[slot - 1] = 2
+ 			case .Accepted: m.ph[slot - 1] = 3
+ 			case .Returned: m.ph[slot - 1] = 4
++			case .Suspended: m.ph[slot - 1] = 5
++			case .Interrupted: m.ph[slot - 1] = 6
++			case .Cancelled: m.ph[slot - 1] = 7
+ 			}
+ 		}
+ 	}
+@@ -349,6 +355,8 @@ observe :: proc(s: ^Replay_State) {
+ 		x, y := slot_of(s, d.task), slot_of(s, d.required)
+ 		if x >= 1 && x <= 4 && y >= 1 && y <= 4 {m.dm[(x - 1) * 4 + (y - 1)] = 1}
+ 	}
++	m.lk = make([dynamic]u64, vmem.arena_allocator(&s.models))
++	m.lid = make([dynamic]u64, vmem.arena_allocator(&s.models))
+ 	for l in s.board.links {
+ 		append(&m.lk, slot_of(s, l.from) * 10 + slot_of(s, l.to))
+ 		append(&m.lid, u64(l.id))
+@@ -396,5 +404,8 @@ main :: proc() {
+ 		action_name = action_name, cleanup = cleanup,
+ 	}
+ 	if code := q.run_cli(driver); code != 0 {os.exit(code)}
+-	if runs == 0 || steps == 0 {os.exit(1)}
++	// A minimized trace may hold only the initial state. The gate requires steps
++	// of every full replay.
++	if runs == 0 {os.exit(1)}
++	fmt.println("replayed steps:", steps)
+ }
+diff --git a/odin/workdeliverables/deliverables_test.odin b/odin/workdeliverables/deliverables_test.odin
+index 1e0d1ea7..effe0af9 100644
+--- a/odin/workdeliverables/deliverables_test.odin
++++ b/odin/workdeliverables/deliverables_test.odin
+@@ -7,7 +7,7 @@ import "core:strings"
+ import "core:testing"
+ 
+ REPO_OK :: `{"kind":"repository","repository":{"root":"/r","remote":"origin","branch":"main","baseRevision":"abc","dirtyPaths":[],"state":{"kind":"published"},"headCommit":"def"}}`
+-DOC_OK :: `{"kind":"document","document":{"store":"docs","ids":[],"producedByStepIds":["s1"],"instance":""}}`
++DOC_OK :: `{"kind":"document","document":{"store":"docs","ids":[],"producedByStepIds":["s1"],"instance":"i"}}`
+ LOCAL_OK :: `{"kind":"localOnly","localOnly":{"kind":"scratch","path":"/tmp/x"}}`
+ SHA :: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+ 
+@@ -25,9 +25,9 @@ bundle :: proc(files: int, each_bytes: u64, written := "2024-02-29T10:20:30.5+05
+ 	strings.write_string(&b, `{"kind":"artifactBundle","artifactBundle":{"files":[`)
+ 	for i in 0 ..< files {
+ 		if i > 0 {strings.write_byte(&b, ',')}
+-		fmt.sbprintf(&b, `{"path":"f%d","sha256":"%s","bytes":%d}`, i, sha, each_bytes)
++		fmt.sbprintf(&b, `{{"path":"f%d","sha256":"%s","bytes":%d}}`, i, sha, each_bytes)
+ 	}
+-	fmt.sbprintf(&b, `],"location":{"kind":"gitRef","locator":"refs/x","digest":"d","writtenAt":"%s"}}}`, written)
++	fmt.sbprintf(&b, `],"location":{{"kind":"gitRef","locator":"refs/x","digest":"d","writtenAt":"%s"}}}}}}`, written)
+ 	return strings.clone(strings.to_string(b), context.temp_allocator)
+ }
+ 
+@@ -36,6 +36,7 @@ accepts_each_kind_and_keeps_empty_arrays :: proc(t: ^testing.T) {
+ 	expect_meta(t, REPO_OK, .None)
+ 	expect_meta(t, DOC_OK, .None)
+ 	expect_meta(t, LOCAL_OK, .None)
++	expect_meta(t, `{"kind":"document","document":{"store":"docs","ids":[],"producedByStepIds":["s1"],"instance":""}}`, .Invalid)
+ 	expect_meta(t, `{"kind":"localOnly","localOnly":{"kind":"k","path":"p","bytes":18446744073709551615}}`, .None)
+ 	expect_meta(t, bundle(0, 0), .None)
+ 	expect_meta(t, bundle(1, 10, "2024-12-31T23:59:59Z"), .None)
+@@ -99,7 +100,7 @@ bundle_limits_dates_and_hashes :: proc(t: ^testing.T) {
+ 
+ @(test)
+ nesting_and_entry_bounds :: proc(t: ^testing.T) {
+-	deep := strings.concatenate({`{"kind":"document","document":{"store":"s","ids":`, strings.repeat("[", 20), strings.repeat("]", 20), `,"producedByStepIds":[]}}`}, context.temp_allocator)
++	deep := strings.concatenate({`{"kind":"document","document":{"store":"s","ids":`, strings.repeat("[", 20, context.temp_allocator), strings.repeat("]", 20, context.temp_allocator), `,"producedByStepIds":[]}}`}, context.temp_allocator)
+ 	expect_meta(t, deep, .Limit)
+ 	b := strings.builder_make()
+ 	defer strings.builder_destroy(&b)
+diff --git a/odin/workdeliverables/store/conn_darwin.odin b/odin/workdeliverables/store/conn_darwin.odin
+index 86e897bf..8b2df130 100644
+--- a/odin/workdeliverables/store/conn_darwin.odin
++++ b/odin/workdeliverables/store/conn_darwin.odin
+@@ -190,6 +190,13 @@ open_conn :: proc(root_fd: i32, id: Binding_Id, mode: Mode) -> (c: Conn, found:
+ 	begin: cstring = mode == .Read ? "BEGIN" : "BEGIN IMMEDIATE"
+ 	if e := exec(c.db, begin); e != .None {return c, false, e}
+ 	c.in_txn = true
++	if mode == .Read {
++		// The first record was rolled back, so no transaction ever committed here.
++		// That is missing storage. A file with a page but no format stays corrupt.
++		pages, e := scalar(c.db, "PRAGMA page_count")
++		if e != .None {return c, false, e}
++		if pages == 0 {return c, false, .None}
++	}
+ 	if why = validate(&c, id, mode == .Write); why != .None {return c, false, why}
+ 	return c, true, .None
+ }
+diff --git a/odin/workdeliverables/store/store_darwin.odin b/odin/workdeliverables/store/store_darwin.odin
+index 1a687eb8..ef5415ad 100644
+--- a/odin/workdeliverables/store/store_darwin.odin
++++ b/odin/workdeliverables/store/store_darwin.odin
+@@ -591,11 +591,12 @@ verify :: proc(h: ^Handle, req: Verify_Request) -> (r: Verify_Result) {
+ 		r.reason = rwhy
+ 		return
+ 	}
++	// A row of a retired parent is owned here too. Releasing no row is a no-op.
++	defer row_release(&row, h.allocator)
+ 	if !rfound || row.fence != req.fence {
+ 		r.reason = .Absent
+ 		return
+ 	}
+-	defer row_release(&row, h.allocator)
+ 	if !row_valid(&row, h.allocator) {
+ 		r.reason = .Corrupt
+ 		return
+diff --git a/tests/adapters_test.py b/tests/adapters_test.py
+index 70bb7fc4..cfc14847 100644
+--- a/tests/adapters_test.py
++++ b/tests/adapters_test.py
+@@ -2248,7 +2248,7 @@ class Transports(Adapter):
+                 else:
+                     failures = models.FAILURES
+                     failures.clear()
+-                    fixtures = types.SimpleNamespace(ENV={"PATH": "/usr/bin:/bin"}, WORK=self.folder,
++                    fixtures = types.SimpleNamespace(ENV={"PATH": "/usr/bin:/bin"}, WORK=self.folder, drain=lambda: 0,
+                                                      cleanup=release)
+                     with mock.patch.object(models, "load", return_value=fixtures), \
+                             mock.patch.object(models, "v2_case", case), \
+diff --git a/tests/boardlinks/check.py b/tests/boardlinks/check.py
+index 84816ed1..365eccb3 100644
+--- a/tests/boardlinks/check.py
++++ b/tests/boardlinks/check.py
+@@ -47,6 +47,13 @@ CONTROLS = {
+ }
+ 
+ 
++def require_steps(text):
++    """A full replay that applied no action proves nothing. A minimized trace may."""
++    found = re.findall(r"^replayed steps: (\d+)$", text, flags=re.M)
++    if len(found) != 1 or int(found[0]) == 0:
++        raise RuntimeError("the full replay applied no step:\n" + text[-1000:])
++
++
+ def require(ok, detail):
+     if not ok:
+         raise ValueError(detail)
+@@ -189,7 +196,7 @@ def model(g):
+     scratch = {"RAVEN_RUN_DIR": str(g.work)}
+     clean = g.work / "replay-clean"
+     g.run("replay-build-clean", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
+-    g.run("replay-clean", [clean, *traces], env=scratch)
++    require_steps(g.run("replay-clean", [clean, *traces], env=scratch))
+     for mutant, (_, _, field) in CONTROLS.items():
+         binary = g.work / ("replay-" + mutant)
+         g.run("replay-build-" + mutant, ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(),
+@@ -211,7 +218,7 @@ def model(g):
+         g.run("minimized-" + mutant + "-clean", [clean, minimized], env=scratch)
+         g.summary.setdefault("controls", {})[mutant] = {"trace": failing.name,
+                                                        "minimized": str(minimized.relative_to(ROOT))}
+-    g.run("replay-clean-final", [clean, *traces], env=scratch)
++    require_steps(g.run("replay-clean-final", [clean, *traces], env=scratch))
+ 
+ 
+ # --------------------------------------------------------------------------
+diff --git a/tests/boardlinks/replay/main.odin b/tests/boardlinks/replay/main.odin
+index f1a55b0e..c558a3a2 100644
+--- a/tests/boardlinks/replay/main.odin
++++ b/tests/boardlinks/replay/main.odin
+@@ -331,5 +331,8 @@ main :: proc() {
+ 		action_name = action_name, cleanup = cleanup,
+ 	}
+ 	if code := q.run_cli(driver); code != 0 {os.exit(code)}
+-	if runs == 0 || steps == 0 {os.exit(1)}
++	// A minimized trace may hold only the initial state. The gate requires steps
++	// of every full replay.
++	if runs == 0 {os.exit(1)}
++	fmt.println("replayed steps:", steps)
+ }
+diff --git a/tests/definition_edits/check.py b/tests/definition_edits/check.py
+index 8b235086..136938b6 100644
+--- a/tests/definition_edits/check.py
++++ b/tests/definition_edits/check.py
+@@ -713,8 +713,8 @@ INPUTS = {"updateWorkflowDefinitionPrompt": "UpdateWorkflowDefinitionPromptInput
+           "redoWorkflowDefinition": "WorkflowDefinitionMoveInput"}
+ 
+ 
+-def mutate(server, field, version, revision, n, select_text=SELECT, **extra):
+-    query = "mutation($input: %s!) { %s(input: $input) %s }" % (INPUTS[field], field, select_text)
++def mutate(server, operation, version, revision, n, select_text=SELECT, **extra):
++    query = "mutation($input: %s!) { %s(input: $input) %s }" % (INPUTS[operation], operation, select_text)
+     value = {"workflowName": "demo", "expectedVersionId": str(version), "expectedRevision": revision,
+              "requestId": request_id(n), **extra}
+     return server.post(query, {"input": value})
+diff --git a/tests/definition_history/check.py b/tests/definition_history/check.py
+index e2baf57d..e3dc2a17 100644
+--- a/tests/definition_history/check.py
++++ b/tests/definition_history/check.py
+@@ -42,7 +42,13 @@ CATALOG_TESTS = ("definition_history_orders_movement_and_resets", "definition_hi
+                  "definition_history_allocation_failure_returns_nothing",
+                  "definition_history_prefixes_over_the_largest_page",
+                  "definition_publication_records_audited_branch_starts",
+-                 "definition_history_audit_upgrade_keeps_rows_and_fails_closed")
++                 "definition_history_audit_upgrade_keeps_rows_and_fails_closed",
++                 "definition_history_reader_rollback_failure_returns_empty",
++                 "definition_history_reader_busy_close_retains_fences",
++                 "definition_publication_replay_rollback_failure_returns_empty",
++                 "definition_history_reader_teardown_matrix",
++                 "definition_history_reader_failures_end_cleanly",
++                 "definition_writes_failing_late_return_nothing")
+ COMMAND_TESTS = ("definition_public_catalog_lifecycle", "definition_public_history_projects_every_row",
+                  "web_history_public_reads_one_granted_catalog", "web_history_projection_follows_the_principal_policy",
+                  "web_history_grant_refuses_unsafe_roots")
+diff --git a/tests/graphql_definition_contracts/check.py b/tests/graphql_definition_contracts/check.py
+index ba12bb4d..2003430c 100644
+--- a/tests/graphql_definition_contracts/check.py
++++ b/tests/graphql_definition_contracts/check.py
+@@ -52,7 +52,7 @@ def declared(paths):
+ def unit():
+     command = ["odin/cmd/noko/definition_serve_darwin_test.odin", "odin/cmd/noko/definition_mutations_darwin_test.odin"]
+     suites = (("odin/definitiongraphql", ["odin/definitiongraphql/pure_test.odin"], 5, []),
+-              ("odin/definitiongraphql/memoryhost", ["odin/definitiongraphql/memoryhost/contract_test.odin"], 12, []),
++              ("odin/definitiongraphql/memoryhost", ["odin/definitiongraphql/memoryhost/contract_test.odin"], 13, []),
+               ("odin/cmd/noko", command, 4,
+                ["-vet-packages:main", "-define:ODIN_TEST_NAMES=" + ",".join("main." + n for n in declared(command))]))
+     for mode in check_modes.select(("none", "speed")):
+diff --git a/tests/graphql_public_sessions/check.py b/tests/graphql_public_sessions/check.py
+index 809484bf..fde96c04 100644
+--- a/tests/graphql_public_sessions/check.py
++++ b/tests/graphql_public_sessions/check.py
+@@ -52,7 +52,9 @@ TESTS = {
+         "session_public_list_filters_and_tree_of_a_root_run"]),
+     "odin/workview": ("workview", "public_", [
+         "public_children_break_ties_by_update_then_public_identifier",
+-        "public_whole_selection_orders_by_public_identifier", "public_time_is_rfc3339_utc"]),
++        "public_whole_selection_orders_by_public_identifier", "public_time_is_rfc3339_utc",
++        "public_whole_reads_order_by_public_identifier",
++        "public_select_orders_all_by_identifier_and_children_by_placement"]),
+     "odin/cmd/noko": ("main", "web_sessions_", [
+         "web_sessions_filters_by_the_legacy_grammar_before_any_read",
+         "web_sessions_project_the_confirmed_snapshot_and_progress", "web_sessions_roll_up_children_in_one_slot",
+diff --git a/tests/instance_graphql_legacy/check.py b/tests/instance_graphql_legacy/check.py
+index 4386332e..a0cbbb1f 100644
+--- a/tests/instance_graphql_legacy/check.py
++++ b/tests/instance_graphql_legacy/check.py
+@@ -17,6 +17,8 @@ import sys
+ import tempfile
+ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+ import check_modes  # noqa: E402
++sys.path.append(str(Path(__file__).resolve().parents[1]))
++from private_scratch import private_scratch  # noqa: E402
+ 
+ ROOT = Path(__file__).resolve().parents[2]
+ HERE = "tests/instance_graphql_legacy"
+@@ -138,7 +140,8 @@ def main():
+         run(f"noko-{mode}", ["odin", "build", "odin/cmd/noko", "-vet", VET_PACKAGES, option,
+                              f"-out:{work}/{mode}/noko"])
+         binaries.append(work / mode / "noko")
+-    fixtures = work / "journey"
++    # The catalog commands refuse a folder below one that others can write.
++    fixtures = private_scratch(work) / "journey"
+     fixtures.mkdir(mode=0o700)
+     print(run("journey", ["python", "-B", f"{HERE}/journey.py", fixtures, *binaries]), end="")
+     print("instance-graphql-legacy gate ok; logs", logs)
+diff --git a/tests/knowledge_operations/check.py b/tests/knowledge_operations/check.py
+index 720b4cb4..10102cf7 100644
+--- a/tests/knowledge_operations/check.py
++++ b/tests/knowledge_operations/check.py
+@@ -89,6 +89,8 @@ def main():
+ 
+     # The profile adapter is the only environment reader of these commands.
+     for source in sorted(CLI.glob("*.odin")) + sorted(ENGINE.glob("*.odin")):
++        if source.name.endswith("_test.odin"):
++            continue
+         require("getenv" not in source.read_text(), f"{source.name} reads the environment")
+     profile_text = "".join(p.read_text() for p in sorted(PROFILE.glob("*.odin")))
+     require(profile_text.count("getenv(") == 1 and 'getenv("HOME")' in profile_text, "profile reads only HOME")
+diff --git a/tests/memory_retention/cli_check.py b/tests/memory_retention/cli_check.py
+index 2dc256cd..3aaabffe 100644
+--- a/tests/memory_retention/cli_check.py
++++ b/tests/memory_retention/cli_check.py
+@@ -336,7 +336,6 @@ def index_cases():
+     put(s, "update", 2, "m7", b"stopped", key="k1")
+     proc = harness(s, "after_row", "rebuild")
+     check(proc.returncode == 77, f"rebuild stopped before commit {proc.returncode}")
+-    ok(["get", *key_args(s, "a", "k1")], want=b"stopped")
+     # Any owned journal left by the crash keeps a read-only query Busy and untouched.
+     journal = os.path.join(s, "memory.sqlite-journal")
+     check(os.path.exists(journal), "a stopped rebuild left no journal")
+@@ -347,6 +346,10 @@ def index_cases():
+     with open(journal, "rb") as f:
+         check(f.read() == kept, "a refused query changed the journal")
+     check(disk(s) == before, "a refused query changed the store")
++    # A plain read opens for writing. It settles the journal and shows the committed state.
++    ok(["get", *key_args(s, "a", "k1")], want=b"stopped")
++    check(not os.path.exists(journal), "the journal survived a plain read")
++    fails(["query", *base(s), "--limit", "5"], 1, STALE)
+     # A committing writable operation recovers the journal and leaves the projection stale.
+     ok(["snapshot", *base(s), "--id", "after-stopped-rebuild"])
+     check(not os.path.exists(journal), "the journal survived a committed write")
+@@ -579,8 +582,6 @@ def crash_cases():
+     check(sorted(cands) == sorted([sha(b"keptbytes"), sha(b"other bytes")]), "two candidates")
+     proc = harness(s, "after_delete", "gc-apply", fields[3], "100")
+     check(proc.returncode == 77, f"collection stopped {proc.returncode}")
+-    ok(["get", *key_args(s)], want=b"base")
+-    check(len(blobs(s)) == 3, "a stopped collection kept a partial deletion")
+     # Any owned journal left by the crash keeps a read-only dry run Busy and untouched.
+     journal = os.path.join(s, "memory.sqlite-journal")
+     check(os.path.exists(journal), "a stopped collection left no journal")
+@@ -591,7 +592,11 @@ def crash_cases():
+     with open(journal, "rb") as f:
+         check(f.read() == kept, "a refused dry run changed the journal")
+     check(disk(s) == before, "a refused dry run changed the store")
+-    # A committing writable operation recovers the journal. It advances the generation,
++    # A plain read settles the journal and rolls the whole batch back.
++    ok(["get", *key_args(s)], want=b"base")
++    check(not os.path.exists(journal), "the journal survived a plain read")
++    check(len(blobs(s)) == 3, "a stopped collection kept a partial deletion")
++    # A committing writable operation leaves no journal. It advances the generation,
+     # so the old token is refused and the candidates are unchanged.
+     ok(["snapshot", *base(s), "--id", "after-stopped-gc"])
+     check(not os.path.exists(journal), "the journal survived a committed write")
+diff --git a/tests/state_steps/check.py b/tests/state_steps/check.py
+index a4cd96f6..a9f291b3 100644
+--- a/tests/state_steps/check.py
++++ b/tests/state_steps/check.py
+@@ -326,8 +326,9 @@ def case_fresh(binary, scratch):
+     b = Box(binary, scratch, "fresh")
+     succeeded(b.run([seed(), records("l", "routine-list", {})]), "list in a new directory")
+     expect([r["count"] for r in b.outputs("list")] == [0], "no routine %r" % b.outputs("list"))
+-    configs = {"routine-get": {"routineId": "r"}, "routine-update-status": {"routineId": "r", "status": "active"},
+-               "routine-complete": {"routineId": "r"}, "routine-delete": {"routineId": "r"}}
++    absent = "0" * 31 + "1"  # a valid identifier that no routine has
++    configs = {"routine-get": {"routineId": absent}, "routine-update-status": {"routineId": absent, "status": "active"},
++               "routine-complete": {"routineId": absent}, "routine-delete": {"routineId": absent}}
+     for run_id, (op, config) in enumerate(sorted(configs.items()), 8):
+         refused(b.run([seed(), records("x", op, config)], run_id=run_id), op, "missing")
+     expect(not (b.state / "routines" / "routines.db").exists(), "a reader made no database")
+diff --git a/tests/task_command/GAPS.md b/tests/task_command/GAPS.md
+index daaac812..62f020c0 100644
+--- a/tests/task_command/GAPS.md
++++ b/tests/task_command/GAPS.md
+@@ -62,11 +62,5 @@ bounded loops. Everything else is refused with `task is not runnable`.
+ 
+ ## Unfinished integration
+ 
+-* Fenced-owner recovery for `decide --reject` and `--rerun` is done by
+-  `decide_recovering`, which only the CLI calls. `decide_task` does not recover,
+-  so `run_store_closes_cancellation_and_recovers_fenced_owners`, which calls it
+-  on a fenced attempt, is expected to fail until the recovery moves into
+-  `decide_darwin.odin`. The decision writes are repeated in
+-  `tasks_darwin.odin` until then.
+ * `run` settlement uses its own narrower completion rule in
+   `tasks_darwin.odin`, not the evidence evaluation of `decide --accept`.
+diff --git a/tests/web_reads/cli.py b/tests/web_reads/cli.py
+index 11d27efc..9b9734fe 100644
+--- a/tests/web_reads/cli.py
++++ b/tests/web_reads/cli.py
+@@ -123,7 +123,7 @@ class World:
+         """Set environment names through the historical input of a one-shot host."""
+         token = hashlib.sha256(os.urandom(32)).hexdigest()
+         variables = {"input": {"identity": identity,
+-                               "ifRevision": int(self.revision(store, identity, profile=profile, scope=scope)),
++                               "ifRevision": self.revision(store, identity, profile=profile, scope=scope),
+                                "configuration": {"environmentVariables": {
+                                    name: f"{CANARY}-{at}" for at, name in enumerate(names)}}}}
+         process = subprocess.Popen(
+@@ -150,7 +150,7 @@ class World:
+                 process.wait()
+             process.stdout.close()
+             process.stderr.close()
+-        check(b'"errors"' not in reply and b'"data"' in reply, "the patch was refused")
++        check(b'"errors"' not in reply and b'"data"' in reply, f"the patch was refused: {reply!r}")
+ 
+ 
+ def read_all(sock):
+@@ -401,7 +401,12 @@ def refusals(server):
+                  "/api/v1/executions/7/evidence", "/api/v1/workflow-editor/definition",
+                  "/api/v1/workflow-editor/launches/1", "/api/v1/workflow-editor/editable-copy"):
+         expect(server.get(path), 404, API_404, what=path)
+-        expect(server.get(path, method="POST", payload=b"{}"), 404, API_404, what=path)
++        # The instance writes own these POST routes. Without a matching origin
++        # they are refused before anything else, whether writes are on or off.
++        owned = path in ("/api/v1/instances", "/api/v1/instances/alpha/reload",
++                         "/api/v1/instances/alpha/executions/7/cancel")
++        status, code = (403, b'{"error":"invalid_origin"}') if owned else (404, API_404)
++        expect(server.get(path, method="POST", payload=b"{}"), status, code, what=path)
+     own = f"127.0.0.1:{server.port}"
+     for headers, status, code in (
+             (["Origin: http://example.test", "Content-Type: application/json"], 403, b'{"error":"invalid_origin"}'),
+diff --git a/tests/web_settings/check.py b/tests/web_settings/check.py
+index ed3ee379..7d90eaa6 100644
+--- a/tests/web_settings/check.py
++++ b/tests/web_settings/check.py
+@@ -18,6 +18,8 @@ import sys
+ import tempfile
+ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+ import check_modes  # noqa: E402
++sys.path.append(str(Path(__file__).resolve().parents[1]))
++from private_scratch import private_scratch  # noqa: E402
+ 
+ ROOT = Path(__file__).resolve().parents[2]
+ DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
+@@ -92,8 +94,11 @@ def main():
+             command += ["--forbid", path]
+         run("deps-" + label, command)
+ 
++    # The product refuses a store below a folder that others can write.
++    safe = private_scratch(work)
++
+     def private(name):
+-        path = work / name
++        path = safe / name
+         path.mkdir(mode=0o700)
+         return path
+ 
+diff --git a/tests/workdeliverables/check.py b/tests/workdeliverables/check.py
+index de27964d..54ce094b 100644
+--- a/tests/workdeliverables/check.py
++++ b/tests/workdeliverables/check.py
+@@ -58,7 +58,7 @@ def main():
+                       "--forbid", ROOT / "odin/workboard/store", *shared])
+     run("deps-store", [sys.executable, "-B", deps, PKG / "store", "--require", PKG,
+                        "--require", ROOT / "odin/workboard/store",
+-                       *[a for a in shared if a != "vendor/hako"]])
++                       *shared[:-2]])
+     for source in sorted(PKG.glob("*.odin")):
+         text = source.read_text()
+         require(re.search(r"^\s*foreign\s+(import|\w+\s*\{)", text, re.M) is None,
+diff --git a/tests/workdeliverables/consumer/main.odin b/tests/workdeliverables/consumer/main.odin
+index 01750e29..0de8af20 100644
+--- a/tests/workdeliverables/consumer/main.odin
++++ b/tests/workdeliverables/consumer/main.odin
+@@ -174,7 +174,7 @@ board_version :: proc(e: ^Env) -> u64 {
+ }
+ 
+ meta_for :: proc(i: int) -> []u8 {
+-	text := fmt.aprintf(`{"kind":"localOnly","localOnly":{"kind":"scratch","path":"/p%d"}}`, i)
++	text := fmt.aprintf(`{{"kind":"localOnly","localOnly":{{"kind":"scratch","path":"/p%d"}}}}`, i)
+ 	return transmute([]u8)text
+ }
+ 
+@@ -190,8 +190,9 @@ list_all :: proc(e: ^Env, f: wd.Fence) -> (items: [dynamic]wds.Item, why: wd.Rea
+ 	for {
+ 		r := wds.list(e.store, wds.List_Request{fence = f, after = after, limit = 2})
+ 		if r.reason != .None {
++			reason := r.reason
+ 			wds.list_release(&r, context.allocator)
+-			return items, r.reason
++			return items, reason
+ 		}
+ 		for it in r.items {append(&items, it)}
+ 		more := r.more
+diff --git a/tests/workdeliverables/model/check.py b/tests/workdeliverables/model/check.py
+index 23388495..f0d48cf2 100644
+--- a/tests/workdeliverables/model/check.py
++++ b/tests/workdeliverables/model/check.py
+@@ -24,6 +24,8 @@ MODEL = PKG / "deliverables.qnt"
+ REPLAY = ROOT / "tests/workdeliverables/model"
+ HAKO = ROOT / "vendor/hako/.raven/libhako_sqlite.a"
+ SEEDS = 30
++INVARIANT = ("safe and visOf(cur).indices().forall(i => cur.rows[visOf(cur)[i] - 1].att == cur.b.att "
++             "and cur.rows[visOf(cur)[i] - 1].head == cur.b.head)")
+ STEPS = 40
+ MUTANT_SEEDS = 12
+ MUTANT_SAMPLES = 200
+@@ -38,6 +40,13 @@ REACHED = [("record", "Ok"), ("record", "Foreign"), ("record", "Denied"), ("reco
+            ("restart", "Ok")]
+ 
+ 
++def require_steps(text):
++    """A full replay that applied no action proves nothing. A minimized trace may."""
++    found = re.findall(r"^replayed steps: (\d+)$", text, flags=re.M)
++    if len(found) != 1 or int(found[0]) == 0:
++        raise RuntimeError("the full replay applied no step:\n" + text[-1000:])
++
++
+ def status(reason):
+     return rf"field status: expected {reason} actual \S+"
+ 
+@@ -153,7 +162,7 @@ def main():
+     seed_traces = []
+     for seed in range(1, SEEDS + 1):
+         target = evidence / f"seed-{seed}.itf.json"
+-        run(f"quint-seed-{seed}", ["quint", "run", MODEL, "--backend", "rust", "--invariant", "safe",
++        run(f"quint-seed-{seed}", ["quint", "run", MODEL, "--backend", "rust", "--invariant", INVARIANT,
+                                     "--max-steps", str(STEPS), "--max-samples", "1", "--seed", str(seed),
+                                     "--out-itf", str(target)])
+         seed_traces.append(target)
+@@ -168,7 +177,7 @@ def main():
+         for seed in range(1, MUTANT_SEEDS + 1):
+             log = evidence / f"quint-mutant-{name}-seed-{seed}.log"
+             with log.open("x") as output:
+-                result = subprocess.run(["quint", "run", str(mutant), "--backend", "rust", "--invariant", "safe",
++                result = subprocess.run(["quint", "run", str(mutant), "--backend", "rust", "--invariant", INVARIANT,
+                                          "--max-steps", str(STEPS), "--max-samples", str(MUTANT_SAMPLES),
+                                          "--seed", str(seed)], stdout=output, stderr=subprocess.STDOUT,
+                                         timeout=1800, cwd=ROOT)
+@@ -183,7 +192,7 @@ def main():
+         binary = work / ("replay-" + mode)
+         run("replay-build-" + mode, ["odin", "build", REPLAY, "-vet", "-vet-packages:main", f"-o:{mode}", *extra,
+                                       f"-out:{binary}"])
+-        run("replay-clean-" + mode, [binary, *traces], env=replay_env)
++        require_steps(run("replay-clean-" + mode, [binary, *traces], env=replay_env))
+         binaries[mode] = binary
+     clean = binaries["none"]
+ 
+@@ -191,6 +200,9 @@ def main():
+         tree = work / ("mutant-" + name)
+         shutil.copytree(PKG, tree / "odin/workdeliverables", ignore=shutil.ignore_patterns("proofs", "*.qnt"))
+         shutil.copytree(BOARD, tree / "odin/workboard", ignore=shutil.ignore_patterns("proofs", "replay"))
++        # The board store shares its attempt rules and its durable writer with these.
++        for shared in ("odin/taskattempt", "odin/topics"):
++            shutil.copytree(ROOT / shared, tree / shared, ignore=shutil.ignore_patterns("proofs", "replay", "*.qnt"))
+         shutil.copytree(REPLAY, tree / "tests/workdeliverables/model", ignore=shutil.ignore_patterns("*.py"))
+         shutil.copytree(ROOT / "vendor/raven/quint-odin", tree / "vendor/raven/quint-odin")
+         (tree / "vendor/hako/.raven").mkdir(parents=True)
+@@ -219,7 +231,7 @@ def main():
+                                                      "minimized": str(minimized.relative_to(ROOT))}
+         shutil.rmtree(tree)
+ 
+-    run("replay-clean-final", [clean, *traces], env=replay_env)
++    require_steps(run("replay-clean-final", [clean, *traces], env=replay_env))
+     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
+     print("work deliverables model check passed", (evidence / "summary.json").relative_to(ROOT))
+ 
+diff --git a/tests/workdeliverables/model/main.odin b/tests/workdeliverables/model/main.odin
+index 6d2db0b4..e3462d2e 100644
+--- a/tests/workdeliverables/model/main.odin
++++ b/tests/workdeliverables/model/main.odin
+@@ -53,7 +53,8 @@ Replay_State :: struct {
+ 	// Observation
+ 	phase, att: u64,
+ 	high:       u64,
+-	vis:        string,
++	vis:        string, // borrows text
++	text:       strings.Builder, // owned, released by cleanup
+ 	consistent: bool,
+ 	started:    bool,
+ }
+@@ -83,7 +84,7 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Dec
+ 	v.sver = num(r, "sver") or_return
+ 	v.which = num(r, "which") or_return
+ 	v.cut = num(r, "cut") or_return
+-	if v.meta > 3 || v.sstale > 2 || v.spay > 1 || v.sver > 1 || v.which > 8 || v.cut > 4 {return {}, bad("input outside the model")}
++	if v.meta > 3 || v.sstale > 2 || v.spay > 1 || v.sver > 1 || v.which > 9 || v.cut > 4 {return {}, bad("input outside the model")}
+ 	return v, nil
+ }
+ 
+@@ -189,7 +190,7 @@ current_fence :: proc(s: ^Replay_State) -> wd.Fence {
+ 
+ meta_for :: proc(m: u64) -> []u8 {
+ 	if m == 0 {return transmute([]u8)string(`{"kind":"localOnly"}`)}
+-	text := fmt.aprintf(`{"kind":"localOnly","localOnly":{"kind":"scratch","path":"/p%d"}}`, m)
++	text := fmt.aprintf(`{{"kind":"localOnly","localOnly":{{"kind":"scratch","path":"/p%d"}}}}`, m)
+ 	return transmute([]u8)text
+ }
+ 
+@@ -206,17 +207,24 @@ observe :: proc(s: ^Replay_State) -> bool {
+ 		case .Pending: s.phase = 2
+ 		case .Accepted: s.phase = 3
+ 		case .Returned: s.phase = 4
++		case .Suspended: s.phase = 5
++		case .Interrupted: s.phase = 6
++		case .Cancelled: s.phase = 7
+ 		}
+ 	}
+ 	wb.state_release(&st)
+ 	if s.phase != 3 {return true}
+ 	r := wds.list(s.store, wds.List_Request{fence = current_fence(s), limit = wd.MAX_PAGE})
+ 	defer wds.list_release(&r, context.allocator)
+-	if r.reason != .None {return false}
++	if r.reason != .None {
++		// Compared like any other list, so a refused read is a divergence of its own.
++		s.vis = status_of(r.reason)
++		return true
++	}
+ 	s.high = r.high
+-	text := strings.builder_make()
++	strings.builder_reset(&s.text)
+ 	for it in r.items {
+-		fmt.sbprintf(&text, "%d,", it.seq)
++		fmt.sbprintf(&s.text, "%d,", it.seq)
+ 		if it.seq == 0 || it.seq > MAX_SEQ {
+ 			s.consistent = false
+ 			continue
+@@ -224,7 +232,7 @@ observe :: proc(s: ^Replay_State) -> bool {
+ 		if s.has[it.seq] && s.known[it.seq] != it.id {s.consistent = false}
+ 		s.has[it.seq], s.known[it.seq] = true, it.id
+ 	}
+-	s.vis = strings.to_string(text)
++	s.vis = strings.to_string(s.text)
+ 	return true
+ }
+ 
+@@ -301,7 +309,10 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
+ 		r := wds.record(s.store, wds.Record_Request{fence = f, expected_version = exp, meta = meta, payload = SAME_SIZE if a.spay == 1 else PAYLOAD})
+ 		s.store.cut = 0
+ 		s.status = status_of(r.reason)
+-		if r.reason == .None && (r.seq == 0 || r.seq > MAX_SEQ) {return false}
++		unnumbered := r.reason == .None && (r.seq == 0 || r.seq > MAX_SEQ)
++		if !observe(s) {return false}
++		if unnumbered {s.consistent = false}
++		return true
+ 	case "list":
+ 		f := current_fence(s)
+ 		if a.sstale == 1 {f.attempt += 1}
+@@ -338,6 +349,7 @@ compare :: proc(s: ^Replay_State, e: Expected, diffs: ^[dynamic]q.Field_Diff) ->
+ action_name :: proc(a: Action) -> string {return a.op}
+ 
+ cleanup :: proc(s: ^Replay_State) {
++	strings.builder_destroy(&s.text)
+ 	if s.store != nil {wds.close(s.store)}
+ 	if s.board != nil {wbs.close(s.board)}
+ 	if s.dir > 0 {posix.close(posix.FD(s.dir))}
+@@ -351,5 +363,8 @@ main :: proc() {
+ 		action_name = action_name, cleanup = cleanup,
+ 	}
+ 	if code := q.run_cli(driver); code != 0 {os.exit(code)}
+-	if runs == 0 || steps == 0 {os.exit(1)}
++	// A minimized trace may hold only the initial state. The gate requires steps
++	// of every full replay.
++	if runs == 0 {os.exit(1)}
++	fmt.println("replayed steps:", steps)
+ }
+diff --git a/tests/workdeliverables/processes/check.py b/tests/workdeliverables/processes/check.py
+index 386f3761..4b385454 100644
+--- a/tests/workdeliverables/processes/check.py
++++ b/tests/workdeliverables/processes/check.py
+@@ -83,11 +83,14 @@ class Rig:
+ 
+     def __init__(self, lab, name):
+         self.lab = lab
+-        self.b = hp.Board(lab, name, TOPIC)
++        self.b = hp.Board(lab, name, TOPIC, siblings=("deliverables",))
+         self.t, _ = self.b.task("deliver the report")
+         self.b.step("assign", OWNER, self.t, worker=WORKER, reviewer=REVIEW)
+         self.b.step("deliver", WORKER, self.t, payload=PAYLOAD)
+         self.pending = self.fence()
++        # Before acceptance the parent is not confirmed.
++        self.record(1, fence=self.pending, code=1, outcome="denied", reason="denied")
++        require(not self.has_dir(), "a refused record created storage")
+         self.b.step("accept", REVIEW, self.t)
+         self.f = self.fence()
+ 
+@@ -190,15 +193,17 @@ def journey(lab, label):
+                              "noko.work.deliverable-record"], "denied_version")):
+         proc = rig.call(rig.args("deliverable-record", None, grants), frame(meta(1), PAYLOAD), 1)
+         rig.obj(proc, "denied", reason)
+-    rig.obj(rig.call(rig.args("deliverable-list", None, ["--write"]), b"", 1), "denied", "write_on_read")
++    proc = rig.call(rig.args("deliverable-list", None, ["--write"]), b"", 2)
++    require(proc.stdout == b"" and proc.stderr.startswith(b"noko work: usage: write options are not accepted by a read action\n"),
++            f"a read with --write: {proc.stderr[:120]!r}")
+     require(snap(rig.path) == before and not rig.has_dir(), "denials changed the directory")
+     j = rig.listing(outcome="empty")
+     require(j["items"] == [] and j["more"] is False and j["high"] == 0, "empty list")
+     require(not rig.has_dir(), "a read created storage")
+     rig.verify("ab" * 32, code=1, outcome="rejected", reason="absent")
+ 
+-    # Before acceptance the parent is not confirmed.
+-    rig.record(1, fence=rig.pending, code=1, outcome="denied", reason="denied")
++    # The fence of the pending delivery is stale once the parent is accepted.
++    rig.record(1, fence=rig.pending, code=1, outcome="stale_task", reason="stale")
+ 
+     # Record, repeat, second row, paging and fresh process reads.
+     first = rig.record(1)
+diff --git a/tests/workflow_library/check.py b/tests/workflow_library/check.py
+index b550b10e..0dff2093 100644
+--- a/tests/workflow_library/check.py
++++ b/tests/workflow_library/check.py
+@@ -19,6 +19,8 @@ import sys
+ import tempfile
+ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+ import check_modes  # noqa: E402
++sys.path.append(str(Path(__file__).resolve().parents[1] / "launch_profiles"))
++import sources  # noqa: E402
+ 
+ ROOT = Path(__file__).resolve().parents[2]
+ HOST = ROOT / "odin" / "runhost"
+@@ -220,7 +222,11 @@ def native_and_processes():
+             if ok:
+                 built.append(exe)
+         if require(len(built) == len(targets), f"{mode}: every binary builds"):
+-            run(f"process-{mode}", ["python", "-B", "tests/workflow_library/process.py", *built])
++            # Only a reader built from the reader tree knows the synthetic earlier value.
++            tree = sources.reader_tree(RUN / f"reader-{mode}", extra=("tests/workflow_library/durable",))
++            readers = [sources.build(tree / package, RUN / f"reader-{name}-{mode}", f"-o:{mode}")
++                       for name, package in (("durable", "tests/workflow_library/durable"), ("noko", "odin/cmd/noko"))]
++            run(f"process-{mode}", ["python", "-B", "tests/workflow_library/process.py", *built, *readers])
+ 
+ 
+ boundaries()
+diff --git a/tests/workflow_library/process.py b/tests/workflow_library/process.py
+index 5a5f1e51..a7e67e12 100644
+--- a/tests/workflow_library/process.py
++++ b/tests/workflow_library/process.py
+@@ -1,7 +1,7 @@
+ #!/usr/bin/env python3
+ """Real processes over the typed library consumers and the CLI.
+ 
+-usage: process.py INSPECT DURABLE DURABLE_DRIVER NOKO NOKO_DRIVER
++usage: process.py INSPECT DURABLE DURABLE_DRIVER NOKO NOKO_DRIVER READER_DURABLE READER_NOKO
+ 
+ Every binary is absolute and comes from one build mode. Drivers are built with
+ -define:RUNHOST_DRIVER=true. Stores and homes are private synthetic fixtures
+@@ -18,9 +18,9 @@ import tempfile
+ import time
+ from pathlib import Path
+ 
+-if len(sys.argv) != 6 or not all(os.path.isabs(a) for a in sys.argv[1:]):
+-    sys.exit("usage: process.py INSPECT DURABLE DURABLE_DRIVER NOKO NOKO_DRIVER")
+-INSPECT, DURABLE, DRIVER, NOKO, NOKO_DRIVER = sys.argv[1:]
++if len(sys.argv) != 8 or not all(os.path.isabs(a) for a in sys.argv[1:]):
++    sys.exit("usage: process.py INSPECT DURABLE DURABLE_DRIVER NOKO NOKO_DRIVER READER_DURABLE READER_NOKO")
++INSPECT, DURABLE, DRIVER, NOKO, NOKO_DRIVER, READER_DURABLE, READER_NOKO = sys.argv[1:]
+ ROOT = Path(__file__).resolve().parents[2]
+ WORK = Path(tempfile.mkdtemp(prefix="library-", dir=os.environ["RAVEN_RUN_DIR"])).resolve()
+ (WORK / "no-home").mkdir()
+@@ -457,7 +457,7 @@ def case_historical_routes():
+     """The CLI observes an earlier completed run. The typed resume never does."""
+     # The launch-profile fixtures read their binary from argv at import time.
+     saved_argv, saved_path = sys.argv, list(sys.path)
+-    sys.argv = ["check.py", NOKO]
++    sys.argv = ["check.py", READER_NOKO]
+     sys.path.insert(0, str(ROOT / "tests" / "launch_profiles"))
+     try:
+         import history_fixtures as hf
+@@ -475,7 +475,7 @@ def case_historical_routes():
+     def observe():
+         views = []
+         for args in (hf.status_args(c, rid), hf.resume_args(c, rid)):
+-            r = hf.invoke(NOKO, args)
++            r = hf.invoke(READER_NOKO, args)
+             check(r.returncode == 0 and r.stdout.startswith("{"),
+                   f"cli observes the completed run: {args[1]} {r.returncode} {r.stderr!r}")
+             views.append(json.loads(r.stdout) if r.stdout.startswith("{") else {})
+@@ -490,7 +490,7 @@ def case_historical_routes():
+     for expected in ("-", revision):
+         for supplied in (None, grant):
+             what = f"typed resume of a historical run, expected={expected} grant={bool(supplied)}"
+-            r = run(DURABLE, ["resume", str(c.store), str(rid), expected, *(supplied or ["-"])])
++            r = run(READER_DURABLE, ["resume", str(c.store), str(rid), expected, *(supplied or ["-"])])
+             lines = records(r, what)
+             head = fields(lines[0]) if lines else {}
+             check(r.returncode != 0 and len(lines) == 1 and head.get("kind") == "Error"
+diff --git a/tests/workhandover/processes/check.py b/tests/workhandover/processes/check.py
+index bc478885..ec2b4ba5 100644
+--- a/tests/workhandover/processes/check.py
++++ b/tests/workhandover/processes/check.py
+@@ -180,8 +180,10 @@ class Lab:
+ class Board:
+     """A private store and the offline signing and process driving around it."""
+ 
+-    def __init__(self, lab, name, topic="topic:handover"):
++    def __init__(self, lab, name, topic="topic:handover", siblings=()):
+         self.lab, self.topic = lab, topic
++        # Stores of other owners in the same directory. A board edit leaves them alone.
++        self.siblings = frozenset(siblings)
+         self.path = lab.new_store(name)
+ 
+     # -- grants and plain edits -------------------------------------------------
+@@ -300,7 +302,8 @@ class Board:
+             # already existed before this edit and is unchanged; this edit adds none.
+             leftover = {n for n in after if n != "board.img"}
+             require("board.img" in after and leftover <= set(before) and all(
+-                n.startswith("board.stage.") and stat.S_ISREG(after[n][0]) and after[n] == before[n] for n in leftover),
++                (n in self.siblings or (n.startswith("board.stage.") and stat.S_ISREG(after[n][0])))
++                and after[n] == before[n] for n in leftover),
+                 f"unexpected directory entries {sorted(after)}")
+             require(after["board.img"][0] == stat.S_IFREG | 0o600 and after["board.img"][3] == 1, "image mode or links")
+             old = before.get("board.img")
+diff --git a/tests/worktree/check.py b/tests/worktree/check.py
+index 31861b90..9efec1ed 100644
+--- a/tests/worktree/check.py
++++ b/tests/worktree/check.py
+@@ -33,6 +33,13 @@ CONTROLS = {
+ TOPIC = "topic:demo"
+ 
+ 
++def require_steps(text):
++    """A full replay that applied no action proves nothing. A minimized trace may."""
++    found = re.findall(r"^replayed steps: (\d+)$", text, flags=re.M)
++    if len(found) != 1 or int(found[0]) == 0:
++        raise RuntimeError("the full replay applied no step:\n" + text[-1000:])
++
++
+ def main():
+     os.chdir(ROOT)
+     scratch_root = os.environ.get("RAVEN_RUN_DIR")
+@@ -141,7 +148,7 @@ def main():
+     replay = PKG / "treereplay"
+     clean = work / "replay-clean"
+     run("replay-build-clean", ["odin", "build", replay, "-vet", check_modes.tool(), f"-out:{clean}"])
+-    run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
++    require_steps(run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)}))
+     for mutant, (_, field) in CONTROLS.items():
+         binary = work / ("replay-" + mutant)
+         run("replay-build-" + mutant, ["odin", "build", replay, "-vet", check_modes.tool(),
+@@ -162,7 +169,7 @@ def main():
+         run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})
+         run("minimized-" + mutant + "-clean", [clean, minimized], env={"RAVEN_RUN_DIR": str(work)})
+         summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "minimized": str(minimized.relative_to(ROOT))}
+-    run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
++    require_steps(run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)}))
+     summary["coverage"] = {"witnesses": witness_count, "seeds": SEEDS, "steps_per_seed": STEPS}
+ 
+     # Real command line journeys, debug and speed builds.
+@@ -306,7 +313,10 @@ def journey(c):
+             and sorted(int(x) for x in view["blockers"]) == sorted([a, d]), "transitive blockers")
+     rev_b = c.revision(root, b)
+     c.edit("status", str(b), "todo", str(rev_b), code=1, reason="unsatisfied_dependency")
+-    c.edit("unblock", str(b), str(rev_b), code=1, reason="unsatisfied_dependency")
++    # Only a blocked task can be unblocked, and its prerequisites still gate it.
++    c.edit("unblock", str(b), str(rev_b), code=1, reason="illegal_transition")
++    c.edit("status", str(b), "blocked", str(rev_b))
++    c.edit("unblock", str(b), str(c.revision(root, b)), code=1, reason="unsatisfied_dependency")
+     # Finish the leaf then the middle. A Done bridge still gates through to the leaf.
+     rev_d = c.revision(root, d)
+     c.edit("status", str(d), "todo", str(rev_d))
+@@ -320,7 +330,7 @@ def journey(c):
+     c.edit("unblock", str(b), "1", code=1)
+     # Stale writes, missing grants and usage errors.
+     c.edit("depend", str(b), str(g), expected=1, code=1, reason="stale_version")
+-    c.edit("depend", str(b), str(g), grants=False, code=2)
++    c.edit("depend", str(b), str(g), grants=False, code=1, reason="denied_profile")
+     c.edit("depend", str(b), str(g))
+     c.edit("undepend", str(b), str(g))
+     c.edit("undepend", str(a), str(d))
