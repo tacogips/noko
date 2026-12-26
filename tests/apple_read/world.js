@@ -7,6 +7,18 @@
 (function () {
   const note = text => printErr('EVENT ' + text);
   const nil = {isNil: () => true};
+  // world.trap_units: the first unit looked at in a longer string is noted and
+  // throws, so that a scan of a text already known to be too large is seen.
+  if (world.trap_units !== undefined) {
+    const unitAt = String.prototype.charCodeAt;
+    String.prototype.charCodeAt = function (i) {
+      if (this.length > world.trap_units) {
+        note('scan ' + this.length);
+        throw new Error('scan of an oversized string');
+      }
+      return unitAt.call(this, i);
+    };
+  }
   const seconds = value => ({timeIntervalSince1970: value});
   // Keys are sorted and the line is ASCII, so the cases can compare it whole.
   const write = (kind, data) => {

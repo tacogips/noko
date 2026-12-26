@@ -345,23 +345,30 @@ def search_limits(c):
     wide = repeated("needle", "\u30c6", WIDE, "z")
     plain = repeated("needle", "z", NOTE_LIMIT - len("needle") + 1)
     pairs = repeated("needle", "\U0001F600", (NOTE_LIMIT - 8) // 4, "zz")
-    equal([len(built(b).encode()) - NOTE_LIMIT for b in (exact, wide, plain, pairs)], [0, 1, 1, 0],
+    full = repeated("needle", "z", NOTE_LIMIT - len("needle"))
+    equal([len(built(b).encode()) - NOTE_LIMIT for b in (exact, wide, plain, pairs, full)], [0, 1, 1, 0, 0],
           "sizes of the fixtures")
 
-    def run(*entries, first=20, after=()):
+    def run(*entries, first=20, after=(), **extra):
         return c.apple("notes", "search", "--query", "needle", "--first", str(first), *after,
-                       world=notes_world(*entries, count_bodies=True))
+                       world=notes_world(*entries, count_bodies=True, **extra))
 
     def reads(result):
         return [line for line in result.log.splitlines() if line.startswith("EVENT read ")]
 
     # At the limit: the snippet and the traffic of any hit.
-    for body, snippet in ((exact, "needle" + "\u30c6" * 40), (pairs, "needle" + "\U0001F600" * 20)):
+    for body, snippet in ((exact, "needle" + "\u30c6" * 40), (pairs, "needle" + "\U0001F600" * 20),
+                          (full, "needle" + "z" * 40)):
         result = run(note("1", body))
         equal(result.data()["items"], [{"id": "1", "name": "n-1", "snippet": snippet}], "a hit at the limit")
         require(notes_traffic(result.log, [built(body)], ["1"]), f"traffic at the limit: {result.log[-2000:]}")
+    # More units than the limit are over it in bytes: not one unit is counted.
+    result = run(note("1", plain), trap_units=NOTE_LIMIT)
+    require("EVENT scan " not in result.log, f"an oversized body was scanned: {result.log[-2000:]}")
+    result.failed("FILE_TOO_LARGE", 2)
+    equal(reads(result), [], "reads of a page refused by its length")
     # One byte over, alone or behind a hit of the same page: no note is read.
-    for entries in ([note("1", plain)], [note("1", wide)], [note("1", "needle"), note("2", plain)]):
+    for entries in ([note("1", wide)], [note("1", "needle"), note("2", plain)]):
         result = run(*entries)
         result.failed("FILE_TOO_LARGE", 2)
         equal(reads(result), [], "reads of a refused page")

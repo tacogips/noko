@@ -168,10 +168,11 @@ return {id: str(note.id()), name: str(note.name()), body: body};
 // has at most 40 units on each side of the hit; an edge that would cut a UTF-16
 // pair moves inward, which the match itself never does.
 // A hit of the page whose body is over `limit` UTF-8 bytes, the limit of `notes
-// get`, is too large: its identifier is not kept and it is not read again, and
-// the value read from the note is judged once more. Skipped hits and the one
-// behind the page are not judged. This bounds only the reads by identifier: the
-// bulk event has already brought every body.
+// get`, is too large. When the bulk answer already shows it, no note is read by
+// identifier. A note that grew after the bulk event is judged on the value read
+// from it: that read has already delivered the whole body, and only then is the
+// page refused. Skipped hits and the one behind the page are not judged. No size
+// bounds either delivery (CONNECT-A1-016 part B).
 @(private)
 NOTES_SEARCH :: NOTE_OF + `
 const notes = Application('Notes').notes;
@@ -183,8 +184,10 @@ const found = body => typeof body === 'string' ? body.indexOf(input.query) : -1;
 const paired = (body, i) => i > 0 && i < body.length
   && body.charCodeAt(i - 1) >= 0xd800 && body.charCodeAt(i - 1) <= 0xdbff
   && body.charCodeAt(i) >= 0xdc00 && body.charCodeAt(i) <= 0xdfff;
-// Counts without an encoded copy. A UTF-16 unit is 1 to 3 bytes, a pair is 4.
+// Counts without an encoded copy. A UTF-16 unit is 1 to 3 bytes, a pair is 4, so
+// more units than the limit are too large without being looked at.
 const bounded = body => {
+  if (body.length > input.limit) refuse('too_large');
   if (body.length * 3 <= input.limit) return;
   let bytes = 0;
   for (let i = 0; i < body.length && bytes <= input.limit; i++) {
