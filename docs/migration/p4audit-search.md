@@ -192,3 +192,41 @@ including the shared package dependency. Final search-index details are in
 
 All eight findings have implementation evidence in this report. Gate acceptance
 and independent implementation review remain with the completion workflow.
+
+### Implementation-review correction for A2-030
+
+The reviewer of `4970b0b9354ed53af60dcdb78c4466593763cdaa` found that
+`display_controls` loaded two source files from a slice-local Git object.
+The repeated-text comparison now reads the current test source in scratch
+and removes only the call to the added exact-window cases. The test helper
+and its imports remain available to the compiler. The context control saves
+the same formula-only mutant it uses for the first failure and reapplies it
+after the clean run. These controls now derive their inputs from the source
+under test. The named failure and byte-level assertions are unchanged.
+
+The focused foreground command
+`mise exec -- python -B scripts/migration/run_checks.py --report .raven/completion/p4audit-search-checks.review-retrieval.json --jobs 1 verify:retrieval`
+finished with runner exit 0. Both the shared package check and retrieval
+exited 0. The complete task log is
+`/Volumes/NVME 4TB/builds/raven/r1-p4audit-search-a4edac23b342ecd3/checks.43rq2tpm/verify-retrieval.log`.
+In `.raven/retrieval-check.__qve3vp/`, the two exact offset mutants exited
+1 at the intended assertions. Each corresponding repeated-text control
+exited 0 on both inputs. The original, fixed and reverted context controls
+exited 1, 0 and 1, with both failures reporting the 151-scalar fitting-match
+assertion. `summary.json` in that directory records the exact commands and
+logs, including the unchanged Lean and replay controls.
+
+The full slice rerun used the same six tasks with `--jobs 2` and
+`--report .raven/completion/p4audit-search-checks.review-all.json`. The foreground runner
+exited 0 on the revised working tree. Independent acceptance
+remains with the workflow.
+
+| Task | Exit | Complete log |
+| --- | --- | --- |
+| verify:packages | 0 | `/Volumes/NVME 4TB/builds/raven/r1-p4audit-search-a4edac23b342ecd3/checks.l3rkncrp/builds.log` |
+| verify:search-index | 0 | `/Volumes/NVME 4TB/builds/raven/r1-p4audit-search-a4edac23b342ecd3/checks.l3rkncrp/verify-search-index.log` |
+| verify:search-operator | 0 | `/Volumes/NVME 4TB/builds/raven/r1-p4audit-search-a4edac23b342ecd3/checks.l3rkncrp/verify-search-operator.log` |
+| verify:retrieval | 0 | `/Volumes/NVME 4TB/builds/raven/r1-p4audit-search-a4edac23b342ecd3/checks.l3rkncrp/verify-retrieval.log` |
+| verify:knowledge | 0 | `/Volumes/NVME 4TB/builds/raven/r1-p4audit-search-a4edac23b342ecd3/checks.l3rkncrp/verify-knowledge.log` |
+| verify:safety | 0 | `/Volumes/NVME 4TB/builds/raven/r1-p4audit-search-a4edac23b342ecd3/checks.l3rkncrp/verify-safety.log` |
+| verify:check-modes | 0 | `/Volumes/NVME 4TB/builds/raven/r1-p4audit-search-a4edac23b342ecd3/checks.l3rkncrp/verify-check-modes.log` |

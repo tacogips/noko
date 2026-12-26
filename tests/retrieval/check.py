@@ -65,16 +65,21 @@ def display_controls(run, exit_of_last, require, evidence):
         source = mutated.read_text()
         before, after = patch
         require(source.count(before) == 1, f"wrong display control anchor for {label}")
-        mutated.write_text(source.replace(before, after))
+        mutant_source = source.replace(before, after)
+        mutated.write_text(mutant_source)
         argv = ["odin", "test", copy, "-vet", check_modes.tool(), "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                 "-define:ODIN_TEST_THREADS=1", f"-define:ODIN_TEST_NAMES={unit_name}", f"-out:{root}/unit"]
         output = run("unit-display-" + label, argv, expect_fail=True)
         require(transcripts.unit_verdict(exit_of_last(), output, 1, (unit_name,)) and diagnostic in output,
                 f"wrong display failure for {label}: {output}")
         if label in ("decode-start", "shift-window"):
-            original_test = subprocess.run(["git", "show", "b090b1e8df8c1c5ae3f55f3c47721201cdbcc00d:"
-                                           "odin/retrieval/retrieval_test.odin"], capture_output=True, check=True)
-            (copy / "retrieval_test.odin").write_bytes(original_test.stdout)
+            # Keep the repeated-text assertions and omit only the added exact
+            # window cases for the comparison with the former test.
+            test_file = copy / "retrieval_test.odin"
+            test_source = test_file.read_text()
+            exact_cases = "\texact_display_windows(t)\n"
+            require(test_source.count(exact_cases) == 1, "wrong repeated-text control anchor")
+            test_file.write_text(test_source.replace(exact_cases, ""))
             old = f"unit-display-old-repeated-text-{label}"
             output = run(old, argv)
             require(transcripts.unit_verdict(exit_of_last(), output, 1), "old repeated-text case failed")
@@ -82,14 +87,10 @@ def display_controls(run, exit_of_last, require, evidence):
             output = run(old + "-clean", argv)
             require(transcripts.unit_verdict(exit_of_last(), output, 1), "old clean repeated-text case failed")
         if label == "old-context":
-            original = subprocess.run(
-                ["git", "show", "b090b1e8df8c1c5ae3f55f3c47721201cdbcc00d:odin/retrieval/snippet.odin"],
-                capture_output=True, text=True, check=True).stdout
-            require(mutated.read_text() == original, "window boundary control differs from the reviewed baseline")
             mutated.write_text(source)
             fixed = run("unit-display-fixed-context", argv)
             require(transcripts.unit_verdict(exit_of_last(), fixed, 1), "fixed context failed original bound inputs")
-            mutated.write_text(original)
+            mutated.write_text(mutant_source)
             reverted = run("unit-display-reverted-context", argv, expect_fail=True)
             require(transcripts.unit_verdict(exit_of_last(), reverted, 1, (unit_name,)) and diagnostic in reverted,
                     "restoring the original context did not restore the boundary failure")
