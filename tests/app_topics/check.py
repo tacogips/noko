@@ -49,6 +49,9 @@ def pixels(driver, directory):
         harness.require_drawn(s, what, rows, rows)
         equal(s["bar_ink"], 0, what + " ink below the lists")
     hundred, again = shots[2], shots[3]
+    # Equal costs say nothing unless the two captures drew different inputs.
+    equal(tuple((s.get("held_topics"), s.get("held_tasks")) for s in (hundred, again)), ((100, 100), (256, 4096)),
+          "the topics and tasks held at capture")
     equal((hundred["commands"], hundred["labels"]), (again["commands"], again["labels"]),
           "100 and 4096 tasks emit the same")
 

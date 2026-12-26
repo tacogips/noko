@@ -46,7 +46,7 @@ def skewed_replay(directory):
                    "replace_pending_run", 2, "pendingRevision")
 
 
-def replay_control(traces, program, define, witness, step, field):
+def replay_control(traces, program, define, witness, step, field, ignored=None):
     """The clean replay accepts the witness; the seeded one differs where expected."""
     trace = traces / f"{witness}.itf.json"
     for label, defines in (("clean", []), ("mutant", [f"-define:{define}"])):
@@ -55,7 +55,7 @@ def replay_control(traces, program, define, witness, step, field):
                        cwd=ROOT, check=True, timeout=check.PROCESS_LIMIT)
         r = subprocess.run([str(replay), str(trace)], capture_output=True, timeout=check.PROCESS_LIMIT)
         if label == "clean":
-            check.require(r.returncode == 0, f"clean replay of {witness}: exit {r.returncode} {r.stderr!r}")
+            check.require_replayed(r, [trace], ignored)
         else:
             check.require_mismatch(r.returncode, r.stderr, str(trace), step, field)
     print(f"mutant {define} fails the replay of {witness}", flush=True)

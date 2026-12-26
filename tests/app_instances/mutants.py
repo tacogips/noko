@@ -38,7 +38,7 @@ def repeated_replay(directory):
     check.quint(traces, "test", str(source), "--match", "answered_waits_run$", "--backend", "rust",
                 "--seed=12345", "--out-itf", str(traces / "{test}.itf.json"))
     shell.replay_control(traces, "odin/appscreens/fence/replay", "FENCE_MUTANT=ask_repeats",
-                         "answered_waits_run", 5, "post")
+                         "answered_waits_run", 5, "post", ignored="none")
 
 
 def main():

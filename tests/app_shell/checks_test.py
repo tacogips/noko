@@ -62,7 +62,11 @@ def members(*values):
 
 
 def need(key, shown=False):
-    return {"kind": "need", "key": big(key), "shown": shown}
+    return {"kind": "need", "key": big(key), "shown": shown, "ticket": big(0), "done": False}
+
+
+def screen(stamp, detail):
+    return {"stamp": big(stamp), "detail": big(detail)}
 
 
 def pending(asked, ticket=0):
@@ -91,11 +95,20 @@ DEFECTS = {
          {"c": sent(run=0), "live": members(0, 1, 2)}, {"c": sent(run=3), "live": members(1, 2, 3)}]),
     "ask": (
         gate.reposts_answered_key,
-        {"post": True, "posting": True, "ev": need(11), "a": pending(11)},
+        # answered_waits_run of ask.qnt and then the mutant's second request.
+        {"post": True, "posting": True, "ev": need(11), "a": pending(11), "selected": big(1),
+         "seen": screen(1, 0), "list": big(1)},
         [{"post": False}, {"posting": False}, {"ev": {**need(11), "kind": "outcome"}}, {"a": pending(0)},
          {"ev": need(11, shown=True)}, {"a": pending(11, ticket=1)},
          {"ev": need(0), "a": pending(0)}, {"ev": need(13), "a": pending(13)},
-         {"ev": need(41), "a": pending(41)}]),
+         {"ev": need(41), "a": pending(41)},
+         # The key is not that of the screen.
+         {"selected": big(2)}, {"selected": big(0)}, {"seen": screen(2, 0)},
+         {"selected": big(3), "ev": need(13), "a": pending(13)},
+         {"seen": screen(4, 0), "ev": need(41), "a": pending(41)},
+         # The detail is on screen already, or is none of ask.qnt.
+         {"seen": screen(1, 1)}, {"seen": screen(1, 3)},
+         {"ev": {**need(11), "ticket": big(1)}}, {"ev": {**need(11), "done": True}}]),
     "second request": (
         runs.second_request,
         {"lastAction": "post", "queue": [request(1), request(2, 2)], "answers": []},
@@ -157,6 +170,16 @@ class Verdict(unittest.TestCase):
             with self.subTest(run=run, live=live):
                 shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, state), model, shows)
 
+    def test_every_reachable_repost(self):
+        shows, good, _ = DEFECTS["ask"]
+        for what, change in (
+                ("the reader has a newer list", {"list": big(3)}),
+                ("the other detail is shown", {"selected": big(2), "seen": screen(2, 1), "ev": need(22),
+                                               "a": pending(22)})):
+            model = self.model()
+            with self.subTest(what):
+                shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, {**good, **change}), model, shows)
+
     def test_every_reachable_second_request(self):
         shows, good, _ = DEFECTS["second request"]
         for queue, answers in (
@@ -192,6 +215,8 @@ class Verdict(unittest.TestCase):
 
     def test_malformed_observations(self):
         for what, name, change in (
+                ("a boolean selection", "ask", {"selected": True}),
+                ("a fraction for the detail", "ask", {"seen": {"stamp": big(1), "detail": 0.5}}),
                 ("true for the key 1", "ask", {"ev": {"kind": "need", "key": True}, "a": {"asked": big(1)}}),
                 ("a fraction", "confirm", {"shown": 0.5}),
                 ("a boolean run", "confirm", {"c": {"run": True}}),
@@ -321,6 +346,43 @@ class Refusals(unittest.TestCase):
                 ("a crash with the text", done(-6, b"", line))):
             with self.subTest(what), self.assertRaises(AssertionError):
                 gate.require_removed(result, 2)
+
+    def test_the_lock_entries_are_the_fixtures(self):
+        registry, digests = Path("/synthetic/registry"), {"app": "a" * 64, "lib": "b" * 64}
+
+        def entry(name, needs):
+            return {"name": name, "version": "1.0.0", "kind": "workflow", "registry": "one",
+                    "source": {"kind": "Registry", "reference": f"/synthetic/registry/{name}"},
+                    "integrity": {"algorithm": "sha256", "digest": digests[name]},
+                    "dependencies": needs, "plugins": []}
+
+        good = {"app": entry("app", ["lib"]), "lib": entry("lib", [])}
+        workflows.require_pinned([good, json.loads(json.dumps(good))], registry, digests)
+
+        def changed(package_key, **fields):
+            return {**good, package_key: {**good[package_key], **fields}}
+
+        for what, wrong in (
+                ("no map", None),
+                ("no package", {}),
+                ("a package missing", {"app": good["app"]}),
+                ("a package more", {**good, "other": entry("lib", [])}),
+                ("null entries", {"app": None, "lib": None}),
+                ("another name", changed("lib", name="app")),
+                ("another version", changed("app", version="9.9.9")),
+                ("another registry", changed("app", registry="two")),
+                ("no registry", changed("lib", registry=None)),
+                ("another path", changed("app", source={"kind": "Registry", "reference": "/synthetic/home/app"})),
+                ("another kind", changed("app", source={"kind": "Source", "reference": "/synthetic/registry/app"})),
+                ("another pin", changed("app", integrity={"digest": "c" * 64})),
+                ("the other pin", changed("lib", integrity={"digest": "a" * 64})),
+                ("no integrity", changed("lib", integrity=None)),
+                ("no dependency", changed("app", dependencies=[])),
+                ("a dependency of the leaf", changed("lib", dependencies=["app"]))):
+            # Alike in both, and in one alone.
+            for locks in ([wrong, wrong], [wrong, good], [good, wrong]):
+                with self.subTest(what, locks=locks.count(wrong)), self.assertRaises(AssertionError):
+                    workflows.require_pinned(locks, registry, digests)
 
 
 def status(drone, state, code=0):
@@ -1194,14 +1256,36 @@ class Updates(unittest.TestCase):
                 ("no configuration", self.body({**UPDATED, "configuration": None}), AssertionError),
                 ("the value", self.body({**UPDATED, "displayName": gate.MARKER}), AssertionError),
                 ("an error beside the data", b'{"errors":[{"message":"x"}],' + self.body(UPDATED)[1:], AssertionError),
-                ("errors twice", errors, ValueError),
-                ("an array", b"[]", ValueError),
-                ("no UTF-8", b'{"data":"\xff"}', ValueError)):
+                ("errors twice", errors, AssertionError),
+                ("an array", b"[]", AssertionError),
+                ("no UTF-8", b'{"data":"\xff"}', AssertionError)):
             with self.subTest(what), self.assertRaises(error) as caught:
                 self.update(body)
             self.assertNotIn(gate.MARKER, str(caught.exception))
         with self.assertRaisesRegex(AssertionError, "status 500"):
             self.update(self.body(UPDATED), b"500 Internal Server Error")
+
+    def test_the_value_is_found_however_it_is_written(self):
+        encoded = gate.MARKER.replace("-", "\\u002d", 1).encode()
+
+        def written(row):
+            return self.body(row).replace(gate.MARKER.encode(), encoded)
+
+        configuration = {**UPDATED["configuration"], "extra": [{"deep": [gate.MARKER]}]}
+        for what, body in (
+                ("the display name", written({**UPDATED, "displayName": gate.MARKER})),
+                ("a nested field", written({**UPDATED, "configuration": configuration})),
+                ("a nested key", written({**UPDATED, "extra": [[{gate.MARKER: 0}]]})),
+                ("a repeated key", b'{"%s":1,"%s":2,' % (encoded, encoded) + self.body(UPDATED)[1:])):
+            with self.subTest(what):
+                self.assertNotIn(gate.MARKER.encode(), body)
+                self.assertIn(encoded, body)
+                with self.assertRaises(AssertionError) as caught:
+                    self.update(body)
+                error = caught.exception
+                while error is not None:
+                    self.assertNotIn(gate.MARKER, f"{error} {getattr(error, 'doc', '')}")
+                    error = error.__cause__ or error.__context__
 
 
 WHITE, CANVAS = [0xff] * 4, [0xf9, 0xf6, 0xf4, 0xff]
@@ -1214,19 +1298,22 @@ def capture(name, scale, **more):
 
 
 def shell_shots():
-    return [capture(name, scale, row_targets=17, bar_ink=0, commands=60, labels=40)
+    return [capture(name, scale, row_targets=17, bar_ink=0, commands=60, labels=40,
+                    held_rows=100 if name == "hundred" else 256)
             for name, scale in (("light", 1), ("light", 2), ("hundred", 1), ("again", 1), ("scrolled", 1),
                                 ("scrolled", 2), ("dark", 1))]
 
 
 def topic_shots():
-    return [capture(name, scale, topic_targets=17, task_targets=20, bar_ink=0, commands=90, labels=60)
+    return [capture(name, scale, topic_targets=17, task_targets=20, bar_ink=0, commands=90, labels=60,
+                    held_topics=100 if name == "hundred" else 256, held_tasks=100 if name == "hundred" else 4096)
             for name, scale in (("light", 1), ("light", 2), ("hundred", 1), ("again", 1), ("dark", 1))]
 
 
 def workflow_shots():
     bar = {"graph": [0xfa, 0x90, 0x2e, 0xff], "dark": [0xf8, 0xbd, 0x38, 0xff]}
-    return [capture(name, scale, rows=18, strip_ink=0, commands=70, bar=bar.get(name, CANVAS))
+    return [capture(name, scale, rows=18, strip_ink=0, commands=70, bar=bar.get(name, CANVAS),
+                    held_workflows=100 if name == "hundred" else 4096)
             for name, scale in (("list", 1), ("graph", 1), ("graph", 2), ("dark", 1), ("dark", 2), ("hundred", 1),
                                 ("again", 1), ("tall", 1), ("tall", 2), ("packages", 1))]
 
@@ -1234,8 +1321,10 @@ def workflow_shots():
 def run_shots():
     emerald, track = [0x4a, 0xa3, 0x16, 0xff], [0xf6, 0xf1, 0xee, 0xff]
     bars = {"row1": emerald, "row2": track, "row1_far": track, "row2_far": emerald}
-    steps = [capture("steps", scale, run_rows=18, event_rows=0, commands=80, labels=50, **bars) for scale in (1, 2)]
-    events = [capture(name, 1, run_rows=18, event_rows=31, commands=80, labels=50) for name in ("events40", "events4095")]
+    steps = [capture("steps", scale, run_rows=18, event_rows=0, commands=80, labels=50, held_events=40, **bars)
+             for scale in (1, 2)]
+    events = [capture(name, 1, run_rows=18, event_rows=31, commands=80, labels=50, held_events=count)
+              for name, count in (("events40", 40), ("events4095", 4095))]
     return steps + events
 
 
@@ -1283,6 +1372,30 @@ class DrawnCounters(unittest.TestCase):
                 with self.subTest(suite, counter=counter, value="absent"), self.assertRaises(AssertionError):
                     pixels(got)
 
+
+    def test_the_compared_captures_drew_their_inputs(self):
+        held = {"shell": ("held_rows",), "topics": ("held_topics", "held_tasks"),
+                "workflows": ("held_workflows",), "runs": ("held_events",)}
+        for suite, pixels, shots, (first, second), _ in self.suites():
+            for key in held[suite]:
+                small, large = shots()[first][key], shots()[second][key]
+                for what, values in (
+                        ("the smaller input twice", (small, small)),
+                        ("swapped", (large, small)),
+                        ("absent", (None, None)),
+                        ("one absent", (small, None)),
+                        ("a fraction", (float(small), large)),
+                        ("a text", (small, str(large))),
+                        ("a boolean", (True, large))):
+                    got = shots()
+                    for index, value in zip((first, second), values):
+                        if value is None:
+                            del got[index][key]
+                        else:
+                            got[index][key] = value
+                    with self.subTest(suite, key=key, what=what), redirect_stdout(io.StringIO()), \
+                            self.assertRaises(AssertionError):
+                        pixels(got)
 
     def test_every_capture_has_its_viewport(self):
         suite, pixels, shots, pair, _ = self.suites()[-1]
@@ -1352,6 +1465,85 @@ class DuplicateKeys(unittest.TestCase):
                          ready=lambda process, path: 1)
         self.assertNotIn("secret", str(caught.exception))
         self.assertEqual((child.kills, child.waits), (1, 1))
+
+
+class Replays(unittest.TestCase):
+    """A replay is clean only when it says what the files hold."""
+
+    def trace(self, name, states):
+        path = Path(tempfile.mkdtemp()) / f"{name}.itf.json"
+        path.write_text(json.dumps({"states": states}))
+        return str(path)
+
+    def test_only_the_whole_count(self):
+        traces = [self.trace("a", [{}, {}, {}]), self.trace("b", [{}, {}])]
+        line = b"replayed 2 traces, 3 steps\n"
+        shell.require_replayed(done(0, line), traces)
+        for what, result in (
+                ("silence", done(0)),
+                ("a partial count", done(0, b"replayed 2 traces, 2 steps\n")),
+                ("one of the files", done(0, b"replayed 1 traces, 2 steps\n")),
+                ("two reports", done(0, line + line)),
+                ("a cut report", done(0, line[:-1])),
+                ("a mismatch beside it", done(0, line, b"mismatch step=1 field=due trace=a\n")),
+                ("a failure that reports", done(1, line))):
+            with self.subTest(what), self.assertRaises(AssertionError):
+                shell.require_replayed(result, traces)
+
+    def test_the_events_that_ask_does_not_feed(self):
+        def step(kind):
+            return {"ev": {"kind": kind}}
+
+        trace = [self.trace("ask", [step("none"), step("need"), step("none"), step("outcome")])]
+        shell.require_replayed(done(0, b"replayed 1 traces, 2 steps\n"), trace, ignored="none")
+        for ignored, steps in (("none", 3), (None, 2)):
+            with self.subTest(ignored=ignored), self.assertRaises(AssertionError):
+                shell.require_replayed(done(0, f"replayed 1 traces, {steps} steps\n".encode()), trace, ignored)
+
+    def test_a_shortened_witness(self):
+        trace = [self.trace("latest_wins_run", [{}] * 5)]
+        shell.require_replayed(done(0, b"replayed 1 traces, 4 steps\n"), trace)
+
+    def sweep(self, *results):
+        """scarce_feed over a replay that ends as `results` say, in turn."""
+        folder = Path(tempfile.mkdtemp())
+        actions = ("init", "post", "post", "stop", "stop", "deliver", "deliver")
+        (folder / "queued_stop_run.itf.json").write_text(
+            json.dumps({"states": [{"lastAction": action} for action in actions]}))
+        trace = str(folder / "queued_stop_run.itf.json")
+        ends, asked = list(results), []
+
+        def run(command, **_):
+            asked.append(command[1])
+            code, out, err = ends.pop(0)
+            return done(code, out, err.replace(b"TRACE", os.fsencode(trace)))
+
+        with mock.patch.object(shell.subprocess, "run", run):
+            shell.scarce_feed("replay", folder)
+        self.assertEqual((ends, asked), ([], [f"-fail-after={n}" for n in range(len(results))]))
+
+    def test_only_a_refused_allocation_passes_the_sweep(self):
+        startup = (1, b"", b"replay TRACE: out of memory\n")
+        delivery = (1, b"", b"replay TRACE step 5 deliver: out of memory\n")
+        clean = (0, b"replayed 1 traces, 6 steps\n", b"")
+        self.sweep(startup, delivery, clean)
+        for what, end in (
+                ("another diagnostic", (1, b"", b"replay TRACE: cannot read the trace\n")),
+                ("another trace", (1, b"", b"replay other: out of memory\n")),
+                ("another action", (1, b"", b"replay TRACE step 5 post: out of memory\n")),
+                ("a step past the end", (1, b"", b"replay TRACE step 7 deliver: out of memory\n")),
+                ("a line before it", (1, b"", b"mismatch\nreplay TRACE: out of memory\n")),
+                ("stdout beside it", (1, clean[1], startup[2])),
+                ("the mismatch exit", (3, b"", startup[2]))):
+            with self.subTest(what), self.assertRaises(AssertionError):
+                self.sweep(end, clean)
+        for what, end in (
+                ("a silent success", (0, b"", b"")),
+                ("a short replay", (0, b"replayed 1 traces, 5 steps\n", b""))):
+            with self.subTest(what), self.assertRaises(AssertionError):
+                self.sweep(startup, end)
+        with self.assertRaisesRegex(AssertionError, "no allocation was failed"):
+            self.sweep(clean)
 
 
 if __name__ == "__main__":

@@ -495,10 +495,7 @@ draw_package :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, da
 		sentence = "This package holds no workflow."
 	}
 	pane_line(f, x, width, &y, sentence, .Body, theme.ink)
-	if data.result.key == p.key {
-		color := theme.ink if data.result.code == .Done else theme.coral
-		pane_line(f, x, width, &y, data.result.text, .Body, color)
-	}
+	if data.result.key == p.key {draw_result(v, f, data, x, width, &y)}
 	if s.full {pane_line(f, x, width, &y, "Too many requests are waiting. Try again.", .Body, theme.coral)}
 }
 
@@ -525,17 +522,29 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 	appshell.frame_rect(f, a.line, theme.hairline)
 	detail_x := a.detail.left + 16
 	if ok {draw_list(s, v, f, data, a.list)}
-	if text := empty_text(s, v, data, ok); text != "" {
-		appshell.frame_label(f, text, .Body, detail_x, a.detail.top + 27, a.detail.width - 32, theme.ink_secondary)
-		return
-	}
+	text := empty_text(s, v, data, ok)
+	if text != "" {appshell.frame_label(f, text, .Body, detail_x, a.detail.top + 27, a.detail.width - 32, theme.ink_secondary)}
 	if !ok {return}
 	if s.tab == .Workflows {
-		draw_workflow(s, v, f, data, a)
+		if text == "" {draw_workflow(s, v, f, data, a)}
 		return
 	}
-	index, found := selected_index(s, data, .Packages)
-	if found {draw_package(s, v, f, data, a, &data.packages[index])}
+	if index, found := selected_index(s, data, .Packages); found {
+		draw_package(s, v, f, data, a, &data.packages[index])
+		return
+	}
+	// The selected row left the list. What its install said stays, below the
+	// line of an empty list.
+	key := s.selected[.Packages]
+	if key == 0 || data.result.key != key {return}
+	y := a.detail.top + 27 + LINE
+	draw_result(v, f, data, detail_x, max(a.detail.width - 32, 0), &y)
+}
+
+@(private)
+draw_result :: proc(v: ^appshell.View, f: ^appshell.Frame, data: ^Data, x, width: f32, y: ^f32) {
+	color := v.theme.ink if data.result.code == .Done else v.theme.coral
+	pane_line(f, x, width, y, data.result.text, .Body, color)
 }
 
 @(private)

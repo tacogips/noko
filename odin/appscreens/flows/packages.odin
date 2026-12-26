@@ -250,7 +250,8 @@ merge_listings :: proc(installed, offered: []Listed, cut_off: bool, a: mem.Alloc
 }
 
 // "Installed NAME VERSION.", with the number of packages it needed and the
-// warning after it. fallback is the offered version, for a report without one.
+// warning after it; "Installed." and the warning when that does not fit in
+// out. fallback is the offered version, for a report without one.
 @(private)
 install_text :: proc(out: []u8, name, fallback, report, warning: string, scratch: mem.Allocator) -> string {
 	version := fallback
@@ -272,15 +273,17 @@ install_text :: proc(out: []u8, name, fallback, report, warning: string, scratch
 			}
 		}
 	}
-	text: string
-	if others == 0 {
-		text = fmt.bprintf(out, "Installed %s %s.", name, version)
-	} else {
-		text = fmt.bprintf(out, "Installed %s %s and %d %s it needs.", name, version, others, "package" if others == 1 else "packages")
-	}
-	if warning == "" {return text}
-	n := len(text)
-	n += copy(out[n:], " ")
-	n += copy(out[n:], cut(warning, len(out) - n))
+	count: [64]u8
+	needs := "."
+	if others != 0 {needs = fmt.bprintf(count[:], " and %d %s it needs.", others, "package" if others == 1 else "packages")}
+	space := " " if warning != "" else ""
+	parts := [?]string{"Installed ", name, " ", version, needs, space, warning}
+	total := 0
+	for part in parts {total += len(part)}
+	// A sentence that does not fit is not cut: that would lose the warning,
+	// which is the news, or end inside a version. The pane names the package.
+	if total > len(out) {parts = {"Installed.", space, warning, "", "", "", ""}}
+	n := 0
+	for part in parts {n += copy(out[n:], cut(part, len(out) - n))}
 	return string(out[:n])
 }

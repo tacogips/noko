@@ -1276,6 +1276,7 @@ Install_End :: enum {
 Install_Case :: struct {
 	stderr:        string,
 	refuse:        int, // the allocation of the outcome or the warning that fails; -1: none
+	report:        string, // REPORT_ONE when ""
 	denied, leave: bool, // no memory once the outcome is made; return after the conversion
 	end:           Install_End,
 	warning, text: string,
@@ -1292,7 +1293,7 @@ install_case :: proc(t: ^testing.T, track: ^mem.Tracking_Allocator, c: Install_C
 	result: pkglocal.Outcome
 	defer pkglocal.outcome_destroy(&result, a)
 	oerr, eerr: mem.Allocator_Error
-	result.out, oerr = strings.clone(REPORT_ONE, a)
+	result.out, oerr = strings.clone(c.report if c.report != "" else REPORT_ONE, a)
 	testing.expect_value(t, oerr != nil, c.refuse == 0)
 	if oerr != nil {return .Stopped}
 	if c.stderr != "" {
@@ -1362,6 +1363,40 @@ unsynced_install_keeps_warning :: proc(t: ^testing.T) {
 	}
 	for c in cases {
 		testing.expect_value(t, install_case(t, &track, c), c.end)
+		testing.expect_value(t, len(track.allocation_map), 0)
+	}
+	long_versions(t, &track)
+}
+
+// The report of app with this version.
+@(private = "file")
+versioned :: proc(version: string) -> string {
+	return fmt.tprintf(`{{"command":"install","dryRun":false,"packages":[{{"name":"app","version":"%s","digest":"d"}}]}}`, version)
+}
+
+// The sentence before the warning is "Installed app V." and the space: 16 bytes
+// around V. The result has 800 bytes, the two warnings take 39 and 36 of them.
+@(private = "file")
+long_versions :: proc(t: ^testing.T, track: ^mem.Tracking_Allocator) {
+	WARNING :: "package: store committed; database not synced: x\n"
+	CLONED :: "store committed; database not synced: x"
+	long, lerr := strings.repeat("v", 749, context.temp_allocator)
+	wide, werr := strings.repeat("\u00e9", 500, context.temp_allocator) // 1000 bytes
+	if !testing.expect(t, lerr == nil && werr == nil) {return}
+	cases := [?]Install_Case {
+		// 745 + 16 + 39 = 800 fits; one byte more does not.
+		{stderr = WARNING, refuse = -1, report = versioned(long[:745]), end = .Installed, warning = CLONED, text = fmt.tprintf("Installed app %s. %s", long[:745], CLONED)},
+		{stderr = WARNING, refuse = -1, report = versioned(long[:746]), end = .Installed, warning = CLONED, text = "Installed. " + CLONED},
+		// The warning that could not be cloned: 748 + 16 + 36 = 800.
+		{stderr = WARNING, refuse = 2, report = versioned(long[:748]), end = .Installed, warning = UNSYNCED, text = fmt.tprintf("Installed app %s. %s", long[:748], UNSYNCED)},
+		{stderr = WARNING, refuse = 2, report = versioned(long[:749]), end = .Installed, warning = UNSYNCED, text = "Installed. " + UNSYNCED},
+		{stderr = WARNING, refuse = -1, report = versioned(wide), end = .Installed, warning = CLONED, text = "Installed. " + CLONED},
+		{stderr = WARNING, refuse = 2, report = versioned(wide), end = .Installed, warning = UNSYNCED, text = "Installed. " + UNSYNCED},
+		// Nothing to warn of, and still no half character.
+		{refuse = -1, report = versioned(wide), end = .Installed, text = "Installed."},
+	}
+	for c in cases {
+		testing.expect_value(t, install_case(t, track, c), c.end)
 		testing.expect_value(t, len(track.allocation_map), 0)
 	}
 }
@@ -1626,6 +1661,59 @@ one_show_at_a_time :: proc(t: ^testing.T) {
 	shown(t, &r, b)
 }
 
+@(private = "file")
+times_drawn :: proc(r: ^Rig, text: string) -> (n: int) {
+	for label in r.sh.frame.labels[:r.sh.frame.label_count] {
+		if label.text == text {n += 1}
+	}
+	return
+}
+
+// app is selected and has a result. Its row leaves an empty list and then a list
+// of another package: the result stays, once, with no button. It does not follow
+// another selection, and it is there again with the row. The offer of before is
+// left on screen.
+@(private = "file")
+result_outlives_its_row :: proc(t: ^testing.T, r: ^Rig, f: ^Fake) -> bool {
+	CHANGED :: "The registry changed. Look at it again before you install."
+	NONE :: "No packages. Add a registry with: noko package registry add"
+	offered := f.listings[.Offered]
+	app := state_of(r).selected[.Packages]
+	testing.expect(t, app != 0)
+	offer :: proc(t: ^testing.T, r: ^Rig, f: ^Fake, text: string) -> bool {
+		f.listings[.Offered] = text
+		f.stamps[.Offered] += 1
+		return feed(t, r) && draw(t, r)
+	}
+
+	if !offer(t, r, f, EMPTY) {return false}
+	testing.expect_value(t, times_drawn(r, CHANGED), 1)
+	testing.expect_value(t, times_drawn(r, NONE), 1)
+	testing.expect(t, !drawn(r, "Install"))
+
+	if !offer(t, r, f, `{"packages":[{"name":"zed","directory":"zed","kind":"workflow","version":"1.0.0"}]}`) {return false}
+	testing.expect_value(t, times_drawn(r, CHANGED), 1)
+	testing.expect(t, !drawn(r, NONE))
+	testing.expect(t, !drawn(r, "Install"))
+	testing.expect_value(t, state_of(r).selected[.Packages], app)
+
+	// zed is another selection: it has its button and no result.
+	press(r, LIST_X, 86)
+	if !draw(t, r) {return false}
+	testing.expect(t, state_of(r).selected[.Packages] != app)
+	testing.expect(t, drawn(r, "Install"))
+	testing.expect(t, !drawn(r, CHANGED))
+
+	if !offer(t, r, f, offered) {return false}
+	press(r, LIST_X, 86)
+	if !draw(t, r) {return false}
+	testing.expect_value(t, state_of(r).selected[.Packages], app)
+	testing.expect(t, drawn(r, "Install"))
+	testing.expect_value(t, times_drawn(r, CHANGED), 1)
+	testing.expect_value(t, r.hub.queued, 0)
+	return testing.expect_value(t, f.installs, 0)
+}
+
 @(test)
 install_by_click :: proc(t: ^testing.T) {
 	f := Fake{listings = #partial {.Offered = OFFER_APP}, report = REPORT_ONE, installs_change_installed = true}
@@ -1653,6 +1741,7 @@ install_by_click :: proc(t: ^testing.T) {
 	if !draw(t, &r) {return}
 	testing.expect(t, drawn(&r, "The registry changed. Look at it again before you install."))
 	testing.expect_value(t, f.installs, 0)
+	if !result_outlives_its_row(t, &r, &f) {return}
 	// The offer moves while the button is held: the release is no click.
 	appshell.shell_pointer(r.sh, {kind = .Down, x = 600, y = 144})
 	f.listings[.Offered] = `{"packages":[{"name":"app","directory":"moved","kind":"workflow","version":"2.0.0"}]}`

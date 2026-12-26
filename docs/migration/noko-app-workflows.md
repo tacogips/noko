@@ -324,7 +324,10 @@ workflow leaves the list, drop the wanted key and the graph.
    the report. With N more entries: "Installed NAME VERSION and N packages it
    needs." (1: "1 package"). A warning is added after a space. After a commit
    nothing is refused for memory: the report is moved, not copied, and a warning
-   that cannot be copied is "store committed; database not synced".
+   that cannot be copied is "store committed; database not synced". A result
+   that does not fit its 800 bytes is not cut: it is "Installed." and the
+   warning. The pane shows the result under the selected name also after its row
+   left the list.
    A command that fails with neither output nor error text is `Unknown`, "It is
    not known whether the package was installed. Check the installed packages
    before you try again.": pkgstore_local answers so when it cannot copy its
@@ -669,7 +672,8 @@ literal JSON and literal definitions
   number of commands with 100 workflows. The middle of the bar of step 1 at 100 %
   has the colour `sky`. No ink of a step name inside the map strip (y 682 to 812)
   apart from x 1168 to 1364 and its text. The Packages tab with 2048 packages
-  draws 18 rows.
+  draws 18 rows. Each capture says how many workflows its model held, 100 or
+  4096, before the two costs are compared.
 * `real`: a private HOME, the real `noko`, no window.
   1. Without `~/.noko` the driver reports empty lists and creates nothing.
   2. `noko workflow register` adds `daily` (one step) and `wave` (a fan-out).
@@ -685,7 +689,9 @@ literal JSON and literal definitions
      `lib 1.0.0`, and `noko package run app --scope user` exits 0, without a
      `noko package sync` before it: the install itself updated `noko.db`. In a
      second HOME
-     `noko package install app --scope user` gives the same lock entries.
+     `noko package install app --scope user` gives the same lock entries. Each of
+     the two holds exactly `app` and `lib` with the version, registry, folder,
+     digest and dependencies of the fixture.
   6. The catalog files, including their times, are unchanged by the driver.
   7. With `lib` removed from the registry of a third HOME that already has another
      package: "missing dependency: lib", and store and lockfile are byte for byte

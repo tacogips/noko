@@ -97,15 +97,17 @@ def registries(home, registry, root=".noko"):
 
 def make_registry(path, names, dependencies=("lib",), versions=None):
     """A registry folder with an index, which lists every package as 1.0.0.
-    app depends on dependencies. versions: what a package's own tree says."""
-    rows = []
+    app depends on dependencies. versions: what a package's own tree says.
+    Returns the digest of each tree."""
+    rows, digests = [], {}
     for name in names:
         needs = dependencies if name == "app" else ()
         workflow = {"app": "app", "lib": "lib-flow"}.get(name, name)
-        package(path / name, name, literal(workflow, "marker-" + name), dependencies=needs,
-                version=(versions or {}).get(name, "1.0.0"))
+        digests[name] = package(path / name, name, literal(workflow, "marker-" + name), dependencies=needs,
+                                version=(versions or {}).get(name, "1.0.0"))
         rows.append({"name": name, "directory": name, "kind": "workflow", "version": "1.0.0"})
     (path / "registry-index.json").write_text(compact({"packages": rows}))
+    return digests
 
 
 def tree(root):
@@ -148,7 +150,7 @@ def legacy_registries(box, driver):
 
 def browse_and_install(box, driver, noko):
     registry = box.base / "registry"
-    make_registry(registry, ["app", "lib"])
+    digests = make_registry(registry, ["app", "lib"])
     home = box.home("home")
     registries(home, registry)
     register(box, home, noko, DAILY)
@@ -174,7 +176,24 @@ def browse_and_install(box, driver, noko):
     second = box.home("second")
     registries(second, registry)
     box.run(second, noko, "package", "install", "app", "--scope", "user")
-    locks = [lock_entries(h) for h in (home, second)]
+    require_pinned([lock_entries(h) for h in (home, second)], registry, digests)
+
+
+def require_pinned(locks, registry, digests):
+    """The lock entries of the app's HOME and of the CLI's: each holds app and
+    lib as the fixture made them, and then the two are the same. The one
+    installer made both, so their equality alone shows nothing."""
+    for who, packages in zip(("the app", "the CLI"), locks):
+        require(type(packages) is dict and sorted(packages) == ["app", "lib"],
+                f"the packages locked by {who}: {packages!r}")
+        for name, needs in (("app", ["lib"]), ("lib", [])):
+            entry = packages[name]
+            integrity = entry.get("integrity") if type(entry) is dict else None
+            require(type(integrity) is dict, f"{name} locked by {who}: {entry!r}")
+            got = [entry.get(key) for key in ("name", "version", "registry", "source", "dependencies")]
+            source = {"kind": "Registry", "reference": str(registry / name)}
+            equal(got + [integrity.get("digest")], [name, "1.0.0", "one", source, needs, digests[name]],
+                  f"{name} locked by {who}")
     equal(locks[0], locks[1], "the lock entries of the CLI and the app")
 
 
@@ -377,6 +396,9 @@ def pixels(box, driver):
         if s["shot"] in ("graph", "dark", "tall"):
             equal(s["strip_ink"], 0, what + " ink in the map strip")
     by_name = {s["shot"]: s for s in shots}
+    # Equal costs say nothing unless the two captures drew different inputs.
+    equal((by_name["hundred"].get("held_workflows"), by_name["again"].get("held_workflows")), (100, 4096),
+          "the workflows held at capture")
     equal(by_name["hundred"]["commands"], by_name["again"]["commands"], "100 and 4096 workflows cost the same")
 
 

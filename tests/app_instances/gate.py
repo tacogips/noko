@@ -45,12 +45,18 @@ REPLY_LIMIT = 60
 
 def reposts_answered_key(states):
     """ask.qnt: with no request open, a detail that is not on screen is asked for
-    again under the key of the last one. A key is stamp * 10 + selection."""
+    again under the key of the last one. The key is stamp * 10 + selection of the
+    screen, whatever list the reader has by now."""
     last = states[-1]
-    key = number(last["ev"]["key"])
-    return (key // 10 in (1, 2, 3) and key % 10 in (1, 2) and number(last["a"]["asked"]) == key
-            and last["post"] is True and last["ev"]["kind"] == "need" and last["ev"]["shown"] is False
-            and last["posting"] is True and number(last["a"]["ticket"]) == 0)
+    event, seen = last["ev"], last["seen"]
+    key = number(event["key"])
+    selected, stamp, shown = number(last["selected"]), number(seen["stamp"]), number(seen["detail"])
+    return (selected in (1, 2) and stamp in (1, 2, 3) and key == stamp * 10 + selected
+            # Some other detail or none is on screen.
+            and shown in (0, 1, 2) and shown != selected
+            and number(last["a"]["asked"]) == key and number(last["a"]["ticket"]) == 0
+            and event["kind"] == "need" and event["shown"] is False and number(event["ticket"]) == 0
+            and event["done"] is False and last["post"] is True and last["posting"] is True)
 
 
 def require_removed(result, revision):
@@ -64,7 +70,7 @@ def model(replay, directory):
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, mode=0o700)
     traces = check.traces_of("ask", directory / "ask")
-    subprocess.run([str(Path(replay).resolve()), *traces], check=True, timeout=check.PROCESS_LIMIT)
+    check.replay(replay, traces, ignored="none")
 
     # A screen that asks again for the key it has asked for must be caught.
     text = (check.ROOT / check.MODELS["ask"][0]).read_text()
@@ -189,13 +195,36 @@ def exchange(connect, port, method, path, body=None, headers=None, clock=time.mo
             return response.status, bytes(reply)
 
 
+def holds_marker(value):
+    """Whether MARKER is in some key or text of one JSON value, however the reply
+    wrote it."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if type(item) is str:
+            if MARKER in item:
+                return True
+        elif type(item) is dict:
+            pending.extend(item)
+            pending.extend(item.values())
+        elif type(item) is list:
+            pending.extend(item)
+    return False
+
+
 def require_updated(status, raw):
     """The one reply to the update: nightly of the user scope at revision 2 with
     the one variable it now names. The body never goes into a message: it may
     hold the value that must not be shown."""
     require(status == 200, f"update: status {status}")
     require(MARKER.encode() not in raw, "update: the reply shows the value of the variable")
-    reply = strict_object(raw)
+    try:
+        reply = strict_object(raw)
+    except ValueError:
+        reply = None
+    # Outside the handler: its error keeps the whole reply.
+    require(reply is not None, "update: the reply is not one strict JSON object")
+    require(not holds_marker(reply), "update: the reply shows the value of the variable")
     require(not reply.get("errors"), "update: the reply has errors")
     row = reply.get("data")
     row = row.get("updateWorkflowInstance") if type(row) is dict else None

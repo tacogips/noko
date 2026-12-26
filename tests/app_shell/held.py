@@ -71,7 +71,8 @@ def _one_of_each(pairs):
     out = {}
     for key, value in pairs:
         if key in out:
-            raise ValueError(f"a key twice: {key!r}")
+            # Not the key: it may be the value that must not be shown.
+            raise ValueError("a key twice")
         out[key] = value
     return out
 

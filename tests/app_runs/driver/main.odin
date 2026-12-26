@@ -64,6 +64,7 @@ Shot :: struct {
 	scale, width, height:                int,
 	row1, row2, row1_far, row2_far:      [4]int,
 	run_rows, event_rows, commands, labels: int,
+	held_events:                         int, // in the model the capture drew
 }
 
 nap :: proc(user: rawptr, wait_ms: int) -> bool {
@@ -133,7 +134,13 @@ shot :: proc(sh: ^appshell.Shell, scale: int, name: string) -> bool {
 		return false
 	}
 	defer paint.release(&p)
-	out := Shot{shot = name, scale = scale, width = p.width, height = p.height}
+	// Only its length is read, and nothing newer is taken.
+	data, held := appmodel.model_data(&sh.model, timeline_screen.SCREEN.source.id, timeline_screen.Data)
+	if !held {
+		fmt.eprintln("driver: the capture holds no timeline")
+		return false
+	}
+	out := Shot{shot = name, scale = scale, width = p.width, height = p.height, held_events = len(data.events)}
 	out.row1 = pixel(&p, 1007 * scale, 114 * scale)
 	out.row2 = pixel(&p, 1007 * scale, 142 * scale)
 	out.row1_far = pixel(&p, 1245 * scale, 114 * scale)

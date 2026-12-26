@@ -198,6 +198,7 @@ Shot :: struct {
 	bar, canvas:          [4]u8,
 	rows, commands:       int,
 	strip_ink:            int,
+	held_workflows:       int, // in the model the capture drew
 }
 
 shot :: proc(sh: ^appshell.Shell, scale: int, name: string, kind: u64) -> bool {
@@ -207,13 +208,19 @@ shot :: proc(sh: ^appshell.Shell, scale: int, name: string, kind: u64) -> bool {
 		return false
 	}
 	defer paint.release(&p)
+	// Only its length is read, and nothing newer is taken.
+	data, held := appmodel.model_data(&sh.model, flows_screen.SCREEN.source.id, flows_screen.Data)
+	if !held {
+		fmt.eprintln("driver: the capture holds no workflows")
+		return false
+	}
 	// The bar of the first step of the demo graph at 100 %: x 561 to 565, y 296
 	// to 360.
 	return emit(Shot{
 		shot = name, scale = scale, width = p.width, height = p.height,
 		bar = pixel(&p, 563 * scale, 328 * scale), canvas = pixel(&p, 210 * scale, 5 * scale),
 		rows = targets(sh, kind), commands = len(ui.window_commands(&sh.scene)),
-		strip_ink = strip_ink(&p, scale),
+		strip_ink = strip_ink(&p, scale), held_workflows = len(data.workflows),
 	})
 }
 

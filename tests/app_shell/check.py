@@ -80,6 +80,32 @@ def mismatch_selftest():
         raise AssertionError(what + " passed as a caught defect")
 
 
+def require_clean_replay(result, inputs, steps):
+    """The one clean end of a replay: exit 0, nothing on stderr and on stdout the
+    one count of what it was given."""
+    line = f"replayed {inputs} traces, {steps} steps\n".encode()
+    require((result.returncode, result.stdout, result.stderr) == (0, line, b""),
+            f"not a clean replay of {inputs} traces and {steps} steps: exit {result.returncode} "
+            f"stdout {result.stdout[-500:]!r} stderr {result.stderr[-2000:]!r}")
+
+
+def require_replayed(result, traces, ignored=None):
+    """require_clean_replay of the traces as their files hold them: a step is
+    every state after the first, and for ask.qnt none whose event is `ignored`."""
+    steps = 0
+    for trace in traces:
+        states = strict_object(Path(trace).read_bytes())["states"]
+        steps += sum(1 for state in states[1:] if ignored is None or state["ev"]["kind"] != ignored)
+    require_clean_replay(result, len(traces), steps)
+
+
+def replay(binary, traces, ignored=None):
+    """Runs one replay over the traces and requires its clean end."""
+    result = subprocess.run([str(Path(binary).resolve()), *map(str, traces)], capture_output=True,
+                            timeout=PROCESS_LIMIT)
+    require_replayed(result, traces, ignored)
+
+
 # witness, step, state variable, value put there: each alone must be refused.
 FEED_CORRUPTIONS = [
     ("replace_pending_run", 5, "previous", {"#bigint": "1"}),
@@ -110,14 +136,20 @@ def scarce_feed(replay, traces):
     """A replay short of memory fails as such and reports no mismatch. Every
     allocation of the witness with two stopped deliveries is failed once."""
     trace = str(traces / "queued_stop_run.itf.json")
+    states = strict_object(Path(trace).read_bytes())["states"]
+    # The whole line of odin/appmodel/replay: before the first step, or at one.
+    places = [trace] + [f"{trace} step {n} {state['lastAction']}" for n, state in enumerate(states)]
+    refusals = [os.fsencode(f"replay {place}: out of memory\n") for place in places]
     for count in range(MOST_ALLOCATIONS):
         r = subprocess.run([str(Path(replay).resolve()), f"-fail-after={count}", trace], capture_output=True,
                            timeout=PROCESS_LIMIT)
         if r.returncode == 0:
             require(count > 0, "no allocation was failed")
+            # feed.qnt queued_stop_run: post, post, stop, stop, deliver, deliver.
+            require_clean_replay(r, 1, 6)
             return
-        require(r.returncode == 1 and r.stderr.endswith(b": out of memory\n") and b"mismatch" not in r.stderr,
-                f"allocation {count}: exit {r.returncode} {r.stderr!r}")
+        require(r.returncode == 1 and r.stdout == b"" and r.stderr in refusals,
+                f"allocation {count}: exit {r.returncode} {r.stdout!r} {r.stderr!r}")
     raise AssertionError("the replay never had enough allocations")
 
 
@@ -227,9 +259,8 @@ def model(confirm_replay, feed_replay, directory):
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, mode=0o700)
     mismatch_selftest()
-    for name, replay in (("confirm", confirm_replay), ("feed", feed_replay)):
-        traces = traces_of(name, directory / name)
-        subprocess.run([str(Path(replay).resolve()), *traces], check=True, timeout=PROCESS_LIMIT)
+    for name, binary in (("confirm", confirm_replay), ("feed", feed_replay)):
+        replay(binary, traces_of(name, directory / name))
     corrupted_feed(feed_replay, directory / "feed", directory / "corrupted")
     scarce_feed(feed_replay, directory / "feed")
 
@@ -310,6 +341,8 @@ def pixels(driver, directory):
         harness.require_drawn(s, what, s["row_targets"], s["row_targets"])
         equal(s["bar_ink"], 0, what + " ink below the list")
     hundred, again = shots[2], shots[3]
+    # Equal costs say nothing unless the two captures drew different inputs.
+    equal((hundred.get("held_rows"), again.get("held_rows")), (100, 256), "the rows held at capture")
     equal((hundred["commands"], hundred["labels"]), (again["commands"], again["labels"]),
           "100 and 256 runs cost the same")
 

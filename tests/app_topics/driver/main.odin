@@ -162,6 +162,7 @@ Shot :: struct {
 	scale, width, height:                                     int,
 	sidebar, canvas:                                          [4]u8,
 	bar_ink, topic_targets, task_targets, commands, labels: int,
+	held_topics, held_tasks:                                  int, // in the model the capture drew
 }
 
 shot :: proc(sh: ^appshell.Shell, scale: int, name: string) -> bool {
@@ -171,11 +172,18 @@ shot :: proc(sh: ^appshell.Shell, scale: int, name: string) -> bool {
 		return false
 	}
 	defer paint.release(&p)
+	// Only the lengths are read, and nothing newer is taken.
+	data, held := appmodel.model_data(&sh.model, topics_screen.SCREEN.source.id, topics_screen.Data)
+	if !held {
+		fmt.eprintln("driver: the capture holds no topics")
+		return false
+	}
 	return kit.emit(Shot{
 		shot = name, scale = scale, width = p.width, height = p.height,
 		sidebar = pixel(&p, 10 * scale, 400 * scale), canvas = pixel(&p, 210 * scale, 5 * scale),
 		bar_ink = bar_ink(&p, scale), topic_targets = targets(sh, 1), task_targets = targets(sh, 2),
 		commands = len(ui.window_commands(&sh.scene)), labels = sh.frame.label_count,
+		held_topics = len(data.topics), held_tasks = len(data.tasks),
 	}, context.temp_allocator)
 }
 

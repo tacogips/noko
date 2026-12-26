@@ -105,7 +105,7 @@ def model(replay, directory):
     directory.mkdir(parents=True, mode=0o700)
     shell.MODELS["follow"] = (FOLLOW, WITNESSES)
     traces = shell.traces_of("follow", directory / "follow")
-    subprocess.run([str(Path(replay).resolve()), *traces], check=True, timeout=shell.PROCESS_LIMIT)
+    shell.replay(replay, traces)
 
     text = (ROOT / FOLLOW).read_text()
     for index, (rule, broken_rule, what, shows) in enumerate(MODEL_MUTANTS):
@@ -154,6 +154,8 @@ def pixels(driver, directory):
     small, large = shots[2], shots[3]
     # 740 / 24 = 30.8, so 31 rows meet the view.
     equal((small["event_rows"], large["event_rows"]), (31, 31), "event rows")
+    # Equal costs say nothing unless the two captures drew different inputs.
+    equal((small.get("held_events"), large.get("held_events")), (40, 4095), "the events held at capture")
     equal((small["commands"], small["labels"]), (large["commands"], large["labels"]),
           "40 and 4095 events cost the same")
 

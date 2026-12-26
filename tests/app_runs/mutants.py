@@ -68,7 +68,7 @@ def replay_fails(directory, value, witness, step, field, cut):
                         f"-out:{replay}", *define], cwd=ROOT, check=True, timeout=shell.PROCESS_LIMIT)
         r = subprocess.run([str(replay), str(trace)], capture_output=True, timeout=shell.PROCESS_LIMIT)
         if label == "clean":
-            shell.require(r.returncode == 0, f"clean replay of {witness}: exit {r.returncode} {r.stderr!r}")
+            shell.require_replayed(r, [trace])
         else:
             shell.require_mismatch(r.returncode, r.stderr, str(trace), step, field)
     print(f"mutant {value} fails the replay of {witness}", flush=True)
