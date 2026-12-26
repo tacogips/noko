@@ -21,7 +21,7 @@ Progress :: struct {
 	failed:   Sink,
 	requests: int,
 	blocks:   int,
-	bound:    Bound, // every id this publish writes through or may write through
+	bound:    Bound, // every page above and on the path, and every block id Notion gave
 }
 
 @(private)
@@ -219,9 +219,10 @@ create_page :: proc(s: ^Session, p: ^Write_Plan, parent: ^Id, title: string, pro
 }
 
 // Records the page that Notion's answer body says it made. created is the id as
-// given, for later requests. What progress keeps for the output is cleaned of
-// every sent token here, while the answer is at hand: a later sign-in never
-// leaves an earlier token in it.
+// given, for later requests; an id that the publish already has is refused and
+// not recorded. What progress keeps for the output is cleaned of every sent
+// token here, while the answer is at hand: a later sign-in never leaves an
+// earlier token in it.
 @(private)
 receive_page :: proc(s: ^Session, p: ^Write_Plan, body: []u8, title: string, progress: ^Progress, last: bool) -> (created: Id, status: Status) {
 	arena: mem.Dynamic_Arena
@@ -232,6 +233,8 @@ receive_page :: proc(s: ^Session, p: ^Write_Plan, body: []u8, title: string, pro
 	found, _ := page["id"].(json.String)
 	id: Id
 	if !id_set(&id, found) {return {}, .Bad_Response}
+	// A new page is none that is already on the way to it.
+	if bound := bind(&progress.bound, id_text(&id)); bound != .Ok {return {}, bound}
 	list: [MAX_TOKENS]string
 	held := held_tokens(s, &list)
 	clean_id: Sink
@@ -262,11 +265,13 @@ receive_page :: proc(s: ^Session, p: ^Write_Plan, body: []u8, title: string, pro
 
 // Finds or creates the pages of the titles below the plan's parent. For publish
 // the last title is the page itself, which is always new. progress.page ends as
-// the last page.
+// the last page. The parent and every page found or made are kept in
+// progress.bound, so that no answer can lead a write back to one of them.
 @(private)
 page_path :: proc(s: ^Session, p: ^Write_Plan, progress: ^Progress) -> Fault {
 	parent: Id
 	if !id_set(&parent, p.parent) {return bad_argument("parentId")}
+	if st := bind(&progress.bound, p.parent); st != .Ok {return fault_of(st)}
 	made := false
 	for title, i in p.titles {
 		last := p.op.kind == .Publish && i == len(p.titles) - 1
@@ -275,6 +280,7 @@ page_path :: proc(s: ^Session, p: ^Write_Plan, progress: ^Progress) -> Fault {
 			id, found, f := look_for_child(s, id_text(&parent), title)
 			if f.status != .Ok {return f}
 			if found {
+				if st := bind(&progress.bound, id_text(&id)); st != .Ok {return fault_of(st)}
 				parent = id
 				continue
 			}
@@ -297,10 +303,10 @@ pending :: proc(b: ^Block) -> bool {
 }
 
 // The ids of one publish as their 128 bits, so that every spelling of an id is
-// one key. The page is among them.
+// one key. The pages above and on the path are among them.
 Bound :: map[u128]bool
 
-// Keeps a checked id. .Bad_Response when another block or the page has it.
+// Keeps a checked id. .Bad_Response when the publish already has it.
 @(private)
 bind :: proc(bound: ^Bound, id: string) -> Status {
 	key: u128
@@ -441,7 +447,10 @@ resolve :: proc(s: ^Session, b: ^Block, bound: ^Bound) -> Fault {
 	return fault_of(b.id.n > 0 ? .Ok : .Bad_Response)
 }
 
-// Reads the ids of the appended blocks when a later request needs them.
+// Reads the ids of the appended blocks when a later request needs them; an
+// answer that shows the content of such a block must show what was sent at its
+// place. An answer that no later request needs may omit them, but those it gives
+// are kept, so that no later answer can give one of them to another block.
 @(private)
 appended :: proc(body: []u8, list: []Block, bound: ^Bound) -> Status {
 	arena: mem.Dynamic_Arena
@@ -453,10 +462,25 @@ appended :: proc(body: []u8, list: []Block, bound: ^Bound) -> Status {
 	for &b in list {
 		if pending(&b) {needed = true}
 	}
-	if !needed {return .Ok}
 	results, is_array := answer["results"].(json.Array)
+	if !needed {
+		// No more than were sent, so the index stays as small as the tree.
+		for item in results[:min(len(results), len(list))] {
+			object, _ := item.(json.Object)
+			id, _ := object["id"].(json.String)
+			if uuid_ok(id) && bind(bound, id) == .Memory {return .Memory}
+		}
+		return .Ok
+	}
 	if !is_array || len(results) != len(list) {return .Bad_Response}
 	for &b, i in list {
+		if pending(&b) {
+			// An answer of ids only is enough; one that shows the block must agree.
+			object, _ := results[i].(json.Object)
+			if _, shown := object[b.kind]; shown {
+				if same := same_text(results[i], &b, mem.dynamic_arena_allocator(&arena)); same != .Ok {return same}
+			}
+		}
 		if taken := take_id(results[i], &b, false, bound); taken != .Ok {return taken}
 	}
 	return .Ok
@@ -467,8 +491,6 @@ appended :: proc(body: []u8, list: []Block, bound: ^Bound) -> Status {
 append_jobs :: proc(s: ^Session, p: ^Write_Plan, progress: ^Progress) -> Fault {
 	rendered: Sink
 	defer sink_destroy(&rendered)
-	// No block may be given the page's id.
-	if st := bind(&progress.bound, id_text(&progress.page)); st != .Ok {return fault_of(st)}
 	for i := 0; i < len(p.tree.jobs); i += 1 {
 		job := p.tree.jobs[i]
 		parent := id_text(&progress.page)
@@ -514,6 +536,8 @@ composite :: proc(s: ^Session, r: ^Request, p: ^Write_Plan, progress: ^Progress)
 	if f := upload_attachments(s, r, p, progress); f.status != .Ok {return f}
 	if p.page != "" {
 		if !id_set(&progress.page, p.page) {return bad_argument("pageId")}
+		// No block may be given the page's id. page_path keeps the page it ends at.
+		if st := bind(&progress.bound, p.page); st != .Ok {return fault_of(st)}
 	} else if f := page_path(s, p, progress); f.status != .Ok {
 		return f
 	}
