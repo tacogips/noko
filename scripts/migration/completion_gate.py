@@ -90,20 +90,29 @@ def accept(_):
 
 def plan_errors(plan, state, table):
     errors = []
-    if plan.get("commit") != git("rev-parse", "HEAD"):
+    head = git("rev-parse", "HEAD")
+    if plan.get("commit") != head:
         errors.append("commit is not HEAD")
-    if git("status", "--porcelain"):
-        errors.append("tracked files were edited: " + git("status", "--porcelain")[:500])
+    dirty = git("status", "--porcelain")
+    if dirty:
+        errors.append("tracked files were edited: " + dirty[:500])
     slices = plan.get("slices") or []
     if plan.get("complete") is True:
-        from run_checks import complete
-        suite = state.get("suite") or {}
+        from run_checks import closure, complete, passed, result_keys
+        suite = state.get("suite")
         if slices:
             errors.append("a complete plan has no slices")
-        if suite.get("commit") != git("rev-parse", "HEAD") or not suite.get("all") or not suite.get("finished"):
+        if (not isinstance(suite, dict) or suite.get("commit") != head
+                or suite.get("all") is not True or suite.get("finished") is not True):
             errors.append("no finished run of the complete suite exists for HEAD")
-        elif suite.get("dirty") or suite.get("failed") or set(suite["results"]) < set(complete(table)):
-            errors.append(f"the complete suite did not pass: {suite.get('failed')}")
+        else:
+            expected = result_keys(*closure(table, complete(table)))
+            results = suite.get("results")
+            status = suite.get("runnerExit")
+            if (suite.get("dirty") is not False or suite.get("failed") != [] or type(status) is not int
+                    or status != 0 or not isinstance(results, dict) or not expected <= results.keys()
+                    or not all(passed(row) for row in results.values())):
+                errors.append(f"the complete suite did not pass: {suite.get('failed')}")
         if len(plan.get("evidence") or {}) < 5:
             errors.append("evidence for the five points is missing")
         return errors
