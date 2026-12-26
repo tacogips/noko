@@ -353,8 +353,10 @@ was really installed.
 `packages`. A problem fails the part and keeps the old rows. A listed row takes
 the registry and root of the one offer with its name, version, directory and
 kind, compared in full; with none or two it is not typed, and an offered
-workflow that is not typed is `Ambiguous`. A change of registry or root gives the
-row a new offer serial, so an older click is `Changed`.
+workflow that is not typed is `Ambiguous`. A change of registry or root, or of a
+displayed title, description, workflow list or tags, gives the row a new offer
+serial, so an older click is `Changed`. The reread of a click compares those
+texts too, cut as they are shown, without keeping anything.
 
 **Definition to graph** (`graph.odin`): `planhost.open_inputs(bytes, {},
 planhost.definition_caps(), scratch)`, `defer flowplan.release`, then
@@ -473,7 +475,8 @@ window draws less and never fails.
 * Facts: "Version 3, 7 steps". Foot: "Run it with: noko run ID", or for an
   inactive one "Switched off. Switch it on with: noko workflow activate ID".
 * Empty lists: "No workflows yet. Add one with: noko workflow register FILE" and
-  "No packages. Add a registry with: noko package registry add". Before the first
+  "No packages. Check your local user registries, then press Cmd-R to refresh.".
+  Before the first
   read: "Loading…". Nothing selected: "Select a workflow to see its steps."
 * Step: a `surface` rectangle, a 4 wide bar in the kind's colour (Agent `sky`,
   Reviewer and Command `amber`, Fail `coral`, others `emerald`), the name in
@@ -492,9 +495,13 @@ window draws less and never fails.
   workflows, needs, tags; empty ones are left out. The place under them holds
   **Install** (140 x 32) for `Offered`, "Installing NAME…" while it runs, or a
   sentence: `Installed`: "Run it with: noko package run NAME --scope user";
-  `Other_Version`: "Update it with: noko package update NAME --scope user";
-  `Ambiguous`: "More than one entry has this name. Use: noko package install NAME
-  --registry ID --scope user"; `Unsupported`: "This package holds no workflow."
+  `Other_Version`: "An update follows the installed source, which may differ:
+  noko package update NAME --scope user";
+  `Ambiguous`: "More than one entry has this name." and below it "Only if a
+  registry has one such entry: noko package install NAME --registry ID --scope
+  user"; `Unsupported`: "This screen installs only workflow packages."
+  While the result of the last install of a row is a success with a warning,
+  that row gets neither the run nor the update sentence.
   **Install** is drawn only whole: a window that cuts the button or its title
   has no target. While an install is unanswered no other row has the button and
   says "Wait for the current install to finish."

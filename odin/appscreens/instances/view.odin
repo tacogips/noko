@@ -458,9 +458,9 @@ key_down :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool
 		next, moved := appshell.list_step(selected, len(data.rows), e.key, modified)
 		if !moved {return false}
 		changed := select_row(s, data, next)
-		appshell.list_reveal(&s.list, list_area(v), len(data.rows), ROW, next)
+		revealed := appshell.list_reveal(&s.list, list_area(v), len(data.rows), ROW, next)
 		need(s, v)
-		return changed
+		return changed || revealed
 	case window.KEY_ESCAPE:
 		changed, _ := step(s, {kind = .Back})
 		return changed

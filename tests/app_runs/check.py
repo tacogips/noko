@@ -11,7 +11,6 @@ login or network is used.
 import importlib.util
 import json
 from pathlib import Path
-import shlex
 import shutil
 import signal
 import subprocess
@@ -344,19 +343,7 @@ def runs(driver, noko, directory):
         box.run(noko, "workflow", "register", path.name)
     box.run(noko, "run", "daily")
 
-    # The offline agent and its launch grant, as in tests/run_defaults/cli_check.py.
-    for name in ("record", "work", "agent-home"):
-        private(box.base / name)
-    claude = box.base / "claude"
-    fixture = ROOT / "tests/direct_run/fake_claude.py"
-    command = [sys.executable, "-IB", str(fixture), str(box.base / "record")]
-    claude.write_text("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n')
-    claude.chmod(0o700)
-    models = box.home / shell.APP / "models.conf"
-    models.write_text(f"format=noko-models-1\nrevision=1\nroute=claude-code\nuser={shell.FIXTURE_MODEL}\n")
-    models.chmod(0o600)
-    grant = ["--authorize-launch", "--claude", str(claude), "--workdir", str(box.base / "work"),
-             "--home", str(box.base / "agent-home")]
+    grant = shell.offline_agent(box)
     box.run(noko, "run", "ask", *grant)
     (box.base / "record" / "mode").write_text("hold")
     ledger = box.base / "record" / "ledger"
@@ -382,6 +369,7 @@ def runs(driver, noko, directory):
             held.send_signal(signal.SIGINT)
             held.wait(REAP_LIMIT)
 
+    shell.require_selected(ledger)
     shell.require_cancelled_run(held.returncode, shell.listing(box, noko)[0], 3)
     equal([harness.content(f) for f in folders], before, "the files of the finished runs")
     equal(len(got), 8, f"driver lines {got}")

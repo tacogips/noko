@@ -854,6 +854,7 @@ visible_only :: proc(t: ^testing.T) {
 
 @(test)
 keys :: proc(t: ^testing.T) {
+	arrow_at_an_end_redraws(t)
 	f: Fake
 	defer fake_done(&f)
 	if !testing.expect(t, added(&f.topics, Topic_In{id = "topic:a"}, Topic_In{id = "topic:b"})) {return}
@@ -1432,5 +1433,60 @@ work_follows_view :: proc(t: ^testing.T) {
 		testing.expect_value(t, large, small)
 		testing.expect_value(t, large[0], 17 + 21)
 		for reads in large {testing.expect(t, reads <= 18 + 22)}
+	}
+}
+
+// An arrow at an end of either list brings its row back into view without
+// moving the selection, so it has to redraw. 100 topics of 44 in a list 720
+// high end at 4400 - 720 = 3680. The lines are a header and 100 tasks of 32 in
+// a list 664 high: the last starts the view at 3232 - 664 = 2568, the first
+// task at 32, below its header.
+@(private = "file")
+arrow_at_an_end_redraws :: proc(t: ^testing.T) {
+	strings_arena: virtual.Arena
+	if virtual.arena_init_growing(&strings_arena) != nil {testing.fail_now(t, "no arena")}
+	defer virtual.arena_destroy(&strings_arena)
+	a := virtual.arena_allocator(&strings_arena)
+	f: Fake
+	defer fake_done(&f)
+	if !testing.expect(t, fill_large(&f, 100, 100, a)) {return}
+	r: Rig
+	if !testing.expect(t, rig_open(&r, &f)) {return}
+	defer rig_close(&r)
+	if !fed(t, &r) {return}
+	draw(t, &r)
+	s := state_of(&r)
+
+	// The lines of the first topic, then the topics.
+	for lines in ([2]bool{true, false}) {
+		// TAB goes to the lines and then back.
+		key(&r, window.KEY_TAB)
+		list := &s.lines if lines else &s.topics
+		x: f64 = 700 if lines else 300
+		for last in ([2]bool{false, true}) {
+			code: u16 = window.KEY_DOWN if last else window.KEY_UP
+			near, far: i64
+			if lines {
+				near = 2568 * 64 if last else 32 * 64
+				far = 0 if last else 2568 * 64
+			} else {
+				near = 3680 * 64 if last else 0
+				far = 0 if last else 3680 * 64
+			}
+			for _ in 0 ..< 100 {key(&r, code)}
+			appshell.shell_scroll(r.sh, {x = x, y = 400, dy = 100000 if last else -100000, precise = true})
+			draw(t, &r)
+			testing.expect(t, !r.sh.dirty)
+			testing.expect_value(t, list.offset, far)
+			picked, topic := s.picked, s.topic
+			key(&r, code)
+			testing.expect(t, r.sh.dirty)
+			testing.expect_value(t, s.picked, picked)
+			testing.expect_value(t, s.topic, topic)
+			testing.expect_value(t, list.offset, near)
+			draw(t, &r)
+			key(&r, code)
+			testing.expect(t, !r.sh.dirty)
+		}
 	}
 }

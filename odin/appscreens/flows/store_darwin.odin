@@ -113,7 +113,7 @@ Native :: struct {
 	held:        Held,
 	refused:     Refusal, // set only while held is Refused
 	reads:       Catalog_Reads,
-	close_owner: proc(o: ^catalog.Owner) -> catalog.Error, // catalog.close
+	close_owner: proc(o: ^catalog.Owner) -> (catalog.Close_State, catalog.Error), // catalog.close_checked
 	close_folder: proc(fd: i32) -> bool, // once for each folder of a catalog
 	probe:       proc(dir: i32, name: cstring) -> posix.Errno, // probe_entry
 	opens:       int, // catalogs opened
@@ -121,7 +121,7 @@ Native :: struct {
 
 @(private)
 native_open :: proc(n: ^Native, home: string, a: mem.Allocator) -> bool {
-	n^ = {home = home, allocator = a, close_owner = catalog.close, close_folder = close_descriptor, probe = probe_entry}
+	n^ = {home = home, allocator = a, close_owner = catalog.close_checked, close_folder = close_descriptor, probe = probe_entry}
 	n.reads = {page = read_page, detail = read_detail, head = read_head}
 	if !strings.has_prefix(home, "/") {return true}
 	buf: [posix.PATH_MAX]u8
@@ -144,10 +144,10 @@ native_open :: proc(n: ^Native, home: string, a: mem.Allocator) -> bool {
 @(private)
 native_close :: proc(n: ^Native) {
 	// A last try. A source close returns nothing, so what failed goes to stderr.
-	switch release_kept(n) {
+	switch said := release_kept(n); said {
 	case "":
-	case FOLDERS_UNCLOSED: fmt.eprintln(FOLDERS_UNCLOSED)
-	case: fmt.eprintln("A workflow catalog stays open until the process ends.")
+	case CLOSE_REFUSED, CLOSE_FAILED: fmt.eprintln("A workflow catalog stays open until the process ends.")
+	case: fmt.eprintln(said)
 	}
 	delete(n.real, n.allocator)
 	delete(n.db, n.allocator)
@@ -341,32 +341,47 @@ close_folders :: proc(n: ^Native, c: ^Catalog) -> (problem: string) {
 	return
 }
 
+// The folders of an owner that is consumed, and what did not close: the owner's
+// own files, a folder or both. The texts are static: shutdown has no allocator.
+@(private = "file")
+close_consumed :: proc(n: ^Native, c: ^Catalog, state: catalog.Close_State) -> (problem: string) {
+	c.open = false
+	folders := close_folders(n, c)
+	if state != .Cleanup_Failed {return folders}
+	return OWNER_UNCLOSED if folders == "" else BOTH_UNCLOSED
+}
+
 @(private)
 CLOSE_REFUSED :: "The workflow catalog could not be closed. Noko tries again."
 
 @(private)
 CLOSE_FAILED :: "The workflow catalog could not be closed. Restart Noko."
 
-// Nothing is held after it: the owner is closed.
+// Nothing is held after these three: the owner is closed.
 @(private)
 FOLDERS_UNCLOSED :: "A workflow catalog folder could not be closed."
 
-// Closes the owner, then the folders under it. A refused owner keeps everything
-// and moves into n. Only Busy, which leaves the connection open, is tried
-// again: after any other failure a descriptor may already be gone, so nothing is
-// closed a second time.
+@(private)
+OWNER_UNCLOSED :: "A workflow catalog file could not be closed."
+
+@(private)
+BOTH_UNCLOSED :: "A workflow catalog file and folder could not be closed."
+
+// Closes the owner, then the folders under it. A retained owner keeps everything
+// and moves into n. Only Busy, which leaves the connection open, is tried again;
+// after any other refusal nothing is closed a second time. A consumed owner is
+// gone also when one of its own descriptors failed to close.
 @(private = "file")
 catalog_close :: proc(n: ^Native, c: ^Catalog) -> (problem: string) {
-	if c.open {
-		if err := n.close_owner(&c.owner); err != .None {
-			// At most one is held: catalog_open refuses while one is.
-			n.kept, n.held = c^, .Refused if err == .Busy else .Terminal
-			c^ = {config = -1, store = -1}
-			return CLOSE_REFUSED if n.held == .Refused else CLOSE_FAILED
-		}
-		c.open = false
+	if !c.open {return close_folders(n, c)}
+	state, err := n.close_owner(&c.owner)
+	if state == .Retained {
+		// At most one is held: catalog_open refuses while one is.
+		n.kept, n.held = c^, .Refused if err == .Busy else .Terminal
+		c^ = {config = -1, store = -1}
+		return CLOSE_REFUSED if n.held == .Refused else CLOSE_FAILED
 	}
-	return close_folders(n, c)
+	return close_consumed(n, c, state)
 }
 
 // Closes after a read. failure is "" when the read succeeded. What both said is
@@ -378,21 +393,21 @@ close_after :: proc(n: ^Native, c: ^Catalog, read: Held_Read, id, failure: strin
 	return said
 }
 
-// "" when no catalog is held any more and its folders closed.
+// "" when no catalog is held any more and everything of it closed.
 @(private)
 release_kept :: proc(n: ^Native) -> (problem: string) {
 	switch n.held {
 	case .None:
 	case .Terminal: return CLOSE_FAILED
 	case .Refused:
-		if err := n.close_owner(&n.kept.owner); err != .None {
+		state, err := n.close_owner(&n.kept.owner)
+		if state == .Retained {
 			if err == .Busy {return CLOSE_REFUSED}
 			n.held, n.refused = .Terminal, {}
 			return CLOSE_FAILED
 		}
-		n.kept.open = false
 		n.held, n.refused = .None, {}
-		return close_folders(n, &n.kept)
+		return close_consumed(n, &n.kept, state)
 	}
 	return ""
 }
@@ -667,34 +682,65 @@ install_package :: proc(user: rawptr, offer: pkgcli.Offer, a: mem.Allocator) -> 
 }
 
 // What one install command answered, as Store.install tells it. Its streams are
-// of a.
+// of a, or static text when the outcome says that they were lost.
 @(private)
 install_reply :: proc(result: ^pkglocal.Outcome, a: mem.Allocator) -> (out, warning, problem: string, unknown: bool) {
 	if result.code != 0 {
-		// pkgstore_local gives no streams when it cannot copy its answer, before
-		// and also after the commit: neither a refusal nor an install is known.
+		// An empty failure says nothing: neither a refusal nor an install is known.
 		if result.out == "" && result.err == "" {return "", "", "", true}
-		return "", "", reason(result.err, a), false
+		return "", "", refusal_of(result, a), false
 	}
 	out, warning = installed_of(result, a)
 	return out, warning, "", false
 }
 
-// The warning of a committed install when it cannot be cloned. Static: it says
-// that the database lacks the package without any memory.
+// A diagnosis of the package store without its prefix, cut. Borrows text.
+@(private = "file")
+told :: proc(text: string) -> string {
+	return cut(strings.trim_suffix(strings.trim_prefix(text, "package: "), "\n"), 300)
+}
+
+// Why an install failed. A lost diagnosis is static and is told as it is, so
+// nothing is allocated for it. Without memory for another one the outcome still
+// says whether the change may need recovery or happened in part.
+@(private = "file")
+refusal_of :: proc(result: ^pkglocal.Outcome, a: mem.Allocator) -> string {
+	trimmed := told(result.err)
+	if result.lost && trimmed != "" {return trimmed}
+	copied, err := strings.clone(trimmed, a)
+	if err == nil && copied != "" {return copied}
+	switch {
+	case result.recovery: return told(pkglocal.LOST_RECOVERY)
+	case result.committed: return told(pkglocal.LOST_PARTIAL)
+	}
+	return "The package command failed."
+}
+
+// The warning of a committed install whose database reconcile failed, when it
+// cannot be cloned. Static: it says that the database lacks the package without
+// any memory.
 @(private)
 UNSYNCED :: "store committed; database not synced"
 
 // What an install that committed answered, its streams of a. Installed by now,
 // so nothing here fails: stdout is moved out of the outcome, not copied, and
-// lives as long as a. warning is "" without stderr, and else a copy of a or
-// UNSYNCED, which is not of a.
+// lives as long as a. warning is "" without stderr, and else a copy of a or a
+// static text, which is not of a. Only an unsynced commit says that the sync
+// failed.
 @(private)
 installed_of :: proc(result: ^pkglocal.Outcome, a: mem.Allocator) -> (out, warning: string) {
 	if result.err != "" {
-		trimmed := cut(strings.trim_suffix(strings.trim_prefix(result.err, "package: "), "\n"), 300)
-		copied, err := strings.clone(trimmed, a)
-		warning = copied if err == nil && copied != "" else UNSYNCED
+		trimmed := told(result.err)
+		if result.lost && trimmed != "" {
+			warning = trimmed
+		} else {
+			copied, err := strings.clone(trimmed, a)
+			switch {
+			case err == nil && copied != "": warning = copied
+			case result.unsynced: warning = UNSYNCED
+			case: warning = told(pkglocal.LOST_COMMITTED)
+			}
+		}
 	}
 	out = result.out
 	result.out = {}
