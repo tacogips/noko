@@ -359,8 +359,14 @@ update :: proc(home: string, change: Change, ctx: rawptr, a: mem.Allocator) -> (
 applies the change, renders, parses the rendered bytes again, writes a private
 sibling, calls `fsync` and `F_FULLFSYNC`, checks directory and stage identity,
 renames and syncs the directory. Follow `localconfig/fs_darwin.odin:408`.
-A failure before the rename removes the stage and leaves the old bytes. A
-failed directory sync after it is `Uncertain`. The network fetch happens before
+Only a lock file that the call itself creates has its mode set; an existing one
+is admitted unchanged or refused. After `flock` and again just before the rename
+the held lock must still be the file its name holds, otherwise the update is
+`Unsafe` and is not retried. A failure before the rename removes the stage, but
+only while its name still holds that file, and leaves the old bytes. A write
+that makes no progress is `IO`. These name checks cover substitutions visible
+when they run; they do not make a later rename or unlink conditional. A
+failed directory sync after the rename is `Uncertain`. The network fetch happens before
 the lock. A user value set during the fetch is therefore read again and kept.
 A `when #config(MODELCONFIG_FAULTS, false)` hook covers create, write, file
 sync, rename and directory sync.

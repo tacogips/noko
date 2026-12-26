@@ -84,15 +84,58 @@ reuse_grant :: proc() -> kn.Grant {
 BLOB :: "reused object bytes"
 
 @(private = "file")
+Plant_Fault :: enum u8 {None, Open, Short_Write}
+
+@(private = "file")
 Watch :: struct {
-	store: ^Store, // lifetime: the handle that carries this probe
-	root:  i32, // lifetime: the test's directory descriptor
-	fail:  bool,
-	plant: string, // bytes a rival installs before the exclusive rename, if any
-	syncs: int,
+	store:       ^Store, // lifetime: the handle that carries this probe
+	root:        i32, // lifetime: the test's directory descriptor
+	fail:        bool,
+	plant:       string, // bytes a rival installs before the exclusive rename, if any
+	plant_fault: Plant_Fault,
+	planted:     bool, // the whole rival object is on disk and closed
+	rival_inode: u64,
+	syncs:       int,
 	// State seen by the last directory sync.
 	objects_identity: bool,
 	before_image:     bool,
+	image_version:    u64, // of the image on disk at that moment
+	image_bindings:   int,
+}
+
+// Install the rival's object under the digest. Nothing partial is left, so a
+// failed planting looks to the store like no rival at all.
+@(private = "file")
+plant_rival :: proc(w: ^Watch, objfd: i32) -> bool {
+	digest := kn.content_id_of(transmute([]u8)string(BLOB))
+	buf: [65]u8
+	name := object_name(&buf, digest)
+	if w.plant_fault == .Open {return false}
+	fd := posix.openat(posix.FD(objfd), name, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
+	if fd < 0 {return false}
+	want := len(w.plant) - (1 if w.plant_fault == .Short_Write else 0)
+	moded := posix.fchmod(fd, transmute(posix.mode_t)u16(0o600)) == .OK
+	wrote := posix.write(fd, raw_data(w.plant), uint(want))
+	closed := posix.close(fd) == .OK
+	if !moded || int(wrote) != len(w.plant) || !closed {
+		posix.unlinkat(posix.FD(objfd), name, {})
+		return false
+	}
+	m, found, ok := named_meta(objfd, name)
+	w.rival_inode = m.inode
+	return ok && found
+}
+
+// The setup of a collision row: the planted rival is still the object under the
+// digest.
+@(private = "file")
+rival_kept :: proc(r: ^Reuse, w: ^Watch) -> bool {
+	objfd := posix.openat(posix.FD(r.dir), OBJECTS_NAME, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if objfd < 0 {return false}
+	defer posix.close(objfd)
+	buf: [65]u8
+	m, found, ok := named_meta(i32(objfd), object_name(&buf, kn.content_id_of(transmute([]u8)string(BLOB))))
+	return w.planted && ok && found && m.inode == w.rival_inode
 }
 
 @(private = "file")
@@ -100,20 +143,21 @@ watch_step :: proc(data: rawptr, step: Object_Step, objfd: i32) -> bool {
 	w := cast(^Watch)data
 	switch step {
 	case .Before_Install:
-		if w.plant == "" {return true}
-		digest := kn.content_id_of(transmute([]u8)string(BLOB))
-		buf: [65]u8
-		fd := posix.openat(posix.FD(objfd), object_name(&buf, digest), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
-		if fd < 0 {return true}
-		posix.fchmod(fd, transmute(posix.mode_t)u16(0o600))
-		posix.write(fd, raw_data(w.plant), uint(len(w.plant)))
-		posix.close(fd)
+		if w.plant != "" {w.planted = plant_rival(w, objfd)}
+	case .Installed:
 	case .Sync_Objects:
 		w.syncs += 1
 		named, found, ok := named_meta(w.root, OBJECTS_NAME)
 		opened, mok := fd_meta(objfd)
 		w.objects_identity = ok && found && mok && named.device == opened.device && named.inode == opened.inode
 		w.before_image = !w.store.needs_reload
+		on_disk, why := load(w.store, context.allocator)
+		if why == .None {
+			w.image_version, w.image_bindings = on_disk.version, len(on_disk.bindings)
+			kn.state_release(&on_disk)
+		} else {
+			w.image_version, w.image_bindings = max(u64), -1
+		}
 		return !w.fail
 	}
 	return true
@@ -159,23 +203,80 @@ reuse_close :: proc(r: ^Reuse) {
 	posix.rmdir(r.path)
 }
 
+// Faults of one listing of the objects directory.
 @(private = "file")
-object_entries :: proc(r: ^Reuse) -> (count: int) {
+Listing_Fault :: enum u8 {
+	None,
+	Late_Error, // the listing fails after its last entry
+}
+
+// How many entries objects/ holds. ok is true only for a listing read to its
+// end, and the count means nothing without it.
+@(private = "file")
+object_entries :: proc(r: ^Reuse, fault := Listing_Fault.None) -> (count: int, ok: bool) {
 	objfd := posix.openat(posix.FD(r.dir), OBJECTS_NAME, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	if objfd < 0 {return 0}
+	if objfd < 0 {return 0, false}
 	listing := posix.fdopendir(objfd)
 	if listing == nil {
 		posix.close(objfd)
-		return -1
+		return 0, false
 	}
 	defer posix.closedir(listing) // closes objfd
 	for {
+		sys_errno()^ = 0
 		e := posix.readdir(listing)
 		if e == nil {break}
 		name := string(cstring(&e.d_name[0]))
 		if name != "." && name != ".." {count += 1}
 	}
+	if fault == .Late_Error {sys_errno()^ = i32(EINTR)}
+	return count, sys_errno()^ == 0
+}
+
+@(private = "file")
+expect_entries :: proc(t: ^testing.T, r: ^Reuse, want: int, loc := #caller_location) {
+	count, ok := object_entries(r)
+	testing.expect(t, ok, "objects/ cannot be listed", loc = loc)
+	testing.expect_value(t, count, want, loc = loc)
+}
+
+// Is the digest a name in objects/? ok is false when the lookup failed, and
+// found then says nothing.
+@(private = "file")
+digest_named :: proc(objfd: i32) -> (found: bool, ok: bool) {
+	buf: [65]u8
+	_, found, ok = named_meta(objfd, object_name(&buf, kn.content_id_of(transmute([]u8)string(BLOB))))
 	return
+}
+
+// The helpers that judge the object rows report what they could not see.
+@(private = "file")
+object_observations_fail_closed :: proc(t: ^testing.T) {
+	r: Reuse
+	if !reuse_open(t, &r) {return}
+	defer reuse_close(&r)
+	_, listed := object_entries(&r)
+	testing.expect(t, !listed, "a missing objects/ was listed")
+	w: Watch
+	result, _, _, _ := watched_attach(t, &r, &w, 1, 1)
+	testing.expect_value(t, result.reason, kn.Reason.None)
+	count, ok := object_entries(&r)
+	testing.expect(t, ok && count == 1, "a clean end of the listing")
+	late, late_ok := object_entries(&r, .Late_Error)
+	testing.expect(t, late == 1 && !late_ok, "a late read error was accepted")
+
+	objfd := posix.openat(posix.FD(r.dir), OBJECTS_NAME, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if !testing.expect(t, objfd >= 0) {return}
+	defer posix.close(objfd)
+	found, looked := digest_named(i32(objfd))
+	testing.expect(t, looked && found, "the installed object")
+	buf: [65]u8
+	testing.expect(t, posix.unlinkat(objfd, object_name(&buf, kn.content_id_of(transmute([]u8)string(BLOB))), {}) == .OK)
+	found, looked = digest_named(i32(objfd))
+	testing.expect(t, looked && !found, "genuine absence")
+	// No directory descriptor: the lookup itself fails.
+	_, looked = digest_named(-1)
+	testing.expect(t, !looked, "a failed lookup proved absence")
 }
 
 // Attach through a fresh handle, watched, and report the durable state after it.
@@ -209,6 +310,7 @@ expect_refused_until_synced :: proc(t: ^testing.T, r: ^Reuse, w: ^Watch) {
 	result, version, revision, bindings := watched_attach(t, r, w, 1, 1)
 	testing.expect_value(t, w.syncs, before + 1)
 	testing.expect(t, w.objects_identity && w.before_image, "sync must be of objects/, before the image")
+	testing.expect(t, w.image_version == 1 && w.image_bindings == 0, "the old image is on disk at the sync")
 	testing.expect_value(t, result, kn.Result{reason = .IO})
 	testing.expect(t, version == 1 && revision == 1 && bindings == 0, "no binding may be published")
 }
@@ -219,7 +321,7 @@ expect_recovery :: proc(t: ^testing.T, r: ^Reuse, w: ^Watch) {
 	result, version, revision, bindings := watched_attach(t, r, w, 1, 1)
 	testing.expect(t, result.reason == .None && result.changed, "attach after the sync works")
 	testing.expect(t, version == 2 && revision == 2 && bindings == 1, "one binding")
-	testing.expect_value(t, object_entries(r), 1)
+	expect_entries(t, r, 1)
 	again, again_version, _, again_bindings := watched_attach(t, r, w, 2, 2)
 	testing.expect(t, again.reason == .None && !again.changed, "duplicate attach is unchanged")
 	testing.expect(t, again_version == 2 && again_bindings == 1, "still one binding")
@@ -246,7 +348,7 @@ reused_objects_are_confirmed_before_binding :: proc(t: ^testing.T) {
 		cut := attach(s, 1, reuse_grant(), 1, 1, "text/plain", transmute([]u8)string(BLOB))
 		close(s)
 		testing.expect_value(t, cut.reason, kn.Reason.IO)
-		testing.expect_value(t, object_entries(&r), 1)
+		expect_entries(t, &r, 1)
 		w: Watch
 		expect_refused_until_synced(t, &r, &w)
 		expect_refused_until_synced(t, &r, &w)
@@ -259,7 +361,8 @@ reused_objects_are_confirmed_before_binding :: proc(t: ^testing.T) {
 		defer reuse_close(&r)
 		w := Watch{plant = BLOB}
 		expect_refused_until_synced(t, &r, &w)
-		testing.expect_value(t, object_entries(&r), 1) // the stage is gone
+		testing.expect(t, rival_kept(&r, &w), "the rival was not planted and kept")
+		expect_entries(t, &r, 1) // the stage is gone
 		expect_recovery(t, &r, &w)
 	}
 	// A different object under the digest is a conflict and is never synced.
@@ -269,6 +372,7 @@ reused_objects_are_confirmed_before_binding :: proc(t: ^testing.T) {
 		defer reuse_close(&r)
 		w := Watch{plant = "xxxxxx object bytes"}
 		result, version, _, bindings := watched_attach(t, &r, &w, 1, 1)
+		testing.expect(t, rival_kept(&r, &w), "the rival was not planted and kept")
 		testing.expect_value(t, result, kn.Result{reason = .Object_Conflict})
 		testing.expect(t, w.syncs == 0 && version == 1 && bindings == 0, "conflict publishes nothing")
 		w.plant = ""
@@ -276,6 +380,19 @@ reused_objects_are_confirmed_before_binding :: proc(t: ^testing.T) {
 		testing.expect_value(t, result, kn.Result{reason = .Object_Conflict})
 		testing.expect_value(t, w.syncs, 0)
 	}
+	// A rival that was never planted fails the setup, although the failing sync
+	// gives the same refusal as a matching collision.
+	for fault in ([]Plant_Fault{.Open, .Short_Write}) {
+		r: Reuse
+		if !reuse_open(t, &r) {return}
+		defer reuse_close(&r)
+		w := Watch{plant = BLOB, plant_fault = fault}
+		expect_refused_until_synced(t, &r, &w)
+		testing.expectf(t, !w.planted && !rival_kept(&r, &w), "%v passed the setup", fault)
+	}
+	substituted_objects_are_never_bound(t)
+	linked_stages_are_left_alone(t)
+	object_observations_fail_closed(t)
 	// A fresh install syncs the directory once.
 	{
 		r: Reuse
@@ -285,6 +402,192 @@ reused_objects_are_confirmed_before_binding :: proc(t: ^testing.T) {
 		result, _, _, bindings := watched_attach(t, &r, &w, 1, 1)
 		testing.expect(t, result.reason == .None && result.changed && bindings == 1, "fresh install")
 		testing.expect(t, w.syncs == 1 && w.objects_identity && w.before_image, "fresh sync")
+	}
+}
+
+@(private = "file")
+OTHER_BYTES :: "xxxxxx object bytes" // as long as BLOB
+
+// Puts another file under the stage name, or under the digest once installed.
+@(private = "file")
+Substitute :: struct {
+	t:        ^testing.T, // lifetime: the running test
+	store:    ^Store, // lifetime: the handle that carries this probe
+	at:       Object_Step,
+	collide:  bool, // another writer also installs the true object
+	refuse:   bool, // the step fails, so the cleanup meets the substitute
+	hits:     int,
+	name:     [128]u8, // the substituted name, NUL terminated
+	inode:    u64,
+}
+
+@(private = "file")
+put_object :: proc(objfd: i32, name: cstring, text: string) -> bool {
+	fd := posix.openat(posix.FD(objfd), name, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
+	if fd < 0 {return false}
+	moded := posix.fchmod(fd, transmute(posix.mode_t)u16(0o600)) == .OK
+	wrote := posix.write(fd, raw_data(text), uint(len(text)))
+	return posix.close(fd) == .OK && moded && int(wrote) == len(text)
+}
+
+@(private = "file")
+substitute_step :: proc(data: rawptr, step: Object_Step, objfd: i32) -> bool {
+	w := cast(^Substitute)data
+	if step != w.at {return true}
+	w.hits += 1
+	digest := kn.content_id_of(transmute([]u8)string(BLOB))
+	final_buf: [65]u8
+	final := object_name(&final_buf, digest)
+	name := final
+	stage_buf: [128]u8
+	if step == .Before_Install {
+		name = num_name(&stage_buf, OBJECT_STAGE, u64(posix.getpid()), w.store.stage_seq)
+	}
+	copy(w.name[:len(w.name) - 1], string(name))
+	testing.expect(w.t, posix.renameat(posix.FD(objfd), name, posix.FD(objfd), "moved") == .OK)
+	testing.expect(w.t, put_object(objfd, name, OTHER_BYTES))
+	if w.collide {testing.expect(w.t, put_object(objfd, final, BLOB))}
+	m, found, ok := named_meta(objfd, name)
+	testing.expect(w.t, ok && found)
+	w.inode = m.inode
+	return !w.refuse
+}
+
+@(private = "file")
+substituted_objects_are_never_bound :: proc(t: ^testing.T) {
+	Case :: struct {
+		at:      Object_Step,
+		collide: bool,
+		refuse:  bool,
+		reason:  kn.Reason,
+		entries: int, // the substitute, the moved stage and any true object
+	}
+	for c in ([]Case{
+		{.Before_Install, false, false, .Unsafe_Path, 2},
+		{.Before_Install, true, false, .Unsafe_Path, 3},
+		{.Before_Install, false, true, .IO, 2},
+		{.Installed, false, false, .Unsafe_Path, 2},
+	}) {
+		r: Reuse
+		if !reuse_open(t, &r) {return}
+		defer reuse_close(&r)
+		w := Substitute{t = t, at = c.at, collide = c.collide, refuse = c.refuse}
+		s, why := open(r.dir)
+		if !testing.expect_value(t, why, kn.Reason.None) {return}
+		w.store = s
+		s.probe = {&w, substitute_step}
+		result := attach(s, 1, reuse_grant(), 1, 1, "text/plain", transmute([]u8)string(BLOB))
+		close(s)
+		testing.expect_value(t, w.hits, 1)
+		testing.expect_value(t, result, kn.Result{reason = c.reason})
+		expect_entries(t, &r, c.entries)
+
+		reopened, rwhy := open(r.dir)
+		if !testing.expect_value(t, rwhy, kn.Reason.None) {return}
+		state, lwhy := snapshot(reopened)
+		testing.expect_value(t, lwhy, kn.Reason.None)
+		testing.expectf(t, state.version == 1 && len(state.bindings) == 0, "%v: the image changed", c)
+		kn.state_release(&state)
+		close(reopened)
+
+		objfd := posix.openat(posix.FD(r.dir), OBJECTS_NAME, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+		if !testing.expect(t, objfd >= 0) {return}
+		name := cstring(&w.name[0])
+		m, found, ok := named_meta(i32(objfd), name)
+		testing.expectf(t, ok && found && m.inode == w.inode && m.size == u64(len(OTHER_BYTES)), "%v: the substitute was disturbed", c)
+		digest := kn.content_id_of(transmute([]u8)string(BLOB))
+		buf: [65]u8
+		_, under_digest, looked := named_meta(i32(objfd), object_name(&buf, digest))
+		testing.expectf(t, looked, "%v: the digest lookup failed", c)
+		// A substitute found under the digest after the rename stays there.
+		testing.expectf(t, under_digest == (c.collide || c.at == .Installed), "%v: digest name %v", c, under_digest)
+		posix.unlinkat(objfd, name, {})
+		posix.unlinkat(objfd, "moved", {})
+		posix.close(objfd)
+	}
+}
+
+// What happens to the private stage just before its last check.
+@(private = "file")
+Relink :: struct {
+	t:      ^testing.T, // lifetime: the running test
+	store:  ^Store, // lifetime: the handle that carries this probe
+	link:   bool, // move the stage aside and link it back under its name
+	refuse: bool, // the step fails
+	hits:   int,
+	name:   [128]u8, // the stage name, NUL terminated
+	staged: Meta, // the stage before anything was done to it
+}
+
+@(private = "file")
+relink_step :: proc(data: rawptr, step: Object_Step, objfd: i32) -> bool {
+	w := cast(^Relink)data
+	if step != .Before_Install {return true}
+	w.hits += 1
+	name_buf: [128]u8
+	name := num_name(&name_buf, OBJECT_STAGE, u64(posix.getpid()), w.store.stage_seq)
+	copy(w.name[:len(w.name) - 1], string(name))
+	m, found, ok := named_meta(objfd, name)
+	testing.expect(w.t, ok && found && m.links == 1, "no private stage")
+	w.staged = m
+	if w.link {
+		testing.expect(w.t, posix.renameat(posix.FD(objfd), name, posix.FD(objfd), "moved") == .OK)
+		testing.expect(w.t, posix.linkat(posix.FD(objfd), "moved", posix.FD(objfd), name, {}) == .OK)
+	}
+	return !w.refuse
+}
+
+// A second link to the stage keeps its inode but is no longer private, so
+// neither the install nor the cleanup may touch a name.
+@(private = "file")
+linked_stages_are_left_alone :: proc(t: ^testing.T) {
+	Case :: struct {
+		link:    bool,
+		refuse:  bool,
+		reason:  kn.Reason,
+		entries: int,
+	}
+	for c in ([]Case{
+		{true, false, .Unsafe_Path, 2},
+		{true, true, .IO, 2},
+		{false, true, .IO, 0}, // an untouched private stage is removed
+	}) {
+		r: Reuse
+		if !reuse_open(t, &r) {return}
+		defer reuse_close(&r)
+		w := Relink{t = t, link = c.link, refuse = c.refuse}
+		s, why := open(r.dir)
+		if !testing.expect_value(t, why, kn.Reason.None) {return}
+		w.store = s
+		s.probe = {&w, relink_step}
+		result := attach(s, 1, reuse_grant(), 1, 1, "text/plain", transmute([]u8)string(BLOB))
+		close(s)
+		testing.expect_value(t, w.hits, 1)
+		testing.expect_value(t, result, kn.Result{reason = c.reason})
+		expect_entries(t, &r, c.entries)
+
+		reopened, rwhy := open(r.dir)
+		if !testing.expect_value(t, rwhy, kn.Reason.None) {return}
+		state, lwhy := snapshot(reopened)
+		testing.expect_value(t, lwhy, kn.Reason.None)
+		testing.expectf(t, state.version == 1 && len(state.bindings) == 0, "%v: the image changed", c)
+		kn.state_release(&state)
+		close(reopened)
+
+		objfd := posix.openat(posix.FD(r.dir), OBJECTS_NAME, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+		if !testing.expect(t, objfd >= 0) {return}
+		name := cstring(&w.name[0])
+		if c.link {
+			for held in ([]cstring{name, "moved"}) {
+				m, found, ok := named_meta(i32(objfd), held)
+				testing.expectf(t, ok && found && m.device == w.staged.device && m.inode == w.staged.inode && m.links == 2, "%v: %s was disturbed", c, held)
+			}
+		}
+		under_digest, looked := digest_named(i32(objfd))
+		testing.expectf(t, looked && !under_digest, "%v: digest name", c)
+		posix.unlinkat(objfd, name, {})
+		posix.unlinkat(objfd, "moved", {})
+		posix.close(objfd)
 	}
 }
 

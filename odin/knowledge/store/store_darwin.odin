@@ -72,14 +72,15 @@ RENAME_EXCL :: u32(4)
 // Object install steps that a test can act on or fail.
 @(private)
 Object_Step :: enum u8 {
-	Before_Install, // the stage is synced, the exclusive rename comes next
+	Before_Install, // the stage is synced, its check and the exclusive rename come next
+	Installed, // renamed to the digest, the installed file is not yet checked
 	Sync_Objects, // the objects directory is about to be synced
 }
 
 @(private)
 Object_Probe :: struct {
 	data: rawptr, // lifetime: owned by whoever installs the probe, which outlives the store handle
-	// False makes the step fail; only the directory sync can fail this way.
+	// False makes the step fail; an installed object cannot fail this way.
 	call: proc(data: rawptr, step: Object_Step, objfd: i32) -> bool,
 }
 
@@ -479,6 +480,25 @@ confirm_reused :: proc(s: ^Store, objfd: i32, digest: kn.Content_ID, length: u64
 	return sync_objects(s, objfd)
 }
 
+// Does name in dir still hold the file that was staged? A check covers
+// substitutions visible when it runs.
+@(private)
+names_staged :: proc(dir: i32, name: cstring, staged: Meta) -> (now: Meta, same: bool) {
+	m, found, ok := named_meta(dir, name)
+	return m, ok && found && m.inode == staged.inode && m.device == staged.device
+}
+
+// Remove a failed stage. Only a name that still holds the staged file as a
+// private single link is removed: another file there, or a second link to the
+// staged one, is left alone.
+@(private)
+abandon_stage :: proc(dir: i32, name: cstring, staged: Meta, device: u64, reason: kn.Reason) -> kn.Reason {
+	if now, same := names_staged(dir, name, staged); same && file_ok(now, device) {
+		posix.unlinkat(posix.FD(dir), name, {})
+	}
+	return reason
+}
+
 // Install bytes under their digest. An existing object must match exactly and
 // is reused; anything else under that name is a conflict that is never
 // overwritten. New objects are staged, synced and installed without
@@ -499,36 +519,42 @@ object_install :: proc(s: ^Store, digest: kn.Content_ID, data: []u8, a: mem.Allo
 	stage: cstring
 	for _ in 0 ..< MAX_STAGE_ATTEMPTS {
 		s.stage_seq += 1
-		stage =num_name(&name_buf, OBJECT_STAGE, u64(posix.getpid()), s.stage_seq)
+		stage = num_name(&name_buf, OBJECT_STAGE, u64(posix.getpid()), s.stage_seq)
 		fd = i32(posix.openat(posix.FD(objfd), stage, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))
 		if fd >= 0 {break}
 		if sys_errno()^ != EEXIST {return .IO}
 	}
 	if fd < 0 {return .Busy}
 	defer posix.close(posix.FD(fd))
+	// Without the identity of the stage its name is never touched again.
 	staged, sok := fd_meta(fd)
-	if !sok || !file_ok(staged, s.device) || !acl_private(fd) {
-		posix.unlinkat(posix.FD(objfd), stage, {})
-		return .Unsafe_Path
+	if !sok {return .IO}
+	if !file_ok(staged, s.device) || !acl_private(fd) {return abandon_stage(objfd, stage, staged, s.device, .Unsafe_Path)}
+	if cut_here(s) {return abandon_stage(objfd, stage, staged, s.device, .IO)}
+	if !write_all(fd, data) {return abandon_stage(objfd, stage, staged, s.device, .IO)}
+	if cut_here(s) {return abandon_stage(objfd, stage, staged, s.device, .IO)}
+	if posix.fsync(posix.FD(fd)) != .OK {return abandon_stage(objfd, stage, staged, s.device, .IO)}
+	if r := fullsync(fd); r != .None {return abandon_stage(objfd, stage, staged, s.device, r)}
+	if cut_here(s) {return abandon_stage(objfd, stage, staged, s.device, .IO)}
+	if !probed(s, .Before_Install, objfd) {return abandon_stage(objfd, stage, staged, s.device, .IO)}
+	// The digest was computed from data, so only the file that received data
+	// may take its name.
+	if named, same := names_staged(objfd, stage, staged); !same || !file_ok(named, s.device) {
+		return abandon_stage(objfd, stage, staged, s.device, .Unsafe_Path)
 	}
-	abandon :: proc(dirfd: i32, name: cstring, reason: kn.Reason) -> kn.Reason {
-		posix.unlinkat(posix.FD(dirfd), name, {})
-		return reason
-	}
-	if cut_here(s) {return abandon(objfd, stage, .IO)}
-	if !write_all(fd, data) {return abandon(objfd, stage, .IO)}
-	if cut_here(s) {return abandon(objfd, stage, .IO)}
-	if posix.fsync(posix.FD(fd)) != .OK {return abandon(objfd, stage, .IO)}
-	if r := fullsync(fd); r != .None {return abandon(objfd, stage, r)}
-	if cut_here(s) {return abandon(objfd, stage, .IO)}
-	probed(s, .Before_Install, objfd)
 	if sys_rename_excl(objfd, stage, objfd, final, RENAME_EXCL) != 0 {
 		if sys_errno()^ == EEXIST {
 			// Another writer installed it first: it must match exactly.
-			posix.unlinkat(posix.FD(objfd), stage, {})
+			abandon_stage(objfd, stage, staged, s.device, .None)
 			return confirm_reused(s, objfd, digest, u64(len(data)), a)
 		}
-		return abandon(objfd, stage, .IO)
+		return abandon_stage(objfd, stage, staged, s.device, .IO)
+	}
+	probed(s, .Installed, objfd)
+	// Nothing binds the digest unless the staged file is what took its name. A
+	// file that did is left where it is.
+	if installed, same := names_staged(objfd, final, staged); !same || !file_ok(installed, s.device) || installed.size != u64(len(data)) {
+		return .Unsafe_Path
 	}
 	if cut_here(s) {return .IO}
 	if r := sync_objects(s, objfd); r != .None {return r}

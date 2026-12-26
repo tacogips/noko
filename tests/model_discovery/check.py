@@ -12,7 +12,9 @@ file's own models.conf renderer.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
+import io
 import json
 import os
 import pathlib
@@ -473,7 +475,11 @@ def bounded_round(commands, start, limit=WRITERS_AT_ONCE, seconds=OWNED_LIMIT,
                     left()
                     active.append((start(waiting.pop(0), errors), errors))
                 except BaseException:
-                    errors.close()
+                    # The first error stays the round's; the close is tried once.
+                    try:
+                        errors.close()
+                    except BaseException as secondary:
+                        print(f"writer round cleanup: {secondary!r}", file=sys.stderr)
                     raise
             for child in list(active):
                 proc, errors = child
@@ -514,15 +520,22 @@ def collect_round(active, deadline, clock):
         if proc.poll() is None:
             proc.kill()
 
+    # Every peer is stopped before any wait; a refused stop is tried once more
+    # at once, after a live poll.
     for proc, _ in active:
-        attempt(lambda: stop(proc))
-    for proc, errors in active:
-        def collect():
-            proc.wait(timeout=max(0.0, deadline - clock()))
-
-        if not attempt(collect):
+        if not attempt(lambda: stop(proc)):
             attempt(lambda: stop(proc))
-            attempt(collect)
+    for index, (proc, errors) in enumerate(active):
+        def collect(parts):
+            # The children not yet collected share what is left, and the first
+            # wait takes half a share: a child that outlives it can still be
+            # stopped and reaped before the deadline.
+            share = max(0.0, deadline - clock()) / (len(active) - index)
+            proc.wait(timeout=share / parts)
+
+        if not attempt(lambda: collect(2)):
+            attempt(lambda: stop(proc))
+            attempt(lambda: collect(1))
         attempt(errors.close)
     return failures
 
@@ -543,15 +556,21 @@ class FakeClock:
 class FakeChild:
     """A child that exits with `status`, or stays alive when status is None.
 
-    Each name in `refuse` makes that operation fail once.
+    Each entry of `refuse` makes that operation fail once. With a `clock`, a
+    wait that times out takes its whole timeout, and a killed child exits
+    `tick` seconds after the signal.
     """
 
-    def __init__(self, status, events, refuse=(), on_poll=None):
+    def __init__(self, status, events, refuse=(), on_poll=None, clock=None, tick=0.0):
         self.status, self.events = status, events
-        self.refuse, self.on_poll = set(refuse), on_poll
+        self.refuse, self.on_poll = list(refuse), on_poll
+        self.clock, self.tick, self.exit_at = clock, tick, 0.0
         self.returncode = None
         self.collected = False
         self.waits = []
+
+    def _exited(self):
+        return self.status is not None and (self.clock is None or self.clock.now >= self.exit_at)
 
     def _refused(self, name):
         if name in self.refuse:
@@ -561,7 +580,7 @@ class FakeChild:
     def poll(self):
         if self.on_poll:
             self.on_poll()
-        if self.returncode is None and self.status is not None:
+        if self.returncode is None and self._exited():
             self.returncode, self.collected = self.status, True
         return self.returncode
 
@@ -569,10 +588,17 @@ class FakeChild:
         self.events.append("signal after reap" if self.collected else "kill")
         self._refused("kill")
         self.status = -signal.SIGKILL
+        if self.clock is not None:
+            self.exit_at = self.clock.now + self.tick
 
     def wait(self, timeout):
         self.waits.append(timeout)
         self._refused("wait")
+        if self.clock is not None and self.returncode is None:
+            if self.status is None or self.exit_at - self.clock.now > timeout:
+                self.clock.now += timeout
+                raise subprocess.TimeoutExpired("writer", timeout)
+            self.clock.now = max(self.clock.now, self.exit_at)
         if self.status is None:
             raise subprocess.TimeoutExpired("writer", timeout)
         self.returncode, self.collected = self.status, True
@@ -604,8 +630,11 @@ def round_controls():
     #   seconds  the round's deadline on the fake clock
     #   jump     added to every sleep
     #   late     the child (by index) whose poll moves the clock past the deadline
-    #   first    operations the first child refuses once
-    #   close    the first error file refuses to close
+    #   first    operations the first child refuses, once for each entry
+    #   tick     waits cost clock time and a killed child exits this much later
+    #   close    the index of the error file that refuses to close
+    #   expiring the index of the error file whose creation passes the deadline
+    #   primary  the exact failure the round must raise
     #   starts   how many starts are expected, None for any
     rows = (
         ("partial spawn", (None, "refuse", 0), {"starts": 2}),
@@ -616,7 +645,12 @@ def round_controls():
         ("nonzero first exit", (1, None, 0), {}),
         ("kill refused", hang, {"seconds": 1.0, "first": ("kill",), "starts": 2}),
         ("wait refused", hang, {"seconds": 1.0, "first": ("wait",), "starts": 2}),
-        ("close refused", hang, {"seconds": 1.0, "close": True, "starts": 2}),
+        ("close refused", hang, {"seconds": 1.0, "close": 0, "starts": 2}),
+        ("kill refused, late exit", hang, {"seconds": 1.0, "first": ("kill",), "tick": 0.05, "starts": 2}),
+        ("kill refused twice, late exit", hang, {"seconds": 1.0, "first": ("kill", "kill"), "tick": 0.05, "starts": 2}),
+        ("failed start and close", (None, "refuse"), {"close": 1, "primary": "refused", "starts": 2}),
+        ("expiry at a new error file", (None, 0), {"seconds": 1.0, "close": 1, "expiring": 1, "starts": 1,
+                                                  "primary": "FAIL: the writer round outlived its deadline"}),
         ("healthy", (0, 0, 0), {"starts": 3}),
     )
     for name, script_, options in rows:
@@ -628,7 +662,9 @@ def round_controls():
             clock.now = max(clock.now, seconds)
 
         def errors_file():
-            files.append(FakeErrors(options.get("close", False) and not files))
+            if options.get("expiring") == len(files):
+                expire()
+            files.append(FakeErrors(options.get("close") == len(files)))
             return files[-1]
 
         def start(status, _errors):
@@ -637,17 +673,25 @@ def round_controls():
                 raise OSError("refused")
             refuse = options.get("first", ()) if not children else ()
             on_poll = expire if options.get("late") == len(children) else None
-            children.append(FakeChild(status, events, refuse, on_poll))
+            tick = options.get("tick")
+            children.append(FakeChild(status, events, refuse, on_poll, None if tick is None else clock, tick or 0.0))
             return children[-1]
 
         failure = None
+        reported = io.StringIO()
         try:
-            bounded_round(script_, start, seconds=seconds, clock=clock, sleep=clock.sleep, errors_file=errors_file)
+            with contextlib.redirect_stderr(reported):
+                bounded_round(script_, start, seconds=seconds, clock=clock, sleep=clock.sleep, errors_file=errors_file)
         except (SystemExit, OSError) as error:
             failure = str(error)
         check((failure is None) == (name == "healthy"), f"round control {name}: {failure!r}")
-        check(not name.startswith("expiry") and "first" not in options and "close" not in options
+        check("primary" in options or not name.startswith("expiry") and "first" not in options and "close" not in options
               or "deadline" in failure, f"round control {name}: the first failure was lost: {failure!r}")
+        check(options.get("primary") in (None, failure), f"round control {name}: raised {failure!r}")
+        check("close" not in options or "writer round cleanup: OSError('refused close')" in reported.getvalue(),
+              f"round control {name}: the close failure was not reported: {reported.getvalue()!r}")
+        # Expiry takes `seconds` and the collection at most as long again.
+        check("tick" not in options or clock.now <= 2 * seconds + 0.05, f"round control {name}: collected at {clock.now}")
         check(options.get("starts") in (None, len(alive)), f"round control {name}: {len(alive)} starts")
         check(max(alive) <= WRITERS_AT_ONCE, f"round control {name}: {max(alive)} children at once")
         check(all(child.collected for child in children), f"round control {name}: a child was not collected")

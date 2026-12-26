@@ -37,7 +37,7 @@ MUTANTS = (
         "\tnext, why := change(ctx, &current)\n",
         "\tnext, why := change(ctx, &current)\n"
         "\tif early, bad := mc.render(&next, a); bad == .None {\n"
-        "\t\t_ = publish(home, dir, early)\n"
+        "\t\t_ = publish(home, dir, lock, early)\n"
         "\t}\n",
         "test_a_user_set_between_fetch_and_commit_is_kept",
     ),

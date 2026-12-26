@@ -45,7 +45,7 @@ cstr :: proc(f: ^Fixture, parts: ..string) -> cstring {
 
 @(private = "file")
 fixture_close :: proc(f: ^Fixture) {
-	for leaf in ([]string{"/.config/noko/config.toml", "/.config/noko/alias", "/target"}) {
+	for leaf in ([]string{"/.config/noko/config.toml", "/.config/noko/alias", "/.config/noko/moved", "/target"}) {
 		_ = posix.unlink(cstr(f, f.home, leaf))
 	}
 	for leaf in ([]string{"/.config/noko", "/.config", ""}) {
@@ -237,7 +237,74 @@ admission_reads_only_private_single_files :: proc(t: ^testing.T) {
 	testing.expect_value(t, write_config_atomic(f.location, "", true, a), Write_Error.Inadmissible_Target)
 
 	replaced_reads_are_complete_or_contended(t)
+	a_set_edits_the_file_that_holds_the_name(t)
 	probes_claim_only_what_was_seen(t)
+}
+
+// The guarded read of a set meets a file moved aside by a writer that takes no
+// guard.
+@(private = "file")
+Mover :: struct {
+	t:       ^testing.T, // lifetime: the running test
+	f:       ^Fixture, // lifetime: the fixture of the running test
+	symlink: bool,
+	hits:    int,
+	renames: int,
+}
+
+@(private = "file")
+FOREIGN_DOCUMENT :: "[media.tools]\nunrelated = 'new'\n"
+
+@(private = "file")
+mover_hook :: proc(data: rawptr, stage: Write_Stage) {
+	m := cast(^Mover)data
+	if stage == .Renamed {m.renames += 1}
+	if stage != .Opened {return}
+	m.hits += 1
+	if m.hits != 1 {return}
+	path := cstr(m.f, m.f.location.path)
+	moved := cstr(m.f, m.f.home, "/.config/noko/moved")
+	testing.expect(m.t, posix.rename(path, moved) == 0)
+	if m.symlink {
+		testing.expect(m.t, posix.symlink(moved, path) == .OK)
+	} else {
+		put_file(m.t, m.f, path, FOREIGN_DOCUMENT)
+	}
+}
+
+@(private = "file")
+a_set_edits_the_file_that_holds_the_name :: proc(t: ^testing.T) {
+	ORIGINAL :: "[media.tools]\nold = 'yes'\n"
+	for symlink in ([]bool{false, true}) {
+		f: Fixture
+		if !fixture_open(t, &f) {return}
+		defer fixture_close(&f)
+		a := f.allocator
+		if !testing.expect_value(t, write_config_atomic(f.location, ORIGINAL, false, a), Write_Error.None) {return}
+		m := Mover{t = t, f = &f, symlink = symlink}
+		got := set_config_key_hooked(f.location, f.home, "tools.git_executable", "/usr/bin/git", {data = &m, call = mover_hook}, a)
+		if symlink {
+			testing.expect_value(t, got.status, Set_Status.Corrupt_Existing)
+			testing.expect_value(t, m.hits, 1)
+			testing.expect_value(t, m.renames, 0)
+			link: posix.stat_t
+			testing.expect(t, posix.lstat(cstr(&f, f.location.path), &link) == .OK && meta_of(link).mode & TYPE_MASK == TYPE_LINK)
+			fd := posix.open(cstr(&f, f.home, "/.config/noko/moved"), {.NOFOLLOW, .CLOEXEC})
+			if !testing.expect(t, fd >= 0) {return}
+			defer posix.close(fd)
+			held: [64]u8
+			n := posix.read(fd, raw_data(held[:]), len(held))
+			testing.expect(t, n == len(ORIGINAL) && string(held[:n]) == ORIGINAL)
+		} else {
+			testing.expect_value(t, got.status, Set_Status.Updated)
+			testing.expect_value(t, m.hits, 2)
+			testing.expect_value(t, m.renames, 1)
+			text := admit_config(f.location, f.home, a).text
+			testing.expectf(t, strings.contains(text, "unrelated = \"new\""), "the newer key was lost: %q", text)
+			testing.expectf(t, strings.contains(text, "git_executable = \"/usr/bin/git\""), "%q", text)
+			testing.expectf(t, !strings.contains(text, "old = "), "the moved document was edited: %q", text)
+		}
+	}
 }
 
 // Absence is claimed only for ENOENT and ENOTDIR; a dangling link is there.
@@ -283,6 +350,8 @@ Swap :: enum u8 {
 	Hard_Link, // a second name for the open file
 	Symlink, // the name becomes a symbolic link
 	Unsafe, // a replacement another user could read
+	Moved_Aside, // the file is moved aside and another takes the name, with no guard
+	Moved_Symlink, // the file is moved aside and the name links back to it
 }
 
 @(private = "file")
@@ -316,6 +385,15 @@ swap_hook :: proc(data: rawptr, stage: Write_Stage) {
 		testing.expect(s.t, posix.symlink(cstr(s.f, s.f.home, "/target"), path) == .OK)
 	case .Unsafe:
 		if s.hits == 1 {put_file(s.t, s.f, path, NEW_DOCUMENT, 0o644)}
+	case .Moved_Aside:
+		if s.hits == 1 {
+			testing.expect(s.t, posix.rename(path, cstr(s.f, s.f.home, "/.config/noko/moved")) == 0)
+			put_file(s.t, s.f, path, NEW_DOCUMENT)
+		}
+	case .Moved_Symlink:
+		moved := cstr(s.f, s.f.home, "/.config/noko/moved")
+		testing.expect(s.t, posix.rename(path, moved) == 0)
+		testing.expect(s.t, posix.symlink(moved, path) == .OK)
 	}
 }
 
@@ -330,7 +408,7 @@ replaced_reads_are_complete_or_contended :: proc(t: ^testing.T) {
 		s := Swapper{t = t, f = &f, swap = swap}
 		got := admit_config_hooked(f.location, f.home, {data = &s, call = swap_hook}, a)
 		switch swap {
-		case .Once:
+		case .Once, .Moved_Aside:
 			testing.expect_value(t, s.hits, 2)
 			testing.expect_value(t, got.state, Admission_State.Valid)
 			testing.expect_value(t, got.text, NEW_DOCUMENT)
@@ -338,7 +416,7 @@ replaced_reads_are_complete_or_contended :: proc(t: ^testing.T) {
 			testing.expect_value(t, s.hits, ADMIT_ATTEMPTS)
 			testing.expect_value(t, got.error.kind, Admission_Kind.Unreadable)
 			testing.expect(t, strings.contains(got.error.message, "replaced by another writer"))
-		case .Hard_Link, .Symlink:
+		case .Hard_Link, .Symlink, .Moved_Symlink:
 			testing.expect_value(t, s.hits, 1)
 			testing.expect_value(t, got.error.kind, Admission_Kind.Symlink_Or_Hardlink)
 		case .Unsafe:
@@ -404,6 +482,7 @@ set_edits_one_key_and_validates_before_writing :: proc(t: ^testing.T) {
 	refused_dotted_edit_reports_memory(t)
 	guard_wait_and_late_errors(t)
 	refused_stage_names_open_nothing(t)
+	substituted_stages_are_never_published(t)
 }
 
 @(private = "file")
@@ -420,7 +499,7 @@ Write_Script :: struct {
 	oversleep:    time.Duration, // added to each pause
 	lock_cost:    time.Duration, // spent inside a successful lock call
 	// Observed.
-	attempts, contended, opens, stages, renames: int,
+	attempts, contended, locked, opens, stages, renames: int,
 	last_attempt, last_pause, last_pause_from: time.Duration,
 	other_operation: bool, // a lock call that could block
 	elapsed:    time.Duration, // virtual, advanced by each pause
@@ -442,6 +521,7 @@ scripted_write :: proc(s: ^Write_Script) -> Write_Hook {
 			s := cast(^Write_Script)data
 			#partial switch stage {
 			case .Contended: s.contended += 1
+			case .Locked: s.locked += 1
 			case .Staging: s.opens += 1
 			case .Staged: s.stages += 1
 			case .Renamed:
@@ -502,6 +582,7 @@ guard_wait_and_late_errors :: proc(t: ^testing.T) {
 		replaced:  bool,
 		stages:    int,
 		contended: int,
+		locked:    int, // times the guard was reported held
 		events:    []Write_Event, // nil when not judged
 		attempts:  int, // 0 when not judged
 	}
@@ -509,22 +590,22 @@ guard_wait_and_late_errors :: proc(t: ^testing.T) {
 	// attempt is followed by a 37 ms pause and no 206th attempt is made.
 	ATTEMPTS :: 205
 	rows := []Row{
-		{"healthy", {}, .None, true, 1, 0, {.Sync_Stage, .Close_Stage, .Renamed, .Sync_Guard, .Close_Guard}, 1},
-		{"contention then acquisition", {lock_errno = EWOULDBLOCK_ERRNO, refusals = 3}, .None, true, 1, 1, nil, 4},
-		{"permanent contention", {lock_errno = EWOULDBLOCK_ERRNO, refusals = -1}, .Busy, false, 0, 1, {.Close_Guard}, ATTEMPTS},
-		{"interrupted then acquisition", {lock_errno = EINTR_ERRNO, refusals = 3}, .None, true, 1, 0, nil, 4},
-		{"interrupted for ever", {lock_errno = EINTR_ERRNO, refusals = -1}, .Busy, false, 0, 0, {.Close_Guard}, ATTEMPTS},
-		{"free only at the deadline", {lock_errno = EWOULDBLOCK_ERRNO, available_at = LOCK_LIMIT}, .Busy, false, 0, 1, {.Close_Guard}, ATTEMPTS},
-		{"overslept", {lock_errno = EWOULDBLOCK_ERRNO, refusals = 1, oversleep = LOCK_LIMIT}, .Busy, false, 0, 1, {.Close_Guard}, 1},
-		{"acquired at the deadline", {lock_cost = LOCK_LIMIT}, .Busy, false, 0, 0, {.Close_Guard}, 1},
-		{"acquired after the deadline", {lock_cost = LOCK_LIMIT + time.Millisecond}, .Busy, false, 0, 0, {.Close_Guard}, 1},
-		{"acquired just in time", {lock_cost = LOCK_LIMIT - time.Nanosecond}, .None, true, 1, 0, nil, 1},
-		{"another lock error", {lock_errno = EBADF_ERRNO, refusals = -1}, .Io, false, 0, 0, {.Close_Guard}, 1},
-		{"stage sync", {bad_syncs = {.Stage}}, .Io, false, 1, 0, {.Sync_Stage, .Close_Guard}, 1},
-		{"stage close", {bad_closes = {.Stage}}, .Io, false, 1, 0, {.Sync_Stage, .Close_Stage, .Close_Guard}, 1},
-		{"stage and guard close", {bad_closes = {.Stage, .Guard}}, .Io, false, 1, 0, nil, 1},
-		{"directory sync", {bad_syncs = {.Guard}}, .Unconfirmed, true, 1, 0, nil, 1},
-		{"guard close", {bad_closes = {.Guard}}, .Unconfirmed, true, 1, 0, {.Sync_Stage, .Close_Stage, .Renamed, .Sync_Guard, .Close_Guard}, 1},
+		{"healthy", {}, .None, true, 1, 0, 1, {.Sync_Stage, .Close_Stage, .Renamed, .Sync_Guard, .Close_Guard}, 1},
+		{"contention then acquisition", {lock_errno = EWOULDBLOCK_ERRNO, refusals = 3}, .None, true, 1, 1, 1, nil, 4},
+		{"permanent contention", {lock_errno = EWOULDBLOCK_ERRNO, refusals = -1}, .Busy, false, 0, 1, 0, {.Close_Guard}, ATTEMPTS},
+		{"interrupted then acquisition", {lock_errno = EINTR_ERRNO, refusals = 3}, .None, true, 1, 0, 1, nil, 4},
+		{"interrupted for ever", {lock_errno = EINTR_ERRNO, refusals = -1}, .Busy, false, 0, 0, 0, {.Close_Guard}, ATTEMPTS},
+		{"free only at the deadline", {lock_errno = EWOULDBLOCK_ERRNO, available_at = LOCK_LIMIT}, .Busy, false, 0, 1, 0, {.Close_Guard}, ATTEMPTS},
+		{"overslept", {lock_errno = EWOULDBLOCK_ERRNO, refusals = 1, oversleep = LOCK_LIMIT}, .Busy, false, 0, 1, 0, {.Close_Guard}, 1},
+		{"acquired at the deadline", {lock_cost = LOCK_LIMIT}, .Busy, false, 0, 0, 0, {.Close_Guard}, 1},
+		{"acquired after the deadline", {lock_cost = LOCK_LIMIT + time.Millisecond}, .Busy, false, 0, 0, 0, {.Close_Guard}, 1},
+		{"acquired just in time", {lock_cost = LOCK_LIMIT - time.Nanosecond}, .None, true, 1, 0, 1, nil, 1},
+		{"another lock error", {lock_errno = EBADF_ERRNO, refusals = -1}, .Io, false, 0, 0, 0, {.Close_Guard}, 1},
+		{"stage sync", {bad_syncs = {.Stage}}, .Io, false, 1, 0, 1, {.Sync_Stage, .Close_Guard}, 1},
+		{"stage close", {bad_closes = {.Stage}}, .Io, false, 1, 0, 1, {.Sync_Stage, .Close_Stage, .Close_Guard}, 1},
+		{"stage and guard close", {bad_closes = {.Stage, .Guard}}, .Io, false, 1, 0, 1, nil, 1},
+		{"directory sync", {bad_syncs = {.Guard}}, .Unconfirmed, true, 1, 0, 1, nil, 1},
+		{"guard close", {bad_closes = {.Guard}}, .Unconfirmed, true, 1, 0, 1, {.Sync_Stage, .Close_Stage, .Renamed, .Sync_Guard, .Close_Guard}, 1},
 	}
 	for row in rows {
 		for init in ([]bool{false, true}) {
@@ -555,6 +636,7 @@ guard_wait_and_late_errors :: proc(t: ^testing.T) {
 			testing.expectf(t, script.renames == int(row.replaced), "%s %v: %d renames", row.name, init, script.renames)
 			testing.expectf(t, script.stages == row.stages && script.opens == row.stages, "%s %v: %d opens, %d stages", row.name, init, script.opens, script.stages)
 			testing.expectf(t, script.contended == row.contended, "%s %v: %d contended", row.name, init, script.contended)
+			testing.expectf(t, script.locked == row.locked, "%s %v: %d locked", row.name, init, script.locked)
 			testing.expectf(t, !script.other_operation, "%s %v: a blocking attempt", row.name, init)
 			testing.expectf(t, row.attempts == 0 || script.attempts == row.attempts, "%s %v: %d attempts", row.name, init, script.attempts)
 			if row.attempts == ATTEMPTS {
@@ -629,6 +711,101 @@ refused_stage_names_open_nothing :: proc(t: ^testing.T) {
 	held: [32]u8
 	n := posix.read(fd, raw_data(held[:]), len(held))
 	testing.expect(t, n == len("competitor") && string(held[:n]) == "competitor")
+}
+
+@(private = "file")
+Stage_Failure :: enum u8 {None, Sync, Close}
+
+// A rival takes the stage name, either while the stage is open or after its
+// close.
+@(private = "file")
+Substitution :: struct {
+	t:            ^testing.T, // lifetime: the running test
+	f:            ^Fixture, // lifetime: the fixture of the running test
+	after_close:  bool,
+	failure:      Stage_Failure,
+	rival:        string, // lifetime: the literal or the fixture's arena
+	planted:      posix.stat_t,
+	hits, renames: int,
+}
+
+@(private = "file")
+substitute_stage :: proc(s: ^Substitution, size: int) {
+	s.hits += 1
+	text, err := make([]u8, size, s.f.allocator)
+	if !testing.expect(s.t, err == nil) {return}
+	for &b in text {b = 'r'}
+	s.rival = string(text)
+	name := cstr(s.f, stage_path(s.f, 0))
+	testing.expect(s.t, posix.rename(name, cstr(s.f, s.f.home, "/.config/noko/moved")) == 0)
+	put_file(s.t, s.f, name, s.rival)
+	testing.expect(s.t, posix.lstat(name, &s.planted) == .OK)
+}
+
+@(private = "file")
+substitution_hook :: proc(s: ^Substitution) -> Write_Hook {
+	return {
+		data = s,
+		call = proc(data: rawptr, stage: Write_Stage) {
+			s := cast(^Substitution)data
+			// An empty stage has no size to match yet, so a fixed one is used.
+			if stage == .Staged && !s.after_close {substitute_stage(s, 41)}
+			if stage == .Renamed {s.renames += 1}
+		},
+		sync = proc(data: rawptr, fd: i32, handle: Write_Handle) -> bool {
+			s := cast(^Substitution)data
+			synced := posix.fsync(posix.FD(fd)) == .OK
+			return synced && !(handle == .Stage && s.failure == .Sync)
+		},
+		close = proc(data: rawptr, fd: i32, handle: Write_Handle) -> bool {
+			s := cast(^Substitution)data
+			written: posix.stat_t
+			sized := posix.fstat(posix.FD(fd), &written) == .OK
+			closed := posix.close(posix.FD(fd)) == .OK
+			if handle != .Stage {return closed}
+			if s.after_close && testing.expect(s.t, sized) {substitute_stage(s, int(written.st_size))}
+			return closed && s.failure != .Close
+		},
+	}
+}
+
+@(private = "file")
+substituted_stages_are_never_published :: proc(t: ^testing.T) {
+	ORIGINAL :: "[media.tools]\nkeep = 'yes'\n"
+	Case :: struct {
+		after_close: bool,
+		failure:     Stage_Failure,
+	}
+	// A failed sync never reaches the close that is scripted here.
+	for c in ([]Case{{false, .None}, {false, .Sync}, {true, .None}, {true, .Close}}) {
+		for init in ([]bool{false, true}) {
+			f: Fixture
+			if !fixture_open(t, &f) {return}
+			defer fixture_close(&f)
+			a := f.allocator
+			if !testing.expect_value(t, write_config_atomic(f.location, ORIGINAL, false, a), Write_Error.None) {return}
+			s := Substitution{t = t, f = &f, after_close = c.after_close, failure = c.failure}
+			name := cstr(&f, stage_path(&f, 0))
+			defer _ = posix.unlink(name)
+			if init {
+				testing.expect_value(t, write_config_atomic_hooked(f.location, NEW_DOCUMENT, true, substitution_hook(&s), a), Write_Error.Io)
+			} else {
+				got := set_config_key_hooked(f.location, f.home, "tools.git_executable", "/usr/bin/git", substitution_hook(&s), a)
+				testing.expect_value(t, got.status, Set_Status.Write_Failed)
+			}
+			testing.expectf(t, s.hits == 1 && s.renames == 0, "%v %v: %d hits, %d renames", c, init, s.hits, s.renames)
+			testing.expectf(t, admit_config(f.location, f.home, a).text == ORIGINAL, "%v %v: destination changed", c, init)
+			left: posix.stat_t
+			if !testing.expectf(t, posix.lstat(name, &left) == .OK, "%v %v: the rival was removed", c, init) {continue}
+			testing.expect(t, left.st_ino == s.planted.st_ino && int(left.st_size) == len(s.rival))
+			fd := posix.open(name, {.NOFOLLOW, .CLOEXEC})
+			if !testing.expect(t, fd >= 0) {continue}
+			defer posix.close(fd)
+			held: [256]u8
+			n := posix.read(fd, raw_data(held[:]), len(held))
+			testing.expect(t, n == len(s.rival) && string(held[:n]) == s.rival)
+		}
+	}
 }
 
 // Refuses the growth past the first read chunk once armed.

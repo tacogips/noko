@@ -2,6 +2,7 @@
 #+test
 package modelconfig_store
 
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
@@ -9,18 +10,30 @@ import "core:testing"
 import mc ".."
 
 @(private)
-fixture :: proc(t: ^testing.T) -> string {
+fixture :: proc(t: ^testing.T) -> (home: string, ok: bool) {
 	tmp := os.get_env("TMPDIR", context.temp_allocator)
 	if tmp == "" {tmp = "/tmp"}
-	tmpl := strings.concatenate({strings.trim_right(tmp, "/"), "/noko-models.XXXXXX"}, context.temp_allocator)
+	tmpl, cerr := strings.concatenate({strings.trim_right(tmp, "/"), "/noko-models.XXXXXX"}, context.temp_allocator)
+	if !testing.expect(t, cerr == nil) {return "", false}
 	buf: [1024]u8
-	copy(buf[:], tmpl)
+	if !testing.expect(t, terminated(buf[:], tmpl), "TMPDIR is too long") {return "", false}
 	made := posix.mkdtemp(raw_data(buf[:]))
-	testing.expect(t, made != nil)
+	if !testing.expect(t, made != nil) {return "", false}
 	out: [4096]u8
 	real := posix.realpath(made, raw_data(out[:]))
-	testing.expect(t, real != nil)
-	return strings.clone(string(real), context.temp_allocator)
+	if !testing.expect(t, real != nil) {return "", false}
+	path, err := strings.clone(string(real), context.temp_allocator)
+	if !testing.expect(t, err == nil) {return "", false}
+	return path, true
+}
+
+// Copy tmpl into buf as a NUL terminated path, or refuse one that does not fit.
+@(private = "file")
+terminated :: proc(buf: []u8, tmpl: string) -> bool {
+	if len(tmpl) >= len(buf) {return false}
+	copy(buf, tmpl)
+	buf[len(tmpl)] = 0
+	return true
 }
 
 @(private)
@@ -33,10 +46,30 @@ file_path :: proc(home: string) -> string {
 	return strings.concatenate({home, "/.noko/nokoapp/models.conf"}, context.temp_allocator)
 }
 
-@(private)
-bytes_of :: proc(path: string) -> string {
+// Faults of one observation of the store's files.
+@(private = "file")
+Look_Fault :: enum u8 {
+	None,
+	Open_Refused,
+	Late_Error, // the listing fails after its last entry
+	Read_Refused,
+}
+
+// ok is false when the file could not be read: the text then says nothing.
+@(private = "file")
+bytes_of :: proc(path: string, fault := Look_Fault.None) -> (text: string, ok: bool) {
+	if fault == .Read_Refused {return "", false}
 	data, err := os.read_entire_file(path, context.temp_allocator)
-	return "" if err != nil else string(data)
+	if err != nil {return "", false}
+	return string(data), true
+}
+
+// The bytes at path; a read that fails is a failed test.
+@(private = "file")
+expect_bytes :: proc(t: ^testing.T, path: string, loc := #caller_location) -> string {
+	text, ok := bytes_of(path)
+	testing.expect(t, ok, "the file cannot be read", loc = loc)
+	return text
 }
 
 @(private)
@@ -51,23 +84,35 @@ put :: proc(home, model: string) -> (Status, mc.Reason) {
 	return status, why
 }
 
-@(private)
-stray :: proc(home: string) -> bool {
-	dir, err := os.open(strings.concatenate({home, "/.noko/nokoapp"}, context.temp_allocator))
-	if err != nil {return false}
-	defer os.close(dir)
-	list, _ := os.read_dir(dir, -1, context.temp_allocator)
-	for f in list {
-		if strings.has_prefix(f.name, STAGE_PREFIX) && f.name != LOCK_NAME {
-			return true
+// Is a stage file left? ok is true only for a listing read to its end, and the
+// verdict means nothing without it.
+@(private = "file")
+stray :: proc(home: string, fault := Look_Fault.None, allocator := context.temp_allocator) -> (found: bool, ok: bool) {
+	if fault == .Open_Refused {return false, false}
+	joined, jerr := strings.concatenate({home, "/.noko/nokoapp"}, allocator)
+	if jerr != nil {return false, false}
+	area, aerr := strings.clone_to_cstring(joined, allocator)
+	if aerr != nil {return false, false}
+	listing := posix.opendir(area)
+	if listing == nil {return false, false}
+	defer posix.closedir(listing)
+	for {
+		c_errno()^ = 0
+		entry := posix.readdir(listing)
+		if entry == nil {break}
+		name := string(cstring(&entry.d_name[0]))
+		if strings.has_prefix(name, STAGE_PREFIX) && name != LOCK_NAME {
+			found = true
 		}
 	}
-	return false
+	if fault == .Late_Error {c_errno()^ = EINTR}
+	return found, c_errno()^ == 0
 }
 
 @(test)
 test_absent_reads_create_nothing :: proc(t: ^testing.T) {
-	home := fixture(t)
+	home, made := fixture(t)
+	if !made {return}
 	defer remove_tree(home)
 	c, status := load(home, context.temp_allocator)
 	testing.expect(t, status == .Absent && c.revision == 0)
@@ -93,7 +138,8 @@ test_absent_reads_create_nothing :: proc(t: ^testing.T) {
 
 @(test)
 test_loose_mode_links_and_foreign_directory_are_refused :: proc(t: ^testing.T) {
-	home := fixture(t)
+	home, made := fixture(t)
+	if !made {return}
 	defer remove_tree(home)
 	status, _ := put(home, "fake-a")
 	testing.expect_value(t, status, Status.Ready)
@@ -124,7 +170,7 @@ test_loose_mode_links_and_foreign_directory_are_refused :: proc(t: ^testing.T) {
 	posix.chmod(chome, {.IRUSR, .IWUSR, .IXUSR, .IWGRP, .IXGRP, .IWOTH, .IXOTH})
 	refused(t, home) // a file that exists under an unsafe HOME is never ignored
 	posix.chmod(chome, {.IRUSR, .IWUSR, .IXUSR})
-	testing.expect_value(t, bytes_of(file_path(home)), "format=noko-models-1\nrevision=1\nroute=codex\nuser=fake-a\n")
+	testing.expect_value(t, expect_bytes(t, file_path(home)), "format=noko-models-1\nrevision=1\nroute=codex\nuser=fake-a\n")
 
 	replaced_reads_are_complete_or_busy(t)
 }
@@ -167,7 +213,7 @@ swap_opened :: proc(data: rawptr) {
 		testing.expect(s.t, i32(posix.rename(path, other)) == 0)
 		testing.expect(s.t, i32(posix.symlink(other, path)) == 0)
 	case .Unlinked_Symlink:
-		copied := bytes_of(file_path(s.home))
+		copied := expect_bytes(s.t, file_path(s.home))
 		testing.expect(s.t, os.write_entire_file(string(other), transmute([]u8)copied) == nil)
 		testing.expect(s.t, posix.chmod(other, {.IRUSR, .IWUSR}) == .OK)
 		testing.expect(s.t, i32(posix.unlink(path)) == 0)
@@ -192,7 +238,8 @@ swap_opened :: proc(data: rawptr) {
 @(private = "file")
 replaced_reads_are_complete_or_busy :: proc(t: ^testing.T) {
 	for swap in Swap {
-		home := fixture(t)
+		home, made := fixture(t)
+		if !made {return}
 		defer remove_tree(home)
 		status, _ := put(home, "fake-a")
 		testing.expect_value(t, status, Status.Ready)
@@ -224,29 +271,231 @@ replaced_reads_are_complete_or_busy :: proc(t: ^testing.T) {
 
 @(test)
 test_each_fault_before_the_rename_keeps_the_old_bytes :: proc(t: ^testing.T) {
+	observations_fail_closed(t)
+	substituted_stages_are_left_alone(t)
+	writes_without_progress_fail(t)
 	when FAULTS {
-		home := fixture(t)
+		home, made := fixture(t)
+		if !made {return}
 		defer remove_tree(home)
 		status, _ := put(home, "fake-a")
 		testing.expect_value(t, status, Status.Ready)
-		before := bytes_of(file_path(home))
+		before := expect_bytes(t, file_path(home))
+		if !testing.expect(t, before != "") {return}
 		for f in ([]Fault{.Create, .Write, .File_Sync, .Rename}) {
 			inject_fault(f)
 			got, _ := put(home, "fake-b")
 			testing.expectf(t, got == .IO, "%v: %v", f, got)
-			testing.expectf(t, bytes_of(file_path(home)) == before, "%v changed bytes", f)
-			testing.expectf(t, !stray(home), "%v left a stage", f)
+			testing.expectf(t, expect_bytes(t, file_path(home)) == before, "%v changed bytes", f)
+			left, looked := stray(home)
+			testing.expectf(t, looked && !left, "%v left a stage (listed: %v)", f, looked)
 		}
 		// A refused change keeps them too.
 		got, why := put(home, "bad model")
-		testing.expect(t, got == .Refused && why == .Bad_Model && bytes_of(file_path(home)) == before)
+		testing.expect(t, got == .Refused && why == .Bad_Model && expect_bytes(t, file_path(home)) == before)
 	}
+}
+
+// Serves `remaining` allocations from the temporary allocator, then refuses.
+@(private = "file")
+Allocation_Budget :: struct {
+	remaining: int,
+	refused:   int,
+}
+
+@(private = "file")
+allocation_budget_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	budget := cast(^Allocation_Budget)data
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if budget.remaining == 0 {
+			budget.refused += 1
+			return nil, .Out_Of_Memory
+		}
+		budget.remaining -= 1
+	}
+	backing := context.temp_allocator
+	return backing.procedure(backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// The helpers that judge the other cases report what they could not see.
+@(private = "file")
+observations_fail_closed :: proc(t: ^testing.T) {
+	home, made := fixture(t)
+	if !made {return}
+	defer remove_tree(home)
+	status, _ := put(home, "fake-a")
+	testing.expect_value(t, status, Status.Ready)
+	left, looked := stray(home)
+	testing.expect(t, looked && !left, "a clean directory") // the lock is not a stage
+	planted := strings.concatenate({home, "/.noko/nokoapp/.models.1.1"}, context.temp_allocator)
+	if !testing.expect(t, os.write_entire_file(planted, transmute([]u8)string("x")) == nil) {return}
+	left, looked = stray(home)
+	testing.expect(t, looked && left, "a real stray")
+	for fault in ([]Look_Fault{.Open_Refused, .Late_Error}) {
+		_, looked = stray(home, fault)
+		testing.expectf(t, !looked, "%v was accepted", fault)
+	}
+	_, read := bytes_of(file_path(home), .Read_Refused)
+	testing.expect(t, !read)
+	_, read = bytes_of(strings.concatenate({home, "/missing"}, context.temp_allocator))
+	testing.expect(t, !read)
+	_, looked = stray(strings.concatenate({home, "/missing"}, context.temp_allocator))
+	testing.expect(t, !looked)
+
+	// The path takes two allocations; a refusal of either is no observation.
+	for allowed in 0 ..< 2 {
+		budget := Allocation_Budget{remaining = allowed}
+		_, looked = stray(home, allocator = mem.Allocator{allocation_budget_proc, &budget})
+		testing.expectf(t, !looked && budget.refused == 1, "allocation %d was not checked", allowed + 1)
+	}
+	enough := Allocation_Budget{remaining = 2}
+	left, looked = stray(home, allocator = mem.Allocator{allocation_budget_proc, &enough})
+	testing.expect(t, looked && left && enough.refused == 0, "the listing with its two allocations")
+
+	// The fixture's template buffer keeps room for the terminator.
+	long := [2000]u8{}
+	for &b in long {b = 'a'}
+	for length in ([]int{1023, 1024, 2000}) {
+		buf: [1024]u8
+		for &b in buf {b = 'x'}
+		fits := terminated(buf[:], string(long[:length]))
+		testing.expect_value(t, fits, length == 1023)
+		testing.expectf(t, buf[1023] == (0 if fits else 'x'), "length %d: last byte %d", length, buf[1023])
+	}
+}
+
+@(private = "file")
+RIVAL_BYTES :: "a rival's file"
+
+// Moves the stage aside and puts another file under its name.
+@(private = "file")
+Stage_Swap :: struct {
+	t:    ^testing.T, // lifetime: the running test
+	home: string, // lifetime: the temporary allocator of the running test
+	at:   Update_Step,
+	swap: bool,
+	fail: bool, // the next write reports an error
+	hits: int,
+	name: [64]u8, // the stage name, copied out of the publisher
+}
+
+@(private = "file")
+stage_swap_call :: proc(data: rawptr, step: Update_Step, name: cstring) {
+	s := cast(^Stage_Swap)data
+	if step != s.at {return}
+	s.hits += 1
+	copy(s.name[:len(s.name) - 1], string(name))
+	if !s.swap {return}
+	area := strings.concatenate({s.home, "/.noko/nokoapp/"}, context.temp_allocator)
+	stage := strings.clone_to_cstring(strings.concatenate({area, string(name)}, context.temp_allocator), context.temp_allocator)
+	moved := strings.clone_to_cstring(strings.concatenate({area, "moved-stage"}, context.temp_allocator), context.temp_allocator)
+	testing.expect(s.t, i32(posix.rename(stage, moved)) == 0)
+	testing.expect(s.t, os.write_entire_file(string(stage), transmute([]u8)string(RIVAL_BYTES)) == nil)
+	testing.expect(s.t, posix.chmod(stage, {.IRUSR, .IWUSR}) == .OK)
+}
+
+@(private = "file")
+stage_swap_write :: proc(data: rawptr, fd: i32, bytes: []u8) -> (int, i32) {
+	s := cast(^Stage_Swap)data
+	if s.fail {return -1, 5} // EIO
+	return int(posix.write(posix.FD(fd), raw_data(bytes), uint(len(bytes)))), 0
+}
+
+@(private = "file")
+substituted_stages_are_left_alone :: proc(t: ^testing.T) {
+	Case :: struct {
+		at:     Update_Step,
+		swap:   bool,
+		fail:   bool,
+		status: Status,
+	}
+	for c in ([]Case{
+		{.Synced, true, false, .Unsafe}, // just before the last inspection
+		{.Staged, true, true, .IO}, // before a failing write
+		{.Staged, false, true, .IO}, // the same failure without a substitution
+	}) {
+		home, made := fixture(t)
+		if !made {return}
+		defer remove_tree(home)
+		status, _ := put(home, "fake-a")
+		testing.expect_value(t, status, Status.Ready)
+		before := expect_bytes(t, file_path(home))
+		if !testing.expect(t, before != "") {return}
+		s := Stage_Swap{t = t, home = home, at = c.at, swap = c.swap, fail = c.fail}
+		model := "fake-b"
+		_, got, _ := update_hooked(home, set_user, &model, {data = &s, call = stage_swap_call, write = stage_swap_write}, context.temp_allocator)
+		testing.expect_value(t, s.hits, 1)
+		testing.expect_value(t, got, c.status)
+		testing.expect_value(t, expect_bytes(t, file_path(home)), before)
+		if c.swap {
+			rival := strings.concatenate({home, "/.noko/nokoapp/", string(cstring(&s.name[0]))}, context.temp_allocator)
+			testing.expect_value(t, expect_bytes(t, rival), RIVAL_BYTES)
+		} else {
+			left, looked := stray(home)
+			testing.expect(t, looked && !left, "the failed stage was left")
+		}
+	}
+}
+
+@(private = "file")
+Write_Plan :: enum u8 {
+	No_Progress, // zero once, then real writes so that a looping writer ends
+	Interrupted_Then_Partial, // EINTR, three bytes, then real writes
+}
+
+@(private = "file")
+Writes :: struct {
+	plan:  Write_Plan,
+	calls: int,
+}
+
+@(private = "file")
+scripted_stage_write :: proc(data: rawptr, fd: i32, bytes: []u8) -> (int, i32) {
+	w := cast(^Writes)data
+	w.calls += 1
+	n := len(bytes)
+	switch w.plan {
+	case .No_Progress:
+		if w.calls == 1 {return 0, 0}
+	case .Interrupted_Then_Partial:
+		if w.calls == 1 {return -1, EINTR}
+		if w.calls == 2 {n = min(n, 3)}
+	}
+	return int(posix.write(posix.FD(fd), raw_data(bytes), uint(n))), 0
+}
+
+@(private = "file")
+writes_without_progress_fail :: proc(t: ^testing.T) {
+	home, made := fixture(t)
+	if !made {return}
+	defer remove_tree(home)
+	status, _ := put(home, "fake-a")
+	testing.expect_value(t, status, Status.Ready)
+	before := expect_bytes(t, file_path(home))
+	if !testing.expect(t, before != "") {return}
+
+	stalled := Writes{plan = .No_Progress}
+	model := "fake-b"
+	_, got, _ := update_hooked(home, set_user, &model, {data = &stalled, write = scripted_stage_write}, context.temp_allocator)
+	testing.expect_value(t, got, Status.IO)
+	testing.expect_value(t, stalled.calls, 1)
+	testing.expect_value(t, expect_bytes(t, file_path(home)), before)
+	left, looked := stray(home)
+	testing.expect(t, looked && !left, "the failed stage was left")
+
+	short := Writes{plan = .Interrupted_Then_Partial}
+	_, got, _ = update_hooked(home, set_user, &model, {data = &short, write = scripted_stage_write}, context.temp_allocator)
+	testing.expect_value(t, got, Status.Ready)
+	testing.expect_value(t, short.calls, 3)
+	testing.expect_value(t, expect_bytes(t, file_path(home)), "format=noko-models-1\nrevision=2\nroute=codex\nuser=fake-b\n")
 }
 
 @(test)
 test_directory_sync_failure_is_uncertain :: proc(t: ^testing.T) {
 	when FAULTS {
-		home := fixture(t)
+		home, made := fixture(t)
+		if !made {return}
 		defer remove_tree(home)
 		status, _ := put(home, "fake-a")
 		testing.expect_value(t, status, Status.Ready)
@@ -260,7 +509,8 @@ test_directory_sync_failure_is_uncertain :: proc(t: ^testing.T) {
 
 @(test)
 test_a_held_lock_is_busy_and_corrupt_bytes_are_never_replaced :: proc(t: ^testing.T) {
-	home := fixture(t)
+	home, made := fixture(t)
+	if !made {return}
 	defer remove_tree(home)
 	status, _ := put(home, "fake-a")
 	testing.expect_value(t, status, Status.Ready)
@@ -278,12 +528,128 @@ test_a_held_lock_is_busy_and_corrupt_bytes_are_never_replaced :: proc(t: ^testin
 	testing.expect_value(t, s, Status.Corrupt)
 	w, _ := put(home, "fake-b")
 	testing.expect_value(t, w, Status.Corrupt)
-	testing.expect_value(t, bytes_of(file_path(home)), bad)
+	testing.expect_value(t, expect_bytes(t, file_path(home)), bad)
+
+	foreign_lock_files_are_refused_unchanged(t)
+	a_lock_that_lost_its_name_publishes_nothing(t)
+}
+
+@(private = "file")
+lock_path :: proc(home: string) -> cstring {
+	return strings.clone_to_cstring(strings.concatenate({home, "/.noko/nokoapp/.models.lock"}, context.temp_allocator), context.temp_allocator)
+}
+
+// A fresh lock is private, an existing one is reused, and one that is not as
+// this store creates it keeps its mode, its links and its bytes.
+@(private = "file")
+foreign_lock_files_are_refused_unchanged :: proc(t: ^testing.T) {
+	home, made := fixture(t)
+	if !made {return}
+	defer remove_tree(home)
+	status, _ := put(home, "fake-a")
+	testing.expect_value(t, status, Status.Ready)
+	lock := lock_path(home)
+	first, again: posix.stat_t
+	testing.expect(t, posix.lstat(lock, &first) == .OK && u32(transmute(posix._mode_t)first.st_mode) == 0o100600 && first.st_nlink == 1)
+	status, _ = put(home, "fake-b")
+	testing.expect_value(t, status, Status.Ready)
+	testing.expect(t, posix.lstat(lock, &again) == .OK && same_inode(first, again))
+	before := expect_bytes(t, file_path(home))
+
+	sentinel_path := strings.concatenate({home, "/sentinel"}, context.temp_allocator)
+	sentinel := strings.clone_to_cstring(sentinel_path, context.temp_allocator)
+	if !testing.expect(t, os.write_entire_file(sentinel_path, transmute([]u8)string("sentinel bytes")) == nil) {return}
+	loose := posix.mode_t{.IRUSR, .IWUSR, .IRGRP}
+	testing.expect(t, posix.chmod(sentinel, loose) == .OK)
+	testing.expect(t, i32(posix.unlink(lock)) == 0)
+	testing.expect(t, i32(posix.link(sentinel, lock)) == 0)
+	status, _ = put(home, "fake-c")
+	testing.expect_value(t, status, Status.Unsafe)
+	named, held: posix.stat_t
+	testing.expect(t, posix.lstat(sentinel, &held) == .OK && posix.lstat(lock, &named) == .OK)
+	testing.expect(t, same_inode(held, named) && held.st_nlink == 2)
+	testing.expect_value(t, u32(transmute(posix._mode_t)held.st_mode), u32(0o100640))
+	testing.expect_value(t, expect_bytes(t, sentinel_path), "sentinel bytes")
+
+	// A single link with a loose mode is not repaired either.
+	testing.expect(t, i32(posix.unlink(sentinel)) == 0)
+	status, _ = put(home, "fake-c")
+	testing.expect_value(t, status, Status.Unsafe)
+	testing.expect(t, posix.lstat(lock, &named) == .OK)
+	testing.expect_value(t, u32(transmute(posix._mode_t)named.st_mode), u32(0o100640))
+	testing.expect_value(t, expect_bytes(t, file_path(home)), before)
+}
+
+// What an outer update saw while its lock was moved aside.
+@(private = "file")
+Lock_Move :: struct {
+	t:       ^testing.T, // lifetime: the running test
+	home:    string, // lifetime: the temporary allocator of the running test
+	changes: int,
+}
+
+@(private = "file")
+move_lock_aside :: proc(t: ^testing.T, home: string) {
+	moved := strings.clone_to_cstring(strings.concatenate({home, "/moved-lock"}, context.temp_allocator), context.temp_allocator)
+	testing.expect(t, i32(posix.rename(lock_path(home), moved)) == 0)
+}
+
+@(private = "file")
+a_lock_that_lost_its_name_publishes_nothing :: proc(t: ^testing.T) {
+	// Before publication: the second writer's value and revision survive.
+	{
+		home, made := fixture(t)
+		if !made {return}
+		defer remove_tree(home)
+		status, _ := put(home, "fake-a")
+		testing.expect_value(t, status, Status.Ready)
+		s := Lock_Move{t = t, home = home}
+		outer :: proc(ctx: rawptr, c: ^mc.Config) -> (mc.Config, mc.Reason) {
+			s := cast(^Lock_Move)ctx
+			s.changes += 1
+			move_lock_aside(s.t, s.home)
+			inner, _ := put(s.home, "fake-inner")
+			testing.expect_value(s.t, inner, Status.Ready)
+			return mc.apply_user(c, .Codex, "fake-outer")
+		}
+		_, got, _ := update(home, outer, &s, context.temp_allocator)
+		testing.expect_value(t, got, Status.Unsafe)
+		testing.expect_value(t, s.changes, 1) // the change is not tried again
+		testing.expect_value(t, expect_bytes(t, file_path(home)), "format=noko-models-1\nrevision=2\nroute=codex\nuser=fake-inner\n")
+		left, looked := stray(home)
+		testing.expect(t, looked && !left, "the refused stage was left")
+		status, _ = put(home, "fake-next")
+		testing.expect_value(t, status, Status.Ready)
+		testing.expect_value(t, expect_bytes(t, file_path(home)), "format=noko-models-1\nrevision=3\nroute=codex\nuser=fake-next\n")
+	}
+	// Between the open and the lock: nothing is read or changed.
+	{
+		home, made := fixture(t)
+		if !made {return}
+		defer remove_tree(home)
+		status, _ := put(home, "fake-a")
+		testing.expect_value(t, status, Status.Ready)
+		s := Lock_Move{t = t, home = home}
+		counted :: proc(ctx: rawptr, c: ^mc.Config) -> (mc.Config, mc.Reason) {
+			(cast(^Lock_Move)ctx).changes += 1
+			return mc.apply_user(c, .Codex, "fake-outer")
+		}
+		hook := Update_Hook{data = &s, call = proc(data: rawptr, step: Update_Step, _: cstring) {
+			if step != .Lock_Opened {return}
+			s := cast(^Lock_Move)data
+			move_lock_aside(s.t, s.home)
+		}}
+		_, got, _ := update_hooked(home, counted, &s, hook, context.temp_allocator)
+		testing.expect_value(t, got, Status.Unsafe)
+		testing.expect_value(t, s.changes, 0)
+		testing.expect_value(t, expect_bytes(t, file_path(home)), "format=noko-models-1\nrevision=1\nroute=codex\nuser=fake-a\n")
+	}
 }
 
 @(test)
 test_a_user_set_between_fetch_and_commit_is_kept :: proc(t: ^testing.T) {
-	home := fixture(t)
+	home, made := fixture(t)
+	if !made {return}
 	defer remove_tree(home)
 	// The fetch happened; before the commit the user sets a default.
 	listing := mc.Listing{source = .Codex_App_Server, at = 1, declared = "fake-d", models = {"fake-d"}}
@@ -298,12 +664,13 @@ test_a_user_set_between_fetch_and_commit_is_kept :: proc(t: ^testing.T) {
 	testing.expect(t, c.routes[.Codex].user == "fake-user" && c.routes[.Codex].fetched == "fake-d")
 
 	// A refused change publishes nothing, even when it returns a changed config.
-	before := bytes_of(file_path(home))
+	before := expect_bytes(t, file_path(home))
+	testing.expect(t, before != "")
 	refuse :: proc(ctx: rawptr, c: ^mc.Config) -> (mc.Config, mc.Reason) {
 		next, _ := mc.apply_user(c, .Codex, "fake-refused")
 		return next, .Exhausted
 	}
 	_, got, why = update(home, refuse, nil, context.temp_allocator)
 	testing.expect(t, got == .Refused && why == .Exhausted)
-	testing.expect_value(t, bytes_of(file_path(home)), before)
+	testing.expect_value(t, expect_bytes(t, file_path(home)), before)
 }
