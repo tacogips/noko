@@ -1,0 +1,1098 @@
+diff --git a/mise.toml b/mise.toml
+index 496e80b..c085d40 100644
+--- a/mise.toml
++++ b/mise.toml
+@@ -2351,7 +2351,10 @@ suite=tests/http_models
+ deps=.agents/skills/odin-package-design/scripts/deps.py
+ python -B "$deps" odin/publicturns --require odin/providertransport --require odin/httpturns --forbid odin/flowrun --forbid odin/aicli --forbid odin/cmd --forbid vendor/raven
+ python -B "$deps" odin/httpturns --forbid odin/providertransport --forbid odin/publicturns
+-python -B "$deps" odin/workflowhttp --require odin/flowrun --require odin/httpgrant --forbid odin/publicturns --forbid odin/providertransport --forbid odin/runhost --forbid odin/planhost --forbid odin/cmd --forbid vendor/raven
++python -B "$deps" odin/workflowhttp --require odin/flowrun --require odin/httpgrant --forbid odin/publicturns --forbid odin/providertransport --forbid odin/runhost --forbid odin/planhost/cli --forbid odin/cmd --forbid vendor/raven
++# The graph views that flowrun checks use the pure odin/planhost. Nothing else below it.
++test "$(python -B "$deps" odin/workflowhttp | grep '^odin/planhost')" = odin/planhost
++if grep -nE '^import .*planhost' odin/workflowhttp/*.odin; then exit 1; fi
+ python -B "$deps" odin/cmd/noko --require odin/publicturns --require odin/workflowhttp
+ python -B "$deps" odin/aicli/cmd --require odin/publicturns
+ for package in httpturns httpgrant modelargs providertransport publicturns workflowhttp; do
+@@ -2378,7 +2381,10 @@ python -B "$deps" odin/pkgregistry --require odin/pkgview --forbid odin/connecto
+ python -B "$deps" odin/pkgarchive --forbid odin/connectors --forbid odin/pkgregistry --forbid odin/cmd --forbid vendor
+ python -B "$deps" odin/connectors/registry --forbid odin/connectors/transport --forbid odin/connectors/github --forbid vendor --forbid odin/cmd
+ python -B "$deps" odin/connectors/github --require odin/connectors/transport --require odin/connectors/registry --require odin/pkgregistry --forbid odin/connectors/auth --forbid odin/pkgstore --forbid odin/pkgcli --forbid odin/cmd --forbid vendor/miko --forbid vendor/raven
+-python -B "$deps" odin/pkgstore/local --require odin/pkgregistry --require odin/pkgarchive --require odin/renameexcl --forbid odin/connectors --forbid odin/pkgcli --forbid odin/cmd
++python -B "$deps" odin/pkgstore/local --require odin/pkgregistry --require odin/pkgarchive --require odin/renameexcl --forbid odin/connectors/github --forbid odin/connectors/registry --forbid odin/connectors/auth --forbid odin/pkgcli --forbid odin/cmd
++# Download is a service that the caller passes in. Plugin steps bring the shared HTTPS transport, and no other connector.
++test "$(python -B "$deps" odin/pkgstore/local | grep '^odin/connectors' | tr '\n' ' ')" = "odin/connectors/secret odin/connectors/transport "
++if grep -nE '^import .*connectors' odin/pkgstore/local/*.odin; then exit 1; fi
+ python -B "$deps" odin/cmd/noko --require odin/connectors/github --require odin/pkgstore/local
+ for mode in $check_modes; do
+   mkdir "$d/$mode"
+@@ -3105,6 +3111,10 @@ for mode in $check_modes; do
+   out=$(odin test odin/storagecli -vet -vet-packages:storagecli,storage -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/storagecli-$mode" 2>&1) || { echo "$out"; exit 1; }
+   echo "$out"
+   echo "$out" | grep -Eq "Finished 23 tests"
++  # What these and the Apple tests compare of a descriptor's flags.
++  out=$(odin test odin/testfd -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/testfd-$mode" 2>&1) || { echo "$out"; exit 1; }
++  echo "$out"
++  echo "$out" | grep -Eq "Finished 2 tests"
+   status=0
+   out=$(odin test odin/cmd/noko-storage -vet -vet-packages:main,storage -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/noko-storage-test-$mode" 2>&1) || status=$?
+   echo "$out"
+diff --git a/odin/appscreens/fence/ask.qnt b/odin/appscreens/fence/ask.qnt
+index 1fddfec..5f2adc8 100644
+--- a/odin/appscreens/fence/ask.qnt
++++ b/odin/appscreens/fence/ask.qnt
+@@ -48,7 +48,7 @@ module ask {
+     moves' = 0, posting' = false,
+   }
+ 
+-  action select(i: int): bool = all {
++  action pick(i: int): bool = all {
+     not(posting), moves < 6,
+     selected' = i, moves' = moves + 1, ev' = none, post' = false,
+     a' = a, seen' = seen, list' = list, want' = want, read' = read, flight' = flight,
+@@ -135,7 +135,7 @@ module ask {
+     nondet i = oneOf(Set(0, 1, 2))
+     nondet t = oneOf(flight.map(f => f.ticket).union(Set(0)))
+     any {
+-      select(i), need, posted, hubFull, change, take, answer(t), load,
++      pick(i), need, posted, hubFull, change, take, answer(t), load,
+     }
+   }
+ 
+@@ -148,25 +148,25 @@ module ask {
+   }
+ 
+   run detail_run =
+-    init.then(select(1)).then(need).then(posted).then(answer(1)).then(load).then(take).then(need)
++    init.then(pick(1)).then(need).then(posted).then(answer(1)).then(load).then(take).then(need)
+       .expect(not(post) and posts == 1)
+ 
+   // Accepted, but the detail is not on screen yet: no second request.
+   run answered_waits_run =
+-    init.then(select(1)).then(need).then(posted).then(answer(1)).then(need)
++    init.then(pick(1)).then(need).then(posted).then(answer(1)).then(need)
+       .expect(not(post))
+ 
+   // The list changed while the request was open; the refusal asks again.
+   run stale_run =
+-    init.then(select(1)).then(need).then(posted).then(change).then(answer(1)).then(need)
++    init.then(pick(1)).then(need).then(posted).then(change).then(answer(1)).then(need)
+       .expect(post and ev.key == 21 and refusals == 1)
+ 
+   run back_and_forth_run =
+-    init.then(select(1)).then(need).then(posted).then(select(2)).then(need).expect(not(post))
+-      .then(answer(1)).then(need).then(posted).then(select(1)).then(answer(2)).then(need).then(posted)
++    init.then(pick(1)).then(need).then(posted).then(pick(2)).then(need).expect(not(post))
++      .then(answer(1)).then(need).then(posted).then(pick(1)).then(answer(2)).then(need).then(posted)
+       .expect(posts == 3 and posts <= moves)
+ 
+   run full_hub_run =
+-    init.then(select(1)).then(need).then(hubFull).then(need).expect(post)
++    init.then(pick(1)).then(need).then(hubFull).then(need).expect(post)
+       .then(posted).expect(posts == 1)
+ }
+diff --git a/odin/cache/admission_darwin.odin b/odin/cache/admission_darwin.odin
+index abf5fa0..d3c30c2 100644
+--- a/odin/cache/admission_darwin.odin
++++ b/odin/cache/admission_darwin.odin
+@@ -839,10 +839,15 @@ open_conn :: proc(store: Store, id: string, existing_only: bool, expected: Maybe
+ 	if mode != "delete" {
+ 		return conn, .Foreign_Database
+ 	}
+-	settings := [?]cstring{"PRAGMA trusted_schema=OFF", "PRAGMA secure_delete=ON", "PRAGMA auto_vacuum=FULL", "PRAGMA synchronous=FULL", "PRAGMA fullfsync=ON"}
++	settings := [?]cstring{"PRAGMA trusted_schema=OFF", "PRAGMA secure_delete=ON", "PRAGMA synchronous=FULL", "PRAGMA fullfsync=ON"}
+ 	for sql in settings {
+ 		_ = execute(conn.db, sql) or_return
+ 	}
++	// The mode is stored in the file, and setting it is a write even when it does
++	// not change. A store that already has it opens beside a reader.
++	if (query_int(conn.db, "PRAGMA auto_vacuum") or_return) != AUTO_VACUUM_FULL {
++		_ = execute(conn.db, "PRAGMA auto_vacuum=FULL") or_return
++	}
+ 	_ = execute(conn.db, "BEGIN IMMEDIATE") or_return
+ 	conn.in_txn = true
+ 	path_bound(dir, full, leaf, main.identity) or_return
+@@ -880,3 +885,6 @@ publish :: proc(store: Store, conn: ^Conn, arena: ^Arena, err: Error) -> Error {
+ 	conn.in_txn = false
+ 	return err
+ }
++
++@(private)
++AUTO_VACUUM_FULL :: 1
+diff --git a/odin/cmd/noko-storage/mapping_test.odin b/odin/cmd/noko-storage/mapping_test.odin
+index 74802fa..53c4377 100644
+--- a/odin/cmd/noko-storage/mapping_test.odin
++++ b/odin/cmd/noko-storage/mapping_test.odin
+@@ -173,8 +173,8 @@ worker_deadlines_expire_by_budget :: proc(t: ^testing.T) {
+ 	testing.expect(t, !deadline_expired(live_deadline()))
+ }
+ 
+-// Refuses every request while one of the first `refuse` reply frames is being built. A
+-// frame starts with the 256 byte reservation that the encoder makes before it writes.
++// Refuses the buffers of the first `refuse` reply frames. The worker builds nothing else
++// with this allocator, and the encoder asks once for each frame, with its exact size.
+ Refusing_Frames :: struct {
+ 	backing: runtime.Allocator,
+ 	refuse:  int,
+@@ -192,10 +192,8 @@ refusing_frames_proc :: proc(
+ 	s := cast(^Refusing_Frames)data
+ 	#partial switch mode {
+ 	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+-		if size == 256 {
+-			s.frames += 1
+-		}
+-		if s.frames > 0 && s.frames <= s.refuse {
++		s.frames += 1
++		if s.frames <= s.refuse {
+ 			return nil, .Out_Of_Memory
+ 		}
+ 	}
+diff --git a/odin/cmd/noko/documents_host_darwin_test.odin b/odin/cmd/noko/documents_host_darwin_test.odin
+index 45e81e6..27d325e 100644
+--- a/odin/cmd/noko/documents_host_darwin_test.odin
++++ b/odin/cmd/noko/documents_host_darwin_test.odin
+@@ -1523,12 +1523,16 @@ discovery_failures_stop_at_the_entry :: proc(t: ^testing.T) {
+ 		testing.expect_value(t, len(d.host.sources), 1 if i == 0 else 2)
+ 		testing.expect(t, saw(d, .Open, "nested"))
+ 	}
+-	// The leaf copy is the last request before the parent is held.
++	// The leaf copy is the last request before the parent is held. The walk closes
++	// its own directory when that copy fails, so no parent is ever handed over.
+ 	leaf_at := count_at(clean, .Acquired, "")
++	held := open_descriptors()
+ 	leaf := discover_with(t, arguments, leaf_at, a)
++	testing.expect(t, open_descriptors() == held, "the walk left a descriptor")
+ 	expect_stopped(t, leaf, clean, leaf_at)
+ 	testing.expect_value(t, len(leaf.host.sources), 0)
+-	testing.expect_value(t, leaf.record.acquired, 1)
++	testing.expect_value(t, leaf.record.acquired, 0)
++	testing.expect_value(t, leaf.record.released, 0)
+ 	testing.expect(t, !saw(leaf, .Lookup, "direct") && !saw(leaf, .Lookup, ""))
+ 
+ 	// A refusal whose text cannot be built is still a failure.
+diff --git a/odin/cmd/noko/events_emit_serve_darwin_test.odin b/odin/cmd/noko/events_emit_serve_darwin_test.odin
+index 8af50c2..9b13770 100644
+--- a/odin/cmd/noko/events_emit_serve_darwin_test.odin
++++ b/odin/cmd/noko/events_emit_serve_darwin_test.odin
+@@ -487,7 +487,7 @@ ees_box_emit_body :: proc(box: ^Ees_Box, event, body: string) -> (done: Ees_Done
+ 	defer virtual.arena_destroy(&arena)
+ 	guard: Ees_Guard
+ 	allocator := ees_guard_init(&guard, virtual.arena_allocator(&arena))
+-	events, parsed := evs.parse(transmute([]u8)body, allocator, evs.MAX_RECEIPT_NODES)
++	events, parsed := evs.parse(transmute([]u8)body, allocator, max_nodes = evs.MAX_RECEIPT_NODES)
+ 	if !parsed {
+ 		return .Memory, false
+ 	}
+diff --git a/odin/cmd/noko/service_serve.odin b/odin/cmd/noko/service_serve.odin
+index 27f1105..dd201c3 100644
+--- a/odin/cmd/noko/service_serve.odin
++++ b/odin/cmd/noko/service_serve.odin
+@@ -26,7 +26,7 @@ SERVICE_RESERVED := [?]string {
+ 	"ai", "apple", "auth", "board", "cache", "calendar", "call-step", "config", "connector", "doctor", "document", "drone",
+ 	"environment", "events", "gc", "gdocs", "gmail", "google", "gql", "graphql", "help", "hook", "instance", "knowledge",
+ 	"loop",
+-	"memory", "mesh", "model", "node", "package", "pdf", "plugin", "provider", "quota", "research",
++	"memory", "mesh", "model", "node", "notion", "package", "pdf", "plugin", "provider", "quota", "research",
+ 	"routine", "rrun", "run", "sandbox", "search", "search-index", "send", "serve", "service", "session",
+ 	"setup", "specialist", "storage", "task", "topic", "tui", "version", "voice", "web", "work", "worker",
+ 	"workflow", "workflow-call",
+diff --git a/odin/connectors/apple/output_darwin_test.odin b/odin/connectors/apple/output_darwin_test.odin
+index 8f86888..f735403 100644
+--- a/odin/connectors/apple/output_darwin_test.odin
++++ b/odin/connectors/apple/output_darwin_test.odin
+@@ -11,6 +11,7 @@ import "core:os"
+ import "core:sys/posix"
+ import "core:testing"
+ import "core:time"
++import "../../testfd"
+ 
+ @(private)
+ stream_cases :: proc(t: ^testing.T) {
+@@ -97,7 +98,7 @@ drained :: proc(s: Sink, into: []u8) -> string {
+ // The flags of a borrowed write end: status flags and the signal of a closed pipe.
+ @(private = "file")
+ borrowed :: proc(fd: posix.FD) -> [2]c.int {
+-	return {posix.fcntl(fd, .GETFL), posix.fcntl(fd, F_GETNOSIGPIPE)}
++	return {testfd.status_flags(fd), posix.fcntl(fd, F_GETNOSIGPIPE)}
+ }
+ 
+ // The calls of one write or fill, by what they are for.
+diff --git a/odin/connectors/gmailwrite/proofs/Upload.lean b/odin/connectors/gmailwrite/proofs/Upload.lean
+index 149a4e5..3a66714 100644
+--- a/odin/connectors/gmailwrite/proofs/Upload.lean
++++ b/odin/connectors/gmailwrite/proofs/Upload.lean
+@@ -155,13 +155,13 @@ theorem run_refused_certain (es : List Event) :
+         · rfl
+         · rw [unsure_latched s e hb] at hn
+           exact Bool.noConfusion hn
+-      · rw [if_pos hc]
++      · rw [ite_eq_left hc]
+         simp only [List.mem_cons, not_or]
+         exact ⟨not_lost hn, hm⟩
+     · rename_i hc
+       obtain ⟨hs, hn⟩ := refused_is_certain s e h
+       refine ⟨hs, ?_⟩
+-      rw [if_neg hc]
++      rw [ite_eq_right hc]
+       simp only [List.mem_singleton]
+       exact not_lost hn
+ 
+diff --git a/odin/connectors/gmailwrite/receipt_darwin_test.odin b/odin/connectors/gmailwrite/receipt_darwin_test.odin
+index 1a26450..f62d38f 100644
+--- a/odin/connectors/gmailwrite/receipt_darwin_test.odin
++++ b/odin/connectors/gmailwrite/receipt_darwin_test.odin
+@@ -309,7 +309,7 @@ check_refused_forwards :: proc(t: ^testing.T) {
+ 		scan := Flat_Refusal{backing = context.allocator, size = row.refuse}
+ 		r: Result
+ 		{
+-			if row.refuse > 0 {context.allocator = {flat_refusal, &scan}}
++			context.allocator = row.refuse > 0 ? {flat_refusal, &scan} : context.allocator
+ 			r = project_original(&env, &p, transmute([]u8)body, {kept, &keep})
+ 		}
+ 		testing.expectf(t, r.st == row.want, "%s: %v", row.name, r.st)
+diff --git a/odin/connectors/google/flow.odin b/odin/connectors/google/flow.odin
+index 45c6b05..12620af 100644
+--- a/odin/connectors/google/flow.odin
++++ b/odin/connectors/google/flow.odin
+@@ -338,5 +338,5 @@ may_replace :: proc(seen, now: Seen) -> bool {
+ 	if !auth.same_sign_in({seen.state, seen.generation, seen.login}, {now.state, now.generation, now.login}) {return false}
+ 	if seen.state == now.state && seen.generation == now.generation {return true}
+ 	held :: proc(s: auth.State) -> bool {return s == .Active || s == .Rejected}
+-	return held(seen.state) && held(now.state) && seen.scopes == now.scopes
++	return held(seen.state) && held(now.state) && now.generation > seen.generation && seen.scopes == now.scopes
+ }
+diff --git a/odin/connectors/google/signin.qnt b/odin/connectors/google/signin.qnt
+index 33f16de..328a2da 100644
+--- a/odin/connectors/google/signin.qnt
++++ b/odin/connectors/google/signin.qnt
+@@ -68,7 +68,7 @@ module signin {
+       seen.login != 0, seen.login == now.login,
+       or {
+         and { now.state == seen.state, now.gen == seen.gen },
+-        and { held(seen), held(now), now.scopes == seen.scopes },
++        and { held(seen), held(now), now.gen > seen.gen, now.scopes == seen.scopes },
+       },
+     }
+ 
+diff --git a/odin/gitstep/git_step.qnt b/odin/gitstep/git_step.qnt
+index 282591c..8342bab 100644
+--- a/odin/gitstep/git_step.qnt
++++ b/odin/gitstep/git_step.qnt
+@@ -163,8 +163,8 @@ module git_step {
+ 
+   action user_commits = all {
+     s.tip != 3, s.tip != 4,
+-    val next = if (s.tip == 0) 4 else 3
+-    emit({...s, tip:next, inBranch:s.inBranch.union(Set(next))}, silent)
++    val fresh = if (s.tip == 0) 4 else 3
++    emit({...s, tip:fresh, inBranch:s.inBranch.union(Set(fresh))}, silent)
+   }
+   action user_switches = all {
+     not(s.switched), s.phase != "end",
+diff --git a/odin/nodecatalog/local/load_darwin.odin b/odin/nodecatalog/local/load_darwin.odin
+index 5a50cd2..4156f14 100644
+--- a/odin/nodecatalog/local/load_darwin.odin
++++ b/odin/nodecatalog/local/load_darwin.odin
+@@ -40,11 +40,12 @@ load_through :: proc(c: ^nc.Collector, request: nc.Request, roots: Roots, alloca
+ 		return nc.fail(c, .Out_Of_Memory)
+ 	}
+ 	defer virtual.arena_destroy(&arena)
+-	context.allocator = virtual.arena_allocator(&arena)
+-	if front.wrap != nil {
+-		context.allocator = front.wrap(front.ctx, context.allocator)
+-	}
+-	context.temp_allocator = context.allocator
++	// An assignment to context inside a block ends with the block, so the choice
++	// is made first and assigned in the scope of the whole procedure.
++	memory := virtual.arena_allocator(&arena)
++	if front.wrap != nil {memory = front.wrap(front.ctx, memory)}
++	context.allocator = memory
++	context.temp_allocator = memory
+ 	if !nc.add_builtins(c) {
+ 		return false
+ 	}
+diff --git a/odin/pdfwrite/proofs/Write.lean b/odin/pdfwrite/proofs/Write.lean
+index 917485e..89bc916 100644
+--- a/odin/pdfwrite/proofs/Write.lean
++++ b/odin/pdfwrite/proofs/Write.lean
+@@ -41,14 +41,14 @@ theorem schedule_conserves (r c r' : Nat) (h : schedule r c = some r') : r' + c
+ 
+ theorem schedule_exact (r : Nat) : schedule r r = some 0 := by
+   unfold schedule
+-  rw [if_pos (Nat.le_refl r), Nat.sub_self]
++  rw [ite_eq_left (Nat.le_refl r), Nat.sub_self]
+ 
+ theorem schedule_over (r : Nat) : schedule r (r + 1) = none := by
+   unfold schedule
+-  rw [if_neg (by omega)]
++  rw [ite_eq_right (by omega)]
+ 
+ -- `charge` in limits.odin: the probe, form, key and hop counters of one
+--- command admit work by subtraction, before it runs.
++-- command allow work by subtraction, before it runs.
+ def charge (cap used n : Nat) : Option Nat :=
+   if used ≤ cap ∧ n ≤ cap - used then some (used + n) else none
+ 
+@@ -62,13 +62,13 @@ theorem charge_conserves (cap used n used' : Nat) (h : charge cap used n = some
+ 
+ theorem charge_exact (cap used : Nat) (h : used ≤ cap) : charge cap used (cap - used) = some cap := by
+   unfold charge
+-  rw [if_pos ⟨h, Nat.le_refl _⟩]
++  rw [ite_eq_left ⟨h, Nat.le_refl _⟩]
+   congr 1
+   omega
+ 
+-theorem charge_over (cap used : Nat) (h : used ≤ cap) : charge cap used (cap - used + 1) = none := by
++theorem charge_over (cap used : Nat) (_h : used ≤ cap) : charge cap used (cap - used + 1) = none := by
+   unfold charge
+-  rw [if_neg (by omega)]
++  rw [ite_eq_right (by omega)]
+ 
+ -- One search of `charge_scan` in subset.odin costs its pairs and one.
+ def scanCost (pairs : Nat) : Nat := pairs + 1
+@@ -76,14 +76,14 @@ def scanCost (pairs : Nat) : Nat := pairs + 1
+ theorem scan_admitted_exact (cap pairs : Nat) (h : scanCost pairs ≤ cap) :
+     charge cap (cap - scanCost pairs) (scanCost pairs) = some cap := by
+   unfold charge
+-  rw [if_pos ⟨Nat.sub_le _ _, by omega⟩]
++  rw [ite_eq_left ⟨Nat.sub_le _ _, by omega⟩]
+   congr 1
+   omega
+ 
+ theorem scan_refused_one_short (cap pairs : Nat) (h : scanCost pairs ≤ cap) :
+     charge cap (cap - scanCost pairs + 1) (scanCost pairs) = none := by
+   unfold charge
+-  rw [if_neg (by unfold scanCost at *; omega)]
++  rw [ite_eq_right (by unfold scanCost at *; omega)]
+ 
+ -- The member spans of `open_object_stream` in source.odin: offsets increase
+ -- and stay below the body length, and each span ends at the next offset.
+diff --git a/odin/pdfwrite/tests/check.py b/odin/pdfwrite/tests/check.py
+index 32e93ea..0f51733 100644
+--- a/odin/pdfwrite/tests/check.py
++++ b/odin/pdfwrite/tests/check.py
+@@ -380,6 +380,7 @@ def rotations(path):
+     return [page["rotation"] for page in doc.get("pages", [])]
+ 
+ 
++UNSUPPORTED = b"noko: error: the PDF uses an unsupported feature (unsupported-content)\n"
+ A = [("A-1", 200, 300), ("A-2", 210, 310), ("A-3", 220, 320)]
+ B = [("B-1", 400, 500), ("B-2", 410, 510)]
+ 
+@@ -396,7 +397,17 @@ def pages_section():
+     result = succeed("merge", "merge", a, b, "--output", out)
+     check(result.get("operation") == "merge" and result.get("outputs") == [str(out)], f"merge line {result}")
+     check(texts(out) == ["A-1", "A-2", "A-3", "B-1", "B-2"], "merge order")
+-    succeed("validate merged", "validate", out)
++    # The strict reader takes no fonts, so it refuses this output as it refuses
++    # the inputs, and accepts the merge of pages that it does know.
++    for path in (a, out):
++        proc = run("validate", path)
++        check((proc.returncode, proc.stdout, proc.stderr) == (4, b"", UNSUPPORTED), f"validate text {path.name}: {proc}")
++    blank_a = area.put("blank-a.pdf", oracle.document(A, blank=True))
++    blank_b = area.put("blank-b.pdf", oracle.document(B, blank=True))
++    plain = area.out / "plain.pdf"
++    succeed("merge blank", "merge", blank_a, blank_b, "--output", plain)
++    check(succeed("validate merged", "validate", plain) ==
++          {"schema": "noko.pdf.validate/1", "valid": True, "findings": [], "pageCount": 5}, "strict reading of the merge")
+ 
+     cases = [
+         ("extract", ["extract-pages", a, "--pages", "3,1"], ["A-3", "A-1"]),
+diff --git a/odin/pdfwrite/tests/oracle.py b/odin/pdfwrite/tests/oracle.py
+index 0386409..8c9faeb 100644
+--- a/odin/pdfwrite/tests/oracle.py
++++ b/odin/pdfwrite/tests/oracle.py
+@@ -216,10 +216,12 @@ def _hex(data):
+ # --- documents --------------------------------------------------------------------------------
+ 
+ 
+-def document(pages, title=None, outline=False, handler=None, file_id=bytes(range(16))):
++def document(pages, title=None, outline=False, handler=None, file_id=bytes(range(16)), blank=False):
+     """pages: a list of (mark, width, height). Each page shows its mark in
+     Helvetica. outline adds one top level bookmark per page. With a handler
+-    every string and stream outside the encryption dictionary is encrypted."""
++    every string and stream outside the encryption dictionary is encrypted.
++    blank leaves the text and its font out, which is all that the strict
++    `pdf validate` refuses in such a document."""
+     count = len(pages)
+     font = 3
+     first_page = 4
+@@ -242,12 +244,16 @@ def document(pages, title=None, outline=False, handler=None, file_id=bytes(range
+     objects[1] = catalog + b" >>"
+     kids = b" ".join(b"%d 0 R" % (first_page + i) for i in range(count))
+     objects[2] = b"<< /Type /Pages /Kids [" + kids + b"] /Count %d >>" % count
+-    objects[font] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
++    if not blank:
++        objects[font] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+     for i, (mark, width, height) in enumerate(pages):
+         objects[first_page + i] = (
+             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Contents %d 0 R "
+             b"/Resources << /Font << /F1 %d 0 R >> >> >>" % (width, height, first_content + i, font))
+         data = b"BT /F1 24 Tf 20 40 Td (%s) Tj ET" % mark.encode("ascii")
++        if blank:
++            objects[first_page + i] = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] >>" % (width, height)
++            continue
+         if handler:
+             data = handler.encrypt(first_content + i, data)
+         objects[first_content + i] = b"<< /Length %d >>\nstream\n" % len(data) + data + b"\nendstream"
+diff --git a/odin/pkgstore/local/faults_darwin_test.odin b/odin/pkgstore/local/faults_darwin_test.odin
+index 409dad8..79802b7 100644
+--- a/odin/pkgstore/local/faults_darwin_test.odin
++++ b/odin/pkgstore/local/faults_darwin_test.odin
+@@ -95,6 +95,10 @@ fixture :: proc(t: ^testing.T) -> (f: ^Fixture) {
+ 
+ @(private)
+ fixture_destroy :: proc(f: ^Fixture) {
++	// A deferred call runs with the context of its defer statement, which can still
++	// be the runner's. What the removal lists belongs to the fixture.
++	context.allocator = vmem.arena_allocator(&f.arena)
++	context.temp_allocator = context.allocator
+ 	work_destroy(&f.setup)
+ 	vmem.arena_destroy(&f.arena)
+ 	free(f, runtime.heap_allocator())
+diff --git a/odin/pluginexec/local/config_darwin.odin b/odin/pluginexec/local/config_darwin.odin
+index 1085939..c10ca9a 100644
+--- a/odin/pluginexec/local/config_darwin.odin
++++ b/odin/pluginexec/local/config_darwin.odin
+@@ -102,7 +102,11 @@ project_enrolls_catalog :: proc(env: Env, work: string) -> (declared, ok: bool)
+ // then is config complete: a lost allocation is a problem, never a default.
+ @(private)
+ load_config :: proc(env: Env, work: string) -> (config: Config, problem: string) {
+-	if env.fault != nil && env.fault.config_memory.procedure != nil {context.allocator = env.fault.config_memory}
++	// An assignment to context inside a block ends with the block, so the choice
++	// is made first and assigned in the scope of the whole procedure.
++	memory := context.allocator
++	if env.fault != nil && env.fault.config_memory.procedure != nil {memory = env.fault.config_memory}
++	context.allocator = memory
+ 	roots := policy_store.Roots{config_base(env), work, env.home}
+ 	text, err := policy_store.show(roots, context.allocator)
+ 	if err != .None {return config, policy_store.error_text(err)}
+diff --git a/odin/providertransport/launch_darwin_test.odin b/odin/providertransport/launch_darwin_test.odin
+index e139c6c..34bcc62 100644
+--- a/odin/providertransport/launch_darwin_test.odin
++++ b/odin/providertransport/launch_darwin_test.odin
+@@ -1242,7 +1242,7 @@ run_race :: proc(slot: ^Trust_Slot, fx: ^Fx, refuse_thread, refuse_open: int, st
+ 	m: Meet
+ 	for i in 0 ..< RACERS {
+ 		old := context.allocator
+-		if refuse_thread == i + 1 { context.allocator = REFUSING }
++		context.allocator = refuse_thread == i + 1 ? REFUSING : old
+ 		// lifetime: slot and fx are the caller's, m and racers[i] are this frame's. All are
+ 		// used only until the join below.
+ 		threads[i] = thread.create_and_start_with_poly_data(Racer_Job{slot = slot, fx = fx, meet = &m, out = &racers[i], refuse = refuse_open == i + 1, stop_on_spawn = stop_on_spawn}, race)
+@@ -1430,7 +1430,7 @@ run_drainers :: proc(slot: ^Trust_Slot, refuse_thread: int) -> (ok: [2]bool, set
+ 	set_up = true
+ 	for i in 0 ..< len(threads) {
+ 		old := context.allocator
+-		if refuse_thread == i + 1 { context.allocator = REFUSING }
++		context.allocator = refuse_thread == i + 1 ? REFUSING : old
+ 		// lifetime: slot is the caller's, m and ok are this frame's, joined below.
+ 		threads[i] = thread.create_and_start_with_poly_data(Drainer_Job{slot = slot, meet = &m, ok = &ok[i]}, drain_together)
+ 		context.allocator = old
+diff --git a/odin/runstate/dynamic_wave.qnt b/odin/runstate/dynamic_wave.qnt
+index 15592cb..d7b5a92 100644
+--- a/odin/runstate/dynamic_wave.qnt
++++ b/odin/runstate/dynamic_wave.qnt
+@@ -28,7 +28,7 @@ module dynamic_wave {
+   var status: str
+   var inp: Input
+ 
+-  pure def input(op:str, item:int): Input = {op:op, item:item, cancel:false, items:0, conc:0, limit:0}
++  pure def input(op:str, which:int): Input = {op:op, item:which, cancel:false, items:0, conc:0, limit:0}
+ 
+   action emit(s:State, st:str, i:Input): bool = all { cur' = s, status' = st, inp' = i }
+   action note(st:str, op:str): bool = emit(cur, st, input(op, 0))
+diff --git a/odin/specialist/matrix.qnt b/odin/specialist/matrix.qnt
+index 6bd9740..53e068a 100644
+--- a/odin/specialist/matrix.qnt
++++ b/odin/specialist/matrix.qnt
+@@ -48,9 +48,9 @@ module specialist_matrix {
+     hasNow == hadThen and (not(hasNow) or equal)
+ 
+   // Runs every event in (from, to] that has no job yet.
+-  pure def ranUpTo(runs: int -> int, from: int, to: int): int -> int =
++  pure def ranUpTo(runs: int -> int, from: int, until: int): int -> int =
+     EVENTS.fold(runs, (acc, e) =>
+-      if (e > from and e <= to and acc.get(e) == 0) acc.set(e, 1) else acc)
++      if (e > from and e <= until and acc.get(e) == 0) acc.set(e, 1) else acc)
+ 
+   pure def arrived(x: State): State =
+     { ...prepared(x, "arrive", "", false), events: x.events + 1 }
+@@ -60,9 +60,9 @@ module specialist_matrix {
+       fetched: { open: true, old: x.position, new: x.events } }
+ 
+   // The first page stores the position only. Old messages start no job.
+-  pure def applied(x: State, from: int, to: int): State =
+-    if (from < 0) { ...x, start: to, position: to }
+-    else { ...x, runs: ranUpTo(x.runs, from, to), position: to }
++  pure def applied(x: State, from: int, until: int): State =
++    if (from < 0) { ...x, start: until, position: until }
++    else { ...x, runs: ranUpTo(x.runs, from, until), position: until }
+ 
+   pure def accepted(x: State): State =
+     val f = x.fetched
+@@ -121,13 +121,13 @@ module specialist_matrix {
+     val base = prepared(x, "settle", outcome, posts)
+     val send = x.send
+     val age = if (send.expired) WINDOW_S else 0
+-    val next = nextState(outcome, age, send.latched)
+-    { ...base, outcome: next.state, unknown: x.unknown or outcome == "Unknown",
+-      send: { ...send, state: next.state, stale: false, crashed: false,
++    val after = nextState(outcome, age, send.latched)
++    { ...base, outcome: after.state, unknown: x.unknown or outcome == "Unknown",
++      send: { ...send, state: after.state, stale: false, crashed: false,
+         posted: if (posts) send.posted.union(Set(TXN)) else send.posted,
+-        first: next.keep,
+-        latched: if (next.keep) send.latched else false,
+-        expired: if (next.keep) send.expired else false } }
++        first: after.keep,
++        latched: if (after.keep) send.latched else false,
++        expired: if (after.keep) send.expired else false } }
+ 
+   // A superseded attempt reports late. matrix_settle_admit refuses it, and only
+   // its effect at the server remains.
+diff --git a/odin/storagecli/sys_darwin_test.odin b/odin/storagecli/sys_darwin_test.odin
+index cb1872e..84c0284 100644
+--- a/odin/storagecli/sys_darwin_test.odin
++++ b/odin/storagecli/sys_darwin_test.odin
+@@ -10,6 +10,7 @@ import "core:sys/posix"
+ import "core:testing"
+ import "core:time"
+ import storage "../storage"
++import "../testfd"
+ 
+ @(private = "file")
+ Answer :: struct {
+@@ -184,7 +185,7 @@ delivery_is_bounded_and_restores_flags :: proc(t: ^testing.T) {
+ 	}
+ 	defer posix.close(ends[0])
+ 	defer posix.close(ends[1])
+-	flags := posix.fcntl(ends[1], .GETFL)
++	flags := testfd.status_flags(ends[1])
+ 	text := "hello, world"
+ 	data := transmute([]u8)text
+ 
+@@ -212,7 +213,7 @@ delivery_is_bounded_and_restores_flags :: proc(t: ^testing.T) {
+ 		testing.expectf(t, got == row.want, "%s: %v", row.name, got)
+ 		testing.expectf(t, string(d.got[:d.n]) == row.got, "%s: wrote %q", row.name, string(d.got[:d.n]))
+ 		testing.expectf(t, row.waits < 0 ? d.waits > 0 : d.waits == row.waits, "%s: %d waits", row.name, d.waits)
+-		testing.expectf(t, posix.fcntl(ends[1], .GETFL) == flags, "%s: flags changed", row.name)
++		testing.expectf(t, testfd.status_flags(ends[1]) == flags, "%s: flags changed", row.name)
+ 	}
+ 
+ 	restoration_and_protection_are_checked(t, ends[1], data)
+@@ -226,14 +227,14 @@ delivery_is_bounded_and_restores_flags :: proc(t: ^testing.T) {
+ 	for posix.write(ends[1], &filler[0], 1) > 0 {}
+ 	testing.expect(t, posix.fcntl(ends[1], .SETFL, flags) >= 0, "blocking again")
+ 	testing.expect_value(t, deliver(ends[1], data, deadline_after(50 * time.Millisecond), false), Io.Timeout)
+-	testing.expect(t, posix.fcntl(ends[1], .GETFL) == flags, "flags after a timeout")
++	testing.expect(t, testfd.status_flags(ends[1]) == flags, "flags after a timeout")
+ }
+ 
+ // An interrupted restoration is repeated a bounded number of times, a failed one
+ // is never a success, and without signal protection nothing changes.
+ @(private = "file")
+ restoration_and_protection_are_checked :: proc(t: ^testing.T, fd: posix.FD, data: []u8) {
+-	before := posix.fcntl(fd, .GETFL)
++	before := testfd.status_flags(fd)
+ 	handlers := [3]uintptr{disposition(.SIGPIPE), disposition(.SIGINT), disposition(.SIGTERM)}
+ 	interrupted := [RESTORE_TRIES]posix.Errno{}
+ 	for &e in interrupted {
+@@ -269,7 +270,7 @@ restoration_and_protection_are_checked :: proc(t: ^testing.T, fd: posix.FD, data
+ 			got := deliver(fd, data, deadline_after(time.Minute), true, delivering_ops(&d))
+ 			testing.expectf(t, got == row.want, "%s: %v", row.name, got)
+ 			testing.expectf(t, d.restores == row.restores, "%s: %d restores", row.name, d.restores)
+-			testing.expectf(t, (posix.fcntl(fd, .GETFL) == (row.restored ? flags : flags | O_NONBLOCK)), "%s: flags", row.name)
++			testing.expectf(t, (testfd.status_flags(fd) == (row.restored ? flags : flags | O_NONBLOCK)), "%s: flags", row.name)
+ 			testing.expectf(t, d.sig_calls == 6, "%s: %d disposition calls", row.name, d.sig_calls)
+ 		}
+ 	}
+@@ -285,7 +286,7 @@ restoration_and_protection_are_checked :: proc(t: ^testing.T, fd: posix.FD, data
+ 			testing.expect_value(t, d.sig_log[refused + i], d.sig_log[refused - 2 - i])
+ 		}
+ 	}
+-	testing.expect(t, posix.fcntl(fd, .GETFL) == before, "flags after refusals")
++	testing.expect(t, testfd.status_flags(fd) == before, "flags after refusals")
+ 	after := [3]uintptr{disposition(.SIGPIPE), disposition(.SIGINT), disposition(.SIGTERM)}
+ 	testing.expect_value(t, after, handlers)
+ }
+diff --git a/odin/testfd/testfd_darwin.odin b/odin/testfd/testfd_darwin.odin
+new file mode 100644
+index 0000000..f1390f8
+--- /dev/null
++++ b/odin/testfd/testfd_darwin.odin
+@@ -0,0 +1,23 @@
++#+build darwin
++// Package testfd reads what a test may compare of a borrowed descriptor.
++package testfd
++
++import "core:c"
++import "core:sys/posix"
++
++// The access mode, and the status flags that F_SETFL can change on Darwin:
++// O_NONBLOCK, O_APPEND, O_ASYNC, O_SYNC and O_DSYNC.
++@(private)
++ACCESS_MODE :: c.int(0x3)
++@(private)
++SETTABLE :: c.int(0x4 | 0x8 | 0x40 | 0x80 | 0x400000)
++
++// The status flags of fd that its owner chose. XNU also reports bits of its own
++// there, such as 0x10000 once the descriptor carried bytes. No caller can set or
++// clear those, so they say nothing about a restore. -1 when the read fails, which
++// equals no descriptor's flags.
++status_flags :: proc(fd: posix.FD) -> c.int {
++	flags := posix.fcntl(fd, .GETFL)
++	if flags < 0 {return -1}
++	return flags & (ACCESS_MODE | SETTABLE)
++}
+diff --git a/odin/testfd/testfd_darwin_test.odin b/odin/testfd/testfd_darwin_test.odin
+new file mode 100644
+index 0000000..bab72ad
+--- /dev/null
++++ b/odin/testfd/testfd_darwin_test.odin
+@@ -0,0 +1,34 @@
++#+build darwin
++#+test
++package testfd
++
++import "core:c"
++import "core:sys/posix"
++import "core:testing"
++
++@(test)
++a_write_changes_nothing_and_each_settable_flag_shows :: proc(t: ^testing.T) {
++	ends: [2]posix.FD
++	if !testing.expect(t, posix.pipe(&ends) == .OK, "pipe") {return}
++	defer posix.close(ends[0])
++	defer posix.close(ends[1])
++	// A read end is O_RDONLY 0 and a write end O_WRONLY 1.
++	testing.expect_value(t, status_flags(ends[0]), 0)
++	testing.expect_value(t, status_flags(ends[1]), 1)
++	raw := posix.fcntl(ends[1], .GETFL)
++	one := [1]u8{'x'}
++	testing.expect_value(t, posix.write(ends[1], raw_data(one[:]), 1), 1)
++	// The kernel's own mark is there, or this test proves nothing.
++	testing.expect_value(t, posix.fcntl(ends[1], .GETFL), raw | 0x10000)
++	testing.expect_value(t, status_flags(ends[1]), 1)
++	// O_NONBLOCK, O_APPEND, both, and none again.
++	for flag in ([?]c.int{0x4, 0x8, 0xc, 0}) {
++		testing.expect(t, posix.fcntl(ends[1], .SETFL, 1 | flag) >= 0, "set")
++		testing.expect_value(t, status_flags(ends[1]), 1 | flag)
++	}
++}
++
++@(test)
++a_closed_descriptor_has_no_flags :: proc(t: ^testing.T) {
++	testing.expect_value(t, status_flags(-1), -1)
++}
+diff --git a/odin/voice/model.qnt b/odin/voice/model.qnt
+index 4f9f861..ffe80f6 100644
+--- a/odin/voice/model.qnt
++++ b/odin/voice/model.qnt
+@@ -122,19 +122,19 @@ module model {
+     else if (i.op == "push" or i.op == "tail") {
+       if (mixed(s, i.arg)) { s:s, st:"Unsupported" }
+       else {
+-        val next = pushed(s, i.arg, if (i.op == "push") 2 else 1)
+-        { s:next, st: if (next.failed) "Failed" else "Ok" }
++        val after = pushed(s, i.arg, if (i.op == "push") 2 else 1)
++        { s:after, st: if (after.failed) "Failed" else "Ok" }
+       }
+     }
+     else if (i.op == "flush") {
+-      val next = flushed(s)
+-      { s:next, st: if (next.failed) "Failed" else "Ok" }
++      val after = flushed(s)
++      { s:after, st: if (after.failed) "Failed" else "Ok" }
+     }
+     else if (i.op == "refuse") { s:{ ...s, refuse:true }, st:"Ok" }
+     else if (i.op == "stop") {
+       // Reasons 0 (clean end) and 1 (cancelled) flush. Failures discard.
+-      val next = if (i.arg <= 1) flushed(s) else s
+-      { s:clear(next), st: if (next.failed) "Failed" else if (i.arg <= 1) "Flushed" else "Discarded" }
++      val after = if (i.arg <= 1) flushed(s) else s
++      { s:clear(after), st: if (after.failed) "Failed" else if (i.arg <= 1) "Flushed" else "Discarded" }
+     }
+     else if (i.op == "frame") {
+       // The prefix is admitted or refused. An admitted frame is then delivered
+diff --git a/odin/webeditor/drafts.qnt b/odin/webeditor/drafts.qnt
+index 665f3b8..b897788 100644
+--- a/odin/webeditor/drafts.qnt
++++ b/odin/webeditor/drafts.qnt
+@@ -35,14 +35,14 @@ module workflow_drafts {
+     else best)
+ 
+   action record(name: str, i: int, r: int, g: bool, result: str, list: List[Slot],
+-                next: int, age: int, saved: bool, late: bool): bool = all {
++                rev: int, age: int, saved: bool, late: bool): bool = all {
+     op' = name,
+     inSlot' = i,
+     inRev' = r,
+     inGood' = g,
+     out' = result,
+     slots' = list,
+-    nextRev' = next,
++    nextRev' = rev,
+     serial' = age,
+     savedGood' = saved,
+     lateChange' = late,
+diff --git a/odin/workboard/store/store_darwin.odin b/odin/workboard/store/store_darwin.odin
+index a5a90f3..49b412b 100644
+--- a/odin/workboard/store/store_darwin.odin
++++ b/odin/workboard/store/store_darwin.odin
+@@ -80,6 +80,9 @@ Store :: struct {
+ 	// Test control: the confirming read after an external reference
+ 	// publication fails.
+ 	readback_fault: bool,
++	// Test control: the numbers of the next stage names, so a test can plant every
++	// name one write will try. nil draws them from the system.
++	stage_number: proc "contextless" () -> u64,
+ 	barrier:      Read_Barrier,
+ }
+ 
+@@ -482,7 +485,11 @@ publish :: proc(s: ^Store, image: []u8, version: u64) -> wb.Reason {
+ 	// the attempts of a new handle.
+ 	for _ in 0 ..< 16 {
+ 		nonce: u64
+-		crypto.rand_bytes(mem.ptr_to_bytes(&nonce))
++		if s.stage_number != nil {
++			nonce = s.stage_number()
++		} else {
++			crypto.rand_bytes(mem.ptr_to_bytes(&nonce))
++		}
+ 		name = stage_name(&name_buf, version, nonce)
+ 		fd = i32(posix.openat(posix.FD(s.dir), name, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))
+ 		if fd >= 0 {break}
+diff --git a/odin/workflowconvert/proofs/Report.lean b/odin/workflowconvert/proofs/Report.lean
+index e146b28..13dd438 100644
+--- a/odin/workflowconvert/proofs/Report.lean
++++ b/odin/workflowconvert/proofs/Report.lean
+@@ -134,13 +134,13 @@ theorem read_conserves (limit used size used' : Nat) (h : used ≤ limit)
+ theorem read_exact (limit used : Nat) (h : used ≤ limit) :
+     admitRead limit used (limit - used) = some limit := by
+   unfold admitRead
+-  rw [if_pos (Nat.le_refl _)]
++  rw [ite_eq_left (Nat.le_refl _)]
+   congr 1
+   omega
+ 
+ theorem read_over (limit used : Nat) : admitRead limit used (limit - used + 1) = none := by
+   unfold admitRead
+-  rw [if_neg (by omega)]
++  rw [ite_eq_right (by omega)]
+ 
+ theorem search_conserves (limit used len used' : Nat)
+     (a : admitSearch limit used len = some used') : used' = used + len + 1 ∧ used' ≤ limit := by
+@@ -153,6 +153,6 @@ theorem search_conserves (limit used len used' : Nat)
+ theorem search_refused_before_overflow (limit used len : Nat) (h : limit - used ≤ len) :
+     admitSearch limit used len = none := by
+   unfold admitSearch
+-  rw [if_neg (by omega)]
++  rw [ite_eq_right (by omega)]
+ 
+ end ConvertReport
+diff --git a/tests/catalog_admission/acceptance/inputs.py b/tests/catalog_admission/acceptance/inputs.py
+index 8a2c6f6..22c6bb5 100644
+--- a/tests/catalog_admission/acceptance/inputs.py
++++ b/tests/catalog_admission/acceptance/inputs.py
+@@ -56,7 +56,11 @@ def identity(fx):
+     second = shown(fx, "typed", s2, changed)
+     assert second["revision"] == first["revision"] and second["instance"] != first["instance"]
+     assert second["instance"] == plans.digests(source, changed)[1]
+-    assert shown(fx, "typed", s1, declared) == first, "old rows stay readable"
++    # The origin and its activation belong to the head alone, so an old row reads as
++    # before without exactly these two.
++    assert first["activationState"] == "ACTIVE" and first["originId"].endswith("/typed"), "the head names its origin"
++    old = {name: value for name, value in first.items() if name not in ("activationState", "originId")}
++    assert shown(fx, "typed", s1, declared) == old, "old rows stay readable"
+     fx.refused("show", "typed", *flags(declared))
+     fx.refused("show", "typed", s1, *flags(changed))
+     assert fx.read_only("export", "typed", *flags(changed)) == source
+diff --git a/tests/git_finalize/check.py b/tests/git_finalize/check.py
+index cdbad7f..6fd4cf9 100644
+--- a/tests/git_finalize/check.py
++++ b/tests/git_finalize/check.py
+@@ -629,7 +629,7 @@ def cli_cases(binary, mode, work, require, summary, driver):
+     ref_file = f.repo / ".git" / REF
+     ref_file.unlink()
+     os.symlink(f.repo / ".git/refs/heads/main", ref_file)
+-    refused("indirect ref", f, f.args(), 1, "unknown", ref_after=f.p)
++    refused("indirect ref", f, f.args(), 1, "workspace", ref_after=f.p)
+     f2 = Fix(sink="noko-git-v1 " + "0" * 64 + " " + REF + " x y")
+     r = noko(f2.args())
+     expect("malformed sink", (r.returncode, r.stdout), (1, b""))
+diff --git a/tests/git_steps/mutations.py b/tests/git_steps/mutations.py
+index 7d2dfa8..4d386fa 100644
+--- a/tests/git_steps/mutations.py
++++ b/tests/git_steps/mutations.py
+@@ -26,6 +26,8 @@ def stage(work, name):
+     for part in ("command_steps", "git_steps"):
+         shutil.copytree(ROOT / "tests" / part, copy / "tests" / part)
+     (copy / "vendor").symlink_to(ROOT / "vendor")
++    # Tests of odin/flowplan embed a workflow example.
++    (copy / "examples").symlink_to(ROOT / "examples")
+     return copy
+ 
+ 
+diff --git a/tests/hook_intake/process/check.py b/tests/hook_intake/process/check.py
+index acc83b8..27e7eeb 100644
+--- a/tests/hook_intake/process/check.py
++++ b/tests/hook_intake/process/check.py
+@@ -1003,7 +1003,7 @@ def r5_collision(binary, label):
+     expect(fx.run(fx.spec(fx.default_body())), "hook source colliding with an R5 source", 409, "conflict")
+     c, j, err = fx.replay("e1")
+     check(c == 0 and j.get("payload_hex") == b"hello".hex() and j.get("phase") == "pending", "R5 row untouched")
+-    check(fx.rows("SELECT count(*) FROM hook_sources")[0][0] == 0, "no hook source was bound")
++    check(fx.rows("SELECT name FROM sqlite_master WHERE name GLOB 'hook_*'") == [], "no hook table was made")
+ 
+ 
+ @case("quotas")
+diff --git a/tests/http_models/Gate.qnt b/tests/http_models/Gate.qnt
+index 28b06a1..f23d0d9 100644
+--- a/tests/http_models/Gate.qnt
++++ b/tests/http_models/Gate.qnt
+@@ -45,13 +45,13 @@ module Gate {
+   // gate_wait checks its stop sources first, so a stopped waiter never tries.
+   action tryGate(i: int): bool = {
+     val won = holder == 0 or NO_GATE
+-    val next = if (won) i else holder
++    val after = if (won) i else holder
+     all {
+       phase.get(i) == "waiting",
+       or { not(stopped.get(i)), TRY_AFTER_STOP },
+-      holder' = next,
++      holder' = after,
+       phase' = if (won) phase.set(i, "held") else phase,
+-      obs' = { kind: "try", id: idName(i), out: flag(won), holder: idName(next) },
++      obs' = { kind: "try", id: idName(i), out: flag(won), holder: idName(after) },
+       slot' = slot, posts' = posts, stopped' = stopped,
+     }
+   }
+@@ -65,10 +65,10 @@ module Gate {
+   }
+ 
+   // open, reserve or validation failed. A failed launch may miss its drain.
+-  action refuseWith(i: int, next: int): bool = all {
++  action refuseWith(i: int, after: int): bool = all {
+     phase.get(i) == "held",
+     phase' = phase.set(i, "leaving"),
+-    slot' = next,
++    slot' = after,
+     obs' = NONE, holder' = holder, posts' = posts, stopped' = stopped,
+   }
+   action refuse(i: int): bool = refuseWith(i, slot)
+@@ -77,13 +77,13 @@ module Gate {
+   // A successful dial proves the slot free, then turn_dial gives the gate back.
+   action dialOk(i: int): bool = {
+     val won = holder == i
+-    val next = if (won) 0 else holder
++    val after = if (won) 0 else holder
+     all {
+       phase.get(i) == "reserved",
+       slot' = 0,
+-      holder' = next,
++      holder' = after,
+       phase' = phase.set(i, "dialed"),
+-      obs' = { kind: "release", id: idName(i), out: flag(won), holder: idName(next) },
++      obs' = { kind: "release", id: idName(i), out: flag(won), holder: idName(after) },
+       posts' = posts, stopped' = stopped,
+     }
+   }
+@@ -97,10 +97,10 @@ module Gate {
+   }
+ 
+   // release and supervise: the slot becomes free, or stays with the supervisor.
+-  action dropWith(i: int, next: int): bool = all {
++  action dropWith(i: int, after: int): bool = all {
+     or { phase.get(i) == "reserved", phase.get(i) == "failed" },
+     phase' = phase.set(i, "leaving"),
+-    slot' = next,
++    slot' = after,
+     obs' = NONE, holder' = holder, posts' = posts, stopped' = stopped,
+   }
+   action drop(i: int): bool = dropWith(i, if (slot == i) 0 else slot)
+@@ -109,12 +109,12 @@ module Gate {
+   // The deferred turn_leave of perform_ops.
+   action leave(i: int): bool = {
+     val won = holder == i
+-    val next = if (won and not(KEEP_ON_LEAVE)) 0 else holder
++    val after = if (won and not(KEEP_ON_LEAVE)) 0 else holder
+     all {
+       phase.get(i) == "leaving",
+-      holder' = next,
++      holder' = after,
+       phase' = phase.set(i, "done"),
+-      obs' = if (KEEP_ON_LEAVE) NONE else { kind: "release", id: idName(i), out: flag(won), holder: idName(next) },
++      obs' = if (KEEP_ON_LEAVE) NONE else { kind: "release", id: idName(i), out: flag(won), holder: idName(after) },
+       slot' = slot, posts' = posts, stopped' = stopped,
+     }
+   }
+@@ -156,11 +156,11 @@ module Gate {
+   // A second release by a turn that no longer holds the gate.
+   action lateRelease(i: int): bool = {
+     val won = holder == i or RELEASE_UNCHECKED
+-    val next = if (won) 0 else holder
++    val after = if (won) 0 else holder
+     all {
+       or { phase.get(i) == "dialed", phase.get(i) == "done" },
+-      holder' = next,
+-      obs' = { kind: "release", id: idName(i), out: flag(won), holder: idName(next) },
++      holder' = after,
++      obs' = { kind: "release", id: idName(i), out: flag(won), holder: idName(after) },
+       slot' = slot, posts' = posts, phase' = phase, stopped' = stopped,
+     }
+   }
+diff --git a/tests/instance_agents/mutations.py b/tests/instance_agents/mutations.py
+index d663dac..be3ff00 100644
+--- a/tests/instance_agents/mutations.py
++++ b/tests/instance_agents/mutations.py
+@@ -76,6 +76,10 @@ def one(mutant):
+     tree.mkdir(parents=True)
+     shutil.copytree(ROOT / "odin", tree / "odin", symlinks=True)
+     (tree / "vendor").symlink_to(ROOT / "vendor")
++    # Tests embed a workflow example, and those of the command import fixtures. The
++    # fixtures import odin/ by relative path, so they are copied and not linked.
++    (tree / "examples").symlink_to(ROOT / "examples")
++    shutil.copytree(ROOT / "tests", tree / "tests", symlinks=True)
+     for file, anchor, replacement in edits:
+         verdicts.replace_once(tree / file, anchor, replacement, name)
+     for i, control in enumerate(controls):
+diff --git a/tests/research_mesh/mutations.py b/tests/research_mesh/mutations.py
+index cd58b0c..bdd1770 100644
+--- a/tests/research_mesh/mutations.py
++++ b/tests/research_mesh/mutations.py
+@@ -87,6 +87,8 @@ def one(mutant):
+     tree.mkdir(parents=True)
+     shutil.copytree(ROOT / "odin", tree / "odin", symlinks=True)
+     (tree / "vendor").symlink_to(ROOT / "vendor")
++    # Tests of odin/flowplan embed a workflow example.
++    (tree / "examples").symlink_to(ROOT / "examples")
+     for file, anchor, replacement in edits:
+         verdicts.replace_once(tree / file, anchor, replacement, name)
+     binary = None
+diff --git a/tests/storage_soko/s3/check.sh b/tests/storage_soko/s3/check.sh
+index 536e1cb..cc1d917 100644
+--- a/tests/storage_soko/s3/check.sh
++++ b/tests/storage_soko/s3/check.sh
+@@ -1,6 +1,6 @@
+ #!/bin/sh
+ # Test-only: build and run the Soko s3.Client loopback exercise.
+-# Run from anywhere after `mise run build:http-tls` has prepared nested TLS.
++# Run from anywhere. It prepares the TLS package that the nested client imports.
+ # Usage: tests/storage_soko/s3/check.sh
+ # Exit status is that of the first failing step.
+ # Log: .raven/storage-soko/s3/check.log (complete, includes the build)
+@@ -23,6 +23,8 @@ unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+ 
+ status=0
+ {
++	echo "prepare: the TLS package of Soko's own HTTP client"
++	python3 -B vendor/soko/vendor/odin-http-client/scripts/prepare_tls.py
+ 	echo "build: $out/s3-exercise"
+ 	mise exec -- odin build tests/storage_soko/s3 $check_plain -vet -vet-packages:main -out:"$out/s3-exercise"
+ 	echo "run: fixture"
+diff --git a/tests/terminal_input/check.py b/tests/terminal_input/check.py
+index 40a0261..1cd34e9 100644
+--- a/tests/terminal_input/check.py
++++ b/tests/terminal_input/check.py
+@@ -47,6 +47,8 @@ MUTANTS = [
+ ]
+ 
+ 
++IMPORTS = {"desk.odin": [], "terminalinput.odin": ["core:unicode", "core:unicode/utf8"]}
++
+ def require(ok, detail):
+     if not ok:
+         sys.exit(f"terminal input: {detail}")
+@@ -86,9 +88,10 @@ def main():
+                               "odin/cmd", "odin/adapter", "vendor", "tests"])
+     deps("tui", "odin/tui", require_dirs=["odin/terminalinput", "odin/runhost", "vendor/neko"], forbid=["tests"])
+     deps("main", "odin/cmd/noko", require_dirs=["odin/tui", "odin/terminalinput"])
+-    for source in PKG.glob("*.odin"):
+-        imports = re.findall(r'^\s*import\s+(?:\w+\s+)?"([^"]+)"', source.read_text(), re.M)
+-        require(sorted(imports) == ["core:unicode", "core:unicode/utf8"], f"{source.name} imports {imports}")
++    # Each source file and exactly what it imports. A new file has to be named here.
++    found = {source.name: sorted(re.findall(r'^\s*import\s+(?:\w+\s+)?"([^"]+)"', source.read_text(), re.M))
++             for source in PKG.glob("*.odin")}
++    require(found == IMPORTS, f"imports are {found}")
+     run("probe-ok", ["odin", "build", HERE / "probe_ok", "-vet", "-o:none", f"-out:{work}/probe-ok"])
+     text = run("probe-private", ["odin", "build", HERE / "probe_private", "-vet", "-o:none", "-max-error-count:20",
+                                  f"-out:{work}/probe-private"], expect_fail=True)
+diff --git a/tests/tui_list/check.py b/tests/tui_list/check.py
+index 431c888..4276eca 100644
+--- a/tests/tui_list/check.py
++++ b/tests/tui_list/check.py
+@@ -97,6 +97,8 @@ def main():
+         tree.mkdir()
+         shutil.copytree(ROOT / "odin", tree / "odin", ignore=shutil.ignore_patterns(".raven", "*.bin"), symlinks=True)
+         (tree / "vendor").symlink_to(ROOT / "vendor")
++        # Tests of odin/flowplan embed a workflow example.
++        (tree / "examples").symlink_to(ROOT / "examples")
+         shutil.copytree(HERE / test_dir, tree / "tests/tui_list" / test_dir)
+         source = tree / "odin" / file
+         production = source.read_text()
+diff --git a/tests/tui_topics/check.py b/tests/tui_topics/check.py
+index 9d3bd09..c0da87a 100644
+--- a/tests/tui_topics/check.py
++++ b/tests/tui_topics/check.py
+@@ -118,6 +118,8 @@ def main():
+         tree.mkdir()
+         shutil.copytree(ROOT / "odin", tree / "odin", ignore=shutil.ignore_patterns(".raven", "*.bin"), symlinks=True)
+         (tree / "vendor").symlink_to(ROOT / "vendor")
++        # Tests of odin/flowplan embed a workflow example.
++        (tree / "examples").symlink_to(ROOT / "examples")
+         shutil.copytree(HERE / test_dir, tree / "tests/tui_topics" / test_dir)
+         source = tree / "odin" / file
+         production = source.read_text()
+diff --git a/tests/workhandover/publication/main.odin b/tests/workhandover/publication/main.odin
+index 54acef5..71ee619 100644
+--- a/tests/workhandover/publication/main.odin
++++ b/tests/workhandover/publication/main.odin
+@@ -467,13 +467,29 @@ case_cuts :: proc(later: bool) {
+ 	}
+ }
+ 
+-// Stage names that already exist are never adopted, followed or overwritten.
++// The stage numbers of one write: 1, 2, 3 and so on.
++stage_count: u64
++
++counted_stage :: proc "contextless" () -> u64 {
++	stage_count += 1
++	return stage_count
++}
++
++// Stage names that already exist are never adopted, followed or overwritten. With
++// counted numbers the planted names are the ones the write tries. With the
++// system's own numbers leftovers of an earlier process take no attempt away.
+ case_stages :: proc() {
++	Row :: struct {
++		planted: int,
++		counted: bool,
++		want:    wb.Reason,
++		tries:   u64, // names asked for, counted rows only
++	}
+ 	JUNK := []u8{'j', 'u', 'n', 'k'}
+-	for planted in ([]int{0, 3, 15, 16}) {
+-		name := fmt.tprintf("stage-%d", planted)
++	for row in ([]Row{{0, true, .None, 1}, {3, true, .None, 4}, {15, true, .None, 16}, {16, true, .Busy, 16}, {16, false, .None, 0}}) {
++		planted := row.planted
++		name := fmt.tprintf("stage-%d-%v", planted, row.counted)
+ 		e := rich_setup(name)
+-		// A fresh handle numbers its stages from one.
+ 		restart(&e)
+ 		before := read_image(e.dir)
+ 		old := snap(&e)
+@@ -487,8 +503,12 @@ case_stages :: proc() {
+ 				write_file(e.dir, stage, JUNK, 0o600)
+ 			}
+ 		}
++		stage_count = 0
++		if row.counted {e.h.stage_number = counted_stage}
+ 		r := store.handover_apply(e.h, ver, req, sig)
+-		if planted <= 15 {
++		e.h.stage_number = nil
++		check(stage_count == row.tries, "names asked for")
++		if row.want == .None {
+ 			expect(r, .None, "free stage name found")
+ 			after := snap(&e)
+ 			check(after.version == ver + 1 && after.handover.bound, "published beside planted stages")

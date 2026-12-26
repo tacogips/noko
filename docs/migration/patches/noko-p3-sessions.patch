@@ -1,0 +1,1291 @@
+diff --git a/odin/connectors/gmailwrite/receipt_darwin_test.odin b/odin/connectors/gmailwrite/receipt_darwin_test.odin
+index 1a26450..236f1f3 100644
+--- a/odin/connectors/gmailwrite/receipt_darwin_test.odin
++++ b/odin/connectors/gmailwrite/receipt_darwin_test.odin
+@@ -309,7 +309,7 @@ check_refused_forwards :: proc(t: ^testing.T) {
+ 		scan := Flat_Refusal{backing = context.allocator, size = row.refuse}
+ 		r: Result
+ 		{
+-			if row.refuse > 0 {context.allocator = {flat_refusal, &scan}}
++			context.allocator = {flat_refusal, &scan} if row.refuse > 0 else context.allocator // set here: an inner block would end it
+ 			r = project_original(&env, &p, transmute([]u8)body, {kept, &keep})
+ 		}
+ 		testing.expectf(t, r.st == row.want, "%s: %v", row.name, r.st)
+diff --git a/odin/localweb/check.py b/odin/localweb/check.py
+index 19a466b..deffbac 100644
+--- a/odin/localweb/check.py
++++ b/odin/localweb/check.py
+@@ -61,7 +61,24 @@ TESTS = {
+                "store_selectors_are_paired", "session_allocation_failures_release_everything",
+                "editor_options_need_an_explicit_root_and_profile",
+                "configuration_grant_needs_one_absolute_root",
+-               "webcli_catalog_registry_flags_need_the_catalog_and_pair_the_project"],
++               "webcli_catalog_registry_flags_need_the_catalog_and_pair_the_project",
++               "directory_count_needs_a_complete_scan",
++               "output_stalls_and_setup_failures_are_bounded",
++               "output_reaches_a_real_pipe_and_restores_its_flags",
++               "session_allocation_sweep_refuses_faulty_constructors",
++               "session_lock_wait_stops_at_its_limit",
++               "session_fixture_refusals_close_once_and_keep_no_session",
++               "committed_success_refuses_unfinished_failed_and_other_runs",
++               "session_release_failure_is_recorded_apart_from_the_commit",
++               "session_release_failure_is_told_after_the_join",
++               "run_root_probe_refuses_a_failed_release",
++               "writer_fixture_uses_no_path_after_a_refused_allocation",
++               "launch_leaves_a_replaced_run_directory_as_it_is",
++               "launch_rechecks_the_privacy_of_the_run_root",
++               "definition_read_refuses_a_file_that_changed",
++               "reload_keeps_the_old_plan_when_the_definition_grows",
++               "definition_read_publishes_nothing_after_a_failed_close",
++               "a_substituted_store_is_refused_before_any_projection"],
+ }
+ # The bootstrap replay's own storage and label comparison.
+ REPLAY_TESTS = ["replayed_reads_own_no_storage", "a_refused_allocation_observes_no_document",
+diff --git a/odin/nodecatalog/local/load_darwin.odin b/odin/nodecatalog/local/load_darwin.odin
+index 5a50cd2..5db1a03 100644
+--- a/odin/nodecatalog/local/load_darwin.odin
++++ b/odin/nodecatalog/local/load_darwin.odin
+@@ -41,9 +41,8 @@ load_through :: proc(c: ^nc.Collector, request: nc.Request, roots: Roots, alloca
+ 	}
+ 	defer virtual.arena_destroy(&arena)
+ 	context.allocator = virtual.arena_allocator(&arena)
+-	if front.wrap != nil {
+-		context.allocator = front.wrap(front.ctx, context.allocator)
+-	}
++	// Set at this level: a context set in an inner block ends with that block.
++	context.allocator = front.wrap(front.ctx, context.allocator) if front.wrap != nil else context.allocator
+ 	context.temp_allocator = context.allocator
+ 	if !nc.add_builtins(c) {
+ 		return false
+diff --git a/odin/pluginexec/local/config_darwin.odin b/odin/pluginexec/local/config_darwin.odin
+index 1085939..aa6bea3 100644
+--- a/odin/pluginexec/local/config_darwin.odin
++++ b/odin/pluginexec/local/config_darwin.odin
+@@ -102,7 +102,8 @@ project_enrolls_catalog :: proc(env: Env, work: string) -> (declared, ok: bool)
+ // then is config complete: a lost allocation is a problem, never a default.
+ @(private)
+ load_config :: proc(env: Env, work: string) -> (config: Config, problem: string) {
+-	if env.fault != nil && env.fault.config_memory.procedure != nil {context.allocator = env.fault.config_memory}
++	faulty := env.fault != nil && env.fault.config_memory.procedure != nil
++	context.allocator = env.fault.config_memory if faulty else context.allocator
+ 	roots := policy_store.Roots{config_base(env), work, env.home}
+ 	text, err := policy_store.show(roots, context.allocator)
+ 	if err != .None {return config, policy_store.error_text(err)}
+diff --git a/odin/providertransport/launch_darwin_test.odin b/odin/providertransport/launch_darwin_test.odin
+index e139c6c..eebf652 100644
+--- a/odin/providertransport/launch_darwin_test.odin
++++ b/odin/providertransport/launch_darwin_test.odin
+@@ -10,6 +10,7 @@ package providertransport
+ // itself as a helper.
+ 
+ import "core:c"
++import "core:log"
+ import "core:mem"
+ // Only the witness replay uses these, and only when traces are passed in.
+ @(require) import "core:encoding/json"
+@@ -1242,7 +1243,7 @@ run_race :: proc(slot: ^Trust_Slot, fx: ^Fx, refuse_thread, refuse_open: int, st
+ 	m: Meet
+ 	for i in 0 ..< RACERS {
+ 		old := context.allocator
+-		if refuse_thread == i + 1 { context.allocator = REFUSING }
++		context.allocator = REFUSING if refuse_thread == i + 1 else old // set here: an inner block would end it
+ 		// lifetime: slot and fx are the caller's, m and racers[i] are this frame's. All are
+ 		// used only until the join below.
+ 		threads[i] = thread.create_and_start_with_poly_data(Racer_Job{slot = slot, fx = fx, meet = &m, out = &racers[i], refuse = refuse_open == i + 1, stop_on_spawn = stop_on_spawn}, race)
+@@ -1430,7 +1431,7 @@ run_drainers :: proc(slot: ^Trust_Slot, refuse_thread: int) -> (ok: [2]bool, set
+ 	set_up = true
+ 	for i in 0 ..< len(threads) {
+ 		old := context.allocator
+-		if refuse_thread == i + 1 { context.allocator = REFUSING }
++		context.allocator = REFUSING if refuse_thread == i + 1 else old // set here: an inner block would end it
+ 		// lifetime: slot is the caller's, m and ok are this frame's, joined below.
+ 		threads[i] = thread.create_and_start_with_poly_data(Drainer_Job{slot = slot, meet = &m, ok = &ok[i]}, drain_together)
+ 		context.allocator = old
+@@ -2013,7 +2014,7 @@ when SLOT_TRACE_DIR != "" {
+ 			testing.expect(t, seen[outcome], outcome)
+ 		}
+ 		// The gate runs this once with every other test and requires this line.
+-		testing.log(t, "slot witness replay completed")
++		log.info("slot witness replay completed")
+ 	}
+ }
+ 
+diff --git a/odin/runhost/call_tree_darwin.odin b/odin/runhost/call_tree_darwin.odin
+index 57e5af1..3268b64 100644
+--- a/odin/runhost/call_tree_darwin.odin
++++ b/odin/runhost/call_tree_darwin.odin
+@@ -406,8 +406,9 @@ calls_stage :: proc(s: ^Session, out: ^Report) -> bool {
+ @(private)
+ call_entries :: proc(calls_fd: i32, ctx: rawptr, visit: proc(ctx: rawptr, leaf: string)) -> bool {
+ 	// A fresh descriptor, so no shared directory offset is moved.
+-	fd := posix.openat(posix.FD(calls_fd), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
++	fd := sys_openat(posix.FD(calls_fd), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+ 	if fd < 0 {return false}
++	note_scan(i32(fd))
+ 	dir := posix.fdopendir(fd)
+ 	if dir == nil {
+ 		posix.close(fd)
+diff --git a/odin/runhost/loop_read_darwin.odin b/odin/runhost/loop_read_darwin.odin
+index 1f9fed0..60c7112 100644
+--- a/odin/runhost/loop_read_darwin.odin
++++ b/odin/runhost/loop_read_darwin.odin
+@@ -250,7 +250,7 @@ loop_reader_confirm :: proc(r: ^Loop_Reader) -> (reason: Loop_Reason) {
+ loop_file :: proc(r: ^Loop_Reader, dir: i32, name: string, pin: ^Loop_Pin, first: bool, max_size: int) -> (data: []u8, reason: Loop_Reason) {
+ 	nbuf, valid := name_buffer(name)
+ 	if !valid {return nil, .Unavailable}
+-	fd := i32(posix.openat(posix.FD(dir), cname_of(&nbuf), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
++	fd := i32(sys_openat(posix.FD(dir), cname_of(&nbuf), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+ 	if fd < 0 {return nil, .Unavailable}
+ 	keep := false
+ 	defer if !keep {posix.close(posix.FD(fd))}
+@@ -300,11 +300,12 @@ loop_host_name :: proc(id: u64) -> (name: [18]u8) {
+ @(private = "file")
+ loop_staging_clean :: proc(host, run: i32) -> Loop_Reason {
+ 	entry: posix.stat_t
+-	if posix.fstatat(posix.FD(run), "pending", &entry, {.SYMLINK_NOFOLLOW}) == .OK {return .Stale}
++	if sys_lstatat(posix.FD(run), "pending", &entry) == .OK {return .Stale}
+ 	if rh_errno()^ != ENOENT {return .Unavailable}
+ 	// A fresh descriptor, so no shared directory offset is moved.
+-	duplicate := posix.openat(posix.FD(host), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
++	duplicate := sys_openat(posix.FD(host), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+ 	if duplicate < 0 {return .Unavailable}
++	note_scan(i32(duplicate))
+ 	dir := posix.fdopendir(duplicate)
+ 	if dir == nil {
+ 		posix.close(duplicate)
+diff --git a/odin/runhost/manager_borrow_darwin.odin b/odin/runhost/manager_borrow_darwin.odin
+index 82cbb95..c264931 100644
+--- a/odin/runhost/manager_borrow_darwin.odin
++++ b/odin/runhost/manager_borrow_darwin.odin
+@@ -51,7 +51,7 @@ manager_borrow :: proc(root: string, id: u64, use: Manager_Use, ctx: rawptr, a:
+ 	defer close_fd(root_fd)
+ 	// Acquisition could create owner.lock, so it must already exist.
+ 	meta: posix.stat_t
+-	if posix.fstatat(posix.FD(root_fd), "owner.lock", &meta, {.SYMLINK_NOFOLLOW}) != .OK {return .Unavailable}
++	if sys_lstatat(posix.FD(root_fd), "owner.lock", &meta) != .OK {return .Unavailable}
+ 	owner: st.Owner
+ 	token, ist := st.acquire(&owner, root_fd, device, inode)
+ 	if ist.reason != .None {return .Unavailable}
+diff --git a/odin/runhost/prompt_observation_test.odin b/odin/runhost/prompt_observation_test.odin
+new file mode 100644
+index 0000000..69331e4
+--- /dev/null
++++ b/odin/runhost/prompt_observation_test.odin
+@@ -0,0 +1,128 @@
++#+test
++#+build darwin
++package runhost
++
++// Settlement of a prompt turn on the real session path. The worker is started for
++// an executable that does not exist, joined, and only then given its scalars.
++
++import fr "../flowrun"
++import rs "../runstate"
++import st "../runstore"
++import "core:sys/posix"
++import "core:testing"
++
++@(private = "file")
++World :: struct {now: u64, now_ok: bool, boot: [16]u8}
++@(private = "file")
++w_now :: proc(ctx: rawptr) -> (u64, bool) {w := cast(^World)ctx; return w.now, w.now_ok}
++@(private = "file")
++w_boot :: proc(ctx: rawptr) -> ([16]u8, bool) {return (cast(^World)ctx).boot, true}
++
++@(private = "file")
++Turn :: struct {s: ^Session, h: ^Prompt_Host, job: ^fr.Job, key: rs.Key}
++
++// lifetime: world is the caller's and outlives the turn. turn_close frees the rest.
++@(private = "file")
++turn_open :: proc(t: ^testing.T, world: ^World) -> (turn: Turn, ok: bool) {
++	tmpl := [18]u8{'.', 'r', 'a', 'v', 'e', 'n', '/', 'p', 'o', 's', '-', 'X', 'X', 'X', 'X', 'X', 'X', 0}
++	testing.expect(t, posix.mkdtemp(&tmpl[0]) != nil) or_return
++	cwd: [1024]u8
++	testing.expect(t, posix.getcwd(&cwd[0], len(cwd)) != nil) or_return
++	path: [1100]u8
++	n := copy(path[:], string(cstring(&cwd[0])))
++	path[n] = '/'
++	n += 1
++	n += copy(path[n:], string(cstring(&tmpl[0])))
++	platform := Platform{ctx = world, now_ms = w_now, boot_uuid = w_boot}
++	grant := prompt_resolved_grant({executable = "/synthetic/agent", working_dir = "/synthetic/work", home = "/synthetic/work/home", model = "fake-claude-1"})
++	cfg := Prompt_Config{stall_s = 5, max_replacements = 1, max_steps = 4, step_ceiling = 4, deadline_ms = 600000, prompt_limit = 200}
++	source := `{"format":"noko-local-v1","id":"repair","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"ag","kind":"agent"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"work","nodeId":"ag"}],"transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"work"}}]}`
++	h, reason := prompt_host_create(string(path[:n]), transmute([]u8)source, 7, world.boot, world.now, grant, cfg, context.allocator)
++	testing.expect_value(t, reason, st.Reason.None) or_return
++	s := new(Session)
++	s.a, s.platform, s.clock_ctx = context.allocator, platform, {platform = platform}
++	s.has_grant, s.grant = true, grant
++	s.out = new(Report)
++	if !testing.expect(t, prompt_new(s)) {
++		prompt_host_close(h)
++		return
++	}
++	prompt_attach(s, h)
++	turn = {s = s, h = h}
++	step :: proc(t: ^testing.T, h: ^Prompt_Host, event: rs.Event, now: u64, facts: st.Prompt_Observed = {}) -> bool {
++		out := prompt_host_step(h, {event = event}, now, false, facts)
++		return testing.expect(t, out.reason == .None && out.status == .Prepared && out.deny == .None)
++	}
++	step(t, h, {op = .Reserve}, world.now) or_return
++	seed := h.head.active[0].key
++	step(t, h, {op = .Dispatch, key = seed}, world.now) or_return
++	step(t, h, {op = .Complete, key = seed, outcome = .Success}, world.now) or_return
++	step(t, h, {op = .Reserve}, world.now) or_return
++	turn.key = h.head.active[0].key
++	facts, assembled, measured := prompt_measure(.None, "do it", nil)
++	testing.expect(t, measured) or_return
++	step(t, h, {op = .Dispatch, key = turn.key}, world.now, facts) or_return
++	prompt_sync(s)
++	p := s.prompt
++	p.measured = facts
++	p.input_n = copy(p.input[:], assembled)
++	p.input_key = turn.key
++	testing.expect(t, make_pool(s, s.header.start_ms, s.header.deadline_ms)) or_return
++	eff := fr.Effect{ticket = turn.key.ticket, kind = .Agent, step_id = "work", node_id = "ag", input = string(p.input[:p.input_n])}
++	job, started := prompt_begin(s, turn.key, eff, &s.grant, 1)
++	testing.expect(t, started && job != nil) or_return
++	turn.job = job
++	s.slots[0] = {in_use = true, job = job, env = {slot_generation = 1, owner_token = s.token, key = turn.key, dispatch_revision = s.head.active[0].dispatch_revision}, right = {key = turn.key, owner_token = s.token, slot_generation = 1, dispatch_revision = s.head.active[0].dispatch_revision, spent = true, present = true}}
++	mon_bind(s, 0, job, s.slots[0].env)
++	return turn, true
++}
++
++@(private = "file")
++turn_close :: proc(turn: ^Turn) {
++	s := turn.s
++	if s == nil {return}
++	if s.pool != nil {
++		fr.effect_pool_destroy(s.pool)
++		free(s.pool, s.a)
++	}
++	progress_release(s)
++	prompt_release(s)
++	free(s.out)
++	free(s)
++}
++
++@(private = "file")
++CLEAN :: fr.Job_Scalars{valid = true, reason = .Provider_Refused, cleanup = .Succeeded, turn_ran = true, stop = .Refused, refused = true}
++
++@(test)
++prompt_observation_only_a_clean_joined_refusal_parks :: proc(t: ^testing.T) {
++	Row :: enum {Clean, Truncated, Missing_Start, Contested, Cleanup_Failed, Unknown, Partial}
++	for row in Row {
++		world := World{now = 1000, now_ok = true, boot = {0 = 9}}
++		turn, ok := turn_open(t, &world)
++		defer turn_close(&turn)
++		if !ok {return}
++		s := turn.s
++		fr.effect_pool_join(s.pool, turn.job)
++		scalars := CLEAN
++		#partial switch row {
++		case .Truncated: scalars.refused, scalars.stop = false, .Truncated
++		case .Contested: scalars.refused, scalars.turn_completed = false, true
++		case .Cleanup_Failed: scalars.refused, scalars.cleanup = false, .Failed
++		case .Unknown: scalars.refused, scalars.unknown_outcome = false, true
++		case .Partial: scalars.refused, scalars.valid = false, false
++		}
++		turn.job.scalars = scalars
++		if row != .Missing_Start {
++			world.now += 1
++			testing.expectf(t, prompt_start(s), "%v: start", row)
++			testing.expectf(t, s.mon.live.start_committed, "%v: start committed", row)
++		}
++		world.now += 1
++		settled := prompt_settle(s, 0)
++		view := prompt_host_view(turn.h)
++		testing.expectf(t, settled, "%v: settle", row)
++		testing.expectf(t, prompt_parked(s) == (row == .Clean), "%v: parked %v cause %v", row, prompt_parked(s), view.terminal)
++		testing.expectf(t, (view.terminal == .None) == (row == .Clean), "%v: cause %v", row, view.terminal)
++	}
++}
+diff --git a/odin/runhost/session_directory_darwin.odin b/odin/runhost/session_directory_darwin.odin
+index dd6cdd3..ad680ad 100644
+--- a/odin/runhost/session_directory_darwin.odin
++++ b/odin/runhost/session_directory_darwin.odin
+@@ -164,8 +164,9 @@ directory_add :: proc(set: ^Directory_Set, id: u64, kind: u8) -> sd.Reason {
+ @(private)
+ directory_scan :: proc(root_fd: i32, set: ^Directory_Set) -> sd.Reason {
+ 	set^ = {}
+-	fd := posix.openat(posix.FD(root_fd), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
++	fd := sys_openat(posix.FD(root_fd), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+ 	if fd < 0 {return .Unavailable}
++	note_scan(i32(fd))
+ 	dir := posix.fdopendir(fd)
+ 	if dir == nil {
+ 		posix.close(fd)
+diff --git a/odin/runhost/session_maintenance_darwin.odin b/odin/runhost/session_maintenance_darwin.odin
+index e5127af..cea4854 100644
+--- a/odin/runhost/session_maintenance_darwin.odin
++++ b/odin/runhost/session_maintenance_darwin.odin
+@@ -796,8 +796,9 @@ maint_dir_identity :: proc(dir: i32, name: string) -> (device, inode: u64, exist
+ @(private)
+ maint_tree :: proc(dir: i32, device: u64, depth: int, budget: ^int, remove: bool) -> bool {
+ 	if depth > MAINT_TREE_DEPTH {return false}
+-	fd := posix.openat(posix.FD(dir), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
++	fd := sys_openat(posix.FD(dir), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+ 	if fd < 0 {return false}
++	note_scan(i32(fd))
+ 	stream := posix.fdopendir(fd)
+ 	if stream == nil {
+ 		posix.close(fd)
+diff --git a/odin/runhost/session_report_darwin.odin b/odin/runhost/session_report_darwin.odin
+index 19eef52..47efa23 100644
+--- a/odin/runhost/session_report_darwin.odin
++++ b/odin/runhost/session_report_darwin.odin
+@@ -494,6 +494,7 @@ report_list :: proc(root_fd: i32, ids: ^Report_Ids) -> Report_Reason {
+ 	ids.n_hosts, ids.n_journals = 0, 0
+ 	duplicate := posix.dup(posix.FD(root_fd))
+ 	if duplicate < 0 {return .IO}
++	note_scan(i32(duplicate))
+ 	dir := posix.fdopendir(duplicate)
+ 	if dir == nil {
+ 		posix.close(duplicate)
+diff --git a/odin/runhost/task_evidence_darwin.odin b/odin/runhost/task_evidence_darwin.odin
+index a2b0b62..4a66385 100644
+--- a/odin/runhost/task_evidence_darwin.odin
++++ b/odin/runhost/task_evidence_darwin.odin
+@@ -35,6 +35,7 @@ Task_Observation :: struct {
+ @(private)
+ task_observe :: proc(ctx: rawptr, revision: u64, digest: st.Digest, record: ^rs.Record) {
+ 	o := (^Task_Observation)(ctx)
++	if o == nil || record == nil {return} // revision one is the header
+ 	op := record.event.op
+ 	if !o.found && op == .Dispatch && record.event.key.ticket.step == o.worker {o.early_dispatch = true}
+ 	if revision == o.want && op == .Park {
+@@ -157,6 +158,13 @@ task_evidence :: proc(root: string, id, want: u64, a: mem.Allocator) -> (ev: Tas
+ 	ev.stopped = cancelled || unsure
+ 	boot, boot_ok := native_boot(nil)
+ 	now, now_ok := native_now(nil)
+-	ev.in_budget = boot_ok && now_ok && boot == info.boot && now < header.deadline_ms
++	ev.in_budget = boot_ok && now_ok && boot == info.boot && task_in_time(header, now)
+ 	return ev, .None
+ }
++
++// deadline_ms is a budget counted from start_ms, not a clock time.
++@(private)
++task_in_time :: proc(header: rs.Header, now: u64) -> bool {
++	_, in_time := fr.remaining_ms(header.start_ms, now, header.deadline_ms)
++	return in_time
++}
+diff --git a/odin/runhost/task_evidence_darwin_test.odin b/odin/runhost/task_evidence_darwin_test.odin
+new file mode 100644
+index 0000000..50e2971
+--- /dev/null
++++ b/odin/runhost/task_evidence_darwin_test.odin
+@@ -0,0 +1,26 @@
++#+build darwin
++package runhost
++
++import rs "../runstate"
++import st "../runstore"
++import "core:testing"
++
++@(test)
++task_observe_skips_the_header_revision :: proc(t: ^testing.T) {
++	o := Task_Observation{want = 3}
++	before := o
++	digest: st.Digest
++	digest[0] = 7
++	task_observe(&o, 1, digest, nil)
++	testing.expect(t, o == before)
++	task_observe(nil, 1, digest, nil)
++}
++
++@(test)
++task_time_is_a_budget_from_the_start :: proc(t: ^testing.T) {
++	Row :: struct {now: u64, open: bool}
++	header := rs.Header{start_ms = 915_279_093, deadline_ms = 300_000}
++	for row in ([]Row{{915_279_092, false}, {915_279_093, true}, {915_579_092, true}, {915_579_093, false}, {915_579_094, false}, {299_999, false}}) {
++		testing.expectf(t, task_in_time(header, row.now) == row.open, "at %d", row.now)
++	}
++}
+diff --git a/odin/runhost/task_sqlite_darwin.odin b/odin/runhost/task_sqlite_darwin.odin
+index 2245689..e85edd3 100644
+--- a/odin/runhost/task_sqlite_darwin.odin
++++ b/odin/runhost/task_sqlite_darwin.odin
+@@ -334,14 +334,14 @@ task_store_open :: proc(s: ^Task_Store, root: string, root_fd: i32, device, inod
+ 			s.pristine = true
+ 			return true
+ 		}
+-		made := posix.openat(posix.FD(root_fd), TASK_DB_LEAF, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
++		made := sys_openat(posix.FD(root_fd), TASK_DB_LEAF, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
+ 		if made < 0 {return false}
+ 		posix.close(made)
+ 		if posix.fsync(posix.FD(root_fd)) != .OK {return false}
+ 		db_exists = true
+ 	}
+ 	if !db_exists || (!marked && mode != .Init) {return false}
+-	s.db_fd = i32(posix.openat(posix.FD(root_fd), TASK_DB_LEAF, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
++	s.db_fd = i32(sys_openat(posix.FD(root_fd), TASK_DB_LEAF, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+ 	if s.db_fd < 0 || !file_binding_ok(root_fd, TASK_DB_LEAF, s.db_fd, device) {return false}
+ 	_, db_inode, _, size, _, _, meta_ok := fd_meta(s.db_fd)
+ 	if !meta_ok {return false}
+diff --git a/odin/runstore/prompt_store_darwin.odin b/odin/runstore/prompt_store_darwin.odin
+index d68119d..be27c62 100644
+--- a/odin/runstore/prompt_store_darwin.odin
++++ b/odin/runstore/prompt_store_darwin.odin
+@@ -178,7 +178,7 @@ prompt_select :: proc(owner: ^Owner, token, id: u64, dir, source: i32, written:
+ 	}
+ 	if source < 0 {
+ 		existing: posix.stat_t
+-		if posix.fstatat(posix.FD(dir), "journal", &existing, {.SYMLINK_NOFOLLOW}) == .OK {return .Sync, .Stale}
++		if sys_lstatat(posix.FD(dir), "journal", &existing) == .OK {return .Sync, .Stale}
+ 		if io_errno()^ != 2 {return .Sync, .IO}
+ 	}
+ 	if cancel != nil && cancel(cancel_ctx) {return .Select, .Cancelled}
+@@ -478,7 +478,7 @@ committed_prompt_through :: proc(root: i32, expected: rs.Header, plan: ^fc.Plan,
+ 	raw: [17]u8
+ 	copy(raw[:16], name[:])
+ 	path := cstring(&raw[0])
+-	dir := posix.openat(posix.FD(root), path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
++	dir := sys_openat(posix.FD(root), path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+ 	if dir < 0 {
+ 		status.reason = io_errno()^ == 2 ? .Missing : .IO
+ 		return
+diff --git a/odin/searchindex/model.qnt b/odin/searchindex/model.qnt
+index 42209d2..7648fff 100644
+--- a/odin/searchindex/model.qnt
++++ b/odin/searchindex/model.qnt
+@@ -224,6 +224,52 @@ module model {
+     (inp.op == "query" and (status == "Revoked" or status == "Stale")) implies (cur.visible == List())
+   }
+ 
++  // Reachable states also number generations below nextgen, and an open build
++  // is neither the head nor pinned.
++  pure def headOf(b: (bool, bool, bool, bool), n: (int, int, int, int, int, int, int, int, int)): Head = {
++    exists:b._1, gen:n._1, s:List({ ver:n._2, img:n._3 }, { ver:n._4, img:n._5 }), epoch:n._6,
++    keys:List(b._2, b._3, b._4), content:List(n._7, n._8, n._9)
++  }
++  pure def framedState(s: State): bool = and {
++    s.nextgen >= 1, s.pin >= 0,
++    s.gens.indices().forall(i => 1 <= s.gens[i] and s.gens[i] < s.nextgen),
++    s.head.exists implies has(s.gens, s.head.gen),
++    s.pin != 0 implies has(s.gens, s.pin),
++    s.sh.on implies (s.sh.target.exists and s.sh.target.gen == s.sh.gen),
++    s.sh.on implies has(s.gens, s.sh.gen),
++    s.sh.on implies (s.sh.gen != s.pin and (s.head.exists implies s.head.gen != s.sh.gen))
++  }
++
++  val inductive = safe and framedState(cur)
++
++  // Any state with `inductive`, not only a reachable one. A trace of n steps
++  // numbers at most n generations, so 1..9 covers every state within 9 steps.
++  action anywhere = {
++    nondet sv = tuples(Int, Int, Int, Int).oneOf()
++    nondet here = tuples(Bool, Bool, Bool, Bool).oneOf()
++    nondet wn = tuples(Int, Int, Int, Int, Int, Int).oneOf()
++    nondet hb = tuples(Bool, Bool, Bool, Bool).oneOf()
++    nondet hn = tuples(Int, Int, Int, Int, Int, Int, Int, Int, Int).oneOf()
++    nondet pb = tuples(Bool, Bool, Bool, Bool).oneOf()
++    nondet pn = tuples(Int, Int, Int, Int, Int, Int, Int, Int, Int).oneOf()
++    nondet tb = tuples(Bool, Bool, Bool, Bool).oneOf()
++    nondet tn = tuples(Int, Int, Int, Int, Int, Int, Int, Int, Int).oneOf()
++    nondet built = tuples(Bool, Bool, Bool, Bool, Bool, Bool).oneOf()
++    nondet flags = tuples(Bool, Bool, Bool).oneOf()
++    nondet nums = tuples(Int, Int, Int, Int, Int).oneOf()
++    nondet kept = 1.to(9).powerset().oneOf()
++    val s: State = {
++      w:{ s:List({ ver:sv._1, img:sv._2 }, { ver:sv._3, img:sv._4 }), present:List(here._1, here._2, here._3),
++          content:List(wn._1, wn._2, wn._3), perm:List(wn._4, wn._5), epoch:wn._6, active:here._4 },
++      head:headOf(hb, hn), pin:nums._1, pinv:headOf(pb, pn),
++      sh:{ on:flags._1, gen:nums._2, base:nums._3, mode:nums._4, target:headOf(tb, tn),
++           lit:List(built._1, built._2, built._3), word:List(built._4, built._5, built._6),
++           litdone:flags._2, worddone:flags._3 },
++      gens:List(1, 2, 3, 4, 5, 6, 7, 8, 9).select(g => g.in(kept)), nextgen:nums._5, visible:List()
++    }
++    all { cur' = s, prev' = s, inp' = mk("init", 0, 0), status' = "Ok", framedState(s) }
++  }
++
+   // Reachability goals: each is violated exactly when the outcome can happen.
+   val neverPublish = not(inp.op == "publish" and status == "Ok")
+   val neverIncomplete = not(inp.op == "publish" and status == "Incomplete")
+diff --git a/scripts/local_quint.py b/scripts/local_quint.py
+index 29428f6..35f1a6b 100644
+--- a/scripts/local_quint.py
++++ b/scripts/local_quint.py
+@@ -9,6 +9,7 @@ requested invariant; infrastructure failures never count as reachability.
+ 
+ Importable by any suite: `from local_quint import verify`. Standard library
+ only, no shell, no network beyond the owned loopback endpoint."""
++from contextlib import contextmanager
+ import json
+ import os
+ from pathlib import Path
+@@ -29,6 +30,10 @@ CHECKOUT = Path(__file__).resolve().parents[1]
+ 
+ _USED_PORTS = set()
+ _LOCK = threading.Lock()
++_GUARDED = threading.Event()  # the handlers are installed
++_HELD = threading.Event()  # the main thread is inside _run
++_STOPPED = []  # the signals that told this process to stop
++POLL = 0.2  # seconds between looks at _STOPPED
+ 
+ ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+ SAFE_OK = re.compile(r"^\[ok\] No violation found \((\d+)ms\)\.$")
+@@ -186,29 +191,88 @@ def _inside(path, parent):
+     return path == parent or parent in path.parents
+ 
+ 
++@contextmanager
++def stop_on_signal():
++    """End owned checkers when this process is told to stop.
++
++    A checker runs in its own session, so a signal to this process never
++    reaches it. The handler records the signal: every `_run` sees that, ends its
++    group and launches nothing more. It then exits with 128 + signal, at once or,
++    while the main thread itself runs a checker, when that block is left. Use it
++    on the main thread around a pool that calls `verify`; `verify` uses it itself
++    when it runs on the main thread."""
++    if threading.current_thread() is not threading.main_thread() or _GUARDED.is_set():
++        yield
++        return
++    previous = {}
++
++    def stop(number, _):
++        _STOPPED.append(number)
++        if not _HELD.is_set():
++            raise SystemExit(128 + number)
++
++    _GUARDED.set()
++    try:
++        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
++            previous[sig] = signal.signal(sig, stop)
++        yield
++    finally:
++        for sig, handler in previous.items():
++            signal.signal(sig, handler)
++        _GUARDED.clear()
++        if _STOPPED:
++            raise SystemExit(128 + _STOPPED[0])
++
++
++def _end_group(proc):
++    for sig in (signal.SIGTERM, signal.SIGKILL):
++        try:
++            os.killpg(proc.pid, sig)
++        except ProcessLookupError:
++            break
++        try:
++            proc.wait(timeout=10)
++            break
++        except subprocess.TimeoutExpired:
++            continue
++    proc.wait()
++
++
+ def _run(argv, cwd, log, timeout):
+     """Supervise one owned process group to exit; returns (code, timed_out, error)."""
++    if threading.current_thread() is not threading.main_thread():
++        return _supervise(argv, cwd, log, timeout)
++    _HELD.set()
++    try:
++        return _supervise(argv, cwd, log, timeout)
++    finally:
++        _HELD.clear()
++
++
++def _supervise(argv, cwd, log, timeout):
++    if _STOPPED:
++        return None, False, "stopped by a signal before launch"
+     with log.open("x") as output:
+         try:
+             proc = subprocess.Popen(argv, stdout=output, stderr=subprocess.STDOUT, cwd=cwd,
+                                     start_new_session=True, shell=False)
+         except OSError as error:
+             return None, False, f"{type(error).__name__}: {error}"
++        end = time.monotonic() + timeout
+         try:
+-            return proc.wait(timeout=timeout), False, None
+-        except subprocess.TimeoutExpired:
+-            for sig in (signal.SIGTERM, signal.SIGKILL):
++            while True:
+                 try:
+-                    os.killpg(proc.pid, sig)
+-                except ProcessLookupError:
+-                    break
+-                try:
+-                    proc.wait(timeout=10)
+-                    break
++                    return proc.wait(timeout=max(0, min(POLL, end - time.monotonic()))), False, None
+                 except subprocess.TimeoutExpired:
+-                    continue
+-            proc.wait()
+-            return None, True, None
++                    if _STOPPED:
++                        _end_group(proc)
++                        return None, False, "stopped by a signal"
++                    if time.monotonic() >= end:
++                        _end_group(proc)
++                        return None, True, None
++        except BaseException:
++            _end_group(proc)
++            raise
+ 
+ 
+ def verify(model, invariant, depth, expect, work_root, evidence, step, sink=None, timeout=DEFAULT_TIMEOUT,
+@@ -239,7 +303,8 @@ def verify(model, invariant, depth, expect, work_root, evidence, step, sink=None
+         cwd = Path(tempfile.mkdtemp(prefix=f"quint-{step}-{attempt}.", dir=work_root))
+         log = evidence / f"{step}-attempt{attempt}.log"
+         started = time.monotonic()
+-        code, timed_out, error = _run(argv_builder(model, invariant, depth, port), cwd, log, timeout)
++        with stop_on_signal():
++            code, timed_out, error = _run(argv_builder(model, invariant, depth, port), cwd, log, timeout)
+         ended = time.monotonic()
+         text = log.read_text(errors="replace")
+         ran = (cwd / "_apalache-out").is_dir() and any((cwd / "_apalache-out").iterdir())
+diff --git a/tests/graphql_admin_configuration/check.py b/tests/graphql_admin_configuration/check.py
+index ed9390f..38a928d 100644
+--- a/tests/graphql_admin_configuration/check.py
++++ b/tests/graphql_admin_configuration/check.py
+@@ -17,8 +17,8 @@ import sys
+ import tempfile
+ 
+ ROOT = Path(__file__).resolve().parents[2]
+-sys.path.insert(0, str(ROOT / "scripts"))
+ sys.path.insert(0, str(ROOT / "tests"))
++sys.path.insert(0, str(ROOT / "scripts"))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ from noko_simulation import run_dir  # noqa: E402
+ import one_shot  # noqa: E402
+diff --git a/tests/graphql_document/check.py b/tests/graphql_document/check.py
+index b312df9..f5e48bb 100644
+--- a/tests/graphql_document/check.py
++++ b/tests/graphql_document/check.py
+@@ -138,7 +138,8 @@ THEOREMS = ["grant_file", "grant_runtime", "select_named", "select_unnamed", "di
+ def proof():
+     source = ROOT / "odin/graphdoc/proofs/Graphdoc.lean"
+     # `admit` is a definition of this model, so sorryAx is caught by the axiom audit.
+-    check(not re.search(r"\b(sorry|native_decide)\b", source.read_text()), "the proof uses an unsound construct")
++    code = re.sub(r"--[^\n]*", "", source.read_text())
++    check(not re.search(r"\b(sorry|native_decide)\b", code), "the proof uses an unsound construct")
+     run("lean-prove", [".raven/raven", "lean", "prove", source.relative_to(ROOT)])
+     where = subprocess.run(["mise", "where", "github:leanprover/lean4"], capture_output=True, text=True, check=True)
+     root = Path(where.stdout.strip())
+diff --git a/tests/graphql_runtime_catalog/check.py b/tests/graphql_runtime_catalog/check.py
+index b0e81e9..a0fc9ee 100644
+--- a/tests/graphql_runtime_catalog/check.py
++++ b/tests/graphql_runtime_catalog/check.py
+@@ -17,8 +17,8 @@ import sys
+ import tempfile
+ 
+ ROOT = Path(__file__).resolve().parents[2]
+-sys.path.insert(0, str(ROOT / "scripts"))
+ sys.path.insert(0, str(ROOT / "tests"))
++sys.path.insert(0, str(ROOT / "scripts"))
+ from noko_simulation import run_dir  # noqa: E402
+ import one_shot  # noqa: E402
+ 
+diff --git a/tests/graphql_session_snapshot/check.py b/tests/graphql_session_snapshot/check.py
+index 5bd9b40..2fbebda 100644
+--- a/tests/graphql_session_snapshot/check.py
++++ b/tests/graphql_session_snapshot/check.py
+@@ -176,7 +176,10 @@ class Fixtures:
+         parent = workflow("parent", "pass")
+         parent["steps"].append({"id": "after", "nodeId": "last"})
+         parent["transitions"].append({"fromStepId": "end", "target": {"kind": "local", "toStepId": "after"}})
++        # A child starts at a pass; its second step may be a literal.
+         child = workflow("child", "pass")
++        child["entryStepId"] = "end"
++        child["transitions"] = [{"fromStepId": "end", "target": {"kind": "local", "toStepId": "start"}}]
+         code, _, err = cli(self.binary, ["workflow", "run-child", "--store", store, "--run-id", 8, "--max-steps", 6,
+                                          self.document("parent", parent), self.document("child", child)])
+         check(code == 0, f"family run: {code} {err!r}")
+@@ -199,7 +202,7 @@ class Fixtures:
+             "transitions": [{"fromStepId": "start", "target": {"kind": "local", "toStepId": "a"}}]})
+         p = spawn(self.binary, ["workflow", "run", "--store", store, "--run-id", run_id, "--max-steps", 5,
+                                 "--deadline-ms", 60000, "--authorize-launch", "--claude", exe, "--workdir", dirs["wd"],
+-                                "--home", dirs["home"], "--model", "m-1", "--stall-seconds", 60,
++                                "--home", dirs["home"], "--model", "m-1", "--stall-seconds", 30,
+                                 "--max-replacements", 1, wf])
+         mark = dirs["record"] / "mark-1-started"
+         end = time.monotonic() + 30
+diff --git a/tests/prompt_route/check.py b/tests/prompt_route/check.py
+index cb0be15..c648290 100644
+--- a/tests/prompt_route/check.py
++++ b/tests/prompt_route/check.py
+@@ -350,13 +350,14 @@ def cli_routes(out, mode, exe):
+ def canary_scan(out):
+     canaries = (corpus.PARENT_CANARY, corpus.REPLACEMENT_CANARY)
+     stores = [out / "work"]
+-    for mode in check_modes.select(("none", "speed")):
++    modes = check_modes.select(("none", "speed"))
++    for mode in modes:
+         stores += sorted((out / f"cli-{mode}").glob("*/store"))
+     files = [p for s in stores for p in s.rglob("*") if p.is_file() and p.name != "source"]
+     blobs = [p.read_bytes() for p in files] + list(corpus.oracle.outputs)
+     # corpus.log is the wire oracle input. Every other log is scanned.
+     blobs += [p.read_bytes() for p in out.rglob("*.log") if p.name != "corpus.log"]
+-    require(len(stores) == 5 and files, f"nothing to scan: stores={len(stores)} files={len(files)}")
++    require(len(stores) == 1 + 2 * len(modes) and files, f"nothing to scan: stores={len(stores)} files={len(files)}")
+     for canary in canaries:
+         seeded = corpus.oracle.escaped(canary).encode()
+         require(corpus.oracle.leaks(blobs + [b"x" + seeded], canary), "the seeded leak was missed")
+diff --git a/tests/prompt_stress/check.py b/tests/prompt_stress/check.py
+index d19edf0..e2614af 100644
+--- a/tests/prompt_stress/check.py
++++ b/tests/prompt_stress/check.py
+@@ -330,13 +330,30 @@ def race(run):
+         done("race-" + name)
+ 
+ 
++def owner_settled(c, running):
++    """Wait, within a bound, until the held owner has committed its last record."""
++    journal = c.store / "0000000000000007" / "journal"
++    still, last, end = 0, None, time.monotonic() + 20
++    while still < 25 and time.monotonic() < end:
++        now = (journal.stat().st_size, len(list(host_dir(c).glob("i-*"))))
++        still, last = (still + 1, last) if now == last else (0, now)
++        check(running.poll() is None, "the held owner ended")
++        time.sleep(0.02)
++    check(still >= 25, "the held owner never settled")
++
++
+ def damaged_cancel(run):
+     c = run.case("cancel-damaged", ["refuse", "hold"])
+     head = c.parked(c.cli(c.run_argv(4000)), 1)
++    # Only images the parked head already names are certainly committed. The
++    # owner may still be publishing newer ones when its provider is ready.
++    committed = sorted(host_dir(c).glob("i-*"))
++    check(len(committed) >= 2, f"cancel-damaged: parked images {len(committed)}")
+     running = spawn(c, c.repair_argv(REPLACEMENT, head))
+     try:
+         wait_ready(c, 2, running)
+-        image = sorted(host_dir(c).glob("i-*"))[0]
++        owner_settled(c, running)
++        image = committed[0]
+         saved = image.read_bytes()
+         image.write_bytes(saved[:-1])
+         code, _, err = c.cli(c.base("cancel"))
+diff --git a/tests/run_identity/check.py b/tests/run_identity/check.py
+index 6591542..2319da0 100644
+--- a/tests/run_identity/check.py
++++ b/tests/run_identity/check.py
+@@ -573,15 +573,35 @@ def audit_direct_calls():
+     by_path = re.compile(r"posix\.(open|stat|lstat|opendir)\(")
+     path_callers = {"profile_host_darwin.odin", "gitfinal_proc_darwin.odin",
+                     "session_diff_barrier_darwin.odin"}
++    # Path calls outside the run store, each named with its exact text and count.
++    path_calls = {
++        "catalog_preflight_darwin.odin": {"posix.open(cstring(raw_data(buf[:])), {.DIRECTORY, .CLOEXEC})": 1},
++        "driver_darwin.odin": {"posix.open(cpath, {.WRONLY, .CREAT, .APPEND, .CLOEXEC, .NOFOLLOW}, {.IRUSR, .IWUSR})": 1},
++        "launch_darwin.odin": {"posix.lstat(cstring(raw_data(buf[:])), &s)": 1},
++        "session_history_store_darwin.odin": {"posix.lstat(name, &file)": 1, "posix.lstat(directory, &parent)": 1,
++                                              "posix.lstat(name, &st)": 1,
++                                              "posix.open(name, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})": 1},
++        "session_maintenance_darwin.odin": {"posix.lstat(cstring(&buf[0]), &meta)": 1},
++        "session_recovery_darwin.odin": {
++            "posix.lstat(name, &st)": 1,
++            "posix.open(name, {.CREAT, .RDWR, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))": 1},
++    }
+     for package in ("odin/runhost", "odin/runstore"):
+         for path in sorted((ROOT / package).glob("*.odin")):
+             if path.name.endswith("_test.odin") or path.name == "probe_darwin.odin":
+                 continue
+-            lines = path.read_text().splitlines()
++            text = path.read_text()
++            named = path_calls.get(path.name, {})
++            for call, count in named.items():
++                check(text.count(call) == count, f"path call {path.name}: {call} is there {text.count(call)} times")
++            lines = text.splitlines()
+             for n, line in enumerate(lines):
+                 check(not bare.search(line), f"unobserved call {path.name}:{n + 1}")
+                 root_open = path.name == "fs_darwin.odin" and 'posix.open("/",' in line
+-                check(not by_path.search(line) or path.name in path_callers or root_open,
++                rest = line
++                for call in named:
++                    rest = rest.replace(call, "")
++                check(not by_path.search(rest) or path.name in path_callers or root_open,
+                       f"unobserved path call {path.name}:{n + 1}")
+                 if "posix.fdopendir(" in line:
+                     check("note_scan(" in lines[n - 1], f"unobserved scan {path.name}:{n + 1}")
+diff --git a/tests/searchindex/check.py b/tests/searchindex/check.py
+index 4abdba8..5a2c874 100644
+--- a/tests/searchindex/check.py
++++ b/tests/searchindex/check.py
+@@ -13,6 +13,7 @@ snapshots, corruption, refusal with no output and a comparison with disposable
+ search and a brute-force eligible-corpus reference. Plain search stays no-write.
+ Logs and metrics stay under .raven. Scratch is private (RAVEN_RUN_DIR)."""
+ import collections
++from concurrent.futures import ThreadPoolExecutor
+ import importlib.util
+ import json
+ import os
+@@ -26,7 +27,7 @@ import types
+ 
+ ROOT = Path(__file__).resolve().parents[2]
+ sys.path.insert(0, str(ROOT / "scripts"))
+-from local_quint import verify as verify_quint  # noqa: E402
++from local_quint import build_argv, stop_on_signal, verify as verify_quint  # noqa: E402
+ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+ import check_modes  # noqa: E402
+ sys.path.append(str(Path(__file__).resolve().parents[1]))
+@@ -60,11 +61,48 @@ def load_cases():
+     return module
+ 
+ 
++def from_anywhere(model, invariant, depth, port):
++    return [*build_argv(model, invariant, depth, port), "--init", "anywhere"]
++
++
++def prove_model(model, work, evidence, sink, require):
++    """`safe` at every depth with up to nine generations, by one-step induction.
++
++    The single start state satisfies `inductive` (the seeded runs evaluate it),
++    and one step from any state that satisfies it keeps it. The control forgets
++    that an open build is not the head, so its step must break."""
++    text = model.read_text()
++    fact = " and (s.head.exists implies s.head.gen != s.sh.gen)"
++    require(text.count(fact) == 1, "the induction control must match one place")
++    weak = work / "weak.qnt"
++    weak.write_text(text.replace(fact, ""))
++    jobs = [("quint-induction-step", model, "inductive", 1, "safe", from_anywhere),
++            ("quint-induction-control", weak.resolve(), "inductive", 1, "reachable", from_anywhere)]
++
++    def one(job):
++        name, source, invariant, depth, expect, argv = job
++        verify_quint(source, invariant, depth, expect, work, evidence, name, sink=sink, argv_builder=argv)
++        print(name, "accepted", flush=True)
++
++    # Each checker is one JVM with its own solver.
++    with ThreadPoolExecutor(max_workers=2) as pool:
++        for future in [pool.submit(one, job) for job in jobs]:
++            future.result()
++    accepted = {r["step"] for r in sink if r["accepted"]}
++    require(accepted == {job[0] for job in jobs}, "not all Quint checks accepted")
++
++
+ def git(*args):
+     return subprocess.run(["git", *args], capture_output=True, text=True, cwd=ROOT).stdout.strip()
+ 
+ 
+ def main():
++    # The induction takes most of the time, so it runs beside every other stage.
++    with stop_on_signal(), ThreadPoolExecutor(max_workers=1) as pool:
++        gate(pool)
++
++
++def gate(pool):
+     os.chdir(ROOT)
+     noko = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else check_modes.noko()
+     scratch_root = os.environ.get("RAVEN_RUN_DIR")
+@@ -181,18 +219,27 @@ def main():
+     require("passing" in witnesses and "failing" not in witnesses, "witness runs did not all pass")
+     traces = sorted(evidence.glob("*_run*.itf.json")) or sorted(evidence.glob("*.itf.json"))
+     require(len(traces) >= 14, "expected a trace per named witness")
+-    for seed in range(1, SEEDS + 1):
+-        target = evidence / f"seed-{seed}.itf.json"
+-        run(f"quint-seed-{seed}", ["quint", "run", model, "--backend", "rust", "--invariant", "safe",
+-                                    "--max-steps", str(STEPS), "--max-samples", "1", "--seed", str(seed),
+-                                    "--out-itf", str(target)])
++    # One process writes every seeded trace: {seq} counts from zero.
++    run("quint-seeds", ["quint", "run", model, "--backend", "rust", "--invariant", "inductive", "--max-steps", str(STEPS),
++                        "--max-samples", str(SEEDS), "--n-traces", str(SEEDS), "--seed", "1", "--verbosity", "1",
++                        "--out-itf", str(evidence / "seed-{seq}.itf.json")])
++    seeded = [evidence / f"seed-{seq}.itf.json" for seq in range(SEEDS)]
++    runs = [json.loads(p.read_text())["states"] for p in seeded]
++    require(all(len(states) == STEPS + 1 for states in runs), "a seeded trace is short")
++    require(len({json.dumps(states, sort_keys=True) for states in runs}) == SEEDS, "two seeded traces are equal")
++    traces += seeded
++    # Each goal state is reachable: a simulated run of at most eight steps from
++    # the start ends in it. The trace is evidence itself and is replayed too.
++    for goal in GOALS:
++        target = evidence / f"reach-{goal}.itf.json"
++        text = run("quint-reach-" + goal, ["quint", "run", model, "--backend", "rust", "--invariant", goal,
++                                           "--max-steps", "8", "--max-samples", "200000", "--seed", "12345",
++                                           "--verbosity", "1", "--out-itf", str(target)], expect_fail=True)
++        require(re.search(r"^\[violation\] Found an issue", text, re.M) and re.search(rf"❌ {goal}$", text, re.M),
++                f"{goal} was not reached")
++        require(2 <= len(json.loads(target.read_text())["states"]) <= 9, f"{goal} has no trace")
+         traces.append(target)
+-    for name, invariant, expect in (("quint-depth8", "safe", "safe"),
+-                                    *(("quint-reach-" + goal, goal, "reachable") for goal in GOALS)):
+-        verify_quint(model.resolve(), invariant, 8, expect, work, evidence, name, sink=summary["quint_verify"])
+-        print(name, "accepted", flush=True)
+-    accepted = {r["step"] for r in summary["quint_verify"] if r["accepted"]}
+-    require(accepted == {"quint-depth8", *("quint-reach-" + goal for goal in GOALS)}, "not all Quint checks accepted")
++    proof = pool.submit(prove_model, model.resolve(), work, evidence, summary["quint_verify"], require)
+     clean = work / "replay-clean"
+     run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
+     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
+@@ -233,6 +280,7 @@ def main():
+         stray_write_control(base, binary, fixture, work / ("stray-" + label), evidence, require)
+         metrics["binaries"][label] = cases.metrics
+         require(not cases.fails, f"{label} CLI failures:\n" + "\n".join(cases.fails))
++    proof.result()
+     summary["metrics"] = metrics
+     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
+     print("SEARCHINDEX_METRICS", json.dumps(metrics))
+diff --git a/tests/session_activity_delivery/check.py b/tests/session_activity_delivery/check.py
+index c317fd7..f048c85 100644
+--- a/tests/session_activity_delivery/check.py
++++ b/tests/session_activity_delivery/check.py
+@@ -118,7 +118,7 @@ def session_reads(binary, fx):
+ 
+     mode = ["--session-views", rid, "--store", store, "--once", "--allow", "progress"]
+     _, body = serve(binary, store, mode, post("{ sessionProgress { code view { status } } }"))
+-    check(error_code(body) == "VALIDATION", f"views profile widened: {body}")
++    check(error_code(body) == "UNKNOWN_FIELD", f"views profile widened: {body}")
+     mode = ["--session-activity", rid, "--store", store, "--once", "--allow", "progress"]
+     status, body = serve(binary, store, mode, post("{ sessionProgress { code view { sessionId status createdAt } } }"))
+     check(status == 200 and json.loads(body)["data"]["sessionProgress"] ==
+diff --git a/tests/session_directory/check.py b/tests/session_directory/check.py
+index 8abe585..6a5394b 100644
+--- a/tests/session_directory/check.py
++++ b/tests/session_directory/check.py
+@@ -66,15 +66,15 @@ def literal_plan(name, text=SENTINEL, kind="literal"):
+ 
+ 
+ def question_plan(name):
+-    """The older local question. It parks without any agent."""
++    """The older local question. It parks before its first agent starts."""
+     return {"format": "noko-local-v1", "id": name, "entryStepId": "start",
+-            "nodes": [{"id": "seed", "kind": "literal", "text": SENTINEL}, {"id": "ag", "kind": "pass"},
++            "nodes": [{"id": "seed", "kind": "literal", "text": SENTINEL}, {"id": "ag", "kind": "agent"},
+                       {"id": "cp", "kind": "pass"}],
+             "steps": [{"id": "start", "nodeId": "seed"}, {"id": "each", "nodeId": "ag"}, {"id": "end", "nodeId": "cp"}],
+             "transitions": [{"fromStepId": "start", "target": {
+                 "kind": "fanout", "targetStepId": "each", "joinStepId": "end",
+                 "fanoutDecl": {"items": ["left", "right"], "concurrency": 1,
+-                               "question": {"item": 1, "prompt": "Publish result?", "response": "boolean"}}}}]}
++                               "question": {"item": 0, "prompt": "Publish result?", "response": "boolean"}}}}]}
+ 
+ 
+ def new_store(name):
+@@ -87,10 +87,22 @@ def host_dir(store, rid):
+     return store / f"h-{rid:016x}"
+ 
+ 
++def launch_grant():
++    """A grant whose provider records any start. No case here may start one."""
++    base = WORK / "grant"
++    if not base.exists():
++        for d in (base, base / "wd", base / "home"):
++            d.mkdir(mode=0o700)
++        (base / "claude").write_text(f"#!/bin/sh\necho start >> '{base}/starts'\nexit 1\n")
++        (base / "claude").chmod(0o755)
++    return ["--authorize-launch", "--claude", base / "claude", "--workdir", base / "wd", "--home", base / "home"]
++
++
+ def produce(store, rid, plan, binary=None, extra=None):
+     wf = WORK / f"{store.name}-{rid}.json"
+     wf.write_text(json.dumps(plan))
+-    code, out, err = noko(["workflow", "run", "--store", store, "--run-id", rid, wf], binary, extra)
++    code, out, err = noko(["workflow", "run", "--store", store, "--run-id", rid,
++                           *(launch_grant() if any(n["kind"] == "agent" for n in plan["nodes"]) else []), wf], binary, extra)
+     check((host_dir(store, rid) / "receipt").is_file(), f"producer {rid} publishes a receipt: {code} {err!r}")
+     # A later change of the original input file must not matter.
+     wf.write_text("{}")
+@@ -279,6 +291,7 @@ def main_cases():
+     check((host_dir(store, 1) / "instance").is_file() and not (host_dir(store, 3) / "instance").exists(),
+           "both pinned and legacy bindings are present")
+     check(cause(store, 3) is None and cause(store, 2) == "failed", "producer outcomes")
++    check(not (WORK / "grant/starts").exists(), "a parked question started no provider")
+ 
+     rows = list(reversed(created))
+     base = ["--store", store]
+@@ -403,9 +416,11 @@ def refusal_cases(source, rows):
+     question = json.loads(out).get("pending_question") if out.startswith("{") else None
+     if check(question is not None, f"stale: question parks {out!r}"):
+         code, _, err = noko(["workflow", "continue", "--store", stale, "--run-id", 1, "--question-id", question["id"],
+-                             "--if-revision", question["revision"], "--answer", "true"])
+-        check(code == 0, f"stale: answer appends {code} {err!r}")
+-        expect_cli(["list", "--store", stale], compact([row(1, "t", "completed")]), "stale: fresh head")
++                             "--if-revision", question["revision"], "--answer", "true", *launch_grant()],
++                            DRIVER, {"RH_CRASH_POINT": "after_answer"})
++        check(code == 42, f"stale: the driver stops after the committed answer: {code} {err!r}")
++        check((host_dir(stale, 1) / "receipt").read_bytes() != old, "stale: the answer publishes a receipt")
++        expect_cli(["list", "--store", stale], compact([row(1, "t", "nonterminal")]), "stale: fresh head")
+         (host_dir(stale, 1) / "receipt").write_bytes(old)
+         expect_unavailable(["list", "--store", stale], "stale receipt after append")
+ 
+diff --git a/tests/session_directory/probe_private/main.odin b/tests/session_directory/probe_private/main.odin
+index cb60ce5..21c470e 100644
+--- a/tests/session_directory/probe_private/main.odin
++++ b/tests/session_directory/probe_private/main.odin
+@@ -5,7 +5,7 @@ package main
+ // exported diagnostic.
+ 
+ import runhost "../../../odin/runhost"
+-import sd "../../../odin/sessiondirectory"
++import "../../../odin/sessiondirectory"
+ 
+ main :: proc() {
+ 	_ = runhost.session_directory_observed
+@@ -13,6 +13,6 @@ main :: proc() {
+ 	_ = runhost.directory_scan
+ 	_ = runhost.directory_parse
+ 	_ = runhost.directory_final_check
+-	_ = sd.row_before
+-	_ = sd.row_matches
++	_ = sessiondirectory.row_before
++	_ = sessiondirectory.row_matches
+ }
+diff --git a/tests/sessionhandover/fixture/fixture_darwin.odin b/tests/sessionhandover/fixture/fixture_darwin.odin
+index d9f239d..dc8442b 100644
+--- a/tests/sessionhandover/fixture/fixture_darwin.odin
++++ b/tests/sessionhandover/fixture/fixture_darwin.odin
+@@ -144,6 +144,11 @@ advance_run :: proc(runs: string, run_id: u64, cancel: bool) -> bool {
+ 	if opened.reason != .None || head == nil {return false}
+ 	scratch := b if head == a else a
+ 	sample := rs.Sample{now_ms = 1, cancel = cancel}
++	// A new owner of a live run may append only after recovery lifts its fence.
++	recovered, current := runstore.recover(&owner, token, stamp, head, binding, rs.Sample{now_ms = 1}, scratch)
++	if recovered.status.reason != .None {return false}
++	if recovered.outcome == .Committed {head, scratch = scratch, head}
++	stamp = current
+ 	command := rs.Command{event = {op = .Reserve}}
+ 	decision := rs.prepare(head, plan, header.identity, stamp.revision, sample, command, scratch)
+ 	if decision.status != .Prepared {return false}
+diff --git a/tests/task_handover_packets/check.py b/tests/task_handover_packets/check.py
+index 745a6c0..e37d1b0 100644
+--- a/tests/task_handover_packets/check.py
++++ b/tests/task_handover_packets/check.py
+@@ -605,6 +605,24 @@ def answered_cases(binary, driver, base):
+     check(owner.returncode == 0, f"the gated run completes: {owner.returncode}")
+     check("t-c" not in flags("completed"), "the completed task leaves the list")
+ 
++    # Each worker result is a file of its run. Losing one fails every read of it.
++    host = w.store / "h-0000000000000003"
++    results = {p.read_bytes(): p for p in host.glob("r-*")}
++    need(set(results) == {b"true-out", b"right-out"}, f"two committed worker results: {sorted(results)}")
++    code, whole = w.lookup("t-c")
++    need(code == 0 and whole["handover"], f"packet of the completed run: {whole}")
++    aside = w.base / "aside"
++    for text, path in results.items():
++        path.rename(aside)
++        try:
++            code, value = w.lookup("t-c")
++            check(code == 1 and value["handover"] is None and error_code(value) == "internal",
++                  f"missing result {text}: {value}")
++        finally:
++            aside.rename(path)
++        code, value = w.lookup("t-c")
++        check(code == 0 and value == whole, f"restored result {text}: {value}")
++
+ 
+ def cancelled_cases(binary, base):
+     w = World(binary, base / "cancelled")
+@@ -684,15 +702,10 @@ def evidence_cases(binary, driver, base):
+             check(code == 1 and error_code(value) == "internal" and value["requestId"] is None,
+                   f"request over substituted {name}: {value}")
+ 
+-    seed = [p for p in host(1).iterdir() if p.is_file() and p.read_bytes() == b"go"]
+-    need(len(seed) == 1, f"one committed seed result: {seed}")
+-    aside = w.base / "seed-result"
+-    seed[0].rename(aside)
+-    try:
+-        reads_fail("missing seed result")
+-    finally:
+-        aside.rename(seed[0])
+-    reads_recover("missing seed result")
++    # Only an agent or command result is a file. The literal's text is replayed
++    # from the frozen source, whose substitution is refused above.
++    results = sorted(p.name for p in host(1).glob("r-*"))
++    check(results == [], f"a parked pause holds no result file: {results}")
+ 
+     old = (host(1) / "receipt").read_bytes()
+     w.answer_then_crash(1, q1, "true")
+diff --git a/tests/task_handover_packets/evidence_check.py b/tests/task_handover_packets/evidence_check.py
+new file mode 100644
+index 0000000..80a544a
+--- /dev/null
++++ b/tests/task_handover_packets/evidence_check.py
+@@ -0,0 +1,77 @@
++"""Native tests of the durable task evidence, with two mutation controls.
++
++Usage: python -B tests/task_handover_packets/evidence_check.py WORK MODE
++WORK is private scratch below RAVEN_RUN_DIR. The two tests must pass on the
++production source. Each control copies the source, restores one earlier fault
++and must fail exactly the test that names it."""
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++import re
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[2]
++SOURCE = "odin/runhost/task_evidence_darwin.odin"
++HEADER = "runhost.task_observe_skips_the_header_revision"
++BUDGET = "runhost.task_time_is_a_budget_from_the_start"
++LIMIT = 600  # seconds for one build and its two tests
++# name, production text, earlier fault, the test that must fail
++CONTROLS = (
++    ("nil-record", "if o == nil || record == nil {return}", "if o == nil {return}", HEADER),
++    ("absolute-deadline", "\t_, in_time := fr.remaining_ms(header.start_ms, now, header.deadline_ms)\n\treturn in_time\n",
++     "\treturn now < header.deadline_ms\n", BUDGET),
++)
++
++
++def run(tree, scratch, mode):
++    (scratch / ".raven").mkdir()
++    argv = ["odin", "test", str(tree / "odin/runhost"), "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
++            "-define:ODIN_TEST_THREADS=1", f"-define:ODIN_TEST_NAMES={HEADER},{BUDGET}", f"-out:{scratch / 'evidence-tests'}"]
++    done = subprocess.run(argv, cwd=scratch, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=LIMIT)
++    return done.returncode, done.stdout
++
++
++def judge(name, code, text, failed):
++    """failed is None for the production source, else the one test that must fail."""
++    summary = re.findall(r"Finished (\d+) tests? in [^.\n]*(?:\.\d+)?[^.\n]*\. (.*)", text)
++    if failed is None:
++        ok = code == 0 and len(summary) == 1 and summary[0][0] == "2" and "successful" in summary[0][1]
++    else:
++        named = set(re.findall(r"^ - (runhost\.\w+)", text, re.M))
++        ok = code != 0 and len(summary) == 1 and summary[0] == ("2", "1 test failed.") and named == {failed}
++    if not ok:
++        raise SystemExit(f"{text}\ntask evidence {name}: unexpected result, exit {code}, summary {summary}")
++    print(f"task evidence {name}: {'passed' if failed is None else 'rejected by ' + failed}", flush=True)
++
++
++def main():
++    work, mode = Path(sys.argv[1]).resolve(), sys.argv[2]
++    base = Path(tempfile.mkdtemp(prefix=f"task-evidence-{mode}.", dir=work))
++
++    def part(name, old, new, failed):
++        scratch = base / name
++        scratch.mkdir()
++        tree = ROOT
++        if failed is not None:
++            tree = scratch / "tree"
++            tree.mkdir()
++            shutil.copytree(ROOT / "odin", tree / "odin", ignore=shutil.ignore_patterns(".raven", "*.bin"), symlinks=True)
++            for linked in ("vendor", "examples"):
++                (tree / linked).symlink_to(ROOT / linked)
++            source = tree / SOURCE
++            text = source.read_text()
++            if text.count(old) != 1:
++                raise SystemExit(f"task evidence {name}: the control must match one place")
++            source.write_text(text.replace(old, new))
++        judge(name, *run(tree, scratch, mode), failed)
++
++    parts = (("production", "", "", None), *CONTROLS)
++    with ThreadPoolExecutor(max_workers=3) as pool:
++        for future in [pool.submit(part, *p) for p in parts]:
++            future.result()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/tui_list/check.py b/tests/tui_list/check.py
+index 431c888..a2fe4fe 100644
+--- a/tests/tui_list/check.py
++++ b/tests/tui_list/check.py
+@@ -97,6 +97,8 @@ def main():
+         tree.mkdir()
+         shutil.copytree(ROOT / "odin", tree / "odin", ignore=shutil.ignore_patterns(".raven", "*.bin"), symlinks=True)
+         (tree / "vendor").symlink_to(ROOT / "vendor")
++        # Test builds load the fixtures of imported packages.
++        (tree / "examples").symlink_to(ROOT / "examples")
+         shutil.copytree(HERE / test_dir, tree / "tests/tui_list" / test_dir)
+         source = tree / "odin" / file
+         production = source.read_text()
+diff --git a/tests/tui_topics/check.py b/tests/tui_topics/check.py
+index 9d3bd09..54922ed 100644
+--- a/tests/tui_topics/check.py
++++ b/tests/tui_topics/check.py
+@@ -8,6 +8,7 @@ once. Complete logs and traces stay under .raven. No network or user data.
+ """
+ from concurrent.futures import ThreadPoolExecutor
+ import importlib.util
++import json
+ import os
+ from pathlib import Path
+ import shutil
+@@ -31,9 +32,10 @@ CONSUMER_TESTS = tuple("consumer." + n for n in (
+     "expiry_boundaries", "subject_limits", "desk_confirms_only_the_shown_subject", "desk_sends_once",
+     "desk_restores_the_terminal", "timeline_reads", "proposals_listed", "proposals_absent_and_unsafe"))
+ WITNESSES = 7
+-SEEDS = range(1, 9)
++SEEDS = range(8)
+ PTY_CASES = 11
+-LIMIT = 3600
++LIMIT = 900  # seconds for one build or tool
++TEST_LIMIT = 120  # seconds for one built test binary, which takes well below one
+ PRINT = threading.Lock()
+ 
+ # name, file below odin/, production text, replacement, witness, differing
+@@ -78,11 +80,11 @@ def main():
+     work = Path(tempfile.mkdtemp(prefix="tui-topics-bin.", dir=scratch))
+     print("evidence", evidence.relative_to(ROOT), flush=True)
+ 
+-    def execute(name, argv, cwd):
++    def execute(name, argv, cwd, limit=LIMIT):
+         log = evidence / (name + ".log")
+         with log.open("x") as output:
+             code = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
+-                                  timeout=LIMIT, cwd=cwd).returncode
++                                  timeout=limit, cwd=cwd).returncode
+         text = log.read_text(errors="replace")
+         with PRINT:
+             print(name, "exit", code, log.relative_to(ROOT), flush=True)
+@@ -118,6 +120,8 @@ def main():
+         tree.mkdir()
+         shutil.copytree(ROOT / "odin", tree / "odin", ignore=shutil.ignore_patterns(".raven", "*.bin"), symlinks=True)
+         (tree / "vendor").symlink_to(ROOT / "vendor")
++        # Test builds load the fixtures of imported packages.
++        (tree / "examples").symlink_to(ROOT / "examples")
+         shutil.copytree(HERE / test_dir, tree / "tests/tui_topics" / test_dir)
+         source = tree / "odin" / file
+         production = source.read_text()
+@@ -142,7 +146,7 @@ def main():
+                 "odin", "build", tree / "tests/tui_topics/consumer", "-build-mode:test", check_modes.tool(),
+                 "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1", native_tests.STATE_LOG,
+                 f"-out:{binary}"], cwd=tree)
+-            code, text = execute("mutant-" + name, [binary, f"-tests:consumer.{test}"], ROOT)
++            code, text = execute("mutant-" + name, [binary, f"-tests:consumer.{test}"], ROOT, TEST_LIMIT)
+             judged("mutant " + name, native_tests.failed_only, "consumer." + test, code, text)
+ 
+     def model():
+@@ -155,12 +159,14 @@ def main():
+         require(len(witnesses) == WITNESSES, f"expected {WITNESSES} witness traces, found {len(witnesses)}")
+         run("quint-safe", ["quint", "run", MODEL, "--backend", "rust", "--invariant=safe", "--max-samples=1000",
+                            "--max-steps=20", "--seed=12345", "--verbosity=1"])
+-        for seed in SEEDS:
+-            run(f"quint-seed-{seed}", ["quint", "run", MODEL, "--backend", "rust", "--invariant=safe",
+-                                       "--max-samples=1", "--max-steps=20", f"--seed={seed}", "--out-itf",
+-                                       keep / f"seed-{seed}.itf.json"])
++        # One process writes every seeded trace: {seq} counts from zero.
++        run("quint-seeds", ["quint", "run", MODEL, "--backend", "rust", "--invariant=safe",
++                            f"--max-samples={len(SEEDS)}", f"--n-traces={len(SEEDS)}", "--max-steps=20", "--seed=1",
++                            "--verbosity=1", "--out-itf", keep / "seed-{seq}.itf.json"])
+         seeded = sorted(keep.glob("seed-*.itf.json"))
+         require(len(seeded) == len(SEEDS), "a seeded trace is missing")
++        states = {json.dumps(json.loads(p.read_text())["states"], sort_keys=True) for p in seeded}
++        require(len(states) == len(SEEDS), "two seeded traces are equal")
+         clean = work / "replay-clean"
+         run("replay-build", ["odin", "build", HERE / "replay", "-vet", "-vet-packages:main,tuicontrol",
+                              check_modes.tool(), f"-out:{clean}"])
+diff --git a/tests/tui_topics/consumer/consumer_test.odin b/tests/tui_topics/consumer/consumer_test.odin
+index b3965c4..cfcc11c 100644
+--- a/tests/tui_topics/consumer/consumer_test.odin
++++ b/tests/tui_topics/consumer/consumer_test.odin
+@@ -211,12 +211,16 @@ fake_draw :: proc(user: rawptr, screen: ^ui.Screen) -> bool {
+ 	return true
+ }
+ 
++READS_PAST_SCRIPT :: 4
++
+ fake_read :: proc(user: rawptr, dst: []byte) -> (int, bool) {
+ 	f := (^Fake)(user)
+ 	if f.fail_read {return 0, false}
+ 	if f.at < len(f.commands_at_read) {f.commands_at_read[f.at] = f.commands}
+ 	data := "q"
+ 	if f.at < len(f.reads) {data = f.reads[f.at]}
++	// Past the script q must end the desk. A session that keeps reading fails.
++	if f.at >= len(f.reads) + READS_PAST_SCRIPT {return 0, false}
+ 	if f.at == f.change_at {
+ 		// Past the poll time, so the row is read again after this read.
+ 		f.stamp = 2
+@@ -302,7 +306,7 @@ desk_confirms_only_the_shown_subject :: proc(t: ^testing.T) {
+ 
+ @(test)
+ desk_sends_once :: proc(t: ^testing.T) {
+-	f := Fake{reads = []string{"m", "hi", "\rx", "\r"}, change_at = -1, screen = .Topic}
++	f := Fake{reads = []string{"m", "hi", "\rx", "\r", "\x07"}, change_at = -1, screen = .Topic}
+ 	testing.expect(t, session(&f))
+ 	// Enter came with another byte, then alone.
+ 	testing.expect_value(t, f.commands_at_read[3], 0)
