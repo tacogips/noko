@@ -70,11 +70,15 @@ Watchdog :: struct {
 	done:  ^i32, // lifetime: the test's local, joined before it ends
 	drain: bool, // read what arrives after a pause, as a resumed reader
 	out:   ^[dynamic]u8, // lifetime: the test's, read after the join
+	closed: ^posix.result, // lifetime: the idle test reads this after joining
 }
 
 @(private = "file")
 watch :: proc(w: Watchdog) {
-	defer posix.close(w.fd)
+	defer {
+		result := posix.close(w.fd)
+		if w.closed != nil {w.closed^ = result}
+	}
 	start := time.tick_now()
 	if w.drain {
 		time.sleep(100 * time.Millisecond)
@@ -114,36 +118,110 @@ help :: proc(peer: ^Peer) -> Outcome {
 // before the watchdog closes the read end, and leaves the flags it found, seen
 // through a duplicate of the descriptor.
 @(private = "file")
-idle_reader :: proc(t: ^testing.T, blocking: bool) {
-	ignore_sigpipe()
-	fds: [2]posix.FD
-	if !testing.expect_value(t, posix.pipe(&fds), posix.result.OK) {return}
-	defer posix.close(fds[1])
-	_, ok := fill(fds[1])
-	if ok && blocking {ok = block(fds[1])}
-	alias := posix.dup(fds[1])
-	if !testing.expect(t, ok && alias >= 0) {
-		posix.close(fds[0])
-		return
-	}
-	defer posix.close(alias)
-	before := status_flags(alias)
+Idle_Stage :: enum {Pipe, Fill, Block, Dup, Flags, Thread, Done}
+
+@(private = "file")
+Idle_Audit :: struct {
+	calls: [5]Idle_Stage,
+	n: int,
+	fds: [2]posix.FD,
+	alias: posix.FD,
+	closes: [3]int,
+	joins, writes: int,
+	closed: [3]posix.result,
+	before, after: c.int,
+	outcome: Outcome,
+}
+
+@(private = "file")
+idle_call :: proc(a: ^Idle_Audit, step, refuse: Idle_Stage) -> bool {
+	a.calls[a.n] = step
+	a.n += 1
+	return step != refuse
+}
+
+@(private = "file")
+idle_close :: proc(a: ^Idle_Audit, fd: posix.FD, i: int) {
+	a.closes[i] += 1
+	a.closed[i] = posix.close(fd)
+}
+
+@(private = "file")
+idle_setup :: proc(a: ^Idle_Audit, blocking: bool, refuse: Idle_Stage) -> Idle_Stage {
+	if posix.pipe(&a.fds) != .OK {return .Pipe}
+	read_held := true
+	defer if read_held {idle_close(a, a.fds[0], 0)}
+	defer idle_close(a, a.fds[1], 1)
+	fill_allowed := idle_call(a, .Fill, refuse)
+	_, filled := fill(a.fds[1])
+	if !filled || !fill_allowed {return .Fill}
+	if blocking && (!idle_call(a, .Block, refuse) || !block(a.fds[1])) {return .Block}
+	if !idle_call(a, .Dup, refuse) {return .Dup}
+	a.alias = posix.dup(a.fds[1])
+	if a.alias < 0 {return .Dup}
+	defer idle_close(a, a.alias, 2)
+	a.before = status_flags(a.alias)
+	if a.before < 0 || (a.before & c.int(posix.O_NONBLOCK) == 0) != blocking {return .Flags}
 	done: i32
-	// lifetime: done is the local above; thread.destroy joins before the test returns.
-	reader := thread.create_and_start_with_poly_data(Watchdog{fd = fds[0], done = &done}, watch)
-	if !testing.expect(t, reader != nil) {
-		posix.close(fds[0])
-		return
-	}
-	peer := Peer{fd = fds[1], idle_ms = 200}
-	got := help(&peer)
-	after := status_flags(alias)
+	if !idle_call(a, .Thread, refuse) {return .Thread}
+	// lifetime: done and the audit result survive until thread.destroy joins.
+	reader := thread.create_and_start_with_poly_data(Watchdog{fd = a.fds[0], done = &done, closed = &a.closed[0]}, watch)
+	if reader == nil {return .Thread}
+	read_held = false
+	peer := Peer{fd = a.fds[1], idle_ms = 200}
+	a.writes += 1
+	a.outcome = help(&peer)
+	a.after = status_flags(a.alias)
 	sync.atomic_store(&done, 1)
 	thread.destroy(reader)
-	testing.expect_value(t, got.code, 1)
-	testing.expect(t, got.line)
-	testing.expectf(t, got.elapsed < 4 * time.Second, "gave up only after %v", got.elapsed)
-	testing.expect_value(t, after, before)
+	a.joins += 1
+	a.closes[0] += 1
+	return .Done
+}
+
+@(private = "file")
+idle_reader :: proc(t: ^testing.T, blocking: bool) {
+	ignore_sigpipe()
+	for refuse in ([5]Idle_Stage{.Fill, .Block, .Dup, .Thread, .Done}) {
+		if refuse == .Block && !blocking {continue}
+		a := Idle_Audit{alias = -1}
+		stage := idle_setup(&a, blocking, refuse)
+		if !testing.expect_value(t, stage, refuse) {continue}
+		prefix := [4]Idle_Stage{.Fill, .Block, .Dup, .Thread}
+		n := 4
+		if !blocking {
+			prefix[1], prefix[2], n = .Dup, .Thread, 3
+		}
+		if refuse != .Done {
+			for step, i in prefix[:n] {
+				if step == refuse {n = i + 1; break}
+			}
+		}
+		testing.expect_value(t, a.n, n)
+		for step, i in prefix[:n] {testing.expect_value(t, a.calls[i], step)}
+		for fd, i in a.fds {
+			testing.expect_value(t, a.closes[i], 1)
+			testing.expect_value(t, a.closed[i], posix.result.OK)
+			testing.expect(t, status_flags(fd) < 0 && posix.errno() == .EBADF)
+		}
+		has_alias := refuse == .Thread || refuse == .Done
+		testing.expect_value(t, a.closes[2], int(has_alias))
+		if has_alias {
+			testing.expect_value(t, a.closed[2], posix.result.OK)
+			testing.expect(t, status_flags(a.alias) < 0 && posix.errno() == .EBADF)
+		} else {
+			testing.expect_value(t, a.alias, posix.FD(-1))
+		}
+		testing.expect_value(t, a.joins, int(refuse == .Done))
+		testing.expect_value(t, a.writes, int(refuse == .Done))
+		if refuse == .Done {
+			testing.expect_value(t, a.outcome.code, 1)
+			testing.expect(t, a.outcome.line)
+			testing.expectf(t, a.outcome.elapsed < 4 * time.Second, "gave up only after %v", a.outcome.elapsed)
+			testing.expect(t, a.before >= 0 && a.after >= 0)
+			testing.expect_value(t, a.after, a.before)
+		}
+	}
 }
 
 @(test)

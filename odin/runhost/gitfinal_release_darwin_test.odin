@@ -10,6 +10,7 @@ import fr "../flowrun"
 import st "../runstore"
 import "core:fmt"
 import "core:mem"
+import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -30,14 +31,16 @@ Gr_Ctx :: struct {
 
 @(private = "file")
 Gr_Repo :: struct {
-	store, repo, revision, digest, p, c: string, // from the temporary allocator
+	store, repo, revision, digest, p, c: string,
+	a: mem.Allocator,
 }
 
 @(private = "file")
 gr_line :: proc(ctx: rawptr, line: string) -> bool {
 	x := (^Gr_Ctx)(ctx)
-	x.lines += 1
+	if len(line) > len(x.out)-x.out_n {return false}
 	x.out_n += copy(x.out[x.out_n:], line)
+	x.lines += 1
 	return true
 }
 
@@ -62,68 +65,128 @@ gr_write :: proc(ctx: rawptr, stream: fr.Stream, data: string) -> bool {
 	return cap2_write(&(^Gr_Ctx)(ctx).cap, stream, data)
 }
 
-// One git command in repo. Its standard input is empty.
 @(private = "file")
-gr_git :: proc(t: ^testing.T, repo: string, args: ..string) -> (out: string, ok: bool) {
+gr_allocated :: proc(t: ^testing.T, ready: bool, probe: ^Fixture_Alloc) -> bool {
+	if probe != nil && probe.calls == probe.fail_at {return ready}
+	return testing.expect(t, ready, "git fixture allocation")
+}
+
+// One git command in repo. Its standard input is empty. The caller owns any
+// nonempty output, allocated before the child's buffer goes away.
+@(private = "file")
+gr_git :: proc(t: ^testing.T, repo: string, a: mem.Allocator, probe: ^Fixture_Alloc, args: ..string) -> (string, bool) {
 	argv: Gf_Argv
-	pushed := gf_argv_push(&argv, GF_GIT) && gf_argv_push(&argv, "-C") && gf_argv_push(&argv, repo) &&
-		gf_argv_push(&argv, "-c") && gf_argv_push(&argv, "user.name=t") &&
-		gf_argv_push(&argv, "-c") && gf_argv_push(&argv, "user.email=t@example.invalid")
+	pushed := gf_argv_push(&argv, "/usr/bin/git") && gf_argv_push(&argv, "-C") && gf_argv_push(&argv, repo) &&
+	gf_argv_push(&argv, "-c") && gf_argv_push(&argv, "user.name=t") &&
+	gf_argv_push(&argv, "-c") && gf_argv_push(&argv, "user.email=t@example.invalid")
 	for arg in args {pushed = pushed && gf_argv_push(&argv, arg)}
-	child, err := new(Gf_Child)
-	if !testing.expect(t, pushed && err == nil) {return "", false}
-	defer gf_child_free(&child, context.allocator)
+	if !pushed {return "", false}
+	child, err := new(Gf_Child, a)
+	if !gr_allocated(t, err == nil && child != nil, probe) {return "", false}
+	defer gf_child_free(&child, a)
 	if !testing.expect(t, gf_run(child, &argv)) {return "", false}
 	text := strings.trim_right(string(child.buf[:child.n]), "\n")
-	return strings.clone(text, context.temp_allocator), true
+	if len(text) == 0 {return "", true}
+	saved, copy_err := strings.clone(text, a)
+	if !gr_allocated(t, copy_err == nil && len(saved) == len(text), probe) {return "", false}
+	return saved, true
+}
+
+@(private = "file")
+gr_free :: proc(f: ^Gr_Repo) {
+	for text in ([6]string{f.digest, f.revision, f.c, f.p, f.repo, f.store}) {
+		if len(text) > 0 {delete(text, f.a)}
+	}
+	f^ = {}
+}
+
+@(private = "file")
+gr_release :: proc(t: ^testing.T, f: ^Gr_Repo) {
+	if len(f.store) > len("/store") {
+		base := f.store[:len(f.store)-len("/store")]
+		testing.expect(t, os.remove_all(base) == nil)
+	}
+	gr_free(f)
 }
 
 // A repository whose branch sits at p, and a succeeded run 7 whose sink names
 // the move to its child c.
 @(private = "file")
-gr_fixture :: proc(t: ^testing.T, x: ^Gr_Ctx) -> (f: Gr_Repo, ok: bool) {
-	buf: [posix.PATH_MAX + 1]u8
+gr_fixture :: proc(t: ^testing.T, x: ^Gr_Ctx, probe: ^Fixture_Alloc = nil) -> (result: Gr_Repo, ok: bool) {
+	a := context.allocator
+	if probe != nil {a = {fixture_allocate, probe}}
+	f := Gr_Repo{a = a}
+	buf, work_path: [posix.PATH_MAX+1]u8
 	base := fixture_store(t, &buf, "/rh-gr-XXXXXX")
-	f.store = fmt.aprintf("%s/store", base, allocator = context.temp_allocator)
-	f.repo = fmt.aprintf("%s/repo", base, allocator = context.temp_allocator)
-	for dir in ([2]string{f.store, f.repo}) {
-		path := strings.clone_to_cstring(dir, context.temp_allocator)
+	published := false
+	defer if !published {
+		gr_free(&f)
+		testing.expect(t, os.remove_all(base) == nil)
+		testing.expect_value(t, cr_open_under(base), 0)
+	}
+	err: mem.Allocator_Error
+	for suffix, i in ([2]string{"/store", "/repo"}) {
+		text, path, valid := fixture_path(work_path[:], base, suffix)
+		testing.expect(t, valid) or_return
+		saved, alloc_err := strings.clone(text, a)
+		gr_allocated(t, alloc_err == nil && len(saved) == len(text), probe) or_return
+		if i == 0 {f.store = saved} else {f.repo = saved}
 		testing.expect(t, posix.mkdir(path, transmute(posix.mode_t)u16(0o700)) == .OK) or_return
 	}
-	gr_git(t, f.repo, "init", "-q", "--initial-branch=main") or_return
-	tree := gr_git(t, f.repo, "mktree") or_return
-	f.p = gr_git(t, f.repo, "commit-tree", tree, "-m", "base") or_return
-	f.c = gr_git(t, f.repo, "commit-tree", tree, "-p", f.p, "-m", "child") or_return
-	gr_git(t, f.repo, "update-ref", GR_REF, f.p) or_return
-	git_dir := strings.clone_to_cstring(fmt.tprintf("%s/.git", f.repo), context.temp_allocator)
-	config := strings.clone_to_cstring(fmt.tprintf("%s/.git/config", f.repo), context.temp_allocator)
-	testing.expect(t, posix.chmod(git_dir, transmute(posix.mode_t)u16(0o700)) == .OK) or_return
-	testing.expect(t, posix.chmod(config, transmute(posix.mode_t)u16(0o600)) == .OK) or_return
+	initialized := gr_git(t, f.repo, a, probe, "init", "-q", "--initial-branch=main") or_return
+	defer delete(initialized, a)
+	tree := gr_git(t, f.repo, a, probe, "mktree") or_return
+	defer delete(tree, a)
+	testing.expect(t, len(tree) > 0) or_return
+	f.p = gr_git(t, f.repo, a, probe, "commit-tree", tree, "-m", "base") or_return
+	testing.expect(t, len(f.p) > 0) or_return
+	f.c = gr_git(t, f.repo, a, probe, "commit-tree", tree, "-p", f.p, "-m", "child") or_return
+	testing.expect(t, len(f.p) == len(f.c)) or_return
+	updated := gr_git(t, f.repo, a, probe, "update-ref", GR_REF, f.p) or_return
+	defer delete(updated, a)
+	for suffix, i in ([2]string{"/.git", "/.git/config"}) {
+		_, path, valid := fixture_path(work_path[:], f.repo, suffix)
+		testing.expect(t, valid) or_return
+		mode := u16(0o700) if i == 0 else u16(0o600)
+		testing.expect(t, posix.chmod(path, transmute(posix.mode_t)mode) == .OK) or_return
+	}
 
 	pinned: Gf_Repo
 	testing.expect(t, gf_pin_repo(f.repo, &pinned)) or_return
 	workspace: [64]u8
-	_ = hex_lower(workspace[:], pinned.w[:])
+	workspace_n := hex_lower(workspace[:], pinned.w[:])
 	gf_repo_close(&pinned)
-	x.plan = fmt.aprintf(
+	testing.expect_value(t, workspace_n, len(workspace)) or_return
+	plan: [1024]u8
+	x.plan = fmt.bprintf(plan[:],
 		`{{"format":"noko-local-v1","id":"gf","entryStepId":"start","nodes":[{{"id":"seed","kind":"literal","text":"%s %s %s %s %s"}}],"steps":[{{"id":"start","nodeId":"seed"}}],"transitions":[]}}`,
-		gf.SINK_MAGIC, string(workspace[:]), GR_REF, f.p, f.c, allocator = context.temp_allocator,
+		gf.SINK_MAGIC, string(workspace[:]), GR_REF, f.p, f.c,
 	)
+	defer x.plan = ""
+	testing.expect(t, len(x.plan) > 0 && len(x.plan) < len(plan) && strings.has_suffix(x.plan, `"transitions":[]}`)) or_return
 	req, kind := parse_request("run", {"--store", f.store, "--run-id", "7", "wf.json"})
 	testing.expect_value(t, kind, Parse_Kind.Ok) or_return
 	platform := Platform{
 		ctx = x, write = gr_write, snapshot = gr_snapshot, arm = fake_arm, disarm = fake_disarm,
 		signalled = fake_signalled, wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot,
 	}
-	report := new(Report, context.temp_allocator)
+	report, report_err := new(Report, a)
+	gr_allocated(t, report_err == nil && report != nil, probe) or_return
+	defer free(report, a)
 	testing.expect_value(t, execute(req, platform, context.allocator, report), 0) or_return
 	receipt, reason := session_read(f.store, 7)
 	testing.expect_value(t, reason, st.Reason.None) or_return
 	digest: [64]u8
 	chain := receipt.chain
-	_ = hex_lower(digest[:], chain[:])
-	f.revision = fmt.aprintf("%d", receipt.revision, allocator = context.temp_allocator)
-	f.digest = strings.clone(string(digest[:]), context.temp_allocator)
+	testing.expect_value(t, hex_lower(digest[:], chain[:]), len(digest)) or_return
+	revision_buf: [21]u8
+	revision := fmt.bprintf(revision_buf[:], "%d", receipt.revision)
+	testing.expect(t, receipt.revision > 0 && len(revision) > 0 && len(revision) < len(revision_buf)) or_return
+	f.revision, err = strings.clone(revision, a)
+	gr_allocated(t, err == nil && len(f.revision) == len(revision), probe) or_return
+	f.digest, err = strings.clone(string(digest[:]), a)
+	gr_allocated(t, err == nil && len(f.digest) == len(digest), probe) or_return
+	published = true
 	return f, true
 }
 
@@ -149,10 +212,11 @@ gr_out :: proc(x: ^Gr_Ctx) -> string {return string(x.out[:x.out_n])}
 // root of the session.
 @(private = "file")
 gr_fault_status :: proc(t: ^testing.T, x: ^Gr_Ctx, f: Gr_Repo, phase: string) {
-	testing.expect_value(t, gr_command(x, f, true, 0), 0)
+	if !testing.expect_value(t, gr_command(x, f, true, 0), 0) {return}
 	releases := x.count.calls
-	clean := strings.clone(gr_out(x), context.temp_allocator)
-	testing.expect(t, x.lines == 1 && strings.contains(clean, phase))
+	clean, err := strings.clone(gr_out(x))
+	if !testing.expect(t, err == nil && len(clean) == x.out_n && x.lines == 1 && strings.contains(clean, phase)) {return}
+	defer delete(clean)
 	if !testing.expect(t, releases >= 4) {return}
 	for k in releases - 3 ..= releases {
 		testing.expectf(t, gr_command(x, f, true, k) == 1, "release %d exits zero", k)
@@ -163,10 +227,33 @@ gr_fault_status :: proc(t: ^testing.T, x: ^Gr_Ctx, f: Gr_Repo, phase: string) {
 
 @(test)
 git_status_reports_a_failed_release_beside_its_row :: proc(t: ^testing.T) {
-	x := new(Gr_Ctx)
+	x, err := new(Gr_Ctx)
+	if !testing.expect(t, err == nil && x != nil) {return}
 	defer free(x)
+	argv_probe := Fixture_Alloc{backing = context.allocator, fail_at = 1}
+	bad_arg: [1]u8 // embedded NUL cannot be pushed into the child argv
+	text, started := gr_git(t, "/unused", {fixture_allocate, &argv_probe}, &argv_probe, string(bad_arg[:]))
+	testing.expect(t, !started && text == "" && argv_probe.calls == 0 && argv_probe.live == 0)
+
+	clean_probe := Fixture_Alloc{backing = context.allocator}
+	measured, measured_ok := gr_fixture(t, x, &clean_probe)
+	if !testing.expect(t, measured_ok) {return}
+	gr_release(t, &measured)
+	testing.expect(t, clean_probe.live == 0 && clean_probe.bad == 0)
+	if !testing.expect_value(t, clean_probe.calls, 13) {return}
+	for at in 1..=clean_probe.calls+1 {
+		probe := Fixture_Alloc{backing = context.allocator, fail_at = at}
+		candidate, made := gr_fixture(t, x, &probe)
+		testing.expect_value(t, made, at > clean_probe.calls)
+		if made {gr_release(t, &candidate)}
+		testing.expect(t, x.plan == "" && x.count.fail_at == 0 && x.count.calls == 0)
+		testing.expect(t, probe.live == 0 && probe.bad == 0)
+		testing.expect_value(t, probe.calls, min(at, clean_probe.calls))
+	}
+
 	f, ok := gr_fixture(t, x)
-	if !ok {return}
+	if !testing.expect(t, ok) {return}
+	defer gr_release(t, &f)
 	gr_fault_status(t, x, f, "\"phase\":\"absent\"")
 	if !testing.expect_value(t, gr_command(x, f, false, 0), 0) {return}
 	gr_fault_status(t, x, f, "\"phase\":\"done\"")
@@ -174,21 +261,25 @@ git_status_reports_a_failed_release_beside_its_row :: proc(t: ^testing.T) {
 
 @(test)
 a_failed_release_after_finalization_keeps_the_ref_and_exits_nonzero :: proc(t: ^testing.T) {
-	x := new(Gr_Ctx)
+	x, err := new(Gr_Ctx)
+	if !testing.expect(t, err == nil && x != nil) {return}
 	defer free(x)
 	f, ok := gr_fixture(t, x)
-	if !ok {return}
-	testing.expect_value(t, gr_command(x, f, false, 0), 0)
+	if !testing.expect(t, ok) {return}
+	defer gr_release(t, &f)
+	if !testing.expect_value(t, gr_command(x, f, false, 0), 0) {return}
 	releases, gits := x.count.calls, x.gits
 	testing.expect(t, x.lines == 1 && gits > 0 && strings.contains(gr_out(x), "\"phase\":\"done\""))
 	if !testing.expect(t, releases >= 4) {return}
 	for k in releases - 3 ..= releases {
 		g, made := gr_fixture(t, x)
-		if !made {return}
+		if !testing.expect(t, made) {return}
+		defer gr_release(t, &g)
 		testing.expectf(t, gr_command(x, g, false, k) == 1, "release %d exits zero", k)
 		testing.expect(t, x.lines == 1 && strings.contains(gr_out(x), "\"phase\":\"done\""))
 		testing.expect(t, x.count.calls == releases && x.gits == gits)
-		tip, read := gr_git(t, g.repo, "rev-parse", GR_REF)
+		tip, read := gr_git(t, g.repo, context.allocator, nil, "rev-parse", GR_REF)
+		defer delete(tip)
 		testing.expect(t, read && tip == g.c)
 		// The record is done: a repeat only reports it.
 		testing.expect_value(t, gr_command(x, g, false, 0), 0)

@@ -49,7 +49,7 @@ cr_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot 
 }
 
 // Open descriptors on root or anything below it, descriptor zero included.
-@(private = "file")
+@(private)
 cr_open_under :: proc(root: string) -> (n: int) {
 	for fd in i32(0) ..< 1024 {
 		path: [1024]u8
@@ -75,6 +75,15 @@ cr_stdout :: proc(c: ^Cr_Ctx) -> string {return string(c.cap.out_buf[:c.cap.out_
 cr_stderr :: proc(c: ^Cr_Ctx) -> string {return string(c.cap.err_buf[:c.cap.err_n])}
 
 @(private = "file")
+cr_saved_output :: proc(c: ^Cr_Ctx, a := context.allocator) -> (string, bool) {
+	source := cr_stdout(c)
+	if len(source) == 0 {return "", false}
+	saved, err := strings.clone(source, a)
+	if err != nil || len(saved) != len(source) {return "", false}
+	return saved, true
+}
+
+@(private = "file")
 cr_plain_platform :: proc(c: ^Cr_Ctx) -> Platform {
 	return {
 		ctx = c, write = cr_write, snapshot = cr_snapshot, arm = fake_arm, disarm = fake_disarm,
@@ -85,25 +94,36 @@ cr_plain_platform :: proc(c: ^Cr_Ctx) -> Platform {
 
 @(test)
 a_failed_release_turns_a_clean_status_and_run_nonzero :: proc(t: ^testing.T) {
-	c := new(Cr_Ctx)
+	fixture_context_refusals(t, Cr_Ctx)
+	c, out, ready := fixture_context_report(Cr_Ctx)
+	if !testing.expect(t, ready) {return}
 	defer free(c)
-	c.text = CR_PLAN
-	out := new(Report)
 	defer free(out)
+	c.text = CR_PLAN
 	platform := cr_plain_platform(c)
 
 	tmpl: [posix.PATH_MAX + 1]u8
 	root := fixture_store(t, &tmpl, "/rh-clr-run-XXXXXX")
 	run, kind := parse_request("run", {"--store", root, "--run-id", "5", "wf.json"})
 	if !testing.expect_value(t, kind, Parse_Kind.Ok) {return}
-	testing.expect_value(t, cr_execute(t, c, run, platform, 0, out), 0)
+	if !testing.expect_value(t, cr_execute(t, c, run, platform, 0, out), 0) {return}
 	releases := c.count.calls
-	clean_run := strings.clone(cr_stdout(c), context.temp_allocator)
+	if !testing.expect(t, releases >= 4) {return}
+	f := Fixture_Alloc{backing = context.allocator, fail_at = 1}
+	a := mem.Allocator{fixture_allocate, &f}
+	refused, saved := cr_saved_output(c, a)
+	testing.expect(t, !saved && refused == "" && f.calls == 1 && f.live == 0 && f.bad == 0)
+	if saved {delete(refused, a)}
+	clean_run, clean_run_ok := cr_saved_output(c)
+	if !testing.expect(t, clean_run_ok) {return}
+	defer delete(clean_run)
 
 	status, skind := parse_request("status", {"--store", root, "--run-id", "5"})
 	if !testing.expect_value(t, skind, Parse_Kind.Ok) {return}
-	testing.expect_value(t, cr_execute(t, c, status, platform, 0, out), 0)
-	clean := strings.clone(cr_stdout(c), context.temp_allocator)
+	if !testing.expect_value(t, cr_execute(t, c, status, platform, 0, out), 0) {return}
+	clean, clean_ok := cr_saved_output(c)
+	if !testing.expect(t, clean_ok) {return}
+	defer delete(clean)
 	testing.expect(t, len(clean) != 0 && c.cap.err_n == 0 && !out.cleanup_failed)
 	// Lock and owner root, then the host and root of the session.
 	if !testing.expect_value(t, c.count.calls, 4) {return}
@@ -138,7 +158,8 @@ root_walk_releases_the_child_when_a_parent_does_not_close :: proc(t: ^testing.T)
 	root := fixture_store(t, &tmpl, "/rh-clr-walk-XXXXXX")
 	components := strings.count(root, "/")
 	if !testing.expect(t, components > 2) {return}
-	c := new(Cr_Ctx)
+	c, ctx_err := new(Cr_Ctx)
+	if !testing.expect(t, ctx_err == nil && c != nil) {return}
 	defer free(c)
 
 	fd, device, inode, reason := walk_root_releasing(root, {count = &c.count})
@@ -160,12 +181,14 @@ root_walk_releases_the_child_when_a_parent_does_not_close :: proc(t: ^testing.T)
 
 // The grant of the typed resume, so creation and repair commit to the same one.
 @(private = "file")
-cr_resume_request :: proc(t: ^testing.T, root: string, head: u64) -> (Request, bool) {
-	revision := fmt.tprintf("%d", head)
+cr_resume_request :: proc(t: ^testing.T, root: string, head: u64, model: string) -> (Request, bool) {
+	buf: [21]u8
+	revision := fmt.bprintf(buf[:], "%d", head)
+	if !testing.expect(t, head > 0 && len(revision) > 0 && len(revision) < len(buf)) {return {}, false}
 	req, kind := parse_request("resume", {
 		"--store", root, "--run-id", "7", "--retry-prompt", "/synthetic/replacement", "--retry-id", "1",
 		"--if-revision", revision, "--authorize-launch", "--claude", "/synthetic/agent",
-		"--workdir", "/synthetic/work", "--home", "/synthetic/work/home", "--model", "fake-claude-1",
+			"--workdir", "/synthetic/work", "--home", "/synthetic/work/home", "--model", model,
 	})
 	return req, testing.expect_value(t, kind, Parse_Kind.Ok)
 }
@@ -190,8 +213,8 @@ cr_parked :: proc(t: ^testing.T, root: string, grant: fr.Grant, repair: bool) ->
 	}
 	source := string(CR_PARK_PLAN)
 	h, reason := prompt_host_create(root, transmute([]u8)source, 7, boot, clock, grant, cfg, context.allocator)
-	testing.expect_value(t, reason, st.Reason.None) or_return
-	defer prompt_host_close(h)
+	testing.expect(t, reason == .None && h != nil) or_return
+	defer testing.expect(t, prompt_host_close_checked(h))
 	seed := cr_step(t, h, {op = .Reserve}) or_return
 	key := seed.record.issued[0]
 	cr_step(t, h, {op = .Dispatch, key = key}) or_return
@@ -220,8 +243,8 @@ cr_parked :: proc(t: ^testing.T, root: string, grant: fr.Grant, repair: bool) ->
 cr_revision :: proc(t: ^testing.T, root: string, grant: fr.Grant) -> u64 {
 	supplied := grant
 	h, reason := prompt_host_open(root, 7, context.allocator, &supplied)
-	if !testing.expect_value(t, reason, st.Reason.None) {return 0}
-	defer prompt_host_close(h)
+	if !testing.expect(t, reason == .None && h != nil) {return 0}
+	defer testing.expect(t, prompt_host_close_checked(h))
 	return prompt_host_view(h).revision
 }
 
@@ -230,22 +253,25 @@ cr_revision :: proc(t: ^testing.T, root: string, grant: fr.Grant) -> u64 {
 // owner is opened.
 @(test)
 prompt_resume_releases_the_first_owner_and_root_before_the_repair :: proc(t: ^testing.T) {
-	c := new(Cr_Ctx)
+	c, out, ready := fixture_context_report(Cr_Ctx)
+	if !testing.expect(t, ready) {return}
 	defer free(c)
-	c.text = "ok"
-	out := new(Report)
 	defer free(out)
+	c.text = "ok"
 	platform := Platform{ctx = c, write = cr_write, snapshot = cr_snapshot, release_probe = {count = &c.count}}
 
 	tmpl: [posix.PATH_MAX + 1]u8
 	root := fixture_store(t, &tmpl, "/rh-clr-dup-XXXXXX")
-	probe, probed := cr_resume_request(t, root, 1)
+	model, configured := fixture_model(t, root)
+	if !configured {return}
+	probe, probed := cr_resume_request(t, root, 1, model)
 	if !probed {return}
 	head, parked := cr_parked(t, root, probe.grant, true)
 	if !parked {return}
-	req, parsed := cr_resume_request(t, root, head)
+	req, parsed := cr_resume_request(t, root, head, model)
 	if !parsed {return}
 	repaired := cr_revision(t, root, req.grant)
+	if !testing.expect(t, repaired != 0) {return}
 	for _ in 0 ..< 2 {
 		_ = cr_execute(t, c, req, platform, 0, out)
 		testing.expect(t, out.kind == .View_Report && !out.cleanup_failed)
@@ -268,7 +294,7 @@ prompt_resume_releases_the_first_owner_and_root_before_the_repair :: proc(t: ^te
 	fresh := fixture_store(t, &other, "/rh-clr-off-XXXXXX")
 	open_head, waiting := cr_parked(t, fresh, probe.grant, false)
 	if !waiting {return}
-	again, reparsed := cr_resume_request(t, fresh, open_head)
+	again, reparsed := cr_resume_request(t, fresh, open_head, model)
 	if !reparsed {return}
 	for k in 1 ..= 4 {
 		testing.expect_value(t, cr_execute(t, c, again, platform, k, out), 1)
@@ -281,24 +307,28 @@ prompt_resume_releases_the_first_owner_and_root_before_the_repair :: proc(t: ^te
 
 @(test)
 prompt_status_and_attached_session_report_their_host_releases :: proc(t: ^testing.T) {
-	c := new(Cr_Ctx)
+	c, out, ready := fixture_context_report(Cr_Ctx)
+	if !testing.expect(t, ready) {return}
 	defer free(c)
-	c.text = "ok"
-	out := new(Report)
 	defer free(out)
+	c.text = "ok"
 	platform := Platform{ctx = c, write = cr_write, snapshot = cr_snapshot, release_probe = {count = &c.count}}
 
 	tmpl: [posix.PATH_MAX + 1]u8
 	root := fixture_store(t, &tmpl, "/rh-clr-v5-XXXXXX")
-	probe, probed := cr_resume_request(t, root, 1)
+	model, configured := fixture_model(t, root)
+	if !configured {return}
+	probe, probed := cr_resume_request(t, root, 1, model)
 	if !probed {return}
 	head, parked := cr_parked(t, root, probe.grant, true)
 	if !parked {return}
 	status, kind := parse_request("status", {"--store", root, "--run-id", "7"})
 	if !testing.expect_value(t, kind, Parse_Kind.Ok) {return}
 
-	testing.expect_value(t, cr_execute(t, c, status, platform, 0, out), 0)
-	clean := strings.clone(cr_stdout(c), context.temp_allocator)
+	if !testing.expect_value(t, cr_execute(t, c, status, platform, 0, out), 0) {return}
+	clean, clean_ok := cr_saved_output(c)
+	if !testing.expect(t, clean_ok) {return}
+	defer delete(clean)
 	// The first owner (2), the prompt host (4), the session directories (2).
 	if !testing.expect_value(t, c.count.calls, 8) {return}
 	for k in 1 ..= 8 {
@@ -315,10 +345,12 @@ prompt_status_and_attached_session_report_their_host_releases :: proc(t: ^testin
 		testing.expect_value(t, cr_open_under(root), 0)
 	}
 
-	req, parsed := cr_resume_request(t, root, head)
+	req, parsed := cr_resume_request(t, root, head, model)
 	if !parsed {return}
 	_ = cr_execute(t, c, req, platform, 0, out)
-	attached := strings.clone(cr_stdout(c), context.temp_allocator)
+	attached, attached_ok := cr_saved_output(c)
+	if !testing.expect(t, attached_ok) {return}
+	defer delete(attached)
 	for k in 5 ..= 8 {
 		testing.expect_value(t, cr_execute(t, c, req, platform, k, out), 1)
 		testing.expect(t, out.cleanup_failed && out.kind == .View_Report)

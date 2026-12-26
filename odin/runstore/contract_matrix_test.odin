@@ -226,16 +226,16 @@ matrix_images_reject_foreign_frames_seals_and_damage :: proc(t: ^testing.T) {
 
 @(private="file")
 matrix_start :: proc(t: ^testing.T, r: ^V2_Rig, row: Row) -> bool {
-	root, meta, ok := coverage_root(t, &r.owner, &r.token, "mtx")
-	if !ok {return false}
-	r.root, r.meta = root, meta
+	if !v2_hold_root(t, r, "mtx", context.allocator) {return false}
 	plan, code := fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return false}
 	r.plan = plan
 	r.h = matrix_header(row)
 	if row.mode == .Window {r.h.limit = 32}
 	r.binding = Binding{plan = plan, identity = r.h.identity, mode = row.mode, contract = row.contract}
-	r.a, r.b = new(rs.Workspace), new(rs.Workspace)
+	work, ready := fixture_workspaces(rs.Workspace, 2)
+	if !testing.expect(t, ready) {return false}
+	r.a, r.b = work[0], work[1]
 	created, stamp := create(&r.owner, r.token, r.h, r.binding, r.a)
 	if !testing.expectf(t, created.status.reason == .None, "%s create", row.name) {return false}
 	r.head, r.scratch, r.stamp = r.a, r.b, stamp
@@ -272,23 +272,23 @@ matrix_unsupported_bindings_reserve_nothing :: proc(t: ^testing.T) {
 	defer fc.plan_release(&plan)
 	for c in cases {
 		r: V2_Rig
-		root, _, ok := coverage_root(t, &r.owner, &r.token, "mtu")
-		if !ok {continue}
-		r.root = root
-		r.a = new(rs.Workspace)
+		defer v2_finish(&r)
+		if !v2_hold_root(t, &r, "mtu", context.allocator) {continue}
+		work, ready := fixture_workspaces(rs.Workspace, 1)
+		if !testing.expect(t, ready) {continue}
+		r.a = work[0]
 		h := v2_header()
 		h.monitored = c.monitored
 		if c.monitored {h.stall_ms = 1000}
 		binding := Binding{plan = plan, identity = h.identity, mode = c.mode, contract = c.contract}
 		created, stamp := create(&r.owner, r.token, h, binding, r.a)
 		testing.expectf(t, created.status.reason == .Invalid && created.status.phase == .Validate && stamp == (Stamp{}), "%s", c.name)
-		dir := posix.openat(root, "0000000000000007", {})
+		dir := posix.openat(r.root, "0000000000000007", {})
 		testing.expectf(t, dir < 0, "%s reserved the run", c.name)
 		if dir >= 0 {posix.close(dir)}
 		// Control: the same store accepts a supported binding afterwards.
 		control, _ := create(&r.owner, r.token, h, Binding{plan = plan, identity = h.identity}, r.a)
 		testing.expectf(t, control.status.reason == .None, "%s control", c.name)
-		v2_finish(&r)
 	}
 }
 
