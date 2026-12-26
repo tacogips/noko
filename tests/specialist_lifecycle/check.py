@@ -9,6 +9,7 @@ Not covered here: Codex, Antigravity and protocol grants at run time, Matrix
 delivery over HTTP, and continuous serve, which verify:specialist-serve owns.
 """
 import atexit
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 sys.path.append(str(Path(__file__).resolve().parents[1]))
@@ -29,14 +31,6 @@ import verdicts  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 verdicts.refuse_optimized()
-if not os.environ.get("RAVEN_RUN_DIR"):
-    sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
-os.chdir(ROOT)
-RUN = Path(os.environ["RAVEN_RUN_DIR"]).resolve() / "specialist-lifecycle"
-RUN.mkdir(mode=0o700)
-TMP = RUN / "tmp"
-TMP.mkdir(mode=0o700)
-os.environ.update(TMPDIR=str(TMP), TMP=str(TMP), TEMP=str(TMP))
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 PKG = "odin/specialist"
 NATIVE_TESTS = {"odin/specialist": 20, "odin/specialistcli": 9}
@@ -52,11 +46,11 @@ def ancestors_private(path):
     return True
 
 
-def private_scratch():
-    """Fixture scratch below the Raven run directory when the CLI accepts private
-    roots there, else the same checkout-hashed layout below the per-user temporary
-    directory. Only the new run directory is removed at exit."""
-    base = RUN
+def private_scratch(run):
+    """A new fixture directory below the run directory when the CLI accepts
+    private roots there, else below the same checkout-hashed layout in the
+    per-user temporary directory."""
+    base = run
     if not ancestors_private(base / "x"):
         user_tmp = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], check=True, stdout=subprocess.PIPE,
                                   stdin=subprocess.DEVNULL, timeout=30).stdout.decode().strip()
@@ -68,17 +62,127 @@ def private_scratch():
         sys.exit(f"no private scratch base for fixtures: {base} has an ancestor others can write")
     path = Path(tempfile.mkdtemp(prefix="run.", dir=base)).resolve()
     path.chmod(0o700)
-    atexit.register(shutil.rmtree, path, True)
     print(f"fixtures: {path}", flush=True)
     return path
 
 
-FIXTURES = private_scratch()
+class Context:
+    """The scratch of one run, owned by its creator: logs in run, temporary
+    files in tmp and private fixture roots in fixtures. close removes the
+    fixtures and keeps the logs. A startup that fails removes its fixtures."""
+
+    def __init__(self, run_root, started=None):
+        self.run = Path(run_root).resolve() / "specialist-lifecycle"
+        self.run.mkdir(mode=0o700)
+        self.tmp = self.run / "tmp"
+        self.fixtures = None
+        try:
+            self.tmp.mkdir(mode=0o700)
+            self.fixtures = private_scratch(self.run)
+            if started:
+                started(self)
+        except BaseException:
+            self.close()
+            raise
+        atexit.register(self.close)
+
+    def close(self):
+        if self.fixtures:
+            shutil.rmtree(self.fixtures, True)
+            self.fixtures = None
+
+    def activate(self):
+        """For the gate that owns this process: its cwd and temporary files."""
+        os.chdir(ROOT)
+        os.environ.update(TMPDIR=str(self.tmp), TMP=str(self.tmp), TEMP=str(self.tmp))
+
+
+DEFAULT = []
+DEFAULT_LOCK = threading.Lock()
+
+
+def default():
+    """The context of RAVEN_RUN_DIR, made on first use. Loading makes nothing."""
+    with DEFAULT_LOCK:
+        if not DEFAULT:
+            if not os.environ.get("RAVEN_RUN_DIR"):
+                sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
+            DEFAULT.append(Context(os.environ["RAVEN_RUN_DIR"]))
+        return DEFAULT[0]
+
+
+def __getattr__(name):
+    """RUN and FIXTURES for verify:matrix, which reads them after loading."""
+    if name == "RUN":
+        return default().run
+    if name == "FIXTURES":
+        return default().fixtures
+    raise AttributeError(name)
+
+
+def loading_state(directory):
+    return os.getcwd(), dict(os.environ), sorted(str(path) for path in directory.rglob("*"))
+
+
+def import_control(path, directory):
+    """Loads a gate twice under one run root. Neither load may change the cwd,
+    the environment or what the run root holds."""
+    directory.mkdir(mode=0o700)
+    previous = os.environ.get("RAVEN_RUN_DIR")
+    os.environ["RAVEN_RUN_DIR"] = str(directory)
+    try:
+        before = loading_state(directory)
+        for number in (1, 2):
+            spec = importlib.util.spec_from_file_location(f"import_control_{number}", path)
+            spec.loader.exec_module(importlib.util.module_from_spec(spec))
+            after = loading_state(directory)
+            assert after == before, (str(path), number, after[0], after[2],
+                                     sorted(set(after[1].items()) ^ set(before[1].items())))
+    finally:
+        if previous is None:
+            del os.environ["RAVEN_RUN_DIR"]
+        else:
+            os.environ["RAVEN_RUN_DIR"] = previous
+    print(f"ok   loading {path.parent.name} twice changes nothing", flush=True)
+
+
+class StartupFault(Exception):
+    pass
+
+
+def context_control(directory, binary):
+    """Two contexts, one of which fails while it starts. The failed one removes
+    its own fixtures only and the other one keeps working."""
+    directory.mkdir(mode=0o700)
+    for name in ("kept", "faulted"):
+        (directory / name).mkdir(mode=0o700)
+    kept = Context(directory / "kept")
+    made = []
+
+    def fault(context):
+        made.append(context.fixtures)
+        assert context.fixtures.is_dir() and context.fixtures != kept.fixtures
+        raise StartupFault
+
+    try:
+        Context(directory / "faulted", started=fault)
+    except StartupFault:
+        pass
+    else:
+        raise AssertionError("the faulted startup returned a context")
+    assert len(made) == 1 and not made[0].exists(), made
+    fixture = Fixture("continued", binary, context=kept)
+    got = fixture.call("smoke")
+    assert got == line({"state": "running", "store": "ok", "version": 2}), got
+    fixtures = kept.fixtures
+    kept.close()
+    assert not fixtures.exists() and (directory / "kept/specialist-lifecycle").is_dir()
+    print("ok   a failed startup leaves the other context working", flush=True)
 
 
 def run(label, cmd, expect=0, timeout=900):
     COUNT[0] += 1
-    log = RUN / f"{COUNT[0]:02d}-{label}.log"
+    log = default().run / f"{COUNT[0]:02d}-{label}.log"
     cmd = [str(c) for c in cmd]
     result = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
     out = result.stdout + result.stderr
@@ -95,9 +199,10 @@ def line(value):
 
 
 class Fixture:
-    def __init__(self, name, binary):
+    def __init__(self, name, binary, context=None):
+        fixtures = (context or default()).fixtures
         self.binary = str(binary)
-        self.job = FIXTURES / name
+        self.job = fixtures / name
         self.wd = self.job / "wd"
         self.config = self.wd / ".noko" / "config"
         self.catalog_store = self.wd / "state"
@@ -106,7 +211,7 @@ class Fixture:
         for directory in (self.job, self.wd, self.wd / ".noko", self.config, self.catalog_store,
                           self.project, self.home):
             directory.mkdir(mode=0o700)
-        self.env = {"PATH": os.environ["PATH"], "TMPDIR": str(FIXTURES), "HOME": str(self.home),
+        self.env = {"PATH": os.environ["PATH"], "TMPDIR": str(fixtures), "HOME": str(self.home),
                     "NOKO_STATE_DIR": str(self.job / "ignored")}
         self.database = self.home / ".noko/nokoapp/sessions/runtime-message-log.sqlite"
         self.catalog("init")
@@ -630,6 +735,10 @@ def main():
     for needed in ("quint", "lean", "odin"):
         if not shutil.which(needed):
             sys.exit(f"missing pinned tool {needed}")
+    context = default()
+    context.activate()
+    RUN = context.run
+    import_control(Path(__file__).resolve(), RUN / "import-control")
     for package in ("odin/specialist", "odin/specialistcli"):
         run(f"deps-{Path(package).name}", ["python", "-B", DEPS, package, "--forbid", "odin/cmd",
                                            "--forbid", "odin/catalog", "--forbid", "odin/adapter",
@@ -660,6 +769,7 @@ def main():
                               f"-out:{binary}"])
         run(f"link-{mode}", ["python", "-B", "odin/catalog/check_link.py", binary])
         cli_cases(mode, binary)
+    context_control(RUN / "context-control", RUN / f"noko-{check_modes.select(('none', 'speed'))[0]}")
 
     model = f"{PKG}/model.qnt"
     run("quint-check", [".raven/raven", "quint", "check", model])

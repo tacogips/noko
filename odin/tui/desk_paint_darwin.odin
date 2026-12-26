@@ -285,8 +285,8 @@ paint_desk :: proc(s: ^ui.Screen, v: ^Desk_View) -> (prompt_whole: bool) {
 		ui.line(s, field, input.suffix(input.draft(&v.keys), field.w))
 	case v.core.notice != .None:
 		ui.line(s, footer, desk_notice_text(v.core.notice), .Warning)
-	case v.note_n > 0:
-		ui.line(s, footer, desk_note(v), .Warning)
+	case desk_status(v) != "":
+		ui.line(s, footer, desk_status(v), .Warning)
 	case v.keys.notice != .None:
 		ui.line(s, footer, notice_text(v.keys.notice), .Muted)
 	case:

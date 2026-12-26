@@ -270,6 +270,7 @@ python -B scripts/odin-build.py test "$safety/examples" -vet -vet-nil-deref -vet
 depends = ["builds:prepare", "build:http-tls"]
 run = [
   "python .agents/skills/odin-package-design/scripts/deps.py vendor/miko/agent --forbid vendor/miko/claude --forbid vendor/miko/codex",
+  "python .agents/skills/odin-package-design/scripts/deps.py odin/renameexcl --forbid vendor --forbid odin/cmd --forbid odin/pkgstore --forbid odin/pluginexec",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/cliargs --forbid vendor/miko --forbid odin/adapter",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/adapter --require vendor/miko/agent --forbid odin/cliargs",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/storage --forbid vendor --forbid odin/cmd --forbid odin/adapter --forbid odin/runhost",
@@ -2375,7 +2376,7 @@ python -B "$deps" odin/pkgregistry --require odin/pkgview --forbid odin/connecto
 python -B "$deps" odin/pkgarchive --forbid odin/connectors --forbid odin/pkgregistry --forbid odin/cmd --forbid vendor
 python -B "$deps" odin/connectors/registry --forbid odin/connectors/transport --forbid odin/connectors/github --forbid vendor --forbid odin/cmd
 python -B "$deps" odin/connectors/github --require odin/connectors/transport --require odin/connectors/registry --require odin/pkgregistry --forbid odin/connectors/auth --forbid odin/pkgstore --forbid odin/pkgcli --forbid odin/cmd --forbid vendor/miko --forbid vendor/raven
-python -B "$deps" odin/pkgstore/local --require odin/pkgregistry --require odin/pkgarchive --forbid odin/connectors --forbid odin/pkgcli --forbid odin/cmd
+python -B "$deps" odin/pkgstore/local --require odin/pkgregistry --require odin/pkgarchive --require odin/renameexcl --forbid odin/connectors --forbid odin/pkgcli --forbid odin/cmd
 python -B "$deps" odin/cmd/noko --require odin/connectors/github --require odin/pkgstore/local
 for mode in $check_modes; do
   mkdir "$d/$mode"
@@ -2411,7 +2412,7 @@ for mode in $check_modes; do
   fixture=$(mktemp -d "$d/$mode/s3-fixture.XXXXXXXX")
   out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/s3" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/s3-tests" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
-  echo "$out" | grep -Eq "Finished 15 tests"
+  echo "$out" | grep -Eq "Finished 16 tests"
   odin build "$suite/driver" -vet -o:"$mode" -out:"$d/$mode/driver"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_s3 -o:"$mode" -out:"$d/$mode/noko"
   python -B "$suite/check.py" run "$d/$mode/driver" "$d/$mode/noko" "$d/$mode/run"
@@ -2545,7 +2546,7 @@ python -B "$deps" odin/connectors/registry --forbid odin/connectors/notion --for
 python -B "$deps" odin/cmd/noko --require odin/connectors/notion
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in notion:27 registry:2 transport:7; do
+  for row in notion:28 registry:2 transport:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2574,7 +2575,7 @@ odin build tests/notion_write/vectors $check_plain -vet -out:"$d/vectors"
 python -B tests/notion_write/cases.py proofs "$d/vectors"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in notion:27 registry:2 transport:7; do
+  for row in notion:28 registry:2 transport:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -5426,6 +5427,10 @@ for mode in $check_modes; do
     # open_store refuses a root below a directory that others can write.
     python -B scripts/private_fixture.py --log "$d/$mode/$name-tests.log" --tests "$count" --chdir -- odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$name-tests"
   done
+  odin build odin/cmd/noko -build-mode:test -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/matrix-cmd-tests"
+  # The lane warning over private pipes: the passing runs and the SIGPIPE control,
+  # one bounded process each.
+  python -B tests/matrix/note.py "$d/$mode/matrix-cmd-tests" "$d/$mode/matrix-note"
   odin build tests/matrix/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   python -B tests/matrix/check.py run "$d/$mode/driver" "$check_noko" "$d/$mode/run"
 done
@@ -5555,7 +5560,7 @@ set -eu
 . scripts/check-modes.sh
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/pluginexec --require odin/pluginregistry --forbid odin/pluginexec/local --forbid odin/cmd --forbid odin/aicli --forbid odin/adapter --forbid odin/runhost --forbid vendor
-python -B "$deps" odin/pluginexec/local --require odin/pluginexec --require odin/pluginregistry --require odin/pluginpolicy/local --require vendor/odin-http-client/odin/http --forbid odin/cmd --forbid odin/aicli --forbid odin/adapter --forbid odin/runhost
+python -B "$deps" odin/pluginexec/local --require odin/pluginexec --require odin/pluginregistry --require odin/pluginpolicy/local --require odin/renameexcl --require vendor/odin-http-client/odin/http --forbid odin/cmd --forbid odin/aicli --forbid odin/adapter --forbid odin/runhost
 python -B "$deps" odin/cmd/noko --require odin/pluginexec/local
 work="$RAVEN_RUN_DIR"
 root=$(python3 -B scripts/odin_paths.py)
@@ -6057,8 +6062,9 @@ for mode in $check_modes; do
   while read -r package count names; do
     name="$(echo "$package" | tr / -)"
     # One binary for each package; the tests are selected when it runs. The
-    # mutation controls reuse it.
-    odin build "odin/$package" -build-mode:test -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_LOG_STATE_CHANGES=true -out:"$d/$mode/$name-tests" </dev/null
+    # mutation controls reuse it. The read barrier lets a promotion test
+    # replace the board inside one read.
+    odin build "odin/$package" -build-mode:test -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_LOG_STATE_CHANGES=true -define:WORKBOARD_READ_BARRIER=true -out:"$d/$mode/$name-tests" </dev/null
     python -B tests/native_tests.py "$d/$mode/$name-tests" "$count" "$names" </dev/null
   done <<'ROWS'
 research 2 research.rounds_stop_at_three_turns_and_two_drones,research.batches_of_one_to_four_turns_keep_the_exact_bound

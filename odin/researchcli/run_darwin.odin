@@ -38,6 +38,9 @@ when ODIN_TEST {
 	// A test runs a rival writer at a named point. No product build has this.
 	@(private, thread_local)
 	rival: proc(point: string)
+	// A test may arm the read barrier of the board handle it is given.
+	@(private, thread_local)
+	board_opened: proc(storage: ^board.Store)
 }
 
 // An ask receipt binds this version tag and the SHA-256 of the exact framed
@@ -598,6 +601,9 @@ publish_card :: proc(b: ^Binding, ref: rs.Thread_Ref, topic: wb.Topic_ID, title:
 	storage, why := board.open(dir.fd)
 	if why != .None {return {}, failed}
 	defer board.close(storage)
+	when ODIN_TEST {
+		if board_opened != nil {board_opened(storage)}
+	}
 	for _ in 0 ..< PUBLISH_ATTEMPTS {
 		link, linked, lerr := store.link_get(root, b.owner, ref, title)
 		if lerr != .None {return {}, load_problem(lerr)}
@@ -614,7 +620,9 @@ publish_card :: proc(b: ^Binding, ref: rs.Thread_Ref, topic: wb.Topic_ID, title:
 		when ODIN_TEST {
 			if rival != nil {rival("promote_intent_read")}
 		}
-		state, swhy := board.snapshot(storage)
+		state, replaced, swhy := board.snapshot_or_replaced(storage)
+		// A writer published while the board was read. Plan again from the link.
+		if replaced {continue}
 		if swhy != .None {return {}, failed}
 		defer wb.state_release(&state)
 		replace := !found

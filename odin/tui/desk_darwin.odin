@@ -60,6 +60,11 @@ APPROVAL_SECONDS :: i64(24 * 60 * 60)
 DESK_POLL_MS :: i64(2000)
 @(private)
 DESK_NOTE_BYTES :: 256
+// The footer while an answer's child runs, and after it ended well.
+@(private)
+ANSWER_PENDING :: "answer pending"
+@(private)
+ANSWER_SENT :: "answer sent; the run goes on"
 
 @(private)
 Desk_View :: struct {
@@ -94,6 +99,9 @@ Desk_View :: struct {
 	page:          int, // lines of the detail on the screen at the last paint
 	// Same index as core.children.
 	children:      [tc.DESK_CHILDREN]Child,
+	// What a child runs. nil is this program; a test sets a synthetic one.
+	// lifetime: the setter's, and outlives the view.
+	program:       cstring,
 	message:       [MESSAGE_BYTES]u8,
 	message_n:     int,
 	note:          [DESK_NOTE_BYTES]u8, // what the last act said
@@ -371,8 +379,9 @@ desk_commit :: proc(v: ^Desk_View, alone: bool) {
 		if !ok {
 			tc.desk_ended(&v.core, place, false)
 			desk_say(v, "no longer open; nothing changed")
-		} else if child_start(args, &v.children[place]) {
-			desk_say(v, "answer sent; the run goes on")
+		} else if child_start(args, &v.children[place], v.program) {
+			// Nothing is said to be sent before the child has ended well.
+			desk_quiet(v)
 		} else {
 			tc.desk_ended(&v.core, place, false)
 		}
@@ -403,7 +412,7 @@ desk_submit :: proc(v: ^Desk_View, alone: bool) {
 	place := tc.desk_send(&v.core, topic, len(text), v.source.permitted, alone)
 	if place < 0 {return}
 	args, made := v.source.command(v.source.user, .Send, desk_topic(v), 0, text, context.temp_allocator)
-	if !made || !child_start(args, &v.children[place]) {
+	if !made || !child_start(args, &v.children[place], v.program) {
 		tc.desk_ended(&v.core, place, false)
 		return
 	}
@@ -504,7 +513,41 @@ desk_handle :: proc(v: ^Desk_View, effect: input.Effect, key: input.Desk_Key, dr
 	return .Redraw
 }
 
-// Reap what has ended and say why a child failed.
+// Whether an answer of this session is still being given.
+@(private)
+desk_answering :: proc(v: ^Desk_View) -> bool {
+	for &child, i in v.children {
+		if child.live && v.core.children[i].act != .Send {return true}
+	}
+	return false
+}
+
+// The footer's message: what the last act said, else that an answer runs.
+@(private)
+desk_status :: proc(v: ^Desk_View) -> string {
+	if v.note_n > 0 {return desk_note(v)}
+	return ANSWER_PENDING if desk_answering(v) else ""
+}
+
+// How an answer's child ended. Only status zero is success. A signal (above
+// 128) or a failed wait (negative) leaves it unknown whether it was recorded.
+// Nothing is tried again.
+@(private)
+desk_answered :: proc(v: ^Desk_View, child: ^Child, code: int) {
+	switch {
+	case code == 0:
+		desk_say(v, ANSWER_SENT)
+	case code < 0 || code > 128:
+		desk_say(v, "answer: the result is unknown; see the list")
+	case child.used > 0:
+		desk_say(v, "answer: ", string(child.line[:child.used]))
+	case:
+		buf: [64]u8
+		desk_say(v, fmt.bprintf(buf[:], "answer: failed with status %d; see the list", code))
+	}
+}
+
+// Reap what has ended and say how it ended.
 @(private)
 desk_children :: proc(v: ^Desk_View) -> (redraw: bool) {
 	for &child, i in v.children {
@@ -513,8 +556,10 @@ desk_children :: proc(v: ^Desk_View) -> (redraw: bool) {
 		if !ended {continue}
 		act := v.core.children[i].act
 		tc.desk_ended(&v.core, i, true)
-		if code != 0 && child.used > 0 {
-			desk_say(v, "send: " if act == .Send else "answer: ", string(child.line[:child.used]))
+		if act != .Send {
+			desk_answered(v, &child, code)
+		} else if code != 0 && child.used > 0 {
+			desk_say(v, "send: ", string(child.line[:child.used]))
 		}
 		v.stale = true
 		redraw = true

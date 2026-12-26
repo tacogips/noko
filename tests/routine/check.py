@@ -777,6 +777,50 @@ for policy, flag, field in (("queue", "--queue-cap", "maxQueuedRuns"),
                      {"routineId": bid, "overlapPolicy": policy, field: 3}, bound(bid, 1))
     require(lowered[field] == 3 and ok(WIDE, "inspect", bid)["revision"] == "2", "cap lowered")
 
+# 11b. A failed release of the catalog admission after a commit is neither a
+# success nor a refusal. Each release happens once, a stuck owner keeps the
+# roots, and the same request replays the one commit.
+LATE = new_root("late")
+TRACES = {
+    "fail-finish": ("selection", "owner", "roots"),
+    "fail-close": ("selection", "owner", "owner", "roots"),
+    "stuck-close": ("selection", "owner", "owner", "owner"),
+}
+for number, (fault, released) in enumerate(TRACES.items()):
+    create = create_args(request=56 + number)
+    code, out, err = run(["routine", *create, "--routine-store", LATE], FAULTY, {"NOKO_ROUTINE_FAULT": fault})
+    trace = "".join(f"routine release {what}\n" for what in released)
+    require(code == 1 and out == "" and err == trace + "noko: routine: committed-unreleased\n",
+            f"{fault}: {code} {out!r} {err!r}")
+    one = rows(LATE)
+    require(len(one[0]) == number + 1 and len(one[1]) == number + 1, f"{fault}: not one commit")
+    replayed = ok(LATE, *create, binary=FAULTY, extra={"NOKO_ROUTINE_FAULT": fault})
+    require(rows(LATE) == one and replayed["id"] in [row[0] for row in one[0]], f"{fault}: replay wrote again")
+
+# The same release under the loopback host.
+paused = ok(LATE, *create_args(request=60))
+ok(LATE, *edit("disable", paused["id"], 61, 1))
+status, payload, _ = ask(LATE, writes("set-status", 62, bound(paused["id"], 2)),
+                         document("setRoutineStatus", "routineId"), binary=FAULTY,
+                         extra={"NOKO_ROUTINE_FAULT": "fail-close"},
+                         variables={"input": {"routineId": paused["id"], "status": "ACTIVE"}})
+require(extensions(payload) == {"code": "ROUTINE_IO_FAILURE", "reason": "committed-unreleased"},
+        f"late release over HTTP {payload}")
+require(ok(LATE, "inspect", paused["id"])["revision"] == "3", "the commit is kept")
+
+# A due routine is not reported eligible when its admission cannot be released.
+DUE = new_root("due")
+soon = ok(DUE, *create_args(request=63, extra=("--every", "1m")))
+due = (utc_ms(soon["updatedAt"]) // 60000 + 1) * 60000
+time.sleep(max(0.0, due / 1000 - time.time()) + 1.0)
+probe = ("inspect", soon["id"], "--active", "0", "--queued", "0")
+require(ok(DUE, *probe)["simulation"]["decision"] == "start", "the routine is due")
+for fault in TRACES:
+    code, out, err = run(["routine", *probe, "--routine-store", DUE], FAULTY, {"NOKO_ROUTINE_FAULT": fault})
+    require(code == 0 and json.loads(out)["simulation"]["decision"] == "ineligible"
+            and err == "".join(f"routine release {what}\n" for what in TRACES[fault]), f"{fault}: {code} {out!r} {err!r}")
+
+
 # 12. Trigger rollback and lock contention over HTTP, then a valid retry.
 HURT = new_root("hurt")
 hid = ok(HURT, *create_args(request=220))["id"]

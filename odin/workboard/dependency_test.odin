@@ -543,3 +543,148 @@ signed_actions_check_transitive_readiness :: proc(t: ^testing.T) {
 	testing.expect_value(t, signed_step(&s, &owner, .Reopen, a, w2.key, r2.key).reason, Reason.None)
 	testing.expect_value(t, handover_validate(&s), Reason.None)
 }
+
+// Signed entries need no temporary storage: with every temporary allocation
+// refused each encoding stays complete, and a refused destination fails whole.
+// Fixed request fields take 290 bytes, the delegation 156 and the session
+// record 336, each plus its variable texts.
+@(test)
+signed_entries_are_complete_or_refused :: proc(t: ^testing.T) {
+	payload, finding, reason: [MAX_TEXT]u8
+	for i in 0 ..< MAX_TEXT {payload[i], finding[i], reason[i] = 'p', 'f', 'r'}
+	name, named := name_make("worker")
+	if !testing.expect(t, named) {return}
+	plain := Request{action = .Deliver, topic = T(DEMO), task = 3, payload = payload[:], finding = string(finding[:])}
+	delegated := plain
+	delegated.delegation = Delegation{present = true, route = .Run, id = {0 = 9}, name = name, deadline = 7}
+	session := Session_Intent{action = .Request, topic = T(DEMO), task = 3, run_id = 4, run_inode = 5, reason = string(reason[:])}
+	wanted := [2]int{290 + len(DEMO) + 2 * MAX_TEXT, 290 + 156 + len(DEMO) + len("worker") + 2 * MAX_TEXT}
+
+	none := Denied{backing = context.allocator, fail_at = 1, sticky = true}
+	refused := mem.Allocator{denied_proc, &none}
+	for request, i in ([2]Request{plain, delegated}) {
+		req := request
+		at: u64 = req.delegation.present ? 41 : 0
+		canon := request_canonical(&req, context.allocator)
+		defer delete(canon)
+		if !testing.expect_value(t, len(canon), wanted[i]) {return}
+		actor := actor_make(u8(i + 1))
+		req.actor = actor.key
+		signed := request_canonical(&req, context.allocator)
+		defer delete(signed)
+		sig: Signature
+		ed25519.sign(&actor.priv, signed, sig[:])
+		// The reference identifier is SHA-256 over these bytes, the signature
+		// and, for a delegated entry, the little endian second.
+		reference := make([dynamic]u8, 0, len(signed) + len(sig) + 8)
+		defer delete(reference)
+		append(&reference, ..signed)
+		append(&reference, ..sig[:])
+		if req.delegation.present {append(&reference, 41, 0, 0, 0, 0, 0, 0, 0)}
+		parsed, parsed_ok := request_parse(signed)
+		testing.expect(t, parsed_ok && request_matches(&parsed, signed))
+		testing.expect(t, !request_matches(&parsed, signed[:len(signed) - 1]))
+		{
+			context.temp_allocator = refused
+			testing.expect_value(t, entry_id(&req, sig, at), sha256(reference[:]))
+			testing.expect(t, signature_ok(&req, sig))
+			testing.expect(t, request_canonical(&req, refused) == nil)
+			short := make([]u8, len(signed) - 1)
+			defer delete(short)
+			_, fits := request_write(&req, short)
+			testing.expect(t, !fits)
+		}
+		// Payload, then finding: each refusal is clean and leaves the source.
+		for fail_at in 1 ..= 3 {
+			tracking: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&tracking, context.allocator)
+			defer mem.tracking_allocator_destroy(&tracking)
+			denial := Denied{backing = mem.tracking_allocator(&tracking), fail_at = fail_at, sticky = true}
+			context.temp_allocator = refused
+			entry, made := entry_make(req, sig, mem.Allocator{denied_proc, &denial}, at)
+			testing.expect_value(t, made, fail_at == 3)
+			if made {
+				testing.expect_value(t, entry.id, sha256(reference[:]))
+				entry_release(&entry, mem.Allocator{denied_proc, &denial})
+			}
+			testing.expect_value(t, len(tracking.allocation_map), 0)
+			testing.expect_value(t, len(req.payload), MAX_TEXT)
+		}
+	}
+
+	// A repeat is recognised from complete requests only.
+	s := state_init()
+	defer state_release(&s)
+	entry, made := entry_make(delegated, Signature{0 = 1}, s.allocator, 41)
+	if !testing.expect(t, made) {return}
+	if _, err := append(&s.handover.log, entry); !testing.expect(t, err == nil) {
+		entry_release(&entry, s.allocator)
+		return
+	}
+	other := delegated
+	other.finding = "other"
+	{
+		context.temp_allocator = refused
+		same := delegated
+		r, found := repeated(&s, &same, Signature{0 = 1})
+		testing.expect(t, found && r.replayed && r.reason == .None)
+		r, found = repeated(&s, &other, Signature{0 = 1})
+		testing.expect(t, found && !r.replayed && r.reason == .Conflict)
+	}
+
+	canon := session_canonical(&session, context.allocator)
+	defer delete(canon)
+	if !testing.expect_value(t, len(canon), 336 + len(DEMO) + MAX_TEXT) {return}
+	reference := make([dynamic]u8, 0, len(canon) + 64)
+	defer delete(reference)
+	append(&reference, ..canon)
+	sig := Signature{0 = 2}
+	append(&reference, ..sig[:])
+	full := sha256(reference[:])
+	want_id: Request_ID
+	copy(want_id[:], full[:16])
+	testing.expect(t, session_matches(&session, canon) && !session_matches(&session, canon[1:]))
+	context.temp_allocator = refused
+	testing.expect_value(t, session_request_id(&session, sig), want_id)
+	testing.expect(t, session_canonical(&session, refused) == nil)
+	denial := Denied{backing = context.allocator, fail_at = 1, sticky = true}
+	_, noted := session_entry_make(session, sig, 9, mem.Allocator{denied_proc, &denial})
+	testing.expect(t, !noted)
+}
+
+// The signed task digest covers every field in a fixed order, short and long,
+// with no temporary storage.
+@(test)
+task_content_covers_the_whole_task :: proc(t: ^testing.T) {
+	long: [MAX_TEXT]u8
+	for i in 0 ..< MAX_TEXT {long[i] = 't'}
+	none := Denied{backing = context.allocator, fail_at = 1, sticky = true}
+	for title in ([2]string{"x", string(long[:])}) {
+		task := Task{id = 0x0102, topic = T(DEMO), kind = .Task, status = .Todo, revision = 5, edit_version = 6, title = title}
+		// id, topic length and bytes, kind, status, revision, edit version,
+		// title length and bytes; integers little endian.
+		wire := make([dynamic]u8, 0, 64 + len(DEMO) + len(title))
+		defer delete(wire)
+		append(&wire, 2, 1, 0, 0, 0, 0, 0, 0)
+		append(&wire, u8(len(DEMO)))
+		append(&wire, DEMO)
+		append(&wire, u8(Kind.Task), u8(Status.Todo))
+		append(&wire, 5, 0, 0, 0, 0, 0, 0, 0)
+		append(&wire, 6, 0, 0, 0, 0, 0, 0, 0)
+		append(&wire, u8(len(title)), u8(len(title) >> 8), 0, 0)
+		append(&wire, title)
+		context.temp_allocator = mem.Allocator{denied_proc, &none}
+		base := task_content(&task)
+		testing.expect_value(t, base, sha256(wire[:]))
+		changed: [7]Task
+		for &other in changed {other = task}
+		changed[0].id += 1
+		changed[1].topic = T("topic:other")
+		changed[2].kind = .Folder
+		changed[3].status = .Done
+		changed[4].revision += 1
+		changed[5].edit_version += 1
+		changed[6].title = title[1:]
+		for &other in changed {testing.expect(t, task_content(&other) != base)}
+	}
+}

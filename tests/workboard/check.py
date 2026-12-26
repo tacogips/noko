@@ -11,13 +11,19 @@ import subprocess
 import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+sys.path.append(str(Path(__file__).resolve().parents[1]))
 import check_modes  # noqa: E402
+import native_tests  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/workboard"
 TESTS = ROOT / "tests/workboard"
 SEEDS = 20
 STEPS = 30
+# Store cases over the real codec and private directories. The barrier define
+# gives the replacement case its content.
+STORE_CASES = ("store.dependency_history_codec_needs_no_temporary_growth",
+               "store.a_newer_image_is_a_replacement_and_nothing_else_is")
 CONTROLS = {
     # mutant: (unit test that must fail, replay field that must differ)
     "stale_bypass": ("stale_version_wins_and_changes_nothing", "status"),
@@ -88,6 +94,11 @@ def main():
         run("pure-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}",
                              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/pure-{mode}"])
+    binaries = native_tests.Binaries(work, run)
+    for mode in check_modes.select(("none", "speed")):
+        binaries.select("store-" + mode, PKG / "store",
+                        ["-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                         "-define:ODIN_TEST_THREADS=1", "-define:WORKBOARD_READ_BARRIER=true"], STORE_CASES)
     # Seeded defects make exactly the intended unit test fail.
     for mutant, (test, _) in CONTROLS.items():
         text = run("pure-control-" + mutant,

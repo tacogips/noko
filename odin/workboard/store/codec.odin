@@ -92,7 +92,7 @@ ENVELOPE_BYTES :: len(MAGIC_WRAPPED_DEPS) + 4
 @(private)
 PAIR_BYTES :: 2 * 8
 @(private)
-MAX_REQUEST :: 1024 + 2 * wb.MAX_TEXT
+MAX_REQUEST :: wb.CANON_MAX
 
 // Private cursor over borrowed bytes. Every read checks the bound first.
 @(private)
@@ -442,10 +442,8 @@ get_handover :: proc(r: ^Reader, s: ^wb.State, allocator: mem.Allocator, delegat
 		if canon == nil || sigb == nil {return .Corrupt}
 		req, ok := wb.request_parse(canon)
 		if !ok {return .Corrupt}
-		again := wb.request_canonical(&req, context.temp_allocator)
-		same := string(again) == string(canon)
-		delete(again, context.temp_allocator)
-		if !same {return .Corrupt}
+		// Compared in place, so only damaged bytes read as corrupt.
+		if !wb.request_matches(&req, canon) {return .Corrupt}
 		sig: wb.Signature
 		copy(sig[:], sigb)
 		at: u64
@@ -482,10 +480,7 @@ get_sessions :: proc(r: ^Reader, s: ^wb.State, allocator: mem.Allocator) -> wb.R
 		if r.bad || at == 0 {return .Corrupt}
 		intent, ok := wb.session_parse(canon)
 		if !ok {return .Corrupt}
-		again := wb.session_canonical(&intent, context.temp_allocator)
-		same := string(again) == string(canon)
-		delete(again, context.temp_allocator)
-		if !same {return .Corrupt}
+		if !wb.session_matches(&intent, canon) {return .Corrupt}
 		sig: wb.Signature
 		copy(sig[:], sigb)
 		e, eok := wb.session_entry_make(intent, sig, at, allocator)
@@ -608,17 +603,13 @@ encode :: proc(s: ^wb.State, allocator := context.allocator) -> (out: []u8, why:
 handover_size :: proc(s: ^wb.State) -> int {
 	n := 16 + 8 + 8 + 4
 	for &e in s.handover.log {
-		canon := wb.request_canonical(&e.req, context.temp_allocator)
-		n += 4 + len(canon) + 64
+		n += 4 + wb.request_size(&e.req) + 64
 		if e.req.delegation.present {n += 8}
-		delete(canon, context.temp_allocator)
 	}
 	if len(s.handover.sessions) > 0 {
 		n += 4
 		for &e in s.handover.sessions {
-			canon := wb.session_canonical(&e.intent, context.temp_allocator)
-			n += 4 + len(canon) + 64 + 8 + 32
-			delete(canon, context.temp_allocator)
+			n += 4 + wb.session_size(&e.intent) + 64 + 8 + 32
 		}
 	}
 	return n
@@ -758,20 +749,27 @@ encode_image :: proc(s: ^wb.State, allocator: mem.Allocator) -> (out: []u8, why:
 		put_u64(buf, &at, h.inode)
 		put_u32(buf, &at, u32(len(h.log)))
 		for &e in h.log {
-			canon := wb.request_canonical(&e.req, context.temp_allocator)
-			put_u32(buf, &at, u32(len(canon)))
-			put_bytes(buf, &at, string(canon))
-			delete(canon, context.temp_allocator)
+			// The record is written behind its own length, within buf.
+			n, ok := wb.request_write(&e.req, buf[min(at + 4, len(buf)):])
+			if !ok {
+				delete(buf, allocator)
+				return nil, .Corrupt
+			}
+			put_u32(buf, &at, u32(n))
+			at += n
 			put_bytes(buf, &at, string(e.sig[:]))
 			if e.req.delegation.present {put_u64(buf, &at, e.at)}
 		}
 		if len(h.sessions) > 0 {
 			put_u32(buf, &at, u32(len(h.sessions)))
 			for &e in h.sessions {
-				canon := wb.session_canonical(&e.intent, context.temp_allocator)
-				put_u32(buf, &at, u32(len(canon)))
-				put_bytes(buf, &at, string(canon))
-				delete(canon, context.temp_allocator)
+				n, ok := wb.session_write(&e.intent, buf[min(at + 4, len(buf)):])
+				if !ok {
+					delete(buf, allocator)
+					return nil, .Corrupt
+				}
+				put_u32(buf, &at, u32(n))
+				at += n
 				put_bytes(buf, &at, string(e.sig[:]))
 				put_u64(buf, &at, e.at)
 				put_bytes(buf, &at, string(e.id[:]))

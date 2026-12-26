@@ -7,12 +7,15 @@ import mx "../../connectors/matrix"
 import secret "../../connectors/secret"
 import transport "../../connectors/transport"
 import flowrun "../../flowrun"
-import pdfcli "../../pdfcli"
 import cli "../../specialistcli"
 import matrix_lanes "../../specialistmatrix"
+import "core:c"
 import "core:mem"
 import "core:os"
 import "core:strings"
+import "core:sync"
+import "core:sys/posix"
+import "core:time"
 import "core:unicode/utf8"
 
 @(private = "file")
@@ -31,10 +34,123 @@ Spec_Matrix :: struct {
 	lanes:   matrix_lanes.Lanes,
 }
 
+// Attempts, a millisecond apart, to wait for another lane's line.
+@(private = "file")
+NOTE_LOCK_TRIES :: 10
+
+// How often one interrupted flag call is made before it counts as failed.
+@(private)
+NOTE_CONTROL_TRIES :: 4
+
+// <sys/fcntl.h>: a write to a closed pipe returns EPIPE and raises no signal.
+@(private)
+NOTE_SET_NOSIGPIPE :: posix.FCNTL_Cmd(73)
+@(private)
+NOTE_GET_NOSIGPIPE :: posix.FCNTL_Cmd(74)
+
+// The calls on the borrowed stream, so that a test can refuse each one. The zero
+// value of a member is the real call.
+// lifetime: ctx is the caller's and outlives the one call.
+@(private)
+Note_Ops :: struct {
+	ctx:   rawptr,
+	ctl:   proc(ctx: rawptr, fd: posix.FD, cmd: posix.FCNTL_Cmd, arg: c.int) -> (c.int, posix.Errno),
+	write: proc(ctx: rawptr, fd: posix.FD, data: []u8) -> (int, posix.Errno),
+}
+
+// The lanes share standard error: one of them at a time changes its flags.
+@(private)
+spec_matrix_note_lock: sync.Mutex
+
 // Called from the lane threads.
 @(private = "file")
 spec_matrix_note :: proc(text: string) {
-	_ = pdfcli.write_all(.Err, strings.concatenate({text, "\n"}, context.temp_allocator))
+	_ = spec_matrix_note_to(posix.STDERR_FILENO, text)
+}
+
+// One fcntl with an int argument. False when it failed or stayed interrupted.
+@(private = "file")
+note_control :: proc(ops: Note_Ops, fd: posix.FD, cmd: posix.FCNTL_Cmd, arg: c.int = 0) -> (c.int, bool) {
+	for _ in 0 ..< NOTE_CONTROL_TRIES {
+		value: c.int
+		err: posix.Errno
+		if ops.ctl != nil {
+			value, err = ops.ctl(ops.ctx, fd, cmd, arg)
+		} else {
+			value = posix.fcntl(fd, cmd, arg)
+			if value == -1 {err = posix.errno()}
+		}
+		if value != -1 {return value, true}
+		if err != .EINTR {break}
+	}
+	return -1, false
+}
+
+// What fd takes at once. Any refusal, an interrupted write too, ends the line.
+@(private = "file")
+note_send :: proc(ops: Note_Ops, fd: posix.FD, line: string) -> bool {
+	data := transmute([]u8)line
+	done := 0
+	for done < len(data) {
+		wrote: int
+		if ops.write != nil {
+			wrote, _ = ops.write(ops.ctx, fd, data[done:])
+		} else {
+			rest := data[done:]
+			wrote = int(posix.write(fd, raw_data(rest), uint(len(rest))))
+		}
+		if wrote <= 0 {return false}
+		done += wrote
+	}
+	return true
+}
+
+// One advisory line that never waits for its reader: a lane holds up the join
+// of the service while its lease is held. Nothing is written unless a closed
+// reader cannot raise SIGPIPE and fd is nonblocking. What fd then takes at once
+// is written; a refusal ends it, and a line that another lane keeps waiting is
+// dropped. Both settings of fd are put back. No signal handler is touched. False
+// means that not every byte was taken or a setting could not be restored.
+@(private)
+spec_matrix_note_to :: proc(fd: posix.FD, text: string, ops := Note_Ops{}) -> bool {
+	line, failed := strings.concatenate({text, "\n"}, context.temp_allocator)
+	if failed != nil {return false}
+	locked := false
+	for _ in 0 ..< NOTE_LOCK_TRIES {
+		locked = sync.mutex_try_lock(&spec_matrix_note_lock)
+		if locked {break}
+		time.sleep(time.Millisecond)
+	}
+	if !locked {return false}
+	defer sync.mutex_unlock(&spec_matrix_note_lock)
+
+	quiet, quiet_read := note_control(ops, fd, NOTE_GET_NOSIGPIPE)
+	flags, flags_read := note_control(ops, fd, .GETFL)
+	if !quiet_read || !flags_read {return false}
+	// First the protection: it must hold before the stream is changed or written.
+	quiet_changed := false
+	if quiet == 0 {
+		if _, ok := note_control(ops, fd, NOTE_SET_NOSIGPIPE, 1); !ok {return false}
+		quiet_changed = true
+	}
+
+	nonblock := transmute(c.int)posix.O_Flags{.NONBLOCK}
+	flags_changed := false
+	ready := flags & nonblock != 0
+	if !ready {
+		if _, ok := note_control(ops, fd, .SETFL, flags | nonblock); ok {
+			flags_changed = true
+			now, read := note_control(ops, fd, .GETFL)
+			ready = read && now & nonblock != 0
+		}
+	}
+	delivered := ready && note_send(ops, fd, line)
+
+	// The stream is shared: both are tried, in this order, whatever came before.
+	flags_back, quiet_back := true, true
+	if flags_changed {_, flags_back = note_control(ops, fd, .SETFL, flags)}
+	if quiet_changed {_, quiet_back = note_control(ops, fd, NOTE_SET_NOSIGPIPE, quiet)}
+	return delivered && flags_back && quiet_back
 }
 
 @(private = "file")

@@ -329,6 +329,7 @@ LATER :: "a later occupant"
 Capture_Rival :: struct {
 	what:      Capture_Case,
 	home_root: string,
+	failed:    bool, // an interference could not be prepared or made
 	before:    int,
 	after:     int,
 	owned:     [2]Object_Id, // the install's sidecar and tree as they were captured
@@ -336,13 +337,67 @@ Capture_Rival :: struct {
 	later:     Object_Id, // what took the public name after the capture
 }
 
+// The one private folder a cleanup made directly below home_root. A missing,
+// second, shared or unlisted holder is no holder.
 @(private = "file")
-holder_of :: proc(home_root: string) -> string {
-	names, _ := entry_names(home_root)
+holder_of :: proc(home_root: string, allocator := context.temp_allocator) -> (string, bool) {
+	names, listed := entry_names(home_root)
+	if !listed {return "", false}
+	found := ""
 	for name in names {
-		if strings.has_prefix(name, ".discard.") {return join(home_root, name)}
+		if !strings.has_prefix(name, ".discard.") {continue}
+		if found != "" {return "", false}
+		found = name
 	}
-	return ""
+	path, placed := within(home_root, found, allocator)
+	if !placed {return "", false}
+	spelled, error := strings.clone_to_cstring(path, allocator)
+	if error != nil || spelled == nil {return "", false}
+	s: posix.stat_t
+	if posix.lstat(spelled, &s) != .OK {return "", false}
+	mode := mode_of(s)
+	if mode & TYPE_MASK != TYPE_DIR || mode & 0o777 != 0o700 || u32(s.st_uid) != u32(posix.geteuid()) {return "", false}
+	return path, true
+}
+
+// The two operations an interference performs on a holder.
+@(private = "file")
+Holder_Effects :: struct {
+	data:   rawptr, // lifetime: owned by the test frame that calls disturb_holder
+	create: proc(data: rawptr, name: cstring) -> bool, // name is borrowed for the call
+	move:   proc(data: rawptr, from, to: cstring) -> bool,
+}
+
+@(private = "file")
+create_sentinel :: proc(_: rawptr, name: cstring) -> bool {
+	return create_named(name, transmute([]u8)string(SENTINEL), 0o600)
+}
+
+@(private = "file")
+move_object :: proc(_: rawptr, from, to: cstring) -> bool {
+	return posix.rename(from, to) == 0
+}
+
+// Neither operation is attempted unless every path below the verified holder was
+// prepared whole.
+@(private = "file")
+disturb_holder :: proc(what: Capture_Case, home_root: string, effects: Holder_Effects, allocator := context.temp_allocator) -> bool {
+	holder := holder_of(home_root, allocator) or_return
+	#partial switch what {
+	case .Holder_Not_Empty:
+		kept := within(holder, "kept", allocator) or_return
+		name, error := strings.clone_to_cstring(kept, allocator)
+		if error != nil || name == nil {return false}
+		return effects.create(effects.data, name)
+	case .Object_Lost:
+		object := within(holder, "object", allocator) or_return
+		moved := within(home_root, "moved-away", allocator) or_return
+		from, from_error := strings.clone_to_cstring(object, allocator)
+		to, to_error := strings.clone_to_cstring(moved, allocator)
+		if from_error != nil || to_error != nil || from == nil || to == nil {return false}
+		return effects.move(effects.data, from, to)
+	}
+	return false
 }
 
 // Put a fresh object holding text at path: a folder for the tree, else a file.
@@ -379,10 +434,8 @@ capture_at :: proc(data: rawptr, point: Install_Point) {
 			if at == 0 {r.later, _ = plant(paths[0], LATER, false)}
 		case .Swapped_Tree:
 			if at == 1 {r.later, _ = plant(paths[1], LATER, true)}
-		case .Holder_Not_Empty:
-			if at == 0 {_ = create_file(join(holder_of(r.home_root), "kept"), transmute([]u8)string(SENTINEL), 0o600)}
-		case .Object_Lost:
-			if at == 0 {_ = posix.rename(cstr(join(holder_of(r.home_root), "object")), cstr(join(r.home_root, "moved-away")))}
+		case .Holder_Not_Empty, .Object_Lost:
+			if at == 0 && !disturb_holder(r.what, r.home_root, {create = create_sentinel, move = move_object}) {r.failed = true}
 		case .Disposal_Fails:
 		}
 	}
@@ -442,6 +495,7 @@ captured_cleanup :: proc(t: ^testing.T, what: Capture_Case) {
 	diagnostic := strings.to_string(session.diag)
 	testing.expect_value(t, rival.before, 2)
 	testing.expect_value(t, rival.after, 2)
+	testing.expect(t, !rival.failed, diagnostic)
 
 	tree := join(home_root, "installed/demo")
 	sidecar := join(home_root, "verified-releases/demo.json")
@@ -477,7 +531,9 @@ captured_cleanup :: proc(t: ^testing.T, what: Capture_Case) {
 		testing.expect(t, len(retained) == 0 && len(left) == 1, diagnostic)
 		testing.expect(t, !strings.contains(diagnostic, "empty"), diagnostic)
 		if len(left) != 1 {return}
-		testing.expect_value(t, left[0], holder_of(home_root))
+		holder, held_once := holder_of(home_root)
+		testing.expect(t, held_once)
+		testing.expect_value(t, left[0], holder)
 		testing.expect(t, holds(join(left[0], "kept"), SENTINEL) && !exists(join(left[0], "object")))
 		testing.expect(t, !exists(tree) && !exists(sidecar))
 	case .Object_Lost:
@@ -710,7 +766,7 @@ release_world :: proc(t: ^testing.T) -> (out: Release_World, ready: bool) {
 
 // Installs release "demo" with serial 3 and returns the diagnostic.
 @(private = "file")
-install_release :: proc(t: ^testing.T, w: Release_World, faults: ^Faults) -> (code: int, diagnostic: string) {
+install_release :: proc(t: ^testing.T, w: Release_World, faults: ^Faults, project := "") -> (code: int, diagnostic: string) {
 	manifest, valid := px.parse_manifest(MANIFEST)
 	defer px.destroy_manifest(&manifest)
 	// -1 is no exit code, so a failed setup satisfies no expectation.
@@ -727,7 +783,8 @@ install_release :: proc(t: ^testing.T, w: Release_World, faults: ^Faults) -> (co
 	session := Session{env = fixture_env(w.world, faults)}
 	session.out = strings.builder_make()
 	session.diag = strings.builder_make()
-	code = install(&session, w.home_root, w.home_root, w.files, &manifest, "https://catalog.example.test/demo.zip", &release)
+	target := project == "" ? w.home_root : project
+	code = install(&session, target, w.home_root, w.files, &manifest, "https://catalog.example.test/demo.zip", &release)
 	return code, strings.to_string(session.diag)
 }
 
@@ -765,11 +822,13 @@ an_install_that_cannot_prepare_changes_nothing :: proc(t: ^testing.T) {
 		after, _, _ := read_file(join(w.home_root, INDEX_NAME), 1 << 20)
 		testing.expect_value(t, string(after), w.index)
 		testing.expect_value(t, serial_file(t, w), RECORDED)
+		no_serial_stage(t, w.home_root)
 		if code != EXIT_FAILURE {return}
 	}
 	// Digests, sorted references, the recorded serials and the new text.
 	testing.expect(t, faulted >= 4, "the preparation was hardly faulted")
 	testing.expect(t, exists(tree) && exists(sidecar))
+	no_serial_stage(t, w.home_root)
 	testing.expect_value(t, serial_file(t, w), `{"local":3,"other-reg":9}`)
 }
 
@@ -792,6 +851,7 @@ a_serial_that_is_not_recorded_is_named_after_the_publication :: proc(t: ^testing
 		testing.expect_value(t, code, EXIT_FAILURE)
 		testing.expect(t, strings.contains(diagnostic, row.says), diagnostic)
 		testing.expect_value(t, serial_file(t, w), row.recorded)
+		no_serial_stage(t, w.home_root)
 		// The index names the plugin and its tree and sidecar stay.
 		store, loaded := load_store(w.home_root)
 		testing.expect(t, loaded)
@@ -1212,4 +1272,601 @@ the_in_memory_fixture_never_reaches_transport :: proc(t: ^testing.T) {
 	testing.expect(t, unarchived.archive_fetches == 1 && unarchived.transports == 0 && unarchived.launches == 0)
 	installed_path, placed := within(w.env.home, ".noko/plugins/installed/remote")
 	testing.expect(t, placed && !exists(installed_path))
+}
+
+// The locked root holds a peer and the plugin, so reading it as empty would
+// replace the installed tree.
+@(test)
+a_failed_lookup_of_the_locked_root_is_not_an_empty_store :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w, made := make_world(t)
+	if !made {return}
+	defer remove_world(w)
+	if !installed_again(t, w, "peer", "other", "user") || !installed(t, w) {return}
+	home_root, rooted := store_root(w.env.home)
+	source, placed := within(w.root, "source")
+	if !testing.expect(t, rooted && placed) {return}
+	index := join(home_root, INDEX_NAME)
+	before, _, indexed := read_file(index, 1 << 20)
+	tree, found := identity_of(join(home_root, "installed/demo"))
+	if !testing.expect(t, indexed == .Ok && found) {return}
+
+	Row :: struct {
+		io:          bool,
+		allocation: int, // of the lookup's names: the C name, then the index path
+	}
+	for row in ([3]Row{{true, -1}, {false, 0}, {false, 1}}) {
+		fail := Fail_At{backing = context.temp_allocator, at = row.allocation}
+		faults := Faults{locked_root = {io = row.io}}
+		if !row.io {faults.locked_root.names = {fail_at_proc, &fail}}
+		result := run_node_install({"demo", "--source", source}, fixture_env(w, &faults), context.temp_allocator)
+		testing.expect_value(t, fail.hits, 0 if row.io else 1)
+		testing.expectf(t, result.code == EXIT_FAILURE && strings.contains(result.diagnostic, UNSAFE_STORE), "%v: %s", row, result.diagnostic)
+		after, _, _ := read_file(index, 1 << 20)
+		testing.expect_value(t, string(after), string(before))
+		now, present := identity_of(join(home_root, "installed/demo"))
+		testing.expect(t, present && now == tree, "the installed tree was replaced")
+	}
+	expect(t, run_node_install({"demo", "--source", source}, w.env, context.temp_allocator), EXIT_FAILURE, "already installed")
+
+	// A store that is really absent is still empty, not unsafe.
+	nowhere, named := within(w.root, "nowhere/.noko/plugins")
+	if !testing.expect(t, named) {return}
+	store, loaded := load_store(nowhere)
+	testing.expect(t, loaded && !store.present)
+	_, lost := load_store(nowhere, {io = true})
+	testing.expect(t, !lost)
+}
+
+@(private = "file")
+Recorded :: struct {
+	creates, moves: int,
+	first, second:  string,
+}
+
+@(private = "file")
+refuse_create :: proc(data: rawptr, name: cstring) -> bool {
+	r := (^Recorded)(data)
+	r.creates += 1
+	r.first = strings.clone(string(name), context.temp_allocator)
+	return false
+}
+
+@(private = "file")
+refuse_move :: proc(data: rawptr, from, to: cstring) -> bool {
+	r := (^Recorded)(data)
+	r.moves += 1
+	r.first = strings.clone(string(from), context.temp_allocator)
+	r.second = strings.clone(string(to), context.temp_allocator)
+	return false
+}
+
+// The interference of the capture cases never leaves its holder.
+@(test)
+holder_interference_stays_in_the_fixture :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w, made := make_world(t)
+	if !made {return}
+	defer remove_world(w)
+	base, placed := within(w.root, "probe")
+	if !testing.expect(t, placed && private_dir(base)) {return}
+	holder, named := within(base, ".discard.one")
+	second, also := within(base, ".discard.two")
+	if !testing.expect(t, named && also) {return}
+	refusing :: proc(r: ^Recorded) -> Holder_Effects {return {r, refuse_create, refuse_move}}
+
+	for what in ([2]Capture_Case{.Holder_Not_Empty, .Object_Lost}) {
+		seen: Recorded
+		// No holder at all.
+		testing.expect(t, !disturb_holder(what, base, refusing(&seen)))
+		if !testing.expect(t, private_dir(holder)) {return}
+		// A listing that cannot be read.
+		if !testing.expect(t, posix.chmod(cstr(base), {}) == .OK) {return}
+		testing.expect(t, !disturb_holder(what, base, refusing(&seen)))
+		if !testing.expect(t, posix.chmod(cstr(base), transmute(posix.mode_t)u16(0o700)) == .OK) {return}
+		// Two holders.
+		if !testing.expect(t, private_dir(second)) {return}
+		testing.expect(t, !disturb_holder(what, base, refusing(&seen)))
+		if !testing.expect(t, posix.rmdir(cstr(second)) == .OK) {return}
+		// Each path preparation lost in turn.
+		faulted := 0
+		for at := 0; ; at += 1 {
+			fail := Fail_At{backing = context.temp_allocator, at = at}
+			ran := disturb_holder(what, base, refusing(&seen), {fail_at_proc, &fail})
+			testing.expect(t, !ran)
+			if fail.hits == 0 {break}
+			faulted += 1
+			testing.expect_value(t, seen.creates + seen.moves, 0)
+		}
+		testing.expect(t, faulted >= 3, "the preparation was hardly faulted")
+		// The final C copy alone is refused: its size is the path and its end.
+		if what == .Holder_Not_Empty {
+			refused: Recorded
+			last := Fail_At{backing = context.temp_allocator, at = -1, size = len(join(holder, "kept")) + 1}
+			testing.expect(t, !disturb_holder(what, base, refusing(&refused), {fail_at_proc, &last}))
+			testing.expect_value(t, last.hits, 1)
+			testing.expect_value(t, last.later, 0)
+			testing.expect_value(t, refused.creates + refused.moves, 0)
+		}
+		// The healthy call makes the one intended operation inside the fixture.
+		if what == .Holder_Not_Empty {
+			testing.expect(t, seen.creates == 1 && seen.moves == 0)
+			testing.expect_value(t, seen.first, join(holder, "kept"))
+		} else {
+			testing.expect(t, seen.creates == 0 && seen.moves == 1)
+			testing.expect_value(t, seen.first, join(holder, "object"))
+			testing.expect_value(t, seen.second, join(base, "moved-away"))
+		}
+		if !testing.expect(t, posix.rmdir(cstr(holder)) == .OK) {return}
+	}
+}
+
+// Counts the removals that were asked for and performs none.
+@(private = "file")
+record_removal :: proc(data: rawptr, _: string) -> bool {
+	(^int)(data)^ += 1
+	return true
+}
+
+// The installed folder, the stage name, both trees, the sidecar folder, file
+// name and path, and the two C copies.
+@(private = "file")
+PREPARATIONS :: 9
+
+@(test)
+debris_removal_waits_for_every_prepared_path :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w, made := make_world(t)
+	if !made {return}
+	defer remove_world(w)
+	if !installed_again(t, w, "peer", "other", "user") || !installed_again(t, w, "third-source", "third", "user") {return}
+	home_root, rooted := store_root(w.env.home)
+	source, placed := within(w.root, "source")
+	if !testing.expect(t, rooted && placed) {return}
+	index := join(home_root, INDEX_NAME)
+	before, _, indexed := read_file(index, 1 << 20)
+	peers := [2]string{join(home_root, "installed/other"), join(home_root, "installed/third")}
+	first, has_first := identity_of(peers[0])
+	third, has_third := identity_of(peers[1])
+	// What an interrupted install left behind.
+	stage := join(home_root, "installed/.stage.demo")
+	if !testing.expect(t, indexed == .Ok && has_first && has_third && private_dir(stage)) {return}
+	if !testing.expect(t, create_file(join(stage, "junk"), transmute([]u8)string(SENTINEL), 0o600)) {return}
+
+	removals := 0
+	for at in 0 ..< PREPARATIONS {
+		fail := Fail_At{backing = context.temp_allocator, at = at}
+		faults := Faults{paths = {fail_at_proc, &fail}, removal = {&removals, record_removal}}
+		result := run_node_install({"demo", "--source", source}, fixture_env(w, &faults), context.temp_allocator)
+		testing.expect_value(t, fail.hits, 1)
+		testing.expectf(t, result.code == EXIT_FAILURE && strings.contains(result.diagnostic, "cannot be prepared"), "%d: %s", at, result.diagnostic)
+		testing.expect_value(t, removals, 0)
+		after, _, _ := read_file(index, 1 << 20)
+		testing.expect_value(t, string(after), string(before))
+		now_first, _ := identity_of(peers[0])
+		now_third, _ := identity_of(peers[1])
+		testing.expect(t, now_first == first && now_third == third)
+		testing.expect(t, exists(join(stage, "junk")) && !exists(join(home_root, "installed/demo")))
+	}
+
+	counted := Fail_At{backing = context.temp_allocator, at = -1}
+	healthy := Faults{paths = {fail_at_proc, &counted}}
+	result := run_node_install({"demo", "--source", source}, fixture_env(w, &healthy), context.temp_allocator)
+	testing.expectf(t, result.code == EXIT_OK, "%s", result.diagnostic)
+	// Every preparation was one of the rows above.
+	testing.expect_value(t, counted.seen, PREPARATIONS)
+	testing.expect(t, !exists(stage) && !exists(join(home_root, "installed/demo/junk")))
+	testing.expect(t, exists(join(home_root, "installed/demo/run.sh")))
+	now_first, _ := identity_of(peers[0])
+	now_third, _ := identity_of(peers[1])
+	testing.expect(t, now_first == first && now_third == third)
+}
+
+@(private = "file")
+OPTIONAL :: "optional bytes\x00\xff"
+
+// A source with a nested folder: eight files before an optional one, which is
+// therefore the ninth collected and the one a second list growth would carry.
+@(private = "file")
+nested_world :: proc(t: ^testing.T) -> (w: World, source: string, ready: bool) {
+	w = make_world(t) or_return
+	placed: bool
+	source, placed = within(w.root, "source")
+	nested, named := within(w.root, "source/nested")
+	if !testing.expect(t, placed && named && private_dir(nested)) {return}
+	for i in 0 ..< 8 {
+		filler := fmt.tprintf("%s/f%02d", nested, i)
+		if !testing.expect(t, create_file(filler, transmute([]u8)filler, 0o600)) {return}
+	}
+	if !testing.expect(t, create_file(join(nested, "optional.dat"), transmute([]u8)string(OPTIONAL), 0o600)) {return}
+	return w, source, true
+}
+
+@(private = "file")
+installs_whole_tree :: proc(t: ^testing.T, w: World, source: string) {
+	home_root, rooted := store_root(w.env.home)
+	if !testing.expect(t, rooted) {return}
+	wanted, read_source := read_tree(source)
+	got, read_installed := read_tree(join(home_root, "installed/demo"))
+	if !testing.expect(t, read_source && read_installed) {return}
+	testing.expect_value(t, len(got), 11)
+	if !testing.expect_value(t, len(got), len(wanted)) {return}
+	optional := false
+	for file, i in got {
+		testing.expect_value(t, file.path, wanted[i].path)
+		testing.expect_value(t, file.executable, wanted[i].executable)
+		testing.expect_value(t, string(file.data), string(wanted[i].data))
+		if file.path == "nested/optional.dat" {optional = string(file.data) == OPTIONAL}
+	}
+	testing.expect(t, optional, "the optional resource is not whole")
+}
+
+@(private = "file")
+refused_source :: proc(t: ^testing.T, w: World, source: string, faults: ^Faults) {
+	result := run_node_install({"demo", "--source", source}, fixture_env(w, faults), context.temp_allocator)
+	testing.expectf(t, result.code == EXIT_FAILURE && strings.contains(result.diagnostic, "plugin source is unsafe or too large"), "%s", result.diagnostic)
+	installed_tree, placed := within(w.env.home, ".noko/plugins/installed/demo")
+	index, named := within(w.env.home, ".noko/plugins/registry.json")
+	testing.expect(t, placed && named && !exists(installed_tree) && !exists(index))
+}
+
+@(test)
+an_incomplete_source_tree_is_never_installed :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	// Listings, name copies and paths; then the collected files.
+	for files in ([2]bool{false, true}) {
+		w, source, ready := nested_world(t)
+		if !ready {return}
+		defer remove_world(w)
+		faulted := 0
+		for at := 0; ; at += 1 {
+			fail := Fail_At{backing = context.temp_allocator, at = at}
+			faults: Faults
+			if files {faults.walk.files = {fail_at_proc, &fail}} else {faults.walk.names = {fail_at_proc, &fail}}
+			if at > 1000 {testing.fail_now(t, "the walk does not end")}
+			result := run_node_install({"demo", "--source", source}, fixture_env(w, &faults), context.temp_allocator)
+			if fail.hits == 0 {
+				testing.expectf(t, result.code == EXIT_OK, "%s", result.diagnostic)
+				break
+			}
+			faulted += 1
+			// A tree that was published over a lost entry ends the row.
+			if !testing.expectf(t, result.code == EXIT_FAILURE && strings.contains(result.diagnostic, "plugin source is unsafe or too large"), "%d: %s", at, result.diagnostic) {return}
+			installed_tree, placed := within(w.env.home, ".noko/plugins/installed/demo")
+			testing.expect(t, placed && !exists(installed_tree))
+		}
+		testing.expect(t, faulted >= (2 if files else 20))
+		installs_whole_tree(t, w, source)
+	}
+
+	// A directory read that fails after any prefix, the end included.
+	w, source, ready := nested_world(t)
+	if !ready {return}
+	defer remove_world(w)
+	closing := Faults{walk = {close_fails = true}}
+	refused_source(t, w, source, &closing)
+	failed := 0
+	for at := 1; at < 1000; at += 1 {
+		faults := Faults{walk = {eio_at = at}}
+		result := run_node_install({"demo", "--source", source}, fixture_env(w, &faults), context.temp_allocator)
+		if faults.walk.reads < at {
+			testing.expectf(t, result.code == EXIT_OK, "%s", result.diagnostic)
+			break
+		}
+		failed += 1
+		testing.expectf(t, result.code == EXIT_FAILURE && strings.contains(result.diagnostic, "plugin source is unsafe"), "%d: %s", at, result.diagnostic)
+		if result.code == EXIT_OK {return}
+	}
+	// Both folders' entries, their dot entries and their ends.
+	testing.expect(t, failed >= 17)
+	installs_whole_tree(t, w, source)
+}
+
+@(test)
+a_serial_that_cannot_be_staged_installs_nothing :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	for project in ([2]bool{false, true}) {
+		for step in ([4]Create_Fault{.Create, .Write, .Sync, .Close}) {
+			w, ready := release_world(t)
+			defer remove_world(w.world)
+			if !ready {return}
+			target := w.home_root
+			if project {
+				rooted: bool
+				target, rooted = store_root(w.world.env.cwd)
+				if !testing.expect(t, rooted) {return}
+			}
+			index := join(target, INDEX_NAME)
+			before, _, existed := read_file(index, 1 << 20)
+			faults := Faults{serial_stage = step}
+			code, diagnostic := install_release(t, w, &faults, target)
+			testing.expect_value(t, code, EXIT_FAILURE)
+			testing.expect(t, strings.contains(diagnostic, "cannot be staged; nothing was installed"), diagnostic)
+			after, _, remains := read_file(index, 1 << 20)
+			testing.expect_value(t, remains, existed)
+			testing.expect_value(t, string(after), string(before))
+			testing.expect_value(t, serial_file(t, w), RECORDED)
+			for left in ([3]string{"installed/demo", "installed/.stage.demo", "verified-releases/demo.json"}) {
+				testing.expect(t, !exists(join(target, left)), left)
+			}
+			no_serial_stage(t, w.home_root)
+
+			retry: Faults
+			code, diagnostic = install_release(t, w, &retry, target)
+			testing.expectf(t, code == EXIT_OK, "%s", diagnostic)
+			testing.expect_value(t, serial_file(t, w), `{"local":3,"other-reg":9}`)
+			testing.expect(t, exists(join(target, "installed/demo/run.sh")))
+			testing.expect_value(t, exists(join(target, "verified-releases/demo.json")), !project)
+			no_serial_stage(t, w.home_root)
+		}
+	}
+}
+
+// Another writer takes the serial stage out of its holder at one point, and may
+// put its own file under the same name. The original is kept, so that the
+// replacement cannot reuse its inode. With a destination the stage stays and
+// the other writer only takes that name in the holder.
+@(private = "file")
+Serial_Rival :: struct {
+	point:             Install_Point,
+	remove_only:       bool,
+	destination:       string,
+	home_root:         string,
+	hits:              int,
+	failed:            bool,
+	holder:            string,
+	original, planted: Object_Id,
+}
+
+@(private = "file")
+FOREIGN_SERIAL :: "{}"
+
+@(private = "file")
+serial_rival_at :: proc(data: rawptr, point: Install_Point) {
+	r := (^Serial_Rival)(data)
+	if point != r.point {return}
+	r.hits += 1
+	r.failed = true
+	names, listed := entry_names(r.home_root)
+	if !listed {return}
+	for name in names {
+		if !strings.has_prefix(name, ".serial.") {continue}
+		if r.holder != "" {return}
+		placed: bool
+		r.holder, placed = within(r.home_root, name)
+		if !placed {return}
+	}
+	stage, staged := within(r.holder, "stage")
+	saved, kept := within(r.home_root, "saved-serial")
+	if !staged || !kept {return}
+	found: bool
+	r.original, found = identity_of(stage)
+	if !found {return}
+	if r.destination != "" {
+		occupied, inside := within(r.holder, r.destination)
+		if !inside || !create_file(occupied, transmute([]u8)string(FOREIGN_SERIAL), 0o600) {return}
+		r.planted, found = identity_of(occupied)
+		r.failed = !found
+		return
+	}
+	if posix.rename(cstr(stage), cstr(saved)) != 0 {return}
+	if !r.remove_only {
+		if !create_file(stage, transmute([]u8)string(FOREIGN_SERIAL), 0o600) {return}
+		r.planted, found = identity_of(stage)
+		if !found {return}
+	}
+	r.failed = false
+}
+
+@(private = "file")
+scope_root :: proc(t: ^testing.T, w: Release_World, project: bool) -> (string, bool) {
+	if !project {return w.home_root, true}
+	target, rooted := store_root(w.world.env.cwd)
+	return target, testing.expect(t, rooted)
+}
+
+@(test)
+a_substituted_serial_stage_is_never_published :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	Row :: struct {
+		point:        Install_Point,
+		step:         Create_Fault,
+		index_rename: bool,
+		says:         string,
+	}
+	rows := [4]Row {
+		{.Before_Index, .None, false, "the staged catalog serial was lost or replaced"},
+		{.Serial_Opened, .Write, false, "cannot be staged; nothing was installed"},
+		{.Serial_Opened, .Close, false, "cannot be staged; nothing was installed"},
+		{.Serial_Cleanup, .None, true, "publishing the plugin record failed"},
+	}
+	for project in ([2]bool{false, true}) {
+		for row in rows {
+			w, ready := release_world(t)
+			defer remove_world(w.world)
+			if !ready {return}
+			target, rooted := scope_root(t, w, project)
+			if !rooted {return}
+			index := join(target, INDEX_NAME)
+			before, _, existed := read_file(index, 1 << 20)
+			peer, found := identity_of(join(w.home_root, "installed/other"))
+			if !testing.expect(t, found) {return}
+			rival := Serial_Rival{point = row.point, home_root = w.home_root}
+			faults := Faults {
+				serial_stage = row.step,
+				index_rename = row.index_rename,
+				at           = serial_rival_at,
+				data         = &rival,
+			}
+			code, diagnostic := install_release(t, w, &faults, target)
+			testing.expect_value(t, code, EXIT_FAILURE)
+			testing.expect(t, rival.hits == 1 && !rival.failed, diagnostic)
+			testing.expect(t, strings.contains(diagnostic, row.says), diagnostic)
+			after, _, remains := read_file(index, 1 << 20)
+			testing.expect_value(t, remains, existed)
+			testing.expect_value(t, string(after), string(before))
+			testing.expect_value(t, serial_file(t, w), RECORDED)
+			now, present := identity_of(join(w.home_root, "installed/other"))
+			testing.expect(t, present && now == peer)
+			for left in ([3]string{"installed/demo", "installed/.stage.demo", "verified-releases/demo.json"}) {
+				testing.expect(t, !exists(join(target, left)), left)
+			}
+			// Abandonment had already captured the other writer's file.
+			kept := join(rival.holder, "drop" if row.point == .Serial_Cleanup else "stage")
+			held, there := identity_of(kept)
+			testing.expect(t, there && held == rival.planted, diagnostic)
+			testing.expect(t, holds(kept, FOREIGN_SERIAL), diagnostic)
+			testing.expect(t, strings.contains(diagnostic, kept), diagnostic)
+			saved, original := identity_of(join(w.home_root, "saved-serial"))
+			testing.expect(t, original && saved == rival.original)
+		}
+	}
+}
+
+@(test)
+a_serial_lost_after_publication_keeps_the_plugin :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	for project in ([2]bool{false, true}) {
+		for remove_only in ([2]bool{false, true}) {
+			w, ready := release_world(t)
+			defer remove_world(w.world)
+			if !ready {return}
+			target, rooted := scope_root(t, w, project)
+			if !rooted {return}
+			rival := Serial_Rival{point = .Serial_Published, remove_only = remove_only, home_root = w.home_root}
+			faults := Faults{at = serial_rival_at, data = &rival}
+			code, diagnostic := install_release(t, w, &faults, target)
+			testing.expect_value(t, code, EXIT_FAILURE)
+			testing.expect(t, rival.hits == 1 && !rival.failed, diagnostic)
+			testing.expect(t, strings.contains(diagnostic, "could not be confirmed; the plugin is kept"), diagnostic)
+			testing.expect(t, !strings.contains(diagnostic, "serial is unchanged"), diagnostic)
+			testing.expect(t, !strings.contains(diagnostic, "not confirmed durable"), diagnostic)
+			testing.expect_value(t, serial_file(t, w), RECORDED)
+			store, loaded := load_store(target)
+			testing.expect(t, loaded)
+			_, named := find_record(&store, "demo")
+			testing.expect(t, named)
+			testing.expect(t, exists(join(target, "installed/demo/run.sh")))
+			testing.expect_value(t, exists(join(target, "verified-releases/demo.json")), !project)
+			if remove_only {
+				no_serial_stage(t, w.home_root)
+			} else {
+				kept := join(rival.holder, "stage")
+				held, there := identity_of(kept)
+				testing.expect(t, there && held == rival.planted, diagnostic)
+				testing.expect(t, holds(kept, FOREIGN_SERIAL), diagnostic)
+				testing.expect(t, strings.contains(diagnostic, kept), diagnostic)
+			}
+		}
+	}
+}
+
+@(test)
+a_serial_capture_never_replaces_its_destination :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	Row :: struct {
+		point:        Install_Point,
+		destination:  string,
+		index_rename: bool,
+		says:         string,
+	}
+	// The transfer capture after the publication, then the removal capture
+	// after a refused one.
+	rows := [2]Row {
+		{.Serial_Published, "commit", false, "recording the catalog serial failed; the plugin is kept"},
+		{.Serial_Cleanup, "drop", true, "publishing the plugin record failed"},
+	}
+	for project in ([2]bool{false, true}) {
+		for row in rows {
+			w, ready := release_world(t)
+			defer remove_world(w.world)
+			if !ready {return}
+			target, rooted := scope_root(t, w, project)
+			if !rooted {return}
+			index := join(target, INDEX_NAME)
+			before, _, existed := read_file(index, 1 << 20)
+			peer, found := identity_of(join(w.home_root, "installed/other"))
+			if !testing.expect(t, found) {return}
+			rival := Serial_Rival{point = row.point, destination = row.destination, home_root = w.home_root}
+			faults := Faults{index_rename = row.index_rename, at = serial_rival_at, data = &rival}
+			code, diagnostic := install_release(t, w, &faults, target)
+			testing.expect_value(t, code, EXIT_FAILURE)
+			testing.expect(t, rival.hits == 1 && !rival.failed, diagnostic)
+			testing.expect(t, strings.contains(diagnostic, row.says), diagnostic)
+
+			occupied := join(rival.holder, row.destination)
+			held, there := identity_of(occupied)
+			testing.expect(t, there && held == rival.planted, diagnostic)
+			testing.expect(t, holds(occupied, FOREIGN_SERIAL), diagnostic)
+			testing.expect(t, strings.contains(diagnostic, occupied), diagnostic)
+			testing.expect_value(t, serial_file(t, w), RECORDED)
+			now, present := identity_of(join(w.home_root, "installed/other"))
+			testing.expect(t, present && now == peer)
+
+			stage := join(rival.holder, "stage")
+			if row.index_rename {
+				after, _, remains := read_file(index, 1 << 20)
+				testing.expect_value(t, remains, existed)
+				testing.expect_value(t, string(after), string(before))
+				for left in ([3]string{"installed/demo", "installed/.stage.demo", "verified-releases/demo.json"}) {
+					testing.expect(t, !exists(join(target, left)), left)
+				}
+				kept, remaining := identity_of(stage)
+				testing.expect(t, remaining && kept == rival.original, diagnostic)
+				testing.expect(t, strings.contains(diagnostic, stage), diagnostic)
+			} else {
+				store, loaded := load_store(target)
+				testing.expect(t, loaded)
+				_, named := find_record(&store, "demo")
+				testing.expect(t, named)
+				testing.expect(t, exists(join(target, "installed/demo/run.sh")))
+				testing.expect_value(t, exists(join(target, "verified-releases/demo.json")), !project)
+				// The proven stage was removed; only the other writer's file is left.
+				testing.expect(t, !exists(stage) && !exists(join(rival.holder, "drop")))
+			}
+		}
+	}
+}
+
+@(private = "file")
+no_serial_stage :: proc(t: ^testing.T, home_root: string, loc := #caller_location) {
+	names, listed := entry_names(home_root)
+	testing.expect(t, listed, loc = loc)
+	for name in names {
+		testing.expect(t, !strings.has_prefix(name, ".serial."), name, loc = loc)
+	}
+}
+
+@(test)
+a_lost_release_name_stops_the_discovery :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	publisher: Publisher
+	if !publisher_make(t, &publisher) {return}
+	remote := Package{"remote", "hello"}
+	extra := Package{"extra", "other"}
+	twin := Package{"twin", "hello"}
+	three := signed_index(&publisher, {remote, extra, twin})
+	two := signed_index(&publisher, {extra, remote})
+	w, made := make_world(t)
+	if !made {return}
+	defer remove_world(w)
+	if !write_config(t, w, &publisher) {return}
+
+	// The first matching name is lost once. The other match's archive is at
+	// hand, so a shortened list would install and launch it.
+	fail := Fail_At{backing = context.temp_allocator, at = 0}
+	lost := Faults{catalog_index = three, catalog_archive = release_archive(package_manifest(twin)), catalog_names = {fail_at_proc, &fail}}
+	if !balanced(t, w, {"exec", "hello"}, &lost, EXIT_FAILURE, LOOKUP_FAILED, 0) {return}
+	testing.expect_value(t, fail.hits, 1)
+	testing.expect(t, lost.archive_fetches == 0 && lost.launches == 0)
+	for id in ([2]string{".noko/plugins/installed/remote", ".noko/plugins/installed/twin"}) {
+		path, placed := within(w.env.home, id)
+		testing.expect(t, placed && !exists(path), id)
+	}
+
+	ambiguous := Faults{catalog_index = three}
+	if !balanced(t, w, {"exec", "hello"}, &ambiguous, EXIT_FAILURE, px.launch_refusal_text(.Ambiguous), 6) {return}
+	single := Faults{catalog_index = two, catalog_archive = release_archive(package_manifest(remote))}
+	if !balanced(t, w, {"exec", "hello"}, &single, 7, "", 5) {return}
+	testing.expect_value(t, single.launches, 1)
 }

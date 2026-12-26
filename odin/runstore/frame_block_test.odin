@@ -19,6 +19,8 @@ Disk :: struct {
 	prefix_end:   int,
 	reads:        int,
 	writes:       int,
+	tail_writes:  int, // of the candidate at and past the prefix
+	write_broken_at: int, // writing this offset or beyond fails; 0 is none
 	step:         int, // the most bytes of one transfer; 0 is all
 	interrupt:    bool, // every other call is EINTR
 	calls:        int,
@@ -39,7 +41,12 @@ disk_transfer :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bo
 	if at >= HEADER_BYTES && at < disk.prefix_end {
 		if write {disk.writes += 1} else {disk.reads += 1}
 	}
+	if write && disk.prefix_end > 0 && at >= disk.prefix_end {disk.tail_writes += 1}
 	if write {
+		if disk.write_broken_at != 0 {
+			if at >= disk.write_broken_at {return -1, false}
+			n = min(n, disk.write_broken_at-at)
+		}
 		if at+n > IMAGE {return -1, false}
 		copy(disk.images[fd][at:at+n], data[:n])
 		return n, false
@@ -503,5 +510,44 @@ a_carried_copy_writes_what_was_checked_before_a_failed_read :: proc(t: ^testing.
 			testing.expectf(t, string(disk.images[1][frame_at(0):frame_at(good)]) == string(disk.images[0][frame_at(0):frame_at(good)]), "%d good: checked frames", good)
 			testing.expectf(t, disk.images[1][frame_at(good)] == 0, "%d good: a later frame", good)
 		}
+	}
+}
+
+// The new frame and seal leave in one transfer. Short and interrupted ones
+// cross their seam with the same bytes, and a failure inside the seal is IO
+// with no successor.
+@(test)
+an_append_writes_its_new_frame_and_seal_as_one_tail :: proc(t: ^testing.T) {
+	want, made := image_buffer(context.allocator)
+	if !testing.expect(t, made) {return}
+	defer free(want)
+	for frames in ([?]int{0, 1, 15, 16, 17, 33}) {
+		summary, size := load(frames)
+		last, want_size := build(want[:], HEAD, frames+1)
+		prefix := HEADER_BYTES+frames*FRAME_BYTES
+		testing.expect_value(t, want_size, prefix+FRAME_BYTES+SEAL_BYTES)
+
+		disk.tail_writes, disk.writes = 0, 0
+		next, reason := stage(summary, size)
+		testing.expectf(t, reason == .None && next.digest == last, "%d frames: %v", frames, reason)
+		testing.expectf(t, disk.tail_writes == 1, "%d frames: %d tail writes", frames, disk.tail_writes)
+		testing.expectf(t, disk.writes == (frames+15)/16, "%d frames: %d prefix writes", frames, disk.writes)
+		testing.expectf(t, string(disk.images[1][:want_size]) == string(want[:want_size]), "%d frames: bytes", frames)
+
+		// 777 bytes a call: the second tail transfer spans the frame and the seal.
+		disk.step, disk.interrupt = 777, true
+		disk.images[1] = {}
+		next, reason = stage(summary, size)
+		testing.expectf(t, reason == .None && next.digest == last, "%d frames short: %v", frames, reason)
+		testing.expectf(t, string(disk.images[1][:want_size]) == string(want[:want_size]), "%d frames: short bytes", frames)
+
+		disk.step, disk.interrupt = 0, false
+		disk.images[1] = {}
+		disk.write_broken_at = prefix+FRAME_BYTES+40
+		next, reason = stage(summary, size)
+		testing.expectf(t, reason == .IO && next == (Summary{}), "%d frames cut: %v", frames, reason)
+		testing.expectf(t, string(disk.images[1][:disk.write_broken_at]) == string(want[:disk.write_broken_at]), "%d frames: cut bytes", frames)
+		testing.expectf(t, disk.images[1][want_size-1] == 0 && disk.images[1][disk.write_broken_at] == 0, "%d frames: past the cut", frames)
+		disk.write_broken_at = 0
 	}
 }

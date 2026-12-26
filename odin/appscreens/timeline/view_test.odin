@@ -356,6 +356,7 @@ texts :: proc(t: ^testing.T) {
 
 @(test)
 keyboard :: proc(t: ^testing.T) {
+	arrow_at_an_end_redraws(t)
 	f: Fake
 	defer fake_done(&f)
 	if !testing.expect(t, fake_history(&f, 30, "answer") != nil) {return}
@@ -1016,4 +1017,61 @@ refused_follow_wakes_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, finish(t, &r), want)
 	draw(t, &r)
 	testing.expect_value(t, r.hub.queued, 0)
+}
+
+// An arrow at an end of the runs or steps list brings its row back into view
+// without moving the selection, so it has to redraw. 30 runs of 44 in a list
+// 776 high end at 1320 - 776 = 544; 100 steps of 28 in a list 500 high end at
+// 2800 - 500 = 2300.
+@(private = "file")
+arrow_at_an_end_redraws :: proc(t: ^testing.T) {
+	f: Fake
+	defer fake_done(&f)
+	if !testing.expect(t, fake_history(&f, 30, "answer") != nil) {return}
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	numbers: [30]u64
+	for &n, i in numbers {n = u64(30 - i)}
+	if !testing.expect(t, publish_runs(&r, .Completed, ..numbers[:])) {return}
+	draw(t, &r)
+	draw(t, &r)
+	s := state_of(&r)
+	key :: proc(r: ^Rig, code: u16) {
+		appshell.shell_key(r.sh, {kind = .Down, key_code = code, modifiers = {.Function, .Numeric_Pad}})
+	}
+	for steps in ([2]bool{false, true}) {
+		count := 30
+		if steps {
+			// The steps are those of the selected run, the last one by now.
+			attempts: [100]u64
+			for &n, i in attempts {n = u64(i + 1)}
+			if !testing.expect(t, publish_attempts(&r, s.run, 0, attempts[:])) {return}
+			key(&r, window.KEY_RIGHT)
+			draw(t, &r)
+			count = len(attempts)
+		}
+		list := &s.steps if steps else &s.runs
+		x: f64 = 600 if steps else 300
+		end := i64(2300 * 64) if steps else i64(544 * 64)
+		for last in ([2]bool{false, true}) {
+			code: u16 = window.KEY_DOWN if last else window.KEY_UP
+			near := end if last else 0
+			far := i64(0) if last else end
+			for _ in 0 ..< count {key(&r, code)}
+			appshell.shell_scroll(r.sh, {x = x, y = 300, dy = 100000 if last else -100000, precise = true})
+			draw(t, &r)
+			testing.expect(t, !r.sh.dirty)
+			testing.expect_value(t, list.offset, far)
+			run, attempt := s.run, s.attempt
+			key(&r, code)
+			testing.expect(t, r.sh.dirty)
+			testing.expect_value(t, s.run, run)
+			testing.expect_value(t, s.attempt, attempt)
+			testing.expect_value(t, list.offset, near)
+			draw(t, &r)
+			key(&r, code)
+			testing.expect(t, !r.sh.dirty)
+		}
+	}
 }

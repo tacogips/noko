@@ -363,8 +363,8 @@ key_down :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool
 		changed := select(s, data.rows[next].number)
 		// The destination is known: nothing is searched for it.
 		s.place = {appshell.view_revision(v, ID), s.selected, next}
-		appshell.list_reveal(&s.list, list_area(v), len(data.rows), ROW, next)
-		return changed
+		revealed := appshell.list_reveal(&s.list, list_area(v), len(data.rows), ROW, next)
+		return changed || revealed
 	case window.KEY_ESCAPE:
 		changed, _ := step(s, {kind = .Back})
 		return changed

@@ -175,64 +175,6 @@ entry_make :: proc(req: Request, sig: Signature, allocator: mem.Allocator, at: u
 // ---- canonical bytes -------------------------------------------------------
 
 @(private)
-put_le :: proc(out: ^[dynamic]u8, v: u64) {
-	for i in 0 ..< 8 {append(out, u8(v >> (8 * u64(i))))}
-}
-
-@(private)
-put_blob :: proc(out: ^[dynamic]u8, b: []u8) {
-	n := u32(len(b))
-	for i in 0 ..< 4 {append(out, u8(n >> (8 * u32(i))))}
-	append(out, ..b)
-}
-
-// Length-delimited, versioned and unambiguous bytes that a signer signs.
-request_canonical :: proc(req: ^Request, allocator := context.allocator) -> []u8 {
-	out := make([dynamic]u8, 0, 512 + len(req.payload) + len(req.finding), allocator)
-	append(&out, req.delegation.present ? DELEGATED_MAGIC : REQUEST_MAGIC)
-	append(&out, u8(req.action))
-	t := req.topic
-	append(&out, t.n)
-	append(&out, ..t.bytes[:t.n])
-	put_le(&out, u64(req.task))
-	append(&out, ..req.actor[:])
-	append(&out, ..req.nonce[:])
-	put_le(&out, req.device)
-	put_le(&out, req.inode)
-	put_le(&out, req.version)
-	put_le(&out, req.revision)
-	append(&out, ..req.content[:])
-	put_le(&out, req.generation)
-	put_le(&out, req.attempt)
-	append(&out, ..req.prev[:])
-	append(&out, ..req.worker[:])
-	append(&out, ..req.reviewer[:])
-	put_le(&out, req.ref_seq)
-	append(&out, ..req.ref[:])
-	put_blob(&out, req.payload)
-	put_blob(&out, transmute([]u8)req.finding)
-	if d := &req.delegation; d.present {
-		append(&out, u8(d.route))
-		append(&out, ..d.id[:])
-		put_le(&out, d.bot)
-		put_le(&out, d.topic_device)
-		put_le(&out, d.topic_inode)
-		put_le(&out, d.policy)
-		put_le(&out, d.edit_version)
-		append(&out, ..d.owner[:])
-		append(&out, d.name.n)
-		append(&out, ..d.name.bytes[:d.name.n])
-		put_le(&out, d.epoch)
-		put_le(&out, d.prior_deadline)
-		put_le(&out, d.deadline)
-		append(&out, ..d.snapshot[:])
-		put_le(&out, d.question_id)
-		append(&out, transmute(u8)d.choices, u8(d.choice))
-	}
-	return out[:]
-}
-
-@(private)
 Cursor :: struct {
 	data: []u8,
 	at:   int,
@@ -345,48 +287,51 @@ delegation_parse :: proc(c: ^Cursor, d: ^Delegation) -> bool {
 	return true
 }
 
+// The request streams into the hash, so an identifier never covers a partial
+// entry.
 entry_id :: proc(req: ^Request, sig: Signature, at: u64 = 0) -> (id: Digest) {
-	canon := request_canonical(req, context.temp_allocator)
-	defer delete(canon, context.temp_allocator)
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
-	sha2.update(&ctx, canon)
+	c := Canon{hash = &ctx}
+	request_emit(&c, req)
 	sig_copy := sig
 	sha2.update(&ctx, sig_copy[:])
-	if req.delegation.present {
-		stamp: [8]u8
-		for i in 0 ..< 8 {stamp[i] = u8(at >> (8 * u64(i)))}
-		sha2.update(&ctx, stamp[:])
-	}
+	if req.delegation.present {put_le(&c, at)}
 	sha2.final(&ctx, id[:])
 	return
 }
 
 // Digest of the task fields a signer sees. Any visible edit changes it.
 task_content :: proc(t: ^Task) -> (d: Digest) {
-	buf := make([dynamic]u8, 0, 128 + len(t.title), context.temp_allocator)
-	defer delete(buf)
-	put_le(&buf, u64(t.id))
-	topic := t.topic
-	append(&buf, topic.n)
-	append(&buf, ..topic.bytes[:topic.n])
-	append(&buf, u8(t.kind), u8(t.status))
-	put_le(&buf, t.revision)
-	put_le(&buf, t.edit_version)
-	put_blob(&buf, transmute([]u8)t.title)
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
-	sha2.update(&ctx, buf[:])
+	c := Canon{hash = &ctx}
+	put_le(&c, u64(t.id))
+	topic := t.topic
+	canon_u8(&c, topic.n)
+	canon_bytes(&c, topic.bytes[:topic.n])
+	canon_u8(&c, u8(t.kind))
+	canon_u8(&c, u8(t.status))
+	put_le(&c, t.revision)
+	put_le(&c, t.edit_version)
+	put_blob(&c, transmute([]u8)t.title)
 	sha2.final(&ctx, d[:])
 	return
 }
 
+// A request of valid length is verified on the stack, so no refused allocation
+// reads as a bad signature. A longer one is refused by its length afterwards and
+// is verified in temporary memory; a refusal there fails closed.
 signature_ok :: proc(req: ^Request, sig: Signature) -> bool {
 	pub: ed25519.Public_Key
 	actor := req.actor
 	if !ed25519.public_key_set_bytes(&pub, actor[:]) {return false}
-	canon := request_canonical(req, context.temp_allocator)
-	defer delete(canon, context.temp_allocator)
+	stack: [CANON_MAX]u8 = ---
+	n, fits := request_write(req, stack[:])
+	canon := stack[:n]
+	if !fits {canon = request_canonical(req, context.temp_allocator)}
+	defer if !fits {delete(canon, context.temp_allocator)}
+	if len(canon) == 0 {return false}
 	s := sig
 	return ed25519.verify(&pub, canon, s[:])
 }

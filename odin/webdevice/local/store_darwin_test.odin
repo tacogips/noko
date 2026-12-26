@@ -700,3 +700,70 @@ ended_devices_are_never_visited :: proc(t: ^testing.T) {
 	testing.expect_value(t, steps[1], steps[0])
 	testing.expect(t, steps[0][0] > 0 && steps[0][1] > 0)
 }
+
+@(test)
+a_code_is_found_and_changed_under_one_writer :: proc(t: ^testing.T) {
+	now := i64(100000)
+	root := fresh_root(t, "codes") or_else ""
+	if root == "" {return}
+	s, ok := opened(t, root)
+	if !ok {return}
+	defer close(s)
+	// Two waiting devices show one code. The older has a long life and more
+	// newer rows in front of it than a listing holds.
+	older := put_device(t, s, "A", now - 5000, now + 50000, .Pending, "")
+	if !testing.expect(t, exec(s.db, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1100) INSERT INTO devices SELECT printf('u%042d',i), zeroblob(32), 'ABCDEFGH', ?1, ?2, 2, 'old', 0 FROM n", now - 200, now - 100)) {return}
+	newer := put_device(t, s, "B", now - 100, now + 100, .Pending, "")
+	put_device(t, s, "E", now - 100, now, .Pending, "")
+	put_device(t, s, "R", now - 100, now + 100, .Authorized, "al", true)
+	list, listing := devices(s, now)
+	testing.expect_value(t, listing, wd.Error.None)
+	testing.expect(t, list.truncated && is_listed(&list, newer) && !is_listed(&list, older))
+	release_devices(&list)
+
+	none: [wd.TOKEN_LEN]u8
+	id, selection, err := approve_code(s, "abcdefgh", "kim", now)
+	testing.expect(t, selection == .Several && err == .Invalid_Request && id == none)
+	held, _, several, refused := withdraw_code(s, "ABCDEFGH", now)
+	testing.expect(t, several == .Several && refused == .Invalid_Request && held == none)
+	waiting, counted := scalar(s.db, "SELECT count(*) FROM devices WHERE device_id IN (?1, ?2) AND status=0 AND revoked=0", older, newer)
+	testing.expect(t, counted && waiting == 2)
+
+	// Another handle changes one of them before the next write lock is taken.
+	other, attached := attach(root)
+	if !testing.expect_value(t, attached, wd.Error.None) {return}
+	_, cancelled := withdraw_device(other, newer, now)
+	testing.expect_value(t, cancelled, wd.Error.None)
+	close(other)
+	id, selection, err = approve_code(s, "abcdefgh", "kim", now)
+	testing.expect(t, selection == .One && err == .None && string(id[:]) == older)
+	approved, found := scalar(s.db, "SELECT count(*) FROM devices WHERE device_id=?1 AND status=1 AND user_name='kim'", older)
+	testing.expect(t, found && approved == 1)
+	id, selection, err = approve_code(s, "ABCDEFGH", "lee", now)
+	testing.expect(t, selection == .None && err == .Expired && id == none)
+
+	taken, next, one, withdrawn := withdraw_code(s, "AbCdEfGh", now)
+	testing.expect(t, one == .One && withdrawn == .None && next == .Authorized && string(taken[:]) == older)
+	taken, _, one, withdrawn = withdraw_code(s, "ABCDEFGH", now)
+	testing.expect(t, one == .None && withdrawn == .Expired && taken == none)
+
+	// A used device is reached by its ID only.
+	used := put_device(t, s, "C", now - 100, now + 100, .Consumed, "bo")
+	if !testing.expect(t, exec(s.db, "UPDATE devices SET code='ZZZZZZZZ' WHERE device_id=?1", used)) {return}
+	_, _, unseen, missing := withdraw_code(s, "zzzzzzzz", now)
+	testing.expect(t, unseen == .None && missing == .Expired)
+	direct, signed_out := withdraw_device(s, used, now)
+	testing.expect(t, signed_out == .None && direct == .Consumed)
+
+	// A refused user, a short code and an earlier clock change nothing.
+	last := put_device(t, s, "D", now - 100, now + 100, .Pending, "")
+	if !testing.expect(t, exec(s.db, "UPDATE devices SET code='QQQQQQQQ' WHERE device_id=?1", last)) {return}
+	id, selection, err = approve_code(s, "qqqqqqqq", "", now)
+	testing.expect(t, selection == .One && err == .Invalid_Request && id == none)
+	id, selection, err = approve_code(s, "qqqqqqq", "kim", now)
+	testing.expect(t, selection == .None && err == .Invalid_Request)
+	id, selection, err = approve_code(s, "qqqqqqqq", "kim", now - 1)
+	testing.expect(t, err == .Store_Unavailable && id == none)
+	pending, read := scalar(s.db, "SELECT count(*) FROM devices WHERE device_id=?1 AND status=0 AND user_name IS NULL", last)
+	testing.expect(t, read && pending == 1)
+}

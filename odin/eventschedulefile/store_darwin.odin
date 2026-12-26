@@ -6,7 +6,8 @@ package eventschedulefile
 // private. Writers hold an exclusive advisory lock on the ROOT descriptor,
 // which stays valid across replacement of the file. Replacement is a synced
 // same directory temporary file, a final snapshot comparison, an atomic rename
-// and a directory sync. Reads take no lock and create nothing.
+// and a directory sync. Reads take no lock and create nothing. A reader that
+// opened a file which was replaced before it was examined opens the new one.
 
 import "core:mem"
 import "core:sys/posix"
@@ -124,6 +125,7 @@ Step :: enum u8 {
 
 @(private)
 Hooks :: struct {
+	after_open:    proc(data: rawptr), // events.json is open and not yet examined
 	faults:        bit_set[Step],
 	before_rename: proc(data: rawptr),
 	data:          rawptr,
@@ -242,32 +244,54 @@ Snapshot_Error :: enum u8 {
 	Too_Large,
 	Read,
 	Memory,
+	Replaced, // a reader saw only files that a replacement had unlinked
 }
+
+// Opens of a reader that finds its file already replaced.
+@(private)
+SNAPSHOT_ATTEMPTS :: 4
 
 // One complete private snapshot of events.json below the pinned root.
 @(private)
-snapshot :: proc(root: i32, allocator: mem.Allocator) -> (data: []u8, id: Identity, mode: u32, err: Snapshot_Error) {
-	fd := esf_openat(root, CONFIG_NAME, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-	if fd < 0 {
-		return nil, {}, 0, .Missing if esf_errno()^ == 2 else .Unsafe
+snapshot :: proc(root: i32, allocator: mem.Allocator, reader := false, hooks := Hooks{}) -> (data: []u8, id: Identity, mode: u32, err: Snapshot_Error) {
+	for _ in 0 ..< SNAPSHOT_ATTEMPTS {
+		fd := esf_openat(root, CONFIG_NAME, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+		if fd < 0 {
+			return nil, {}, 0, .Missing if esf_errno()^ == 2 else .Unsafe
+		}
+		// Runs at the end of each attempt.
+		defer esf_close(fd)
+		if hooks.after_open != nil {
+			hooks.after_open(hooks.data)
+		}
+		meta, identity, size, ok := meta_of(fd)
+		if !ok {
+			return nil, {}, 0, .Unsafe
+		}
+		if !es.file_admitted(meta) {
+			// No name left, and admitted in every other respect: a rename
+			// replaced the file after the open. Its bytes are never accepted.
+			linked := meta
+			linked.links = 1
+			if !reader || meta.links != 0 || !es.file_admitted(linked) {
+				return nil, {}, 0, .Unsafe
+			}
+			continue
+		}
+		if size < 0 || size > MAX_DOCUMENT {
+			return nil, {}, 0, .Too_Large
+		}
+		bytes, alloc_err := make([]u8, int(size), allocator)
+		if alloc_err != nil {
+			return nil, {}, 0, .Memory
+		}
+		if !read_exact(fd, bytes) {
+			delete(bytes, allocator)
+			return nil, {}, 0, .Read
+		}
+		return bytes, identity, meta.mode, .None
 	}
-	defer esf_close(fd)
-	meta, identity, size, ok := meta_of(fd)
-	if !ok || !es.file_admitted(meta) {
-		return nil, {}, 0, .Unsafe
-	}
-	if size < 0 || size > MAX_DOCUMENT {
-		return nil, {}, 0, .Too_Large
-	}
-	bytes, alloc_err := make([]u8, int(size), allocator)
-	if alloc_err != nil {
-		return nil, {}, 0, .Memory
-	}
-	if !read_exact(fd, bytes) {
-		delete(bytes, allocator)
-		return nil, {}, 0, .Read
-	}
-	return bytes, identity, meta.mode, .None
+	return nil, {}, 0, .Replaced
 }
 
 @(private)
@@ -287,8 +311,8 @@ say :: proc(r: ^Result, prefix, detail: string, status: Status) -> Status {
 
 // Reads, decodes and validates the whole file.
 @(private)
-load :: proc(r: ^Result, root: i32, path: string, l: ^Loaded) -> (id: Identity, mode: u32, status: Status) {
-	data, identity, file_mode, err := snapshot(root, r.allocator)
+load :: proc(r: ^Result, root: i32, path: string, l: ^Loaded, reader: bool, hooks: Hooks) -> (id: Identity, mode: u32, status: Status) {
+	data, identity, file_mode, err := snapshot(root, r.allocator, reader, hooks)
 	switch err {
 	case .Missing:
 		return {}, 0, say(r, "cannot read event configuration", ": no events.json", .Unreadable)
@@ -300,6 +324,8 @@ load :: proc(r: ^Result, root: i32, path: string, l: ^Loaded) -> (id: Identity, 
 		return {}, 0, say(r, "invalid event configuration", ": exceeded resource bounds", .Invalid)
 	case .Memory:
 		return {}, 0, say(r, "out of memory", "", .Out_Of_Memory)
+	case .Replaced:
+		return {}, 0, say(r, "event configuration changed during read", "", .Stale)
 	case .None:
 	}
 	switch load_bytes(l, data, r.allocator) {
@@ -361,7 +387,12 @@ collect :: proc(r: ^Result, sources: []es.Source, id: string, has_id: bool, now:
 }
 
 // Lists every cron source, or the one with id when has_id.
-read :: proc(path: string, id: string, has_id: bool, now: i64, allocator := context.allocator) -> (result: Result, status: Status) {
+read :: proc(path: string, id: string, has_id: bool, now: i64, allocator := context.allocator) -> (Result, Status) {
+	return read_with(path, id, has_id, now, {}, allocator)
+}
+
+@(private)
+read_with :: proc(path: string, id: string, has_id: bool, now: i64, hooks: Hooks, allocator: mem.Allocator) -> (result: Result, status: Status) {
 	result.allocator = allocator
 	root, _, ok := open_root(path)
 	if !ok {
@@ -371,7 +402,7 @@ read :: proc(path: string, id: string, has_id: bool, now: i64, allocator := cont
 	defer esf_close(root)
 	l: Loaded
 	defer loaded_destroy(&l)
-	_, _, status = load(&result, root, path, &l)
+	_, _, status = load(&result, root, path, &l, true, hooks)
 	if status != .Ok {
 		return
 	}
@@ -538,7 +569,7 @@ cancel_with :: proc(path: string, id: string, now: i64, hooks: Hooks, allocator:
 	}
 	l: Loaded
 	defer loaded_destroy(&l)
-	file_id, mode, loaded := load(&result, root, path, &l)
+	file_id, mode, loaded := load(&result, root, path, &l, false, hooks)
 	if loaded != .Ok {
 		status = loaded
 		return

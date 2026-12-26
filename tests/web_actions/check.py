@@ -78,6 +78,7 @@ TESTS = {
                "writer_fixture_uses_no_path_after_a_refused_allocation",
                "launch_leaves_a_replaced_run_directory_as_it_is",
                "definition_read_publishes_nothing_after_a_failed_close",
+               "a_substituted_store_is_refused_before_any_projection",
                "committed_success_refuses_unfinished_failed_and_other_runs",
                "webcli_catalog_registry_flags_need_the_catalog_and_pair_the_project"],
 }

@@ -211,8 +211,8 @@ accept a shorter valid-looking prefix on failure.
    validation of the selected image and name binding. Never promote it.
    Reject unsafe staging entries. Create pending exclusively, 0600, read/write.
    Copy validated header and frames through pinned descriptors, checking
-   the chain again as copied, omit the old seal, add the validated frame
-   and new seal. Creation writes just header and seal. Loop positioned I/O
+   the chain again as copied, omit the old seal, and write the validated
+   frame and new seal as one adjacent tail of 1168 bytes. Creation writes just header and seal. Loop positioned I/O
    on positive short counts, advance by actual count, cap consecutive EINTR
    at 16 retries, reject zero progress, premature EOF, impossible counts and
    all other errors. Check offsets in u64 before conversion. Read back and
@@ -239,6 +239,12 @@ accept a shorter valid-looking prefix on failure.
    back to pending, truncate, quarantine on transient I/O or synthesize
    success. After definite success a later close error is a separate
    cleanup failure and cannot undo the commit.
+
+Every inspection, replay, rebuild, resolution and evidence read closes the
+image and then the run directory, each once, before it publishes a result,
+verdict or cursor. A failed close after a sound read is IO: no head, stamp,
+summary or revision, and a resolution stays Unresolved. An earlier failure
+keeps its own reason. A definite write is never undone by a close.
 
 Return a closed reason plus phase and bounded revision/offset, no OS text.
 Distinguish Invalid, Busy, OwnershipLost, Policy, Unsupported, Missing,

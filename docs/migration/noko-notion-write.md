@@ -24,7 +24,7 @@ Status: implemented and type checked only. No test, case, mutant or proof was bu
 | Every write name is known and refused with `CAPABILITY_DENIED` | `odin/connectors/notion/notion.odin`, `write_name`; `cli.odin`, `cli_refuse` |
 | The operation table holds 16 reads, and a request is GET or a POST that only reads | `notion.odin`, `OPERATIONS`; `client.odin`, `send` (parameter `post`) |
 | Login stores the scope word `read` for every token, and nothing checks it | `sign_in.odin`, `sign_in`; `notion.odin`, `READ_SCOPE` |
-| `auth.Lease` has no scopes; `auth.inspect` returns scopes and generation | `odin/connectors/auth/decide.odin`, `Lease`, `Summary` |
+| `auth.Lease` has no scopes; `auth.acquire_with_summary` returns them from the record of the lease | `odin/connectors/auth/decide.odin`, `Lease`, `Summary` |
 | The transport repeats a request after 429 only if it may also repeat it after a lost connection | `odin/connectors/transport/transport.odin`, `decide`, `run`: one flag `ctx.repeatable` |
 | `Failure.status` keeps the status of an earlier attempt, and `fail` then answers `.Answered` | `transport.odin`, `run` (`if hf.status != 0`), `fail` |
 | The registry lists the reads only | `odin/connectors/registry/family_notion.odin` |
@@ -285,18 +285,18 @@ limits   = read_limits(MAX_BODY)
 Content-Type only with a body; Delete has none
 ```
 
-`call`, before it asks for the lease, if the request is a write:
+`call` takes the lease with `auth.acquire_with_summary`, so the token and the scopes come from one read of one
+record. A generation alone does not name a record: a logout and a login reuse generation 1.
 
 ```
-sum, st = auth.inspect(store, SERVICE, account)
-Ok and state Active and scope_held(sum.scopes, "write")  -> go on, remember sum.generation
-Ok and state Active                                      -> Write_Not_Allowed
-Ok and another state, or not Ok                          -> go on: the lease gives the exact status
-lease = as before
-lease.generation != remembered generation                -> destroy the lease, start again, at most 3 times, then Store_Failed
+lease, sum, st = auth.acquire_with_summary(..., rejected)
+st not Ok                                  -> the lease status
+write and not scope_held(sum.scopes, "write") -> destroy the lease, Write_Not_Allowed
+destroy sum
 ```
 
-If `inspect` did not give an active record and the lease is still granted, somebody signed in between: start again, never send. The rest of `call` (401 and the second token) is unchanged; the second turn checks the permission of the new record too. Destroy the summary on every path.
+The 401 path takes a second lease and checks the scopes of its record the same way. `require_write` does the same
+once, before a write command opens a file, and destroys both.
 
 `outcome_of(code, delivery, status)`:
 

@@ -310,7 +310,7 @@ For an ordinary 429 or 503 response, `retry_after` comes from `transport.header(
 ```
 rejected = 0
 loop:
-    lease = auth.acquire(service "notion", account, now, refresh, cancelled, ctx = env, rejected)
+    lease, summary = auth.acquire_with_summary(service "notion", account, now, refresh, cancelled, ctx = env, rejected)
     Absent, Revoked, or a store that is not open  -> Not_Signed_In
     Login_Required                                -> Token_Refused (http_status 401 if rejected != 0)
     Cancelled -> Cancelled, Memory -> Memory, Unsupported -> Unsupported, other -> Store_Failed

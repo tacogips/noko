@@ -31,7 +31,7 @@ Status: implemented; type checked only. The unit tests, loopback cases, mutation
 | Soko's `s3` client is exercised by a test program only | `tests/storage_soko/s3/main.odin` |
 | `transport` accepts `https`, port 443, a DNS name and a public address. Loopback needs a `Test_Setup`, which no file in `odin/connectors` or `odin/cmd` may name | `odin/connectors/transport/transport.odin:434-444`, `address.odin`; `tests/connector_base/check.py:596-610` |
 | `transport` refuses a caller's `Authorization` header and accepts it only as a `Credential`, whose value may not contain a space | `transport.odin:447-453`, `:497-503`; `odin/connectors/secret/secret.odin:58` |
-| `auth.Lease` has the access secret but not `subject` and `scopes`; `auth.inspect` returns those with the generation | `odin/connectors/auth/decide.odin`, `store_darwin.odin:268` |
+| `auth.Lease` has the access secret but not `subject` and `scopes`; `auth.acquire_with_summary` returns those from the record of the lease | `odin/connectors/auth/decide.odin`, `store_darwin.odin:268` |
 | The local name grammar allows lower-case ASCII only, because it names files on macOS | `odin/storage/storage.odin:71-87` |
 
 The audit note is correct. Its package list (`storage`, `storagecli`, `cmd/noko-storage`) is not followed, see section 4.
@@ -316,7 +316,7 @@ range_ok :: proc "contextless" (want: Range, first, last, total, length: u64) ->
 
 1. For `put` only: `auth.inspect`, decode, `admit`. A command that would be refused never reads standard input. Then `env.input(credential = false, limit = max_bytes)`. More than the limit is Too_Large.
 2. `env.armed`.
-3. `account_open`: `auth.acquire`, then `auth.inspect`. Different generations: both are released and tried once more; a second difference is Store_Busy. Then decode.
+3. `account_open`: `auth.acquire_with_summary`, then decode. The secret, the destination and the limits come from one read of one record; equal generations of two reads would not show that, since a logout and a login reuse generation 1. For `put`, the record of step 1 is compared with this one (generation, subject, scopes); a difference is Store_Busy.
 4. `admit` on this account, also for `put`, whose length is checked against its limit again. For `list` the cursor is opened here.
 5. Build the URL, sign, connect to exactly the endpoint host, perform, classify, check, write.
 

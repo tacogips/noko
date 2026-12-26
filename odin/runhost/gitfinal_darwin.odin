@@ -45,6 +45,25 @@ gf_fault :: proc(name: string) -> (hit: bool) {
 	return
 }
 
+// Test-only failed lookup of the target at a live guard. Release builds pass nil.
+@(private)
+gf_target_stat :: proc() -> Gf_Stat {
+	if gf_fault("gf-target") {
+		return proc(ctx: rawptr, dir: i32, name: cstring, out: ^posix.stat_t) -> i32 {
+			return 5 // EIO
+		}
+	}
+	return nil
+}
+
+// The marker scan's visit limit. A driver build can force it to overflow at one
+// named scan; release builds always say the cap.
+@(private)
+gf_visit_limit :: proc(point: string) -> int {
+	if gf_fault(point) {return 0}
+	return GF_VISIT_CAP
+}
+
 @(private)
 Gf_Args :: struct {
 	status:   bool,
@@ -201,12 +220,14 @@ gf_new_session :: proc(a: mem.Allocator) -> ^Session {
 }
 
 // Shared open: store root, owner, host directory and binding. Fails closed.
+// A read-only caller takes only an owner lock that already exists.
 @(private)
-gf_open_host :: proc(s: ^Session, root: string, id: u64) -> st.Reason {
+gf_open_host :: proc(s: ^Session, root: string, id: u64, existing_lock := false) -> st.Reason {
 	root_fd, device, inode, wreason := walk_root(root)
 	if wreason != .None {return wreason}
 	s.root_fd, s.device, s.inode = root_fd, device, inode
-	if ist := acquire_owner(s); ist.reason != .None {return ist.reason}
+	ist := acquire_existing_owner(s) if existing_lock else acquire_owner(s)
+	if ist.reason != .None {return ist.reason}
 	idname := id_hex(id)
 	hname_arr: [18]u8
 	copy(hname_arr[:2], "h-")
@@ -337,9 +358,9 @@ gf_guards :: proc(s: ^Session, f: ^Gf_Final, settled: bool) -> gf.Guards {
 	g.workspace_ok = repo_ok && w_ok
 	ref := string(f.args.req.ref[:f.args.req.ref_len])
 	want_tip := gf.Tip.Is_C if settled else gf.Tip.Is_P
-	g.ref_direct = gf_tip(f.repo, ref, f.args.req.p, f.args.req.c) == want_tip && gf_layout_ok(f.repo, ref, settled)
+	g.ref_direct = gf_tip(f.repo, ref, f.args.req.p, f.args.req.c) == want_tip && gf_layout_ok(f.repo, ref, settled, true, gf_target_stat())
 	state := gf_read_state(s.host_fd, s.device)
-	epoch, eok := gf_epoch(s.host_fd)
+	epoch, eok := gf_epoch(s.host_fd, s.device, gf_visit_limit("gf-guard-visits"))
 	g.claim_exact = state.valid && state.present && state.phase == .Pending && state.bytes == f.intent && eok && epoch == f.epoch
 	revoke_exists, revoke_uncertain := entry_exists(s.host_fd, GF_REVOKE)
 	g.revoked = revoke_exists || revoke_uncertain
@@ -404,14 +425,28 @@ gf_publish :: proc(s: ^Session, f: ^Gf_Final) -> (reason: gf.Reason, sent: bool)
 	return reason, sent
 }
 
-// Sends the commit line once. From here the ref may have moved, so every
-// failure is Unknown with sent set.
+// Sends the commit line once. Once a byte of it reached the pipe the ref may
+// have moved, so every later failure is Unknown with sent set. Success is the
+// one acknowledgement, nothing else up to end of file and a clean exit.
 @(private)
 gf_commit :: proc(child: ^Gf_Child) -> (reason: gf.Reason, sent: bool) {
-	if !gf_send(child, "commit\n") {return .Unknown, true}
-	if !gf_expect(child, "commit: ok\n") {return .Unknown, true}
-	if !gf_child_finish(child) {return .Unknown, true}
+	ACK :: "commit: ok\n"
+	wrote, ok := gf_write(child, "commit\n")
+	if !ok {return .Unknown, wrote > 0}
+	if !gf_expect(child, ACK) || !gf_child_finish(child) || string(child.buf[:child.n]) != ACK {return .Unknown, true}
 	return .None, true
+}
+
+// `rev-list --parents -n 1 C` prints C and then each of its parents. Only one
+// line naming exactly C and one parent counts.
+@(private)
+gf_single_parent :: proc(out: string, c: gf.Oid) -> (parent: gf.Oid, ok: bool) {
+	child := c
+	if len(out) != 2 * gf.OID_LEN + 2 || out[:gf.OID_LEN] != string(child[:]) || out[gf.OID_LEN] != ' ' || out[len(out) - 1] != '\n' {
+		return {}, false
+	}
+	copy(parent[:], out[gf.OID_LEN + 1:2 * gf.OID_LEN + 1])
+	return parent, true
 }
 
 @(private)
@@ -437,17 +472,8 @@ gf_git_lineage :: proc(a: ^Gf_Args) -> gf.Reason {
 		return .Unknown
 	}
 	if !gf_run(child, &argv) {return .Lineage}
-	out := string(child.buf[:child.n])
-	// "C P\n" is one parent. "C\n" has none and anything longer has several.
-	count := 0
-	parent: gf.Oid
-	if len(out) == 2 * gf.OID_LEN + 2 && out[len(out) - 1] == '\n' && out[gf.OID_LEN] == ' ' {
-		count = 1
-		copy(parent[:], out[gf.OID_LEN + 1:2 * gf.OID_LEN + 1])
-	} else if len(out) > 2 * gf.OID_LEN + 2 {
-		count = 2
-	}
-	return gf.lineage(p_ok, c_ok, count, parent, a.req.p)
+	parent, single := gf_single_parent(string(child.buf[:child.n]), a.req.c)
+	return gf.lineage(p_ok, c_ok, 1 if single else 0, parent, a.req.p)
 }
 
 // Entry point for `noko workflow git-finalize ...`. args follow the verb.
@@ -466,16 +492,42 @@ git_finalize_main :: proc(args: []string) -> int {
 	s := gf_new_session(context.allocator)
 	if s == nil {return gf_fail(.Unknown)}
 	defer cleanup_session(s)
-	if r := gf_open_host(s, a.root, a.id); r != .None {return gf_fail(.Missing_Evidence)}
+	// Status writes nothing, not even a missing owner lock.
+	if r := gf_open_host(s, a.root, a.id, a.status); r != .None {return gf_fail(.Missing_Evidence)}
 	state := gf_read_state(s.host_fd, s.device)
 	if a.status {
-		if !state.valid {return gf_fail(.Unknown)}
+		if r := gf_status_bound(s, receipt, &state); r != .None {return gf_fail(r)}
 		if !state.present {return gf_report(&a, "absent", nil)}
 		names := [gf.Phase]string{.Absent = "absent", .Pending = "pending", .Conflict = "conflict", .Done = "done"}
 		return gf_report(&a, names[state.phase], &state.intent)
 	}
 	if !state.valid {return gf_fail(.Unknown)}
 	return gf_finalize(s, &a, receipt, &state)
+}
+
+// The receipt was read before ownership: the owned store must hold that same
+// receipt and binding, and a recorded phase must name the generation it
+// confirms. Reads only.
+@(private)
+gf_status_bound :: proc(s: ^Session, receipt: Receipt_Data, state: ^Gf_State) -> gf.Reason {
+	if !state.valid {return .Unknown}
+	binding: [BINDING_BYTES]u8
+	bn, br := read_private_file(s.host_fd, "binding", binding[:], BINDING_BYTES, s.device)
+	if br != .None || bn != BINDING_BYTES {return .Missing_Evidence}
+	owned: [RECEIPT_BYTES]u8
+	if !gf_owned_receipt(s, receipt, &owned) {return .Missing_Evidence}
+	if binding != receipt.binding {return .Identity}
+	if state.present && state.intent.claim.generation != gf_generation(receipt.terminal, receipt.chain) {return .Identity}
+	return .None
+}
+
+// Reads the receipt under the held host directory; true when it is the given one.
+@(private)
+gf_owned_receipt :: proc(s: ^Session, receipt: Receipt_Data, bytes: ^[RECEIPT_BYTES]u8) -> bool {
+	n, reason := read_private_file(s.host_fd, "receipt", bytes[:], RECEIPT_BYTES, s.device)
+	if reason != .None || n != RECEIPT_BYTES {return false}
+	decoded, ok := decode_receipt(bytes[:])
+	return ok && decoded == receipt
 }
 
 @(private)
@@ -524,7 +576,7 @@ gf_finalize :: proc(s: ^Session, a: ^Gf_Args, receipt: Receipt_Data, state: ^Gf_
 		if r := gf.derived_eligible(derived.expected, derived.observed, derived.approval); r != .None {return gf_fail(r)}
 	}
 	ref := string(a.req.ref[:a.req.ref_len])
-	if !gf_layout_ok(&repo, ref, true) {return gf_fail(.Workspace)}
+	if !gf_layout_ok(&repo, ref, true, false) {return gf_fail(.Workspace)}
 	if r := gf_git_lineage(a); r != .None {return gf_fail(r)}
 	claim := gf.Claim{
 		generation = expected, workspace = a.req.w, ref = a.req.ref, ref_len = a.req.ref_len, p = a.req.p, c = a.req.c, epoch = 1,
@@ -533,10 +585,7 @@ gf_finalize :: proc(s: ^Session, a: ^Gf_Args, receipt: Receipt_Data, state: ^Gf_
 	tip := gf_tip(&repo, ref, a.req.p, a.req.c)
 	decision := gf.observe(state.present, state.phase, tip)
 	f := Gf_Final{args = a, repo = &repo, intent = gf_encode(want), epoch = 1, derived = derived}
-	rn, rr := read_private_file(s.host_fd, "receipt", f.receipt[:], RECEIPT_BYTES, s.device)
-	if rr != .None || rn != RECEIPT_BYTES {return gf_fail(.Missing_Evidence)}
-	rdec, rdok := decode_receipt(f.receipt[:])
-	if !rdok || rdec != receipt {return gf_fail(.Missing_Evidence)}
+	if !gf_owned_receipt(s, receipt, &f.receipt) {return gf_fail(.Missing_Evidence)}
 	f.binding = s.binding_bytes
 	// A recorded intent must be the exact request. A foreign intent is never adopted.
 	if state.present && !gf.request_matches(state.intent, claim) {return gf_fail(.Identity)}
@@ -567,8 +616,10 @@ gf_finalize :: proc(s: ^Session, a: ^Gf_Args, receipt: Receipt_Data, state: ^Gf_
 		if r := gf_write_phase(s.host_fd, s.device, GF_INTENT, want); r != .None {return gf_fail(.Unknown)}
 		gf_cut("intent")
 	case .Send_Cas, .Settle_Done:
-		epoch, eok := gf_epoch(s.host_fd)
-		if !eok {return gf_fail(.Exhausted)}
+		// A malformed history is refused as it stands.
+		epoch, eok := gf_epoch(s.host_fd, s.device, gf_visit_limit("gf-visits"))
+		if !eok {return gf_fail(.Claim)}
+		if epoch >= GF_EPOCH_CAP {return gf_fail(.Exhausted)}
 		cur := state.intent
 		cur.claim.epoch = epoch
 		next, ar := gf.adopt(cur, claim)

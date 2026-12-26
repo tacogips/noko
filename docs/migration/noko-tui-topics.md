@@ -553,9 +553,12 @@ One thread. Each pass, in this order:
    `alone := n == 1 && !h.waiting(h.user)`.
 3. `desk_tick` once, then `desk_step` for each byte. `.Fail` ends the session with
    exit 1, `.Quit` with 0.
-4. `child_poll` for every live child. When one ends: `tc.desk_ended(&core, i, true)`,
-   refresh now, and if its exit code is not 0 and its line is not empty, the footer
-   shows `send: <line>` or `answer: <line>`.
+4. `child_poll` for every live child. When one ends: `tc.desk_ended(&core, i, true)`
+   and refresh now. A send that did not exit 0 and left a line shows `send: <line>`.
+   An answer that exited 0 shows `answer sent; the run goes on`. One that exited with
+   another status shows `answer: <line>`, or `answer: failed with status N; see the
+   list` without a line. After a signal or a failed wait it shows `answer: the result
+   is unknown; see the list`. Nothing is tried again.
 5. Refresh if 2000 ms have passed, on `r`, after an act and after a screen change.
 6. `free_all(context.temp_allocator)`.
 
@@ -627,7 +630,8 @@ On `Confirm`, `tc.desk_confirm(&core, alone)` returns the act:
 | Gone (`Not_Found`, `Already_Decided`, `Expired`, or the turn had ended) | `no longer open; nothing changed` |
 | Busy | `the store is busy; nothing changed` |
 | Failed | `the result is unknown; see the list` |
-| Answer started | `answer sent; the run goes on` |
+| Answer running | `answer pending` |
+| Answer ended with status 0 | `answer sent; the run goes on` |
 
 `Failed` covers an I/O error, where a commit may have happened. The refresh that
 follows shows the truth, and trying again is safe because the store decides once.

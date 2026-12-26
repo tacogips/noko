@@ -2,10 +2,13 @@
 package runhost
 
 // Bounded native Git child for the finalization operation. Fixed argv, a
-// clean fixed environment, no shell, no inherited descriptors, bounded
-// output and a monotonic deadline per command. The caller owns the child
-// record until gf_child_release returns. Raw output is never echoed.
+// clean fixed environment, no shell, no inherited descriptors, bounded input
+// and output and a monotonic deadline per command. The launch is the pinned
+// process package's spawn, which closes every descriptor but the three streams
+// by default. The caller owns the child record until gf_child_release returns.
+// Raw output is never echoed.
 
+import process "../../vendor/miko/process"
 import libc "core:c"
 import "core:mem"
 import "core:sys/posix"
@@ -84,45 +87,13 @@ Gf_Child :: struct {
 	using seams: Gf_Seams,
 }
 
-// Test seams; the zero value is waitpid, kill(SIGKILL) and every child setup
-// call made for real. gf_spawn keeps them. ctx is the test's and outlives the
-// child.
+// Test seams; the zero value is waitpid and kill(SIGKILL) made for real.
+// gf_spawn keeps them. ctx is the test's and outlives the child.
 @(private)
 Gf_Seams :: struct {
-	wait:   Gf_Wait,
-	kill:   Gf_Kill,
-	ctx:    rawptr,
-	refuse: Gf_Setup,
-	// Runs in the forked child between the mapping and the exec, so it may only
-	// make async-signal-safe calls. False ends the child without an exec.
-	inspect: Gf_Inspect,
-}
-
-@(private)
-Gf_Inspect :: #type proc(ctx: rawptr, used: Gf_Mapped) -> bool
-
-// The descriptors one mapping held besides the three streams: both ends of the
-// output and input pipes, /dev/null and the three copies. -1 is one that was
-// never made.
-@(private)
-Gf_Mapped :: struct {
-	originals: [5]posix.FD, // outp[0], outp[1], inp[0], inp[1], /dev/null
-	moved:     [3]posix.FD,
-}
-
-// The calls that map the child's standard streams before exec.
-@(private)
-Gf_Setup :: enum u8 {
-	None,
-	Open_Null,
-	Move_In,
-	Move_Out,
-	Move_Null,
-	Dup_In,
-	Dup_Out,
-	Dup_Err,
-	Close_Original,
-	Close_Moved,
+	wait: Gf_Wait,
+	kill: Gf_Kill,
+	ctx:  rawptr,
 }
 
 // One waitpid: the pid that was reaped, zero when `poll` found it running, or
@@ -139,41 +110,9 @@ gf_remaining_ms :: proc(c: ^Gf_Child) -> int {
 	return c.budget_ms - spent
 }
 
-// Child side of the fork, so only async-signal-safe calls. A pipe end or
-// /dev/null can sit in slot 0, 1 or 2 when the parent had one closed, so all
-// three sources move above 2 before any of them is mapped. Afterwards every
-// descriptor this helper holds above 2 is closed, whatever its number: the
-// copies can lie past the range that gf_spawn closes. A refused call, or a
-// close whose outcome is unknown, ends the child without an exec.
-@(private)
-gf_map_streams :: proc(refuse: Gf_Setup, inp, outp: [2]posix.FD, want_stdin: bool) -> Gf_Mapped {
-	null := posix.FD(-1) if refuse == .Open_Null else posix.open("/dev/null", {.RDWR})
-	if null < 0 {posix._exit(126)}
-	sources := [3]posix.FD{inp[0] if want_stdin else null, outp[1], null}
-	moves := [3]Gf_Setup{.Move_In, .Move_Out, .Move_Null}
-	used := Gf_Mapped{originals = {outp[0], outp[1], inp[0] if want_stdin else -1, inp[1] if want_stdin else -1, null}}
-	for source, i in sources {
-		used.moved[i] = -1 if refuse == moves[i] else posix.FD(posix.fcntl(source, .DUPFD, libc.int(3)))
-		if used.moved[i] < 0 {posix._exit(126)}
-	}
-	dups := [3]Gf_Setup{.Dup_In, .Dup_Out, .Dup_Err}
-	for source, i in used.moved {
-		mapped := posix.FD(-1) if refuse == dups[i] else posix.dup2(source, posix.FD(i))
-		if mapped < 0 {posix._exit(126)}
-	}
-	// A number up to 2 now names a stream.
-	for fd in used.originals {
-		if fd > 2 && (refuse == .Close_Original || posix.close(fd) != .OK) {posix._exit(126)}
-	}
-	for fd in used.moved {
-		if refuse == .Close_Moved || posix.close(fd) != .OK {posix._exit(126)}
-	}
-	return used
-}
-
-// Start one child. stdin is a pipe when want_stdin, else /dev/null.
-// Child stderr is /dev/null. Descriptors above 2 close in the child. A child
-// that is still ours is never overwritten.
+// Start one child in its own process group with stdin, stdout and a discarded
+// stderr. Without want_stdin the input pipe is closed at once, so the child
+// reads end of file. A child that is still ours is never overwritten.
 @(private)
 gf_spawn :: proc(c: ^Gf_Child, a: ^Gf_Argv, want_stdin: bool) -> bool {
 	if c.live {return false}
@@ -181,16 +120,6 @@ gf_spawn :: proc(c: ^Gf_Child, a: ^Gf_Argv, want_stdin: bool) -> bool {
 	c^ = {}
 	c.seams = seams
 	c.in_fd, c.out_fd = -1, -1
-	inp, outp: [2]posix.FD
-	if posix.pipe(&outp) != .OK {return false}
-	if want_stdin {
-		if posix.pipe(&inp) != .OK {
-			posix.close(outp[0])
-			posix.close(outp[1])
-			return false
-		}
-	}
-	// Build the environment before fork: no allocation after it.
 	envp := [?]cstring{
 		"PATH=/usr/bin:/bin",
 		"HOME=/var/empty",
@@ -208,33 +137,16 @@ gf_spawn :: proc(c: ^Gf_Child, a: ^Gf_Argv, want_stdin: bool) -> bool {
 	}
 	c.started = time.tick_now()
 	c.budget_ms = GF_COMMAND_MS
-	pid := posix.fork()
-	if pid < 0 {
-		posix.close(outp[0])
-		posix.close(outp[1])
-		if want_stdin {
-			posix.close(inp[0])
-			posix.close(inp[1])
-		}
-		return false
-	}
-	if pid == 0 {
-		used := gf_map_streams(seams.refuse, inp, outp, want_stdin)
-		if seams.inspect != nil && !seams.inspect(seams.ctx, used) {posix._exit(126)}
-		for fd in 3 ..< 256 {
-			posix.close(posix.FD(fd))
-		}
-		_ = posix.execve(a.argv[0], raw_data(a.argv[:]), raw_data(envp[:]))
-		posix._exit(127)
-	}
-	posix.close(outp[1])
-	c.out_fd = i32(outp[0])
-	if want_stdin {
-		posix.close(inp[0])
-		c.in_fd = i32(inp[1])
-	}
-	c.pid = pid
+	// A failed launch holds no descriptor and no process.
+	launched: process.Child
+	spec := process.Launch_Spec{exe = a.argv[0], argv = raw_data(a.argv[:]), envp = raw_data(envp[:]), cwd = "/"}
+	if process.launch(&launched, spec).stage != .None {return false}
+	// One owner from here: the pid and both descriptors move into c.
+	c.pid = posix.pid_t(launched.pid)
+	c.in_fd, c.out_fd = i32(launched.in_wr), i32(launched.out_rd)
+	process.child_init(&launched)
 	c.live = true
+	if !want_stdin {gf_close_stdin(c)}
 	return true
 }
 
@@ -351,29 +263,65 @@ gf_read_more :: proc(c: ^Gf_Child) -> (eof: bool, ok: bool) {
 	if left <= 0 || c.n >= len(c.buf) {return false, false}
 	pfd := [1]posix.pollfd{{fd = posix.FD(c.out_fd), events = {.IN}}}
 	ready := posix.poll(raw_data(pfd[:]), 1, libc.int(min(left, 1000)))
-	if ready < 0 {return false, false}
+	if ready < 0 {return false, posix.errno() == .EINTR}
 	if ready == 0 {return false, true}
 	got := posix.read(posix.FD(c.out_fd), raw_data(c.buf[c.n:]), libc.size_t(len(c.buf) - c.n))
-	if got < 0 {return false, false}
+	if got < 0 {
+		// The parent end is nonblocking; the deadline bounds the retries.
+		err := posix.errno()
+		return false, err == .EAGAIN || err == .EINTR
+	}
 	if got == 0 {return true, true}
 	c.n += int(got)
 	return false, true
 }
 
-// Wait until stdout holds exactly the expected prefix, line by line.
+// Wait until stdout holds the acknowledgement. Anything buffered beyond it is
+// not part of the protocol, so the match is the whole buffer.
 @(private)
 gf_expect :: proc(c: ^Gf_Child, want: string) -> bool {
 	for c.n < len(want) {
 		eof, ok := gf_read_more(c)
 		if !ok || eof {return false}
 	}
-	return string(c.buf[:len(want)]) == want
+	return string(c.buf[:c.n]) == want
+}
+
+// Writes text to the child within the command's deadline. `sent` counts the
+// bytes the pipe accepted, which the child may act on even when ok is false.
+@(private)
+gf_write :: proc(c: ^Gf_Child, text: string) -> (sent: int, ok: bool) {
+	if c.in_fd < 0 {return 0, false}
+	data := transmute([]u8)text
+	for sent < len(data) {
+		left := gf_remaining_ms(c)
+		if left <= 0 {return sent, false}
+		pfd := [1]posix.pollfd{{fd = posix.FD(c.in_fd), events = {.OUT}}}
+		ready := posix.poll(raw_data(pfd[:]), 1, libc.int(min(left, 1000)))
+		if ready < 0 {
+			if posix.errno() != .EINTR {return sent, false}
+			continue
+		}
+		if ready == 0 {continue}
+		// The wait may have used up the budget.
+		if gf_remaining_ms(c) <= 0 {return sent, false}
+		n := posix.write(posix.FD(c.in_fd), raw_data(data[sent:]), libc.size_t(int(len(data)) - sent))
+		if n < 0 {
+			err := posix.errno()
+			if err != .EAGAIN && err != .EINTR {return sent, false}
+			time.sleep(time.Millisecond)
+			continue
+		}
+		if n == 0 {return sent, false}
+		sent += int(n)
+	}
+	return sent, true
 }
 
 @(private)
 gf_send :: proc(c: ^Gf_Child, text: string) -> bool {
-	if c.in_fd < 0 {return false}
-	return write_all_fd(c.in_fd, transmute([]u8)text)
+	_, ok := gf_write(c, text)
+	return ok
 }
 
 @(private)

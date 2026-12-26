@@ -1,8 +1,8 @@
 #+build darwin
 package devicelocal
 
-// What an administrator reads and withdraws. Approval is approve_device in
-// store_darwin.odin.
+// What an administrator reads, approves and withdraws. Approval by ID is
+// approve_device in store_darwin.odin.
 
 import wd ".."
 import "core:mem"
@@ -100,13 +100,100 @@ read_rows :: proc(s: ^Store, at: i64, out: ^Device_List) -> bool {
 withdraw_device :: proc(s: ^Store, id: string, now: i64) -> (next: wd.Status, err: wd.Error) {
 	at, begun := begin(s, now)
 	if !begun {return {}, .Store_Unavailable}
-	row, found, ok := load(s, id)
+	status, decided, ok := withdraw_row(s, id, at)
 	if !ok {return {}, abort(s)}
-	if !found {return {}, end(s, .Expired)}
-	status, revoked, decided := wd.decide_withdraw(row.record, at)
-	if decided == .None && !set_record(s, id, status, revoked) {return {}, abort(s)}
 	if failed := end(s, decided); failed != .None {return {}, failed}
 	return status, .None
+}
+
+@(private)
+withdraw_row :: proc(s: ^Store, id: string, at: i64) -> (next: wd.Status, decided: wd.Error, ok: bool) {
+	row, found := load(s, id) or_return
+	if !found {return {}, .Expired, true}
+	status, revoked, refused := wd.decide_withdraw(row.record, at)
+	if refused == .None {
+		set_record(s, id, status, revoked) or_return
+	}
+	return status, refused, true
+}
+
+// How many live devices showed a code. The zero value selects nothing.
+Code_Selection :: enum u8 {
+	None,
+	One,
+	Several,
+}
+
+// The unexpired, unrevoked devices that show a code. Only live rows are visited,
+// and two are enough to call the code ambiguous.
+@(private)
+CODE_MATCHES :: "SELECT device_id FROM devices INDEXED BY devices_by_status WHERE status IN (?1, ?2) AND expires_at_sec > ?3 AND revoked = 0 AND code = ?4 LIMIT 2"
+
+// A code as it is stored: stored codes have no lower case ASCII letter.
+@(private)
+folded_code :: proc(code: string) -> (folded: [wd.CODE_LEN]u8, ok: bool) {
+	if len(code) != wd.CODE_LEN {return {}, false}
+	for i in 0 ..< wd.CODE_LEN {
+		c := code[i]
+		folded[i] = c - ('a' - 'A') if c >= 'a' && c <= 'z' else c
+	}
+	return folded, true
+}
+
+// The one device that shows code and is Pending or in status other. id is set
+// only for One.
+@(private)
+select_code :: proc(s: ^Store, code: []u8, other: wd.Status, at: i64) -> (id: [wd.TOKEN_LEN]u8, selection: Code_Selection, ok: bool) {
+	stmt := prepare(s.db, CODE_MATCHES, {i64(wd.Status.Pending), i64(other), at, string(code)}) or_return
+	defer finish(stmt)
+	first: [wd.TOKEN_LEN]u8
+	for {
+		switch sqlite3_step(stmt) {
+		case SQLITE_DONE:
+			if selection == .One {id = first}
+			return id, selection, true
+		case SQLITE_ROW:
+		case: return {}, .None, false
+		}
+		if selection != .None {return {}, .Several, true}
+		length := column_copy(stmt, 0, SQLITE_TEXT, first[:]) or_return
+		if length != wd.TOKEN_LEN {return {}, .None, false}
+		selection = .One
+	}
+}
+
+// Approve the one waiting device that shows code, in either letter case. It is
+// found and changed under one write lock and one clock reading. id is set only
+// when the approval was committed. No match is Expired and several are
+// Invalid_Request, with selection telling them from a bad code or user.
+approve_code :: proc(s: ^Store, code, user: string, now: i64) -> (id: [wd.TOKEN_LEN]u8, selection: Code_Selection, err: wd.Error) {
+	folded, shaped := folded_code(code)
+	if !shaped {return {}, .None, .Invalid_Request}
+	at, begun := begin(s, now)
+	if !begun {return {}, .None, .Store_Unavailable}
+	found, count, ok := select_code(s, folded[:], .Pending, at)
+	if !ok {return {}, .None, abort(s)}
+	if count != .One {return {}, count, end(s, .Expired if count == .None else .Invalid_Request)}
+	decided, stored := approve_row(s, string(found[:]), user, at)
+	if !stored {return {}, .None, abort(s)}
+	if failed := end(s, decided); failed != .None {return {}, count, failed}
+	return found, count, .None
+}
+
+// As approve_code, for withdrawal of a waiting or approved device. A used device
+// is signed out by its ID only. next is the status that was stored.
+withdraw_code :: proc(s: ^Store, code: string, now: i64) -> (id: [wd.TOKEN_LEN]u8, next: wd.Status, selection: Code_Selection, err: wd.Error) {
+	folded, shaped := folded_code(code)
+	if !shaped {return {}, {}, .None, .Invalid_Request}
+	at, begun := begin(s, now)
+	if !begun {return {}, {}, .None, .Store_Unavailable}
+	found, count, ok := select_code(s, folded[:], .Authorized, at)
+	if !ok {return {}, {}, .None, abort(s)}
+	if count != .One {return {}, {}, count, end(s, .Expired if count == .None else .Invalid_Request)}
+	status, decided, stored := withdraw_row(s, string(found[:]), at)
+	if !stored {return {}, {}, .None, abort(s)}
+	if failed := end(s, decided); failed != .None {return {}, {}, count, failed}
+	return found, status, count, .None
 }
 
 // Whether a token once released for this device may still sign in. ok is false

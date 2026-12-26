@@ -78,15 +78,26 @@ verdict_reason :: proc "contextless" (v: rs.Verdict) -> Reason {
 // requested revision. The head must still be the stamped head. Chain prefixes
 // are append only, so a frame seen under that head is the committed frame.
 @(private)
-read_dispatch_frame :: proc(owner: ^Owner, token: u64, stamp: Stamp, frame: ^Dispatch_Frame, cancel: Cancel_Check, cancel_ctx: rawptr) -> (status: Status) {
+read_dispatch_frame :: proc(owner: ^Owner, token: u64, stamp: Stamp, frame: ^Dispatch_Frame, cancel: Cancel_Check, cancel_ctx: rawptr, release: Release = native_release, release_ctx: rawptr = nil) -> (status: Status) {
 	status.phase = .Read
 	dir, opened := open_run_directory(owner, token, stamp.identity.run_id)
 	if opened.reason != .None {return opened}
-	defer if status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
-	defer posix.close(posix.FD(dir))
+	image: i32 = -1
+	read := dispatch_frame_opened(owner, token, stamp, frame, cancel, cancel_ctx, dir, &image)
+	// The evidence counts only when both descriptors closed.
+	status = settle_read(read, image, dir, release, release_ctx)
+	if status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
+	return
+}
+
+// The read below the opened run directory. It opens the image into image^,
+// which the caller closes, and closes neither descriptor itself.
+@(private = "file")
+dispatch_frame_opened :: proc(owner: ^Owner, token: u64, stamp: Stamp, frame: ^Dispatch_Frame, cancel: Cancel_Check, cancel_ctx: rawptr, dir: i32, image: ^i32) -> (status: Status) {
+	status.phase = .Read
 	fd, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
 	if reason != .None {status.reason = reason; return}
-	defer posix.close(posix.FD(fd))
+	image^ = fd
 	meta, ok := fd_metadata(fd)
 	if !ok {status.reason = .IO; return}
 	status.phase = .Validate
@@ -109,7 +120,7 @@ reconcile :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspac
 }
 
 @(private)
-reconcile_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, binding: Binding, sample: rs.Sample, request: Reconcile_Request, scratch: ^rs.Workspace, cancel: Cancel_Check, cancel_ctx: rawptr, select_fn: Select_Fn) -> (result: Reconcile_Result, successor: Stamp) {
+reconcile_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, binding: Binding, sample: rs.Sample, request: Reconcile_Request, scratch: ^rs.Workspace, cancel: Cancel_Check, cancel_ctx: rawptr, select_fn: Select_Fn, release: Release = native_release, release_ctx: rawptr = nil) -> (result: Reconcile_Result, successor: Stamp) {
 	result.status.phase = .Validate
 	active: ^rs.Workspace
 	if owner != nil {active = owner.workspace}
@@ -124,7 +135,7 @@ reconcile_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs
 	if request.head_revision != stamp.revision || request.head_digest != stamp.digest {result.status.reason = .Stale; return}
 	if request.dispatch_revision < 2 || request.dispatch_revision > stamp.revision {result.status.reason = .Stale; return}
 	frame := Dispatch_Frame{want = request.dispatch_revision}
-	if status := read_dispatch_frame(owner, token, stamp, &frame, cancel, cancel_ctx); status.reason != .None {result.status = status; return}
+	if status := read_dispatch_frame(owner, token, stamp, &frame, cancel, cancel_ctx, release, release_ctx); status.reason != .None {result.status = status; return}
 	if !frame.found || frame.event.op != .Dispatch {result.verdict = .Not_Dispatched; result.status.reason = .Stale; return}
 	if frame.digest != request.dispatch_digest {result.status.reason = .Identity_Mismatch; return}
 	evidence := rs.Evidence{header_digest = frame.header_digest, id = request.operation, key = frame.event.key, dispatch_revision = request.dispatch_revision}
