@@ -487,7 +487,7 @@ ees_box_emit_body :: proc(box: ^Ees_Box, event, body: string) -> (done: Ees_Done
 	defer virtual.arena_destroy(&arena)
 	guard: Ees_Guard
 	allocator := ees_guard_init(&guard, virtual.arena_allocator(&arena))
-	events, parsed := evs.parse(transmute([]u8)body, allocator, evs.MAX_RECEIPT_NODES)
+	events, parsed := evs.parse(transmute([]u8)body, allocator, max_nodes = evs.MAX_RECEIPT_NODES)
 	if !parsed {
 		return .Memory, false
 	}

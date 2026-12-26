@@ -467,13 +467,29 @@ case_cuts :: proc(later: bool) {
 	}
 }
 
-// Stage names that already exist are never adopted, followed or overwritten.
+// The stage numbers of one write: 1, 2, 3 and so on.
+stage_count: u64
+
+counted_stage :: proc "contextless" () -> u64 {
+	stage_count += 1
+	return stage_count
+}
+
+// Stage names that already exist are never adopted, followed or overwritten. With
+// counted numbers the planted names are the ones the write tries. With the
+// system's own numbers leftovers of an earlier process take no attempt away.
 case_stages :: proc() {
+	Row :: struct {
+		planted: int,
+		counted: bool,
+		want:    wb.Reason,
+		tries:   u64, // names asked for, counted rows only
+	}
 	JUNK := []u8{'j', 'u', 'n', 'k'}
-	for planted in ([]int{0, 3, 15, 16}) {
-		name := fmt.tprintf("stage-%d", planted)
+	for row in ([]Row{{0, true, .None, 1}, {3, true, .None, 4}, {15, true, .None, 16}, {16, true, .Busy, 16}, {16, false, .None, 0}}) {
+		planted := row.planted
+		name := fmt.tprintf("stage-%d-%v", planted, row.counted)
 		e := rich_setup(name)
-		// A fresh handle numbers its stages from one.
 		restart(&e)
 		before := read_image(e.dir)
 		old := snap(&e)
@@ -487,8 +503,12 @@ case_stages :: proc() {
 				write_file(e.dir, stage, JUNK, 0o600)
 			}
 		}
+		stage_count = 0
+		if row.counted {e.h.stage_number = counted_stage}
 		r := store.handover_apply(e.h, ver, req, sig)
-		if planted <= 15 {
+		e.h.stage_number = nil
+		check(stage_count == row.tries, "names asked for")
+		if row.want == .None {
 			expect(r, .None, "free stage name found")
 			after := snap(&e)
 			check(after.version == ver + 1 && after.handover.bound, "published beside planted stages")

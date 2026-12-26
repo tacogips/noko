@@ -95,6 +95,10 @@ fixture :: proc(t: ^testing.T) -> (f: ^Fixture) {
 
 @(private)
 fixture_destroy :: proc(f: ^Fixture) {
+	// A deferred call runs with the context of its defer statement, which can still
+	// be the runner's. What the removal lists belongs to the fixture.
+	context.allocator = vmem.arena_allocator(&f.arena)
+	context.temp_allocator = context.allocator
 	work_destroy(&f.setup)
 	vmem.arena_destroy(&f.arena)
 	free(f, runtime.heap_allocator())

@@ -839,9 +839,14 @@ open_conn :: proc(store: Store, id: string, existing_only: bool, expected: Maybe
 	if mode != "delete" {
 		return conn, .Foreign_Database
 	}
-	settings := [?]cstring{"PRAGMA trusted_schema=OFF", "PRAGMA secure_delete=ON", "PRAGMA auto_vacuum=FULL", "PRAGMA synchronous=FULL", "PRAGMA fullfsync=ON"}
+	settings := [?]cstring{"PRAGMA trusted_schema=OFF", "PRAGMA secure_delete=ON", "PRAGMA synchronous=FULL", "PRAGMA fullfsync=ON"}
 	for sql in settings {
 		_ = execute(conn.db, sql) or_return
+	}
+	// The mode is stored in the file, and setting it is a write even when it does
+	// not change. A store that already has it opens beside a reader.
+	if (query_int(conn.db, "PRAGMA auto_vacuum") or_return) != AUTO_VACUUM_FULL {
+		_ = execute(conn.db, "PRAGMA auto_vacuum=FULL") or_return
 	}
 	_ = execute(conn.db, "BEGIN IMMEDIATE") or_return
 	conn.in_txn = true
@@ -880,3 +885,6 @@ publish :: proc(store: Store, conn: ^Conn, arena: ^Arena, err: Error) -> Error {
 	conn.in_txn = false
 	return err
 }
+
+@(private)
+AUTO_VACUUM_FULL :: 1

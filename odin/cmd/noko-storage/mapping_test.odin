@@ -173,8 +173,8 @@ worker_deadlines_expire_by_budget :: proc(t: ^testing.T) {
 	testing.expect(t, !deadline_expired(live_deadline()))
 }
 
-// Refuses every request while one of the first `refuse` reply frames is being built. A
-// frame starts with the 256 byte reservation that the encoder makes before it writes.
+// Refuses the buffers of the first `refuse` reply frames. The worker builds nothing else
+// with this allocator, and the encoder asks once for each frame, with its exact size.
 Refusing_Frames :: struct {
 	backing: runtime.Allocator,
 	refuse:  int,
@@ -192,10 +192,8 @@ refusing_frames_proc :: proc(
 	s := cast(^Refusing_Frames)data
 	#partial switch mode {
 	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
-		if size == 256 {
-			s.frames += 1
-		}
-		if s.frames > 0 && s.frames <= s.refuse {
+		s.frames += 1
+		if s.frames <= s.refuse {
 			return nil, .Out_Of_Memory
 		}
 	}

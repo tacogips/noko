@@ -2348,7 +2348,71 @@ suite=tests/http_models
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/publicturns --require odin/providertransport --require odin/httpturns --forbid odin/flowrun --forbid odin/aicli --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/httpturns --forbid odin/providertransport --forbid odin/publicturns
-python -B "$deps" odin/workflowhttp --require odin/flowrun --require odin/httpgrant --forbid odin/publicturns --forbid odin/providertransport --forbid odin/runhost --forbid odin/planhost --forbid odin/cmd --forbid vendor/raven
+status=0
+python -B "$deps" odin/workflowhttp --require odin/flowrun --require odin/httpgrant --forbid odin/publicturns --forbid odin/providertransport --forbid odin/runhost --forbid odin/planhost/cli --forbid odin/cmd --forbid vendor/raven >"$work/workflowhttp-deps" || status=$?
+cat "$work/workflowhttp-deps"
+[ "$status" -eq 0 ] || exit "$status"
+python -B - "$work/workflowhttp-deps" odin/workflowhttp odin/planhost odin/planhost <<'PY'
+import re
+import sys
+from pathlib import Path
+
+report, entry, subtree, *members = sys.argv[1:]
+subtree = Path(subtree).resolve()
+expected = {Path(member).resolve() for member in members}
+observed = {Path(line).resolve() for line in Path(report).read_text().splitlines()}
+observed = {path for path in observed if path.is_relative_to(subtree)}
+root = Path.cwd()
+if observed != expected:
+    for path in sorted(expected - observed):
+        print("missing", path.relative_to(root))
+    for path in sorted(observed - expected):
+        print("unexpected", path.relative_to(root))
+    sys.exit(1)
+
+# Tokenize comments and literals before looking for package imports.
+token = re.compile(r'//[^\n]*|/\*|\s+|"(?:\\.|[^"\\\n])*"|'
+                   r"\x60[^\x60]*\x60|'(?:\\.|[^'\\\n])*'|[^\W\d]\w*|.", re.S)
+block = re.compile(r'/\*|\*/')
+for source in sorted(Path(entry).glob("*.odin")):
+    code = source.read_text()
+    tokens = []
+    offset = 0
+    while offset < len(code):
+        match = token.match(code, offset)
+        word = match[0]
+        offset = match.end()
+        if word == "/*":
+            depth = 1
+            while depth:
+                end = block.search(code, offset)
+                if end is None:
+                    sys.exit(f"{source}: unclosed block comment")
+                depth += 1 if end[0] == "/*" else -1
+                offset = end.end()
+        elif word in ('"', "'", chr(96)):
+            sys.exit(f"{source}: unclosed literal")
+        elif not (word.isspace() or word.startswith("//")):
+            tokens.append(word)
+
+    for index, word in enumerate(tokens):
+        if word != "import" or (index > 0 and tokens[index - 1] == "foreign"):
+            continue
+        start = index + 1
+        if start < len(tokens) and tokens[start].isidentifier():
+            start += 1
+        target = tokens[start] if start < len(tokens) else ""
+        if not re.fullmatch(r'"[^"\\\n]+"', target):
+            sys.exit(f"{source}: unparsed package import {target!r}")
+        path = target[1:-1]
+        if ":" in path:
+            if path.split(":", 1)[0] not in {"base", "core", "vendor"}:
+                sys.exit(f"{source}: unknown import collection {path}")
+            continue
+        resolved = (source.parent / path).resolve()
+        if resolved.is_relative_to(subtree):
+            sys.exit(f"{source}: forbidden direct import {resolved.relative_to(root)}")
+PY
 python -B "$deps" odin/cmd/noko --require odin/publicturns --require odin/workflowhttp
 python -B "$deps" odin/aicli/cmd --require odin/publicturns
 for package in httpturns httpgrant modelargs providertransport publicturns workflowhttp; do
@@ -2375,7 +2439,71 @@ python -B "$deps" odin/pkgregistry --require odin/pkgview --forbid odin/connecto
 python -B "$deps" odin/pkgarchive --forbid odin/connectors --forbid odin/pkgregistry --forbid odin/cmd --forbid vendor
 python -B "$deps" odin/connectors/registry --forbid odin/connectors/transport --forbid odin/connectors/github --forbid vendor --forbid odin/cmd
 python -B "$deps" odin/connectors/github --require odin/connectors/transport --require odin/connectors/registry --require odin/pkgregistry --forbid odin/connectors/auth --forbid odin/pkgstore --forbid odin/pkgcli --forbid odin/cmd --forbid vendor/miko --forbid vendor/raven
-python -B "$deps" odin/pkgstore/local --require odin/pkgregistry --require odin/pkgarchive --require odin/renameexcl --forbid odin/connectors --forbid odin/pkgcli --forbid odin/cmd
+status=0
+python -B "$deps" odin/pkgstore/local --require odin/pkgregistry --require odin/pkgarchive --require odin/renameexcl --forbid odin/connectors/github --forbid odin/connectors/registry --forbid odin/connectors/auth --forbid odin/pkgcli --forbid odin/cmd >"$d/pkgstore-deps" || status=$?
+cat "$d/pkgstore-deps"
+[ "$status" -eq 0 ] || exit "$status"
+python -B - "$d/pkgstore-deps" odin/pkgstore/local odin/connectors odin/connectors/secret odin/connectors/transport <<'PY'
+import re
+import sys
+from pathlib import Path
+
+report, entry, subtree, *members = sys.argv[1:]
+subtree = Path(subtree).resolve()
+expected = {Path(member).resolve() for member in members}
+observed = {Path(line).resolve() for line in Path(report).read_text().splitlines()}
+observed = {path for path in observed if path.is_relative_to(subtree)}
+root = Path.cwd()
+if observed != expected:
+    for path in sorted(expected - observed):
+        print("missing", path.relative_to(root))
+    for path in sorted(observed - expected):
+        print("unexpected", path.relative_to(root))
+    sys.exit(1)
+
+# Tokenize comments and literals before looking for package imports.
+token = re.compile(r'//[^\n]*|/\*|\s+|"(?:\\.|[^"\\\n])*"|'
+                   r"\x60[^\x60]*\x60|'(?:\\.|[^'\\\n])*'|[^\W\d]\w*|.", re.S)
+block = re.compile(r'/\*|\*/')
+for source in sorted(Path(entry).glob("*.odin")):
+    code = source.read_text()
+    tokens = []
+    offset = 0
+    while offset < len(code):
+        match = token.match(code, offset)
+        word = match[0]
+        offset = match.end()
+        if word == "/*":
+            depth = 1
+            while depth:
+                end = block.search(code, offset)
+                if end is None:
+                    sys.exit(f"{source}: unclosed block comment")
+                depth += 1 if end[0] == "/*" else -1
+                offset = end.end()
+        elif word in ('"', "'", chr(96)):
+            sys.exit(f"{source}: unclosed literal")
+        elif not (word.isspace() or word.startswith("//")):
+            tokens.append(word)
+
+    for index, word in enumerate(tokens):
+        if word != "import" or (index > 0 and tokens[index - 1] == "foreign"):
+            continue
+        start = index + 1
+        if start < len(tokens) and tokens[start].isidentifier():
+            start += 1
+        target = tokens[start] if start < len(tokens) else ""
+        if not re.fullmatch(r'"[^"\\\n]+"', target):
+            sys.exit(f"{source}: unparsed package import {target!r}")
+        path = target[1:-1]
+        if ":" in path:
+            if path.split(":", 1)[0] not in {"base", "core", "vendor"}:
+                sys.exit(f"{source}: unknown import collection {path}")
+            continue
+        resolved = (source.parent / path).resolve()
+        if resolved.is_relative_to(subtree):
+            sys.exit(f"{source}: forbidden direct import {resolved.relative_to(root)}")
+PY
 python -B "$deps" odin/cmd/noko --require odin/connectors/github --require odin/pkgstore/local
 for mode in $check_modes; do
   mkdir "$d/$mode"
@@ -3106,6 +3234,10 @@ for mode in $check_modes; do
   out=$(odin test odin/cmd/noko-storage -vet -vet-packages:main,storage -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/noko-storage-test-$mode" 2>&1) || status=$?
   echo "$out"
   printf '%s\n' "$out" | python3 -B scripts/test_completion.py 30 "$status"
+  status=0
+  out=$(odin test odin/testfd -vet -vet-packages:testfd -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/testfd-$mode" 2>&1) || status=$?
+  echo "$out"
+  printf '%s\n' "$out" | python3 -B scripts/test_completion.py 2 "$status"
 done
 # Real host and worker over private synthetic directories. Checked pair, then the speed pair from build:noko.
 mkdir "$work/none"
