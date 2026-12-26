@@ -6363,7 +6363,7 @@ python -B tests/app_shell/checks_test.py
 python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appservice:18 appmodel:11 appshell/decide:8 appshell:19 appscreens/runs:23; do
+  for row in appservice:18 appmodel:11 appshell/decide:8 appshell:19 appscreens/runs:23 cmd/noko-app:6; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
     # The mutation controls, and appservice below, run the kept binary again.
@@ -6376,6 +6376,15 @@ for mode in $check_modes; do
       echo "$out"
       [ "$status" -eq 1 ]
       echo "$out" | grep -q "a service thread did not stop"
+      if echo "$out" | grep -q "cleanup ran after a failed join"; then exit 1; fi
+    fi
+    if [ "$package" = cmd/noko-app ]; then
+      fixture=$(mktemp -d "$d/$mode/stuck.XXXXXXXX")
+      status=0
+      out=$(cd "$fixture" && TMPDIR="$fixture" NOKO_APP_STUCK=1 "$d/$mode/$label-tests" -tests:terminal_timeout_exits 2>&1) || status=$?
+      echo "$out"
+      [ "$status" -eq 1 ]
+      echo "$out" | grep -q "noko-app fixture: a service thread did not stop"
       if echo "$out" | grep -q "cleanup ran after a failed join"; then exit 1; fi
     fi
   done
@@ -6430,7 +6439,7 @@ if grep -nwE 'sorry|admit|native_decide|unsafe|partial|^axiom' "$proof"; then ec
 python -B tests/app_workflows/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/flows/canvas:10 appscreens/flows:29; do
+  for row in appscreens/flows/canvas:10 appscreens/flows:30; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
     python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable

@@ -132,6 +132,8 @@ Act_Code :: enum u8 {
 	Gone,
 	Changed,
 	Failed,
+	// The install may or may not have committed: its answer was lost.
+	Unknown,
 }
 
 SCREEN :: appshell.Screen {
@@ -197,9 +199,14 @@ Store :: struct {
 	held:       proc(user: rawptr) -> bool,
 	packages:   proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (json: string, problem: string),
 	// version is the one the offer showed, "" when it showed none: a package of
-	// that name with another version is refused.
-	install:    proc(user: rawptr, name, version: string, a: mem.Allocator) -> (json, warning, problem: string),
+	// that name with another version is refused. unknown: the command failed and
+	// said nothing, so it may have committed; the other results are empty.
+	install:    proc(user: rawptr, name, version: string, a: mem.Allocator) -> (json, warning, problem: string, unknown: bool),
 }
+
+@(private)
+INSTALL_UNKNOWN :: "It is not known whether the package was installed. Check the installed packages before you try again."
+
 
 // Problem of a source that is not open, shared by the store and the reader.
 @(private)

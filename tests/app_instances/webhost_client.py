@@ -4,7 +4,6 @@ this screen does not own, is never run.
 
 usage: webhost_client.py <dir of the mode> <none|speed>
 """
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -26,11 +25,10 @@ def check(directory, mode, run=subprocess.run):
     work = directory / "webhost-client"
     work.mkdir(mode=0o700)
     selection = "-tests:" + ",".join(f"webhost.{name}" for name in NAMES)
-    r = run([str(binary), selection], cwd=work, env={**os.environ, "TMPDIR": str(work)}, capture_output=True,
-            text=True, errors="replace", timeout=PROCESS_LIMIT)
-    print(r.stdout + r.stderr, flush=True)
+    stdout, stderr, returncode = harness.captured(run, [str(binary), selection], work)
+    print(stdout + stderr, flush=True)
     # A name the binary lacks is reported and left out, so the count refuses it.
-    failed = harness.read_summary(r.stdout, r.stderr, r.returncode, "webhost", len(NAMES), "webhost client")
+    failed = harness.read_summary(stdout, stderr, returncode, "webhost", len(NAMES), "webhost client")
     require(not failed, f"webhost client tests failed: {failed}")
 
 

@@ -491,9 +491,9 @@ verify_service :: proc(ctx: rawptr, scope: string) -> string {
 }
 
 @(private = "file")
-install_package :: proc(user: rawptr, name, version: string, a: mem.Allocator) -> (out, warning, problem: string) {
+install_package :: proc(user: rawptr, name, version: string, a: mem.Allocator) -> (out, warning, problem: string, unknown: bool) {
 	n := (^Native)(user)
-	if n.real == "" {return "", "", "HOME is not set."}
+	if n.real == "" {return "", "", "HOME is not set.", false}
 	options := pkglocal.Options{verb = store.Verb.Install, target = name, scope = pkglocal.SCOPE_USER, json = true}
 	env := pkglocal.Env{cwd = NO_FOLDER, home = n.real, db_path = n.db}
 	// lifetime: run is synchronous, so request outlives every use of ctx.
@@ -502,9 +502,21 @@ install_package :: proc(user: rawptr, name, version: string, a: mem.Allocator) -
 	services := pkglocal.Services{ctx = &request, validate = validate_service, verify_scope = verify_service}
 	result := pkglocal.run(options, env, services, a)
 	defer pkglocal.outcome_destroy(&result, a)
-	if result.code != 0 {return "", "", reason(result.err, a)}
-	out, warning = installed_of(&result, a)
-	return out, warning, ""
+	return install_reply(&result, a)
+}
+
+// What one install command answered, as Store.install tells it. Its streams are
+// of a.
+@(private)
+install_reply :: proc(result: ^pkglocal.Outcome, a: mem.Allocator) -> (out, warning, problem: string, unknown: bool) {
+	if result.code != 0 {
+		// pkgstore_local gives no streams when it cannot copy its answer, before
+		// and also after the commit: neither a refusal nor an install is known.
+		if result.out == "" && result.err == "" {return "", "", "", true}
+		return "", "", reason(result.err, a), false
+	}
+	out, warning = installed_of(result, a)
+	return out, warning, "", false
 }
 
 // The warning of a committed install when it cannot be cloned. Static: it says

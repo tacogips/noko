@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app_shell"))
 import check  # noqa: E402
 import harness  # noqa: E402
 from check import Box, equal, number, private, require, run_parts  # noqa: E402
+from held import strict_object, strict_value  # noqa: E402
 
 check.MODELS["ask"] = ("odin/appscreens/fence/ask.qnt",
                        ["detail_run", "answered_waits_run", "stale_run", "back_and_forth_run", "full_hub_run"])
@@ -188,6 +189,24 @@ def exchange(connect, port, method, path, body=None, headers=None, clock=time.mo
             return response.status, bytes(reply)
 
 
+def require_updated(status, raw):
+    """The one reply to the update: nightly of the user scope at revision 2 with
+    the one variable it now names. The body never goes into a message: it may
+    hold the value that must not be shown."""
+    require(status == 200, f"update: status {status}")
+    require(MARKER.encode() not in raw, "update: the reply shows the value of the variable")
+    reply = strict_object(raw)
+    require(not reply.get("errors"), "update: the reply has errors")
+    row = reply.get("data")
+    row = row.get("updateWorkflowInstance") if type(row) is dict else None
+    require(type(row) is dict, "update: no data.updateWorkflowInstance")
+    config = row.get("configuration")
+    got = [row.get("identity"), row.get("scope"), row.get("workflowId"), row.get("revision"),
+           config.get("environmentVariables") if type(config) is dict else None]
+    require(harness.same(got, ["nightly", "user", "daily", "2", ["GATE_NAME"]]),
+            "update: the reply is not the updated instance")
+
+
 def set_environment(box, noko, store, popen=subprocess.Popen, connect=http.client.HTTPConnection, ready=None):
     """One update through the loopback server of the instance commands."""
     ready = ready or ready_port
@@ -205,8 +224,7 @@ def set_environment(box, noko, store, popen=subprocess.Popen, connect=http.clien
             "configuration": {"environmentVariables": {"GATE_NAME": MARKER}}}}}
         status, raw = exchange(connect, port, "POST", "/graphql", json.dumps(body),
                                {"Content-Type": "application/json", "Authorization": "Bearer " + secret})
-        reply = json.loads(raw)
-        require(status == 200 and not reply.get("errors"), f"update: {status} {reply}")
+        require_updated(status, raw)
         server.communicate(timeout=READY_LIMIT)
         equal(server.returncode, 0, "the instance server")
 
@@ -270,7 +288,7 @@ def stop_part(directory, driver, noko):
         detail("", [(2, "completed"), (1, "completed")], 2),
     ], "stop")
     out = instance(box, noko, "executions", store, "user", "--identity", "nightly").stdout
-    equal([(r["sessionId"], r["status"]) for r in json.loads(out)], [("2", "completed"), ("1", "completed")],
+    equal([(r["sessionId"], r["status"]) for r in strict_value(out, list)], [("2", "completed"), ("1", "completed")],
           "executions")
     print("stop: a run that had ended was settled", flush=True)
 
@@ -322,8 +340,8 @@ def serving(box, noko, driver, write, popen=subprocess.Popen, connect=http.clien
         port = ready(server, b"")
         status, raw = exchange(connect, port, "GET", "/api/v1/bootstrap")
         require(status == 200, f"bootstrap: status {status}")
-        token = json.loads(raw)["csrfToken"]
-        probe = json.loads((box.home / ".noko/serve-web.json").read_bytes())["probe_token"]
+        token = strict_object(raw)["csrfToken"]
+        probe = strict_object((box.home / ".noko/serve-web.json").read_bytes())["probe_token"]
         lines, raw = drive(box, driver, "workers")
         for secret in (token, probe):
             require(secret.encode() not in raw, "a token was shown")

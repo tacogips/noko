@@ -135,11 +135,16 @@ def pixels(driver, directory):
     shots = shell.Box(directory, "pixels").driver(driver, "pixels")
     equal([(s["shot"], s["scale"]) for s in shots],
           [("steps", 1), ("steps", 2), ("events40", 1), ("events4095", 1)], "shots")
+    # Every capture, both event sizes among them: a row is a target with a label,
+    # and an event line has a label of its own.
+    for s in shots:
+        what = f"{s['shot']} at scale {s['scale']}"
+        equal((s["width"], s["height"]), (1380 * s["scale"], 840 * s["scale"]), what + " size")
+        harness.require_drawn(s, what, s["run_rows"], max(s["run_rows"], s["event_rows"]))
     # BGRA.
     emerald, track = [0x4a, 0xa3, 0x16, 0xff], [0xf6, 0xf1, 0xee, 0xff]
     for s in shots[:2]:
         what = f"steps at scale {s['scale']}"
-        equal((s["width"], s["height"]), (1380 * s["scale"], 840 * s["scale"]), what + " size")
         close_to(s["row1"], emerald, what + " first bar")
         close_to(s["row2"], track, what + " track before the second bar")
         close_to(s["row1_far"], track, what + " track after the first bar")

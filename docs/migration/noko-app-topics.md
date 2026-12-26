@@ -754,7 +754,8 @@ window.
   guide", "Done" 1 "Ship it"; `open` 1. Cancel gives `Requested`. After it the
   agent is under "Finished agent tasks" as Cancelled. Pause gives `Done`. Then
   `noko drone status <id> --output json` says Cancelled, `noko topic show`
-  for the topic says paused, and `tasks.sqlite` is byte for byte the same. `<id>` is
+  prints one complete UTF-8 row for the topic, with every field of the row once,
+  that says paused, and `tasks.sqlite` is byte for byte the same. `<id>` is
   that of the one Running row of `topic:side` in `drone list`; the sender exits 1
   with `drone <id> ended: Cancelled`, and the status command exits 0.
 * **`session`**: the shared HOME refusals and session control of

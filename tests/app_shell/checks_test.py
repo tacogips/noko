@@ -4,6 +4,7 @@ process is a fake and every output is written by hand.
 
 usage: checks_test.py
 """
+from contextlib import redirect_stdout
 import fcntl
 import http.client
 import importlib.util
@@ -68,17 +69,26 @@ def pending(asked, ticket=0):
     return {"ticket": big(ticket), "asked": big(asked)}
 
 
+def sent(run=1, phase="Sent", ticket=0):
+    return {"phase": phase, "run": big(run), "ticket": big(ticket)}
+
+
+def confirmed(kind="confirm", run=0, ticket=0, live=True):
+    return {"kind": kind, "run": big(run), "ticket": big(ticket), "live": live}
+
+
 # predicate -> (a final state that shows the seeded defect, changes of it that do not)
 DEFECTS = {
     "confirm": (
         shell.sent_before_display,
-        {"bad": True, "sent": True, "ev": {"kind": "confirm", "live": True}, "shown": big(0),
-         "c": {"phase": "Sent", "run": big(1)}, "live": members(1, 2)},
-        [{"bad": False}, {"sent": False}, {"ev": {"kind": "arm", "live": True}},
-         {"ev": {"kind": "confirm", "live": False}}, {"shown": big(1)}, {"live": members(2)},
-         {"c": {"phase": "Armed", "run": big(1)}},
+        {"bad": True, "sent": True, "ev": confirmed(), "shown": big(0), "c": sent(), "live": members(1, 2)},
+        [{"bad": False}, {"sent": False}, {"ev": confirmed("arm")}, {"ev": confirmed(live=False)},
+         {"ev": confirmed(run=1)}, {"ev": confirmed(ticket=1)}, {"live": members(2)},
+         {"live": members(1, 3)}, {"live": members(0, 1)}, {"c": sent(phase="Armed")}, {"c": sent(ticket=1)},
+         # The prompt of this run was drawn, or of the other one: no undrawn send.
+         {"shown": big(1)}, {"shown": big(2)},
          # No run is the zero subject, whatever was drawn.
-         {"c": {"phase": "Sent", "run": big(0)}, "shown": big(1), "live": members(0, 1, 2)}]),
+         {"c": sent(run=0), "live": members(0, 1, 2)}, {"c": sent(run=3), "live": members(1, 2, 3)}]),
     "ask": (
         gate.reposts_answered_key,
         {"post": True, "posting": True, "ev": need(11), "a": pending(11)},
@@ -137,6 +147,15 @@ class Verdict(unittest.TestCase):
                 model = self.model()
                 with self.subTest(name, change=change), self.assertRaises(AssertionError):
                     shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, {**good, **change}), model, shows)
+
+    def test_every_reachable_undrawn_send(self):
+        shows, good, _ = DEFECTS["confirm"]
+        # arm(1) and the mutant confirm; run 2 armed again after run 1 was drawn.
+        for run, live in ((1, (1, 2)), (1, (1,)), (2, (1, 2)), (2, (2,))):
+            model = self.model()
+            state = {**good, "c": sent(run), "live": members(*live)}
+            with self.subTest(run=run, live=live):
+                shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, state), model, shows)
 
     def test_every_reachable_second_request(self):
         shows, good, _ = DEFECTS["second request"]
@@ -333,6 +352,61 @@ class Drones(unittest.TestCase):
                 ("another state", 1, log, status("d1", "Completed"))):
             with self.subTest(what), self.assertRaises(AssertionError):
                 topics.require_cancelled("d1", code, said, answer or status("d1", "Cancelled"))
+
+    def test_every_end_line_counts(self):
+        cancelled, failed = b"drone d1 ended: Cancelled\n", b"drone d1 ended: Failed_Error\n"
+        for what, log in (
+                ("a failure before", failed + cancelled),
+                ("a failure after", cancelled + failed),
+                ("a foreign end", cancelled + b"drone d2 ended: Completed\n"),
+                ("a repeated end", cancelled + cancelled),
+                ("a cut end", cancelled[:-1]),
+                ("a cut final line", cancelled + b"drone d2 end"),
+                ("a longer name", b"drone d1 ended: Cancelled_Not\n")):
+            with self.subTest(what), self.assertRaises(AssertionError):
+                topics.require_cancelled("d1", 1, log, status("d1", "Cancelled"))
+
+    def test_the_paused_row(self):
+        def fields(bot="1", topic="topic:side", life="paused", title="Side"):
+            return [f"bot={bot}", f"id={topic}", f"lifecycle={life}", "pinned=false", "index=1", "revision=2",
+                    "deadline=0", "delegatable_tags=", "allow_delegate_nodes=", "preferred_workflows=",
+                    f"title={title}"]
+
+        def line(parts):
+            return ("\t".join(parts) + "\n").encode()
+
+        def row(**changed):
+            return line(fields(**changed))
+
+        topics.require_paused(row())
+        topics.require_paused(line([*fields()[:-1], 'kind="General"', fields()[-1]]))
+        topics.require_paused(row(title="Caf\u00e9 \u65e5\u672c a=b lifecycle=active\\tbot=2\\n"))
+        with self.assertRaisesRegex(AssertionError, "not UTF-8"):
+            topics.require_paused(row(title="Side").replace(b"title=Side", b"title=Si\xffe"))
+        for what, shown in (
+                ("active with a decoy title", row(life="active", title="lifecycle=paused")),
+                ("another topic", row(topic="topic:other")),
+                ("another bot", row(bot="10")),
+                ("three fields", b"bot=1\tid=topic:side\tlifecycle=paused\n"),
+                ("the state twice", line([*fields(), "lifecycle=paused"])),
+                ("another state first", line([*fields(life="active"), "lifecycle=paused"])),
+                ("an extra field", line([*fields()[:-1], "owner=me", fields()[-1]])),
+                ("a kind after the title", line([*fields(), 'kind="General"'])),
+                ("fields out of order", line([fields()[1], fields()[0], *fields()[2:]])),
+                ("a second row", row() + row(topic="topic:other")),
+                ("a cut row", row()[:-1]),
+                ("a CR before the LF", row()[:-1] + b"\r\n"),
+                ("a raw CR in the title", row(title="a\rb")),
+                ("a field without a value", line([*fields()[:3], "pinned", *fields()[4:]])),
+                ("nothing", b"")):
+            with self.subTest(what), self.assertRaises(AssertionError):
+                topics.require_paused(shown)
+        for index, field in enumerate(fields()):
+            key = field.partition("=")[0]
+            with self.subTest(without=key), self.assertRaises(AssertionError):
+                topics.require_paused(line([*fields()[:index], *fields()[index + 1:]]))
+            with self.subTest(repeated=key), self.assertRaises(AssertionError):
+                topics.require_paused(line([*fields()[:index], field, *fields()[index:]]))
 
 
 class Asked(unittest.TestCase):
@@ -1069,6 +1143,215 @@ class Servers(unittest.TestCase):
         child.returncode = 0
         self.assertEqual(harness.end_child(child, "server"), [])
         self.assertEqual((child.kills, child.waits), (0, 0))
+
+
+def reply_wire(case, body, status=b"200 OK"):
+    """A server child and a connection class whose one reply is `body`."""
+    clock = Clock()
+    wire = Wire(clock, [b"HTTP/1.1 %s\r\nContent-Length: %d\r\n\r\n" % (status, len(body)) + body])
+
+    class Faked(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = wire
+
+    return Piped(case), Faked
+
+
+UPDATED = {"identity": "nightly", "workflowId": "daily", "scope": "user", "workflowScope": "auto",
+           "revision": "2", "displayName": "Nightly", "configuration": {"environmentVariables": ["GATE_NAME"]}}
+
+
+class Updates(unittest.TestCase):
+    def update(self, body, status=b"200 OK"):
+        base = Path(tempfile.mkdtemp())
+        box = SimpleNamespace(env=dict, base=base, home=base)
+        child, connect = reply_wire(self, body, status)
+        try:
+            gate.set_environment(box, "noko", base, popen=lambda *a, **k: child, connect=connect,
+                                 ready=lambda process, path: 1)
+        finally:
+            self.assertEqual(child.waits, 1)
+            self.assertTrue(child.stdout.closed and child.stderr.closed)
+
+    def body(self, row):
+        return json.dumps({"data": {"updateWorkflowInstance": row}}).encode()
+
+    def test_the_updated_instance(self):
+        self.update(self.body(UPDATED))
+
+    def test_every_other_reply(self):
+        errors = b'{"errors":[{"message":"x"}],"errors":[],' + self.body(UPDATED)[1:]
+        for what, body, error in (
+                ("an empty object", b"{}", AssertionError),
+                ("no instance", b'{"data":{}}', AssertionError),
+                ("a null instance", self.body(None), AssertionError),
+                ("another identity", self.body({**UPDATED, "identity": "team"}), AssertionError),
+                ("the project scope", self.body({**UPDATED, "scope": "project"}), AssertionError),
+                ("another workflow", self.body({**UPDATED, "workflowId": "ask"}), AssertionError),
+                ("the old revision", self.body({**UPDATED, "revision": "1"}), AssertionError),
+                ("a numeric revision", self.body({**UPDATED, "revision": 2}), AssertionError),
+                ("no variable", self.body({**UPDATED, "configuration": {"environmentVariables": []}}), AssertionError),
+                ("no configuration", self.body({**UPDATED, "configuration": None}), AssertionError),
+                ("the value", self.body({**UPDATED, "displayName": gate.MARKER}), AssertionError),
+                ("an error beside the data", b'{"errors":[{"message":"x"}],' + self.body(UPDATED)[1:], AssertionError),
+                ("errors twice", errors, ValueError),
+                ("an array", b"[]", ValueError),
+                ("no UTF-8", b'{"data":"\xff"}', ValueError)):
+            with self.subTest(what), self.assertRaises(error) as caught:
+                self.update(body)
+            self.assertNotIn(gate.MARKER, str(caught.exception))
+        with self.assertRaisesRegex(AssertionError, "status 500"):
+            self.update(self.body(UPDATED), b"500 Internal Server Error")
+
+
+WHITE, CANVAS = [0xff] * 4, [0xf9, 0xf6, 0xf4, 0xff]
+DARK = [0x14, 0x0f, 0x0c, 0xff]
+
+
+def capture(name, scale, **more):
+    return {"shot": name, "scale": scale, "width": 1380 * scale, "height": 840 * scale,
+            "sidebar": WHITE, "canvas": DARK if name == "dark" else CANVAS, **more}
+
+
+def shell_shots():
+    return [capture(name, scale, row_targets=17, bar_ink=0, commands=60, labels=40)
+            for name, scale in (("light", 1), ("light", 2), ("hundred", 1), ("again", 1), ("scrolled", 1),
+                                ("scrolled", 2), ("dark", 1))]
+
+
+def topic_shots():
+    return [capture(name, scale, topic_targets=17, task_targets=20, bar_ink=0, commands=90, labels=60)
+            for name, scale in (("light", 1), ("light", 2), ("hundred", 1), ("again", 1), ("dark", 1))]
+
+
+def workflow_shots():
+    bar = {"graph": [0xfa, 0x90, 0x2e, 0xff], "dark": [0xf8, 0xbd, 0x38, 0xff]}
+    return [capture(name, scale, rows=18, strip_ink=0, commands=70, bar=bar.get(name, CANVAS))
+            for name, scale in (("list", 1), ("graph", 1), ("graph", 2), ("dark", 1), ("dark", 2), ("hundred", 1),
+                                ("again", 1), ("tall", 1), ("tall", 2), ("packages", 1))]
+
+
+def run_shots():
+    emerald, track = [0x4a, 0xa3, 0x16, 0xff], [0xf6, 0xf1, 0xee, 0xff]
+    bars = {"row1": emerald, "row2": track, "row1_far": track, "row2_far": emerald}
+    steps = [capture("steps", scale, run_rows=18, event_rows=0, commands=80, labels=50, **bars) for scale in (1, 2)]
+    events = [capture(name, 1, run_rows=18, event_rows=31, commands=80, labels=50) for name in ("events40", "events4095")]
+    return steps + events
+
+
+class DrawnCounters(unittest.TestCase):
+    """Two captures that both lack a measurement do not cost the same."""
+
+    def suites(self):
+        def boxed(box):
+            def run(shots):
+                with mock.patch.object(box, "driver", lambda self, *args: shots):
+                    box_pixels[box](Path(tempfile.mkdtemp()))
+            return run
+
+        box_pixels = {shell.Box: lambda base: shell.pixels("driver", base),
+                      topics.Box: lambda base: topics.pixels("driver", base),
+                      runs.shell.Box: lambda base: runs.pixels("driver", base)}
+
+        def flows(shots):
+            workflows.pixels(SimpleNamespace(home=lambda: None, driver=lambda *args: shots), "driver")
+
+        # (suite, its pixel rules, the captures, the captures compared, the
+        # least value of each counter)
+        return (("shell", boxed(shell.Box), shell_shots, (2, 3), {"commands": 17, "labels": 17}),
+                ("topics", boxed(topics.Box), topic_shots, (2, 3), {"commands": 37, "labels": 37}),
+                ("workflows", flows, workflow_shots, (5, 6), {"commands": 18}),
+                ("runs", boxed(runs.shell.Box), run_shots, (2, 3), {"commands": 18, "labels": 31}))
+
+    def test_real_pairs_pass_and_every_other_is_refused(self):
+        for suite, pixels, shots, pair, counters in self.suites():
+            with self.subTest(suite), redirect_stdout(io.StringIO()):
+                pixels(shots())
+            for counter, least in counters.items():
+                for value in (None, 0, True, -1, least - 1, 1.0 * least, str(least)):
+                    got = shots()
+                    for index in pair:
+                        got[index][counter] = value
+                    with self.subTest(suite, counter=counter, value=value), self.assertRaises(AssertionError):
+                        pixels(got)
+                got = shots()
+                got[pair[1]][counter] += 1
+                with self.subTest(suite, counter=counter, value="unequal"), self.assertRaises(AssertionError):
+                    pixels(got)
+                got = shots()
+                del got[pair[0]][counter], got[pair[1]][counter]
+                with self.subTest(suite, counter=counter, value="absent"), self.assertRaises(AssertionError):
+                    pixels(got)
+
+
+    def test_every_capture_has_its_viewport(self):
+        suite, pixels, shots, pair, _ = self.suites()[-1]
+        self.assertEqual((suite, [s["shot"] for s in shots()[pair[0]:]]), ("runs", ["events40", "events4095"]))
+        self.assertEqual((shots()[1]["width"], shots()[1]["height"]), (2760, 1680))
+        with redirect_stdout(io.StringIO()):
+            pixels(shots())
+        for side, wrong in (("width", 1381), ("height", 839)):
+            for value in (0, wrong):
+                for indexes in ((pair[0],), (pair[1],), pair):
+                    got = shots()
+                    for index in indexes:
+                        got[index][side] = value
+                    with self.subTest(side=side, value=value, shots=indexes), self.assertRaises(AssertionError):
+                        pixels(got)
+
+
+class DuplicateKeys(unittest.TestCase):
+    """Of two fields of one name neither is taken, also with the expected value
+    last."""
+
+    def test_the_two_roots(self):
+        self.assertEqual(held.strict_value(b'[{"a":1}]\n', list), [{"a": 1}])
+        self.assertEqual(held.strict_value(b'{"a":[]}\n', dict), {"a": []})
+        for data, root in ((b'{}', list), (b'[]', dict), (b'1', list), (b'[\xff]', list), (b'[NaN]', list),
+                           ('{}'.encode("utf-16"), dict),
+                           (b'[{"n":{"state":"a","state":"b"}}]', list)):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                held.strict_value(data, root)
+
+    def test_the_session_list(self):
+        def listed(out):
+            return shell.listing(SimpleNamespace(run=lambda *a, **k: done(0, out)), "noko")
+
+        self.assertEqual(listed(b'[{"sessionId":"1","status":"running"}]\n'), [{"sessionId": "1", "status": "running"}])
+        for out in (b'[{"sessionId":"1","status":"failed","status":"running"}]',
+                    b'[{"sessionId":"9","sessionId":"1","status":"running"}]', b'{}'):
+            with self.subTest(out=out), self.assertRaises(ValueError):
+                listed(out)
+
+    def test_the_drone_record(self):
+        log = b"drone d1 ended: Cancelled\n"
+        for out in (b'{"record":{"id":"d1","state":"Completed","state":"Cancelled"}}',
+                    b'{"record":{"id":"d2","id":"d1","state":"Cancelled"}}',
+                    b'{"record":{},"record":{"id":"d1","state":"Cancelled"}}', b'[]'):
+            with self.subTest(out=out), self.assertRaises(ValueError):
+                topics.require_cancelled("d1", 1, log, done(0, out))
+
+    def test_the_lock_entries(self):
+        home = Path(tempfile.mkdtemp())
+        (home / ".noko").mkdir()
+        lock = home / ".noko/noko-lock.json"
+        lock.write_bytes(b'{"packages":{"app":{"version":"1.0.0"}}}\n')
+        self.assertEqual(workflows.lock_entries(home), {"app": {"version": "1.0.0"}})
+        for data in (b'{"packages":{"app":{"version":"9.9.9"},"app":{"version":"1.0.0"}}}',
+                     b'{"packages":{"app":{"version":"9.9.9","version":"1.0.0"}}}', b'[]', b'{"packages":"\xff"}'):
+            lock.write_bytes(data)
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                workflows.lock_entries(home)
+
+    def test_the_bootstrap_token(self):
+        base = Path(tempfile.mkdtemp())
+        box = SimpleNamespace(env=dict, base=base, home=base)
+        child, connect = reply_wire(self, b'{"csrfToken":"first-secret","csrfToken":"last-secret"}')
+        with self.assertRaises(ValueError) as caught:
+            gate.serving(box, "noko", "driver", False, popen=lambda *a, **k: child, connect=connect,
+                         ready=lambda process, path: 1)
+        self.assertNotIn("secret", str(caught.exception))
+        self.assertEqual((child.kills, child.waits), (1, 1))
 
 
 if __name__ == "__main__":

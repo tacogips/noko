@@ -299,7 +299,7 @@ class Recorder:
         package = Path(command[0]).name.removesuffix("-tests")
         known = {p.replace("/", "-"): p for p in COUNTS}[package]
         text = output(COUNTS[known] - self.short, self.failed, name=harness.package_name(known))
-        return subprocess.CompletedProcess(command, self.code, "", text)
+        return subprocess.CompletedProcess(command, self.code, b"", text.encode())
 
 
 class Kept(unittest.TestCase):
@@ -358,7 +358,7 @@ class Kept(unittest.TestCase):
 
         def run(command, **_):
             seen.append(command)
-            return subprocess.CompletedProcess(command, 1, "", output(11, ["room"], name="appmodel"))
+            return subprocess.CompletedProcess(command, 1, b"", output(11, ["room"], name="appmodel").encode())
 
         with mock.patch.dict(os.environ, {"ODIN_CHECK_RELEASE": ""}):
             self.assertEqual(harness.failed_tests(self.base, "seeded", "appmodel", "-define:X=y", run), ["room"])
@@ -368,15 +368,105 @@ class Kept(unittest.TestCase):
         self.assertEqual(command[-1], "-define:X=y")
 
 
+def binary(case, options):
+    """The streams were asked for as bytes, so that no newline is translated."""
+    case.assertIs(options["capture_output"], True)
+    case.assertFalse({"text", "encoding", "errors", "universal_newlines"} & set(options))
+
+
+class CarriageReturns(unittest.TestCase):
+    """A bare CR ends no line, on every path that reads a report."""
+
+    def reports(self, name, total):
+        clean = output(total, name=name)
+        summary = clean.split("\n")[1] + "\n"
+        failed = output(total, ["room"], name=name)
+        row = f" - {name}.room    \texpected 1\n"
+        passing = (("a summary ended by CR", "", summary[:-1] + "\r", 0),
+                   ("a row behind CR after success", "", summary + "x\r" + row, 0),
+                   ("a row behind CR beside success", "x\r" + row, summary, 0))
+        failing = (("a row ended by CR", "", failed.replace("expected 1\n", "expected 1\r"), 1),
+                   ("every LF a CR", "", failed.replace("\n", "\r"), 1))
+        return passing, failing
+
+    def stub(self, out, err, code):
+        def run(command, **options):
+            binary(self, options)
+            return subprocess.CompletedProcess(command, code, out.encode(), err.encode())
+
+        return run
+
+    def test_first_kept_and_seeded_runs(self):
+        base = Path(tempfile.mkdtemp())
+        with mock.patch.dict(os.environ, {"ODIN_CHECK_RELEASE": ""}):
+            binaries = base / "none"
+            binaries.mkdir()
+            kept = binaries / "appmodel-tests"
+            kept.write_text("")
+            kept.chmod(0o700)
+            passing, failing = self.reports("appmodel", COUNTS["appmodel"])
+            for number, (what, out, err, code) in enumerate(passing + failing):
+                run = self.stub(out, err, code)
+                with self.subTest(what):
+                    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                        with self.assertRaises(AssertionError):
+                            harness.first_run("appmodel", COUNTS["appmodel"], base, ["suite"], run)
+                    with self.assertRaises(AssertionError):
+                        harness.kept_tests(binaries, base, f"kept-{number}", "appmodel", run)
+                    with self.assertRaises(AssertionError):
+                        harness.failed_tests(base, f"seeded-{number}", "appmodel", "-define:X=y", run)
+            # A genuine LF report of a failure names it.
+            run = self.stub("", output(COUNTS["appmodel"], ["room"], name="appmodel"), 1)
+            self.assertEqual(harness.failed_tests(base, "genuine", "appmodel", "-define:X=y", run), ["room"])
+
+
+    def hidden(self, name, total):
+        """Reports with a summary behind a CR and no failure row there."""
+        clean = output(total, name=name)
+        bad = f"Finished {total} tests in 1ms. 1 test failed.\n"
+        good = f"Finished {total} tests in 1ms. All tests were successful.\n"
+        failed = output(total, ["room"], name=name)
+        return (("a failure on stdout", "note\r" + bad, clean, 0),
+                ("a failure on stderr", clean, "note\r" + bad, 0),
+                ("a failure before on the same stream", "", "note\r" + bad + clean, 0),
+                ("a failure after on the same stream", "", clean + "note\r" + bad, 0),
+                ("behind a colour code", "note\r\x1b[31m" + bad + "\x1b[0m", clean, 0),
+                ("a success beside a failure", "note\r" + good, failed, 1),
+                ("a success before a failure", "", "note\r" + good + failed, 1))
+
+    def test_no_summary_hides_behind_a_carriage_return(self):
+        base = Path(tempfile.mkdtemp())
+        with mock.patch.dict(os.environ, {"ODIN_CHECK_RELEASE": ""}):
+            binaries = base / "none"
+            binaries.mkdir()
+            kept = binaries / "appmodel-tests"
+            kept.write_text("")
+            kept.chmod(0o700)
+            for number, (what, out, err, code) in enumerate(self.hidden("appmodel", COUNTS["appmodel"])):
+                run = self.stub(out, err, code)
+                with self.subTest(what):
+                    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                        with self.assertRaisesRegex(AssertionError, "behind a carriage return"):
+                            harness.first_run("appmodel", COUNTS["appmodel"], base, ["suite"], run)
+                    with self.assertRaisesRegex(AssertionError, "behind a carriage return"):
+                        harness.kept_tests(binaries, base, f"kept-{number}", "appmodel", run)
+                    with self.assertRaisesRegex(AssertionError, "behind a carriage return"):
+                        harness.failed_tests(base, f"seeded-{number}", "appmodel", "-define:X=y", run)
+            # Progress that uses CR and names no summary stays legal.
+            run = self.stub("step 1\rstep 2\n", output(COUNTS["appmodel"], ["room"], name="appmodel"), 1)
+            self.assertEqual(harness.failed_tests(base, "progress", "appmodel", "-define:X=y", run), ["room"])
+
+
 class FirstRun(unittest.TestCase):
     """harness.first_run over a stub: only one complete report of success passes."""
 
     def first(self, out="", err="", code=0, count=18):
         seen = []
 
-        def run(command, cwd=None, env=None, **_):
+        def run(command, cwd=None, env=None, **options):
             seen.append((command, cwd, env["TMPDIR"]))
-            return subprocess.CompletedProcess(command, code, out, err)
+            binary(self, options)
+            return subprocess.CompletedProcess(command, code, out.encode(), err.encode())
 
         said, told = io.StringIO(), io.StringIO()
         with redirect_stdout(said), redirect_stderr(told):
@@ -430,7 +520,7 @@ class Recipes(unittest.TestCase):
     def test_inventories(self):
         tasks = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]
         inventories = {
-            "app-shell": ["appservice", "appmodel", "appshell/decide", "appshell", "appscreens/runs"],
+            "app-shell": ["appservice", "appmodel", "appshell/decide", "appshell", "appscreens/runs", "cmd/noko-app"],
             "app-topics": ["appscreens/topics"],
             "app-workflows": ["appscreens/flows/canvas", "appscreens/flows"],
             "app-instances": ["appscreens/fence", "appscreens/instances", "appscreens/settings"],
@@ -450,6 +540,7 @@ class Recipes(unittest.TestCase):
         self.assertEqual(sorted(sum(inventories.values(), [])), sorted(COUNTS))
         # The run that must exit 1 stays its own, outside the reader.
         self.assertIn("NOKO_APPSERVICE_STUCK=1", tasks["verify:app-shell"]["run"])
+        self.assertIn("NOKO_APP_STUCK=1", tasks["verify:app-shell"]["run"])
 
     def test_counts(self):
         text = (ROOT / "mise.toml").read_text()

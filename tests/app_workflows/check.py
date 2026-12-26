@@ -23,6 +23,7 @@ sys.path.append(str(ROOT / "tests/app_shell"))
 import harness  # noqa: E402
 from harness import close_to, require, require_contained, require_sessions, run_parts, snapshot  # noqa: E402
 from harness import exact as equal  # noqa: E402
+from held import strict_object  # noqa: E402
 
 SPEC = importlib.util.spec_from_file_location("package_store_cli", ROOT / "tests/package_store/cli.py")
 store_cli = importlib.util.module_from_spec(SPEC)
@@ -173,7 +174,7 @@ def browse_and_install(box, driver, noko):
     second = box.home("second")
     registries(second, registry)
     box.run(second, noko, "package", "install", "app", "--scope", "user")
-    locks = [json.loads((h / ".noko/noko-lock.json").read_text())["packages"] for h in (home, second)]
+    locks = [lock_entries(h) for h in (home, second)]
     equal(locks[0], locks[1], "the lock entries of the CLI and the app")
 
 
@@ -190,6 +191,11 @@ DIFFERS = transcript(OFFERED, "Failed", "package version differs from the one of
 # The dependency keeps a version of its own, which the index does not list.
 MATCHING = transcript(OFFERED, "Done", "Installed app 1.0.0 and 1 package it needs.",
                       ["app Installed", "lib Other_Version", "other Installed"])
+
+
+def lock_entries(home):
+    """The packages of the lockfile of one HOME."""
+    return strict_object((home / ".noko/noko-lock.json").read_bytes())["packages"]
 
 
 def missing_dependency(box, driver, noko):
@@ -362,6 +368,7 @@ def pixels(box, driver):
         equal((s["width"], s["height"]), (1380 * s["scale"], 840 * s["scale"]), what + " size")
         # The list is 776 points high: 776 / 44 = 17.6, so 18 rows meet it.
         equal(s["rows"], 18, what + " row targets")
+        harness.require_drawn(s, what, s["rows"])
         # BGRA.
         dark = s["shot"] == "dark"
         close_to(s["canvas"], [0x14, 0x0f, 0x0c, 0xff] if dark else [0xf9, 0xf6, 0xf4, 0xff], what + " canvas")

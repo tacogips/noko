@@ -57,6 +57,8 @@ Fake :: struct {
 	installs_change_installed: bool,
 	install_version:           [32]u8, // of the last install
 	install_version_n:         int,
+	// Set: every install answers what the production conversion makes of it.
+	native:                    ^pkglocal.Outcome, // lifetime: owned by the test, outlives the reader
 }
 
 @(private = "file")
@@ -131,16 +133,17 @@ fake_packages :: proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (stri
 }
 
 @(private = "file")
-fake_install :: proc(user: rawptr, name, version: string, a: mem.Allocator) -> (string, string, string) {
+fake_install :: proc(user: rawptr, name, version: string, a: mem.Allocator) -> (string, string, string, bool) {
 	f := (^Fake)(user)
 	f.installs += 1
 	f.install_version_n = copy(f.install_version[:], version)
-	if f.refusal != "" {return "", "", f.refusal}
+	if f.native != nil {return install_reply(f.native, a)}
+	if f.refusal != "" {return "", "", f.refusal, false}
 	if f.installs_change_installed {
 		f.listings[.Installed] = INSTALLED_APP
 		f.stamps[.Installed] += 1
 	}
-	return f.report, f.warning, ""
+	return f.report, f.warning, "", false
 }
 
 @(private = "file")
@@ -862,6 +865,70 @@ install_outcomes :: proc(t: ^testing.T) {
 		testing.expect(t, data.result.serial > serial)
 		serial = data.result.serial
 		testing.expect(t, f.calls[.Installed] > listed)
+	}
+}
+
+// A command that fails without a word may have committed. The screen says that
+// it does not know, reads both listings again and installs only once. The other
+// replies of the command read as before, and every stream is released once.
+@(test)
+install_reply_publication :: proc(t: ^testing.T) {
+	Case :: struct {
+		code:     int,
+		out, err: string,
+		want:     Act_Code,
+		text:     string,
+	}
+	cases := [?]Case {
+		{1, "", "", .Unknown, INSTALL_UNKNOWN},
+		{1, "", "package: missing dependency: lib\n", .Failed, "missing dependency: lib"},
+		{0, REPORT_ONE, "", .Done, "Installed app 1.0.0."},
+		{0, REPORT_ONE, "package: store committed; database not synced: x\n", .Done, "Installed app 1.0.0. store committed; database not synced: x"},
+	}
+	for c in cases {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		a := mem.tracking_allocator(&track)
+		result := pkglocal.Outcome{code = c.code}
+		// installed_of moves stdout out of the outcome, so it is kept here too.
+		report: string
+		defer {
+			pkglocal.outcome_destroy(&result, a)
+			if raw_data(report) in track.allocation_map {delete(report, a)}
+			testing.expect_value(t, len(track.allocation_map), 0)
+		}
+		oerr, eerr: mem.Allocator_Error
+		if c.out != "" {result.out, oerr = strings.clone(c.out, a)}
+		if c.err != "" {result.err, eerr = strings.clone(c.err, a)}
+		if !testing.expect(t, oerr == nil && eerr == nil) {return}
+		report = result.out
+
+		f := Fake{listings = #partial {.Offered = OFFER_APP}, native = &result}
+		defer fake_done(&f)
+		r, ready := opened(t, &f)
+		if !ready {return}
+		defer reader_close(r)
+		data, ok := settle(t, r)
+		if !ok || !testing.expect(t, data != nil) {return}
+		key, serial := key_named(data, "app"), data.result.serial
+
+		testing.expect_value(t, act(r, VERB_INSTALL, offer_named(data, "app")), u8(c.want))
+		// After the act: it reads Offered itself before it installs.
+		installed, offered := f.calls[.Installed], f.calls[.Offered]
+		status, first := read(r)
+		testing.expect_value(t, status, appmodel.Read_Status.Published)
+		if !testing.expect(t, first != nil) {return}
+		testing.expect_value(t, first.result.code, c.want)
+		testing.expect_value(t, first.result.text, c.text)
+		testing.expect_value(t, first.result.key, key)
+		testing.expect_value(t, first.result.serial, serial + 1)
+		testing.expect(t, first.result.relisted)
+		testing.expect_value(t, f.calls[.Installed], installed + 1)
+		testing.expect_value(t, f.calls[.Offered], offered + 1)
+		status, _ = read(r)
+		testing.expect_value(t, status, appmodel.Read_Status.Unchanged)
+		testing.expect_value(t, f.installs, 1)
 	}
 }
 
@@ -2948,6 +3015,31 @@ probe_errors_keep_rows :: proc(t: ^testing.T) {
 			testing.expect_value(t, n.opens, 0)
 			testing.expect_value(t, release_n, 2)
 		}
+	}
+
+	// One file reported absent is not an empty catalog: the pair on disk is
+	// opened once, its owner closes over both folders and each is released once.
+	for answers in ([2][2]posix.Errno{{.ENOENT, .NONE}, {.NONE, .ENOENT}}) {
+		n: Native
+		if !watched_open(t, &n, home) {return}
+		defer native_close(&n)
+		n.probe, probe_answers = answered_probe, answers
+		store := native_store(&n)
+		refusal = .None
+		release_n, fail_release, release_errors = 0, -1, 0
+		closes, bare := close_calls, closed_without_folders
+		owner_folders = {-1, -1}
+		found, problem := store.workflows(store.user, context.temp_allocator)
+		testing.expect_value(t, problem, "")
+		testing.expect_value(t, len(found), 0)
+		testing.expect_value(t, n.opens, 1)
+		testing.expect_value(t, n.held, Held.None)
+		testing.expect_value(t, close_calls, closes + 1)
+		testing.expect_value(t, closed_without_folders, bare)
+		testing.expect_value(t, release_n, 2)
+		testing.expect_value(t, release_errors, 0)
+		testing.expect(t, owner_folders[0] != owner_folders[1])
+		testing.expect(t, released_once(0, owner_folders, 1), "the folders were not released once")
 	}
 
 	// The reader keeps what it showed and recovers.

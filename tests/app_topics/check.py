@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "tests/app_shell"))
 from check import Box, PROCESS_LIMIT, close_to, equal, private, require, run_parts  # noqa: E402
 import harness  # noqa: E402
 from cleanup import held_agent  # noqa: E402
+from held import strict_object  # noqa: E402
 
 APP = ".noko/nokoapp"
 
@@ -44,6 +45,8 @@ def pixels(driver, directory):
         # of which is the header.
         equal(s["topic_targets"], 17, what + " topic targets")
         equal(s["task_targets"], 20, what + " task targets")
+        rows = s["topic_targets"] + s["task_targets"]
+        harness.require_drawn(s, what, rows, rows)
         equal(s["bar_ink"], 0, what + " ink below the lists")
     hundred, again = shots[2], shots[3]
     equal((hundred["commands"], hundred["labels"]), (again["commands"], again["labels"]),
@@ -79,14 +82,41 @@ def running_row(listed):
 
 
 def require_cancelled(drone, sender_code, log, status):
-    """The command that sent drone ended because it was cancelled, said so of
-    that drone, and `drone status` answers for the same one."""
+    """The command that sent drone ended because it was cancelled, said so in its
+    one end line, of that drone, and `drone status` answers for the same one."""
     equal(sender_code, 1, "the sender's exit")
-    said = [m[1] for line in log.split(b"\n") if (m := re.fullmatch(rb"drone (\S+) ended: Cancelled(?:: .*)?", line))]
-    equal(said, [drone.encode()], "the sender's cancellation line")
+    require(log.endswith(b"\n"), f"the sender's output ends in a cut line: {log[-200:]!r}")
+    ends = [m.groups() for line in log.split(b"\n") if (m := re.fullmatch(rb"drone (\S+) ended: (.*)", line))]
+    require(len(ends) == 1 and ends[0][0] == drone.encode() and re.fullmatch(rb"Cancelled(?:: .*)?", ends[0][1]),
+            f"the sender's end lines: {ends}")
     equal(status.returncode, 0, "noko drone status")
-    record = json.loads(status.stdout)["record"]
+    record = strict_object(status.stdout)["record"]
     equal((record["id"], record["state"]), (drone, "Cancelled"), "noko drone status")
+
+
+# The keys of one text row, in the order odin/topiccli/render.odin writes them.
+# Only a typed row has a kind, before the title.
+ROW_KEYS = ("bot", "id", "lifecycle", "pinned", "index", "revision", "deadline", "delegatable_tags",
+            "allow_delegate_nodes", "preferred_workflows", "title")
+
+
+def require_paused(shown):
+    """What `noko topic show` printed for the side topic of bot 1: one complete
+    tab-separated row in UTF-8 that says it is paused. A field ends at its first
+    "=", so a title cannot stand for another field."""
+    try:
+        text = shown.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise AssertionError(f"noko topic show: not UTF-8: {error}") from error
+    require(text.endswith("\n") and text.count("\n") == 1 and "\r" not in text,
+            f"noko topic show: not one row: {shown!r}")
+    fields = [field.partition("=") for field in text[:-1].split("\t")]
+    keys = tuple(key for key, _, _ in fields)
+    typed = (*ROW_KEYS[:-1], "kind", ROW_KEYS[-1])
+    require(all(mark for _, mark, _ in fields) and keys in (ROW_KEYS, typed),
+            f"noko topic show: not the fields of a row: {shown!r}")
+    row = {key: value for key, _, value in fields}
+    equal((row["bot"], row["id"], row["lifecycle"]), ("1", "topic:side", "paused"), "noko topic show")
 
 
 def topics(driver, noko, directory):
@@ -130,8 +160,8 @@ def topics(driver, noko, directory):
     status = box.run(noko, "drone", "status", drone, "--output", "json", code=None)
     require_cancelled(drone, held.returncode, (box.base / "held.log").read_bytes(), status)
     shown = box.run(noko, "topic", "show", "--store", str(box.home / APP / "topics"), "--bot", "1",
-                    "--topic", "topic:side").stdout.decode()
-    require("lifecycle=paused" in shown, f"noko topic show: {shown!r}")
+                    "--topic", "topic:side").stdout
+    require_paused(shown)
     require(board.read_bytes() == before, "the task board changed")
 
 

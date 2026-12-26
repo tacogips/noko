@@ -250,7 +250,7 @@ Data  :: struct {
 
 VERB_SHOW    :: u8(1)
 VERB_INSTALL :: u8(2)
-Act_Code :: enum u8 {Done, Gone, Changed, Failed}
+Act_Code :: enum u8 {Done, Gone, Changed, Failed, Unknown}
 
 SCREEN :: appshell.Screen{...} // title "Workflows", id "flows", 1000 ms visible, 30000 ms hidden, no menu
 
@@ -325,6 +325,10 @@ workflow leaves the list, drop the wanted key and the graph.
    needs." (1: "1 package"). A warning is added after a space. After a commit
    nothing is refused for memory: the report is moved, not copied, and a warning
    that cannot be copied is "store committed; database not synced".
+   A command that fails with neither output nor error text is `Unknown`, "It is
+   not known whether the package was installed. Check the installed packages
+   before you try again.": pkgstore_local answers so when it cannot copy its
+   reply, which also happens after the commit. It is never asked again by itself.
 4. In every case mark Installed and Offered stale and publish `result`.
    `result.relisted` becomes true once both listings were tried again, whether
    they changed, stayed the same or failed, and that is published even when no
@@ -739,7 +743,7 @@ if grep -nwE 'sorry|admit|native_decide|unsafe|partial|^axiom' "$proof"; then ec
 python -B tests/app_workflows/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/flows/canvas:10 appscreens/flows:29; do
+  for row in appscreens/flows/canvas:10 appscreens/flows:30; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
     python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable

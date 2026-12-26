@@ -699,9 +699,19 @@ other argument exits 2 before anything starts. `main`:
    open `logs` (0700, own user, no link). On failure use -1 and print the reason.
 3. `appservice.open`, `screen_sources`, `hub_create`, `shell_create`, `spawn`.
 4. `shell_run`.
-5. `appservice.shutdown(sup, 3000)`. True: destroy the shell, then the hub, free
-   HOME, and exit 0, or 1 if the last window result has a failure. False: print
-   "noko-app: a service did not stop", free nothing, exit 1.
+5. `appservice.shutdown_reported(sup, 3000)`. Joined: destroy the shell, then the
+   hub, free HOME, and exit 0, or 1 if the last window result has a failure.
+   Not joined: print "noko-app: a service did not stop", free nothing, exit 1.
+   A log folder whose release reports an error is printed as "noko-app: a log
+   folder could not be closed". After the join it also fails the exit; at startup
+   the app goes on, without the log when the parent folder was the one.
+
+`cleanup_darwin_test.odin` holds 6 tests of these releases. The two that run a
+service end it through one fixture procedure: a bounded shutdown that joins the
+thread, or a report and `_exit(1)` before any borrowed storage unwinds.
+`terminal_timeout_exits` does nothing in a normal run; `verify:app-shell` runs it
+alone with `NOKO_APP_STUCK` set and requires exit 1, the report and no cleanup
+line.
 
 ## 7. Ownership and failure paths
 
@@ -739,8 +749,8 @@ New: `odin/appservice/{appservice,signal,log_darwin}.odin` and
 `odin/appshell/{screen,frame,list,menu,theme,shell,input}.odin`,
 `desk_darwin.odin`, `appshell_test.odin`;
 `odin/appscreens/runs/{runs,reader,store_darwin,view}.odin`, `runs_test.odin`;
-`odin/cmd/noko-app/{main_darwin,logs_darwin,screens}.odin`;
-`tests/app_shell/{check.py,mutants.py,driver/main.odin}`.
+`odin/cmd/noko-app/{main_darwin,logs_darwin,screens}.odin` and
+`cleanup_darwin_test.odin`; `tests/app_shell/{check.py,mutants.py,driver/main.odin}`.
 
 Changed: `mise.toml` (two tasks, one entry in `tasks.test`), `ODIN-PACKAGES.md`
 (one section), `scripts/verify_check_modes.py` (one exemption line and one
@@ -934,6 +944,8 @@ built in; they compile nothing. `tests/app_shell/harness.py` is shared by the fi
 app suites: it admits at most two jobs at once (fewer when `MISE_JOBS` says so),
 accepts only one complete test summary with the expected total, names and exit
 status, each failure row whole up to its line end, and compares file trees only after every listing and read worked.
+Only LF ends a line: a summary or failure row hidden behind a carriage return, on
+either stream, contradicts the report.
 `harness_test.py` holds its controls.
 
 | Define | Defect | Must fail |
@@ -994,7 +1006,7 @@ python -B tests/app_shell/harness_test.py
 python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appservice:18 appmodel:11 appshell/decide:8 appshell:19 appscreens/runs:23; do
+  for row in appservice:18 appmodel:11 appshell/decide:8 appshell:19 appscreens/runs:23 cmd/noko-app:6; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
     python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable

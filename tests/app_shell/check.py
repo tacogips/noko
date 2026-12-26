@@ -22,7 +22,7 @@ sys.path.append(str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
 from harness import PROCESS_LIMIT, ROOT, close_to, require, run_parts  # noqa: E402
 from harness import exact as equal  # noqa: E402
-from held import held_run, launches, strict_object  # noqa: E402
+from held import held_run, launches, strict_object, strict_value  # noqa: E402
 
 # The exit of a replay whose production code differs from a trace.
 MISMATCH_EXIT = 3
@@ -49,28 +49,32 @@ AGENT = {"format": "noko-plan-1", "id": "ask", "entryStepId": "a",
          "transitions": [{"fromStepId": "a", "target": {"kind": "local", "toStepId": "q"}}]}
 
 
-def require_mismatch(returncode, stderr, witness, step, field):
-    """Only the expected semantic mismatch counts as a caught defect."""
+def require_mismatch(returncode, stderr, trace, step, field):
+    """Only the expected semantic mismatch of the replay of `trace`, the exact
+    argument the replay was given, counts as a caught defect."""
     found = MISMATCH_LINE.fullmatch(stderr)
     require(returncode == MISMATCH_EXIT and found is not None,
-            f"{witness}: no mismatch, exit {returncode} {stderr!r}")
-    got = (Path(os.fsdecode(found[3])).name, int(found[1]), found[2].decode())
-    equal(got, (f"{witness}.itf.json", step, field), witness + " mismatch")
+            f"{trace}: no mismatch, exit {returncode} {stderr!r}")
+    got = (os.fsdecode(found[3]), int(found[1]), found[2].decode())
+    equal(got, (str(trace), step, field), f"{trace} mismatch")
 
 
 def mismatch_selftest():
     """The checker itself refuses every other way a replay can end."""
+    trace = "/a b/double_click_run.itf.json"
     good = b"mismatch step=2 field=phase trace=/a b/double_click_run.itf.json\n"
-    require_mismatch(MISMATCH_EXIT, good, "double_click_run", 2, "phase")
+    require_mismatch(MISMATCH_EXIT, good, trace, 2, "phase")
     for what, code, stderr in (
             ("a clean run", 0, b""),
             ("a signal", -9, good),
             ("bad input", 1, b"replay x: cannot read the trace\n"),
             ("a wrong witness", MISMATCH_EXIT, good.replace(b"double_click_run", b"cancel_run")),
+            ("the witness of another folder", MISMATCH_EXIT, good.replace(b"/a b/", b"/a c/")),
+            ("only its name", MISMATCH_EXIT, good.replace(b"/a b/", b"")),
             ("a wrong step", MISMATCH_EXIT, good.replace(b"step=2", b"step=3")),
             ("a wrong field", MISMATCH_EXIT, good.replace(b"field=phase", b"field=sent"))):
         try:
-            require_mismatch(code, stderr, "double_click_run", 2, "phase")
+            require_mismatch(code, stderr, trace, 2, "phase")
         except AssertionError:
             continue
         raise AssertionError(what + " passed as a caught defect")
@@ -95,7 +99,7 @@ def corrupted_feed(replay, traces, directory):
         copy = folder / f"{witness}.itf.json"
         copy.write_text(json.dumps(trace))
         r = subprocess.run([str(Path(replay).resolve()), str(copy)], capture_output=True, timeout=PROCESS_LIMIT)
-        require_mismatch(r.returncode, r.stderr, witness, step, variable)
+        require_mismatch(r.returncode, r.stderr, str(copy), step, variable)
 
 
 # More than the allocations of the replay's lists over the witness below.
@@ -206,12 +210,17 @@ def seeded(directory, model, shows, run=None):
 
 def sent_before_display(states):
     """confirm.qnt: a confirmation sent the cancel of a live run whose prompt was
-    not the one drawn."""
+    not drawn. Arming clears `shown` and only the draw of the armed run sets it
+    and makes Ready, so an undrawn send has shown 0 and a new Sent record."""
     last = states[-1]
-    run = number(last["c"]["run"])
-    return (last["bad"] is True and last["sent"] is True and last["ev"]["kind"] == "confirm"
-            and last["ev"]["live"] is True and last["c"]["phase"] == "Sent" and run in (1, 2)
-            and run in members(last["live"]) and number(last["shown"]) != run)
+    record, event = last["c"], last["ev"]
+    run = number(record["run"])
+    if not (last["bad"] is True and last["sent"] is True and event["kind"] == "confirm"
+            and event["live"] is True and record["phase"] == "Sent" and run in (1, 2)):
+        return False
+    live = members(last["live"])
+    return (run in live and live <= {1, 2} and number(record["ticket"]) == 0 and number(event["run"]) == 0
+            and number(event["ticket"]) == 0 and number(last["shown"]) == 0)
 
 
 def model(confirm_replay, feed_replay, directory):
@@ -298,6 +307,7 @@ def pixels(driver, directory):
             close_to(s["canvas"], [0xf9, 0xf6, 0xf4, 0xff], what + " canvas")
         # The list is 720 points high: 720 / 44 = 16.4, so 17 rows meet it.
         equal(s["row_targets"], 17, what + " row targets")
+        harness.require_drawn(s, what, s["row_targets"], s["row_targets"])
         equal(s["bar_ink"], 0, what + " ink below the list")
     hundred, again = shots[2], shots[3]
     equal((hundred["commands"], hundred["labels"]), (again["commands"], again["labels"]),
@@ -324,7 +334,7 @@ def content(root):
 
 def listing(box, noko):
     out = box.run(noko, "session", "list", "--output", "json", "--limit", "64").stdout
-    return json.loads(out)
+    return strict_value(out, list)
 
 
 def row(number, name, state):

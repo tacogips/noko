@@ -635,7 +635,9 @@ install :: proc(r: ^Reader, offer: u64) -> u8 {
 		if !read {return finish_install(r, key, .Failed, CANNOT_READ_PACKAGES)}
 		if !same {return finish_install(r, key, .Changed, CHANGED)}
 	}
-	report, warning, failure := r.store.install(r.store.user, row.name, row.offered, scratch)
+	report, warning, failure, unknown := r.store.install(r.store.user, row.name, row.offered, scratch)
+	// Never asked again from here: the relists show what the store holds.
+	if unknown {return finish_install(r, key, .Unknown, INSTALL_UNKNOWN)}
 	if failure != "" {return finish_install(r, key, .Failed, failure)}
 	out: [MAX_RESULT_TEXT]u8
 	return finish_install(r, key, .Done, install_text(out[:], row.name, row.offered, report, warning, scratch))

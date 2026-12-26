@@ -33,7 +33,7 @@ COUNTS = {
     "appscreens/runs": 23,
     "appscreens/topics": 32,
     "appscreens/flows/canvas": 10,
-    "appscreens/flows": 29,
+    "appscreens/flows": 30,
     "appscreens/fence": 6,
     "appscreens/instances": 26,
     "appscreens/settings": 21,
@@ -41,6 +41,7 @@ COUNTS = {
     "appscreens/timeline/trace": 7,
     "appscreens/timeline": 29,
     "appscreens/operations": 17,
+    "cmd/noko-app": 6,
 }
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -229,21 +230,29 @@ def read_summary(stdout, stderr, returncode, name, total, label):
     Anything else that a run can end with is an error. Each stream is read by
     itself, so that a record split between them is none, and only the stream of
     the summary may name failures."""
-    # Each line keeps its LF, so that a cut last line shows.
+    # Each line keeps its LF, so that a cut last line shows. Only LF ends a line.
     streams = [re.split(r"(?<=\n)", ANSI.sub("", text)) for text in (stdout, stderr)]
 
     def check(ok, what):
         require(ok, f"{label}: {what}: exit {returncode}:\nstdout:\n{stdout[-4000:]}\nstderr:\n{stderr[-4000:]}")
 
+    # A carriage return ends no line, so a summary behind one is not counted
+    # below. It still contradicts the report, on either stream.
+    hidden = [part for lines in streams for line in lines if "\r" in line
+              for part in line.split("\r") if SUMMARY.fullmatch(part.rstrip())]
+    check(not hidden, f"summaries behind a carriage return {hidden!r}")
     found = [(stream, index, m) for stream, lines in enumerate(streams) for index, line in enumerate(lines)
              if (m := SUMMARY.fullmatch(line.rstrip()))]
     check(len(found) == 1, f"{len(found)} summaries")
     stream, at, summary = found[0]
     lines = streams[stream]
-    # A row beside the report, whole or cut, contradicts it whatever it counts.
-    beside = [line for line in streams[1 - stream] if line.startswith(" - ")]
+    # A row beside the report, whole or cut, contradicts it whatever it counts,
+    # also behind a carriage return.
+    beside = [part for line in streams[1 - stream] for part in line.split("\r") if part.startswith(" - ")]
     check(not beside, f"failure lines beside the summary {beside!r}")
     check(lines[at].endswith("\n"), "a summary without its LF")
+    # The runner writes LF only: from the summary on, a carriage return is no end.
+    check(not any("\r" in line for line in lines[at:]), "a carriage return in the report")
     check(int(summary[1]) == total, f"ran {summary[1]} of {total} tests")
     tail = summary[2].strip()
     some = re.fullmatch(r"(\d+) tests? failed\.", tail)
@@ -256,7 +265,7 @@ def read_summary(stdout, stderr, returncode, name, total, label):
         count = int(some[1])
     # The runner names failures after its summary. A whole record before it
     # contradicts the report, unlike a diagnostic of a test.
-    early = [line for line in lines[:at] if FAILED_LINE.fullmatch(line)]
+    early = [part for part in re.split(r"[\r\n]", "".join(lines[:at])) if FAILED_LINE.fullmatch(part + "\n")]
     check(not early, f"failure lines before the summary {early!r}")
     failed = []
     for line in lines[at + 1:]:
@@ -269,10 +278,17 @@ def read_summary(stdout, stderr, returncode, name, total, label):
     return sorted(failed)
 
 
+def captured(run, command, directory):
+    """command run in `directory`, which is also its TMPDIR: (stdout, stderr,
+    exit status). The streams are read as bytes, so that no newline is
+    translated."""
+    r = run(command, cwd=directory, env={**os.environ, "TMPDIR": str(directory)}, capture_output=True,
+            timeout=PROCESS_LIMIT)
+    return r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace"), r.returncode
+
+
 def _finish(command, work, label, package, run):
-    r = run(command, cwd=work, env={**os.environ, "TMPDIR": str(work)}, capture_output=True, text=True,
-            errors="replace", timeout=PROCESS_LIMIT)
-    return read_summary(r.stdout, r.stderr, r.returncode, package_name(package), COUNTS[package], label)
+    return read_summary(*captured(run, command, work), package_name(package), COUNTS[package], label)
 
 
 def failed_tests(directory, label, package, define, run=subprocess.run):
@@ -290,13 +306,12 @@ def first_run(package, count, directory, command, run=subprocess.run):
     empty folder `directory`. Passes on one complete report of exactly `count`
     successful tests; both streams are printed whatever happens."""
     equal(COUNTS.get(package), count, f"the declared number of tests of {package}")
-    r = run(command, cwd=directory, env={**os.environ, "TMPDIR": str(directory)}, capture_output=True,
-            text=True, errors="replace", timeout=PROCESS_LIMIT)
-    sys.stdout.write(r.stdout)
-    sys.stderr.write(r.stderr)
+    stdout, stderr, returncode = captured(run, command, directory)
+    sys.stdout.write(stdout)
+    sys.stderr.write(stderr)
     sys.stdout.flush()
     sys.stderr.flush()
-    failed = read_summary(r.stdout, r.stderr, r.returncode, package_name(package), count, package)
+    failed = read_summary(stdout, stderr, returncode, package_name(package), count, package)
     require(not failed, f"{package}: failed tests {failed}")
 
 
@@ -360,6 +375,18 @@ def close_to(got, want, what):
     require(len(got) == len(want) == 4
             and all(type(a) is int and 0 <= a <= 255 and abs(a - b) <= 1 for a, b in zip(got, want)),
             f"{what}: got {got}, want {want}")
+
+
+def require_drawn(shot, what, targets, labels=None):
+    """The counters of one capture that are later compared between captures:
+    positive integers, not below the targets and labels counted in the same
+    capture. labels None: the capture records none."""
+    for name, least in (("commands", targets), ("labels", labels)):
+        if name == "labels" and least is None:
+            continue
+        got = shot.get(name)
+        require(type(got) is int and type(least) is int and got >= max(least, 1),
+                f"{what}: {name} is {got!r}, with {least!r} counted in the capture")
 
 
 # Drivers (tests/app_shell/kit).

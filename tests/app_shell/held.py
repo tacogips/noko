@@ -80,14 +80,20 @@ def _no_constant(name):
     raise ValueError(f"not JSON: {name}")
 
 
-def strict_object(data):
-    """data as one JSON object in UTF-8 with no key twice at any depth and no
-    NaN or infinity, else ValueError. The suites read every ledger and driver
-    record with it: of two fields of one name neither is taken."""
+def strict_value(data, root):
+    """data (bytes) as one JSON value of the type `root`, dict or list, in UTF-8
+    with no key twice at any depth and no NaN or infinity, else ValueError. Of
+    two fields of one name neither is taken. No message holds a value of data."""
     value = json.loads(data.decode("utf-8"), object_pairs_hook=_one_of_each, parse_constant=_no_constant)
-    if type(value) is not dict:
-        raise ValueError("no object")
+    if type(value) is not root:
+        raise ValueError("no object" if root is dict else "no array")
     return value
+
+
+def strict_object(data):
+    """strict_value with an object: the suites read every ledger, driver record
+    and reply with it or with strict_value."""
+    return strict_value(data, dict)
 
 
 def launches(ledger):
